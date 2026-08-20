@@ -17,6 +17,11 @@ export interface CodingTaskSchedulePort {
     availableAt: number;
   }): unknown;
   getCodingTaskSchedule?(taskId: string): { status: string } | null;
+  requeueFailedCodingTask?(input: {
+    taskId: string;
+    installationId: string;
+    availableAt: number;
+  }): unknown;
   requestCodingTaskCancellation?(taskId: string, now: number): {
     status: "cancel_requested" | "cancelled" | string;
   };
@@ -166,7 +171,8 @@ export class CodingTaskService {
       throw new Error("coding task reconciliation time is invalid");
     }
     let repaired = 0;
-    for (const task of this.workspaces.open(installation).listRecoverableCodingTasks()) {
+    const store = this.workspaces.open(installation);
+    for (const task of store.listRecoverableCodingTasks()) {
       const scheduled = this.schedule.getCodingTaskSchedule?.(task.taskId);
       if (scheduled?.status === "cancelled") {
         this.workspaces.open(installation).transitionCodingTask({
@@ -182,6 +188,20 @@ export class CodingTaskService {
         repaired += 1;
         continue;
       }
+      if (scheduled?.status === "failed" && task.status === "queued") {
+        const requeue = this.schedule.requeueFailedCodingTask;
+        if (requeue === undefined) {
+          throw new Error("coding task schedule does not support retry recovery");
+        }
+        store.resetCodingTaskNotification(task.taskId, now);
+        requeue.call(this.schedule, {
+          taskId: task.taskId,
+          installationId: installation.installationId,
+          availableAt: now,
+        });
+        repaired += 1;
+        continue;
+      }
       if (scheduled !== undefined && scheduled !== null) continue;
       this.schedule.ensureCodingTaskSchedule({
         taskId: task.taskId,
@@ -192,7 +212,6 @@ export class CodingTaskService {
     }
     const ensureNotification = this.schedule.ensureCodingNotificationSchedule;
     if (ensureNotification !== undefined) {
-      const store = this.workspaces.open(installation);
       for (const task of store.listCodingTasks()) {
         if (
           task.status !== "completed" &&
@@ -218,6 +237,7 @@ export class CodingTaskService {
   requestCancellation(input: {
     installation: ConversationInstallation;
     taskId: string;
+    expectedRevision: number;
     now: number;
   }): CodingTaskRecord {
     if (!Number.isSafeInteger(input.now) || input.now < 0) {
@@ -226,6 +246,9 @@ export class CodingTaskService {
     const store = this.workspaces.open(input.installation);
     const current = store.getCodingTask(input.taskId);
     if (current === null) throw new Error(`coding task ${input.taskId} not found`);
+    if (current.revision !== input.expectedRevision) {
+      throw new Error(`coding task ${input.taskId} revision conflict`);
+    }
     if (
       current.status === "completed" ||
       current.status === "failed" ||
@@ -258,6 +281,58 @@ export class CodingTaskService {
         availableAt: input.now,
       });
     }
+    return result;
+  }
+
+  requestRetry(input: {
+    installation: ConversationInstallation;
+    taskId: string;
+    expectedRevision: number;
+    now: number;
+  }): CodingTaskRecord {
+    if (!Number.isSafeInteger(input.now) || input.now < 0) {
+      throw new Error("coding task retry time is invalid");
+    }
+    const store = this.workspaces.open(input.installation);
+    const current = store.getCodingTask(input.taskId);
+    if (current === null) throw new Error(`coding task ${input.taskId} not found`);
+    if (current.revision !== input.expectedRevision) {
+      throw new Error(`coding task ${input.taskId} revision conflict`);
+    }
+    if (current.status !== "failed") {
+      throw new Error(`coding task ${input.taskId} is not retryable`);
+    }
+    const requeue = this.schedule.requeueFailedCodingTask;
+    if (requeue === undefined) {
+      throw new Error("coding task schedule does not support retries");
+    }
+    const result = store.transitionCodingTask({
+      taskId: current.taskId,
+      expectedRevision: current.revision,
+      expectedStatus: "failed",
+      nextStatus: "queued",
+      updatedAt: input.now,
+      eventType: "operator.retry",
+      detail: {},
+      patch: {
+        attemptCount: 0,
+        runtimeSessionId: "",
+        parentRuntimeRunId: "",
+        childRuntimeRunIds: [],
+        integrationState: "pending",
+        resultText: "",
+        errorText: "",
+        notificationState: "pending",
+        startedAt: null,
+        completedAt: null,
+      },
+    });
+    store.resetCodingTaskNotification(result.taskId, input.now);
+    requeue.call(this.schedule, {
+      taskId: result.taskId,
+      installationId: result.installationId,
+      availableAt: input.now,
+    });
     return result;
   }
 }

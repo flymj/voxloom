@@ -11,6 +11,8 @@ import { runDoctor } from "./doctor.ts";
 import { KnowledgeImportService } from "./knowledge/import-service.ts";
 import { KnowledgeRetriever } from "./knowledge/retriever.ts";
 import { DynamicKnowledgeService } from "./knowledge/dynamic-service.ts";
+import { CodingTaskService } from "./coding/task-service.ts";
+import type { CodingTaskStatus } from "./coding/task-model.ts";
 import {
   CredentialStore,
   readInjectedDingTalkSecret,
@@ -53,6 +55,9 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] knowledge import|list|show|disable|search [options] [--json]
   voxloom [--data-dir PATH] knowledge candidate list|show|edit|confirm|reject [options] [--json]
   voxloom [--data-dir PATH] workspace status|purge|purge-all [options] [--json]
+  voxloom [--data-dir PATH] task list [--installation ID] [--state STATE] [--json]
+  voxloom [--data-dir PATH] task show --task ID [--json]
+  voxloom [--data-dir PATH] task cancel|retry --task ID --expected-revision N [--json]
   voxloom [--data-dir PATH] serve
   voxloom [--data-dir PATH] doctor [--deep] [--json]`;
 
@@ -824,6 +829,140 @@ async function workspaceCommand(
   throw new Error("unknown workspace command");
 }
 
+const CODING_TASK_STATES = new Set<CodingTaskStatus>([
+  "queued",
+  "running",
+  "cancelling",
+  "completed",
+  "failed",
+  "cancelled",
+]);
+
+function taskState(options: ParsedOptions): CodingTaskStatus | null {
+  const raw = options.values.get("--state");
+  if (raw === undefined) return null;
+  if (!CODING_TASK_STATES.has(raw as CodingTaskStatus)) {
+    throw new Error("--state is not a valid coding task state");
+  }
+  return raw as CodingTaskStatus;
+}
+
+function taskStateFromSchedule(status: string): CodingTaskStatus {
+  if (status === "retry") return "queued";
+  if (status === "cancel_requested") return "cancelling";
+  if (CODING_TASK_STATES.has(status as CodingTaskStatus)) {
+    return status as CodingTaskStatus;
+  }
+  throw new Error("coding task schedule has an invalid state");
+}
+
+function taskContext(
+  registry: Registry,
+  workspaces: WorkspaceManager,
+  taskId: string,
+) {
+  const schedule = registry.getCodingTaskSchedule(taskId) ?? notFound("Coding task");
+  const installation = registry.getInstallation(schedule.installationId) ??
+    notFound("Conversation installation");
+  const store = workspaces.open(installation);
+  const task = store.getCodingTask(taskId) ?? notFound("Coding task");
+  if (task.installationId !== installation.installationId) {
+    throw new Error("coding task installation mismatch");
+  }
+  return { schedule, installation, store, task };
+}
+
+async function taskCommand(
+  registry: Registry,
+  workspaces: WorkspaceManager,
+  args: readonly string[],
+  json: boolean,
+): Promise<CliResult> {
+  const action = args[0] ?? "";
+  if (action === "list") {
+    const options = parseOptions(args.slice(1), ["--installation", "--state"]);
+    const selectedState = taskState(options);
+    const installationId = options.values.get("--installation");
+    if (installationId === undefined) {
+      const schedules = registry
+        .listCodingTaskSchedules()
+        .map((item) => taskStateFromSchedule(item.status))
+        .filter((state) => selectedState === null || state === selectedState);
+      const states: Record<string, number> = {};
+      for (const state of schedules) {
+        states[state] = (states[state] ?? 0) + 1;
+      }
+      return success({ total: schedules.length, states }, json);
+    }
+    const installation = registry.getInstallation(installationId) ??
+      notFound("Conversation installation");
+    const tasks = workspaces
+      .open(installation)
+      .listCodingTasks()
+      .filter((task) => selectedState === null || task.status === selectedState)
+      .map((task) => ({
+        taskId: task.taskId,
+        status: task.status,
+        revision: task.revision,
+        attemptCount: task.attemptCount,
+        requestDigest: task.requestDigest,
+        agentRevision: task.agentRevision,
+        integrationState: task.integrationState,
+        notificationState:
+          workspaces.open(installation).getCodingTaskNotification(task.taskId)?.state ??
+          task.notificationState,
+        admittedAt: task.admittedAt,
+        startedAt: task.startedAt,
+        completedAt: task.completedAt,
+        updatedAt: task.updatedAt,
+      }));
+    return success({ installationId, tasks }, json);
+  }
+  if (action === "show") {
+    const options = parseOptions(args.slice(1), ["--task"]);
+    const context = taskContext(
+      registry,
+      workspaces,
+      required(options, "--task"),
+    );
+    return success(
+      {
+        task: context.task,
+        schedule: context.schedule,
+        runs: context.store.listCodingTaskRuns(context.task.taskId),
+        events: context.store.listCodingTaskEvents(context.task.taskId),
+        notification: context.store.getCodingTaskNotification(context.task.taskId),
+      },
+      json,
+    );
+  }
+  if (action === "cancel" || action === "retry") {
+    const options = parseOptions(args.slice(1), [
+      "--task",
+      "--expected-revision",
+    ]);
+    const context = taskContext(
+      registry,
+      workspaces,
+      required(options, "--task"),
+    );
+    const service = new CodingTaskService(registry, workspaces);
+    const input = {
+      installation: context.installation,
+      taskId: context.task.taskId,
+      expectedRevision: integer(options, "--expected-revision")!,
+      now: Date.now(),
+    };
+    return success(
+      action === "cancel"
+        ? service.requestCancellation(input)
+        : service.requestRetry(input),
+      json,
+    );
+  }
+  throw new Error("unknown task command");
+}
+
 export async function runCli(argv: readonly string[]): Promise<CliResult> {
   const knownSecrets: string[] = [];
   try {
@@ -872,6 +1011,9 @@ export async function runCli(argv: readonly string[]): Promise<CliResult> {
       }
       if (command === "workspace") {
         return await workspaceCommand(registry, workspaces, args, invocation.json);
+      }
+      if (command === "task") {
+        return await taskCommand(registry, workspaces, args, invocation.json);
       }
       if (command === "doctor") {
         const options = parseOptions(args, [], ["--deep"]);

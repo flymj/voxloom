@@ -675,6 +675,7 @@ test("cancels a queued task immediately without invoking Runtime", () => {
   const cancelled = service.requestCancellation({
     installation: value.installation,
     taskId: task.taskId,
+    expectedRevision: task.revision,
     now: 25,
   });
 
@@ -707,6 +708,9 @@ test("reclaims a running cancellation after its worker lease expires", () => {
   service.requestCancellation({
     installation: value.installation,
     taskId: task.taskId,
+    expectedRevision: value.workspaces
+      .open(value.installation)
+      .getCodingTask(task.taskId)!.revision,
     now: 40,
   });
 
@@ -789,6 +793,9 @@ test("cancels one running Runtime submission exactly once", async () => {
   new CodingTaskService(value.registry, value.workspaces).requestCancellation({
     installation: value.installation,
     taskId: task.taskId,
+    expectedRevision: value.workspaces
+      .open(value.installation)
+      .getCodingTask(task.taskId)!.revision,
     now: 35,
   });
   await waitUntil(() => cancellations.length > 0);
@@ -858,6 +865,108 @@ test("restart closes a terminal local task without rerunning Runtime", async () 
   expect(value.registry.getCodingTaskSchedule(task.taskId)?.status).toBe(
     "completed",
   );
+});
+
+test("manual retry preserves prior receipts and uses a new Runtime submission generation", async () => {
+  const value = fixture("group-a");
+  const service = new CodingTaskService(value.registry, value.workspaces);
+  const task = service.admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    admittedAt: 20,
+  });
+  value.registry.claimCodingTask("old-worker", 25, 1_000);
+  const store = value.workspaces.open(value.installation);
+  const failed = store.transitionCodingTask({
+    taskId: task.taskId,
+    expectedRevision: task.revision,
+    expectedStatus: "queued",
+    nextStatus: "failed",
+    updatedAt: 30,
+    eventType: "execution.failed",
+    detail: {},
+    patch: {
+      parentRuntimeRunId: "old-run",
+      errorText: "old failure",
+      completedAt: 30,
+    },
+  });
+  store.recordCodingTaskRun({
+    taskId: task.taskId,
+    runtimeRunId: "old-run",
+    runtimeSessionId: "old-session",
+    role: "parent",
+    status: "failed",
+    receipt: { errorDigest: "sha256:old" },
+    createdAt: 25,
+    updatedAt: 30,
+  });
+  value.registry.completeCodingTaskSchedule(task.taskId, "failed", 30);
+  service.requestRetry({
+    installation: value.installation,
+    taskId: task.taskId,
+    expectedRevision: failed.revision,
+    now: 40,
+  });
+
+  const correlations: string[] = [];
+  const runtime: CodingRuntimePort = {
+    async runCodingTask(input) {
+      correlations.push(input.correlationId);
+      await input.onStarted?.({
+        runtimeSessionId: "new-session",
+        runtimeRunId: "new-run",
+      });
+      return {
+        correlationId: input.correlationId,
+        runtimeSessionId: "new-session",
+        runtimeRunId: "new-run",
+        runtimeTaskId: "new-runtime-task",
+        status: "completed",
+        resultText: "retry completed",
+        errorText: "",
+        childRuns: [],
+      };
+    },
+    async mergeCodingChild() {
+      return { status: "merged" };
+    },
+    async cancelCodingTask() {},
+  };
+  const scheduler = new CodingTaskScheduler({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    executor: new TaskRunner({
+      registry: value.registry,
+      workspaces: value.workspaces,
+      runtime,
+      integration: new IntegrationCoordinator({
+        registry: value.registry,
+        runtime,
+        workerId: "retry-integration",
+        leaseMs: 1_000,
+      }),
+      now: () => 50,
+    }),
+    workerId: "retry-scheduler",
+    leaseMs: 1_000,
+    now: () => 50,
+  });
+
+  await scheduler.tick(50);
+  await scheduler.stop();
+
+  expect(correlations).toEqual([`${task.taskId}:retry:1`]);
+  expect(store.getCodingTask(task.taskId)).toMatchObject({
+    status: "completed",
+    resultText: "retry completed",
+  });
+  expect(store.listCodingTaskRuns(task.taskId).map((run) => run.runtimeRunId)).toEqual([
+    "old-run",
+    "new-run",
+  ]);
 });
 
 test("serializes child integration for one installation", async () => {

@@ -6,12 +6,146 @@ import { join } from "node:path";
 
 import { AppHost, serveApp } from "../src/app.ts";
 import { runCli } from "../src/cli.ts";
+import { CodingTaskService } from "../src/coding/task-service.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { DynamicKnowledgeService } from "../src/knowledge/dynamic-service.ts";
 import { Registry } from "../src/storage/registry.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
 
 const roots: string[] = [];
+
+function codingTaskCliFixture(status: "queued" | "failed" = "queued") {
+  const dataDir = mkdtempSync(join(tmpdir(), "voxloom-cli-task-"));
+  const codeRoot = mkdtempSync(join(tmpdir(), "voxloom-cli-task-code-"));
+  roots.push(dataDir, codeRoot);
+  const paths = resolvePaths(dataDir);
+  const registry = Registry.open(paths.registryDb);
+  const workspaces = new WorkspaceManager(paths.workspacesDir);
+  const agent = registry.createAgent({
+    displayName: "Builder",
+    instructions: "Build and verify.",
+    modelId: "fixture:model",
+    capabilityPacks: ["assistant", "coding"],
+  });
+  registry.createConnection({
+    connectionId: "task-connection",
+    displayName: "DingTalk",
+    clientId: `task-${crypto.randomUUID()}`,
+    robotCode: "task-robot",
+    secretRef: "dingtalk/task",
+    secretGeneration: 1,
+  });
+  registry.discover({
+    provider: "dingtalk",
+    connectionId: "task-connection",
+    conversationId: "task-group",
+    conversationKind: "group",
+    displayName: "Task Group",
+    seenAt: 1,
+  });
+  const codingWorkspace = registry.createCodingWorkspace({
+    displayName: "Product repository",
+    rootPath: codeRoot,
+  });
+  const installation = registry.bindGroup(
+    "task-connection",
+    "task-group",
+    agent.agentId,
+    null,
+    { codingWorkspaceId: codingWorkspace.codingWorkspaceId },
+  );
+  const accepted = registry.acceptEvent({
+    provider: "dingtalk",
+    connectionId: "task-connection",
+    transportEventId: "task-message",
+    conversationId: "task-group",
+    conversationKind: "group",
+    conversationTitle: "Task Group",
+    senderId: "staff-task-user",
+    senderDisplayName: "Task User",
+    mentioned: true,
+    messageType: "text",
+    text: "请修复构建并运行测试",
+    occurredAt: 10,
+    receivedAt: 10,
+  });
+  let task = new CodingTaskService(registry, workspaces).admit({
+    installation,
+    inbox: registry.getInbox(accepted.inboxId)!,
+    agent,
+    codingWorkspace,
+    admittedAt: 20,
+  });
+  const store = workspaces.open(installation);
+  if (status === "failed") {
+    registry.claimCodingTask("fixture-worker", 25, 1_000);
+    task = store.transitionCodingTask({
+      taskId: task.taskId,
+      expectedRevision: task.revision,
+      expectedStatus: "queued",
+      nextStatus: "failed",
+      updatedAt: 30,
+      eventType: "execution.failed",
+      detail: {},
+      patch: {
+        runtimeSessionId: "runtime-session",
+        parentRuntimeRunId: "runtime-parent",
+        childRuntimeRunIds: ["runtime-child"],
+        errorText: "provider detail",
+        completedAt: 30,
+      },
+    });
+    store.recordCodingTaskRun({
+      taskId: task.taskId,
+      runtimeRunId: "runtime-parent",
+      runtimeSessionId: "runtime-session",
+      role: "parent",
+      status: "failed",
+      receipt: { resultDigest: "sha256:result" },
+      createdAt: 25,
+      updatedAt: 30,
+    });
+    store.recordCodingTaskRun({
+      taskId: task.taskId,
+      runtimeRunId: "runtime-child",
+      runtimeSessionId: "runtime-session",
+      role: "child",
+      status: "failed",
+      receipt: { merge: { status: "not_run" } },
+      createdAt: 25,
+      updatedAt: 30,
+    });
+    registry.completeCodingTaskSchedule(task.taskId, "failed", 30);
+    const notification = store.ensureCodingTaskNotification(task.taskId, 30);
+    store.transitionCodingTaskNotification({
+      taskId: task.taskId,
+      expectedRevision: notification.revision,
+      expectedState: "pending",
+      nextState: "delivered",
+      targetKind: "direct",
+      attemptCount: 1,
+      providerReceipt: "notification-receipt",
+      lastError: "",
+      updatedAt: 31,
+    });
+    registry.ensureCodingNotificationSchedule({
+      taskId: task.taskId,
+      installationId: installation.installationId,
+      availableAt: 30,
+    });
+    registry.claimCodingNotification("fixture-notification", 30, 1_000);
+    registry.completeCodingNotification(task.taskId, "completed", 31);
+  }
+  workspaces.close();
+  registry.close();
+  return {
+    dataDir,
+    codeRoot,
+    installationId: installation.installationId,
+    taskId: task.taskId,
+    taskRevision: task.revision,
+  };
+}
 
 function knowledgeCliFixture(): {
   dataDir: string;
@@ -486,6 +620,141 @@ test("registers a coding workspace and manages a retained installation lifecycle
     workspaceId: bound.workspaceId,
     state: "unbound_retained",
   });
+});
+
+test("lists task aggregates without leaking task content and scopes installation lists", async () => {
+  const value = codingTaskCliFixture();
+
+  const aggregate = await runCli([
+    "--data-dir", value.dataDir,
+    "task", "list",
+    "--json",
+  ]);
+  expect(aggregate.code).toBe(0);
+  expect(JSON.parse(aggregate.stdout)).toEqual({
+    total: 1,
+    states: { queued: 1 },
+  });
+  expect(aggregate.stdout).not.toContain("请修复构建");
+  expect(aggregate.stdout).not.toContain("staff-task-user");
+  expect(aggregate.stdout).not.toContain(value.codeRoot);
+
+  const scoped = await runCli([
+    "--data-dir", value.dataDir,
+    "task", "list",
+    "--installation", value.installationId,
+    "--state", "queued",
+    "--json",
+  ]);
+  expect(scoped.code).toBe(0);
+  expect(JSON.parse(scoped.stdout)).toMatchObject({
+    installationId: value.installationId,
+    tasks: [{
+      taskId: value.taskId,
+      status: "queued",
+      revision: value.taskRevision,
+      integrationState: "pending",
+    }],
+  });
+  expect(scoped.stdout).not.toContain("请修复构建");
+  expect(scoped.stdout).not.toContain("staff-task-user");
+  expect(scoped.stdout).not.toContain(value.codeRoot);
+});
+
+test("shows one task with attribution, Runtime receipts, events, and notification", async () => {
+  const value = codingTaskCliFixture("failed");
+  const result = await runCli([
+    "--data-dir", value.dataDir,
+    "task", "show",
+    "--task", value.taskId,
+    "--json",
+  ]);
+
+  expect(result.code).toBe(0);
+  expect(JSON.parse(result.stdout)).toMatchObject({
+    task: {
+      taskId: value.taskId,
+      installationId: value.installationId,
+      actorId: "staff-task-user",
+      actorDisplayName: "Task User",
+      request: "请修复构建并运行测试",
+      status: "failed",
+      integrationState: "pending",
+    },
+    runs: [
+      { runtimeRunId: "runtime-parent", role: "parent" },
+      { runtimeRunId: "runtime-child", role: "child" },
+    ],
+    notification: {
+      state: "delivered",
+      targetKind: "direct",
+      providerReceipt: "notification-receipt",
+    },
+  });
+  expect(JSON.parse(result.stdout).events).toHaveLength(2);
+  expect(result.stdout).not.toContain(value.codeRoot);
+});
+
+test("cancels with revision checks and retries only a failed task as a new attempt", async () => {
+  const cancellable = codingTaskCliFixture();
+  const staleCancel = await runCli([
+    "--data-dir", cancellable.dataDir,
+    "task", "cancel",
+    "--task", cancellable.taskId,
+    "--expected-revision", String(cancellable.taskRevision + 1),
+  ]);
+  expect(staleCancel.code).toBe(2);
+  expect(staleCancel.stderr).toContain("revision conflict");
+
+  const cancelled = await runCli([
+    "--data-dir", cancellable.dataDir,
+    "task", "cancel",
+    "--task", cancellable.taskId,
+    "--expected-revision", String(cancellable.taskRevision),
+    "--json",
+  ]);
+  expect(cancelled.code).toBe(0);
+  expect(JSON.parse(cancelled.stdout)).toMatchObject({ status: "cancelled" });
+
+  const retryable = codingTaskCliFixture("failed");
+  const retried = await runCli([
+    "--data-dir", retryable.dataDir,
+    "task", "retry",
+    "--task", retryable.taskId,
+    "--expected-revision", String(retryable.taskRevision),
+    "--json",
+  ]);
+  expect(retried.code).toBe(0);
+  expect(JSON.parse(retried.stdout)).toMatchObject({
+    taskId: retryable.taskId,
+    status: "queued",
+    revision: retryable.taskRevision + 1,
+    resultText: "",
+    errorText: "",
+    parentRuntimeRunId: "",
+    childRuntimeRunIds: [],
+  });
+
+  const registry = Registry.open(resolvePaths(retryable.dataDir).registryDb);
+  const workspaces = new WorkspaceManager(
+    resolvePaths(retryable.dataDir).workspacesDir,
+  );
+  try {
+    expect(registry.getCodingTaskSchedule(retryable.taskId)).toMatchObject({
+      status: "queued",
+    });
+    expect(registry.getCodingNotificationSchedule(retryable.taskId)).toMatchObject({
+      status: "pending",
+    });
+    expect(
+      workspaces
+        .open(registry.getInstallation(retryable.installationId)!)
+        .getCodingTaskNotification(retryable.taskId),
+    ).toMatchObject({ state: "pending", targetKind: "direct" });
+  } finally {
+    workspaces.close();
+    registry.close();
+  }
 });
 
 test("doctor deep proves two isolated groups without live credentials", async () => {

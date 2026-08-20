@@ -1925,6 +1925,61 @@ export class Registry {
     return row === null ? null : codingTaskScheduleFromRow(row);
   }
 
+  listCodingTaskSchedules(): CodingTaskScheduleRecord[] {
+    return (this.db
+      .query("SELECT * FROM coding_task_schedule ORDER BY created_at,task_id")
+      .all() as CodingTaskScheduleRow[]).map(codingTaskScheduleFromRow);
+  }
+
+  requeueFailedCodingTask(input: {
+    taskId: string;
+    installationId: string;
+    availableAt: number;
+  }): CodingTaskScheduleRecord {
+    if (
+      input.taskId.trim() === "" ||
+      input.installationId.trim() === "" ||
+      !Number.isSafeInteger(input.availableAt) ||
+      input.availableAt < 0
+    ) {
+      throw new Error("coding task retry is invalid");
+    }
+    return this.db.transaction(() => {
+      const changed = this.db
+        .query(
+          `UPDATE coding_task_schedule SET
+             status='queued',attempt_count=0,lease_owner=NULL,lease_until=NULL,
+             available_at=?,updated_at=?
+           WHERE task_id=? AND installation_id=? AND status='failed'`,
+        )
+        .run(
+          input.availableAt,
+          input.availableAt,
+          input.taskId,
+          input.installationId,
+        );
+      if (Number(changed.changes) !== 1) {
+        throw new PersistenceConflictError(
+          `failed coding task ${input.taskId} is not retryable`,
+        );
+      }
+      this.db
+        .query(
+          `UPDATE coding_notification_schedule SET
+             status='pending',attempt_count=0,lease_owner=NULL,lease_until=NULL,
+             available_at=?,updated_at=?
+           WHERE task_id=? AND installation_id=?`,
+        )
+        .run(
+          input.availableAt,
+          input.availableAt,
+          input.taskId,
+          input.installationId,
+        );
+      return this.getCodingTaskSchedule(input.taskId)!;
+    }).immediate();
+  }
+
   claimCodingTask(
     owner: string,
     now: number,

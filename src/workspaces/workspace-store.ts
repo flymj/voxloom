@@ -1259,6 +1259,19 @@ export class WorkspaceStore {
     return row === null ? null : this.#codingTaskRunFromRow(row);
   }
 
+  listCodingTaskRuns(taskId: string): CodingTaskRunRecord[] {
+    this.#assertOpen();
+    return (this.#database
+      .query(
+        `SELECT * FROM coding_task_runs
+         WHERE task_id=?
+         ORDER BY created_at,CASE role WHEN 'parent' THEN 0 ELSE 1 END,runtime_run_id`,
+      )
+      .all(taskId) as CodingTaskRunRow[]).map((row) =>
+      this.#codingTaskRunFromRow(row)
+    );
+  }
+
   listCodingTaskEvents(taskId: string): CodingTaskEventRecord[] {
     this.#assertOpen();
     return (this.#database
@@ -1338,6 +1351,25 @@ export class WorkspaceStore {
       throw new Error(`coding task notification ${input.taskId} revision conflict`);
     }
     return this.getCodingTaskNotification(input.taskId)!;
+  }
+
+  resetCodingTaskNotification(
+    taskId: string,
+    now: number,
+  ): CodingTaskNotificationRecord | null {
+    this.#assertOpen();
+    if (!Number.isSafeInteger(now) || now < 0) {
+      throw new Error("coding task notification reset time is invalid");
+    }
+    this.#database
+      .query(
+        `UPDATE coding_task_notifications SET
+           state='pending',attempt_count=0,target_kind='direct',
+           provider_receipt='',last_error='',revision=revision+1,updated_at=?
+         WHERE task_id=?`,
+      )
+      .run(now, taskId);
+    return this.getCodingTaskNotification(taskId);
   }
 
   close(): void {

@@ -64,9 +64,15 @@ export class TaskRunner implements CodingTaskExecutor {
       throw new Error("coding task workspace authority changed after admission");
     }
     const store = this.#workspaces.open(installation);
+    const retryGeneration = store
+      .listCodingTaskEvents(task.taskId)
+      .filter((event) => event.eventType === "operator.retry").length;
+    const runtimeCorrelationId = retryGeneration === 0
+      ? task.taskId
+      : `${task.taskId}:retry:${retryGeneration}`;
     const result = await this.#runtime.runCodingTask({
       taskId: task.taskId,
-      correlationId: task.taskId,
+      correlationId: runtimeCorrelationId,
       sessionScopeId: `coding-task:${task.taskId}`,
       workspaceId: installation.workspaceId,
       instructionRevision: task.agentRevision,
@@ -107,7 +113,7 @@ export class TaskRunner implements CodingTaskExecutor {
         });
       },
     });
-    if (result.correlationId !== task.taskId) {
+    if (result.correlationId !== runtimeCorrelationId) {
       throw new Error("Runtime returned a foreign coding task correlation");
     }
     store.recordCodingTaskRun({
