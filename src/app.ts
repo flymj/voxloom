@@ -2,6 +2,10 @@ import type { ChannelHealth } from "./channels/contracts.ts";
 import { DingTalkAdapter } from "./channels/dingtalk/adapter.ts";
 import type { VoxLoomPaths } from "./config/paths.ts";
 import { Dispatcher } from "./dispatch/dispatcher.ts";
+import { CodingTaskService } from "./coding/task-service.ts";
+import { CodingTaskScheduler } from "./coding/task-scheduler.ts";
+import { TaskRunner } from "./coding/task-runner.ts";
+import { IntegrationCoordinator } from "./coding/integration-coordinator.ts";
 import { RuntimeHost } from "./runtime/runtime-host.ts";
 import { CredentialStore } from "./secrets/credential-store.ts";
 import { Registry } from "./storage/registry.ts";
@@ -50,6 +54,7 @@ export class AppHost {
   readonly #registry: Registry;
   readonly #runtime: RuntimeHost;
   readonly #dispatcher: Dispatcher;
+  readonly #taskScheduler: CodingTaskScheduler;
   readonly #channels: DingTalkAdapter;
   readonly #connectionIds: string[];
   readonly #healthTimer: ReturnType<typeof setInterval> | null;
@@ -61,6 +66,7 @@ export class AppHost {
     registry: Registry;
     runtime: RuntimeHost;
     dispatcher: Dispatcher;
+    taskScheduler: CodingTaskScheduler;
     channels: DingTalkAdapter;
     connectionIds: string[];
     readiness: AppReadiness;
@@ -71,6 +77,7 @@ export class AppHost {
     this.#registry = options.registry;
     this.#runtime = options.runtime;
     this.#dispatcher = options.dispatcher;
+    this.#taskScheduler = options.taskScheduler;
     this.#channels = options.channels;
     this.#connectionIds = options.connectionIds;
     this.#healthTimer = options.healthTimer ?? null;
@@ -83,6 +90,7 @@ export class AppHost {
     const registry = Registry.open(paths.registryDb);
     let runtime: RuntimeHost | null = null;
     let dispatcher: Dispatcher | null = null;
+    let taskScheduler: CodingTaskScheduler | null = null;
     let channels: DingTalkAdapter | null = null;
     let connectionIds: string[] = [];
     let healthTimer: ReturnType<typeof setInterval> | null = null;
@@ -115,6 +123,30 @@ export class AppHost {
         leaseMs: 30_000,
         maxAttempts: 5,
         workspaces,
+      });
+      const taskService = new CodingTaskService(registry, workspaces);
+      for (const installation of registry.listInstallations()) {
+        if (installation.enabled) {
+          taskService.reconcileInstallation(installation, Date.now());
+        }
+      }
+      const integration = new IntegrationCoordinator({
+        registry,
+        runtime,
+        workerId: `voxloom-integration:${process.pid}`,
+        leaseMs: 30_000,
+      });
+      taskScheduler = new CodingTaskScheduler({
+        registry,
+        workspaces,
+        executor: new TaskRunner({
+          registry,
+          workspaces,
+          runtime,
+          integration,
+        }),
+        workerId: `voxloom-coding:${process.pid}`,
+        leaseMs: 30_000,
       });
       const connections = registry.listConnections().filter((item) => item.enabled);
       connectionIds = connections.map((item) => item.connectionId);
@@ -176,10 +208,12 @@ export class AppHost {
         healthTimer.unref?.();
       }
       dispatcher.start();
+      taskScheduler.start();
       return new AppHost({
         registry,
         runtime,
         dispatcher,
+        taskScheduler,
         channels: adapter,
         connectionIds,
         readiness,
@@ -191,6 +225,7 @@ export class AppHost {
       if (healthTimer !== null) clearInterval(healthTimer);
       if (maintenanceTimer !== null) clearInterval(maintenanceTimer);
       if (dispatcher !== null) await dispatcher.stop();
+      if (taskScheduler !== null) await taskScheduler.stop();
       if (channels !== null) {
         await Promise.allSettled(
           connectionIds.map((connectionId) => channels!.disconnect(connectionId)),
@@ -209,6 +244,7 @@ export class AppHost {
     if (this.#healthTimer !== null) clearInterval(this.#healthTimer);
     if (this.#maintenanceTimer !== null) clearInterval(this.#maintenanceTimer);
     await this.#dispatcher.stop();
+    await this.#taskScheduler.stop();
     await Promise.allSettled(
       this.#connectionIds.map((connectionId) =>
         this.#channels.disconnect(connectionId),

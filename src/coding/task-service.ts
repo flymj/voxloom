@@ -16,7 +16,10 @@ export interface CodingTaskSchedulePort {
     installationId: string;
     availableAt: number;
   }): unknown;
-  getCodingTaskSchedule?(taskId: string): unknown | null;
+  getCodingTaskSchedule?(taskId: string): { status: string } | null;
+  requestCodingTaskCancellation?(taskId: string, now: number): {
+    status: "cancel_requested" | "cancelled" | string;
+  };
 }
 
 export function codingTaskIdForInbox(inboxId: string): string {
@@ -159,6 +162,20 @@ export class CodingTaskService {
     let repaired = 0;
     for (const task of this.workspaces.open(installation).listRecoverableCodingTasks()) {
       const scheduled = this.schedule.getCodingTaskSchedule?.(task.taskId);
+      if (scheduled?.status === "cancelled") {
+        this.workspaces.open(installation).transitionCodingTask({
+          taskId: task.taskId,
+          expectedRevision: task.revision,
+          expectedStatus: task.status,
+          nextStatus: "cancelled",
+          updatedAt: now,
+          eventType: "cancellation.reconciled",
+          detail: {},
+          patch: { completedAt: now },
+        });
+        repaired += 1;
+        continue;
+      }
       if (scheduled !== undefined && scheduled !== null) continue;
       this.schedule.ensureCodingTaskSchedule({
         taskId: task.taskId,
@@ -168,5 +185,42 @@ export class CodingTaskService {
       repaired += 1;
     }
     return repaired;
+  }
+
+  requestCancellation(input: {
+    installation: ConversationInstallation;
+    taskId: string;
+    now: number;
+  }): CodingTaskRecord {
+    if (!Number.isSafeInteger(input.now) || input.now < 0) {
+      throw new Error("coding task cancellation time is invalid");
+    }
+    const store = this.workspaces.open(input.installation);
+    const current = store.getCodingTask(input.taskId);
+    if (current === null) throw new Error(`coding task ${input.taskId} not found`);
+    if (
+      current.status === "completed" ||
+      current.status === "failed" ||
+      current.status === "cancelled"
+    ) {
+      return current;
+    }
+    const request = this.schedule.requestCodingTaskCancellation;
+    if (request === undefined) {
+      throw new Error("coding task schedule does not support cancellation");
+    }
+    const schedule = request.call(this.schedule, input.taskId, input.now);
+    const nextStatus = schedule.status === "cancelled" ? "cancelled" : "cancelling";
+    return store.transitionCodingTask({
+      taskId: current.taskId,
+      expectedRevision: current.revision,
+      expectedStatus: current.status,
+      nextStatus,
+      updatedAt: input.now,
+      eventType:
+        nextStatus === "cancelled" ? "cancellation.completed" : "cancellation.requested",
+      detail: {},
+      patch: nextStatus === "cancelled" ? { completedAt: input.now } : {},
+    });
   }
 }

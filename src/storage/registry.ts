@@ -23,7 +23,7 @@ import {
   type RunReceipt,
 } from "../domain.ts";
 
-const SCHEMA_VERSION = 8;
+const SCHEMA_VERSION = 9;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS schema_meta(
   singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -195,6 +195,12 @@ CREATE TABLE IF NOT EXISTS coding_task_schedule(
 );
 CREATE INDEX IF NOT EXISTS idx_coding_task_schedule_claim
   ON coding_task_schedule(status,available_at,lease_until,created_at,task_id);
+CREATE TABLE IF NOT EXISTS coding_integration_leases(
+  installation_id TEXT PRIMARY KEY,
+  lease_owner TEXT NOT NULL,
+  lease_until INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS audit(
   audit_id TEXT PRIMARY KEY,
   action TEXT NOT NULL,
@@ -218,6 +224,7 @@ const COUNTABLE_TABLES = new Set([
   "outbound",
   "message_effects",
   "coding_task_schedule",
+  "coding_integration_leases",
   "audit",
 ] as const);
 
@@ -278,6 +285,13 @@ export interface CodingTaskScheduleRecord {
   leaseUntil: number | null;
   availableAt: number;
   createdAt: number;
+  updatedAt: number;
+}
+
+export interface CodingIntegrationLeaseRecord {
+  installationId: string;
+  leaseOwner: string;
+  leaseUntil: number;
   updatedAt: number;
 }
 
@@ -758,6 +772,9 @@ export class Registry {
               );
           `);
           current = 8;
+        }
+        if (current === 8) {
+          current = 9;
         }
         if (current !== version.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
@@ -1866,15 +1883,19 @@ export class Registry {
         .query(
           `SELECT task_id FROM coding_task_schedule
            WHERE ((status IN ('queued','retry') AND available_at<=? AND lease_until IS NULL)
-              OR (status='running' AND lease_until<?))
+              OR (status='running' AND lease_until<?)
+              OR (status='cancel_requested' AND available_at<=?
+                  AND (lease_until IS NULL OR lease_until<?)))
            ORDER BY created_at,task_id LIMIT 1`,
         )
-        .get(now, now) as { task_id: string } | null;
+        .get(now, now, now, now) as { task_id: string } | null;
       if (row === null) return null;
       this.db
         .query(
           `UPDATE coding_task_schedule
-           SET status='running',attempt_count=attempt_count+1,
+           SET status=CASE WHEN status='cancel_requested'
+                           THEN 'cancel_requested' ELSE 'running' END,
+               attempt_count=attempt_count+1,
                lease_owner=?,lease_until=?,updated_at=?
            WHERE task_id=?`,
         )
@@ -1903,7 +1924,7 @@ export class Registry {
       .query(
         `UPDATE coding_task_schedule
          SET lease_until=?,updated_at=?
-         WHERE task_id=? AND status='running' AND lease_owner=?
+         WHERE task_id=? AND status IN ('running','cancel_requested') AND lease_owner=?
            AND lease_until>=?`,
       )
       .run(now + leaseMs, now, taskId, owner, now);
@@ -1924,6 +1945,19 @@ export class Registry {
       .run(availableAt, Date.now(), taskId);
     if (Number(changed.changes) !== 1) {
       throw new Error(`claimable coding task ${taskId} not found`);
+    }
+  }
+
+  retryCodingTaskCancellation(taskId: string, availableAt: number): void {
+    const changed = this.db
+      .query(
+        `UPDATE coding_task_schedule
+         SET lease_owner=NULL,lease_until=NULL,available_at=?,updated_at=?
+         WHERE task_id=? AND status='cancel_requested'`,
+      )
+      .run(availableAt, Date.now(), taskId);
+    if (Number(changed.changes) !== 1) {
+      throw new Error(`cancelling coding task ${taskId} not found`);
     }
   }
 
@@ -1960,6 +1994,67 @@ export class Registry {
       throw new Error(`cancellable coding task ${taskId} not found`);
     }
     return this.getCodingTaskSchedule(taskId)!;
+  }
+
+  acquireCodingIntegrationLease(input: {
+    installationId: string;
+    owner: string;
+    now: number;
+    leaseMs: number;
+  }): CodingIntegrationLeaseRecord | null {
+    if (
+      input.installationId.trim() === "" ||
+      input.owner.trim() === "" ||
+      !Number.isSafeInteger(input.now) ||
+      input.now < 0 ||
+      !Number.isSafeInteger(input.leaseMs) ||
+      input.leaseMs < 1
+    ) {
+      throw new Error("coding integration lease is invalid");
+    }
+    this.db
+      .query(
+        `INSERT INTO coding_integration_leases(
+           installation_id,lease_owner,lease_until,updated_at
+         ) VALUES(?,?,?,?)
+         ON CONFLICT(installation_id) DO UPDATE SET
+           lease_owner=excluded.lease_owner,
+           lease_until=excluded.lease_until,
+           updated_at=excluded.updated_at
+         WHERE coding_integration_leases.lease_until<?
+            OR coding_integration_leases.lease_owner=excluded.lease_owner`,
+      )
+      .run(
+        input.installationId,
+        input.owner,
+        input.now + input.leaseMs,
+        input.now,
+        input.now,
+      );
+    const row = this.db
+      .query("SELECT * FROM coding_integration_leases WHERE installation_id=?")
+      .get(input.installationId) as {
+        installation_id: string;
+        lease_owner: string;
+        lease_until: number;
+        updated_at: number;
+      } | null;
+    if (row === null || row.lease_owner !== input.owner) return null;
+    return {
+      installationId: row.installation_id,
+      leaseOwner: row.lease_owner,
+      leaseUntil: row.lease_until,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  releaseCodingIntegrationLease(installationId: string, owner: string): void {
+    this.db
+      .query(
+        `DELETE FROM coding_integration_leases
+         WHERE installation_id=? AND lease_owner=?`,
+      )
+      .run(installationId, owner);
   }
 
   getRun(inboxId: string): RunReceipt | null {

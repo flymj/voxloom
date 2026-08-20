@@ -14,6 +14,13 @@ import type { VoxLoomPaths } from "../config/paths.ts";
 import type { RuntimeOutputEvent } from "../domain.ts";
 import type { RuntimeSessionRecord } from "../storage/registry.ts";
 import { materializeRuntimePack } from "./pack.ts";
+import type {
+  CodingRuntimeChild,
+  CodingRuntimeLimits,
+  CodingRuntimePort,
+  CodingRuntimeTaskInput,
+  CodingRuntimeTaskResult,
+} from "./coding-task-runtime.ts";
 
 const PACK_ROOTS_ENV = "FLYCLAW_AGENT_PACK_ROOTS";
 
@@ -29,6 +36,8 @@ export interface GenericRunInput {
   instructions: string[];
   modelId: string;
   message: string;
+  limits?: CodingRuntimeLimits;
+  intentMode?: "auto" | "fast";
 }
 
 export type RuntimeCapability = "read" | "write";
@@ -55,6 +64,10 @@ export type { RuntimeOutputEvent } from "../domain.ts";
 
 export interface RuntimeRunOptions {
   afterSequence?: number;
+  onStarted?: (input: {
+    runtimeSessionId: string;
+    runtimeRunId: string;
+  }) => Promise<void>;
   onOutput?: (event: RuntimeOutputEvent) => Promise<void>;
 }
 
@@ -184,7 +197,24 @@ function requestedCapabilities(
   throw new Error("Runtime capabilities must be read or read+write");
 }
 
-export class RuntimeHost {
+function normalizedRuntimeLimits(
+  input: CodingRuntimeLimits | undefined,
+): CodingRuntimeLimits {
+  const limits: CodingRuntimeLimits = {};
+  if (input === undefined) return limits;
+  for (const [name, value] of Object.entries(input)) {
+    if (name !== "max_effects" && name !== "max_wall_seconds") {
+      throw new Error(`unsupported Runtime limit: ${name}`);
+    }
+    if (!Number.isSafeInteger(value) || Number(value) < 1) {
+      throw new Error(`${name} must be a positive integer`);
+    }
+    limits[name] = Number(value);
+  }
+  return limits;
+}
+
+export class RuntimeHost implements CodingRuntimePort {
   readonly #handle: inProcess.InProcessRuntimeHandle;
   readonly #paths: VoxLoomPaths;
   readonly #sessionStore: RuntimeSessionStore;
@@ -249,6 +279,10 @@ export class RuntimeHost {
       clientRequestId,
       input,
     );
+    await options.onStarted?.({
+      runtimeSessionId: session.runtimeSessionId,
+      runtimeRunId,
+    });
 
     const afterSequence = options.afterSequence ?? 0;
     if (!Number.isInteger(afterSequence) || afterSequence < 0) {
@@ -313,6 +347,80 @@ export class RuntimeHost {
       confidence,
       requiresWrite: decision.requires_write,
     };
+  }
+
+  async runCodingTask(
+    input: CodingRuntimeTaskInput,
+  ): Promise<CodingRuntimeTaskResult> {
+    const result = await this.run({
+      correlationId: input.correlationId,
+      sessionScopeId: input.sessionScopeId,
+      workspaceId: input.workspaceId,
+      instructionRevision: input.instructionRevision,
+      requestedCapabilities: ["read", "write"],
+      repositoryRoot: input.repositoryRoot,
+      instructions: [...input.instructions],
+      modelId: input.modelId,
+      message: input.message,
+      limits: { ...input.limits },
+      intentMode: "fast",
+    }, input.onStarted === undefined ? {} : { onStarted: input.onStarted });
+    const runResult = await this.#dispatchResult("runtime.coding.get_run", {
+      run_id: result.runtimeRunId,
+    });
+    const task = record(runResult.task, "get_run task");
+    const runtimeTaskId = requiredText(task.task_id, "task_id");
+    const childrenResult = await this.#dispatchResult("runtime.coding.children", {
+      task_id: runtimeTaskId,
+    });
+    const rawChildren = childrenResult.children;
+    if (!Array.isArray(rawChildren)) {
+      throw new Error("Runtime returned an invalid coding child list");
+    }
+    const childRuns: CodingRuntimeChild[] = rawChildren.map((value) => {
+      const child = record(value, "coding child");
+      return {
+        runtimeRunId: requiredText(child.child_id, "child_id"),
+        status: requiredText(child.status, "child status"),
+        role: requiredText(child.role, "child role"),
+        readOnly: child.read_only === true,
+        summary: String(child.summary ?? ""),
+        receipt: { ...child },
+      };
+    });
+    return { ...result, runtimeTaskId, childRuns };
+  }
+
+  async mergeCodingChild(input: {
+    installationId: string;
+    runtimeTaskId: string;
+    childRunId: string;
+  }): Promise<Record<string, unknown>> {
+    if (input.installationId.trim() === "") {
+      throw new Error("coding integration installation is required");
+    }
+    const result = await this.#dispatchResult(
+      "runtime.coding.merge_child_worktree",
+      {
+        task_id: input.runtimeTaskId,
+        child_id: input.childRunId,
+        authorized: true,
+      },
+    );
+    return { ...record(result.merge, "coding child merge") };
+  }
+
+  async cancelCodingTask(input: {
+    runtimeRunId: string;
+    operationId: string;
+  }): Promise<void> {
+    if (input.operationId.trim() === "") {
+      throw new Error("coding cancellation operation is required");
+    }
+    await this.#dispatchResult("runtime.coding.cancel_run", {
+      run_id: input.runtimeRunId,
+      _runtime_request_id: input.operationId,
+    });
   }
 
   async close(): Promise<void> {
@@ -422,7 +530,7 @@ export class RuntimeHost {
     const error = record(lookup.payload.error ?? {}, "lookup_submission error");
     if (String(error.code ?? "") !== "not_found") throw rpcError(lookup, "runtime.coding.lookup_submission");
 
-    const submitted = await this.#dispatchResult("runtime.coding.submit_run", {
+    const submitParams: Record<string, unknown> = {
       session_id: runtimeSessionId,
       contract_version: sessionManager.AGENT_RUN_CODING_CONTRACT_VERSION,
       message: input.message,
@@ -430,7 +538,7 @@ export class RuntimeHost {
       client_request_id: clientRequestId,
       host_id: "voxloom",
       requested_mode: "auto",
-      intent_mode: "auto",
+      intent_mode: input.intentMode ?? "auto",
       access_mode: input.requestedCapabilities.includes("write")
         ? "controlled_write"
         : "read_only",
@@ -439,7 +547,13 @@ export class RuntimeHost {
         ...contracts.RUNTIME_INTENT_CAPABILITIES,
         ...intentResolution.RUNTIME_GOAL_CONTRACT_CAPABILITIES,
       ],
-    });
+    };
+    const limits = normalizedRuntimeLimits(input.limits);
+    if (Object.keys(limits).length > 0) submitParams.limits = limits;
+    const submitted = await this.#dispatchResult(
+      "runtime.coding.submit_run",
+      submitParams,
+    );
     return this.#runIdFromResult(submitted);
   }
 

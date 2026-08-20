@@ -1,0 +1,51 @@
+import type { IntegrableCodingChild } from "../coding/integration-coordinator.ts";
+
+export interface CodingRuntimeLimits {
+  max_effects?: number;
+  max_wall_seconds?: number;
+}
+
+export interface CodingRuntimeChild extends IntegrableCodingChild {
+  summary: string;
+}
+
+export interface CodingRuntimeTaskInput {
+  taskId: string;
+  correlationId: string;
+  sessionScopeId: string;
+  workspaceId: string;
+  instructionRevision: number;
+  repositoryRoot: string;
+  instructions: string[];
+  modelId: string;
+  message: string;
+  limits: CodingRuntimeLimits;
+  onStarted?: (input: {
+    runtimeSessionId: string;
+    runtimeRunId: string;
+  }) => Promise<void>;
+}
+
+export interface CodingRuntimeTaskResult {
+  correlationId: string;
+  runtimeSessionId: string;
+  runtimeRunId: string;
+  runtimeTaskId: string;
+  status: "completed" | "failed";
+  resultText: string;
+  errorText: string;
+  childRuns: CodingRuntimeChild[];
+}
+
+export interface CodingRuntimePort {
+  runCodingTask(input: CodingRuntimeTaskInput): Promise<CodingRuntimeTaskResult>;
+  mergeCodingChild(input: {
+    installationId: string;
+    runtimeTaskId: string;
+    childRunId: string;
+  }): Promise<Record<string, unknown>>;
+  cancelCodingTask(input: {
+    runtimeRunId: string;
+    operationId: string;
+  }): Promise<void>;
+}

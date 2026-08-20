@@ -9,12 +9,26 @@ import {
   type CodingTaskSchedulePort,
 } from "../src/coding/task-service.ts";
 import { CodingTaskScheduler } from "../src/coding/task-scheduler.ts";
+import {
+  TaskRunner,
+  type CodingRuntimeTaskInput,
+  type CodingRuntimePort,
+} from "../src/coding/task-runner.ts";
+import { IntegrationCoordinator } from "../src/coding/integration-coordinator.ts";
 import { Registry } from "../src/storage/registry.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
 
 const roots: string[] = [];
 const registries: Registry[] = [];
 const managers: WorkspaceManager[] = [];
+
+async function waitUntil(predicate: () => boolean): Promise<void> {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  throw new Error("timed out waiting for coding task fixture state");
+}
 
 afterEach(() => {
   for (const manager of managers.splice(0)) manager.close();
@@ -383,4 +397,502 @@ test("schedules unbounded installation tasks without blocking foreground work", 
   expect(value.registry.getCodingTaskSchedule(second.taskId)?.status).toBe(
     "completed",
   );
+});
+
+test("fans coding work through one Runtime parent and persists isolated children", async () => {
+  const value = fixture("group-a");
+  const service = new CodingTaskService(value.registry, value.workspaces);
+  const task = service.admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    admittedAt: 20,
+  });
+  const runtime: CodingRuntimePort & {
+    runCalls: CodingRuntimeTaskInput[];
+    mergeCalls: Array<Record<string, unknown>>;
+  } = {
+    runCalls: [],
+    mergeCalls: [],
+    async runCodingTask(input) {
+      this.runCalls.push(input);
+      return {
+        correlationId: task.taskId,
+        runtimeSessionId: "runtime-session-parent",
+        runtimeRunId: "runtime-run-parent",
+        runtimeTaskId: "runtime-task-parent",
+        status: "completed",
+        resultText: "implemented and verified",
+        errorText: "",
+        childRuns: [
+          {
+            runtimeRunId: "runtime-child-1",
+            status: "completed",
+            role: "isolated_write",
+            readOnly: false,
+            summary: "changed README",
+            receipt: {
+              worktree: { worktree_id: "runtime-owned-worktree" },
+              merge: { status: "proposed" },
+            },
+          },
+        ],
+      };
+    },
+    async mergeCodingChild(input) {
+      this.mergeCalls.push(input);
+      return { status: "merged", mergedHead: "abc123" };
+    },
+    async cancelCodingTask() {},
+  };
+  const runner = new TaskRunner({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    runtime,
+    integration: new IntegrationCoordinator({
+      registry: value.registry,
+      runtime,
+      workerId: "integration-a",
+      leaseMs: 1_000,
+      now: () => 40,
+    }),
+  });
+  const scheduler = new CodingTaskScheduler({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    executor: runner,
+    workerId: "scheduler-a",
+    leaseMs: 1_000,
+  });
+
+  await scheduler.tick(30);
+  await scheduler.stop();
+
+  expect(runtime.runCalls).toHaveLength(1);
+  expect(runtime.runCalls[0]).toMatchObject({
+    taskId: task.taskId,
+    correlationId: task.taskId,
+    sessionScopeId: `coding-task:${task.taskId}`,
+    workspaceId: value.installation.workspaceId,
+    instructionRevision: value.agent.revision,
+    repositoryRoot: value.codingWorkspace.rootPath,
+    modelId: value.agent.modelId,
+    message: task.request,
+    limits: { max_wall_seconds: 600, max_effects: 200 },
+  });
+  expect(JSON.stringify(runtime.runCalls[0])).toContain("agent_task.spawn");
+  expect(JSON.stringify(runtime.runCalls[0])).toContain("5");
+  expect(JSON.stringify(runtime.runCalls[0])).toContain("180");
+  expect(runtime.mergeCalls).toEqual([
+    {
+      installationId: value.installation.installationId,
+      runtimeTaskId: "runtime-task-parent",
+      childRunId: "runtime-child-1",
+    },
+  ]);
+  const stored = value.workspaces.open(value.installation).getCodingTask(task.taskId)!;
+  expect(stored).toMatchObject({
+    status: "completed",
+    runtimeSessionId: "runtime-session-parent",
+    parentRuntimeRunId: "runtime-run-parent",
+    childRuntimeRunIds: ["runtime-child-1"],
+    integrationState: "completed",
+    resultText: "implemented and verified",
+  });
+  expect(
+    value.workspaces
+      .open(value.installation)
+      .getCodingTaskRun(task.taskId, "runtime-child-1"),
+  ).toMatchObject({ role: "child", status: "completed" });
+});
+
+test("turns a Runtime child merge conflict into an explicit failed task", async () => {
+  const value = fixture("group-a");
+  const task = new CodingTaskService(value.registry, value.workspaces).admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    admittedAt: 20,
+  });
+  const runtime: CodingRuntimePort = {
+    async runCodingTask(input) {
+      await input.onStarted?.({
+        runtimeSessionId: "session-conflict",
+        runtimeRunId: "run-conflict",
+      });
+      return {
+        correlationId: task.taskId,
+        runtimeSessionId: "session-conflict",
+        runtimeRunId: "run-conflict",
+        runtimeTaskId: "runtime-task-conflict",
+        status: "completed",
+        resultText: "child change ready",
+        errorText: "",
+        childRuns: [{
+          runtimeRunId: "child-conflict",
+          status: "completed",
+          role: "isolated_write",
+          readOnly: false,
+          summary: "change ready",
+          receipt: { merge: { status: "proposed" } },
+        }],
+      };
+    },
+    async mergeCodingChild() {
+      throw new Error("repository changed; merge conflict");
+    },
+    async cancelCodingTask() {},
+  };
+  const scheduler = new CodingTaskScheduler({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    workerId: "scheduler-conflict",
+    leaseMs: 1_000,
+    executor: new TaskRunner({
+      registry: value.registry,
+      workspaces: value.workspaces,
+      runtime,
+      integration: new IntegrationCoordinator({
+        registry: value.registry,
+        runtime,
+        workerId: "integration-conflict",
+        leaseMs: 1_000,
+      }),
+    }),
+  });
+
+  await scheduler.tick(30);
+  await scheduler.stop();
+
+  expect(
+    value.workspaces.open(value.installation).getCodingTask(task.taskId),
+  ).toMatchObject({
+    status: "failed",
+    integrationState: "conflict",
+    errorText: "repository changed; merge conflict",
+  });
+  expect(value.registry.getCodingTaskSchedule(task.taskId)?.status).toBe("failed");
+});
+
+test("omits unbounded coding limits instead of inventing Runtime ceilings", async () => {
+  const value = fixture("group-a");
+  const unbounded = value.registry.updateAgent(
+    value.agent.agentId,
+    value.agent.revision,
+    {
+      limits: {
+        maxConcurrentTasks: null,
+        maxChildAgentsPerTask: null,
+        maxTaskRuntimeSeconds: null,
+        maxChildRuntimeSeconds: null,
+        maxToolCallsPerTask: null,
+      },
+    },
+  );
+  const task = new CodingTaskService(value.registry, value.workspaces).admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: unbounded,
+    codingWorkspace: value.codingWorkspace,
+    admittedAt: 20,
+  });
+  const calls: CodingRuntimeTaskInput[] = [];
+  const runtime: CodingRuntimePort = {
+    async runCodingTask(input) {
+      calls.push(input);
+      return {
+        correlationId: task.taskId,
+        runtimeSessionId: "session",
+        runtimeRunId: "run",
+        runtimeTaskId: "runtime-task",
+        status: "completed",
+        resultText: "done",
+        errorText: "",
+        childRuns: [],
+      };
+    },
+    async mergeCodingChild() {
+      throw new Error("no child merge expected");
+    },
+    async cancelCodingTask() {},
+  };
+  const runner = new TaskRunner({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    runtime,
+    integration: new IntegrationCoordinator({
+      registry: value.registry,
+      runtime,
+      workerId: "integration-a",
+      leaseMs: 1_000,
+    }),
+  });
+
+  const schedule = value.registry.claimCodingTask("worker", 30, 1_000)!;
+  const running = value.workspaces.open(value.installation).transitionCodingTask({
+    taskId: task.taskId,
+    expectedRevision: task.revision,
+    expectedStatus: "queued",
+    nextStatus: "running",
+    updatedAt: 30,
+    eventType: "test.claimed",
+    detail: {},
+  });
+  await runner.execute({
+    schedule,
+    installation: value.installation,
+    task: running,
+  });
+
+  expect(calls[0]?.limits).toEqual({});
+  expect(JSON.stringify(calls[0])).not.toContain("unbounded");
+});
+
+test("cancels a queued task immediately without invoking Runtime", () => {
+  const value = fixture("group-a");
+  const service = new CodingTaskService(value.registry, value.workspaces);
+  const task = service.admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    admittedAt: 20,
+  });
+
+  const cancelled = service.requestCancellation({
+    installation: value.installation,
+    taskId: task.taskId,
+    now: 25,
+  });
+
+  expect(cancelled).toMatchObject({ status: "cancelled", completedAt: 25 });
+  expect(value.registry.getCodingTaskSchedule(task.taskId)?.status).toBe(
+    "cancelled",
+  );
+});
+
+test("reclaims a running cancellation after its worker lease expires", () => {
+  const value = fixture("group-a");
+  const service = new CodingTaskService(value.registry, value.workspaces);
+  const task = service.admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    admittedAt: 20,
+  });
+  value.registry.claimCodingTask("old-worker", 30, 50);
+  value.workspaces.open(value.installation).transitionCodingTask({
+    taskId: task.taskId,
+    expectedRevision: task.revision,
+    expectedStatus: "queued",
+    nextStatus: "running",
+    updatedAt: 30,
+    eventType: "test.running",
+    detail: {},
+  });
+  service.requestCancellation({
+    installation: value.installation,
+    taskId: task.taskId,
+    now: 40,
+  });
+
+  expect(value.registry.claimCodingTask("new-worker", 79, 50)).toBeNull();
+  expect(value.registry.claimCodingTask("new-worker", 81, 50)).toMatchObject({
+    taskId: task.taskId,
+    status: "cancel_requested",
+    attemptCount: 2,
+    leaseOwner: "new-worker",
+  });
+});
+
+test("cancels one running Runtime submission exactly once", async () => {
+  const value = fixture("group-a");
+  const task = new CodingTaskService(value.registry, value.workspaces).admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    admittedAt: 20,
+  });
+  let releaseRun!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseRun = resolve;
+  });
+  const cancellations: string[] = [];
+  const runtime: CodingRuntimePort = {
+    async runCodingTask(input) {
+      await input.onStarted?.({
+        runtimeSessionId: "session-running",
+        runtimeRunId: "run-running",
+      });
+      await gate;
+      return {
+        correlationId: task.taskId,
+        runtimeSessionId: "session-running",
+        runtimeRunId: "run-running",
+        runtimeTaskId: "runtime-task-running",
+        status: "failed",
+        resultText: "",
+        errorText: "cancelled",
+        childRuns: [],
+      };
+    },
+    async mergeCodingChild() {
+      throw new Error("cancelled task must not integrate");
+    },
+    async cancelCodingTask(input) {
+      cancellations.push(input.operationId);
+      releaseRun();
+    },
+  };
+  const runner = new TaskRunner({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    runtime,
+    integration: new IntegrationCoordinator({
+      registry: value.registry,
+      runtime,
+      workerId: "integration-a",
+      leaseMs: 1_000,
+    }),
+    now: () => 40,
+  });
+  const scheduler = new CodingTaskScheduler({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    executor: runner,
+    workerId: "scheduler-a",
+    leaseMs: 90,
+    now: () => 35,
+  });
+  await scheduler.tick(30);
+  await waitUntil(
+    () =>
+      value.workspaces.open(value.installation).getCodingTask(task.taskId)
+        ?.parentRuntimeRunId !== "",
+  );
+
+  new CodingTaskService(value.registry, value.workspaces).requestCancellation({
+    installation: value.installation,
+    taskId: task.taskId,
+    now: 35,
+  });
+  await waitUntil(() => cancellations.length > 0);
+  await scheduler.stop();
+
+  expect(cancellations).toEqual([`voxloom:${task.taskId}:cancel`]);
+  expect(value.registry.getCodingTaskSchedule(task.taskId)?.status).toBe(
+    "cancelled",
+  );
+  expect(
+    value.workspaces.open(value.installation).getCodingTask(task.taskId)?.status,
+  ).toBe("cancelled");
+});
+
+test("restart closes a terminal local task without rerunning Runtime", async () => {
+  const value = fixture("group-a");
+  const task = new CodingTaskService(value.registry, value.workspaces).admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    admittedAt: 20,
+  });
+  value.registry.claimCodingTask("old-worker", 30, 50);
+  const store = value.workspaces.open(value.installation);
+  const running = store.transitionCodingTask({
+    taskId: task.taskId,
+    expectedRevision: task.revision,
+    expectedStatus: "queued",
+    nextStatus: "running",
+    updatedAt: 30,
+    eventType: "test.running",
+    detail: {},
+  });
+  store.transitionCodingTask({
+    taskId: task.taskId,
+    expectedRevision: running.revision,
+    expectedStatus: "running",
+    nextStatus: "completed",
+    updatedAt: 40,
+    eventType: "test.completed",
+    detail: {},
+    patch: {
+      resultText: "already integrated",
+      integrationState: "completed",
+      completedAt: 40,
+    },
+  });
+  let executions = 0;
+  const scheduler = new CodingTaskScheduler({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    workerId: "restarted-worker",
+    leaseMs: 50,
+    executor: {
+      async execute() {
+        executions += 1;
+        throw new Error("Runtime must not rerun a terminal local task");
+      },
+    },
+  });
+
+  await scheduler.tick(81);
+  await scheduler.stop();
+
+  expect(executions).toBe(0);
+  expect(value.registry.getCodingTaskSchedule(task.taskId)?.status).toBe(
+    "completed",
+  );
+});
+
+test("serializes child integration for one installation", async () => {
+  const value = fixture("group-a");
+  const calls: string[] = [];
+  let releaseFirst!: () => void;
+  const firstGate = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  const coordinator = new IntegrationCoordinator({
+    registry: value.registry,
+    runtime: {
+      async mergeCodingChild(input) {
+        calls.push(input.childRunId);
+        if (input.childRunId === "child-1") await firstGate;
+        return { status: "merged" };
+      },
+    },
+    workerId: "integration-a",
+    leaseMs: 1_000,
+    now: () => 50,
+  });
+  const child = (runtimeRunId: string) => ({
+    runtimeRunId,
+    status: "completed",
+    role: "isolated_write",
+    readOnly: false,
+    receipt: { merge: { status: "proposed" } },
+  });
+
+  const first = coordinator.integrate({
+    installationId: value.installation.installationId,
+    runtimeTaskId: "runtime-task-1",
+    children: [child("child-1")],
+  });
+  const second = coordinator.integrate({
+    installationId: value.installation.installationId,
+    runtimeTaskId: "runtime-task-2",
+    children: [child("child-2")],
+  });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  expect(calls).toEqual(["child-1"]);
+  releaseFirst();
+  expect((await first).state).toBe("completed");
+  expect((await second).state).toBe("completed");
+
+  expect(calls).toEqual(["child-1", "child-2"]);
+  expect(value.registry.count("coding_integration_leases")).toBe(0);
 });

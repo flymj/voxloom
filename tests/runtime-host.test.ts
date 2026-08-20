@@ -133,7 +133,15 @@ test(
       ],
     ];
     const gateway = new RecordingGateway(
-      new llmGateway.ScriptedCorpusGateway([...turns, ...turns]),
+      new llmGateway.ScriptedCorpusGateway([
+        ...turns,
+        ...turns,
+        [
+          { kind: "model.request.started", payload: { request_id: "task-answer" } },
+          { kind: "model.content.delta", payload: { delta: "任务完成。" } },
+          { kind: "model.stop", payload: { reason: "stop" } },
+        ],
+      ]),
     );
     const registry = Registry.open(paths.registryDb);
     const host = await RuntimeHost.start({
@@ -233,6 +241,35 @@ test(
         );
         expect(assistantRequests).not.toContain(forbidden);
       }
+      const taskRun = await host.runCodingTask({
+        taskId: "task-1",
+        correlationId: "task-1",
+        sessionScopeId: "coding-task:task-1",
+        workspaceId: "workspace-3",
+        instructionRevision: 1,
+        repositoryRoot: codingRoot,
+        instructions: [
+          "Use Runtime controls.",
+          "Use agent_task.spawn/list/wait/cancel for fan-out.",
+        ],
+        modelId: "fixture:model",
+        message: "请修改 README 并运行测试",
+        limits: { max_wall_seconds: 600, max_effects: 20 },
+      });
+      expect(taskRun).toMatchObject({
+        correlationId: "task-1",
+        status: "completed",
+        childRuns: [],
+      });
+      expect(taskRun.runtimeTaskId).toMatch(/^coding-run-/);
+      expect(
+        gateway.requests
+          .slice(6)
+          .some((request) =>
+            JSON.stringify(request.tool_schemas).includes("agent_task.spawn")
+          ),
+      ).toBe(true);
+      expect(registry.getRuntimeSession("coding-task:task-1", 1)).not.toBeNull();
 
       expect(
         await host.resolveIntent({
