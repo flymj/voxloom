@@ -25,7 +25,10 @@ import { Dispatcher } from "./dispatch/dispatcher.ts";
 import type { OutboundMessage } from "./domain.ts";
 import { materializeRuntimePack } from "./runtime/pack.ts";
 import { RuntimeHost, type RuntimeIdentity } from "./runtime/runtime-host.ts";
-import type { CredentialStore } from "./secrets/credential-store.ts";
+import {
+  redact,
+  type CredentialStore,
+} from "./secrets/credential-store.ts";
 import { Registry } from "./storage/registry.ts";
 
 export interface DoctorReport {
@@ -36,7 +39,7 @@ export interface DoctorReport {
   credentialFileMode: string;
   taskPack: "ready" | "failed";
   runtimePack: "ready" | "failed";
-  duplicateClientIds: string[];
+  duplicateClientIdCount: number;
   enabledConnections: number;
   runtime: RuntimeIdentity | { unavailable: true };
   voxloomSourceRevision: string;
@@ -49,13 +52,29 @@ export interface DoctorReport {
   };
   issues: string[];
   deepVerticalLoop?: "passed" | "failed";
+  runtimeOutputProjection?: "passed" | "failed";
+  messageLifecycle?: "passed" | "failed";
   runtimeMode?: "in_process";
 }
+
+export interface ConnectionReadinessReport {
+  ok: boolean;
+  duplicateClientIdCount: number;
+  enabledConnections: number;
+  issues: string[];
+}
+
+type DoctorLifecyclePhase = "reaction" | "stream-start" | "reaction-remove" | "stream-update" | "stream-final";
 
 class DoctorChannel implements ChannelAdapter {
   readonly sent: Array<{ target: MessageTarget; message: OutboundMessage }> = [];
   readonly starts: StreamStart[] = [];
   readonly updates: StreamUpdate[] = [];
+  readonly lifecycle: Array<{
+    inboundTransportEventId: string;
+    phase: DoctorLifecyclePhase;
+  }> = [];
+  readonly #streamEvents = new Map<string, string>();
 
   async connect(): Promise<void> {}
 
@@ -65,16 +84,42 @@ class DoctorChannel implements ChannelAdapter {
     return { reaction: true, streamingMessage: true, directSend: true };
   }
 
-  async react(_target: MessageTarget, _reaction: "👀"): Promise<void> {}
+  async react(target: MessageTarget, _reaction: "👀"): Promise<void> {
+    this.lifecycle.push({
+      inboundTransportEventId: target.inboundTransportEventId,
+      phase: "reaction",
+    });
+  }
 
-  async removeReaction(_target: MessageTarget, _reaction: "👀"): Promise<void> {}
+  async removeReaction(target: MessageTarget, _reaction: "👀"): Promise<void> {
+    this.lifecycle.push({
+      inboundTransportEventId: target.inboundTransportEventId,
+      phase: "reaction-remove",
+    });
+  }
 
   async startStream(input: StreamStart): Promise<void> {
     this.starts.push(input);
+    this.#streamEvents.set(
+      input.streamId,
+      input.target.inboundTransportEventId,
+    );
+    this.lifecycle.push({
+      inboundTransportEventId: input.target.inboundTransportEventId,
+      phase: "stream-start",
+    });
   }
 
   async updateStream(input: StreamUpdate): Promise<void> {
     this.updates.push(input);
+    const inboundTransportEventId = this.#streamEvents.get(input.streamId);
+    if (inboundTransportEventId === undefined) {
+      throw new Error("doctor stream update has no matching start");
+    }
+    this.lifecycle.push({
+      inboundTransportEventId,
+      phase: input.final ? "stream-final" : "stream-update",
+    });
   }
 
   health(): ChannelHealth {
@@ -194,7 +239,109 @@ function inspectModelCatalog(paths: VoxLoomPaths, issues: string[]): string {
   }
 }
 
-async function deepVerticalLoop(paths: VoxLoomPaths): Promise<RuntimeIdentity> {
+interface RawConnectionReadiness extends ConnectionReadinessReport {
+  redactionValues: string[];
+}
+
+function collectConnectionReadiness(
+  registry: Registry,
+  credentials: CredentialStore,
+): RawConnectionReadiness {
+  const issues: string[] = [];
+  const connections = registry.listConnections();
+  const enabledConnections = connections.filter((item) => item.enabled);
+  const seenClientIds = new Set<string>();
+  const duplicateClientIds = [...new Set(
+    connections.flatMap((connection) => {
+      if (seenClientIds.has(connection.clientId)) return [connection.clientId];
+      seenClientIds.add(connection.clientId);
+      return [];
+    }),
+  )];
+  if (duplicateClientIds.length > 0) issues.push("duplicate DingTalk ClientIDs");
+  const redactionValues = connections.flatMap((connection) => [
+    connection.clientId,
+    connection.robotCode,
+    connection.secretRef,
+  ]);
+  for (const connection of enabledConnections) {
+    try {
+      const credential = credentials.getDingTalkSecret(connection.secretRef);
+      redactionValues.push(credential.value);
+      if (credential.generation !== connection.secretGeneration) {
+        issues.push(`credential generation mismatch for ${connection.connectionId}`);
+      }
+    } catch {
+      issues.push(`credential unavailable for ${connection.connectionId}`);
+    }
+    if (connection.defaultAgentId !== null) {
+      const defaultAgent = registry.getAgent(connection.defaultAgentId);
+      if (defaultAgent === null || !defaultAgent.enabled) {
+        issues.push(
+          `configured default Agent is unavailable for connection ${connection.connectionId}`,
+        );
+      }
+    }
+    if (connection.streamingCardTemplateId === null) {
+      issues.push(
+        `streaming card template is not configured for connection ${connection.connectionId}`,
+      );
+    }
+  }
+  return {
+    ok: issues.length === 0,
+    duplicateClientIdCount: duplicateClientIds.length,
+    enabledConnections: enabledConnections.length,
+    issues,
+    redactionValues,
+  };
+}
+
+export function inspectConnectionReadiness(
+  registry: Registry,
+  credentials: CredentialStore,
+): ConnectionReadinessReport {
+  const { redactionValues, ...report } = collectConnectionReadiness(
+    registry,
+    credentials,
+  );
+  return redact(report, redactionValues) as ConnectionReadinessReport;
+}
+
+interface DeepVerticalLoopResult {
+  runtime: RuntimeIdentity;
+  runtimeOutputProjection: "passed";
+  messageLifecycle: "passed";
+}
+
+function assertLifecycle(
+  channel: DoctorChannel,
+  transportEventIds: readonly string[],
+): void {
+  for (const transportEventId of transportEventIds) {
+    const phases = channel.lifecycle
+      .filter((item) => item.inboundTransportEventId === transportEventId)
+      .map((item) => item.phase);
+    const reaction = phases.indexOf("reaction");
+    const streamStart = phases.indexOf("stream-start");
+    const reactionRemove = phases.indexOf("reaction-remove");
+    const streamFinal = phases.lastIndexOf("stream-final");
+    if (
+      reaction < 0 ||
+      streamStart <= reaction ||
+      reactionRemove <= streamStart ||
+      streamFinal <= reactionRemove ||
+      phases.filter((phase) => phase === "stream-start").length !== 1 ||
+      phases.filter((phase) => phase === "stream-final").length !== 1
+    ) {
+      throw new Error(
+        `deep message lifecycle is out of order for ${transportEventId}: ${phases.join(",")}`,
+      );
+    }
+  }
+}
+
+async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopResult> {
   mkdirSync(paths.root, { recursive: true });
   const deepRoot = mkdtempSync(join(paths.root, ".doctor-deep-"));
   const deepPaths = resolvePaths(deepRoot);
@@ -253,6 +400,7 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<RuntimeIdentity> {
       { conversationId: "doctor-group-b", name: "Doctor B", instruction: "B" },
     ];
     const inboxIds: string[] = [];
+    const transportEventIds: string[] = [];
     for (const [index, item] of questions.entries()) {
       registry.discover({
         provider: "dingtalk",
@@ -274,10 +422,12 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<RuntimeIdentity> {
         agent.agentId,
         null,
       );
+      const transportEventId = `doctor-event-${index}`;
+      transportEventIds.push(transportEventId);
       inboxIds.push(registry.acceptEvent({
         provider: "dingtalk",
         connectionId: "doctor-connection",
-        transportEventId: `doctor-event-${index}`,
+        transportEventId,
         conversationId: item.conversationId,
         conversationKind: "group",
         conversationTitle: item.conversationId,
@@ -326,7 +476,25 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<RuntimeIdentity> {
         `deep vertical loop did not preserve two isolated replies: ${JSON.stringify({ replies, runs, runtimeFailures })}`,
       );
     }
-    return runtime.identity();
+    const outputProjected = inboxIds.every((inboxId) => {
+      const effect = registry.getMessageEffect(inboxId);
+      return (
+        effect !== null &&
+        effect.runtimeCursor > 0 &&
+        effect.outputId !== "" &&
+        effect.outputDisposition === "accepted" &&
+        effect.cardState === "finalized"
+      );
+    });
+    if (!outputProjected) {
+      throw new Error("deep Runtime public output was not durably projected");
+    }
+    assertLifecycle(channel, transportEventIds);
+    return {
+      runtime: runtime.identity(),
+      runtimeOutputProjection: "passed",
+      messageLifecycle: "passed",
+    };
   } finally {
     if (runtime !== null) await runtime.close();
     registry.close();
@@ -340,37 +508,20 @@ export async function runDoctor(
   credentials: CredentialStore,
   deep: boolean,
 ): Promise<DoctorReport> {
-  const issues: string[] = [];
-  const connections = registry.listConnections();
-  const enabledConnections = connections.filter((item) => item.enabled);
-  const seenClientIds = new Set<string>();
-  const duplicateClientIds = [...new Set(
-    connections.flatMap((connection) => {
-      if (seenClientIds.has(connection.clientId)) return [connection.clientId];
-      seenClientIds.add(connection.clientId);
-      return [];
-    }),
-  )];
-  if (duplicateClientIds.length > 0) issues.push("duplicate DingTalk ClientIDs");
+  const connectionReadiness = collectConnectionReadiness(registry, credentials);
+  const issues = [...connectionReadiness.issues];
+  const diagnosticSecrets = connectionReadiness.redactionValues;
 
   let credentialFileMode = "not_created";
   if (existsSync(paths.credentialsFile)) {
     credentialFileMode = `0${(statSync(paths.credentialsFile).mode & 0o777).toString(8)}`;
     if (credentialFileMode !== "0600") issues.push("credential file mode is not 0600");
   }
-  for (const connection of enabledConnections) {
-    try {
-      const credential = credentials.getDingTalkSecret(connection.secretRef);
-      if (credential.generation !== connection.secretGeneration) {
-        issues.push(`credential generation mismatch for ${connection.connectionId}`);
-      }
-    } catch {
-      issues.push(`credential unavailable for ${connection.connectionId}`);
-    }
-  }
-
   const configuredRuntimeModel = inspectModelCatalog(paths, issues);
-  if (enabledConnections.length > 0 && configuredRuntimeModel === "not_configured") {
+  if (
+    connectionReadiness.enabledConnections > 0 &&
+    configuredRuntimeModel === "not_configured"
+  ) {
     issues.push("enabled channels require a configured Runtime model");
   }
   let taskPack: DoctorReport["taskPack"] = "ready";
@@ -384,10 +535,17 @@ export async function runDoctor(
   }
 
   let runtime: DoctorReport["runtime"] = { unavailable: true };
+  let runtimeOutputProjection: DoctorReport["runtimeOutputProjection"];
+  let messageLifecycle: DoctorReport["messageLifecycle"];
   if (deep) {
     try {
-      runtime = await deepVerticalLoop(paths);
+      const deepResult = await deepVerticalLoop(paths);
+      runtime = deepResult.runtime;
+      runtimeOutputProjection = deepResult.runtimeOutputProjection;
+      messageLifecycle = deepResult.messageLifecycle;
     } catch (error) {
+      runtimeOutputProjection = "failed";
+      messageLifecycle = "failed";
       issues.push(
         `deep vertical loop failed: ${error instanceof Error ? error.message : String(error)}`,
       );
@@ -415,8 +573,8 @@ export async function runDoctor(
     credentialFileMode,
     taskPack,
     runtimePack: taskPack,
-    duplicateClientIds,
-    enabledConnections: enabledConnections.length,
+    duplicateClientIdCount: connectionReadiness.duplicateClientIdCount,
+    enabledConnections: connectionReadiness.enabledConnections,
     runtime,
     voxloomSourceRevision: BUILD_INFO.voxloomSourceRevision,
     voxloomSourceDirty: BUILD_INFO.voxloomSourceDirty,
@@ -430,7 +588,9 @@ export async function runDoctor(
   };
   if (deep) {
     report.deepVerticalLoop = deepPassed ? "passed" : "failed";
+    report.runtimeOutputProjection = runtimeOutputProjection ?? "failed";
+    report.messageLifecycle = messageLifecycle ?? "failed";
     report.runtimeMode = "in_process";
   }
-  return report;
+  return redact(report, diagnosticSecrets) as DoctorReport;
 }
