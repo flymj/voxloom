@@ -1,0 +1,326 @@
+import { afterEach, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import type {
+  ChannelAdapter,
+  ChannelCapabilities,
+  ChannelHealth,
+  MessageTarget,
+  SendReceipt,
+  StreamStart,
+  StreamUpdate,
+} from "../src/channels/contracts.ts";
+import {
+  PROCESSING_CONTENT,
+  StreamDelivery,
+  type DeliveryScheduler,
+} from "../src/dispatch/stream-delivery.ts";
+import type { OutboundMessage, RunReceipt } from "../src/domain.ts";
+import { Registry } from "../src/storage/registry.ts";
+
+const fixtures: Array<{ root: string; registry: Registry }> = [];
+
+afterEach(() => {
+  for (const fixture of fixtures.splice(0)) {
+    fixture.registry.close();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+class ManualScheduler implements DeliveryScheduler {
+  readonly pending = new Map<number, () => void>();
+  #next = 1;
+
+  schedule(callback: () => void, _delayMs: number): number {
+    const handle = this.#next++;
+    this.pending.set(handle, callback);
+    return handle;
+  }
+
+  cancel(handle: unknown): void {
+    this.pending.delete(Number(handle));
+  }
+
+  async flush(): Promise<void> {
+    for (const [handle, callback] of [...this.pending]) {
+      this.pending.delete(handle);
+      callback();
+    }
+    await Promise.resolve();
+    await Promise.resolve();
+  }
+}
+
+class RecordingChannel implements ChannelAdapter {
+  readonly order: string[] = [];
+  readonly starts: StreamStart[] = [];
+  readonly updates: StreamUpdate[] = [];
+  failReaction = false;
+  failStart = false;
+
+  async connect(): Promise<void> {}
+  async disconnect(): Promise<void> {}
+  health(): ChannelHealth {
+    return { state: "ready", detail: "", updatedAt: 0 };
+  }
+  capabilities(): ChannelCapabilities {
+    return { reaction: true, streamingMessage: true, directSend: true };
+  }
+  async react(_target: MessageTarget, _reaction: "👀"): Promise<void> {
+    this.order.push("react");
+    if (this.failReaction) throw new Error("reaction token=secret-ticket");
+  }
+  async removeReaction(_target: MessageTarget, _reaction: "👀"): Promise<void> {
+    this.order.push("remove");
+  }
+  async startStream(input: StreamStart): Promise<void> {
+    this.order.push("start");
+    this.starts.push(input);
+    if (this.failStart) throw new Error("card access_token=secret-ticket");
+  }
+  async updateStream(input: StreamUpdate): Promise<void> {
+    this.order.push(input.final ? "final" : "update");
+    this.updates.push(input);
+  }
+  async send(_target: MessageTarget, _message: OutboundMessage): Promise<SendReceipt> {
+    throw new Error("plain send is not used by StreamDelivery");
+  }
+}
+
+function setup() {
+  const root = mkdtempSync(join(tmpdir(), "voxloom-stream-delivery-"));
+  const registry = Registry.open(join(root, "registry.sqlite"));
+  fixtures.push({ root, registry });
+  registry.createConnection({
+    connectionId: "c1",
+    displayName: "DingTalk",
+    clientId: "app-1",
+    robotCode: "robot-1",
+    secretRef: "dingtalk/c1",
+    secretGeneration: 1,
+  });
+  const inboxId = registry.acceptEvent({
+    provider: "dingtalk",
+    connectionId: "c1",
+    transportEventId: "msg-1",
+    conversationId: "conversation-1",
+    conversationKind: "direct",
+    conversationTitle: "",
+    senderId: "staff-1",
+    senderDisplayName: "Fly",
+    mentioned: false,
+    messageType: "text",
+    text: "你好",
+    occurredAt: 1,
+    receivedAt: 1,
+  }).inboxId;
+  const inbox = registry.getInbox(inboxId)!;
+  const channel = new RecordingChannel();
+  const scheduler = new ManualScheduler();
+  const delivery = () =>
+    new StreamDelivery({
+      registry,
+      channels: channel,
+      inbox,
+      templateId: "template-1",
+      contentKey: "content",
+      scheduler,
+    });
+  const run = (status: RunReceipt["status"], resultText: string): RunReceipt => ({
+    inboxId,
+    installationId: "installation-1",
+    runtimeSessionId: "session-1",
+    runtimeRunId: "run-1",
+    status,
+    resultText,
+    errorText: status === "failed" ? "internal secret" : "",
+  });
+  return { registry, inboxId, channel, scheduler, delivery, run };
+}
+
+test("creates one card, removes the reaction after delivery, and coalesces updates", async () => {
+  const fixture = setup();
+  const delivery = fixture.delivery();
+  await delivery.start();
+  await delivery.onOutput({ sequence: 1, outputId: "answer-1", occurredAt: 1, kind: "started" });
+  await delivery.onOutput({
+    sequence: 2,
+    outputId: "answer-1",
+    occurredAt: 2,
+    kind: "delta",
+    delta: "第",
+  });
+  await delivery.onOutput({
+    sequence: 3,
+    outputId: "answer-1",
+    occurredAt: 3,
+    kind: "delta",
+    delta: "一段",
+  });
+  await delivery.onOutput({
+    sequence: 4,
+    outputId: "answer-1",
+    occurredAt: 4,
+    kind: "delta",
+    delta: "第二段",
+  });
+
+  expect(fixture.channel.order).toEqual(["react", "start", "remove"]);
+  expect(fixture.channel.starts[0]?.content).toBe("第");
+  expect(fixture.channel.updates).toHaveLength(0);
+  await fixture.scheduler.flush();
+  await delivery.idle();
+  expect(fixture.channel.updates[0]).toMatchObject({
+    content: "第一段第二段",
+    full: true,
+    final: false,
+  });
+  expect(fixture.channel.updates[0]?.operationId).toMatch(
+    /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+  );
+
+  await delivery.onOutput({
+    sequence: 5,
+    outputId: "answer-1",
+    occurredAt: 5,
+    kind: "accepted",
+  });
+  expect(await delivery.finish(fixture.run("completed", "规范的最终答案"))).toEqual({
+    presented: true,
+  });
+  expect(fixture.channel.order).toEqual([
+    "react",
+    "start",
+    "remove",
+    "update",
+    "final",
+  ]);
+  expect(fixture.channel.updates.at(-1)).toMatchObject({
+    content: "规范的最终答案",
+    full: true,
+    final: true,
+    error: false,
+  });
+  const effect = fixture.registry.getMessageEffect(fixture.inboxId)!;
+  expect(effect.cardState).toBe("finalized");
+  expect(effect.reactionState).toBe("removed");
+});
+
+test("flushes at the character threshold with one provider operation in flight", async () => {
+  const fixture = setup();
+  const delivery = fixture.delivery();
+  await delivery.start();
+  await delivery.onOutput({ sequence: 1, outputId: "answer-1", occurredAt: 1, kind: "started" });
+  await delivery.onOutput({
+    sequence: 2,
+    outputId: "answer-1",
+    occurredAt: 2,
+    kind: "delta",
+    delta: "a",
+  });
+  await delivery.onOutput({
+    sequence: 3,
+    outputId: "answer-1",
+    occurredAt: 3,
+    kind: "delta",
+    delta: "b".repeat(256),
+  });
+
+  expect(fixture.channel.updates).toHaveLength(1);
+  expect(fixture.scheduler.pending.size).toBe(0);
+});
+
+test("discard resets visible content before a replacement candidate", async () => {
+  const fixture = setup();
+  const delivery = fixture.delivery();
+  await delivery.start();
+  await delivery.onOutput({ sequence: 1, outputId: "bad", occurredAt: 1, kind: "started" });
+  await delivery.onOutput({
+    sequence: 2,
+    outputId: "bad",
+    occurredAt: 2,
+    kind: "delta",
+    delta: "不应保留",
+  });
+  await delivery.onOutput({
+    sequence: 3,
+    outputId: "bad",
+    occurredAt: 3,
+    kind: "discarded",
+    reasonCode: "completion_gate",
+  });
+  await delivery.onOutput({ sequence: 4, outputId: "good", occurredAt: 4, kind: "started" });
+  await delivery.onOutput({
+    sequence: 5,
+    outputId: "good",
+    occurredAt: 5,
+    kind: "delta",
+    delta: "新答案",
+  });
+  await delivery.onOutput({ sequence: 6, outputId: "good", occurredAt: 6, kind: "accepted" });
+  await delivery.finish(fixture.run("completed", "新答案"));
+
+  expect(fixture.channel.updates[0]?.content).toBe(PROCESSING_CONTENT);
+  expect(fixture.channel.updates.every((item) => !item.content.includes("不应保留新答案"))).toBe(
+    true,
+  );
+  expect(fixture.channel.updates.at(-1)?.content).toBe("新答案");
+});
+
+test("restart resumes the persisted cursor and stable card identity", async () => {
+  const fixture = setup();
+  const first = fixture.delivery();
+  await first.start();
+  await first.onOutput({ sequence: 1, outputId: "answer", occurredAt: 1, kind: "started" });
+  await first.onOutput({
+    sequence: 2,
+    outputId: "answer",
+    occurredAt: 2,
+    kind: "delta",
+    delta: "一",
+  });
+  const stableId = fixture.channel.starts[0]!.streamId;
+
+  const resumed = fixture.delivery();
+  await resumed.start();
+  expect(resumed.afterSequence).toBe(2);
+  await resumed.onOutput({
+    sequence: 3,
+    outputId: "answer",
+    occurredAt: 3,
+    kind: "delta",
+    delta: "二",
+  });
+  await fixture.scheduler.flush();
+  await resumed.idle();
+
+  expect(fixture.channel.order.filter((item) => item === "react")).toHaveLength(1);
+  expect(fixture.channel.order.filter((item) => item === "start")).toHaveLength(1);
+  expect(fixture.channel.updates[0]?.streamId).toBe(stableId);
+  expect(fixture.channel.updates[0]?.content).toBe("一二");
+});
+
+test("reaction failures do not block delivery and card errors are persisted safely", async () => {
+  const fixture = setup();
+  fixture.channel.failReaction = true;
+  const delivery = fixture.delivery();
+  await delivery.start();
+  expect(fixture.registry.getMessageEffect(fixture.inboxId)?.reactionState).toBe("failed");
+
+  fixture.channel.failStart = true;
+  await delivery.onOutput({ sequence: 1, outputId: "answer", occurredAt: 1, kind: "started" });
+  await expect(
+    delivery.onOutput({
+      sequence: 2,
+      outputId: "answer",
+      occurredAt: 2,
+      kind: "delta",
+      delta: "内容",
+    }),
+  ).rejects.toThrow("card access_token=secret-ticket");
+  const effect = fixture.registry.getMessageEffect(fixture.inboxId)!;
+  expect(effect.cardState).toBe("failed");
+  expect(effect.lastError).not.toContain("secret-ticket");
+});

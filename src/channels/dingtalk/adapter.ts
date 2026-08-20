@@ -12,7 +12,6 @@ import type {
   ChannelHealth,
   MessageTarget,
   SendReceipt,
-  SendTarget,
   StreamStart,
   StreamUpdate,
 } from "../contracts.ts";
@@ -285,7 +284,7 @@ export class DingTalkAdapter implements ChannelAdapter {
     }
   }
 
-  async send(target: SendTarget, message: OutboundMessage): Promise<SendReceipt> {
+  async send(target: MessageTarget, message: OutboundMessage): Promise<SendReceipt> {
     const state = this.#activeState(target.connectionId);
     // The short-lived sessionWebhook has no stable-key delivery contract, so
     // it is validated during normalization but deliberately not retained or
@@ -293,12 +292,20 @@ export class DingTalkAdapter implements ChannelAdapter {
     // never repeated solely because this network send must be retried.
     const accessToken = await this.#accessToken(target.connectionId, state);
     try {
-      const providerMessageId = await this.#openApi.sendGroup({
-        accessToken,
-        robotCode: state.connection.robotCode,
-        conversationId: target.conversationId,
-        message,
-      });
+      const providerMessageId =
+        target.conversationKind === "direct"
+          ? await this.#openApi.sendDirect({
+              accessToken,
+              robotCode: state.connection.robotCode,
+              senderId: target.senderId,
+              message,
+            })
+          : await this.#openApi.sendGroup({
+              accessToken,
+              robotCode: state.connection.robotCode,
+              conversationId: target.conversationId,
+              message,
+            });
       return { providerMessageId, mode: "proactive" };
     } catch (error) {
       throw new Error(this.#redactError(error, state, [accessToken]));

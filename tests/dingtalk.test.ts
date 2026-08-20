@@ -201,6 +201,8 @@ test("persists a callback before ACK and uses durable proactive delivery", async
     {
       connectionId: "c1",
       conversationId: "cid-group-1",
+      conversationKind: "group",
+      senderId: "staff-1",
       inboundTransportEventId: "msg-1",
     },
     { format: "text", text: "处理好了" },
@@ -212,6 +214,7 @@ test("persists a callback before ACK and uses durable proactive delivery", async
 test("falls back to proactive delivery and caches access tokens", async () => {
   const client = new FakeStreamClient();
   const proactive: unknown[] = [];
+  const direct: unknown[] = [];
   const adapter = new DingTalkAdapter({
     credentials: {
       getDingTalkSecret: () => ({ value: "client-secret", generation: 1 }),
@@ -222,6 +225,10 @@ test("falls back to proactive delivery and caches access tokens", async () => {
         proactive.push(input);
         return `query-${proactive.length}`;
       },
+      sendDirect: async (input) => {
+        direct.push(input);
+        return "direct-query";
+      },
     }),
     clientFactory: () => client,
     now: () => 1_787_159_000_000,
@@ -231,6 +238,8 @@ test("falls back to proactive delivery and caches access tokens", async () => {
   const target = {
     connectionId: "c1",
     conversationId: "cid-group-1",
+    conversationKind: "group" as const,
+    senderId: "staff-1",
     inboundTransportEventId: "missing-capability",
   };
   expect((await adapter.send(target, { format: "markdown", text: "**完成**" })).mode).toBe(
@@ -240,9 +249,20 @@ test("falls back to proactive delivery and caches access tokens", async () => {
     { ...target, inboundTransportEventId: "another-message" },
     { format: "text", text: "完成" },
   );
+  await adapter.send(
+    {
+      ...target,
+      conversationId: "cid-direct-1",
+      conversationKind: "direct",
+      inboundTransportEventId: "direct-message",
+    },
+    { format: "text", text: "单聊完成" },
+  );
 
   expect(client.tokenReads).toBe(1);
   expect(proactive).toHaveLength(2);
+  expect(direct).toHaveLength(1);
+  expect(direct[0]).toMatchObject({ senderId: "staff-1" });
   expect(JSON.stringify(proactive)).not.toContain("client-secret");
 });
 
@@ -611,6 +631,8 @@ test("redacts credentials from access-token failures", async () => {
       {
         connectionId: "c1",
         conversationId: "cid-group-1",
+        conversationKind: "group",
+        senderId: "staff-1",
         inboundTransportEventId: "no-capability",
       },
       { format: "text", text: "hello" },

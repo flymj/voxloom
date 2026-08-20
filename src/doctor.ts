@@ -17,7 +17,6 @@ import type {
   ChannelHealth,
   MessageTarget,
   SendReceipt,
-  SendTarget,
   StreamStart,
   StreamUpdate,
 } from "./channels/contracts.ts";
@@ -54,7 +53,9 @@ export interface DoctorReport {
 }
 
 class DoctorChannel implements ChannelAdapter {
-  readonly sent: Array<{ target: SendTarget; message: OutboundMessage }> = [];
+  readonly sent: Array<{ target: MessageTarget; message: OutboundMessage }> = [];
+  readonly starts: StreamStart[] = [];
+  readonly updates: StreamUpdate[] = [];
 
   async connect(): Promise<void> {}
 
@@ -68,15 +69,19 @@ class DoctorChannel implements ChannelAdapter {
 
   async removeReaction(_target: MessageTarget, _reaction: "👀"): Promise<void> {}
 
-  async startStream(_input: StreamStart): Promise<void> {}
+  async startStream(input: StreamStart): Promise<void> {
+    this.starts.push(input);
+  }
 
-  async updateStream(_input: StreamUpdate): Promise<void> {}
+  async updateStream(input: StreamUpdate): Promise<void> {
+    this.updates.push(input);
+  }
 
   health(): ChannelHealth {
     return { state: "ready", detail: "doctor fixture", updatedAt: 0 };
   }
 
-  async send(target: SendTarget, message: OutboundMessage): Promise<SendReceipt> {
+  async send(target: MessageTarget, message: OutboundMessage): Promise<SendReceipt> {
     this.sent.push({ target, message });
     return {
       providerMessageId: `doctor:${this.sent.length}`,
@@ -234,6 +239,15 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<RuntimeIdentity> {
       secretRef: "doctor/unused",
       secretGeneration: 1,
     });
+    registry.configureConnection(
+      "doctor-connection",
+      {
+        defaultAgentId: null,
+        streamingCardTemplateId: "doctor-template",
+        streamingCardContentKey: "content",
+      },
+      1,
+    );
     const questions = [
       { conversationId: "doctor-group-a", name: "Doctor A", instruction: "A" },
       { conversationId: "doctor-group-b", name: "Doctor B", instruction: "B" },
@@ -281,9 +295,9 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<RuntimeIdentity> {
     const dispatcher = new Dispatcher({
       registry,
       runtime: {
-        run: async (input) => {
+        run: async (input, options) => {
           try {
-            return await runtime!.run(input);
+            return await runtime!.run(input, options);
           } catch (error) {
             runtimeFailures.push(
               error instanceof Error ? error.message : String(error),
@@ -299,7 +313,9 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<RuntimeIdentity> {
     });
     await dispatcher.tick(10);
     await dispatcher.tick(11);
-    const replies = channel.sent.map((item) => item.message.text);
+    const replies = channel.updates
+      .filter((item) => item.final)
+      .map((item) => item.content);
     if (
       replies.length !== 2 ||
       new Set(replies).size !== 2 ||

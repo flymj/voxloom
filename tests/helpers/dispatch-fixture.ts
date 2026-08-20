@@ -9,13 +9,13 @@ import type {
   ChannelHealth,
   MessageTarget,
   SendReceipt,
-  SendTarget,
   StreamStart,
   StreamUpdate,
 } from "../../src/channels/contracts.ts";
 import type { OutboundMessage } from "../../src/domain.ts";
 import type {
   GenericRunInput,
+  RuntimeRunOptions,
   RuntimeRunResult,
 } from "../../src/runtime/runtime-host.ts";
 import { Registry } from "../../src/storage/registry.ts";
@@ -31,14 +31,47 @@ afterEach(() => {
 
 export class FakeRuntime {
   readonly calls: GenericRunInput[] = [];
+  readonly cursors: number[] = [];
+  readonly submittedCorrelations = new Set<string>();
 
   constructor(private failuresRemaining = 0) {}
 
-  async run(input: GenericRunInput): Promise<RuntimeRunResult> {
+  async run(
+    input: GenericRunInput,
+    options: RuntimeRunOptions = {},
+  ): Promise<RuntimeRunResult> {
     this.calls.push(input);
+    this.cursors.push(options.afterSequence ?? 0);
+    this.submittedCorrelations.add(input.correlationId);
     if (this.failuresRemaining > 0) {
       this.failuresRemaining -= 1;
       throw new Error("fixture Runtime failure");
+    }
+    const events = [
+      {
+        sequence: 1,
+        outputId: `output:${input.correlationId}`,
+        occurredAt: 1,
+        kind: "started" as const,
+      },
+      {
+        sequence: 2,
+        outputId: `output:${input.correlationId}`,
+        occurredAt: 2,
+        kind: "delta" as const,
+        delta: `answer:${input.message}`,
+      },
+      {
+        sequence: 3,
+        outputId: `output:${input.correlationId}`,
+        occurredAt: 3,
+        kind: "accepted" as const,
+      },
+    ];
+    for (const event of events) {
+      if (event.sequence > (options.afterSequence ?? 0)) {
+        await options.onOutput?.(event);
+      }
     }
     return {
       correlationId: input.correlationId,
@@ -52,7 +85,11 @@ export class FakeRuntime {
 }
 
 export class FakeChannel implements ChannelAdapter {
-  readonly sent: Array<{ target: SendTarget; message: OutboundMessage }> = [];
+  readonly sent: Array<{ target: MessageTarget; message: OutboundMessage }> = [];
+  readonly reactions: MessageTarget[] = [];
+  readonly removals: MessageTarget[] = [];
+  readonly starts: StreamStart[] = [];
+  readonly updates: StreamUpdate[] = [];
   state: ChannelHealth["state"] = "ready";
 
   constructor(private failuresRemaining: number) {}
@@ -65,19 +102,27 @@ export class FakeChannel implements ChannelAdapter {
     return { reaction: true, streamingMessage: true, directSend: true };
   }
 
-  async react(_target: MessageTarget, _reaction: "👀"): Promise<void> {}
+  async react(target: MessageTarget, _reaction: "👀"): Promise<void> {
+    this.reactions.push(target);
+  }
 
-  async removeReaction(_target: MessageTarget, _reaction: "👀"): Promise<void> {}
+  async removeReaction(target: MessageTarget, _reaction: "👀"): Promise<void> {
+    this.removals.push(target);
+  }
 
-  async startStream(_input: StreamStart): Promise<void> {}
+  async startStream(input: StreamStart): Promise<void> {
+    this.starts.push(input);
+  }
 
-  async updateStream(_input: StreamUpdate): Promise<void> {}
+  async updateStream(input: StreamUpdate): Promise<void> {
+    this.updates.push(input);
+  }
 
   health(): ChannelHealth {
     return { state: this.state, detail: "fixture", updatedAt: 0 };
   }
 
-  async send(target: SendTarget, message: OutboundMessage): Promise<SendReceipt> {
+  async send(target: MessageTarget, message: OutboundMessage): Promise<SendReceipt> {
     this.sent.push({ target, message });
     if (this.failuresRemaining > 0) {
       this.failuresRemaining -= 1;
@@ -104,6 +149,15 @@ export function makeDispatchFixture(
     secretRef: "dingtalk/c1",
     secretGeneration: 1,
   });
+  registry.configureConnection(
+    "c1",
+    {
+      defaultAgentId: null,
+      streamingCardTemplateId: "template-1",
+      streamingCardContentKey: "content",
+    },
+    1,
+  );
   const runtime = new FakeRuntime(options.runtimeFailures ?? 0);
   const channel = new FakeChannel(options.failFirstSend === true ? 1 : 0);
   const event = (
@@ -111,12 +165,13 @@ export function makeDispatchFixture(
     transportEventId: string,
     mentioned: boolean,
     text = "question",
+    conversationKind: "group" | "direct" = "group",
   ) => ({
     provider: "dingtalk" as const,
     connectionId: "c1",
     transportEventId,
     conversationId,
-    conversationKind: "group" as const,
+    conversationKind,
     conversationTitle: conversationId,
     senderId: "user",
     senderDisplayName: "User",
@@ -165,6 +220,45 @@ export function makeDispatchFixture(
       return registry.acceptEvent(
         event(conversationId, transportEventId, true, text),
       ).inboxId;
+    },
+    acceptDirect(conversationId: string, transportEventId: string, text: string) {
+      return registry.acceptEvent(
+        event(conversationId, transportEventId, false, text, "direct"),
+      ).inboxId;
+    },
+    createDefaultAgent(
+      displayName = "Default Agent",
+      instructions = "Default instructions",
+    ) {
+      const agent = registry.createAgent({
+        displayName,
+        instructions,
+        modelId: "fixture:model",
+        capabilityPacks: ["assistant"],
+      });
+      const current = registry.getConnection("c1")!;
+      registry.configureConnection(
+        "c1",
+        {
+          defaultAgentId: agent.agentId,
+          streamingCardTemplateId: current.streamingCardTemplateId,
+          streamingCardContentKey: current.streamingCardContentKey,
+        },
+        current.revision,
+      );
+      return agent;
+    },
+    clearStreamingTemplate() {
+      const current = registry.getConnection("c1")!;
+      registry.configureConnection(
+        "c1",
+        {
+          defaultAgentId: current.defaultAgentId,
+          streamingCardTemplateId: null,
+          streamingCardContentKey: current.streamingCardContentKey,
+        },
+        current.revision,
+      );
     },
   };
 }

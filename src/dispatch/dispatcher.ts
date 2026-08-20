@@ -2,21 +2,32 @@ import type { ChannelAdapter } from "../channels/contracts.ts";
 import type { OutboundMessage, RunReceipt } from "../domain.ts";
 import type {
   GenericRunInput,
+  RuntimeRunOptions,
   RuntimeRunResult,
 } from "../runtime/runtime-host.ts";
 import {
   type InboxRecord,
   type Registry,
 } from "../storage/registry.ts";
+import {
+  SAFE_FAILURE_CONTENT,
+  StreamDelivery,
+} from "./stream-delivery.ts";
 
 const SETUP_HINT =
   "这个群还没有绑定 VoxLoom Agent。管理员可以先运行 voxloom group discovered，再用 voxloom group bind 完成绑定。";
+const DIRECT_UNAVAILABLE_HINT =
+  "暂时还没有为这个会话安排助手，请稍后再试，或请管理员先配置默认 Agent。";
+const STREAMING_SETUP_HINT =
+  "流式回复暂时还没有配置好，请管理员检查此通道的 AI 卡片模板设置。";
 const SETUP_HINT_WINDOW_MS = 24 * 60 * 60 * 1_000;
-const SAFE_FAILURE_REPLY = "这次没有顺利完成，请稍后再试。";
 const DEFAULT_POLL_MS = 250;
 
 export interface RuntimePort {
-  run(input: GenericRunInput): Promise<RuntimeRunResult>;
+  run(
+    input: GenericRunInput,
+    options?: RuntimeRunOptions,
+  ): Promise<RuntimeRunResult>;
 }
 
 export interface DispatcherDependencies {
@@ -38,7 +49,7 @@ function retryDelay(attemptCount: number): number {
 
 function outboundBody(run: RunReceipt): OutboundMessage {
   return {
-    text: run.status === "completed" ? run.resultText : SAFE_FAILURE_REPLY,
+    text: run.status === "completed" ? run.resultText : SAFE_FAILURE_CONTENT,
     format: "text",
   };
 }
@@ -119,10 +130,24 @@ export class Dispatcher {
       return;
     }
     try {
+      const inbox = this.#registry.getInbox(outbound.inboxId);
+      if (
+        inbox === null ||
+        (inbox.event.conversationKind !== "group" &&
+          inbox.event.conversationKind !== "direct")
+      ) {
+        this.#registry.deadLetterOutbound(
+          outbound.outboundId,
+          "outbound source conversation is unavailable",
+        );
+        return;
+      }
       const receipt = await this.#channels.send(
         {
           connectionId: outbound.connectionId,
           conversationId: outbound.conversationId,
+          conversationKind: inbox.event.conversationKind,
+          senderId: inbox.event.senderId,
           inboundTransportEventId: outbound.inboundTransportEventId,
         },
         outbound.body,
@@ -153,6 +178,26 @@ export class Dispatcher {
           displayName: event.conversationTitle || event.conversationId,
           seenAt: event.receivedAt,
         });
+      } else if (event.conversationKind === "direct") {
+        if (event.messageType === "unsupported" || event.text.trim() === "") {
+          this.#registry.discover({
+            provider: event.provider,
+            connectionId: event.connectionId,
+            conversationId: event.conversationId,
+            conversationKind: event.conversationKind,
+            displayName:
+              event.conversationTitle ||
+              event.senderDisplayName ||
+              event.conversationId,
+            seenAt: event.receivedAt,
+          });
+          this.#registry.completeInbox(inbox.inboxId);
+          return;
+        }
+        this.#registry.discoverAndInstallDirect(event);
+      } else {
+        this.#registry.completeInbox(inbox.inboxId);
+        return;
       }
 
       const installation = this.#registry.findInstallation(
@@ -161,8 +206,11 @@ export class Dispatcher {
         event.conversationId,
       );
       if (installation === null) {
+        const hint =
+          event.conversationKind === "direct"
+            ? DIRECT_UNAVAILABLE_HINT
+            : SETUP_HINT;
         if (
-          event.conversationKind === "group" &&
           this.#registry.claimSetupHint(
             event.provider,
             event.connectionId,
@@ -171,14 +219,7 @@ export class Dispatcher {
             SETUP_HINT_WINDOW_MS,
           )
         ) {
-          this.#registry.enqueueOutbound({
-            inboxId: inbox.inboxId,
-            connectionId: event.connectionId,
-            conversationId: event.conversationId,
-            inboundTransportEventId: event.transportEventId,
-            body: { text: SETUP_HINT, format: "text" },
-            availableAt: now,
-          });
+          this.#enqueuePlain(inbox, hint, now);
         }
         this.#registry.completeInbox(inbox.inboxId);
         return;
@@ -190,8 +231,7 @@ export class Dispatcher {
         return;
       }
       if (
-        event.conversationKind !== "group" ||
-        !event.mentioned ||
+        (event.conversationKind === "group" && !event.mentioned) ||
         event.messageType === "unsupported" ||
         event.text.trim() === ""
       ) {
@@ -199,17 +239,49 @@ export class Dispatcher {
         return;
       }
 
+      const connection = this.#registry.getConnection(event.connectionId);
+      if (connection === null || !connection.enabled) {
+        this.#registry.completeInbox(inbox.inboxId);
+        return;
+      }
+      const capabilities = this.#channels.capabilities(event.connectionId);
+      if (
+        connection.streamingCardTemplateId === null ||
+        !capabilities.streamingMessage ||
+        (event.conversationKind === "direct" && !capabilities.directSend)
+      ) {
+        this.#enqueuePlain(inbox, STREAMING_SETUP_HINT, now);
+        this.#registry.completeInbox(inbox.inboxId);
+        return;
+      }
+
+      const delivery = new StreamDelivery({
+        registry: this.#registry,
+        channels: this.#channels,
+        inbox,
+        templateId: connection.streamingCardTemplateId,
+        contentKey: connection.streamingCardContentKey,
+        reactionEnabled: capabilities.reaction,
+      });
+      await delivery.start();
+
       let run = this.#registry.getRun(inbox.inboxId);
       if (run === null || run.status === "running") {
-        const result = await this.#runtime.run({
-          correlationId: inbox.inboxId,
-          sessionScopeId: installation.installationId,
-          workspaceId: installation.workspaceId,
-          instructionRevision: installation.revision,
-          instructions: [agent.instructions],
-          modelId: agent.modelId,
-          message: event.text,
-        });
+        const result = await this.#runtime.run(
+          {
+            correlationId: inbox.inboxId,
+            sessionScopeId: installation.installationId,
+            workspaceId: installation.workspaceId,
+            instructionRevision: installation.revision,
+            instructions: [agent.instructions],
+            modelId: agent.modelId,
+            message: event.text,
+          },
+          {
+            afterSequence: delivery.afterSequence,
+            onOutput: async (output) => await delivery.onOutput(output),
+          },
+        );
         run = this.#registry.recordRun({
           inboxId: inbox.inboxId,
           installationId: installation.installationId,
@@ -220,11 +292,32 @@ export class Dispatcher {
           errorText: result.errorText,
         });
       }
-      this.#enqueueRunResult(inbox, run, now);
+      const presentation = await delivery.finish(run);
+      if (!presentation.presented) this.#enqueueRunResult(inbox, run, now);
+      else this.#registry.completeInbox(inbox.inboxId);
     } catch (error) {
       if (inbox.attemptCount >= this.#maxAttempts) {
         const terminal = this.#terminalFailure(inbox, error);
-        this.#enqueueRunResult(inbox, terminal, now);
+        let presented = false;
+        const connection = this.#registry.getConnection(event.connectionId);
+        if (connection !== null && connection.streamingCardTemplateId !== null) {
+          try {
+            const capabilities = this.#channels.capabilities(event.connectionId);
+            const recovery = new StreamDelivery({
+              registry: this.#registry,
+              channels: this.#channels,
+              inbox,
+              templateId: connection.streamingCardTemplateId,
+              contentKey: connection.streamingCardContentKey,
+              reactionEnabled: capabilities.reaction,
+            });
+            presented = (await recovery.finish(terminal)).presented;
+          } catch {
+            presented = false;
+          }
+        }
+        if (presented) this.#registry.completeInbox(inbox.inboxId);
+        else this.#enqueueRunResult(inbox, terminal, now);
       } else {
         this.#registry.retryInbox(
           inbox.inboxId,
@@ -259,14 +352,18 @@ export class Dispatcher {
   }
 
   #enqueueRunResult(inbox: InboxRecord, run: RunReceipt, now: number): void {
+    this.#enqueuePlain(inbox, outboundBody(run).text, now);
+    this.#registry.completeInbox(inbox.inboxId);
+  }
+
+  #enqueuePlain(inbox: InboxRecord, text: string, now: number): void {
     this.#registry.enqueueOutbound({
       inboxId: inbox.inboxId,
       connectionId: inbox.event.connectionId,
       conversationId: inbox.event.conversationId,
       inboundTransportEventId: inbox.event.transportEventId,
-      body: outboundBody(run),
+      body: { text, format: "text" },
       availableAt: now,
     });
-    this.#registry.completeInbox(inbox.inboxId);
   }
 }

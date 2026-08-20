@@ -67,7 +67,7 @@ export interface ChannelHealth {
 export interface ChannelAdapter extends StreamedMessagePort {
   connect(connection: ChannelConnection): Promise<void>;
   disconnect(connectionId: string): Promise<void>;
-  send(target: SendTarget, message: OutboundMessage): Promise<SendReceipt>;
+  send(target: MessageTarget, message: OutboundMessage): Promise<SendReceipt>;
   health(connectionId: string): ChannelHealth;
 }
 

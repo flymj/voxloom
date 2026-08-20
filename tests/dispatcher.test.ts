@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { Dispatcher } from "../src/dispatch/dispatcher.ts";
 import { makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
 
-test("one connection routes two groups to one Runtime run each", async () => {
+test("one connection streams two explicitly bound group mentions", async () => {
   const fixture = makeDispatchFixture();
   const a = fixture.bind("group-a", "Agent A", "Instruction A");
   const b = fixture.bind("group-b", "Agent B", "Instruction B");
@@ -25,7 +25,9 @@ test("one connection routes two groups to one Runtime run each", async () => {
     [a.installationId, "Instruction A"],
     [b.installationId, "Instruction B"],
   ]);
-  expect(fixture.channel.sent).toHaveLength(2);
+  expect(fixture.channel.starts).toHaveLength(2);
+  expect(fixture.channel.updates.filter((update) => update.final)).toHaveLength(2);
+  expect(fixture.channel.sent).toHaveLength(0);
 });
 
 test("unbound and non-mentioned group events never reach Runtime", async () => {
@@ -39,63 +41,82 @@ test("unbound and non-mentioned group events never reach Runtime", async () => {
   await dispatcher.tick();
 
   expect(fixture.runtime.calls).toHaveLength(0);
+  expect(fixture.channel.starts).toHaveLength(0);
 });
 
-test("outbound retry uses the persisted answer without rerunning Runtime", async () => {
-  const fixture = makeDispatchFixture({ failFirstSend: true });
+test("duplicate callbacks create one Runtime submission and one logical card", async () => {
+  const fixture = makeDispatchFixture();
   fixture.bind("group-a", "Agent", "Instruction");
+  fixture.acceptMention("group-a", "event-a", "question");
   fixture.acceptMention("group-a", "event-a", "question");
   const dispatcher = new Dispatcher(fixture.dependencies);
 
   await dispatcher.tick(1_000);
-  await dispatcher.tick(2_000);
 
-  expect(fixture.runtime.calls).toHaveLength(1);
-  expect(fixture.channel.sent).toHaveLength(2);
+  expect(fixture.runtime.submittedCorrelations.size).toBe(1);
+  expect(fixture.channel.starts).toHaveLength(1);
+  expect(fixture.channel.updates.filter((update) => update.final)).toHaveLength(1);
 });
 
-test("defers outbound without consuming attempts while its connection is unavailable", async () => {
+test("rejects a missing streaming-card configuration before Runtime", async () => {
   const fixture = makeDispatchFixture();
   fixture.bind("group-a", "Agent", "Instruction");
-  const inboxId = fixture.acceptMention("group-a", "event-a", "question");
-  fixture.channel.state = "connecting";
+  fixture.clearStreamingTemplate();
+  fixture.acceptMention("group-a", "event-a", "question");
   const dispatcher = new Dispatcher(fixture.dependencies);
 
   await dispatcher.tick(1_000);
 
-  expect(fixture.runtime.calls).toHaveLength(1);
-  expect(fixture.channel.sent).toHaveLength(0);
-  expect(fixture.registry.getOutboundByInbox(inboxId)).toMatchObject({
-    status: "retry",
-    attemptCount: 0,
-  });
-
-  fixture.channel.state = "ready";
-  await dispatcher.tick(2_000);
-
-  expect(fixture.runtime.calls).toHaveLength(1);
+  expect(fixture.runtime.calls).toHaveLength(0);
   expect(fixture.channel.sent).toHaveLength(1);
+  expect(fixture.channel.sent[0]?.message.text).toContain("流式回复");
 });
 
-test("reclaims an expired processing lease and reuses a persisted run", async () => {
+test("auto-installs and runs an unmentioned direct conversation", async () => {
   const fixture = makeDispatchFixture();
-  const installation = fixture.bind("group-a", "Agent", "Instruction");
-  const inboxId = fixture.acceptMention("group-a", "event-a", "question");
-  fixture.registry.claimInbox("crashed-worker", 0, 10);
-  fixture.registry.recordRun({
-    inboxId,
-    installationId: installation.installationId,
-    runtimeSessionId: "session-1",
-    runtimeRunId: "run-1",
-    status: "completed",
-    resultText: "persisted answer",
-    errorText: "",
-  });
+  const agent = fixture.createDefaultAgent();
+  fixture.acceptDirect("direct-a", "event-a", "直接问问题");
 
-  await new Dispatcher(fixture.dependencies).tick(20);
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  const installation = fixture.registry.findInstallation("dingtalk", "c1", "direct-a");
+  expect(installation?.agentId).toBe(agent.agentId);
+  expect(fixture.runtime.calls).toHaveLength(1);
+  expect(fixture.channel.starts[0]?.target.conversationKind).toBe("direct");
+  expect(fixture.channel.reactions).toHaveLength(1);
+  expect(fixture.channel.removals).toHaveLength(1);
+});
+
+test("sends one polite direct reply when no default Agent is configured", async () => {
+  const fixture = makeDispatchFixture();
+  fixture.acceptDirect("direct-a", "event-a", "有人吗");
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
 
   expect(fixture.runtime.calls).toHaveLength(0);
-  expect(fixture.channel.sent[0]?.message.text).toBe("persisted answer");
+  expect(fixture.channel.starts).toHaveLength(0);
+  expect(fixture.channel.sent).toHaveLength(1);
+  expect(fixture.channel.sent[0]?.message.text).toContain(
+    "暂时还没有为这个会话安排助手",
+  );
+});
+
+test("keeps direct installations, workspaces, and Runtime scopes isolated", async () => {
+  const fixture = makeDispatchFixture();
+  fixture.createDefaultAgent();
+  fixture.acceptDirect("direct-a", "event-a", "问题 A");
+  fixture.acceptDirect("direct-b", "event-b", "问题 B");
+  const dispatcher = new Dispatcher(fixture.dependencies);
+
+  await dispatcher.tick(1_000);
+  await dispatcher.tick(1_001);
+
+  const a = fixture.registry.findInstallation("dingtalk", "c1", "direct-a")!;
+  const b = fixture.registry.findInstallation("dingtalk", "c1", "direct-b")!;
+  expect(a.installationId).not.toBe(b.installationId);
+  expect(a.workspaceId).not.toBe(b.workspaceId);
+  expect(new Set(fixture.runtime.calls.map((call) => call.sessionScopeId)).size).toBe(2);
+  expect(fixture.channel.starts).toHaveLength(2);
 });
 
 test("turns the final Runtime failure into one safe persisted reply", async () => {
@@ -113,4 +134,5 @@ test("turns the final Runtime failure into one safe persisted reply", async () =
   expect(fixture.channel.sent.map((item) => item.message.text)).toEqual([
     "这次没有顺利完成，请稍后再试。",
   ]);
+  expect(fixture.channel.removals).toHaveLength(1);
 });
