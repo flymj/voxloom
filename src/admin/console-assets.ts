@@ -4,39 +4,326 @@ export const CONSOLE_HTML = `<!doctype html>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="light">
-  <title>VoxLoom · Operations Loom</title>
+  <meta name="theme-color" content="#f2efe4">
+  <title>VoxLoom · 本地操作台</title>
   <link rel="stylesheet" href="/assets/console.css">
 </head>
 <body>
-  <main id="app" aria-live="polite">
-    <h1>VoxLoom</h1>
-    <p>正在连接本地操作台…</p>
-  </main>
+  <a class="skip-link" href="#content">跳到主要内容</a>
+  <div class="app-shell">
+    <aside class="thread-rail" aria-label="主要导航">
+      <div class="brand-lockup" aria-label="VoxLoom">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span><strong>Vox</strong><em>Loom</em></span>
+      </div>
+      <nav class="primary-nav">
+        <button type="button" class="nav-item is-active" data-view="overview"><span>01</span>概览</button>
+        <button type="button" class="nav-item" data-view="agents"><span>02</span>Agents</button>
+        <button type="button" class="nav-item" data-view="channels"><span>03</span>渠道与会话</button>
+        <button type="button" class="nav-item" data-view="installations"><span>04</span>会话实例</button>
+        <button type="button" class="nav-item" data-view="knowledge"><span>05</span>知识</button>
+        <button type="button" class="nav-item" data-view="workspaces"><span>06</span>编程空间</button>
+        <button type="button" class="nav-item" data-view="tasks"><span>07</span>任务</button>
+      </nav>
+      <div class="rail-foot"><span class="rail-rule" aria-hidden="true"></span><p>LOCAL / SINGLE BINARY</p></div>
+    </aside>
+    <section class="workbench">
+      <header class="topbar">
+        <button type="button" class="menu-button" data-action="toggle-menu" aria-label="打开导航" aria-expanded="false">菜单</button>
+        <div class="crumb"><span>VOXLOOM</span><b aria-hidden="true">/</b><strong id="crumb-label">概览</strong></div>
+        <div class="connection-state" id="connection-state"><i aria-hidden="true"></i><span>正在连接</span></div>
+        <button type="button" class="icon-button" data-action="refresh" aria-label="刷新当前页面">↻</button>
+      </header>
+      <main id="content" tabindex="-1" aria-busy="true">
+        <section class="loading-state" aria-label="正在加载"><div class="loom-loader" aria-hidden="true"><i></i><i></i><i></i><i></i></div><p>正在连接本地操作台…</p></section>
+      </main>
+    </section>
+  </div>
+  <dialog id="editor" aria-labelledby="editor-title">
+    <div class="dialog-shell">
+      <header class="dialog-head"><div><p class="eyebrow" id="editor-kicker">编辑</p><h2 id="editor-title">设置</h2></div><button type="button" class="dialog-close" data-action="close-dialog" aria-label="关闭">×</button></header>
+      <div id="editor-body"></div>
+    </div>
+  </dialog>
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+  <div class="sr-only" id="live-region" aria-live="polite"></div>
   <script type="module" src="/assets/console.js"></script>
 </body>
 </html>`;
 
 export const CONSOLE_CSS = `
-:root { color: #1d211b; background: #f2efe5; font-family: Georgia, serif; }
-body { margin: 0; min-height: 100vh; }
-#app { max-width: 76rem; margin: 0 auto; padding: 4rem 2rem; }
-h1 { font-size: clamp(3rem, 8vw, 7rem); margin: 0; letter-spacing: -.06em; }
-p { font-family: ui-monospace, monospace; }
+:root {
+  --paper: #f2efe4; --paper-deep: #e7e1d2; --ink: #191d1a; --ink-soft: #535a53;
+  --ink-faint: #7b8078; --cobalt: #1547d1; --cobalt-dark: #0a2b89; --acid: #d8ff43;
+  --rust: #b8462d; --green: #247449; --line: rgba(25, 29, 26, .18);
+  --panel: rgba(255, 253, 246, .68); --display: "Iowan Old Style", "Baskerville", "Times New Roman", serif;
+  --sans: "Avenir Next", "Gill Sans", "Trebuchet MS", sans-serif; --mono: "SFMono-Regular", "Cascadia Mono", "Liberation Mono", monospace;
+  --rail: 15.5rem; color: var(--ink); background: var(--paper); font-family: var(--sans); font-synthesis: none;
+}
+* { box-sizing: border-box; }
+html { min-width: 20rem; overflow-x: clip; background: var(--paper); scroll-behavior: smooth; }
+body { margin: 0; min-height: 100vh; overflow-x: clip; background: linear-gradient(90deg, transparent 0, transparent calc(var(--rail) - 1px), rgba(25,29,26,.08) var(--rail), transparent calc(var(--rail) + 1px)), radial-gradient(circle at 82% 4%, rgba(216,255,67,.18), transparent 24rem), var(--paper); }
+button, input, select, textarea { font: inherit; }
+button { color: inherit; }
+button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, a:focus-visible { outline: 3px solid var(--acid); outline-offset: 3px; }
+.skip-link { position: fixed; z-index: 100; left: 1rem; top: 1rem; transform: translateY(-220%); padding: .8rem 1rem; color: white; background: var(--cobalt-dark); }
+.skip-link:focus-visible { transform: translateY(0); }
+.sr-only { position: absolute !important; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
+.app-shell { min-height: 100vh; display: grid; grid-template-columns: var(--rail) minmax(0, 1fr); }
+.thread-rail { position: sticky; top: 0; height: 100vh; padding: 2.25rem 1.5rem 1.5rem; display: flex; flex-direction: column; border-right: 1px solid var(--line); background: rgba(242,239,228,.82); backdrop-filter: blur(14px); z-index: 20; }
+.brand-lockup { display: flex; align-items: center; gap: .85rem; margin-bottom: 3.25rem; font-family: var(--display); font-size: 1.45rem; letter-spacing: -.04em; }
+.brand-lockup strong { font-weight: 700; } .brand-lockup em { color: var(--cobalt); font-weight: 400; }
+.brand-mark { width: 2.25rem; height: 2.25rem; display: grid; grid-template-columns: repeat(3, 1fr); gap: 3px; padding: 5px; border: 1px solid var(--ink); transform: rotate(2deg); }
+.brand-mark i { display: block; background: var(--ink); } .brand-mark i:nth-child(2) { background: var(--cobalt); transform: translateY(4px); } .brand-mark i:nth-child(3) { background: var(--acid); border: 1px solid var(--ink); transform: translateY(-2px); }
+.primary-nav { display: grid; gap: .25rem; }
+.nav-item { width: 100%; border: 0; border-left: 2px solid transparent; background: transparent; padding: .7rem; display: grid; grid-template-columns: 2.2rem 1fr; align-items: center; text-align: left; color: var(--ink-soft); cursor: pointer; font-size: .93rem; }
+.nav-item span { font-family: var(--mono); font-size: .65rem; color: var(--ink-faint); } .nav-item:hover { color: var(--cobalt); }
+.nav-item.is-active { color: var(--ink); border-color: var(--cobalt); background: linear-gradient(90deg, rgba(21,71,209,.1), transparent); font-weight: 650; } .nav-item.is-active span { color: var(--cobalt); }
+.rail-foot { margin-top: auto; } .rail-rule { display: block; height: 2px; background: linear-gradient(90deg, var(--cobalt) 0 56%, var(--acid) 56% 71%, var(--ink) 71%); }
+.rail-foot p { margin: .7rem 0 0; font: .58rem/1.5 var(--mono); letter-spacing: .12em; color: var(--ink-faint); }
+.workbench { min-width: 0; overflow-x: clip; }
+.topbar { height: 5.25rem; padding: 0 clamp(1.25rem, 3vw, 3.5rem); display: flex; align-items: center; gap: 1rem; border-bottom: 1px solid var(--line); position: sticky; top: 0; background: rgba(242,239,228,.9); backdrop-filter: blur(18px); z-index: 15; }
+.crumb { min-width: 0; display: flex; align-items: baseline; gap: .65rem; white-space: nowrap; overflow: hidden; }
+.crumb span { font: .65rem var(--mono); letter-spacing: .14em; color: var(--cobalt); } .crumb b { color: var(--line); } .crumb strong { overflow: hidden; text-overflow: ellipsis; font: 500 .9rem var(--sans); }
+.connection-state { margin-left: auto; display: inline-flex; align-items: center; gap: .55rem; font: .68rem var(--mono); letter-spacing: .04em; color: var(--ink-soft); }
+.connection-state i { width: .55rem; height: .55rem; border: 1px solid var(--ink); border-radius: 50%; background: var(--paper-deep); }
+.connection-state.is-live i { background: var(--acid); box-shadow: 0 0 0 4px rgba(216,255,67,.18); } .connection-state.is-stale i { background: var(--rust); }
+.icon-button, .menu-button { border: 1px solid var(--line); background: transparent; cursor: pointer; min-height: 2.35rem; }
+.icon-button { width: 2.35rem; border-radius: 50%; font-size: 1.15rem; } .icon-button:hover { border-color: var(--cobalt); color: var(--cobalt); transform: rotate(15deg); }
+.menu-button { display: none; padding: .5rem .8rem; font-size: .75rem; }
+#content { max-width: 98rem; min-height: calc(100vh - 5.25rem); padding: clamp(2rem, 5vw, 5rem) clamp(1.25rem, 4vw, 4.75rem) 5rem; }
+.page-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2rem; align-items: end; margin-bottom: clamp(2.2rem, 5vw, 4.5rem); animation: rise .45s ease both; }
+.eyebrow { margin: 0 0 .8rem; color: var(--cobalt); font: .67rem/1.3 var(--mono); letter-spacing: .14em; text-transform: uppercase; }
+.page-head h1 { margin: 0; max-width: 18ch; font: 500 clamp(2.6rem, 6vw, 6.3rem)/.86 var(--display); letter-spacing: -.065em; } .page-head h1 em { color: var(--cobalt); font-weight: 400; }
+.page-intro { max-width: 38rem; margin: 1.5rem 0 0; color: var(--ink-soft); font-size: 1rem; line-height: 1.65; }
+.head-actions { display: flex; flex-wrap: wrap; gap: .65rem; justify-content: flex-end; }
+.primary-button, .secondary-button, .quiet-button, .danger-button { border: 1px solid var(--ink); min-height: 2.7rem; padding: .7rem 1rem; cursor: pointer; font-weight: 650; transition: transform .18s ease, box-shadow .18s ease, background .18s ease; }
+.primary-button { color: white; background: var(--cobalt); border-color: var(--cobalt); box-shadow: .28rem .28rem 0 var(--ink); } .primary-button:hover { transform: translate(-2px,-2px); box-shadow: .42rem .42rem 0 var(--ink); }
+.secondary-button { background: var(--acid); } .quiet-button { background: transparent; border-color: var(--line); } .quiet-button:hover { color: var(--cobalt); border-color: var(--cobalt); }
+.danger-button { color: var(--rust); border-color: rgba(184,70,45,.45); background: transparent; } .danger-button:hover { color: white; background: var(--rust); }
+.small-button { min-height: 2.15rem; padding: .45rem .7rem; font-size: .75rem; box-shadow: none; } button:disabled { cursor: not-allowed; opacity: .45; transform: none !important; box-shadow: none !important; }
+.metric-weave { display: grid; grid-template-columns: repeat(12, 1fr); border-top: 1px solid var(--ink); border-left: 1px solid var(--line); margin-bottom: 3rem; }
+.metric { min-height: 10rem; padding: 1.2rem; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); background: var(--panel); display: flex; flex-direction: column; justify-content: space-between; }
+.metric:nth-child(1), .metric:nth-child(2), .metric:nth-child(3), .metric:nth-child(4) { grid-column: span 3; } .metric:nth-child(2), .metric:nth-child(4) { transform: translateY(1rem); }
+.metric label { color: var(--ink-soft); font: .66rem var(--mono); letter-spacing: .08em; text-transform: uppercase; } .metric strong { font: 500 clamp(2.8rem, 5vw, 5.2rem)/.8 var(--display); letter-spacing: -.06em; } .metric small { color: var(--ink-faint); }
+.metric.is-alert { background: rgba(184,70,45,.08); } .metric.is-good strong { color: var(--green); }
+.next-step { margin: 4rem 0 3.5rem; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2rem; padding: 1.5rem; border: 1px solid var(--ink); background: var(--cobalt); color: white; box-shadow: .7rem .7rem 0 var(--acid); }
+.next-step .eyebrow { color: var(--acid); } .next-step h2 { margin: 0; font: 500 clamp(1.8rem, 4vw, 3.6rem)/1 var(--display); letter-spacing: -.04em; } .next-step p { margin: .8rem 0 0; color: rgba(255,255,255,.76); line-height: 1.55; } .next-step .secondary-button { align-self: end; }
+.section-label { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; margin: 3rem 0 1rem; padding-bottom: .65rem; border-bottom: 1px solid var(--ink); } .section-label h2 { margin: 0; font: 500 1.45rem var(--display); letter-spacing: -.025em; } .section-label span { color: var(--ink-faint); font: .65rem var(--mono); }
+.object-list { display: grid; gap: .8rem; }
+.object-card { position: relative; display: grid; grid-template-columns: minmax(12rem, 1.2fr) minmax(12rem, 1fr) auto; gap: 1.5rem; align-items: center; padding: 1.2rem 1.25rem; border: 1px solid var(--line); border-left: 4px solid var(--ink); background: var(--panel); animation: rise .35s ease both; }
+.object-card:hover { border-color: rgba(21,71,209,.42); } .object-card.is-disabled { opacity: .68; border-left-color: var(--ink-faint); } .object-card.is-degraded, .object-card.is-failed { border-left-color: var(--rust); } .object-card.is-ready, .object-card.is-active, .object-card.is-completed { border-left-color: var(--green); } .object-card.is-running { border-left-color: var(--cobalt); }
+.object-title { min-width: 0; } .object-title h3 { margin: 0 0 .35rem; font: 600 1.25rem/1.15 var(--display); letter-spacing: -.02em; overflow-wrap: anywhere; } .object-title p, .object-meta p { margin: .25rem 0; color: var(--ink-soft); font-size: .78rem; line-height: 1.45; overflow-wrap: anywhere; }
+.mono { font-family: var(--mono) !important; font-size: .69rem !important; } .card-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .45rem; }
+.chip-row { display: flex; flex-wrap: wrap; gap: .35rem; margin-top: .65rem; } .chip, .state-pill { display: inline-flex; align-items: center; gap: .35rem; border: 1px solid var(--line); padding: .28rem .5rem; font: .62rem var(--mono); letter-spacing: .03em; background: rgba(255,255,255,.38); }
+.chip.is-coding { color: var(--cobalt-dark); background: rgba(21,71,209,.08); border-color: rgba(21,71,209,.25); } .state-pill::before { content: ""; width: .42rem; height: .42rem; border-radius: 50%; background: var(--ink-faint); }
+.state-pill.is-ready::before, .state-pill.is-active::before, .state-pill.is-completed::before { background: var(--green); } .state-pill.is-degraded::before, .state-pill.is-failed::before, .state-pill.is-cancelled::before { background: var(--rust); } .state-pill.is-running::before, .state-pill.is-queued::before, .state-pill.is-connecting::before { background: var(--cobalt); }
+.split-layout { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(18rem, .75fr); gap: clamp(1.5rem, 4vw, 4rem); } .context-panel { align-self: start; position: sticky; top: 7rem; padding: 1.25rem; border: 1px solid var(--ink); background: var(--paper-deep); } .context-panel h2 { margin: 0 0 .7rem; font: 500 1.55rem var(--display); } .context-panel p { color: var(--ink-soft); line-height: 1.55; font-size: .84rem; }
+.isolation-note { margin-top: 1rem; padding: 1rem; background: var(--acid); border: 1px solid var(--ink); font-size: .78rem; line-height: 1.5; }
+.thread-map { margin: 1.2rem 0; display: grid; } .thread-node { position: relative; padding: .85rem .8rem .85rem 2rem; border-left: 1px solid var(--cobalt); } .thread-node::before { content: ""; position: absolute; left: -.35rem; top: 1.05rem; width: .6rem; height: .6rem; background: var(--paper-deep); border: 2px solid var(--cobalt); border-radius: 50%; } .thread-node strong { display: block; font-size: .8rem; } .thread-node span { color: var(--ink-faint); font: .65rem var(--mono); }
+.toolbar { display: flex; flex-wrap: wrap; align-items: end; gap: .8rem; margin-bottom: 1.4rem; padding: 1rem; border: 1px solid var(--line); background: rgba(255,255,255,.25); } .toolbar label { display: grid; gap: .35rem; min-width: min(21rem, 100%); color: var(--ink-soft); font-size: .7rem; } .toolbar select { min-height: 2.55rem; border: 1px solid var(--ink); background: var(--paper); padding: .55rem .7rem; }
+.empty-state { min-height: 18rem; display: grid; place-items: center; text-align: center; border: 1px dashed rgba(25,29,26,.35); background: rgba(255,255,255,.22); padding: 2rem; } .empty-state .empty-mark { width: 4rem; height: 4rem; margin: 0 auto 1.2rem; border: 1px solid var(--ink); display: grid; place-items: center; font: 2rem var(--display); color: var(--cobalt); transform: rotate(-3deg); } .empty-state h2 { margin: 0; font: 500 2rem var(--display); } .empty-state p { max-width: 34rem; color: var(--ink-soft); line-height: 1.6; }
+.status-board { display: flex; flex-wrap: wrap; gap: .5rem; margin-bottom: 1.5rem; } .status-count { min-width: 7rem; padding: .8rem; border-top: 3px solid var(--ink); background: var(--panel); } .status-count strong { display: block; font: 500 1.7rem var(--display); } .status-count span { color: var(--ink-faint); font: .62rem var(--mono); }
+.detail-sheet { display: grid; gap: 1.2rem; } .detail-block { border-top: 1px solid var(--ink); padding-top: .9rem; } .detail-block h3 { margin: 0 0 .7rem; font: 600 1.05rem var(--display); } .detail-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .65rem; } .datum { padding: .75rem; background: rgba(255,255,255,.4); border: 1px solid var(--line); min-width: 0; } .datum label { display: block; margin-bottom: .35rem; color: var(--ink-faint); font: .6rem var(--mono); text-transform: uppercase; } .datum p { margin: 0; overflow-wrap: anywhere; font-size: .8rem; line-height: 1.5; }
+.code-block { max-height: 20rem; overflow: auto; margin: 0; padding: 1rem; background: var(--ink); color: #f6f1e4; white-space: pre-wrap; overflow-wrap: anywhere; font: .68rem/1.6 var(--mono); }
+.loading-state { min-height: 60vh; display: grid; place-content: center; text-align: center; color: var(--ink-soft); } .loom-loader { width: 5rem; height: 4rem; display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; margin: 0 auto 1rem; } .loom-loader i { background: var(--ink); animation: shuttle 1.1s ease-in-out infinite alternate; transform-origin: bottom; } .loom-loader i:nth-child(2) { background: var(--cobalt); animation-delay: -.5s; } .loom-loader i:nth-child(3) { background: var(--acid); border: 1px solid var(--ink); animation-delay: -.2s; } .loom-loader i:nth-child(4) { animation-delay: -.8s; }
+.error-banner { margin-bottom: 1.5rem; padding: 1rem; border: 1px solid var(--rust); background: rgba(184,70,45,.08); color: #762515; }
+dialog { width: min(47rem, calc(100vw - 2rem)); max-height: calc(100vh - 2rem); padding: 0; color: var(--ink); background: var(--paper); border: 1px solid var(--ink); box-shadow: 1rem 1rem 0 rgba(25,29,26,.24); } dialog::backdrop { background: rgba(16,20,18,.58); backdrop-filter: blur(3px); } .dialog-shell { max-height: calc(100vh - 2rem); overflow: auto; }
+.dialog-head { position: sticky; top: 0; z-index: 2; display: flex; justify-content: space-between; align-items: start; gap: 1rem; padding: 1.4rem 1.5rem 1rem; border-bottom: 1px solid var(--ink); background: rgba(242,239,228,.96); } .dialog-head h2 { margin: 0; font: 500 clamp(1.8rem, 5vw, 3rem)/1 var(--display); letter-spacing: -.04em; } .dialog-close { width: 2.5rem; height: 2.5rem; border: 1px solid var(--ink); background: transparent; cursor: pointer; font-size: 1.5rem; line-height: 1; } .dialog-close:hover { color: white; background: var(--ink); }
+#editor-body { padding: 1.5rem; } .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; } .field { display: grid; align-content: start; gap: .4rem; } .field.is-wide { grid-column: 1 / -1; } .field > span, .fieldset-label { font-size: .73rem; font-weight: 700; } .field small { color: var(--ink-faint); line-height: 1.4; }
+.field input, .field select, .field textarea { width: 100%; min-height: 2.75rem; padding: .7rem .75rem; border: 1px solid var(--ink); color: var(--ink); background: #fffdf6; border-radius: 0; } .field textarea { min-height: 8rem; resize: vertical; line-height: 1.5; } .field input:disabled { background: var(--paper-deep); }
+.check-row { display: flex; flex-wrap: wrap; gap: .65rem; } .check-card { position: relative; flex: 1; min-width: 10rem; padding: .9rem; border: 1px solid var(--line); background: rgba(255,255,255,.3); cursor: pointer; } .check-card:has(input:checked) { border-color: var(--cobalt); background: rgba(21,71,209,.08); } .check-card input { width: auto; min-height: 0; margin-right: .45rem; } .check-card strong { font-size: .85rem; } .check-card small { display: block; margin: .4rem 0 0 1.35rem; }
+.form-note { grid-column: 1 / -1; padding: .9rem; background: var(--acid); border-left: 3px solid var(--ink); font-size: .76rem; line-height: 1.5; } .form-actions { grid-column: 1 / -1; display: flex; justify-content: flex-end; gap: .65rem; padding-top: 1rem; border-top: 1px solid var(--line); }
+.toast { position: fixed; right: 1.25rem; bottom: 1.25rem; z-index: 80; max-width: min(28rem, calc(100vw - 2.5rem)); padding: .9rem 1rem; color: white; background: var(--ink); border-left: 5px solid var(--acid); box-shadow: .4rem .4rem 0 rgba(21,71,209,.3); animation: toast-in .25s ease both; } .toast.is-error { border-color: #ff8066; }
+@keyframes rise { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: translateY(0); } } @keyframes shuttle { from { transform: scaleY(.35); } to { transform: scaleY(1); } } @keyframes toast-in { from { opacity: 0; transform: translateY(10px); } }
+@media (max-width: 72rem) { :root { --rail: 12.5rem; } .thread-rail { padding-inline: 1rem; } .object-card { grid-template-columns: minmax(0, 1fr) auto; } .object-meta { grid-column: 1 / -1; grid-row: 2; } .metric:nth-child(n) { grid-column: span 6; transform: none; } }
+@media (max-width: 54rem) { body { background: var(--paper); } .app-shell { display: block; } .thread-rail { position: fixed; left: 0; transform: translateX(-105%); width: min(19rem, 86vw); transition: transform .25s ease; box-shadow: .8rem 0 0 rgba(25,29,26,.12); } body.menu-open .thread-rail { transform: translateX(0); } .menu-button { display: inline-block; } .topbar { height: 4.5rem; padding-inline: 1rem; } #content { min-height: calc(100vh - 4.5rem); padding-top: 2.5rem; } .page-head { grid-template-columns: 1fr; } .head-actions { justify-content: flex-start; } .split-layout { grid-template-columns: 1fr; } .context-panel { position: static; } .object-card { grid-template-columns: 1fr; gap: .8rem; } .object-meta { grid-column: auto; grid-row: auto; } .card-actions { justify-content: flex-start; } .next-step { grid-template-columns: 1fr; } .next-step .secondary-button { justify-self: start; } }
+@media (max-width: 38rem) { .connection-state span { display: none; } .crumb span, .crumb b { display: none; } .metric:nth-child(n) { grid-column: span 12; min-height: 8rem; } .metric-weave { border-top: 0; } .form-grid, .detail-grid { grid-template-columns: 1fr; } .form-actions { flex-direction: column-reverse; } .form-actions button { width: 100%; } dialog { width: calc(100vw - 1rem); max-height: calc(100vh - 1rem); } .dialog-shell { max-height: calc(100vh - 1rem); } }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; } }
 `;
 
 export const CONSOLE_JS = `
-const token = new URLSearchParams(location.hash.slice(1)).get('token') || '';
-const app = document.querySelector('#app');
-async function boot() {
-  if (!token) throw new Error('缺少本地控制台令牌');
-  const response = await fetch('/api/admin/v1/overview', {
-    headers: { Authorization: 'Bearer ' + token }
-  });
-  if (!response.ok) throw new Error('本地控制台认证失败');
-  const overview = await response.json();
-  app.innerHTML = '<h1>VoxLoom</h1><p>本地操作台已连接 · ' + overview.agents.total + ' Agents</p>';
+const token = new URLSearchParams(location.hash.slice(1)).get("token") || "";
+if (token) history.replaceState(null, "", location.pathname + location.search);
+const content = document.querySelector("#content");
+const dialog = document.querySelector("#editor");
+const dialogBody = document.querySelector("#editor-body");
+const dialogTitle = document.querySelector("#editor-title");
+const dialogKicker = document.querySelector("#editor-kicker");
+const toast = document.querySelector("#toast");
+const connectionState = document.querySelector("#connection-state");
+const crumbLabel = document.querySelector("#crumb-label");
+const liveRegion = document.querySelector("#live-region");
+const labels = { overview: "概览", agents: "Agents", channels: "渠道与会话", installations: "会话实例", knowledge: "知识", workspaces: "编程空间", tasks: "任务" };
+const nextActions = {
+  create_agent: ["先创建一个可复用 Agent", "Agent 是能力和行为模板，之后可以绑定到多个独立会话。", "agents"],
+  connect_channel: ["接入第一个渠道", "一个钉钉渠道可以承载多个群聊和单聊，每个会话仍然独立。", "channels"],
+  discover_conversation: ["等待一个会话出现", "在钉钉中给机器人发消息或在群里 @ 它，VoxLoom 会发现这个会话。", "channels"],
+  bind_installation: ["绑定一个会话实例", "为发现的会话选择 Agent 和可选的编程空间。", "channels"],
+  review_health: ["检查当前运行状态", "配置已经具备，继续关注渠道健康、任务和通知。", "tasks"]
+};
+const state = { view: "overview", stale: false, busy: false, overview: null, agents: [], channels: [], discovered: [], installations: [], workspaces: [], aggregateTasks: { total: 0, states: {} }, scopedTasks: null, taskDetail: null, selectedKnowledgeInstallation: "", selectedTaskInstallation: "", knowledge: null, pollDelay: 5000, pollTimer: null };
+function esc(value) { return String(value == null ? "" : value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;"); }
+function shortId(value) { const text = String(value || ""); return text.length > 16 ? text.slice(0, 8) + "…" + text.slice(-5) : text; }
+function when(value) { return value ? new Intl.DateTimeFormat("zh-CN", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }).format(new Date(value)) : "—"; }
+function statusLabel(value) { return ({ ready: "正常", degraded: "需处理", connecting: "连接中", stopped: "已停止", active: "运行中", paused: "已暂停", unbound_retained: "已解绑保留", queued: "排队中", running: "执行中", cancelling: "取消中", completed: "已完成", failed: "失败", cancelled: "已取消", pending: "待确认", rejected: "已拒绝", disabled: "已停用" })[value] || value || "未知"; }
+function pill(value) { return '<span class="state-pill is-' + esc(value) + '">' + esc(statusLabel(value)) + '</span>'; }
+function chip(value) { return '<span class="chip ' + (value === "coding" ? "is-coding" : "") + '">' + (value === "coding" ? "编程" : "问答") + '</span>'; }
+function empty(title, text, action, label) { return '<section class="empty-state"><div><div class="empty-mark" aria-hidden="true">∅</div><h2>' + esc(title) + '</h2><p>' + esc(text) + '</p>' + (action ? '<button type="button" class="primary-button" data-action="' + esc(action) + '" data-mutation>' + esc(label) + '</button>' : "") + '</div></section>'; }
+function head(kicker, title, accent, intro, actions) { return '<header class="page-head"><div><p class="eyebrow">' + esc(kicker) + '</p><h1>' + esc(title) + (accent ? ' <em>' + esc(accent) + '</em>' : "") + '</h1><p class="page-intro">' + esc(intro) + '</p></div><div class="head-actions">' + (actions || "") + '</div></header>'; }
+function byAgent(id) { return state.agents.find(function(item) { return item.agentId === id; }); }
+function byChannel(id) { return state.channels.find(function(item) { return item.connectionId === id; }); }
+function byWorkspace(id) { return state.workspaces.find(function(item) { return item.codingWorkspaceId === id; }); }
+function byInstallation(id) { return state.installations.find(function(item) { return item.installationId === id; }); }
+function conversation(connectionId, conversationId) { return state.discovered.find(function(item) { return item.connectionId === connectionId && item.conversationId === conversationId; }); }
+function installationFor(item) { return state.installations.find(function(value) { return value.connectionId === item.connectionId && value.conversationId === item.conversationId; }); }
+class ApiError extends Error { constructor(status, code, message) { super(message); this.status = status; this.code = code; } }
+async function api(path, options) {
+  options = options || {}; if (!token) throw new ApiError(401, "missing_token", "启动链接已失效，请重新运行 voxloom console 并使用新链接。");
+  const headers = { Authorization: "Bearer " + token }; if (options.body !== undefined) headers["Content-Type"] = "application/json";
+  const response = await fetch("/api/admin/v1" + path, { method: options.method || "GET", headers: headers, body: options.body === undefined ? undefined : JSON.stringify(options.body) });
+  const payload = await response.json().catch(function() { return {}; }); if (!response.ok) throw new ApiError(response.status, payload.code || "request_failed", payload.message || "操作没有完成。"); return payload;
 }
-boot().catch((error) => {
-  app.innerHTML = '<h1>VoxLoom</h1><p role="alert">' + String(error.message || error) + '</p>';
+function setConnection(live, message) { state.stale = !live; connectionState.className = "connection-state " + (live ? "is-live" : "is-stale"); connectionState.querySelector("span").textContent = message; document.querySelectorAll("button[data-mutation]").forEach(function(button) { button.disabled = !live || state.busy; }); }
+let toastTimer = null;
+function notify(message, error) { clearTimeout(toastTimer); toast.hidden = false; toast.className = "toast" + (error ? " is-error" : ""); toast.textContent = message; liveRegion.textContent = message; toastTimer = setTimeout(function() { toast.hidden = true; }, 4200); }
+function closeDialog() { if (dialog.open) dialog.close(); dialogBody.replaceChildren(); }
+function setBusy(value) { state.busy = value; document.querySelectorAll("button[data-mutation]").forEach(function(button) { button.disabled = value || state.stale; }); }
+async function loadBase() {
+  const values = await Promise.all([api("/overview"), api("/agents"), api("/channels"), api("/conversations/discovered"), api("/installations"), api("/coding-workspaces"), api("/tasks")]);
+  state.overview = values[0]; state.agents = values[1]; state.channels = values[2]; state.discovered = values[3]; state.installations = values[4]; state.workspaces = values[5]; state.aggregateTasks = values[6];
+  if (!state.selectedKnowledgeInstallation && state.installations[0]) state.selectedKnowledgeInstallation = state.installations[0].installationId;
+  if (!state.selectedTaskInstallation && state.installations[0]) state.selectedTaskInstallation = state.installations[0].installationId;
+}
+async function loadKnowledge() { if (!state.selectedKnowledgeInstallation) { state.knowledge = null; return; } state.knowledge = await api("/installations/" + encodeURIComponent(state.selectedKnowledgeInstallation) + "/knowledge"); }
+async function loadTasks() { if (!state.selectedTaskInstallation) { state.scopedTasks = null; return; } state.scopedTasks = await api("/tasks?installationId=" + encodeURIComponent(state.selectedTaskInstallation)); }
+async function refresh(includeDetail) {
+  try { await loadBase(); if (state.view === "knowledge") await loadKnowledge(); if (state.view === "tasks") await loadTasks(); if (includeDetail && state.taskDetail && state.taskDetail.task) state.taskDetail = await api("/tasks/" + encodeURIComponent(state.taskDetail.task.taskId)); setConnection(true, "本地连接正常"); state.pollDelay = 5000; render(); }
+  catch (error) { setConnection(false, "连接中断 · 保留上次数据"); state.pollDelay = Math.min(state.pollDelay * 2, 30000); if (!state.overview) renderFatal(error); else { render(); notify(error.message || "本地连接中断", true); } }
+}
+function schedulePoll() { clearTimeout(state.pollTimer); if (document.hidden) return; state.pollTimer = setTimeout(async function() { await refresh(false); schedulePoll(); }, state.pollDelay); }
+function render() {
+  crumbLabel.textContent = labels[state.view]; document.querySelectorAll(".nav-item").forEach(function(item) { item.classList.toggle("is-active", item.dataset.view === state.view); });
+  const renderer = ({ overview: renderOverview, agents: renderAgents, channels: renderChannels, installations: renderInstallations, knowledge: renderKnowledge, workspaces: renderWorkspaces, tasks: renderTasks })[state.view];
+  content.innerHTML = (state.stale ? '<div class="error-banner" role="alert">当前显示的是上次成功读取的状态。连接恢复前，修改操作已停用。</div>' : "") + renderer(); content.setAttribute("aria-busy", "false"); setConnection(!state.stale, state.stale ? "连接中断 · 保留上次数据" : "本地连接正常");
+}
+function renderFatal(error) { content.setAttribute("aria-busy", "false"); content.innerHTML = head("LOCAL CONSOLE", "无法连接", "本地服务", "请使用 voxloom console 启动时显示的完整链接重新打开。", "") + '<div class="error-banner" role="alert">' + esc(error.message || error) + '</div>'; }
+function renderOverview() {
+  const value = state.overview; const next = nextActions[value.nextAction] || nextActions.review_health; const openTasks = Object.keys(value.tasks.states).filter(function(key) { return key !== "completed" && key !== "cancelled"; }).reduce(function(total, key) { return total + value.tasks.states[key]; }, 0);
+  return head("OPERATIONS LOOM / 01", "今天的", "运行脉络", "从 Agent 到会话实例，再到独立知识和编程任务。所有数据留在这台机器。", '<button type="button" class="quiet-button" data-action="refresh">刷新状态</button>') +
+    '<section class="metric-weave" aria-label="运行摘要"><article class="metric"><label>可复用 Agents</label><strong>' + value.agents.enabled + '</strong><small>共 ' + value.agents.total + ' 个定义</small></article><article class="metric ' + (value.channels.degraded ? "is-alert" : "is-good") + '"><label>渠道连接</label><strong>' + value.channels.ready + '</strong><small>' + value.channels.degraded + ' 个需处理</small></article><article class="metric"><label>活跃会话实例</label><strong>' + value.installations.active + '</strong><small>共 ' + value.installations.total + ' 个隔离空间</small></article><article class="metric ' + (value.notificationFailures ? "is-alert" : "") + '"><label>进行中任务</label><strong>' + openTasks + '</strong><small>' + value.notificationFailures + ' 个提醒失败</small></article></section>' +
+    '<section class="next-step"><div><p class="eyebrow">建议下一步</p><h2>' + esc(next[0]) + '</h2><p>' + esc(next[1]) + '</p></div><button type="button" class="secondary-button" data-view="' + esc(next[2]) + '">前往处理 →</button></section><div class="section-label"><h2>对象关系</h2><span>一个 Agent 可服务多个独立会话</span></div><div class="thread-map"><div class="thread-node"><strong>可复用 Agent</strong><span>行为 · 模型 · 能力 · 限制</span></div><div class="thread-node"><strong>渠道连接</strong><span>钉钉 Stream · 后续可扩展飞书</span></div><div class="thread-node"><strong>会话实例</strong><span>每个群或单聊一份隔离空间</span></div><div class="thread-node"><strong>知识与任务</strong><span>只在所属会话内可见</span></div></div>';
+}
+function renderAgents() {
+  const actions = '<button type="button" class="primary-button" data-action="agent-create" data-mutation>创建 Agent</button>';
+  const body = state.agents.length ? '<div class="object-list">' + state.agents.map(function(agent) { const limits = Object.entries(agent.limits || {}).filter(function(pair) { return pair[1] != null; }).length; return '<article class="object-card ' + (agent.enabled ? "is-active" : "is-disabled") + '"><div class="object-title"><h3>' + esc(agent.displayName) + '</h3><p class="mono">' + esc(agent.modelId) + '</p><div class="chip-row">' + agent.capabilityPacks.map(chip).join("") + '</div></div><div class="object-meta"><p>' + pill(agent.enabled ? "active" : "disabled") + '</p><p>修订 ' + agent.revision + ' · ' + (limits ? limits + ' 项运行限制' : '使用默认运行限制') + '</p><p>' + esc(agent.instructions.slice(0, 110)) + (agent.instructions.length > 110 ? "…" : "") + '</p></div><div class="card-actions"><button type="button" class="quiet-button small-button" data-action="agent-edit" data-id="' + esc(agent.agentId) + '" data-mutation>编辑</button><button type="button" class="quiet-button small-button" data-action="agent-toggle" data-id="' + esc(agent.agentId) + '" data-mutation>' + (agent.enabled ? "停用" : "启用") + '</button></div></article>'; }).join("") + '</div>' : empty("还没有 Agent", "先创建一个可复用 Agent。它是能力与行为模板，并不是某个群的实例。", "agent-create", "创建第一个 Agent");
+  return head("REUSABLE DEFINITIONS / 02", "可复用", "Agents", "同一个 Agent 定义可以绑定给很多群或单聊；每个会话的知识和任务仍然互不可见。", actions) + body;
+}
+function renderChannels() {
+  const actions = '<button type="button" class="primary-button" data-action="channel-create" data-mutation>接入钉钉</button>';
+  const channelList = state.channels.length ? '<div class="object-list">' + state.channels.map(function(channel) { const defaultAgent = byAgent(channel.defaultAgentId); return '<article class="object-card is-' + esc(channel.healthState) + '"><div class="object-title"><h3>' + esc(channel.displayName) + '</h3><p>钉钉 · Client ID ' + esc(shortId(channel.clientId)) + '</p><div class="chip-row">' + pill(channel.healthState) + '<span class="chip">凭据版本 ' + channel.secretGeneration + '</span></div></div><div class="object-meta"><p>默认 Agent：' + esc(defaultAgent ? defaultAgent.displayName : "未设置") + '</p><p>流式卡片：' + (channel.streamingCardTemplateId ? "已配置" : "未配置") + ' · 收到反馈：' + (channel.reactionEmotionId ? "已配置" : "未配置") + '</p><p class="mono">连接 ' + esc(shortId(channel.connectionId)) + ' · 修订 ' + channel.revision + '</p></div><div class="card-actions"><button type="button" class="quiet-button small-button" data-action="channel-configure" data-id="' + esc(channel.connectionId) + '" data-mutation>设置</button><button type="button" class="quiet-button small-button" data-action="channel-toggle" data-id="' + esc(channel.connectionId) + '" data-mutation>' + (channel.enabled ? "停用" : "启用") + '</button></div></article>'; }).join("") + '</div>' : empty("还没有渠道", "一个渠道连接可以接收多个钉钉群和单聊，再分别建立隔离实例。", "channel-create", "接入钉钉");
+  const discovered = state.discovered.length ? '<div class="object-list">' + state.discovered.map(function(item) { const installed = installationFor(item); const channel = byChannel(item.connectionId); return '<article class="object-card ' + (installed ? "is-active" : "") + '"><div class="object-title"><h3>' + esc(item.displayName || (item.conversationKind === "direct" ? "钉钉单聊" : "钉钉群聊")) + '</h3><div class="chip-row"><span class="chip">' + (item.conversationKind === "direct" ? "单聊" : item.conversationKind === "group" ? "群聊" : "会话") + '</span>' + (installed ? pill(installed.state) : '<span class="chip">待绑定</span>') + '</div></div><div class="object-meta"><p>来自 ' + esc(channel ? channel.displayName : shortId(item.connectionId)) + '</p><p>最近发现 ' + esc(when(item.lastSeenAt)) + '</p><p class="mono">' + esc(shortId(item.conversationId)) + '</p></div><div class="card-actions">' + (installed ? '<button type="button" class="quiet-button small-button" data-view="installations">查看实例</button>' : '<button type="button" class="secondary-button small-button" data-action="bind-open" data-connection="' + esc(item.connectionId) + '" data-conversation="' + esc(item.conversationId) + '" data-mutation>绑定 Agent</button>') + '</div></article>'; }).join("") + '</div>' : empty("还没有发现会话", "接入渠道后，在钉钉中给机器人发消息，或在群里 @ 它。会话会自动出现在这里。", "", "");
+  return head("CHANNELS & DISCOVERY / 03", "渠道与", "会话", "渠道负责接收消息；会话被发现后，才绑定成拥有独立知识和任务空间的实例。", actions) + '<div class="section-label"><h2>渠道连接</h2><span>' + state.channels.length + ' 个</span></div>' + channelList + '<div class="section-label"><h2>已发现会话</h2><span>' + state.discovered.length + ' 个</span></div>' + discovered;
+}
+function renderInstallations() {
+  const body = state.installations.length ? '<div class="split-layout"><div class="object-list">' + state.installations.map(function(item) { const agent = byAgent(item.agentId); const channel = byChannel(item.connectionId); const found = conversation(item.connectionId, item.conversationId); const workspace = byWorkspace(item.codingWorkspaceId); return '<article class="object-card is-' + esc(item.state) + '"><div class="object-title"><h3>' + esc(found ? found.displayName : "会话 " + shortId(item.conversationId)) + '</h3><p>' + esc(channel ? channel.displayName : "钉钉") + ' · ' + esc(agent ? agent.displayName : "Agent 不可用") + '</p><div class="chip-row">' + pill(item.state) + '<span class="chip">' + (item.agentRevisionPolicy === "follow_latest" ? "跟随最新版" : "固定修订 " + item.pinnedAgentRevision) + '</span>' + (workspace ? '<span class="chip is-coding">编程空间</span>' : "") + '</div></div><div class="object-meta"><p>知识空间：独立</p><p>编程空间：' + esc(workspace ? workspace.displayName : "未授权") + '</p><p class="mono">实例 ' + esc(shortId(item.installationId)) + ' · 修订 ' + item.revision + '</p></div><div class="card-actions"><button type="button" class="quiet-button small-button" data-action="installation-rebind" data-id="' + esc(item.installationId) + '" data-mutation>更换绑定</button>' + (item.state === "active" ? '<button type="button" class="quiet-button small-button" data-action="installation-command" data-command="pause" data-id="' + esc(item.installationId) + '" data-mutation>暂停</button>' : item.state === "paused" ? '<button type="button" class="secondary-button small-button" data-action="installation-command" data-command="resume" data-id="' + esc(item.installationId) + '" data-mutation>恢复</button>' : "") + (item.state !== "unbound_retained" ? '<button type="button" class="danger-button small-button" data-action="installation-command" data-command="unbind" data-id="' + esc(item.installationId) + '" data-confirm="解绑后保留历史，但不再接收新消息。确定继续吗？" data-mutation>解绑并保留</button>' : "") + '</div></article>'; }).join("") + '</div><aside class="context-panel"><p class="eyebrow">ISOLATION BOUNDARY</p><h2>每个会话，一间独立工作室</h2><p>Agent 定义可以重复使用，但实例的对话、动态知识、静态知识和任务记录不会跨群共享。</p><div class="isolation-note"><strong>隔离承诺</strong><br>一个群里沉淀的知识，不会被另一个群检索到。</div></aside></div>' : empty("还没有会话实例", "先在渠道页面发现一个群或单聊，再把它绑定给可复用 Agent。", "", "");
+  return head("CONVERSATION INSTALLATIONS / 04", "会话", "实例", "实例才是真正在群或单聊中运行的对象。更换 Agent 不会合并或删除原有独立知识。", '<button type="button" class="quiet-button" data-view="channels">查看已发现会话</button>') + body;
+}
+function installationOptions(selected) { return state.installations.map(function(item) { const found = conversation(item.connectionId, item.conversationId); return '<option value="' + esc(item.installationId) + '" ' + (item.installationId === selected ? "selected" : "") + '>' + esc(found ? found.displayName : shortId(item.conversationId)) + '</option>'; }).join(""); }
+function renderKnowledge() {
+  const selector = state.installations.length ? '<div class="toolbar"><label>查看哪个会话实例<select id="knowledge-installation">' + installationOptions(state.selectedKnowledgeInstallation) + '</select></label><button type="button" class="primary-button" data-action="knowledge-import" data-mutation>导入静态知识</button></div>' : "";
+  if (!state.installations.length) return head("PRIVATE KNOWLEDGE / 05", "会话专属", "知识", "静态发布和群聊中逐步确认的知识，都只属于一个会话实例。", "") + empty("还没有可用实例", "绑定会话后，才可以向它的独立空间导入知识。", "", "");
+  const knowledge = state.knowledge || { staticBundles: [], dynamicCandidates: [] };
+  const bundles = knowledge.staticBundles.length ? '<div class="object-list">' + knowledge.staticBundles.map(function(bundle) { return '<article class="object-card ' + (bundle.active ? "is-active" : "is-disabled") + '"><div class="object-title"><h3>' + esc(bundle.label) + '</h3><p>静态发布 · ' + bundle.segmentCount + ' 个知识片段</p><div class="chip-row">' + pill(bundle.status) + '<span class="chip">修订 ' + bundle.revision + '</span></div></div><div class="object-meta"><p>Build ' + esc(shortId(bundle.buildId)) + '</p><p>导入于 ' + esc(when(bundle.importedAt)) + '</p><p class="mono">' + esc(shortId(bundle.releaseDigest)) + '</p></div><div class="card-actions">' + (bundle.active ? '<button type="button" class="danger-button small-button" data-action="bundle-disable" data-id="' + esc(bundle.bundleId) + '" data-revision="' + bundle.revision + '" data-confirm="停用后，新问题不会再使用这份知识。确定继续吗？" data-mutation>停用</button>' : "") + '</div></article>'; }).join("") + '</div>' : empty("没有静态知识", "从 KnowLoom 的只读发布目录导入。原始发布不会被 VoxLoom 修改。", "knowledge-import", "导入知识");
+  const candidates = knowledge.dynamicCandidates.length ? '<div class="object-list">' + knowledge.dynamicCandidates.map(function(item) { return '<article class="object-card is-' + esc(item.status) + '"><div class="object-title"><h3>' + esc(item.title) + '</h3><p>' + esc(item.content.slice(0, 140)) + (item.content.length > 140 ? "…" : "") + '</p><div class="chip-row">' + pill(item.status) + '<span class="chip">修订 ' + item.revision + '</span></div></div><div class="object-meta"><p>积累于 ' + esc(when(item.createdAt)) + '</p><p class="mono">来源运行 ' + esc(shortId(item.sourceRuntimeRunId)) + '</p></div><div class="card-actions">' + (item.status === "pending" ? '<button type="button" class="quiet-button small-button" data-action="candidate-edit" data-id="' + esc(item.candidateId) + '" data-mutation>修改</button><button type="button" class="secondary-button small-button" data-action="candidate-command" data-command="confirm" data-id="' + esc(item.candidateId) + '" data-revision="' + item.revision + '" data-mutation>确认生效</button><button type="button" class="danger-button small-button" data-action="candidate-command" data-command="reject" data-id="' + esc(item.candidateId) + '" data-revision="' + item.revision + '" data-confirm="确定暂不采用这条积累吗？" data-mutation>暂不采用</button>' : "") + '</div></article>'; }).join("") + '</div>' : empty("还没有动态积累", "当一个问题得到解决，Agent 会委婉地询问是否沉淀。确认后会立即对本会话生效。", "", "");
+  return head("PRIVATE KNOWLEDGE / 05", "会话专属", "知识", "静态知识由你导入；动态知识来自会话中的问题解决，并可确认、修改或暂不采用。", "") + selector + '<div class="section-label"><h2>静态知识发布</h2><span>' + knowledge.staticBundles.length + ' 份</span></div>' + bundles + '<div class="section-label"><h2>动态积累</h2><span>' + knowledge.dynamicCandidates.length + ' 条</span></div>' + candidates;
+}
+function renderWorkspaces() {
+  const actions = '<button type="button" class="primary-button" data-action="workspace-create" data-mutation>授权编程空间</button>';
+  const body = state.workspaces.length ? '<div class="split-layout"><div class="object-list">' + state.workspaces.map(function(item) { return '<article class="object-card ' + (item.enabled ? "is-active" : "is-disabled") + '"><div class="object-title"><h3>' + esc(item.displayName) + '</h3><p>本机目录已授权给编程能力</p><div class="chip-row">' + pill(item.enabled ? "active" : "disabled") + '<span class="chip">修订 ' + item.revision + '</span></div></div><div class="object-meta"><p class="mono">' + esc(item.rootPath) + '</p><p>只有显式绑定到此空间的会话实例才能在其中编程。</p></div><div class="card-actions"><button type="button" class="quiet-button small-button" data-action="workspace-toggle" data-id="' + esc(item.codingWorkspaceId) + '" data-mutation>' + (item.enabled ? "停用" : "启用") + '</button></div></article>'; }).join("") + '</div><aside class="context-panel"><p class="eyebrow">CODING AUTHORITY</p><h2>目录由管理员预先授权</h2><p>群成员可以请求编程，但不能在消息里临时指定任意本机路径。工具和子代理能力跟随 Agent 的“编程”能力包。</p><div class="isolation-note">默认问答能力不会获得终端、文件修改或子代理工具。</div></aside></div>' : empty("还没有编程空间", "授权一个本机代码目录后，才能把它绑定给具备编程能力的 Agent 实例。", "workspace-create", "授权第一个空间");
+  return head("CODING AUTHORITY / 06", "编程", "空间", "这里管理的是管理员授权的本机代码根目录，不是群成员可以自由填写的路径。", actions) + body;
+}
+function renderTasks() {
+  const states = state.aggregateTasks.states || {}; const board = '<div class="status-board">' + ["queued","running","cancelling","completed","failed","cancelled"].map(function(key) { return '<div class="status-count"><strong>' + (states[key] || 0) + '</strong><span>' + esc(statusLabel(key)) + '</span></div>'; }).join("") + '</div>';
+  if (!state.installations.length) return head("ATTRIBUTABLE WORK / 07", "编程", "任务", "任务会记住谁在什么会话里提出了什么要求，并在完成后单独提醒发起人。", "") + board + empty("还没有会话实例", "建立实例并绑定编程空间后，群成员发起的编程请求会出现在这里。", "", "");
+  const selector = '<div class="toolbar"><label>查看哪个会话实例<select id="task-installation">' + installationOptions(state.selectedTaskInstallation) + '</select></label></div>'; const tasks = state.scopedTasks && state.scopedTasks.tasks ? state.scopedTasks.tasks : [];
+  const list = tasks.length ? '<div class="object-list">' + tasks.map(function(task) { return '<article class="object-card is-' + esc(task.status) + '"><div class="object-title"><h3>任务 ' + esc(shortId(task.taskId)) + '</h3><div class="chip-row">' + pill(task.status) + '<span class="chip">尝试 ' + task.attemptCount + '</span></div></div><div class="object-meta"><p>集成：' + esc(statusLabel(task.integrationState)) + ' · 提醒：' + esc(statusLabel(task.notificationState)) + '</p><p>更新于 ' + esc(when(task.updatedAt)) + '</p><p class="mono">请求摘要 ' + esc(shortId(task.requestDigest)) + '</p></div><div class="card-actions"><button type="button" class="quiet-button small-button" data-action="task-detail" data-id="' + esc(task.taskId) + '">查看归属与进度</button></div></article>'; }).join("") + '</div>' : empty("这个实例还没有任务", "具备编程能力并绑定编程空间后，群成员的请求会持久化并在后台执行。", "", "");
+  return head("ATTRIBUTABLE WORK / 07", "编程", "任务", "默认总览只显示数量；选择会话后显示安全摘要，点进任务才展示发起人与原始要求。", "") + board + selector + list;
+}
+function field(name, label, value, options) {
+  options = options || {}; const wide = options.wide ? " is-wide" : ""; const required = options.required === false ? "" : " required"; const hint = options.hint ? '<small>' + esc(options.hint) + '</small>' : "";
+  if (options.type === "textarea") return '<label class="field' + wide + '"><span>' + esc(label) + '</span><textarea name="' + esc(name) + '"' + required + ' maxlength="' + (options.max || 64000) + '">' + esc(value || "") + '</textarea>' + hint + '</label>';
+  if (options.type === "select") return '<label class="field' + wide + '"><span>' + esc(label) + '</span><select name="' + esc(name) + '"' + required + '>' + options.choices + '</select>' + hint + '</label>';
+  return '<label class="field' + wide + '"><span>' + esc(label) + '</span><input type="' + esc(options.type || "text") + '" name="' + esc(name) + '" value="' + esc(value || "") + '"' + required + (options.min ? ' min="' + options.min + '"' : "") + (options.max ? ' max="' + options.max + '"' : "") + '>' + hint + '</label>';
+}
+function choices(items, selected, placeholder) { return (placeholder ? '<option value="">' + esc(placeholder) + '</option>' : "") + items.map(function(item) { return '<option value="' + esc(item.value) + '" ' + (String(item.value) === String(selected == null ? "" : selected) ? "selected" : "") + '>' + esc(item.label) + '</option>'; }).join(""); }
+function formShell(kind, fields, revision) { return '<form id="editor-form" data-kind="' + esc(kind) + '" data-revision="' + esc(revision || "") + '"><div class="form-grid">' + fields + '<div class="form-actions"><button type="button" class="quiet-button" data-action="close-dialog">取消</button><button type="submit" class="primary-button" data-mutation>保存设置</button></div></div></form>'; }
+function openForm(kind, data) {
+  let title = "设置", kicker = "EDIT", fields = "", revision = data && data.revision;
+  if (kind === "agent") {
+    const item = data || { capabilityPacks: ["assistant"], limits: {} }; title = data ? "编辑可复用 Agent" : "创建可复用 Agent"; kicker = "AGENT DEFINITION";
+    fields = field("displayName", "名称", item.displayName || "", { hint: "例如：研发小助手" }) + field("modelId", "模型 ID", item.modelId || "", { hint: "使用 Runtime 可识别的模型标识" }) + field("instructions", "行为说明", item.instructions || "", { type: "textarea", wide: true }) + '<div class="field is-wide"><span class="fieldset-label">能力</span><div class="check-row"><label class="check-card"><input type="checkbox" name="assistant" ' + (item.capabilityPacks.includes("assistant") ? "checked" : "") + '><strong>问答助手</strong><small>回答问题、使用会话知识；默认不带编程工具。</small></label><label class="check-card"><input type="checkbox" name="coding" ' + (item.capabilityPacks.includes("coding") ? "checked" : "") + '><strong>编程</strong><small>包含文件、终端、Git 和子代理能力。</small></label></div></div>' + field("maxConcurrentTasks", "同时任务数", item.limits.maxConcurrentTasks || "", { type: "number", required: false, min: 1 }) + field("maxChildAgentsPerTask", "每任务子代理数", item.limits.maxChildAgentsPerTask || "", { type: "number", required: false, min: 1 }) + field("maxTaskRuntimeSeconds", "任务最长秒数", item.limits.maxTaskRuntimeSeconds || "", { type: "number", required: false, min: 1 }) + field("maxChildRuntimeSeconds", "子代理最长秒数", item.limits.maxChildRuntimeSeconds || "", { type: "number", required: false, min: 1 }) + field("maxToolCallsPerTask", "每任务工具调用数", item.limits.maxToolCallsPerTask || "", { type: "number", required: false, min: 1 });
+  } else if (kind === "channel-create") { title = "接入钉钉渠道"; kicker = "DINGTALK CONNECTION"; fields = field("displayName", "连接名称", "", { hint: "例如：公司钉钉" }) + field("clientId", "Client ID / AppKey", "") + field("robotCode", "Robot Code", "") + field("clientSecret", "Client Secret / AppSecret", "", { type: "password", wide: true, hint: "只会发送一次并写入本机凭据库；页面不会再次显示。" });
+  } else if (kind === "channel-configure") { title = "设置渠道体验"; kicker = "CHANNEL DELIVERY"; fields = '<input type="hidden" name="connectionId" value="' + esc(data.connectionId) + '">' + field("defaultAgentId", "单聊默认 Agent", data.defaultAgentId || "", { type: "select", choices: choices(state.agents.filter(function(a) { return a.enabled; }).map(function(a) { return { value: a.agentId, label: a.displayName }; }), data.defaultAgentId, "不自动创建单聊实例"), required: false }) + field("streamingCardTemplateId", "流式卡片模板 ID", data.streamingCardTemplateId || "", { required: false }) + field("streamingCardContentKey", "卡片内容字段", data.streamingCardContentKey || "content", {}) + field("reactionEmotionId", "收到消息的表情 ID", data.reactionEmotionId || "", { required: false, hint: "使用当前企业可用的钉钉表情 ID" }) + field("reactionBackgroundId", "表情背景 ID", data.reactionBackgroundId || "", { required: false });
+  } else if (kind === "bind" || kind === "rebind") {
+    const isRebind = kind === "rebind"; const item = data || {}; title = isRebind ? "更换实例绑定" : "绑定会话实例"; kicker = "ISOLATED INSTALLATION";
+    fields = '<input type="hidden" name="connectionId" value="' + esc(item.connectionId) + '"><input type="hidden" name="conversationId" value="' + esc(item.conversationId) + '"><input type="hidden" name="installationId" value="' + esc(item.installationId || "") + '">' + field("agentId", "可复用 Agent", item.agentId || "", { type: "select", choices: choices(state.agents.filter(function(a) { return a.enabled; }).map(function(a) { return { value: a.agentId, label: a.displayName }; }), item.agentId, "请选择 Agent") }) + field("agentRevisionPolicy", "Agent 修订策略", item.agentRevisionPolicy || "follow_latest", { type: "select", choices: choices([{ value: "follow_latest", label: "跟随 Agent 最新修订" }, { value: "pinned", label: "固定当前修订" }], item.agentRevisionPolicy || "follow_latest") }) + field("codingWorkspaceId", "编程空间（可选）", item.codingWorkspaceId || "", { type: "select", required: false, choices: choices(state.workspaces.filter(function(w) { return w.enabled; }).map(function(w) { return { value: w.codingWorkspaceId, label: w.displayName }; }), item.codingWorkspaceId, "不授权编程目录") }) + '<div class="form-note"><strong>隔离确认：</strong>这个会话会获得独立的知识、动态积累和任务记录，不会看到其他群或单聊的内容。</div>';
+  } else if (kind === "workspace") { title = "授权编程空间"; kicker = "LOCAL REPOSITORY"; fields = field("displayName", "显示名称", "") + field("rootPath", "本机代码根目录", "", { wide: true, hint: "必须是已经存在的绝对目录。群成员无法修改这个路径。" });
+  } else if (kind === "knowledge-import") { title = "导入静态知识"; kicker = "KNOWLOOM RELEASE"; fields = field("label", "知识名称", "") + field("releaseDir", "KnowLoom 发布目录", "", { wide: true, hint: "导入经过校验的只读发布；不会修改来源目录。" });
+  } else if (kind === "candidate-edit") { title = "修改动态积累"; kicker = "KNOWLEDGE CANDIDATE"; fields = '<input type="hidden" name="candidateId" value="' + esc(data.candidateId) + '">' + field("title", "标题", data.title, { wide: true }) + field("content", "内容", data.content, { type: "textarea", wide: true }); }
+  dialogTitle.textContent = title; dialogKicker.textContent = kicker; dialogBody.innerHTML = formShell(kind, fields, revision); dialog.showModal(); setConnection(!state.stale, state.stale ? "连接中断 · 保留上次数据" : "本地连接正常");
+}
+function numberOrNull(value) { const text = String(value || "").trim(); return text ? Number(text) : null; }
+async function submitForm(form) {
+  const values = new FormData(form); const kind = form.dataset.kind; const revision = Number(form.dataset.revision || 0); let path = "", method = "POST", body = {};
+  if (kind === "agent") {
+    const capabilities = [values.get("assistant") ? "assistant" : null, values.get("coding") ? "coding" : null].filter(Boolean); if (!capabilities.length) throw new Error("请至少选择一种能力。");
+    body = { displayName: values.get("displayName"), modelId: values.get("modelId"), instructions: values.get("instructions"), capabilityPacks: capabilities, limits: { maxConcurrentTasks: numberOrNull(values.get("maxConcurrentTasks")), maxChildAgentsPerTask: numberOrNull(values.get("maxChildAgentsPerTask")), maxTaskRuntimeSeconds: numberOrNull(values.get("maxTaskRuntimeSeconds")), maxChildRuntimeSeconds: numberOrNull(values.get("maxChildRuntimeSeconds")), maxToolCallsPerTask: numberOrNull(values.get("maxToolCallsPerTask")) } };
+    if (form.dataset.objectId) { path = "/agents/" + encodeURIComponent(form.dataset.objectId); method = "PATCH"; body.expectedRevision = revision; } else path = "/agents";
+  } else if (kind === "channel-create") { path = "/channels"; body = { displayName: values.get("displayName"), clientId: values.get("clientId"), robotCode: values.get("robotCode"), clientSecret: values.get("clientSecret") };
+  } else if (kind === "channel-configure") { path = "/channels/" + encodeURIComponent(values.get("connectionId")); method = "PATCH"; body = { expectedRevision: revision, defaultAgentId: values.get("defaultAgentId") || null, streamingCardTemplateId: values.get("streamingCardTemplateId") || null, streamingCardContentKey: values.get("streamingCardContentKey"), reactionEmotionId: values.get("reactionEmotionId") || null, reactionBackgroundId: values.get("reactionBackgroundId") || null };
+  } else if (kind === "bind" || kind === "rebind") {
+    const selectedAgent = byAgent(values.get("agentId")); const policy = values.get("agentRevisionPolicy"); body = { agentId: values.get("agentId"), agentRevisionPolicy: policy, pinnedAgentRevision: policy === "pinned" ? selectedAgent.revision : null, codingWorkspaceId: values.get("codingWorkspaceId") || null };
+    if (kind === "bind") { path = "/installations/bind"; body.connectionId = values.get("connectionId"); body.conversationId = values.get("conversationId"); body.expectedRevision = null; } else { path = "/installations/" + encodeURIComponent(values.get("installationId")) + "/rebind"; body.expectedRevision = revision; }
+  } else if (kind === "workspace") { path = "/coding-workspaces"; body = { displayName: values.get("displayName"), rootPath: values.get("rootPath") };
+  } else if (kind === "knowledge-import") { path = "/installations/" + encodeURIComponent(state.selectedKnowledgeInstallation) + "/knowledge/import"; body = { label: values.get("label"), releaseDir: values.get("releaseDir") };
+  } else if (kind === "candidate-edit") { path = "/installations/" + encodeURIComponent(state.selectedKnowledgeInstallation) + "/knowledge/candidates/" + encodeURIComponent(values.get("candidateId")); method = "PATCH"; body = { expectedRevision: revision, title: values.get("title"), content: values.get("content") }; }
+  await mutate(path, method, body, "设置已保存");
+}
+async function mutate(path, method, body, message) { try { setBusy(true); await api(path, { method: method, body: body }); closeDialog(); await refresh(false); notify(message || "操作已完成", false); } catch (error) { if (error.status === 409) { await refresh(false); notify("这个对象刚刚发生了变化。已刷新最新状态，请重新检查后再保存。", true); } else notify(error.message || "操作没有完成", true); } finally { setBusy(false); } }
+function requireConfirm(element) { return !element.dataset.confirm || window.confirm(element.dataset.confirm); }
+document.addEventListener("click", async function(event) {
+  const element = event.target.closest("button"); if (!element) return;
+  if (element.dataset.view) { state.view = element.dataset.view; document.body.classList.remove("menu-open"); const menu = document.querySelector(".menu-button"); if (menu) menu.setAttribute("aria-expanded", "false"); render(); window.scrollTo(0, 0); content.focus({ preventScroll: true }); if (state.view === "knowledge") { await loadKnowledge(); render(); } if (state.view === "tasks") { await loadTasks(); render(); } return; }
+  const action = element.dataset.action; if (!action) return;
+  if (action === "toggle-menu") { const open = document.body.classList.toggle("menu-open"); element.setAttribute("aria-expanded", String(open)); return; }
+  if (action === "close-dialog") { closeDialog(); return; }
+  if (action === "refresh") { await refresh(true); notify("状态已刷新", false); return; }
+  if (action === "agent-create") return openForm("agent", null);
+  if (action === "agent-edit") { const item = state.agents.find(function(a) { return a.agentId === element.dataset.id; }); openForm("agent", item); document.querySelector("#editor-form").dataset.objectId = item.agentId; return; }
+  if (action === "agent-toggle") { const item = state.agents.find(function(a) { return a.agentId === element.dataset.id; }); return mutate("/agents/" + encodeURIComponent(item.agentId) + "/" + (item.enabled ? "disable" : "enable"), "POST", { expectedRevision: item.revision }, item.enabled ? "Agent 已停用" : "Agent 已启用"); }
+  if (action === "channel-create") return openForm("channel-create", null);
+  if (action === "channel-configure") return openForm("channel-configure", state.channels.find(function(c) { return c.connectionId === element.dataset.id; }));
+  if (action === "channel-toggle") { const item = state.channels.find(function(c) { return c.connectionId === element.dataset.id; }); return mutate("/channels/" + encodeURIComponent(item.connectionId) + "/" + (item.enabled ? "disable" : "enable"), "POST", { expectedRevision: item.revision }, item.enabled ? "渠道已停用" : "渠道已启用"); }
+  if (action === "bind-open") return openForm("bind", { connectionId: element.dataset.connection, conversationId: element.dataset.conversation });
+  if (action === "installation-rebind") return openForm("rebind", byInstallation(element.dataset.id));
+  if (action === "installation-command" && requireConfirm(element)) { const item = byInstallation(element.dataset.id); return mutate("/installations/" + encodeURIComponent(item.installationId) + "/" + element.dataset.command, "POST", { expectedRevision: item.revision }, "会话实例状态已更新"); }
+  if (action === "workspace-create") return openForm("workspace", null);
+  if (action === "workspace-toggle") { const item = state.workspaces.find(function(w) { return w.codingWorkspaceId === element.dataset.id; }); return mutate("/coding-workspaces/" + encodeURIComponent(item.codingWorkspaceId) + "/" + (item.enabled ? "disable" : "enable"), "POST", { expectedRevision: item.revision }, item.enabled ? "编程空间已停用" : "编程空间已启用"); }
+  if (action === "knowledge-import") return openForm("knowledge-import", null);
+  if (action === "bundle-disable" && requireConfirm(element)) return mutate("/installations/" + encodeURIComponent(state.selectedKnowledgeInstallation) + "/knowledge/bundles/" + encodeURIComponent(element.dataset.id) + "/disable", "POST", { expectedRevision: Number(element.dataset.revision) }, "静态知识已停用");
+  if (action === "candidate-edit") return openForm("candidate-edit", state.knowledge.dynamicCandidates.find(function(item) { return item.candidateId === element.dataset.id; }));
+  if (action === "candidate-command" && requireConfirm(element)) return mutate("/installations/" + encodeURIComponent(state.selectedKnowledgeInstallation) + "/knowledge/candidates/" + encodeURIComponent(element.dataset.id) + "/" + element.dataset.command, "POST", { expectedRevision: Number(element.dataset.revision) }, element.dataset.command === "confirm" ? "知识已确认并立即生效" : "这条积累已暂不采用");
+  if (action === "task-detail") { try { state.taskDetail = await api("/tasks/" + encodeURIComponent(element.dataset.id)); openTaskDetail(); } catch (error) { notify(error.message, true); } return; }
+  if ((action === "task-cancel" || action === "task-retry") && requireConfirm(element)) { const task = state.taskDetail.task; return mutate("/tasks/" + encodeURIComponent(task.taskId) + "/" + (action === "task-cancel" ? "cancel" : "retry"), "POST", { expectedRevision: task.revision }, action === "task-cancel" ? "已请求取消任务" : "已创建重试尝试"); }
 });
+document.addEventListener("change", async function(event) { if (event.target.id === "knowledge-installation") { state.selectedKnowledgeInstallation = event.target.value; await loadKnowledge(); render(); } if (event.target.id === "task-installation") { state.selectedTaskInstallation = event.target.value; await loadTasks(); render(); } });
+dialogBody.addEventListener("submit", async function(event) { event.preventDefault(); if (!event.target.reportValidity()) return; try { await submitForm(event.target); } catch (error) { notify(error.message || "请检查输入", true); } });
+dialog.addEventListener("click", function(event) { if (event.target === dialog) closeDialog(); });
+document.addEventListener("visibilitychange", function() { if (document.hidden) clearTimeout(state.pollTimer); else { refresh(false); schedulePoll(); } });
+function openTaskDetail() {
+  const detail = state.taskDetail; const task = detail.task; dialogKicker.textContent = "TASK ATTRIBUTION"; dialogTitle.textContent = "任务 " + shortId(task.taskId); const canCancel = task.status === "queued" || task.status === "running"; const canRetry = task.status === "failed" || task.status === "cancelled";
+  dialogBody.innerHTML = '<div class="detail-sheet"><div class="chip-row">' + pill(task.status) + '<span class="chip">修订 ' + task.revision + '</span><span class="chip">尝试 ' + task.attemptCount + '</span></div><section class="detail-block"><h3>发起人与要求</h3><div class="detail-grid"><div class="datum"><label>发起人</label><p>' + esc(task.actorDisplayName || task.actorId) + '</p></div><div class="datum"><label>发起会话</label><p>' + esc(shortId(task.installationId)) + '</p></div><div class="datum is-wide"><label>原始要求</label><p>' + esc(task.request) + '</p></div></div></section><section class="detail-block"><h3>运行与集成</h3><div class="detail-grid"><div class="datum"><label>集成状态</label><p>' + esc(statusLabel(task.integrationState)) + '</p></div><div class="datum"><label>完成提醒</label><p>' + esc(statusLabel((detail.notification && detail.notification.state) || task.notificationState)) + '</p></div><div class="datum"><label>开始时间</label><p>' + esc(when(task.startedAt)) + '</p></div><div class="datum"><label>完成时间</label><p>' + esc(when(task.completedAt)) + '</p></div></div></section><section class="detail-block"><h3>Runtime 子任务</h3><pre class="code-block">' + esc(JSON.stringify(detail.runs || [], null, 2)) + '</pre></section><section class="detail-block"><h3>事件脉络</h3><pre class="code-block">' + esc(JSON.stringify(detail.events || [], null, 2)) + '</pre></section><div class="form-actions">' + (canCancel ? '<button type="button" class="danger-button" data-action="task-cancel" data-confirm="确定请求取消这个任务吗？" data-mutation>取消任务</button>' : "") + (canRetry ? '<button type="button" class="secondary-button" data-action="task-retry" data-confirm="确定为这个任务创建一次新尝试吗？" data-mutation>重试任务</button>' : "") + '<button type="button" class="quiet-button" data-action="close-dialog">关闭</button></div></div>'; dialog.showModal();
+}
+(async function boot() { try { await loadBase(); setConnection(true, "本地连接正常"); render(); schedulePoll(); } catch (error) { setConnection(false, "无法连接"); renderFatal(error); } })();
 `;

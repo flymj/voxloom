@@ -3,8 +3,17 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { AdminService } from "../src/admin/admin-service.ts";
+import {
+  CONSOLE_HTML,
+  CONSOLE_JS,
+} from "../src/admin/console-assets.ts";
 import { startAdminConsole } from "../src/admin/console-server.ts";
 import { resolvePaths } from "../src/config/paths.ts";
+import { DynamicKnowledgeService } from "../src/knowledge/dynamic-service.ts";
+import { CredentialStore } from "../src/secrets/credential-store.ts";
+import { Registry } from "../src/storage/registry.ts";
+import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
 
 const roots: string[] = [];
 const stops: Array<() => Promise<void>> = [];
@@ -27,6 +36,27 @@ function headers(origin: string, token = "test-console-token") {
     "content-type": "application/json",
   };
 }
+
+test("embeds a CSP-compatible localized workbench without persisting its token", () => {
+  expect(CONSOLE_HTML).toContain("渠道与会话");
+  expect(CONSOLE_HTML).toContain('src="/assets/console.js"');
+  expect(CONSOLE_HTML).not.toMatch(/<script(?![^>]*\bsrc=)/iu);
+  expect(CONSOLE_HTML).not.toMatch(/\sstyle=/iu);
+  expect(CONSOLE_JS).not.toMatch(/localStorage|sessionStorage/iu);
+  expect(CONSOLE_JS).toContain("history.replaceState");
+  for (const view of [
+    "overview",
+    "agents",
+    "channels",
+    "installations",
+    "knowledge",
+    "workspaces",
+    "tasks",
+  ]) {
+    expect(CONSOLE_HTML).toContain(`data-view="${view}"`);
+  }
+  expect(() => new Function(CONSOLE_JS)).not.toThrow();
+});
 
 test("rejects non-loopback administration listeners", async () => {
   const value = fixture();
@@ -58,6 +88,8 @@ test("serves protected no-store API behind a fragment token", async () => {
     "default-src 'self'",
   );
   expect(html).toContain("VoxLoom");
+  expect(html).toContain("渠道与会话");
+  expect(html).not.toContain("\\u6982\\u89c8");
   expect(html).not.toContain("test-console-token");
 
   const unauthorized = await fetch(`${console.origin}/api/admin/v1/overview`);
@@ -248,4 +280,88 @@ test("exposes revision-checked lifecycle actions", async () => {
     enabled: false,
     revision: createdWorkspace.revision + 1,
   });
+});
+
+test("edits and confirms installation-scoped knowledge through the API", async () => {
+  const value = fixture();
+  const registry = Registry.open(value.paths.registryDb);
+  const workspaces = new WorkspaceManager(value.paths.workspacesDir);
+  const admin = new AdminService({
+    registry,
+    workspaces,
+    credentials: CredentialStore.open(value.paths.credentialsFile),
+  });
+  const agent = admin.createAgent({
+    displayName: "Knowledge Agent",
+    modelId: "fixture:model",
+    instructions: "Answer.",
+  });
+  registry.createConnection({
+    connectionId: "knowledge-channel",
+    displayName: "DingTalk",
+    clientId: "knowledge-client",
+    robotCode: "knowledge-robot",
+    secretRef: "dingtalk/knowledge-channel",
+    secretGeneration: 1,
+  });
+  registry.discover({
+    provider: "dingtalk",
+    connectionId: "knowledge-channel",
+    conversationId: "knowledge-group",
+    conversationKind: "group",
+    displayName: "Knowledge group",
+    seenAt: 1,
+  });
+  const installation = admin.bindInstallation({
+    connectionId: "knowledge-channel",
+    conversationId: "knowledge-group",
+    agentId: agent.agentId,
+    agentRevisionPolicy: "follow_latest",
+    pinnedAgentRevision: null,
+    codingWorkspaceId: null,
+    expectedRevision: null,
+  });
+  const candidate = new DynamicKnowledgeService(
+    workspaces.open(installation),
+  ).propose({
+    sourceRuntimeRunId: "knowledge-run",
+    question: "Original question",
+    answer: "Original answer",
+    createdAt: 1,
+  });
+  workspaces.close();
+  registry.close();
+
+  const console = await startAdminConsole({
+    paths: value.paths,
+    hostname: "127.0.0.1",
+    port: 0,
+    token: "test-console-token",
+  });
+  stops.push(console.stop);
+  const base = `${console.origin}/api/admin/v1/installations/${installation.installationId}/knowledge/candidates/${candidate.candidateId}`;
+  const editedResponse = await fetch(base, {
+    method: "PATCH",
+    headers: headers(console.origin),
+    body: JSON.stringify({
+      expectedRevision: candidate.revision,
+      title: "Reviewed question",
+      content: "Reviewed answer",
+    }),
+  });
+  expect(editedResponse.status).toBe(200);
+  const edited = await editedResponse.json() as { revision: number };
+  const confirmedResponse = await fetch(`${base}/confirm`, {
+    method: "POST",
+    headers: headers(console.origin),
+    body: JSON.stringify({ expectedRevision: edited.revision }),
+  });
+  expect(confirmedResponse.status).toBe(200);
+  expect(await confirmedResponse.json()).toMatchObject({ status: "active" });
+  const stale = await fetch(`${base}/reject`, {
+    method: "POST",
+    headers: headers(console.origin),
+    body: JSON.stringify({ expectedRevision: edited.revision }),
+  });
+  expect(stale.status).toBe(409);
 });

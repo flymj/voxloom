@@ -8,9 +8,6 @@ import type {
   AgentLimits,
 } from "./domain.ts";
 import { runDoctor } from "./doctor.ts";
-import { KnowledgeImportService } from "./knowledge/import-service.ts";
-import { KnowledgeRetriever } from "./knowledge/retriever.ts";
-import { DynamicKnowledgeService } from "./knowledge/dynamic-service.ts";
 import type { CodingTaskStatus } from "./coding/task-model.ts";
 import {
   CredentialStore,
@@ -618,16 +615,8 @@ async function installationCommand(
   throw new Error("unknown installation command");
 }
 
-function activeInstallation(registry: Registry, installationId: string) {
-  const installation = registry.getInstallation(installationId) ??
-    notFound("Conversation installation");
-  if (!installation.enabled) throw new Error("Conversation installation is inactive");
-  return installation;
-}
-
 async function knowledgeCommand(
-  registry: Registry,
-  workspaces: WorkspaceManager,
+  admin: AdminService,
   args: readonly string[],
   json: boolean,
 ): Promise<CliResult> {
@@ -642,49 +631,48 @@ async function knowledgeCommand(
       "--expected-revision",
     ];
     const options = parseOptions(args.slice(2), optionNames);
-    const installation = activeInstallation(
-      registry,
-      required(options, "--installation"),
-    );
-    const store = workspaces.open(installation);
-    const service = new DynamicKnowledgeService(store);
-    if (candidateAction === "list") return success(store.listDynamicCandidates(), json);
+    const installationId = required(options, "--installation");
+    if (candidateAction === "list") {
+      return success(admin.installationKnowledge(installationId).dynamicCandidates, json);
+    }
     if (candidateAction === "show") {
       return success(
-        store.getDynamicCandidate(required(options, "--candidate")) ??
-          notFound("Dynamic candidate"),
+        admin.dynamicKnowledgeCandidate(
+          installationId,
+          required(options, "--candidate"),
+        ),
         json,
       );
     }
     if (candidateAction === "edit") {
       return success(
-        service.edit(
-          required(options, "--candidate"),
-          integer(options, "--expected-revision")!,
-          required(options, "--title"),
-          required(options, "--content"),
-          Date.now(),
-        ),
+        admin.editDynamicKnowledge({
+          installationId,
+          candidateId: required(options, "--candidate"),
+          expectedRevision: integer(options, "--expected-revision")!,
+          title: required(options, "--title"),
+          content: required(options, "--content"),
+        }),
         json,
       );
     }
     if (candidateAction === "confirm") {
       return success(
-        service.confirm(
-          required(options, "--candidate"),
-          integer(options, "--expected-revision")!,
-          Date.now(),
-        ),
+        admin.confirmDynamicKnowledge({
+          installationId,
+          candidateId: required(options, "--candidate"),
+          expectedRevision: integer(options, "--expected-revision")!,
+        }),
         json,
       );
     }
     if (candidateAction === "reject") {
       return success(
-        service.reject(
-          required(options, "--candidate"),
-          integer(options, "--expected-revision")!,
-          Date.now(),
-        ),
+        admin.rejectDynamicKnowledge({
+          installationId,
+          candidateId: required(options, "--candidate"),
+          expectedRevision: integer(options, "--expected-revision")!,
+        }),
         json,
       );
     }
@@ -696,34 +684,26 @@ async function knowledgeCommand(
       "--release",
       "--label",
     ]);
-    const installation = activeInstallation(
-      registry,
-      required(options, "--installation"),
-    );
-    const result = new KnowledgeImportService(workspaces.open(installation)).import({
+    return success(admin.importStaticKnowledge({
+      installationId: required(options, "--installation"),
       releaseDir: required(options, "--release"),
       label: required(options, "--label"),
-    });
-    const { bundlePath: _bundlePath, releasePath: _releasePath, ...record } = result;
-    return success(record, json);
+    }), json);
   }
   if (action === "list") {
     const options = parseOptions(args.slice(1), ["--installation"]);
-    const installation = activeInstallation(
-      registry,
-      required(options, "--installation"),
+    return success(
+      admin.installationKnowledge(required(options, "--installation")).staticBundles,
+      json,
     );
-    return success(workspaces.open(installation).listStaticBundles(), json);
   }
   if (action === "show") {
     const options = parseOptions(args.slice(1), ["--installation", "--bundle"]);
-    const installation = activeInstallation(
-      registry,
-      required(options, "--installation"),
-    );
     return success(
-      workspaces.open(installation).getStaticBundle(required(options, "--bundle")) ??
-        notFound("Knowledge bundle"),
+      admin.staticKnowledgeBundle(
+        required(options, "--installation"),
+        required(options, "--bundle"),
+      ),
       json,
     );
   }
@@ -733,26 +713,20 @@ async function knowledgeCommand(
       "--bundle",
       "--expected-revision",
     ]);
-    const installation = activeInstallation(
-      registry,
-      required(options, "--installation"),
-    );
     return success(
-      workspaces.open(installation).disableStaticBundle(
-        required(options, "--bundle"),
-        integer(options, "--expected-revision")!,
-      ),
+      admin.disableStaticKnowledge({
+        installationId: required(options, "--installation"),
+        bundleId: required(options, "--bundle"),
+        expectedRevision: integer(options, "--expected-revision")!,
+      }),
       json,
     );
   }
   if (action === "search") {
     const options = parseOptions(args.slice(1), ["--installation", "--query"]);
-    const installation = activeInstallation(
-      registry,
-      required(options, "--installation"),
-    );
     return success(
-      new KnowledgeRetriever(workspaces.open(installation)).search(
+      admin.searchKnowledge(
+        required(options, "--installation"),
         required(options, "--query"),
       ),
       json,
@@ -936,7 +910,7 @@ export async function runCli(argv: readonly string[]): Promise<CliResult> {
         return await installationCommand(admin, args, invocation.json);
       }
       if (command === "knowledge") {
-        return await knowledgeCommand(registry, workspaces, args, invocation.json);
+        return await knowledgeCommand(admin, args, invocation.json);
       }
       if (command === "workspace") {
         return await workspaceCommand(registry, workspaces, args, invocation.json);

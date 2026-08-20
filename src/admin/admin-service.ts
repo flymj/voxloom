@@ -10,6 +10,9 @@ import type { Registry } from "../storage/registry.ts";
 import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import { CodingTaskService } from "../coding/task-service.ts";
 import type { CodingTaskStatus } from "../coding/task-model.ts";
+import { DynamicKnowledgeService } from "../knowledge/dynamic-service.ts";
+import { KnowledgeImportService } from "../knowledge/import-service.ts";
+import { KnowledgeRetriever } from "../knowledge/retriever.ts";
 
 const TASK_STATES = new Set<CodingTaskStatus>([
   "queued",
@@ -312,6 +315,92 @@ export class AdminService {
     };
   }
 
+  staticKnowledgeBundle(installationId: string, bundleId: string) {
+    const installation = this.installation(installationId);
+    return this.#workspaces.open(installation).getStaticBundle(bundleId) ??
+      notFound("Knowledge bundle");
+  }
+
+  dynamicKnowledgeCandidate(installationId: string, candidateId: string) {
+    const installation = this.installation(installationId);
+    return this.#workspaces.open(installation).getDynamicCandidate(candidateId) ??
+      notFound("Dynamic candidate");
+  }
+
+  searchKnowledge(installationId: string, query: string) {
+    const installation = this.#activeInstallation(installationId);
+    return new KnowledgeRetriever(this.#workspaces.open(installation)).search(query);
+  }
+
+  importStaticKnowledge(input: {
+    installationId: string;
+    releaseDir: string;
+    label: string;
+  }) {
+    const installation = this.#activeInstallation(input.installationId);
+    const imported = new KnowledgeImportService(
+      this.#workspaces.open(installation),
+    ).import({ releaseDir: input.releaseDir, label: input.label });
+    const { bundlePath: _bundlePath, releasePath: _releasePath, ...record } =
+      imported;
+    return record;
+  }
+
+  disableStaticKnowledge(input: {
+    installationId: string;
+    bundleId: string;
+    expectedRevision: number;
+  }) {
+    const installation = this.#activeInstallation(input.installationId);
+    return this.#workspaces.open(installation).disableStaticBundle(
+      input.bundleId,
+      input.expectedRevision,
+    );
+  }
+
+  editDynamicKnowledge(input: {
+    installationId: string;
+    candidateId: string;
+    expectedRevision: number;
+    title: string;
+    content: string;
+  }) {
+    const installation = this.#activeInstallation(input.installationId);
+    return new DynamicKnowledgeService(this.#workspaces.open(installation)).edit(
+      input.candidateId,
+      input.expectedRevision,
+      input.title,
+      input.content,
+      Date.now(),
+    );
+  }
+
+  confirmDynamicKnowledge(input: {
+    installationId: string;
+    candidateId: string;
+    expectedRevision: number;
+  }) {
+    const installation = this.#activeInstallation(input.installationId);
+    return new DynamicKnowledgeService(this.#workspaces.open(installation)).confirm(
+      input.candidateId,
+      input.expectedRevision,
+      Date.now(),
+    );
+  }
+
+  rejectDynamicKnowledge(input: {
+    installationId: string;
+    candidateId: string;
+    expectedRevision: number;
+  }) {
+    const installation = this.#activeInstallation(input.installationId);
+    return new DynamicKnowledgeService(this.#workspaces.open(installation)).reject(
+      input.candidateId,
+      input.expectedRevision,
+      Date.now(),
+    );
+  }
+
   listTasks(input: {
     installationId: string | null;
     state: CodingTaskStatus | null;
@@ -394,5 +483,13 @@ export class AdminService {
       throw new Error("coding task installation mismatch");
     }
     return { schedule, installation, store, task };
+  }
+
+  #activeInstallation(installationId: string): ConversationInstallation {
+    const installation = this.installation(installationId);
+    if (!installation.enabled) {
+      throw new Error("Conversation installation is inactive");
+    }
+    return installation;
   }
 }

@@ -1,11 +1,13 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { AdminService } from "../src/admin/admin-service.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { CodingTaskService } from "../src/coding/task-service.ts";
+import { DynamicKnowledgeService } from "../src/knowledge/dynamic-service.ts";
 import { CredentialStore } from "../src/secrets/credential-store.ts";
 import { Registry } from "../src/storage/registry.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
@@ -26,6 +28,35 @@ function fixture() {
   const credentials = CredentialStore.open(paths.credentialsFile);
   const service = new AdminService({ registry, workspaces, credentials });
   return { root, codeRoot, paths, registry, workspaces, credentials, service };
+}
+
+function knowledgeRelease(root: string): string {
+  const directory = join(root, "knowledge-release");
+  mkdirSync(join(directory, "store"), { recursive: true });
+  const runtime = JSON.stringify({ schema_version: 1, build_id: "admin-build" });
+  const segments = `${JSON.stringify({
+    segment_id: "admin-segment",
+    segment_set: "section",
+    doc_id: "admin-doc",
+    section_id: "admin-section",
+    text: "VoxLoom administration knowledge.",
+    metadata: { source_locator: { normalized_path: "admin.md" } },
+  })}\n`;
+  writeFileSync(join(directory, "runtime_manifest.json"), runtime);
+  writeFileSync(join(directory, "store", "segments.jsonl"), segments);
+  writeFileSync(
+    join(directory, "release_manifest.json"),
+    JSON.stringify({
+      schema_version: 2,
+      build_id: "admin-build",
+      created_at: "2026-08-21T00:00:00Z",
+      payload_checksums: {
+        "runtime_manifest.json": createHash("sha256").update(runtime).digest("hex"),
+        "store/segments.jsonl": createHash("sha256").update(segments).digest("hex"),
+      },
+    }),
+  );
+  return directory;
 }
 
 test("shares revision-checked Agent and Channel administration without secret reflection", () => {
@@ -204,6 +235,85 @@ test("keeps task list safe and exposes attribution only for exact detail", () =>
         request: "sensitive coding request",
       },
     });
+  } finally {
+    value.workspaces.close();
+    value.registry.close();
+  }
+});
+
+test("mutates installation knowledge through revision-checked shared operations", () => {
+  const value = fixture();
+  try {
+    const agent = value.service.createAgent({
+      displayName: "Knowledge Agent",
+      instructions: "Answer.",
+      modelId: "fixture:model",
+    });
+    value.registry.createConnection({
+      connectionId: "knowledge-channel",
+      displayName: "DingTalk",
+      clientId: "knowledge-client",
+      robotCode: "knowledge-robot",
+      secretRef: "dingtalk/knowledge-channel",
+      secretGeneration: 1,
+    });
+    value.registry.discover({
+      provider: "dingtalk",
+      connectionId: "knowledge-channel",
+      conversationId: "knowledge-group",
+      conversationKind: "group",
+      displayName: "knowledge-group",
+      seenAt: 1,
+    });
+    const installation = value.service.bindInstallation({
+      connectionId: "knowledge-channel",
+      conversationId: "knowledge-group",
+      agentId: agent.agentId,
+      agentRevisionPolicy: "follow_latest",
+      pinnedAgentRevision: null,
+      codingWorkspaceId: null,
+      expectedRevision: null,
+    });
+
+    const bundle = value.service.importStaticKnowledge({
+      installationId: installation.installationId,
+      releaseDir: knowledgeRelease(value.root),
+      label: "Operations",
+    });
+    expect(bundle).toMatchObject({ label: "Operations", status: "active" });
+    expect(JSON.stringify(bundle)).not.toContain("releasePath");
+    expect(value.service.disableStaticKnowledge({
+      installationId: installation.installationId,
+      bundleId: bundle.bundleId,
+      expectedRevision: bundle.revision,
+    }).status).toBe("disabled");
+
+    const candidate = new DynamicKnowledgeService(
+      value.workspaces.open(installation),
+    ).propose({
+      sourceRuntimeRunId: "knowledge-run",
+      question: "What changed?",
+      answer: "The operation is durable.",
+      createdAt: 10,
+    });
+    const edited = value.service.editDynamicKnowledge({
+      installationId: installation.installationId,
+      candidateId: candidate.candidateId,
+      expectedRevision: candidate.revision,
+      title: "Durable operation",
+      content: "The operation is revision checked.",
+    });
+    expect(edited.revision).toBe(candidate.revision + 1);
+    expect(value.service.confirmDynamicKnowledge({
+      installationId: installation.installationId,
+      candidateId: candidate.candidateId,
+      expectedRevision: edited.revision,
+    }).status).toBe("active");
+    expect(() => value.service.rejectDynamicKnowledge({
+      installationId: installation.installationId,
+      candidateId: candidate.candidateId,
+      expectedRevision: edited.revision,
+    })).toThrow("revision conflict");
   } finally {
     value.workspaces.close();
     value.registry.close();

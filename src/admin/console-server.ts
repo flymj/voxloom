@@ -85,6 +85,15 @@ const rebindSchema = z.object({
 const revisionSchema = z.object({
   expectedRevision: z.number().int().positive(),
 }).strict();
+const knowledgeImportSchema = z.object({
+  releaseDir: z.string().trim().min(1).max(4_096),
+  label: z.string().trim().min(1).max(200),
+}).strict();
+const candidatePatchSchema = z.object({
+  expectedRevision: z.number().int().positive(),
+  title: z.string().trim().min(1).max(120),
+  content: z.string().trim().min(1).max(64_000),
+}).strict();
 
 export interface AdminConsoleHost {
   origin: string;
@@ -325,6 +334,55 @@ async function routeRequest(
     return jsonResponse(200, admin.installationKnowledge(
       decodeURIComponent(knowledgeMatch[1]!),
     ));
+  }
+  const knowledgeImport = path.match(
+    /^\/api\/admin\/v1\/installations\/([^/]+)\/knowledge\/import$/u,
+  );
+  if (knowledgeImport !== null && request.method === "POST") {
+    const body = knowledgeImportSchema.parse(await requestBody(request));
+    return jsonResponse(201, admin.importStaticKnowledge({
+      installationId: decodeURIComponent(knowledgeImport[1]!),
+      ...body,
+    }));
+  }
+  const staticKnowledgeAction = path.match(
+    /^\/api\/admin\/v1\/installations\/([^/]+)\/knowledge\/bundles\/([^/]+)\/disable$/u,
+  );
+  if (staticKnowledgeAction !== null && request.method === "POST") {
+    const body = revisionSchema.parse(await requestBody(request));
+    return jsonResponse(200, admin.disableStaticKnowledge({
+      installationId: decodeURIComponent(staticKnowledgeAction[1]!),
+      bundleId: decodeURIComponent(staticKnowledgeAction[2]!),
+      expectedRevision: body.expectedRevision,
+    }));
+  }
+  const dynamicKnowledgeMatch = path.match(
+    /^\/api\/admin\/v1\/installations\/([^/]+)\/knowledge\/candidates\/([^/]+)$/u,
+  );
+  if (dynamicKnowledgeMatch !== null && request.method === "PATCH") {
+    const body = candidatePatchSchema.parse(await requestBody(request));
+    return jsonResponse(200, admin.editDynamicKnowledge({
+      installationId: decodeURIComponent(dynamicKnowledgeMatch[1]!),
+      candidateId: decodeURIComponent(dynamicKnowledgeMatch[2]!),
+      ...body,
+    }));
+  }
+  const dynamicKnowledgeAction = path.match(
+    /^\/api\/admin\/v1\/installations\/([^/]+)\/knowledge\/candidates\/([^/]+)\/(confirm|reject)$/u,
+  );
+  if (dynamicKnowledgeAction !== null && request.method === "POST") {
+    const body = revisionSchema.parse(await requestBody(request));
+    const input = {
+      installationId: decodeURIComponent(dynamicKnowledgeAction[1]!),
+      candidateId: decodeURIComponent(dynamicKnowledgeAction[2]!),
+      expectedRevision: body.expectedRevision,
+    };
+    return jsonResponse(
+      200,
+      dynamicKnowledgeAction[3] === "confirm"
+        ? admin.confirmDynamicKnowledge(input)
+        : admin.rejectDynamicKnowledge(input),
+    );
   }
   if (request.method === "GET" && path === "/api/admin/v1/coding-workspaces") {
     return jsonResponse(200, admin.listCodingWorkspaces());
