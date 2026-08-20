@@ -17,6 +17,7 @@ import {
   redact,
 } from "./secrets/credential-store.ts";
 import { Registry } from "./storage/registry.ts";
+import type { InstallationBindingOptions } from "./storage/registry.ts";
 import { WorkspaceManager } from "./workspaces/workspace-manager.ts";
 
 export interface CliResult {
@@ -40,12 +41,14 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] init [--json]
   voxloom [--data-dir PATH] agent add --name NAME --model MODEL --instructions TEXT [--capabilities assistant,coding] [limits] [--json]
   voxloom [--data-dir PATH] agent list|show|update|enable|disable [options] [--json]
+  voxloom [--data-dir PATH] coding-workspace add|list|show|enable|disable [options] [--json]
   voxloom [--data-dir PATH] channel add --name NAME --client-id ID --robot-code CODE [--json]
   voxloom [--data-dir PATH] channel list|show|enable|disable|status [options] [--json]
   voxloom [--data-dir PATH] channel configure --connection ID [--default-agent ID] [--streaming-card-template-id ID] [--streaming-card-content-key KEY] [--reaction-emotion-id ID --reaction-background-id ID] --expected-revision N [--json]
   voxloom [--data-dir PATH] conversation discovered|list|show [options] [--json]
-  voxloom [--data-dir PATH] conversation bind --connection ID --conversation ID --agent ID [--expected-revision N] [--json]
+  voxloom [--data-dir PATH] conversation bind --connection ID --conversation ID --agent ID [--revision-policy latest|pinned] [--agent-revision N] [--coding-workspace ID] [--expected-revision N] [--json]
   voxloom [--data-dir PATH] conversation unbind --installation ID --expected-revision N [--json]
+  voxloom [--data-dir PATH] installation pause|resume|rebind|unbind [options] [--json]
   voxloom [--data-dir PATH] group ...  # compatibility alias for conversation
   voxloom [--data-dir PATH] knowledge import|list|show|disable|search [options] [--json]
   voxloom [--data-dir PATH] knowledge candidate list|show|edit|confirm|reject [options] [--json]
@@ -428,6 +431,79 @@ async function channelCommand(
   throw new Error("unknown channel command");
 }
 
+async function codingWorkspaceCommand(
+  registry: Registry,
+  args: readonly string[],
+  json: boolean,
+): Promise<CliResult> {
+  const action = args[0] ?? "";
+  if (action === "add") {
+    const options = parseOptions(args.slice(1), ["--name", "--path"]);
+    return success(
+      registry.createCodingWorkspace({
+        displayName: required(options, "--name"),
+        rootPath: required(options, "--path"),
+      }),
+      json,
+    );
+  }
+  if (action === "list") {
+    parseOptions(args.slice(1), []);
+    return success(registry.listCodingWorkspaces(), json);
+  }
+  if (action === "show") {
+    const options = parseOptions(args.slice(1), ["--coding-workspace"]);
+    return success(
+      registry.getCodingWorkspace(required(options, "--coding-workspace")) ??
+        notFound("Coding workspace"),
+      json,
+    );
+  }
+  if (action === "enable" || action === "disable") {
+    const options = parseOptions(args.slice(1), [
+      "--coding-workspace",
+      "--expected-revision",
+    ]);
+    return success(
+      registry.setCodingWorkspaceEnabled(
+        required(options, "--coding-workspace"),
+        action === "enable",
+        integer(options, "--expected-revision")!,
+      ),
+      json,
+    );
+  }
+  throw new Error("unknown coding workspace command");
+}
+
+function bindingOptions(
+  options: ParsedOptions,
+  defaultToLatest: boolean,
+): InstallationBindingOptions {
+  const rawPolicy = options.values.get("--revision-policy");
+  const rawRevision = options.values.get("--agent-revision");
+  if (rawPolicy === undefined && !defaultToLatest) {
+    if (rawRevision !== undefined) {
+      throw new Error("--agent-revision requires --revision-policy pinned");
+    }
+    return {};
+  }
+  const policy = rawPolicy ?? "latest";
+  if (policy !== "latest" && policy !== "pinned") {
+    throw new Error("--revision-policy must be latest or pinned");
+  }
+  if (policy === "latest") {
+    if (rawRevision !== undefined) {
+      throw new Error("latest revision policy cannot use --agent-revision");
+    }
+    return { agentRevisionPolicy: "follow_latest", pinnedAgentRevision: null };
+  }
+  return {
+    agentRevisionPolicy: "pinned",
+    pinnedAgentRevision: integer(options, "--agent-revision")!,
+  };
+}
+
 async function conversationCommand(
   registry: Registry,
   args: readonly string[],
@@ -455,14 +531,20 @@ async function conversationCommand(
       "--connection",
       "--conversation",
       "--agent",
+      "--revision-policy",
+      "--agent-revision",
+      "--coding-workspace",
       "--expected-revision",
     ]);
+    const binding = bindingOptions(options, true);
+    binding.codingWorkspaceId = options.values.get("--coding-workspace") ?? null;
     return success(
       registry.bindGroup(
         required(options, "--connection"),
         required(options, "--conversation"),
         required(options, "--agent"),
         integer(options, "--expected-revision", false),
+        binding,
       ),
       json,
     );
@@ -481,6 +563,65 @@ async function conversationCommand(
     );
   }
   throw new Error("unknown conversation command");
+}
+
+async function installationCommand(
+  registry: Registry,
+  args: readonly string[],
+  json: boolean,
+): Promise<CliResult> {
+  const action = args[0] ?? "";
+  if (action === "pause" || action === "resume" || action === "unbind") {
+    const options = parseOptions(args.slice(1), [
+      "--installation",
+      "--expected-revision",
+    ]);
+    const installationId = required(options, "--installation");
+    const expectedRevision = integer(options, "--expected-revision")!;
+    const result =
+      action === "pause"
+        ? registry.pauseInstallation(installationId, expectedRevision)
+        : action === "resume"
+          ? registry.resumeInstallation(installationId, expectedRevision)
+          : registry.unbindInstallation(installationId, expectedRevision);
+    return success(result, json);
+  }
+  if (action === "rebind") {
+    const options = parseOptions(
+      args.slice(1),
+      [
+        "--installation",
+        "--agent",
+        "--revision-policy",
+        "--agent-revision",
+        "--coding-workspace",
+        "--expected-revision",
+      ],
+      ["--clear-coding-workspace"],
+    );
+    if (
+      options.flags.has("--clear-coding-workspace") &&
+      options.values.has("--coding-workspace")
+    ) {
+      throw new Error("--coding-workspace conflicts with --clear-coding-workspace");
+    }
+    const binding = bindingOptions(options, false);
+    if (options.flags.has("--clear-coding-workspace")) {
+      binding.codingWorkspaceId = null;
+    } else if (options.values.has("--coding-workspace")) {
+      binding.codingWorkspaceId = options.values.get("--coding-workspace")!;
+    }
+    return success(
+      registry.rebindInstallation(
+        required(options, "--installation"),
+        required(options, "--agent"),
+        integer(options, "--expected-revision")!,
+        binding,
+      ),
+      json,
+    );
+  }
+  throw new Error("unknown installation command");
 }
 
 function activeInstallation(registry: Registry, installationId: string) {
@@ -708,6 +849,9 @@ export async function runCli(argv: readonly string[]): Promise<CliResult> {
       if (command === "agent") {
         return await agentCommand(registry, args, invocation.json);
       }
+      if (command === "coding-workspace") {
+        return await codingWorkspaceCommand(registry, args, invocation.json);
+      }
       if (command === "channel") {
         return await channelCommand(
           registry,
@@ -719,6 +863,9 @@ export async function runCli(argv: readonly string[]): Promise<CliResult> {
       }
       if (command === "conversation" || command === "group") {
         return await conversationCommand(registry, args, invocation.json);
+      }
+      if (command === "installation") {
+        return await installationCommand(registry, args, invocation.json);
       }
       if (command === "knowledge") {
         return await knowledgeCommand(registry, workspaces, args, invocation.json);

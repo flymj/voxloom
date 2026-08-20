@@ -66,6 +66,32 @@ test("one connection streams two explicitly bound group mentions", async () => {
   expect(fixture.channel.sent).toHaveLength(0);
 });
 
+test("a pinned installation runs its immutable Agent revision", async () => {
+  const fixture = makeDispatchFixture();
+  const installed = fixture.bind("group-a", "Agent v1", "Instruction v1");
+  const original = fixture.registry.getAgent(installed.agentId)!;
+  fixture.registry.updateAgent(original.agentId, original.revision, {
+    displayName: "Agent v2",
+    instructions: "Instruction v2",
+  });
+  fixture.registry.bindGroup(
+    "c1",
+    "group-a",
+    original.agentId,
+    installed.revision,
+    {
+      agentRevisionPolicy: "pinned",
+      pinnedAgentRevision: original.revision,
+    },
+  );
+  fixture.acceptMention("group-a", "event-a", "question");
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  expect(fixture.runtime.calls).toHaveLength(1);
+  expect(fixture.runtime.calls[0]?.instructions[0]).toBe("Instruction v1");
+});
+
 test("unbound and non-mentioned group events never reach Runtime", async () => {
   const fixture = makeDispatchFixture();
   fixture.accept("unbound", "event-1", true);

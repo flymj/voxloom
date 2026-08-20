@@ -368,6 +368,126 @@ test("conversation commands and legacy group aliases address the same installati
   expect(JSON.parse(unbound.stdout).enabled).toBe(false);
 });
 
+test("registers a coding workspace and manages a retained installation lifecycle", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "voxloom-cli-installation-"));
+  const codeRoot = mkdtempSync(join(tmpdir(), "voxloom-cli-code-"));
+  roots.push(dataDir, codeRoot);
+  const registry = Registry.open(resolvePaths(dataDir).registryDb);
+  const first = registry.createAgent({
+    displayName: "First",
+    instructions: "Build.",
+    modelId: "fixture:model",
+    capabilityPacks: ["assistant", "coding"],
+  });
+  const second = registry.createAgent({
+    displayName: "Second",
+    instructions: "Answer.",
+    modelId: "fixture:model",
+    capabilityPacks: ["assistant"],
+  });
+  registry.createConnection({
+    connectionId: "installation-c",
+    displayName: "D",
+    clientId: "installation-app",
+    robotCode: "installation-robot",
+    secretRef: "dingtalk/installation-c",
+    secretGeneration: 1,
+  });
+  registry.discover({
+    provider: "dingtalk",
+    connectionId: "installation-c",
+    conversationId: "group-1",
+    conversationKind: "group",
+    displayName: "Group",
+    seenAt: 1,
+  });
+  registry.close();
+
+  const workspaceResult = await runCli([
+    "--data-dir", dataDir,
+    "coding-workspace", "add",
+    "--name", "Product repository",
+    "--path", codeRoot,
+    "--json",
+  ]);
+  expect(workspaceResult.code).toBe(0);
+  const codingWorkspace = JSON.parse(workspaceResult.stdout) as {
+    codingWorkspaceId: string;
+  };
+
+  const bindResult = await runCli([
+    "--data-dir", dataDir,
+    "group", "bind",
+    "--connection", "installation-c",
+    "--conversation", "group-1",
+    "--agent", first.agentId,
+    "--revision-policy", "pinned",
+    "--agent-revision", String(first.revision),
+    "--coding-workspace", codingWorkspace.codingWorkspaceId,
+    "--json",
+  ]);
+  expect(bindResult.code).toBe(0);
+  const bound = JSON.parse(bindResult.stdout) as {
+    installationId: string;
+    workspaceId: string;
+    revision: number;
+  };
+
+  const pauseResult = await runCli([
+    "--data-dir", dataDir,
+    "installation", "pause",
+    "--installation", bound.installationId,
+    "--expected-revision", String(bound.revision),
+    "--json",
+  ]);
+  expect(pauseResult.code).toBe(0);
+  const paused = JSON.parse(pauseResult.stdout) as { revision: number };
+  expect(JSON.parse(pauseResult.stdout).state).toBe("paused");
+
+  const resumeResult = await runCli([
+    "--data-dir", dataDir,
+    "installation", "resume",
+    "--installation", bound.installationId,
+    "--expected-revision", String(paused.revision),
+    "--json",
+  ]);
+  const resumed = JSON.parse(resumeResult.stdout) as { revision: number };
+  expect(resumeResult.code).toBe(0);
+  expect(JSON.parse(resumeResult.stdout).state).toBe("active");
+
+  const rebindResult = await runCli([
+    "--data-dir", dataDir,
+    "installation", "rebind",
+    "--installation", bound.installationId,
+    "--agent", second.agentId,
+    "--revision-policy", "latest",
+    "--clear-coding-workspace",
+    "--expected-revision", String(resumed.revision),
+    "--json",
+  ]);
+  expect(rebindResult.code).toBe(0);
+  const rebound = JSON.parse(rebindResult.stdout) as { revision: number };
+  expect(JSON.parse(rebindResult.stdout)).toMatchObject({
+    workspaceId: bound.workspaceId,
+    agentId: second.agentId,
+    agentRevisionPolicy: "follow_latest",
+    codingWorkspaceId: null,
+  });
+
+  const unbindResult = await runCli([
+    "--data-dir", dataDir,
+    "installation", "unbind",
+    "--installation", bound.installationId,
+    "--expected-revision", String(rebound.revision),
+    "--json",
+  ]);
+  expect(unbindResult.code).toBe(0);
+  expect(JSON.parse(unbindResult.stdout)).toMatchObject({
+    workspaceId: bound.workspaceId,
+    state: "unbound_retained",
+  });
+});
+
 test("doctor deep proves two isolated groups without live credentials", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "voxloom-doctor-"));
   roots.push(dataDir);

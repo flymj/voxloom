@@ -237,7 +237,7 @@ export class Dispatcher {
         return;
       }
 
-      const agent = this.#registry.getAgent(installation.agentId);
+      const agent = this.#registry.resolveInstallationAgent(installation);
       if (!installation.enabled || agent === null || !agent.enabled) {
         this.#registry.completeInbox(inbox.inboxId);
         return;

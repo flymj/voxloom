@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -262,6 +262,113 @@ describe("registry", () => {
     expect(rebound.agentId).toBe(secondAgent.agentId);
   });
 
+  test("pins Agent revisions and retains installation data through lifecycle changes", () => {
+    const registry = createRegistry();
+    const codeRoot = mkdtempSync(join(tmpdir(), "voxloom-code-root-"));
+    roots.push(codeRoot);
+    mkdirSync(join(codeRoot, "repo"));
+    const codingWorkspace = registry.createCodingWorkspace({
+      displayName: "Product repository",
+      rootPath: join(codeRoot, "repo"),
+    });
+    const firstAgent = registry.createAgent({
+      displayName: "First v1",
+      instructions: "Original instructions.",
+      modelId: "fixture:model",
+      capabilityPacks: ["assistant", "coding"],
+    });
+    const firstAgentV2 = registry.updateAgent(firstAgent.agentId, firstAgent.revision, {
+      displayName: "First v2",
+    });
+    const secondAgent = registry.createAgent({
+      displayName: "Second",
+      instructions: "Replacement instructions.",
+      modelId: "fixture:model",
+      capabilityPacks: ["assistant"],
+    });
+    registry.createConnection({
+      connectionId: "c1",
+      displayName: "D",
+      clientId: "app-1",
+      robotCode: "robot-1",
+      secretRef: "dingtalk/c1",
+      secretGeneration: 1,
+    });
+    registry.discover({
+      provider: "dingtalk",
+      connectionId: "c1",
+      conversationId: "g1",
+      conversationKind: "group",
+      displayName: "G",
+      seenAt: 1,
+    });
+
+    const pinned = registry.bindGroup("c1", "g1", firstAgent.agentId, null, {
+      agentRevisionPolicy: "pinned",
+      pinnedAgentRevision: firstAgent.revision,
+      codingWorkspaceId: codingWorkspace.codingWorkspaceId,
+    });
+    expect(pinned).toMatchObject({
+      state: "active",
+      enabled: true,
+      agentRevisionPolicy: "pinned",
+      pinnedAgentRevision: 1,
+      codingWorkspaceId: codingWorkspace.codingWorkspaceId,
+    });
+    expect(registry.resolveInstallationAgent(pinned)).toMatchObject({
+      displayName: "First v1",
+      revision: 1,
+    });
+    expect(firstAgentV2.revision).toBe(2);
+
+    const paused = registry.pauseInstallation(
+      pinned.installationId,
+      pinned.revision,
+    );
+    expect(paused).toMatchObject({ state: "paused", enabled: false });
+    const resumed = registry.resumeInstallation(
+      paused.installationId,
+      paused.revision,
+    );
+    expect(resumed).toMatchObject({ state: "active", enabled: true });
+    const rebound = registry.rebindInstallation(
+      resumed.installationId,
+      secondAgent.agentId,
+      resumed.revision,
+      { agentRevisionPolicy: "follow_latest", codingWorkspaceId: null },
+    );
+    expect(rebound).toMatchObject({
+      installationId: pinned.installationId,
+      workspaceId: pinned.workspaceId,
+      agentId: secondAgent.agentId,
+      state: "active",
+      agentRevisionPolicy: "follow_latest",
+      pinnedAgentRevision: null,
+      codingWorkspaceId: null,
+    });
+    expect(registry.resolveInstallationAgent(rebound)).toMatchObject({
+      displayName: "Second",
+      revision: 1,
+    });
+
+    const unbound = registry.unbindInstallation(
+      rebound.installationId,
+      rebound.revision,
+    );
+    expect(unbound).toMatchObject({
+      installationId: pinned.installationId,
+      workspaceId: pinned.workspaceId,
+      state: "unbound_retained",
+      enabled: false,
+    });
+    expect(() =>
+      registry.pauseInstallation(unbound.installationId, rebound.revision),
+    ).toThrow(RevisionConflictError);
+    expect(() =>
+      registry.createCodingWorkspace({ displayName: "Unsafe", rootPath: "repo" }),
+    ).toThrow("absolute");
+  });
+
   test("auto-installs direct conversations once and never silently rebinds them", () => {
     const registry = createRegistry();
     const { agent: firstAgent, connection } = createAgentAndConnection(registry);
@@ -285,6 +392,12 @@ describe("registry", () => {
     const redelivery = registry.discoverAndInstallDirect(directEvent("d1", "dm-1"));
     const other = registry.discoverAndInstallDirect(directEvent("d2", "dm-2"));
     expect(first.installation).not.toBeNull();
+    expect(first.installation).toMatchObject({
+      state: "active",
+      agentRevisionPolicy: "follow_latest",
+      pinnedAgentRevision: null,
+      codingWorkspaceId: null,
+    });
     expect(redelivery.installation).toEqual(first.installation);
     expect(other.installation).not.toBeNull();
     expect(other.installation?.installationId).not.toBe(first.installation?.installationId);

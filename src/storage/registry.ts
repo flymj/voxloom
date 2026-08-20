@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+import { lstatSync, mkdirSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute } from "node:path";
 
 import {
   agentCreateSchema,
@@ -11,6 +11,7 @@ import {
   type CardState,
   type ChannelConnection,
   type ChannelEvent,
+  type CodingWorkspaceDefinition,
   type ConversationInstallation,
   type DiscoveredConversation,
   type MessageEffectRecord,
@@ -22,7 +23,7 @@ import {
   type RunReceipt,
 } from "../domain.ts";
 
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 5;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS schema_meta(
   singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -35,6 +36,27 @@ CREATE TABLE IF NOT EXISTS agents(
   model_id TEXT NOT NULL,
   capability_packs TEXT NOT NULL,
   limits_json TEXT NOT NULL DEFAULT '{"maxConcurrentTasks":null,"maxChildAgentsPerTask":null,"maxTaskRuntimeSeconds":null,"maxChildRuntimeSeconds":null,"maxToolCallsPerTask":null}',
+  enabled INTEGER NOT NULL,
+  revision INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS agent_revisions(
+  agent_id TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  display_name TEXT NOT NULL,
+  instructions TEXT NOT NULL,
+  model_id TEXT NOT NULL,
+  capability_packs TEXT NOT NULL,
+  limits_json TEXT NOT NULL,
+  enabled INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY(agent_id, revision)
+);
+CREATE TABLE IF NOT EXISTS coding_workspaces(
+  coding_workspace_id TEXT PRIMARY KEY,
+  display_name TEXT NOT NULL,
+  root_path TEXT NOT NULL UNIQUE,
   enabled INTEGER NOT NULL,
   revision INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
@@ -77,6 +99,10 @@ CREATE TABLE IF NOT EXISTS installations(
   connection_id TEXT NOT NULL,
   conversation_id TEXT NOT NULL,
   agent_id TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'active',
+  agent_revision_policy TEXT NOT NULL DEFAULT 'follow_latest',
+  pinned_agent_revision INTEGER,
+  coding_workspace_id TEXT,
   enabled INTEGER NOT NULL,
   revision INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
@@ -164,6 +190,8 @@ CREATE TABLE IF NOT EXISTS audit(
 
 const COUNTABLE_TABLES = new Set([
   "agents",
+  "agent_revisions",
+  "coding_workspaces",
   "connections",
   "discovered_conversations",
   "installations",
@@ -179,6 +207,12 @@ export type CountableTable = (typeof COUNTABLE_TABLES extends Set<infer T> ? T :
 
 export class RevisionConflictError extends Error {}
 export class PersistenceConflictError extends Error {}
+
+export interface InstallationBindingOptions {
+  agentRevisionPolicy?: ConversationInstallation["agentRevisionPolicy"];
+  pinnedAgentRevision?: number | null;
+  codingWorkspaceId?: string | null;
+}
 
 export interface InboxRecord {
   inboxId: string;
@@ -229,6 +263,14 @@ interface AgentRow {
   revision: number;
 }
 
+interface CodingWorkspaceRow {
+  coding_workspace_id: string;
+  display_name: string;
+  root_path: string;
+  enabled: number;
+  revision: number;
+}
+
 interface ConnectionRow {
   connection_id: string;
   provider: string;
@@ -266,6 +308,10 @@ interface InstallationRow {
   connection_id: string;
   conversation_id: string;
   agent_id: string;
+  state: string;
+  agent_revision_policy: string;
+  pinned_agent_revision: number | null;
+  coding_workspace_id: string | null;
   enabled: number;
   revision: number;
 }
@@ -345,6 +391,16 @@ function agentFromRow(row: AgentRow): AgentDefinition {
   };
 }
 
+function codingWorkspaceFromRow(row: CodingWorkspaceRow): CodingWorkspaceDefinition {
+  return {
+    codingWorkspaceId: row.coding_workspace_id,
+    displayName: row.display_name,
+    rootPath: row.root_path,
+    enabled: row.enabled === 1,
+    revision: row.revision,
+  };
+}
+
 function connectionFromRow(row: ConnectionRow): ChannelConnection {
   const health = row.health;
   if (!["stopped", "connecting", "ready", "degraded"].includes(health)) {
@@ -383,6 +439,14 @@ function discoveryFromRow(row: DiscoveryRow): DiscoveredConversation {
 }
 
 function installationFromRow(row: InstallationRow): ConversationInstallation {
+  if (!['active', 'paused', 'unbound_retained'].includes(row.state)) {
+    throw new Error(`invalid persisted installation state ${row.state}`);
+  }
+  if (!['follow_latest', 'pinned'].includes(row.agent_revision_policy)) {
+    throw new Error(
+      `invalid persisted Agent revision policy ${row.agent_revision_policy}`,
+    );
+  }
   return {
     installationId: row.installation_id,
     workspaceId: row.workspace_id,
@@ -390,7 +454,12 @@ function installationFromRow(row: InstallationRow): ConversationInstallation {
     connectionId: row.connection_id,
     conversationId: row.conversation_id,
     agentId: row.agent_id,
-    enabled: row.enabled === 1,
+    state: row.state as ConversationInstallation["state"],
+    agentRevisionPolicy:
+      row.agent_revision_policy as ConversationInstallation["agentRevisionPolicy"],
+    pinnedAgentRevision: row.pinned_agent_revision,
+    codingWorkspaceId: row.coding_workspace_id,
+    enabled: row.state === "active" && row.enabled === 1,
     revision: row.revision,
   };
 }
@@ -481,6 +550,19 @@ function safeErrorDetail(error: string): string {
     .slice(0, 500);
 }
 
+function addColumnIfMissing(
+  db: Database,
+  table: "agents" | "connections" | "installations",
+  column: string,
+  definition: string,
+): void {
+  const columns = db.query(`PRAGMA table_info(${table})`).all() as Array<{
+    name: string;
+  }>;
+  if (columns.some((item) => item.name === column)) return;
+  db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+}
+
 export class Registry {
   private constructor(private readonly db: Database) {}
 
@@ -498,36 +580,72 @@ export class Registry {
         db.query("INSERT INTO schema_meta(singleton, version) VALUES(1, ?)").run(
           SCHEMA_VERSION,
         );
-      } else if (version.version === 1) {
-        db.exec(`
-          ALTER TABLE agents ADD COLUMN limits_json TEXT NOT NULL DEFAULT '{"maxConcurrentTasks":null,"maxChildAgentsPerTask":null,"maxTaskRuntimeSeconds":null,"maxChildRuntimeSeconds":null,"maxToolCallsPerTask":null}';
-          ALTER TABLE connections ADD COLUMN default_agent_id TEXT;
-          ALTER TABLE connections ADD COLUMN streaming_card_template_id TEXT;
-          ALTER TABLE connections ADD COLUMN streaming_card_content_key TEXT NOT NULL DEFAULT 'content';
-          ALTER TABLE connections ADD COLUMN reaction_emotion_id TEXT;
-          ALTER TABLE connections ADD COLUMN reaction_background_id TEXT;
-        `);
-        db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(
-          SCHEMA_VERSION,
-        );
-      } else if (version.version === 2) {
-        db.exec(`
-          ALTER TABLE agents ADD COLUMN limits_json TEXT NOT NULL DEFAULT '{"maxConcurrentTasks":null,"maxChildAgentsPerTask":null,"maxTaskRuntimeSeconds":null,"maxChildRuntimeSeconds":null,"maxToolCallsPerTask":null}';
-          ALTER TABLE connections ADD COLUMN reaction_emotion_id TEXT;
-          ALTER TABLE connections ADD COLUMN reaction_background_id TEXT;
-        `);
-        db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(
-          SCHEMA_VERSION,
-        );
-      } else if (version.version === 3) {
-        db.exec(`
-          ALTER TABLE agents ADD COLUMN limits_json TEXT NOT NULL DEFAULT '{"maxConcurrentTasks":null,"maxChildAgentsPerTask":null,"maxTaskRuntimeSeconds":null,"maxChildRuntimeSeconds":null,"maxToolCallsPerTask":null}';
-        `);
-        db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(
-          SCHEMA_VERSION,
-        );
-      } else if (version.version !== SCHEMA_VERSION) {
-        throw new Error(`unsupported registry schema version ${version.version}`);
+      } else {
+        let current = version.version;
+        if (current < 1 || current > SCHEMA_VERSION) {
+          throw new Error(`unsupported registry schema version ${current}`);
+        }
+        if (current === 1) {
+          addColumnIfMissing(db, "connections", "default_agent_id", "TEXT");
+          addColumnIfMissing(
+            db,
+            "connections",
+            "streaming_card_template_id",
+            "TEXT",
+          );
+          addColumnIfMissing(
+            db,
+            "connections",
+            "streaming_card_content_key",
+            "TEXT NOT NULL DEFAULT 'content'",
+          );
+          addColumnIfMissing(db, "connections", "reaction_emotion_id", "TEXT");
+          addColumnIfMissing(db, "connections", "reaction_background_id", "TEXT");
+          current = 3;
+        }
+        if (current === 2) {
+          addColumnIfMissing(db, "connections", "reaction_emotion_id", "TEXT");
+          addColumnIfMissing(db, "connections", "reaction_background_id", "TEXT");
+          current = 3;
+        }
+        if (current === 3) {
+          addColumnIfMissing(
+            db,
+            "agents",
+            "limits_json",
+            `TEXT NOT NULL DEFAULT '{"maxConcurrentTasks":null,"maxChildAgentsPerTask":null,"maxTaskRuntimeSeconds":null,"maxChildRuntimeSeconds":null,"maxToolCallsPerTask":null}'`,
+          );
+          current = 4;
+        }
+        if (current === 4) {
+          addColumnIfMissing(
+            db,
+            "installations",
+            "state",
+            "TEXT NOT NULL DEFAULT 'active'",
+          );
+          addColumnIfMissing(
+            db,
+            "installations",
+            "agent_revision_policy",
+            "TEXT NOT NULL DEFAULT 'follow_latest'",
+          );
+          addColumnIfMissing(db, "installations", "pinned_agent_revision", "INTEGER");
+          addColumnIfMissing(db, "installations", "coding_workspace_id", "TEXT");
+          db.exec(`
+            INSERT OR IGNORE INTO agent_revisions(
+              agent_id,revision,display_name,instructions,model_id,
+              capability_packs,limits_json,enabled,created_at
+            )
+            SELECT agent_id,revision,display_name,instructions,model_id,
+                   capability_packs,limits_json,enabled,updated_at
+            FROM agents;
+          `);
+          current = 5;
+        }
+        if (current !== version.version) {
+          db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
+        }
       }
     }).exclusive();
     return new Registry(db);
@@ -549,20 +667,23 @@ export class Registry {
     const parsed = agentCreateSchema.parse(input);
     const agentId = crypto.randomUUID();
     const now = Date.now();
-    this.db
-      .query(
-        "INSERT INTO agents(agent_id,display_name,instructions,model_id,capability_packs,limits_json,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,1,1,?,?)",
-      )
-      .run(
-        agentId,
-        parsed.displayName,
-        parsed.instructions,
-        parsed.modelId,
-        JSON.stringify(parsed.capabilityPacks),
-        JSON.stringify(parsed.limits),
-        now,
-        now,
-      );
+    this.db.transaction(() => {
+      this.db
+        .query(
+          "INSERT INTO agents(agent_id,display_name,instructions,model_id,capability_packs,limits_json,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,1,1,?,?)",
+        )
+        .run(
+          agentId,
+          parsed.displayName,
+          parsed.instructions,
+          parsed.modelId,
+          JSON.stringify(parsed.capabilityPacks),
+          JSON.stringify(parsed.limits),
+          now,
+          now,
+        );
+      this.#recordCurrentAgentRevision(agentId, now);
+    }).immediate();
     return this.getAgent(agentId)!;
   }
 
@@ -579,6 +700,13 @@ export class Registry {
     );
   }
 
+  getAgentRevision(agentId: string, revision: number): AgentDefinition | null {
+    const row = this.db
+      .query("SELECT * FROM agent_revisions WHERE agent_id=? AND revision=?")
+      .get(agentId, revision) as AgentRow | null;
+    return row === null ? null : agentFromRow(row);
+  }
+
   updateAgent(
     agentId: string,
     expectedRevision: number,
@@ -587,41 +715,45 @@ export class Registry {
     if (Object.keys(patch).length === 0) {
       throw new Error("Agent update requires at least one field");
     }
-    const current = this.getAgent(agentId);
-    if (current === null || current.revision !== expectedRevision) {
-      throw new RevisionConflictError(`agent ${agentId} revision conflict`);
-    }
-    const parsed = agentCreateSchema.parse({
-      displayName: patch.displayName ?? current.displayName,
-      instructions: patch.instructions ?? current.instructions,
-      modelId: patch.modelId ?? current.modelId,
-      capabilityPacks: patch.capabilityPacks ?? current.capabilityPacks,
-      limits:
-        patch.limits === undefined
-          ? current.limits
-          : { ...current.limits, ...patch.limits },
-    });
-    const changed = this.db
-      .query(
-        `UPDATE agents
-         SET display_name=?,instructions=?,model_id=?,capability_packs=?,limits_json=?,
-             revision=revision+1,updated_at=?
-         WHERE agent_id=? AND revision=?`,
-      )
-      .run(
-        parsed.displayName,
-        parsed.instructions,
-        parsed.modelId,
-        JSON.stringify(parsed.capabilityPacks),
-        JSON.stringify(parsed.limits),
-        Date.now(),
-        agentId,
-        expectedRevision,
-      );
-    if (Number(changed.changes) !== 1) {
-      throw new RevisionConflictError(`agent ${agentId} revision conflict`);
-    }
-    return this.getAgent(agentId)!;
+    return this.db.transaction(() => {
+      const current = this.getAgent(agentId);
+      if (current === null || current.revision !== expectedRevision) {
+        throw new RevisionConflictError(`agent ${agentId} revision conflict`);
+      }
+      const parsed = agentCreateSchema.parse({
+        displayName: patch.displayName ?? current.displayName,
+        instructions: patch.instructions ?? current.instructions,
+        modelId: patch.modelId ?? current.modelId,
+        capabilityPacks: patch.capabilityPacks ?? current.capabilityPacks,
+        limits:
+          patch.limits === undefined
+            ? current.limits
+            : { ...current.limits, ...patch.limits },
+      });
+      const now = Date.now();
+      const changed = this.db
+        .query(
+          `UPDATE agents
+           SET display_name=?,instructions=?,model_id=?,capability_packs=?,limits_json=?,
+               revision=revision+1,updated_at=?
+           WHERE agent_id=? AND revision=?`,
+        )
+        .run(
+          parsed.displayName,
+          parsed.instructions,
+          parsed.modelId,
+          JSON.stringify(parsed.capabilityPacks),
+          JSON.stringify(parsed.limits),
+          now,
+          agentId,
+          expectedRevision,
+        );
+      if (Number(changed.changes) !== 1) {
+        throw new RevisionConflictError(`agent ${agentId} revision conflict`);
+      }
+      this.#recordCurrentAgentRevision(agentId, now);
+      return this.getAgent(agentId)!;
+    }).immediate();
   }
 
   setAgentEnabled(
@@ -629,15 +761,90 @@ export class Registry {
     enabled: boolean,
     expectedRevision: number,
   ): AgentDefinition {
+    return this.db.transaction(() => {
+      const now = Date.now();
+      const changed = this.db
+        .query(
+          "UPDATE agents SET enabled=?,revision=revision+1,updated_at=? WHERE agent_id=? AND revision=?",
+        )
+        .run(enabled ? 1 : 0, now, agentId, expectedRevision);
+      if (Number(changed.changes) !== 1) {
+        throw new RevisionConflictError(`agent ${agentId} revision conflict`);
+      }
+      this.#recordCurrentAgentRevision(agentId, now);
+      return this.getAgent(agentId)!;
+    }).immediate();
+  }
+
+  #recordCurrentAgentRevision(agentId: string, createdAt: number): void {
+    this.db
+      .query(
+        `INSERT INTO agent_revisions(
+           agent_id,revision,display_name,instructions,model_id,
+           capability_packs,limits_json,enabled,created_at
+         )
+         SELECT agent_id,revision,display_name,instructions,model_id,
+                capability_packs,limits_json,enabled,?
+         FROM agents WHERE agent_id=?`,
+      )
+      .run(createdAt, agentId);
+  }
+
+  createCodingWorkspace(input: {
+    displayName: string;
+    rootPath: string;
+  }): CodingWorkspaceDefinition {
+    const displayName = input.displayName.trim();
+    const requestedRoot = input.rootPath.trim();
+    if (displayName === "") throw new Error("coding workspace name is required");
+    if (!isAbsolute(requestedRoot)) {
+      throw new Error("coding workspace path must be absolute");
+    }
+    const rootPath = realpathSync(requestedRoot);
+    if (!lstatSync(rootPath).isDirectory()) {
+      throw new Error("coding workspace path must be a directory");
+    }
+    const codingWorkspaceId = crypto.randomUUID();
+    const now = Date.now();
+    this.db
+      .query(
+        `INSERT INTO coding_workspaces(
+           coding_workspace_id,display_name,root_path,enabled,revision,created_at,updated_at
+         ) VALUES(?,?,?,1,1,?,?)`,
+      )
+      .run(codingWorkspaceId, displayName, rootPath, now, now);
+    return this.getCodingWorkspace(codingWorkspaceId)!;
+  }
+
+  getCodingWorkspace(codingWorkspaceId: string): CodingWorkspaceDefinition | null {
+    const row = this.db
+      .query("SELECT * FROM coding_workspaces WHERE coding_workspace_id=?")
+      .get(codingWorkspaceId) as CodingWorkspaceRow | null;
+    return row === null ? null : codingWorkspaceFromRow(row);
+  }
+
+  listCodingWorkspaces(): CodingWorkspaceDefinition[] {
+    return (this.db
+      .query("SELECT * FROM coding_workspaces ORDER BY created_at,coding_workspace_id")
+      .all() as CodingWorkspaceRow[]).map(codingWorkspaceFromRow);
+  }
+
+  setCodingWorkspaceEnabled(
+    codingWorkspaceId: string,
+    enabled: boolean,
+    expectedRevision: number,
+  ): CodingWorkspaceDefinition {
     const changed = this.db
       .query(
-        "UPDATE agents SET enabled=?,revision=revision+1,updated_at=? WHERE agent_id=? AND revision=?",
+        `UPDATE coding_workspaces
+         SET enabled=?,revision=revision+1,updated_at=?
+         WHERE coding_workspace_id=? AND revision=?`,
       )
-      .run(enabled ? 1 : 0, Date.now(), agentId, expectedRevision);
+      .run(enabled ? 1 : 0, Date.now(), codingWorkspaceId, expectedRevision);
     if (Number(changed.changes) !== 1) {
-      throw new RevisionConflictError(`agent ${agentId} revision conflict`);
+      throw new RevisionConflictError("coding workspace revision conflict");
     }
-    return this.getAgent(agentId)!;
+    return this.getCodingWorkspace(codingWorkspaceId)!;
   }
 
   createConnection(input: {
@@ -882,8 +1089,10 @@ export class Registry {
         .query(
           `INSERT INTO installations(
              installation_id,workspace_id,provider,connection_id,
-             conversation_id,agent_id,enabled,revision,created_at,updated_at
-           ) VALUES(?,?,?,?,?,?,1,1,?,?)`,
+             conversation_id,agent_id,state,agent_revision_policy,
+             pinned_agent_revision,coding_workspace_id,
+             enabled,revision,created_at,updated_at
+           ) VALUES(?,?,?,?,?,?,'active','follow_latest',NULL,NULL,1,1,?,?)`,
         )
         .run(
           installationId,
@@ -935,6 +1144,7 @@ export class Registry {
     conversationId: string,
     agentId: string,
     expectedRevision: number | null,
+    options: InstallationBindingOptions = {},
   ): ConversationInstallation {
     return this.db.transaction(() => {
       const connection = this.getConnection(connectionId);
@@ -943,6 +1153,7 @@ export class Registry {
       if (connection === null || !connection.enabled) throw new Error("active connection not found");
       if (agent === null || !agent.enabled) throw new Error("active Agent not found");
       if (discovery === null) throw new Error("discovered conversation not found");
+      const binding = this.#validateBinding(agentId, options);
       const existing = this.findInstallation("dingtalk", connectionId, conversationId);
       const now = Date.now();
       let installationId: string;
@@ -951,7 +1162,11 @@ export class Registry {
         installationId = crypto.randomUUID();
         this.db
           .query(
-            "INSERT INTO installations(installation_id,workspace_id,provider,connection_id,conversation_id,agent_id,enabled,revision,created_at,updated_at) VALUES(?,?,'dingtalk',?,?,?,1,1,?,?)",
+            `INSERT INTO installations(
+               installation_id,workspace_id,provider,connection_id,conversation_id,
+               agent_id,state,agent_revision_policy,pinned_agent_revision,
+               coding_workspace_id,enabled,revision,created_at,updated_at
+             ) VALUES(?,?,'dingtalk',?,?,?,'active',?,?,?,1,1,?,?)`,
           )
           .run(
             installationId,
@@ -959,6 +1174,9 @@ export class Registry {
             connectionId,
             conversationId,
             agentId,
+            binding.agentRevisionPolicy,
+            binding.pinnedAgentRevision,
+            binding.codingWorkspaceId,
             now,
             now,
           );
@@ -969,9 +1187,21 @@ export class Registry {
         installationId = existing.installationId;
         this.db
           .query(
-            "UPDATE installations SET agent_id=?,enabled=1,revision=revision+1,updated_at=? WHERE installation_id=? AND revision=?",
+            `UPDATE installations
+             SET agent_id=?,state='active',agent_revision_policy=?,
+                 pinned_agent_revision=?,coding_workspace_id=?,enabled=1,
+                 revision=revision+1,updated_at=?
+             WHERE installation_id=? AND revision=?`,
           )
-          .run(agentId, now, installationId, expectedRevision);
+          .run(
+            agentId,
+            binding.agentRevisionPolicy,
+            binding.pinnedAgentRevision,
+            binding.codingWorkspaceId,
+            now,
+            installationId,
+            expectedRevision,
+          );
       }
       const installation = this.getInstallation(installationId)!;
       this.audit("group.bind", "installation", installationId, {
@@ -988,21 +1218,123 @@ export class Registry {
     installationId: string,
     expectedRevision: number,
   ): ConversationInstallation {
+    return this.unbindInstallation(installationId, expectedRevision);
+  }
+
+  pauseInstallation(
+    installationId: string,
+    expectedRevision: number,
+  ): ConversationInstallation {
+    return this.#transitionInstallationState(
+      installationId,
+      expectedRevision,
+      ["active"],
+      "paused",
+      "installation.pause",
+    );
+  }
+
+  resumeInstallation(
+    installationId: string,
+    expectedRevision: number,
+  ): ConversationInstallation {
+    return this.#transitionInstallationState(
+      installationId,
+      expectedRevision,
+      ["paused"],
+      "active",
+      "installation.resume",
+    );
+  }
+
+  unbindInstallation(
+    installationId: string,
+    expectedRevision: number,
+  ): ConversationInstallation {
+    return this.#transitionInstallationState(
+      installationId,
+      expectedRevision,
+      ["active", "paused"],
+      "unbound_retained",
+      "installation.unbind",
+    );
+  }
+
+  rebindInstallation(
+    installationId: string,
+    agentId: string,
+    expectedRevision: number,
+    options: InstallationBindingOptions = {},
+  ): ConversationInstallation {
     return this.db.transaction(() => {
+      const current = this.getInstallation(installationId);
+      const agent = this.getAgent(agentId);
+      if (current === null || current.revision !== expectedRevision) {
+        throw new RevisionConflictError("binding revision conflict");
+      }
+      if (agent === null || !agent.enabled) throw new Error("active Agent not found");
+      const bindingInput: InstallationBindingOptions = {
+        agentRevisionPolicy:
+          options.agentRevisionPolicy ?? current.agentRevisionPolicy,
+        codingWorkspaceId:
+          options.codingWorkspaceId === undefined
+            ? current.codingWorkspaceId
+            : options.codingWorkspaceId,
+      };
+      if (
+        options.agentRevisionPolicy === undefined &&
+        options.pinnedAgentRevision === undefined
+      ) {
+        bindingInput.pinnedAgentRevision = current.pinnedAgentRevision;
+      } else if (options.pinnedAgentRevision !== undefined) {
+        bindingInput.pinnedAgentRevision = options.pinnedAgentRevision;
+      }
+      const binding = this.#validateBinding(agentId, bindingInput);
       const changed = this.db
         .query(
-          "UPDATE installations SET enabled=0,revision=revision+1,updated_at=? WHERE installation_id=? AND revision=?",
+          `UPDATE installations
+           SET agent_id=?,state='active',agent_revision_policy=?,
+               pinned_agent_revision=?,coding_workspace_id=?,enabled=1,
+               revision=revision+1,updated_at=?
+           WHERE installation_id=? AND revision=?`,
         )
-        .run(Date.now(), installationId, expectedRevision);
+        .run(
+          agentId,
+          binding.agentRevisionPolicy,
+          binding.pinnedAgentRevision,
+          binding.codingWorkspaceId,
+          Date.now(),
+          installationId,
+          expectedRevision,
+        );
       if (Number(changed.changes) !== 1) {
         throw new RevisionConflictError("binding revision conflict");
       }
       const installation = this.getInstallation(installationId)!;
-      this.audit("group.unbind", "installation", installationId, {
+      this.audit("installation.rebind", "installation", installationId, {
+        agentId,
+        agentRevisionPolicy: binding.agentRevisionPolicy,
+        hasCodingWorkspace: binding.codingWorkspaceId !== null,
         revision: installation.revision,
       });
       return installation;
     }).immediate();
+  }
+
+  resolveInstallationAgent(
+    installation: ConversationInstallation,
+  ): AgentDefinition | null {
+    const current = this.getAgent(installation.agentId);
+    if (current === null || !current.enabled) return null;
+    if (installation.agentRevisionPolicy === "follow_latest") return current;
+    if (installation.pinnedAgentRevision === null) {
+      throw new Error("pinned installation is missing its Agent revision");
+    }
+    const pinned = this.getAgentRevision(
+      installation.agentId,
+      installation.pinnedAgentRevision,
+    );
+    return pinned === null ? null : { ...pinned, enabled: current.enabled };
   }
 
   getInstallation(installationId: string): ConversationInstallation | null {
@@ -1499,6 +1831,79 @@ export class Registry {
       )
       .run(error.slice(0, 2_000), Date.now(), outboundId);
     if (Number(changed.changes) !== 1) throw new Error(`outbound ${outboundId} not found`);
+  }
+
+  #validateBinding(
+    agentId: string,
+    options: InstallationBindingOptions,
+  ): Required<InstallationBindingOptions> {
+    const agentRevisionPolicy = options.agentRevisionPolicy ?? "follow_latest";
+    let pinnedAgentRevision: number | null = null;
+    if (agentRevisionPolicy === "pinned") {
+      const requested = options.pinnedAgentRevision;
+      if (!Number.isSafeInteger(requested) || Number(requested) < 1) {
+        throw new Error("pinned Agent revision is required");
+      }
+      pinnedAgentRevision = Number(requested);
+      if (this.getAgentRevision(agentId, pinnedAgentRevision) === null) {
+        throw new Error("pinned Agent revision not found");
+      }
+    } else if (options.pinnedAgentRevision !== undefined && options.pinnedAgentRevision !== null) {
+      throw new Error("latest Agent policy cannot pin a revision");
+    }
+    const codingWorkspaceId = options.codingWorkspaceId ?? null;
+    if (codingWorkspaceId !== null) {
+      const workspace = this.getCodingWorkspace(codingWorkspaceId);
+      if (workspace === null || !workspace.enabled) {
+        throw new Error("active coding workspace not found");
+      }
+    }
+    return {
+      agentRevisionPolicy,
+      pinnedAgentRevision,
+      codingWorkspaceId,
+    };
+  }
+
+  #transitionInstallationState(
+    installationId: string,
+    expectedRevision: number,
+    allowedStates: ConversationInstallation["state"][],
+    state: ConversationInstallation["state"],
+    action: string,
+  ): ConversationInstallation {
+    return this.db.transaction(() => {
+      const current = this.getInstallation(installationId);
+      if (
+        current === null ||
+        current.revision !== expectedRevision ||
+        !allowedStates.includes(current.state)
+      ) {
+        throw new RevisionConflictError("binding revision conflict");
+      }
+      const changed = this.db
+        .query(
+          `UPDATE installations
+           SET state=?,enabled=?,revision=revision+1,updated_at=?
+           WHERE installation_id=? AND revision=?`,
+        )
+        .run(
+          state,
+          state === "active" ? 1 : 0,
+          Date.now(),
+          installationId,
+          expectedRevision,
+        );
+      if (Number(changed.changes) !== 1) {
+        throw new RevisionConflictError("binding revision conflict");
+      }
+      const installation = this.getInstallation(installationId)!;
+      this.audit(action, "installation", installationId, {
+        state,
+        revision: installation.revision,
+      });
+      return installation;
+    }).immediate();
   }
 
   private audit(

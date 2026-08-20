@@ -108,11 +108,23 @@ export interface ConversationInstallation {
   connectionId: string;
   conversationId: string;
   agentId: string;
+  state: "active" | "paused" | "unbound_retained";
+  agentRevisionPolicy: "follow_latest" | "pinned";
+  pinnedAgentRevision: number | null;
+  codingWorkspaceId: string | null;
   enabled: boolean;
   revision: number;
 }
 
 export type GroupInstallation = ConversationInstallation;
+
+export interface CodingWorkspaceDefinition {
+  codingWorkspaceId: string;
+  displayName: string;
+  rootPath: string;
+  enabled: boolean;
+  revision: number;
+}
 
 interface RuntimeOutputEventBase {
   sequence: number;
