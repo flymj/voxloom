@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 
 import { Dispatcher } from "../src/dispatch/dispatcher.ts";
+import { CodingTaskScheduler } from "../src/coding/task-scheduler.ts";
 import { WorkspaceKnowledgeContext } from "../src/knowledge/context.ts";
 import { tokenize } from "../src/knowledge/tokenizer.ts";
 import type { WorkspaceStore } from "../src/workspaces/workspace-store.ts";
@@ -64,6 +65,270 @@ test("one connection streams two explicitly bound group mentions", async () => {
   expect(fixture.channel.starts).toHaveLength(2);
   expect(fixture.channel.updates.filter((update) => update.final)).toHaveLength(2);
   expect(fixture.channel.sent).toHaveLength(0);
+});
+
+test("background foreground lanes let another installation answer while one is slow", async () => {
+  const fixture = makeDispatchFixture();
+  fixture.bind("group-a", "Agent A", "Instruction A");
+  fixture.bind("group-b", "Agent B", "Instruction B");
+  fixture.acceptMention("group-a", "event-a", "slow question");
+  fixture.acceptMention("group-b", "event-b", "fast question");
+  let releaseSlow!: () => void;
+  fixture.runtime.runGates.set(
+    "slow question",
+    new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    }),
+  );
+  const dispatcher = new Dispatcher(fixture.dependencies);
+
+  const slow = dispatcher.tick(1_000);
+  while (!fixture.runtime.calls.some((call) => call.message === "slow question")) {
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+  const fast = dispatcher.tick(1_001);
+  const fastCompleted = await Promise.race([
+    fast.then(() => true),
+    new Promise<false>((resolve) => setTimeout(() => resolve(false), 50)),
+  ]);
+  releaseSlow();
+  await Promise.all([slow, fast]);
+
+  expect(fastCompleted).toBe(true);
+  expect(
+    fixture.channel.updates.some(
+      (update) => update.final && update.content === "answer:fast question",
+    ),
+  ).toBe(true);
+});
+
+test("background foreground lanes preserve order inside one installation", async () => {
+  const fixture = makeDispatchFixture();
+  fixture.bind("group-a", "Agent A", "Instruction A");
+  fixture.acceptMention("group-a", "event-a1", "first question");
+  fixture.acceptMention("group-a", "event-a2", "second question");
+  let releaseFirst!: () => void;
+  fixture.runtime.runGates.set(
+    "first question",
+    new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    }),
+  );
+  const dispatcher = new Dispatcher(fixture.dependencies);
+
+  const first = dispatcher.tick(1_000);
+  while (!fixture.runtime.calls.some((call) => call.message === "first question")) {
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+  const second = dispatcher.tick(1_001);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(fixture.runtime.calls.map((call) => call.message)).toEqual([
+    "first question",
+  ]);
+  releaseFirst();
+  await Promise.all([first, second]);
+
+  expect(fixture.runtime.calls.map((call) => call.message)).toEqual([
+    "first question",
+    "second question",
+  ]);
+});
+
+test("capability routing keeps assistant-only Agents out of intent preview", async () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind("group-a", "Assistant", "Answer only");
+  fixture.acceptMention("group-a", "event-a", "请解释这个概念");
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  expect(fixture.runtime.intentCalls).toHaveLength(0);
+  expect(fixture.runtime.calls).toHaveLength(1);
+  expect(
+    fixture.workspaceManager.open(installation).listCodingTasks(),
+  ).toHaveLength(0);
+});
+
+test("capability routing admits coding-only work before acknowledging it", async () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind(
+    "group-a",
+    "Builder",
+    "Build and verify",
+    { capabilityPacks: ["coding"], codingWorkspace: true },
+  );
+  fixture.runtime.intentPreview = {
+    selectedCapability: "coding",
+    intent: "change",
+    workflow: "implementation",
+    confidence: 0.99,
+    requiresWrite: true,
+  };
+  const inboxId = fixture.acceptMention(
+    "group-a",
+    "event-a",
+    "请修改 README 并运行测试",
+  );
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  const tasks = fixture.workspaceManager.open(installation).listCodingTasks();
+  expect(fixture.runtime.intentCalls).toEqual([
+    { correlationId: inboxId, message: "请修改 README 并运行测试" },
+  ]);
+  expect(fixture.runtime.calls).toHaveLength(0);
+  expect(tasks).toHaveLength(1);
+  expect(tasks[0]).toMatchObject({
+    sourceInboxId: inboxId,
+    actorId: "user",
+    status: "queued",
+  });
+  expect(fixture.channel.sent[0]?.message.text).toContain("后台");
+  expect(fixture.registry.getInbox(inboxId)?.status).toBe("completed");
+});
+
+test("capability routing asks for coding work when a coding-only Agent sees chat", async () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind(
+    "group-a",
+    "Builder",
+    "Build and verify",
+    { capabilityPacks: ["coding"], codingWorkspace: true },
+  );
+  fixture.runtime.intentPreview = {
+    selectedCapability: "assistant",
+    intent: "conversation",
+    workflow: "conversation",
+    confidence: 0.9,
+    requiresWrite: false,
+  };
+  fixture.acceptMention("group-a", "event-a", "你好呀");
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  expect(fixture.runtime.calls).toHaveLength(0);
+  expect(
+    fixture.workspaceManager.open(installation).listCodingTasks(),
+  ).toHaveLength(0);
+  expect(fixture.channel.sent[0]?.message.text).toContain("编程任务");
+});
+
+test("capability routing lets a dual-capability Agent follow Runtime preview", async () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind(
+    "group-a",
+    "Teammate",
+    "Help and build",
+    { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+  );
+  fixture.runtime.intentPreview = {
+    selectedCapability: "coding",
+    intent: "change",
+    workflow: "implementation",
+    confidence: 0.95,
+    requiresWrite: true,
+  };
+  fixture.acceptMention("group-a", "event-a", "把版本号改掉");
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  expect(fixture.runtime.intentCalls).toHaveLength(1);
+  expect(fixture.runtime.calls).toHaveLength(0);
+  expect(
+    fixture.workspaceManager.open(installation).listCodingTasks(),
+  ).toHaveLength(1);
+});
+
+test("capability routing retries preview failure without write authority or task", async () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind(
+    "group-a",
+    "Teammate",
+    "Help and build",
+    { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+  );
+  fixture.runtime.intentFailuresRemaining = 1;
+  const inboxId = fixture.acceptMention("group-a", "event-a", "修改代码");
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  expect(fixture.registry.getInbox(inboxId)?.status).toBe("retry");
+  expect(fixture.runtime.calls).toHaveLength(0);
+  expect(
+    fixture.workspaceManager.open(installation).listCodingTasks(),
+  ).toHaveLength(0);
+});
+
+test("background coding execution leaves same-group and other-group chat responsive", async () => {
+  const fixture = makeDispatchFixture();
+  const codingInstallation = fixture.bind(
+    "group-a",
+    "Teammate",
+    "Help and build",
+    { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+  );
+  fixture.runtime.intentPreview = {
+    selectedCapability: "coding",
+    intent: "change",
+    workflow: "implementation",
+    confidence: 0.99,
+    requiresWrite: true,
+  };
+  fixture.acceptMention("group-a", "event-code", "修改代码并测试");
+  const dispatcher = new Dispatcher(fixture.dependencies);
+  await dispatcher.tick(1_000);
+  const task = fixture.workspaceManager
+    .open(codingInstallation)
+    .listCodingTasks()[0]!;
+  let releaseTask!: () => void;
+  const scheduler = new CodingTaskScheduler({
+    registry: fixture.registry,
+    workspaces: fixture.workspaceManager,
+    workerId: "background-worker",
+    leaseMs: 1_000,
+    executor: {
+      execute: async () => {
+        await new Promise<void>((resolve) => {
+          releaseTask = resolve;
+        });
+        return {
+          status: "completed",
+          resultText: "coding done",
+          errorText: "",
+          integrationState: "completed",
+          completedAt: 5_000,
+        };
+      },
+    },
+  });
+  await scheduler.tick(2_000);
+  expect(scheduler.activeCount).toBe(1);
+
+  fixture.runtime.intentPreview = {
+    selectedCapability: "assistant",
+    intent: "conversation",
+    workflow: "conversation",
+    confidence: 1,
+    requiresWrite: false,
+  };
+  fixture.acceptMention("group-a", "event-chat", "任务期间还能回答吗");
+  fixture.bind("group-b", "Assistant", "Answer");
+  fixture.acceptMention("group-b", "event-other", "另一个群的问题");
+  await dispatcher.tick(2_001);
+  await dispatcher.tick(2_002);
+
+  expect(scheduler.activeCount).toBe(1);
+  expect(fixture.runtime.calls.map((call) => call.message)).toEqual([
+    "任务期间还能回答吗",
+    "另一个群的问题",
+  ]);
+  expect(
+    fixture.channel.updates.filter((update) => update.final),
+  ).toHaveLength(2);
+  releaseTask();
+  await scheduler.stop();
+  expect(fixture.registry.getCodingTaskSchedule(task.taskId)?.status).toBe(
+    "completed",
+  );
 });
 
 test("a pinned installation runs its immutable Agent revision", async () => {

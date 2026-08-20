@@ -1,0 +1,257 @@
+import type { ConversationInstallation } from "../domain.ts";
+import type {
+  CodingTaskRecord,
+  CodingTaskStatus,
+} from "./task-model.ts";
+import type {
+  CodingTaskScheduleRecord,
+  Registry,
+} from "../storage/registry.ts";
+import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
+
+const DEFAULT_POLL_MS = 250;
+
+export interface CodingTaskExecutionOutcome {
+  status: "completed" | "failed" | "cancelled";
+  resultText: string;
+  errorText: string;
+  integrationState: CodingTaskRecord["integrationState"];
+  completedAt: number;
+  childRuntimeRunIds?: string[];
+}
+
+export interface CodingTaskExecutor {
+  execute(input: {
+    schedule: CodingTaskScheduleRecord;
+    installation: ConversationInstallation;
+    task: CodingTaskRecord;
+  }): Promise<CodingTaskExecutionOutcome>;
+}
+
+export interface CodingTaskSchedulerOptions {
+  registry: Registry;
+  workspaces: WorkspaceManager;
+  executor: CodingTaskExecutor;
+  workerId: string;
+  leaseMs: number;
+  pollMs?: number;
+  now?: () => number;
+}
+
+export class CodingTaskScheduler {
+  readonly #registry: Registry;
+  readonly #workspaces: WorkspaceManager;
+  readonly #executor: CodingTaskExecutor;
+  readonly #workerId: string;
+  readonly #leaseMs: number;
+  readonly #pollMs: number;
+  readonly #now: () => number;
+  readonly #active = new Map<
+    string,
+    { installationId: string; work: Promise<void> }
+  >();
+  #timer: ReturnType<typeof setInterval> | null = null;
+  #stopping = false;
+
+  constructor(options: CodingTaskSchedulerOptions) {
+    if (options.workerId.trim() === "") throw new Error("workerId is required");
+    if (!Number.isSafeInteger(options.leaseMs) || options.leaseMs < 1) {
+      throw new Error("leaseMs must be a positive integer");
+    }
+    const pollMs = options.pollMs ?? DEFAULT_POLL_MS;
+    if (!Number.isSafeInteger(pollMs) || pollMs < 1) {
+      throw new Error("pollMs must be a positive integer");
+    }
+    this.#registry = options.registry;
+    this.#workspaces = options.workspaces;
+    this.#executor = options.executor;
+    this.#workerId = options.workerId;
+    this.#leaseMs = options.leaseMs;
+    this.#pollMs = pollMs;
+    this.#now = options.now ?? Date.now;
+  }
+
+  get activeCount(): number {
+    return this.#active.size;
+  }
+
+  start(): void {
+    if (this.#timer !== null) return;
+    if (this.#stopping) throw new Error("coding task scheduler is stopping");
+    this.#timer = setInterval(() => {
+      void this.tick().catch(() => {});
+    }, this.#pollMs);
+    this.#timer.unref?.();
+  }
+
+  async tick(now = this.#now()): Promise<void> {
+    if (this.#stopping) return;
+    if (!Number.isSafeInteger(now) || now < 0) {
+      throw new Error("coding task scheduler time is invalid");
+    }
+    const schedule = this.#registry.claimCodingTask(
+      this.#workerId,
+      now,
+      this.#leaseMs,
+    );
+    if (schedule === null) return;
+    const installation = this.#registry.getInstallation(schedule.installationId);
+    if (installation === null) {
+      this.#registry.retryCodingTaskSchedule(
+        schedule.taskId,
+        now + this.#pollMs,
+      );
+      return;
+    }
+    const store = this.#workspaces.open(installation);
+    const task = store.getCodingTask(schedule.taskId);
+    if (task === null) {
+      this.#registry.retryCodingTaskSchedule(
+        schedule.taskId,
+        now + this.#pollMs,
+      );
+      return;
+    }
+    if (
+      task.status === "completed" ||
+      task.status === "failed" ||
+      task.status === "cancelled"
+    ) {
+      this.#registry.completeCodingTaskSchedule(task.taskId, task.status, now);
+      return;
+    }
+    const concurrentLimit = task.authoritySnapshot.limits.maxConcurrentTasks;
+    const activeForInstallation = [...this.#active.values()].filter(
+      (item) => item.installationId === installation.installationId,
+    ).length;
+    if (concurrentLimit !== null && activeForInstallation >= concurrentLimit) {
+      this.#registry.retryCodingTaskSchedule(
+        schedule.taskId,
+        now + this.#pollMs,
+      );
+      return;
+    }
+    const work = this.#execute(schedule, installation, task, now);
+    const settled = work.catch(() => {});
+    this.#active.set(schedule.taskId, {
+      installationId: installation.installationId,
+      work: settled,
+    });
+    void settled.then(() => {
+      const active = this.#active.get(schedule.taskId);
+      if (active?.work === settled) this.#active.delete(schedule.taskId);
+    });
+  }
+
+  async stop(): Promise<void> {
+    if (this.#timer !== null) clearInterval(this.#timer);
+    this.#timer = null;
+    this.#stopping = true;
+    await Promise.all([...this.#active.values()].map((item) => item.work));
+  }
+
+  async #execute(
+    schedule: CodingTaskScheduleRecord,
+    installation: ConversationInstallation,
+    admittedTask: CodingTaskRecord,
+    startedAt: number,
+  ): Promise<void> {
+    const store = this.#workspaces.open(installation);
+    let task = admittedTask;
+    const recovering = task.status !== "queued";
+    task = store.transitionCodingTask({
+      taskId: task.taskId,
+      expectedRevision: task.revision,
+      expectedStatus: task.status,
+      nextStatus: task.status === "cancelling" ? "cancelling" : "running",
+      updatedAt: startedAt,
+      eventType: recovering ? "schedule.recovered" : "schedule.claimed",
+      detail: { attempt: schedule.attemptCount },
+      patch: {
+        attemptCount: schedule.attemptCount,
+        startedAt: task.startedAt ?? startedAt,
+      },
+    });
+    const heartbeat = setInterval(() => {
+      try {
+        this.#registry.heartbeatCodingTask(
+          task.taskId,
+          this.#workerId,
+          this.#now(),
+          this.#leaseMs,
+        );
+      } catch {
+        // An expired or reassigned lease is resolved by the durable task state
+        // and stable Runtime submission in the execution layer.
+      }
+    }, Math.max(25, Math.floor(this.#leaseMs / 3)));
+    heartbeat.unref?.();
+    try {
+      const outcome = await this.#executor.execute({
+        schedule,
+        installation,
+        task,
+      });
+      const current = store.getCodingTask(task.taskId);
+      if (current === null) throw new Error(`coding task ${task.taskId} disappeared`);
+      if (!isTerminal(current.status)) {
+        store.transitionCodingTask({
+          taskId: current.taskId,
+          expectedRevision: current.revision,
+          expectedStatus: current.status,
+          nextStatus: outcome.status,
+          updatedAt: outcome.completedAt,
+          eventType: `execution.${outcome.status}`,
+          detail: {},
+          patch: {
+            resultText: outcome.resultText,
+            errorText: outcome.errorText,
+            integrationState: outcome.integrationState,
+            childRuntimeRunIds:
+              outcome.childRuntimeRunIds ?? current.childRuntimeRunIds,
+            completedAt: outcome.completedAt,
+          },
+        });
+      }
+      this.#registry.completeCodingTaskSchedule(
+        task.taskId,
+        outcome.status,
+        outcome.completedAt,
+      );
+    } catch (error) {
+      const retryAt = this.#now() + this.#pollMs;
+      const current = store.getCodingTask(task.taskId);
+      if (current !== null && !isTerminal(current.status)) {
+        try {
+          store.transitionCodingTask({
+            taskId: current.taskId,
+            expectedRevision: current.revision,
+            expectedStatus: current.status,
+            nextStatus: "queued",
+            updatedAt: retryAt,
+            eventType: "execution.retry",
+            detail: {},
+            patch: {
+              errorText: error instanceof Error ? error.message : String(error),
+            },
+          });
+        } catch {
+          // A concurrent cancellation or recovery owns the newer revision.
+        }
+      }
+      const latestSchedule = this.#registry.getCodingTaskSchedule(task.taskId);
+      if (
+        latestSchedule?.status === "running" ||
+        latestSchedule?.status === "cancel_requested"
+      ) {
+        this.#registry.retryCodingTaskSchedule(task.taskId, retryAt);
+      }
+    } finally {
+      clearInterval(heartbeat);
+    }
+  }
+}
+
+function isTerminal(status: CodingTaskStatus): boolean {
+  return status === "completed" || status === "failed" || status === "cancelled";
+}

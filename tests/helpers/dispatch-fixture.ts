@@ -1,5 +1,5 @@
 import { afterEach } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -15,6 +15,7 @@ import type {
 import type { OutboundMessage } from "../../src/domain.ts";
 import type {
   GenericRunInput,
+  IntentPreview,
   RuntimeRunOptions,
   RuntimeRunResult,
 } from "../../src/runtime/runtime-host.ts";
@@ -37,10 +38,33 @@ afterEach(() => {
 
 export class FakeRuntime {
   readonly calls: GenericRunInput[] = [];
+  readonly intentCalls: Array<{ correlationId: string; message: string }> = [];
   readonly cursors: number[] = [];
   readonly submittedCorrelations = new Set<string>();
+  readonly runGates = new Map<string, Promise<void>>();
 
   constructor(private failuresRemaining = 0) {}
+
+  intentFailuresRemaining = 0;
+  intentPreview: Omit<IntentPreview, "correlationId"> = {
+    selectedCapability: "assistant",
+    intent: "conversation",
+    workflow: "conversation",
+    confidence: 1,
+    requiresWrite: false,
+  };
+
+  async resolveIntent(input: {
+    correlationId: string;
+    message: string;
+  }): Promise<IntentPreview> {
+    this.intentCalls.push(input);
+    if (this.intentFailuresRemaining > 0) {
+      this.intentFailuresRemaining -= 1;
+      throw new Error("fixture intent preview failure");
+    }
+    return { correlationId: input.correlationId, ...this.intentPreview };
+  }
 
   async run(
     input: GenericRunInput,
@@ -53,6 +77,7 @@ export class FakeRuntime {
       this.failuresRemaining -= 1;
       throw new Error("fixture Runtime failure");
     }
+    await this.runGates.get(input.message);
     const events = [
       {
         sequence: 1,
@@ -215,7 +240,15 @@ export function makeDispatchFixture(
       maxAttempts: 3,
       workspaces: workspaceManager,
     },
-    bind(conversationId: string, displayName: string, instructions: string) {
+    bind(
+      conversationId: string,
+      displayName: string,
+      instructions: string,
+      options: {
+        capabilityPacks?: Array<"assistant" | "coding">;
+        codingWorkspace?: boolean;
+      } = {},
+    ) {
       registry.discover({
         provider: "dingtalk",
         connectionId: "c1",
@@ -228,9 +261,24 @@ export function makeDispatchFixture(
         displayName,
         instructions,
         modelId: "fixture:model",
-        capabilityPacks: ["assistant"],
+        capabilityPacks: options.capabilityPacks ?? ["assistant"],
       });
-      return registry.bindGroup("c1", conversationId, agent.agentId, null);
+      let codingWorkspaceId: string | undefined;
+      if (options.codingWorkspace === true) {
+        const repositoryRoot = join(root, "repositories", conversationId);
+        mkdirSync(repositoryRoot, { recursive: true });
+        codingWorkspaceId = registry.createCodingWorkspace({
+          displayName: `${conversationId} repository`,
+          rootPath: repositoryRoot,
+        }).codingWorkspaceId;
+      }
+      return registry.bindGroup(
+        "c1",
+        conversationId,
+        agent.agentId,
+        null,
+        codingWorkspaceId === undefined ? {} : { codingWorkspaceId },
+      );
     },
     accept(conversationId: string, transportEventId: string, mentioned: boolean) {
       return registry.acceptEvent(

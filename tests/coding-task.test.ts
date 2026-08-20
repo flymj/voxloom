@@ -8,6 +8,7 @@ import {
   codingTaskIdForInbox,
   type CodingTaskSchedulePort,
 } from "../src/coding/task-service.ts";
+import { CodingTaskScheduler } from "../src/coding/task-scheduler.ts";
 import { Registry } from "../src/storage/registry.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
 
@@ -35,7 +36,7 @@ function fixture(conversationId: string) {
     modelId: "fixture:model",
     capabilityPacks: ["assistant", "coding"],
     limits: {
-      maxConcurrentTasks: 3,
+      maxConcurrentTasks: null,
       maxChildAgentsPerTask: 5,
       maxTaskRuntimeSeconds: 600,
       maxChildRuntimeSeconds: 180,
@@ -318,4 +319,68 @@ test("repairs a missing global index after local task admission commits", () => 
     installationId: value.installation.installationId,
     status: "queued",
   });
+});
+
+test("schedules unbounded installation tasks without blocking foreground work", async () => {
+  const value = fixture("group-a");
+  const service = new CodingTaskService(value.registry, value.workspaces);
+  const first = service.admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    admittedAt: 20,
+  });
+  const secondAccepted = value.registry.acceptEvent({
+    ...value.inbox.event,
+    transportEventId: "event-group-a-2",
+    text: "请修复第二个问题",
+    occurredAt: 12,
+    receivedAt: 13,
+  });
+  const second = service.admit({
+    installation: value.installation,
+    inbox: value.registry.getInbox(secondAccepted.inboxId)!,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    admittedAt: 21,
+  });
+  const releases = new Map<string, () => void>();
+  const started: string[] = [];
+  const scheduler = new CodingTaskScheduler({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    workerId: "scheduler-a",
+    leaseMs: 1_000,
+    executor: {
+      execute: async ({ task }) => {
+        started.push(task.taskId);
+        await new Promise<void>((resolve) => releases.set(task.taskId, resolve));
+        return {
+          status: "completed",
+          resultText: `done:${task.taskId}`,
+          errorText: "",
+          integrationState: "completed",
+          completedAt: 100,
+        };
+      },
+    },
+  });
+
+  await scheduler.tick(30);
+  await scheduler.tick(31);
+
+  expect(started).toEqual([first.taskId, second.taskId]);
+  expect(scheduler.activeCount).toBe(2);
+  expect(value.registry.getCodingTaskSchedule(first.taskId)?.status).toBe("running");
+  expect(value.registry.getCodingTaskSchedule(second.taskId)?.status).toBe("running");
+  releases.get(first.taskId)!();
+  releases.get(second.taskId)!();
+  await scheduler.stop();
+  expect(value.registry.getCodingTaskSchedule(first.taskId)?.status).toBe(
+    "completed",
+  );
+  expect(value.registry.getCodingTaskSchedule(second.taskId)?.status).toBe(
+    "completed",
+  );
 });

@@ -1,7 +1,12 @@
 import type { ChannelAdapter } from "../channels/contracts.ts";
-import type { OutboundMessage, RunReceipt } from "../domain.ts";
+import {
+  externalConversationKey,
+  type OutboundMessage,
+  type RunReceipt,
+} from "../domain.ts";
 import type {
   GenericRunInput,
+  IntentPreview,
   RuntimeRunOptions,
   RuntimeRunResult,
 } from "../runtime/runtime-host.ts";
@@ -15,6 +20,8 @@ import {
   type KnowledgeContextPort,
 } from "../knowledge/context.ts";
 import { DynamicKnowledgeService } from "../knowledge/dynamic-service.ts";
+import { CodingTaskService } from "../coding/task-service.ts";
+import { IntakeRouter } from "./intake-router.ts";
 import {
   SAFE_FAILURE_CONTENT,
   StreamDelivery,
@@ -30,6 +37,10 @@ const SETUP_HINT_WINDOW_MS = 24 * 60 * 60 * 1_000;
 const DEFAULT_POLL_MS = 250;
 
 export interface RuntimePort {
+  resolveIntent(input: {
+    correlationId: string;
+    message: string;
+  }): Promise<IntentPreview>;
   run(
     input: GenericRunInput,
     options?: RuntimeRunOptions,
@@ -71,8 +82,10 @@ export class Dispatcher {
   readonly #maxAttempts: number;
   readonly #workspaces: WorkspaceManager | undefined;
   readonly #knowledge: KnowledgeContextPort;
+  readonly #intake: IntakeRouter | null;
   #timer: ReturnType<typeof setInterval> | null = null;
-  #queue: Promise<void> = Promise.resolve();
+  readonly #foregroundLanes = new Map<string, Promise<void>>();
+  #outboundQueue: Promise<void> = Promise.resolve();
 
   constructor(dependencies: DispatcherDependencies) {
     if (dependencies.workerId.trim() === "") throw new Error("workerId is required");
@@ -93,6 +106,14 @@ export class Dispatcher {
     this.#maxAttempts = dependencies.maxAttempts;
     this.#workspaces = dependencies.workspaces;
     this.#knowledge = dependencies.knowledge ?? new WorkspaceKnowledgeContext();
+    this.#intake =
+      dependencies.workspaces === undefined
+        ? null
+        : new IntakeRouter(
+            dependencies.registry,
+            dependencies.runtime,
+            new CodingTaskService(dependencies.registry, dependencies.workspaces),
+          );
   }
 
   start(): void {
@@ -104,28 +125,54 @@ export class Dispatcher {
   }
 
   tick(now = Date.now()): Promise<void> {
-    const work = this.#queue.then(() => this.#tickOnce(now));
-    this.#queue = work.catch(() => {});
-    return work;
+    if (!Number.isSafeInteger(now) || now < 0) {
+      return Promise.reject(
+        new Error("dispatcher time must be a nonnegative integer"),
+      );
+    }
+    const inbox = this.#registry.claimInbox(this.#workerId, now, this.#leaseMs);
+    const foreground =
+      inbox === null
+        ? Promise.resolve()
+        : this.#enqueueForeground(inbox, now);
+    return foreground.then(async () => await this.#enqueueOutbound(now));
   }
 
   async stop(): Promise<void> {
     if (this.#timer !== null) clearInterval(this.#timer);
     this.#timer = null;
-    await this.#queue;
+    await Promise.all([...this.#foregroundLanes.values()]);
+    await this.#outboundQueue;
   }
 
-  async #tickOnce(now: number): Promise<void> {
-    if (!Number.isSafeInteger(now) || now < 0) {
-      throw new Error("dispatcher time must be a nonnegative integer");
-    }
-    const inbox = this.#registry.claimInbox(
-      this.#workerId,
-      now,
-      this.#leaseMs,
+  #enqueueForeground(inbox: InboxRecord, now: number): Promise<void> {
+    const event = inbox.event;
+    const key = externalConversationKey(
+      event.provider,
+      event.connectionId,
+      event.conversationId,
     );
-    if (inbox !== null) await this.#processInbox(inbox, now);
+    const previous = this.#foregroundLanes.get(key) ?? Promise.resolve();
+    const work = previous.then(async () => await this.#processInbox(inbox, now));
+    const settled = work.catch(() => {});
+    this.#foregroundLanes.set(key, settled);
+    void settled.then(() => {
+      if (this.#foregroundLanes.get(key) === settled) {
+        this.#foregroundLanes.delete(key);
+      }
+    });
+    return work;
+  }
 
+  #enqueueOutbound(now: number): Promise<void> {
+    const work = this.#outboundQueue.then(
+      async () => await this.#processOutboundOnce(now),
+    );
+    this.#outboundQueue = work.catch(() => {});
+    return work;
+  }
+
+  async #processOutboundOnce(now: number): Promise<void> {
     const outbound = this.#registry.claimOutbound(
       this.#workerId,
       now,
@@ -285,10 +332,40 @@ export class Dispatcher {
         return;
       }
       const capabilities = this.#channels.capabilities(event.connectionId);
+      if (event.conversationKind === "direct" && !capabilities.directSend) {
+        this.#enqueuePlain(inbox, STREAMING_SETUP_HINT, now);
+        this.#registry.completeInbox(inbox.inboxId);
+        return;
+      }
+
+      if (agent.capabilityPacks.includes("coding")) {
+        if (this.#intake === null) {
+          throw new Error("coding-capable intake requires installation workspaces");
+        }
+        const route = await this.#intake.route({
+          installation,
+          inbox,
+          agent,
+          now,
+        });
+        if (route.kind !== "assistant") {
+          this.#enqueuePlain(inbox, route.message, now);
+          workspace?.retainAssistantMessage({
+            runtimeRunId: `${route.kind}:${inbox.inboxId}`,
+            actorId: agent.agentId,
+            actorDisplayName: agent.displayName,
+            text: route.message,
+            recordedAt: now,
+            messageType: route.kind,
+          });
+          this.#registry.completeInbox(inbox.inboxId);
+          return;
+        }
+      }
+
       if (
         connection.streamingCardTemplateId === null ||
-        !capabilities.streamingMessage ||
-        (event.conversationKind === "direct" && !capabilities.directSend)
+        !capabilities.streamingMessage
       ) {
         this.#enqueuePlain(inbox, STREAMING_SETUP_HINT, now);
         this.#registry.completeInbox(inbox.inboxId);

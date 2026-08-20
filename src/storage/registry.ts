@@ -23,7 +23,7 @@ import {
   type RunReceipt,
 } from "../domain.ts";
 
-const SCHEMA_VERSION = 7;
+const SCHEMA_VERSION = 8;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS schema_meta(
   singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -184,7 +184,7 @@ CREATE TABLE IF NOT EXISTS coding_task_schedule(
   task_id TEXT PRIMARY KEY,
   installation_id TEXT NOT NULL,
   status TEXT NOT NULL CHECK(status IN (
-    'queued','running','retry','cancel_requested','completed','cancelled'
+    'queued','running','retry','cancel_requested','completed','failed','cancelled'
   )),
   attempt_count INTEGER NOT NULL,
   lease_owner TEXT,
@@ -271,6 +271,7 @@ export interface CodingTaskScheduleRecord {
     | "retry"
     | "cancel_requested"
     | "completed"
+    | "failed"
     | "cancelled";
   attemptCount: number;
   leaseOwner: string | null;
@@ -730,6 +731,33 @@ export class Registry {
         }
         if (current === 6) {
           current = 7;
+        }
+        if (current === 7) {
+          db.exec(`
+            DROP INDEX IF EXISTS idx_coding_task_schedule_claim;
+            ALTER TABLE coding_task_schedule RENAME TO coding_task_schedule_v7;
+            CREATE TABLE coding_task_schedule(
+              task_id TEXT PRIMARY KEY,
+              installation_id TEXT NOT NULL,
+              status TEXT NOT NULL CHECK(status IN (
+                'queued','running','retry','cancel_requested',
+                'completed','failed','cancelled'
+              )),
+              attempt_count INTEGER NOT NULL,
+              lease_owner TEXT,
+              lease_until INTEGER,
+              available_at INTEGER NOT NULL,
+              created_at INTEGER NOT NULL,
+              updated_at INTEGER NOT NULL
+            );
+            INSERT INTO coding_task_schedule SELECT * FROM coding_task_schedule_v7;
+            DROP TABLE coding_task_schedule_v7;
+            CREATE INDEX idx_coding_task_schedule_claim
+              ON coding_task_schedule(
+                status,available_at,lease_until,created_at,task_id
+              );
+          `);
+          current = 8;
         }
         if (current !== version.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
@@ -1901,7 +1929,7 @@ export class Registry {
 
   completeCodingTaskSchedule(
     taskId: string,
-    status: "completed" | "cancelled",
+    status: "completed" | "failed" | "cancelled",
     now: number,
   ): void {
     const changed = this.db

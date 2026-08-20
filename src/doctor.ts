@@ -653,6 +653,7 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
     const dispatcher = new Dispatcher({
       registry,
       runtime: {
+        resolveIntent: async (input) => await runtime!.resolveIntent(input),
         run: async (input, options) => {
           runtimeInvocations += 1;
           runtimeInstructions.set(input.sessionScopeId, input.instructions);
@@ -695,6 +696,9 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
     const restartedDispatcher = new Dispatcher({
       registry,
       runtime: {
+        resolveIntent: async () => {
+          throw new Error("Runtime intent preview must not run during recovery");
+        },
         run: async () => {
           restartRuntimeInvocations += 1;
           throw new Error("Runtime must not rerun after its receipt is durable");
@@ -1007,6 +1011,9 @@ async function resumeDoctorProcessRestart(paths: VoxLoomPaths): Promise<void> {
     const dispatcher = new Dispatcher({
       registry,
       runtime: {
+        resolveIntent: async () => {
+          throw new Error("Runtime intent preview must not run after restart");
+        },
         run: async () => {
           runtimeInvocations += 1;
           throw new Error("Runtime must not rerun after a process restart");

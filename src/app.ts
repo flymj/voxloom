@@ -124,8 +124,6 @@ export class AppHost {
         purgeEnabledWorkspaces(registry, workspaces, Date.now());
       }, WORKSPACE_MAINTENANCE_MS);
       maintenanceTimer.unref?.();
-      dispatcher.start();
-
       const settled = await Promise.allSettled(
         connections.map((connection) => adapter.connect(connection)),
       );
@@ -177,6 +175,7 @@ export class AppHost {
         }, 1_000);
         healthTimer.unref?.();
       }
+      dispatcher.start();
       return new AppHost({
         registry,
         runtime,
