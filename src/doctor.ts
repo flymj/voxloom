@@ -23,6 +23,11 @@ import type {
 import { resolvePaths, type VoxLoomPaths } from "./config/paths.ts";
 import { Dispatcher } from "./dispatch/dispatcher.ts";
 import type { OutboundMessage } from "./domain.ts";
+import { CodingTaskService } from "./coding/task-service.ts";
+import { CodingTaskScheduler } from "./coding/task-scheduler.ts";
+import { TaskRunner, type CodingRuntimePort } from "./coding/task-runner.ts";
+import { IntegrationCoordinator } from "./coding/integration-coordinator.ts";
+import { CodingNotificationScheduler } from "./coding/notification-service.ts";
 import { tokenize } from "./knowledge/tokenizer.ts";
 import { DynamicKnowledgeService } from "./knowledge/dynamic-service.ts";
 import { KnowledgeRetriever } from "./knowledge/retriever.ts";
@@ -82,8 +87,15 @@ export interface DoctorReport {
   messageRetention?: "passed" | "failed";
   exactExpiry?: "passed" | "failed";
   dynamicKnowledge?: "passed" | "failed";
+  agentCapabilityDefaults?: "passed" | "failed";
+  runtimeAuthorityIsolation?: "passed" | "failed";
+  codingForegroundResponsiveness?: "passed" | "failed";
+  codingTaskIsolation?: "passed" | "failed";
+  codingLeaseRecovery?: "passed" | "failed";
+  codingNotificationRecovery?: "passed" | "failed";
+  rebindTaskContinuity?: "passed" | "failed";
   restartFixturePrepared?: "passed" | "failed";
-  restartWithoutRuntimeRerun?: "passed" | "failed" | "not_run";
+  restartSeededDurableRunRecovery?: "passed" | "failed" | "not_run";
   runtimeMode?: "in_process";
 }
 
@@ -430,6 +442,13 @@ interface DeepVerticalLoopResult {
   messageRetention: "passed";
   exactExpiry: "passed";
   dynamicKnowledge: "passed";
+  agentCapabilityDefaults: "passed";
+  runtimeAuthorityIsolation: "passed";
+  codingForegroundResponsiveness: "passed";
+  codingTaskIsolation: "passed";
+  codingLeaseRecovery: "passed";
+  codingNotificationRecovery: "passed";
+  rebindTaskContinuity: "passed";
 }
 
 type DoctorRestartPhase = "prepare" | "resume";
@@ -468,6 +487,481 @@ function assertLifecycle(
   }
 }
 
+async function deepCodingChecks(input: {
+  root: string;
+  registry: Registry;
+  workspaces: WorkspaceManager;
+  runtime: RuntimeHost;
+  connectionId: string;
+}): Promise<Pick<
+  DeepVerticalLoopResult,
+  | "agentCapabilityDefaults"
+  | "runtimeAuthorityIsolation"
+  | "codingForegroundResponsiveness"
+  | "codingTaskIsolation"
+  | "codingLeaseRecovery"
+  | "codingNotificationRecovery"
+  | "rebindTaskContinuity"
+>> {
+  const { root, registry, workspaces, runtime, connectionId } = input;
+  const defaultAgent = registry.createAgent({
+    displayName: "Doctor default capability",
+    instructions: "Answer only.",
+    modelId: "fixture:model",
+  });
+  const codingAgent = registry.createAgent({
+    displayName: "Doctor coding capability",
+    instructions: "Build and verify.",
+    modelId: "fixture:model",
+    capabilityPacks: ["assistant", "coding"],
+  });
+  const codeRootA = join(root, "doctor-code-a");
+  const codeRootB = join(root, "doctor-code-b");
+  mkdirSync(codeRootA, { recursive: true, mode: 0o700 });
+  mkdirSync(codeRootB, { recursive: true, mode: 0o700 });
+  const codingWorkspaceA = registry.createCodingWorkspace({
+    displayName: "Doctor repository A",
+    rootPath: codeRootA,
+  });
+  const codingWorkspaceB = registry.createCodingWorkspace({
+    displayName: "Doctor repository B",
+    rootPath: codeRootB,
+  });
+  const install = (
+    conversationId: string,
+    codingWorkspaceId: string,
+    seenAt: number,
+  ) => {
+    registry.discover({
+      provider: "dingtalk",
+      connectionId,
+      conversationId,
+      conversationKind: "group",
+      displayName: conversationId,
+      seenAt,
+    });
+    return registry.bindGroup(
+      connectionId,
+      conversationId,
+      codingAgent.agentId,
+      null,
+      { codingWorkspaceId },
+    );
+  };
+  const installationA = install(
+    "doctor-coding-group-a",
+    codingWorkspaceA.codingWorkspaceId,
+    10_000,
+  );
+  const installationB = install(
+    "doctor-coding-group-b",
+    codingWorkspaceB.codingWorkspaceId,
+    10_001,
+  );
+  const taskService = new CodingTaskService(registry, workspaces);
+  let eventSequence = 0;
+  const admit = (
+    installation: typeof installationA,
+    codingWorkspace: typeof codingWorkspaceA,
+    request: string,
+    now: number,
+  ) => {
+    eventSequence += 1;
+    const accepted = registry.acceptEvent({
+      provider: "dingtalk",
+      connectionId,
+      transportEventId: `doctor-coding-source-${eventSequence}`,
+      conversationId: installation.conversationId,
+      conversationKind: "group",
+      conversationTitle: installation.conversationId,
+      senderId: `doctor-coding-user-${eventSequence}`,
+      senderDisplayName: `Doctor coding user ${eventSequence}`,
+      mentioned: true,
+      messageType: "text",
+      text: request,
+      occurredAt: now,
+      receivedAt: now,
+    });
+    const inbox = registry.getInbox(accepted.inboxId)!;
+    const task = taskService.admit({
+      installation,
+      inbox,
+      agent: codingAgent,
+      codingWorkspace,
+      admittedAt: now,
+    });
+    const claimed = registry.claimInbox("doctor-coding-source", now, 1_000);
+    if (claimed?.inboxId !== inbox.inboxId) {
+      throw new Error("doctor coding source inbox was not claimable");
+    }
+    registry.completeInbox(inbox.inboxId);
+    return task;
+  };
+
+  const taskA = admit(
+    installationA,
+    codingWorkspaceA,
+    "doctor blocked coding task",
+    20_000,
+  );
+  let releaseTaskA!: () => void;
+  const taskAGate = new Promise<void>((resolve) => {
+    releaseTaskA = resolve;
+  });
+  let taskAStarted!: () => void;
+  const taskAStartedGate = new Promise<void>((resolve) => {
+    taskAStarted = resolve;
+  });
+  const codingInputs: Array<{
+    correlationId: string;
+    repositoryRoot: string;
+  }> = [];
+  const blockedRuntime: CodingRuntimePort = {
+    async runCodingTask(runtimeInput) {
+      codingInputs.push({
+        correlationId: runtimeInput.correlationId,
+        repositoryRoot: runtimeInput.repositoryRoot,
+      });
+      await runtimeInput.onStarted?.({
+        runtimeSessionId: "doctor-coding-session-a",
+        runtimeRunId: "doctor-coding-run-a",
+      });
+      taskAStarted();
+      await taskAGate;
+      return {
+        correlationId: runtimeInput.correlationId,
+        runtimeSessionId: "doctor-coding-session-a",
+        runtimeRunId: "doctor-coding-run-a",
+        runtimeTaskId: "doctor-coding-runtime-task-a",
+        status: "completed",
+        resultText: "doctor coding task completed",
+        errorText: "",
+        childRuns: [],
+      };
+    },
+    async mergeCodingChild() {
+      return { status: "merged" };
+    },
+    async cancelCodingTask() {},
+  };
+  const taskAScheduler = new CodingTaskScheduler({
+    registry,
+    workspaces,
+    executor: new TaskRunner({
+      registry,
+      workspaces,
+      runtime: blockedRuntime,
+      integration: new IntegrationCoordinator({
+        registry,
+        runtime: blockedRuntime,
+        workerId: "doctor-coding-integration-a",
+        leaseMs: 1_000,
+      }),
+      now: () => 20_100,
+    }),
+    workerId: "doctor-coding-scheduler-a",
+    leaseMs: 1_000,
+    now: () => 20_100,
+  });
+  await taskAScheduler.tick(20_100);
+  await taskAStartedGate;
+
+  const foregroundAccepted = registry.acceptEvent({
+    provider: "dingtalk",
+    connectionId,
+    transportEventId: "doctor-coding-foreground",
+    conversationId: installationA.conversationId,
+    conversationKind: "group",
+    conversationTitle: installationA.conversationId,
+    senderId: "doctor-coding-chat-user",
+    senderDisplayName: "Doctor chat user",
+    mentioned: true,
+    messageType: "text",
+    text: "后台任务运行时还能回答吗",
+    occurredAt: 20_101,
+    receivedAt: 20_101,
+  });
+  const foregroundChannel = new DoctorChannel();
+  const assistantInputs: Array<{
+    requestedCapabilities: readonly string[];
+    repositoryRoot: string | undefined;
+  }> = [];
+  const foregroundDispatcher = new Dispatcher({
+    registry,
+    workspaces,
+    channels: foregroundChannel,
+    workerId: "doctor-coding-foreground",
+    leaseMs: 1_000,
+    maxAttempts: 2,
+    runtime: {
+      async resolveIntent(preview) {
+        return {
+          correlationId: preview.correlationId,
+          selectedCapability: "assistant",
+          intent: "conversation",
+          workflow: "conversation",
+          confidence: 1,
+          requiresWrite: false,
+        };
+      },
+      async run(runInput, options = {}) {
+        assistantInputs.push({
+          requestedCapabilities: runInput.requestedCapabilities,
+          repositoryRoot: runInput.repositoryRoot,
+        });
+        const outputId = `doctor-output:${runInput.correlationId}`;
+        await options.onOutput?.({
+          sequence: 1,
+          outputId,
+          occurredAt: 1,
+          kind: "started",
+        });
+        await options.onOutput?.({
+          sequence: 2,
+          outputId,
+          occurredAt: 2,
+          kind: "delta",
+          delta: "doctor foreground answer",
+        });
+        await options.onOutput?.({
+          sequence: 3,
+          outputId,
+          occurredAt: 3,
+          kind: "accepted",
+        });
+        return {
+          correlationId: runInput.correlationId,
+          runtimeSessionId: "doctor-foreground-session",
+          runtimeRunId: "doctor-foreground-run",
+          status: "completed",
+          resultText: "doctor foreground answer",
+          errorText: "",
+        };
+      },
+    },
+  });
+  await foregroundDispatcher.tick(20_102);
+  await foregroundDispatcher.stop();
+  const foregroundCompleted =
+    registry.getInbox(foregroundAccepted.inboxId)?.status === "completed" &&
+    foregroundChannel.updates.some(
+      (update) => update.final && update.content === "doctor foreground answer",
+    ) &&
+    taskAScheduler.activeCount === 1;
+  releaseTaskA();
+  await taskAScheduler.stop();
+
+  const taskANotification = workspaces
+    .open(installationA)
+    .getCodingTaskNotification(taskA.taskId)!;
+  const taskANotificationSchedule = registry.claimCodingNotification(
+    "doctor-notification-a",
+    20_200,
+    1_000,
+  );
+  if (taskANotificationSchedule?.taskId !== taskA.taskId) {
+    throw new Error("doctor first coding notification was not claimable");
+  }
+  workspaces.open(installationA).transitionCodingTaskNotification({
+    taskId: taskA.taskId,
+    expectedRevision: taskANotification.revision,
+    expectedState: taskANotification.state,
+    nextState: "delivered",
+    targetKind: "direct",
+    attemptCount: 1,
+    providerReceipt: "doctor-notification-a",
+    lastError: "",
+    updatedAt: 20_200,
+  });
+  registry.completeCodingNotification(taskA.taskId, "completed", 20_200);
+
+  const taskB = admit(
+    installationB,
+    codingWorkspaceB,
+    "doctor recoverable coding task",
+    30_000,
+  );
+  const oldSchedule = registry.claimCodingTask(
+    "doctor-expired-task-worker",
+    30_001,
+    10,
+  );
+  if (oldSchedule?.taskId !== taskB.taskId) {
+    throw new Error("doctor recoverable task was not claimable");
+  }
+  const firstRuntimeResult = await runtime.runCodingTask({
+    taskId: taskB.taskId,
+    correlationId: taskB.taskId,
+    sessionScopeId: `coding-task:${taskB.taskId}`,
+    workspaceId: installationB.workspaceId,
+    instructionRevision: taskB.agentRevision,
+    repositoryRoot: codeRootB,
+    instructions: ["Doctor recovery submission."],
+    modelId: taskB.agentSnapshot.modelId,
+    message: taskB.request,
+    limits: {},
+  });
+  workspaces.open(installationB).transitionCodingTask({
+    taskId: taskB.taskId,
+    expectedRevision: taskB.revision,
+    expectedStatus: "queued",
+    nextStatus: "running",
+    updatedAt: 30_002,
+    eventType: "runtime.started.before_process_interruption",
+    detail: {},
+    patch: {
+      runtimeSessionId: firstRuntimeResult.runtimeSessionId,
+      parentRuntimeRunId: firstRuntimeResult.runtimeRunId,
+      startedAt: 30_001,
+    },
+  });
+  let recoveredRuntimeRunId = "";
+  const recoveringRuntime: CodingRuntimePort = {
+    async runCodingTask(runtimeInput) {
+      const recovered = await runtime.runCodingTask(runtimeInput);
+      recoveredRuntimeRunId = recovered.runtimeRunId;
+      return recovered;
+    },
+    async mergeCodingChild(mergeInput) {
+      return await runtime.mergeCodingChild(mergeInput);
+    },
+    async cancelCodingTask(cancelInput) {
+      await runtime.cancelCodingTask(cancelInput);
+    },
+  };
+  const recoveryScheduler = new CodingTaskScheduler({
+    registry,
+    workspaces,
+    executor: new TaskRunner({
+      registry,
+      workspaces,
+      runtime: recoveringRuntime,
+      integration: new IntegrationCoordinator({
+        registry,
+        runtime: recoveringRuntime,
+        workerId: "doctor-recovery-integration",
+        leaseMs: 1_000,
+      }),
+      now: () => 30_100,
+    }),
+    workerId: "doctor-recovery-scheduler",
+    leaseMs: 1_000,
+    now: () => 30_100,
+  });
+  await recoveryScheduler.tick(30_100);
+  await recoveryScheduler.stop();
+  const recoveredTask = workspaces.open(installationB).getCodingTask(taskB.taskId)!;
+
+  const notificationBeforeCrash = workspaces
+    .open(installationB)
+    .getCodingTaskNotification(taskB.taskId)!;
+  const notificationClaim = registry.claimCodingNotification(
+    "doctor-expired-notification-worker",
+    30_200,
+    10,
+  );
+  if (notificationClaim?.taskId !== taskB.taskId) {
+    throw new Error("doctor recoverable notification was not claimable");
+  }
+  workspaces.open(installationB).transitionCodingTaskNotification({
+    taskId: taskB.taskId,
+    expectedRevision: notificationBeforeCrash.revision,
+    expectedState: notificationBeforeCrash.state,
+    nextState: "delivering",
+    targetKind: "direct",
+    attemptCount: 1,
+    providerReceipt: "",
+    lastError: "",
+    updatedAt: 30_200,
+  });
+  let recoveredNotificationSends = 0;
+  const notificationScheduler = new CodingNotificationScheduler({
+    registry,
+    workspaces,
+    channels: {
+      health: () => ({ state: "ready", detail: "doctor", updatedAt: 0 }),
+      send: async () => {
+        recoveredNotificationSends += 1;
+        return {
+          providerMessageId: "doctor-recovered-notification",
+          mode: "proactive",
+        };
+      },
+    },
+    workerId: "doctor-recovery-notification",
+    leaseMs: 1_000,
+    maxAttempts: 3,
+  });
+  await notificationScheduler.tick(30_211);
+  await notificationScheduler.tick(30_212);
+  await notificationScheduler.stop();
+
+  const installationBeforeRebind = registry.getInstallation(
+    installationA.installationId,
+  )!;
+  const taskBeforeRebind = workspaces
+    .open(installationBeforeRebind)
+    .getCodingTask(taskA.taskId)!;
+  const rebound = registry.rebindInstallation(
+    installationBeforeRebind.installationId,
+    codingAgent.agentId,
+    installationBeforeRebind.revision,
+    {
+      agentRevisionPolicy: "follow_latest",
+      pinnedAgentRevision: null,
+      codingWorkspaceId: codingWorkspaceA.codingWorkspaceId,
+    },
+  );
+  const taskAfterRebind = workspaces.open(rebound).getCodingTask(taskA.taskId);
+
+  const checks = {
+    agentCapabilityDefaults:
+      JSON.stringify(defaultAgent.capabilityPacks) === JSON.stringify(["assistant"]) &&
+      Object.values(defaultAgent.limits).every((value) => value === null),
+    runtimeAuthorityIsolation:
+      assistantInputs.length === 1 &&
+      JSON.stringify(assistantInputs[0]!.requestedCapabilities) ===
+        JSON.stringify(["read"]) &&
+      assistantInputs[0]!.repositoryRoot === undefined &&
+      codingInputs.length === 1 &&
+      codingInputs[0]!.repositoryRoot === codingWorkspaceA.rootPath &&
+      taskB.authoritySnapshot.capabilities[0] === "coding" &&
+      firstRuntimeResult.status === "completed",
+    codingForegroundResponsiveness: foregroundCompleted,
+    codingTaskIsolation:
+      workspaces.open(installationA).getCodingTask(taskB.taskId) === null &&
+      workspaces.open(installationB).getCodingTask(taskA.taskId) === null,
+    codingLeaseRecovery:
+      recoveredRuntimeRunId === firstRuntimeResult.runtimeRunId &&
+      recoveredTask.status === "completed" &&
+      recoveredTask.parentRuntimeRunId === firstRuntimeResult.runtimeRunId,
+    codingNotificationRecovery:
+      recoveredNotificationSends === 1 &&
+      workspaces
+        .open(installationB)
+        .getCodingTaskNotification(taskB.taskId)?.state === "delivered",
+    rebindTaskContinuity:
+      rebound.workspaceId === installationBeforeRebind.workspaceId &&
+      rebound.revision === installationBeforeRebind.revision + 1 &&
+      `${rebound.installationId}:foreground:${rebound.revision}` !==
+        `${installationBeforeRebind.installationId}:foreground:${installationBeforeRebind.revision}` &&
+      taskAfterRebind?.agentSnapshotDigest === taskBeforeRebind.agentSnapshotDigest &&
+      taskAfterRebind?.requestDigest === taskBeforeRebind.requestDigest,
+  };
+  if (Object.values(checks).some((passed) => !passed)) {
+    throw new Error(`deep coding checks failed: ${JSON.stringify(checks)}`);
+  }
+  return {
+    agentCapabilityDefaults: "passed",
+    runtimeAuthorityIsolation: "passed",
+    codingForegroundResponsiveness: "passed",
+    codingTaskIsolation: "passed",
+    codingLeaseRecovery: "passed",
+    codingNotificationRecovery: "passed",
+    rebindTaskContinuity: "passed",
+  };
+}
+
 async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopResult> {
   mkdirSync(paths.root, { recursive: true });
   const deepRoot = mkdtempSync(join(paths.root, ".doctor-deep-"));
@@ -494,6 +988,7 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
     ...scriptedTurnSet("doctor-answer-b"),
     ...scriptedTurnSet("doctor-direct-answer-a"),
     ...scriptedTurnSet("doctor-direct-answer-b"),
+    ...scriptedTurnSet("doctor-coding-recovery"),
   ];
   const registry = Registry.open(deepPaths.registryDb);
   const workspaces = new WorkspaceManager(deepPaths.workspacesDir);
@@ -842,6 +1337,13 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
     ) {
       throw new Error("deep workspace retention boundary is not isolated");
     }
+    const codingChecks = await deepCodingChecks({
+      root: deepRoot,
+      registry,
+      workspaces,
+      runtime,
+      connectionId: "doctor-connection",
+    });
     return {
       runtime: runtime.identity(),
       runtimeOutputProjection: "passed",
@@ -855,6 +1357,7 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
       messageRetention: "passed",
       exactExpiry: "passed",
       dynamicKnowledge: "passed",
+      ...codingChecks,
     };
   } finally {
     if (runtime !== null) await runtime.close();
@@ -1104,8 +1607,15 @@ export async function runDoctor(
   let messageRetention: DoctorReport["messageRetention"];
   let exactExpiry: DoctorReport["exactExpiry"];
   let dynamicKnowledge: DoctorReport["dynamicKnowledge"];
+  let agentCapabilityDefaults: DoctorReport["agentCapabilityDefaults"];
+  let runtimeAuthorityIsolation: DoctorReport["runtimeAuthorityIsolation"];
+  let codingForegroundResponsiveness: DoctorReport["codingForegroundResponsiveness"];
+  let codingTaskIsolation: DoctorReport["codingTaskIsolation"];
+  let codingLeaseRecovery: DoctorReport["codingLeaseRecovery"];
+  let codingNotificationRecovery: DoctorReport["codingNotificationRecovery"];
+  let rebindTaskContinuity: DoctorReport["rebindTaskContinuity"];
   let restartFixturePrepared: DoctorReport["restartFixturePrepared"];
-  let restartWithoutRuntimeRerun: DoctorReport["restartWithoutRuntimeRerun"];
+  let restartSeededDurableRunRecovery: DoctorReport["restartSeededDurableRunRecovery"];
   const restartPhase = process.env.VOXLOOM_DOCTOR_RESTART_PHASE;
   if (
     deep &&
@@ -1118,10 +1628,10 @@ export async function runDoctor(
     try {
       await doctorProcessRestart(paths, restartPhase);
       if (restartPhase === "prepare") restartFixturePrepared = "passed";
-      else restartWithoutRuntimeRerun = "passed";
+      else restartSeededDurableRunRecovery = "passed";
     } catch (error) {
       if (restartPhase === "prepare") restartFixturePrepared = "failed";
-      else restartWithoutRuntimeRerun = "failed";
+      else restartSeededDurableRunRecovery = "failed";
       issues.push(
         `compiled-process restart fixture failed: ${error instanceof Error ? error.message : String(error)}`,
       );
@@ -1141,6 +1651,14 @@ export async function runDoctor(
       messageRetention = deepResult.messageRetention;
       exactExpiry = deepResult.exactExpiry;
       dynamicKnowledge = deepResult.dynamicKnowledge;
+      agentCapabilityDefaults = deepResult.agentCapabilityDefaults;
+      runtimeAuthorityIsolation = deepResult.runtimeAuthorityIsolation;
+      codingForegroundResponsiveness =
+        deepResult.codingForegroundResponsiveness;
+      codingTaskIsolation = deepResult.codingTaskIsolation;
+      codingLeaseRecovery = deepResult.codingLeaseRecovery;
+      codingNotificationRecovery = deepResult.codingNotificationRecovery;
+      rebindTaskContinuity = deepResult.rebindTaskContinuity;
     } catch (error) {
       runtimeOutputProjection = "failed";
       messageLifecycle = "failed";
@@ -1153,6 +1671,13 @@ export async function runDoctor(
       messageRetention = "failed";
       exactExpiry = "failed";
       dynamicKnowledge = "failed";
+      agentCapabilityDefaults = "failed";
+      runtimeAuthorityIsolation = "failed";
+      codingForegroundResponsiveness = "failed";
+      codingTaskIsolation = "failed";
+      codingLeaseRecovery = "failed";
+      codingNotificationRecovery = "failed";
+      rebindTaskContinuity = "failed";
       issues.push(
         `deep vertical loop failed: ${error instanceof Error ? error.message : String(error)}`,
       );
@@ -1210,13 +1735,22 @@ export async function runDoctor(
       report.messageRetention = messageRetention ?? "failed";
       report.exactExpiry = exactExpiry ?? "failed";
       report.dynamicKnowledge = dynamicKnowledge ?? "failed";
-      report.restartWithoutRuntimeRerun = "not_run";
+      report.agentCapabilityDefaults = agentCapabilityDefaults ?? "failed";
+      report.runtimeAuthorityIsolation = runtimeAuthorityIsolation ?? "failed";
+      report.codingForegroundResponsiveness =
+        codingForegroundResponsiveness ?? "failed";
+      report.codingTaskIsolation = codingTaskIsolation ?? "failed";
+      report.codingLeaseRecovery = codingLeaseRecovery ?? "failed";
+      report.codingNotificationRecovery =
+        codingNotificationRecovery ?? "failed";
+      report.rebindTaskContinuity = rebindTaskContinuity ?? "failed";
+      report.restartSeededDurableRunRecovery = "not_run";
     } else if (restartPhase === "prepare") {
       report.restartFixturePrepared = restartFixturePrepared ?? "failed";
-      report.restartWithoutRuntimeRerun = "not_run";
+      report.restartSeededDurableRunRecovery = "not_run";
     } else {
-      report.restartWithoutRuntimeRerun =
-        restartWithoutRuntimeRerun ?? "failed";
+      report.restartSeededDurableRunRecovery =
+        restartSeededDurableRunRecovery ?? "failed";
     }
     report.runtimeMode = "in_process";
   }

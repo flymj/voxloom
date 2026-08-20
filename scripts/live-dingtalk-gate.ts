@@ -41,7 +41,7 @@ interface DirectProbe {
 }
 
 interface LiveReceipt {
-  schemaVersion: "voxloom.dingtalk-live.v2";
+  schemaVersion: "voxloom.dingtalk-live.v3";
   startedAt: string;
   completedAt: string;
   binarySha256: string;
@@ -58,6 +58,9 @@ interface LiveReceipt {
     runtimeSessionSha256: string;
     firstRunSha256: string;
     cardStreamSha256: string;
+    groupConversationSha256: string;
+    groupInstallationSha256: string;
+    codingTaskSha256: string;
   };
   automated: {
     streamConnected: boolean;
@@ -67,6 +70,10 @@ interface LiveReceipt {
     duplicateCallbackSingleRun: boolean;
     restartDidNotRerunFirstMessage: boolean;
     restartPreservedDirectBinding: boolean;
+    groupBoundToCodingAgent: boolean;
+    codingTaskAttributed: boolean;
+    foregroundResponsiveWhileCodingActive: boolean;
+    terminalDirectNotificationPersisted: boolean;
   };
   operatorObserved: {
     reactionAppeared: Observation;
@@ -75,6 +82,12 @@ interface LiveReceipt {
     terminalAnswerCorrect: Observation;
     duplicateProducedNoSecondReply: Observation;
     postRestartReply: Observation;
+    foregroundReplyDuringCoding: Observation;
+    completionDirectMessage: Observation;
+  };
+  groupFallback: {
+    status: "not_run" | "passed" | "failed";
+    note: string;
   };
   counters: {
     firstMessageRunCount: number;
@@ -85,6 +98,37 @@ interface LiveReceipt {
     totalRunsAfterSecondMessage: number;
   };
   status: "passed" | "failed";
+}
+
+interface DiscoveredConversationRow {
+  connectionId: string;
+  conversationId: string;
+  conversationKind: "group" | "direct" | "unknown";
+}
+
+interface TaskListRow {
+  taskId: string;
+  status: string;
+  revision: number;
+}
+
+interface TaskDetail {
+  task: {
+    taskId: string;
+    installationId: string;
+    sourceInboxId: string;
+    actorId: string;
+    actorDisplayName: string;
+    request: string;
+    requestDigest: string;
+    status: string;
+    completedAt: number | null;
+  };
+  notification: {
+    state: string;
+    targetKind: string;
+    providerReceipt: string;
+  } | null;
 }
 
 function requiredEnvironment(name: string): string {
@@ -178,7 +222,7 @@ function latestDirectProbe(
         `SELECT inbox.inbox_id,inbox.transport_event_id,inbox.conversation_id,
                 inbox.status AS inbox_status,
                 installations.installation_id,installations.workspace_id,
-                installations.agent_id,runtime_sessions.runtime_session_id,
+                installations.agent_id,runs.runtime_session_id,
                 runs.runtime_run_id,runs.status AS run_status,runs.result_text,
                 message_effects.reaction_state,message_effects.runtime_cursor,
                 message_effects.output_disposition,message_effects.out_track_id,
@@ -199,9 +243,6 @@ function latestDirectProbe(
            ON installations.provider=inbox.provider
           AND installations.connection_id=inbox.connection_id
           AND installations.conversation_id=inbox.conversation_id
-         JOIN runtime_sessions
-           ON runtime_sessions.session_scope_id=installations.installation_id
-          AND runtime_sessions.instruction_revision=installations.revision
          JOIN runs ON runs.inbox_id=inbox.inbox_id
          JOIN message_effects ON message_effects.inbox_id=inbox.inbox_id
          WHERE inbox.connection_id=?
@@ -225,6 +266,105 @@ function totalRuns(registryPath: string): number {
   } finally {
     database.close();
   }
+}
+
+function foregroundCompletionTime(
+  registryPath: string,
+  connectionId: string,
+  conversationId: string,
+  sourceInboxId: string,
+): number | null {
+  const database = new Database(registryPath, { readonly: true, strict: true });
+  try {
+    const row = database
+      .query(
+        `SELECT inbox.updated_at
+         FROM inbox JOIN runs ON runs.inbox_id=inbox.inbox_id
+         WHERE inbox.connection_id=? AND inbox.conversation_id=?
+           AND inbox.inbox_id<>? AND inbox.status='completed'
+           AND runs.status='completed'
+         ORDER BY inbox.updated_at DESC LIMIT 1`,
+      )
+      .get(connectionId, conversationId, sourceInboxId) as {
+        updated_at: number;
+      } | null;
+    return row === null ? null : Number(row.updated_at);
+  } finally {
+    database.close();
+  }
+}
+
+async function waitForDiscoveredGroup(
+  binary: string,
+  dataDir: string,
+  connectionId: string,
+  timeoutMs: number,
+): Promise<DiscoveredConversationRow | null> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const rows = runJson(binary, dataDir, [
+      "conversation",
+      "discovered",
+    ]) as DiscoveredConversationRow[];
+    const group = rows.find(
+      (row) =>
+        row.connectionId === connectionId && row.conversationKind === "group",
+    );
+    if (group !== undefined) return group;
+    await Bun.sleep(500);
+  }
+  return null;
+}
+
+function tasksForInstallation(
+  binary: string,
+  dataDir: string,
+  installationId: string,
+): TaskListRow[] {
+  const result = runJson(binary, dataDir, [
+    "task",
+    "list",
+    "--installation",
+    installationId,
+  ]) as { tasks: TaskListRow[] };
+  return result.tasks;
+}
+
+async function waitForTask(
+  binary: string,
+  dataDir: string,
+  installationId: string,
+  predicate: (task: TaskListRow) => boolean,
+  timeoutMs: number,
+): Promise<TaskListRow | null> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const task = tasksForInstallation(binary, dataDir, installationId).at(-1);
+    if (task !== undefined && predicate(task)) return task;
+    await Bun.sleep(500);
+  }
+  return null;
+}
+
+async function waitForTaskDetail(
+  binary: string,
+  dataDir: string,
+  taskId: string,
+  predicate: (detail: TaskDetail) => boolean,
+  timeoutMs: number,
+): Promise<TaskDetail | null> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const detail = runJson(binary, dataDir, [
+      "task",
+      "show",
+      "--task",
+      taskId,
+    ]) as TaskDetail;
+    if (predicate(detail)) return detail;
+    await Bun.sleep(500);
+  }
+  return null;
 }
 
 async function waitForDirectProbe(
@@ -271,6 +411,12 @@ const streamingCardTemplateId = requiredEnvironment(
   "VOXLOOM_DINGTALK_CARD_TEMPLATE_ID",
 );
 const runtimeConfigDir = requiredEnvironment("VOXLOOM_RUNTIME_CONFIG_DIR");
+const codingWorkspaceRoot = requiredEnvironment(
+  "VOXLOOM_LIVE_CODING_WORKSPACE",
+);
+if (!existsSync(codingWorkspaceRoot)) {
+  throw new Error("VOXLOOM_LIVE_CODING_WORKSPACE does not exist");
+}
 delete process.env.VOXLOOM_DINGTALK_CLIENT_SECRET;
 
 const projectRoot = join(import.meta.dir, "..");
@@ -306,7 +452,7 @@ if (git.exitCode !== 0) throw new Error("cannot resolve VoxLoom git revision");
 const expectedVoxloomGitSha = new TextDecoder().decode(git.stdout).trim();
 const startedAt = new Date().toISOString();
 const receipt: LiveReceipt = {
-  schemaVersion: "voxloom.dingtalk-live.v2",
+  schemaVersion: "voxloom.dingtalk-live.v3",
   startedAt,
   completedAt: startedAt,
   binarySha256: sha256(readFileSync(binary)),
@@ -323,6 +469,9 @@ const receipt: LiveReceipt = {
     runtimeSessionSha256: "",
     firstRunSha256: "",
     cardStreamSha256: "",
+    groupConversationSha256: "",
+    groupInstallationSha256: "",
+    codingTaskSha256: "",
   },
   automated: {
     streamConnected: false,
@@ -332,6 +481,10 @@ const receipt: LiveReceipt = {
     duplicateCallbackSingleRun: false,
     restartDidNotRerunFirstMessage: false,
     restartPreservedDirectBinding: false,
+    groupBoundToCodingAgent: false,
+    codingTaskAttributed: false,
+    foregroundResponsiveWhileCodingActive: false,
+    terminalDirectNotificationPersisted: false,
   },
   operatorObserved: {
     reactionAppeared: "not_observed",
@@ -340,6 +493,12 @@ const receipt: LiveReceipt = {
     terminalAnswerCorrect: "not_observed",
     duplicateProducedNoSecondReply: "not_observed",
     postRestartReply: "not_observed",
+    foregroundReplyDuringCoding: "not_observed",
+    completionDirectMessage: "not_observed",
+  },
+  groupFallback: {
+    status: "not_run",
+    note: "Permanent direct-recipient rejection was not induced; textual group attribution is not a documented native DingTalk mention.",
   },
   counters: {
     firstMessageRunCount: 0,
@@ -380,7 +539,17 @@ try {
     modelId,
     "--instructions",
     "用中文简短回答，并以“VoxLoom：”开头。",
+    "--capabilities",
+    "assistant,coding",
   ]) as { agentId: string };
+  const codingWorkspace = runJson(binary, dataDir, [
+    "coding-workspace",
+    "add",
+    "--name",
+    "Live isolated coding fixture",
+    "--path",
+    codingWorkspaceRoot,
+  ]) as { codingWorkspaceId: string };
   const connection = runJson(
     binary,
     dataDir,
@@ -459,6 +628,9 @@ try {
     runtimeSessionSha256: sha256(first.runtimeSessionId),
     firstRunSha256: sha256(first.runtimeRunId),
     cardStreamSha256: sha256(first.outTrackId),
+    groupConversationSha256: "",
+    groupInstallationSha256: "",
+    codingTaskSha256: "",
   };
   receipt.automated.directAutoBoundToDefaultAgent =
     first.agentId === agent.agentId &&
@@ -557,6 +729,118 @@ try {
     prompt,
   );
 
+  console.log(
+    "请把机器人加入一个专用测试群，并在群里 @机器人 发送：VoxLoom 群绑定探测。看到配置提示后继续。",
+  );
+  await prompt("测试群已经发送探测消息后，按回车：");
+  const discoveredGroup = await waitForDiscoveredGroup(
+    binary,
+    dataDir,
+    connection.connectionId,
+    60_000,
+  );
+  if (discoveredGroup === null) {
+    throw new Error("no DingTalk group was discovered");
+  }
+  const groupInstallation = runJson(binary, dataDir, [
+    "conversation",
+    "bind",
+    "--connection",
+    connection.connectionId,
+    "--conversation",
+    discoveredGroup.conversationId,
+    "--agent",
+    agent.agentId,
+    "--revision-policy",
+    "latest",
+    "--coding-workspace",
+    codingWorkspace.codingWorkspaceId,
+  ]) as {
+    installationId: string;
+    agentId: string;
+    codingWorkspaceId: string | null;
+  };
+  receipt.identities.groupConversationSha256 = sha256(
+    discoveredGroup.conversationId,
+  );
+  receipt.identities.groupInstallationSha256 = sha256(
+    groupInstallation.installationId,
+  );
+  receipt.automated.groupBoundToCodingAgent =
+    groupInstallation.agentId === agent.agentId &&
+    groupInstallation.codingWorkspaceId === codingWorkspace.codingWorkspaceId;
+
+  const codingRequest =
+    "请检查测试仓库，运行完整验证并报告结果；这是 VoxLoom live coding gate。";
+  console.log(`请在刚才的测试群里 @机器人 发送：${codingRequest}`);
+  await prompt("编程请求已经发送后，按回车：");
+  const admittedTask = await waitForTask(
+    binary,
+    dataDir,
+    groupInstallation.installationId,
+    () => true,
+    60_000,
+  );
+  if (admittedTask === null) throw new Error("no coding task was admitted");
+  const admittedDetail = runJson(binary, dataDir, [
+    "task",
+    "show",
+    "--task",
+    admittedTask.taskId,
+  ]) as TaskDetail;
+  receipt.identities.codingTaskSha256 = sha256(admittedTask.taskId);
+  receipt.automated.codingTaskAttributed =
+    admittedDetail.task.installationId === groupInstallation.installationId &&
+    admittedDetail.task.actorId !== "" &&
+    admittedDetail.task.actorDisplayName !== "" &&
+    admittedDetail.task.request === codingRequest &&
+    admittedDetail.task.requestDigest !== "";
+
+  console.log(
+    "请立即在同一群里再次 @机器人 发送：后台任务期间还能回答吗？并等待这条普通问答完成。",
+  );
+  await prompt("任务期间的普通问答已经收到最终回答后，按回车：");
+  const foregroundDeadline = Date.now() + 90_000;
+  let foregroundCompletedAt: number | null = null;
+  while (Date.now() < foregroundDeadline && foregroundCompletedAt === null) {
+    foregroundCompletedAt = foregroundCompletionTime(
+      registryPath,
+      connection.connectionId,
+      discoveredGroup.conversationId,
+      admittedDetail.task.sourceInboxId,
+    );
+    if (foregroundCompletedAt === null) await Bun.sleep(500);
+  }
+  receipt.operatorObserved.foregroundReplyDuringCoding = await observe(
+    "普通问答是否在编程任务结束前通过同一张流式卡片完成？",
+    prompt,
+  );
+
+  const terminalTask = await waitForTaskDetail(
+    binary,
+    dataDir,
+    admittedTask.taskId,
+    (detail) =>
+      ["completed", "failed", "cancelled"].includes(detail.task.status) &&
+      detail.notification?.state === "delivered",
+    10 * 60_000,
+  );
+  if (terminalTask === null) {
+    throw new Error("coding task or its direct notification did not finish");
+  }
+  receipt.automated.foregroundResponsiveWhileCodingActive =
+    foregroundCompletedAt !== null &&
+    terminalTask.task.completedAt !== null &&
+    foregroundCompletedAt <= terminalTask.task.completedAt;
+  receipt.automated.terminalDirectNotificationPersisted =
+    terminalTask.notification?.state === "delivered" &&
+    terminalTask.notification.targetKind === "direct" &&
+    terminalTask.notification.providerReceipt !== "";
+  receipt.operatorObserved.completionDirectMessage = await observe(
+    "任务发起人是否在钉钉单聊中收到了任务完成、失败或取消提醒？",
+    prompt,
+  );
+
   const automatedPassed = Object.values(receipt.automated).every(Boolean);
   const observedPassed = Object.values(receipt.operatorObserved).every(
     (value) => value === "yes",
@@ -575,7 +859,7 @@ try {
   const timestamp = receipt.completedAt.replaceAll(":", "-");
   const receiptPath = join(
     receiptsDir,
-    `live-dingtalk-direct-${timestamp}.json`,
+    `live-dingtalk-slice4-${timestamp}.json`,
   );
   writeFileSync(receiptPath, JSON.stringify(receipt, null, 2), {
     encoding: "utf8",

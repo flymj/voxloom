@@ -1,0 +1,49 @@
+# VoxLoom
+
+VoxLoom is a single TypeScript executable for running reusable Agent
+definitions in isolated conversations. A DingTalk connection can serve many
+groups and direct chats; every bound conversation receives its own installation
+workspace, knowledge, message history, coding-task ledger, and Runtime scope.
+
+The executable embeds the TypeScript Flyclaw Runtime in process. It does not
+start Python, a Runtime sidecar, or KnowLoom. KnowLoom releases can be imported
+as immutable static knowledge, while conversation-derived knowledge remains in
+the installation that produced it.
+
+## Build and verify
+
+```bash
+bun install --frozen-lockfile
+bun test
+bun run typecheck
+bun run compile
+bun run smoke:compiled
+```
+
+The compiled smoke starts `dist/voxloom` from a source-free working directory,
+runs the deep doctor, exercises two separate compiled-process recovery phases,
+and samples the process tree for Python or sidecars.
+
+## Operator flow
+
+The normal setup order is:
+
+1. Create one or more reusable Agent definitions.
+2. Register pre-authorized coding workspaces where needed.
+3. Add a Channel connection and configure its card/reaction settings.
+4. Start VoxLoom so incoming conversations are discovered.
+5. Bind each group to one Agent definition, an Agent revision policy, and an
+   optional coding workspace.
+6. Inspect, cancel, or retry durable coding tasks by revision.
+
+See [DingTalk operations](docs/operators/dingtalk.md) for exact commands,
+[streaming-card setup](docs/operators/dingtalk-streaming-card.md), and
+[static knowledge operations](docs/operators/static-knowledge.md).
+
+## Current acceptance boundary
+
+Automated source, compiled-binary, isolation, Runtime-authority, task recovery,
+and notification recovery checks are available. Real DingTalk acceptance is a
+separate gate and remains `NOT RUN` until a redacted provider receipt is
+recorded. Source tests and SDK request-shape tests are not substitutes for a
+live Stream callback, visible card, reaction, or proactive direct message.

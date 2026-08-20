@@ -84,8 +84,10 @@ The source-free compiled smoke proved:
   reconciliation, not first-process Runtime execution.
 
 The normal deep doctor no longer labels an in-process second Dispatcher as a
-process restart. It reports `restartWithoutRuntimeRerun=not_run`; only the
-separate prepare/resume executable invocations satisfy that smoke assertion.
+process restart. It reports `restartSeededDurableRunRecovery=not_run`; only the
+separate prepare/resume executable invocations exercise the seeded durable-run
+reconciliation. That fixture is not labeled as proof that the first process
+executed Runtime.
 
 ## Runtime verification
 

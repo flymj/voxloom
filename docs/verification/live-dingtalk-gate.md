@@ -1,14 +1,17 @@
-# VoxLoom live DingTalk direct-message gate
+# VoxLoom live DingTalk Slice 4 gate
 
-This interactive gate verifies the real direct-message lifecycle: automatic
-binding, native 👀 reaction, one incrementally updated AI card, callback replay,
-and process restart. It writes a redacted owner-only
-`voxloom.dingtalk-live.v2` receipt under `docs/verification/`, ready for review
+This interactive gate verifies the real direct-message lifecycle plus one
+bound group's coding flow: automatic direct binding, native 👀 reaction, one
+incrementally updated AI card, callback replay, process restart, group
+discovery/binding, task attribution, foreground responsiveness during coding,
+and a terminal proactive direct notification. It writes a redacted owner-only
+`voxloom.dingtalk-live.v3` receipt under `docs/verification/`, ready for review
 and an explicit commit after sensitive-field inspection.
 
 The receipt keeps only SHA-256 identities, booleans, observations, and counts.
 It never records Client ID, ClientSecret, Robot Code, access tokens, WebSocket
-URLs, raw conversation/message IDs, card content, or the Runtime answer.
+URLs, raw conversation/message IDs, task content, card content, or Runtime
+answers.
 
 ## Prerequisites
 
@@ -24,7 +27,11 @@ URLs, raw conversation/message IDs, card content, or the Runtime answer.
 4. Prepare a private directory containing valid Runtime
    `runtime-models.json` and `runtime-credentials.json`. The gate uses the first
    configured model ID in sorted order.
-5. Provide protected inputs. Do not put ClientSecret in a command argument or
+5. Prepare a disposable, pre-authorized repository for the coding step. Do not
+   point the live gate at an unrelated production checkout.
+6. Prepare a dedicated DingTalk test group. The same human operator who sends
+   the coding request must be able to receive a proactive robot direct message.
+7. Provide protected inputs. Do not put ClientSecret in a command argument or
    checked-in environment file:
 
    ```bash
@@ -34,6 +41,7 @@ URLs, raw conversation/message IDs, card content, or the Runtime answer.
    export VOXLOOM_DINGTALK_ROBOT_CODE='...'
    export VOXLOOM_DINGTALK_CARD_TEMPLATE_ID='...'
    export VOXLOOM_RUNTIME_CONFIG_DIR='/private/path/to/runtime-config'
+   export VOXLOOM_LIVE_CODING_WORKSPACE='/private/path/to/disposable-test-repository'
    ```
 
 ## Run
@@ -43,8 +51,9 @@ bun run gate:live
 ```
 
 The runner creates a fresh owner-only data directory, copies Runtime
-configuration into it, creates one Agent, configures it as the connection's
-default Agent, and starts the compiled single process.
+configuration into it, creates one assistant-and-coding Agent, registers the
+disposable coding workspace, configures the Agent as the connection default,
+and starts the compiled single process.
 
 Follow the prompts:
 
@@ -63,6 +72,18 @@ Follow the prompts:
 5. Send the requested second message in the same direct conversation. The
    runner verifies that the installation, workspace, and Runtime session are
    preserved while exactly one new run is created.
+6. Add the robot to the dedicated group and send the discovery mention. The
+   runner binds the discovered group to the same Agent definition and the
+   authorized coding workspace, producing an independent installation.
+7. Send the exact coding request shown by the runner. The runner requires a
+   durable task whose installation, source inbox, actor, request, and request
+   digest are present in that group's private workspace.
+8. While that task is still running, send the requested normal group question.
+   The runner compares durable completion times and requires the foreground
+   reply to complete no later than the coding task.
+9. Wait for the task to settle. The runner requires a delivered proactive
+   direct notification with a provider receipt, and the operator separately
+   confirms that the originating user saw it.
 
 The gate passes only when every automated fact is true and every required
 visible observation is `yes`. `skip` is recorded as `not_observed` and fails the
@@ -71,12 +92,15 @@ receipt rather than being silently treated as success.
 ## Evidence boundary
 
 Automated fields prove durable application state. Operator fields prove visible
-DingTalk behavior. Neither is substituted for the other. The compiled smoke
-gate separately proves two direct conversations receive isolated workspace and
-Runtime session identities, an interrupted final card update resumes without a
-second card or Runtime rerun, and no Python or sidecar process is started.
+DingTalk behavior. Neither substitutes for the other. The compiled smoke gate
+separately proves capability/authority separation, task isolation, foreground
+responsiveness, real Runtime submission reuse on lease recovery, notification
+recovery, seeded durable-run reconciliation in two executable invocations, and
+the absence of Python or sidecars.
 
-The original two-group live acceptance remains a separate historical Slice 1
-gate. This direct gate does not claim that two real groups were exercised; any
-unperformed group, reconnect, or passive-message observation must remain
-explicitly `NOT RUN` in the verification receipt.
+The organization-group proactive API used by VoxLoom has no documented native
+at-user field. The permanent-direct-failure fallback currently contains
+textual `@DisplayName` attribution only. The receipt records this fallback as
+`not_run` unless a safe provider test is explicitly performed; it must not be
+promoted to a native mention claim. The original two-real-group Slice 1
+route/reconnect acceptance also remains separate.

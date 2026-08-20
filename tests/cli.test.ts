@@ -784,7 +784,14 @@ test("doctor deep proves two isolated groups without live credentials", async ()
   expect(report.messageRetention).toBe("passed");
   expect(report.exactExpiry).toBe("passed");
   expect(report.dynamicKnowledge).toBe("passed");
-  expect(report.restartWithoutRuntimeRerun).toBe("not_run");
+  expect(report.agentCapabilityDefaults).toBe("passed");
+  expect(report.runtimeAuthorityIsolation).toBe("passed");
+  expect(report.codingForegroundResponsiveness).toBe("passed");
+  expect(report.codingTaskIsolation).toBe("passed");
+  expect(report.codingLeaseRecovery).toBe("passed");
+  expect(report.codingNotificationRecovery).toBe("passed");
+  expect(report.rebindTaskContinuity).toBe("passed");
+  expect(report.restartSeededDurableRunRecovery).toBe("not_run");
   expect(report.runtimeMode).toBe("in_process");
   expect(report).not.toHaveProperty("sidecarProcessesStarted");
   expect(report.voxloomSourceRevision).toBe("development");
@@ -818,7 +825,9 @@ test("doctor persists and resumes the compiled-process restart fixture", async (
       "--json",
     ]);
     expect(resumed.code).toBe(0);
-    expect(JSON.parse(resumed.stdout).restartWithoutRuntimeRerun).toBe("passed");
+    expect(JSON.parse(resumed.stdout).restartSeededDurableRunRecovery).toBe(
+      "passed",
+    );
   } finally {
     if (previous === undefined) delete process.env.VOXLOOM_DOCTOR_RESTART_PHASE;
     else process.env.VOXLOOM_DOCTOR_RESTART_PHASE = previous;

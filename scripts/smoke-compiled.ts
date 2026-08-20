@@ -136,9 +136,16 @@ if (
   report.singleLogicalCard !== "passed" ||
   report.canonicalFinalContent !== "passed" ||
   report.durableRetryReconciliation !== "passed" ||
-  report.restartWithoutRuntimeRerun !== "not_run" ||
+  report.agentCapabilityDefaults !== "passed" ||
+  report.runtimeAuthorityIsolation !== "passed" ||
+  report.codingForegroundResponsiveness !== "passed" ||
+  report.codingTaskIsolation !== "passed" ||
+  report.codingLeaseRecovery !== "passed" ||
+  report.codingNotificationRecovery !== "passed" ||
+  report.rebindTaskContinuity !== "passed" ||
+  report.restartSeededDurableRunRecovery !== "not_run" ||
   preparedRestart.restartFixturePrepared !== "passed" ||
-  resumedRestart.restartWithoutRuntimeRerun !== "passed" ||
+  resumedRestart.restartSeededDurableRunRecovery !== "passed" ||
   typeof report.voxloomSourceRevision !== "string" ||
   report.voxloomSourceRevision === "development" ||
   typeof report.voxloomSourceDirty !== "boolean" ||
@@ -161,7 +168,8 @@ console.log(
     processRestart: {
       prepareInvocation: "compiled-process-1",
       resumeInvocation: "compiled-process-2",
-      runtimeRerun: false,
+      seededDurableRunRecovery: "passed",
+      realRuntimeSubmissionProof: "covered by the compiled deep doctor process",
     },
     processTreeSamples,
     observedDescendants: observed,
