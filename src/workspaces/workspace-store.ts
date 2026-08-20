@@ -400,6 +400,23 @@ export class WorkspaceStore {
     return row === null ? null : this.#bundleFromRow(row);
   }
 
+  getStaticBundle(bundleId: string): StaticBundleRecord | null {
+    this.#assertOpen();
+    const row = this.#database
+      .query("SELECT * FROM static_bundles WHERE bundle_id=?")
+      .get(bundleId) as StaticBundleRow | null;
+    return row === null ? null : this.#bundleFromRow(row);
+  }
+
+  listStaticBundles(): StaticBundleRecord[] {
+    this.#assertOpen();
+    return (
+      this.#database
+        .query("SELECT * FROM static_bundles ORDER BY label,revision,bundle_id")
+        .all() as StaticBundleRow[]
+    ).map((row) => this.#bundleFromRow(row));
+  }
+
   nextStaticBundleRevision(label: string): number {
     this.#assertOpen();
     const row = this.#database

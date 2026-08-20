@@ -30,6 +30,18 @@ import {
   type CredentialStore,
 } from "./secrets/credential-store.ts";
 import { Registry } from "./storage/registry.ts";
+import { WorkspaceManager } from "./workspaces/workspace-manager.ts";
+import { resolveWorkspacePaths } from "./workspaces/workspace-store.ts";
+
+export interface WorkspaceSummary {
+  enabledInstallations: number;
+  readableWorkspaces: number;
+  degradedWorkspaces: number;
+  retainedMessages: number;
+  staticBundles: number;
+  activeReleaseDigests: string[];
+  queryTraces: number;
+}
 
 export interface DoctorReport {
   ok: boolean;
@@ -41,6 +53,7 @@ export interface DoctorReport {
   runtimePack: "ready" | "failed";
   duplicateClientIdCount: number;
   enabledConnections: number;
+  workspaceSummary: WorkspaceSummary;
   runtime: RuntimeIdentity | { unavailable: true };
   voxloomSourceRevision: string;
   voxloomSourceDirty: boolean;
@@ -69,6 +82,62 @@ export interface ConnectionReadinessReport {
   duplicateClientIdCount: number;
   enabledConnections: number;
   issues: string[];
+}
+
+export function inspectWorkspaceSummary(
+  paths: VoxLoomPaths,
+  registry: Registry,
+): { summary: WorkspaceSummary; issues: string[] } {
+  const enabled = registry.listInstallations().filter((item) => item.enabled);
+  const manager = new WorkspaceManager(paths.workspacesDir);
+  const issues: string[] = [];
+  let readableWorkspaces = 0;
+  let degradedWorkspaces = 0;
+  let retainedMessages = 0;
+  let staticBundles = 0;
+  let queryTraces = 0;
+  const activeReleaseDigests = new Set<string>();
+  try {
+    for (const installation of enabled) {
+      const workspacePaths = resolveWorkspacePaths(
+        paths.workspacesDir,
+        installation.workspaceId,
+      );
+      if (!existsSync(workspacePaths.database)) {
+        degradedWorkspaces += 1;
+        continue;
+      }
+      try {
+        const store = manager.open(installation);
+        readableWorkspaces += 1;
+        retainedMessages += store.count("conversation_messages");
+        staticBundles += store.count("static_bundles");
+        queryTraces += store.count("knowledge_queries");
+        for (const bundle of store.listStaticBundles()) {
+          if (bundle.active && bundle.status === "active") {
+            activeReleaseDigests.add(bundle.releaseDigest);
+          }
+        }
+      } catch {
+        degradedWorkspaces += 1;
+      }
+    }
+  } finally {
+    manager.close();
+  }
+  if (degradedWorkspaces > 0) issues.push("one or more enabled workspaces are unavailable");
+  return {
+    summary: {
+      enabledInstallations: enabled.length,
+      readableWorkspaces,
+      degradedWorkspaces,
+      retainedMessages,
+      staticBundles,
+      activeReleaseDigests: [...activeReleaseDigests].sort(),
+      queryTraces,
+    },
+    issues,
+  };
 }
 
 type DoctorLifecyclePhase = "reaction" | "stream-start" | "reaction-remove" | "stream-update" | "stream-final";
@@ -879,6 +948,8 @@ export async function runDoctor(
 ): Promise<DoctorReport> {
   const connectionReadiness = collectConnectionReadiness(registry, credentials);
   const issues = [...connectionReadiness.issues];
+  const workspaceInspection = inspectWorkspaceSummary(paths, registry);
+  issues.push(...workspaceInspection.issues);
   const diagnosticSecrets = connectionReadiness.redactionValues;
 
   let credentialFileMode = "not_created";
@@ -982,6 +1053,7 @@ export async function runDoctor(
     runtimePack: taskPack,
     duplicateClientIdCount: connectionReadiness.duplicateClientIdCount,
     enabledConnections: connectionReadiness.enabledConnections,
+    workspaceSummary: workspaceInspection.summary,
     runtime,
     voxloomSourceRevision: BUILD_INFO.voxloomSourceRevision,
     voxloomSourceDirty: BUILD_INFO.voxloomSourceDirty,

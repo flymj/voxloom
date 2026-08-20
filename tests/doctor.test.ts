@@ -10,9 +10,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { resolvePaths, type VoxLoomPaths } from "../src/config/paths.ts";
-import { inspectConnectionReadiness } from "../src/doctor.ts";
+import {
+  inspectConnectionReadiness,
+  inspectWorkspaceSummary,
+} from "../src/doctor.ts";
 import { CredentialStore } from "../src/secrets/credential-store.ts";
 import { Registry } from "../src/storage/registry.ts";
+import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
 
 const roots: string[] = [];
 
@@ -207,4 +211,64 @@ test("shipped AI card asset keeps the official import envelope and no credential
   expect(source).not.toMatch(
     /(?:client[_-]?id|app[_-]?key|client[_-]?secret|app[_-]?secret|access[_-]?token|robot[_-]?code|callback)/i,
   );
+});
+
+test("workspace diagnostics expose only aggregate counts and release digests", () => {
+  const value = fixture();
+  try {
+    const agent = value.registry.createAgent({
+      displayName: "Helper",
+      instructions: "Answer.",
+      modelId: "fixture:model",
+      capabilityPacks: ["assistant"],
+    });
+    addConnection(value, { connectionId: "workspace-connection" });
+    value.registry.discover({
+      provider: "dingtalk",
+      connectionId: "workspace-connection",
+      conversationId: "sensitive-conversation",
+      conversationKind: "group",
+      displayName: "Sensitive Group",
+      seenAt: 1,
+    });
+    const installation = value.registry.bindGroup(
+      "workspace-connection",
+      "sensitive-conversation",
+      agent.agentId,
+      null,
+    );
+    const manager = new WorkspaceManager(value.paths.workspacesDir);
+    const store = manager.open(installation);
+    store.importStaticBundle(
+      {
+        bundleId: crypto.randomUUID(),
+        label: "Sensitive Label",
+        buildId: "sensitive-build",
+        releaseDigest: "d".repeat(64),
+        status: "active",
+        revision: 1,
+        segmentCount: 0,
+        importedAt: 1,
+        active: true,
+      },
+      [],
+    );
+    manager.close();
+
+    const result = inspectWorkspaceSummary(value.paths, value.registry);
+    expect(result.summary).toMatchObject({
+      enabledInstallations: 1,
+      readableWorkspaces: 1,
+      degradedWorkspaces: 0,
+      staticBundles: 1,
+      activeReleaseDigests: ["d".repeat(64)],
+    });
+    const serialized = JSON.stringify(result);
+    expect(serialized).not.toContain("sensitive-conversation");
+    expect(serialized).not.toContain("Sensitive Label");
+    expect(serialized).not.toContain("sensitive-build");
+    expect(serialized).not.toContain(value.paths.workspacesDir);
+  } finally {
+    value.registry.close();
+  }
 });

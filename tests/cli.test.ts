@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -9,6 +10,73 @@ import { resolvePaths } from "../src/config/paths.ts";
 import { Registry } from "../src/storage/registry.ts";
 
 const roots: string[] = [];
+
+function knowledgeCliFixture(): {
+  dataDir: string;
+  installationId: string;
+  releaseDir: string;
+} {
+  const dataDir = mkdtempSync(join(tmpdir(), "voxloom-cli-knowledge-"));
+  roots.push(dataDir);
+  const paths = resolvePaths(dataDir);
+  const registry = Registry.open(paths.registryDb);
+  const agent = registry.createAgent({
+    displayName: "Knowledge Agent",
+    instructions: "Answer with references.",
+    modelId: "fixture:model",
+    capabilityPacks: ["assistant"],
+  });
+  registry.createConnection({
+    connectionId: "knowledge-connection",
+    displayName: "DingTalk",
+    clientId: `knowledge-${crypto.randomUUID()}`,
+    robotCode: "knowledge-robot",
+    secretRef: "dingtalk/knowledge",
+    secretGeneration: 1,
+  });
+  registry.discover({
+    provider: "dingtalk",
+    connectionId: "knowledge-connection",
+    conversationId: "knowledge-group",
+    conversationKind: "group",
+    displayName: "Knowledge Group",
+    seenAt: 1,
+  });
+  const installation = registry.bindGroup(
+    "knowledge-connection",
+    "knowledge-group",
+    agent.agentId,
+    null,
+  );
+  registry.close();
+
+  const releaseDir = join(dataDir, "release-source");
+  mkdirSync(join(releaseDir, "store"), { recursive: true });
+  const runtime = JSON.stringify({ schema_version: 1, build_id: "build-cli" });
+  const segments = `${JSON.stringify({
+    segment_id: "segment-cli",
+    segment_set: "section",
+    doc_id: "doc-cli",
+    section_id: "section-cli",
+    text: "CLI 专属知识的校验词是 amberneedle。",
+    metadata: { source_locator: { normalized_path: "cli.md" } },
+  })}\n`;
+  writeFileSync(join(releaseDir, "runtime_manifest.json"), runtime);
+  writeFileSync(join(releaseDir, "store", "segments.jsonl"), segments);
+  writeFileSync(
+    join(releaseDir, "release_manifest.json"),
+    JSON.stringify({
+      schema_version: 2,
+      build_id: "build-cli",
+      created_at: "2026-08-21T00:00:00Z",
+      payload_checksums: {
+        "runtime_manifest.json": createHash("sha256").update(runtime).digest("hex"),
+        "store/segments.jsonl": createHash("sha256").update(segments).digest("hex"),
+      },
+    }),
+  );
+  return { dataDir, installationId: installation.installationId, releaseDir };
+}
 
 afterEach(() => {
   delete process.env.VOXLOOM_DINGTALK_CLIENT_SECRET;
@@ -365,4 +433,92 @@ test("serve closes cleanly when its shutdown waiter resolves", async () => {
   roots.push(dataDir);
 
   await serveApp(resolvePaths(dataDir), async () => {});
+});
+
+test("imports, searches, lists, shows, and revision-disables workspace knowledge", async () => {
+  const value = knowledgeCliFixture();
+  const imported = await runCli([
+    "--data-dir", value.dataDir,
+    "knowledge", "import",
+    "--installation", value.installationId,
+    "--release", value.releaseDir,
+    "--label", "CLI 手册",
+    "--json",
+  ]);
+  expect(imported.code).toBe(0);
+  const bundle = JSON.parse(imported.stdout) as { bundleId: string; revision: number };
+
+  const listed = await runCli([
+    "--data-dir", value.dataDir,
+    "knowledge", "list",
+    "--installation", value.installationId,
+    "--json",
+  ]);
+  expect(JSON.parse(listed.stdout)).toHaveLength(1);
+  const shown = await runCli([
+    "--data-dir", value.dataDir,
+    "knowledge", "show",
+    "--installation", value.installationId,
+    "--bundle", bundle.bundleId,
+    "--json",
+  ]);
+  expect(JSON.parse(shown.stdout)).toMatchObject({ buildId: "build-cli" });
+  const searched = await runCli([
+    "--data-dir", value.dataDir,
+    "knowledge", "search",
+    "--installation", value.installationId,
+    "--query", "amberneedle",
+    "--json",
+  ]);
+  expect(JSON.parse(searched.stdout).hits[0]).toMatchObject({ citation: "[K1]" });
+
+  const disabled = await runCli([
+    "--data-dir", value.dataDir,
+    "knowledge", "disable",
+    "--installation", value.installationId,
+    "--bundle", bundle.bundleId,
+    "--expected-revision", String(bundle.revision),
+    "--json",
+  ]);
+  expect(JSON.parse(disabled.stdout).status).toBe("disabled");
+  const stale = await runCli([
+    "--data-dir", value.dataDir,
+    "knowledge", "disable",
+    "--installation", value.installationId,
+    "--bundle", bundle.bundleId,
+    "--expected-revision", String(bundle.revision),
+  ]);
+  expect(stale.code).toBe(2);
+  expect(stale.stderr).toContain("revision conflict");
+});
+
+test("reports workspace status and purges without exposing message content", async () => {
+  const value = knowledgeCliFixture();
+  const status = await runCli([
+    "--data-dir", value.dataDir,
+    "workspace", "status",
+    "--installation", value.installationId,
+    "--json",
+  ]);
+  expect(status.code).toBe(0);
+  expect(JSON.parse(status.stdout)).toMatchObject({
+    installationId: value.installationId,
+    messageCount: 0,
+    bundleCount: 0,
+  });
+  expect(status.stdout).not.toContain("amberneedle");
+
+  const purge = await runCli([
+    "--data-dir", value.dataDir,
+    "workspace", "purge",
+    "--installation", value.installationId,
+    "--json",
+  ]);
+  expect(JSON.parse(purge.stdout)).toMatchObject({ purgedMessages: 0 });
+  const purgeAll = await runCli([
+    "--data-dir", value.dataDir,
+    "workspace", "purge-all",
+    "--json",
+  ]);
+  expect(JSON.parse(purgeAll.stdout)).toMatchObject({ workspaceCount: 1 });
 });

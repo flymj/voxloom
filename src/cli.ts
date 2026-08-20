@@ -3,12 +3,15 @@ import { mkdirSync } from "node:fs";
 import { serveApp } from "./app.ts";
 import { resolvePaths, type VoxLoomPaths } from "./config/paths.ts";
 import { runDoctor } from "./doctor.ts";
+import { KnowledgeImportService } from "./knowledge/import-service.ts";
+import { KnowledgeRetriever } from "./knowledge/retriever.ts";
 import {
   CredentialStore,
   readInjectedDingTalkSecret,
   redact,
 } from "./secrets/credential-store.ts";
 import { Registry } from "./storage/registry.ts";
+import { WorkspaceManager } from "./workspaces/workspace-manager.ts";
 
 export interface CliResult {
   code: number;
@@ -38,6 +41,8 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] conversation bind --connection ID --conversation ID --agent ID [--expected-revision N] [--json]
   voxloom [--data-dir PATH] conversation unbind --installation ID --expected-revision N [--json]
   voxloom [--data-dir PATH] group ...  # compatibility alias for conversation
+  voxloom [--data-dir PATH] knowledge import|list|show|disable|search [options] [--json]
+  voxloom [--data-dir PATH] workspace status|purge|purge-all [options] [--json]
   voxloom [--data-dir PATH] serve
   voxloom [--data-dir PATH] doctor [--deep] [--json]`;
 
@@ -383,6 +388,148 @@ async function conversationCommand(
   throw new Error("unknown conversation command");
 }
 
+function activeInstallation(registry: Registry, installationId: string) {
+  const installation = registry.getInstallation(installationId) ??
+    notFound("Conversation installation");
+  if (!installation.enabled) throw new Error("Conversation installation is inactive");
+  return installation;
+}
+
+async function knowledgeCommand(
+  registry: Registry,
+  workspaces: WorkspaceManager,
+  args: readonly string[],
+  json: boolean,
+): Promise<CliResult> {
+  const action = args[0] ?? "";
+  if (action === "import") {
+    const options = parseOptions(args.slice(1), [
+      "--installation",
+      "--release",
+      "--label",
+    ]);
+    const installation = activeInstallation(
+      registry,
+      required(options, "--installation"),
+    );
+    const result = new KnowledgeImportService(workspaces.open(installation)).import({
+      releaseDir: required(options, "--release"),
+      label: required(options, "--label"),
+    });
+    const { bundlePath: _bundlePath, releasePath: _releasePath, ...record } = result;
+    return success(record, json);
+  }
+  if (action === "list") {
+    const options = parseOptions(args.slice(1), ["--installation"]);
+    const installation = activeInstallation(
+      registry,
+      required(options, "--installation"),
+    );
+    return success(workspaces.open(installation).listStaticBundles(), json);
+  }
+  if (action === "show") {
+    const options = parseOptions(args.slice(1), ["--installation", "--bundle"]);
+    const installation = activeInstallation(
+      registry,
+      required(options, "--installation"),
+    );
+    return success(
+      workspaces.open(installation).getStaticBundle(required(options, "--bundle")) ??
+        notFound("Knowledge bundle"),
+      json,
+    );
+  }
+  if (action === "disable") {
+    const options = parseOptions(args.slice(1), [
+      "--installation",
+      "--bundle",
+      "--expected-revision",
+    ]);
+    const installation = activeInstallation(
+      registry,
+      required(options, "--installation"),
+    );
+    return success(
+      workspaces.open(installation).disableStaticBundle(
+        required(options, "--bundle"),
+        integer(options, "--expected-revision")!,
+      ),
+      json,
+    );
+  }
+  if (action === "search") {
+    const options = parseOptions(args.slice(1), ["--installation", "--query"]);
+    const installation = activeInstallation(
+      registry,
+      required(options, "--installation"),
+    );
+    return success(
+      new KnowledgeRetriever(workspaces.open(installation)).search(
+        required(options, "--query"),
+      ),
+      json,
+    );
+  }
+  throw new Error("unknown knowledge command");
+}
+
+async function workspaceCommand(
+  registry: Registry,
+  workspaces: WorkspaceManager,
+  args: readonly string[],
+  json: boolean,
+): Promise<CliResult> {
+  const action = args[0] ?? "";
+  if (action === "status") {
+    const options = parseOptions(args.slice(1), ["--installation"]);
+    const installation = registry.getInstallation(required(options, "--installation")) ??
+      notFound("Conversation installation");
+    const store = workspaces.open(installation);
+    return success(
+      {
+        installationId: installation.installationId,
+        workspaceId: installation.workspaceId,
+        enabled: installation.enabled,
+        messageCount: store.count("conversation_messages"),
+        bundleCount: store.count("static_bundles"),
+        activeBundleCount: store.listStaticBundles().filter((bundle) => bundle.active).length,
+        queryTraceCount: store.count("knowledge_queries"),
+      },
+      json,
+    );
+  }
+  if (action === "purge") {
+    const options = parseOptions(args.slice(1), ["--installation"]);
+    const installation = registry.getInstallation(required(options, "--installation")) ??
+      notFound("Conversation installation");
+    return success(
+      {
+        installationId: installation.installationId,
+        purgedMessages: workspaces.open(installation).purgeExpiredMessages(Date.now()),
+      },
+      json,
+    );
+  }
+  if (action === "purge-all") {
+    parseOptions(args.slice(1), []);
+    let purgedMessages = 0;
+    let workspaceCount = 0;
+    let failedWorkspaces = 0;
+    for (const installation of registry.listInstallations()) {
+      try {
+        purgedMessages += workspaces
+          .open(installation)
+          .purgeExpiredMessages(Date.now());
+        workspaceCount += 1;
+      } catch {
+        failedWorkspaces += 1;
+      }
+    }
+    return success({ workspaceCount, purgedMessages, failedWorkspaces }, json);
+  }
+  throw new Error("unknown workspace command");
+}
+
 export async function runCli(argv: readonly string[]): Promise<CliResult> {
   const knownSecrets: string[] = [];
   try {
@@ -399,6 +546,7 @@ export async function runCli(argv: readonly string[]): Promise<CliResult> {
     }
     const credentials = CredentialStore.open(invocation.paths.credentialsFile);
     const registry = Registry.open(invocation.paths.registryDb);
+    const workspaces = new WorkspaceManager(invocation.paths.workspacesDir);
     try {
       if (command === "init") {
         parseOptions(args, []);
@@ -419,6 +567,12 @@ export async function runCli(argv: readonly string[]): Promise<CliResult> {
       if (command === "conversation" || command === "group") {
         return await conversationCommand(registry, args, invocation.json);
       }
+      if (command === "knowledge") {
+        return await knowledgeCommand(registry, workspaces, args, invocation.json);
+      }
+      if (command === "workspace") {
+        return await workspaceCommand(registry, workspaces, args, invocation.json);
+      }
       if (command === "doctor") {
         const options = parseOptions(args, [], ["--deep"]);
         const report = await runDoctor(
@@ -435,6 +589,7 @@ export async function runCli(argv: readonly string[]): Promise<CliResult> {
       }
       throw new Error(`unknown command ${command}`);
     } finally {
+      workspaces.close();
       registry.close();
     }
   } catch (error) {
