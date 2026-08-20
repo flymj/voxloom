@@ -768,7 +768,7 @@ export class Registry {
           `SELECT inbox_id FROM inbox
            WHERE ((status IN ('pending','retry') AND available_at<=? AND lease_until IS NULL)
               OR (status='processing' AND lease_until<?))
-           ORDER BY created_at,inbox_id LIMIT 1`,
+           ORDER BY created_at,rowid LIMIT 1`,
         )
         .get(now, now) as { inbox_id: string } | null;
       if (row === null) return null;
