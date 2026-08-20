@@ -2,7 +2,8 @@
 
 **Date:** 2026-08-21
 
-**Status:** Approved direction for Slice 4
+**Status:** Automated implementation PASS at `d87524d`; real DingTalk provider
+acceptance NOT RUN
 
 ## 1. Purpose
 
@@ -236,8 +237,13 @@ A terminal task creates a separate durable notification effect. Delivery is:
 
 1. proactive direct message to the originating DingTalk staff user;
 2. retry with persisted attempts after transient failures; and
-3. fallback to the original group with an explicit mention when direct
+3. fallback to the original group with originator attribution when direct
    delivery is permanently unavailable.
+
+A Channel may render that attribution as a native mention only when its
+documented provider contract supports one. The current DingTalk organization
+group-send request has no documented at-user field, so VoxLoom renders textual
+`@DisplayName` attribution and does not claim a native mention notification.
 
 For a task originating in a direct conversation, the proactive direct message
 is also the source conversation; no group fallback exists.
@@ -342,6 +348,12 @@ continued group responsiveness during a real coding task, and terminal direct
 notification to the originating user. Until exercised with a real provider,
 that gate remains explicitly `NOT RUN`.
 
+Automated evidence is frozen in
+`docs/verification/2026-08-21-slice-4-automated-receipt.md`. The provider
+receipt remains `NOT RUN` in
+`docs/verification/2026-08-21-slice-4-live-receipt.md`. The textual group
+fallback is not provider-native mention evidence.
+
 ## 15. Out of scope
 
 - more than one visible primary Agent in one group;
@@ -349,5 +361,5 @@ that gate remains explicitly `NOT RUN`.
 - a Runtime dependency on DingTalk, Feishu, cards, or provider actor IDs;
 - a separate worker binary or external queue service;
 - silently activating provider credentials or deployment tools; and
-- claiming the Slice 5 console or future Feishu adapter complete as part of
-  Slice 4.
+- claiming the separately designed Slice 5 console or future Feishu adapter
+  complete as part of Slice 4.
