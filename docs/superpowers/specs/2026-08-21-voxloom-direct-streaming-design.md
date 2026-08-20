@@ -2,7 +2,7 @@
 
 Date: 2026-08-21
 
-Status: approved in conversation; written specification pending final review
+Status: approved in conversation; implementation in progress
 
 ## 1. Purpose
 
@@ -116,13 +116,22 @@ not forward every raw `model.content.delta`, because internal model calls can
 also use that event kind.
 
 The Runtime boundary will expose an application-neutral, user-visible
-run-output projection through a durable `run.output.delta` public event. Each
-event carries only the run identity, monotonically increasing sequence,
-user-visible text delta, and occurrence time. The Runtime emits it only for
-content selected by its Harness as public run output; intent, coverage,
-reasoning, and tool-protocol frames remain on their existing internal event
-kinds. This contract contains no Agent, DingTalk, conversation, card, or
-knowledge concepts.
+run-output projection through four durable public events:
+
+- `run.output.started` identifies a new replaceable output candidate;
+- `run.output.delta` appends user-visible text to that candidate;
+- `run.output.discarded` invalidates a candidate rejected by the completion
+  gate; and
+- `run.output.accepted` marks the candidate represented by the canonical
+  terminal result.
+
+Each event carries only the run identity, monotonically increasing sequence,
+an opaque output-candidate ID, applicable text delta or safe reason code, and
+occurrence time. The Runtime emits these events only for content selected by
+its Harness as public run output; intent, coverage, reasoning, and
+tool-protocol frames remain on their existing internal event kinds. This
+contract contains no Agent, DingTalk, conversation, card, or knowledge
+concepts.
 
 VoxLoom consumes only projected output deltas and always reads the terminal
 canonical result with `runtime.coding.get_run`. The final card content comes
@@ -162,6 +171,7 @@ Add durable per-inbox effect state for:
 
 - reaction requested, applied, removal requested, removed, or failed;
 - Runtime stream cursor last consumed;
+- current Runtime output-candidate ID and disposition;
 - stable card `out_track_id`;
 - card create/deliver state;
 - last provider update sequence and accumulated public content digest;
@@ -193,12 +203,17 @@ at-least-once unless the provider honors the stable operation identity.
 7. Submit or recover the Runtime run using the existing stable client request
    identity.
 8. Follow only the Runtime's projected public output stream.
-9. On the first non-empty output, create and deliver the AI card using a stable
-   `outTrackId`.
+9. On the first non-empty output delta, create and deliver the AI card using a
+   stable `outTrackId`.
 10. After card delivery succeeds, remove `👀`.
-11. Coalesce later deltas by a bounded time and size policy, then update the
-    same card in order.
-12. On terminal success, finalize the card with the canonical Runtime result.
+11. Coalesce later deltas for the same output candidate by a bounded time and
+    size policy, then update the same card in order.
+12. If Runtime discards a candidate, keep the card and replace its content with
+    a neutral processing state. A later `run.output.started` replaces the card
+    content before its deltas are appended; text from two candidates is never
+    concatenated.
+13. On terminal success, require `run.output.accepted` and finalize the card
+    with the canonical Runtime result.
 
 ### 6.2 Group conversation
 
@@ -280,6 +295,8 @@ Automated verification includes:
 - the reaction is removed only after the first card delivery succeeds;
 - internal Runtime deltas are not presented;
 - public deltas are coalesced and ordered;
+- rejected Runtime output candidates are cleared and never concatenated with
+  their replacements;
 - terminal content equals the canonical Runtime result;
 - restart resumes from the persisted Runtime cursor and card identity;
 - duplicate callback delivery creates one run and one logical card stream;
