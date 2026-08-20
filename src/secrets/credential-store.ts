@@ -4,10 +4,12 @@ import {
   mkdirSync,
   readFileSync,
   renameSync,
+  rmdirSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 
 interface CredentialValue {
   value: string;
@@ -17,6 +19,121 @@ interface CredentialValue {
 interface CredentialDocument {
   schemaVersion: 1;
   values: Record<string, CredentialValue>;
+}
+
+const LOCK_WAIT_MS = 10;
+const LOCK_TIMEOUT_MS = 10_000;
+const STALE_LOCK_MS = 30_000;
+const lockWaiter = new Int32Array(new SharedArrayBuffer(4));
+
+interface LockOwner {
+  pid: number;
+  nonce: string;
+}
+
+function errorCode(error: unknown): string {
+  return typeof error === "object" && error !== null && "code" in error
+    ? String((error as { code: unknown }).code)
+    : "";
+}
+
+function readLockOwner(lockPath: string): LockOwner | null {
+  try {
+    const parsed = JSON.parse(readFileSync(join(lockPath, "owner.json"), "utf8")) as
+      | Partial<LockOwner>
+      | null;
+    return parsed !== null &&
+      Number.isSafeInteger(parsed.pid) &&
+      Number(parsed.pid) > 0 &&
+      typeof parsed.nonce === "string" &&
+      parsed.nonce !== ""
+      ? { pid: Number(parsed.pid), nonce: parsed.nonce }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function processIsAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return errorCode(error) !== "ESRCH";
+  }
+}
+
+function removeAbandonedLock(lockPath: string): boolean {
+  const owner = readLockOwner(lockPath);
+  if (owner !== null && processIsAlive(owner.pid)) return false;
+  if (owner === null) {
+    try {
+      if (Date.now() - statSync(lockPath).mtimeMs <= STALE_LOCK_MS) return false;
+    } catch (error) {
+      return errorCode(error) === "ENOENT";
+    }
+  }
+  try {
+    if (owner !== null) unlinkSync(join(lockPath, "owner.json"));
+    rmdirSync(lockPath);
+    return true;
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return true;
+    return false;
+  }
+}
+
+function releaseOwnedLock(lockPath: string, expected: LockOwner): void {
+  const owner = readLockOwner(lockPath);
+  if (owner?.pid !== expected.pid || owner.nonce !== expected.nonce) return;
+  try {
+    unlinkSync(join(lockPath, "owner.json"));
+    rmdirSync(lockPath);
+  } catch (error) {
+    if (errorCode(error) !== "ENOENT") throw error;
+  }
+}
+
+function createOwnedLock(lockPath: string, owner: LockOwner): boolean {
+  try {
+    mkdirSync(lockPath, { mode: 0o700 });
+  } catch (error) {
+    if (errorCode(error) === "EEXIST") return false;
+    throw error;
+  }
+  try {
+    writeFileSync(join(lockPath, "owner.json"), JSON.stringify(owner), {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    return true;
+  } catch (error) {
+    try {
+      rmdirSync(lockPath);
+    } catch {
+      // Preserve the owner-file creation failure as the actionable error.
+    }
+    throw error;
+  }
+}
+
+function withCredentialLock<T>(path: string, operation: () => T): T {
+  const lockPath = `${path}.lock`;
+  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  const owner = { pid: process.pid, nonce: crypto.randomUUID() };
+  while (true) {
+    if (createOwnedLock(lockPath, owner)) break;
+    if (removeAbandonedLock(lockPath)) continue;
+    if (Date.now() >= deadline) {
+      throw new Error("timed out waiting for the credential store lock");
+    }
+    Atomics.wait(lockWaiter, 0, 0, LOCK_WAIT_MS);
+  }
+  try {
+    return operation();
+  } finally {
+    releaseOwnedLock(lockPath, owner);
+  }
 }
 
 function emptyDocument(): CredentialDocument {
@@ -83,24 +200,26 @@ export class CredentialStore {
       throw new Error("DingTalk ClientSecret is invalid");
     }
 
-    const document = this.read();
-    const generation = (document.values[normalizedRef]?.generation ?? 0) + 1;
-    document.values[normalizedRef] = { value: normalizedSecret, generation };
+    return withCredentialLock(this.path, () => {
+      const document = this.read();
+      const generation = (document.values[normalizedRef]?.generation ?? 0) + 1;
+      document.values[normalizedRef] = { value: normalizedSecret, generation };
 
-    const temporaryPath = `${this.path}.${process.pid}.${crypto.randomUUID()}.tmp`;
-    try {
-      writeFileSync(temporaryPath, JSON.stringify(document), {
-        encoding: "utf8",
-        mode: 0o600,
-      });
-      chmodSync(temporaryPath, 0o600);
-      renameSync(temporaryPath, this.path);
-      chmodSync(this.path, 0o600);
-    } catch (error) {
-      if (existsSync(temporaryPath)) unlinkSync(temporaryPath);
-      throw error;
-    }
-    return generation;
+      const temporaryPath = `${this.path}.${process.pid}.${crypto.randomUUID()}.tmp`;
+      try {
+        writeFileSync(temporaryPath, JSON.stringify(document), {
+          encoding: "utf8",
+          mode: 0o600,
+        });
+        chmodSync(temporaryPath, 0o600);
+        renameSync(temporaryPath, this.path);
+        chmodSync(this.path, 0o600);
+      } catch (error) {
+        if (existsSync(temporaryPath)) unlinkSync(temporaryPath);
+        throw error;
+      }
+      return generation;
+    });
   }
 
   getDingTalkSecret(ref: string): CredentialValue {
@@ -137,4 +256,21 @@ export function redact(value: unknown, secrets: readonly string[]): unknown {
   }
 
   return visit(value);
+}
+
+export function redactSensitiveText(
+  value: unknown,
+  knownSecrets: readonly string[],
+): string {
+  return String(redact(String(value), knownSecrets))
+    .replace(/\bwss?:\/\/[^\s"'<>]+/giu, "[REDACTED]")
+    .replace(/\bBearer\s+[^\s,;"']+/giu, "Bearer [REDACTED]")
+    .replace(
+      /((?:access[_ -]?token|ticket|sessionWebhook|processQueryKey)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/giu,
+      "$1[REDACTED]",
+    )
+    .replace(
+      /\b(access[_ -]?token|ticket|sessionWebhook|processQueryKey)\b(?:\s+(?:is|was))?\s+[^\s,;"']+/giu,
+      "$1 [REDACTED]",
+    );
 }

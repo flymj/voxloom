@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { Dispatcher } from "../src/dispatch/dispatcher.ts";
 import { makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
 
-test("one connection routes two groups to different Agents exactly once", async () => {
+test("one connection routes two groups to one Runtime run each", async () => {
   const fixture = makeDispatchFixture();
   const a = fixture.bind("group-a", "Agent A", "Instruction A");
   const b = fixture.bind("group-b", "Agent B", "Instruction B");
@@ -52,6 +52,29 @@ test("outbound retry uses the persisted answer without rerunning Runtime", async
 
   expect(fixture.runtime.calls).toHaveLength(1);
   expect(fixture.channel.sent).toHaveLength(2);
+});
+
+test("defers outbound without consuming attempts while its connection is unavailable", async () => {
+  const fixture = makeDispatchFixture();
+  fixture.bind("group-a", "Agent", "Instruction");
+  const inboxId = fixture.acceptMention("group-a", "event-a", "question");
+  fixture.channel.state = "connecting";
+  const dispatcher = new Dispatcher(fixture.dependencies);
+
+  await dispatcher.tick(1_000);
+
+  expect(fixture.runtime.calls).toHaveLength(1);
+  expect(fixture.channel.sent).toHaveLength(0);
+  expect(fixture.registry.getOutboundByInbox(inboxId)).toMatchObject({
+    status: "retry",
+    attemptCount: 0,
+  });
+
+  fixture.channel.state = "ready";
+  await dispatcher.tick(2_000);
+
+  expect(fixture.runtime.calls).toHaveLength(1);
+  expect(fixture.channel.sent).toHaveLength(1);
 });
 
 test("reclaims an expired processing lease and reuses a persisted run", async () => {

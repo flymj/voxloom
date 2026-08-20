@@ -311,11 +311,12 @@ pretend the full knowledge-isolation implementation exists yet.
 9. Persist a minimal run receipt, render the final result, and send it to the
    original conversation.
 
-The adapter may use DingTalk's short-lived reply capability while it remains
-valid. If it expires or the process restarts, outbound delivery falls back to
-the proactive OpenAPI path using the authenticated connection and conversation
-identity. Losing an ephemeral reply capability must not cause a second Runtime
-run.
+The adapter validates but does not retain DingTalk's short-lived reply
+capability. Durable outbound delivery uses the proactive OpenAPI path with the
+authenticated connection and conversation identity. DingTalk does not expose
+a documented idempotency key on this API, so Slice 1 guarantees one Runtime run
+with at-least-once external delivery; it does not claim strict exactly-once
+reply delivery across a provider-success/local-crash boundary.
 
 ### 8.3 Binding
 
@@ -334,8 +335,9 @@ run.
 - Runtime unavailable: keep the claimed inbox/run receipt retryable with a
   bounded attempt count; send a safe failure message only after terminal
   failure.
-- Outbound failure: retry using an idempotency key where the provider supports
-  one; never rerun the Agent solely because delivery failed.
+- Outbound failure: retry the persisted reply without rerunning the Agent.
+  DingTalk delivery is at-least-once because this API has no documented
+  provider idempotency key.
 - Connection loss: reconnect with bounded exponential backoff and jitter.
 - One connection fails: keep other connections and the operator CLI healthy.
 - Stale binding mutation: reject with a revision conflict.
@@ -435,7 +437,9 @@ Slice 1 is complete only when all of the following are true:
 - two Agent definitions can coexist;
 - one DingTalk connection can discover and bind at least two distinct groups;
 - those groups can route to different Agents;
-- a verified group mention produces exactly one Runtime run and one reply;
+- a verified group mention produces exactly one Runtime run, and the nominal
+  live/replay gate observes one reply; external delivery remains at-least-once
+  across an ambiguous provider-success/local-crash boundary;
 - an unbound or disabled group never reaches Runtime;
 - duplicate callbacks, restart, and reconnect do not duplicate a run;
 - secrets and provider reply capabilities are absent from durable records and

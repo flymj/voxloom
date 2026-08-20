@@ -1,7 +1,20 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, statSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmdirSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 
 import {
   CredentialStore,
@@ -65,4 +78,91 @@ test("redacts values recursively and replaces longer secrets first", () => {
     token: "[REDACTED]",
     nested: ["prefix-[REDACTED]-suffix", { safe: "[REDACTED]" }],
   });
+});
+
+test("serializes credential updates across concurrent CLI processes", async () => {
+  const root = mkdtempSync(join(tmpdir(), "voxloom-secret-"));
+  roots.push(root);
+  const storePath = join(root, "credentials.json");
+  const readyDir = join(root, "ready");
+  const barrierPath = join(root, "start");
+  mkdirSync(readyDir);
+  writeFileSync(
+    storePath,
+    JSON.stringify({
+      schemaVersion: 1,
+      values: Object.fromEntries(
+        Array.from({ length: 5_000 }, (_, index) => [
+          `base/${index}`,
+          { value: `base-secret-${index}`, generation: 1 },
+        ]),
+      ),
+    }),
+  );
+  const moduleUrl = pathToFileURL(
+    resolve(import.meta.dir, "../src/secrets/credential-store.ts"),
+  ).href;
+  const children = Array.from({ length: 16 }, (_, worker) =>
+    Bun.spawn([
+      process.execPath,
+      "--eval",
+      `import { existsSync, writeFileSync } from "node:fs"; import { CredentialStore } from ${JSON.stringify(moduleUrl)}; writeFileSync(${JSON.stringify(join(readyDir, String(worker)))}, "ready"); while (!existsSync(${JSON.stringify(barrierPath)})) await Bun.sleep(1); CredentialStore.open(${JSON.stringify(storePath)}).putDingTalkSecret("worker/${worker}", "secret-${worker}");`,
+    ]),
+  );
+
+  const readyDeadline = Date.now() + 10_000;
+  while (readdirSync(readyDir).length !== children.length) {
+    if (Date.now() >= readyDeadline) throw new Error("credential workers did not start");
+    await Bun.sleep(5);
+  }
+  writeFileSync(barrierPath, "start");
+
+  const exits = await Promise.all(children.map((child) => child.exited));
+  expect(exits).toEqual(Array(16).fill(0));
+  const store = CredentialStore.open(storePath);
+  for (let worker = 0; worker < 16; worker += 1) {
+    expect(store.getDingTalkSecret(`worker/${worker}`).value).toBe(
+      `secret-${worker}`,
+    );
+  }
+});
+
+test("never reaps an old lock while its recorded owner is alive", async () => {
+  const root = mkdtempSync(join(tmpdir(), "voxloom-secret-"));
+  roots.push(root);
+  const storePath = join(root, "credentials.json");
+  const lockPath = `${storePath}.lock`;
+  const ownerPath = join(lockPath, "owner.json");
+  const readyPath = join(root, "child-ready");
+  const owner = { pid: process.pid, nonce: "live-owner" };
+  mkdirSync(lockPath);
+  writeFileSync(ownerPath, JSON.stringify(owner));
+  const old = new Date(Date.now() - 60_000);
+  utimesSync(lockPath, old, old);
+  const moduleUrl = pathToFileURL(
+    resolve(import.meta.dir, "../src/secrets/credential-store.ts"),
+  ).href;
+  const child = Bun.spawn([
+    process.execPath,
+    "--eval",
+    `import { writeFileSync } from "node:fs"; import { CredentialStore } from ${JSON.stringify(moduleUrl)}; writeFileSync(${JSON.stringify(readyPath)}, "ready"); CredentialStore.open(${JSON.stringify(storePath)}).putDingTalkSecret("worker/live", "secret");`,
+  ]);
+
+  try {
+    const readyDeadline = Date.now() + 10_000;
+    while (!existsSync(readyPath)) {
+      if (Date.now() >= readyDeadline) throw new Error("lock worker did not start");
+      await Bun.sleep(5);
+    }
+    await Bun.sleep(100);
+    expect(child.exitCode).toBeNull();
+    expect(JSON.parse(readFileSync(ownerPath, "utf8"))).toEqual(owner);
+  } finally {
+    unlinkSync(ownerPath);
+    rmdirSync(lockPath);
+  }
+  expect(await child.exited).toBe(0);
+  expect(CredentialStore.open(storePath).getDingTalkSecret("worker/live").value).toBe(
+    "secret",
+  );
 });

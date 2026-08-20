@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import {
   DingTalkAdapter,
@@ -8,6 +11,7 @@ import {
 import { DingTalkOpenApi } from "../src/channels/dingtalk/openapi.ts";
 import { normalizeDingTalkCallback } from "../src/channels/dingtalk/payload.ts";
 import type { ChannelConnection } from "../src/domain.ts";
+import { Registry } from "../src/storage/registry.ts";
 import rich from "./fixtures/dingtalk/rich-text.json";
 import mentioned from "./fixtures/dingtalk/text-mentioned.json";
 
@@ -111,10 +115,10 @@ const connection: ChannelConnection = {
   healthDetail: "",
 };
 
-test("persists a callback before ACK and uses its ephemeral reply capability", async () => {
+test("persists a callback before ACK and uses durable proactive delivery", async () => {
   const order: string[] = [];
   const client = new FakeStreamClient();
-  const fetches: Array<{ url: string; body: string; redirect: string }> = [];
+  const proactive: unknown[] = [];
   const adapter = new DingTalkAdapter({
     credentials: {
       getDingTalkSecret: () => ({ value: "client-secret", generation: 1 }),
@@ -123,16 +127,13 @@ test("persists a callback before ACK and uses its ephemeral reply capability", a
       order.push("persist");
       return { inboxId: "inbox-1", duplicate: false };
     },
-    openApi: { sendGroup: async () => "proactive-id" },
-    clientFactory: () => client,
-    fetcher: async (input, init) => {
-      fetches.push({
-        url: String(input),
-        body: String(init?.body ?? ""),
-        redirect: String(init?.redirect ?? "follow"),
-      });
-      return new Response("{}", { status: 200 });
+    openApi: {
+      sendGroup: async (input) => {
+        proactive.push(input);
+        return "proactive-id";
+      },
     },
+    clientFactory: () => client,
     now: () => 1_787_155_201_000,
   });
 
@@ -160,10 +161,8 @@ test("persists a callback before ACK and uses its ephemeral reply capability", a
     },
     { format: "text", text: "处理好了" },
   );
-  expect(receipt.mode).toBe("reply_capability");
-  expect(fetches[0]?.url).toStartWith("https://api.dingtalk.com/");
-  expect(fetches[0]?.body).toContain("处理好了");
-  expect(fetches[0]?.redirect).toBe("error");
+  expect(receipt.mode).toBe("proactive");
+  expect(proactive).toHaveLength(1);
 });
 
 test("falls back to proactive delivery and caches access tokens", async () => {
@@ -222,6 +221,7 @@ test("builds the official proactive group request and checks its receipt", async
   expect(receipt).toBe("query-key");
   expect(JSON.stringify(calls[0]?.request)).toContain("sampleMarkdown");
   expect(JSON.stringify(calls[0]?.request)).toContain("cid-group-1");
+  expect(calls[0]?.request).not.toHaveProperty("token");
 });
 
 test("does not ACK when durable inbox acceptance fails", async () => {
@@ -246,6 +246,46 @@ test("does not ACK when durable inbox acceptance fails", async () => {
     }),
   ).rejects.toThrow("registry unavailable");
   expect(client.callbackResponses).toHaveLength(0);
+});
+
+test("duplicate Stream callbacks increment durable evidence without a second inbox", async () => {
+  const root = mkdtempSync(join(tmpdir(), "voxloom-dingtalk-duplicate-"));
+  const registry = Registry.open(join(root, "registry.sqlite"));
+  const client = new FakeStreamClient();
+  const adapter = new DingTalkAdapter({
+    credentials: {
+      getDingTalkSecret: () => ({ value: "client-secret", generation: 1 }),
+    },
+    acceptInbound: async (event) => {
+      const accepted = registry.acceptEvent(event);
+      return { inboxId: accepted.inboxId, duplicate: !accepted.inserted };
+    },
+    openApi: { sendGroup: async () => "unused" },
+    clientFactory: () => client,
+    now: () => 1_787_155_201_000,
+  });
+  try {
+    await adapter.connect(connection);
+    await client.callback?.({
+      headers: { messageId: "stream-frame-original" },
+      data: JSON.stringify(mentioned),
+    });
+    await client.callback?.({
+      headers: { messageId: "stream-frame-redelivery" },
+      data: JSON.stringify(mentioned),
+    });
+
+    expect(registry.count("inbox")).toBe(1);
+    expect(registry.countDuplicateDeliveries("dingtalk", "c1", "msg-1")).toBe(1);
+    expect(client.callbackResponses.map((item) => item.body)).toEqual([
+      { accepted: true, duplicate: false },
+      { accepted: true, duplicate: true },
+    ]);
+  } finally {
+    await adapter.disconnect("c1");
+    registry.close();
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("redacts credentials from access-token failures", async () => {
@@ -278,4 +318,68 @@ test("redacts credentials from access-token failures", async () => {
   }
   expect(message).toContain("[REDACTED]");
   expect(message).not.toContain("client-secret");
+});
+
+test("structurally redacts dynamic Stream credentials and WebSocket URLs", async () => {
+  const client = new FakeStreamClient();
+  client.connect = async () => {
+    throw new Error(
+      'connect wss://stream.example/path?ticket=dynamic-ticket access_token=dynamic-token Authorization: Bearer dynamic-bearer sessionWebhook="https://api.dingtalk.com/private" processQueryKey=query-secret ticket issued-ticket access token was word-token',
+    );
+  };
+  const health: string[] = [];
+  const adapter = new DingTalkAdapter({
+    credentials: {
+      getDingTalkSecret: () => ({ value: "client-secret", generation: 1 }),
+    },
+    acceptInbound: async () => ({ inboxId: "inbox", duplicate: false }),
+    openApi: { sendGroup: async () => "unused" },
+    clientFactory: () => client,
+    onHealth: (_connectionId, state) => health.push(state.detail),
+  });
+
+  let message = "";
+  try {
+    await adapter.connect(connection);
+  } catch (error) {
+    message = error instanceof Error ? error.message : String(error);
+  }
+  const evidence = `${message}\n${health.join("\n")}`;
+  expect(evidence).toContain("[REDACTED]");
+  for (const secret of [
+    "wss://stream.example",
+    "dynamic-ticket",
+    "dynamic-token",
+    "dynamic-bearer",
+    "https://api.dingtalk.com/private",
+    "query-secret",
+    "issued-ticket",
+    "word-token",
+  ]) {
+    expect(evidence).not.toContain(secret);
+  }
+});
+
+test("redacts ClientSecret when Stream client construction fails", async () => {
+  const health: string[] = [];
+  const adapter = new DingTalkAdapter({
+    credentials: {
+      getDingTalkSecret: () => ({ value: "client-secret", generation: 1 }),
+    },
+    acceptInbound: async () => ({ inboxId: "inbox", duplicate: false }),
+    openApi: { sendGroup: async () => "unused" },
+    clientFactory: () => {
+      throw new Error("SDK factory exposed client-secret");
+    },
+    onHealth: (_connectionId, state) => health.push(state.detail),
+  });
+
+  let message = "";
+  try {
+    await adapter.connect(connection);
+  } catch (error) {
+    message = error instanceof Error ? error.message : String(error);
+  }
+  expect(`${message}\n${health.join("\n")}`).not.toContain("client-secret");
+  expect(message).toContain("[REDACTED]");
 });

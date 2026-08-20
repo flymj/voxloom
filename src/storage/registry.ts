@@ -733,7 +733,15 @@ export class Registry {
         .get(parsed.provider, parsed.connectionId, parsed.transportEventId) as
         | { inbox_id: string }
         | null;
-      if (existing !== null) return { inboxId: existing.inbox_id, inserted: false };
+      if (existing !== null) {
+        this.audit(
+          "inbox.duplicate_delivery",
+          "inbox",
+          existing.inbox_id,
+          { provider: parsed.provider, connectionId: parsed.connectionId },
+        );
+        return { inboxId: existing.inbox_id, inserted: false };
+      }
       const inboxId = crypto.randomUUID();
       this.db
         .query(
@@ -752,6 +760,25 @@ export class Registry {
         );
       return { inboxId, inserted: true };
     }).immediate();
+  }
+
+  countDuplicateDeliveries(
+    provider: Provider,
+    connectionId: string,
+    transportEventId: string,
+  ): number {
+    const row = this.db
+      .query(
+        `SELECT COUNT(*) AS count
+         FROM audit JOIN inbox ON inbox.inbox_id=audit.entity_id
+         WHERE audit.action='inbox.duplicate_delivery'
+           AND audit.entity_type='inbox'
+           AND inbox.provider=?
+           AND inbox.connection_id=?
+           AND inbox.transport_event_id=?`,
+      )
+      .get(provider, connectionId, transportEventId) as { count: number };
+    return Number(row.count);
   }
 
   getInbox(inboxId: string): InboxRecord | null {
@@ -968,6 +995,17 @@ export class Registry {
       )
       .run(error.slice(0, 2_000), availableAt, Date.now(), outboundId);
     if (Number(changed.changes) !== 1) throw new Error(`outbound ${outboundId} not found`);
+  }
+
+  deferOutbound(outboundId: string, reason: string, availableAt: number): void {
+    const changed = this.db
+      .query(
+        "UPDATE outbound SET status='retry',attempt_count=MAX(0,attempt_count-1),last_error=?,available_at=?,lease_owner=NULL,lease_until=NULL,updated_at=? WHERE outbound_id=? AND status='processing'",
+      )
+      .run(reason.slice(0, 2_000), availableAt, Date.now(), outboundId);
+    if (Number(changed.changes) !== 1) {
+      throw new Error(`processing outbound ${outboundId} not found`);
+    }
   }
 
   completeOutbound(outboundId: string, providerReceipt: string): void {

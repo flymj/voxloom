@@ -10,7 +10,10 @@ conversation IDs.
 
 1. Create one DingTalk internal application, enable its robot in Stream mode,
    publish it, and add the robot to two test groups.
-2. Build the executable with `bun run compile`.
+2. Commit the intended VoxLoom changes, confirm VoxLoom and the tracked
+   Flyclaw Runtime source are clean, then build with `bun run compile`. The
+   runner rejects a binary whose embedded VoxLoom revision differs from the
+   current Git `HEAD`, or which was built from tracked dirty source.
 3. Prepare a private directory containing valid Flyclaw
    `runtime-models.json` and `runtime-credentials.json`. The gate selects the
    first configured model ID in sorted order for both test Agents.
@@ -41,8 +44,11 @@ Then follow the prompts in this exact order:
    instruction.
 3. Repeat discovery and binding in group B with Agent B; confirm the two
    responses reflect different instructions.
-4. Let the gate replay the captured callback event identity and confirm the
-   number of run rows does not increase.
+4. In DingTalk's Stream callback debugging/replay facility, replay the exact
+   captured group A callback with the same `msgId`. Confirm DingTalk reports a
+   successful callback ACK. The gate then verifies the real
+   normalize → durable accept → ACK path incremented the durable duplicate
+   delivery counter without creating another inbox/run.
 5. Interrupt network access, wait for connection health to leave `ready`,
    restore access, and wait for health to return to `ready`.
 6. Let the gate restart the compiled binary. Mention in group A again without

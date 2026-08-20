@@ -5,18 +5,33 @@ const artifactsBeforeBuild = new Set(
   readdirSync(".").filter((name) => bunBuildArtifact.test(name)),
 );
 
-const git = Bun.spawnSync([
-  "git",
-  "-C",
-  "../flyclaw-runtime",
-  "rev-parse",
-  "HEAD",
-]);
-if (git.exitCode !== 0) {
-  throw new Error("cannot resolve flyclaw-runtime revision");
+function gitValue(cwd: string, args: string[]): string {
+  const result = Bun.spawnSync(["git", "-C", cwd, ...args]);
+  if (result.exitCode !== 0) {
+    throw new Error(`cannot inspect git state under ${cwd}`);
+  }
+  return new TextDecoder().decode(result.stdout).trim();
 }
 
-const revision = new TextDecoder().decode(git.stdout).trim();
+function sourceDirty(cwd: string): boolean {
+  return gitValue(cwd, ["status", "--porcelain", "--untracked-files=normal"])
+    .split("\n")
+    .filter(Boolean)
+    .some((line) => {
+      if (line.slice(0, 2) !== "??") return true;
+      const path = line.slice(3);
+      return !(
+        /(?:^|\/)\.[^.\/]+\.bun-build$/u.test(path) ||
+        path.startsWith("receipts/") ||
+        /^docs\/verification\/\d{4}-\d{2}-\d{2}-.+-receipt\.md$/u.test(path)
+      );
+    });
+}
+
+const sourceRevision = gitValue(".", ["rev-parse", "HEAD"]);
+const voxloomDirty = sourceDirty(".");
+const runtimeRevision = gitValue("../flyclaw-runtime", ["rev-parse", "HEAD"]);
+const runtimeDirty = sourceDirty("../flyclaw-runtime");
 mkdirSync("dist", { recursive: true });
 const build = Bun.spawnSync([
   "bun",
@@ -26,7 +41,13 @@ const build = Bun.spawnSync([
   "--outfile",
   "dist/voxloom",
   "--define",
-  `VOXLOOM_RUNTIME_SOURCE_REVISION=${JSON.stringify(revision)}`,
+  `VOXLOOM_SOURCE_REVISION=${JSON.stringify(sourceRevision)}`,
+  "--define",
+  `VOXLOOM_SOURCE_DIRTY=${JSON.stringify(voxloomDirty)}`,
+  "--define",
+  `VOXLOOM_RUNTIME_SOURCE_REVISION=${JSON.stringify(runtimeRevision)}`,
+  "--define",
+  `VOXLOOM_RUNTIME_SOURCE_DIRTY=${JSON.stringify(runtimeDirty)}`,
   "--define",
   `VOXLOOM_BINARY_MODE=${JSON.stringify("compiled")}`,
 ]);

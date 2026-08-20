@@ -14,18 +14,16 @@ import type {
 } from "../contracts.ts";
 import type { ChannelConnection, OutboundMessage } from "../../domain.ts";
 import type { CredentialStore } from "../../secrets/credential-store.ts";
-import { redact } from "../../secrets/credential-store.ts";
+import {
+  redactSensitiveText,
+} from "../../secrets/credential-store.ts";
 import {
   DingTalkOpenApi,
   type DingTalkOpenApiPort,
 } from "./openapi.ts";
-import {
-  normalizeDingTalkCallback,
-  type ReplyCapability,
-} from "./payload.ts";
+import { normalizeDingTalkCallback } from "./payload.ts";
 
 const TOKEN_CACHE_MS = 90 * 60 * 1_000;
-const REPLY_EXPIRY_SAFETY_MS = 5_000;
 
 export interface DingTalkStreamFrame {
   headers: { messageId: string };
@@ -55,11 +53,6 @@ export type DingTalkClientFactory = (
   clientSecret: string,
 ) => DingTalkStreamClient;
 
-export type DingTalkFetch = (
-  input: Parameters<typeof fetch>[0],
-  init?: Parameters<typeof fetch>[1],
-) => Promise<Response>;
-
 interface HealthSink {
   (connectionId: string, health: ChannelHealth): void;
 }
@@ -69,7 +62,6 @@ export interface DingTalkAdapterOptions {
   acceptInbound: AcceptInbound;
   openApi?: DingTalkOpenApiPort;
   clientFactory?: DingTalkClientFactory;
-  fetcher?: DingTalkFetch;
   now?: () => number;
   onHealth?: HealthSink;
 }
@@ -99,33 +91,8 @@ function defaultClientFactory(
   }) as unknown as DingTalkStreamClient;
 }
 
-function capabilityKey(
-  connectionId: string,
-  transportEventId: string,
-): string {
-  return `${connectionId}\u0000${transportEventId}`;
-}
-
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-function trustedReplyUrl(raw: string): boolean {
-  try {
-    const url = new URL(raw);
-    return (
-      url.protocol === "https:" &&
-      (url.hostname === "api.dingtalk.com" || url.hostname === "oapi.dingtalk.com")
-    );
-  } catch {
-    return false;
-  }
-}
-
-function replyBody(message: OutboundMessage): Record<string, unknown> {
-  return message.format === "markdown"
-    ? { msgtype: "markdown", markdown: { title: "VoxLoom", text: message.text } }
-    : { msgtype: "text", text: { content: message.text } };
 }
 
 export class DingTalkAdapter implements ChannelAdapter {
@@ -133,11 +100,9 @@ export class DingTalkAdapter implements ChannelAdapter {
   readonly #acceptInbound: AcceptInbound;
   readonly #openApi: DingTalkOpenApiPort;
   readonly #clientFactory: DingTalkClientFactory;
-  readonly #fetcher: DingTalkFetch;
   readonly #now: () => number;
   readonly #onHealth: HealthSink | undefined;
   readonly #connections = new Map<string, ConnectionState>();
-  readonly #capabilities = new Map<string, ReplyCapability>();
   readonly #tokens = new Map<string, CachedToken>();
   readonly #health = new Map<string, ChannelHealth>();
 
@@ -146,7 +111,6 @@ export class DingTalkAdapter implements ChannelAdapter {
     this.#acceptInbound = options.acceptInbound;
     this.#openApi = options.openApi ?? new DingTalkOpenApi();
     this.#clientFactory = options.clientFactory ?? defaultClientFactory;
-    this.#fetcher = options.fetcher ?? fetch;
     this.#now = options.now ?? Date.now;
     this.#onHealth = options.onHealth;
   }
@@ -172,39 +136,33 @@ export class DingTalkAdapter implements ChannelAdapter {
     }
     const clientSecret = credential.value;
     this.#setHealth(connection.connectionId, "connecting", "");
-    const client = this.#clientFactory(connection, clientSecret);
-    const state = { connection, client, clientSecret };
-    this.#connections.set(connection.connectionId, state);
-    client.registerCallbackListener(TOPIC_ROBOT, async (frame) => {
-      const normalized = normalizeDingTalkCallback(
-        connection.connectionId,
-        frame.data,
-        this.#now(),
-      );
-      const accepted = await this.#acceptInbound(normalized.event);
-      if (normalized.replyCapability !== null) {
-        this.#capabilities.set(
-          capabilityKey(connection.connectionId, normalized.event.transportEventId),
-          normalized.replyCapability,
-        );
-      }
-      client.socketCallBackResponse(frame.headers.messageId, {
-        accepted: true,
-        duplicate: accepted.duplicate,
-      });
-    });
-    client.registerAllEventListener(() => ({ status: EventAck.SUCCESS }));
-
+    let state: ConnectionState | null = null;
     try {
+      const client = this.#clientFactory(connection, clientSecret);
+      state = { connection, client, clientSecret };
+      this.#connections.set(connection.connectionId, state);
+      client.registerCallbackListener(TOPIC_ROBOT, async (frame) => {
+        const normalized = normalizeDingTalkCallback(
+          connection.connectionId,
+          frame.data,
+          this.#now(),
+        );
+        const accepted = await this.#acceptInbound(normalized.event);
+        client.socketCallBackResponse(frame.headers.messageId, {
+          accepted: true,
+          duplicate: accepted.duplicate,
+        });
+      });
+      client.registerAllEventListener(() => ({ status: EventAck.SUCCESS }));
       await client.connect();
       this.#setHealth(connection.connectionId, "ready", "");
     } catch (error) {
-      this.#setHealth(
-        connection.connectionId,
-        "degraded",
-        this.#redactError(error, state),
-      );
-      throw new Error(this.#redactError(error, state));
+      const detail =
+        state === null
+          ? redactSensitiveText(errorText(error), [clientSecret])
+          : this.#redactError(error, state);
+      this.#setHealth(connection.connectionId, "degraded", detail);
+      throw new Error(detail);
     }
   }
 
@@ -213,9 +171,6 @@ export class DingTalkAdapter implements ChannelAdapter {
     if (state !== undefined) state.client.disconnect();
     this.#connections.delete(connectionId);
     this.#tokens.delete(connectionId);
-    for (const key of this.#capabilities.keys()) {
-      if (key.startsWith(`${connectionId}\u0000`)) this.#capabilities.delete(key);
-    }
     this.#setHealth(connectionId, "stopped", "");
   }
 
@@ -243,35 +198,10 @@ export class DingTalkAdapter implements ChannelAdapter {
     if (state === undefined) {
       throw new Error(`DingTalk connection ${target.connectionId} is not active`);
     }
-    const key = capabilityKey(target.connectionId, target.inboundTransportEventId);
-    const capability = this.#capabilities.get(key);
-    if (capability !== undefined) {
-      if (this.#now() < capability.expiresAt - REPLY_EXPIRY_SAFETY_MS) {
-        if (!trustedReplyUrl(capability.url)) {
-          this.#capabilities.delete(key);
-          throw new Error("untrusted DingTalk sessionWebhook");
-        }
-        try {
-          const response = await this.#fetcher(capability.url, {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify(replyBody(message)),
-            redirect: "error",
-          });
-          if (!response.ok) {
-            throw new Error(`DingTalk reply failed with status ${response.status}`);
-          }
-          return {
-            providerMessageId: `reply:${target.inboundTransportEventId}`,
-            mode: "reply_capability",
-          };
-        } catch (error) {
-          throw new Error(this.#redactError(error, state, [capability.url]));
-        }
-      }
-      this.#capabilities.delete(key);
-    }
-
+    // The short-lived sessionWebhook has no stable-key delivery contract, so
+    // it is validated during normalization but deliberately not retained or
+    // used. Proactive delivery is durable and at-least-once: Runtime work is
+    // never repeated solely because this network send must be retried.
     const accessToken = await this.#accessToken(target.connectionId, state);
     try {
       const providerMessageId = await this.#openApi.sendGroup({
@@ -311,7 +241,11 @@ export class DingTalkAdapter implements ChannelAdapter {
     state: ChannelHealth["state"],
     detail: string,
   ): void {
-    const health = { state, detail, updatedAt: this.#now() };
+    const health = {
+      state,
+      detail: redactSensitiveText(detail, []),
+      updatedAt: this.#now(),
+    };
     this.#health.set(connectionId, health);
     this.#onHealth?.(connectionId, health);
   }
@@ -321,9 +255,10 @@ export class DingTalkAdapter implements ChannelAdapter {
     state: ConnectionState,
     additional: readonly string[] = [],
   ): string {
-    return String(
-      redact(errorText(error), [state.clientSecret, ...additional]),
-    );
+    return redactSensitiveText(errorText(error), [
+      state.clientSecret,
+      ...additional,
+    ]);
   }
 }
 

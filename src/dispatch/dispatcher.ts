@@ -109,6 +109,15 @@ export class Dispatcher {
       this.#leaseMs,
     );
     if (outbound === null) return;
+    const health = this.#channels.health(outbound.connectionId);
+    if (health.state !== "ready") {
+      this.#registry.deferOutbound(
+        outbound.outboundId,
+        `channel ${health.state}`,
+        now + 1_000,
+      );
+      return;
+    }
     try {
       const receipt = await this.#channels.send(
         {

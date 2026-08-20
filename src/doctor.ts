@@ -36,7 +36,10 @@ export interface DoctorReport {
   duplicateClientIds: string[];
   enabledConnections: number;
   runtime: RuntimeIdentity | { unavailable: true };
+  voxloomSourceRevision: string;
+  voxloomSourceDirty: boolean;
   runtimeSourceRevision: string;
+  runtimeSourceDirty: boolean;
   sdk: {
     dingtalkStream: string;
     dingtalkOpenApi: string;
@@ -44,7 +47,6 @@ export interface DoctorReport {
   issues: string[];
   deepVerticalLoop?: "passed" | "failed";
   runtimeMode?: "in_process";
-  sidecarProcessesStarted?: 0;
 }
 
 class DoctorChannel implements ChannelAdapter {
@@ -204,6 +206,10 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<RuntimeIdentity> {
       sessionStore: registry,
       modelGateway: new llmGateway.ScriptedCorpusGateway(turns),
     });
+    const observeMs = Number(process.env.VOXLOOM_PROCESS_TREE_OBSERVE_MS ?? "0");
+    if (Number.isSafeInteger(observeMs) && observeMs > 0 && observeMs <= 10_000) {
+      await Bun.sleep(observeMs);
+    }
     registry.createConnection({
       connectionId: "doctor-connection",
       displayName: "Doctor",
@@ -380,7 +386,10 @@ export async function runDoctor(
     duplicateClientIds,
     enabledConnections: enabledConnections.length,
     runtime,
+    voxloomSourceRevision: BUILD_INFO.voxloomSourceRevision,
+    voxloomSourceDirty: BUILD_INFO.voxloomSourceDirty,
     runtimeSourceRevision: BUILD_INFO.runtimeSourceRevision,
+    runtimeSourceDirty: BUILD_INFO.runtimeSourceDirty,
     sdk: {
       dingtalkStream: BUILD_INFO.dingtalkStreamVersion,
       dingtalkOpenApi: BUILD_INFO.dingtalkOpenApiVersion,
@@ -390,7 +399,6 @@ export async function runDoctor(
   if (deep) {
     report.deepVerticalLoop = deepPassed ? "passed" : "failed";
     report.runtimeMode = "in_process";
-    report.sidecarProcessesStarted = 0;
   }
   return report;
 }

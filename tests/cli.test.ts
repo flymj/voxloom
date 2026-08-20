@@ -115,7 +115,9 @@ test("doctor deep proves two isolated groups without live credentials", async ()
   expect(result.code).toBe(0);
   expect(report.deepVerticalLoop).toBe("passed");
   expect(report.runtimeMode).toBe("in_process");
-  expect(report.sidecarProcessesStarted).toBe(0);
+  expect(report).not.toHaveProperty("sidecarProcessesStarted");
+  expect(report.voxloomSourceRevision).toBe("development");
+  expect(report.voxloomSourceDirty).toBe(true);
   expect(report.configuredRuntimeModel).toBe("not_configured");
 });
 

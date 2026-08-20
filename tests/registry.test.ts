@@ -50,6 +50,7 @@ describe("registry", () => {
     expect(registry.acceptEvent(mentionedEvent()).inserted).toBe(true);
     expect(registry.acceptEvent(mentionedEvent()).inserted).toBe(false);
     expect(registry.count("inbox")).toBe(1);
+    expect(registry.countDuplicateDeliveries("dingtalk", "c1", "m1")).toBe(1);
   });
 
   test("rejects stale Agent mutations", () => {

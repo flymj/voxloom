@@ -14,9 +14,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
 
-import type { ChannelEvent } from "../src/domain.ts";
-import { Registry } from "../src/storage/registry.ts";
-
 interface LiveReceipt {
   schemaVersion: "voxloom.dingtalk-live.v1";
   startedAt: string;
@@ -126,29 +123,39 @@ function queryRuns(registryPath: string): LiveReceipt["runs"] {
   }
 }
 
-function replayLatestEvent(
+function latestEventProbe(
   registryPath: string,
   connectionId: string,
   conversationId: string,
-): boolean {
+): { transportEventId: string; runCount: number; duplicateCount: number } | null {
   const database = new Database(registryPath, { readonly: true, strict: true });
-  let event: ChannelEvent;
   try {
     const row = database
       .query(
-        "SELECT event_json FROM inbox WHERE connection_id=? AND conversation_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1",
+        `SELECT inbox.transport_event_id,
+                (SELECT COUNT(*) FROM runs WHERE runs.inbox_id=inbox.inbox_id) AS run_count,
+                (SELECT COUNT(*) FROM audit
+                  WHERE audit.action='inbox.duplicate_delivery'
+                    AND audit.entity_type='inbox'
+                    AND audit.entity_id=inbox.inbox_id) AS duplicate_count
+         FROM inbox
+         WHERE inbox.connection_id=? AND inbox.conversation_id=?
+         ORDER BY inbox.created_at DESC,inbox.rowid DESC LIMIT 1`,
       )
-      .get(connectionId, conversationId) as { event_json: string } | null;
-    if (row === null) return false;
-    event = JSON.parse(row.event_json) as ChannelEvent;
+      .get(connectionId, conversationId) as {
+        transport_event_id: string;
+        run_count: number;
+        duplicate_count: number;
+      } | null;
+    return row === null
+      ? null
+      : {
+          transportEventId: row.transport_event_id,
+          runCount: Number(row.run_count),
+          duplicateCount: Number(row.duplicate_count),
+        };
   } finally {
     database.close();
-  }
-  const registry = Registry.open(registryPath);
-  try {
-    return !registry.acceptEvent(event).inserted;
-  } finally {
-    registry.close();
   }
 }
 
@@ -195,6 +202,7 @@ for (const filename of ["runtime-models.json", "runtime-credentials.json"]) {
 
 const git = Bun.spawnSync(["git", "-C", projectRoot, "rev-parse", "HEAD"]);
 if (git.exitCode !== 0) throw new Error("cannot resolve VoxLoom git revision");
+const expectedVoxloomGitSha = new TextDecoder().decode(git.stdout).trim();
 const startedAt = new Date().toISOString();
 const checks: LiveReceipt["checks"] = {
   streamConnected: false,
@@ -211,7 +219,7 @@ const receipt: LiveReceipt = {
   startedAt,
   completedAt: startedAt,
   binarySha256: sha256(readFileSync(binary)),
-  voxloomGitSha: new TextDecoder().decode(git.stdout).trim(),
+  voxloomGitSha: "",
   runtime: { version: "", buildId: "", sourceRevision: "" },
   sdk: {
     dingtalkStream: "2.1.7-beta.1",
@@ -281,8 +289,18 @@ try {
   ]) as { agentId: string };
   const doctor = runJson(binary, dataDir, ["doctor"]) as {
     runtime: { version: string; buildId: string };
+    voxloomSourceRevision: string;
+    voxloomSourceDirty: boolean;
     runtimeSourceRevision: string;
+    runtimeSourceDirty: boolean;
   };
+  receipt.voxloomGitSha = doctor.voxloomSourceRevision;
+  if (doctor.voxloomSourceRevision !== expectedVoxloomGitSha) {
+    throw new Error("compiled VoxLoom revision does not match current Git HEAD");
+  }
+  if (doctor.voxloomSourceDirty || doctor.runtimeSourceDirty) {
+    throw new Error("compiled source provenance is dirty; rebuild from clean trees");
+  }
   receipt.runtime = {
     version: doctor.runtime.version,
     buildId: doctor.runtime.buildId,
@@ -376,14 +394,34 @@ try {
       bindings.find((item) => item.conversationId === conversationB)?.agentId;
 
   const runsBeforeReplay = queryRuns(registryPath).length;
-  const duplicate = replayLatestEvent(
+  const beforeReplay = latestEventProbe(
     registryPath,
     connection.connectionId,
     conversationA,
   );
+  if (beforeReplay === null || beforeReplay.runCount !== 1) {
+    throw new Error("cannot identify the group A callback/run for replay");
+  }
+  console.log(
+    "请在钉钉侧的 Stream 回调调试/重放工具中，重放群 A 刚才完全相同的回调（同一 msgId）。",
+  );
+  const replayAcknowledged = await yes(
+    "钉钉侧是否确认同一回调已重放且收到成功 ACK？",
+    prompt,
+  );
   await Bun.sleep(1_000);
+  const afterReplay = latestEventProbe(
+    registryPath,
+    connection.connectionId,
+    conversationA,
+  );
   checks.duplicateCallbackSingleRun =
-    duplicate && queryRuns(registryPath).length === runsBeforeReplay;
+    replayAcknowledged &&
+    afterReplay !== null &&
+    afterReplay.transportEventId === beforeReplay.transportEventId &&
+    afterReplay.runCount === beforeReplay.runCount &&
+    afterReplay.duplicateCount === beforeReplay.duplicateCount + 1 &&
+    queryRuns(registryPath).length === runsBeforeReplay;
 
   console.log("请暂时断开本机网络，等待钉钉 Stream 进入重连状态。");
   await prompt("网络已断开后按回车：");

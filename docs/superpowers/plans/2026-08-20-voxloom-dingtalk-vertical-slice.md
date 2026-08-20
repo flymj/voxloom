@@ -2,7 +2,12 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Build one Bun-compiled VoxLoom executable that hosts reusable Agent definitions, dynamically binds DingTalk groups, runs the selected Agent through the in-process TypeScript Flyclaw Runtime, and replies exactly once.
+**Goal:** Build one Bun-compiled VoxLoom executable that hosts reusable Agent definitions, dynamically binds DingTalk groups, runs the selected Agent once through the in-process TypeScript Flyclaw Runtime, and durably delivers its reply.
+
+> Final-audit correction (2026-08-21): DingTalk's proactive group-send API
+> does not expose a documented idempotency key. The implementation therefore
+> guarantees one Runtime run with at-least-once external delivery, rather than
+> claiming strict exactly-once reply delivery across a network crash window.
 
 **Architecture:** A Bun process owns a SQLite registry, a separate owner-only credential file, one in-process Runtime, and one DingTalk Stream client per enabled connection. DingTalk callbacks are persisted and acknowledged immediately; a lease-based dispatcher resolves the current group binding, compiles it into a generic Runtime request, persists the result, and delivers it without rerunning the Agent.
 

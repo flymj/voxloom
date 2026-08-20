@@ -49,6 +49,7 @@ export class FakeRuntime {
 
 export class FakeChannel implements ChannelAdapter {
   readonly sent: Array<{ target: SendTarget; message: OutboundMessage }> = [];
+  state: ChannelHealth["state"] = "ready";
 
   constructor(private failuresRemaining: number) {}
 
@@ -57,7 +58,7 @@ export class FakeChannel implements ChannelAdapter {
   async disconnect(): Promise<void> {}
 
   health(): ChannelHealth {
-    return { state: "ready", detail: "fixture", updatedAt: 0 };
+    return { state: this.state, detail: "fixture", updatedAt: 0 };
   }
 
   async send(target: SendTarget, message: OutboundMessage): Promise<SendReceipt> {
