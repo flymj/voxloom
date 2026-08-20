@@ -37,6 +37,40 @@ export interface WorkspaceOpenOptions {
   now?: () => number;
 }
 
+export interface StaticBundleRecord {
+  bundleId: string;
+  label: string;
+  buildId: string;
+  releaseDigest: string;
+  status: "active" | "disabled";
+  revision: number;
+  segmentCount: number;
+  importedAt: number;
+  active: boolean;
+}
+
+export interface StaticSegmentRecord {
+  segmentId: string;
+  docId: string;
+  sectionId: string;
+  segmentSet: string;
+  text: string;
+  sourceLocatorJson: string;
+  contentDigest: string;
+}
+
+interface StaticBundleRow {
+  bundle_id: string;
+  label: string;
+  build_id: string;
+  release_digest: string;
+  status: "active" | "disabled";
+  revision: number;
+  segment_count: number;
+  imported_at: number;
+  active: number;
+}
+
 interface WorkspaceMetaRow {
   schema_version: number;
   workspace_id: string;
@@ -238,6 +272,73 @@ export class WorkspaceStore {
     return Number(row.count);
   }
 
+  findStaticBundle(label: string, releaseDigest: string): StaticBundleRecord | null {
+    this.#assertOpen();
+    const row = this.#database
+      .query(
+        "SELECT * FROM static_bundles WHERE label=? AND release_digest=? ORDER BY revision DESC LIMIT 1",
+      )
+      .get(label, releaseDigest) as StaticBundleRow | null;
+    return row === null ? null : this.#bundleFromRow(row);
+  }
+
+  nextStaticBundleRevision(label: string): number {
+    this.#assertOpen();
+    const row = this.#database
+      .query("SELECT COALESCE(MAX(revision),0)+1 AS revision FROM static_bundles WHERE label=?")
+      .get(label) as { revision: number };
+    return Number(row.revision);
+  }
+
+  importStaticBundle(
+    bundle: StaticBundleRecord,
+    segments: readonly StaticSegmentRecord[],
+  ): StaticBundleRecord {
+    this.#assertOpen();
+    return this.#database.transaction(() => {
+      this.#database
+        .query("UPDATE static_bundles SET active=0 WHERE label=? AND active=1")
+        .run(bundle.label);
+      this.#database
+        .query(
+          `INSERT INTO static_bundles(
+             bundle_id,label,build_id,release_digest,status,revision,
+             segment_count,imported_at,active
+           ) VALUES(?,?,?,?,?,?,?,?,?)`,
+        )
+        .run(
+          bundle.bundleId,
+          bundle.label,
+          bundle.buildId,
+          bundle.releaseDigest,
+          bundle.status,
+          bundle.revision,
+          segments.length,
+          bundle.importedAt,
+          bundle.active ? 1 : 0,
+        );
+      const insert = this.#database.query(
+        `INSERT INTO static_segments(
+           bundle_id,segment_id,doc_id,section_id,segment_set,text,
+           source_locator_json,content_digest
+         ) VALUES(?,?,?,?,?,?,?,?)`,
+      );
+      for (const segment of segments) {
+        insert.run(
+          bundle.bundleId,
+          segment.segmentId,
+          segment.docId,
+          segment.sectionId,
+          segment.segmentSet,
+          segment.text,
+          segment.sourceLocatorJson,
+          segment.contentDigest,
+        );
+      }
+      return this.findStaticBundle(bundle.label, bundle.releaseDigest)!;
+    }).immediate();
+  }
+
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
@@ -246,5 +347,19 @@ export class WorkspaceStore {
 
   #assertOpen(): void {
     if (this.#closed) throw new Error("workspace store is closed");
+  }
+
+  #bundleFromRow(row: StaticBundleRow): StaticBundleRecord {
+    return {
+      bundleId: row.bundle_id,
+      label: row.label,
+      buildId: row.build_id,
+      releaseDigest: row.release_digest,
+      status: row.status,
+      revision: row.revision,
+      segmentCount: row.segment_count,
+      importedAt: row.imported_at,
+      active: row.active === 1,
+    };
   }
 }
