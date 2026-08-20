@@ -325,6 +325,7 @@ test("doctor deep proves two isolated groups without live credentials", async ()
   expect(report.isolatedStaticKnowledge).toBe("passed");
   expect(report.messageRetention).toBe("passed");
   expect(report.exactExpiry).toBe("passed");
+  expect(report.dynamicKnowledge).toBe("passed");
   expect(report.restartWithoutRuntimeRerun).toBe("not_run");
   expect(report.runtimeMode).toBe("in_process");
   expect(report).not.toHaveProperty("sidecarProcessesStarted");

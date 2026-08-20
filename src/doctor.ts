@@ -24,6 +24,8 @@ import { resolvePaths, type VoxLoomPaths } from "./config/paths.ts";
 import { Dispatcher } from "./dispatch/dispatcher.ts";
 import type { OutboundMessage } from "./domain.ts";
 import { tokenize } from "./knowledge/tokenizer.ts";
+import { DynamicKnowledgeService } from "./knowledge/dynamic-service.ts";
+import { KnowledgeRetriever } from "./knowledge/retriever.ts";
 import { materializeRuntimePack } from "./runtime/pack.ts";
 import { RuntimeHost, type RuntimeIdentity } from "./runtime/runtime-host.ts";
 import {
@@ -79,6 +81,7 @@ export interface DoctorReport {
   isolatedStaticKnowledge?: "passed" | "failed";
   messageRetention?: "passed" | "failed";
   exactExpiry?: "passed" | "failed";
+  dynamicKnowledge?: "passed" | "failed";
   restartFixturePrepared?: "passed" | "failed";
   restartWithoutRuntimeRerun?: "passed" | "failed" | "not_run";
   runtimeMode?: "in_process";
@@ -426,6 +429,7 @@ interface DeepVerticalLoopResult {
   isolatedStaticKnowledge: "passed";
   messageRetention: "passed";
   exactExpiry: "passed";
+  dynamicKnowledge: "passed";
 }
 
 type DoctorRestartPhase = "prepare" | "resume";
@@ -799,6 +803,25 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
       [...channel.lifecycle, ...restartedChannel.lifecycle],
       transportEventIds,
     );
+    const dynamicStore = workspaces.open(seededDirectInstallations[1]!);
+    const dynamicService = new DynamicKnowledgeService(dynamicStore);
+    const dynamicCandidate = dynamicService.propose({
+      sourceRuntimeRunId: "doctor-dynamic-run",
+      question: "doctor dynamic marker",
+      answer: "doctor dynamic marker is cobaltbadger",
+      createdAt: 20,
+    });
+    dynamicService.confirm(
+      dynamicCandidate.candidateId,
+      dynamicCandidate.revision,
+      21,
+    );
+    if (
+      new KnowledgeRetriever(dynamicStore).search("cobaltbadger").hits.length !== 1 ||
+      new KnowledgeRetriever(privateStore).search("cobaltbadger").hits.length !== 0
+    ) {
+      throw new Error("deep dynamic knowledge crossed workspace boundaries");
+    }
     const expiringStore = workspaces.open(seededDirectInstallations[0]!);
     const expiry = expiringStore.listConversationMessages()[0]!.expiresAt;
     if (
@@ -823,6 +846,7 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
       isolatedStaticKnowledge: "passed",
       messageRetention: "passed",
       exactExpiry: "passed",
+      dynamicKnowledge: "passed",
     };
   } finally {
     if (runtime !== null) await runtime.close();
@@ -1068,6 +1092,7 @@ export async function runDoctor(
   let isolatedStaticKnowledge: DoctorReport["isolatedStaticKnowledge"];
   let messageRetention: DoctorReport["messageRetention"];
   let exactExpiry: DoctorReport["exactExpiry"];
+  let dynamicKnowledge: DoctorReport["dynamicKnowledge"];
   let restartFixturePrepared: DoctorReport["restartFixturePrepared"];
   let restartWithoutRuntimeRerun: DoctorReport["restartWithoutRuntimeRerun"];
   const restartPhase = process.env.VOXLOOM_DOCTOR_RESTART_PHASE;
@@ -1104,6 +1129,7 @@ export async function runDoctor(
       isolatedStaticKnowledge = deepResult.isolatedStaticKnowledge;
       messageRetention = deepResult.messageRetention;
       exactExpiry = deepResult.exactExpiry;
+      dynamicKnowledge = deepResult.dynamicKnowledge;
     } catch (error) {
       runtimeOutputProjection = "failed";
       messageLifecycle = "failed";
@@ -1115,6 +1141,7 @@ export async function runDoctor(
       isolatedStaticKnowledge = "failed";
       messageRetention = "failed";
       exactExpiry = "failed";
+      dynamicKnowledge = "failed";
       issues.push(
         `deep vertical loop failed: ${error instanceof Error ? error.message : String(error)}`,
       );
@@ -1171,6 +1198,7 @@ export async function runDoctor(
       report.isolatedStaticKnowledge = isolatedStaticKnowledge ?? "failed";
       report.messageRetention = messageRetention ?? "failed";
       report.exactExpiry = exactExpiry ?? "failed";
+      report.dynamicKnowledge = dynamicKnowledge ?? "failed";
       report.restartWithoutRuntimeRerun = "not_run";
     } else if (restartPhase === "prepare") {
       report.restartFixturePrepared = restartFixturePrepared ?? "failed";
