@@ -535,6 +535,8 @@ describe("registry", () => {
       instructionRevision: 1,
       repositoryId: "repository-1",
       runtimeSessionId: "session-1",
+      requestedCapabilitiesDigest: "sha256:capabilities",
+      repositoryRootDigest: "sha256:root",
       createdAt: 10,
     };
 

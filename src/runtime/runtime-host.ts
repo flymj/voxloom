@@ -1,4 +1,5 @@
-import { mkdirSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 
 import {
@@ -23,9 +24,22 @@ export interface GenericRunInput {
   sessionScopeId: string;
   workspaceId: string;
   instructionRevision: number;
+  requestedCapabilities: readonly RuntimeCapability[];
+  repositoryRoot?: string;
   instructions: string[];
   modelId: string;
   message: string;
+}
+
+export type RuntimeCapability = "read" | "write";
+
+export interface IntentPreview {
+  correlationId: string;
+  selectedCapability: "assistant" | "coding";
+  intent: string;
+  workflow: string;
+  confidence: number;
+  requiresWrite: boolean;
 }
 
 export interface RuntimeRunResult {
@@ -147,6 +161,29 @@ function rpcError(response: RpcResponse, method: string): Error {
   return new Error(`${method} failed (${code}): ${message}`);
 }
 
+function digest(value: string): string {
+  return `sha256:${createHash("sha256").update(value, "utf8").digest("hex")}`;
+}
+
+function requestedCapabilities(
+  input: readonly RuntimeCapability[],
+): readonly RuntimeCapability[] {
+  if (
+    input.length === 1 &&
+    input[0] === "read"
+  ) {
+    return ["read"];
+  }
+  if (
+    input.length === 2 &&
+    input[0] === "read" &&
+    input[1] === "write"
+  ) {
+    return ["read", "write"];
+  }
+  throw new Error("Runtime capabilities must be read or read+write");
+}
+
 export class RuntimeHost {
   readonly #handle: inProcess.InProcessRuntimeHandle;
   readonly #paths: VoxLoomPaths;
@@ -248,6 +285,36 @@ export class RuntimeHost {
     };
   }
 
+  async resolveIntent(input: {
+    correlationId: string;
+    message: string;
+  }): Promise<IntentPreview> {
+    if (this.#closed) throw new Error("VoxLoom RuntimeHost is closed");
+    const correlationId = input.correlationId.trim();
+    const message = input.message.trim();
+    if (correlationId === "") throw new Error("intent correlationId is required");
+    if (message === "") throw new Error("intent message is required");
+    const result = await this.#dispatchResult("runtime.coding.resolve_intent", {
+      contract_version: sessionManager.AGENT_RUN_CODING_CONTRACT_VERSION,
+      message,
+    });
+    const decision = record(result.decision, "intent decision");
+    const intent = requiredText(decision.intent, "intent");
+    const workflow = requiredText(decision.workflow, "intent workflow");
+    const confidence = requiredNumber(decision.confidence, "intent confidence");
+    if (typeof decision.requires_write !== "boolean") {
+      throw new Error("Runtime returned an invalid intent requires_write");
+    }
+    return {
+      correlationId,
+      selectedCapability: workflow === "conversation" ? "assistant" : "coding",
+      intent,
+      workflow,
+      confidence,
+      requiresWrite: decision.requires_write,
+    };
+  }
+
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
@@ -261,32 +328,80 @@ export class RuntimeHost {
   }
 
   async #ensureSession(input: GenericRunInput): Promise<RuntimeSessionRecord> {
+    const capabilities = requestedCapabilities(input.requestedCapabilities);
+    const capabilitiesDigest = digest(JSON.stringify(capabilities));
+    const workspaceId = safeSegment(input.workspaceId, "workspaceId");
+    const assistantRoot = join(this.#paths.workspacesDir, workspaceId, "runtime-root");
+    let runtimeRoot: string;
+    if (capabilities.includes("write")) {
+      const requestedRoot = input.repositoryRoot?.trim() ?? "";
+      if (requestedRoot === "") {
+        throw new Error("write Runtime session requires an authorized repository root");
+      }
+      runtimeRoot = realpathSync(requestedRoot);
+    } else {
+      if (input.repositoryRoot !== undefined) {
+        throw new Error("assistant Runtime session cannot override its repository root");
+      }
+      mkdirSync(assistantRoot, { recursive: true });
+      runtimeRoot = realpathSync(assistantRoot);
+    }
+    const rootDigest = digest(runtimeRoot);
     const existing = this.#sessionStore.getRuntimeSession(
       input.sessionScopeId,
       input.instructionRevision,
     );
-    if (existing !== null) return existing;
+    if (existing !== null) {
+      if (
+        existing.requestedCapabilitiesDigest !== capabilitiesDigest ||
+        existing.repositoryRootDigest !== rootDigest
+      ) {
+        throw new Error("Runtime session authority mismatch");
+      }
+      return existing;
+    }
 
-    const workspaceId = safeSegment(input.workspaceId, "workspaceId");
-    const runtimeRoot = join(this.#paths.workspacesDir, workspaceId, "runtime-root");
-    mkdirSync(runtimeRoot, { recursive: true });
     const registered = await this.#dispatchResult(
       "runtime.coding.register_repository",
       { path: runtimeRoot },
     );
     const repository = record(registered.repository, "registered repository");
     const repositoryId = requiredText(repository.repository_id, "repository_id");
+    if (capabilities.includes("write")) {
+      await this.#dispatchResult("runtime.coding.set_repository_write_eligibility", {
+        repository_id: repositoryId,
+        enabled: true,
+      });
+    }
     const created = await this.#dispatchResult("runtime.coding.create_session", {
       repository_id: repositoryId,
       contract_version: sessionManager.AGENT_RUN_CODING_CONTRACT_VERSION,
-      requested_capabilities: ["read"],
+      requested_capabilities: capabilities,
+      approval_mode: capabilities.includes("write")
+        ? "full_access"
+        : "request_approval",
+      default_model_id: input.modelId,
     });
     const runtimeSession = record(created.session, "created session");
+    const capabilityDefaults = runtimeSession.capability_defaults;
+    const expectedDefaults = capabilities.includes("write")
+      ? ["read", "write", "managed_command", "local_git"]
+      : ["read"];
+    if (
+      !Array.isArray(capabilityDefaults) ||
+      JSON.stringify(capabilityDefaults) !== JSON.stringify(expectedDefaults)
+    ) {
+      throw new Error(
+        `Runtime created a session with unexpected capabilities: ${JSON.stringify(capabilityDefaults)}`,
+      );
+    }
     return this.#sessionStore.recordRuntimeSession({
       sessionScopeId: input.sessionScopeId,
       instructionRevision: input.instructionRevision,
       repositoryId,
       runtimeSessionId: requiredText(runtimeSession.session_id, "session_id"),
+      requestedCapabilitiesDigest: capabilitiesDigest,
+      repositoryRootDigest: rootDigest,
       createdAt: Date.now(),
     });
   }
@@ -316,6 +431,9 @@ export class RuntimeHost {
       host_id: "voxloom",
       requested_mode: "auto",
       intent_mode: "auto",
+      access_mode: input.requestedCapabilities.includes("write")
+        ? "controlled_write"
+        : "read_only",
       instructions: input.instructions,
       negotiated_protocol_capabilities: [
         ...contracts.RUNTIME_INTENT_CAPABILITIES,

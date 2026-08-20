@@ -728,8 +728,8 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
       installation === null
         ? null
         : registry.getRuntimeSession(
-            installation.installationId,
-            installation.revision,
+            `${installation.installationId}:foreground:${installation.revision}`,
+            registry.resolveInstallationAgent(installation)?.revision ?? 0,
           ),
     );
     const deepChecks = {
@@ -763,11 +763,15 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
         JSON.stringify(runBeforeRestart),
       privateKnowledgeVisible:
         runtimeInstructions
-          .get(seededDirectInstallations[0]!.installationId)?.[1]
+          .get(
+            `${seededDirectInstallations[0]!.installationId}:foreground:${seededDirectInstallations[0]!.revision}`,
+          )?.[1]
           ?.includes("amberdoctor") === true,
       privateKnowledgeIsolated:
         runtimeInstructions
-          .get(seededDirectInstallations[1]!.installationId)?.[1]
+          .get(
+            `${seededDirectInstallations[1]!.installationId}:foreground:${seededDirectInstallations[1]!.revision}`,
+          )?.[1]
           ?.includes("amberdoctor") === false,
       retainedPerDirect:
         seededDirectInstallations.every(

@@ -314,9 +314,11 @@ export class Dispatcher {
         const result = await this.#runtime.run(
           {
             correlationId: inbox.inboxId,
-            sessionScopeId: installation.installationId,
+            sessionScopeId:
+              `${installation.installationId}:foreground:${installation.revision}`,
             workspaceId: installation.workspaceId,
-            instructionRevision: installation.revision,
+            instructionRevision: agent.revision,
+            requestedCapabilities: ["read"],
             instructions:
               knowledgeInstruction === null
                 ? [agent.instructions]

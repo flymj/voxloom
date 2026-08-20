@@ -149,6 +149,7 @@ test(
         sessionScopeId: "scope-1",
         workspaceId: "workspace-1",
         instructionRevision: 1,
+        requestedCapabilities: ["read"],
         instructions: ["Be concise."],
         modelId: "fixture:model",
         message: "你好",
@@ -176,6 +177,7 @@ test(
         sessionScopeId: "scope-1",
         workspaceId: "workspace-1",
         instructionRevision: 1,
+        requestedCapabilities: ["read"],
         instructions: ["Be concise."],
         modelId: "fixture:model",
         message: "你好",
@@ -188,11 +190,15 @@ test(
       expect(replayedOutput.map((event) => event.kind)).toEqual(["delta", "accepted"]);
       expect(replayed.resultText).toBe(first.resultText);
 
+      const codingRoot = join(root, "authorized-code");
+      mkdirSync(codingRoot);
       const second = await host.run({
         correlationId: "event-2",
         sessionScopeId: "scope-2",
         workspaceId: "workspace-2",
         instructionRevision: 1,
+        requestedCapabilities: ["read", "write"],
+        repositoryRoot: codingRoot,
         instructions: ["Be concise."],
         modelId: "fixture:model",
         message: "你好",
@@ -201,10 +207,67 @@ test(
       expect(first.resultText).toBe("你好，我是 VoxLoom。");
       expect(second.runtimeSessionId).not.toBe(first.runtimeSessionId);
       expect(registry.count("runtime_sessions")).toBe(2);
+      expect(
+        registry.getRuntimeSession("scope-1", 1)?.requestedCapabilitiesDigest,
+      ).toBe("sha256:8a2d0b87e8c712cc8e06c5c3f8de5e7f9dc8edcca03079a7aec0cb6436294927");
+      expect(
+        registry.getRuntimeSession("scope-2", 1)?.requestedCapabilitiesDigest,
+      ).not.toBe(registry.getRuntimeSession("scope-1", 1)?.requestedCapabilitiesDigest);
+      expect(registry.getRuntimeSession("scope-2", 1)?.repositoryRootDigest).toMatch(
+        /^sha256:[0-9a-f]{64}$/,
+      );
       const requests = JSON.stringify(gateway.requests);
       expect(requests).not.toContain("conversationId");
       expect(requests).not.toContain("connectionId");
       expect(requests).not.toContain("agentId");
+      expect(gateway.requests[2]?.tool_schemas).toEqual([]);
+      for (const forbidden of [
+        "agent_task.spawn",
+        "shell",
+        "git.push",
+        "filesystem.write",
+        "deploy",
+      ]) {
+        const assistantRequests = JSON.stringify(
+          gateway.requests.slice(0, 3).map((request) => request.tool_schemas),
+        );
+        expect(assistantRequests).not.toContain(forbidden);
+      }
+
+      expect(
+        await host.resolveIntent({
+          correlationId: "preview-1",
+          message: "请修改 README 并运行测试",
+        }),
+      ).toMatchObject({
+        selectedCapability: "coding",
+        workflow: "implement",
+        requiresWrite: true,
+      });
+      expect(
+        await host.resolveIntent({
+          correlationId: "preview-2",
+          message: "你好",
+        }),
+      ).toMatchObject({
+        selectedCapability: "assistant",
+        workflow: "conversation",
+        requiresWrite: false,
+      });
+
+      await expect(
+        host.run({
+          correlationId: "event-mismatch",
+          sessionScopeId: "scope-1",
+          workspaceId: "workspace-1",
+          instructionRevision: 1,
+          requestedCapabilities: ["read", "write"],
+          repositoryRoot: codingRoot,
+          instructions: ["Be concise."],
+          modelId: "fixture:model",
+          message: "你好",
+        }),
+      ).rejects.toThrow("Runtime session authority mismatch");
     } finally {
       await host.close();
       registry.close();

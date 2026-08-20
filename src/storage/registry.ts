@@ -23,7 +23,7 @@ import {
   type RunReceipt,
 } from "../domain.ts";
 
-const SCHEMA_VERSION = 5;
+const SCHEMA_VERSION = 6;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS schema_meta(
   singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -131,6 +131,8 @@ CREATE TABLE IF NOT EXISTS runtime_sessions(
   instruction_revision INTEGER NOT NULL,
   repository_id TEXT NOT NULL,
   runtime_session_id TEXT NOT NULL,
+  requested_capabilities_digest TEXT NOT NULL,
+  repository_root_digest TEXT NOT NULL,
   created_at INTEGER NOT NULL,
   PRIMARY KEY(session_scope_id, instruction_revision)
 );
@@ -230,6 +232,8 @@ export interface RuntimeSessionRecord {
   instructionRevision: number;
   repositoryId: string;
   runtimeSessionId: string;
+  requestedCapabilitiesDigest: string;
+  repositoryRootDigest: string;
   createdAt: number;
 }
 
@@ -332,6 +336,8 @@ interface RuntimeSessionRow {
   instruction_revision: number;
   repository_id: string;
   runtime_session_id: string;
+  requested_capabilities_digest: string;
+  repository_root_digest: string;
   created_at: number;
 }
 
@@ -499,6 +505,8 @@ function runtimeSessionFromRow(row: RuntimeSessionRow): RuntimeSessionRecord {
     instructionRevision: row.instruction_revision,
     repositoryId: row.repository_id,
     runtimeSessionId: row.runtime_session_id,
+    requestedCapabilitiesDigest: row.requested_capabilities_digest,
+    repositoryRootDigest: row.repository_root_digest,
     createdAt: row.created_at,
   };
 }
@@ -552,7 +560,7 @@ function safeErrorDetail(error: string): string {
 
 function addColumnIfMissing(
   db: Database,
-  table: "agents" | "connections" | "installations",
+  table: "agents" | "connections" | "installations" | "runtime_sessions",
   column: string,
   definition: string,
 ): void {
@@ -642,6 +650,21 @@ export class Registry {
             FROM agents;
           `);
           current = 5;
+        }
+        if (current === 5) {
+          addColumnIfMissing(
+            db,
+            "runtime_sessions",
+            "requested_capabilities_digest",
+            "TEXT NOT NULL DEFAULT ''",
+          );
+          addColumnIfMissing(
+            db,
+            "runtime_sessions",
+            "repository_root_digest",
+            "TEXT NOT NULL DEFAULT ''",
+          );
+          current = 6;
         }
         if (current !== version.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
@@ -1667,13 +1690,18 @@ export class Registry {
       }
       this.db
         .query(
-          "INSERT INTO runtime_sessions(session_scope_id,instruction_revision,repository_id,runtime_session_id,created_at) VALUES(?,?,?,?,?)",
+          `INSERT INTO runtime_sessions(
+             session_scope_id,instruction_revision,repository_id,runtime_session_id,
+             requested_capabilities_digest,repository_root_digest,created_at
+           ) VALUES(?,?,?,?,?,?,?)`,
         )
         .run(
           record.sessionScopeId,
           record.instructionRevision,
           record.repositoryId,
           record.runtimeSessionId,
+          record.requestedCapabilitiesDigest,
+          record.repositoryRootDigest,
           record.createdAt,
         );
       return record;
