@@ -61,6 +61,43 @@ function inspectDescendants(
   return descendants;
 }
 
+async function reserveLoopbackPort(): Promise<number> {
+  const reservation = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: () => new Response("reserved"),
+  });
+  const port = reservation.port;
+  await reservation.stop(true);
+  if (typeof port !== "number" || port < 1) {
+    throw new Error("cannot reserve a loopback port for the compiled console");
+  }
+  return port;
+}
+
+async function readConsoleOpenUrl(
+  stdout: ReadableStream<Uint8Array>,
+): Promise<string> {
+  const reader = stdout.getReader();
+  const decoder = new TextDecoder();
+  let buffered = "";
+  try {
+    while (true) {
+      const chunk = await reader.read();
+      if (chunk.done) throw new Error("compiled console closed before startup");
+      buffered += decoder.decode(chunk.value, { stream: true });
+      const newline = buffered.indexOf("\n");
+      if (newline === -1) continue;
+      const line = buffered.slice(0, newline).trim();
+      const match = line.match(/^VoxLoom console: (http:\/\/[^\s]+)$/u);
+      if (match === null) throw new Error("compiled console startup output is invalid");
+      return match[1]!;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 const init = Bun.spawnSync(
   [binary, "--data-dir", join(root, "data"), "init", "--json"],
   { cwd: sourceFreeCwd, env: environment },
@@ -160,6 +197,163 @@ if (
   );
 }
 
+const consolePort = await reserveLoopbackPort();
+const consoleProcess = Bun.spawn(
+  [
+    binary,
+    "--data-dir",
+    join(root, "console-data"),
+    "console",
+    "--port",
+    String(consolePort),
+  ],
+  {
+    cwd: sourceFreeCwd,
+    env: environment,
+    stdout: "pipe",
+    stderr: "pipe",
+  },
+);
+const consoleStderrPromise = new Response(consoleProcess.stderr).text();
+const consoleObservedDescendants = new Map<
+  number,
+  { command: string; sampleCount: number }
+>();
+let consoleProcessTreeSamples = 0;
+let consoleEvidence: {
+  htmlLoaded: boolean;
+  localizedWorkbench: boolean;
+  apiAuthenticated: boolean;
+  createdRevision: number;
+  updatedRevision: number;
+};
+try {
+  const startupTimeout = setTimeout(() => consoleProcess.kill("SIGKILL"), 5_000);
+  const openUrl = await readConsoleOpenUrl(consoleProcess.stdout);
+  clearTimeout(startupTimeout);
+  const parsedOpenUrl = new URL(openUrl);
+  const consoleToken = new URLSearchParams(parsedOpenUrl.hash.slice(1)).get("token");
+  if (
+    parsedOpenUrl.hostname !== "127.0.0.1" ||
+    parsedOpenUrl.port !== String(consolePort) ||
+    consoleToken === null ||
+    consoleToken.length < 16
+  ) {
+    throw new Error("compiled console open URL is invalid");
+  }
+  const origin = parsedOpenUrl.origin;
+  const pageResponse = await fetch(origin);
+  const html = await pageResponse.text();
+  if (
+    pageResponse.status !== 200 ||
+    pageResponse.headers.get("content-security-policy")?.includes(
+        "default-src 'self'",
+      ) !== true ||
+    !html.includes("渠道与会话") ||
+    html.includes(consoleToken)
+  ) {
+    throw new Error("compiled console HTML gate failed");
+  }
+  const authorization = { authorization: `Bearer ${consoleToken}` };
+  const overviewResponse = await fetch(`${origin}/api/admin/v1/overview`, {
+    headers: authorization,
+  });
+  if (overviewResponse.status !== 200) {
+    throw new Error("compiled console API authentication failed");
+  }
+  const mutationHeaders = {
+    ...authorization,
+    origin,
+    "content-type": "application/json",
+  };
+  const createdResponse = await fetch(`${origin}/api/admin/v1/agents`, {
+    method: "POST",
+    headers: mutationHeaders,
+    body: JSON.stringify({
+      displayName: "Compiled Console Agent",
+      modelId: "fixture:model",
+      instructions: "Verify the embedded administration console.",
+      capabilityPacks: ["assistant", "coding"],
+    }),
+  });
+  const created = await createdResponse.json() as {
+    agentId?: unknown;
+    revision?: unknown;
+  };
+  if (
+    createdResponse.status !== 201 ||
+    typeof created.agentId !== "string" ||
+    typeof created.revision !== "number"
+  ) {
+    throw new Error("compiled console Agent creation failed");
+  }
+  const updatedResponse = await fetch(
+    `${origin}/api/admin/v1/agents/${created.agentId}`,
+    {
+      method: "PATCH",
+      headers: mutationHeaders,
+      body: JSON.stringify({
+        expectedRevision: created.revision,
+        displayName: "Compiled Console Agent Updated",
+      }),
+    },
+  );
+  const updated = await updatedResponse.json() as {
+    displayName?: unknown;
+    revision?: unknown;
+  };
+  if (
+    updatedResponse.status !== 200 ||
+    updated.displayName !== "Compiled Console Agent Updated" ||
+    updated.revision !== created.revision + 1
+  ) {
+    throw new Error("compiled console revision update failed");
+  }
+  for (let sample = 0; sample < 12; sample += 1) {
+    for (const descendant of inspectDescendants(consoleProcess.pid)) {
+      const observed = consoleObservedDescendants.get(descendant.pid);
+      consoleObservedDescendants.set(descendant.pid, {
+        command: descendant.command,
+        sampleCount: (observed?.sampleCount ?? 0) + 1,
+      });
+    }
+    consoleProcessTreeSamples += 1;
+    await Bun.sleep(20);
+  }
+  consoleEvidence = {
+    htmlLoaded: true,
+    localizedWorkbench: true,
+    apiAuthenticated: true,
+    createdRevision: created.revision,
+    updatedRevision: updated.revision,
+  };
+  consoleProcess.kill("SIGTERM");
+  const consoleExit = await consoleProcess.exited;
+  const consoleStderr = await consoleStderrPromise;
+  if (consoleExit !== 0) {
+    throw new Error(consoleStderr || "compiled console did not stop cleanly");
+  }
+} catch (error) {
+  if (consoleProcess.exitCode === null) consoleProcess.kill("SIGKILL");
+  await consoleProcess.exited;
+  throw error;
+}
+const consoleObserved = [...consoleObservedDescendants.values()];
+const consoleForbiddenDescendants = consoleObserved.filter((item) =>
+  /(?:^|[/\\(])python(?:\d+(?:\.\d+)*)?\)?$|flyclaw.*sidecar|sidecar-process/iu.test(
+    item.command,
+  )
+);
+if (
+  consoleProcessTreeSamples < 1 ||
+  consoleObserved.length !== 0 ||
+  consoleForbiddenDescendants.length !== 0
+) {
+  throw new Error(
+    `compiled console process-tree gate failed: ${JSON.stringify({ consoleProcessTreeSamples, consoleObserved, consoleForbiddenDescendants })}`,
+  );
+}
+
 console.log(
   JSON.stringify({
     status: "passed",
@@ -175,5 +369,11 @@ console.log(
     observedDescendants: observed,
     forbiddenDescendants,
     persistentDescendants,
+    administrationConsole: {
+      ...consoleEvidence,
+      processTreeSamples: consoleProcessTreeSamples,
+      observedDescendants: consoleObserved,
+      forbiddenDescendants: consoleForbiddenDescendants,
+    },
   }),
 );
