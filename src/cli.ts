@@ -11,7 +11,6 @@ import { runDoctor } from "./doctor.ts";
 import { KnowledgeImportService } from "./knowledge/import-service.ts";
 import { KnowledgeRetriever } from "./knowledge/retriever.ts";
 import { DynamicKnowledgeService } from "./knowledge/dynamic-service.ts";
-import { CodingTaskService } from "./coding/task-service.ts";
 import type { CodingTaskStatus } from "./coding/task-model.ts";
 import {
   CredentialStore,
@@ -21,6 +20,7 @@ import {
 import { Registry } from "./storage/registry.ts";
 import type { InstallationBindingOptions } from "./storage/registry.ts";
 import { WorkspaceManager } from "./workspaces/workspace-manager.ts";
+import { AdminService } from "./admin/admin-service.ts";
 
 export interface CliResult {
   code: number;
@@ -240,7 +240,7 @@ async function readMaskedSecret(): Promise<string | null> {
 }
 
 async function agentCommand(
-  registry: Registry,
+  admin: AdminService,
   args: readonly string[],
   json: boolean,
 ): Promise<CliResult> {
@@ -257,18 +257,18 @@ async function agentCommand(
     if (capabilities !== undefined) input.capabilityPacks = capabilities;
     if (limits !== undefined) input.limits = limits;
     return success(
-      registry.createAgent(input),
+      admin.createAgent(input),
       json,
     );
   }
   if (action === "list") {
     parseOptions(args.slice(1), []);
-    return success(registry.listAgents(), json);
+    return success(admin.listAgents(), json);
   }
   if (action === "show") {
     const options = parseOptions(args.slice(1), ["--agent"]);
     return success(
-      registry.getAgent(required(options, "--agent")) ?? notFound("Agent"),
+      admin.agent(required(options, "--agent")),
       json,
     );
   }
@@ -290,7 +290,7 @@ async function agentCommand(
     if (capabilities !== undefined) patch.capabilityPacks = capabilities;
     if (limits !== undefined) patch.limits = limits;
     return success(
-      registry.updateAgent(
+      admin.updateAgent(
         required(options, "--agent"),
         integer(options, "--expected-revision")!,
         patch,
@@ -301,7 +301,7 @@ async function agentCommand(
   if (action === "enable" || action === "disable") {
     const options = parseOptions(args.slice(1), ["--agent", "--expected-revision"]);
     return success(
-      registry.setAgentEnabled(
+      admin.setAgentEnabled(
         required(options, "--agent"),
         action === "enable",
         integer(options, "--expected-revision")!,
@@ -313,8 +313,7 @@ async function agentCommand(
 }
 
 async function channelCommand(
-  registry: Registry,
-  credentials: CredentialStore,
+  admin: AdminService,
   args: readonly string[],
   json: boolean,
   knownSecrets: string[],
@@ -323,9 +322,6 @@ async function channelCommand(
   if (action === "add") {
     const options = parseOptions(args.slice(1), ["--name", "--client-id", "--robot-code"]);
     const clientId = required(options, "--client-id");
-    if (registry.listConnections().some((item) => item.clientId === clientId)) {
-      throw new Error("DingTalk ClientID already exists");
-    }
     const injected = readInjectedDingTalkSecret();
     delete process.env.VOXLOOM_DINGTALK_CLIENT_SECRET;
     const secret = injected ?? (await readMaskedSecret());
@@ -335,30 +331,24 @@ async function channelCommand(
       );
     }
     knownSecrets.push(secret);
-    const connectionId = crypto.randomUUID();
-    const secretRef = `dingtalk/${connectionId}`;
-    const secretGeneration = credentials.putDingTalkSecret(secretRef, secret);
     return success(
-      registry.createConnection({
-        connectionId,
+      admin.createChannel({
         displayName: required(options, "--name"),
         clientId,
         robotCode: required(options, "--robot-code"),
-        secretRef,
-        secretGeneration,
+        clientSecret: secret,
       }),
       json,
     );
   }
   if (action === "list" || action === "status") {
     parseOptions(args.slice(1), []);
-    return success(registry.listConnections(), json);
+    return success(admin.listChannels(), json);
   }
   if (action === "show") {
     const options = parseOptions(args.slice(1), ["--connection"]);
     return success(
-      registry.getConnection(required(options, "--connection")) ??
-        notFound("Channel connection"),
+      admin.channel(required(options, "--connection")),
       json,
     );
   }
@@ -368,7 +358,7 @@ async function channelCommand(
       "--expected-revision",
     ]);
     return success(
-      registry.setConnectionEnabled(
+      admin.setChannelEnabled(
         required(options, "--connection"),
         action === "enable",
         integer(options, "--expected-revision")!,
@@ -405,31 +395,27 @@ async function channelCommand(
       );
     }
     const connectionId = required(options, "--connection");
-    const current = registry.getConnection(connectionId) ??
-      notFound("Channel connection");
+    const current = admin.channel(connectionId);
     return success(
-      registry.configureConnection(
+      admin.configureChannel({
         connectionId,
-        {
-          defaultAgentId: options.flags.has("--clear-default-agent")
-            ? null
-            : options.values.get("--default-agent") ?? current.defaultAgentId,
-          streamingCardTemplateId: options.flags.has("--clear-streaming-card-template")
-            ? null
-            : options.values.get("--streaming-card-template-id") ??
-              current.streamingCardTemplateId,
-          streamingCardContentKey:
-            options.values.get("--streaming-card-content-key") ??
-            current.streamingCardContentKey,
-          reactionEmotionId:
-            options.values.get("--reaction-emotion-id") ??
-            current.reactionEmotionId,
-          reactionBackgroundId:
-            options.values.get("--reaction-background-id") ??
-            current.reactionBackgroundId,
-        },
-        integer(options, "--expected-revision")!,
-      ),
+        expectedRevision: integer(options, "--expected-revision")!,
+        defaultAgentId: options.flags.has("--clear-default-agent")
+          ? null
+          : options.values.get("--default-agent") ?? current.defaultAgentId,
+        streamingCardTemplateId: options.flags.has("--clear-streaming-card-template")
+          ? null
+          : options.values.get("--streaming-card-template-id") ??
+            current.streamingCardTemplateId,
+        streamingCardContentKey:
+          options.values.get("--streaming-card-content-key") ??
+          current.streamingCardContentKey,
+        reactionEmotionId:
+          options.values.get("--reaction-emotion-id") ?? current.reactionEmotionId,
+        reactionBackgroundId:
+          options.values.get("--reaction-background-id") ??
+          current.reactionBackgroundId,
+      }),
       json,
     );
   }
@@ -437,7 +423,7 @@ async function channelCommand(
 }
 
 async function codingWorkspaceCommand(
-  registry: Registry,
+  admin: AdminService,
   args: readonly string[],
   json: boolean,
 ): Promise<CliResult> {
@@ -445,7 +431,7 @@ async function codingWorkspaceCommand(
   if (action === "add") {
     const options = parseOptions(args.slice(1), ["--name", "--path"]);
     return success(
-      registry.createCodingWorkspace({
+      admin.createCodingWorkspace({
         displayName: required(options, "--name"),
         rootPath: required(options, "--path"),
       }),
@@ -454,13 +440,12 @@ async function codingWorkspaceCommand(
   }
   if (action === "list") {
     parseOptions(args.slice(1), []);
-    return success(registry.listCodingWorkspaces(), json);
+    return success(admin.listCodingWorkspaces(), json);
   }
   if (action === "show") {
     const options = parseOptions(args.slice(1), ["--coding-workspace"]);
     return success(
-      registry.getCodingWorkspace(required(options, "--coding-workspace")) ??
-        notFound("Coding workspace"),
+      admin.codingWorkspace(required(options, "--coding-workspace")),
       json,
     );
   }
@@ -470,7 +455,7 @@ async function codingWorkspaceCommand(
       "--expected-revision",
     ]);
     return success(
-      registry.setCodingWorkspaceEnabled(
+      admin.setCodingWorkspaceEnabled(
         required(options, "--coding-workspace"),
         action === "enable",
         integer(options, "--expected-revision")!,
@@ -510,24 +495,23 @@ function bindingOptions(
 }
 
 async function conversationCommand(
-  registry: Registry,
+  admin: AdminService,
   args: readonly string[],
   json: boolean,
 ): Promise<CliResult> {
   const action = args[0] ?? "";
   if (action === "discovered") {
     parseOptions(args.slice(1), []);
-    return success(registry.listDiscovered(), json);
+    return success(admin.listDiscoveredConversations(), json);
   }
   if (action === "list") {
     parseOptions(args.slice(1), []);
-    return success(registry.listInstallations(), json);
+    return success(admin.listInstallations(), json);
   }
   if (action === "show") {
     const options = parseOptions(args.slice(1), ["--installation"]);
     return success(
-      registry.getInstallation(required(options, "--installation")) ??
-        notFound("Conversation installation"),
+      admin.installation(required(options, "--installation")),
       json,
     );
   }
@@ -544,13 +528,16 @@ async function conversationCommand(
     const binding = bindingOptions(options, true);
     binding.codingWorkspaceId = options.values.get("--coding-workspace") ?? null;
     return success(
-      registry.bindGroup(
-        required(options, "--connection"),
-        required(options, "--conversation"),
-        required(options, "--agent"),
-        integer(options, "--expected-revision", false),
-        binding,
-      ),
+      admin.bindInstallation({
+        connectionId: required(options, "--connection"),
+        conversationId: required(options, "--conversation"),
+        agentId: required(options, "--agent"),
+        agentRevisionPolicy:
+          binding.agentRevisionPolicy ?? "follow_latest",
+        pinnedAgentRevision: binding.pinnedAgentRevision ?? null,
+        codingWorkspaceId: binding.codingWorkspaceId ?? null,
+        expectedRevision: integer(options, "--expected-revision", false),
+      }),
       json,
     );
   }
@@ -560,8 +547,9 @@ async function conversationCommand(
       "--expected-revision",
     ]);
     return success(
-      registry.unbindGroup(
+      admin.setInstallationState(
         required(options, "--installation"),
+        "unbind",
         integer(options, "--expected-revision")!,
       ),
       json,
@@ -571,7 +559,7 @@ async function conversationCommand(
 }
 
 async function installationCommand(
-  registry: Registry,
+  admin: AdminService,
   args: readonly string[],
   json: boolean,
 ): Promise<CliResult> {
@@ -583,12 +571,11 @@ async function installationCommand(
     ]);
     const installationId = required(options, "--installation");
     const expectedRevision = integer(options, "--expected-revision")!;
-    const result =
-      action === "pause"
-        ? registry.pauseInstallation(installationId, expectedRevision)
-        : action === "resume"
-          ? registry.resumeInstallation(installationId, expectedRevision)
-          : registry.unbindInstallation(installationId, expectedRevision);
+    const result = admin.setInstallationState(
+      installationId,
+      action,
+      expectedRevision,
+    );
     return success(result, json);
   }
   if (action === "rebind") {
@@ -617,12 +604,12 @@ async function installationCommand(
       binding.codingWorkspaceId = options.values.get("--coding-workspace")!;
     }
     return success(
-      registry.rebindInstallation(
-        required(options, "--installation"),
-        required(options, "--agent"),
-        integer(options, "--expected-revision")!,
-        binding,
-      ),
+      admin.rebindInstallation({
+        installationId: required(options, "--installation"),
+        agentId: required(options, "--agent"),
+        expectedRevision: integer(options, "--expected-revision")!,
+        ...binding,
+      }),
       json,
     );
   }
@@ -847,34 +834,8 @@ function taskState(options: ParsedOptions): CodingTaskStatus | null {
   return raw as CodingTaskStatus;
 }
 
-function taskStateFromSchedule(status: string): CodingTaskStatus {
-  if (status === "retry") return "queued";
-  if (status === "cancel_requested") return "cancelling";
-  if (CODING_TASK_STATES.has(status as CodingTaskStatus)) {
-    return status as CodingTaskStatus;
-  }
-  throw new Error("coding task schedule has an invalid state");
-}
-
-function taskContext(
-  registry: Registry,
-  workspaces: WorkspaceManager,
-  taskId: string,
-) {
-  const schedule = registry.getCodingTaskSchedule(taskId) ?? notFound("Coding task");
-  const installation = registry.getInstallation(schedule.installationId) ??
-    notFound("Conversation installation");
-  const store = workspaces.open(installation);
-  const task = store.getCodingTask(taskId) ?? notFound("Coding task");
-  if (task.installationId !== installation.installationId) {
-    throw new Error("coding task installation mismatch");
-  }
-  return { schedule, installation, store, task };
-}
-
 async function taskCommand(
-  registry: Registry,
-  workspaces: WorkspaceManager,
+  admin: AdminService,
   args: readonly string[],
   json: boolean,
 ): Promise<CliResult> {
@@ -884,79 +845,31 @@ async function taskCommand(
     const selectedState = taskState(options);
     const installationId = options.values.get("--installation");
     if (installationId === undefined) {
-      const schedules = registry
-        .listCodingTaskSchedules()
-        .map((item) => taskStateFromSchedule(item.status))
-        .filter((state) => selectedState === null || state === selectedState);
-      const states: Record<string, number> = {};
-      for (const state of schedules) {
-        states[state] = (states[state] ?? 0) + 1;
-      }
-      return success({ total: schedules.length, states }, json);
+      return success(
+        admin.listTasks({ installationId: null, state: selectedState }),
+        json,
+      );
     }
-    const installation = registry.getInstallation(installationId) ??
-      notFound("Conversation installation");
-    const tasks = workspaces
-      .open(installation)
-      .listCodingTasks()
-      .filter((task) => selectedState === null || task.status === selectedState)
-      .map((task) => ({
-        taskId: task.taskId,
-        status: task.status,
-        revision: task.revision,
-        attemptCount: task.attemptCount,
-        requestDigest: task.requestDigest,
-        agentRevision: task.agentRevision,
-        integrationState: task.integrationState,
-        notificationState:
-          workspaces.open(installation).getCodingTaskNotification(task.taskId)?.state ??
-          task.notificationState,
-        admittedAt: task.admittedAt,
-        startedAt: task.startedAt,
-        completedAt: task.completedAt,
-        updatedAt: task.updatedAt,
-      }));
-    return success({ installationId, tasks }, json);
+    return success(
+      admin.listTasks({ installationId, state: selectedState }),
+      json,
+    );
   }
   if (action === "show") {
     const options = parseOptions(args.slice(1), ["--task"]);
-    const context = taskContext(
-      registry,
-      workspaces,
-      required(options, "--task"),
-    );
-    return success(
-      {
-        task: context.task,
-        schedule: context.schedule,
-        runs: context.store.listCodingTaskRuns(context.task.taskId),
-        events: context.store.listCodingTaskEvents(context.task.taskId),
-        notification: context.store.getCodingTaskNotification(context.task.taskId),
-      },
-      json,
-    );
+    return success(admin.taskDetail(required(options, "--task")), json);
   }
   if (action === "cancel" || action === "retry") {
     const options = parseOptions(args.slice(1), [
       "--task",
       "--expected-revision",
     ]);
-    const context = taskContext(
-      registry,
-      workspaces,
-      required(options, "--task"),
-    );
-    const service = new CodingTaskService(registry, workspaces);
-    const input = {
-      installation: context.installation,
-      taskId: context.task.taskId,
-      expectedRevision: integer(options, "--expected-revision")!,
-      now: Date.now(),
-    };
+    const taskId = required(options, "--task");
+    const expectedRevision = integer(options, "--expected-revision")!;
     return success(
       action === "cancel"
-        ? service.requestCancellation(input)
-        : service.requestRetry(input),
+        ? admin.cancelTask(taskId, expectedRevision)
+        : admin.retryTask(taskId, expectedRevision),
       json,
     );
   }
@@ -980,31 +893,31 @@ export async function runCli(argv: readonly string[]): Promise<CliResult> {
     const credentials = CredentialStore.open(invocation.paths.credentialsFile);
     const registry = Registry.open(invocation.paths.registryDb);
     const workspaces = new WorkspaceManager(invocation.paths.workspacesDir);
+    const admin = new AdminService({ registry, workspaces, credentials });
     try {
       if (command === "init") {
         parseOptions(args, []);
         return success({ initialized: true, dataDir: invocation.paths.root }, invocation.json);
       }
       if (command === "agent") {
-        return await agentCommand(registry, args, invocation.json);
+        return await agentCommand(admin, args, invocation.json);
       }
       if (command === "coding-workspace") {
-        return await codingWorkspaceCommand(registry, args, invocation.json);
+        return await codingWorkspaceCommand(admin, args, invocation.json);
       }
       if (command === "channel") {
         return await channelCommand(
-          registry,
-          credentials,
+          admin,
           args,
           invocation.json,
           knownSecrets,
         );
       }
       if (command === "conversation" || command === "group") {
-        return await conversationCommand(registry, args, invocation.json);
+        return await conversationCommand(admin, args, invocation.json);
       }
       if (command === "installation") {
-        return await installationCommand(registry, args, invocation.json);
+        return await installationCommand(admin, args, invocation.json);
       }
       if (command === "knowledge") {
         return await knowledgeCommand(registry, workspaces, args, invocation.json);
@@ -1013,7 +926,7 @@ export async function runCli(argv: readonly string[]): Promise<CliResult> {
         return await workspaceCommand(registry, workspaces, args, invocation.json);
       }
       if (command === "task") {
-        return await taskCommand(registry, workspaces, args, invocation.json);
+        return await taskCommand(admin, args, invocation.json);
       }
       if (command === "doctor") {
         const options = parseOptions(args, [], ["--deep"]);
