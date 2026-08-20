@@ -11,6 +11,10 @@ import {
 } from "../storage/registry.ts";
 import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import {
+  WorkspaceKnowledgeContext,
+  type KnowledgeContextPort,
+} from "../knowledge/context.ts";
+import {
   SAFE_FAILURE_CONTENT,
   StreamDelivery,
 } from "./stream-delivery.ts";
@@ -39,6 +43,7 @@ export interface DispatcherDependencies {
   leaseMs: number;
   maxAttempts: number;
   workspaces?: WorkspaceManager;
+  knowledge?: KnowledgeContextPort;
 }
 
 function errorText(error: unknown): string {
@@ -64,6 +69,7 @@ export class Dispatcher {
   readonly #leaseMs: number;
   readonly #maxAttempts: number;
   readonly #workspaces: WorkspaceManager | undefined;
+  readonly #knowledge: KnowledgeContextPort;
   #timer: ReturnType<typeof setInterval> | null = null;
   #queue: Promise<void> = Promise.resolve();
 
@@ -85,6 +91,7 @@ export class Dispatcher {
     this.#leaseMs = dependencies.leaseMs;
     this.#maxAttempts = dependencies.maxAttempts;
     this.#workspaces = dependencies.workspaces;
+    this.#knowledge = dependencies.knowledge ?? new WorkspaceKnowledgeContext();
   }
 
   start(): void {
@@ -281,13 +288,20 @@ export class Dispatcher {
 
       let run = this.#registry.getRun(inbox.inboxId);
       if (run === null || run.status === "running") {
+        const knowledgeInstruction =
+          workspace === undefined
+            ? null
+            : this.#knowledge.build(workspace, event.text);
         const result = await this.#runtime.run(
           {
             correlationId: inbox.inboxId,
             sessionScopeId: installation.installationId,
             workspaceId: installation.workspaceId,
             instructionRevision: installation.revision,
-            instructions: [agent.instructions],
+            instructions:
+              knowledgeInstruction === null
+                ? [agent.instructions]
+                : [agent.instructions, knowledgeInstruction],
             modelId: agent.modelId,
             message: event.text,
           },
