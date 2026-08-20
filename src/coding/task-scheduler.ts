@@ -8,6 +8,7 @@ import type {
   Registry,
 } from "../storage/registry.ts";
 import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
+import { ensureCodingTaskNotification } from "./notification-service.ts";
 
 const DEFAULT_POLL_MS = 250;
 
@@ -122,6 +123,7 @@ export class CodingTaskScheduler {
       task.status === "failed" ||
       task.status === "cancelled"
     ) {
+      ensureCodingTaskNotification(this.#registry, store, task, now);
       this.#registry.completeCodingTaskSchedule(task.taskId, task.status, now);
       return;
     }
@@ -251,6 +253,16 @@ export class CodingTaskScheduler {
           },
         });
       }
+      const terminal = store.getCodingTask(task.taskId);
+      if (terminal === null || !isTerminal(terminal.status)) {
+        throw new Error(`coding task ${task.taskId} did not become terminal`);
+      }
+      ensureCodingTaskNotification(
+        this.#registry,
+        store,
+        terminal,
+        outcome.completedAt,
+      );
       this.#registry.completeCodingTaskSchedule(
         task.taskId,
         outcome.status,

@@ -94,3 +94,14 @@ export interface CodingTaskEventRecord {
   detail: Record<string, unknown>;
   createdAt: number;
 }
+
+export interface CodingTaskNotificationRecord {
+  taskId: string;
+  state: "pending" | "delivering" | "retry" | "delivered" | "failed";
+  attemptCount: number;
+  targetKind: "direct" | "group";
+  providerReceipt: string;
+  lastError: string;
+  revision: number;
+  updatedAt: number;
+}

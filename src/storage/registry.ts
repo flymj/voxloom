@@ -23,7 +23,7 @@ import {
   type RunReceipt,
 } from "../domain.ts";
 
-const SCHEMA_VERSION = 9;
+const SCHEMA_VERSION = 10;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS schema_meta(
   singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -201,6 +201,23 @@ CREATE TABLE IF NOT EXISTS coding_integration_leases(
   lease_until INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS coding_notification_schedule(
+  task_id TEXT PRIMARY KEY,
+  installation_id TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN (
+    'pending','processing','retry','completed','failed'
+  )),
+  attempt_count INTEGER NOT NULL,
+  lease_owner TEXT,
+  lease_until INTEGER,
+  available_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_coding_notification_schedule_claim
+  ON coding_notification_schedule(
+    status,available_at,lease_until,created_at,task_id
+  );
 CREATE TABLE IF NOT EXISTS audit(
   audit_id TEXT PRIMARY KEY,
   action TEXT NOT NULL,
@@ -225,6 +242,7 @@ const COUNTABLE_TABLES = new Set([
   "message_effects",
   "coding_task_schedule",
   "coding_integration_leases",
+  "coding_notification_schedule",
   "audit",
 ] as const);
 
@@ -292,6 +310,18 @@ export interface CodingIntegrationLeaseRecord {
   installationId: string;
   leaseOwner: string;
   leaseUntil: number;
+  updatedAt: number;
+}
+
+export interface CodingNotificationScheduleRecord {
+  taskId: string;
+  installationId: string;
+  status: "pending" | "processing" | "retry" | "completed" | "failed";
+  attemptCount: number;
+  leaseOwner: string | null;
+  leaseUntil: number | null;
+  availableAt: number;
+  createdAt: number;
   updatedAt: number;
 }
 
@@ -404,6 +434,18 @@ interface CodingTaskScheduleRow {
   task_id: string;
   installation_id: string;
   status: CodingTaskScheduleRecord["status"];
+  attempt_count: number;
+  lease_owner: string | null;
+  lease_until: number | null;
+  available_at: number;
+  created_at: number;
+  updated_at: number;
+}
+
+interface CodingNotificationScheduleRow {
+  task_id: string;
+  installation_id: string;
+  status: CodingNotificationScheduleRecord["status"];
   attempt_count: number;
   lease_owner: string | null;
   lease_until: number | null;
@@ -600,6 +642,22 @@ function codingTaskScheduleFromRow(
   };
 }
 
+function codingNotificationScheduleFromRow(
+  row: CodingNotificationScheduleRow,
+): CodingNotificationScheduleRecord {
+  return {
+    taskId: row.task_id,
+    installationId: row.installation_id,
+    status: row.status,
+    attemptCount: row.attempt_count,
+    leaseOwner: row.lease_owner,
+    leaseUntil: row.lease_until,
+    availableAt: row.available_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
 function outboundFromRow(row: OutboundRow): OutboundRecord {
   return {
     outboundId: row.outbound_id,
@@ -775,6 +833,9 @@ export class Registry {
         }
         if (current === 8) {
           current = 9;
+        }
+        if (current === 9) {
+          current = 10;
         }
         if (current !== version.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
@@ -2055,6 +2116,100 @@ export class Registry {
          WHERE installation_id=? AND lease_owner=?`,
       )
       .run(installationId, owner);
+  }
+
+  ensureCodingNotificationSchedule(input: {
+    taskId: string;
+    installationId: string;
+    availableAt: number;
+  }): CodingNotificationScheduleRecord {
+    this.db
+      .query(
+        `INSERT INTO coding_notification_schedule(
+           task_id,installation_id,status,attempt_count,lease_owner,
+           lease_until,available_at,created_at,updated_at
+         ) VALUES(?,?,'pending',0,NULL,NULL,?,?,?)
+         ON CONFLICT(task_id) DO NOTHING`,
+      )
+      .run(
+        input.taskId,
+        input.installationId,
+        input.availableAt,
+        input.availableAt,
+        input.availableAt,
+      );
+    const result = this.getCodingNotificationSchedule(input.taskId)!;
+    if (result.installationId !== input.installationId) {
+      throw new PersistenceConflictError("coding notification schedule replay differs");
+    }
+    return result;
+  }
+
+  getCodingNotificationSchedule(
+    taskId: string,
+  ): CodingNotificationScheduleRecord | null {
+    const row = this.db
+      .query("SELECT * FROM coding_notification_schedule WHERE task_id=?")
+      .get(taskId) as CodingNotificationScheduleRow | null;
+    return row === null ? null : codingNotificationScheduleFromRow(row);
+  }
+
+  claimCodingNotification(
+    owner: string,
+    now: number,
+    leaseMs: number,
+  ): CodingNotificationScheduleRecord | null {
+    return this.db.transaction(() => {
+      const row = this.db
+        .query(
+          `SELECT task_id FROM coding_notification_schedule
+           WHERE ((status IN ('pending','retry') AND available_at<=?
+                   AND lease_until IS NULL)
+              OR (status='processing' AND lease_until<?))
+           ORDER BY created_at,task_id LIMIT 1`,
+        )
+        .get(now, now) as { task_id: string } | null;
+      if (row === null) return null;
+      this.db
+        .query(
+          `UPDATE coding_notification_schedule SET
+             status='processing',attempt_count=attempt_count+1,
+             lease_owner=?,lease_until=?,updated_at=? WHERE task_id=?`,
+        )
+        .run(owner, now + leaseMs, now, row.task_id);
+      return this.getCodingNotificationSchedule(row.task_id);
+    }).immediate();
+  }
+
+  retryCodingNotification(taskId: string, availableAt: number): void {
+    const changed = this.db
+      .query(
+        `UPDATE coding_notification_schedule SET
+           status='retry',lease_owner=NULL,lease_until=NULL,
+           available_at=?,updated_at=?
+         WHERE task_id=? AND status='processing'`,
+      )
+      .run(availableAt, Date.now(), taskId);
+    if (Number(changed.changes) !== 1) {
+      throw new Error(`processing coding notification ${taskId} not found`);
+    }
+  }
+
+  completeCodingNotification(
+    taskId: string,
+    status: "completed" | "failed",
+    now: number,
+  ): void {
+    const changed = this.db
+      .query(
+        `UPDATE coding_notification_schedule SET
+           status=?,lease_owner=NULL,lease_until=NULL,updated_at=?
+         WHERE task_id=? AND status='processing'`,
+      )
+      .run(status, now, taskId);
+    if (Number(changed.changes) !== 1) {
+      throw new Error(`processing coding notification ${taskId} not found`);
+    }
   }
 
   getRun(inboxId: string): RunReceipt | null {

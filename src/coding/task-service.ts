@@ -20,6 +20,12 @@ export interface CodingTaskSchedulePort {
   requestCodingTaskCancellation?(taskId: string, now: number): {
     status: "cancel_requested" | "cancelled" | string;
   };
+  ensureCodingNotificationSchedule?(input: {
+    taskId: string;
+    installationId: string;
+    availableAt: number;
+  }): unknown;
+  getCodingNotificationSchedule?(taskId: string): unknown | null;
 }
 
 export function codingTaskIdForInbox(inboxId: string): string {
@@ -184,6 +190,28 @@ export class CodingTaskService {
       });
       repaired += 1;
     }
+    const ensureNotification = this.schedule.ensureCodingNotificationSchedule;
+    if (ensureNotification !== undefined) {
+      const store = this.workspaces.open(installation);
+      for (const task of store.listCodingTasks()) {
+        if (
+          task.status !== "completed" &&
+          task.status !== "failed" &&
+          task.status !== "cancelled"
+        ) {
+          continue;
+        }
+        const missing = store.getCodingTaskNotification(task.taskId) === null;
+        store.ensureCodingTaskNotification(task.taskId, now);
+        const before = this.schedule.getCodingNotificationSchedule?.(task.taskId);
+        ensureNotification.call(this.schedule, {
+          taskId: task.taskId,
+          installationId: installation.installationId,
+          availableAt: now,
+        });
+        if (missing || before === null) repaired += 1;
+      }
+    }
     return repaired;
   }
 
@@ -211,7 +239,7 @@ export class CodingTaskService {
     }
     const schedule = request.call(this.schedule, input.taskId, input.now);
     const nextStatus = schedule.status === "cancelled" ? "cancelled" : "cancelling";
-    return store.transitionCodingTask({
+    const result = store.transitionCodingTask({
       taskId: current.taskId,
       expectedRevision: current.revision,
       expectedStatus: current.status,
@@ -222,5 +250,14 @@ export class CodingTaskService {
       detail: {},
       patch: nextStatus === "cancelled" ? { completedAt: input.now } : {},
     });
+    if (nextStatus === "cancelled") {
+      store.ensureCodingTaskNotification(result.taskId, input.now);
+      this.schedule.ensureCodingNotificationSchedule?.({
+        taskId: result.taskId,
+        installationId: result.installationId,
+        availableAt: input.now,
+      });
+    }
+    return result;
   }
 }

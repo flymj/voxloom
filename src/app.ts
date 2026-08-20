@@ -6,6 +6,7 @@ import { CodingTaskService } from "./coding/task-service.ts";
 import { CodingTaskScheduler } from "./coding/task-scheduler.ts";
 import { TaskRunner } from "./coding/task-runner.ts";
 import { IntegrationCoordinator } from "./coding/integration-coordinator.ts";
+import { CodingNotificationScheduler } from "./coding/notification-service.ts";
 import { RuntimeHost } from "./runtime/runtime-host.ts";
 import { CredentialStore } from "./secrets/credential-store.ts";
 import { Registry } from "./storage/registry.ts";
@@ -55,6 +56,7 @@ export class AppHost {
   readonly #runtime: RuntimeHost;
   readonly #dispatcher: Dispatcher;
   readonly #taskScheduler: CodingTaskScheduler;
+  readonly #notificationScheduler: CodingNotificationScheduler;
   readonly #channels: DingTalkAdapter;
   readonly #connectionIds: string[];
   readonly #healthTimer: ReturnType<typeof setInterval> | null;
@@ -67,6 +69,7 @@ export class AppHost {
     runtime: RuntimeHost;
     dispatcher: Dispatcher;
     taskScheduler: CodingTaskScheduler;
+    notificationScheduler: CodingNotificationScheduler;
     channels: DingTalkAdapter;
     connectionIds: string[];
     readiness: AppReadiness;
@@ -78,6 +81,7 @@ export class AppHost {
     this.#runtime = options.runtime;
     this.#dispatcher = options.dispatcher;
     this.#taskScheduler = options.taskScheduler;
+    this.#notificationScheduler = options.notificationScheduler;
     this.#channels = options.channels;
     this.#connectionIds = options.connectionIds;
     this.#healthTimer = options.healthTimer ?? null;
@@ -91,6 +95,7 @@ export class AppHost {
     let runtime: RuntimeHost | null = null;
     let dispatcher: Dispatcher | null = null;
     let taskScheduler: CodingTaskScheduler | null = null;
+    let notificationScheduler: CodingNotificationScheduler | null = null;
     let channels: DingTalkAdapter | null = null;
     let connectionIds: string[] = [];
     let healthTimer: ReturnType<typeof setInterval> | null = null;
@@ -147,6 +152,14 @@ export class AppHost {
         }),
         workerId: `voxloom-coding:${process.pid}`,
         leaseMs: 30_000,
+      });
+      notificationScheduler = new CodingNotificationScheduler({
+        registry,
+        workspaces,
+        channels,
+        workerId: `voxloom-notification:${process.pid}`,
+        leaseMs: 30_000,
+        maxAttempts: 5,
       });
       const connections = registry.listConnections().filter((item) => item.enabled);
       connectionIds = connections.map((item) => item.connectionId);
@@ -209,11 +222,13 @@ export class AppHost {
       }
       dispatcher.start();
       taskScheduler.start();
+      notificationScheduler.start();
       return new AppHost({
         registry,
         runtime,
         dispatcher,
         taskScheduler,
+        notificationScheduler,
         channels: adapter,
         connectionIds,
         readiness,
@@ -226,6 +241,7 @@ export class AppHost {
       if (maintenanceTimer !== null) clearInterval(maintenanceTimer);
       if (dispatcher !== null) await dispatcher.stop();
       if (taskScheduler !== null) await taskScheduler.stop();
+      if (notificationScheduler !== null) await notificationScheduler.stop();
       if (channels !== null) {
         await Promise.allSettled(
           connectionIds.map((connectionId) => channels!.disconnect(connectionId)),
@@ -245,6 +261,7 @@ export class AppHost {
     if (this.#maintenanceTimer !== null) clearInterval(this.#maintenanceTimer);
     await this.#dispatcher.stop();
     await this.#taskScheduler.stop();
+    await this.#notificationScheduler.stop();
     await Promise.allSettled(
       this.#connectionIds.map((connectionId) =>
         this.#channels.disconnect(connectionId),

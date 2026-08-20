@@ -15,6 +15,7 @@ import type {
   StreamStart,
   StreamUpdate,
 } from "../contracts.ts";
+import { ChannelSendError } from "../contracts.ts";
 import type { ChannelConnection, OutboundMessage } from "../../domain.ts";
 import type { CredentialStore } from "../../secrets/credential-store.ts";
 import {
@@ -23,6 +24,7 @@ import {
 } from "../../secrets/credential-store.ts";
 import {
   DingTalkOpenApi,
+  DingTalkDeliveryError,
   type DingTalkOpenApiPort,
 } from "./openapi.ts";
 import { normalizeDingTalkCallback } from "./payload.ts";
@@ -316,7 +318,13 @@ export class DingTalkAdapter implements ChannelAdapter {
             });
       return { providerMessageId, mode: "proactive" };
     } catch (error) {
-      throw new Error(this.#redactError(error, state, [accessToken]));
+      const detail = this.#redactError(error, state, [accessToken]);
+      throw new ChannelSendError(
+        error instanceof DingTalkDeliveryError
+          ? error.classification
+          : "transient",
+        detail,
+      );
     }
   }
 

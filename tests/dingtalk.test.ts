@@ -10,9 +10,11 @@ import {
 } from "../src/channels/dingtalk/adapter.ts";
 import {
   DingTalkOpenApi,
+  DingTalkDeliveryError,
   type DingTalkOpenApiPort,
   type RobotClient,
 } from "../src/channels/dingtalk/openapi.ts";
+import { ChannelSendError } from "../src/channels/contracts.ts";
 import { normalizeDingTalkCallback } from "../src/channels/dingtalk/payload.ts";
 import type { ChannelConnection } from "../src/domain.ts";
 import { Registry } from "../src/storage/registry.ts";
@@ -460,6 +462,71 @@ test("builds official reaction, direct, and streaming card requests", async () =
     expect(call.headers).toEqual({ xAcsDingtalkAccessToken: "access-token" });
     expect(call.request).not.toHaveProperty("token");
   }
+});
+
+test("classifies an invalid proactive direct recipient as permanent", async () => {
+  const api = new DingTalkOpenApi(fakeRobotClient({
+    batchSendOTOWithOptions: async () => ({
+      statusCode: 200,
+      body: {
+        processQueryKey: "direct-query",
+        filteredStaffIdList: [],
+        flowControlledStaffIdList: [],
+        invalidStaffIdList: ["staff-1"],
+      },
+    }),
+  }));
+
+  let failure: unknown;
+  try {
+    await api.sendDirect({
+      accessToken: "access-token",
+      robotCode: "robot-1",
+      senderId: "staff-1",
+      message: { format: "text", text: "完成" },
+    });
+  } catch (error) {
+    failure = error;
+  }
+
+  expect(failure).toBeInstanceOf(DingTalkDeliveryError);
+  expect(failure).toMatchObject({ classification: "permanent" });
+});
+
+test("preserves permanent direct-send classification through the adapter", async () => {
+  const client = new FakeStreamClient();
+  const adapter = new DingTalkAdapter({
+    credentials: {
+      getDingTalkSecret: () => ({ value: "client-secret", generation: 1 }),
+    },
+    acceptInbound: async () => ({ inboxId: "inbox", duplicate: false }),
+    openApi: fakeOpenApi({
+      sendDirect: async () => {
+        throw new DingTalkDeliveryError("permanent", "recipient unavailable");
+      },
+    }),
+    clientFactory: () => client,
+  });
+  await adapter.connect(connection);
+
+  let failure: unknown;
+  try {
+    await adapter.send(
+      {
+        connectionId: "c1",
+        conversationId: "cid-direct-1",
+        conversationKind: "direct",
+        senderId: "staff-1",
+        inboundTransportEventId: "msg-direct-1",
+      },
+      { format: "text", text: "完成" },
+    );
+  } catch (error) {
+    failure = error;
+  }
+
+  expect(failure).toBeInstanceOf(ChannelSendError);
+  expect(failure).toMatchObject({ classification: "permanent" });
 });
 
 test("fails closed when DingTalk returns no card delivery result", async () => {

@@ -180,6 +180,16 @@ export interface DingTalkOpenApiPort {
   updateStream(input: DingTalkStreamUpdate): Promise<void>;
 }
 
+export class DingTalkDeliveryError extends Error {
+  constructor(
+    readonly classification: "transient" | "permanent",
+    message: string,
+  ) {
+    super(message);
+    this.name = "DingTalkDeliveryError";
+  }
+}
+
 function defaultRobotClient(): RobotClient {
   return new robot.default(
     new Config({ protocol: "https", regionId: "central" }),
@@ -280,13 +290,23 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
       runtimeOptions(),
     );
     const receipt = response.body?.processQueryKey?.trim() ?? "";
-    const rejected = [
+    const permanentlyRejected = [
       ...(response.body?.filteredStaffIdList ?? []),
-      ...(response.body?.flowControlledStaffIdList ?? []),
       ...(response.body?.invalidStaffIdList ?? []),
     ];
-    if (response.statusCode !== 200 || receipt === "" || rejected.length > 0) {
-      throw new Error(
+    if (permanentlyRejected.length > 0) {
+      throw new DingTalkDeliveryError(
+        "permanent",
+        "DingTalk proactive direct recipient is unavailable",
+      );
+    }
+    if (
+      response.statusCode !== 200 ||
+      receipt === "" ||
+      (response.body?.flowControlledStaffIdList ?? []).length > 0
+    ) {
+      throw new DingTalkDeliveryError(
+        "transient",
         `DingTalk proactive direct send failed with status ${response.statusCode ?? 0}`,
       );
     }

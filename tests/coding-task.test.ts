@@ -15,6 +15,14 @@ import {
   type CodingRuntimePort,
 } from "../src/coding/task-runner.ts";
 import { IntegrationCoordinator } from "../src/coding/integration-coordinator.ts";
+import {
+  CodingNotificationScheduler,
+  ensureCodingTaskNotification,
+} from "../src/coding/notification-service.ts";
+import {
+  ChannelSendError,
+  type MessageTarget,
+} from "../src/channels/contracts.ts";
 import { Registry } from "../src/storage/registry.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
 
@@ -36,7 +44,10 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-function fixture(conversationId: string) {
+function fixture(
+  conversationId: string,
+  conversationKind: "group" | "direct" = "group",
+) {
   const root = mkdtempSync(join(tmpdir(), "voxloom-coding-task-"));
   const codeRoot = mkdtempSync(join(tmpdir(), "voxloom-coding-repo-"));
   roots.push(root, codeRoot);
@@ -69,7 +80,7 @@ function fixture(conversationId: string) {
     provider: "dingtalk",
     connectionId: "c1",
     conversationId,
-    conversationKind: "group",
+    conversationKind,
     displayName: conversationId,
     seenAt: 1,
   });
@@ -89,7 +100,7 @@ function fixture(conversationId: string) {
     connectionId: "c1",
     transportEventId: `event-${conversationId}`,
     conversationId,
-    conversationKind: "group",
+    conversationKind,
     conversationTitle: conversationId,
     senderId: `staff-${conversationId}`,
     senderDisplayName: `User ${conversationId}`,
@@ -895,4 +906,163 @@ test("serializes child integration for one installation", async () => {
 
   expect(calls).toEqual(["child-1", "child-2"]);
   expect(value.registry.count("coding_integration_leases")).toBe(0);
+});
+
+test("notification delivers terminal task detail directly to its originator", async () => {
+  const value = fixture("group-a");
+  const task = new CodingTaskService(value.registry, value.workspaces).admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    admittedAt: 20,
+  });
+  const store = value.workspaces.open(value.installation);
+  const completed = store.transitionCodingTask({
+    taskId: task.taskId,
+    expectedRevision: task.revision,
+    expectedStatus: "queued",
+    nextStatus: "completed",
+    updatedAt: 30,
+    eventType: "test.completed",
+    detail: {},
+    patch: {
+      resultText: "README 已更新，测试通过。",
+      integrationState: "completed",
+      completedAt: 30,
+    },
+  });
+  ensureCodingTaskNotification(value.registry, store, completed, 30);
+  const sent: Array<{ target: MessageTarget; text: string }> = [];
+  const scheduler = new CodingNotificationScheduler({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    channels: {
+      health: () => ({ state: "ready", detail: "", updatedAt: 0 }),
+      send: async (target, message) => {
+        sent.push({ target, text: message.text });
+        return { providerMessageId: "direct-receipt", mode: "proactive" };
+      },
+    },
+    workerId: "notification-a",
+    leaseMs: 1_000,
+    maxAttempts: 3,
+  });
+
+  await scheduler.tick(40);
+
+  expect(sent).toHaveLength(1);
+  expect(sent[0]?.target).toMatchObject({
+    conversationKind: "direct",
+    senderId: "staff-group-a",
+  });
+  expect(sent[0]?.text).toContain("README 已更新");
+  expect(store.getCodingTaskNotification(task.taskId)).toMatchObject({
+    state: "delivered",
+    targetKind: "direct",
+    providerReceipt: "direct-receipt",
+  });
+  expect(store.getCodingTask(task.taskId)?.status).toBe("completed");
+});
+
+test("notification falls back once to the source group on permanent direct failure", async () => {
+  const value = fixture("group-a");
+  const task = new CodingTaskService(value.registry, value.workspaces).admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    admittedAt: 20,
+  });
+  const store = value.workspaces.open(value.installation);
+  const failed = store.transitionCodingTask({
+    taskId: task.taskId,
+    expectedRevision: task.revision,
+    expectedStatus: "queued",
+    nextStatus: "failed",
+    updatedAt: 30,
+    eventType: "test.failed",
+    detail: {},
+    patch: { errorText: "internal detail", completedAt: 30 },
+  });
+  ensureCodingTaskNotification(value.registry, store, failed, 30);
+  const sends: Array<{ kind: string; text: string }> = [];
+  const scheduler = new CodingNotificationScheduler({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    channels: {
+      health: () => ({ state: "ready", detail: "", updatedAt: 0 }),
+      send: async (target, message) => {
+        sends.push({ kind: target.conversationKind, text: message.text });
+        if (target.conversationKind === "direct") {
+          throw new ChannelSendError("permanent", "recipient unavailable");
+        }
+        return { providerMessageId: "group-receipt", mode: "proactive" };
+      },
+    },
+    workerId: "notification-a",
+    leaseMs: 1_000,
+    maxAttempts: 3,
+  });
+
+  await scheduler.tick(40);
+  await scheduler.tick(41);
+
+  expect(sends.map((item) => item.kind)).toEqual(["direct", "group"]);
+  expect(sends[1]?.text).toContain("@User group-a");
+  expect(sends[1]?.text).not.toContain("internal detail");
+  expect(store.getCodingTaskNotification(task.taskId)).toMatchObject({
+    state: "delivered",
+    targetKind: "group",
+  });
+});
+
+test("notification never falls back to a group for a direct-origin task", async () => {
+  const value = fixture("direct-a", "direct");
+  const task = new CodingTaskService(value.registry, value.workspaces).admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    admittedAt: 20,
+  });
+  const store = value.workspaces.open(value.installation);
+  const cancelled = store.transitionCodingTask({
+    taskId: task.taskId,
+    expectedRevision: task.revision,
+    expectedStatus: "queued",
+    nextStatus: "cancelled",
+    updatedAt: 30,
+    eventType: "test.cancelled",
+    detail: {},
+    patch: { completedAt: 30 },
+  });
+  ensureCodingTaskNotification(value.registry, store, cancelled, 30);
+  let sends = 0;
+  const scheduler = new CodingNotificationScheduler({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    channels: {
+      health: () => ({ state: "ready", detail: "", updatedAt: 0 }),
+      send: async () => {
+        sends += 1;
+        throw new ChannelSendError("permanent", "recipient unavailable");
+      },
+    },
+    workerId: "notification-a",
+    leaseMs: 1_000,
+    maxAttempts: 3,
+  });
+
+  await scheduler.tick(40);
+  await scheduler.tick(41);
+
+  expect(sends).toBe(1);
+  expect(store.getCodingTaskNotification(task.taskId)).toMatchObject({
+    state: "failed",
+    targetKind: "direct",
+  });
+  expect(value.registry.getCodingNotificationSchedule(task.taskId)?.status).toBe(
+    "failed",
+  );
 });

@@ -58,6 +58,16 @@ export interface SendReceipt {
   mode: "reply_capability" | "proactive";
 }
 
+export class ChannelSendError extends Error {
+  constructor(
+    readonly classification: "transient" | "permanent",
+    message: string,
+  ) {
+    super(message);
+    this.name = "ChannelSendError";
+  }
+}
+
 export interface ChannelHealth {
   state: "stopped" | "connecting" | "ready" | "degraded";
   detail: string;

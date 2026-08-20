@@ -11,12 +11,13 @@ import { idSchema } from "../domain.ts";
 import type {
   CodingTaskEventRecord,
   CodingTaskMutablePatch,
+  CodingTaskNotificationRecord,
   CodingTaskRecord,
   CodingTaskRunRecord,
   CodingTaskStatus,
 } from "../coding/task-model.ts";
 
-const WORKSPACE_SCHEMA_VERSION = 2;
+const WORKSPACE_SCHEMA_VERSION = 3;
 export const MESSAGE_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
 const COUNTABLE_TABLES = new Set([
   "workspace_meta",
@@ -170,6 +171,17 @@ interface CodingTaskEventRow {
   event_type: string;
   detail_json: string;
   created_at: number;
+}
+
+interface CodingTaskNotificationRow {
+  task_id: string;
+  state: CodingTaskNotificationRecord["state"];
+  attempt_count: number;
+  target_kind: CodingTaskNotificationRecord["targetKind"];
+  provider_receipt: string;
+  last_error: string;
+  revision: number;
+  updated_at: number;
 }
 
 export interface StaticSegmentRecord {
@@ -443,7 +455,9 @@ export class WorkspaceStore {
             state TEXT NOT NULL,
             attempt_count INTEGER NOT NULL,
             target_kind TEXT NOT NULL,
+            provider_receipt TEXT NOT NULL DEFAULT '',
             last_error TEXT NOT NULL,
+            revision INTEGER NOT NULL DEFAULT 1,
             updated_at INTEGER NOT NULL
           );
         `);
@@ -467,7 +481,7 @@ export class WorkspaceStore {
           return;
         }
         if (
-          ![1, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
+          ![1, 2, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
           existing.workspace_id !== workspaceId ||
           existing.installation_id !== installationId
         ) {
@@ -475,7 +489,23 @@ export class WorkspaceStore {
             "workspace metadata does not match the installation",
           );
         }
-        if (existing.schema_version === 1) {
+        if (existing.schema_version < WORKSPACE_SCHEMA_VERSION) {
+          if (existing.schema_version < 3) {
+            const notificationColumns = database
+              .query("PRAGMA table_info(coding_task_notifications)")
+              .all() as Array<{ name: string }>;
+            const names = new Set(notificationColumns.map((item) => item.name));
+            if (!names.has("provider_receipt")) {
+              database.exec(
+                "ALTER TABLE coding_task_notifications ADD COLUMN provider_receipt TEXT NOT NULL DEFAULT ''",
+              );
+            }
+            if (!names.has("revision")) {
+              database.exec(
+                "ALTER TABLE coding_task_notifications ADD COLUMN revision INTEGER NOT NULL DEFAULT 1",
+              );
+            }
+          }
           database
             .query(
               "UPDATE workspace_meta SET schema_version=?,maintained_at=? WHERE singleton=1",
@@ -1244,6 +1274,72 @@ export class WorkspaceStore {
       }));
   }
 
+  ensureCodingTaskNotification(
+    taskId: string,
+    now: number,
+  ): CodingTaskNotificationRecord {
+    this.#assertOpen();
+    if (this.getCodingTask(taskId) === null) {
+      throw new Error(`coding task ${taskId} not found`);
+    }
+    this.#database
+      .query(
+        `INSERT INTO coding_task_notifications(
+           task_id,state,attempt_count,target_kind,provider_receipt,
+           last_error,revision,updated_at
+         ) VALUES(?,'pending',0,'direct','','',1,?)
+         ON CONFLICT(task_id) DO NOTHING`,
+      )
+      .run(taskId, now);
+    return this.getCodingTaskNotification(taskId)!;
+  }
+
+  getCodingTaskNotification(
+    taskId: string,
+  ): CodingTaskNotificationRecord | null {
+    this.#assertOpen();
+    const row = this.#database
+      .query("SELECT * FROM coding_task_notifications WHERE task_id=?")
+      .get(taskId) as CodingTaskNotificationRow | null;
+    return row === null ? null : this.#codingTaskNotificationFromRow(row);
+  }
+
+  transitionCodingTaskNotification(input: {
+    taskId: string;
+    expectedRevision: number;
+    expectedState: CodingTaskNotificationRecord["state"];
+    nextState: CodingTaskNotificationRecord["state"];
+    targetKind: CodingTaskNotificationRecord["targetKind"];
+    attemptCount: number;
+    providerReceipt: string;
+    lastError: string;
+    updatedAt: number;
+  }): CodingTaskNotificationRecord {
+    this.#assertOpen();
+    const changed = this.#database
+      .query(
+        `UPDATE coding_task_notifications SET
+           state=?,target_kind=?,attempt_count=?,provider_receipt=?,
+           last_error=?,revision=revision+1,updated_at=?
+         WHERE task_id=? AND revision=? AND state=?`,
+      )
+      .run(
+        input.nextState,
+        input.targetKind,
+        input.attemptCount,
+        input.providerReceipt,
+        input.lastError,
+        input.updatedAt,
+        input.taskId,
+        input.expectedRevision,
+        input.expectedState,
+      );
+    if (Number(changed.changes) !== 1) {
+      throw new Error(`coding task notification ${input.taskId} revision conflict`);
+    }
+    return this.getCodingTaskNotification(input.taskId)!;
+  }
+
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
@@ -1396,6 +1492,21 @@ export class WorkspaceStore {
       status: row.status,
       receipt: JSON.parse(row.receipt_json) as Record<string, unknown>,
       createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  #codingTaskNotificationFromRow(
+    row: CodingTaskNotificationRow,
+  ): CodingTaskNotificationRecord {
+    return {
+      taskId: row.task_id,
+      state: row.state,
+      attemptCount: row.attempt_count,
+      targetKind: row.target_kind,
+      providerReceipt: row.provider_receipt,
+      lastError: row.last_error,
+      revision: row.revision,
       updatedAt: row.updated_at,
     };
   }
