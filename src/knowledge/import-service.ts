@@ -21,6 +21,7 @@ import {
   verifyKnowLoomRelease,
   type VerifiedKnowLoomRelease,
 } from "./knowloom-release.ts";
+import { tokenize } from "./tokenizer.ts";
 
 export interface KnowledgeImportServiceOptions {
   now?: () => number;
@@ -134,7 +135,29 @@ export class KnowledgeImportService {
       this.#beforePublish?.();
       renameSync(stagingPath, finalPaths.bundlePath);
       published = true;
-      const stored = this.#store.importStaticBundle(bundle, copied.segments);
+      const documentIdsByTerm = new Map<string, Set<string>>();
+      const segmentTerms = copied.segments.map((segment) => ({
+        segment,
+        terms: tokenize(segment.text),
+      }));
+      for (const { segment, terms } of segmentTerms) {
+        for (const term of terms) {
+          const documents = documentIdsByTerm.get(term) ?? new Set<string>();
+          documents.add(segment.docId);
+          documentIdsByTerm.set(term, documents);
+        }
+      }
+      const stored = this.#store.importStaticBundle(
+        bundle,
+        copied.segments,
+        segmentTerms.flatMap(({ segment, terms }) =>
+          terms.map((term) => ({
+            term,
+            segmentId: segment.segmentId,
+            documentFrequency: documentIdsByTerm.get(term)!.size,
+          })),
+        ),
+      );
       return { ...stored, ...finalPaths };
     } catch (error) {
       rmSync(stagingPath, { recursive: true, force: true });

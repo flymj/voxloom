@@ -59,6 +59,21 @@ export interface StaticSegmentRecord {
   contentDigest: string;
 }
 
+export interface StaticTermRecord {
+  term: string;
+  segmentId: string;
+  documentFrequency: number;
+}
+
+export interface StaticCandidateRecord extends StaticSegmentRecord {
+  bundleId: string;
+  bundleLabel: string;
+  buildId: string;
+  bundleRevision: number;
+  term: string;
+  documentFrequency: number;
+}
+
 interface StaticBundleRow {
   bundle_id: string;
   label: string;
@@ -293,6 +308,7 @@ export class WorkspaceStore {
   importStaticBundle(
     bundle: StaticBundleRecord,
     segments: readonly StaticSegmentRecord[],
+    terms: readonly StaticTermRecord[] = [],
   ): StaticBundleRecord {
     this.#assertOpen();
     return this.#database.transaction(() => {
@@ -335,8 +351,152 @@ export class WorkspaceStore {
           segment.contentDigest,
         );
       }
+      const insertTerm = this.#database.query(
+        `INSERT INTO static_terms(
+           bundle_id,term,segment_id,document_frequency
+         ) VALUES(?,?,?,?)`,
+      );
+      for (const term of terms) {
+        insertTerm.run(
+          bundle.bundleId,
+          term.term,
+          term.segmentId,
+          term.documentFrequency,
+        );
+      }
       return this.findStaticBundle(bundle.label, bundle.releaseDigest)!;
     }).immediate();
+  }
+
+  activeStaticDocumentCount(): number {
+    this.#assertOpen();
+    const row = this.#database
+      .query(
+        `SELECT COUNT(*) AS count FROM (
+           SELECT s.bundle_id,s.doc_id
+           FROM static_segments s
+           JOIN static_bundles b ON b.bundle_id=s.bundle_id
+           WHERE b.active=1 AND b.status='active'
+           GROUP BY s.bundle_id,s.doc_id
+         )`,
+      )
+      .get() as { count: number };
+    return Number(row.count);
+  }
+
+  activeStaticBundleRevisions(): Array<{
+    bundleId: string;
+    revision: number;
+    releaseDigest: string;
+  }> {
+    this.#assertOpen();
+    return (
+      this.#database
+        .query(
+          `SELECT bundle_id,revision,release_digest FROM static_bundles
+           WHERE active=1 AND status='active' ORDER BY bundle_id`,
+        )
+        .all() as Array<{
+        bundle_id: string;
+        revision: number;
+        release_digest: string;
+      }>
+    ).map((row) => ({
+      bundleId: row.bundle_id,
+      revision: row.revision,
+      releaseDigest: row.release_digest,
+    }));
+  }
+
+  queryStaticCandidates(terms: readonly string[]): StaticCandidateRecord[] {
+    this.#assertOpen();
+    if (terms.length === 0) return [];
+    const placeholders = terms.map(() => "?").join(",");
+    const rows = this.#database
+      .query(
+        `SELECT
+           b.bundle_id,b.label,b.build_id,b.revision,
+           s.segment_id,s.doc_id,s.section_id,s.segment_set,s.text,
+           s.source_locator_json,s.content_digest,
+           t.term,t.document_frequency
+         FROM static_terms t
+         JOIN static_bundles b ON b.bundle_id=t.bundle_id
+         JOIN static_segments s
+           ON s.bundle_id=t.bundle_id AND s.segment_id=t.segment_id
+         WHERE b.active=1 AND b.status='active' AND t.term IN (${placeholders})
+         ORDER BY b.bundle_id,s.doc_id,s.segment_id,t.term`,
+      )
+      .all(...terms) as Array<{
+      bundle_id: string;
+      label: string;
+      build_id: string;
+      revision: number;
+      segment_id: string;
+      doc_id: string;
+      section_id: string;
+      segment_set: string;
+      text: string;
+      source_locator_json: string;
+      content_digest: string;
+      term: string;
+      document_frequency: number;
+    }>;
+    return rows.map((row) => ({
+      bundleId: row.bundle_id,
+      bundleLabel: row.label,
+      buildId: row.build_id,
+      bundleRevision: row.revision,
+      segmentId: row.segment_id,
+      docId: row.doc_id,
+      sectionId: row.section_id,
+      segmentSet: row.segment_set,
+      text: row.text,
+      sourceLocatorJson: row.source_locator_json,
+      contentDigest: row.content_digest,
+      term: row.term,
+      documentFrequency: row.document_frequency,
+    }));
+  }
+
+  recordKnowledgeQuery(input: {
+    queryId: string;
+    queryDigest: string;
+    bundleRevisionsJson: string;
+    selectedSegmentsJson: string;
+    createdAt: number;
+  }): void {
+    this.#assertOpen();
+    this.#database
+      .query(
+        `INSERT INTO knowledge_queries(
+           query_id,query_digest,bundle_revisions_json,
+           selected_segments_json,created_at
+         ) VALUES(?,?,?,?,?)`,
+      )
+      .run(
+        input.queryId,
+        input.queryDigest,
+        input.bundleRevisionsJson,
+        input.selectedSegmentsJson,
+        input.createdAt,
+      );
+  }
+
+  disableStaticBundle(bundleId: string, expectedRevision: number): StaticBundleRecord {
+    this.#assertOpen();
+    const changed = this.#database
+      .query(
+        `UPDATE static_bundles SET status='disabled',active=0
+         WHERE bundle_id=? AND revision=? AND status='active'`,
+      )
+      .run(bundleId, expectedRevision);
+    if (Number(changed.changes) !== 1) {
+      throw new Error(`knowledge bundle ${bundleId} revision conflict`);
+    }
+    const row = this.#database
+      .query("SELECT * FROM static_bundles WHERE bundle_id=?")
+      .get(bundleId) as StaticBundleRow;
+    return this.#bundleFromRow(row);
   }
 
   close(): void {
