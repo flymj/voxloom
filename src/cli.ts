@@ -1,0 +1,390 @@
+import { mkdirSync } from "node:fs";
+
+import { serveApp } from "./app.ts";
+import { resolvePaths, type VoxLoomPaths } from "./config/paths.ts";
+import { runDoctor } from "./doctor.ts";
+import {
+  CredentialStore,
+  readInjectedDingTalkSecret,
+  redact,
+} from "./secrets/credential-store.ts";
+import { Registry } from "./storage/registry.ts";
+
+export interface CliResult {
+  code: number;
+  stdout: string;
+  stderr: string;
+}
+
+interface ParsedInvocation {
+  paths: VoxLoomPaths;
+  command: string[];
+  json: boolean;
+}
+
+interface ParsedOptions {
+  values: Map<string, string>;
+  flags: Set<string>;
+}
+
+const HELP = `Usage:
+  voxloom [--data-dir PATH] init [--json]
+  voxloom [--data-dir PATH] agent add --name NAME --model MODEL --instructions TEXT [--json]
+  voxloom [--data-dir PATH] agent list|show|enable|disable [options] [--json]
+  voxloom [--data-dir PATH] channel add --name NAME --client-id ID --robot-code CODE [--json]
+  voxloom [--data-dir PATH] channel list|show|enable|disable|status [options] [--json]
+  voxloom [--data-dir PATH] group discovered|list|show [options] [--json]
+  voxloom [--data-dir PATH] group bind --connection ID --conversation ID --agent ID [--expected-revision N] [--json]
+  voxloom [--data-dir PATH] group unbind --installation ID --expected-revision N [--json]
+  voxloom [--data-dir PATH] serve
+  voxloom [--data-dir PATH] doctor [--deep] [--json]`;
+
+function optionName(token: string): string {
+  return token.split("=", 1)[0] ?? token;
+}
+
+function parseInvocation(argv: readonly string[]): ParsedInvocation {
+  for (const token of argv) {
+    const name = optionName(token);
+    if (name === "--client-secret" || name === "--access-token") {
+      throw new Error(`unknown option ${name}`);
+    }
+  }
+
+  const args = [...argv];
+  let dataDir: string | undefined;
+  if (args[0] === "--data-dir") {
+    if (args.length < 2 || args[1]?.startsWith("--")) {
+      throw new Error("--data-dir requires a value");
+    }
+    dataDir = args.splice(0, 2)[1];
+  }
+  const json = args.includes("--json");
+  const command = args.filter((item) => item !== "--json");
+  return { paths: resolvePaths(dataDir), command, json };
+}
+
+function parseOptions(
+  args: readonly string[],
+  valueNames: readonly string[],
+  flagNames: readonly string[] = [],
+): ParsedOptions {
+  const allowedValues = new Set(valueNames);
+  const allowedFlags = new Set(flagNames);
+  const values = new Map<string, string>();
+  const flags = new Set<string>();
+  for (let index = 0; index < args.length; index += 1) {
+    const token = args[index]!;
+    if (!token.startsWith("--")) throw new Error(`unexpected argument ${token}`);
+    const name = optionName(token);
+    if (allowedFlags.has(name)) {
+      if (token.includes("=")) throw new Error(`${name} does not accept a value`);
+      flags.add(name);
+      continue;
+    }
+    if (!allowedValues.has(name)) throw new Error(`unknown option ${name}`);
+    if (values.has(name)) throw new Error(`duplicate option ${name}`);
+    const inline = token.includes("=") ? token.slice(token.indexOf("=") + 1) : null;
+    const value = inline ?? args[++index];
+    if (value === undefined || value.startsWith("--") || value === "") {
+      throw new Error(`${name} requires a value`);
+    }
+    values.set(name, value);
+  }
+  return { values, flags };
+}
+
+function required(options: ParsedOptions, name: string): string {
+  const value = options.values.get(name)?.trim() ?? "";
+  if (value === "") throw new Error(`${name} is required`);
+  return value;
+}
+
+function integer(options: ParsedOptions, name: string, requiredValue = true): number | null {
+  const raw = options.values.get(name);
+  if (raw === undefined && !requiredValue) return null;
+  if (raw === undefined || !/^\d+$/.test(raw)) throw new Error(`${name} must be an integer`);
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 1) throw new Error(`${name} must be positive`);
+  return value;
+}
+
+function success(value: unknown, json: boolean): CliResult {
+  return {
+    code: 0,
+    stdout:
+      typeof value === "string" && !json
+        ? value
+        : JSON.stringify(value, null, json ? 0 : 2),
+    stderr: "",
+  };
+}
+
+function notFound(label: string): never {
+  throw new Error(`${label} not found`);
+}
+
+async function readMaskedSecret(): Promise<string | null> {
+  if (!process.stdin.isTTY || typeof process.stdin.setRawMode !== "function") return null;
+  process.stderr.write("DingTalk ClientSecret: ");
+  return await new Promise<string>((resolve, reject) => {
+    const bytes: string[] = [];
+    const cleanup = () => {
+      process.stdin.off("data", onData);
+      process.stdin.setRawMode(false);
+      process.stdin.pause();
+      process.stderr.write("\n");
+    };
+    const onData = (chunk: Buffer | string) => {
+      const text = String(chunk);
+      for (const character of text) {
+        if (character === "\r" || character === "\n") {
+          cleanup();
+          resolve(bytes.join(""));
+          return;
+        }
+        if (character === "\u0003") {
+          cleanup();
+          reject(new Error("secret input cancelled"));
+          return;
+        }
+        if (character === "\u007f" || character === "\b") bytes.pop();
+        else if (character >= " ") bytes.push(character);
+      }
+    };
+    process.stdin.setRawMode(true);
+    process.stdin.setEncoding("utf8");
+    process.stdin.resume();
+    process.stdin.on("data", onData);
+  });
+}
+
+async function agentCommand(
+  registry: Registry,
+  args: readonly string[],
+  json: boolean,
+): Promise<CliResult> {
+  const action = args[0] ?? "";
+  if (action === "add") {
+    const options = parseOptions(args.slice(1), ["--name", "--model", "--instructions"]);
+    return success(
+      registry.createAgent({
+        displayName: required(options, "--name"),
+        modelId: required(options, "--model"),
+        instructions: required(options, "--instructions"),
+        capabilityPacks: ["assistant"],
+      }),
+      json,
+    );
+  }
+  if (action === "list") {
+    parseOptions(args.slice(1), []);
+    return success(registry.listAgents(), json);
+  }
+  if (action === "show") {
+    const options = parseOptions(args.slice(1), ["--agent"]);
+    return success(
+      registry.getAgent(required(options, "--agent")) ?? notFound("Agent"),
+      json,
+    );
+  }
+  if (action === "enable" || action === "disable") {
+    const options = parseOptions(args.slice(1), ["--agent", "--expected-revision"]);
+    return success(
+      registry.setAgentEnabled(
+        required(options, "--agent"),
+        action === "enable",
+        integer(options, "--expected-revision")!,
+      ),
+      json,
+    );
+  }
+  throw new Error("unknown agent command");
+}
+
+async function channelCommand(
+  registry: Registry,
+  credentials: CredentialStore,
+  args: readonly string[],
+  json: boolean,
+  knownSecrets: string[],
+): Promise<CliResult> {
+  const action = args[0] ?? "";
+  if (action === "add") {
+    const options = parseOptions(args.slice(1), ["--name", "--client-id", "--robot-code"]);
+    const clientId = required(options, "--client-id");
+    if (registry.listConnections().some((item) => item.clientId === clientId)) {
+      throw new Error("DingTalk ClientID already exists");
+    }
+    const injected = readInjectedDingTalkSecret();
+    delete process.env.VOXLOOM_DINGTALK_CLIENT_SECRET;
+    const secret = injected ?? (await readMaskedSecret());
+    if (secret === null || secret.trim() === "") {
+      throw new Error(
+        "DingTalk ClientSecret is required through VOXLOOM_DINGTALK_CLIENT_SECRET or masked TTY input",
+      );
+    }
+    knownSecrets.push(secret);
+    const connectionId = crypto.randomUUID();
+    const secretRef = `dingtalk/${connectionId}`;
+    const secretGeneration = credentials.putDingTalkSecret(secretRef, secret);
+    return success(
+      registry.createConnection({
+        connectionId,
+        displayName: required(options, "--name"),
+        clientId,
+        robotCode: required(options, "--robot-code"),
+        secretRef,
+        secretGeneration,
+      }),
+      json,
+    );
+  }
+  if (action === "list" || action === "status") {
+    parseOptions(args.slice(1), []);
+    return success(registry.listConnections(), json);
+  }
+  if (action === "show") {
+    const options = parseOptions(args.slice(1), ["--connection"]);
+    return success(
+      registry.getConnection(required(options, "--connection")) ??
+        notFound("Channel connection"),
+      json,
+    );
+  }
+  if (action === "enable" || action === "disable") {
+    const options = parseOptions(args.slice(1), [
+      "--connection",
+      "--expected-revision",
+    ]);
+    return success(
+      registry.setConnectionEnabled(
+        required(options, "--connection"),
+        action === "enable",
+        integer(options, "--expected-revision")!,
+      ),
+      json,
+    );
+  }
+  throw new Error("unknown channel command");
+}
+
+async function groupCommand(
+  registry: Registry,
+  args: readonly string[],
+  json: boolean,
+): Promise<CliResult> {
+  const action = args[0] ?? "";
+  if (action === "discovered") {
+    parseOptions(args.slice(1), []);
+    return success(registry.listDiscovered(), json);
+  }
+  if (action === "list") {
+    parseOptions(args.slice(1), []);
+    return success(registry.listInstallations(), json);
+  }
+  if (action === "show") {
+    const options = parseOptions(args.slice(1), ["--installation"]);
+    return success(
+      registry.getInstallation(required(options, "--installation")) ??
+        notFound("Group installation"),
+      json,
+    );
+  }
+  if (action === "bind") {
+    const options = parseOptions(args.slice(1), [
+      "--connection",
+      "--conversation",
+      "--agent",
+      "--expected-revision",
+    ]);
+    return success(
+      registry.bindGroup(
+        required(options, "--connection"),
+        required(options, "--conversation"),
+        required(options, "--agent"),
+        integer(options, "--expected-revision", false),
+      ),
+      json,
+    );
+  }
+  if (action === "unbind") {
+    const options = parseOptions(args.slice(1), [
+      "--installation",
+      "--expected-revision",
+    ]);
+    return success(
+      registry.unbindGroup(
+        required(options, "--installation"),
+        integer(options, "--expected-revision")!,
+      ),
+      json,
+    );
+  }
+  throw new Error("unknown group command");
+}
+
+export async function runCli(argv: readonly string[]): Promise<CliResult> {
+  const knownSecrets: string[] = [];
+  try {
+    const invocation = parseInvocation(argv);
+    const [command, ...args] = invocation.command;
+    if (command === undefined || command === "help" || command === "--help" || command === "-h") {
+      return success(HELP, false);
+    }
+    mkdirSync(invocation.paths.root, { recursive: true });
+    if (command === "serve") {
+      parseOptions(args, []);
+      await serveApp(invocation.paths);
+      return success("VoxLoom stopped", false);
+    }
+    const credentials = CredentialStore.open(invocation.paths.credentialsFile);
+    const registry = Registry.open(invocation.paths.registryDb);
+    try {
+      if (command === "init") {
+        parseOptions(args, []);
+        return success({ initialized: true, dataDir: invocation.paths.root }, invocation.json);
+      }
+      if (command === "agent") {
+        return await agentCommand(registry, args, invocation.json);
+      }
+      if (command === "channel") {
+        return await channelCommand(
+          registry,
+          credentials,
+          args,
+          invocation.json,
+          knownSecrets,
+        );
+      }
+      if (command === "group") {
+        return await groupCommand(registry, args, invocation.json);
+      }
+      if (command === "doctor") {
+        const options = parseOptions(args, [], ["--deep"]);
+        const report = await runDoctor(
+          invocation.paths,
+          registry,
+          credentials,
+          options.flags.has("--deep"),
+        );
+        return {
+          code: report.ok ? 0 : 1,
+          stdout: JSON.stringify(report, null, invocation.json ? 0 : 2),
+          stderr: "",
+        };
+      }
+      throw new Error(`unknown command ${command}`);
+    } finally {
+      registry.close();
+    }
+  } catch (error) {
+    return {
+      code: 2,
+      stdout: "",
+      stderr: String(redact(error instanceof Error ? error.message : String(error), knownSecrets)),
+    };
+  }
+}
+
+export { HELP as CLI_HELP };

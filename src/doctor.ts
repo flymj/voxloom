@@ -1,0 +1,392 @@
+import { intentResolution, llmGateway } from "@aerie/agent-core";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { join } from "node:path";
+
+import { BUILD_INFO } from "./build-info.ts";
+import type {
+  ChannelAdapter,
+  ChannelHealth,
+  SendReceipt,
+  SendTarget,
+} from "./channels/contracts.ts";
+import { resolvePaths, type VoxLoomPaths } from "./config/paths.ts";
+import { Dispatcher } from "./dispatch/dispatcher.ts";
+import type { OutboundMessage } from "./domain.ts";
+import { materializeRuntimePack } from "./runtime/pack.ts";
+import { RuntimeHost, type RuntimeIdentity } from "./runtime/runtime-host.ts";
+import type { CredentialStore } from "./secrets/credential-store.ts";
+import { Registry } from "./storage/registry.ts";
+
+export interface DoctorReport {
+  ok: boolean;
+  dataDir: string;
+  configuredRuntimeModel: string;
+  credentialFileMode: string;
+  taskPack: "ready" | "failed";
+  duplicateClientIds: string[];
+  enabledConnections: number;
+  runtime: RuntimeIdentity | { unavailable: true };
+  runtimeSourceRevision: string;
+  sdk: {
+    dingtalkStream: string;
+    dingtalkOpenApi: string;
+  };
+  issues: string[];
+  deepVerticalLoop?: "passed" | "failed";
+  runtimeMode?: "in_process";
+  sidecarProcessesStarted?: 0;
+}
+
+class DoctorChannel implements ChannelAdapter {
+  readonly sent: Array<{ target: SendTarget; message: OutboundMessage }> = [];
+
+  async connect(): Promise<void> {}
+
+  async disconnect(): Promise<void> {}
+
+  health(): ChannelHealth {
+    return { state: "ready", detail: "doctor fixture", updatedAt: 0 };
+  }
+
+  async send(target: SendTarget, message: OutboundMessage): Promise<SendReceipt> {
+    this.sent.push({ target, message });
+    return {
+      providerMessageId: `doctor:${this.sent.length}`,
+      mode: "proactive",
+    };
+  }
+}
+
+function modelDecision(): Record<string, unknown> {
+  return {
+    schema_version: "flyclaw.intent.model-decision.v1",
+    status: "resolved",
+    goal: {
+      goal: "Answer the question.",
+      original_language_summary: "回答问题",
+      constraints: [],
+      requested_output: "brief response",
+      referenced_turn_refs: [],
+      referenced_resource_refs: [],
+      grounding_scope: {},
+    },
+    capability_requirements: [],
+    path: {
+      revision: 1,
+      hypotheses: [],
+      steps: [
+        {
+          step_id: "respond",
+          purpose: "answer directly",
+          capability_requirement_ids: [],
+          expected_observations: [],
+          evidence_goal_ids: [],
+          adaptable: true,
+        },
+      ],
+      stop_conditions: [
+        {
+          condition_id: "answered",
+          kind: "goal_satisfied",
+          description: "Answered.",
+        },
+      ],
+      clarification_points: [],
+    },
+    evidence_requirements: [],
+    requested_effects: [],
+    clarification: { required: false, question: "", reason_code: "" },
+    confidence: 0.99,
+  };
+}
+
+function scriptedTurnSet(answer: string): llmGateway.ModelStreamEvent[][] {
+  const decision = modelDecision();
+  const digest = intentResolution.digestJson(
+    intentResolution.dumpModelIntentDecision(
+      intentResolution.makeModelIntentDecision(decision),
+    ),
+  );
+  return [
+    [
+      { kind: "model.request.started", payload: { request_id: "intent" } },
+      {
+        kind: "model.content.delta",
+        payload: { delta: JSON.stringify(decision) },
+      },
+      { kind: "model.stop", payload: { reason: "stop" } },
+    ],
+    [
+      { kind: "model.request.started", payload: { request_id: "coverage" } },
+      {
+        kind: "model.content.delta",
+        payload: {
+          delta: JSON.stringify({
+            schema_version: "flyclaw.intent.model-coverage-review.v1",
+            reviewed_resolution_digest: digest,
+            verdict: "complete",
+            omissions: [],
+            clarification_question: "",
+            confidence: 0.99,
+          }),
+        },
+      },
+      { kind: "model.stop", payload: { reason: "stop" } },
+    ],
+    [
+      { kind: "model.request.started", payload: { request_id: "answer" } },
+      { kind: "model.content.delta", payload: { delta: answer } },
+      { kind: "model.stop", payload: { reason: "stop" } },
+    ],
+  ];
+}
+
+function inspectModelCatalog(paths: VoxLoomPaths, issues: string[]): string {
+  const path = join(paths.runtimeDataDir, "runtime-models.json");
+  if (!existsSync(path)) return "not_configured";
+  try {
+    const document = JSON.parse(readFileSync(path, "utf8")) as unknown;
+    if (typeof document !== "object" || document === null) throw new Error("not an object");
+    const catalog = (document as { catalog?: unknown }).catalog;
+    if (typeof catalog !== "object" || catalog === null || Array.isArray(catalog)) {
+      throw new Error("catalog is unavailable");
+    }
+    const models = Object.keys(catalog).sort();
+    return models[0] ?? "not_configured";
+  } catch (error) {
+    issues.push(
+      `Runtime model catalog is unreadable: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return "not_configured";
+  }
+}
+
+async function deepVerticalLoop(paths: VoxLoomPaths): Promise<RuntimeIdentity> {
+  mkdirSync(paths.root, { recursive: true });
+  const deepRoot = mkdtempSync(join(paths.root, ".doctor-deep-"));
+  const deepPaths = resolvePaths(deepRoot);
+  mkdirSync(deepPaths.runtimeDataDir, { recursive: true });
+  writeFileSync(
+    join(deepPaths.runtimeDataDir, "runtime-models.json"),
+    JSON.stringify({
+      schema_version: "flyclaw.runtime.models.v1",
+      providers: { fixture: { label: "Fixture" } },
+      catalog: {
+        "fixture:model": {
+          id: "fixture:model",
+          provider: "fixture",
+          label: "Fixture",
+          capabilities: ["text_generation"],
+        },
+      },
+    }),
+    "utf8",
+  );
+  const turns = [
+    ...scriptedTurnSet("doctor-answer-a"),
+    ...scriptedTurnSet("doctor-answer-b"),
+  ];
+  const registry = Registry.open(deepPaths.registryDb);
+  let runtime: RuntimeHost | null = null;
+  try {
+    runtime = await RuntimeHost.start({
+      paths: deepPaths,
+      sessionStore: registry,
+      modelGateway: new llmGateway.ScriptedCorpusGateway(turns),
+    });
+    registry.createConnection({
+      connectionId: "doctor-connection",
+      displayName: "Doctor",
+      clientId: `doctor-${crypto.randomUUID()}`,
+      robotCode: "doctor-robot",
+      secretRef: "doctor/unused",
+      secretGeneration: 1,
+    });
+    const questions = [
+      { conversationId: "doctor-group-a", name: "Doctor A", instruction: "A" },
+      { conversationId: "doctor-group-b", name: "Doctor B", instruction: "B" },
+    ];
+    const inboxIds: string[] = [];
+    for (const [index, item] of questions.entries()) {
+      registry.discover({
+        provider: "dingtalk",
+        connectionId: "doctor-connection",
+        conversationId: item.conversationId,
+        conversationKind: "group",
+        displayName: item.conversationId,
+        seenAt: index,
+      });
+      const agent = registry.createAgent({
+        displayName: item.name,
+        instructions: item.instruction,
+        modelId: "fixture:model",
+        capabilityPacks: ["assistant"],
+      });
+      registry.bindGroup(
+        "doctor-connection",
+        item.conversationId,
+        agent.agentId,
+        null,
+      );
+      inboxIds.push(registry.acceptEvent({
+        provider: "dingtalk",
+        connectionId: "doctor-connection",
+        transportEventId: `doctor-event-${index}`,
+        conversationId: item.conversationId,
+        conversationKind: "group",
+        conversationTitle: item.conversationId,
+        senderId: "doctor-user",
+        senderDisplayName: "Doctor",
+        mentioned: true,
+        messageType: "text",
+        text: `doctor question ${index}`,
+        occurredAt: index,
+        receivedAt: index,
+      }).inboxId);
+    }
+    const channel = new DoctorChannel();
+    const runtimeFailures: string[] = [];
+    const dispatcher = new Dispatcher({
+      registry,
+      runtime: {
+        run: async (input) => {
+          try {
+            return await runtime!.run(input);
+          } catch (error) {
+            runtimeFailures.push(
+              error instanceof Error ? error.message : String(error),
+            );
+            throw error;
+          }
+        },
+      },
+      channels: channel,
+      workerId: "doctor",
+      leaseMs: 1_000,
+      maxAttempts: 1,
+    });
+    await dispatcher.tick(10);
+    await dispatcher.tick(11);
+    const replies = channel.sent.map((item) => item.message.text);
+    if (
+      replies.length !== 2 ||
+      new Set(replies).size !== 2 ||
+      registry.count("runtime_sessions") !== 2
+    ) {
+      const runs = inboxIds.map((inboxId) => registry.getRun(inboxId));
+      throw new Error(
+        `deep vertical loop did not preserve two isolated replies: ${JSON.stringify({ replies, runs, runtimeFailures })}`,
+      );
+    }
+    return runtime.identity();
+  } finally {
+    if (runtime !== null) await runtime.close();
+    registry.close();
+    rmSync(deepRoot, { recursive: true, force: true });
+  }
+}
+
+export async function runDoctor(
+  paths: VoxLoomPaths,
+  registry: Registry,
+  credentials: CredentialStore,
+  deep: boolean,
+): Promise<DoctorReport> {
+  const issues: string[] = [];
+  const connections = registry.listConnections();
+  const enabledConnections = connections.filter((item) => item.enabled);
+  const seenClientIds = new Set<string>();
+  const duplicateClientIds = [...new Set(
+    connections.flatMap((connection) => {
+      if (seenClientIds.has(connection.clientId)) return [connection.clientId];
+      seenClientIds.add(connection.clientId);
+      return [];
+    }),
+  )];
+  if (duplicateClientIds.length > 0) issues.push("duplicate DingTalk ClientIDs");
+
+  let credentialFileMode = "not_created";
+  if (existsSync(paths.credentialsFile)) {
+    credentialFileMode = `0${(statSync(paths.credentialsFile).mode & 0o777).toString(8)}`;
+    if (credentialFileMode !== "0600") issues.push("credential file mode is not 0600");
+  }
+  for (const connection of enabledConnections) {
+    try {
+      const credential = credentials.getDingTalkSecret(connection.secretRef);
+      if (credential.generation !== connection.secretGeneration) {
+        issues.push(`credential generation mismatch for ${connection.connectionId}`);
+      }
+    } catch {
+      issues.push(`credential unavailable for ${connection.connectionId}`);
+    }
+  }
+
+  const configuredRuntimeModel = inspectModelCatalog(paths, issues);
+  if (enabledConnections.length > 0 && configuredRuntimeModel === "not_configured") {
+    issues.push("enabled channels require a configured Runtime model");
+  }
+  let taskPack: DoctorReport["taskPack"] = "ready";
+  try {
+    materializeRuntimePack(paths.runtimePackDir);
+  } catch (error) {
+    taskPack = "failed";
+    issues.push(
+      `Task Pack materialization failed: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  let runtime: DoctorReport["runtime"] = { unavailable: true };
+  if (deep) {
+    try {
+      runtime = await deepVerticalLoop(paths);
+    } catch (error) {
+      issues.push(
+        `deep vertical loop failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  } else {
+    let host: RuntimeHost | null = null;
+    try {
+      host = await RuntimeHost.start({ paths, sessionStore: registry });
+      runtime = host.identity();
+    } catch (error) {
+      issues.push(
+        `Runtime startup failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    } finally {
+      if (host !== null) await host.close();
+    }
+  }
+
+  const deepPassed = deep && !("unavailable" in runtime);
+  const report: DoctorReport = {
+    ok: issues.length === 0,
+    dataDir: paths.root,
+    configuredRuntimeModel,
+    credentialFileMode,
+    taskPack,
+    duplicateClientIds,
+    enabledConnections: enabledConnections.length,
+    runtime,
+    runtimeSourceRevision: BUILD_INFO.runtimeSourceRevision,
+    sdk: {
+      dingtalkStream: BUILD_INFO.dingtalkStreamVersion,
+      dingtalkOpenApi: BUILD_INFO.dingtalkOpenApiVersion,
+    },
+    issues,
+  };
+  if (deep) {
+    report.deepVerticalLoop = deepPassed ? "passed" : "failed";
+    report.runtimeMode = "in_process";
+    report.sidecarProcessesStarted = 0;
+  }
+  return report;
+}

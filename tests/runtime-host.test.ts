@@ -9,6 +9,13 @@ import { resolvePaths } from "../src/config/paths.ts";
 import { RuntimeHost } from "../src/runtime/runtime-host.ts";
 import { Registry } from "../src/storage/registry.ts";
 
+const processLifetimeRoots: string[] = [];
+process.once("exit", () => {
+  for (const root of processLifetimeRoots) {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 class RecordingGateway implements llmGateway.ModelGateway {
   readonly requests: llmGateway.ModelRequest[] = [];
 
@@ -24,6 +31,7 @@ test(
   "runs two generic scopes without leaking application identities",
   async () => {
     const root = mkdtempSync(join(tmpdir(), "voxloom-runtime-"));
+    processLifetimeRoots.push(root);
     const paths = resolvePaths(root);
     mkdirSync(paths.runtimeDataDir, { recursive: true });
     writeFileSync(
@@ -161,7 +169,6 @@ test(
     } finally {
       await host.close();
       registry.close();
-      rmSync(root, { recursive: true, force: true });
     }
   },
   30_000,

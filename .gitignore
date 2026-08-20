@@ -1,6 +1,7 @@
 .worktrees/
 node_modules/
 dist/
+.*.bun-build
 .voxloom/
 *.sqlite
 *.sqlite-shm
