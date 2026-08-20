@@ -1,0 +1,1010 @@
+import { Database } from "bun:sqlite";
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+
+import {
+  agentCreateSchema,
+  channelEventSchema,
+  type AgentCreate,
+  type AgentDefinition,
+  type ChannelConnection,
+  type ChannelEvent,
+  type DiscoveredConversation,
+  type GroupInstallation,
+  type OutboundMessage,
+  type Provider,
+  type RunReceipt,
+} from "../domain.ts";
+
+const SCHEMA_VERSION = 1;
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS schema_meta(
+  singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+  version INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS agents(
+  agent_id TEXT PRIMARY KEY,
+  display_name TEXT NOT NULL,
+  instructions TEXT NOT NULL,
+  model_id TEXT NOT NULL,
+  capability_packs TEXT NOT NULL,
+  enabled INTEGER NOT NULL,
+  revision INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS connections(
+  connection_id TEXT PRIMARY KEY,
+  provider TEXT NOT NULL CHECK(provider='dingtalk'),
+  display_name TEXT NOT NULL,
+  client_id TEXT NOT NULL UNIQUE,
+  robot_code TEXT NOT NULL,
+  secret_ref TEXT NOT NULL,
+  secret_generation INTEGER NOT NULL,
+  enabled INTEGER NOT NULL,
+  revision INTEGER NOT NULL,
+  health TEXT NOT NULL DEFAULT 'stopped',
+  health_detail TEXT NOT NULL DEFAULT '',
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS discovered_conversations(
+  provider TEXT NOT NULL,
+  connection_id TEXT NOT NULL,
+  conversation_id TEXT NOT NULL,
+  conversation_kind TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  first_seen_at INTEGER NOT NULL,
+  last_seen_at INTEGER NOT NULL,
+  setup_hint_at INTEGER,
+  PRIMARY KEY(provider, connection_id, conversation_id)
+);
+CREATE TABLE IF NOT EXISTS installations(
+  installation_id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL UNIQUE,
+  provider TEXT NOT NULL,
+  connection_id TEXT NOT NULL,
+  conversation_id TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  enabled INTEGER NOT NULL,
+  revision INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE(provider, connection_id, conversation_id)
+);
+CREATE TABLE IF NOT EXISTS inbox(
+  inbox_id TEXT PRIMARY KEY,
+  provider TEXT NOT NULL,
+  connection_id TEXT NOT NULL,
+  transport_event_id TEXT NOT NULL,
+  conversation_id TEXT NOT NULL,
+  event_json TEXT NOT NULL,
+  status TEXT NOT NULL,
+  attempt_count INTEGER NOT NULL DEFAULT 0,
+  lease_owner TEXT,
+  lease_until INTEGER,
+  available_at INTEGER NOT NULL,
+  last_error TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE(provider, connection_id, transport_event_id)
+);
+CREATE TABLE IF NOT EXISTS runtime_sessions(
+  session_scope_id TEXT NOT NULL,
+  instruction_revision INTEGER NOT NULL,
+  repository_id TEXT NOT NULL,
+  runtime_session_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY(session_scope_id, instruction_revision)
+);
+CREATE TABLE IF NOT EXISTS runs(
+  inbox_id TEXT PRIMARY KEY,
+  installation_id TEXT NOT NULL,
+  runtime_session_id TEXT NOT NULL,
+  runtime_run_id TEXT NOT NULL,
+  client_request_id TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL,
+  result_text TEXT NOT NULL DEFAULT '',
+  error_text TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS outbound(
+  outbound_id TEXT PRIMARY KEY,
+  inbox_id TEXT NOT NULL UNIQUE,
+  connection_id TEXT NOT NULL,
+  conversation_id TEXT NOT NULL,
+  inbound_transport_event_id TEXT NOT NULL,
+  body_json TEXT NOT NULL,
+  status TEXT NOT NULL,
+  attempt_count INTEGER NOT NULL DEFAULT 0,
+  lease_owner TEXT,
+  lease_until INTEGER,
+  available_at INTEGER NOT NULL,
+  provider_receipt TEXT NOT NULL DEFAULT '',
+  last_error TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS audit(
+  audit_id TEXT PRIMARY KEY,
+  action TEXT NOT NULL,
+  entity_type TEXT NOT NULL,
+  entity_id TEXT NOT NULL,
+  detail_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+`;
+
+const COUNTABLE_TABLES = new Set([
+  "agents",
+  "connections",
+  "discovered_conversations",
+  "installations",
+  "inbox",
+  "runtime_sessions",
+  "runs",
+  "outbound",
+  "audit",
+] as const);
+
+export type CountableTable = (typeof COUNTABLE_TABLES extends Set<infer T> ? T : never);
+
+export class RevisionConflictError extends Error {}
+export class PersistenceConflictError extends Error {}
+
+export interface InboxRecord {
+  inboxId: string;
+  event: ChannelEvent;
+  status: "pending" | "retry" | "processing" | "completed" | "dead";
+  attemptCount: number;
+  leaseOwner: string | null;
+  leaseUntil: number | null;
+  availableAt: number;
+  lastError: string;
+}
+
+export interface RuntimeSessionRecord {
+  sessionScopeId: string;
+  instructionRevision: number;
+  repositoryId: string;
+  runtimeSessionId: string;
+  createdAt: number;
+}
+
+export interface OutboundCreate {
+  inboxId: string;
+  connectionId: string;
+  conversationId: string;
+  inboundTransportEventId: string;
+  body: OutboundMessage;
+  availableAt: number;
+}
+
+export interface OutboundRecord extends OutboundCreate {
+  outboundId: string;
+  status: "pending" | "retry" | "processing" | "completed" | "dead";
+  attemptCount: number;
+  leaseOwner: string | null;
+  leaseUntil: number | null;
+  providerReceipt: string;
+  lastError: string;
+}
+
+interface AgentRow {
+  agent_id: string;
+  display_name: string;
+  instructions: string;
+  model_id: string;
+  capability_packs: string;
+  enabled: number;
+  revision: number;
+}
+
+interface ConnectionRow {
+  connection_id: string;
+  provider: string;
+  display_name: string;
+  client_id: string;
+  robot_code: string;
+  secret_ref: string;
+  secret_generation: number;
+  enabled: number;
+  revision: number;
+  health: string;
+  health_detail: string;
+}
+
+interface DiscoveryRow {
+  provider: string;
+  connection_id: string;
+  conversation_id: string;
+  conversation_kind: string;
+  display_name: string;
+  first_seen_at: number;
+  last_seen_at: number;
+  setup_hint_at: number | null;
+}
+
+interface InstallationRow {
+  installation_id: string;
+  workspace_id: string;
+  provider: string;
+  connection_id: string;
+  conversation_id: string;
+  agent_id: string;
+  enabled: number;
+  revision: number;
+}
+
+interface InboxRow {
+  inbox_id: string;
+  event_json: string;
+  status: InboxRecord["status"];
+  attempt_count: number;
+  lease_owner: string | null;
+  lease_until: number | null;
+  available_at: number;
+  last_error: string;
+}
+
+interface RuntimeSessionRow {
+  session_scope_id: string;
+  instruction_revision: number;
+  repository_id: string;
+  runtime_session_id: string;
+  created_at: number;
+}
+
+interface RunRow {
+  inbox_id: string;
+  installation_id: string;
+  runtime_session_id: string;
+  runtime_run_id: string;
+  status: RunReceipt["status"];
+  result_text: string;
+  error_text: string;
+}
+
+interface OutboundRow {
+  outbound_id: string;
+  inbox_id: string;
+  connection_id: string;
+  conversation_id: string;
+  inbound_transport_event_id: string;
+  body_json: string;
+  status: OutboundRecord["status"];
+  attempt_count: number;
+  lease_owner: string | null;
+  lease_until: number | null;
+  available_at: number;
+  provider_receipt: string;
+  last_error: string;
+}
+
+function agentFromRow(row: AgentRow): AgentDefinition {
+  return {
+    agentId: row.agent_id,
+    displayName: row.display_name,
+    instructions: row.instructions,
+    modelId: row.model_id,
+    capabilityPacks: JSON.parse(row.capability_packs) as ["assistant"],
+    enabled: row.enabled === 1,
+    revision: row.revision,
+  };
+}
+
+function connectionFromRow(row: ConnectionRow): ChannelConnection {
+  const health = row.health;
+  if (!["stopped", "connecting", "ready", "degraded"].includes(health)) {
+    throw new Error(`invalid persisted connection health ${health}`);
+  }
+  return {
+    connectionId: row.connection_id,
+    provider: row.provider as Provider,
+    displayName: row.display_name,
+    clientId: row.client_id,
+    robotCode: row.robot_code,
+    secretRef: row.secret_ref,
+    secretGeneration: row.secret_generation,
+    enabled: row.enabled === 1,
+    revision: row.revision,
+    healthState: health as ChannelConnection["healthState"],
+    healthDetail: row.health_detail,
+  };
+}
+
+function discoveryFromRow(row: DiscoveryRow): DiscoveredConversation {
+  return {
+    provider: row.provider as Provider,
+    connectionId: row.connection_id,
+    conversationId: row.conversation_id,
+    conversationKind: row.conversation_kind as ChannelEvent["conversationKind"],
+    displayName: row.display_name,
+    firstSeenAt: row.first_seen_at,
+    lastSeenAt: row.last_seen_at,
+  };
+}
+
+function installationFromRow(row: InstallationRow): GroupInstallation {
+  return {
+    installationId: row.installation_id,
+    workspaceId: row.workspace_id,
+    provider: row.provider as Provider,
+    connectionId: row.connection_id,
+    conversationId: row.conversation_id,
+    agentId: row.agent_id,
+    enabled: row.enabled === 1,
+    revision: row.revision,
+  };
+}
+
+function inboxFromRow(row: InboxRow): InboxRecord {
+  return {
+    inboxId: row.inbox_id,
+    event: channelEventSchema.parse(JSON.parse(row.event_json)),
+    status: row.status,
+    attemptCount: row.attempt_count,
+    leaseOwner: row.lease_owner,
+    leaseUntil: row.lease_until,
+    availableAt: row.available_at,
+    lastError: row.last_error,
+  };
+}
+
+function runtimeSessionFromRow(row: RuntimeSessionRow): RuntimeSessionRecord {
+  return {
+    sessionScopeId: row.session_scope_id,
+    instructionRevision: row.instruction_revision,
+    repositoryId: row.repository_id,
+    runtimeSessionId: row.runtime_session_id,
+    createdAt: row.created_at,
+  };
+}
+
+function runFromRow(row: RunRow): RunReceipt {
+  return {
+    inboxId: row.inbox_id,
+    installationId: row.installation_id,
+    runtimeSessionId: row.runtime_session_id,
+    runtimeRunId: row.runtime_run_id,
+    status: row.status,
+    resultText: row.result_text,
+    errorText: row.error_text,
+  };
+}
+
+function outboundFromRow(row: OutboundRow): OutboundRecord {
+  return {
+    outboundId: row.outbound_id,
+    inboxId: row.inbox_id,
+    connectionId: row.connection_id,
+    conversationId: row.conversation_id,
+    inboundTransportEventId: row.inbound_transport_event_id,
+    body: JSON.parse(row.body_json) as OutboundMessage,
+    status: row.status,
+    attemptCount: row.attempt_count,
+    leaseOwner: row.lease_owner,
+    leaseUntil: row.lease_until,
+    availableAt: row.available_at,
+    providerReceipt: row.provider_receipt,
+    lastError: row.last_error,
+  };
+}
+
+function sameRecord(left: unknown, right: unknown): boolean {
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
+export class Registry {
+  private constructor(private readonly db: Database) {}
+
+  static open(path: string): Registry {
+    mkdirSync(dirname(path), { recursive: true });
+    const db = new Database(path, { create: true, strict: true });
+    db.exec("PRAGMA journal_mode=WAL");
+    db.exec("PRAGMA foreign_keys=ON");
+    db.transaction(() => {
+      db.exec(SCHEMA);
+      const version = db
+        .query("SELECT version FROM schema_meta WHERE singleton=1")
+        .get() as { version: number } | null;
+      if (version === null) {
+        db.query("INSERT INTO schema_meta(singleton, version) VALUES(1, ?)").run(
+          SCHEMA_VERSION,
+        );
+      } else if (version.version !== SCHEMA_VERSION) {
+        throw new Error(`unsupported registry schema version ${version.version}`);
+      }
+    }).exclusive();
+    return new Registry(db);
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  count(table: CountableTable): number {
+    if (!COUNTABLE_TABLES.has(table)) throw new Error("unsupported count table");
+    const row = this.db.query(`SELECT COUNT(*) AS count FROM ${table}`).get() as {
+      count: number;
+    };
+    return Number(row.count);
+  }
+
+  createAgent(input: AgentCreate): AgentDefinition {
+    const parsed = agentCreateSchema.parse(input);
+    const agentId = crypto.randomUUID();
+    const now = Date.now();
+    this.db
+      .query(
+        "INSERT INTO agents(agent_id,display_name,instructions,model_id,capability_packs,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,1,1,?,?)",
+      )
+      .run(
+        agentId,
+        parsed.displayName,
+        parsed.instructions,
+        parsed.modelId,
+        JSON.stringify(parsed.capabilityPacks),
+        now,
+        now,
+      );
+    return this.getAgent(agentId)!;
+  }
+
+  getAgent(agentId: string): AgentDefinition | null {
+    const row = this.db.query("SELECT * FROM agents WHERE agent_id=?").get(agentId) as
+      | AgentRow
+      | null;
+    return row === null ? null : agentFromRow(row);
+  }
+
+  listAgents(): AgentDefinition[] {
+    return (this.db.query("SELECT * FROM agents ORDER BY created_at,agent_id").all() as AgentRow[]).map(
+      agentFromRow,
+    );
+  }
+
+  setAgentEnabled(
+    agentId: string,
+    enabled: boolean,
+    expectedRevision: number,
+  ): AgentDefinition {
+    const changed = this.db
+      .query(
+        "UPDATE agents SET enabled=?,revision=revision+1,updated_at=? WHERE agent_id=? AND revision=?",
+      )
+      .run(enabled ? 1 : 0, Date.now(), agentId, expectedRevision);
+    if (Number(changed.changes) !== 1) {
+      throw new RevisionConflictError(`agent ${agentId} revision conflict`);
+    }
+    return this.getAgent(agentId)!;
+  }
+
+  createConnection(input: {
+    connectionId?: string;
+    displayName: string;
+    clientId: string;
+    robotCode: string;
+    secretRef: string;
+    secretGeneration: number;
+  }): ChannelConnection {
+    const values = Object.fromEntries(
+      Object.entries(input).map(([key, value]) => [
+        key,
+        typeof value === "string" ? value.trim() : value,
+      ]),
+    ) as typeof input;
+    if (
+      !values.displayName ||
+      !values.clientId ||
+      !values.robotCode ||
+      !values.secretRef ||
+      !Number.isInteger(values.secretGeneration) ||
+      values.secretGeneration < 1
+    ) {
+      throw new Error("invalid DingTalk connection");
+    }
+    const connectionId = values.connectionId || crypto.randomUUID();
+    this.db
+      .query(
+        "INSERT INTO connections(connection_id,provider,display_name,client_id,robot_code,secret_ref,secret_generation,enabled,revision,health,health_detail,updated_at) VALUES(?,'dingtalk',?,?,?,?,?,1,1,'stopped','',?)",
+      )
+      .run(
+        connectionId,
+        values.displayName,
+        values.clientId,
+        values.robotCode,
+        values.secretRef,
+        values.secretGeneration,
+        Date.now(),
+      );
+    return this.getConnection(connectionId)!;
+  }
+
+  getConnection(connectionId: string): ChannelConnection | null {
+    const row = this.db
+      .query("SELECT * FROM connections WHERE connection_id=?")
+      .get(connectionId) as ConnectionRow | null;
+    return row === null ? null : connectionFromRow(row);
+  }
+
+  listConnections(): ChannelConnection[] {
+    return (this.db
+      .query("SELECT * FROM connections ORDER BY updated_at,connection_id")
+      .all() as ConnectionRow[]).map(connectionFromRow);
+  }
+
+  setConnectionEnabled(
+    connectionId: string,
+    enabled: boolean,
+    expectedRevision: number,
+  ): ChannelConnection {
+    const changed = this.db
+      .query(
+        "UPDATE connections SET enabled=?,revision=revision+1,updated_at=? WHERE connection_id=? AND revision=?",
+      )
+      .run(enabled ? 1 : 0, Date.now(), connectionId, expectedRevision);
+    if (Number(changed.changes) !== 1) {
+      throw new RevisionConflictError(`connection ${connectionId} revision conflict`);
+    }
+    return this.getConnection(connectionId)!;
+  }
+
+  updateConnectionHealth(connectionId: string, health: ChannelConnection["healthState"], detail: string): void {
+    const changed = this.db
+      .query("UPDATE connections SET health=?,health_detail=?,updated_at=? WHERE connection_id=?")
+      .run(health, detail.slice(0, 2_000), Date.now(), connectionId);
+    if (Number(changed.changes) !== 1) throw new Error(`connection ${connectionId} not found`);
+  }
+
+  discover(input: {
+    provider: Provider;
+    connectionId: string;
+    conversationId: string;
+    conversationKind: ChannelEvent["conversationKind"];
+    displayName: string;
+    seenAt: number;
+  }): DiscoveredConversation {
+    this.db
+      .query(
+        `INSERT INTO discovered_conversations(provider,connection_id,conversation_id,conversation_kind,display_name,first_seen_at,last_seen_at)
+         VALUES(?,?,?,?,?,?,?)
+         ON CONFLICT(provider,connection_id,conversation_id) DO UPDATE SET
+           conversation_kind=excluded.conversation_kind,
+           display_name=CASE WHEN excluded.display_name='' THEN discovered_conversations.display_name ELSE excluded.display_name END,
+           last_seen_at=MAX(discovered_conversations.last_seen_at,excluded.last_seen_at)`,
+      )
+      .run(
+        input.provider,
+        input.connectionId,
+        input.conversationId,
+        input.conversationKind,
+        input.displayName.slice(0, 500),
+        input.seenAt,
+        input.seenAt,
+      );
+    return this.getDiscovered(input.connectionId, input.conversationId)!;
+  }
+
+  getDiscovered(connectionId: string, conversationId: string): DiscoveredConversation | null {
+    const row = this.db
+      .query(
+        "SELECT * FROM discovered_conversations WHERE provider='dingtalk' AND connection_id=? AND conversation_id=?",
+      )
+      .get(connectionId, conversationId) as DiscoveryRow | null;
+    return row === null ? null : discoveryFromRow(row);
+  }
+
+  listDiscovered(): DiscoveredConversation[] {
+    return (this.db
+      .query("SELECT * FROM discovered_conversations ORDER BY last_seen_at DESC")
+      .all() as DiscoveryRow[]).map(discoveryFromRow);
+  }
+
+  claimSetupHint(
+    provider: Provider,
+    connectionId: string,
+    conversationId: string,
+    now: number,
+    windowMs: number,
+  ): boolean {
+    return this.db.transaction(() => {
+      const row = this.db
+        .query(
+          "SELECT setup_hint_at FROM discovered_conversations WHERE provider=? AND connection_id=? AND conversation_id=?",
+        )
+        .get(provider, connectionId, conversationId) as { setup_hint_at: number | null } | null;
+      if (row === null) return false;
+      if (row.setup_hint_at !== null && row.setup_hint_at > now - windowMs) return false;
+      this.db
+        .query(
+          "UPDATE discovered_conversations SET setup_hint_at=? WHERE provider=? AND connection_id=? AND conversation_id=?",
+        )
+        .run(now, provider, connectionId, conversationId);
+      return true;
+    }).immediate();
+  }
+
+  bindGroup(
+    connectionId: string,
+    conversationId: string,
+    agentId: string,
+    expectedRevision: number | null,
+  ): GroupInstallation {
+    return this.db.transaction(() => {
+      const connection = this.getConnection(connectionId);
+      const agent = this.getAgent(agentId);
+      const discovery = this.getDiscovered(connectionId, conversationId);
+      if (connection === null || !connection.enabled) throw new Error("active connection not found");
+      if (agent === null || !agent.enabled) throw new Error("active Agent not found");
+      if (discovery === null) throw new Error("discovered conversation not found");
+      const existing = this.findInstallation("dingtalk", connectionId, conversationId);
+      const now = Date.now();
+      let installationId: string;
+      if (existing === null) {
+        if (expectedRevision !== null) throw new RevisionConflictError("binding revision conflict");
+        installationId = crypto.randomUUID();
+        this.db
+          .query(
+            "INSERT INTO installations(installation_id,workspace_id,provider,connection_id,conversation_id,agent_id,enabled,revision,created_at,updated_at) VALUES(?,?,'dingtalk',?,?,?,1,1,?,?)",
+          )
+          .run(
+            installationId,
+            crypto.randomUUID(),
+            connectionId,
+            conversationId,
+            agentId,
+            now,
+            now,
+          );
+      } else {
+        if (expectedRevision !== existing.revision) {
+          throw new RevisionConflictError("binding revision conflict");
+        }
+        installationId = existing.installationId;
+        this.db
+          .query(
+            "UPDATE installations SET agent_id=?,enabled=1,revision=revision+1,updated_at=? WHERE installation_id=? AND revision=?",
+          )
+          .run(agentId, now, installationId, expectedRevision);
+      }
+      const installation = this.getInstallation(installationId)!;
+      this.audit("group.bind", "installation", installationId, {
+        connectionId,
+        conversationId,
+        agentId,
+        revision: installation.revision,
+      });
+      return installation;
+    }).immediate();
+  }
+
+  unbindGroup(installationId: string, expectedRevision: number): GroupInstallation {
+    return this.db.transaction(() => {
+      const changed = this.db
+        .query(
+          "UPDATE installations SET enabled=0,revision=revision+1,updated_at=? WHERE installation_id=? AND revision=?",
+        )
+        .run(Date.now(), installationId, expectedRevision);
+      if (Number(changed.changes) !== 1) {
+        throw new RevisionConflictError("binding revision conflict");
+      }
+      const installation = this.getInstallation(installationId)!;
+      this.audit("group.unbind", "installation", installationId, {
+        revision: installation.revision,
+      });
+      return installation;
+    }).immediate();
+  }
+
+  getInstallation(installationId: string): GroupInstallation | null {
+    const row = this.db
+      .query("SELECT * FROM installations WHERE installation_id=?")
+      .get(installationId) as InstallationRow | null;
+    return row === null ? null : installationFromRow(row);
+  }
+
+  listInstallations(): GroupInstallation[] {
+    return (this.db
+      .query("SELECT * FROM installations ORDER BY created_at,installation_id")
+      .all() as InstallationRow[]).map(installationFromRow);
+  }
+
+  findInstallation(
+    provider: Provider,
+    connectionId: string,
+    conversationId: string,
+  ): GroupInstallation | null {
+    const row = this.db
+      .query(
+        "SELECT * FROM installations WHERE provider=? AND connection_id=? AND conversation_id=?",
+      )
+      .get(provider, connectionId, conversationId) as InstallationRow | null;
+    return row === null ? null : installationFromRow(row);
+  }
+
+  acceptEvent(event: ChannelEvent): { inboxId: string; inserted: boolean } {
+    const parsed = channelEventSchema.parse(event);
+    return this.db.transaction(() => {
+      const existing = this.db
+        .query(
+          "SELECT inbox_id FROM inbox WHERE provider=? AND connection_id=? AND transport_event_id=?",
+        )
+        .get(parsed.provider, parsed.connectionId, parsed.transportEventId) as
+        | { inbox_id: string }
+        | null;
+      if (existing !== null) return { inboxId: existing.inbox_id, inserted: false };
+      const inboxId = crypto.randomUUID();
+      this.db
+        .query(
+          "INSERT INTO inbox(inbox_id,provider,connection_id,transport_event_id,conversation_id,event_json,status,available_at,created_at,updated_at) VALUES(?,?,?,?,?,?,'pending',?,?,?)",
+        )
+        .run(
+          inboxId,
+          parsed.provider,
+          parsed.connectionId,
+          parsed.transportEventId,
+          parsed.conversationId,
+          JSON.stringify(parsed),
+          parsed.receivedAt,
+          parsed.receivedAt,
+          parsed.receivedAt,
+        );
+      return { inboxId, inserted: true };
+    }).immediate();
+  }
+
+  getInbox(inboxId: string): InboxRecord | null {
+    const row = this.db.query("SELECT * FROM inbox WHERE inbox_id=?").get(inboxId) as
+      | InboxRow
+      | null;
+    return row === null ? null : inboxFromRow(row);
+  }
+
+  claimInbox(owner: string, now: number, leaseMs: number): InboxRecord | null {
+    return this.db.transaction(() => {
+      const row = this.db
+        .query(
+          `SELECT inbox_id FROM inbox
+           WHERE ((status IN ('pending','retry') AND available_at<=? AND lease_until IS NULL)
+              OR (status='processing' AND lease_until<?))
+           ORDER BY created_at,inbox_id LIMIT 1`,
+        )
+        .get(now, now) as { inbox_id: string } | null;
+      if (row === null) return null;
+      this.db
+        .query(
+          "UPDATE inbox SET status='processing',lease_owner=?,lease_until=?,attempt_count=attempt_count+1,updated_at=? WHERE inbox_id=?",
+        )
+        .run(owner, now + leaseMs, now, row.inbox_id);
+      return this.getInbox(row.inbox_id);
+    }).immediate();
+  }
+
+  retryInbox(inboxId: string, error: string, availableAt: number): void {
+    this.updateInboxStatus(inboxId, "retry", error, availableAt);
+  }
+
+  completeInbox(inboxId: string): void {
+    this.updateInboxStatus(inboxId, "completed", "", Date.now());
+  }
+
+  deadLetterInbox(inboxId: string, error: string): void {
+    this.updateInboxStatus(inboxId, "dead", error, Date.now());
+  }
+
+  private updateInboxStatus(
+    inboxId: string,
+    status: InboxRecord["status"],
+    error: string,
+    availableAt: number,
+  ): void {
+    const changed = this.db
+      .query(
+        "UPDATE inbox SET status=?,last_error=?,available_at=?,lease_owner=NULL,lease_until=NULL,updated_at=? WHERE inbox_id=?",
+      )
+      .run(status, error.slice(0, 2_000), availableAt, Date.now(), inboxId);
+    if (Number(changed.changes) !== 1) throw new Error(`inbox ${inboxId} not found`);
+  }
+
+  getRuntimeSession(
+    sessionScopeId: string,
+    instructionRevision: number,
+  ): RuntimeSessionRecord | null {
+    const row = this.db
+      .query(
+        "SELECT * FROM runtime_sessions WHERE session_scope_id=? AND instruction_revision=?",
+      )
+      .get(sessionScopeId, instructionRevision) as RuntimeSessionRow | null;
+    return row === null ? null : runtimeSessionFromRow(row);
+  }
+
+  recordRuntimeSession(record: RuntimeSessionRecord): RuntimeSessionRecord {
+    return this.db.transaction(() => {
+      const existing = this.getRuntimeSession(
+        record.sessionScopeId,
+        record.instructionRevision,
+      );
+      if (existing !== null) {
+        if (!sameRecord(existing, record)) {
+          throw new PersistenceConflictError("Runtime session replay differs");
+        }
+        return existing;
+      }
+      this.db
+        .query(
+          "INSERT INTO runtime_sessions(session_scope_id,instruction_revision,repository_id,runtime_session_id,created_at) VALUES(?,?,?,?,?)",
+        )
+        .run(
+          record.sessionScopeId,
+          record.instructionRevision,
+          record.repositoryId,
+          record.runtimeSessionId,
+          record.createdAt,
+        );
+      return record;
+    }).immediate();
+  }
+
+  getRun(inboxId: string): RunReceipt | null {
+    const row = this.db.query("SELECT * FROM runs WHERE inbox_id=?").get(inboxId) as
+      | RunRow
+      | null;
+    return row === null ? null : runFromRow(row);
+  }
+
+  recordRun(receipt: RunReceipt): RunReceipt {
+    return this.db.transaction(() => {
+      const existing = this.getRun(receipt.inboxId);
+      if (existing !== null) {
+        if (!sameRecord(existing, receipt)) {
+          throw new PersistenceConflictError("Runtime run replay differs");
+        }
+        return existing;
+      }
+      const now = Date.now();
+      this.db
+        .query(
+          "INSERT INTO runs(inbox_id,installation_id,runtime_session_id,runtime_run_id,client_request_id,status,result_text,error_text,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        )
+        .run(
+          receipt.inboxId,
+          receipt.installationId,
+          receipt.runtimeSessionId,
+          receipt.runtimeRunId,
+          `voxloom:${receipt.inboxId}`,
+          receipt.status,
+          receipt.resultText,
+          receipt.errorText,
+          now,
+          now,
+        );
+      return receipt;
+    }).immediate();
+  }
+
+  enqueueOutbound(input: OutboundCreate): OutboundRecord {
+    return this.db.transaction(() => {
+      const existing = this.getOutboundByInbox(input.inboxId);
+      if (existing !== null) {
+        const comparable = {
+          inboxId: existing.inboxId,
+          connectionId: existing.connectionId,
+          conversationId: existing.conversationId,
+          inboundTransportEventId: existing.inboundTransportEventId,
+          body: existing.body,
+        };
+        const replayIdentity = {
+          inboxId: input.inboxId,
+          connectionId: input.connectionId,
+          conversationId: input.conversationId,
+          inboundTransportEventId: input.inboundTransportEventId,
+          body: input.body,
+        };
+        if (!sameRecord(comparable, replayIdentity)) {
+          throw new PersistenceConflictError("outbound replay differs");
+        }
+        return existing;
+      }
+      const outboundId = crypto.randomUUID();
+      const now = Date.now();
+      this.db
+        .query(
+          "INSERT INTO outbound(outbound_id,inbox_id,connection_id,conversation_id,inbound_transport_event_id,body_json,status,available_at,created_at,updated_at) VALUES(?,?,?,?,?,?,'pending',?,?,?)",
+        )
+        .run(
+          outboundId,
+          input.inboxId,
+          input.connectionId,
+          input.conversationId,
+          input.inboundTransportEventId,
+          JSON.stringify(input.body),
+          input.availableAt,
+          now,
+          now,
+        );
+      return this.getOutbound(outboundId)!;
+    }).immediate();
+  }
+
+  getOutbound(outboundId: string): OutboundRecord | null {
+    const row = this.db
+      .query("SELECT * FROM outbound WHERE outbound_id=?")
+      .get(outboundId) as OutboundRow | null;
+    return row === null ? null : outboundFromRow(row);
+  }
+
+  getOutboundByInbox(inboxId: string): OutboundRecord | null {
+    const row = this.db.query("SELECT * FROM outbound WHERE inbox_id=?").get(inboxId) as
+      | OutboundRow
+      | null;
+    return row === null ? null : outboundFromRow(row);
+  }
+
+  claimOutbound(owner: string, now: number, leaseMs: number): OutboundRecord | null {
+    return this.db.transaction(() => {
+      const row = this.db
+        .query(
+          `SELECT outbound_id FROM outbound
+           WHERE ((status IN ('pending','retry') AND available_at<=? AND lease_until IS NULL)
+              OR (status='processing' AND lease_until<?))
+           ORDER BY created_at,outbound_id LIMIT 1`,
+        )
+        .get(now, now) as { outbound_id: string } | null;
+      if (row === null) return null;
+      this.db
+        .query(
+          "UPDATE outbound SET status='processing',lease_owner=?,lease_until=?,attempt_count=attempt_count+1,updated_at=? WHERE outbound_id=?",
+        )
+        .run(owner, now + leaseMs, now, row.outbound_id);
+      return this.getOutbound(row.outbound_id);
+    }).immediate();
+  }
+
+  retryOutbound(outboundId: string, error: string, availableAt: number): void {
+    const changed = this.db
+      .query(
+        "UPDATE outbound SET status='retry',last_error=?,available_at=?,lease_owner=NULL,lease_until=NULL,updated_at=? WHERE outbound_id=?",
+      )
+      .run(error.slice(0, 2_000), availableAt, Date.now(), outboundId);
+    if (Number(changed.changes) !== 1) throw new Error(`outbound ${outboundId} not found`);
+  }
+
+  completeOutbound(outboundId: string, providerReceipt: string): void {
+    const changed = this.db
+      .query(
+        "UPDATE outbound SET status='completed',provider_receipt=?,last_error='',lease_owner=NULL,lease_until=NULL,updated_at=? WHERE outbound_id=?",
+      )
+      .run(providerReceipt.slice(0, 1_000), Date.now(), outboundId);
+    if (Number(changed.changes) !== 1) throw new Error(`outbound ${outboundId} not found`);
+  }
+
+  deadLetterOutbound(outboundId: string, error: string): void {
+    const changed = this.db
+      .query(
+        "UPDATE outbound SET status='dead',last_error=?,lease_owner=NULL,lease_until=NULL,updated_at=? WHERE outbound_id=?",
+      )
+      .run(error.slice(0, 2_000), Date.now(), outboundId);
+    if (Number(changed.changes) !== 1) throw new Error(`outbound ${outboundId} not found`);
+  }
+
+  private audit(
+    action: string,
+    entityType: string,
+    entityId: string,
+    detail: Record<string, unknown>,
+  ): void {
+    this.db
+      .query(
+        "INSERT INTO audit(audit_id,action,entity_type,entity_id,detail_json,created_at) VALUES(?,?,?,?,?,?)",
+      )
+      .run(
+        crypto.randomUUID(),
+        action,
+        entityType,
+        entityId,
+        JSON.stringify(detail),
+        Date.now(),
+      );
+  }
+}
