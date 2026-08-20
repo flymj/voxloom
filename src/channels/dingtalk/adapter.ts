@@ -15,6 +15,7 @@ import type {
 import type { ChannelConnection, OutboundMessage } from "../../domain.ts";
 import type { CredentialStore } from "../../secrets/credential-store.ts";
 import {
+  installRedactingConsole,
   redactSensitiveText,
 } from "../../secrets/credential-store.ts";
 import {
@@ -81,6 +82,7 @@ function defaultClientFactory(
   connection: ChannelConnection,
   clientSecret: string,
 ): DingTalkStreamClient {
+  installRedactingConsole([clientSecret]);
   return new DWClient({
     clientId: connection.clientId,
     clientSecret,

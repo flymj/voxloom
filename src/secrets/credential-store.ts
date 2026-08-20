@@ -274,3 +274,76 @@ export function redactSensitiveText(
       "$1 [REDACTED]",
     );
 }
+
+function redactConsoleValue(
+  value: unknown,
+  knownSecrets: readonly string[],
+  seen: WeakSet<object>,
+  depth: number,
+): unknown {
+  if (typeof value === "string") return redactSensitiveText(value, knownSecrets);
+  if (
+    value === null ||
+    value === undefined ||
+    typeof value === "number" ||
+    typeof value === "boolean"
+  ) {
+    return value;
+  }
+  if (value instanceof Error) {
+    return `${value.name}: ${redactSensitiveText(value.message, knownSecrets)}`;
+  }
+  if (typeof value !== "object") {
+    return redactSensitiveText(String(value), knownSecrets);
+  }
+  if (seen.has(value)) return "[Circular]";
+  if (depth >= 8) return "[Object]";
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.map((item) =>
+      redactConsoleValue(item, knownSecrets, seen, depth + 1),
+    );
+  }
+  const entries = Object.entries(value);
+  if (entries.length === 0) {
+    return redactSensitiveText(String(value), knownSecrets);
+  }
+  return Object.fromEntries(
+    entries.map(([key, item]) => [
+      key,
+      redactConsoleValue(item, knownSecrets, seen, depth + 1),
+    ]),
+  );
+}
+
+export function redactConsoleArguments(
+  values: readonly unknown[],
+  knownSecrets: readonly string[],
+): unknown[] {
+  const seen = new WeakSet<object>();
+  return values.map((value) => redactConsoleValue(value, knownSecrets, seen, 0));
+}
+
+const consoleSecrets = new Set<string>();
+let redactingConsoleInstalled = false;
+
+function redactingConsoleMethod(
+  sink: (...values: unknown[]) => void,
+): (...values: unknown[]) => void {
+  return (...values) => {
+    sink(...redactConsoleArguments(values, [...consoleSecrets]));
+  };
+}
+
+export function installRedactingConsole(knownSecrets: readonly string[]): void {
+  for (const secret of knownSecrets) {
+    if (secret !== "") consoleSecrets.add(secret);
+  }
+  if (redactingConsoleInstalled) return;
+  redactingConsoleInstalled = true;
+  console.error = redactingConsoleMethod(console.error.bind(console));
+  console.warn = redactingConsoleMethod(console.warn.bind(console));
+  console.info = redactingConsoleMethod(console.info.bind(console));
+  console.log = redactingConsoleMethod(console.log.bind(console));
+  console.debug = redactingConsoleMethod(console.debug.bind(console));
+}

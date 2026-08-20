@@ -18,6 +18,7 @@ import { pathToFileURL } from "node:url";
 
 import {
   CredentialStore,
+  redactConsoleArguments,
   readInjectedDingTalkSecret,
   redact,
 } from "../src/secrets/credential-store.ts";
@@ -78,6 +79,59 @@ test("redacts values recursively and replaces longer secrets first", () => {
     token: "[REDACTED]",
     nested: ["prefix-[REDACTED]-suffix", { safe: "[REDACTED]" }],
   });
+});
+
+test("redacts SDK console objects before native inspection can expose tickets", () => {
+  const output = JSON.stringify(
+    redactConsoleArguments(
+      [
+        "ERROR",
+        new Error(
+          "WebSocket wss://stream.example/connect?ticket=dynamic-ticket used client-secret",
+        ),
+        {
+          message: "access_token=dynamic-token",
+          nested: { authorization: "Bearer dynamic-bearer" },
+        },
+      ],
+      ["client-secret"],
+    ),
+  );
+
+  expect(output).toContain("[REDACTED]");
+  for (const secret of [
+    "wss://stream.example",
+    "dynamic-ticket",
+    "client-secret",
+    "dynamic-token",
+    "dynamic-bearer",
+  ]) {
+    expect(output).not.toContain(secret);
+  }
+});
+
+test("installed console guard sanitizes SDK-style stderr objects", async () => {
+  const moduleUrl = pathToFileURL(
+    resolve(import.meta.dir, "../src/secrets/credential-store.ts"),
+  ).href;
+  const child = Bun.spawn(
+    [
+      process.execPath,
+      "--eval",
+      `import { installRedactingConsole } from ${JSON.stringify(moduleUrl)}; installRedactingConsole(["client-secret"]); console.warn("ERROR", { message: "wss://stream.example/connect?ticket=dynamic-ticket", error: new Error("client-secret") });`,
+    ],
+    { stdout: "pipe", stderr: "pipe" },
+  );
+  const [exitCode, stderr] = await Promise.all([
+    child.exited,
+    new Response(child.stderr).text(),
+  ]);
+
+  expect(exitCode).toBe(0);
+  expect(stderr).toContain("[REDACTED]");
+  expect(stderr).not.toContain("wss://stream.example");
+  expect(stderr).not.toContain("dynamic-ticket");
+  expect(stderr).not.toContain("client-secret");
 });
 
 test("serializes credential updates across concurrent CLI processes", async () => {
