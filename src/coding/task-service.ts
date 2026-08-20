@@ -1,0 +1,172 @@
+import { createHash } from "node:crypto";
+import { realpathSync } from "node:fs";
+
+import type {
+  AgentDefinition,
+  CodingWorkspaceDefinition,
+  ConversationInstallation,
+} from "../domain.ts";
+import type { InboxRecord } from "../storage/registry.ts";
+import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
+import type { CodingTaskRecord } from "./task-model.ts";
+
+export interface CodingTaskSchedulePort {
+  ensureCodingTaskSchedule(input: {
+    taskId: string;
+    installationId: string;
+    availableAt: number;
+  }): unknown;
+  getCodingTaskSchedule?(taskId: string): unknown | null;
+}
+
+export function codingTaskIdForInbox(inboxId: string): string {
+  if (inboxId.trim() === "") throw new Error("source inbox id is required");
+  return `coding-task:${inboxId}`;
+}
+
+function digest(value: string): string {
+  return `sha256:${createHash("sha256").update(value, "utf8").digest("hex")}`;
+}
+
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (typeof value === "object" && value !== null) {
+    return `{${Object.entries(value as Record<string, unknown>)
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+export class CodingTaskService {
+  constructor(
+    private readonly schedule: CodingTaskSchedulePort,
+    private readonly workspaces: WorkspaceManager,
+  ) {}
+
+  admit(input: {
+    installation: ConversationInstallation;
+    inbox: InboxRecord;
+    agent: AgentDefinition;
+    codingWorkspace: CodingWorkspaceDefinition;
+    admittedAt: number;
+  }): CodingTaskRecord {
+    const { installation, inbox, agent, codingWorkspace, admittedAt } = input;
+    if (!Number.isSafeInteger(admittedAt) || admittedAt < 0) {
+      throw new Error("coding task admission time is invalid");
+    }
+    if (
+      installation.state !== "active" ||
+      !installation.enabled ||
+      installation.agentId !== agent.agentId ||
+      inbox.event.connectionId !== installation.connectionId ||
+      inbox.event.conversationId !== installation.conversationId ||
+      (inbox.event.conversationKind !== "group" &&
+        inbox.event.conversationKind !== "direct")
+    ) {
+      throw new Error("coding task admission does not match its installation");
+    }
+    if (!agent.enabled || !agent.capabilityPacks.includes("coding")) {
+      throw new Error("Agent does not grant coding capability");
+    }
+    if (
+      !codingWorkspace.enabled ||
+      installation.codingWorkspaceId !== codingWorkspace.codingWorkspaceId
+    ) {
+      throw new Error("installation has no active coding workspace");
+    }
+    const taskId = codingTaskIdForInbox(inbox.inboxId);
+    const store = this.workspaces.open(installation);
+    const existing = store.getCodingTask(taskId);
+    if (existing !== null) {
+      this.schedule.ensureCodingTaskSchedule({
+        taskId,
+        installationId: installation.installationId,
+        availableAt: existing.admittedAt,
+      });
+      return existing;
+    }
+    const agentSnapshot = {
+      displayName: agent.displayName,
+      instructions: agent.instructions,
+      modelId: agent.modelId,
+      capabilityPacks: [...agent.capabilityPacks],
+      limits: { ...agent.limits },
+    };
+    const authoritySnapshot = {
+      capabilities: ["coding"] as ["coding"],
+      limits: { ...agent.limits },
+      toolCatalogDigest: digest(
+        canonicalJson([
+          "runtime.coding.v3",
+          "managed_command",
+          "local_git",
+          "agent_task",
+        ]),
+      ),
+      knowledgeRevisions: store.activeStaticBundleRevisions(),
+    };
+    const record = store.createCodingTask({
+      taskId,
+      installationId: installation.installationId,
+      sourceInboxId: inbox.inboxId,
+      connectionId: installation.connectionId,
+      conversationId: installation.conversationId,
+      conversationKind: inbox.event.conversationKind,
+      actorId: inbox.event.senderId,
+      actorDisplayName: inbox.event.senderDisplayName,
+      request: inbox.event.text,
+      requestDigest: digest(inbox.event.text),
+      agentId: agent.agentId,
+      agentRevision: agent.revision,
+      agentSnapshot,
+      agentSnapshotDigest: digest(canonicalJson(agentSnapshot)),
+      codingWorkspaceId: codingWorkspace.codingWorkspaceId,
+      codingWorkspaceRevision: codingWorkspace.revision,
+      codingWorkspaceRootDigest: digest(realpathSync(codingWorkspace.rootPath)),
+      authoritySnapshot,
+      status: "queued",
+      attemptCount: 0,
+      revision: 1,
+      runtimeSessionId: "",
+      parentRuntimeRunId: "",
+      childRuntimeRunIds: [],
+      integrationState: "pending",
+      resultText: "",
+      errorText: "",
+      notificationState: "pending",
+      admittedAt,
+      startedAt: null,
+      completedAt: null,
+      updatedAt: admittedAt,
+    });
+    this.schedule.ensureCodingTaskSchedule({
+      taskId,
+      installationId: installation.installationId,
+      availableAt: admittedAt,
+    });
+    return record;
+  }
+
+  reconcileInstallation(
+    installation: ConversationInstallation,
+    now: number,
+  ): number {
+    if (!Number.isSafeInteger(now) || now < 0) {
+      throw new Error("coding task reconciliation time is invalid");
+    }
+    let repaired = 0;
+    for (const task of this.workspaces.open(installation).listRecoverableCodingTasks()) {
+      const scheduled = this.schedule.getCodingTaskSchedule?.(task.taskId);
+      if (scheduled !== undefined && scheduled !== null) continue;
+      this.schedule.ensureCodingTaskSchedule({
+        taskId: task.taskId,
+        installationId: installation.installationId,
+        availableAt: Math.max(task.admittedAt, now),
+      });
+      repaired += 1;
+    }
+    return repaired;
+  }
+}

@@ -23,7 +23,7 @@ import {
   type RunReceipt,
 } from "../domain.ts";
 
-const SCHEMA_VERSION = 6;
+const SCHEMA_VERSION = 7;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS schema_meta(
   singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -180,6 +180,21 @@ CREATE TABLE IF NOT EXISTS message_effects(
   updated_at INTEGER NOT NULL,
   FOREIGN KEY(inbox_id) REFERENCES inbox(inbox_id)
 );
+CREATE TABLE IF NOT EXISTS coding_task_schedule(
+  task_id TEXT PRIMARY KEY,
+  installation_id TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN (
+    'queued','running','retry','cancel_requested','completed','cancelled'
+  )),
+  attempt_count INTEGER NOT NULL,
+  lease_owner TEXT,
+  lease_until INTEGER,
+  available_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_coding_task_schedule_claim
+  ON coding_task_schedule(status,available_at,lease_until,created_at,task_id);
 CREATE TABLE IF NOT EXISTS audit(
   audit_id TEXT PRIMARY KEY,
   action TEXT NOT NULL,
@@ -202,6 +217,7 @@ const COUNTABLE_TABLES = new Set([
   "runs",
   "outbound",
   "message_effects",
+  "coding_task_schedule",
   "audit",
 ] as const);
 
@@ -244,6 +260,24 @@ export interface OutboundCreate {
   inboundTransportEventId: string;
   body: OutboundMessage;
   availableAt: number;
+}
+
+export interface CodingTaskScheduleRecord {
+  taskId: string;
+  installationId: string;
+  status:
+    | "queued"
+    | "running"
+    | "retry"
+    | "cancel_requested"
+    | "completed"
+    | "cancelled";
+  attemptCount: number;
+  leaseOwner: string | null;
+  leaseUntil: number | null;
+  availableAt: number;
+  createdAt: number;
+  updatedAt: number;
 }
 
 export interface OutboundRecord extends OutboundCreate {
@@ -349,6 +383,18 @@ interface RunRow {
   status: RunReceipt["status"];
   result_text: string;
   error_text: string;
+}
+
+interface CodingTaskScheduleRow {
+  task_id: string;
+  installation_id: string;
+  status: CodingTaskScheduleRecord["status"];
+  attempt_count: number;
+  lease_owner: string | null;
+  lease_until: number | null;
+  available_at: number;
+  created_at: number;
+  updated_at: number;
 }
 
 interface OutboundRow {
@@ -523,6 +569,22 @@ function runFromRow(row: RunRow): RunReceipt {
   };
 }
 
+function codingTaskScheduleFromRow(
+  row: CodingTaskScheduleRow,
+): CodingTaskScheduleRecord {
+  return {
+    taskId: row.task_id,
+    installationId: row.installation_id,
+    status: row.status,
+    attemptCount: row.attempt_count,
+    leaseOwner: row.lease_owner,
+    leaseUntil: row.lease_until,
+    availableAt: row.available_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
 function outboundFromRow(row: OutboundRow): OutboundRecord {
   return {
     outboundId: row.outbound_id,
@@ -665,6 +727,9 @@ export class Registry {
             "TEXT NOT NULL DEFAULT ''",
           );
           current = 6;
+        }
+        if (current === 6) {
+          current = 7;
         }
         if (current !== version.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
@@ -1706,6 +1771,167 @@ export class Registry {
         );
       return record;
     }).immediate();
+  }
+
+  ensureCodingTaskSchedule(input: {
+    taskId: string;
+    installationId: string;
+    availableAt: number;
+  }): CodingTaskScheduleRecord {
+    if (
+      input.taskId.trim() === "" ||
+      input.installationId.trim() === "" ||
+      !Number.isSafeInteger(input.availableAt) ||
+      input.availableAt < 0
+    ) {
+      throw new Error("coding task schedule is invalid");
+    }
+    return this.db.transaction(() => {
+      const existing = this.getCodingTaskSchedule(input.taskId);
+      if (existing !== null) {
+        if (existing.installationId !== input.installationId) {
+          throw new PersistenceConflictError("coding task schedule replay differs");
+        }
+        return existing;
+      }
+      this.db
+        .query(
+          `INSERT INTO coding_task_schedule(
+             task_id,installation_id,status,attempt_count,lease_owner,
+             lease_until,available_at,created_at,updated_at
+           ) VALUES(?,?,'queued',0,NULL,NULL,?,?,?)`,
+        )
+        .run(
+          input.taskId,
+          input.installationId,
+          input.availableAt,
+          input.availableAt,
+          input.availableAt,
+        );
+      return this.getCodingTaskSchedule(input.taskId)!;
+    }).immediate();
+  }
+
+  getCodingTaskSchedule(taskId: string): CodingTaskScheduleRecord | null {
+    const row = this.db
+      .query("SELECT * FROM coding_task_schedule WHERE task_id=?")
+      .get(taskId) as CodingTaskScheduleRow | null;
+    return row === null ? null : codingTaskScheduleFromRow(row);
+  }
+
+  claimCodingTask(
+    owner: string,
+    now: number,
+    leaseMs: number,
+  ): CodingTaskScheduleRecord | null {
+    if (
+      owner.trim() === "" ||
+      !Number.isSafeInteger(now) ||
+      now < 0 ||
+      !Number.isSafeInteger(leaseMs) ||
+      leaseMs < 1
+    ) {
+      throw new Error("coding task lease is invalid");
+    }
+    return this.db.transaction(() => {
+      const row = this.db
+        .query(
+          `SELECT task_id FROM coding_task_schedule
+           WHERE ((status IN ('queued','retry') AND available_at<=? AND lease_until IS NULL)
+              OR (status='running' AND lease_until<?))
+           ORDER BY created_at,task_id LIMIT 1`,
+        )
+        .get(now, now) as { task_id: string } | null;
+      if (row === null) return null;
+      this.db
+        .query(
+          `UPDATE coding_task_schedule
+           SET status='running',attempt_count=attempt_count+1,
+               lease_owner=?,lease_until=?,updated_at=?
+           WHERE task_id=?`,
+        )
+        .run(owner, now + leaseMs, now, row.task_id);
+      return this.getCodingTaskSchedule(row.task_id);
+    }).immediate();
+  }
+
+  heartbeatCodingTask(
+    taskId: string,
+    owner: string,
+    now: number,
+    leaseMs: number,
+  ): CodingTaskScheduleRecord {
+    if (
+      taskId.trim() === "" ||
+      owner.trim() === "" ||
+      !Number.isSafeInteger(now) ||
+      now < 0 ||
+      !Number.isSafeInteger(leaseMs) ||
+      leaseMs < 1
+    ) {
+      throw new Error("coding task heartbeat is invalid");
+    }
+    const changed = this.db
+      .query(
+        `UPDATE coding_task_schedule
+         SET lease_until=?,updated_at=?
+         WHERE task_id=? AND status='running' AND lease_owner=?
+           AND lease_until>=?`,
+      )
+      .run(now + leaseMs, now, taskId, owner, now);
+    if (Number(changed.changes) !== 1) {
+      throw new PersistenceConflictError("coding task lease ownership changed");
+    }
+    return this.getCodingTaskSchedule(taskId)!;
+  }
+
+  retryCodingTaskSchedule(taskId: string, availableAt: number): void {
+    const changed = this.db
+      .query(
+        `UPDATE coding_task_schedule
+         SET status='retry',lease_owner=NULL,lease_until=NULL,
+             available_at=?,updated_at=?
+         WHERE task_id=? AND status IN ('running','cancel_requested')`,
+      )
+      .run(availableAt, Date.now(), taskId);
+    if (Number(changed.changes) !== 1) {
+      throw new Error(`claimable coding task ${taskId} not found`);
+    }
+  }
+
+  completeCodingTaskSchedule(
+    taskId: string,
+    status: "completed" | "cancelled",
+    now: number,
+  ): void {
+    const changed = this.db
+      .query(
+        `UPDATE coding_task_schedule
+         SET status=?,lease_owner=NULL,lease_until=NULL,updated_at=?
+         WHERE task_id=? AND status IN ('running','cancel_requested')`,
+      )
+      .run(status, now, taskId);
+    if (Number(changed.changes) !== 1) {
+      throw new Error(`running coding task ${taskId} not found`);
+    }
+  }
+
+  requestCodingTaskCancellation(taskId: string, now: number): CodingTaskScheduleRecord {
+    const changed = this.db
+      .query(
+        `UPDATE coding_task_schedule
+         SET status=CASE WHEN status IN ('queued','retry') THEN 'cancelled'
+                         ELSE 'cancel_requested' END,
+             lease_owner=CASE WHEN status IN ('queued','retry') THEN NULL ELSE lease_owner END,
+             lease_until=CASE WHEN status IN ('queued','retry') THEN NULL ELSE lease_until END,
+             updated_at=?
+         WHERE task_id=? AND status IN ('queued','retry','running')`,
+      )
+      .run(now, taskId);
+    if (Number(changed.changes) !== 1) {
+      throw new Error(`cancellable coding task ${taskId} not found`);
+    }
+    return this.getCodingTaskSchedule(taskId)!;
   }
 
   getRun(inboxId: string): RunReceipt | null {

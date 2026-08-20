@@ -8,8 +8,15 @@ import {
 import { join } from "node:path";
 
 import { idSchema } from "../domain.ts";
+import type {
+  CodingTaskEventRecord,
+  CodingTaskMutablePatch,
+  CodingTaskRecord,
+  CodingTaskRunRecord,
+  CodingTaskStatus,
+} from "../coding/task-model.ts";
 
-const WORKSPACE_SCHEMA_VERSION = 1;
+const WORKSPACE_SCHEMA_VERSION = 2;
 export const MESSAGE_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
 const COUNTABLE_TABLES = new Set([
   "workspace_meta",
@@ -20,6 +27,10 @@ const COUNTABLE_TABLES = new Set([
   "knowledge_queries",
   "dynamic_candidates",
   "dynamic_terms",
+  "coding_tasks",
+  "coding_task_runs",
+  "coding_task_events",
+  "coding_task_notifications",
 ]);
 
 export interface WorkspacePaths {
@@ -105,6 +116,60 @@ interface ConversationMessageRow {
   occurred_at: number;
   recorded_at: number;
   expires_at: number;
+}
+
+interface CodingTaskRow {
+  task_id: string;
+  installation_id: string;
+  source_inbox_id: string;
+  connection_id: string;
+  conversation_id: string;
+  conversation_kind: "group" | "direct";
+  actor_id: string;
+  actor_display_name: string;
+  request: string;
+  request_digest: string;
+  agent_id: string;
+  agent_revision: number;
+  agent_snapshot_json: string;
+  agent_snapshot_digest: string;
+  coding_workspace_id: string;
+  coding_workspace_revision: number;
+  coding_workspace_root_digest: string;
+  authority_snapshot_json: string;
+  status: CodingTaskRecord["status"];
+  attempt_count: number;
+  revision: number;
+  runtime_session_id: string;
+  parent_runtime_run_id: string;
+  child_runtime_run_ids_json: string;
+  integration_state: CodingTaskRecord["integrationState"];
+  result_text: string;
+  error_text: string;
+  notification_state: CodingTaskRecord["notificationState"];
+  admitted_at: number;
+  started_at: number | null;
+  completed_at: number | null;
+  updated_at: number;
+}
+
+interface CodingTaskRunRow {
+  task_id: string;
+  runtime_run_id: string;
+  runtime_session_id: string;
+  role: "parent" | "child";
+  status: string;
+  receipt_json: string;
+  created_at: number;
+  updated_at: number;
+}
+
+interface CodingTaskEventRow {
+  task_id: string;
+  sequence: number;
+  event_type: string;
+  detail_json: string;
+  created_at: number;
 }
 
 export interface StaticSegmentRecord {
@@ -312,6 +377,75 @@ export class WorkspaceStore {
             PRIMARY KEY(candidate_id,term)
           );
           CREATE INDEX IF NOT EXISTS idx_dynamic_term ON dynamic_terms(term);
+          CREATE TABLE IF NOT EXISTS coding_tasks(
+            task_id TEXT PRIMARY KEY,
+            installation_id TEXT NOT NULL,
+            source_inbox_id TEXT NOT NULL UNIQUE,
+            connection_id TEXT NOT NULL,
+            conversation_id TEXT NOT NULL,
+            conversation_kind TEXT NOT NULL CHECK(conversation_kind IN ('group','direct')),
+            actor_id TEXT NOT NULL,
+            actor_display_name TEXT NOT NULL,
+            request TEXT NOT NULL,
+            request_digest TEXT NOT NULL,
+            agent_id TEXT NOT NULL,
+            agent_revision INTEGER NOT NULL,
+            agent_snapshot_json TEXT NOT NULL,
+            agent_snapshot_digest TEXT NOT NULL,
+            coding_workspace_id TEXT NOT NULL,
+            coding_workspace_revision INTEGER NOT NULL,
+            coding_workspace_root_digest TEXT NOT NULL,
+            authority_snapshot_json TEXT NOT NULL,
+            status TEXT NOT NULL CHECK(status IN (
+              'queued','running','cancelling','completed','failed','cancelled'
+            )),
+            attempt_count INTEGER NOT NULL,
+            revision INTEGER NOT NULL,
+            runtime_session_id TEXT NOT NULL,
+            parent_runtime_run_id TEXT NOT NULL,
+            child_runtime_run_ids_json TEXT NOT NULL,
+            integration_state TEXT NOT NULL CHECK(integration_state IN (
+              'pending','integrating','completed','conflict'
+            )),
+            result_text TEXT NOT NULL,
+            error_text TEXT NOT NULL,
+            notification_state TEXT NOT NULL CHECK(notification_state IN (
+              'pending','delivering','delivered','failed'
+            )),
+            admitted_at INTEGER NOT NULL,
+            started_at INTEGER,
+            completed_at INTEGER,
+            updated_at INTEGER NOT NULL
+          );
+          CREATE INDEX IF NOT EXISTS idx_coding_tasks_state
+            ON coding_tasks(status,admitted_at,task_id);
+          CREATE TABLE IF NOT EXISTS coding_task_runs(
+            task_id TEXT NOT NULL REFERENCES coding_tasks(task_id),
+            runtime_run_id TEXT NOT NULL,
+            runtime_session_id TEXT NOT NULL,
+            role TEXT NOT NULL CHECK(role IN ('parent','child')),
+            status TEXT NOT NULL,
+            receipt_json TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY(task_id,runtime_run_id)
+          );
+          CREATE TABLE IF NOT EXISTS coding_task_events(
+            task_id TEXT NOT NULL REFERENCES coding_tasks(task_id),
+            sequence INTEGER NOT NULL,
+            event_type TEXT NOT NULL,
+            detail_json TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY(task_id,sequence)
+          );
+          CREATE TABLE IF NOT EXISTS coding_task_notifications(
+            task_id TEXT PRIMARY KEY REFERENCES coding_tasks(task_id),
+            state TEXT NOT NULL,
+            attempt_count INTEGER NOT NULL,
+            target_kind TEXT NOT NULL,
+            last_error TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+          );
         `);
         const existing = database
           .query(
@@ -333,13 +467,20 @@ export class WorkspaceStore {
           return;
         }
         if (
-          existing.schema_version !== WORKSPACE_SCHEMA_VERSION ||
+          ![1, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
           existing.workspace_id !== workspaceId ||
           existing.installation_id !== installationId
         ) {
           throw new WorkspaceIdentityMismatchError(
             "workspace metadata does not match the installation",
           );
+        }
+        if (existing.schema_version === 1) {
+          database
+            .query(
+              "UPDATE workspace_meta SET schema_version=?,maintained_at=? WHERE singleton=1",
+            )
+            .run(WORKSPACE_SCHEMA_VERSION, now);
         }
       }).immediate();
       chmodSync(paths.database, 0o600);
@@ -860,6 +1001,249 @@ export class WorkspaceStore {
     return this.#bundleFromRow(row);
   }
 
+  createCodingTask(record: CodingTaskRecord): CodingTaskRecord {
+    this.#assertOpen();
+    if (record.installationId !== this.#identity.installationId) {
+      throw new WorkspaceIdentityMismatchError(
+        "coding task belongs to another installation",
+      );
+    }
+    const existingByTask = this.getCodingTask(record.taskId);
+    const existingByInbox = this.#database
+      .query("SELECT * FROM coding_tasks WHERE source_inbox_id=?")
+      .get(record.sourceInboxId) as CodingTaskRow | null;
+    const existing = existingByTask ??
+      (existingByInbox === null ? null : this.#codingTaskFromRow(existingByInbox));
+    if (existing !== null) {
+      if (
+        existing.taskId !== record.taskId ||
+        existing.sourceInboxId !== record.sourceInboxId ||
+        existing.requestDigest !== record.requestDigest ||
+        existing.agentSnapshotDigest !== record.agentSnapshotDigest ||
+        existing.codingWorkspaceRootDigest !== record.codingWorkspaceRootDigest
+      ) {
+        throw new Error("coding task replay differs from its durable admission");
+      }
+      return existing;
+    }
+    const values = [
+      record.taskId,
+      record.installationId,
+      record.sourceInboxId,
+      record.connectionId,
+      record.conversationId,
+      record.conversationKind,
+      record.actorId,
+      record.actorDisplayName,
+      record.request,
+      record.requestDigest,
+      record.agentId,
+      record.agentRevision,
+      JSON.stringify(record.agentSnapshot),
+      record.agentSnapshotDigest,
+      record.codingWorkspaceId,
+      record.codingWorkspaceRevision,
+      record.codingWorkspaceRootDigest,
+      JSON.stringify(record.authoritySnapshot),
+      record.status,
+      record.attemptCount,
+      record.revision,
+      record.runtimeSessionId,
+      record.parentRuntimeRunId,
+      JSON.stringify(record.childRuntimeRunIds),
+      record.integrationState,
+      record.resultText,
+      record.errorText,
+      record.notificationState,
+      record.admittedAt,
+      record.startedAt,
+      record.completedAt,
+      record.updatedAt,
+    ];
+    return this.#database.transaction(() => {
+      const placeholders = values.map(() => "?").join(",");
+      this.#database
+        .query(
+          `INSERT INTO coding_tasks(
+             task_id,installation_id,source_inbox_id,connection_id,
+             conversation_id,conversation_kind,actor_id,actor_display_name,
+             request,request_digest,agent_id,agent_revision,agent_snapshot_json,
+             agent_snapshot_digest,coding_workspace_id,coding_workspace_revision,
+             coding_workspace_root_digest,authority_snapshot_json,status,
+             attempt_count,revision,runtime_session_id,parent_runtime_run_id,
+             child_runtime_run_ids_json,integration_state,result_text,error_text,
+             notification_state,admitted_at,started_at,completed_at,updated_at
+           ) VALUES(${placeholders})`,
+        )
+        .run(...values);
+      this.#database
+        .query(
+          `INSERT INTO coding_task_events(
+             task_id,sequence,event_type,detail_json,created_at
+           ) VALUES(?,1,'admitted','{}',?)`,
+        )
+        .run(record.taskId, record.admittedAt);
+      return this.getCodingTask(record.taskId)!;
+    }).immediate();
+  }
+
+  getCodingTask(taskId: string): CodingTaskRecord | null {
+    this.#assertOpen();
+    const row = this.#database
+      .query("SELECT * FROM coding_tasks WHERE task_id=?")
+      .get(taskId) as CodingTaskRow | null;
+    return row === null ? null : this.#codingTaskFromRow(row);
+  }
+
+  listCodingTasks(): CodingTaskRecord[] {
+    this.#assertOpen();
+    return (this.#database
+      .query("SELECT * FROM coding_tasks ORDER BY admitted_at,task_id")
+      .all() as CodingTaskRow[]).map((row) => this.#codingTaskFromRow(row));
+  }
+
+  listRecoverableCodingTasks(): CodingTaskRecord[] {
+    this.#assertOpen();
+    return (this.#database
+      .query(
+        `SELECT * FROM coding_tasks
+         WHERE status IN ('queued','running','cancelling')
+         ORDER BY admitted_at,task_id`,
+      )
+      .all() as CodingTaskRow[]).map((row) => this.#codingTaskFromRow(row));
+  }
+
+  transitionCodingTask(input: {
+    taskId: string;
+    expectedRevision: number;
+    expectedStatus: CodingTaskStatus;
+    nextStatus: CodingTaskStatus;
+    updatedAt: number;
+    eventType: string;
+    detail: Record<string, unknown>;
+    patch?: CodingTaskMutablePatch;
+  }): CodingTaskRecord {
+    this.#assertOpen();
+    if (
+      !Number.isSafeInteger(input.expectedRevision) ||
+      input.expectedRevision < 1 ||
+      !Number.isSafeInteger(input.updatedAt) ||
+      input.updatedAt < 0 ||
+      input.eventType.trim() === ""
+    ) {
+      throw new Error("coding task transition is invalid");
+    }
+    return this.#database.transaction(() => {
+      const current = this.getCodingTask(input.taskId);
+      if (
+        current === null ||
+        current.revision !== input.expectedRevision ||
+        current.status !== input.expectedStatus
+      ) {
+        throw new Error(`coding task ${input.taskId} revision conflict`);
+      }
+      const next = {
+        ...current,
+        ...input.patch,
+        status: input.nextStatus,
+        revision: current.revision + 1,
+        updatedAt: input.updatedAt,
+      };
+      const changed = this.#database
+        .query(
+          `UPDATE coding_tasks SET
+             status=?,attempt_count=?,revision=?,runtime_session_id=?,
+             parent_runtime_run_id=?,child_runtime_run_ids_json=?,
+             integration_state=?,result_text=?,error_text=?,notification_state=?,
+             started_at=?,completed_at=?,updated_at=?
+           WHERE task_id=? AND revision=? AND status=?`,
+        )
+        .run(
+          next.status,
+          next.attemptCount,
+          next.revision,
+          next.runtimeSessionId,
+          next.parentRuntimeRunId,
+          JSON.stringify(next.childRuntimeRunIds),
+          next.integrationState,
+          next.resultText,
+          next.errorText,
+          next.notificationState,
+          next.startedAt,
+          next.completedAt,
+          next.updatedAt,
+          input.taskId,
+          input.expectedRevision,
+          input.expectedStatus,
+        );
+      if (Number(changed.changes) !== 1) {
+        throw new Error(`coding task ${input.taskId} revision conflict`);
+      }
+      this.#appendCodingTaskEvent(
+        input.taskId,
+        input.eventType,
+        input.detail,
+        input.updatedAt,
+      );
+      return this.getCodingTask(input.taskId)!;
+    }).immediate();
+  }
+
+  recordCodingTaskRun(record: CodingTaskRunRecord): CodingTaskRunRecord {
+    this.#assertOpen();
+    const task = this.getCodingTask(record.taskId);
+    if (task === null) throw new Error(`coding task ${record.taskId} not found`);
+    this.#database
+      .query(
+        `INSERT INTO coding_task_runs(
+           task_id,runtime_run_id,runtime_session_id,role,status,
+           receipt_json,created_at,updated_at
+         ) VALUES(?,?,?,?,?,?,?,?)
+         ON CONFLICT(task_id,runtime_run_id) DO UPDATE SET
+           status=excluded.status,receipt_json=excluded.receipt_json,
+           updated_at=excluded.updated_at`,
+      )
+      .run(
+        record.taskId,
+        record.runtimeRunId,
+        record.runtimeSessionId,
+        record.role,
+        record.status,
+        JSON.stringify(record.receipt),
+        record.createdAt,
+        record.updatedAt,
+      );
+    return this.getCodingTaskRun(record.taskId, record.runtimeRunId)!;
+  }
+
+  getCodingTaskRun(
+    taskId: string,
+    runtimeRunId: string,
+  ): CodingTaskRunRecord | null {
+    this.#assertOpen();
+    const row = this.#database
+      .query(
+        "SELECT * FROM coding_task_runs WHERE task_id=? AND runtime_run_id=?",
+      )
+      .get(taskId, runtimeRunId) as CodingTaskRunRow | null;
+    return row === null ? null : this.#codingTaskRunFromRow(row);
+  }
+
+  listCodingTaskEvents(taskId: string): CodingTaskEventRecord[] {
+    this.#assertOpen();
+    return (this.#database
+      .query(
+        "SELECT * FROM coding_task_events WHERE task_id=? ORDER BY sequence",
+      )
+      .all(taskId) as CodingTaskEventRow[]).map((row) => ({
+        taskId: row.task_id,
+        sequence: row.sequence,
+        eventType: row.event_type,
+        detail: JSON.parse(row.detail_json) as Record<string, unknown>,
+        createdAt: row.created_at,
+      }));
+  }
+
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
@@ -945,6 +1329,74 @@ export class WorkspaceStore {
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       activatedAt: row.activated_at,
+    };
+  }
+
+  #codingTaskFromRow(row: CodingTaskRow): CodingTaskRecord {
+    return {
+      taskId: row.task_id,
+      installationId: row.installation_id,
+      sourceInboxId: row.source_inbox_id,
+      connectionId: row.connection_id,
+      conversationId: row.conversation_id,
+      conversationKind: row.conversation_kind,
+      actorId: row.actor_id,
+      actorDisplayName: row.actor_display_name,
+      request: row.request,
+      requestDigest: row.request_digest,
+      agentId: row.agent_id,
+      agentRevision: row.agent_revision,
+      agentSnapshot: JSON.parse(row.agent_snapshot_json) as CodingTaskRecord["agentSnapshot"],
+      agentSnapshotDigest: row.agent_snapshot_digest,
+      codingWorkspaceId: row.coding_workspace_id,
+      codingWorkspaceRevision: row.coding_workspace_revision,
+      codingWorkspaceRootDigest: row.coding_workspace_root_digest,
+      authoritySnapshot: JSON.parse(
+        row.authority_snapshot_json,
+      ) as CodingTaskRecord["authoritySnapshot"],
+      status: row.status,
+      attemptCount: row.attempt_count,
+      revision: row.revision,
+      runtimeSessionId: row.runtime_session_id,
+      parentRuntimeRunId: row.parent_runtime_run_id,
+      childRuntimeRunIds: JSON.parse(row.child_runtime_run_ids_json) as string[],
+      integrationState: row.integration_state,
+      resultText: row.result_text,
+      errorText: row.error_text,
+      notificationState: row.notification_state,
+      admittedAt: row.admitted_at,
+      startedAt: row.started_at,
+      completedAt: row.completed_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  #appendCodingTaskEvent(
+    taskId: string,
+    eventType: string,
+    detail: Record<string, unknown>,
+    createdAt: number,
+  ): void {
+    this.#database
+      .query(
+        `INSERT INTO coding_task_events(
+           task_id,sequence,event_type,detail_json,created_at
+         ) SELECT ?,COALESCE(MAX(sequence),0)+1,?,?,?
+           FROM coding_task_events WHERE task_id=?`,
+      )
+      .run(taskId, eventType, JSON.stringify(detail), createdAt, taskId);
+  }
+
+  #codingTaskRunFromRow(row: CodingTaskRunRow): CodingTaskRunRecord {
+    return {
+      taskId: row.task_id,
+      runtimeRunId: row.runtime_run_id,
+      runtimeSessionId: row.runtime_session_id,
+      role: row.role,
+      status: row.status,
+      receipt: JSON.parse(row.receipt_json) as Record<string, unknown>,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
     };
   }
 }
