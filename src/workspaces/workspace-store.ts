@@ -1,0 +1,250 @@
+import { Database } from "bun:sqlite";
+import {
+  chmodSync,
+  lstatSync,
+  mkdirSync,
+} from "node:fs";
+import { join } from "node:path";
+
+import { idSchema } from "../domain.ts";
+
+const WORKSPACE_SCHEMA_VERSION = 1;
+const COUNTABLE_TABLES = new Set([
+  "workspace_meta",
+  "conversation_messages",
+  "static_bundles",
+  "static_segments",
+  "static_terms",
+  "knowledge_queries",
+]);
+
+export interface WorkspacePaths {
+  root: string;
+  database: string;
+  staticKnowledge: string;
+}
+
+export interface WorkspaceIdentity {
+  workspaceId: string;
+  installationId: string;
+  schemaVersion: number;
+}
+
+export interface WorkspaceOpenOptions {
+  workspacesDir: string;
+  workspaceId: string;
+  installationId: string;
+  now?: () => number;
+}
+
+interface WorkspaceMetaRow {
+  schema_version: number;
+  workspace_id: string;
+  installation_id: string;
+}
+
+export class WorkspaceIdentityMismatchError extends Error {}
+
+function requireUuid(value: string, label: string): string {
+  const parsed = idSchema.safeParse(value);
+  if (!parsed.success) throw new Error(`${label} must be a UUID`);
+  return parsed.data;
+}
+
+function ensurePrivateDirectory(path: string): void {
+  mkdirSync(path, { recursive: true, mode: 0o700 });
+  const metadata = lstatSync(path);
+  if (metadata.isSymbolicLink() || !metadata.isDirectory()) {
+    throw new Error(`workspace path is not a private directory: ${path}`);
+  }
+  chmodSync(path, 0o700);
+}
+
+export function resolveWorkspacePaths(
+  workspacesDir: string,
+  workspaceId: string,
+): WorkspacePaths {
+  const normalizedWorkspaceId = requireUuid(workspaceId, "workspace id");
+  const root = join(workspacesDir, normalizedWorkspaceId);
+  return {
+    root,
+    database: join(root, "workspace.sqlite"),
+    staticKnowledge: join(root, "knowledge", "static"),
+  };
+}
+
+export class WorkspaceStore {
+  readonly paths: WorkspacePaths;
+  readonly #database: Database;
+  readonly #identity: WorkspaceIdentity;
+  #closed = false;
+
+  private constructor(
+    paths: WorkspacePaths,
+    database: Database,
+    identity: WorkspaceIdentity,
+  ) {
+    this.paths = paths;
+    this.#database = database;
+    this.#identity = identity;
+  }
+
+  static open(options: WorkspaceOpenOptions): WorkspaceStore {
+    const workspaceId = requireUuid(options.workspaceId, "workspace id");
+    const installationId = requireUuid(
+      options.installationId,
+      "installation id",
+    );
+    const paths = resolveWorkspacePaths(options.workspacesDir, workspaceId);
+    ensurePrivateDirectory(options.workspacesDir);
+    ensurePrivateDirectory(paths.root);
+    ensurePrivateDirectory(join(paths.root, "knowledge"));
+    ensurePrivateDirectory(paths.staticKnowledge);
+    const database = new Database(paths.database, {
+      create: true,
+      strict: true,
+    });
+    try {
+      chmodSync(paths.database, 0o600);
+      database.exec("PRAGMA foreign_keys = ON");
+      database.exec("PRAGMA busy_timeout = 5000");
+      const now = (options.now ?? Date.now)();
+      if (!Number.isSafeInteger(now) || now < 0) {
+        throw new Error("workspace clock must return a nonnegative integer");
+      }
+      database.transaction(() => {
+        database.exec(`
+          CREATE TABLE IF NOT EXISTS workspace_meta(
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+            schema_version INTEGER NOT NULL,
+            workspace_id TEXT NOT NULL,
+            installation_id TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            maintained_at INTEGER NOT NULL
+          );
+          CREATE TABLE IF NOT EXISTS conversation_messages(
+            message_id TEXT PRIMARY KEY,
+            inbox_id TEXT,
+            runtime_run_id TEXT,
+            direction TEXT NOT NULL CHECK(direction IN ('inbound','assistant')),
+            message_type TEXT NOT NULL,
+            actor_id TEXT NOT NULL,
+            actor_display_name TEXT NOT NULL,
+            text TEXT NOT NULL,
+            occurred_at INTEGER NOT NULL,
+            recorded_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL
+          );
+          CREATE UNIQUE INDEX IF NOT EXISTS idx_workspace_message_inbox
+            ON conversation_messages(inbox_id) WHERE inbox_id IS NOT NULL;
+          CREATE UNIQUE INDEX IF NOT EXISTS idx_workspace_message_run
+            ON conversation_messages(runtime_run_id)
+            WHERE runtime_run_id IS NOT NULL;
+          CREATE INDEX IF NOT EXISTS idx_workspace_message_expiry
+            ON conversation_messages(expires_at);
+          CREATE TABLE IF NOT EXISTS static_bundles(
+            bundle_id TEXT PRIMARY KEY,
+            label TEXT NOT NULL,
+            build_id TEXT NOT NULL,
+            release_digest TEXT NOT NULL,
+            status TEXT NOT NULL CHECK(status IN ('active','disabled')),
+            revision INTEGER NOT NULL,
+            segment_count INTEGER NOT NULL,
+            imported_at INTEGER NOT NULL,
+            active INTEGER NOT NULL CHECK(active IN (0,1)),
+            UNIQUE(label, revision)
+          );
+          CREATE TABLE IF NOT EXISTS static_segments(
+            bundle_id TEXT NOT NULL REFERENCES static_bundles(bundle_id),
+            segment_id TEXT NOT NULL,
+            doc_id TEXT NOT NULL,
+            section_id TEXT NOT NULL,
+            segment_set TEXT NOT NULL,
+            text TEXT NOT NULL,
+            source_locator_json TEXT NOT NULL,
+            content_digest TEXT NOT NULL,
+            PRIMARY KEY(bundle_id, segment_id)
+          );
+          CREATE TABLE IF NOT EXISTS static_terms(
+            bundle_id TEXT NOT NULL,
+            term TEXT NOT NULL,
+            segment_id TEXT NOT NULL,
+            document_frequency INTEGER NOT NULL,
+            PRIMARY KEY(bundle_id, term, segment_id),
+            FOREIGN KEY(bundle_id, segment_id)
+              REFERENCES static_segments(bundle_id, segment_id)
+          );
+          CREATE INDEX IF NOT EXISTS idx_workspace_static_term
+            ON static_terms(term, bundle_id);
+          CREATE TABLE IF NOT EXISTS knowledge_queries(
+            query_id TEXT PRIMARY KEY,
+            query_digest TEXT NOT NULL,
+            bundle_revisions_json TEXT NOT NULL,
+            selected_segments_json TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+          );
+        `);
+        const existing = database
+          .query(
+            "SELECT schema_version,workspace_id,installation_id FROM workspace_meta WHERE singleton=1",
+          )
+          .get() as WorkspaceMetaRow | null;
+        if (existing === null) {
+          database
+            .query(
+              "INSERT INTO workspace_meta(singleton,schema_version,workspace_id,installation_id,created_at,maintained_at) VALUES(1,?,?,?,?,?)",
+            )
+            .run(
+              WORKSPACE_SCHEMA_VERSION,
+              workspaceId,
+              installationId,
+              now,
+              now,
+            );
+          return;
+        }
+        if (
+          existing.schema_version !== WORKSPACE_SCHEMA_VERSION ||
+          existing.workspace_id !== workspaceId ||
+          existing.installation_id !== installationId
+        ) {
+          throw new WorkspaceIdentityMismatchError(
+            "workspace metadata does not match the installation",
+          );
+        }
+      }).immediate();
+      chmodSync(paths.database, 0o600);
+      return new WorkspaceStore(paths, database, {
+        workspaceId,
+        installationId,
+        schemaVersion: WORKSPACE_SCHEMA_VERSION,
+      });
+    } catch (error) {
+      database.close();
+      throw error;
+    }
+  }
+
+  identity(): WorkspaceIdentity {
+    return { ...this.#identity };
+  }
+
+  count(table: string): number {
+    this.#assertOpen();
+    if (!COUNTABLE_TABLES.has(table)) throw new Error("workspace table is not countable");
+    const row = this.#database.query(`SELECT COUNT(*) AS count FROM ${table}`).get() as {
+      count: number;
+    };
+    return Number(row.count);
+  }
+
+  close(): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.#database.close();
+  }
+
+  #assertOpen(): void {
+    if (this.#closed) throw new Error("workspace store is closed");
+  }
+}
