@@ -113,6 +113,9 @@ const connection: ChannelConnection = {
   revision: 1,
   healthState: "stopped",
   healthDetail: "",
+  defaultAgentId: null,
+  streamingCardTemplateId: null,
+  streamingCardContentKey: "content",
 };
 
 test("persists a callback before ACK and uses durable proactive delivery", async () => {

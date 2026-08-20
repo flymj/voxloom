@@ -52,6 +52,9 @@ export interface ChannelConnection {
   revision: number;
   healthState: "stopped" | "connecting" | "ready" | "degraded";
   healthDetail: string;
+  defaultAgentId: string | null;
+  streamingCardTemplateId: string | null;
+  streamingCardContentKey: string;
 }
 
 export interface DiscoveredConversation {
@@ -64,7 +67,7 @@ export interface DiscoveredConversation {
   lastSeenAt: number;
 }
 
-export interface GroupInstallation {
+export interface ConversationInstallation {
   installationId: string;
   workspaceId: string;
   provider: Provider;
@@ -73,6 +76,55 @@ export interface GroupInstallation {
   agentId: string;
   enabled: boolean;
   revision: number;
+}
+
+export type GroupInstallation = ConversationInstallation;
+
+interface RuntimeOutputEventBase {
+  sequence: number;
+  outputId: string;
+  occurredAt: number;
+}
+
+export type RuntimeOutputEvent =
+  | (RuntimeOutputEventBase & { kind: "started" })
+  | (RuntimeOutputEventBase & { kind: "delta"; delta: string })
+  | (RuntimeOutputEventBase & {
+      kind: "discarded";
+      reasonCode: string;
+    })
+  | (RuntimeOutputEventBase & { kind: "accepted" });
+
+export type ReactionState =
+  | "not_requested"
+  | "requested"
+  | "applied"
+  | "removal_requested"
+  | "removed"
+  | "failed";
+
+export type OutputDisposition = "none" | "started" | "discarded" | "accepted";
+
+export type CardState =
+  | "not_created"
+  | "creating"
+  | "delivered"
+  | "streaming"
+  | "finalized"
+  | "failed";
+
+export interface MessageEffectRecord {
+  inboxId: string;
+  reactionState: ReactionState;
+  runtimeCursor: number;
+  outputId: string;
+  outputDisposition: OutputDisposition;
+  outTrackId: string;
+  cardState: CardState;
+  providerSequence: number;
+  content: string;
+  contentDigest: string;
+  lastError: string;
 }
 
 export interface RunReceipt {

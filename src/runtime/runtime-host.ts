@@ -10,6 +10,7 @@ import {
 } from "@aerie/agent-core";
 
 import type { VoxLoomPaths } from "../config/paths.ts";
+import type { RuntimeOutputEvent } from "../domain.ts";
 import type { RuntimeSessionRecord } from "../storage/registry.ts";
 import { materializeRuntimePack } from "./pack.ts";
 
@@ -36,20 +37,7 @@ export interface RuntimeRunResult {
   errorText: string;
 }
 
-interface RuntimeOutputEventBase {
-  sequence: number;
-  outputId: string;
-  occurredAt: number;
-}
-
-export type RuntimeOutputEvent =
-  | (RuntimeOutputEventBase & { kind: "started" })
-  | (RuntimeOutputEventBase & { kind: "delta"; delta: string })
-  | (RuntimeOutputEventBase & {
-      kind: "discarded";
-      reasonCode: string;
-    })
-  | (RuntimeOutputEventBase & { kind: "accepted" });
+export type { RuntimeOutputEvent } from "../domain.ts";
 
 export interface RuntimeRunOptions {
   afterSequence?: number;

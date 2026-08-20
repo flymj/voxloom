@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 
@@ -7,16 +8,21 @@ import {
   channelEventSchema,
   type AgentCreate,
   type AgentDefinition,
+  type CardState,
   type ChannelConnection,
   type ChannelEvent,
+  type ConversationInstallation,
   type DiscoveredConversation,
-  type GroupInstallation,
+  type MessageEffectRecord,
+  type OutputDisposition,
   type OutboundMessage,
   type Provider,
+  type ReactionState,
+  type RuntimeOutputEvent,
   type RunReceipt,
 } from "../domain.ts";
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS schema_meta(
   singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -45,6 +51,9 @@ CREATE TABLE IF NOT EXISTS connections(
   revision INTEGER NOT NULL,
   health TEXT NOT NULL DEFAULT 'stopped',
   health_detail TEXT NOT NULL DEFAULT '',
+  default_agent_id TEXT,
+  streaming_card_template_id TEXT,
+  streaming_card_content_key TEXT NOT NULL DEFAULT 'content',
   updated_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS discovered_conversations(
@@ -125,6 +134,21 @@ CREATE TABLE IF NOT EXISTS outbound(
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS message_effects(
+  inbox_id TEXT PRIMARY KEY,
+  reaction_state TEXT NOT NULL DEFAULT 'not_requested',
+  runtime_cursor INTEGER NOT NULL DEFAULT 0,
+  output_id TEXT NOT NULL DEFAULT '',
+  output_disposition TEXT NOT NULL DEFAULT 'none',
+  out_track_id TEXT NOT NULL UNIQUE,
+  card_state TEXT NOT NULL DEFAULT 'not_created',
+  provider_sequence INTEGER NOT NULL DEFAULT 0,
+  content TEXT NOT NULL DEFAULT '',
+  content_digest TEXT NOT NULL,
+  last_error TEXT NOT NULL DEFAULT '',
+  updated_at INTEGER NOT NULL,
+  FOREIGN KEY(inbox_id) REFERENCES inbox(inbox_id)
+);
 CREATE TABLE IF NOT EXISTS audit(
   audit_id TEXT PRIMARY KEY,
   action TEXT NOT NULL,
@@ -144,6 +168,7 @@ const COUNTABLE_TABLES = new Set([
   "runtime_sessions",
   "runs",
   "outbound",
+  "message_effects",
   "audit",
 ] as const);
 
@@ -212,6 +237,9 @@ interface ConnectionRow {
   revision: number;
   health: string;
   health_detail: string;
+  default_agent_id: string | null;
+  streaming_card_template_id: string | null;
+  streaming_card_content_key: string;
 }
 
 interface DiscoveryRow {
@@ -281,6 +309,20 @@ interface OutboundRow {
   last_error: string;
 }
 
+interface MessageEffectRow {
+  inbox_id: string;
+  reaction_state: ReactionState;
+  runtime_cursor: number;
+  output_id: string;
+  output_disposition: OutputDisposition;
+  out_track_id: string;
+  card_state: CardState;
+  provider_sequence: number;
+  content: string;
+  content_digest: string;
+  last_error: string;
+}
+
 function agentFromRow(row: AgentRow): AgentDefinition {
   return {
     agentId: row.agent_id,
@@ -310,6 +352,9 @@ function connectionFromRow(row: ConnectionRow): ChannelConnection {
     revision: row.revision,
     healthState: health as ChannelConnection["healthState"],
     healthDetail: row.health_detail,
+    defaultAgentId: row.default_agent_id,
+    streamingCardTemplateId: row.streaming_card_template_id,
+    streamingCardContentKey: row.streaming_card_content_key,
   };
 }
 
@@ -325,7 +370,7 @@ function discoveryFromRow(row: DiscoveryRow): DiscoveredConversation {
   };
 }
 
-function installationFromRow(row: InstallationRow): GroupInstallation {
+function installationFromRow(row: InstallationRow): ConversationInstallation {
   return {
     installationId: row.installation_id,
     workspaceId: row.workspace_id,
@@ -335,6 +380,22 @@ function installationFromRow(row: InstallationRow): GroupInstallation {
     agentId: row.agent_id,
     enabled: row.enabled === 1,
     revision: row.revision,
+  };
+}
+
+function messageEffectFromRow(row: MessageEffectRow): MessageEffectRecord {
+  return {
+    inboxId: row.inbox_id,
+    reactionState: row.reaction_state,
+    runtimeCursor: row.runtime_cursor,
+    outputId: row.output_id,
+    outputDisposition: row.output_disposition,
+    outTrackId: row.out_track_id,
+    cardState: row.card_state,
+    providerSequence: row.provider_sequence,
+    content: row.content,
+    contentDigest: row.content_digest,
+    lastError: row.last_error,
   };
 }
 
@@ -395,6 +456,19 @@ function sameRecord(left: unknown, right: unknown): boolean {
   return JSON.stringify(left) === JSON.stringify(right);
 }
 
+function contentDigest(content: string): string {
+  return `sha256:${createHash("sha256").update(content, "utf8").digest("hex")}`;
+}
+
+function safeErrorDetail(error: string): string {
+  return error
+    .replace(/[a-z][a-z0-9+.-]*:\/\/\S+/gi, "[redacted-url]")
+    .replace(/\b(access_token|token|secret|ticket)=\S+/gi, "$1=[redacted]")
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .trim()
+    .slice(0, 500);
+}
+
 export class Registry {
   private constructor(private readonly db: Database) {}
 
@@ -410,6 +484,15 @@ export class Registry {
         .get() as { version: number } | null;
       if (version === null) {
         db.query("INSERT INTO schema_meta(singleton, version) VALUES(1, ?)").run(
+          SCHEMA_VERSION,
+        );
+      } else if (version.version === 1) {
+        db.exec(`
+          ALTER TABLE connections ADD COLUMN default_agent_id TEXT;
+          ALTER TABLE connections ADD COLUMN streaming_card_template_id TEXT;
+          ALTER TABLE connections ADD COLUMN streaming_card_content_key TEXT NOT NULL DEFAULT 'content';
+        `);
+        db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(
           SCHEMA_VERSION,
         );
       } else if (version.version !== SCHEMA_VERSION) {
@@ -550,6 +633,60 @@ export class Registry {
     return this.getConnection(connectionId)!;
   }
 
+  configureConnection(
+    connectionId: string,
+    configuration: {
+      defaultAgentId: string | null;
+      streamingCardTemplateId: string | null;
+      streamingCardContentKey: string;
+    },
+    expectedRevision: number,
+  ): ChannelConnection {
+    return this.db.transaction(() => {
+      const defaultAgentId = configuration.defaultAgentId?.trim() || null;
+      const templateId = configuration.streamingCardTemplateId?.trim() || null;
+      const contentKey = configuration.streamingCardContentKey.trim();
+      if (!/^[A-Za-z][A-Za-z0-9_.-]{0,99}$/.test(contentKey)) {
+        throw new Error("invalid streaming card content key");
+      }
+      if (templateId !== null && templateId.length > 500) {
+        throw new Error("invalid streaming card template id");
+      }
+      if (defaultAgentId !== null) {
+        const agent = this.getAgent(defaultAgentId);
+        if (agent === null || !agent.enabled) {
+          throw new Error("active default Agent not found");
+        }
+      }
+      const changed = this.db
+        .query(
+          `UPDATE connections
+           SET default_agent_id=?,streaming_card_template_id=?,
+               streaming_card_content_key=?,revision=revision+1,updated_at=?
+           WHERE connection_id=? AND revision=?`,
+        )
+        .run(
+          defaultAgentId,
+          templateId,
+          contentKey,
+          Date.now(),
+          connectionId,
+          expectedRevision,
+        );
+      if (Number(changed.changes) !== 1) {
+        throw new RevisionConflictError(`connection ${connectionId} revision conflict`);
+      }
+      const connection = this.getConnection(connectionId)!;
+      this.audit("connection.configure", "connection", connectionId, {
+        defaultAgentId,
+        hasStreamingCardTemplate: templateId !== null,
+        streamingCardContentKey: contentKey,
+        revision: connection.revision,
+      });
+      return connection;
+    }).immediate();
+  }
+
   updateConnectionHealth(connectionId: string, health: ChannelConnection["healthState"], detail: string): void {
     const changed = this.db
       .query("UPDATE connections SET health=?,health_detail=?,updated_at=? WHERE connection_id=?")
@@ -601,6 +738,70 @@ export class Registry {
       .all() as DiscoveryRow[]).map(discoveryFromRow);
   }
 
+  discoverAndInstallDirect(event: ChannelEvent): {
+    conversation: DiscoveredConversation;
+    installation: ConversationInstallation | null;
+  } {
+    const parsed = channelEventSchema.parse(event);
+    if (parsed.conversationKind !== "direct") {
+      throw new Error("direct conversation event required");
+    }
+    return this.db.transaction(() => {
+      const conversation = this.discover({
+        provider: parsed.provider,
+        connectionId: parsed.connectionId,
+        conversationId: parsed.conversationId,
+        conversationKind: parsed.conversationKind,
+        displayName: parsed.conversationTitle || parsed.senderDisplayName,
+        seenAt: parsed.receivedAt,
+      });
+      const existing = this.findInstallation(
+        parsed.provider,
+        parsed.connectionId,
+        parsed.conversationId,
+      );
+      if (existing !== null) {
+        return { conversation, installation: existing };
+      }
+      const connection = this.getConnection(parsed.connectionId);
+      if (connection === null || !connection.enabled || connection.defaultAgentId === null) {
+        return { conversation, installation: null };
+      }
+      const agent = this.getAgent(connection.defaultAgentId);
+      if (agent === null || !agent.enabled) {
+        return { conversation, installation: null };
+      }
+      const installationId = crypto.randomUUID();
+      const workspaceId = crypto.randomUUID();
+      const now = Date.now();
+      this.db
+        .query(
+          `INSERT INTO installations(
+             installation_id,workspace_id,provider,connection_id,
+             conversation_id,agent_id,enabled,revision,created_at,updated_at
+           ) VALUES(?,?,?,?,?,?,1,1,?,?)`,
+        )
+        .run(
+          installationId,
+          workspaceId,
+          parsed.provider,
+          parsed.connectionId,
+          parsed.conversationId,
+          agent.agentId,
+          now,
+          now,
+        );
+      const installation = this.getInstallation(installationId)!;
+      this.audit("conversation.auto_bind", "installation", installationId, {
+        connectionId: parsed.connectionId,
+        conversationKind: "direct",
+        agentId: agent.agentId,
+        revision: installation.revision,
+      });
+      return { conversation, installation };
+    }).immediate();
+  }
+
   claimSetupHint(
     provider: Provider,
     connectionId: string,
@@ -630,7 +831,7 @@ export class Registry {
     conversationId: string,
     agentId: string,
     expectedRevision: number | null,
-  ): GroupInstallation {
+  ): ConversationInstallation {
     return this.db.transaction(() => {
       const connection = this.getConnection(connectionId);
       const agent = this.getAgent(agentId);
@@ -679,7 +880,10 @@ export class Registry {
     }).immediate();
   }
 
-  unbindGroup(installationId: string, expectedRevision: number): GroupInstallation {
+  unbindGroup(
+    installationId: string,
+    expectedRevision: number,
+  ): ConversationInstallation {
     return this.db.transaction(() => {
       const changed = this.db
         .query(
@@ -697,14 +901,14 @@ export class Registry {
     }).immediate();
   }
 
-  getInstallation(installationId: string): GroupInstallation | null {
+  getInstallation(installationId: string): ConversationInstallation | null {
     const row = this.db
       .query("SELECT * FROM installations WHERE installation_id=?")
       .get(installationId) as InstallationRow | null;
     return row === null ? null : installationFromRow(row);
   }
 
-  listInstallations(): GroupInstallation[] {
+  listInstallations(): ConversationInstallation[] {
     return (this.db
       .query("SELECT * FROM installations ORDER BY created_at,installation_id")
       .all() as InstallationRow[]).map(installationFromRow);
@@ -714,7 +918,7 @@ export class Registry {
     provider: Provider,
     connectionId: string,
     conversationId: string,
-  ): GroupInstallation | null {
+  ): ConversationInstallation | null {
     const row = this.db
       .query(
         "SELECT * FROM installations WHERE provider=? AND connection_id=? AND conversation_id=?",
@@ -786,6 +990,165 @@ export class Registry {
       | InboxRow
       | null;
     return row === null ? null : inboxFromRow(row);
+  }
+
+  ensureMessageEffect(inboxId: string): MessageEffectRecord {
+    const normalizedInboxId = inboxId.trim();
+    if (normalizedInboxId === "") throw new Error("inboxId is required");
+    this.db
+      .query(
+        `INSERT INTO message_effects(
+           inbox_id,out_track_id,content_digest,updated_at
+         ) VALUES(?,?,?,?)
+         ON CONFLICT(inbox_id) DO NOTHING`,
+      )
+      .run(
+        normalizedInboxId,
+        crypto.randomUUID(),
+        contentDigest(""),
+        Date.now(),
+      );
+    const effect = this.getMessageEffect(normalizedInboxId);
+    if (effect === null) throw new Error(`inbox ${normalizedInboxId} not found`);
+    return effect;
+  }
+
+  getMessageEffect(inboxId: string): MessageEffectRecord | null {
+    const row = this.db
+      .query("SELECT * FROM message_effects WHERE inbox_id=?")
+      .get(inboxId) as MessageEffectRow | null;
+    return row === null ? null : messageEffectFromRow(row);
+  }
+
+  recordReactionState(
+    inboxId: string,
+    state: ReactionState,
+    error = "",
+  ): MessageEffectRecord {
+    const states = new Set<ReactionState>([
+      "not_requested",
+      "requested",
+      "applied",
+      "removal_requested",
+      "removed",
+      "failed",
+    ]);
+    if (!states.has(state)) throw new Error("invalid reaction state");
+    return this.db.transaction(() => {
+      this.ensureMessageEffect(inboxId);
+      this.db
+        .query(
+          "UPDATE message_effects SET reaction_state=?,last_error=?,updated_at=? WHERE inbox_id=?",
+        )
+        .run(
+          state,
+          state === "failed" ? safeErrorDetail(error) : "",
+          Date.now(),
+          inboxId,
+        );
+      return this.getMessageEffect(inboxId)!;
+    }).immediate();
+  }
+
+  recordOutputEvent(
+    inboxId: string,
+    event: RuntimeOutputEvent,
+  ): MessageEffectRecord {
+    return this.db.transaction(() => {
+      const current = this.ensureMessageEffect(inboxId);
+      if (!Number.isInteger(event.sequence) || event.sequence <= current.runtimeCursor) {
+        throw new PersistenceConflictError("Runtime output cursor is not monotonic");
+      }
+      const outputId = event.outputId.trim();
+      if (outputId === "") throw new Error("Runtime output id is required");
+
+      let disposition: OutputDisposition = current.outputDisposition;
+      let content = current.content;
+      if (event.kind === "started") {
+        if (current.outputDisposition === "started") {
+          throw new PersistenceConflictError(
+            "Runtime output candidate was replaced before discard",
+          );
+        }
+        disposition = "started";
+        content = "";
+      } else {
+        if (current.outputId !== outputId || current.outputDisposition !== "started") {
+          throw new PersistenceConflictError("Runtime output candidate state differs");
+        }
+        if (event.kind === "delta") {
+          if (event.delta === "") throw new Error("Runtime output delta is empty");
+          content += event.delta;
+        } else if (event.kind === "discarded") {
+          disposition = "discarded";
+          content = "";
+        } else {
+          disposition = "accepted";
+        }
+      }
+      this.db
+        .query(
+          `UPDATE message_effects
+           SET runtime_cursor=?,output_id=?,output_disposition=?,content=?,
+               content_digest=?,last_error='',updated_at=?
+           WHERE inbox_id=?`,
+        )
+        .run(
+          event.sequence,
+          outputId,
+          disposition,
+          content,
+          contentDigest(content),
+          Date.now(),
+          inboxId,
+        );
+      return this.getMessageEffect(inboxId)!;
+    }).immediate();
+  }
+
+  recordCardState(
+    inboxId: string,
+    update: {
+      status: CardState;
+      providerSequence?: number;
+      content?: string;
+      error?: string;
+    },
+  ): MessageEffectRecord {
+    const states = new Set<CardState>([
+      "not_created",
+      "creating",
+      "delivered",
+      "streaming",
+      "finalized",
+      "failed",
+    ]);
+    if (!states.has(update.status)) throw new Error("invalid card state");
+    return this.db.transaction(() => {
+      const current = this.ensureMessageEffect(inboxId);
+      const providerSequence = update.providerSequence ?? current.providerSequence;
+      if (!Number.isInteger(providerSequence) || providerSequence < current.providerSequence) {
+        throw new PersistenceConflictError("provider sequence is not monotonic");
+      }
+      const content = update.content ?? current.content;
+      this.db
+        .query(
+          `UPDATE message_effects
+           SET card_state=?,provider_sequence=?,content=?,content_digest=?,
+               last_error=?,updated_at=?
+           WHERE inbox_id=?`,
+        )
+        .run(
+          update.status,
+          providerSequence,
+          content,
+          contentDigest(content),
+          update.status === "failed" ? safeErrorDetail(update.error ?? "") : "",
+          Date.now(),
+          inboxId,
+        );
+      return this.getMessageEffect(inboxId)!;
+    }).immediate();
   }
 
   claimInbox(owner: string, now: number, leaseMs: number): InboxRecord | null {

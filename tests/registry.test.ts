@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -43,7 +44,99 @@ function mentionedEvent(transportEventId = "m1") {
   };
 }
 
+function directEvent(conversationId: string, transportEventId: string) {
+  return {
+    ...mentionedEvent(transportEventId),
+    conversationId,
+    conversationKind: "direct" as const,
+    conversationTitle: "",
+    mentioned: false,
+  };
+}
+
+function createAgentAndConnection(registry: Registry) {
+  const agent = registry.createAgent({
+    displayName: "Default",
+    instructions: "Answer.",
+    modelId: "fixture:model",
+    capabilityPacks: ["assistant"],
+  });
+  const connection = registry.createConnection({
+    connectionId: "c1",
+    displayName: "D",
+    clientId: "app-1",
+    robotCode: "robot-1",
+    secretRef: "dingtalk/c1",
+    secretGeneration: 1,
+  });
+  return { agent, connection };
+}
+
 describe("registry", () => {
+  test("migrates a v1 registry without changing existing identities", () => {
+    const root = mkdtempSync(join(tmpdir(), "voxloom-registry-v1-"));
+    roots.push(root);
+    const path = join(root, "registry.sqlite");
+    const legacy = new Database(path, { create: true, strict: true });
+    legacy.exec(`
+      CREATE TABLE schema_meta(
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+        version INTEGER NOT NULL
+      );
+      INSERT INTO schema_meta(singleton,version) VALUES(1,1);
+      CREATE TABLE agents(
+        agent_id TEXT PRIMARY KEY,
+        display_name TEXT NOT NULL,
+        instructions TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        capability_packs TEXT NOT NULL,
+        enabled INTEGER NOT NULL,
+        revision INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      INSERT INTO agents VALUES(
+        '00000000-0000-4000-8000-000000000001',
+        'Legacy','Answer.','fixture:model','["assistant"]',1,3,1,2
+      );
+      CREATE TABLE connections(
+        connection_id TEXT PRIMARY KEY,
+        provider TEXT NOT NULL CHECK(provider='dingtalk'),
+        display_name TEXT NOT NULL,
+        client_id TEXT NOT NULL UNIQUE,
+        robot_code TEXT NOT NULL,
+        secret_ref TEXT NOT NULL,
+        secret_generation INTEGER NOT NULL,
+        enabled INTEGER NOT NULL,
+        revision INTEGER NOT NULL,
+        health TEXT NOT NULL DEFAULT 'stopped',
+        health_detail TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER NOT NULL
+      );
+      INSERT INTO connections VALUES(
+        'legacy-c','dingtalk','Legacy DingTalk','legacy-app','legacy-robot',
+        'dingtalk/legacy-c',1,1,4,'ready','',2
+      );
+    `);
+    legacy.close();
+
+    const registry = Registry.open(path);
+    registries.push(registry);
+
+    expect(registry.getAgent("00000000-0000-4000-8000-000000000001")).toMatchObject({
+      displayName: "Legacy",
+      revision: 3,
+    });
+    expect(registry.getConnection("legacy-c")).toMatchObject({
+      connectionId: "legacy-c",
+      revision: 4,
+      defaultAgentId: null,
+      streamingCardTemplateId: null,
+      streamingCardContentKey: "content",
+    });
+    expect(registry.count("message_effects")).toBe(0);
+  });
+
   test("deduplicates one transport event transactionally", () => {
     const registry = createRegistry();
 
@@ -111,6 +204,146 @@ describe("registry", () => {
     expect(rebound.workspaceId).toBe(first.workspaceId);
     expect(rebound.installationId).toBe(first.installationId);
     expect(rebound.agentId).toBe(secondAgent.agentId);
+  });
+
+  test("auto-installs direct conversations once and never silently rebinds them", () => {
+    const registry = createRegistry();
+    const { agent: firstAgent, connection } = createAgentAndConnection(registry);
+    const secondAgent = registry.createAgent({
+      displayName: "Second",
+      instructions: "Answer differently.",
+      modelId: "fixture:model",
+      capabilityPacks: ["assistant"],
+    });
+    const configured = registry.configureConnection(
+      connection.connectionId,
+      {
+        defaultAgentId: firstAgent.agentId,
+        streamingCardTemplateId: "template-v1",
+        streamingCardContentKey: "content",
+      },
+      connection.revision,
+    );
+
+    const first = registry.discoverAndInstallDirect(directEvent("d1", "dm-1"));
+    const redelivery = registry.discoverAndInstallDirect(directEvent("d1", "dm-1"));
+    const other = registry.discoverAndInstallDirect(directEvent("d2", "dm-2"));
+    expect(first.installation).not.toBeNull();
+    expect(redelivery.installation).toEqual(first.installation);
+    expect(other.installation).not.toBeNull();
+    expect(other.installation?.installationId).not.toBe(first.installation?.installationId);
+    expect(other.installation?.workspaceId).not.toBe(first.installation?.workspaceId);
+
+    const reconfigured = registry.configureConnection(
+      connection.connectionId,
+      {
+        defaultAgentId: secondAgent.agentId,
+        streamingCardTemplateId: "template-v1",
+        streamingCardContentKey: "content",
+      },
+      configured.revision,
+    );
+    expect(registry.discoverAndInstallDirect(directEvent("d1", "dm-3")).installation?.agentId)
+      .toBe(firstAgent.agentId);
+    expect(registry.discoverAndInstallDirect(directEvent("d3", "dm-4")).installation?.agentId)
+      .toBe(secondAgent.agentId);
+
+    registry.setAgentEnabled(secondAgent.agentId, false, secondAgent.revision);
+    expect(registry.discoverAndInstallDirect(directEvent("d4", "dm-5")).installation)
+      .toBeNull();
+    expect(reconfigured.defaultAgentId).toBe(secondAgent.agentId);
+  });
+
+  test("persists monotonic message effects and replacement candidates", () => {
+    const registry = createRegistry();
+    const accepted = registry.acceptEvent(directEvent("d1", "dm-effects"));
+    const first = registry.ensureMessageEffect(accepted.inboxId);
+    const replay = registry.ensureMessageEffect(accepted.inboxId);
+    expect(replay.outTrackId).toBe(first.outTrackId);
+    expect(replay.runtimeCursor).toBe(0);
+
+    registry.recordReactionState(accepted.inboxId, "applied");
+    registry.recordOutputEvent(accepted.inboxId, {
+      sequence: 10,
+      kind: "started",
+      outputId: "candidate-1",
+      occurredAt: 1,
+    });
+    registry.recordOutputEvent(accepted.inboxId, {
+      sequence: 11,
+      kind: "delta",
+      outputId: "candidate-1",
+      delta: "Discard me",
+      occurredAt: 2,
+    });
+    expect(() =>
+      registry.recordOutputEvent(accepted.inboxId, {
+        sequence: 11,
+        kind: "delta",
+        outputId: "candidate-1",
+        delta: "duplicate cursor",
+        occurredAt: 2,
+      }),
+    ).toThrow(PersistenceConflictError);
+    registry.recordOutputEvent(accepted.inboxId, {
+      sequence: 12,
+      kind: "discarded",
+      outputId: "candidate-1",
+      reasonCode: "completion_rejected",
+      occurredAt: 3,
+    });
+    registry.recordOutputEvent(accepted.inboxId, {
+      sequence: 13,
+      kind: "started",
+      outputId: "candidate-2",
+      occurredAt: 4,
+    });
+    expect(() =>
+      registry.recordOutputEvent(accepted.inboxId, {
+        sequence: 14,
+        kind: "started",
+        outputId: "candidate-3",
+        occurredAt: 5,
+      }),
+    ).toThrow(PersistenceConflictError);
+    registry.recordOutputEvent(accepted.inboxId, {
+      sequence: 14,
+      kind: "delta",
+      outputId: "candidate-2",
+      delta: "Keep me",
+      occurredAt: 5,
+    });
+    registry.recordOutputEvent(accepted.inboxId, {
+      sequence: 15,
+      kind: "accepted",
+      outputId: "candidate-2",
+      occurredAt: 6,
+    });
+    registry.recordCardState(accepted.inboxId, {
+      status: "delivered",
+      providerSequence: 1,
+      content: "Keep me",
+    });
+    registry.recordReactionState(
+      accepted.inboxId,
+      "failed",
+      "https://secret.example/path?access_token=do-not-store".repeat(100),
+    );
+
+    const effect = registry.getMessageEffect(accepted.inboxId);
+    expect(effect).toMatchObject({
+      reactionState: "failed",
+      runtimeCursor: 15,
+      outputId: "candidate-2",
+      outputDisposition: "accepted",
+      content: "Keep me",
+      cardState: "delivered",
+      providerSequence: 1,
+    });
+    expect(effect?.contentDigest).toMatch(/^sha256:[0-9a-f]{64}$/);
+    expect(effect?.lastError.length).toBeLessThanOrEqual(500);
+    expect(effect?.lastError).not.toContain("secret.example");
+    expect(effect?.lastError).not.toContain("do-not-store");
   });
 
   test("reclaims an expired inbox lease", () => {
