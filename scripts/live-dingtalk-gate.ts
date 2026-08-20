@@ -169,6 +169,9 @@ async function yes(
 const clientId = requiredEnvironment("VOXLOOM_DINGTALK_CLIENT_ID");
 const clientSecret = requiredEnvironment("VOXLOOM_DINGTALK_CLIENT_SECRET");
 const robotCode = requiredEnvironment("VOXLOOM_DINGTALK_ROBOT_CODE");
+const streamingCardTemplateId = requiredEnvironment(
+  "VOXLOOM_DINGTALK_CARD_TEMPLATE_ID",
+);
 const runtimeConfigDir = requiredEnvironment("VOXLOOM_RUNTIME_CONFIG_DIR");
 delete process.env.VOXLOOM_DINGTALK_CLIENT_SECRET;
 
@@ -251,22 +254,6 @@ const startServe = () => {
 
 try {
   runJson(binary, dataDir, ["init"]);
-  const connection = runJson(
-    binary,
-    dataDir,
-    [
-      "channel",
-      "add",
-      "--name",
-      "Live DingTalk",
-      "--client-id",
-      clientId,
-      "--robot-code",
-      robotCode,
-    ],
-    { ...process.env, VOXLOOM_DINGTALK_CLIENT_SECRET: clientSecret },
-  ) as { connectionId: string };
-  receipt.connectionId = connection.connectionId;
   const agentA = runJson(binary, dataDir, [
     "agent",
     "add",
@@ -287,6 +274,36 @@ try {
     "--instructions",
     "回答时以 B: 开头。",
   ]) as { agentId: string };
+  const connection = runJson(
+    binary,
+    dataDir,
+    [
+      "channel",
+      "add",
+      "--name",
+      "Live DingTalk",
+      "--client-id",
+      clientId,
+      "--robot-code",
+      robotCode,
+    ],
+    { ...process.env, VOXLOOM_DINGTALK_CLIENT_SECRET: clientSecret },
+  ) as { connectionId: string; revision: number };
+  receipt.connectionId = connection.connectionId;
+  runJson(binary, dataDir, [
+    "channel",
+    "configure",
+    "--connection",
+    connection.connectionId,
+    "--default-agent",
+    agentA.agentId,
+    "--streaming-card-template-id",
+    streamingCardTemplateId,
+    "--streaming-card-content-key",
+    "content",
+    "--expected-revision",
+    String(connection.revision),
+  ]);
   const doctor = runJson(binary, dataDir, ["doctor"]) as {
     runtime: { version: string; buildId: string };
     voxloomSourceRevision: string;

@@ -98,6 +98,133 @@ test("adds a channel from environment injection without exposing its secret", as
   );
 });
 
+test("configures a default Agent and streaming card with revision checks", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "voxloom-cli-configure-"));
+  roots.push(dataDir);
+  const agentResult = await runCli([
+    "--data-dir", dataDir,
+    "agent", "add",
+    "--name", "Helper",
+    "--model", "fixture:model",
+    "--instructions", "Answer.",
+    "--json",
+  ]);
+  const agent = JSON.parse(agentResult.stdout) as { agentId: string; revision: number };
+  process.env.VOXLOOM_DINGTALK_CLIENT_SECRET = "configuration-secret";
+  const channelResult = await runCli([
+    "--data-dir", dataDir,
+    "channel", "add",
+    "--name", "DingTalk",
+    "--client-id", "configure-app",
+    "--robot-code", "configure-robot",
+    "--json",
+  ]);
+  const connection = JSON.parse(channelResult.stdout) as {
+    connectionId: string;
+    revision: number;
+  };
+
+  const configuredResult = await runCli([
+    "--data-dir", dataDir,
+    "channel", "configure",
+    "--connection", connection.connectionId,
+    "--default-agent", agent.agentId,
+    "--streaming-card-template-id", "template-v1",
+    "--streaming-card-content-key", "content",
+    "--expected-revision", String(connection.revision),
+    "--json",
+  ]);
+  const configured = JSON.parse(configuredResult.stdout) as Record<string, unknown>;
+  expect(configuredResult.code).toBe(0);
+  expect(configured).toMatchObject({
+    defaultAgentId: agent.agentId,
+    streamingCardTemplateId: "template-v1",
+    streamingCardContentKey: "content",
+    revision: 2,
+  });
+  expect(configuredResult.stdout).not.toContain("configuration-secret");
+
+  const stale = await runCli([
+    "--data-dir", dataDir,
+    "channel", "configure",
+    "--connection", connection.connectionId,
+    "--default-agent", agent.agentId,
+    "--expected-revision", String(connection.revision),
+  ]);
+  expect(stale.code).toBe(2);
+  expect(stale.stderr).toContain("revision conflict");
+
+  const unknownAgent = await runCli([
+    "--data-dir", dataDir,
+    "channel", "configure",
+    "--connection", connection.connectionId,
+    "--default-agent", "00000000-0000-4000-8000-000000000099",
+    "--expected-revision", "2",
+  ]);
+  expect(unknownAgent.code).toBe(2);
+  expect(unknownAgent.stderr).toContain("active default Agent not found");
+});
+
+test("conversation commands and legacy group aliases address the same installation", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "voxloom-cli-conversation-"));
+  roots.push(dataDir);
+  const registry = Registry.open(resolvePaths(dataDir).registryDb);
+  const agent = registry.createAgent({
+    displayName: "Helper",
+    instructions: "Answer.",
+    modelId: "fixture:model",
+    capabilityPacks: ["assistant"],
+  });
+  registry.createConnection({
+    connectionId: "conversation-c",
+    displayName: "D",
+    clientId: "conversation-app",
+    robotCode: "conversation-robot",
+    secretRef: "dingtalk/conversation-c",
+    secretGeneration: 1,
+  });
+  registry.discover({
+    provider: "dingtalk",
+    connectionId: "conversation-c",
+    conversationId: "group-1",
+    conversationKind: "group",
+    displayName: "Group",
+    seenAt: 1,
+  });
+  registry.close();
+
+  const boundResult = await runCli([
+    "--data-dir", dataDir,
+    "group", "bind",
+    "--connection", "conversation-c",
+    "--conversation", "group-1",
+    "--agent", agent.agentId,
+    "--json",
+  ]);
+  const bound = JSON.parse(boundResult.stdout) as {
+    installationId: string;
+    revision: number;
+  };
+  const listed = await runCli([
+    "--data-dir", dataDir,
+    "conversation", "list",
+    "--json",
+  ]);
+  expect(JSON.parse(listed.stdout)).toEqual([expect.objectContaining({
+    installationId: bound.installationId,
+    conversationId: "group-1",
+  })]);
+
+  const unbound = await runCli([
+    "--data-dir", dataDir,
+    "conversation", "unbind",
+    "--installation", bound.installationId,
+    "--expected-revision", String(bound.revision),
+    "--json",
+  ]);
+  expect(JSON.parse(unbound.stdout).enabled).toBe(false);
+});
+
 test("doctor deep proves two isolated groups without live credentials", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "voxloom-doctor-"));
   roots.push(dataDir);

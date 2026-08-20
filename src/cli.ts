@@ -33,9 +33,11 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] agent list|show|enable|disable [options] [--json]
   voxloom [--data-dir PATH] channel add --name NAME --client-id ID --robot-code CODE [--json]
   voxloom [--data-dir PATH] channel list|show|enable|disable|status [options] [--json]
-  voxloom [--data-dir PATH] group discovered|list|show [options] [--json]
-  voxloom [--data-dir PATH] group bind --connection ID --conversation ID --agent ID [--expected-revision N] [--json]
-  voxloom [--data-dir PATH] group unbind --installation ID --expected-revision N [--json]
+  voxloom [--data-dir PATH] channel configure --connection ID [--default-agent ID] [--streaming-card-template-id ID] [--streaming-card-content-key KEY] --expected-revision N [--json]
+  voxloom [--data-dir PATH] conversation discovered|list|show [options] [--json]
+  voxloom [--data-dir PATH] conversation bind --connection ID --conversation ID --agent ID [--expected-revision N] [--json]
+  voxloom [--data-dir PATH] conversation unbind --installation ID --expected-revision N [--json]
+  voxloom [--data-dir PATH] group ...  # compatibility alias for conversation
   voxloom [--data-dir PATH] serve
   voxloom [--data-dir PATH] doctor [--deep] [--json]`;
 
@@ -266,10 +268,59 @@ async function channelCommand(
       json,
     );
   }
+  if (action === "configure") {
+    const options = parseOptions(
+      args.slice(1),
+      [
+        "--connection",
+        "--default-agent",
+        "--streaming-card-template-id",
+        "--streaming-card-content-key",
+        "--expected-revision",
+      ],
+      ["--clear-default-agent", "--clear-streaming-card-template"],
+    );
+    if (
+      options.flags.has("--clear-default-agent") &&
+      options.values.has("--default-agent")
+    ) {
+      throw new Error("--default-agent conflicts with --clear-default-agent");
+    }
+    if (
+      options.flags.has("--clear-streaming-card-template") &&
+      options.values.has("--streaming-card-template-id")
+    ) {
+      throw new Error(
+        "--streaming-card-template-id conflicts with --clear-streaming-card-template",
+      );
+    }
+    const connectionId = required(options, "--connection");
+    const current = registry.getConnection(connectionId) ??
+      notFound("Channel connection");
+    return success(
+      registry.configureConnection(
+        connectionId,
+        {
+          defaultAgentId: options.flags.has("--clear-default-agent")
+            ? null
+            : options.values.get("--default-agent") ?? current.defaultAgentId,
+          streamingCardTemplateId: options.flags.has("--clear-streaming-card-template")
+            ? null
+            : options.values.get("--streaming-card-template-id") ??
+              current.streamingCardTemplateId,
+          streamingCardContentKey:
+            options.values.get("--streaming-card-content-key") ??
+            current.streamingCardContentKey,
+        },
+        integer(options, "--expected-revision")!,
+      ),
+      json,
+    );
+  }
   throw new Error("unknown channel command");
 }
 
-async function groupCommand(
+async function conversationCommand(
   registry: Registry,
   args: readonly string[],
   json: boolean,
@@ -287,7 +338,7 @@ async function groupCommand(
     const options = parseOptions(args.slice(1), ["--installation"]);
     return success(
       registry.getInstallation(required(options, "--installation")) ??
-        notFound("Group installation"),
+        notFound("Conversation installation"),
       json,
     );
   }
@@ -321,7 +372,7 @@ async function groupCommand(
       json,
     );
   }
-  throw new Error("unknown group command");
+  throw new Error("unknown conversation command");
 }
 
 export async function runCli(argv: readonly string[]): Promise<CliResult> {
@@ -357,8 +408,8 @@ export async function runCli(argv: readonly string[]): Promise<CliResult> {
           knownSecrets,
         );
       }
-      if (command === "group") {
-        return await groupCommand(registry, args, invocation.json);
+      if (command === "conversation" || command === "group") {
+        return await conversationCommand(registry, args, invocation.json);
       }
       if (command === "doctor") {
         const options = parseOptions(args, [], ["--deep"]);
