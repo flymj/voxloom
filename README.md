@@ -22,7 +22,21 @@ bun run smoke:compiled
 
 The compiled smoke starts `dist/voxloom` from a source-free working directory,
 runs the deep doctor, exercises two separate compiled-process recovery phases,
-and samples the process tree for Python or sidecars.
+loads the embedded administration console, performs a revision-checked Agent
+mutation, and samples both process trees for Python or sidecars.
+
+## Local administration console
+
+Start the non-technical workbench from the same executable:
+
+```bash
+./dist/voxloom --data-dir /path/to/voxloom-data console
+```
+
+Open the complete local URL printed at startup. It includes a temporary token
+in the URL fragment; do not share it. The console listens on loopback only,
+does not persist the token, and can run alongside `voxloom serve` against the
+same data directory. Stop it with `Ctrl-C`.
 
 ## Operator flow
 
@@ -38,7 +52,9 @@ The normal setup order is:
 
 See [DingTalk operations](docs/operators/dingtalk.md) for exact commands,
 [streaming-card setup](docs/operators/dingtalk-streaming-card.md), and
-[static knowledge operations](docs/operators/static-knowledge.md).
+[static knowledge operations](docs/operators/static-knowledge.md). See the
+[local console guide](docs/operators/console.md) for the visual setup and
+day-to-day management flow.
 
 ## Current acceptance boundary
 

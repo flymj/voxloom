@@ -1,0 +1,134 @@
+# VoxLoom local console guide
+
+The local console is the normal visual surface for setting up and operating
+VoxLoom. It is embedded in the same compiled TypeScript executable as the
+message service. It does not start Python, a frontend server, a Runtime
+sidecar, or a cloud control plane.
+
+## Start and stop
+
+Build VoxLoom, then start the console against the same data directory used by
+the message service:
+
+```bash
+bun run compile
+./dist/voxloom --data-dir /path/to/voxloom-data console
+```
+
+The process prints one local URL. Open the complete URL, including its
+`#token=...` fragment, in a browser on the same computer.
+
+- The listener is `127.0.0.1` only. It is not exposed to the local network.
+- The token exists only in the console process and the current browser page.
+- The browser removes the fragment from the address bar and does not store the
+  token in local or session storage.
+- Do not share the startup URL or copy it into tickets, chat, screenshots, or
+  logs.
+- A browser refresh cannot recover the in-memory token. Reopen the startup URL
+  or restart the console to receive a new one.
+- Stop the console with `Ctrl-C`.
+
+An alternate local port can be selected with `console --port 47822`. The
+console can run while `voxloom serve` is active. Both use the same durable,
+revision-checked operations; neither process owns a private configuration
+copy.
+
+## Understand the objects
+
+The console deliberately separates a reusable Agent from a running instance:
+
+- **Agent** is a reusable definition containing a name, model, instructions,
+  capabilities, limits, enabled state, and revision.
+- **Channel** is one provider connection. One DingTalk Channel can receive many
+  groups and direct chats.
+- **Discovered conversation** is a group or direct chat observed by a Channel.
+- **Conversation installation** is the isolated running instance for exactly
+  one discovered conversation.
+- **Knowledge** and **coding tasks** belong to an installation, not to the
+  reusable Agent or Channel.
+- **Coding workspace** is a local repository root authorized by an operator.
+  A chat member cannot supply an arbitrary local path.
+
+One Agent may be bound to many installations. Their messages, static
+knowledge, dynamic accumulation, task attribution, Runtime receipts, and
+coding state remain separate.
+
+## First setup
+
+1. Open **Agents** and create a reusable definition.
+2. Keep **问答助手** for normal knowledge-backed help. Add **编程** only when
+   the Agent should receive file, terminal, Git, and child-agent tools.
+3. If coding is enabled, open **编程空间** and authorize an existing absolute
+   repository directory.
+4. Open **渠道与会话**, choose **接入钉钉**, and enter the Client ID, Robot
+   Code, and Client Secret from the DingTalk application.
+5. The Client Secret is write-only. It is sent once to the local credential
+   store and is never returned by the console.
+6. Configure the Channel's default direct-chat Agent, streaming-card template,
+   content field, and tenant-valid reaction identifiers where needed.
+7. Run `voxloom serve`. Send the robot a direct message, or add it to a group
+   and @ it, so the conversation appears under **已发现会话**.
+8. Choose **绑定 Agent**, select the Agent revision policy and optional coding
+   workspace, review the isolation statement, and save.
+
+A direct chat can be installed automatically when the Channel has a default
+Agent. Changing that default later does not silently rebind an existing direct
+installation.
+
+## Agent capabilities and limits
+
+New Agents default to the `assistant` capability. This capability can answer
+questions and use the installation's read-only knowledge, but it does not
+receive coding tools.
+
+The `coding` capability adds durable background coding tasks, repository
+tools, and bounded child-agent fan-out. The Agent must also be bound to an
+enabled coding workspace. Optional limits cover concurrent tasks, child agents
+per task, task and child runtimes, and tool calls. Empty limits use the Runtime
+default rather than inventing a console-only value.
+
+## Knowledge
+
+Choose an installation before viewing or changing knowledge.
+
+- **Static knowledge** imports a verified, immutable KnowLoom release from a
+  local directory. VoxLoom copies and verifies the release without modifying
+  the source. A revision-checked disable stops new retrieval from that bundle.
+- **Dynamic accumulation** is proposed from resolved conversation problems.
+  Pending entries can be edited, confirmed, or gently declined. Confirmation
+  makes the entry immediately available only to that installation.
+
+Knowledge from one group or direct chat is never shown as an option for another
+installation.
+
+## Tasks and completion reminders
+
+The task overview contains aggregate counts only. Select an installation to
+see safe task IDs, states, revisions, digests, integration state, and reminder
+state. Open one exact task to view the recorded originator, original request,
+Runtime parent and child receipts, events, result, and completion-notification
+status.
+
+Cancellation and retry are revision checked. A retry creates a new execution
+attempt and retains the prior receipts. When work reaches a terminal state,
+VoxLoom durably attempts a proactive direct reminder to the originating user.
+A notification failure does not rerun or roll back completed coding work.
+
+## Conflicts and connection loss
+
+Every update carries the revision that was displayed when editing began. If
+another operator or process changes the object first, the console displays a
+conflict, refreshes the latest state, preserves the open form, and requires an
+explicit review before saving again.
+
+If the local API becomes unavailable, the console keeps the last successful
+read-only state, marks it stale, disables mutations, and retries with bounded
+backoff. It never falls back to editing SQLite or credential files directly.
+
+## Acceptance boundary
+
+The local console tests prove loopback serving, token and Origin enforcement,
+secret redaction, revision conflicts, API/UI behavior, compiled operation, and
+responsive rendering. They do not prove a real DingTalk callback, visible
+card, reaction, replay ACK, proactive message, or future Feishu adapter. Those
+remain separate Channel live gates.
