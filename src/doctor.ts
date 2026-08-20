@@ -23,6 +23,7 @@ import type {
 import { resolvePaths, type VoxLoomPaths } from "./config/paths.ts";
 import { Dispatcher } from "./dispatch/dispatcher.ts";
 import type { OutboundMessage } from "./domain.ts";
+import { tokenize } from "./knowledge/tokenizer.ts";
 import { materializeRuntimePack } from "./runtime/pack.ts";
 import { RuntimeHost, type RuntimeIdentity } from "./runtime/runtime-host.ts";
 import {
@@ -31,7 +32,10 @@ import {
 } from "./secrets/credential-store.ts";
 import { Registry } from "./storage/registry.ts";
 import { WorkspaceManager } from "./workspaces/workspace-manager.ts";
-import { resolveWorkspacePaths } from "./workspaces/workspace-store.ts";
+import {
+  MESSAGE_RETENTION_MS,
+  resolveWorkspacePaths,
+} from "./workspaces/workspace-store.ts";
 
 export interface WorkspaceSummary {
   enabledInstallations: number;
@@ -72,6 +76,9 @@ export interface DoctorReport {
   singleLogicalCard?: "passed" | "failed";
   canonicalFinalContent?: "passed" | "failed";
   durableRetryReconciliation?: "passed" | "failed";
+  isolatedStaticKnowledge?: "passed" | "failed";
+  messageRetention?: "passed" | "failed";
+  exactExpiry?: "passed" | "failed";
   restartFixturePrepared?: "passed" | "failed";
   restartWithoutRuntimeRerun?: "passed" | "failed" | "not_run";
   runtimeMode?: "in_process";
@@ -416,6 +423,9 @@ interface DeepVerticalLoopResult {
   singleLogicalCard: "passed";
   canonicalFinalContent: "passed";
   durableRetryReconciliation: "passed";
+  isolatedStaticKnowledge: "passed";
+  messageRetention: "passed";
+  exactExpiry: "passed";
 }
 
 type DoctorRestartPhase = "prepare" | "resume";
@@ -482,6 +492,7 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
     ...scriptedTurnSet("doctor-direct-answer-b"),
   ];
   const registry = Registry.open(deepPaths.registryDb);
+  const workspaces = new WorkspaceManager(deepPaths.workspacesDir);
   let runtime: RuntimeHost | null = null;
   try {
     runtime = await RuntimeHost.start({
@@ -596,15 +607,51 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
         receivedAt: occurredAt,
       }).inboxId);
     }
+    const seededDirectInstallations = directEvents.map((_, index) => {
+      const inbox = registry.getInbox(inboxIds[questions.length + index]!)!;
+      return registry.discoverAndInstallDirect(inbox.event).installation!;
+    });
+    const privateStore = workspaces.open(seededDirectInstallations[0]!);
+    const privateText = "doctor direct question 的专属知识标记是 amberdoctor。";
+    const privateBundleId = crypto.randomUUID();
+    privateStore.importStaticBundle(
+      {
+        bundleId: privateBundleId,
+        label: "Doctor private reference",
+        buildId: "doctor-private-build",
+        releaseDigest: "d".repeat(64),
+        status: "active",
+        revision: 1,
+        segmentCount: 1,
+        importedAt: 1,
+        active: true,
+      },
+      [{
+        segmentId: "doctor-private-segment",
+        docId: "doctor-private-doc",
+        sectionId: "doctor-private-section",
+        segmentSet: "section",
+        text: privateText,
+        sourceLocatorJson: JSON.stringify({ normalized_path: "doctor.md" }),
+        contentDigest: "e".repeat(64),
+      }],
+      tokenize(privateText).map((term) => ({
+        term,
+        segmentId: "doctor-private-segment",
+        documentFrequency: 1,
+      })),
+    );
     const interruptedEventId = directEvents[1]!.transportEventId;
     const channel = new DoctorChannel(interruptedEventId);
     const runtimeFailures: string[] = [];
     let runtimeInvocations = 0;
+    const runtimeInstructions = new Map<string, readonly string[]>();
     const dispatcher = new Dispatcher({
       registry,
       runtime: {
         run: async (input, options) => {
           runtimeInvocations += 1;
+          runtimeInstructions.set(input.sessionScopeId, input.instructions);
           try {
             return await runtime!.run(input, options);
           } catch (error) {
@@ -619,6 +666,7 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
       workerId: "doctor",
       leaseMs: 1_000,
       maxAttempts: 2,
+      workspaces,
     });
     for (let index = 0; index < inboxIds.length; index += 1) {
       await dispatcher.tick(10 + index);
@@ -652,6 +700,7 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
       workerId: "doctor-restarted",
       leaseMs: 1_000,
       maxAttempts: 2,
+      workspaces,
     });
     await restartedDispatcher.tick(2_000);
 
@@ -708,6 +757,24 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
       durableRunUnchanged:
         JSON.stringify(registry.getRun(interruptedInboxId)) ===
         JSON.stringify(runBeforeRestart),
+      privateKnowledgeVisible:
+        runtimeInstructions
+          .get(seededDirectInstallations[0]!.installationId)?.[1]
+          ?.includes("amberdoctor") === true,
+      privateKnowledgeIsolated:
+        runtimeInstructions
+          .get(seededDirectInstallations[1]!.installationId)?.[1]
+          ?.includes("amberdoctor") === false,
+      retainedPerDirect:
+        seededDirectInstallations.every(
+          (installation) =>
+            workspaces.open(installation).count("conversation_messages") === 2,
+        ),
+      queryTracePerDirect:
+        seededDirectInstallations.every(
+          (installation) =>
+            workspaces.open(installation).count("knowledge_queries") === 1,
+        ),
     };
     if (Object.values(deepChecks).some((passed) => !passed)) {
       const runs = inboxIds.map((inboxId) => registry.getRun(inboxId));
@@ -732,6 +799,18 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
       [...channel.lifecycle, ...restartedChannel.lifecycle],
       transportEventIds,
     );
+    const expiringStore = workspaces.open(seededDirectInstallations[0]!);
+    const expiry = expiringStore.listConversationMessages()[0]!.expiresAt;
+    if (
+      expiringStore.purgeExpiredMessages(expiry - 1) !== 0 ||
+      expiringStore.purgeExpiredMessages(expiry) !== 2 ||
+      workspaces
+        .open(seededDirectInstallations[1]!)
+        .count("conversation_messages") !== 2 ||
+      expiry !== 12 + MESSAGE_RETENTION_MS
+    ) {
+      throw new Error("deep workspace retention boundary is not isolated");
+    }
     return {
       runtime: runtime.identity(),
       runtimeOutputProjection: "passed",
@@ -741,9 +820,13 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
       singleLogicalCard: "passed",
       canonicalFinalContent: "passed",
       durableRetryReconciliation: "passed",
+      isolatedStaticKnowledge: "passed",
+      messageRetention: "passed",
+      exactExpiry: "passed",
     };
   } finally {
     if (runtime !== null) await runtime.close();
+    workspaces.close();
     registry.close();
     rmSync(deepRoot, { recursive: true, force: true });
   }
@@ -982,6 +1065,9 @@ export async function runDoctor(
   let singleLogicalCard: DoctorReport["singleLogicalCard"];
   let canonicalFinalContent: DoctorReport["canonicalFinalContent"];
   let durableRetryReconciliation: DoctorReport["durableRetryReconciliation"];
+  let isolatedStaticKnowledge: DoctorReport["isolatedStaticKnowledge"];
+  let messageRetention: DoctorReport["messageRetention"];
+  let exactExpiry: DoctorReport["exactExpiry"];
   let restartFixturePrepared: DoctorReport["restartFixturePrepared"];
   let restartWithoutRuntimeRerun: DoctorReport["restartWithoutRuntimeRerun"];
   const restartPhase = process.env.VOXLOOM_DOCTOR_RESTART_PHASE;
@@ -1015,6 +1101,9 @@ export async function runDoctor(
       singleLogicalCard = deepResult.singleLogicalCard;
       canonicalFinalContent = deepResult.canonicalFinalContent;
       durableRetryReconciliation = deepResult.durableRetryReconciliation;
+      isolatedStaticKnowledge = deepResult.isolatedStaticKnowledge;
+      messageRetention = deepResult.messageRetention;
+      exactExpiry = deepResult.exactExpiry;
     } catch (error) {
       runtimeOutputProjection = "failed";
       messageLifecycle = "failed";
@@ -1023,6 +1112,9 @@ export async function runDoctor(
       singleLogicalCard = "failed";
       canonicalFinalContent = "failed";
       durableRetryReconciliation = "failed";
+      isolatedStaticKnowledge = "failed";
+      messageRetention = "failed";
+      exactExpiry = "failed";
       issues.push(
         `deep vertical loop failed: ${error instanceof Error ? error.message : String(error)}`,
       );
@@ -1076,6 +1168,9 @@ export async function runDoctor(
       report.canonicalFinalContent = canonicalFinalContent ?? "failed";
       report.durableRetryReconciliation =
         durableRetryReconciliation ?? "failed";
+      report.isolatedStaticKnowledge = isolatedStaticKnowledge ?? "failed";
+      report.messageRetention = messageRetention ?? "failed";
+      report.exactExpiry = exactExpiry ?? "failed";
       report.restartWithoutRuntimeRerun = "not_run";
     } else if (restartPhase === "prepare") {
       report.restartFixturePrepared = restartFixturePrepared ?? "failed";
