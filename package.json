@@ -1,0 +1,29 @@
+{
+  "name": "voxloom",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "voxloom": "src/main.ts"
+  },
+  "scripts": {
+    "start": "bun src/main.ts",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit",
+    "compile": "bun scripts/build.ts",
+    "smoke:compiled": "bun scripts/smoke-compiled.ts",
+    "verify": "bun test && bun run typecheck && bun run compile && bun run smoke:compiled"
+  },
+  "dependencies": {
+    "@aerie/agent-core": "file:../flyclaw-runtime/agent-core",
+    "@alicloud/dingtalk": "2.2.46",
+    "@alicloud/openapi-client": "0.4.15",
+    "@alicloud/tea-util": "1.4.11",
+    "dingtalk-stream": "2.1.7-beta.1",
+    "zod": "3.25.76"
+  },
+  "devDependencies": {
+    "@types/bun": "1.3.14",
+    "typescript": "5.8.3"
+  }
+}

@@ -1,0 +1,99 @@
+import { z } from "zod";
+
+export const idSchema = z.string().uuid();
+export const providerSchema = z.literal("dingtalk");
+
+export const agentCreateSchema = z
+  .object({
+    displayName: z.string().trim().min(1).max(120),
+    instructions: z.string().trim().min(1).max(64_000),
+    modelId: z.string().trim().min(1).max(200),
+    capabilityPacks: z.tuple([z.literal("assistant")]).default(["assistant"]),
+  })
+  .strict();
+
+export const channelEventSchema = z
+  .object({
+    provider: providerSchema,
+    connectionId: z.string().min(1).max(512),
+    transportEventId: z.string().min(1).max(512),
+    conversationId: z.string().min(1).max(512),
+    conversationKind: z.enum(["group", "direct", "unknown"]),
+    conversationTitle: z.string().max(500).default(""),
+    senderId: z.string().min(1).max(512),
+    senderDisplayName: z.string().max(500).default(""),
+    mentioned: z.boolean(),
+    messageType: z.enum(["text", "rich_text", "unsupported"]),
+    text: z.string().max(64_000),
+    occurredAt: z.number().int().nonnegative(),
+    receivedAt: z.number().int().nonnegative(),
+  })
+  .strict();
+
+export type AgentCreate = z.infer<typeof agentCreateSchema>;
+export type ChannelEvent = z.infer<typeof channelEventSchema>;
+export type Provider = z.infer<typeof providerSchema>;
+
+export interface AgentDefinition extends AgentCreate {
+  agentId: string;
+  enabled: boolean;
+  revision: number;
+}
+
+export interface ChannelConnection {
+  connectionId: string;
+  provider: Provider;
+  displayName: string;
+  clientId: string;
+  robotCode: string;
+  secretRef: string;
+  secretGeneration: number;
+  enabled: boolean;
+  revision: number;
+  healthState: "stopped" | "connecting" | "ready" | "degraded";
+  healthDetail: string;
+}
+
+export interface DiscoveredConversation {
+  provider: Provider;
+  connectionId: string;
+  conversationId: string;
+  conversationKind: ChannelEvent["conversationKind"];
+  displayName: string;
+  firstSeenAt: number;
+  lastSeenAt: number;
+}
+
+export interface GroupInstallation {
+  installationId: string;
+  workspaceId: string;
+  provider: Provider;
+  connectionId: string;
+  conversationId: string;
+  agentId: string;
+  enabled: boolean;
+  revision: number;
+}
+
+export interface RunReceipt {
+  inboxId: string;
+  installationId: string;
+  runtimeSessionId: string;
+  runtimeRunId: string;
+  status: "running" | "completed" | "failed";
+  resultText: string;
+  errorText: string;
+}
+
+export interface OutboundMessage {
+  text: string;
+  format: "text" | "markdown";
+}
+
+export function externalConversationKey(
+  provider: Provider,
+  connectionId: string,
+  conversationId: string,
+): string {
+  return `${provider}\u0000${connectionId}\u0000${conversationId}`;
+}
