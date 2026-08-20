@@ -15,6 +15,44 @@ export interface SendTarget {
   inboundTransportEventId: string;
 }
 
+export interface MessageTarget extends SendTarget {
+  conversationKind: "group" | "direct";
+  senderId: string;
+}
+
+export interface ChannelCapabilities {
+  reaction: boolean;
+  streamingMessage: boolean;
+  directSend: boolean;
+}
+
+export interface StreamStart {
+  target: MessageTarget;
+  streamId: string;
+  templateId: string;
+  contentKey: string;
+  content: string;
+}
+
+export interface StreamUpdate {
+  connectionId: string;
+  streamId: string;
+  operationId: string;
+  contentKey: string;
+  content: string;
+  full: boolean;
+  final: boolean;
+  error: boolean;
+}
+
+export interface StreamedMessagePort {
+  capabilities(connectionId: string): ChannelCapabilities;
+  react(target: MessageTarget, reaction: "👀"): Promise<void>;
+  removeReaction(target: MessageTarget, reaction: "👀"): Promise<void>;
+  startStream(input: StreamStart): Promise<void>;
+  updateStream(input: StreamUpdate): Promise<void>;
+}
+
 export interface SendReceipt {
   providerMessageId: string;
   mode: "reply_capability" | "proactive";
@@ -26,7 +64,7 @@ export interface ChannelHealth {
   updatedAt: number;
 }
 
-export interface ChannelAdapter {
+export interface ChannelAdapter extends StreamedMessagePort {
   connect(connection: ChannelConnection): Promise<void>;
   disconnect(connectionId: string): Promise<void>;
   send(target: SendTarget, message: OutboundMessage): Promise<SendReceipt>;

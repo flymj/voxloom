@@ -5,9 +5,13 @@ import { join } from "node:path";
 
 import type {
   ChannelAdapter,
+  ChannelCapabilities,
   ChannelHealth,
+  MessageTarget,
   SendReceipt,
   SendTarget,
+  StreamStart,
+  StreamUpdate,
 } from "../../src/channels/contracts.ts";
 import type { OutboundMessage } from "../../src/domain.ts";
 import type {
@@ -56,6 +60,18 @@ export class FakeChannel implements ChannelAdapter {
   async connect(): Promise<void> {}
 
   async disconnect(): Promise<void> {}
+
+  capabilities(): ChannelCapabilities {
+    return { reaction: true, streamingMessage: true, directSend: true };
+  }
+
+  async react(_target: MessageTarget, _reaction: "👀"): Promise<void> {}
+
+  async removeReaction(_target: MessageTarget, _reaction: "👀"): Promise<void> {}
+
+  async startStream(_input: StreamStart): Promise<void> {}
+
+  async updateStream(_input: StreamUpdate): Promise<void> {}
 
   health(): ChannelHealth {
     return { state: this.state, detail: "fixture", updatedAt: 0 };

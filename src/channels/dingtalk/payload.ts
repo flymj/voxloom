@@ -125,7 +125,10 @@ export function normalizeDingTalkCallback(
           ? "direct"
           : "unknown",
     conversationTitle: optionalString(payload.conversationTitle),
-    senderId: requiredString(payload.senderId ?? payload.senderStaffId, "senderId"),
+    // senderStaffId is the organization userId accepted by proactive robot
+    // and IM_ROBOT card delivery APIs. senderId can be an encrypted open ID
+    // that those APIs reject, so it is only the fallback.
+    senderId: requiredString(payload.senderStaffId ?? payload.senderId, "senderId"),
     senderDisplayName: optionalString(payload.senderNick),
     mentioned: payload.isInAtList === true,
     messageType: message.messageType,

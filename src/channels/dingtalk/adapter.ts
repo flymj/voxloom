@@ -8,9 +8,13 @@ import {
 import type {
   AcceptInbound,
   ChannelAdapter,
+  ChannelCapabilities,
   ChannelHealth,
+  MessageTarget,
   SendReceipt,
   SendTarget,
+  StreamStart,
+  StreamUpdate,
 } from "../contracts.ts";
 import type { ChannelConnection, OutboundMessage } from "../../domain.ts";
 import type { CredentialStore } from "../../secrets/credential-store.ts";
@@ -195,11 +199,94 @@ export class DingTalkAdapter implements ChannelAdapter {
     );
   }
 
-  async send(target: SendTarget, message: OutboundMessage): Promise<SendReceipt> {
-    const state = this.#connections.get(target.connectionId);
-    if (state === undefined) {
-      throw new Error(`DingTalk connection ${target.connectionId} is not active`);
+  capabilities(_connectionId: string): ChannelCapabilities {
+    return {
+      reaction: true,
+      streamingMessage: true,
+      directSend: true,
+    };
+  }
+
+  async react(target: MessageTarget, reaction: "👀"): Promise<void> {
+    const state = this.#activeState(target.connectionId);
+    const accessToken = await this.#accessToken(target.connectionId, state);
+    try {
+      await this.#openApi.replyEmotion({
+        accessToken,
+        robotCode: state.connection.robotCode,
+        conversationId: target.conversationId,
+        messageId: target.inboundTransportEventId,
+        reaction,
+      });
+    } catch (error) {
+      throw new Error(this.#redactError(error, state, [accessToken]));
     }
+  }
+
+  async removeReaction(
+    target: MessageTarget,
+    reaction: "👀",
+  ): Promise<void> {
+    const state = this.#activeState(target.connectionId);
+    const accessToken = await this.#accessToken(target.connectionId, state);
+    try {
+      await this.#openApi.recallEmotion({
+        accessToken,
+        robotCode: state.connection.robotCode,
+        conversationId: target.conversationId,
+        messageId: target.inboundTransportEventId,
+        reaction,
+      });
+    } catch (error) {
+      throw new Error(this.#redactError(error, state, [accessToken]));
+    }
+  }
+
+  async startStream(input: StreamStart): Promise<void> {
+    const state = this.#activeState(input.target.connectionId);
+    if (state.connection.streamingCardTemplateId === null) {
+      throw new Error(
+        `DingTalk connection ${input.target.connectionId} has no streaming card template`,
+      );
+    }
+    if (
+      input.templateId !== state.connection.streamingCardTemplateId ||
+      input.contentKey !== state.connection.streamingCardContentKey
+    ) {
+      throw new Error(
+        `DingTalk streaming card configuration mismatch for ${input.target.connectionId}`,
+      );
+    }
+    const accessToken = await this.#accessToken(input.target.connectionId, state);
+    try {
+      await this.#openApi.createStream({
+        accessToken,
+        robotCode: state.connection.robotCode,
+        conversationId: input.target.conversationId,
+        conversationKind: input.target.conversationKind,
+        senderId: input.target.senderId,
+        streamId: input.streamId,
+        templateId: input.templateId,
+        contentKey: input.contentKey,
+        content: input.content,
+      });
+    } catch (error) {
+      throw new Error(this.#redactError(error, state, [accessToken]));
+    }
+  }
+
+  async updateStream(input: StreamUpdate): Promise<void> {
+    const state = this.#activeState(input.connectionId);
+    const accessToken = await this.#accessToken(input.connectionId, state);
+    try {
+      await this.#openApi.updateStream({ accessToken, ...input });
+    } catch (error) {
+      throw new Error(this.#redactError(error, state, [accessToken]));
+    }
+  }
+
+  async send(target: SendTarget, message: OutboundMessage): Promise<SendReceipt> {
+    const state = this.#activeState(target.connectionId);
     // The short-lived sessionWebhook has no stable-key delivery contract, so
     // it is validated during normalization but deliberately not retained or
     // used. Proactive delivery is durable and at-least-once: Runtime work is
@@ -216,6 +303,14 @@ export class DingTalkAdapter implements ChannelAdapter {
     } catch (error) {
       throw new Error(this.#redactError(error, state, [accessToken]));
     }
+  }
+
+  #activeState(connectionId: string): ConnectionState {
+    const state = this.#connections.get(connectionId);
+    if (state === undefined) {
+      throw new Error(`DingTalk connection ${connectionId} is not active`);
+    }
+    return state;
   }
 
   async #accessToken(
