@@ -1,6 +1,6 @@
 import { mkdirSync } from "node:fs";
 
-import { serveApp } from "./app.ts";
+import { serveApp, waitForShutdownSignal } from "./app.ts";
 import { resolvePaths, type VoxLoomPaths } from "./config/paths.ts";
 import type {
   AgentCapability,
@@ -21,6 +21,7 @@ import { Registry } from "./storage/registry.ts";
 import type { InstallationBindingOptions } from "./storage/registry.ts";
 import { WorkspaceManager } from "./workspaces/workspace-manager.ts";
 import { AdminService } from "./admin/admin-service.ts";
+import { startAdminConsole } from "./admin/console-server.ts";
 
 export interface CliResult {
   code: number;
@@ -58,6 +59,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] task list [--installation ID] [--state STATE] [--json]
   voxloom [--data-dir PATH] task show --task ID [--json]
   voxloom [--data-dir PATH] task cancel|retry --task ID --expected-revision N [--json]
+  voxloom [--data-dir PATH] console [--port N]
   voxloom [--data-dir PATH] serve
   voxloom [--data-dir PATH] doctor [--deep] [--json]`;
 
@@ -889,6 +891,20 @@ export async function runCli(argv: readonly string[]): Promise<CliResult> {
       parseOptions(args, []);
       await serveApp(invocation.paths);
       return success("VoxLoom stopped", false);
+    }
+    if (command === "console") {
+      const options = parseOptions(args, ["--port"]);
+      const console = await startAdminConsole({
+        paths: invocation.paths,
+        port: integer(options, "--port", false) ?? 47_821,
+      });
+      process.stdout.write(`VoxLoom console: ${console.openUrl}\n`);
+      try {
+        await waitForShutdownSignal();
+      } finally {
+        await console.stop();
+      }
+      return success("VoxLoom console stopped", false);
     }
     const credentials = CredentialStore.open(invocation.paths.credentialsFile);
     const registry = Registry.open(invocation.paths.registryDb);
