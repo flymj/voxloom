@@ -9,6 +9,7 @@ import {
   type InboxRecord,
   type Registry,
 } from "../storage/registry.ts";
+import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import {
   SAFE_FAILURE_CONTENT,
   StreamDelivery,
@@ -37,6 +38,7 @@ export interface DispatcherDependencies {
   workerId: string;
   leaseMs: number;
   maxAttempts: number;
+  workspaces?: WorkspaceManager;
 }
 
 function errorText(error: unknown): string {
@@ -61,6 +63,7 @@ export class Dispatcher {
   readonly #workerId: string;
   readonly #leaseMs: number;
   readonly #maxAttempts: number;
+  readonly #workspaces: WorkspaceManager | undefined;
   #timer: ReturnType<typeof setInterval> | null = null;
   #queue: Promise<void> = Promise.resolve();
 
@@ -81,6 +84,7 @@ export class Dispatcher {
     this.#workerId = dependencies.workerId;
     this.#leaseMs = dependencies.leaseMs;
     this.#maxAttempts = dependencies.maxAttempts;
+    this.#workspaces = dependencies.workspaces;
   }
 
   start(): void {
@@ -230,6 +234,16 @@ export class Dispatcher {
         this.#registry.completeInbox(inbox.inboxId);
         return;
       }
+      const workspace = this.#workspaces?.open(installation);
+      workspace?.retainInboundMessage({
+        inboxId: inbox.inboxId,
+        messageType: event.messageType,
+        actorId: event.senderId,
+        actorDisplayName: event.senderDisplayName,
+        text: event.text,
+        occurredAt: event.occurredAt,
+        recordedAt: now,
+      });
       if (
         (event.conversationKind === "group" && !event.mentioned) ||
         event.messageType === "unsupported" ||
@@ -292,6 +306,13 @@ export class Dispatcher {
           errorText: result.errorText,
         });
       }
+      workspace?.retainAssistantMessage({
+        runtimeRunId: run.runtimeRunId,
+        actorId: agent.agentId,
+        actorDisplayName: agent.displayName,
+        text: outboundBody(run).text,
+        recordedAt: now,
+      });
       const presentation = await delivery.finish(run);
       if (!presentation.presented) this.#enqueueRunResult(inbox, run, now);
       else this.#registry.completeInbox(inbox.inboxId);

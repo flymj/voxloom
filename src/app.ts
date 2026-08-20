@@ -5,6 +5,25 @@ import { Dispatcher } from "./dispatch/dispatcher.ts";
 import { RuntimeHost } from "./runtime/runtime-host.ts";
 import { CredentialStore } from "./secrets/credential-store.ts";
 import { Registry } from "./storage/registry.ts";
+import { WorkspaceManager } from "./workspaces/workspace-manager.ts";
+
+const WORKSPACE_MAINTENANCE_MS = 60 * 60 * 1_000;
+
+function purgeEnabledWorkspaces(
+  registry: Registry,
+  workspaces: WorkspaceManager,
+  now: number,
+): void {
+  for (const installation of registry.listInstallations()) {
+    if (!installation.enabled) continue;
+    try {
+      workspaces.open(installation).purgeExpiredMessages(now);
+    } catch {
+      // Workspace identity/path failures stay isolated. Doctor and explicit
+      // workspace commands surface the affected installation.
+    }
+  }
+}
 
 export interface AppReadiness {
   storage: "ready";
@@ -34,6 +53,8 @@ export class AppHost {
   readonly #channels: DingTalkAdapter;
   readonly #connectionIds: string[];
   readonly #healthTimer: ReturnType<typeof setInterval> | null;
+  readonly #maintenanceTimer: ReturnType<typeof setInterval> | null;
+  readonly #workspaces: WorkspaceManager;
   #closed = false;
 
   private constructor(options: {
@@ -44,6 +65,8 @@ export class AppHost {
     connectionIds: string[];
     readiness: AppReadiness;
     healthTimer?: ReturnType<typeof setInterval> | null;
+    maintenanceTimer?: ReturnType<typeof setInterval> | null;
+    workspaces: WorkspaceManager;
   }) {
     this.#registry = options.registry;
     this.#runtime = options.runtime;
@@ -51,6 +74,8 @@ export class AppHost {
     this.#channels = options.channels;
     this.#connectionIds = options.connectionIds;
     this.#healthTimer = options.healthTimer ?? null;
+    this.#maintenanceTimer = options.maintenanceTimer ?? null;
+    this.#workspaces = options.workspaces;
     this.readiness = options.readiness;
   }
 
@@ -61,6 +86,8 @@ export class AppHost {
     let channels: DingTalkAdapter | null = null;
     let connectionIds: string[] = [];
     let healthTimer: ReturnType<typeof setInterval> | null = null;
+    let maintenanceTimer: ReturnType<typeof setInterval> | null = null;
+    const workspaces = new WorkspaceManager(paths.workspacesDir);
     try {
       const credentials = CredentialStore.open(paths.credentialsFile);
       runtime = await RuntimeHost.start({ paths, sessionStore: registry });
@@ -87,10 +114,16 @@ export class AppHost {
         workerId: `voxloom:${process.pid}`,
         leaseMs: 30_000,
         maxAttempts: 5,
+        workspaces,
       });
       const connections = registry.listConnections().filter((item) => item.enabled);
       connectionIds = connections.map((item) => item.connectionId);
       const adapter = channels;
+      purgeEnabledWorkspaces(registry, workspaces, Date.now());
+      maintenanceTimer = setInterval(() => {
+        purgeEnabledWorkspaces(registry, workspaces, Date.now());
+      }, WORKSPACE_MAINTENANCE_MS);
+      maintenanceTimer.unref?.();
       dispatcher.start();
 
       const settled = await Promise.allSettled(
@@ -152,9 +185,12 @@ export class AppHost {
         connectionIds,
         readiness,
         healthTimer,
+        maintenanceTimer,
+        workspaces,
       });
     } catch (error) {
       if (healthTimer !== null) clearInterval(healthTimer);
+      if (maintenanceTimer !== null) clearInterval(maintenanceTimer);
       if (dispatcher !== null) await dispatcher.stop();
       if (channels !== null) {
         await Promise.allSettled(
@@ -162,6 +198,7 @@ export class AppHost {
         );
       }
       if (runtime !== null) await runtime.close();
+      workspaces.close();
       registry.close();
       throw error;
     }
@@ -171,6 +208,7 @@ export class AppHost {
     if (this.#closed) return;
     this.#closed = true;
     if (this.#healthTimer !== null) clearInterval(this.#healthTimer);
+    if (this.#maintenanceTimer !== null) clearInterval(this.#maintenanceTimer);
     await this.#dispatcher.stop();
     await Promise.allSettled(
       this.#connectionIds.map((connectionId) =>
@@ -178,6 +216,7 @@ export class AppHost {
       ),
     );
     await this.#runtime.close();
+    this.#workspaces.close();
     this.#registry.close();
   }
 

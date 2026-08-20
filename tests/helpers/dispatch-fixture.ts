@@ -19,11 +19,17 @@ import type {
   RuntimeRunResult,
 } from "../../src/runtime/runtime-host.ts";
 import { Registry } from "../../src/storage/registry.ts";
+import { WorkspaceManager } from "../../src/workspaces/workspace-manager.ts";
 
-const fixtures: Array<{ root: string; registry: Registry }> = [];
+const fixtures: Array<{
+  root: string;
+  registry: Registry;
+  workspaceManager: WorkspaceManager;
+}> = [];
 
 afterEach(() => {
   for (const fixture of fixtures.splice(0)) {
+    fixture.workspaceManager.close();
     fixture.registry.close();
     rmSync(fixture.root, { recursive: true, force: true });
   }
@@ -150,7 +156,8 @@ export function makeDispatchFixture(
 ) {
   const root = mkdtempSync(join(tmpdir(), "voxloom-dispatch-"));
   const registry = Registry.open(join(root, "registry.sqlite"));
-  fixtures.push({ root, registry });
+  const workspaceManager = new WorkspaceManager(join(root, "workspaces"));
+  fixtures.push({ root, registry, workspaceManager });
   registry.createConnection({
     connectionId: "c1",
     displayName: "DingTalk",
@@ -196,6 +203,7 @@ export function makeDispatchFixture(
 
   return {
     registry,
+    workspaceManager,
     runtime,
     channel,
     dependencies: {
@@ -205,6 +213,7 @@ export function makeDispatchFixture(
       workerId: "fixture-worker",
       leaseMs: 100,
       maxAttempts: 3,
+      workspaces: workspaceManager,
     },
     bind(conversationId: string, displayName: string, instructions: string) {
       registry.discover({

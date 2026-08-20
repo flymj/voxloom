@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { idSchema } from "../domain.ts";
 
 const WORKSPACE_SCHEMA_VERSION = 1;
+export const MESSAGE_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
 const COUNTABLE_TABLES = new Set([
   "workspace_meta",
   "conversation_messages",
@@ -47,6 +48,34 @@ export interface StaticBundleRecord {
   segmentCount: number;
   importedAt: number;
   active: boolean;
+}
+
+export interface ConversationMessageRecord {
+  messageId: string;
+  inboxId: string | null;
+  runtimeRunId: string | null;
+  direction: "inbound" | "assistant";
+  messageType: string;
+  actorId: string;
+  actorDisplayName: string;
+  text: string;
+  occurredAt: number;
+  recordedAt: number;
+  expiresAt: number;
+}
+
+interface ConversationMessageRow {
+  message_id: string;
+  inbox_id: string | null;
+  runtime_run_id: string | null;
+  direction: "inbound" | "assistant";
+  message_type: string;
+  actor_id: string;
+  actor_display_name: string;
+  text: string;
+  occurred_at: number;
+  recorded_at: number;
+  expires_at: number;
 }
 
 export interface StaticSegmentRecord {
@@ -287,6 +316,80 @@ export class WorkspaceStore {
     return Number(row.count);
   }
 
+  retainInboundMessage(input: {
+    inboxId: string;
+    messageType: string;
+    actorId: string;
+    actorDisplayName: string;
+    text: string;
+    occurredAt: number;
+    recordedAt: number;
+  }): void {
+    this.#retainMessage({
+      ...input,
+      messageId: crypto.randomUUID(),
+      runtimeRunId: null,
+      direction: "inbound",
+    });
+  }
+
+  retainAssistantMessage(input: {
+    runtimeRunId: string;
+    actorId: string;
+    actorDisplayName: string;
+    text: string;
+    recordedAt: number;
+  }): void {
+    this.#retainMessage({
+      ...input,
+      messageId: crypto.randomUUID(),
+      inboxId: null,
+      direction: "assistant",
+      messageType: "text",
+      occurredAt: input.recordedAt,
+    });
+  }
+
+  listConversationMessages(): ConversationMessageRecord[] {
+    this.#assertOpen();
+    return (
+      this.#database
+        .query(
+          `SELECT * FROM conversation_messages
+           ORDER BY recorded_at,
+             CASE direction WHEN 'inbound' THEN 0 ELSE 1 END,
+             message_id`,
+        )
+        .all() as ConversationMessageRow[]
+    ).map((row) => ({
+      messageId: row.message_id,
+      inboxId: row.inbox_id,
+      runtimeRunId: row.runtime_run_id,
+      direction: row.direction,
+      messageType: row.message_type,
+      actorId: row.actor_id,
+      actorDisplayName: row.actor_display_name,
+      text: row.text,
+      occurredAt: row.occurred_at,
+      recordedAt: row.recorded_at,
+      expiresAt: row.expires_at,
+    }));
+  }
+
+  purgeExpiredMessages(now: number): number {
+    this.#assertOpen();
+    if (!Number.isSafeInteger(now) || now < 0) throw new Error("purge time is invalid");
+    return this.#database.transaction(() => {
+      const changed = this.#database
+        .query("DELETE FROM conversation_messages WHERE expires_at<=?")
+        .run(now);
+      this.#database
+        .query("UPDATE workspace_meta SET maintained_at=? WHERE singleton=1")
+        .run(now);
+      return Number(changed.changes);
+    }).immediate();
+  }
+
   findStaticBundle(label: string, releaseDigest: string): StaticBundleRecord | null {
     this.#assertOpen();
     const row = this.#database
@@ -507,6 +610,55 @@ export class WorkspaceStore {
 
   #assertOpen(): void {
     if (this.#closed) throw new Error("workspace store is closed");
+  }
+
+  #retainMessage(input: {
+    messageId: string;
+    inboxId: string | null;
+    runtimeRunId: string | null;
+    direction: "inbound" | "assistant";
+    messageType: string;
+    actorId: string;
+    actorDisplayName: string;
+    text: string;
+    occurredAt: number;
+    recordedAt: number;
+  }): void {
+    this.#assertOpen();
+    if (
+      input.messageType.trim() === "" ||
+      input.actorId.trim() === "" ||
+      input.text.length > 64_000 ||
+      !Number.isSafeInteger(input.occurredAt) ||
+      input.occurredAt < 0 ||
+      !Number.isSafeInteger(input.recordedAt) ||
+      input.recordedAt < 0
+    ) {
+      throw new Error("retained message is invalid");
+    }
+    const expiresAt = input.recordedAt + MESSAGE_RETENTION_MS;
+    if (!Number.isSafeInteger(expiresAt)) throw new Error("retained message expiry is invalid");
+    this.#database
+      .query(
+        `INSERT INTO conversation_messages(
+           message_id,inbox_id,runtime_run_id,direction,message_type,
+           actor_id,actor_display_name,text,occurred_at,recorded_at,expires_at
+         ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+         ON CONFLICT DO NOTHING`,
+      )
+      .run(
+        input.messageId,
+        input.inboxId,
+        input.runtimeRunId,
+        input.direction,
+        input.messageType,
+        input.actorId,
+        input.actorDisplayName.slice(0, 500),
+        input.text,
+        input.occurredAt,
+        input.recordedAt,
+        expiresAt,
+      );
   }
 
   #bundleFromRow(row: StaticBundleRow): StaticBundleRecord {
