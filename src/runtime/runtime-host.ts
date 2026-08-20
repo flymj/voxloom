@@ -36,6 +36,26 @@ export interface RuntimeRunResult {
   errorText: string;
 }
 
+interface RuntimeOutputEventBase {
+  sequence: number;
+  outputId: string;
+  occurredAt: number;
+}
+
+export type RuntimeOutputEvent =
+  | (RuntimeOutputEventBase & { kind: "started" })
+  | (RuntimeOutputEventBase & { kind: "delta"; delta: string })
+  | (RuntimeOutputEventBase & {
+      kind: "discarded";
+      reasonCode: string;
+    })
+  | (RuntimeOutputEventBase & { kind: "accepted" });
+
+export interface RuntimeRunOptions {
+  afterSequence?: number;
+  onOutput?: (event: RuntimeOutputEvent) => Promise<void>;
+}
+
 export interface RuntimeSessionStore {
   getRuntimeSession(
     sessionScopeId: string,
@@ -72,6 +92,50 @@ function requiredText(value: unknown, label: string): string {
   const result = String(value ?? "").trim();
   if (result === "") throw new Error(`Runtime response is missing ${label}`);
   return result;
+}
+
+function requiredInteger(value: unknown, label: string): number {
+  if (typeof value !== "number" || !Number.isInteger(value)) {
+    throw new Error(`Runtime returned an invalid ${label}`);
+  }
+  return value;
+}
+
+function requiredNumber(value: unknown, label: string): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new Error(`Runtime returned an invalid ${label}`);
+  }
+  return value;
+}
+
+function projectOutputEvent(event: Record<string, unknown>): RuntimeOutputEvent | null {
+  const type = String(event.type ?? "");
+  if (!type.startsWith("run.output.")) return null;
+  const sequence = requiredInteger(event.sequence, "output sequence");
+  const occurredAt = requiredNumber(event.occurred_at, "output occurred_at");
+  const data = record(event.data, "output data");
+  const outputId = requiredText(data.output_id, "output_id");
+  const base = { sequence, outputId, occurredAt };
+  switch (type) {
+    case "run.output.started":
+      return { ...base, kind: "started" };
+    case "run.output.delta": {
+      if (typeof data.delta !== "string" || data.delta === "") {
+        throw new Error("Runtime returned an invalid output delta");
+      }
+      return { ...base, kind: "delta", delta: data.delta };
+    }
+    case "run.output.discarded":
+      return {
+        ...base,
+        kind: "discarded",
+        reasonCode: requiredText(data.reason_code, "output reason_code"),
+      };
+    case "run.output.accepted":
+      return { ...base, kind: "accepted" };
+    default:
+      throw new Error(`Runtime returned an unsupported public output event: ${type}`);
+  }
 }
 
 function safeSegment(value: string, label: string): string {
@@ -148,7 +212,10 @@ export class RuntimeHost {
     };
   }
 
-  async run(input: GenericRunInput): Promise<RuntimeRunResult> {
+  async run(
+    input: GenericRunInput,
+    options: RuntimeRunOptions = {},
+  ): Promise<RuntimeRunResult> {
     if (this.#closed) throw new Error("VoxLoom RuntimeHost is closed");
     const session = await this.#ensureSession(input);
     const clientRequestId = `voxloom:${input.correlationId}`;
@@ -158,9 +225,22 @@ export class RuntimeHost {
       input,
     );
 
-    for await (const _event of this.#handle.followRunEvents(runtimeRunId, 0)) {
-      // Runtime owns streamed intent and coverage traffic. The stable result
-      // is read only after the durable run reaches a terminal state.
+    const afterSequence = options.afterSequence ?? 0;
+    if (!Number.isInteger(afterSequence) || afterSequence < 0) {
+      throw new Error("afterSequence must be a non-negative integer");
+    }
+    let lastSequence = afterSequence;
+    for await (const event of this.#handle.followRunEvents(runtimeRunId, afterSequence)) {
+      const envelope = record(event, "run event");
+      const sequence = requiredInteger(envelope.sequence, "run event sequence");
+      if (sequence <= lastSequence) {
+        throw new Error("Runtime returned a non-monotonic run event sequence");
+      }
+      lastSequence = sequence;
+      const output = projectOutputEvent(envelope);
+      if (output !== null && options.onOutput !== undefined) {
+        await options.onOutput(output);
+      }
     }
 
     const result = await this.#dispatchResult("runtime.coding.get_run", {

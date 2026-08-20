@@ -6,7 +6,10 @@ import { join } from "node:path";
 import { intentResolution, llmGateway } from "@aerie/agent-core";
 
 import { resolvePaths } from "../src/config/paths.ts";
-import { RuntimeHost } from "../src/runtime/runtime-host.ts";
+import {
+  RuntimeHost,
+  type RuntimeOutputEvent,
+} from "../src/runtime/runtime-host.ts";
 import { Registry } from "../src/storage/registry.ts";
 
 const processLifetimeRoots: string[] = [];
@@ -140,6 +143,7 @@ test(
     });
 
     try {
+      const firstOutput: RuntimeOutputEvent[] = [];
       const first = await host.run({
         correlationId: "event-1",
         sessionScopeId: "scope-1",
@@ -148,7 +152,42 @@ test(
         instructions: ["Be concise."],
         modelId: "fixture:model",
         message: "你好",
+      }, {
+        onOutput: async (event) => {
+          firstOutput.push(event);
+        },
       });
+      expect(firstOutput.map((event) => event.kind)).toEqual([
+        "started",
+        "delta",
+        "accepted",
+      ]);
+      expect(firstOutput[1]).toMatchObject({
+        kind: "delta",
+        outputId: "model-turn-1",
+        delta: "你好，我是 VoxLoom。",
+      });
+      expect(JSON.stringify(firstOutput)).not.toContain("model-coverage-review");
+      expect(JSON.stringify(firstOutput)).not.toContain("model-decision");
+
+      const replayedOutput: RuntimeOutputEvent[] = [];
+      const replayed = await host.run({
+        correlationId: "event-1",
+        sessionScopeId: "scope-1",
+        workspaceId: "workspace-1",
+        instructionRevision: 1,
+        instructions: ["Be concise."],
+        modelId: "fixture:model",
+        message: "你好",
+      }, {
+        afterSequence: Number(firstOutput[0]!.sequence),
+        onOutput: async (event) => {
+          replayedOutput.push(event);
+        },
+      });
+      expect(replayedOutput.map((event) => event.kind)).toEqual(["delta", "accepted"]);
+      expect(replayed.resultText).toBe(first.resultText);
+
       const second = await host.run({
         correlationId: "event-2",
         sessionScopeId: "scope-2",
