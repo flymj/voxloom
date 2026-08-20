@@ -22,7 +22,7 @@ import {
   type RunReceipt,
 } from "../domain.ts";
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS schema_meta(
   singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -54,6 +54,8 @@ CREATE TABLE IF NOT EXISTS connections(
   default_agent_id TEXT,
   streaming_card_template_id TEXT,
   streaming_card_content_key TEXT NOT NULL DEFAULT 'content',
+  reaction_emotion_id TEXT,
+  reaction_background_id TEXT,
   updated_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS discovered_conversations(
@@ -240,6 +242,8 @@ interface ConnectionRow {
   default_agent_id: string | null;
   streaming_card_template_id: string | null;
   streaming_card_content_key: string;
+  reaction_emotion_id: string | null;
+  reaction_background_id: string | null;
 }
 
 interface DiscoveryRow {
@@ -355,6 +359,8 @@ function connectionFromRow(row: ConnectionRow): ChannelConnection {
     defaultAgentId: row.default_agent_id,
     streamingCardTemplateId: row.streaming_card_template_id,
     streamingCardContentKey: row.streaming_card_content_key,
+    reactionEmotionId: row.reaction_emotion_id,
+    reactionBackgroundId: row.reaction_background_id,
   };
 }
 
@@ -491,6 +497,16 @@ export class Registry {
           ALTER TABLE connections ADD COLUMN default_agent_id TEXT;
           ALTER TABLE connections ADD COLUMN streaming_card_template_id TEXT;
           ALTER TABLE connections ADD COLUMN streaming_card_content_key TEXT NOT NULL DEFAULT 'content';
+          ALTER TABLE connections ADD COLUMN reaction_emotion_id TEXT;
+          ALTER TABLE connections ADD COLUMN reaction_background_id TEXT;
+        `);
+        db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(
+          SCHEMA_VERSION,
+        );
+      } else if (version.version === 2) {
+        db.exec(`
+          ALTER TABLE connections ADD COLUMN reaction_emotion_id TEXT;
+          ALTER TABLE connections ADD COLUMN reaction_background_id TEXT;
         `);
         db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(
           SCHEMA_VERSION,
@@ -639,6 +655,8 @@ export class Registry {
       defaultAgentId: string | null;
       streamingCardTemplateId: string | null;
       streamingCardContentKey: string;
+      reactionEmotionId?: string | null;
+      reactionBackgroundId?: string | null;
     },
     expectedRevision: number,
   ): ChannelConnection {
@@ -646,11 +664,32 @@ export class Registry {
       const defaultAgentId = configuration.defaultAgentId?.trim() || null;
       const templateId = configuration.streamingCardTemplateId?.trim() || null;
       const contentKey = configuration.streamingCardContentKey.trim();
+      const current = this.getConnection(connectionId);
+      if (current === null) throw new Error(`connection ${connectionId} not found`);
+      const reactionEmotionId =
+        configuration.reactionEmotionId === undefined
+          ? current.reactionEmotionId
+          : configuration.reactionEmotionId?.trim() || null;
+      const reactionBackgroundId =
+        configuration.reactionBackgroundId === undefined
+          ? current.reactionBackgroundId
+          : configuration.reactionBackgroundId?.trim() || null;
       if (!/^[A-Za-z][A-Za-z0-9_.-]{0,99}$/.test(contentKey)) {
         throw new Error("invalid streaming card content key");
       }
       if (templateId !== null && templateId.length > 500) {
         throw new Error("invalid streaming card template id");
+      }
+      if ((reactionEmotionId === null) !== (reactionBackgroundId === null)) {
+        throw new Error(
+          "reaction emotion id and background id must be configured together",
+        );
+      }
+      if (
+        reactionEmotionId !== null &&
+        (reactionEmotionId.length > 500 || reactionBackgroundId!.length > 500)
+      ) {
+        throw new Error("invalid DingTalk reaction configuration");
       }
       if (defaultAgentId !== null) {
         const agent = this.getAgent(defaultAgentId);
@@ -662,13 +701,16 @@ export class Registry {
         .query(
           `UPDATE connections
            SET default_agent_id=?,streaming_card_template_id=?,
-               streaming_card_content_key=?,revision=revision+1,updated_at=?
+               streaming_card_content_key=?,reaction_emotion_id=?,
+               reaction_background_id=?,revision=revision+1,updated_at=?
            WHERE connection_id=? AND revision=?`,
         )
         .run(
           defaultAgentId,
           templateId,
           contentKey,
+          reactionEmotionId,
+          reactionBackgroundId,
           Date.now(),
           connectionId,
           expectedRevision,
@@ -681,6 +723,7 @@ export class Registry {
         defaultAgentId,
         hasStreamingCardTemplate: templateId !== null,
         streamingCardContentKey: contentKey,
+        hasReactionEmotion: reactionEmotionId !== null,
         revision: connection.revision,
       });
       return connection;
@@ -1029,8 +1072,10 @@ export class Registry {
       "not_requested",
       "requested",
       "applied",
+      "apply_failed",
       "removal_requested",
       "removed",
+      "removal_failed",
       "failed",
     ]);
     if (!states.has(state)) throw new Error("invalid reaction state");
@@ -1042,7 +1087,11 @@ export class Registry {
         )
         .run(
           state,
-          state === "failed" ? safeErrorDetail(error) : "",
+          state === "apply_failed" ||
+            state === "removal_failed" ||
+            state === "failed"
+            ? safeErrorDetail(error)
+            : "",
           Date.now(),
           inboxId,
         );

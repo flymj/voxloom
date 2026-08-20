@@ -91,6 +91,7 @@ export class FakeChannel implements ChannelAdapter {
   readonly starts: StreamStart[] = [];
   readonly updates: StreamUpdate[] = [];
   state: ChannelHealth["state"] = "ready";
+  reactionFailuresRemaining = 0;
   removalFailuresRemaining = 0;
 
   constructor(private failuresRemaining: number) {}
@@ -105,6 +106,10 @@ export class FakeChannel implements ChannelAdapter {
 
   async react(target: MessageTarget, _reaction: "👀"): Promise<void> {
     this.reactions.push(target);
+    if (this.reactionFailuresRemaining > 0) {
+      this.reactionFailuresRemaining -= 1;
+      throw new Error("fixture reaction apply failure");
+    }
   }
 
   async removeReaction(target: MessageTarget, _reaction: "👀"): Promise<void> {
@@ -160,6 +165,8 @@ export function makeDispatchFixture(
       defaultAgentId: null,
       streamingCardTemplateId: "template-1",
       streamingCardContentKey: "content",
+      reactionEmotionId: "tenant-eye-emotion",
+      reactionBackgroundId: "tenant-eye-background",
     },
     1,
   );

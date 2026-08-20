@@ -121,6 +121,8 @@ const connection: ChannelConnection = {
   defaultAgentId: null,
   streamingCardTemplateId: null,
   streamingCardContentKey: "content",
+  reactionEmotionId: "tenant-eye-emotion",
+  reactionBackgroundId: "tenant-eye-background",
 };
 
 function fakeOpenApi(
@@ -345,6 +347,8 @@ test("builds official reaction, direct, and streaming card requests", async () =
     conversationId: "cid-direct-1",
     messageId: "msg-direct-1",
     reaction: "👀" as const,
+    emotionId: "tenant-eye-emotion",
+    backgroundId: "tenant-eye-background",
   };
   await api.replyEmotion(reaction);
   await api.recallEmotion(reaction);
@@ -358,8 +362,8 @@ test("builds official reaction, direct, and streaming card requests", async () =
       openMsgId: "msg-direct-1",
       robotCode: "robot-1",
       textEmotion: {
-        backgroundId: "im_bg_1",
-        emotionId: "2659900",
+        backgroundId: "tenant-eye-background",
+        emotionId: "tenant-eye-emotion",
         emotionName: "👀",
         text: "👀",
       },
@@ -371,8 +375,8 @@ test("builds official reaction, direct, and streaming card requests", async () =
       openMsgId: "msg-direct-1",
       robotCode: "robot-1",
       textEmotion: {
-        backgroundId: "im_bg_1",
-        emotionId: "2659900",
+        backgroundId: "tenant-eye-background",
+        emotionId: "tenant-eye-emotion",
         emotionName: "👀",
         text: "👀",
       },
@@ -559,6 +563,25 @@ test("advertises lifecycle capabilities and shares one access token", async () =
 
   expect(operations).toEqual(["react", "remove", "start:direct", "update"]);
   expect(client.tokenReads).toBe(1);
+});
+
+test("does not advertise reactions without tenant emotion configuration", async () => {
+  const client = new FakeStreamClient();
+  const adapter = new DingTalkAdapter({
+    credentials: {
+      getDingTalkSecret: () => ({ value: "client-secret", generation: 1 }),
+    },
+    acceptInbound: async () => ({ inboxId: "inbox", duplicate: false }),
+    openApi: fakeOpenApi(),
+    clientFactory: () => client,
+  });
+  await adapter.connect({
+    ...connection,
+    reactionEmotionId: null,
+    reactionBackgroundId: null,
+  });
+
+  expect(adapter.capabilities("c1").reaction).toBe(false);
 });
 
 test("redacts access tokens from lifecycle failures", async () => {

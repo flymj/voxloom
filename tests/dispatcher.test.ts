@@ -100,7 +100,9 @@ test("keeps a finalized reply retryable until its reaction is removed", async ()
   await dispatcher.tick(1_000);
   expect(fixture.registry.getInbox(inboxId)?.status).toBe("retry");
   expect(fixture.registry.getMessageEffect(inboxId)?.cardState).toBe("finalized");
-  expect(fixture.registry.getMessageEffect(inboxId)?.reactionState).toBe("failed");
+  expect(fixture.registry.getMessageEffect(inboxId)?.reactionState).toBe(
+    "removal_failed",
+  );
 
   await dispatcher.tick(2_000);
   expect(fixture.registry.getInbox(inboxId)?.status).toBe("completed");
@@ -108,6 +110,52 @@ test("keeps a finalized reply retryable until its reaction is removed", async ()
   expect(fixture.runtime.calls).toHaveLength(1);
   expect(fixture.channel.starts).toHaveLength(1);
   expect(fixture.channel.updates.filter((item) => item.final)).toHaveLength(1);
+});
+
+test("keeps pre-output terminal failure retryable until its reaction is removed", async () => {
+  const fixture = makeDispatchFixture({ runtimeFailures: 1 });
+  fixture.createDefaultAgent();
+  fixture.channel.removalFailuresRemaining = 2;
+  const inboxId = fixture.acceptDirect("direct-a", "event-a", "直接问问题");
+  const dispatcher = new Dispatcher({
+    ...fixture.dependencies,
+    maxAttempts: 1,
+  });
+
+  await dispatcher.tick(1_000);
+  expect(fixture.registry.getInbox(inboxId)?.status).toBe("retry");
+  expect(fixture.registry.getMessageEffect(inboxId)?.cardState).toBe("not_created");
+  expect(fixture.registry.getMessageEffect(inboxId)?.reactionState).toBe(
+    "removal_failed",
+  );
+
+  await dispatcher.tick(2_000);
+  expect(fixture.registry.getInbox(inboxId)?.status).toBe("retry");
+  await dispatcher.tick(4_000);
+
+  expect(fixture.registry.getInbox(inboxId)?.status).toBe("completed");
+  expect(fixture.registry.getMessageEffect(inboxId)?.reactionState).toBe("removed");
+  expect(fixture.runtime.calls).toHaveLength(1);
+  expect(fixture.channel.starts).toHaveLength(0);
+  expect(fixture.channel.removals).toHaveLength(3);
+  expect(fixture.channel.sent.map((item) => item.message.text)).toEqual([
+    "这次没有顺利完成，请稍后再试。",
+  ]);
+});
+
+test("a reaction apply failure is terminal and does not request removal", async () => {
+  const fixture = makeDispatchFixture({ runtimeFailures: 1 });
+  fixture.createDefaultAgent();
+  fixture.channel.reactionFailuresRemaining = 1;
+  const inboxId = fixture.acceptDirect("direct-a", "event-a", "直接问问题");
+
+  await new Dispatcher({ ...fixture.dependencies, maxAttempts: 1 }).tick(1_000);
+
+  expect(fixture.registry.getInbox(inboxId)?.status).toBe("completed");
+  expect(fixture.registry.getMessageEffect(inboxId)?.reactionState).toBe(
+    "apply_failed",
+  );
+  expect(fixture.channel.removals).toHaveLength(0);
 });
 
 test("sends one polite direct reply when no default Agent is configured", async () => {

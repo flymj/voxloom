@@ -93,6 +93,8 @@ test("doctor rejects a configured default Agent that was later disabled", () => 
         defaultAgentId: agent.agentId,
         streamingCardTemplateId: "template-a",
         streamingCardContentKey: "content",
+        reactionEmotionId: "tenant-eye-emotion",
+        reactionBackgroundId: "tenant-eye-background",
       },
       1,
     );
@@ -125,6 +127,9 @@ test("doctor rejects an enabled connection without a streaming card template", (
     expect(report.ok).toBe(false);
     expect(report.issues).toContain(
       "streaming card template is not configured for connection connection-b",
+    );
+    expect(report.issues).toContain(
+      "reaction emotion is not configured for connection connection-b",
     );
   } finally {
     value.registry.close();

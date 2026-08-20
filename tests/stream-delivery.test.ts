@@ -366,7 +366,7 @@ test("a failed reaction removal remains retryable after the final card is visibl
   );
   const interrupted = fixture.registry.getMessageEffect(fixture.inboxId)!;
   expect(interrupted.cardState).toBe("finalized");
-  expect(interrupted.reactionState).toBe("failed");
+  expect(interrupted.reactionState).toBe("removal_failed");
   expect(interrupted.lastError).not.toContain("secret-ticket");
 
   await expect(
@@ -384,7 +384,9 @@ test("reaction failures do not block delivery and card errors are persisted safe
   fixture.channel.failReaction = true;
   const delivery = fixture.delivery();
   await delivery.start();
-  expect(fixture.registry.getMessageEffect(fixture.inboxId)?.reactionState).toBe("failed");
+  expect(fixture.registry.getMessageEffect(fixture.inboxId)?.reactionState).toBe(
+    "apply_failed",
+  );
 
   fixture.channel.failStart = true;
   await delivery.onOutput({ sequence: 1, outputId: "answer", occurredAt: 1, kind: "started" });

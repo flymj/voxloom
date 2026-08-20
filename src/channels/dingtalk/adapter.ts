@@ -198,9 +198,13 @@ export class DingTalkAdapter implements ChannelAdapter {
     );
   }
 
-  capabilities(_connectionId: string): ChannelCapabilities {
+  capabilities(connectionId: string): ChannelCapabilities {
+    const connection = this.#connections.get(connectionId)?.connection;
     return {
-      reaction: true,
+      reaction:
+        connection?.reactionEmotionId !== null &&
+        connection?.reactionEmotionId !== undefined &&
+        connection.reactionBackgroundId !== null,
       streamingMessage: true,
       directSend: true,
     };
@@ -208,6 +212,7 @@ export class DingTalkAdapter implements ChannelAdapter {
 
   async react(target: MessageTarget, reaction: "👀"): Promise<void> {
     const state = this.#activeState(target.connectionId);
+    const reactionConfiguration = this.#reactionConfiguration(state);
     const accessToken = await this.#accessToken(target.connectionId, state);
     try {
       await this.#openApi.replyEmotion({
@@ -216,6 +221,7 @@ export class DingTalkAdapter implements ChannelAdapter {
         conversationId: target.conversationId,
         messageId: target.inboundTransportEventId,
         reaction,
+        ...reactionConfiguration,
       });
     } catch (error) {
       throw new Error(this.#redactError(error, state, [accessToken]));
@@ -227,6 +233,7 @@ export class DingTalkAdapter implements ChannelAdapter {
     reaction: "👀",
   ): Promise<void> {
     const state = this.#activeState(target.connectionId);
+    const reactionConfiguration = this.#reactionConfiguration(state);
     const accessToken = await this.#accessToken(target.connectionId, state);
     try {
       await this.#openApi.recallEmotion({
@@ -235,6 +242,7 @@ export class DingTalkAdapter implements ChannelAdapter {
         conversationId: target.conversationId,
         messageId: target.inboundTransportEventId,
         reaction,
+        ...reactionConfiguration,
       });
     } catch (error) {
       throw new Error(this.#redactError(error, state, [accessToken]));
@@ -318,6 +326,20 @@ export class DingTalkAdapter implements ChannelAdapter {
       throw new Error(`DingTalk connection ${connectionId} is not active`);
     }
     return state;
+  }
+
+  #reactionConfiguration(state: ConnectionState): {
+    emotionId: string;
+    backgroundId: string;
+  } {
+    const emotionId = state.connection.reactionEmotionId;
+    const backgroundId = state.connection.reactionBackgroundId;
+    if (emotionId === null || backgroundId === null) {
+      throw new Error(
+        `DingTalk connection ${state.connection.connectionId} has no reaction emotion configuration`,
+      );
+    }
+    return { emotionId, backgroundId };
   }
 
   async #accessToken(

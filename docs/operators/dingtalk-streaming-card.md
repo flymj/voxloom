@@ -36,7 +36,9 @@ voxloom channel show --connection CONNECTION_ID --json
 ```
 
 Then attach the published card and, if direct chat should auto-bind, the
-default Agent:
+default Agent. The reaction IDs must come from this DingTalk organization's
+text-emotion catalog; sample IDs from another organization are not portable.
+Configure the emotion and background IDs as a pair:
 
 ```bash
 voxloom channel configure \
@@ -44,6 +46,8 @@ voxloom channel configure \
   --default-agent AGENT_ID \
   --streaming-card-template-id CARD_TEMPLATE_ID \
   --streaming-card-content-key content \
+  --reaction-emotion-id ORGANIZATION_EYE_EMOTION_ID \
+  --reaction-background-id ORGANIZATION_EYE_BACKGROUND_ID \
   --expected-revision REVISION \
   --json
 ```
@@ -69,6 +73,11 @@ The last two checks prove that durable public Runtime output reached one fake
 card and that the lifecycle order was reaction, card creation, reaction
 removal, then final card content. They do not contact DingTalk. Provider
 identifiers and credentials are redacted from diagnostics.
+
+If the reaction IDs are absent, normal answers still work but the connection
+does not advertise reaction support and no processing reaction is attempted.
+`doctor` reports the missing configuration so a live gate cannot accidentally
+claim the full lifecycle.
 
 ## Live expectations
 

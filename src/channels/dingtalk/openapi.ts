@@ -35,6 +35,8 @@ export interface DingTalkReaction {
   conversationId: string;
   messageId: string;
   reaction: "👀";
+  emotionId: string;
+  backgroundId: string;
 }
 
 export interface DingTalkStreamCreate {
@@ -232,8 +234,8 @@ function reactionRequest(input: DingTalkReaction): {
     openMsgId: input.messageId,
     robotCode: input.robotCode,
     textEmotion: {
-      backgroundId: "im_bg_1",
-      emotionId: "2659900",
+      backgroundId: input.backgroundId,
+      emotionId: input.emotionId,
       emotionName: input.reaction,
       text: input.reaction,
     },

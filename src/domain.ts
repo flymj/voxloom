@@ -55,6 +55,8 @@ export interface ChannelConnection {
   defaultAgentId: string | null;
   streamingCardTemplateId: string | null;
   streamingCardContentKey: string;
+  reactionEmotionId: string | null;
+  reactionBackgroundId: string | null;
 }
 
 export interface DiscoveredConversation {
@@ -99,8 +101,11 @@ export type ReactionState =
   | "not_requested"
   | "requested"
   | "applied"
+  | "apply_failed"
   | "removal_requested"
   | "removed"
+  | "removal_failed"
+  // Conservative compatibility for an interrupted pre-Slice-1.1 database.
   | "failed";
 
 export type OutputDisposition = "none" | "started" | "discarded" | "accepted";

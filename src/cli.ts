@@ -33,7 +33,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] agent list|show|enable|disable [options] [--json]
   voxloom [--data-dir PATH] channel add --name NAME --client-id ID --robot-code CODE [--json]
   voxloom [--data-dir PATH] channel list|show|enable|disable|status [options] [--json]
-  voxloom [--data-dir PATH] channel configure --connection ID [--default-agent ID] [--streaming-card-template-id ID] [--streaming-card-content-key KEY] --expected-revision N [--json]
+  voxloom [--data-dir PATH] channel configure --connection ID [--default-agent ID] [--streaming-card-template-id ID] [--streaming-card-content-key KEY] [--reaction-emotion-id ID --reaction-background-id ID] --expected-revision N [--json]
   voxloom [--data-dir PATH] conversation discovered|list|show [options] [--json]
   voxloom [--data-dir PATH] conversation bind --connection ID --conversation ID --agent ID [--expected-revision N] [--json]
   voxloom [--data-dir PATH] conversation unbind --installation ID --expected-revision N [--json]
@@ -276,6 +276,8 @@ async function channelCommand(
         "--default-agent",
         "--streaming-card-template-id",
         "--streaming-card-content-key",
+        "--reaction-emotion-id",
+        "--reaction-background-id",
         "--expected-revision",
       ],
       ["--clear-default-agent", "--clear-streaming-card-template"],
@@ -311,6 +313,12 @@ async function channelCommand(
           streamingCardContentKey:
             options.values.get("--streaming-card-content-key") ??
             current.streamingCardContentKey,
+          reactionEmotionId:
+            options.values.get("--reaction-emotion-id") ??
+            current.reactionEmotionId,
+          reactionBackgroundId:
+            options.values.get("--reaction-background-id") ??
+            current.reactionBackgroundId,
         },
         integer(options, "--expected-revision")!,
       ),

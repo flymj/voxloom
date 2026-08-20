@@ -298,8 +298,9 @@ export class Dispatcher {
     } catch (error) {
       const effect = this.#registry.getMessageEffect(inbox.inboxId);
       if (
-        effect?.cardState === "finalized" &&
+        effect !== null &&
         (effect.reactionState === "failed" ||
+          effect.reactionState === "removal_failed" ||
           effect.reactionState === "removal_requested")
       ) {
         this.#registry.retryInbox(
@@ -325,7 +326,21 @@ export class Dispatcher {
               reactionEnabled: capabilities.reaction,
             });
             presented = (await recovery.finish(terminal)).presented;
-          } catch {
+          } catch (recoveryError) {
+            const recoveryEffect = this.#registry.getMessageEffect(inbox.inboxId);
+            if (
+              recoveryEffect !== null &&
+              (recoveryEffect.reactionState === "failed" ||
+                recoveryEffect.reactionState === "removal_failed" ||
+                recoveryEffect.reactionState === "removal_requested")
+            ) {
+              this.#registry.retryInbox(
+                inbox.inboxId,
+                errorText(recoveryError),
+                now + retryDelay(inbox.attemptCount),
+              );
+              return;
+            }
             presented = false;
           }
         }

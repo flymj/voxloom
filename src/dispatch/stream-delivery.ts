@@ -140,7 +140,7 @@ export class StreamDelivery {
         } catch (error) {
           this.#registry.recordReactionState(
             this.#inbox.inboxId,
-            "failed",
+            "apply_failed",
             errorText(error),
           );
         }
@@ -257,7 +257,11 @@ export class StreamDelivery {
   async #removeReaction(strict = false): Promise<void> {
     if (!this.#reactionEnabled) return;
     const current = this.#registry.ensureMessageEffect(this.#inbox.inboxId);
-    if (current.reactionState === "not_requested" || current.reactionState === "removed") {
+    if (
+      current.reactionState === "not_requested" ||
+      current.reactionState === "apply_failed" ||
+      current.reactionState === "removed"
+    ) {
       return;
     }
     this.#registry.recordReactionState(this.#inbox.inboxId, "removal_requested");
@@ -267,7 +271,7 @@ export class StreamDelivery {
     } catch (error) {
       this.#registry.recordReactionState(
         this.#inbox.inboxId,
-        "failed",
+        "removal_failed",
         errorText(error),
       );
       if (strict) throw error;

@@ -309,6 +309,14 @@ function collectConnectionReadiness(
         `streaming card template is not configured for connection ${connection.connectionId}`,
       );
     }
+    if (
+      connection.reactionEmotionId === null ||
+      connection.reactionBackgroundId === null
+    ) {
+      issues.push(
+        `reaction emotion is not configured for connection ${connection.connectionId}`,
+      );
+    }
   }
   return {
     ok: issues.length === 0,
@@ -442,6 +450,8 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
         defaultAgentId: groupAgentA.agentId,
         streamingCardTemplateId: "doctor-template",
         streamingCardContentKey: "content",
+        reactionEmotionId: "doctor-eye-emotion",
+        reactionBackgroundId: "doctor-eye-background",
       },
       1,
     );
@@ -709,6 +719,8 @@ function prepareDoctorProcessRestart(paths: VoxLoomPaths): void {
         defaultAgentId: agent.agentId,
         streamingCardTemplateId: "doctor-restart-template",
         streamingCardContentKey: "content",
+        reactionEmotionId: "doctor-eye-emotion",
+        reactionBackgroundId: "doctor-eye-background",
       },
       1,
     );

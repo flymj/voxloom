@@ -29,7 +29,8 @@ relative sibling source and completed with the frozen lockfile. The build then:
 
 1. resolved the declared `file:` source to the Runtime Git worktree;
 2. inventoried every Git-tracked file under `agent-core`;
-3. compared every installed package file byte-for-byte with that source;
+3. compared every Git-tracked source file byte-for-byte with its installed
+   package counterpart;
 4. embedded the Git revision and dirty state of that same source; and
 5. rejected the build on any source/install mismatch.
 
@@ -78,8 +79,9 @@ The source-free compiled smoke proved:
 - reaction removal failure remains durably retryable without a second Runtime
   run or second card;
 - an interrupted final update resumes from the same card identity; and
-- two separate compiled-process invocations prepare and resume the same durable
-  reply without invoking Runtime again.
+- two separate compiled-process invocations seed and resume the same durable
+  reply state without invoking Runtime; this proves cross-process
+  reconciliation, not first-process Runtime execution.
 
 The normal deep doctor no longer labels an in-process second Dispatcher as a
 process restart. It reports `restartWithoutRuntimeRerun=not_run`; only the
@@ -114,6 +116,8 @@ Automated tests additionally prove:
 - the provider-neutral `👀` lifecycle maps to DingTalk's text-emotion request
   shape rather than treating the Unicode glyph as a default emotion catalog
   name;
+- the organization-specific emotion and background IDs are explicit
+  connection configuration and no sample ID is hard-coded;
 - reply and recall use the same message, conversation, robot, and text-emotion
   identity;
 - an empty DingTalk `deliverResults` array fails closed and cannot cause early

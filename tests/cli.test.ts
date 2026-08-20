@@ -131,6 +131,8 @@ test("configures a default Agent and streaming card with revision checks", async
     "--default-agent", agent.agentId,
     "--streaming-card-template-id", "template-v1",
     "--streaming-card-content-key", "content",
+    "--reaction-emotion-id", "tenant-eye-emotion",
+    "--reaction-background-id", "tenant-eye-background",
     "--expected-revision", String(connection.revision),
     "--json",
   ]);
@@ -140,6 +142,8 @@ test("configures a default Agent and streaming card with revision checks", async
     defaultAgentId: agent.agentId,
     streamingCardTemplateId: "template-v1",
     streamingCardContentKey: "content",
+    reactionEmotionId: "tenant-eye-emotion",
+    reactionBackgroundId: "tenant-eye-background",
     revision: 2,
   });
   expect(configuredResult.stdout).not.toContain("configuration-secret");

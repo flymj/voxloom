@@ -133,6 +133,8 @@ describe("registry", () => {
       defaultAgentId: null,
       streamingCardTemplateId: null,
       streamingCardContentKey: "content",
+      reactionEmotionId: null,
+      reactionBackgroundId: null,
     });
     expect(registry.count("message_effects")).toBe(0);
   });

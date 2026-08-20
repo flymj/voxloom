@@ -169,7 +169,8 @@ workspace.
 
 Add durable per-inbox effect state for:
 
-- reaction requested, applied, removal requested, removed, or failed;
+- reaction requested, applied, apply failed, removal requested, removal
+  failed, or removed;
 - Runtime stream cursor last consumed;
 - current Runtime output-candidate ID and disposition;
 - stable card `out_track_id`;
