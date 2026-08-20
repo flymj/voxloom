@@ -3,6 +3,7 @@ node_modules/
 dist/
 .*.bun-build
 .voxloom/
+.superpowers/
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal
