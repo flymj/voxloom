@@ -45,7 +45,7 @@ test("embeds a CSP-compatible localized workbench without persisting its token",
   expect(CONSOLE_JS).not.toMatch(/localStorage|sessionStorage/iu);
   expect(CONSOLE_JS).toContain("history.replaceState");
   expect(CONSOLE_JS).toContain("accept-conflict-revision");
-  expect(CONSOLE_JS).toContain('autocomplete="new-password"');
+  expect(CONSOLE_JS).toContain('autocomplete: "new-password"');
   for (const view of [
     "overview",
     "agents",
