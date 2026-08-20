@@ -1,12 +1,35 @@
-import { mkdirSync, mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const root = mkdtempSync(join(tmpdir(), "voxloom-compiled-"));
+process.on("exit", () => rmSync(root, { recursive: true, force: true }));
 const sourceFreeCwd = join(root, "empty");
 mkdirSync(sourceFreeCwd);
 const binary = join(import.meta.dir, "..", "dist", "voxloom");
 const environment = { PATH: process.env.PATH ?? "" };
+
+function gitValue(cwd: string, args: string[]): string {
+  const result = Bun.spawnSync(["git", "-C", cwd, ...args]);
+  if (result.exitCode !== 0) throw new Error(`cannot inspect git state under ${cwd}`);
+  return new TextDecoder().decode(result.stdout).trim();
+}
+
+const projectRoot = join(import.meta.dir, "..");
+const projectManifest = JSON.parse(
+  readFileSync(join(projectRoot, "package.json"), "utf8"),
+) as { dependencies?: Record<string, unknown> };
+const runtimeDependency = projectManifest.dependencies?.["@aerie/agent-core"];
+if (typeof runtimeDependency !== "string" || !runtimeDependency.startsWith("file:")) {
+  throw new Error("compiled smoke requires a file-backed Runtime dependency");
+}
+const runtimeSourcePackage = realpathSync(
+  join(projectRoot, runtimeDependency.slice("file:".length)),
+);
+const runtimeSourceRoot = realpathSync(
+  gitValue(runtimeSourcePackage, ["rev-parse", "--show-toplevel"]),
+);
+const expectedRuntimeRevision = gitValue(runtimeSourceRoot, ["rev-parse", "HEAD"]);
 
 function inspectDescendants(
   rootPid: number,
@@ -78,6 +101,22 @@ if (doctorExit !== 0) {
   throw new Error(stderr || stdout);
 }
 const report = JSON.parse(stdout) as Record<string, unknown>;
+const runRestartPhase = (phase: "prepare" | "resume"): Record<string, unknown> => {
+  const result = Bun.spawnSync(
+    [binary, "--data-dir", join(root, "data"), "doctor", "--deep", "--json"],
+    {
+      cwd: sourceFreeCwd,
+      env: { ...environment, VOXLOOM_DOCTOR_RESTART_PHASE: phase },
+    },
+  );
+  const output = new TextDecoder().decode(result.stdout);
+  if (result.exitCode !== 0) {
+    throw new Error(new TextDecoder().decode(result.stderr) || output);
+  }
+  return JSON.parse(output) as Record<string, unknown>;
+};
+const preparedRestart = runRestartPhase("prepare");
+const resumedRestart = runRestartPhase("resume");
 const observed = [...observedDescendants.values()];
 const forbiddenDescendants = observed.filter((item) =>
   /(?:^|[/\\(])python(?:\d+(?:\.\d+)*)?\)?$|flyclaw.*sidecar|sidecar-process/iu.test(
@@ -90,10 +129,21 @@ if (
   report.runtimeMode !== "in_process" ||
   report.runtimePack !== "ready" ||
   report.deepVerticalLoop !== "passed" ||
+  report.runtimeOutputProjection !== "passed" ||
+  report.messageLifecycle !== "passed" ||
+  report.directAutoBinding !== "passed" ||
+  report.directIsolation !== "passed" ||
+  report.singleLogicalCard !== "passed" ||
+  report.canonicalFinalContent !== "passed" ||
+  report.durableRetryReconciliation !== "passed" ||
+  report.restartWithoutRuntimeRerun !== "not_run" ||
+  preparedRestart.restartFixturePrepared !== "passed" ||
+  resumedRestart.restartWithoutRuntimeRerun !== "passed" ||
   typeof report.voxloomSourceRevision !== "string" ||
   report.voxloomSourceRevision === "development" ||
   typeof report.voxloomSourceDirty !== "boolean" ||
   typeof report.runtimeSourceDirty !== "boolean" ||
+  report.runtimeSourceRevision !== expectedRuntimeRevision ||
   processTreeSamples < 1 ||
   forbiddenDescendants.length !== 0 ||
   persistentDescendants.length !== 0
@@ -108,6 +158,11 @@ console.log(
     status: "passed",
     binary,
     dataDir: join(root, "data"),
+    processRestart: {
+      prepareInvocation: "compiled-process-1",
+      resumeInvocation: "compiled-process-2",
+      runtimeRerun: false,
+    },
     processTreeSamples,
     observedDescendants: observed,
     forbiddenDescendants,

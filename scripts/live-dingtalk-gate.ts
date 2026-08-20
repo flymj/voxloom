@@ -14,8 +14,34 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
 
+type Observation = "yes" | "no" | "not_observed";
+
+interface DirectProbe {
+  inboxId: string;
+  transportEventId: string;
+  conversationId: string;
+  inboxStatus: string;
+  installationId: string;
+  workspaceId: string;
+  agentId: string;
+  runtimeSessionId: string;
+  runtimeRunId: string;
+  runStatus: string;
+  resultText: string;
+  reactionState: string;
+  runtimeCursor: number;
+  outputDisposition: string;
+  outTrackId: string;
+  cardState: string;
+  providerSequence: number;
+  content: string;
+  contentDigest: string;
+  duplicateCount: number;
+  runCount: number;
+}
+
 interface LiveReceipt {
-  schemaVersion: "voxloom.dingtalk-live.v1";
+  schemaVersion: "voxloom.dingtalk-live.v2";
   startedAt: string;
   completedAt: string;
   binarySha256: string;
@@ -25,23 +51,39 @@ interface LiveReceipt {
     dingtalkStream: "2.1.7-beta.1";
     dingtalkOpenApi: "2.2.46";
   };
-  connectionId: string;
-  conversationIdSha256: string[];
-  checks: {
-    streamConnected: boolean;
-    discoveredBeforeBind: boolean;
-    mentionedReply: boolean;
-    twoGroupsDifferentAgents: boolean;
-    duplicateCallbackSingleRun: boolean;
-    reconnectRecovered: boolean;
-    restartPreservedBinding: boolean;
-    nonMentionDelivered: "yes" | "no" | "not_observed";
+  identities: {
+    conversationSha256: string;
+    installationSha256: string;
+    workspaceSha256: string;
+    runtimeSessionSha256: string;
+    firstRunSha256: string;
+    cardStreamSha256: string;
   };
-  runs: Array<{
-    inboxId: string;
-    runtimeRunId: string;
-    outboundStatus: string;
-  }>;
+  automated: {
+    streamConnected: boolean;
+    directAutoBoundToDefaultAgent: boolean;
+    durablePublicOutputAccepted: boolean;
+    canonicalFinalContent: boolean;
+    duplicateCallbackSingleRun: boolean;
+    restartDidNotRerunFirstMessage: boolean;
+    restartPreservedDirectBinding: boolean;
+  };
+  operatorObserved: {
+    reactionAppeared: Observation;
+    reactionRemovedAfterCard: Observation;
+    incrementalSingleCard: Observation;
+    terminalAnswerCorrect: Observation;
+    duplicateProducedNoSecondReply: Observation;
+    postRestartReply: Observation;
+  };
+  counters: {
+    firstMessageRunCount: number;
+    duplicateDeliveriesBeforeReplay: number;
+    duplicateDeliveriesAfterReplay: number;
+    totalRunsBeforeRestart: number;
+    totalRunsAfterRestart: number;
+    totalRunsAfterSecondMessage: number;
+  };
   status: "passed" | "failed";
 }
 
@@ -88,82 +130,138 @@ async function waitForStatus(
   binary: string,
   dataDir: string,
   connectionId: string,
-  predicate: (status: string) => boolean,
+  expected: string,
   timeoutMs: number,
-): Promise<string | null> {
+): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const status = statusForConnection(binary, dataDir, connectionId);
-    if (predicate(status)) return status;
+    if (statusForConnection(binary, dataDir, connectionId) === expected) return true;
     await Bun.sleep(1_000);
   }
-  return null;
+  return false;
 }
 
-function queryRuns(registryPath: string): LiveReceipt["runs"] {
-  const database = new Database(registryPath, { readonly: true, strict: true });
-  try {
-    return database
-      .query(
-        `SELECT runs.inbox_id,runs.runtime_run_id,COALESCE(outbound.status,'missing') AS outbound_status
-         FROM runs LEFT JOIN outbound ON outbound.inbox_id=runs.inbox_id
-         ORDER BY runs.created_at,runs.inbox_id`,
-      )
-      .all()
-      .map((row) => {
-        const value = row as Record<string, unknown>;
-        return {
-          inboxId: String(value.inbox_id),
-          runtimeRunId: String(value.runtime_run_id),
-          outboundStatus: String(value.outbound_status),
-        };
-      });
-  } finally {
-    database.close();
-  }
+function rowToProbe(row: Record<string, unknown>): DirectProbe {
+  return {
+    inboxId: String(row.inbox_id),
+    transportEventId: String(row.transport_event_id),
+    conversationId: String(row.conversation_id),
+    inboxStatus: String(row.inbox_status),
+    installationId: String(row.installation_id),
+    workspaceId: String(row.workspace_id),
+    agentId: String(row.agent_id),
+    runtimeSessionId: String(row.runtime_session_id),
+    runtimeRunId: String(row.runtime_run_id),
+    runStatus: String(row.run_status),
+    resultText: String(row.result_text),
+    reactionState: String(row.reaction_state),
+    runtimeCursor: Number(row.runtime_cursor),
+    outputDisposition: String(row.output_disposition),
+    outTrackId: String(row.out_track_id),
+    cardState: String(row.card_state),
+    providerSequence: Number(row.provider_sequence),
+    content: String(row.content),
+    contentDigest: String(row.content_digest),
+    duplicateCount: Number(row.duplicate_count),
+    runCount: Number(row.run_count),
+  };
 }
 
-function latestEventProbe(
+function latestDirectProbe(
   registryPath: string,
   connectionId: string,
-  conversationId: string,
-): { transportEventId: string; runCount: number; duplicateCount: number } | null {
+): DirectProbe | null {
   const database = new Database(registryPath, { readonly: true, strict: true });
   try {
     const row = database
       .query(
-        `SELECT inbox.transport_event_id,
-                (SELECT COUNT(*) FROM runs WHERE runs.inbox_id=inbox.inbox_id) AS run_count,
+        `SELECT inbox.inbox_id,inbox.transport_event_id,inbox.conversation_id,
+                inbox.status AS inbox_status,
+                installations.installation_id,installations.workspace_id,
+                installations.agent_id,runtime_sessions.runtime_session_id,
+                runs.runtime_run_id,runs.status AS run_status,runs.result_text,
+                message_effects.reaction_state,message_effects.runtime_cursor,
+                message_effects.output_disposition,message_effects.out_track_id,
+                message_effects.card_state,message_effects.provider_sequence,
+                message_effects.content,message_effects.content_digest,
+                (SELECT COUNT(*) FROM runs AS one_run
+                  WHERE one_run.inbox_id=inbox.inbox_id) AS run_count,
                 (SELECT COUNT(*) FROM audit
                   WHERE audit.action='inbox.duplicate_delivery'
                     AND audit.entity_type='inbox'
                     AND audit.entity_id=inbox.inbox_id) AS duplicate_count
          FROM inbox
-         WHERE inbox.connection_id=? AND inbox.conversation_id=?
+         JOIN discovered_conversations
+           ON discovered_conversations.provider=inbox.provider
+          AND discovered_conversations.connection_id=inbox.connection_id
+          AND discovered_conversations.conversation_id=inbox.conversation_id
+         JOIN installations
+           ON installations.provider=inbox.provider
+          AND installations.connection_id=inbox.connection_id
+          AND installations.conversation_id=inbox.conversation_id
+         JOIN runtime_sessions
+           ON runtime_sessions.session_scope_id=installations.installation_id
+          AND runtime_sessions.instruction_revision=installations.revision
+         JOIN runs ON runs.inbox_id=inbox.inbox_id
+         JOIN message_effects ON message_effects.inbox_id=inbox.inbox_id
+         WHERE inbox.connection_id=?
+           AND discovered_conversations.conversation_kind='direct'
          ORDER BY inbox.created_at DESC,inbox.rowid DESC LIMIT 1`,
       )
-      .get(connectionId, conversationId) as {
-        transport_event_id: string;
-        run_count: number;
-        duplicate_count: number;
-      } | null;
-    return row === null
-      ? null
-      : {
-          transportEventId: row.transport_event_id,
-          runCount: Number(row.run_count),
-          duplicateCount: Number(row.duplicate_count),
-        };
+      .get(connectionId) as Record<string, unknown> | null;
+    return row === null ? null : rowToProbe(row);
   } finally {
     database.close();
   }
 }
 
-async function yes(
+function totalRuns(registryPath: string): number {
+  const database = new Database(registryPath, { readonly: true, strict: true });
+  try {
+    const row = database.query("SELECT COUNT(*) AS count FROM runs").get() as {
+      count: number;
+    };
+    return Number(row.count);
+  } finally {
+    database.close();
+  }
+}
+
+async function waitForDirectProbe(
+  registryPath: string,
+  connectionId: string,
+  predicate: (probe: DirectProbe) => boolean,
+  timeoutMs: number,
+): Promise<DirectProbe | null> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const probe = latestDirectProbe(registryPath, connectionId);
+    if (probe !== null && predicate(probe)) return probe;
+    await Bun.sleep(500);
+  }
+  return null;
+}
+
+async function observe(
   question: string,
   prompt: (question: string) => Promise<string>,
-): Promise<boolean> {
-  return /^(y|yes|是)$/i.test((await prompt(`${question} [y/N] `)).trim());
+): Promise<Observation> {
+  const answer = (await prompt(`${question} [yes/no/skip] `)).trim().toLowerCase();
+  if (/^(y|yes|是)$/.test(answer)) return "yes";
+  if (/^(n|no|否)$/.test(answer)) return "no";
+  return "not_observed";
+}
+
+function sameFirstMessage(left: DirectProbe, right: DirectProbe): boolean {
+  return (
+    left.inboxId === right.inboxId &&
+    left.runtimeRunId === right.runtimeRunId &&
+    left.runCount === right.runCount &&
+    left.outTrackId === right.outTrackId &&
+    left.runtimeCursor === right.runtimeCursor &&
+    left.providerSequence === right.providerSequence &&
+    left.contentDigest === right.contentDigest
+  );
 }
 
 const clientId = requiredEnvironment("VOXLOOM_DINGTALK_CLIENT_ID");
@@ -207,18 +305,8 @@ const git = Bun.spawnSync(["git", "-C", projectRoot, "rev-parse", "HEAD"]);
 if (git.exitCode !== 0) throw new Error("cannot resolve VoxLoom git revision");
 const expectedVoxloomGitSha = new TextDecoder().decode(git.stdout).trim();
 const startedAt = new Date().toISOString();
-const checks: LiveReceipt["checks"] = {
-  streamConnected: false,
-  discoveredBeforeBind: false,
-  mentionedReply: false,
-  twoGroupsDifferentAgents: false,
-  duplicateCallbackSingleRun: false,
-  reconnectRecovered: false,
-  restartPreservedBinding: false,
-  nonMentionDelivered: "not_observed",
-};
 const receipt: LiveReceipt = {
-  schemaVersion: "voxloom.dingtalk-live.v1",
+  schemaVersion: "voxloom.dingtalk-live.v2",
   startedAt,
   completedAt: startedAt,
   binarySha256: sha256(readFileSync(binary)),
@@ -228,10 +316,39 @@ const receipt: LiveReceipt = {
     dingtalkStream: "2.1.7-beta.1",
     dingtalkOpenApi: "2.2.46",
   },
-  connectionId: "",
-  conversationIdSha256: [],
-  checks,
-  runs: [],
+  identities: {
+    conversationSha256: "",
+    installationSha256: "",
+    workspaceSha256: "",
+    runtimeSessionSha256: "",
+    firstRunSha256: "",
+    cardStreamSha256: "",
+  },
+  automated: {
+    streamConnected: false,
+    directAutoBoundToDefaultAgent: false,
+    durablePublicOutputAccepted: false,
+    canonicalFinalContent: false,
+    duplicateCallbackSingleRun: false,
+    restartDidNotRerunFirstMessage: false,
+    restartPreservedDirectBinding: false,
+  },
+  operatorObserved: {
+    reactionAppeared: "not_observed",
+    reactionRemovedAfterCard: "not_observed",
+    incrementalSingleCard: "not_observed",
+    terminalAnswerCorrect: "not_observed",
+    duplicateProducedNoSecondReply: "not_observed",
+    postRestartReply: "not_observed",
+  },
+  counters: {
+    firstMessageRunCount: 0,
+    duplicateDeliveriesBeforeReplay: 0,
+    duplicateDeliveriesAfterReplay: 0,
+    totalRunsBeforeRestart: 0,
+    totalRunsAfterRestart: 0,
+    totalRunsAfterSecondMessage: 0,
+  },
   status: "failed",
 };
 
@@ -254,25 +371,15 @@ const startServe = () => {
 
 try {
   runJson(binary, dataDir, ["init"]);
-  const agentA = runJson(binary, dataDir, [
+  const agent = runJson(binary, dataDir, [
     "agent",
     "add",
     "--name",
-    "Live Agent A",
+    "Live Direct Helper",
     "--model",
     modelId,
     "--instructions",
-    "回答时以 A: 开头。",
-  ]) as { agentId: string };
-  const agentB = runJson(binary, dataDir, [
-    "agent",
-    "add",
-    "--name",
-    "Live Agent B",
-    "--model",
-    modelId,
-    "--instructions",
-    "回答时以 B: 开头。",
+    "用中文简短回答，并以“VoxLoom：”开头。",
   ]) as { agentId: string };
   const connection = runJson(
     binary,
@@ -289,14 +396,13 @@ try {
     ],
     { ...process.env, VOXLOOM_DINGTALK_CLIENT_SECRET: clientSecret },
   ) as { connectionId: string; revision: number };
-  receipt.connectionId = connection.connectionId;
   runJson(binary, dataDir, [
     "channel",
     "configure",
     "--connection",
     connection.connectionId,
     "--default-agent",
-    agentA.agentId,
+    agent.agentId,
     "--streaming-card-template-id",
     streamingCardTemplateId,
     "--streaming-card-content-key",
@@ -325,179 +431,137 @@ try {
   };
 
   startServe();
-  checks.streamConnected =
-    (await waitForStatus(
-      binary,
-      dataDir,
-      connection.connectionId,
-      (status) => status === "ready",
-      60_000,
-    )) === "ready";
-  if (!checks.streamConnected) throw new Error("DingTalk Stream did not become ready");
-
-  console.log("请确认机器人已加入两个测试群。先在群 A @机器人发送任意问题。");
-  await prompt("群 A 首次 @ 已发送后按回车继续：");
-  const discoveredA = runJson(binary, dataDir, ["group", "discovered"]) as Array<{
-    connectionId: string;
-    conversationId: string;
-  }>;
-  const conversationA = (await prompt("请输入群 A 的 conversationId：")).trim();
-  if (
-    !discoveredA.some(
-      (item) =>
-        item.connectionId === connection.connectionId &&
-        item.conversationId === conversationA,
-    )
-  ) {
-    throw new Error("group A was not discovered before binding");
-  }
-  const beforeBindings = runJson(binary, dataDir, ["group", "list"]) as Array<{
-    conversationId: string;
-  }>;
-  checks.discoveredBeforeBind = !beforeBindings.some(
-    (item) => item.conversationId === conversationA,
+  receipt.automated.streamConnected = await waitForStatus(
+    binary,
+    dataDir,
+    connection.connectionId,
+    "ready",
+    60_000,
   );
-  runJson(binary, dataDir, [
-    "group",
-    "bind",
-    "--connection",
-    connection.connectionId,
-    "--conversation",
-    conversationA,
-    "--agent",
-    agentA.agentId,
-  ]);
-  console.log("请再次在群 A @机器人，确认回复体现 Agent A 的 A: 指令。");
-  const replyA = await yes("群 A 是否收到正确回复？", prompt);
-
-  console.log("现在在群 B 首次 @机器人发送任意问题。");
-  await prompt("群 B 首次 @ 已发送后按回车继续：");
-  const discoveredB = runJson(binary, dataDir, ["group", "discovered"]) as Array<{
-    connectionId: string;
-    conversationId: string;
-  }>;
-  const conversationB = (await prompt("请输入群 B 的 conversationId：")).trim();
-  if (
-    conversationB === conversationA ||
-    !discoveredB.some(
-      (item) =>
-        item.connectionId === connection.connectionId &&
-        item.conversationId === conversationB,
-    )
-  ) {
-    throw new Error("group B was not independently discovered");
+  if (!receipt.automated.streamConnected) {
+    throw new Error("DingTalk Stream did not become ready");
   }
-  runJson(binary, dataDir, [
-    "group",
-    "bind",
-    "--connection",
-    connection.connectionId,
-    "--conversation",
-    conversationB,
-    "--agent",
-    agentB.agentId,
-  ]);
-  console.log("请再次在群 B @机器人，确认回复体现 Agent B 的 B: 指令。");
-  const replyB = await yes("群 B 是否收到正确且不同的回复？", prompt);
-  checks.mentionedReply = replyA && replyB;
-  const bindings = runJson(binary, dataDir, ["group", "list"]) as Array<{
-    conversationId: string;
-    agentId: string;
-  }>;
-  checks.twoGroupsDifferentAgents =
-    replyA &&
-    replyB &&
-    bindings.find((item) => item.conversationId === conversationA)?.agentId !==
-      bindings.find((item) => item.conversationId === conversationB)?.agentId;
 
-  const runsBeforeReplay = queryRuns(registryPath).length;
-  const beforeReplay = latestEventProbe(
+  console.log("请现在与机器人单聊，发送：请用一句话介绍 VoxLoom。等待回答结束后继续。");
+  await prompt("第一条单聊消息已经发送并收到最终回答后，按回车：");
+  const first = await waitForDirectProbe(
     registryPath,
     connection.connectionId,
-    conversationA,
+    (probe) => probe.cardState === "finalized" && probe.inboxStatus === "completed",
+    90_000,
   );
-  if (beforeReplay === null || beforeReplay.runCount !== 1) {
-    throw new Error("cannot identify the group A callback/run for replay");
-  }
-  console.log(
-    "请在钉钉侧的 Stream 回调调试/重放工具中，重放群 A 刚才完全相同的回调（同一 msgId）。",
-  );
-  const replayAcknowledged = await yes(
-    "钉钉侧是否确认同一回调已重放且收到成功 ACK？",
+  if (first === null) throw new Error("no completed direct card reply was persisted");
+
+  receipt.identities = {
+    conversationSha256: sha256(first.conversationId),
+    installationSha256: sha256(first.installationId),
+    workspaceSha256: sha256(first.workspaceId),
+    runtimeSessionSha256: sha256(first.runtimeSessionId),
+    firstRunSha256: sha256(first.runtimeRunId),
+    cardStreamSha256: sha256(first.outTrackId),
+  };
+  receipt.automated.directAutoBoundToDefaultAgent =
+    first.agentId === agent.agentId &&
+    first.installationId !== "" &&
+    first.workspaceId !== "" &&
+    first.runtimeSessionId !== "";
+  receipt.automated.durablePublicOutputAccepted =
+    first.inboxStatus === "completed" &&
+    first.runStatus === "completed" &&
+    first.runCount === 1 &&
+    first.runtimeCursor > 0 &&
+    first.outputDisposition === "accepted" &&
+    first.reactionState === "removed" &&
+    first.cardState === "finalized";
+  receipt.automated.canonicalFinalContent =
+    first.resultText !== "" &&
+    first.resultText === first.content &&
+    first.contentDigest === `sha256:${sha256(first.content)}`;
+  receipt.counters.firstMessageRunCount = first.runCount;
+  receipt.counters.duplicateDeliveriesBeforeReplay = first.duplicateCount;
+
+  receipt.operatorObserved.reactionAppeared = await observe(
+    "回答前，原消息上是否出现过 👀？",
     prompt,
   );
+  receipt.operatorObserved.reactionRemovedAfterCard = await observe(
+    "第一段回答出现在卡片后，👀 是否被移除？",
+    prompt,
+  );
+  receipt.operatorObserved.incrementalSingleCard = await observe(
+    "回答是否在同一张卡片中逐步增长，且没有出现第二张回答卡片？",
+    prompt,
+  );
+  receipt.operatorObserved.terminalAnswerCorrect = await observe(
+    "最终内容是否完整，并以“VoxLoom：”开头？",
+    prompt,
+  );
+
+  console.log("请在钉钉 Stream 回调调试/重放工具中重放第一条单聊回调，必须保持同一 msgId。");
+  await prompt("钉钉显示回调重放并收到成功 ACK 后，按回车：");
   await Bun.sleep(1_000);
-  const afterReplay = latestEventProbe(
+  const replayed = latestDirectProbe(registryPath, connection.connectionId);
+  if (replayed === null) throw new Error("direct callback disappeared after replay");
+  receipt.counters.duplicateDeliveriesAfterReplay = replayed.duplicateCount;
+  receipt.automated.duplicateCallbackSingleRun =
+    sameFirstMessage(first, replayed) &&
+    replayed.duplicateCount === first.duplicateCount + 1 &&
+    replayed.runCount === 1;
+  receipt.operatorObserved.duplicateProducedNoSecondReply = await observe(
+    "回调重放后，钉钉中是否没有出现第二条回答或第二张卡片？",
+    prompt,
+  );
+
+  receipt.counters.totalRunsBeforeRestart = totalRuns(registryPath);
+  await stopServe();
+  startServe();
+  const restartReady = await waitForStatus(
+    binary,
+    dataDir,
+    connection.connectionId,
+    "ready",
+    60_000,
+  );
+  await Bun.sleep(1_000);
+  const afterRestart = latestDirectProbe(registryPath, connection.connectionId);
+  receipt.counters.totalRunsAfterRestart = totalRuns(registryPath);
+  receipt.automated.restartDidNotRerunFirstMessage =
+    restartReady &&
+    afterRestart !== null &&
+    sameFirstMessage(first, afterRestart) &&
+    receipt.counters.totalRunsAfterRestart ===
+      receipt.counters.totalRunsBeforeRestart;
+
+  console.log("服务已经用同一数据目录重启。请在同一单聊中再发送：第二次测试。等待回答结束。");
+  await prompt("第二条消息收到最终回答后，按回车：");
+  const second = await waitForDirectProbe(
     registryPath,
     connection.connectionId,
-    conversationA,
+    (probe) =>
+      probe.transportEventId !== first.transportEventId &&
+      probe.cardState === "finalized" &&
+      probe.inboxStatus === "completed",
+    90_000,
   );
-  checks.duplicateCallbackSingleRun =
-    replayAcknowledged &&
-    afterReplay !== null &&
-    afterReplay.transportEventId === beforeReplay.transportEventId &&
-    afterReplay.runCount === beforeReplay.runCount &&
-    afterReplay.duplicateCount === beforeReplay.duplicateCount + 1 &&
-    queryRuns(registryPath).length === runsBeforeReplay;
-
-  console.log("请暂时断开本机网络，等待钉钉 Stream 进入重连状态。");
-  await prompt("网络已断开后按回车：");
-  const observedReconnect =
-    (await waitForStatus(
-      binary,
-      dataDir,
-      connection.connectionId,
-      (status) => status !== "ready",
-      30_000,
-    )) !== null;
-  await prompt("请恢复网络，恢复后按回车：");
-  const recovered =
-    (await waitForStatus(
-      binary,
-      dataDir,
-      connection.connectionId,
-      (status) => status === "ready",
-      90_000,
-    )) === "ready";
-  checks.reconnectRecovered = observedReconnect && recovered;
-
-  await stopServe();
-  const bindingsBeforeRestart = JSON.stringify(
-    runJson(binary, dataDir, ["group", "list"]),
+  receipt.counters.totalRunsAfterSecondMessage = totalRuns(registryPath);
+  receipt.automated.restartPreservedDirectBinding =
+    second !== null &&
+    second.installationId === first.installationId &&
+    second.workspaceId === first.workspaceId &&
+    second.runtimeSessionId === first.runtimeSessionId &&
+    second.runtimeRunId !== first.runtimeRunId &&
+    receipt.counters.totalRunsAfterSecondMessage ===
+      receipt.counters.totalRunsAfterRestart + 1;
+  receipt.operatorObserved.postRestartReply = await observe(
+    "重启后是否仍在同一单聊中收到一张正确的流式回答卡片？",
+    prompt,
   );
-  startServe();
-  const restartReady =
-    (await waitForStatus(
-      binary,
-      dataDir,
-      connection.connectionId,
-      (status) => status === "ready",
-      60_000,
-    )) === "ready";
-  const bindingsAfterRestart = JSON.stringify(
-    runJson(binary, dataDir, ["group", "list"]),
+
+  const automatedPassed = Object.values(receipt.automated).every(Boolean);
+  const observedPassed = Object.values(receipt.operatorObserved).every(
+    (value) => value === "yes",
   );
-  console.log("请在重启后的群 A 再次 @机器人，无需重新绑定。");
-  const restartReply = await yes("重启后是否仍收到正确回复？", prompt);
-  checks.restartPreservedBinding =
-    restartReady && restartReply && bindingsBeforeRestart === bindingsAfterRestart;
-
-  console.log("可选：在群 A 发送一条不 @机器人的消息，观察机器人是否收到。");
-  const nonMention = (await prompt("结果输入 yes / no / skip：")).trim().toLowerCase();
-  checks.nonMentionDelivered =
-    nonMention === "yes" ? "yes" : nonMention === "no" ? "no" : "not_observed";
-
-  receipt.conversationIdSha256 = [conversationA, conversationB].map(sha256);
-  const requiredChecks = [
-    checks.streamConnected,
-    checks.discoveredBeforeBind,
-    checks.mentionedReply,
-    checks.twoGroupsDifferentAgents,
-    checks.duplicateCallbackSingleRun,
-    checks.reconnectRecovered,
-    checks.restartPreservedBinding,
-  ];
-  receipt.status = requiredChecks.every(Boolean) ? "passed" : "failed";
+  receipt.status = automatedPassed && observedPassed ? "passed" : "failed";
 } catch (error) {
   console.error(
     `Live gate failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -506,11 +570,13 @@ try {
   await stopServe();
   readline.close();
   receipt.completedAt = new Date().toISOString();
-  if (existsSync(registryPath)) receipt.runs = queryRuns(registryPath);
-  const receiptsDir = join(projectRoot, "receipts");
+  const receiptsDir = join(projectRoot, "docs", "verification");
   mkdirSync(receiptsDir, { recursive: true });
   const timestamp = receipt.completedAt.replaceAll(":", "-");
-  const receiptPath = join(receiptsDir, `live-${timestamp}.json`);
+  const receiptPath = join(
+    receiptsDir,
+    `live-dingtalk-direct-${timestamp}.json`,
+  );
   writeFileSync(receiptPath, JSON.stringify(receipt, null, 2), {
     encoding: "utf8",
     mode: 0o600,

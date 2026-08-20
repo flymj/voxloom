@@ -1,4 +1,12 @@
-import { mkdirSync, readdirSync, unlinkSync } from "node:fs";
+import {
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  unlinkSync,
+} from "node:fs";
+import { join, relative } from "node:path";
+import { createHash } from "node:crypto";
 
 const bunBuildArtifact = /^\..+\.bun-build$/;
 const artifactsBeforeBuild = new Set(
@@ -28,10 +36,95 @@ function sourceDirty(cwd: string): boolean {
     });
 }
 
+function sha256(path: string): string {
+  return createHash("sha256").update(readFileSync(path)).digest("hex");
+}
+
+function runtimeSourceForInstalledPackage(): {
+  sourceRoot: string;
+  sourcePackage: string;
+} {
+  const projectManifest = JSON.parse(readFileSync("package.json", "utf8")) as {
+    dependencies?: Record<string, unknown>;
+  };
+  const dependency = projectManifest.dependencies?.["@aerie/agent-core"];
+  if (typeof dependency !== "string" || !dependency.startsWith("file:")) {
+    throw new Error("@aerie/agent-core must be a relative file dependency");
+  }
+  const declaredPath = dependency.slice("file:".length);
+  if (declaredPath === "" || declaredPath.startsWith("/")) {
+    throw new Error("@aerie/agent-core source must be a relative path");
+  }
+  const sourcePackage = realpathSync(declaredPath);
+  const sourceRoot = realpathSync(
+    gitValue(sourcePackage, ["rev-parse", "--show-toplevel"]),
+  );
+  const packageRelativeToRuntime = relative(sourceRoot, sourcePackage);
+  if (
+    packageRelativeToRuntime === "" ||
+    packageRelativeToRuntime.startsWith("..")
+  ) {
+    throw new Error("declared @aerie/agent-core is not inside its Runtime source tree");
+  }
+  return { sourceRoot, sourcePackage };
+}
+
+function verifyInstalledRuntimePackage(
+  sourceRoot: string,
+  sourcePackage: string,
+  installedPackage: string,
+): void {
+  const packageRelativeToRuntime = relative(sourceRoot, sourcePackage);
+  const tracked = Bun.spawnSync([
+    "git",
+    "-C",
+    sourceRoot,
+    "ls-files",
+    "-z",
+    "--",
+    packageRelativeToRuntime,
+  ]);
+  if (tracked.exitCode !== 0) {
+    throw new Error("cannot inventory tracked Runtime package files");
+  }
+  const trackedFiles = new TextDecoder()
+    .decode(tracked.stdout)
+    .split("\0")
+    .filter(Boolean);
+  if (trackedFiles.length === 0) {
+    throw new Error("Runtime package source has no tracked files");
+  }
+  for (const sourceRelative of trackedFiles) {
+    const packageRelative = relative(packageRelativeToRuntime, sourceRelative);
+    if (packageRelative.startsWith("..")) {
+      throw new Error("Runtime package inventory escaped its source directory");
+    }
+    const sourceFile = join(sourceRoot, sourceRelative);
+    const installedFile = join(installedPackage, packageRelative);
+    if (sha256(sourceFile) !== sha256(installedFile)) {
+      throw new Error(`installed Runtime package differs from source: ${packageRelative}`);
+    }
+  }
+}
+
 const sourceRevision = gitValue(".", ["rev-parse", "HEAD"]);
 const voxloomDirty = sourceDirty(".");
-const runtimeRevision = gitValue("../flyclaw-runtime", ["rev-parse", "HEAD"]);
-const runtimeDirty = sourceDirty("../flyclaw-runtime");
+const agentCorePath = realpathSync(join("node_modules", "@aerie", "agent-core"));
+const agentCoreManifest = JSON.parse(
+  readFileSync(join(agentCorePath, "package.json"), "utf8"),
+) as { name?: unknown };
+if (agentCoreManifest.name !== "@aerie/agent-core") {
+  throw new Error("resolved Runtime package is not @aerie/agent-core");
+}
+const { sourceRoot: runtimeSourceRoot, sourcePackage: runtimeSourcePackage } =
+  runtimeSourceForInstalledPackage();
+verifyInstalledRuntimePackage(
+  runtimeSourceRoot,
+  runtimeSourcePackage,
+  agentCorePath,
+);
+const runtimeRevision = gitValue(runtimeSourceRoot, ["rev-parse", "HEAD"]);
+const runtimeDirty = sourceDirty(runtimeSourceRoot);
 mkdirSync("dist", { recursive: true });
 const build = Bun.spawnSync([
   "bun",

@@ -99,6 +99,12 @@ export interface RobotClient {
       openConversationId?: string;
       openMsgId?: string;
       robotCode?: string;
+      textEmotion?: {
+        backgroundId?: string;
+        emotionId?: string;
+        emotionName?: string;
+        text?: string;
+      };
     },
     headers: AccessTokenHeaders,
     runtime: SdkRuntimeOptions,
@@ -110,6 +116,12 @@ export interface RobotClient {
       openConversationId?: string;
       openMsgId?: string;
       robotCode?: string;
+      textEmotion?: {
+        backgroundId?: string;
+        emotionId?: string;
+        emotionName?: string;
+        text?: string;
+      };
     },
     headers: AccessTokenHeaders,
     runtime: SdkRuntimeOptions,
@@ -206,13 +218,25 @@ function reactionRequest(input: DingTalkReaction): {
   openConversationId: string;
   openMsgId: string;
   robotCode: string;
+  textEmotion: {
+    backgroundId: string;
+    emotionId: string;
+    emotionName: string;
+    text: string;
+  };
 } {
   return {
     emotionName: input.reaction,
-    emotionType: 1,
+    emotionType: 2,
     openConversationId: input.conversationId,
     openMsgId: input.messageId,
     robotCode: input.robotCode,
+    textEmotion: {
+      backgroundId: "im_bg_1",
+      emotionId: "2659900",
+      emotionName: input.reaction,
+      text: input.reaction,
+    },
   };
 }
 
@@ -329,6 +353,7 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
       response.statusCode !== 200 ||
       response.body?.success !== true ||
       response.body.result?.outTrackId !== input.streamId ||
+      delivered.length === 0 ||
       delivered.some((item) => item.success !== true)
     ) {
       throw new Error(

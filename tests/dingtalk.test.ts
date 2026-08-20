@@ -353,17 +353,29 @@ test("builds official reaction, direct, and streaming card requests", async () =
   ).toEqual([
     {
       emotionName: "👀",
-      emotionType: 1,
+      emotionType: 2,
       openConversationId: "cid-direct-1",
       openMsgId: "msg-direct-1",
       robotCode: "robot-1",
+      textEmotion: {
+        backgroundId: "im_bg_1",
+        emotionId: "2659900",
+        emotionName: "👀",
+        text: "👀",
+      },
     },
     {
       emotionName: "👀",
-      emotionType: 1,
+      emotionType: 2,
       openConversationId: "cid-direct-1",
       openMsgId: "msg-direct-1",
       robotCode: "robot-1",
+      textEmotion: {
+        backgroundId: "im_bg_1",
+        emotionId: "2659900",
+        emotionName: "👀",
+        text: "👀",
+      },
     },
   ]);
 
@@ -444,6 +456,44 @@ test("builds official reaction, direct, and streaming card requests", async () =
     expect(call.headers).toEqual({ xAcsDingtalkAccessToken: "access-token" });
     expect(call.request).not.toHaveProperty("token");
   }
+});
+
+test("fails closed when DingTalk returns no card delivery result", async () => {
+  const api = new DingTalkOpenApi(
+    {
+      orgGroupSendWithOptions: async () => ({ statusCode: 200 }),
+      batchSendOTOWithOptions: async () => ({ statusCode: 200 }),
+      robotReplyEmotionWithOptions: async () => ({ statusCode: 200 }),
+      robotRecallEmotionWithOptions: async () => ({ statusCode: 200 }),
+    },
+    {
+      createAndDeliverWithOptions: async (request) => ({
+        statusCode: 200,
+        body: {
+          success: true,
+          result: {
+            outTrackId: String(request.outTrackId),
+            deliverResults: [],
+          },
+        },
+      }),
+      streamingUpdateWithOptions: async () => ({ statusCode: 200 }),
+    },
+  );
+
+  await expect(
+    api.createStream({
+      accessToken: "access-token",
+      robotCode: "robot-1",
+      conversationId: "cid-direct-1",
+      conversationKind: "direct",
+      senderId: "staff-1",
+      streamId: "stream-direct-1",
+      templateId: "template-1",
+      contentKey: "content",
+      content: "第一段",
+    }),
+  ).rejects.toThrow("streaming card creation failed");
 });
 
 test("advertises lifecycle capabilities and shares one access token", async () => {

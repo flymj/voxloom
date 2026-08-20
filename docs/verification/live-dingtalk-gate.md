@@ -1,63 +1,82 @@
-# VoxLoom Live DingTalk Gate
+# VoxLoom live DingTalk direct-message gate
 
-This gate is intentionally interactive because it verifies a real internal
-DingTalk robot, two real groups, network recovery, and restart behavior. It
-writes a redacted `0600` receipt under `receipts/`; it never records ClientID,
-ClientSecret, access tokens, WebSocket endpoints, session webhooks, or raw
-conversation IDs.
+This interactive gate verifies the real direct-message lifecycle: automatic
+binding, native 👀 reaction, one incrementally updated AI card, callback replay,
+and process restart. It writes a redacted owner-only
+`voxloom.dingtalk-live.v2` receipt under `docs/verification/`, ready for review
+and an explicit commit after sensitive-field inspection.
+
+The receipt keeps only SHA-256 identities, booleans, observations, and counts.
+It never records Client ID, ClientSecret, Robot Code, access tokens, WebSocket
+URLs, raw conversation/message IDs, card content, or the Runtime answer.
 
 ## Prerequisites
 
-1. Create one DingTalk internal application, enable its robot in Stream mode,
-   publish it, and add the robot to two test groups.
-2. Commit the intended VoxLoom changes, confirm VoxLoom and the tracked
-   Flyclaw Runtime source are clean, then build with `bun run compile`. The
-   runner rejects a binary whose embedded VoxLoom revision differs from the
-   current Git `HEAD`, or which was built from tracked dirty source.
-3. Prepare a private directory containing valid Flyclaw
-   `runtime-models.json` and `runtime-credentials.json`. The gate selects the
-   first configured model ID in sorted order for both test Agents.
-4. Export the protected inputs. Never put ClientSecret in a VoxLoom command
-   line or shell history:
+1. Create and publish one DingTalk internal application robot with Stream mode
+   enabled. Make sure the current operator can open a direct chat with it.
+2. Import and publish the bundled AI card by following
+   [the streaming-card setup](../operators/dingtalk-streaming-card.md). Keep the
+   generated card template ID available.
+3. Commit the intended VoxLoom changes and confirm the tracked VoxLoom and
+   `flyclaw-runtime` sources are clean. Build with `bun run compile`. The gate
+   rejects a stale binary, a binary built from tracked dirty source, or a binary
+   whose embedded VoxLoom revision differs from Git `HEAD`.
+4. Prepare a private directory containing valid Runtime
+   `runtime-models.json` and `runtime-credentials.json`. The gate uses the first
+   configured model ID in sorted order.
+5. Provide protected inputs. Do not put ClientSecret in a command argument or
+   checked-in environment file:
 
    ```bash
    export VOXLOOM_DINGTALK_CLIENT_ID='...'
    read -s VOXLOOM_DINGTALK_CLIENT_SECRET
    export VOXLOOM_DINGTALK_CLIENT_SECRET
    export VOXLOOM_DINGTALK_ROBOT_CODE='...'
+   export VOXLOOM_DINGTALK_CARD_TEMPLATE_ID='...'
    export VOXLOOM_RUNTIME_CONFIG_DIR='/private/path/to/runtime-config'
    ```
 
-## Run the gate
-
-Start:
+## Run
 
 ```bash
-bun scripts/live-dingtalk-gate.ts
+bun run gate:live
 ```
 
-Then follow the prompts in this exact order:
+The runner creates a fresh owner-only data directory, copies Runtime
+configuration into it, creates one Agent, configures it as the connection's
+default Agent, and starts the compiled single process.
 
-1. Mention the robot in group A. Confirm that the group appears under
-   discovery before it is bound, then bind it to Agent A when prompted.
-2. Mention again and confirm that the response reflects Agent A's distinct
-   instruction.
-3. Repeat discovery and binding in group B with Agent B; confirm the two
-   responses reflect different instructions.
-4. In DingTalk's Stream callback debugging/replay facility, replay the exact
-   captured group A callback with the same `msgId`. Confirm DingTalk reports a
-   successful callback ACK. The gate then verifies the real
-   normalize → durable accept → ACK path incremented the durable duplicate
-   delivery counter without creating another inbox/run.
-5. Interrupt network access, wait for connection health to leave `ready`,
-   restore access, and wait for health to return to `ready`.
-6. Let the gate restart the compiled binary. Mention in group A again without
-   rebinding and confirm the response.
-7. Send one non-mentioned group message and record `yes`, `no`, or `skip`.
-   This observation does not determine Slice 1 success because DingTalk Stream
-   may not deliver passive group traffic to the robot.
+Follow the prompts:
 
-The gate copies Runtime configuration into a fresh owner-only data directory,
-uses one Stream connection for both groups, and deletes that temporary data at
-the end. The surviving receipt contains only hashes of the two conversation
-IDs and minimal run/outbound identities.
+1. Send the requested first direct message and wait for completion.
+2. Record separately whether 👀 appeared, disappeared after first card content,
+   output grew inside one card, and the final answer was correct.
+3. Use DingTalk's Stream callback debugging/replay facility to replay the exact
+   first callback with the same `msgId`. The runner requires the durable
+   `inbox.duplicate_delivery` counter to increase while the inbox, Runtime run,
+   and card stream identity remain unchanged. Operator observation that no
+   second reply appeared is stored separately; it cannot make the automated
+   check pass.
+4. Let the runner restart the compiled process. It verifies that the first
+   message's durable run and card state do not change and no Runtime run is
+   added.
+5. Send the requested second message in the same direct conversation. The
+   runner verifies that the installation, workspace, and Runtime session are
+   preserved while exactly one new run is created.
+
+The gate passes only when every automated fact is true and every required
+visible observation is `yes`. `skip` is recorded as `not_observed` and fails the
+receipt rather than being silently treated as success.
+
+## Evidence boundary
+
+Automated fields prove durable application state. Operator fields prove visible
+DingTalk behavior. Neither is substituted for the other. The compiled smoke
+gate separately proves two direct conversations receive isolated workspace and
+Runtime session identities, an interrupted final card update resumes without a
+second card or Runtime rerun, and no Python or sidecar process is started.
+
+The original two-group live acceptance remains a separate historical Slice 1
+gate. This direct gate does not claim that two real groups were exercised; any
+unperformed group, reconnect, or passive-message observation must remain
+explicitly `NOT RUN` in the verification receipt.

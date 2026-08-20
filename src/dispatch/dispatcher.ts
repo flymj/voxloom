@@ -296,6 +296,19 @@ export class Dispatcher {
       if (!presentation.presented) this.#enqueueRunResult(inbox, run, now);
       else this.#registry.completeInbox(inbox.inboxId);
     } catch (error) {
+      const effect = this.#registry.getMessageEffect(inbox.inboxId);
+      if (
+        effect?.cardState === "finalized" &&
+        (effect.reactionState === "failed" ||
+          effect.reactionState === "removal_requested")
+      ) {
+        this.#registry.retryInbox(
+          inbox.inboxId,
+          errorText(error),
+          now + retryDelay(inbox.attemptCount),
+        );
+        return;
+      }
       if (inbox.attemptCount >= this.#maxAttempts) {
         const terminal = this.#terminalFailure(inbox, error);
         let presented = false;

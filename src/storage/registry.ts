@@ -1143,7 +1143,9 @@ export class Registry {
           providerSequence,
           content,
           contentDigest(content),
-          update.status === "failed" ? safeErrorDetail(update.error ?? "") : "",
+          update.status === "failed" || update.error !== undefined
+            ? safeErrorDetail(update.error ?? "")
+            : "",
           Date.now(),
           inboxId,
         );

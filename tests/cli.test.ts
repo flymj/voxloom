@@ -243,11 +243,50 @@ test("doctor deep proves two isolated groups without live credentials", async ()
   expect(report.deepVerticalLoop).toBe("passed");
   expect(report.runtimeOutputProjection).toBe("passed");
   expect(report.messageLifecycle).toBe("passed");
+  expect(report.directAutoBinding).toBe("passed");
+  expect(report.directIsolation).toBe("passed");
+  expect(report.singleLogicalCard).toBe("passed");
+  expect(report.canonicalFinalContent).toBe("passed");
+  expect(report.durableRetryReconciliation).toBe("passed");
+  expect(report.restartWithoutRuntimeRerun).toBe("not_run");
   expect(report.runtimeMode).toBe("in_process");
   expect(report).not.toHaveProperty("sidecarProcessesStarted");
   expect(report.voxloomSourceRevision).toBe("development");
   expect(report.voxloomSourceDirty).toBe(true);
   expect(report.configuredRuntimeModel).toBe("not_configured");
+});
+
+test("doctor persists and resumes the compiled-process restart fixture", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "voxloom-doctor-restart-"));
+  roots.push(dataDir);
+  await runCli(["--data-dir", dataDir, "init", "--json"]);
+  const previous = process.env.VOXLOOM_DOCTOR_RESTART_PHASE;
+  try {
+    process.env.VOXLOOM_DOCTOR_RESTART_PHASE = "prepare";
+    const prepared = await runCli([
+      "--data-dir",
+      dataDir,
+      "doctor",
+      "--deep",
+      "--json",
+    ]);
+    expect(prepared.code).toBe(0);
+    expect(JSON.parse(prepared.stdout).restartFixturePrepared).toBe("passed");
+
+    process.env.VOXLOOM_DOCTOR_RESTART_PHASE = "resume";
+    const resumed = await runCli([
+      "--data-dir",
+      dataDir,
+      "doctor",
+      "--deep",
+      "--json",
+    ]);
+    expect(resumed.code).toBe(0);
+    expect(JSON.parse(resumed.stdout).restartWithoutRuntimeRerun).toBe("passed");
+  } finally {
+    if (previous === undefined) delete process.env.VOXLOOM_DOCTOR_RESTART_PHASE;
+    else process.env.VOXLOOM_DOCTOR_RESTART_PHASE = previous;
+  }
 });
 
 test("plain doctor rejects an enabled channel without a Runtime model", async () => {

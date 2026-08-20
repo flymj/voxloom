@@ -195,6 +195,7 @@ export class StreamDelivery {
       this.#cancelTimer();
       const effect = this.#registry.ensureMessageEffect(this.#inbox.inboxId);
       if (effect.cardState === "finalized") {
+        await this.#removeReaction(true);
         result = { presented: true };
         return;
       }
@@ -205,7 +206,7 @@ export class StreamDelivery {
             result = { presented: true };
           }
         } finally {
-          await this.#removeReaction();
+          await this.#removeReaction(true);
         }
         return;
       }
@@ -216,7 +217,7 @@ export class StreamDelivery {
         await this.#ensureCard(run.resultText);
       }
       await this.#sendUpdate(run.resultText, true, false);
-      await this.#removeReaction();
+      await this.#removeReaction(true);
       result = { presented: true };
     });
     return result;
@@ -253,7 +254,7 @@ export class StreamDelivery {
     }
   }
 
-  async #removeReaction(): Promise<void> {
+  async #removeReaction(strict = false): Promise<void> {
     if (!this.#reactionEnabled) return;
     const current = this.#registry.ensureMessageEffect(this.#inbox.inboxId);
     if (current.reactionState === "not_requested" || current.reactionState === "removed") {
@@ -269,6 +270,7 @@ export class StreamDelivery {
         "failed",
         errorText(error),
       );
+      if (strict) throw error;
     }
   }
 
@@ -302,7 +304,7 @@ export class StreamDelivery {
       });
     } catch (cause) {
       this.#registry.recordCardState(this.#inbox.inboxId, {
-        status: "failed",
+        status: current.cardState,
         error: errorText(cause),
       });
       throw cause;

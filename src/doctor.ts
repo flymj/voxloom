@@ -54,6 +54,13 @@ export interface DoctorReport {
   deepVerticalLoop?: "passed" | "failed";
   runtimeOutputProjection?: "passed" | "failed";
   messageLifecycle?: "passed" | "failed";
+  directAutoBinding?: "passed" | "failed";
+  directIsolation?: "passed" | "failed";
+  singleLogicalCard?: "passed" | "failed";
+  canonicalFinalContent?: "passed" | "failed";
+  durableRetryReconciliation?: "passed" | "failed";
+  restartFixturePrepared?: "passed" | "failed";
+  restartWithoutRuntimeRerun?: "passed" | "failed" | "not_run";
   runtimeMode?: "in_process";
 }
 
@@ -75,6 +82,13 @@ class DoctorChannel implements ChannelAdapter {
     phase: DoctorLifecyclePhase;
   }> = [];
   readonly #streamEvents = new Map<string, string>();
+  #failedFinal = false;
+
+  constructor(private readonly failFinalForEvent: string | null = null) {}
+
+  adoptStream(streamId: string, inboundTransportEventId: string): void {
+    this.#streamEvents.set(streamId, inboundTransportEventId);
+  }
 
   async connect(): Promise<void> {}
 
@@ -111,11 +125,19 @@ class DoctorChannel implements ChannelAdapter {
   }
 
   async updateStream(input: StreamUpdate): Promise<void> {
-    this.updates.push(input);
     const inboundTransportEventId = this.#streamEvents.get(input.streamId);
     if (inboundTransportEventId === undefined) {
       throw new Error("doctor stream update has no matching start");
     }
+    if (
+      input.final &&
+      inboundTransportEventId === this.failFinalForEvent &&
+      !this.#failedFinal
+    ) {
+      this.#failedFinal = true;
+      throw new Error("doctor fixture final update interruption");
+    }
+    this.updates.push(input);
     this.lifecycle.push({
       inboundTransportEventId,
       phase: input.final ? "stream-final" : "stream-update",
@@ -312,14 +334,28 @@ interface DeepVerticalLoopResult {
   runtime: RuntimeIdentity;
   runtimeOutputProjection: "passed";
   messageLifecycle: "passed";
+  directAutoBinding: "passed";
+  directIsolation: "passed";
+  singleLogicalCard: "passed";
+  canonicalFinalContent: "passed";
+  durableRetryReconciliation: "passed";
+}
+
+type DoctorRestartPhase = "prepare" | "resume";
+
+interface DoctorRestartManifest {
+  schemaVersion: "voxloom.doctor-process-restart.v1";
+  inboxId: string;
+  outTrackId: string;
+  runtimeRunId: string;
 }
 
 function assertLifecycle(
-  channel: DoctorChannel,
+  lifecycle: DoctorChannel["lifecycle"],
   transportEventIds: readonly string[],
 ): void {
   for (const transportEventId of transportEventIds) {
-    const phases = channel.lifecycle
+    const phases = lifecycle
       .filter((item) => item.inboundTransportEventId === transportEventId)
       .map((item) => item.phase);
     const reaction = phases.indexOf("reaction");
@@ -365,6 +401,8 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
   const turns = [
     ...scriptedTurnSet("doctor-answer-a"),
     ...scriptedTurnSet("doctor-answer-b"),
+    ...scriptedTurnSet("doctor-direct-answer-a"),
+    ...scriptedTurnSet("doctor-direct-answer-b"),
   ];
   const registry = Registry.open(deepPaths.registryDb);
   let runtime: RuntimeHost | null = null;
@@ -386,18 +424,30 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
       secretRef: "doctor/unused",
       secretGeneration: 1,
     });
+    const groupAgentA = registry.createAgent({
+      displayName: "Doctor A",
+      instructions: "A",
+      modelId: "fixture:model",
+      capabilityPacks: ["assistant"],
+    });
+    const groupAgentB = registry.createAgent({
+      displayName: "Doctor B",
+      instructions: "B",
+      modelId: "fixture:model",
+      capabilityPacks: ["assistant"],
+    });
     registry.configureConnection(
       "doctor-connection",
       {
-        defaultAgentId: null,
+        defaultAgentId: groupAgentA.agentId,
         streamingCardTemplateId: "doctor-template",
         streamingCardContentKey: "content",
       },
       1,
     );
     const questions = [
-      { conversationId: "doctor-group-a", name: "Doctor A", instruction: "A" },
-      { conversationId: "doctor-group-b", name: "Doctor B", instruction: "B" },
+      { conversationId: "doctor-group-a", agentId: groupAgentA.agentId },
+      { conversationId: "doctor-group-b", agentId: groupAgentB.agentId },
     ];
     const inboxIds: string[] = [];
     const transportEventIds: string[] = [];
@@ -410,16 +460,10 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
         displayName: item.conversationId,
         seenAt: index,
       });
-      const agent = registry.createAgent({
-        displayName: item.name,
-        instructions: item.instruction,
-        modelId: "fixture:model",
-        capabilityPacks: ["assistant"],
-      });
       registry.bindGroup(
         "doctor-connection",
         item.conversationId,
-        agent.agentId,
+        item.agentId,
         null,
       );
       const transportEventId = `doctor-event-${index}`;
@@ -440,12 +484,48 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
         receivedAt: index,
       }).inboxId);
     }
-    const channel = new DoctorChannel();
+    const directEvents = [
+      {
+        conversationId: "doctor-direct-a",
+        transportEventId: "doctor-direct-event-a",
+        senderId: "doctor-user-a",
+        answer: "doctor-direct-answer-a",
+      },
+      {
+        conversationId: "doctor-direct-b",
+        transportEventId: "doctor-direct-event-b",
+        senderId: "doctor-user-b",
+        answer: "doctor-direct-answer-b",
+      },
+    ];
+    for (const [offset, item] of directEvents.entries()) {
+      const occurredAt = questions.length + offset;
+      transportEventIds.push(item.transportEventId);
+      inboxIds.push(registry.acceptEvent({
+        provider: "dingtalk",
+        connectionId: "doctor-connection",
+        transportEventId: item.transportEventId,
+        conversationId: item.conversationId,
+        conversationKind: "direct",
+        conversationTitle: item.conversationId,
+        senderId: item.senderId,
+        senderDisplayName: item.senderId,
+        mentioned: false,
+        messageType: "text",
+        text: `doctor direct question ${offset}`,
+        occurredAt,
+        receivedAt: occurredAt,
+      }).inboxId);
+    }
+    const interruptedEventId = directEvents[1]!.transportEventId;
+    const channel = new DoctorChannel(interruptedEventId);
     const runtimeFailures: string[] = [];
+    let runtimeInvocations = 0;
     const dispatcher = new Dispatcher({
       registry,
       runtime: {
         run: async (input, options) => {
+          runtimeInvocations += 1;
           try {
             return await runtime!.run(input, options);
           } catch (error) {
@@ -459,21 +539,101 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
       channels: channel,
       workerId: "doctor",
       leaseMs: 1_000,
-      maxAttempts: 1,
+      maxAttempts: 2,
     });
-    await dispatcher.tick(10);
-    await dispatcher.tick(11);
-    const replies = channel.updates
+    for (let index = 0; index < inboxIds.length; index += 1) {
+      await dispatcher.tick(10 + index);
+    }
+
+    const interruptedInboxId = inboxIds.at(-1)!;
+    const runBeforeRestart = registry.getRun(interruptedInboxId);
+    const effectBeforeRestart = registry.getMessageEffect(interruptedInboxId);
+    if (
+      runBeforeRestart === null ||
+      effectBeforeRestart === null ||
+      effectBeforeRestart.cardState !== "delivered"
+    ) {
+      throw new Error("deep restart fixture did not persist the interrupted answer");
+    }
+    const restartedChannel = new DoctorChannel();
+    restartedChannel.adoptStream(
+      effectBeforeRestart.outTrackId,
+      interruptedEventId,
+    );
+    let restartRuntimeInvocations = 0;
+    const restartedDispatcher = new Dispatcher({
+      registry,
+      runtime: {
+        run: async () => {
+          restartRuntimeInvocations += 1;
+          throw new Error("Runtime must not rerun after its receipt is durable");
+        },
+      },
+      channels: restartedChannel,
+      workerId: "doctor-restarted",
+      leaseMs: 1_000,
+      maxAttempts: 2,
+    });
+    await restartedDispatcher.tick(2_000);
+
+    const allUpdates = [...channel.updates, ...restartedChannel.updates];
+    const replies = allUpdates
       .filter((item) => item.final)
       .map((item) => item.content);
-    if (
-      replies.length !== 2 ||
-      new Set(replies).size !== 2 ||
-      registry.count("runtime_sessions") !== 2
-    ) {
+    const expectedReplies = [
+      "doctor-answer-a",
+      "doctor-answer-b",
+      ...directEvents.map((item) => item.answer),
+    ];
+    const directInstallations = directEvents.map((item) =>
+      registry.findInstallation(
+        "dingtalk",
+        "doctor-connection",
+        item.conversationId,
+      ),
+    );
+    const directSessions = directInstallations.map((installation) =>
+      installation === null
+        ? null
+        : registry.getRuntimeSession(
+            installation.installationId,
+            installation.revision,
+          ),
+    );
+    const deepChecks = {
+      canonicalReplies:
+        replies.length === expectedReplies.length &&
+        expectedReplies.every((answer) => replies.includes(answer)),
+      isolatedRuntimeSessions:
+        registry.count("runtime_sessions") === expectedReplies.length,
+      runtimeInvokedOncePerInbox: runtimeInvocations === expectedReplies.length,
+      restartSkippedRuntime: restartRuntimeInvocations === 0,
+      directAutoBound:
+        directInstallations.every(
+          (item) => item !== null && item.agentId === groupAgentA.agentId,
+        ),
+      directInstallationIsolation:
+        new Set(directInstallations.map((item) => item?.installationId)).size === 2,
+      directWorkspaceIsolation:
+        new Set(directInstallations.map((item) => item?.workspaceId)).size === 2,
+      directSessionIsolation:
+        directSessions.every((item) => item !== null) &&
+        new Set(directSessions.map((item) => item?.runtimeSessionId)).size === 2,
+      oneCardPerInbox:
+        channel.starts.length === expectedReplies.length &&
+        restartedChannel.starts.length === 0 &&
+        new Set(channel.starts.map((item) => item.streamId)).size ===
+          expectedReplies.length,
+      interruptedInboxCompleted:
+        registry.getInbox(interruptedInboxId)?.status === "completed",
+      durableRunUnchanged:
+        JSON.stringify(registry.getRun(interruptedInboxId)) ===
+        JSON.stringify(runBeforeRestart),
+    };
+    if (Object.values(deepChecks).some((passed) => !passed)) {
       const runs = inboxIds.map((inboxId) => registry.getRun(inboxId));
       throw new Error(
-        `deep vertical loop did not preserve two isolated replies: ${JSON.stringify({ replies, runs, runtimeFailures })}`,
+        `deep vertical loop did not preserve isolated direct and group replies: ${JSON.stringify({ deepChecks, replies, runs, runtimeFailures, runtimeInvocations, restartRuntimeInvocations, directInstallations, directSessions })}`,
       );
     }
     const outputProjected = inboxIds.every((inboxId) => {
@@ -489,17 +649,214 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
     if (!outputProjected) {
       throw new Error("deep Runtime public output was not durably projected");
     }
-    assertLifecycle(channel, transportEventIds);
+    assertLifecycle(
+      [...channel.lifecycle, ...restartedChannel.lifecycle],
+      transportEventIds,
+    );
     return {
       runtime: runtime.identity(),
       runtimeOutputProjection: "passed",
       messageLifecycle: "passed",
+      directAutoBinding: "passed",
+      directIsolation: "passed",
+      singleLogicalCard: "passed",
+      canonicalFinalContent: "passed",
+      durableRetryReconciliation: "passed",
     };
   } finally {
     if (runtime !== null) await runtime.close();
     registry.close();
     rmSync(deepRoot, { recursive: true, force: true });
   }
+}
+
+function doctorRestartPaths(paths: VoxLoomPaths): {
+  root: string;
+  paths: VoxLoomPaths;
+  manifest: string;
+} {
+  const root = join(paths.root, ".doctor-process-restart");
+  return {
+    root,
+    paths: resolvePaths(root),
+    manifest: join(root, "fixture.json"),
+  };
+}
+
+function prepareDoctorProcessRestart(paths: VoxLoomPaths): void {
+  const fixture = doctorRestartPaths(paths);
+  rmSync(fixture.root, { recursive: true, force: true });
+  mkdirSync(fixture.root, { recursive: true, mode: 0o700 });
+  const registry = Registry.open(fixture.paths.registryDb);
+  try {
+    registry.createConnection({
+      connectionId: "doctor-restart-connection",
+      displayName: "Doctor restart",
+      clientId: `doctor-restart-${crypto.randomUUID()}`,
+      robotCode: "doctor-restart-robot",
+      secretRef: "doctor/restart-unused",
+      secretGeneration: 1,
+    });
+    const agent = registry.createAgent({
+      displayName: "Doctor restart Agent",
+      instructions: "Answer the restart fixture.",
+      modelId: "fixture:model",
+      capabilityPacks: ["assistant"],
+    });
+    registry.configureConnection(
+      "doctor-restart-connection",
+      {
+        defaultAgentId: agent.agentId,
+        streamingCardTemplateId: "doctor-restart-template",
+        streamingCardContentKey: "content",
+      },
+      1,
+    );
+    const event = {
+      provider: "dingtalk" as const,
+      connectionId: "doctor-restart-connection",
+      transportEventId: "doctor-restart-event",
+      conversationId: "doctor-restart-direct",
+      conversationKind: "direct" as const,
+      conversationTitle: "Doctor restart direct",
+      senderId: "doctor-restart-user",
+      senderDisplayName: "Doctor",
+      mentioned: false,
+      messageType: "text" as const,
+      text: "restart question",
+      occurredAt: 1,
+      receivedAt: 1,
+    };
+    const inboxId = registry.acceptEvent(event).inboxId;
+    const { installation } = registry.discoverAndInstallDirect(event);
+    if (installation === null) {
+      throw new Error("doctor restart fixture did not auto-install direct conversation");
+    }
+    const effect = registry.ensureMessageEffect(inboxId);
+    registry.recordReactionState(inboxId, "removed");
+    registry.recordOutputEvent(inboxId, {
+      sequence: 1,
+      outputId: "doctor-restart-output",
+      occurredAt: 1,
+      kind: "started",
+    });
+    registry.recordOutputEvent(inboxId, {
+      sequence: 2,
+      outputId: "doctor-restart-output",
+      occurredAt: 2,
+      kind: "delta",
+      delta: "doctor restart answer",
+    });
+    registry.recordOutputEvent(inboxId, {
+      sequence: 3,
+      outputId: "doctor-restart-output",
+      occurredAt: 3,
+      kind: "accepted",
+    });
+    registry.recordCardState(inboxId, {
+      status: "delivered",
+      content: "doctor restart answer",
+    });
+    registry.recordRun({
+      inboxId,
+      installationId: installation.installationId,
+      runtimeSessionId: "doctor-restart-session",
+      runtimeRunId: "doctor-restart-run",
+      status: "completed",
+      resultText: "doctor restart answer",
+      errorText: "",
+    });
+    registry.retryInbox(inboxId, "doctor fixture process interruption", 0);
+    const manifest: DoctorRestartManifest = {
+      schemaVersion: "voxloom.doctor-process-restart.v1",
+      inboxId,
+      outTrackId: effect.outTrackId,
+      runtimeRunId: "doctor-restart-run",
+    };
+    writeFileSync(fixture.manifest, `${JSON.stringify(manifest)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+  } finally {
+    registry.close();
+  }
+}
+
+async function resumeDoctorProcessRestart(paths: VoxLoomPaths): Promise<void> {
+  const fixture = doctorRestartPaths(paths);
+  const manifest = JSON.parse(
+    readFileSync(fixture.manifest, "utf8"),
+  ) as Partial<DoctorRestartManifest>;
+  if (
+    manifest.schemaVersion !== "voxloom.doctor-process-restart.v1" ||
+    typeof manifest.inboxId !== "string" ||
+    typeof manifest.outTrackId !== "string" ||
+    typeof manifest.runtimeRunId !== "string"
+  ) {
+    throw new Error("doctor restart fixture manifest is invalid");
+  }
+  const registry = Registry.open(fixture.paths.registryDb);
+  try {
+    const runBefore = registry.getRun(manifest.inboxId);
+    const inboxBefore = registry.getInbox(manifest.inboxId);
+    if (
+      runBefore === null ||
+      inboxBefore === null ||
+      runBefore.runtimeRunId !== manifest.runtimeRunId
+    ) {
+      throw new Error("doctor restart fixture durable run is unavailable");
+    }
+    const channel = new DoctorChannel();
+    channel.adoptStream(
+      manifest.outTrackId,
+      inboxBefore.event.transportEventId,
+    );
+    let runtimeInvocations = 0;
+    const dispatcher = new Dispatcher({
+      registry,
+      runtime: {
+        run: async () => {
+          runtimeInvocations += 1;
+          throw new Error("Runtime must not rerun after a process restart");
+        },
+      },
+      channels: channel,
+      workerId: "doctor-process-restarted",
+      leaseMs: 1_000,
+      maxAttempts: 2,
+    });
+    await dispatcher.tick(Date.now());
+    const runAfter = registry.getRun(manifest.inboxId);
+    const inboxAfter = registry.getInbox(manifest.inboxId);
+    const effectAfter = registry.getMessageEffect(manifest.inboxId);
+    if (
+      runtimeInvocations !== 0 ||
+      JSON.stringify(runAfter) !== JSON.stringify(runBefore) ||
+      inboxAfter?.status !== "completed" ||
+      effectAfter?.outTrackId !== manifest.outTrackId ||
+      effectAfter.cardState !== "finalized" ||
+      effectAfter.content !== runBefore.resultText ||
+      channel.starts.length !== 0 ||
+      channel.updates.length !== 1 ||
+      channel.updates[0]?.final !== true
+    ) {
+      throw new Error("compiled process restart did not reconcile the durable reply");
+    }
+  } finally {
+    registry.close();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}
+
+async function doctorProcessRestart(
+  paths: VoxLoomPaths,
+  phase: DoctorRestartPhase,
+): Promise<void> {
+  if (phase === "prepare") {
+    prepareDoctorProcessRestart(paths);
+    return;
+  }
+  await resumeDoctorProcessRestart(paths);
 }
 
 export async function runDoctor(
@@ -537,15 +894,52 @@ export async function runDoctor(
   let runtime: DoctorReport["runtime"] = { unavailable: true };
   let runtimeOutputProjection: DoctorReport["runtimeOutputProjection"];
   let messageLifecycle: DoctorReport["messageLifecycle"];
-  if (deep) {
+  let directAutoBinding: DoctorReport["directAutoBinding"];
+  let directIsolation: DoctorReport["directIsolation"];
+  let singleLogicalCard: DoctorReport["singleLogicalCard"];
+  let canonicalFinalContent: DoctorReport["canonicalFinalContent"];
+  let durableRetryReconciliation: DoctorReport["durableRetryReconciliation"];
+  let restartFixturePrepared: DoctorReport["restartFixturePrepared"];
+  let restartWithoutRuntimeRerun: DoctorReport["restartWithoutRuntimeRerun"];
+  const restartPhase = process.env.VOXLOOM_DOCTOR_RESTART_PHASE;
+  if (
+    deep &&
+    restartPhase !== undefined &&
+    restartPhase !== "prepare" &&
+    restartPhase !== "resume"
+  ) {
+    issues.push("invalid compiled-process restart doctor phase");
+  } else if (deep && (restartPhase === "prepare" || restartPhase === "resume")) {
+    try {
+      await doctorProcessRestart(paths, restartPhase);
+      if (restartPhase === "prepare") restartFixturePrepared = "passed";
+      else restartWithoutRuntimeRerun = "passed";
+    } catch (error) {
+      if (restartPhase === "prepare") restartFixturePrepared = "failed";
+      else restartWithoutRuntimeRerun = "failed";
+      issues.push(
+        `compiled-process restart fixture failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  } else if (deep) {
     try {
       const deepResult = await deepVerticalLoop(paths);
       runtime = deepResult.runtime;
       runtimeOutputProjection = deepResult.runtimeOutputProjection;
       messageLifecycle = deepResult.messageLifecycle;
+      directAutoBinding = deepResult.directAutoBinding;
+      directIsolation = deepResult.directIsolation;
+      singleLogicalCard = deepResult.singleLogicalCard;
+      canonicalFinalContent = deepResult.canonicalFinalContent;
+      durableRetryReconciliation = deepResult.durableRetryReconciliation;
     } catch (error) {
       runtimeOutputProjection = "failed";
       messageLifecycle = "failed";
+      directAutoBinding = "failed";
+      directIsolation = "failed";
+      singleLogicalCard = "failed";
+      canonicalFinalContent = "failed";
+      durableRetryReconciliation = "failed";
       issues.push(
         `deep vertical loop failed: ${error instanceof Error ? error.message : String(error)}`,
       );
@@ -564,7 +958,8 @@ export async function runDoctor(
     }
   }
 
-  const deepPassed = deep && !("unavailable" in runtime);
+  const deepPassed =
+    deep && restartPhase === undefined && !("unavailable" in runtime);
   const report: DoctorReport = {
     ok: issues.length === 0,
     binaryMode: BUILD_INFO.binaryMode,
@@ -587,9 +982,24 @@ export async function runDoctor(
     issues,
   };
   if (deep) {
-    report.deepVerticalLoop = deepPassed ? "passed" : "failed";
-    report.runtimeOutputProjection = runtimeOutputProjection ?? "failed";
-    report.messageLifecycle = messageLifecycle ?? "failed";
+    if (restartPhase === undefined) {
+      report.deepVerticalLoop = deepPassed ? "passed" : "failed";
+      report.runtimeOutputProjection = runtimeOutputProjection ?? "failed";
+      report.messageLifecycle = messageLifecycle ?? "failed";
+      report.directAutoBinding = directAutoBinding ?? "failed";
+      report.directIsolation = directIsolation ?? "failed";
+      report.singleLogicalCard = singleLogicalCard ?? "failed";
+      report.canonicalFinalContent = canonicalFinalContent ?? "failed";
+      report.durableRetryReconciliation =
+        durableRetryReconciliation ?? "failed";
+      report.restartWithoutRuntimeRerun = "not_run";
+    } else if (restartPhase === "prepare") {
+      report.restartFixturePrepared = restartFixturePrepared ?? "failed";
+      report.restartWithoutRuntimeRerun = "not_run";
+    } else {
+      report.restartWithoutRuntimeRerun =
+        restartWithoutRuntimeRerun ?? "failed";
+    }
     report.runtimeMode = "in_process";
   }
   return redact(report, diagnosticSecrets) as DoctorReport;

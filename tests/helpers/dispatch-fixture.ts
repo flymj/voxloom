@@ -91,6 +91,7 @@ export class FakeChannel implements ChannelAdapter {
   readonly starts: StreamStart[] = [];
   readonly updates: StreamUpdate[] = [];
   state: ChannelHealth["state"] = "ready";
+  removalFailuresRemaining = 0;
 
   constructor(private failuresRemaining: number) {}
 
@@ -108,6 +109,10 @@ export class FakeChannel implements ChannelAdapter {
 
   async removeReaction(target: MessageTarget, _reaction: "👀"): Promise<void> {
     this.removals.push(target);
+    if (this.removalFailuresRemaining > 0) {
+      this.removalFailuresRemaining -= 1;
+      throw new Error("fixture reaction removal failure");
+    }
   }
 
   async startStream(input: StreamStart): Promise<void> {

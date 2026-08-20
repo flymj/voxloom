@@ -87,6 +87,29 @@ test("auto-installs and runs an unmentioned direct conversation", async () => {
   expect(fixture.channel.removals).toHaveLength(1);
 });
 
+test("keeps a finalized reply retryable until its reaction is removed", async () => {
+  const fixture = makeDispatchFixture();
+  fixture.createDefaultAgent();
+  fixture.channel.removalFailuresRemaining = 2;
+  const inboxId = fixture.acceptDirect("direct-a", "event-a", "直接问问题");
+  const dispatcher = new Dispatcher({
+    ...fixture.dependencies,
+    maxAttempts: 1,
+  });
+
+  await dispatcher.tick(1_000);
+  expect(fixture.registry.getInbox(inboxId)?.status).toBe("retry");
+  expect(fixture.registry.getMessageEffect(inboxId)?.cardState).toBe("finalized");
+  expect(fixture.registry.getMessageEffect(inboxId)?.reactionState).toBe("failed");
+
+  await dispatcher.tick(2_000);
+  expect(fixture.registry.getInbox(inboxId)?.status).toBe("completed");
+  expect(fixture.registry.getMessageEffect(inboxId)?.reactionState).toBe("removed");
+  expect(fixture.runtime.calls).toHaveLength(1);
+  expect(fixture.channel.starts).toHaveLength(1);
+  expect(fixture.channel.updates.filter((item) => item.final)).toHaveLength(1);
+});
+
 test("sends one polite direct reply when no default Agent is configured", async () => {
   const fixture = makeDispatchFixture();
   fixture.acceptDirect("direct-a", "event-a", "有人吗");

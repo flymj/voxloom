@@ -59,6 +59,8 @@ class RecordingChannel implements ChannelAdapter {
   readonly updates: StreamUpdate[] = [];
   failReaction = false;
   failStart = false;
+  failNextUpdate = false;
+  removalFailuresRemaining = 0;
 
   async connect(): Promise<void> {}
   async disconnect(): Promise<void> {}
@@ -74,6 +76,10 @@ class RecordingChannel implements ChannelAdapter {
   }
   async removeReaction(_target: MessageTarget, _reaction: "👀"): Promise<void> {
     this.order.push("remove");
+    if (this.removalFailuresRemaining > 0) {
+      this.removalFailuresRemaining -= 1;
+      throw new Error("removal access_token=secret-ticket");
+    }
   }
   async startStream(input: StreamStart): Promise<void> {
     this.order.push("start");
@@ -82,6 +88,10 @@ class RecordingChannel implements ChannelAdapter {
   }
   async updateStream(input: StreamUpdate): Promise<void> {
     this.order.push(input.final ? "final" : "update");
+    if (this.failNextUpdate) {
+      this.failNextUpdate = false;
+      throw new Error("update access_token=secret-ticket");
+    }
     this.updates.push(input);
   }
   async send(_target: MessageTarget, _message: OutboundMessage): Promise<SendReceipt> {
@@ -300,6 +310,73 @@ test("restart resumes the persisted cursor and stable card identity", async () =
   expect(fixture.channel.order.filter((item) => item === "start")).toHaveLength(1);
   expect(fixture.channel.updates[0]?.streamId).toBe(stableId);
   expect(fixture.channel.updates[0]?.content).toBe("一二");
+});
+
+test("restart reconciles a failed final update without creating a second card", async () => {
+  const fixture = setup();
+  const first = fixture.delivery();
+  await first.start();
+  await first.onOutput({ sequence: 1, outputId: "answer", occurredAt: 1, kind: "started" });
+  await first.onOutput({
+    sequence: 2,
+    outputId: "answer",
+    occurredAt: 2,
+    kind: "delta",
+    delta: "可见内容",
+  });
+  await first.onOutput({ sequence: 3, outputId: "answer", occurredAt: 3, kind: "accepted" });
+  fixture.channel.failNextUpdate = true;
+
+  await expect(first.finish(fixture.run("completed", "规范的最终答案"))).rejects.toThrow(
+    "update access_token=secret-ticket",
+  );
+  const interrupted = fixture.registry.getMessageEffect(fixture.inboxId)!;
+  expect(interrupted.cardState).toBe("delivered");
+  expect(interrupted.lastError).not.toContain("secret-ticket");
+
+  const resumed = fixture.delivery();
+  await expect(resumed.finish(fixture.run("completed", "规范的最终答案"))).resolves.toEqual({
+    presented: true,
+  });
+  expect(fixture.channel.starts).toHaveLength(1);
+  expect(fixture.channel.updates).toHaveLength(1);
+  expect(fixture.channel.updates[0]).toMatchObject({
+    content: "规范的最终答案",
+    final: true,
+  });
+});
+
+test("a failed reaction removal remains retryable after the final card is visible", async () => {
+  const fixture = setup();
+  const first = fixture.delivery();
+  await first.start();
+  fixture.channel.removalFailuresRemaining = 2;
+  await first.onOutput({ sequence: 1, outputId: "answer", occurredAt: 1, kind: "started" });
+  await first.onOutput({
+    sequence: 2,
+    outputId: "answer",
+    occurredAt: 2,
+    kind: "delta",
+    delta: "可见内容",
+  });
+  await first.onOutput({ sequence: 3, outputId: "answer", occurredAt: 3, kind: "accepted" });
+
+  await expect(first.finish(fixture.run("completed", "规范的最终答案"))).rejects.toThrow(
+    "removal access_token=secret-ticket",
+  );
+  const interrupted = fixture.registry.getMessageEffect(fixture.inboxId)!;
+  expect(interrupted.cardState).toBe("finalized");
+  expect(interrupted.reactionState).toBe("failed");
+  expect(interrupted.lastError).not.toContain("secret-ticket");
+
+  await expect(
+    fixture.delivery().finish(fixture.run("completed", "规范的最终答案")),
+  ).resolves.toEqual({ presented: true });
+  expect(fixture.channel.starts).toHaveLength(1);
+  expect(fixture.channel.updates.filter((item) => item.final)).toHaveLength(1);
+  expect(fixture.registry.getMessageEffect(fixture.inboxId)?.reactionState).toBe(
+    "removed",
+  );
 });
 
 test("reaction failures do not block delivery and card errors are persisted safely", async () => {
