@@ -27,10 +27,12 @@ import { Registry } from "./storage/registry.ts";
 
 export interface DoctorReport {
   ok: boolean;
+  binaryMode: string;
   dataDir: string;
   configuredRuntimeModel: string;
   credentialFileMode: string;
   taskPack: "ready" | "failed";
+  runtimePack: "ready" | "failed";
   duplicateClientIds: string[];
   enabledConnections: number;
   runtime: RuntimeIdentity | { unavailable: true };
@@ -369,10 +371,12 @@ export async function runDoctor(
   const deepPassed = deep && !("unavailable" in runtime);
   const report: DoctorReport = {
     ok: issues.length === 0,
+    binaryMode: BUILD_INFO.binaryMode,
     dataDir: paths.root,
     configuredRuntimeModel,
     credentialFileMode,
     taskPack,
+    runtimePack: taskPack,
     duplicateClientIds,
     enabledConnections: enabledConnections.length,
     runtime,

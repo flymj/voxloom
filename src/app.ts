@@ -33,6 +33,7 @@ export class AppHost {
   readonly #dispatcher: Dispatcher;
   readonly #channels: DingTalkAdapter;
   readonly #connectionIds: string[];
+  readonly #healthTimer: ReturnType<typeof setInterval> | null;
   #closed = false;
 
   private constructor(options: {
@@ -42,12 +43,14 @@ export class AppHost {
     channels: DingTalkAdapter;
     connectionIds: string[];
     readiness: AppReadiness;
+    healthTimer?: ReturnType<typeof setInterval> | null;
   }) {
     this.#registry = options.registry;
     this.#runtime = options.runtime;
     this.#dispatcher = options.dispatcher;
     this.#channels = options.channels;
     this.#connectionIds = options.connectionIds;
+    this.#healthTimer = options.healthTimer ?? null;
     this.readiness = options.readiness;
   }
 
@@ -57,6 +60,7 @@ export class AppHost {
     let dispatcher: Dispatcher | null = null;
     let channels: DingTalkAdapter | null = null;
     let connectionIds: string[] = [];
+    let healthTimer: ReturnType<typeof setInterval> | null = null;
     try {
       const credentials = CredentialStore.open(paths.credentialsFile);
       runtime = await RuntimeHost.start({ paths, sessionStore: registry });
@@ -65,7 +69,6 @@ export class AppHost {
         runtime: "ready",
         channels: {},
       };
-      let host: AppHost | null = null;
       channels = new DingTalkAdapter({
         credentials,
         acceptInbound: async (event) => {
@@ -74,7 +77,7 @@ export class AppHost {
         },
         onHealth: (connectionId, health) => {
           registry.updateConnectionHealth(connectionId, health.state, health.detail);
-          if (host !== null) host.readiness.channels[connectionId] = health;
+          readiness.channels[connectionId] = health;
         },
       });
       dispatcher = new Dispatcher({
@@ -88,14 +91,6 @@ export class AppHost {
       const connections = registry.listConnections().filter((item) => item.enabled);
       connectionIds = connections.map((item) => item.connectionId);
       const adapter = channels;
-      host = new AppHost({
-        registry,
-        runtime,
-        dispatcher,
-        channels: adapter,
-        connectionIds,
-        readiness,
-      });
       dispatcher.start();
 
       const settled = await Promise.allSettled(
@@ -119,8 +114,47 @@ export class AppHost {
           );
         }
       }
-      return host;
+      const monitoredConnectionIds = connections
+        .map((connection, index) => ({
+          connectionId: connection.connectionId,
+          settled: settled[index]!,
+        }))
+        .filter(
+          ({ connectionId, settled: result }) =>
+            result.status === "fulfilled" ||
+            adapter.health(connectionId).state !== "stopped",
+        )
+        .map(({ connectionId }) => connectionId);
+      if (monitoredConnectionIds.length > 0) {
+        healthTimer = setInterval(() => {
+          for (const connectionId of monitoredConnectionIds) {
+            const health = adapter.health(connectionId);
+            readiness.channels[connectionId] = health;
+            try {
+              registry.updateConnectionHealth(
+                connectionId,
+                health.state,
+                health.detail,
+              );
+            } catch {
+              // A later storage health check reports registry failures. The
+              // monitor must not crash an otherwise reconnecting SDK client.
+            }
+          }
+        }, 1_000);
+        healthTimer.unref?.();
+      }
+      return new AppHost({
+        registry,
+        runtime,
+        dispatcher,
+        channels: adapter,
+        connectionIds,
+        readiness,
+        healthTimer,
+      });
     } catch (error) {
+      if (healthTimer !== null) clearInterval(healthTimer);
       if (dispatcher !== null) await dispatcher.stop();
       if (channels !== null) {
         await Promise.allSettled(
@@ -136,6 +170,7 @@ export class AppHost {
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
+    if (this.#healthTimer !== null) clearInterval(this.#healthTimer);
     await this.#dispatcher.stop();
     await Promise.allSettled(
       this.#connectionIds.map((connectionId) =>
@@ -145,6 +180,7 @@ export class AppHost {
     await this.#runtime.close();
     this.#registry.close();
   }
+
 }
 
 export async function serveApp(

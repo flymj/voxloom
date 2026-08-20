@@ -12,6 +12,7 @@
     "typecheck": "tsc --noEmit",
     "compile": "bun scripts/build.ts",
     "smoke:compiled": "bun scripts/smoke-compiled.ts",
+    "gate:live": "bun scripts/live-dingtalk-gate.ts",
     "verify": "bun test && bun run typecheck && bun run compile && bun run smoke:compiled"
   },
   "dependencies": {
