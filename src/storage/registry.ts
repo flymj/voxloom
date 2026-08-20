@@ -6,7 +6,7 @@ import { dirname } from "node:path";
 import {
   agentCreateSchema,
   channelEventSchema,
-  type AgentCreate,
+  type AgentCreateInput,
   type AgentDefinition,
   type CardState,
   type ChannelConnection,
@@ -22,7 +22,7 @@ import {
   type RunReceipt,
 } from "../domain.ts";
 
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS schema_meta(
   singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS agents(
   instructions TEXT NOT NULL,
   model_id TEXT NOT NULL,
   capability_packs TEXT NOT NULL,
+  limits_json TEXT NOT NULL DEFAULT '{"maxConcurrentTasks":null,"maxChildAgentsPerTask":null,"maxTaskRuntimeSeconds":null,"maxChildRuntimeSeconds":null,"maxToolCallsPerTask":null}',
   enabled INTEGER NOT NULL,
   revision INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
@@ -223,6 +224,7 @@ interface AgentRow {
   instructions: string;
   model_id: string;
   capability_packs: string;
+  limits_json: string;
   enabled: number;
   revision: number;
 }
@@ -328,12 +330,16 @@ interface MessageEffectRow {
 }
 
 function agentFromRow(row: AgentRow): AgentDefinition {
-  return {
-    agentId: row.agent_id,
+  const parsed = agentCreateSchema.parse({
     displayName: row.display_name,
     instructions: row.instructions,
     modelId: row.model_id,
-    capabilityPacks: JSON.parse(row.capability_packs) as ["assistant"],
+    capabilityPacks: JSON.parse(row.capability_packs),
+    limits: JSON.parse(row.limits_json),
+  });
+  return {
+    agentId: row.agent_id,
+    ...parsed,
     enabled: row.enabled === 1,
     revision: row.revision,
   };
@@ -494,6 +500,7 @@ export class Registry {
         );
       } else if (version.version === 1) {
         db.exec(`
+          ALTER TABLE agents ADD COLUMN limits_json TEXT NOT NULL DEFAULT '{"maxConcurrentTasks":null,"maxChildAgentsPerTask":null,"maxTaskRuntimeSeconds":null,"maxChildRuntimeSeconds":null,"maxToolCallsPerTask":null}';
           ALTER TABLE connections ADD COLUMN default_agent_id TEXT;
           ALTER TABLE connections ADD COLUMN streaming_card_template_id TEXT;
           ALTER TABLE connections ADD COLUMN streaming_card_content_key TEXT NOT NULL DEFAULT 'content';
@@ -505,8 +512,16 @@ export class Registry {
         );
       } else if (version.version === 2) {
         db.exec(`
+          ALTER TABLE agents ADD COLUMN limits_json TEXT NOT NULL DEFAULT '{"maxConcurrentTasks":null,"maxChildAgentsPerTask":null,"maxTaskRuntimeSeconds":null,"maxChildRuntimeSeconds":null,"maxToolCallsPerTask":null}';
           ALTER TABLE connections ADD COLUMN reaction_emotion_id TEXT;
           ALTER TABLE connections ADD COLUMN reaction_background_id TEXT;
+        `);
+        db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(
+          SCHEMA_VERSION,
+        );
+      } else if (version.version === 3) {
+        db.exec(`
+          ALTER TABLE agents ADD COLUMN limits_json TEXT NOT NULL DEFAULT '{"maxConcurrentTasks":null,"maxChildAgentsPerTask":null,"maxTaskRuntimeSeconds":null,"maxChildRuntimeSeconds":null,"maxToolCallsPerTask":null}';
         `);
         db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(
           SCHEMA_VERSION,
@@ -530,13 +545,13 @@ export class Registry {
     return Number(row.count);
   }
 
-  createAgent(input: AgentCreate): AgentDefinition {
+  createAgent(input: AgentCreateInput): AgentDefinition {
     const parsed = agentCreateSchema.parse(input);
     const agentId = crypto.randomUUID();
     const now = Date.now();
     this.db
       .query(
-        "INSERT INTO agents(agent_id,display_name,instructions,model_id,capability_packs,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,1,1,?,?)",
+        "INSERT INTO agents(agent_id,display_name,instructions,model_id,capability_packs,limits_json,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,1,1,?,?)",
       )
       .run(
         agentId,
@@ -544,6 +559,7 @@ export class Registry {
         parsed.instructions,
         parsed.modelId,
         JSON.stringify(parsed.capabilityPacks),
+        JSON.stringify(parsed.limits),
         now,
         now,
       );
@@ -561,6 +577,51 @@ export class Registry {
     return (this.db.query("SELECT * FROM agents ORDER BY created_at,agent_id").all() as AgentRow[]).map(
       agentFromRow,
     );
+  }
+
+  updateAgent(
+    agentId: string,
+    expectedRevision: number,
+    patch: Partial<AgentCreateInput>,
+  ): AgentDefinition {
+    if (Object.keys(patch).length === 0) {
+      throw new Error("Agent update requires at least one field");
+    }
+    const current = this.getAgent(agentId);
+    if (current === null || current.revision !== expectedRevision) {
+      throw new RevisionConflictError(`agent ${agentId} revision conflict`);
+    }
+    const parsed = agentCreateSchema.parse({
+      displayName: patch.displayName ?? current.displayName,
+      instructions: patch.instructions ?? current.instructions,
+      modelId: patch.modelId ?? current.modelId,
+      capabilityPacks: patch.capabilityPacks ?? current.capabilityPacks,
+      limits:
+        patch.limits === undefined
+          ? current.limits
+          : { ...current.limits, ...patch.limits },
+    });
+    const changed = this.db
+      .query(
+        `UPDATE agents
+         SET display_name=?,instructions=?,model_id=?,capability_packs=?,limits_json=?,
+             revision=revision+1,updated_at=?
+         WHERE agent_id=? AND revision=?`,
+      )
+      .run(
+        parsed.displayName,
+        parsed.instructions,
+        parsed.modelId,
+        JSON.stringify(parsed.capabilityPacks),
+        JSON.stringify(parsed.limits),
+        Date.now(),
+        agentId,
+        expectedRevision,
+      );
+    if (Number(changed.changes) !== 1) {
+      throw new RevisionConflictError(`agent ${agentId} revision conflict`);
+    }
+    return this.getAgent(agentId)!;
   }
 
   setAgentEnabled(

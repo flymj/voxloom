@@ -3,12 +3,41 @@ import { z } from "zod";
 export const idSchema = z.string().uuid();
 export const providerSchema = z.literal("dingtalk");
 
+export const agentCapabilitySchema = z.enum(["assistant", "coding"]);
+const optionalAgentLimitSchema = z.number().int().positive().nullable().default(null);
+export const agentLimitsSchema = z
+  .object({
+    maxConcurrentTasks: optionalAgentLimitSchema,
+    maxChildAgentsPerTask: optionalAgentLimitSchema,
+    maxTaskRuntimeSeconds: optionalAgentLimitSchema,
+    maxChildRuntimeSeconds: optionalAgentLimitSchema,
+    maxToolCallsPerTask: optionalAgentLimitSchema,
+  })
+  .strict()
+  .default({
+    maxConcurrentTasks: null,
+    maxChildAgentsPerTask: null,
+    maxTaskRuntimeSeconds: null,
+    maxChildRuntimeSeconds: null,
+    maxToolCallsPerTask: null,
+  });
+
+const agentCapabilitiesSchema = z
+  .array(agentCapabilitySchema)
+  .min(1)
+  .max(2)
+  .refine((items) => new Set(items).size === items.length, {
+    message: "Agent capabilities must be unique",
+  })
+  .default(["assistant"]);
+
 export const agentCreateSchema = z
   .object({
     displayName: z.string().trim().min(1).max(120),
     instructions: z.string().trim().min(1).max(64_000),
     modelId: z.string().trim().min(1).max(200),
-    capabilityPacks: z.tuple([z.literal("assistant")]).default(["assistant"]),
+    capabilityPacks: agentCapabilitiesSchema,
+    limits: agentLimitsSchema,
   })
   .strict();
 
@@ -30,7 +59,10 @@ export const channelEventSchema = z
   })
   .strict();
 
-export type AgentCreate = z.infer<typeof agentCreateSchema>;
+export type AgentCapability = z.infer<typeof agentCapabilitySchema>;
+export type AgentLimits = z.infer<typeof agentLimitsSchema>;
+export type AgentCreate = z.output<typeof agentCreateSchema>;
+export type AgentCreateInput = z.input<typeof agentCreateSchema>;
 export type ChannelEvent = z.infer<typeof channelEventSchema>;
 export type Provider = z.infer<typeof providerSchema>;
 

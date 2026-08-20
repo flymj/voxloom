@@ -18,13 +18,77 @@ describe("domain boundary", () => {
     expect(paths.workspacesDir).toBe(join(paths.root, "workspaces"));
   });
 
-  test("rejects an Agent capability outside Slice 1", () => {
-    expect(() =>
+  test("defaults a new Agent to assistant-only with unbounded limits", () => {
+    expect(
       agentCreateSchema.parse({
         displayName: "Helper",
         instructions: "Answer briefly.",
         modelId: "openai:gpt-5",
-        capabilityPacks: ["coding"],
+      }),
+    ).toMatchObject({
+      capabilityPacks: ["assistant"],
+      limits: {
+        maxConcurrentTasks: null,
+        maxChildAgentsPerTask: null,
+        maxTaskRuntimeSeconds: null,
+        maxChildRuntimeSeconds: null,
+        maxToolCallsPerTask: null,
+      },
+    });
+  });
+
+  test("accepts assistant and coding as an explicit unique capability set", () => {
+    expect(
+      agentCreateSchema.parse({
+        displayName: "Builder",
+        instructions: "Help the group.",
+        modelId: "openai:gpt-5",
+        capabilityPacks: ["assistant", "coding"],
+        limits: {
+          maxConcurrentTasks: 4,
+          maxChildAgentsPerTask: null,
+          maxTaskRuntimeSeconds: 900,
+          maxChildRuntimeSeconds: null,
+          maxToolCallsPerTask: 200,
+        },
+      }),
+    ).toMatchObject({
+      capabilityPacks: ["assistant", "coding"],
+      limits: {
+        maxConcurrentTasks: 4,
+        maxChildAgentsPerTask: null,
+        maxTaskRuntimeSeconds: 900,
+        maxChildRuntimeSeconds: null,
+        maxToolCallsPerTask: 200,
+      },
+    });
+  });
+
+  test("rejects empty, duplicate, unknown, and invalid Agent authority", () => {
+    const base = {
+      displayName: "Builder",
+      instructions: "Help the group.",
+      modelId: "openai:gpt-5",
+    };
+    expect(() => agentCreateSchema.parse({ ...base, capabilityPacks: [] })).toThrow();
+    expect(() =>
+      agentCreateSchema.parse({ ...base, capabilityPacks: ["coding", "coding"] }),
+    ).toThrow();
+    expect(() =>
+      agentCreateSchema.parse({ ...base, capabilityPacks: ["assistant", "deploy"] }),
+    ).toThrow();
+    for (const invalid of [0, -1, 1.5]) {
+      expect(() =>
+        agentCreateSchema.parse({
+          ...base,
+          limits: { maxConcurrentTasks: invalid },
+        }),
+      ).toThrow();
+    }
+    expect(() =>
+      agentCreateSchema.parse({
+        ...base,
+        limits: { unreviewedLimit: 1 },
       }),
     ).toThrow();
   });

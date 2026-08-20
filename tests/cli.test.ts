@@ -119,6 +119,75 @@ test("initializes and creates two distinct Agents", async () => {
   expect(first.code).toBe(0);
   expect(second.code).toBe(0);
   expect(JSON.parse(first.stdout).agentId).not.toBe(JSON.parse(second.stdout).agentId);
+  expect(JSON.parse(first.stdout)).toMatchObject({
+    capabilityPacks: ["assistant"],
+    limits: {
+      maxConcurrentTasks: null,
+      maxChildAgentsPerTask: null,
+      maxTaskRuntimeSeconds: null,
+      maxChildRuntimeSeconds: null,
+      maxToolCallsPerTask: null,
+    },
+  });
+});
+
+test("creates and revision-updates a coding-capable Agent", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "voxloom-cli-agent-config-"));
+  roots.push(dataDir);
+  const createdResult = await runCli([
+    "--data-dir", dataDir,
+    "agent", "add",
+    "--name", "Builder",
+    "--model", "fixture:model",
+    "--instructions", "Build safely.",
+    "--capabilities", "assistant,coding",
+    "--max-concurrent-tasks", "unbounded",
+    "--max-child-agents", "8",
+    "--json",
+  ]);
+  expect(createdResult.code).toBe(0);
+  const created = JSON.parse(createdResult.stdout) as {
+    agentId: string;
+    revision: number;
+  };
+
+  const updatedResult = await runCli([
+    "--data-dir", dataDir,
+    "agent", "update",
+    "--agent", created.agentId,
+    "--expected-revision", String(created.revision),
+    "--capabilities", "coding",
+    "--max-concurrent-tasks", "4",
+    "--max-child-agents", "unbounded",
+    "--max-task-runtime-seconds", "1200",
+    "--max-child-runtime-seconds", "300",
+    "--max-tool-calls", "500",
+    "--json",
+  ]);
+
+  expect(updatedResult.code).toBe(0);
+  expect(JSON.parse(updatedResult.stdout)).toMatchObject({
+    agentId: created.agentId,
+    capabilityPacks: ["coding"],
+    limits: {
+      maxConcurrentTasks: 4,
+      maxChildAgentsPerTask: null,
+      maxTaskRuntimeSeconds: 1200,
+      maxChildRuntimeSeconds: 300,
+      maxToolCallsPerTask: 500,
+    },
+    revision: 2,
+  });
+
+  const stale = await runCli([
+    "--data-dir", dataDir,
+    "agent", "update",
+    "--agent", created.agentId,
+    "--expected-revision", String(created.revision),
+    "--name", "Stale",
+  ]);
+  expect(stale.code).toBe(2);
+  expect(stale.stderr).toContain("revision conflict");
 });
 
 test("never accepts a ClientSecret command-line flag", async () => {

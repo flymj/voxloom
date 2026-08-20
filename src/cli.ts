@@ -2,6 +2,11 @@ import { mkdirSync } from "node:fs";
 
 import { serveApp } from "./app.ts";
 import { resolvePaths, type VoxLoomPaths } from "./config/paths.ts";
+import type {
+  AgentCapability,
+  AgentCreateInput,
+  AgentLimits,
+} from "./domain.ts";
 import { runDoctor } from "./doctor.ts";
 import { KnowledgeImportService } from "./knowledge/import-service.ts";
 import { KnowledgeRetriever } from "./knowledge/retriever.ts";
@@ -33,8 +38,8 @@ interface ParsedOptions {
 
 const HELP = `Usage:
   voxloom [--data-dir PATH] init [--json]
-  voxloom [--data-dir PATH] agent add --name NAME --model MODEL --instructions TEXT [--json]
-  voxloom [--data-dir PATH] agent list|show|enable|disable [options] [--json]
+  voxloom [--data-dir PATH] agent add --name NAME --model MODEL --instructions TEXT [--capabilities assistant,coding] [limits] [--json]
+  voxloom [--data-dir PATH] agent list|show|update|enable|disable [options] [--json]
   voxloom [--data-dir PATH] channel add --name NAME --client-id ID --robot-code CODE [--json]
   voxloom [--data-dir PATH] channel list|show|enable|disable|status [options] [--json]
   voxloom [--data-dir PATH] channel configure --connection ID [--default-agent ID] [--streaming-card-template-id ID] [--streaming-card-content-key KEY] [--reaction-emotion-id ID --reaction-background-id ID] --expected-revision N [--json]
@@ -118,6 +123,64 @@ function integer(options: ParsedOptions, name: string, requiredValue = true): nu
   return value;
 }
 
+const AGENT_CONFIG_OPTIONS = [
+  "--name",
+  "--model",
+  "--instructions",
+  "--capabilities",
+  "--max-concurrent-tasks",
+  "--max-child-agents",
+  "--max-task-runtime-seconds",
+  "--max-child-runtime-seconds",
+  "--max-tool-calls",
+] as const;
+
+function agentCapabilities(options: ParsedOptions): AgentCapability[] | undefined {
+  const raw = options.values.get("--capabilities");
+  if (raw === undefined) return undefined;
+  const values = raw.split(",").map((item) => item.trim());
+  if (
+    values.length === 0 ||
+    values.some((item) => item !== "assistant" && item !== "coding")
+  ) {
+    throw new Error("--capabilities must contain assistant and/or coding");
+  }
+  return values as AgentCapability[];
+}
+
+function unboundedInteger(
+  options: ParsedOptions,
+  name: string,
+): number | null | undefined {
+  const raw = options.values.get(name);
+  if (raw === undefined) return undefined;
+  if (raw === "unbounded") return null;
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(`${name} must be a positive integer or unbounded`);
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new Error(`${name} must be a positive integer or unbounded`);
+  }
+  return value;
+}
+
+function agentLimits(options: ParsedOptions): Partial<AgentLimits> | undefined {
+  const entries = [
+    ["maxConcurrentTasks", "--max-concurrent-tasks"],
+    ["maxChildAgentsPerTask", "--max-child-agents"],
+    ["maxTaskRuntimeSeconds", "--max-task-runtime-seconds"],
+    ["maxChildRuntimeSeconds", "--max-child-runtime-seconds"],
+    ["maxToolCallsPerTask", "--max-tool-calls"],
+  ] as const;
+  const result: Partial<AgentLimits> = {};
+  for (const [field, option] of entries) {
+    const value = unboundedInteger(options, option);
+    if (value !== undefined) result[field] = value;
+  }
+  return Object.keys(result).length === 0 ? undefined : result;
+}
+
 function success(value: unknown, json: boolean): CliResult {
   return {
     code: 0,
@@ -175,14 +238,18 @@ async function agentCommand(
 ): Promise<CliResult> {
   const action = args[0] ?? "";
   if (action === "add") {
-    const options = parseOptions(args.slice(1), ["--name", "--model", "--instructions"]);
+    const options = parseOptions(args.slice(1), AGENT_CONFIG_OPTIONS);
+    const capabilities = agentCapabilities(options);
+    const limits = agentLimits(options);
+    const input: AgentCreateInput = {
+      displayName: required(options, "--name"),
+      modelId: required(options, "--model"),
+      instructions: required(options, "--instructions"),
+    };
+    if (capabilities !== undefined) input.capabilityPacks = capabilities;
+    if (limits !== undefined) input.limits = limits;
     return success(
-      registry.createAgent({
-        displayName: required(options, "--name"),
-        modelId: required(options, "--model"),
-        instructions: required(options, "--instructions"),
-        capabilityPacks: ["assistant"],
-      }),
+      registry.createAgent(input),
       json,
     );
   }
@@ -194,6 +261,32 @@ async function agentCommand(
     const options = parseOptions(args.slice(1), ["--agent"]);
     return success(
       registry.getAgent(required(options, "--agent")) ?? notFound("Agent"),
+      json,
+    );
+  }
+  if (action === "update") {
+    const options = parseOptions(args.slice(1), [
+      "--agent",
+      "--expected-revision",
+      ...AGENT_CONFIG_OPTIONS,
+    ]);
+    const patch: Partial<AgentCreateInput> = {};
+    const displayName = options.values.get("--name");
+    const modelId = options.values.get("--model");
+    const instructions = options.values.get("--instructions");
+    const capabilities = agentCapabilities(options);
+    const limits = agentLimits(options);
+    if (displayName !== undefined) patch.displayName = displayName;
+    if (modelId !== undefined) patch.modelId = modelId;
+    if (instructions !== undefined) patch.instructions = instructions;
+    if (capabilities !== undefined) patch.capabilityPacks = capabilities;
+    if (limits !== undefined) patch.limits = limits;
+    return success(
+      registry.updateAgent(
+        required(options, "--agent"),
+        integer(options, "--expected-revision")!,
+        patch,
+      ),
       json,
     );
   }

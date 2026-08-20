@@ -164,6 +164,60 @@ describe("registry", () => {
     ).toThrow(RevisionConflictError);
   });
 
+  test("updates an Agent configuration with an immutable revision snapshot", () => {
+    const registry = createRegistry();
+    const created = registry.createAgent({
+      displayName: "A",
+      instructions: "Answer.",
+      modelId: "fixture:model",
+      capabilityPacks: ["assistant"],
+    });
+
+    const updated = registry.updateAgent(created.agentId, created.revision, {
+      displayName: "Builder",
+      instructions: "Answer and code.",
+      modelId: "fixture:builder",
+      capabilityPacks: ["assistant", "coding"],
+      limits: {
+        maxConcurrentTasks: 3,
+        maxChildAgentsPerTask: null,
+        maxTaskRuntimeSeconds: 600,
+        maxChildRuntimeSeconds: 180,
+        maxToolCallsPerTask: null,
+      },
+    });
+
+    expect(created).toMatchObject({
+      displayName: "A",
+      capabilityPacks: ["assistant"],
+      revision: 1,
+    });
+    expect(updated).toMatchObject({
+      displayName: "Builder",
+      instructions: "Answer and code.",
+      modelId: "fixture:builder",
+      capabilityPacks: ["assistant", "coding"],
+      limits: {
+        maxConcurrentTasks: 3,
+        maxChildAgentsPerTask: null,
+        maxTaskRuntimeSeconds: 600,
+        maxChildRuntimeSeconds: 180,
+        maxToolCallsPerTask: null,
+      },
+      revision: 2,
+    });
+    expect(registry.listAgents()).toContainEqual(updated);
+    expect(() =>
+      registry.updateAgent(created.agentId, created.revision, {
+        displayName: "Stale",
+      }),
+    ).toThrow(RevisionConflictError);
+    expect(() =>
+      registry.updateAgent(created.agentId, updated.revision, {}),
+    ).toThrow("Agent update requires at least one field");
+    expect(registry.getAgent(created.agentId)).toEqual(updated);
+  });
+
   test("rebinds without changing workspace identity", () => {
     const registry = createRegistry();
     const firstAgent = registry.createAgent({
