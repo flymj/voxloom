@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   lstatSync,
@@ -17,6 +18,8 @@ const COUNTABLE_TABLES = new Set([
   "static_segments",
   "static_terms",
   "knowledge_queries",
+  "dynamic_candidates",
+  "dynamic_terms",
 ]);
 
 export interface WorkspacePaths {
@@ -62,6 +65,32 @@ export interface ConversationMessageRecord {
   occurredAt: number;
   recordedAt: number;
   expiresAt: number;
+}
+
+export interface DynamicKnowledgeCandidate {
+  candidateId: string;
+  sourceRuntimeRunId: string;
+  title: string;
+  content: string;
+  contentDigest: string;
+  status: "pending" | "active" | "rejected";
+  revision: number;
+  createdAt: number;
+  updatedAt: number;
+  activatedAt: number | null;
+}
+
+interface DynamicCandidateRow {
+  candidate_id: string;
+  source_runtime_run_id: string;
+  title: string;
+  content: string;
+  content_digest: string;
+  status: "pending" | "active" | "rejected";
+  revision: number;
+  created_at: number;
+  updated_at: number;
+  activated_at: number | null;
 }
 
 interface ConversationMessageRow {
@@ -122,6 +151,10 @@ interface WorkspaceMetaRow {
 }
 
 export class WorkspaceIdentityMismatchError extends Error {}
+
+function contentDigest(content: string): string {
+  return createHash("sha256").update(content, "utf8").digest("hex");
+}
 
 function requireUuid(value: string, label: string): string {
   const parsed = idSchema.safeParse(value);
@@ -261,6 +294,24 @@ export class WorkspaceStore {
             selected_segments_json TEXT NOT NULL,
             created_at INTEGER NOT NULL
           );
+          CREATE TABLE IF NOT EXISTS dynamic_candidates(
+            candidate_id TEXT PRIMARY KEY,
+            source_runtime_run_id TEXT NOT NULL UNIQUE,
+            title TEXT NOT NULL,
+            content TEXT NOT NULL,
+            content_digest TEXT NOT NULL,
+            status TEXT NOT NULL CHECK(status IN ('pending','active','rejected')),
+            revision INTEGER NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            activated_at INTEGER
+          );
+          CREATE TABLE IF NOT EXISTS dynamic_terms(
+            candidate_id TEXT NOT NULL REFERENCES dynamic_candidates(candidate_id),
+            term TEXT NOT NULL,
+            PRIMARY KEY(candidate_id,term)
+          );
+          CREATE INDEX IF NOT EXISTS idx_dynamic_term ON dynamic_terms(term);
         `);
         const existing = database
           .query(
@@ -339,13 +390,14 @@ export class WorkspaceStore {
     actorDisplayName: string;
     text: string;
     recordedAt: number;
+    messageType?: string;
   }): void {
     this.#retainMessage({
       ...input,
       messageId: crypto.randomUUID(),
       inboxId: null,
       direction: "assistant",
-      messageType: "text",
+      messageType: input.messageType ?? "text",
       occurredAt: input.recordedAt,
     });
   }
@@ -388,6 +440,142 @@ export class WorkspaceStore {
         .run(now);
       return Number(changed.changes);
     }).immediate();
+  }
+
+  completedAssistantCount(): number {
+    this.#assertOpen();
+    const row = this.#database
+      .query(
+        "SELECT COUNT(*) AS count FROM conversation_messages WHERE direction='assistant' AND message_type='text'",
+      )
+      .get() as { count: number };
+    return Number(row.count);
+  }
+
+  createDynamicCandidate(input: {
+    candidateId: string;
+    sourceRuntimeRunId: string;
+    title: string;
+    content: string;
+    createdAt: number;
+  }): DynamicKnowledgeCandidate {
+    this.#assertOpen();
+    const existing = this.#database
+      .query("SELECT * FROM dynamic_candidates WHERE source_runtime_run_id=?")
+      .get(input.sourceRuntimeRunId) as DynamicCandidateRow | null;
+    if (existing !== null) return this.#dynamicFromRow(existing);
+    this.#database
+      .query(
+        `INSERT INTO dynamic_candidates(
+           candidate_id,source_runtime_run_id,title,content,content_digest,
+           status,revision,created_at,updated_at
+         ) VALUES(?,?,?,?,?,'pending',1,?,?)`,
+      )
+      .run(
+        input.candidateId,
+        input.sourceRuntimeRunId,
+        input.title,
+        input.content,
+        contentDigest(input.content),
+        input.createdAt,
+        input.createdAt,
+      );
+    return this.getDynamicCandidate(input.candidateId)!;
+  }
+
+  getDynamicCandidate(candidateId: string): DynamicKnowledgeCandidate | null {
+    this.#assertOpen();
+    const row = this.#database
+      .query("SELECT * FROM dynamic_candidates WHERE candidate_id=?")
+      .get(candidateId) as DynamicCandidateRow | null;
+    return row === null ? null : this.#dynamicFromRow(row);
+  }
+
+  listDynamicCandidates(): DynamicKnowledgeCandidate[] {
+    this.#assertOpen();
+    return (
+      this.#database
+        .query("SELECT * FROM dynamic_candidates ORDER BY created_at,candidate_id")
+        .all() as DynamicCandidateRow[]
+    ).map((row) => this.#dynamicFromRow(row));
+  }
+
+  updateDynamicCandidate(input: {
+    candidateId: string;
+    expectedRevision: number;
+    title: string;
+    content: string;
+    updatedAt: number;
+  }): DynamicKnowledgeCandidate {
+    this.#assertOpen();
+    const changed = this.#database
+      .query(
+        `UPDATE dynamic_candidates
+         SET title=?,content=?,content_digest=?,revision=revision+1,updated_at=?
+         WHERE candidate_id=? AND revision=? AND status='pending'`,
+      )
+      .run(
+        input.title,
+        input.content,
+        contentDigest(input.content),
+        input.updatedAt,
+        input.candidateId,
+        input.expectedRevision,
+      );
+    if (Number(changed.changes) !== 1) {
+      throw new Error(`dynamic candidate ${input.candidateId} revision conflict`);
+    }
+    return this.getDynamicCandidate(input.candidateId)!;
+  }
+
+  activateDynamicCandidate(input: {
+    candidateId: string;
+    expectedRevision: number;
+    terms: readonly string[];
+    activatedAt: number;
+  }): DynamicKnowledgeCandidate {
+    this.#assertOpen();
+    return this.#database.transaction(() => {
+      const changed = this.#database
+        .query(
+          `UPDATE dynamic_candidates
+           SET status='active',revision=revision+1,updated_at=?,activated_at=?
+           WHERE candidate_id=? AND revision=? AND status='pending'`,
+        )
+        .run(
+          input.activatedAt,
+          input.activatedAt,
+          input.candidateId,
+          input.expectedRevision,
+        );
+      if (Number(changed.changes) !== 1) {
+        throw new Error(`dynamic candidate ${input.candidateId} revision conflict`);
+      }
+      const insert = this.#database.query(
+        "INSERT INTO dynamic_terms(candidate_id,term) VALUES(?,?)",
+      );
+      for (const term of [...new Set(input.terms)]) insert.run(input.candidateId, term);
+      return this.getDynamicCandidate(input.candidateId)!;
+    }).immediate();
+  }
+
+  rejectDynamicCandidate(input: {
+    candidateId: string;
+    expectedRevision: number;
+    updatedAt: number;
+  }): DynamicKnowledgeCandidate {
+    this.#assertOpen();
+    const changed = this.#database
+      .query(
+        `UPDATE dynamic_candidates
+         SET status='rejected',revision=revision+1,updated_at=?
+         WHERE candidate_id=? AND revision=? AND status='pending'`,
+      )
+      .run(input.updatedAt, input.candidateId, input.expectedRevision);
+    if (Number(changed.changes) !== 1) {
+      throw new Error(`dynamic candidate ${input.candidateId} revision conflict`);
+    }
+    return this.getDynamicCandidate(input.candidateId)!;
   }
 
   findStaticBundle(label: string, releaseDigest: string): StaticBundleRecord | null {
@@ -501,7 +689,10 @@ export class WorkspaceStore {
          )`,
       )
       .get() as { count: number };
-    return Number(row.count);
+    const dynamic = this.#database
+      .query("SELECT COUNT(*) AS count FROM dynamic_candidates WHERE status='active'")
+      .get() as { count: number };
+    return Number(row.count) + Number(dynamic.count);
   }
 
   activeStaticBundleRevisions(): Array<{
@@ -510,7 +701,7 @@ export class WorkspaceStore {
     releaseDigest: string;
   }> {
     this.#assertOpen();
-    return (
+    const staticRevisions = (
       this.#database
         .query(
           `SELECT bundle_id,revision,release_digest FROM static_bundles
@@ -526,6 +717,23 @@ export class WorkspaceStore {
       revision: row.revision,
       releaseDigest: row.release_digest,
     }));
+    const dynamicRevisions = (
+      this.#database
+        .query(
+          `SELECT candidate_id,revision,content_digest FROM dynamic_candidates
+           WHERE status='active' ORDER BY candidate_id`,
+        )
+        .all() as Array<{
+        candidate_id: string;
+        revision: number;
+        content_digest: string;
+      }>
+    ).map((row) => ({
+      bundleId: `dynamic:${row.candidate_id}`,
+      revision: row.revision,
+      releaseDigest: row.content_digest,
+    }));
+    return [...staticRevisions, ...dynamicRevisions];
   }
 
   queryStaticCandidates(terms: readonly string[]): StaticCandidateRecord[] {
@@ -561,7 +769,7 @@ export class WorkspaceStore {
       term: string;
       document_frequency: number;
     }>;
-    return rows.map((row) => ({
+    const staticRows = rows.map((row) => ({
       bundleId: row.bundle_id,
       bundleLabel: row.label,
       buildId: row.build_id,
@@ -576,6 +784,39 @@ export class WorkspaceStore {
       term: row.term,
       documentFrequency: row.document_frequency,
     }));
+    const dynamicRows = this.#database
+      .query(
+        `SELECT c.*,t.term,
+           (SELECT COUNT(*) FROM dynamic_terms t2
+            JOIN dynamic_candidates c2 ON c2.candidate_id=t2.candidate_id
+            WHERE t2.term=t.term AND c2.status='active') AS document_frequency
+         FROM dynamic_terms t
+         JOIN dynamic_candidates c ON c.candidate_id=t.candidate_id
+         WHERE c.status='active' AND t.term IN (${placeholders})
+         ORDER BY c.candidate_id,t.term`,
+      )
+      .all(...terms) as Array<DynamicCandidateRow & {
+      term: string;
+      document_frequency: number;
+    }>;
+    return [
+      ...staticRows,
+      ...dynamicRows.map((row) => ({
+        bundleId: `dynamic:${row.candidate_id}`,
+        bundleLabel: "会话积累",
+        buildId: "dynamic:v1",
+        bundleRevision: row.revision,
+        segmentId: row.candidate_id,
+        docId: row.candidate_id,
+        sectionId: "",
+        segmentSet: "dynamic",
+        text: row.content,
+        sourceLocatorJson: JSON.stringify({ kind: "conversation-accumulation" }),
+        contentDigest: row.content_digest,
+        term: row.term,
+        documentFrequency: row.document_frequency,
+      })),
+    ];
   }
 
   recordKnowledgeQuery(input: {
@@ -689,6 +930,21 @@ export class WorkspaceStore {
       segmentCount: row.segment_count,
       importedAt: row.imported_at,
       active: row.active === 1,
+    };
+  }
+
+  #dynamicFromRow(row: DynamicCandidateRow): DynamicKnowledgeCandidate {
+    return {
+      candidateId: row.candidate_id,
+      sourceRuntimeRunId: row.source_runtime_run_id,
+      title: row.title,
+      content: row.content,
+      contentDigest: row.content_digest,
+      status: row.status,
+      revision: row.revision,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      activatedAt: row.activated_at,
     };
   }
 }

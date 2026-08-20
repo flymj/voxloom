@@ -319,3 +319,25 @@ test("retrieval failure is explicit and fail-soft", async () => {
   expect(fixture.runtime.calls[0]?.instructions[1]).toContain("引用材料暂时不可用");
   expect(fixture.runtime.calls[0]?.instructions[1]).not.toContain("sensitive");
 });
+
+test("dynamic knowledge propose and confirm controls never invoke Runtime", async () => {
+  const fixture = makeDispatchFixture();
+  fixture.createDefaultAgent();
+  fixture.acceptDirect("direct-a", "event-question", "故障怎么处理");
+  const dispatcher = new Dispatcher(fixture.dependencies);
+  await dispatcher.tick(1_000);
+
+  fixture.acceptDirect("direct-a", "event-propose", "沉淀一下");
+  await dispatcher.tick(2_000);
+  fixture.acceptDirect("direct-a", "event-confirm", "确认沉淀");
+  await dispatcher.tick(3_000);
+
+  const installation = fixture.registry.findInstallation("dingtalk", "c1", "direct-a")!;
+  const candidates = fixture.workspaceManager.open(installation).listDynamicCandidates();
+  expect(fixture.runtime.calls).toHaveLength(1);
+  expect(candidates).toHaveLength(1);
+  expect(candidates[0]?.status).toBe("active");
+  expect(fixture.channel.sent.map((item) => item.message.text).join("\n")).toContain(
+    "确认",
+  );
+});

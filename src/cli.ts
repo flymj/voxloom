@@ -5,6 +5,7 @@ import { resolvePaths, type VoxLoomPaths } from "./config/paths.ts";
 import { runDoctor } from "./doctor.ts";
 import { KnowledgeImportService } from "./knowledge/import-service.ts";
 import { KnowledgeRetriever } from "./knowledge/retriever.ts";
+import { DynamicKnowledgeService } from "./knowledge/dynamic-service.ts";
 import {
   CredentialStore,
   readInjectedDingTalkSecret,
@@ -42,6 +43,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] conversation unbind --installation ID --expected-revision N [--json]
   voxloom [--data-dir PATH] group ...  # compatibility alias for conversation
   voxloom [--data-dir PATH] knowledge import|list|show|disable|search [options] [--json]
+  voxloom [--data-dir PATH] knowledge candidate list|show|edit|confirm|reject [options] [--json]
   voxloom [--data-dir PATH] workspace status|purge|purge-all [options] [--json]
   voxloom [--data-dir PATH] serve
   voxloom [--data-dir PATH] doctor [--deep] [--json]`;
@@ -402,6 +404,64 @@ async function knowledgeCommand(
   json: boolean,
 ): Promise<CliResult> {
   const action = args[0] ?? "";
+  if (action === "candidate") {
+    const candidateAction = args[1] ?? "";
+    const optionNames = [
+      "--installation",
+      "--candidate",
+      "--title",
+      "--content",
+      "--expected-revision",
+    ];
+    const options = parseOptions(args.slice(2), optionNames);
+    const installation = activeInstallation(
+      registry,
+      required(options, "--installation"),
+    );
+    const store = workspaces.open(installation);
+    const service = new DynamicKnowledgeService(store);
+    if (candidateAction === "list") return success(store.listDynamicCandidates(), json);
+    if (candidateAction === "show") {
+      return success(
+        store.getDynamicCandidate(required(options, "--candidate")) ??
+          notFound("Dynamic candidate"),
+        json,
+      );
+    }
+    if (candidateAction === "edit") {
+      return success(
+        service.edit(
+          required(options, "--candidate"),
+          integer(options, "--expected-revision")!,
+          required(options, "--title"),
+          required(options, "--content"),
+          Date.now(),
+        ),
+        json,
+      );
+    }
+    if (candidateAction === "confirm") {
+      return success(
+        service.confirm(
+          required(options, "--candidate"),
+          integer(options, "--expected-revision")!,
+          Date.now(),
+        ),
+        json,
+      );
+    }
+    if (candidateAction === "reject") {
+      return success(
+        service.reject(
+          required(options, "--candidate"),
+          integer(options, "--expected-revision")!,
+          Date.now(),
+        ),
+        json,
+      );
+    }
+    throw new Error("unknown dynamic candidate command");
+  }
   if (action === "import") {
     const options = parseOptions(args.slice(1), [
       "--installation",

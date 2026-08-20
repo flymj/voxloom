@@ -14,6 +14,7 @@ import {
   WorkspaceKnowledgeContext,
   type KnowledgeContextPort,
 } from "../knowledge/context.ts";
+import { DynamicKnowledgeService } from "../knowledge/dynamic-service.ts";
 import {
   SAFE_FAILURE_CONTENT,
   StreamDelivery,
@@ -260,6 +261,24 @@ export class Dispatcher {
         return;
       }
 
+      if (workspace !== undefined) {
+        const dynamic = new DynamicKnowledgeService(workspace);
+        const control = dynamic.handleControl(event.text, now);
+        if (control.handled) {
+          this.#enqueuePlain(inbox, control.message, now);
+          workspace.retainAssistantMessage({
+            runtimeRunId: `control:${inbox.inboxId}`,
+            actorId: agent.agentId,
+            actorDisplayName: agent.displayName,
+            text: control.message,
+            recordedAt: now,
+            messageType: "control",
+          });
+          this.#registry.completeInbox(inbox.inboxId);
+          return;
+        }
+      }
+
       const connection = this.#registry.getConnection(event.connectionId);
       if (connection === null || !connection.enabled) {
         this.#registry.completeInbox(inbox.inboxId);
@@ -327,6 +346,14 @@ export class Dispatcher {
         text: outboundBody(run).text,
         recordedAt: now,
       });
+      if (workspace !== undefined && run.status === "completed") {
+        new DynamicKnowledgeService(workspace).observeCompletedTurn({
+          sourceRuntimeRunId: run.runtimeRunId,
+          question: event.text,
+          answer: run.resultText,
+          createdAt: now,
+        });
+      }
       const presentation = await delivery.finish(run);
       if (!presentation.presented) this.#enqueueRunResult(inbox, run, now);
       else this.#registry.completeInbox(inbox.inboxId);

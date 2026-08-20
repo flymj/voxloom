@@ -7,7 +7,9 @@ import { join } from "node:path";
 import { AppHost, serveApp } from "../src/app.ts";
 import { runCli } from "../src/cli.ts";
 import { resolvePaths } from "../src/config/paths.ts";
+import { DynamicKnowledgeService } from "../src/knowledge/dynamic-service.ts";
 import { Registry } from "../src/storage/registry.ts";
+import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
 
 const roots: string[] = [];
 
@@ -524,4 +526,45 @@ test("reports workspace status and purges without exposing message content", asy
     "--json",
   ]);
   expect(JSON.parse(purgeAll.stdout)).toMatchObject({ workspaceCount: 1 });
+});
+
+test("edits and confirms a dynamic candidate with revision checks", async () => {
+  const value = knowledgeCliFixture();
+  const paths = resolvePaths(value.dataDir);
+  const registry = Registry.open(paths.registryDb);
+  const installation = registry.getInstallation(value.installationId)!;
+  const manager = new WorkspaceManager(paths.workspacesDir);
+  const candidate = new DynamicKnowledgeService(manager.open(installation)).propose({
+    sourceRuntimeRunId: "run-cli-dynamic",
+    question: "旧标题",
+    answer: "旧内容",
+    createdAt: 1,
+  });
+  manager.close();
+  registry.close();
+
+  const edited = await runCli([
+    "--data-dir", value.dataDir,
+    "knowledge", "candidate", "edit",
+    "--installation", value.installationId,
+    "--candidate", candidate.candidateId,
+    "--title", "新标题",
+    "--content", "动态答案是 silverotter。",
+    "--expected-revision", String(candidate.revision),
+    "--json",
+  ]);
+  const editedCandidate = JSON.parse(edited.stdout) as { revision: number };
+  expect(edited.code).toBe(0);
+  const confirmed = await runCli([
+    "--data-dir", value.dataDir,
+    "knowledge", "candidate", "confirm",
+    "--installation", value.installationId,
+    "--candidate", candidate.candidateId,
+    "--expected-revision", String(editedCandidate.revision),
+    "--json",
+  ]);
+  expect(JSON.parse(confirmed.stdout)).toMatchObject({
+    status: "active",
+    title: "新标题",
+  });
 });
