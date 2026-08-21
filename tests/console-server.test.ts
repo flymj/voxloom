@@ -48,6 +48,11 @@ test("embeds a CSP-compatible localized workbench without persisting its token",
   expect(CONSOLE_JS).toContain("任务已变化，请先核对最新状态");
   expect(CONSOLE_JS).toContain("执行结果");
   expect(CONSOLE_JS).toContain("失败详情");
+  expect(CONSOLE_JS).toContain('const canRetry = task.status === "failed";');
+  expect(CONSOLE_JS).toContain(' : "") + (task.errorText ?');
+  expect(CONSOLE_JS).not.toContain(
+    'task.status === "failed" || task.status === "cancelled"',
+  );
   expect(CONSOLE_JS).toContain('autocomplete: "new-password"');
   for (const view of [
     "overview",
