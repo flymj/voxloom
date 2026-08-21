@@ -13,13 +13,13 @@ shape tests, or screenshots into a real DingTalk claim.
 ## Frozen identities
 
 - VoxLoom evidenced source revision:
-  `2fa5aa60fae31bb6de8da231ed579361cc34cb24`
+  `caf0e3a6ab0b992a7ddbdff4e36315df881305ed`
 - TypeScript Flyclaw Runtime source revision:
   `9df24f7e8c3f3f6462da515c1bce0992443c2965`
 - Runtime `agent-core` tracked-file inventory digest:
   `27f13a648fd6af6a83e360d16eb08d8b65f7d7063a4d2d2c4177d98d4226c6d4`
 - Compiled VoxLoom executable SHA-256:
-  `b2098e53bebac6950edc0f48a1ce66be44a8ffccc9e756cee54d87f741afa99a`
+  `1cf3d180481df7b776155b31ce90ba709c7a5bb985ef95bafea8284032d07bd9`
 - Desktop screenshot SHA-256:
   `d100aa1ba71cc23c41136330ade360c86fbde7b0aa61af9a2f3b384e84d8c0db`
 - Narrow screenshot SHA-256:
@@ -34,7 +34,7 @@ The final compiled deep doctor reported:
 ```text
 binaryMode=compiled
 runtimeMode=in_process
-voxloomSourceRevision=2fa5aa60fae31bb6de8da231ed579361cc34cb24
+voxloomSourceRevision=caf0e3a6ab0b992a7ddbdff4e36315df881305ed
 voxloomSourceDirty=false
 runtimeSourceRevision=9df24f7e8c3f3f6462da515c1bce0992443c2965
 runtimeSourceDirty=false
@@ -55,7 +55,7 @@ From the evidenced clean VoxLoom revision:
 
 ```text
 bun test
-153 passed, 0 failed, 742 expectations, 18 files
+153 passed, 0 failed, 745 expectations, 18 files
 
 bun run typecheck
 passed
@@ -65,10 +65,10 @@ passed; one Bun executable produced
 
 bun run smoke:compiled
 passed
-deep-doctor process-tree samples: 45
+deep-doctor process-tree samples: 43
 deep-doctor forbidden Python/sidecar descendants: 0
 deep-doctor persistent descendants: 0
-sampled transient descendant: (git), one sample
+deep-doctor observed descendants: 0
 console process-tree samples: 12
 console observed descendants: 0
 console forbidden Python/sidecar descendants: 0
@@ -130,7 +130,8 @@ The HTTP gate proves:
 Exact task detail remains the intentional attribution surface. It exposes the
 originating actor and request together with Runtime parents and children,
 events, integration state, completion-notification state, and the exact
-completed result or failure detail.
+completed or partial result and failure detail. When both are present, both are
+shown.
 
 ## Operator workflow evidence
 
@@ -153,6 +154,8 @@ Tests and browser verification covered:
 - aggregate and installation-scoped task views plus exact task detail,
   cancellation, and retry controls;
 - completed and failed task detail displaying escaped result and error text;
+- cancelled task detail displaying both partial result and cancellation reason,
+  without offering the failed-task-only retry operation;
 - enabled stopped and connecting Channels counted as needing attention while
   disabled Channels do not inflate readiness;
 - bounded polling that pauses while hidden, marks stale data, backs off after
