@@ -45,6 +45,9 @@ test("embeds a CSP-compatible localized workbench without persisting its token",
   expect(CONSOLE_JS).not.toMatch(/localStorage|sessionStorage/iu);
   expect(CONSOLE_JS).toContain("history.replaceState");
   expect(CONSOLE_JS).toContain("accept-conflict-revision");
+  expect(CONSOLE_JS).toContain("任务已变化，请先核对最新状态");
+  expect(CONSOLE_JS).toContain("执行结果");
+  expect(CONSOLE_JS).toContain("失败详情");
   expect(CONSOLE_JS).toContain('autocomplete: "new-password"');
   for (const view of [
     "overview",
@@ -148,6 +151,26 @@ test("fails closed on origin, content type, unknown fields, and stale revisions"
   });
   expect(unknown.status).toBe(400);
 
+  const duplicateCapability = await fetch(
+    `${console.origin}/api/admin/v1/agents`,
+    {
+      method: "POST",
+      headers: headers(console.origin),
+      body: JSON.stringify({
+        ...JSON.parse(body),
+        capabilityPacks: ["assistant", "assistant"],
+      }),
+    },
+  );
+  expect(duplicateCapability.status).toBe(400);
+
+  const oversizedName = await fetch(`${console.origin}/api/admin/v1/agents`, {
+    method: "POST",
+    headers: headers(console.origin),
+    body: JSON.stringify({ ...JSON.parse(body), displayName: "x".repeat(121) }),
+  });
+  expect(oversizedName.status).toBe(400);
+
   const createdResponse = await fetch(`${console.origin}/api/admin/v1/agents`, {
     method: "POST",
     headers: headers(console.origin),
@@ -182,7 +205,10 @@ test("fails closed on origin, content type, unknown fields, and stale revisions"
     },
   );
   expect(stale.status).toBe(409);
-  expect(await stale.json()).toMatchObject({ code: "revision_conflict" });
+  expect(await stale.json()).toMatchObject({
+    code: "revision_conflict",
+    currentRevision: created.revision + 1,
+  });
 });
 
 test("accepts a write-only ClientSecret without reflecting it", async () => {
@@ -205,15 +231,20 @@ test("accepts a write-only ClientSecret without reflecting it", async () => {
       clientSecret: secret,
     }),
   });
-  const text = await response.text();
+  const created = await response.json() as Record<string, unknown>;
 
   expect(response.status).toBe(201);
-  expect(text).not.toContain(secret);
+  expect(created).not.toHaveProperty("secretRef");
+  expect(created).not.toHaveProperty("healthDetail");
+  expect(JSON.stringify(created)).not.toContain(secret);
   expect(readFileSync(value.paths.credentialsFile, "utf8")).toContain(secret);
   const channels = await fetch(`${console.origin}/api/admin/v1/channels`, {
     headers: { authorization: "Bearer test-console-token" },
   });
-  expect(await channels.text()).not.toContain(secret);
+  const listed = await channels.json() as Array<Record<string, unknown>>;
+  expect(listed[0]).not.toHaveProperty("secretRef");
+  expect(listed[0]).not.toHaveProperty("healthDetail");
+  expect(JSON.stringify(listed)).not.toContain(secret);
 });
 
 test("exposes revision-checked lifecycle actions", async () => {

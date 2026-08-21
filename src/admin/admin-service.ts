@@ -6,7 +6,10 @@ import type {
   ConversationInstallation,
 } from "../domain.ts";
 import type { CredentialStore } from "../secrets/credential-store.ts";
-import type { Registry } from "../storage/registry.ts";
+import {
+  type Registry,
+  RevisionConflictError,
+} from "../storage/registry.ts";
 import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import { CodingTaskService } from "../coding/task-service.ts";
 import type { CodingTaskStatus } from "../coding/task-model.ts";
@@ -23,6 +26,43 @@ const TASK_STATES = new Set<CodingTaskStatus>([
   "cancelled",
 ]);
 
+export type AdminChannelConnection = Pick<
+  ChannelConnection,
+  | "connectionId"
+  | "provider"
+  | "displayName"
+  | "clientId"
+  | "robotCode"
+  | "secretGeneration"
+  | "enabled"
+  | "revision"
+  | "healthState"
+  | "defaultAgentId"
+  | "streamingCardTemplateId"
+  | "streamingCardContentKey"
+  | "reactionEmotionId"
+  | "reactionBackgroundId"
+>;
+
+function presentChannel(channel: ChannelConnection): AdminChannelConnection {
+  return {
+    connectionId: channel.connectionId,
+    provider: channel.provider,
+    displayName: channel.displayName,
+    clientId: channel.clientId,
+    robotCode: channel.robotCode,
+    secretGeneration: channel.secretGeneration,
+    enabled: channel.enabled,
+    revision: channel.revision,
+    healthState: channel.healthState,
+    defaultAgentId: channel.defaultAgentId,
+    streamingCardTemplateId: channel.streamingCardTemplateId,
+    streamingCardContentKey: channel.streamingCardContentKey,
+    reactionEmotionId: channel.reactionEmotionId,
+    reactionBackgroundId: channel.reactionBackgroundId,
+  };
+}
+
 function notFound(label: string): never {
   throw new Error(`${label} not found`);
 }
@@ -34,6 +74,30 @@ function taskStateFromSchedule(status: string): CodingTaskStatus {
     return status as CodingTaskStatus;
   }
   throw new Error("coding task schedule has an invalid state");
+}
+
+export class AdminRevisionConflictError extends Error {
+  constructor(readonly currentRevision: number) {
+    super("administration revision conflict");
+    this.name = "AdminRevisionConflictError";
+  }
+}
+
+function revisionChecked<T>(
+  operation: () => T,
+  currentRevision: () => number,
+): T {
+  try {
+    return operation();
+  } catch (error) {
+    if (
+      error instanceof RevisionConflictError ||
+      (error instanceof Error && error.message.includes("revision conflict"))
+    ) {
+      throw new AdminRevisionConflictError(currentRevision());
+    }
+    throw error;
+  }
 }
 
 export interface AdminServiceOptions {
@@ -56,6 +120,10 @@ export class AdminService {
   overview() {
     const agents = this.#registry.listAgents();
     const channels = this.#registry.listConnections();
+    const enabledChannels = channels.filter((channel) => channel.enabled);
+    const readyChannels = enabledChannels.filter((channel) =>
+      channel.healthState === "ready"
+    );
     const installations = this.#registry.listInstallations();
     const schedules = this.#registry.listCodingTaskSchedules();
     const taskStates: Record<string, number> = {};
@@ -71,6 +139,8 @@ export class AdminService {
       ? "create_agent"
       : channels.length === 0
         ? "connect_channel"
+        : readyChannels.length === 0
+          ? "review_health"
         : this.#registry.listDiscovered().length === 0
           ? "discover_conversation"
           : installations.length === 0
@@ -83,10 +153,18 @@ export class AdminService {
       },
       channels: {
         total: channels.length,
-        ready: channels.filter((channel) => channel.healthState === "ready").length,
-        degraded: channels.filter((channel) =>
+        enabled: enabledChannels.length,
+        ready: readyChannels.length,
+        stopped: enabledChannels.filter((channel) =>
+          channel.healthState === "stopped"
+        ).length,
+        connecting: enabledChannels.filter((channel) =>
+          channel.healthState === "connecting"
+        ).length,
+        degraded: enabledChannels.filter((channel) =>
           channel.healthState === "degraded"
         ).length,
+        needsAttention: enabledChannels.length - readyChannels.length,
       },
       installations: {
         total: installations.length,
@@ -117,7 +195,10 @@ export class AdminService {
     expectedRevision: number,
     patch: Partial<AgentCreateInput>,
   ): AgentDefinition {
-    return this.#registry.updateAgent(agentId, expectedRevision, patch);
+    return revisionChecked(
+      () => this.#registry.updateAgent(agentId, expectedRevision, patch),
+      () => this.agent(agentId).revision,
+    );
   }
 
   setAgentEnabled(
@@ -125,16 +206,21 @@ export class AdminService {
     enabled: boolean,
     expectedRevision: number,
   ): AgentDefinition {
-    return this.#registry.setAgentEnabled(agentId, enabled, expectedRevision);
+    return revisionChecked(
+      () => this.#registry.setAgentEnabled(agentId, enabled, expectedRevision),
+      () => this.agent(agentId).revision,
+    );
   }
 
-  listChannels(): ChannelConnection[] {
-    return this.#registry.listConnections();
+  listChannels(): AdminChannelConnection[] {
+    return this.#registry.listConnections().map(presentChannel);
   }
 
-  channel(connectionId: string): ChannelConnection {
-    return this.#registry.getConnection(connectionId) ??
-      notFound("Channel connection");
+  channel(connectionId: string): AdminChannelConnection {
+    return presentChannel(
+      this.#registry.getConnection(connectionId) ??
+        notFound("Channel connection"),
+    );
   }
 
   createChannel(input: {
@@ -142,7 +228,7 @@ export class AdminService {
     clientId: string;
     robotCode: string;
     clientSecret: string;
-  }): ChannelConnection {
+  }): AdminChannelConnection {
     if (
       this.#registry.listConnections().some((item) =>
         item.clientId === input.clientId.trim()
@@ -158,14 +244,14 @@ export class AdminService {
       secretRef,
       secret,
     );
-    return this.#registry.createConnection({
+    return presentChannel(this.#registry.createConnection({
       connectionId,
       displayName: input.displayName,
       clientId: input.clientId,
       robotCode: input.robotCode,
       secretRef,
       secretGeneration,
-    });
+    }));
   }
 
   configureChannel(input: {
@@ -176,17 +262,20 @@ export class AdminService {
     streamingCardContentKey: string;
     reactionEmotionId: string | null;
     reactionBackgroundId: string | null;
-  }): ChannelConnection {
-    return this.#registry.configureConnection(
-      input.connectionId,
-      {
-        defaultAgentId: input.defaultAgentId,
-        streamingCardTemplateId: input.streamingCardTemplateId,
-        streamingCardContentKey: input.streamingCardContentKey,
-        reactionEmotionId: input.reactionEmotionId,
-        reactionBackgroundId: input.reactionBackgroundId,
-      },
-      input.expectedRevision,
+  }): AdminChannelConnection {
+    return revisionChecked(
+      () => presentChannel(this.#registry.configureConnection(
+        input.connectionId,
+        {
+          defaultAgentId: input.defaultAgentId,
+          streamingCardTemplateId: input.streamingCardTemplateId,
+          streamingCardContentKey: input.streamingCardContentKey,
+          reactionEmotionId: input.reactionEmotionId,
+          reactionBackgroundId: input.reactionBackgroundId,
+        },
+        input.expectedRevision,
+      )),
+      () => this.channel(input.connectionId).revision,
     );
   }
 
@@ -194,11 +283,14 @@ export class AdminService {
     connectionId: string,
     enabled: boolean,
     expectedRevision: number,
-  ): ChannelConnection {
-    return this.#registry.setConnectionEnabled(
-      connectionId,
-      enabled,
-      expectedRevision,
+  ): AdminChannelConnection {
+    return revisionChecked(
+      () => presentChannel(this.#registry.setConnectionEnabled(
+        connectionId,
+        enabled,
+        expectedRevision,
+      )),
+      () => this.channel(connectionId).revision,
     );
   }
 
@@ -224,16 +316,23 @@ export class AdminService {
     codingWorkspaceId: string | null;
     expectedRevision: number | null;
   }): ConversationInstallation {
-    return this.#registry.bindGroup(
-      input.connectionId,
-      input.conversationId,
-      input.agentId,
-      input.expectedRevision,
-      {
-        agentRevisionPolicy: input.agentRevisionPolicy,
-        pinnedAgentRevision: input.pinnedAgentRevision,
-        codingWorkspaceId: input.codingWorkspaceId,
-      },
+    return revisionChecked(
+      () => this.#registry.bindGroup(
+        input.connectionId,
+        input.conversationId,
+        input.agentId,
+        input.expectedRevision,
+        {
+          agentRevisionPolicy: input.agentRevisionPolicy,
+          pinnedAgentRevision: input.pinnedAgentRevision,
+          codingWorkspaceId: input.codingWorkspaceId,
+        },
+      ),
+      () =>
+        this.#registry.listInstallations().find((installation) =>
+          installation.connectionId === input.connectionId &&
+          installation.conversationId === input.conversationId
+        )?.revision ?? input.expectedRevision ?? 1,
     );
   }
 
@@ -242,13 +341,27 @@ export class AdminService {
     action: "pause" | "resume" | "unbind",
     expectedRevision: number,
   ): ConversationInstallation {
-    if (action === "pause") {
-      return this.#registry.pauseInstallation(installationId, expectedRevision);
-    }
-    if (action === "resume") {
-      return this.#registry.resumeInstallation(installationId, expectedRevision);
-    }
-    return this.#registry.unbindInstallation(installationId, expectedRevision);
+    return revisionChecked(
+      () => {
+        if (action === "pause") {
+          return this.#registry.pauseInstallation(
+            installationId,
+            expectedRevision,
+          );
+        }
+        if (action === "resume") {
+          return this.#registry.resumeInstallation(
+            installationId,
+            expectedRevision,
+          );
+        }
+        return this.#registry.unbindInstallation(
+          installationId,
+          expectedRevision,
+        );
+      },
+      () => this.installation(installationId).revision,
+    );
   }
 
   rebindInstallation(input: {
@@ -259,21 +372,24 @@ export class AdminService {
     pinnedAgentRevision?: number | null;
     codingWorkspaceId?: string | null;
   }): ConversationInstallation {
-    return this.#registry.rebindInstallation(
-      input.installationId,
-      input.agentId,
-      input.expectedRevision,
-      {
-        ...(input.agentRevisionPolicy === undefined
-          ? {}
-          : { agentRevisionPolicy: input.agentRevisionPolicy }),
-        ...(input.pinnedAgentRevision === undefined
-          ? {}
-          : { pinnedAgentRevision: input.pinnedAgentRevision }),
-        ...(input.codingWorkspaceId === undefined
-          ? {}
-          : { codingWorkspaceId: input.codingWorkspaceId }),
-      },
+    return revisionChecked(
+      () => this.#registry.rebindInstallation(
+        input.installationId,
+        input.agentId,
+        input.expectedRevision,
+        {
+          ...(input.agentRevisionPolicy === undefined
+            ? {}
+            : { agentRevisionPolicy: input.agentRevisionPolicy }),
+          ...(input.pinnedAgentRevision === undefined
+            ? {}
+            : { pinnedAgentRevision: input.pinnedAgentRevision }),
+          ...(input.codingWorkspaceId === undefined
+            ? {}
+            : { codingWorkspaceId: input.codingWorkspaceId }),
+        },
+      ),
+      () => this.installation(input.installationId).revision,
     );
   }
 
@@ -298,10 +414,13 @@ export class AdminService {
     enabled: boolean,
     expectedRevision: number,
   ): CodingWorkspaceDefinition {
-    return this.#registry.setCodingWorkspaceEnabled(
-      codingWorkspaceId,
-      enabled,
-      expectedRevision,
+    return revisionChecked(
+      () => this.#registry.setCodingWorkspaceEnabled(
+        codingWorkspaceId,
+        enabled,
+        expectedRevision,
+      ),
+      () => this.codingWorkspace(codingWorkspaceId).revision,
     );
   }
 
@@ -352,9 +471,10 @@ export class AdminService {
     expectedRevision: number;
   }) {
     const installation = this.#activeInstallation(input.installationId);
-    return this.#workspaces.open(installation).disableStaticBundle(
-      input.bundleId,
-      input.expectedRevision,
+    const store = this.#workspaces.open(installation);
+    return revisionChecked(
+      () => store.disableStaticBundle(input.bundleId, input.expectedRevision),
+      () => store.getStaticBundle(input.bundleId)?.revision ?? notFound("Knowledge bundle"),
     );
   }
 
@@ -366,12 +486,18 @@ export class AdminService {
     content: string;
   }) {
     const installation = this.#activeInstallation(input.installationId);
-    return new DynamicKnowledgeService(this.#workspaces.open(installation)).edit(
-      input.candidateId,
-      input.expectedRevision,
-      input.title,
-      input.content,
-      Date.now(),
+    const store = this.#workspaces.open(installation);
+    return revisionChecked(
+      () => new DynamicKnowledgeService(store).edit(
+        input.candidateId,
+        input.expectedRevision,
+        input.title,
+        input.content,
+        Date.now(),
+      ),
+      () =>
+        store.getDynamicCandidate(input.candidateId)?.revision ??
+        notFound("Dynamic candidate"),
     );
   }
 
@@ -381,10 +507,16 @@ export class AdminService {
     expectedRevision: number;
   }) {
     const installation = this.#activeInstallation(input.installationId);
-    return new DynamicKnowledgeService(this.#workspaces.open(installation)).confirm(
-      input.candidateId,
-      input.expectedRevision,
-      Date.now(),
+    const store = this.#workspaces.open(installation);
+    return revisionChecked(
+      () => new DynamicKnowledgeService(store).confirm(
+        input.candidateId,
+        input.expectedRevision,
+        Date.now(),
+      ),
+      () =>
+        store.getDynamicCandidate(input.candidateId)?.revision ??
+        notFound("Dynamic candidate"),
     );
   }
 
@@ -394,10 +526,16 @@ export class AdminService {
     expectedRevision: number;
   }) {
     const installation = this.#activeInstallation(input.installationId);
-    return new DynamicKnowledgeService(this.#workspaces.open(installation)).reject(
-      input.candidateId,
-      input.expectedRevision,
-      Date.now(),
+    const store = this.#workspaces.open(installation);
+    return revisionChecked(
+      () => new DynamicKnowledgeService(store).reject(
+        input.candidateId,
+        input.expectedRevision,
+        Date.now(),
+      ),
+      () =>
+        store.getDynamicCandidate(input.candidateId)?.revision ??
+        notFound("Dynamic candidate"),
     );
   }
 
@@ -454,23 +592,29 @@ export class AdminService {
 
   cancelTask(taskId: string, expectedRevision: number, now = Date.now()) {
     const context = this.#taskContext(taskId);
-    return new CodingTaskService(this.#registry, this.#workspaces)
-      .requestCancellation({
-        installation: context.installation,
-        taskId,
-        expectedRevision,
-        now,
-      });
+    return revisionChecked(
+      () => new CodingTaskService(this.#registry, this.#workspaces)
+        .requestCancellation({
+          installation: context.installation,
+          taskId,
+          expectedRevision,
+          now,
+        }),
+      () => this.#taskContext(taskId).task.revision,
+    );
   }
 
   retryTask(taskId: string, expectedRevision: number, now = Date.now()) {
     const context = this.#taskContext(taskId);
-    return new CodingTaskService(this.#registry, this.#workspaces).requestRetry({
-      installation: context.installation,
-      taskId,
-      expectedRevision,
-      now,
-    });
+    return revisionChecked(
+      () => new CodingTaskService(this.#registry, this.#workspaces).requestRetry({
+        installation: context.installation,
+        taskId,
+        expectedRevision,
+        now,
+      }),
+      () => this.#taskContext(taskId).task.revision,
+    );
   }
 
   #taskContext(taskId: string) {

@@ -94,9 +94,99 @@ test("shares revision-checked Agent and Channel administration without secret re
       displayName: "Company DingTalk",
       secretGeneration: 1,
     });
-    expect(JSON.stringify(value.service.listChannels())).not.toContain(
-      "admin-secret",
+    value.registry.updateConnectionHealth(
+      channel.connectionId,
+      "degraded",
+      "wss://internal.example?accessToken=should-not-leak",
     );
+    for (const publicChannel of [
+      value.service.channel(channel.connectionId),
+      ...value.service.listChannels(),
+    ]) {
+      expect(publicChannel).not.toHaveProperty("secretRef");
+      expect(publicChannel).not.toHaveProperty("healthDetail");
+      expect(JSON.stringify(publicChannel)).not.toContain("should-not-leak");
+      expect(JSON.stringify(publicChannel)).not.toContain("admin-secret");
+    }
+  } finally {
+    value.workspaces.close();
+    value.registry.close();
+  }
+});
+
+test("counts readiness only for enabled Channels and flags every non-ready state", () => {
+  const value = fixture();
+  try {
+    value.service.createAgent({
+      displayName: "Readiness Agent",
+      instructions: "Answer.",
+      modelId: "fixture:model",
+    });
+    const stopped = value.registry.createConnection({
+      connectionId: "stopped-channel",
+      displayName: "Stopped",
+      clientId: "stopped-client",
+      robotCode: "stopped-robot",
+      secretRef: "dingtalk/stopped-channel",
+      secretGeneration: 1,
+    });
+    const disabled = value.registry.createConnection({
+      connectionId: "disabled-channel",
+      displayName: "Disabled",
+      clientId: "disabled-client",
+      robotCode: "disabled-robot",
+      secretRef: "dingtalk/disabled-channel",
+      secretGeneration: 1,
+    });
+    value.registry.updateConnectionHealth(
+      disabled.connectionId,
+      "ready",
+      "connected",
+    );
+    value.registry.setConnectionEnabled(
+      disabled.connectionId,
+      false,
+      disabled.revision,
+    );
+
+    expect(value.service.overview()).toMatchObject({
+      channels: {
+        total: 2,
+        enabled: 1,
+        ready: 0,
+        stopped: 1,
+        connecting: 0,
+        degraded: 0,
+        needsAttention: 1,
+      },
+      nextAction: "review_health",
+    });
+
+    value.registry.updateConnectionHealth(
+      stopped.connectionId,
+      "connecting",
+      "opening stream",
+    );
+    expect(value.service.overview().channels).toMatchObject({
+      ready: 0,
+      stopped: 0,
+      connecting: 1,
+      degraded: 0,
+      needsAttention: 1,
+    });
+
+    value.registry.updateConnectionHealth(
+      stopped.connectionId,
+      "ready",
+      "connected",
+    );
+    expect(value.service.overview().channels).toMatchObject({
+      ready: 1,
+      stopped: 0,
+      connecting: 0,
+      degraded: 0,
+      needsAttention: 0,
+    });
   } finally {
     value.workspaces.close();
     value.registry.close();

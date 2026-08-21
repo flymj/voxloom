@@ -2,6 +2,8 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { assertCompiledProvenance } from "./compiled-provenance.ts";
+
 const root = mkdtempSync(join(tmpdir(), "voxloom-compiled-"));
 process.on("exit", () => rmSync(root, { recursive: true, force: true }));
 const sourceFreeCwd = join(root, "empty");
@@ -29,6 +31,7 @@ const runtimeSourcePackage = realpathSync(
 const runtimeSourceRoot = realpathSync(
   gitValue(runtimeSourcePackage, ["rev-parse", "--show-toplevel"]),
 );
+const expectedVoxLoomRevision = gitValue(projectRoot, ["rev-parse", "HEAD"]);
 const expectedRuntimeRevision = gitValue(runtimeSourceRoot, ["rev-parse", "HEAD"]);
 
 function inspectDescendants(
@@ -138,6 +141,11 @@ if (doctorExit !== 0) {
   throw new Error(stderr || stdout);
 }
 const report = JSON.parse(stdout) as Record<string, unknown>;
+assertCompiledProvenance(
+  report,
+  expectedVoxLoomRevision,
+  expectedRuntimeRevision,
+);
 const runRestartPhase = (phase: "prepare" | "resume"): Record<string, unknown> => {
   const result = Bun.spawnSync(
     [binary, "--data-dir", join(root, "data"), "doctor", "--deep", "--json"],
@@ -162,7 +170,6 @@ const forbiddenDescendants = observed.filter((item) =>
 );
 const persistentDescendants = observed.filter((item) => item.sampleCount >= 10);
 if (
-  report.binaryMode !== "compiled" ||
   report.runtimeMode !== "in_process" ||
   report.runtimePack !== "ready" ||
   report.deepVerticalLoop !== "passed" ||
@@ -183,11 +190,6 @@ if (
   report.restartSeededDurableRunRecovery !== "not_run" ||
   preparedRestart.restartFixturePrepared !== "passed" ||
   resumedRestart.restartSeededDurableRunRecovery !== "passed" ||
-  typeof report.voxloomSourceRevision !== "string" ||
-  report.voxloomSourceRevision === "development" ||
-  typeof report.voxloomSourceDirty !== "boolean" ||
-  typeof report.runtimeSourceDirty !== "boolean" ||
-  report.runtimeSourceRevision !== expectedRuntimeRevision ||
   processTreeSamples < 1 ||
   forbiddenDescendants.length !== 0 ||
   persistentDescendants.length !== 0

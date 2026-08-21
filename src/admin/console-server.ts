@@ -3,14 +3,17 @@ import { mkdirSync } from "node:fs";
 import { z } from "zod";
 
 import type { VoxLoomPaths } from "../config/paths.ts";
-import type { AgentCreateInput } from "../domain.ts";
-import { CredentialStore } from "../secrets/credential-store.ts";
 import {
-  Registry,
-  RevisionConflictError,
-} from "../storage/registry.ts";
+  agentCreateSchema,
+  type AgentCreateInput,
+} from "../domain.ts";
+import { CredentialStore } from "../secrets/credential-store.ts";
+import { Registry } from "../storage/registry.ts";
 import { WorkspaceManager } from "../workspaces/workspace-manager.ts";
-import { AdminService } from "./admin-service.ts";
+import {
+  AdminRevisionConflictError,
+  AdminService,
+} from "./admin-service.ts";
 import {
   CONSOLE_CSS,
   CONSOLE_HTML,
@@ -30,21 +33,6 @@ const SECURITY_HEADERS = {
   "x-frame-options": "DENY",
 } as const;
 
-const nullablePositiveInteger = z.number().int().positive().nullable();
-const limitsSchema = z.object({
-  maxConcurrentTasks: nullablePositiveInteger,
-  maxChildAgentsPerTask: nullablePositiveInteger,
-  maxTaskRuntimeSeconds: nullablePositiveInteger,
-  maxChildRuntimeSeconds: nullablePositiveInteger,
-  maxToolCallsPerTask: nullablePositiveInteger,
-}).strict();
-const agentCreateSchema = z.object({
-  displayName: z.string().trim().min(1).max(200),
-  modelId: z.string().trim().min(1).max(500),
-  instructions: z.string().trim().min(1).max(64_000),
-  capabilityPacks: z.array(z.enum(["assistant", "coding"])).min(1).max(2),
-  limits: limitsSchema.optional(),
-}).strict();
 const agentPatchSchema = agentCreateSchema.partial().extend({
   expectedRevision: z.number().int().positive(),
 }).strict();
@@ -195,8 +183,14 @@ async function handleRequest(
   try {
     return await routeRequest(request, url, admin);
   } catch (error) {
+    if (error instanceof AdminRevisionConflictError) {
+      return jsonResponse(409, {
+        code: "revision_conflict",
+        message: "This item changed. Refresh and review before saving again.",
+        currentRevision: error.currentRevision,
+      });
+    }
     if (
-      error instanceof RevisionConflictError ||
       (error instanceof Error && error.message.includes("revision conflict"))
     ) {
       return jsonResponse(409, {
