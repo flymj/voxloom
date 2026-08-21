@@ -54,6 +54,11 @@ test("embeds a CSP-compatible localized workbench without persisting its token",
     'task.status === "failed" || task.status === "cancelled"',
   );
   expect(CONSOLE_JS).toContain('autocomplete: "new-password"');
+  expect(CONSOLE_JS).toContain("设置已接入的钉钉");
+  expect(CONSOLE_JS).toContain("留空保持现有凭据");
+  expect(CONSOLE_JS).toContain("收到消息时的反应");
+  expect(CONSOLE_JS).toContain("不使用（不影响回答）");
+  expect(CONSOLE_JS).toContain("👀 处理中（先在原消息上点一下）");
   for (const view of [
     "overview",
     "agents",
@@ -252,6 +257,64 @@ test("accepts a write-only ClientSecret without reflecting it", async () => {
   expect(JSON.stringify(listed)).not.toContain(secret);
 });
 
+test("updates an existing DingTalk channel identity from the console", async () => {
+  const value = fixture();
+  const console = await startAdminConsole({
+    paths: value.paths,
+    hostname: "127.0.0.1",
+    port: 0,
+    token: "test-console-token",
+  });
+  stops.push(console.stop);
+  const createdResponse = await fetch(`${console.origin}/api/admin/v1/channels`, {
+    method: "POST",
+    headers: headers(console.origin),
+    body: JSON.stringify({
+      displayName: "旧名称",
+      clientId: "old-client",
+      robotCode: "小强",
+      clientSecret: "old-secret",
+    }),
+  });
+  const created = await createdResponse.json() as {
+    connectionId: string;
+    revision: number;
+    secretGeneration: number;
+  };
+  expect(createdResponse.status).toBe(201);
+  const rotated = "rotated-console-secret";
+  const patchedResponse = await fetch(
+    `${console.origin}/api/admin/v1/channels/${created.connectionId}`,
+    {
+      method: "PATCH",
+      headers: headers(console.origin),
+      body: JSON.stringify({
+        expectedRevision: created.revision,
+        displayName: "绿区钉钉",
+        clientId: "dingexampleappkey",
+        robotCode: "dingexampleappkey",
+        clientSecret: rotated,
+        streamingCardTemplateId: null,
+        streamingCardContentKey: "content",
+        reactionEmotionId: null,
+        reactionBackgroundId: null,
+      }),
+    },
+  );
+  const patched = await patchedResponse.json() as Record<string, unknown>;
+  expect(patchedResponse.status).toBe(200);
+  expect(patched).toMatchObject({
+    displayName: "绿区钉钉",
+    clientId: "dingexampleappkey",
+    robotCode: "dingexampleappkey",
+    secretGeneration: created.secretGeneration + 1,
+  });
+  expect(JSON.stringify(patched)).not.toContain(rotated);
+  expect(JSON.stringify(patched)).not.toContain("old-secret");
+  expect(readFileSync(value.paths.credentialsFile, "utf8")).toContain(rotated);
+  expect(readFileSync(value.paths.credentialsFile, "utf8")).not.toContain("old-secret");
+});
+
 test("exposes revision-checked lifecycle actions", async () => {
   const value = fixture();
   const console = await startAdminConsole({
@@ -402,4 +465,71 @@ test("edits and confirms installation-scoped knowledge through the API", async (
     body: JSON.stringify({ expectedRevision: edited.revision }),
   });
   expect(stale.status).toBe(409);
+});
+
+test("returns the knowledge import failure instead of a generic error", async () => {
+  const value = fixture();
+  const registry = Registry.open(value.paths.registryDb);
+  const workspaces = new WorkspaceManager(value.paths.workspacesDir);
+  const admin = new AdminService({
+    registry,
+    workspaces,
+    credentials: CredentialStore.open(value.paths.credentialsFile),
+  });
+  const agent = admin.createAgent({
+    displayName: "Import Agent",
+    modelId: "fixture:model",
+    instructions: "Answer.",
+  });
+  registry.createConnection({
+    connectionId: "import-channel",
+    displayName: "DingTalk",
+    clientId: "import-client",
+    robotCode: "import-robot",
+    secretRef: "dingtalk/import-channel",
+    secretGeneration: 1,
+  });
+  registry.discover({
+    provider: "dingtalk",
+    connectionId: "import-channel",
+    conversationId: "import-group",
+    conversationKind: "group",
+    displayName: "Import group",
+    seenAt: 1,
+  });
+  const installation = admin.bindInstallation({
+    connectionId: "import-channel",
+    conversationId: "import-group",
+    agentId: agent.agentId,
+    agentRevisionPolicy: "follow_latest",
+    pinnedAgentRevision: null,
+    codingWorkspaceId: null,
+    expectedRevision: null,
+  });
+  workspaces.close();
+  registry.close();
+
+  const console = await startAdminConsole({
+    paths: value.paths,
+    hostname: "127.0.0.1",
+    port: 0,
+    token: "test-console-token",
+  });
+  stops.push(console.stop);
+  const response = await fetch(
+    `${console.origin}/api/admin/v1/installations/${installation.installationId}/knowledge/import`,
+    {
+      method: "POST",
+      headers: headers(console.origin),
+      body: JSON.stringify({
+        label: "手册",
+        releaseDir: join(value.root, "missing-release"),
+      }),
+    },
+  );
+  expect(response.status).toBe(400);
+  expect(await response.json()).toEqual({
+    code: "request_failed",
+    message: "KnowLoom release root must be a directory",
+  });
 });

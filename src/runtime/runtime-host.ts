@@ -267,6 +267,20 @@ export class RuntimeHost implements CodingRuntimePort {
     };
   }
 
+  // Model configuration face for the administration console. Only the
+  // runtime.config.* namespace is reachable so administration can never
+  // submit runs or touch coding sessions through this handle.
+  async config(
+    method: string,
+    params: Record<string, unknown> = {},
+  ): Promise<Record<string, unknown>> {
+    if (this.#closed) throw new Error("VoxLoom RuntimeHost is closed");
+    if (!method.startsWith("runtime.config.")) {
+      throw new Error("Runtime configuration dispatch only accepts runtime.config methods");
+    }
+    return await this.#dispatchResult(method, params);
+  }
+
   async run(
     input: GenericRunInput,
     options: RuntimeRunOptions = {},

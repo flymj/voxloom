@@ -1115,6 +1115,10 @@ export class Registry {
     connectionId: string,
     configuration: {
       defaultAgentId: string | null;
+      displayName?: string;
+      clientId?: string;
+      robotCode?: string;
+      secretGeneration?: number;
       streamingCardTemplateId: string | null;
       streamingCardContentKey: string;
       reactionEmotionId?: string | null;
@@ -1128,6 +1132,14 @@ export class Registry {
       const contentKey = configuration.streamingCardContentKey.trim();
       const current = this.getConnection(connectionId);
       if (current === null) throw new Error(`connection ${connectionId} not found`);
+      const displayName =
+        configuration.displayName === undefined
+          ? current.displayName
+          : configuration.displayName.trim();
+      const clientId =
+        configuration.clientId === undefined
+          ? current.clientId
+          : configuration.clientId.trim();
       const reactionEmotionId =
         configuration.reactionEmotionId === undefined
           ? current.reactionEmotionId
@@ -1136,6 +1148,36 @@ export class Registry {
         configuration.reactionBackgroundId === undefined
           ? current.reactionBackgroundId
           : configuration.reactionBackgroundId?.trim() || null;
+      const robotCode =
+        configuration.robotCode === undefined
+          ? current.robotCode
+          : configuration.robotCode.trim();
+      const secretGeneration =
+        configuration.secretGeneration === undefined
+          ? current.secretGeneration
+          : configuration.secretGeneration;
+      if (displayName === "" || displayName.length > 200) {
+        throw new Error("invalid DingTalk connection name");
+      }
+      if (clientId === "" || clientId.length > 500) {
+        throw new Error("invalid DingTalk ClientID");
+      }
+      if (
+        this.listConnections().some((item) =>
+          item.clientId === clientId && item.connectionId !== connectionId
+        )
+      ) {
+        throw new Error("DingTalk ClientID already exists");
+      }
+      if (robotCode === "" || robotCode.length > 500) {
+        throw new Error("invalid DingTalk robot code");
+      }
+      if (
+        !Number.isInteger(secretGeneration) ||
+        secretGeneration < 1
+      ) {
+        throw new Error("invalid DingTalk credential generation");
+      }
       if (!/^[A-Za-z][A-Za-z0-9_.-]{0,99}$/.test(contentKey)) {
         throw new Error("invalid streaming card content key");
       }
@@ -1162,12 +1204,17 @@ export class Registry {
       const changed = this.db
         .query(
           `UPDATE connections
-           SET default_agent_id=?,streaming_card_template_id=?,
+           SET display_name=?,client_id=?,robot_code=?,secret_generation=?,
+               default_agent_id=?,streaming_card_template_id=?,
                streaming_card_content_key=?,reaction_emotion_id=?,
                reaction_background_id=?,revision=revision+1,updated_at=?
            WHERE connection_id=? AND revision=?`,
         )
         .run(
+          displayName,
+          clientId,
+          robotCode,
+          secretGeneration,
           defaultAgentId,
           templateId,
           contentKey,
@@ -1182,6 +1229,10 @@ export class Registry {
       }
       const connection = this.getConnection(connectionId)!;
       this.audit("connection.configure", "connection", connectionId, {
+        displayName,
+        clientId,
+        robotCode,
+        secretGeneration,
         defaultAgentId,
         hasStreamingCardTemplate: templateId !== null,
         streamingCardContentKey: contentKey,

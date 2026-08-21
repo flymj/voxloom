@@ -5,6 +5,12 @@ import type {
   CodingWorkspaceDefinition,
   ConversationInstallation,
 } from "../domain.ts";
+import type { VoxLoomPaths } from "../config/paths.ts";
+import {
+  readSettings,
+  writeSettings,
+  type VoxLoomSettings,
+} from "../config/settings.ts";
 import type { CredentialStore } from "../secrets/credential-store.ts";
 import {
   type Registry,
@@ -13,8 +19,21 @@ import {
 import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import { CodingTaskService } from "../coding/task-service.ts";
 import type { CodingTaskStatus } from "../coding/task-model.ts";
+import {
+  runDingTalkSmoke,
+  type DingTalkSmokeInput,
+  type DingTalkSmokeResult,
+} from "../channels/dingtalk/smoke.ts";
 import { DynamicKnowledgeService } from "../knowledge/dynamic-service.ts";
 import { KnowledgeImportService } from "../knowledge/import-service.ts";
+import {
+  KnowLoomBridge,
+  listKnowLoomKbReleases,
+  type KnowLoomKbList,
+  type KnowLoomQueryInput,
+  type KnowLoomRelease,
+  type KnowLoomStatus,
+} from "../knowledge/knowloom-bridge.ts";
 import { KnowledgeRetriever } from "../knowledge/retriever.ts";
 
 const TASK_STATES = new Set<CodingTaskStatus>([
@@ -104,17 +123,49 @@ export interface AdminServiceOptions {
   registry: Registry;
   workspaces: WorkspaceManager;
   credentials: CredentialStore;
+  // Optional faces wired by hosts that can reach them: the console provides
+  // all three; CLI commands that never touch them may omit them.
+  paths?: VoxLoomPaths;
+  runtimeConfig?: RuntimeConfigDispatch;
+  knowloomBridgeFactory?: KnowLoomBridgeFactory;
+  dingTalkSmoke?: (input: DingTalkSmokeInput) => Promise<DingTalkSmokeResult>;
 }
+
+export type RuntimeConfigDispatch = (
+  method: string,
+  params?: Record<string, unknown>,
+) => Promise<Record<string, unknown>>;
+
+export interface KnowLoomBridgePort {
+  readonly endpoint: string;
+  status(): Promise<KnowLoomStatus>;
+  listKbs(): Promise<KnowLoomKbList>;
+  query(input: KnowLoomQueryInput): Promise<string>;
+  search(input: KnowLoomQueryInput): Promise<string>;
+}
+
+export type KnowLoomBridgeFactory = (endpoint: string) => KnowLoomBridgePort;
 
 export class AdminService {
   readonly #registry: Registry;
   readonly #workspaces: WorkspaceManager;
   readonly #credentials: CredentialStore;
+  readonly #paths: VoxLoomPaths | null;
+  readonly #runtimeConfig: RuntimeConfigDispatch | null;
+  readonly #knowloomBridgeFactory: KnowLoomBridgeFactory;
+  readonly #dingTalkSmoke: (input: DingTalkSmokeInput) => Promise<DingTalkSmokeResult>;
+  #knowloomBridge: KnowLoomBridgePort | null = null;
 
   constructor(options: AdminServiceOptions) {
     this.#registry = options.registry;
     this.#workspaces = options.workspaces;
     this.#credentials = options.credentials;
+    this.#paths = options.paths ?? null;
+    this.#runtimeConfig = options.runtimeConfig ?? null;
+    this.#knowloomBridgeFactory =
+      options.knowloomBridgeFactory ??
+      ((endpoint) => new KnowLoomBridge({ endpoint }));
+    this.#dingTalkSmoke = options.dingTalkSmoke ?? runDingTalkSmoke;
   }
 
   overview() {
@@ -257,17 +308,36 @@ export class AdminService {
   configureChannel(input: {
     connectionId: string;
     expectedRevision: number;
-    defaultAgentId: string | null;
+    displayName?: string;
+    clientId?: string;
+    robotCode?: string;
+    clientSecret?: string;
     streamingCardTemplateId: string | null;
     streamingCardContentKey: string;
     reactionEmotionId: string | null;
     reactionBackgroundId: string | null;
   }): AdminChannelConnection {
+    const currentConnection = this.#registry.getConnection(input.connectionId) ??
+      notFound("Channel connection");
+    const current = presentChannel(currentConnection);
+    const clientSecret = input.clientSecret?.trim() ?? "";
+    const secretGeneration = clientSecret === ""
+      ? current.secretGeneration
+      : this.#credentials.putDingTalkSecret(
+          currentConnection.secretRef,
+          clientSecret,
+        );
     return revisionChecked(
       () => presentChannel(this.#registry.configureConnection(
         input.connectionId,
         {
-          defaultAgentId: input.defaultAgentId,
+          // Delivery configuration stays independent from Agent binding:
+          // the stored default Agent is preserved verbatim here.
+          defaultAgentId: current.defaultAgentId,
+          displayName: input.displayName ?? current.displayName,
+          clientId: input.clientId ?? current.clientId,
+          robotCode: input.robotCode ?? current.robotCode,
+          secretGeneration,
           streamingCardTemplateId: input.streamingCardTemplateId,
           streamingCardContentKey: input.streamingCardContentKey,
           reactionEmotionId: input.reactionEmotionId,
@@ -277,6 +347,67 @@ export class AdminService {
       )),
       () => this.channel(input.connectionId).revision,
     );
+  }
+
+  setChannelDefaultAgent(input: {
+    connectionId: string;
+    expectedRevision: number;
+    defaultAgentId: string | null;
+  }): AdminChannelConnection {
+    const current = this.channel(input.connectionId);
+    return revisionChecked(
+      () => presentChannel(this.#registry.configureConnection(
+        input.connectionId,
+        {
+          defaultAgentId: input.defaultAgentId,
+          streamingCardTemplateId: current.streamingCardTemplateId,
+          streamingCardContentKey: current.streamingCardContentKey,
+          reactionEmotionId: current.reactionEmotionId,
+          reactionBackgroundId: current.reactionBackgroundId,
+        },
+        input.expectedRevision,
+      )),
+      () => this.channel(input.connectionId).revision,
+    );
+  }
+
+  async smokeTestChannel(input: {
+    connectionId: string;
+    conversationId: string | null;
+    userId: string | null;
+  }): Promise<DingTalkSmokeResult> {
+    const connection = this.#registry.getConnection(input.connectionId) ??
+      notFound("Channel connection");
+    const conversationId = input.conversationId?.trim() || null;
+    const userId = input.userId?.trim() || null;
+    if ((conversationId === null) === (userId === null)) {
+      throw new Error("smoke test needs exactly one of conversationId or userId");
+    }
+    let target: DingTalkSmokeInput["target"];
+    if (conversationId !== null) {
+      const discovered = this.#registry.listDiscovered().find((item) =>
+        item.connectionId === input.connectionId &&
+        item.conversationId === conversationId
+      );
+      if (discovered === undefined) {
+        throw new Error("smoke test conversation was not discovered on this connection");
+      }
+      target = { kind: "group", conversationId };
+    } else {
+      target = { kind: "direct", userId: userId! };
+    }
+    const credential = this.#credentials.getDingTalkSecret(connection.secretRef);
+    if (credential.generation !== connection.secretGeneration) {
+      throw new Error("DingTalk credential generation mismatch");
+    }
+    return await this.#dingTalkSmoke({
+      connection: {
+        clientId: connection.clientId,
+        robotCode: connection.robotCode,
+      },
+      clientSecret: credential.value,
+      target,
+    });
   }
 
   setChannelEnabled(
@@ -615,6 +746,149 @@ export class AdminService {
       }),
       () => this.#taskContext(taskId).task.revision,
     );
+  }
+
+  // -------------------------------------------------------------------
+  // KnowLoom knowledge source (system catalog + MCP query capability).
+
+  settings(): VoxLoomSettings {
+    return readSettings(this.#requirePaths());
+  }
+
+  updateSettings(patch: { knowloomMcpUrl?: string | undefined }): VoxLoomSettings {
+    const next = writeSettings(this.#requirePaths(), patch);
+    this.#knowloomBridge = null;
+    return next;
+  }
+
+  async knowloomStatus(): Promise<KnowLoomStatus> {
+    return await this.#knowloom().status();
+  }
+
+  async knowloomKbs(): Promise<KnowLoomKbList> {
+    return await this.#knowloom().listKbs();
+  }
+
+  async knowloomQuery(
+    input: KnowLoomQueryInput & { retrievalOnly?: boolean | undefined },
+  ): Promise<{
+    kb: string;
+    question: string;
+    markdown: string;
+  }> {
+    const bridge = this.#knowloom();
+    const markdown = input.retrievalOnly === true
+      ? await bridge.search(input)
+      : await bridge.query(input);
+    return { kb: input.kb, question: input.question, markdown };
+  }
+
+  knowloomKbReleases(kbPath: string): KnowLoomRelease[] {
+    const path = kbPath.trim();
+    if (path === "" || !path.startsWith("/")) {
+      throw new Error("KnowLoom KB path must be an absolute directory");
+    }
+    return listKnowLoomKbReleases(path);
+  }
+
+  // -------------------------------------------------------------------
+  // Runtime model configuration (providers, catalog, discovery, testing).
+
+  async modelConfig(): Promise<Record<string, unknown>> {
+    const result = await this.#requireRuntimeConfig()("runtime.config.get");
+    const config = result.config;
+    if (typeof config !== "object" || config === null || Array.isArray(config)) {
+      throw new Error("Runtime returned an invalid model configuration");
+    }
+    return config as Record<string, unknown>;
+  }
+
+  async upsertModelProvider(input: {
+    providerId: string;
+    label: string;
+    baseUrl: string;
+    apiKey: string;
+    apiFormat: string;
+  }): Promise<Record<string, unknown>> {
+    return await this.#requireRuntimeConfig()("runtime.config.upsert_provider", {
+      provider_id: input.providerId,
+      label: input.label,
+      base_url: input.baseUrl,
+      api_key: input.apiKey,
+      api_format: input.apiFormat,
+    });
+  }
+
+  async deleteModelProvider(providerId: string): Promise<Record<string, unknown>> {
+    return await this.#requireRuntimeConfig()("runtime.config.delete_provider", {
+      provider_id: providerId,
+    });
+  }
+
+  async discoverProviderModels(providerId: string): Promise<Record<string, unknown>> {
+    return await this.#requireRuntimeConfig()(
+      "runtime.config.discover_provider_models",
+      { provider_id: providerId },
+    );
+  }
+
+  async importProviderModels(
+    providerId: string,
+    refresh: boolean,
+  ): Promise<Record<string, unknown>> {
+    return await this.#requireRuntimeConfig()(
+      "runtime.config.import_provider_models",
+      { provider_id: providerId, refresh },
+    );
+  }
+
+  async upsertModel(input: {
+    modelId: string;
+    providerId: string;
+    upstreamModel: string;
+    label: string;
+  }): Promise<Record<string, unknown>> {
+    return await this.#requireRuntimeConfig()("runtime.config.upsert_model", {
+      model_id: input.modelId,
+      provider_id: input.providerId,
+      upstream_model: input.upstreamModel,
+      label: input.label,
+      capabilities: ["text_generation"],
+    });
+  }
+
+  async deleteModel(modelId: string): Promise<Record<string, unknown>> {
+    return await this.#requireRuntimeConfig()("runtime.config.delete_model", {
+      model_id: modelId,
+    });
+  }
+
+  async testModel(modelId: string): Promise<Record<string, unknown>> {
+    return await this.#requireRuntimeConfig()("runtime.config.test_model", {
+      model_id: modelId,
+    });
+  }
+
+  #knowloom(): KnowLoomBridgePort {
+    const endpoint = this.settings().knowloomMcpUrl;
+    if (this.#knowloomBridge === null || this.#knowloomBridge.endpoint !== endpoint) {
+      this.#knowloomBridge = this.#knowloomBridgeFactory(endpoint);
+    }
+    return this.#knowloomBridge;
+  }
+
+  #requirePaths(): VoxLoomPaths {
+    if (this.#paths === null) {
+      throw new Error("administration settings are unavailable in this host");
+    }
+    return this.#paths;
+  }
+
+  #requireRuntimeConfig(): RuntimeConfigDispatch {
+    if (this.#runtimeConfig === null) {
+      throw new Error("Runtime model configuration is unavailable in this host");
+    }
+    return this.#runtimeConfig;
   }
 
   #taskContext(taskId: string) {

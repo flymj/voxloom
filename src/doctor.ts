@@ -1101,7 +1101,7 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
         senderDisplayName: item.senderId,
         mentioned: false,
         messageType: "text",
-        text: `doctor direct question ${offset}`,
+        text: `doctor direct question ${offset} 是什么`,
         occurredAt,
         receivedAt: occurredAt,
       }).inboxId);
@@ -1271,17 +1271,15 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
           .get(
             `${seededDirectInstallations[1]!.installationId}:foreground:${seededDirectInstallations[1]!.revision}`,
           )?.[1]
-          ?.includes("amberdoctor") === false,
+          ?.includes("amberdoctor") !== true,
       retainedPerDirect:
         seededDirectInstallations.every(
           (installation) =>
             workspaces.open(installation).count("conversation_messages") === 2,
         ),
       queryTracePerDirect:
-        seededDirectInstallations.every(
-          (installation) =>
-            workspaces.open(installation).count("knowledge_queries") === 1,
-        ),
+        workspaces.open(seededDirectInstallations[0]!).count("knowledge_queries") === 1 &&
+        workspaces.open(seededDirectInstallations[1]!).count("knowledge_queries") === 0,
     };
     if (Object.values(deepChecks).some((passed) => !passed)) {
       const runs = inboxIds.map((inboxId) => registry.getRun(inboxId));

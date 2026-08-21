@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
+  existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -154,7 +155,23 @@ test("rejects unsafe inventory paths without writing outside the workspace", () 
   }
 });
 
-test("rejects source roots and payloads that are symlinks", () => {
+test("ignores extra sidecar files such as traces and does not copy them", () => {
+  const value = fixture();
+  try {
+    mkdirSync(join(value.release, "traces"));
+    writeFileSync(join(value.release, "traces", "build_events.jsonl"), "sidecar\n");
+    writeFileSync(join(value.release, "untracked.txt"), "extra");
+    const imported = value.service.import({ releaseDir: value.release, label: "with-sidecars" });
+    expect(imported.segmentCount).toBe(1);
+    expect(existsSync(join(imported.releasePath, "store", "segments.jsonl"))).toBe(true);
+    expect(existsSync(join(imported.releasePath, "traces", "build_events.jsonl"))).toBe(false);
+    expect(existsSync(join(imported.releasePath, "untracked.txt"))).toBe(false);
+  } finally {
+    value.store.close();
+  }
+});
+
+test("rejects source roots and declared payloads that are symlinks", () => {
   const value = fixture();
   try {
     const linkedRoot = join(value.base, "linked-release");
@@ -165,7 +182,8 @@ test("rejects source roots and payloads that are symlinks", () => {
 
     const target = join(value.base, "target.txt");
     writeFileSync(target, "payload");
-    symlinkSync(target, join(value.release, "linked.txt"));
+    rmSync(join(value.release, "runtime_manifest.json"));
+    symlinkSync(target, join(value.release, "runtime_manifest.json"));
     expect(() => value.service.import({ releaseDir: value.release, label: "linked-file" })).toThrow(
       "symlink",
     );
@@ -174,11 +192,11 @@ test("rejects source roots and payloads that are symlinks", () => {
   }
 });
 
-test("rejects inventory, checksum, and runtime build identity mismatches", () => {
+test("rejects missing inventory, checksum, and runtime build identity mismatches", () => {
   for (const kind of ["inventory", "checksum", "build"] as const) {
     const value = fixture();
     try {
-      if (kind === "inventory") writeFileSync(join(value.release, "untracked.txt"), "extra");
+      if (kind === "inventory") rmSync(join(value.release, "store", "segments.jsonl"));
       if (kind === "checksum") writeFileSync(join(value.release, "runtime_manifest.json"), "tampered");
       if (kind === "build") {
         writeRelease(value.release, { runtimeBuildId: "other-build" });

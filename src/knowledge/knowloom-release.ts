@@ -1,9 +1,5 @@
 import { createHash } from "node:crypto";
-import {
-  lstatSync,
-  readFileSync,
-  readdirSync,
-} from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { z } from "zod";
@@ -80,39 +76,52 @@ function safePayloadPath(value: string): string {
   return value;
 }
 
+function lstatOrNull(path: string): ReturnType<typeof lstatSync> | null {
+  try {
+    return lstatSync(path);
+  } catch {
+    return null;
+  }
+}
+
 function regularFile(path: string, label: string): Buffer {
-  const metadata = lstatSync(path);
+  const metadata = lstatOrNull(path);
+  if (metadata == null) throw new Error(`${label} is missing`);
   if (metadata.isSymbolicLink()) throw new Error(`${label} must not be a symlink`);
   if (!metadata.isFile()) throw new Error(`${label} must be a regular file`);
   return readFileSync(path);
 }
 
-function inventory(root: string): Map<string, { bytes: Buffer; size: number }> {
-  const files = new Map<string, { bytes: Buffer; size: number }>();
+// Only files listed in payload_checksums are part of the release identity.
+// KnowLoom build directories commonly contain extra sidecar files such as
+// traces/build_events.jsonl; those must not fail verification and are not copied.
+function declaredPayloads(
+  root: string,
+  expected: ReadonlyMap<string, string>,
+): Map<string, Buffer> {
+  if (expected.size > MAX_RELEASE_FILES) {
+    throw new Error("KnowLoom release file limit exceeded");
+  }
+  const files = new Map<string, Buffer>();
   let totalBytes = 0;
-  const visit = (directory: string, prefix: string): void => {
-    for (const name of readdirSync(directory).sort()) {
-      const relative = prefix === "" ? name : `${prefix}/${name}`;
-      const path = join(directory, name);
-      const metadata = lstatSync(path);
-      if (metadata.isSymbolicLink()) {
+  for (const relative of [...expected.keys()].sort()) {
+    const path = join(root, ...relative.split("/"));
+    let bytes: Buffer;
+    try {
+      bytes = regularFile(path, `KnowLoom payload ${relative}`);
+    } catch (error) {
+      if (error instanceof Error && error.message.includes("must not be a symlink")) {
         throw new Error(`KnowLoom release payload must not be a symlink: ${relative}`);
       }
-      if (metadata.isDirectory()) {
-        visit(path, relative);
-        continue;
-      }
-      if (!metadata.isFile()) {
+      if (error instanceof Error && error.message.includes("must be a regular file")) {
         throw new Error(`KnowLoom release payload must be a regular file: ${relative}`);
       }
-      if (relative === "release_manifest.json") continue;
-      if (files.size >= MAX_RELEASE_FILES) throw new Error("KnowLoom release file limit exceeded");
-      totalBytes += metadata.size;
-      if (totalBytes > MAX_RELEASE_BYTES) throw new Error("KnowLoom release byte limit exceeded");
-      files.set(relative, { bytes: readFileSync(path), size: metadata.size });
+      throw new Error("KnowLoom release inventory mismatch");
     }
-  };
-  visit(root, "");
+    totalBytes += bytes.length;
+    if (totalBytes > MAX_RELEASE_BYTES) throw new Error("KnowLoom release byte limit exceeded");
+    files.set(relative, bytes);
+  }
   return files;
 }
 
@@ -156,7 +165,8 @@ function parseSegments(bytes: Buffer): VerifiedSegment[] {
 }
 
 export function verifyKnowLoomRelease(sourceDir: string): VerifiedKnowLoomRelease {
-  const rootMetadata = lstatSync(sourceDir);
+  const rootMetadata = lstatOrNull(sourceDir);
+  if (rootMetadata == null) throw new Error("KnowLoom release root must be a directory");
   if (rootMetadata.isSymbolicLink()) throw new Error("KnowLoom release root must not be a symlink");
   if (!rootMetadata.isDirectory()) throw new Error("KnowLoom release root must be a directory");
   const manifestBytes = regularFile(
@@ -184,21 +194,15 @@ export function verifyKnowLoomRelease(sourceDir: string): VerifiedKnowLoomReleas
   if (!expected.has("runtime_manifest.json") || !expected.has("store/segments.jsonl")) {
     throw new Error("KnowLoom release inventory lacks required payloads");
   }
-  const actual = inventory(sourceDir);
-  if (
-    actual.size !== expected.size ||
-    [...actual.keys()].some((path) => !expected.has(path))
-  ) {
-    throw new Error("KnowLoom release inventory mismatch");
-  }
+  const actual = declaredPayloads(sourceDir, expected);
   for (const [path, expectedDigest] of expected) {
     const file = actual.get(path);
-    if (file === undefined || sha256(file.bytes) !== expectedDigest) {
+    if (file === undefined || sha256(file) !== expectedDigest) {
       throw new Error(`KnowLoom release checksum mismatch: ${path}`);
     }
   }
   const runtime = runtimeManifestSchema.safeParse(
-    JSON.parse(actual.get("runtime_manifest.json")!.bytes.toString("utf8")),
+    JSON.parse(actual.get("runtime_manifest.json")!.toString("utf8")),
   );
   if (!runtime.success || runtime.data.build_id !== parsed.data.build_id) {
     throw new Error("KnowLoom runtime build id does not match the release");
@@ -209,6 +213,6 @@ export function verifyKnowLoomRelease(sourceDir: string): VerifiedKnowLoomReleas
     createdAt: parsed.data.created_at,
     releaseDigest: sha256(manifestBytes),
     payloadChecksums: Object.freeze({ ...parsed.data.payload_checksums }),
-    segments: parseSegments(actual.get("store/segments.jsonl")!.bytes),
+    segments: parseSegments(actual.get("store/segments.jsonl")!),
   };
 }

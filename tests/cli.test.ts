@@ -401,7 +401,9 @@ test("configures a default Agent and streaming card with revision checks", async
     "--data-dir", dataDir,
     "channel", "configure",
     "--connection", connection.connectionId,
-    "--default-agent", agent.agentId,
+    "--name", "Renamed DingTalk",
+    "--client-id", "configure-app-updated",
+    "--robot-code", "configure-robot-updated",
     "--streaming-card-template-id", "template-v1",
     "--streaming-card-content-key", "content",
     "--reaction-emotion-id", "tenant-eye-emotion",
@@ -412,7 +414,10 @@ test("configures a default Agent and streaming card with revision checks", async
   const configured = JSON.parse(configuredResult.stdout) as Record<string, unknown>;
   expect(configuredResult.code).toBe(0);
   expect(configured).toMatchObject({
-    defaultAgentId: agent.agentId,
+    defaultAgentId: null,
+    displayName: "Renamed DingTalk",
+    clientId: "configure-app-updated",
+    robotCode: "configure-robot-updated",
     streamingCardTemplateId: "template-v1",
     streamingCardContentKey: "content",
     reactionEmotionId: "tenant-eye-emotion",
@@ -421,11 +426,27 @@ test("configures a default Agent and streaming card with revision checks", async
   });
   expect(configuredResult.stdout).not.toContain("configuration-secret");
 
+  const boundResult = await runCli([
+    "--data-dir", dataDir,
+    "channel", "default-agent",
+    "--connection", connection.connectionId,
+    "--agent", agent.agentId,
+    "--expected-revision", "2",
+    "--json",
+  ]);
+  const bound = JSON.parse(boundResult.stdout) as Record<string, unknown>;
+  expect(boundResult.code).toBe(0);
+  expect(bound).toMatchObject({
+    defaultAgentId: agent.agentId,
+    streamingCardTemplateId: "template-v1",
+    revision: 3,
+  });
+
   const stale = await runCli([
     "--data-dir", dataDir,
-    "channel", "configure",
+    "channel", "default-agent",
     "--connection", connection.connectionId,
-    "--default-agent", agent.agentId,
+    "--agent", agent.agentId,
     "--expected-revision", String(connection.revision),
   ]);
   expect(stale.code).toBe(2);
@@ -433,10 +454,10 @@ test("configures a default Agent and streaming card with revision checks", async
 
   const unknownAgent = await runCli([
     "--data-dir", dataDir,
-    "channel", "configure",
+    "channel", "default-agent",
     "--connection", connection.connectionId,
-    "--default-agent", "00000000-0000-4000-8000-000000000099",
-    "--expected-revision", "2",
+    "--agent", "00000000-0000-4000-8000-000000000099",
+    "--expected-revision", "3",
   ]);
   expect(unknownAgent.code).toBe(2);
   expect(unknownAgent.stderr).toContain("active default Agent not found");

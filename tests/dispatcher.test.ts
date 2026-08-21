@@ -568,14 +568,14 @@ test("injects cited evidence from only the current installation workspace", asyn
   )!;
   expect(firstCall.instructions[1]).toContain("[K1]");
   expect(firstCall.instructions[1]).toContain("琥珀色");
-  expect(secondCall.instructions[1]).toContain("没有找到相关引用材料");
-  expect(secondCall.instructions[1]).not.toContain("琥珀色");
+  expect(secondCall.instructions).toHaveLength(1);
+  expect(secondCall.instructions.join("\n")).not.toContain("琥珀色");
 });
 
 test("poisoned knowledge cannot mutate the selected Agent or Runtime envelope", async () => {
   const fixture = makeDispatchFixture();
   const agent = fixture.createDefaultAgent("Selected Agent", "AUTHORITATIVE AGENT RULE");
-  const inboxId = fixture.acceptDirect("direct-a", "event-a", "poisonkeyword");
+  const inboxId = fixture.acceptDirect("direct-a", "event-a", "poisonkeyword 是什么");
   const installation = fixture.registry.discoverAndInstallDirect(
     fixture.registry.getInbox(inboxId)!.event,
   ).installation!;
@@ -595,7 +595,7 @@ test("poisoned knowledge cannot mutate the selected Agent or Runtime envelope", 
   );
   expect(call.workspaceId).toBe(installation.workspaceId);
   expect(call.instructionRevision).toBe(installation.revision);
-  expect(call.message).toBe("poisonkeyword");
+  expect(call.message).toBe("poisonkeyword 是什么");
   expect(fixture.registry.findInstallation("dingtalk", "c1", "direct-a")?.agentId).toBe(
     agent.agentId,
   );
@@ -604,7 +604,11 @@ test("poisoned knowledge cannot mutate the selected Agent or Runtime envelope", 
 test("retrieval failure is explicit and fail-soft", async () => {
   const fixture = makeDispatchFixture();
   fixture.createDefaultAgent();
-  fixture.acceptDirect("direct-a", "event-a", "继续回答");
+  const inboxId = fixture.acceptDirect("direct-a", "event-a", "接下来该怎么处理");
+  const installation = fixture.registry.discoverAndInstallDirect(
+    fixture.registry.getInbox(inboxId)!.event,
+  ).installation!;
+  seedKnowledge(fixture.workspaceManager.open(installation), "处理步骤写在手册里。");
   const knowledge = new WorkspaceKnowledgeContext(() => ({
     search: () => {
       throw new Error("sensitive retrieval failure");
@@ -616,6 +620,33 @@ test("retrieval failure is explicit and fail-soft", async () => {
   expect(fixture.runtime.calls).toHaveLength(1);
   expect(fixture.runtime.calls[0]?.instructions[1]).toContain("引用材料暂时不可用");
   expect(fixture.runtime.calls[0]?.instructions[1]).not.toContain("sensitive");
+});
+
+test("skips knowledge search for greetings even when the workspace has a bundle", async () => {
+  const fixture = makeDispatchFixture();
+  fixture.createDefaultAgent();
+  const inboxId = fixture.acceptDirect("direct-a", "event-a", "你好啊");
+  const installation = fixture.registry.discoverAndInstallDirect(
+    fixture.registry.getInbox(inboxId)!.event,
+  ).installation!;
+  seedKnowledge(
+    fixture.workspaceManager.open(installation),
+    "VoxLoom 当前工作区的专属颜色是琥珀色。",
+  );
+  let searched = false;
+  const knowledge = new WorkspaceKnowledgeContext(() => ({
+    search: () => {
+      searched = true;
+      return { queryId: "unused", hits: [] };
+    },
+  }));
+
+  await new Dispatcher({ ...fixture.dependencies, knowledge }).tick(1_000);
+
+  expect(searched).toBe(false);
+  expect(fixture.runtime.calls).toHaveLength(1);
+  expect(fixture.runtime.calls[0]?.instructions).toHaveLength(1);
+  expect(fixture.runtime.calls[0]?.instructions.join("\n")).not.toContain("琥珀色");
 });
 
 test("dynamic knowledge propose and confirm controls never invoke Runtime", async () => {

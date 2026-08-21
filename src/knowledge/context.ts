@@ -1,11 +1,12 @@
 import type { WorkspaceStore } from "../workspaces/workspace-store.ts";
+import { decideKnowledgeUse } from "./intent.ts";
 import {
   KnowledgeRetriever,
   type KnowledgeSearchResult,
 } from "./retriever.ts";
 
 export interface KnowledgeContextPort {
-  build(store: WorkspaceStore, query: string): string;
+  build(store: WorkspaceStore, query: string): string | null;
 }
 
 export type KnowledgeRetrieverFactory = (
@@ -27,7 +28,15 @@ export class WorkspaceKnowledgeContext implements KnowledgeContextPort {
     this.#factory = factory;
   }
 
-  build(store: WorkspaceStore, query: string): string {
+  build(store: WorkspaceStore, query: string): string | null {
+    if (
+      decideKnowledgeUse({
+        message: query,
+        hasActiveKnowledge: store.activeStaticDocumentCount() > 0,
+      }) === "skip"
+    ) {
+      return null;
+    }
     try {
       const result = this.#factory(store).search(query);
       if (result.hits.length === 0) return NO_EVIDENCE;

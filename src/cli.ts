@@ -44,7 +44,9 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] coding-workspace add|list|show|enable|disable [options] [--json]
   voxloom [--data-dir PATH] channel add --name NAME --client-id ID --robot-code CODE [--json]
   voxloom [--data-dir PATH] channel list|show|enable|disable|status [options] [--json]
-  voxloom [--data-dir PATH] channel configure --connection ID [--default-agent ID] [--streaming-card-template-id ID] [--streaming-card-content-key KEY] [--reaction-emotion-id ID --reaction-background-id ID] --expected-revision N [--json]
+  voxloom [--data-dir PATH] channel configure --connection ID [--name NAME] [--client-id ID] [--robot-code CODE] [--streaming-card-template-id ID] [--streaming-card-content-key KEY] [--reaction-emotion-id ID --reaction-background-id ID] --expected-revision N [--json]
+  voxloom [--data-dir PATH] channel default-agent --connection ID (--agent ID | --clear) --expected-revision N [--json]
+  voxloom [--data-dir PATH] channel smoke --connection ID (--conversation ID | --user ID) [--json]
   voxloom [--data-dir PATH] conversation discovered|list|show [options] [--json]
   voxloom [--data-dir PATH] conversation bind --connection ID --conversation ID --agent ID [--revision-policy latest|pinned] [--agent-revision N] [--coding-workspace ID] [--expected-revision N] [--json]
   voxloom [--data-dir PATH] conversation unbind --installation ID --expected-revision N [--json]
@@ -370,21 +372,17 @@ async function channelCommand(
       args.slice(1),
       [
         "--connection",
-        "--default-agent",
+        "--name",
+        "--client-id",
+        "--robot-code",
         "--streaming-card-template-id",
         "--streaming-card-content-key",
         "--reaction-emotion-id",
         "--reaction-background-id",
         "--expected-revision",
       ],
-      ["--clear-default-agent", "--clear-streaming-card-template"],
+      ["--clear-streaming-card-template"],
     );
-    if (
-      options.flags.has("--clear-default-agent") &&
-      options.values.has("--default-agent")
-    ) {
-      throw new Error("--default-agent conflicts with --clear-default-agent");
-    }
     if (
       options.flags.has("--clear-streaming-card-template") &&
       options.values.has("--streaming-card-template-id")
@@ -399,9 +397,9 @@ async function channelCommand(
       admin.configureChannel({
         connectionId,
         expectedRevision: integer(options, "--expected-revision")!,
-        defaultAgentId: options.flags.has("--clear-default-agent")
-          ? null
-          : options.values.get("--default-agent") ?? current.defaultAgentId,
+        displayName: options.values.get("--name") ?? current.displayName,
+        clientId: options.values.get("--client-id") ?? current.clientId,
+        robotCode: options.values.get("--robot-code") ?? current.robotCode,
         streamingCardTemplateId: options.flags.has("--clear-streaming-card-template")
           ? null
           : options.values.get("--streaming-card-template-id") ??
@@ -414,6 +412,41 @@ async function channelCommand(
         reactionBackgroundId:
           options.values.get("--reaction-background-id") ??
           current.reactionBackgroundId,
+      }),
+      json,
+    );
+  }
+  if (action === "default-agent") {
+    const options = parseOptions(
+      args.slice(1),
+      ["--connection", "--agent", "--expected-revision"],
+      ["--clear"],
+    );
+    const clear = options.flags.has("--clear");
+    const agentId = options.values.get("--agent") ?? null;
+    if (clear === (agentId !== null)) {
+      throw new Error("channel default-agent needs exactly one of --agent or --clear");
+    }
+    return success(
+      admin.setChannelDefaultAgent({
+        connectionId: required(options, "--connection"),
+        expectedRevision: integer(options, "--expected-revision")!,
+        defaultAgentId: clear ? null : agentId,
+      }),
+      json,
+    );
+  }
+  if (action === "smoke") {
+    const options = parseOptions(args.slice(1), [
+      "--connection",
+      "--conversation",
+      "--user",
+    ]);
+    return success(
+      await admin.smokeTestChannel({
+        connectionId: required(options, "--connection"),
+        conversationId: options.values.get("--conversation") ?? null,
+        userId: options.values.get("--user") ?? null,
       }),
       json,
     );

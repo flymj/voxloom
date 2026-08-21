@@ -1,0 +1,150 @@
+import { afterEach, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { startAdminConsole } from "../src/admin/console-server.ts";
+import { DEFAULT_KNOWLOOM_MCP_URL } from "../src/config/settings.ts";
+import { resolvePaths } from "../src/config/paths.ts";
+
+const roots: string[] = [];
+const stops: Array<() => Promise<void>> = [];
+
+afterEach(async () => {
+  for (const stop of stops.splice(0)) await stop();
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+async function consoleFixture() {
+  const root = mkdtempSync(join(tmpdir(), "voxloom-console-config-"));
+  roots.push(root);
+  const dispatches: Array<{ method: string; params: Record<string, unknown> | undefined }> = [];
+  const host = await startAdminConsole({
+    paths: resolvePaths(root),
+    hostname: "127.0.0.1",
+    port: 0,
+    token: "test-console-token",
+    runtimeConfig: async (method, params) => {
+      dispatches.push({ method, params });
+      if (method === "runtime.config.get") {
+        return { config: { providers: {}, catalog: { "demo:one": { provider: "demo" } } } };
+      }
+      if (method === "runtime.config.test_model") {
+        return { test: { capabilities: ["text_generation"] } };
+      }
+      return { ok: true };
+    },
+  });
+  stops.push(() => host.stop());
+  return { host, dispatches };
+}
+
+function headers(origin: string) {
+  return {
+    authorization: "Bearer test-console-token",
+    origin,
+    "content-type": "application/json",
+  };
+}
+
+test("routes model configuration reads and writes through the runtime dispatch", async () => {
+  const value = await consoleFixture();
+  const origin = value.host.origin;
+
+  const listed = await fetch(`${origin}/api/admin/v1/models`, {
+    headers: { authorization: "Bearer test-console-token" },
+  });
+  expect(listed.status).toBe(200);
+  expect(await listed.json()).toEqual({
+    providers: {},
+    catalog: { "demo:one": { provider: "demo" } },
+  });
+
+  const upserted = await fetch(`${origin}/api/admin/v1/models/providers/demo`, {
+    method: "PUT",
+    headers: headers(origin),
+    body: JSON.stringify({
+      label: "Demo",
+      baseUrl: "https://api.demo/v1",
+      apiKey: "sk-demo",
+      apiFormat: "openai",
+    }),
+  });
+  expect(upserted.status).toBe(200);
+
+  const tested = await fetch(
+    `${origin}/api/admin/v1/models/${encodeURIComponent("demo:one")}/test`,
+    { method: "POST", headers: headers(origin), body: "{}" },
+  );
+  expect(tested.status).toBe(200);
+  expect(await tested.json()).toEqual({ test: { capabilities: ["text_generation"] } });
+
+  const discovered = await fetch(
+    `${origin}/api/admin/v1/models/providers/demo/discover`,
+    { method: "POST", headers: headers(origin), body: "{}" },
+  );
+  expect(discovered.status).toBe(200);
+
+  expect(value.dispatches.map((item) => item.method)).toEqual([
+    "runtime.config.get",
+    "runtime.config.upsert_provider",
+    "runtime.config.test_model",
+    "runtime.config.discover_provider_models",
+  ]);
+  expect(value.dispatches[1]!.params).toEqual({
+    provider_id: "demo",
+    label: "Demo",
+    base_url: "https://api.demo/v1",
+    api_key: "sk-demo",
+    api_format: "openai",
+  });
+});
+
+test("serves and updates knowloom settings with strict validation", async () => {
+  const value = await consoleFixture();
+  const origin = value.host.origin;
+
+  const initial = await fetch(`${origin}/api/admin/v1/settings`, {
+    headers: { authorization: "Bearer test-console-token" },
+  });
+  expect(await initial.json()).toMatchObject({
+    knowloomMcpUrl: DEFAULT_KNOWLOOM_MCP_URL,
+  });
+
+  const rejected = await fetch(`${origin}/api/admin/v1/settings`, {
+    method: "PATCH",
+    headers: headers(origin),
+    body: JSON.stringify({ knowloomMcpUrl: "ftp://bad" }),
+  });
+  expect(rejected.status).toBe(400);
+
+  const updated = await fetch(`${origin}/api/admin/v1/settings`, {
+    method: "PATCH",
+    headers: headers(origin),
+    body: JSON.stringify({ knowloomMcpUrl: "http://127.0.0.1:9200/mcp/" }),
+  });
+  expect(updated.status).toBe(200);
+  expect(await updated.json()).toMatchObject({
+    knowloomMcpUrl: "http://127.0.0.1:9200/mcp/",
+  });
+
+  const releases = await fetch(
+    `${origin}/api/admin/v1/knowloom/releases?kbPath=relative`,
+    { headers: { authorization: "Bearer test-console-token" } },
+  );
+  expect(releases.status).toBe(400);
+});
+
+test("rejects channel smoke requests without a target", async () => {
+  const value = await consoleFixture();
+  const origin = value.host.origin;
+  const response = await fetch(
+    `${origin}/api/admin/v1/channels/missing-connection/smoke`,
+    {
+      method: "POST",
+      headers: headers(origin),
+      body: JSON.stringify({ conversationId: null, userId: null }),
+    },
+  );
+  expect(response.status).toBe(404);
+});

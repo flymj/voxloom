@@ -7,12 +7,14 @@ import {
   agentCreateSchema,
   type AgentCreateInput,
 } from "../domain.ts";
+import { RuntimeHost } from "../runtime/runtime-host.ts";
 import { CredentialStore } from "../secrets/credential-store.ts";
 import { Registry } from "../storage/registry.ts";
 import { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import {
   AdminRevisionConflictError,
   AdminService,
+  type RuntimeConfigDispatch,
 } from "./admin-service.ts";
 import {
   CONSOLE_CSS,
@@ -44,11 +46,46 @@ const channelCreateSchema = z.object({
 }).strict();
 const channelPatchSchema = z.object({
   expectedRevision: z.number().int().positive(),
-  defaultAgentId: z.string().uuid().nullable(),
+  displayName: z.string().trim().min(1).max(200).optional(),
+  clientId: z.string().trim().min(1).max(500).optional(),
+  robotCode: z.string().trim().min(1).max(500).optional(),
+  clientSecret: z.string().max(4_096).optional(),
   streamingCardTemplateId: z.string().trim().min(1).max(500).nullable(),
   streamingCardContentKey: z.string().trim().min(1).max(100),
   reactionEmotionId: z.string().trim().min(1).max(500).nullable(),
   reactionBackgroundId: z.string().trim().min(1).max(500).nullable(),
+}).strict();
+const channelDefaultAgentSchema = z.object({
+  expectedRevision: z.number().int().positive(),
+  defaultAgentId: z.string().uuid().nullable(),
+}).strict();
+const channelSmokeSchema = z.object({
+  conversationId: z.string().trim().min(1).max(512).nullable().default(null),
+  userId: z.string().trim().min(1).max(512).nullable().default(null),
+}).strict();
+const settingsPatchSchema = z.object({
+  knowloomMcpUrl: z.string().trim().min(1).max(2_000).optional(),
+}).strict();
+const knowloomQuerySchema = z.object({
+  question: z.string().trim().min(1).max(4_000),
+  kb: z.string().trim().min(1).max(512),
+  mode: z.enum(["fast", "deep", "research"]).optional(),
+  topK: z.number().int().min(1).max(50).optional(),
+  retrievalOnly: z.boolean().optional(),
+}).strict();
+const providerUpsertSchema = z.object({
+  label: z.string().trim().max(200).default(""),
+  baseUrl: z.string().trim().max(2_000).default(""),
+  apiKey: z.string().max(4_096).default(""),
+  apiFormat: z.enum(["openai", "anthropic"]).default("openai"),
+}).strict();
+const modelUpsertSchema = z.object({
+  providerId: z.string().trim().min(1).max(128),
+  upstreamModel: z.string().trim().min(1).max(500),
+  label: z.string().trim().max(200).default(""),
+}).strict();
+const providerImportSchema = z.object({
+  refresh: z.boolean().default(false),
 }).strict();
 const codingWorkspaceCreateSchema = z.object({
   displayName: z.string().trim().min(1).max(200),
@@ -95,6 +132,9 @@ export async function startAdminConsole(options: {
   hostname?: string;
   port?: number;
   token?: string;
+  // Test seam: replaces the lazy in-process Runtime used for the
+  // runtime.config.* model configuration face.
+  runtimeConfig?: RuntimeConfigDispatch;
 }): Promise<AdminConsoleHost> {
   const hostname = options.hostname ?? "127.0.0.1";
   if (!LOOPBACK_HOSTS.has(hostname)) {
@@ -110,7 +150,33 @@ export async function startAdminConsole(options: {
   const registry = Registry.open(options.paths.registryDb);
   const workspaces = new WorkspaceManager(options.paths.workspacesDir);
   const credentials = CredentialStore.open(options.paths.credentialsFile);
-  const admin = new AdminService({ registry, workspaces, credentials });
+  // Model configuration dispatches ride one lazily started in-process
+  // Runtime; a queue serializes calls because the host is a singleton.
+  let runtimeHost: RuntimeHost | null = null;
+  let runtimeQueue: Promise<unknown> = Promise.resolve();
+  const runtimeConfig: RuntimeConfigDispatch =
+    options.runtimeConfig ??
+    ((method, params) => {
+      const dispatch = async () => {
+        if (runtimeHost === null) {
+          runtimeHost = await RuntimeHost.start({
+            paths: options.paths,
+            sessionStore: registry,
+          });
+        }
+        return await runtimeHost.config(method, params ?? {});
+      };
+      const result = runtimeQueue.then(dispatch, dispatch);
+      runtimeQueue = result.catch(() => undefined);
+      return result;
+    });
+  const admin = new AdminService({
+    registry,
+    workspaces,
+    credentials,
+    paths: options.paths,
+    runtimeConfig,
+  });
   let closed = false;
   let origin = "";
   try {
@@ -129,6 +195,7 @@ export async function startAdminConsole(options: {
         if (closed) return;
         closed = true;
         await server.stop(true);
+        if (runtimeHost !== null) await runtimeHost.close();
         workspaces.close();
         registry.close();
       },
@@ -138,6 +205,15 @@ export async function startAdminConsole(options: {
     registry.close();
     throw error;
   }
+}
+
+function publicErrorMessage(error: unknown): string {
+  if (!(error instanceof Error)) return "The request could not be completed.";
+  const message = error.message.replace(/\s+/gu, " ").trim();
+  if (message === "" || message.length > 400) {
+    return "The request could not be completed.";
+  }
+  return message;
 }
 
 async function handleRequest(
@@ -209,7 +285,7 @@ async function handleRequest(
     }
     return jsonResponse(400, {
       code: "request_failed",
-      message: "The request could not be completed.",
+      message: publicErrorMessage(error),
     });
   }
 }
@@ -267,10 +343,12 @@ async function routeRequest(
   const channelMatch = path.match(/^\/api\/admin\/v1\/channels\/([^/]+)$/u);
   if (channelMatch !== null && request.method === "PATCH") {
     const body = channelPatchSchema.parse(await requestBody(request));
-    return jsonResponse(200, admin.configureChannel({
+    const channel = admin.configureChannel({
       connectionId: decodeURIComponent(channelMatch[1]!),
       ...body,
-    }));
+    });
+    body.clientSecret = "";
+    return jsonResponse(200, channel);
   }
   const channelAction = path.match(
     /^\/api\/admin\/v1\/channels\/([^/]+)\/(enable|disable)$/u,
@@ -282,6 +360,103 @@ async function routeRequest(
       channelAction[2] === "enable",
       body.expectedRevision,
     ));
+  }
+  const channelDefaultAgent = path.match(
+    /^\/api\/admin\/v1\/channels\/([^/]+)\/default-agent$/u,
+  );
+  if (channelDefaultAgent !== null && request.method === "POST") {
+    const body = channelDefaultAgentSchema.parse(await requestBody(request));
+    return jsonResponse(200, admin.setChannelDefaultAgent({
+      connectionId: decodeURIComponent(channelDefaultAgent[1]!),
+      ...body,
+    }));
+  }
+  const channelSmoke = path.match(
+    /^\/api\/admin\/v1\/channels\/([^/]+)\/smoke$/u,
+  );
+  if (channelSmoke !== null && request.method === "POST") {
+    const body = channelSmokeSchema.parse(await requestBody(request));
+    return jsonResponse(200, await admin.smokeTestChannel({
+      connectionId: decodeURIComponent(channelSmoke[1]!),
+      ...body,
+    }));
+  }
+  if (request.method === "GET" && path === "/api/admin/v1/settings") {
+    return jsonResponse(200, admin.settings());
+  }
+  if (request.method === "PATCH" && path === "/api/admin/v1/settings") {
+    return jsonResponse(200, admin.updateSettings(
+      settingsPatchSchema.parse(await requestBody(request)),
+    ));
+  }
+  if (request.method === "GET" && path === "/api/admin/v1/knowloom/status") {
+    return jsonResponse(200, await admin.knowloomStatus());
+  }
+  if (request.method === "GET" && path === "/api/admin/v1/knowloom/kbs") {
+    return jsonResponse(200, await admin.knowloomKbs());
+  }
+  if (request.method === "POST" && path === "/api/admin/v1/knowloom/query") {
+    return jsonResponse(200, await admin.knowloomQuery(
+      knowloomQuerySchema.parse(await requestBody(request)),
+    ));
+  }
+  if (request.method === "GET" && path === "/api/admin/v1/knowloom/releases") {
+    const kbPath = url.searchParams.get("kbPath") ?? "";
+    return jsonResponse(200, admin.knowloomKbReleases(kbPath));
+  }
+  if (request.method === "GET" && path === "/api/admin/v1/models") {
+    return jsonResponse(200, await admin.modelConfig());
+  }
+  const providerRoute = path.match(
+    /^\/api\/admin\/v1\/models\/providers\/([^/]+)$/u,
+  );
+  if (providerRoute !== null && request.method === "PUT") {
+    const body = providerUpsertSchema.parse(await requestBody(request));
+    return jsonResponse(200, await admin.upsertModelProvider({
+      providerId: decodeURIComponent(providerRoute[1]!),
+      ...body,
+    }));
+  }
+  const providerAction = path.match(
+    /^\/api\/admin\/v1\/models\/providers\/([^/]+)\/(delete|discover|import)$/u,
+  );
+  if (providerAction !== null && request.method === "POST") {
+    const providerId = decodeURIComponent(providerAction[1]!);
+    if (providerAction[2] === "delete") {
+      z.object({}).strict().parse(await requestBody(request));
+      return jsonResponse(200, await admin.deleteModelProvider(providerId));
+    }
+    if (providerAction[2] === "discover") {
+      z.object({}).strict().parse(await requestBody(request));
+      return jsonResponse(200, await admin.discoverProviderModels(providerId));
+    }
+    const body = providerImportSchema.parse(await requestBody(request));
+    return jsonResponse(200, await admin.importProviderModels(providerId, body.refresh));
+  }
+  const modelAction = path.match(
+    /^\/api\/admin\/v1\/models\/([^/]+)\/(delete|test)$/u,
+  );
+  if (modelAction !== null && request.method === "POST") {
+    z.object({}).strict().parse(await requestBody(request));
+    const modelId = decodeURIComponent(modelAction[1]!);
+    return jsonResponse(
+      200,
+      modelAction[2] === "delete"
+        ? await admin.deleteModel(modelId)
+        : await admin.testModel(modelId),
+    );
+  }
+  const modelRoute = path.match(/^\/api\/admin\/v1\/models\/([^/]+)$/u);
+  if (
+    modelRoute !== null &&
+    modelRoute[1] !== "providers" &&
+    request.method === "PUT"
+  ) {
+    const body = modelUpsertSchema.parse(await requestBody(request));
+    return jsonResponse(200, await admin.upsertModel({
+      modelId: decodeURIComponent(modelRoute[1]!),
+      ...body,
+    }));
   }
   if (
     request.method === "GET" &&
