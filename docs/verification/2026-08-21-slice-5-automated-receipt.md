@@ -13,13 +13,13 @@ shape tests, or screenshots into a real DingTalk claim.
 ## Frozen identities
 
 - VoxLoom evidenced source revision:
-  `070baaca11e2a3480fc44212881f0bc45faf232d`
+  `2fa5aa60fae31bb6de8da231ed579361cc34cb24`
 - TypeScript Flyclaw Runtime source revision:
   `9df24f7e8c3f3f6462da515c1bce0992443c2965`
 - Runtime `agent-core` tracked-file inventory digest:
   `27f13a648fd6af6a83e360d16eb08d8b65f7d7063a4d2d2c4177d98d4226c6d4`
 - Compiled VoxLoom executable SHA-256:
-  `9f04afbffbb386297e5bad993b97eed4da3881552a715fd803d604ef7229bd62`
+  `b2098e53bebac6950edc0f48a1ce66be44a8ffccc9e756cee54d87f741afa99a`
 - Desktop screenshot SHA-256:
   `d100aa1ba71cc23c41136330ade360c86fbde7b0aa61af9a2f3b384e84d8c0db`
 - Narrow screenshot SHA-256:
@@ -34,7 +34,7 @@ The final compiled deep doctor reported:
 ```text
 binaryMode=compiled
 runtimeMode=in_process
-voxloomSourceRevision=070baaca11e2a3480fc44212881f0bc45faf232d
+voxloomSourceRevision=2fa5aa60fae31bb6de8da231ed579361cc34cb24
 voxloomSourceDirty=false
 runtimeSourceRevision=9df24f7e8c3f3f6462da515c1bce0992443c2965
 runtimeSourceDirty=false
@@ -55,7 +55,7 @@ From the evidenced clean VoxLoom revision:
 
 ```text
 bun test
-151 passed, 0 failed, 718 expectations, 17 files
+153 passed, 0 failed, 742 expectations, 18 files
 
 bun run typecheck
 passed
@@ -65,7 +65,7 @@ passed; one Bun executable produced
 
 bun run smoke:compiled
 passed
-deep-doctor process-tree samples: 43
+deep-doctor process-tree samples: 45
 deep-doctor forbidden Python/sidecar descendants: 0
 deep-doctor persistent descendants: 0
 sampled transient descendant: (git), one sample
@@ -116,7 +116,10 @@ The HTTP gate proves:
 - responses use `Cache-Control: no-store`, no framing, no cross-origin access,
   no referrer, and a restrictive CSP;
 - stale Agent, installation, workspace, knowledge, and task operations return
-  safe `409 revision_conflict` responses;
+  safe `409 revision_conflict` responses with the current non-sensitive
+  revision;
+- Channel results use an explicit public shape that omits the credential
+  reference and raw provider health detail;
 - DingTalk ClientSecret is accepted as a write-only value and never appears in
   HTML, API results, list output, test logs, screenshots, build metadata, or
   this receipt; and
@@ -126,7 +129,8 @@ The HTTP gate proves:
 
 Exact task detail remains the intentional attribution surface. It exposes the
 originating actor and request together with Runtime parents and children,
-events, integration state, and completion-notification state.
+events, integration state, completion-notification state, and the exact
+completed result or failure detail.
 
 ## Operator workflow evidence
 
@@ -136,6 +140,8 @@ Tests and browser verification covered:
   capability selection and configurable limits;
 - an intentionally induced stale Agent edit, with the latest state refreshed
   and the unsaved form retained for review;
+- an intentionally induced task-action conflict, with the exact task reloaded,
+  mutation controls withheld, and an explicit latest-revision adoption step;
 - adding a DingTalk Channel without reflecting its ClientSecret;
 - discovering a group, authorizing an existing coding workspace, and binding
   the group to the reusable Agent and workspace;
@@ -146,6 +152,9 @@ Tests and browser verification covered:
   edit/confirm/reject operations through revision-checked service/API paths;
 - aggregate and installation-scoped task views plus exact task detail,
   cancellation, and retry controls;
+- completed and failed task detail displaying escaped result and error text;
+- enabled stopped and connecting Channels counted as needing attention while
+  disabled Channels do not inflate readiness;
 - bounded polling that pauses while hidden, marks stale data, backs off after
   errors, and disables mutation during connection loss; and
 - token removal from browser history without local or session storage.
