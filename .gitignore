@@ -9,3 +9,4 @@ dist/
 *.sqlite-wal
 credentials.json
 receipts/live-*.json
+.omo/
