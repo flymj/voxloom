@@ -54,6 +54,7 @@ function fixture(options: {
       smokeRuns.push(input);
       return {
         ok: true,
+        via: "text",
         providerMessageId: "smoke-receipt",
         target: input.target,
         message: SMOKE_MESSAGE,
@@ -229,8 +230,7 @@ test("keeps channel delivery configuration independent from the default Agent bi
       expectedRevision: bound.revision,
       streamingCardTemplateId: "template-v1",
       streamingCardContentKey: "content",
-      reactionEmotionId: "emotion-1",
-      reactionBackgroundId: "background-1",
+      reactionEmoji: "👀",
     });
     // Delivery configuration must not clear the independent Agent binding.
     expect(configured.defaultAgentId).toBe(agent.agentId);
@@ -242,8 +242,7 @@ test("keeps channel delivery configuration independent from the default Agent bi
       robotCode: "dingexampleappkey",
       streamingCardTemplateId: configured.streamingCardTemplateId,
       streamingCardContentKey: configured.streamingCardContentKey,
-      reactionEmotionId: configured.reactionEmotionId,
-      reactionBackgroundId: configured.reactionBackgroundId,
+      reactionEmoji: configured.reactionEmoji,
     });
     expect(recoded.robotCode).toBe("dingexampleappkey");
     expect(recoded.defaultAgentId).toBe(agent.agentId);
@@ -256,8 +255,7 @@ test("keeps channel delivery configuration independent from the default Agent bi
       clientSecret: "rotated-secret",
       streamingCardTemplateId: recoded.streamingCardTemplateId,
       streamingCardContentKey: recoded.streamingCardContentKey,
-      reactionEmotionId: recoded.reactionEmotionId,
-      reactionBackgroundId: recoded.reactionBackgroundId,
+      reactionEmoji: recoded.reactionEmoji,
     });
     expect(identity).toMatchObject({
       displayName: "绿区钉钉",
@@ -330,12 +328,22 @@ test("smoke tests a channel against a discovered conversation with the stored se
     expect(directResult.target).toEqual({ kind: "direct", userId: "staff-7" });
     expect(value.smokeRuns).toEqual([
       {
-        connection: { clientId: "client-1", robotCode: "robot-1" },
+        connection: {
+          clientId: "client-1",
+          robotCode: "robot-1",
+          streamingCardTemplateId: null,
+          streamingCardContentKey: "content",
+        },
         clientSecret: "secret-1",
         target: { kind: "group", conversationId: "cid-1" },
       },
       {
-        connection: { clientId: "client-1", robotCode: "robot-1" },
+        connection: {
+          clientId: "client-1",
+          robotCode: "robot-1",
+          streamingCardTemplateId: null,
+          streamingCardContentKey: "content",
+        },
         clientSecret: "secret-1",
         target: { kind: "direct", userId: "staff-7" },
       },

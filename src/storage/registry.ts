@@ -23,7 +23,7 @@ import {
   type RunReceipt,
 } from "../domain.ts";
 
-const SCHEMA_VERSION = 10;
+const SCHEMA_VERSION = 13;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS schema_meta(
   singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS agents(
   model_id TEXT NOT NULL,
   capability_packs TEXT NOT NULL,
   limits_json TEXT NOT NULL DEFAULT '{"maxConcurrentTasks":null,"maxChildAgentsPerTask":null,"maxTaskRuntimeSeconds":null,"maxChildRuntimeSeconds":null,"maxToolCallsPerTask":null}',
+  knowloom_kb TEXT,
   enabled INTEGER NOT NULL,
   revision INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
@@ -49,6 +50,7 @@ CREATE TABLE IF NOT EXISTS agent_revisions(
   model_id TEXT NOT NULL,
   capability_packs TEXT NOT NULL,
   limits_json TEXT NOT NULL,
+  knowloom_kb TEXT,
   enabled INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
   PRIMARY KEY(agent_id, revision)
@@ -79,6 +81,7 @@ CREATE TABLE IF NOT EXISTS connections(
   streaming_card_content_key TEXT NOT NULL DEFAULT 'content',
   reaction_emotion_id TEXT,
   reaction_background_id TEXT,
+  reaction_emoji TEXT,
   updated_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS discovered_conversations(
@@ -103,6 +106,7 @@ CREATE TABLE IF NOT EXISTS installations(
   agent_revision_policy TEXT NOT NULL DEFAULT 'follow_latest',
   pinned_agent_revision INTEGER,
   coding_workspace_id TEXT,
+  knowloom_kb TEXT,
   enabled INTEGER NOT NULL,
   revision INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
@@ -342,6 +346,7 @@ interface AgentRow {
   model_id: string;
   capability_packs: string;
   limits_json: string;
+  knowloom_kb: string | null;
   enabled: number;
   revision: number;
 }
@@ -371,6 +376,7 @@ interface ConnectionRow {
   streaming_card_content_key: string;
   reaction_emotion_id: string | null;
   reaction_background_id: string | null;
+  reaction_emoji: string | null;
 }
 
 interface DiscoveryRow {
@@ -395,6 +401,7 @@ interface InstallationRow {
   agent_revision_policy: string;
   pinned_agent_revision: number | null;
   coding_workspace_id: string | null;
+  knowloom_kb: string | null;
   enabled: number;
   revision: number;
 }
@@ -491,6 +498,7 @@ function agentFromRow(row: AgentRow): AgentDefinition {
     modelId: row.model_id,
     capabilityPacks: JSON.parse(row.capability_packs),
     limits: JSON.parse(row.limits_json),
+    knowloomKb: row.knowloom_kb ?? null,
   });
   return {
     agentId: row.agent_id,
@@ -530,8 +538,7 @@ function connectionFromRow(row: ConnectionRow): ChannelConnection {
     defaultAgentId: row.default_agent_id,
     streamingCardTemplateId: row.streaming_card_template_id,
     streamingCardContentKey: row.streaming_card_content_key,
-    reactionEmotionId: row.reaction_emotion_id,
-    reactionBackgroundId: row.reaction_background_id,
+    reactionEmoji: row.reaction_emoji,
   };
 }
 
@@ -568,6 +575,7 @@ function installationFromRow(row: InstallationRow): ConversationInstallation {
       row.agent_revision_policy as ConversationInstallation["agentRevisionPolicy"],
     pinnedAgentRevision: row.pinned_agent_revision,
     codingWorkspaceId: row.coding_workspace_id,
+    knowloomKb: row.knowloom_kb,
     enabled: row.state === "active" && row.enabled === 1,
     revision: row.revision,
   };
@@ -837,6 +845,37 @@ export class Registry {
         if (current === 9) {
           current = 10;
         }
+        if (current === 10) {
+          // One user-facing emoji replaces the tenant emotion/background ID
+          // pair; reactions default to on for every existing channel.
+          addColumnIfMissing(db, "connections", "reaction_emoji", "TEXT");
+          db.exec(
+            "UPDATE connections SET reaction_emoji='👀' WHERE reaction_emoji IS NULL",
+          );
+          current = 11;
+        }
+        if (current === 11) {
+          // KnowLoom MCP federation: an installation may bind one KB
+          // selector for query-time retrieval (no local copy).
+          addColumnIfMissing(db, "installations", "knowloom_kb", "TEXT");
+          current = 12;
+        }
+        if (current === 12) {
+          // The KnowLoom binding belongs to the Agent definition (different
+          // Agents carry different KBs); carry any per-installation binding
+          // over to its Agent and retire the installation-level knob.
+          addColumnIfMissing(db, "agents", "knowloom_kb", "TEXT");
+          addColumnIfMissing(db, "agent_revisions", "knowloom_kb", "TEXT");
+          db.exec(
+            `UPDATE agents SET knowloom_kb = (
+               SELECT i.knowloom_kb FROM installations i
+               WHERE i.agent_id = agents.agent_id AND i.knowloom_kb IS NOT NULL
+               ORDER BY i.updated_at DESC LIMIT 1
+             ) WHERE knowloom_kb IS NULL`,
+          );
+          db.exec("UPDATE installations SET knowloom_kb = NULL");
+          current = 13;
+        }
         if (current !== version.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
         }
@@ -864,7 +903,7 @@ export class Registry {
     this.db.transaction(() => {
       this.db
         .query(
-          "INSERT INTO agents(agent_id,display_name,instructions,model_id,capability_packs,limits_json,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,1,1,?,?)",
+          "INSERT INTO agents(agent_id,display_name,instructions,model_id,capability_packs,limits_json,knowloom_kb,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,1,1,?,?)",
         )
         .run(
           agentId,
@@ -873,6 +912,7 @@ export class Registry {
           parsed.modelId,
           JSON.stringify(parsed.capabilityPacks),
           JSON.stringify(parsed.limits),
+          parsed.knowloomKb,
           now,
           now,
         );
@@ -923,13 +963,15 @@ export class Registry {
           patch.limits === undefined
             ? current.limits
             : { ...current.limits, ...patch.limits },
+        knowloomKb:
+          patch.knowloomKb === undefined ? current.knowloomKb : patch.knowloomKb,
       });
       const now = Date.now();
       const changed = this.db
         .query(
           `UPDATE agents
            SET display_name=?,instructions=?,model_id=?,capability_packs=?,limits_json=?,
-               revision=revision+1,updated_at=?
+               knowloom_kb=?,revision=revision+1,updated_at=?
            WHERE agent_id=? AND revision=?`,
         )
         .run(
@@ -938,6 +980,7 @@ export class Registry {
           parsed.modelId,
           JSON.stringify(parsed.capabilityPacks),
           JSON.stringify(parsed.limits),
+          parsed.knowloomKb,
           now,
           agentId,
           expectedRevision,
@@ -975,10 +1018,10 @@ export class Registry {
       .query(
         `INSERT INTO agent_revisions(
            agent_id,revision,display_name,instructions,model_id,
-           capability_packs,limits_json,enabled,created_at
+           capability_packs,limits_json,knowloom_kb,enabled,created_at
          )
          SELECT agent_id,revision,display_name,instructions,model_id,
-                capability_packs,limits_json,enabled,?
+                capability_packs,limits_json,knowloom_kb,enabled,?
          FROM agents WHERE agent_id=?`,
       )
       .run(createdAt, agentId);
@@ -1068,7 +1111,7 @@ export class Registry {
     const connectionId = values.connectionId || crypto.randomUUID();
     this.db
       .query(
-        "INSERT INTO connections(connection_id,provider,display_name,client_id,robot_code,secret_ref,secret_generation,enabled,revision,health,health_detail,updated_at) VALUES(?,'dingtalk',?,?,?,?,?,1,1,'stopped','',?)",
+        "INSERT INTO connections(connection_id,provider,display_name,client_id,robot_code,secret_ref,secret_generation,enabled,revision,health,health_detail,reaction_emoji,updated_at) VALUES(?,'dingtalk',?,?,?,?,?,1,1,'stopped','','👀',?)",
       )
       .run(
         connectionId,
@@ -1121,8 +1164,7 @@ export class Registry {
       secretGeneration?: number;
       streamingCardTemplateId: string | null;
       streamingCardContentKey: string;
-      reactionEmotionId?: string | null;
-      reactionBackgroundId?: string | null;
+      reactionEmoji?: string | null;
     },
     expectedRevision: number,
   ): ChannelConnection {
@@ -1140,14 +1182,10 @@ export class Registry {
         configuration.clientId === undefined
           ? current.clientId
           : configuration.clientId.trim();
-      const reactionEmotionId =
-        configuration.reactionEmotionId === undefined
-          ? current.reactionEmotionId
-          : configuration.reactionEmotionId?.trim() || null;
-      const reactionBackgroundId =
-        configuration.reactionBackgroundId === undefined
-          ? current.reactionBackgroundId
-          : configuration.reactionBackgroundId?.trim() || null;
+      const reactionEmoji =
+        configuration.reactionEmoji === undefined
+          ? current.reactionEmoji
+          : configuration.reactionEmoji?.trim() || null;
       const robotCode =
         configuration.robotCode === undefined
           ? current.robotCode
@@ -1184,16 +1222,8 @@ export class Registry {
       if (templateId !== null && templateId.length > 500) {
         throw new Error("invalid streaming card template id");
       }
-      if ((reactionEmotionId === null) !== (reactionBackgroundId === null)) {
-        throw new Error(
-          "reaction emotion id and background id must be configured together",
-        );
-      }
-      if (
-        reactionEmotionId !== null &&
-        (reactionEmotionId.length > 500 || reactionBackgroundId!.length > 500)
-      ) {
-        throw new Error("invalid DingTalk reaction configuration");
+      if (reactionEmoji !== null && reactionEmoji.length > 64) {
+        throw new Error("invalid DingTalk reaction emoji");
       }
       if (defaultAgentId !== null) {
         const agent = this.getAgent(defaultAgentId);
@@ -1206,8 +1236,8 @@ export class Registry {
           `UPDATE connections
            SET display_name=?,client_id=?,robot_code=?,secret_generation=?,
                default_agent_id=?,streaming_card_template_id=?,
-               streaming_card_content_key=?,reaction_emotion_id=?,
-               reaction_background_id=?,revision=revision+1,updated_at=?
+               streaming_card_content_key=?,reaction_emoji=?,
+               revision=revision+1,updated_at=?
            WHERE connection_id=? AND revision=?`,
         )
         .run(
@@ -1218,8 +1248,7 @@ export class Registry {
           defaultAgentId,
           templateId,
           contentKey,
-          reactionEmotionId,
-          reactionBackgroundId,
+          reactionEmoji,
           Date.now(),
           connectionId,
           expectedRevision,
@@ -1236,7 +1265,7 @@ export class Registry {
         defaultAgentId,
         hasStreamingCardTemplate: templateId !== null,
         streamingCardContentKey: contentKey,
-        hasReactionEmotion: reactionEmotionId !== null,
+        hasReactionEmotion: reactionEmoji !== null,
         revision: connection.revision,
       });
       return connection;

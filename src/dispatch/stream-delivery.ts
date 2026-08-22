@@ -131,11 +131,13 @@ export class StreamDelivery {
   async start(): Promise<void> {
     await this.#enqueue(async () => {
       const effect = this.#registry.ensureMessageEffect(this.#inbox.inboxId);
-      if (!this.#reactionEnabled) return;
-      if (effect.reactionState === "not_requested" || effect.reactionState === "requested") {
+      if (
+        this.#reactionEnabled &&
+        (effect.reactionState === "not_requested" || effect.reactionState === "requested")
+      ) {
         this.#registry.recordReactionState(this.#inbox.inboxId, "requested");
         try {
-          await this.#channels.react(this.#target, "👀");
+          await this.#channels.react(this.#target);
           this.#registry.recordReactionState(this.#inbox.inboxId, "applied");
         } catch (error) {
           this.#registry.recordReactionState(
@@ -146,10 +148,15 @@ export class StreamDelivery {
         }
       }
       const current = this.#registry.ensureMessageEffect(this.#inbox.inboxId);
-      if (
-        isCardVisible(current.cardState) &&
-        current.reactionState !== "removed"
-      ) {
+      if (!isCardVisible(current.cardState)) {
+        // Deliver the card shell immediately so the user sees a pending
+        // answer before the first model token arrives; streaming updates
+        // then replace the placeholder in place.
+        await this.#ensureCard(
+          current.content !== "" ? current.content : PROCESSING_CONTENT,
+        );
+      } else if (current.reactionState !== "removed") {
+        // Recovery: an earlier attempt already presented the card.
         await this.#removeReaction();
       }
     });
@@ -180,7 +187,14 @@ export class StreamDelivery {
         return;
       }
       this.#pendingCharacters += [...event.delta].length;
-      if (this.#pendingCharacters >= this.#flushCharacters) {
+      if (
+        effect.providerSequence === 0 ||
+        this.#pendingCharacters >= this.#flushCharacters
+      ) {
+        // The very first content chunk flushes immediately (and takes the
+        // "thinking" reaction off inside #flush) so the answer starts
+        // appearing the moment the model produces it; later chunks ride the
+        // time/size coalescing budget.
         this.#cancelTimer();
         await this.#flush();
       } else {
@@ -210,12 +224,20 @@ export class StreamDelivery {
         }
         return;
       }
-      if (effect.outputDisposition !== "accepted") {
+      if (effect.outputDisposition !== "accepted" && run.resultText.trim() === "") {
+        // No public output projection AND no durable answer: fail closed.
         throw new Error("Runtime completed without an accepted public output");
       }
+      // Intent may classify a turn into a work workflow (e.g. plan) whose
+      // model turns emit no run.output.* projection; the durable run receipt
+      // still carries the canonical answer, so present that instead of
+      // failing the delivery.
       if (!isCardVisible(effect.cardState)) {
         await this.#ensureCard(run.resultText);
       }
+      // The reaction marks "thinking"; drop it before the answer finalizes
+      // so the lifecycle reads reaction → card → reaction removed → final.
+      await this.#removeReaction();
       await this.#sendUpdate(run.resultText, true, false);
       await this.#removeReaction(true);
       result = { presented: true };
@@ -244,7 +266,6 @@ export class StreamDelivery {
         status: "delivered",
         content,
       });
-      await this.#removeReaction();
     } catch (error) {
       this.#registry.recordCardState(this.#inbox.inboxId, {
         status: "failed",
@@ -266,7 +287,7 @@ export class StreamDelivery {
     }
     this.#registry.recordReactionState(this.#inbox.inboxId, "removal_requested");
     try {
-      await this.#channels.removeReaction(this.#target, "👀");
+      await this.#channels.removeReaction(this.#target);
       this.#registry.recordReactionState(this.#inbox.inboxId, "removed");
     } catch (error) {
       this.#registry.recordReactionState(
@@ -285,6 +306,9 @@ export class StreamDelivery {
       return;
     }
     await this.#sendUpdate(effect.content, false, false);
+    // Real output is now visible in the card: take the "thinking" reaction
+    // off this message. Later flushes are no-ops via the reaction states.
+    await this.#removeReaction();
   }
 
   async #sendUpdate(content: string, final: boolean, error: boolean): Promise<void> {

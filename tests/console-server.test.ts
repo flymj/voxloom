@@ -56,9 +56,8 @@ test("embeds a CSP-compatible localized workbench without persisting its token",
   expect(CONSOLE_JS).toContain('autocomplete: "new-password"');
   expect(CONSOLE_JS).toContain("设置已接入的钉钉");
   expect(CONSOLE_JS).toContain("留空保持现有凭据");
-  expect(CONSOLE_JS).toContain("收到消息时的反应");
-  expect(CONSOLE_JS).toContain("不使用（不影响回答）");
-  expect(CONSOLE_JS).toContain("👀 处理中（先在原消息上点一下）");
+  expect(CONSOLE_JS).toContain("收到消息时的表情");
+  expect(CONSOLE_JS).toContain("思考期间点在你发的那条消息上");
   for (const view of [
     "overview",
     "agents",
@@ -296,8 +295,7 @@ test("updates an existing DingTalk channel identity from the console", async () 
         clientSecret: rotated,
         streamingCardTemplateId: null,
         streamingCardContentKey: "content",
-        reactionEmotionId: null,
-        reactionBackgroundId: null,
+        reactionEmoji: null,
       }),
     },
   );

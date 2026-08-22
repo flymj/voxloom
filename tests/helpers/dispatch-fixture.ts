@@ -135,7 +135,7 @@ export class FakeChannel implements ChannelAdapter {
     return { reaction: true, streamingMessage: true, directSend: true };
   }
 
-  async react(target: MessageTarget, _reaction: "👀"): Promise<void> {
+  async react(target: MessageTarget): Promise<void> {
     this.reactions.push(target);
     if (this.reactionFailuresRemaining > 0) {
       this.reactionFailuresRemaining -= 1;
@@ -143,7 +143,7 @@ export class FakeChannel implements ChannelAdapter {
     }
   }
 
-  async removeReaction(target: MessageTarget, _reaction: "👀"): Promise<void> {
+  async removeReaction(target: MessageTarget): Promise<void> {
     this.removals.push(target);
     if (this.removalFailuresRemaining > 0) {
       this.removalFailuresRemaining -= 1;
@@ -197,8 +197,7 @@ export function makeDispatchFixture(
       defaultAgentId: null,
       streamingCardTemplateId: "template-1",
       streamingCardContentKey: "content",
-      reactionEmotionId: "tenant-eye-emotion",
-      reactionBackgroundId: "tenant-eye-background",
+      reactionEmoji: "👀",
     },
     1,
   );

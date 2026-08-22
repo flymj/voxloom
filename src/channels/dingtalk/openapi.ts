@@ -1,19 +1,15 @@
-import DingTalk from "@alicloud/dingtalk";
-import { Config } from "@alicloud/openapi-client";
-import { RuntimeOptions } from "@alicloud/tea-util";
-
 import type { OutboundMessage } from "../../domain.ts";
+import {
+  createDingTalkFetch,
+  type DingTalkFetch,
+} from "./ipv4-transport.ts";
 
-const robot = DingTalk.robot_1_0;
-const card = DingTalk.card_1_0;
-
-interface AccessTokenHeaders {
-  xAcsDingtalkAccessToken?: string;
-}
-
-interface SdkRuntimeOptions {
-  autoretry?: boolean;
-}
+// The official @alicloud/dingtalk tea SDK would work just as well here, but
+// voxloom must pin outbound traffic to the IPv4 egress (see
+// ipv4-transport.ts) and the SDK's transport cannot be told to do that. These
+// six calls are plain JSON-over-HTTPS, so we call them directly and keep the
+// same request/response shapes the SDK uses.
+const OPENAPI_BASE = "https://api.dingtalk.com";
 
 export interface ProactiveGroupSend {
   accessToken: string;
@@ -29,14 +25,17 @@ export interface ProactiveDirectSend {
   message: OutboundMessage;
 }
 
+// DingTalk's text-emotion payload carries fixed platform IDs; the only
+// user-visible choice is the emoji itself (same convention Vela uses).
+export const EMOTION_ID = "2659900";
+export const EMOTION_BACKGROUND_ID = "im_bg_1";
+
 export interface DingTalkReaction {
   accessToken: string;
   robotCode: string;
   conversationId: string;
   messageId: string;
-  reaction: "👀";
-  emotionId: string;
-  backgroundId: string;
+  emoji: string;
 }
 
 export interface DingTalkStreamCreate {
@@ -62,115 +61,6 @@ export interface DingTalkStreamUpdate {
   error: boolean;
 }
 
-export interface RobotClient {
-  orgGroupSendWithOptions(
-    request: {
-      msgKey?: string;
-      msgParam?: string;
-      openConversationId?: string;
-      robotCode?: string;
-    },
-    headers: AccessTokenHeaders,
-    runtime: SdkRuntimeOptions,
-  ): Promise<{
-    statusCode?: number;
-    body?: { processQueryKey?: string };
-  }>;
-  batchSendOTOWithOptions(
-    request: {
-      msgKey?: string;
-      msgParam?: string;
-      robotCode?: string;
-      userIds?: string[];
-    },
-    headers: AccessTokenHeaders,
-    runtime: SdkRuntimeOptions,
-  ): Promise<{
-    statusCode?: number;
-    body?: {
-      processQueryKey?: string;
-      filteredStaffIdList?: string[];
-      flowControlledStaffIdList?: string[];
-      invalidStaffIdList?: string[];
-    };
-  }>;
-  robotReplyEmotionWithOptions(
-    request: {
-      emotionName?: string;
-      emotionType?: number;
-      openConversationId?: string;
-      openMsgId?: string;
-      robotCode?: string;
-      textEmotion?: {
-        backgroundId?: string;
-        emotionId?: string;
-        emotionName?: string;
-        text?: string;
-      };
-    },
-    headers: AccessTokenHeaders,
-    runtime: SdkRuntimeOptions,
-  ): Promise<{ statusCode?: number; body?: { success?: boolean } }>;
-  robotRecallEmotionWithOptions(
-    request: {
-      emotionName?: string;
-      emotionType?: number;
-      openConversationId?: string;
-      openMsgId?: string;
-      robotCode?: string;
-      textEmotion?: {
-        backgroundId?: string;
-        emotionId?: string;
-        emotionName?: string;
-        text?: string;
-      };
-    },
-    headers: AccessTokenHeaders,
-    runtime: SdkRuntimeOptions,
-  ): Promise<{ statusCode?: number; body?: { success?: boolean } }>;
-}
-
-export interface CardClient {
-  createAndDeliverWithOptions(
-    request: {
-      callbackType?: string;
-      cardData?: { cardParamMap?: Record<string, string> };
-      cardTemplateId?: string;
-      imGroupOpenDeliverModel?: { robotCode?: string };
-      imRobotOpenDeliverModel?: { spaceType?: string };
-      openSpaceId?: string;
-      outTrackId?: string;
-    },
-    headers: AccessTokenHeaders,
-    runtime: SdkRuntimeOptions,
-  ): Promise<{
-    statusCode?: number;
-    body?: {
-      success?: boolean;
-      result?: {
-        outTrackId?: string;
-        deliverResults?: Array<{ success?: boolean }>;
-      };
-    };
-  }>;
-  streamingUpdateWithOptions(
-    request: {
-      content?: string;
-      guid?: string;
-      isError?: boolean;
-      isFinalize?: boolean;
-      isFull?: boolean;
-      key?: string;
-      outTrackId?: string;
-    },
-    headers: AccessTokenHeaders,
-    runtime: SdkRuntimeOptions,
-  ): Promise<{
-    statusCode?: number;
-    body?: { success?: boolean; result?: boolean };
-  }>;
-}
-
 export interface DingTalkOpenApiPort {
   sendGroup(input: ProactiveGroupSend): Promise<string>;
   sendDirect(input: ProactiveDirectSend): Promise<string>;
@@ -190,19 +80,11 @@ export class DingTalkDeliveryError extends Error {
   }
 }
 
-function defaultRobotClient(): RobotClient {
-  return new robot.default(
-    new Config({ protocol: "https", regionId: "central" }),
-  ) as unknown as RobotClient;
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function defaultCardClient(): CardClient {
-  return new card.default(
-    new Config({ protocol: "https", regionId: "central" }),
-  ) as unknown as CardClient;
-}
-
-function messageRequest(message: OutboundMessage): {
+function messageBody(message: OutboundMessage): {
   msgKey: string;
   msgParam: string;
 } {
@@ -216,83 +98,119 @@ function messageRequest(message: OutboundMessage): {
   };
 }
 
-function tokenHeaders(accessToken: string): AccessTokenHeaders {
-  return { xAcsDingtalkAccessToken: accessToken };
+function stringList(value: unknown): string[] {
+  return Array.isArray(value) ? value.map((item) => String(item)) : [];
 }
 
-function runtimeOptions(): RuntimeOptions {
-  return new RuntimeOptions({ autoretry: false });
+function describeFailure(
+  label: string,
+  response: { status: number; payload: Record<string, unknown> },
+): string {
+  const code = String(response.payload.code ?? "").trim();
+  const message = String(response.payload.message ?? "").trim();
+  const detail = [code, message].filter((part) => part !== "").join(": ");
+  return detail === ""
+    ? `${label} failed with status ${response.status}`
+    : `${label} failed with status ${response.status}: ${detail}`;
 }
 
-function reactionRequest(input: DingTalkReaction): {
-  emotionName: string;
-  emotionType: number;
-  openConversationId: string;
-  openMsgId: string;
-  robotCode: string;
-  textEmotion: {
-    backgroundId: string;
-    emotionId: string;
-    emotionName: string;
-    text: string;
-  };
-} {
+// The AI card container reads these two variables for adaptive full-width
+// layout and section ordering; without autoLayout DingTalk renders the card
+// at its narrow default width.
+function aiCardLayoutParams(contentKey: string): Record<string, string> {
   return {
-    emotionName: input.reaction,
-    emotionType: 2,
-    openConversationId: input.conversationId,
-    openMsgId: input.messageId,
-    robotCode: input.robotCode,
-    textEmotion: {
-      backgroundId: input.backgroundId,
-      emotionId: input.emotionId,
-      emotionName: input.reaction,
-      text: input.reaction,
-    },
+    config: JSON.stringify({ autoLayout: true }),
+    sys_full_json_obj: JSON.stringify({ order: [contentKey] }),
   };
 }
 
 export class DingTalkOpenApi implements DingTalkOpenApiPort {
-  constructor(
-    private readonly robotClient: RobotClient = defaultRobotClient(),
-    private readonly cardClient: CardClient = defaultCardClient(),
-  ) {}
+  readonly #transport: DingTalkFetch;
+
+  constructor(transport: DingTalkFetch = createDingTalkFetch()) {
+    this.#transport = transport;
+  }
+
+  async #post(
+    path: string,
+    accessToken: string,
+    body: Record<string, unknown>,
+  ): Promise<{ status: number; payload: Record<string, unknown> }> {
+    const response = await this.#transport(`${OPENAPI_BASE}${path}`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-acs-dingtalk-access-token": accessToken,
+      },
+      body: JSON.stringify(body),
+    });
+    const text = await response.text();
+    let payload: unknown = {};
+    if (text.trim() !== "") {
+      try {
+        payload = JSON.parse(text);
+      } catch {
+        throw new Error("DingTalk returned a non-JSON response");
+      }
+    }
+    return { status: response.status, payload: isRecord(payload) ? payload : {} };
+  }
+
+  async #put(
+    path: string,
+    accessToken: string,
+    body: Record<string, unknown>,
+  ): Promise<{ status: number; payload: Record<string, unknown> }> {
+    const response = await this.#transport(`${OPENAPI_BASE}${path}`, {
+      method: "PUT",
+      headers: {
+        "content-type": "application/json",
+        "x-acs-dingtalk-access-token": accessToken,
+      },
+      body: JSON.stringify(body),
+    });
+    const text = await response.text();
+    let payload: unknown = {};
+    if (text.trim() !== "") {
+      try {
+        payload = JSON.parse(text);
+      } catch {
+        throw new Error("DingTalk returned a non-JSON response");
+      }
+    }
+    return { status: response.status, payload: isRecord(payload) ? payload : {} };
+  }
 
   async sendGroup(input: ProactiveGroupSend): Promise<string> {
-    const request = new robot.OrgGroupSendRequest({
-      ...messageRequest(input.message),
-      openConversationId: input.conversationId,
-      robotCode: input.robotCode,
-    });
-    const response = await this.robotClient.orgGroupSendWithOptions(
-      request,
-      new robot.OrgGroupSendHeaders(tokenHeaders(input.accessToken)),
-      runtimeOptions(),
+    const response = await this.#post(
+      "/v1.0/robot/groupMessages/send",
+      input.accessToken,
+      {
+        ...messageBody(input.message),
+        openConversationId: input.conversationId,
+        robotCode: input.robotCode,
+      },
     );
-    const receipt = response.body?.processQueryKey?.trim() ?? "";
-    if (response.statusCode !== 200 || receipt === "") {
-      throw new Error(
-        `DingTalk proactive group send failed with status ${response.statusCode ?? 0}`,
-      );
+    const receipt = String(response.payload.processQueryKey ?? "").trim();
+    if (response.status !== 200 || receipt === "") {
+      throw new Error(describeFailure("DingTalk proactive group send", response));
     }
     return receipt;
   }
 
   async sendDirect(input: ProactiveDirectSend): Promise<string> {
-    const request = new robot.BatchSendOTORequest({
-      ...messageRequest(input.message),
-      robotCode: input.robotCode,
-      userIds: [input.senderId],
-    });
-    const response = await this.robotClient.batchSendOTOWithOptions(
-      request,
-      new robot.BatchSendOTOHeaders(tokenHeaders(input.accessToken)),
-      runtimeOptions(),
+    const response = await this.#post(
+      "/v1.0/robot/oToMessages/batchSend",
+      input.accessToken,
+      {
+        ...messageBody(input.message),
+        robotCode: input.robotCode,
+        userIds: [input.senderId],
+      },
     );
-    const receipt = response.body?.processQueryKey?.trim() ?? "";
     const permanentlyRejected = [
-      ...(response.body?.filteredStaffIdList ?? []),
-      ...(response.body?.invalidStaffIdList ?? []),
+      ...stringList(response.payload.filteredStaffIdList),
+      ...stringList(response.payload.invalidStaffIdList),
     ];
     if (permanentlyRejected.length > 0) {
       throw new DingTalkDeliveryError(
@@ -300,113 +218,168 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
         "DingTalk proactive direct recipient is unavailable",
       );
     }
+    const receipt = String(response.payload.processQueryKey ?? "").trim();
     if (
-      response.statusCode !== 200 ||
+      response.status !== 200 ||
       receipt === "" ||
-      (response.body?.flowControlledStaffIdList ?? []).length > 0
+      stringList(response.payload.flowControlledStaffIdList).length > 0
     ) {
       throw new DingTalkDeliveryError(
         "transient",
-        `DingTalk proactive direct send failed with status ${response.statusCode ?? 0}`,
+        describeFailure("DingTalk proactive direct send", response),
       );
     }
     return receipt;
   }
 
   async replyEmotion(input: DingTalkReaction): Promise<void> {
-    const response = await this.robotClient.robotReplyEmotionWithOptions(
-      new robot.RobotReplyEmotionRequest(reactionRequest(input)),
-      new robot.RobotReplyEmotionHeaders(tokenHeaders(input.accessToken)),
-      runtimeOptions(),
+    const response = await this.#post(
+      "/v1.0/robot/emotion/reply",
+      input.accessToken,
+      emotionBody(input),
     );
-    if (response.statusCode !== 200 || response.body?.success !== true) {
-      throw new Error(
-        `DingTalk reaction failed with status ${response.statusCode ?? 0}`,
-      );
+    if (response.status !== 200 || response.payload.success !== true) {
+      throw new Error(describeFailure("DingTalk reaction", response));
     }
   }
 
   async recallEmotion(input: DingTalkReaction): Promise<void> {
-    const response = await this.robotClient.robotRecallEmotionWithOptions(
-      new robot.RobotRecallEmotionRequest(reactionRequest(input)),
-      new robot.RobotRecallEmotionHeaders(tokenHeaders(input.accessToken)),
-      runtimeOptions(),
+    const response = await this.#post(
+      "/v1.0/robot/emotion/recall",
+      input.accessToken,
+      emotionBody(input),
     );
-    if (response.statusCode !== 200 || response.body?.success !== true) {
-      throw new Error(
-        `DingTalk reaction removal failed with status ${response.statusCode ?? 0}`,
-      );
+    if (response.status !== 200 || response.payload.success !== true) {
+      throw new Error(describeFailure("DingTalk reaction removal", response));
     }
   }
 
   async createStream(input: DingTalkStreamCreate): Promise<void> {
     const group = input.conversationKind === "group";
-    const request = new card.CreateAndDeliverRequest({
-      callbackType: "STREAM",
-      cardData: new card.CreateAndDeliverRequestCardData({
-        cardParamMap: { [input.contentKey]: input.content },
-      }),
+    // Two-step delivery (create the instance so its open space registers,
+    // then deliver into it): the combined createAndDeliver endpoint reports
+    // "spaces of card is empty" for IM_ROBOT targets without this sequence.
+    const created = await this.#post("/v1.0/card/instances", input.accessToken, {
       cardTemplateId: input.templateId,
-      ...(group
-        ? {
-            imGroupOpenDeliverModel:
-              new card.CreateAndDeliverRequestImGroupOpenDeliverModel({
-                robotCode: input.robotCode,
-              }),
-          }
-        : {
-            imRobotOpenDeliverModel:
-              new card.CreateAndDeliverRequestImRobotOpenDeliverModel({
-                spaceType: "IM_ROBOT",
-              }),
-          }),
-      openSpaceId: group
-        ? `dtv1.card//IM_GROUP.${input.conversationId}`
-        : `dtv1.card//IM_ROBOT.${input.senderId}`,
       outTrackId: input.streamId,
+      callbackType: "STREAM",
+      cardData: {
+        cardParamMap: {
+          [input.contentKey]: input.content,
+          flowStatus: "2",
+          ...aiCardLayoutParams(input.contentKey),
+        },
+      },
+      imGroupOpenSpaceModel: { supportForward: true },
+      imRobotOpenSpaceModel: { supportForward: true },
     });
-    const response = await this.cardClient.createAndDeliverWithOptions(
-      request,
-      new card.CreateAndDeliverHeaders(tokenHeaders(input.accessToken)),
-      runtimeOptions(),
+    if (created.status !== 200) {
+      throw new Error(describeFailure("DingTalk streaming card creation", created));
+    }
+    const delivered = await this.#post(
+      "/v1.0/card/instances/deliver",
+      input.accessToken,
+      {
+        outTrackId: input.streamId,
+        userIdType: 1,
+        openSpaceId: group
+          ? `dtv1.card//IM_GROUP.${input.conversationId}`
+          : `dtv1.card//IM_ROBOT.${input.senderId}`,
+        ...(group
+          ? {
+              imGroupOpenDeliverModel: {
+                robotCode: input.robotCode,
+                extension: { dynamicSummary: "true" },
+              },
+            }
+          : {
+              imRobotOpenDeliverModel: {
+                spaceType: "IM_ROBOT",
+                robotCode: input.robotCode,
+                extension: { dynamicSummary: "true" },
+              },
+            }),
+      },
     );
-    const delivered = response.body?.result?.deliverResults ?? [];
+    const result = delivered.payload.result;
+    // instances/deliver answers result as the delivery array itself; older
+    // shapes nest it under result.deliverResults.
+    const deliveries = Array.isArray(result)
+      ? result
+      : isRecord(result) && Array.isArray(result.deliverResults)
+        ? result.deliverResults
+        : [];
     if (
-      response.statusCode !== 200 ||
-      response.body?.success !== true ||
-      response.body.result?.outTrackId !== input.streamId ||
-      delivered.length === 0 ||
-      delivered.some((item) => item.success !== true)
+      delivered.status !== 200 ||
+      delivered.payload.success === false ||
+      deliveries.length === 0 ||
+      deliveries.some((item) => isRecord(item) && item.success !== true)
     ) {
+      const firstError = deliveries
+        .map((item) => (isRecord(item) ? String(item.errorMsg ?? "") : ""))
+        .find((text) => text !== "");
       throw new Error(
-        `DingTalk streaming card creation failed with status ${response.statusCode ?? 0}`,
+        firstError === undefined
+          ? describeFailure("DingTalk streaming card delivery", delivered)
+          : `DingTalk streaming card delivery failed: ${firstError}`,
       );
     }
   }
 
   async updateStream(input: DingTalkStreamUpdate): Promise<void> {
-    const request = new card.StreamingUpdateRequest({
-      content: input.content,
-      guid: input.operationId,
-      isError: input.error,
-      isFinalize: input.final,
-      isFull: input.full,
-      key: input.contentKey,
-      outTrackId: input.streamId,
-    });
-    const response = await this.cardClient.streamingUpdateWithOptions(
-      request,
-      new card.StreamingUpdateHeaders(tokenHeaders(input.accessToken)),
-      runtimeOptions(),
+    const response = await this.#put(
+      "/v1.0/card/streaming",
+      input.accessToken,
+      {
+        content: input.content,
+        guid: input.operationId,
+        isError: input.error,
+        isFinalize: input.final,
+        isFull: input.full,
+        key: input.contentKey,
+        outTrackId: input.streamId,
+      },
     );
     if (
-      response.statusCode !== 200 ||
-      response.body?.success !== true ||
-      response.body.result !== true
+      response.status !== 200 ||
+      response.payload.success !== true ||
+      response.payload.result !== true
     ) {
-      throw new Error(
-        `DingTalk streaming card update failed with status ${response.statusCode ?? 0}`,
-      );
+      throw new Error(describeFailure("DingTalk streaming card update", response));
+    }
+    if (!input.final) return;
+    // The custom template renders its lifecycle from the flowStatus variable,
+    // which the streaming endpoint does not drive; persist the terminal state
+    // explicitly once the stream finalizes.
+    const settled = await this.#put("/v1.0/card/instances", input.accessToken, {
+      outTrackId: input.streamId,
+      cardData: {
+        cardParamMap: {
+          [input.contentKey]: input.content,
+          flowStatus: input.error ? "5" : "3",
+          ...aiCardLayoutParams(input.contentKey),
+        },
+      },
+      cardUpdateOptions: { updateCardDataByKey: true },
+    });
+    if (settled.status !== 200 || settled.payload.success === false) {
+      throw new Error(describeFailure("DingTalk streaming card finalization", settled));
     }
   }
+}
+
+function emotionBody(input: DingTalkReaction): Record<string, unknown> {
+  return {
+    emotionName: input.emoji,
+    emotionType: 2,
+    openConversationId: input.conversationId,
+    openMsgId: input.messageId,
+    robotCode: input.robotCode,
+    textEmotion: {
+      backgroundId: EMOTION_BACKGROUND_ID,
+      emotionId: EMOTION_ID,
+      emotionName: input.emoji,
+      text: input.emoji,
+    },
+  };
 }

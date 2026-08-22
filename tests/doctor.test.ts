@@ -97,8 +97,7 @@ test("doctor rejects a configured default Agent that was later disabled", () => 
         defaultAgentId: agent.agentId,
         streamingCardTemplateId: "template-a",
         streamingCardContentKey: "content",
-        reactionEmotionId: "tenant-eye-emotion",
-        reactionBackgroundId: "tenant-eye-background",
+        reactionEmoji: "👀",
       },
       1,
     );
@@ -132,9 +131,11 @@ test("doctor rejects an enabled connection without a streaming card template", (
     expect(report.issues).toContain(
       "streaming card template is not configured for connection connection-b",
     );
-    expect(report.issues).toContain(
-      "reaction emotion is not configured for connection connection-b",
-    );
+    // Reactions now default to the built-in 👀 emoji, so a fresh channel is
+    // not flagged for emotion configuration anymore.
+    expect(
+      report.issues.some((issue) => issue.includes("reaction")),
+    ).toBe(false);
   } finally {
     value.registry.close();
   }

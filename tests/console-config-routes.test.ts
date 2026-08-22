@@ -148,3 +148,16 @@ test("rejects channel smoke requests without a target", async () => {
   );
   expect(response.status).toBe(404);
 });
+
+test("reuses one persistent console token across restarts", async () => {
+  const root = mkdtempSync(join(tmpdir(), "voxloom-console-token-"));
+  roots.push(root);
+  const paths = resolvePaths(root);
+  const first = await startAdminConsole({ paths, hostname: "127.0.0.1", port: 0 });
+  const firstToken = first.token;
+  await first.stop();
+  const second = await startAdminConsole({ paths, hostname: "127.0.0.1", port: 0 });
+  stops.push(() => second.stop());
+  expect(second.token).toBe(firstToken);
+  expect(firstToken.length).toBeGreaterThanOrEqual(32);
+});

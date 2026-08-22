@@ -12,8 +12,8 @@ import {
   DingTalkOpenApi,
   DingTalkDeliveryError,
   type DingTalkOpenApiPort,
-  type RobotClient,
 } from "../src/channels/dingtalk/openapi.ts";
+import type { DingTalkFetch } from "../src/channels/dingtalk/ipv4-transport.ts";
 import { ChannelSendError } from "../src/channels/contracts.ts";
 import { normalizeDingTalkCallback } from "../src/channels/dingtalk/payload.ts";
 import type { ChannelConnection } from "../src/domain.ts";
@@ -71,12 +71,41 @@ test("rejects a callback without a conversation type", () => {
   ).toThrow("conversationType");
 });
 
+const defaultTokenFetcher = async () => "access-token";
+
+interface RecordedRequest {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  body: unknown;
+}
+
+function fakeTransport(
+  routes: Record<string, { status?: number; payload?: unknown }> = {},
+): { transport: DingTalkFetch; requests: RecordedRequest[] } {
+  const requests: RecordedRequest[] = [];
+  const transport: DingTalkFetch = async (url, init) => {
+    const path = new URL(url).pathname;
+    requests.push({
+      url,
+      method: init.method,
+      headers: init.headers,
+      body: JSON.parse(init.body),
+    });
+    const route = routes[path] ?? {};
+    return {
+      status: route.status ?? 200,
+      text: async () => JSON.stringify(route.payload ?? {}),
+    };
+  };
+  return { transport, requests };
+}
+
 class FakeStreamClient implements DingTalkStreamClient {
   connected = false;
   reconnecting = false;
   callback: ((frame: DingTalkStreamFrame) => void | Promise<void>) | null = null;
   callbackResponses: Array<{ messageId: string; body: unknown }> = [];
-  tokenReads = 0;
 
   registerCallbackListener(
     _topic: string,
@@ -103,7 +132,6 @@ class FakeStreamClient implements DingTalkStreamClient {
   }
 
   async getAccessToken(): Promise<string> {
-    this.tokenReads += 1;
     return "access-token";
   }
 }
@@ -123,8 +151,7 @@ const connection: ChannelConnection = {
   defaultAgentId: null,
   streamingCardTemplateId: null,
   streamingCardContentKey: "content",
-  reactionEmotionId: "tenant-eye-emotion",
-  reactionBackgroundId: "tenant-eye-background",
+  reactionEmoji: "👀",
 };
 
 function fakeOpenApi(
@@ -137,28 +164,6 @@ function fakeOpenApi(
     recallEmotion: async () => {},
     createStream: async () => {},
     updateStream: async () => {},
-    ...overrides,
-  };
-}
-
-function fakeRobotClient(overrides: Partial<RobotClient>): RobotClient {
-  return {
-    orgGroupSendWithOptions: async () => ({
-      statusCode: 200,
-      body: { processQueryKey: "group-message" },
-    }),
-    batchSendOTOWithOptions: async () => ({
-      statusCode: 200,
-      body: { processQueryKey: "direct-message" },
-    }),
-    robotReplyEmotionWithOptions: async () => ({
-      statusCode: 200,
-      body: { success: true },
-    }),
-    robotRecallEmotionWithOptions: async () => ({
-      statusCode: 200,
-      body: { success: true },
-    }),
     ...overrides,
   };
 }
@@ -182,6 +187,7 @@ test("persists a callback before ACK and uses durable proactive delivery", async
       },
     }),
     clientFactory: () => client,
+    accessTokenFetcher: defaultTokenFetcher,
     now: () => 1_787_155_201_000,
   });
 
@@ -219,6 +225,7 @@ test("falls back to proactive delivery and caches access tokens", async () => {
   const client = new FakeStreamClient();
   const proactive: unknown[] = [];
   const direct: unknown[] = [];
+  const tokenRequests: unknown[] = [];
   const adapter = new DingTalkAdapter({
     credentials: {
       getDingTalkSecret: () => ({ value: "client-secret", generation: 1 }),
@@ -235,6 +242,10 @@ test("falls back to proactive delivery and caches access tokens", async () => {
       },
     }),
     clientFactory: () => client,
+    accessTokenFetcher: async (input) => {
+      tokenRequests.push(input);
+      return "access-token";
+    },
     now: () => 1_787_159_000_000,
   });
   await adapter.connect(connection);
@@ -263,7 +274,9 @@ test("falls back to proactive delivery and caches access tokens", async () => {
     { format: "text", text: "单聊完成" },
   );
 
-  expect(client.tokenReads).toBe(1);
+  expect(tokenRequests).toEqual([
+    { clientId: "client-id", clientSecret: "client-secret" },
+  ]);
   expect(proactive).toHaveLength(2);
   expect(direct).toHaveLength(1);
   expect(direct[0]).toMatchObject({ senderId: "staff-1" });
@@ -271,13 +284,10 @@ test("falls back to proactive delivery and caches access tokens", async () => {
 });
 
 test("builds the official proactive group request and checks its receipt", async () => {
-  const calls: Array<Record<string, unknown>> = [];
-  const api = new DingTalkOpenApi(fakeRobotClient({
-    orgGroupSendWithOptions: async (request, headers, runtime) => {
-      calls.push({ request, headers, runtime });
-      return { statusCode: 200, body: { processQueryKey: "query-key" } };
-    },
-  }));
+  const server = fakeTransport({
+    "/v1.0/robot/groupMessages/send": { payload: { processQueryKey: "query-key" } },
+  });
+  const api = new DingTalkOpenApi(server.transport);
 
   const receipt = await api.sendGroup({
     accessToken: "access-token",
@@ -287,76 +297,56 @@ test("builds the official proactive group request and checks its receipt", async
   });
 
   expect(receipt).toBe("query-key");
-  expect(JSON.stringify(calls[0]?.request)).toContain("sampleMarkdown");
-  expect(JSON.stringify(calls[0]?.request)).toContain("cid-group-1");
-  expect(calls[0]?.request).not.toHaveProperty("token");
+  expect(server.requests).toHaveLength(1);
+  const request = server.requests[0]!;
+  expect(request.method).toBe("POST");
+  expect(request.url).toBe("https://api.dingtalk.com/v1.0/robot/groupMessages/send");
+  expect(request.headers["x-acs-dingtalk-access-token"]).toBe("access-token");
+  expect(request.body).toEqual({
+    msgKey: "sampleMarkdown",
+    msgParam: JSON.stringify({ title: "VoxLoom", text: "**完成**" }),
+    openConversationId: "cid-group-1",
+    robotCode: "robot-1",
+  });
 });
 
 test("builds official reaction, direct, and streaming card requests", async () => {
-  const robotCalls: Array<{ operation: string; request: unknown; headers: unknown }> = [];
-  const cardCalls: Array<{ operation: string; request: unknown; headers: unknown }> = [];
-  const api = new DingTalkOpenApi(
-    {
-      orgGroupSendWithOptions: async () => ({
-        statusCode: 200,
-        body: { processQueryKey: "group-query" },
-      }),
-      batchSendOTOWithOptions: async (request, headers) => {
-        robotCalls.push({ operation: "direct", request, headers });
-        return {
-          statusCode: 200,
-          body: {
-            processQueryKey: "direct-query",
-            filteredStaffIdList: [],
-            flowControlledStaffIdList: [],
-            invalidStaffIdList: [],
-          },
-        };
-      },
-      robotReplyEmotionWithOptions: async (request, headers) => {
-        robotCalls.push({ operation: "react", request, headers });
-        return { statusCode: 200, body: { success: true } };
-      },
-      robotRecallEmotionWithOptions: async (request, headers) => {
-        robotCalls.push({ operation: "remove", request, headers });
-        return { statusCode: 200, body: { success: true } };
+  const server = fakeTransport({
+    "/v1.0/robot/oToMessages/batchSend": {
+      payload: {
+        processQueryKey: "direct-query",
+        filteredStaffIdList: [],
+        flowControlledStaffIdList: [],
+        invalidStaffIdList: [],
       },
     },
-    {
-      createAndDeliverWithOptions: async (request, headers) => {
-        cardCalls.push({ operation: "create", request, headers });
-        return {
-          statusCode: 200,
-          body: {
-            success: true,
-            result: {
-              outTrackId: String((request as { outTrackId?: string }).outTrackId),
-              deliverResults: [{ success: true }],
-            },
-          },
-        };
-      },
-      streamingUpdateWithOptions: async (request, headers) => {
-        cardCalls.push({ operation: "update", request, headers });
-        return { statusCode: 200, body: { success: true, result: true } };
-      },
+    "/v1.0/robot/emotion/reply": { payload: { success: true } },
+    "/v1.0/robot/emotion/recall": { payload: { success: true } },
+    "/v1.0/card/instances": { payload: { success: true } },
+    "/v1.0/card/instances/deliver": {
+      payload: { success: true, result: [{ success: true }] },
     },
-  );
+    "/v1.0/card/streaming": { payload: { success: true, result: true } },
+  });
+  const api = new DingTalkOpenApi(server.transport);
 
   const reaction = {
     accessToken: "access-token",
     robotCode: "robot-1",
     conversationId: "cid-direct-1",
     messageId: "msg-direct-1",
-    reaction: "👀" as const,
-    emotionId: "tenant-eye-emotion",
-    backgroundId: "tenant-eye-background",
+    emoji: "👀",
   };
   await api.replyEmotion(reaction);
   await api.recallEmotion(reaction);
-  expect(
-    robotCalls.filter((call) => call.operation !== "direct").map((call) => call.request),
-  ).toEqual([
+  const emotionRequests = server.requests.filter((request) =>
+    request.url.includes("/emotion/")
+  );
+  expect(emotionRequests.map((request) => request.url)).toEqual([
+    "https://api.dingtalk.com/v1.0/robot/emotion/reply",
+    "https://api.dingtalk.com/v1.0/robot/emotion/recall",
+  ]);
+  expect(emotionRequests.map((request) => request.body)).toEqual([
     {
       emotionName: "👀",
       emotionType: 2,
@@ -364,8 +354,8 @@ test("builds official reaction, direct, and streaming card requests", async () =
       openMsgId: "msg-direct-1",
       robotCode: "robot-1",
       textEmotion: {
-        backgroundId: "tenant-eye-background",
-        emotionId: "tenant-eye-emotion",
+        backgroundId: "im_bg_1",
+        emotionId: "2659900",
         emotionName: "👀",
         text: "👀",
       },
@@ -377,8 +367,8 @@ test("builds official reaction, direct, and streaming card requests", async () =
       openMsgId: "msg-direct-1",
       robotCode: "robot-1",
       textEmotion: {
-        backgroundId: "tenant-eye-background",
-        emotionId: "tenant-eye-emotion",
+        backgroundId: "im_bg_1",
+        emotionId: "2659900",
         emotionName: "👀",
         text: "👀",
       },
@@ -393,7 +383,8 @@ test("builds official reaction, direct, and streaming card requests", async () =
       message: { format: "text", text: "完成" },
     }),
   ).toBe("direct-query");
-  expect(robotCalls.at(-1)?.request).toEqual({
+  const directRequest = server.requests.at(-1)!;
+  expect(directRequest.body).toEqual({
     msgKey: "sampleText",
     msgParam: JSON.stringify({ content: "完成" }),
     robotCode: "robot-1",
@@ -422,22 +413,65 @@ test("builds official reaction, direct, and streaming card requests", async () =
     contentKey: "content",
     content: "第一段",
   });
-  expect(cardCalls[0]?.request).toEqual({
-    callbackType: "STREAM",
-    cardData: { cardParamMap: { content: "第一段" } },
-    cardTemplateId: "template-1",
-    imGroupOpenDeliverModel: { robotCode: "robot-1" },
-    openSpaceId: "dtv1.card//IM_GROUP.cid-group-1",
-    outTrackId: "stream-group-1",
-  });
-  expect(cardCalls[1]?.request).toEqual({
-    callbackType: "STREAM",
-    cardData: { cardParamMap: { content: "第一段" } },
-    cardTemplateId: "template-1",
-    imRobotOpenDeliverModel: { spaceType: "IM_ROBOT" },
-    openSpaceId: "dtv1.card//IM_ROBOT.staff-1",
-    outTrackId: "stream-direct-1",
-  });
+  const cardCreates = server.requests.filter(
+    (request) => request.url === "https://api.dingtalk.com/v1.0/card/instances",
+  );
+  expect(cardCreates.map((request) => request.body)).toEqual([
+    {
+      cardTemplateId: "template-1",
+      outTrackId: "stream-group-1",
+      callbackType: "STREAM",
+      cardData: {
+        cardParamMap: {
+          content: "第一段",
+          flowStatus: "2",
+          config: JSON.stringify({ autoLayout: true }),
+          sys_full_json_obj: JSON.stringify({ order: ["content"] }),
+        },
+      },
+      imGroupOpenSpaceModel: { supportForward: true },
+      imRobotOpenSpaceModel: { supportForward: true },
+    },
+    {
+      cardTemplateId: "template-1",
+      outTrackId: "stream-direct-1",
+      callbackType: "STREAM",
+      cardData: {
+        cardParamMap: {
+          content: "第一段",
+          flowStatus: "2",
+          config: JSON.stringify({ autoLayout: true }),
+          sys_full_json_obj: JSON.stringify({ order: ["content"] }),
+        },
+      },
+      imGroupOpenSpaceModel: { supportForward: true },
+      imRobotOpenSpaceModel: { supportForward: true },
+    },
+  ]);
+  const cardDelivers = server.requests.filter(
+    (request) => request.url === "https://api.dingtalk.com/v1.0/card/instances/deliver",
+  );
+  expect(cardDelivers.map((request) => request.body)).toEqual([
+    {
+      outTrackId: "stream-group-1",
+      userIdType: 1,
+      openSpaceId: "dtv1.card//IM_GROUP.cid-group-1",
+      imGroupOpenDeliverModel: {
+        robotCode: "robot-1",
+        extension: { dynamicSummary: "true" },
+      },
+    },
+    {
+      outTrackId: "stream-direct-1",
+      userIdType: 1,
+      openSpaceId: "dtv1.card//IM_ROBOT.staff-1",
+      imRobotOpenDeliverModel: {
+        spaceType: "IM_ROBOT",
+        robotCode: "robot-1",
+        extension: { dynamicSummary: "true" },
+      },
+    },
+  ]);
 
   await api.updateStream({
     accessToken: "access-token",
@@ -449,7 +483,10 @@ test("builds official reaction, direct, and streaming card requests", async () =
     final: false,
     error: false,
   });
-  expect(cardCalls[2]?.request).toEqual({
+  const update = server.requests.at(-1)!;
+  expect(update.method).toBe("PUT");
+  expect(update.url).toBe("https://api.dingtalk.com/v1.0/card/streaming");
+  expect(update.body).toEqual({
     content: "第一段第二段",
     guid: "update-7",
     isError: false,
@@ -458,24 +495,49 @@ test("builds official reaction, direct, and streaming card requests", async () =
     key: "content",
     outTrackId: "stream-direct-1",
   });
-  for (const call of [...robotCalls, ...cardCalls]) {
-    expect(call.headers).toEqual({ xAcsDingtalkAccessToken: "access-token" });
-    expect(call.request).not.toHaveProperty("token");
+  await api.updateStream({
+    accessToken: "access-token",
+    streamId: "stream-direct-1",
+    operationId: "update-8",
+    contentKey: "content",
+    content: "第一段第二段",
+    full: true,
+    final: true,
+    error: false,
+  });
+  const finalized = server.requests.at(-1)!;
+  expect(finalized.method).toBe("PUT");
+  expect(finalized.url).toBe("https://api.dingtalk.com/v1.0/card/instances");
+  expect(finalized.body).toEqual({
+    outTrackId: "stream-direct-1",
+    cardData: {
+      cardParamMap: {
+        content: "第一段第二段",
+        flowStatus: "3",
+        config: JSON.stringify({ autoLayout: true }),
+        sys_full_json_obj: JSON.stringify({ order: ["content"] }),
+      },
+    },
+    cardUpdateOptions: { updateCardDataByKey: true },
+  });
+  for (const request of server.requests) {
+    expect(request.headers["x-acs-dingtalk-access-token"]).toBe("access-token");
+    expect(request.body).not.toHaveProperty("token");
   }
 });
 
 test("classifies an invalid proactive direct recipient as permanent", async () => {
-  const api = new DingTalkOpenApi(fakeRobotClient({
-    batchSendOTOWithOptions: async () => ({
-      statusCode: 200,
-      body: {
+  const server = fakeTransport({
+    "/v1.0/robot/oToMessages/batchSend": {
+      payload: {
         processQueryKey: "direct-query",
         filteredStaffIdList: [],
         flowControlledStaffIdList: [],
         invalidStaffIdList: ["staff-1"],
       },
-    }),
-  }));
+    },
+  });
+  const api = new DingTalkOpenApi(server.transport);
 
   let failure: unknown;
   try {
@@ -506,6 +568,7 @@ test("preserves permanent direct-send classification through the adapter", async
       },
     }),
     clientFactory: () => client,
+    accessTokenFetcher: defaultTokenFetcher,
   });
   await adapter.connect(connection);
 
@@ -530,27 +593,12 @@ test("preserves permanent direct-send classification through the adapter", async
 });
 
 test("fails closed when DingTalk returns no card delivery result", async () => {
-  const api = new DingTalkOpenApi(
-    {
-      orgGroupSendWithOptions: async () => ({ statusCode: 200 }),
-      batchSendOTOWithOptions: async () => ({ statusCode: 200 }),
-      robotReplyEmotionWithOptions: async () => ({ statusCode: 200 }),
-      robotRecallEmotionWithOptions: async () => ({ statusCode: 200 }),
+  const api = new DingTalkOpenApi(fakeTransport({
+    "/v1.0/card/instances": { payload: { success: true } },
+    "/v1.0/card/instances/deliver": {
+      payload: { success: true, result: [] },
     },
-    {
-      createAndDeliverWithOptions: async (request) => ({
-        statusCode: 200,
-        body: {
-          success: true,
-          result: {
-            outTrackId: String(request.outTrackId),
-            deliverResults: [],
-          },
-        },
-      }),
-      streamingUpdateWithOptions: async () => ({ statusCode: 200 }),
-    },
-  );
+  }).transport);
 
   await expect(
     api.createStream({
@@ -564,12 +612,13 @@ test("fails closed when DingTalk returns no card delivery result", async () => {
       contentKey: "content",
       content: "第一段",
     }),
-  ).rejects.toThrow("streaming card creation failed");
+  ).rejects.toThrow("streaming card delivery failed");
 });
 
 test("advertises lifecycle capabilities and shares one access token", async () => {
   const client = new FakeStreamClient();
   const operations: string[] = [];
+  let tokenRequests = 0;
   const adapter = new DingTalkAdapter({
     credentials: {
       getDingTalkSecret: () => ({ value: "client-secret", generation: 1 }),
@@ -590,6 +639,10 @@ test("advertises lifecycle capabilities and shares one access token", async () =
       },
     }),
     clientFactory: () => client,
+    accessTokenFetcher: async () => {
+      tokenRequests += 1;
+      return "access-token";
+    },
   });
   await adapter.connect({
     ...connection,
@@ -608,8 +661,8 @@ test("advertises lifecycle capabilities and shares one access token", async () =
     senderId: "staff-1",
     inboundTransportEventId: "msg-direct-1",
   };
-  await adapter.react(target, "👀");
-  await adapter.removeReaction(target, "👀");
+  await adapter.react(target);
+  await adapter.removeReaction(target);
   await adapter.startStream({
     target,
     streamId: "stream-1",
@@ -629,7 +682,7 @@ test("advertises lifecycle capabilities and shares one access token", async () =
   });
 
   expect(operations).toEqual(["react", "remove", "start:direct", "update"]);
-  expect(client.tokenReads).toBe(1);
+  expect(tokenRequests).toBe(1);
 });
 
 test("does not advertise reactions without tenant emotion configuration", async () => {
@@ -641,11 +694,11 @@ test("does not advertise reactions without tenant emotion configuration", async 
     acceptInbound: async () => ({ inboxId: "inbox", duplicate: false }),
     openApi: fakeOpenApi(),
     clientFactory: () => client,
+    accessTokenFetcher: defaultTokenFetcher,
   });
   await adapter.connect({
     ...connection,
-    reactionEmotionId: null,
-    reactionBackgroundId: null,
+    reactionEmoji: null,
   });
 
   expect(adapter.capabilities("c1").reaction).toBe(false);
@@ -664,6 +717,7 @@ test("redacts access tokens from lifecycle failures", async () => {
       },
     }),
     clientFactory: () => client,
+    accessTokenFetcher: defaultTokenFetcher,
   });
   await adapter.connect(connection);
 
@@ -677,7 +731,6 @@ test("redacts access tokens from lifecycle failures", async () => {
         senderId: "staff-1",
         inboundTransportEventId: "msg-direct-1",
       },
-      "👀",
     );
   } catch (error) {
     message = error instanceof Error ? error.message : String(error);
@@ -697,6 +750,7 @@ test("does not ACK when durable inbox acceptance fails", async () => {
     },
     openApi: fakeOpenApi({ sendGroup: async () => "unused" }),
     clientFactory: () => client,
+    accessTokenFetcher: defaultTokenFetcher,
     now: () => 1_787_155_201_000,
   });
   await adapter.connect(connection);
@@ -724,6 +778,7 @@ test("duplicate Stream callbacks increment durable evidence without a second inb
     },
     openApi: fakeOpenApi({ sendGroup: async () => "unused" }),
     clientFactory: () => client,
+    accessTokenFetcher: defaultTokenFetcher,
     now: () => 1_787_155_201_000,
   });
   try {
@@ -752,9 +807,6 @@ test("duplicate Stream callbacks increment durable evidence without a second inb
 
 test("redacts credentials from access-token failures", async () => {
   const client = new FakeStreamClient();
-  client.getAccessToken = async () => {
-    throw new Error("token request exposed client-secret");
-  };
   const adapter = new DingTalkAdapter({
     credentials: {
       getDingTalkSecret: () => ({ value: "client-secret", generation: 1 }),
@@ -762,6 +814,9 @@ test("redacts credentials from access-token failures", async () => {
     acceptInbound: async () => ({ inboxId: "inbox", duplicate: false }),
     openApi: fakeOpenApi({ sendGroup: async () => "unused" }),
     clientFactory: () => client,
+    accessTokenFetcher: async () => {
+      throw new Error("token request exposed client-secret");
+    },
   });
   await adapter.connect(connection);
 
@@ -799,6 +854,7 @@ test("structurally redacts dynamic Stream credentials and WebSocket URLs", async
     acceptInbound: async () => ({ inboxId: "inbox", duplicate: false }),
     openApi: fakeOpenApi({ sendGroup: async () => "unused" }),
     clientFactory: () => client,
+    accessTokenFetcher: defaultTokenFetcher,
     onHealth: (_connectionId, state) => health.push(state.detail),
   });
 

@@ -27,6 +27,10 @@ import {
   DingTalkDeliveryError,
   type DingTalkOpenApiPort,
 } from "./openapi.ts";
+import {
+  fetchDingTalkAccessToken,
+  type DingTalkAccessTokenInput,
+} from "./ipv4-transport.ts";
 import { normalizeDingTalkCallback } from "./payload.ts";
 
 const TOKEN_CACHE_MS = 90 * 60 * 1_000;
@@ -59,6 +63,10 @@ export type DingTalkClientFactory = (
   clientSecret: string,
 ) => DingTalkStreamClient;
 
+export type AccessTokenFetcher = (
+  input: DingTalkAccessTokenInput,
+) => Promise<string>;
+
 interface HealthSink {
   (connectionId: string, health: ChannelHealth): void;
 }
@@ -68,6 +76,10 @@ export interface DingTalkAdapterOptions {
   acceptInbound: AcceptInbound;
   openApi?: DingTalkOpenApiPort;
   clientFactory?: DingTalkClientFactory;
+  // OpenAPI access tokens go through the IPv4-pinned transport by default
+  // (see ipv4-transport.ts); the stream SDK token endpoint is legacy and
+  // cannot be pinned.
+  accessTokenFetcher?: AccessTokenFetcher;
   now?: () => number;
   onHealth?: HealthSink;
 }
@@ -107,6 +119,7 @@ export class DingTalkAdapter implements ChannelAdapter {
   readonly #acceptInbound: AcceptInbound;
   readonly #openApi: DingTalkOpenApiPort;
   readonly #clientFactory: DingTalkClientFactory;
+  readonly #accessTokenFetcher: AccessTokenFetcher;
   readonly #now: () => number;
   readonly #onHealth: HealthSink | undefined;
   readonly #connections = new Map<string, ConnectionState>();
@@ -118,6 +131,7 @@ export class DingTalkAdapter implements ChannelAdapter {
     this.#acceptInbound = options.acceptInbound;
     this.#openApi = options.openApi ?? new DingTalkOpenApi();
     this.#clientFactory = options.clientFactory ?? defaultClientFactory;
+    this.#accessTokenFetcher = options.accessTokenFetcher ?? fetchDingTalkAccessToken;
     this.#now = options.now ?? Date.now;
     this.#onHealth = options.onHealth;
   }
@@ -203,18 +217,15 @@ export class DingTalkAdapter implements ChannelAdapter {
   capabilities(connectionId: string): ChannelCapabilities {
     const connection = this.#connections.get(connectionId)?.connection;
     return {
-      reaction:
-        connection?.reactionEmotionId !== null &&
-        connection?.reactionEmotionId !== undefined &&
-        connection.reactionBackgroundId !== null,
+      reaction: (connection?.reactionEmoji?.trim() ?? "") !== "",
       streamingMessage: true,
       directSend: true,
     };
   }
 
-  async react(target: MessageTarget, reaction: "👀"): Promise<void> {
+  async react(target: MessageTarget): Promise<void> {
     const state = this.#activeState(target.connectionId);
-    const reactionConfiguration = this.#reactionConfiguration(state);
+    const emoji = this.#reactionEmoji(state);
     const accessToken = await this.#accessToken(target.connectionId, state);
     try {
       await this.#openApi.replyEmotion({
@@ -222,20 +233,16 @@ export class DingTalkAdapter implements ChannelAdapter {
         robotCode: state.connection.robotCode,
         conversationId: target.conversationId,
         messageId: target.inboundTransportEventId,
-        reaction,
-        ...reactionConfiguration,
+        emoji,
       });
     } catch (error) {
       throw new Error(this.#redactError(error, state, [accessToken]));
     }
   }
 
-  async removeReaction(
-    target: MessageTarget,
-    reaction: "👀",
-  ): Promise<void> {
+  async removeReaction(target: MessageTarget): Promise<void> {
     const state = this.#activeState(target.connectionId);
-    const reactionConfiguration = this.#reactionConfiguration(state);
+    const emoji = this.#reactionEmoji(state);
     const accessToken = await this.#accessToken(target.connectionId, state);
     try {
       await this.#openApi.recallEmotion({
@@ -243,8 +250,7 @@ export class DingTalkAdapter implements ChannelAdapter {
         robotCode: state.connection.robotCode,
         conversationId: target.conversationId,
         messageId: target.inboundTransportEventId,
-        reaction,
-        ...reactionConfiguration,
+        emoji,
       });
     } catch (error) {
       throw new Error(this.#redactError(error, state, [accessToken]));
@@ -336,18 +342,14 @@ export class DingTalkAdapter implements ChannelAdapter {
     return state;
   }
 
-  #reactionConfiguration(state: ConnectionState): {
-    emotionId: string;
-    backgroundId: string;
-  } {
-    const emotionId = state.connection.reactionEmotionId;
-    const backgroundId = state.connection.reactionBackgroundId;
-    if (emotionId === null || backgroundId === null) {
+  #reactionEmoji(state: ConnectionState): string {
+    const emoji = state.connection.reactionEmoji?.trim() ?? "";
+    if (emoji === "") {
       throw new Error(
-        `DingTalk connection ${state.connection.connectionId} has no reaction emotion configuration`,
+        `DingTalk connection ${state.connection.connectionId} has no reaction emoji configured`,
       );
     }
-    return { emotionId, backgroundId };
+    return emoji;
   }
 
   async #accessToken(
@@ -358,7 +360,10 @@ export class DingTalkAdapter implements ChannelAdapter {
     if (cached !== undefined && this.#now() < cached.expiresAt) return cached.value;
     let value: string;
     try {
-      value = String(await state.client.getAccessToken()).trim();
+      value = (await this.#accessTokenFetcher({
+        clientId: state.connection.clientId,
+        clientSecret: state.clientSecret,
+      })).trim();
     } catch (error) {
       throw new Error(this.#redactError(error, state));
     }

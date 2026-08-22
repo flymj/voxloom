@@ -70,11 +70,11 @@ class RecordingChannel implements ChannelAdapter {
   capabilities(): ChannelCapabilities {
     return { reaction: true, streamingMessage: true, directSend: true };
   }
-  async react(_target: MessageTarget, _reaction: "👀"): Promise<void> {
+  async react(_target: MessageTarget): Promise<void> {
     this.order.push("react");
     if (this.failReaction) throw new Error("reaction token=secret-ticket");
   }
-  async removeReaction(_target: MessageTarget, _reaction: "👀"): Promise<void> {
+  async removeReaction(_target: MessageTarget): Promise<void> {
     this.order.push("remove");
     if (this.removalFailuresRemaining > 0) {
       this.removalFailuresRemaining -= 1;
@@ -177,17 +177,20 @@ test("creates one card, removes the reaction after delivery, and coalesces updat
     delta: "第二段",
   });
 
-  expect(fixture.channel.order).toEqual(["react", "start", "remove"]);
-  expect(fixture.channel.starts[0]?.content).toBe("第");
-  expect(fixture.channel.updates).toHaveLength(0);
+  // The first chunk flushes immediately (and drops the reaction); later
+  // chunks coalesce on the timer/size budget.
+  expect(fixture.channel.order).toEqual(["react", "start", "update", "remove"]);
+  expect(fixture.channel.starts[0]?.content).toBe(PROCESSING_CONTENT);
+  expect(fixture.channel.updates).toHaveLength(1);
+  expect(fixture.channel.updates[0]).toMatchObject({ content: "第", final: false });
   await fixture.scheduler.flush();
   await delivery.idle();
-  expect(fixture.channel.updates[0]).toMatchObject({
+  expect(fixture.channel.updates[1]).toMatchObject({
     content: "第一段第二段",
     full: true,
     final: false,
   });
-  expect(fixture.channel.updates[0]?.operationId).toMatch(
+  expect(fixture.channel.updates[1]?.operationId).toMatch(
     /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
   );
 
@@ -203,6 +206,7 @@ test("creates one card, removes the reaction after delivery, and coalesces updat
   expect(fixture.channel.order).toEqual([
     "react",
     "start",
+    "update",
     "remove",
     "update",
     "final",
@@ -238,7 +242,7 @@ test("flushes at the character threshold with one provider operation in flight",
     delta: "b".repeat(256),
   });
 
-  expect(fixture.channel.updates).toHaveLength(1);
+  expect(fixture.channel.updates).toHaveLength(2);
   expect(fixture.scheduler.pending.size).toBe(0);
 });
 
@@ -272,7 +276,8 @@ test("discard resets visible content before a replacement candidate", async () =
   await delivery.onOutput({ sequence: 6, outputId: "good", occurredAt: 6, kind: "accepted" });
   await delivery.finish(fixture.run("completed", "新答案"));
 
-  expect(fixture.channel.updates[0]?.content).toBe(PROCESSING_CONTENT);
+  expect(fixture.channel.updates[0]?.content).toBe("不应保留");
+  expect(fixture.channel.updates[1]?.content).toBe(PROCESSING_CONTENT);
   expect(fixture.channel.updates.every((item) => !item.content.includes("不应保留新答案"))).toBe(
     true,
   );
@@ -309,7 +314,7 @@ test("restart resumes the persisted cursor and stable card identity", async () =
   expect(fixture.channel.order.filter((item) => item === "react")).toHaveLength(1);
   expect(fixture.channel.order.filter((item) => item === "start")).toHaveLength(1);
   expect(fixture.channel.updates[0]?.streamId).toBe(stableId);
-  expect(fixture.channel.updates[0]?.content).toBe("一二");
+  expect(fixture.channel.updates.at(-1)?.content).toBe("一二");
 });
 
 test("restart reconciles a failed final update without creating a second card", async () => {
@@ -331,7 +336,7 @@ test("restart reconciles a failed final update without creating a second card", 
     "update access_token=secret-ticket",
   );
   const interrupted = fixture.registry.getMessageEffect(fixture.inboxId)!;
-  expect(interrupted.cardState).toBe("delivered");
+  expect(interrupted.cardState).toBe("streaming");
   expect(interrupted.lastError).not.toContain("secret-ticket");
 
   const resumed = fixture.delivery();
@@ -339,8 +344,9 @@ test("restart reconciles a failed final update without creating a second card", 
     presented: true,
   });
   expect(fixture.channel.starts).toHaveLength(1);
-  expect(fixture.channel.updates).toHaveLength(1);
-  expect(fixture.channel.updates[0]).toMatchObject({
+  const finals = fixture.channel.updates.filter((item) => item.final);
+  expect(finals).toHaveLength(1);
+  expect(finals[0]).toMatchObject({
     content: "规范的最终答案",
     final: true,
   });
@@ -350,7 +356,7 @@ test("a failed reaction removal remains retryable after the final card is visibl
   const fixture = setup();
   const first = fixture.delivery();
   await first.start();
-  fixture.channel.removalFailuresRemaining = 2;
+  fixture.channel.removalFailuresRemaining = 3;
   await first.onOutput({ sequence: 1, outputId: "answer", occurredAt: 1, kind: "started" });
   await first.onOutput({
     sequence: 2,
@@ -382,23 +388,12 @@ test("a failed reaction removal remains retryable after the final card is visibl
 test("reaction failures do not block delivery and card errors are persisted safely", async () => {
   const fixture = setup();
   fixture.channel.failReaction = true;
+  fixture.channel.failStart = true;
   const delivery = fixture.delivery();
-  await delivery.start();
+  await expect(delivery.start()).rejects.toThrow("card access_token=secret-ticket");
   expect(fixture.registry.getMessageEffect(fixture.inboxId)?.reactionState).toBe(
     "apply_failed",
   );
-
-  fixture.channel.failStart = true;
-  await delivery.onOutput({ sequence: 1, outputId: "answer", occurredAt: 1, kind: "started" });
-  await expect(
-    delivery.onOutput({
-      sequence: 2,
-      outputId: "answer",
-      occurredAt: 2,
-      kind: "delta",
-      delta: "内容",
-    }),
-  ).rejects.toThrow("card access_token=secret-ticket");
   const effect = fixture.registry.getMessageEffect(fixture.inboxId)!;
   expect(effect.cardState).toBe("failed");
   expect(effect.lastError).not.toContain("secret-ticket");

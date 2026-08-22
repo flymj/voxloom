@@ -189,14 +189,14 @@ class DoctorChannel implements ChannelAdapter {
     return { reaction: true, streamingMessage: true, directSend: true };
   }
 
-  async react(target: MessageTarget, _reaction: "👀"): Promise<void> {
+  async react(target: MessageTarget): Promise<void> {
     this.lifecycle.push({
       inboundTransportEventId: target.inboundTransportEventId,
       phase: "reaction",
     });
   }
 
-  async removeReaction(target: MessageTarget, _reaction: "👀"): Promise<void> {
+  async removeReaction(target: MessageTarget): Promise<void> {
     this.lifecycle.push({
       inboundTransportEventId: target.inboundTransportEventId,
       phase: "reaction-remove",
@@ -398,14 +398,6 @@ function collectConnectionReadiness(
     if (connection.streamingCardTemplateId === null) {
       issues.push(
         `streaming card template is not configured for connection ${connection.connectionId}`,
-      );
-    }
-    if (
-      connection.reactionEmotionId === null ||
-      connection.reactionBackgroundId === null
-    ) {
-      issues.push(
-        `reaction emotion is not configured for connection ${connection.connectionId}`,
       );
     }
   }
@@ -1029,8 +1021,7 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
         defaultAgentId: groupAgentA.agentId,
         streamingCardTemplateId: "doctor-template",
         streamingCardContentKey: "content",
-        reactionEmotionId: "doctor-eye-emotion",
-        reactionBackgroundId: "doctor-eye-background",
+        reactionEmoji: "👀",
       },
       1,
     );
@@ -1178,7 +1169,8 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
     if (
       runBeforeRestart === null ||
       effectBeforeRestart === null ||
-      effectBeforeRestart.cardState !== "delivered"
+      (effectBeforeRestart.cardState !== "delivered" &&
+        effectBeforeRestart.cardState !== "streaming")
     ) {
       throw new Error("deep restart fixture did not persist the interrupted answer");
     }
@@ -1404,8 +1396,7 @@ function prepareDoctorProcessRestart(paths: VoxLoomPaths): void {
         defaultAgentId: agent.agentId,
         streamingCardTemplateId: "doctor-restart-template",
         streamingCardContentKey: "content",
-        reactionEmotionId: "doctor-eye-emotion",
-        reactionBackgroundId: "doctor-eye-background",
+        reactionEmoji: "👀",
       },
       1,
     );

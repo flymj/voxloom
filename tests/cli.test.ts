@@ -406,8 +406,7 @@ test("configures a default Agent and streaming card with revision checks", async
     "--robot-code", "configure-robot-updated",
     "--streaming-card-template-id", "template-v1",
     "--streaming-card-content-key", "content",
-    "--reaction-emotion-id", "tenant-eye-emotion",
-    "--reaction-background-id", "tenant-eye-background",
+    "--reaction-emoji", "👀",
     "--expected-revision", String(connection.revision),
     "--json",
   ]);
@@ -420,8 +419,7 @@ test("configures a default Agent and streaming card with revision checks", async
     robotCode: "configure-robot-updated",
     streamingCardTemplateId: "template-v1",
     streamingCardContentKey: "content",
-    reactionEmotionId: "tenant-eye-emotion",
-    reactionBackgroundId: "tenant-eye-background",
+    reactionEmoji: "👀",
     revision: 2,
   });
   expect(configuredResult.stdout).not.toContain("configuration-secret");

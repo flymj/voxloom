@@ -47,8 +47,8 @@ export interface StreamUpdate {
 
 export interface StreamedMessagePort {
   capabilities(connectionId: string): ChannelCapabilities;
-  react(target: MessageTarget, reaction: "👀"): Promise<void>;
-  removeReaction(target: MessageTarget, reaction: "👀"): Promise<void>;
+  react(target: MessageTarget): Promise<void>;
+  removeReaction(target: MessageTarget): Promise<void>;
   startStream(input: StreamStart): Promise<void>;
   updateStream(input: StreamUpdate): Promise<void>;
 }

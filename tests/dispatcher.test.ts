@@ -422,7 +422,7 @@ test("auto-installs and runs an unmentioned direct conversation", async () => {
 test("keeps a finalized reply retryable until its reaction is removed", async () => {
   const fixture = makeDispatchFixture();
   fixture.createDefaultAgent();
-  fixture.channel.removalFailuresRemaining = 2;
+  fixture.channel.removalFailuresRemaining = 3;
   const inboxId = fixture.acceptDirect("direct-a", "event-a", "直接问问题");
   const dispatcher = new Dispatcher({
     ...fixture.dependencies,
@@ -456,23 +456,28 @@ test("keeps pre-output terminal failure retryable until its reaction is removed"
 
   await dispatcher.tick(1_000);
   expect(fixture.registry.getInbox(inboxId)?.status).toBe("retry");
-  expect(fixture.registry.getMessageEffect(inboxId)?.cardState).toBe("not_created");
+  // The card shell is created at start, so the terminal failure is already
+  // reconciled into the card; only the reaction removal keeps it retryable.
+  expect(fixture.registry.getMessageEffect(inboxId)?.cardState).toBe("finalized");
   expect(fixture.registry.getMessageEffect(inboxId)?.reactionState).toBe(
     "removal_failed",
   );
 
   await dispatcher.tick(2_000);
-  expect(fixture.registry.getInbox(inboxId)?.status).toBe("retry");
   await dispatcher.tick(4_000);
 
   expect(fixture.registry.getInbox(inboxId)?.status).toBe("completed");
   expect(fixture.registry.getMessageEffect(inboxId)?.reactionState).toBe("removed");
   expect(fixture.runtime.calls).toHaveLength(1);
-  expect(fixture.channel.starts).toHaveLength(0);
+  expect(fixture.channel.starts).toHaveLength(1);
   expect(fixture.channel.removals).toHaveLength(3);
-  expect(fixture.channel.sent.map((item) => item.message.text)).toEqual([
-    "这次没有顺利完成，请稍后再试。",
-  ]);
+  // The safe failure is presented inside the card, not as a plain message.
+  expect(fixture.channel.sent).toHaveLength(0);
+  expect(fixture.channel.updates.at(-1)).toMatchObject({
+    content: "这次没有顺利完成，请稍后再试。",
+    final: true,
+    error: true,
+  });
 });
 
 test("a reaction apply failure is terminal and does not request removal", async () => {
@@ -534,10 +539,15 @@ test("turns the final Runtime failure into one safe persisted reply", async () =
 
   expect(fixture.runtime.calls).toHaveLength(3);
   expect(fixture.registry.getRun(inboxId)?.status).toBe("failed");
-  expect(fixture.channel.sent.map((item) => item.message.text)).toEqual([
-    "这次没有顺利完成，请稍后再试。",
-  ]);
-  expect(fixture.channel.removals).toHaveLength(1);
+  // The safe failure lands in the pre-created card instead of a plain send.
+  expect(fixture.channel.sent).toHaveLength(0);
+  expect(fixture.channel.starts).toHaveLength(1);
+  expect(fixture.channel.updates.at(-1)).toMatchObject({
+    content: "这次没有顺利完成，请稍后再试。",
+    final: true,
+    error: true,
+  });
+  expect(fixture.registry.getMessageEffect(inboxId)?.reactionState).toBe("removed");
 });
 
 test("injects cited evidence from only the current installation workspace", async () => {

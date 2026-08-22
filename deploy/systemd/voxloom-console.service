@@ -1,0 +1,27 @@
+[Unit]
+Description=VoxLoom administration console (loopback only)
+# Start after serve so schema migrations never race between the two
+# processes on a fresh or upgraded data dir.
+After=voxloom-serve.service
+Wants=voxloom-serve.service
+
+[Service]
+Type=simple
+User=voxloom
+Group=voxloom
+ExecStart=/usr/local/bin/voxloom --data-dir /var/lib/voxloom console
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/voxloom
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,5 +1,9 @@
 import type { ChannelConnection, OutboundMessage } from "../../domain.ts";
 import { DingTalkOpenApi, type DingTalkOpenApiPort } from "./openapi.ts";
+import {
+  fetchDingTalkAccessToken,
+  type DingTalkAccessTokenInput,
+} from "./ipv4-transport.ts";
 
 // The smoke reply is deliberately fixed: one emoji-only message proves the
 // credential, robot code, and conversation reachability without exposing any
@@ -9,39 +13,19 @@ export const SMOKE_MESSAGE: OutboundMessage = {
   format: "text",
 };
 
-const TOKEN_ENDPOINT = "https://api.dingtalk.com/v1.0/oauth2/accessToken";
+export type AccessTokenFetch = (
+  input: DingTalkAccessTokenInput,
+) => Promise<string>;
 
-export type AccessTokenFetch = (input: {
-  clientId: string;
-  clientSecret: string;
-}) => Promise<string>;
-
-async function defaultAccessTokenFetch(input: {
-  clientId: string;
-  clientSecret: string;
-}): Promise<string> {
-  const response = await fetch(TOKEN_ENDPOINT, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      appKey: input.clientId,
-      appSecret: input.clientSecret,
-    }),
-  });
-  const payload = (await response.json().catch(() => ({}))) as {
-    accessToken?: unknown;
-  };
-  const token = String(payload.accessToken ?? "").trim();
-  if (!response.ok || token === "") {
-    throw new Error(
-      `DingTalk access token request failed with status ${response.status}`,
-    );
-  }
-  return token;
-}
+// Token acquisition shares the adapter's IPv4-pinned OpenAPI transport.
+const defaultAccessTokenFetch: AccessTokenFetch = (input) =>
+  fetchDingTalkAccessToken(input);
 
 export interface DingTalkSmokeInput {
-  connection: Pick<ChannelConnection, "clientId" | "robotCode">;
+  connection: Pick<
+    ChannelConnection,
+    "clientId" | "robotCode" | "streamingCardTemplateId" | "streamingCardContentKey"
+  >;
   clientSecret: string;
   target:
     | { kind: "group"; conversationId: string }
@@ -52,6 +36,7 @@ export interface DingTalkSmokeInput {
 
 export interface DingTalkSmokeResult {
   ok: true;
+  via: "card" | "text";
   providerMessageId: string;
   target: DingTalkSmokeInput["target"];
   message: OutboundMessage;
@@ -59,7 +44,10 @@ export interface DingTalkSmokeResult {
 
 // One-shot connectivity check used by the console: fetch a fresh access
 // token with the stored credential, then proactively deliver the fixed emoji
-// message to the chosen conversation or user.
+// to the chosen conversation or user. Card delivery is preferred because it
+// exercises the same streaming-card path real replies take; plain text via
+// the robot batch endpoints needs a separate DingTalk permission and is the
+// fallback for channels without a configured card template.
 export async function runDingTalkSmoke(
   input: DingTalkSmokeInput,
 ): Promise<DingTalkSmokeResult> {
@@ -71,6 +59,39 @@ export async function runDingTalkSmoke(
     clientId: input.connection.clientId,
     clientSecret,
   });
+  const templateId = input.connection.streamingCardTemplateId;
+  if (templateId !== null && templateId !== undefined && templateId.trim() !== "") {
+    const streamId = `smoke-${crypto.randomUUID()}`;
+    await openApi.createStream({
+      accessToken,
+      robotCode: input.connection.robotCode,
+      conversationId:
+        input.target.kind === "group" ? input.target.conversationId : "",
+      conversationKind: input.target.kind,
+      senderId: input.target.kind === "direct" ? input.target.userId : "",
+      streamId,
+      templateId,
+      contentKey: input.connection.streamingCardContentKey || "content",
+      content: SMOKE_MESSAGE.text,
+    });
+    await openApi.updateStream({
+      accessToken,
+      streamId,
+      operationId: `${streamId}-final`,
+      contentKey: input.connection.streamingCardContentKey || "content",
+      content: SMOKE_MESSAGE.text,
+      full: true,
+      final: true,
+      error: false,
+    });
+    return {
+      ok: true,
+      via: "card",
+      providerMessageId: streamId,
+      target: input.target,
+      message: SMOKE_MESSAGE,
+    };
+  }
   const providerMessageId =
     input.target.kind === "group"
       ? await openApi.sendGroup({
@@ -87,6 +108,7 @@ export async function runDingTalkSmoke(
         });
   return {
     ok: true,
+    via: "text",
     providerMessageId,
     target: input.target,
     message: SMOKE_MESSAGE,

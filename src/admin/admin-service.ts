@@ -59,8 +59,7 @@ export type AdminChannelConnection = Pick<
   | "defaultAgentId"
   | "streamingCardTemplateId"
   | "streamingCardContentKey"
-  | "reactionEmotionId"
-  | "reactionBackgroundId"
+  | "reactionEmoji"
 >;
 
 function presentChannel(channel: ChannelConnection): AdminChannelConnection {
@@ -77,8 +76,7 @@ function presentChannel(channel: ChannelConnection): AdminChannelConnection {
     defaultAgentId: channel.defaultAgentId,
     streamingCardTemplateId: channel.streamingCardTemplateId,
     streamingCardContentKey: channel.streamingCardContentKey,
-    reactionEmotionId: channel.reactionEmotionId,
-    reactionBackgroundId: channel.reactionBackgroundId,
+    reactionEmoji: channel.reactionEmoji,
   };
 }
 
@@ -308,14 +306,13 @@ export class AdminService {
   configureChannel(input: {
     connectionId: string;
     expectedRevision: number;
-    displayName?: string;
-    clientId?: string;
-    robotCode?: string;
-    clientSecret?: string;
+    displayName?: string | undefined;
+    clientId?: string | undefined;
+    robotCode?: string | undefined;
+    clientSecret?: string | undefined;
     streamingCardTemplateId: string | null;
     streamingCardContentKey: string;
-    reactionEmotionId: string | null;
-    reactionBackgroundId: string | null;
+    reactionEmoji: string | null;
   }): AdminChannelConnection {
     const currentConnection = this.#registry.getConnection(input.connectionId) ??
       notFound("Channel connection");
@@ -340,8 +337,7 @@ export class AdminService {
           secretGeneration,
           streamingCardTemplateId: input.streamingCardTemplateId,
           streamingCardContentKey: input.streamingCardContentKey,
-          reactionEmotionId: input.reactionEmotionId,
-          reactionBackgroundId: input.reactionBackgroundId,
+          reactionEmoji: input.reactionEmoji,
         },
         input.expectedRevision,
       )),
@@ -362,8 +358,7 @@ export class AdminService {
           defaultAgentId: input.defaultAgentId,
           streamingCardTemplateId: current.streamingCardTemplateId,
           streamingCardContentKey: current.streamingCardContentKey,
-          reactionEmotionId: current.reactionEmotionId,
-          reactionBackgroundId: current.reactionBackgroundId,
+          reactionEmoji: current.reactionEmoji,
         },
         input.expectedRevision,
       )),
@@ -404,6 +399,8 @@ export class AdminService {
       connection: {
         clientId: connection.clientId,
         robotCode: connection.robotCode,
+        streamingCardTemplateId: connection.streamingCardTemplateId,
+        streamingCardContentKey: connection.streamingCardContentKey,
       },
       clientSecret: credential.value,
       target,

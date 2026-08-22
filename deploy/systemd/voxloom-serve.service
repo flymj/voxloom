@@ -1,0 +1,29 @@
+[Unit]
+Description=VoxLoom DingTalk bot (message serve loop)
+Documentation=https://github.com/fly-family/voxloom
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=voxloom
+Group=voxloom
+ExecStart=/usr/local/bin/voxloom --data-dir /var/lib/voxloom serve
+Restart=always
+RestartSec=5
+# Registry/workspace SQLite migrations run at startup; give a clean stop
+# window so WAL checkpoints settle.
+TimeoutStopSec=30
+
+# Hardening: the process only needs its data dir and outbound network.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/voxloom
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target

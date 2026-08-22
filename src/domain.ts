@@ -38,6 +38,10 @@ export const agentCreateSchema = z
     modelId: z.string().trim().min(1).max(200),
     capabilityPacks: agentCapabilitiesSchema,
     limits: agentLimitsSchema,
+    // KnowLoom KB selector for query-time MCP retrieval: the Agent's
+    // knowledge source rides its definition (and revision snapshots), so
+    // every conversation bound to this Agent searches the same KB.
+    knowloomKb: z.string().trim().min(1).max(512).nullable().default(null),
   })
   .strict();
 
@@ -87,8 +91,10 @@ export interface ChannelConnection {
   defaultAgentId: string | null;
   streamingCardTemplateId: string | null;
   streamingCardContentKey: string;
-  reactionEmotionId: string | null;
-  reactionBackgroundId: string | null;
+  // The user-facing "received" emoji; the tenant emotion/background IDs are
+  // fixed DingTalk constants applied at the OpenAPI layer. Null disables
+  // reactions; new channels default to "👀".
+  reactionEmoji: string | null;
 }
 
 export interface DiscoveredConversation {
@@ -112,6 +118,9 @@ export interface ConversationInstallation {
   agentRevisionPolicy: "follow_latest" | "pinned";
   pinnedAgentRevision: number | null;
   codingWorkspaceId: string | null;
+  // Dormant since schema v13: the KnowLoom binding moved onto the Agent
+  // definition; the column stays for migration provenance only.
+  knowloomKb: string | null;
   enabled: boolean;
   revision: number;
 }

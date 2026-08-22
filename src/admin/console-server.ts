@@ -1,5 +1,12 @@
 import { timingSafeEqual } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
+import { join } from "node:path";
 import { z } from "zod";
 
 import type { VoxLoomPaths } from "../config/paths.ts";
@@ -52,8 +59,7 @@ const channelPatchSchema = z.object({
   clientSecret: z.string().max(4_096).optional(),
   streamingCardTemplateId: z.string().trim().min(1).max(500).nullable(),
   streamingCardContentKey: z.string().trim().min(1).max(100),
-  reactionEmotionId: z.string().trim().min(1).max(500).nullable(),
-  reactionBackgroundId: z.string().trim().min(1).max(500).nullable(),
+  reactionEmoji: z.string().trim().min(1).max(64).nullable(),
 }).strict();
 const channelDefaultAgentSchema = z.object({
   expectedRevision: z.number().int().positive(),
@@ -127,6 +133,21 @@ export interface AdminConsoleHost {
   stop(): Promise<void>;
 }
 
+// The console is a loopback single-user surface; a stable token persisted
+// with 0600 permissions lets the printed URL stay bookmarkable across
+// restarts instead of minting a new secret every launch.
+function persistentConsoleToken(root: string): string {
+  const path = join(root, "console-token");
+  if (existsSync(path)) {
+    const stored = readFileSync(path, "utf8").trim();
+    if (/^[a-f0-9]{32,}$/u.test(stored)) return stored;
+  }
+  const minted = crypto.randomUUID().replaceAll("-", "");
+  writeFileSync(path, `${minted}\n`, { encoding: "utf8", mode: 0o600 });
+  chmodSync(path, 0o600);
+  return minted;
+}
+
 export async function startAdminConsole(options: {
   paths: VoxLoomPaths;
   hostname?: string;
@@ -144,9 +165,9 @@ export async function startAdminConsole(options: {
   if (!Number.isSafeInteger(port) || port < 0 || port > 65_535) {
     throw new Error("administration console port is invalid");
   }
-  const token = options.token ?? crypto.randomUUID().replaceAll("-", "");
-  if (token.length < 16) throw new Error("administration console token is invalid");
   mkdirSync(options.paths.root, { recursive: true, mode: 0o700 });
+  const token = options.token ?? persistentConsoleToken(options.paths.root);
+  if (token.length < 16) throw new Error("administration console token is invalid");
   const registry = Registry.open(options.paths.registryDb);
   const workspaces = new WorkspaceManager(options.paths.workspacesDir);
   const credentials = CredentialStore.open(options.paths.credentialsFile);

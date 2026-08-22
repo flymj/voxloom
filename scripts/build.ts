@@ -126,13 +126,18 @@ verifyInstalledRuntimePackage(
 const runtimeRevision = gitValue(runtimeSourceRoot, ["rev-parse", "HEAD"]);
 const runtimeDirty = sourceDirty(runtimeSourceRoot);
 mkdirSync("dist", { recursive: true });
+// Cross-compilation: VOXLOOM_BUILD_TARGET=bun-linux-x64 (or bun-linux-arm64)
+// produces a Linux binary from any host; default builds for the host.
+const target = process.env["VOXLOOM_BUILD_TARGET"];
+const outfile = target === undefined ? "dist/voxloom" : `dist/voxloom-${target.replace(/^bun-/u, "")}`;
 const build = Bun.spawnSync([
   "bun",
   "build",
   "--compile",
+  ...(target === undefined ? [] : [`--target=${target}`]),
   "src/main.ts",
   "--outfile",
-  "dist/voxloom",
+  outfile,
   "--define",
   `VOXLOOM_SOURCE_REVISION=${JSON.stringify(sourceRevision)}`,
   "--define",

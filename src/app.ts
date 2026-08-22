@@ -1,7 +1,10 @@
 import type { ChannelHealth } from "./channels/contracts.ts";
 import { DingTalkAdapter } from "./channels/dingtalk/adapter.ts";
 import type { VoxLoomPaths } from "./config/paths.ts";
+import { readSettings } from "./config/settings.ts";
 import { Dispatcher } from "./dispatch/dispatcher.ts";
+import { WorkspaceKnowledgeContext } from "./knowledge/context.ts";
+import { KnowLoomBridge } from "./knowledge/knowloom-bridge.ts";
 import { CodingTaskService } from "./coding/task-service.ts";
 import { CodingTaskScheduler } from "./coding/task-scheduler.ts";
 import { TaskRunner } from "./coding/task-runner.ts";
@@ -128,6 +131,16 @@ export class AppHost {
         leaseMs: 30_000,
         maxAttempts: 5,
         workspaces,
+        knowledge: new WorkspaceKnowledgeContext(undefined, {
+          // The bridge is created per search so a settings change to the
+          // MCP endpoint applies without restarting serve; retrieval is
+          // fail-soft with a bounded inline budget.
+          search: async (kb, query) =>
+            await new KnowLoomBridge({
+              endpoint: readSettings(paths).knowloomMcpUrl,
+              timeoutMs: 12_000,
+            }).search({ question: query, kb, topK: 6 }),
+        }),
       });
       const taskService = new CodingTaskService(registry, workspaces);
       for (const installation of registry.listInstallations()) {

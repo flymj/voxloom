@@ -387,7 +387,11 @@ export class Dispatcher {
         const knowledgeInstruction =
           workspace === undefined
             ? null
-            : this.#knowledge.build(workspace, event.text);
+            : await this.#knowledge.build(
+                workspace,
+                event.text,
+                agent.knowloomKb,
+              );
         const result = await this.#runtime.run(
           {
             correlationId: inbox.inboxId,
