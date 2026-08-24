@@ -19,6 +19,12 @@ import {
 import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import { CodingTaskService } from "../coding/task-service.ts";
 import type { CodingTaskStatus } from "../coding/task-model.ts";
+import type {
+  AutomationJob,
+  ExecutionNodeCreate,
+  RoutineCreate,
+  WorkspacePoolCreate,
+} from "../automation/model.ts";
 import {
   runDingTalkSmoke,
   type DingTalkSmokeInput,
@@ -550,6 +556,165 @@ export class AdminService {
       ),
       () => this.codingWorkspace(codingWorkspaceId).revision,
     );
+  }
+
+  listExecutionNodes() {
+    return this.#registry.listExecutionNodes();
+  }
+
+  executionNode(nodeId: string) {
+    return this.#registry.getExecutionNode(nodeId) ?? notFound("Execution node");
+  }
+
+  updateExecutionNode(
+    nodeId: string,
+    expectedRevision: number,
+    patch: Partial<ExecutionNodeCreate>,
+  ) {
+    return revisionChecked(
+      () => this.#registry.updateExecutionNode(nodeId, expectedRevision, patch),
+      () => this.executionNode(nodeId).revision,
+    );
+  }
+
+  setExecutionNodeEnabled(
+    nodeId: string,
+    enabled: boolean,
+    expectedRevision: number,
+  ) {
+    return revisionChecked(
+      () => this.#registry.setExecutionNodeEnabled(nodeId, enabled, expectedRevision),
+      () => this.executionNode(nodeId).revision,
+    );
+  }
+
+  listWorkspacePools() {
+    return this.#registry.listWorkspacePools();
+  }
+
+  workspacePool(workspacePoolId: string) {
+    return this.#registry.getWorkspacePool(workspacePoolId) ??
+      notFound("Workspace pool");
+  }
+
+  createWorkspacePool(input: WorkspacePoolCreate) {
+    return this.#registry.createWorkspacePool(input);
+  }
+
+  updateWorkspacePool(
+    workspacePoolId: string,
+    expectedRevision: number,
+    patch: Partial<Omit<WorkspacePoolCreate, "nodeId" | "rootPath">>,
+  ) {
+    return revisionChecked(
+      () =>
+        this.#registry.updateWorkspacePool(
+          workspacePoolId,
+          expectedRevision,
+          patch,
+        ),
+      () => this.workspacePool(workspacePoolId).revision,
+    );
+  }
+
+  setWorkspacePoolEnabled(
+    workspacePoolId: string,
+    enabled: boolean,
+    expectedRevision: number,
+  ) {
+    return revisionChecked(
+      () =>
+        this.#registry.setWorkspacePoolEnabled(
+          workspacePoolId,
+          enabled,
+          expectedRevision,
+        ),
+      () => this.workspacePool(workspacePoolId).revision,
+    );
+  }
+
+  listRoutines() {
+    return this.#registry.listRoutines();
+  }
+
+  routine(routineId: string) {
+    return this.#registry.getRoutine(routineId) ?? notFound("Routine");
+  }
+
+  createRoutine(input: RoutineCreate) {
+    return this.#registry.createRoutine(input);
+  }
+
+  updateRoutine(
+    routineId: string,
+    expectedRevision: number,
+    patch: Partial<Omit<RoutineCreate, "firstRunAt">> & { nextRunAt?: number },
+  ) {
+    return revisionChecked(
+      () => this.#registry.updateRoutine(routineId, expectedRevision, patch),
+      () => this.routine(routineId).revision,
+    );
+  }
+
+  setRoutineEnabled(
+    routineId: string,
+    enabled: boolean,
+    expectedRevision: number,
+  ) {
+    return revisionChecked(
+      () => this.#registry.setRoutineEnabled(routineId, enabled, expectedRevision),
+      () => this.routine(routineId).revision,
+    );
+  }
+
+  runRoutineNow(routineId: string) {
+    return this.#registry.enqueueRoutineNow(routineId);
+  }
+
+  listAutomationJobs(input: {
+    routineId?: string | null;
+    status?: AutomationJob["status"] | null;
+  } = {}) {
+    return this.#registry.listAutomationJobs(input).map((job) => {
+      const {
+        message: _message,
+        resultText: _resultText,
+        errorText: _errorText,
+        ...summary
+      } = job;
+      return summary;
+    });
+  }
+
+  automationJob(jobId: string) {
+    const job = this.#registry.getAutomationJob(jobId) ??
+      notFound("Automation job");
+    return {
+      job,
+      leases: this.#registry.listResourceLeases({ jobId }),
+    };
+  }
+
+  cancelAutomationJob(jobId: string, expectedRevision: number) {
+    return revisionChecked(
+      () => this.#registry.cancelAutomationJob(jobId, expectedRevision),
+      () => this.automationJob(jobId).job.revision,
+    );
+  }
+
+  retryAutomationJob(jobId: string, expectedRevision: number) {
+    return revisionChecked(
+      () => this.#registry.retryAutomationJob(jobId, expectedRevision),
+      () => this.automationJob(jobId).job.revision,
+    );
+  }
+
+  planAutomationJob(jobId: string, nodeId: string) {
+    return this.#registry.planAutomationJob(jobId, nodeId);
+  }
+
+  listResourceLeases(jobId: string | null = null) {
+    return this.#registry.listResourceLeases({ jobId });
   }
 
   installationKnowledge(installationId: string) {

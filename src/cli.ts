@@ -20,6 +20,10 @@ import { WorkspaceManager } from "./workspaces/workspace-manager.ts";
 import { AdminService } from "./admin/admin-service.ts";
 import { startAdminConsole } from "./admin/console-server.ts";
 import { connectCommand, CONNECT_HELP } from "./connect-cli.ts";
+import { runAutomationTick } from "./automation/tick-host.ts";
+import { ensureLocalAutomationResources } from "./automation/scheduler.ts";
+import type { AutomationJobStatus } from "./automation/model.ts";
+import { RuntimeHost } from "./runtime/runtime-host.ts";
 
 export interface CliResult {
   code: number;
@@ -43,9 +47,19 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] agent add --name NAME --model MODEL --instructions TEXT [--capabilities assistant,coding] [--knowloom-kb KB] [limits] [--json]
   voxloom [--data-dir PATH] agent list|show|update|enable|disable [options] [--json]
   voxloom [--data-dir PATH] coding-workspace add|list|show|enable|disable [options] [--json]
+  voxloom [--data-dir PATH] node list|show|configure|enable|disable [options] [--json]
+  voxloom [--data-dir PATH] workspace-pool add|list|show|configure|enable|disable [options] [--json]
+  voxloom [--data-dir PATH] routine add|list|show|update|enable|disable|run-now [options] [--json]
+  voxloom [--data-dir PATH] job list|show|plan|cancel|retry [options] [--json]
+  voxloom [--data-dir PATH] lease list [--job ID] [--json]
+  voxloom [--data-dir PATH] skill-root list|add|sync|refresh [options] [--json]
+  voxloom [--data-dir PATH] config show|set [--knowloom-mcp-url URL] [--json]
+  voxloom [--data-dir PATH] provider list|upsert|delete|discover|import [options] [--json]
+  voxloom [--data-dir PATH] model list|upsert|delete|test [options] [--json]
   voxloom [--data-dir PATH] channel add --name NAME --client-id ID --robot-code CODE [--json]
   voxloom [--data-dir PATH] channel list|show|enable|disable|status [options] [--json]
   voxloom [--data-dir PATH] channel configure --connection ID [--name NAME] [--client-id ID] [--robot-code CODE] [--streaming-card-template-id ID] [--streaming-card-content-key KEY] [--reaction-emoji EMOJI] --expected-revision N [--json]
+  voxloom [--data-dir PATH] channel rotate-secret --connection ID --expected-revision N [--json]
   voxloom [--data-dir PATH] channel default-agent --connection ID (--agent ID | --clear) --expected-revision N [--json]
   voxloom [--data-dir PATH] channel smoke --connection ID (--conversation ID | --user ID) [--json]
   ${CONNECT_HELP}
@@ -62,10 +76,27 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] task cancel|retry --task ID --expected-revision N [--json]
   voxloom [--data-dir PATH] console [--port N]
   voxloom [--data-dir PATH] serve
+  voxloom [--data-dir PATH] tick [--until-idle] [--max-jobs N] [--json]
   voxloom [--data-dir PATH] doctor [--deep] [--json]`;
 
 function optionName(token: string): string {
   return token.split("=", 1)[0] ?? token;
+}
+
+function collectCliSecrets(argv: readonly string[], names: readonly string[]): string[] {
+  const accepted = new Set(names);
+  const values: string[] = [];
+  for (let index = 0; index < argv.length; index += 1) {
+    const token = argv[index]!;
+    const name = optionName(token);
+    if (!accepted.has(name)) continue;
+    const inline = token.includes("=") ? token.slice(token.indexOf("=") + 1) : null;
+    const value = inline ?? argv[index + 1];
+    if (value !== undefined && value !== "" && !value.startsWith("--")) {
+      values.push(value);
+    }
+  }
+  return values;
 }
 
 function parseInvocation(argv: readonly string[]): ParsedInvocation {
@@ -199,6 +230,16 @@ function agentLimits(options: ParsedOptions): Partial<AgentLimits> | undefined {
     if (value !== undefined) result[field] = value;
   }
   return Object.keys(result).length === 0 ? undefined : result;
+}
+
+function labels(options: ParsedOptions, name = "--labels"): string[] | undefined {
+  const raw = options.values.get(name);
+  if (raw === undefined) return undefined;
+  const values = raw
+    .split(",")
+    .map((item) => item.trim())
+    .filter((item) => item !== "");
+  return values;
 }
 
 function success(value: unknown, json: boolean): CliResult {
@@ -427,6 +468,34 @@ async function channelCommand(
       json,
     );
   }
+  if (action === "rotate-secret") {
+    const options = parseOptions(args.slice(1), [
+      "--connection",
+      "--expected-revision",
+    ]);
+    const injected = readInjectedDingTalkSecret();
+    delete process.env.VOXLOOM_DINGTALK_CLIENT_SECRET;
+    const secret = injected ?? (await readMaskedSecret());
+    if (secret === null || secret.trim() === "") {
+      throw new Error(
+        "DingTalk ClientSecret is required through VOXLOOM_DINGTALK_CLIENT_SECRET or masked TTY input",
+      );
+    }
+    knownSecrets.push(secret);
+    const connectionId = required(options, "--connection");
+    const current = admin.channel(connectionId);
+    return success(
+      admin.configureChannel({
+        connectionId,
+        expectedRevision: integer(options, "--expected-revision")!,
+        clientSecret: secret,
+        streamingCardTemplateId: current.streamingCardTemplateId,
+        streamingCardContentKey: current.streamingCardContentKey,
+        reactionEmoji: current.reactionEmoji,
+      }),
+      json,
+    );
+  }
   if (action === "default-agent") {
     const options = parseOptions(
       args.slice(1),
@@ -507,6 +576,495 @@ async function codingWorkspaceCommand(
     );
   }
   throw new Error("unknown coding workspace command");
+}
+
+async function nodeCommand(
+  admin: AdminService,
+  args: readonly string[],
+  json: boolean,
+): Promise<CliResult> {
+  const action = args[0] ?? "";
+  if (action === "list") {
+    parseOptions(args.slice(1), []);
+    return success(admin.listExecutionNodes(), json);
+  }
+  if (action === "show") {
+    const options = parseOptions(args.slice(1), ["--node"]);
+    return success(admin.executionNode(required(options, "--node")), json);
+  }
+  if (action === "configure") {
+    const options = parseOptions(args.slice(1), [
+      "--node",
+      "--name",
+      "--labels",
+      "--max-concurrent-runs",
+      "--expected-revision",
+    ]);
+    const nodeId = required(options, "--node");
+    const current = admin.executionNode(nodeId);
+    return success(
+      admin.updateExecutionNode(
+        nodeId,
+        integer(options, "--expected-revision")!,
+        {
+          displayName: options.values.get("--name") ?? current.displayName,
+          labels: labels(options) ?? current.labels,
+          maxConcurrentRuns:
+            integer(options, "--max-concurrent-runs", false) ??
+            current.maxConcurrentRuns,
+        },
+      ),
+      json,
+    );
+  }
+  if (action === "enable" || action === "disable") {
+    const options = parseOptions(args.slice(1), [
+      "--node",
+      "--expected-revision",
+    ]);
+    return success(
+      admin.setExecutionNodeEnabled(
+        required(options, "--node"),
+        action === "enable",
+        integer(options, "--expected-revision")!,
+      ),
+      json,
+    );
+  }
+  throw new Error("unknown node command");
+}
+
+async function workspacePoolCommand(
+  admin: AdminService,
+  args: readonly string[],
+  json: boolean,
+): Promise<CliResult> {
+  const action = args[0] ?? "";
+  if (action === "add") {
+    const options = parseOptions(args.slice(1), [
+      "--node",
+      "--name",
+      "--path",
+      "--labels",
+      "--max-concurrent-leases",
+    ]);
+    const local = admin.listExecutionNodes().find((node) => node.local);
+    const nodeId = options.values.get("--node") ?? local?.nodeId;
+    if (nodeId === undefined) throw new Error("local execution node is not initialized");
+    return success(
+      admin.createWorkspacePool({
+        nodeId,
+        displayName: required(options, "--name"),
+        rootPath: required(options, "--path"),
+        labels: labels(options) ?? [],
+        maxConcurrentLeases:
+          integer(options, "--max-concurrent-leases", false) ?? 1,
+      }),
+      json,
+    );
+  }
+  if (action === "list") {
+    parseOptions(args.slice(1), []);
+    return success(admin.listWorkspacePools(), json);
+  }
+  if (action === "show") {
+    const options = parseOptions(args.slice(1), ["--workspace-pool"]);
+    return success(
+      admin.workspacePool(required(options, "--workspace-pool")),
+      json,
+    );
+  }
+  if (action === "configure") {
+    const options = parseOptions(args.slice(1), [
+      "--workspace-pool",
+      "--name",
+      "--labels",
+      "--max-concurrent-leases",
+      "--expected-revision",
+    ]);
+    const workspacePoolId = required(options, "--workspace-pool");
+    const current = admin.workspacePool(workspacePoolId);
+    return success(
+      admin.updateWorkspacePool(
+        workspacePoolId,
+        integer(options, "--expected-revision")!,
+        {
+          displayName: options.values.get("--name") ?? current.displayName,
+          labels: labels(options) ?? current.labels,
+          maxConcurrentLeases:
+            integer(options, "--max-concurrent-leases", false) ??
+            current.maxConcurrentLeases,
+        },
+      ),
+      json,
+    );
+  }
+  if (action === "enable" || action === "disable") {
+    const options = parseOptions(args.slice(1), [
+      "--workspace-pool",
+      "--expected-revision",
+    ]);
+    return success(
+      admin.setWorkspacePoolEnabled(
+        required(options, "--workspace-pool"),
+        action === "enable",
+        integer(options, "--expected-revision")!,
+      ),
+      json,
+    );
+  }
+  throw new Error("unknown workspace pool command");
+}
+
+async function routineCommand(
+  admin: AdminService,
+  args: readonly string[],
+  json: boolean,
+): Promise<CliResult> {
+  const action = args[0] ?? "";
+  if (action === "add") {
+    const options = parseOptions(args.slice(1), [
+      "--name",
+      "--agent",
+      "--message",
+      "--every-seconds",
+      "--workspace-pool",
+      "--first-run-at",
+    ]);
+    return success(
+      admin.createRoutine({
+        displayName: required(options, "--name"),
+        agentId: required(options, "--agent"),
+        message: required(options, "--message"),
+        everySeconds: integer(options, "--every-seconds")!,
+        workspacePoolId: options.values.get("--workspace-pool") ?? null,
+        firstRunAt:
+          integer(options, "--first-run-at", false) ?? Date.now(),
+      }),
+      json,
+    );
+  }
+  if (action === "list") {
+    parseOptions(args.slice(1), []);
+    return success(admin.listRoutines(), json);
+  }
+  if (action === "show") {
+    const options = parseOptions(args.slice(1), ["--routine"]);
+    return success(admin.routine(required(options, "--routine")), json);
+  }
+  if (action === "update") {
+    const options = parseOptions(
+      args.slice(1),
+      [
+        "--routine",
+        "--name",
+        "--agent",
+        "--message",
+        "--every-seconds",
+        "--workspace-pool",
+        "--next-run-at",
+        "--expected-revision",
+      ],
+      ["--auto-workspace"],
+    );
+    if (
+      options.flags.has("--auto-workspace") &&
+      options.values.has("--workspace-pool")
+    ) {
+      throw new Error("--workspace-pool conflicts with --auto-workspace");
+    }
+    const routineId = required(options, "--routine");
+    const current = admin.routine(routineId);
+    return success(
+      admin.updateRoutine(
+        routineId,
+        integer(options, "--expected-revision")!,
+        {
+          displayName: options.values.get("--name") ?? current.displayName,
+          agentId: options.values.get("--agent") ?? current.agentId,
+          message: options.values.get("--message") ?? current.message,
+          everySeconds:
+            integer(options, "--every-seconds", false) ?? current.everySeconds,
+          workspacePoolId: options.flags.has("--auto-workspace")
+            ? null
+            : options.values.get("--workspace-pool") ?? current.workspacePoolId,
+          nextRunAt:
+            integer(options, "--next-run-at", false) ?? current.nextRunAt,
+        },
+      ),
+      json,
+    );
+  }
+  if (action === "enable" || action === "disable") {
+    const options = parseOptions(args.slice(1), [
+      "--routine",
+      "--expected-revision",
+    ]);
+    return success(
+      admin.setRoutineEnabled(
+        required(options, "--routine"),
+        action === "enable",
+        integer(options, "--expected-revision")!,
+      ),
+      json,
+    );
+  }
+  if (action === "run-now") {
+    const options = parseOptions(args.slice(1), ["--routine"]);
+    return success(admin.runRoutineNow(required(options, "--routine")), json);
+  }
+  throw new Error("unknown routine command");
+}
+
+const AUTOMATION_JOB_STATES = new Set<AutomationJobStatus>([
+  "queued",
+  "running",
+  "completed",
+  "failed",
+  "cancelled",
+]);
+
+async function automationJobCommand(
+  admin: AdminService,
+  args: readonly string[],
+  json: boolean,
+): Promise<CliResult> {
+  const action = args[0] ?? "";
+  if (action === "list") {
+    const options = parseOptions(args.slice(1), ["--routine", "--state"]);
+    const rawState = options.values.get("--state");
+    if (
+      rawState !== undefined &&
+      !AUTOMATION_JOB_STATES.has(rawState as AutomationJobStatus)
+    ) {
+      throw new Error("--state is not a valid automation job state");
+    }
+    return success(
+      admin.listAutomationJobs({
+        routineId: options.values.get("--routine") ?? null,
+        status: (rawState as AutomationJobStatus | undefined) ?? null,
+      }),
+      json,
+    );
+  }
+  if (action === "show") {
+    const options = parseOptions(args.slice(1), ["--job"]);
+    return success(admin.automationJob(required(options, "--job")), json);
+  }
+  if (action === "plan") {
+    const options = parseOptions(args.slice(1), ["--job", "--node"]);
+    const local = admin.listExecutionNodes().find((node) => node.local);
+    const nodeId = options.values.get("--node") ?? local?.nodeId;
+    if (nodeId === undefined) throw new Error("local execution node is not initialized");
+    return success(
+      admin.planAutomationJob(required(options, "--job"), nodeId),
+      json,
+    );
+  }
+  if (action === "cancel" || action === "retry") {
+    const options = parseOptions(args.slice(1), [
+      "--job",
+      "--expected-revision",
+    ]);
+    const jobId = required(options, "--job");
+    const expectedRevision = integer(options, "--expected-revision")!;
+    return success(
+      action === "cancel"
+        ? admin.cancelAutomationJob(jobId, expectedRevision)
+        : admin.retryAutomationJob(jobId, expectedRevision),
+      json,
+    );
+  }
+  throw new Error("unknown automation job command");
+}
+
+async function leaseCommand(
+  admin: AdminService,
+  args: readonly string[],
+  json: boolean,
+): Promise<CliResult> {
+  const action = args[0] ?? "";
+  if (action === "list") {
+    const options = parseOptions(args.slice(1), ["--job"]);
+    return success(
+      admin.listResourceLeases(options.values.get("--job") ?? null),
+      json,
+    );
+  }
+  throw new Error("unknown lease command");
+}
+
+async function skillRootCommand(
+  runtime: RuntimeHost,
+  args: readonly string[],
+  json: boolean,
+): Promise<CliResult> {
+  const action = args[0] ?? "";
+  if (action === "list") {
+    parseOptions(args.slice(1), []);
+    return success(await runtime.config("runtime.config.skill_roots"), json);
+  }
+  if (action === "add") {
+    const options = parseOptions(args.slice(1), ["--path"]);
+    return success(
+      await runtime.config("runtime.config.add_skill_root", {
+        path: required(options, "--path"),
+      }),
+      json,
+    );
+  }
+  if (action === "sync") {
+    const options = parseOptions(
+      args.slice(1),
+      ["--source", "--paths"],
+      ["--clear"],
+    );
+    if (
+      options.flags.has("--clear") === options.values.has("--paths")
+    ) {
+      throw new Error("skill-root sync needs exactly one of --paths or --clear");
+    }
+    const paths = options.flags.has("--clear")
+      ? []
+      : required(options, "--paths")
+        .split(",")
+        .map((item) => item.trim())
+        .filter((item) => item !== "");
+    return success(
+      await runtime.config("runtime.config.sync_skill_roots", {
+        source: required(options, "--source"),
+        paths,
+      }),
+      json,
+    );
+  }
+  if (action === "refresh") {
+    parseOptions(args.slice(1), []);
+    return success(await runtime.config("runtime.config.refresh_skills"), json);
+  }
+  throw new Error("unknown skill root command");
+}
+
+async function configCommand(
+  admin: AdminService,
+  args: readonly string[],
+  json: boolean,
+): Promise<CliResult> {
+  const action = args[0] ?? "";
+  if (action === "show") {
+    parseOptions(args.slice(1), []);
+    return success(admin.settings(), json);
+  }
+  if (action === "set") {
+    const options = parseOptions(args.slice(1), ["--knowloom-mcp-url"]);
+    return success(
+      admin.updateSettings({
+        knowloomMcpUrl: required(options, "--knowloom-mcp-url"),
+      }),
+      json,
+    );
+  }
+  throw new Error("unknown config command");
+}
+
+async function providerCommand(
+  admin: AdminService,
+  args: readonly string[],
+  json: boolean,
+): Promise<CliResult> {
+  const action = args[0] ?? "";
+  if (action === "list") {
+    parseOptions(args.slice(1), []);
+    return success(await admin.modelConfig(), json);
+  }
+  if (action === "upsert") {
+    const options = parseOptions(args.slice(1), [
+      "--provider",
+      "--label",
+      "--base-url",
+      "--api-key",
+      "--format",
+    ]);
+    const format = options.values.get("--format") ?? "openai";
+    if (format !== "openai" && format !== "anthropic") {
+      throw new Error("--format must be openai or anthropic");
+    }
+    return success(
+      await admin.upsertModelProvider({
+        providerId: required(options, "--provider"),
+        label: required(options, "--label"),
+        baseUrl: required(options, "--base-url"),
+        apiKey: required(options, "--api-key"),
+        apiFormat: format,
+      }),
+      json,
+    );
+  }
+  if (action === "delete") {
+    const options = parseOptions(args.slice(1), ["--provider"]);
+    return success(
+      await admin.deleteModelProvider(required(options, "--provider")),
+      json,
+    );
+  }
+  if (action === "discover") {
+    const options = parseOptions(args.slice(1), ["--provider"]);
+    return success(
+      await admin.discoverProviderModels(required(options, "--provider")),
+      json,
+    );
+  }
+  if (action === "import") {
+    const options = parseOptions(args.slice(1), ["--provider"], ["--refresh"]);
+    return success(
+      await admin.importProviderModels(
+        required(options, "--provider"),
+        options.flags.has("--refresh"),
+      ),
+      json,
+    );
+  }
+  throw new Error("unknown provider command");
+}
+
+async function modelCommand(
+  admin: AdminService,
+  args: readonly string[],
+  json: boolean,
+): Promise<CliResult> {
+  const action = args[0] ?? "";
+  if (action === "list") {
+    parseOptions(args.slice(1), []);
+    return success(await admin.modelConfig(), json);
+  }
+  if (action === "upsert") {
+    const options = parseOptions(args.slice(1), [
+      "--model",
+      "--provider",
+      "--upstream-model",
+      "--label",
+    ]);
+    return success(
+      await admin.upsertModel({
+        modelId: required(options, "--model"),
+        providerId: required(options, "--provider"),
+        upstreamModel: required(options, "--upstream-model"),
+        label: required(options, "--label"),
+      }),
+      json,
+    );
+  }
+  if (action === "delete" || action === "test") {
+    const options = parseOptions(args.slice(1), ["--model"]);
+    const modelId = required(options, "--model");
+    return success(
+      action === "delete"
+        ? await admin.deleteModel(modelId)
+        : await admin.testModel(modelId),
+      json,
+    );
+  }
+  throw new Error("unknown model command");
 }
 
 function bindingOptions(
@@ -897,7 +1455,7 @@ async function taskCommand(
 }
 
 export async function runCli(argv: readonly string[]): Promise<CliResult> {
-  const knownSecrets: string[] = [];
+  const knownSecrets = collectCliSecrets(argv, ["--api-key"]);
   try {
     const invocation = parseInvocation(argv);
     const [command, ...args] = invocation.command;
@@ -924,14 +1482,38 @@ export async function runCli(argv: readonly string[]): Promise<CliResult> {
       }
       return success("VoxLoom console stopped", false);
     }
+    if (command === "tick") {
+      const options = parseOptions(args, ["--max-jobs"], ["--until-idle"]);
+      const result = await runAutomationTick(invocation.paths, {
+        untilIdle: options.flags.has("--until-idle"),
+        maxJobs: integer(options, "--max-jobs", false) ?? 1_000,
+      });
+      return success(result, invocation.json);
+    }
     const credentials = CredentialStore.open(invocation.paths.credentialsFile);
     const registry = Registry.open(invocation.paths.registryDb);
     const workspaces = new WorkspaceManager(invocation.paths.workspacesDir);
-    const admin = new AdminService({ registry, workspaces, credentials });
+    const admin = new AdminService({
+      registry,
+      workspaces,
+      credentials,
+      paths: invocation.paths,
+    });
     try {
       if (command === "init") {
         parseOptions(args, []);
-        return success({ initialized: true, dataDir: invocation.paths.root }, invocation.json);
+        const resources = ensureLocalAutomationResources(
+          registry,
+          invocation.paths,
+        );
+        return success(
+          {
+            initialized: true,
+            dataDir: invocation.paths.root,
+            ...resources,
+          },
+          invocation.json,
+        );
       }
       if (command === "agent") {
         return await agentCommand(admin, args, invocation.json);
@@ -941,6 +1523,52 @@ export async function runCli(argv: readonly string[]): Promise<CliResult> {
       }
       if (command === "coding-workspace") {
         return await codingWorkspaceCommand(admin, args, invocation.json);
+      }
+      if (command === "node") {
+        return await nodeCommand(admin, args, invocation.json);
+      }
+      if (command === "workspace-pool") {
+        return await workspacePoolCommand(admin, args, invocation.json);
+      }
+      if (command === "routine") {
+        return await routineCommand(admin, args, invocation.json);
+      }
+      if (command === "job") {
+        return await automationJobCommand(admin, args, invocation.json);
+      }
+      if (command === "lease") {
+        return await leaseCommand(admin, args, invocation.json);
+      }
+      if (
+        command === "skill-root" ||
+        command === "provider" ||
+        command === "model"
+      ) {
+        const runtime = await RuntimeHost.start({
+          paths: invocation.paths,
+          sessionStore: registry,
+        });
+        try {
+          if (command === "skill-root") {
+            return await skillRootCommand(runtime, args, invocation.json);
+          }
+          const runtimeAdmin = new AdminService({
+            registry,
+            workspaces,
+            credentials,
+            paths: invocation.paths,
+            runtimeConfig: async (method, params) =>
+              await runtime.config(method, params ?? {}),
+          });
+          return command === "provider"
+            ? await providerCommand(runtimeAdmin, args, invocation.json)
+            : await modelCommand(runtimeAdmin, args, invocation.json);
+        } finally {
+          await runtime.close();
+        }
+      }
+      if (command === "config") {
+        return await configCommand(admin, args, invocation.json);
       }
       if (command === "channel") {
         return await channelCommand(

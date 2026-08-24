@@ -30,6 +30,9 @@ export interface GenericRunInput {
   correlationId: string;
   sessionScopeId: string;
   workspaceId: string;
+  // Optional pre-authorized allocation for background work. Foreground
+  // conversation runs omit it and keep using the installation workspace.
+  workspaceRoot?: string;
   instructionRevision: number;
   requestedCapabilities: readonly RuntimeCapability[];
   repositoryRoot?: string;
@@ -453,9 +456,15 @@ export class RuntimeHost implements CodingRuntimePort {
     const capabilities = requestedCapabilities(input.requestedCapabilities);
     const capabilitiesDigest = digest(JSON.stringify(capabilities));
     const workspaceId = safeSegment(input.workspaceId, "workspaceId");
-    const assistantRoot = join(this.#paths.workspacesDir, workspaceId, "runtime-root");
+    const assistantBase = input.workspaceRoot === undefined
+      ? join(this.#paths.workspacesDir, workspaceId)
+      : realpathSync(input.workspaceRoot);
+    const assistantRoot = join(assistantBase, "runtime-root");
     let runtimeRoot: string;
     if (capabilities.includes("write")) {
+      if (input.workspaceRoot !== undefined) {
+        throw new Error("write Runtime session cannot use an assistant allocation root");
+      }
       const requestedRoot = input.repositoryRoot?.trim() ?? "";
       if (requestedRoot === "") {
         throw new Error("write Runtime session requires an authorized repository root");

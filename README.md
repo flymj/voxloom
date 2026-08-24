@@ -5,6 +5,12 @@ definitions in isolated conversations. A DingTalk connection can serve many
 groups and direct chats; every bound conversation receives its own installation
 workspace, knowledge, message history, coding-task ledger, and Runtime scope.
 
+VoxLoom can also operate without DingTalk. Its CLI configures the local
+execution node, authorized Workspace Pools, scheduled read-only Agent Routines,
+durable Jobs, and Resource Leases. `voxloom serve` keeps Channel and scheduler
+loops running together; `voxloom tick --until-idle` provides a bounded wake-up
+mode for cron or systemd timers.
+
 The executable embeds the TypeScript Flyclaw Runtime in process. It does not
 start Python, a Runtime sidecar, or KnowLoom. KnowLoom releases can be imported
 as immutable static knowledge, while conversation-derived knowledge remains in
@@ -49,6 +55,15 @@ The normal setup order is:
 5. Bind each group to one Agent definition, an Agent revision policy, and an
    optional coding workspace.
 6. Inspect, cancel, or retry durable coding tasks by revision.
+
+For background work, initialize the local resource inventory, create a Routine,
+then inspect its Jobs and Workspace Leases through the CLI. The operator Skill
+under `skills/voxloom` records the current command and safety contract.
+
+The delivered boundary and target architecture are recorded in the
+[Phase 1 foundation design](docs/superpowers/specs/2026-08-24-voxloom-phase-1-foundation-design.md).
+Current verification status, rollout notes, and follow-up work are in the
+[Phase 1 foundation handoff](docs/handoffs/2026-08-24-voxloom-phase-1-foundation-handoff.md).
 
 See [DingTalk operations](docs/operators/dingtalk.md) for exact commands,
 [streaming-card setup](docs/operators/dingtalk-streaming-card.md), and

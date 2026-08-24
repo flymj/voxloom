@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, realpathSync } from "node:fs";
-import { dirname, isAbsolute } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 
 import {
   agentCreateSchema,
@@ -22,8 +22,23 @@ import {
   type RuntimeOutputEvent,
   type RunReceipt,
 } from "../domain.ts";
+import {
+  executionNodeCreateSchema,
+  routineCreateSchema,
+  workspacePoolCreateSchema,
+  type AutomationJob,
+  type ClaimedAutomationJob,
+  type ExecutionNode,
+  type ExecutionNodeCreate,
+  type ResourceLease,
+  type ResourcePlan,
+  type Routine,
+  type RoutineCreate,
+  type WorkspacePool,
+  type WorkspacePoolCreate,
+} from "../automation/model.ts";
 
-const SCHEMA_VERSION = 13;
+const SCHEMA_VERSION = 14;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS schema_meta(
   singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -64,6 +79,92 @@ CREATE TABLE IF NOT EXISTS coding_workspaces(
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS execution_nodes(
+  node_id TEXT PRIMARY KEY,
+  display_name TEXT NOT NULL,
+  labels_json TEXT NOT NULL,
+  max_concurrent_runs INTEGER NOT NULL,
+  is_local INTEGER NOT NULL DEFAULT 0,
+  enabled INTEGER NOT NULL,
+  revision INTEGER NOT NULL,
+  last_heartbeat_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_execution_nodes_one_local
+  ON execution_nodes(is_local) WHERE is_local=1;
+CREATE TABLE IF NOT EXISTS workspace_pools(
+  workspace_pool_id TEXT PRIMARY KEY,
+  node_id TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  root_path TEXT NOT NULL UNIQUE,
+  labels_json TEXT NOT NULL,
+  max_concurrent_leases INTEGER NOT NULL,
+  enabled INTEGER NOT NULL,
+  revision INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_workspace_pools_node
+  ON workspace_pools(node_id,enabled,created_at,workspace_pool_id);
+CREATE TABLE IF NOT EXISTS routines(
+  routine_id TEXT PRIMARY KEY,
+  display_name TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  message TEXT NOT NULL,
+  every_seconds INTEGER NOT NULL,
+  workspace_pool_id TEXT,
+  enabled INTEGER NOT NULL,
+  revision INTEGER NOT NULL,
+  next_run_at INTEGER NOT NULL,
+  last_enqueued_at INTEGER,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_routines_due
+  ON routines(enabled,next_run_at,created_at,routine_id);
+CREATE TABLE IF NOT EXISTS automation_jobs(
+  job_id TEXT PRIMARY KEY,
+  routine_id TEXT NOT NULL,
+  routine_revision INTEGER NOT NULL,
+  agent_id TEXT NOT NULL,
+  agent_revision INTEGER NOT NULL,
+  message TEXT NOT NULL,
+  requested_workspace_pool_id TEXT,
+  status TEXT NOT NULL CHECK(status IN (
+    'queued','running','completed','failed','cancelled'
+  )),
+  revision INTEGER NOT NULL DEFAULT 1,
+  attempt_count INTEGER NOT NULL,
+  lease_owner TEXT,
+  lease_until INTEGER,
+  scheduled_for INTEGER NOT NULL,
+  available_at INTEGER NOT NULL,
+  result_text TEXT NOT NULL DEFAULT '',
+  error_text TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  started_at INTEGER,
+  completed_at INTEGER,
+  updated_at INTEGER NOT NULL,
+  UNIQUE(routine_id,scheduled_for)
+);
+CREATE INDEX IF NOT EXISTS idx_automation_jobs_claim
+  ON automation_jobs(status,available_at,lease_until,created_at,job_id);
+CREATE TABLE IF NOT EXISTS resource_leases(
+  lease_id TEXT PRIMARY KEY,
+  job_id TEXT NOT NULL,
+  node_id TEXT NOT NULL,
+  workspace_pool_id TEXT NOT NULL,
+  allocation_id TEXT NOT NULL UNIQUE,
+  allocation_path TEXT NOT NULL UNIQUE,
+  lease_owner TEXT NOT NULL,
+  lease_until INTEGER NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('active','released','expired')),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_resource_leases_active
+  ON resource_leases(node_id,workspace_pool_id,state,lease_until);
 CREATE TABLE IF NOT EXISTS connections(
   connection_id TEXT PRIMARY KEY,
   provider TEXT NOT NULL CHECK(provider='dingtalk'),
@@ -236,6 +337,11 @@ const COUNTABLE_TABLES = new Set([
   "agents",
   "agent_revisions",
   "coding_workspaces",
+  "execution_nodes",
+  "workspace_pools",
+  "routines",
+  "automation_jobs",
+  "resource_leases",
   "connections",
   "discovered_conversations",
   "installations",
@@ -357,6 +463,78 @@ interface CodingWorkspaceRow {
   root_path: string;
   enabled: number;
   revision: number;
+}
+
+interface ExecutionNodeRow {
+  node_id: string;
+  display_name: string;
+  labels_json: string;
+  max_concurrent_runs: number;
+  is_local: number;
+  enabled: number;
+  revision: number;
+  last_heartbeat_at: number;
+}
+
+interface WorkspacePoolRow {
+  workspace_pool_id: string;
+  node_id: string;
+  display_name: string;
+  root_path: string;
+  labels_json: string;
+  max_concurrent_leases: number;
+  enabled: number;
+  revision: number;
+}
+
+interface RoutineRow {
+  routine_id: string;
+  display_name: string;
+  agent_id: string;
+  message: string;
+  every_seconds: number;
+  workspace_pool_id: string | null;
+  enabled: number;
+  revision: number;
+  next_run_at: number;
+  last_enqueued_at: number | null;
+}
+
+interface AutomationJobRow {
+  job_id: string;
+  routine_id: string;
+  routine_revision: number;
+  agent_id: string;
+  agent_revision: number;
+  message: string;
+  requested_workspace_pool_id: string | null;
+  status: AutomationJob["status"];
+  revision: number;
+  attempt_count: number;
+  lease_owner: string | null;
+  lease_until: number | null;
+  scheduled_for: number;
+  available_at: number;
+  result_text: string;
+  error_text: string;
+  created_at: number;
+  started_at: number | null;
+  completed_at: number | null;
+  updated_at: number;
+}
+
+interface ResourceLeaseRow {
+  lease_id: string;
+  job_id: string;
+  node_id: string;
+  workspace_pool_id: string;
+  allocation_id: string;
+  allocation_path: string;
+  lease_owner: string;
+  lease_until: number;
+  state: ResourceLease["state"];
+  created_at: number;
+  updated_at: number;
 }
 
 interface ConnectionRow {
@@ -515,6 +693,88 @@ function codingWorkspaceFromRow(row: CodingWorkspaceRow): CodingWorkspaceDefinit
     rootPath: row.root_path,
     enabled: row.enabled === 1,
     revision: row.revision,
+  };
+}
+
+function executionNodeFromRow(row: ExecutionNodeRow): ExecutionNode {
+  return {
+    nodeId: row.node_id,
+    displayName: row.display_name,
+    labels: JSON.parse(row.labels_json) as string[],
+    maxConcurrentRuns: row.max_concurrent_runs,
+    local: row.is_local === 1,
+    enabled: row.enabled === 1,
+    revision: row.revision,
+    lastHeartbeatAt: row.last_heartbeat_at,
+  };
+}
+
+function workspacePoolFromRow(row: WorkspacePoolRow): WorkspacePool {
+  return {
+    workspacePoolId: row.workspace_pool_id,
+    nodeId: row.node_id,
+    displayName: row.display_name,
+    rootPath: row.root_path,
+    labels: JSON.parse(row.labels_json) as string[],
+    maxConcurrentLeases: row.max_concurrent_leases,
+    enabled: row.enabled === 1,
+    revision: row.revision,
+  };
+}
+
+function routineFromRow(row: RoutineRow): Routine {
+  return {
+    routineId: row.routine_id,
+    displayName: row.display_name,
+    agentId: row.agent_id,
+    message: row.message,
+    everySeconds: row.every_seconds,
+    workspacePoolId: row.workspace_pool_id,
+    enabled: row.enabled === 1,
+    revision: row.revision,
+    nextRunAt: row.next_run_at,
+    lastEnqueuedAt: row.last_enqueued_at,
+  };
+}
+
+function automationJobFromRow(row: AutomationJobRow): AutomationJob {
+  return {
+    jobId: row.job_id,
+    routineId: row.routine_id,
+    routineRevision: row.routine_revision,
+    agentId: row.agent_id,
+    agentRevision: row.agent_revision,
+    message: row.message,
+    requestedWorkspacePoolId: row.requested_workspace_pool_id,
+    status: row.status,
+    revision: row.revision,
+    attemptCount: row.attempt_count,
+    leaseOwner: row.lease_owner,
+    leaseUntil: row.lease_until,
+    scheduledFor: row.scheduled_for,
+    availableAt: row.available_at,
+    resultText: row.result_text,
+    errorText: row.error_text,
+    createdAt: row.created_at,
+    startedAt: row.started_at,
+    completedAt: row.completed_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function resourceLeaseFromRow(row: ResourceLeaseRow): ResourceLease {
+  return {
+    leaseId: row.lease_id,
+    jobId: row.job_id,
+    nodeId: row.node_id,
+    workspacePoolId: row.workspace_pool_id,
+    allocationId: row.allocation_id,
+    allocationPath: row.allocation_path,
+    leaseOwner: row.lease_owner,
+    leaseUntil: row.lease_until,
+    state: row.state,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
   };
 }
 
@@ -703,7 +963,12 @@ function safeErrorDetail(error: string): string {
 
 function addColumnIfMissing(
   db: Database,
-  table: "agents" | "connections" | "installations" | "runtime_sessions",
+  table:
+    | "agents"
+    | "agent_revisions"
+    | "connections"
+    | "installations"
+    | "runtime_sessions",
   column: string,
   definition: string,
 ): void {
@@ -875,6 +1140,12 @@ export class Registry {
           );
           db.exec("UPDATE installations SET knowloom_kb = NULL");
           current = 13;
+        }
+        if (current === 13) {
+          // Durable automation and local resource placement. The tables are
+          // created by SCHEMA before migrations run; the version step records
+          // that older registries now carry the new control-plane surface.
+          current = 14;
         }
         if (current !== version.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
@@ -1082,6 +1353,771 @@ export class Registry {
       throw new RevisionConflictError("coding workspace revision conflict");
     }
     return this.getCodingWorkspace(codingWorkspaceId)!;
+  }
+
+  ensureLocalExecutionNode(
+    displayName = "Local VoxLoom node",
+    now = Date.now(),
+  ): ExecutionNode {
+    const existing = this.db
+      .query("SELECT * FROM execution_nodes WHERE is_local=1")
+      .get() as ExecutionNodeRow | null;
+    if (existing !== null) {
+      this.db
+        .query(
+          "UPDATE execution_nodes SET last_heartbeat_at=?,updated_at=? WHERE node_id=?",
+        )
+        .run(now, now, existing.node_id);
+      return this.getExecutionNode(existing.node_id)!;
+    }
+    const parsed = executionNodeCreateSchema.parse({
+      displayName,
+      labels: ["local", process.platform, process.arch],
+      maxConcurrentRuns: 1,
+    });
+    const nodeId = crypto.randomUUID();
+    this.db
+      .query(
+        `INSERT INTO execution_nodes(
+           node_id,display_name,labels_json,max_concurrent_runs,is_local,
+           enabled,revision,last_heartbeat_at,created_at,updated_at
+         ) VALUES(?,?,?,?,1,1,1,?,?,?)`,
+      )
+      .run(
+        nodeId,
+        parsed.displayName,
+        JSON.stringify(parsed.labels),
+        parsed.maxConcurrentRuns,
+        now,
+        now,
+        now,
+      );
+    this.audit("execution_node.create", "execution_node", nodeId, {
+      local: true,
+    });
+    return this.getExecutionNode(nodeId)!;
+  }
+
+  getLocalExecutionNode(): ExecutionNode | null {
+    const row = this.db
+      .query("SELECT * FROM execution_nodes WHERE is_local=1")
+      .get() as ExecutionNodeRow | null;
+    return row === null ? null : executionNodeFromRow(row);
+  }
+
+  getExecutionNode(nodeId: string): ExecutionNode | null {
+    const row = this.db
+      .query("SELECT * FROM execution_nodes WHERE node_id=?")
+      .get(nodeId) as ExecutionNodeRow | null;
+    return row === null ? null : executionNodeFromRow(row);
+  }
+
+  listExecutionNodes(): ExecutionNode[] {
+    return (this.db
+      .query("SELECT * FROM execution_nodes ORDER BY created_at,node_id")
+      .all() as ExecutionNodeRow[]).map(executionNodeFromRow);
+  }
+
+  updateExecutionNode(
+    nodeId: string,
+    expectedRevision: number,
+    patch: Partial<ExecutionNodeCreate>,
+  ): ExecutionNode {
+    const current = this.getExecutionNode(nodeId);
+    if (current === null || current.revision !== expectedRevision) {
+      throw new RevisionConflictError("execution node revision conflict");
+    }
+    const parsed = executionNodeCreateSchema.parse({
+      displayName: patch.displayName ?? current.displayName,
+      labels: patch.labels ?? current.labels,
+      maxConcurrentRuns:
+        patch.maxConcurrentRuns ?? current.maxConcurrentRuns,
+    });
+    const changed = this.db
+      .query(
+        `UPDATE execution_nodes
+         SET display_name=?,labels_json=?,max_concurrent_runs=?,
+             revision=revision+1,updated_at=?
+         WHERE node_id=? AND revision=?`,
+      )
+      .run(
+        parsed.displayName,
+        JSON.stringify(parsed.labels),
+        parsed.maxConcurrentRuns,
+        Date.now(),
+        nodeId,
+        expectedRevision,
+      );
+    if (Number(changed.changes) !== 1) {
+      throw new RevisionConflictError("execution node revision conflict");
+    }
+    return this.getExecutionNode(nodeId)!;
+  }
+
+  setExecutionNodeEnabled(
+    nodeId: string,
+    enabled: boolean,
+    expectedRevision: number,
+  ): ExecutionNode {
+    const changed = this.db
+      .query(
+        `UPDATE execution_nodes SET enabled=?,revision=revision+1,updated_at=?
+         WHERE node_id=? AND revision=?`,
+      )
+      .run(enabled ? 1 : 0, Date.now(), nodeId, expectedRevision);
+    if (Number(changed.changes) !== 1) {
+      throw new RevisionConflictError("execution node revision conflict");
+    }
+    return this.getExecutionNode(nodeId)!;
+  }
+
+  heartbeatExecutionNode(nodeId: string, now: number): ExecutionNode {
+    const changed = this.db
+      .query(
+        "UPDATE execution_nodes SET last_heartbeat_at=?,updated_at=? WHERE node_id=?",
+      )
+      .run(now, now, nodeId);
+    if (Number(changed.changes) !== 1) throw new Error("execution node not found");
+    return this.getExecutionNode(nodeId)!;
+  }
+
+  createWorkspacePool(input: WorkspacePoolCreate): WorkspacePool {
+    const parsed = workspacePoolCreateSchema.parse(input);
+    if (this.getExecutionNode(parsed.nodeId) === null) {
+      throw new Error("execution node not found");
+    }
+    if (!isAbsolute(parsed.rootPath)) {
+      throw new Error("workspace pool path must be absolute");
+    }
+    const rootPath = realpathSync(parsed.rootPath);
+    if (!lstatSync(rootPath).isDirectory()) {
+      throw new Error("workspace pool path must be a directory");
+    }
+    const workspacePoolId = crypto.randomUUID();
+    const now = Date.now();
+    this.db
+      .query(
+        `INSERT INTO workspace_pools(
+           workspace_pool_id,node_id,display_name,root_path,labels_json,
+           max_concurrent_leases,enabled,revision,created_at,updated_at
+         ) VALUES(?,?,?,?,?,?,1,1,?,?)`,
+      )
+      .run(
+        workspacePoolId,
+        parsed.nodeId,
+        parsed.displayName,
+        rootPath,
+        JSON.stringify(parsed.labels),
+        parsed.maxConcurrentLeases,
+        now,
+        now,
+      );
+    this.audit("workspace_pool.create", "workspace_pool", workspacePoolId, {
+      nodeId: parsed.nodeId,
+    });
+    return this.getWorkspacePool(workspacePoolId)!;
+  }
+
+  ensureDefaultWorkspacePool(nodeId: string, rootPath: string): WorkspacePool {
+    mkdirSync(rootPath, { recursive: true });
+    const canonical = realpathSync(rootPath);
+    const existing = this.db
+      .query("SELECT * FROM workspace_pools WHERE root_path=?")
+      .get(canonical) as WorkspacePoolRow | null;
+    if (existing !== null) return workspacePoolFromRow(existing);
+    return this.createWorkspacePool({
+      nodeId,
+      displayName: "Default local workspaces",
+      rootPath: canonical,
+      labels: ["local", "managed"],
+      maxConcurrentLeases: 1,
+    });
+  }
+
+  getWorkspacePool(workspacePoolId: string): WorkspacePool | null {
+    const row = this.db
+      .query("SELECT * FROM workspace_pools WHERE workspace_pool_id=?")
+      .get(workspacePoolId) as WorkspacePoolRow | null;
+    return row === null ? null : workspacePoolFromRow(row);
+  }
+
+  listWorkspacePools(): WorkspacePool[] {
+    return (this.db
+      .query("SELECT * FROM workspace_pools ORDER BY created_at,workspace_pool_id")
+      .all() as WorkspacePoolRow[]).map(workspacePoolFromRow);
+  }
+
+  updateWorkspacePool(
+    workspacePoolId: string,
+    expectedRevision: number,
+    patch: Partial<Omit<WorkspacePoolCreate, "nodeId" | "rootPath">>,
+  ): WorkspacePool {
+    const current = this.getWorkspacePool(workspacePoolId);
+    if (current === null || current.revision !== expectedRevision) {
+      throw new RevisionConflictError("workspace pool revision conflict");
+    }
+    const parsed = workspacePoolCreateSchema.parse({
+      nodeId: current.nodeId,
+      rootPath: current.rootPath,
+      displayName: patch.displayName ?? current.displayName,
+      labels: patch.labels ?? current.labels,
+      maxConcurrentLeases:
+        patch.maxConcurrentLeases ?? current.maxConcurrentLeases,
+    });
+    const changed = this.db
+      .query(
+        `UPDATE workspace_pools
+         SET display_name=?,labels_json=?,max_concurrent_leases=?,
+             revision=revision+1,updated_at=?
+         WHERE workspace_pool_id=? AND revision=?`,
+      )
+      .run(
+        parsed.displayName,
+        JSON.stringify(parsed.labels),
+        parsed.maxConcurrentLeases,
+        Date.now(),
+        workspacePoolId,
+        expectedRevision,
+      );
+    if (Number(changed.changes) !== 1) {
+      throw new RevisionConflictError("workspace pool revision conflict");
+    }
+    return this.getWorkspacePool(workspacePoolId)!;
+  }
+
+  setWorkspacePoolEnabled(
+    workspacePoolId: string,
+    enabled: boolean,
+    expectedRevision: number,
+  ): WorkspacePool {
+    const changed = this.db
+      .query(
+        `UPDATE workspace_pools SET enabled=?,revision=revision+1,updated_at=?
+         WHERE workspace_pool_id=? AND revision=?`,
+      )
+      .run(enabled ? 1 : 0, Date.now(), workspacePoolId, expectedRevision);
+    if (Number(changed.changes) !== 1) {
+      throw new RevisionConflictError("workspace pool revision conflict");
+    }
+    return this.getWorkspacePool(workspacePoolId)!;
+  }
+
+  createRoutine(input: RoutineCreate): Routine {
+    const parsed = routineCreateSchema.parse(input);
+    const agent = this.getAgent(parsed.agentId);
+    if (agent === null || !agent.enabled) throw new Error("active Agent not found");
+    if (!agent.capabilityPacks.includes("assistant")) {
+      throw new Error("background routines currently require assistant capability");
+    }
+    if (
+      parsed.workspacePoolId !== null &&
+      this.getWorkspacePool(parsed.workspacePoolId) === null
+    ) {
+      throw new Error("workspace pool not found");
+    }
+    const routineId = crypto.randomUUID();
+    const now = Date.now();
+    this.db
+      .query(
+        `INSERT INTO routines(
+           routine_id,display_name,agent_id,message,every_seconds,
+           workspace_pool_id,enabled,revision,next_run_at,last_enqueued_at,
+           created_at,updated_at
+         ) VALUES(?,?,?,?,?,?,1,1,?,NULL,?,?)`,
+      )
+      .run(
+        routineId,
+        parsed.displayName,
+        parsed.agentId,
+        parsed.message,
+        parsed.everySeconds,
+        parsed.workspacePoolId,
+        parsed.firstRunAt,
+        now,
+        now,
+      );
+    this.audit("routine.create", "routine", routineId, {
+      agentId: parsed.agentId,
+      everySeconds: parsed.everySeconds,
+    });
+    return this.getRoutine(routineId)!;
+  }
+
+  getRoutine(routineId: string): Routine | null {
+    const row = this.db
+      .query("SELECT * FROM routines WHERE routine_id=?")
+      .get(routineId) as RoutineRow | null;
+    return row === null ? null : routineFromRow(row);
+  }
+
+  listRoutines(): Routine[] {
+    return (this.db
+      .query("SELECT * FROM routines ORDER BY created_at,routine_id")
+      .all() as RoutineRow[]).map(routineFromRow);
+  }
+
+  updateRoutine(
+    routineId: string,
+    expectedRevision: number,
+    patch: Partial<Omit<RoutineCreate, "firstRunAt">> & { nextRunAt?: number },
+  ): Routine {
+    const current = this.getRoutine(routineId);
+    if (current === null || current.revision !== expectedRevision) {
+      throw new RevisionConflictError("routine revision conflict");
+    }
+    const parsed = routineCreateSchema.parse({
+      displayName: patch.displayName ?? current.displayName,
+      agentId: patch.agentId ?? current.agentId,
+      message: patch.message ?? current.message,
+      everySeconds: patch.everySeconds ?? current.everySeconds,
+      workspacePoolId:
+        patch.workspacePoolId === undefined
+          ? current.workspacePoolId
+          : patch.workspacePoolId,
+      firstRunAt: patch.nextRunAt ?? current.nextRunAt,
+    });
+    const agent = this.getAgent(parsed.agentId);
+    if (
+      agent === null ||
+      !agent.enabled ||
+      !agent.capabilityPacks.includes("assistant")
+    ) {
+      throw new Error("background routines require an active assistant Agent");
+    }
+    if (
+      parsed.workspacePoolId !== null &&
+      this.getWorkspacePool(parsed.workspacePoolId) === null
+    ) {
+      throw new Error("workspace pool not found");
+    }
+    const changed = this.db
+      .query(
+        `UPDATE routines
+         SET display_name=?,agent_id=?,message=?,every_seconds=?,
+             workspace_pool_id=?,next_run_at=?,revision=revision+1,updated_at=?
+         WHERE routine_id=? AND revision=?`,
+      )
+      .run(
+        parsed.displayName,
+        parsed.agentId,
+        parsed.message,
+        parsed.everySeconds,
+        parsed.workspacePoolId,
+        parsed.firstRunAt,
+        Date.now(),
+        routineId,
+        expectedRevision,
+      );
+    if (Number(changed.changes) !== 1) {
+      throw new RevisionConflictError("routine revision conflict");
+    }
+    return this.getRoutine(routineId)!;
+  }
+
+  setRoutineEnabled(
+    routineId: string,
+    enabled: boolean,
+    expectedRevision: number,
+  ): Routine {
+    const changed = this.db
+      .query(
+        `UPDATE routines SET enabled=?,revision=revision+1,updated_at=?
+         WHERE routine_id=? AND revision=?`,
+      )
+      .run(enabled ? 1 : 0, Date.now(), routineId, expectedRevision);
+    if (Number(changed.changes) !== 1) {
+      throw new RevisionConflictError("routine revision conflict");
+    }
+    return this.getRoutine(routineId)!;
+  }
+
+  materializeDueRoutines(now: number): AutomationJob[] {
+    if (!Number.isSafeInteger(now) || now < 0) throw new Error("invalid routine time");
+    return this.db.transaction(() => {
+      const due = this.db
+        .query(
+          `SELECT * FROM routines
+           WHERE enabled=1 AND next_run_at<=?
+           ORDER BY next_run_at,created_at,routine_id`,
+        )
+        .all(now) as RoutineRow[];
+      const jobs: AutomationJob[] = [];
+      for (const row of due) {
+        const routine = routineFromRow(row);
+        const agent = this.getAgent(routine.agentId);
+        const jobId = crypto.randomUUID();
+        const scheduledFor = routine.nextRunAt;
+        const runnable =
+          agent !== null &&
+          agent.enabled &&
+          agent.capabilityPacks.includes("assistant");
+        this.db
+          .query(
+            `INSERT OR IGNORE INTO automation_jobs(
+               job_id,routine_id,routine_revision,agent_id,agent_revision,
+               message,requested_workspace_pool_id,status,attempt_count,
+               scheduled_for,available_at,error_text,created_at,completed_at,updated_at
+             ) VALUES(?,?,?,?,?,?,?, ?,0,?,?,?, ?,?,?)`,
+          )
+          .run(
+            jobId,
+            routine.routineId,
+            routine.revision,
+            routine.agentId,
+            agent?.revision ?? 0,
+            routine.message,
+            routine.workspacePoolId,
+            runnable ? "queued" : "failed",
+            scheduledFor,
+            scheduledFor,
+            runnable ? "" : "routine Agent is unavailable or lacks assistant capability",
+            now,
+            runnable ? null : now,
+            now,
+          );
+        const elapsed = Math.max(0, now - scheduledFor);
+        const periods = Math.floor(elapsed / (routine.everySeconds * 1_000)) + 1;
+        const nextRunAt = scheduledFor + periods * routine.everySeconds * 1_000;
+        this.db
+          .query(
+            `UPDATE routines SET next_run_at=?,last_enqueued_at=?,updated_at=?
+             WHERE routine_id=?`,
+          )
+          .run(nextRunAt, scheduledFor, now, routine.routineId);
+        const job = this.getAutomationJob(jobId);
+        if (job !== null) jobs.push(job);
+      }
+      return jobs;
+    }).immediate();
+  }
+
+  enqueueRoutineNow(routineId: string, now = Date.now()): AutomationJob {
+    return this.db.transaction(() => {
+      const routine = this.getRoutine(routineId);
+      if (routine === null) throw new Error("routine not found");
+      const agent = this.getAgent(routine.agentId);
+      if (
+        agent === null ||
+        !agent.enabled ||
+        !agent.capabilityPacks.includes("assistant")
+      ) {
+        throw new Error("routine Agent is unavailable or lacks assistant capability");
+      }
+      const latest = this.db
+        .query(
+          `SELECT MAX(scheduled_for) AS scheduled_for FROM automation_jobs
+           WHERE routine_id=?`,
+        )
+        .get(routineId) as { scheduled_for: number | null };
+      const scheduledFor = Math.max(now, (latest.scheduled_for ?? now - 1) + 1);
+      const jobId = crypto.randomUUID();
+      this.db
+        .query(
+          `INSERT INTO automation_jobs(
+             job_id,routine_id,routine_revision,agent_id,agent_revision,
+             message,requested_workspace_pool_id,status,attempt_count,
+             scheduled_for,available_at,created_at,updated_at
+           ) VALUES(?,?,?,?,?,?,?,'queued',0,?,?,?,?)`,
+        )
+        .run(
+          jobId,
+          routine.routineId,
+          routine.revision,
+          routine.agentId,
+          agent.revision,
+          routine.message,
+          routine.workspacePoolId,
+          scheduledFor,
+          now,
+          now,
+          now,
+        );
+      return this.getAutomationJob(jobId)!;
+    }).immediate();
+  }
+
+  getAutomationJob(jobId: string): AutomationJob | null {
+    const row = this.db
+      .query("SELECT * FROM automation_jobs WHERE job_id=?")
+      .get(jobId) as AutomationJobRow | null;
+    return row === null ? null : automationJobFromRow(row);
+  }
+
+  listAutomationJobs(input: {
+    routineId?: string | null;
+    status?: AutomationJob["status"] | null;
+  } = {}): AutomationJob[] {
+    const rows = this.db
+      .query("SELECT * FROM automation_jobs ORDER BY created_at DESC,job_id DESC")
+      .all() as AutomationJobRow[];
+    return rows
+      .map(automationJobFromRow)
+      .filter((job) => input.routineId == null || job.routineId === input.routineId)
+      .filter((job) => input.status == null || job.status === input.status);
+  }
+
+  planAutomationJob(jobId: string, nodeId: string, now = Date.now()): ResourcePlan {
+    const job = this.getAutomationJob(jobId);
+    if (job === null) throw new Error("automation job not found");
+    const node = this.getExecutionNode(nodeId);
+    if (node === null || !node.enabled) {
+      return { jobId, runnable: false, reason: "execution node is unavailable", nodeId, workspacePoolId: null };
+    }
+    const activeNodeLeases = Number(
+      (this.db
+        .query(
+          `SELECT COUNT(*) AS count FROM resource_leases
+           WHERE node_id=? AND state='active' AND lease_until>?`,
+        )
+        .get(nodeId, now) as { count: number }).count,
+    );
+    if (activeNodeLeases >= node.maxConcurrentRuns) {
+      return { jobId, runnable: false, reason: "execution node is at capacity", nodeId, workspacePoolId: null };
+    }
+    const pools = (this.db
+      .query(
+        `SELECT * FROM workspace_pools
+         WHERE node_id=? AND enabled=1 ORDER BY created_at,workspace_pool_id`,
+      )
+      .all(nodeId) as WorkspacePoolRow[]).map(workspacePoolFromRow);
+    for (const pool of pools) {
+      if (
+        job.requestedWorkspacePoolId !== null &&
+        pool.workspacePoolId !== job.requestedWorkspacePoolId
+      ) continue;
+      const activePoolLeases = Number(
+        (this.db
+          .query(
+            `SELECT COUNT(*) AS count FROM resource_leases
+             WHERE workspace_pool_id=? AND state='active' AND lease_until>?`,
+          )
+          .get(pool.workspacePoolId, now) as { count: number }).count,
+      );
+      if (activePoolLeases < pool.maxConcurrentLeases) {
+        return {
+          jobId,
+          runnable: true,
+          reason: "resource lease is available",
+          nodeId,
+          workspacePoolId: pool.workspacePoolId,
+        };
+      }
+    }
+    return {
+      jobId,
+      runnable: false,
+      reason:
+        job.requestedWorkspacePoolId === null
+          ? "no workspace pool has capacity"
+          : "requested workspace pool is unavailable",
+      nodeId,
+      workspacePoolId: null,
+    };
+  }
+
+  claimAutomationJob(
+    workerId: string,
+    nodeId: string,
+    now: number,
+    leaseMs: number,
+  ): ClaimedAutomationJob | null {
+    if (workerId.trim() === "") throw new Error("automation worker is required");
+    return this.db.transaction(() => {
+      this.heartbeatExecutionNode(nodeId, now);
+      const candidates = this.db
+        .query(
+          `SELECT * FROM automation_jobs
+           WHERE available_at<=? AND (
+             status='queued' OR (status='running' AND lease_until<?)
+           ) ORDER BY available_at,created_at,job_id`,
+        )
+        .all(now, now) as AutomationJobRow[];
+      for (const row of candidates) {
+        const job = automationJobFromRow(row);
+        const plan = this.planAutomationJob(job.jobId, nodeId, now);
+        if (!plan.runnable || plan.workspacePoolId === null) continue;
+        const pool = this.getWorkspacePool(plan.workspacePoolId)!;
+        this.db
+          .query(
+            `UPDATE resource_leases SET state='expired',updated_at=?
+             WHERE job_id=? AND state='active'`,
+          )
+          .run(now, job.jobId);
+        const leaseId = crypto.randomUUID();
+        const allocationId = crypto.randomUUID();
+        const allocationPath = join(pool.rootPath, `run-${allocationId}`);
+        const leaseUntil = now + leaseMs;
+        const changed = this.db
+          .query(
+            `UPDATE automation_jobs
+             SET status='running',revision=revision+1,
+                 attempt_count=attempt_count+1,lease_owner=?,
+                 lease_until=?,started_at=COALESCE(started_at,?),updated_at=?
+             WHERE job_id=? AND (
+               status='queued' OR (status='running' AND lease_until<?)
+             )`,
+          )
+          .run(workerId, leaseUntil, now, now, job.jobId, now);
+        if (Number(changed.changes) !== 1) continue;
+        this.db
+          .query(
+            `INSERT INTO resource_leases(
+               lease_id,job_id,node_id,workspace_pool_id,allocation_id,
+               allocation_path,lease_owner,lease_until,state,created_at,updated_at
+             ) VALUES(?,?,?,?,?,?,?,?, 'active',?,?)`,
+          )
+          .run(
+            leaseId,
+            job.jobId,
+            nodeId,
+            pool.workspacePoolId,
+            allocationId,
+            allocationPath,
+            workerId,
+            leaseUntil,
+            now,
+            now,
+          );
+        return {
+          job: this.getAutomationJob(job.jobId)!,
+          lease: this.getResourceLease(leaseId)!,
+        };
+      }
+      return null;
+    }).immediate();
+  }
+
+  heartbeatAutomationJob(
+    jobId: string,
+    workerId: string,
+    now: number,
+    leaseMs: number,
+  ): void {
+    this.db.transaction(() => {
+      const leaseUntil = now + leaseMs;
+      const changed = this.db
+        .query(
+          `UPDATE automation_jobs SET lease_until=?,updated_at=?
+           WHERE job_id=? AND status='running' AND lease_owner=?`,
+        )
+        .run(leaseUntil, now, jobId, workerId);
+      if (Number(changed.changes) !== 1) {
+        throw new PersistenceConflictError("automation job lease lost");
+      }
+      this.db
+        .query(
+          `UPDATE resource_leases SET lease_until=?,updated_at=?
+           WHERE job_id=? AND lease_owner=? AND state='active'`,
+        )
+        .run(leaseUntil, now, jobId, workerId);
+      this.heartbeatExecutionNode(
+        this.getActiveResourceLease(jobId)!.nodeId,
+        now,
+      );
+    }).immediate();
+  }
+
+  completeAutomationJob(
+    jobId: string,
+    workerId: string,
+    resultText: string,
+    now: number,
+  ): AutomationJob {
+    return this.#finishAutomationJob(jobId, workerId, "completed", resultText, "", now);
+  }
+
+  failAutomationJob(
+    jobId: string,
+    workerId: string,
+    errorText: string,
+    now: number,
+  ): AutomationJob {
+    return this.#finishAutomationJob(jobId, workerId, "failed", "", errorText, now);
+  }
+
+  cancelAutomationJob(
+    jobId: string,
+    expectedRevision: number,
+    now = Date.now(),
+  ): AutomationJob {
+    return this.db.transaction(() => {
+      const current = this.getAutomationJob(jobId);
+      if (current === null || current.revision !== expectedRevision) {
+        throw new RevisionConflictError("automation job revision conflict");
+      }
+      if (current.status === "cancelled") return current;
+      if (current.status !== "queued") {
+        throw new Error("only a queued automation job can be cancelled");
+      }
+      const changed = this.db
+        .query(
+          `UPDATE automation_jobs
+           SET status='cancelled',revision=revision+1,completed_at=?,updated_at=?
+           WHERE job_id=? AND revision=? AND status='queued'`,
+        )
+        .run(now, now, jobId, expectedRevision);
+      if (Number(changed.changes) !== 1) {
+        throw new RevisionConflictError("automation job revision conflict");
+      }
+      this.audit("automation_job.cancelled", "automation_job", jobId, {});
+      return this.getAutomationJob(jobId)!;
+    }).immediate();
+  }
+
+  retryAutomationJob(
+    jobId: string,
+    expectedRevision: number,
+    now = Date.now(),
+  ): AutomationJob {
+    return this.db.transaction(() => {
+      const current = this.getAutomationJob(jobId);
+      if (current === null || current.revision !== expectedRevision) {
+        throw new RevisionConflictError("automation job revision conflict");
+      }
+      if (current.status !== "failed" && current.status !== "cancelled") {
+        throw new Error("only a failed or cancelled automation job can be retried");
+      }
+      const changed = this.db
+        .query(
+          `UPDATE automation_jobs
+           SET status='queued',revision=revision+1,lease_owner=NULL,
+               lease_until=NULL,available_at=?,result_text='',error_text='',
+               started_at=NULL,completed_at=NULL,updated_at=?
+           WHERE job_id=? AND revision=? AND status IN ('failed','cancelled')`,
+        )
+        .run(now, now, jobId, expectedRevision);
+      if (Number(changed.changes) !== 1) {
+        throw new RevisionConflictError("automation job revision conflict");
+      }
+      this.audit("automation_job.retry", "automation_job", jobId, {});
+      return this.getAutomationJob(jobId)!;
+    }).immediate();
+  }
+
+  getResourceLease(leaseId: string): ResourceLease | null {
+    const row = this.db
+      .query("SELECT * FROM resource_leases WHERE lease_id=?")
+      .get(leaseId) as ResourceLeaseRow | null;
+    return row === null ? null : resourceLeaseFromRow(row);
+  }
+
+  getActiveResourceLease(jobId: string): ResourceLease | null {
+    const row = this.db
+      .query(
+        `SELECT * FROM resource_leases
+         WHERE job_id=? AND state='active' ORDER BY created_at DESC LIMIT 1`,
+      )
+      .get(jobId) as ResourceLeaseRow | null;
+    return row === null ? null : resourceLeaseFromRow(row);
+  }
+
+  listResourceLeases(input: { jobId?: string | null } = {}): ResourceLease[] {
+    const rows = this.db
+      .query("SELECT * FROM resource_leases ORDER BY created_at DESC,lease_id DESC")
+      .all() as ResourceLeaseRow[];
+    return rows
+      .map(resourceLeaseFromRow)
+      .filter((lease) => input.jobId == null || lease.jobId === input.jobId);
   }
 
   createConnection(input: {
@@ -2570,6 +3606,37 @@ export class Registry {
         revision: installation.revision,
       });
       return installation;
+    }).immediate();
+  }
+
+  #finishAutomationJob(
+    jobId: string,
+    workerId: string,
+    status: "completed" | "failed",
+    resultText: string,
+    errorText: string,
+    now: number,
+  ): AutomationJob {
+    return this.db.transaction(() => {
+      const changed = this.db
+        .query(
+          `UPDATE automation_jobs
+           SET status=?,revision=revision+1,result_text=?,error_text=?,lease_owner=NULL,
+               lease_until=NULL,completed_at=?,updated_at=?
+           WHERE job_id=? AND status='running' AND lease_owner=?`,
+        )
+        .run(status, resultText, safeErrorDetail(errorText), now, now, jobId, workerId);
+      if (Number(changed.changes) !== 1) {
+        throw new PersistenceConflictError("automation job lease lost");
+      }
+      this.db
+        .query(
+          `UPDATE resource_leases SET state='released',updated_at=?
+           WHERE job_id=? AND lease_owner=? AND state='active'`,
+        )
+        .run(now, jobId, workerId);
+      this.audit(`automation_job.${status}`, "automation_job", jobId, {});
+      return this.getAutomationJob(jobId)!;
     }).immediate();
   }
 

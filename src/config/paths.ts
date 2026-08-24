@@ -8,6 +8,7 @@ export interface VoxLoomPaths {
   runtimeDataDir: string;
   runtimePackDir: string;
   workspacesDir: string;
+  resourceWorkspacesDir: string;
   receiptsDir: string;
 }
 
@@ -22,6 +23,7 @@ export function resolvePaths(
     runtimeDataDir: join(root, "runtime"),
     runtimePackDir: join(root, "runtime-pack"),
     workspacesDir: join(root, "workspaces"),
+    resourceWorkspacesDir: join(root, "resource-workspaces"),
     receiptsDir: join(root, "receipts"),
   };
 }

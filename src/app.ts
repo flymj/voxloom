@@ -14,6 +14,10 @@ import { RuntimeHost } from "./runtime/runtime-host.ts";
 import { CredentialStore } from "./secrets/credential-store.ts";
 import { Registry } from "./storage/registry.ts";
 import { WorkspaceManager } from "./workspaces/workspace-manager.ts";
+import {
+  AutomationScheduler,
+  ensureLocalAutomationResources,
+} from "./automation/scheduler.ts";
 
 const WORKSPACE_MAINTENANCE_MS = 60 * 60 * 1_000;
 
@@ -60,6 +64,7 @@ export class AppHost {
   readonly #dispatcher: Dispatcher;
   readonly #taskScheduler: CodingTaskScheduler;
   readonly #notificationScheduler: CodingNotificationScheduler;
+  readonly #automationScheduler: AutomationScheduler;
   readonly #channels: DingTalkAdapter;
   readonly #connectionIds: string[];
   readonly #healthTimer: ReturnType<typeof setInterval> | null;
@@ -73,6 +78,7 @@ export class AppHost {
     dispatcher: Dispatcher;
     taskScheduler: CodingTaskScheduler;
     notificationScheduler: CodingNotificationScheduler;
+    automationScheduler: AutomationScheduler;
     channels: DingTalkAdapter;
     connectionIds: string[];
     readiness: AppReadiness;
@@ -85,6 +91,7 @@ export class AppHost {
     this.#dispatcher = options.dispatcher;
     this.#taskScheduler = options.taskScheduler;
     this.#notificationScheduler = options.notificationScheduler;
+    this.#automationScheduler = options.automationScheduler;
     this.#channels = options.channels;
     this.#connectionIds = options.connectionIds;
     this.#healthTimer = options.healthTimer ?? null;
@@ -99,6 +106,7 @@ export class AppHost {
     let dispatcher: Dispatcher | null = null;
     let taskScheduler: CodingTaskScheduler | null = null;
     let notificationScheduler: CodingNotificationScheduler | null = null;
+    let automationScheduler: AutomationScheduler | null = null;
     let channels: DingTalkAdapter | null = null;
     let connectionIds: string[] = [];
     let healthTimer: ReturnType<typeof setInterval> | null = null;
@@ -107,6 +115,10 @@ export class AppHost {
     try {
       const credentials = CredentialStore.open(paths.credentialsFile);
       runtime = await RuntimeHost.start({ paths, sessionStore: registry });
+      const automationResources = ensureLocalAutomationResources(
+        registry,
+        paths,
+      );
       const readiness: AppReadiness = {
         storage: "ready",
         runtime: "ready",
@@ -174,6 +186,14 @@ export class AppHost {
         leaseMs: 30_000,
         maxAttempts: 5,
       });
+      automationScheduler = new AutomationScheduler({
+        registry,
+        runtime,
+        paths,
+        nodeId: automationResources.nodeId,
+        workerId: `voxloom-automation:${process.pid}`,
+        leaseMs: 30_000,
+      });
       const connections = registry.listConnections().filter((item) => item.enabled);
       connectionIds = connections.map((item) => item.connectionId);
       const adapter = channels;
@@ -236,12 +256,14 @@ export class AppHost {
       dispatcher.start();
       taskScheduler.start();
       notificationScheduler.start();
+      automationScheduler.start();
       return new AppHost({
         registry,
         runtime,
         dispatcher,
         taskScheduler,
         notificationScheduler,
+        automationScheduler,
         channels: adapter,
         connectionIds,
         readiness,
@@ -255,6 +277,7 @@ export class AppHost {
       if (dispatcher !== null) await dispatcher.stop();
       if (taskScheduler !== null) await taskScheduler.stop();
       if (notificationScheduler !== null) await notificationScheduler.stop();
+      if (automationScheduler !== null) await automationScheduler.stop();
       if (channels !== null) {
         await Promise.allSettled(
           connectionIds.map((connectionId) => channels!.disconnect(connectionId)),
@@ -275,6 +298,7 @@ export class AppHost {
     await this.#dispatcher.stop();
     await this.#taskScheduler.stop();
     await this.#notificationScheduler.stop();
+    await this.#automationScheduler.stop();
     await Promise.allSettled(
       this.#connectionIds.map((connectionId) =>
         this.#channels.disconnect(connectionId),
