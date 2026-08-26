@@ -72,16 +72,35 @@ test("embeds a CSP-compatible localized workbench without persisting its token",
   expect(() => new Function(CONSOLE_JS)).not.toThrow();
 });
 
-test("rejects non-loopback administration listeners", async () => {
+test("binds non-loopback listeners explicitly and enforces same-origin mutations", async () => {
   const value = fixture();
-  await expect(
-    startAdminConsole({
-      paths: value.paths,
-      hostname: "0.0.0.0",
-      port: 0,
-      token: "test-console-token",
-    }),
-  ).rejects.toThrow("loopback");
+  const console = await startAdminConsole({
+    paths: value.paths,
+    hostname: "0.0.0.0",
+    port: 0,
+    token: "test-console-token",
+  });
+  stops.push(console.stop);
+
+  const local = `http://127.0.0.1:${new URL(console.origin).port}`;
+  const body = JSON.stringify({
+    displayName: "Console Agent",
+    modelId: "fixture:model",
+    instructions: "Answer.",
+    capabilityPacks: ["assistant"],
+  });
+  const foreignOrigin = await fetch(`${local}/api/admin/v1/agents`, {
+    method: "POST",
+    headers: headers("https://attacker.example"),
+    body,
+  });
+  expect(foreignOrigin.status).toBe(403);
+  const sameOrigin = await fetch(`${local}/api/admin/v1/agents`, {
+    method: "POST",
+    headers: headers(local),
+    body,
+  });
+  expect(sameOrigin.status).toBe(201);
 });
 
 test("serves protected no-store API behind a fragment token", async () => {

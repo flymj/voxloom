@@ -18,7 +18,9 @@ bun run compile
 The process prints one local URL. Open the complete URL, including its
 `#token=...` fragment, in a browser on the same computer.
 
-- The listener is `127.0.0.1` only. It is not exposed to the local network.
+- The listener defaults to `127.0.0.1`. Pass `console --host 0.0.0.0` to
+  expose it to the local network; anyone who can reach the port still needs
+  the token, so only do this on a trusted network.
 - The token exists only in the console process and the current browser page.
 - The browser removes the fragment from the address bar and does not store the
   token in local or session storage.

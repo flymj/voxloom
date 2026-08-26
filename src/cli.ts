@@ -74,7 +74,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] task list [--installation ID] [--state STATE] [--json]
   voxloom [--data-dir PATH] task show --task ID [--json]
   voxloom [--data-dir PATH] task cancel|retry --task ID --expected-revision N [--json]
-  voxloom [--data-dir PATH] console [--port N]
+  voxloom [--data-dir PATH] console [--port N] [--host ADDR]
   voxloom [--data-dir PATH] serve
   voxloom [--data-dir PATH] tick [--until-idle] [--max-jobs N] [--json]
   voxloom [--data-dir PATH] doctor [--deep] [--json]`;
@@ -1469,10 +1469,12 @@ export async function runCli(argv: readonly string[]): Promise<CliResult> {
       return success("VoxLoom stopped", false);
     }
     if (command === "console") {
-      const options = parseOptions(args, ["--port"]);
+      const options = parseOptions(args, ["--port", "--host"]);
+      const hostname = options.values.get("--host");
       const console = await startAdminConsole({
         paths: invocation.paths,
         port: integer(options, "--port", false) ?? 47_821,
+        ...(hostname === undefined ? {} : { hostname }),
       });
       process.stdout.write(`VoxLoom console: ${console.openUrl}\n`);
       try {

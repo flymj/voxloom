@@ -158,8 +158,12 @@ export async function startAdminConsole(options: {
   runtimeConfig?: RuntimeConfigDispatch;
 }): Promise<AdminConsoleHost> {
   const hostname = options.hostname ?? "127.0.0.1";
-  if (!LOOPBACK_HOSTS.has(hostname)) {
-    throw new Error("administration console must bind to a loopback host");
+  const loopback = LOOPBACK_HOSTS.has(hostname);
+  if (!loopback) {
+    console.error(
+      `warning: administration console is binding to non-loopback host ${hostname}; ` +
+        "anyone who can reach this port still needs the console token",
+    );
   }
   const port = options.port ?? 47_821;
   if (!Number.isSafeInteger(port) || port < 0 || port > 65_535) {
@@ -205,7 +209,7 @@ export async function startAdminConsole(options: {
       hostname,
       port,
       fetch: async (request) =>
-        await handleRequest(request, admin, token, origin),
+        await handleRequest(request, admin, token, origin, loopback),
     });
     origin = `http://${hostname.includes(":") ? `[${hostname}]` : hostname}:${server.port}`;
     return {
@@ -242,6 +246,7 @@ async function handleRequest(
   admin: AdminService,
   token: string,
   origin: string,
+  loopback: boolean,
 ): Promise<Response> {
   const url = new URL(request.url);
   if (request.method === "GET" && url.pathname === "/") {
@@ -264,7 +269,7 @@ async function handleRequest(
   }
   const mutation = request.method !== "GET" && request.method !== "HEAD";
   if (mutation) {
-    if (request.headers.get("origin") !== origin) {
+    if (!originAllowed(request, origin, loopback)) {
       return jsonResponse(403, {
         code: "origin_rejected",
         message: "Request origin was rejected.",
@@ -308,6 +313,29 @@ async function handleRequest(
       code: "request_failed",
       message: publicErrorMessage(error),
     });
+  }
+}
+
+// Mutations must arrive from the console's own page. Loopback listeners
+// know their exact origin up front; a non-loopback listener (for example
+// 0.0.0.0) cannot name one, so it falls back to a same-origin check
+// against the request Host header. Token authorization still gates every
+// API call before this check runs.
+function originAllowed(
+  request: Request,
+  origin: string,
+  loopback: boolean,
+): boolean {
+  const requestOrigin = request.headers.get("origin");
+  if (requestOrigin === null) return false;
+  if (requestOrigin === origin) return true;
+  if (loopback) return false;
+  const host = request.headers.get("host");
+  if (host === null || host === "") return false;
+  try {
+    return new URL(requestOrigin).host === host;
+  } catch {
+    return false;
   }
 }
 
