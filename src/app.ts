@@ -1,5 +1,7 @@
 import type { ChannelHealth } from "./channels/contracts.ts";
 import { DingTalkAdapter } from "./channels/dingtalk/adapter.ts";
+import { FeishuAdapter } from "./channels/feishu/adapter.ts";
+import { ChannelRouter } from "./channels/router.ts";
 import type { VoxLoomPaths } from "./config/paths.ts";
 import { readSettings } from "./config/settings.ts";
 import { Dispatcher } from "./dispatch/dispatcher.ts";
@@ -65,7 +67,7 @@ export class AppHost {
   readonly #taskScheduler: CodingTaskScheduler;
   readonly #notificationScheduler: CodingNotificationScheduler;
   readonly #automationScheduler: AutomationScheduler;
-  readonly #channels: DingTalkAdapter;
+  readonly #channels: ChannelRouter;
   readonly #connectionIds: string[];
   readonly #healthTimer: ReturnType<typeof setInterval> | null;
   readonly #maintenanceTimer: ReturnType<typeof setInterval> | null;
@@ -79,7 +81,7 @@ export class AppHost {
     taskScheduler: CodingTaskScheduler;
     notificationScheduler: CodingNotificationScheduler;
     automationScheduler: AutomationScheduler;
-    channels: DingTalkAdapter;
+    channels: ChannelRouter;
     connectionIds: string[];
     readiness: AppReadiness;
     healthTimer?: ReturnType<typeof setInterval> | null;
@@ -107,7 +109,7 @@ export class AppHost {
     let taskScheduler: CodingTaskScheduler | null = null;
     let notificationScheduler: CodingNotificationScheduler | null = null;
     let automationScheduler: AutomationScheduler | null = null;
-    let channels: DingTalkAdapter | null = null;
+    let channels: ChannelRouter | null = null;
     let connectionIds: string[] = [];
     let healthTimer: ReturnType<typeof setInterval> | null = null;
     let maintenanceTimer: ReturnType<typeof setInterval> | null = null;
@@ -124,16 +126,20 @@ export class AppHost {
         runtime: "ready",
         channels: {},
       };
-      channels = new DingTalkAdapter({
+      const adapterOptions = {
         credentials,
-        acceptInbound: async (event) => {
+        acceptInbound: async (event: Parameters<Registry["acceptEvent"]>[0]) => {
           const accepted = registry.acceptEvent(event);
           return { inboxId: accepted.inboxId, duplicate: !accepted.inserted };
         },
-        onHealth: (connectionId, health) => {
+        onHealth: (connectionId: string, health: ChannelHealth) => {
           registry.updateConnectionHealth(connectionId, health.state, health.detail);
           readiness.channels[connectionId] = health;
         },
+      };
+      channels = new ChannelRouter({
+        dingtalk: new DingTalkAdapter(adapterOptions),
+        feishu: new FeishuAdapter(adapterOptions),
       });
       dispatcher = new Dispatcher({
         registry,

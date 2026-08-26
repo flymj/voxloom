@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 export const idSchema = z.string().uuid();
-export const providerSchema = z.literal("dingtalk");
+export const providerSchema = z.enum(["dingtalk", "feishu"]);
 
 export const agentCapabilitySchema = z.enum(["assistant", "coding"]);
 const optionalAgentLimitSchema = z.number().int().positive().nullable().default(null);
@@ -121,6 +121,7 @@ export interface ConversationInstallation {
   // Dormant since schema v13: the KnowLoom binding moved onto the Agent
   // definition; the column stays for migration provenance only.
   knowloomKb: string | null;
+  replyMode: "mention_only" | "adaptive";
   enabled: boolean;
   revision: number;
 }

@@ -305,7 +305,9 @@ export class Dispatcher {
         recordedAt: now,
       });
       if (
-        (event.conversationKind === "group" && !event.mentioned) ||
+        (event.conversationKind === "group" &&
+          installation.replyMode === "mention_only" &&
+          !event.mentioned) ||
         event.messageType === "unsupported" ||
         event.text.trim() === ""
       ) {

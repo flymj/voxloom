@@ -17,6 +17,7 @@
   },
   "dependencies": {
     "@aerie/agent-core": "file:../flyclaw-runtime/agent-core",
+    "@larksuiteoapi/node-sdk": "^1.73.0",
     "dingtalk-stream": "2.1.7-beta.1",
     "zod": "3.25.76"
   },

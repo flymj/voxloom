@@ -38,7 +38,7 @@ import {
   type WorkspacePoolCreate,
 } from "../automation/model.ts";
 
-const SCHEMA_VERSION = 14;
+const SCHEMA_VERSION = 16;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS schema_meta(
   singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -167,7 +167,7 @@ CREATE INDEX IF NOT EXISTS idx_resource_leases_active
   ON resource_leases(node_id,workspace_pool_id,state,lease_until);
 CREATE TABLE IF NOT EXISTS connections(
   connection_id TEXT PRIMARY KEY,
-  provider TEXT NOT NULL CHECK(provider='dingtalk'),
+  provider TEXT NOT NULL CHECK(provider IN ('dingtalk','feishu')),
   display_name TEXT NOT NULL,
   client_id TEXT NOT NULL UNIQUE,
   robot_code TEXT NOT NULL,
@@ -208,6 +208,7 @@ CREATE TABLE IF NOT EXISTS installations(
   pinned_agent_revision INTEGER,
   coding_workspace_id TEXT,
   knowloom_kb TEXT,
+  reply_mode TEXT NOT NULL DEFAULT 'mention_only',
   enabled INTEGER NOT NULL,
   revision INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
@@ -580,6 +581,7 @@ interface InstallationRow {
   pinned_agent_revision: number | null;
   coding_workspace_id: string | null;
   knowloom_kb: string | null;
+  reply_mode: string;
   enabled: number;
   revision: number;
 }
@@ -836,6 +838,7 @@ function installationFromRow(row: InstallationRow): ConversationInstallation {
     pinnedAgentRevision: row.pinned_agent_revision,
     codingWorkspaceId: row.coding_workspace_id,
     knowloomKb: row.knowloom_kb,
+    replyMode: row.reply_mode === "adaptive" ? "adaptive" : "mention_only",
     enabled: row.state === "active" && row.enabled === 1,
     revision: row.revision,
   };
@@ -1146,6 +1149,59 @@ export class Registry {
           // created by SCHEMA before migrations run; the version step records
           // that older registries now carry the new control-plane surface.
           current = 14;
+        }
+        if (current === 14) {
+          addColumnIfMissing(
+            db,
+            "installations",
+            "reply_mode",
+            "TEXT NOT NULL DEFAULT 'mention_only'",
+          );
+          current = 15;
+        }
+        if (current === 15) {
+          // Feishu joins DingTalk as a channel provider; SQLite cannot relax
+          // a CHECK constraint in place, so the connections table is rebuilt
+          // with an explicit column list (older registries appended columns
+          // via ALTER, so their physical order differs from SCHEMA).
+          db.exec(`
+            ALTER TABLE connections RENAME TO connections_v15;
+            CREATE TABLE connections(
+              connection_id TEXT PRIMARY KEY,
+              provider TEXT NOT NULL CHECK(provider IN ('dingtalk','feishu')),
+              display_name TEXT NOT NULL,
+              client_id TEXT NOT NULL UNIQUE,
+              robot_code TEXT NOT NULL,
+              secret_ref TEXT NOT NULL,
+              secret_generation INTEGER NOT NULL,
+              enabled INTEGER NOT NULL,
+              revision INTEGER NOT NULL,
+              health TEXT NOT NULL DEFAULT 'stopped',
+              health_detail TEXT NOT NULL DEFAULT '',
+              default_agent_id TEXT,
+              streaming_card_template_id TEXT,
+              streaming_card_content_key TEXT NOT NULL DEFAULT 'content',
+              reaction_emotion_id TEXT,
+              reaction_background_id TEXT,
+              reaction_emoji TEXT,
+              updated_at INTEGER NOT NULL
+            );
+            INSERT INTO connections(
+              connection_id,provider,display_name,client_id,robot_code,
+              secret_ref,secret_generation,enabled,revision,health,
+              health_detail,default_agent_id,streaming_card_template_id,
+              streaming_card_content_key,reaction_emotion_id,
+              reaction_background_id,reaction_emoji,updated_at
+            )
+            SELECT connection_id,provider,display_name,client_id,robot_code,
+                   secret_ref,secret_generation,enabled,revision,health,
+                   health_detail,default_agent_id,streaming_card_template_id,
+                   streaming_card_content_key,reaction_emotion_id,
+                   reaction_background_id,reaction_emoji,updated_at
+            FROM connections_v15;
+            DROP TABLE connections_v15;
+          `);
+          current = 16;
         }
         if (current !== version.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
@@ -2122,6 +2178,7 @@ export class Registry {
 
   createConnection(input: {
     connectionId?: string;
+    provider?: Provider;
     displayName: string;
     clientId: string;
     robotCode: string;
@@ -2144,18 +2201,27 @@ export class Registry {
     ) {
       throw new Error("invalid DingTalk connection");
     }
+    const provider: Provider = values.provider ?? "dingtalk";
+    // Feishu connections stream through CardKit out of the box (the template
+    // is server-side JSON, not a tenant-configured id) and mark "thinking"
+    // with the Typing emoji_type; DingTalk keeps its explicit template setup.
+    const streamingCardTemplateId = provider === "feishu" ? "cardkit" : null;
+    const reactionEmoji = provider === "feishu" ? "Typing" : "👀";
     const connectionId = values.connectionId || crypto.randomUUID();
     this.db
       .query(
-        "INSERT INTO connections(connection_id,provider,display_name,client_id,robot_code,secret_ref,secret_generation,enabled,revision,health,health_detail,reaction_emoji,updated_at) VALUES(?,'dingtalk',?,?,?,?,?,1,1,'stopped','','👀',?)",
+        "INSERT INTO connections(connection_id,provider,display_name,client_id,robot_code,secret_ref,secret_generation,enabled,revision,health,health_detail,streaming_card_template_id,reaction_emoji,updated_at) VALUES(?,?,?,?,?,?,?,1,1,'stopped','',?,?,?)",
       )
       .run(
         connectionId,
+        provider,
         values.displayName,
         values.clientId,
         values.robotCode,
         values.secretRef,
         values.secretGeneration,
+        streamingCardTemplateId,
+        reactionEmoji,
         Date.now(),
       );
     return this.getConnection(connectionId)!;
@@ -2347,7 +2413,7 @@ export class Registry {
   getDiscovered(connectionId: string, conversationId: string): DiscoveredConversation | null {
     const row = this.db
       .query(
-        "SELECT * FROM discovered_conversations WHERE provider='dingtalk' AND connection_id=? AND conversation_id=?",
+        "SELECT * FROM discovered_conversations WHERE connection_id=? AND conversation_id=?",
       )
       .get(connectionId, conversationId) as DiscoveryRow | null;
     return row === null ? null : discoveryFromRow(row);
@@ -2464,7 +2530,7 @@ export class Registry {
       if (agent === null || !agent.enabled) throw new Error("active Agent not found");
       if (discovery === null) throw new Error("discovered conversation not found");
       const binding = this.#validateBinding(agentId, options);
-      const existing = this.findInstallation("dingtalk", connectionId, conversationId);
+      const existing = this.findInstallation(connection.provider, connectionId, conversationId);
       const now = Date.now();
       let installationId: string;
       if (existing === null) {
@@ -2476,11 +2542,12 @@ export class Registry {
                installation_id,workspace_id,provider,connection_id,conversation_id,
                agent_id,state,agent_revision_policy,pinned_agent_revision,
                coding_workspace_id,enabled,revision,created_at,updated_at
-             ) VALUES(?,?,'dingtalk',?,?,?,'active',?,?,?,1,1,?,?)`,
+             ) VALUES(?,?,?,?,?,?,'active',?,?,?,1,1,?,?)`,
           )
           .run(
             installationId,
             crypto.randomUUID(),
+            connection.provider,
             connectionId,
             conversationId,
             agentId,
@@ -2568,6 +2635,35 @@ export class Registry {
       "unbound_retained",
       "installation.unbind",
     );
+  }
+
+  setInstallationReplyMode(
+    installationId: string,
+    replyMode: "mention_only" | "adaptive",
+    expectedRevision: number,
+  ): ConversationInstallation {
+    return this.db.transaction(() => {
+      const current = this.getInstallation(installationId);
+      if (current === null || current.revision !== expectedRevision) {
+        throw new RevisionConflictError("binding revision conflict");
+      }
+      const changed = this.db
+        .query(
+          `UPDATE installations
+           SET reply_mode=?,revision=revision+1,updated_at=?
+           WHERE installation_id=? AND revision=?`,
+        )
+        .run(replyMode, Date.now(), installationId, expectedRevision);
+      if (Number(changed.changes) !== 1) {
+        throw new RevisionConflictError("binding revision conflict");
+      }
+      const installation = this.getInstallation(installationId)!;
+      this.audit("installation.reply_mode", "installation", installationId, {
+        replyMode,
+        revision: installation.revision,
+      });
+      return installation;
+    }).immediate();
   }
 
   rebindInstallation(

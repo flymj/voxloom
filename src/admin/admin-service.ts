@@ -498,6 +498,22 @@ export class AdminService {
     );
   }
 
+  setInstallationReplyMode(
+    installationId: string,
+    replyMode: "mention_only" | "adaptive",
+    expectedRevision: number,
+  ): ConversationInstallation {
+    return revisionChecked(
+      () =>
+        this.#registry.setInstallationReplyMode(
+          installationId,
+          replyMode,
+          expectedRevision,
+        ),
+      () => this.installation(installationId).revision,
+    );
+  }
+
   rebindInstallation(input: {
     installationId: string;
     agentId: string;

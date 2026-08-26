@@ -1,0 +1,381 @@
+import type { OutboundMessage } from "../../domain.ts";
+
+// The official @larksuiteoapi/node-sdk client would work for these calls,
+// but voxloom keeps the data plane on plain JSON-over-HTTPS so tests can
+// inject a fake transport (the same pattern the DingTalk provider uses).
+// The SDK is only used for the WebSocket long connection (see transport.ts).
+const OPENAPI_BASE = "https://open.feishu.cn/open-apis";
+
+// CardKit streaming cards show this summary line while tokens stream in;
+// finishCard replaces it with a preview of the final answer.
+const STREAMING_SUMMARY = "生成中…";
+const FINAL_SUMMARY_MAX = 60;
+
+export type FeishuFetch = (
+  url: string,
+  init: RequestInit,
+) => Promise<Response>;
+
+export interface FeishuTenantTokenInput {
+  appId: string;
+  appSecret: string;
+  transport?: FeishuFetch;
+}
+
+export interface FeishuTenantToken {
+  value: string;
+  expiresInSeconds: number;
+}
+
+export type FeishuReceiveIdType = "chat_id" | "open_id";
+
+export interface FeishuMessageSend {
+  accessToken: string;
+  receiveId: string;
+  receiveIdType: FeishuReceiveIdType;
+  message: OutboundMessage;
+}
+
+export interface FeishuReactionAdd {
+  accessToken: string;
+  messageId: string;
+  // Feishu emoji_type key such as "Typing" or "THUMBSUP" (not a unicode
+  // emoji); the reaction API rejects anything else.
+  emojiType: string;
+}
+
+export interface FeishuReactionRemove {
+  accessToken: string;
+  messageId: string;
+  reactionId: string;
+}
+
+export interface FeishuCardCreate {
+  accessToken: string;
+  contentKey: string;
+  content: string;
+}
+
+export interface FeishuCardDeliver {
+  accessToken: string;
+  receiveId: string;
+  receiveIdType: FeishuReceiveIdType;
+  cardId: string;
+}
+
+export interface FeishuCardContentUpdate {
+  accessToken: string;
+  cardId: string;
+  contentKey: string;
+  content: string;
+  sequence: number;
+  operationId: string;
+}
+
+export interface FeishuCardFinish {
+  accessToken: string;
+  cardId: string;
+  content: string;
+  sequence: number;
+  operationId: string;
+}
+
+export interface FeishuOpenApiPort {
+  sendMessage(input: FeishuMessageSend): Promise<string>;
+  addReaction(input: FeishuReactionAdd): Promise<string>;
+  removeReaction(input: FeishuReactionRemove): Promise<void>;
+  createCard(input: FeishuCardCreate): Promise<string>;
+  deliverCard(input: FeishuCardDeliver): Promise<string>;
+  updateCardContent(input: FeishuCardContentUpdate): Promise<void>;
+  finishCard(input: FeishuCardFinish): Promise<void>;
+}
+
+export class FeishuDeliveryError extends Error {
+  constructor(
+    readonly classification: "transient" | "permanent",
+    message: string,
+  ) {
+    super(message);
+    this.name = "FeishuDeliveryError";
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+interface FeishuResponse {
+  status: number;
+  code: number;
+  msg: string;
+  data: Record<string, unknown>;
+  // The tenant token endpoint answers at the top level instead of under
+  // data; raw keeps that shape reachable.
+  raw: Record<string, unknown>;
+}
+
+async function parseResponse(response: Response): Promise<FeishuResponse> {
+  const text = await response.text();
+  let payload: unknown = {};
+  if (text.trim() !== "") {
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      throw new Error("Feishu returned a non-JSON response");
+    }
+  }
+  const record = isRecord(payload) ? payload : {};
+  const data = isRecord(record.data) ? record.data : {};
+  return {
+    status: response.status,
+    code: Number(record.code ?? -1),
+    msg: String(record.msg ?? "").trim(),
+    data,
+    raw: record,
+  };
+}
+
+function describeFailure(label: string, response: FeishuResponse): string {
+  const detail = [
+    Number.isFinite(response.code) && response.code !== -1
+      ? String(response.code)
+      : "",
+    response.msg,
+  ]
+    .filter((part) => part !== "")
+    .join(": ");
+  return detail === ""
+    ? `${label} failed with status ${response.status}`
+    : `${label} failed with status ${response.status}: ${detail}`;
+}
+
+function ensureOk(label: string, response: FeishuResponse): void {
+  if (response.status !== 200 || response.code !== 0) {
+    throw new Error(describeFailure(label, response));
+  }
+}
+
+// Fresh tenant_access_token for every cache-miss; the adapter caches it with
+// the expiry Feishu reports (default 7200s) minus a safety margin.
+export async function fetchFeishuTenantToken(
+  input: FeishuTenantTokenInput,
+): Promise<FeishuTenantToken> {
+  const transport = input.transport ?? ((url, init) => fetch(url, init));
+  const response = await parseResponse(
+    await transport(`${OPENAPI_BASE}/auth/v3/tenant_access_token/internal`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        app_id: input.appId,
+        app_secret: input.appSecret,
+      }),
+    }),
+  );
+  ensureOk("Feishu tenant token", response);
+  const value = String(response.raw.tenant_access_token ?? "").trim();
+  if (value !== "") {
+    return {
+      value,
+      expiresInSeconds: Number(response.raw.expire ?? 7200) || 7200,
+    };
+  }
+  throw new Error("Feishu tenant token is unavailable");
+}
+
+// Streaming CardKit card in schema 2.0: one markdown element whose
+// element_id doubles as the connection's streaming content key, so
+// updateStream can address it directly.
+function streamingCardJson(contentKey: string, content: string): string {
+  return JSON.stringify({
+    schema: "2.0",
+    config: {
+      streaming_mode: true,
+      summary: { content: STREAMING_SUMMARY },
+      streaming_config: {
+        print_frequency_ms: { default: 50 },
+        print_step: { default: 1 },
+      },
+    },
+    body: {
+      elements: [{ tag: "markdown", content, element_id: contentKey }],
+    },
+  });
+}
+
+function messageBody(message: OutboundMessage): {
+  msgType: string;
+  content: string;
+} {
+  if (message.format === "markdown") {
+    // A one-shot (non-streaming) card renders markdown; plain text messages
+    // would show the raw markers.
+    return {
+      msgType: "interactive",
+      content: JSON.stringify({
+        schema: "2.0",
+        body: { elements: [{ tag: "markdown", content: message.text }] },
+      }),
+    };
+  }
+  return { msgType: "text", content: JSON.stringify({ text: message.text }) };
+}
+
+export class FeishuOpenApi implements FeishuOpenApiPort {
+  readonly #transport: FeishuFetch;
+
+  constructor(transport: FeishuFetch = (url, init) => fetch(url, init)) {
+    this.#transport = transport;
+  }
+
+  async #request(
+    method: "POST" | "PUT" | "PATCH" | "DELETE",
+    path: string,
+    accessToken: string,
+    body: Record<string, unknown> | null,
+  ): Promise<FeishuResponse> {
+    const response = await this.#transport(`${OPENAPI_BASE}${path}`, {
+      method,
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${accessToken}`,
+      },
+      ...(body === null ? {} : { body: JSON.stringify(body) }),
+    });
+    return await parseResponse(response);
+  }
+
+  async sendMessage(input: FeishuMessageSend): Promise<string> {
+    const body = messageBody(input.message);
+    const response = await this.#request(
+      "POST",
+      `/im/v1/messages?receive_id_type=${input.receiveIdType}`,
+      input.accessToken,
+      {
+        receive_id: input.receiveId,
+        msg_type: body.msgType,
+        content: body.content,
+      },
+    );
+    if (response.status !== 200 || response.code !== 0) {
+      throw new FeishuDeliveryError(
+        "transient",
+        describeFailure("Feishu message send", response),
+      );
+    }
+    const messageId = String(response.data.message_id ?? "").trim();
+    if (messageId === "") {
+      throw new FeishuDeliveryError(
+        "transient",
+        "Feishu message send returned no message id",
+      );
+    }
+    return messageId;
+  }
+
+  async addReaction(input: FeishuReactionAdd): Promise<string> {
+    const response = await this.#request(
+      "POST",
+      `/im/v1/messages/${encodeURIComponent(input.messageId)}/reactions`,
+      input.accessToken,
+      { reaction_type: { emoji_type: input.emojiType } },
+    );
+    ensureOk("Feishu reaction", response);
+    const reactionId = String(response.data.reaction_id ?? "").trim();
+    if (reactionId === "") {
+      throw new Error("Feishu reaction returned no reaction id");
+    }
+    return reactionId;
+  }
+
+  async removeReaction(input: FeishuReactionRemove): Promise<void> {
+    const response = await this.#request(
+      "DELETE",
+      `/im/v1/messages/${encodeURIComponent(input.messageId)}/reactions/${
+        encodeURIComponent(input.reactionId)
+      }`,
+      input.accessToken,
+      null,
+    );
+    ensureOk("Feishu reaction removal", response);
+  }
+
+  async createCard(input: FeishuCardCreate): Promise<string> {
+    const response = await this.#request(
+      "POST",
+      "/cardkit/v1/cards",
+      input.accessToken,
+      {
+        type: "card_json",
+        data: streamingCardJson(input.contentKey, input.content),
+      },
+    );
+    ensureOk("Feishu streaming card creation", response);
+    const cardId = String(response.data.card_id ?? "").trim();
+    if (cardId === "") {
+      throw new Error("Feishu streaming card creation returned no card id");
+    }
+    return cardId;
+  }
+
+  async deliverCard(input: FeishuCardDeliver): Promise<string> {
+    const response = await this.#request(
+      "POST",
+      `/im/v1/messages?receive_id_type=${input.receiveIdType}`,
+      input.accessToken,
+      {
+        receive_id: input.receiveId,
+        msg_type: "interactive",
+        content: JSON.stringify({
+          type: "card",
+          data: { card_id: input.cardId },
+        }),
+      },
+    );
+    ensureOk("Feishu streaming card delivery", response);
+    const messageId = String(response.data.message_id ?? "").trim();
+    if (messageId === "") {
+      throw new Error("Feishu streaming card delivery returned no message id");
+    }
+    return messageId;
+  }
+
+  async updateCardContent(input: FeishuCardContentUpdate): Promise<void> {
+    const response = await this.#request(
+      "PUT",
+      `/cardkit/v1/cards/${encodeURIComponent(input.cardId)}/elements/${
+        encodeURIComponent(input.contentKey)
+      }/content`,
+      input.accessToken,
+      {
+        content: input.content,
+        sequence: input.sequence,
+        uuid: input.operationId,
+      },
+    );
+    ensureOk("Feishu streaming card update", response);
+  }
+
+  async finishCard(input: FeishuCardFinish): Promise<void> {
+    // Closing streaming_mode stops the typing indicator and pins the final
+    // summary; CardKit requires the settings write to carry the next
+    // sequence in the same monotonic series as the content updates.
+    const summary = [...input.content.trim()].slice(0, FINAL_SUMMARY_MAX)
+      .join("");
+    const response = await this.#request(
+      "PATCH",
+      `/cardkit/v1/cards/${encodeURIComponent(input.cardId)}/settings`,
+      input.accessToken,
+      {
+        settings: JSON.stringify({
+          config: {
+            streaming_mode: false,
+            summary: { content: summary === "" ? STREAMING_SUMMARY : summary },
+          },
+        }),
+        sequence: input.sequence,
+        uuid: input.operationId,
+      },
+    );
+    ensureOk("Feishu streaming card finalization", response);
+  }
+}

@@ -545,6 +545,20 @@ async function routeRequest(
       ...body,
     }));
   }
+  const installationReplyMode = path.match(
+    /^\/api\/admin\/v1\/installations\/([^/]+)\/reply-mode$/u,
+  );
+  if (installationReplyMode !== null && request.method === "POST") {
+    const body = z.object({
+      replyMode: z.enum(["mention_only", "adaptive"]),
+      expectedRevision: z.number(),
+    }).parse(await requestBody(request));
+    return jsonResponse(200, admin.setInstallationReplyMode(
+      decodeURIComponent(installationReplyMode[1]!),
+      body.replyMode,
+      body.expectedRevision,
+    ));
+  }
   const knowledgeMatch = path.match(
     /^\/api\/admin\/v1\/installations\/([^/]+)\/knowledge$/u,
   );
