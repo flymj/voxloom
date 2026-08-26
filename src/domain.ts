@@ -190,7 +190,9 @@ export interface RunReceipt {
   installationId: string;
   runtimeSessionId: string;
   runtimeRunId: string;
-  status: "running" | "completed" | "failed";
+  // "partial": the Runtime stopped before satisfying its completion gate but
+  // preserved a final answer; delivery degrades to presenting that answer.
+  status: "running" | "completed" | "partial" | "failed";
   resultText: string;
   errorText: string;
 }

@@ -476,7 +476,7 @@ test("keeps pre-output terminal failure retryable until its reaction is removed"
   expect(fixture.channel.updates.at(-1)).toMatchObject({
     content: "这次没有顺利完成，请稍后再试。",
     final: true,
-    error: true,
+    error: false,
   });
 });
 
@@ -545,7 +545,29 @@ test("turns the final Runtime failure into one safe persisted reply", async () =
   expect(fixture.channel.updates.at(-1)).toMatchObject({
     content: "这次没有顺利完成，请稍后再试。",
     final: true,
-    error: true,
+    // The failure text must render as normal card content: DingTalk shows
+    // an empty bubble when a final update carries the error flag.
+    error: false,
+  });
+  expect(fixture.registry.getMessageEffect(inboxId)?.reactionState).toBe("removed");
+});
+
+test("a partial Runtime result is delivered as a degraded final answer", async () => {
+  const fixture = makeDispatchFixture();
+  fixture.runtime.runStatus = "partial";
+  fixture.bind("group-a", "Agent", "Instruction");
+  const inboxId = fixture.acceptMention("group-a", "event-a", "question");
+  const dispatcher = new Dispatcher(fixture.dependencies);
+
+  await dispatcher.tick(1_000);
+
+  expect(fixture.registry.getRun(inboxId)?.status).toBe("partial");
+  expect(fixture.registry.getInbox(inboxId)?.status).toBe("completed");
+  expect(fixture.channel.sent).toHaveLength(0);
+  expect(fixture.channel.updates.at(-1)).toMatchObject({
+    content: "answer:question",
+    final: true,
+    error: false,
   });
   expect(fixture.registry.getMessageEffect(inboxId)?.reactionState).toBe("removed");
 });

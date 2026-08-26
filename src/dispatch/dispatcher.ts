@@ -67,8 +67,13 @@ function retryDelay(attemptCount: number): number {
 }
 
 function outboundBody(run: RunReceipt): OutboundMessage {
+  const answer =
+    run.status === "completed" || run.status === "partial"
+      ? run.resultText.trim()
+      : "";
   return {
-    text: run.status === "completed" ? run.resultText : SAFE_FAILURE_CONTENT,
+    // Failsafe: never deliver an empty reply.
+    text: answer === "" ? SAFE_FAILURE_CONTENT : run.resultText,
     format: "text",
   };
 }

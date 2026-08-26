@@ -14,6 +14,7 @@ import type {
 } from "../src/channels/contracts.ts";
 import {
   PROCESSING_CONTENT,
+  SAFE_FAILURE_CONTENT,
   StreamDelivery,
   type DeliveryScheduler,
 } from "../src/dispatch/stream-delivery.ts";
@@ -383,6 +384,80 @@ test("a failed reaction removal remains retryable after the final card is visibl
   expect(fixture.registry.getMessageEffect(fixture.inboxId)?.reactionState).toBe(
     "removed",
   );
+});
+
+test("a partial run degrades to delivering its preserved final answer", async () => {
+  const fixture = setup();
+  const delivery = fixture.delivery();
+  await delivery.start();
+
+  expect(await delivery.finish(fixture.run("partial", "部分依据的答案"))).toEqual({
+    presented: true,
+  });
+  expect(fixture.channel.updates.at(-1)).toMatchObject({
+    content: "部分依据的答案",
+    full: true,
+    final: true,
+    error: false,
+  });
+  const effect = fixture.registry.getMessageEffect(fixture.inboxId)!;
+  expect(effect.cardState).toBe("finalized");
+  expect(effect.reactionState).toBe("removed");
+});
+
+test("a partial run without any answer falls back to the safe failure text", async () => {
+  const fixture = setup();
+  const delivery = fixture.delivery();
+  await delivery.start();
+
+  expect(await delivery.finish(fixture.run("partial", "  "))).toEqual({
+    presented: true,
+  });
+  expect(fixture.channel.updates.at(-1)).toMatchObject({
+    content: SAFE_FAILURE_CONTENT,
+    final: true,
+    error: false,
+  });
+});
+
+test("a failed run presents the safe failure text as a normal final update", async () => {
+  const fixture = setup();
+  const delivery = fixture.delivery();
+  await delivery.start();
+
+  expect(await delivery.finish(fixture.run("failed", ""))).toEqual({
+    presented: true,
+  });
+  expect(fixture.channel.updates.at(-1)).toMatchObject({
+    content: SAFE_FAILURE_CONTENT,
+    full: true,
+    final: true,
+    error: false,
+  });
+});
+
+test("a completed run with an empty result text falls back to the streamed content", async () => {
+  const fixture = setup();
+  const delivery = fixture.delivery();
+  await delivery.start();
+  await delivery.onOutput({ sequence: 1, outputId: "answer", occurredAt: 1, kind: "started" });
+  await delivery.onOutput({
+    sequence: 2,
+    outputId: "answer",
+    occurredAt: 2,
+    kind: "delta",
+    delta: "流式内容",
+  });
+  await delivery.onOutput({ sequence: 3, outputId: "answer", occurredAt: 3, kind: "accepted" });
+
+  expect(await delivery.finish(fixture.run("completed", ""))).toEqual({
+    presented: true,
+  });
+  expect(fixture.channel.updates.at(-1)).toMatchObject({
+    content: "流式内容",
+    final: true,
+    error: false,
+  });
 });
 
 test("reaction failures do not block delivery and card errors are persisted safely", async () => {

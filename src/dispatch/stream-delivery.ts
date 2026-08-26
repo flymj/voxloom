@@ -213,10 +213,19 @@ export class StreamDelivery {
         result = { presented: true };
         return;
       }
-      if (run.status !== "completed") {
+      // Partial runs preserved a final answer even though the Runtime's
+      // completion gate rejected the turn: degrade to delivering that answer
+      // instead of discarding it.
+      const deliverable =
+        run.status === "completed" ||
+        (run.status === "partial" && run.resultText.trim() !== "");
+      if (!deliverable) {
         try {
           if (canReconcileCard(effect.cardState)) {
-            await this.#sendUpdate(SAFE_FAILURE_CONTENT, true, true);
+            // Failsafe: the failure notice goes out as normal content with a
+            // final flag — DingTalk renders an empty bubble when the update
+            // carries the error flag.
+            await this.#sendUpdate(SAFE_FAILURE_CONTENT, true, false);
             result = { presented: true };
           }
         } finally {
@@ -224,7 +233,11 @@ export class StreamDelivery {
         }
         return;
       }
-      if (effect.outputDisposition !== "accepted" && run.resultText.trim() === "") {
+      if (
+        run.status === "completed" &&
+        effect.outputDisposition !== "accepted" &&
+        run.resultText.trim() === ""
+      ) {
         // No public output projection AND no durable answer: fail closed.
         throw new Error("Runtime completed without an accepted public output");
       }
@@ -232,13 +245,15 @@ export class StreamDelivery {
       // model turns emit no run.output.* projection; the durable run receipt
       // still carries the canonical answer, so present that instead of
       // failing the delivery.
+      const finalText =
+        run.resultText.trim() === "" ? effect.content : run.resultText;
       if (!isCardVisible(effect.cardState)) {
-        await this.#ensureCard(run.resultText);
+        await this.#ensureCard(finalText);
       }
       // The reaction marks "thinking"; drop it before the answer finalizes
       // so the lifecycle reads reaction → card → reaction removed → final.
       await this.#removeReaction();
-      await this.#sendUpdate(run.resultText, true, false);
+      await this.#sendUpdate(finalText, true, false);
       await this.#removeReaction(true);
       result = { presented: true };
     });

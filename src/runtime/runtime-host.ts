@@ -58,9 +58,17 @@ export interface RuntimeRunResult {
   correlationId: string;
   runtimeSessionId: string;
   runtimeRunId: string;
-  status: "completed" | "failed";
+  status: "completed" | "partial" | "failed";
   resultText: string;
   errorText: string;
+}
+
+export function mapRuntimeRunStatus(
+  runtimeStatus: string,
+): RuntimeRunResult["status"] {
+  if (runtimeStatus === "completed") return "completed";
+  if (runtimeStatus === "partial") return "partial";
+  return "failed";
 }
 
 export type { RuntimeOutputEvent } from "../domain.ts";
@@ -330,7 +338,7 @@ export class RuntimeHost implements CodingRuntimePort {
       correlationId: input.correlationId,
       runtimeSessionId: session.runtimeSessionId,
       runtimeRunId,
-      status: runtimeStatus === "completed" ? "completed" : "failed",
+      status: mapRuntimeRunStatus(runtimeStatus),
       resultText,
       errorText,
     };
@@ -405,7 +413,14 @@ export class RuntimeHost implements CodingRuntimePort {
         receipt: { ...child },
       };
     });
-    return { ...result, runtimeTaskId, childRuns };
+    return {
+      ...result,
+      // Coding task scheduling only distinguishes completed/failed; a partial
+      // run did not satisfy its completion gate, so the task is not done.
+      status: result.status === "completed" ? "completed" : "failed",
+      runtimeTaskId,
+      childRuns,
+    };
   }
 
   async mergeCodingChild(input: {

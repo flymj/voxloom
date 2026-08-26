@@ -7,10 +7,19 @@ import { intentResolution, llmGateway } from "@aerie/agent-core";
 
 import { resolvePaths } from "../src/config/paths.ts";
 import {
+  mapRuntimeRunStatus,
   RuntimeHost,
   type RuntimeOutputEvent,
 } from "../src/runtime/runtime-host.ts";
 import { Registry } from "../src/storage/registry.ts";
+
+test("run status mapping keeps partial distinct instead of flattening to failed", () => {
+  expect(mapRuntimeRunStatus("completed")).toBe("completed");
+  expect(mapRuntimeRunStatus("partial")).toBe("partial");
+  expect(mapRuntimeRunStatus("failed")).toBe("failed");
+  expect(mapRuntimeRunStatus("cancelled")).toBe("failed");
+  expect(mapRuntimeRunStatus("")).toBe("failed");
+});
 
 const processLifetimeRoots: string[] = [];
 process.once("exit", () => {

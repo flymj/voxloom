@@ -46,6 +46,7 @@ export class FakeRuntime {
   constructor(private failuresRemaining = 0) {}
 
   intentFailuresRemaining = 0;
+  runStatus: RuntimeRunResult["status"] = "completed";
   intentPreview: Omit<IntentPreview, "correlationId"> = {
     selectedCapability: "assistant",
     intent: "conversation",
@@ -108,7 +109,7 @@ export class FakeRuntime {
       correlationId: input.correlationId,
       runtimeSessionId: `session:${input.sessionScopeId}`,
       runtimeRunId: `run:${input.correlationId}`,
-      status: "completed",
+      status: this.runStatus,
       resultText: `answer:${input.message}`,
       errorText: "",
     };
