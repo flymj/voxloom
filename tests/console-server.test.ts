@@ -37,12 +37,15 @@ function headers(origin: string, token = "test-console-token") {
   };
 }
 
-test("embeds a CSP-compatible localized workbench without persisting its token", () => {
+test("embeds a CSP-compatible localized workbench that remembers its token locally", () => {
   expect(CONSOLE_HTML).toContain("渠道与会话");
   expect(CONSOLE_HTML).toContain('src="/assets/console.js"');
   expect(CONSOLE_HTML).not.toMatch(/<script(?![^>]*\bsrc=)/iu);
   expect(CONSOLE_HTML).not.toMatch(/\sstyle=/iu);
-  expect(CONSOLE_JS).not.toMatch(/localStorage|sessionStorage/iu);
+  expect(CONSOLE_HTML).toContain("login-veil");
+  expect(CONSOLE_JS).toContain("voxloom.console.token");
+  expect(CONSOLE_JS).toContain("window.localStorage.setItem");
+  expect(CONSOLE_JS).toContain("window.localStorage.removeItem");
   expect(CONSOLE_JS).toContain("history.replaceState");
   expect(CONSOLE_JS).toContain("accept-conflict-revision");
   expect(CONSOLE_JS).toContain("任务已变化，请先核对最新状态");

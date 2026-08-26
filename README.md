@@ -40,9 +40,11 @@ Start the non-technical workbench from the same executable:
 ```
 
 Open the complete local URL printed at startup. It includes a temporary token
-in the URL fragment; do not share it. The console listens on loopback only,
-does not persist the token, and can run alongside `voxloom serve` against the
-same data directory. Stop it with `Ctrl-C`.
+in the URL fragment; do not share it. The console listens on loopback only and
+can run alongside `voxloom serve` against the same data directory. The browser
+remembers the token in local storage, so later visits reopen the console
+without pasting it; if no token is stored, a sign-in screen asks for it once.
+Stop it with `Ctrl-C`.
 
 ## Operator flow
 

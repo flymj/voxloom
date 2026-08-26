@@ -22,12 +22,18 @@ The process prints one local URL. Open the complete URL, including its
   expose it to the local network; anyone who can reach the port still needs
   the token, so only do this on a trusted network.
 - The token exists only in the console process and the current browser page.
-- The browser removes the fragment from the address bar and does not store the
-  token in local or session storage.
+- The browser removes the fragment from the address bar and saves the token in
+  the browser's local storage, so a refresh or a later visit reopens the
+  console without pasting the token again.
+- If no token is stored, the console shows a sign-in screen; paste the token
+  from the startup URL there.
+- If the API rejects the stored token (HTTP 401), the console clears it and
+  returns to the sign-in screen.
 - Do not share the startup URL or copy it into tickets, chat, screenshots, or
-  logs.
-- A browser refresh cannot recover the in-memory token. Reopen the startup URL
-  or restart the console to receive a new one.
+  logs. Anyone with access to the same browser profile can read the stored
+  token, so only use this on a trusted machine.
+- Restarting the console issues a new token; the old stored token stops working
+  and the sign-in screen appears.
 - Stop the console with `Ctrl-C`.
 
 An alternate local port can be selected with `console --port 47822`. The

@@ -10,6 +10,19 @@ export const CONSOLE_HTML = `<!doctype html>
 </head>
 <body>
   <a class="skip-link" href="#content">跳到主要内容</a>
+  <div class="login-veil" id="login-veil" hidden>
+    <form class="login-card" id="login-form">
+      <div class="brand-lockup" aria-label="VoxLoom">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span><strong>Vox</strong><em>Loom</em></span>
+      </div>
+      <p class="eyebrow">LOCAL CONSOLE</p>
+      <h1 class="login-title">进入本地操作台</h1>
+      <p class="login-hint" id="login-hint">粘贴启动链接中的访问令牌。它会保存在这台浏览器上，下次打开无需再输入。</p>
+      <label class="login-field"><span>访问令牌</span><input id="login-token" name="token" type="password" autocomplete="off" spellcheck="false" placeholder="voxloom_…"></label>
+      <button type="submit" class="primary-button login-submit">进入操作台</button>
+    </form>
+  </div>
   <div class="app-shell">
     <aside class="thread-rail" aria-label="主要导航">
       <div class="brand-lockup" aria-label="VoxLoom">
@@ -143,11 +156,25 @@ dialog { width: min(47rem, calc(100vw - 2rem)); max-height: calc(100vh - 2rem); 
 @media (max-width: 54rem) { body { background: var(--paper); } .app-shell { display: block; } .thread-rail { position: fixed; left: 0; transform: translateX(-105%); width: min(19rem, 86vw); transition: transform .25s ease; box-shadow: .8rem 0 0 rgba(25,29,26,.12); } body.menu-open .thread-rail { transform: translateX(0); } .menu-button { display: inline-block; } .topbar { height: 4.5rem; padding-inline: 1rem; } #content { min-height: calc(100vh - 4.5rem); padding-top: 2.5rem; } .page-head { grid-template-columns: 1fr; } .head-actions { justify-content: flex-start; } .split-layout { grid-template-columns: 1fr; } .context-panel { position: static; } .object-card { grid-template-columns: 1fr; gap: .8rem; } .object-meta { grid-column: auto; grid-row: auto; } .card-actions { justify-content: flex-start; } .next-step { grid-template-columns: 1fr; } .next-step .secondary-button { justify-self: start; } }
 @media (max-width: 38rem) { .connection-state span { display: none; } .crumb span, .crumb b { display: none; } .metric:nth-child(n) { grid-column: span 12; min-height: 8rem; } .metric-weave { border-top: 0; } .form-grid, .detail-grid { grid-template-columns: 1fr; } .form-actions { flex-direction: column-reverse; } .form-actions button { width: 100%; } dialog { width: calc(100vw - 1rem); max-height: calc(100vh - 1rem); } .dialog-shell { max-height: calc(100vh - 1rem); } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; } }
+.login-veil { position: fixed; inset: 0; z-index: 100; display: grid; place-items: center; padding: 24px; background: var(--paper); }
+.login-veil[hidden] { display: none; }
+.login-card { width: min(26rem, 100%); display: grid; gap: 1.1rem; padding: 2.6rem 2.4rem; background: var(--panel); border: 1px solid var(--line); border-radius: 1.1rem; box-shadow: .5rem .5rem 0 rgba(25, 29, 26, .12); }
+.login-card .brand-lockup { margin-bottom: 0; }
+.login-title { margin: 0; font: 500 clamp(1.8rem, 4vw, 2.4rem)/1.1 var(--display); letter-spacing: -.03em; color: var(--ink); }
+.login-hint { margin: 0; color: var(--ink-soft); font-size: .9rem; line-height: 1.6; }
+.login-hint.is-error { color: var(--rust); }
+.login-field { display: grid; gap: .5rem; color: var(--ink-faint); font: .67rem/1.3 var(--mono); letter-spacing: .14em; text-transform: uppercase; }
+.login-field input { width: 100%; padding: .8rem .9rem; color: var(--ink); font: .95rem/1.4 var(--mono); background: rgba(255, 253, 246, .92); border: 1px solid var(--line); border-radius: .6rem; }
+.login-field input:focus { outline: 2px solid var(--cobalt); outline-offset: 2px; border-color: var(--cobalt); }
+.login-submit { width: 100%; justify-content: center; }
 `;
 
 export const CONSOLE_JS = `
-const token = new URLSearchParams(location.hash.slice(1)).get("token") || "";
-if (token) history.replaceState(null, "", location.pathname + location.search);
+const TOKEN_STORAGE_KEY = "voxloom.console.token";
+function readStoredToken() { try { return window.localStorage.getItem(TOKEN_STORAGE_KEY) || ""; } catch (error) { return ""; } }
+function storeToken(value) { try { if (value) window.localStorage.setItem(TOKEN_STORAGE_KEY, value); else window.localStorage.removeItem(TOKEN_STORAGE_KEY); } catch (error) {} }
+let token = new URLSearchParams(location.hash.slice(1)).get("token") || "";
+if (token) { history.replaceState(null, "", location.pathname + location.search); storeToken(token); } else { token = readStoredToken(); }
 const content = document.querySelector("#content");
 const dialog = document.querySelector("#editor");
 const dialogBody = document.querySelector("#editor-body");
@@ -205,7 +232,7 @@ async function loadKnowloomKbs() { try { const result = await api("/knowloom/kbs
 async function loadTasks() { if (!state.selectedTaskInstallation) { state.scopedTasks = null; return; } state.scopedTasks = await api("/tasks?installationId=" + encodeURIComponent(state.selectedTaskInstallation)); }
 async function refresh(includeDetail) {
   try { await loadBase(); if (state.view === "knowledge") await loadKnowledge(); if (state.view === "tasks") await loadTasks(); if (includeDetail && state.taskDetail && state.taskDetail.task) state.taskDetail = await api("/tasks/" + encodeURIComponent(state.taskDetail.task.taskId)); setConnection(true, "本地连接正常"); state.pollDelay = 5000; render(); }
-  catch (error) { setConnection(false, "连接中断 · 保留上次数据"); state.pollDelay = Math.min(state.pollDelay * 2, 30000); if (!state.overview) renderFatal(error); else { render(); notify(error.message || "本地连接中断", true); } }
+  catch (error) { if (authRejected(error)) { abandonSession(error.message); return; } setConnection(false, "连接中断 · 保留上次数据"); state.pollDelay = Math.min(state.pollDelay * 2, 30000); if (!state.overview) renderFatal(error); else { render(); notify(error.message || "本地连接中断", true); } }
 }
 function schedulePoll() { clearTimeout(state.pollTimer); if (document.hidden) return; state.pollTimer = setTimeout(async function() { await refresh(false); schedulePoll(); }, state.pollDelay); }
 function render() {
@@ -214,6 +241,15 @@ function render() {
   content.innerHTML = (state.stale ? '<div class="error-banner" role="alert">当前显示的是上次成功读取的状态。连接恢复前，修改操作已停用。</div>' : "") + renderer(); content.setAttribute("aria-busy", "false"); setConnection(!state.stale, state.stale ? "连接中断 · 保留上次数据" : "本地连接正常");
 }
 function renderFatal(error) { content.setAttribute("aria-busy", "false"); content.innerHTML = head("LOCAL CONSOLE", "无法连接", "本地服务", "请使用 voxloom console 启动时显示的完整链接重新打开。", "") + '<div class="error-banner" role="alert">' + esc(error.message || error) + '</div>'; }
+const loginVeil = document.querySelector("#login-veil");
+const loginForm = document.querySelector("#login-form");
+const loginInput = document.querySelector("#login-token");
+const loginHint = document.querySelector("#login-hint");
+const LOGIN_HINT_DEFAULT = "粘贴启动链接中的访问令牌。它会保存在这台浏览器上，下次打开无需再输入。";
+function authRejected(error) { return Boolean(error && error.status === 401); }
+function showLogin(message) { clearTimeout(state.pollTimer); loginHint.textContent = message || LOGIN_HINT_DEFAULT; loginHint.classList.toggle("is-error", Boolean(message)); loginVeil.hidden = false; loginInput.value = ""; loginInput.focus(); }
+function hideLogin() { loginVeil.hidden = true; }
+function abandonSession(message) { token = ""; storeToken(""); state.overview = null; closeDialog(); showLogin(message || "访问令牌无效或已失效，请重新输入。"); }
 function renderOverview() {
   const value = state.overview; const next = nextActions[value.nextAction] || nextActions.review_health; const openTasks = Object.keys(value.tasks.states).filter(function(key) { return key !== "completed" && key !== "cancelled"; }).reduce(function(total, key) { return total + value.tasks.states[key]; }, 0);
   return head("OPERATIONS LOOM / 01", "今天的", "运行脉络", "从 Agent 到会话实例，再到独立知识和编程任务。所有数据留在这台机器。", '<button type="button" class="quiet-button" data-action="refresh">刷新状态</button>') +
@@ -388,7 +424,7 @@ function showConflictReview() {
   const accept = document.createElement("button"); accept.type = "button"; accept.className = "danger-button small-button"; accept.dataset.action = "accept-conflict-revision"; accept.dataset.revision = String(snapshot.revision); accept.textContent = "使用最新修订继续";
   note.append(title, detail, accept); form.querySelector(".form-grid").prepend(note);
 }
-async function mutate(path, method, body, message) { try { setBusy(true); await api(path, { method: method, body: body }); closeDialog(); await refresh(false); notify(message || "操作已完成", false); } catch (error) { if (error.status === 409) { const taskConflict = Boolean(state.taskDetail && state.taskDetail.task && dialog.open && !document.querySelector("#editor-form")); await refresh(taskConflict); if (taskConflict) openTaskDetail(true); else showConflictReview(); notify("这个对象刚刚发生了变化。请对照最新修订后明确选择是否继续。", true); } else notify(error.message || "操作没有完成", true); } finally { setBusy(false); } }
+async function mutate(path, method, body, message) { try { setBusy(true); await api(path, { method: method, body: body }); closeDialog(); await refresh(false); notify(message || "操作已完成", false); } catch (error) { if (authRejected(error)) { abandonSession(error.message); return; } if (error.status === 409) { const taskConflict = Boolean(state.taskDetail && state.taskDetail.task && dialog.open && !document.querySelector("#editor-form")); await refresh(taskConflict); if (taskConflict) openTaskDetail(true); else showConflictReview(); notify("这个对象刚刚发生了变化。请对照最新修订后明确选择是否继续。", true); } else notify(error.message || "操作没有完成", true); } finally { setBusy(false); } }
 function requireConfirm(element) { return !element.dataset.confirm || window.confirm(element.dataset.confirm); }
 document.addEventListener("click", async function(event) {
   const element = event.target.closest("button"); if (!element) return;
@@ -446,5 +482,11 @@ function openTaskDetail(conflict) {
   const conflictReview = conflict ? '<div class="conflict-review" role="alert"><strong>任务已变化，请先核对最新状态</strong><span>已重新读取修订 ' + task.revision + '。取消或重试不会自动执行；确认采用这份最新状态后才会重新开放操作。</span><button type="button" class="danger-button small-button" data-action="accept-task-conflict">使用最新修订继续</button></div>' : "";
   dialogBody.innerHTML = '<div class="detail-sheet">' + conflictReview + '<div class="chip-row">' + pill(task.status) + '<span class="chip">修订 ' + task.revision + '</span><span class="chip">尝试 ' + task.attemptCount + '</span></div><section class="detail-block"><h3>发起人与要求</h3><div class="detail-grid"><div class="datum"><label>发起人</label><p>' + esc(task.actorDisplayName || task.actorId) + '</p></div><div class="datum"><label>发起会话</label><p>' + esc(shortId(task.installationId)) + '</p></div><div class="datum is-wide"><label>原始要求</label><p>' + esc(task.request) + '</p></div></div></section><section class="detail-block"><h3>运行与集成</h3><div class="detail-grid"><div class="datum"><label>集成状态</label><p>' + esc(statusLabel(task.integrationState)) + '</p></div><div class="datum"><label>完成提醒</label><p>' + esc(statusLabel((detail.notification && detail.notification.state) || task.notificationState)) + '</p></div><div class="datum"><label>开始时间</label><p>' + esc(when(task.startedAt)) + '</p></div><div class="datum"><label>完成时间</label><p>' + esc(when(task.completedAt)) + '</p></div></div></section>' + outcome + '<section class="detail-block"><h3>Runtime 子任务</h3><pre class="code-block">' + esc(JSON.stringify(detail.runs || [], null, 2)) + '</pre></section><section class="detail-block"><h3>事件脉络</h3><pre class="code-block">' + esc(JSON.stringify(detail.events || [], null, 2)) + '</pre></section><div class="form-actions">' + (!conflict && canCancel ? '<button type="button" class="danger-button" data-action="task-cancel" data-confirm="确定请求取消这个任务吗？" data-mutation>取消任务</button>' : "") + (!conflict && canRetry ? '<button type="button" class="secondary-button" data-action="task-retry" data-confirm="确定为这个任务创建一次新尝试吗？" data-mutation>重试任务</button>' : "") + '<button type="button" class="quiet-button" data-action="close-dialog">关闭</button></div></div>'; if (!dialog.open) dialog.showModal();
 }
-(async function boot() { try { await loadBase(); setConnection(true, "本地连接正常"); render(); schedulePoll(); } catch (error) { setConnection(false, "无法连接"); renderFatal(error); } })();
+loginForm.addEventListener("submit", function(event) { event.preventDefault(); const value = loginInput.value.trim(); if (!value) { loginInput.focus(); return; } token = value; storeToken(token); boot(); });
+async function boot() {
+  if (!token) { showLogin(); return; }
+  try { await loadBase(); hideLogin(); setConnection(true, "本地连接正常"); render(); schedulePoll(); }
+  catch (error) { if (authRejected(error)) { abandonSession(error.message); return; } setConnection(false, "无法连接"); renderFatal(error); }
+}
+boot();
 `;
