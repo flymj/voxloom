@@ -4,7 +4,7 @@
 
 **Date:** 2026-08-27
 
-**Status:** Chat design approved; written specification awaiting review
+**Status:** Approved design
 
 **Scope:** Coding-task intent routing, structured task acknowledgement, Agent-level foreground/background execution, and completion delivery
 
