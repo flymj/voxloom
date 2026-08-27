@@ -64,7 +64,7 @@ test("workspace context skips retrieval until a question meets active knowledge"
             docId: "doc",
             sectionId: "s",
             sourceLocator: {},
-            text: query,
+            text: "VoxLoom 当前工作区的专属颜色是琥珀色。",
             score: 1,
           },
         ],
@@ -108,7 +108,11 @@ test("workspace context skips retrieval until a question meets active knowledge"
 
     expect(context.build(store, "你好啊")).toBeNull();
     expect(searches).toBe(0);
-    expect(context.build(store, "专属颜色是什么")).toContain("[K1]");
+    const instruction = context.build(store, "专属颜色是什么");
+    expect(instruction).toContain("VoxLoom 当前工作区的专属颜色是琥珀色。");
+    expect(instruction).not.toContain("[K1]");
+    expect(instruction).not.toContain('"bundle"');
+    expect(instruction).not.toContain('"build"');
     expect(searches).toBe(1);
   } finally {
     store.close();

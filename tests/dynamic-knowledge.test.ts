@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { DynamicKnowledgeService } from "../src/knowledge/dynamic-service.ts";
+import { WorkspaceKnowledgeContext } from "../src/knowledge/context.ts";
 import { KnowledgeRetriever } from "../src/knowledge/retriever.ts";
 import { WorkspaceStore } from "../src/workspaces/workspace-store.ts";
 
@@ -88,6 +89,9 @@ test("edit then explicit confirmation activates immediately for isolated retriev
       bundleLabel: "会话积累",
       text: "部署暗号是 copperfalcon。",
     });
+    expect(new WorkspaceKnowledgeContext().build(first, "部署暗号是什么")).toContain(
+      "部署暗号是 copperfalcon。",
+    );
     expect(new KnowledgeRetriever(second).search("copperfalcon").hits).toEqual([]);
     expect(() => service.edit(active.candidateId, 1, "stale", "stale", 4)).toThrow(
       "revision conflict",

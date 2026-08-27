@@ -1,5 +1,12 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -39,6 +46,69 @@ class RecordingGateway implements llmGateway.ModelGateway {
   }
 }
 
+test("binds an authorized repository to a read-only Runtime session", async () => {
+  const root = mkdtempSync(join(tmpdir(), "voxloom-runtime-read-repo-"));
+  processLifetimeRoots.push(root);
+  const paths = resolvePaths(root);
+  mkdirSync(paths.runtimeDataDir, { recursive: true });
+  writeFileSync(
+    join(paths.runtimeDataDir, "runtime-models.json"),
+    JSON.stringify({
+      schema_version: "flyclaw.runtime.models.v1",
+      providers: { fixture: { label: "Fixture" } },
+      catalog: {
+        "fixture:model": {
+          id: "fixture:model",
+          provider: "fixture",
+          label: "Fixture",
+          capabilities: ["text_generation"],
+        },
+      },
+    }),
+  );
+  const repositoryRoot = join(root, "authorized-read-repository");
+  mkdirSync(repositoryRoot);
+  const gateway = new llmGateway.ScriptedCorpusGateway([
+    [
+      { kind: "model.request.started", payload: { request_id: "answer" } },
+      { kind: "model.content.delta", payload: { delta: "代码事实。" } },
+      { kind: "model.stop", payload: { reason: "stop" } },
+    ],
+  ]);
+  const registry = Registry.open(paths.registryDb);
+  const host = await RuntimeHost.start({
+    paths,
+    sessionStore: registry,
+    modelGateway: gateway,
+  });
+
+  try {
+    const result = await host.run({
+      correlationId: "read-repo",
+      sessionScopeId: "scope-read-repo",
+      workspaceId: "workspace-read-repo",
+      instructionRevision: 1,
+      requestedCapabilities: ["read"],
+      repositoryRoot,
+      instructions: ["只读代码并提取事实。"],
+      modelId: "fixture:model",
+      message: "你好",
+    });
+
+    expect(result.status).toBe("completed");
+    expect(registry.getRuntimeSession("scope-read-repo", 1)).toMatchObject({
+      requestedCapabilitiesDigest:
+        "sha256:8a2d0b87e8c712cc8e06c5c3f8de5e7f9dc8edcca03079a7aec0cb6436294927",
+      repositoryRootDigest: `sha256:${createHash("sha256")
+        .update(realpathSync(repositoryRoot), "utf8")
+        .digest("hex")}`,
+    });
+  } finally {
+    await host.close();
+    registry.close();
+  }
+});
+
 test(
   "runs two generic scopes without leaking application identities",
   async () => {
@@ -66,7 +136,7 @@ test(
       status: "resolved",
       goal: {
         goal: "Answer.",
-        original_language_summary: "你好",
+        original_language_summary: "请介绍一下你自己",
         constraints: [],
         requested_output: "brief response",
         referenced_turn_refs: [],
@@ -169,7 +239,7 @@ test(
         requestedCapabilities: ["read"],
         instructions: ["Be concise."],
         modelId: "fixture:model",
-        message: "你好",
+        message: "请介绍一下你自己",
       }, {
         onOutput: async (event) => {
           firstOutput.push(event);
@@ -197,7 +267,7 @@ test(
         requestedCapabilities: ["read"],
         instructions: ["Be concise."],
         modelId: "fixture:model",
-        message: "你好",
+        message: "请介绍一下你自己",
       }, {
         afterSequence: Number(firstOutput[0]!.sequence),
         onOutput: async (event) => {
@@ -218,7 +288,7 @@ test(
         repositoryRoot: codingRoot,
         instructions: ["Be concise."],
         modelId: "fixture:model",
-        message: "你好",
+        message: "请介绍一下你自己",
       });
 
       expect(first.resultText).toBe("你好，我是 VoxLoom。");

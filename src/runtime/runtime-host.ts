@@ -486,11 +486,21 @@ export class RuntimeHost implements CodingRuntimePort {
       }
       runtimeRoot = realpathSync(requestedRoot);
     } else {
-      if (input.repositoryRoot !== undefined) {
-        throw new Error("assistant Runtime session cannot override its repository root");
+      if (input.repositoryRoot !== undefined && input.workspaceRoot !== undefined) {
+        throw new Error(
+          "read Runtime session cannot combine a repository root with an assistant allocation root",
+        );
       }
-      mkdirSync(assistantRoot, { recursive: true });
-      runtimeRoot = realpathSync(assistantRoot);
+      if (input.repositoryRoot !== undefined) {
+        const requestedRoot = input.repositoryRoot.trim();
+        if (requestedRoot === "") {
+          throw new Error("read Runtime session requires a non-empty repository root");
+        }
+        runtimeRoot = realpathSync(requestedRoot);
+      } else {
+        mkdirSync(assistantRoot, { recursive: true });
+        runtimeRoot = realpathSync(assistantRoot);
+      }
     }
     const rootDigest = digest(runtimeRoot);
     const existing = this.#sessionStore.getRuntimeSession(

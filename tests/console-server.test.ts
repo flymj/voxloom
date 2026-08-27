@@ -62,6 +62,9 @@ test("embeds a CSP-compatible localized workbench that remembers its token local
   expect(CONSOLE_JS).toContain("留空保持现有凭据");
   expect(CONSOLE_JS).toContain("收到消息时的表情");
   expect(CONSOLE_JS).toContain("思考期间点在你发的那条消息上");
+  expect(CONSOLE_JS).toContain("直接、自然地回答用户的问题");
+  expect(CONSOLE_JS).toContain("恢复内置模板");
+  expect(CONSOLE_JS).toContain('action === "agent-reset-instructions"');
   for (const view of [
     "overview",
     "agents",
@@ -74,6 +77,32 @@ test("embeds a CSP-compatible localized workbench that remembers its token local
     expect(CONSOLE_HTML).toContain(`data-view="${view}"`);
   }
   expect(() => new Function(CONSOLE_JS)).not.toThrow();
+});
+
+test("creates an Agent with built-in behavior through the admin API", async () => {
+  const value = fixture();
+  const console = await startAdminConsole({
+    paths: value.paths,
+    hostname: "127.0.0.1",
+    port: 0,
+    token: "test-console-token",
+  });
+  stops.push(console.stop);
+
+  const response = await fetch(`${console.origin}/api/admin/v1/agents`, {
+    method: "POST",
+    headers: headers(console.origin),
+    body: JSON.stringify({
+      displayName: "Natural Helper",
+      modelId: "fixture:model",
+    }),
+  });
+
+  expect(response.status).toBe(201);
+  expect(await response.json()).toMatchObject({
+    displayName: "Natural Helper",
+    instructions: expect.stringContaining("直接、自然地回答用户的问题"),
+  });
 });
 
 test("binds non-loopback listeners explicitly and enforces same-origin mutations", async () => {

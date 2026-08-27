@@ -37,6 +37,22 @@ describe("domain boundary", () => {
     });
   });
 
+  test("defaults new Agent behavior while preserving an explicit override", () => {
+    const defaulted = agentCreateSchema.parse({
+      displayName: "Helper",
+      modelId: "openai:gpt-5",
+    });
+    expect(defaulted.instructions).toContain("直接、自然地回答用户的问题");
+    expect(defaulted.instructions).toContain("不要提及知识库");
+
+    const customized = agentCreateSchema.parse({
+      displayName: "Specialist",
+      modelId: "openai:gpt-5",
+      instructions: "只回答 Rivet 相关问题。",
+    });
+    expect(customized.instructions).toBe("只回答 Rivet 相关问题。");
+  });
+
   test("accepts assistant and coding as an explicit unique capability set", () => {
     expect(
       agentCreateSchema.parse({

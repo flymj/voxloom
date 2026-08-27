@@ -265,6 +265,24 @@ test("initializes and creates two distinct Agents", async () => {
   });
 });
 
+test("creates an Agent with built-in behavior when instructions are omitted", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "voxloom-cli-agent-defaults-"));
+  roots.push(dataDir);
+  const result = await runCli([
+    "--data-dir", dataDir,
+    "agent", "add",
+    "--name", "Natural Helper",
+    "--model", "fixture:model",
+    "--json",
+  ]);
+
+  expect(result.code).toBe(0);
+  expect(JSON.parse(result.stdout)).toMatchObject({
+    displayName: "Natural Helper",
+    instructions: expect.stringContaining("直接、自然地回答用户的问题"),
+  });
+});
+
 test("creates and revision-updates a coding-capable Agent", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "voxloom-cli-agent-config-"));
   roots.push(dataDir);

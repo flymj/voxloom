@@ -25,6 +25,10 @@ voxloom --data-dir DATA knowledge candidate list|show|edit|confirm|reject --json
 
 Agent changes are revisioned. Knowledge candidates stay scoped to the
 conversation Installation until the Bot/Thread migration promotes that scope.
+`agent add` requires `--name` and `--model`; `--instructions` is optional and
+defaults to the built-in natural-answer behavior. Supplying it stores the
+custom text, while later built-in template updates leave existing Agents
+unchanged.
 
 ## Background work and resources
 

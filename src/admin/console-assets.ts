@@ -1,3 +1,5 @@
+import { BUILTIN_AGENT_INSTRUCTIONS } from "../domain.ts";
+
 export const CONSOLE_HTML = `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -172,6 +174,7 @@ dialog { width: min(47rem, calc(100vw - 2rem)); max-height: calc(100vh - 2rem); 
 
 export const CONSOLE_JS = `
 const TOKEN_STORAGE_KEY = "voxloom.console.token";
+const builtinAgentInstructions = ${JSON.stringify(BUILTIN_AGENT_INSTRUCTIONS)};
 function readStoredToken() { try { return window.localStorage.getItem(TOKEN_STORAGE_KEY) || ""; } catch (error) { return ""; } }
 function storeToken(value) { try { if (value) window.localStorage.setItem(TOKEN_STORAGE_KEY, value); else window.localStorage.removeItem(TOKEN_STORAGE_KEY); } catch (error) {} }
 let token = new URLSearchParams(location.hash.slice(1)).get("token") || "";
@@ -344,8 +347,8 @@ function knowloomKbField(current) {
 function openForm(kind, data) {
   let title = "设置", kicker = "EDIT", fields = "", revision = data && data.revision;
   if (kind === "agent") {
-    const item = data || { capabilityPacks: ["assistant"], limits: {} }; title = data ? "编辑可复用 Agent" : "创建可复用 Agent"; kicker = "AGENT DEFINITION";
-    fields = field("displayName", "名称", item.displayName || "", { hint: "例如：研发小助手" }) + modelIdField(item.modelId || "") + knowloomKbField(item.knowloomKb || "") + field("instructions", "行为说明", item.instructions || "", { type: "textarea", wide: true }) + '<div class="field is-wide"><span class="fieldset-label">能力</span><div class="check-row"><label class="check-card"><input type="checkbox" name="assistant" ' + (item.capabilityPacks.includes("assistant") ? "checked" : "") + '><strong>问答助手</strong><small>回答问题、使用会话知识；默认不带编程工具。</small></label><label class="check-card"><input type="checkbox" name="coding" ' + (item.capabilityPacks.includes("coding") ? "checked" : "") + '><strong>编程</strong><small>包含文件、终端、Git 和子代理能力。</small></label></div></div>' + field("maxConcurrentTasks", "同时任务数", item.limits.maxConcurrentTasks || "", { type: "number", required: false, min: 1 }) + field("maxChildAgentsPerTask", "每任务子代理数", item.limits.maxChildAgentsPerTask || "", { type: "number", required: false, min: 1 }) + field("maxTaskRuntimeSeconds", "任务最长秒数", item.limits.maxTaskRuntimeSeconds || "", { type: "number", required: false, min: 1 }) + field("maxChildRuntimeSeconds", "子代理最长秒数", item.limits.maxChildRuntimeSeconds || "", { type: "number", required: false, min: 1 }) + field("maxToolCallsPerTask", "每任务工具调用数", item.limits.maxToolCallsPerTask || "", { type: "number", required: false, min: 1 });
+    const item = data || { capabilityPacks: ["assistant"], limits: {}, instructions: builtinAgentInstructions }; title = data ? "编辑可复用 Agent" : "创建可复用 Agent"; kicker = "AGENT DEFINITION";
+    fields = field("displayName", "名称", item.displayName || "", { hint: "例如：研发小助手" }) + modelIdField(item.modelId || "") + knowloomKbField(item.knowloomKb || "") + field("instructions", "行为说明", item.instructions || builtinAgentInstructions, { type: "textarea", wide: true, hint: "新 Agent 默认使用内置模板；你可以直接修改，已有 Agent 不会随模板更新而改变。" }) + '<div class="form-note is-wide"><button type="button" class="quiet-button small-button" data-action="agent-reset-instructions">恢复内置模板</button></div>' + '<div class="field is-wide"><span class="fieldset-label">能力</span><div class="check-row"><label class="check-card"><input type="checkbox" name="assistant" ' + (item.capabilityPacks.includes("assistant") ? "checked" : "") + '><strong>问答助手</strong><small>回答问题、使用会话知识；默认不带编程工具。</small></label><label class="check-card"><input type="checkbox" name="coding" ' + (item.capabilityPacks.includes("coding") ? "checked" : "") + '><strong>编程</strong><small>包含文件、终端、Git 和子代理能力。</small></label></div></div>' + field("maxConcurrentTasks", "同时任务数", item.limits.maxConcurrentTasks || "", { type: "number", required: false, min: 1 }) + field("maxChildAgentsPerTask", "每任务子代理数", item.limits.maxChildAgentsPerTask || "", { type: "number", required: false, min: 1 }) + field("maxTaskRuntimeSeconds", "任务最长秒数", item.limits.maxTaskRuntimeSeconds || "", { type: "number", required: false, min: 1 }) + field("maxChildRuntimeSeconds", "子代理最长秒数", item.limits.maxChildRuntimeSeconds || "", { type: "number", required: false, min: 1 }) + field("maxToolCallsPerTask", "每任务工具调用数", item.limits.maxToolCallsPerTask || "", { type: "number", required: false, min: 1 });
   } else if (kind === "channel-create") { title = "接入渠道"; kicker = "CHANNEL CONNECTION"; fields = field("provider", "渠道类型", "dingtalk", { type: "select", choices: choices([{ value: "dingtalk", label: "钉钉" }, { value: "feishu", label: "飞书" }], "dingtalk") }) + field("displayName", "连接名称", "", { hint: "例如：公司钉钉、团队飞书" }) + field("clientId", "Client ID / App ID", "", { hint: "钉钉填 Client ID / AppKey；飞书填 App ID。" }) + field("robotCode", "Robot Code（钉钉）", "", { required: false, hint: "钉钉企业内部应用通常与 Client ID / AppKey 相同；飞书留空，自动使用 App ID。" }) + field("clientSecret", "Client Secret / App Secret", "", { type: "password", wide: true, autocomplete: "new-password", hint: "只会发送一次并写入本机凭据库；页面不会再次显示。" });
   } else if (kind === "channel-configure") {
     title = "设置已接入的" + vendorLabel(data.provider); kicker = "CHANNEL SETTINGS";
@@ -434,6 +437,7 @@ document.addEventListener("click", async function(event) {
   const action = element.dataset.action; if (!action) return;
   if (action === "toggle-menu") { const open = document.body.classList.toggle("menu-open"); element.setAttribute("aria-expanded", String(open)); return; }
   if (action === "close-dialog") { closeDialog(); return; }
+  if (action === "agent-reset-instructions") { const form = element.closest("form"); const instructions = form && form.elements.namedItem("instructions"); if (instructions) { instructions.value = builtinAgentInstructions; instructions.focus(); } return; }
   if (action === "accept-conflict-revision") { const form = element.closest("form"); if (!form) return; form.dataset.revision = element.dataset.revision; element.closest(".conflict-review").remove(); notify("已采用最新修订；再次保存将提交当前表单内容。", false); return; }
   if (action === "accept-task-conflict") { openTaskDetail(false); notify("已采用任务的最新修订；现在可以重新选择操作。", false); return; }
   if (action === "refresh") { await refresh(true); notify("状态已刷新", false); return; }

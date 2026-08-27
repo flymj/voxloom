@@ -13,9 +13,14 @@ An Agent defaults to assistant-only with unbounded limits:
 voxloom agent add \
   --name "产品助手" \
   --model MODEL_ID \
-  --instructions "优先依据当前群的知识回答。" \
   --json
 ```
+
+When `--instructions` is omitted, VoxLoom snapshots its built-in natural-answer
+behavior into the new Agent. It leads with the conclusion, integrates available
+knowledge without exposing retrieval provenance, and stays explicit about
+uncertainty. Pass `--instructions` to customize or replace that behavior. Later
+built-in changes never rewrite an existing Agent revision.
 
 Enable both question answering and coding explicitly when desired:
 

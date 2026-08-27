@@ -89,11 +89,22 @@ New Agents default to the `assistant` capability. This capability can answer
 questions and use the installation's read-only knowledge, but it does not
 receive coding tools.
 
+The create form preloads VoxLoom's built-in behavior instructions. Operators
+may edit them before saving. The saved text belongs to that Agent revision and
+does not change when a later VoxLoom version updates the built-in template;
+the edit form's **恢复内置模板** action is the explicit reset path.
+
 The `coding` capability adds durable background coding tasks, repository
 tools, and bounded child-agent fan-out. The Agent must also be bound to an
 enabled coding workspace. Optional limits cover concurrent tasks, child agents
 per task, task and child runtimes, and tool calls. Empty limits use the Runtime
 default rather than inventing a console-only value.
+
+For a read-only repository question, VoxLoom queries the available knowledge
+and inspects the bound coding workspace concurrently. The foreground Agent
+then combines both internal evidence streams into one natural answer. Neither
+collector can grant write authority; requests that require changes continue to
+use durable background coding tasks.
 
 ## Knowledge
 
@@ -108,6 +119,11 @@ Choose an installation before viewing or changing knowledge.
 
 Knowledge from one group or direct chat is never shown as an option for another
 installation.
+
+Knowledge provenance remains available to internal query records and operator
+search tools, but foreground answers receive fact text without KB IDs, build
+paths, document locators, line numbers, or citation markers. The Agent presents
+those facts naturally instead of describing the retrieval process.
 
 ## Tasks and completion reminders
 

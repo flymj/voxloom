@@ -1,4 +1,8 @@
-import type { AgentDefinition, ConversationInstallation } from "../domain.ts";
+import type {
+  AgentDefinition,
+  CodingWorkspaceDefinition,
+  ConversationInstallation,
+} from "../domain.ts";
 import type { IntentPreview } from "../runtime/runtime-host.ts";
 import type { InboxRecord, Registry } from "../storage/registry.ts";
 import type { CodingTaskRecord } from "../coding/task-model.ts";
@@ -19,7 +23,7 @@ export interface IntentPreviewPort {
 }
 
 export type IntakeRoute =
-  | { kind: "assistant" }
+  | { kind: "assistant"; codingWorkspace: CodingWorkspaceDefinition | null }
   | { kind: "coding"; task: CodingTaskRecord; message: string }
   | { kind: "refusal"; message: string };
 
@@ -39,7 +43,9 @@ export class IntakeRouter {
     const { installation, inbox, agent, now } = input;
     const assistant = agent.capabilityPacks.includes("assistant");
     const coding = agent.capabilityPacks.includes("coding");
-    if (assistant && !coding) return { kind: "assistant" };
+    if (assistant && !coding) {
+      return { kind: "assistant", codingWorkspace: null };
+    }
 
     const preview = await this.runtime.resolveIntent({
       correlationId: inbox.inboxId,
@@ -53,7 +59,7 @@ export class IntakeRouter {
     }
     if (preview.selectedCapability === "assistant") {
       return assistant
-        ? { kind: "assistant" }
+        ? { kind: "assistant", codingWorkspace: null }
         : { kind: "refusal", message: CODING_ONLY_CLARIFICATION };
     }
     if (!coding) {
@@ -65,6 +71,9 @@ export class IntakeRouter {
         : this.registry.getCodingWorkspace(installation.codingWorkspaceId);
     if (codingWorkspace === null || !codingWorkspace.enabled) {
       return { kind: "refusal", message: CODING_WORKSPACE_UNAVAILABLE };
+    }
+    if (!preview.requiresWrite) {
+      return { kind: "assistant", codingWorkspace };
     }
     const task = this.codingTasks.admit({
       installation,

@@ -21,6 +21,12 @@ DingTalk recovery, and the current command groups.
 - Treat Agent, Node, Pool, Routine, Channel, and Installation revisions as
   optimistic-concurrency guards. Read the current object immediately before a
   revision-checked mutation.
+- New Agents snapshot the built-in behavior instructions when no custom text is
+  supplied. Existing Agent revisions are never rewritten by later template
+  changes; reset or replace their instructions only through an explicit update.
+- For read-only repository questions on a coding-capable Agent with an enabled
+  bound workspace, collect workspace evidence concurrently with knowledge and
+  synthesize one foreground answer. Keep writes on the durable coding-task path.
 - Register only explicitly authorized workspace roots. Automatic allocation
   must remain beneath an enabled Workspace Pool; never scan a machine for
   writable directories.

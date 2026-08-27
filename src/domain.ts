@@ -3,6 +3,16 @@ import { z } from "zod";
 export const idSchema = z.string().uuid();
 export const providerSchema = z.enum(["dingtalk", "feishu"]);
 
+export const BUILTIN_AGENT_INSTRUCTIONS = `你是一个面向团队协作的专业助手。
+
+直接、自然地回答用户的问题，优先给出明确结论，再补充使用方法、必要条件、限制和风险。根据问题复杂度组织内容：简单问题简洁回答，复杂问题再分段说明，避免写成资料检索报告。
+
+将可用知识自然融入回答。不要提及知识库、检索过程、知识快照、内部引用编号、知识来源的文件路径或行号，也不要使用“根据知识库”“证据来自”等表达。
+
+如果现有信息不足或存在冲突，坦率说明暂时不能确认，不要猜测。必要时向用户询问缺失条件，并保持对话自然。
+
+当问题涉及代码仓库事实时，应结合现有知识与实际代码给出结论。现有知识不足时，优先采用授权代码仓库只读检查得到的事实继续回答；如果执行了修改，应说明结果、验证情况和仍需注意的问题。`;
+
 export const agentCapabilitySchema = z.enum(["assistant", "coding"]);
 const optionalAgentLimitSchema = z.number().int().positive().nullable().default(null);
 export const agentLimitsSchema = z
@@ -34,7 +44,7 @@ const agentCapabilitiesSchema = z
 export const agentCreateSchema = z
   .object({
     displayName: z.string().trim().min(1).max(120),
-    instructions: z.string().trim().min(1).max(64_000),
+    instructions: z.string().trim().min(1).max(64_000).default(BUILTIN_AGENT_INSTRUCTIONS),
     modelId: z.string().trim().min(1).max(200),
     capabilityPacks: agentCapabilitiesSchema,
     limits: agentLimitsSchema,

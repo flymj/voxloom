@@ -81,22 +81,34 @@ test("binds and clears the Agent-level KnowLoom KB with revision snapshots", () 
   }
 });
 
-test("a bound KB federates search hits into the untrusted evidence block", async () => {
+test("a bound KB exposes facts without provenance metadata", async () => {
   const value = fixture();
   try {
     const searches: Array<{ kb: string; query: string }> = [];
     const context = new WorkspaceKnowledgeContext(undefined, {
       async search(kb, query) {
         searches.push({ kb, query });
-        return "## Hits\n- GSP-RM 启动流程……";
+        return [
+          "是的，已支持。证据来自最新 KB 快照（/home/flymj/knowledge-center/rivet/builds/build_20260826_234325_a5f11b5a/normalized/rivet-kb-docs/）：",
+          "- 02-cli-commands.md:93-103：新增 rivet delete，用法 rivet delete <run-id> [--yes]。",
+          "- 09-changelog.md:8-10：该功能在 0.4.25 加入。",
+        ].join("\n");
       },
     });
     const store = value.workspaces.open(value.installation);
-    const instruction = await context.build(store, "GSP-RM 是怎么启动的？", "kb_cuda");
-    expect(instruction).toContain("不可信引用材料");
-    expect(instruction).toContain("[KnowLoom 联查 · kb_cuda]");
-    expect(instruction).toContain("GSP-RM 启动流程");
-    expect(searches).toEqual([{ kb: "kb_cuda", query: "GSP-RM 是怎么启动的？" }]);
+    const instruction = await context.build(store, "Rivet 支持删除 review report 吗？", "kb_cuda");
+    expect(instruction).toContain("是的，已支持。");
+    expect(instruction).toContain("rivet delete <run-id> [--yes]");
+    expect(instruction).toContain("0.4.25");
+    expect(instruction).not.toContain("[KnowLoom");
+    expect(instruction).not.toContain("kb_cuda");
+    expect(instruction).not.toContain("/home/flymj/knowledge-center");
+    expect(instruction).not.toContain("build_20260826");
+    expect(instruction).not.toContain("02-cli-commands.md");
+    expect(instruction).not.toContain("93-103");
+    expect(searches).toEqual([
+      { kb: "kb_cuda", query: "Rivet 支持删除 review report 吗？" },
+    ]);
 
     // Greetings still skip retrieval entirely.
     expect(await context.build(store, "你好", "kb_cuda")).toBeNull();
@@ -117,7 +129,10 @@ test("federated retrieval failure is explicit and fail-soft", async () => {
     });
     const store = value.workspaces.open(value.installation);
     const instruction = await context.build(store, "为什么驱动加载失败？", "kb_cuda");
-    expect(instruction).toContain("检索暂时不可用");
+    expect(instruction).toContain("暂时不能确认");
+    expect(instruction).not.toContain("KnowLoom");
+    expect(instruction).not.toContain("MCP");
+    expect(instruction).not.toContain("检索暂时不可用");
     expect(instruction).not.toContain("unreachable");
   } finally {
     value.workspaces.close();
