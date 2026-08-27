@@ -234,6 +234,11 @@ export function readInjectedDingTalkSecret(): string | null {
   return value ? value : null;
 }
 
+export function readInjectedFeishuSecret(): string | null {
+  const value = process.env.VOXLOOM_FEISHU_CLIENT_SECRET?.trim();
+  return value ? value : null;
+}
+
 export function redact(value: unknown, secrets: readonly string[]): unknown {
   const ordered = [...new Set(secrets.filter(Boolean))].sort(
     (left, right) => right.length - left.length,

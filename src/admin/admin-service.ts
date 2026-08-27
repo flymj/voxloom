@@ -4,6 +4,7 @@ import type {
   ChannelConnection,
   CodingWorkspaceDefinition,
   ConversationInstallation,
+  Provider,
 } from "../domain.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
 import {
@@ -30,6 +31,11 @@ import {
   type DingTalkSmokeInput,
   type DingTalkSmokeResult,
 } from "../channels/dingtalk/smoke.ts";
+import {
+  runFeishuSmoke,
+  type FeishuSmokeInput,
+  type FeishuSmokeResult,
+} from "../channels/feishu/smoke.ts";
 import { DynamicKnowledgeService } from "../knowledge/dynamic-service.ts";
 import { KnowledgeImportService } from "../knowledge/import-service.ts";
 import {
@@ -133,6 +139,7 @@ export interface AdminServiceOptions {
   runtimeConfig?: RuntimeConfigDispatch;
   knowloomBridgeFactory?: KnowLoomBridgeFactory;
   dingTalkSmoke?: (input: DingTalkSmokeInput) => Promise<DingTalkSmokeResult>;
+  feishuSmoke?: (input: FeishuSmokeInput) => Promise<FeishuSmokeResult>;
 }
 
 export type RuntimeConfigDispatch = (
@@ -158,6 +165,7 @@ export class AdminService {
   readonly #runtimeConfig: RuntimeConfigDispatch | null;
   readonly #knowloomBridgeFactory: KnowLoomBridgeFactory;
   readonly #dingTalkSmoke: (input: DingTalkSmokeInput) => Promise<DingTalkSmokeResult>;
+  readonly #feishuSmoke: (input: FeishuSmokeInput) => Promise<FeishuSmokeResult>;
   #knowloomBridge: KnowLoomBridgePort | null = null;
 
   constructor(options: AdminServiceOptions) {
@@ -170,6 +178,7 @@ export class AdminService {
       options.knowloomBridgeFactory ??
       ((endpoint) => new KnowLoomBridge({ endpoint }));
     this.#dingTalkSmoke = options.dingTalkSmoke ?? runDingTalkSmoke;
+    this.#feishuSmoke = options.feishuSmoke ?? runFeishuSmoke;
   }
 
   overview() {
@@ -279,31 +288,49 @@ export class AdminService {
   }
 
   createChannel(input: {
+    provider?: Provider;
     displayName: string;
     clientId: string;
-    robotCode: string;
+    robotCode?: string;
     clientSecret: string;
   }): AdminChannelConnection {
+    const provider: Provider = input.provider ?? "dingtalk";
     if (
       this.#registry.listConnections().some((item) =>
         item.clientId === input.clientId.trim()
       )
     ) {
-      throw new Error("DingTalk ClientID already exists");
+      throw new Error(
+        provider === "feishu"
+          ? "Feishu App ID already exists"
+          : "DingTalk ClientID already exists",
+      );
     }
     const secret = input.clientSecret.trim();
-    if (secret === "") throw new Error("DingTalk ClientSecret is required");
+    if (secret === "") {
+      throw new Error(
+        provider === "feishu"
+          ? "Feishu App Secret is required"
+          : "DingTalk ClientSecret is required",
+      );
+    }
+    // Feishu apps have no robot code; the App ID doubles as the stored value
+    // so the NOT NULL column keeps one meaningful identifier per provider.
+    const robotCode = input.robotCode?.trim() ||
+      (provider === "feishu" ? input.clientId.trim() : "");
+    if (robotCode === "") throw new Error("DingTalk RobotCode is required");
     const connectionId = crypto.randomUUID();
-    const secretRef = `dingtalk/${connectionId}`;
+    const secretRef = `${provider}/${connectionId}`;
     const secretGeneration = this.#credentials.putDingTalkSecret(
       secretRef,
       secret,
     );
     return presentChannel(this.#registry.createConnection({
       connectionId,
+      provider,
       displayName: input.displayName,
       clientId: input.clientId,
-      robotCode: input.robotCode,
+      robotCode,
       secretRef,
       secretGeneration,
     }));
@@ -376,7 +403,7 @@ export class AdminService {
     connectionId: string;
     conversationId: string | null;
     userId: string | null;
-  }): Promise<DingTalkSmokeResult> {
+  }): Promise<DingTalkSmokeResult | FeishuSmokeResult> {
     const connection = this.#registry.getConnection(input.connectionId) ??
       notFound("Channel connection");
     const conversationId = input.conversationId?.trim() || null;
@@ -399,7 +426,22 @@ export class AdminService {
     }
     const credential = this.#credentials.getDingTalkSecret(connection.secretRef);
     if (credential.generation !== connection.secretGeneration) {
-      throw new Error("DingTalk credential generation mismatch");
+      throw new Error(
+        connection.provider === "feishu"
+          ? "Feishu credential generation mismatch"
+          : "DingTalk credential generation mismatch",
+      );
+    }
+    if (connection.provider === "feishu") {
+      return await this.#feishuSmoke({
+        connection: {
+          clientId: connection.clientId,
+          streamingCardTemplateId: connection.streamingCardTemplateId,
+          streamingCardContentKey: connection.streamingCardContentKey,
+        },
+        clientSecret: credential.value,
+        target,
+      });
     }
     return await this.#dingTalkSmoke({
       connection: {

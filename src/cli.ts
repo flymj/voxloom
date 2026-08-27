@@ -6,12 +6,14 @@ import type {
   AgentCapability,
   AgentCreateInput,
   AgentLimits,
+  Provider,
 } from "./domain.ts";
 import { runDoctor } from "./doctor.ts";
 import type { CodingTaskStatus } from "./coding/task-model.ts";
 import {
   CredentialStore,
   readInjectedDingTalkSecret,
+  readInjectedFeishuSecret,
   redact,
 } from "./secrets/credential-store.ts";
 import { Registry } from "./storage/registry.ts";
@@ -56,7 +58,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] config show|set [--knowloom-mcp-url URL] [--json]
   voxloom [--data-dir PATH] provider list|upsert|delete|discover|import [options] [--json]
   voxloom [--data-dir PATH] model list|upsert|delete|test [options] [--json]
-  voxloom [--data-dir PATH] channel add --name NAME --client-id ID --robot-code CODE [--json]
+  voxloom [--data-dir PATH] channel add --name NAME --client-id ID [--provider dingtalk|feishu] [--robot-code CODE] [--json]
   voxloom [--data-dir PATH] channel list|show|enable|disable|status [options] [--json]
   voxloom [--data-dir PATH] channel configure --connection ID [--name NAME] [--client-id ID] [--robot-code CODE] [--streaming-card-template-id ID] [--streaming-card-content-key KEY] [--reaction-emoji EMOJI] --expected-revision N [--json]
   voxloom [--data-dir PATH] channel rotate-secret --connection ID --expected-revision N [--json]
@@ -257,9 +259,9 @@ function notFound(label: string): never {
   throw new Error(`${label} not found`);
 }
 
-async function readMaskedSecret(): Promise<string | null> {
+async function readMaskedSecret(prompt: string): Promise<string | null> {
   if (!process.stdin.isTTY || typeof process.stdin.setRawMode !== "function") return null;
-  process.stderr.write("DingTalk ClientSecret: ");
+  process.stderr.write(prompt);
   return await new Promise<string>((resolve, reject) => {
     const bytes: string[] = [];
     const cleanup = () => {
@@ -290,6 +292,40 @@ async function readMaskedSecret(): Promise<string | null> {
     process.stdin.resume();
     process.stdin.on("data", onData);
   });
+}
+
+function channelProviderOption(options: ParsedOptions): Provider {
+  const value = options.values.get("--provider") ?? "dingtalk";
+  if (value !== "dingtalk" && value !== "feishu") {
+    throw new Error("--provider must be dingtalk or feishu");
+  }
+  return value;
+}
+
+// Consumes the injected secret exactly once (dropping it from the process
+// environment) and falls back to a masked TTY prompt, per provider.
+async function channelSecretInput(
+  provider: Provider,
+  knownSecrets: string[],
+): Promise<string> {
+  const injected = provider === "feishu"
+    ? readInjectedFeishuSecret()
+    : readInjectedDingTalkSecret();
+  delete process.env.VOXLOOM_DINGTALK_CLIENT_SECRET;
+  delete process.env.VOXLOOM_FEISHU_CLIENT_SECRET;
+  const secret = injected ??
+    (await readMaskedSecret(
+      provider === "feishu" ? "Feishu App Secret: " : "DingTalk ClientSecret: ",
+    ));
+  if (secret === null || secret.trim() === "") {
+    throw new Error(
+      provider === "feishu"
+        ? "Feishu App Secret is required through VOXLOOM_FEISHU_CLIENT_SECRET or masked TTY input"
+        : "DingTalk ClientSecret is required through VOXLOOM_DINGTALK_CLIENT_SECRET or masked TTY input",
+    );
+  }
+  knownSecrets.push(secret);
+  return secret;
 }
 
 async function agentCommand(
@@ -377,22 +413,25 @@ async function channelCommand(
 ): Promise<CliResult> {
   const action = args[0] ?? "";
   if (action === "add") {
-    const options = parseOptions(args.slice(1), ["--name", "--client-id", "--robot-code"]);
+    const options = parseOptions(args.slice(1), [
+      "--name",
+      "--client-id",
+      "--robot-code",
+      "--provider",
+    ]);
+    const provider = channelProviderOption(options);
     const clientId = required(options, "--client-id");
-    const injected = readInjectedDingTalkSecret();
-    delete process.env.VOXLOOM_DINGTALK_CLIENT_SECRET;
-    const secret = injected ?? (await readMaskedSecret());
-    if (secret === null || secret.trim() === "") {
-      throw new Error(
-        "DingTalk ClientSecret is required through VOXLOOM_DINGTALK_CLIENT_SECRET or masked TTY input",
-      );
-    }
-    knownSecrets.push(secret);
+    const secret = await channelSecretInput(provider, knownSecrets);
     return success(
       admin.createChannel({
+        provider,
         displayName: required(options, "--name"),
         clientId,
-        robotCode: required(options, "--robot-code"),
+        // Feishu connections default the robot code to the App ID inside
+        // AdminService; DingTalk keeps it mandatory.
+        robotCode: provider === "feishu"
+          ? options.values.get("--robot-code") ?? ""
+          : required(options, "--robot-code"),
         clientSecret: secret,
       }),
       json,
@@ -473,17 +512,9 @@ async function channelCommand(
       "--connection",
       "--expected-revision",
     ]);
-    const injected = readInjectedDingTalkSecret();
-    delete process.env.VOXLOOM_DINGTALK_CLIENT_SECRET;
-    const secret = injected ?? (await readMaskedSecret());
-    if (secret === null || secret.trim() === "") {
-      throw new Error(
-        "DingTalk ClientSecret is required through VOXLOOM_DINGTALK_CLIENT_SECRET or masked TTY input",
-      );
-    }
-    knownSecrets.push(secret);
     const connectionId = required(options, "--connection");
     const current = admin.channel(connectionId);
+    const secret = await channelSecretInput(current.provider, knownSecrets);
     return success(
       admin.configureChannel({
         connectionId,

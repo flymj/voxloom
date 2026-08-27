@@ -1,0 +1,558 @@
+import { expect, test } from "bun:test";
+
+import { FeishuAdapter } from "../src/channels/feishu/adapter.ts";
+import {
+  FeishuDeliveryError,
+  FeishuOpenApi,
+  fetchFeishuTenantToken,
+  type FeishuFetch,
+  type FeishuOpenApiPort,
+} from "../src/channels/feishu/openapi.ts";
+import { normalizeFeishuEvent } from "../src/channels/feishu/payload.ts";
+import type {
+  FeishuConnectionState,
+  FeishuMessageHandler,
+  FeishuWsClient,
+} from "../src/channels/feishu/transport.ts";
+import { ChannelSendError } from "../src/channels/contracts.ts";
+import type { ChannelConnection, ChannelEvent } from "../src/domain.ts";
+
+const RECEIVED_AT = 1_787_155_201_000;
+
+function inboundText(overrides: Record<string, unknown> = {}): unknown {
+  return {
+    event_id: "evt-1",
+    sender: { sender_id: { open_id: "ou-sender" }, sender_type: "user" },
+    message: {
+      message_id: "om-1",
+      chat_id: "oc-1",
+      chat_type: "group",
+      message_type: "text",
+      create_time: "1787155200500",
+      content: JSON.stringify({ text: "@_user_1 帮我总结一下" }),
+      mentions: [{ key: "@_user_1", id: { open_id: "ou-bot" }, name: "bot" }],
+      ...overrides,
+    },
+  };
+}
+
+test("normalizes a group mention and strips the placeholder key", () => {
+  const event = normalizeFeishuEvent("f1", inboundText(), RECEIVED_AT);
+  expect(event.provider).toBe("feishu");
+  expect(event.transportEventId).toBe("om-1");
+  expect(event.conversationId).toBe("oc-1");
+  expect(event.conversationKind).toBe("group");
+  expect(event.senderId).toBe("ou-sender");
+  expect(event.mentioned).toBe(true);
+  expect(event.text).toBe("帮我总结一下");
+  expect(event.occurredAt).toBe(1_787_155_200_500);
+});
+
+test("maps p2p chats to direct conversations without a mention flag", () => {
+  const event = normalizeFeishuEvent(
+    "f1",
+    inboundText({
+      chat_type: "p2p",
+      mentions: undefined,
+      content: JSON.stringify({ text: "你好" }),
+    }),
+    RECEIVED_AT,
+  );
+  expect(event.conversationKind).toBe("direct");
+  expect(event.mentioned).toBe(false);
+  expect(event.text).toBe("你好");
+});
+
+test("collects post rich-text lines and ignores non-text runs", () => {
+  const event = normalizeFeishuEvent(
+    "f1",
+    inboundText({
+      message_type: "post",
+      mentions: undefined,
+      content: JSON.stringify({
+        title: "标题",
+        content: [
+          [{ tag: "text", text: "第一段" }],
+          [{ tag: "at", user_id: "ou-bot" }, { tag: "text", text: "第二段" }],
+          [{ tag: "img", image_key: "img-1" }],
+        ],
+      }),
+    }),
+    RECEIVED_AT,
+  );
+  expect(event.messageType).toBe("rich_text");
+  expect(event.text).toBe("第一段\n第二段");
+});
+
+test("flags unsupported message types instead of failing", () => {
+  const event = normalizeFeishuEvent(
+    "f1",
+    inboundText({ message_type: "image", content: JSON.stringify({ image_key: "k" }) }),
+    RECEIVED_AT,
+  );
+  expect(event.messageType).toBe("unsupported");
+  expect(event.text).toBe("");
+});
+
+test("rejects message content that is not valid JSON", () => {
+  expect(() =>
+    normalizeFeishuEvent("f1", inboundText({ content: "not-json" }), RECEIVED_AT),
+  ).toThrow("not valid JSON");
+});
+
+interface RecordedRequest {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  body: unknown;
+}
+
+function fakeTransport(
+  routes: Record<string, { status?: number; payload?: unknown }> = {},
+): { transport: FeishuFetch; requests: RecordedRequest[] } {
+  const requests: RecordedRequest[] = [];
+  const transport: FeishuFetch = async (url, init) => {
+    const path = new URL(url).pathname;
+    requests.push({
+      url,
+      method: String(init.method),
+      headers: (init.headers ?? {}) as Record<string, string>,
+      body: typeof init.body === "string" ? JSON.parse(init.body) : null,
+    });
+    const route = routes[path] ?? {};
+    return new Response(
+      JSON.stringify(route.payload ?? { code: 0, msg: "ok", data: {} }),
+      { status: route.status ?? 200 },
+    );
+  };
+  return { transport, requests };
+}
+
+test("reads the tenant token from the top-level response", async () => {
+  const { transport, requests } = fakeTransport({
+    "/open-apis/auth/v3/tenant_access_token/internal": {
+      payload: { code: 0, msg: "ok", tenant_access_token: "t-1", expire: 5400 },
+    },
+  });
+  const token = await fetchFeishuTenantToken({
+    appId: "app-id",
+    appSecret: "app-secret",
+    transport,
+  });
+  expect(token).toEqual({ value: "t-1", expiresInSeconds: 5400 });
+  expect(requests[0]!.body).toEqual({ app_id: "app-id", app_secret: "app-secret" });
+});
+
+test("sends markdown as a one-shot interactive card and text as text", async () => {
+  const { transport, requests } = fakeTransport({
+    "/open-apis/im/v1/messages": { payload: { code: 0, data: { message_id: "om-9" } } },
+  });
+  const openApi = new FeishuOpenApi(transport);
+  const id = await openApi.sendMessage({
+    accessToken: "t-1",
+    receiveId: "oc-1",
+    receiveIdType: "chat_id",
+    message: { format: "markdown", text: "**结论**" },
+  });
+  expect(id).toBe("om-9");
+  expect(requests[0]!.url).toContain("receive_id_type=chat_id");
+  expect(requests[0]!.headers.authorization).toBe("Bearer t-1");
+  expect(requests[0]!.body).toMatchObject({ receive_id: "oc-1", msg_type: "interactive" });
+  await openApi.sendMessage({
+    accessToken: "t-1",
+    receiveId: "ou-1",
+    receiveIdType: "open_id",
+    message: { format: "text", text: "好的" },
+  });
+  expect(requests[1]!.url).toContain("receive_id_type=open_id");
+  expect(requests[1]!.body).toMatchObject({
+    msg_type: "text",
+    content: JSON.stringify({ text: "好的" }),
+  });
+});
+
+test("classifies message-send failures as delivery errors", async () => {
+  const { transport } = fakeTransport({
+    "/open-apis/im/v1/messages": {
+      payload: { code: 99991663, msg: "token invalid", data: {} },
+    },
+  });
+  const openApi = new FeishuOpenApi(transport);
+  const failure = openApi.sendMessage({
+    accessToken: "t-1",
+    receiveId: "oc-1",
+    receiveIdType: "chat_id",
+    message: { format: "text", text: "x" },
+  });
+  await expect(failure).rejects.toBeInstanceOf(FeishuDeliveryError);
+  await expect(failure).rejects.toThrow("99991663");
+});
+
+test("drives a cardkit stream: create, deliver, update, finish", async () => {
+  const { transport, requests } = fakeTransport({
+    "/open-apis/cardkit/v1/cards": { payload: { code: 0, data: { card_id: "card-1" } } },
+    "/open-apis/im/v1/messages": { payload: { code: 0, data: { message_id: "om-5" } } },
+    "/open-apis/cardkit/v1/cards/card-1/elements/content/content": {
+      payload: { code: 0, data: {} },
+    },
+    "/open-apis/cardkit/v1/cards/card-1/settings": { payload: { code: 0, data: {} } },
+  });
+  const openApi = new FeishuOpenApi(transport);
+  const cardId = await openApi.createCard({
+    accessToken: "t-1",
+    contentKey: "content",
+    content: "…",
+  });
+  expect(cardId).toBe("card-1");
+  const card = JSON.parse((requests[0]!.body as { data: string }).data) as {
+    config: { streaming_mode: boolean };
+    body: { elements: Array<{ element_id: string }> };
+  };
+  expect(card.config.streaming_mode).toBe(true);
+  expect(card.body.elements[0]!.element_id).toBe("content");
+  await openApi.deliverCard({
+    accessToken: "t-1",
+    receiveId: "oc-1",
+    receiveIdType: "chat_id",
+    cardId,
+  });
+  expect(requests[1]!.body).toMatchObject({ msg_type: "interactive" });
+  await openApi.updateCardContent({
+    accessToken: "t-1",
+    cardId,
+    contentKey: "content",
+    content: "部分",
+    sequence: 1,
+    operationId: "op-1",
+  });
+  expect(requests[2]!.method).toBe("PUT");
+  expect(requests[2]!.body).toEqual({ content: "部分", sequence: 1, uuid: "op-1" });
+  await openApi.finishCard({
+    accessToken: "t-1",
+    cardId,
+    content: "答".repeat(80),
+    sequence: 2,
+    operationId: "op-2",
+  });
+  const settings = JSON.parse(
+    (requests[3]!.body as { settings: string }).settings,
+  ) as { config: { streaming_mode: boolean; summary: { content: string } } };
+  expect(settings.config.streaming_mode).toBe(false);
+  expect(settings.config.summary.content).toBe("答".repeat(60));
+});
+
+test("adds and removes reactions by reaction id", async () => {
+  const { transport, requests } = fakeTransport({
+    "/open-apis/im/v1/messages/om-1/reactions": {
+      payload: { code: 0, data: { reaction_id: "re-1" } },
+    },
+    "/open-apis/im/v1/messages/om-1/reactions/re-1": { payload: { code: 0, data: {} } },
+  });
+  const openApi = new FeishuOpenApi(transport);
+  const reactionId = await openApi.addReaction({
+    accessToken: "t-1",
+    messageId: "om-1",
+    emojiType: "Typing",
+  });
+  expect(reactionId).toBe("re-1");
+  expect(requests[0]!.body).toEqual({ reaction_type: { emoji_type: "Typing" } });
+  await openApi.removeReaction({
+    accessToken: "t-1",
+    messageId: "om-1",
+    reactionId: "re-1",
+  });
+  expect(requests[1]!.method).toBe("DELETE");
+});
+
+class FakeWsClient implements FeishuWsClient {
+  started = false;
+  closed = false;
+  current: FeishuConnectionState = "idle";
+
+  async start(): Promise<void> {
+    this.started = true;
+    this.current = "connected";
+  }
+
+  close(): void {
+    this.closed = true;
+    this.current = "idle";
+  }
+
+  state(): FeishuConnectionState {
+    return this.current;
+  }
+}
+
+const connection: ChannelConnection = {
+  connectionId: "f1",
+  provider: "feishu",
+  displayName: "Feishu A",
+  clientId: "app-id",
+  robotCode: "app-id",
+  secretRef: "feishu/f1",
+  secretGeneration: 1,
+  enabled: true,
+  revision: 1,
+  healthState: "stopped",
+  healthDetail: "",
+  defaultAgentId: null,
+  streamingCardTemplateId: "cardkit",
+  streamingCardContentKey: "content",
+  reactionEmoji: "Typing",
+};
+
+const target = {
+  connectionId: "f1",
+  conversationId: "oc-1",
+  conversationKind: "group" as const,
+  senderId: "ou-sender",
+  inboundTransportEventId: "om-1",
+};
+
+function fakeFeishuOpenApi(
+  overrides: Partial<FeishuOpenApiPort> = {},
+): FeishuOpenApiPort {
+  return {
+    sendMessage: async () => "om-send",
+    addReaction: async () => "re-1",
+    removeReaction: async () => {},
+    createCard: async () => "card-1",
+    deliverCard: async () => "om-card",
+    updateCardContent: async () => {},
+    finishCard: async () => {},
+    ...overrides,
+  };
+}
+
+interface AdapterHarness {
+  adapter: FeishuAdapter;
+  client: FakeWsClient;
+  accepted: ChannelEvent[];
+  tokenRequests: unknown[];
+  deliver: (data: unknown) => Promise<void>;
+  setNow: (value: number) => void;
+}
+
+function harness(
+  openApi: Partial<FeishuOpenApiPort> = {},
+  expiresInSeconds = 7_200,
+): AdapterHarness {
+  const client = new FakeWsClient();
+  const accepted: ChannelEvent[] = [];
+  const tokenRequests: unknown[] = [];
+  let handler: FeishuMessageHandler = async () => {};
+  let nowMs = RECEIVED_AT;
+  const adapter = new FeishuAdapter({
+    credentials: {
+      getDingTalkSecret: () => ({ value: "app-secret", generation: 1 }),
+    },
+    acceptInbound: async (event) => {
+      accepted.push(event);
+      return { inboxId: "inbox-1", duplicate: false };
+    },
+    openApi: fakeFeishuOpenApi(openApi),
+    clientFactory: (_connection, _secret, onMessage) => {
+      handler = onMessage;
+      return client;
+    },
+    tokenFetcher: async (input) => {
+      tokenRequests.push(input);
+      return { value: "tenant-token", expiresInSeconds };
+    },
+    now: () => nowMs,
+  });
+  return {
+    adapter,
+    client,
+    accepted,
+    tokenRequests,
+    deliver: (data) => handler(data),
+    setNow: (value) => {
+      nowMs = value;
+    },
+  };
+}
+
+test("connects, accepts inbound events, and mirrors the socket state", async () => {
+  const h = harness();
+  await h.adapter.connect(connection);
+  expect(h.client.started).toBe(true);
+  expect(h.adapter.health("f1").state).toBe("ready");
+  await h.deliver(inboundText());
+  expect(h.accepted).toHaveLength(1);
+  expect(h.accepted[0]!.text).toBe("帮我总结一下");
+  h.client.current = "reconnecting";
+  expect(h.adapter.health("f1")).toMatchObject({
+    state: "connecting",
+    detail: "reconnecting",
+  });
+  h.client.current = "failed";
+  expect(h.adapter.health("f1").state).toBe("degraded");
+  await h.adapter.disconnect("f1");
+  expect(h.client.closed).toBe(true);
+  expect(h.adapter.health("f1").state).toBe("stopped");
+});
+
+test("rejects foreign providers and credential generation mismatches", async () => {
+  const h = harness();
+  await expect(
+    h.adapter.connect({ ...connection, provider: "dingtalk" }),
+  ).rejects.toThrow("unsupported channel provider");
+  await expect(
+    h.adapter.connect({ ...connection, secretGeneration: 2 }),
+  ).rejects.toThrow("credential generation mismatch");
+});
+
+test("caches the tenant token until the refresh margin lapses", async () => {
+  const sends: unknown[] = [];
+  const h = harness({
+    sendMessage: async (input) => {
+      sends.push(input);
+      return "om-send";
+    },
+  });
+  await h.adapter.connect(connection);
+  await h.adapter.send(target, { format: "text", text: "一" });
+  await h.adapter.send(target, { format: "text", text: "二" });
+  expect(h.tokenRequests).toHaveLength(1);
+  expect(h.tokenRequests[0]).toEqual({ appId: "app-id", appSecret: "app-secret" });
+  expect(sends[0]).toMatchObject({
+    accessToken: "tenant-token",
+    receiveId: "oc-1",
+    receiveIdType: "chat_id",
+  });
+  // 7200s lifetime minus the 5-minute margin.
+  h.setNow(RECEIVED_AT + 6_900_001);
+  await h.adapter.send(target, { format: "text", text: "三" });
+  expect(h.tokenRequests).toHaveLength(2);
+});
+
+test("wraps send failures with the delivery classification and redacts secrets", async () => {
+  const h = harness({
+    sendMessage: async () => {
+      throw new FeishuDeliveryError("permanent", "bad receive_id app-secret leaked");
+    },
+  });
+  await h.adapter.connect(connection);
+  let failure: unknown = null;
+  try {
+    await h.adapter.send(target, { format: "text", text: "x" });
+  } catch (error) {
+    failure = error;
+  }
+  expect(failure).toBeInstanceOf(ChannelSendError);
+  expect((failure as ChannelSendError).classification).toBe("permanent");
+  expect((failure as ChannelSendError).message).not.toContain("app-secret");
+});
+
+test("remembers reaction ids and treats unknown removals as settled", async () => {
+  const added: unknown[] = [];
+  const removed: unknown[] = [];
+  const h = harness({
+    addReaction: async (input) => {
+      added.push(input);
+      return "re-9";
+    },
+    removeReaction: async (input) => {
+      removed.push(input);
+    },
+  });
+  await h.adapter.connect(connection);
+  await h.adapter.removeReaction(target);
+  expect(removed).toHaveLength(0);
+  await h.adapter.react(target);
+  expect(added[0]).toMatchObject({ messageId: "om-1", emojiType: "Typing" });
+  await h.adapter.removeReaction(target);
+  expect(removed[0]).toMatchObject({ messageId: "om-1", reactionId: "re-9" });
+  await h.adapter.removeReaction(target);
+  expect(removed).toHaveLength(1);
+});
+
+test("streams over cardkit with monotonic sequences and final settlement", async () => {
+  const updates: Array<{ sequence: number; content: string; operationId: string }> = [];
+  const finishes: Array<{ sequence: number; content: string; operationId: string }> = [];
+  const delivered: unknown[] = [];
+  const h = harness({
+    deliverCard: async (input) => {
+      delivered.push(input);
+      return "om-card";
+    },
+    updateCardContent: async (input) => {
+      updates.push(input);
+    },
+    finishCard: async (input) => {
+      finishes.push(input);
+    },
+  });
+  await h.adapter.connect(connection);
+  await h.adapter.startStream({
+    target,
+    streamId: "stream-1",
+    templateId: "cardkit",
+    contentKey: "content",
+    content: "…",
+  });
+  expect(delivered[0]).toMatchObject({ receiveId: "oc-1", receiveIdType: "chat_id" });
+  await h.adapter.updateStream({
+    connectionId: "f1",
+    streamId: "stream-1",
+    operationId: "op-1",
+    contentKey: "content",
+    content: "部分",
+    full: true,
+    final: false,
+    error: false,
+  });
+  await h.adapter.updateStream({
+    connectionId: "f1",
+    streamId: "stream-1",
+    operationId: "op-2",
+    contentKey: "content",
+    content: "完整回答",
+    full: true,
+    final: true,
+    error: false,
+  });
+  expect(updates.map((item) => item.sequence)).toEqual([1, 2]);
+  expect(finishes).toEqual([
+    { accessToken: "tenant-token", cardId: "card-1", content: "完整回答", sequence: 3, operationId: "op-2-final" },
+  ]);
+  await expect(
+    h.adapter.updateStream({
+      connectionId: "f1",
+      streamId: "stream-1",
+      operationId: "op-3",
+      contentKey: "content",
+      content: "x",
+      full: true,
+      final: false,
+      error: false,
+    }),
+  ).rejects.toThrow("is not active");
+});
+
+test("verifies the stream template against the connection configuration", async () => {
+  const h = harness();
+  await h.adapter.connect(connection);
+  await expect(
+    h.adapter.startStream({
+      target,
+      streamId: "stream-1",
+      templateId: "other-template",
+      contentKey: "content",
+      content: "…",
+    }),
+  ).rejects.toThrow("configuration mismatch");
+});
+
+test("advertises capabilities from the connection configuration", async () => {
+  const h = harness();
+  await h.adapter.connect(connection);
+  expect(h.adapter.capabilities("f1")).toEqual({
+    reaction: true,
+    streamingMessage: true,
+    directSend: true,
+  });
+  expect(h.adapter.capabilities("unknown").reaction).toBe(false);
+});
