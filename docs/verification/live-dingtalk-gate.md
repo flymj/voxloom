@@ -1,12 +1,12 @@
 # VoxLoom live DingTalk Slice 4 gate
 
 This interactive gate verifies the real direct-message lifecycle plus one
-bound group's coding flow: automatic direct binding, native 👀 reaction, one
-incrementally updated AI card, callback replay, process restart, group
-discovery/binding, task attribution, foreground responsiveness during coding,
-and a terminal proactive direct notification. It writes a redacted owner-only
-`voxloom.dingtalk-live.v3` receipt under `docs/verification/`, ready for review
-and an explicit commit after sensitive-field inspection.
+bound group's background coding flow: immediate knowledge answers, structured
+task acknowledgement, same-group responsiveness, group completion summary,
+direct completion detail, callback replay, and reconnect recovery. It writes a
+redacted owner-only `voxloom.dingtalk-live.v4` receipt under
+`docs/verification/`, ready for review and an explicit commit after
+sensitive-field inspection.
 
 The receipt keeps only SHA-256 identities, booleans, observations, and counts.
 It never records Client ID, ClientSecret, Robot Code, access tokens, WebSocket
@@ -27,8 +27,9 @@ answers.
 4. Prepare a private directory containing valid Runtime
    `runtime-models.json` and `runtime-credentials.json`. The gate uses the first
    configured model ID in sorted order.
-5. Prepare a disposable, pre-authorized repository for the coding step. Do not
-   point the live gate at an unrelated production checkout.
+5. Prepare a disposable, pre-authorized repository and a specific change that
+   can produce a real commit or pull request. Do not point the live gate at an
+   unrelated production checkout.
 6. Prepare a dedicated DingTalk test group. The same human operator who sends
    the coding request must be able to receive a proactive robot direct message.
 7. Provide protected inputs. Do not put ClientSecret in a command argument or
@@ -42,7 +43,12 @@ answers.
    export VOXLOOM_DINGTALK_CARD_TEMPLATE_ID='...'
    export VOXLOOM_RUNTIME_CONFIG_DIR='/private/path/to/runtime-config'
    export VOXLOOM_LIVE_CODING_WORKSPACE='/private/path/to/disposable-test-repository'
+   export VOXLOOM_LIVE_CODING_REQUEST='完成约定的小改动，验证并提交；返回 commit 或 PR 标识'
+   export VOXLOOM_LIVE_GATE_AUTHORIZED='yes'
    ```
+
+   Set the authorization flag only after the operator has explicitly approved
+   real DingTalk messages and repository changes for this run.
 
 ## Run
 
@@ -76,14 +82,22 @@ Follow the prompts:
    runner binds the discovered group to the same Agent definition and the
    authorized coding workspace, producing an independent installation.
 7. Send the exact coding request shown by the runner. The runner requires a
-   durable task whose installation, source inbox, actor, request, and request
-   digest are present in that group's private workspace.
+   protocol-v2 background task whose installation, source inbox, actor,
+   structured intention, steps, and request digest are present in that group's
+   private workspace. Confirm that the group acknowledgement restates the
+   intention, lists preliminary steps, and releases the conversation.
 8. While that task is still running, send the requested normal group question.
    The runner compares durable completion times and requires the foreground
    reply to complete no later than the coding task.
-9. Wait for the task to settle. The runner requires a delivered proactive
-   direct notification with a provider receipt, and the operator separately
-   confirms that the originating user saw it.
+9. Wait for the task to settle. The runner requires independently delivered
+   group-summary and originator-direct effects. Confirm both visible messages,
+   then paste the real commit SHA or PR URL from the detailed result; only its
+   SHA-256 is stored in the receipt.
+10. Replay the exact coding callback with the original `msgId`. The runner
+    requires one unchanged task and unchanged delivery effects; confirm no
+    acknowledgement or completion message was duplicated.
+11. Let the runner reconnect once more. It verifies that the terminal task and
+    all delivery receipts remain unchanged.
 
 The gate passes only when every automated fact is true and every required
 visible observation is `yes`. `skip` is recorded as `not_observed` and fails the
@@ -94,9 +108,9 @@ receipt rather than being silently treated as success.
 Automated fields prove durable application state. Operator fields prove visible
 DingTalk behavior. Neither substitutes for the other. The compiled smoke gate
 separately proves capability/authority separation, task isolation, foreground
-responsiveness, real Runtime submission reuse on lease recovery, notification
-recovery, seeded durable-run reconciliation in two executable invocations, and
-the absence of Python or sidecars.
+lease recovery into proactive delivery, protocol-v1 compatibility, seeded
+durable-run reconciliation in two executable invocations, and the absence of
+Python or sidecars.
 
 The organization-group proactive API used by VoxLoom has no documented native
 at-user field. The permanent-direct-failure fallback currently contains

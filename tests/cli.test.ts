@@ -886,6 +886,17 @@ test("doctor deep proves two isolated groups without live credentials", async ()
   expect(report.codingTaskIsolation).toBe("passed");
   expect(report.codingLeaseRecovery).toBe("passed");
   expect(report.codingNotificationRecovery).toBe("passed");
+  expect(report.codingForegroundRecovery).toBe("passed");
+  expect(report.codingProtocolCompatibility).toBe("passed");
+  expect(report.codingTaskDiagnostics).toMatchObject({
+    registrySchemaVersion: 17,
+    workspaceSchemaVersions: [],
+    schedulesWithoutTasks: { count: 0, ids: [] },
+    tasksWithoutSchedules: { count: 0, ids: [] },
+    effectsWithoutSchedules: { count: 0, ids: [] },
+    schedulesWithoutEffects: { count: 0, ids: [] },
+    blockedAfterAcceptance: { count: 0, ids: [] },
+  });
   expect(report.rebindTaskContinuity).toBe("passed");
   expect(report.restartSeededDurableRunRecovery).toBe("not_run");
   expect(report.runtimeMode).toBe("in_process");

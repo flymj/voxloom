@@ -146,6 +146,15 @@ assertCompiledProvenance(
   expectedVoxLoomRevision,
   expectedRuntimeRevision,
 );
+const codingTaskDiagnostics = report.codingTaskDiagnostics as
+  | Record<string, unknown>
+  | undefined;
+const diagnosticSetIsEmpty = (key: string): boolean => {
+  const value = codingTaskDiagnostics?.[key] as
+    | { count?: unknown; ids?: unknown }
+    | undefined;
+  return value?.count === 0 && Array.isArray(value.ids) && value.ids.length === 0;
+};
 const runRestartPhase = (phase: "prepare" | "resume"): Record<string, unknown> => {
   const result = Bun.spawnSync(
     [binary, "--data-dir", join(root, "data"), "doctor", "--deep", "--json"],
@@ -186,6 +195,16 @@ if (
   report.codingTaskIsolation !== "passed" ||
   report.codingLeaseRecovery !== "passed" ||
   report.codingNotificationRecovery !== "passed" ||
+  report.codingForegroundRecovery !== "passed" ||
+  report.codingProtocolCompatibility !== "passed" ||
+  codingTaskDiagnostics?.registrySchemaVersion !== 17 ||
+  !Array.isArray(codingTaskDiagnostics.workspaceSchemaVersions) ||
+  codingTaskDiagnostics.workspaceSchemaVersions.length !== 0 ||
+  !diagnosticSetIsEmpty("schedulesWithoutTasks") ||
+  !diagnosticSetIsEmpty("tasksWithoutSchedules") ||
+  !diagnosticSetIsEmpty("effectsWithoutSchedules") ||
+  !diagnosticSetIsEmpty("schedulesWithoutEffects") ||
+  !diagnosticSetIsEmpty("blockedAfterAcceptance") ||
   report.rebindTaskContinuity !== "passed" ||
   report.restartSeededDurableRunRecovery !== "not_run" ||
   preparedRestart.restartFixturePrepared !== "passed" ||
@@ -226,6 +245,8 @@ let consoleEvidence: {
   htmlLoaded: boolean;
   localizedWorkbench: boolean;
   apiAuthenticated: boolean;
+  createdCodingExecutionMode: "foreground";
+  updatedCodingExecutionMode: "background";
   createdRevision: number;
   updatedRevision: number;
 };
@@ -276,15 +297,18 @@ try {
       modelId: "fixture:model",
       instructions: "Verify the embedded administration console.",
       capabilityPacks: ["assistant", "coding"],
+      codingExecutionMode: "foreground",
     }),
   });
   const created = await createdResponse.json() as {
     agentId?: unknown;
+    codingExecutionMode?: unknown;
     revision?: unknown;
   };
   if (
     createdResponse.status !== 201 ||
     typeof created.agentId !== "string" ||
+    created.codingExecutionMode !== "foreground" ||
     typeof created.revision !== "number"
   ) {
     throw new Error("compiled console Agent creation failed");
@@ -297,16 +321,19 @@ try {
       body: JSON.stringify({
         expectedRevision: created.revision,
         displayName: "Compiled Console Agent Updated",
+        codingExecutionMode: "background",
       }),
     },
   );
   const updated = await updatedResponse.json() as {
     displayName?: unknown;
+    codingExecutionMode?: unknown;
     revision?: unknown;
   };
   if (
     updatedResponse.status !== 200 ||
     updated.displayName !== "Compiled Console Agent Updated" ||
+    updated.codingExecutionMode !== "background" ||
     updated.revision !== created.revision + 1
   ) {
     throw new Error("compiled console revision update failed");
@@ -326,6 +353,8 @@ try {
     htmlLoaded: true,
     localizedWorkbench: true,
     apiAuthenticated: true,
+    createdCodingExecutionMode: "foreground",
+    updatedCodingExecutionMode: "background",
     createdRevision: created.revision,
     updatedRevision: updated.revision,
   };

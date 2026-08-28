@@ -41,7 +41,7 @@ interface DirectProbe {
 }
 
 interface LiveReceipt {
-  schemaVersion: "voxloom.dingtalk-live.v3";
+  schemaVersion: "voxloom.dingtalk-live.v4";
   startedAt: string;
   completedAt: string;
   binarySha256: string;
@@ -61,6 +61,7 @@ interface LiveReceipt {
     groupConversationSha256: string;
     groupInstallationSha256: string;
     codingTaskSha256: string;
+    codingDeliveryRefSha256: string;
   };
   automated: {
     streamConnected: boolean;
@@ -72,8 +73,15 @@ interface LiveReceipt {
     restartPreservedDirectBinding: boolean;
     groupBoundToCodingAgent: boolean;
     codingTaskAttributed: boolean;
-    foregroundResponsiveWhileCodingActive: boolean;
-    terminalDirectNotificationPersisted: boolean;
+    knowledgeQuestionAnsweredForeground: boolean;
+    backgroundBriefPersisted: boolean;
+    backgroundAcceptancePersisted: boolean;
+    sameGroupResponsiveWhileCodingActive: boolean;
+    terminalGroupSummaryPersisted: boolean;
+    terminalDirectDetailPersisted: boolean;
+    deliveryReferencePresent: boolean;
+    codingReplaySingleTask: boolean;
+    codingReconnectNoDuplicateDelivery: boolean;
   };
   operatorObserved: {
     reactionAppeared: Observation;
@@ -82,8 +90,12 @@ interface LiveReceipt {
     terminalAnswerCorrect: Observation;
     duplicateProducedNoSecondReply: Observation;
     postRestartReply: Observation;
-    foregroundReplyDuringCoding: Observation;
-    completionDirectMessage: Observation;
+    knowledgeAnsweredInCurrentConversation: Observation;
+    backgroundAcknowledgement: Observation;
+    sameGroupReplyDuringCoding: Observation;
+    groupCompletionSummary: Observation;
+    directDetailWithCommitOrPr: Observation;
+    codingReplayNoDuplicateMessages: Observation;
   };
   groupFallback: {
     status: "not_run" | "passed" | "failed";
@@ -96,6 +108,8 @@ interface LiveReceipt {
     totalRunsBeforeRestart: number;
     totalRunsAfterRestart: number;
     totalRunsAfterSecondMessage: number;
+    codingTaskCountBeforeReplay: number;
+    codingTaskCountAfterReplay: number;
   };
   status: "passed" | "failed";
 }
@@ -122,6 +136,17 @@ interface TaskDetail {
     request: string;
     requestDigest: string;
     status: string;
+    executionMode: string;
+    messageProtocolVersion: number;
+    completionDelivery: string;
+    taskBrief: {
+      schemaVersion: string;
+      intention: string;
+      steps: string[];
+      deliverables: string[];
+      source: string;
+    };
+    resultText: string;
     completedAt: number | null;
   };
   notification: {
@@ -129,6 +154,14 @@ interface TaskDetail {
     targetKind: string;
     providerReceipt: string;
   } | null;
+  messageEffects: Array<{
+    kind: "acceptance" | "completion_group" | "completion_direct";
+    state: string;
+    attemptCount: number;
+    providerReceipt: string;
+    contentDigest: string;
+    schedule: { status: string } | null;
+  }>;
 }
 
 function requiredEnvironment(name: string): string {
@@ -404,6 +437,42 @@ function sameFirstMessage(left: DirectProbe, right: DirectProbe): boolean {
   );
 }
 
+function deliveredEffect(
+  detail: TaskDetail,
+  kind: "acceptance" | "completion_group" | "completion_direct",
+) {
+  return detail.messageEffects.find(
+    (effect) =>
+      effect.kind === kind &&
+      effect.state === "delivered" &&
+      effect.schedule?.status === "completed" &&
+      effect.providerReceipt !== "" &&
+      effect.contentDigest !== "",
+  );
+}
+
+function deliveryFingerprint(detail: TaskDetail): string {
+  return sha256(
+    JSON.stringify(
+      detail.messageEffects
+        .map((effect) => ({
+          kind: effect.kind,
+          state: effect.state,
+          attemptCount: effect.attemptCount,
+          providerReceipt: effect.providerReceipt,
+          contentDigest: effect.contentDigest,
+          scheduleStatus: effect.schedule?.status ?? "missing",
+        }))
+        .sort((left, right) => left.kind.localeCompare(right.kind)),
+    ),
+  );
+}
+
+if ((process.env.VOXLOOM_LIVE_GATE_AUTHORIZED ?? "").trim() !== "yes") {
+  throw new Error(
+    "set VOXLOOM_LIVE_GATE_AUTHORIZED=yes only after explicitly authorizing real DingTalk messages and repository changes",
+  );
+}
 const clientId = requiredEnvironment("VOXLOOM_DINGTALK_CLIENT_ID");
 const clientSecret = requiredEnvironment("VOXLOOM_DINGTALK_CLIENT_SECRET");
 const robotCode = requiredEnvironment("VOXLOOM_DINGTALK_ROBOT_CODE");
@@ -414,6 +483,7 @@ const runtimeConfigDir = requiredEnvironment("VOXLOOM_RUNTIME_CONFIG_DIR");
 const codingWorkspaceRoot = requiredEnvironment(
   "VOXLOOM_LIVE_CODING_WORKSPACE",
 );
+const codingRequest = requiredEnvironment("VOXLOOM_LIVE_CODING_REQUEST");
 if (!existsSync(codingWorkspaceRoot)) {
   throw new Error("VOXLOOM_LIVE_CODING_WORKSPACE does not exist");
 }
@@ -452,7 +522,7 @@ if (git.exitCode !== 0) throw new Error("cannot resolve VoxLoom git revision");
 const expectedVoxloomGitSha = new TextDecoder().decode(git.stdout).trim();
 const startedAt = new Date().toISOString();
 const receipt: LiveReceipt = {
-  schemaVersion: "voxloom.dingtalk-live.v3",
+  schemaVersion: "voxloom.dingtalk-live.v4",
   startedAt,
   completedAt: startedAt,
   binarySha256: sha256(readFileSync(binary)),
@@ -472,6 +542,7 @@ const receipt: LiveReceipt = {
     groupConversationSha256: "",
     groupInstallationSha256: "",
     codingTaskSha256: "",
+    codingDeliveryRefSha256: "",
   },
   automated: {
     streamConnected: false,
@@ -483,8 +554,15 @@ const receipt: LiveReceipt = {
     restartPreservedDirectBinding: false,
     groupBoundToCodingAgent: false,
     codingTaskAttributed: false,
-    foregroundResponsiveWhileCodingActive: false,
-    terminalDirectNotificationPersisted: false,
+    knowledgeQuestionAnsweredForeground: false,
+    backgroundBriefPersisted: false,
+    backgroundAcceptancePersisted: false,
+    sameGroupResponsiveWhileCodingActive: false,
+    terminalGroupSummaryPersisted: false,
+    terminalDirectDetailPersisted: false,
+    deliveryReferencePresent: false,
+    codingReplaySingleTask: false,
+    codingReconnectNoDuplicateDelivery: false,
   },
   operatorObserved: {
     reactionAppeared: "not_observed",
@@ -493,8 +571,12 @@ const receipt: LiveReceipt = {
     terminalAnswerCorrect: "not_observed",
     duplicateProducedNoSecondReply: "not_observed",
     postRestartReply: "not_observed",
-    foregroundReplyDuringCoding: "not_observed",
-    completionDirectMessage: "not_observed",
+    knowledgeAnsweredInCurrentConversation: "not_observed",
+    backgroundAcknowledgement: "not_observed",
+    sameGroupReplyDuringCoding: "not_observed",
+    groupCompletionSummary: "not_observed",
+    directDetailWithCommitOrPr: "not_observed",
+    codingReplayNoDuplicateMessages: "not_observed",
   },
   groupFallback: {
     status: "not_run",
@@ -507,6 +589,8 @@ const receipt: LiveReceipt = {
     totalRunsBeforeRestart: 0,
     totalRunsAfterRestart: 0,
     totalRunsAfterSecondMessage: 0,
+    codingTaskCountBeforeReplay: 0,
+    codingTaskCountAfterReplay: 0,
   },
   status: "failed",
 };
@@ -541,6 +625,8 @@ try {
     "用中文简短回答，并以“VoxLoom：”开头。",
     "--capabilities",
     "assistant,coding",
+    "--coding-execution-mode",
+    "background",
   ]) as { agentId: string };
   const codingWorkspace = runJson(binary, dataDir, [
     "coding-workspace",
@@ -631,6 +717,7 @@ try {
     groupConversationSha256: "",
     groupInstallationSha256: "",
     codingTaskSha256: "",
+    codingDeliveryRefSha256: "",
   };
   receipt.automated.directAutoBoundToDefaultAgent =
     first.agentId === agent.agentId &&
@@ -649,6 +736,10 @@ try {
     first.resultText !== "" &&
     first.resultText === first.content &&
     first.contentDigest === `sha256:${sha256(first.content)}`;
+  receipt.automated.knowledgeQuestionAnsweredForeground =
+    first.runStatus === "completed" &&
+    first.resultText !== "" &&
+    tasksForInstallation(binary, dataDir, first.installationId).length === 0;
   receipt.counters.firstMessageRunCount = first.runCount;
   receipt.counters.duplicateDeliveriesBeforeReplay = first.duplicateCount;
 
@@ -666,6 +757,10 @@ try {
   );
   receipt.operatorObserved.terminalAnswerCorrect = await observe(
     "最终内容是否完整，并以“VoxLoom：”开头？",
+    prompt,
+  );
+  receipt.operatorObserved.knowledgeAnsweredInCurrentConversation = await observe(
+    "这条知识问答是否当场回答，且没有显示为后台编程任务？",
     prompt,
   );
 
@@ -770,8 +865,6 @@ try {
     groupInstallation.agentId === agent.agentId &&
     groupInstallation.codingWorkspaceId === codingWorkspace.codingWorkspaceId;
 
-  const codingRequest =
-    "请检查测试仓库，运行完整验证并报告结果；这是 VoxLoom live coding gate。";
   console.log(`请在刚才的测试群里 @机器人 发送：${codingRequest}`);
   await prompt("编程请求已经发送后，按回车：");
   const admittedTask = await waitForTask(
@@ -782,12 +875,16 @@ try {
     60_000,
   );
   if (admittedTask === null) throw new Error("no coding task was admitted");
-  const admittedDetail = runJson(binary, dataDir, [
-    "task",
-    "show",
-    "--task",
+  const admittedDetail = await waitForTaskDetail(
+    binary,
+    dataDir,
     admittedTask.taskId,
-  ]) as TaskDetail;
+    (detail) => deliveredEffect(detail, "acceptance") !== undefined,
+    60_000,
+  );
+  if (admittedDetail === null) {
+    throw new Error("background task acknowledgement was not delivered");
+  }
   receipt.identities.codingTaskSha256 = sha256(admittedTask.taskId);
   receipt.automated.codingTaskAttributed =
     admittedDetail.task.installationId === groupInstallation.installationId &&
@@ -795,6 +892,21 @@ try {
     admittedDetail.task.actorDisplayName !== "" &&
     admittedDetail.task.request === codingRequest &&
     admittedDetail.task.requestDigest !== "";
+  receipt.automated.backgroundBriefPersisted =
+    admittedDetail.task.executionMode === "background" &&
+    admittedDetail.task.messageProtocolVersion === 2 &&
+    admittedDetail.task.completionDelivery === "group_and_direct" &&
+    admittedDetail.task.taskBrief.schemaVersion ===
+      "voxloom.coding-task-brief.v1" &&
+    admittedDetail.task.taskBrief.intention.trim() !== "" &&
+    admittedDetail.task.taskBrief.steps.length >= 2 &&
+    admittedDetail.task.taskBrief.steps.length <= 5;
+  receipt.automated.backgroundAcceptancePersisted =
+    deliveredEffect(admittedDetail, "acceptance") !== undefined;
+  receipt.operatorObserved.backgroundAcknowledgement = await observe(
+    "群里是否先收到了一条确认消息，包含对任务意图的复述、初步步骤，并明确可以继续聊天？",
+    prompt,
+  );
 
   console.log(
     "请立即在同一群里再次 @机器人 发送：后台任务期间还能回答吗？并等待这条普通问答完成。",
@@ -811,7 +923,7 @@ try {
     );
     if (foregroundCompletedAt === null) await Bun.sleep(500);
   }
-  receipt.operatorObserved.foregroundReplyDuringCoding = await observe(
+  receipt.operatorObserved.sameGroupReplyDuringCoding = await observe(
     "普通问答是否在编程任务结束前通过同一张流式卡片完成？",
     prompt,
   );
@@ -821,25 +933,94 @@ try {
     dataDir,
     admittedTask.taskId,
     (detail) =>
-      ["completed", "failed", "cancelled"].includes(detail.task.status) &&
-      detail.notification?.state === "delivered",
+      detail.task.status === "completed" &&
+      deliveredEffect(detail, "completion_group") !== undefined &&
+      deliveredEffect(detail, "completion_direct") !== undefined,
     10 * 60_000,
   );
   if (terminalTask === null) {
-    throw new Error("coding task or its direct notification did not finish");
+    throw new Error("coding task or its group/direct completion did not finish");
   }
-  receipt.automated.foregroundResponsiveWhileCodingActive =
+  receipt.automated.sameGroupResponsiveWhileCodingActive =
     foregroundCompletedAt !== null &&
     terminalTask.task.completedAt !== null &&
     foregroundCompletedAt <= terminalTask.task.completedAt;
-  receipt.automated.terminalDirectNotificationPersisted =
-    terminalTask.notification?.state === "delivered" &&
-    terminalTask.notification.targetKind === "direct" &&
-    terminalTask.notification.providerReceipt !== "";
-  receipt.operatorObserved.completionDirectMessage = await observe(
-    "任务发起人是否在钉钉单聊中收到了任务完成、失败或取消提醒？",
+  receipt.automated.terminalGroupSummaryPersisted =
+    deliveredEffect(terminalTask, "completion_group") !== undefined;
+  receipt.automated.terminalDirectDetailPersisted =
+    deliveredEffect(terminalTask, "completion_direct") !== undefined;
+  receipt.operatorObserved.groupCompletionSummary = await observe(
+    "源群是否收到了一条带发起人归属的简短完成摘要？",
     prompt,
   );
+  receipt.operatorObserved.directDetailWithCommitOrPr = await observe(
+    "任务发起人是否在单聊中收到完整结果，其中包含真实 commit 或 PR 标识以及验证结果？",
+    prompt,
+  );
+  const deliveryReference = (
+    await prompt("请粘贴单聊结果中的真实 commit SHA 或 PR URL（仅保存哈希）：")
+  ).trim();
+  if (deliveryReference === "") {
+    throw new Error("a real commit or PR reference is required for the live gate");
+  }
+  receipt.identities.codingDeliveryRefSha256 = sha256(deliveryReference);
+  receipt.automated.deliveryReferencePresent =
+    terminalTask.task.resultText.includes(deliveryReference);
+
+  const deliveryBeforeReplay = deliveryFingerprint(terminalTask);
+  receipt.counters.codingTaskCountBeforeReplay = tasksForInstallation(
+    binary,
+    dataDir,
+    groupInstallation.installationId,
+  ).length;
+  console.log(
+    "请在钉钉 Stream 回调调试/重放工具中重放刚才的编程请求，必须保持原 msgId。",
+  );
+  await prompt("编程请求回调已重放并收到成功 ACK 后，按回车：");
+  await Bun.sleep(1_000);
+  const tasksAfterReplay = tasksForInstallation(
+    binary,
+    dataDir,
+    groupInstallation.installationId,
+  );
+  receipt.counters.codingTaskCountAfterReplay = tasksAfterReplay.length;
+  const afterCodingReplay = runJson(binary, dataDir, [
+    "task",
+    "show",
+    "--task",
+    admittedTask.taskId,
+  ]) as TaskDetail;
+  receipt.automated.codingReplaySingleTask =
+    tasksAfterReplay.length === receipt.counters.codingTaskCountBeforeReplay &&
+    tasksAfterReplay.filter((task) => task.taskId === admittedTask.taskId)
+      .length === 1 &&
+    deliveryFingerprint(afterCodingReplay) === deliveryBeforeReplay;
+  receipt.operatorObserved.codingReplayNoDuplicateMessages = await observe(
+    "重放编程请求后，群确认、群完成摘要和单聊详情是否都没有重复出现？",
+    prompt,
+  );
+
+  await stopServe();
+  startServe();
+  const codingReconnectReady = await waitForStatus(
+    binary,
+    dataDir,
+    connection.connectionId,
+    "ready",
+    60_000,
+  );
+  await Bun.sleep(1_000);
+  const afterCodingReconnect = runJson(binary, dataDir, [
+    "task",
+    "show",
+    "--task",
+    admittedTask.taskId,
+  ]) as TaskDetail;
+  receipt.automated.codingReconnectNoDuplicateDelivery =
+    codingReconnectReady &&
+    tasksForInstallation(binary, dataDir, groupInstallation.installationId)
+      .length === receipt.counters.codingTaskCountBeforeReplay &&
+    deliveryFingerprint(afterCodingReconnect) === deliveryBeforeReplay;
 
   const automatedPassed = Object.values(receipt.automated).every(Boolean);
   const observedPassed = Object.values(receipt.operatorObserved).every(

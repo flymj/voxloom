@@ -11,9 +11,11 @@ import { join } from "node:path";
 
 import { resolvePaths, type VoxLoomPaths } from "../src/config/paths.ts";
 import {
+  inspectCodingTaskDiagnostics,
   inspectConnectionReadiness,
   inspectWorkspaceSummary,
 } from "../src/doctor.ts";
+import { CodingTaskService } from "../src/coding/task-service.ts";
 import { CredentialStore } from "../src/secrets/credential-store.ts";
 import { Registry } from "../src/storage/registry.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
@@ -270,6 +272,178 @@ test("workspace diagnostics expose only aggregate counts and release digests", (
     expect(serialized).not.toContain("sensitive-build");
     expect(serialized).not.toContain(value.paths.workspacesDir);
   } finally {
+    value.registry.close();
+  }
+});
+
+test("coding task diagnostics report schema and stranded ids without task content", () => {
+  const value = fixture();
+  const manager = new WorkspaceManager(value.paths.workspacesDir);
+  try {
+    const agent = value.registry.createAgent({
+      displayName: "Sensitive Builder",
+      instructions: "Build.",
+      modelId: "fixture:model",
+      capabilityPacks: ["coding"],
+    });
+    addConnection(value, { connectionId: "coding-diagnostics" });
+    value.registry.discover({
+      provider: "dingtalk",
+      connectionId: "coding-diagnostics",
+      conversationId: "diagnostic-group",
+      conversationKind: "group",
+      displayName: "Diagnostic Group",
+      seenAt: 1,
+    });
+    const codingWorkspace = value.registry.createCodingWorkspace({
+      displayName: "Diagnostic repository",
+      rootPath: value.paths.root,
+    });
+    const installation = value.registry.bindGroup(
+      "coding-diagnostics",
+      "diagnostic-group",
+      agent.agentId,
+      null,
+      { codingWorkspaceId: codingWorkspace.codingWorkspaceId },
+    );
+    const accepted = (eventId: string, text: string) => {
+      const result = value.registry.acceptEvent({
+        provider: "dingtalk",
+        connectionId: "coding-diagnostics",
+        transportEventId: eventId,
+        conversationId: "diagnostic-group",
+        conversationKind: "group",
+        conversationTitle: "Diagnostic Group",
+        senderId: "sensitive-user",
+        senderDisplayName: "Sensitive User",
+        mentioned: true,
+        messageType: "text",
+        text,
+        occurredAt: 10,
+        receivedAt: 10,
+      });
+      return value.registry.getInbox(result.inboxId)!;
+    };
+    const missingScheduleTask = new CodingTaskService(
+      { ensureCodingTaskSchedule() {} },
+      manager,
+    ).admit({
+      installation,
+      inbox: accepted("diagnostic-missing-schedule", "sensitive missing schedule request"),
+      agent,
+      codingWorkspace,
+      admittedAt: 20,
+    });
+    const store = manager.open(installation);
+    store.createCodingTaskMessageEffect({
+      taskId: missingScheduleTask.taskId,
+      kind: "acceptance",
+      state: "pending",
+      attemptCount: 0,
+      content: "sensitive acceptance content",
+      providerReceipt: "",
+      lastError: "",
+      revision: 1,
+      updatedAt: 20,
+    });
+
+    const scheduledTask = new CodingTaskService(
+      value.registry,
+      manager,
+    ).admit({
+      installation,
+      inbox: accepted("diagnostic-message-schedule", "sensitive scheduled request"),
+      agent,
+      codingWorkspace,
+      admittedAt: 21,
+    });
+    const acceptance = store.createCodingTaskMessageEffect({
+      taskId: scheduledTask.taskId,
+      kind: "acceptance",
+      state: "pending",
+      attemptCount: 0,
+      content: "sensitive delivered acceptance",
+      providerReceipt: "",
+      lastError: "",
+      revision: 1,
+      updatedAt: 21,
+    });
+    store.transitionCodingTaskMessageEffect({
+      taskId: scheduledTask.taskId,
+      kind: "acceptance",
+      expectedRevision: acceptance.revision,
+      expectedState: "pending",
+      nextState: "delivered",
+      attemptCount: 1,
+      providerReceipt: "receipt",
+      lastError: "",
+      updatedAt: 22,
+    });
+    store.createCodingTaskMessageEffect({
+      taskId: scheduledTask.taskId,
+      kind: "completion_group",
+      state: "pending",
+      attemptCount: 0,
+      content: "sensitive completion content",
+      providerReceipt: "",
+      lastError: "",
+      revision: 1,
+      updatedAt: 22,
+    });
+    value.registry.ensureCodingTaskMessageSchedule({
+      taskId: scheduledTask.taskId,
+      kind: "completion_group",
+      installationId: installation.installationId,
+      status: "blocked",
+      availableAt: 22,
+    });
+    value.registry.ensureCodingTaskMessageSchedule({
+      taskId: scheduledTask.taskId,
+      kind: "completion_direct",
+      installationId: installation.installationId,
+      status: "blocked",
+      availableAt: 22,
+    });
+    value.registry.ensureCodingTaskSchedule({
+      taskId: "orphan-global-task",
+      installationId: installation.installationId,
+      availableAt: 23,
+    });
+
+    const result = inspectCodingTaskDiagnostics(value.paths, value.registry);
+    expect(result.diagnostics).toMatchObject({
+      registrySchemaVersion: 17,
+      workspaceSchemaVersions: [5],
+      schedulesWithoutTasks: { count: 1, ids: ["orphan-global-task"] },
+      tasksWithoutSchedules: {
+        count: 1,
+        ids: [missingScheduleTask.taskId],
+      },
+      effectsWithoutSchedules: {
+        count: 2,
+        ids: [
+          `${missingScheduleTask.taskId}:acceptance`,
+          `${scheduledTask.taskId}:acceptance`,
+        ].sort(),
+      },
+      schedulesWithoutEffects: {
+        count: 1,
+        ids: [`${scheduledTask.taskId}:completion_direct`],
+      },
+      blockedAfterAcceptance: {
+        count: 2,
+        ids: [
+          `${scheduledTask.taskId}:completion_direct`,
+          `${scheduledTask.taskId}:completion_group`,
+        ],
+      },
+    });
+    const serialized = JSON.stringify(result);
+    expect(serialized).not.toContain("sensitive missing schedule request");
+    expect(serialized).not.toContain("sensitive acceptance content");
+    expect(serialized).not.toContain("Sensitive User");
+  } finally {
+    manager.close();
     value.registry.close();
   }
 });

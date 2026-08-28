@@ -54,6 +54,21 @@ export interface WorkspaceSummary {
   queryTraces: number;
 }
 
+export interface DiagnosticIds {
+  count: number;
+  ids: string[];
+}
+
+export interface CodingTaskDiagnostics {
+  registrySchemaVersion: number;
+  workspaceSchemaVersions: number[];
+  schedulesWithoutTasks: DiagnosticIds;
+  tasksWithoutSchedules: DiagnosticIds;
+  effectsWithoutSchedules: DiagnosticIds;
+  schedulesWithoutEffects: DiagnosticIds;
+  blockedAfterAcceptance: DiagnosticIds;
+}
+
 export interface DoctorReport {
   ok: boolean;
   binaryMode: string;
@@ -65,6 +80,7 @@ export interface DoctorReport {
   duplicateClientIdCount: number;
   enabledConnections: number;
   workspaceSummary: WorkspaceSummary;
+  codingTaskDiagnostics: CodingTaskDiagnostics;
   runtime: RuntimeIdentity | { unavailable: true };
   voxloomSourceRevision: string;
   voxloomSourceDirty: boolean;
@@ -93,6 +109,8 @@ export interface DoctorReport {
   codingTaskIsolation?: "passed" | "failed";
   codingLeaseRecovery?: "passed" | "failed";
   codingNotificationRecovery?: "passed" | "failed";
+  codingForegroundRecovery?: "passed" | "failed";
+  codingProtocolCompatibility?: "passed" | "failed";
   rebindTaskContinuity?: "passed" | "failed";
   restartFixturePrepared?: "passed" | "failed";
   restartSeededDurableRunRecovery?: "passed" | "failed" | "not_run";
@@ -160,6 +178,144 @@ export function inspectWorkspaceSummary(
     },
     issues,
   };
+}
+
+function diagnosticIds(values: Iterable<string>): DiagnosticIds {
+  const ids = [...new Set(values)].sort();
+  return { count: ids.length, ids };
+}
+
+export function inspectCodingTaskDiagnostics(
+  paths: VoxLoomPaths,
+  registry: Registry,
+): { diagnostics: CodingTaskDiagnostics; issues: string[] } {
+  const manager = new WorkspaceManager(paths.workspacesDir);
+  const workspaceSchemaVersions = new Set<number>();
+  const taskStores = new Map<
+    string,
+    {
+      installationId: string;
+      effects: Map<
+        "acceptance" | "completion_group" | "completion_direct",
+        "pending" | "delivering" | "retry" | "delivered" | "failed"
+      >;
+    }
+  >();
+  try {
+    for (const installation of registry.listInstallations()) {
+      const workspacePaths = resolveWorkspacePaths(
+        paths.workspacesDir,
+        installation.workspaceId,
+      );
+      if (!existsSync(workspacePaths.database)) continue;
+      const store = manager.open(installation);
+      workspaceSchemaVersions.add(store.identity().schemaVersion);
+      for (const task of store.listCodingTasks()) {
+        taskStores.set(task.taskId, {
+          installationId: installation.installationId,
+          effects: new Map(
+            store
+              .listCodingTaskMessageEffects(task.taskId)
+              .map((effect) => [effect.kind, effect.state]),
+          ),
+        });
+      }
+    }
+  } finally {
+    manager.close();
+  }
+
+  const schedulesWithoutTasks: string[] = [];
+  for (const schedule of registry.listCodingTaskSchedules()) {
+    const local = taskStores.get(schedule.taskId);
+    if (
+      local === undefined ||
+      local.installationId !== schedule.installationId
+    ) {
+      schedulesWithoutTasks.push(schedule.taskId);
+    }
+  }
+  const tasksWithoutSchedules: string[] = [];
+  const effectsWithoutSchedules: string[] = [];
+  const schedulesWithoutEffects: string[] = [];
+  const blockedAfterAcceptance: string[] = [];
+  const kinds = [
+    "acceptance",
+    "completion_group",
+    "completion_direct",
+  ] as const;
+  for (const [taskId, local] of taskStores) {
+    const taskSchedule = registry.getCodingTaskSchedule(taskId);
+    if (
+      taskSchedule === null ||
+      taskSchedule.installationId !== local.installationId
+    ) {
+      tasksWithoutSchedules.push(taskId);
+    }
+    const acceptanceEffect = local.effects.get("acceptance");
+    const acceptanceSchedule = registry.getCodingTaskMessageSchedule(
+      taskId,
+      "acceptance",
+    );
+    const acceptanceTerminal =
+      acceptanceEffect === "delivered" ||
+      acceptanceEffect === "failed" ||
+      acceptanceSchedule?.status === "completed" ||
+      acceptanceSchedule?.status === "failed";
+    for (const kind of kinds) {
+      const effect = local.effects.get(kind);
+      const schedule = registry.getCodingTaskMessageSchedule(taskId, kind);
+      const id = `${taskId}:${kind}`;
+      if (effect !== undefined && schedule === null) {
+        effectsWithoutSchedules.push(id);
+      }
+      if (schedule !== null && effect === undefined) {
+        schedulesWithoutEffects.push(id);
+      }
+      if (
+        kind !== "acceptance" &&
+        schedule?.status === "blocked" &&
+        acceptanceTerminal
+      ) {
+        blockedAfterAcceptance.push(id);
+      }
+    }
+  }
+  const diagnostics: CodingTaskDiagnostics = {
+    registrySchemaVersion: registry.schemaVersion(),
+    workspaceSchemaVersions: [...workspaceSchemaVersions].sort(
+      (left, right) => left - right,
+    ),
+    schedulesWithoutTasks: diagnosticIds(schedulesWithoutTasks),
+    tasksWithoutSchedules: diagnosticIds(tasksWithoutSchedules),
+    effectsWithoutSchedules: diagnosticIds(effectsWithoutSchedules),
+    schedulesWithoutEffects: diagnosticIds(schedulesWithoutEffects),
+    blockedAfterAcceptance: diagnosticIds(blockedAfterAcceptance),
+  };
+  const issues: string[] = [];
+  if (diagnostics.registrySchemaVersion !== 17) {
+    issues.push(
+      `unexpected Registry schema ${diagnostics.registrySchemaVersion}`,
+    );
+  }
+  if (
+    diagnostics.workspaceSchemaVersions.some((version) => version !== 5)
+  ) {
+    issues.push(
+      `unexpected workspace schemas ${diagnostics.workspaceSchemaVersions.join(",")}`,
+    );
+  }
+  const stranded = [
+    ["task schedules without workspace tasks", diagnostics.schedulesWithoutTasks],
+    ["workspace tasks without schedules", diagnostics.tasksWithoutSchedules],
+    ["message effects without schedules", diagnostics.effectsWithoutSchedules],
+    ["message schedules without effects", diagnostics.schedulesWithoutEffects],
+    ["blocked completions after terminal acceptance", diagnostics.blockedAfterAcceptance],
+  ] as const;
+  for (const [label, set] of stranded) {
+    if (set.count > 0) issues.push(`${label}: ${set.ids.join(",")}`);
+  }
+  return { diagnostics, issues };
 }
 
 type DoctorLifecyclePhase = "reaction" | "stream-start" | "reaction-remove" | "stream-update" | "stream-final";
@@ -440,6 +596,8 @@ interface DeepVerticalLoopResult {
   codingTaskIsolation: "passed";
   codingLeaseRecovery: "passed";
   codingNotificationRecovery: "passed";
+  codingForegroundRecovery: "passed";
+  codingProtocolCompatibility: "passed";
   rebindTaskContinuity: "passed";
 }
 
@@ -493,6 +651,8 @@ async function deepCodingChecks(input: {
   | "codingTaskIsolation"
   | "codingLeaseRecovery"
   | "codingNotificationRecovery"
+  | "codingForegroundRecovery"
+  | "codingProtocolCompatibility"
   | "rebindTaskContinuity"
 >> {
   const { root, registry, workspaces, runtime, connectionId } = input;
@@ -507,10 +667,19 @@ async function deepCodingChecks(input: {
     modelId: "fixture:model",
     capabilityPacks: ["assistant", "coding"],
   });
+  const foregroundCodingAgent = registry.createAgent({
+    displayName: "Doctor foreground coding capability",
+    instructions: "Build and verify in the current conversation.",
+    modelId: "fixture:model",
+    capabilityPacks: ["assistant", "coding"],
+    codingExecutionMode: "foreground",
+  });
   const codeRootA = join(root, "doctor-code-a");
   const codeRootB = join(root, "doctor-code-b");
+  const codeRootC = join(root, "doctor-code-c");
   mkdirSync(codeRootA, { recursive: true, mode: 0o700 });
   mkdirSync(codeRootB, { recursive: true, mode: 0o700 });
+  mkdirSync(codeRootC, { recursive: true, mode: 0o700 });
   const codingWorkspaceA = registry.createCodingWorkspace({
     displayName: "Doctor repository A",
     rootPath: codeRootA,
@@ -519,10 +688,15 @@ async function deepCodingChecks(input: {
     displayName: "Doctor repository B",
     rootPath: codeRootB,
   });
+  const codingWorkspaceC = registry.createCodingWorkspace({
+    displayName: "Doctor repository C",
+    rootPath: codeRootC,
+  });
   const install = (
     conversationId: string,
     codingWorkspaceId: string,
     seenAt: number,
+    agentId = codingAgent.agentId,
   ) => {
     registry.discover({
       provider: "dingtalk",
@@ -535,7 +709,7 @@ async function deepCodingChecks(input: {
     return registry.bindGroup(
       connectionId,
       conversationId,
-      codingAgent.agentId,
+      agentId,
       null,
       { codingWorkspaceId },
     );
@@ -549,6 +723,12 @@ async function deepCodingChecks(input: {
     "doctor-coding-group-b",
     codingWorkspaceB.codingWorkspaceId,
     10_001,
+  );
+  const installationC = install(
+    "doctor-coding-group-c",
+    codingWorkspaceC.codingWorkspaceId,
+    10_002,
+    foregroundCodingAgent.agentId,
   );
   const taskService = new CodingTaskService(registry, workspaces);
   let eventSequence = 0;
@@ -888,6 +1068,77 @@ async function deepCodingChecks(input: {
   await notificationScheduler.tick(30_212);
   await notificationScheduler.stop();
 
+  eventSequence += 1;
+  const foregroundTaskInbox = registry.acceptEvent({
+    provider: "dingtalk",
+    connectionId,
+    transportEventId: `doctor-coding-source-${eventSequence}`,
+    conversationId: installationC.conversationId,
+    conversationKind: "group",
+    conversationTitle: installationC.conversationId,
+    senderId: "doctor-foreground-recovery-user",
+    senderDisplayName: "Doctor foreground recovery user",
+    mentioned: true,
+    messageType: "text",
+    text: "doctor foreground recoverable task",
+    occurredAt: 40_000,
+    receivedAt: 40_000,
+  });
+  const foregroundAdmission = taskService.admitForIntake({
+    installation: installationC,
+    inbox: registry.getInbox(foregroundTaskInbox.inboxId)!,
+    agent: foregroundCodingAgent,
+    codingWorkspace: codingWorkspaceC,
+    brief: {
+      schemaVersion: "voxloom.coding-task-brief.v1",
+      intention: "recover one interrupted foreground task",
+      steps: ["resume the stable task", "finish and deliver proactively"],
+      deliverables: [],
+      source: "model",
+    },
+    backgroundAcknowledgement: "doctor background acknowledgement",
+    workerId: "doctor-crashed-foreground",
+    leaseMs: 10,
+    admittedAt: 40_000,
+  });
+  const foregroundSource = registry.claimInbox(
+    "doctor-coding-source",
+    40_000,
+    1_000,
+  );
+  if (foregroundSource?.inboxId !== foregroundTaskInbox.inboxId) {
+    throw new Error("doctor foreground recovery inbox was not claimable");
+  }
+  registry.completeInbox(foregroundTaskInbox.inboxId);
+  let foregroundRecoveryExecutions = 0;
+  const foregroundRecoveryScheduler = new CodingTaskScheduler({
+    registry,
+    workspaces,
+    executor: {
+      async execute() {
+        foregroundRecoveryExecutions += 1;
+        return {
+          status: "completed",
+          resultText: "doctor foreground recovery completed",
+          errorText: "",
+          integrationState: "completed",
+          completedAt: 40_012,
+        };
+      },
+    },
+    workerId: "doctor-foreground-recovery-scheduler",
+    leaseMs: 1_000,
+    now: () => 40_011,
+  });
+  await foregroundRecoveryScheduler.tick(40_011);
+  await foregroundRecoveryScheduler.stop();
+  const recoveredForegroundTask = workspaces
+    .open(installationC)
+    .getCodingTask(foregroundAdmission.task.taskId)!;
+  const recoveredForegroundEffects = workspaces
+    .open(installationC)
+    .listCodingTaskMessageEffects(foregroundAdmission.task.taskId);
+
   const installationBeforeRebind = registry.getInstallation(
     installationA.installationId,
   )!;
@@ -932,6 +1183,25 @@ async function deepCodingChecks(input: {
       workspaces
         .open(installationB)
         .getCodingTaskNotification(taskB.taskId)?.state === "delivered",
+    codingForegroundRecovery:
+      foregroundAdmission.disposition === "foreground_owned" &&
+      foregroundRecoveryExecutions === 1 &&
+      recoveredForegroundTask.status === "completed" &&
+      recoveredForegroundTask.completionDelivery === "proactive_required" &&
+      recoveredForegroundEffects.map((effect) => effect.kind).join(",") ===
+        "completion_group,completion_direct" &&
+      registry.getCodingTaskSchedule(foregroundAdmission.task.taskId)?.status ===
+        "completed",
+    codingProtocolCompatibility:
+      taskA.messageProtocolVersion === 1 &&
+      taskB.messageProtocolVersion === 1 &&
+      workspaces.open(installationA).listCodingTaskMessageEffects(taskA.taskId)
+          .length === 0 &&
+      workspaces.open(installationB).listCodingTaskMessageEffects(taskB.taskId)
+          .length === 0 &&
+      workspaces
+          .open(installationB)
+          .getCodingTaskNotification(taskB.taskId)?.state === "delivered",
     rebindTaskContinuity:
       rebound.workspaceId === installationBeforeRebind.workspaceId &&
       rebound.revision === installationBeforeRebind.revision + 1 &&
@@ -950,6 +1220,8 @@ async function deepCodingChecks(input: {
     codingTaskIsolation: "passed",
     codingLeaseRecovery: "passed",
     codingNotificationRecovery: "passed",
+    codingForegroundRecovery: "passed",
+    codingProtocolCompatibility: "passed",
     rebindTaskContinuity: "passed",
   };
 }
@@ -1560,6 +1832,8 @@ export async function runDoctor(
   const issues = [...connectionReadiness.issues];
   const workspaceInspection = inspectWorkspaceSummary(paths, registry);
   issues.push(...workspaceInspection.issues);
+  const codingTaskInspection = inspectCodingTaskDiagnostics(paths, registry);
+  issues.push(...codingTaskInspection.issues);
   const diagnosticSecrets = connectionReadiness.redactionValues;
 
   let credentialFileMode = "not_created";
@@ -1602,6 +1876,8 @@ export async function runDoctor(
   let codingTaskIsolation: DoctorReport["codingTaskIsolation"];
   let codingLeaseRecovery: DoctorReport["codingLeaseRecovery"];
   let codingNotificationRecovery: DoctorReport["codingNotificationRecovery"];
+  let codingForegroundRecovery: DoctorReport["codingForegroundRecovery"];
+  let codingProtocolCompatibility: DoctorReport["codingProtocolCompatibility"];
   let rebindTaskContinuity: DoctorReport["rebindTaskContinuity"];
   let restartFixturePrepared: DoctorReport["restartFixturePrepared"];
   let restartSeededDurableRunRecovery: DoctorReport["restartSeededDurableRunRecovery"];
@@ -1647,6 +1923,8 @@ export async function runDoctor(
       codingTaskIsolation = deepResult.codingTaskIsolation;
       codingLeaseRecovery = deepResult.codingLeaseRecovery;
       codingNotificationRecovery = deepResult.codingNotificationRecovery;
+      codingForegroundRecovery = deepResult.codingForegroundRecovery;
+      codingProtocolCompatibility = deepResult.codingProtocolCompatibility;
       rebindTaskContinuity = deepResult.rebindTaskContinuity;
     } catch (error) {
       runtimeOutputProjection = "failed";
@@ -1666,6 +1944,8 @@ export async function runDoctor(
       codingTaskIsolation = "failed";
       codingLeaseRecovery = "failed";
       codingNotificationRecovery = "failed";
+      codingForegroundRecovery = "failed";
+      codingProtocolCompatibility = "failed";
       rebindTaskContinuity = "failed";
       issues.push(
         `deep vertical loop failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -1698,6 +1978,7 @@ export async function runDoctor(
     duplicateClientIdCount: connectionReadiness.duplicateClientIdCount,
     enabledConnections: connectionReadiness.enabledConnections,
     workspaceSummary: workspaceInspection.summary,
+    codingTaskDiagnostics: codingTaskInspection.diagnostics,
     runtime,
     voxloomSourceRevision: BUILD_INFO.voxloomSourceRevision,
     voxloomSourceDirty: BUILD_INFO.voxloomSourceDirty,
@@ -1732,6 +2013,9 @@ export async function runDoctor(
       report.codingLeaseRecovery = codingLeaseRecovery ?? "failed";
       report.codingNotificationRecovery =
         codingNotificationRecovery ?? "failed";
+      report.codingForegroundRecovery = codingForegroundRecovery ?? "failed";
+      report.codingProtocolCompatibility =
+        codingProtocolCompatibility ?? "failed";
       report.rebindTaskContinuity = rebindTaskContinuity ?? "failed";
       report.restartSeededDurableRunRecovery = "not_run";
     } else if (restartPhase === "prepare") {
