@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 
 import { Dispatcher } from "../src/dispatch/dispatcher.ts";
 import { CodingTaskScheduler } from "../src/coding/task-scheduler.ts";
+import { CodingTaskService } from "../src/coding/task-service.ts";
 import { WorkspaceKnowledgeContext } from "../src/knowledge/context.ts";
 import { DynamicKnowledgeService } from "../src/knowledge/dynamic-service.ts";
 import { tokenize } from "../src/knowledge/tokenizer.ts";
@@ -205,6 +206,7 @@ test("capability routing admits coding-only work before acknowledging it", async
     taskBrief: fixture.runtime.preparationResult.status === "ready"
       ? fixture.runtime.preparationResult.brief
       : undefined,
+    messageProtocolVersion: 2,
     status: "queued",
   });
   expect(fixture.channel.sent[0]?.message.text).toContain("收到，任务已进入后台");
@@ -215,7 +217,62 @@ test("capability routing admits coding-only work before acknowledging it", async
     "1. 检查 README 和项目约定",
   );
   expect(fixture.channel.sent[0]?.message.text).toContain("预期交付：Commit");
+  expect(
+    fixture.workspaceManager
+      .open(installation)
+      .getCodingTaskMessageEffect(tasks[0]!.taskId, "acceptance"),
+  ).toMatchObject({ state: "delivered" });
+  expect(fixture.registry.count("outbound")).toBe(0);
   expect(fixture.registry.getInbox(inboxId)?.status).toBe("completed");
+});
+
+test("protocol-v1 admission replay keeps its legacy acknowledgement path", async () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind(
+    "group-a",
+    "Builder",
+    "Build and verify",
+    { capabilityPacks: ["coding"], codingWorkspace: true },
+  );
+  const inboxId = fixture.acceptMention(
+    "group-a",
+    "event-v1",
+    "请修改 README",
+  );
+  const inbox = fixture.registry.getInbox(inboxId)!;
+  const agent = fixture.registry.getAgent(installation.agentId)!;
+  const codingWorkspace = fixture.registry.getCodingWorkspace(
+    installation.codingWorkspaceId!,
+  )!;
+  const task = new CodingTaskService(
+    fixture.registry,
+    fixture.workspaceManager,
+  ).admit({
+    installation,
+    inbox,
+    agent,
+    codingWorkspace,
+    brief: {
+      schemaVersion: "voxloom.coding-task-brief.v1",
+      intention: "修改 README",
+      steps: ["完成修改并验证"],
+      deliverables: [],
+      source: "model",
+    },
+    admittedAt: 900,
+  });
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  expect(task.messageProtocolVersion).toBe(1);
+  expect(fixture.runtime.intentCalls).toHaveLength(0);
+  expect(fixture.channel.sent).toHaveLength(1);
+  expect(fixture.channel.sent[0]?.message.text).toContain("我的理解：修改 README");
+  expect(
+    fixture.workspaceManager
+      .open(installation)
+      .getCodingTaskMessageEffect(task.taskId, "acceptance"),
+  ).toBeNull();
 });
 
 test("coding task preparation may ask one clarification without creating work", async () => {

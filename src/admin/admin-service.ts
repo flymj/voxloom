@@ -938,6 +938,15 @@ export class AdminService {
       runs: context.store.listCodingTaskRuns(taskId),
       events: context.store.listCodingTaskEvents(taskId),
       notification: context.store.getCodingTaskNotification(taskId),
+      messageEffects: context.store.listCodingTaskMessageEffects(taskId).map(
+        (effect) => ({
+          ...effect,
+          schedule: this.#registry.getCodingTaskMessageSchedule(
+            taskId,
+            effect.kind,
+          ),
+        }),
+      ),
     };
   }
 

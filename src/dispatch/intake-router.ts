@@ -109,21 +109,29 @@ export class IntakeRouter {
     if (preparation.status === "clarification_required") {
       return { kind: "clarification", message: preparation.question };
     }
+    if (
+      inbox.event.conversationKind !== "group" &&
+      inbox.event.conversationKind !== "direct"
+    ) {
+      throw new Error("coding task source conversation is unsupported");
+    }
+    const acknowledgement = renderCodingTaskAcknowledgement(
+      preparation.brief,
+      inbox.event.conversationKind,
+    );
     const task = this.codingTasks.admit({
       installation,
       inbox,
       agent,
       codingWorkspace,
       brief: preparation.brief,
+      acknowledgement,
       admittedAt: now,
     });
     return {
       kind: "coding",
       task,
-      message: renderCodingTaskAcknowledgement(
-        task.taskBrief,
-        task.conversationKind,
-      ),
+      message: acknowledgement,
     };
   }
 }

@@ -18,6 +18,7 @@ import { IntegrationCoordinator } from "../src/coding/integration-coordinator.ts
 import {
   CodingNotificationScheduler,
   ensureCodingTaskNotification,
+  materializeCodingTaskCompletionEffects,
 } from "../src/coding/notification-service.ts";
 import {
   ChannelSendError,
@@ -205,6 +206,384 @@ test("keeps task content invisible across installation workspaces", () => {
   expect(second.workspaces.open(second.installation).listCodingTasks()).toEqual([]);
 });
 
+test("persists coding task message effects with optimistic transitions", () => {
+  const value = fixture("group-a");
+  const task = new CodingTaskService(value.registry, value.workspaces).admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    admittedAt: 20,
+  });
+  const store = value.workspaces.open(value.installation);
+  const created = store.createCodingTaskMessageEffect({
+    taskId: task.taskId,
+    kind: "acceptance",
+    state: "pending",
+    attemptCount: 0,
+    content: "收到，任务已进入后台。",
+    providerReceipt: "",
+    lastError: "",
+    revision: 1,
+    updatedAt: 20,
+  });
+
+  expect(created.contentDigest).toMatch(/^sha256:[0-9a-f]{64}$/);
+  expect(
+    store.createCodingTaskMessageEffect({
+      taskId: task.taskId,
+      kind: "acceptance",
+      state: "pending",
+      attemptCount: 0,
+      content: "收到，任务已进入后台。",
+      providerReceipt: "",
+      lastError: "",
+      revision: 1,
+      updatedAt: 20,
+    }),
+  ).toEqual(created);
+  const delivering = store.transitionCodingTaskMessageEffect({
+    taskId: task.taskId,
+    kind: "acceptance",
+    expectedRevision: 1,
+    expectedState: "pending",
+    nextState: "delivering",
+    attemptCount: 1,
+    providerReceipt: "",
+    lastError: "",
+    updatedAt: 21,
+  });
+  expect(delivering).toMatchObject({ state: "delivering", revision: 2 });
+  expect(() =>
+    store.transitionCodingTaskMessageEffect({
+      taskId: task.taskId,
+      kind: "acceptance",
+      expectedRevision: 1,
+      expectedState: "pending",
+      nextState: "failed",
+      attemptCount: 1,
+      providerReceipt: "",
+      lastError: "stale",
+      updatedAt: 22,
+    }),
+  ).toThrow("coding task message effect revision conflict");
+  expect(store.listCodingTaskMessageEffects(task.taskId)).toEqual([delivering]);
+});
+
+test("orders coding task message schedules after acceptance", () => {
+  const value = fixture("group-a");
+  const task = new CodingTaskService(value.registry, value.workspaces).admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    admittedAt: 20,
+  });
+  value.registry.ensureCodingTaskMessageSchedule({
+    taskId: task.taskId,
+    kind: "acceptance",
+    installationId: task.installationId,
+    status: "pending",
+    availableAt: 20,
+  });
+  for (const kind of ["completion_group", "completion_direct"] as const) {
+    value.registry.ensureCodingTaskMessageSchedule({
+      taskId: task.taskId,
+      kind,
+      installationId: task.installationId,
+      status: "blocked",
+      availableAt: 30,
+    });
+  }
+
+  expect(
+    value.registry.claimCodingTaskMessageFor(
+      task.taskId,
+      "acceptance",
+      "message-a",
+      20,
+      100,
+    ),
+  ).toMatchObject({ kind: "acceptance", status: "processing" });
+  value.registry.completeCodingTaskMessageSchedule(
+    task.taskId,
+    "acceptance",
+    "completed",
+    21,
+  );
+  expect(value.registry.releaseCodingTaskCompletionSchedules(task.taskId, 22)).toBe(2);
+  expect(
+    value.registry.claimCodingTaskMessage("message-b", 30, 100),
+  ).toMatchObject({ kind: "completion_group", status: "processing" });
+  value.registry.retryCodingTaskMessageSchedule(
+    task.taskId,
+    "completion_group",
+    40,
+  );
+  expect(
+    value.registry.claimCodingTaskMessageFor(
+      task.taskId,
+      "completion_group",
+      "message-c",
+      39,
+      100,
+    ),
+  ).toBeNull();
+  expect(
+    value.registry.claimCodingTaskMessageFor(
+      task.taskId,
+      "completion_group",
+      "message-c",
+      40,
+      100,
+    ),
+  ).toMatchObject({
+    kind: "completion_group",
+    status: "processing",
+    attemptCount: 2,
+  });
+  value.registry.completeCodingTaskMessageSchedule(
+    task.taskId,
+    "completion_group",
+    "completed",
+    41,
+  );
+  expect(
+    value.registry.getCodingTaskMessageSchedule(task.taskId, "completion_group"),
+  ).toMatchObject({ status: "completed" });
+});
+
+test("protocol-v2 background completion waits for acceptance then delivers group and direct", async () => {
+  const value = fixture("group-a");
+  const task = new CodingTaskService(value.registry, value.workspaces).admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    brief: {
+      schemaVersion: "voxloom.coding-task-brief.v1",
+      intention: "修改 README 并验证",
+      steps: ["修改 README", "运行测试"],
+      deliverables: ["Commit"],
+      source: "model",
+    },
+    acknowledgement: "收到，任务已进入后台。",
+    admittedAt: 20,
+  });
+  const store = value.workspaces.open(value.installation);
+  const completed = store.transitionCodingTask({
+    taskId: task.taskId,
+    expectedRevision: task.revision,
+    expectedStatus: "queued",
+    nextStatus: "completed",
+    updatedAt: 30,
+    eventType: "test.completed",
+    detail: {},
+    patch: {
+      resultText: "README 已更新。\n测试全部通过。",
+      integrationState: "completed",
+      completedAt: 30,
+    },
+  });
+  materializeCodingTaskCompletionEffects(value.registry, store, completed, 30);
+
+  expect(
+    value.registry.getCodingTaskMessageSchedule(task.taskId, "completion_group"),
+  ).toMatchObject({ status: "blocked" });
+  expect(
+    value.registry.getCodingTaskMessageSchedule(task.taskId, "completion_direct"),
+  ).toMatchObject({ status: "blocked" });
+
+  const sent: Array<{ target: MessageTarget; text: string }> = [];
+  const scheduler = new CodingNotificationScheduler({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    channels: {
+      health: () => ({ state: "ready", detail: "", updatedAt: 0 }),
+      send: async (target, message) => {
+        sent.push({ target, text: message.text });
+        return { providerMessageId: `receipt-${sent.length}`, mode: "proactive" };
+      },
+    },
+    workerId: "notification-a",
+    leaseMs: 1_000,
+    maxAttempts: 3,
+  });
+
+  await scheduler.tick(40);
+  expect(sent[0]?.text).toBe("收到，任务已进入后台。");
+  expect(
+    value.registry.getCodingTaskMessageSchedule(task.taskId, "completion_group"),
+  ).toMatchObject({ status: "pending" });
+  await scheduler.tick(41);
+  await scheduler.tick(42);
+
+  expect(sent).toHaveLength(3);
+  expect(sent[1]?.target).toMatchObject({
+    conversationKind: "group",
+    addressing: "conversation",
+  });
+  expect(sent[1]?.text).toContain("User group-a 发起的编程任务已完成");
+  expect(sent[2]?.target).toMatchObject({
+    conversationKind: "direct",
+    senderId: "staff-group-a",
+    addressing: "originator",
+  });
+  expect(sent[2]?.text).toContain("测试全部通过");
+  expect(store.getCodingTask(task.taskId)).toMatchObject({
+    status: "completed",
+    notificationState: "delivered",
+  });
+});
+
+test("protocol-v2 completion effects fail independently without changing task result", async () => {
+  const value = fixture("group-a");
+  const task = new CodingTaskService(value.registry, value.workspaces).admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    acknowledgement: "收到。",
+    admittedAt: 20,
+  });
+  const store = value.workspaces.open(value.installation);
+  const acceptanceSchedule = value.registry.claimCodingTaskMessageFor(
+    task.taskId,
+    "acceptance",
+    "setup",
+    20,
+    100,
+  )!;
+  const acceptance = store.getCodingTaskMessageEffect(task.taskId, "acceptance")!;
+  store.transitionCodingTaskMessageEffect({
+    taskId: task.taskId,
+    kind: "acceptance",
+    expectedRevision: acceptance.revision,
+    expectedState: acceptance.state,
+    nextState: "delivered",
+    attemptCount: acceptanceSchedule.attemptCount,
+    providerReceipt: "ack",
+    lastError: "",
+    updatedAt: 21,
+  });
+  value.registry.completeCodingTaskMessageSchedule(
+    task.taskId,
+    "acceptance",
+    "completed",
+    21,
+  );
+  const completed = store.transitionCodingTask({
+    taskId: task.taskId,
+    expectedRevision: task.revision,
+    expectedStatus: "queued",
+    nextStatus: "completed",
+    updatedAt: 30,
+    eventType: "test.completed",
+    detail: {},
+    patch: { resultText: "实现完成。", completedAt: 30 },
+  });
+  materializeCodingTaskCompletionEffects(value.registry, store, completed, 30);
+  const sends: string[] = [];
+  const scheduler = new CodingNotificationScheduler({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    channels: {
+      health: () => ({ state: "ready", detail: "", updatedAt: 0 }),
+      send: async (target) => {
+        sends.push(target.conversationKind);
+        if (target.conversationKind === "group") {
+          throw new ChannelSendError("permanent", "group unavailable");
+        }
+        return { providerMessageId: "direct", mode: "proactive" };
+      },
+    },
+    workerId: "notification-a",
+    leaseMs: 1_000,
+    maxAttempts: 3,
+  });
+
+  await scheduler.tick(40);
+  await scheduler.tick(41);
+
+  expect(sends).toEqual(["group", "direct"]);
+  expect(store.getCodingTaskMessageEffect(task.taskId, "completion_group"))
+    .toMatchObject({ state: "failed" });
+  expect(store.getCodingTaskMessageEffect(task.taskId, "completion_direct"))
+    .toMatchObject({ state: "delivered" });
+  expect(store.getCodingTask(task.taskId)).toMatchObject({
+    status: "completed",
+    notificationState: "failed",
+  });
+});
+
+test("protocol-v2 group completion sanitizes textual attribution", () => {
+  const value = fixture("group-a");
+  const accepted = value.registry.acceptEvent({
+    ...value.inbox.event,
+    transportEventId: "event-malicious-name",
+    senderDisplayName: "Bad@\r\nName",
+    occurredAt: 12,
+    receivedAt: 13,
+  });
+  const task = new CodingTaskService(value.registry, value.workspaces).admit({
+    installation: value.installation,
+    inbox: value.registry.getInbox(accepted.inboxId)!,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    acknowledgement: "收到。",
+    admittedAt: 20,
+  });
+  const store = value.workspaces.open(value.installation);
+  const completed = store.transitionCodingTask({
+    taskId: task.taskId,
+    expectedRevision: task.revision,
+    expectedStatus: "queued",
+    nextStatus: "completed",
+    updatedAt: 30,
+    eventType: "test.completed",
+    detail: {},
+    patch: { resultText: "完成。", completedAt: 30 },
+  });
+  materializeCodingTaskCompletionEffects(value.registry, store, completed, 30);
+
+  const firstLine = store
+    .getCodingTaskMessageEffect(task.taskId, "completion_group")!
+    .content.split("\n")[0]!;
+  expect(firstLine).toBe("Bad Name 发起的编程任务已完成。");
+  expect(firstLine).not.toContain("@");
+  expect(firstLine).not.toContain("\r");
+});
+
+test("protocol-v2 direct-origin completion creates no group effect", () => {
+  const value = fixture("direct-a", "direct");
+  const task = new CodingTaskService(value.registry, value.workspaces).admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    acknowledgement: "收到。",
+    admittedAt: 20,
+  });
+  const store = value.workspaces.open(value.installation);
+  const completed = store.transitionCodingTask({
+    taskId: task.taskId,
+    expectedRevision: task.revision,
+    expectedStatus: "queued",
+    nextStatus: "completed",
+    updatedAt: 30,
+    eventType: "test.completed",
+    detail: {},
+    patch: { resultText: "完成。", completedAt: 30 },
+  });
+  materializeCodingTaskCompletionEffects(value.registry, store, completed, 30);
+
+  expect(store.listCodingTaskMessageEffects(task.taskId).map((effect) => effect.kind))
+    .toEqual(["acceptance", "completion_direct"]);
+  expect(
+    value.registry.getCodingTaskMessageSchedule(task.taskId, "completion_group"),
+  ).toBeNull();
+});
+
 test("reclaims expired task leases without copying task content globally", () => {
   const value = fixture("group-a");
   const task = new CodingTaskService(value.registry, value.workspaces).admit({
@@ -340,22 +719,31 @@ test("repairs a missing global index after local task admission commits", () => 
       inbox: value.inbox,
       agent: value.agent,
       codingWorkspace: value.codingWorkspace,
+      acknowledgement: "收到，任务已进入后台。",
       admittedAt: 20,
     }),
   ).toThrow("simulated registry interruption");
   expect(failed).toBe(true);
   const taskId = codingTaskIdForInbox(value.inbox.inboxId);
   expect(value.workspaces.open(value.installation).getCodingTask(taskId)).not.toBeNull();
+  expect(
+    value.workspaces
+      .open(value.installation)
+      .getCodingTaskMessageEffect(taskId, "acceptance"),
+  ).toMatchObject({ state: "pending", content: "收到，任务已进入后台。" });
   expect(value.registry.getCodingTaskSchedule(taskId)).toBeNull();
 
   const repaired = new CodingTaskService(value.registry, value.workspaces)
     .reconcileInstallation(value.installation, 30);
-  expect(repaired).toBe(1);
+  expect(repaired).toBe(2);
   expect(value.registry.getCodingTaskSchedule(taskId)).toMatchObject({
     taskId,
     installationId: value.installation.installationId,
     status: "queued",
   });
+  expect(
+    value.registry.getCodingTaskMessageSchedule(taskId, "acceptance"),
+  ).toMatchObject({ status: "pending" });
 });
 
 test("schedules unbounded installation tasks without blocking foreground work", async () => {
@@ -695,6 +1083,92 @@ test("cancels a queued task immediately without invoking Runtime", () => {
   expect(value.registry.getCodingTaskSchedule(task.taskId)?.status).toBe(
     "cancelled",
   );
+});
+
+test("protocol-v2 cancellation creates completion effects without a legacy notification", () => {
+  const value = fixture("group-a");
+  const service = new CodingTaskService(value.registry, value.workspaces);
+  const task = service.admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    acknowledgement: "收到，任务已进入后台。",
+    admittedAt: 20,
+  });
+
+  const cancelled = service.requestCancellation({
+    installation: value.installation,
+    taskId: task.taskId,
+    expectedRevision: task.revision,
+    now: 25,
+  });
+  const store = value.workspaces.open(value.installation);
+
+  expect(cancelled).toMatchObject({
+    status: "cancelled",
+    messageProtocolVersion: 2,
+  });
+  expect(store.getCodingTaskNotification(task.taskId)).toBeNull();
+  expect(store.listCodingTaskMessageEffects(task.taskId).map((effect) => effect.kind))
+    .toEqual(["acceptance", "completion_group", "completion_direct"]);
+  expect(
+    value.registry.getCodingTaskMessageSchedule(task.taskId, "completion_group"),
+  ).toMatchObject({ status: "blocked" });
+});
+
+test("protocol-v2 retry keeps acceptance and replaces terminal completion effects", () => {
+  const value = fixture("group-a");
+  const service = new CodingTaskService(value.registry, value.workspaces);
+  const task = service.admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    acknowledgement: "收到，任务已进入后台。",
+    admittedAt: 20,
+  });
+  const store = value.workspaces.open(value.installation);
+  value.registry.claimCodingTask("worker", 21, 100);
+  value.registry.completeCodingTaskSchedule(task.taskId, "failed", 30);
+  const failed = store.transitionCodingTask({
+    taskId: task.taskId,
+    expectedRevision: task.revision,
+    expectedStatus: "queued",
+    nextStatus: "failed",
+    updatedAt: 30,
+    eventType: "test.failed",
+    detail: {},
+    patch: { errorText: "第一次失败", completedAt: 30 },
+  });
+  materializeCodingTaskCompletionEffects(value.registry, store, failed, 30);
+  const acceptance = store.getCodingTaskMessageEffect(task.taskId, "acceptance")!;
+
+  const retried = service.requestRetry({
+    installation: value.installation,
+    taskId: task.taskId,
+    expectedRevision: store.getCodingTask(task.taskId)!.revision,
+    now: 40,
+  });
+
+  expect(retried).toMatchObject({
+    status: "queued",
+    resultText: "",
+    errorText: "",
+    notificationState: "pending",
+  });
+  expect(store.getCodingTaskMessageEffect(task.taskId, "acceptance")).toEqual(
+    acceptance,
+  );
+  expect(store.listCodingTaskMessageEffects(task.taskId).map((effect) => effect.kind))
+    .toEqual(["acceptance"]);
+  expect(
+    value.registry.getCodingTaskMessageSchedule(task.taskId, "completion_group"),
+  ).toBeNull();
+  expect(value.registry.getCodingTaskSchedule(task.taskId)).toMatchObject({
+    status: "queued",
+    attemptCount: 0,
+  });
 });
 
 test("reclaims a running cancellation after its worker lease expires", () => {

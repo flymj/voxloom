@@ -28,6 +28,7 @@ import {
   type KnowledgeObservation,
 } from "../knowledge/conversation-observer.ts";
 import { CodingTaskService } from "../coding/task-service.ts";
+import { deliverCodingTaskMessageNow } from "../coding/notification-service.ts";
 import { IntakeRouter } from "./intake-router.ts";
 import type {
   CodingTaskPreparation,
@@ -474,7 +475,6 @@ export class Dispatcher {
           now,
         });
         if (route.kind !== "assistant") {
-          this.#enqueuePlain(inbox, route.message, now);
           workspace?.retainAssistantMessage({
             runtimeRunId: `${route.kind}:${inbox.inboxId}`,
             actorId: agent.agentId,
@@ -483,6 +483,31 @@ export class Dispatcher {
             recordedAt: now,
             messageType: route.kind,
           });
+          if (route.kind === "coding") {
+            if (route.task.messageProtocolVersion === 1) {
+              this.#enqueuePlain(inbox, route.message, now);
+              this.#registry.completeInbox(inbox.inboxId);
+              return;
+            }
+            this.#registry.completeInbox(inbox.inboxId);
+            try {
+              await deliverCodingTaskMessageNow({
+                registry: this.#registry,
+                workspaces: this.#workspaces!,
+                channels: this.#channels,
+                taskId: route.task.taskId,
+                kind: "acceptance",
+                workerId: this.#workerId,
+                leaseMs: this.#leaseMs,
+                maxAttempts: this.#maxAttempts,
+                now,
+              });
+            } catch {
+              // The durable message scheduler owns retry after lane release.
+            }
+            return;
+          }
+          this.#enqueuePlain(inbox, route.message, now);
           this.#registry.completeInbox(inbox.inboxId);
           return;
         }

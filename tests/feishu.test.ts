@@ -428,6 +428,32 @@ test("caches the tenant token until the refresh margin lapses", async () => {
   expect(h.tokenRequests).toHaveLength(2);
 });
 
+test("uses originator addressing only when the message effect requests it", async () => {
+  const sends: unknown[] = [];
+  const h = harness({
+    sendMessage: async (input) => {
+      sends.push(input);
+      return "om-send";
+    },
+  });
+  await h.adapter.connect(connection);
+
+  await h.adapter.send(target, { format: "text", text: "source" });
+  await h.adapter.send(
+    { ...target, conversationKind: "direct", addressing: "originator" },
+    { format: "text", text: "detail" },
+  );
+
+  expect(sends[0]).toMatchObject({
+    receiveId: "oc-1",
+    receiveIdType: "chat_id",
+  });
+  expect(sends[1]).toMatchObject({
+    receiveId: "ou-sender",
+    receiveIdType: "open_id",
+  });
+});
+
 test("wraps send failures with the delivery classification and redacts secrets", async () => {
   const h = harness({
     sendMessage: async () => {

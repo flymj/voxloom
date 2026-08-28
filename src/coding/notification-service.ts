@@ -5,10 +5,15 @@ import {
   type SendReceipt,
 } from "../channels/contracts.ts";
 import type { OutboundMessage } from "../domain.ts";
-import type { Registry } from "../storage/registry.ts";
+import type {
+  CodingTaskMessageScheduleRecord,
+  Registry,
+} from "../storage/registry.ts";
 import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import type { WorkspaceStore } from "../workspaces/workspace-store.ts";
 import type {
+  CodingTaskMessageEffect,
+  CodingTaskMessageKind,
   CodingTaskNotificationRecord,
   CodingTaskRecord,
 } from "./task-model.ts";
@@ -18,6 +23,17 @@ const DEFAULT_POLL_MS = 250;
 export interface NotificationChannelPort {
   health(connectionId: string): ChannelHealth;
   send(target: MessageTarget, message: OutboundMessage): Promise<SendReceipt>;
+}
+
+export interface CodingTaskMessageMaterializationPort {
+  ensureCodingTaskMessageSchedule(input: {
+    taskId: string;
+    kind: CodingTaskMessageKind;
+    installationId: string;
+    status: "pending" | "blocked";
+    availableAt: number;
+  }): unknown;
+  releaseCodingTaskCompletionSchedules(taskId: string, now: number): number;
 }
 
 export function ensureCodingTaskNotification(
@@ -36,6 +52,73 @@ export function ensureCodingTaskNotification(
   return notification;
 }
 
+export function materializeCodingTaskCompletionEffects(
+  registry: CodingTaskMessageMaterializationPort,
+  store: WorkspaceStore,
+  task: CodingTaskRecord,
+  now: number,
+): CodingTaskMessageEffect[] {
+  if (!isTerminal(task)) throw new Error("coding task completion is not terminal");
+  if (task.messageProtocolVersion !== 2) {
+    throw new Error("coding task completion does not use message protocol 2");
+  }
+  const kinds: CodingTaskMessageKind[] = task.conversationKind === "group"
+    ? ["completion_group", "completion_direct"]
+    : ["completion_direct"];
+  const effects = kinds.map((kind) => {
+    const effect = store.createCodingTaskMessageEffect({
+      taskId: task.taskId,
+      kind,
+      state: "pending",
+      attemptCount: 0,
+      content: kind === "completion_group"
+        ? groupCompletionContent(task)
+        : directCompletionContent(task),
+      providerReceipt: "",
+      lastError: "",
+      revision: 1,
+      updatedAt: now,
+    });
+    registry.ensureCodingTaskMessageSchedule({
+      taskId: task.taskId,
+      kind,
+      installationId: task.installationId,
+      status: "blocked",
+      availableAt: now,
+    });
+    return effect;
+  });
+  const acceptance = store.getCodingTaskMessageEffect(task.taskId, "acceptance");
+  if (acceptance?.state === "delivered" || acceptance?.state === "failed") {
+    registry.releaseCodingTaskCompletionSchedules(task.taskId, now);
+  }
+  updateNotificationRollup(store, task.taskId, now);
+  return effects;
+}
+
+export async function deliverCodingTaskMessageNow(options: {
+  registry: Registry;
+  workspaces: WorkspaceManager;
+  channels: NotificationChannelPort;
+  taskId: string;
+  kind: CodingTaskMessageKind;
+  workerId: string;
+  leaseMs: number;
+  maxAttempts: number;
+  now: number;
+}): Promise<boolean> {
+  const schedule = options.registry.claimCodingTaskMessageFor(
+    options.taskId,
+    options.kind,
+    options.workerId,
+    options.now,
+    options.leaseMs,
+  );
+  if (schedule === null) return false;
+  await deliverClaimedCodingTaskMessage({ ...options, schedule });
+  return true;
+}
+
 export class CodingNotificationScheduler {
   readonly #registry: Registry;
   readonly #workspaces: WorkspaceManager;
@@ -47,6 +130,7 @@ export class CodingNotificationScheduler {
   readonly #now: () => number;
   #timer: ReturnType<typeof setInterval> | null = null;
   #queue: Promise<void> = Promise.resolve();
+  #preferProtocol2 = true;
 
   constructor(options: {
     registry: Registry;
@@ -103,23 +187,55 @@ export class CodingNotificationScheduler {
   }
 
   async #tickOnce(now: number): Promise<void> {
+    const protocol2First = this.#preferProtocol2;
+    this.#preferProtocol2 = !this.#preferProtocol2;
+    if (protocol2First) {
+      if (await this.#tickProtocol2(now)) return;
+      await this.#tickLegacy(now);
+      return;
+    }
+    if (await this.#tickLegacy(now)) return;
+    await this.#tickProtocol2(now);
+  }
+
+  async #tickProtocol2(now: number): Promise<boolean> {
+    const schedule = this.#registry.claimCodingTaskMessage(
+      this.#workerId,
+      now,
+      this.#leaseMs,
+    );
+    if (schedule === null) return false;
+    await deliverClaimedCodingTaskMessage({
+      registry: this.#registry,
+      workspaces: this.#workspaces,
+      channels: this.#channels,
+      schedule,
+      workerId: this.#workerId,
+      leaseMs: this.#leaseMs,
+      maxAttempts: this.#maxAttempts,
+      now,
+    });
+    return true;
+  }
+
+  async #tickLegacy(now: number): Promise<boolean> {
     const schedule = this.#registry.claimCodingNotification(
       this.#workerId,
       now,
       this.#leaseMs,
     );
-    if (schedule === null) return;
+    if (schedule === null) return false;
     const installation = this.#registry.getInstallation(schedule.installationId);
     if (installation === null) {
       this.#registry.completeCodingNotification(schedule.taskId, "failed", now);
-      return;
+      return true;
     }
     const store = this.#workspaces.open(installation);
     const task = store.getCodingTask(schedule.taskId);
     let notification = store.getCodingTaskNotification(schedule.taskId);
     if (task === null || notification === null || !isTerminal(task)) {
       this.#registry.completeCodingNotification(schedule.taskId, "failed", now);
-      return;
+      return true;
     }
     if (notification.state === "delivered" || notification.state === "failed") {
       this.#registry.completeCodingNotification(
@@ -127,7 +243,7 @@ export class CodingNotificationScheduler {
         notification.state === "delivered" ? "completed" : "failed",
         now,
       );
-      return;
+      return true;
     }
     if (
       task.messageProtocolVersion === 1 &&
@@ -136,7 +252,7 @@ export class CodingNotificationScheduler {
         "terminal"
     ) {
       this.#registry.retryCodingNotification(task.taskId, now + 1);
-      return;
+      return true;
     }
     notification = store.transitionCodingTaskNotification({
       taskId: task.taskId,
@@ -155,8 +271,8 @@ export class CodingNotificationScheduler {
         throw new ChannelSendError("transient", `channel ${health.state}`);
       }
       const receipt = await this.#channels.send(
-        notificationTarget(task, notification.targetKind),
-        notificationMessage(task, notification.targetKind),
+        legacyNotificationTarget(task, notification.targetKind),
+        legacyNotificationMessage(task, notification.targetKind),
       );
       store.transitionCodingTaskNotification({
         taskId: task.taskId,
@@ -171,8 +287,9 @@ export class CodingNotificationScheduler {
       });
       this.#registry.completeCodingNotification(task.taskId, "completed", now);
     } catch (error) {
-      const classification =
-        error instanceof ChannelSendError ? error.classification : "transient";
+      const classification = error instanceof ChannelSendError
+        ? error.classification
+        : "transient";
       const detail = error instanceof Error ? error.message : String(error);
       if (
         classification === "permanent" &&
@@ -191,7 +308,7 @@ export class CodingNotificationScheduler {
           updatedAt: now,
         });
         this.#registry.retryCodingNotification(task.taskId, now);
-        return;
+        return true;
       }
       const retry =
         classification === "transient" && schedule.attemptCount < this.#maxAttempts;
@@ -215,14 +332,255 @@ export class CodingNotificationScheduler {
         this.#registry.completeCodingNotification(task.taskId, "failed", now);
       }
     }
+    return true;
   }
+}
+
+async function deliverClaimedCodingTaskMessage(options: {
+  registry: Registry;
+  workspaces: WorkspaceManager;
+  channels: NotificationChannelPort;
+  schedule: CodingTaskMessageScheduleRecord;
+  workerId: string;
+  leaseMs: number;
+  maxAttempts: number;
+  now: number;
+}): Promise<void> {
+  const { registry, workspaces, channels, schedule, now } = options;
+  const installation = registry.getInstallation(schedule.installationId);
+  if (installation === null) {
+    registry.completeCodingTaskMessageSchedule(
+      schedule.taskId,
+      schedule.kind,
+      "failed",
+      now,
+    );
+    return;
+  }
+  const store = workspaces.open(installation);
+  const task = store.getCodingTask(schedule.taskId);
+  let effect = store.getCodingTaskMessageEffect(schedule.taskId, schedule.kind);
+  if (task === null || effect === null || task.messageProtocolVersion !== 2) {
+    registry.completeCodingTaskMessageSchedule(
+      schedule.taskId,
+      schedule.kind,
+      "failed",
+      now,
+    );
+    return;
+  }
+  if (effect.state === "delivered" || effect.state === "failed") {
+    registry.completeCodingTaskMessageSchedule(
+      task.taskId,
+      effect.kind,
+      effect.state === "delivered" ? "completed" : "failed",
+      now,
+    );
+    if (effect.kind === "acceptance") {
+      registry.releaseCodingTaskCompletionSchedules(task.taskId, now);
+    }
+    updateNotificationRollup(store, task.taskId, now);
+    return;
+  }
+  effect = store.transitionCodingTaskMessageEffect({
+    taskId: task.taskId,
+    kind: effect.kind,
+    expectedRevision: effect.revision,
+    expectedState: effect.state,
+    nextState: "delivering",
+    attemptCount: schedule.attemptCount,
+    providerReceipt: effect.providerReceipt,
+    lastError: "",
+    updatedAt: now,
+  });
+  updateNotificationRollup(store, task.taskId, now);
+  try {
+    const health = channels.health(task.connectionId);
+    if (health.state !== "ready") {
+      throw new ChannelSendError("transient", `channel ${health.state}`);
+    }
+    const receipt = await channels.send(
+      messageEffectTarget(task, effect.kind),
+      {
+        format: effect.kind === "acceptance" ? "text" : "markdown",
+        text: effect.content,
+      },
+    );
+    effect = store.transitionCodingTaskMessageEffect({
+      taskId: task.taskId,
+      kind: effect.kind,
+      expectedRevision: effect.revision,
+      expectedState: "delivering",
+      nextState: "delivered",
+      attemptCount: schedule.attemptCount,
+      providerReceipt: receipt.providerMessageId,
+      lastError: "",
+      updatedAt: now,
+    });
+    registry.completeCodingTaskMessageSchedule(
+      task.taskId,
+      effect.kind,
+      "completed",
+      now,
+    );
+  } catch (error) {
+    const classification = error instanceof ChannelSendError
+      ? error.classification
+      : "transient";
+    const detail = error instanceof Error ? error.message : String(error);
+    const retry =
+      classification === "transient" && schedule.attemptCount < options.maxAttempts;
+    effect = store.transitionCodingTaskMessageEffect({
+      taskId: task.taskId,
+      kind: effect.kind,
+      expectedRevision: effect.revision,
+      expectedState: "delivering",
+      nextState: retry ? "retry" : "failed",
+      attemptCount: schedule.attemptCount,
+      providerReceipt: "",
+      lastError: safeError(detail),
+      updatedAt: now,
+    });
+    if (retry) {
+      registry.retryCodingTaskMessageSchedule(
+        task.taskId,
+        effect.kind,
+        now + retryDelay(schedule.attemptCount),
+      );
+    } else {
+      registry.completeCodingTaskMessageSchedule(
+        task.taskId,
+        effect.kind,
+        "failed",
+        now,
+      );
+    }
+  }
+  if (
+    effect.kind === "acceptance" &&
+    (effect.state === "delivered" || effect.state === "failed")
+  ) {
+    registry.releaseCodingTaskCompletionSchedules(task.taskId, now);
+  }
+  updateNotificationRollup(store, task.taskId, now);
 }
 
 function isTerminal(task: CodingTaskRecord): boolean {
   return task.status === "completed" || task.status === "failed" || task.status === "cancelled";
 }
 
-function notificationTarget(
+function messageEffectTarget(
+  task: CodingTaskRecord,
+  kind: CodingTaskMessageKind,
+): MessageTarget {
+  if (kind === "completion_group") {
+    return {
+      connectionId: task.connectionId,
+      conversationId: task.conversationId,
+      conversationKind: "group",
+      senderId: task.actorId,
+      inboundTransportEventId: task.sourceInboxId,
+      addressing: "conversation",
+    };
+  }
+  if (kind === "completion_direct" && task.conversationKind === "group") {
+    return {
+      connectionId: task.connectionId,
+      conversationId: task.conversationId,
+      conversationKind: "direct",
+      senderId: task.actorId,
+      inboundTransportEventId: task.sourceInboxId,
+      addressing: "originator",
+    };
+  }
+  return {
+    connectionId: task.connectionId,
+    conversationId: task.conversationId,
+    conversationKind: task.conversationKind,
+    senderId: task.actorId,
+    inboundTransportEventId: task.sourceInboxId,
+    addressing: "conversation",
+  };
+}
+
+function groupCompletionContent(task: CodingTaskRecord): string {
+  const name = task.actorDisplayName
+    .replace(/[\u0000-\u001f\u007f@]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim() || "任务发起人";
+  const status = task.status === "completed"
+    ? "已完成"
+    : task.status === "cancelled"
+    ? "已取消"
+    : "未顺利完成";
+  const source = task.status === "completed" ? task.resultText : task.errorText;
+  const summary = source
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line !== "")
+    ?.slice(0, 300) ?? "请查看单聊中的详细结果。";
+  return `${name} 发起的编程任务${status}。\n\n${summary}`;
+}
+
+function directCompletionContent(task: CodingTaskRecord): string {
+  const integration = {
+    pending: "尚未集成",
+    integrating: "正在集成",
+    completed: "已完成",
+    conflict: "存在冲突，需要处理",
+  }[task.integrationState];
+  if (task.status === "completed") {
+    const result = task.resultText.trim().slice(0, 6_000);
+    return result === ""
+      ? `你发起的编程任务已完成。\n\n集成状态：${integration}`
+      : `你发起的编程任务已完成。\n\n${result}\n\n集成状态：${integration}`;
+  }
+  if (task.status === "cancelled") {
+    return "你发起的编程任务已取消。";
+  }
+  const detail = task.errorText.trim().slice(0, 4_000);
+  return detail === ""
+    ? `你发起的编程任务没有顺利完成。\n\n集成状态：${integration}`
+    : `你发起的编程任务没有顺利完成。\n\n${detail}\n\n集成状态：${integration}`;
+}
+
+function updateNotificationRollup(
+  store: WorkspaceStore,
+  taskId: string,
+  now: number,
+): void {
+  const effects = store
+    .listCodingTaskMessageEffects(taskId)
+    .filter((effect) => effect.kind !== "acceptance");
+  if (effects.length === 0) return;
+  const state: CodingTaskRecord["notificationState"] = effects.every(
+      (effect) => effect.state === "delivered",
+    )
+    ? "delivered"
+    : effects.every((effect) => effect.state === "delivered" || effect.state === "failed") &&
+        effects.some((effect) => effect.state === "failed")
+    ? "failed"
+    : effects.some((effect) => effect.state === "delivering")
+    ? "delivering"
+    : "pending";
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const current = store.getCodingTask(taskId);
+    if (current === null || current.notificationState === state) return;
+    try {
+      store.updateCodingTaskNotificationRollup({
+        taskId,
+        expectedRevision: current.revision,
+        state,
+        updatedAt: now,
+      });
+      return;
+    } catch {
+      // Another independent completion effect may have updated the rollup.
+    }
+  }
+}
+
+function legacyNotificationTarget(
   task: CodingTaskRecord,
   targetKind: "direct" | "group",
 ): MessageTarget {
@@ -235,7 +593,7 @@ function notificationTarget(
   };
 }
 
-function notificationMessage(
+function legacyNotificationMessage(
   task: CodingTaskRecord,
   targetKind: "direct" | "group",
 ): OutboundMessage {

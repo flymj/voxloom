@@ -18,6 +18,7 @@ export interface SendTarget {
 export interface MessageTarget extends SendTarget {
   conversationKind: "group" | "direct";
   senderId: string;
+  addressing?: "conversation" | "originator";
 }
 
 export interface ChannelCapabilities {

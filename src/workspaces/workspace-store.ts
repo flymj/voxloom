@@ -10,6 +10,8 @@ import { join } from "node:path";
 import { idSchema } from "../domain.ts";
 import type {
   CodingTaskEventRecord,
+  CodingTaskMessageEffect,
+  CodingTaskMessageKind,
   CodingTaskMutablePatch,
   CodingTaskNotificationRecord,
   CodingTaskRecord,
@@ -190,6 +192,19 @@ interface CodingTaskNotificationRow {
   state: CodingTaskNotificationRecord["state"];
   attempt_count: number;
   target_kind: CodingTaskNotificationRecord["targetKind"];
+  provider_receipt: string;
+  last_error: string;
+  revision: number;
+  updated_at: number;
+}
+
+interface CodingTaskMessageEffectRow {
+  task_id: string;
+  kind: CodingTaskMessageKind;
+  state: CodingTaskMessageEffect["state"];
+  attempt_count: number;
+  content: string;
+  content_digest: string;
   provider_receipt: string;
   last_error: string;
   revision: number;
@@ -1177,7 +1192,10 @@ export class WorkspaceStore {
     return this.#bundleFromRow(row);
   }
 
-  createCodingTask(record: CodingTaskRecord): CodingTaskRecord {
+  createCodingTask(
+    record: CodingTaskRecord,
+    initialMessageEffect?: Omit<CodingTaskMessageEffect, "contentDigest">,
+  ): CodingTaskRecord {
     this.#assertOpen();
     if (record.installationId !== this.#identity.installationId) {
       throw new WorkspaceIdentityMismatchError(
@@ -1199,6 +1217,9 @@ export class WorkspaceStore {
         existing.codingWorkspaceRootDigest !== record.codingWorkspaceRootDigest
       ) {
         throw new Error("coding task replay differs from its durable admission");
+      }
+      if (initialMessageEffect !== undefined) {
+        this.createCodingTaskMessageEffect(initialMessageEffect);
       }
       return existing;
     }
@@ -1266,6 +1287,9 @@ export class WorkspaceStore {
            ) VALUES(?,1,'admitted','{}',?)`,
         )
         .run(record.taskId, record.admittedAt);
+      if (initialMessageEffect !== undefined) {
+        this.createCodingTaskMessageEffect(initialMessageEffect);
+      }
       return this.getCodingTask(record.taskId)!;
     }).immediate();
   }
@@ -1468,6 +1492,142 @@ export class WorkspaceStore {
       .query("SELECT * FROM coding_task_notifications WHERE task_id=?")
       .get(taskId) as CodingTaskNotificationRow | null;
     return row === null ? null : this.#codingTaskNotificationFromRow(row);
+  }
+
+  createCodingTaskMessageEffect(input: Omit<
+    CodingTaskMessageEffect,
+    "contentDigest"
+  >): CodingTaskMessageEffect {
+    this.#assertOpen();
+    const digest = `sha256:${contentDigest(input.content)}`;
+    const existing = this.getCodingTaskMessageEffect(input.taskId, input.kind);
+    if (existing !== null) {
+      if (existing.contentDigest !== digest || existing.content !== input.content) {
+        throw new Error("coding task message effect replay differs");
+      }
+      return existing;
+    }
+    this.#database
+      .query(
+        `INSERT INTO coding_task_message_effects(
+           task_id,kind,state,attempt_count,content,content_digest,
+           provider_receipt,last_error,revision,updated_at
+         ) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+      )
+      .run(
+        input.taskId,
+        input.kind,
+        input.state,
+        input.attemptCount,
+        input.content,
+        digest,
+        input.providerReceipt,
+        input.lastError,
+        input.revision,
+        input.updatedAt,
+      );
+    return this.getCodingTaskMessageEffect(input.taskId, input.kind)!;
+  }
+
+  getCodingTaskMessageEffect(
+    taskId: string,
+    kind: CodingTaskMessageKind,
+  ): CodingTaskMessageEffect | null {
+    this.#assertOpen();
+    const row = this.#database
+      .query(
+        "SELECT * FROM coding_task_message_effects WHERE task_id=? AND kind=?",
+      )
+      .get(taskId, kind) as CodingTaskMessageEffectRow | null;
+    return row === null ? null : this.#codingTaskMessageEffectFromRow(row);
+  }
+
+  listCodingTaskMessageEffects(taskId: string): CodingTaskMessageEffect[] {
+    this.#assertOpen();
+    return (this.#database
+      .query(
+        `SELECT * FROM coding_task_message_effects
+         WHERE task_id=?
+         ORDER BY CASE kind
+           WHEN 'acceptance' THEN 1
+           WHEN 'completion_group' THEN 2
+           ELSE 3 END`,
+      )
+      .all(taskId) as CodingTaskMessageEffectRow[]).map((row) =>
+        this.#codingTaskMessageEffectFromRow(row)
+      );
+  }
+
+  deleteCodingTaskCompletionEffects(taskId: string): number {
+    this.#assertOpen();
+    const changed = this.#database
+      .query(
+        `DELETE FROM coding_task_message_effects
+         WHERE task_id=? AND kind IN ('completion_group','completion_direct')`,
+      )
+      .run(taskId);
+    return Number(changed.changes);
+  }
+
+  updateCodingTaskNotificationRollup(input: {
+    taskId: string;
+    expectedRevision: number;
+    state: CodingTaskRecord["notificationState"];
+    updatedAt: number;
+  }): CodingTaskRecord {
+    this.#assertOpen();
+    const changed = this.#database
+      .query(
+        `UPDATE coding_tasks SET
+           notification_state=?,revision=revision+1,updated_at=?
+         WHERE task_id=? AND revision=?`,
+      )
+      .run(
+        input.state,
+        input.updatedAt,
+        input.taskId,
+        input.expectedRevision,
+      );
+    if (Number(changed.changes) !== 1) {
+      throw new Error(`coding task ${input.taskId} revision conflict`);
+    }
+    return this.getCodingTask(input.taskId)!;
+  }
+
+  transitionCodingTaskMessageEffect(input: {
+    taskId: string;
+    kind: CodingTaskMessageKind;
+    expectedRevision: number;
+    expectedState: CodingTaskMessageEffect["state"];
+    nextState: CodingTaskMessageEffect["state"];
+    attemptCount: number;
+    providerReceipt: string;
+    lastError: string;
+    updatedAt: number;
+  }): CodingTaskMessageEffect {
+    this.#assertOpen();
+    const changed = this.#database
+      .query(
+        `UPDATE coding_task_message_effects SET
+           state=?,attempt_count=?,provider_receipt=?,last_error=?,
+           revision=revision+1,updated_at=?
+         WHERE task_id=? AND kind=? AND revision=? AND state=?`,
+      )
+      .run(
+        input.nextState,
+        input.attemptCount,
+        input.providerReceipt,
+        input.lastError,
+        input.updatedAt,
+        input.taskId,
+        input.kind,
+        input.expectedRevision,
+        input.expectedState,
+      );
+    if (Number(changed.changes) !== 1) {
+      throw new Error("coding task message effect revision conflict");
+    }
+    return this.getCodingTaskMessageEffect(input.taskId, input.kind)!;
   }
 
   transitionCodingTaskNotification(input: {
@@ -1677,6 +1837,23 @@ export class WorkspaceStore {
       admittedAt: row.admitted_at,
       startedAt: row.started_at,
       completedAt: row.completed_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  #codingTaskMessageEffectFromRow(
+    row: CodingTaskMessageEffectRow,
+  ): CodingTaskMessageEffect {
+    return {
+      taskId: row.task_id,
+      kind: row.kind,
+      state: row.state,
+      attemptCount: row.attempt_count,
+      content: row.content,
+      contentDigest: row.content_digest,
+      providerReceipt: row.provider_receipt,
+      lastError: row.last_error,
+      revision: row.revision,
       updatedAt: row.updated_at,
     };
   }

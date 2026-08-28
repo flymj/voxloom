@@ -22,6 +22,7 @@ import {
   type RuntimeOutputEvent,
   type RunReceipt,
 } from "../domain.ts";
+import type { CodingTaskMessageKind } from "../coding/task-model.ts";
 import {
   executionNodeCreateSchema,
   routineCreateSchema,
@@ -456,6 +457,19 @@ export interface CodingNotificationScheduleRecord {
   updatedAt: number;
 }
 
+export interface CodingTaskMessageScheduleRecord {
+  taskId: string;
+  kind: CodingTaskMessageKind;
+  installationId: string;
+  status: "pending" | "processing" | "retry" | "completed" | "failed" | "blocked";
+  attemptCount: number;
+  leaseOwner: string | null;
+  leaseUntil: number | null;
+  availableAt: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface OutboundRecord extends OutboundCreate {
   outboundId: string;
   status: "pending" | "retry" | "processing" | "completed" | "dead";
@@ -654,6 +668,19 @@ interface CodingNotificationScheduleRow {
   task_id: string;
   installation_id: string;
   status: CodingNotificationScheduleRecord["status"];
+  attempt_count: number;
+  lease_owner: string | null;
+  lease_until: number | null;
+  available_at: number;
+  created_at: number;
+  updated_at: number;
+}
+
+interface CodingTaskMessageScheduleRow {
+  task_id: string;
+  kind: CodingTaskMessageKind;
+  installation_id: string;
+  status: CodingTaskMessageScheduleRecord["status"];
   attempt_count: number;
   lease_owner: string | null;
   lease_until: number | null;
@@ -940,6 +967,23 @@ function codingNotificationScheduleFromRow(
 ): CodingNotificationScheduleRecord {
   return {
     taskId: row.task_id,
+    installationId: row.installation_id,
+    status: row.status,
+    attemptCount: row.attempt_count,
+    leaseOwner: row.lease_owner,
+    leaseUntil: row.lease_until,
+    availableAt: row.available_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function codingTaskMessageScheduleFromRow(
+  row: CodingTaskMessageScheduleRow,
+): CodingTaskMessageScheduleRecord {
+  return {
+    taskId: row.task_id,
+    kind: row.kind,
     installationId: row.installation_id,
     status: row.status,
     attemptCount: row.attempt_count,
@@ -3441,6 +3485,162 @@ export class Registry {
          WHERE installation_id=? AND lease_owner=?`,
       )
       .run(installationId, owner);
+  }
+
+  ensureCodingTaskMessageSchedule(input: {
+    taskId: string;
+    kind: CodingTaskMessageKind;
+    installationId: string;
+    status: "pending" | "blocked";
+    availableAt: number;
+  }): CodingTaskMessageScheduleRecord {
+    this.db
+      .query(
+        `INSERT INTO coding_task_message_schedule(
+           task_id,kind,installation_id,status,attempt_count,lease_owner,
+           lease_until,available_at,created_at,updated_at
+         ) VALUES(?,?,?,?,0,NULL,NULL,?,?,?)
+         ON CONFLICT(task_id,kind) DO NOTHING`,
+      )
+      .run(
+        input.taskId,
+        input.kind,
+        input.installationId,
+        input.status,
+        input.availableAt,
+        input.availableAt,
+        input.availableAt,
+      );
+    const result = this.getCodingTaskMessageSchedule(input.taskId, input.kind)!;
+    if (result.installationId !== input.installationId) {
+      throw new PersistenceConflictError("coding task message schedule replay differs");
+    }
+    return result;
+  }
+
+  getCodingTaskMessageSchedule(
+    taskId: string,
+    kind: CodingTaskMessageKind,
+  ): CodingTaskMessageScheduleRecord | null {
+    const row = this.db
+      .query(
+        `SELECT * FROM coding_task_message_schedule
+         WHERE task_id=? AND kind=?`,
+      )
+      .get(taskId, kind) as CodingTaskMessageScheduleRow | null;
+    return row === null ? null : codingTaskMessageScheduleFromRow(row);
+  }
+
+  claimCodingTaskMessage(
+    owner: string,
+    now: number,
+    leaseMs: number,
+  ): CodingTaskMessageScheduleRecord | null {
+    return this.db.transaction(() => {
+      const row = this.db
+        .query(
+          `SELECT task_id,kind FROM coding_task_message_schedule
+           WHERE ((status IN ('pending','retry') AND available_at<=?
+                   AND lease_until IS NULL)
+              OR (status='processing' AND lease_until<?))
+           ORDER BY created_at,task_id,
+             CASE kind WHEN 'acceptance' THEN 1 WHEN 'completion_group' THEN 2 ELSE 3 END
+           LIMIT 1`,
+        )
+        .get(now, now) as { task_id: string; kind: CodingTaskMessageKind } | null;
+      if (row === null) return null;
+      this.db
+        .query(
+          `UPDATE coding_task_message_schedule SET
+             status='processing',attempt_count=attempt_count+1,
+             lease_owner=?,lease_until=?,updated_at=?
+           WHERE task_id=? AND kind=?`,
+        )
+        .run(owner, now + leaseMs, now, row.task_id, row.kind);
+      return this.getCodingTaskMessageSchedule(row.task_id, row.kind);
+    }).immediate();
+  }
+
+  claimCodingTaskMessageFor(
+    taskId: string,
+    kind: CodingTaskMessageKind,
+    owner: string,
+    now: number,
+    leaseMs: number,
+  ): CodingTaskMessageScheduleRecord | null {
+    return this.db.transaction(() => {
+      const changed = this.db
+        .query(
+          `UPDATE coding_task_message_schedule SET
+             status='processing',attempt_count=attempt_count+1,
+             lease_owner=?,lease_until=?,updated_at=?
+           WHERE task_id=? AND kind=?
+             AND ((status IN ('pending','retry') AND available_at<=?
+                   AND lease_until IS NULL)
+                OR (status='processing' AND lease_until<?))`,
+        )
+        .run(owner, now + leaseMs, now, taskId, kind, now, now);
+      if (Number(changed.changes) !== 1) return null;
+      return this.getCodingTaskMessageSchedule(taskId, kind);
+    }).immediate();
+  }
+
+  releaseCodingTaskCompletionSchedules(taskId: string, now: number): number {
+    const changed = this.db
+      .query(
+        `UPDATE coding_task_message_schedule SET
+           status='pending',available_at=MAX(available_at,?),updated_at=?
+         WHERE task_id=? AND kind IN ('completion_group','completion_direct')
+           AND status='blocked'`,
+      )
+      .run(now, now, taskId);
+    return Number(changed.changes);
+  }
+
+  retryCodingTaskMessageSchedule(
+    taskId: string,
+    kind: CodingTaskMessageKind,
+    availableAt: number,
+  ): void {
+    const changed = this.db
+      .query(
+        `UPDATE coding_task_message_schedule SET
+           status='retry',lease_owner=NULL,lease_until=NULL,
+           available_at=?,updated_at=?
+         WHERE task_id=? AND kind=? AND status='processing'`,
+      )
+      .run(availableAt, Date.now(), taskId, kind);
+    if (Number(changed.changes) !== 1) {
+      throw new Error("processing coding task message schedule not found");
+    }
+  }
+
+  completeCodingTaskMessageSchedule(
+    taskId: string,
+    kind: CodingTaskMessageKind,
+    status: "completed" | "failed",
+    now: number,
+  ): void {
+    const changed = this.db
+      .query(
+        `UPDATE coding_task_message_schedule SET
+           status=?,lease_owner=NULL,lease_until=NULL,updated_at=?
+         WHERE task_id=? AND kind=? AND status='processing'`,
+      )
+      .run(status, now, taskId, kind);
+    if (Number(changed.changes) !== 1) {
+      throw new Error("processing coding task message schedule not found");
+    }
+  }
+
+  deleteCodingTaskCompletionSchedules(taskId: string): number {
+    const changed = this.db
+      .query(
+        `DELETE FROM coding_task_message_schedule
+         WHERE task_id=? AND kind IN ('completion_group','completion_direct')`,
+      )
+      .run(taskId);
+    return Number(changed.changes);
   }
 
   ensureCodingNotificationSchedule(input: {

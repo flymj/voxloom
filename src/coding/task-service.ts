@@ -9,6 +9,7 @@ import type {
 import type { InboxRecord } from "../storage/registry.ts";
 import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import type { CodingTaskBrief, CodingTaskRecord } from "./task-model.ts";
+import { materializeCodingTaskCompletionEffects } from "./notification-service.ts";
 
 export interface CodingTaskSchedulePort {
   ensureCodingTaskSchedule(input: {
@@ -31,6 +32,19 @@ export interface CodingTaskSchedulePort {
     availableAt: number;
   }): unknown;
   getCodingNotificationSchedule?(taskId: string): unknown | null;
+  ensureCodingTaskMessageSchedule?(input: {
+    taskId: string;
+    kind: "acceptance" | "completion_group" | "completion_direct";
+    installationId: string;
+    status: "pending" | "blocked";
+    availableAt: number;
+  }): unknown;
+  getCodingTaskMessageSchedule?(
+    taskId: string,
+    kind: "acceptance" | "completion_group" | "completion_direct",
+  ): unknown | null;
+  releaseCodingTaskCompletionSchedules?(taskId: string, now: number): number;
+  deleteCodingTaskCompletionSchedules?(taskId: string): number;
 }
 
 export function codingTaskIdForInbox(inboxId: string): string {
@@ -65,6 +79,7 @@ export class CodingTaskService {
     agent: AgentDefinition;
     codingWorkspace: CodingWorkspaceDefinition;
     brief?: CodingTaskBrief;
+    acknowledgement?: string;
     admittedAt: number;
   }): CodingTaskRecord {
     const { installation, inbox, agent, codingWorkspace, admittedAt } = input;
@@ -100,6 +115,14 @@ export class CodingTaskService {
         installationId: installation.installationId,
         availableAt: existing.admittedAt,
       });
+      if (existing.messageProtocolVersion === 2 && input.acknowledgement !== undefined) {
+        this.#ensureAcceptance(
+          store,
+          existing,
+          input.acknowledgement,
+          existing.admittedAt,
+        );
+      }
       return existing;
     }
     const agentSnapshot = {
@@ -130,7 +153,7 @@ export class CodingTaskService {
       deliverables: [],
       source: "fallback" as const,
     };
-    const record = store.createCodingTask({
+    const pending: CodingTaskRecord = {
       taskId,
       installationId: installation.installationId,
       sourceInboxId: inbox.inboxId,
@@ -153,7 +176,7 @@ export class CodingTaskService {
       taskBrief,
       taskBriefDigest:
         taskBrief.intention === "" ? "" : digest(canonicalJson(taskBrief)),
-      messageProtocolVersion: 1,
+      messageProtocolVersion: input.acknowledgement === undefined ? 1 : 2,
       completionDelivery: "proactive_required",
       status: "queued",
       attemptCount: 0,
@@ -169,13 +192,60 @@ export class CodingTaskService {
       startedAt: null,
       completedAt: null,
       updatedAt: admittedAt,
-    });
+    };
+    const acceptanceEffect = input.acknowledgement === undefined
+      ? undefined
+      : {
+          taskId,
+          kind: "acceptance" as const,
+          state: "pending" as const,
+          attemptCount: 0,
+          content: input.acknowledgement,
+          providerReceipt: "",
+          lastError: "",
+          revision: 1,
+          updatedAt: admittedAt,
+        };
+    const record = store.createCodingTask(pending, acceptanceEffect);
     this.schedule.ensureCodingTaskSchedule({
       taskId,
       installationId: installation.installationId,
       availableAt: admittedAt,
     });
+    if (record.messageProtocolVersion === 2 && input.acknowledgement !== undefined) {
+      this.#ensureAcceptance(store, record, input.acknowledgement, admittedAt);
+    }
     return record;
+  }
+
+  #ensureAcceptance(
+    store: ReturnType<WorkspaceManager["open"]>,
+    task: CodingTaskRecord,
+    content: string,
+    now: number,
+  ): void {
+    store.createCodingTaskMessageEffect({
+      taskId: task.taskId,
+      kind: "acceptance",
+      state: "pending",
+      attemptCount: 0,
+      content,
+      providerReceipt: "",
+      lastError: "",
+      revision: 1,
+      updatedAt: now,
+    });
+    const ensure = this.schedule.ensureCodingTaskMessageSchedule;
+    if (ensure === undefined) {
+      throw new Error("coding task message scheduling is unavailable");
+    }
+    ensure.call(this.schedule, {
+      taskId: task.taskId,
+      kind: "acceptance",
+      installationId: task.installationId,
+      status: "pending",
+      availableAt: now,
+    });
   }
 
   existingForInbox(
@@ -203,10 +273,42 @@ export class CodingTaskService {
     }
     let repaired = 0;
     const store = this.workspaces.open(installation);
+    for (const task of store.listCodingTasks()) {
+      if (task.messageProtocolVersion !== 2) continue;
+      const acceptance = store.getCodingTaskMessageEffect(task.taskId, "acceptance");
+      if (acceptance !== null) {
+        const before = this.schedule.getCodingTaskMessageSchedule?.(
+          task.taskId,
+          "acceptance",
+        );
+        if (this.schedule.ensureCodingTaskMessageSchedule !== undefined) {
+          this.schedule.ensureCodingTaskMessageSchedule.call(this.schedule, {
+              taskId: task.taskId,
+              kind: "acceptance",
+              installationId: task.installationId,
+              status: "pending",
+              availableAt: now,
+            });
+        }
+        if (before === null) repaired += 1;
+      }
+      if (
+        task.status === "completed" ||
+        task.status === "failed" ||
+        task.status === "cancelled"
+      ) {
+        const before = store.listCodingTaskMessageEffects(task.taskId).length;
+        this.#materializeCompletion(store, task, now);
+        if (store.listCodingTaskMessageEffects(task.taskId).length > before) repaired += 1;
+      } else if (store.deleteCodingTaskCompletionEffects(task.taskId) > 0) {
+        this.schedule.deleteCodingTaskCompletionSchedules?.(task.taskId);
+        repaired += 1;
+      }
+    }
     for (const task of store.listRecoverableCodingTasks()) {
       const scheduled = this.schedule.getCodingTaskSchedule?.(task.taskId);
       if (scheduled?.status === "cancelled") {
-        this.workspaces.open(installation).transitionCodingTask({
+        const cancelled = store.transitionCodingTask({
           taskId: task.taskId,
           expectedRevision: task.revision,
           expectedStatus: task.status,
@@ -216,6 +318,16 @@ export class CodingTaskService {
           detail: {},
           patch: { completedAt: now },
         });
+        if (cancelled.messageProtocolVersion === 1) {
+          store.ensureCodingTaskNotification(cancelled.taskId, now);
+          this.schedule.ensureCodingNotificationSchedule?.({
+            taskId: cancelled.taskId,
+            installationId: cancelled.installationId,
+            availableAt: now,
+          });
+        } else {
+          this.#materializeCompletion(store, cancelled, now);
+        }
         repaired += 1;
         continue;
       }
@@ -244,6 +356,7 @@ export class CodingTaskService {
     const ensureNotification = this.schedule.ensureCodingNotificationSchedule;
     if (ensureNotification !== undefined) {
       for (const task of store.listCodingTasks()) {
+        if (task.messageProtocolVersion !== 1) continue;
         if (
           task.status !== "completed" &&
           task.status !== "failed" &&
@@ -305,12 +418,16 @@ export class CodingTaskService {
       patch: nextStatus === "cancelled" ? { completedAt: input.now } : {},
     });
     if (nextStatus === "cancelled") {
-      store.ensureCodingTaskNotification(result.taskId, input.now);
-      this.schedule.ensureCodingNotificationSchedule?.({
-        taskId: result.taskId,
-        installationId: result.installationId,
-        availableAt: input.now,
-      });
+      if (result.messageProtocolVersion === 1) {
+        store.ensureCodingTaskNotification(result.taskId, input.now);
+        this.schedule.ensureCodingNotificationSchedule?.({
+          taskId: result.taskId,
+          installationId: result.installationId,
+          availableAt: input.now,
+        });
+      } else {
+        this.#materializeCompletion(store, result, input.now);
+      }
     }
     return result;
   }
@@ -358,12 +475,44 @@ export class CodingTaskService {
         completedAt: null,
       },
     });
-    store.resetCodingTaskNotification(result.taskId, input.now);
+    if (result.messageProtocolVersion === 1) {
+      store.resetCodingTaskNotification(result.taskId, input.now);
+    } else {
+      store.deleteCodingTaskCompletionEffects(result.taskId);
+      const removeSchedules = this.schedule.deleteCodingTaskCompletionSchedules;
+      if (removeSchedules === undefined) {
+        throw new Error("coding task message scheduling does not support retries");
+      }
+      removeSchedules.call(this.schedule, result.taskId);
+    }
     requeue.call(this.schedule, {
       taskId: result.taskId,
       installationId: result.installationId,
       availableAt: input.now,
     });
     return result;
+  }
+
+  #materializeCompletion(
+    store: ReturnType<WorkspaceManager["open"]>,
+    task: CodingTaskRecord,
+    now: number,
+  ): void {
+    const ensure = this.schedule.ensureCodingTaskMessageSchedule;
+    const release = this.schedule.releaseCodingTaskCompletionSchedules;
+    if (ensure === undefined || release === undefined) {
+      throw new Error("coding task message scheduling is unavailable");
+    }
+    materializeCodingTaskCompletionEffects(
+      {
+        ensureCodingTaskMessageSchedule: (input) =>
+          ensure.call(this.schedule, input),
+        releaseCodingTaskCompletionSchedules: (taskId, releasedAt) =>
+          release.call(this.schedule, taskId, releasedAt),
+      },
+      store,
+      task,
+      now,
+    );
   }
 }

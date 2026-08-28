@@ -310,8 +310,12 @@ export class FeishuAdapter implements ChannelAdapter {
     try {
       const providerMessageId = await this.#openApi.sendMessage({
         accessToken,
-        receiveId: target.conversationId,
-        receiveIdType: "chat_id",
+        receiveId:
+          target.addressing === "originator"
+            ? target.senderId
+            : target.conversationId,
+        receiveIdType:
+          target.addressing === "originator" ? "open_id" : "chat_id",
         message,
       });
       return { providerMessageId, mode: "proactive" };
