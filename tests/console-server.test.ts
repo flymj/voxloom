@@ -65,6 +65,18 @@ test("embeds a CSP-compatible localized workbench that remembers its token local
   expect(CONSOLE_JS).toContain("直接、自然地回答用户的问题");
   expect(CONSOLE_JS).toContain("恢复内置模板");
   expect(CONSOLE_JS).toContain('action === "agent-reset-instructions"');
+  expect(CONSOLE_JS).toContain("后台执行（可继续聊天）");
+  expect(CONSOLE_JS).toContain("当前会话执行（等待完成）");
+  expect(CONSOLE_JS).toContain(
+    'codingExecutionMode: values.get("codingExecutionMode")',
+  );
+  expect(CONSOLE_JS).toContain(
+    'agent.capabilityPacks.includes("coding")',
+  );
+  expect(CONSOLE_JS).toContain("完成交付方式");
+  expect(CONSOLE_JS).toContain("消息协议");
+  expect(CONSOLE_JS).toContain("交付效果状态");
+  expect(CONSOLE_JS).not.toContain("effect.content +");
   for (const view of [
     "overview",
     "agents",
@@ -102,6 +114,52 @@ test("creates an Agent with built-in behavior through the admin API", async () =
   expect(await response.json()).toMatchObject({
     displayName: "Natural Helper",
     instructions: expect.stringContaining("直接、自然地回答用户的问题"),
+  });
+});
+
+test("persists the Agent coding execution mode through the admin API", async () => {
+  const value = fixture();
+  const console = await startAdminConsole({
+    paths: value.paths,
+    hostname: "127.0.0.1",
+    port: 0,
+    token: "test-console-token",
+  });
+  stops.push(console.stop);
+
+  const createdResponse = await fetch(`${console.origin}/api/admin/v1/agents`, {
+    method: "POST",
+    headers: headers(console.origin),
+    body: JSON.stringify({
+      displayName: "Foreground Builder",
+      modelId: "fixture:model",
+      capabilityPacks: ["coding"],
+      codingExecutionMode: "foreground",
+    }),
+  });
+  const created = await createdResponse.json() as {
+    agentId: string;
+    revision: number;
+    codingExecutionMode: string;
+  };
+  expect(createdResponse.status).toBe(201);
+  expect(created.codingExecutionMode).toBe("foreground");
+
+  const updatedResponse = await fetch(
+    `${console.origin}/api/admin/v1/agents/${created.agentId}`,
+    {
+      method: "PATCH",
+      headers: headers(console.origin),
+      body: JSON.stringify({
+        expectedRevision: created.revision,
+        codingExecutionMode: "background",
+      }),
+    },
+  );
+  expect(updatedResponse.status).toBe(200);
+  expect(await updatedResponse.json()).toMatchObject({
+    codingExecutionMode: "background",
+    revision: created.revision + 1,
   });
 });
 

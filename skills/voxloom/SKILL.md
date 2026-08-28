@@ -27,6 +27,14 @@ DingTalk recovery, and the current command groups.
 - For read-only repository questions on a coding-capable Agent with an enabled
   bound workspace, collect workspace evidence concurrently with knowledge and
   synthesize one foreground answer. Keep writes on the durable coding-task path.
+- Treat `codingExecutionMode` as an Agent property for write-required coding
+  tasks only. `background` acknowledges intent and steps, releases the
+  conversation, and reports completion proactively. `foreground` waits and
+  streams in the source conversation. Capacity or missing streaming support
+  must visibly degrade foreground work to background recovery.
+- For protocol-v2 group tasks, acceptance precedes independent group-summary
+  and originator-direct completion effects. Successful foreground delivery
+  must not also send those effects; recovered foreground work may use them.
 - Register only explicitly authorized workspace roots. Automatic allocation
   must remain beneath an enabled Workspace Pool; never scan a machine for
   writable directories.
@@ -42,6 +50,9 @@ DingTalk recovery, and the current command groups.
   stored credentials.
 - Use `doctor --deep` after configuration changes. A real DingTalk receipt is a
   separate acceptance gate from local tests and SDK request-shape checks.
+- Treat Registry and workspace migrations as forward-only. Back up the data
+  directory before upgrade rehearsals and never suggest opening a migrated
+  store with an older binary.
 
 ## Skill maintenance
 

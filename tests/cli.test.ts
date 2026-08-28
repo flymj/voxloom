@@ -342,6 +342,65 @@ test("creates and revision-updates a coding-capable Agent", async () => {
   expect(stale.stderr).toContain("revision conflict");
 });
 
+test("configures and validates the Agent coding execution mode", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "voxloom-cli-agent-mode-"));
+  roots.push(dataDir);
+  const createdResult = await runCli([
+    "--data-dir", dataDir,
+    "agent", "add",
+    "--name", "Foreground Builder",
+    "--model", "fixture:model",
+    "--capabilities", "coding",
+    "--coding-execution-mode", "foreground",
+    "--json",
+  ]);
+  expect(createdResult.code).toBe(0);
+  const created = JSON.parse(createdResult.stdout) as {
+    agentId: string;
+    revision: number;
+    codingExecutionMode: string;
+  };
+  expect(created.codingExecutionMode).toBe("foreground");
+
+  const shown = await runCli([
+    "--data-dir", dataDir,
+    "agent", "show",
+    "--agent", created.agentId,
+    "--json",
+  ]);
+  const listed = await runCli([
+    "--data-dir", dataDir,
+    "agent", "list",
+    "--json",
+  ]);
+  expect(JSON.parse(shown.stdout).codingExecutionMode).toBe("foreground");
+  expect(JSON.parse(listed.stdout)[0].codingExecutionMode).toBe("foreground");
+
+  const invalid = await runCli([
+    "--data-dir", dataDir,
+    "agent", "update",
+    "--agent", created.agentId,
+    "--expected-revision", String(created.revision),
+    "--coding-execution-mode", "later",
+    "--json",
+  ]);
+  expect(invalid.code).toBe(2);
+
+  const updated = await runCli([
+    "--data-dir", dataDir,
+    "agent", "update",
+    "--agent", created.agentId,
+    "--expected-revision", String(created.revision),
+    "--coding-execution-mode", "background",
+    "--json",
+  ]);
+  expect(updated.code).toBe(0);
+  expect(JSON.parse(updated.stdout)).toMatchObject({
+    codingExecutionMode: "background",
+    revision: created.revision + 1,
+  });
+});
+
 test("never accepts a ClientSecret command-line flag", async () => {
   const result = await runCli([
     "channel",

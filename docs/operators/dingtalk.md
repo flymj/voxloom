@@ -30,6 +30,7 @@ voxloom agent add \
   --model MODEL_ID \
   --instructions "完成任务并验证结果。" \
   --capabilities assistant,coding \
+  --coding-execution-mode background \
   --max-concurrent-tasks unbounded \
   --max-child-agents 8 \
   --max-task-runtime-seconds 1800 \
@@ -47,8 +48,22 @@ current Agent revision:
 voxloom agent list --json
 voxloom agent show --agent AGENT_ID --json
 voxloom agent update --agent AGENT_ID --expected-revision REVISION \
-  --capabilities assistant,coding --json
+  --capabilities assistant,coding \
+  --coding-execution-mode foreground --json
 ```
+
+`--coding-execution-mode` is an Agent property for write-required coding
+tasks. `background` is the default: VoxLoom first replies with the understood
+intention and an initial task breakdown, then releases the conversation. When
+the task finishes, a group-originated task gets an ordered group summary and
+direct detail; a direct-originated task gets detail in the direct chat.
+
+`foreground` sends the same intention and breakdown at the head of a streaming
+card, then waits in that conversation until completion. It blocks only that
+conversation lane, not other groups or direct chats. If concurrent-task
+capacity is full or streaming is unavailable, VoxLoom visibly moves the task
+to background recovery. Knowledge questions and read-only repository questions
+always answer in the current conversation regardless of this setting.
 
 ## 2. Authorize coding roots
 
@@ -194,12 +209,18 @@ voxloom task retry --task TASK_ID --expected-revision REVISION --json
 
 ## 7. Completion notification behavior
 
-Terminal tasks are notified independently from Runtime execution and code
-integration. VoxLoom first sends a proactive direct message to the stored
-originating DingTalk user. Transient failures retry from a durable lease
-without rerunning Runtime. A permanent direct-send rejection for a task that
-originated in a group falls back once to that group; direct-origin tasks never
-fall back to a group.
+Terminal notifications are independent from Runtime execution and code
+integration. New protocol-v2 background tasks deliver their acceptance before
+releasing completion effects. Group-originated work has independent group
+summary and direct-detail effects, so one delivery can retry without rerunning
+the task or suppressing the other. Direct-originated work has only its direct
+detail effect. Successful foreground execution finishes the source card and
+creates no duplicate completion effects; lease expiry or card failure switches
+the durable task to proactive recovery.
+
+Legacy protocol-v1 rows keep their previous direct-first notification and
+group fallback behavior. Migrations are forward-only and do not rewrite those
+existing task rows.
 
 The current organization-group API request has no documented native at-user
 field. The fallback therefore includes textual `@DisplayName` attribution but
@@ -224,3 +245,7 @@ Future Feishu or other adapters implement the provider-neutral
 reaction, streaming presentation, and proactive send. Agent definitions,
 Runtime routing, task storage, and knowledge isolation must not branch on
 DingTalk or expose provider identities to Flyclaw Runtime.
+
+The local and compiled gates do not prove the provider behavior above. Keep
+real DingTalk callback, card, reaction, acceptance, group summary, and direct
+detail evidence as a separate redacted live acceptance receipt.

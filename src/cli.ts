@@ -6,6 +6,7 @@ import type {
   AgentCapability,
   AgentCreateInput,
   AgentLimits,
+  CodingExecutionMode,
   Provider,
 } from "./domain.ts";
 import { runDoctor } from "./doctor.ts";
@@ -46,7 +47,7 @@ interface ParsedOptions {
 
 const HELP = `Usage:
   voxloom [--data-dir PATH] init [--json]
-  voxloom [--data-dir PATH] agent add --name NAME --model MODEL [--instructions TEXT] [--capabilities assistant,coding] [--knowloom-kb KB] [limits] [--json]
+  voxloom [--data-dir PATH] agent add --name NAME --model MODEL [--instructions TEXT] [--capabilities assistant,coding] [--coding-execution-mode background|foreground] [--knowloom-kb KB] [limits] [--json]
   voxloom [--data-dir PATH] agent list|show|update|enable|disable [options] [--json]
   voxloom [--data-dir PATH] coding-workspace add|list|show|enable|disable [options] [--json]
   voxloom [--data-dir PATH] node list|show|configure|enable|disable [options] [--json]
@@ -172,6 +173,7 @@ const AGENT_CONFIG_OPTIONS = [
   "--model",
   "--instructions",
   "--capabilities",
+  "--coding-execution-mode",
   "--knowloom-kb",
   "--max-concurrent-tasks",
   "--max-child-agents",
@@ -199,6 +201,19 @@ function agentCapabilities(options: ParsedOptions): AgentCapability[] | undefine
     throw new Error("--capabilities must contain assistant and/or coding");
   }
   return values as AgentCapability[];
+}
+
+function agentCodingExecutionMode(
+  options: ParsedOptions,
+): CodingExecutionMode | undefined {
+  const value = options.values.get("--coding-execution-mode");
+  if (value === undefined) return undefined;
+  if (value !== "background" && value !== "foreground") {
+    throw new Error(
+      "--coding-execution-mode must be background or foreground",
+    );
+  }
+  return value;
 }
 
 function unboundedInteger(
@@ -337,6 +352,7 @@ async function agentCommand(
   if (action === "add") {
     const options = parseOptions(args.slice(1), AGENT_CONFIG_OPTIONS);
     const capabilities = agentCapabilities(options);
+    const codingExecutionMode = agentCodingExecutionMode(options);
     const limits = agentLimits(options);
     const knowloomKb = agentKnowloomKb(options);
     const input: AgentCreateInput = {
@@ -346,6 +362,9 @@ async function agentCommand(
     const instructions = options.values.get("--instructions");
     if (instructions !== undefined) input.instructions = instructions;
     if (capabilities !== undefined) input.capabilityPacks = capabilities;
+    if (codingExecutionMode !== undefined) {
+      input.codingExecutionMode = codingExecutionMode;
+    }
     if (limits !== undefined) input.limits = limits;
     if (knowloomKb !== undefined) input.knowloomKb = knowloomKb;
     return success(
@@ -375,12 +394,16 @@ async function agentCommand(
     const modelId = options.values.get("--model");
     const instructions = options.values.get("--instructions");
     const capabilities = agentCapabilities(options);
+    const codingExecutionMode = agentCodingExecutionMode(options);
     const limits = agentLimits(options);
     const knowloomKb = agentKnowloomKb(options);
     if (displayName !== undefined) patch.displayName = displayName;
     if (modelId !== undefined) patch.modelId = modelId;
     if (instructions !== undefined) patch.instructions = instructions;
     if (capabilities !== undefined) patch.capabilityPacks = capabilities;
+    if (codingExecutionMode !== undefined) {
+      patch.codingExecutionMode = codingExecutionMode;
+    }
     if (limits !== undefined) patch.limits = limits;
     if (knowloomKb !== undefined) patch.knowloomKb = knowloomKb;
     return success(

@@ -30,6 +30,18 @@ defaults to the built-in natural-answer behavior. Supplying it stores the
 custom text, while later built-in template updates leave existing Agents
 unchanged.
 
+Coding-capable Agents accept:
+
+```text
+--coding-execution-mode background|foreground
+```
+
+Omission defaults to `background` on create and preserves the current value on
+update. The property applies only to coding requests that require writes;
+knowledge and read-only repository questions stay foreground. At capacity or
+without Channel streaming, foreground write work visibly falls back to the
+durable background queue.
+
 ## Background work and resources
 
 ```text
@@ -77,3 +89,8 @@ voxloom --data-dir DATA job list|show|plan|cancel|retry --json
 `task` refers to Channel-admitted coding work with Runtime authority snapshots
 and notification recovery. `job` refers to scheduled Routine work and carries
 a machine/Workspace Lease.
+
+Task detail includes execution mode, protocol, completion-delivery disposition,
+and message-effect states. Protocol-v2 group work orders acceptance before its
+independent group-summary and originator-direct completion effects. A completed
+foreground source stream does not send duplicate proactive effects.

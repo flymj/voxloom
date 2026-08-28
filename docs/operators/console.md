@@ -46,7 +46,7 @@ copy.
 The console deliberately separates a reusable Agent from a running instance:
 
 - **Agent** is a reusable definition containing a name, model, instructions,
-  capabilities, limits, enabled state, and revision.
+  capabilities, coding execution mode, limits, enabled state, and revision.
 - **Channel** is one provider connection. One DingTalk Channel can receive many
   groups and direct chats.
 - **Discovered conversation** is a group or direct chat observed by a Channel.
@@ -66,6 +66,9 @@ coding state remain separate.
 1. Open **Agents** and create a reusable definition.
 2. Keep **问答助手** for normal knowledge-backed help. Add **编程** only when
    the Agent should receive file, terminal, Git, and child-agent tools.
+   For write-required coding tasks, choose **后台执行（可继续聊天）** or
+   **当前会话执行（等待完成）**. This setting does not delay knowledge or
+   read-only repository answers.
 3. If coding is enabled, open **编程空间** and authorize an existing absolute
    repository directory.
 4. Open **渠道与会话**, choose **接入钉钉**, and enter the Client ID, Robot
@@ -94,17 +97,22 @@ may edit them before saving. The saved text belongs to that Agent revision and
 does not change when a later VoxLoom version updates the built-in template;
 the edit form's **恢复内置模板** action is the explicit reset path.
 
-The `coding` capability adds durable background coding tasks, repository
-tools, and bounded child-agent fan-out. The Agent must also be bound to an
-enabled coding workspace. Optional limits cover concurrent tasks, child agents
+The `coding` capability adds durable coding tasks, repository tools, and
+bounded child-agent fan-out. The Agent must also be bound to an enabled coding
+workspace. **后台执行** immediately shows the understood intention and task
+breakdown, releases the conversation, then proactively reports completion.
+**当前会话执行** streams in the source conversation and occupies only that
+conversation lane; other installations remain responsive. If task capacity is
+full or the Channel cannot stream, VoxLoom says so and moves the task to the
+durable background queue. Optional limits cover concurrent tasks, child agents
 per task, task and child runtimes, and tool calls. Empty limits use the Runtime
 default rather than inventing a console-only value.
 
 For a read-only repository question, VoxLoom queries the available knowledge
 and inspects the bound coding workspace concurrently. The foreground Agent
 then combines both internal evidence streams into one natural answer. Neither
-collector can grant write authority; requests that require changes continue to
-use durable background coding tasks.
+collector can grant write authority; requests that require changes enter the
+durable coding-task path and follow the Agent's selected execution mode.
 
 ## Knowledge
 
@@ -139,13 +147,18 @@ those facts naturally instead of describing the retrieval process.
 The task overview contains aggregate counts only. Select an installation to
 see safe task IDs, states, revisions, digests, integration state, and reminder
 state. Open one exact task to view the recorded originator, original request,
-Runtime parent and child receipts, events, result, and completion-notification
-status.
+Runtime parent and child receipts, events, result, execution mode,
+completion-delivery disposition, message protocol, and each delivery effect's
+state. Effect content is not copied into overview cards.
 
 Cancellation and retry are revision checked. A retry creates a new execution
 attempt and retains the prior receipts. When work reaches a terminal state,
-VoxLoom durably attempts a proactive direct reminder to the originating user.
-A notification failure does not rerun or roll back completed coding work.
+Background group tasks deliver a short group summary and an independent direct
+detail to the originating user after the acceptance is terminal. Direct-chat
+tasks deliver detail in that chat. A successful foreground stream creates no
+duplicate completion messages; interrupted foreground work switches to the
+same proactive recovery path. A notification failure does not rerun or roll
+back completed coding work.
 
 ## Conflicts and connection loss
 
@@ -165,3 +178,7 @@ secret redaction, revision conflicts, API/UI behavior, compiled operation, and
 responsive rendering. They do not prove a real DingTalk callback, visible
 card, reaction, replay ACK, proactive message, or future Feishu adapter. Those
 remain separate Channel live gates.
+
+Registry and installation-workspace migrations are forward-only. Back up the
+data directory before an upgrade rehearsal; do not expect an older VoxLoom
+binary to open a migrated store.

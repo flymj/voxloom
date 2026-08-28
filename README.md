@@ -53,12 +53,22 @@ Stop it with `Ctrl-C`.
 The normal setup order is:
 
 1. Create one or more reusable Agent definitions.
+   For coding-capable Agents, choose whether write tasks run in the background
+   (the default) or wait and stream in their current conversation.
 2. Register pre-authorized coding workspaces where needed.
 3. Add a Channel connection and configure its card/reaction settings.
 4. Start VoxLoom so incoming conversations are discovered.
 5. Bind each group to one Agent definition, an Agent revision policy, and an
    optional coding workspace.
 6. Inspect, cancel, or retry durable coding tasks by revision.
+
+The execution-mode setting applies only to coding requests that require
+writes. Knowledge questions and read-only repository questions still answer in
+the current conversation. Background tasks acknowledge the understood intent
+and initial breakdown before releasing the conversation; foreground tasks keep
+only that conversation lane occupied until the source stream completes.
+Capacity pressure or missing streaming support visibly degrades a foreground
+task to durable background execution.
 
 For background work, initialize the local resource inventory, create a Routine,
 then inspect its Jobs and Workspace Leases through the CLI. The operator Skill
@@ -82,3 +92,6 @@ and notification recovery checks are available. Real DingTalk acceptance is a
 separate gate and remains `NOT RUN` until a redacted provider receipt is
 recorded. Source tests and SDK request-shape tests are not substitutes for a
 live Stream callback, visible card, reaction, or proactive direct message.
+Registry and workspace migrations are forward-only; use a data-directory
+backup when validating an upgrade because an older binary cannot reopen the
+new schema.
