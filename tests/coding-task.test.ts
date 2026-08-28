@@ -152,6 +152,17 @@ test("persists task content in one installation and only a minimal global schedu
     agentRevision: first.agent.revision,
     codingWorkspaceId: first.codingWorkspace.codingWorkspaceId,
     codingWorkspaceRevision: first.codingWorkspace.revision,
+    executionMode: "background",
+    taskBrief: {
+      schemaVersion: "voxloom.coding-task-brief.v1",
+      intention: "",
+      steps: [],
+      deliverables: [],
+      source: "fallback",
+    },
+    taskBriefDigest: "",
+    messageProtocolVersion: 1,
+    completionDelivery: "proactive_required",
     status: "queued",
     attemptCount: 0,
     notificationState: "pending",
@@ -161,6 +172,7 @@ test("persists task content in one installation and only a minimal global schedu
     capabilities: ["coding"],
     limits: first.agent.limits,
   });
+  expect(admitted.agentSnapshot.codingExecutionMode).toBe("background");
 
   const schedule = first.registry.getCodingTaskSchedule(admitted.taskId)!;
   expect(schedule).toMatchObject({

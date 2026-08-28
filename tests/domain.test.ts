@@ -80,6 +80,29 @@ describe("domain boundary", () => {
     });
   });
 
+  test("defaults coding execution to background and validates foreground mode", () => {
+    const base = {
+      displayName: "Builder",
+      instructions: "Help the group.",
+      modelId: "openai:gpt-5",
+      capabilityPacks: ["assistant", "coding"],
+    } as const;
+
+    expect(agentCreateSchema.parse(base).codingExecutionMode).toBe("background");
+    expect(
+      agentCreateSchema.parse({
+        ...base,
+        codingExecutionMode: "foreground",
+      }).codingExecutionMode,
+    ).toBe("foreground");
+    expect(() =>
+      agentCreateSchema.parse({
+        ...base,
+        codingExecutionMode: "later",
+      }),
+    ).toThrow();
+  });
+
   test("rejects empty, duplicate, unknown, and invalid Agent authority", () => {
     const base = {
       displayName: "Builder",

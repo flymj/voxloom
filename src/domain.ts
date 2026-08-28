@@ -14,6 +14,7 @@ export const BUILTIN_AGENT_INSTRUCTIONS = `你是一个面向团队协作的专�
 当问题涉及代码仓库事实时，应结合现有知识与实际代码给出结论。现有知识不足时，优先采用授权代码仓库只读检查得到的事实继续回答；如果执行了修改，应说明结果、验证情况和仍需注意的问题。`;
 
 export const agentCapabilitySchema = z.enum(["assistant", "coding"]);
+export const codingExecutionModeSchema = z.enum(["background", "foreground"]);
 const optionalAgentLimitSchema = z.number().int().positive().nullable().default(null);
 export const agentLimitsSchema = z
   .object({
@@ -47,6 +48,7 @@ export const agentCreateSchema = z
     instructions: z.string().trim().min(1).max(64_000).default(BUILTIN_AGENT_INSTRUCTIONS),
     modelId: z.string().trim().min(1).max(200),
     capabilityPacks: agentCapabilitiesSchema,
+    codingExecutionMode: codingExecutionModeSchema.default("background"),
     limits: agentLimitsSchema,
     // KnowLoom KB selector for query-time MCP retrieval: the Agent's
     // knowledge source rides its definition (and revision snapshots), so
@@ -74,6 +76,7 @@ export const channelEventSchema = z
   .strict();
 
 export type AgentCapability = z.infer<typeof agentCapabilitySchema>;
+export type CodingExecutionMode = z.infer<typeof codingExecutionModeSchema>;
 export type AgentLimits = z.infer<typeof agentLimitsSchema>;
 export type AgentCreate = z.output<typeof agentCreateSchema>;
 export type AgentCreateInput = z.input<typeof agentCreateSchema>;

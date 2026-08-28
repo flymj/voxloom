@@ -1,4 +1,30 @@
-import type { AgentLimits } from "../domain.ts";
+import type { AgentLimits, CodingExecutionMode } from "../domain.ts";
+
+export interface CodingTaskBrief {
+  schemaVersion: "voxloom.coding-task-brief.v1";
+  intention: string;
+  steps: string[];
+  deliverables: string[];
+  source: "model" | "fallback";
+}
+
+export type CodingTaskMessageKind =
+  | "acceptance"
+  | "completion_group"
+  | "completion_direct";
+
+export interface CodingTaskMessageEffect {
+  taskId: string;
+  kind: CodingTaskMessageKind;
+  state: "pending" | "delivering" | "retry" | "delivered" | "failed";
+  attemptCount: number;
+  content: string;
+  contentDigest: string;
+  providerReceipt: string;
+  lastError: string;
+  revision: number;
+  updatedAt: number;
+}
 
 export type CodingTaskStatus =
   | "queued"
@@ -37,6 +63,7 @@ export interface CodingTaskRecord {
     instructions: string;
     modelId: string;
     capabilityPacks: Array<"assistant" | "coding">;
+    codingExecutionMode: CodingExecutionMode;
     limits: AgentLimits;
   };
   agentSnapshotDigest: string;
@@ -44,6 +71,14 @@ export interface CodingTaskRecord {
   codingWorkspaceRevision: number;
   codingWorkspaceRootDigest: string;
   authoritySnapshot: CodingTaskAuthoritySnapshot;
+  executionMode: CodingExecutionMode;
+  taskBrief: CodingTaskBrief;
+  taskBriefDigest: string;
+  messageProtocolVersion: 1 | 2;
+  completionDelivery:
+    | "source_stream_pending"
+    | "source_stream_delivered"
+    | "proactive_required";
   status: CodingTaskStatus;
   attemptCount: number;
   revision: number;
@@ -71,6 +106,7 @@ export type CodingTaskMutablePatch = Partial<
     | "resultText"
     | "errorText"
     | "notificationState"
+    | "completionDelivery"
     | "startedAt"
     | "completedAt"
   >

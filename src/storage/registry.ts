@@ -38,7 +38,7 @@ import {
   type WorkspacePoolCreate,
 } from "../automation/model.ts";
 
-const SCHEMA_VERSION = 16;
+const SCHEMA_VERSION = 17;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS schema_meta(
   singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -50,6 +50,7 @@ CREATE TABLE IF NOT EXISTS agents(
   instructions TEXT NOT NULL,
   model_id TEXT NOT NULL,
   capability_packs TEXT NOT NULL,
+  coding_execution_mode TEXT NOT NULL DEFAULT 'background',
   limits_json TEXT NOT NULL DEFAULT '{"maxConcurrentTasks":null,"maxChildAgentsPerTask":null,"maxTaskRuntimeSeconds":null,"maxChildRuntimeSeconds":null,"maxToolCallsPerTask":null}',
   knowloom_kb TEXT,
   enabled INTEGER NOT NULL,
@@ -64,6 +65,7 @@ CREATE TABLE IF NOT EXISTS agent_revisions(
   instructions TEXT NOT NULL,
   model_id TEXT NOT NULL,
   capability_packs TEXT NOT NULL,
+  coding_execution_mode TEXT NOT NULL DEFAULT 'background',
   limits_json TEXT NOT NULL,
   knowloom_kb TEXT,
   enabled INTEGER NOT NULL,
@@ -324,6 +326,23 @@ CREATE INDEX IF NOT EXISTS idx_coding_notification_schedule_claim
   ON coding_notification_schedule(
     status,available_at,lease_until,created_at,task_id
   );
+CREATE TABLE IF NOT EXISTS coding_task_message_schedule(
+  task_id TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK(kind IN(
+    'acceptance','completion_group','completion_direct'
+  )),
+  installation_id TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN(
+    'pending','processing','retry','completed','failed','blocked'
+  )),
+  attempt_count INTEGER NOT NULL,
+  lease_owner TEXT,
+  lease_until INTEGER,
+  available_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY(task_id,kind)
+);
 CREATE TABLE IF NOT EXISTS audit(
   audit_id TEXT PRIMARY KEY,
   action TEXT NOT NULL,
@@ -354,6 +373,7 @@ const COUNTABLE_TABLES = new Set([
   "coding_task_schedule",
   "coding_integration_leases",
   "coding_notification_schedule",
+  "coding_task_message_schedule",
   "audit",
 ] as const);
 
@@ -452,6 +472,7 @@ interface AgentRow {
   instructions: string;
   model_id: string;
   capability_packs: string;
+  coding_execution_mode: "background" | "foreground";
   limits_json: string;
   knowloom_kb: string | null;
   enabled: number;
@@ -677,6 +698,7 @@ function agentFromRow(row: AgentRow): AgentDefinition {
     instructions: row.instructions,
     modelId: row.model_id,
     capabilityPacks: JSON.parse(row.capability_packs),
+    codingExecutionMode: row.coding_execution_mode,
     limits: JSON.parse(row.limits_json),
     knowloomKb: row.knowloom_kb ?? null,
   });
@@ -1203,6 +1225,21 @@ export class Registry {
           `);
           current = 16;
         }
+        if (current === 16) {
+          addColumnIfMissing(
+            db,
+            "agents",
+            "coding_execution_mode",
+            "TEXT NOT NULL DEFAULT 'background'",
+          );
+          addColumnIfMissing(
+            db,
+            "agent_revisions",
+            "coding_execution_mode",
+            "TEXT NOT NULL DEFAULT 'background'",
+          );
+          current = 17;
+        }
         if (current !== version.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
         }
@@ -1215,6 +1252,13 @@ export class Registry {
     this.db.close();
   }
 
+  schemaVersion(): number {
+    const row = this.db
+      .query("SELECT version FROM schema_meta WHERE singleton=1")
+      .get() as { version: number };
+    return row.version;
+  }
+
   count(table: CountableTable): number {
     if (!COUNTABLE_TABLES.has(table)) throw new Error("unsupported count table");
     const row = this.db.query(`SELECT COUNT(*) AS count FROM ${table}`).get() as {
@@ -1225,12 +1269,17 @@ export class Registry {
 
   createAgent(input: AgentCreateInput): AgentDefinition {
     const parsed = agentCreateSchema.parse(input);
+    if (parsed.codingExecutionMode === "foreground") {
+      throw new Error(
+        "codingExecutionMode foreground is not available in this build",
+      );
+    }
     const agentId = crypto.randomUUID();
     const now = Date.now();
     this.db.transaction(() => {
       this.db
         .query(
-          "INSERT INTO agents(agent_id,display_name,instructions,model_id,capability_packs,limits_json,knowloom_kb,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,1,1,?,?)",
+          "INSERT INTO agents(agent_id,display_name,instructions,model_id,capability_packs,coding_execution_mode,limits_json,knowloom_kb,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,1,1,?,?)",
         )
         .run(
           agentId,
@@ -1238,6 +1287,7 @@ export class Registry {
           parsed.instructions,
           parsed.modelId,
           JSON.stringify(parsed.capabilityPacks),
+          parsed.codingExecutionMode,
           JSON.stringify(parsed.limits),
           parsed.knowloomKb,
           now,
@@ -1286,6 +1336,8 @@ export class Registry {
         instructions: patch.instructions ?? current.instructions,
         modelId: patch.modelId ?? current.modelId,
         capabilityPacks: patch.capabilityPacks ?? current.capabilityPacks,
+        codingExecutionMode:
+          patch.codingExecutionMode ?? current.codingExecutionMode,
         limits:
           patch.limits === undefined
             ? current.limits
@@ -1293,11 +1345,16 @@ export class Registry {
         knowloomKb:
           patch.knowloomKb === undefined ? current.knowloomKb : patch.knowloomKb,
       });
+      if (parsed.codingExecutionMode === "foreground") {
+        throw new Error(
+          "codingExecutionMode foreground is not available in this build",
+        );
+      }
       const now = Date.now();
       const changed = this.db
         .query(
           `UPDATE agents
-           SET display_name=?,instructions=?,model_id=?,capability_packs=?,limits_json=?,
+           SET display_name=?,instructions=?,model_id=?,capability_packs=?,coding_execution_mode=?,limits_json=?,
                knowloom_kb=?,revision=revision+1,updated_at=?
            WHERE agent_id=? AND revision=?`,
         )
@@ -1306,6 +1363,7 @@ export class Registry {
           parsed.instructions,
           parsed.modelId,
           JSON.stringify(parsed.capabilityPacks),
+          parsed.codingExecutionMode,
           JSON.stringify(parsed.limits),
           parsed.knowloomKb,
           now,
@@ -1345,10 +1403,10 @@ export class Registry {
       .query(
         `INSERT INTO agent_revisions(
            agent_id,revision,display_name,instructions,model_id,
-           capability_packs,limits_json,knowloom_kb,enabled,created_at
+           capability_packs,coding_execution_mode,limits_json,knowloom_kb,enabled,created_at
          )
          SELECT agent_id,revision,display_name,instructions,model_id,
-                capability_packs,limits_json,knowloom_kb,enabled,?
+                capability_packs,coding_execution_mode,limits_json,knowloom_kb,enabled,?
          FROM agents WHERE agent_id=?`,
       )
       .run(createdAt, agentId);

@@ -106,6 +106,7 @@ export class CodingTaskService {
       instructions: agent.instructions,
       modelId: agent.modelId,
       capabilityPacks: [...agent.capabilityPacks],
+      codingExecutionMode: agent.codingExecutionMode,
       limits: { ...agent.limits },
     };
     const authoritySnapshot = {
@@ -140,6 +141,17 @@ export class CodingTaskService {
       codingWorkspaceRevision: codingWorkspace.revision,
       codingWorkspaceRootDigest: digest(realpathSync(codingWorkspace.rootPath)),
       authoritySnapshot,
+      executionMode: agent.codingExecutionMode,
+      taskBrief: {
+        schemaVersion: "voxloom.coding-task-brief.v1",
+        intention: "",
+        steps: [],
+        deliverables: [],
+        source: "fallback",
+      },
+      taskBriefDigest: "",
+      messageProtocolVersion: 1,
+      completionDelivery: "proactive_required",
       status: "queued",
       attemptCount: 0,
       revision: 1,

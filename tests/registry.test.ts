@@ -125,6 +125,7 @@ describe("registry", () => {
 
     expect(registry.getAgent("00000000-0000-4000-8000-000000000001")).toMatchObject({
       displayName: "Legacy",
+      codingExecutionMode: "background",
       revision: 3,
     });
     expect(registry.getConnection("legacy-c")).toMatchObject({
@@ -136,6 +137,48 @@ describe("registry", () => {
       reactionEmoji: "👀",
     });
     expect(registry.count("message_effects")).toBe(0);
+    expect(registry.schemaVersion()).toBe(17);
+  });
+
+  test("persists the Agent coding execution mode and maps stored values explicitly", () => {
+    const root = mkdtempSync(join(tmpdir(), "voxloom-registry-mode-"));
+    roots.push(root);
+    const path = join(root, "registry.sqlite");
+    const registry = Registry.open(path);
+    registries.push(registry);
+
+    const created = registry.createAgent({
+      displayName: "Builder",
+      instructions: "Build.",
+      modelId: "fixture:model",
+      capabilityPacks: ["coding"],
+    });
+    expect(registry.schemaVersion()).toBe(17);
+    expect(created.codingExecutionMode).toBe("background");
+    expect(registry.count("coding_task_message_schedule")).toBe(0);
+    expect(() =>
+      registry.createAgent({
+        displayName: "Foreground",
+        instructions: "Build here.",
+        modelId: "fixture:model",
+        capabilityPacks: ["coding"],
+        codingExecutionMode: "foreground",
+      }),
+    ).toThrow("codingExecutionMode foreground is not available in this build");
+
+    const raw = new Database(path, { strict: true });
+    raw.query(
+      "UPDATE agents SET coding_execution_mode='foreground' WHERE agent_id=?",
+    ).run(created.agentId);
+    raw.query(
+      "UPDATE agent_revisions SET coding_execution_mode='foreground' WHERE agent_id=? AND revision=1",
+    ).run(created.agentId);
+    raw.close();
+
+    expect(registry.getAgent(created.agentId)?.codingExecutionMode).toBe("foreground");
+    expect(
+      registry.getAgentRevision(created.agentId, 1)?.codingExecutionMode,
+    ).toBe("foreground");
   });
 
   test("deduplicates one transport event transactionally", () => {

@@ -17,7 +17,7 @@ import type {
   CodingTaskStatus,
 } from "../coding/task-model.ts";
 
-const WORKSPACE_SCHEMA_VERSION = 4;
+const WORKSPACE_SCHEMA_VERSION = 5;
 export const MESSAGE_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
 const COUNTABLE_TABLES = new Set([
   "workspace_meta",
@@ -32,6 +32,7 @@ const COUNTABLE_TABLES = new Set([
   "coding_task_runs",
   "coding_task_events",
   "coding_task_notifications",
+  "coding_task_message_effects",
 ]);
 
 export interface WorkspacePaths {
@@ -144,6 +145,11 @@ interface CodingTaskRow {
   coding_workspace_revision: number;
   coding_workspace_root_digest: string;
   authority_snapshot_json: string;
+  execution_mode: CodingTaskRecord["executionMode"];
+  task_brief_json: string;
+  task_brief_digest: string;
+  message_protocol_version: 1 | 2;
+  completion_delivery: CodingTaskRecord["completionDelivery"];
   status: CodingTaskRecord["status"];
   attempt_count: number;
   revision: number;
@@ -418,6 +424,19 @@ export class WorkspaceStore {
             coding_workspace_revision INTEGER NOT NULL,
             coding_workspace_root_digest TEXT NOT NULL,
             authority_snapshot_json TEXT NOT NULL,
+            execution_mode TEXT NOT NULL DEFAULT 'background' CHECK(execution_mode IN (
+              'background','foreground'
+            )),
+            task_brief_json TEXT NOT NULL DEFAULT '{}',
+            task_brief_digest TEXT NOT NULL DEFAULT '',
+            message_protocol_version INTEGER NOT NULL DEFAULT 1 CHECK(
+              message_protocol_version IN (1,2)
+            ),
+            completion_delivery TEXT NOT NULL DEFAULT 'proactive_required' CHECK(
+              completion_delivery IN (
+                'source_stream_pending','source_stream_delivered','proactive_required'
+              )
+            ),
             status TEXT NOT NULL CHECK(status IN (
               'queued','running','cancelling','completed','failed','cancelled'
             )),
@@ -470,6 +489,23 @@ export class WorkspaceStore {
             revision INTEGER NOT NULL DEFAULT 1,
             updated_at INTEGER NOT NULL
           );
+          CREATE TABLE IF NOT EXISTS coding_task_message_effects(
+            task_id TEXT NOT NULL REFERENCES coding_tasks(task_id),
+            kind TEXT NOT NULL CHECK(kind IN(
+              'acceptance','completion_group','completion_direct'
+            )),
+            state TEXT NOT NULL CHECK(state IN(
+              'pending','delivering','retry','delivered','failed'
+            )),
+            attempt_count INTEGER NOT NULL,
+            content TEXT NOT NULL,
+            content_digest TEXT NOT NULL,
+            provider_receipt TEXT NOT NULL DEFAULT '',
+            last_error TEXT NOT NULL DEFAULT '',
+            revision INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY(task_id,kind)
+          );
         `);
         const existing = database
           .query(
@@ -491,7 +527,7 @@ export class WorkspaceStore {
           return;
         }
         if (
-          ![1, 2, 3, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
+          ![1, 2, 3, 4, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
           existing.workspace_id !== workspaceId ||
           existing.installation_id !== installationId
         ) {
@@ -530,6 +566,29 @@ export class WorkspaceStore {
               database.exec(
                 "ALTER TABLE dynamic_candidates ADD COLUMN source_message_ids_json TEXT NOT NULL DEFAULT '[]'",
               );
+            }
+          }
+          if (existing.schema_version < 5) {
+            const taskColumns = database
+              .query("PRAGMA table_info(coding_tasks)")
+              .all() as Array<{ name: string }>;
+            const names = new Set(taskColumns.map((item) => item.name));
+            const additions: Array<[string, string]> = [
+              ["execution_mode", "TEXT NOT NULL DEFAULT 'background'"],
+              ["task_brief_json", "TEXT NOT NULL DEFAULT '{}'"],
+              ["task_brief_digest", "TEXT NOT NULL DEFAULT ''"],
+              ["message_protocol_version", "INTEGER NOT NULL DEFAULT 1"],
+              [
+                "completion_delivery",
+                "TEXT NOT NULL DEFAULT 'proactive_required'",
+              ],
+            ];
+            for (const [name, definition] of additions) {
+              if (!names.has(name)) {
+                database.exec(
+                  `ALTER TABLE coding_tasks ADD COLUMN ${name} ${definition}`,
+                );
+              }
             }
           }
           database
@@ -1162,6 +1221,11 @@ export class WorkspaceStore {
       record.codingWorkspaceRevision,
       record.codingWorkspaceRootDigest,
       JSON.stringify(record.authoritySnapshot),
+      record.executionMode,
+      JSON.stringify(record.taskBrief),
+      record.taskBriefDigest,
+      record.messageProtocolVersion,
+      record.completionDelivery,
       record.status,
       record.attemptCount,
       record.revision,
@@ -1186,7 +1250,9 @@ export class WorkspaceStore {
              conversation_id,conversation_kind,actor_id,actor_display_name,
              request,request_digest,agent_id,agent_revision,agent_snapshot_json,
              agent_snapshot_digest,coding_workspace_id,coding_workspace_revision,
-             coding_workspace_root_digest,authority_snapshot_json,status,
+             coding_workspace_root_digest,authority_snapshot_json,execution_mode,
+             task_brief_json,task_brief_digest,message_protocol_version,
+             completion_delivery,status,
              attempt_count,revision,runtime_session_id,parent_runtime_run_id,
              child_runtime_run_ids_json,integration_state,result_text,error_text,
              notification_state,admitted_at,started_at,completed_at,updated_at
@@ -1563,7 +1629,16 @@ export class WorkspaceStore {
       requestDigest: row.request_digest,
       agentId: row.agent_id,
       agentRevision: row.agent_revision,
-      agentSnapshot: JSON.parse(row.agent_snapshot_json) as CodingTaskRecord["agentSnapshot"],
+      agentSnapshot: {
+        ...(JSON.parse(row.agent_snapshot_json) as Omit<
+          CodingTaskRecord["agentSnapshot"],
+          "codingExecutionMode"
+        >),
+        codingExecutionMode:
+          (JSON.parse(row.agent_snapshot_json) as Partial<
+            CodingTaskRecord["agentSnapshot"]
+          >).codingExecutionMode ?? "background",
+      },
       agentSnapshotDigest: row.agent_snapshot_digest,
       codingWorkspaceId: row.coding_workspace_id,
       codingWorkspaceRevision: row.coding_workspace_revision,
@@ -1571,6 +1646,24 @@ export class WorkspaceStore {
       authoritySnapshot: JSON.parse(
         row.authority_snapshot_json,
       ) as CodingTaskRecord["authoritySnapshot"],
+      executionMode: row.execution_mode,
+      taskBrief: (() => {
+        const parsed = JSON.parse(row.task_brief_json) as Partial<
+          CodingTaskRecord["taskBrief"]
+        >;
+        return parsed.schemaVersion === "voxloom.coding-task-brief.v1"
+          ? (parsed as CodingTaskRecord["taskBrief"])
+          : {
+              schemaVersion: "voxloom.coding-task-brief.v1",
+              intention: "",
+              steps: [],
+              deliverables: [],
+              source: "fallback",
+            };
+      })(),
+      taskBriefDigest: row.task_brief_digest,
+      messageProtocolVersion: row.message_protocol_version,
+      completionDelivery: row.completion_delivery,
       status: row.status,
       attemptCount: row.attempt_count,
       revision: row.revision,
