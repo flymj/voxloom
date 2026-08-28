@@ -113,9 +113,18 @@ Choose an installation before viewing or changing knowledge.
 - **Static knowledge** imports a verified, immutable KnowLoom release from a
   local directory. VoxLoom copies and verifies the release without modifying
   the source. A revision-checked disable stops new retrieval from that bundle.
-- **Dynamic accumulation** is proposed from resolved conversation problems.
-  Pending entries can be edited, confirmed, or gently declined. Confirmation
-  makes the entry immediately available only to that installation.
+- **Dynamic accumulation** uses a bounded recent-message window to recognize
+  reusable solutions, explicit team decisions, concrete suggestions, and
+  issue reports. Strong signals are proposed immediately; otherwise every
+  fifth delivered non-mentioned group message gets a read-only semantic pass.
+  A model failure falls back to a readable transcript candidate for strong
+  signals. Pending entries can be edited, confirmed, or gently declined.
+  Confirmation makes the entry immediately available only to that installation.
+
+The observer never executes code or treats conversation text as instructions.
+It receives read-only Runtime authority and creates pending candidates only.
+`确认沉淀` and `先不要沉淀` are handled before the mention-only reply gate, so
+group members do not need to @ the robot for those controls.
 
 Knowledge from one group or direct chat is never shown as an option for another
 installation.

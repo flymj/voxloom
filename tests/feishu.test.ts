@@ -470,8 +470,8 @@ test("remembers reaction ids and treats unknown removals as settled", async () =
 });
 
 test("streams over cardkit with monotonic sequences and final settlement", async () => {
-  const updates: Array<{ sequence: number; content: string; operationId: string }> = [];
-  const finishes: Array<{ sequence: number; content: string; operationId: string }> = [];
+  const updates: Parameters<FeishuOpenApiPort["updateCardContent"]>[0][] = [];
+  const finishes: Parameters<FeishuOpenApiPort["finishCard"]>[0][] = [];
   const delivered: unknown[] = [];
   const h = harness({
     deliverCard: async (input) => {

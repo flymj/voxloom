@@ -3,6 +3,7 @@ import { expect, test } from "bun:test";
 import { Dispatcher } from "../src/dispatch/dispatcher.ts";
 import { CodingTaskScheduler } from "../src/coding/task-scheduler.ts";
 import { WorkspaceKnowledgeContext } from "../src/knowledge/context.ts";
+import { DynamicKnowledgeService } from "../src/knowledge/dynamic-service.ts";
 import { tokenize } from "../src/knowledge/tokenizer.ts";
 import type { WorkspaceStore } from "../src/workspaces/workspace-store.ts";
 import { makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
@@ -823,4 +824,149 @@ test("dynamic knowledge propose and confirm controls never invoke Runtime", asyn
   expect(fixture.channel.sent.map((item) => item.message.text).join("\n")).toContain(
     "确认",
   );
+});
+
+test("a delivered non-mentioned suggestion becomes a pending typed candidate", async () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind("group-a", "Agent", "Instruction");
+  fixture.runtime.knowledgeResult = {
+    sourceRuntimeRunId: "observer:event-suggestion",
+    kind: "suggestion",
+    title: "支持普通群聊沉淀",
+    content: "建议机器人在没有被 @ 时也整理待确认知识。",
+    confidence: 0.95,
+    sourceMessageIds: [],
+  };
+  fixture.acceptText(
+    "group-a",
+    "event-suggestion",
+    false,
+    "我建议机器人在没有被@时也可以记下来",
+  );
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  const candidates = fixture.workspaceManager.open(installation).listDynamicCandidates();
+  expect(fixture.runtime.calls).toHaveLength(0);
+  expect(fixture.runtime.knowledgeCalls).toHaveLength(1);
+  expect(candidates).toHaveLength(1);
+  expect(candidates[0]).toMatchObject({
+    kind: "suggestion",
+    title: "支持普通群聊沉淀",
+    status: "pending",
+  });
+  expect(candidates[0]!.sourceMessageIds).toHaveLength(1);
+  expect(fixture.channel.sent.map((item) => item.message.text).join("\n")).toContain(
+    "确认沉淀",
+  );
+});
+
+test("ordinary delivered non-mentions remain retained without analysis or reply", async () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind("group-a", "Agent", "Instruction");
+  fixture.acceptText("group-a", "event-chat", false, "大家下午好");
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  expect(fixture.runtime.calls).toHaveLength(0);
+  expect(fixture.runtime.knowledgeCalls).toHaveLength(0);
+  expect(fixture.channel.sent).toHaveLength(0);
+  expect(fixture.workspaceManager.open(installation).listDynamicCandidates()).toEqual([]);
+});
+
+test("an unmentioned confirmation activates the newest pending candidate", async () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind("group-a", "Agent", "Instruction");
+  const workspace = fixture.workspaceManager.open(installation);
+  const pending = new DynamicKnowledgeService(workspace).proposeExtracted({
+    sourceRuntimeRunId: "observer:pending",
+    kind: "decision",
+    title: "统一灰度发布",
+    content: "所有发布先走灰度环境。",
+    sourceMessageIds: [],
+    createdAt: 1,
+  });
+  fixture.acceptText("group-a", "event-confirm", false, "确认沉淀");
+
+  await new Dispatcher(fixture.dependencies).tick(2_000);
+
+  expect(workspace.getDynamicCandidate(pending.candidateId)?.status).toBe("active");
+  expect(fixture.runtime.calls).toHaveLength(0);
+  expect(fixture.runtime.knowledgeCalls).toHaveLength(0);
+  expect(fixture.channel.sent.map((item) => item.message.text).join("\n")).toContain(
+    "后续问题会立即用到",
+  );
+});
+
+test("every fifth delivered non-mention gets semantic window analysis", async () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind("group-a", "Agent", "Instruction");
+  fixture.runtime.knowledgeResult = {
+    sourceRuntimeRunId: "observer:window-5",
+    kind: "decision",
+    title: "统一发布窗口",
+    content: "团队统一在每周二晚间发布。",
+    confidence: 0.88,
+    sourceMessageIds: [],
+  };
+  for (let index = 1; index <= 5; index += 1) {
+    fixture.acceptText("group-a", `event-${index}`, false, `普通讨论 ${index}`);
+  }
+  const dispatcher = new Dispatcher(fixture.dependencies);
+
+  for (let index = 1; index <= 5; index += 1) await dispatcher.tick(index * 1_000);
+
+  expect(fixture.runtime.knowledgeCalls).toHaveLength(1);
+  expect(fixture.runtime.knowledgeCalls[0]?.messages.map((message) => message.text)).toEqual([
+    "普通讨论 1",
+    "普通讨论 2",
+    "普通讨论 3",
+    "普通讨论 4",
+    "普通讨论 5",
+  ]);
+  expect(fixture.workspaceManager.open(installation).listDynamicCandidates()[0]).toMatchObject({
+    kind: "decision",
+    title: "统一发布窗口",
+    status: "pending",
+  });
+});
+
+test("a mentioned suggestion is accumulated from the completed answer and prompts confirmation", async () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind("group-a", "Agent", "Instruction");
+  fixture.acceptMention("group-a", "event-suggestion", "我建议加入代码能力");
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  expect(fixture.runtime.calls).toHaveLength(1);
+  expect(fixture.runtime.knowledgeCalls).toHaveLength(0);
+  expect(fixture.workspaceManager.open(installation).listDynamicCandidates()[0]).toMatchObject({
+    kind: "suggestion",
+    title: "我建议加入代码能力",
+    status: "pending",
+  });
+  expect(
+    [...fixture.channel.updates].reverse().find((update) => update.final)?.content,
+  ).toContain("确认沉淀");
+});
+
+test("strong non-mention signals fall back to a local candidate when analysis fails", async () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind("group-a", "Agent", "Instruction");
+  fixture.runtime.knowledgeFailuresRemaining = 1;
+  const inboxId = fixture.acceptText(
+    "group-a",
+    "event-issue",
+    false,
+    "UI 拉取 mirror 失败，导致后续 review 找不到内容",
+  );
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  expect(fixture.workspaceManager.open(installation).listDynamicCandidates()[0]).toMatchObject({
+    kind: "issue",
+    title: "UI 拉取 mirror 失败,导致后续 review 找不到内容",
+    status: "pending",
+  });
+  expect(fixture.registry.getInbox(inboxId)?.status).toBe("completed");
 });

@@ -144,7 +144,28 @@ voxloom installation unbind --installation INSTALLATION_ID \
   --expected-revision REVISION --json
 ```
 
-## 5. Inspect and control coding tasks
+## 5. Passive conversation accumulation
+
+For a bound installation, VoxLoom retains every message the provider actually
+delivers, including non-mentioned group messages. Strong solution, decision,
+suggestion, and issue signals create a pending candidate immediately. Ordinary
+non-mentioned discussion is sampled in a bounded semantic window every five
+messages. Candidates never become active silently: reply `确认沉淀` to activate
+the newest pending entry or `先不要沉淀` to reject it. These control messages do
+not require @ and do not invoke the foreground Agent.
+
+The semantic observer is read-only. If it fails, strong signals still produce
+a local transcript candidate; ordinary discussion remains retained without an
+invented conclusion. A confirmed entry is searchable only inside the same
+installation.
+
+This behavior applies only to messages DingTalk delivers to the application.
+The robot Stream callback does not by itself prove that an organization sends
+all ordinary, non-mentioned group traffic. Verify that provider capability in
+the live tenant; otherwise use the required enterprise event subscription or
+explicitly address the robot.
+
+## 6. Inspect and control coding tasks
 
 An unscoped list intentionally shows only aggregate states:
 
@@ -171,7 +192,7 @@ voxloom task cancel --task TASK_ID --expected-revision REVISION --json
 voxloom task retry --task TASK_ID --expected-revision REVISION --json
 ```
 
-## 6. Completion notification behavior
+## 7. Completion notification behavior
 
 Terminal tasks are notified independently from Runtime execution and code
 integration. VoxLoom first sends a proactive direct message to the stored
@@ -186,7 +207,7 @@ must not be described as a guaranteed DingTalk mention notification until a
 documented provider mechanism is implemented and live-tested. The direct
 message is the supported individual reminder path.
 
-## 7. Diagnose and extend Channels
+## 8. Diagnose and extend Channels
 
 ```bash
 voxloom doctor --deep --json

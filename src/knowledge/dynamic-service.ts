@@ -1,4 +1,5 @@
 import type {
+  DynamicKnowledgeKind,
   DynamicKnowledgeCandidate,
   WorkspaceStore,
 } from "../workspaces/workspace-store.ts";
@@ -10,6 +11,17 @@ export interface DynamicProposalInput {
   sourceRuntimeRunId: string;
   question: string;
   answer: string;
+  kind?: DynamicKnowledgeKind;
+  sourceMessageIds?: readonly string[];
+  createdAt: number;
+}
+
+export interface ExtractedDynamicProposalInput {
+  sourceRuntimeRunId: string;
+  kind: DynamicKnowledgeKind;
+  title: string;
+  content: string;
+  sourceMessageIds: readonly string[];
   createdAt: number;
 }
 
@@ -43,18 +55,44 @@ export class DynamicKnowledgeService {
 
   observeCompletedTurn(input: DynamicProposalInput): DynamicKnowledgeCandidate | null {
     const completedTurns = this.store.completedAssistantCount();
-    if (completedTurns === 0 || completedTurns % AUTO_TURN_THRESHOLD !== 0) return null;
+    if (
+      input.kind === undefined &&
+      (completedTurns === 0 || completedTurns % AUTO_TURN_THRESHOLD !== 0)
+    ) {
+      return null;
+    }
     return this.propose(input);
   }
 
   propose(input: DynamicProposalInput): DynamicKnowledgeCandidate {
     const question = bounded(input.question, "dynamic question", 64_000);
     const answer = bounded(input.answer, "dynamic answer", 64_000);
+    const kind = input.kind ?? "solution";
+    const labels: Record<DynamicKnowledgeKind, string> = {
+      solution: "问题",
+      decision: "决定",
+      suggestion: "建议",
+      issue: "问题线索",
+    };
     return this.store.createDynamicCandidate({
       candidateId: crypto.randomUUID(),
       sourceRuntimeRunId: bounded(input.sourceRuntimeRunId, "source Runtime run", 512),
+      kind,
+      sourceMessageIds: input.sourceMessageIds ?? [],
       title: question.slice(0, 120),
-      content: `问题：${question}\n\n处理结果：${answer}`,
+      content: `${labels[kind]}：${question}\n\n处理结果：${answer}`,
+      createdAt: input.createdAt,
+    });
+  }
+
+  proposeExtracted(input: ExtractedDynamicProposalInput): DynamicKnowledgeCandidate {
+    return this.store.createDynamicCandidate({
+      candidateId: crypto.randomUUID(),
+      sourceRuntimeRunId: bounded(input.sourceRuntimeRunId, "source Runtime run", 512),
+      kind: input.kind,
+      sourceMessageIds: input.sourceMessageIds,
+      title: bounded(input.title, "dynamic title", 120),
+      content: bounded(input.content, "dynamic content", 64_000),
       createdAt: input.createdAt,
     });
   }

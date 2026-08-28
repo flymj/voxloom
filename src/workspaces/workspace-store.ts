@@ -17,7 +17,7 @@ import type {
   CodingTaskStatus,
 } from "../coding/task-model.ts";
 
-const WORKSPACE_SCHEMA_VERSION = 3;
+const WORKSPACE_SCHEMA_VERSION = 4;
 export const MESSAGE_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
 const COUNTABLE_TABLES = new Set([
   "workspace_meta",
@@ -82,6 +82,8 @@ export interface ConversationMessageRecord {
 export interface DynamicKnowledgeCandidate {
   candidateId: string;
   sourceRuntimeRunId: string;
+  kind: DynamicKnowledgeKind;
+  sourceMessageIds: string[];
   title: string;
   content: string;
   contentDigest: string;
@@ -92,9 +94,13 @@ export interface DynamicKnowledgeCandidate {
   activatedAt: number | null;
 }
 
+export type DynamicKnowledgeKind = "solution" | "decision" | "suggestion" | "issue";
+
 interface DynamicCandidateRow {
   candidate_id: string;
   source_runtime_run_id: string;
+  kind: DynamicKnowledgeKind;
+  source_message_ids_json: string;
   title: string;
   content: string;
   content_digest: string;
@@ -374,6 +380,10 @@ export class WorkspaceStore {
           CREATE TABLE IF NOT EXISTS dynamic_candidates(
             candidate_id TEXT PRIMARY KEY,
             source_runtime_run_id TEXT NOT NULL UNIQUE,
+            kind TEXT NOT NULL DEFAULT 'solution' CHECK(kind IN (
+              'solution','decision','suggestion','issue'
+            )),
+            source_message_ids_json TEXT NOT NULL DEFAULT '[]',
             title TEXT NOT NULL,
             content TEXT NOT NULL,
             content_digest TEXT NOT NULL,
@@ -481,7 +491,7 @@ export class WorkspaceStore {
           return;
         }
         if (
-          ![1, 2, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
+          ![1, 2, 3, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
           existing.workspace_id !== workspaceId ||
           existing.installation_id !== installationId
         ) {
@@ -503,6 +513,22 @@ export class WorkspaceStore {
             if (!names.has("revision")) {
               database.exec(
                 "ALTER TABLE coding_task_notifications ADD COLUMN revision INTEGER NOT NULL DEFAULT 1",
+              );
+            }
+          }
+          if (existing.schema_version < 4) {
+            const candidateColumns = database
+              .query("PRAGMA table_info(dynamic_candidates)")
+              .all() as Array<{ name: string }>;
+            const names = new Set(candidateColumns.map((item) => item.name));
+            if (!names.has("kind")) {
+              database.exec(
+                "ALTER TABLE dynamic_candidates ADD COLUMN kind TEXT NOT NULL DEFAULT 'solution'",
+              );
+            }
+            if (!names.has("source_message_ids_json")) {
+              database.exec(
+                "ALTER TABLE dynamic_candidates ADD COLUMN source_message_ids_json TEXT NOT NULL DEFAULT '[]'",
               );
             }
           }
@@ -599,6 +625,41 @@ export class WorkspaceStore {
     }));
   }
 
+  listRecentConversationMessages(limit = 12): ConversationMessageRecord[] {
+    this.#assertOpen();
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
+      throw new Error("recent message limit must be between 1 and 100");
+    }
+    return (
+      this.#database
+        .query(
+          `SELECT * FROM (
+             SELECT * FROM conversation_messages
+             ORDER BY recorded_at DESC,
+               CASE direction WHEN 'inbound' THEN 0 ELSE 1 END DESC,
+               message_id DESC
+             LIMIT ?
+           )
+           ORDER BY recorded_at,
+             CASE direction WHEN 'inbound' THEN 0 ELSE 1 END,
+             message_id`,
+        )
+        .all(limit) as ConversationMessageRow[]
+    ).map((row) => ({
+      messageId: row.message_id,
+      inboxId: row.inbox_id,
+      runtimeRunId: row.runtime_run_id,
+      direction: row.direction,
+      messageType: row.message_type,
+      actorId: row.actor_id,
+      actorDisplayName: row.actor_display_name,
+      text: row.text,
+      occurredAt: row.occurred_at,
+      recordedAt: row.recorded_at,
+      expiresAt: row.expires_at,
+    }));
+  }
+
   purgeExpiredMessages(now: number): number {
     this.#assertOpen();
     if (!Number.isSafeInteger(now) || now < 0) throw new Error("purge time is invalid");
@@ -623,14 +684,38 @@ export class WorkspaceStore {
     return Number(row.count);
   }
 
+  inboundMessageCount(): number {
+    this.#assertOpen();
+    const row = this.#database
+      .query(
+        "SELECT COUNT(*) AS count FROM conversation_messages WHERE direction='inbound' AND message_type='text'",
+      )
+      .get() as { count: number };
+    return Number(row.count);
+  }
+
   createDynamicCandidate(input: {
     candidateId: string;
     sourceRuntimeRunId: string;
+    kind?: DynamicKnowledgeKind;
+    sourceMessageIds?: readonly string[];
     title: string;
     content: string;
     createdAt: number;
   }): DynamicKnowledgeCandidate {
     this.#assertOpen();
+    const kind = input.kind ?? "solution";
+    const sourceMessageIds = [...new Set(input.sourceMessageIds ?? [])];
+    if (
+      !["solution", "decision", "suggestion", "issue"].includes(kind) ||
+      sourceMessageIds.length > 32 ||
+      sourceMessageIds.some((messageId) => {
+        const normalized = messageId.trim();
+        return normalized === "" || normalized.length > 512;
+      })
+    ) {
+      throw new Error("dynamic candidate metadata is invalid");
+    }
     const existing = this.#database
       .query("SELECT * FROM dynamic_candidates WHERE source_runtime_run_id=?")
       .get(input.sourceRuntimeRunId) as DynamicCandidateRow | null;
@@ -638,13 +723,15 @@ export class WorkspaceStore {
     this.#database
       .query(
         `INSERT INTO dynamic_candidates(
-           candidate_id,source_runtime_run_id,title,content,content_digest,
-           status,revision,created_at,updated_at
-         ) VALUES(?,?,?,?,?,'pending',1,?,?)`,
+           candidate_id,source_runtime_run_id,kind,source_message_ids_json,
+           title,content,content_digest,status,revision,created_at,updated_at
+         ) VALUES(?,?,?,?,?,?,?,'pending',1,?,?)`,
       )
       .run(
         input.candidateId,
         input.sourceRuntimeRunId,
+        kind,
+        JSON.stringify(sourceMessageIds),
         input.title,
         input.content,
         contentDigest(input.content),
@@ -1449,6 +1536,8 @@ export class WorkspaceStore {
     return {
       candidateId: row.candidate_id,
       sourceRuntimeRunId: row.source_runtime_run_id,
+      kind: row.kind,
+      sourceMessageIds: JSON.parse(row.source_message_ids_json) as string[],
       title: row.title,
       content: row.content,
       contentDigest: row.content_digest,

@@ -21,6 +21,12 @@ import {
   type KnowledgeContextPort,
 } from "../knowledge/context.ts";
 import { DynamicKnowledgeService } from "../knowledge/dynamic-service.ts";
+import {
+  candidateConfirmationMessage,
+  fallbackKnowledgeObservation,
+  knowledgeSignalKind,
+  type KnowledgeObservation,
+} from "../knowledge/conversation-observer.ts";
 import { CodingTaskService } from "../coding/task-service.ts";
 import { IntakeRouter } from "./intake-router.ts";
 import {
@@ -55,6 +61,20 @@ export interface RuntimePort {
     input: GenericRunInput,
     options?: RuntimeRunOptions,
   ): Promise<RuntimeRunResult>;
+  analyzeKnowledge?(input: {
+    correlationId: string;
+    sessionScopeId: string;
+    workspaceId: string;
+    instructionRevision: number;
+    modelId: string;
+    messages: ReadonlyArray<{
+      messageId: string;
+      direction: "inbound" | "assistant";
+      actorDisplayName: string;
+      text: string;
+      occurredAt: number;
+    }>;
+  }): Promise<KnowledgeObservation | null>;
 }
 
 export interface DispatcherDependencies {
@@ -325,19 +345,8 @@ export class Dispatcher {
         occurredAt: event.occurredAt,
         recordedAt: now,
       });
-      if (
-        (event.conversationKind === "group" &&
-          installation.replyMode === "mention_only" &&
-          !event.mentioned) ||
-        event.messageType === "unsupported" ||
-        event.text.trim() === ""
-      ) {
-        this.#registry.completeInbox(inbox.inboxId);
-        return;
-      }
-
-      if (workspace !== undefined) {
-        const dynamic = new DynamicKnowledgeService(workspace);
+      const dynamic = workspace === undefined ? null : new DynamicKnowledgeService(workspace);
+      if (dynamic !== null && workspace !== undefined) {
         const control = dynamic.handleControl(event.text, now);
         if (control.handled) {
           this.#enqueuePlain(inbox, control.message, now);
@@ -352,6 +361,76 @@ export class Dispatcher {
           this.#registry.completeInbox(inbox.inboxId);
           return;
         }
+      }
+      const blockedNonMention =
+        event.conversationKind === "group" &&
+        installation.replyMode === "mention_only" &&
+        !event.mentioned;
+      if (
+        blockedNonMention &&
+        workspace !== undefined &&
+        dynamic !== null &&
+        event.messageType === "text"
+      ) {
+        const signalKind = knowledgeSignalKind(event.text);
+        const periodicWindow = workspace.inboundMessageCount() % 5 === 0;
+        if (signalKind !== null || periodicWindow) {
+          const messages = workspace.listRecentConversationMessages(12);
+          let observed: KnowledgeObservation | null = null;
+          try {
+            observed = await this.#runtime.analyzeKnowledge?.({
+              correlationId: `knowledge:${inbox.inboxId}`,
+              sessionScopeId:
+                `${installation.installationId}:knowledge-observer:${installation.revision}`,
+              workspaceId: installation.workspaceId,
+              instructionRevision: agent.revision,
+              modelId: agent.modelId,
+              messages: messages.map((message) => ({
+                messageId: message.messageId,
+                direction: message.direction,
+                actorDisplayName: message.actorDisplayName,
+                text: message.text,
+                occurredAt: message.occurredAt,
+              })),
+            }) ?? null;
+          } catch {
+            observed = null;
+          }
+          const fallback =
+            signalKind === null
+              ? null
+              : fallbackKnowledgeObservation(signalKind, messages);
+          const draft = observed ?? fallback;
+          if (draft !== null) {
+            const candidate = dynamic.proposeExtracted({
+              sourceRuntimeRunId:
+                observed?.sourceRuntimeRunId ?? `observation:${inbox.inboxId}`,
+              kind: draft.kind,
+              title: draft.title,
+              content: draft.content,
+              sourceMessageIds: messages.map((message) => message.messageId),
+              createdAt: now,
+            });
+            const prompt = candidateConfirmationMessage(candidate.kind, candidate.title);
+            this.#enqueuePlain(inbox, prompt, now);
+            workspace.retainAssistantMessage({
+              runtimeRunId: `candidate:${candidate.candidateId}`,
+              actorId: agent.agentId,
+              actorDisplayName: agent.displayName,
+              text: prompt,
+              recordedAt: now,
+              messageType: "knowledge_candidate",
+            });
+          }
+        }
+      }
+      if (
+        blockedNonMention ||
+        event.messageType === "unsupported" ||
+        event.text.trim() === ""
+      ) {
+        this.#registry.completeInbox(inbox.inboxId);
+        return;
       }
 
       const connection = this.#registry.getConnection(event.connectionId);
@@ -495,16 +574,28 @@ export class Dispatcher {
         text: outboundBody(run).text,
         recordedAt: now,
       });
-      if (workspace !== undefined && run.status === "completed") {
-        new DynamicKnowledgeService(workspace).observeCompletedTurn({
+      let candidate = null;
+      if (workspace !== undefined && dynamic !== null && run.status === "completed") {
+        const signalKind = knowledgeSignalKind(event.text);
+        candidate = dynamic.observeCompletedTurn({
           sourceRuntimeRunId: run.runtimeRunId,
           question: event.text,
           answer: run.resultText,
+          ...(signalKind === null ? {} : { kind: signalKind }),
+          sourceMessageIds: workspace
+            .listRecentConversationMessages(12)
+            .map((message) => message.messageId),
           createdAt: now,
         });
       }
-      const presentation = await delivery.finish(run);
-      if (!presentation.presented) this.#enqueueRunResult(inbox, run, now);
+      const deliveredRun = candidate === null
+        ? run
+        : {
+            ...run,
+            resultText: `${run.resultText.trim()}\n\n${candidateConfirmationMessage(candidate.kind, candidate.title)}`,
+          };
+      const presentation = await delivery.finish(deliveredRun);
+      if (!presentation.presented) this.#enqueueRunResult(inbox, deliveredRun, now);
       else this.#registry.completeInbox(inbox.inboxId);
     } catch (error) {
       const effect = this.#registry.getMessageEffect(inbox.inboxId);
