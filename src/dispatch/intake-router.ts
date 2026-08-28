@@ -4,11 +4,18 @@ import type {
   ConversationInstallation,
 } from "../domain.ts";
 import type { IntentPreview } from "../runtime/runtime-host.ts";
-import type { InboxRecord, Registry } from "../storage/registry.ts";
+import type {
+  CodingTaskScheduleRecord,
+  InboxRecord,
+  Registry,
+} from "../storage/registry.ts";
 import type { CodingTaskRecord } from "../coding/task-model.ts";
 import type { CodingTaskService } from "../coding/task-service.ts";
 import {
   renderCodingTaskAcknowledgement,
+  renderCodingTaskDeferredAcknowledgement,
+  renderCodingTaskForegroundPreamble,
+  renderCodingTaskRecoveryAcknowledgement,
   TaskAdmissionService,
   type CodingTaskPreparationPort,
 } from "./task-admission-service.ts";
@@ -27,7 +34,18 @@ export interface IntentPreviewPort {
 
 export type IntakeRoute =
   | { kind: "assistant"; codingWorkspace: CodingWorkspaceDefinition | null }
-  | { kind: "coding"; task: CodingTaskRecord; message: string }
+  | {
+      kind: "coding";
+      task: CodingTaskRecord;
+      schedule: CodingTaskScheduleRecord;
+      ownership:
+        | "background_queued"
+        | "foreground_owned"
+        | "foreground_deferred"
+        | "foreign_owned"
+        | "terminal";
+      message: string;
+    }
   | { kind: "clarification"; message: string }
   | { kind: "refusal"; message: string };
 
@@ -36,6 +54,7 @@ export class IntakeRouter {
     private readonly registry: Registry,
     private readonly runtime: IntentPreviewPort & CodingTaskPreparationPort,
     private readonly codingTasks: CodingTaskService,
+    private readonly worker: { workerId: string; leaseMs: number },
   ) {
     this.admission = new TaskAdmissionService(runtime);
   }
@@ -54,13 +73,43 @@ export class IntakeRouter {
       inbox.inboxId,
     );
     if (existing !== null) {
+      const schedule = this.registry.getCodingTaskSchedule(existing.taskId);
+      if (schedule === null) {
+        throw new Error("existing coding task has no schedule");
+      }
+      const terminal =
+        existing.status === "completed" ||
+        existing.status === "failed" ||
+        existing.status === "cancelled";
+      const liveLease =
+        schedule.leaseOwner !== null &&
+        schedule.leaseUntil !== null &&
+        schedule.leaseUntil >= now;
+      const ownership = terminal
+        ? "terminal"
+        : liveLease && schedule.leaseOwner === this.worker.workerId
+        ? "foreground_owned"
+        : liveLease
+        ? "foreign_owned"
+        : existing.executionMode === "background"
+        ? "background_queued"
+        : "foreground_deferred";
       return {
         kind: "coding",
         task: existing,
-        message: renderCodingTaskAcknowledgement(
-          existing.taskBrief,
-          existing.conversationKind,
-        ),
+        schedule,
+        ownership,
+        message: ownership === "foreground_owned"
+          ? renderCodingTaskForegroundPreamble(existing.taskBrief)
+          : ownership === "foreground_deferred"
+          ? renderCodingTaskRecoveryAcknowledgement(
+              existing.taskBrief,
+              existing.conversationKind,
+            )
+          : renderCodingTaskAcknowledgement(
+              existing.taskBrief,
+              existing.conversationKind,
+            ),
       };
     }
     const assistant = agent.capabilityPacks.includes("assistant");
@@ -119,19 +168,50 @@ export class IntakeRouter {
       preparation.brief,
       inbox.event.conversationKind,
     );
-    const task = this.codingTasks.admit({
+    let admitted = this.codingTasks.admitForIntake({
       installation,
       inbox,
       agent,
       codingWorkspace,
       brief: preparation.brief,
-      acknowledgement,
+      backgroundAcknowledgement: acknowledgement,
+      workerId: this.worker.workerId,
+      leaseMs: this.worker.leaseMs,
       admittedAt: now,
     });
+    let message = agent.codingExecutionMode === "foreground"
+      ? renderCodingTaskForegroundPreamble(preparation.brief)
+      : acknowledgement;
+    if (admitted.disposition === "foreground_deferred") {
+      message = renderCodingTaskDeferredAcknowledgement(
+        preparation.brief,
+        inbox.event.conversationKind,
+      );
+      const task = this.codingTasks.deferForegroundToBackground({
+        installation,
+        taskId: admitted.task.taskId,
+        owner: this.worker.workerId,
+        acknowledgement: message,
+        now,
+      });
+      admitted = { ...admitted, task };
+    }
     return {
       kind: "coding",
-      task,
-      message: acknowledgement,
+      task: admitted.task,
+      schedule: admitted.schedule,
+      ownership: admitted.disposition === "existing"
+        ? admitted.schedule.leaseOwner === this.worker.workerId &&
+            admitted.schedule.leaseUntil !== null &&
+            admitted.schedule.leaseUntil >= now
+          ? "foreground_owned"
+          : admitted.schedule.leaseOwner === null ||
+              admitted.schedule.leaseUntil === null ||
+              admitted.schedule.leaseUntil < now
+          ? "foreground_deferred"
+          : "foreign_owned"
+        : admitted.disposition,
+      message,
     };
   }
 }

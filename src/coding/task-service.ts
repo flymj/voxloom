@@ -6,7 +6,11 @@ import type {
   CodingWorkspaceDefinition,
   ConversationInstallation,
 } from "../domain.ts";
-import type { InboxRecord } from "../storage/registry.ts";
+import type {
+  CodingTaskScheduleAdmission,
+  CodingTaskScheduleRecord,
+  InboxRecord,
+} from "../storage/registry.ts";
 import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import type { CodingTaskBrief, CodingTaskRecord } from "./task-model.ts";
 import { materializeCodingTaskCompletionEffects } from "./notification-service.ts";
@@ -17,7 +21,7 @@ export interface CodingTaskSchedulePort {
     installationId: string;
     availableAt: number;
   }): unknown;
-  getCodingTaskSchedule?(taskId: string): { status: string } | null;
+  getCodingTaskSchedule?(taskId: string): CodingTaskScheduleRecord | null;
   requeueFailedCodingTask?(input: {
     taskId: string;
     installationId: string;
@@ -45,6 +49,32 @@ export interface CodingTaskSchedulePort {
   ): unknown | null;
   releaseCodingTaskCompletionSchedules?(taskId: string, now: number): number;
   deleteCodingTaskCompletionSchedules?(taskId: string): number;
+  admitCodingTaskSchedule?(input: {
+    taskId: string;
+    installationId: string;
+    availableAt: number;
+    claim?: {
+      owner: string;
+      now: number;
+      leaseMs: number;
+      maxConcurrentTasks: number | null;
+    };
+  }): CodingTaskScheduleAdmission;
+  deferOwnedCodingTaskSchedule?(
+    taskId: string,
+    owner: string,
+    now: number,
+  ): CodingTaskScheduleRecord;
+}
+
+export interface CodingTaskAdmissionResult {
+  task: CodingTaskRecord;
+  schedule: CodingTaskScheduleRecord;
+  disposition:
+    | "background_queued"
+    | "foreground_owned"
+    | "foreground_deferred"
+    | "existing";
 }
 
 export function codingTaskIdForInbox(inboxId: string): string {
@@ -67,6 +97,17 @@ function canonicalJson(value: unknown): string {
   return JSON.stringify(value);
 }
 
+function recoveryAcknowledgement(task: CodingTaskRecord): string {
+  const steps = task.taskBrief.steps
+    .map((step, index) => `${index + 1}. ${step}`)
+    .join("\n");
+  const detail = steps === "" ? "" : `\n\n初步拆解：\n${steps}`;
+  const completion = task.conversationKind === "direct"
+    ? "任务完成后我会在这里发送详细结果。"
+    : "任务完成后我会在群里提醒你，详细结果发到单聊。";
+  return `前台执行未能继续，任务已转入后台恢复。\n\n我的理解：${task.taskBrief.intention}${detail}\n\n${completion}`;
+}
+
 export class CodingTaskService {
   constructor(
     private readonly schedule: CodingTaskSchedulePort,
@@ -80,6 +121,14 @@ export class CodingTaskService {
     codingWorkspace: CodingWorkspaceDefinition;
     brief?: CodingTaskBrief;
     acknowledgement?: string;
+    messageProtocolVersion?: 1 | 2;
+    completionDelivery?: CodingTaskRecord["completionDelivery"];
+    scheduleClaim?: {
+      owner: string;
+      now: number;
+      leaseMs: number;
+      maxConcurrentTasks: number | null;
+    };
     admittedAt: number;
   }): CodingTaskRecord {
     const { installation, inbox, agent, codingWorkspace, admittedAt } = input;
@@ -110,11 +159,12 @@ export class CodingTaskService {
     const store = this.workspaces.open(installation);
     const existing = store.getCodingTask(taskId);
     if (existing !== null) {
-      this.schedule.ensureCodingTaskSchedule({
+      this.#admitSchedule(
         taskId,
-        installationId: installation.installationId,
-        availableAt: existing.admittedAt,
-      });
+        installation.installationId,
+        existing.admittedAt,
+        input.scheduleClaim,
+      );
       if (existing.messageProtocolVersion === 2 && input.acknowledgement !== undefined) {
         this.#ensureAcceptance(
           store,
@@ -176,8 +226,11 @@ export class CodingTaskService {
       taskBrief,
       taskBriefDigest:
         taskBrief.intention === "" ? "" : digest(canonicalJson(taskBrief)),
-      messageProtocolVersion: input.acknowledgement === undefined ? 1 : 2,
-      completionDelivery: "proactive_required",
+      messageProtocolVersion:
+        input.messageProtocolVersion ??
+        (input.acknowledgement === undefined ? 1 : 2),
+      completionDelivery:
+        input.completionDelivery ?? "proactive_required",
       status: "queued",
       attemptCount: 0,
       revision: 1,
@@ -207,15 +260,105 @@ export class CodingTaskService {
           updatedAt: admittedAt,
         };
     const record = store.createCodingTask(pending, acceptanceEffect);
-    this.schedule.ensureCodingTaskSchedule({
+    this.#admitSchedule(
       taskId,
-      installationId: installation.installationId,
-      availableAt: admittedAt,
-    });
+      installation.installationId,
+      admittedAt,
+      input.scheduleClaim,
+    );
     if (record.messageProtocolVersion === 2 && input.acknowledgement !== undefined) {
       this.#ensureAcceptance(store, record, input.acknowledgement, admittedAt);
     }
     return record;
+  }
+
+  admitForIntake(input: {
+    installation: ConversationInstallation;
+    inbox: InboxRecord;
+    agent: AgentDefinition;
+    codingWorkspace: CodingWorkspaceDefinition;
+    brief: CodingTaskBrief;
+    backgroundAcknowledgement: string;
+    workerId: string;
+    leaseMs: number;
+    admittedAt: number;
+  }): CodingTaskAdmissionResult {
+    const foreground = input.agent.codingExecutionMode === "foreground";
+    const existing = this.workspaces
+      .open(input.installation)
+      .getCodingTask(codingTaskIdForInbox(input.inbox.inboxId));
+    const task = this.admit({
+      installation: input.installation,
+      inbox: input.inbox,
+      agent: input.agent,
+      codingWorkspace: input.codingWorkspace,
+      brief: input.brief,
+      ...(foreground
+        ? {}
+        : { acknowledgement: input.backgroundAcknowledgement }),
+      messageProtocolVersion: 2,
+      completionDelivery: foreground
+        ? "source_stream_pending"
+        : "proactive_required",
+      ...(foreground
+        ? { scheduleClaim: {
+            owner: input.workerId,
+            now: input.admittedAt,
+            leaseMs: input.leaseMs,
+            maxConcurrentTasks: input.agent.limits.maxConcurrentTasks,
+          } }
+        : {}),
+      admittedAt: input.admittedAt,
+    });
+    const schedule = this.schedule.getCodingTaskSchedule?.(task.taskId) as
+      | CodingTaskScheduleRecord
+      | null
+      | undefined;
+    if (schedule === null || schedule === undefined) {
+      throw new Error("coding task schedule was not persisted");
+    }
+    const disposition = existing !== null
+      ? "existing"
+      : foreground
+      ? schedule.status === "running" && schedule.leaseOwner === input.workerId
+        ? "foreground_owned"
+        : "foreground_deferred"
+      : "background_queued";
+    return { task, schedule, disposition };
+  }
+
+  deferForegroundToBackground(input: {
+    installation: ConversationInstallation;
+    taskId: string;
+    owner: string;
+    acknowledgement: string;
+    now: number;
+  }): CodingTaskRecord {
+    const store = this.workspaces.open(input.installation);
+    let task = store.getCodingTask(input.taskId);
+    if (task === null) throw new Error(`coding task ${input.taskId} not found`);
+    if (task.completionDelivery !== "proactive_required") {
+      task = store.transitionCodingTask({
+        taskId: task.taskId,
+        expectedRevision: task.revision,
+        expectedStatus: task.status,
+        nextStatus: task.status,
+        updatedAt: input.now,
+        eventType: "foreground.deferred",
+        detail: {},
+        patch: { completionDelivery: "proactive_required" },
+      });
+    }
+    const schedule = this.schedule.getCodingTaskSchedule?.(task.taskId);
+    if (schedule?.status === "running" && schedule.leaseOwner === input.owner) {
+      const defer = this.schedule.deferOwnedCodingTaskSchedule;
+      if (defer === undefined) {
+        throw new Error("coding task schedule does not support foreground deferral");
+      }
+      defer.call(this.schedule, task.taskId, input.owner, input.now);
+    }
+    this.#ensureAcceptance(store, task, input.acknowledgement, input.now);
+    return store.getCodingTask(task.taskId)!;
   }
 
   #ensureAcceptance(
@@ -273,8 +416,43 @@ export class CodingTaskService {
     }
     let repaired = 0;
     const store = this.workspaces.open(installation);
-    for (const task of store.listCodingTasks()) {
+    for (const persisted of store.listCodingTasks()) {
+      let task = persisted;
       if (task.messageProtocolVersion !== 2) continue;
+      const taskSchedule = this.schedule.getCodingTaskSchedule?.(task.taskId);
+      const terminalTask =
+        task.status === "completed" ||
+        task.status === "failed" ||
+        task.status === "cancelled";
+      const foregroundNeedsProactiveRecovery =
+        task.executionMode === "foreground" &&
+        task.completionDelivery === "source_stream_pending" &&
+        (terminalTask ||
+          taskSchedule === null ||
+          taskSchedule === undefined ||
+          taskSchedule.status === "queued" ||
+          taskSchedule.status === "retry");
+      if (foregroundNeedsProactiveRecovery) {
+        task = store.transitionCodingTask({
+          taskId: task.taskId,
+          expectedRevision: task.revision,
+          expectedStatus: task.status,
+          nextStatus: task.status,
+          updatedAt: now,
+          eventType: "foreground.reconciled",
+          detail: {},
+          patch: { completionDelivery: "proactive_required" },
+        });
+        if (!terminalTask) {
+          this.#ensureAcceptance(
+            store,
+            task,
+            recoveryAcknowledgement(task),
+            now,
+          );
+        }
+        repaired += 1;
+      }
       const acceptance = store.getCodingTaskMessageEffect(task.taskId, "acceptance");
       if (acceptance !== null) {
         const before = this.schedule.getCodingTaskMessageSchedule?.(
@@ -514,5 +692,38 @@ export class CodingTaskService {
       task,
       now,
     );
+  }
+
+  #admitSchedule(
+    taskId: string,
+    installationId: string,
+    availableAt: number,
+    claim:
+      | {
+          owner: string;
+          now: number;
+          leaseMs: number;
+          maxConcurrentTasks: number | null;
+        }
+      | undefined,
+  ): CodingTaskScheduleAdmission | null {
+    const admit = this.schedule.admitCodingTaskSchedule;
+    if (admit !== undefined) {
+      return admit.call(this.schedule, {
+        taskId,
+        installationId,
+        availableAt,
+        ...(claim === undefined ? {} : { claim }),
+      });
+    }
+    if (claim !== undefined) {
+      throw new Error("coding task schedule does not support foreground admission");
+    }
+    this.schedule.ensureCodingTaskSchedule({
+      taskId,
+      installationId,
+      availableAt,
+    });
+    return null;
   }
 }

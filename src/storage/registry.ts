@@ -438,6 +438,12 @@ export interface CodingTaskScheduleRecord {
   updatedAt: number;
 }
 
+export type CodingTaskScheduleAdmission =
+  | { disposition: "background_queued"; schedule: CodingTaskScheduleRecord }
+  | { disposition: "foreground_owned"; schedule: CodingTaskScheduleRecord }
+  | { disposition: "foreground_deferred"; schedule: CodingTaskScheduleRecord }
+  | { disposition: "existing"; schedule: CodingTaskScheduleRecord };
+
 export interface CodingIntegrationLeaseRecord {
   installationId: string;
   leaseOwner: string;
@@ -1313,11 +1319,6 @@ export class Registry {
 
   createAgent(input: AgentCreateInput): AgentDefinition {
     const parsed = agentCreateSchema.parse(input);
-    if (parsed.codingExecutionMode === "foreground") {
-      throw new Error(
-        "codingExecutionMode foreground is not available in this build",
-      );
-    }
     const agentId = crypto.randomUUID();
     const now = Date.now();
     this.db.transaction(() => {
@@ -1389,11 +1390,6 @@ export class Registry {
         knowloomKb:
           patch.knowloomKb === undefined ? current.knowloomKb : patch.knowloomKb,
       });
-      if (parsed.codingExecutionMode === "foreground") {
-        throw new Error(
-          "codingExecutionMode foreground is not available in this build",
-        );
-      }
       const now = Date.now();
       const changed = this.db
         .query(
@@ -3123,6 +3119,35 @@ export class Registry {
     }).immediate();
   }
 
+  heartbeatInbox(
+    inboxId: string,
+    owner: string,
+    now: number,
+    leaseMs: number,
+  ): InboxRecord {
+    if (
+      inboxId.trim() === "" ||
+      owner.trim() === "" ||
+      !Number.isSafeInteger(now) ||
+      now < 0 ||
+      !Number.isSafeInteger(leaseMs) ||
+      leaseMs < 1
+    ) {
+      throw new Error("inbox heartbeat is invalid");
+    }
+    const changed = this.db
+      .query(
+        `UPDATE inbox SET lease_until=?,updated_at=?
+         WHERE inbox_id=? AND status='processing' AND lease_owner=?
+           AND lease_until>=?`,
+      )
+      .run(now + leaseMs, now, inboxId, owner, now);
+    if (Number(changed.changes) !== 1) {
+      throw new PersistenceConflictError("inbox lease ownership changed");
+    }
+    return this.getInbox(inboxId)!;
+  }
+
   retryInbox(inboxId: string, error: string, availableAt: number): void {
     this.updateInboxStatus(inboxId, "retry", error, availableAt);
   }
@@ -3230,6 +3255,117 @@ export class Registry {
         );
       return this.getCodingTaskSchedule(input.taskId)!;
     }).immediate();
+  }
+
+  admitCodingTaskSchedule(input: {
+    taskId: string;
+    installationId: string;
+    availableAt: number;
+    claim?: {
+      owner: string;
+      now: number;
+      leaseMs: number;
+      maxConcurrentTasks: number | null;
+    };
+  }): CodingTaskScheduleAdmission {
+    if (
+      input.taskId.trim() === "" ||
+      input.installationId.trim() === "" ||
+      !Number.isSafeInteger(input.availableAt) ||
+      input.availableAt < 0 ||
+      (input.claim !== undefined && (
+        input.claim.owner.trim() === "" ||
+        !Number.isSafeInteger(input.claim.now) ||
+        input.claim.now < 0 ||
+        !Number.isSafeInteger(input.claim.leaseMs) ||
+        input.claim.leaseMs < 1 ||
+        (input.claim.maxConcurrentTasks !== null && (
+          !Number.isSafeInteger(input.claim.maxConcurrentTasks) ||
+          input.claim.maxConcurrentTasks < 1
+        ))
+      ))
+    ) {
+      throw new Error("coding task schedule admission is invalid");
+    }
+    return this.db.transaction(() => {
+      const existing = this.getCodingTaskSchedule(input.taskId);
+      if (existing !== null) {
+        if (existing.installationId !== input.installationId) {
+          throw new PersistenceConflictError("coding task schedule replay differs");
+        }
+        return { disposition: "existing", schedule: existing } as const;
+      }
+      const claim = input.claim;
+      const atCapacity = claim !== undefined &&
+        claim.maxConcurrentTasks !== null &&
+        this.countLiveCodingTaskLeases(input.installationId, claim.now) >=
+          claim.maxConcurrentTasks;
+      const foregroundOwned = claim !== undefined && !atCapacity;
+      this.db
+        .query(
+          `INSERT INTO coding_task_schedule(
+             task_id,installation_id,status,attempt_count,lease_owner,
+             lease_until,available_at,created_at,updated_at
+           ) VALUES(?,?,?,?,?,?,?,?,?)`,
+        )
+        .run(
+          input.taskId,
+          input.installationId,
+          foregroundOwned ? "running" : "queued",
+          foregroundOwned ? 1 : 0,
+          foregroundOwned ? claim!.owner : null,
+          foregroundOwned ? claim!.now + claim!.leaseMs : null,
+          input.availableAt,
+          input.availableAt,
+          claim?.now ?? input.availableAt,
+        );
+      const schedule = this.getCodingTaskSchedule(input.taskId)!;
+      return (claim === undefined
+        ? { disposition: "background_queued", schedule }
+        : foregroundOwned
+        ? { disposition: "foreground_owned", schedule }
+        : { disposition: "foreground_deferred", schedule }) as
+        CodingTaskScheduleAdmission;
+    }).immediate();
+  }
+
+  countLiveCodingTaskLeases(installationId: string, now: number): number {
+    if (
+      installationId.trim() === "" ||
+      !Number.isSafeInteger(now) ||
+      now < 0
+    ) {
+      throw new Error("coding task lease count is invalid");
+    }
+    return Number(
+      (this.db
+        .query(
+          `SELECT COUNT(*) AS count FROM coding_task_schedule
+           WHERE installation_id=?
+             AND status IN ('running','cancel_requested')
+             AND lease_until IS NOT NULL AND lease_until>=?`,
+        )
+        .get(installationId, now) as { count: number }).count,
+    );
+  }
+
+  deferOwnedCodingTaskSchedule(
+    taskId: string,
+    owner: string,
+    now: number,
+  ): CodingTaskScheduleRecord {
+    const changed = this.db
+      .query(
+        `UPDATE coding_task_schedule SET
+           status='queued',attempt_count=MAX(0,attempt_count-1),
+           lease_owner=NULL,lease_until=NULL,available_at=?,updated_at=?
+         WHERE task_id=? AND status='running' AND lease_owner=?`,
+      )
+      .run(now, now, taskId, owner);
+    if (Number(changed.changes) !== 1) {
+      throw new PersistenceConflictError("foreground coding task lease changed");
+    }
+    return this.getCodingTaskSchedule(taskId)!;
   }
 
   getCodingTaskSchedule(taskId: string): CodingTaskScheduleRecord | null {

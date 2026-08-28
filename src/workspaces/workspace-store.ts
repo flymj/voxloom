@@ -1362,7 +1362,7 @@ export class WorkspaceStore {
              status=?,attempt_count=?,revision=?,runtime_session_id=?,
              parent_runtime_run_id=?,child_runtime_run_ids_json=?,
              integration_state=?,result_text=?,error_text=?,notification_state=?,
-             started_at=?,completed_at=?,updated_at=?
+             completion_delivery=?,started_at=?,completed_at=?,updated_at=?
            WHERE task_id=? AND revision=? AND status=?`,
         )
         .run(
@@ -1376,6 +1376,7 @@ export class WorkspaceStore {
           next.resultText,
           next.errorText,
           next.notificationState,
+          next.completionDelivery,
           next.startedAt,
           next.completedAt,
           next.updatedAt,

@@ -9,6 +9,7 @@ import {
   type CodingTaskSchedulePort,
 } from "../src/coding/task-service.ts";
 import { CodingTaskScheduler } from "../src/coding/task-scheduler.ts";
+import { CodingTaskExecutionCoordinator } from "../src/coding/task-execution-coordinator.ts";
 import {
   TaskRunner,
   type CodingRuntimeTaskInput,
@@ -808,6 +809,288 @@ test("schedules unbounded installation tasks without blocking foreground work", 
   expect(value.registry.getCodingTaskSchedule(second.taskId)?.status).toBe(
     "completed",
   );
+});
+
+test("general scheduler counts a live Dispatcher foreground lease against capacity", async () => {
+  const value = fixture("group-a");
+  const foregroundAgent = value.registry.updateAgent(
+    value.agent.agentId,
+    value.agent.revision,
+    {
+      codingExecutionMode: "foreground",
+      limits: { maxConcurrentTasks: 1 },
+    },
+  );
+  const service = new CodingTaskService(value.registry, value.workspaces);
+  const first = service.admitForIntake({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: foregroundAgent,
+    codingWorkspace: value.codingWorkspace,
+    brief: {
+      schemaVersion: "voxloom.coding-task-brief.v1",
+      intention: "第一个任务",
+      steps: ["检查", "实现并验证"],
+      deliverables: [],
+      source: "model",
+    },
+    backgroundAcknowledgement: "后台回执",
+    workerId: "dispatcher-a",
+    leaseMs: 1_000,
+    admittedAt: 20,
+  });
+  const secondAccepted = value.registry.acceptEvent({
+    ...value.inbox.event,
+    transportEventId: "event-capacity-second",
+    text: "第二个任务",
+    occurredAt: 12,
+    receivedAt: 13,
+  });
+  const second = service.admit({
+    installation: value.installation,
+    inbox: value.registry.getInbox(secondAccepted.inboxId)!,
+    agent: foregroundAgent,
+    codingWorkspace: value.codingWorkspace,
+    admittedAt: 21,
+  });
+  const calls: string[] = [];
+  const scheduler = new CodingTaskScheduler({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    executor: {
+      execute: async ({ task }) => {
+        calls.push(task.taskId);
+        return {
+          status: "completed",
+          resultText: "done",
+          errorText: "",
+          integrationState: "completed",
+          completedAt: 40,
+        };
+      },
+    },
+    workerId: "scheduler-a",
+    leaseMs: 1_000,
+    pollMs: 10,
+  });
+
+  await scheduler.tick(30);
+
+  expect(first).toMatchObject({
+    disposition: "foreground_owned",
+    schedule: { leaseOwner: "dispatcher-a" },
+  });
+  expect(calls).toEqual([]);
+  expect(value.registry.getCodingTaskSchedule(second.taskId)).toMatchObject({
+    status: "retry",
+    leaseOwner: null,
+  });
+});
+
+test("foreground admission replay reports the existing live owner", () => {
+  const value = fixture("group-a");
+  const foregroundAgent = value.registry.updateAgent(
+    value.agent.agentId,
+    value.agent.revision,
+    { codingExecutionMode: "foreground" },
+  );
+  const service = new CodingTaskService(value.registry, value.workspaces);
+  const input = {
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: foregroundAgent,
+    codingWorkspace: value.codingWorkspace,
+    brief: {
+      schemaVersion: "voxloom.coding-task-brief.v1" as const,
+      intention: "修复问题",
+      steps: ["检查", "修复并验证"],
+      deliverables: [],
+      source: "model" as const,
+    },
+    backgroundAcknowledgement: "后台回执",
+    leaseMs: 1_000,
+    admittedAt: 20,
+  };
+  const first = service.admitForIntake({
+    ...input,
+    workerId: "dispatcher-a",
+  });
+  const replay = service.admitForIntake({
+    ...input,
+    workerId: "dispatcher-b",
+  });
+
+  expect(first.disposition).toBe("foreground_owned");
+  expect(replay).toMatchObject({
+    disposition: "existing",
+    schedule: { status: "running", leaseOwner: "dispatcher-a" },
+  });
+  expect(
+    value.workspaces
+      .open(value.installation)
+      .getCodingTaskMessageEffect(first.task.taskId, "acceptance"),
+  ).toBeNull();
+});
+
+test("coordinator suppresses public output and terminal writes after ownership loss", async () => {
+  const value = fixture("group-a");
+  const foregroundAgent = value.registry.updateAgent(
+    value.agent.agentId,
+    value.agent.revision,
+    { codingExecutionMode: "foreground" },
+  );
+  const admitted = new CodingTaskService(
+    value.registry,
+    value.workspaces,
+  ).admitForIntake({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: foregroundAgent,
+    codingWorkspace: value.codingWorkspace,
+    brief: {
+      schemaVersion: "voxloom.coding-task-brief.v1",
+      intention: "修复问题",
+      steps: ["检查", "修复并验证"],
+      deliverables: [],
+      source: "model",
+    },
+    backgroundAcknowledgement: "后台回执",
+    workerId: "dispatcher-a",
+    leaseMs: 50,
+    admittedAt: 20,
+  });
+  let release!: () => void;
+  let started = false;
+  let currentNow = 20;
+  const outputs: number[] = [];
+  const coordinator = new CodingTaskExecutionCoordinator({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    now: () => currentNow,
+    executor: {
+      execute: async ({ task, onPublicOutput }) => {
+        started = true;
+        await onPublicOutput?.({
+          sequence: 1,
+          outputId: `output:${task.taskId}`,
+          occurredAt: 20,
+          kind: "started",
+        });
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        await onPublicOutput?.({
+          sequence: 2,
+          outputId: `output:${task.taskId}`,
+          occurredAt: 71,
+          kind: "delta",
+          delta: "stale",
+        });
+        return {
+          status: "completed",
+          resultText: "stale result",
+          errorText: "",
+          integrationState: "completed",
+          completedAt: 80,
+        };
+      },
+    },
+  });
+  const work = coordinator.executeClaimed({
+    schedule: admitted.schedule,
+    installation: value.installation,
+    task: admitted.task,
+    workerId: "dispatcher-a",
+    leaseMs: 50,
+    onPublicOutput: async (event) => {
+      outputs.push(event.sequence);
+    },
+  });
+  await waitUntil(() => started);
+  currentNow = 71;
+  expect(value.registry.claimCodingTask("scheduler-b", 71, 100)).toMatchObject({
+    taskId: admitted.task.taskId,
+    leaseOwner: "scheduler-b",
+  });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  release();
+  await work;
+
+  expect(outputs).toEqual([1]);
+  expect(value.workspaces.open(value.installation).getCodingTask(admitted.task.taskId))
+    .toMatchObject({ status: "running", completedAt: null });
+  expect(value.registry.getCodingTaskSchedule(admitted.task.taskId)).toMatchObject({
+    status: "running",
+    leaseOwner: "scheduler-b",
+  });
+});
+
+test("scheduler reclaims an expired foreground task and switches completion to proactive delivery", async () => {
+  const value = fixture("group-a");
+  const foregroundAgent = value.registry.updateAgent(
+    value.agent.agentId,
+    value.agent.revision,
+    { codingExecutionMode: "foreground" },
+  );
+  const admitted = new CodingTaskService(
+    value.registry,
+    value.workspaces,
+  ).admitForIntake({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: foregroundAgent,
+    codingWorkspace: value.codingWorkspace,
+    brief: {
+      schemaVersion: "voxloom.coding-task-brief.v1",
+      intention: "修复问题",
+      steps: ["检查", "修复并验证"],
+      deliverables: [],
+      source: "model",
+    },
+    backgroundAcknowledgement: "后台回执",
+    workerId: "crashed-dispatcher",
+    leaseMs: 50,
+    admittedAt: 20,
+  });
+  const calls: string[] = [];
+  const scheduler = new CodingTaskScheduler({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    executor: {
+      execute: async ({ task }) => {
+        calls.push(task.taskId);
+        return {
+          status: "completed",
+          resultText: "恢复后完成",
+          errorText: "",
+          integrationState: "completed",
+          completedAt: 80,
+        };
+      },
+    },
+    workerId: "scheduler-b",
+    leaseMs: 1_000,
+    now: () => 71,
+  });
+
+  await scheduler.tick(71);
+  await scheduler.stop();
+
+  const store = value.workspaces.open(value.installation);
+  expect(calls).toEqual([admitted.task.taskId]);
+  expect(store.getCodingTask(admitted.task.taskId)).toMatchObject({
+    status: "completed",
+    completionDelivery: "proactive_required",
+    resultText: "恢复后完成",
+  });
+  expect(store.listCodingTaskMessageEffects(admitted.task.taskId).map((effect) => effect.kind))
+    .toEqual(["completion_group", "completion_direct"]);
+  expect(
+    value.registry.getCodingTaskMessageSchedule(
+      admitted.task.taskId,
+      "completion_group",
+    ),
+  ).toMatchObject({ status: "pending" });
 });
 
 test("fans coding work through one Runtime parent and persists isolated children", async () => {

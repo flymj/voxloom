@@ -13,6 +13,7 @@ import type { IntegrationCoordinator } from "./integration-coordinator.ts";
 import type {
   CodingRuntimeLimits,
   CodingRuntimePort,
+  CodingRuntimeTaskInput,
 } from "../runtime/coding-task-runtime.ts";
 
 export type {
@@ -45,6 +46,7 @@ export class TaskRunner implements CodingTaskExecutor {
     schedule: CodingTaskScheduleRecord;
     installation: ConversationInstallation;
     task: CodingTaskRecord;
+    onPublicOutput?: CodingRuntimeTaskInput["onOutput"];
   }): Promise<CodingTaskExecutionOutcome> {
     const { installation, task } = input;
     if (
@@ -81,6 +83,9 @@ export class TaskRunner implements CodingTaskExecutor {
       modelId: task.agentSnapshot.modelId,
       message: task.request,
       limits: runtimeLimits(task),
+      ...(input.onPublicOutput === undefined
+        ? {}
+        : { onOutput: input.onPublicOutput }),
       onStarted: async (started) => {
         const current = store.getCodingTask(task.taskId);
         if (

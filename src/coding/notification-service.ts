@@ -89,7 +89,11 @@ export function materializeCodingTaskCompletionEffects(
     return effect;
   });
   const acceptance = store.getCodingTaskMessageEffect(task.taskId, "acceptance");
-  if (acceptance?.state === "delivered" || acceptance?.state === "failed") {
+  if (
+    acceptance?.state === "delivered" ||
+    acceptance?.state === "failed" ||
+    (acceptance === null && task.executionMode === "foreground")
+  ) {
     registry.releaseCodingTaskCompletionSchedules(task.taskId, now);
   }
   updateNotificationRollup(store, task.taskId, now);

@@ -1,0 +1,221 @@
+import type { ConversationInstallation, RuntimeOutputEvent } from "../domain.ts";
+import type {
+  CodingTaskScheduleRecord,
+  Registry,
+} from "../storage/registry.ts";
+import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
+import {
+  ensureCodingTaskNotification,
+  materializeCodingTaskCompletionEffects,
+} from "./notification-service.ts";
+import type { CodingTaskExecutor } from "./task-scheduler.ts";
+import type { CodingTaskRecord, CodingTaskStatus } from "./task-model.ts";
+
+export class CodingTaskExecutionCoordinator {
+  constructor(
+    private readonly options: {
+      registry: Registry;
+      workspaces: WorkspaceManager;
+      executor: CodingTaskExecutor;
+      retryMs?: number;
+      now?: () => number;
+    },
+  ) {}
+
+  async executeClaimed(input: {
+    schedule: CodingTaskScheduleRecord;
+    installation: ConversationInstallation;
+    task: CodingTaskRecord;
+    workerId: string;
+    leaseMs: number;
+    onPublicOutput?: (event: RuntimeOutputEvent) => Promise<void>;
+  }): Promise<void> {
+    const { registry, workspaces, executor } = this.options;
+    const retryMs = this.options.retryMs ?? 250;
+    const store = workspaces.open(input.installation);
+    const owned = registry.getCodingTaskSchedule(input.task.taskId);
+    if (
+      owned === null ||
+      owned.leaseOwner !== input.workerId ||
+      (owned.status !== "running" && owned.status !== "cancel_requested")
+    ) {
+      return;
+    }
+    const wallStartedAt = Date.now();
+    const now = this.options.now ??
+      (() => owned.updatedAt + Math.max(0, Date.now() - wallStartedAt));
+    let task = store.getCodingTask(input.task.taskId) ?? input.task;
+    const recoveringForeground =
+      input.onPublicOutput === undefined &&
+      task.completionDelivery === "source_stream_pending";
+    const recovering = task.status !== "queued" || recoveringForeground;
+    task = store.transitionCodingTask({
+      taskId: task.taskId,
+      expectedRevision: task.revision,
+      expectedStatus: task.status,
+      nextStatus:
+        task.status === "cancelling" || owned.status === "cancel_requested"
+          ? "cancelling"
+          : "running",
+      updatedAt: now(),
+      eventType: recovering ? "schedule.recovered" : "schedule.claimed",
+      detail: { attempt: owned.attemptCount },
+      patch: {
+        attemptCount: owned.attemptCount,
+        startedAt: task.startedAt ?? now(),
+        ...(recoveringForeground
+          ? { completionDelivery: "proactive_required" as const }
+          : {}),
+      },
+    });
+    let cancellationSent = false;
+    let ownershipLost = false;
+    const observeCancellation = async (): Promise<void> => {
+      const latestSchedule = registry.getCodingTaskSchedule(task.taskId);
+      if (latestSchedule?.status !== "cancel_requested") return;
+      let current = store.getCodingTask(task.taskId);
+      if (current === null || isTerminal(current.status)) return;
+      if (current.status === "running") {
+        current = store.transitionCodingTask({
+          taskId: current.taskId,
+          expectedRevision: current.revision,
+          expectedStatus: "running",
+          nextStatus: "cancelling",
+          updatedAt: now(),
+          eventType: "cancellation.observed",
+          detail: {},
+        });
+      }
+      if (cancellationSent || current.parentRuntimeRunId === "") return;
+      cancellationSent = true;
+      try {
+        await executor.cancel?.({
+          schedule: latestSchedule,
+          installation: input.installation,
+          task: current,
+        });
+      } catch {
+        cancellationSent = false;
+      }
+    };
+    const heartbeat = setInterval(() => {
+      void observeCancellation();
+      try {
+        registry.heartbeatCodingTask(
+          task.taskId,
+          input.workerId,
+          now(),
+          input.leaseMs,
+        );
+      } catch {
+        ownershipLost = true;
+      }
+    }, Math.max(25, Math.floor(input.leaseMs / 3)));
+    heartbeat.unref?.();
+    try {
+      const outcome = await executor.execute({
+        schedule: owned,
+        installation: input.installation,
+        task,
+        ...(input.onPublicOutput === undefined
+          ? {}
+          : { onPublicOutput: async (event: RuntimeOutputEvent) => {
+              if (!ownershipLost) await input.onPublicOutput!(event);
+            } }),
+      });
+      if (ownershipLost || !stillOwns(registry, task.taskId, input.workerId)) {
+        return;
+      }
+      const current = store.getCodingTask(task.taskId);
+      if (current === null) throw new Error(`coding task ${task.taskId} disappeared`);
+      if (!isTerminal(current.status)) {
+        store.transitionCodingTask({
+          taskId: current.taskId,
+          expectedRevision: current.revision,
+          expectedStatus: current.status,
+          nextStatus: outcome.status,
+          updatedAt: outcome.completedAt,
+          eventType: `execution.${outcome.status}`,
+          detail: {},
+          patch: {
+            resultText: outcome.resultText,
+            errorText: outcome.errorText,
+            integrationState: outcome.integrationState,
+            childRuntimeRunIds:
+              outcome.childRuntimeRunIds ?? current.childRuntimeRunIds,
+            completedAt: outcome.completedAt,
+          },
+        });
+      }
+      const terminal = store.getCodingTask(task.taskId);
+      if (terminal === null || !isTerminal(terminal.status)) {
+        throw new Error(`coding task ${task.taskId} did not become terminal`);
+      }
+      if (terminal.messageProtocolVersion === 1) {
+        ensureCodingTaskNotification(registry, store, terminal, outcome.completedAt);
+      } else if (terminal.completionDelivery === "proactive_required") {
+        materializeCodingTaskCompletionEffects(
+          registry,
+          store,
+          terminal,
+          outcome.completedAt,
+        );
+      }
+      registry.completeCodingTaskSchedule(
+        task.taskId,
+        outcome.status,
+        outcome.completedAt,
+      );
+    } catch (error) {
+      if (ownershipLost || !stillOwns(registry, task.taskId, input.workerId)) {
+        return;
+      }
+      const retryAt = now() + retryMs;
+      const current = store.getCodingTask(task.taskId);
+      const latestSchedule = registry.getCodingTaskSchedule(task.taskId);
+      const cancelling =
+        current?.status === "cancelling" ||
+        latestSchedule?.status === "cancel_requested";
+      if (current !== null && !isTerminal(current.status)) {
+        try {
+          store.transitionCodingTask({
+            taskId: current.taskId,
+            expectedRevision: current.revision,
+            expectedStatus: current.status,
+            nextStatus: cancelling ? "cancelling" : "queued",
+            updatedAt: retryAt,
+            eventType: cancelling ? "cancellation.retry" : "execution.retry",
+            detail: {},
+            patch: {
+              errorText: error instanceof Error ? error.message : String(error),
+            },
+          });
+        } catch {
+          // A concurrent cancellation or recovery owns the newer revision.
+        }
+      }
+      if (latestSchedule?.status === "cancel_requested") {
+        registry.retryCodingTaskCancellation(task.taskId, retryAt);
+      } else if (latestSchedule?.status === "running") {
+        registry.retryCodingTaskSchedule(task.taskId, retryAt);
+      }
+    } finally {
+      clearInterval(heartbeat);
+    }
+  }
+}
+
+function stillOwns(
+  registry: Registry,
+  taskId: string,
+  workerId: string,
+): boolean {
+  const schedule = registry.getCodingTaskSchedule(taskId);
+  return schedule !== null &&
+    schedule.leaseOwner === workerId &&
+    (schedule.status === "running" || schedule.status === "cancel_requested");
+}
+
+function isTerminal(status: CodingTaskStatus): boolean {
+  return status === "completed" || status === "failed" || status === "cancelled";
+}

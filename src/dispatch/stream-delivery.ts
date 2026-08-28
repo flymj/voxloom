@@ -91,6 +91,7 @@ export class StreamDelivery {
   #timer: unknown = null;
   #tail: Promise<void> = Promise.resolve();
   #backgroundError: unknown = null;
+  #initialContent = "";
 
   constructor(options: StreamDeliveryOptions) {
     if (options.templateId.trim() === "") throw new Error("templateId is required");
@@ -128,9 +129,18 @@ export class StreamDelivery {
     return this.#registry.ensureMessageEffect(this.#inbox.inboxId).runtimeCursor;
   }
 
-  async start(): Promise<void> {
+  async start(initialContent = ""): Promise<void> {
     await this.#enqueue(async () => {
-      const effect = this.#registry.ensureMessageEffect(this.#inbox.inboxId);
+      let effect = this.#registry.ensureMessageEffect(this.#inbox.inboxId);
+      if (initialContent.trim() !== "") {
+        this.#initialContent = `${initialContent.trim()}\n\n---\n\n`;
+      }
+      if (this.#initialContent !== "" && effect.content === "") {
+        effect = this.#registry.recordCardState(this.#inbox.inboxId, {
+          status: effect.cardState,
+          content: this.#initialContent,
+        });
+      }
       if (
         this.#reactionEnabled &&
         (effect.reactionState === "not_requested" || effect.reactionState === "requested")
@@ -165,8 +175,14 @@ export class StreamDelivery {
   async onOutput(event: RuntimeOutputEvent): Promise<void> {
     await this.#enqueue(async () => {
       this.#registry.recordOutputEvent(this.#inbox.inboxId, event);
-      const effect = this.#registry.getMessageEffect(this.#inbox.inboxId)!;
+      let effect = this.#registry.getMessageEffect(this.#inbox.inboxId)!;
       if (event.kind === "started") {
+        if (this.#initialContent !== "") {
+          effect = this.#registry.recordCardState(this.#inbox.inboxId, {
+            status: effect.cardState,
+            content: this.#initialContent,
+          });
+        }
         this.#pendingCharacters = 0;
         this.#cancelTimer();
         return;
@@ -203,7 +219,10 @@ export class StreamDelivery {
     });
   }
 
-  async finish(run: RunReceipt): Promise<StreamFinishResult> {
+  async finish(
+    run: RunReceipt,
+    options: { allowApplicationTerminalResult?: boolean } = {},
+  ): Promise<StreamFinishResult> {
     let result: StreamFinishResult = { presented: false };
     await this.#enqueue(async () => {
       this.#cancelTimer();
@@ -218,7 +237,9 @@ export class StreamDelivery {
       // instead of discarding it.
       const deliverable =
         run.status === "completed" ||
-        (run.status === "partial" && run.resultText.trim() !== "");
+        (run.status === "partial" && run.resultText.trim() !== "") ||
+        (options.allowApplicationTerminalResult === true &&
+          run.resultText.trim() !== "");
       if (!deliverable) {
         try {
           if (canReconcileCard(effect.cardState)) {

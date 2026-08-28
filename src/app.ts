@@ -141,6 +141,18 @@ export class AppHost {
         dingtalk: new DingTalkAdapter(adapterOptions),
         feishu: new FeishuAdapter(adapterOptions),
       });
+      const integration = new IntegrationCoordinator({
+        registry,
+        runtime,
+        workerId: `voxloom-integration:${process.pid}`,
+        leaseMs: 30_000,
+      });
+      const codingExecutor = new TaskRunner({
+        registry,
+        workspaces,
+        runtime,
+        integration,
+      });
       dispatcher = new Dispatcher({
         registry,
         runtime,
@@ -149,6 +161,7 @@ export class AppHost {
         leaseMs: 30_000,
         maxAttempts: 5,
         workspaces,
+        codingExecutor,
         knowledge: new WorkspaceKnowledgeContext(undefined, {
           // The bridge is created per search so a settings change to the
           // MCP endpoint applies without restarting serve; retrieval is
@@ -166,21 +179,10 @@ export class AppHost {
           taskService.reconcileInstallation(installation, Date.now());
         }
       }
-      const integration = new IntegrationCoordinator({
-        registry,
-        runtime,
-        workerId: `voxloom-integration:${process.pid}`,
-        leaseMs: 30_000,
-      });
       taskScheduler = new CodingTaskScheduler({
         registry,
         workspaces,
-        executor: new TaskRunner({
-          registry,
-          workspaces,
-          runtime,
-          integration,
-        }),
+        executor: codingExecutor,
         workerId: `voxloom-coding:${process.pid}`,
         leaseMs: 30_000,
       });

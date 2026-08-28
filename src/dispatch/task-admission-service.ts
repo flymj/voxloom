@@ -105,6 +105,36 @@ export function renderCodingTaskAcknowledgement(
   return `收到，任务已进入后台。\n\n我的理解：${brief.intention}\n\n初步拆解：\n${steps}${deliverables}\n\n${completion}`;
 }
 
+export function renderCodingTaskForegroundPreamble(
+  brief: CodingTaskBrief,
+): string {
+  const steps = brief.steps.map((step, index) => `${index + 1}. ${step}`).join("\n");
+  const deliverables = brief.deliverables.length === 0
+    ? ""
+    : `\n\n预期交付：${brief.deliverables.join("、")}`;
+  return `收到，我会在当前会话完成这个任务。\n\n我的理解：${brief.intention}\n\n初步拆解：\n${steps}${deliverables}`;
+}
+
+export function renderCodingTaskDeferredAcknowledgement(
+  brief: CodingTaskBrief,
+  conversationKind: "group" | "direct",
+): string {
+  return renderCodingTaskAcknowledgement(brief, conversationKind).replace(
+    "收到，任务已进入后台。",
+    "当前执行容量已满，任务已转入后台队列。",
+  );
+}
+
+export function renderCodingTaskRecoveryAcknowledgement(
+  brief: CodingTaskBrief,
+  conversationKind: "group" | "direct",
+): string {
+  return renderCodingTaskAcknowledgement(brief, conversationKind).replace(
+    "收到，任务已进入后台。",
+    "前台执行已中断，任务已转入后台恢复。",
+  );
+}
+
 function fallbackPreparation(message: string): CodingTaskPreparation {
   const intention = Array.from(safeText(message) || "完成请求的代码改动")
     .slice(0, 500)
@@ -144,4 +174,3 @@ function recognizedDeliverables(message: string): string[] {
   ].filter((item) => item.index >= 0);
   return matches.sort((left, right) => left.index - right.index).map((item) => item.label);
 }
-

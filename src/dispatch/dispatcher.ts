@@ -2,6 +2,7 @@ import type { ChannelAdapter } from "../channels/contracts.ts";
 import {
   externalConversationKey,
   type CodingWorkspaceDefinition,
+  type ConversationInstallation,
   type OutboundMessage,
   type RunReceipt,
 } from "../domain.ts";
@@ -12,6 +13,7 @@ import type {
   RuntimeRunResult,
 } from "../runtime/runtime-host.ts";
 import {
+  type CodingTaskScheduleRecord,
   type InboxRecord,
   type Registry,
 } from "../storage/registry.ts";
@@ -28,12 +30,19 @@ import {
   type KnowledgeObservation,
 } from "../knowledge/conversation-observer.ts";
 import { CodingTaskService } from "../coding/task-service.ts";
-import { deliverCodingTaskMessageNow } from "../coding/notification-service.ts";
+import {
+  deliverCodingTaskMessageNow,
+  materializeCodingTaskCompletionEffects,
+} from "../coding/notification-service.ts";
+import { CodingTaskExecutionCoordinator } from "../coding/task-execution-coordinator.ts";
+import type { CodingTaskExecutor } from "../coding/task-scheduler.ts";
+import type { CodingTaskRecord } from "../coding/task-model.ts";
 import { IntakeRouter } from "./intake-router.ts";
 import type {
   CodingTaskPreparation,
   CodingTaskPreparationInput,
 } from "./task-admission-service.ts";
+import { renderCodingTaskAcknowledgement } from "./task-admission-service.ts";
 import {
   SAFE_FAILURE_CONTENT,
   StreamDelivery,
@@ -94,6 +103,7 @@ export interface DispatcherDependencies {
   maxAttempts: number;
   workspaces?: WorkspaceManager;
   knowledge?: KnowledgeContextPort;
+  codingExecutor?: CodingTaskExecutor;
 }
 
 function errorText(error: unknown): string {
@@ -137,8 +147,11 @@ export class Dispatcher {
   readonly #workspaces: WorkspaceManager | undefined;
   readonly #knowledge: KnowledgeContextPort;
   readonly #intake: IntakeRouter | null;
+  readonly #codingTasks: CodingTaskService | null;
+  readonly #codingCoordinator: CodingTaskExecutionCoordinator | null;
   #timer: ReturnType<typeof setInterval> | null = null;
   readonly #foregroundLanes = new Map<string, Promise<void>>();
+  readonly #ownedInboxIds = new Set<string>();
   #outboundQueue: Promise<void> = Promise.resolve();
 
   constructor(dependencies: DispatcherDependencies) {
@@ -160,10 +173,20 @@ export class Dispatcher {
     this.#maxAttempts = dependencies.maxAttempts;
     this.#workspaces = dependencies.workspaces;
     this.#knowledge = dependencies.knowledge ?? new WorkspaceKnowledgeContext();
-    this.#intake =
-      dependencies.workspaces === undefined
+    this.#codingTasks = dependencies.workspaces === undefined
+      ? null
+      : new CodingTaskService(dependencies.registry, dependencies.workspaces);
+    this.#codingCoordinator =
+      dependencies.workspaces === undefined || dependencies.codingExecutor === undefined
         ? null
-        : new IntakeRouter(
+        : new CodingTaskExecutionCoordinator({
+            registry: dependencies.registry,
+            workspaces: dependencies.workspaces,
+            executor: dependencies.codingExecutor,
+          });
+    this.#intake = this.#codingTasks === null
+      ? null
+      : new IntakeRouter(
             dependencies.registry,
             {
               resolveIntent: async (input) =>
@@ -176,7 +199,8 @@ export class Dispatcher {
                 return await prepare.call(dependencies.runtime, input);
               },
             },
-            new CodingTaskService(dependencies.registry, dependencies.workspaces),
+            this.#codingTasks,
+            { workerId: dependencies.workerId, leaseMs: dependencies.leaseMs },
           );
   }
 
@@ -194,7 +218,15 @@ export class Dispatcher {
         new Error("dispatcher time must be a nonnegative integer"),
       );
     }
+    for (const inboxId of this.#ownedInboxIds) {
+      try {
+        this.#registry.heartbeatInbox(inboxId, this.#workerId, now, this.#leaseMs);
+      } catch {
+        this.#ownedInboxIds.delete(inboxId);
+      }
+    }
     const inbox = this.#registry.claimInbox(this.#workerId, now, this.#leaseMs);
+    if (inbox !== null) this.#ownedInboxIds.add(inbox.inboxId);
     const foreground =
       inbox === null
         ? Promise.resolve()
@@ -221,6 +253,7 @@ export class Dispatcher {
     const settled = work.catch(() => {});
     this.#foregroundLanes.set(key, settled);
     void settled.then(() => {
+      this.#ownedInboxIds.delete(inbox.inboxId);
       if (this.#foregroundLanes.get(key) === settled) {
         this.#foregroundLanes.delete(key);
       }
@@ -489,6 +522,77 @@ export class Dispatcher {
               this.#registry.completeInbox(inbox.inboxId);
               return;
             }
+            if (route.ownership === "terminal" || route.ownership === "foreign_owned") {
+              this.#registry.completeInbox(inbox.inboxId);
+              return;
+            }
+            if (route.ownership === "foreground_owned") {
+              if (
+                connection.streamingCardTemplateId === null ||
+                !capabilities.streamingMessage ||
+                this.#codingCoordinator === null ||
+                this.#codingTasks === null
+              ) {
+                const fallback = renderCodingTaskAcknowledgement(
+                  route.task.taskBrief,
+                  route.task.conversationKind,
+                ).replace(
+                  "收到，任务已进入后台。",
+                  "当前会话不支持前台流式执行，任务已转入后台。",
+                );
+                this.#codingTasks?.deferForegroundToBackground({
+                  installation,
+                  taskId: route.task.taskId,
+                  owner: this.#workerId,
+                  acknowledgement: fallback,
+                  now,
+                });
+                this.#registry.completeInbox(inbox.inboxId);
+                try {
+                  await deliverCodingTaskMessageNow({
+                    registry: this.#registry,
+                    workspaces: this.#workspaces!,
+                    channels: this.#channels,
+                    taskId: route.task.taskId,
+                    kind: "acceptance",
+                    workerId: this.#workerId,
+                    leaseMs: this.#leaseMs,
+                    maxAttempts: this.#maxAttempts,
+                    now,
+                  });
+                } catch {
+                  // Durable message scheduling owns retry after degradation.
+                }
+                return;
+              }
+              await this.#executeForegroundCoding({
+                installation,
+                inbox,
+                task: route.task,
+                schedule: route.schedule,
+                preamble: route.message,
+                templateId: connection.streamingCardTemplateId,
+                contentKey: connection.streamingCardContentKey,
+                reactionEnabled: capabilities.reaction,
+                now,
+              });
+              return;
+            }
+            if (
+              route.ownership === "foreground_deferred" &&
+              this.#codingTasks !== null &&
+              this.#workspaces!
+                .open(installation)
+                .getCodingTaskMessageEffect(route.task.taskId, "acceptance") === null
+            ) {
+              this.#codingTasks.deferForegroundToBackground({
+                installation,
+                taskId: route.task.taskId,
+                owner: this.#workerId,
+                acknowledgement: route.message,
+                now,
+              });
+            }
             this.#registry.completeInbox(inbox.inboxId);
             try {
               await deliverCodingTaskMessageNow({
@@ -700,6 +804,134 @@ export class Dispatcher {
     }
   }
 
+  async #executeForegroundCoding(input: {
+    installation: ConversationInstallation;
+    inbox: InboxRecord;
+    task: CodingTaskRecord;
+    schedule: CodingTaskScheduleRecord;
+    preamble: string;
+    templateId: string;
+    contentKey: string;
+    reactionEnabled: boolean;
+    now: number;
+  }): Promise<void> {
+    const delivery = new StreamDelivery({
+      registry: this.#registry,
+      channels: this.#channels,
+      inbox: input.inbox,
+      templateId: input.templateId,
+      contentKey: input.contentKey,
+      reactionEnabled: input.reactionEnabled,
+    });
+    await delivery.start(input.preamble);
+    await this.#codingCoordinator!.executeClaimed({
+      schedule: input.schedule,
+      installation: input.installation,
+      task: input.task,
+      workerId: this.#workerId,
+      leaseMs: this.#leaseMs,
+      onPublicOutput: async (event) => await delivery.onOutput(event),
+    });
+    const store = this.#workspaces!.open(input.installation);
+    let task = store.getCodingTask(input.task.taskId);
+    const schedule = this.#registry.getCodingTaskSchedule(input.task.taskId);
+    if (task === null || schedule === null) {
+      this.#registry.completeInbox(input.inbox.inboxId);
+      return;
+    }
+    const terminal =
+      task.status === "completed" ||
+      task.status === "failed" ||
+      task.status === "cancelled";
+    const scheduleTerminal =
+      schedule.status === "completed" ||
+      schedule.status === "failed" ||
+      schedule.status === "cancelled";
+    if (
+      terminal &&
+      scheduleTerminal &&
+      task.completionDelivery === "source_stream_pending"
+    ) {
+      const resultText = foregroundCodingResult(task);
+      try {
+        const presentation = await delivery.finish(
+          {
+            inboxId: input.inbox.inboxId,
+            installationId: input.installation.installationId,
+            runtimeSessionId: task.runtimeSessionId || "coding-task",
+            runtimeRunId: task.parentRuntimeRunId || task.taskId,
+            status: task.status === "completed" ? "completed" : "failed",
+            resultText,
+            errorText: task.errorText,
+          },
+          { allowApplicationTerminalResult: true },
+        );
+        if (presentation.presented) {
+          task = store.transitionCodingTask({
+            taskId: task.taskId,
+            expectedRevision: task.revision,
+            expectedStatus: task.status,
+            nextStatus: task.status,
+            updatedAt: Date.now(),
+            eventType: "foreground.delivery_completed",
+            detail: {},
+            patch: { completionDelivery: "source_stream_delivered" },
+          });
+          store.retainAssistantMessage({
+            runtimeRunId: task.parentRuntimeRunId || task.taskId,
+            actorId: task.agentId,
+            actorDisplayName: task.agentSnapshot.displayName,
+            text: resultText,
+            recordedAt: Date.now(),
+            messageType: "coding",
+          });
+          this.#registry.completeInbox(input.inbox.inboxId);
+          return;
+        }
+      } catch {
+        // Fall through to durable proactive terminal delivery.
+      }
+      task = store.getCodingTask(task.taskId)!;
+      if (task.completionDelivery === "source_stream_pending") {
+        task = store.transitionCodingTask({
+          taskId: task.taskId,
+          expectedRevision: task.revision,
+          expectedStatus: task.status,
+          nextStatus: task.status,
+          updatedAt: Date.now(),
+          eventType: "foreground.delivery_failed",
+          detail: {},
+          patch: { completionDelivery: "proactive_required" },
+        });
+      }
+      materializeCodingTaskCompletionEffects(
+        this.#registry,
+        store,
+        task,
+        Date.now(),
+      );
+      this.#registry.completeInbox(input.inbox.inboxId);
+      return;
+    }
+    if (
+      !terminal &&
+      task.completionDelivery === "source_stream_pending" &&
+      (schedule.leaseOwner === null || schedule.leaseOwner === this.#workerId)
+    ) {
+      store.transitionCodingTask({
+        taskId: task.taskId,
+        expectedRevision: task.revision,
+        expectedStatus: task.status,
+        nextStatus: task.status,
+        updatedAt: Date.now(),
+        eventType: "foreground.delivery_released",
+        detail: {},
+        patch: { completionDelivery: "proactive_required" },
+      });
+    }
+    this.#registry.completeInbox(input.inbox.inboxId);
+  }
+
   #terminalFailure(inbox: InboxRecord, error: unknown): RunReceipt {
     const installation = this.#registry.findInstallation(
       inbox.event.provider,
@@ -738,4 +970,17 @@ export class Dispatcher {
       availableAt: now,
     });
   }
+}
+
+function foregroundCodingResult(task: CodingTaskRecord): string {
+  if (task.status === "completed") {
+    const result = task.resultText.trim().slice(0, 6_000);
+    return result === "" ? "编程任务已完成。" : `编程任务已完成。\n\n${result}`;
+  }
+  if (task.status === "cancelled") return "编程任务已取消。";
+  const detail = task.errorText.trim().slice(0, 4_000);
+  const conflict = task.integrationState === "conflict"
+    ? "集成时发生冲突，需要处理。"
+    : "编程任务没有顺利完成。";
+  return detail === "" ? conflict : `${conflict}\n\n${detail}`;
 }

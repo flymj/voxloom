@@ -275,6 +275,376 @@ test("protocol-v1 admission replay keeps its legacy acknowledgement path", async
   ).toBeNull();
 });
 
+test("foreground coding owns the durable task and finalizes the source stream", async () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind(
+    "group-a",
+    "Builder",
+    "Build and verify",
+    {
+      capabilityPacks: ["coding"],
+      codingWorkspace: true,
+      codingExecutionMode: "foreground",
+    },
+  );
+  fixture.runtime.intentPreview = {
+    selectedCapability: "coding",
+    intent: "change",
+    workflow: "implementation",
+    confidence: 0.99,
+    requiresWrite: true,
+  };
+  fixture.runtime.preparationResult = {
+    status: "ready",
+    brief: {
+      schemaVersion: "voxloom.coding-task-brief.v1",
+      intention: "修改 README 并运行测试",
+      steps: ["检查当前状态", "完成修改并验证"],
+      deliverables: ["Commit"],
+      source: "model",
+    },
+  };
+  const inboxId = fixture.acceptMention(
+    "group-a",
+    "event-foreground",
+    "请修改 README 并运行测试",
+  );
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  const task = fixture.workspaceManager.open(installation).listCodingTasks()[0]!;
+  expect(fixture.codingExecutor.calls).toHaveLength(1);
+  expect(fixture.channel.starts[0]?.content).toContain(
+    "收到，我会在当前会话完成这个任务",
+  );
+  expect(fixture.channel.updates[0]?.content).toContain("我的理解：修改 README");
+  expect(fixture.channel.updates[0]?.content).toContain("正在实施并验证");
+  expect(fixture.channel.updates.at(-1)).toMatchObject({
+    final: true,
+    content: expect.stringContaining("implemented and verified"),
+  });
+  expect(task).toMatchObject({
+    executionMode: "foreground",
+    messageProtocolVersion: 2,
+    completionDelivery: "source_stream_delivered",
+    status: "completed",
+  });
+  expect(
+    fixture.workspaceManager.open(installation).listCodingTaskMessageEffects(task.taskId),
+  ).toEqual([]);
+  expect(fixture.registry.getCodingTaskSchedule(task.taskId)).toMatchObject({
+    status: "completed",
+    leaseOwner: null,
+  });
+  expect(fixture.registry.getInbox(inboxId)?.status).toBe("completed");
+  expect(fixture.channel.sent).toHaveLength(0);
+});
+
+test("foreground coding degrades visibly to background when installation capacity is full", async () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind(
+    "group-a",
+    "Builder",
+    "Build and verify",
+    {
+      capabilityPacks: ["coding"],
+      codingWorkspace: true,
+      codingExecutionMode: "foreground",
+    },
+  );
+  const agent = fixture.registry.getAgent(installation.agentId)!;
+  fixture.registry.updateAgent(agent.agentId, agent.revision, {
+    limits: { maxConcurrentTasks: 1 },
+  });
+  fixture.registry.admitCodingTaskSchedule({
+    taskId: "capacity-blocker",
+    installationId: installation.installationId,
+    availableAt: 900,
+    claim: {
+      owner: "other-worker",
+      now: 900,
+      leaseMs: 1_000,
+      maxConcurrentTasks: 1,
+    },
+  });
+  fixture.runtime.intentPreview = {
+    selectedCapability: "coding",
+    intent: "change",
+    workflow: "implementation",
+    confidence: 0.99,
+    requiresWrite: true,
+  };
+  const inboxId = fixture.acceptMention("group-a", "event-capacity", "请修复问题");
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  const task = fixture.workspaceManager.open(installation).listCodingTasks()[0]!;
+  expect(fixture.codingExecutor.calls).toHaveLength(0);
+  expect(fixture.channel.sent[0]?.message.text).toContain("执行容量已满");
+  expect(task).toMatchObject({
+    executionMode: "foreground",
+    completionDelivery: "proactive_required",
+    status: "queued",
+  });
+  expect(fixture.registry.getCodingTaskSchedule(task.taskId)).toMatchObject({
+    status: "queued",
+    leaseOwner: null,
+  });
+  expect(
+    fixture.workspaceManager
+      .open(installation)
+      .getCodingTaskMessageEffect(task.taskId, "acceptance"),
+  ).toMatchObject({ state: "delivered" });
+  expect(fixture.registry.getInbox(inboxId)?.status).toBe("completed");
+});
+
+test("foreground coding degrades to proactive delivery when streaming is unavailable", async () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind(
+    "group-a",
+    "Builder",
+    "Build and verify",
+    {
+      capabilityPacks: ["coding"],
+      codingWorkspace: true,
+      codingExecutionMode: "foreground",
+    },
+  );
+  fixture.clearStreamingTemplate();
+  fixture.runtime.intentPreview = {
+    selectedCapability: "coding",
+    intent: "change",
+    workflow: "implementation",
+    confidence: 0.99,
+    requiresWrite: true,
+  };
+  fixture.acceptMention("group-a", "event-no-stream", "请修复问题");
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  const task = fixture.workspaceManager.open(installation).listCodingTasks()[0]!;
+  expect(fixture.codingExecutor.calls).toHaveLength(0);
+  expect(fixture.channel.sent[0]?.message.text).toContain("不支持前台流式执行");
+  expect(task).toMatchObject({
+    completionDelivery: "proactive_required",
+    status: "queued",
+  });
+  expect(fixture.registry.getCodingTaskSchedule(task.taskId)).toMatchObject({
+    status: "queued",
+    attemptCount: 0,
+    leaseOwner: null,
+  });
+});
+
+test("foreground replay never executes a task owned by another worker", async () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind(
+    "group-a",
+    "Builder",
+    "Build and verify",
+    {
+      capabilityPacks: ["coding"],
+      codingWorkspace: true,
+      codingExecutionMode: "foreground",
+    },
+  );
+  const inboxId = fixture.acceptMention(
+    "group-a",
+    "event-foreign-owner",
+    "请修复问题",
+  );
+  const task = new CodingTaskService(
+    fixture.registry,
+    fixture.workspaceManager,
+  ).admitForIntake({
+    installation,
+    inbox: fixture.registry.getInbox(inboxId)!,
+    agent: fixture.registry.getAgent(installation.agentId)!,
+    codingWorkspace: fixture.registry.getCodingWorkspace(
+      installation.codingWorkspaceId!,
+    )!,
+    brief: {
+      schemaVersion: "voxloom.coding-task-brief.v1",
+      intention: "修复问题",
+      steps: ["检查问题", "修复并验证"],
+      deliverables: [],
+      source: "model",
+    },
+    backgroundAcknowledgement: "不会使用",
+    workerId: "foreign-worker",
+    leaseMs: 1_000,
+    admittedAt: 900,
+  });
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  expect(task.disposition).toBe("foreground_owned");
+  expect(task.schedule.leaseOwner).toBe("foreign-worker");
+  expect(fixture.codingExecutor.calls).toHaveLength(0);
+  expect(fixture.channel.starts).toHaveLength(0);
+  expect(fixture.channel.sent).toHaveLength(0);
+  expect(fixture.registry.getInbox(inboxId)?.status).toBe("completed");
+});
+
+test("expired foreground replay acknowledges background recovery before execution", async () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind(
+    "group-a",
+    "Builder",
+    "Build and verify",
+    {
+      capabilityPacks: ["coding"],
+      codingWorkspace: true,
+      codingExecutionMode: "foreground",
+    },
+  );
+  const inboxId = fixture.acceptMention(
+    "group-a",
+    "event-expired-owner",
+    "请修复问题",
+  );
+  const task = new CodingTaskService(
+    fixture.registry,
+    fixture.workspaceManager,
+  ).admitForIntake({
+    installation,
+    inbox: fixture.registry.getInbox(inboxId)!,
+    agent: fixture.registry.getAgent(installation.agentId)!,
+    codingWorkspace: fixture.registry.getCodingWorkspace(
+      installation.codingWorkspaceId!,
+    )!,
+    brief: {
+      schemaVersion: "voxloom.coding-task-brief.v1",
+      intention: "修复问题",
+      steps: ["检查问题", "修复并验证"],
+      deliverables: [],
+      source: "model",
+    },
+    backgroundAcknowledgement: "不会使用",
+    workerId: "expired-worker",
+    leaseMs: 50,
+    admittedAt: 900,
+  });
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  expect(task.disposition).toBe("foreground_owned");
+  expect(fixture.codingExecutor.calls).toHaveLength(0);
+  expect(fixture.channel.sent[0]?.message.text).toContain(
+    "前台执行已中断，任务已转入后台恢复",
+  );
+  expect(
+    fixture.workspaceManager
+      .open(installation)
+      .getCodingTask(task.task.taskId),
+  ).toMatchObject({ completionDelivery: "proactive_required" });
+  expect(
+    fixture.workspaceManager
+      .open(installation)
+      .getCodingTaskMessageEffect(task.task.taskId, "acceptance"),
+  ).toMatchObject({ state: "delivered" });
+  expect(fixture.registry.getInbox(inboxId)?.status).toBe("completed");
+});
+
+test("foreground coding renders a bounded conflict result in the source stream", async () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind(
+    "group-a",
+    "Builder",
+    "Build and verify",
+    {
+      capabilityPacks: ["coding"],
+      codingWorkspace: true,
+      codingExecutionMode: "foreground",
+    },
+  );
+  fixture.runtime.intentPreview = {
+    selectedCapability: "coding",
+    intent: "change",
+    workflow: "implementation",
+    confidence: 1,
+    requiresWrite: true,
+  };
+  fixture.codingExecutor.outcome = {
+    status: "failed",
+    resultText: "",
+    errorText: "merge conflict in README",
+    integrationState: "conflict",
+    completedAt: 1_100,
+  };
+  fixture.acceptMention("group-a", "event-conflict", "请修改 README");
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  const task = fixture.workspaceManager.open(installation).listCodingTasks()[0]!;
+  const finalUpdate = { ...fixture.channel.updates.at(-1)! };
+  const finalContent = finalUpdate.content;
+  expect(finalUpdate).toMatchObject({
+    final: true,
+    content: expect.stringContaining("集成时发生冲突"),
+  });
+  expect(finalContent).toEqual(
+    expect.stringContaining("merge conflict in README"),
+  );
+  expect(task).toMatchObject({
+    status: "failed",
+    integrationState: "conflict",
+    completionDelivery: "source_stream_delivered",
+  });
+  expect(
+    fixture.workspaceManager.open(installation).listCodingTaskMessageEffects(task.taskId),
+  ).toEqual([]);
+});
+
+test("foreground coding heartbeats its inbox while the same conversation waits", async () => {
+  const fixture = makeDispatchFixture();
+  fixture.bind(
+    "group-a",
+    "Builder",
+    "Build and verify",
+    {
+      capabilityPacks: ["coding"],
+      codingWorkspace: true,
+      codingExecutionMode: "foreground",
+    },
+  );
+  fixture.runtime.intentPreview = {
+    selectedCapability: "coding",
+    intent: "change",
+    workflow: "implementation",
+    confidence: 1,
+    requiresWrite: true,
+  };
+  let release!: () => void;
+  fixture.codingExecutor.gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const firstInboxId = fixture.acceptMention(
+    "group-a",
+    "event-foreground-first",
+    "第一个任务",
+  );
+  const dispatcher = new Dispatcher(fixture.dependencies);
+  const first = dispatcher.tick(1_000);
+  while (fixture.codingExecutor.calls.length === 0) {
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+  fixture.acceptMention("group-a", "event-foreground-second", "第二个任务");
+  const second = dispatcher.tick(1_050);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+
+  expect(fixture.codingExecutor.calls).toHaveLength(1);
+  expect(fixture.registry.getInbox(firstInboxId)).toMatchObject({
+    status: "processing",
+    leaseOwner: "fixture-worker",
+    leaseUntil: 1_150,
+  });
+
+  release();
+  await Promise.all([first, second]);
+  expect(fixture.codingExecutor.calls).toHaveLength(2);
+});
+
 test("coding task preparation may ask one clarification without creating work", async () => {
   const fixture = makeDispatchFixture();
   const installation = fixture.bind(

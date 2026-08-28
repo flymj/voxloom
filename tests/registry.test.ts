@@ -156,15 +156,15 @@ describe("registry", () => {
     expect(registry.schemaVersion()).toBe(17);
     expect(created.codingExecutionMode).toBe("background");
     expect(registry.count("coding_task_message_schedule")).toBe(0);
-    expect(() =>
+    expect(
       registry.createAgent({
         displayName: "Foreground",
         instructions: "Build here.",
         modelId: "fixture:model",
         capabilityPacks: ["coding"],
         codingExecutionMode: "foreground",
-      }),
-    ).toThrow("codingExecutionMode foreground is not available in this build");
+      }).codingExecutionMode,
+    ).toBe("foreground");
 
     const raw = new Database(path, { strict: true });
     raw.query(
@@ -568,6 +568,68 @@ describe("registry", () => {
     expect(registry.claimInbox("worker-b", 111, 100)?.inboxId).toBe(
       accepted.inboxId,
     );
+  });
+
+  test("foreground claim admission is atomic and capacity bounded", () => {
+    const registry = createRegistry();
+    const first = registry.admitCodingTaskSchedule({
+      taskId: "task-foreground-1",
+      installationId: "installation-a",
+      availableAt: 10,
+      claim: {
+        owner: "dispatcher-a",
+        now: 10,
+        leaseMs: 100,
+        maxConcurrentTasks: 1,
+      },
+    });
+
+    expect(first).toMatchObject({
+      disposition: "foreground_owned",
+      schedule: {
+        status: "running",
+        attemptCount: 1,
+        leaseOwner: "dispatcher-a",
+        leaseUntil: 110,
+      },
+    });
+    expect(
+      registry.admitCodingTaskSchedule({
+        taskId: "task-foreground-1",
+        installationId: "installation-a",
+        availableAt: 11,
+        claim: {
+          owner: "dispatcher-b",
+          now: 11,
+          leaseMs: 100,
+          maxConcurrentTasks: 1,
+        },
+      }),
+    ).toMatchObject({
+      disposition: "existing",
+      schedule: { leaseOwner: "dispatcher-a", leaseUntil: 110 },
+    });
+    expect(
+      registry.admitCodingTaskSchedule({
+        taskId: "task-foreground-2",
+        installationId: "installation-a",
+        availableAt: 12,
+        claim: {
+          owner: "dispatcher-b",
+          now: 12,
+          leaseMs: 100,
+          maxConcurrentTasks: 1,
+        },
+      }),
+    ).toMatchObject({
+      disposition: "foreground_deferred",
+      schedule: {
+        status: "queued",
+        attemptCount: 0,
+        leaseOwner: null,
+      },
+    });
+    expect(registry.countLiveCodingTaskLeases("installation-a", 12)).toBe(1);
   });
 
   test("persists one generic Runtime session per scope revision", () => {

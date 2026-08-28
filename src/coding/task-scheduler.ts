@@ -1,8 +1,7 @@
-import type { ConversationInstallation } from "../domain.ts";
 import type {
-  CodingTaskRecord,
-  CodingTaskStatus,
-} from "./task-model.ts";
+  ConversationInstallation,
+  RuntimeOutputEvent,
+} from "../domain.ts";
 import type {
   CodingTaskScheduleRecord,
   Registry,
@@ -12,6 +11,8 @@ import {
   ensureCodingTaskNotification,
   materializeCodingTaskCompletionEffects,
 } from "./notification-service.ts";
+import { CodingTaskExecutionCoordinator } from "./task-execution-coordinator.ts";
+import type { CodingTaskRecord } from "./task-model.ts";
 
 const DEFAULT_POLL_MS = 250;
 
@@ -29,6 +30,7 @@ export interface CodingTaskExecutor {
     schedule: CodingTaskScheduleRecord;
     installation: ConversationInstallation;
     task: CodingTaskRecord;
+    onPublicOutput?: (event: RuntimeOutputEvent) => Promise<void>;
   }): Promise<CodingTaskExecutionOutcome>;
   cancel?(input: {
     schedule: CodingTaskScheduleRecord;
@@ -50,7 +52,7 @@ export interface CodingTaskSchedulerOptions {
 export class CodingTaskScheduler {
   readonly #registry: Registry;
   readonly #workspaces: WorkspaceManager;
-  readonly #executor: CodingTaskExecutor;
+  readonly #coordinator: CodingTaskExecutionCoordinator;
   readonly #workerId: string;
   readonly #leaseMs: number;
   readonly #pollMs: number;
@@ -73,11 +75,17 @@ export class CodingTaskScheduler {
     }
     this.#registry = options.registry;
     this.#workspaces = options.workspaces;
-    this.#executor = options.executor;
     this.#workerId = options.workerId;
     this.#leaseMs = options.leaseMs;
     this.#pollMs = pollMs;
     this.#now = options.now ?? Date.now;
+    this.#coordinator = new CodingTaskExecutionCoordinator({
+      registry: options.registry,
+      workspaces: options.workspaces,
+      executor: options.executor,
+      retryMs: pollMs,
+      ...(options.now === undefined ? {} : { now: options.now }),
+    });
   }
 
   get activeCount(): number {
@@ -106,19 +114,13 @@ export class CodingTaskScheduler {
     if (schedule === null) return;
     const installation = this.#registry.getInstallation(schedule.installationId);
     if (installation === null) {
-      this.#registry.retryCodingTaskSchedule(
-        schedule.taskId,
-        now + this.#pollMs,
-      );
+      this.#registry.retryCodingTaskSchedule(schedule.taskId, now + this.#pollMs);
       return;
     }
     const store = this.#workspaces.open(installation);
-    const task = store.getCodingTask(schedule.taskId);
+    let task = store.getCodingTask(schedule.taskId);
     if (task === null) {
-      this.#registry.retryCodingTaskSchedule(
-        schedule.taskId,
-        now + this.#pollMs,
-      );
+      this.#registry.retryCodingTaskSchedule(schedule.taskId, now + this.#pollMs);
       return;
     }
     if (
@@ -126,26 +128,55 @@ export class CodingTaskScheduler {
       task.status === "failed" ||
       task.status === "cancelled"
     ) {
+      if (
+        task.messageProtocolVersion === 2 &&
+        task.completionDelivery === "source_stream_pending"
+      ) {
+        task = store.transitionCodingTask({
+          taskId: task.taskId,
+          expectedRevision: task.revision,
+          expectedStatus: task.status,
+          nextStatus: task.status,
+          updatedAt: now,
+          eventType: "foreground.delivery_recovered",
+          detail: {},
+          patch: { completionDelivery: "proactive_required" },
+        });
+      }
       if (task.messageProtocolVersion === 1) {
         ensureCodingTaskNotification(this.#registry, store, task, now);
-      } else {
+      } else if (task.completionDelivery === "proactive_required") {
         materializeCodingTaskCompletionEffects(this.#registry, store, task, now);
       }
-      this.#registry.completeCodingTaskSchedule(task.taskId, task.status, now);
-      return;
-    }
-    const concurrentLimit = task.authoritySnapshot.limits.maxConcurrentTasks;
-    const activeForInstallation = [...this.#active.values()].filter(
-      (item) => item.installationId === installation.installationId,
-    ).length;
-    if (concurrentLimit !== null && activeForInstallation >= concurrentLimit) {
-      this.#registry.retryCodingTaskSchedule(
-        schedule.taskId,
-        now + this.#pollMs,
+      this.#registry.completeCodingTaskSchedule(
+        task.taskId,
+        task.status === "completed"
+          ? "completed"
+          : task.status === "cancelled"
+          ? "cancelled"
+          : "failed",
+        now,
       );
       return;
     }
-    const work = this.#execute(schedule, installation, task, now);
+    const concurrentLimit = task.authoritySnapshot.limits.maxConcurrentTasks;
+    if (
+      concurrentLimit !== null &&
+      this.#registry.countLiveCodingTaskLeases(
+          installation.installationId,
+          now,
+        ) > concurrentLimit
+    ) {
+      this.#registry.retryCodingTaskSchedule(schedule.taskId, now + this.#pollMs);
+      return;
+    }
+    const work = this.#coordinator.executeClaimed({
+      schedule,
+      installation,
+      task,
+      workerId: this.#workerId,
+      leaseMs: this.#leaseMs,
+    });
     const settled = work.catch(() => {});
     this.#active.set(schedule.taskId, {
       installationId: installation.installationId,
@@ -163,163 +194,4 @@ export class CodingTaskScheduler {
     this.#stopping = true;
     await Promise.all([...this.#active.values()].map((item) => item.work));
   }
-
-  async #execute(
-    schedule: CodingTaskScheduleRecord,
-    installation: ConversationInstallation,
-    admittedTask: CodingTaskRecord,
-    startedAt: number,
-  ): Promise<void> {
-    const store = this.#workspaces.open(installation);
-    let task = admittedTask;
-    const recovering = task.status !== "queued";
-    task = store.transitionCodingTask({
-      taskId: task.taskId,
-      expectedRevision: task.revision,
-      expectedStatus: task.status,
-      nextStatus:
-        task.status === "cancelling" || schedule.status === "cancel_requested"
-          ? "cancelling"
-          : "running",
-      updatedAt: startedAt,
-      eventType: recovering ? "schedule.recovered" : "schedule.claimed",
-      detail: { attempt: schedule.attemptCount },
-      patch: {
-        attemptCount: schedule.attemptCount,
-        startedAt: task.startedAt ?? startedAt,
-      },
-    });
-    let cancellationSent = false;
-    const observeCancellation = async (): Promise<void> => {
-      const latestSchedule = this.#registry.getCodingTaskSchedule(task.taskId);
-      if (latestSchedule?.status !== "cancel_requested") return;
-      let current = store.getCodingTask(task.taskId);
-      if (current === null || isTerminal(current.status)) return;
-      if (current.status === "running") {
-        current = store.transitionCodingTask({
-          taskId: current.taskId,
-          expectedRevision: current.revision,
-          expectedStatus: "running",
-          nextStatus: "cancelling",
-          updatedAt: this.#now(),
-          eventType: "cancellation.observed",
-          detail: {},
-        });
-      }
-      if (cancellationSent || current.parentRuntimeRunId === "") return;
-      cancellationSent = true;
-      try {
-        await this.#executor.cancel?.({
-          schedule: latestSchedule,
-          installation,
-          task: current,
-        });
-      } catch {
-        cancellationSent = false;
-      }
-    };
-    const heartbeat = setInterval(() => {
-      void observeCancellation();
-      try {
-        this.#registry.heartbeatCodingTask(
-          task.taskId,
-          this.#workerId,
-          this.#now(),
-          this.#leaseMs,
-        );
-      } catch {
-        // An expired or reassigned lease is resolved by the durable task state
-        // and stable Runtime submission in the execution layer.
-      }
-    }, Math.max(25, Math.floor(this.#leaseMs / 3)));
-    heartbeat.unref?.();
-    try {
-      const outcome = await this.#executor.execute({
-        schedule,
-        installation,
-        task,
-      });
-      const current = store.getCodingTask(task.taskId);
-      if (current === null) throw new Error(`coding task ${task.taskId} disappeared`);
-      if (!isTerminal(current.status)) {
-        store.transitionCodingTask({
-          taskId: current.taskId,
-          expectedRevision: current.revision,
-          expectedStatus: current.status,
-          nextStatus: outcome.status,
-          updatedAt: outcome.completedAt,
-          eventType: `execution.${outcome.status}`,
-          detail: {},
-          patch: {
-            resultText: outcome.resultText,
-            errorText: outcome.errorText,
-            integrationState: outcome.integrationState,
-            childRuntimeRunIds:
-              outcome.childRuntimeRunIds ?? current.childRuntimeRunIds,
-            completedAt: outcome.completedAt,
-          },
-        });
-      }
-      const terminal = store.getCodingTask(task.taskId);
-      if (terminal === null || !isTerminal(terminal.status)) {
-        throw new Error(`coding task ${task.taskId} did not become terminal`);
-      }
-      if (terminal.messageProtocolVersion === 1) {
-        ensureCodingTaskNotification(
-          this.#registry,
-          store,
-          terminal,
-          outcome.completedAt,
-        );
-      } else {
-        materializeCodingTaskCompletionEffects(
-          this.#registry,
-          store,
-          terminal,
-          outcome.completedAt,
-        );
-      }
-      this.#registry.completeCodingTaskSchedule(
-        task.taskId,
-        outcome.status,
-        outcome.completedAt,
-      );
-    } catch (error) {
-      const retryAt = this.#now() + this.#pollMs;
-      const current = store.getCodingTask(task.taskId);
-      const latestSchedule = this.#registry.getCodingTaskSchedule(task.taskId);
-      const cancelling =
-        current?.status === "cancelling" ||
-        latestSchedule?.status === "cancel_requested";
-      if (current !== null && !isTerminal(current.status)) {
-        try {
-          store.transitionCodingTask({
-            taskId: current.taskId,
-            expectedRevision: current.revision,
-            expectedStatus: current.status,
-            nextStatus: cancelling ? "cancelling" : "queued",
-            updatedAt: retryAt,
-            eventType: cancelling ? "cancellation.retry" : "execution.retry",
-            detail: {},
-            patch: {
-              errorText: error instanceof Error ? error.message : String(error),
-            },
-          });
-        } catch {
-          // A concurrent cancellation or recovery owns the newer revision.
-        }
-      }
-      if (latestSchedule?.status === "cancel_requested") {
-        this.#registry.retryCodingTaskCancellation(task.taskId, retryAt);
-      } else if (latestSchedule?.status === "running") {
-        this.#registry.retryCodingTaskSchedule(task.taskId, retryAt);
-      }
-    } finally {
-      clearInterval(heartbeat);
-    }
-  }
-}
-
-function isTerminal(status: CodingTaskStatus): boolean {
-  return status === "completed" || status === "failed" || status === "cancelled";
 }

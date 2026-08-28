@@ -17,6 +17,7 @@ import {
   mapRuntimeRunStatus,
   RuntimeHost,
   type GenericRunInput,
+  type RuntimeRunOptions,
   type RuntimeOutputEvent,
 } from "../src/runtime/runtime-host.ts";
 import { Registry } from "../src/storage/registry.ts";
@@ -373,6 +374,21 @@ test(
         );
         expect(assistantRequests).not.toContain(forbidden);
       }
+      const codingOutput: RuntimeOutputEvent[] = [];
+      let codingOutputForwarded = false;
+      const originalRun = host.run.bind(host);
+      Object.defineProperty(host, "run", {
+        configurable: true,
+        value: async (
+          input: GenericRunInput,
+          options: RuntimeRunOptions = {},
+        ) => {
+          if (input.correlationId === "task-1") {
+            codingOutputForwarded = options.onOutput !== undefined;
+          }
+          return await originalRun(input, options);
+        },
+      });
       const taskRun = await host.runCodingTask({
         taskId: "task-1",
         correlationId: "task-1",
@@ -387,6 +403,9 @@ test(
         modelId: "fixture:model",
         message: "请修改 README 并运行测试",
         limits: { max_wall_seconds: 600, max_effects: 20 },
+        onOutput: async (event) => {
+          codingOutput.push(event);
+        },
       });
       expect(taskRun).toMatchObject({
         correlationId: "task-1",
@@ -394,6 +413,15 @@ test(
         childRuns: [],
       });
       expect(taskRun.runtimeTaskId).toMatch(/^coding-run-/);
+      expect(codingOutputForwarded).toBe(true);
+      expect(codingOutput.every((event) =>
+        event.kind === "started" ||
+        event.kind === "delta" ||
+        event.kind === "discarded" ||
+        event.kind === "accepted"
+      )).toBe(true);
+      expect(JSON.stringify(codingOutput)).not.toContain("tool_schemas");
+      expect(JSON.stringify(codingOutput)).not.toContain("agent_task.spawn");
       expect(
         gateway.requests
           .slice(6)

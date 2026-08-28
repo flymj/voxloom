@@ -476,7 +476,10 @@ export class RuntimeHost implements CodingRuntimePort {
       message: input.message,
       limits: { ...input.limits },
       intentMode: "fast",
-    }, input.onStarted === undefined ? {} : { onStarted: input.onStarted });
+    }, {
+      ...(input.onStarted === undefined ? {} : { onStarted: input.onStarted }),
+      ...(input.onOutput === undefined ? {} : { onOutput: input.onOutput }),
+    });
     const runResult = await this.#dispatchResult("runtime.coding.get_run", {
       run_id: result.runtimeRunId,
     });

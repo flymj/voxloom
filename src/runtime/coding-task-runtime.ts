@@ -1,4 +1,5 @@
 import type { IntegrableCodingChild } from "../coding/integration-coordinator.ts";
+import type { RuntimeOutputEvent } from "../domain.ts";
 
 export interface CodingRuntimeLimits {
   max_effects?: number;
@@ -24,6 +25,7 @@ export interface CodingRuntimeTaskInput {
     runtimeSessionId: string;
     runtimeRunId: string;
   }) => Promise<void>;
+  onOutput?: (event: RuntimeOutputEvent) => Promise<void>;
 }
 
 export interface CodingRuntimeTaskResult {

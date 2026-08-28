@@ -22,6 +22,10 @@ import type {
 } from "../../src/runtime/runtime-host.ts";
 import type { KnowledgeObservation } from "../../src/knowledge/conversation-observer.ts";
 import type {
+  CodingTaskExecutionOutcome,
+  CodingTaskExecutor,
+} from "../../src/coding/task-scheduler.ts";
+import type {
   CodingTaskPreparation,
   CodingTaskPreparationInput,
 } from "../../src/dispatch/task-admission-service.ts";
@@ -213,6 +217,46 @@ export class FakeChannel implements ChannelAdapter {
   }
 }
 
+export class FakeCodingExecutor implements CodingTaskExecutor {
+  readonly calls: Parameters<CodingTaskExecutor["execute"]>[0][] = [];
+  readonly gates = new Map<string, Promise<void>>();
+  gate: Promise<void> | null = null;
+  outcome: CodingTaskExecutionOutcome = {
+    status: "completed",
+    resultText: "implemented and verified",
+    errorText: "",
+    integrationState: "completed",
+    completedAt: 1_100,
+  };
+
+  async execute(
+    input: Parameters<CodingTaskExecutor["execute"]>[0],
+  ): Promise<CodingTaskExecutionOutcome> {
+    this.calls.push(input);
+    await input.onPublicOutput?.({
+      sequence: 1,
+      outputId: `output:${input.task.taskId}`,
+      occurredAt: 1,
+      kind: "started",
+    });
+    await input.onPublicOutput?.({
+      sequence: 2,
+      outputId: `output:${input.task.taskId}`,
+      occurredAt: 2,
+      kind: "delta",
+      delta: "正在实施并验证…",
+    });
+    await (this.gate ?? this.gates.get(input.task.taskId));
+    await input.onPublicOutput?.({
+      sequence: 3,
+      outputId: `output:${input.task.taskId}`,
+      occurredAt: 3,
+      kind: "accepted",
+    });
+    return { ...this.outcome };
+  }
+}
+
 export function makeDispatchFixture(
   options: { failFirstSend?: boolean; runtimeFailures?: number } = {},
 ) {
@@ -240,6 +284,7 @@ export function makeDispatchFixture(
   );
   const runtime = new FakeRuntime(options.runtimeFailures ?? 0);
   const channel = new FakeChannel(options.failFirstSend === true ? 1 : 0);
+  const codingExecutor = new FakeCodingExecutor();
   const event = (
     conversationId: string,
     transportEventId: string,
@@ -267,6 +312,7 @@ export function makeDispatchFixture(
     workspaceManager,
     runtime,
     channel,
+    codingExecutor,
     dependencies: {
       registry,
       runtime,
@@ -275,6 +321,7 @@ export function makeDispatchFixture(
       leaseMs: 100,
       maxAttempts: 3,
       workspaces: workspaceManager,
+      codingExecutor,
     },
     bind(
       conversationId: string,
@@ -283,6 +330,7 @@ export function makeDispatchFixture(
       options: {
         capabilityPacks?: Array<"assistant" | "coding">;
         codingWorkspace?: boolean;
+        codingExecutionMode?: "background" | "foreground";
       } = {},
     ) {
       registry.discover({
@@ -298,6 +346,7 @@ export function makeDispatchFixture(
         instructions,
         modelId: "fixture:model",
         capabilityPacks: options.capabilityPacks ?? ["assistant"],
+        codingExecutionMode: options.codingExecutionMode ?? "background",
       });
       let codingWorkspaceId: string | undefined;
       if (options.codingWorkspace === true) {
