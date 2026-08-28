@@ -129,6 +129,15 @@ export class CodingNotificationScheduler {
       );
       return;
     }
+    if (
+      task.messageProtocolVersion === 1 &&
+      task.taskBrief.intention !== "" &&
+      this.#registry.codingTaskAcknowledgementState(task.sourceInboxId) !==
+        "terminal"
+    ) {
+      this.#registry.retryCodingNotification(task.taskId, now + 1);
+      return;
+    }
     notification = store.transitionCodingTaskNotification({
       taskId: task.taskId,
       expectedRevision: notification.revision,

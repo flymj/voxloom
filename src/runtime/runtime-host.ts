@@ -12,6 +12,10 @@ import {
 
 import type { VoxLoomPaths } from "../config/paths.ts";
 import type { RuntimeOutputEvent } from "../domain.ts";
+import type {
+  CodingTaskPreparation,
+  CodingTaskPreparationInput,
+} from "../dispatch/task-admission-service.ts";
 import {
   KNOWLEDGE_OBSERVER_INSTRUCTIONS,
   parseKnowledgeObservation,
@@ -28,6 +32,9 @@ import type {
 } from "./coding-task-runtime.ts";
 
 const PACK_ROOTS_ENV = "FLYCLAW_AGENT_PACK_ROOTS";
+const CODING_TASK_PREPARATION_INSTRUCTIONS = `你只负责为已经通过权限校验的编程任务生成简短接收说明，不执行任务、不读取代码、不调用工具，也不改变权限。
+只返回一个 JSON 对象。若需求足够明确，返回 {"status":"ready","brief":{"schemaVersion":"voxloom.coding-task-brief.v1","intention":"...","steps":["...","..."],"deliverables":[],"source":"model"}}；若存在阻止开始的关键歧义，返回 {"status":"clarification_required","question":"..."}。
+intention 不超过 500 字，steps 为 2 到 5 项且每项不超过 240 字，deliverables 为 0 到 5 项且每项不超过 200 字。不要输出额外字段或 JSON 以外的文字。`;
 
 let activeHost = false;
 
@@ -392,6 +399,33 @@ export class RuntimeHost implements CodingRuntimePort {
       confidence,
       requiresWrite: decision.requires_write,
     };
+  }
+
+  async prepareCodingTask(
+    input: CodingTaskPreparationInput,
+  ): Promise<CodingTaskPreparation> {
+    const result = await this.run({
+      correlationId: input.correlationId,
+      sessionScopeId: input.sessionScopeId,
+      workspaceId: input.workspaceId,
+      instructionRevision: input.instructionRevision,
+      requestedCapabilities: ["read"],
+      instructions: [CODING_TASK_PREPARATION_INSTRUCTIONS],
+      modelId: input.modelId,
+      message: JSON.stringify({
+        workspace_display_name: input.workspaceDisplayName,
+        request: input.message,
+      }),
+      intentMode: "fast",
+    });
+    if (result.status !== "completed" || result.resultText.trim() === "") {
+      throw new Error("Runtime did not complete coding task preparation");
+    }
+    const parsed = JSON.parse(result.resultText) as unknown;
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      throw new Error("Runtime returned an invalid coding task preparation");
+    }
+    return parsed as CodingTaskPreparation;
   }
 
   async analyzeKnowledge(input: KnowledgeAnalysisInput): Promise<KnowledgeObservation | null> {

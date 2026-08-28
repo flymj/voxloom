@@ -7,13 +7,16 @@ import type { IntentPreview } from "../runtime/runtime-host.ts";
 import type { InboxRecord, Registry } from "../storage/registry.ts";
 import type { CodingTaskRecord } from "../coding/task-model.ts";
 import type { CodingTaskService } from "../coding/task-service.ts";
+import {
+  renderCodingTaskAcknowledgement,
+  TaskAdmissionService,
+  type CodingTaskPreparationPort,
+} from "./task-admission-service.ts";
 
 const CODING_ONLY_CLARIFICATION =
   "这个 Agent 当前只启用了编程能力。请把需求描述成明确的编程任务，例如在已绑定代码仓中完成修改、检查或测试。";
 const CODING_WORKSPACE_UNAVAILABLE =
   "我判断这是一个编程任务，但当前会话还没有绑定可用的代码工作区。请管理员完成绑定后再试。";
-const CODING_ACKNOWLEDGEMENT =
-  "已收到，我会把这个编程任务放到后台处理；期间仍可继续和我对话，完成后会单独提醒发起人。";
 
 export interface IntentPreviewPort {
   resolveIntent(input: {
@@ -25,14 +28,19 @@ export interface IntentPreviewPort {
 export type IntakeRoute =
   | { kind: "assistant"; codingWorkspace: CodingWorkspaceDefinition | null }
   | { kind: "coding"; task: CodingTaskRecord; message: string }
+  | { kind: "clarification"; message: string }
   | { kind: "refusal"; message: string };
 
 export class IntakeRouter {
   constructor(
     private readonly registry: Registry,
-    private readonly runtime: IntentPreviewPort,
+    private readonly runtime: IntentPreviewPort & CodingTaskPreparationPort,
     private readonly codingTasks: CodingTaskService,
-  ) {}
+  ) {
+    this.admission = new TaskAdmissionService(runtime);
+  }
+
+  private readonly admission: TaskAdmissionService;
 
   async route(input: {
     installation: ConversationInstallation;
@@ -41,6 +49,20 @@ export class IntakeRouter {
     now: number;
   }): Promise<IntakeRoute> {
     const { installation, inbox, agent, now } = input;
+    const existing = this.codingTasks.existingForInbox(
+      installation,
+      inbox.inboxId,
+    );
+    if (existing !== null) {
+      return {
+        kind: "coding",
+        task: existing,
+        message: renderCodingTaskAcknowledgement(
+          existing.taskBrief,
+          existing.conversationKind,
+        ),
+      };
+    }
     const assistant = agent.capabilityPacks.includes("assistant");
     const coding = agent.capabilityPacks.includes("coding");
     if (assistant && !coding) {
@@ -75,13 +97,33 @@ export class IntakeRouter {
     if (!preview.requiresWrite) {
       return { kind: "assistant", codingWorkspace };
     }
+    const preparation = await this.admission.prepare({
+      correlationId: `prepare:${inbox.inboxId}`,
+      sessionScopeId: `coding-task-prepare:${inbox.inboxId}`,
+      workspaceId: installation.workspaceId,
+      instructionRevision: agent.revision,
+      modelId: agent.modelId,
+      workspaceDisplayName: codingWorkspace.displayName,
+      message: inbox.event.text,
+    });
+    if (preparation.status === "clarification_required") {
+      return { kind: "clarification", message: preparation.question };
+    }
     const task = this.codingTasks.admit({
       installation,
       inbox,
       agent,
       codingWorkspace,
+      brief: preparation.brief,
       admittedAt: now,
     });
-    return { kind: "coding", task, message: CODING_ACKNOWLEDGEMENT };
+    return {
+      kind: "coding",
+      task,
+      message: renderCodingTaskAcknowledgement(
+        task.taskBrief,
+        task.conversationKind,
+      ),
+    };
   }
 }

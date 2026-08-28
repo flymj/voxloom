@@ -21,6 +21,10 @@ import type {
   RuntimeRunResult,
 } from "../../src/runtime/runtime-host.ts";
 import type { KnowledgeObservation } from "../../src/knowledge/conversation-observer.ts";
+import type {
+  CodingTaskPreparation,
+  CodingTaskPreparationInput,
+} from "../../src/dispatch/task-admission-service.ts";
 import { Registry } from "../../src/storage/registry.ts";
 import { WorkspaceManager } from "../../src/workspaces/workspace-manager.ts";
 
@@ -42,6 +46,7 @@ export class FakeRuntime {
   readonly calls: GenericRunInput[] = [];
   readonly intentCalls: Array<{ correlationId: string; message: string }> = [];
   readonly knowledgeCalls: KnowledgeAnalysisInput[] = [];
+  readonly prepareCalls: CodingTaskPreparationInput[] = [];
   readonly cursors: number[] = [];
   readonly submittedCorrelations = new Set<string>();
   readonly runGates = new Map<string, Promise<void>>();
@@ -51,6 +56,16 @@ export class FakeRuntime {
   intentFailuresRemaining = 0;
   knowledgeFailuresRemaining = 0;
   knowledgeResult: KnowledgeObservation | null = null;
+  preparationResult: CodingTaskPreparation = {
+    status: "ready",
+    brief: {
+      schemaVersion: "voxloom.coding-task-brief.v1",
+      intention: "修改请求涉及的代码并完成验证",
+      steps: ["检查当前实现", "完成改动并运行测试"],
+      deliverables: [],
+      source: "model",
+    },
+  };
   runStatus: RuntimeRunResult["status"] = "completed";
   intentPreview: Omit<IntentPreview, "correlationId"> = {
     selectedCapability: "assistant",
@@ -79,6 +94,13 @@ export class FakeRuntime {
       throw new Error("fixture knowledge analysis failure");
     }
     return this.knowledgeResult;
+  }
+
+  async prepareCodingTask(
+    input: CodingTaskPreparationInput,
+  ): Promise<CodingTaskPreparation> {
+    this.prepareCalls.push(input);
+    return this.preparationResult;
   }
 
   async run(

@@ -8,7 +8,7 @@ import type {
 } from "../domain.ts";
 import type { InboxRecord } from "../storage/registry.ts";
 import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
-import type { CodingTaskRecord } from "./task-model.ts";
+import type { CodingTaskBrief, CodingTaskRecord } from "./task-model.ts";
 
 export interface CodingTaskSchedulePort {
   ensureCodingTaskSchedule(input: {
@@ -64,6 +64,7 @@ export class CodingTaskService {
     inbox: InboxRecord;
     agent: AgentDefinition;
     codingWorkspace: CodingWorkspaceDefinition;
+    brief?: CodingTaskBrief;
     admittedAt: number;
   }): CodingTaskRecord {
     const { installation, inbox, agent, codingWorkspace, admittedAt } = input;
@@ -122,6 +123,13 @@ export class CodingTaskService {
       ),
       knowledgeRevisions: store.activeStaticBundleRevisions(),
     };
+    const taskBrief = input.brief ?? {
+      schemaVersion: "voxloom.coding-task-brief.v1" as const,
+      intention: "",
+      steps: [],
+      deliverables: [],
+      source: "fallback" as const,
+    };
     const record = store.createCodingTask({
       taskId,
       installationId: installation.installationId,
@@ -142,14 +150,9 @@ export class CodingTaskService {
       codingWorkspaceRootDigest: digest(realpathSync(codingWorkspace.rootPath)),
       authoritySnapshot,
       executionMode: agent.codingExecutionMode,
-      taskBrief: {
-        schemaVersion: "voxloom.coding-task-brief.v1",
-        intention: "",
-        steps: [],
-        deliverables: [],
-        source: "fallback",
-      },
-      taskBriefDigest: "",
+      taskBrief,
+      taskBriefDigest:
+        taskBrief.intention === "" ? "" : digest(canonicalJson(taskBrief)),
       messageProtocolVersion: 1,
       completionDelivery: "proactive_required",
       status: "queued",
@@ -173,6 +176,22 @@ export class CodingTaskService {
       availableAt: admittedAt,
     });
     return record;
+  }
+
+  existingForInbox(
+    installation: ConversationInstallation,
+    inboxId: string,
+  ): CodingTaskRecord | null {
+    const task = this.workspaces
+      .open(installation)
+      .getCodingTask(codingTaskIdForInbox(inboxId));
+    if (task === null) return null;
+    this.schedule.ensureCodingTaskSchedule({
+      taskId: task.taskId,
+      installationId: task.installationId,
+      availableAt: task.admittedAt,
+    });
+    return task;
   }
 
   reconcileInstallation(

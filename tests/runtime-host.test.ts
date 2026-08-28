@@ -16,6 +16,7 @@ import { resolvePaths } from "../src/config/paths.ts";
 import {
   mapRuntimeRunStatus,
   RuntimeHost,
+  type GenericRunInput,
   type RuntimeOutputEvent,
 } from "../src/runtime/runtime-host.ts";
 import { Registry } from "../src/storage/registry.ts";
@@ -26,6 +27,58 @@ test("run status mapping keeps partial distinct instead of flattening to failed"
   expect(mapRuntimeRunStatus("failed")).toBe("failed");
   expect(mapRuntimeRunStatus("cancelled")).toBe("failed");
   expect(mapRuntimeRunStatus("")).toBe("failed");
+});
+
+test("coding task preparation uses a read-only bounded Runtime envelope", async () => {
+  const calls: GenericRunInput[] = [];
+  const host = Object.create(RuntimeHost.prototype) as RuntimeHost;
+  Object.defineProperty(host, "run", {
+    value: async (input: GenericRunInput) => {
+      calls.push(input);
+      return {
+        correlationId: input.correlationId,
+        runtimeSessionId: "session-prepare",
+        runtimeRunId: "run-prepare",
+        status: "completed" as const,
+        resultText: JSON.stringify({
+          status: "ready",
+          brief: {
+            schemaVersion: "voxloom.coding-task-brief.v1",
+            intention: "修复登录错误",
+            steps: ["检查登录路径", "实现并验证修复"],
+            deliverables: ["Pull Request"],
+            source: "model",
+          },
+        }),
+        errorText: "",
+      };
+    },
+  });
+
+  expect(
+    await host.prepareCodingTask({
+      correlationId: "prepare:inbox-1",
+      sessionScopeId: "coding-task-prepare:inbox-1",
+      workspaceId: "workspace-1",
+      instructionRevision: 2,
+      modelId: "fixture:model",
+      workspaceDisplayName: "VoxLoom",
+      message: "请修复登录错误并提交 PR",
+    }),
+  ).toMatchObject({ status: "ready" });
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toMatchObject({
+    correlationId: "prepare:inbox-1",
+    sessionScopeId: "coding-task-prepare:inbox-1",
+    workspaceId: "workspace-1",
+    instructionRevision: 2,
+    requestedCapabilities: ["read"],
+    modelId: "fixture:model",
+    intentMode: "fast",
+  });
+  expect(calls[0]?.repositoryRoot).toBeUndefined();
+  expect(calls[0]?.instructions).toHaveLength(1);
+  expect(calls[0]?.instructions[0]).not.toContain("Build and verify");
 });
 
 const processLifetimeRoots: string[] = [];

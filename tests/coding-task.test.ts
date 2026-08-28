@@ -1086,6 +1086,73 @@ test("notification delivers terminal task detail directly to its originator", as
   expect(store.getCodingTask(task.taskId)?.status).toBe("completed");
 });
 
+test("brief-bearing protocol-v1 completion waits for its acknowledgement", async () => {
+  const value = fixture("group-a");
+  const task = new CodingTaskService(value.registry, value.workspaces).admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    brief: {
+      schemaVersion: "voxloom.coding-task-brief.v1",
+      intention: "修改 README",
+      steps: ["检查当前状态", "修改并验证"],
+      deliverables: [],
+      source: "model",
+    },
+    admittedAt: 20,
+  });
+  const acknowledgement = value.registry.enqueueOutbound({
+    inboxId: value.inbox.inboxId,
+    connectionId: value.inbox.event.connectionId,
+    conversationId: value.inbox.event.conversationId,
+    inboundTransportEventId: value.inbox.event.transportEventId,
+    body: { text: "收到，任务已进入后台。", format: "text" },
+    availableAt: 20,
+  });
+  const store = value.workspaces.open(value.installation);
+  const completed = store.transitionCodingTask({
+    taskId: task.taskId,
+    expectedRevision: task.revision,
+    expectedStatus: "queued",
+    nextStatus: "completed",
+    updatedAt: 30,
+    eventType: "test.completed",
+    detail: {},
+    patch: { resultText: "完成。", completedAt: 30 },
+  });
+  ensureCodingTaskNotification(value.registry, store, completed, 30);
+  const sent: string[] = [];
+  const scheduler = new CodingNotificationScheduler({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    channels: {
+      health: () => ({ state: "ready", detail: "", updatedAt: 0 }),
+      send: async (_target, message) => {
+        sent.push(message.text);
+        return { providerMessageId: "receipt", mode: "proactive" };
+      },
+    },
+    workerId: "notification-a",
+    leaseMs: 1_000,
+    maxAttempts: 3,
+  });
+
+  await scheduler.tick(40);
+  expect(sent).toEqual([]);
+  expect(value.registry.getCodingNotificationSchedule(task.taskId)?.status).toBe(
+    "retry",
+  );
+
+  expect(value.registry.claimOutbound("outbound-a", 40, 1_000)?.outboundId).toBe(
+    acknowledgement.outboundId,
+  );
+  value.registry.completeOutbound(acknowledgement.outboundId, "ack-receipt");
+  await scheduler.tick(41);
+
+  expect(sent).toEqual([expect.stringContaining("完成")]);
+});
+
 test("notification falls back once to the source group on permanent direct failure", async () => {
   const value = fixture("group-a");
   const task = new CodingTaskService(value.registry, value.workspaces).admit({

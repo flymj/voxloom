@@ -164,6 +164,16 @@ test("capability routing admits coding-only work before acknowledging it", async
     confidence: 0.99,
     requiresWrite: true,
   };
+  fixture.runtime.preparationResult = {
+    status: "ready",
+    brief: {
+      schemaVersion: "voxloom.coding-task-brief.v1",
+      intention: "修改 README 并运行测试",
+      steps: ["检查 README 和项目约定", "完成修改并运行测试"],
+      deliverables: ["Commit"],
+      source: "model",
+    },
+  };
   const inboxId = fixture.acceptMention(
     "group-a",
     "event-a",
@@ -177,14 +187,64 @@ test("capability routing admits coding-only work before acknowledging it", async
     { correlationId: inboxId, message: "请修改 README 并运行测试" },
   ]);
   expect(fixture.runtime.calls).toHaveLength(0);
+  expect(fixture.runtime.prepareCalls).toEqual([
+    {
+      correlationId: `prepare:${inboxId}`,
+      sessionScopeId: `coding-task-prepare:${inboxId}`,
+      workspaceId: installation.workspaceId,
+      instructionRevision: 1,
+      modelId: "fixture:model",
+      workspaceDisplayName: "group-a repository",
+      message: "请修改 README 并运行测试",
+    },
+  ]);
   expect(tasks).toHaveLength(1);
   expect(tasks[0]).toMatchObject({
     sourceInboxId: inboxId,
     actorId: "user",
+    taskBrief: fixture.runtime.preparationResult.status === "ready"
+      ? fixture.runtime.preparationResult.brief
+      : undefined,
     status: "queued",
   });
-  expect(fixture.channel.sent[0]?.message.text).toContain("后台");
+  expect(fixture.channel.sent[0]?.message.text).toContain("收到，任务已进入后台");
+  expect(fixture.channel.sent[0]?.message.text).toContain(
+    "我的理解：修改 README 并运行测试",
+  );
+  expect(fixture.channel.sent[0]?.message.text).toContain(
+    "1. 检查 README 和项目约定",
+  );
+  expect(fixture.channel.sent[0]?.message.text).toContain("预期交付：Commit");
   expect(fixture.registry.getInbox(inboxId)?.status).toBe("completed");
+});
+
+test("coding task preparation may ask one clarification without creating work", async () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind(
+    "group-a",
+    "Builder",
+    "Build and verify",
+    { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+  );
+  fixture.runtime.intentPreview = {
+    selectedCapability: "coding",
+    intent: "change",
+    workflow: "implementation",
+    confidence: 0.8,
+    requiresWrite: true,
+  };
+  fixture.runtime.preparationResult = {
+    status: "clarification_required",
+    question: "需要修改哪个登录入口？",
+  };
+  fixture.acceptMention("group-a", "event-a", "修一下登录");
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  expect(
+    fixture.workspaceManager.open(installation).listCodingTasks(),
+  ).toHaveLength(0);
+  expect(fixture.channel.sent[0]?.message.text).toBe("需要修改哪个登录入口？");
 });
 
 test("capability routing asks for coding work when a coding-only Agent sees chat", async () => {
@@ -233,6 +293,7 @@ test("capability routing lets a dual-capability Agent follow Runtime preview", a
   await new Dispatcher(fixture.dependencies).tick(1_000);
 
   expect(fixture.runtime.intentCalls).toHaveLength(1);
+  expect(fixture.runtime.prepareCalls).toHaveLength(1);
   expect(fixture.runtime.calls).toHaveLength(0);
   expect(
     fixture.workspaceManager.open(installation).listCodingTasks(),
@@ -316,6 +377,7 @@ test("read-only code questions collect knowledge and repository evidence concurr
   expect(
     fixture.workspaceManager.open(installation).listCodingTasks(),
   ).toHaveLength(0);
+  expect(fixture.runtime.prepareCalls).toHaveLength(0);
   expect(fixture.channel.starts).toHaveLength(1);
 });
 

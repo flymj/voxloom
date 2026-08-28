@@ -1,0 +1,147 @@
+import { z } from "zod";
+
+import type { CodingTaskBrief } from "../coding/task-model.ts";
+
+const boundedText = (maximum: number) =>
+  z
+    .string()
+    .trim()
+    .min(1)
+    .refine((value) => Array.from(value).length <= maximum)
+    .refine((value) => !/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/u.test(value));
+
+const briefSchema = z
+  .object({
+    schemaVersion: z.literal("voxloom.coding-task-brief.v1"),
+    intention: boundedText(500),
+    steps: z.array(boundedText(240)).min(2).max(5),
+    deliverables: z.array(boundedText(200)).max(5),
+    source: z.literal("model"),
+  })
+  .strict();
+
+const preparationSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("ready"), brief: briefSchema }).strict(),
+  z
+    .object({
+      status: z.literal("clarification_required"),
+      question: boundedText(500),
+    })
+    .strict(),
+]);
+
+export type CodingTaskPreparation =
+  | { status: "ready"; brief: CodingTaskBrief }
+  | { status: "clarification_required"; question: string };
+
+export interface CodingTaskPreparationInput {
+  correlationId: string;
+  sessionScopeId: string;
+  workspaceId: string;
+  instructionRevision: number;
+  modelId: string;
+  workspaceDisplayName: string;
+  message: string;
+}
+
+export interface CodingTaskPreparationPort {
+  prepareCodingTask(
+    input: CodingTaskPreparationInput,
+  ): Promise<CodingTaskPreparation>;
+}
+
+export class TaskAdmissionService {
+  readonly #timeoutMs: number;
+
+  constructor(
+    private readonly preparation: CodingTaskPreparationPort,
+    options: { timeoutMs?: number } = {},
+  ) {
+    this.#timeoutMs = options.timeoutMs ?? 2_500;
+    if (!Number.isSafeInteger(this.#timeoutMs) || this.#timeoutMs < 1) {
+      throw new Error("task preparation timeout must be a positive integer");
+    }
+  }
+
+  async prepare(
+    input: CodingTaskPreparationInput,
+  ): Promise<CodingTaskPreparation> {
+    const fallback = fallbackPreparation(input.message);
+    const pending = Promise.resolve().then(
+      async () => await this.preparation.prepareCodingTask(input),
+    );
+    pending.catch(() => {});
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error("coding task preparation timed out")),
+          this.#timeoutMs,
+        );
+      });
+      const candidate = await Promise.race([pending, timeout]);
+      const parsed = preparationSchema.safeParse(candidate);
+      if (!parsed.success) return fallback;
+      return parsed.data;
+    } catch {
+      return fallback;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+}
+
+export function renderCodingTaskAcknowledgement(
+  brief: CodingTaskBrief,
+  conversationKind: "group" | "direct",
+): string {
+  const steps = brief.steps.map((step, index) => `${index + 1}. ${step}`).join("\n");
+  const deliverables = brief.deliverables.length === 0
+    ? ""
+    : `\n\n预期交付：${brief.deliverables.join("、")}`;
+  const completion = conversationKind === "direct"
+    ? "你可以继续聊天。完成后我会在这里发送详细结果。"
+    : "你可以继续聊天。完成后我会在群里提醒你，详细结果发到单聊。";
+  return `收到，任务已进入后台。\n\n我的理解：${brief.intention}\n\n初步拆解：\n${steps}${deliverables}\n\n${completion}`;
+}
+
+function fallbackPreparation(message: string): CodingTaskPreparation {
+  const intention = Array.from(safeText(message) || "完成请求的代码改动")
+    .slice(0, 500)
+    .join("");
+  return {
+    status: "ready",
+    brief: {
+      schemaVersion: "voxloom.coding-task-brief.v1",
+      intention,
+      steps: [
+        "检查当前代码状态",
+        "实现请求的改动",
+        "运行相关验证",
+        "汇总交付结果",
+      ],
+      deliverables: recognizedDeliverables(message),
+      source: "fallback",
+    },
+  };
+}
+
+function safeText(value: string): string {
+  return value
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/gu, "")
+    .replace(/\s+/gu, " ")
+    .trim();
+}
+
+function recognizedDeliverables(message: string): string[] {
+  const normalized = safeText(message);
+  const matches = [
+    { label: "Commit", index: normalized.search(/\bcommit\b|提交代码/iu) },
+    {
+      label: "Pull Request",
+      index: normalized.search(/\bPR\b|pull[ -]?request|合并请求/iu),
+    },
+  ].filter((item) => item.index >= 0);
+  return matches.sort((left, right) => left.index - right.index).map((item) => item.label);
+}
+

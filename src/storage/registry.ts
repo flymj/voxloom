@@ -3632,6 +3632,16 @@ export class Registry {
     return row === null ? null : outboundFromRow(row);
   }
 
+  codingTaskAcknowledgementState(
+    sourceInboxId: string,
+  ): "missing" | "pending" | "terminal" {
+    const outbound = this.getOutboundByInbox(sourceInboxId);
+    if (outbound === null) return "missing";
+    return outbound.status === "completed" || outbound.status === "dead"
+      ? "terminal"
+      : "pending";
+  }
+
   claimOutbound(owner: string, now: number, leaseMs: number): OutboundRecord | null {
     return this.db.transaction(() => {
       const row = this.db

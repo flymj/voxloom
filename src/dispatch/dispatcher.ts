@@ -29,6 +29,10 @@ import {
 } from "../knowledge/conversation-observer.ts";
 import { CodingTaskService } from "../coding/task-service.ts";
 import { IntakeRouter } from "./intake-router.ts";
+import type {
+  CodingTaskPreparation,
+  CodingTaskPreparationInput,
+} from "./task-admission-service.ts";
 import {
   SAFE_FAILURE_CONTENT,
   StreamDelivery,
@@ -57,6 +61,9 @@ export interface RuntimePort {
     correlationId: string;
     message: string;
   }): Promise<IntentPreview>;
+  prepareCodingTask?(
+    input: CodingTaskPreparationInput,
+  ): Promise<CodingTaskPreparation>;
   run(
     input: GenericRunInput,
     options?: RuntimeRunOptions,
@@ -157,7 +164,17 @@ export class Dispatcher {
         ? null
         : new IntakeRouter(
             dependencies.registry,
-            dependencies.runtime,
+            {
+              resolveIntent: async (input) =>
+                await dependencies.runtime.resolveIntent(input),
+              prepareCodingTask: async (input) => {
+                const prepare = dependencies.runtime.prepareCodingTask;
+                if (prepare === undefined) {
+                  throw new Error("Runtime does not support coding task preparation");
+                }
+                return await prepare.call(dependencies.runtime, input);
+              },
+            },
             new CodingTaskService(dependencies.registry, dependencies.workspaces),
           );
   }
