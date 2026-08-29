@@ -2,6 +2,9 @@ import type { IntegrableCodingChild } from "../coding/integration-coordinator.ts
 import type { CodingTaskBrief } from "../coding/task-model.ts";
 import type { RuntimeOutputEvent } from "../domain.ts";
 
+export const ACTIVATION_RESEND_REQUIRED =
+  "Aerie Runtime changed; explicit operator approval is required before linked resend";
+
 export interface CodingRuntimeLimits {
   max_effects?: number;
   max_wall_seconds?: number;
@@ -27,10 +30,15 @@ export interface CodingRuntimeTaskInput {
   existingSessionId?: string;
   existingRunId?: string;
   existingChildRunIds?: string[];
+  allowActivationResend?: boolean;
   onSessionPrepared?: (runtimeSessionId: string) => Promise<void>;
   onStarted?: (input: {
     runtimeSessionId: string;
     runtimeRunId: string;
+    replacement?: {
+      sourceRunId: string;
+      requestId: string;
+    };
   }) => Promise<void>;
   onOutput?: (event: RuntimeOutputEvent) => Promise<void>;
 }
@@ -45,6 +53,10 @@ export interface CodingRuntimeTaskResult {
   resultText: string;
   errorText: string;
   childRuns: CodingRuntimeChild[];
+  replacement?: {
+    sourceRunId: string;
+    requestId: string;
+  };
 }
 
 export interface CodingRuntimePort {

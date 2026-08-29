@@ -11,7 +11,7 @@ const event = (type: string, data: Record<string, unknown>) =>
   JSON.stringify({ schema_version: "aerie.cli.event.v1", type, data });
 
 describe("Aerie CLI protocol", () => {
-  test("parses durable session, accepted, run, resume, and cancel records", () => {
+  test("parses durable session, accepted, run, resume, resend, and cancel records", () => {
     expect(parseAerieJsonLine(output("session.created", {
       source_repository_id: "repo-1",
       session: { session_id: "session-1", approval_mode: "request_approval" },
@@ -68,6 +68,40 @@ describe("Aerie CLI protocol", () => {
       runId: "run-1",
       resumeId: "run-1",
     });
+    expect(parseAerieTranscript([
+      event("run.accepted", {
+        run_id: "run-2",
+        session_id: "session-1",
+        task_id: "task-2",
+        client_request_id: "voxloom:task-1:resend:run-1",
+        replaces_run_id: "run-1",
+      }),
+      output("resend.result", {
+        run_id: "run-2",
+        session_id: "session-1",
+        task_id: "task-2",
+        status: "completed",
+        result_message: "done after upgrade",
+        result_error: "",
+        replaces_run_id: "run-1",
+        exit_code: 0,
+        resume_id: "run-2",
+        delivery: { status: "completed", agent_run_id: "run-2" },
+      }),
+    ].join("\n"))).toEqual([
+      expect.objectContaining({
+        kind: "accepted",
+        runId: "run-2",
+        replacesRunId: "run-1",
+      }),
+      expect.objectContaining({
+        kind: "terminal",
+        command: "resend",
+        state: "completed",
+        runId: "run-2",
+        replacesRunId: "run-1",
+      }),
+    ]);
     expect(parseAerieJsonLine(output("cancel.result", {
       run_id: "run-1",
       session_id: "session-1",
@@ -143,5 +177,15 @@ describe("Aerie CLI protocol", () => {
     expect(() => parseAerieTranscript([accepted, output("run.result", {
       run_id: "run-2", session_id: "session-1", task_id: "task-1", status: "completed", exit_code: 0,
     })].join("\n"))).toThrow("identity");
+    expect(() => parseAerieTranscript([
+      event("run.accepted", {
+        run_id: "run-2", session_id: "session-1", task_id: "task-2",
+        client_request_id: "resend-1", replaces_run_id: "run-1",
+      }),
+      output("resend.result", {
+        run_id: "run-2", session_id: "session-1", task_id: "task-2",
+        status: "completed", exit_code: 0, replaces_run_id: "run-other",
+      }),
+    ].join("\n"))).toThrow("predecessor");
   });
 });

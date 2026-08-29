@@ -16,6 +16,7 @@ import type {
   CodingRuntimePort,
   CodingRuntimeTaskInput,
 } from "../runtime/coding-task-runtime.ts";
+import { ACTIVATION_RESEND_REQUIRED } from "../runtime/coding-task-runtime.ts";
 
 export type {
   CodingRuntimePort,
@@ -70,9 +71,20 @@ export class TaskRunner implements CodingTaskExecutor {
       throw new Error("coding task workspace authority changed after admission");
     }
     const store = this.#workspaces.open(installation);
-    const retryGeneration = store
-      .listCodingTaskEvents(task.taskId)
-      .filter((event) => event.eventType === "operator.retry").length;
+    const taskEvents = store.listCodingTaskEvents(task.taskId);
+    const retryEvents = taskEvents.filter((event) =>
+      event.eventType === "operator.retry" ||
+      event.eventType === "operator.activation_resend"
+    );
+    const retryGeneration = retryEvents.length;
+    // The latest operator retry decision is the authority. Scheduler retries may
+    // reuse that decision, but a later ordinary retry must consume/replace it so
+    // an approval can never leak into a future activation mismatch.
+    const latestRetry = retryEvents.at(-1);
+    const currentResumeTarget = task.resumeId || task.parentRuntimeRunId;
+    const activationResendApproved =
+      latestRetry?.eventType === "operator.activation_resend" &&
+      String(latestRetry.detail["approvedSourceRunId"] ?? "") === currentResumeTarget;
     const runtimeCorrelationId = retryGeneration === 0
       ? task.taskId
       : `${task.taskId}:retry:${retryGeneration}`;
@@ -98,6 +110,9 @@ export class TaskRunner implements CodingTaskExecutor {
       ...(task.childRuntimeRunIds.length === 0
         ? {}
         : { existingChildRunIds: [...task.childRuntimeRunIds] }),
+      ...(activationResendApproved && task.parentRuntimeRunId !== ""
+        ? { allowActivationResend: true }
+        : {}),
       ...(input.onPublicOutput === undefined
         ? {}
         : { onOutput: input.onPublicOutput }),
@@ -114,10 +129,17 @@ export class TaskRunner implements CodingTaskExecutor {
             nextStatus: current.status,
             updatedAt: this.#now(),
             eventType: "runtime.started",
-            detail: {},
+            detail: started.replacement === undefined
+              ? {}
+              : {
+                  replacementSourceRunId: started.replacement.sourceRunId,
+                  replacementRunId: started.runtimeRunId,
+                  replacementRequestId: started.replacement.requestId,
+                },
             patch: {
               runtimeSessionId: started.runtimeSessionId,
               parentRuntimeRunId: started.runtimeRunId,
+              resumeId: started.runtimeRunId,
             },
           });
         }
@@ -127,7 +149,12 @@ export class TaskRunner implements CodingTaskExecutor {
           runtimeSessionId: started.runtimeSessionId,
           role: "parent",
           status: "running",
-          receipt: {},
+          receipt: started.replacement === undefined
+            ? {}
+            : {
+                replacementSourceRunId: started.replacement.sourceRunId,
+                replacementRequestId: started.replacement.requestId,
+              },
           createdAt: task.startedAt ?? this.#now(),
           updatedAt: this.#now(),
         });
@@ -164,20 +191,32 @@ export class TaskRunner implements CodingTaskExecutor {
     if (result.correlationId !== runtimeCorrelationId) {
       throw new Error("Runtime returned a foreign coding task correlation");
     }
-    store.recordCodingTaskRun({
-      taskId: task.taskId,
-      runtimeRunId: result.runtimeRunId,
-      runtimeSessionId: result.runtimeSessionId,
-      role: "parent",
-      status: result.status,
-      receipt: {
-        runtimeTaskId: result.runtimeTaskId,
-        resultDigest: digest(result.resultText),
-        errorDigest: digest(result.errorText),
-      },
-      createdAt: task.startedAt ?? this.#now(),
-      updatedAt: this.#now(),
-    });
+    const activationAttention =
+      result.status === "waiting" &&
+      result.errorText === ACTIVATION_RESEND_REQUIRED &&
+      result.runtimeRunId === (task.resumeId || task.parentRuntimeRunId);
+    if (!activationAttention) {
+      store.recordCodingTaskRun({
+        taskId: task.taskId,
+        runtimeRunId: result.runtimeRunId,
+        runtimeSessionId: result.runtimeSessionId,
+        role: "parent",
+        status: result.status,
+        receipt: {
+          runtimeTaskId: result.runtimeTaskId,
+          resultDigest: digest(result.resultText),
+          errorDigest: digest(result.errorText),
+          ...(result.replacement === undefined
+            ? {}
+            : {
+                replacementSourceRunId: result.replacement.sourceRunId,
+                replacementRequestId: result.replacement.requestId,
+              }),
+        },
+        createdAt: task.startedAt ?? this.#now(),
+        updatedAt: this.#now(),
+      });
+    }
     const durableChildren = result.childRuns.map((child) => {
       const prior = store.getCodingTaskRun(task.taskId, child.runtimeRunId);
       const receipt = {
@@ -212,7 +251,11 @@ export class TaskRunner implements CodingTaskExecutor {
         nextStatus: current.status,
         updatedAt: this.#now(),
         eventType: "runtime.settled",
-        detail: { status: result.status, childCount: result.childRuns.length },
+        detail: {
+          status: result.status,
+          childCount: result.childRuns.length,
+          ...(activationAttention ? { attention: "activation_resend_required" } : {}),
+        },
         patch: {
           runtimeSessionId: result.runtimeSessionId,
           parentRuntimeRunId: result.runtimeRunId,

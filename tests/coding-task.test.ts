@@ -31,6 +31,7 @@ import {
 } from "../src/channels/contracts.ts";
 import { Registry } from "../src/storage/registry.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
+import { ACTIVATION_RESEND_REQUIRED } from "../src/runtime/coding-task-runtime.ts";
 
 const roots: string[] = [];
 const registries: Registry[] = [];
@@ -1697,11 +1698,417 @@ test("Aerie executor identity and waiting task remain durable until explicit res
     existingSessionId: "aerie-session-1",
     existingRunId: "aerie-run-1",
   });
+  expect(calls[1]?.allowActivationResend).toBeUndefined();
   expect(value.workspaces.open(value.installation).getCodingTask(task.taskId)).toMatchObject({
     status: "completed",
     executorKind: "aerie",
     executorIdentity: "sha256:aerie-binary-v1",
   });
+});
+
+test("only an explicit activation-resend retry authorizes a linked replacement", async () => {
+  const value = fixture("group-a");
+  const service = new CodingTaskService(value.registry, value.workspaces, {
+    executorKind: "aerie",
+    executorIdentity: "aerie-lineage-v1",
+  });
+  const admitted = service.admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    admittedAt: 20,
+  });
+  const store = value.workspaces.open(value.installation);
+  const waiting = store.transitionCodingTask({
+    taskId: admitted.taskId,
+    expectedRevision: admitted.revision,
+    expectedStatus: "queued",
+    nextStatus: "waiting",
+    updatedAt: 30,
+    eventType: "execution.waiting",
+    detail: {},
+    patch: {
+      runtimeSessionId: "aerie-session-1",
+      parentRuntimeRunId: "aerie-run-old",
+      resumeId: "aerie-run-old",
+      errorText: ACTIVATION_RESEND_REQUIRED,
+    },
+  });
+  value.registry.claimCodingTask("activation-old-worker", 25, 1_000);
+  value.registry.completeCodingTaskSchedule(admitted.taskId, "waiting", 30);
+  service.requestRetry({
+    installation: value.installation,
+    taskId: admitted.taskId,
+    expectedRevision: waiting.revision,
+    now: 40,
+  });
+  const calls: CodingRuntimeTaskInput[] = [];
+  const runtime: CodingRuntimePort = {
+    async runCodingTask(input) {
+      calls.push(input);
+      return {
+        correlationId: input.correlationId,
+        runtimeSessionId: "aerie-session-1",
+        runtimeRunId: "aerie-run-new",
+        runtimeTaskId: "aerie-task-new",
+        status: "completed",
+        resultText: "done",
+        errorText: "",
+        childRuns: [],
+        replacement: {
+          sourceRunId: "aerie-run-old",
+          requestId: "replacement-request-1",
+        },
+      };
+    },
+    async mergeCodingChild() { return {}; },
+    async cancelCodingTask() {},
+  };
+  const runner = new TaskRunner({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    runtime,
+    integration: new IntegrationCoordinator({
+      registry: value.registry,
+      runtime,
+      workerId: "integration-resend",
+      leaseMs: 1_000,
+    }),
+  });
+  const queued = store.getCodingTask(admitted.taskId)!;
+  store.transitionCodingTask({
+    taskId: queued.taskId,
+    expectedRevision: queued.revision,
+    expectedStatus: "queued",
+    nextStatus: "running",
+    updatedAt: 50,
+    eventType: "schedule.claimed",
+    detail: {},
+  });
+  const running = store.getCodingTask(admitted.taskId)!;
+  await runner.execute({
+    schedule: value.registry.getCodingTaskSchedule(admitted.taskId)!,
+    installation: value.installation,
+    task: running,
+  });
+
+  expect(calls[0]).toMatchObject({
+    existingRunId: "aerie-run-old",
+    allowActivationResend: true,
+  });
+  expect(store.listCodingTaskEvents(admitted.taskId).map((event) => event.eventType))
+    .toContain("operator.activation_resend");
+  expect(store.listCodingTaskEvents(admitted.taskId)
+    .find((event) => event.eventType === "operator.activation_resend")?.detail)
+    .toEqual({ approvedSourceRunId: "aerie-run-old" });
+  expect(store.getCodingTaskRun(admitted.taskId, "aerie-run-new")?.receipt)
+    .toMatchObject({
+      replacementSourceRunId: "aerie-run-old",
+      replacementRequestId: "replacement-request-1",
+    });
+});
+
+test("a later ordinary retry consumes an earlier activation-resend approval", async () => {
+  const value = fixture("group-a");
+  const service = new CodingTaskService(value.registry, value.workspaces, {
+    executorKind: "aerie",
+    executorIdentity: "aerie-lineage-v1",
+  });
+  const admitted = service.admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    admittedAt: 20,
+  });
+  const store = value.workspaces.open(value.installation);
+  value.registry.claimCodingTask("activation-worker-1", 25, 1_000);
+  const firstAttention = store.transitionCodingTask({
+    taskId: admitted.taskId,
+    expectedRevision: admitted.revision,
+    expectedStatus: "queued",
+    nextStatus: "waiting",
+    updatedAt: 30,
+    eventType: "execution.waiting",
+    detail: {},
+    patch: {
+      runtimeSessionId: "aerie-session-1",
+      parentRuntimeRunId: "aerie-run-old",
+      resumeId: "aerie-run-old",
+      errorText: ACTIVATION_RESEND_REQUIRED,
+    },
+  });
+  value.registry.completeCodingTaskSchedule(admitted.taskId, "waiting", 30);
+  const approved = service.requestRetry({
+    installation: value.installation,
+    taskId: admitted.taskId,
+    expectedRevision: firstAttention.revision,
+    now: 40,
+  });
+  value.registry.claimCodingTask("activation-worker-2", 45, 1_000);
+  const ordinaryAttention = store.transitionCodingTask({
+    taskId: admitted.taskId,
+    expectedRevision: approved.revision,
+    expectedStatus: "queued",
+    nextStatus: "waiting",
+    updatedAt: 50,
+    eventType: "execution.waiting",
+    detail: {},
+    patch: { errorText: "ordinary resumable pause" },
+  });
+  value.registry.completeCodingTaskSchedule(admitted.taskId, "waiting", 50);
+  const retried = service.requestRetry({
+    installation: value.installation,
+    taskId: admitted.taskId,
+    expectedRevision: ordinaryAttention.revision,
+    now: 60,
+  });
+  store.transitionCodingTask({
+    taskId: admitted.taskId,
+    expectedRevision: retried.revision,
+    expectedStatus: "queued",
+    nextStatus: "running",
+    updatedAt: 70,
+    eventType: "schedule.claimed",
+    detail: {},
+  });
+  const calls: CodingRuntimeTaskInput[] = [];
+  const runtime: CodingRuntimePort = {
+    async runCodingTask(input) {
+      calls.push(input);
+      return {
+        correlationId: input.correlationId,
+        runtimeSessionId: "aerie-session-1",
+        runtimeRunId: "aerie-run-old",
+        runtimeTaskId: "aerie-task-old",
+        status: "waiting",
+        resultText: "",
+        errorText: ACTIVATION_RESEND_REQUIRED,
+        childRuns: [],
+      };
+    },
+    async mergeCodingChild() { return {}; },
+    async cancelCodingTask() {},
+  };
+  const runner = new TaskRunner({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    runtime,
+    integration: new IntegrationCoordinator({
+      registry: value.registry,
+      runtime,
+      workerId: "integration-consumed-approval",
+      leaseMs: 1_000,
+    }),
+  });
+  await runner.execute({
+    schedule: value.registry.getCodingTaskSchedule(admitted.taskId)!,
+    installation: value.installation,
+    task: store.getCodingTask(admitted.taskId)!,
+  });
+
+  expect(calls).toHaveLength(1);
+  expect(calls[0]?.allowActivationResend).toBeUndefined();
+  expect(store.listCodingTaskEvents(admitted.taskId)
+    .filter((event) => event.eventType.startsWith("operator."))
+    .map((event) => event.eventType))
+    .toEqual(["operator.activation_resend", "operator.retry"]);
+});
+
+test("an accepted replacement consumes approval before a second activation change", async () => {
+  const value = fixture("group-a");
+  const service = new CodingTaskService(value.registry, value.workspaces, {
+    executorKind: "aerie",
+    executorIdentity: "aerie-lineage-v1",
+  });
+  const admitted = service.admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    admittedAt: 20,
+  });
+  const store = value.workspaces.open(value.installation);
+  value.registry.claimCodingTask("activation-worker", 25, 1_000);
+  const attention = store.transitionCodingTask({
+    taskId: admitted.taskId,
+    expectedRevision: admitted.revision,
+    expectedStatus: "queued",
+    nextStatus: "waiting",
+    updatedAt: 30,
+    eventType: "execution.waiting",
+    detail: {},
+    patch: {
+      runtimeSessionId: "aerie-session-1",
+      parentRuntimeRunId: "aerie-run-old",
+      resumeId: "aerie-run-old",
+      errorText: ACTIVATION_RESEND_REQUIRED,
+    },
+  });
+  value.registry.completeCodingTaskSchedule(admitted.taskId, "waiting", 30);
+  const approved = service.requestRetry({
+    installation: value.installation,
+    taskId: admitted.taskId,
+    expectedRevision: attention.revision,
+    now: 40,
+  });
+  store.transitionCodingTask({
+    taskId: admitted.taskId,
+    expectedRevision: approved.revision,
+    expectedStatus: "queued",
+    nextStatus: "running",
+    updatedAt: 50,
+    eventType: "schedule.claimed",
+    detail: {},
+  });
+  const calls: CodingRuntimeTaskInput[] = [];
+  const runtime: CodingRuntimePort = {
+    async runCodingTask(input) {
+      calls.push(input);
+      if (calls.length === 1) {
+        await input.onStarted?.({
+          runtimeSessionId: "aerie-session-1",
+          runtimeRunId: "aerie-run-new",
+          replacement: {
+            sourceRunId: "aerie-run-old",
+            requestId: "replacement-request-1",
+          },
+        });
+        throw new Error("follower disconnected after durable acceptance");
+      }
+      return {
+        correlationId: input.correlationId,
+        runtimeSessionId: "aerie-session-1",
+        runtimeRunId: "aerie-run-new",
+        runtimeTaskId: "aerie-run-new",
+        status: "waiting",
+        resultText: "",
+        errorText: ACTIVATION_RESEND_REQUIRED,
+        childRuns: [],
+      };
+    },
+    async mergeCodingChild() { return {}; },
+    async cancelCodingTask() {},
+  };
+  const runner = new TaskRunner({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    runtime,
+    integration: new IntegrationCoordinator({
+      registry: value.registry,
+      runtime,
+      workerId: "integration-consume-on-acceptance",
+      leaseMs: 1_000,
+    }),
+  });
+
+  await expect(runner.execute({
+    schedule: value.registry.getCodingTaskSchedule(admitted.taskId)!,
+    installation: value.installation,
+    task: store.getCodingTask(admitted.taskId)!,
+  })).rejects.toThrow("follower disconnected");
+  await runner.execute({
+    schedule: value.registry.getCodingTaskSchedule(admitted.taskId)!,
+    installation: value.installation,
+    task: store.getCodingTask(admitted.taskId)!,
+  });
+
+  expect(calls).toHaveLength(2);
+  expect(calls[0]).toMatchObject({
+    existingRunId: "aerie-run-old",
+    allowActivationResend: true,
+  });
+  expect(calls[1]).toMatchObject({ existingRunId: "aerie-run-new" });
+  expect(calls[1]?.allowActivationResend).toBeUndefined();
+});
+
+test("activation attention preserves the immutable predecessor Run receipt", async () => {
+  const value = fixture("group-a");
+  const service = new CodingTaskService(value.registry, value.workspaces, {
+    executorKind: "aerie",
+    executorIdentity: "aerie-lineage-v1",
+  });
+  const admitted = service.admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    admittedAt: 20,
+  });
+  const store = value.workspaces.open(value.installation);
+  const running = store.transitionCodingTask({
+    taskId: admitted.taskId,
+    expectedRevision: admitted.revision,
+    expectedStatus: "queued",
+    nextStatus: "running",
+    updatedAt: 30,
+    eventType: "schedule.claimed",
+    detail: {},
+    patch: {
+      runtimeSessionId: "aerie-session-1",
+      parentRuntimeRunId: "aerie-run-old",
+      resumeId: "aerie-run-old",
+    },
+  });
+  store.recordCodingTaskRun({
+    taskId: admitted.taskId,
+    runtimeRunId: "aerie-run-old",
+    runtimeSessionId: "aerie-session-1",
+    role: "parent",
+    status: "partial",
+    receipt: {
+      runtimeTaskId: "aerie-task-old",
+      resultDigest: "sha256:original-result",
+      errorDigest: "sha256:original-error",
+    },
+    createdAt: 21,
+    updatedAt: 22,
+  });
+  const runtime: CodingRuntimePort = {
+    async runCodingTask(input) {
+      return {
+        correlationId: input.correlationId,
+        runtimeSessionId: "aerie-session-1",
+        runtimeRunId: "aerie-run-old",
+        runtimeTaskId: "aerie-run-old",
+        status: "waiting",
+        resultText: "",
+        errorText: ACTIVATION_RESEND_REQUIRED,
+        childRuns: [],
+      };
+    },
+    async mergeCodingChild() { return {}; },
+    async cancelCodingTask() {},
+  };
+  const runner = new TaskRunner({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    runtime,
+    integration: new IntegrationCoordinator({
+      registry: value.registry,
+      runtime,
+      workerId: "integration-preserve-run",
+      leaseMs: 1_000,
+    }),
+  });
+  await runner.execute({
+    schedule: value.registry.getCodingTaskSchedule(admitted.taskId)!,
+    installation: value.installation,
+    task: running,
+  });
+
+  expect(store.getCodingTaskRun(admitted.taskId, "aerie-run-old")).toMatchObject({
+    status: "partial",
+    receipt: {
+      runtimeTaskId: "aerie-task-old",
+      resultDigest: "sha256:original-result",
+      errorDigest: "sha256:original-error",
+    },
+    updatedAt: 22,
+  });
+  expect(store.listCodingTaskEvents(admitted.taskId).at(-1)?.detail)
+    .toMatchObject({ attention: "activation_resend_required" });
 });
 
 test("turns a Runtime child merge conflict into an explicit failed task", async () => {
@@ -2081,6 +2488,53 @@ test("operator retry appends a fresh terminal memory while replay stays idempote
     `coding-task:${task.taskId}:accepted`,
     `coding-task:${task.taskId}:attempt:0:terminal:projection:${failed.publicProjectionDigest}`,
     `coding-task:${task.taskId}:attempt:1:terminal:projection:${completed.publicProjectionDigest}`,
+  ]);
+});
+
+test("each activation-resend generation retains a fresh main Agent attention memory", () => {
+  const value = fixture("group-a");
+  const task = new CodingTaskService(value.registry, value.workspaces).admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    admittedAt: 20,
+  });
+  const store = value.workspaces.open(value.installation);
+  const firstAttention = store.transitionCodingTask({
+    taskId: task.taskId,
+    expectedRevision: task.revision,
+    expectedStatus: "queued",
+    nextStatus: "waiting",
+    updatedAt: 30,
+    eventType: "execution.waiting",
+    detail: {},
+  });
+  expect(retainCodingTaskContext(store, firstAttention, "attention", 30)).toBe(true);
+  const approved = store.transitionCodingTask({
+    taskId: task.taskId,
+    expectedRevision: firstAttention.revision,
+    expectedStatus: "waiting",
+    nextStatus: "queued",
+    updatedAt: 40,
+    eventType: "operator.activation_resend",
+    detail: { approvedSourceRunId: "run-old" },
+  });
+  const secondAttention = store.transitionCodingTask({
+    taskId: task.taskId,
+    expectedRevision: approved.revision,
+    expectedStatus: "queued",
+    nextStatus: "waiting",
+    updatedAt: 50,
+    eventType: "execution.waiting",
+    detail: {},
+  });
+  expect(secondAttention.publicProjectionDigest).toBe(firstAttention.publicProjectionDigest);
+  expect(retainCodingTaskContext(store, secondAttention, "attention", 50)).toBe(true);
+  expect(store.listRecentCodingContexts(8).map((item) => item.retentionKey)).toEqual([
+    `coding-task:${task.taskId}:accepted`,
+    `coding-task:${task.taskId}:attempt:0:attention:waiting:projection:${firstAttention.publicProjectionDigest}`,
+    `coding-task:${task.taskId}:attempt:1:attention:waiting:projection:${secondAttention.publicProjectionDigest}`,
   ]);
 });
 

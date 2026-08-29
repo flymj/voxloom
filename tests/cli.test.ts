@@ -1068,7 +1068,7 @@ test("Aerie executor readiness fails closed for coding Agents and supports Runti
   const executable = join(dataDir, "aerie-fixture");
   writeFileSync(executable, `#!/bin/sh
 if [ "$1" = "version" ]; then
-  printf '%s\\n' '{"schema_version":"aerie.cli.output.v1","ok":true,"type":"version.result","data":{"cli":"0.1.8","runtime_contract":"flyclaw.coding.v3","runtime_build_id":"fixture-runtime-build","coding_pack_digest":"sha256:${"a".repeat(64)}","runtime_transport":"in-process"}}'
+  printf '%s\\n' '{"schema_version":"aerie.cli.output.v1","ok":true,"type":"version.result","data":{"cli":"0.1.8","runtime_contract":"flyclaw.coding.v3","machine_contract":"aerie.machine.v1","linked_resend_contract":"aerie.linked-resend.v1","runtime_build_id":"fixture-runtime-build","coding_pack_digest":"sha256:${"a".repeat(64)}","runtime_transport":"in-process"}}'
 elif [ "$1" = "config" ]; then
   printf '%s\\n' '{"schema_version":"aerie.cli.output.v1","ok":true,"type":"config.show","data":{"config":{},"models":[{"model_id":"fixture:model"}],"skill_roots":[]}}'
 elif [ "$1" = "--check-in-process-runtime" ]; then

@@ -8,7 +8,10 @@ export function retainCodingTaskContext(
   recordedAt: number,
 ): boolean {
   const retryGeneration = store.listCodingTaskEvents(task.taskId)
-    .filter((event) => event.eventType === "operator.retry").length;
+    .filter((event) =>
+      event.eventType === "operator.retry" ||
+      event.eventType === "operator.activation_resend"
+    ).length;
   const suffix = phase === "accepted"
     ? phase
     : [

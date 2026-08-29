@@ -31,13 +31,24 @@ function sessionRecord(
   };
 }
 
-function acceptedRecord(): AerieCliRecord {
+function acceptedRecord(): Extract<AerieCliRecord, { kind: "accepted" }> {
   return {
     kind: "accepted",
     runId: "run-1",
     sessionId: "session-1",
     taskId: "task-1",
     clientRequestId: "voxloom:task-1",
+  };
+}
+
+function replacementAcceptedRecord(): Extract<AerieCliRecord, { kind: "accepted" }> {
+  return {
+    kind: "accepted",
+    runId: "run-2",
+    sessionId: "session-1",
+    taskId: "task-2",
+    clientRequestId: "voxloom:task-1:resend:run-1",
+    replacesRunId: "run-1",
   };
 }
 
@@ -359,6 +370,7 @@ describe("Aerie coding Runtime adapter", () => {
       existingSessionId: "session-1",
       existingRunId: "run-1",
       existingChildRunIds: ["repo-worktree"],
+      allowActivationResend: true,
       requiresWrite: true,
     }) as never);
     expect(resumedProcess.calls[0]?.args).toEqual(["resume", "run-1", "--jsonl", "--no-tui"]);
@@ -367,6 +379,148 @@ describe("Aerie coding Runtime adapter", () => {
       runtimeRunId: "repo-worktree",
       status: "waiting",
     });
+  });
+
+  test("explicitly resends a cross-activation Run while preserving its session and worktree", async () => {
+    const incompatible: AerieRunTerminal = {
+      kind: "terminal",
+      command: "error",
+      state: "unavailable",
+      runId: "",
+      sessionId: "",
+      taskId: "",
+      resumeId: "",
+      resultText: "",
+      errorText: "Run belongs to a different activation",
+      exitCode: 69,
+      data: {
+        code: "run_activation_incompatible",
+        message: "Run belongs to a different activation",
+        exit_code: 69,
+      },
+    };
+    const replacement = terminalRecord();
+    replacement.command = "resend";
+    replacement.runId = "run-2";
+    replacement.taskId = "task-2";
+    replacement.resumeId = "run-2";
+    replacement.replacesRunId = "run-1";
+    replacement.data = {
+      delivery: { status: "completed", agent_run_id: "run-2" },
+      replaces_run_id: "run-1",
+    };
+    const process = new ScriptedProcess([
+      [incompatible],
+      [replacementAcceptedRecord(), replacement],
+    ]);
+    let started = "";
+    const runtime = new AerieCodingRuntime({ process, dataIdentity: "identity-1", dataDir: "/aerie-data" });
+    const result = await runtime.runCodingTask(input({
+      requiresWrite: true,
+      existingSessionId: "session-1",
+      existingRunId: "run-1",
+      existingChildRunIds: ["repo-worktree"],
+      allowActivationResend: true,
+      onStarted: async (value: { runtimeRunId: string }) => { started = value.runtimeRunId; },
+    }) as never);
+
+    expect(process.calls.map((call) => call.args)).toEqual([
+      ["resume", "run-1", "--jsonl", "--no-tui"],
+      [
+        "resend", "run-1",
+        "--client-request-id", "voxloom:task-1:resend:run-1",
+        "--jsonl",
+      ],
+    ]);
+    expect(started).toBe("run-2");
+    expect(result).toMatchObject({
+      status: "completed",
+      runtimeSessionId: "session-1",
+      runtimeRunId: "run-2",
+      resumeId: "run-2",
+      childRuns: [expect.objectContaining({ runtimeRunId: "repo-worktree" })],
+      replacement: {
+        sourceRunId: "run-1",
+        requestId: "voxloom:task-1:resend:run-1",
+      },
+    });
+  });
+
+  test("parks an activation mismatch for explicit operator approval instead of resending", async () => {
+    const incompatible: AerieRunTerminal = {
+      kind: "terminal",
+      command: "error",
+      state: "unavailable",
+      runId: "",
+      sessionId: "",
+      taskId: "",
+      resumeId: "",
+      resultText: "",
+      errorText: "Run belongs to a different activation",
+      exitCode: 69,
+      data: {
+        code: "run_activation_incompatible",
+        message: "Run belongs to a different activation",
+        exit_code: 69,
+      },
+    };
+    const process = new ScriptedProcess([[incompatible]]);
+    const runtime = new AerieCodingRuntime({ process, dataIdentity: "identity-1", dataDir: "/aerie-data" });
+    const result = await runtime.runCodingTask(input({
+      existingSessionId: "session-1",
+      existingRunId: "run-1",
+    }) as never);
+
+    expect(process.calls).toHaveLength(1);
+    expect(result).toMatchObject({
+      status: "waiting",
+      runtimeSessionId: "session-1",
+      runtimeRunId: "run-1",
+      resumeId: "run-1",
+    });
+    expect(result.errorText).toContain("explicit operator approval");
+  });
+
+  test("rejects a foreign replacement acceptance before persisting its Run", async () => {
+    const incompatible: AerieRunTerminal = {
+      kind: "terminal",
+      command: "error",
+      state: "unavailable",
+      runId: "",
+      sessionId: "",
+      taskId: "",
+      resumeId: "",
+      resultText: "",
+      errorText: "activation changed",
+      exitCode: 69,
+      data: { code: "run_activation_incompatible", exit_code: 69 },
+    };
+    const foreign = replacementAcceptedRecord();
+    foreign.replacesRunId = "run-other";
+    const process = new ScriptedProcess([[incompatible], [foreign]]);
+    let started = false;
+    const runtime = new AerieCodingRuntime({ process, dataIdentity: "identity-1", dataDir: "/aerie-data" });
+
+    await expect(runtime.runCodingTask(input({
+      existingSessionId: "session-1",
+      existingRunId: "run-1",
+      allowActivationResend: true,
+      onStarted: async () => { started = true; },
+    }) as never)).rejects.toThrow("expected Run lineage");
+    expect(started).toBe(false);
+  });
+
+  test("rejects replacement lineage on a normal fresh admission", async () => {
+    const foreign = acceptedRecord();
+    foreign.replacesRunId = "run-other";
+    const process = new ScriptedProcess([[sessionRecord()], [foreign]]);
+    let started = false;
+    const runtime = new AerieCodingRuntime({ process, dataIdentity: "identity-1", dataDir: "/aerie-data" });
+
+    await expect(runtime.runCodingTask(input({
+      onStarted: async () => { started = true; },
+    }) as never)).rejects.toThrow("expected Run lineage");
+    expect(started).toBe(false);
   });
 
   test("recovers an older write task's worktree identity from its durable session", async () => {

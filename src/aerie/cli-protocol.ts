@@ -37,6 +37,7 @@ const acceptedDataSchema = z.object({
   session_id: z.string().min(1),
   task_id: z.string().min(1),
   client_request_id: z.string().min(1),
+  replaces_run_id: z.string().optional(),
 }).strict();
 
 const runResultDataSchema = z.object({
@@ -48,7 +49,12 @@ const runResultDataSchema = z.object({
   result_error: z.string().optional().default(""),
   exit_code: z.number().int(),
   resume_id: z.string().optional(),
+  replaces_run_id: z.string().optional(),
 }).passthrough();
+
+const resendResultDataSchema = runResultDataSchema.extend({
+  replaces_run_id: z.string().min(1),
+});
 
 const resumeResultDataSchema = z.object({
   session_id: z.string().min(1),
@@ -109,6 +115,7 @@ export type AerieCliRecord =
       sessionId: string;
       taskId: string;
       clientRequestId: string;
+      replacesRunId?: string;
     }
   | {
       kind: "session_list";
@@ -130,7 +137,7 @@ export type AerieCliRecord =
 
 export interface AerieRunTerminal {
   kind: "terminal";
-  command: "run" | "resume" | "cancel" | "error";
+  command: "run" | "resume" | "resend" | "cancel" | "error";
   state: AerieExecutionState;
   runId: string;
   sessionId: string;
@@ -140,6 +147,7 @@ export interface AerieRunTerminal {
   errorText: string;
   exitCode: number;
   data: Record<string, unknown>;
+  replacesRunId?: string;
 }
 
 function protocolError(message: string, cause?: unknown): Error {
@@ -194,6 +202,7 @@ export function parseAerieJsonLine(line: string): AerieCliRecord {
         sessionId: data.session_id,
         taskId: data.task_id,
         clientRequestId: data.client_request_id,
+        ...(data.replaces_run_id === undefined ? {} : { replacesRunId: data.replaces_run_id }),
       };
     }
     if (envelope.type === "run.submitted" || envelope.type === "run.event") {
@@ -212,6 +221,24 @@ export function parseAerieJsonLine(line: string): AerieCliRecord {
       sessionId: data.session.session_id,
       approvalMode: data.session.approval_mode ?? "",
       data: envelope.data,
+    };
+  }
+  if (envelope.type === "resend.result") {
+    const data = resendResultDataSchema.parse(envelope.data);
+    requireEnvelopeOk(envelope.ok, data.exit_code);
+    return {
+      kind: "terminal",
+      command: "resend",
+      state: executionState(data.status, data.exit_code),
+      runId: data.run_id,
+      sessionId: data.session_id,
+      taskId: data.task_id,
+      resumeId: data.resume_id ?? data.run_id,
+      resultText: data.result_message,
+      errorText: data.result_error,
+      exitCode: data.exit_code,
+      data: envelope.data,
+      ...(data.replaces_run_id === undefined ? {} : { replacesRunId: data.replaces_run_id }),
     };
   }
   if (envelope.type === "session.list") {
@@ -240,6 +267,7 @@ export function parseAerieJsonLine(line: string): AerieCliRecord {
       errorText: data.result_error,
       exitCode: data.exit_code,
       data: envelope.data,
+      ...(data.replaces_run_id === undefined ? {} : { replacesRunId: data.replaces_run_id }),
     };
   }
   if (envelope.type === "resume.result") {
@@ -328,13 +356,23 @@ export class AerieTranscriptParser {
       if (this.#accepted !== null) throw protocolError("duplicate durable acceptance event");
       this.#accepted = record;
     }
-    if (record.kind === "terminal" && record.command === "run" && this.#accepted !== null) {
+    if (
+      record.kind === "terminal" &&
+      (record.command === "run" || record.command === "resend") &&
+      this.#accepted !== null
+    ) {
       if (
         record.runId !== this.#accepted.runId ||
         record.sessionId !== this.#accepted.sessionId ||
         record.taskId !== this.#accepted.taskId
       ) {
         throw protocolError("terminal Run identity differs from durable acceptance");
+      }
+      if (
+        record.command === "resend" &&
+        record.replacesRunId !== this.#accepted.replacesRunId
+      ) {
+        throw protocolError("terminal replacement predecessor differs from durable acceptance");
       }
     }
     this.#records.push(record);

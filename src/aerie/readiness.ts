@@ -141,7 +141,21 @@ export async function inspectAerieReadiness(
         throw new Error("Aerie CLI and embedded Runtime identities diverged");
       }
       const modelsReady = [...configuredModelIds].every((modelId) => modelIds.has(modelId));
-      const identity = compositeIdentity({ binaryIdentity, version, runtime });
+      // Persist the execution lineage, not the executable bytes. A code-only
+      // CLI/Runtime upgrade keeps the same data, Pack and contract, so an old
+      // task may be explicitly re-admitted through Runtime's linked resend
+      // gate. Pack, transport, contract or data changes still fail closed.
+      const identity = aerieExecutionCompatibilityIdentity({
+        binaryIdentity,
+        cliVersion: version.cli,
+        machineContract: version.machineContract,
+        linkedResendContract: version.linkedResendContract,
+        transport: runtime.transport,
+        codingContract: runtime.codingContract,
+        runtimeBuildId: runtime.runtimeBuildId,
+        agentPackDigest: runtime.agentPackDigest,
+        dataIdentity: runtime.dataIdentity,
+      });
       return {
         kind: "aerie" as const,
         status: modelsReady && pathFirewall === "passed" ? "ready" as const : "failed" as const,
@@ -191,6 +205,8 @@ async function probeAerieVersion(
   runtimeBuildId: string;
   agentPackDigest: string;
   transport: "in-process";
+  machineContract: "aerie.machine.v1";
+  linkedResendContract: "aerie.linked-resend.v1";
 }> {
   const envelope = await probeAerieCommand(binary, ["version", "--json"], paths);
   const data = envelope.data;
@@ -207,6 +223,8 @@ async function probeAerieVersion(
   }
   if (
     record.runtime_contract !== "flyclaw.coding.v3" ||
+    record.machine_contract !== "aerie.machine.v1" ||
+    record.linked_resend_contract !== "aerie.linked-resend.v1" ||
     typeof record.runtime_build_id !== "string" || record.runtime_build_id.trim() === "" ||
     typeof record.coding_pack_digest !== "string" || !/^sha256:[0-9a-f]{64}$/u.test(record.coding_pack_digest) ||
     record.runtime_transport !== "in-process"
@@ -219,6 +237,8 @@ async function probeAerieVersion(
     runtimeBuildId: record.runtime_build_id,
     agentPackDigest: record.coding_pack_digest,
     transport: record.runtime_transport,
+    machineContract: record.machine_contract,
+    linkedResendContract: record.linked_resend_contract,
   };
 }
 
@@ -268,19 +288,25 @@ async function probeAerieRuntime(binary: string, paths: VoxLoomPaths): Promise<E
   };
 }
 
-function compositeIdentity(input: {
+export function aerieExecutionCompatibilityIdentity(input: {
   binaryIdentity: string;
-  version: Awaited<ReturnType<typeof probeAerieVersion>>;
-  runtime: EmbeddedRuntimeProbe;
+  cliVersion: string;
+  machineContract: "aerie.machine.v1";
+  linkedResendContract: "aerie.linked-resend.v1";
+  transport: "in-process";
+  codingContract: string;
+  runtimeBuildId: string;
+  agentPackDigest: string;
+  dataIdentity: string;
 }): string {
   return `sha256:${createHash("sha256").update(JSON.stringify({
-    binary: input.binaryIdentity,
-    cli: input.version.cli,
-    transport: input.runtime.transport,
-    runtime_build_id: input.runtime.runtimeBuildId,
-    coding_contract: input.runtime.codingContract,
-    agent_pack_digest: input.runtime.agentPackDigest,
-    data_identity: input.runtime.dataIdentity,
+    cli_version: input.cliVersion,
+    machine_contract: input.machineContract,
+    linked_resend_contract: input.linkedResendContract,
+    transport: input.transport,
+    coding_contract: input.codingContract,
+    agent_pack_digest: input.agentPackDigest,
+    data_identity: input.dataIdentity,
   }), "utf8").digest("hex")}`;
 }
 

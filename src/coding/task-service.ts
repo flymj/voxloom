@@ -16,6 +16,7 @@ import { materializeCodingTaskCompletionEffects } from "./notification-service.t
 import { PublicPathPolicy } from "../presentation/public-path-policy.ts";
 import { retainCodingTaskContext } from "./task-context.ts";
 import { canonicalDigest, canonicalJson, sha256Text } from "./canonical-digest.ts";
+import { ACTIVATION_RESEND_REQUIRED } from "../runtime/coding-task-runtime.ts";
 
 export interface CodingTaskSchedulePort {
   getCodingWorkspace?(codingWorkspaceId: string): CodingWorkspaceDefinition | null;
@@ -749,14 +750,20 @@ export class CodingTaskService {
     if (requeue === undefined) {
       throw new Error("coding task schedule does not support retries");
     }
+    const activationResend =
+      current.executorKind === "aerie" &&
+      current.errorText === ACTIVATION_RESEND_REQUIRED &&
+      current.parentRuntimeRunId !== "";
     const result = store.transitionCodingTask({
       taskId: current.taskId,
       expectedRevision: current.revision,
       expectedStatus: current.status,
       nextStatus: "queued",
       updatedAt: input.now,
-      eventType: "operator.retry",
-      detail: {},
+      eventType: activationResend ? "operator.activation_resend" : "operator.retry",
+      detail: activationResend
+        ? { approvedSourceRunId: current.resumeId || current.parentRuntimeRunId }
+        : {},
       patch: {
         attemptCount: 0,
         runtimeSessionId: current.status === "failed" ? "" : current.runtimeSessionId,

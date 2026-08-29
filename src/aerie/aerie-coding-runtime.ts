@@ -3,6 +3,7 @@ import type {
   CodingRuntimeTaskInput,
   CodingRuntimeTaskResult,
 } from "../runtime/coding-task-runtime.ts";
+import { ACTIVATION_RESEND_REQUIRED } from "../runtime/coding-task-runtime.ts";
 import type { AerieCliRecord, AerieRunTerminal } from "./cli-protocol.ts";
 import { AerieExecutionLease } from "./execution-lease.ts";
 import type { AerieProcessInput, AerieProcessPort, AerieProcessResult } from "./process-port.ts";
@@ -188,16 +189,38 @@ export class AerieCodingRuntime implements CodingRuntimePort {
       }
 
       let acceptedRunId = "";
+      let expectedRequestId = `voxloom:${input.correlationId}`;
+      let expectedReplacementSourceRunId = "";
+      let replacement: { sourceRunId: string; requestId: string } | undefined;
       const activeController = new AbortController();
+      const trackedRunIds = new Set<string>();
       const onRecord = async (record: AerieCliRecord) => {
         if (record.kind !== "accepted") return;
         if (acceptedRunId !== "") throw new Error("Aerie emitted more than one durable acceptance event");
         if (record.sessionId !== sessionId) throw new Error("Aerie accepted the task in an unexpected session");
-        const expectedRequestId = `voxloom:${input.correlationId}`;
         if (record.clientRequestId !== expectedRequestId) throw new Error("Aerie accepted an unexpected client request ID");
+        if (
+          (expectedReplacementSourceRunId === "" && record.replacesRunId !== undefined) ||
+          (expectedReplacementSourceRunId !== "" &&
+            record.replacesRunId !== expectedReplacementSourceRunId)
+        ) {
+          throw new Error("Aerie accepted a replacement outside the expected Run lineage");
+        }
         acceptedRunId = record.runId;
+        trackedRunIds.add(record.runId);
         this.#activeRuns.set(record.runId, activeController);
-        await input.onStarted?.({ runtimeSessionId: sessionId, runtimeRunId: record.runId });
+        await input.onStarted?.({
+          runtimeSessionId: sessionId,
+          runtimeRunId: record.runId,
+          ...(expectedReplacementSourceRunId === ""
+            ? {}
+            : {
+                replacement: {
+                  sourceRunId: expectedReplacementSourceRunId,
+                  requestId: expectedRequestId,
+                },
+              }),
+        });
       };
 
       let command: AerieProcessInput;
@@ -210,6 +233,7 @@ export class AerieCodingRuntime implements CodingRuntimePort {
           timeoutMs,
           signal: activeController.signal,
         };
+        trackedRunIds.add(input.existingRunId);
         this.#activeRuns.set(input.existingRunId, activeController);
       } else {
         const limitArgs: string[] = [];
@@ -236,24 +260,86 @@ export class AerieCodingRuntime implements CodingRuntimePort {
         };
       }
       let execution: AerieProcessResult;
+      let result: AerieRunTerminal;
       try {
         execution = await this.#process.execute(command);
-      } finally {
-        const runId = input.existingRunId || acceptedRunId;
-        if (runId && this.#activeRuns.get(runId) === activeController) {
-          this.#activeRuns.delete(runId);
+        result = terminal(execution.records);
+        if (execution.exitCode !== result.exitCode) {
+          throw new Error("Aerie process exit code differs from its terminal envelope");
         }
-      }
-      const result = terminal(execution.records);
-      if (execution.exitCode !== result.exitCode) {
-        throw new Error("Aerie process exit code differs from its terminal envelope");
+        if (
+          input.existingRunId &&
+          result.command === "error" &&
+          String(result.data["code"] ?? "") === "run_activation_incompatible"
+        ) {
+          if (input.allowActivationResend !== true) {
+            result = {
+              kind: "terminal",
+              command: "resume",
+              state: "waiting",
+              runId: input.existingRunId,
+              sessionId,
+              taskId: "",
+              resumeId: input.existingRunId,
+              resultText: "",
+              errorText: ACTIVATION_RESEND_REQUIRED,
+              exitCode: 3,
+              data: { delivery: { status: "waiting_user" } },
+            };
+          } else {
+            // This is a deliberate host decision, not a silent resume fallback:
+            // Runtime keeps the old Run immutable and admits a new current-
+            // activation Run linked by replaces_run_id. The stable request ID
+            // makes an ACK-loss retry resolve to that same replacement Run.
+            acceptedRunId = "";
+            expectedRequestId = `voxloom:${input.correlationId}:resend:${input.existingRunId}`;
+            expectedReplacementSourceRunId = input.existingRunId;
+            replacement = {
+              sourceRunId: input.existingRunId,
+              requestId: expectedRequestId,
+            };
+            execution = await this.#process.execute({
+              args: [
+                "resend", input.existingRunId,
+                "--client-request-id", expectedRequestId,
+                "--jsonl",
+              ],
+              cwd: input.repositoryRoot,
+              environment,
+              stdin: "",
+              timeoutMs,
+              signal: activeController.signal,
+              onRecord,
+            });
+            result = terminal(execution.records);
+            if (execution.exitCode !== result.exitCode) {
+              throw new Error("Aerie process exit code differs from its terminal envelope");
+            }
+          }
+        }
+      } finally {
+        for (const runId of trackedRunIds) {
+          if (this.#activeRuns.get(runId) === activeController) {
+            this.#activeRuns.delete(runId);
+          }
+        }
       }
       if (result.command === "error") throw new Error(result.errorText || "Aerie command failed");
       if (result.sessionId !== sessionId) throw new Error("Aerie terminal result belongs to an unexpected session");
-      if (input.existingRunId && result.runId !== input.existingRunId) {
+      if (
+        input.existingRunId &&
+        result.command !== "resend" &&
+        result.runId !== input.existingRunId
+      ) {
         throw new Error("Aerie resumed an unexpected Run");
       }
-      if (!input.existingRunId && acceptedRunId === "") {
+      if (result.command === "resend" && result.replacesRunId !== input.existingRunId) {
+        throw new Error("Aerie replacement Run does not link the expected predecessor");
+      }
+      if (result.command !== "resend" && result.replacesRunId !== undefined) {
+        throw new Error("Aerie returned unexpected replacement lineage for a normal Run");
+      }
+      if ((!input.existingRunId || result.command === "resend") && acceptedRunId === "") {
         throw new Error("Aerie returned a Run without a durable acceptance event");
       }
       if (acceptedRunId !== "" && result.runId !== acceptedRunId) {
@@ -298,6 +384,7 @@ export class AerieCodingRuntime implements CodingRuntimePort {
         resultText: result.resultText,
         errorText: result.errorText,
         childRuns,
+        ...(replacement === undefined ? {} : { replacement }),
       };
     });
   }
