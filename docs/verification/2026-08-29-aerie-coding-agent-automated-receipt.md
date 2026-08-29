@@ -16,7 +16,7 @@ task; that remains a separate deployment acceptance step.
 - VoxLoom implementation candidate:
   `7dbba8d3d4eff6220b15496d0fc4f7dd13dfb506`
 - Aerie unified CLI candidate:
-  `26ddd3a51af77ea9c708ad1ba0f333691f3a9f00`
+  `9dc5d63a9c09e4b5e130bf681a86ef26e658cf9f`
 - Flyclaw Runtime dependency:
   `57fa3886586a28446ba5f19d4901fd92a0acc0fe`
 - Bun: `1.3.14`
@@ -64,7 +64,7 @@ The compiled smoke ran from a source-free directory and proved:
 
 ```text
 bun run test
-370 passed, 0 failed
+372 passed, 0 failed
 
 bun run typecheck
 passed
@@ -83,7 +83,9 @@ bun test --timeout 300000 \
 
 The unified install test built the public CLI, installed it atomically into an
 isolated binary directory, confirmed it was a real executable rather than a
-symlink, and executed its machine-readable version command. Packaging tests
+symlink, and executed its machine-readable version and configuration commands.
+The latter is required to emit valid JSON and release the embedded Runtime
+worker within five seconds. Packaging tests
 also covered signed manifests, digest verification, tamper rejection,
 rollback, and isolation of Runtime data from uninstall.
 
