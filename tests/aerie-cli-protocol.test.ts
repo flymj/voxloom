@@ -109,4 +109,19 @@ describe("Aerie CLI protocol", () => {
     ].join("\n"))).toThrow("after terminal");
     expect(() => parseAerieTranscript(`${"x".repeat(70_000)}\n`)).toThrow("line");
   });
+
+  test("rejects contradictory ok flags and duplicate or mismatched acceptance identities", () => {
+    expect(() => parseAerieJsonLine(output("run.result", {
+      run_id: "run-1", session_id: "session-1", task_id: "task-1", status: "completed", exit_code: 0,
+    }, false))).toThrow("ok flag");
+    const accepted = event("run.accepted", {
+      run_id: "run-1", session_id: "session-1", task_id: "task-1", client_request_id: "request-1",
+    });
+    expect(() => parseAerieTranscript([accepted, accepted, output("run.result", {
+      run_id: "run-1", session_id: "session-1", task_id: "task-1", status: "completed", exit_code: 0,
+    })].join("\n"))).toThrow("acceptance");
+    expect(() => parseAerieTranscript([accepted, output("run.result", {
+      run_id: "run-2", session_id: "session-1", task_id: "task-1", status: "completed", exit_code: 0,
+    })].join("\n"))).toThrow("identity");
+  });
 });

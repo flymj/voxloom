@@ -41,6 +41,19 @@ function isAbsolutePath(value: string): boolean {
   return value.startsWith("/") || /^[A-Za-z]:\\/u.test(value) || value.startsWith("\\\\");
 }
 
+function truncateUtf8(value: string, maximumBytes: number): string {
+  if (Buffer.byteLength(value, "utf8") <= maximumBytes) return value;
+  let bytes = 0;
+  let result = "";
+  for (const codePoint of value) {
+    const size = Buffer.byteLength(codePoint, "utf8");
+    if (bytes + size > maximumBytes) break;
+    result += codePoint;
+    bytes += size;
+  }
+  return result;
+}
+
 export class PublicPathPolicy {
   readonly #roots: NormalizedRoot[];
   readonly #knownSecrets: readonly string[];
@@ -59,7 +72,7 @@ export class PublicPathPolicy {
       .replace(/file:\/\/(?=\/)/giu, "")
       .replace(/file:\/\/(?=[A-Za-z]:)/giu, "");
 
-    text = text.replace(/(["'`])((?:\/(?!\/)|[A-Za-z]:\\|\\\\).+?)\1/gu, (
+    text = text.replace(/(["'`])((?:\/+|[A-Za-z]:\\|\\\\).+?)\1/gu, (
       _match,
       quote: string,
       path: string,
@@ -77,7 +90,7 @@ export class PublicPathPolicy {
     text = text
       .replace(/\\\\[A-Za-z0-9._$-]+\\[^\s"'<>()[\]{}]+(?:\\[^\s"'<>()[\]{}]+)*/gu, HIDDEN_PATH)
       .replace(/\b[A-Za-z]:\\(?:[^\\\s"'<>()[\]{}]+\\)*[^\\\s"'<>()[\]{}]*/gu, HIDDEN_PATH)
-      .replace(/(^|[\s("'`=:\[>])\/(?!\/)(?:[^/\s"'<>()[\]{}:]+\/)*[^/\s"'<>()[\]{}:,]*/gmu,
+      .replace(/(^|[\s("'`=\[>]|:(?!\/\/))\/+(?:[^/\s"'<>()[\]{}:]+\/)*[^/\s"'<>()[\]{}:,]*/gmu,
         (_match, prefix: string) => `${prefix}${HIDDEN_PATH}`);
 
     text = redactSensitiveText(text, this.#knownSecrets)
@@ -85,10 +98,7 @@ export class PublicPathPolicy {
         /\b(token|secret|api[_ -]?key|password)(\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/giu,
         "$1$2[REDACTED]",
       );
-    if (Buffer.byteLength(text, "utf8") > MAX_PUBLIC_TEXT_BYTES) {
-      return Buffer.from(text, "utf8").subarray(0, MAX_PUBLIC_TEXT_BYTES).toString("utf8");
-    }
-    return text;
+    return truncateUtf8(text, MAX_PUBLIC_TEXT_BYTES);
   }
 
   sanitizeValue<T>(value: T): T {
@@ -98,7 +108,7 @@ export class PublicPathPolicy {
       if (candidate !== null && typeof candidate === "object") {
         return Object.fromEntries(
           Object.entries(candidate as Record<string, unknown>)
-            .map(([key, item]) => [key, visit(item)]),
+            .map(([key, item]) => [this.sanitize(key), visit(item)]),
         );
       }
       return candidate;

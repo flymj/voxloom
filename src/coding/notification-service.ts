@@ -17,6 +17,10 @@ import type {
   CodingTaskNotificationRecord,
   CodingTaskRecord,
 } from "./task-model.ts";
+import {
+  DEFAULT_PUBLIC_PATH_POLICY,
+  PublicPathPolicy,
+} from "../presentation/public-path-policy.ts";
 
 const DEFAULT_POLL_MS = 250;
 
@@ -71,9 +75,11 @@ export function materializeCodingTaskCompletionEffects(
       kind,
       state: "pending",
       attemptCount: 0,
-      content: kind === "completion_group"
-        ? groupCompletionContent(task)
-        : directCompletionContent(task),
+      content: DEFAULT_PUBLIC_PATH_POLICY.sanitize(
+        kind === "completion_group"
+          ? groupCompletionContent(task)
+          : directCompletionContent(task),
+      ),
       providerReceipt: "",
       lastError: "",
       revision: 1,
@@ -274,9 +280,13 @@ export class CodingNotificationScheduler {
       if (health.state !== "ready") {
         throw new ChannelSendError("transient", `channel ${health.state}`);
       }
+      const policy = pathPolicyForTask(this.#registry, task);
+      const message = legacyNotificationMessage(task, notification.targetKind);
+      const safeMessage = { ...message, text: policy.sanitize(message.text) };
+      policy.assertSafe(safeMessage.text);
       const receipt = await this.#channels.send(
         legacyNotificationTarget(task, notification.targetKind),
-        legacyNotificationMessage(task, notification.targetKind),
+        safeMessage,
       );
       store.transitionCodingTaskNotification({
         taskId: task.taskId,
@@ -403,11 +413,14 @@ async function deliverClaimedCodingTaskMessage(options: {
     if (health.state !== "ready") {
       throw new ChannelSendError("transient", `channel ${health.state}`);
     }
+    const policy = pathPolicyForTask(registry, task);
+    const safeContent = policy.sanitize(effect.content);
+    policy.assertSafe(safeContent);
     const receipt = await channels.send(
       messageEffectTarget(task, effect.kind),
       {
         format: effect.kind === "acceptance" ? "text" : "markdown",
-        text: effect.content,
+        text: safeContent,
       },
     );
     effect = store.transitionCodingTaskMessageEffect({
@@ -658,4 +671,16 @@ function retryDelay(attemptCount: number): number {
 
 function safeError(value: string): string {
   return value.replace(/[\r\n]/g, " ").slice(0, 500);
+}
+
+function pathPolicyForTask(
+  registry: Registry,
+  task: CodingTaskRecord,
+): PublicPathPolicy {
+  const workspace = registry.getCodingWorkspace(task.codingWorkspaceId);
+  return workspace === null
+    ? new PublicPathPolicy()
+    : new PublicPathPolicy({
+        roots: [{ path: workspace.rootPath, displayName: workspace.displayName }],
+      });
 }

@@ -134,6 +134,12 @@ function executionState(status: string, exitCode: number): AerieExecutionState {
   return "failed";
 }
 
+function requireEnvelopeOk(ok: boolean, exitCode: number): void {
+  if (ok !== (exitCode === 0)) {
+    throw protocolError("terminal ok flag contradicts its exit code");
+  }
+}
+
 function parseJson(line: string): unknown {
   try {
     return JSON.parse(line);
@@ -171,6 +177,7 @@ export function parseAerieJsonLine(line: string): AerieCliRecord {
   if (schema !== CLI_OUTPUT_SCHEMA) throw protocolError(`unsupported schema ${schema || "<missing>"}`);
   const envelope = outputEnvelopeSchema.parse(parsed);
   if (envelope.type === "session.created") {
+    if (!envelope.ok) throw protocolError("session.created ok flag must be true");
     const data = sessionCreatedDataSchema.parse(envelope.data);
     return {
       kind: "session_created",
@@ -182,6 +189,7 @@ export function parseAerieJsonLine(line: string): AerieCliRecord {
   }
   if (envelope.type === "run.result") {
     const data = runResultDataSchema.parse(envelope.data);
+    requireEnvelopeOk(envelope.ok, data.exit_code);
     return {
       kind: "terminal",
       command: "run",
@@ -198,6 +206,7 @@ export function parseAerieJsonLine(line: string): AerieCliRecord {
   }
   if (envelope.type === "resume.result") {
     const data = resumeResultDataSchema.parse(envelope.data);
+    requireEnvelopeOk(envelope.ok, data.exit_code);
     const run = data.run;
     const status = run?.status ?? (data.exit_code === 0 ? "completed" : "failed");
     return {
@@ -216,6 +225,7 @@ export function parseAerieJsonLine(line: string): AerieCliRecord {
   }
   if (envelope.type === "cancel.result") {
     const data = cancelResultDataSchema.parse(envelope.data);
+    requireEnvelopeOk(envelope.ok, data.exit_code);
     return {
       kind: "terminal",
       command: "cancel",
@@ -232,6 +242,7 @@ export function parseAerieJsonLine(line: string): AerieCliRecord {
   }
   if (envelope.type === "error") {
     const data = errorDataSchema.parse(envelope.data);
+    requireEnvelopeOk(envelope.ok, data.exit_code);
     return {
       kind: "terminal",
       command: "error",
@@ -259,10 +270,24 @@ export function parseAerieTranscript(stdout: string): AerieCliRecord[] {
 export class AerieTranscriptParser {
   readonly #records: AerieCliRecord[] = [];
   #terminalSeen = false;
+  #accepted: Extract<AerieCliRecord, { kind: "accepted" }> | null = null;
 
   push(line: string): AerieCliRecord {
     if (this.#terminalSeen) throw protocolError("output appeared after terminal envelope");
     const record = parseAerieJsonLine(line);
+    if (record.kind === "accepted") {
+      if (this.#accepted !== null) throw protocolError("duplicate durable acceptance event");
+      this.#accepted = record;
+    }
+    if (record.kind === "terminal" && record.command === "run" && this.#accepted !== null) {
+      if (
+        record.runId !== this.#accepted.runId ||
+        record.sessionId !== this.#accepted.sessionId ||
+        record.taskId !== this.#accepted.taskId
+      ) {
+        throw protocolError("terminal Run identity differs from durable acceptance");
+      }
+    }
     this.#records.push(record);
     if (record.kind === "session_created" || record.kind === "terminal") {
       this.#terminalSeen = true;

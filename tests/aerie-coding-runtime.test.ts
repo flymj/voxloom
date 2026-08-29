@@ -1,7 +1,11 @@
 import { describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import {
   AerieCodingRuntime,
+  AerieRetryableError,
 } from "../src/aerie/aerie-coding-runtime.ts";
 import { AerieExecutionLease } from "../src/aerie/execution-lease.ts";
 import type {
@@ -108,6 +112,69 @@ describe("Aerie execution lease", () => {
     await expect(lease.run("identity-1", async () => { throw new Error("boom"); })).rejects.toThrow("boom");
     await expect(lease.run("identity-1", async () => "released")).resolves.toBe("released");
   });
+
+  test("serializes separate lease instances inside one process", async () => {
+    const root = mkdtempSync(join(tmpdir(), "voxloom-aerie-lease-"));
+    const lockFile = join(root, "executor.lock");
+    const firstLease = new AerieExecutionLease({ lockFile });
+    const secondLease = new AerieExecutionLease({ lockFile });
+    const order: string[] = [];
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    try {
+      const first = firstLease.run("identity-1", async () => {
+        order.push("first:start");
+        await firstGate;
+        order.push("first:end");
+      });
+      while (order.length === 0) await new Promise((resolve) => setTimeout(resolve, 1));
+      const second = secondLease.run("identity-1", async () => { order.push("second"); });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(order).toEqual(["first:start"]);
+      releaseFirst();
+      await Promise.all([first, second]);
+      expect(order).toEqual(["first:start", "first:end", "second"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("serializes independent processes through SQLite locking", async () => {
+    const root = mkdtempSync(join(tmpdir(), "voxloom-aerie-process-lease-"));
+    const lockFile = join(root, "executor.sqlite");
+    const eventsFile = join(root, "events.log");
+    const worker = join(import.meta.dir, "fixtures/aerie-lease-worker.ts");
+    const spawnWorker = (label: string, holdMs: number) => Bun.spawn([
+      process.execPath,
+      worker,
+      lockFile,
+      eventsFile,
+      label,
+      String(holdMs),
+    ], { stdout: "pipe", stderr: "pipe" });
+    try {
+      const first = spawnWorker("first", 250);
+      const deadline = Date.now() + 2_000;
+      while (
+        (!existsSync(eventsFile) || !readFileSync(eventsFile, "utf8").includes("first:start")) &&
+        Date.now() < deadline
+      ) await new Promise((resolve) => setTimeout(resolve, 5));
+      expect(readFileSync(eventsFile, "utf8")).toContain("first:start");
+      const second = spawnWorker("second", 1);
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(readFileSync(eventsFile, "utf8").trim().split("\n")).toEqual(["first:start"]);
+      expect(await first.exited).toBe(0);
+      expect(await second.exited).toBe(0);
+      expect(readFileSync(eventsFile, "utf8").trim().split("\n")).toEqual([
+        "first:start",
+        "first:end",
+        "second:start",
+        "second:end",
+      ]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("Aerie coding Runtime adapter", () => {
@@ -163,6 +230,22 @@ describe("Aerie coding Runtime adapter", () => {
     expect(process.calls[1]?.args).toContain("full_access");
   });
 
+  test("forwards Runtime wall-clock and effect ceilings", async () => {
+    const process = new ScriptedProcess([
+      [sessionRecord("full_access")],
+      [acceptedRecord(), terminalRecord()],
+    ]);
+    const runtime = new AerieCodingRuntime({ process, dataIdentity: "identity-1", dataDir: "/aerie-data" });
+    await runtime.runCodingTask(input({
+      requiresWrite: true,
+      limits: { max_wall_seconds: 90, max_effects: 12 },
+    }) as never);
+    expect(process.calls[1]?.args).toEqual(expect.arrayContaining([
+      "--max-wall-seconds", "90", "--max-effects", "12",
+    ]));
+    expect(process.calls[1]?.timeoutMs).toBe(100_000);
+  });
+
   test("recovers with an existing session or Run without duplicating durable work", async () => {
     const uncertain = new ScriptedProcess([[acceptedRecord(), terminalRecord("partial")]]);
     const runtime = new AerieCodingRuntime({ process: uncertain, dataIdentity: "identity-1", dataDir: "/aerie-data" });
@@ -190,5 +273,41 @@ describe("Aerie coding Runtime adapter", () => {
     const runtime = new AerieCodingRuntime({ process, dataIdentity: "identity-1", dataDir: "/aerie-data" });
     await runtime.cancelCodingTask({ runtimeRunId: "run-1", operationId: "cancel-1" });
     expect(process.calls[0]?.args).toEqual(["cancel", "run-1", "--json"]);
+  });
+
+  test("interrupts an active follower before issuing durable cancellation", async () => {
+    let accepted!: () => void;
+    const acceptedGate = new Promise<void>((resolve) => { accepted = resolve; });
+    let aborted = false;
+    const process: AerieProcessPort = {
+      execute: async (command) => {
+        if (command.args[0] === "run") {
+          await command.onRecord?.(acceptedRecord());
+          accepted();
+          await new Promise<void>((_resolve, reject) => {
+            command.signal?.addEventListener("abort", () => {
+              aborted = true;
+              reject(new Error("active follower aborted"));
+            }, { once: true });
+          });
+        }
+        const cancelled = { ...terminalRecord("cancelled"), command: "cancel" as const };
+        return { records: [cancelled], exitCode: 130, stderr: "" };
+      },
+    };
+    const runtime = new AerieCodingRuntime({ process, dataIdentity: "identity-1", dataDir: "/aerie-data" });
+    const running = runtime.runCodingTask(input({ existingSessionId: "session-1" }) as never);
+    await acceptedGate;
+    await runtime.cancelCodingTask({ runtimeRunId: "run-1", operationId: "cancel-1" });
+    expect(aborted).toBe(true);
+    await expect(running).rejects.toThrow("active follower aborted");
+  });
+
+  test("keeps temporary executor outcomes retryable with the same durable identity", async () => {
+    const temporary = { ...terminalRecord("failed"), state: "temporary" as const, exitCode: 75 };
+    const process = new ScriptedProcess([[acceptedRecord(), temporary]]);
+    const runtime = new AerieCodingRuntime({ process, dataIdentity: "identity-1", dataDir: "/aerie-data" });
+    await expect(runtime.runCodingTask(input({ existingSessionId: "session-1" }) as never))
+      .rejects.toBeInstanceOf(AerieRetryableError);
   });
 });

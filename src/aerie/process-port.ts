@@ -2,6 +2,24 @@ import { AerieTranscriptParser, type AerieCliRecord } from "./cli-protocol.ts";
 
 const DEFAULT_TIMEOUT_MS = 30 * 60 * 1_000;
 const DEFAULT_OUTPUT_LIMIT = 1024 * 1024;
+const DEFAULT_TERMINATION_GRACE_MS = 2_000;
+const AMBIENT_ENV_ALLOWLIST = [
+  "HOME",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "LOGNAME",
+  "NO_PROXY",
+  "PATH",
+  "SHELL",
+  "SSH_AUTH_SOCK",
+  "SSL_CERT_DIR",
+  "SSL_CERT_FILE",
+  "TEMP",
+  "TMP",
+  "TMPDIR",
+  "USER",
+] as const;
 
 export interface AerieProcessInput {
   args: string[];
@@ -37,6 +55,16 @@ export interface BunAerieProcessPortOptions {
   binary: string;
   environment?: Record<string, string>;
   outputLimitBytes?: number;
+  terminationGraceMs?: number;
+}
+
+function allowedAmbientEnvironment(): Record<string, string> {
+  return Object.fromEntries(
+    AMBIENT_ENV_ALLOWLIST.flatMap((name) => {
+      const value = process.env[name];
+      return value === undefined ? [] : [[name, value]];
+    }),
+  );
 }
 
 async function readBounded(
@@ -121,11 +149,16 @@ export class BunAerieProcessPort implements AerieProcessPort {
   readonly #binary: string;
   readonly #environment: Record<string, string>;
   readonly #outputLimitBytes: number;
+  readonly #terminationGraceMs: number;
 
   constructor(options: BunAerieProcessPortOptions) {
     this.#binary = options.binary;
     this.#environment = options.environment ?? {};
     this.#outputLimitBytes = options.outputLimitBytes ?? DEFAULT_OUTPUT_LIMIT;
+    this.#terminationGraceMs = options.terminationGraceMs ?? DEFAULT_TERMINATION_GRACE_MS;
+    if (!Number.isSafeInteger(this.#terminationGraceMs) || this.#terminationGraceMs < 1) {
+      throw new Error("Aerie termination grace must be a positive integer");
+    }
   }
 
   async execute(input: AerieProcessInput): Promise<AerieProcessResult> {
@@ -136,29 +169,44 @@ export class BunAerieProcessPort implements AerieProcessPort {
     const child = Bun.spawn({
       cmd: [this.#binary, ...input.args],
       cwd: input.cwd,
-      env: { ...process.env, ...this.#environment, ...input.environment },
+      env: { ...allowedAmbientEnvironment(), ...this.#environment, ...input.environment },
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
+      detached: process.platform !== "win32",
     });
     let timedOut = false;
     let aborted = false;
-    const kill = () => {
-      try { child.kill("SIGTERM"); } catch {}
+    let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
+    const signalChild = (signal: "SIGTERM" | "SIGKILL") => {
+      if (process.platform !== "win32" && child.pid > 0) {
+        try {
+          process.kill(-child.pid, signal);
+          return;
+        } catch {}
+      }
+      try { child.kill(signal); } catch {}
+    };
+    const terminate = () => {
+      signalChild("SIGTERM");
+      if (forceKillTimer === undefined) {
+        forceKillTimer = setTimeout(() => signalChild("SIGKILL"), this.#terminationGraceMs);
+        forceKillTimer.unref?.();
+      }
     };
     const timer = setTimeout(() => {
       timedOut = true;
-      kill();
+      terminate();
     }, timeoutMs);
     const onAbort = () => {
       aborted = true;
-      kill();
+      terminate();
     };
     input.signal?.addEventListener("abort", onAbort, { once: true });
     try {
       child.stdin.write(input.stdin);
       child.stdin.end();
-      const overflow = () => kill();
+      const overflow = () => terminate();
       let records: AerieCliRecord[];
       let stderr: string;
       let exitCode: number;
@@ -174,7 +222,7 @@ export class BunAerieProcessPort implements AerieProcessPort {
           child.exited,
         ]);
       } catch (error) {
-        kill();
+        terminate();
         await child.exited.catch(() => {});
         if (timedOut) {
           throw new AerieProcessError("aerie_process_timeout", "Aerie process exceeded its wall-clock deadline");
@@ -197,6 +245,7 @@ export class BunAerieProcessPort implements AerieProcessPort {
       };
     } finally {
       clearTimeout(timer);
+      if (forceKillTimer !== undefined) clearTimeout(forceKillTimer);
       input.signal?.removeEventListener("abort", onAbort);
     }
   }

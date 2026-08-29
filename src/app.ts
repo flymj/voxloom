@@ -1,7 +1,6 @@
 import type { ChannelHealth } from "./channels/contracts.ts";
-import { createHash } from "node:crypto";
-import { accessSync, constants, mkdirSync, readFileSync, realpathSync } from "node:fs";
-import { isAbsolute } from "node:path";
+import { accessSync, constants, mkdirSync, realpathSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
 import { DingTalkAdapter } from "./channels/dingtalk/adapter.ts";
 import { FeishuAdapter } from "./channels/feishu/adapter.ts";
 import { ChannelRouter } from "./channels/router.ts";
@@ -19,7 +18,9 @@ import { CodingNotificationScheduler } from "./coding/notification-service.ts";
 import { RuntimeHost } from "./runtime/runtime-host.ts";
 import type { CodingRuntimePort } from "./runtime/coding-task-runtime.ts";
 import { AerieCodingRuntime } from "./aerie/aerie-coding-runtime.ts";
+import { AerieExecutionLease } from "./aerie/execution-lease.ts";
 import { BunAerieProcessPort } from "./aerie/process-port.ts";
+import { inspectAerieReadiness } from "./aerie/readiness.ts";
 import { CredentialStore } from "./secrets/credential-store.ts";
 import { Registry } from "./storage/registry.ts";
 import { WorkspaceManager } from "./workspaces/workspace-manager.ts";
@@ -47,24 +48,20 @@ function resolveAerieBinary(paths: VoxLoomPaths, required: boolean): string | nu
   }
 }
 
-function aerieExecutorIdentity(paths: VoxLoomPaths, required: boolean): string {
-  const binary = resolveAerieBinary(paths, required);
-  const digest = createHash("sha256");
-  if (binary === null) digest.update(`unresolved:${paths.aerieBinary}`, "utf8");
-  else digest.update(readFileSync(binary));
-  return `sha256:${digest.digest("hex")}`;
-}
-
-function createAerieRuntime(paths: VoxLoomPaths, required: boolean): AerieCodingRuntime {
+function createAerieRuntime(
+  paths: VoxLoomPaths,
+  required: boolean,
+  dataIdentity: string,
+): AerieCodingRuntime {
   const binary = resolveAerieBinary(paths, required) ?? paths.aerieBinary;
   mkdirSync(paths.aerieDataDir, { recursive: true, mode: 0o700 });
-  const dataIdentity = `sha256:${createHash("sha256")
-    .update(realpathSync(paths.aerieDataDir), "utf8")
-    .digest("hex")}`;
   return new AerieCodingRuntime({
     process: new BunAerieProcessPort({ binary }),
     dataIdentity,
     dataDir: paths.aerieDataDir,
+    lease: new AerieExecutionLease({
+      lockFile: join(paths.aerieDataDir, ".voxloom-executor-lease.sqlite"),
+    }),
   });
 }
 
@@ -223,11 +220,23 @@ export class AppHost {
       const aerieRequired =
         unfinishedAerieTasks || (paths.codingExecutor === "aerie" && codingConfigured);
       const shouldCreateAerie = paths.codingExecutor === "aerie" || unfinishedAerieTasks;
+      const aerieReadiness = shouldCreateAerie
+        ? await inspectAerieReadiness(paths, registry)
+        : null;
+      if (aerieRequired && aerieReadiness?.status !== "ready") {
+        throw new Error(
+          aerieReadiness?.issues[0] ?? "Aerie coding executor failed its strict readiness probe",
+        );
+      }
       const aerieRuntime: CodingRuntimePort | null = shouldCreateAerie
-        ? createAerieRuntime(paths, aerieRequired)
+        ? createAerieRuntime(
+            paths,
+            aerieRequired,
+            aerieReadiness?.dataIdentity || `unused:${paths.aerieDataDir}`,
+          )
         : null;
       const aerieIdentity = shouldCreateAerie
-        ? aerieExecutorIdentity(paths, aerieRequired)
+        ? aerieReadiness?.identity ?? ""
         : "";
       const executorIdentity = paths.codingExecutor === "runtime"
         ? "runtime"

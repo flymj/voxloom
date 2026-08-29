@@ -617,12 +617,12 @@ test("protocol-v2 completion effects fail independently without changing task re
   });
 });
 
-test("protocol-v2 group completion sanitizes textual attribution", () => {
+test("protocol-v2 group completion sanitizes textual attribution and local paths", () => {
   const value = fixture("group-a");
   const accepted = value.registry.acceptEvent({
     ...value.inbox.event,
     transportEventId: "event-malicious-name",
-    senderDisplayName: "Bad@\r\nName",
+    senderDisplayName: "Bad@\r\nName /Users/operator/private-repository",
     occurredAt: 12,
     receivedAt: 13,
   });
@@ -650,9 +650,10 @@ test("protocol-v2 group completion sanitizes textual attribution", () => {
   const firstLine = store
     .getCodingTaskMessageEffect(task.taskId, "completion_group")!
     .content.split("\n")[0]!;
-  expect(firstLine).toBe("Bad Name 发起的编程任务已完成。");
+  expect(firstLine).toBe("Bad Name [本地路径已隐藏] 发起的编程任务已完成。");
   expect(firstLine).not.toContain("@");
   expect(firstLine).not.toContain("\r");
+  expect(firstLine).not.toContain("/Users/operator");
 });
 
 test("protocol-v2 completion messages render only the public projection", () => {

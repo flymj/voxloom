@@ -190,9 +190,11 @@ test("doctor reports a verified Aerie coding executor without exposing its path"
     binary,
     `#!/bin/sh
 if [ "$1" = "version" ]; then
-  printf '%s\\n' '{"schema_version":"aerie.cli.output.v1","ok":true,"type":"version.result","data":{"cli":"0.1.8","runtime_contract":"flyclaw.coding.v3"}}'
+  printf '%s\\n' '{"schema_version":"aerie.cli.output.v1","ok":true,"type":"version.result","data":{"cli":"0.1.8","runtime_contract":"flyclaw.coding.v3","runtime_build_id":"fixture-runtime-build","coding_pack_digest":"sha256:${"a".repeat(64)}","runtime_transport":"in-process"}}'
 elif [ "$1" = "config" ]; then
   printf '%s\\n' '{"schema_version":"aerie.cli.output.v1","ok":true,"type":"config.show","data":{"config":{},"models":[{"model_id":"fixture:model"}],"skill_roots":[]}}'
+elif [ "$1" = "--check-in-process-runtime" ]; then
+  printf '%s\\n' '{"ok":true,"result":{"transport":"in-process","activation_id":"sha256:${"b".repeat(64)}","runtime_build_id":"fixture-runtime-build","runtime_version":"0.0.1","agent_pack_id":"aerie.coding","agent_pack_digest":"sha256:${"a".repeat(64)}","coding_contract":"flyclaw.coding.v3","pid":42,"data_identity":"${"c".repeat(64)}"}}'
 else
   exit 64
 fi

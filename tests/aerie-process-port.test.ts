@@ -8,6 +8,7 @@ import type { AerieCliRecord } from "../src/aerie/cli-protocol.ts";
 
 const roots: string[] = [];
 afterEach(() => {
+  delete process.env.VOXLOOM_PRIVATE_SENTINEL;
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
@@ -38,9 +39,19 @@ if (args.includes("stream")) {
   }) + "\\n")
 } else if (args.includes("hang")) {
   setInterval(() => {}, 1000)
+} else if (args.includes("hang-hard")) {
+  await Bun.write(process.env.PID_PATH, String(process.pid))
+  process.on("SIGTERM", () => {})
+  setInterval(() => {}, 1000)
 } else {
   const stdin = await new Response(Bun.stdin.stream()).text()
-  await Bun.write(process.env.RECORD_PATH, JSON.stringify({ args, cwd: process.cwd(), stdin, data: process.env.VIBE_CODING_RUNTIME_DATA_DIR }))
+  await Bun.write(process.env.RECORD_PATH, JSON.stringify({
+    args,
+    cwd: process.cwd(),
+    stdin,
+    data: process.env.VIBE_CODING_RUNTIME_DATA_DIR,
+    ambientSecret: process.env.VOXLOOM_PRIVATE_SENTINEL || "",
+  }))
   process.stdout.write(JSON.stringify({
     schema_version: "aerie.cli.output.v1",
     ok: true,
@@ -56,6 +67,7 @@ if (args.includes("stream")) {
 describe("Bun Aerie process port", () => {
   test("keeps prompt on stdin and repository root only in cwd", async () => {
     const item = fixture();
+    process.env.VOXLOOM_PRIVATE_SENTINEL = "must-not-cross-process-boundary";
     const port = new BunAerieProcessPort({ binary: item.executable });
     const result = await port.execute({
       args: ["session", "create", "--model", "fixture:model", "--json"],
@@ -76,6 +88,8 @@ describe("Bun Aerie process port", () => {
     expect(recorded.stdin).toBe("private task prompt");
     expect(recorded.cwd).toBe(realpathSync(item.project));
     expect(recorded.data).toBe(item.dataDir);
+    expect(recorded.ambientSecret).toBe("");
+    delete process.env.VOXLOOM_PRIVATE_SENTINEL;
   });
 
   test("terminates a command that exceeds its wall-clock deadline", async () => {
@@ -88,6 +102,21 @@ describe("Bun Aerie process port", () => {
       stdin: "",
       timeoutMs: 50,
     })).rejects.toMatchObject({ code: "aerie_process_timeout" });
+  });
+
+  test("escalates from SIGTERM to SIGKILL and reaps an uncooperative child", async () => {
+    const item = fixture();
+    const pidPath = join(item.dataDir, "hard.pid");
+    const port = new BunAerieProcessPort({ binary: item.executable, terminationGraceMs: 20 });
+    await expect(port.execute({
+      args: ["hang-hard"],
+      cwd: item.project,
+      environment: { PID_PATH: pidPath },
+      stdin: "",
+      timeoutMs: 1_000,
+    })).rejects.toMatchObject({ code: "aerie_process_timeout" });
+    const pid = Number(readFileSync(pidPath, "utf8"));
+    expect(() => process.kill(pid, 0)).toThrow();
   });
 
   test("delivers accepted records before the child emits its terminal result", async () => {

@@ -25,6 +25,9 @@ const CODING_ONLY_CLARIFICATION =
   "这个 Agent 当前只启用了编程能力。请把需求描述成明确的编程任务，例如在已绑定代码仓中完成修改、检查或测试。";
 const CODING_WORKSPACE_UNAVAILABLE =
   "我判断这是一个编程任务，但当前会话还没有绑定可用的代码工作区。请管理员完成绑定后再试。";
+const CODING_INTENT_CONFIDENCE_THRESHOLD = 0.8;
+const CODING_INTENT_CLARIFICATION =
+  "我还不能确定你的意思。请确认一下：是否需要我检查并修改代码仓库？如果是，也请补充期望结果。";
 
 export interface IntentPreviewPort {
   resolveIntent(input: {
@@ -129,6 +132,9 @@ export class IntakeRouter {
       return assistant
         ? { kind: "assistant" }
         : { kind: "refusal", message: CODING_ONLY_CLARIFICATION };
+    }
+    if (preview.confidence < CODING_INTENT_CONFIDENCE_THRESHOLD) {
+      return { kind: "clarification", message: CODING_INTENT_CLARIFICATION };
     }
     if (!coding) {
       throw new Error("Runtime selected a capability the Agent does not grant");

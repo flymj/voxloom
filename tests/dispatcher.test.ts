@@ -760,6 +760,32 @@ test("coding task preparation may ask one clarification without creating work", 
   expect(fixture.channel.sent[0]?.message.text).toBe("需要修改哪个登录入口？");
 });
 
+test("low-confidence coding intent asks for clarification before task admission", async () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind(
+    "group-a",
+    "Builder",
+    "Build and verify",
+    { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+  );
+  fixture.runtime.intentPreview = {
+    selectedCapability: "coding",
+    intent: "change",
+    workflow: "implementation",
+    confidence: 0.79,
+    requiresWrite: true,
+  };
+  fixture.acceptMention("group-a", "event-low-confidence", "这个好像有点问题");
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  expect(fixture.runtime.prepareCalls).toHaveLength(0);
+  expect(
+    fixture.workspaceManager.open(installation).listCodingTasks(),
+  ).toHaveLength(0);
+  expect(fixture.channel.sent[0]?.message.text).toContain("是否需要我检查并修改代码仓库");
+});
+
 test("capability routing asks for coding work when a coding-only Agent sees chat", async () => {
   const fixture = makeDispatchFixture();
   const installation = fixture.bind(

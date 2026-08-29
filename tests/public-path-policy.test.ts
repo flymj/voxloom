@@ -37,15 +37,32 @@ describe("public path policy", () => {
   test("sanitizes structured values recursively and removes terminal controls", () => {
     expect(policy.sanitizeValue({
       path: "/Users/fly/work/project/test/a.ts",
+      "/private/key/path": "value",
       nested: ["at /opt/service/index.js\u001b[31m", "relative/file.ts"],
-    })).toEqual({
+    } as Record<string, unknown>)).toEqual({
       path: "test/a.ts",
+      "[本地路径已隐藏]": "value",
       nested: ["at [本地路径已隐藏]", "relative/file.ts"],
     });
     expect(() => policy.assertSafe("/home/user/private.txt")).toThrow(
       "unsafe local path",
     );
     expect(() => policy.assertSafe("relative/file.ts")).not.toThrow();
+  });
+
+  test("hides multi-slash POSIX paths without damaging web URLs", () => {
+    const output = policy.sanitize(
+      "private //tmp/private/worktree/src/a.ts and https://example.com//docs",
+    );
+    expect(output).toContain("[本地路径已隐藏]");
+    expect(output).not.toContain("//tmp/private");
+    expect(output).toContain("https://example.com//docs");
+  });
+
+  test("truncates long Unicode output only at code-point boundaries", () => {
+    const output = policy.sanitize("你".repeat(200_000));
+    expect(Buffer.byteLength(output, "utf8")).toBeLessThanOrEqual(512 * 1024);
+    expect(output.endsWith("�")).toBe(false);
   });
 });
 
