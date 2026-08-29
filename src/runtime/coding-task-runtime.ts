@@ -21,6 +21,10 @@ export interface CodingRuntimeTaskInput {
   modelId: string;
   message: string;
   limits: CodingRuntimeLimits;
+  requiresWrite?: boolean;
+  existingSessionId?: string;
+  existingRunId?: string;
+  onSessionPrepared?: (runtimeSessionId: string) => Promise<void>;
   onStarted?: (input: {
     runtimeSessionId: string;
     runtimeRunId: string;
@@ -33,7 +37,7 @@ export interface CodingRuntimeTaskResult {
   runtimeSessionId: string;
   runtimeRunId: string;
   runtimeTaskId: string;
-  status: "completed" | "failed";
+  status: "completed" | "waiting" | "partial" | "failed" | "cancelled";
   resultText: string;
   errorText: string;
   childRuns: CodingRuntimeChild[];

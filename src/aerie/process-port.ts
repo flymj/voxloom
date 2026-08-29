@@ -1,4 +1,4 @@
-import { parseAerieTranscript, type AerieCliRecord } from "./cli-protocol.ts";
+import { AerieTranscriptParser, type AerieCliRecord } from "./cli-protocol.ts";
 
 const DEFAULT_TIMEOUT_MS = 30 * 60 * 1_000;
 const DEFAULT_OUTPUT_LIMIT = 1024 * 1024;
@@ -10,6 +10,7 @@ export interface AerieProcessInput {
   stdin: string;
   signal?: AbortSignal;
   timeoutMs?: number;
+  onRecord?: (record: AerieCliRecord) => Promise<void>;
 }
 
 export interface AerieProcessResult {
@@ -69,6 +70,53 @@ async function readBounded(
   return new TextDecoder().decode(combined);
 }
 
+async function readStdoutRecords(
+  stream: ReadableStream<Uint8Array>,
+  limit: number,
+  overflow: () => void,
+  onRecord: ((record: AerieCliRecord) => Promise<void>) | undefined,
+): Promise<AerieCliRecord[]> {
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  const parser = new AerieTranscriptParser();
+  let buffered = "";
+  let size = 0;
+  const deliver = async (line: string) => {
+    const normalized = line.endsWith("\r") ? line.slice(0, -1) : line;
+    if (normalized === "") return;
+    const record = parser.push(normalized);
+    await onRecord?.(record);
+  };
+  try {
+    while (true) {
+      const item = await reader.read();
+      if (item.done) break;
+      size += item.value.byteLength;
+      if (size > limit) {
+        overflow();
+        throw new AerieProcessError("aerie_output_overflow", "Aerie process output exceeded its bounded buffer");
+      }
+      buffered += decoder.decode(item.value, { stream: true });
+      while (true) {
+        const newline = buffered.indexOf("\n");
+        if (newline < 0) break;
+        const line = buffered.slice(0, newline);
+        buffered = buffered.slice(newline + 1);
+        await deliver(line);
+      }
+      if (Buffer.byteLength(buffered, "utf8") > 64 * 1024) {
+        overflow();
+        throw new AerieProcessError("aerie_output_overflow", "Aerie process emitted an overlong JSONL line");
+      }
+    }
+    buffered += decoder.decode();
+    if (buffered !== "") await deliver(buffered);
+    return parser.finish();
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 export class BunAerieProcessPort implements AerieProcessPort {
   readonly #binary: string;
   readonly #environment: Record<string, string>;
@@ -111,11 +159,31 @@ export class BunAerieProcessPort implements AerieProcessPort {
       child.stdin.write(input.stdin);
       child.stdin.end();
       const overflow = () => kill();
-      const [stdout, stderr, exitCode] = await Promise.all([
-        readBounded(child.stdout, this.#outputLimitBytes, overflow),
-        readBounded(child.stderr, this.#outputLimitBytes, overflow),
-        child.exited,
-      ]);
+      let records: AerieCliRecord[];
+      let stderr: string;
+      let exitCode: number;
+      try {
+        [records, stderr, exitCode] = await Promise.all([
+          readStdoutRecords(
+            child.stdout,
+            this.#outputLimitBytes,
+            overflow,
+            input.onRecord,
+          ),
+          readBounded(child.stderr, this.#outputLimitBytes, overflow),
+          child.exited,
+        ]);
+      } catch (error) {
+        kill();
+        await child.exited.catch(() => {});
+        if (timedOut) {
+          throw new AerieProcessError("aerie_process_timeout", "Aerie process exceeded its wall-clock deadline");
+        }
+        if (aborted || input.signal?.aborted) {
+          throw new AerieProcessError("aerie_process_aborted", "Aerie process was aborted");
+        }
+        throw error;
+      }
       if (timedOut) {
         throw new AerieProcessError("aerie_process_timeout", "Aerie process exceeded its wall-clock deadline");
       }
@@ -123,7 +191,7 @@ export class BunAerieProcessPort implements AerieProcessPort {
         throw new AerieProcessError("aerie_process_aborted", "Aerie process was aborted");
       }
       return {
-        records: parseAerieTranscript(stdout),
+        records,
         exitCode,
         stderr,
       };

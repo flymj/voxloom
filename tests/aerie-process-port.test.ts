@@ -21,7 +21,21 @@ function fixture() {
   mkdirSync(dataDir);
   writeFileSync(executable, `#!/usr/bin/env bun
 const args = process.argv.slice(2)
-if (args.includes("hang")) {
+if (args.includes("stream")) {
+  const { existsSync } = await import("node:fs")
+  process.stdout.write(JSON.stringify({
+    schema_version: "aerie.cli.event.v1",
+    type: "run.accepted",
+    data: { run_id: "run-1", session_id: "session-1", task_id: "task-1", client_request_id: "request-1" },
+  }) + "\\n")
+  while (!existsSync(process.env.ACK_FILE)) await Bun.sleep(5)
+  process.stdout.write(JSON.stringify({
+    schema_version: "aerie.cli.output.v1",
+    ok: true,
+    type: "run.result",
+    data: { run_id: "run-1", session_id: "session-1", task_id: "task-1", status: "completed", exit_code: 0 },
+  }) + "\\n")
+} else if (args.includes("hang")) {
   setInterval(() => {}, 1000)
 } else {
   const stdin = await new Response(Bun.stdin.stream()).text()
@@ -73,5 +87,25 @@ describe("Bun Aerie process port", () => {
       stdin: "",
       timeoutMs: 50,
     })).rejects.toMatchObject({ code: "aerie_process_timeout" });
+  });
+
+  test("delivers accepted records before the child emits its terminal result", async () => {
+    const item = fixture();
+    const acknowledgement = join(item.dataDir, "accepted.persisted");
+    const observed: string[] = [];
+    const port = new BunAerieProcessPort({ binary: item.executable });
+    const result = await port.execute({
+      args: ["stream"],
+      cwd: item.project,
+      environment: { ACK_FILE: acknowledgement },
+      stdin: "",
+      timeoutMs: 1_000,
+      onRecord: async (record) => {
+        observed.push(record.kind);
+        if (record.kind === "accepted") writeFileSync(acknowledgement, "persisted");
+      },
+    });
+    expect(observed).toEqual(["accepted", "terminal"]);
+    expect(result.records.map((record) => record.kind)).toEqual(observed);
   });
 });

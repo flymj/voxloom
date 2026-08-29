@@ -251,15 +251,27 @@ export function parseAerieJsonLine(line: string): AerieCliRecord {
 
 export function parseAerieTranscript(stdout: string): AerieCliRecord[] {
   const lines = stdout.split(/\r?\n/).filter((line) => line !== "");
-  if (lines.length === 0) throw protocolError("stdout contains no terminal envelope");
-  const records: AerieCliRecord[] = [];
-  let terminalSeen = false;
-  for (const line of lines) {
-    if (terminalSeen) throw protocolError("output appeared after terminal envelope");
+  const parser = new AerieTranscriptParser();
+  for (const line of lines) parser.push(line);
+  return parser.finish();
+}
+
+export class AerieTranscriptParser {
+  readonly #records: AerieCliRecord[] = [];
+  #terminalSeen = false;
+
+  push(line: string): AerieCliRecord {
+    if (this.#terminalSeen) throw protocolError("output appeared after terminal envelope");
     const record = parseAerieJsonLine(line);
-    records.push(record);
-    if (record.kind === "session_created" || record.kind === "terminal") terminalSeen = true;
+    this.#records.push(record);
+    if (record.kind === "session_created" || record.kind === "terminal") {
+      this.#terminalSeen = true;
+    }
+    return record;
   }
-  if (!terminalSeen) throw protocolError("stdout contains no terminal envelope");
-  return records;
+
+  finish(): AerieCliRecord[] {
+    if (!this.#terminalSeen) throw protocolError("stdout contains no terminal envelope");
+    return [...this.#records];
+  }
 }
