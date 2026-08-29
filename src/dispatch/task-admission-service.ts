@@ -1,6 +1,10 @@
 import { z } from "zod";
 
 import type { CodingTaskBrief } from "../coding/task-model.ts";
+import {
+  DEFAULT_PUBLIC_PATH_POLICY,
+  type PublicPathPolicy,
+} from "../presentation/public-path-policy.ts";
 
 const boundedText = (maximum: number) =>
   z
@@ -52,12 +56,14 @@ export interface CodingTaskPreparationPort {
 
 export class TaskAdmissionService {
   readonly #timeoutMs: number;
+  readonly #pathPolicy: PublicPathPolicy;
 
   constructor(
     private readonly preparation: CodingTaskPreparationPort,
-    options: { timeoutMs?: number } = {},
+    options: { timeoutMs?: number; pathPolicy?: PublicPathPolicy } = {},
   ) {
     this.#timeoutMs = options.timeoutMs ?? 2_500;
+    this.#pathPolicy = options.pathPolicy ?? DEFAULT_PUBLIC_PATH_POLICY;
     if (!Number.isSafeInteger(this.#timeoutMs) || this.#timeoutMs < 1) {
       throw new Error("task preparation timeout must be a positive integer");
     }
@@ -81,13 +87,17 @@ export class TaskAdmissionService {
       });
       const candidate = await Promise.race([pending, timeout]);
       const parsed = preparationSchema.safeParse(candidate);
-      if (!parsed.success) return fallback;
-      return parsed.data;
+      if (!parsed.success) return this.#sanitize(fallback);
+      return this.#sanitize(parsed.data);
     } catch {
-      return fallback;
+      return this.#sanitize(fallback);
     } finally {
       if (timer !== undefined) clearTimeout(timer);
     }
+  }
+
+  #sanitize(preparation: CodingTaskPreparation): CodingTaskPreparation {
+    return this.#pathPolicy.sanitizeValue(preparation);
   }
 }
 

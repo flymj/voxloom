@@ -20,6 +20,7 @@ import {
 } from "../src/dispatch/stream-delivery.ts";
 import type { OutboundMessage, RunReceipt } from "../src/domain.ts";
 import { Registry } from "../src/storage/registry.ts";
+import { PublicPathPolicy } from "../src/presentation/public-path-policy.ts";
 
 const fixtures: Array<{ root: string; registry: Registry }> = [];
 
@@ -100,7 +101,7 @@ class RecordingChannel implements ChannelAdapter {
   }
 }
 
-function setup() {
+function setup(pathPolicy?: PublicPathPolicy) {
   const root = mkdtempSync(join(tmpdir(), "voxloom-stream-delivery-"));
   const registry = Registry.open(join(root, "registry.sqlite"));
   fixtures.push({ root, registry });
@@ -138,6 +139,7 @@ function setup() {
       templateId: "template-1",
       contentKey: "content",
       scheduler,
+      ...(pathPolicy === undefined ? {} : { pathPolicy }),
     });
   const run = (status: RunReceipt["status"], resultText: string): RunReceipt => ({
     inboxId,
@@ -150,6 +152,55 @@ function setup() {
   });
   return { registry, inboxId, channel, scheduler, delivery, run };
 }
+
+test("buffers split output lines so an absolute repository path is never streamed", async () => {
+  const fixture = setup(new PublicPathPolicy({
+    roots: [{ path: "/Users/name/project", displayName: "Project" }],
+  }));
+  const delivery = fixture.delivery();
+  await delivery.start();
+  await delivery.onOutput({ sequence: 1, outputId: "answer-1", occurredAt: 1, kind: "started" });
+  await delivery.onOutput({
+    sequence: 2,
+    outputId: "answer-1",
+    occurredAt: 2,
+    kind: "delta",
+    delta: "查看 /Us",
+  });
+  await delivery.onOutput({
+    sequence: 3,
+    outputId: "answer-1",
+    occurredAt: 3,
+    kind: "delta",
+    delta: "ers/name/project/src/a.ts",
+  });
+  expect(fixture.channel.updates).toHaveLength(1);
+  expect(fixture.channel.updates[0]?.content).toBe("查看 ");
+  await delivery.onOutput({
+    sequence: 4,
+    outputId: "answer-1",
+    occurredAt: 4,
+    kind: "delta",
+    delta: "\n完成",
+  });
+  await fixture.scheduler.flush();
+  await delivery.idle();
+  expect(fixture.channel.updates[1]?.content).toBe("查看 src/a.ts\n完成");
+  expect(JSON.stringify(fixture.channel.updates)).not.toContain("/Users/name");
+  await delivery.onOutput({
+    sequence: 5,
+    outputId: "answer-1",
+    occurredAt: 5,
+    kind: "accepted",
+  });
+  await delivery.finish(fixture.run(
+    "completed",
+    "查看 /Users/name/project/src/a.ts\n完成",
+  ));
+  expect(fixture.channel.updates.at(-1)?.content).toBe("查看 src/a.ts\n完成");
+  expect(fixture.registry.getMessageEffect(fixture.inboxId)?.content)
+    .not.toContain("/Users/name");
+});
 
 test("creates one card, removes the reaction after delivery, and coalesces updates", async () => {
   const fixture = setup();

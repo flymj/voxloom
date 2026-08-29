@@ -3098,7 +3098,6 @@ export class Registry {
           throw new PersistenceConflictError("Runtime output candidate state differs");
         }
         if (event.kind === "delta") {
-          if (event.delta === "") throw new Error("Runtime output delta is empty");
           content += event.delta;
         } else if (event.kind === "discarded") {
           disposition = "discarded";

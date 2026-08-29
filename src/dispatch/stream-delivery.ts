@@ -10,6 +10,11 @@ import type {
   RuntimeOutputEvent,
 } from "../domain.ts";
 import type { InboxRecord, Registry } from "../storage/registry.ts";
+import {
+  DEFAULT_PUBLIC_PATH_POLICY,
+  type PublicPathPolicy,
+} from "../presentation/public-path-policy.ts";
+import { PublicStreamProjector } from "../presentation/public-stream-projector.ts";
 
 export const PROCESSING_CONTENT = "正在整理答案…";
 export const SAFE_FAILURE_CONTENT = "这次没有顺利完成，请稍后再试。";
@@ -32,6 +37,7 @@ export interface StreamDeliveryOptions {
   flushMs?: number;
   flushCharacters?: number;
   reactionEnabled?: boolean;
+  pathPolicy?: PublicPathPolicy;
 }
 
 export interface StreamFinishResult {
@@ -87,6 +93,8 @@ export class StreamDelivery {
   readonly #flushMs: number;
   readonly #flushCharacters: number;
   readonly #reactionEnabled: boolean;
+  readonly #pathPolicy: PublicPathPolicy;
+  readonly #projector: PublicStreamProjector;
   #pendingCharacters = 0;
   #timer: unknown = null;
   #tail: Promise<void> = Promise.resolve();
@@ -114,6 +122,8 @@ export class StreamDelivery {
     this.#flushCharacters =
       options.flushCharacters ?? DEFAULT_FLUSH_CHARACTERS;
     this.#reactionEnabled = options.reactionEnabled ?? true;
+    this.#pathPolicy = options.pathPolicy ?? DEFAULT_PUBLIC_PATH_POLICY;
+    this.#projector = new PublicStreamProjector(this.#pathPolicy);
     if (!Number.isSafeInteger(this.#flushMs) || this.#flushMs < 1) {
       throw new Error("flushMs must be a positive integer");
     }
@@ -133,7 +143,7 @@ export class StreamDelivery {
     await this.#enqueue(async () => {
       let effect = this.#registry.ensureMessageEffect(this.#inbox.inboxId);
       if (initialContent.trim() !== "") {
-        this.#initialContent = `${initialContent.trim()}\n\n---\n\n`;
+        this.#initialContent = `${this.#pathPolicy.sanitize(initialContent.trim())}\n\n---\n\n`;
       }
       if (this.#initialContent !== "" && effect.content === "") {
         effect = this.#registry.recordCardState(this.#inbox.inboxId, {
@@ -174,7 +184,13 @@ export class StreamDelivery {
 
   async onOutput(event: RuntimeOutputEvent): Promise<void> {
     await this.#enqueue(async () => {
-      this.#registry.recordOutputEvent(this.#inbox.inboxId, event);
+      if (event.kind === "started" || event.kind === "discarded") {
+        this.#projector.reset();
+      }
+      const projectedEvent = event.kind === "delta"
+        ? { ...event, delta: this.#projector.push(event.delta) }
+        : event;
+      this.#registry.recordOutputEvent(this.#inbox.inboxId, projectedEvent);
       let effect = this.#registry.getMessageEffect(this.#inbox.inboxId)!;
       if (event.kind === "started") {
         if (this.#initialContent !== "") {
@@ -197,12 +213,14 @@ export class StreamDelivery {
       }
       if (event.kind === "accepted") return;
 
+      if (projectedEvent.kind !== "delta" || projectedEvent.delta === "") return;
+
       if (!isCardVisible(effect.cardState)) {
         await this.#ensureCard(effect.content);
         this.#pendingCharacters = 0;
         return;
       }
-      this.#pendingCharacters += [...event.delta].length;
+      this.#pendingCharacters += [...projectedEvent.delta].length;
       if (
         effect.providerSequence === 0 ||
         this.#pendingCharacters >= this.#flushCharacters
@@ -227,6 +245,7 @@ export class StreamDelivery {
     await this.#enqueue(async () => {
       this.#cancelTimer();
       const effect = this.#registry.ensureMessageEffect(this.#inbox.inboxId);
+      const projectedRemainder = this.#projector.finish();
       if (effect.cardState === "finalized") {
         await this.#removeReaction(true);
         result = { presented: true };
@@ -267,7 +286,9 @@ export class StreamDelivery {
       // still carries the canonical answer, so present that instead of
       // failing the delivery.
       const finalText =
-        run.resultText.trim() === "" ? effect.content : run.resultText;
+        run.resultText.trim() === ""
+          ? `${effect.content}${projectedRemainder}`
+          : this.#pathPolicy.sanitize(run.resultText);
       if (!isCardVisible(effect.cardState)) {
         await this.#ensureCard(finalText);
       }
@@ -287,6 +308,7 @@ export class StreamDelivery {
   }
 
   async #ensureCard(content: string): Promise<void> {
+    content = this.#pathPolicy.sanitize(content);
     const current = this.#registry.ensureMessageEffect(this.#inbox.inboxId);
     if (isCardVisible(current.cardState)) return;
     this.#registry.recordCardState(this.#inbox.inboxId, { status: "creating" });
@@ -348,6 +370,7 @@ export class StreamDelivery {
   }
 
   async #sendUpdate(content: string, final: boolean, error: boolean): Promise<void> {
+    content = this.#pathPolicy.sanitize(content);
     const current = this.#registry.ensureMessageEffect(this.#inbox.inboxId);
     const providerSequence = current.providerSequence + 1;
     try {

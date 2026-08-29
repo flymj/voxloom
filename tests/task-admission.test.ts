@@ -6,6 +6,7 @@ import {
   type CodingTaskPreparation,
   type CodingTaskPreparationPort,
 } from "../src/dispatch/task-admission-service.ts";
+import { PublicPathPolicy } from "../src/presentation/public-path-policy.ts";
 
 function service(result: unknown): TaskAdmissionService {
   const preparation: CodingTaskPreparationPort = {
@@ -138,4 +139,24 @@ test("times out preparation and safely retains ordinary code markup", async () =
       source: "fallback",
     },
   });
+});
+
+test("sanitizes repository paths before a task brief can become public", async () => {
+  const failing: CodingTaskPreparationPort = {
+    async prepareCodingTask() { throw new Error("fallback"); },
+  };
+  const result = await new TaskAdmissionService(failing, {
+    timeoutMs: 25,
+    pathPolicy: new PublicPathPolicy({
+      roots: [{ path: "/Users/name/project", displayName: "Project" }],
+    }),
+  }).prepare({
+    ...input,
+    message: "请检查 /Users/name/project/src/app.ts 和 /private/tmp/debug.log",
+  });
+  expect(result.status).toBe("ready");
+  if (result.status !== "ready") throw new Error("expected ready brief");
+  expect(result.brief.intention).toBe("请检查 src/app.ts 和 [本地路径已隐藏]");
+  expect(renderCodingTaskAcknowledgement(result.brief, "group"))
+    .not.toContain("/Users/name");
 });
