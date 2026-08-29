@@ -128,6 +128,16 @@ test("binds an authorized repository to a read-only Runtime session", async () =
       { kind: "model.content.delta", payload: { delta: "代码事实。" } },
       { kind: "model.stop", payload: { reason: "stop" } },
     ],
+    [
+      { kind: "model.request.started", payload: { request_id: "answer-2" } },
+      { kind: "model.content.delta", payload: { delta: "仍然记得。" } },
+      { kind: "model.stop", payload: { reason: "stop" } },
+    ],
+    [
+      { kind: "model.request.started", payload: { request_id: "answer-3" } },
+      { kind: "model.content.delta", payload: { delta: "新权限边界。" } },
+      { kind: "model.stop", payload: { reason: "stop" } },
+    ],
   ]);
   const registry = Registry.open(paths.registryDb);
   const host = await RuntimeHost.start({
@@ -137,7 +147,7 @@ test("binds an authorized repository to a read-only Runtime session", async () =
   });
 
   try {
-    const result = await host.run({
+    const first = await host.run({
       correlationId: "read-repo",
       sessionScopeId: "scope-read-repo",
       workspaceId: "workspace-read-repo",
@@ -148,13 +158,53 @@ test("binds an authorized repository to a read-only Runtime session", async () =
       modelId: "fixture:model",
       message: "你好",
     });
+    const second = await host.run({
+      correlationId: "read-repo-followup",
+      sessionScopeId: "scope-read-repo",
+      workspaceId: "workspace-read-repo",
+      instructionRevision: 2,
+      requestedCapabilities: ["read"],
+      repositoryRoot,
+      instructions: ["使用更新后的指令继续对话。"],
+      modelId: "fixture:model",
+      message: "刚才说了什么？",
+    });
 
-    expect(result.status).toBe("completed");
-    expect(registry.getRuntimeSession("scope-read-repo", 1)).toMatchObject({
+    expect(first.status).toBe("completed");
+    expect(second.status).toBe("completed");
+    expect(second.runtimeSessionId).toBe(first.runtimeSessionId);
+    expect(registry.count("runtime_sessions")).toBe(1);
+    expect(registry.getRuntimeSession("scope-read-repo")).toMatchObject({
+      createdInstructionRevision: 1,
+      generation: 1,
       requestedCapabilitiesDigest:
         "sha256:8a2d0b87e8c712cc8e06c5c3f8de5e7f9dc8edcca03079a7aec0cb6436294927",
       repositoryRootDigest: `sha256:${createHash("sha256")
         .update(realpathSync(repositoryRoot), "utf8")
+        .digest("hex")}`,
+    });
+
+    const replacementRoot = join(root, "replacement-read-repository");
+    mkdirSync(replacementRoot);
+    const replaced = await host.run({
+      correlationId: "read-repo-new-authority",
+      sessionScopeId: "scope-read-repo",
+      workspaceId: "workspace-read-repo",
+      instructionRevision: 3,
+      requestedCapabilities: ["read"],
+      repositoryRoot: replacementRoot,
+      instructions: ["使用新的只读权限边界。"],
+      modelId: "fixture:model",
+      message: "检查新的仓库",
+    });
+    expect(replaced.runtimeSessionId).not.toBe(first.runtimeSessionId);
+    expect(registry.count("runtime_sessions")).toBe(1);
+    expect(registry.getRuntimeSession("scope-read-repo")).toMatchObject({
+      createdInstructionRevision: 3,
+      generation: 2,
+      runtimeSessionId: replaced.runtimeSessionId,
+      repositoryRootDigest: `sha256:${createHash("sha256")
+        .update(realpathSync(replacementRoot), "utf8")
         .digest("hex")}`,
     });
   } finally {
@@ -349,12 +399,12 @@ test(
       expect(second.runtimeSessionId).not.toBe(first.runtimeSessionId);
       expect(registry.count("runtime_sessions")).toBe(2);
       expect(
-        registry.getRuntimeSession("scope-1", 1)?.requestedCapabilitiesDigest,
+        registry.getRuntimeSession("scope-1")?.requestedCapabilitiesDigest,
       ).toBe("sha256:8a2d0b87e8c712cc8e06c5c3f8de5e7f9dc8edcca03079a7aec0cb6436294927");
       expect(
-        registry.getRuntimeSession("scope-2", 1)?.requestedCapabilitiesDigest,
-      ).not.toBe(registry.getRuntimeSession("scope-1", 1)?.requestedCapabilitiesDigest);
-      expect(registry.getRuntimeSession("scope-2", 1)?.repositoryRootDigest).toMatch(
+        registry.getRuntimeSession("scope-2")?.requestedCapabilitiesDigest,
+      ).not.toBe(registry.getRuntimeSession("scope-1")?.requestedCapabilitiesDigest);
+      expect(registry.getRuntimeSession("scope-2")?.repositoryRootDigest).toMatch(
         /^sha256:[0-9a-f]{64}$/,
       );
       const requests = JSON.stringify(gateway.requests);
@@ -429,7 +479,7 @@ test(
             JSON.stringify(request.tool_schemas).includes("agent_task.spawn")
           ),
       ).toBe(true);
-      expect(registry.getRuntimeSession("coding-task:task-1", 1)).not.toBeNull();
+      expect(registry.getRuntimeSession("coding-task:task-1")).not.toBeNull();
 
       expect(
         await host.resolveIntent({
@@ -452,19 +502,22 @@ test(
         requiresWrite: false,
       });
 
-      await expect(
-        host.run({
-          correlationId: "event-mismatch",
-          sessionScopeId: "scope-1",
-          workspaceId: "workspace-1",
-          instructionRevision: 1,
-          requestedCapabilities: ["read", "write"],
-          repositoryRoot: codingRoot,
-          instructions: ["Be concise."],
-          modelId: "fixture:model",
-          message: "你好",
-        }),
-      ).rejects.toThrow("Runtime session authority mismatch");
+      const replacedAuthority = await host.run({
+        correlationId: "event-mismatch",
+        sessionScopeId: "scope-1",
+        workspaceId: "workspace-1",
+        instructionRevision: 1,
+        requestedCapabilities: ["read", "write"],
+        repositoryRoot: codingRoot,
+        instructions: ["Be concise."],
+        modelId: "fixture:model",
+        message: "你好",
+      });
+      expect(replacedAuthority.runtimeSessionId).not.toBe(first.runtimeSessionId);
+      expect(registry.getRuntimeSession("scope-1")).toMatchObject({
+        generation: 2,
+        runtimeSessionId: replacedAuthority.runtimeSessionId,
+      });
     } finally {
       await host.close();
       registry.close();

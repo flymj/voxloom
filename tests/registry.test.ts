@@ -137,7 +137,7 @@ describe("registry", () => {
       reactionEmoji: "👀",
     });
     expect(registry.count("message_effects")).toBe(0);
-    expect(registry.schemaVersion()).toBe(17);
+    expect(registry.schemaVersion()).toBe(18);
   });
 
   test("persists the Agent coding execution mode and maps stored values explicitly", () => {
@@ -153,7 +153,7 @@ describe("registry", () => {
       modelId: "fixture:model",
       capabilityPacks: ["coding"],
     });
-    expect(registry.schemaVersion()).toBe(17);
+    expect(registry.schemaVersion()).toBe(18);
     expect(created.codingExecutionMode).toBe("background");
     expect(registry.count("coding_task_message_schedule")).toBe(0);
     expect(
@@ -179,6 +179,47 @@ describe("registry", () => {
     expect(
       registry.getAgentRevision(created.agentId, 1)?.codingExecutionMode,
     ).toBe("foreground");
+  });
+
+  test("migrates revision-keyed Runtime sessions to the latest durable scope mapping", () => {
+    const root = mkdtempSync(join(tmpdir(), "voxloom-registry-v17-runtime-"));
+    roots.push(root);
+    const path = join(root, "registry.sqlite");
+    const legacy = new Database(path, { create: true, strict: true });
+    legacy.exec(`
+      CREATE TABLE schema_meta(
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+        version INTEGER NOT NULL
+      );
+      INSERT INTO schema_meta(singleton,version) VALUES(1,17);
+      CREATE TABLE runtime_sessions(
+        session_scope_id TEXT NOT NULL,
+        instruction_revision INTEGER NOT NULL,
+        repository_id TEXT NOT NULL,
+        runtime_session_id TEXT NOT NULL,
+        requested_capabilities_digest TEXT NOT NULL,
+        repository_root_digest TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY(session_scope_id,instruction_revision)
+      );
+      INSERT INTO runtime_sessions VALUES
+        ('scope-1',1,'repo-1','session-1','cap-1','root-1',10),
+        ('scope-1',2,'repo-2','session-2','cap-2','root-2',20),
+        ('scope-2',1,'repo-3','session-3','cap-3','root-3',30);
+    `);
+    legacy.close();
+
+    const registry = Registry.open(path);
+    registries.push(registry);
+    expect(registry.schemaVersion()).toBe(18);
+    expect(registry.count("runtime_sessions")).toBe(2);
+    expect(registry.getRuntimeSession("scope-1")).toMatchObject({
+      createdInstructionRevision: 2,
+      runtimeSessionId: "session-2",
+      generation: 1,
+      createdAt: 20,
+      updatedAt: 20,
+    });
   });
 
   test("deduplicates one transport event transactionally", () => {
@@ -632,24 +673,44 @@ describe("registry", () => {
     expect(registry.countLiveCodingTaskLeases("installation-a", 12)).toBe(1);
   });
 
-  test("persists one generic Runtime session per scope revision", () => {
+  test("persists one Runtime session per durable scope across instruction revisions", () => {
     const registry = createRegistry();
     const record = {
       sessionScopeId: "scope-1",
-      instructionRevision: 1,
+      createdInstructionRevision: 2,
       repositoryId: "repository-1",
       runtimeSessionId: "session-1",
       requestedCapabilitiesDigest: "sha256:capabilities",
       repositoryRootDigest: "sha256:root",
+      generation: 1,
       createdAt: 10,
+      updatedAt: 10,
     };
 
     expect(registry.recordRuntimeSession(record)).toEqual(record);
     expect(registry.recordRuntimeSession(record)).toEqual(record);
-    expect(registry.getRuntimeSession("scope-1", 1)).toEqual(record);
+    expect(registry.getRuntimeSession("scope-1")).toEqual(record);
+    expect(registry.count("runtime_sessions")).toBe(1);
     expect(() =>
       registry.recordRuntimeSession({ ...record, runtimeSessionId: "session-2" }),
     ).toThrow(PersistenceConflictError);
+
+    const replacement = {
+      ...record,
+      repositoryId: "repository-2",
+      runtimeSessionId: "session-2",
+      repositoryRootDigest: "sha256:new-root",
+      generation: 2,
+      updatedAt: 20,
+    };
+    expect(registry.replaceRuntimeSession(replacement, 1)).toEqual(replacement);
+    expect(registry.getRuntimeSession("scope-1")).toEqual(replacement);
+    expect(() => registry.replaceRuntimeSession({
+      ...replacement,
+      runtimeSessionId: "session-stale",
+      generation: 3,
+      updatedAt: 30,
+    }, 1)).toThrow(PersistenceConflictError);
   });
 
   test("retries outbound without reopening the completed inbox", () => {

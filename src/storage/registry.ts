@@ -39,7 +39,7 @@ import {
   type WorkspacePoolCreate,
 } from "../automation/model.ts";
 
-const SCHEMA_VERSION = 17;
+const SCHEMA_VERSION = 18;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS schema_meta(
   singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -236,14 +236,15 @@ CREATE TABLE IF NOT EXISTS inbox(
   UNIQUE(provider, connection_id, transport_event_id)
 );
 CREATE TABLE IF NOT EXISTS runtime_sessions(
-  session_scope_id TEXT NOT NULL,
-  instruction_revision INTEGER NOT NULL,
+  session_scope_id TEXT PRIMARY KEY,
+  created_instruction_revision INTEGER NOT NULL,
   repository_id TEXT NOT NULL,
   runtime_session_id TEXT NOT NULL,
   requested_capabilities_digest TEXT NOT NULL,
   repository_root_digest TEXT NOT NULL,
+  generation INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
-  PRIMARY KEY(session_scope_id, instruction_revision)
+  updated_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS runs(
   inbox_id TEXT PRIMARY KEY,
@@ -402,12 +403,14 @@ export interface InboxRecord {
 
 export interface RuntimeSessionRecord {
   sessionScopeId: string;
-  instructionRevision: number;
+  createdInstructionRevision: number;
   repositoryId: string;
   runtimeSessionId: string;
   requestedCapabilitiesDigest: string;
   repositoryRootDigest: string;
+  generation: number;
   createdAt: number;
+  updatedAt: number;
 }
 
 export interface OutboundCreate {
@@ -640,12 +643,14 @@ interface InboxRow {
 
 interface RuntimeSessionRow {
   session_scope_id: string;
-  instruction_revision: number;
+  created_instruction_revision: number;
   repository_id: string;
   runtime_session_id: string;
   requested_capabilities_digest: string;
   repository_root_digest: string;
+  generation: number;
   created_at: number;
+  updated_at: number;
 }
 
 interface RunRow {
@@ -931,12 +936,14 @@ function inboxFromRow(row: InboxRow): InboxRecord {
 function runtimeSessionFromRow(row: RuntimeSessionRow): RuntimeSessionRecord {
   return {
     sessionScopeId: row.session_scope_id,
-    instructionRevision: row.instruction_revision,
+    createdInstructionRevision: row.created_instruction_revision,
     repositoryId: row.repository_id,
     runtimeSessionId: row.runtime_session_id,
     requestedCapabilitiesDigest: row.requested_capabilities_digest,
     repositoryRootDigest: row.repository_root_digest,
+    generation: row.generation,
     createdAt: row.created_at,
+    updatedAt: row.updated_at,
   };
 }
 
@@ -1289,6 +1296,44 @@ export class Registry {
             "TEXT NOT NULL DEFAULT 'background'",
           );
           current = 17;
+        }
+        if (current === 17) {
+          const runtimeSessionColumns = db
+            .query("PRAGMA table_info(runtime_sessions)")
+            .all() as Array<{ name: string }>;
+          if (runtimeSessionColumns.some((item) => item.name === "instruction_revision")) {
+            db.exec(`
+              ALTER TABLE runtime_sessions RENAME TO runtime_sessions_v17;
+              CREATE TABLE runtime_sessions(
+                session_scope_id TEXT PRIMARY KEY,
+                created_instruction_revision INTEGER NOT NULL,
+                repository_id TEXT NOT NULL,
+                runtime_session_id TEXT NOT NULL,
+                requested_capabilities_digest TEXT NOT NULL,
+                repository_root_digest TEXT NOT NULL,
+                generation INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+              );
+              INSERT INTO runtime_sessions(
+                session_scope_id,created_instruction_revision,repository_id,
+                runtime_session_id,requested_capabilities_digest,
+                repository_root_digest,generation,created_at,updated_at
+              )
+              SELECT old.session_scope_id,old.instruction_revision,
+                     old.repository_id,old.runtime_session_id,
+                     old.requested_capabilities_digest,
+                     old.repository_root_digest,1,old.created_at,old.created_at
+              FROM runtime_sessions_v17 old
+              WHERE old.instruction_revision = (
+                SELECT MAX(candidate.instruction_revision)
+                FROM runtime_sessions_v17 candidate
+                WHERE candidate.session_scope_id=old.session_scope_id
+              );
+              DROP TABLE runtime_sessions_v17;
+            `);
+          }
+          current = 18;
         }
         if (current !== version.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
@@ -3174,24 +3219,16 @@ export class Registry {
     if (Number(changed.changes) !== 1) throw new Error(`inbox ${inboxId} not found`);
   }
 
-  getRuntimeSession(
-    sessionScopeId: string,
-    instructionRevision: number,
-  ): RuntimeSessionRecord | null {
+  getRuntimeSession(sessionScopeId: string): RuntimeSessionRecord | null {
     const row = this.db
-      .query(
-        "SELECT * FROM runtime_sessions WHERE session_scope_id=? AND instruction_revision=?",
-      )
-      .get(sessionScopeId, instructionRevision) as RuntimeSessionRow | null;
+      .query("SELECT * FROM runtime_sessions WHERE session_scope_id=?")
+      .get(sessionScopeId) as RuntimeSessionRow | null;
     return row === null ? null : runtimeSessionFromRow(row);
   }
 
   recordRuntimeSession(record: RuntimeSessionRecord): RuntimeSessionRecord {
     return this.db.transaction(() => {
-      const existing = this.getRuntimeSession(
-        record.sessionScopeId,
-        record.instructionRevision,
-      );
+      const existing = this.getRuntimeSession(record.sessionScopeId);
       if (existing !== null) {
         if (!sameRecord(existing, record)) {
           throw new PersistenceConflictError("Runtime session replay differs");
@@ -3201,20 +3238,58 @@ export class Registry {
       this.db
         .query(
           `INSERT INTO runtime_sessions(
-             session_scope_id,instruction_revision,repository_id,runtime_session_id,
-             requested_capabilities_digest,repository_root_digest,created_at
-           ) VALUES(?,?,?,?,?,?,?)`,
+             session_scope_id,created_instruction_revision,repository_id,
+             runtime_session_id,requested_capabilities_digest,
+             repository_root_digest,generation,created_at,updated_at
+           ) VALUES(?,?,?,?,?,?,?,?,?)`,
         )
         .run(
           record.sessionScopeId,
-          record.instructionRevision,
+          record.createdInstructionRevision,
           record.repositoryId,
           record.runtimeSessionId,
           record.requestedCapabilitiesDigest,
           record.repositoryRootDigest,
+          record.generation,
           record.createdAt,
+          record.updatedAt,
         );
       return record;
+    }).immediate();
+  }
+
+  replaceRuntimeSession(
+    record: RuntimeSessionRecord,
+    expectedGeneration: number,
+  ): RuntimeSessionRecord {
+    if (record.generation !== expectedGeneration + 1) {
+      throw new PersistenceConflictError("Runtime session generation is invalid");
+    }
+    return this.db.transaction(() => {
+      const changed = this.db
+        .query(
+          `UPDATE runtime_sessions
+           SET created_instruction_revision=?,repository_id=?,runtime_session_id=?,
+               requested_capabilities_digest=?,repository_root_digest=?,
+               generation=?,created_at=?,updated_at=?
+           WHERE session_scope_id=? AND generation=?`,
+        )
+        .run(
+          record.createdInstructionRevision,
+          record.repositoryId,
+          record.runtimeSessionId,
+          record.requestedCapabilitiesDigest,
+          record.repositoryRootDigest,
+          record.generation,
+          record.createdAt,
+          record.updatedAt,
+          record.sessionScopeId,
+          expectedGeneration,
+        );
+      if (Number(changed.changes) !== 1) {
+        throw new PersistenceConflictError("Runtime session replacement conflict");
+      }
+      return this.getRuntimeSession(record.sessionScopeId)!;
     }).immediate();
   }
 

@@ -110,11 +110,12 @@ export interface RuntimeRunOptions {
 }
 
 export interface RuntimeSessionStore {
-  getRuntimeSession(
-    sessionScopeId: string,
-    instructionRevision: number,
-  ): RuntimeSessionRecord | null;
+  getRuntimeSession(sessionScopeId: string): RuntimeSessionRecord | null;
   recordRuntimeSession(record: RuntimeSessionRecord): RuntimeSessionRecord;
+  replaceRuntimeSession(
+    record: RuntimeSessionRecord,
+    expectedGeneration: number,
+  ): RuntimeSessionRecord;
 }
 
 export interface RuntimeHostOptions {
@@ -593,18 +594,14 @@ export class RuntimeHost implements CodingRuntimePort {
       }
     }
     const rootDigest = digest(runtimeRoot);
-    const existing = this.#sessionStore.getRuntimeSession(
-      input.sessionScopeId,
-      input.instructionRevision,
-    );
+    const existing = this.#sessionStore.getRuntimeSession(input.sessionScopeId);
     if (existing !== null) {
       if (
-        existing.requestedCapabilitiesDigest !== capabilitiesDigest ||
-        existing.repositoryRootDigest !== rootDigest
+        existing.requestedCapabilitiesDigest === capabilitiesDigest &&
+        existing.repositoryRootDigest === rootDigest
       ) {
-        throw new Error("Runtime session authority mismatch");
+        return existing;
       }
-      return existing;
     }
 
     const registered = await this.#dispatchResult(
@@ -641,15 +638,24 @@ export class RuntimeHost implements CodingRuntimePort {
         `Runtime created a session with unexpected capabilities: ${JSON.stringify(capabilityDefaults)}`,
       );
     }
-    return this.#sessionStore.recordRuntimeSession({
+    const now = Date.now();
+    const recordToPersist: RuntimeSessionRecord = {
       sessionScopeId: input.sessionScopeId,
-      instructionRevision: input.instructionRevision,
+      createdInstructionRevision: input.instructionRevision,
       repositoryId,
       runtimeSessionId: requiredText(runtimeSession.session_id, "session_id"),
       requestedCapabilitiesDigest: capabilitiesDigest,
       repositoryRootDigest: rootDigest,
-      createdAt: Date.now(),
-    });
+      generation: (existing?.generation ?? 0) + 1,
+      createdAt: now,
+      updatedAt: now,
+    };
+    return existing === null
+      ? this.#sessionStore.recordRuntimeSession(recordToPersist)
+      : this.#sessionStore.replaceRuntimeSession(
+          recordToPersist,
+          existing.generation,
+        );
   }
 
   async #lookupOrSubmit(

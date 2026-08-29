@@ -432,7 +432,7 @@ export class Dispatcher {
             observed = await this.#runtime.analyzeKnowledge?.({
               correlationId: `knowledge:${inbox.inboxId}`,
               sessionScopeId:
-                `${installation.installationId}:knowledge-observer:${installation.revision}`,
+                `${installation.installationId}:knowledge-observer`,
               workspaceId: installation.workspaceId,
               instructionRevision: agent.revision,
               modelId: agent.modelId,
@@ -685,7 +685,7 @@ export class Dispatcher {
           {
             correlationId: inbox.inboxId,
             sessionScopeId:
-              `${installation.installationId}:foreground:${installation.revision}`,
+              `${installation.installationId}:foreground`,
             workspaceId: installation.workspaceId,
             instructionRevision: agent.revision,
             requestedCapabilities: ["read"],

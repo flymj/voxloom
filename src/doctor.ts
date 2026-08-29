@@ -1205,8 +1205,8 @@ async function deepCodingChecks(input: {
     rebindTaskContinuity:
       rebound.workspaceId === installationBeforeRebind.workspaceId &&
       rebound.revision === installationBeforeRebind.revision + 1 &&
-      `${rebound.installationId}:foreground:${rebound.revision}` !==
-        `${installationBeforeRebind.installationId}:foreground:${installationBeforeRebind.revision}` &&
+      `${rebound.installationId}:foreground` ===
+        `${installationBeforeRebind.installationId}:foreground` &&
       taskAfterRebind?.agentSnapshotDigest === taskBeforeRebind.agentSnapshotDigest &&
       taskAfterRebind?.requestDigest === taskBeforeRebind.requestDigest,
   };
@@ -1491,8 +1491,7 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
       installation === null
         ? null
         : registry.getRuntimeSession(
-            `${installation.installationId}:foreground:${installation.revision}`,
-            registry.resolveInstallationAgent(installation)?.revision ?? 0,
+            `${installation.installationId}:foreground`,
           ),
     );
     const deepChecks = {
@@ -1527,13 +1526,13 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
       privateKnowledgeVisible:
         runtimeInstructions
           .get(
-            `${seededDirectInstallations[0]!.installationId}:foreground:${seededDirectInstallations[0]!.revision}`,
+            `${seededDirectInstallations[0]!.installationId}:foreground`,
           )?.[1]
           ?.includes("amberdoctor") === true,
       privateKnowledgeIsolated:
         runtimeInstructions
           .get(
-            `${seededDirectInstallations[1]!.installationId}:foreground:${seededDirectInstallations[1]!.revision}`,
+            `${seededDirectInstallations[1]!.installationId}:foreground`,
           )?.[1]
           ?.includes("amberdoctor") !== true,
       retainedPerDirect:
