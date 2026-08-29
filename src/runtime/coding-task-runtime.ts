@@ -37,6 +37,7 @@ export interface CodingRuntimeTaskResult {
   runtimeSessionId: string;
   runtimeRunId: string;
   runtimeTaskId: string;
+  resumeId?: string;
   status: "completed" | "waiting" | "partial" | "failed" | "cancelled";
   resultText: string;
   errorText: string;

@@ -37,9 +37,11 @@ function taskPrompt(input: CodingRuntimeTaskInput): string {
 }
 
 function terminal(records: AerieCliRecord[]): AerieRunTerminal {
-  const item = records.findLast((record): record is AerieRunTerminal => record.kind === "terminal");
-  if (!item) throw new Error("Aerie command returned no terminal result");
-  return item;
+  for (let index = records.length - 1; index >= 0; index -= 1) {
+    const item = records[index];
+    if (item?.kind === "terminal") return item;
+  }
+  throw new Error("Aerie command returned no terminal result");
 }
 
 function taskStatus(state: AerieRunTerminal["state"]): CodingRuntimeTaskResult["status"] {
@@ -84,7 +86,6 @@ export class AerieCodingRuntime implements CodingRuntimePort {
           cwd: input.repositoryRoot,
           environment,
           stdin: "",
-          signal: undefined,
           timeoutMs,
         });
         const record = created.records.find((item) => item.kind === "session_created");
@@ -149,6 +150,7 @@ export class AerieCodingRuntime implements CodingRuntimePort {
         runtimeSessionId: sessionId,
         runtimeRunId: result.runId,
         runtimeTaskId: result.taskId || result.runId,
+        resumeId: result.resumeId || result.runId,
         status: taskStatus(result.state),
         resultText: result.resultText,
         errorText: result.errorText || (

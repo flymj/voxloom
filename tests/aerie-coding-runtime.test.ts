@@ -9,7 +9,7 @@ import type {
   AerieProcessPort,
   AerieProcessResult,
 } from "../src/aerie/process-port.ts";
-import type { AerieCliRecord } from "../src/aerie/cli-protocol.ts";
+import type { AerieCliRecord, AerieRunTerminal } from "../src/aerie/cli-protocol.ts";
 
 function sessionRecord(
   approvalMode: "request_approval" | "full_access" = "request_approval",
@@ -35,7 +35,7 @@ function acceptedRecord(): AerieCliRecord {
 
 function terminalRecord(
   state: "completed" | "waiting" | "partial" | "failed" | "cancelled" = "completed",
-): AerieCliRecord {
+): AerieRunTerminal {
   return {
     kind: "terminal",
     command: "run",

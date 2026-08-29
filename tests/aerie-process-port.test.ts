@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { BunAerieProcessPort } from "../src/aerie/process-port.ts";
+import type { AerieCliRecord } from "../src/aerie/cli-protocol.ts";
 
 const roots: string[] = [];
 afterEach(() => {
@@ -92,7 +93,7 @@ describe("Bun Aerie process port", () => {
   test("delivers accepted records before the child emits its terminal result", async () => {
     const item = fixture();
     const acknowledgement = join(item.dataDir, "accepted.persisted");
-    const observed: string[] = [];
+    const observed: AerieCliRecord["kind"][] = [];
     const port = new BunAerieProcessPort({ binary: item.executable });
     const result = await port.execute({
       args: ["stream"],

@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -189,6 +190,32 @@ test("persists task content in one installation and only a minimal global schedu
   expect(globalProjection).not.toContain(first.codingWorkspace.rootPath);
   expect(first.registry.count("coding_task_schedule")).toBe(1);
   expect(first.workspaces.open(first.installation).count("coding_tasks")).toBe(1);
+});
+
+test("migrates existing coding tasks to the runtime executor identity", () => {
+  const value = fixture("group-a");
+  const task = new CodingTaskService(value.registry, value.workspaces).admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    admittedAt: 20,
+  });
+  const databasePath = value.workspaces.open(value.installation).paths.database;
+  value.workspaces.close();
+  const raw = new Database(databasePath, { strict: true });
+  raw.query("UPDATE workspace_meta SET schema_version=5 WHERE singleton=1").run();
+  raw.close();
+
+  const reopened = value.workspaces.open(value.installation);
+  expect(reopened.identity().schemaVersion).toBe(6);
+  expect(reopened.getCodingTask(task.taskId)).toMatchObject({
+    request: task.request,
+    executorKind: "runtime",
+    executorIdentity: "",
+    resumeId: "",
+  });
+  expect(reopened.listCodingTaskEvents(task.taskId)).toHaveLength(1);
 });
 
 test("keeps task content invisible across installation workspaces", () => {
@@ -1199,6 +1226,122 @@ test("fans coding work through one Runtime parent and persists isolated children
       .open(value.installation)
       .getCodingTaskRun(task.taskId, "runtime-child-1"),
   ).toMatchObject({ role: "child", status: "completed" });
+});
+
+test("Aerie executor identity and waiting task remain durable until explicit resume", async () => {
+  const value = fixture("group-a");
+  const service = new CodingTaskService(value.registry, value.workspaces, {
+    executorKind: "aerie",
+    executorIdentity: "sha256:aerie-binary-v1",
+  });
+  const task = service.admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    requiresWrite: false,
+    admittedAt: 20,
+  });
+  const calls: CodingRuntimeTaskInput[] = [];
+  const runtime: CodingRuntimePort = {
+    async runCodingTask(input) {
+      calls.push(input);
+      if (calls.length === 1) {
+        await input.onSessionPrepared?.("aerie-session-1");
+        expect(value.workspaces.open(value.installation).getCodingTask(task.taskId))
+          .toMatchObject({ runtimeSessionId: "aerie-session-1", parentRuntimeRunId: "" });
+        await input.onStarted?.({
+          runtimeSessionId: "aerie-session-1",
+          runtimeRunId: "aerie-run-1",
+        });
+        return {
+          correlationId: input.correlationId,
+          runtimeSessionId: "aerie-session-1",
+          runtimeRunId: "aerie-run-1",
+          runtimeTaskId: "aerie-task-1",
+          resumeId: "aerie-run-1",
+          status: "waiting",
+          resultText: "需要恢复后继续",
+          errorText: "",
+          childRuns: [],
+        };
+      }
+      return {
+        correlationId: input.correlationId,
+        runtimeSessionId: "aerie-session-1",
+        runtimeRunId: "aerie-run-1",
+        runtimeTaskId: "aerie-task-1",
+        resumeId: "aerie-run-1",
+        status: "completed",
+        resultText: "恢复后完成",
+        errorText: "",
+        childRuns: [],
+      };
+    },
+    async mergeCodingChild() { return { status: "integrated" }; },
+    async cancelCodingTask() {},
+  };
+  const scheduler = new CodingTaskScheduler({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    executor: new TaskRunner({
+      registry: value.registry,
+      workspaces: value.workspaces,
+      runtime,
+      integration: new IntegrationCoordinator({
+        registry: value.registry,
+        runtime,
+        workerId: "integration-aerie",
+        leaseMs: 1_000,
+      }),
+    }),
+    workerId: "scheduler-aerie",
+    leaseMs: 1_000,
+  });
+
+  await scheduler.tick(30);
+  await waitUntil(() => scheduler.activeCount === 0);
+  expect(calls[0]).toMatchObject({
+    requiresWrite: false,
+  });
+  expect(calls[0]?.existingSessionId).toBeUndefined();
+  expect(calls[0]?.existingRunId).toBeUndefined();
+  expect(value.workspaces.open(value.installation).getCodingTask(task.taskId)).toMatchObject({
+    executorKind: "aerie",
+    executorIdentity: "sha256:aerie-binary-v1",
+    status: "waiting",
+    runtimeSessionId: "aerie-session-1",
+    parentRuntimeRunId: "aerie-run-1",
+    resumeId: "aerie-run-1",
+  });
+  expect(value.registry.getCodingTaskSchedule(task.taskId)).toMatchObject({
+    status: "waiting",
+    leaseOwner: null,
+    leaseUntil: null,
+  });
+  await scheduler.tick(40);
+  expect(calls).toHaveLength(1);
+  expect(value.workspaces.open(value.installation).listCodingTaskMessageEffects(task.taskId))
+    .toHaveLength(0);
+
+  const waiting = value.workspaces.open(value.installation).getCodingTask(task.taskId)!;
+  service.requestRetry({
+    installation: value.installation,
+    taskId: task.taskId,
+    expectedRevision: waiting.revision,
+    now: 50,
+  });
+  await scheduler.tick(60);
+  await scheduler.stop();
+  expect(calls[1]).toMatchObject({
+    existingSessionId: "aerie-session-1",
+    existingRunId: "aerie-run-1",
+  });
+  expect(value.workspaces.open(value.installation).getCodingTask(task.taskId)).toMatchObject({
+    status: "completed",
+    executorKind: "aerie",
+    executorIdentity: "sha256:aerie-binary-v1",
+  });
 });
 
 test("turns a Runtime child merge conflict into an explicit failed task", async () => {

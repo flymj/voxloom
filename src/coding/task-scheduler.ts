@@ -17,11 +17,12 @@ import type { CodingTaskRecord } from "./task-model.ts";
 const DEFAULT_POLL_MS = 250;
 
 export interface CodingTaskExecutionOutcome {
-  status: "completed" | "failed" | "cancelled";
+  status: "completed" | "waiting" | "partial" | "failed" | "cancelled";
   resultText: string;
   errorText: string;
   integrationState: CodingTaskRecord["integrationState"];
   completedAt: number;
+  resumeId?: string;
   childRuntimeRunIds?: string[];
 }
 

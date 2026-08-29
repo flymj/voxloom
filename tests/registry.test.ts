@@ -137,7 +137,7 @@ describe("registry", () => {
       reactionEmoji: "👀",
     });
     expect(registry.count("message_effects")).toBe(0);
-    expect(registry.schemaVersion()).toBe(18);
+    expect(registry.schemaVersion()).toBe(19);
   });
 
   test("persists the Agent coding execution mode and maps stored values explicitly", () => {
@@ -153,7 +153,7 @@ describe("registry", () => {
       modelId: "fixture:model",
       capabilityPacks: ["coding"],
     });
-    expect(registry.schemaVersion()).toBe(18);
+    expect(registry.schemaVersion()).toBe(19);
     expect(created.codingExecutionMode).toBe("background");
     expect(registry.count("coding_task_message_schedule")).toBe(0);
     expect(
@@ -211,7 +211,7 @@ describe("registry", () => {
 
     const registry = Registry.open(path);
     registries.push(registry);
-    expect(registry.schemaVersion()).toBe(18);
+    expect(registry.schemaVersion()).toBe(19);
     expect(registry.count("runtime_sessions")).toBe(2);
     expect(registry.getRuntimeSession("scope-1")).toMatchObject({
       createdInstructionRevision: 2,

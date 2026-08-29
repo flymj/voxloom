@@ -19,7 +19,7 @@ import type {
   CodingTaskStatus,
 } from "../coding/task-model.ts";
 
-const WORKSPACE_SCHEMA_VERSION = 5;
+const WORKSPACE_SCHEMA_VERSION = 6;
 export const MESSAGE_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
 const COUNTABLE_TABLES = new Set([
   "workspace_meta",
@@ -153,15 +153,20 @@ interface CodingTaskRow {
   message_protocol_version: 1 | 2;
   completion_delivery: CodingTaskRecord["completionDelivery"];
   status: CodingTaskRecord["status"];
+  executor_kind: CodingTaskRecord["executorKind"];
+  executor_identity: string;
   attempt_count: number;
   revision: number;
   runtime_session_id: string;
   parent_runtime_run_id: string;
+  resume_id: string;
   child_runtime_run_ids_json: string;
   integration_state: CodingTaskRecord["integrationState"];
   result_text: string;
   error_text: string;
   notification_state: CodingTaskRecord["notificationState"];
+  public_projection_json: string;
+  public_projection_digest: string;
   admitted_at: number;
   started_at: number | null;
   completed_at: number | null;
@@ -453,12 +458,18 @@ export class WorkspaceStore {
               )
             ),
             status TEXT NOT NULL CHECK(status IN (
-              'queued','running','cancelling','completed','failed','cancelled'
+              'queued','running','cancelling','waiting','partial',
+              'completed','failed','cancelled'
             )),
+            executor_kind TEXT NOT NULL DEFAULT 'runtime' CHECK(executor_kind IN (
+              'runtime','aerie'
+            )),
+            executor_identity TEXT NOT NULL DEFAULT '',
             attempt_count INTEGER NOT NULL,
             revision INTEGER NOT NULL,
             runtime_session_id TEXT NOT NULL,
             parent_runtime_run_id TEXT NOT NULL,
+            resume_id TEXT NOT NULL DEFAULT '',
             child_runtime_run_ids_json TEXT NOT NULL,
             integration_state TEXT NOT NULL CHECK(integration_state IN (
               'pending','integrating','completed','conflict'
@@ -468,6 +479,8 @@ export class WorkspaceStore {
             notification_state TEXT NOT NULL CHECK(notification_state IN (
               'pending','delivering','delivered','failed'
             )),
+            public_projection_json TEXT NOT NULL DEFAULT '{}',
+            public_projection_digest TEXT NOT NULL DEFAULT '',
             admitted_at INTEGER NOT NULL,
             started_at INTEGER,
             completed_at INTEGER,
@@ -542,7 +555,7 @@ export class WorkspaceStore {
           return;
         }
         if (
-          ![1, 2, 3, 4, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
+          ![1, 2, 3, 4, 5, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
           existing.workspace_id !== workspaceId ||
           existing.installation_id !== installationId
         ) {
@@ -605,6 +618,152 @@ export class WorkspaceStore {
                 );
               }
             }
+          }
+          if (existing.schema_version < 6) {
+            database.exec(`
+              DROP INDEX IF EXISTS idx_coding_tasks_state;
+              ALTER TABLE coding_task_runs RENAME TO coding_task_runs_v5;
+              ALTER TABLE coding_task_events RENAME TO coding_task_events_v5;
+              ALTER TABLE coding_task_notifications RENAME TO coding_task_notifications_v5;
+              ALTER TABLE coding_task_message_effects RENAME TO coding_task_message_effects_v5;
+              ALTER TABLE coding_tasks RENAME TO coding_tasks_v5;
+
+              CREATE TABLE coding_tasks(
+                task_id TEXT PRIMARY KEY,
+                installation_id TEXT NOT NULL,
+                source_inbox_id TEXT NOT NULL UNIQUE,
+                connection_id TEXT NOT NULL,
+                conversation_id TEXT NOT NULL,
+                conversation_kind TEXT NOT NULL CHECK(conversation_kind IN ('group','direct')),
+                actor_id TEXT NOT NULL,
+                actor_display_name TEXT NOT NULL,
+                request TEXT NOT NULL,
+                request_digest TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                agent_revision INTEGER NOT NULL,
+                agent_snapshot_json TEXT NOT NULL,
+                agent_snapshot_digest TEXT NOT NULL,
+                coding_workspace_id TEXT NOT NULL,
+                coding_workspace_revision INTEGER NOT NULL,
+                coding_workspace_root_digest TEXT NOT NULL,
+                authority_snapshot_json TEXT NOT NULL,
+                execution_mode TEXT NOT NULL CHECK(execution_mode IN ('background','foreground')),
+                task_brief_json TEXT NOT NULL,
+                task_brief_digest TEXT NOT NULL,
+                message_protocol_version INTEGER NOT NULL CHECK(message_protocol_version IN (1,2)),
+                completion_delivery TEXT NOT NULL CHECK(completion_delivery IN (
+                  'source_stream_pending','source_stream_delivered','proactive_required'
+                )),
+                status TEXT NOT NULL CHECK(status IN (
+                  'queued','running','cancelling','waiting','partial',
+                  'completed','failed','cancelled'
+                )),
+                executor_kind TEXT NOT NULL CHECK(executor_kind IN ('runtime','aerie')),
+                executor_identity TEXT NOT NULL,
+                attempt_count INTEGER NOT NULL,
+                revision INTEGER NOT NULL,
+                runtime_session_id TEXT NOT NULL,
+                parent_runtime_run_id TEXT NOT NULL,
+                resume_id TEXT NOT NULL,
+                child_runtime_run_ids_json TEXT NOT NULL,
+                integration_state TEXT NOT NULL CHECK(integration_state IN (
+                  'pending','integrating','completed','conflict'
+                )),
+                result_text TEXT NOT NULL,
+                error_text TEXT NOT NULL,
+                notification_state TEXT NOT NULL CHECK(notification_state IN (
+                  'pending','delivering','delivered','failed'
+                )),
+                public_projection_json TEXT NOT NULL,
+                public_projection_digest TEXT NOT NULL,
+                admitted_at INTEGER NOT NULL,
+                started_at INTEGER,
+                completed_at INTEGER,
+                updated_at INTEGER NOT NULL
+              );
+              INSERT INTO coding_tasks(
+                task_id,installation_id,source_inbox_id,connection_id,
+                conversation_id,conversation_kind,actor_id,actor_display_name,
+                request,request_digest,agent_id,agent_revision,agent_snapshot_json,
+                agent_snapshot_digest,coding_workspace_id,coding_workspace_revision,
+                coding_workspace_root_digest,authority_snapshot_json,execution_mode,
+                task_brief_json,task_brief_digest,message_protocol_version,
+                completion_delivery,status,executor_kind,executor_identity,
+                attempt_count,revision,runtime_session_id,parent_runtime_run_id,
+                resume_id,child_runtime_run_ids_json,integration_state,result_text,
+                error_text,notification_state,public_projection_json,
+                public_projection_digest,admitted_at,started_at,completed_at,updated_at
+              )
+              SELECT task_id,installation_id,source_inbox_id,connection_id,
+                conversation_id,conversation_kind,actor_id,actor_display_name,
+                request,request_digest,agent_id,agent_revision,agent_snapshot_json,
+                agent_snapshot_digest,coding_workspace_id,coding_workspace_revision,
+                coding_workspace_root_digest,authority_snapshot_json,execution_mode,
+                task_brief_json,task_brief_digest,message_protocol_version,
+                completion_delivery,status,'runtime','',attempt_count,revision,
+                runtime_session_id,parent_runtime_run_id,'',child_runtime_run_ids_json,
+                integration_state,result_text,error_text,notification_state,'{}','',
+                admitted_at,started_at,completed_at,updated_at
+              FROM coding_tasks_v5;
+              CREATE INDEX idx_coding_tasks_state
+                ON coding_tasks(status,admitted_at,task_id);
+
+              CREATE TABLE coding_task_runs(
+                task_id TEXT NOT NULL REFERENCES coding_tasks(task_id),
+                runtime_run_id TEXT NOT NULL,
+                runtime_session_id TEXT NOT NULL,
+                role TEXT NOT NULL CHECK(role IN ('parent','child')),
+                status TEXT NOT NULL,
+                receipt_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY(task_id,runtime_run_id)
+              );
+              INSERT INTO coding_task_runs SELECT * FROM coding_task_runs_v5;
+              CREATE TABLE coding_task_events(
+                task_id TEXT NOT NULL REFERENCES coding_tasks(task_id),
+                sequence INTEGER NOT NULL,
+                event_type TEXT NOT NULL,
+                detail_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY(task_id,sequence)
+              );
+              INSERT INTO coding_task_events SELECT * FROM coding_task_events_v5;
+              CREATE TABLE coding_task_notifications(
+                task_id TEXT PRIMARY KEY REFERENCES coding_tasks(task_id),
+                state TEXT NOT NULL,
+                attempt_count INTEGER NOT NULL,
+                target_kind TEXT NOT NULL,
+                provider_receipt TEXT NOT NULL,
+                last_error TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+              );
+              INSERT INTO coding_task_notifications SELECT * FROM coding_task_notifications_v5;
+              CREATE TABLE coding_task_message_effects(
+                task_id TEXT NOT NULL REFERENCES coding_tasks(task_id),
+                kind TEXT NOT NULL CHECK(kind IN(
+                  'acceptance','completion_group','completion_direct'
+                )),
+                state TEXT NOT NULL CHECK(state IN(
+                  'pending','delivering','retry','delivered','failed'
+                )),
+                attempt_count INTEGER NOT NULL,
+                content TEXT NOT NULL,
+                content_digest TEXT NOT NULL,
+                provider_receipt TEXT NOT NULL,
+                last_error TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY(task_id,kind)
+              );
+              INSERT INTO coding_task_message_effects SELECT * FROM coding_task_message_effects_v5;
+              DROP TABLE coding_task_runs_v5;
+              DROP TABLE coding_task_events_v5;
+              DROP TABLE coding_task_notifications_v5;
+              DROP TABLE coding_task_message_effects_v5;
+              DROP TABLE coding_tasks_v5;
+            `);
           }
           database
             .query(
@@ -1214,7 +1373,9 @@ export class WorkspaceStore {
         existing.sourceInboxId !== record.sourceInboxId ||
         existing.requestDigest !== record.requestDigest ||
         existing.agentSnapshotDigest !== record.agentSnapshotDigest ||
-        existing.codingWorkspaceRootDigest !== record.codingWorkspaceRootDigest
+        existing.codingWorkspaceRootDigest !== record.codingWorkspaceRootDigest ||
+        existing.executorKind !== record.executorKind ||
+        existing.executorIdentity !== record.executorIdentity
       ) {
         throw new Error("coding task replay differs from its durable admission");
       }
@@ -1248,15 +1409,20 @@ export class WorkspaceStore {
       record.messageProtocolVersion,
       record.completionDelivery,
       record.status,
+      record.executorKind,
+      record.executorIdentity,
       record.attemptCount,
       record.revision,
       record.runtimeSessionId,
       record.parentRuntimeRunId,
+      record.resumeId,
       JSON.stringify(record.childRuntimeRunIds),
       record.integrationState,
       record.resultText,
       record.errorText,
       record.notificationState,
+      JSON.stringify(record.publicProjection),
+      record.publicProjectionDigest,
       record.admittedAt,
       record.startedAt,
       record.completedAt,
@@ -1273,10 +1439,11 @@ export class WorkspaceStore {
              agent_snapshot_digest,coding_workspace_id,coding_workspace_revision,
              coding_workspace_root_digest,authority_snapshot_json,execution_mode,
              task_brief_json,task_brief_digest,message_protocol_version,
-             completion_delivery,status,
-             attempt_count,revision,runtime_session_id,parent_runtime_run_id,
+             completion_delivery,status,executor_kind,executor_identity,
+             attempt_count,revision,runtime_session_id,parent_runtime_run_id,resume_id,
              child_runtime_run_ids_json,integration_state,result_text,error_text,
-             notification_state,admitted_at,started_at,completed_at,updated_at
+             notification_state,public_projection_json,public_projection_digest,
+             admitted_at,started_at,completed_at,updated_at
            ) VALUES(${placeholders})`,
         )
         .run(...values);
@@ -1349,9 +1516,18 @@ export class WorkspaceStore {
       ) {
         throw new Error(`coding task ${input.taskId} revision conflict`);
       }
+      const projected = input.patch?.publicProjection ?? {
+        ...current.publicProjection,
+        status: input.nextStatus,
+        resumable: input.nextStatus === "waiting" || input.nextStatus === "partial",
+      };
       const next = {
         ...current,
         ...input.patch,
+        publicProjection: projected,
+        publicProjectionDigest:
+          input.patch?.publicProjectionDigest ??
+          `sha256:${contentDigest(JSON.stringify(projected))}`,
         status: input.nextStatus,
         revision: current.revision + 1,
         updatedAt: input.updatedAt,
@@ -1360,9 +1536,10 @@ export class WorkspaceStore {
         .query(
           `UPDATE coding_tasks SET
              status=?,attempt_count=?,revision=?,runtime_session_id=?,
-             parent_runtime_run_id=?,child_runtime_run_ids_json=?,
+             parent_runtime_run_id=?,resume_id=?,child_runtime_run_ids_json=?,
              integration_state=?,result_text=?,error_text=?,notification_state=?,
-             completion_delivery=?,started_at=?,completed_at=?,updated_at=?
+             completion_delivery=?,public_projection_json=?,public_projection_digest=?,
+             started_at=?,completed_at=?,updated_at=?
            WHERE task_id=? AND revision=? AND status=?`,
         )
         .run(
@@ -1371,12 +1548,15 @@ export class WorkspaceStore {
           next.revision,
           next.runtimeSessionId,
           next.parentRuntimeRunId,
+          next.resumeId,
           JSON.stringify(next.childRuntimeRunIds),
           next.integrationState,
           next.resultText,
           next.errorText,
           next.notificationState,
           next.completionDelivery,
+          JSON.stringify(next.publicProjection),
+          next.publicProjectionDigest,
           next.startedAt,
           next.completedAt,
           next.updatedAt,
@@ -1804,9 +1984,16 @@ export class WorkspaceStore {
       codingWorkspaceId: row.coding_workspace_id,
       codingWorkspaceRevision: row.coding_workspace_revision,
       codingWorkspaceRootDigest: row.coding_workspace_root_digest,
-      authoritySnapshot: JSON.parse(
-        row.authority_snapshot_json,
-      ) as CodingTaskRecord["authoritySnapshot"],
+      authoritySnapshot: (() => {
+        const parsed = JSON.parse(row.authority_snapshot_json) as Partial<
+          CodingTaskRecord["authoritySnapshot"]
+        >;
+        return {
+          ...parsed,
+          capabilities: ["coding"],
+          requiresWrite: parsed.requiresWrite ?? true,
+        } as CodingTaskRecord["authoritySnapshot"];
+      })(),
       executionMode: row.execution_mode,
       taskBrief: (() => {
         const parsed = JSON.parse(row.task_brief_json) as Partial<
@@ -1826,15 +2013,33 @@ export class WorkspaceStore {
       messageProtocolVersion: row.message_protocol_version,
       completionDelivery: row.completion_delivery,
       status: row.status,
+      executorKind: row.executor_kind,
+      executorIdentity: row.executor_identity,
       attemptCount: row.attempt_count,
       revision: row.revision,
       runtimeSessionId: row.runtime_session_id,
       parentRuntimeRunId: row.parent_runtime_run_id,
+      resumeId: row.resume_id,
       childRuntimeRunIds: JSON.parse(row.child_runtime_run_ids_json) as string[],
       integrationState: row.integration_state,
       resultText: row.result_text,
       errorText: row.error_text,
       notificationState: row.notification_state,
+      publicProjection: (() => {
+        const parsed = JSON.parse(row.public_projection_json) as Partial<
+          CodingTaskRecord["publicProjection"]
+        >;
+        return parsed.schemaVersion === "voxloom.coding-public-projection.v1"
+          ? parsed as CodingTaskRecord["publicProjection"]
+          : {
+              schemaVersion: "voxloom.coding-public-projection.v1",
+              intention: "",
+              status: row.status,
+              summary: "",
+              resumable: row.status === "waiting" || row.status === "partial",
+            };
+      })(),
+      publicProjectionDigest: row.public_projection_digest,
       admittedAt: row.admitted_at,
       startedAt: row.started_at,
       completedAt: row.completed_at,

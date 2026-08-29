@@ -30,12 +30,23 @@ export type CodingTaskStatus =
   | "queued"
   | "running"
   | "cancelling"
+  | "waiting"
+  | "partial"
   | "completed"
   | "failed"
   | "cancelled";
 
+export interface CodingPublicProjection {
+  schemaVersion: "voxloom.coding-public-projection.v1";
+  intention: string;
+  status: CodingTaskStatus;
+  summary: string;
+  resumable: boolean;
+}
+
 export interface CodingTaskAuthoritySnapshot {
   capabilities: ["coding"];
+  requiresWrite: boolean;
   limits: AgentLimits;
   toolCatalogDigest: string;
   knowledgeRevisions: Array<{
@@ -80,15 +91,20 @@ export interface CodingTaskRecord {
     | "source_stream_delivered"
     | "proactive_required";
   status: CodingTaskStatus;
+  executorKind: "runtime" | "aerie";
+  executorIdentity: string;
   attemptCount: number;
   revision: number;
   runtimeSessionId: string;
   parentRuntimeRunId: string;
+  resumeId: string;
   childRuntimeRunIds: string[];
   integrationState: "pending" | "integrating" | "completed" | "conflict";
   resultText: string;
   errorText: string;
   notificationState: "pending" | "delivering" | "delivered" | "failed";
+  publicProjection: CodingPublicProjection;
+  publicProjectionDigest: string;
   admittedAt: number;
   startedAt: number | null;
   completedAt: number | null;
@@ -101,11 +117,14 @@ export type CodingTaskMutablePatch = Partial<
     | "attemptCount"
     | "runtimeSessionId"
     | "parentRuntimeRunId"
+    | "resumeId"
     | "childRuntimeRunIds"
     | "integrationState"
     | "resultText"
     | "errorText"
     | "notificationState"
+    | "publicProjection"
+    | "publicProjectionDigest"
     | "completionDelivery"
     | "startedAt"
     | "completedAt"

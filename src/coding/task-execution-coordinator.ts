@@ -128,6 +128,7 @@ export class CodingTaskExecutionCoordinator {
       }
       const current = store.getCodingTask(task.taskId);
       if (current === null) throw new Error(`coding task ${task.taskId} disappeared`);
+      const attention = outcome.status === "waiting" || outcome.status === "partial";
       if (!isTerminal(current.status)) {
         store.transitionCodingTask({
           taskId: current.taskId,
@@ -143,9 +144,22 @@ export class CodingTaskExecutionCoordinator {
             integrationState: outcome.integrationState,
             childRuntimeRunIds:
               outcome.childRuntimeRunIds ?? current.childRuntimeRunIds,
-            completedAt: outcome.completedAt,
+            resumeId: outcome.resumeId ?? current.resumeId,
+            completedAt: attention ? null : outcome.completedAt,
           },
         });
+      }
+      if (attention) {
+        const paused = store.getCodingTask(task.taskId);
+        if (paused === null || paused.status !== outcome.status) {
+          throw new Error(`coding task ${task.taskId} did not enter attention state`);
+        }
+        registry.completeCodingTaskSchedule(
+          task.taskId,
+          outcome.status,
+          outcome.completedAt,
+        );
+        return;
       }
       const terminal = store.getCodingTask(task.taskId);
       if (terminal === null || !isTerminal(terminal.status)) {

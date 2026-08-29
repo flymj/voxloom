@@ -83,6 +83,13 @@ export class TaskRunner implements CodingTaskExecutor {
       modelId: task.agentSnapshot.modelId,
       message: task.request,
       limits: runtimeLimits(task),
+      requiresWrite: task.authoritySnapshot.requiresWrite,
+      ...(task.runtimeSessionId === ""
+        ? {}
+        : { existingSessionId: task.runtimeSessionId }),
+      ...(task.parentRuntimeRunId === ""
+        ? {}
+        : { existingRunId: task.resumeId || task.parentRuntimeRunId }),
       ...(input.onPublicOutput === undefined
         ? {}
         : { onOutput: input.onPublicOutput }),
@@ -116,6 +123,25 @@ export class TaskRunner implements CodingTaskExecutor {
           createdAt: task.startedAt ?? this.#now(),
           updatedAt: this.#now(),
         });
+      },
+      onSessionPrepared: async (runtimeSessionId) => {
+        const current = store.getCodingTask(task.taskId);
+        if (
+          current !== null &&
+          (current.status === "running" || current.status === "cancelling") &&
+          current.runtimeSessionId === ""
+        ) {
+          store.transitionCodingTask({
+            taskId: current.taskId,
+            expectedRevision: current.revision,
+            expectedStatus: current.status,
+            nextStatus: current.status,
+            updatedAt: this.#now(),
+            eventType: "runtime.session_prepared",
+            detail: {},
+            patch: { runtimeSessionId },
+          });
+        }
       },
     });
     if (result.correlationId !== runtimeCorrelationId) {
@@ -166,6 +192,7 @@ export class TaskRunner implements CodingTaskExecutor {
         patch: {
           runtimeSessionId: result.runtimeSessionId,
           parentRuntimeRunId: result.runtimeRunId,
+          resumeId: result.resumeId ?? result.runtimeRunId,
           childRuntimeRunIds: result.childRuns.map((child) => child.runtimeRunId),
         },
       });
@@ -188,6 +215,28 @@ export class TaskRunner implements CodingTaskExecutor {
         errorText: result.errorText || "Runtime coding task failed",
         integrationState: "pending",
         completedAt: this.#now(),
+        childRuntimeRunIds: result.childRuns.map((child) => child.runtimeRunId),
+      };
+    }
+    if (result.status === "cancelled") {
+      return {
+        status: "cancelled",
+        resultText: result.resultText,
+        errorText: result.errorText,
+        integrationState: "pending",
+        completedAt: this.#now(),
+        ...(result.resumeId === undefined ? {} : { resumeId: result.resumeId }),
+        childRuntimeRunIds: result.childRuns.map((child) => child.runtimeRunId),
+      };
+    }
+    if (result.status === "waiting" || result.status === "partial") {
+      return {
+        status: result.status,
+        resultText: result.resultText,
+        errorText: result.errorText,
+        integrationState: "pending",
+        completedAt: this.#now(),
+        resumeId: result.resumeId ?? result.runtimeRunId,
         childRuntimeRunIds: result.childRuns.map((child) => child.runtimeRunId),
       };
     }

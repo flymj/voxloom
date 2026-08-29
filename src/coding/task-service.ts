@@ -112,6 +112,10 @@ export class CodingTaskService {
   constructor(
     private readonly schedule: CodingTaskSchedulePort,
     private readonly workspaces: WorkspaceManager,
+    private readonly executor: {
+      executorKind: CodingTaskRecord["executorKind"];
+      executorIdentity: string;
+    } = { executorKind: "runtime", executorIdentity: "" },
   ) {}
 
   admit(input: {
@@ -123,6 +127,7 @@ export class CodingTaskService {
     acknowledgement?: string;
     messageProtocolVersion?: 1 | 2;
     completionDelivery?: CodingTaskRecord["completionDelivery"];
+    requiresWrite?: boolean;
     scheduleClaim?: {
       owner: string;
       now: number;
@@ -185,6 +190,7 @@ export class CodingTaskService {
     };
     const authoritySnapshot = {
       capabilities: ["coding"] as ["coding"],
+      requiresWrite: input.requiresWrite ?? true,
       limits: { ...agent.limits },
       toolCatalogDigest: digest(
         canonicalJson([
@@ -232,15 +238,32 @@ export class CodingTaskService {
       completionDelivery:
         input.completionDelivery ?? "proactive_required",
       status: "queued",
+      executorKind: this.executor.executorKind,
+      executorIdentity: this.executor.executorIdentity,
       attemptCount: 0,
       revision: 1,
       runtimeSessionId: "",
       parentRuntimeRunId: "",
+      resumeId: "",
       childRuntimeRunIds: [],
       integrationState: "pending",
       resultText: "",
       errorText: "",
       notificationState: "pending",
+      publicProjection: {
+        schemaVersion: "voxloom.coding-public-projection.v1",
+        intention: taskBrief.intention,
+        status: "queued",
+        summary: taskBrief.intention,
+        resumable: false,
+      },
+      publicProjectionDigest: digest(canonicalJson({
+        schemaVersion: "voxloom.coding-public-projection.v1",
+        intention: taskBrief.intention,
+        status: "queued",
+        summary: taskBrief.intention,
+        resumable: false,
+      })),
       admittedAt,
       startedAt: null,
       completedAt: null,
@@ -625,7 +648,11 @@ export class CodingTaskService {
     if (current.revision !== input.expectedRevision) {
       throw new Error(`coding task ${input.taskId} revision conflict`);
     }
-    if (current.status !== "failed") {
+    if (
+      current.status !== "failed" &&
+      current.status !== "waiting" &&
+      current.status !== "partial"
+    ) {
       throw new Error(`coding task ${input.taskId} is not retryable`);
     }
     const requeue = this.schedule.requeueFailedCodingTask;
@@ -635,15 +662,17 @@ export class CodingTaskService {
     const result = store.transitionCodingTask({
       taskId: current.taskId,
       expectedRevision: current.revision,
-      expectedStatus: "failed",
+      expectedStatus: current.status,
       nextStatus: "queued",
       updatedAt: input.now,
       eventType: "operator.retry",
       detail: {},
       patch: {
         attemptCount: 0,
-        runtimeSessionId: "",
-        parentRuntimeRunId: "",
+        runtimeSessionId: current.status === "failed" ? "" : current.runtimeSessionId,
+        parentRuntimeRunId:
+          current.status === "failed" ? "" : current.parentRuntimeRunId,
+        resumeId: current.status === "failed" ? "" : current.resumeId,
         childRuntimeRunIds: [],
         integrationState: "pending",
         resultText: "",

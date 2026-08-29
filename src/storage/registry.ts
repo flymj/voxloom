@@ -39,7 +39,7 @@ import {
   type WorkspacePoolCreate,
 } from "../automation/model.ts";
 
-const SCHEMA_VERSION = 18;
+const SCHEMA_VERSION = 19;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS schema_meta(
   singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -294,7 +294,8 @@ CREATE TABLE IF NOT EXISTS coding_task_schedule(
   task_id TEXT PRIMARY KEY,
   installation_id TEXT NOT NULL,
   status TEXT NOT NULL CHECK(status IN (
-    'queued','running','retry','cancel_requested','completed','failed','cancelled'
+    'queued','running','retry','cancel_requested','waiting','partial',
+    'completed','failed','cancelled'
   )),
   attempt_count INTEGER NOT NULL,
   lease_owner TEXT,
@@ -430,6 +431,8 @@ export interface CodingTaskScheduleRecord {
     | "running"
     | "retry"
     | "cancel_requested"
+    | "waiting"
+    | "partial"
     | "completed"
     | "failed"
     | "cancelled";
@@ -1334,6 +1337,33 @@ export class Registry {
             `);
           }
           current = 18;
+        }
+        if (current === 18) {
+          db.exec(`
+            DROP INDEX IF EXISTS idx_coding_task_schedule_claim;
+            ALTER TABLE coding_task_schedule RENAME TO coding_task_schedule_v18;
+            CREATE TABLE coding_task_schedule(
+              task_id TEXT PRIMARY KEY,
+              installation_id TEXT NOT NULL,
+              status TEXT NOT NULL CHECK(status IN (
+                'queued','running','retry','cancel_requested','waiting','partial',
+                'completed','failed','cancelled'
+              )),
+              attempt_count INTEGER NOT NULL,
+              lease_owner TEXT,
+              lease_until INTEGER,
+              available_at INTEGER NOT NULL,
+              created_at INTEGER NOT NULL,
+              updated_at INTEGER NOT NULL
+            );
+            INSERT INTO coding_task_schedule SELECT * FROM coding_task_schedule_v18;
+            DROP TABLE coding_task_schedule_v18;
+            CREATE INDEX idx_coding_task_schedule_claim
+              ON coding_task_schedule(
+                status,available_at,lease_until,created_at,task_id
+              );
+          `);
+          current = 19;
         }
         if (current !== version.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
@@ -3475,7 +3505,8 @@ export class Registry {
           `UPDATE coding_task_schedule SET
              status='queued',attempt_count=0,lease_owner=NULL,lease_until=NULL,
              available_at=?,updated_at=?
-           WHERE task_id=? AND installation_id=? AND status='failed'`,
+           WHERE task_id=? AND installation_id=?
+             AND status IN ('failed','waiting','partial')`,
         )
         .run(
           input.availableAt,
@@ -3604,7 +3635,7 @@ export class Registry {
 
   completeCodingTaskSchedule(
     taskId: string,
-    status: "completed" | "failed" | "cancelled",
+    status: "completed" | "waiting" | "partial" | "failed" | "cancelled",
     now: number,
   ): void {
     const changed = this.db
@@ -3628,7 +3659,9 @@ export class Registry {
              lease_owner=CASE WHEN status IN ('queued','retry') THEN NULL ELSE lease_owner END,
              lease_until=CASE WHEN status IN ('queued','retry') THEN NULL ELSE lease_until END,
              updated_at=?
-         WHERE task_id=? AND status IN ('queued','retry','running')`,
+         WHERE task_id=? AND status IN (
+           'queued','retry','running','waiting','partial'
+         )`,
       )
       .run(now, taskId);
     if (Number(changed.changes) !== 1) {
