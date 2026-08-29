@@ -20,6 +20,7 @@ export interface CodingTaskExecutionOutcome {
   status: "completed" | "waiting" | "partial" | "failed" | "cancelled";
   resultText: string;
   errorText: string;
+  publicSummary?: string;
   integrationState: CodingTaskRecord["integrationState"];
   completedAt: number;
   resumeId?: string;

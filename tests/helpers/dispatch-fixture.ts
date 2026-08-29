@@ -225,6 +225,7 @@ export class FakeCodingExecutor implements CodingTaskExecutor {
     status: "completed",
     resultText: "implemented and verified",
     errorText: "",
+    publicSummary: "implemented and verified",
     integrationState: "completed",
     completedAt: 1_100,
   };

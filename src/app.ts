@@ -13,6 +13,7 @@ import { KnowLoomBridge } from "./knowledge/knowloom-bridge.ts";
 import { CodingTaskService } from "./coding/task-service.ts";
 import { CodingTaskScheduler } from "./coding/task-scheduler.ts";
 import { TaskRunner } from "./coding/task-runner.ts";
+import { CodingTaskExecutorRouter } from "./coding/executor-router.ts";
 import { IntegrationCoordinator } from "./coding/integration-coordinator.ts";
 import { CodingNotificationScheduler } from "./coding/notification-service.ts";
 import { RuntimeHost } from "./runtime/runtime-host.ts";
@@ -81,6 +82,26 @@ function purgeEnabledWorkspaces(
       // workspace commands surface the affected installation.
     }
   }
+}
+
+function hasUnfinishedAerieTasks(
+  registry: Registry,
+  workspaces: WorkspaceManager,
+): boolean {
+  for (const installation of registry.listInstallations()) {
+    try {
+      if (workspaces.open(installation).listCodingTasks().some(
+        (task) =>
+          task.executorKind === "aerie" &&
+          task.status !== "completed" &&
+          task.status !== "failed" &&
+          task.status !== "cancelled",
+      )) return true;
+    } catch {
+      // Workspace diagnostics surface inaccessible installations separately.
+    }
+  }
+  return false;
 }
 
 export interface AppReadiness {
@@ -198,28 +219,54 @@ export class AppHost {
       const codingConfigured = registry.listAgents().some(
         (agent) => agent.enabled && agent.capabilityPacks.includes("coding"),
       );
-      const codingRuntime: CodingRuntimePort = paths.codingExecutor === "runtime"
-        ? runtime
-        : createAerieRuntime(paths, codingConfigured);
+      const unfinishedAerieTasks = hasUnfinishedAerieTasks(registry, workspaces);
+      const aerieRequired =
+        unfinishedAerieTasks || (paths.codingExecutor === "aerie" && codingConfigured);
+      const shouldCreateAerie = paths.codingExecutor === "aerie" || unfinishedAerieTasks;
+      const aerieRuntime: CodingRuntimePort | null = shouldCreateAerie
+        ? createAerieRuntime(paths, aerieRequired)
+        : null;
+      const aerieIdentity = shouldCreateAerie
+        ? aerieExecutorIdentity(paths, aerieRequired)
+        : "";
       const executorIdentity = paths.codingExecutor === "runtime"
         ? "runtime"
-        : aerieExecutorIdentity(paths, codingConfigured);
+        : aerieIdentity;
       readiness.codingExecutor = {
         kind: paths.codingExecutor,
-        status: codingConfigured ? "ready" : "unused",
+        status: codingConfigured || unfinishedAerieTasks ? "ready" : "unused",
         identity: executorIdentity,
       };
-      const integration = new IntegrationCoordinator({
+      const runtimeIntegration = new IntegrationCoordinator({
         registry,
-        runtime: codingRuntime,
-        workerId: `voxloom-integration:${process.pid}`,
+        runtime,
+        workerId: `voxloom-integration:runtime:${process.pid}`,
         leaseMs: 30_000,
       });
-      const codingExecutor = new TaskRunner({
+      const runtimeExecutor = new TaskRunner({
         registry,
         workspaces,
-        runtime: codingRuntime,
-        integration,
+        runtime,
+        integration: runtimeIntegration,
+      });
+      const aerieExecutor = aerieRuntime === null
+        ? null
+        : new TaskRunner({
+            registry,
+            workspaces,
+            runtime: aerieRuntime,
+            integration: new IntegrationCoordinator({
+              registry,
+              runtime: aerieRuntime,
+              workerId: `voxloom-integration:aerie:${process.pid}`,
+              leaseMs: 30_000,
+            }),
+          });
+      const codingExecutor = new CodingTaskExecutorRouter({
+        runtime: { identity: "runtime", executor: runtimeExecutor },
+        ...(aerieExecutor === null
+          ? {}
+          : { aerie: { identity: aerieIdentity, executor: aerieExecutor } }),
       });
       dispatcher = new Dispatcher({
         registry,

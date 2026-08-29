@@ -42,7 +42,7 @@ export function ensureCodingTaskNotification(
   task: CodingTaskRecord,
   now: number,
 ): CodingTaskNotificationRecord {
-  if (!isTerminal(task)) throw new Error("coding task notification is not terminal");
+  if (!isReportable(task)) throw new Error("coding task notification is not reportable");
   const notification = store.ensureCodingTaskNotification(task.taskId, now);
   registry.ensureCodingNotificationSchedule({
     taskId: task.taskId,
@@ -58,7 +58,7 @@ export function materializeCodingTaskCompletionEffects(
   task: CodingTaskRecord,
   now: number,
 ): CodingTaskMessageEffect[] {
-  if (!isTerminal(task)) throw new Error("coding task completion is not terminal");
+  if (!isReportable(task)) throw new Error("coding task completion is not reportable");
   if (task.messageProtocolVersion !== 2) {
     throw new Error("coding task completion does not use message protocol 2");
   }
@@ -237,7 +237,7 @@ export class CodingNotificationScheduler {
     const store = this.#workspaces.open(installation);
     const task = store.getCodingTask(schedule.taskId);
     let notification = store.getCodingTaskNotification(schedule.taskId);
-    if (task === null || notification === null || !isTerminal(task)) {
+    if (task === null || notification === null || !isReportable(task)) {
       this.#registry.completeCodingNotification(schedule.taskId, "failed", now);
       return true;
     }
@@ -473,6 +473,10 @@ function isTerminal(task: CodingTaskRecord): boolean {
   return task.status === "completed" || task.status === "failed" || task.status === "cancelled";
 }
 
+function isReportable(task: CodingTaskRecord): boolean {
+  return isTerminal(task) || task.status === "waiting" || task.status === "partial";
+}
+
 function messageEffectTarget(
   task: CodingTaskRecord,
   kind: CodingTaskMessageKind,
@@ -516,14 +520,18 @@ function groupCompletionContent(task: CodingTaskRecord): string {
     ? "已完成"
     : task.status === "cancelled"
     ? "已取消"
+    : task.status === "waiting"
+    ? "已暂停，等待继续"
+    : task.status === "partial"
+    ? "已部分完成，需要关注"
     : "未顺利完成";
-  const source = task.status === "completed" ? task.resultText : task.errorText;
-  const summary = source
+  const summary = task.publicProjection.summary
     .split(/\r?\n/)
     .map((line) => line.trim())
     .find((line) => line !== "")
     ?.slice(0, 300) ?? "请查看单聊中的详细结果。";
-  return `${name} 发起的编程任务${status}。\n\n${summary}`;
+  const resumable = task.publicProjection.resumable ? "\n\n该任务可恢复继续。" : "";
+  return `${name} 发起的编程任务${status}。\n\n${summary}${resumable}`;
 }
 
 function directCompletionContent(task: CodingTaskRecord): string {
@@ -533,19 +541,28 @@ function directCompletionContent(task: CodingTaskRecord): string {
     completed: "已完成",
     conflict: "存在冲突，需要处理",
   }[task.integrationState];
+  const summary = task.publicProjection.summary.trim().slice(0, 6_000);
+  if (task.status === "waiting") {
+    return summary === ""
+      ? "你发起的编程任务已暂停，当前需要关注；该任务可恢复继续。"
+      : `你发起的编程任务已暂停，当前需要关注。\n\n${summary}\n\n该任务可恢复继续。`;
+  }
+  if (task.status === "partial") {
+    return summary === ""
+      ? "你发起的编程任务已部分完成，当前需要关注；该任务可恢复继续。"
+      : `你发起的编程任务已部分完成，当前需要关注。\n\n${summary}\n\n该任务可恢复继续。`;
+  }
   if (task.status === "completed") {
-    const result = task.resultText.trim().slice(0, 6_000);
-    return result === ""
+    return summary === ""
       ? `你发起的编程任务已完成。\n\n集成状态：${integration}`
-      : `你发起的编程任务已完成。\n\n${result}\n\n集成状态：${integration}`;
+      : `你发起的编程任务已完成。\n\n${summary}\n\n集成状态：${integration}`;
   }
   if (task.status === "cancelled") {
     return "你发起的编程任务已取消。";
   }
-  const detail = task.errorText.trim().slice(0, 4_000);
-  return detail === ""
+  return summary === ""
     ? `你发起的编程任务没有顺利完成。\n\n集成状态：${integration}`
-    : `你发起的编程任务没有顺利完成。\n\n${detail}\n\n集成状态：${integration}`;
+    : `你发起的编程任务没有顺利完成。\n\n${summary}\n\n集成状态：${integration}`;
 }
 
 function updateNotificationRollup(
@@ -608,13 +625,22 @@ function legacyNotificationMessage(
       text: `@${name} 你发起的编程任务已经结束，请查看单聊或联系管理员获取详情。`,
     };
   }
+  const summary = task.publicProjection.summary.trim().slice(0, 2_000);
+  if (task.status === "waiting" || task.status === "partial") {
+    const status = task.status === "waiting" ? "已暂停" : "已部分完成";
+    return {
+      format: "text",
+      text: summary === ""
+        ? `你发起的编程任务${status}，当前需要关注；该任务可恢复继续。`
+        : `你发起的编程任务${status}，当前需要关注。\n\n${summary}\n\n该任务可恢复继续。`,
+    };
+  }
   if (task.status === "completed") {
-    const result = task.resultText.trim().slice(0, 2_000);
     return {
       format: "markdown",
-      text: result === ""
+      text: summary === ""
         ? "你发起的编程任务已完成。"
-        : `你发起的编程任务已完成。\n\n${result}`,
+        : `你发起的编程任务已完成。\n\n${summary}`,
     };
   }
   if (task.status === "cancelled") {

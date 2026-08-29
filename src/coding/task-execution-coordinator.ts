@@ -142,6 +142,12 @@ export class CodingTaskExecutionCoordinator {
           patch: {
             resultText: outcome.resultText,
             errorText: outcome.errorText,
+            publicProjection: {
+              ...current.publicProjection,
+              status: outcome.status,
+              summary: outcome.publicSummary?.trim() || current.publicProjection.summary,
+              resumable: attention,
+            },
             integrationState: outcome.integrationState,
             childRuntimeRunIds:
               outcome.childRuntimeRunIds ?? current.childRuntimeRunIds,
@@ -156,6 +162,16 @@ export class CodingTaskExecutionCoordinator {
           throw new Error(`coding task ${task.taskId} did not enter attention state`);
         }
         retainCodingTaskContext(store, paused, "attention", outcome.completedAt);
+        if (paused.messageProtocolVersion === 1) {
+          ensureCodingTaskNotification(registry, store, paused, outcome.completedAt);
+        } else if (paused.completionDelivery === "proactive_required") {
+          materializeCodingTaskCompletionEffects(
+            registry,
+            store,
+            paused,
+            outcome.completedAt,
+          );
+        }
         registry.completeCodingTaskSchedule(
           task.taskId,
           outcome.status,

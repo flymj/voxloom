@@ -813,13 +813,17 @@ export class Dispatcher {
       task.status === "completed" ||
       task.status === "failed" ||
       task.status === "cancelled";
+    const attention = task.status === "waiting" || task.status === "partial";
+    const reportable = terminal || attention;
     const scheduleTerminal =
       schedule.status === "completed" ||
       schedule.status === "failed" ||
       schedule.status === "cancelled";
+    const scheduleReportable =
+      scheduleTerminal || schedule.status === "waiting" || schedule.status === "partial";
     if (
-      terminal &&
-      scheduleTerminal &&
+      reportable &&
+      scheduleReportable &&
       task.completionDelivery === "source_stream_pending"
     ) {
       const resultText = foregroundCodingResult(task);
@@ -830,9 +834,13 @@ export class Dispatcher {
             installationId: input.installation.installationId,
             runtimeSessionId: task.runtimeSessionId || "coding-task",
             runtimeRunId: task.parentRuntimeRunId || task.taskId,
-            status: task.status === "completed" ? "completed" : "failed",
+            status: task.status === "completed"
+              ? "completed"
+              : attention
+              ? "partial"
+              : "failed",
             resultText,
-            errorText: task.errorText,
+            errorText: "",
           },
           { allowApplicationTerminalResult: true },
         );
@@ -884,7 +892,7 @@ export class Dispatcher {
       return;
     }
     if (
-      !terminal &&
+      !reportable &&
       task.completionDelivery === "source_stream_pending" &&
       (schedule.leaseOwner === null || schedule.leaseOwner === this.#workerId)
     ) {
@@ -966,14 +974,23 @@ export class Dispatcher {
 }
 
 function foregroundCodingResult(task: CodingTaskRecord): string {
+  const summary = task.publicProjection.summary.trim().slice(0, 6_000);
+  if (task.status === "waiting") {
+    return summary === ""
+      ? "编程任务已暂停，当前需要关注；该任务可恢复继续。"
+      : `编程任务已暂停，当前需要关注。\n\n${summary}\n\n该任务可恢复继续。`;
+  }
+  if (task.status === "partial") {
+    return summary === ""
+      ? "编程任务已部分完成，当前需要关注；该任务可恢复继续。"
+      : `编程任务已部分完成，当前需要关注。\n\n${summary}\n\n该任务可恢复继续。`;
+  }
   if (task.status === "completed") {
-    const result = task.resultText.trim().slice(0, 6_000);
-    return result === "" ? "编程任务已完成。" : `编程任务已完成。\n\n${result}`;
+    return summary === "" ? "编程任务已完成。" : `编程任务已完成。\n\n${summary}`;
   }
   if (task.status === "cancelled") return "编程任务已取消。";
-  const detail = task.errorText.trim().slice(0, 4_000);
   const conflict = task.integrationState === "conflict"
     ? "集成时发生冲突，需要处理。"
     : "编程任务没有顺利完成。";
-  return detail === "" ? conflict : `${conflict}\n\n${detail}`;
+  return summary === "" ? conflict : `${conflict}\n\n${summary}`;
 }

@@ -4,6 +4,7 @@ import { realpathSync } from "node:fs";
 import type { ConversationInstallation } from "../domain.ts";
 import type { CodingTaskScheduleRecord, Registry } from "../storage/registry.ts";
 import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
+import { PublicPathPolicy } from "../presentation/public-path-policy.ts";
 import type {
   CodingTaskExecutionOutcome,
   CodingTaskExecutor,
@@ -144,6 +145,13 @@ export class TaskRunner implements CodingTaskExecutor {
         }
       },
     });
+    const publicSummary = new PublicPathPolicy({
+      roots: [{ path: workspace.rootPath, displayName: workspace.displayName }],
+    }).sanitize(
+      (result.status === "failed" || result.status === "cancelled"
+        ? result.errorText || result.resultText
+        : result.resultText || result.errorText),
+    ).trim().slice(0, 6_000);
     if (result.correlationId !== runtimeCorrelationId) {
       throw new Error("Runtime returned a foreign coding task correlation");
     }
@@ -203,6 +211,7 @@ export class TaskRunner implements CodingTaskExecutor {
         status: "cancelled",
         resultText: result.resultText,
         errorText: "cancelled by the originating user",
+        publicSummary,
         integrationState: "pending",
         completedAt: this.#now(),
         childRuntimeRunIds: result.childRuns.map((child) => child.runtimeRunId),
@@ -213,6 +222,7 @@ export class TaskRunner implements CodingTaskExecutor {
         status: "failed",
         resultText: result.resultText,
         errorText: result.errorText || "Runtime coding task failed",
+        publicSummary,
         integrationState: "pending",
         completedAt: this.#now(),
         childRuntimeRunIds: result.childRuns.map((child) => child.runtimeRunId),
@@ -223,6 +233,7 @@ export class TaskRunner implements CodingTaskExecutor {
         status: "cancelled",
         resultText: result.resultText,
         errorText: result.errorText,
+        publicSummary,
         integrationState: "pending",
         completedAt: this.#now(),
         ...(result.resumeId === undefined ? {} : { resumeId: result.resumeId }),
@@ -234,6 +245,7 @@ export class TaskRunner implements CodingTaskExecutor {
         status: result.status,
         resultText: result.resultText,
         errorText: result.errorText,
+        publicSummary,
         integrationState: "pending",
         completedAt: this.#now(),
         resumeId: result.resumeId ?? result.runtimeRunId,
@@ -259,6 +271,7 @@ export class TaskRunner implements CodingTaskExecutor {
         status: "failed",
         resultText: result.resultText,
         errorText: integration.errorText || "coding integration conflicted",
+        publicSummary,
         integrationState: "conflict",
         completedAt: this.#now(),
         childRuntimeRunIds: result.childRuns.map((child) => child.runtimeRunId),
@@ -268,6 +281,7 @@ export class TaskRunner implements CodingTaskExecutor {
       status: "completed",
       resultText: result.resultText,
       errorText: "",
+      publicSummary,
       integrationState: "completed",
       completedAt: this.#now(),
       childRuntimeRunIds: result.childRuns.map((child) => child.runtimeRunId),

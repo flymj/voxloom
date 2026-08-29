@@ -11,6 +11,7 @@ import {
 } from "../src/coding/task-service.ts";
 import { CodingTaskScheduler } from "../src/coding/task-scheduler.ts";
 import { CodingTaskExecutionCoordinator } from "../src/coding/task-execution-coordinator.ts";
+import { CodingTaskExecutorRouter } from "../src/coding/executor-router.ts";
 import {
   TaskRunner,
   type CodingRuntimeTaskInput,
@@ -218,6 +219,72 @@ test("migrates existing coding tasks to the runtime executor identity", () => {
   expect(reopened.listCodingTaskEvents(task.taskId)).toHaveLength(1);
 });
 
+test("executor routing keeps in-flight tasks on their snapshotted host", async () => {
+  const value = fixture("group-a");
+  const task = new CodingTaskService(value.registry, value.workspaces).admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    admittedAt: 20,
+  });
+  const schedule = value.registry.claimCodingTask("worker", 21, 1_000)!;
+  const calls: string[] = [];
+  const outcome = {
+    status: "completed" as const,
+    resultText: "done",
+    errorText: "",
+    integrationState: "completed" as const,
+    completedAt: 30,
+  };
+  const router = new CodingTaskExecutorRouter({
+    runtime: {
+      identity: "runtime",
+      executor: {
+        async execute() {
+          calls.push("runtime");
+          return outcome;
+        },
+      },
+    },
+    aerie: {
+      identity: "sha256:aerie-v1",
+      executor: {
+        async execute() {
+          calls.push("aerie");
+          return outcome;
+        },
+      },
+    },
+  });
+
+  await router.execute({
+    schedule,
+    installation: value.installation,
+    task: { ...task, executorKind: "runtime", executorIdentity: "" },
+  });
+  await router.execute({
+    schedule,
+    installation: value.installation,
+    task: {
+      ...task,
+      executorKind: "aerie",
+      executorIdentity: "sha256:aerie-v1",
+    },
+  });
+  await expect(router.execute({
+    schedule,
+    installation: value.installation,
+    task: {
+      ...task,
+      executorKind: "aerie",
+      executorIdentity: "sha256:aerie-v0",
+    },
+  })).rejects.toThrow("identity");
+
+  expect(calls).toEqual(["runtime", "aerie"]);
+});
+
 test("keeps task content invisible across installation workspaces", () => {
   const first = fixture("group-a");
   const second = fixture("group-b");
@@ -409,6 +476,12 @@ test("protocol-v2 background completion waits for acceptance then delivers group
     detail: {},
     patch: {
       resultText: "README 已更新。\n测试全部通过。",
+      publicProjection: {
+        ...task.publicProjection,
+        status: "completed",
+        summary: "README 已更新。\n测试全部通过。",
+        resumable: false,
+      },
       integrationState: "completed",
       completedAt: 30,
     },
@@ -580,6 +653,49 @@ test("protocol-v2 group completion sanitizes textual attribution", () => {
   expect(firstLine).toBe("Bad Name 发起的编程任务已完成。");
   expect(firstLine).not.toContain("@");
   expect(firstLine).not.toContain("\r");
+});
+
+test("protocol-v2 completion messages render only the public projection", () => {
+  const value = fixture("group-a");
+  const task = new CodingTaskService(value.registry, value.workspaces).admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    acknowledgement: "收到。",
+    admittedAt: 20,
+  });
+  const store = value.workspaces.open(value.installation);
+  const completed = store.transitionCodingTask({
+    taskId: task.taskId,
+    expectedRevision: task.revision,
+    expectedStatus: "queued",
+    nextStatus: "completed",
+    updatedAt: 30,
+    eventType: "test.completed",
+    detail: {},
+    patch: {
+      resultText: "private result at /Users/operator/secret-repository/src/index.ts",
+      errorText: "private token=do-not-publish",
+      publicProjection: {
+        ...task.publicProjection,
+        status: "completed",
+        summary: "公开摘要：实现与验证均已完成。",
+        resumable: false,
+      },
+      completedAt: 30,
+    },
+  });
+
+  materializeCodingTaskCompletionEffects(value.registry, store, completed, 30);
+
+  const content = store.listCodingTaskMessageEffects(task.taskId)
+    .filter((effect) => effect.kind !== "acceptance")
+    .map((effect) => effect.content)
+    .join("\n");
+  expect(content).toContain("公开摘要：实现与验证均已完成。");
+  expect(content).not.toContain("/Users/operator/secret-repository");
+  expect(content).not.toContain("do-not-publish");
 });
 
 test("protocol-v2 direct-origin completion creates no group effect", () => {
@@ -772,6 +888,54 @@ test("repairs a missing global index after local task admission commits", () => 
   expect(
     value.registry.getCodingTaskMessageSchedule(taskId, "acceptance"),
   ).toMatchObject({ status: "pending" });
+});
+
+test("reconciliation preserves resumable attention notifications", () => {
+  const value = fixture("group-a");
+  const service = new CodingTaskService(value.registry, value.workspaces);
+  const task = service.admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    acknowledgement: "收到，任务已进入后台。",
+    admittedAt: 20,
+  });
+  const store = value.workspaces.open(value.installation);
+  value.registry.claimCodingTask("worker", 25, 1_000);
+  const waiting = store.transitionCodingTask({
+    taskId: task.taskId,
+    expectedRevision: task.revision,
+    expectedStatus: "queued",
+    nextStatus: "waiting",
+    updatedAt: 30,
+    eventType: "test.waiting",
+    detail: {},
+    patch: {
+      resumeId: "resume-1",
+      publicProjection: {
+        ...task.publicProjection,
+        status: "waiting",
+        summary: "需要用户确认后继续。",
+        resumable: true,
+      },
+    },
+  });
+  value.registry.completeCodingTaskSchedule(task.taskId, "waiting", 30);
+
+  service.reconcileInstallation(value.installation, 40);
+
+  expect(store.getCodingTask(task.taskId)).toMatchObject({
+    status: "waiting",
+    revision: waiting.revision,
+  });
+  expect(store.listCodingTaskMessageEffects(task.taskId).map((effect) => effect.kind))
+    .toEqual(["acceptance", "completion_group", "completion_direct"]);
+  expect(store.getCodingTaskMessageEffect(task.taskId, "completion_direct")?.content)
+    .toContain("可恢复继续");
+  expect(value.registry.getCodingTaskSchedule(task.taskId)).toMatchObject({
+    status: "waiting",
+  });
 });
 
 test("schedules unbounded installation tasks without blocking foreground work", async () => {
@@ -1239,6 +1403,7 @@ test("Aerie executor identity and waiting task remain durable until explicit res
     inbox: value.inbox,
     agent: value.agent,
     codingWorkspace: value.codingWorkspace,
+    acknowledgement: "收到，任务已进入后台。",
     requiresWrite: false,
     admittedAt: 20,
   });
@@ -1261,7 +1426,8 @@ test("Aerie executor identity and waiting task remain durable until explicit res
           runtimeTaskId: "aerie-task-1",
           resumeId: "aerie-run-1",
           status: "waiting",
-          resultText: "需要恢复后继续",
+          resultText:
+            `需要查看 ${value.codingWorkspace.rootPath}/src/index.ts 后恢复继续`,
           errorText: "",
           childRuns: [],
         };
@@ -1313,7 +1479,14 @@ test("Aerie executor identity and waiting task remain durable until explicit res
     runtimeSessionId: "aerie-session-1",
     parentRuntimeRunId: "aerie-run-1",
     resumeId: "aerie-run-1",
+    publicProjection: {
+      status: "waiting",
+      resumable: true,
+    },
   });
+  const paused = value.workspaces.open(value.installation).getCodingTask(task.taskId)!;
+  expect(paused.publicProjection.summary).toContain("需要查看");
+  expect(paused.publicProjection.summary).not.toContain(value.codingWorkspace.rootPath);
   expect(value.registry.getCodingTaskSchedule(task.taskId)).toMatchObject({
     status: "waiting",
     leaseOwner: null,
@@ -1321,8 +1494,20 @@ test("Aerie executor identity and waiting task remain durable until explicit res
   });
   await scheduler.tick(40);
   expect(calls).toHaveLength(1);
-  expect(value.workspaces.open(value.installation).listCodingTaskMessageEffects(task.taskId))
-    .toHaveLength(0);
+  const effects = value.workspaces.open(value.installation)
+    .listCodingTaskMessageEffects(task.taskId);
+  expect(effects.map((effect) => effect.kind)).toEqual([
+    "acceptance",
+    "completion_group",
+    "completion_direct",
+  ]);
+  const attention = effects
+    .filter((effect) => effect.kind !== "acceptance")
+    .map((effect) => effect.content)
+    .join("\n");
+  expect(attention).toContain("需要查看");
+  expect(attention).toContain("可恢复");
+  expect(attention).not.toContain(value.codingWorkspace.rootPath);
 
   const waiting = value.workspaces.open(value.installation).getCodingTask(task.taskId)!;
   service.requestRetry({
@@ -1949,6 +2134,12 @@ test("notification delivers terminal task detail directly to its originator", as
     detail: {},
     patch: {
       resultText: "README 已更新，测试通过。",
+      publicProjection: {
+        ...task.publicProjection,
+        status: "completed",
+        summary: "README 已更新，测试通过。",
+        resumable: false,
+      },
       integrationState: "completed",
       completedAt: 30,
     },

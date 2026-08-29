@@ -452,10 +452,12 @@ export class CodingTaskService {
         task.status === "completed" ||
         task.status === "failed" ||
         task.status === "cancelled";
+      const attentionTask = task.status === "waiting" || task.status === "partial";
+      const reportableTask = terminalTask || attentionTask;
       const foregroundNeedsProactiveRecovery =
         task.executionMode === "foreground" &&
         task.completionDelivery === "source_stream_pending" &&
-        (terminalTask ||
+        (reportableTask ||
           taskSchedule === null ||
           taskSchedule === undefined ||
           taskSchedule.status === "queued" ||
@@ -498,15 +500,13 @@ export class CodingTaskService {
         }
         if (before === null) repaired += 1;
       }
-      if (
-        task.status === "completed" ||
-        task.status === "failed" ||
-        task.status === "cancelled"
-      ) {
-        retainCodingTaskContext(store, task, "terminal", now);
-        const before = store.listCodingTaskMessageEffects(task.taskId).length;
-        this.#materializeCompletion(store, task, now);
-        if (store.listCodingTaskMessageEffects(task.taskId).length > before) repaired += 1;
+      if (reportableTask) {
+        retainCodingTaskContext(store, task, attentionTask ? "attention" : "terminal", now);
+        if (task.completionDelivery === "proactive_required") {
+          const before = store.listCodingTaskMessageEffects(task.taskId).length;
+          this.#materializeCompletion(store, task, now);
+          if (store.listCodingTaskMessageEffects(task.taskId).length > before) repaired += 1;
+        }
       } else if (store.deleteCodingTaskCompletionEffects(task.taskId) > 0) {
         this.schedule.deleteCodingTaskCompletionSchedules?.(task.taskId);
         repaired += 1;
@@ -567,7 +567,9 @@ export class CodingTaskService {
         if (
           task.status !== "completed" &&
           task.status !== "failed" &&
-          task.status !== "cancelled"
+          task.status !== "cancelled" &&
+          task.status !== "waiting" &&
+          task.status !== "partial"
         ) {
           continue;
         }
@@ -684,6 +686,9 @@ export class CodingTaskService {
         resultText: "",
         errorText: "",
         notificationState: "pending",
+        completionDelivery: current.executionMode === "foreground"
+          ? "proactive_required"
+          : current.completionDelivery,
         startedAt: null,
         completedAt: null,
       },

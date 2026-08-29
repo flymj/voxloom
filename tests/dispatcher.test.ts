@@ -363,6 +363,68 @@ test("foreground coding owns the durable task and finalizes the source stream", 
   expect(fixture.channel.sent).toHaveLength(0);
 });
 
+test("foreground coding presents a waiting result as resumable attention", async () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind(
+    "group-a",
+    "Builder",
+    "Build and verify",
+    {
+      capabilityPacks: ["coding"],
+      codingWorkspace: true,
+      codingExecutionMode: "foreground",
+    },
+  );
+  fixture.runtime.intentPreview = {
+    selectedCapability: "coding",
+    intent: "change",
+    workflow: "implementation",
+    confidence: 1,
+    requiresWrite: true,
+  };
+  fixture.codingExecutor.outcome = {
+    status: "waiting",
+    resultText: "private waiting detail",
+    errorText: "",
+    publicSummary: "需要用户确认后继续。",
+    integrationState: "pending",
+    completedAt: 1_100,
+    resumeId: "resume-1",
+  };
+  const inboxId = fixture.acceptMention(
+    "group-a",
+    "event-waiting",
+    "请修改 README",
+  );
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  const task = fixture.workspaceManager.open(installation).listCodingTasks()[0]!;
+  const finalUpdate = { ...fixture.channel.updates.at(-1)! };
+  const finalContent = String(finalUpdate.content ?? "");
+  expect(finalUpdate).toMatchObject({
+    final: true,
+    content: expect.stringContaining("可恢复继续"),
+  });
+  expect(finalContent).toContain("需要用户确认后继续");
+  expect(finalContent).not.toContain(
+    "private waiting detail",
+  );
+  expect(task).toMatchObject({
+    status: "waiting",
+    completionDelivery: "source_stream_delivered",
+    resumeId: "resume-1",
+  });
+  expect(fixture.registry.getCodingTaskSchedule(task.taskId)).toMatchObject({
+    status: "waiting",
+    leaseOwner: null,
+  });
+  expect(fixture.registry.getInbox(inboxId)?.status).toBe("completed");
+  expect(
+    fixture.workspaceManager.open(installation).listCodingTaskMessageEffects(task.taskId),
+  ).toEqual([]);
+});
+
 test("foreground coding degrades visibly to background when installation capacity is full", async () => {
   const fixture = makeDispatchFixture();
   const installation = fixture.bind(
@@ -592,6 +654,7 @@ test("foreground coding renders a bounded conflict result in the source stream",
     status: "failed",
     resultText: "",
     errorText: "merge conflict in README",
+    publicSummary: "merge conflict in README",
     integrationState: "conflict",
     completedAt: 1_100,
   };
