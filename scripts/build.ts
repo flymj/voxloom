@@ -1,12 +1,19 @@
 import {
+  chmodSync,
   mkdirSync,
   readFileSync,
   readdirSync,
   realpathSync,
   unlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { join, relative } from "node:path";
 import { createHash } from "node:crypto";
+
+import {
+  embeddedBinaryPaths,
+  neutralizeBinaryPaths,
+} from "./binary-paths.ts";
 
 const bunBuildArtifact = /^\..+\.bun-build$/;
 const artifactsBeforeBuild = new Set(
@@ -164,4 +171,33 @@ for (const name of readdirSync(".")) {
 if (build.exitCode !== 0) {
   throw new Error(new TextDecoder().decode(build.stderr));
 }
+const privateBuildPaths = [
+  process.cwd(),
+  realpathSync("."),
+  runtimeSourceRoot,
+  runtimeSourcePackage,
+  agentCorePath,
+];
+const neutralized = neutralizeBinaryPaths(readFileSync(outfile), privateBuildPaths);
+writeFileSync(outfile, neutralized.binary);
+chmodSync(outfile, 0o755);
+const retainedPaths = embeddedBinaryPaths(neutralized.binary, privateBuildPaths);
+if (retainedPaths.length > 0) {
+  throw new Error("compiled binary retained a private source checkout path");
+}
+if (process.platform === "darwin") {
+  const signed = Bun.spawnSync([
+    "/usr/bin/codesign",
+    "--force",
+    "--sign",
+    "-",
+    outfile,
+  ]);
+  if (signed.exitCode !== 0) {
+    throw new Error("cannot re-sign the path-neutral compiled binary");
+  }
+}
 process.stdout.write(new TextDecoder().decode(build.stdout));
+process.stdout.write(
+  `${JSON.stringify({ neutralized_build_paths: neutralized.replacements })}\n`,
+);
