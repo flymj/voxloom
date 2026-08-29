@@ -25,12 +25,11 @@ const runtimeDependency = projectManifest.dependencies?.["@aerie/agent-core"];
 if (typeof runtimeDependency !== "string" || !runtimeDependency.startsWith("file:")) {
   throw new Error("compiled smoke requires a file-backed Runtime dependency");
 }
-const runtimeSourcePackage = realpathSync(
-  join(projectRoot, runtimeDependency.slice("file:".length)),
-);
-const runtimeSourceRoot = realpathSync(
-  gitValue(runtimeSourcePackage, ["rev-parse", "--show-toplevel"]),
-);
+const runtimeOverride = process.env["VOXLOOM_RUNTIME_SOURCE_ROOT"]?.trim();
+const runtimeSourcePackage = runtimeOverride
+  ? realpathSync(join(realpathSync(runtimeOverride), "agent-core"))
+  : realpathSync(join(projectRoot, runtimeDependency.slice("file:".length)));
+const runtimeSourceRoot = realpathSync(gitValue(runtimeSourcePackage, ["rev-parse", "--show-toplevel"]));
 const expectedVoxLoomRevision = gitValue(projectRoot, ["rev-parse", "HEAD"]);
 const expectedRuntimeRevision = gitValue(runtimeSourceRoot, ["rev-parse", "HEAD"]);
 

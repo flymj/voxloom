@@ -44,6 +44,15 @@ function runtimeSourceForInstalledPackage(): {
   sourceRoot: string;
   sourcePackage: string;
 } {
+  const override = process.env["VOXLOOM_RUNTIME_SOURCE_ROOT"]?.trim();
+  if (override) {
+    const sourceRoot = realpathSync(override);
+    const sourcePackage = realpathSync(join(sourceRoot, "agent-core"));
+    if (gitValue(sourceRoot, ["rev-parse", "--show-toplevel"]) !== sourceRoot) {
+      throw new Error("VOXLOOM_RUNTIME_SOURCE_ROOT must name a Runtime repository root");
+    }
+    return { sourceRoot, sourcePackage };
+  }
   const projectManifest = JSON.parse(readFileSync("package.json", "utf8")) as {
     dependencies?: Record<string, unknown>;
   };
