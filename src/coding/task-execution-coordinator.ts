@@ -10,6 +10,7 @@ import {
 } from "./notification-service.ts";
 import type { CodingTaskExecutor } from "./task-scheduler.ts";
 import type { CodingTaskRecord, CodingTaskStatus } from "./task-model.ts";
+import { retainCodingTaskContext } from "./task-context.ts";
 
 export class CodingTaskExecutionCoordinator {
   constructor(
@@ -154,6 +155,7 @@ export class CodingTaskExecutionCoordinator {
         if (paused === null || paused.status !== outcome.status) {
           throw new Error(`coding task ${task.taskId} did not enter attention state`);
         }
+        retainCodingTaskContext(store, paused, "attention", outcome.completedAt);
         registry.completeCodingTaskSchedule(
           task.taskId,
           outcome.status,
@@ -165,6 +167,7 @@ export class CodingTaskExecutionCoordinator {
       if (terminal === null || !isTerminal(terminal.status)) {
         throw new Error(`coding task ${task.taskId} did not become terminal`);
       }
+      retainCodingTaskContext(store, terminal, "terminal", outcome.completedAt);
       if (terminal.messageProtocolVersion === 1) {
         ensureCodingTaskNotification(registry, store, terminal, outcome.completedAt);
       } else if (terminal.completionDelivery === "proactive_required") {

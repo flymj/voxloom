@@ -817,6 +817,59 @@ test("repository inspection never falls back to a foreground Runtime code-eviden
   ).toHaveLength(1);
 });
 
+test("a CodingTask outcome is available to the main Agent when the user asks why it failed", async () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind(
+    "group-a",
+    "Teammate",
+    "Help and build",
+    { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+  );
+  fixture.runtime.intentPreview = {
+    selectedCapability: "coding",
+    intent: "inspect repository",
+    workflow: "plan",
+    confidence: 0.99,
+    requiresWrite: false,
+  };
+  fixture.acceptMention("group-a", "event-code", "检查为什么构建失败");
+  const dispatcher = new Dispatcher(fixture.dependencies);
+  await dispatcher.tick(1_000);
+  fixture.codingExecutor.outcome = {
+    status: "failed",
+    resultText: "",
+    errorText: "/Users/private/project/build.log",
+    integrationState: "pending",
+    completedAt: 2_000,
+  };
+  const scheduler = new CodingTaskScheduler({
+    registry: fixture.registry,
+    workspaces: fixture.workspaceManager,
+    executor: fixture.codingExecutor,
+    workerId: "memory-worker",
+    leaseMs: 1_000,
+  });
+  await scheduler.tick(1_500);
+  await scheduler.stop();
+
+  fixture.runtime.intentPreview = {
+    selectedCapability: "assistant",
+    intent: "conversation",
+    workflow: "conversation",
+    confidence: 1,
+    requiresWrite: false,
+  };
+  const followupId = fixture.acceptMention("group-a", "event-followup", "这是为什么 fail 啊？");
+  await dispatcher.tick(3_000);
+  const followup = fixture.runtime.calls.find((call) => call.correlationId === followupId);
+  expect(followup?.instructions.join("\n")).toContain("MAIN_AGENT_CODING_CONTEXT");
+  expect(followup?.instructions.join("\n")).toContain("failed");
+  expect(followup?.instructions.join("\n")).toContain("检查为什么构建失败");
+  expect(followup?.instructions.join("\n")).not.toContain("/Users/private");
+  expect(fixture.workspaceManager.open(installation).listRecentCodingContexts(10))
+    .toHaveLength(2);
+});
+
 test("capability routing retries preview failure without write authority or task", async () => {
   const fixture = makeDispatchFixture();
   const installation = fixture.bind(

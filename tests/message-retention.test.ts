@@ -91,3 +91,29 @@ test("recent conversation windows are bounded and remain chronological", async (
     "answer:第三条",
   ]);
 });
+
+test("CodingTask context retention is idempotent and independently queryable", () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind("group-a", "Builder", "Build", {
+    capabilityPacks: ["assistant", "coding"],
+    codingWorkspace: true,
+  });
+  const store = fixture.workspaceManager.open(installation);
+  const input = {
+    retentionKey: "coding-task:task-1:terminal",
+    runtimeRunId: "coding-context:task-1:terminal",
+    actorId: installation.agentId,
+    actorDisplayName: "Builder",
+    text: "任务 task-1 状态 failed，可恢复：否",
+    recordedAt: 1_000,
+  };
+  expect(store.retainAssistantContextOnce(input)).toBe(true);
+  expect(store.retainAssistantContextOnce(input)).toBe(false);
+  expect(store.listRecentCodingContexts(5)).toEqual([
+    expect.objectContaining({
+      retentionKey: "coding-task:task-1:terminal",
+      messageType: "coding_context",
+      text: input.text,
+    }),
+  ]);
+});

@@ -119,6 +119,20 @@ function outboundBody(run: RunReceipt): OutboundMessage {
   };
 }
 
+function mainAgentCodingContext(
+  workspace: ReturnType<WorkspaceManager["open"]> | undefined,
+  policy: PublicPathPolicy,
+): string | null {
+  if (workspace === undefined) return null;
+  const contexts = workspace.listRecentCodingContexts(8);
+  if (contexts.length === 0) return null;
+  const body = contexts
+    .map((context) => policy.sanitize(context.text))
+    .join("\n\n---\n\n")
+    .slice(-12_000);
+  return `MAIN_AGENT_CODING_CONTEXT\n下面是本会话最近的编程任务公开状态，用于理解用户追问。不要假装这些任务发生在当前前台 Run，也不要暴露本地路径。\n\n${body}`;
+}
+
 export class Dispatcher {
   readonly #registry: Registry;
   readonly #runtime: RuntimePort;
@@ -631,6 +645,10 @@ export class Dispatcher {
         } catch {
           knowledgeInstruction = null;
         }
+        const codingContextInstruction = mainAgentCodingContext(
+          workspace,
+          this.#pathPolicy(installation),
+        );
         const result = await this.#runtime.run(
           {
             correlationId: inbox.inboxId,
@@ -643,6 +661,7 @@ export class Dispatcher {
               [
                 agent.instructions,
                 ...(knowledgeInstruction === null ? [] : [knowledgeInstruction]),
+                ...(codingContextInstruction === null ? [] : [codingContextInstruction]),
               ],
             modelId: agent.modelId,
             message: event.text,

@@ -19,7 +19,7 @@ import type {
   CodingTaskStatus,
 } from "../coding/task-model.ts";
 
-const WORKSPACE_SCHEMA_VERSION = 6;
+const WORKSPACE_SCHEMA_VERSION = 7;
 export const MESSAGE_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
 const COUNTABLE_TABLES = new Set([
   "workspace_meta",
@@ -70,6 +70,7 @@ export interface StaticBundleRecord {
 
 export interface ConversationMessageRecord {
   messageId: string;
+  retentionKey: string | null;
   inboxId: string | null;
   runtimeRunId: string | null;
   direction: "inbound" | "assistant";
@@ -116,6 +117,7 @@ interface DynamicCandidateRow {
 
 interface ConversationMessageRow {
   message_id: string;
+  retention_key: string | null;
   inbox_id: string | null;
   runtime_run_id: string | null;
   direction: "inbound" | "assistant";
@@ -344,6 +346,7 @@ export class WorkspaceStore {
           );
           CREATE TABLE IF NOT EXISTS conversation_messages(
             message_id TEXT PRIMARY KEY,
+            retention_key TEXT,
             inbox_id TEXT,
             runtime_run_id TEXT,
             direction TEXT NOT NULL CHECK(direction IN ('inbound','assistant')),
@@ -541,6 +544,11 @@ export class WorkspaceStore {
           )
           .get() as WorkspaceMetaRow | null;
         if (existing === null) {
+          database.exec(`
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_workspace_message_retention_key
+              ON conversation_messages(retention_key)
+              WHERE retention_key IS NOT NULL;
+          `);
           database
             .query(
               "INSERT INTO workspace_meta(singleton,schema_version,workspace_id,installation_id,created_at,maintained_at) VALUES(1,?,?,?,?,?)",
@@ -555,7 +563,7 @@ export class WorkspaceStore {
           return;
         }
         if (
-          ![1, 2, 3, 4, 5, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
+          ![1, 2, 3, 4, 5, 6, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
           existing.workspace_id !== workspaceId ||
           existing.installation_id !== installationId
         ) {
@@ -765,6 +773,21 @@ export class WorkspaceStore {
               DROP TABLE coding_tasks_v5;
             `);
           }
+          if (existing.schema_version < 7) {
+            const messageColumns = database
+              .query("PRAGMA table_info(conversation_messages)")
+              .all() as Array<{ name: string }>;
+            if (!messageColumns.some((item) => item.name === "retention_key")) {
+              database.exec(
+                "ALTER TABLE conversation_messages ADD COLUMN retention_key TEXT",
+              );
+            }
+            database.exec(`
+              CREATE UNIQUE INDEX IF NOT EXISTS idx_workspace_message_retention_key
+                ON conversation_messages(retention_key)
+                WHERE retention_key IS NOT NULL;
+            `);
+          }
           database
             .query(
               "UPDATE workspace_meta SET schema_version=?,maintained_at=? WHERE singleton=1",
@@ -809,6 +832,7 @@ export class WorkspaceStore {
     this.#retainMessage({
       ...input,
       messageId: crypto.randomUUID(),
+      retentionKey: null,
       runtimeRunId: null,
       direction: "inbound",
     });
@@ -825,9 +849,31 @@ export class WorkspaceStore {
     this.#retainMessage({
       ...input,
       messageId: crypto.randomUUID(),
+      retentionKey: null,
       inboxId: null,
       direction: "assistant",
       messageType: input.messageType ?? "text",
+      occurredAt: input.recordedAt,
+    });
+  }
+
+  retainAssistantContextOnce(input: {
+    retentionKey: string;
+    runtimeRunId: string;
+    actorId: string;
+    actorDisplayName: string;
+    text: string;
+    recordedAt: number;
+  }): boolean {
+    if (input.retentionKey.trim() === "") {
+      throw new Error("retained context key is required");
+    }
+    return this.#retainMessage({
+      ...input,
+      messageId: crypto.randomUUID(),
+      inboxId: null,
+      direction: "assistant",
+      messageType: "coding_context",
       occurredAt: input.recordedAt,
     });
   }
@@ -845,6 +891,7 @@ export class WorkspaceStore {
         .all() as ConversationMessageRow[]
     ).map((row) => ({
       messageId: row.message_id,
+      retentionKey: row.retention_key,
       inboxId: row.inbox_id,
       runtimeRunId: row.runtime_run_id,
       direction: row.direction,
@@ -880,6 +927,39 @@ export class WorkspaceStore {
         .all(limit) as ConversationMessageRow[]
     ).map((row) => ({
       messageId: row.message_id,
+      retentionKey: row.retention_key,
+      inboxId: row.inbox_id,
+      runtimeRunId: row.runtime_run_id,
+      direction: row.direction,
+      messageType: row.message_type,
+      actorId: row.actor_id,
+      actorDisplayName: row.actor_display_name,
+      text: row.text,
+      occurredAt: row.occurred_at,
+      recordedAt: row.recorded_at,
+      expiresAt: row.expires_at,
+    }));
+  }
+
+  listRecentCodingContexts(limit = 8): ConversationMessageRecord[] {
+    this.#assertOpen();
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50) {
+      throw new Error("coding context limit must be between 1 and 50");
+    }
+    return (
+      this.#database
+        .query(
+          `SELECT * FROM (
+             SELECT * FROM conversation_messages
+             WHERE direction='assistant' AND message_type='coding_context'
+             ORDER BY recorded_at DESC,message_id DESC
+             LIMIT ?
+           ) ORDER BY recorded_at,message_id`,
+        )
+        .all(limit) as ConversationMessageRow[]
+    ).map((row) => ({
+      messageId: row.message_id,
+      retentionKey: row.retention_key,
       inboxId: row.inbox_id,
       runtimeRunId: row.runtime_run_id,
       direction: row.direction,
@@ -1878,6 +1958,7 @@ export class WorkspaceStore {
 
   #retainMessage(input: {
     messageId: string;
+    retentionKey: string | null;
     inboxId: string | null;
     runtimeRunId: string | null;
     direction: "inbound" | "assistant";
@@ -1887,7 +1968,7 @@ export class WorkspaceStore {
     text: string;
     occurredAt: number;
     recordedAt: number;
-  }): void {
+  }): boolean {
     this.#assertOpen();
     if (
       input.messageType.trim() === "" ||
@@ -1902,16 +1983,17 @@ export class WorkspaceStore {
     }
     const expiresAt = input.recordedAt + MESSAGE_RETENTION_MS;
     if (!Number.isSafeInteger(expiresAt)) throw new Error("retained message expiry is invalid");
-    this.#database
+    const changed = this.#database
       .query(
         `INSERT INTO conversation_messages(
-           message_id,inbox_id,runtime_run_id,direction,message_type,
+           message_id,retention_key,inbox_id,runtime_run_id,direction,message_type,
            actor_id,actor_display_name,text,occurred_at,recorded_at,expires_at
-         ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+         ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
          ON CONFLICT DO NOTHING`,
       )
       .run(
         input.messageId,
+        input.retentionKey,
         input.inboxId,
         input.runtimeRunId,
         input.direction,
@@ -1923,6 +2005,7 @@ export class WorkspaceStore {
         input.recordedAt,
         expiresAt,
       );
+    return Number(changed.changes) === 1;
   }
 
   #bundleFromRow(row: StaticBundleRow): StaticBundleRecord {

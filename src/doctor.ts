@@ -299,7 +299,7 @@ export function inspectCodingTaskDiagnostics(
     );
   }
   if (
-    diagnostics.workspaceSchemaVersions.some((version) => version !== 6)
+    diagnostics.workspaceSchemaVersions.some((version) => version !== 7)
   ) {
     issues.push(
       `unexpected workspace schemas ${diagnostics.workspaceSchemaVersions.join(",")}`,

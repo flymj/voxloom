@@ -14,6 +14,8 @@ import type {
 import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import type { CodingTaskBrief, CodingTaskRecord } from "./task-model.ts";
 import { materializeCodingTaskCompletionEffects } from "./notification-service.ts";
+import { PublicPathPolicy } from "../presentation/public-path-policy.ts";
+import { retainCodingTaskContext } from "./task-context.ts";
 
 export interface CodingTaskSchedulePort {
   ensureCodingTaskSchedule(input: {
@@ -209,6 +211,18 @@ export class CodingTaskService {
       deliverables: [],
       source: "fallback" as const,
     };
+    const publicProjection = {
+      schemaVersion: "voxloom.coding-public-projection.v1" as const,
+      intention: taskBrief.intention,
+      status: "queued" as const,
+      summary: new PublicPathPolicy({
+        roots: [{
+          path: codingWorkspace.rootPath,
+          displayName: codingWorkspace.displayName,
+        }],
+      }).sanitize(inbox.event.text).slice(0, 2_000),
+      resumable: false,
+    };
     const pending: CodingTaskRecord = {
       taskId,
       installationId: installation.installationId,
@@ -250,20 +264,8 @@ export class CodingTaskService {
       resultText: "",
       errorText: "",
       notificationState: "pending",
-      publicProjection: {
-        schemaVersion: "voxloom.coding-public-projection.v1",
-        intention: taskBrief.intention,
-        status: "queued",
-        summary: taskBrief.intention,
-        resumable: false,
-      },
-      publicProjectionDigest: digest(canonicalJson({
-        schemaVersion: "voxloom.coding-public-projection.v1",
-        intention: taskBrief.intention,
-        status: "queued",
-        summary: taskBrief.intention,
-        resumable: false,
-      })),
+      publicProjection,
+      publicProjectionDigest: digest(canonicalJson(publicProjection)),
       admittedAt,
       startedAt: null,
       completedAt: null,
@@ -283,6 +285,7 @@ export class CodingTaskService {
           updatedAt: admittedAt,
         };
     const record = store.createCodingTask(pending, acceptanceEffect);
+    retainCodingTaskContext(store, record, "accepted", admittedAt);
     this.#admitSchedule(
       taskId,
       installation.installationId,
@@ -500,6 +503,7 @@ export class CodingTaskService {
         task.status === "failed" ||
         task.status === "cancelled"
       ) {
+        retainCodingTaskContext(store, task, "terminal", now);
         const before = store.listCodingTaskMessageEffects(task.taskId).length;
         this.#materializeCompletion(store, task, now);
         if (store.listCodingTaskMessageEffects(task.taskId).length > before) repaired += 1;
