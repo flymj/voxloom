@@ -1,0 +1,135 @@
+import { parseAerieTranscript, type AerieCliRecord } from "./cli-protocol.ts";
+
+const DEFAULT_TIMEOUT_MS = 30 * 60 * 1_000;
+const DEFAULT_OUTPUT_LIMIT = 1024 * 1024;
+
+export interface AerieProcessInput {
+  args: string[];
+  cwd: string;
+  environment: Record<string, string>;
+  stdin: string;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+export interface AerieProcessResult {
+  records: AerieCliRecord[];
+  exitCode: number;
+  stderr: string;
+}
+
+export interface AerieProcessPort {
+  execute(input: AerieProcessInput): Promise<AerieProcessResult>;
+}
+
+export class AerieProcessError extends Error {
+  constructor(
+    readonly code: "aerie_process_timeout" | "aerie_process_aborted" | "aerie_output_overflow",
+    message: string,
+  ) {
+    super(message);
+    this.name = "AerieProcessError";
+  }
+}
+
+export interface BunAerieProcessPortOptions {
+  binary: string;
+  environment?: Record<string, string>;
+  outputLimitBytes?: number;
+}
+
+async function readBounded(
+  stream: ReadableStream<Uint8Array>,
+  limit: number,
+  overflow: () => void,
+): Promise<string> {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    while (true) {
+      const item = await reader.read();
+      if (item.done) break;
+      size += item.value.byteLength;
+      if (size > limit) {
+        overflow();
+        throw new AerieProcessError("aerie_output_overflow", "Aerie process output exceeded its bounded buffer");
+      }
+      chunks.push(item.value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const combined = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(combined);
+}
+
+export class BunAerieProcessPort implements AerieProcessPort {
+  readonly #binary: string;
+  readonly #environment: Record<string, string>;
+  readonly #outputLimitBytes: number;
+
+  constructor(options: BunAerieProcessPortOptions) {
+    this.#binary = options.binary;
+    this.#environment = options.environment ?? {};
+    this.#outputLimitBytes = options.outputLimitBytes ?? DEFAULT_OUTPUT_LIMIT;
+  }
+
+  async execute(input: AerieProcessInput): Promise<AerieProcessResult> {
+    const timeoutMs = input.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) {
+      throw new Error("Aerie process timeout must be a positive integer");
+    }
+    const child = Bun.spawn({
+      cmd: [this.#binary, ...input.args],
+      cwd: input.cwd,
+      env: { ...process.env, ...this.#environment, ...input.environment },
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    let timedOut = false;
+    let aborted = false;
+    const kill = () => {
+      try { child.kill("SIGTERM"); } catch {}
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      kill();
+    }, timeoutMs);
+    const onAbort = () => {
+      aborted = true;
+      kill();
+    };
+    input.signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      child.stdin.write(input.stdin);
+      child.stdin.end();
+      const overflow = () => kill();
+      const [stdout, stderr, exitCode] = await Promise.all([
+        readBounded(child.stdout, this.#outputLimitBytes, overflow),
+        readBounded(child.stderr, this.#outputLimitBytes, overflow),
+        child.exited,
+      ]);
+      if (timedOut) {
+        throw new AerieProcessError("aerie_process_timeout", "Aerie process exceeded its wall-clock deadline");
+      }
+      if (aborted || input.signal?.aborted) {
+        throw new AerieProcessError("aerie_process_aborted", "Aerie process was aborted");
+      }
+      return {
+        records: parseAerieTranscript(stdout),
+        exitCode,
+        stderr,
+      };
+    } finally {
+      clearTimeout(timer);
+      input.signal?.removeEventListener("abort", onAbort);
+    }
+  }
+}

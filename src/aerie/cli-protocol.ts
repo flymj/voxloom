@@ -1,0 +1,265 @@
+import { z } from "zod";
+
+const CLI_OUTPUT_SCHEMA = "aerie.cli.output.v1";
+const CLI_EVENT_SCHEMA = "aerie.cli.event.v1";
+const MAX_LINE_BYTES = 64 * 1024;
+
+const recordSchema = z.record(z.unknown());
+const eventEnvelopeSchema = z.object({
+  schema_version: z.literal(CLI_EVENT_SCHEMA),
+  type: z.string().min(1),
+  data: recordSchema,
+}).strict();
+const outputEnvelopeSchema = z.object({
+  schema_version: z.literal(CLI_OUTPUT_SCHEMA),
+  ok: z.boolean(),
+  type: z.string().min(1),
+  data: recordSchema,
+}).strict();
+
+const sessionCreatedDataSchema = z.object({
+  source_repository_id: z.string().min(1),
+  session: z.object({
+    session_id: z.string().min(1),
+    approval_mode: z.enum(["request_approval", "full_access", "delegated_approval"]).optional(),
+  }).passthrough(),
+}).passthrough();
+
+const acceptedDataSchema = z.object({
+  run_id: z.string().min(1),
+  session_id: z.string().min(1),
+  task_id: z.string().min(1),
+  client_request_id: z.string().min(1),
+}).strict();
+
+const runResultDataSchema = z.object({
+  run_id: z.string().min(1),
+  session_id: z.string().min(1),
+  task_id: z.string().min(1),
+  status: z.string().min(1),
+  result_message: z.string().optional().default(""),
+  result_error: z.string().optional().default(""),
+  exit_code: z.number().int(),
+  resume_id: z.string().optional(),
+}).passthrough();
+
+const resumeResultDataSchema = z.object({
+  session_id: z.string().min(1),
+  run: z.object({
+    run_id: z.string().min(1),
+    task_id: z.string().optional(),
+    status: z.string().min(1),
+    result_message: z.string().optional().default(""),
+    result_error: z.string().optional().default(""),
+  }).passthrough().nullable(),
+  exit_code: z.number().int(),
+  resume_id: z.string().optional(),
+  resumed: z.boolean().optional(),
+}).passthrough();
+
+const cancelResultDataSchema = z.object({
+  run_id: z.string().min(1),
+  session_id: z.string().min(1),
+  status: z.string().min(1),
+  exit_code: z.number().int(),
+}).passthrough();
+
+const errorDataSchema = z.object({
+  code: z.string().min(1),
+  message: z.string(),
+  exit_code: z.number().int(),
+}).passthrough();
+
+export type AerieExecutionState =
+  | "completed"
+  | "waiting"
+  | "partial"
+  | "failed"
+  | "cancelled"
+  | "temporary"
+  | "unavailable";
+
+export type AerieCliRecord =
+  | {
+      kind: "session_created";
+      sourceRepositoryId: string;
+      sessionId: string;
+      approvalMode: "request_approval" | "full_access" | "delegated_approval" | "";
+      data: Record<string, unknown>;
+    }
+  | {
+      kind: "accepted";
+      runId: string;
+      sessionId: string;
+      taskId: string;
+      clientRequestId: string;
+    }
+  | {
+      kind: "event";
+      type: "run.submitted" | "run.event";
+      data: Record<string, unknown>;
+    }
+  | AerieRunTerminal;
+
+export interface AerieRunTerminal {
+  kind: "terminal";
+  command: "run" | "resume" | "cancel" | "error";
+  state: AerieExecutionState;
+  runId: string;
+  sessionId: string;
+  taskId: string;
+  resumeId: string;
+  resultText: string;
+  errorText: string;
+  exitCode: number;
+  data: Record<string, unknown>;
+}
+
+function protocolError(message: string, cause?: unknown): Error {
+  return new Error(`Aerie CLI protocol error: ${message}`, cause === undefined ? undefined : { cause });
+}
+
+function executionState(status: string, exitCode: number): AerieExecutionState {
+  const normalized = status.trim().toLowerCase();
+  if (exitCode === 69) return "unavailable";
+  if (exitCode === 75) return "temporary";
+  if (exitCode === 130 || normalized === "cancelled" || normalized === "canceled") return "cancelled";
+  if (exitCode === 4 || normalized === "partial") return "partial";
+  if (
+    exitCode === 3 ||
+    exitCode === 77 ||
+    /^(preparing|resolving_intent|queued|running|cancelling|waiting|waiting_)/.test(normalized)
+  ) return "waiting";
+  if (exitCode === 0 && normalized === "completed") return "completed";
+  return "failed";
+}
+
+function parseJson(line: string): unknown {
+  try {
+    return JSON.parse(line);
+  } catch (error) {
+    throw protocolError("line is not valid JSON", error);
+  }
+}
+
+export function parseAerieJsonLine(line: string): AerieCliRecord {
+  if (Buffer.byteLength(line, "utf8") > MAX_LINE_BYTES) {
+    throw protocolError("line exceeds the 64KiB limit");
+  }
+  const parsed = parseJson(line);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw protocolError("envelope must be an object");
+  }
+  const schema = String((parsed as Record<string, unknown>).schema_version ?? "");
+  if (schema === CLI_EVENT_SCHEMA) {
+    const envelope = eventEnvelopeSchema.parse(parsed);
+    if (envelope.type === "run.accepted") {
+      const data = acceptedDataSchema.parse(envelope.data);
+      return {
+        kind: "accepted",
+        runId: data.run_id,
+        sessionId: data.session_id,
+        taskId: data.task_id,
+        clientRequestId: data.client_request_id,
+      };
+    }
+    if (envelope.type === "run.submitted" || envelope.type === "run.event") {
+      return { kind: "event", type: envelope.type, data: envelope.data };
+    }
+    throw protocolError(`unsupported event type ${envelope.type}`);
+  }
+  if (schema !== CLI_OUTPUT_SCHEMA) throw protocolError(`unsupported schema ${schema || "<missing>"}`);
+  const envelope = outputEnvelopeSchema.parse(parsed);
+  if (envelope.type === "session.created") {
+    const data = sessionCreatedDataSchema.parse(envelope.data);
+    return {
+      kind: "session_created",
+      sourceRepositoryId: data.source_repository_id,
+      sessionId: data.session.session_id,
+      approvalMode: data.session.approval_mode ?? "",
+      data: envelope.data,
+    };
+  }
+  if (envelope.type === "run.result") {
+    const data = runResultDataSchema.parse(envelope.data);
+    return {
+      kind: "terminal",
+      command: "run",
+      state: executionState(data.status, data.exit_code),
+      runId: data.run_id,
+      sessionId: data.session_id,
+      taskId: data.task_id,
+      resumeId: data.resume_id ?? data.run_id,
+      resultText: data.result_message,
+      errorText: data.result_error,
+      exitCode: data.exit_code,
+      data: envelope.data,
+    };
+  }
+  if (envelope.type === "resume.result") {
+    const data = resumeResultDataSchema.parse(envelope.data);
+    const run = data.run;
+    const status = run?.status ?? (data.exit_code === 0 ? "completed" : "failed");
+    return {
+      kind: "terminal",
+      command: "resume",
+      state: executionState(status, data.exit_code),
+      runId: run?.run_id ?? "",
+      sessionId: data.session_id,
+      taskId: run?.task_id ?? "",
+      resumeId: data.resume_id ?? run?.run_id ?? "",
+      resultText: run?.result_message ?? "",
+      errorText: run?.result_error ?? "",
+      exitCode: data.exit_code,
+      data: envelope.data,
+    };
+  }
+  if (envelope.type === "cancel.result") {
+    const data = cancelResultDataSchema.parse(envelope.data);
+    return {
+      kind: "terminal",
+      command: "cancel",
+      state: executionState(data.status, data.exit_code),
+      runId: data.run_id,
+      sessionId: data.session_id,
+      taskId: "",
+      resumeId: data.run_id,
+      resultText: "",
+      errorText: "",
+      exitCode: data.exit_code,
+      data: envelope.data,
+    };
+  }
+  if (envelope.type === "error") {
+    const data = errorDataSchema.parse(envelope.data);
+    return {
+      kind: "terminal",
+      command: "error",
+      state: executionState("failed", data.exit_code),
+      runId: "",
+      sessionId: "",
+      taskId: "",
+      resumeId: "",
+      resultText: "",
+      errorText: data.message,
+      exitCode: data.exit_code,
+      data: envelope.data,
+    };
+  }
+  throw protocolError(`unsupported output type ${envelope.type}`);
+}
+
+export function parseAerieTranscript(stdout: string): AerieCliRecord[] {
+  const lines = stdout.split(/\r?\n/).filter((line) => line !== "");
+  if (lines.length === 0) throw protocolError("stdout contains no terminal envelope");
+  const records: AerieCliRecord[] = [];
+  let terminalSeen = false;
+  for (const line of lines) {
+    if (terminalSeen) throw protocolError("output appeared after terminal envelope");
+    const record = parseAerieJsonLine(line);
+    records.push(record);
+    if (record.kind === "session_created" || record.kind === "terminal") terminalSeen = true;
+  }
+  if (!terminalSeen) throw protocolError("stdout contains no terminal envelope");
+  return records;
+}
