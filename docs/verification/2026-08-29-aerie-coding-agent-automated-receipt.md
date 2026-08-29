@@ -14,26 +14,23 @@ task; that remains a separate deployment acceptance step.
 ## Frozen source identities
 
 - VoxLoom implementation candidate:
-  `874377427121918705a9817504800554c8006147`
+  `4b734b4e0efca173269cea1b9feaea701b28113e`
 - Aerie unified CLI candidate:
-  `fd7d100`
+  `26ddd3a51af77ea9c708ad1ba0f333691f3a9f00`
 - Flyclaw Runtime dependency:
-  `c02601ec37bdc0ec2fe94b99c407f2ae950fbdcd`
+  `57fa3886586a28446ba5f19d4901fd92a0acc0fe`
 - Bun: `1.3.14`
 - Aerie CLI: `0.1.8`
 - Aerie Runtime contract: `flyclaw.coding.v3`
 
-The ordinary Runtime checkout contained unrelated pre-existing tracked
-architecture-model edits. Verification therefore created detached, clean
-VoxLoom and Runtime worktrees at the exact revisions above, installed their
-locked dependencies, ran every gate there, and removed only those temporary
-worktrees. No pre-existing checkout change was reset or removed.
+Verification ran in clean isolated worktrees at the exact source revisions
+above. VoxLoom was compiled against the matching Runtime source identity.
 
 ## VoxLoom complete gate
 
 ```text
 bun test
-305 passed, 0 failed, 1449 expectations, 35 files
+331 passed, 0 failed, 2292 expectations, 35 files
 
 bun run typecheck
 passed
@@ -67,7 +64,7 @@ The compiled smoke ran from a source-free directory and proved:
 
 ```text
 bun run test
-359 passed, 0 failed, 1180 expectations, 47 files
+370 passed, 0 failed
 
 bun run typecheck
 passed
@@ -81,7 +78,7 @@ cli=0.1.8, runtime_contract=flyclaw.coding.v3
 bun test --timeout 300000 \
   scripts/cli-packaging.test.mjs \
   scripts/cli-unified-install.test.mjs
-13 passed, 0 failed
+21 passed, 0 failed
 ```
 
 The unified install test built the public CLI, installed it atomically into an
@@ -101,11 +98,16 @@ Automated tests cover:
 - foreground presentation using the same durable task lifecycle;
 - stable main-Agent session identity across installation revisions;
 - idempotent acceptance, attention, and terminal context retention;
+- explicit operator repair of historical public summaries without promoting
+  private raw results, rewriting already-created completion effects, or
+  exposing stored repository paths;
 - a follow-up such as “这是为什么 fail 啊？” receiving the latest sanitized
   coding outcome in main-Agent context;
 - task-local Aerie session creation before submission;
 - caller-owned request IDs, durable `run.accepted`, resume, cancellation, and
   process restart recovery;
+- merge receipts surviving a crash between successful merge and worktree
+  removal, including registry reload and idempotent branch-deletion replay;
 - `waiting` and `partial` remaining resumable attention states;
 - per-task executor kind/identity routing so default-executor changes do not
   move in-flight work between Runtime and Aerie;
