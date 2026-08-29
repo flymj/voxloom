@@ -70,21 +70,22 @@ export function materializeCodingTaskCompletionEffects(
     ? ["completion_group", "completion_direct"]
     : ["completion_direct"];
   const effects = kinds.map((kind) => {
-    const effect = store.createCodingTaskMessageEffect({
-      taskId: task.taskId,
-      kind,
-      state: "pending",
-      attemptCount: 0,
-      content: DEFAULT_PUBLIC_PATH_POLICY.sanitize(
-        kind === "completion_group"
-          ? groupCompletionContent(task)
-          : directCompletionContent(task),
-      ),
-      providerReceipt: "",
-      lastError: "",
-      revision: 1,
-      updatedAt: now,
-    });
+    const effect = store.getCodingTaskMessageEffect(task.taskId, kind) ??
+      store.createCodingTaskMessageEffect({
+        taskId: task.taskId,
+        kind,
+        state: "pending",
+        attemptCount: 0,
+        content: DEFAULT_PUBLIC_PATH_POLICY.sanitize(
+          kind === "completion_group"
+            ? groupCompletionContent(task)
+            : directCompletionContent(task),
+        ),
+        providerReceipt: "",
+        lastError: "",
+        revision: 1,
+        updatedAt: now,
+      });
     registry.ensureCodingTaskMessageSchedule({
       taskId: task.taskId,
       kind,

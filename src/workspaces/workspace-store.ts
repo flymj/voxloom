@@ -18,6 +18,7 @@ import type {
   CodingTaskRunRecord,
   CodingTaskStatus,
 } from "../coding/task-model.ts";
+import { canonicalDigest } from "../coding/canonical-digest.ts";
 
 const WORKSPACE_SCHEMA_VERSION = 7;
 export const MESSAGE_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
@@ -1607,7 +1608,7 @@ export class WorkspaceStore {
         publicProjection: projected,
         publicProjectionDigest:
           input.patch?.publicProjectionDigest ??
-          `sha256:${contentDigest(JSON.stringify(projected))}`,
+          canonicalDigest(projected),
         status: input.nextStatus,
         revision: current.revision + 1,
         updatedAt: input.updatedAt,

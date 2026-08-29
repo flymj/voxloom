@@ -19,6 +19,7 @@ import {
 } from "../src/coding/task-runner.ts";
 import { IntegrationCoordinator } from "../src/coding/integration-coordinator.ts";
 import { retainCodingTaskContext } from "../src/coding/task-context.ts";
+import { canonicalDigest } from "../src/coding/canonical-digest.ts";
 import {
   CodingNotificationScheduler,
   ensureCodingTaskNotification,
@@ -940,6 +941,106 @@ test("reconciliation preserves resumable attention notifications", () => {
   });
 });
 
+test("reconciliation fills each missing completion effect and schedule without rewriting existing effects", () => {
+  const first = fixture("group-effect-crash");
+  const firstService = new CodingTaskService(first.registry, first.workspaces);
+  const firstTask = firstService.admit({
+    installation: first.installation,
+    inbox: first.inbox,
+    agent: first.agent,
+    codingWorkspace: first.codingWorkspace,
+    acknowledgement: "收到。",
+    admittedAt: 20,
+  });
+  const firstStore = first.workspaces.open(first.installation);
+  const failed = firstStore.transitionCodingTask({
+    taskId: firstTask.taskId,
+    expectedRevision: firstTask.revision,
+    expectedStatus: "queued",
+    nextStatus: "failed",
+    updatedAt: 30,
+    eventType: "test.failed",
+    detail: {},
+    patch: {
+      publicProjection: {
+        ...firstTask.publicProjection,
+        status: "failed",
+        summary: "首次公开摘要",
+      },
+      completedAt: 30,
+    },
+  });
+  first.registry.claimCodingTask("worker-first", 30, 1_000);
+  first.registry.completeCodingTaskSchedule(firstTask.taskId, "failed", 30);
+  expect(() => materializeCodingTaskCompletionEffects({
+    ensureCodingTaskMessageSchedule() {
+      throw new Error("crash after first effect");
+    },
+    releaseCodingTaskCompletionSchedules() {
+      return 0;
+    },
+  }, firstStore, failed, 31)).toThrow("crash after first effect");
+  const immutableGroup = firstStore.getCodingTaskMessageEffect(
+    firstTask.taskId,
+    "completion_group",
+  )!;
+  expect(firstStore.getCodingTaskMessageEffect(firstTask.taskId, "completion_direct"))
+    .toBeNull();
+
+  firstService.repairPublicProjection({
+    installation: first.installation,
+    taskId: firstTask.taskId,
+    expectedRevision: failed.revision,
+    summary: "修复后的公开摘要",
+    now: 32,
+  });
+  firstService.reconcileInstallation(first.installation, 40);
+
+  expect(firstStore.getCodingTaskMessageEffect(firstTask.taskId, "completion_group"))
+    .toEqual(immutableGroup);
+  expect(firstStore.getCodingTaskMessageEffect(firstTask.taskId, "completion_direct")?.content)
+    .toContain("修复后的公开摘要");
+  expect(first.registry.getCodingTaskMessageSchedule(firstTask.taskId, "completion_group"))
+    .not.toBeNull();
+  expect(first.registry.getCodingTaskMessageSchedule(firstTask.taskId, "completion_direct"))
+    .not.toBeNull();
+
+  const second = fixture("group-schedule-crash");
+  const secondService = new CodingTaskService(second.registry, second.workspaces);
+  const secondTask = secondService.admit({
+    installation: second.installation,
+    inbox: second.inbox,
+    agent: second.agent,
+    codingWorkspace: second.codingWorkspace,
+    acknowledgement: "收到。",
+    admittedAt: 20,
+  });
+  const secondStore = second.workspaces.open(second.installation);
+  const completed = secondStore.transitionCodingTask({
+    taskId: secondTask.taskId,
+    expectedRevision: secondTask.revision,
+    expectedStatus: "queued",
+    nextStatus: "completed",
+    updatedAt: 30,
+    eventType: "test.completed",
+    detail: {},
+    patch: { completedAt: 30 },
+  });
+  second.registry.claimCodingTask("worker-second", 30, 1_000);
+  second.registry.completeCodingTaskSchedule(secondTask.taskId, "completed", 30);
+  materializeCodingTaskCompletionEffects(second.registry, secondStore, completed, 31);
+  const immutableEffects = secondStore.listCodingTaskMessageEffects(secondTask.taskId);
+  second.registry.deleteCodingTaskCompletionSchedules(secondTask.taskId);
+
+  secondService.reconcileInstallation(second.installation, 40);
+
+  expect(secondStore.listCodingTaskMessageEffects(secondTask.taskId)).toEqual(immutableEffects);
+  expect(second.registry.getCodingTaskMessageSchedule(secondTask.taskId, "completion_group"))
+    .not.toBeNull();
+  expect(second.registry.getCodingTaskMessageSchedule(secondTask.taskId, "completion_direct"))
+    .not.toBeNull();
+});
+
 test("schedules unbounded installation tasks without blocking foreground work", async () => {
   const value = fixture("group-a");
   const service = new CodingTaskService(value.registry, value.workspaces);
@@ -1770,9 +1871,43 @@ test("cancels a queued task immediately without invoking Runtime", () => {
     publicProjection: { status: "cancelled", summary: "任务已取消。" },
   });
   expect(cancelled.publicProjectionDigest).toMatch(/^sha256:[0-9a-f]{64}$/u);
+  expect(cancelled.publicProjectionDigest).toBe(canonicalDigest(cancelled.publicProjection));
   expect(value.registry.getCodingTaskSchedule(task.taskId)?.status).toBe(
     "cancelled",
   );
+  expect(value.workspaces.open(value.installation).listRecentCodingContexts(8).at(-1)?.text)
+    .toContain("执行结果摘要: 任务已取消。");
+});
+
+test("reconciliation records a registry-side cancellation in main Agent memory immediately", () => {
+  const value = fixture("group-cancel-recovery");
+  const service = new CodingTaskService(value.registry, value.workspaces);
+  const task = service.admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    acknowledgement: "收到。",
+    admittedAt: 20,
+  });
+  expect(value.registry.requestCodingTaskCancellation(task.taskId, 25).status)
+    .toBe("cancelled");
+
+  service.reconcileInstallation(value.installation, 30);
+
+  const store = value.workspaces.open(value.installation);
+  const cancelled = store.getCodingTask(task.taskId)!;
+  expect(cancelled.publicProjection).toMatchObject({
+    status: "cancelled",
+    summary: "任务已取消。",
+    resumable: false,
+  });
+  expect(cancelled.publicProjectionDigest).toBe(canonicalDigest(cancelled.publicProjection));
+  expect(store.listRecentCodingContexts(8)).toHaveLength(2);
+  expect(store.listRecentCodingContexts(8)[0]?.retentionKey).toEndWith(":accepted");
+  expect(store.listRecentCodingContexts(8)[1]?.retentionKey).toContain(":terminal:");
+  expect(store.listRecentCodingContexts(8).at(-1)?.text)
+    .toContain("执行结果摘要: 任务已取消。");
 });
 
 test("protocol-v2 cancellation creates completion effects without a legacy notification", () => {
@@ -1930,6 +2065,7 @@ test("operator retry appends a fresh terminal memory while replay stays idempote
     eventType: "operator.retry",
     detail: {},
   });
+  expect(retried.publicProjectionDigest).toBe(canonicalDigest(retried.publicProjection));
   const completed = store.transitionCodingTask({
     taskId: task.taskId,
     expectedRevision: retried.revision,

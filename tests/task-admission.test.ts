@@ -113,13 +113,20 @@ test("uses a deterministic fallback for malformed, excessive, or failed preparat
   ).toEqual(expected);
 });
 
-test("fails closed when model preparation cannot resolve a contextual reference", async () => {
+test("fails closed when model preparation cannot prove a contextual request is self-contained", async () => {
   const failing: CodingTaskPreparationPort = {
     async prepareCodingTask() {
       throw new Error("model unavailable");
     },
   };
-  for (const message of ["按刚才方案把它改掉", "照做", "apply those changes"]) {
+  for (const message of [
+    "按刚才方案把它改掉",
+    "照做",
+    "就这么改",
+    "apply those changes",
+    "make those edits",
+    "go ahead",
+  ]) {
     const result = await new TaskAdmissionService(failing, { timeoutMs: 25 }).prepare({
       ...input,
       message,

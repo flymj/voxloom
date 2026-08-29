@@ -492,15 +492,15 @@ export class CodingTaskService {
       if (reportableTask) {
         retainCodingTaskContext(store, task, attentionTask ? "attention" : "terminal", now);
         if (task.completionDelivery === "proactive_required") {
-          const effects = store.listCodingTaskMessageEffects(task.taskId);
-          const hasImmutableCompletion = effects.some((effect) =>
-            effect.kind === "completion_group" || effect.kind === "completion_direct"
+          const expectedKinds = task.conversationKind === "group"
+            ? (["completion_group", "completion_direct"] as const)
+            : (["completion_direct"] as const);
+          const missing = expectedKinds.some((kind) =>
+            store.getCodingTaskMessageEffect(task.taskId, kind) === null ||
+            this.schedule.getCodingTaskMessageSchedule?.(task.taskId, kind) === null
           );
-          if (!hasImmutableCompletion) {
-            const before = effects.length;
-            this.#materializeCompletion(store, task, now);
-            if (store.listCodingTaskMessageEffects(task.taskId).length > before) repaired += 1;
-          }
+          this.#materializeCompletion(store, task, now);
+          if (missing) repaired += 1;
         }
       } else if (store.deleteCodingTaskCompletionEffects(task.taskId) > 0) {
         this.schedule.deleteCodingTaskCompletionSchedules?.(task.taskId);
@@ -510,6 +510,12 @@ export class CodingTaskService {
     for (const task of store.listRecoverableCodingTasks()) {
       const scheduled = this.schedule.getCodingTaskSchedule?.(task.taskId);
       if (scheduled?.status === "cancelled") {
+        const cancelledProjection = {
+          ...task.publicProjection,
+          status: "cancelled" as const,
+          summary: "任务已取消。",
+          resumable: false,
+        };
         const cancelled = store.transitionCodingTask({
           taskId: task.taskId,
           expectedRevision: task.revision,
@@ -518,8 +524,13 @@ export class CodingTaskService {
           updatedAt: now,
           eventType: "cancellation.reconciled",
           detail: {},
-          patch: { completedAt: now },
+          patch: {
+            completedAt: now,
+            publicProjection: cancelledProjection,
+            publicProjectionDigest: canonicalDigest(cancelledProjection),
+          },
         });
+        retainCodingTaskContext(store, cancelled, "terminal", now);
         if (cancelled.messageProtocolVersion === 1) {
           store.ensureCodingTaskNotification(cancelled.taskId, now);
           this.schedule.ensureCodingNotificationSchedule?.({
@@ -697,6 +708,7 @@ export class CodingTaskService {
         : {},
     });
     if (nextStatus === "cancelled") {
+      retainCodingTaskContext(store, result, "terminal", input.now);
       if (result.messageProtocolVersion === 1) {
         store.ensureCodingTaskNotification(result.taskId, input.now);
         this.schedule.ensureCodingNotificationSchedule?.({
