@@ -636,6 +636,7 @@ export class RuntimeHost implements CodingRuntimePort {
       repository_id: repositoryId,
       contract_version: sessionManager.AGENT_RUN_CODING_CONTRACT_VERSION,
       requested_capabilities: capabilities,
+      access_mode: capabilities.includes("write") ? "controlled_write" : "read_only",
       approval_mode: capabilities.includes("write")
         ? "full_access"
         : "request_approval",
