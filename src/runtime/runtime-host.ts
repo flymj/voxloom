@@ -521,9 +521,10 @@ export class RuntimeHost implements CodingRuntimePort {
     });
     return {
       ...result,
-      // Coding task scheduling only distinguishes completed/failed; a partial
-      // run did not satisfy its completion gate, so the task is not done.
-      status: result.status === "completed" ? "completed" : "failed",
+      // A completion-gate rejection with a usable result is resumable partial
+      // work, not an execution failure. Preserve that distinction so the main
+      // Agent remembers the result and an operator can explicitly resume it.
+      status: mapRuntimeRunStatus(result.status),
       runtimeTaskId,
       childRuns,
     };

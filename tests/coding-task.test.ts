@@ -1398,6 +1398,56 @@ test("fans coding work through one Runtime parent and persists isolated children
   ).toMatchObject({ role: "child", status: "completed" });
 });
 
+test("a failed execution with usable analysis keeps that result in public memory", async () => {
+  const value = fixture("group-a");
+  const task = new CodingTaskService(value.registry, value.workspaces).admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    admittedAt: 20,
+  });
+  const runtime: CodingRuntimePort = {
+    async runCodingTask(input) {
+      return {
+        correlationId: input.correlationId,
+        runtimeSessionId: "session-analysis",
+        runtimeRunId: "run-analysis",
+        runtimeTaskId: "task-analysis",
+        status: "failed",
+        resultText: "根因已经定位：UI 与 CLI 的配置解析不一致。",
+        errorText: "Runtime coding task failed",
+        childRuns: [],
+      };
+    },
+    async mergeCodingChild() { return {}; },
+    async cancelCodingTask() {},
+  };
+  const runner = new TaskRunner({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    runtime,
+    integration: new IntegrationCoordinator({
+      registry: value.registry,
+      runtime,
+      workerId: "integration-analysis",
+      leaseMs: 1_000,
+    }),
+  });
+
+  const outcome = await runner.execute({
+    schedule: value.registry.getCodingTaskSchedule(task.taskId)!,
+    installation: value.installation,
+    task,
+  });
+
+  expect(outcome).toMatchObject({
+    status: "failed",
+    publicSummary: "根因已经定位：UI 与 CLI 的配置解析不一致。",
+    errorText: "Runtime coding task failed",
+  });
+});
+
 test("Aerie executor identity and waiting task remain durable until explicit resume", async () => {
   const value = fixture("group-a");
   const service = new CodingTaskService(value.registry, value.workspaces, {

@@ -156,7 +156,7 @@ export class TaskRunner implements CodingTaskExecutor {
       roots: [{ path: workspace.rootPath, displayName: workspace.displayName }],
       knownSecrets: this.#knownSecrets(),
     }).sanitize(
-      (result.status === "failed" || result.status === "cancelled"
+      (result.status === "cancelled"
         ? result.errorText || result.resultText
         : result.resultText || result.errorText),
     ).trim().slice(0, 6_000);
