@@ -40,8 +40,8 @@ voxloom agent add \
 ```
 
 `assistant` runs never receive coding tools, even when the selected Agent also
-has `coding`. The coding capability carries the Runtime-governed command, Git,
-and child-Agent tools. Update, enable, and disable operations require the
+has `coding`. Repository-aware work is delegated to Aerie, which carries the
+governed code-reading, command, Git, and child-Agent tools. Update, enable, and disable operations require the
 current Agent revision:
 
 ```bash
@@ -52,8 +52,9 @@ voxloom agent update --agent AGENT_ID --expected-revision REVISION \
   --coding-execution-mode foreground --json
 ```
 
-`--coding-execution-mode` is an Agent property for write-required coding
-tasks. `background` is the default: VoxLoom first replies with the understood
+`--coding-execution-mode` is an Agent property for every repository-aware
+coding task, including code reading and diagnosis. `background` is the default:
+VoxLoom first replies with the understood
 intention and an initial task breakdown, then releases the conversation. When
 the task finishes, a group-originated task gets an ordered group summary and
 direct detail; a direct-originated task gets detail in the direct chat.
@@ -62,8 +63,14 @@ direct detail; a direct-originated task gets detail in the direct chat.
 card, then waits in that conversation until completion. It blocks only that
 conversation lane, not other groups or direct chats. If concurrent-task
 capacity is full or streaming is unavailable, VoxLoom visibly moves the task
-to background recovery. Knowledge questions and read-only repository questions
-always answer in the current conversation regardless of this setting.
+to background recovery. Ordinary knowledge questions answer in the current
+conversation; repository questions use the configured coding mode.
+
+VoxLoom owns the main conversation and its memory. Aerie receives one
+task-local coding session. Acceptance, attention, and terminal outcomes are
+written back to the main Agent only through a bounded public projection, so a
+follow-up such as “这是为什么 fail 啊？” can resolve the latest task without
+copying Aerie transcripts or repository paths into conversation history.
 
 ## 2. Authorize coding roots
 
@@ -198,9 +205,10 @@ voxloom task list --installation INSTALLATION_ID --json
 voxloom task show --task TASK_ID --json
 ```
 
-Cancel or retry with the task's current revision. Retry is allowed only for a
-failed task; it retains prior receipts and creates a new Runtime submission
-generation rather than replaying the old terminal result:
+Cancel or retry with the task's current revision. Retry is allowed for failed,
+waiting, and partial tasks. Waiting and partial tasks retain their Aerie
+session/run identity and resume explicitly; a failed task creates a new
+submission generation rather than replaying an old terminal result:
 
 ```bash
 voxloom task cancel --task TASK_ID --expected-revision REVISION --json
@@ -209,7 +217,7 @@ voxloom task retry --task TASK_ID --expected-revision REVISION --json
 
 ## 7. Completion notification behavior
 
-Terminal notifications are independent from Runtime execution and code
+Terminal and attention notifications are independent from Aerie execution and code
 integration. New protocol-v2 background tasks deliver their acceptance before
 releasing completion effects. Group-originated work has independent group
 summary and direct-detail effects, so one delivery can retry without rerunning
@@ -217,6 +225,11 @@ the task or suppressing the other. Direct-originated work has only its direct
 detail effect. Successful foreground execution finishes the source card and
 creates no duplicate completion effects; lease expiry or card failure switches
 the durable task to proactive recovery.
+
+Waiting and partial results are attention states, not failures. Their message
+says the task can resume. Channel messages and main-Agent memory read only the
+task's public projection; raw execution output, errors, worktree receipts, and
+absolute repository paths remain private operator detail.
 
 Legacy protocol-v1 rows keep their previous direct-first notification and
 group fallback behavior. Migrations are forward-only and do not rewrite those
@@ -237,7 +250,9 @@ voxloom doctor --deep --json
 Deep diagnostics verify capability defaults, assistant/coding authority
 separation, foreground responsiveness during a coding task, per-installation
 task isolation, expired task/notification lease recovery, and rebind
-continuity. Provider credentials, actor identities, requests, and repository
+continuity. They also report the Aerie executable digest, CLI/Runtime contract,
+model readiness, data-identity lease policy, resumable task count, and path
+firewall canary without printing executable or data locations. Provider credentials, actor identities, requests, and repository
 paths are not printed by default diagnostics.
 
 Future Feishu or other adapters implement the provider-neutral

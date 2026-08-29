@@ -11,6 +11,11 @@ import {
 import { join } from "node:path";
 
 import { BUILD_INFO } from "./build-info.ts";
+import {
+  inspectAerieReadiness,
+  type AerieReadinessReport,
+} from "./aerie/readiness.ts";
+export { inspectAerieReadiness } from "./aerie/readiness.ts";
 import type {
   ChannelAdapter,
   ChannelCapabilities,
@@ -81,6 +86,7 @@ export interface DoctorReport {
   enabledConnections: number;
   workspaceSummary: WorkspaceSummary;
   codingTaskDiagnostics: CodingTaskDiagnostics;
+  codingExecutor: AerieReadinessReport;
   runtime: RuntimeIdentity | { unavailable: true };
   voxloomSourceRevision: string;
   voxloomSourceDirty: boolean;
@@ -1833,6 +1839,8 @@ export async function runDoctor(
   issues.push(...workspaceInspection.issues);
   const codingTaskInspection = inspectCodingTaskDiagnostics(paths, registry);
   issues.push(...codingTaskInspection.issues);
+  const codingExecutor = await inspectAerieReadiness(paths, registry);
+  issues.push(...codingExecutor.issues);
   const diagnosticSecrets = connectionReadiness.redactionValues;
 
   let credentialFileMode = "not_created";
@@ -1978,6 +1986,7 @@ export async function runDoctor(
     enabledConnections: connectionReadiness.enabledConnections,
     workspaceSummary: workspaceInspection.summary,
     codingTaskDiagnostics: codingTaskInspection.diagnostics,
+    codingExecutor,
     runtime,
     voxloomSourceRevision: BUILD_INFO.voxloomSourceRevision,
     voxloomSourceDirty: BUILD_INFO.voxloomSourceDirty,

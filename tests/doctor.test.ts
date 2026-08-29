@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import {
+  chmodSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -11,6 +12,7 @@ import { join } from "node:path";
 
 import { resolvePaths, type VoxLoomPaths } from "../src/config/paths.ts";
 import {
+  inspectAerieReadiness,
   inspectCodingTaskDiagnostics,
   inspectConnectionReadiness,
   inspectWorkspaceSummary,
@@ -176,6 +178,90 @@ test("doctor diagnostics do not echo provider identifiers or credentials", () =>
     expect(serialized).not.toContain("secret-for-connection-d");
   } finally {
     value.registry.close();
+  }
+});
+
+test("doctor reports a verified Aerie coding executor without exposing its path", async () => {
+  const root = mkdtempSync(join(tmpdir(), "voxloom-doctor-aerie-"));
+  roots.push(root);
+  const binary = join(root, "private-bin", "aerie");
+  mkdirSync(join(root, "private-bin"), { recursive: true });
+  writeFileSync(
+    binary,
+    `#!/bin/sh
+if [ "$1" = "version" ]; then
+  printf '%s\\n' '{"schema_version":"aerie.cli.output.v1","ok":true,"type":"version.result","data":{"cli":"0.1.8","runtime_contract":"flyclaw.coding.v3"}}'
+elif [ "$1" = "config" ]; then
+  printf '%s\\n' '{"schema_version":"aerie.cli.output.v1","ok":true,"type":"config.show","data":{"config":{},"models":[{"model_id":"fixture:model"}],"skill_roots":[]}}'
+else
+  exit 64
+fi
+`,
+  );
+  chmodSync(binary, 0o755);
+  const paths = resolvePaths(root, {
+    VOXLOOM_CODING_EXECUTOR: "aerie",
+    VOXLOOM_AERIE_BINARY: binary,
+  });
+  const registry = Registry.open(paths.registryDb);
+  try {
+    registry.createAgent({
+      displayName: "Coding Agent",
+      instructions: "Code.",
+      modelId: "fixture:model",
+      capabilityPacks: ["coding"],
+    });
+
+    const report = await inspectAerieReadiness(paths, registry);
+
+    expect(report).toMatchObject({
+      kind: "aerie",
+      status: "ready",
+      version: "0.1.8",
+      runtimeContract: "flyclaw.coding.v3",
+      modelStatus: "ready",
+      leasePolicy: "single_process_per_data_identity",
+      resumableTaskCount: 0,
+      pathFirewall: "passed",
+      issues: [],
+    });
+    expect(report.identity).toMatch(/^sha256:[0-9a-f]{64}$/);
+    expect(report.dataIdentity).toMatch(/^sha256:[0-9a-f]{64}$/);
+    expect(JSON.stringify(report)).not.toContain(root);
+  } finally {
+    registry.close();
+  }
+});
+
+test("doctor fails closed when a configured coding Agent cannot reach Aerie", async () => {
+  const root = mkdtempSync(join(tmpdir(), "voxloom-doctor-aerie-missing-"));
+  roots.push(root);
+  const missing = join(root, "private-bin", "missing-aerie");
+  const paths = resolvePaths(root, {
+    VOXLOOM_CODING_EXECUTOR: "aerie",
+    VOXLOOM_AERIE_BINARY: missing,
+  });
+  const registry = Registry.open(paths.registryDb);
+  try {
+    registry.createAgent({
+      displayName: "Coding Agent",
+      instructions: "Code.",
+      modelId: "fixture:model",
+      capabilityPacks: ["coding"],
+    });
+
+    const report = await inspectAerieReadiness(paths, registry);
+
+    expect(report).toMatchObject({
+      kind: "aerie",
+      status: "failed",
+      identity: "",
+      version: "",
+      issues: ["Aerie coding executor is configured but unavailable"],
+    });
+    expect(JSON.stringify(report)).not.toContain(missing);
+  } finally {
+    registry.close();
   }
 });
 
@@ -412,8 +498,8 @@ test("coding task diagnostics report schema and stranded ids without task conten
 
     const result = inspectCodingTaskDiagnostics(value.paths, value.registry);
     expect(result.diagnostics).toMatchObject({
-      registrySchemaVersion: 17,
-      workspaceSchemaVersions: [5],
+      registrySchemaVersion: 19,
+      workspaceSchemaVersions: [7],
       schedulesWithoutTasks: { count: 1, ids: ["orphan-global-task"] },
       tasksWithoutSchedules: {
         count: 1,

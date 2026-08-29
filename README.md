@@ -11,8 +11,11 @@ durable Jobs, and Resource Leases. `voxloom serve` keeps Channel and scheduler
 loops running together; `voxloom tick --until-idle` provides a bounded wake-up
 mode for cron or systemd timers.
 
-The executable embeds the TypeScript Flyclaw Runtime in process. It does not
-start Python, a Runtime sidecar, or KnowLoom. KnowLoom releases can be imported
+The executable embeds the TypeScript Flyclaw Runtime in process for ordinary
+conversation, intent routing, knowledge, and the main Agent's durable memory.
+Repository-aware work is delegated to the separate unified Aerie executable;
+Aerie is a task-local coding executor and never owns the conversation memory.
+VoxLoom does not start KnowLoom. KnowLoom releases can be imported
 as immutable static knowledge, while conversation-derived knowledge remains in
 the installation that produced it. Delivered group conversation windows can
 produce typed, pending solution/decision/suggestion/issue candidates; only an
@@ -53,7 +56,7 @@ Stop it with `Ctrl-C`.
 The normal setup order is:
 
 1. Create one or more reusable Agent definitions.
-   For coding-capable Agents, choose whether write tasks run in the background
+   For coding-capable Agents, choose whether repository-aware tasks run in the background
    (the default) or wait and stream in their current conversation.
 2. Register pre-authorized coding workspaces where needed.
 3. Add a Channel connection and configure its card/reaction settings.
@@ -62,9 +65,10 @@ The normal setup order is:
    optional coding workspace.
 6. Inspect, cancel, or retry durable coding tasks by revision.
 
-The execution-mode setting applies only to coding requests that require
-writes. Knowledge questions and read-only repository questions still answer in
-the current conversation. Background tasks acknowledge the understood intent
+The execution-mode setting applies to every repository-aware request, including
+code reading, explanation, review, diagnosis, planning, and implementation.
+Ordinary knowledge questions still answer immediately in the current
+conversation. Background tasks acknowledge the understood intent
 and initial breakdown before releasing the conversation; foreground tasks keep
 only that conversation lane occupied until the source stream completes.
 Capacity pressure or missing streaming support visibly degrades a foreground
@@ -80,6 +84,7 @@ Current verification status, rollout notes, and follow-up work are in the
 [Phase 1 foundation handoff](docs/handoffs/2026-08-24-voxloom-phase-1-foundation-handoff.md).
 
 See [DingTalk operations](docs/operators/dingtalk.md) for exact commands,
+[Aerie coding operations](docs/operators/aerie-coding-agent.md),
 [streaming-card setup](docs/operators/dingtalk-streaming-card.md), and
 [static knowledge operations](docs/operators/static-knowledge.md). See the
 [local console guide](docs/operators/console.md) for the visual setup and
