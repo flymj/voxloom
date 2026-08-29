@@ -14,7 +14,7 @@ task; that remains a separate deployment acceptance step.
 ## Frozen source identities
 
 - VoxLoom implementation candidate:
-  `4b734b4e0efca173269cea1b9feaea701b28113e`
+  `7dbba8d3d4eff6220b15496d0fc4f7dd13dfb506`
 - Aerie unified CLI candidate:
   `26ddd3a51af77ea9c708ad1ba0f333691f3a9f00`
 - Flyclaw Runtime dependency:
@@ -30,7 +30,7 @@ above. VoxLoom was compiled against the matching Runtime source identity.
 
 ```text
 bun test
-331 passed, 0 failed, 2292 expectations, 35 files
+333 passed, 0 failed, 2314 expectations, 35 files
 
 bun run typecheck
 passed
@@ -98,6 +98,10 @@ Automated tests cover:
 - foreground presentation using the same durable task lifecycle;
 - stable main-Agent session identity across installation revisions;
 - idempotent acceptance, attention, and terminal context retention;
+- immediate and crash-reconciled cancellation both recording terminal main-Agent
+  memory in the same recovery pass;
+- per-effect and per-schedule completion recovery preserving already-created
+  immutable message content;
 - explicit operator repair of historical public summaries without promoting
   private raw results, rewriting already-created completion effects, or
   exposing stored repository paths;
