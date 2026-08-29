@@ -23,7 +23,11 @@ function sessionRecord(
     sourceRepositoryId: "repo-1",
     sessionId: "session-1",
     approvalMode,
-    data: {},
+    data: {
+      session: {
+        repository_id: approvalMode === "full_access" ? "repo-worktree" : "repo-1",
+      },
+    },
   };
 }
 
@@ -34,6 +38,13 @@ function acceptedRecord(): AerieCliRecord {
     sessionId: "session-1",
     taskId: "task-1",
     clientRequestId: "voxloom:task-1",
+  };
+}
+
+function sessionListRecord(): AerieCliRecord {
+  return {
+    kind: "session_list",
+    sessions: [{ sessionId: "session-1", repositoryId: "repo-worktree" }],
   };
 }
 
@@ -51,7 +62,9 @@ function terminalRecord(
     resultText: state === "completed" ? "done" : "work so far",
     errorText: state === "failed" ? "failed" : "",
     exitCode: state === "completed" ? 0 : state === "partial" ? 4 : state === "cancelled" ? 130 : 3,
-    data: {},
+    data: state === "completed"
+      ? { delivery: { status: "completed" } }
+      : { delivery: { status: state } },
   };
 }
 
@@ -191,6 +204,13 @@ describe("Aerie coding Runtime adapter", () => {
       dataDir: "/aerie-data",
     });
     const result = await runtime.runCodingTask(input({
+      taskBrief: {
+        schemaVersion: "voxloom.coding-task-brief.v1",
+        intention: "explain why UI ignores the configured home",
+        steps: ["trace UI path resolution", "compare it with the CLI"],
+        deliverables: ["root cause with source evidence"],
+        source: "model",
+      },
       onSessionPrepared: async (sessionId: string) => { persistedSession = sessionId; },
       onStarted: async (started: { runtimeRunId: string }) => { startedRun = started.runtimeRunId; },
     }) as never);
@@ -208,6 +228,9 @@ describe("Aerie coding Runtime adapter", () => {
     expect(persistedSession).toBe("session-1");
     expect(startedRun).toBe("run-1");
     expect(process.calls[1]?.stdin).toContain("inspect the implementation");
+    expect(process.calls[1]?.stdin).toContain("explain why UI ignores the configured home");
+    expect(process.calls[1]?.stdin).toContain("trace UI path resolution");
+    expect(process.calls[1]?.stdin).toContain("root cause with source evidence");
     expect(result).toMatchObject({
       status: "completed",
       runtimeSessionId: "session-1",
@@ -222,12 +245,57 @@ describe("Aerie coding Runtime adapter", () => {
       [acceptedRecord(), terminalRecord()],
     ]);
     const runtime = new AerieCodingRuntime({ process, dataIdentity: "identity-1", dataDir: "/aerie-data" });
-    await runtime.runCodingTask(input({ requiresWrite: true }) as never);
+    const result = await runtime.runCodingTask(input({ requiresWrite: true }) as never);
     expect(process.calls[0]?.args).toEqual([
       "session", "create", "--model", "fixture:model",
       "--approval-mode", "full_access", "--worktree=auto", "--json",
     ]);
     expect(process.calls[1]?.args).toContain("full_access");
+    expect(result.childRuns).toEqual([expect.objectContaining({
+      runtimeRunId: "repo-worktree",
+      status: "completed",
+      role: "aerie_managed_worktree",
+      readOnly: false,
+    })]);
+  });
+
+  test("requires a successful delivery receipt before reporting completion", async () => {
+    const completedWithoutDelivery = terminalRecord();
+    completedWithoutDelivery.data = {};
+    const process = new ScriptedProcess([
+      [sessionRecord()],
+      [acceptedRecord(), completedWithoutDelivery],
+    ]);
+    const runtime = new AerieCodingRuntime({ process, dataIdentity: "identity-1", dataDir: "/aerie-data" });
+    await expect(runtime.runCodingTask(input() as never)).rejects.toThrow(
+      "successful delivery receipt",
+    );
+  });
+
+  test("merges a managed worktree only after a verified Aerie receipt", async () => {
+    const process = new ScriptedProcess([[
+      {
+        kind: "worktree_merged",
+        merged: true,
+        mergedHead: "abc1234",
+        removed: true,
+        branchDeleted: true,
+      },
+    ]]);
+    const runtime = new AerieCodingRuntime({ process, dataIdentity: "identity-1", dataDir: "/aerie-data" });
+    await expect(runtime.mergeCodingChild({
+      installationId: "installation-1",
+      runtimeTaskId: "run-1",
+      childRunId: "repo-worktree",
+    })).resolves.toEqual({
+      status: "merged",
+      commit: "abc1234",
+      removed: true,
+      branchDeleted: true,
+    });
+    expect(process.calls[0]?.args).toEqual([
+      "worktree", "merge", "repo-worktree", "--remove", "--delete-branch", "--json",
+    ]);
   });
 
   test("forwards Runtime wall-clock and effect ceilings", async () => {
@@ -262,9 +330,36 @@ describe("Aerie coding Runtime adapter", () => {
     const waiting = await resumedRuntime.runCodingTask(input({
       existingSessionId: "session-1",
       existingRunId: "run-1",
+      existingChildRunIds: ["repo-worktree"],
+      requiresWrite: true,
     }) as never);
     expect(resumedProcess.calls[0]?.args).toEqual(["resume", "run-1", "--jsonl", "--no-tui"]);
     expect(waiting.status).toBe("waiting");
+    expect(waiting.childRuns[0]).toMatchObject({
+      runtimeRunId: "repo-worktree",
+      status: "waiting",
+    });
+  });
+
+  test("recovers an older write task's worktree identity from its durable session", async () => {
+    const process = new ScriptedProcess([
+      [sessionListRecord()],
+      [{ ...terminalRecord(), command: "resume" }],
+    ]);
+    const runtime = new AerieCodingRuntime({ process, dataIdentity: "identity-1", dataDir: "/aerie-data" });
+    const completed = await runtime.runCodingTask(input({
+      requiresWrite: true,
+      existingSessionId: "session-1",
+      existingRunId: "run-1",
+    }) as never);
+    expect(process.calls.map((call) => call.args)).toEqual([
+      ["session", "list", "--all", "--json"],
+      ["resume", "run-1", "--jsonl", "--no-tui"],
+    ]);
+    expect(completed.childRuns[0]).toMatchObject({
+      runtimeRunId: "repo-worktree",
+      status: "completed",
+    });
   });
 
   test("cancels by durable Run ID", async () => {

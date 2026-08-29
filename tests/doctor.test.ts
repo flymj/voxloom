@@ -1,6 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
 import {
   chmodSync,
+  copyFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -83,6 +85,56 @@ function addConnection(
     secretRef,
     secretGeneration: generation,
   });
+}
+
+function processIsAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function waitForProbePid(path: string): Promise<number> {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    if (existsSync(path)) return Number(readFileSync(path, "utf8"));
+    await Bun.sleep(5);
+  }
+  throw new Error("timed out waiting for readiness probe pid");
+}
+
+function blockingReadinessFixture(mode: string): {
+  root: string;
+  paths: VoxLoomPaths;
+  registry: Registry;
+  pidFile: string;
+} {
+  const root = mkdtempSync(join(tmpdir(), "voxloom-doctor-aerie-blocking-"));
+  roots.push(root);
+  const binary = join(root, "private-bin", "aerie");
+  mkdirSync(join(root, "private-bin"), { recursive: true });
+  copyFileSync(join(import.meta.dir, "fixtures", "aerie-readiness-blocking.ts"), binary);
+  chmodSync(binary, 0o755);
+  const paths = resolvePaths(root, {
+    VOXLOOM_CODING_EXECUTOR: "aerie",
+    VOXLOOM_AERIE_BINARY: binary,
+  });
+  mkdirSync(paths.aerieDataDir, { recursive: true });
+  writeFileSync(join(paths.aerieDataDir, "probe-mode"), mode, "utf8");
+  const registry = Registry.open(paths.registryDb);
+  registry.createAgent({
+    displayName: "Coding Agent",
+    instructions: "Code.",
+    modelId: "fixture:model",
+    capabilityPacks: ["coding"],
+  });
+  return {
+    root,
+    paths,
+    registry,
+    pidFile: join(paths.aerieDataDir, `${mode}.pid`),
+  };
 }
 
 test("doctor rejects a configured default Agent that was later disabled", () => {
@@ -230,6 +282,18 @@ fi
     expect(report.identity).toMatch(/^sha256:[0-9a-f]{64}$/);
     expect(report.dataIdentity).toMatch(/^sha256:[0-9a-f]{64}$/);
     expect(JSON.stringify(report)).not.toContain(root);
+
+    const rollbackPaths = resolvePaths(root, {
+      VOXLOOM_CODING_EXECUTOR: "runtime",
+      VOXLOOM_AERIE_BINARY: binary,
+    });
+    const retainedTaskExecutor = await inspectAerieReadiness(
+      rollbackPaths,
+      registry,
+      { requireAerie: true },
+    );
+    expect(retainedTaskExecutor).toMatchObject({ kind: "aerie", status: "ready" });
+    expect(retainedTaskExecutor.identity).toBe(report.identity);
   } finally {
     registry.close();
   }
@@ -266,6 +330,44 @@ test("doctor fails closed when a configured coding Agent cannot reach Aerie", as
     registry.close();
   }
 });
+
+test("Aerie readiness reaps a blocking probe after stdout or stderr overflow", async () => {
+  for (const mode of ["stdout-overflow", "stderr-overflow"]) {
+    const value = blockingReadinessFixture(mode);
+    let pid = 0;
+    try {
+      const report = await inspectAerieReadiness(value.paths, value.registry);
+      pid = await waitForProbePid(value.pidFile);
+      expect(report).toMatchObject({ kind: "aerie", status: "failed" });
+      expect(processIsAlive(pid)).toBe(false);
+    } finally {
+      if (pid > 0 && processIsAlive(pid)) process.kill(pid, "SIGKILL");
+      value.registry.close();
+    }
+  }
+});
+
+test("Aerie readiness escalates and reaps a timed-out probe that ignores SIGTERM", async () => {
+  const value = blockingReadinessFixture("timeout-block");
+  const inspection = inspectAerieReadiness(value.paths, value.registry);
+  let pid = 0;
+  try {
+    pid = await waitForProbePid(value.pidFile);
+    const observed = await Promise.race([
+      inspection.then((report) => ({ kind: "report" as const, report })),
+      Bun.sleep(7_000).then(() => ({ kind: "deadline" as const })),
+    ]);
+    expect(observed.kind).toBe("report");
+    if (observed.kind === "report") {
+      expect(observed.report).toMatchObject({ kind: "aerie", status: "failed" });
+    }
+    expect(processIsAlive(pid)).toBe(false);
+  } finally {
+    if (pid > 0 && processIsAlive(pid)) process.kill(pid, "SIGKILL");
+    await inspection.catch(() => {});
+    value.registry.close();
+  }
+}, 12_000);
 
 test("shipped AI card asset keeps the official import envelope and no credentials", () => {
   const assetPath = join(

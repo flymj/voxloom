@@ -76,3 +76,25 @@ test("public stream projector does not leak an absolute path split across chunks
   expect(projector.push("\n下一行")).toBe("src/a.ts\n下一行");
   expect(projector.finish()).toBe("");
 });
+
+test("public stream projector closes every Windows, UNC, and secret split boundary", () => {
+  const cases = [
+    { text: "see C:\\Users\\name\\secret.txt", forbidden: "C:\\Users" },
+    { text: "see c:\\Users\\name\\secret.txt", forbidden: "c:\\Users" },
+    { text: "see \\\\server\\share\\secret.txt", forbidden: "\\\\server" },
+    { text: "token=channel-secret-value", forbidden: "channel-secret-value" },
+    { text: "credential channel-secret-value", forbidden: "channel-secret-value" },
+  ];
+  for (const item of cases) {
+    for (let split = 1; split < item.text.length; split += 1) {
+      const projector = new PublicStreamProjector(new PublicPathPolicy({
+        knownSecrets: ["channel-secret-value"],
+      }));
+      const first = projector.push(item.text.slice(0, split));
+      const second = projector.push(item.text.slice(split));
+      const output = `${first}${second}${projector.finish()}`;
+      expect(output).not.toContain(item.forbidden);
+      expect(output).not.toContain("secret-value");
+    }
+  }
+});

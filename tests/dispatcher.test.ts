@@ -827,12 +827,43 @@ test("capability routing lets a dual-capability Agent follow Runtime preview", a
     confidence: 0.95,
     requiresWrite: true,
   };
-  fixture.acceptMention("group-a", "event-a", "把版本号改掉");
+  const store = fixture.workspaceManager.open(installation);
+  store.retainInboundMessage({
+    inboxId: "prior-inbox",
+    messageType: "text",
+    actorId: "user",
+    actorDisplayName: "User",
+    text: "先检查 /private/team/slow-volume 上的路径配置",
+    occurredAt: 10,
+    recordedAt: 10,
+  });
+  store.retainAssistantMessage({
+    runtimeRunId: "prior-run",
+    actorId: installation.agentId,
+    actorDisplayName: "Teammate",
+    text: "方案是统一 UI 和 CLI 的路径解析",
+    recordedAt: 11,
+  });
+  fixture.acceptMention("group-a", "event-a", "按刚才方案把它改掉");
 
   await new Dispatcher(fixture.dependencies).tick(1_000);
 
   expect(fixture.runtime.intentCalls).toHaveLength(1);
   expect(fixture.runtime.prepareCalls).toHaveLength(1);
+  expect(fixture.runtime.prepareCalls[0]?.conversationContext).toEqual([
+    {
+      direction: "inbound",
+      actorDisplayName: "User",
+      text: "先检查 [本地路径已隐藏] 上的路径配置",
+    },
+    {
+      direction: "assistant",
+      actorDisplayName: "Teammate",
+      text: "方案是统一 UI 和 CLI 的路径解析",
+    },
+  ]);
+  expect(JSON.stringify(fixture.runtime.prepareCalls[0]?.conversationContext))
+    .not.toContain("按刚才方案把它改掉");
   expect(fixture.runtime.calls).toHaveLength(0);
   expect(
     fixture.workspaceManager.open(installation).listCodingTasks(),

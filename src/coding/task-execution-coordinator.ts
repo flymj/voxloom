@@ -69,13 +69,13 @@ export class CodingTaskExecutionCoordinator {
           : {}),
       },
     });
-    let cancellationSent = false;
+    let cancellationAttempt: Promise<boolean> | null = null;
     let ownershipLost = false;
-    const observeCancellation = async (): Promise<void> => {
+    const observeCancellation = async (): Promise<boolean> => {
       const latestSchedule = registry.getCodingTaskSchedule(task.taskId);
-      if (latestSchedule?.status !== "cancel_requested") return;
+      if (latestSchedule?.status !== "cancel_requested") return false;
       let current = store.getCodingTask(task.taskId);
-      if (current === null || isTerminal(current.status)) return;
+      if (current === null || isTerminal(current.status)) return false;
       if (current.status === "running") {
         current = store.transitionCodingTask({
           taskId: current.taskId,
@@ -87,17 +87,28 @@ export class CodingTaskExecutionCoordinator {
           detail: {},
         });
       }
-      if (cancellationSent || current.parentRuntimeRunId === "") return;
-      cancellationSent = true;
-      try {
-        await executor.cancel?.({
-          schedule: latestSchedule,
-          installation: input.installation,
-          task: current,
-        });
-      } catch {
-        cancellationSent = false;
+      if (current.parentRuntimeRunId === "" || executor.cancel === undefined) {
+        return false;
       }
+      if (cancellationAttempt === null) {
+        const attempt = (async () => {
+          try {
+            await executor.cancel!({
+              schedule: latestSchedule,
+              installation: input.installation,
+              task: current,
+            });
+            return true;
+          } catch {
+            return false;
+          }
+        })();
+        cancellationAttempt = attempt;
+        void attempt.then((confirmed) => {
+          if (!confirmed && cancellationAttempt === attempt) cancellationAttempt = null;
+        });
+      }
+      return await cancellationAttempt;
     };
     const heartbeat = setInterval(() => {
       void observeCancellation();
@@ -209,6 +220,51 @@ export class CodingTaskExecutionCoordinator {
       const cancelling =
         current?.status === "cancelling" ||
         latestSchedule?.status === "cancel_requested";
+      if (cancelling && await observeCancellation()) {
+        if (ownershipLost || !stillOwns(registry, task.taskId, input.workerId)) {
+          return;
+        }
+        const cancellationAt = now();
+        const latest = store.getCodingTask(task.taskId);
+        if (latest === null) throw new Error(`coding task ${task.taskId} disappeared`);
+        const cancelled = isTerminal(latest.status)
+          ? latest
+          : store.transitionCodingTask({
+              taskId: latest.taskId,
+              expectedRevision: latest.revision,
+              expectedStatus: latest.status,
+              nextStatus: "cancelled",
+              updatedAt: cancellationAt,
+              eventType: "cancellation.completed",
+              detail: {},
+              patch: {
+                errorText: "cancelled by the originating user",
+                publicProjection: {
+                  ...latest.publicProjection,
+                  status: "cancelled",
+                  resumable: false,
+                },
+                completedAt: cancellationAt,
+              },
+            });
+        retainCodingTaskContext(store, cancelled, "terminal", cancellationAt);
+        if (cancelled.messageProtocolVersion === 1) {
+          ensureCodingTaskNotification(registry, store, cancelled, cancellationAt);
+        } else if (cancelled.completionDelivery === "proactive_required") {
+          materializeCodingTaskCompletionEffects(
+            registry,
+            store,
+            cancelled,
+            cancellationAt,
+          );
+        }
+        registry.completeCodingTaskSchedule(
+          task.taskId,
+          "cancelled",
+          cancellationAt,
+        );
+        return;
+      }
       if (current !== null && !isTerminal(current.status)) {
         try {
           store.transitionCodingTask({

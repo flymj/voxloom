@@ -227,6 +227,19 @@ export class CredentialStore {
     if (value === undefined) throw new Error(`credential ${ref} is unavailable`);
     return { ...value };
   }
+
+  /**
+   * Values that must never cross a public presentation boundary. References
+   * and generations are intentionally omitted: callers only need an in-memory
+   * deny-list for exact-value redaction.
+   */
+  redactionSecrets(): string[] {
+    return [...new Set([
+      ...Object.values(this.read().values).map((item) => item.value.trim()),
+      readInjectedDingTalkSecret() ?? "",
+      readInjectedFeishuSecret() ?? "",
+    ].filter(Boolean))];
+  }
 }
 
 export function readInjectedDingTalkSecret(): string | null {

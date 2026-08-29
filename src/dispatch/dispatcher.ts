@@ -97,6 +97,7 @@ export interface DispatcherDependencies {
   codingExecutor?: CodingTaskExecutor;
   codingExecutorKind?: CodingTaskRecord["executorKind"];
   codingExecutorIdentity?: string;
+  knownSecrets?: () => readonly string[];
 }
 
 function errorText(error: unknown): string {
@@ -142,6 +143,7 @@ export class Dispatcher {
   readonly #maxAttempts: number;
   readonly #workspaces: WorkspaceManager | undefined;
   readonly #knowledge: KnowledgeContextPort;
+  readonly #knownSecrets: () => readonly string[];
   readonly #intake: IntakeRouter | null;
   readonly #codingTasks: CodingTaskService | null;
   readonly #codingCoordinator: CodingTaskExecutionCoordinator | null;
@@ -169,11 +171,13 @@ export class Dispatcher {
     this.#maxAttempts = dependencies.maxAttempts;
     this.#workspaces = dependencies.workspaces;
     this.#knowledge = dependencies.knowledge ?? new WorkspaceKnowledgeContext();
+    this.#knownSecrets = dependencies.knownSecrets ?? (() => []);
     this.#codingTasks = dependencies.workspaces === undefined
       ? null
       : new CodingTaskService(dependencies.registry, dependencies.workspaces, {
           executorKind: dependencies.codingExecutorKind ?? "runtime",
           executorIdentity: dependencies.codingExecutorIdentity ?? "",
+          knownSecrets: this.#knownSecrets,
         });
     this.#codingCoordinator =
       dependencies.workspaces === undefined || dependencies.codingExecutor === undefined
@@ -504,6 +508,22 @@ export class Dispatcher {
           inbox,
           agent,
           now,
+          ...(workspace === undefined
+            ? {}
+            : {
+                conversationContext: workspace
+                  .listRecentConversationMessages(12)
+                  .filter((message) => message.inboxId !== inbox.inboxId)
+                  .slice(-8)
+                  .map((message) => {
+                    const policy = this.#pathPolicy(installation);
+                    return {
+                      direction: message.direction,
+                      actorDisplayName: policy.sanitize(message.actorDisplayName),
+                      text: policy.sanitize(message.text),
+                    };
+                  }),
+              }),
         });
         if (route.kind !== "assistant") {
           workspace?.retainAssistantMessage({
@@ -557,6 +577,7 @@ export class Dispatcher {
                     leaseMs: this.#leaseMs,
                     maxAttempts: this.#maxAttempts,
                     now,
+                    knownSecrets: this.#knownSecrets,
                   });
                 } catch {
                   // Durable message scheduling owns retry after degradation.
@@ -603,6 +624,7 @@ export class Dispatcher {
                 leaseMs: this.#leaseMs,
                 maxAttempts: this.#maxAttempts,
                 now,
+                knownSecrets: this.#knownSecrets,
               });
             } catch {
               // The durable message scheduler owns retry after lane release.
@@ -958,6 +980,7 @@ export class Dispatcher {
       roots: workspace === null
         ? []
         : [{ path: workspace.rootPath, displayName: workspace.displayName }],
+      knownSecrets: this.#knownSecrets(),
     });
   }
 
@@ -968,7 +991,7 @@ export class Dispatcher {
       inbox.event.conversationId,
     );
     return installation === null
-      ? new PublicPathPolicy()
+      ? new PublicPathPolicy({ knownSecrets: this.#knownSecrets() })
       : this.#pathPolicy(installation);
   }
 }

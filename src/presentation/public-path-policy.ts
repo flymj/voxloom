@@ -120,6 +120,46 @@ export class PublicPathPolicy {
     if (this.sanitize(value) !== value) throw new Error("unsafe local path in public content");
   }
 
+  /**
+   * Return the earliest trailing fragment that is unsafe to publish before a
+   * later stream chunk arrives. This closes split-boundary leaks without
+   * buffering ordinary prose or complete lines.
+   */
+  streamCandidateStart(value: string): number {
+    const candidates = [
+      value.search(/file:$/iu),
+      value.search(/file:\/?\/?$/iu),
+      value.search(/file:\/\/[^\s]*$/iu),
+      value.search(/\/(?!\/)[^\s]*$/u),
+      value.search(/\b[A-Za-z](?::(?:\\[^\s]*)?)?$/u),
+      value.search(/\\(?:\\[^\s]*)?$/u),
+      value.search(/\b(?:token|secret|api[_ -]?key|password)\s*[:=]\s*[^\s]*$/iu),
+    ].filter((index) => index >= 0);
+
+    const folded = value.toLocaleLowerCase();
+    const sensitiveWords = ["token", "secret", "api_key", "api-key", "api key", "password"];
+    for (const word of sensitiveWords) {
+      const maximum = Math.min(word.length - 1, folded.length);
+      for (let size = maximum; size > 0; size -= 1) {
+        if (folded.endsWith(word.slice(0, size))) {
+          candidates.push(value.length - size);
+          break;
+        }
+      }
+    }
+    for (const secret of this.#knownSecrets) {
+      if (secret === "") continue;
+      const maximum = Math.min(secret.length - 1, value.length);
+      for (let size = maximum; size > 0; size -= 1) {
+        if (value.endsWith(secret.slice(0, size))) {
+          candidates.push(value.length - size);
+          break;
+        }
+      }
+    }
+    return candidates.length === 0 ? -1 : Math.min(...candidates);
+  }
+
   #sanitizePath(path: string): string {
     const comparison = /^[A-Za-z]:\\|^\\\\/u.test(path) ? path.toLowerCase() : path;
     for (const root of this.#roots) {

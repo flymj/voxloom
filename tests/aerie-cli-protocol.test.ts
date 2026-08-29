@@ -21,6 +21,12 @@ describe("Aerie CLI protocol", () => {
       sessionId: "session-1",
       approvalMode: "request_approval",
     });
+    expect(parseAerieTranscript(output("session.list", {
+      sessions: [{ session_id: "session-1", repository_id: "repo-worktree" }],
+    }))).toEqual([{
+      kind: "session_list",
+      sessions: [{ sessionId: "session-1", repositoryId: "repo-worktree" }],
+    }]);
     expect(parseAerieJsonLine(event("run.accepted", {
       run_id: "run-1",
       session_id: "session-1",
@@ -73,6 +79,20 @@ describe("Aerie CLI protocol", () => {
       state: "cancelled",
       exitCode: 130,
     });
+    expect(parseAerieTranscript(output("worktree.merge", {
+      merge: {
+        merged: true,
+        merged_head: "abc1234",
+        removed: true,
+        branch_deleted: true,
+      },
+    }))).toEqual([{
+      kind: "worktree_merged",
+      merged: true,
+      mergedHead: "abc1234",
+      removed: true,
+      branchDeleted: true,
+    }]);
   });
 
   test("maps waiting, temporary, and unavailable without flattening them to failure", () => {

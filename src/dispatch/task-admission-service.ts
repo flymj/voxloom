@@ -46,6 +46,11 @@ export interface CodingTaskPreparationInput {
   modelId: string;
   workspaceDisplayName: string;
   message: string;
+  conversationContext?: ReadonlyArray<{
+    direction: "inbound" | "assistant";
+    actorDisplayName: string;
+    text: string;
+  }>;
 }
 
 export interface CodingTaskPreparationPort {

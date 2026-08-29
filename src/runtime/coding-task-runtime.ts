@@ -1,4 +1,5 @@
 import type { IntegrableCodingChild } from "../coding/integration-coordinator.ts";
+import type { CodingTaskBrief } from "../coding/task-model.ts";
 import type { RuntimeOutputEvent } from "../domain.ts";
 
 export interface CodingRuntimeLimits {
@@ -20,10 +21,12 @@ export interface CodingRuntimeTaskInput {
   instructions: string[];
   modelId: string;
   message: string;
+  taskBrief?: CodingTaskBrief;
   limits: CodingRuntimeLimits;
   requiresWrite?: boolean;
   existingSessionId?: string;
   existingRunId?: string;
+  existingChildRunIds?: string[];
   onSessionPrepared?: (runtimeSessionId: string) => Promise<void>;
   onStarted?: (input: {
     runtimeSessionId: string;

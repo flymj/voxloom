@@ -66,6 +66,11 @@ export class IntakeRouter {
     inbox: InboxRecord;
     agent: AgentDefinition;
     now: number;
+    conversationContext?: ReadonlyArray<{
+      direction: "inbound" | "assistant";
+      actorDisplayName: string;
+      text: string;
+    }>;
   }): Promise<IntakeRoute> {
     const { installation, inbox, agent, now } = input;
     const existing = this.codingTasks.existingForInbox(
@@ -146,10 +151,16 @@ export class IntakeRouter {
     if (codingWorkspace === null || !codingWorkspace.enabled) {
       return { kind: "refusal", message: CODING_WORKSPACE_UNAVAILABLE };
     }
+    const pathPolicy = new PublicPathPolicy({
+      roots: [{ path: codingWorkspace.rootPath, displayName: codingWorkspace.displayName }],
+    });
+    const conversationContext = (input.conversationContext ?? []).slice(-8).map((message) => ({
+      direction: message.direction,
+      actorDisplayName: Array.from(pathPolicy.sanitize(message.actorDisplayName)).slice(0, 120).join(""),
+      text: Array.from(pathPolicy.sanitize(message.text)).slice(0, 1_000).join(""),
+    }));
     const preparation = await new TaskAdmissionService(this.runtime, {
-      pathPolicy: new PublicPathPolicy({
-        roots: [{ path: codingWorkspace.rootPath, displayName: codingWorkspace.displayName }],
-      }),
+      pathPolicy,
     }).prepare({
       correlationId: `prepare:${inbox.inboxId}`,
       sessionScopeId: `coding-task-prepare:${inbox.inboxId}`,
@@ -158,6 +169,7 @@ export class IntakeRouter {
       modelId: agent.modelId,
       workspaceDisplayName: codingWorkspace.displayName,
       message: inbox.event.text,
+      ...(conversationContext.length === 0 ? {} : { conversationContext }),
     });
     if (preparation.status === "clarification_required") {
       return { kind: "clarification", message: preparation.question };

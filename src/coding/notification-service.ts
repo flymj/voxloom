@@ -116,6 +116,7 @@ export async function deliverCodingTaskMessageNow(options: {
   leaseMs: number;
   maxAttempts: number;
   now: number;
+  knownSecrets?: () => readonly string[];
 }): Promise<boolean> {
   const schedule = options.registry.claimCodingTaskMessageFor(
     options.taskId,
@@ -138,6 +139,7 @@ export class CodingNotificationScheduler {
   readonly #maxAttempts: number;
   readonly #pollMs: number;
   readonly #now: () => number;
+  readonly #knownSecrets: () => readonly string[];
   #timer: ReturnType<typeof setInterval> | null = null;
   #queue: Promise<void> = Promise.resolve();
   #preferProtocol2 = true;
@@ -151,6 +153,7 @@ export class CodingNotificationScheduler {
     maxAttempts: number;
     pollMs?: number;
     now?: () => number;
+    knownSecrets?: () => readonly string[];
   }) {
     if (options.workerId.trim() === "") throw new Error("workerId is required");
     if (!Number.isSafeInteger(options.leaseMs) || options.leaseMs < 1) {
@@ -171,6 +174,7 @@ export class CodingNotificationScheduler {
     this.#maxAttempts = options.maxAttempts;
     this.#pollMs = pollMs;
     this.#now = options.now ?? Date.now;
+    this.#knownSecrets = options.knownSecrets ?? (() => []);
   }
 
   start(): void {
@@ -224,6 +228,7 @@ export class CodingNotificationScheduler {
       leaseMs: this.#leaseMs,
       maxAttempts: this.#maxAttempts,
       now,
+      knownSecrets: this.#knownSecrets,
     });
     return true;
   }
@@ -280,7 +285,7 @@ export class CodingNotificationScheduler {
       if (health.state !== "ready") {
         throw new ChannelSendError("transient", `channel ${health.state}`);
       }
-      const policy = pathPolicyForTask(this.#registry, task);
+      const policy = pathPolicyForTask(this.#registry, task, this.#knownSecrets());
       const message = legacyNotificationMessage(task, notification.targetKind);
       const safeMessage = { ...message, text: policy.sanitize(message.text) };
       policy.assertSafe(safeMessage.text);
@@ -359,6 +364,7 @@ async function deliverClaimedCodingTaskMessage(options: {
   leaseMs: number;
   maxAttempts: number;
   now: number;
+  knownSecrets?: () => readonly string[];
 }): Promise<void> {
   const { registry, workspaces, channels, schedule, now } = options;
   const installation = registry.getInstallation(schedule.installationId);
@@ -413,7 +419,7 @@ async function deliverClaimedCodingTaskMessage(options: {
     if (health.state !== "ready") {
       throw new ChannelSendError("transient", `channel ${health.state}`);
     }
-    const policy = pathPolicyForTask(registry, task);
+    const policy = pathPolicyForTask(registry, task, options.knownSecrets?.() ?? []);
     const safeContent = policy.sanitize(effect.content);
     policy.assertSafe(safeContent);
     const receipt = await channels.send(
@@ -676,11 +682,13 @@ function safeError(value: string): string {
 function pathPolicyForTask(
   registry: Registry,
   task: CodingTaskRecord,
+  knownSecrets: readonly string[] = [],
 ): PublicPathPolicy {
   const workspace = registry.getCodingWorkspace(task.codingWorkspaceId);
   return workspace === null
-    ? new PublicPathPolicy()
+    ? new PublicPathPolicy({ knownSecrets })
     : new PublicPathPolicy({
         roots: [{ path: workspace.rootPath, displayName: workspace.displayName }],
+        knownSecrets,
       });
 }

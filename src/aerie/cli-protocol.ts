@@ -25,6 +25,13 @@ const sessionCreatedDataSchema = z.object({
   }).passthrough(),
 }).passthrough();
 
+const sessionListDataSchema = z.object({
+  sessions: z.array(z.object({
+    session_id: z.string().min(1),
+    repository_id: z.string().min(1),
+  }).passthrough()),
+}).passthrough();
+
 const acceptedDataSchema = z.object({
   run_id: z.string().min(1),
   session_id: z.string().min(1),
@@ -64,6 +71,15 @@ const cancelResultDataSchema = z.object({
   exit_code: z.number().int(),
 }).passthrough();
 
+const worktreeMergeResultDataSchema = z.object({
+  merge: z.object({
+    merged: z.boolean(),
+    merged_head: z.string(),
+    removed: z.boolean(),
+    branch_deleted: z.boolean(),
+  }).strict(),
+}).strict();
+
 const errorDataSchema = z.object({
   code: z.string().min(1),
   message: z.string(),
@@ -95,9 +111,20 @@ export type AerieCliRecord =
       clientRequestId: string;
     }
   | {
+      kind: "session_list";
+      sessions: Array<{ sessionId: string; repositoryId: string }>;
+    }
+  | {
       kind: "event";
       type: "run.submitted" | "run.event";
       data: Record<string, unknown>;
+    }
+  | {
+      kind: "worktree_merged";
+      merged: boolean;
+      mergedHead: string;
+      removed: boolean;
+      branchDeleted: boolean;
     }
   | AerieRunTerminal;
 
@@ -187,6 +214,17 @@ export function parseAerieJsonLine(line: string): AerieCliRecord {
       data: envelope.data,
     };
   }
+  if (envelope.type === "session.list") {
+    if (!envelope.ok) throw protocolError("session.list ok flag must be true");
+    const data = sessionListDataSchema.parse(envelope.data);
+    return {
+      kind: "session_list",
+      sessions: data.sessions.map((session) => ({
+        sessionId: session.session_id,
+        repositoryId: session.repository_id,
+      })),
+    };
+  }
   if (envelope.type === "run.result") {
     const data = runResultDataSchema.parse(envelope.data);
     requireEnvelopeOk(envelope.ok, data.exit_code);
@@ -240,6 +278,17 @@ export function parseAerieJsonLine(line: string): AerieCliRecord {
       data: envelope.data,
     };
   }
+  if (envelope.type === "worktree.merge") {
+    if (!envelope.ok) throw protocolError("worktree.merge ok flag must be true");
+    const data = worktreeMergeResultDataSchema.parse(envelope.data);
+    return {
+      kind: "worktree_merged",
+      merged: data.merge.merged,
+      mergedHead: data.merge.merged_head,
+      removed: data.merge.removed,
+      branchDeleted: data.merge.branch_deleted,
+    };
+  }
   if (envelope.type === "error") {
     const data = errorDataSchema.parse(envelope.data);
     requireEnvelopeOk(envelope.ok, data.exit_code);
@@ -289,7 +338,12 @@ export class AerieTranscriptParser {
       }
     }
     this.#records.push(record);
-    if (record.kind === "session_created" || record.kind === "terminal") {
+    if (
+      record.kind === "session_created" ||
+      record.kind === "session_list" ||
+      record.kind === "terminal" ||
+      record.kind === "worktree_merged"
+    ) {
       this.#terminalSeen = true;
     }
     return record;

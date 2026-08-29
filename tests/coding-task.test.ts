@@ -18,6 +18,7 @@ import {
   type CodingRuntimePort,
 } from "../src/coding/task-runner.ts";
 import { IntegrationCoordinator } from "../src/coding/integration-coordinator.ts";
+import { retainCodingTaskContext } from "../src/coding/task-context.ts";
 import {
   CodingNotificationScheduler,
   ensureCodingTaskNotification,
@@ -1309,7 +1310,7 @@ test("fans coding work through one Runtime parent and persists isolated children
         runtimeRunId: "runtime-run-parent",
         runtimeTaskId: "runtime-task-parent",
         status: "completed",
-        resultText: "implemented and verified",
+        resultText: "implemented and verified with executor-secret-value",
         errorText: "",
         childRuns: [
           {
@@ -1343,6 +1344,7 @@ test("fans coding work through one Runtime parent and persists isolated children
       leaseMs: 1_000,
       now: () => 40,
     }),
+    knownSecrets: () => ["executor-secret-value"],
   });
   const scheduler = new CodingTaskScheduler({
     registry: value.registry,
@@ -1384,7 +1386,10 @@ test("fans coding work through one Runtime parent and persists isolated children
     parentRuntimeRunId: "runtime-run-parent",
     childRuntimeRunIds: ["runtime-child-1"],
     integrationState: "completed",
-    resultText: "implemented and verified",
+    resultText: "implemented and verified with executor-secret-value",
+    publicProjection: {
+      summary: "implemented and verified with [REDACTED]",
+    },
   });
   expect(
     value.workspaces
@@ -1821,6 +1826,55 @@ test("reclaims a running cancellation after its worker lease expires", () => {
   });
 });
 
+test("operator retry appends a fresh terminal memory while replay stays idempotent", () => {
+  const value = fixture("group-a");
+  const task = new CodingTaskService(value.registry, value.workspaces).admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    admittedAt: 20,
+  });
+  const store = value.workspaces.open(value.installation);
+  const failed = store.transitionCodingTask({
+    taskId: task.taskId,
+    expectedRevision: task.revision,
+    expectedStatus: "queued",
+    nextStatus: "failed",
+    updatedAt: 30,
+    eventType: "execution.failed",
+    detail: {},
+    patch: { publicProjection: { ...task.publicProjection, status: "failed", summary: "first failure" } },
+  });
+  expect(retainCodingTaskContext(store, failed, "terminal", 30)).toBe(true);
+  expect(retainCodingTaskContext(store, failed, "terminal", 31)).toBe(false);
+  const retried = store.transitionCodingTask({
+    taskId: task.taskId,
+    expectedRevision: failed.revision,
+    expectedStatus: "failed",
+    nextStatus: "queued",
+    updatedAt: 40,
+    eventType: "operator.retry",
+    detail: {},
+  });
+  const completed = store.transitionCodingTask({
+    taskId: task.taskId,
+    expectedRevision: retried.revision,
+    expectedStatus: "queued",
+    nextStatus: "completed",
+    updatedAt: 50,
+    eventType: "execution.completed",
+    detail: {},
+    patch: { publicProjection: { ...retried.publicProjection, status: "completed", summary: "fixed" } },
+  });
+  expect(retainCodingTaskContext(store, completed, "terminal", 50)).toBe(true);
+  expect(store.listRecentCodingContexts(8).map((item) => item.retentionKey)).toEqual([
+    `coding-task:${task.taskId}:accepted`,
+    `coding-task:${task.taskId}:attempt:0:terminal`,
+    `coding-task:${task.taskId}:attempt:1:terminal`,
+  ]);
+});
+
 test("cancels one running Runtime submission exactly once", async () => {
   const value = fixture("group-a");
   const task = new CodingTaskService(value.registry, value.workspaces).admit({
@@ -1906,6 +1960,93 @@ test("cancels one running Runtime submission exactly once", async () => {
   expect(
     value.workspaces.open(value.installation).getCodingTask(task.taskId)?.status,
   ).toBe("cancelled");
+});
+
+test("durable cancellation wins when aborting the active follower rejects execution", async () => {
+  const value = fixture("group-a");
+  const task = new CodingTaskService(value.registry, value.workspaces).admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    admittedAt: 20,
+  });
+  let rejectRun!: (error: Error) => void;
+  const cancellations: string[] = [];
+  let runCount = 0;
+  const runtime: CodingRuntimePort = {
+    async runCodingTask(input) {
+      runCount += 1;
+      await input.onStarted?.({
+        runtimeSessionId: "session-aborted",
+        runtimeRunId: "run-aborted",
+      });
+      return await new Promise((_resolve, reject) => {
+        rejectRun = reject;
+      });
+    },
+    async mergeCodingChild() {
+      throw new Error("cancelled task must not integrate");
+    },
+    async cancelCodingTask(input) {
+      cancellations.push(input.operationId);
+      rejectRun(new Error("active follower aborted"));
+    },
+  };
+  const runner = new TaskRunner({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    runtime,
+    integration: new IntegrationCoordinator({
+      registry: value.registry,
+      runtime,
+      workerId: "integration-aborted",
+      leaseMs: 1_000,
+    }),
+    now: () => 40,
+  });
+  const scheduler = new CodingTaskScheduler({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    executor: runner,
+    workerId: "scheduler-aborted",
+    leaseMs: 90,
+    now: () => 35,
+  });
+  await scheduler.tick(30);
+  await waitUntil(
+    () =>
+      value.workspaces.open(value.installation).getCodingTask(task.taskId)
+        ?.parentRuntimeRunId === "run-aborted",
+  );
+
+  new CodingTaskService(value.registry, value.workspaces).requestCancellation({
+    installation: value.installation,
+    taskId: task.taskId,
+    expectedRevision: value.workspaces
+      .open(value.installation)
+      .getCodingTask(task.taskId)!.revision,
+    now: 35,
+  });
+  await waitUntil(() => cancellations.length === 1);
+  await scheduler.stop();
+
+  expect(cancellations).toEqual([`voxloom:${task.taskId}:cancel`]);
+  expect(runCount).toBe(1);
+  expect(value.registry.getCodingTaskSchedule(task.taskId)).toMatchObject({
+    status: "cancelled",
+    attemptCount: 1,
+  });
+  const store = value.workspaces.open(value.installation);
+  expect(store.getCodingTask(task.taskId)).toMatchObject({
+    status: "cancelled",
+    completedAt: 35,
+  });
+  expect(
+    store.listCodingTaskEvents(task.taskId).filter(
+      (event) => event.eventType === "cancellation.retry",
+    ),
+  ).toEqual([]);
 });
 
 test("restart closes a terminal local task without rerunning Runtime", async () => {

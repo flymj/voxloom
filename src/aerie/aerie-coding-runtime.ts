@@ -29,14 +29,18 @@ export interface AerieCodingRuntimeOptions {
 }
 
 function taskPrompt(input: CodingRuntimeTaskInput): string {
+  const intention = input.taskBrief?.intention.trim() || input.message;
+  const briefSteps = input.taskBrief?.steps ?? [];
+  const deliverables = input.taskBrief?.deliverables ?? [];
   const text = [
     "You are the isolated coding executor for one VoxLoom task.",
     "Use only the repository provided as the process working directory.",
     "Return a concise result suitable for the parent agent; do not expose absolute filesystem paths.",
     "",
     "PARENT TASK BRIEF",
-    `Intention: ${input.message}`,
-    "Deliverable: a verified coding result and concise public summary.",
+    `Intention: ${intention}`,
+    ...(briefSteps.length === 0 ? [] : ["Plan:", ...briefSteps.map((step, index) => `${index + 1}. ${step}`)]),
+    `Deliverable: ${deliverables.length === 0 ? "a verified coding result and concise public summary" : deliverables.join("; ")}.`,
     `Authority: ${input.requiresWrite === true ? "controlled repository write in an isolated worktree" : "repository read and analysis only"}.`,
     "",
     "EXECUTION PLAN AND CONSTRAINTS",
@@ -57,6 +61,42 @@ function terminal(records: AerieCliRecord[]): AerieRunTerminal {
     if (item?.kind === "terminal") return item;
   }
   throw new Error("Aerie command returned no terminal result");
+}
+
+function recordObject(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+function sessionRepositoryId(record: Extract<AerieCliRecord, { kind: "session_created" }>): string {
+  const session = recordObject(record.data["session"]);
+  return String(session?.["repository_id"] ?? "").trim();
+}
+
+function worktreeReceipt(data: Record<string, unknown>): {
+  repositoryId: string;
+  branch: string;
+  sourceBranch: string;
+} | null {
+  const worktree = recordObject(data["worktree"]);
+  if (worktree === null) return null;
+  const repositoryId = String(worktree["repository_id"] ?? "").trim();
+  if (repositoryId === "") throw new Error("Aerie worktree receipt has no repository identity");
+  return {
+    repositoryId,
+    branch: String(worktree["branch"] ?? "").trim().slice(0, 256),
+    sourceBranch: String(worktree["source_branch"] ?? "").trim().slice(0, 256),
+  };
+}
+
+function assertCompletedDelivery(result: AerieRunTerminal): void {
+  if (result.state !== "completed") return;
+  const delivery = recordObject(result.data["delivery"]);
+  const status = String(delivery?.["status"] ?? "").trim().toLowerCase();
+  if (!["completed", "delivered", "success"].includes(status)) {
+    throw new Error("Aerie completed without a successful delivery receipt");
+  }
 }
 
 export class AerieCodingRuntime implements CodingRuntimePort {
@@ -86,6 +126,9 @@ export class AerieCodingRuntime implements CodingRuntimePort {
             Math.max(1, input.limits.max_wall_seconds * 1_000 + TERMINAL_GRACE_MS),
           );
       let sessionId = input.existingSessionId ?? "";
+      let managedWorktreeId = input.requiresWrite === true
+        ? input.existingChildRunIds?.[0] ?? ""
+        : "";
 
       if (sessionId === "") {
         const sessionArgs = [
@@ -109,7 +152,32 @@ export class AerieCodingRuntime implements CodingRuntimePort {
           throw new Error("Aerie session authority differs from the requested task authority");
         }
         sessionId = record.sessionId;
+        const createdRepositoryId = sessionRepositoryId(record);
+        if (input.requiresWrite === true) {
+          if (createdRepositoryId === "" || createdRepositoryId === record.sourceRepositoryId) {
+            throw new Error("Aerie did not create the required managed worktree session");
+          }
+          managedWorktreeId = createdRepositoryId;
+        }
         await input.onSessionPrepared?.(sessionId);
+      } else if (input.requiresWrite === true && managedWorktreeId === "") {
+        // Tasks admitted before VoxLoom persisted synthetic child receipts
+        // still have a durable Aerie session. Recover its managed repository
+        // identity instead of stranding the in-flight task during upgrade.
+        const listed = await this.#process.execute({
+          args: ["session", "list", "--all", "--json"],
+          cwd: input.repositoryRoot,
+          environment,
+          stdin: "",
+          timeoutMs,
+        });
+        const sessions = listed.records.find((record) => record.kind === "session_list");
+        managedWorktreeId = sessions?.kind === "session_list"
+          ? sessions.sessions.find((session) => session.sessionId === sessionId)?.repositoryId ?? ""
+          : "";
+        if (listed.exitCode !== 0 || managedWorktreeId === "") {
+          throw new Error("Aerie could not recover the durable managed worktree session");
+        }
       }
 
       let acceptedRunId = "";
@@ -187,6 +255,31 @@ export class AerieCodingRuntime implements CodingRuntimePort {
       if (result.state === "temporary" || result.state === "unavailable") {
         throw new AerieRetryableError(result.state);
       }
+      assertCompletedDelivery(result);
+      const receipt = worktreeReceipt(result.data);
+      if (receipt !== null) {
+        if (managedWorktreeId !== "" && managedWorktreeId !== receipt.repositoryId) {
+          throw new Error("Aerie worktree receipt differs from the durable task worktree");
+        }
+        managedWorktreeId = receipt.repositoryId;
+      }
+      if (input.requiresWrite === true && managedWorktreeId === "") {
+        throw new Error("Aerie write task returned no durable worktree receipt");
+      }
+      const childRuns = managedWorktreeId === ""
+        ? []
+        : [{
+            runtimeRunId: managedWorktreeId,
+            status: result.state,
+            role: "aerie_managed_worktree",
+            readOnly: false,
+            receipt: {
+              executor: "aerie",
+              ...(receipt?.branch ? { branch: receipt.branch } : {}),
+              ...(receipt?.sourceBranch ? { sourceBranch: receipt.sourceBranch } : {}),
+            },
+            summary: result.resultText,
+          }];
 
       return {
         correlationId: input.correlationId,
@@ -197,7 +290,7 @@ export class AerieCodingRuntime implements CodingRuntimePort {
         status: result.state,
         resultText: result.resultText,
         errorText: result.errorText,
-        childRuns: [],
+        childRuns,
       };
     });
   }
@@ -207,11 +300,36 @@ export class AerieCodingRuntime implements CodingRuntimePort {
     runtimeTaskId: string;
     childRunId: string;
   }): Promise<Record<string, unknown>> {
-    return {
-      integrated: true,
-      runtime_task_id: input.runtimeTaskId,
-      child_run_id: input.childRunId,
-    };
+    if (input.childRunId.trim() === "" || input.runtimeTaskId.trim() === "") {
+      throw new Error("Aerie integration requires durable task and worktree identities");
+    }
+    return await this.#lease.run(this.#dataIdentity, async () => {
+      const execution = await this.#process.execute({
+        args: [
+          "worktree", "merge", input.childRunId,
+          "--remove", "--delete-branch", "--json",
+        ],
+        cwd: this.#dataDir,
+        environment: { VIBE_CODING_RUNTIME_DATA_DIR: this.#dataDir },
+        stdin: "",
+        timeoutMs: this.#timeoutMs,
+      });
+      const receipt = execution.records.find((record) => record.kind === "worktree_merged");
+      if (
+        execution.exitCode !== 0 ||
+        receipt?.kind !== "worktree_merged" ||
+        receipt.merged !== true ||
+        !/^[0-9a-f]{7,64}$/iu.test(receipt.mergedHead)
+      ) {
+        throw new Error("Aerie worktree did not produce a verified merge receipt");
+      }
+      return {
+        status: "merged",
+        commit: receipt.mergedHead,
+        removed: receipt.removed,
+        branchDeleted: receipt.branchDeleted,
+      };
+    });
   }
 
   async cancelCodingTask(input: { runtimeRunId: string; operationId: string }): Promise<void> {

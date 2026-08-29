@@ -7,9 +7,11 @@ import { PublicPathPolicy } from "../presentation/public-path-policy.ts";
 import type { Registry } from "../storage/registry.ts";
 import { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import { resolveWorkspacePaths } from "../workspaces/workspace-store.ts";
+import { AerieExecutionLease } from "./execution-lease.ts";
 
 const PROBE_LIMIT_BYTES = 64 * 1024;
 const PROBE_TIMEOUT_MS = 5_000;
+const PROBE_TERMINATION_GRACE_MS = 250;
 
 export interface AerieReadinessReport {
   kind: "aerie" | "runtime";
@@ -48,14 +50,16 @@ export function aerieExecutableIdentity(binary: string): string {
 export async function inspectAerieReadiness(
   paths: VoxLoomPaths,
   registry: Registry,
+  options: { requireAerie?: boolean } = {},
 ): Promise<AerieReadinessReport> {
   const configured = registry.listAgents().some(
     (agent) => agent.enabled && agent.capabilityPacks.includes("coding"),
   );
-  const resumableTaskCount = countResumableTasks(paths, registry);
-  const required = configured || resumableTaskCount > 0;
+  const taskRequirements = inspectAerieTaskRequirements(paths, registry);
+  const resumableTaskCount = taskRequirements.resumableTaskCount;
+  const required = options.requireAerie === true || configured || taskRequirements.modelIds.size > 0;
   const pathFirewall = pathFirewallStatus(paths);
-  if (paths.codingExecutor === "runtime") {
+  if (paths.codingExecutor === "runtime" && options.requireAerie !== true) {
     return {
       kind: "runtime",
       status: configured ? "ready" : "unused",
@@ -111,44 +115,51 @@ export async function inspectAerieReadiness(
     };
   }
   const binaryIdentity = aerieExecutableIdentity(binary);
-  const configuredModelIds = registry.listAgents()
+  const configuredModelIds = new Set(registry.listAgents()
     .filter((agent) => agent.enabled && agent.capabilityPacks.includes("coding"))
-    .map((agent) => agent.modelId);
+    .map((agent) => agent.modelId));
+  for (const modelId of taskRequirements.modelIds) configuredModelIds.add(modelId);
   try {
-    // The embedded Runtime owns one persistent data identity. Keep probes
-    // serialized so startup never opens that identity from multiple processes.
-    const version = await probeAerieVersion(binary, paths);
-    const runtime = await probeAerieRuntime(binary, paths);
-    const modelIds = await probeAerieModels(binary, paths);
-    if (
-      version.runtimeContract !== runtime.codingContract ||
-      version.runtimeBuildId !== runtime.runtimeBuildId ||
-      version.agentPackDigest !== runtime.agentPackDigest ||
-      version.transport !== runtime.transport
-    ) {
-      throw new Error("Aerie CLI and embedded Runtime identities diverged");
-    }
-    const modelsReady = configuredModelIds.every((modelId) => modelIds.has(modelId));
-    const identity = compositeIdentity({ binaryIdentity, version, runtime });
-    return {
-      kind: "aerie",
-      status: modelsReady && pathFirewall === "passed" ? "ready" : "failed",
-      identity,
-      version: version.cli,
-      runtimeContract: version.runtimeContract,
-      runtimeBuildId: runtime.runtimeBuildId,
-      agentPackDigest: runtime.agentPackDigest,
-      transport: runtime.transport,
-      modelStatus: modelsReady ? "ready" : "failed",
-      dataIdentity: `sha256:${runtime.dataIdentity}`,
-      leasePolicy: "single_process_per_data_identity",
-      resumableTaskCount,
-      pathFirewall,
-      issues: [
-        ...(modelsReady ? [] : ["Aerie model catalog is missing one or more Coding Agent models"]),
-        ...(pathFirewall === "passed" ? [] : ["public path firewall canary failed"]),
-      ],
-    };
+    return await new AerieExecutionLease({
+      lockFile: join(paths.aerieDataDir, ".voxloom-executor-lease.sqlite"),
+      acquireTimeoutMs: PROBE_TIMEOUT_MS * 4,
+    }).run(dataIdentity(paths), async () => {
+      // The embedded Runtime owns one persistent data identity. The lease
+      // serializes the whole probe set across VoxLoom processes as well as
+      // keeping the three child processes sequential inside this startup.
+      const version = await probeAerieVersion(binary, paths);
+      const runtime = await probeAerieRuntime(binary, paths);
+      const modelIds = await probeAerieModels(binary, paths);
+      if (
+        version.runtimeContract !== runtime.codingContract ||
+        version.runtimeBuildId !== runtime.runtimeBuildId ||
+        version.agentPackDigest !== runtime.agentPackDigest ||
+        version.transport !== runtime.transport
+      ) {
+        throw new Error("Aerie CLI and embedded Runtime identities diverged");
+      }
+      const modelsReady = [...configuredModelIds].every((modelId) => modelIds.has(modelId));
+      const identity = compositeIdentity({ binaryIdentity, version, runtime });
+      return {
+        kind: "aerie" as const,
+        status: modelsReady && pathFirewall === "passed" ? "ready" as const : "failed" as const,
+        identity,
+        version: version.cli,
+        runtimeContract: version.runtimeContract,
+        runtimeBuildId: runtime.runtimeBuildId,
+        agentPackDigest: runtime.agentPackDigest,
+        transport: runtime.transport,
+        modelStatus: modelsReady ? "ready" as const : "failed" as const,
+        dataIdentity: `sha256:${runtime.dataIdentity}`,
+        leasePolicy: "single_process_per_data_identity" as const,
+        resumableTaskCount,
+        pathFirewall,
+        issues: [
+          ...(modelsReady ? [] : ["Aerie model catalog is missing one or more Coding Agent models"]),
+          ...(pathFirewall === "passed" ? [] : ["public path firewall canary failed"]),
+        ],
+      };
+    });
   } catch {
     return {
       kind: "aerie",
@@ -218,29 +229,14 @@ interface EmbeddedRuntimeProbe {
 }
 
 async function probeAerieRuntime(binary: string, paths: VoxLoomPaths): Promise<EmbeddedRuntimeProbe> {
-  const process = Bun.spawn([binary, "--check-in-process-runtime"], {
-    cwd: paths.root,
-    env: {
-      ...probeEnvironment(),
+  const { exitCode, stdout } = await runAerieProbe(
+    binary,
+    ["--check-in-process-runtime"],
+    paths,
+    {
       AERIE_CLI_EMBEDDED_SMOKE: "1",
-      VIBE_CODING_RUNTIME_DATA_DIR: paths.aerieDataDir,
     },
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    process.kill();
-  }, PROBE_TIMEOUT_MS);
-  timer.unref?.();
-  const [exitCode, stdout] = await Promise.all([
-    process.exited,
-    readBounded(process.stdout, PROBE_LIMIT_BYTES),
-    readBounded(process.stderr, PROBE_LIMIT_BYTES),
-  ]).then(([code, output]) => [code, output] as const).finally(() => clearTimeout(timer));
-  if (timedOut) throw new Error("Aerie embedded Runtime probe timed out");
+  );
   if (exitCode !== 0) throw new Error("Aerie embedded Runtime probe failed");
   const envelope = JSON.parse(stdout) as Record<string, unknown>;
   const result = envelope.result;
@@ -310,37 +306,80 @@ async function probeAerieCommand(
   args: string[],
   paths: VoxLoomPaths,
 ): Promise<Record<string, unknown>> {
-  const process = Bun.spawn([binary, ...args], {
+  const { exitCode, stdout } = await runAerieProbe(binary, args, paths);
+  if (exitCode !== 0) throw new Error("Aerie version probe failed");
+  const envelope = JSON.parse(stdout) as Record<string, unknown>;
+  if (
+    envelope.schema_version !== "aerie.cli.output.v1" ||
+    envelope.ok !== true ||
+    typeof envelope.type !== "string"
+  ) {
+    throw new Error("Aerie probe contract is invalid");
+  }
+  return envelope;
+}
+
+async function runAerieProbe(
+  binary: string,
+  args: string[],
+  paths: VoxLoomPaths,
+  environment: Record<string, string> = {},
+): Promise<{ exitCode: number; stdout: string }> {
+  const child = Bun.spawn({
+    cmd: [binary, ...args],
     cwd: paths.root,
-    env: { ...probeEnvironment(), VIBE_CODING_RUNTIME_DATA_DIR: paths.aerieDataDir },
+    env: {
+      ...probeEnvironment(),
+      ...environment,
+      VIBE_CODING_RUNTIME_DATA_DIR: paths.aerieDataDir,
+    },
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
+    detached: process.platform !== "win32",
   });
   let timedOut = false;
+  let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
+  const signalChild = (signal: "SIGTERM" | "SIGKILL") => {
+    if (process.platform !== "win32" && child.pid > 0) {
+      try {
+        process.kill(-child.pid, signal);
+        return;
+      } catch {}
+    }
+    try { child.kill(signal); } catch {}
+  };
+  const terminate = () => {
+    signalChild("SIGTERM");
+    if (forceKillTimer === undefined) {
+      forceKillTimer = setTimeout(
+        () => signalChild("SIGKILL"),
+        PROBE_TERMINATION_GRACE_MS,
+      );
+      forceKillTimer.unref?.();
+    }
+  };
   const timer = setTimeout(() => {
     timedOut = true;
-    process.kill();
+    terminate();
   }, PROBE_TIMEOUT_MS);
   timer.unref?.();
   try {
     const [exitCode, stdout] = await Promise.all([
-      process.exited,
-      readBounded(process.stdout, PROBE_LIMIT_BYTES),
-      readBounded(process.stderr, PROBE_LIMIT_BYTES),
+      child.exited,
+      readBounded(child.stdout, PROBE_LIMIT_BYTES),
+      readBounded(child.stderr, PROBE_LIMIT_BYTES),
     ]).then(([code, output]) => [code, output] as const);
-    if (timedOut || exitCode !== 0) throw new Error("Aerie version probe failed");
-    const envelope = JSON.parse(stdout) as Record<string, unknown>;
-    if (
-      envelope.schema_version !== "aerie.cli.output.v1" ||
-      envelope.ok !== true ||
-      typeof envelope.type !== "string"
-    ) {
-      throw new Error("Aerie probe contract is invalid");
-    }
-    return envelope;
+    if (timedOut) throw new Error("Aerie probe timed out");
+    return { exitCode, stdout };
+  } catch (error) {
+    terminate();
+    await child.exited.catch(() => {});
+    if (timedOut) throw new Error("Aerie probe timed out");
+    throw error;
   } finally {
     clearTimeout(timer);
+    if (forceKillTimer !== undefined) clearTimeout(forceKillTimer);
   }
 }
 
@@ -365,18 +404,31 @@ function pathFirewallStatus(paths: VoxLoomPaths): "passed" | "failed" {
   return projected.includes(paths.root) || projected.includes(root) ? "failed" : "passed";
 }
 
-function countResumableTasks(paths: VoxLoomPaths, registry: Registry): number {
+function inspectAerieTaskRequirements(
+  paths: VoxLoomPaths,
+  registry: Registry,
+): { resumableTaskCount: number; modelIds: Set<string> } {
   const manager = new WorkspaceManager(paths.workspacesDir);
-  let count = 0;
+  let resumableTaskCount = 0;
+  const modelIds = new Set<string>();
   try {
     for (const installation of registry.listInstallations()) {
       const workspace = resolveWorkspacePaths(paths.workspacesDir, installation.workspaceId);
       if (!existsSync(workspace.database)) continue;
-      count += manager.open(installation).listCodingTasks().filter(
-        (task) => task.status === "waiting" || task.status === "partial",
-      ).length;
+      for (const task of manager.open(installation).listCodingTasks()) {
+        if (
+          task.executorKind !== "aerie" ||
+          task.status === "completed" ||
+          task.status === "failed" ||
+          task.status === "cancelled"
+        ) continue;
+        modelIds.add(task.agentSnapshot.modelId);
+        if (task.status === "waiting" || task.status === "partial") {
+          resumableTaskCount += 1;
+        }
+      }
     }
-    return count;
+    return { resumableTaskCount, modelIds };
   } finally {
     manager.close();
   }
@@ -394,7 +446,7 @@ async function readBounded(
       const next = await reader.read();
       if (next.done) break;
       size += next.value.byteLength;
-      if (size > limit) throw new Error("Aerie version output exceeded its bound");
+      if (size > limit) throw new Error("Aerie probe output exceeded its bound");
       chunks.push(next.value);
     }
   } finally {

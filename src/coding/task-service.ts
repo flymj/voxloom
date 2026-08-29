@@ -117,6 +117,7 @@ export class CodingTaskService {
     private readonly executor: {
       executorKind: CodingTaskRecord["executorKind"];
       executorIdentity: string;
+      knownSecrets?: () => readonly string[];
     } = { executorKind: "runtime", executorIdentity: "" },
   ) {}
 
@@ -211,16 +212,18 @@ export class CodingTaskService {
       deliverables: [],
       source: "fallback" as const,
     };
+    const publicPolicy = new PublicPathPolicy({
+      roots: [{
+        path: codingWorkspace.rootPath,
+        displayName: codingWorkspace.displayName,
+      }],
+      knownSecrets: this.executor.knownSecrets?.() ?? [],
+    });
     const publicProjection = {
       schemaVersion: "voxloom.coding-public-projection.v1" as const,
-      intention: taskBrief.intention,
+      intention: publicPolicy.sanitize(taskBrief.intention).slice(0, 2_000),
       status: "queued" as const,
-      summary: new PublicPathPolicy({
-        roots: [{
-          path: codingWorkspace.rootPath,
-          displayName: codingWorkspace.displayName,
-        }],
-      }).sanitize(inbox.event.text).slice(0, 2_000),
+      summary: publicPolicy.sanitize(inbox.event.text).slice(0, 2_000),
       resumable: false,
     };
     const pending: CodingTaskRecord = {
@@ -278,7 +281,7 @@ export class CodingTaskService {
           kind: "acceptance" as const,
           state: "pending" as const,
           attemptCount: 0,
-          content: input.acknowledgement,
+          content: publicPolicy.sanitize(input.acknowledgement),
           providerReceipt: "",
           lastError: "",
           revision: 1,

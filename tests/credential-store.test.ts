@@ -27,6 +27,7 @@ const roots: string[] = [];
 
 afterEach(() => {
   delete process.env.VOXLOOM_DINGTALK_CLIENT_SECRET;
+  delete process.env.VOXLOOM_FEISHU_CLIENT_SECRET;
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
@@ -64,6 +65,21 @@ test("reads non-empty environment injection without persisting it", () => {
   process.env.VOXLOOM_DINGTALK_CLIENT_SECRET = " injected-secret ";
 
   expect(readInjectedDingTalkSecret()).toBe("injected-secret");
+});
+
+test("collects persisted and injected credential values for public redaction", () => {
+  const root = mkdtempSync(join(tmpdir(), "voxloom-secret-"));
+  roots.push(root);
+  const store = CredentialStore.open(join(root, "credentials.json"));
+  store.putDingTalkSecret("dingtalk/c1", "persisted-channel-secret");
+  process.env.VOXLOOM_DINGTALK_CLIENT_SECRET = "injected-dingtalk-secret";
+  process.env.VOXLOOM_FEISHU_CLIENT_SECRET = "injected-feishu-secret";
+
+  expect(store.redactionSecrets().sort()).toEqual([
+    "injected-dingtalk-secret",
+    "injected-feishu-secret",
+    "persisted-channel-secret",
+  ]);
 });
 
 test("redacts values recursively and replaces longer secrets first", () => {

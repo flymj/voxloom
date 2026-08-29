@@ -183,6 +183,7 @@ export class AppHost {
     const workspaces = new WorkspaceManager(paths.workspacesDir);
     try {
       const credentials = CredentialStore.open(paths.credentialsFile);
+      const knownSecrets = () => credentials.redactionSecrets();
       runtime = await RuntimeHost.start({ paths, sessionStore: registry });
       const automationResources = ensureLocalAutomationResources(
         registry,
@@ -221,7 +222,7 @@ export class AppHost {
         unfinishedAerieTasks || (paths.codingExecutor === "aerie" && codingConfigured);
       const shouldCreateAerie = paths.codingExecutor === "aerie" || unfinishedAerieTasks;
       const aerieReadiness = shouldCreateAerie
-        ? await inspectAerieReadiness(paths, registry)
+        ? await inspectAerieReadiness(paths, registry, { requireAerie: true })
         : null;
       if (aerieRequired && aerieReadiness?.status !== "ready") {
         throw new Error(
@@ -257,6 +258,7 @@ export class AppHost {
         workspaces,
         runtime,
         integration: runtimeIntegration,
+        knownSecrets,
       });
       const aerieExecutor = aerieRuntime === null
         ? null
@@ -270,6 +272,7 @@ export class AppHost {
               workerId: `voxloom-integration:aerie:${process.pid}`,
               leaseMs: 30_000,
             }),
+            knownSecrets,
           });
       const codingExecutor = new CodingTaskExecutorRouter({
         runtime: { identity: "runtime", executor: runtimeExecutor },
@@ -288,6 +291,7 @@ export class AppHost {
         codingExecutor,
         codingExecutorKind: paths.codingExecutor,
         codingExecutorIdentity: executorIdentity,
+        knownSecrets,
         knowledge: new WorkspaceKnowledgeContext(undefined, {
           // The bridge is created per search so a settings change to the
           // MCP endpoint applies without restarting serve; retrieval is
@@ -302,6 +306,7 @@ export class AppHost {
       const taskService = new CodingTaskService(registry, workspaces, {
         executorKind: paths.codingExecutor,
         executorIdentity,
+        knownSecrets,
       });
       for (const installation of registry.listInstallations()) {
         if (installation.enabled) {
@@ -322,6 +327,7 @@ export class AppHost {
         workerId: `voxloom-notification:${process.pid}`,
         leaseMs: 30_000,
         maxAttempts: 5,
+        knownSecrets,
       });
       automationScheduler = new AutomationScheduler({
         registry,

@@ -7,7 +7,11 @@ export function retainCodingTaskContext(
   phase: "accepted" | "attention" | "terminal",
   recordedAt: number,
 ): boolean {
-  const suffix = phase === "attention" ? `attention:${task.status}` : phase;
+  const retryGeneration = store.listCodingTaskEvents(task.taskId)
+    .filter((event) => event.eventType === "operator.retry").length;
+  const suffix = phase === "accepted"
+    ? phase
+    : `attempt:${retryGeneration}:${phase === "attention" ? `attention:${task.status}` : phase}`;
   const summary = task.publicProjection.summary.trim() || "（没有公开请求摘要）";
   const intention = task.publicProjection.intention.trim() || summary;
   const text = [

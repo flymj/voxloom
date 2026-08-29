@@ -28,6 +28,7 @@ export class TaskRunner implements CodingTaskExecutor {
   readonly #runtime: CodingRuntimePort;
   readonly #integration: IntegrationCoordinator;
   readonly #now: () => number;
+  readonly #knownSecrets: () => readonly string[];
 
   constructor(options: {
     registry: Registry;
@@ -35,12 +36,14 @@ export class TaskRunner implements CodingTaskExecutor {
     runtime: CodingRuntimePort;
     integration: IntegrationCoordinator;
     now?: () => number;
+    knownSecrets?: () => readonly string[];
   }) {
     this.#registry = options.registry;
     this.#workspaces = options.workspaces;
     this.#runtime = options.runtime;
     this.#integration = options.integration;
     this.#now = options.now ?? Date.now;
+    this.#knownSecrets = options.knownSecrets ?? (() => []);
   }
 
   async execute(input: {
@@ -83,6 +86,7 @@ export class TaskRunner implements CodingTaskExecutor {
       instructions: codingInstructions(task),
       modelId: task.agentSnapshot.modelId,
       message: task.request,
+      taskBrief: task.taskBrief,
       limits: runtimeLimits(task),
       requiresWrite: task.authoritySnapshot.requiresWrite,
       ...(task.runtimeSessionId === ""
@@ -91,6 +95,9 @@ export class TaskRunner implements CodingTaskExecutor {
       ...(task.parentRuntimeRunId === ""
         ? {}
         : { existingRunId: task.resumeId || task.parentRuntimeRunId }),
+      ...(task.childRuntimeRunIds.length === 0
+        ? {}
+        : { existingChildRunIds: [...task.childRuntimeRunIds] }),
       ...(input.onPublicOutput === undefined
         ? {}
         : { onOutput: input.onPublicOutput }),
@@ -147,6 +154,7 @@ export class TaskRunner implements CodingTaskExecutor {
     });
     const publicSummary = new PublicPathPolicy({
       roots: [{ path: workspace.rootPath, displayName: workspace.displayName }],
+      knownSecrets: this.#knownSecrets(),
     }).sanitize(
       (result.status === "failed" || result.status === "cancelled"
         ? result.errorText || result.resultText

@@ -284,7 +284,9 @@ test("flushes at the character threshold with one provider operation in flight",
     outputId: "answer-1",
     occurredAt: 2,
     kind: "delta",
-    delta: "a",
+    // A single ASCII letter is intentionally held for one chunk because it
+    // may be the prefix of a split Windows drive path (for example `C:`).
+    delta: "aa",
   });
   await delivery.onOutput({
     sequence: 3,
