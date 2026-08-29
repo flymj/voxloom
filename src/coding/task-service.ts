@@ -304,6 +304,7 @@ export class CodingTaskService {
     backgroundAcknowledgement: string;
     workerId: string;
     leaseMs: number;
+    requiresWrite?: boolean;
     admittedAt: number;
   }): CodingTaskAdmissionResult {
     const foreground = input.agent.codingExecutionMode === "foreground";
@@ -323,6 +324,7 @@ export class CodingTaskService {
       completionDelivery: foreground
         ? "source_stream_pending"
         : "proactive_required",
+      requiresWrite: input.requiresWrite ?? true,
       ...(foreground
         ? { scheduleClaim: {
             owner: input.workerId,

@@ -750,7 +750,7 @@ test("capability routing lets a dual-capability Agent follow Runtime preview", a
   ).toHaveLength(1);
 });
 
-test("read-only code questions collect knowledge and repository evidence concurrently", async () => {
+test("read-only coding task is delegated without giving the main Agent a repository path", async () => {
   const fixture = makeDispatchFixture();
   const installation = fixture.bind(
     "group-a",
@@ -765,73 +765,30 @@ test("read-only code questions collect knowledge and repository evidence concurr
     confidence: 0.98,
     requiresWrite: false,
   };
-  const inboxId = fixture.acceptMention(
+  fixture.acceptMention(
     "group-a",
     "event-a",
     "当前代码支持删除 review report 吗？",
   );
-  let knowledgeStarted = false;
-  let releaseKnowledge = () => {};
-  const knowledge = {
-    async build() {
-      knowledgeStarted = true;
-      await new Promise<void>((resolve) => {
-        releaseKnowledge = resolve;
-      });
-      return "现有知识没有明确说明是否支持删除。";
-    },
-  };
-  const dispatcher = new Dispatcher({ ...fixture.dependencies, knowledge });
+  await new Dispatcher({
+    ...fixture.dependencies,
+    codingExecutorKind: "aerie",
+    codingExecutorIdentity: "sha256:aerie-v1",
+  }).tick(1_000);
 
-  const running = dispatcher.tick(1_000);
-  const codeStartedBeforeKnowledgeFinished = await Promise.race([
-    (async () => {
-      while (
-        !fixture.runtime.calls.some(
-          (call) => call.correlationId === `${inboxId}:code-evidence`,
-        )
-      ) {
-        await new Promise((resolve) => setTimeout(resolve, 1));
-      }
-      return true;
-    })(),
-    new Promise<false>((resolve) => setTimeout(() => resolve(false), 50)),
-  ]);
-
-  expect(knowledgeStarted).toBe(true);
-  expect(codeStartedBeforeKnowledgeFinished).toBe(true);
-  releaseKnowledge();
-  await running;
-
-  const codingWorkspace = fixture.registry.getCodingWorkspace(
-    installation.codingWorkspaceId!,
-  )!;
-  const codeCall = fixture.runtime.calls.find(
-    (call) => call.correlationId === `${inboxId}:code-evidence`,
-  );
-  expect(codeCall).toMatchObject({
-    requestedCapabilities: ["read"],
-    repositoryRoot: codingWorkspace.rootPath,
-  });
-  expect(codeCall?.sessionScopeId).toContain(codingWorkspace.codingWorkspaceId);
-
-  const finalCall = fixture.runtime.calls.find(
-    (call) => call.correlationId === inboxId,
-  );
-  expect(finalCall?.instructions.join("\n")).toContain(
-    "现有知识没有明确说明是否支持删除。",
-  );
-  expect(finalCall?.instructions.join("\n")).toContain(
-    "answer:当前代码支持删除 review report 吗？",
-  );
+  expect(fixture.runtime.calls).toHaveLength(0);
+  expect(fixture.runtime.prepareCalls).toHaveLength(1);
+  expect(fixture.channel.starts).toHaveLength(0);
   expect(
-    fixture.workspaceManager.open(installation).listCodingTasks(),
-  ).toHaveLength(0);
-  expect(fixture.runtime.prepareCalls).toHaveLength(0);
-  expect(fixture.channel.starts).toHaveLength(1);
+    fixture.workspaceManager.open(installation).listCodingTasks()[0],
+  ).toMatchObject({
+    executorKind: "aerie",
+    executorIdentity: "sha256:aerie-v1",
+    authoritySnapshot: { requiresWrite: false },
+  });
 });
 
-test("a failed code evidence branch still answers from available knowledge", async () => {
+test("repository inspection never falls back to a foreground Runtime code-evidence run", async () => {
   const fixture = makeDispatchFixture({ runtimeFailures: 1 });
   const installation = fixture.bind(
     "group-a",
@@ -846,30 +803,18 @@ test("a failed code evidence branch still answers from available knowledge", asy
     confidence: 0.98,
     requiresWrite: false,
   };
-  const inboxId = fixture.acceptMention(
+  fixture.acceptMention(
     "group-a",
     "event-a",
     "当前代码支持删除 review report 吗？",
   );
-  const knowledge = {
-    build() {
-      return "Rivet 0.4.25 支持删除 review report。";
-    },
-  };
+  await new Dispatcher(fixture.dependencies).tick(1_000);
 
-  await new Dispatcher({ ...fixture.dependencies, knowledge }).tick(1_000);
-
-  expect(fixture.registry.getInbox(inboxId)?.status).toBe("completed");
+  expect(fixture.runtime.calls).toHaveLength(0);
+  expect(fixture.runtime.prepareCalls).toHaveLength(1);
   expect(
     fixture.workspaceManager.open(installation).listCodingTasks(),
-  ).toHaveLength(0);
-  const finalCall = fixture.runtime.calls.find(
-    (call) => call.correlationId === inboxId,
-  );
-  expect(finalCall?.instructions.join("\n")).toContain(
-    "Rivet 0.4.25 支持删除 review report。",
-  );
-  expect(fixture.channel.updates.some((update) => update.final)).toBe(true);
+  ).toHaveLength(1);
 });
 
 test("capability routing retries preview failure without write authority or task", async () => {

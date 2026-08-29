@@ -293,13 +293,13 @@ export function inspectCodingTaskDiagnostics(
     blockedAfterAcceptance: diagnosticIds(blockedAfterAcceptance),
   };
   const issues: string[] = [];
-  if (diagnostics.registrySchemaVersion !== 17) {
+  if (diagnostics.registrySchemaVersion !== 19) {
     issues.push(
       `unexpected Registry schema ${diagnostics.registrySchemaVersion}`,
     );
   }
   if (
-    diagnostics.workspaceSchemaVersions.some((version) => version !== 5)
+    diagnostics.workspaceSchemaVersions.some((version) => version !== 6)
   ) {
     issues.push(
       `unexpected workspace schemas ${diagnostics.workspaceSchemaVersions.join(",")}`,

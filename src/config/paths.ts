@@ -10,12 +10,25 @@ export interface VoxLoomPaths {
   workspacesDir: string;
   resourceWorkspacesDir: string;
   receiptsDir: string;
+  codingExecutor: "aerie" | "runtime";
+  aerieBinary: string;
+  aerieDataDir: string;
 }
 
 export function resolvePaths(
-  input = process.env.VOXLOOM_DATA_DIR ?? join(homedir(), ".voxloom"),
+  input?: string,
+  environment: Readonly<Record<string, string | undefined>> = process.env,
 ): VoxLoomPaths {
-  const root = isAbsolute(input) ? resolve(input) : resolve(process.cwd(), input);
+  const configuredRoot = input ?? environment.VOXLOOM_DATA_DIR ?? join(homedir(), ".voxloom");
+  const root = isAbsolute(configuredRoot)
+    ? resolve(configuredRoot)
+    : resolve(process.cwd(), configuredRoot);
+  const rawExecutor = environment.VOXLOOM_CODING_EXECUTOR?.trim() || "aerie";
+  if (rawExecutor !== "aerie" && rawExecutor !== "runtime") {
+    throw new Error("VOXLOOM_CODING_EXECUTOR must be aerie or runtime");
+  }
+  const aerieBinary = environment.VOXLOOM_AERIE_BINARY?.trim() || "aerie";
+  const configuredAerieData = environment.VOXLOOM_AERIE_DATA_DIR?.trim() || join(root, "aerie");
   return {
     root,
     registryDb: join(root, "registry.sqlite"),
@@ -25,5 +38,10 @@ export function resolvePaths(
     workspacesDir: join(root, "workspaces"),
     resourceWorkspacesDir: join(root, "resource-workspaces"),
     receiptsDir: join(root, "receipts"),
+    codingExecutor: rawExecutor,
+    aerieBinary,
+    aerieDataDir: isAbsolute(configuredAerieData)
+      ? resolve(configuredAerieData)
+      : resolve(root, configuredAerieData),
   };
 }

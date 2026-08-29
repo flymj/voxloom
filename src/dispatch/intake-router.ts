@@ -19,6 +19,7 @@ import {
   TaskAdmissionService,
   type CodingTaskPreparationPort,
 } from "./task-admission-service.ts";
+import { PublicPathPolicy } from "../presentation/public-path-policy.ts";
 
 const CODING_ONLY_CLARIFICATION =
   "这个 Agent 当前只启用了编程能力。请把需求描述成明确的编程任务，例如在已绑定代码仓中完成修改、检查或测试。";
@@ -33,7 +34,7 @@ export interface IntentPreviewPort {
 }
 
 export type IntakeRoute =
-  | { kind: "assistant"; codingWorkspace: CodingWorkspaceDefinition | null }
+  | { kind: "assistant" }
   | {
       kind: "coding";
       task: CodingTaskRecord;
@@ -55,11 +56,7 @@ export class IntakeRouter {
     private readonly runtime: IntentPreviewPort & CodingTaskPreparationPort,
     private readonly codingTasks: CodingTaskService,
     private readonly worker: { workerId: string; leaseMs: number },
-  ) {
-    this.admission = new TaskAdmissionService(runtime);
-  }
-
-  private readonly admission: TaskAdmissionService;
+  ) {}
 
   async route(input: {
     installation: ConversationInstallation;
@@ -115,7 +112,7 @@ export class IntakeRouter {
     const assistant = agent.capabilityPacks.includes("assistant");
     const coding = agent.capabilityPacks.includes("coding");
     if (assistant && !coding) {
-      return { kind: "assistant", codingWorkspace: null };
+      return { kind: "assistant" };
     }
 
     const preview = await this.runtime.resolveIntent({
@@ -130,7 +127,7 @@ export class IntakeRouter {
     }
     if (preview.selectedCapability === "assistant") {
       return assistant
-        ? { kind: "assistant", codingWorkspace: null }
+        ? { kind: "assistant" }
         : { kind: "refusal", message: CODING_ONLY_CLARIFICATION };
     }
     if (!coding) {
@@ -143,10 +140,11 @@ export class IntakeRouter {
     if (codingWorkspace === null || !codingWorkspace.enabled) {
       return { kind: "refusal", message: CODING_WORKSPACE_UNAVAILABLE };
     }
-    if (!preview.requiresWrite) {
-      return { kind: "assistant", codingWorkspace };
-    }
-    const preparation = await this.admission.prepare({
+    const preparation = await new TaskAdmissionService(this.runtime, {
+      pathPolicy: new PublicPathPolicy({
+        roots: [{ path: codingWorkspace.rootPath, displayName: codingWorkspace.displayName }],
+      }),
+    }).prepare({
       correlationId: `prepare:${inbox.inboxId}`,
       sessionScopeId: `coding-task-prepare:${inbox.inboxId}`,
       workspaceId: installation.workspaceId,
@@ -177,6 +175,7 @@ export class IntakeRouter {
       backgroundAcknowledgement: acknowledgement,
       workerId: this.worker.workerId,
       leaseMs: this.worker.leaseMs,
+      requiresWrite: preview.requiresWrite,
       admittedAt: now,
     });
     let message = agent.codingExecutionMode === "foreground"

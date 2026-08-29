@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -13,6 +13,24 @@ import { Registry } from "../src/storage/registry.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
 
 const roots: string[] = [];
+
+test("resolves an Aerie coding executor with an explicit Runtime rollback", () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "voxloom-executor-paths-"));
+  roots.push(dataDir);
+  expect(resolvePaths(dataDir, {
+    VOXLOOM_CODING_EXECUTOR: "aerie",
+    VOXLOOM_AERIE_BINARY: "/opt/aerie/bin/aerie",
+    VOXLOOM_AERIE_DATA_DIR: "/srv/aerie-data",
+  })).toMatchObject({
+    codingExecutor: "aerie",
+    aerieBinary: "/opt/aerie/bin/aerie",
+    aerieDataDir: "/srv/aerie-data",
+  });
+  expect(resolvePaths(dataDir, { VOXLOOM_CODING_EXECUTOR: "runtime" }).codingExecutor)
+    .toBe("runtime");
+  expect(() => resolvePaths(dataDir, { VOXLOOM_CODING_EXECUTOR: "other" }))
+    .toThrow("VOXLOOM_CODING_EXECUTOR");
+});
 
 function codingTaskCliFixture(status: "queued" | "failed" = "queued") {
   const dataDir = mkdtempSync(join(tmpdir(), "voxloom-cli-task-"));
@@ -889,7 +907,7 @@ test("doctor deep proves two isolated groups without live credentials", async ()
   expect(report.codingForegroundRecovery).toBe("passed");
   expect(report.codingProtocolCompatibility).toBe("passed");
   expect(report.codingTaskDiagnostics).toMatchObject({
-    registrySchemaVersion: 17,
+    registrySchemaVersion: 19,
     workspaceSchemaVersions: [],
     schedulesWithoutTasks: { count: 0, ids: [] },
     tasksWithoutSchedules: { count: 0, ids: [] },
@@ -1006,6 +1024,48 @@ test("starts and closes one in-process application host", async () => {
   expect(host.readiness.storage).toBe("ready");
   expect(host.readiness.runtime).toBe("ready");
   await host.close();
+});
+
+test("Aerie executor readiness fails closed for coding Agents and supports Runtime rollback", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "voxloom-aerie-readiness-"));
+  roots.push(dataDir);
+  const missingPaths = resolvePaths(dataDir, {
+    VOXLOOM_CODING_EXECUTOR: "aerie",
+    VOXLOOM_AERIE_BINARY: join(dataDir, "missing-aerie"),
+  });
+  const registry = Registry.open(missingPaths.registryDb);
+  registry.createAgent({
+    displayName: "Coding Agent",
+    instructions: "Code.",
+    modelId: "fixture:model",
+    capabilityPacks: ["coding"],
+  });
+  registry.close();
+  await expect(AppHost.start(missingPaths)).rejects.toThrow("Aerie coding executor");
+
+  const executable = join(dataDir, "aerie-fixture");
+  writeFileSync(executable, "#!/bin/sh\nexit 0\n");
+  chmodSync(executable, 0o755);
+  const aerieHost = await AppHost.start(resolvePaths(dataDir, {
+    VOXLOOM_CODING_EXECUTOR: "aerie",
+    VOXLOOM_AERIE_BINARY: executable,
+  }));
+  expect(aerieHost.readiness.codingExecutor).toMatchObject({
+    kind: "aerie",
+    status: "ready",
+  });
+  expect(aerieHost.readiness.codingExecutor.identity).toMatch(/^sha256:[0-9a-f]{64}$/);
+  await aerieHost.close();
+
+  const runtimeHost = await AppHost.start(resolvePaths(dataDir, {
+    VOXLOOM_CODING_EXECUTOR: "runtime",
+  }));
+  expect(runtimeHost.readiness.codingExecutor).toEqual({
+    kind: "runtime",
+    status: "ready",
+    identity: "runtime",
+  });
+  await runtimeHost.close();
 });
 
 test("serve closes cleanly when its shutdown waiter resolves", async () => {

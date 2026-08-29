@@ -1,4 +1,7 @@
 import type { ChannelHealth } from "./channels/contracts.ts";
+import { createHash } from "node:crypto";
+import { accessSync, constants, mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { isAbsolute } from "node:path";
 import { DingTalkAdapter } from "./channels/dingtalk/adapter.ts";
 import { FeishuAdapter } from "./channels/feishu/adapter.ts";
 import { ChannelRouter } from "./channels/router.ts";
@@ -13,6 +16,9 @@ import { TaskRunner } from "./coding/task-runner.ts";
 import { IntegrationCoordinator } from "./coding/integration-coordinator.ts";
 import { CodingNotificationScheduler } from "./coding/notification-service.ts";
 import { RuntimeHost } from "./runtime/runtime-host.ts";
+import type { CodingRuntimePort } from "./runtime/coding-task-runtime.ts";
+import { AerieCodingRuntime } from "./aerie/aerie-coding-runtime.ts";
+import { BunAerieProcessPort } from "./aerie/process-port.ts";
 import { CredentialStore } from "./secrets/credential-store.ts";
 import { Registry } from "./storage/registry.ts";
 import { WorkspaceManager } from "./workspaces/workspace-manager.ts";
@@ -22,6 +28,44 @@ import {
 } from "./automation/scheduler.ts";
 
 const WORKSPACE_MAINTENANCE_MS = 60 * 60 * 1_000;
+
+function resolveAerieBinary(paths: VoxLoomPaths, required: boolean): string | null {
+  const candidate = isAbsolute(paths.aerieBinary)
+    ? paths.aerieBinary
+    : Bun.which(paths.aerieBinary) ?? null;
+  if (candidate === null) {
+    if (required) throw new Error("Aerie coding executor is configured but unavailable");
+    return null;
+  }
+  try {
+    accessSync(candidate, constants.X_OK);
+    return realpathSync(candidate);
+  } catch {
+    if (required) throw new Error("Aerie coding executor is configured but not executable");
+    return null;
+  }
+}
+
+function aerieExecutorIdentity(paths: VoxLoomPaths, required: boolean): string {
+  const binary = resolveAerieBinary(paths, required);
+  const digest = createHash("sha256");
+  if (binary === null) digest.update(`unresolved:${paths.aerieBinary}`, "utf8");
+  else digest.update(readFileSync(binary));
+  return `sha256:${digest.digest("hex")}`;
+}
+
+function createAerieRuntime(paths: VoxLoomPaths, required: boolean): AerieCodingRuntime {
+  const binary = resolveAerieBinary(paths, required) ?? paths.aerieBinary;
+  mkdirSync(paths.aerieDataDir, { recursive: true, mode: 0o700 });
+  const dataIdentity = `sha256:${createHash("sha256")
+    .update(realpathSync(paths.aerieDataDir), "utf8")
+    .digest("hex")}`;
+  return new AerieCodingRuntime({
+    process: new BunAerieProcessPort({ binary }),
+    dataIdentity,
+    dataDir: paths.aerieDataDir,
+  });
+}
 
 function purgeEnabledWorkspaces(
   registry: Registry,
@@ -42,6 +86,11 @@ function purgeEnabledWorkspaces(
 export interface AppReadiness {
   storage: "ready";
   runtime: "ready";
+  codingExecutor: {
+    kind: "aerie" | "runtime";
+    status: "ready" | "unused";
+    identity: string;
+  };
   channels: Record<string, ChannelHealth>;
 }
 
@@ -124,6 +173,11 @@ export class AppHost {
       const readiness: AppReadiness = {
         storage: "ready",
         runtime: "ready",
+        codingExecutor: {
+          kind: paths.codingExecutor,
+          status: "unused",
+          identity: "",
+        },
         channels: {},
       };
       const adapterOptions = {
@@ -141,16 +195,30 @@ export class AppHost {
         dingtalk: new DingTalkAdapter(adapterOptions),
         feishu: new FeishuAdapter(adapterOptions),
       });
+      const codingConfigured = registry.listAgents().some(
+        (agent) => agent.enabled && agent.capabilityPacks.includes("coding"),
+      );
+      const codingRuntime: CodingRuntimePort = paths.codingExecutor === "runtime"
+        ? runtime
+        : createAerieRuntime(paths, codingConfigured);
+      const executorIdentity = paths.codingExecutor === "runtime"
+        ? "runtime"
+        : aerieExecutorIdentity(paths, codingConfigured);
+      readiness.codingExecutor = {
+        kind: paths.codingExecutor,
+        status: codingConfigured ? "ready" : "unused",
+        identity: executorIdentity,
+      };
       const integration = new IntegrationCoordinator({
         registry,
-        runtime,
+        runtime: codingRuntime,
         workerId: `voxloom-integration:${process.pid}`,
         leaseMs: 30_000,
       });
       const codingExecutor = new TaskRunner({
         registry,
         workspaces,
-        runtime,
+        runtime: codingRuntime,
         integration,
       });
       dispatcher = new Dispatcher({
@@ -162,6 +230,8 @@ export class AppHost {
         maxAttempts: 5,
         workspaces,
         codingExecutor,
+        codingExecutorKind: paths.codingExecutor,
+        codingExecutorIdentity: executorIdentity,
         knowledge: new WorkspaceKnowledgeContext(undefined, {
           // The bridge is created per search so a settings change to the
           // MCP endpoint applies without restarting serve; retrieval is
@@ -173,7 +243,10 @@ export class AppHost {
             }).search({ question: query, kb, topK: 6 }),
         }),
       });
-      const taskService = new CodingTaskService(registry, workspaces);
+      const taskService = new CodingTaskService(registry, workspaces, {
+        executorKind: paths.codingExecutor,
+        executorIdentity,
+      });
       for (const installation of registry.listInstallations()) {
         if (installation.enabled) {
           taskService.reconcileInstallation(installation, Date.now());
