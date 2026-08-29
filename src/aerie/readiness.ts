@@ -115,9 +115,11 @@ export async function inspectAerieReadiness(
     };
   }
   const binaryIdentity = aerieExecutableIdentity(binary);
-  const configuredModelIds = new Set(registry.listAgents()
-    .filter((agent) => agent.enabled && agent.capabilityPacks.includes("coding"))
-    .map((agent) => agent.modelId));
+  const configuredModelIds = new Set(paths.codingExecutor === "aerie"
+    ? registry.listAgents()
+      .filter((agent) => agent.enabled && agent.capabilityPacks.includes("coding"))
+      .map((agent) => agent.modelId)
+    : []);
   for (const modelId of taskRequirements.modelIds) configuredModelIds.add(modelId);
   try {
     return await new AerieExecutionLease({

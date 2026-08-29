@@ -280,17 +280,67 @@ export function redactSensitiveText(
   value: unknown,
   knownSecrets: readonly string[],
 ): string {
+  const labels = SENSITIVE_TEXT_LABELS.map(escapeRegExp).join("|");
   return String(redact(String(value), knownSecrets))
     .replace(/\bwss?:\/\/[^\s"'<>]+/giu, "[REDACTED]")
     .replace(/\bBearer\s+[^\s,;"']+/giu, "Bearer [REDACTED]")
     .replace(
-      /((?:access[_ -]?token|ticket|sessionWebhook|processQueryKey)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/giu,
+      new RegExp(`((?:${labels})["']?\\s*[:=]\\s*)(?:"[^"]*"|'[^']*'|[^\\s,;]+)`, "giu"),
       "$1[REDACTED]",
     )
     .replace(
-      /\b(access[_ -]?token|ticket|sessionWebhook|processQueryKey)\b(?:\s+(?:is|was))?\s+[^\s,;"']+/giu,
+      new RegExp(`\\b(${labels})\\b(?:\\s+(?:is|was))?\\s+[^\\s,;"']+`, "giu"),
       "$1 [REDACTED]",
     );
+}
+
+export const SENSITIVE_TEXT_LABELS = [
+  "token",
+  "secret",
+  "api_key",
+  "api-key",
+  "api key",
+  "password",
+  "access_token",
+  "access-token",
+  "access token",
+  "ticket",
+  "sessionWebhook",
+  "processQueryKey",
+] as const;
+
+/**
+ * Return the first suffix that must be retained until a later chunk proves it
+ * is not a structurally sensitive value. The labels intentionally come from
+ * the same vocabulary as redactSensitiveText so streaming cannot lag behind
+ * whole-message redaction.
+ */
+export function sensitiveStreamCandidateStart(value: string): number {
+  const labels = SENSITIVE_TEXT_LABELS.map(escapeRegExp).join("|");
+  const candidates = [
+    value.search(new RegExp(`\\b(?:${labels})\\s*(?:[:=]\\s*(?:"[^"]*|'[^']*|[^\\s,;]*))?$`, "iu")),
+    value.search(new RegExp(`\\b(?:${labels})\\b(?:\\s+(?:is|was))?\\s+[^\\s,;"']*$`, "iu")),
+    value.search(/\bBearer(?:\s+[^\s,;"']*)?$/iu),
+    value.search(/\bwss?:\/\/[^\s"'<>]*$/iu),
+  ].filter((index) => index >= 0);
+
+  const folded = value.toLocaleLowerCase();
+  const prefixes = [...SENSITIVE_TEXT_LABELS, "bearer", "ws://", "wss://"]
+    .map((item) => item.toLocaleLowerCase());
+  for (const prefix of prefixes) {
+    const maximum = Math.min(prefix.length, folded.length);
+    for (let size = maximum; size > 0; size -= 1) {
+      if (folded.endsWith(prefix.slice(0, size))) {
+        candidates.push(value.length - size);
+        break;
+      }
+    }
+  }
+  return candidates.length === 0 ? -1 : Math.min(...candidates);
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 }
 
 function redactConsoleValue(

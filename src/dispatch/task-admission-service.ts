@@ -77,7 +77,7 @@ export class TaskAdmissionService {
   async prepare(
     input: CodingTaskPreparationInput,
   ): Promise<CodingTaskPreparation> {
-    const fallback = fallbackPreparation(input.message);
+    const fallback = fallbackPreparation(input);
     const pending = Promise.resolve().then(
       async () => await this.preparation.prepareCodingTask(input),
     );
@@ -150,7 +150,14 @@ export function renderCodingTaskRecoveryAcknowledgement(
   );
 }
 
-function fallbackPreparation(message: string): CodingTaskPreparation {
+function fallbackPreparation(input: CodingTaskPreparationInput): CodingTaskPreparation {
+  const message = input.message;
+  if ((input.conversationContext?.length ?? 0) > 0 && requiresContextResolution(message)) {
+    return {
+      status: "clarification_required",
+      question: "我暂时无法可靠解析当前请求所引用的上下文，请把要执行的具体改动再发一条。",
+    };
+  }
   const intention = Array.from(safeText(message) || "完成请求的代码改动")
     .slice(0, 500)
     .join("");
@@ -169,6 +176,13 @@ function fallbackPreparation(message: string): CodingTaskPreparation {
       source: "fallback",
     },
   };
+}
+
+function requiresContextResolution(message: string): boolean {
+  const normalized = safeText(message);
+  return /(?:刚才|前面|上面|之前|上一条|这个|那个|把它|将它|继续(?:做|改|实现|处理)|按(?:照)?(?:刚才|前面|上面|之前|这个|那个))/u
+      .test(normalized) ||
+    /\b(?:this|that|it|above|previous|earlier|same)\b/iu.test(normalized);
 }
 
 function safeText(value: string): string {

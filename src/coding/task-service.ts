@@ -18,6 +18,7 @@ import { PublicPathPolicy } from "../presentation/public-path-policy.ts";
 import { retainCodingTaskContext } from "./task-context.ts";
 
 export interface CodingTaskSchedulePort {
+  getCodingWorkspace?(codingWorkspaceId: string): CodingWorkspaceDefinition | null;
   ensureCodingTaskSchedule(input: {
     taskId: string;
     installationId: string;
@@ -457,6 +458,43 @@ export class CodingTaskService {
         task.status === "cancelled";
       const attentionTask = task.status === "waiting" || task.status === "partial";
       const reportableTask = terminalTask || attentionTask;
+      if (
+        (task.status === "failed" || task.status === "partial") &&
+        task.resultText.trim() !== "" &&
+        shouldRecoverPublicResult(task)
+      ) {
+        const codingWorkspace = this.schedule.getCodingWorkspace?.(task.codingWorkspaceId);
+        if (codingWorkspace !== null && codingWorkspace !== undefined) {
+          const summary = new PublicPathPolicy({
+            roots: [{
+              path: codingWorkspace.rootPath,
+              displayName: codingWorkspace.displayName,
+            }],
+            knownSecrets: this.executor.knownSecrets?.() ?? [],
+          }).sanitize(task.resultText).trim().slice(0, 6_000);
+          if (summary !== "" && summary !== task.publicProjection.summary) {
+            const publicProjection = {
+              ...task.publicProjection,
+              summary,
+              resumable: task.status === "partial",
+            };
+            task = store.transitionCodingTask({
+              taskId: task.taskId,
+              expectedRevision: task.revision,
+              expectedStatus: task.status,
+              nextStatus: task.status,
+              updatedAt: now,
+              eventType: "public_projection.recovered",
+              detail: {},
+              patch: {
+                publicProjection,
+                publicProjectionDigest: digest(canonicalJson(publicProjection)),
+              },
+            });
+            repaired += 1;
+          }
+        }
+      }
       const foregroundNeedsProactiveRecovery =
         task.executionMode === "foreground" &&
         task.completionDelivery === "source_stream_pending" &&
@@ -769,4 +807,12 @@ export class CodingTaskService {
     });
     return null;
   }
+}
+
+function shouldRecoverPublicResult(task: CodingTaskRecord): boolean {
+  const summary = task.publicProjection.summary.trim();
+  const error = task.errorText.trim();
+  return summary === "" ||
+    (error !== "" && summary === error) ||
+    /^(?:Runtime coding task failed|coding task failed|这次没有顺利完成)/iu.test(summary);
 }

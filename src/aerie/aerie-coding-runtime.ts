@@ -97,6 +97,13 @@ function assertCompletedDelivery(result: AerieRunTerminal): void {
   if (!["completed", "delivered", "success"].includes(status)) {
     throw new Error("Aerie completed without a successful delivery receipt");
   }
+  const agentRunId = String(delivery?.["agent_run_id"] ?? "").trim();
+  if (agentRunId === "") {
+    throw new Error("Aerie delivery receipt has no Run identity");
+  }
+  if (agentRunId !== result.runId) {
+    throw new Error("Aerie delivery receipt belongs to a foreign Run");
+  }
 }
 
 export class AerieCodingRuntime implements CodingRuntimePort {

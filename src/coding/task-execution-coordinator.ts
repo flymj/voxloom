@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import type { ConversationInstallation, RuntimeOutputEvent } from "../domain.ts";
 import type {
   CodingTaskScheduleRecord,
@@ -142,6 +144,12 @@ export class CodingTaskExecutionCoordinator {
       if (current === null) throw new Error(`coding task ${task.taskId} disappeared`);
       const attention = outcome.status === "waiting" || outcome.status === "partial";
       if (!isTerminal(current.status)) {
+        const publicProjection = {
+          ...current.publicProjection,
+          status: outcome.status,
+          summary: outcome.publicSummary?.trim() || current.publicProjection.summary,
+          resumable: attention,
+        };
         store.transitionCodingTask({
           taskId: current.taskId,
           expectedRevision: current.revision,
@@ -153,12 +161,8 @@ export class CodingTaskExecutionCoordinator {
           patch: {
             resultText: outcome.resultText,
             errorText: outcome.errorText,
-            publicProjection: {
-              ...current.publicProjection,
-              status: outcome.status,
-              summary: outcome.publicSummary?.trim() || current.publicProjection.summary,
-              resumable: attention,
-            },
+            publicProjection,
+            publicProjectionDigest: projectionDigest(publicProjection),
             integrationState: outcome.integrationState,
             childRuntimeRunIds:
               outcome.childRuntimeRunIds ?? current.childRuntimeRunIds,
@@ -227,6 +231,11 @@ export class CodingTaskExecutionCoordinator {
         const cancellationAt = now();
         const latest = store.getCodingTask(task.taskId);
         if (latest === null) throw new Error(`coding task ${task.taskId} disappeared`);
+        const cancelledProjection = {
+          ...latest.publicProjection,
+          status: "cancelled" as const,
+          resumable: false,
+        };
         const cancelled = isTerminal(latest.status)
           ? latest
           : store.transitionCodingTask({
@@ -239,11 +248,8 @@ export class CodingTaskExecutionCoordinator {
               detail: {},
               patch: {
                 errorText: "cancelled by the originating user",
-                publicProjection: {
-                  ...latest.publicProjection,
-                  status: "cancelled",
-                  resumable: false,
-                },
+                publicProjection: cancelledProjection,
+                publicProjectionDigest: projectionDigest(cancelledProjection),
                 completedAt: cancellationAt,
               },
             });
@@ -303,6 +309,21 @@ function stillOwns(
   return schedule !== null &&
     schedule.leaseOwner === workerId &&
     (schedule.status === "running" || schedule.status === "cancel_requested");
+}
+
+function projectionDigest(value: unknown): string {
+  return createHash("sha256").update(canonicalJson(value)).digest("hex");
+}
+
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value !== null && typeof value === "object") {
+    return `{${Object.entries(value as Record<string, unknown>)
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value);
 }
 
 function isTerminal(status: CodingTaskStatus): boolean {

@@ -84,6 +84,12 @@ test("public stream projector closes every Windows, UNC, and secret split bounda
     { text: "see \\\\server\\share\\secret.txt", forbidden: "\\\\server" },
     { text: "token=channel-secret-value", forbidden: "channel-secret-value" },
     { text: "credential channel-secret-value", forbidden: "channel-secret-value" },
+    { text: "ticket=aVERY-LONG-SECRET tail", forbidden: "aVERY-LONG-SECRET" },
+    { text: "access_token=dynamic-access tail", forbidden: "dynamic-access" },
+    { text: "sessionWebhook=https://private.example/hook tail", forbidden: "private.example" },
+    { text: "processQueryKey=query-secret tail", forbidden: "query-secret" },
+    { text: "Authorization: Bearer dynamic-bearer tail", forbidden: "dynamic-bearer" },
+    { text: "connect wss://stream.example/path?ticket=socket-secret tail", forbidden: "stream.example" },
   ];
   for (const item of cases) {
     for (let split = 1; split < item.text.length; split += 1) {

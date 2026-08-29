@@ -259,7 +259,7 @@ fi
   });
   const registry = Registry.open(paths.registryDb);
   try {
-    registry.createAgent({
+    const agent = registry.createAgent({
       displayName: "Coding Agent",
       instructions: "Code.",
       modelId: "fixture:model",
@@ -283,6 +283,62 @@ fi
     expect(report.dataIdentity).toMatch(/^sha256:[0-9a-f]{64}$/);
     expect(JSON.stringify(report)).not.toContain(root);
 
+    registry.createConnection({
+      connectionId: "rollback-connection",
+      displayName: "Rollback",
+      clientId: "rollback-client",
+      robotCode: "rollback-robot",
+      secretRef: "dingtalk/rollback",
+      secretGeneration: 1,
+    });
+    registry.discover({
+      provider: "dingtalk",
+      connectionId: "rollback-connection",
+      conversationId: "rollback-group",
+      conversationKind: "group",
+      displayName: "Rollback Group",
+      seenAt: 1,
+    });
+    const codingWorkspace = registry.createCodingWorkspace({
+      displayName: "Rollback repository",
+      rootPath: root,
+    });
+    const installation = registry.bindGroup(
+      "rollback-connection",
+      "rollback-group",
+      agent.agentId,
+      null,
+      { codingWorkspaceId: codingWorkspace.codingWorkspaceId },
+    );
+    const accepted = registry.acceptEvent({
+      provider: "dingtalk",
+      connectionId: "rollback-connection",
+      transportEventId: "rollback-event",
+      conversationId: "rollback-group",
+      conversationKind: "group",
+      conversationTitle: "Rollback Group",
+      senderId: "rollback-user",
+      senderDisplayName: "Rollback User",
+      mentioned: true,
+      messageType: "text",
+      text: "继续旧的 Aerie 编程任务",
+      occurredAt: 10,
+      receivedAt: 10,
+    });
+    const manager = new WorkspaceManager(paths.workspacesDir);
+    new CodingTaskService(registry, manager, {
+      executorKind: "aerie",
+      executorIdentity: report.identity,
+    }).admit({
+      installation,
+      inbox: registry.getInbox(accepted.inboxId)!,
+      agent,
+      codingWorkspace,
+      admittedAt: 20,
+    });
+    manager.close();
+    registry.updateAgent(agent.agentId, agent.revision, { modelId: "runtime-only:model" });
+
     const rollbackPaths = resolvePaths(root, {
       VOXLOOM_CODING_EXECUTOR: "runtime",
       VOXLOOM_AERIE_BINARY: binary,
@@ -292,7 +348,11 @@ fi
       registry,
       { requireAerie: true },
     );
-    expect(retainedTaskExecutor).toMatchObject({ kind: "aerie", status: "ready" });
+    expect(retainedTaskExecutor).toMatchObject({
+      kind: "aerie",
+      status: "ready",
+      resumableTaskCount: 0,
+    });
     expect(retainedTaskExecutor.identity).toBe(report.identity);
   } finally {
     registry.close();

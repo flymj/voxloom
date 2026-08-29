@@ -1,4 +1,7 @@
-import { redactSensitiveText } from "../secrets/credential-store.ts";
+import {
+  redactSensitiveText,
+  sensitiveStreamCandidateStart,
+} from "../secrets/credential-store.ts";
 
 const HIDDEN_PATH = "[本地路径已隐藏]";
 const MAX_PUBLIC_TEXT_BYTES = 512 * 1024;
@@ -127,26 +130,14 @@ export class PublicPathPolicy {
    */
   streamCandidateStart(value: string): number {
     const candidates = [
+      sensitiveStreamCandidateStart(value),
       value.search(/file:$/iu),
       value.search(/file:\/?\/?$/iu),
       value.search(/file:\/\/[^\s]*$/iu),
       value.search(/\/(?!\/)[^\s]*$/u),
       value.search(/\b[A-Za-z](?::(?:\\[^\s]*)?)?$/u),
       value.search(/\\(?:\\[^\s]*)?$/u),
-      value.search(/\b(?:token|secret|api[_ -]?key|password)\s*[:=]\s*[^\s]*$/iu),
     ].filter((index) => index >= 0);
-
-    const folded = value.toLocaleLowerCase();
-    const sensitiveWords = ["token", "secret", "api_key", "api-key", "api key", "password"];
-    for (const word of sensitiveWords) {
-      const maximum = Math.min(word.length - 1, folded.length);
-      for (let size = maximum; size > 0; size -= 1) {
-        if (folded.endsWith(word.slice(0, size))) {
-          candidates.push(value.length - size);
-          break;
-        }
-      }
-    }
     for (const secret of this.#knownSecrets) {
       if (secret === "") continue;
       const maximum = Math.min(secret.length - 1, value.length);

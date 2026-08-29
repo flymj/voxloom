@@ -128,10 +128,13 @@ export class IntegrationCoordinator {
 }
 
 function mergeAlreadyCompleted(receipt: Record<string, unknown>): boolean {
-  const merge = receipt["merge"];
-  if (typeof merge !== "object" || merge === null || Array.isArray(merge)) {
-    return false;
+  for (const key of ["integration", "merge"]) {
+    const merge = receipt[key];
+    if (typeof merge !== "object" || merge === null || Array.isArray(merge)) {
+      continue;
+    }
+    const status = String((merge as Record<string, unknown>)["status"] ?? "");
+    if (status === "merged" || status === "committed") return true;
   }
-  const status = String((merge as Record<string, unknown>)["status"] ?? "");
-  return status === "merged" || status === "committed";
+  return false;
 }

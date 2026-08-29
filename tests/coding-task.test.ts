@@ -1322,6 +1322,7 @@ test("fans coding work through one Runtime parent and persists isolated children
             receipt: {
               worktree: { worktree_id: "runtime-owned-worktree" },
               merge: { status: "proposed" },
+              branch: "codex/task-1",
             },
           },
         ],
@@ -1329,7 +1330,7 @@ test("fans coding work through one Runtime parent and persists isolated children
     },
     async mergeCodingChild(input) {
       this.mergeCalls.push(input);
-      return { status: "merged", mergedHead: "abc123" };
+      return { status: "merged", mergedHead: "abc1234" };
     },
     async cancelCodingTask() {},
   };
@@ -1388,14 +1389,30 @@ test("fans coding work through one Runtime parent and persists isolated children
     integrationState: "completed",
     resultText: "implemented and verified with executor-secret-value",
     publicProjection: {
-      summary: "implemented and verified with [REDACTED]",
+      summary: [
+        "implemented and verified with [REDACTED]",
+        "集成提交: abc1234",
+        "集成分支: codex/task-1",
+      ].join("\n"),
     },
   });
+  expect(value.workspaces.open(value.installation).listRecentCodingContexts(8).at(-1)?.text)
+    .toContain("执行结果摘要: implemented and verified with [REDACTED]");
+  expect(value.workspaces.open(value.installation).listRecentCodingContexts(8).at(-1)?.text)
+    .toContain("集成提交: abc1234");
   expect(
     value.workspaces
       .open(value.installation)
       .getCodingTaskRun(task.taskId, "runtime-child-1"),
   ).toMatchObject({ role: "child", status: "completed" });
+
+  const replayOutcome = await runner.execute({
+    schedule: value.registry.getCodingTaskSchedule(task.taskId)!,
+    installation: value.installation,
+    task,
+  });
+  expect(runtime.mergeCalls).toHaveLength(1);
+  expect(replayOutcome.publicSummary).toContain("集成提交: abc1234");
 });
 
 test("a failed execution with usable analysis keeps that result in public memory", async () => {
@@ -1920,9 +1937,64 @@ test("operator retry appends a fresh terminal memory while replay stays idempote
   expect(retainCodingTaskContext(store, completed, "terminal", 50)).toBe(true);
   expect(store.listRecentCodingContexts(8).map((item) => item.retentionKey)).toEqual([
     `coding-task:${task.taskId}:accepted`,
-    `coding-task:${task.taskId}:attempt:0:terminal`,
-    `coding-task:${task.taskId}:attempt:1:terminal`,
+    `coding-task:${task.taskId}:attempt:0:terminal:projection:${failed.publicProjectionDigest.slice(0, 16)}`,
+    `coding-task:${task.taskId}:attempt:1:terminal:projection:${completed.publicProjectionDigest.slice(0, 16)}`,
   ]);
+});
+
+test("startup reconciliation repairs an older generic failure memory from its usable result", () => {
+  const value = fixture("group-a");
+  const service = new CodingTaskService(value.registry, value.workspaces, {
+    executorKind: "runtime",
+    executorIdentity: "runtime",
+    knownSecrets: () => ["historical-channel-secret"],
+  });
+  const task = service.admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    acknowledgement: "收到，任务已进入后台。",
+    messageProtocolVersion: 2,
+    admittedAt: 20,
+  });
+  value.registry.claimCodingTask("old-worker", 25, 1_000);
+  const store = value.workspaces.open(value.installation);
+  const failed = store.transitionCodingTask({
+    taskId: task.taskId,
+    expectedRevision: task.revision,
+    expectedStatus: "queued",
+    nextStatus: "failed",
+    updatedAt: 30,
+    eventType: "execution.failed",
+    detail: {},
+    patch: {
+      resultText: `根因在 ${value.codingWorkspace.rootPath}/src/server.ts，凭据 historical-channel-secret 不应公开。`,
+      errorText: "Runtime coding task failed",
+      publicProjection: {
+        ...task.publicProjection,
+        status: "failed",
+        summary: "Runtime coding task failed",
+      },
+      completedAt: 30,
+    },
+  });
+  value.registry.completeCodingTaskSchedule(failed.taskId, "failed", 30);
+  expect(retainCodingTaskContext(store, failed, "terminal", 35)).toBe(true);
+  expect(store.listRecentCodingContexts(8).at(-1)?.text)
+    .toContain("执行结果摘要: Runtime coding task failed");
+
+  expect(service.reconcileInstallation(value.installation, 40)).toBeGreaterThan(0);
+
+  const repaired = store.getCodingTask(task.taskId)!;
+  expect(repaired.publicProjection.summary).toContain("src/server.ts");
+  expect(repaired.publicProjection.summary).toContain("[REDACTED]");
+  expect(repaired.publicProjection.summary).not.toContain(value.codingWorkspace.rootPath);
+  expect(repaired.publicProjection.summary).not.toContain("historical-channel-secret");
+  expect(store.listRecentCodingContexts(8).at(-1)?.text).toContain("根因在 src/server.ts");
+  expect(store.listRecentCodingContexts(8)).toHaveLength(3);
+  expect(store.listCodingTaskEvents(task.taskId).at(-1)?.eventType)
+    .toBe("public_projection.recovered");
 });
 
 test("cancels one running Runtime submission exactly once", async () => {
@@ -2304,6 +2376,42 @@ test("serializes child integration for one installation", async () => {
 
   expect(calls).toEqual(["child-1", "child-2"]);
   expect(value.registry.count("coding_integration_leases")).toBe(0);
+});
+
+test("replaying a successful child integration does not merge it twice", async () => {
+  const value = fixture("group-a");
+  const calls: string[] = [];
+  const coordinator = new IntegrationCoordinator({
+    registry: value.registry,
+    runtime: {
+      async mergeCodingChild(input) {
+        calls.push(input.childRunId);
+        return { status: "merged", commit: "abc1234" };
+      },
+    },
+    workerId: "integration-replay",
+    leaseMs: 1_000,
+  });
+  const first = await coordinator.integrate({
+    installationId: value.installation.installationId,
+    runtimeTaskId: "runtime-task-replay",
+    children: [{
+      runtimeRunId: "child-replay",
+      status: "completed",
+      role: "isolated_write",
+      readOnly: false,
+      receipt: { merge: { status: "proposed" } },
+    }],
+  });
+  const replay = await coordinator.integrate({
+    installationId: value.installation.installationId,
+    runtimeTaskId: "runtime-task-replay",
+    children: first.children,
+  });
+
+  expect(first.state).toBe("completed");
+  expect(replay.state).toBe("completed");
+  expect(calls).toEqual(["child-replay"]);
 });
 
 test("notification delivers terminal task detail directly to its originator", async () => {

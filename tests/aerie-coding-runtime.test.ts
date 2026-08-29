@@ -63,7 +63,7 @@ function terminalRecord(
     errorText: state === "failed" ? "failed" : "",
     exitCode: state === "completed" ? 0 : state === "partial" ? 4 : state === "cancelled" ? 130 : 3,
     data: state === "completed"
-      ? { delivery: { status: "completed" } }
+      ? { delivery: { status: "completed", agent_run_id: "run-1" } }
       : { delivery: { status: state } },
   };
 }
@@ -269,6 +269,34 @@ describe("Aerie coding Runtime adapter", () => {
     const runtime = new AerieCodingRuntime({ process, dataIdentity: "identity-1", dataDir: "/aerie-data" });
     await expect(runtime.runCodingTask(input() as never)).rejects.toThrow(
       "successful delivery receipt",
+    );
+  });
+
+  test("rejects a completed delivery receipt without its Aerie Run identity", async () => {
+    const missingIdentity = terminalRecord();
+    missingIdentity.data = { delivery: { status: "completed" } };
+    const process = new ScriptedProcess([
+      [sessionRecord()],
+      [acceptedRecord(), missingIdentity],
+    ]);
+    const runtime = new AerieCodingRuntime({ process, dataIdentity: "identity-1", dataDir: "/aerie-data" });
+    await expect(runtime.runCodingTask(input() as never)).rejects.toThrow(
+      "delivery receipt has no Run identity",
+    );
+  });
+
+  test("rejects a completed delivery receipt for a foreign Aerie Run", async () => {
+    const foreignDelivery = terminalRecord();
+    foreignDelivery.data = {
+      delivery: { status: "completed", agent_run_id: "foreign-run" },
+    };
+    const process = new ScriptedProcess([
+      [sessionRecord()],
+      [acceptedRecord(), foreignDelivery],
+    ]);
+    const runtime = new AerieCodingRuntime({ process, dataIdentity: "identity-1", dataDir: "/aerie-data" });
+    await expect(runtime.runCodingTask(input() as never)).rejects.toThrow(
+      "delivery receipt belongs to a foreign Run",
     );
   });
 

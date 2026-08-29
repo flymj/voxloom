@@ -152,10 +152,11 @@ export class TaskRunner implements CodingTaskExecutor {
         }
       },
     });
-    const publicSummary = new PublicPathPolicy({
+    const publicPolicy = new PublicPathPolicy({
       roots: [{ path: workspace.rootPath, displayName: workspace.displayName }],
       knownSecrets: this.#knownSecrets(),
-    }).sanitize(
+    });
+    const publicSummary = publicPolicy.sanitize(
       (result.status === "cancelled"
         ? result.errorText || result.resultText
         : result.resultText || result.errorText),
@@ -177,23 +178,30 @@ export class TaskRunner implements CodingTaskExecutor {
       createdAt: task.startedAt ?? this.#now(),
       updatedAt: this.#now(),
     });
-    for (const child of result.childRuns) {
+    const durableChildren = result.childRuns.map((child) => {
+      const prior = store.getCodingTaskRun(task.taskId, child.runtimeRunId);
+      const receipt = {
+        ...(prior?.receipt ?? {}),
+        ...child.receipt,
+        ...(completedReceipt(prior?.receipt["integration"])
+          ? { integration: prior?.receipt["integration"] }
+          : {}),
+        role: child.role,
+        readOnly: child.readOnly,
+        summary: child.summary,
+      };
       store.recordCodingTaskRun({
         taskId: task.taskId,
         runtimeRunId: child.runtimeRunId,
         runtimeSessionId: result.runtimeSessionId,
         role: "child",
         status: child.status,
-        receipt: {
-          ...child.receipt,
-          role: child.role,
-          readOnly: child.readOnly,
-          summary: child.summary,
-        },
-        createdAt: task.startedAt ?? this.#now(),
+        receipt,
+        createdAt: prior?.createdAt ?? task.startedAt ?? this.#now(),
         updatedAt: this.#now(),
       });
-    }
+      return { ...child, receipt };
+    });
     const current = store.getCodingTask(task.taskId);
     if (current === null) throw new Error(`coding task ${task.taskId} disappeared`);
     if (current.status === "running" || current.status === "cancelling") {
@@ -263,7 +271,7 @@ export class TaskRunner implements CodingTaskExecutor {
     const integration = await this.#integration.integrate({
       installationId: installation.installationId,
       runtimeTaskId: result.runtimeTaskId,
-      children: result.childRuns,
+      children: durableChildren,
     });
     for (const child of integration.children) {
       const prior = store.getCodingTaskRun(task.taskId, child.runtimeRunId);
@@ -275,21 +283,31 @@ export class TaskRunner implements CodingTaskExecutor {
       });
     }
     if (integration.state === "conflict") {
+      const integratedPublicSummary = appendIntegrationArtifacts(
+        publicSummary,
+        integration.children,
+        publicPolicy,
+      );
       return {
         status: "failed",
         resultText: result.resultText,
         errorText: integration.errorText || "coding integration conflicted",
-        publicSummary,
+        publicSummary: integratedPublicSummary,
         integrationState: "conflict",
         completedAt: this.#now(),
         childRuntimeRunIds: result.childRuns.map((child) => child.runtimeRunId),
       };
     }
+    const integratedPublicSummary = appendIntegrationArtifacts(
+      publicSummary,
+      integration.children,
+      publicPolicy,
+    );
     return {
       status: "completed",
       resultText: result.resultText,
       errorText: "",
-      publicSummary,
+      publicSummary: integratedPublicSummary,
       integrationState: "completed",
       completedAt: this.#now(),
       childRuntimeRunIds: result.childRuns.map((child) => child.runtimeRunId),
@@ -303,6 +321,47 @@ export class TaskRunner implements CodingTaskExecutor {
       operationId: `voxloom:${input.task.taskId}:cancel`,
     });
   }
+}
+
+function appendIntegrationArtifacts(
+  summary: string,
+  children: ReadonlyArray<{ receipt: Record<string, unknown> }>,
+  policy: PublicPathPolicy,
+): string {
+  const lines = new Set<string>();
+  for (const child of children) {
+    const integration = recordValue(child.receipt["integration"]);
+    const status = String(integration?.["status"] ?? "").toLowerCase();
+    if (status !== "merged" && status !== "committed") continue;
+    const commit = ["commit", "mergedHead", "merged_head"]
+      .map((key) => String(integration?.[key] ?? "").trim())
+      .find((value) => /^[0-9a-f]{7,64}$/iu.test(value));
+    if (commit !== undefined) lines.add(`集成提交: ${commit}`);
+    const branch = String(child.receipt["branch"] ?? "").trim();
+    if (isSafeGitRef(branch)) lines.add(`集成分支: ${policy.sanitize(branch)}`);
+  }
+  if (lines.size === 0) return Array.from(summary).slice(0, 6_000).join("");
+  const artifacts = [...lines].join("\n");
+  const baseLimit = Math.max(0, 6_000 - Array.from(artifacts).length - 1);
+  const base = Array.from(summary).slice(0, baseLimit).join("").trimEnd();
+  return base === "" ? artifacts : `${base}\n${artifacts}`;
+}
+
+function recordValue(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+function completedReceipt(value: unknown): boolean {
+  const receipt = recordValue(value);
+  const status = String(receipt?.["status"] ?? "").toLowerCase();
+  return status === "merged" || status === "committed";
+}
+
+function isSafeGitRef(value: string): boolean {
+  return /^(?![./])(?!.*(?:\.\.|\/\/|@\{|\\|\s))[A-Za-z0-9][A-Za-z0-9._/-]{0,255}(?<![/.])$/u
+    .test(value);
 }
 
 function runtimeLimits(task: CodingTaskRecord): CodingRuntimeLimits {
