@@ -12,6 +12,7 @@ import { createHash } from "node:crypto";
 
 import {
   embeddedBinaryPaths,
+  isMachOBinary,
   neutralizeBinaryPaths,
 } from "./binary-paths.ts";
 
@@ -185,7 +186,11 @@ const retainedPaths = embeddedBinaryPaths(neutralized.binary, privateBuildPaths)
 if (retainedPaths.length > 0) {
   throw new Error("compiled binary retained a private source checkout path");
 }
-if (process.platform === "darwin") {
+const machOOutput = isMachOBinary(neutralized.binary);
+if (machOOutput && process.platform !== "darwin") {
+  throw new Error("cannot sign a Mach-O output on this build host");
+}
+if (machOOutput) {
   const signed = Bun.spawnSync([
     "/usr/bin/codesign",
     "--force",
@@ -194,7 +199,11 @@ if (process.platform === "darwin") {
     outfile,
   ]);
   if (signed.exitCode !== 0) {
-    throw new Error("cannot re-sign the path-neutral compiled binary");
+    throw new Error(
+      `cannot re-sign the path-neutral compiled binary: ${new TextDecoder()
+        .decode(signed.stderr)
+        .trim()}`,
+    );
   }
 }
 process.stdout.write(new TextDecoder().decode(build.stdout));

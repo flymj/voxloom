@@ -1,4 +1,14 @@
 const marker = Buffer.from("VOXLOOM_BUILD_PATH", "utf8");
+const machOMagic = new Set([
+  "feedface",
+  "cefaedfe",
+  "feedfacf",
+  "cffaedfe",
+  "cafebabe",
+  "bebafeca",
+  "cafebabf",
+  "bfbafeca",
+]);
 
 function replacement(length: number): Buffer {
   const output = Buffer.alloc(length, 0x5f);
@@ -38,4 +48,9 @@ export function embeddedBinaryPaths(
   const bytes = Buffer.from(binary);
   return [...new Set(paths.map((path) => path.trim()).filter(Boolean))]
     .filter((path) => bytes.includes(Buffer.from(path, "utf8")));
+}
+
+export function isMachOBinary(binary: Uint8Array): boolean {
+  if (binary.byteLength < 4) return false;
+  return machOMagic.has(Buffer.from(binary).subarray(0, 4).toString("hex"));
 }
