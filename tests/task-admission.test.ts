@@ -119,20 +119,22 @@ test("fails closed when model preparation cannot resolve a contextual reference"
       throw new Error("model unavailable");
     },
   };
-  const result = await new TaskAdmissionService(failing, { timeoutMs: 25 }).prepare({
-    ...input,
-    message: "按刚才方案把它改掉",
-    conversationContext: [{
-      direction: "assistant",
-      actorDisplayName: "Builder",
-      text: "建议统一 UI 和 CLI 的环境变量解析。",
-    }],
-  });
+  for (const message of ["按刚才方案把它改掉", "照做", "apply those changes"]) {
+    const result = await new TaskAdmissionService(failing, { timeoutMs: 25 }).prepare({
+      ...input,
+      message,
+      conversationContext: [{
+        direction: "assistant",
+        actorDisplayName: "Builder",
+        text: "建议统一 UI 和 CLI 的环境变量解析。",
+      }],
+    });
 
-  expect(result).toEqual({
-    status: "clarification_required",
-    question: "我暂时无法可靠解析当前请求所引用的上下文，请把要执行的具体改动再发一条。",
-  });
+    expect(result).toEqual({
+      status: "clarification_required",
+      question: "我暂时无法可靠解析当前请求所引用的上下文，请把要执行的具体改动再发一条。",
+    });
+  }
 });
 
 test("times out preparation and safely retains ordinary code markup", async () => {

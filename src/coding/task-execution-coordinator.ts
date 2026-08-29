@@ -1,5 +1,3 @@
-import { createHash } from "node:crypto";
-
 import type { ConversationInstallation, RuntimeOutputEvent } from "../domain.ts";
 import type {
   CodingTaskScheduleRecord,
@@ -13,6 +11,7 @@ import {
 import type { CodingTaskExecutor } from "./task-scheduler.ts";
 import type { CodingTaskRecord, CodingTaskStatus } from "./task-model.ts";
 import { retainCodingTaskContext } from "./task-context.ts";
+import { canonicalDigest } from "./canonical-digest.ts";
 
 export class CodingTaskExecutionCoordinator {
   constructor(
@@ -162,7 +161,7 @@ export class CodingTaskExecutionCoordinator {
             resultText: outcome.resultText,
             errorText: outcome.errorText,
             publicProjection,
-            publicProjectionDigest: projectionDigest(publicProjection),
+            publicProjectionDigest: canonicalDigest(publicProjection),
             integrationState: outcome.integrationState,
             childRuntimeRunIds:
               outcome.childRuntimeRunIds ?? current.childRuntimeRunIds,
@@ -249,7 +248,7 @@ export class CodingTaskExecutionCoordinator {
               patch: {
                 errorText: "cancelled by the originating user",
                 publicProjection: cancelledProjection,
-                publicProjectionDigest: projectionDigest(cancelledProjection),
+                publicProjectionDigest: canonicalDigest(cancelledProjection),
                 completedAt: cancellationAt,
               },
             });
@@ -309,21 +308,6 @@ function stillOwns(
   return schedule !== null &&
     schedule.leaseOwner === workerId &&
     (schedule.status === "running" || schedule.status === "cancel_requested");
-}
-
-function projectionDigest(value: unknown): string {
-  return createHash("sha256").update(canonicalJson(value)).digest("hex");
-}
-
-function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
-  if (value !== null && typeof value === "object") {
-    return `{${Object.entries(value as Record<string, unknown>)
-      .sort(([left], [right]) => left.localeCompare(right))
-      .map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`)
-      .join(",")}}`;
-  }
-  return JSON.stringify(value);
 }
 
 function isTerminal(status: CodingTaskStatus): boolean {

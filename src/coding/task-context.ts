@@ -14,7 +14,7 @@ export function retainCodingTaskContext(
     : [
         `attempt:${retryGeneration}`,
         phase === "attention" ? `attention:${task.status}` : phase,
-        `projection:${task.publicProjectionDigest.slice(0, 16) || task.revision}`,
+        `projection:${task.publicProjectionDigest || task.revision}`,
       ].join(":");
   const summaryLabel = phase === "accepted" ? "用户请求摘要" : "执行结果摘要";
   const summary = task.publicProjection.summary.trim() ||

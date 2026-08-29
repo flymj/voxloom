@@ -871,6 +871,28 @@ test("cancels with revision checks and retries only a failed task as a new attem
   }
 });
 
+test("repairs one historical task public summary through an explicit revision check", async () => {
+  const repairable = codingTaskCliFixture("failed");
+  const repaired = await runCli([
+    "--data-dir", repairable.dataDir,
+    "task", "repair-summary",
+    "--task", repairable.taskId,
+    "--expected-revision", String(repairable.taskRevision),
+    "--summary", "已确认：UI 与 CLI 的环境变量解析不一致。",
+    "--json",
+  ]);
+
+  expect(repaired.code).toBe(0);
+  expect(JSON.parse(repaired.stdout)).toMatchObject({
+    taskId: repairable.taskId,
+    status: "failed",
+    revision: repairable.taskRevision + 1,
+    publicProjection: {
+      summary: "已确认：UI 与 CLI 的环境变量解析不一致。",
+    },
+  });
+});
+
 test("doctor deep proves two isolated groups without live credentials", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "voxloom-doctor-"));
   roots.push(dataDir);

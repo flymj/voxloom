@@ -77,6 +77,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] task list [--installation ID] [--state STATE] [--json]
   voxloom [--data-dir PATH] task show --task ID [--json]
   voxloom [--data-dir PATH] task cancel|retry --task ID --expected-revision N [--json]
+  voxloom [--data-dir PATH] task repair-summary --task ID --expected-revision N --summary TEXT [--json]
   voxloom [--data-dir PATH] console [--port N] [--host ADDR]
   voxloom [--data-dir PATH] serve
   voxloom [--data-dir PATH] tick [--until-idle] [--max-jobs N] [--json]
@@ -1503,6 +1504,21 @@ async function taskCommand(
       action === "cancel"
         ? admin.cancelTask(taskId, expectedRevision)
         : admin.retryTask(taskId, expectedRevision),
+      json,
+    );
+  }
+  if (action === "repair-summary") {
+    const options = parseOptions(args.slice(1), [
+      "--task",
+      "--expected-revision",
+      "--summary",
+    ]);
+    return success(
+      admin.repairTaskProjection(
+        required(options, "--task"),
+        integer(options, "--expected-revision")!,
+        required(options, "--summary"),
+      ),
       json,
     );
   }

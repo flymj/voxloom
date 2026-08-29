@@ -977,6 +977,29 @@ export class AdminService {
     );
   }
 
+  repairTaskProjection(
+    taskId: string,
+    expectedRevision: number,
+    summary: string,
+    now = Date.now(),
+  ) {
+    const context = this.#taskContext(taskId);
+    return revisionChecked(
+      () => new CodingTaskService(this.#registry, this.#workspaces, {
+        executorKind: context.task.executorKind,
+        executorIdentity: context.task.executorIdentity,
+        knownSecrets: () => this.#credentials.redactionSecrets(),
+      }).repairPublicProjection({
+        installation: context.installation,
+        taskId,
+        expectedRevision,
+        summary,
+        now,
+      }),
+      () => this.#taskContext(taskId).task.revision,
+    );
+  }
+
   // -------------------------------------------------------------------
   // KnowLoom knowledge source (system catalog + MCP query capability).
 

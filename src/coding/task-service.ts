@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
 
 import type {
@@ -16,6 +15,7 @@ import type { CodingTaskBrief, CodingTaskRecord } from "./task-model.ts";
 import { materializeCodingTaskCompletionEffects } from "./notification-service.ts";
 import { PublicPathPolicy } from "../presentation/public-path-policy.ts";
 import { retainCodingTaskContext } from "./task-context.ts";
+import { canonicalDigest, canonicalJson, sha256Text } from "./canonical-digest.ts";
 
 export interface CodingTaskSchedulePort {
   getCodingWorkspace?(codingWorkspaceId: string): CodingWorkspaceDefinition | null;
@@ -83,21 +83,6 @@ export interface CodingTaskAdmissionResult {
 export function codingTaskIdForInbox(inboxId: string): string {
   if (inboxId.trim() === "") throw new Error("source inbox id is required");
   return `coding-task:${inboxId}`;
-}
-
-function digest(value: string): string {
-  return `sha256:${createHash("sha256").update(value, "utf8").digest("hex")}`;
-}
-
-function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
-  if (typeof value === "object" && value !== null) {
-    return `{${Object.entries(value as Record<string, unknown>)
-      .sort(([left], [right]) => left.localeCompare(right))
-      .map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`)
-      .join(",")}}`;
-  }
-  return JSON.stringify(value);
 }
 
 function recoveryAcknowledgement(task: CodingTaskRecord): string {
@@ -196,7 +181,7 @@ export class CodingTaskService {
       capabilities: ["coding"] as ["coding"],
       requiresWrite: input.requiresWrite ?? true,
       limits: { ...agent.limits },
-      toolCatalogDigest: digest(
+      toolCatalogDigest: sha256Text(
         canonicalJson([
           "runtime.coding.v3",
           "managed_command",
@@ -237,19 +222,19 @@ export class CodingTaskService {
       actorId: inbox.event.senderId,
       actorDisplayName: inbox.event.senderDisplayName,
       request: inbox.event.text,
-      requestDigest: digest(inbox.event.text),
+      requestDigest: sha256Text(inbox.event.text),
       agentId: agent.agentId,
       agentRevision: agent.revision,
       agentSnapshot,
-      agentSnapshotDigest: digest(canonicalJson(agentSnapshot)),
+      agentSnapshotDigest: canonicalDigest(agentSnapshot),
       codingWorkspaceId: codingWorkspace.codingWorkspaceId,
       codingWorkspaceRevision: codingWorkspace.revision,
-      codingWorkspaceRootDigest: digest(realpathSync(codingWorkspace.rootPath)),
+      codingWorkspaceRootDigest: sha256Text(realpathSync(codingWorkspace.rootPath)),
       authoritySnapshot,
       executionMode: agent.codingExecutionMode,
       taskBrief,
       taskBriefDigest:
-        taskBrief.intention === "" ? "" : digest(canonicalJson(taskBrief)),
+        taskBrief.intention === "" ? "" : canonicalDigest(taskBrief),
       messageProtocolVersion:
         input.messageProtocolVersion ??
         (input.acknowledgement === undefined ? 1 : 2),
@@ -269,7 +254,7 @@ export class CodingTaskService {
       errorText: "",
       notificationState: "pending",
       publicProjection,
-      publicProjectionDigest: digest(canonicalJson(publicProjection)),
+      publicProjectionDigest: canonicalDigest(publicProjection),
       admittedAt,
       startedAt: null,
       completedAt: null,
@@ -458,43 +443,6 @@ export class CodingTaskService {
         task.status === "cancelled";
       const attentionTask = task.status === "waiting" || task.status === "partial";
       const reportableTask = terminalTask || attentionTask;
-      if (
-        (task.status === "failed" || task.status === "partial") &&
-        task.resultText.trim() !== "" &&
-        shouldRecoverPublicResult(task)
-      ) {
-        const codingWorkspace = this.schedule.getCodingWorkspace?.(task.codingWorkspaceId);
-        if (codingWorkspace !== null && codingWorkspace !== undefined) {
-          const summary = new PublicPathPolicy({
-            roots: [{
-              path: codingWorkspace.rootPath,
-              displayName: codingWorkspace.displayName,
-            }],
-            knownSecrets: this.executor.knownSecrets?.() ?? [],
-          }).sanitize(task.resultText).trim().slice(0, 6_000);
-          if (summary !== "" && summary !== task.publicProjection.summary) {
-            const publicProjection = {
-              ...task.publicProjection,
-              summary,
-              resumable: task.status === "partial",
-            };
-            task = store.transitionCodingTask({
-              taskId: task.taskId,
-              expectedRevision: task.revision,
-              expectedStatus: task.status,
-              nextStatus: task.status,
-              updatedAt: now,
-              eventType: "public_projection.recovered",
-              detail: {},
-              patch: {
-                publicProjection,
-                publicProjectionDigest: digest(canonicalJson(publicProjection)),
-              },
-            });
-            repaired += 1;
-          }
-        }
-      }
       const foregroundNeedsProactiveRecovery =
         task.executionMode === "foreground" &&
         task.completionDelivery === "source_stream_pending" &&
@@ -544,9 +492,15 @@ export class CodingTaskService {
       if (reportableTask) {
         retainCodingTaskContext(store, task, attentionTask ? "attention" : "terminal", now);
         if (task.completionDelivery === "proactive_required") {
-          const before = store.listCodingTaskMessageEffects(task.taskId).length;
-          this.#materializeCompletion(store, task, now);
-          if (store.listCodingTaskMessageEffects(task.taskId).length > before) repaired += 1;
+          const effects = store.listCodingTaskMessageEffects(task.taskId);
+          const hasImmutableCompletion = effects.some((effect) =>
+            effect.kind === "completion_group" || effect.kind === "completion_direct"
+          );
+          if (!hasImmutableCompletion) {
+            const before = effects.length;
+            this.#materializeCompletion(store, task, now);
+            if (store.listCodingTaskMessageEffects(task.taskId).length > before) repaired += 1;
+          }
         }
       } else if (store.deleteCodingTaskCompletionEffects(task.taskId) > 0) {
         this.schedule.deleteCodingTaskCompletionSchedules?.(task.taskId);
@@ -628,6 +582,69 @@ export class CodingTaskService {
     return repaired;
   }
 
+  repairPublicProjection(input: {
+    installation: ConversationInstallation;
+    taskId: string;
+    expectedRevision: number;
+    summary: string;
+    now: number;
+  }): CodingTaskRecord {
+    if (!Number.isSafeInteger(input.now) || input.now < 0) {
+      throw new Error("coding task repair time is invalid");
+    }
+    const store = this.workspaces.open(input.installation);
+    const current = store.getCodingTask(input.taskId);
+    if (current === null || current.installationId !== input.installation.installationId) {
+      throw new Error(`coding task ${input.taskId} not found`);
+    }
+    if (current.revision !== input.expectedRevision) {
+      throw new Error(`coding task ${input.taskId} revision conflict`);
+    }
+    if (
+      current.status !== "completed" &&
+      current.status !== "failed" &&
+      current.status !== "cancelled" &&
+      current.status !== "waiting" &&
+      current.status !== "partial"
+    ) {
+      throw new Error("only a reportable coding task can repair its public projection");
+    }
+    const codingWorkspace = this.schedule.getCodingWorkspace?.(current.codingWorkspaceId);
+    if (codingWorkspace === null || codingWorkspace === undefined) {
+      throw new Error("coding task workspace is unavailable for public repair");
+    }
+    const summary = new PublicPathPolicy({
+      roots: [{ path: codingWorkspace.rootPath, displayName: codingWorkspace.displayName }],
+      knownSecrets: this.executor.knownSecrets?.() ?? [],
+    }).sanitize(input.summary).trim().slice(0, 6_000);
+    if (summary === "") throw new Error("coding task public repair summary is required");
+    const publicProjection = {
+      ...current.publicProjection,
+      summary,
+      resumable: current.status === "waiting" || current.status === "partial",
+    };
+    const repaired = store.transitionCodingTask({
+      taskId: current.taskId,
+      expectedRevision: current.revision,
+      expectedStatus: current.status,
+      nextStatus: current.status,
+      updatedAt: input.now,
+      eventType: "public_projection.operator_repaired",
+      detail: {},
+      patch: {
+        publicProjection,
+        publicProjectionDigest: canonicalDigest(publicProjection),
+      },
+    });
+    retainCodingTaskContext(
+      store,
+      repaired,
+      repaired.status === "waiting" || repaired.status === "partial" ? "attention" : "terminal",
+      input.now,
+    );
+    return repaired;
+  }
+
   requestCancellation(input: {
     installation: ConversationInstallation;
     taskId: string;
@@ -656,6 +673,12 @@ export class CodingTaskService {
     }
     const schedule = request.call(this.schedule, input.taskId, input.now);
     const nextStatus = schedule.status === "cancelled" ? "cancelled" : "cancelling";
+    const cancelledProjection = {
+      ...current.publicProjection,
+      status: "cancelled" as const,
+      summary: "任务已取消。",
+      resumable: false,
+    };
     const result = store.transitionCodingTask({
       taskId: current.taskId,
       expectedRevision: current.revision,
@@ -665,7 +688,13 @@ export class CodingTaskService {
       eventType:
         nextStatus === "cancelled" ? "cancellation.completed" : "cancellation.requested",
       detail: {},
-      patch: nextStatus === "cancelled" ? { completedAt: input.now } : {},
+      patch: nextStatus === "cancelled"
+        ? {
+            completedAt: input.now,
+            publicProjection: cancelledProjection,
+            publicProjectionDigest: canonicalDigest(cancelledProjection),
+          }
+        : {},
     });
     if (nextStatus === "cancelled") {
       if (result.messageProtocolVersion === 1) {
@@ -807,12 +836,4 @@ export class CodingTaskService {
     });
     return null;
   }
-}
-
-function shouldRecoverPublicResult(task: CodingTaskRecord): boolean {
-  const summary = task.publicProjection.summary.trim();
-  const error = task.errorText.trim();
-  return summary === "" ||
-    (error !== "" && summary === error) ||
-    /^(?:Runtime coding task failed|coding task failed|这次没有顺利完成)/iu.test(summary);
 }

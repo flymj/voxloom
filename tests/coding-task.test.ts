@@ -1396,6 +1396,7 @@ test("fans coding work through one Runtime parent and persists isolated children
       ].join("\n"),
     },
   });
+  expect(stored.publicProjectionDigest).toMatch(/^sha256:[0-9a-f]{64}$/u);
   expect(value.workspaces.open(value.installation).listRecentCodingContexts(8).at(-1)?.text)
     .toContain("执行结果摘要: implemented and verified with [REDACTED]");
   expect(value.workspaces.open(value.installation).listRecentCodingContexts(8).at(-1)?.text)
@@ -1763,7 +1764,12 @@ test("cancels a queued task immediately without invoking Runtime", () => {
     now: 25,
   });
 
-  expect(cancelled).toMatchObject({ status: "cancelled", completedAt: 25 });
+  expect(cancelled).toMatchObject({
+    status: "cancelled",
+    completedAt: 25,
+    publicProjection: { status: "cancelled", summary: "任务已取消。" },
+  });
+  expect(cancelled.publicProjectionDigest).toMatch(/^sha256:[0-9a-f]{64}$/u);
   expect(value.registry.getCodingTaskSchedule(task.taskId)?.status).toBe(
     "cancelled",
   );
@@ -1937,64 +1943,91 @@ test("operator retry appends a fresh terminal memory while replay stays idempote
   expect(retainCodingTaskContext(store, completed, "terminal", 50)).toBe(true);
   expect(store.listRecentCodingContexts(8).map((item) => item.retentionKey)).toEqual([
     `coding-task:${task.taskId}:accepted`,
-    `coding-task:${task.taskId}:attempt:0:terminal:projection:${failed.publicProjectionDigest.slice(0, 16)}`,
-    `coding-task:${task.taskId}:attempt:1:terminal:projection:${completed.publicProjectionDigest.slice(0, 16)}`,
+    `coding-task:${task.taskId}:attempt:0:terminal:projection:${failed.publicProjectionDigest}`,
+    `coding-task:${task.taskId}:attempt:1:terminal:projection:${completed.publicProjectionDigest}`,
   ]);
 });
 
-test("startup reconciliation repairs an older generic failure memory from its usable result", () => {
-  const value = fixture("group-a");
-  const service = new CodingTaskService(value.registry, value.workspaces, {
-    executorKind: "runtime",
-    executorIdentity: "runtime",
-    knownSecrets: () => ["historical-channel-secret"],
-  });
-  const task = service.admit({
-    installation: value.installation,
-    inbox: value.inbox,
-    agent: value.agent,
-    codingWorkspace: value.codingWorkspace,
-    acknowledgement: "收到，任务已进入后台。",
-    messageProtocolVersion: 2,
-    admittedAt: 20,
-  });
-  value.registry.claimCodingTask("old-worker", 25, 1_000);
-  const store = value.workspaces.open(value.installation);
-  const failed = store.transitionCodingTask({
-    taskId: task.taskId,
-    expectedRevision: task.revision,
-    expectedStatus: "queued",
-    nextStatus: "failed",
-    updatedAt: 30,
-    eventType: "execution.failed",
-    detail: {},
-    patch: {
-      resultText: `根因在 ${value.codingWorkspace.rootPath}/src/server.ts，凭据 historical-channel-secret 不应公开。`,
-      errorText: "Runtime coding task failed",
-      publicProjection: {
-        ...task.publicProjection,
-        status: "failed",
-        summary: "Runtime coding task failed",
+test("historical private results require explicit safe repair and never rewrite completion effects", () => {
+  for (const effectState of ["pending", "delivered"] as const) {
+    const value = fixture(`group-${effectState}`);
+    const service = new CodingTaskService(value.registry, value.workspaces, {
+      executorKind: "runtime",
+      executorIdentity: "runtime",
+      knownSecrets: () => ["new-secret"],
+    });
+    const task = service.admit({
+      installation: value.installation,
+      inbox: value.inbox,
+      agent: value.agent,
+      codingWorkspace: value.codingWorkspace,
+      acknowledgement: "收到，任务已进入后台。",
+      messageProtocolVersion: 2,
+      admittedAt: 20,
+    });
+    value.registry.claimCodingTask("old-worker", 25, 1_000);
+    const store = value.workspaces.open(value.installation);
+    const publicProjection = {
+      ...task.publicProjection,
+      status: "failed" as const,
+      summary: "Runtime coding task failed",
+    };
+    const failed = store.transitionCodingTask({
+      taskId: task.taskId,
+      expectedRevision: task.revision,
+      expectedStatus: "queued",
+      nextStatus: "failed",
+      updatedAt: 30,
+      eventType: "execution.failed",
+      detail: {},
+      patch: {
+        resultText: `private old-secret at ${value.codingWorkspace.rootPath}/src/server.ts`,
+        errorText: "Runtime coding task failed",
+        publicProjection,
+        completedAt: 30,
       },
-      completedAt: 30,
-    },
-  });
-  value.registry.completeCodingTaskSchedule(failed.taskId, "failed", 30);
-  expect(retainCodingTaskContext(store, failed, "terminal", 35)).toBe(true);
-  expect(store.listRecentCodingContexts(8).at(-1)?.text)
-    .toContain("执行结果摘要: Runtime coding task failed");
+    });
+    value.registry.completeCodingTaskSchedule(failed.taskId, "failed", 30);
+    materializeCodingTaskCompletionEffects(value.registry, store, failed, 31);
+    if (effectState === "delivered") {
+      for (const effect of store.listCodingTaskMessageEffects(task.taskId)) {
+        if (effect.kind === "acceptance") continue;
+        store.transitionCodingTaskMessageEffect({
+          taskId: task.taskId,
+          kind: effect.kind,
+          expectedRevision: effect.revision,
+          expectedState: "pending",
+          nextState: "delivered",
+          attemptCount: 1,
+          providerReceipt: "delivered",
+          lastError: "",
+          updatedAt: 32,
+        });
+      }
+    }
+    const immutableEffects = store.listCodingTaskMessageEffects(task.taskId);
 
-  expect(service.reconcileInstallation(value.installation, 40)).toBeGreaterThan(0);
+    expect(() => service.reconcileInstallation(value.installation, 40)).not.toThrow();
+    expect(store.getCodingTask(task.taskId)?.publicProjection.summary)
+      .toBe("Runtime coding task failed");
+    expect(JSON.stringify(store.listRecentCodingContexts(8))).not.toContain("old-secret");
+    expect(store.listCodingTaskMessageEffects(task.taskId)).toEqual(immutableEffects);
 
-  const repaired = store.getCodingTask(task.taskId)!;
-  expect(repaired.publicProjection.summary).toContain("src/server.ts");
-  expect(repaired.publicProjection.summary).toContain("[REDACTED]");
-  expect(repaired.publicProjection.summary).not.toContain(value.codingWorkspace.rootPath);
-  expect(repaired.publicProjection.summary).not.toContain("historical-channel-secret");
-  expect(store.listRecentCodingContexts(8).at(-1)?.text).toContain("根因在 src/server.ts");
-  expect(store.listRecentCodingContexts(8)).toHaveLength(3);
-  expect(store.listCodingTaskEvents(task.taskId).at(-1)?.eventType)
-    .toBe("public_projection.recovered");
+    const repaired = service.repairPublicProjection({
+      installation: value.installation,
+      taskId: task.taskId,
+      expectedRevision: store.getCodingTask(task.taskId)!.revision,
+      summary: `根因在 ${value.codingWorkspace.rootPath}/src/server.ts，new-secret 已隐藏。`,
+      now: 50,
+    });
+    expect(repaired.publicProjection.summary).toBe("根因在 src/server.ts，[REDACTED] 已隐藏。");
+    expect(repaired.publicProjectionDigest).toMatch(/^sha256:[0-9a-f]{64}$/u);
+    expect(store.listRecentCodingContexts(8).at(-1)?.text).toContain("根因在 src/server.ts");
+    expect(() => service.reconcileInstallation(value.installation, 60)).not.toThrow();
+    expect(store.listCodingTaskMessageEffects(task.taskId)).toEqual(immutableEffects);
+    expect(store.listCodingTaskEvents(task.taskId).at(-1)?.eventType)
+      .toBe("public_projection.operator_repaired");
+  }
 });
 
 test("cancels one running Runtime submission exactly once", async () => {

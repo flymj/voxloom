@@ -180,9 +180,10 @@ function fallbackPreparation(input: CodingTaskPreparationInput): CodingTaskPrepa
 
 function requiresContextResolution(message: string): boolean {
   const normalized = safeText(message);
-  return /(?:刚才|前面|上面|之前|上一条|这个|那个|把它|将它|继续(?:做|改|实现|处理)|按(?:照)?(?:刚才|前面|上面|之前|这个|那个))/u
+  return /(?:刚才|前面|上面|之前|上一条|这个|那个|把它|将它|照做|继续(?:做|改|实现|处理)|按(?:照)?(?:刚才|前面|上面|之前|这个|那个))/u
       .test(normalized) ||
-    /\b(?:this|that|it|above|previous|earlier|same)\b/iu.test(normalized);
+    /\b(?:this|that|it|above|previous|earlier|same|apply\s+(?:those|these|the)\s+changes)\b/iu
+      .test(normalized);
 }
 
 function safeText(value: string): string {
