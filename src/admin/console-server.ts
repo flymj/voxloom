@@ -15,6 +15,10 @@ import {
   type AgentCreateInput,
 } from "../domain.ts";
 import { RuntimeHost } from "../runtime/runtime-host.ts";
+import {
+  RuntimeAnnouncementDraftPort,
+  type AnnouncementDraftPort,
+} from "../announcements/draft-service.ts";
 import { CredentialStore } from "../secrets/credential-store.ts";
 import { Registry } from "../storage/registry.ts";
 import { WorkspaceManager } from "../workspaces/workspace-manager.ts";
@@ -133,6 +137,25 @@ const candidatePatchSchema = z.object({
   title: z.string().trim().min(1).max(120),
   content: z.string().trim().min(1).max(64_000),
 }).strict();
+const announcementCommandSchema = z.string().trim().min(1).max(500);
+const announcementDraftSchema = z.object({
+  commandId: announcementCommandSchema,
+  agentId: z.string().uuid(),
+  installationIds: z.array(z.string().uuid()).min(1).max(100),
+  prompt: z.string().trim().min(1).max(64_000),
+}).strict();
+const announcementEditSchema = z.object({
+  commandId: announcementCommandSchema,
+  expectedRevision: z.number().int().positive(),
+  body: z.string().trim().min(1).max(64_000),
+}).strict();
+const announcementConfirmSchema = z.object({
+  commandId: announcementCommandSchema,
+  expectedRevision: z.number().int().positive(),
+}).strict();
+const announcementRetrySchema = z.object({
+  commandId: announcementCommandSchema,
+}).strict();
 
 export interface AdminConsoleHost {
   origin: string;
@@ -164,6 +187,7 @@ export async function startAdminConsole(options: {
   // Test seam: replaces the lazy in-process Runtime used for the
   // runtime.config.* model configuration face.
   runtimeConfig?: RuntimeConfigDispatch;
+  announcementDraft?: AnnouncementDraftPort;
 }): Promise<AdminConsoleHost> {
   const hostname = options.hostname ?? "127.0.0.1";
   const loopback = LOOPBACK_HOSTS.has(hostname);
@@ -187,17 +211,20 @@ export async function startAdminConsole(options: {
   // Runtime; a queue serializes calls because the host is a singleton.
   let runtimeHost: RuntimeHost | null = null;
   let runtimeQueue: Promise<unknown> = Promise.resolve();
+  const ensureRuntime = async (): Promise<RuntimeHost> => {
+    if (runtimeHost === null) {
+      runtimeHost = await RuntimeHost.start({
+        paths: options.paths,
+        sessionStore: registry,
+      });
+    }
+    return runtimeHost;
+  };
   const runtimeConfig: RuntimeConfigDispatch =
     options.runtimeConfig ??
     ((method, params) => {
       const dispatch = async () => {
-        if (runtimeHost === null) {
-          runtimeHost = await RuntimeHost.start({
-            paths: options.paths,
-            sessionStore: registry,
-          });
-        }
-        return await runtimeHost.config(method, params ?? {});
+        return await (await ensureRuntime()).config(method, params ?? {});
       };
       const result = runtimeQueue.then(dispatch, dispatch);
       runtimeQueue = result.catch(() => undefined);
@@ -209,6 +236,12 @@ export async function startAdminConsole(options: {
     credentials,
     paths: options.paths,
     runtimeConfig,
+    announcementDraft:
+      options.announcementDraft ??
+      new RuntimeAnnouncementDraftPort({
+        run: async (input, runOptions) =>
+          await (await ensureRuntime()).run(input, runOptions),
+      }),
   });
   let closed = false;
   let origin = "";
@@ -523,6 +556,65 @@ async function routeRequest(
   }
   if (request.method === "GET" && path === "/api/admin/v1/installations") {
     return jsonResponse(200, admin.listInstallations());
+  }
+  if (
+    request.method === "GET" &&
+    path === "/api/admin/v1/announcements/targets"
+  ) {
+    const agentId = z.string().uuid().parse(url.searchParams.get("agentId"));
+    return jsonResponse(200, admin.listAnnouncementTargets(agentId));
+  }
+  if (request.method === "GET" && path === "/api/admin/v1/announcements") {
+    const agentId = url.searchParams.get("agentId");
+    const values = admin.listAnnouncements();
+    return jsonResponse(
+      200,
+      agentId === null ? values : values.filter((item) => item.agentId === agentId),
+    );
+  }
+  if (
+    request.method === "POST" &&
+    path === "/api/admin/v1/announcements/drafts"
+  ) {
+    return jsonResponse(201, await admin.createAnnouncementDraft(
+      announcementDraftSchema.parse(await requestBody(request)),
+    ));
+  }
+  const announcementTargetRetry = path.match(
+    /^\/api\/admin\/v1\/announcements\/([^/]+)\/targets\/([^/]+)\/retry$/u,
+  );
+  if (announcementTargetRetry !== null && request.method === "POST") {
+    const body = announcementRetrySchema.parse(await requestBody(request));
+    return jsonResponse(200, admin.retryAnnouncementTarget({
+      announcementId: decodeURIComponent(announcementTargetRetry[1]!),
+      targetId: decodeURIComponent(announcementTargetRetry[2]!),
+      ...body,
+    }));
+  }
+  const announcementConfirm = path.match(
+    /^\/api\/admin\/v1\/announcements\/([^/]+)\/confirm$/u,
+  );
+  if (announcementConfirm !== null && request.method === "POST") {
+    const body = announcementConfirmSchema.parse(await requestBody(request));
+    return jsonResponse(200, admin.confirmAnnouncement({
+      announcementId: decodeURIComponent(announcementConfirm[1]!),
+      ...body,
+    }));
+  }
+  const announcementMatch = path.match(
+    /^\/api\/admin\/v1\/announcements\/([^/]+)$/u,
+  );
+  if (announcementMatch !== null && request.method === "GET") {
+    return jsonResponse(200, admin.announcement(
+      decodeURIComponent(announcementMatch[1]!),
+    ));
+  }
+  if (announcementMatch !== null && request.method === "PATCH") {
+    const body = announcementEditSchema.parse(await requestBody(request));
+    return jsonResponse(200, admin.editAnnouncement({
+      announcementId: decodeURIComponent(announcementMatch[1]!),
+      ...body,
+    }));
   }
   if (
     request.method === "POST" &&

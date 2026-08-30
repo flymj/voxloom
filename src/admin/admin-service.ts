@@ -52,6 +52,13 @@ import { CodingTelemetryProjection } from "../coding/coding-telemetry.ts";
 import { codingEventProjector } from "../coding/coding-projection.ts";
 import { requestCodingDeliveryRecovery } from "../coding/delivery-recovery.ts";
 import { CodingTaskOutboxReconciler } from "../coding/task-outbox-reconciler.ts";
+import type {
+  AnnouncementDraftPort,
+} from "../announcements/draft-service.ts";
+import type {
+  AgentAnnouncement,
+  AnnouncementTargetSnapshot,
+} from "../announcements/model.ts";
 
 const TASK_STATES = new Set<CodingTaskStatus>([
   "queued",
@@ -145,7 +152,10 @@ export interface AdminServiceOptions {
   knowloomBridgeFactory?: KnowLoomBridgeFactory;
   dingTalkSmoke?: (input: DingTalkSmokeInput) => Promise<DingTalkSmokeResult>;
   feishuSmoke?: (input: FeishuSmokeInput) => Promise<FeishuSmokeResult>;
+  announcementDraft?: AnnouncementDraftPort;
 }
+
+export interface AnnouncementTargetOption extends AnnouncementTargetSnapshot {}
 
 export type RuntimeConfigDispatch = (
   method: string,
@@ -171,6 +181,7 @@ export class AdminService {
   readonly #knowloomBridgeFactory: KnowLoomBridgeFactory;
   readonly #dingTalkSmoke: (input: DingTalkSmokeInput) => Promise<DingTalkSmokeResult>;
   readonly #feishuSmoke: (input: FeishuSmokeInput) => Promise<FeishuSmokeResult>;
+  readonly #announcementDraft: AnnouncementDraftPort | null;
   #knowloomBridge: KnowLoomBridgePort | null = null;
 
   constructor(options: AdminServiceOptions) {
@@ -184,6 +195,7 @@ export class AdminService {
       ((endpoint) => new KnowLoomBridge({ endpoint }));
     this.#dingTalkSmoke = options.dingTalkSmoke ?? runDingTalkSmoke;
     this.#feishuSmoke = options.feishuSmoke ?? runFeishuSmoke;
+    this.#announcementDraft = options.announcementDraft ?? null;
   }
 
   overview() {
@@ -481,6 +493,166 @@ export class AdminService {
 
   listInstallations(): ConversationInstallation[] {
     return this.#registry.listInstallations();
+  }
+
+  listAnnouncementTargets(agentId: string): AnnouncementTargetOption[] {
+    const agent = this.agent(agentId);
+    if (!agent.enabled) throw new Error("Announcement Agent is disabled");
+    return this.#registry.listInstallations()
+      .filter((installation) => installation.enabled && installation.agentId === agentId)
+      .flatMap((installation): AnnouncementTargetOption[] => {
+        const discovered = this.#registry.getDiscovered(
+          installation.connectionId,
+          installation.conversationId,
+        );
+        const inbox = this.#registry.latestConversationInbox(
+          installation.connectionId,
+          installation.conversationId,
+        );
+        const conversationKind = discovered?.conversationKind ?? inbox?.event.conversationKind;
+        if (
+          inbox === null ||
+          (conversationKind !== "group" && conversationKind !== "direct")
+        ) {
+          return [];
+        }
+        return [{
+          targetId: installation.installationId,
+          installationId: installation.installationId,
+          provider: installation.provider,
+          connectionId: installation.connectionId,
+          conversationId: installation.conversationId,
+          conversationKind,
+          senderId: inbox.event.senderId,
+          displayName:
+            discovered?.displayName.trim() ||
+            (conversationKind === "group" ? "群聊" : "单聊"),
+        }];
+      })
+      .sort((left, right) =>
+        left.displayName.localeCompare(right.displayName, "zh-CN") ||
+        left.installationId.localeCompare(right.installationId)
+      );
+  }
+
+  async createAnnouncementDraft(input: {
+    commandId: string;
+    agentId: string;
+    installationIds: string[];
+    prompt: string;
+  }): Promise<AgentAnnouncement> {
+    const commandId = input.commandId.trim();
+    const prompt = input.prompt.trim();
+    if (commandId === "" || commandId.length > 500) {
+      throw new Error("Announcement command id is invalid");
+    }
+    if (prompt === "" || prompt.length > 64_000) {
+      throw new Error("Announcement prompt is invalid");
+    }
+    const store = this.#registry.announcements();
+    const replay = store.forCommand(commandId, "draft_created");
+    if (replay !== null) return replay;
+    const agent = this.agent(input.agentId);
+    if (!agent.enabled) throw new Error("Announcement Agent is disabled");
+    if (
+      input.installationIds.length === 0 ||
+      input.installationIds.length > 100 ||
+      new Set(input.installationIds).size !== input.installationIds.length
+    ) throw new Error("Announcement targets are invalid");
+    const available = new Map(
+      this.listAnnouncementTargets(agent.agentId).map((target) => [
+        target.installationId,
+        target,
+      ]),
+    );
+    const selected = input.installationIds.map((installationId) => {
+      const installation = this.#registry.getInstallation(installationId);
+      if (installation === null) throw new Error("Announcement target not found");
+      if (installation.agentId !== agent.agentId) {
+        throw new Error("Announcement target is not bound to the selected Agent");
+      }
+      const target = available.get(installationId);
+      if (target === undefined) throw new Error("Announcement target is inactive");
+      return target;
+    });
+    if (this.#announcementDraft === null) {
+      throw new Error("Announcement drafting is unavailable in this host");
+    }
+    const announcementId = crypto.randomUUID();
+    const body = (await this.#announcementDraft.generate({
+      correlationId: announcementId,
+      agent: {
+        agentId: agent.agentId,
+        revision: agent.revision,
+        displayName: agent.displayName,
+        instructions: agent.instructions,
+        modelId: agent.modelId,
+      },
+      prompt,
+      targets: selected.map((target) => ({
+        displayName: target.displayName,
+        conversationKind: target.conversationKind,
+      })),
+    })).trim();
+    if (body === "" || body.length > 64_000) {
+      throw new Error("Runtime returned an empty announcement draft");
+    }
+    return store.createDraft({
+      commandId,
+      announcementId,
+      agentId: agent.agentId,
+      agentRevision: agent.revision,
+      agentDisplayName: agent.displayName,
+      prompt,
+      body,
+      targets: selected.map((target) => ({
+        ...target,
+        targetId: crypto.randomUUID(),
+      })),
+      now: Date.now(),
+    });
+  }
+
+  listAnnouncements(): AgentAnnouncement[] {
+    return this.#registry.announcements().list();
+  }
+
+  announcement(announcementId: string): AgentAnnouncement {
+    return this.#registry.announcements().get(announcementId) ??
+      notFound("Announcement");
+  }
+
+  editAnnouncement(input: {
+    commandId: string;
+    announcementId: string;
+    expectedRevision: number;
+    body: string;
+  }): AgentAnnouncement {
+    return this.#registry.announcements().editDraft({ ...input, now: Date.now() });
+  }
+
+  confirmAnnouncement(input: {
+    commandId: string;
+    announcementId: string;
+    expectedRevision: number;
+  }): AgentAnnouncement {
+    const current = this.announcement(input.announcementId);
+    for (const target of current.targets) {
+      const installation = this.#registry.getInstallation(target.installationId);
+      if (
+        installation === null || !installation.enabled ||
+        installation.agentId !== current.agentId
+      ) throw new Error("Announcement target is no longer active");
+    }
+    return this.#registry.announcements().confirm({ ...input, now: Date.now() });
+  }
+
+  retryAnnouncementTarget(input: {
+    commandId: string;
+    announcementId: string;
+    targetId: string;
+  }): AgentAnnouncement {
+    return this.#registry.announcements().retryTarget({ ...input, now: Date.now() });
   }
 
   installation(installationId: string): ConversationInstallation {

@@ -1454,6 +1454,29 @@ export class WorkspaceStore {
     });
   }
 
+  retainAnnouncementMessage(input: {
+    announcementId: string;
+    targetId: string;
+    agentId: string;
+    agentDisplayName: string;
+    text: string;
+    recordedAt: number;
+  }): boolean {
+    return this.#retainMessage({
+      messageId: crypto.randomUUID(),
+      retentionKey: `announcement:${input.announcementId}:${input.targetId}`,
+      inboxId: null,
+      runtimeRunId: `announcement:${input.announcementId}`,
+      direction: "assistant",
+      messageType: "announcement",
+      actorId: input.agentId,
+      actorDisplayName: input.agentDisplayName,
+      text: input.text,
+      occurredAt: input.recordedAt,
+      recordedAt: input.recordedAt,
+    });
+  }
+
   retainFeedbackMessage(input: {
     providerEventId: string;
     actorId: string;

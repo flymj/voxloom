@@ -23,6 +23,7 @@ import {
   type RunReceipt,
 } from "../domain.ts";
 import type { CodingTaskMessageKind } from "../coding/task-model.ts";
+import { AnnouncementStore } from "../announcements/store.ts";
 import {
   executionNodeCreateSchema,
   routineCreateSchema,
@@ -39,7 +40,7 @@ import {
   type WorkspacePoolCreate,
 } from "../automation/model.ts";
 
-const SCHEMA_VERSION = 23;
+const SCHEMA_VERSION = 24;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS schema_meta(
   singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -384,6 +385,72 @@ CREATE INDEX IF NOT EXISTS idx_coding_delivery_schedule_claim
   ON coding_delivery_schedule(
     status,available_at,lease_until,created_at,delivery_id
   );
+CREATE TABLE IF NOT EXISTS agent_announcement_events(
+  sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+  event_id TEXT NOT NULL UNIQUE,
+  command_id TEXT NOT NULL UNIQUE,
+  announcement_id TEXT NOT NULL,
+  target_id TEXT,
+  event_type TEXT NOT NULL CHECK(event_type IN(
+    'draft_created','draft_edited','confirmed','target_claimed',
+    'target_retry_scheduled','target_delivered','target_memory_retained',
+    'target_dead_lettered',
+    'target_retry_requested'
+  )),
+  payload_json TEXT NOT NULL,
+  occurred_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_announcement_events_stream
+  ON agent_announcement_events(announcement_id,sequence);
+CREATE TABLE IF NOT EXISTS agent_announcements(
+  announcement_id TEXT PRIMARY KEY,
+  agent_id TEXT NOT NULL,
+  agent_revision INTEGER NOT NULL,
+  agent_display_name TEXT NOT NULL,
+  prompt TEXT NOT NULL,
+  body TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN(
+    'draft','queued','delivering','completed','partial','failed'
+  )),
+  revision INTEGER NOT NULL,
+  target_count INTEGER NOT NULL,
+  delivered_count INTEGER NOT NULL,
+  failed_count INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  confirmed_at INTEGER,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS agent_announcement_delivery_schedule(
+  announcement_id TEXT NOT NULL,
+  target_id TEXT NOT NULL,
+  ordinal INTEGER NOT NULL,
+  installation_id TEXT NOT NULL,
+  provider TEXT NOT NULL CHECK(provider IN ('dingtalk','feishu')),
+  connection_id TEXT NOT NULL,
+  conversation_id TEXT NOT NULL,
+  conversation_kind TEXT NOT NULL CHECK(conversation_kind IN ('group','direct')),
+  sender_id TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN(
+    'draft','pending','processing','retry','delivered','dead_letter'
+  )),
+  attempt_count INTEGER NOT NULL,
+  lease_owner TEXT,
+  lease_until INTEGER,
+  available_at INTEGER NOT NULL,
+  provider_message_id TEXT NOT NULL,
+  last_error TEXT NOT NULL,
+  delivered_at INTEGER,
+  memory_retained INTEGER NOT NULL CHECK(memory_retained IN (0,1)),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY(announcement_id,target_id),
+  UNIQUE(announcement_id,installation_id)
+);
+CREATE INDEX IF NOT EXISTS idx_agent_announcement_delivery_claim
+  ON agent_announcement_delivery_schedule(
+    status,available_at,lease_until,created_at,announcement_id,ordinal
+  );
 CREATE TABLE IF NOT EXISTS audit(
   audit_id TEXT PRIMARY KEY,
   action TEXT NOT NULL,
@@ -417,6 +484,9 @@ const COUNTABLE_TABLES = new Set([
   "coding_task_message_schedule",
   "coding_attempt_schedule",
   "coding_delivery_schedule",
+  "agent_announcement_events",
+  "agent_announcements",
+  "agent_announcement_delivery_schedule",
   "audit",
 ] as const);
 
@@ -1572,6 +1642,11 @@ export class Registry {
           );
           current = 23;
         }
+        if (current === 23) {
+          // Agent announcements are event-sourced; SCHEMA has already
+          // created their immutable stream and rebuildable projections.
+          current = 24;
+        }
         if (current !== version.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
         }
@@ -1589,6 +1664,10 @@ export class Registry {
       .query("SELECT version FROM schema_meta WHERE singleton=1")
       .get() as { version: number };
     return row.version;
+  }
+
+  announcements(): AnnouncementStore {
+    return new AnnouncementStore(this.db);
   }
 
   count(table: CountableTable): number {
@@ -3211,6 +3290,18 @@ export class Registry {
     const row = this.db.query("SELECT * FROM inbox WHERE inbox_id=?").get(inboxId) as
       | InboxRow
       | null;
+    return row === null ? null : inboxFromRow(row);
+  }
+
+  latestConversationInbox(
+    connectionId: string,
+    conversationId: string,
+  ): InboxRecord | null {
+    const row = this.db.query(
+      `SELECT * FROM inbox
+       WHERE connection_id=? AND conversation_id=?
+       ORDER BY created_at DESC,rowid DESC LIMIT 1`,
+    ).get(connectionId, conversationId) as InboxRow | null;
     return row === null ? null : inboxFromRow(row);
   }
 

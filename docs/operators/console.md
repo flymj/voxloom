@@ -87,6 +87,26 @@ A direct chat can be installed automatically when the Channel has a default
 Agent. Changing that default later does not silently rebind an existing direct
 installation.
 
+## Proactive announcements
+
+Open **主动广播** when an Agent should publish one message to selected active
+groups or direct chats. Choose the Agent first; the target list then contains
+only active installations currently bound to that Agent. No target is selected
+by default.
+
+Enter the publishing intent and select each recipient explicitly. The Agent
+creates an isolated Markdown draft using only that intent and audience labels;
+it does not inspect target chat history or a coding workspace. Creating or
+editing the preview sends nothing. Review the frozen content and recipients,
+then use **确认发送** to queue the external effect.
+
+The always-on `voxloom serve` process delivers targets independently. The page
+shows per-target receipts and retry state, so one failed target does not roll
+back or resend successful conversations. Only a `dead_letter` target exposes a
+targeted retry action. A successful announcement is retained once in that
+installation's Agent conversation memory, allowing later messages in the same
+conversation to refer to it without exposing it to other installations.
+
 ## Agent capabilities and limits
 
 New Agents default to the `assistant` capability. This capability can answer

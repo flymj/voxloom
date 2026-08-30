@@ -38,8 +38,9 @@ export const CONSOLE_HTML = `<!doctype html>
         <button type="button" class="nav-item" data-view="installations"><span>04</span>会话实例</button>
         <button type="button" class="nav-item" data-view="knowledge"><span>05</span>知识</button>
         <button type="button" class="nav-item" data-view="workspaces"><span>06</span>编程空间</button>
-        <button type="button" class="nav-item" data-view="tasks"><span>07</span>任务</button>
-        <button type="button" class="nav-item" data-view="config"><span>08</span>配置</button>
+        <button type="button" class="nav-item" data-view="announcements"><span>07</span>主动广播</button>
+        <button type="button" class="nav-item" data-view="tasks"><span>08</span>任务</button>
+        <button type="button" class="nav-item" data-view="config"><span>09</span>配置</button>
       </nav>
       <div class="rail-foot"><span class="rail-rule" aria-hidden="true"></span><p>LOCAL / SINGLE BINARY</p></div>
     </aside>
@@ -188,7 +189,7 @@ const toast = document.querySelector("#toast");
 const connectionState = document.querySelector("#connection-state");
 const crumbLabel = document.querySelector("#crumb-label");
 const liveRegion = document.querySelector("#live-region");
-const labels = { overview: "概览", agents: "Agents", channels: "渠道与会话", installations: "会话实例", knowledge: "知识", workspaces: "编程空间", tasks: "任务", config: "配置" };
+const labels = { overview: "概览", agents: "Agents", channels: "渠道与会话", installations: "会话实例", knowledge: "知识", workspaces: "编程空间", announcements: "主动广播", tasks: "任务", config: "配置" };
 const nextActions = {
   create_agent: ["先创建一个可复用 Agent", "Agent 是能力和行为模板，之后可以绑定到多个独立会话。", "agents"],
   connect_channel: ["接入第一个渠道", "一个钉钉或飞书渠道可以承载多个群聊和单聊，每个会话仍然独立。", "channels"],
@@ -196,11 +197,12 @@ const nextActions = {
   bind_installation: ["绑定一个会话实例", "为发现的会话选择 Agent 和可选的编程空间。", "channels"],
   review_health: ["检查当前运行状态", "配置已经具备，继续关注渠道健康、任务和通知。", "tasks"]
 };
-const state = { view: "overview", stale: false, busy: false, overview: null, agents: [], channels: [], discovered: [], installations: [], workspaces: [], aggregateTasks: { total: 0, states: {} }, scopedTasks: null, taskDetail: null, selectedKnowledgeInstallation: "", selectedTaskInstallation: "", knowledge: null, pollDelay: 5000, pollTimer: null, settings: null, models: null, modelsError: "", knowloomStatus: null, knowloomKbs: null, knowloomError: "" };
+const state = { view: "overview", stale: false, busy: false, overview: null, agents: [], channels: [], discovered: [], installations: [], workspaces: [], announcements: [], announcementTargets: [], selectedAnnouncementAgent: "", aggregateTasks: { total: 0, states: {} }, scopedTasks: null, taskDetail: null, selectedKnowledgeInstallation: "", selectedTaskInstallation: "", knowledge: null, pollDelay: 5000, pollTimer: null, settings: null, models: null, modelsError: "", knowloomStatus: null, knowloomKbs: null, knowloomError: "" };
 function esc(value) { return String(value == null ? "" : value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;"); }
 function shortId(value) { const text = String(value || ""); return text.length > 16 ? text.slice(0, 8) + "…" + text.slice(-5) : text; }
+function newCommandId() { if (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function") return globalThis.crypto.randomUUID(); return "console:" + Date.now() + ":" + Math.random().toString(16).slice(2); }
 function when(value) { return value ? new Intl.DateTimeFormat("zh-CN", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }).format(new Date(value)) : "—"; }
-function statusLabel(value) { return ({ ready: "正常", degraded: "需处理", connecting: "连接中", stopped: "已停止", active: "运行中", paused: "已暂停", unbound_retained: "已解绑保留", queued: "排队中", running: "执行中", cancelling: "取消中", completed: "已完成", failed: "失败", cancelled: "已取消", pending: "待确认", rejected: "已拒绝", disabled: "已停用" })[value] || value || "未知"; }
+function statusLabel(value) { return ({ ready: "正常", degraded: "需处理", connecting: "连接中", stopped: "已停止", active: "运行中", paused: "已暂停", unbound_retained: "已解绑保留", draft: "草稿", queued: "排队中", delivering: "投递中", retry: "待重试", dead_letter: "投递失败", partial: "部分送达", running: "执行中", cancelling: "取消中", completed: "已完成", failed: "失败", cancelled: "已取消", pending: "待确认", processing: "投递中", delivered: "已送达", rejected: "已拒绝", disabled: "已停用" })[value] || value || "未知"; }
 function knowledgeKindLabel(value) { return ({ solution: "解决方案", decision: "团队决定", suggestion: "建议", issue: "问题线索" })[value] || "会话积累"; }
 function vendorLabel(provider) { return provider === "feishu" ? "飞书" : "钉钉"; }
 function pill(value) { return '<span class="state-pill is-' + esc(value) + '">' + esc(statusLabel(value)) + '</span>'; }
@@ -226,24 +228,26 @@ function notify(message, error) { clearTimeout(toastTimer); toast.hidden = false
 function closeDialog() { if (dialog.open) dialog.close(); dialogBody.replaceChildren(); }
 function setBusy(value) { state.busy = value; document.querySelectorAll("button[data-mutation]").forEach(function(button) { button.disabled = value || state.stale; }); }
 async function loadBase() {
-  const values = await Promise.all([api("/overview"), api("/agents"), api("/channels"), api("/conversations/discovered"), api("/installations"), api("/coding-workspaces"), api("/tasks")]);
-  state.overview = values[0]; state.agents = values[1]; state.channels = values[2]; state.discovered = values[3]; state.installations = values[4]; state.workspaces = values[5]; state.aggregateTasks = values[6];
+  const values = await Promise.all([api("/overview"), api("/agents"), api("/channels"), api("/conversations/discovered"), api("/installations"), api("/coding-workspaces"), api("/tasks"), api("/announcements")]);
+  state.overview = values[0]; state.agents = values[1]; state.channels = values[2]; state.discovered = values[3]; state.installations = values[4]; state.workspaces = values[5]; state.aggregateTasks = values[6]; state.announcements = values[7];
   if (!state.selectedKnowledgeInstallation && state.installations[0]) state.selectedKnowledgeInstallation = state.installations[0].installationId;
   if (!state.selectedTaskInstallation && state.installations[0]) state.selectedTaskInstallation = state.installations[0].installationId;
+  if (!state.selectedAnnouncementAgent) { const first = state.agents.find(function(agent) { return agent.enabled; }); if (first) state.selectedAnnouncementAgent = first.agentId; }
 }
 async function loadKnowledge() { if (!state.selectedKnowledgeInstallation) { state.knowledge = null; return; } state.knowledge = await api("/installations/" + encodeURIComponent(state.selectedKnowledgeInstallation) + "/knowledge"); }
 async function ensureModels(force) { if (state.models !== null && !force) return; try { state.models = await api("/models"); state.modelsError = ""; } catch (error) { if (state.models === null) state.models = null; state.modelsError = error.message || "无法读取模型配置"; } }
 async function loadConfig() { await ensureModels(true); try { state.settings = await api("/settings"); } catch (error) { state.settings = null; } try { state.knowloomStatus = await api("/knowloom/status"); } catch (error) { state.knowloomStatus = { reachable: false, detail: error.message || "无法访问 KnowLoom MCP", endpoint: state.settings ? state.settings.knowloomMcpUrl : "", tools: [] }; } }
 async function loadKnowloomKbs() { try { const result = await api("/knowloom/kbs"); state.knowloomKbs = result.kbs || []; state.knowloomError = ""; } catch (error) { state.knowloomKbs = null; state.knowloomError = error.message || "无法读取 KnowLoom 知识库目录"; } }
 async function loadTasks() { if (!state.selectedTaskInstallation) { state.scopedTasks = null; return; } state.scopedTasks = await api("/tasks?installationId=" + encodeURIComponent(state.selectedTaskInstallation)); }
+async function loadAnnouncementTargets() { if (!state.selectedAnnouncementAgent) { state.announcementTargets = []; return; } state.announcementTargets = await api("/announcements/targets?agentId=" + encodeURIComponent(state.selectedAnnouncementAgent)); }
 async function refresh(includeDetail) {
-  try { await loadBase(); if (state.view === "knowledge") await loadKnowledge(); if (state.view === "tasks") await loadTasks(); if (includeDetail && state.taskDetail && state.taskDetail.task) state.taskDetail = await api("/tasks/" + encodeURIComponent(state.taskDetail.task.taskId)); setConnection(true, "本地连接正常"); state.pollDelay = 5000; render(); }
+  try { await loadBase(); if (state.view === "knowledge") await loadKnowledge(); if (state.view === "tasks") await loadTasks(); if (state.view === "announcements") await loadAnnouncementTargets(); if (includeDetail && state.taskDetail && state.taskDetail.task) state.taskDetail = await api("/tasks/" + encodeURIComponent(state.taskDetail.task.taskId)); setConnection(true, "本地连接正常"); state.pollDelay = 5000; render(); }
   catch (error) { if (authRejected(error)) { abandonSession(error.message); return; } setConnection(false, "连接中断 · 保留上次数据"); state.pollDelay = Math.min(state.pollDelay * 2, 30000); if (!state.overview) renderFatal(error); else { render(); notify(error.message || "本地连接中断", true); } }
 }
 function schedulePoll() {}
 function render() {
   crumbLabel.textContent = labels[state.view]; document.querySelectorAll(".nav-item").forEach(function(item) { item.classList.toggle("is-active", item.dataset.view === state.view); });
-  const renderer = ({ overview: renderOverview, agents: renderAgents, channels: renderChannels, installations: renderInstallations, knowledge: renderKnowledge, workspaces: renderWorkspaces, tasks: renderTasks, config: renderConfig })[state.view];
+  const renderer = ({ overview: renderOverview, agents: renderAgents, channels: renderChannels, installations: renderInstallations, knowledge: renderKnowledge, workspaces: renderWorkspaces, announcements: renderAnnouncements, tasks: renderTasks, config: renderConfig })[state.view];
   content.innerHTML = (state.stale ? '<div class="error-banner" role="alert">当前显示的是上次成功读取的状态。连接恢复前，修改操作已停用。</div>' : "") + renderer(); content.setAttribute("aria-busy", "false"); setConnection(!state.stale, state.stale ? "连接中断 · 保留上次数据" : "本地连接正常");
 }
 function renderFatal(error) { content.setAttribute("aria-busy", "false"); content.innerHTML = head("LOCAL CONSOLE", "无法连接", "本地服务", "请使用 voxloom console 启动时显示的完整链接重新打开。", "") + '<div class="error-banner" role="alert">' + esc(error.message || error) + '</div>'; }
@@ -300,6 +304,16 @@ function renderWorkspaces() {
   const actions = '<button type="button" class="primary-button" data-action="workspace-create" data-mutation>授权编程空间</button>';
   const body = state.workspaces.length ? '<div class="split-layout"><div class="object-list">' + state.workspaces.map(function(item) { return '<article class="object-card ' + (item.enabled ? "is-active" : "is-disabled") + '"><div class="object-title"><h3>' + esc(item.displayName) + '</h3><p>本机目录已授权给编程能力</p><div class="chip-row">' + pill(item.enabled ? "active" : "disabled") + '<span class="chip">修订 ' + item.revision + '</span></div></div><div class="object-meta"><p class="mono">' + esc(item.rootPath) + '</p><p>只有显式绑定到此空间的会话实例才能在其中编程。</p></div><div class="card-actions"><button type="button" class="quiet-button small-button" data-action="workspace-toggle" data-id="' + esc(item.codingWorkspaceId) + '" data-mutation>' + (item.enabled ? "停用" : "启用") + '</button></div></article>'; }).join("") + '</div><aside class="context-panel"><p class="eyebrow">CODING AUTHORITY</p><h2>目录由管理员预先授权</h2><p>群成员可以请求编程，但不能在消息里临时指定任意本机路径。工具和子代理能力跟随 Agent 的“编程”能力包。</p><div class="isolation-note">默认问答能力不会获得终端、文件修改或子代理工具。</div></aside></div>' : empty("还没有编程空间", "授权一个本机代码目录后，才能把它绑定给具备编程能力的 Agent 实例。", "workspace-create", "授权第一个空间");
   return head("CODING AUTHORITY / 06", "编程", "空间", "这里管理的是管理员授权的本机代码根目录，不是群成员可以自由填写的路径。", actions) + body;
+}
+function renderAnnouncements() {
+  const activeAgents = state.agents.filter(function(agent) { return agent.enabled; });
+  const selector = '<div class="toolbar"><label>以哪个 Agent 发布<select id="announcement-agent">' + choices(activeAgents.map(function(agent) { return { value: agent.agentId, label: agent.displayName }; }), state.selectedAnnouncementAgent, activeAgents.length ? "选择 Agent" : "没有可用 Agent") + '</select></label><button type="button" class="primary-button" data-action="announcement-create" data-mutation' + (state.selectedAnnouncementAgent && state.announcementTargets.length ? "" : " disabled") + '>创建广播草稿</button></div>';
+  const values = state.selectedAnnouncementAgent ? state.announcements.filter(function(item) { return item.agentId === state.selectedAnnouncementAgent; }) : state.announcements;
+  const list = values.length ? '<div class="object-list">' + values.map(function(item) {
+    const targets = (item.targets || []).map(function(target) { return '<span class="chip">' + esc(target.displayName) + ' · ' + esc(statusLabel(target.status)) + '</span>'; }).join("");
+    return '<article class="object-card is-' + esc(item.status) + '"><div class="object-title"><h3>' + esc(item.body.split("\\n")[0].replace(/^#+\s*/u, "") || "主动消息") + '</h3><p>' + esc(item.body.slice(0, 180)) + (item.body.length > 180 ? "…" : "") + '</p><div class="chip-row">' + pill(item.status) + '<span class="chip">' + item.deliveredCount + '/' + item.targetCount + ' 已送达</span></div></div><div class="object-meta"><p>Agent：' + esc(item.agentDisplayName) + ' · 修订 ' + item.agentRevision + '</p><p>创建于 ' + esc(when(item.createdAt)) + '</p><div class="chip-row">' + targets + '</div></div><div class="card-actions">' + (item.status === "draft" ? '<button type="button" class="quiet-button small-button" data-action="announcement-edit" data-id="' + esc(item.announcementId) + '" data-mutation>编辑预览</button><button type="button" class="primary-button small-button" data-action="announcement-confirm" data-id="' + esc(item.announcementId) + '" data-revision="' + item.revision + '" data-confirm="确认向所选会话发送这条消息吗？" data-mutation>确认发送</button>' : "") + (item.targets || []).filter(function(target) { return target.status === "dead_letter"; }).map(function(target) { return '<button type="button" class="danger-button small-button" data-action="announcement-retry" data-id="' + esc(item.announcementId) + '" data-target="' + esc(target.targetId) + '" data-confirm="确认重新向“' + esc(target.displayName) + '”发送吗？" data-mutation>重试失败目标</button>'; }).join("") + '</div></article>';
+  }).join("") + '</div>' : empty("还没有广播", "选择 Agent 和目标会话，让 Agent 先生成一份可编辑草稿。", "announcement-create", "创建第一份草稿");
+  return head("PROACTIVE ANNOUNCEMENTS / 07", "主动", "广播", "Agent 先生成统一预览；只有你明确确认后，后台才会逐个会话投递并记录回执。", '<button type="button" class="quiet-button" data-action="refresh">刷新投递状态</button>') + selector + list;
 }
 function renderTasks() {
   const states = state.aggregateTasks.states || {}; const board = '<div class="status-board">' + ["queued","running","cancelling","completed","failed","cancelled"].map(function(key) { return '<div class="status-count"><strong>' + (states[key] || 0) + '</strong><span>' + esc(statusLabel(key)) + '</span></div>'; }).join("") + '</div>';
@@ -362,6 +376,13 @@ function openForm(kind, data) {
     const conversations = state.discovered.filter(function(item) { return item.connectionId === data.connectionId && item.conversationKind === "group"; });
     title = "渠道冒烟测试"; kicker = "SMOKE TEST";
     fields = '<input type="hidden" name="connectionId" value="' + esc(data.connectionId) + '">' + field("conversationId", "发送到已发现的群", "", { type: "select", required: false, choices: choices(conversations.map(function(item) { return { value: item.conversationId, label: item.displayName || shortId(item.conversationId) }; }), "", conversations.length ? "选择一个群" : "还没有已发现的群") }) + field("userId", "或发送给单个用户", "", { required: false, hint: "二选一：钉钉填员工 UserId，飞书填用户 Open ID，填写则直接单聊发送" }) + '<div class="form-note">测试只会发送一条固定表情消息（🤖👌✨），验证凭据与送达链路，不触发任何 Agent。</div>';
+  } else if (kind === "announcement-draft") {
+    const agent = byAgent(state.selectedAnnouncementAgent); title = "创建主动广播草稿"; kicker = "AGENT ANNOUNCEMENT";
+    const targetFields = state.announcementTargets.map(function(target) { return '<label class="check-card"><input type="checkbox" name="announcementTarget" value="' + esc(target.installationId) + '"><strong>' + esc(target.displayName) + '</strong><small>' + (target.conversationKind === "group" ? "群聊" : "单聊") + ' · ' + vendorLabel(target.provider) + '</small></label>'; }).join("");
+    fields = '<input type="hidden" name="agentId" value="' + esc(state.selectedAnnouncementAgent) + '"><div class="field is-wide"><span class="fieldset-label">发送目标（默认不选择）</span><div class="check-row">' + targetFields + '</div></div>' + field("prompt", "告诉 Agent 要发布什么", "", { type: "textarea", wide: true, hint: "请提供版本号、主要变化、更新方式和希望采用的语气。" }) + '<div class="form-note is-wide"><strong>' + esc(agent ? agent.displayName : "Agent") + '</strong> 会先生成草稿，不会立即发送；草稿可编辑，确认发送时还会再次提示。</div>';
+  } else if (kind === "announcement-edit") {
+    title = "编辑广播预览"; kicker = "ANNOUNCEMENT PREVIEW";
+    fields = '<input type="hidden" name="announcementId" value="' + esc(data.announcementId) + '">' + field("body", "将要发送的 Markdown 正文", data.body, { type: "textarea", wide: true }) + '<div class="form-note is-wide">保存只更新草稿；回到列表点击“确认发送”才会进入后台投递。</div>';
   } else if (kind === "provider") {
     const item = data || {}; const isEdit = Boolean(data && data.providerId); title = isEdit ? "编辑 Provider" : "添加 Provider"; kicker = "MODEL PROVIDER";
     fields = (isEdit ? '<input type="hidden" name="providerId" value="' + esc(item.providerId) + '">' + '<div class="field"><span>Provider ID</span><input type="text" value="' + esc(item.providerId) + '" disabled></div>' : field("providerId", "Provider ID", "", { hint: "小写标识，例如 dashscope、openai" })) + field("label", "显示名称", item.label || "", { required: false }) + field("baseUrl", "Base URL", item.base_url || "", { wide: true, hint: "OpenAI 兼容地址填到 /v1；留空使用官方默认", required: false }) + field("apiFormat", "API 格式", item.api_format || "openai", { type: "select", choices: choices([{ value: "openai", label: "OpenAI 兼容" }, { value: "anthropic", label: "Anthropic" }], item.api_format || "openai") }) + field("apiKey", "API Key", "", { type: "password", wide: true, required: !isEdit, autocomplete: "new-password", hint: isEdit ? "留空保持现有凭据不变" : "写入 Runtime 本地凭据库，页面不会再次显示" });
@@ -395,6 +416,12 @@ async function submitForm(form) {
     if (conversationId && smokeUserId) throw new Error("群和 UserId 只能二选一。");
     try { setBusy(true); const result = await api("/channels/" + encodeURIComponent(values.get("connectionId")) + "/smoke", { method: "POST", body: { conversationId: conversationId || null, userId: smokeUserId || null } }); openResultDialog("SMOKE TEST", "固定表情已发送", '<p class="page-intro">已发送 ' + esc(result.message ? result.message.text : "🤖👌✨") + '，回执 <span class="mono">' + esc(result.providerMessageId) + '</span>。请到钉钉或飞书里确认收到。</p>'); notify("冒烟消息已发送", false); } catch (error) { notify(error.message || "冒烟测试失败", true); } finally { setBusy(false); }
     return;
+  } else if (kind === "announcement-draft") {
+    const installationIds = Array.from(form.querySelectorAll('input[name="announcementTarget"]:checked')).map(function(input) { return input.value; });
+    if (!installationIds.length) throw new Error("请至少选择一个发送目标。");
+    path = "/announcements/drafts"; body = { commandId: newCommandId(), agentId: values.get("agentId"), installationIds: installationIds, prompt: values.get("prompt") };
+  } else if (kind === "announcement-edit") {
+    path = "/announcements/" + encodeURIComponent(values.get("announcementId")); method = "PATCH"; body = { commandId: newCommandId(), expectedRevision: revision, body: values.get("body") };
   } else if (kind === "provider" || kind === "model-create" || kind === "knowloom-endpoint") {
     try {
       setBusy(true);
@@ -437,7 +464,7 @@ async function mutate(path, method, body, message) { try { setBusy(true); await 
 function requireConfirm(element) { return !element.dataset.confirm || window.confirm(element.dataset.confirm); }
 document.addEventListener("click", async function(event) {
   const element = event.target.closest("button"); if (!element) return;
-  if (element.dataset.view) { state.view = element.dataset.view; document.body.classList.remove("menu-open"); const menu = document.querySelector(".menu-button"); if (menu) menu.setAttribute("aria-expanded", "false"); render(); window.scrollTo(0, 0); content.focus({ preventScroll: true }); if (state.view === "knowledge") { await loadKnowledge(); if (state.knowloomKbs === null && !state.knowloomError) await loadKnowloomKbs(); render(); } if (state.view === "tasks") { await loadTasks(); render(); } if (state.view === "config") { await loadConfig(); render(); } return; }
+  if (element.dataset.view) { state.view = element.dataset.view; document.body.classList.remove("menu-open"); const menu = document.querySelector(".menu-button"); if (menu) menu.setAttribute("aria-expanded", "false"); render(); window.scrollTo(0, 0); content.focus({ preventScroll: true }); if (state.view === "knowledge") { await loadKnowledge(); if (state.knowloomKbs === null && !state.knowloomError) await loadKnowloomKbs(); render(); } if (state.view === "tasks") { await loadTasks(); render(); } if (state.view === "announcements") { await loadAnnouncementTargets(); render(); } if (state.view === "config") { await loadConfig(); render(); } return; }
   const action = element.dataset.action; if (!action) return;
   if (action === "toggle-menu") { const open = document.body.classList.toggle("menu-open"); element.setAttribute("aria-expanded", String(open)); return; }
   if (action === "close-dialog") { closeDialog(); return; }
@@ -458,6 +485,10 @@ document.addEventListener("click", async function(event) {
   if (action === "installation-command" && requireConfirm(element)) { const item = byInstallation(element.dataset.id); return mutate("/installations/" + encodeURIComponent(item.installationId) + "/" + element.dataset.command, "POST", { expectedRevision: item.revision }, "会话实例状态已更新"); }
   if (action === "workspace-create") return openForm("workspace", null);
   if (action === "workspace-toggle") { const item = state.workspaces.find(function(w) { return w.codingWorkspaceId === element.dataset.id; }); return mutate("/coding-workspaces/" + encodeURIComponent(item.codingWorkspaceId) + "/" + (item.enabled ? "disable" : "enable"), "POST", { expectedRevision: item.revision }, item.enabled ? "编程空间已停用" : "编程空间已启用"); }
+  if (action === "announcement-create") { if (!state.announcementTargets.length) { notify("这个 Agent 还没有可发送的活跃会话。", true); return; } return openForm("announcement-draft", null); }
+  if (action === "announcement-edit") { const item = state.announcements.find(function(value) { return value.announcementId === element.dataset.id; }); return openForm("announcement-edit", item); }
+  if (action === "announcement-confirm" && requireConfirm(element)) { return mutate("/announcements/" + encodeURIComponent(element.dataset.id) + "/confirm", "POST", { commandId: newCommandId(), expectedRevision: Number(element.dataset.revision) }, "广播已进入后台投递"); }
+  if (action === "announcement-retry" && requireConfirm(element)) { return mutate("/announcements/" + encodeURIComponent(element.dataset.id) + "/targets/" + encodeURIComponent(element.dataset.target) + "/retry", "POST", { commandId: newCommandId() }, "失败目标已重新排队"); }
   if (action === "knowledge-import") return openForm("knowledge-import", null);
   if (action === "knowloom-refresh") { await loadKnowloomKbs(); render(); return; }
   if (action === "knowloom-query-open") { if (state.knowloomKbs === null) await loadKnowloomKbs(); return openForm("knowloom-query", { kb: element.dataset.kb || "" }); }
@@ -482,7 +513,7 @@ document.addEventListener("click", async function(event) {
   if (action === "task-detail") { try { state.taskDetail = await api("/tasks/" + encodeURIComponent(element.dataset.id)); openTaskDetail(); } catch (error) { notify(error.message, true); } return; }
   if ((action === "task-cancel" || action === "task-retry") && requireConfirm(element)) { const task = state.taskDetail.task; const attempts = state.taskDetail.attempts || []; const latest = attempts[attempts.length - 1] && attempts[attempts.length - 1].attempt; if (!latest) throw new Error("任务缺少可操作的尝试记录"); return mutate("/tasks/" + encodeURIComponent(task.taskId) + "/" + (action === "task-cancel" ? "cancel" : "retry"), "POST", { expectedRevision: task.revision, expectedAttemptId: latest.attemptId, expectedAttemptRevision: latest.revision }, action === "task-cancel" ? "已请求取消任务" : "已创建重试尝试"); }
 });
-document.addEventListener("change", async function(event) { if (event.target.dataset && event.target.dataset.action === "installation-reply-mode") { const item = byInstallation(event.target.dataset.id); const mode = event.target.checked ? "adaptive" : "mention_only"; await mutate("/installations/" + encodeURIComponent(item.installationId) + "/reply-mode", "POST", { replyMode: mode, expectedRevision: item.revision }, mode === "adaptive" ? "已切换为自适应回复" : "已切换为仅 @ 回复"); return; } if (event.target.id === "knowledge-installation") { state.selectedKnowledgeInstallation = event.target.value; await loadKnowledge(); render(); } if (event.target.id === "task-installation") { state.selectedTaskInstallation = event.target.value; await loadTasks(); render(); } });
+document.addEventListener("change", async function(event) { if (event.target.dataset && event.target.dataset.action === "installation-reply-mode") { const item = byInstallation(event.target.dataset.id); const mode = event.target.checked ? "adaptive" : "mention_only"; await mutate("/installations/" + encodeURIComponent(item.installationId) + "/reply-mode", "POST", { replyMode: mode, expectedRevision: item.revision }, mode === "adaptive" ? "已切换为自适应回复" : "已切换为仅 @ 回复"); return; } if (event.target.id === "knowledge-installation") { state.selectedKnowledgeInstallation = event.target.value; await loadKnowledge(); render(); } if (event.target.id === "task-installation") { state.selectedTaskInstallation = event.target.value; await loadTasks(); render(); } if (event.target.id === "announcement-agent") { state.selectedAnnouncementAgent = event.target.value; await loadAnnouncementTargets(); render(); } });
 dialogBody.addEventListener("submit", async function(event) { event.preventDefault(); if (!event.target.reportValidity()) return; try { await submitForm(event.target); } catch (error) { notify(error.message || "请检查输入", true); } });
 dialog.addEventListener("click", function(event) { if (event.target === dialog) closeDialog(); });
 document.addEventListener("visibilitychange", function() { if (document.hidden) clearTimeout(state.pollTimer); else { refresh(false); schedulePoll(); } });

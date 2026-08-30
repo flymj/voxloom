@@ -33,6 +33,7 @@ import {
   AutomationScheduler,
   ensureLocalAutomationResources,
 } from "./automation/scheduler.ts";
+import { AnnouncementScheduler } from "./announcements/scheduler.ts";
 
 const WORKSPACE_MAINTENANCE_MS = 60 * 60 * 1_000;
 
@@ -291,6 +292,7 @@ export class AppHost {
   readonly #taskScheduler: CodingTaskScheduler;
   readonly #notificationScheduler: CodingNotificationScheduler;
   readonly #automationScheduler: AutomationScheduler;
+  readonly #announcementScheduler: AnnouncementScheduler;
   readonly #channels: ChannelRouter;
   readonly #connectionIds: string[];
   readonly #healthTimer: ReturnType<typeof setInterval> | null;
@@ -305,6 +307,7 @@ export class AppHost {
     taskScheduler: CodingTaskScheduler;
     notificationScheduler: CodingNotificationScheduler;
     automationScheduler: AutomationScheduler;
+    announcementScheduler: AnnouncementScheduler;
     channels: ChannelRouter;
     connectionIds: string[];
     readiness: AppReadiness;
@@ -318,6 +321,7 @@ export class AppHost {
     this.#taskScheduler = options.taskScheduler;
     this.#notificationScheduler = options.notificationScheduler;
     this.#automationScheduler = options.automationScheduler;
+    this.#announcementScheduler = options.announcementScheduler;
     this.#channels = options.channels;
     this.#connectionIds = options.connectionIds;
     this.#healthTimer = options.healthTimer ?? null;
@@ -333,6 +337,7 @@ export class AppHost {
     let taskScheduler: CodingTaskScheduler | null = null;
     let notificationScheduler: CodingNotificationScheduler | null = null;
     let automationScheduler: AutomationScheduler | null = null;
+    let announcementScheduler: AnnouncementScheduler | null = null;
     let channels: ChannelRouter | null = null;
     let connectionIds: string[] = [];
     let healthTimer: ReturnType<typeof setInterval> | null = null;
@@ -499,6 +504,15 @@ export class AppHost {
         workerId: `voxloom-automation:${process.pid}`,
         leaseMs: 30_000,
       });
+      announcementScheduler = new AnnouncementScheduler({
+        registry,
+        workspaces,
+        channels,
+        workerId: `voxloom-announcement:${process.pid}`,
+        leaseMs: 30_000,
+        maxAttempts: 5,
+        knownSecrets,
+      });
       const connections = registry.listConnections().filter((item) => item.enabled);
       connectionIds = connections.map((item) => item.connectionId);
       const adapter = channels;
@@ -562,6 +576,7 @@ export class AppHost {
       taskScheduler.start();
       notificationScheduler.start();
       automationScheduler.start();
+      announcementScheduler.start();
       return new AppHost({
         registry,
         runtime,
@@ -569,6 +584,7 @@ export class AppHost {
         taskScheduler,
         notificationScheduler,
         automationScheduler,
+        announcementScheduler,
         channels: adapter,
         connectionIds,
         readiness,
@@ -583,6 +599,7 @@ export class AppHost {
       if (taskScheduler !== null) await taskScheduler.stop();
       if (notificationScheduler !== null) await notificationScheduler.stop();
       if (automationScheduler !== null) await automationScheduler.stop();
+      if (announcementScheduler !== null) await announcementScheduler.stop();
       if (channels !== null) {
         await Promise.allSettled(
           connectionIds.map((connectionId) => channels!.disconnect(connectionId)),
@@ -604,6 +621,7 @@ export class AppHost {
     await this.#taskScheduler.stop();
     await this.#notificationScheduler.stop();
     await this.#automationScheduler.stop();
+    await this.#announcementScheduler.stop();
     await Promise.allSettled(
       this.#connectionIds.map((connectionId) =>
         this.#channels.disconnect(connectionId),

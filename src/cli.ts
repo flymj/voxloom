@@ -28,6 +28,10 @@ import { runAutomationTick } from "./automation/tick-host.ts";
 import { ensureLocalAutomationResources } from "./automation/scheduler.ts";
 import type { AutomationJobStatus } from "./automation/model.ts";
 import { RuntimeHost } from "./runtime/runtime-host.ts";
+import {
+  RuntimeAnnouncementDraftPort,
+  type AnnouncementDraftPort,
+} from "./announcements/draft-service.ts";
 
 export interface CliResult {
   code: number;
@@ -80,6 +84,9 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] task cancel|retry --task ID --expected-revision N --attempt ID --expected-attempt-revision N [--json]
   voxloom [--data-dir PATH] task retry-delivery --task ID --attempt ID --stage acceptance|terminal --expected-delivery-revision N [--json]
   voxloom [--data-dir PATH] task repair-summary --task ID --expected-revision N --summary TEXT [--json]
+  voxloom [--data-dir PATH] announcement targets --agent ID [--json]
+  voxloom [--data-dir PATH] announcement draft --agent ID --installations ID,ID --prompt TEXT [--command-id ID] [--json]
+  voxloom [--data-dir PATH] announcement list|show|edit|confirm|retry-target [options] [--json]
   voxloom [--data-dir PATH] coding projection verify --installation ID [--json]
   voxloom [--data-dir PATH] console [--port N] [--host ADDR]
   voxloom [--data-dir PATH] serve
@@ -635,6 +642,110 @@ async function codingWorkspaceCommand(
     );
   }
   throw new Error("unknown coding workspace command");
+}
+
+async function announcementCommand(
+  admin: AdminService,
+  args: readonly string[],
+  json: boolean,
+): Promise<CliResult> {
+  const action = args[0] ?? "";
+  if (action === "targets") {
+    const options = parseOptions(args.slice(1), ["--agent"]);
+    return success(
+      admin.listAnnouncementTargets(required(options, "--agent")),
+      json,
+    );
+  }
+  if (action === "draft") {
+    const options = parseOptions(args.slice(1), [
+      "--agent",
+      "--installations",
+      "--prompt",
+      "--command-id",
+    ]);
+    const installationIds = required(options, "--installations")
+      .split(",")
+      .map((value) => value.trim())
+      .filter(Boolean);
+    return success(await admin.createAnnouncementDraft({
+      commandId: options.values.get("--command-id") ?? crypto.randomUUID(),
+      agentId: required(options, "--agent"),
+      installationIds,
+      prompt: required(options, "--prompt"),
+    }), json);
+  }
+  if (action === "list") {
+    const options = parseOptions(args.slice(1), ["--agent"]);
+    const agentId = options.values.get("--agent") ?? null;
+    const announcements = admin.listAnnouncements();
+    return success(
+      agentId === null
+        ? announcements
+        : announcements.filter((item) => item.agentId === agentId),
+      json,
+    );
+  }
+  if (action === "show") {
+    const options = parseOptions(args.slice(1), ["--announcement"]);
+    return success(
+      admin.announcement(required(options, "--announcement")),
+      json,
+    );
+  }
+  if (action === "edit") {
+    const options = parseOptions(args.slice(1), [
+      "--announcement",
+      "--expected-revision",
+      "--body",
+      "--command-id",
+    ]);
+    return success(admin.editAnnouncement({
+      commandId: options.values.get("--command-id") ?? crypto.randomUUID(),
+      announcementId: required(options, "--announcement"),
+      expectedRevision: integer(options, "--expected-revision")!,
+      body: required(options, "--body"),
+    }), json);
+  }
+  if (action === "confirm") {
+    const options = parseOptions(args.slice(1), [
+      "--announcement",
+      "--expected-revision",
+      "--command-id",
+    ], ["--yes"]);
+    if (!options.flags.has("--yes")) {
+      return {
+        code: 1,
+        stdout: "",
+        stderr: "announcement confirm requires --yes because it sends an external message",
+      };
+    }
+    return success(admin.confirmAnnouncement({
+      commandId: options.values.get("--command-id") ?? crypto.randomUUID(),
+      announcementId: required(options, "--announcement"),
+      expectedRevision: integer(options, "--expected-revision")!,
+    }), json);
+  }
+  if (action === "retry-target") {
+    const options = parseOptions(args.slice(1), [
+      "--announcement",
+      "--target",
+      "--command-id",
+    ], ["--yes"]);
+    if (!options.flags.has("--yes")) {
+      return {
+        code: 1,
+        stdout: "",
+        stderr: "announcement retry-target requires --yes because it resends an external message",
+      };
+    }
+    return success(admin.retryAnnouncementTarget({
+      commandId: options.values.get("--command-id") ?? crypto.randomUUID(),
+      announcementId: required(options, "--announcement"),
+      targetId: required(options, "--target"),
+    }), json);
+  }
+  throw new Error("unknown announcement command");
 }
 
 async function nodeCommand(
@@ -1584,7 +1695,10 @@ async function codingCommand(
   return report.matches ? rendered : { ...rendered, code: 1 };
 }
 
-export async function runCli(argv: readonly string[]): Promise<CliResult> {
+export async function runCli(
+  argv: readonly string[],
+  seams: { announcementDraft?: AnnouncementDraftPort } = {},
+): Promise<CliResult> {
   const knownSecrets = collectCliSecrets(argv, ["--api-key"]);
   try {
     const invocation = parseInvocation(argv);
@@ -1630,6 +1744,9 @@ export async function runCli(argv: readonly string[]): Promise<CliResult> {
       workspaces,
       credentials,
       paths: invocation.paths,
+      ...(seams.announcementDraft === undefined
+        ? {}
+        : { announcementDraft: seams.announcementDraft }),
     });
     try {
       if (command === "init") {
@@ -1712,6 +1829,26 @@ export async function runCli(argv: readonly string[]): Promise<CliResult> {
       }
       if (command === "conversation" || command === "group") {
         return await conversationCommand(admin, args, invocation.json);
+      }
+      if (command === "announcement") {
+        if (args[0] !== "draft" || seams.announcementDraft !== undefined) {
+          return await announcementCommand(admin, args, invocation.json);
+        }
+        const runtime = await RuntimeHost.start({
+          paths: invocation.paths,
+          sessionStore: registry,
+        });
+        try {
+          return await announcementCommand(new AdminService({
+            registry,
+            workspaces,
+            credentials,
+            paths: invocation.paths,
+            announcementDraft: new RuntimeAnnouncementDraftPort(runtime),
+          }), args, invocation.json);
+        } finally {
+          await runtime.close();
+        }
       }
       if (command === "installation") {
         return await installationCommand(admin, args, invocation.json);

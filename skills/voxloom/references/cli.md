@@ -59,6 +59,49 @@ Pool on the local Node with available Node and Pool capacity. `job plan`
 previews that placement without claiming a Lease. `routine run-now` enqueues a
 new durable Job without changing the periodic next-run time.
 
+## Agent announcements
+
+Use announcements when an operator wants one Agent to proactively publish the
+same message to selected conversations. Targets are the Agent's currently
+active Installations. The draft Runtime receives only the publishing intent,
+the frozen Agent revision, and audience labels; it does not read target chat
+history or a coding workspace.
+
+```text
+voxloom --data-dir DATA announcement targets --agent AGENT_ID --json
+voxloom --data-dir DATA announcement draft --agent AGENT_ID --installations INSTALLATION_ID,INSTALLATION_ID --prompt TEXT [--command-id ID] --json
+voxloom --data-dir DATA announcement list [--agent AGENT_ID] --json
+voxloom --data-dir DATA announcement show --announcement ANNOUNCEMENT_ID --json
+voxloom --data-dir DATA announcement edit --announcement ANNOUNCEMENT_ID --expected-revision N --body MARKDOWN [--command-id ID] --json
+voxloom --data-dir DATA announcement confirm --announcement ANNOUNCEMENT_ID --expected-revision N [--command-id ID] --yes --json
+voxloom --data-dir DATA announcement retry-target --announcement ANNOUNCEMENT_ID --target TARGET_ID [--command-id ID] --yes --json
+```
+
+`draft` creates a durable preview and has no external effect. It requires one
+or more explicit comma-separated Installation IDs; there is no implicit
+send-to-all selection. `targets` identifies groups and direct chats with its
+`conversationKind` field, so filter for `group` when the requested audience is
+group-only. Inspect `show`, including its frozen body and targets,
+immediately before `confirm`. Confirmation is revision-checked and requires
+`--yes`; the always-on `serve` process then delivers each target independently.
+
+Aggregate states are `draft`, `queued`, `delivering`, `completed`, `partial`,
+and `failed`. Target states are `draft`, `pending`, `processing`, `retry`,
+`delivered`, and `dead_letter`. `completed` means every target was delivered,
+`partial` means a mix of delivered and dead-letter targets, and `failed` means
+every target dead-lettered. Transient failures remain queued for bounded retry.
+Use `retry-target` only for
+the specific `dead_letter` target ID returned by `show`; it does not resend
+successful targets. Stable command IDs provide mutation idempotency when
+callers pass `--command-id`, while provider delivery remains recoverable and
+receipt-backed rather than transactional across chat platforms.
+
+Never replace announcement confirmation with `task retry`, `job retry`,
+`channel smoke`, or a Routine. Those are different resources and authorities.
+If a target is paused, disabled, unbound, or no longer attached to the frozen
+Agent, confirmation or delivery rejects that target instead of silently
+redirecting the message.
+
 ## DingTalk Channel
 
 ```text

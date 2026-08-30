@@ -35,6 +35,11 @@ DingTalk recovery, and the current command groups.
 - For protocol-v2 group tasks, acceptance precedes independent group-summary
   and originator-direct completion effects. Successful foreground delivery
   must not also send those effects; recovered foreground work may use them.
+- Treat an Agent announcement as a separate external-effect resource. Creating
+  or editing its isolated draft does not authorize sending. Select each target
+  explicitly, inspect the frozen Markdown and recipients, then require the
+  operator's explicit confirmation before queueing delivery. Retry only a
+  named dead-letter target so already delivered conversations are not repeated.
 - Register only explicitly authorized workspace roots. Automatic allocation
   must remain beneath an enabled Workspace Pool; never scan a machine for
   writable directories.
