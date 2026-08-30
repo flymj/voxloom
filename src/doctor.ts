@@ -1102,14 +1102,13 @@ async function deepCodingChecks(input: {
     leaseMs: 1_000,
     maxAttempts: 2,
     runtime: {
-      async resolveIntent(preview) {
+      async resolveIntake() {
         return {
-          correlationId: preview.correlationId,
-          selectedCapability: "assistant",
-          intent: "conversation",
-          workflow: "conversation",
+          schemaVersion: "voxloom.intake-decision.v1" as const,
+          status: "ready" as const,
+          route: "sync_answer" as const,
           confidence: 1,
-          requiresWrite: false,
+          source: "model" as const,
         };
       },
       async run(runInput, options = {}) {
@@ -1647,7 +1646,7 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
     const dispatcher = new Dispatcher({
       registry,
       runtime: {
-        resolveIntent: async (input) => await runtime!.resolveIntent(input),
+        resolveIntake: async (input) => await runtime!.resolveIntake(input),
         run: async (input, options) => {
           runtimeInvocations += 1;
           runtimeInstructions.set(input.sessionScopeId, input.instructions);
@@ -1691,8 +1690,8 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
     const restartedDispatcher = new Dispatcher({
       registry,
       runtime: {
-        resolveIntent: async () => {
-          throw new Error("Runtime intent preview must not run during recovery");
+        resolveIntake: async () => {
+          throw new Error("Runtime intake must not run during recovery");
         },
         run: async () => {
           restartRuntimeInvocations += 1;
@@ -2010,8 +2009,8 @@ async function resumeDoctorProcessRestart(paths: VoxLoomPaths): Promise<void> {
     const dispatcher = new Dispatcher({
       registry,
       runtime: {
-        resolveIntent: async () => {
-          throw new Error("Runtime intent preview must not run after restart");
+        resolveIntake: async () => {
+          throw new Error("Runtime intake must not run after restart");
         },
         run: async () => {
           runtimeInvocations += 1;

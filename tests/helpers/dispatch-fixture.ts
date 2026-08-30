@@ -17,20 +17,20 @@ import {
 import type { OutboundMessage } from "../../src/domain.ts";
 import type {
   GenericRunInput,
-  IntentPreview,
   KnowledgeAnalysisInput,
   RuntimeRunOptions,
   RuntimeRunResult,
 } from "../../src/runtime/runtime-host.ts";
+import type {
+  UnifiedIntakeDecision,
+  UnifiedIntakeInput,
+} from "../../src/intake/intake-model.ts";
 import type { KnowledgeObservation } from "../../src/knowledge/conversation-observer.ts";
 import type {
   CodingTaskExecutionOutcome,
   CodingTaskExecutor,
 } from "../../src/coding/task-scheduler.ts";
-import type {
-  CodingTaskPreparation,
-  CodingTaskPreparationInput,
-} from "../../src/dispatch/task-admission-service.ts";
+import type { CodingTaskBrief } from "../../src/coding/task-model.ts";
 import { Registry } from "../../src/storage/registry.ts";
 import { WorkspaceManager } from "../../src/workspaces/workspace-manager.ts";
 
@@ -39,6 +39,10 @@ const fixtures: Array<{
   registry: Registry;
   workspaceManager: WorkspaceManager;
 }> = [];
+
+type FixtureIntakePreparation =
+  | { status: "ready"; brief: CodingTaskBrief }
+  | { status: "clarification_required"; question: string };
 
 afterEach(() => {
   for (const fixture of fixtures.splice(0)) {
@@ -50,9 +54,8 @@ afterEach(() => {
 
 export class FakeRuntime {
   readonly calls: GenericRunInput[] = [];
-  readonly intentCalls: Array<{ correlationId: string; message: string }> = [];
+  readonly intakeCalls: UnifiedIntakeInput[] = [];
   readonly knowledgeCalls: KnowledgeAnalysisInput[] = [];
-  readonly prepareCalls: CodingTaskPreparationInput[] = [];
   readonly cursors: number[] = [];
   readonly submittedCorrelations = new Set<string>();
   readonly runGates = new Map<string, Promise<void>>();
@@ -63,7 +66,7 @@ export class FakeRuntime {
   intentFailuresRemaining = 0;
   knowledgeFailuresRemaining = 0;
   knowledgeResult: KnowledgeObservation | null = null;
-  preparationResult: CodingTaskPreparation = {
+  preparationResult: FixtureIntakePreparation = {
     status: "ready",
     brief: {
       schemaVersion: "voxloom.coding-task-brief.v1",
@@ -74,7 +77,14 @@ export class FakeRuntime {
     },
   };
   runStatus: RuntimeRunResult["status"] = "completed";
-  intentPreview: Omit<IntentPreview, "correlationId"> = {
+  intakeDecision: UnifiedIntakeDecision | null = null;
+  intentPreview: {
+    selectedCapability: "assistant" | "coding";
+    intent: string;
+    workflow: string;
+    confidence: number;
+    requiresWrite: boolean;
+  } = {
     selectedCapability: "assistant",
     intent: "conversation",
     workflow: "conversation",
@@ -82,16 +92,39 @@ export class FakeRuntime {
     requiresWrite: false,
   };
 
-  async resolveIntent(input: {
-    correlationId: string;
-    message: string;
-  }): Promise<IntentPreview> {
-    this.intentCalls.push(input);
+  async resolveIntake(input: UnifiedIntakeInput): Promise<UnifiedIntakeDecision> {
+    this.intakeCalls.push(input);
     if (this.intentFailuresRemaining > 0) {
       this.intentFailuresRemaining -= 1;
       throw new Error("fixture intent preview failure");
     }
-    return { correlationId: input.correlationId, ...this.intentPreview };
+    if (this.intakeDecision !== null) return this.intakeDecision;
+    if (this.preparationResult.status === "clarification_required") {
+      return {
+        schemaVersion: "voxloom.intake-decision.v1",
+        status: "clarification_required",
+        question: this.preparationResult.question,
+        source: "model",
+      };
+    }
+    if (this.intentPreview.selectedCapability === "assistant") {
+      return {
+        schemaVersion: "voxloom.intake-decision.v1",
+        status: "ready",
+        route: "sync_answer",
+        confidence: this.intentPreview.confidence,
+        source: "model",
+      };
+    }
+    return {
+      schemaVersion: "voxloom.intake-decision.v1",
+      status: "ready",
+      route: "coding_task",
+      confidence: this.intentPreview.confidence,
+      requiresWrite: this.intentPreview.requiresWrite,
+      brief: this.preparationResult.brief,
+      source: "model",
+    };
   }
 
   async analyzeKnowledge(input: KnowledgeAnalysisInput): Promise<KnowledgeObservation | null> {
@@ -101,13 +134,6 @@ export class FakeRuntime {
       throw new Error("fixture knowledge analysis failure");
     }
     return this.knowledgeResult;
-  }
-
-  async prepareCodingTask(
-    input: CodingTaskPreparationInput,
-  ): Promise<CodingTaskPreparation> {
-    this.prepareCalls.push(input);
-    return this.preparationResult;
   }
 
   async run(

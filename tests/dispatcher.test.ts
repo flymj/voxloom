@@ -168,7 +168,7 @@ test("capability routing keeps assistant-only Agents out of intent preview", asy
 
   await new Dispatcher(fixture.dependencies).tick(1_000);
 
-  expect(fixture.runtime.intentCalls).toHaveLength(0);
+  expect(fixture.runtime.intakeCalls).toHaveLength(0);
   expect(fixture.runtime.calls).toHaveLength(1);
   expect(
     fixture.workspaceManager.open(installation).listCodingTasks(),
@@ -209,21 +209,13 @@ test("capability routing admits coding-only work before acknowledging it", async
   await new Dispatcher(fixture.dependencies).tick(1_000);
 
   const tasks = fixture.workspaceManager.open(installation).listCodingTasks();
-  expect(fixture.runtime.intentCalls).toEqual([
-    { correlationId: inboxId, message: "请修改 README 并运行测试" },
-  ]);
+  expect(fixture.runtime.intakeCalls).toHaveLength(1);
+  expect(fixture.runtime.intakeCalls[0]).toMatchObject({
+    correlationId: inboxId,
+    message: "请修改 README 并运行测试",
+    codingWorkspace: { available: true, displayName: "group-a repository" },
+  });
   expect(fixture.runtime.calls).toHaveLength(0);
-  expect(fixture.runtime.prepareCalls).toEqual([
-    {
-      correlationId: `prepare:${inboxId}`,
-      sessionScopeId: `coding-task-prepare:${inboxId}`,
-      workspaceId: installation.workspaceId,
-      instructionRevision: 1,
-      modelId: "fixture:model",
-      workspaceDisplayName: "group-a repository",
-      message: "请修改 README 并运行测试",
-    },
-  ]);
   expect(tasks).toHaveLength(1);
   expect(tasks[0]).toMatchObject({
     sourceInboxId: inboxId,
@@ -266,6 +258,7 @@ test("capability routing admits coding-only work before acknowledging it", async
       .readAfter(0, 10)
       .map((event) => event.eventType),
   ).toEqual([
+    "IntakeDecisionRecorded",
     "CodingTaskAdmitted",
     "CodingAttemptCreated",
     "CodingAttemptQueued",
@@ -278,7 +271,7 @@ test("capability routing admits coding-only work before acknowledging it", async
       .open(installation)
       .domainEvents()
       .loadCheckpoint("coding-registry-schedule-v1"),
-  ).toMatchObject({ globalPosition: 4 });
+  ).toMatchObject({ globalPosition: 5 });
   expect(fixture.registry.count("outbound")).toBe(0);
   expect(fixture.registry.getInbox(inboxId)?.status).toBe("completed");
 });
@@ -322,7 +315,7 @@ test("protocol-v1 admission replay keeps its legacy acknowledgement path", async
   await new Dispatcher(fixture.dependencies).tick(1_000);
 
   expect(task.messageProtocolVersion).toBe(1);
-  expect(fixture.runtime.intentCalls).toHaveLength(0);
+  expect(fixture.runtime.intakeCalls).toHaveLength(0);
   expect(fixture.channel.sent).toHaveLength(1);
   expect(fixture.channel.sent[0]?.message.text).toContain("我的理解：修改 README");
   expect(
@@ -971,7 +964,7 @@ test("a finalized background ACK does not depend on reaction state", async () =>
   ).toMatchObject({ status: "queued" });
 });
 
-test("low-confidence coding intent asks for clarification before task admission", async () => {
+test("low-confidence intake fails closed before task admission", async () => {
   const fixture = makeDispatchFixture();
   const installation = fixture.bind(
     "group-a",
@@ -990,11 +983,11 @@ test("low-confidence coding intent asks for clarification before task admission"
 
   await new Dispatcher(fixture.dependencies).tick(1_000);
 
-  expect(fixture.runtime.prepareCalls).toHaveLength(0);
+  expect(fixture.runtime.intakeCalls).toHaveLength(1);
   expect(
     fixture.workspaceManager.open(installation).listCodingTasks(),
   ).toHaveLength(0);
-  expect(fixture.channel.sent[0]?.message.text).toContain("是否需要我检查并修改代码仓库");
+  expect(fixture.channel.sent[0]?.message.text).toContain("没有顺利完成任务判断");
 });
 
 test("capability routing asks for coding work when a coding-only Agent sees chat", async () => {
@@ -1059,9 +1052,8 @@ test("capability routing lets a dual-capability Agent follow Runtime preview", a
 
   await new Dispatcher(fixture.dependencies).tick(1_000);
 
-  expect(fixture.runtime.intentCalls).toHaveLength(1);
-  expect(fixture.runtime.prepareCalls).toHaveLength(1);
-  expect(fixture.runtime.prepareCalls[0]?.conversationContext).toEqual([
+  expect(fixture.runtime.intakeCalls).toHaveLength(1);
+  expect(fixture.runtime.intakeCalls[0]?.conversationContext).toEqual([
     {
       direction: "inbound",
       actorDisplayName: "User",
@@ -1073,7 +1065,7 @@ test("capability routing lets a dual-capability Agent follow Runtime preview", a
       text: "方案是统一 UI 和 CLI 的路径解析",
     },
   ]);
-  expect(JSON.stringify(fixture.runtime.prepareCalls[0]?.conversationContext))
+  expect(JSON.stringify(fixture.runtime.intakeCalls[0]?.conversationContext))
     .not.toContain("按刚才方案把它改掉");
   expect(fixture.runtime.calls).toHaveLength(0);
   expect(
@@ -1108,7 +1100,7 @@ test("read-only coding task is delegated without giving the main Agent a reposit
   }).tick(1_000);
 
   expect(fixture.runtime.calls).toHaveLength(0);
-  expect(fixture.runtime.prepareCalls).toHaveLength(1);
+  expect(fixture.runtime.intakeCalls).toHaveLength(1);
   expect(fixture.channel.starts).toHaveLength(0);
   const store = fixture.workspaceManager.open(installation);
   expect(store.listCodingTasks()[0]).toMatchObject({
@@ -1265,7 +1257,7 @@ test("an English file-scoped no-change clause does not remove write authority", 
   expect(permission.accessMode).toBe("controlled_write");
 });
 
-test("a repository-named implementation question becomes a background read-only task", async () => {
+test("a model-routed repository implementation question becomes a background read-only task", async () => {
   const fixture = makeDispatchFixture();
   const installation = fixture.bind(
     "voxloom",
@@ -1274,9 +1266,9 @@ test("a repository-named implementation question becomes a background read-only 
     { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
   );
   fixture.runtime.intentPreview = {
-    selectedCapability: "assistant",
-    intent: "conversation",
-    workflow: "conversation",
+    selectedCapability: "coding",
+    intent: "inspect repository",
+    workflow: "plan",
     confidence: 0.88,
     requiresWrite: false,
   };
@@ -1296,7 +1288,7 @@ test("a repository-named implementation question becomes a background read-only 
   await dispatcher.tick(2_000);
 
   expect(fixture.runtime.calls).toHaveLength(0);
-  expect(fixture.runtime.prepareCalls).toHaveLength(2);
+  expect(fixture.runtime.intakeCalls).toHaveLength(2);
   const store = fixture.workspaceManager.open(installation);
   expect(store.listCodingTasks()[0]).toMatchObject({
     executionMode: "background",
@@ -1310,7 +1302,7 @@ test("a repository-named implementation question becomes a background read-only 
   )).toEqual([null, null]);
 });
 
-test("a repository relationship question becomes a background read-only task", async () => {
+test("a model-routed repository relationship question becomes a background read-only task", async () => {
   const fixture = makeDispatchFixture();
   const installation = fixture.bind(
     "voxloom",
@@ -1318,12 +1310,20 @@ test("a repository relationship question becomes a background read-only task", a
     "Answer from evidence",
     { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
   );
-  fixture.runtime.intentPreview = {
-    selectedCapability: "assistant",
-    intent: "conversation",
-    workflow: "conversation",
-    confidence: 0.88,
+  fixture.runtime.intakeDecision = {
+    schemaVersion: "voxloom.intake-decision.v1",
+    status: "ready",
+    route: "coding_task",
+    confidence: 0.96,
     requiresWrite: false,
+    brief: {
+      schemaVersion: "voxloom.coding-task-brief.v1",
+      intention: "理解 VoxLoom 与 Aerie 在代码任务代理中的关系",
+      steps: ["定位两者的集成边界", "追踪任务分发与结果回传路径"],
+      deliverables: ["有源码依据的关系说明"],
+      source: "model",
+    },
+    source: "model",
   };
   fixture.acceptMention(
     "voxloom",
@@ -1334,16 +1334,19 @@ test("a repository relationship question becomes a background read-only task", a
   await new Dispatcher(fixture.dependencies).tick(1_000);
 
   expect(fixture.runtime.calls).toHaveLength(0);
-  expect(fixture.runtime.prepareCalls).toHaveLength(1);
-  expect(
-    fixture.workspaceManager.open(installation).listCodingTasks()[0],
-  ).toMatchObject({
+  expect(fixture.runtime.intakeCalls).toHaveLength(1);
+  const task = fixture.workspaceManager.open(installation).listCodingTasks()[0]!;
+  expect(task).toMatchObject({
     executionMode: "background",
     authoritySnapshot: { requiresWrite: false },
   });
+  expect(task.taskBrief).toEqual(fixture.runtime.intakeDecision.brief);
+  expect(fixture.channel.sent[0]?.message.text).toContain(
+    "我的理解：理解 VoxLoom 与 Aerie 在代码任务代理中的关系",
+  );
 });
 
-test("an English repository alias stays background even when the Agent defaults foreground", async () => {
+test("foreground Agent policy applies after the model routes an English repository question", async () => {
   const fixture = makeDispatchFixture();
   const installation = fixture.bind(
     "flyclaw-runtime",
@@ -1356,9 +1359,9 @@ test("an English repository alias stays background even when the Agent defaults 
     },
   );
   fixture.runtime.intentPreview = {
-    selectedCapability: "assistant",
-    intent: "conversation",
-    workflow: "conversation",
+    selectedCapability: "coding",
+    intent: "inspect repository",
+    workflow: "plan",
     confidence: 0.88,
     requiresWrite: false,
   };
@@ -1371,11 +1374,11 @@ test("an English repository alias stays background even when the Agent defaults 
   await new Dispatcher(fixture.dependencies).tick(1_000);
 
   expect(fixture.runtime.calls).toHaveLength(0);
-  expect(fixture.runtime.prepareCalls).toHaveLength(1);
+  expect(fixture.runtime.intakeCalls).toHaveLength(1);
   expect(
     fixture.workspaceManager.open(installation).listCodingTasks()[0],
   ).toMatchObject({
-    executionMode: "background",
+    executionMode: "foreground",
     authoritySnapshot: { requiresWrite: false },
   });
 });
@@ -1404,7 +1407,7 @@ test("a generic repository-name token does not turn a knowledge question into co
   await new Dispatcher(fixture.dependencies).tick(1_000);
 
   expect(fixture.runtime.calls).toHaveLength(1);
-  expect(fixture.runtime.prepareCalls).toHaveLength(0);
+  expect(fixture.runtime.intakeCalls).toHaveLength(1);
 });
 
 test("an English domain question naming the workspace remains conversation", async () => {
@@ -1431,10 +1434,10 @@ test("an English domain question naming the workspace remains conversation", asy
   await new Dispatcher(fixture.dependencies).tick(1_000);
 
   expect(fixture.runtime.calls).toHaveLength(1);
-  expect(fixture.runtime.prepareCalls).toHaveLength(0);
+  expect(fixture.runtime.intakeCalls).toHaveLength(1);
 });
 
-test("a short repository name routes only when its full display name is present", async () => {
+test("a model-routed short repository question becomes coding", async () => {
   const fixture = makeDispatchFixture();
   const installation = fixture.bind(
     "go",
@@ -1443,9 +1446,9 @@ test("a short repository name routes only when its full display name is present"
     { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
   );
   fixture.runtime.intentPreview = {
-    selectedCapability: "assistant",
-    intent: "conversation",
-    workflow: "conversation",
+    selectedCapability: "coding",
+    intent: "inspect repository",
+    workflow: "plan",
     confidence: 0.88,
     requiresWrite: false,
   };
@@ -1458,7 +1461,7 @@ test("a short repository name routes only when its full display name is present"
   await new Dispatcher(fixture.dependencies).tick(1_000);
 
   expect(fixture.runtime.calls).toHaveLength(0);
-  expect(fixture.runtime.prepareCalls).toHaveLength(1);
+  expect(fixture.runtime.intakeCalls).toHaveLength(1);
   expect(
     fixture.workspaceManager.open(installation).listCodingTasks()[0],
   ).toMatchObject({ executionMode: "background" });
@@ -1543,7 +1546,7 @@ test("repository inspection never falls back to a foreground Runtime code-eviden
   await new Dispatcher(fixture.dependencies).tick(1_000);
 
   expect(fixture.runtime.calls).toHaveLength(0);
-  expect(fixture.runtime.prepareCalls).toHaveLength(1);
+  expect(fixture.runtime.intakeCalls).toHaveLength(1);
   expect(
     fixture.workspaceManager.open(installation).listCodingTasks(),
   ).toHaveLength(1);
@@ -1602,7 +1605,7 @@ test("a CodingTask outcome is available to the main Agent when the user asks why
     .toHaveLength(2);
 });
 
-test("capability routing retries preview failure without write authority or task", async () => {
+test("capability routing closes a failed intake visibly without write authority or task", async () => {
   const fixture = makeDispatchFixture();
   const installation = fixture.bind(
     "group-a",
@@ -1615,8 +1618,15 @@ test("capability routing retries preview failure without write authority or task
 
   await new Dispatcher(fixture.dependencies).tick(1_000);
 
-  expect(fixture.registry.getInbox(inboxId)?.status).toBe("retry");
+  expect(fixture.registry.getInbox(inboxId)?.status).toBe("completed");
   expect(fixture.runtime.calls).toHaveLength(0);
+  expect(fixture.channel.sent[0]?.message.text).toContain("没有顺利完成任务判断");
+  expect(
+    fixture.workspaceManager.open(installation).domainEvents().readAggregate(
+      "intake",
+      `intake:${inboxId}`,
+    )[0],
+  ).toMatchObject({ eventType: "IntakeDecisionFailed" });
   expect(
     fixture.workspaceManager.open(installation).listCodingTasks(),
   ).toHaveLength(0);

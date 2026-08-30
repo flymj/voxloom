@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { intentResolution, llmGateway } from "@aerie/agent-core";
 
 import { resolvePaths } from "../src/config/paths.ts";
+import { IntakeContractError } from "../src/intake/intake-model.ts";
 import {
   codingTaskRequestedCapabilities,
   mapRuntimeRunStatus,
@@ -35,58 +36,6 @@ test("run status mapping keeps partial distinct instead of flattening to failed"
   expect(mapRuntimeRunStatus("failed")).toBe("failed");
   expect(mapRuntimeRunStatus("cancelled")).toBe("failed");
   expect(mapRuntimeRunStatus("")).toBe("failed");
-});
-
-test("coding task preparation uses a read-only bounded Runtime envelope", async () => {
-  const calls: GenericRunInput[] = [];
-  const host = Object.create(RuntimeHost.prototype) as RuntimeHost;
-  Object.defineProperty(host, "run", {
-    value: async (input: GenericRunInput) => {
-      calls.push(input);
-      return {
-        correlationId: input.correlationId,
-        runtimeSessionId: "session-prepare",
-        runtimeRunId: "run-prepare",
-        status: "completed" as const,
-        resultText: JSON.stringify({
-          status: "ready",
-          brief: {
-            schemaVersion: "voxloom.coding-task-brief.v1",
-            intention: "修复登录错误",
-            steps: ["检查登录路径", "实现并验证修复"],
-            deliverables: ["Pull Request"],
-            source: "model",
-          },
-        }),
-        errorText: "",
-      };
-    },
-  });
-
-  expect(
-    await host.prepareCodingTask({
-      correlationId: "prepare:inbox-1",
-      sessionScopeId: "coding-task-prepare:inbox-1",
-      workspaceId: "workspace-1",
-      instructionRevision: 2,
-      modelId: "fixture:model",
-      workspaceDisplayName: "VoxLoom",
-      message: "请修复登录错误并提交 PR",
-    }),
-  ).toMatchObject({ status: "ready" });
-  expect(calls).toHaveLength(1);
-  expect(calls[0]).toMatchObject({
-    correlationId: "prepare:inbox-1",
-    sessionScopeId: "coding-task-prepare:inbox-1",
-    workspaceId: "workspace-1",
-    instructionRevision: 2,
-    requestedCapabilities: ["read"],
-    modelId: "fixture:model",
-    intentMode: "fast",
-  });
-  expect(calls[0]?.repositoryRoot).toBeUndefined();
-  expect(calls[0]?.instructions).toHaveLength(1);
-  expect(calls[0]?.instructions[0]).not.toContain("Build and verify");
 });
 
 test("unified intake resolves route and coding brief in one read-only Runtime call", async () => {
@@ -146,7 +95,7 @@ test("unified intake resolves route and coding brief in one read-only Runtime ca
   expect(calls[0]?.message).not.toContain("repositoryRoot");
 });
 
-test("invalid Runtime projections carry a deterministic structured error", async () => {
+test("invalid unified intake projections carry a deterministic contract error", async () => {
   const host = Object.create(RuntimeHost.prototype) as RuntimeHost;
   Object.defineProperty(host, "run", {
     value: async () => ({
@@ -161,24 +110,21 @@ test("invalid Runtime projections carry a deterministic structured error", async
 
   let caught: unknown = null;
   try {
-    await host.prepareCodingTask({
-      correlationId: "prepare:invalid",
-      sessionScopeId: "coding-task-prepare:invalid",
+    await host.resolveIntake({
+      correlationId: "intake:invalid",
+      sessionScopeId: "intake:invalid",
       workspaceId: "workspace-1",
       instructionRevision: 1,
       modelId: "fixture:model",
-      workspaceDisplayName: "VoxLoom",
       message: "解释实现",
+      capabilityPacks: ["assistant", "coding"],
+      codingWorkspace: { available: true, displayName: "VoxLoom" },
     });
   } catch (error) {
     caught = error;
   }
 
-  expect(caught).toBeInstanceOf(RuntimeHostError);
-  expect(caught).toMatchObject({
-    code: "runtime_contract_invalid",
-    retryable: false,
-  });
+  expect(caught).toBeInstanceOf(IntakeContractError);
 });
 
 const processLifetimeRoots: string[] = [];
@@ -579,27 +525,6 @@ test(
           ),
       ).toBe(true);
       expect(registry.getRuntimeSession("coding-task:task-1")).not.toBeNull();
-
-      expect(
-        await host.resolveIntent({
-          correlationId: "preview-1",
-          message: "请修改 README 并运行测试",
-        }),
-      ).toMatchObject({
-        selectedCapability: "coding",
-        workflow: "implement",
-        requiresWrite: true,
-      });
-      expect(
-        await host.resolveIntent({
-          correlationId: "preview-2",
-          message: "你好",
-        }),
-      ).toMatchObject({
-        selectedCapability: "assistant",
-        workflow: "conversation",
-        requiresWrite: false,
-      });
 
       const replacedAuthority = await host.run({
         correlationId: "event-mismatch",

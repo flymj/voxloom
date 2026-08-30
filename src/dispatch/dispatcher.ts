@@ -8,10 +8,10 @@ import {
 import {
   RuntimeHostError,
   type GenericRunInput,
-  type IntentPreview,
   type RuntimeRunOptions,
   type RuntimeRunResult,
 } from "../runtime/runtime-host.ts";
+import type { UnifiedIntakePort } from "../intake/intake-model.ts";
 import {
   type CodingTaskScheduleRecord,
   type InboxRecord,
@@ -39,10 +39,6 @@ import { CodingDeliveryCommandService } from "../coding/delivery-command-service
 import type { CodingTaskExecutor } from "../coding/task-scheduler.ts";
 import type { CodingTaskRecord } from "../coding/task-model.ts";
 import { IntakeRouter } from "./intake-router.ts";
-import type {
-  CodingTaskPreparation,
-  CodingTaskPreparationInput,
-} from "./task-admission-service.ts";
 import { renderCodingTaskAcknowledgement } from "./task-admission-service.ts";
 import { PublicPathPolicy } from "../presentation/public-path-policy.ts";
 import {
@@ -59,14 +55,7 @@ const STREAMING_SETUP_HINT =
 const SETUP_HINT_WINDOW_MS = 24 * 60 * 60 * 1_000;
 const DEFAULT_POLL_MS = 250;
 
-export interface RuntimePort {
-  resolveIntent(input: {
-    correlationId: string;
-    message: string;
-  }): Promise<IntentPreview>;
-  prepareCodingTask?(
-    input: CodingTaskPreparationInput,
-  ): Promise<CodingTaskPreparation>;
+export interface RuntimePort extends UnifiedIntakePort {
   run(
     input: GenericRunInput,
     options?: RuntimeRunOptions,
@@ -202,17 +191,7 @@ export class Dispatcher {
       ? null
       : new IntakeRouter(
             dependencies.registry,
-            {
-              resolveIntent: async (input) =>
-                await dependencies.runtime.resolveIntent(input),
-              prepareCodingTask: async (input) => {
-                const prepare = dependencies.runtime.prepareCodingTask;
-                if (prepare === undefined) {
-                  throw new Error("Runtime does not support coding task preparation");
-                }
-                return await prepare.call(dependencies.runtime, input);
-              },
-            },
+            dependencies.runtime,
             this.#codingTasks,
             { workerId: dependencies.workerId, leaseMs: dependencies.leaseMs },
             {
@@ -525,10 +504,14 @@ export class Dispatcher {
         if (this.#intake === null) {
           throw new Error("coding-capable intake requires installation workspaces");
         }
+        if (workspace === undefined) {
+          throw new Error("coding-capable intake requires an installation workspace");
+        }
         const route = await this.#intake.route({
           installation,
           inbox,
           agent,
+          workspace,
           now,
           ...(workspace === undefined
             ? {}
