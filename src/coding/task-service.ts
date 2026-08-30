@@ -40,6 +40,9 @@ import {
   verifyWaitingPromptAnchor,
 } from "./task-lineage.ts";
 
+const EXPLICIT_PRIOR_RESULT_REFERENCE =
+  /(?:刚才|前面|前序|之前(?:的)?(?:结果|分析|任务|代码)|上一个(?:结果|任务)|上述(?:结果|分析)|基于(?:刚才|前面|前序|之前|上述)|\b(?:previous|prior|earlier|above|last)\s+(?:result|analysis|task|answer)\b)/iu;
+
 export interface CodingTaskSchedulePort {
   getCodingWorkspace?(codingWorkspaceId: string): CodingWorkspaceDefinition | null;
   ensureCodingTaskSchedule(input: {
@@ -163,6 +166,36 @@ export class CodingTaskService {
       knownSecrets?: () => readonly string[];
     } = { executorKind: "runtime", executorIdentity: "" },
   ) {}
+
+  referenceResultIdsForMessage(
+    installation: ConversationInstallation,
+    message: string,
+  ): string[] {
+    const store = this.workspaces.open(installation);
+    const candidates = store.listLogicalCodingTasks()
+      .flatMap((task) => store.listCodingTaskAttempts(task.taskId)
+        .filter((attempt) => attempt.status === "completed" && attempt.resultId !== null)
+        .map((attempt) => {
+          const result = store.getCodingTaskResult(attempt.resultId!);
+          return result === null ? null : { taskId: task.taskId, result };
+        }))
+      .filter((candidate): candidate is NonNullable<typeof candidate> =>
+        candidate !== null
+      )
+      .sort((left, right) =>
+        right.result.createdAt - left.result.createdAt ||
+        right.result.resultId.localeCompare(left.result.resultId)
+      );
+    const explicitIds = candidates
+      .filter((candidate) =>
+        message.includes(candidate.taskId) || message.includes(candidate.result.resultId)
+      )
+      .map((candidate) => candidate.result.resultId);
+    if (explicitIds.length > 0) return explicitIds.slice(0, 8);
+    return EXPLICIT_PRIOR_RESULT_REFERENCE.test(message) && candidates[0] !== undefined
+      ? [candidates[0].result.resultId]
+      : [];
+  }
 
   admit(input: {
     installation: ConversationInstallation;

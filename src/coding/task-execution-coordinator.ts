@@ -15,7 +15,7 @@ import {
   retainCodingTaskContext,
   retainCodingTaskResultContext,
 } from "./task-context.ts";
-import { canonicalDigest } from "./canonical-digest.ts";
+import { canonicalDigest, sha256Text } from "./canonical-digest.ts";
 import {
   createCodingTaskResult,
   resultId,
@@ -410,8 +410,8 @@ function persistDurableAttemptOutcome(input: {
     errorText,
     missingEvidence: [],
     facts: [],
-    evidence: [],
-    artifacts: [],
+    evidence: input.outcome.evidence ?? [],
+    artifacts: input.outcome.artifacts ?? [],
   });
   const current = input.store.getCodingTaskAttempt(input.attempt.attemptId);
   if (current === null) throw new Error("coding task attempt disappeared");
@@ -420,10 +420,38 @@ function persistDurableAttemptOutcome(input: {
   );
   if (permission === null) throw new Error("coding task attempt authority disappeared");
   if (reduction.status === "completed") {
+    const requestedWrite = permission.accessMode === "controlled_write";
+    const closureArtifacts = [...reduction.result.artifacts];
+    const closureGaps = [...reduction.result.gaps];
+    if (!requestedWrite && !closureArtifacts.some((artifact) =>
+      artifact.kind === "comment" || artifact.kind === "report"
+    )) {
+      closureArtifacts.push({
+        kind: "comment",
+        label: "代码审阅结论",
+        reference: `result:${resultId(current.attemptId)}`,
+        digest: sha256Text(resultText),
+      });
+    }
+    if (requestedWrite && !closureArtifacts.some((artifact) =>
+      artifact.kind === "patch" ||
+      artifact.kind === "commit" ||
+      artifact.kind === "pull_request"
+    )) {
+      closureGaps.push("未提供 Patch、Commit 或 PR 产物");
+    }
+    if (requestedWrite && reduction.result.evidence.length === 0) {
+      closureGaps.push("未提供结构化验证证据");
+    }
     const result = createCodingTaskResult({
       resultId: resultId(current.attemptId),
       attemptId: current.attemptId,
-      draft: reduction.result,
+      draft: {
+        ...reduction.result,
+        quality: closureGaps.length === 0 ? "complete" : "with_gaps",
+        artifacts: closureArtifacts,
+        gaps: [...new Set(closureGaps)],
+      },
       createdAt: input.outcome.completedAt,
     });
     const completed = input.store.publishCodingAttemptResult({

@@ -256,6 +256,10 @@ export class IntakeRouter {
     const taskAgent = repositoryQuestion && agent.codingExecutionMode === "foreground"
       ? { ...agent, codingExecutionMode: "background" as const }
       : agent;
+    const referenceResultIds = this.codingTasks.referenceResultIdsForMessage(
+      installation,
+      inbox.event.text,
+    );
     let admitted = this.codingTasks.admitForIntake({
       installation,
       inbox,
@@ -266,6 +270,7 @@ export class IntakeRouter {
       workerId: this.worker.workerId,
       leaseMs: this.worker.leaseMs,
       requiresWrite: effectivePreview.requiresWrite,
+      ...(referenceResultIds.length === 0 ? {} : { referenceResultIds }),
       admittedAt: now,
     });
     let message = taskAgent.codingExecutionMode === "foreground"

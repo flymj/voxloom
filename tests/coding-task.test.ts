@@ -1593,6 +1593,19 @@ test("fans coding work through one Runtime parent and persists isolated children
   ]);
   const durableAttempt = value.workspaces.open(value.installation)
     .getCodingTaskAttempt(`${task.taskId}:attempt:1`)!;
+  const durableResult = value.workspaces.open(value.installation)
+    .getCodingTaskResult(durableAttempt.resultId!)!;
+  expect(durableResult).toMatchObject({
+    quality: "complete",
+    evidence: [expect.objectContaining({
+      kind: "commit",
+      locator: "abc1234",
+    })],
+    artifacts: expect.arrayContaining([
+      expect.objectContaining({ kind: "commit", reference: "abc1234" }),
+      expect.objectContaining({ kind: "other", reference: "codex/task-1" }),
+    ]),
+  });
   expect(value.workspaces.open(value.installation)
     .listCodingExecutionRuns(durableAttempt.attemptId)).toEqual([
       expect.objectContaining({
@@ -1742,6 +1755,10 @@ test("a usable executor partial completes the immutable attempt with gaps", asyn
     quality: "with_gaps",
     summary: "已经定位主流程，但缺少一处源码证据。",
     gaps: ["required goal obligations remain unsatisfied"],
+    artifacts: [expect.objectContaining({
+      kind: "comment",
+      label: "代码审阅结论",
+    })],
   });
   expect(value.registry.getCodingAttemptSchedule(attempt.attemptId)).toMatchObject({
     status: "completed",
@@ -1892,6 +1909,140 @@ test("a usable executor partial completes the immutable attempt with gaps", asyn
     lastError: "recipient unavailable",
   });
   expect(store.getCodingTaskAttempt(attempt.attemptId)).toEqual(immutableAttempt);
+});
+
+test("a write result without a code artifact completes with explicit closure gaps", async () => {
+  const value = fixture("group-write-closure-gaps");
+  const task = new CodingTaskService(value.registry, value.workspaces).admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    requiresWrite: true,
+    admittedAt: 20,
+  });
+  const scheduler = new CodingTaskScheduler({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    workerId: "scheduler-write-closure-gaps",
+    leaseMs: 1_000,
+    executor: {
+      async execute() {
+        return {
+          status: "completed",
+          resultText: "实现过程结束，但执行器没有返回代码产物。",
+          errorText: "",
+          publicSummary: "实现过程结束，但执行器没有返回代码产物。",
+          integrationState: "completed",
+          completedAt: 30,
+        };
+      },
+    },
+  });
+
+  await scheduler.tick(25);
+  await scheduler.stop();
+
+  const store = value.workspaces.open(value.installation);
+  const logical = store.getLogicalCodingTask(task.taskId)!;
+  const attempt = store.getCodingTaskAttempt(logical.latestAttemptId)!;
+  const result = store.getCodingTaskResult(attempt.resultId!)!;
+  expect(attempt.status).toBe("completed");
+  expect(result).toMatchObject({
+    quality: "with_gaps",
+    gaps: [
+      "未提供 Patch、Commit 或 PR 产物",
+      "未提供结构化验证证据",
+    ],
+    evidence: [],
+    artifacts: [],
+  });
+});
+
+test("an explicit prior-result follow-up creates a new referenced task", async () => {
+  const value = fixture("group-reference-follow-up");
+  const service = new CodingTaskService(value.registry, value.workspaces);
+  const first = service.admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    requiresWrite: false,
+    admittedAt: 20,
+  });
+  const scheduler = new CodingTaskScheduler({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    workerId: "reference-follow-up-worker",
+    leaseMs: 1_000,
+    executor: {
+      async execute() {
+        return {
+          status: "completed",
+          resultText: "前序架构分析结果",
+          errorText: "",
+          publicSummary: "前序架构分析结果",
+          integrationState: "completed",
+          completedAt: 30,
+        };
+      },
+    },
+  });
+  await scheduler.tick(25);
+  await scheduler.stop();
+  const store = value.workspaces.open(value.installation);
+  const firstLogical = store.getLogicalCodingTask(first.taskId)!;
+  const firstAttempt = store.getCodingTaskAttempt(firstLogical.latestAttemptId)!;
+  const firstResult = store.getCodingTaskResult(firstAttempt.resultId!)!;
+
+  expect(service.referenceResultIdsForMessage(
+    value.installation,
+    "基于刚才的分析，再检查另一条调用链",
+  )).toEqual([firstResult.resultId]);
+  expect(service.referenceResultIdsForMessage(
+    value.installation,
+    "检查一个全新的模块",
+  )).toEqual([]);
+
+  const accepted = value.registry.acceptEvent({
+    provider: "dingtalk",
+    connectionId: "c1",
+    transportEventId: "event-reference-follow-up-2",
+    conversationId: "group-reference-follow-up",
+    conversationKind: "group",
+    conversationTitle: "group-reference-follow-up",
+    senderId: "staff-group-reference-follow-up",
+    senderDisplayName: "User group-reference-follow-up",
+    mentioned: true,
+    messageType: "text",
+    text: "基于刚才的分析，再检查另一条调用链",
+    occurredAt: 40,
+    receivedAt: 41,
+  });
+  const second = service.admit({
+    installation: value.installation,
+    inbox: value.registry.getInbox(accepted.inboxId)!,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    requiresWrite: false,
+    referenceResultIds: [firstResult.resultId],
+    admittedAt: 42,
+  });
+  const secondLogical = store.getLogicalCodingTask(second.taskId)!;
+  const secondAttempt = store.getCodingTaskAttempt(secondLogical.latestAttemptId)!;
+  const secondSpec = store.getCodingTaskSpec(secondAttempt.taskSpecId)!;
+  expect(second.taskId).not.toBe(first.taskId);
+  expect(secondAttempt.continuesAttemptId).toBeNull();
+  expect(secondAttempt.permissionSnapshotId).not.toBe(
+    firstAttempt.permissionSnapshotId,
+  );
+  expect(secondSpec.references).toEqual([
+    expect.objectContaining({
+      taskId: first.taskId,
+      resultId: firstResult.resultId,
+      resultDigest: firstResult.resultDigest,
+    }),
+  ]);
 });
 
 test("Aerie executor identity and waiting task remain durable until explicit resume", async () => {

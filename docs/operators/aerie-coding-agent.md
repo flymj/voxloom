@@ -106,6 +106,10 @@ on the same logical task. It snapshots authority again; neither references nor
 continuation inherit a prior permission grant. Cancellation targets the active
 Aerie run and is idempotent.
 
+Explicit phrases such as “基于刚才的结果” select the latest completed result as
+a reference while still creating a new logical task. Topic similarity alone does
+not create a reference or continue an earlier attempt.
+
 Delivery is independently retryable. A direct result card carries its own
 delivery response ID, links feedback to the exact attempt/result, and may enter
 `dead_letter` without changing a completed result. Positive feedback becomes a

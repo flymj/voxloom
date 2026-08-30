@@ -13,6 +13,10 @@ import {
 } from "./notification-service.ts";
 import { CodingTaskExecutionCoordinator } from "./task-execution-coordinator.ts";
 import type { CodingTaskRecord } from "./task-model.ts";
+import type {
+  CodingArtifact,
+  CodingEvidence,
+} from "./task-attempt-model.ts";
 
 const DEFAULT_POLL_MS = 250;
 
@@ -23,6 +27,8 @@ export interface CodingTaskExecutionOutcome {
   resultText: string;
   errorText: string;
   publicSummary?: string;
+  evidence?: CodingEvidence[];
+  artifacts?: CodingArtifact[];
   integrationState: CodingTaskRecord["integrationState"];
   completedAt: number;
   resumeId?: string;

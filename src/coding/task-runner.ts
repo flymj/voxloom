@@ -18,7 +18,11 @@ import type {
 } from "../runtime/coding-task-runtime.ts";
 import { ACTIVATION_RESEND_REQUIRED } from "../runtime/coding-task-runtime.ts";
 import { canonicalDigest } from "./canonical-digest.ts";
-import type { CodingExecutionStatus } from "./task-attempt-model.ts";
+import type {
+  CodingArtifact,
+  CodingEvidence,
+  CodingExecutionStatus,
+} from "./task-attempt-model.ts";
 
 export type {
   CodingRuntimePort,
@@ -496,11 +500,14 @@ export class TaskRunner implements CodingTaskExecutor {
       integration.children,
       publicPolicy,
     );
+    const closure = integrationClosure(integration.children, publicPolicy);
     return {
       status: "completed",
       resultText: result.resultText,
       errorText: "",
       publicSummary: integratedPublicSummary,
+      evidence: closure.evidence,
+      artifacts: closure.artifacts,
       integrationState: "completed",
       completedAt: this.#now(),
       childRuntimeRunIds: result.childRuns.map((child) => child.runtimeRunId),
@@ -514,6 +521,51 @@ export class TaskRunner implements CodingTaskExecutor {
       operationId: `voxloom:${input.task.taskId}:cancel`,
     });
   }
+}
+
+function integrationClosure(
+  children: ReadonlyArray<{ receipt: Record<string, unknown> }>,
+  policy: PublicPathPolicy,
+): { evidence: CodingEvidence[]; artifacts: CodingArtifact[] } {
+  const evidence: CodingEvidence[] = [];
+  const artifacts: CodingArtifact[] = [];
+  const seen = new Set<string>();
+  for (const child of children) {
+    const integration = recordValue(child.receipt["integration"]);
+    const status = String(integration?.["status"] ?? "").toLowerCase();
+    if (status !== "merged" && status !== "committed") continue;
+    const commit = ["commit", "mergedHead", "merged_head"]
+      .map((key) => String(integration?.[key] ?? "").trim())
+      .find((value) => /^[0-9a-f]{7,64}$/iu.test(value));
+    if (commit !== undefined && !seen.has(`commit:${commit}`)) {
+      seen.add(`commit:${commit}`);
+      const commitDigest = digest(commit);
+      evidence.push({
+        kind: "commit",
+        label: "已验证的集成提交",
+        locator: commit,
+        digest: commitDigest,
+      });
+      artifacts.push({
+        kind: "commit",
+        label: "集成提交",
+        reference: commit,
+        digest: commitDigest,
+      });
+    }
+    const branch = String(child.receipt["branch"] ?? "").trim();
+    if (isSafeGitRef(branch) && !seen.has(`branch:${branch}`)) {
+      seen.add(`branch:${branch}`);
+      const publicBranch = policy.sanitize(branch);
+      artifacts.push({
+        kind: "other",
+        label: "集成分支",
+        reference: publicBranch,
+        digest: digest(publicBranch),
+      });
+    }
+  }
+  return { evidence, artifacts };
 }
 
 function appendIntegrationArtifacts(
