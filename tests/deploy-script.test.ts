@@ -52,3 +52,10 @@ test("deployment rejects effective registry configuration drift across restart",
   expect(restart).toBeGreaterThan(capture);
   expect(verify).toBeGreaterThan(restart);
 });
+
+test("deployment rejects intake event or projection incompatibility", () => {
+  expect(script).toContain('intake?.eventSchemaSupport !== "ready"');
+  expect(script).toContain('intake?.projection?.lag !== 0');
+  expect(script).toContain('item.intakeProjection?.lag !== 0');
+  expect(script).toContain("intake projection gate failed");
+});

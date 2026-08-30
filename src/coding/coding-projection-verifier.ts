@@ -4,6 +4,7 @@ import { join } from "node:path";
 
 import type { AggregateAppend, DomainEventEnvelope } from "../events/domain-event.ts";
 import { WorkspaceStore } from "../workspaces/workspace-store.ts";
+import { intakeEventProjector } from "../intake/intake-events.ts";
 import { codingEventProjector } from "./coding-projection.ts";
 
 export interface CodingProjectionVerification {
@@ -13,6 +14,13 @@ export interface CodingProjectionVerification {
   shadowPosition: number;
   liveDigest: string;
   shadowDigest: string;
+  intakeProjection: {
+    livePosition: number;
+    shadowPosition: number;
+    liveDigest: string;
+    shadowDigest: string;
+    matches: boolean;
+  };
   matches: boolean;
 }
 
@@ -87,9 +95,11 @@ export function verifyCodingProjection(
 ): CodingProjectionVerification {
   const identity = source.identity();
   source.projectionRunner().catchUp(codingEventProjector);
+  const intakeLive = source.projectionRunner().catchUp(intakeEventProjector);
   const allEvents = readAllEvents(source);
   const livePosition = allEvents.at(-1)?.globalPosition ?? 0;
   const liveDigest = source.projectionDigest(codingEventProjector);
+  const liveIntakeDigest = source.projectionDigest(intakeEventProjector);
   const root = mkdtempSync(join(tmpdir(), "voxloom-coding-shadow-"));
   let shadow: WorkspaceStore | null = null;
   try {
@@ -101,7 +111,14 @@ export function verifyCodingProjection(
     });
     replayIntoShadow(allEvents, shadow);
     const caughtUp = shadow.projectionRunner().catchUp(codingEventProjector);
+    const intakeCaughtUp = shadow.projectionRunner().catchUp(intakeEventProjector);
     const shadowDigest = shadow.projectionDigest(codingEventProjector);
+    const shadowIntakeDigest = shadow.projectionDigest(intakeEventProjector);
+    const codingMatches = livePosition === caughtUp.position && liveDigest === shadowDigest;
+    const intakeMatches =
+      livePosition === intakeLive.position &&
+      livePosition === intakeCaughtUp.position &&
+      liveIntakeDigest === shadowIntakeDigest;
     return {
       schemaVersion: "voxloom.coding-projection-verification.v1",
       installationId: identity.installationId,
@@ -109,7 +126,14 @@ export function verifyCodingProjection(
       shadowPosition: caughtUp.position,
       liveDigest,
       shadowDigest,
-      matches: livePosition === caughtUp.position && liveDigest === shadowDigest,
+      intakeProjection: {
+        livePosition: intakeLive.position,
+        shadowPosition: intakeCaughtUp.position,
+        liveDigest: liveIntakeDigest,
+        shadowDigest: shadowIntakeDigest,
+        matches: intakeMatches,
+      },
+      matches: codingMatches && intakeMatches,
     };
   } finally {
     shadow?.close();

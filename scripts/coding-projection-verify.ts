@@ -2,6 +2,7 @@
 import { CodingEventImporter } from "../src/coding/coding-event-import.ts";
 import { codingEventProjector } from "../src/coding/coding-projection.ts";
 import { verifyCodingProjection } from "../src/coding/coding-projection-verifier.ts";
+import { intakeEventProjector } from "../src/intake/intake-events.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { Registry } from "../src/storage/registry.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
@@ -32,6 +33,7 @@ try {
     const projection = verifyCodingProjection(store);
     const checkpoint = store.domainEvents().loadCheckpoint(codingEventProjector.name);
     const latestPosition = store.domainEvents().latestPosition();
+    const intakeCheckpoint = store.domainEvents().loadCheckpoint(intakeEventProjector.name);
     return {
       importedTaskCount: imported.filter((item) =>
         store.domainEvents().readCommand(`legacy-import:${item.taskId}`).length > 0
@@ -40,12 +42,22 @@ try {
       checkpointPosition: checkpoint?.globalPosition ?? 0,
       lag: Math.max(0, latestPosition - (checkpoint?.globalPosition ?? 0)),
       ...projection,
+      intakeProjection: {
+        ...projection.intakeProjection,
+        checkpointPosition: intakeCheckpoint?.globalPosition ?? 0,
+        lag: Math.max(0, latestPosition - (intakeCheckpoint?.globalPosition ?? 0)),
+      },
     };
   });
   const result = {
     schemaVersion: "voxloom.coding-projection-release-gate.v1",
     installationCount: installations.length,
-    matches: reports.every((report) => report.matches && report.lag === 0),
+    matches: reports.every((report) =>
+      report.matches &&
+      report.lag === 0 &&
+      report.intakeProjection.lag === 0 &&
+      report.intakeProjection.matches
+    ),
     reports,
   };
   process.stdout.write(`${json ? JSON.stringify(result) : JSON.stringify(result, null, 2)}\n`);

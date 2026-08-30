@@ -8,6 +8,8 @@ import {
   IntakeDecisionCommandService,
 } from "../src/intake/intake-events.ts";
 import type { UnifiedIntakeDecision } from "../src/intake/intake-model.ts";
+import { rebuildIntakeTelemetry } from "../src/intake/intake-telemetry.ts";
+import type { DomainEventEnvelope } from "../src/events/domain-event.ts";
 import { WorkspaceStore } from "../src/workspaces/workspace-store.ts";
 
 const roots: string[] = [];
@@ -141,5 +143,50 @@ describe("intake decision events", () => {
     expect(store.domainEvents().readAggregate("intake", "intake:inbox-3"))
       .toHaveLength(3);
     store.close();
+  });
+
+  test("rebuilds telemetry without retaining prompts or paths", () => {
+    const handling = [
+      "sync_answer",
+      "async_coding",
+      "foreground_coding",
+      "clarification",
+    ] as const;
+    const rawEvents: Array<Record<string, unknown>> = handling.map((effectiveHandling, index) => ({
+      aggregateType: "intake",
+      eventSchemaVersion: 1,
+      eventType: "IntakeDecisionRecorded",
+      payload: {
+        effectiveHandling,
+        latencyMs: index === 3 ? 900 : 100 + index,
+      },
+    }));
+    rawEvents.push({
+      aggregateType: "intake",
+      eventSchemaVersion: 1,
+      eventType: "IntakeDecisionFailed",
+      payload: { failureClass: "runtime_failed", latencyMs: 400 },
+    }, {
+      aggregateType: "intake",
+      eventSchemaVersion: 1,
+      eventType: "IntakeDecisionReplayed",
+      payload: { inboxAttemptNumber: 2 },
+    });
+    const events = rawEvents as unknown as DomainEventEnvelope[];
+
+    const telemetry = rebuildIntakeTelemetry(events);
+    expect(telemetry).toEqual({
+      schemaVersion: "voxloom.intake-routing-telemetry.v1",
+      recordedCount: 5,
+      syncAnswerCount: 1,
+      asyncCodingCount: 1,
+      foregroundCodingCount: 1,
+      clarificationCount: 1,
+      failedCount: 1,
+      replayCount: 1,
+      latencyMs: { count: 5, maximum: 900 },
+    });
+    expect(JSON.stringify(telemetry)).not.toContain("/Users/private");
+    expect(JSON.stringify(telemetry)).not.toContain("original prompt");
   });
 });

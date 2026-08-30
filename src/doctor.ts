@@ -30,11 +30,20 @@ import type {
 import { resolvePaths, type VoxLoomPaths } from "./config/paths.ts";
 import { Dispatcher } from "./dispatch/dispatcher.ts";
 import type { OutboundMessage } from "./domain.ts";
+import type { DomainEventEnvelope } from "./events/domain-event.ts";
 import { CodingTaskService } from "./coding/task-service.ts";
 import { canonicalDigest } from "./coding/canonical-digest.ts";
 import { CODING_EVENT_TYPES } from "./coding/coding-events.ts";
 import { codingEventProjector } from "./coding/coding-projection.ts";
 import { verifyCodingProjection } from "./coding/coding-projection-verifier.ts";
+import {
+  INTAKE_EVENT_TYPES,
+  intakeEventProjector,
+} from "./intake/intake-events.ts";
+import {
+  rebuildIntakeTelemetry,
+  type IntakeRoutingTelemetry,
+} from "./intake/intake-telemetry.ts";
 import { CodingTaskScheduler } from "./coding/task-scheduler.ts";
 import { TaskRunner, type CodingRuntimePort } from "./coding/task-runner.ts";
 import { IntegrationCoordinator } from "./coding/integration-coordinator.ts";
@@ -101,6 +110,18 @@ export interface CodingProtocolReleaseDiagnostics {
   aerieContractCompatible: boolean;
 }
 
+export interface IntakeRoutingDiagnostics {
+  eventSchemaSupport: "ready" | "failed";
+  unsupportedEventCount: number;
+  projection: {
+    latestPosition: number;
+    checkpointPosition: number;
+    lag: number;
+    divergenceCount: number;
+  };
+  telemetry: IntakeRoutingTelemetry;
+}
+
 export interface DoctorReport {
   ok: boolean;
   binaryMode: string;
@@ -114,6 +135,7 @@ export interface DoctorReport {
   workspaceSummary: WorkspaceSummary;
   codingTaskDiagnostics: CodingTaskDiagnostics;
   codingProtocolRelease: CodingProtocolReleaseDiagnostics;
+  intakeRouting: IntakeRoutingDiagnostics;
   codingExecutor: AerieReadinessReport;
   runtime: RuntimeIdentity | { unavailable: true };
   voxloomSourceRevision: string;
@@ -474,8 +496,11 @@ export function inspectCodingProtocolRelease(
         const page = store.domainEvents().readAfter(position, 500);
         if (page.length === 0) break;
         unsupportedEventCount += page.filter((event) =>
-          event.eventSchemaVersion !== 1 ||
-          !CODING_EVENT_TYPES.has(event.eventType as never)
+          event.aggregateType !== "intake" &&
+          (
+            event.eventSchemaVersion !== 1 ||
+            !CODING_EVENT_TYPES.has(event.eventType as never)
+          )
         ).length;
         position = page.at(-1)!.globalPosition;
       }
@@ -531,6 +556,65 @@ export function inspectCodingProtocolRelease(
       ? "verified"
       : "failed",
     providerPresentationViolationCount,
+    issues,
+  };
+}
+
+export function inspectIntakeRouting(
+  paths: VoxLoomPaths,
+  registry: Registry,
+): IntakeRoutingDiagnostics & { issues: string[] } {
+  const manager = new WorkspaceManager(paths.workspacesDir);
+  let latestPosition = 0;
+  let checkpointPosition = 0;
+  let unsupportedEventCount = 0;
+  let divergenceCount = 0;
+  const allEvents: DomainEventEnvelope[] = [];
+  try {
+    for (const installation of registry.listInstallations()) {
+      const workspacePaths = resolveWorkspacePaths(
+        paths.workspacesDir,
+        installation.workspaceId,
+      );
+      if (!existsSync(workspacePaths.database)) continue;
+      const store = manager.open(installation);
+      store.projectionRunner().catchUp(intakeEventProjector);
+      const latest = store.domainEvents().latestPosition();
+      const checkpoint = store.domainEvents().loadCheckpoint(intakeEventProjector.name);
+      latestPosition += latest;
+      checkpointPosition += checkpoint?.globalPosition ?? 0;
+      const verification = verifyCodingProjection(store);
+      if (!verification.intakeProjection.matches) divergenceCount += 1;
+      let position = 0;
+      while (true) {
+        const page = store.domainEvents().readAfter(position, 500);
+        if (page.length === 0) break;
+        allEvents.push(...page);
+        unsupportedEventCount += page.filter((event) =>
+          event.aggregateType === "intake" &&
+          (
+            event.eventSchemaVersion !== 1 ||
+            !INTAKE_EVENT_TYPES.has(event.eventType as never)
+          )
+        ).length;
+        position = page.at(-1)!.globalPosition;
+      }
+    }
+  } finally {
+    manager.close();
+  }
+  const lag = Math.max(0, latestPosition - checkpointPosition);
+  const issues: string[] = [];
+  if (unsupportedEventCount > 0) {
+    issues.push("unsupported intake event schemas are present");
+  }
+  if (lag > 0) issues.push("intake event projection is behind the event log");
+  if (divergenceCount > 0) issues.push("intake event projection diverges from replay");
+  return {
+    eventSchemaSupport: unsupportedEventCount === 0 ? "ready" : "failed",
+    unsupportedEventCount,
+    projection: { latestPosition, checkpointPosition, lag, divergenceCount },
+    telemetry: rebuildIntakeTelemetry(allEvents),
     issues,
   };
 }
@@ -2070,6 +2154,8 @@ export async function runDoctor(
   issues.push(...codingTaskInspection.issues);
   const codingProtocolInspection = inspectCodingProtocolRelease(paths, registry);
   issues.push(...codingProtocolInspection.issues);
+  const intakeRoutingInspection = inspectIntakeRouting(paths, registry);
+  issues.push(...intakeRoutingInspection.issues);
   const codingExecutor = await inspectAerieReadiness(paths, registry);
   issues.push(...codingExecutor.issues);
   const aerieContractCompatible = codingExecutor.kind !== "aerie" ||
@@ -2237,6 +2323,12 @@ export async function runDoctor(
       providerPresentationViolationCount:
         codingProtocolInspection.providerPresentationViolationCount,
       aerieContractCompatible,
+    },
+    intakeRouting: {
+      eventSchemaSupport: intakeRoutingInspection.eventSchemaSupport,
+      unsupportedEventCount: intakeRoutingInspection.unsupportedEventCount,
+      projection: intakeRoutingInspection.projection,
+      telemetry: intakeRoutingInspection.telemetry,
     },
     codingExecutor,
     runtime,

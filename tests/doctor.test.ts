@@ -18,8 +18,10 @@ import {
   inspectAerieReadiness,
   inspectCodingTaskDiagnostics,
   inspectConnectionReadiness,
+  inspectIntakeRouting,
   inspectWorkspaceSummary,
 } from "../src/doctor.ts";
+import { IntakeDecisionCommandService } from "../src/intake/intake-events.ts";
 import { CodingTaskService } from "../src/coding/task-service.ts";
 import { CredentialStore } from "../src/secrets/credential-store.ts";
 import { Registry } from "../src/storage/registry.ts";
@@ -96,6 +98,74 @@ function processIsAlive(pid: number): boolean {
     return false;
   }
 }
+
+test("doctor rebuilds intake routing health and safe telemetry from events", () => {
+  const value = fixture();
+  const workspaces = new WorkspaceManager(value.paths.workspacesDir);
+  try {
+    value.registry.createConnection({
+      connectionId: "intake-connection",
+      displayName: "DingTalk",
+      clientId: "intake-client",
+      robotCode: "intake-robot",
+      secretRef: "dingtalk/intake",
+      secretGeneration: 1,
+    });
+    value.registry.discover({
+      provider: "dingtalk",
+      connectionId: "intake-connection",
+      conversationId: "intake-group",
+      conversationKind: "group",
+      displayName: "Intake Group",
+      seenAt: 1,
+    });
+    const agent = value.registry.createAgent({
+      displayName: "Dual Agent",
+      instructions: "Answer and code.",
+      modelId: "fixture:model",
+      capabilityPacks: ["assistant", "coding"],
+    });
+    const installation = value.registry.bindGroup(
+      "intake-connection",
+      "intake-group",
+      agent.agentId,
+      null,
+    );
+    const store = workspaces.open(installation);
+    new IntakeDecisionCommandService(store, { now: () => 10 }).recordSuccess({
+      inboxId: "intake-inbox",
+      correlationId: "intake-inbox",
+      agentId: agent.agentId,
+      decision: {
+        schemaVersion: "voxloom.intake-decision.v1",
+        status: "ready",
+        route: "sync_answer",
+        confidence: 0.99,
+        source: "model",
+      },
+      effectiveHandling: "sync_answer",
+      modelId: "fixture:model",
+      latencyMs: 120,
+    });
+
+    const report = inspectIntakeRouting(value.paths, value.registry);
+    expect(report).toMatchObject({
+      eventSchemaSupport: "ready",
+      unsupportedEventCount: 0,
+      projection: { lag: 0, divergenceCount: 0 },
+      telemetry: {
+        recordedCount: 1,
+        syncAnswerCount: 1,
+        latencyMs: { count: 1, maximum: 120 },
+      },
+      issues: [],
+    });
+    expect(JSON.stringify(report)).not.toContain("Answer and code");
+  } finally {
+    workspaces.close();
+    value.registry.close();
+  }
+});
 
 async function waitForProbePid(path: string): Promise<number> {
   for (let attempt = 0; attempt < 200; attempt += 1) {
@@ -704,7 +774,7 @@ test("coding task diagnostics report schema and stranded ids without task conten
     const result = inspectCodingTaskDiagnostics(value.paths, value.registry);
     expect(result.diagnostics).toMatchObject({
       registrySchemaVersion: 23,
-      workspaceSchemaVersions: [14],
+      workspaceSchemaVersions: [15],
       schedulesWithoutTasks: { count: 1, ids: ["orphan-global-task"] },
       tasksWithoutSchedules: {
         count: 1,

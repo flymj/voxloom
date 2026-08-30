@@ -18,6 +18,7 @@ import {
 } from "../src/coding/task-attempt-model.ts";
 import { canonicalDigest, sha256Text } from "../src/coding/canonical-digest.ts";
 import { WorkspaceStore } from "../src/workspaces/workspace-store.ts";
+import { IntakeDecisionCommandService } from "../src/intake/intake-events.ts";
 
 const roots: string[] = [];
 
@@ -452,6 +453,42 @@ describe("coding event projection", () => {
       "unsupported coding event schema version",
     );
     expect(store.domainEvents().loadCheckpoint(codingEventProjector.name)).toBeNull();
+    store.close();
+  });
+
+  test("coding and intake projectors independently consume one interleaved stream", async () => {
+    const { codingEventProjector, verifyCodingProjection } = await loadProjection();
+    const store = openStore();
+    new IntakeDecisionCommandService(store, { now: () => 100 }).recordSuccess({
+      inboxId: "inbox-intake",
+      correlationId: "inbox-intake",
+      agentId: "agent-1",
+      decision: {
+        schemaVersion: "voxloom.intake-decision.v1",
+        status: "ready",
+        route: "sync_answer",
+        confidence: 0.99,
+        source: "model",
+      },
+      effectiveHandling: "sync_answer",
+      modelId: "fixture:model",
+      latencyMs: 20,
+    });
+
+    expect(store.projectionRunner().catchUp(codingEventProjector)).toEqual({
+      applied: 1,
+      position: 1,
+    });
+    expect(verifyCodingProjection(store)).toMatchObject({
+      matches: true,
+      livePosition: 1,
+      shadowPosition: 1,
+      intakeProjection: {
+        livePosition: 1,
+        shadowPosition: 1,
+        matches: true,
+      },
+    });
     store.close();
   });
 });

@@ -108,6 +108,7 @@ printf '%s' "\$projection_report" | bunx bun@${BUN_VERSION} -e '
   if (report.schemaVersion !== "voxloom.coding-projection-release-gate.v1") throw new Error("coding projection gate schema mismatch");
   if (report.matches !== true) throw new Error("coding projection gate failed");
   if ((report.reports || []).some((item) => item.lag !== 0 || item.matches !== true)) throw new Error("coding projection lag or divergence remains");
+  if ((report.reports || []).some((item) => item.intakeProjection?.lag !== 0 || item.intakeProjection?.matches !== true)) throw new Error("intake projection lag or divergence remains");
 '
 candidate_report="\$(VOXLOOM_AERIE_BINARY="${REMOTE_AERIE_BIN}.next" "${REMOTE_BIN}.next" --data-dir "${REMOTE_DATA_DIR}" doctor --json || true)"
 printf '%s' "\$candidate_report" | bunx bun@${BUN_VERSION} -e '
@@ -115,6 +116,9 @@ printf '%s' "\$candidate_report" | bunx bun@${BUN_VERSION} -e '
   const release = report.codingProtocolRelease;
   if (release?.eventSchemaSupport !== "ready") throw new Error("candidate does not support stored coding events");
   if (release?.projection?.lag !== 0 || release?.projection?.divergenceCount !== 0) throw new Error("candidate projection gate failed");
+  const intake = report.intakeRouting;
+  if (intake?.eventSchemaSupport !== "ready") throw new Error("candidate does not support stored intake events");
+  if (intake?.projection?.lag !== 0 || intake?.projection?.divergenceCount !== 0) throw new Error("candidate intake projection gate failed");
   if (release?.legacySenderState !== "disabled_for_protocol_v3") throw new Error("legacy coding sender is still active for protocol v3");
   if (release?.providerPresentationCapability !== "verified") throw new Error("provider presentation capability is not verified");
   if (release?.aerieContractCompatible !== true) throw new Error("Aerie result contract is incompatible");
@@ -169,6 +173,9 @@ printf '%s' "\$report" | EXPECTED_VOXLOOM="\$expected_voxloom" EXPECTED_RUNTIME=
   const release = report.codingProtocolRelease;
   if (release?.eventSchemaSupport !== "ready") throw new Error("coding event schema gate failed");
   if (release?.projection?.lag !== 0 || release?.projection?.divergenceCount !== 0) throw new Error("coding projection gate failed");
+  const intake = report.intakeRouting;
+  if (intake?.eventSchemaSupport !== "ready") throw new Error("intake event schema gate failed");
+  if (intake?.projection?.lag !== 0 || intake?.projection?.divergenceCount !== 0) throw new Error("intake projection gate failed");
   if (release?.legacySenderState !== "disabled_for_protocol_v3") throw new Error("legacy protocol-v3 sender gate failed");
   if (release?.providerPresentationCapability !== "verified") throw new Error("provider presentation gate failed");
   if (release?.aerieContractCompatible !== true) throw new Error("Aerie contract gate failed");
