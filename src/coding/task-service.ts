@@ -776,6 +776,12 @@ export class CodingTaskService {
         task.status === "completed" ||
         task.status === "failed" ||
         task.status === "cancelled";
+      if (
+        task.status === "cancelled" &&
+        this.#reconcileCancelledAttempt(store, task, now)
+      ) {
+        repaired += 1;
+      }
       const attentionTask = task.status === "waiting";
       const reportableTask = terminalTask || attentionTask;
       const foregroundNeedsProactiveRecovery =
@@ -865,6 +871,9 @@ export class CodingTaskService {
             publicProjectionDigest: canonicalDigest(cancelledProjection),
           },
         });
+        if (this.#reconcileCancelledAttempt(store, cancelled, now)) {
+          repaired += 1;
+        }
         retainCodingTaskContext(store, cancelled, "terminal", now);
         if (cancelled.messageProtocolVersion === 1) {
           store.ensureCodingTaskNotification(cancelled.taskId, now);
@@ -925,6 +934,87 @@ export class CodingTaskService {
       }
     }
     return repaired;
+  }
+
+  #reconcileCancelledAttempt(
+    store: ReturnType<WorkspaceManager["open"]>,
+    task: CodingTaskRecord,
+    now: number,
+  ): boolean {
+    for (let retry = 0; retry < 3; retry += 1) {
+      const logical = store.getLogicalCodingTask(task.taskId);
+      const attempt = logical === null
+        ? null
+        : store.getCodingTaskAttempt(logical.latestAttemptId);
+      if (attempt === null) return false;
+      if (
+        attempt.status === "completed" ||
+        attempt.status === "failed"
+      ) {
+        return false;
+      }
+      if (attempt.status === "cancelled") return true;
+
+      if (attempt.currentRunId !== null) {
+        const run = store.getCodingExecutionRun(attempt.currentRunId);
+        if (
+          run === null ||
+          run.status !== "cancelled" ||
+          (task.parentRuntimeRunId !== "" &&
+            run.runtimeRunId !== task.parentRuntimeRunId)
+        ) {
+          return false;
+        }
+      } else if (task.parentRuntimeRunId !== "") {
+        return false;
+      }
+
+      let schedule = this.schedule.getCodingAttemptSchedule?.(attempt.attemptId);
+      if (schedule === null || schedule === undefined) return false;
+      if (schedule.status !== "cancelled") {
+        const request = this.schedule.requestCodingAttemptCancellation;
+        if (request === undefined) return false;
+        try {
+          schedule = request.call(this.schedule, attempt.attemptId, now);
+        } catch {
+          continue;
+        }
+      }
+      if (
+        schedule.status === "cancel_requested" &&
+        task.parentRuntimeRunId === "" &&
+        this.schedule.completeCodingAttemptSchedule !== undefined
+      ) {
+        try {
+          schedule = this.schedule.completeCodingAttemptSchedule.call(
+            this.schedule,
+            attempt.attemptId,
+            "cancelled",
+            now,
+            { expectedStatus: "cancel_requested" },
+          );
+        } catch {
+          continue;
+        }
+      }
+      if (schedule.status !== "cancelled") return false;
+      try {
+        store.cancelCodingTaskAttempt({
+          attemptId: attempt.attemptId,
+          expectedRevision: attempt.revision,
+          expectedStatus: attempt.status,
+          endedAt: now,
+        });
+        return true;
+      } catch {
+        const latest = store.getCodingTaskAttempt(attempt.attemptId);
+        if (latest?.status === "cancelled") return true;
+        if (latest?.status === "completed" || latest?.status === "failed") {
+          return false;
+        }
+      }
+    }
+    return false;
   }
 
   repairPublicProjection(input: {

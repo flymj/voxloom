@@ -2808,6 +2808,287 @@ test("reconciliation records a registry-side cancellation in main Agent memory i
   expect(store.listRecentCodingContexts(8)[1]?.retentionKey).toContain(":terminal:");
   expect(store.listRecentCodingContexts(8).at(-1)?.text)
     .toContain("执行结果摘要: 任务已取消。");
+  expect(store.getCodingTaskAttempt(`${task.taskId}:attempt:1`)).toMatchObject({
+    status: "cancelled",
+    endedAt: 30,
+  });
+  expect(store.getLogicalCodingTask(task.taskId)).toMatchObject({
+    status: "closed",
+    closedAt: 30,
+  });
+  expect(value.registry.getCodingAttemptSchedule(`${task.taskId}:attempt:1`))
+    .toMatchObject({ status: "cancelled" });
+});
+
+test("reconciliation closes a legacy terminal task whose durable attempt was left running", () => {
+  const value = fixture("group-cancel-lineage-recovery");
+  const service = new CodingTaskService(value.registry, value.workspaces);
+  const task = service.admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    acknowledgement: "收到。",
+    admittedAt: 20,
+  });
+  const store = value.workspaces.open(value.installation);
+  const attemptId = `${task.taskId}:attempt:1`;
+  const attempt = store.getCodingTaskAttempt(attemptId)!;
+  store.transitionCodingTaskAttempt({
+    attemptId,
+    expectedRevision: attempt.revision,
+    expectedStatus: "queued",
+    nextStatus: "running",
+    updatedAt: 25,
+    patch: { startedAt: 25 },
+  });
+  value.registry.claimCodingAttemptFor(attemptId, "legacy-worker", 25, 50);
+  value.registry.completeCodingAttemptSchedule(attemptId, "cancelled", 30);
+  expect(value.registry.requestCodingTaskCancellation(task.taskId, 30).status)
+    .toBe("cancelled");
+  const projection = {
+    ...task.publicProjection,
+    status: "cancelled" as const,
+    summary: "任务已取消。",
+    resumable: false,
+  };
+  store.transitionCodingTask({
+    taskId: task.taskId,
+    expectedRevision: task.revision,
+    expectedStatus: "queued",
+    nextStatus: "cancelled",
+    updatedAt: 30,
+    eventType: "legacy.cancellation",
+    detail: {},
+    patch: {
+      completedAt: 30,
+      publicProjection: projection,
+      publicProjectionDigest: canonicalDigest(projection),
+    },
+  });
+
+  service.reconcileInstallation(value.installation, 40);
+
+  expect(store.getCodingTaskAttempt(attemptId)).toMatchObject({
+    status: "cancelled",
+    endedAt: 40,
+  });
+  expect(store.getLogicalCodingTask(task.taskId)).toMatchObject({
+    status: "closed",
+    closedAt: 40,
+  });
+});
+
+test("reconciliation does not close a running attempt from a cancelled schedule alone", () => {
+  const value = fixture("group-cancel-active-run");
+  const service = new CodingTaskService(value.registry, value.workspaces);
+  const task = service.admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    acknowledgement: "收到。",
+    admittedAt: 20,
+  });
+  const store = value.workspaces.open(value.installation);
+  const attemptId = `${task.taskId}:attempt:1`;
+  const attempt = store.getCodingTaskAttempt(attemptId)!;
+  store.transitionCodingTaskAttempt({
+    attemptId,
+    expectedRevision: attempt.revision,
+    expectedStatus: "queued",
+    nextStatus: "running",
+    updatedAt: 25,
+    patch: { startedAt: 25 },
+  });
+  value.registry.claimCodingAttemptFor(attemptId, "legacy-worker", 25, 50);
+  value.registry.completeCodingAttemptSchedule(attemptId, "cancelled", 30);
+  expect(value.registry.requestCodingTaskCancellation(task.taskId, 30).status)
+    .toBe("cancelled");
+  const projection = {
+    ...task.publicProjection,
+    status: "cancelled" as const,
+    summary: "任务已取消。",
+    resumable: false,
+  };
+  store.transitionCodingTask({
+    taskId: task.taskId,
+    expectedRevision: task.revision,
+    expectedStatus: "queued",
+    nextStatus: "cancelled",
+    updatedAt: 30,
+    eventType: "legacy.cancellation",
+    detail: {},
+    patch: {
+      parentRuntimeRunId: "runtime-still-active",
+      completedAt: 30,
+      publicProjection: projection,
+      publicProjectionDigest: canonicalDigest(projection),
+    },
+  });
+
+  service.reconcileInstallation(value.installation, 40);
+
+  expect(store.getCodingTaskAttempt(attemptId)?.status).toBe("running");
+  expect(store.getLogicalCodingTask(task.taskId)?.status).toBe("open");
+});
+
+test("reconciliation does not close a current durable run before the compatibility parent id is recorded", () => {
+  const value = fixture("group-cancel-current-run-race");
+  const service = new CodingTaskService(value.registry, value.workspaces);
+  const task = service.admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    acknowledgement: "收到。",
+    admittedAt: 20,
+  });
+  const store = value.workspaces.open(value.installation);
+  const attemptId = `${task.taskId}:attempt:1`;
+  const queued = store.getCodingTaskAttempt(attemptId)!;
+  const running = store.transitionCodingTaskAttempt({
+    attemptId,
+    expectedRevision: queued.revision,
+    expectedStatus: "queued",
+    nextStatus: "running",
+    updatedAt: 25,
+    patch: { startedAt: 25 },
+  });
+  const permission = store.getCodingPermissionSnapshot(running.permissionSnapshotId)!;
+  const run = store.recordCodingExecutionRun({
+    runId: `${attemptId}:execution:1:parent:race`,
+    attemptId,
+    generation: 1,
+    replacesRunId: null,
+    runtimeSessionId: "runtime-session-race",
+    runtimeRunId: "runtime-run-race",
+    role: "parent",
+    status: "running",
+    authorityDigest: permission.snapshotDigest,
+    effectiveInputDigest: "effective-input-race",
+    receipt: {},
+    createdAt: 26,
+    updatedAt: 26,
+    endedAt: null,
+  });
+  store.transitionCodingTaskAttempt({
+    attemptId,
+    expectedRevision: running.revision,
+    expectedStatus: "running",
+    nextStatus: "running",
+    updatedAt: 26,
+    patch: { currentRunId: run.runId },
+  });
+  value.registry.claimCodingAttemptFor(attemptId, "legacy-worker", 25, 50);
+  value.registry.completeCodingAttemptSchedule(attemptId, "cancelled", 30);
+  expect(value.registry.requestCodingTaskCancellation(task.taskId, 30).status)
+    .toBe("cancelled");
+  const projection = {
+    ...task.publicProjection,
+    status: "cancelled" as const,
+    summary: "任务已取消。",
+    resumable: false,
+  };
+  store.transitionCodingTask({
+    taskId: task.taskId,
+    expectedRevision: task.revision,
+    expectedStatus: "queued",
+    nextStatus: "cancelled",
+    updatedAt: 30,
+    eventType: "legacy.cancellation",
+    detail: {},
+    patch: {
+      completedAt: 30,
+      publicProjection: projection,
+      publicProjectionDigest: canonicalDigest(projection),
+    },
+  });
+
+  service.reconcileInstallation(value.installation, 40);
+
+  expect(store.getCodingTaskAttempt(attemptId)?.status).toBe("running");
+  expect(store.getLogicalCodingTask(task.taskId)?.status).toBe("open");
+});
+
+test("reconciliation absorbs a concurrent cancelled-attempt settlement", () => {
+  const value = fixture("group-cancel-reconcile-race");
+  const task = new CodingTaskService(value.registry, value.workspaces).admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    acknowledgement: "收到。",
+    admittedAt: 20,
+  });
+  const store = value.workspaces.open(value.installation);
+  const attemptId = `${task.taskId}:attempt:1`;
+  const attempt = store.getCodingTaskAttempt(attemptId)!;
+  store.transitionCodingTaskAttempt({
+    attemptId,
+    expectedRevision: attempt.revision,
+    expectedStatus: "queued",
+    nextStatus: "running",
+    updatedAt: 25,
+    patch: { startedAt: 25 },
+  });
+  value.registry.claimCodingAttemptFor(attemptId, "legacy-worker", 25, 50);
+  expect(value.registry.requestCodingAttemptCancellation(attemptId, 30).status)
+    .toBe("cancel_requested");
+  expect(value.registry.requestCodingTaskCancellation(task.taskId, 30).status)
+    .toBe("cancelled");
+  const projection = {
+    ...task.publicProjection,
+    status: "cancelled" as const,
+    summary: "任务已取消。",
+    resumable: false,
+  };
+  store.transitionCodingTask({
+    taskId: task.taskId,
+    expectedRevision: task.revision,
+    expectedStatus: "queued",
+    nextStatus: "cancelled",
+    updatedAt: 30,
+    eventType: "legacy.cancellation",
+    detail: {},
+    patch: {
+      completedAt: 30,
+      publicProjection: projection,
+      publicProjectionDigest: canonicalDigest(projection),
+    },
+  });
+  let raced = false;
+  const schedule = new Proxy(value.registry, {
+    get(target, property) {
+      if (property === "completeCodingAttemptSchedule") {
+        return (...args: Parameters<Registry["completeCodingAttemptSchedule"]>) => {
+          const completed = target.completeCodingAttemptSchedule(...args);
+          if (!raced) {
+            raced = true;
+            const current = store.getCodingTaskAttempt(attemptId)!;
+            store.cancelCodingTaskAttempt({
+              attemptId,
+              expectedRevision: current.revision,
+              expectedStatus: current.status as "running",
+              endedAt: 40,
+            });
+            throw new Error("simulated reconciliation conflict");
+          }
+          return completed;
+        };
+      }
+      const value = Reflect.get(target, property, target) as unknown;
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  }) as unknown as CodingTaskSchedulePort;
+  const service = new CodingTaskService(schedule, value.workspaces);
+
+  expect(() => service.reconcileInstallation(value.installation, 40)).not.toThrow();
+  expect(store.getCodingTaskAttempt(attemptId)).toMatchObject({
+    status: "cancelled",
+    endedAt: 40,
+  });
+  expect(store.getLogicalCodingTask(task.taskId)?.status).toBe("closed");
 });
 
 test("protocol-v2 cancellation creates completion effects without a legacy notification", () => {
