@@ -1310,6 +1310,39 @@ test("a repository-named implementation question becomes a background read-only 
   )).toEqual([null, null]);
 });
 
+test("a repository relationship question becomes a background read-only task", async () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind(
+    "voxloom",
+    "Repository Expert",
+    "Answer from evidence",
+    { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+  );
+  fixture.runtime.intentPreview = {
+    selectedCapability: "assistant",
+    intent: "conversation",
+    workflow: "conversation",
+    confidence: 0.88,
+    requiresWrite: false,
+  };
+  fixture.acceptMention(
+    "voxloom",
+    "event-repository-relationship-question",
+    "我想理解一下voxloom和aerie的关系",
+  );
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  expect(fixture.runtime.calls).toHaveLength(0);
+  expect(fixture.runtime.prepareCalls).toHaveLength(1);
+  expect(
+    fixture.workspaceManager.open(installation).listCodingTasks()[0],
+  ).toMatchObject({
+    executionMode: "background",
+    authoritySnapshot: { requiresWrite: false },
+  });
+});
+
 test("an English repository alias stays background even when the Agent defaults foreground", async () => {
   const fixture = makeDispatchFixture();
   const installation = fixture.bind(
