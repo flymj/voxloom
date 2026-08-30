@@ -118,6 +118,10 @@ const rebindSchema = z.object({
 const revisionSchema = z.object({
   expectedRevision: z.number().int().positive(),
 }).strict();
+const taskAttemptActionSchema = revisionSchema.extend({
+  expectedAttemptId: z.string().trim().min(1).max(1_024),
+  expectedAttemptRevision: z.number().int().positive(),
+}).strict();
 const knowledgeImportSchema = z.object({
   releaseDir: z.string().trim().min(1).max(4_096),
   label: z.string().trim().min(1).max(200),
@@ -649,13 +653,23 @@ async function routeRequest(
     /^\/api\/admin\/v1\/tasks\/([^/]+)\/(cancel|retry)$/u,
   );
   if (taskAction !== null && request.method === "POST") {
-    const body = revisionSchema.parse(await requestBody(request));
+    const body = taskAttemptActionSchema.parse(await requestBody(request));
     const taskId = decodeURIComponent(taskAction[1]!);
     return jsonResponse(
       200,
       taskAction[2] === "cancel"
-        ? admin.cancelTask(taskId, body.expectedRevision)
-        : admin.retryTask(taskId, body.expectedRevision),
+        ? admin.cancelTask(
+            taskId,
+            body.expectedRevision,
+            body.expectedAttemptId,
+            body.expectedAttemptRevision,
+          )
+        : admin.retryTask(
+            taskId,
+            body.expectedRevision,
+            body.expectedAttemptId,
+            body.expectedAttemptRevision,
+          ),
     );
   }
   const taskMatch = path.match(/^\/api\/admin\/v1\/tasks\/([^/]+)$/u);

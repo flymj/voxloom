@@ -38,6 +38,9 @@ function taskPrompt(input: CodingRuntimeTaskInput): string {
   const deliverables = input.taskSpec?.requestedOutputs ??
     input.taskBrief?.deliverables ?? [];
   const references = input.taskSpec?.references ?? [];
+  const waitingReplies = input.attemptInputs?.filter((item) =>
+    item.kind === "waiting_reply"
+  ) ?? [];
   const text = [
     "You are the isolated coding executor for one VoxLoom task.",
     "Use only the repository provided as the process working directory.",
@@ -60,6 +63,13 @@ function taskPrompt(input: CodingRuntimeTaskInput): string {
     "",
     "USER REQUEST",
     input.message,
+    ...(waitingReplies.length === 0
+      ? []
+      : [
+          "",
+          "USER RESPONSES TO WAITING PROMPTS",
+          ...waitingReplies.map((reply) => reply.content),
+        ]),
   ].join("\n");
   if (Buffer.byteLength(text, "utf8") > MAX_PROMPT_BYTES) {
     throw new Error("Aerie task prompt exceeds the 256KiB boundary");

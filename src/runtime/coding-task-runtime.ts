@@ -1,6 +1,9 @@
 import type { IntegrableCodingChild } from "../coding/integration-coordinator.ts";
 import type { CodingTaskBrief } from "../coding/task-model.ts";
-import type { CodingTaskSpec } from "../coding/task-attempt-model.ts";
+import type {
+  CodingAttemptInput,
+  CodingTaskSpec,
+} from "../coding/task-attempt-model.ts";
 import type { RuntimeOutputEvent } from "../domain.ts";
 
 export const ACTIVATION_RESEND_REQUIRED =
@@ -33,6 +36,7 @@ export interface CodingRuntimeTaskInput {
   taskSpecDigest?: string;
   authorityDigest?: string;
   effectiveInputDigest?: string;
+  attemptInputs?: CodingAttemptInput[];
   existingSessionId?: string;
   existingRunId?: string;
   existingChildRunIds?: string[];

@@ -14,8 +14,11 @@ import type {
 import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import type { CodingTaskBrief, CodingTaskRecord } from "./task-model.ts";
 import {
+  attemptId,
+  createCodingTaskResult,
   initialAttemptId,
   permissionSnapshotId,
+  resultId,
   taskSpecId,
   type CodingAcceptanceDelivery,
   type CodingAttemptInput,
@@ -32,6 +35,10 @@ import { canonicalDigest, canonicalJson, sha256Text } from "./canonical-digest.t
 import { ACTIVATION_RESEND_REQUIRED } from "../runtime/coding-task-runtime.ts";
 import { CodingTaskOutboxReconciler } from "./task-outbox-reconciler.ts";
 import { projectCodingTaskReference } from "../dispatch/task-admission-service.ts";
+import {
+  inspectWaitingPromptAnchor,
+  verifyWaitingPromptAnchor,
+} from "./task-lineage.ts";
 
 export interface CodingTaskSchedulePort {
   getCodingWorkspace?(codingWorkspaceId: string): CodingWorkspaceDefinition | null;
@@ -94,6 +101,16 @@ export interface CodingTaskSchedulePort {
     attemptId: string,
     availableAt: number,
   ): CodingAttemptScheduleRecord;
+  requestCodingAttemptCancellation?(
+    attemptId: string,
+    now: number,
+  ): CodingAttemptScheduleRecord;
+  completeCodingAttemptSchedule?(
+    attemptId: string,
+    status: "waiting_user" | "completed" | "failed" | "cancelled",
+    now: number,
+    options?: { expectedStatus?: CodingAttemptScheduleRecord["status"] },
+  ): CodingAttemptScheduleRecord;
   ensureCodingDeliverySchedule?(input: {
     deliveryId: string;
     attemptId: string;
@@ -101,6 +118,12 @@ export interface CodingTaskSchedulePort {
     availableAt: number;
   }): unknown;
 }
+
+export type CodingTaskRetryResult = CodingTaskRecord & {
+  attemptId: string;
+  attemptNumber: number;
+  continuesAttemptId: string | null;
+};
 
 export interface CodingTaskAdmissionResult {
   task: CodingTaskRecord;
@@ -636,6 +659,20 @@ export class CodingTaskService {
       registry: {
         ensureCodingAttemptSchedule: (input) =>
           ensureAttempt.call(this.schedule, input),
+        ...(this.schedule.getCodingAttemptSchedule === undefined
+          ? {}
+          : {
+              getCodingAttemptSchedule: (attemptId: string) =>
+                this.schedule.getCodingAttemptSchedule!(attemptId),
+            }),
+        ...(this.schedule.resumeCodingAttemptSchedule === undefined
+          ? {}
+          : {
+              resumeCodingAttemptSchedule: (
+                attemptId: string,
+                availableAt: number,
+              ) => this.schedule.resumeCodingAttemptSchedule!(attemptId, availableAt),
+            }),
         ensureCodingDeliverySchedule: (input) =>
           ensureDelivery.call(this.schedule, input),
       },
@@ -921,10 +958,142 @@ export class CodingTaskService {
     return repaired;
   }
 
+  answerWaitingPrompt(input: {
+    installation: ConversationInstallation;
+    anchor: string;
+    sourceInboxId: string;
+    content: string;
+    now: number;
+  }): CodingTaskAttempt {
+    if (
+      input.sourceInboxId.trim() === "" ||
+      input.content.trim() === "" ||
+      !Number.isSafeInteger(input.now) ||
+      input.now < 0
+    ) {
+      throw new Error("coding waiting reply is invalid");
+    }
+    const payload = inspectWaitingPromptAnchor(input.anchor);
+    const store = this.workspaces.open(input.installation);
+    const attempt = store.getCodingTaskAttempt(payload.attemptId);
+    const task = attempt === null ? null : store.getLogicalCodingTask(attempt.taskId);
+    const permission = attempt === null
+      ? null
+      : store.getCodingPermissionSnapshot(attempt.permissionSnapshotId);
+    if (
+      attempt === null ||
+      task === null ||
+      permission === null ||
+      task.installationId !== input.installation.installationId
+    ) {
+      throw new Error("waiting prompt anchor does not belong to this installation");
+    }
+    const verified = verifyWaitingPromptAnchor(input.anchor, permission.snapshotDigest);
+    const prompt = store.getCodingWaitingPrompt(verified.waitingPromptId);
+    if (
+      verified.attemptId !== attempt.attemptId ||
+      prompt === null ||
+      prompt.attemptId !== attempt.attemptId ||
+      prompt.expectedAttemptRevision !== verified.expectedAttemptRevision
+    ) {
+      throw new Error("waiting prompt anchor does not match an active prompt");
+    }
+    const workspace = this.schedule.getCodingWorkspace?.(permission.codingWorkspaceId);
+    const authorityValid =
+      workspace !== null &&
+      workspace !== undefined &&
+      workspace.enabled &&
+      workspace.revision === permission.codingWorkspaceRevision &&
+      sha256Text(realpathSync(workspace.rootPath)) ===
+        permission.codingWorkspaceRootDigest &&
+      (permission.expiresAt === null || permission.expiresAt >= input.now);
+    if (!authorityValid || prompt.expiresAt < input.now) {
+      if (prompt.state === "active" && attempt.status === "waiting_user") {
+        store.expireCodingWaitingPrompt({
+          waitingPromptId: prompt.waitingPromptId,
+          expectedAttemptRevision: prompt.expectedAttemptRevision,
+          expiredAt: input.now,
+        });
+        const scheduled = this.schedule.getCodingAttemptSchedule?.(attempt.attemptId);
+        if (
+          scheduled !== null &&
+          scheduled !== undefined &&
+          scheduled.status !== "cancelled"
+        ) {
+          this.schedule.requestCodingAttemptCancellation?.(attempt.attemptId, input.now);
+        }
+      }
+      throw new Error(
+        authorityValid
+          ? "coding waiting prompt expired; create a new attempt"
+          : "coding attempt authority changed; create a new attempt",
+      );
+    }
+    const policy = new PublicPathPolicy({
+      roots: [{ path: workspace.rootPath, displayName: workspace.displayName }],
+      knownSecrets: this.executor.knownSecrets?.() ?? [],
+    });
+    const content = policy.sanitize(input.content).slice(0, 64_000);
+    const reply: CodingAttemptInput = {
+      attemptId: attempt.attemptId,
+      ordinal: store.listCodingAttemptInputs(attempt.attemptId).length + 1,
+      kind: "waiting_reply",
+      waitingPromptId: prompt.waitingPromptId,
+      sourceInboxId: input.sourceInboxId,
+      content,
+      contentDigest: sha256Text(content),
+      createdAt: input.now,
+    };
+    const resumed = store.answerCodingWaitingPrompt({
+      waitingPromptId: prompt.waitingPromptId,
+      expectedAttemptRevision: verified.expectedAttemptRevision,
+      reply,
+      answeredAt: input.now,
+    });
+    const resumeAttempt = this.schedule.resumeCodingAttemptSchedule;
+    if (resumeAttempt === undefined) {
+      throw new Error("coding attempt schedule does not support waiting resume");
+    }
+    resumeAttempt.call(this.schedule, resumed.attemptId, input.now);
+    const legacy = store.getCodingTask(task.taskId);
+    if (legacy?.status === "waiting") {
+      const queued = store.transitionCodingTask({
+        taskId: legacy.taskId,
+        expectedRevision: legacy.revision,
+        expectedStatus: "waiting",
+        nextStatus: "queued",
+        updatedAt: input.now,
+        eventType: "operator.waiting_reply",
+        detail: {
+          waitingPromptId: prompt.waitingPromptId,
+          sourceInboxId: input.sourceInboxId,
+        },
+        patch: {
+          resultText: "",
+          errorText: "",
+          completedAt: null,
+        },
+      });
+      const requeue = this.schedule.requeueFailedCodingTask;
+      if (requeue === undefined) {
+        throw new Error("coding task schedule does not support waiting resume");
+      }
+      requeue.call(this.schedule, {
+        taskId: queued.taskId,
+        installationId: queued.installationId,
+        availableAt: input.now,
+      });
+    }
+    this.#reconcileAttemptOutbox(input.installation, input.now);
+    return resumed;
+  }
+
   requestCancellation(input: {
     installation: ConversationInstallation;
     taskId: string;
     expectedRevision: number;
+    expectedAttemptId?: string;
+    expectedAttemptRevision?: number;
     now: number;
   }): CodingTaskRecord {
     if (!Number.isSafeInteger(input.now) || input.now < 0) {
@@ -942,6 +1111,48 @@ export class CodingTaskService {
       current.status === "cancelled"
     ) {
       return current;
+    }
+    const logical = store.getLogicalCodingTask(current.taskId);
+    let durableAttempt = logical === null
+      ? null
+      : store.getCodingTaskAttempt(logical.latestAttemptId);
+    if (
+      input.expectedAttemptId !== undefined &&
+      input.expectedAttemptId !== durableAttempt?.attemptId
+    ) {
+      throw new Error(`coding task attempt ${input.expectedAttemptId} changed`);
+    }
+    if (
+      input.expectedAttemptRevision !== undefined &&
+      input.expectedAttemptRevision !== durableAttempt?.revision
+    ) {
+      throw new Error(
+        `coding task attempt ${durableAttempt?.attemptId ?? "unknown"} revision conflict`,
+      );
+    }
+    if (
+      durableAttempt !== null &&
+      durableAttempt.status !== "completed" &&
+      durableAttempt.status !== "failed" &&
+      durableAttempt.status !== "cancelled"
+    ) {
+      const requestAttempt = this.schedule.requestCodingAttemptCancellation;
+      if (requestAttempt === undefined) {
+        throw new Error("coding attempt schedule does not support cancellation");
+      }
+      const attemptSchedule = requestAttempt.call(
+        this.schedule,
+        durableAttempt.attemptId,
+        input.now,
+      );
+      if (attemptSchedule.status === "cancelled") {
+        durableAttempt = store.cancelCodingTaskAttempt({
+          attemptId: durableAttempt.attemptId,
+          expectedRevision: durableAttempt.revision,
+          expectedStatus: durableAttempt.status,
+          endedAt: input.now,
+        });
+      }
     }
     const request = this.schedule.requestCodingTaskCancellation;
     if (request === undefined) {
@@ -992,8 +1203,10 @@ export class CodingTaskService {
     installation: ConversationInstallation;
     taskId: string;
     expectedRevision: number;
+    expectedAttemptId?: string;
+    expectedAttemptRevision?: number;
     now: number;
-  }): CodingTaskRecord {
+  }): CodingTaskRetryResult {
     if (!Number.isSafeInteger(input.now) || input.now < 0) {
       throw new Error("coding task retry time is invalid");
     }
@@ -1006,7 +1219,8 @@ export class CodingTaskService {
     if (
       current.status !== "failed" &&
       current.status !== "waiting" &&
-      current.status !== "partial"
+      current.status !== "partial" &&
+      current.status !== "completed"
     ) {
       throw new Error(`coding task ${input.taskId} is not retryable`);
     }
@@ -1018,6 +1232,34 @@ export class CodingTaskService {
       current.executorKind === "aerie" &&
       current.errorText === ACTIVATION_RESEND_REQUIRED &&
       current.parentRuntimeRunId !== "";
+    const logical = store.getLogicalCodingTask(current.taskId);
+    if (logical === null) throw new Error("coding task has no durable logical record");
+    let durableAttempt = store.getCodingTaskAttempt(logical.latestAttemptId);
+    if (durableAttempt === null) throw new Error("coding task has no durable attempt");
+    if (
+      input.expectedAttemptId !== undefined &&
+      input.expectedAttemptId !== durableAttempt.attemptId
+    ) {
+      throw new Error(`coding task attempt ${input.expectedAttemptId} changed`);
+    }
+    if (
+      input.expectedAttemptRevision !== undefined &&
+      input.expectedAttemptRevision !== durableAttempt.revision
+    ) {
+      throw new Error(`coding task attempt ${durableAttempt.attemptId} revision conflict`);
+    }
+    if (!activationResend) {
+      durableAttempt = this.#closeRetryPredecessor(store, current, durableAttempt, input.now);
+    }
+    const continuation = activationResend
+      ? durableAttempt
+      : this.#createContinuationAttempt({
+          installation: input.installation,
+          store,
+          legacyTask: current,
+          predecessor: durableAttempt,
+          now: input.now,
+        });
     const result = store.transitionCodingTask({
       taskId: current.taskId,
       expectedRevision: current.revision,
@@ -1061,18 +1303,270 @@ export class CodingTaskService {
       installationId: result.installationId,
       availableAt: input.now,
     });
-    const logicalTask = store.getLogicalCodingTask(result.taskId);
-    const durableAttempt = logicalTask === null
-      ? null
-      : store.getCodingTaskAttempt(logicalTask.latestAttemptId);
-    if (durableAttempt?.status === "waiting_user") {
+    if (activationResend && durableAttempt.status === "waiting_user") {
+      durableAttempt = store.transitionCodingTaskAttempt({
+        attemptId: durableAttempt.attemptId,
+        expectedRevision: durableAttempt.revision,
+        expectedStatus: "waiting_user",
+        nextStatus: "queued",
+        updatedAt: input.now,
+        patch: { waitingPromptId: null },
+      });
       const resume = this.schedule.resumeCodingAttemptSchedule;
       if (resume === undefined) {
         throw new Error("coding attempt schedule does not support waiting resume");
       }
       resume.call(this.schedule, durableAttempt.attemptId, input.now);
     }
-    return result;
+    this.#reconcileAttemptOutbox(input.installation, input.now);
+    return Object.assign(result, {
+      attemptId: continuation.attemptId,
+      attemptNumber: continuation.attemptNumber,
+      continuesAttemptId: continuation.continuesAttemptId,
+    });
+  }
+
+  requestContinue(input: {
+    installation: ConversationInstallation;
+    taskId: string;
+    expectedRevision: number;
+    expectedAttemptId?: string;
+    expectedAttemptRevision?: number;
+    now: number;
+  }): CodingTaskRetryResult {
+    return this.requestRetry(input);
+  }
+
+  #closeRetryPredecessor(
+    store: ReturnType<WorkspaceManager["open"]>,
+    legacyTask: CodingTaskRecord,
+    predecessor: CodingTaskAttempt,
+    now: number,
+  ): CodingTaskAttempt {
+    if (
+      predecessor.status === "completed" ||
+      predecessor.status === "failed" ||
+      predecessor.status === "cancelled"
+    ) {
+      return predecessor;
+    }
+    if (legacyTask.status === "waiting") {
+      const cancelled = store.cancelCodingTaskAttempt({
+        attemptId: predecessor.attemptId,
+        expectedRevision: predecessor.revision,
+        expectedStatus: predecessor.status,
+        endedAt: now,
+      });
+      this.#completeAttemptSchedule(cancelled.attemptId, "cancelled", now);
+      return cancelled;
+    }
+    let running = predecessor;
+    if (running.status !== "running") {
+      running = store.transitionCodingTaskAttempt({
+        attemptId: running.attemptId,
+        expectedRevision: running.revision,
+        expectedStatus: running.status,
+        nextStatus: "running",
+        updatedAt: now,
+        patch: { startedAt: running.startedAt ?? now },
+      });
+    }
+    const summary = legacyTask.publicProjection.summary.trim();
+    if ((legacyTask.status === "completed" || legacyTask.status === "partial") && summary !== "") {
+      const gaps = legacyTask.status === "partial"
+        ? [legacyTask.errorText.trim() || "旧执行未满足全部验收条件"]
+        : [];
+      const result = createCodingTaskResult({
+        resultId: resultId(running.attemptId),
+        attemptId: running.attemptId,
+        draft: {
+          quality: gaps.length === 0 ? "complete" : "with_gaps",
+          summary,
+          facts: [],
+          evidence: [],
+          artifacts: [],
+          gaps,
+        },
+        createdAt: now,
+      });
+      const completed = store.publishCodingAttemptResult({
+        attemptId: running.attemptId,
+        expectedRevision: running.revision,
+        result,
+        deliveries: [],
+        endedAt: now,
+      });
+      this.#completeAttemptSchedule(completed.attemptId, "completed", now);
+      return completed;
+    }
+    const failed = store.finishCodingTaskAttempt({
+      attemptId: running.attemptId,
+      expectedRevision: running.revision,
+      expectedStatus: "running",
+      nextStatus: "failed",
+      endedAt: now,
+    });
+    this.#completeAttemptSchedule(failed.attemptId, "failed", now);
+    return failed;
+  }
+
+  #completeAttemptSchedule(
+    attemptIdValue: string,
+    status: "completed" | "failed" | "cancelled",
+    now: number,
+  ): void {
+    const schedule = this.schedule.getCodingAttemptSchedule?.(attemptIdValue);
+    if (schedule === null || schedule === undefined || schedule.status === status) return;
+    this.schedule.completeCodingAttemptSchedule?.(
+      attemptIdValue,
+      status,
+      now,
+      { expectedStatus: schedule.status },
+    );
+  }
+
+  #createContinuationAttempt(input: {
+    installation: ConversationInstallation;
+    store: ReturnType<WorkspaceManager["open"]>;
+    legacyTask: CodingTaskRecord;
+    predecessor: CodingTaskAttempt;
+    now: number;
+  }): CodingTaskAttempt {
+    const workspace = this.schedule.getCodingWorkspace?.(
+      input.legacyTask.codingWorkspaceId,
+    );
+    if (workspace === null || workspace === undefined || !workspace.enabled) {
+      throw new Error("coding task workspace is unavailable for a new attempt");
+    }
+    const workspaceRootDigest = sha256Text(realpathSync(workspace.rootPath));
+    const previousSpec = input.store.getCodingTaskSpec(input.predecessor.taskSpecId);
+    const previousPermission = input.store.getCodingPermissionSnapshot(
+      input.predecessor.permissionSnapshotId,
+    );
+    if (previousSpec === null || previousPermission === null) {
+      throw new Error("coding task predecessor has no frozen specification");
+    }
+    const nextAttemptId = attemptId(
+      input.legacyTask.taskId,
+      input.predecessor.attemptNumber + 1,
+    );
+    const { snapshotDigest: _previousAuthorityDigest, ...previousPermissionContent } =
+      previousPermission;
+    const permissionBase: Omit<CodingPermissionSnapshot, "snapshotDigest"> = {
+      ...previousPermissionContent,
+      permissionSnapshotId: permissionSnapshotId(nextAttemptId),
+      attemptId: nextAttemptId,
+      codingWorkspaceRevision: workspace.revision,
+      codingWorkspaceRootDigest: workspaceRootDigest,
+      knowledgeRevisions: input.store.activeStaticBundleRevisions(),
+      authorizedBy: input.legacyTask.actorId,
+      authorizedAt: input.now,
+    };
+    const permission: CodingPermissionSnapshot = {
+      ...permissionBase,
+      snapshotDigest: canonicalDigest(permissionBase),
+    };
+    const pathPolicy = new PublicPathPolicy({
+      roots: [{ path: workspace.rootPath, displayName: workspace.displayName }],
+      knownSecrets: this.executor.knownSecrets?.() ?? [],
+    });
+    const references = [...previousSpec.references];
+    if (input.predecessor.resultId !== null) {
+      const priorResult = input.store.getCodingTaskResult(input.predecessor.resultId);
+      if (priorResult === null) {
+        throw new Error("coding task predecessor result is unavailable");
+      }
+      references.push(projectCodingTaskReference({
+        taskId: input.legacyTask.taskId,
+        result: priorResult,
+        pathPolicy,
+      }));
+    }
+    const uniqueReferences = [...new Map(
+      references.map((reference) => [reference.resultId, reference]),
+    ).values()].slice(-8);
+    const attempt: CodingTaskAttempt = {
+      attemptId: nextAttemptId,
+      taskId: input.legacyTask.taskId,
+      attemptNumber: input.predecessor.attemptNumber + 1,
+      continuesAttemptId: input.predecessor.attemptId,
+      status: "queued",
+      taskSpecId: taskSpecId(nextAttemptId),
+      permissionSnapshotId: permission.permissionSnapshotId,
+      executorKind: input.predecessor.executorKind,
+      executorIdentity: input.predecessor.executorIdentity,
+      currentRunId: null,
+      resultId: null,
+      waitingPromptId: null,
+      revision: 1,
+      queuedAt: input.now,
+      startedAt: null,
+      endedAt: null,
+      updatedAt: input.now,
+    };
+    const { specDigest: _previousSpecDigest, ...previousSpecContent } = previousSpec;
+    const specBase: Omit<CodingTaskSpec, "specDigest"> = {
+      ...previousSpecContent,
+      taskSpecId: attempt.taskSpecId,
+      attemptId: attempt.attemptId,
+      references: uniqueReferences,
+      permissionSnapshot: permission,
+      workspace: {
+        ...previousSpec.workspace,
+        workspaceId: workspace.codingWorkspaceId,
+        displayName: workspace.displayName,
+        rootDigest: workspaceRootDigest,
+        worktreeMode: permission.accessMode === "controlled_write" ? "isolated" : "none",
+      },
+    };
+    const spec: CodingTaskSpec = {
+      ...specBase,
+      specDigest: canonicalDigest(specBase),
+    };
+    const previousInput = input.store
+      .listCodingAttemptInputs(input.predecessor.attemptId)
+      .find((item) => item.kind === "initial");
+    const content = pathPolicy.sanitize(previousInput?.content ?? previousSpec.goal)
+      .slice(0, 64_000);
+    const initialInput: CodingAttemptInput = {
+      attemptId: attempt.attemptId,
+      ordinal: 1,
+      kind: "initial",
+      waitingPromptId: null,
+      sourceInboxId: input.legacyTask.sourceInboxId,
+      content,
+      contentDigest: sha256Text(content),
+      createdAt: input.now,
+    };
+    const acceptanceContent = "已创建新的编程任务尝试。";
+    const acceptanceDelivery: CodingAcceptanceDelivery = {
+      deliveryId: `${attempt.attemptId}:delivery:acceptance`,
+      attemptId: attempt.attemptId,
+      kind: "acceptance",
+      resultId: null,
+      terminalStatus: null,
+      state: "pending",
+      content: acceptanceContent,
+      contentDigest: sha256Text(acceptanceContent),
+      providerReceipt: "",
+      attemptCount: 0,
+      lastError: "",
+      revision: 1,
+      createdAt: input.now,
+      updatedAt: input.now,
+    };
+    return input.store.admitCodingTaskContinuation({
+      taskId: input.legacyTask.taskId,
+      predecessorAttemptId: input.predecessor.attemptId,
+      expectedPredecessorRevision: input.predecessor.revision,
+      attempt,
+      permission,
+      spec,
+      references: uniqueReferences,
+      initialInput,
+      acceptanceDelivery,
+      scheduleAvailableAt: input.now,
+    }).attempt;
   }
 
   #materializeCompletion(

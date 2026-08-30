@@ -162,6 +162,8 @@ function codingTaskCliFixture(status: "queued" | "failed" = "queued") {
     installationId: installation.installationId,
     taskId: task.taskId,
     taskRevision: task.revision,
+    attemptId: `${task.taskId}:attempt:1`,
+    attemptRevision: 1,
   };
 }
 
@@ -818,6 +820,8 @@ test("cancels with revision checks and retries only a failed task as a new attem
     "task", "cancel",
     "--task", cancellable.taskId,
     "--expected-revision", String(cancellable.taskRevision + 1),
+    "--attempt", cancellable.attemptId,
+    "--expected-attempt-revision", String(cancellable.attemptRevision),
   ]);
   expect(staleCancel.code).toBe(2);
   expect(staleCancel.stderr).toContain("revision conflict");
@@ -827,6 +831,8 @@ test("cancels with revision checks and retries only a failed task as a new attem
     "task", "cancel",
     "--task", cancellable.taskId,
     "--expected-revision", String(cancellable.taskRevision),
+    "--attempt", cancellable.attemptId,
+    "--expected-attempt-revision", String(cancellable.attemptRevision),
     "--json",
   ]);
   expect(cancelled.code).toBe(0);
@@ -838,6 +844,8 @@ test("cancels with revision checks and retries only a failed task as a new attem
     "task", "retry",
     "--task", retryable.taskId,
     "--expected-revision", String(retryable.taskRevision),
+    "--attempt", retryable.attemptId,
+    "--expected-attempt-revision", String(retryable.attemptRevision),
     "--json",
   ]);
   expect(retried.code).toBe(0);
@@ -845,6 +853,9 @@ test("cancels with revision checks and retries only a failed task as a new attem
     taskId: retryable.taskId,
     status: "queued",
     revision: retryable.taskRevision + 1,
+    attemptId: `${retryable.taskId}:attempt:2`,
+    attemptNumber: 2,
+    continuesAttemptId: retryable.attemptId,
     resultText: "",
     errorText: "",
     parentRuntimeRunId: "",

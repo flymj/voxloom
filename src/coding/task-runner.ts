@@ -206,6 +206,7 @@ export class TaskRunner implements CodingTaskExecutor {
       taskSpecDigest: spec.specDigest,
       authorityDigest: permission.snapshotDigest,
       effectiveInputDigest,
+      attemptInputs,
       ...(task.runtimeSessionId === ""
         ? {}
         : { existingSessionId: task.runtimeSessionId }),

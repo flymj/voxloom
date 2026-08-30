@@ -9,6 +9,14 @@ export interface CodingTaskOutboxRegistry {
     installationId: string;
     availableAt: number;
   }): unknown;
+  getCodingAttemptSchedule?(attemptId: string): {
+    status: string;
+    installationId: string;
+  } | null;
+  resumeCodingAttemptSchedule?(
+    attemptId: string,
+    availableAt: number,
+  ): unknown;
   ensureCodingDeliverySchedule(input: {
     deliveryId: string;
     attemptId: string;
@@ -64,11 +72,23 @@ export class CodingTaskOutboxReconciler {
       if (task === null || task.installationId !== identity.installationId) {
         throw new Error("coding attempt schedule intent has no owned logical task");
       }
-      this.#registry.ensureCodingAttemptSchedule({
-        attemptId: intent.attemptId,
-        installationId: identity.installationId,
-        availableAt: intent.availableAt,
-      });
+      const scheduled = this.#registry.getCodingAttemptSchedule?.(intent.attemptId);
+      if (
+        scheduled?.status === "waiting_user" &&
+        attempt.status === "queued" &&
+        this.#registry.resumeCodingAttemptSchedule !== undefined
+      ) {
+        this.#registry.resumeCodingAttemptSchedule(
+          intent.attemptId,
+          intent.availableAt,
+        );
+      } else {
+        this.#registry.ensureCodingAttemptSchedule({
+          attemptId: intent.attemptId,
+          installationId: identity.installationId,
+          availableAt: intent.availableAt,
+        });
+      }
       store.markCodingScheduleIntentMaterialized(intent.attemptId, now);
       attemptsMaterialized += 1;
     }

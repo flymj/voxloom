@@ -22,6 +22,7 @@ import {
 } from "./task-attempt-model.ts";
 import { reduceCodingExecutorObservation } from "./task-result-reducer.ts";
 import { PublicPathPolicy } from "../presentation/public-path-policy.ts";
+import { DEFAULT_WAITING_PROMPT_TTL_MS } from "./task-lineage.ts";
 
 export class CodingTaskExecutionCoordinator {
   constructor(
@@ -433,19 +434,19 @@ function persistDurableAttemptOutcome(input: {
     return completed;
   }
   if (reduction.status === "waiting_user") {
-    const waiting = input.store.transitionCodingTaskAttempt({
+    const waiting = input.store.createCodingWaitingPrompt({
       attemptId: current.attemptId,
       expectedRevision: current.revision,
-      expectedStatus: "running",
-      nextStatus: "waiting_user",
-      updatedAt: input.outcome.completedAt,
+      prompt: reduction.prompt,
+      createdAt: input.outcome.completedAt,
+      expiresAt: input.outcome.completedAt + DEFAULT_WAITING_PROMPT_TTL_MS,
     });
     input.registry.completeCodingAttemptSchedule(
       current.attemptId,
       "waiting_user",
       input.outcome.completedAt,
     );
-    return waiting;
+    return waiting.attempt;
   }
   const terminal = input.store.finishCodingTaskAttempt({
     attemptId: current.attemptId,

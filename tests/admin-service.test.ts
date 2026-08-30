@@ -319,12 +319,28 @@ test("keeps task list safe and exposes attribution only for exact detail", () =>
     expect(JSON.stringify(aggregate)).not.toContain("sensitive");
     expect(JSON.stringify(scoped)).not.toContain("sensitive");
     expect(JSON.stringify(scoped)).not.toContain(value.codeRoot);
-    expect(value.service.taskDetail(task.taskId)).toMatchObject({
+    const detail = value.service.taskDetail(task.taskId);
+    expect(detail).toMatchObject({
       task: {
         actorId: "sensitive-actor",
         request: "sensitive coding request",
       },
+      logicalTask: {
+        taskId: task.taskId,
+        latestAttemptId: `${task.taskId}:attempt:1`,
+      },
+      attempts: [{
+        attempt: {
+          attemptId: `${task.taskId}:attempt:1`,
+          attemptNumber: 1,
+          status: "queued",
+        },
+        authority: { accessMode: "controlled_write" },
+        result: null,
+        runs: [],
+      }],
     });
+    expect(JSON.stringify(detail.attempts)).not.toContain(value.codeRoot);
   } finally {
     value.workspaces.close();
     value.registry.close();

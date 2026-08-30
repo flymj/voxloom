@@ -76,7 +76,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] workspace status|purge|purge-all [options] [--json]
   voxloom [--data-dir PATH] task list [--installation ID] [--state STATE] [--json]
   voxloom [--data-dir PATH] task show --task ID [--json]
-  voxloom [--data-dir PATH] task cancel|retry --task ID --expected-revision N [--json]
+  voxloom [--data-dir PATH] task cancel|retry --task ID --expected-revision N --attempt ID --expected-attempt-revision N [--json]
   voxloom [--data-dir PATH] task repair-summary --task ID --expected-revision N --summary TEXT [--json]
   voxloom [--data-dir PATH] console [--port N] [--host ADDR]
   voxloom [--data-dir PATH] serve
@@ -1497,13 +1497,30 @@ async function taskCommand(
     const options = parseOptions(args.slice(1), [
       "--task",
       "--expected-revision",
+      "--attempt",
+      "--expected-attempt-revision",
     ]);
     const taskId = required(options, "--task");
     const expectedRevision = integer(options, "--expected-revision")!;
+    const expectedAttemptId = required(options, "--attempt");
+    const expectedAttemptRevision = integer(
+      options,
+      "--expected-attempt-revision",
+    )!;
     return success(
       action === "cancel"
-        ? admin.cancelTask(taskId, expectedRevision)
-        : admin.retryTask(taskId, expectedRevision),
+        ? admin.cancelTask(
+            taskId,
+            expectedRevision,
+            expectedAttemptId,
+            expectedAttemptRevision,
+          )
+        : admin.retryTask(
+            taskId,
+            expectedRevision,
+            expectedAttemptId,
+            expectedAttemptRevision,
+          ),
       json,
     );
   }

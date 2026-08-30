@@ -19,6 +19,7 @@ import {
 } from "../storage/registry.ts";
 import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import { CodingTaskService } from "../coding/task-service.ts";
+import { createWaitingPromptAnchor } from "../coding/task-lineage.ts";
 import type { CodingTaskStatus } from "../coding/task-model.ts";
 import type {
   AutomationJob,
@@ -932,8 +933,48 @@ export class AdminService {
 
   taskDetail(taskId: string) {
     const context = this.#taskContext(taskId);
+    const logicalTask = context.store.getLogicalCodingTask(taskId);
+    const attempts = logicalTask === null
+      ? []
+      : context.store.listCodingTaskAttempts(taskId).map((attempt) => {
+          const permission = context.store.getCodingPermissionSnapshot(
+            attempt.permissionSnapshotId,
+          );
+          const prompt = attempt.waitingPromptId === null
+            ? null
+            : context.store.getCodingWaitingPrompt(attempt.waitingPromptId);
+          return {
+            attempt,
+            authority: permission === null
+              ? null
+              : {
+                  accessMode: permission.accessMode,
+                  snapshotDigest: permission.snapshotDigest,
+                  codingWorkspaceRevision: permission.codingWorkspaceRevision,
+                  authorizedAt: permission.authorizedAt,
+                  expiresAt: permission.expiresAt,
+                },
+            result: attempt.resultId === null
+              ? null
+              : context.store.getCodingTaskResult(attempt.resultId),
+            runs: context.store.listCodingExecutionRuns(attempt.attemptId),
+            deliveries: context.store.listCodingTaskDeliveries(attempt.attemptId),
+            waitingPrompt: prompt === null || permission === null
+              ? null
+              : {
+                  ...prompt,
+                  anchor: createWaitingPromptAnchor({
+                    attemptId: attempt.attemptId,
+                    waitingPromptId: prompt.waitingPromptId,
+                    expectedAttemptRevision: prompt.expectedAttemptRevision,
+                  }, permission.snapshotDigest),
+                },
+          };
+        });
     return {
       task: context.task,
+      logicalTask,
+      attempts,
       schedule: context.schedule,
       runs: context.store.listCodingTaskRuns(taskId),
       events: context.store.listCodingTaskEvents(taskId),
@@ -950,7 +991,13 @@ export class AdminService {
     };
   }
 
-  cancelTask(taskId: string, expectedRevision: number, now = Date.now()) {
+  cancelTask(
+    taskId: string,
+    expectedRevision: number,
+    expectedAttemptId: string,
+    expectedAttemptRevision: number,
+    now = Date.now(),
+  ) {
     const context = this.#taskContext(taskId);
     return revisionChecked(
       () => new CodingTaskService(this.#registry, this.#workspaces)
@@ -958,19 +1005,29 @@ export class AdminService {
           installation: context.installation,
           taskId,
           expectedRevision,
+          expectedAttemptId,
+          expectedAttemptRevision,
           now,
         }),
       () => this.#taskContext(taskId).task.revision,
     );
   }
 
-  retryTask(taskId: string, expectedRevision: number, now = Date.now()) {
+  retryTask(
+    taskId: string,
+    expectedRevision: number,
+    expectedAttemptId: string,
+    expectedAttemptRevision: number,
+    now = Date.now(),
+  ) {
     const context = this.#taskContext(taskId);
     return revisionChecked(
       () => new CodingTaskService(this.#registry, this.#workspaces).requestRetry({
         installation: context.installation,
         taskId,
         expectedRevision,
+        expectedAttemptId,
+        expectedAttemptRevision,
         now,
       }),
       () => this.#taskContext(taskId).task.revision,

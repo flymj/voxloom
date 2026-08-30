@@ -34,6 +34,7 @@ import {
 import { Registry } from "../src/storage/registry.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
 import { ACTIVATION_RESEND_REQUIRED } from "../src/runtime/coding-task-runtime.ts";
+import { createWaitingPromptAnchor } from "../src/coding/task-lineage.ts";
 
 const roots: string[] = [];
 const registries: Registry[] = [];
@@ -2456,6 +2457,11 @@ test("cancels a queued task immediately without invoking Runtime", () => {
   expect(value.registry.getCodingTaskSchedule(task.taskId)?.status).toBe(
     "cancelled",
   );
+  expect(value.workspaces.open(value.installation).getCodingTaskAttempt(
+    `${task.taskId}:attempt:1`,
+  )).toMatchObject({ status: "cancelled", endedAt: 25 });
+  expect(value.registry.getCodingAttemptSchedule(`${task.taskId}:attempt:1`))
+    .toMatchObject({ status: "cancelled" });
   expect(value.workspaces.open(value.installation).listRecentCodingContexts(8).at(-1)?.text)
     .toContain("执行结果摘要: 任务已取消。");
 });
@@ -2575,6 +2581,235 @@ test("protocol-v2 retry keeps acceptance and replaces terminal completion effect
     status: "queued",
     attemptCount: 0,
   });
+});
+
+test("explicit retry creates a fresh immutable attempt and authority snapshot", () => {
+  const value = fixture("group-attempt-retry");
+  const service = new CodingTaskService(value.registry, value.workspaces);
+  const legacy = service.admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    acknowledgement: "收到。",
+    admittedAt: 20,
+  });
+  const store = value.workspaces.open(value.installation);
+  const firstId = `${legacy.taskId}:attempt:1`;
+  const queued = store.getCodingTaskAttempt(firstId)!;
+  const running = store.transitionCodingTaskAttempt({
+    attemptId: firstId,
+    expectedRevision: queued.revision,
+    expectedStatus: "queued",
+    nextStatus: "running",
+    updatedAt: 25,
+    patch: { startedAt: 25 },
+  });
+  const failedAttempt = store.finishCodingTaskAttempt({
+    attemptId: firstId,
+    expectedRevision: running.revision,
+    expectedStatus: "running",
+    nextStatus: "failed",
+    endedAt: 30,
+  });
+  value.registry.claimCodingAttemptFor(firstId, "attempt-worker", 21, 100);
+  value.registry.completeCodingAttemptSchedule(firstId, "failed", 30);
+  value.registry.claimCodingTask("legacy-worker", 21, 100);
+  value.registry.completeCodingTaskSchedule(legacy.taskId, "failed", 30);
+  const failedLegacy = store.transitionCodingTask({
+    taskId: legacy.taskId,
+    expectedRevision: legacy.revision,
+    expectedStatus: "queued",
+    nextStatus: "failed",
+    updatedAt: 30,
+    eventType: "test.failed",
+    detail: {},
+    patch: { errorText: "第一次失败", completedAt: 30 },
+  });
+
+  const retried = service.requestRetry({
+    installation: value.installation,
+    taskId: legacy.taskId,
+    expectedRevision: failedLegacy.revision,
+    expectedAttemptId: firstId,
+    expectedAttemptRevision: failedAttempt.revision,
+    now: 40,
+  });
+
+  expect(retried).toMatchObject({
+    taskId: legacy.taskId,
+    status: "queued",
+    attemptId: `${legacy.taskId}:attempt:2`,
+    continuesAttemptId: firstId,
+    attemptNumber: 2,
+  });
+  expect(store.getCodingTaskAttempt(firstId)).toEqual(failedAttempt);
+  const second = store.getCodingTaskAttempt(`${legacy.taskId}:attempt:2`)!;
+  expect(second).toMatchObject({
+    status: "queued",
+    continuesAttemptId: firstId,
+    attemptNumber: 2,
+  });
+  expect(store.getCodingPermissionSnapshot(second.permissionSnapshotId)).toMatchObject({
+    attemptId: second.attemptId,
+    authorizedAt: 40,
+  });
+  expect(store.getCodingTaskSpec(second.taskSpecId)).toMatchObject({
+    attemptId: second.attemptId,
+    taskId: legacy.taskId,
+  });
+  expect(value.registry.getCodingAttemptSchedule(second.attemptId)).toMatchObject({
+    status: "queued",
+  });
+});
+
+test("only a signed active waiting anchor appends input and resumes its attempt", () => {
+  const value = fixture("group-waiting-anchor");
+  const service = new CodingTaskService(value.registry, value.workspaces);
+  const legacy = service.admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    admittedAt: 20,
+  });
+  const store = value.workspaces.open(value.installation);
+  const attemptId = `${legacy.taskId}:attempt:1`;
+  const queued = store.getCodingTaskAttempt(attemptId)!;
+  const running = store.transitionCodingTaskAttempt({
+    attemptId,
+    expectedRevision: queued.revision,
+    expectedStatus: "queued",
+    nextStatus: "running",
+    updatedAt: 25,
+    patch: { startedAt: 25 },
+  });
+  const waiting = store.createCodingWaitingPrompt({
+    attemptId,
+    expectedRevision: running.revision,
+    prompt: "请选择目标分支",
+    createdAt: 30,
+    expiresAt: 30 + 7 * 24 * 60 * 60 * 1_000,
+  });
+  value.registry.claimCodingAttemptFor(attemptId, "wait-worker", 21, 100);
+  value.registry.completeCodingAttemptSchedule(attemptId, "waiting_user", 30);
+  value.registry.claimCodingTask("legacy-wait-worker", 21, 100);
+  value.registry.completeCodingTaskSchedule(legacy.taskId, "waiting", 30);
+  const legacyWaiting = store.transitionCodingTask({
+    taskId: legacy.taskId,
+    expectedRevision: legacy.revision,
+    expectedStatus: "queued",
+    nextStatus: "waiting",
+    updatedAt: 30,
+    eventType: "execution.waiting",
+    detail: {},
+  });
+  const authority = store.getCodingPermissionSnapshot(
+    waiting.attempt.permissionSnapshotId,
+  )!;
+  const anchor = createWaitingPromptAnchor({
+    attemptId,
+    waitingPromptId: waiting.prompt.waitingPromptId,
+    expectedAttemptRevision: waiting.attempt.revision,
+  }, authority.snapshotDigest);
+
+  expect(() => service.answerWaitingPrompt({
+    installation: value.installation,
+    anchor: `${anchor}x`,
+    sourceInboxId: "reply-1",
+    content: "main",
+    now: 40,
+  })).toThrow("waiting prompt anchor");
+  expect(store.getCodingTaskAttempt(attemptId)).toEqual(waiting.attempt);
+
+  const resumed = service.answerWaitingPrompt({
+    installation: value.installation,
+    anchor,
+    sourceInboxId: "reply-1",
+    content: "main",
+    now: 40,
+  });
+
+  expect(resumed).toMatchObject({ attemptId, status: "queued" });
+  expect(store.listCodingAttemptInputs(attemptId)).toEqual([
+    expect.objectContaining({ ordinal: 1, kind: "initial" }),
+    expect.objectContaining({
+      ordinal: 2,
+      kind: "waiting_reply",
+      waitingPromptId: waiting.prompt.waitingPromptId,
+      sourceInboxId: "reply-1",
+      content: "main",
+    }),
+  ]);
+  expect(store.getCodingWaitingPrompt(waiting.prompt.waitingPromptId)).toMatchObject({
+    state: "answered",
+    answeredByInboxId: "reply-1",
+  });
+  expect(value.registry.getCodingAttemptSchedule(attemptId)).toMatchObject({
+    status: "queued",
+  });
+  expect(store.getCodingTask(legacy.taskId)).toMatchObject({
+    status: "queued",
+    revision: legacyWaiting.revision + 1,
+  });
+});
+
+test("an expired waiting anchor cancels the attempt instead of reviving authority", () => {
+  const value = fixture("group-expired-anchor");
+  const service = new CodingTaskService(value.registry, value.workspaces);
+  const legacy = service.admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    admittedAt: 20,
+  });
+  const store = value.workspaces.open(value.installation);
+  const attemptId = `${legacy.taskId}:attempt:1`;
+  const queued = store.getCodingTaskAttempt(attemptId)!;
+  const running = store.transitionCodingTaskAttempt({
+    attemptId,
+    expectedRevision: queued.revision,
+    expectedStatus: "queued",
+    nextStatus: "running",
+    updatedAt: 25,
+  });
+  const waiting = store.createCodingWaitingPrompt({
+    attemptId,
+    expectedRevision: running.revision,
+    prompt: "请选择目标分支",
+    createdAt: 30,
+    expiresAt: 35,
+  });
+  value.registry.claimCodingAttemptFor(attemptId, "expired-worker", 21, 100);
+  value.registry.completeCodingAttemptSchedule(attemptId, "waiting_user", 30);
+  const authority = store.getCodingPermissionSnapshot(
+    waiting.attempt.permissionSnapshotId,
+  )!;
+  const anchor = createWaitingPromptAnchor({
+    attemptId,
+    waitingPromptId: waiting.prompt.waitingPromptId,
+    expectedAttemptRevision: waiting.attempt.revision,
+  }, authority.snapshotDigest);
+
+  expect(() => service.answerWaitingPrompt({
+    installation: value.installation,
+    anchor,
+    sourceInboxId: "late-reply",
+    content: "main",
+    now: 40,
+  })).toThrow("expired; create a new attempt");
+  expect(store.getCodingTaskAttempt(attemptId)).toMatchObject({
+    status: "cancelled",
+    endedAt: 40,
+  });
+  expect(store.getCodingWaitingPrompt(waiting.prompt.waitingPromptId)).toMatchObject({
+    state: "expired",
+  });
+  expect(value.registry.getCodingAttemptSchedule(attemptId)).toMatchObject({
+    status: "cancelled",
+  });
+  expect(store.listCodingAttemptInputs(attemptId)).toHaveLength(1);
 });
 
 test("reclaims a running cancellation after its worker lease expires", () => {

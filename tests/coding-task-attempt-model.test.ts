@@ -10,6 +10,10 @@ import {
   type CodingTaskResult,
 } from "../src/coding/task-attempt-model.ts";
 import { reduceCodingExecutorObservation } from "../src/coding/task-result-reducer.ts";
+import {
+  createWaitingPromptAnchor,
+  verifyWaitingPromptAnchor,
+} from "../src/coding/task-lineage.ts";
 
 describe("coding task attempt result reduction", () => {
   test("turns a usable executor partial into a completed result with explicit gaps", () => {
@@ -119,4 +123,22 @@ test("deterministic attempt identities keep semantic and physical work separate"
   expect(taskSpecId("task-1:attempt:3")).toBe("task-1:attempt:3:spec");
   expect(resultId("task-1:attempt:3")).toBe("task-1:attempt:3:result");
   expect(() => attemptId("task-1", 0)).toThrow("attempt number must be positive");
+});
+
+test("waiting prompt anchors bind one attempt revision to its frozen authority", () => {
+  const payload = {
+    attemptId: "task-1:attempt:1",
+    waitingPromptId: "task-1:attempt:1:waiting:3",
+    expectedAttemptRevision: 3,
+  };
+  const anchor = createWaitingPromptAnchor(payload, "sha256:authority-a");
+
+  expect(anchor).not.toContain(payload.attemptId);
+  expect(verifyWaitingPromptAnchor(anchor, "sha256:authority-a")).toEqual(payload);
+  expect(() => verifyWaitingPromptAnchor(anchor, "sha256:authority-b")).toThrow(
+    "waiting prompt anchor signature mismatch",
+  );
+  expect(() => verifyWaitingPromptAnchor(`${anchor}x`, "sha256:authority-a")).toThrow(
+    "waiting prompt anchor",
+  );
 });
