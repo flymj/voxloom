@@ -120,7 +120,14 @@ set -euo pipefail
 export PATH="\$HOME/.bun/bin:\$PATH"
 expected_voxloom="\$(git -C "${REMOTE_DIR}" rev-parse HEAD)"
 expected_runtime="\$(git -C "${REMOTE_RUNTIME_DIR}" rev-parse HEAD)"
+doctor_status=0
+set +e
 report="\$("${REMOTE_BIN}" --data-dir "${REMOTE_DATA_DIR}" doctor --json)"
+doctor_status="\$?"
+set -e
+if test "\$doctor_status" -ne 0; then
+  echo "doctor reported non-release diagnostics; validating release-critical fields" >&2
+fi
 printf '%s' "\$report" | EXPECTED_VOXLOOM="\$expected_voxloom" EXPECTED_RUNTIME="\$expected_runtime" bunx bun@${BUN_VERSION} -e '
   const report = JSON.parse(await Bun.stdin.text());
   if (report.voxloomSourceRevision !== process.env.EXPECTED_VOXLOOM) throw new Error("VoxLoom build revision mismatch");

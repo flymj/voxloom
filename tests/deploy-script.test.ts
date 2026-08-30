@@ -20,3 +20,9 @@ test("deployment waits through activation and restores both binaries on failure"
   expect(script).toContain("cp -a \"${REMOTE_BIN}.previous\" \"${REMOTE_BIN}\"");
   expect(script).toContain("cp -a \"${REMOTE_AERIE_BIN}.previous\" \"${REMOTE_AERIE_BIN}\"");
 });
+
+test("deployment still validates doctor JSON when historical diagnostics exit non-zero", () => {
+  expect(script).toContain("doctor_status=0");
+  expect(script).toContain("doctor_status=\"\\$?\"");
+  expect(script).toContain("doctor reported non-release diagnostics");
+});
