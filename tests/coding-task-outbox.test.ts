@@ -16,6 +16,8 @@ import {
   type LogicalCodingTask,
 } from "../src/coding/task-attempt-model.ts";
 import { CodingTaskOutboxReconciler } from "../src/coding/task-outbox-reconciler.ts";
+import { codingEventProjector } from "../src/coding/coding-projection.ts";
+import { repairProjectionOnlyCodingDeliverySchedules } from "../src/coding/coding-event-repair.ts";
 import { Registry } from "../src/storage/registry.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
 
@@ -69,6 +71,72 @@ test("materializes attempt and delivery schedules from the workspace outbox once
     });
   expect(store.listPendingCodingScheduleIntents()).toEqual([]);
   expect(store.listPendingCodingDeliveryScheduleIntents()).toEqual([]);
+});
+
+test("replays an event-sourced delivery recovery into a dead-letter registry schedule", () => {
+  const root = mkdtempSync(join(tmpdir(), "voxloom-coding-outbox-recovery-"));
+  roots.push(root);
+  const registry = Registry.open(join(root, "registry.sqlite"));
+  registries.push(registry);
+  const workspaces = new WorkspaceManager(join(root, "workspaces"));
+  managers.push(workspaces);
+  const identity = {
+    workspaceId: crypto.randomUUID(),
+    installationId: crypto.randomUUID(),
+  };
+  const store = workspaces.open(identity);
+  const bundle = admission(identity.installationId);
+  store.admitCodingTaskAttempt({
+    ...bundle,
+    references: [],
+    scheduleAvailableAt: 100,
+  });
+  const reconciler = new CodingTaskOutboxReconciler({ registry, workspaces });
+  reconciler.reconcileInstallation(identity, 110);
+  expect(registry.claimCodingDeliveryFor(
+    bundle.acceptanceDelivery.deliveryId,
+    "delivery-worker",
+    111,
+    40,
+  )).not.toBeNull();
+  registry.completeCodingDeliverySchedule(
+    bundle.acceptanceDelivery.deliveryId,
+    "dead_letter",
+    112,
+  );
+
+  expect(repairProjectionOnlyCodingDeliverySchedules(
+    store,
+    registry,
+    identity.installationId,
+    120,
+  )).toEqual([expect.objectContaining({
+    deliveryId: bundle.acceptanceDelivery.deliveryId,
+    reasonCode: "projection_registry_divergence",
+  })]);
+  store.projectionRunner().catchUp(codingEventProjector);
+
+  expect(reconciler.reconcileInstallation(identity, 121)).toEqual({
+    attemptsMaterialized: 0,
+    deliveriesMaterialized: 1,
+  });
+  expect(registry.getCodingDeliverySchedule(bundle.acceptanceDelivery.deliveryId))
+    .toMatchObject({
+      status: "pending",
+      attemptCount: 0,
+      leaseOwner: null,
+      availableAt: 120,
+    });
+  expect(repairProjectionOnlyCodingDeliverySchedules(
+    store,
+    registry,
+    identity.installationId,
+    130,
+  )).toEqual([]);
+  expect(reconciler.reconcileInstallation(identity, 131)).toEqual({
+    attemptsMaterialized: 0,
+    deliveriesMaterialized: 0,
+  });
 });
 
 function admission(installationId: string) {

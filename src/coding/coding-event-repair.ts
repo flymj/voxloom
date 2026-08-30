@@ -10,6 +10,22 @@ export interface CodingContinuationRepairResult {
   migrationGaps: string[];
 }
 
+export interface CodingDeliveryScheduleRepairRegistry {
+  listCodingDeliverySchedules(): Array<{
+    deliveryId: string;
+    attemptId: string;
+    installationId: string;
+    status: string;
+  }>;
+}
+
+export interface CodingDeliveryScheduleRepairResult {
+  deliveryId: string;
+  attemptId: string;
+  commandId: string;
+  reasonCode: "projection_registry_divergence";
+}
+
 function event(
   eventId: string,
   eventType: string,
@@ -170,6 +186,81 @@ export function repairProjectionOnlyCodingContinuations(
       });
       repaired.push({ attemptId: attempt.attemptId, commandId, migrationGaps });
     }
+  }
+  return repaired;
+}
+
+export function repairProjectionOnlyCodingDeliverySchedules(
+  store: WorkspaceStore,
+  registry: CodingDeliveryScheduleRepairRegistry,
+  installationId: string,
+  now: number,
+): CodingDeliveryScheduleRepairResult[] {
+  if (!Number.isSafeInteger(now) || now < 0) {
+    throw new Error("coding delivery repair time is invalid");
+  }
+  const repaired: CodingDeliveryScheduleRepairResult[] = [];
+  for (const schedule of registry.listCodingDeliverySchedules()) {
+    if (
+      schedule.installationId !== installationId ||
+      schedule.status !== "dead_letter"
+    ) {
+      continue;
+    }
+    const delivery = store.getCodingTaskDelivery(schedule.deliveryId);
+    if (
+      delivery === null ||
+      delivery.attemptId !== schedule.attemptId ||
+      delivery.state !== "pending"
+    ) {
+      continue;
+    }
+    const deliveryEvents = store.domainEvents().readAggregate(
+      "coding_delivery",
+      delivery.deliveryId,
+    );
+    if (
+      deliveryEvents.some((item) =>
+        item.eventType === "CodingDeliveryRecoveryRequested"
+      )
+    ) {
+      continue;
+    }
+    const attempt = store.getCodingTaskAttempt(delivery.attemptId);
+    if (attempt === null) {
+      throw new Error(`coding delivery ${delivery.deliveryId} has no attempt`);
+    }
+    const commandId = `coding-repair-delivery:${delivery.deliveryId}`;
+    const reasonCode = "projection_registry_divergence" as const;
+    store.domainEvents().appendCommand({
+      commandId,
+      correlationId: attempt.taskId,
+      appends: [{
+        aggregateType: "coding_delivery",
+        aggregateId: delivery.deliveryId,
+        expectedSequence: deliveryEvents.length,
+        events: [event(
+          `${commandId}:recovery-requested`,
+          "CodingDeliveryRecoveryRequested",
+          now,
+          deliveryEvents.at(-1)?.eventId ?? null,
+          {
+            deliveryId: delivery.deliveryId,
+            attemptId: delivery.attemptId,
+            availableAt: now,
+            reasonCode,
+            recoveredAt: now,
+          },
+        )],
+      }],
+      result: { deliveryId: delivery.deliveryId, reasonCode },
+    });
+    repaired.push({
+      deliveryId: delivery.deliveryId,
+      attemptId: delivery.attemptId,
+      commandId,
+      reasonCode,
+    });
   }
   return repaired;
 }

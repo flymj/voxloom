@@ -10,6 +10,7 @@ import {
   type CodingAttemptTerminalV1,
   type CodingAttemptWaitingV1,
   type CodingDeliveryFailedV1,
+  type CodingDeliveryRecoveryRequestedV1,
   type CodingDeliveryRequestedV1,
   type CodingDeliveryStartedV1,
   type CodingDeliverySucceededV1,
@@ -853,6 +854,29 @@ function applyDeliveryFailed(database: Database, event: DomainEventEnvelope): vo
   );
 }
 
+function applyDeliveryRecoveryRequested(
+  database: Database,
+  event: DomainEventEnvelope,
+): void {
+  const payload = objectPayload<CodingDeliveryRecoveryRequestedV1>(event);
+  const changed = database.query(
+    `UPDATE coding_task_deliveries
+     SET state='pending',attempt_count=0,last_error='',revision=revision+1,updated_at=?
+     WHERE delivery_id=? AND attempt_id=? AND state IN ('pending','retry','dead_letter')`,
+  ).run(
+    payload.recoveredAt,
+    payload.deliveryId,
+    payload.attemptId,
+  );
+  if (Number(changed.changes) !== 1) {
+    throw new Error("coding delivery recovery transition is invalid");
+  }
+  database.query(
+    `UPDATE coding_delivery_schedule_outbox
+     SET state='pending',available_at=?,updated_at=? WHERE delivery_id=?`,
+  ).run(payload.availableAt, payload.recoveredAt, payload.deliveryId);
+}
+
 function applyFeedbackRecorded(database: Database, event: DomainEventEnvelope): void {
   const { feedback } = objectPayload<CodingFeedbackRecordedV1>(event);
   database.query(
@@ -1015,6 +1039,9 @@ export const codingEventProjector: EventProjector = {
         return;
       case "CodingDeliveryFailed":
         applyDeliveryFailed(database, event);
+        return;
+      case "CodingDeliveryRecoveryRequested":
+        applyDeliveryRecoveryRequested(database, event);
         return;
       case "CodingFeedbackRecorded":
         applyFeedbackRecorded(database, event);

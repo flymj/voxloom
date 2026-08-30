@@ -5,6 +5,7 @@ import type {
 import { canonicalDigest } from "./canonical-digest.ts";
 import type {
   CodingAttemptQueuedV1,
+  CodingDeliveryRecoveryRequestedV1,
   CodingDeliveryRequestedV1,
 } from "./coding-events.ts";
 
@@ -29,6 +30,13 @@ export interface CodingTaskOutboxRegistry {
     attemptId: string;
     installationId: string;
     availableAt: number;
+  }): unknown;
+  recoverDeadLetterCodingDeliverySchedule?(input: {
+    deliveryId: string;
+    attemptId: string;
+    installationId: string;
+    availableAt: number;
+    recoveredAt: number;
   }): unknown;
 }
 
@@ -120,6 +128,23 @@ export class CodingTaskOutboxReconciler {
           });
           store.markCodingDeliveryScheduleIntentMaterialized(
             payload.delivery.deliveryId,
+            now,
+          );
+          deliveriesMaterialized += 1;
+        } else if (event.eventType === "CodingDeliveryRecoveryRequested") {
+          const payload = event.payload as CodingDeliveryRecoveryRequestedV1;
+          if (this.#registry.recoverDeadLetterCodingDeliverySchedule === undefined) {
+            throw new Error("coding delivery recovery schedule support is unavailable");
+          }
+          this.#registry.recoverDeadLetterCodingDeliverySchedule({
+            deliveryId: payload.deliveryId,
+            attemptId: payload.attemptId,
+            installationId: identity.installationId,
+            availableAt: payload.availableAt,
+            recoveredAt: payload.recoveredAt,
+          });
+          store.markCodingDeliveryScheduleIntentMaterialized(
+            payload.deliveryId,
             now,
           );
           deliveriesMaterialized += 1;

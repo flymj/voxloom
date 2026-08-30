@@ -120,6 +120,14 @@ export interface CodingDeliveryFailedV1 {
   failedAt: number;
 }
 
+export interface CodingDeliveryRecoveryRequestedV1 {
+  deliveryId: string;
+  attemptId: string;
+  availableAt: number;
+  reasonCode: "projection_registry_divergence";
+  recoveredAt: number;
+}
+
 export interface CodingFeedbackRecordedV1 {
   feedback: {
     feedbackId: string;
@@ -164,6 +172,7 @@ export type CodingDomainEvent =
   | CodingEvent<"CodingDeliveryStarted", CodingDeliveryStartedV1>
   | CodingEvent<"CodingDeliverySucceeded", CodingDeliverySucceededV1>
   | CodingEvent<"CodingDeliveryFailed", CodingDeliveryFailedV1>
+  | CodingEvent<"CodingDeliveryRecoveryRequested", CodingDeliveryRecoveryRequestedV1>
   | CodingEvent<"CodingFeedbackRecorded", CodingFeedbackRecordedV1>;
 
 export const CODING_EVENT_TYPES = new Set<CodingDomainEvent["eventType"]>([
@@ -183,5 +192,6 @@ export const CODING_EVENT_TYPES = new Set<CodingDomainEvent["eventType"]>([
   "CodingDeliveryStarted",
   "CodingDeliverySucceeded",
   "CodingDeliveryFailed",
+  "CodingDeliveryRecoveryRequested",
   "CodingFeedbackRecorded",
 ]);

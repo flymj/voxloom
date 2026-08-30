@@ -4302,6 +4302,61 @@ export class Registry {
     }
   }
 
+  recoverDeadLetterCodingDeliverySchedule(input: {
+    deliveryId: string;
+    attemptId: string;
+    installationId: string;
+    availableAt: number;
+    recoveredAt: number;
+  }): CodingDeliveryScheduleRecord {
+    if (
+      input.deliveryId.trim() === "" ||
+      input.attemptId.trim() === "" ||
+      input.installationId.trim() === "" ||
+      !Number.isSafeInteger(input.availableAt) ||
+      input.availableAt < 0 ||
+      !Number.isSafeInteger(input.recoveredAt) ||
+      input.recoveredAt < 0
+    ) {
+      throw new Error("coding delivery recovery schedule is invalid");
+    }
+    return this.db.transaction(() => {
+      const existing = this.getCodingDeliverySchedule(input.deliveryId);
+      if (existing === null) {
+        throw new Error(`coding delivery schedule ${input.deliveryId} not found`);
+      }
+      if (
+        existing.attemptId !== input.attemptId ||
+        existing.installationId !== input.installationId
+      ) {
+        throw new PersistenceConflictError("coding delivery recovery ownership differs");
+      }
+      if (existing.status !== "dead_letter") {
+        if (existing.status === "completed") {
+          throw new PersistenceConflictError("completed coding delivery cannot be recovered");
+        }
+        return existing;
+      }
+      const changed = this.db.query(
+        `UPDATE coding_delivery_schedule
+         SET status='pending',attempt_count=0,lease_owner=NULL,lease_until=NULL,
+             available_at=?,updated_at=?
+         WHERE delivery_id=? AND attempt_id=? AND installation_id=?
+           AND status='dead_letter'`,
+      ).run(
+        input.availableAt,
+        input.recoveredAt,
+        input.deliveryId,
+        input.attemptId,
+        input.installationId,
+      );
+      if (Number(changed.changes) !== 1) {
+        throw new PersistenceConflictError("coding delivery recovery status changed");
+      }
+      return this.getCodingDeliverySchedule(input.deliveryId)!;
+    }).immediate();
+  }
+
   completeCodingDeliverySchedule(
     deliveryId: string,
     status: "completed" | "dead_letter",

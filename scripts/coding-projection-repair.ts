@@ -2,7 +2,11 @@
 import { resolvePaths } from "../src/config/paths.ts";
 import { codingEventProjector } from "../src/coding/coding-projection.ts";
 import { verifyCodingProjection } from "../src/coding/coding-projection-verifier.ts";
-import { repairProjectionOnlyCodingContinuations } from "../src/coding/coding-event-repair.ts";
+import {
+  repairProjectionOnlyCodingContinuations,
+  repairProjectionOnlyCodingDeliverySchedules,
+} from "../src/coding/coding-event-repair.ts";
+import { CodingTaskOutboxReconciler } from "../src/coding/task-outbox-reconciler.ts";
 import { Registry } from "../src/storage/registry.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
 
@@ -16,6 +20,7 @@ const json = args.includes("--json");
 const registry = Registry.open(paths.registryDb);
 const workspaces = new WorkspaceManager(paths.workspacesDir);
 try {
+  const reconciler = new CodingTaskOutboxReconciler({ registry, workspaces });
   const reports = registry.listInstallations().map((installation) => {
     const store = workspaces.open(installation);
     const repaired = repairProjectionOnlyCodingContinuations(
@@ -23,16 +28,30 @@ try {
       installation.provider,
     );
     store.projectionRunner().rebuild(codingEventProjector);
+    const repairedDeliveries = repairProjectionOnlyCodingDeliverySchedules(
+      store,
+      registry,
+      installation.installationId,
+      Date.now(),
+    );
+    store.projectionRunner().rebuild(codingEventProjector);
+    const outbox = reconciler.reconcileInstallation(installation, Date.now());
     return {
       installationId: installation.installationId,
       repaired,
+      repairedDeliveries,
+      outbox,
       verification: verifyCodingProjection(store),
     };
   });
   const result = {
-    schemaVersion: "voxloom.coding-projection-repair.v1",
+    schemaVersion: "voxloom.coding-projection-repair.v2",
     repairedAttemptCount: reports.reduce(
       (count, report) => count + report.repaired.length,
+      0,
+    ),
+    repairedDeliveryCount: reports.reduce(
+      (count, report) => count + report.repairedDeliveries.length,
       0,
     ),
     matches: reports.every((report) => report.verification.matches),

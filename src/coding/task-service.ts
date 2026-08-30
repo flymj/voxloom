@@ -126,6 +126,13 @@ export interface CodingTaskSchedulePort {
     installationId: string;
     availableAt: number;
   }): unknown;
+  recoverDeadLetterCodingDeliverySchedule?(input: {
+    deliveryId: string;
+    attemptId: string;
+    installationId: string;
+    availableAt: number;
+    recoveredAt: number;
+  }): unknown;
 }
 
 export type CodingTaskRetryResult = CodingTaskRecord & {
@@ -779,6 +786,18 @@ export class CodingTaskService {
             }),
         ensureCodingDeliverySchedule: (input) =>
           ensureDelivery.call(this.schedule, input),
+        ...(this.schedule.recoverDeadLetterCodingDeliverySchedule === undefined
+          ? {}
+          : {
+              recoverDeadLetterCodingDeliverySchedule: (input: {
+                deliveryId: string;
+                attemptId: string;
+                installationId: string;
+                availableAt: number;
+                recoveredAt: number;
+              }) =>
+                this.schedule.recoverDeadLetterCodingDeliverySchedule!(input),
+            }),
       },
       workspaces: this.workspaces,
     }).reconcileInstallation(installation, now);
