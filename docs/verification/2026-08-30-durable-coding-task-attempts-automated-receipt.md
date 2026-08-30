@@ -2,9 +2,11 @@
 
 **Date:** 2026-08-30 (Asia/Shanghai)
 
-**Focused implementation gate:** PASS
+**Functional implementation gate:** PASS
 
-**Complete compiled/provenance gate:** PENDING Task 9
+**Compiled provenance gate:** BLOCKED by pre-existing external Runtime changes
+
+**Verified implementation commit:** `297bc1d5498b1ab2006b1375dd7989207d7759b0`
 
 This receipt covers the durable logical-task, immutable-attempt/result,
 reference, authority, waiting, delivery, feedback, migration, and diagnostic
@@ -14,7 +16,9 @@ implementation. It does not claim a real DingTalk or Feishu provider run.
 
 - Logical tasks own conversation lineage; explicit retry/continue creates a new
   immutable attempt. Ordinary follow-ups are new tasks and may carry bounded
-  immutable result references.
+  immutable result references. An explicit prior-result phrase selects the
+  latest completed result; topic similarity alone creates no reference or
+  continuation.
 - Every attempt owns a fresh frozen permission snapshot and TaskSpec. Aerie
   receives the TaskSpec, references, and append-only waiting inputs rather than
   the raw conversation.
@@ -32,15 +36,17 @@ implementation. It does not claim a real DingTalk or Feishu provider run.
   previous attempts and run generations.
 - Completion deliveries carry immutable result quality, gaps, evidence, and
   artifacts. Read-only work closes with Comments; controlled writes close with
-  Commit or PR. Delivery retry/dead-letter state cannot mutate the result.
+  Commit or PR. Missing write artifacts or structured verification evidence are
+  explicit `with_gaps` result gaps. Delivery retry/dead-letter state cannot
+  mutate the result.
 - Feedback is linked to delivery, attempt, and result. Only positive feedback
   on an immutable result creates a pending knowledge hint.
 
 ## Focused automated evidence
 
 ```text
-bun test tests/dispatcher.test.ts tests/doctor.test.ts tests/domain.test.ts
-73 passed, 0 failed, 314 expectations, 3 files
+bun test tests/coding-task.test.ts tests/task-admission.test.ts tests/dispatcher.test.ts
+117 passed, 0 failed, 572 expectations, 3 files
 
 bun run typecheck
 passed
@@ -69,22 +75,31 @@ Doctor exposes only counts and opaque IDs for:
 Tests verify that diagnostic serialization excludes task requests, result/card
 content, actor labels, provider identifiers, credentials, and local paths.
 
-## Pending final evidence
-
-Task 9 must record fresh results for:
+## Complete automated evidence
 
 ```text
 bun test
+389 passed, 0 failed, 2563 expectations, 42 files
+
 bun run typecheck
+passed
+
 bun run compile
+passed; 635 modules bundled; dist/voxloom compiled; 1 private build path neutralized
+
 bun run smoke:compiled
+blocked: compiled provenance is dirty
+
 git diff --check
+passed
 ```
 
-The compiled provenance smoke is expected to fail closed if the separately
-linked Flyclaw Runtime source remains dirty. That external condition must be
-reported separately and must not be hidden by modifying unrelated Runtime
-files.
+The compiled binary was rebuilt after commit `297bc1d` while the VoxLoom source
+tree was clean. The smoke then passed revision matching and failed only the
+source-cleanliness assertion. The separately linked Flyclaw Runtime was at
+commit `d092eefab56531853c665a8a955766ca24d2d40b` with pre-existing modified
+architecture-model files and untracked build/review assets. Those unrelated
+Runtime files were not changed or cleaned by this work.
 
 No push, merge, deployment, or real-provider acceptance is claimed by this
-intermediate receipt.
+automated receipt.
