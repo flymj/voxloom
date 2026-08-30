@@ -4,7 +4,7 @@
 
 **Date:** 2026-08-30
 
-**Status:** Approach approved in chat; pending written design review
+**Status:** Approved by the user on 2026-08-30
 
 **Scope:** The first decision made for an inbound message handled by an Agent
 that has both `assistant` and `coding` capabilities. This specification covers
@@ -181,11 +181,15 @@ An LLM response is nondeterministic, so the first valid intake decision must be
 persisted before either branch executes. Retry and restart reuse that decision
 instead of calling the model again.
 
-VoxLoom adds append-only `IntakeDecisionRecorded` and
-`IntakeDecisionFailed` events keyed idempotently by inbound inbox ID. A
-successful private workspace payload contains the validated, sanitized decision
-and decision digest. A failure payload contains only a bounded failure class and
-timing data. Their telemetry projection contains only:
+VoxLoom adds append-only `IntakeDecisionRecorded`, `IntakeDecisionFailed`, and
+`IntakeDecisionReplayed` events. Each inbox has exactly one idempotent terminal
+decision event (`Recorded` or `Failed`). A later durable inbox processing
+attempt may append one replay event keyed by inbox ID and inbox attempt number;
+it never calls the model again. A successful private workspace payload contains
+the validated, sanitized decision and decision digest. A failure payload
+contains only a bounded failure class and timing data. A replay payload contains
+only the original decision digest and attempt number. Their telemetry projection
+contains only:
 
 - inbox and installation identities;
 - proposed route and effective handling;
@@ -202,7 +206,8 @@ installation-owned conversation store.
 The processing order is:
 
 1. retain the inbound message;
-2. load an existing intake decision by inbox ID;
+2. load an existing intake decision by inbox ID and, on a later inbox attempt,
+   append one idempotent `IntakeDecisionReplayed` event;
 3. if absent, call the intake model once, validate and sanitize the result, and
    append `IntakeDecisionRecorded`;
 4. compute effective handling under Agent capabilities, workspace state, and
