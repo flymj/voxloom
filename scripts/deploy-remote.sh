@@ -109,7 +109,7 @@ printf '%s' "\$projection_report" | bunx bun@${BUN_VERSION} -e '
   if (report.matches !== true) throw new Error("coding projection gate failed");
   if ((report.reports || []).some((item) => item.lag !== 0 || item.matches !== true)) throw new Error("coding projection lag or divergence remains");
 '
-candidate_report="\$("${REMOTE_BIN}.next" --data-dir "${REMOTE_DATA_DIR}" doctor --json || true)"
+candidate_report="\$(VOXLOOM_AERIE_BINARY="${REMOTE_AERIE_BIN}.next" "${REMOTE_BIN}.next" --data-dir "${REMOTE_DATA_DIR}" doctor --json || true)"
 printf '%s' "\$candidate_report" | bunx bun@${BUN_VERSION} -e '
   const report = JSON.parse(await Bun.stdin.text());
   const release = report.codingProtocolRelease;

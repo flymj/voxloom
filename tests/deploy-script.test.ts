@@ -14,6 +14,12 @@ test("deployment pins the build runtime and stages both unified binaries", () =>
   expect(script).toContain("Aerie Runtime revision mismatch");
 });
 
+test("candidate doctor validates the staged Aerie binary before replacement", () => {
+  expect(script).toContain(
+    'VOXLOOM_AERIE_BINARY="${REMOTE_AERIE_BIN}.next" "${REMOTE_BIN}.next" --data-dir',
+  );
+});
+
 test("deployment waits through activation and restores both binaries on failure", () => {
   expect(script.match(/for attempt in \\\$\(seq 1 30\); do/g)).toHaveLength(2);
   expect(script).not.toContain("sleep 3");
