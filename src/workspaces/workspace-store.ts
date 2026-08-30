@@ -35,9 +35,13 @@ import type {
   CodingTaskStatus,
 } from "../coding/task-model.ts";
 import { canonicalDigest, sha256Text } from "../coding/canonical-digest.ts";
+import {
+  ensureDomainEventSchema,
+  SqliteDomainEventStore,
+} from "../events/sqlite-event-store.ts";
 import { ensureCodingTaskV2Schema } from "./coding-task-v2-schema.ts";
 
-const WORKSPACE_SCHEMA_VERSION = 11;
+const WORKSPACE_SCHEMA_VERSION = 12;
 export const MESSAGE_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
 const COUNTABLE_TABLES = new Set([
   "workspace_meta",
@@ -65,6 +69,9 @@ const COUNTABLE_TABLES = new Set([
   "coding_waiting_prompts",
   "coding_attempt_schedule_outbox",
   "coding_delivery_schedule_outbox",
+  "domain_events",
+  "domain_commands",
+  "projection_checkpoints",
   "feedback_events",
   "response_feedback",
 ]);
@@ -542,6 +549,7 @@ export function resolveWorkspacePaths(
 export class WorkspaceStore {
   readonly paths: WorkspacePaths;
   readonly #database: Database;
+  readonly #domainEvents: SqliteDomainEventStore;
   readonly #identity: WorkspaceIdentity;
   #closed = false;
 
@@ -549,9 +557,14 @@ export class WorkspaceStore {
     paths: WorkspacePaths,
     database: Database,
     identity: WorkspaceIdentity,
+    now: () => number,
   ) {
     this.paths = paths;
     this.#database = database;
+    this.#domainEvents = new SqliteDomainEventStore(database, {
+      installationId: identity.installationId,
+      now,
+    });
     this.#identity = identity;
   }
 
@@ -807,6 +820,7 @@ export class WorkspaceStore {
             PRIMARY KEY(response_id,actor_id)
           );
         `);
+        ensureDomainEventSchema(database);
         const existing = database
           .query(
             "SELECT schema_version,workspace_id,installation_id FROM workspace_meta WHERE singleton=1",
@@ -833,7 +847,7 @@ export class WorkspaceStore {
           return;
         }
         if (
-          ![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
+          ![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
           existing.workspace_id !== workspaceId ||
           existing.installation_id !== installationId
         ) {
@@ -1114,7 +1128,7 @@ export class WorkspaceStore {
         workspaceId,
         installationId,
         schemaVersion: WORKSPACE_SCHEMA_VERSION,
-      });
+      }, options.now ?? Date.now);
     } catch (error) {
       database.close();
       throw error;
@@ -1123,6 +1137,11 @@ export class WorkspaceStore {
 
   identity(): WorkspaceIdentity {
     return { ...this.#identity };
+  }
+
+  domainEvents(): SqliteDomainEventStore {
+    this.#assertOpen();
+    return this.#domainEvents;
   }
 
   recordFeedback(input: {

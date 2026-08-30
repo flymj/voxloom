@@ -58,11 +58,14 @@ test("two installations open physically separate owner-only workspace stores", (
 
   expect(firstStore.paths.root).not.toBe(secondStore.paths.root);
   expect(firstStore.paths.database).not.toBe(secondStore.paths.database);
-  expect(firstStore.identity()).toEqual({ ...first, schemaVersion: 11 });
-  expect(secondStore.identity()).toEqual({ ...second, schemaVersion: 11 });
+  expect(firstStore.identity()).toEqual({ ...first, schemaVersion: 12 });
+  expect(secondStore.identity()).toEqual({ ...second, schemaVersion: 12 });
   expect(firstStore.count("coding_task_message_effects")).toBe(0);
   expect(firstStore.count("coding_task_attempts")).toBe(0);
   expect(firstStore.count("coding_task_results")).toBe(0);
+  expect(firstStore.count("domain_events")).toBe(0);
+  expect(firstStore.count("domain_commands")).toBe(0);
+  expect(firstStore.count("projection_checkpoints")).toBe(0);
   expect(statSync(firstStore.paths.root).mode & 0o777).toBe(0o700);
   expect(statSync(firstStore.paths.database).mode & 0o777).toBe(0o600);
   expect(statSync(secondStore.paths.root).mode & 0o777).toBe(0o700);
@@ -118,4 +121,17 @@ test("independent managers converge on one first-open metadata row", async () =>
   expect(a.count("workspace_meta")).toBe(1);
   first.close();
   second.close();
+});
+
+test("workspace exposes an empty installation-owned domain event stream", () => {
+  const root = fixtureRoot();
+  const store = WorkspaceStore.open({
+    workspacesDir: join(root, "workspaces"),
+    workspaceId: crypto.randomUUID(),
+    installationId: crypto.randomUUID(),
+    now: () => 100,
+  });
+
+  expect(store.domainEvents().readAfter(0, 10)).toEqual([]);
+  store.close();
 });
