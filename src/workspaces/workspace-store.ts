@@ -37,7 +37,7 @@ import type {
 import { canonicalDigest, sha256Text } from "../coding/canonical-digest.ts";
 import { ensureCodingTaskV2Schema } from "./coding-task-v2-schema.ts";
 
-const WORKSPACE_SCHEMA_VERSION = 9;
+const WORKSPACE_SCHEMA_VERSION = 10;
 export const MESSAGE_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
 const COUNTABLE_TABLES = new Set([
   "workspace_meta",
@@ -138,6 +138,9 @@ export interface ResponseFeedbackRecord {
   provider: "dingtalk" | "feishu";
   actorId: string;
   sentiment: "positive" | "negative";
+  attemptId: string | null;
+  resultId: string | null;
+  deliveryId: string | null;
   updatedAt: number;
 }
 
@@ -604,6 +607,9 @@ export class WorkspaceStore {
             provider TEXT NOT NULL CHECK(provider IN ('dingtalk','feishu')),
             actor_id TEXT NOT NULL,
             sentiment TEXT NOT NULL CHECK(sentiment IN ('positive','negative')),
+            attempt_id TEXT,
+            result_id TEXT,
+            delivery_id TEXT,
             occurred_at INTEGER NOT NULL,
             recorded_at INTEGER NOT NULL
           );
@@ -613,6 +619,9 @@ export class WorkspaceStore {
             source_inbox_id TEXT NOT NULL,
             provider TEXT NOT NULL CHECK(provider IN ('dingtalk','feishu')),
             sentiment TEXT NOT NULL CHECK(sentiment IN ('positive','negative')),
+            attempt_id TEXT,
+            result_id TEXT,
+            delivery_id TEXT,
             updated_at INTEGER NOT NULL,
             PRIMARY KEY(response_id,actor_id)
           );
@@ -891,6 +900,22 @@ export class WorkspaceStore {
               );
             `);
           }
+          if (existing.schema_version < 10) {
+            const feedbackColumns = database.query(
+              "PRAGMA table_info(feedback_events)",
+            ).all() as Array<{ name: string }>;
+            const responseColumns = database.query(
+              "PRAGMA table_info(response_feedback)",
+            ).all() as Array<{ name: string }>;
+            for (const column of ["attempt_id", "result_id", "delivery_id"]) {
+              if (!feedbackColumns.some((item) => item.name === column)) {
+                database.exec(`ALTER TABLE feedback_events ADD COLUMN ${column} TEXT`);
+              }
+              if (!responseColumns.some((item) => item.name === column)) {
+                database.exec(`ALTER TABLE response_feedback ADD COLUMN ${column} TEXT`);
+              }
+            }
+          }
           database
             .query(
               "UPDATE workspace_meta SET schema_version=?,maintained_at=? WHERE singleton=1",
@@ -922,6 +947,9 @@ export class WorkspaceStore {
     provider: "dingtalk" | "feishu";
     actorId: string;
     sentiment: "positive" | "negative";
+    attemptId?: string | null;
+    resultId?: string | null;
+    deliveryId?: string | null;
     occurredAt: number;
     recordedAt: number;
   }): { inserted: boolean; current: ResponseFeedbackRecord } {
@@ -947,8 +975,8 @@ export class WorkspaceStore {
         .query(
           `INSERT INTO feedback_events(
              provider_event_id,response_id,source_inbox_id,provider,actor_id,
-             sentiment,occurred_at,recorded_at
-           ) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(provider_event_id) DO NOTHING`,
+             sentiment,attempt_id,result_id,delivery_id,occurred_at,recorded_at
+           ) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(provider_event_id) DO NOTHING`,
         )
         .run(
           input.providerEventId,
@@ -957,6 +985,9 @@ export class WorkspaceStore {
           input.provider,
           input.actorId,
           input.sentiment,
+          input.attemptId ?? null,
+          input.resultId ?? null,
+          input.deliveryId ?? null,
           input.occurredAt,
           input.recordedAt,
         );
@@ -964,12 +995,16 @@ export class WorkspaceStore {
         this.#database
           .query(
             `INSERT INTO response_feedback(
-               response_id,actor_id,source_inbox_id,provider,sentiment,updated_at
-             ) VALUES(?,?,?,?,?,?)
+               response_id,actor_id,source_inbox_id,provider,sentiment,
+               attempt_id,result_id,delivery_id,updated_at
+             ) VALUES(?,?,?,?,?,?,?,?,?)
              ON CONFLICT(response_id,actor_id) DO UPDATE SET
                source_inbox_id=excluded.source_inbox_id,
                provider=excluded.provider,
                sentiment=excluded.sentiment,
+               attempt_id=excluded.attempt_id,
+               result_id=excluded.result_id,
+               delivery_id=excluded.delivery_id,
                updated_at=excluded.updated_at`,
           )
           .run(
@@ -978,6 +1013,9 @@ export class WorkspaceStore {
             input.sourceInboxId,
             input.provider,
             input.sentiment,
+            input.attemptId ?? null,
+            input.resultId ?? null,
+            input.deliveryId ?? null,
             input.recordedAt,
           );
       }
@@ -991,6 +1029,9 @@ export class WorkspaceStore {
           provider: "dingtalk" | "feishu";
           actor_id: string;
           sentiment: "positive" | "negative";
+          attempt_id: string | null;
+          result_id: string | null;
+          delivery_id: string | null;
           updated_at: number;
         } | null;
       if (row === null) throw new Error("feedback replay target is missing");
@@ -1002,10 +1043,46 @@ export class WorkspaceStore {
           provider: row.provider,
           actorId: row.actor_id,
           sentiment: row.sentiment,
+          attemptId: row.attempt_id,
+          resultId: row.result_id,
+          deliveryId: row.delivery_id,
           updatedAt: row.updated_at,
         },
       };
     }).immediate();
+  }
+
+  getResponseFeedback(
+    responseId: string,
+    actorId: string,
+  ): ResponseFeedbackRecord | null {
+    this.#assertOpen();
+    const row = this.#database.query(
+      `SELECT * FROM response_feedback WHERE response_id=? AND actor_id=?`,
+    ).get(responseId, actorId) as {
+      response_id: string;
+      source_inbox_id: string;
+      provider: "dingtalk" | "feishu";
+      actor_id: string;
+      sentiment: "positive" | "negative";
+      attempt_id: string | null;
+      result_id: string | null;
+      delivery_id: string | null;
+      updated_at: number;
+    } | null;
+    return row === null
+      ? null
+      : {
+          responseId: row.response_id,
+          sourceInboxId: row.source_inbox_id,
+          provider: row.provider,
+          actorId: row.actor_id,
+          sentiment: row.sentiment,
+          attemptId: row.attempt_id,
+          resultId: row.result_id,
+          deliveryId: row.delivery_id,
+          updatedAt: row.updated_at,
+        };
   }
 
   count(table: string): number {
@@ -2178,6 +2255,7 @@ export class WorkspaceStore {
     expectedStatus: "running";
     nextStatus: "failed" | "cancelled";
     endedAt: number;
+    deliveries?: CodingTaskDelivery[];
   }): CodingTaskAttempt {
     this.#assertOpen();
     return this.#database.transaction(() => {
@@ -2193,6 +2271,30 @@ export class WorkspaceStore {
         `UPDATE coding_tasks_v2 SET status='closed',closed_at=?
          WHERE task_id=? AND latest_attempt_id=?`,
       ).run(input.endedAt, completed.taskId, completed.attemptId);
+      const task = this.getLogicalCodingTask(completed.taskId)!;
+      for (const delivery of input.deliveries ?? []) {
+        if (
+          delivery.attemptId !== completed.attemptId ||
+          delivery.resultId !== null ||
+          delivery.terminalStatus !== input.nextStatus
+        ) {
+          throw new Error("coding terminal delivery identity mismatch");
+        }
+        this.#insertCodingTaskDelivery(delivery);
+        this.#database.query(
+          `INSERT INTO coding_delivery_schedule_outbox(
+             delivery_id,attempt_id,installation_id,available_at,state,
+             created_at,updated_at
+           ) VALUES(?,?,?,?,'pending',?,?)`,
+        ).run(
+          delivery.deliveryId,
+          completed.attemptId,
+          task.installationId,
+          delivery.updatedAt,
+          delivery.createdAt,
+          delivery.updatedAt,
+        );
+      }
       return completed;
     }).immediate();
   }
@@ -2415,6 +2517,46 @@ export class WorkspaceStore {
       );
       return this.getCodingTaskDelivery(input.delivery.deliveryId)!;
     }).immediate();
+  }
+
+  transitionCodingTaskDelivery(input: {
+    deliveryId: string;
+    expectedRevision: number;
+    expectedState: CodingTaskDelivery["state"];
+    nextState: CodingTaskDelivery["state"];
+    attemptCount: number;
+    providerReceipt: string;
+    lastError: string;
+    updatedAt: number;
+  }): CodingTaskDelivery {
+    this.#assertOpen();
+    const allowed =
+      ((input.expectedState === "pending" || input.expectedState === "retry") &&
+        input.nextState === "delivering") ||
+      (input.expectedState === "delivering" &&
+        (input.nextState === "retry" ||
+          input.nextState === "delivered" ||
+          input.nextState === "dead_letter"));
+    if (!allowed) throw new Error("invalid coding delivery transition");
+    const changed = this.#database.query(
+      `UPDATE coding_task_deliveries SET
+         state=?,attempt_count=?,provider_receipt=?,last_error=?,
+         revision=revision+1,updated_at=?
+       WHERE delivery_id=? AND revision=? AND state=?`,
+    ).run(
+      input.nextState,
+      input.attemptCount,
+      input.providerReceipt,
+      input.lastError,
+      input.updatedAt,
+      input.deliveryId,
+      input.expectedRevision,
+      input.expectedState,
+    );
+    if (Number(changed.changes) !== 1) {
+      throw new Error(`coding delivery ${input.deliveryId} revision conflict`);
+    }
+    return this.getCodingTaskDelivery(input.deliveryId)!;
   }
 
   listPendingCodingScheduleIntents(): CodingAttemptScheduleIntentRecord[] {

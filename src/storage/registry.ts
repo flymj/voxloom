@@ -39,7 +39,7 @@ import {
   type WorkspacePoolCreate,
 } from "../automation/model.ts";
 
-const SCHEMA_VERSION = 20;
+const SCHEMA_VERSION = 21;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS schema_meta(
   singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -368,6 +368,7 @@ CREATE TABLE IF NOT EXISTS coding_delivery_schedule(
   delivery_id TEXT PRIMARY KEY,
   attempt_id TEXT NOT NULL,
   installation_id TEXT NOT NULL,
+  response_id TEXT NOT NULL UNIQUE,
   status TEXT NOT NULL CHECK(status IN (
     'pending','processing','retry','completed','dead_letter'
   )),
@@ -544,6 +545,7 @@ export interface CodingDeliveryScheduleRecord {
   deliveryId: string;
   attemptId: string;
   installationId: string;
+  responseId: string;
   status: "pending" | "processing" | "retry" | "completed" | "dead_letter";
   attemptCount: number;
   leaseOwner: string | null;
@@ -790,6 +792,7 @@ interface CodingDeliveryScheduleRow {
   delivery_id: string;
   attempt_id: string;
   installation_id: string;
+  response_id: string;
   status: CodingDeliveryScheduleRecord["status"];
   attempt_count: number;
   lease_owner: string | null;
@@ -1130,6 +1133,7 @@ function codingDeliveryScheduleFromRow(
     deliveryId: row.delivery_id,
     attemptId: row.attempt_id,
     installationId: row.installation_id,
+    responseId: row.response_id,
     status: row.status,
     attemptCount: row.attempt_count,
     leaseOwner: row.lease_owner,
@@ -1182,7 +1186,8 @@ function addColumnIfMissing(
     | "agent_revisions"
     | "connections"
     | "installations"
-    | "runtime_sessions",
+    | "runtime_sessions"
+    | "coding_delivery_schedule",
   column: string,
   definition: string,
 ): void {
@@ -1500,6 +1505,26 @@ export class Registry {
           // version step deliberately leaves the legacy task scheduler intact
           // while installations are cut over through the durable outbox.
           current = 20;
+        }
+        if (current === 20) {
+          addColumnIfMissing(
+            db,
+            "coding_delivery_schedule",
+            "response_id",
+            "TEXT NOT NULL DEFAULT ''",
+          );
+          const rows = db.query(
+            "SELECT delivery_id FROM coding_delivery_schedule WHERE response_id=''",
+          ).all() as Array<{ delivery_id: string }>;
+          for (const row of rows) {
+            db.query(
+              "UPDATE coding_delivery_schedule SET response_id=? WHERE delivery_id=?",
+            ).run(crypto.randomUUID(), row.delivery_id);
+          }
+          db.exec(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_coding_delivery_response ON coding_delivery_schedule(response_id)",
+          );
+          current = 21;
         }
         if (current !== version.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
@@ -4094,13 +4119,14 @@ export class Registry {
       }
       this.db.query(
         `INSERT INTO coding_delivery_schedule(
-           delivery_id,attempt_id,installation_id,status,attempt_count,
+           delivery_id,attempt_id,installation_id,response_id,status,attempt_count,
            lease_owner,lease_until,available_at,created_at,updated_at
-         ) VALUES(?,?,?,'pending',0,NULL,NULL,?,?,?)`,
+         ) VALUES(?,?,?,?,'pending',0,NULL,NULL,?,?,?)`,
       ).run(
         input.deliveryId,
         input.attemptId,
         input.installationId,
+        crypto.randomUUID(),
         input.availableAt,
         input.availableAt,
         input.availableAt,
@@ -4113,6 +4139,13 @@ export class Registry {
     const row = this.db.query(
       "SELECT * FROM coding_delivery_schedule WHERE delivery_id=?",
     ).get(deliveryId) as CodingDeliveryScheduleRow | null;
+    return row === null ? null : codingDeliveryScheduleFromRow(row);
+  }
+
+  getCodingDeliveryByResponseId(responseId: string): CodingDeliveryScheduleRecord | null {
+    const row = this.db.query(
+      "SELECT * FROM coding_delivery_schedule WHERE response_id=?",
+    ).get(responseId) as CodingDeliveryScheduleRow | null;
     return row === null ? null : codingDeliveryScheduleFromRow(row);
   }
 
@@ -4153,6 +4186,35 @@ export class Registry {
       ).run(owner, now + leaseMs, now, row.delivery_id);
       return this.getCodingDeliverySchedule(row.delivery_id);
     }).immediate();
+  }
+
+  claimCodingDeliveryFor(
+    deliveryId: string,
+    owner: string,
+    now: number,
+    leaseMs: number,
+  ): CodingDeliveryScheduleRecord | null {
+    if (
+      deliveryId.trim() === "" ||
+      owner.trim() === "" ||
+      !Number.isSafeInteger(now) ||
+      now < 0 ||
+      !Number.isSafeInteger(leaseMs) ||
+      leaseMs < 1
+    ) {
+      throw new Error("coding delivery lease is invalid");
+    }
+    const changed = this.db.query(
+      `UPDATE coding_delivery_schedule
+       SET status='processing',attempt_count=attempt_count+1,
+           lease_owner=?,lease_until=?,updated_at=?
+       WHERE delivery_id=?
+         AND ((status IN ('pending','retry') AND available_at<=?
+               AND lease_until IS NULL)
+           OR (status='processing' AND lease_until<?))`,
+    ).run(owner, now + leaseMs, now, deliveryId, now, now);
+    if (Number(changed.changes) !== 1) return null;
+    return this.getCodingDeliverySchedule(deliveryId);
   }
 
   heartbeatCodingDelivery(

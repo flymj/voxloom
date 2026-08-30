@@ -22,6 +22,8 @@ import { retainCodingTaskContext } from "../src/coding/task-context.ts";
 import { canonicalDigest } from "../src/coding/canonical-digest.ts";
 import {
   CodingNotificationScheduler,
+  buildCodingAttemptCompletionDeliveries,
+  deliverCodingTaskDeliveryNow,
   ensureCodingTaskNotification,
   materializeCodingTaskCompletionEffects,
 } from "../src/coding/notification-service.ts";
@@ -35,6 +37,7 @@ import { Registry } from "../src/storage/registry.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
 import { ACTIVATION_RESEND_REQUIRED } from "../src/runtime/coding-task-runtime.ts";
 import { createWaitingPromptAnchor } from "../src/coding/task-lineage.ts";
+import { CodingTaskOutboxReconciler } from "../src/coding/task-outbox-reconciler.ts";
 
 const roots: string[] = [];
 const registries: Registry[] = [];
@@ -215,7 +218,7 @@ test("migrates existing coding tasks to the runtime executor identity", () => {
   raw.close();
 
   const reopened = value.workspaces.open(value.installation);
-  expect(reopened.identity().schemaVersion).toBe(9);
+  expect(reopened.identity().schemaVersion).toBe(10);
   expect(reopened.getCodingTask(task.taskId)).toMatchObject({
     request: task.request,
     executorKind: "runtime",
@@ -1739,6 +1742,152 @@ test("a usable executor partial completes the immutable attempt with gaps", asyn
   expect(value.registry.getCodingAttemptSchedule(attempt.attemptId)).toMatchObject({
     status: "completed",
   });
+  const completionDeliveries = store.listCodingTaskDeliveries(attempt.attemptId)
+    .filter((delivery) => delivery.kind !== "acceptance");
+  expect(completionDeliveries).toHaveLength(2);
+  expect(completionDeliveries).toEqual(expect.arrayContaining([
+    expect.objectContaining({
+      kind: "completion_group",
+      resultId: result!.resultId,
+      terminalStatus: "completed",
+      state: "pending",
+    }),
+    expect.objectContaining({
+      kind: "completion_direct",
+      resultId: result!.resultId,
+      terminalStatus: "completed",
+      state: "pending",
+      content: expect.stringContaining("闭环：Comments"),
+    }),
+  ]));
+  const directDelivery = completionDeliveries.find((delivery) =>
+    delivery.kind === "completion_direct"
+  )!;
+  expect(directDelivery.content).toContain("已知缺口");
+  expect(value.registry.getCodingDeliverySchedule(
+    directDelivery.deliveryId,
+  )).toMatchObject({ status: "pending" });
+  const immutableAttempt = store.getCodingTaskAttempt(attempt.attemptId)!;
+  const sent: string[] = [];
+  const starts: StreamStart[] = [];
+  const updates: StreamUpdate[] = [];
+  const connection = value.registry.getConnection("c1")!;
+  value.registry.configureConnection("c1", {
+    defaultAgentId: connection.defaultAgentId,
+    streamingCardTemplateId: "template-durable-result",
+    streamingCardContentKey: "content",
+  }, connection.revision);
+  await expect(deliverCodingTaskDeliveryNow({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    channels: {
+      health: () => ({ state: "ready", detail: "", updatedAt: 0 }),
+      capabilities: () => ({
+        reaction: true,
+        streamingMessage: true,
+        directSend: true,
+      }),
+      send: async (_target, message) => {
+        sent.push(message.text);
+        return { providerMessageId: "durable-result", mode: "proactive" };
+      },
+      startStream: async (input) => { starts.push(input); },
+      updateStream: async (input) => { updates.push(input); },
+    },
+    deliveryId: directDelivery.deliveryId,
+    workerId: "delivery-result",
+    leaseMs: 1_000,
+    maxAttempts: 3,
+    now: 40,
+  })).resolves.toBe(true);
+  expect(sent).toEqual([]);
+  expect(starts).toEqual([expect.objectContaining({
+    title: "编程任务结果",
+    content: expect.stringContaining("闭环：Comments"),
+    feedbackEnabled: true,
+  })]);
+  expect(updates).toEqual([expect.objectContaining({
+    full: true,
+    final: true,
+    error: false,
+  })]);
+  const durableResponseId = value.registry.getCodingDeliverySchedule(
+    directDelivery.deliveryId,
+  )!.responseId;
+  expect(starts[0]?.streamId).toBe(durableResponseId);
+  expect(store.getCodingTaskDelivery(directDelivery.deliveryId)).toMatchObject({
+    state: "delivered",
+    providerReceipt: durableResponseId,
+  });
+  expect(store.getCodingTaskAttempt(attempt.attemptId)).toEqual(immutableAttempt);
+  const writeClosure = buildCodingAttemptCompletionDeliveries({
+    task: logical,
+    attempt,
+    permission: {
+      ...store.getCodingPermissionSnapshot(attempt.permissionSnapshotId)!,
+      accessMode: "controlled_write",
+    },
+    result: {
+      ...result!,
+      evidence: [{
+        kind: "test",
+        label: "全量测试",
+        locator: "test-suite",
+        digest: "sha256:test-suite",
+      }],
+      artifacts: [{
+        kind: "commit",
+        label: "实现提交",
+        reference: "commit:abc1234",
+        digest: "sha256:commit",
+      }],
+    },
+    terminalStatus: "completed",
+    now: 45,
+  }).find((delivery) => delivery.kind === "completion_direct")!;
+  expect(writeClosure.content).toContain("闭环：Commit 或 PR");
+  expect(writeClosure.content).toContain("全量测试（test）：test-suite");
+  expect(writeClosure.content).toContain("实现提交（commit）：commit:abc1234");
+  const deadLetter = store.createCodingTaskDelivery({
+    delivery: {
+      ...directDelivery,
+      deliveryId: `${directDelivery.deliveryId}:dead-letter-test`,
+      kind: "completion_group",
+      state: "pending",
+      providerReceipt: "",
+      attemptCount: 0,
+      lastError: "",
+      revision: 1,
+      createdAt: 50,
+      updatedAt: 50,
+    },
+    installationId: value.installation.installationId,
+    scheduleAvailableAt: 50,
+  });
+  new CodingTaskOutboxReconciler({
+    registry: value.registry,
+    workspaces: value.workspaces,
+  }).reconcileInstallation(value.installation, 50);
+  await expect(deliverCodingTaskDeliveryNow({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    channels: {
+      health: () => ({ state: "ready", detail: "", updatedAt: 0 }),
+      send: async () => {
+        throw new ChannelSendError("permanent", "recipient unavailable");
+      },
+    },
+    deliveryId: deadLetter.deliveryId,
+    workerId: "delivery-dead-letter",
+    leaseMs: 1_000,
+    maxAttempts: 3,
+    now: 60,
+  })).resolves.toBe(true);
+  expect(store.getCodingTaskDelivery(deadLetter.deliveryId)).toMatchObject({
+    state: "dead_letter",
+    lastError: "recipient unavailable",
+  });
+  expect(store.getCodingTaskAttempt(attempt.attemptId)).toEqual(immutableAttempt);
 });
 
 test("Aerie executor identity and waiting task remain durable until explicit resume", async () => {

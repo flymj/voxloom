@@ -10,6 +10,7 @@ import {
 } from "../channels/contracts.ts";
 import type { OutboundMessage } from "../domain.ts";
 import type {
+  CodingDeliveryScheduleRecord,
   CodingTaskMessageScheduleRecord,
   Registry,
 } from "../storage/registry.ts";
@@ -21,12 +22,59 @@ import type {
   CodingTaskNotificationRecord,
   CodingTaskRecord,
 } from "./task-model.ts";
+import type {
+  CodingPermissionSnapshot,
+  CodingTaskAttempt,
+  CodingTaskDelivery,
+  CodingTaskResult,
+  LogicalCodingTask,
+} from "./task-attempt-model.ts";
+import { sha256Text } from "./canonical-digest.ts";
 import {
   DEFAULT_PUBLIC_PATH_POLICY,
   PublicPathPolicy,
 } from "../presentation/public-path-policy.ts";
 
 const DEFAULT_POLL_MS = 250;
+
+export function buildCodingAttemptCompletionDeliveries(input: {
+  task: LogicalCodingTask;
+  attempt: CodingTaskAttempt;
+  permission: CodingPermissionSnapshot;
+  result: CodingTaskResult | null;
+  terminalStatus: "completed" | "failed" | "cancelled";
+  fallbackSummary?: string;
+  now: number;
+  pathPolicy?: PublicPathPolicy;
+}): CodingTaskDelivery[] {
+  const policy = input.pathPolicy ?? DEFAULT_PUBLIC_PATH_POLICY;
+  const kinds = input.task.conversationKind === "group"
+    ? (["completion_group", "completion_direct"] as const)
+    : (["completion_direct"] as const);
+  return kinds.map((kind) => {
+    const raw = kind === "completion_group"
+      ? durableGroupCompletionContent(input)
+      : durableDirectCompletionContent(input);
+    const content = policy.sanitize(raw).trim().slice(0, 12_000);
+    policy.assertSafe(content);
+    return {
+      deliveryId: `${input.attempt.attemptId}:delivery:${kind}`,
+      attemptId: input.attempt.attemptId,
+      kind,
+      resultId: input.result?.resultId ?? null,
+      terminalStatus: input.terminalStatus,
+      state: "pending",
+      content,
+      contentDigest: sha256Text(content),
+      providerReceipt: "",
+      attemptCount: 0,
+      lastError: "",
+      revision: 1,
+      createdAt: input.now,
+      updatedAt: input.now,
+    };
+  });
+}
 
 export interface NotificationChannelPort {
   health(connectionId: string): ChannelHealth;
@@ -141,6 +189,28 @@ export async function deliverCodingTaskMessageNow(options: {
   return true;
 }
 
+export async function deliverCodingTaskDeliveryNow(options: {
+  registry: Registry;
+  workspaces: WorkspaceManager;
+  channels: NotificationChannelPort;
+  deliveryId: string;
+  workerId: string;
+  leaseMs: number;
+  maxAttempts: number;
+  now: number;
+  knownSecrets?: () => readonly string[];
+}): Promise<boolean> {
+  const claimed = options.registry.claimCodingDeliveryFor(
+    options.deliveryId,
+    options.workerId,
+    options.now,
+    options.leaseMs,
+  );
+  if (claimed === null) return false;
+  await deliverClaimedCodingTaskDelivery({ ...options, schedule: claimed });
+  return true;
+}
+
 export class CodingNotificationScheduler {
   readonly #registry: Registry;
   readonly #workspaces: WorkspaceManager;
@@ -212,15 +282,97 @@ export class CodingNotificationScheduler {
   }
 
   async #tickOnce(now: number): Promise<void> {
+    if (await this.#tickCompletionDelivery(now)) return;
     const protocol2First = this.#preferProtocol2;
     this.#preferProtocol2 = !this.#preferProtocol2;
     if (protocol2First) {
       if (await this.#tickProtocol2(now)) return;
-      await this.#tickLegacy(now);
+      if (await this.#tickLegacy(now)) return;
+      await this.#tickDelivery(now);
       return;
     }
     if (await this.#tickLegacy(now)) return;
-    await this.#tickProtocol2(now);
+    if (await this.#tickProtocol2(now)) return;
+    await this.#tickDelivery(now);
+  }
+
+  async #tickCompletionDelivery(now: number): Promise<boolean> {
+    for (const scheduled of this.#registry.listCodingDeliverySchedules()) {
+      if (
+        !["pending", "retry"].includes(scheduled.status) ||
+        scheduled.availableAt > now
+      ) continue;
+      const installation = this.#registry.getInstallation(scheduled.installationId);
+      if (installation === null) continue;
+      const store = this.#workspaces.open(installation);
+      const delivery = store.getCodingTaskDelivery(scheduled.deliveryId);
+      if (delivery === null || delivery.kind === "acceptance") continue;
+      const attempt = store.getCodingTaskAttempt(delivery.attemptId);
+      const logicalTask = attempt === null
+        ? null
+        : store.getLogicalCodingTask(attempt.taskId);
+      const legacyTask = logicalTask === null
+        ? null
+        : store.getCodingTask(logicalTask.taskId);
+      if (legacyTask?.messageProtocolVersion !== 2) continue;
+      const acceptanceDelivery = store.getCodingTaskDelivery(
+        `${attempt!.attemptId}:delivery:acceptance`,
+      );
+      const acceptanceEffect = store.getCodingTaskMessageEffect(
+        legacyTask.taskId,
+        "acceptance",
+      );
+      const acceptanceSettled =
+        acceptanceDelivery?.state === "delivered" ||
+        acceptanceDelivery?.state === "dead_letter" ||
+        acceptanceEffect?.state === "delivered" ||
+        acceptanceEffect?.state === "failed" ||
+        (acceptanceDelivery === null &&
+          acceptanceEffect === null &&
+          legacyTask.executionMode === "foreground");
+      if (!acceptanceSettled) continue;
+      const claimed = this.#registry.claimCodingDeliveryFor(
+        scheduled.deliveryId,
+        this.#workerId,
+        now,
+        this.#leaseMs,
+      );
+      if (claimed === null) continue;
+      await deliverClaimedCodingTaskDelivery({
+        registry: this.#registry,
+        workspaces: this.#workspaces,
+        channels: this.#channels,
+        schedule: claimed,
+        workerId: this.#workerId,
+        leaseMs: this.#leaseMs,
+        maxAttempts: this.#maxAttempts,
+        now,
+        knownSecrets: this.#knownSecrets,
+      });
+      return true;
+    }
+    return false;
+  }
+
+  async #tickDelivery(now: number): Promise<boolean> {
+    const delivery = this.#registry.claimCodingDelivery(
+      this.#workerId,
+      now,
+      this.#leaseMs,
+    );
+    if (delivery === null) return false;
+    await deliverClaimedCodingTaskDelivery({
+      registry: this.#registry,
+      workspaces: this.#workspaces,
+      channels: this.#channels,
+      schedule: delivery,
+      workerId: this.#workerId,
+      leaseMs: this.#leaseMs,
+      maxAttempts: this.#maxAttempts,
+      now,
+      knownSecrets: this.#knownSecrets,
+    });
+    return true;
   }
 
   async #tickProtocol2(now: number): Promise<boolean> {
@@ -502,6 +654,278 @@ async function deliverClaimedCodingTaskMessage(options: {
   updateNotificationRollup(store, task.taskId, now);
 }
 
+async function deliverClaimedCodingTaskDelivery(options: {
+  registry: Registry;
+  workspaces: WorkspaceManager;
+  channels: NotificationChannelPort;
+  schedule: CodingDeliveryScheduleRecord;
+  workerId: string;
+  leaseMs: number;
+  maxAttempts: number;
+  now: number;
+  knownSecrets?: () => readonly string[];
+}): Promise<void> {
+  const { registry, workspaces, channels, schedule, now } = options;
+  const installation = registry.getInstallation(schedule.installationId);
+  if (installation === null) {
+    registry.completeCodingDeliverySchedule(schedule.deliveryId, "dead_letter", now);
+    return;
+  }
+  const store = workspaces.open(installation);
+  let delivery = store.getCodingTaskDelivery(schedule.deliveryId);
+  const attempt = delivery === null
+    ? null
+    : store.getCodingTaskAttempt(delivery.attemptId);
+  const logicalTask = attempt === null
+    ? null
+    : store.getLogicalCodingTask(attempt.taskId);
+  const legacyTask = logicalTask === null
+    ? null
+    : store.getCodingTask(logicalTask.taskId);
+  const result = delivery?.resultId === null || delivery?.resultId === undefined
+    ? null
+    : store.getCodingTaskResult(delivery.resultId);
+  if (
+    delivery === null ||
+    attempt === null ||
+    logicalTask === null ||
+    legacyTask === null ||
+    delivery.attemptId !== schedule.attemptId ||
+    logicalTask.installationId !== installation.installationId ||
+    legacyTask.messageProtocolVersion !== 2 ||
+    delivery.contentDigest !== sha256Text(delivery.content) ||
+    (delivery.resultId !== null &&
+      (result === null || result.attemptId !== attempt.attemptId))
+  ) {
+    registry.completeCodingDeliverySchedule(schedule.deliveryId, "dead_letter", now);
+    return;
+  }
+  if (delivery.state === "delivered" || delivery.state === "dead_letter") {
+    registry.completeCodingDeliverySchedule(
+      delivery.deliveryId,
+      delivery.state === "delivered" ? "completed" : "dead_letter",
+      now,
+    );
+    return;
+  }
+  const legacyEffect = store.getCodingTaskMessageEffect(
+    legacyTask.taskId,
+    delivery.kind,
+  );
+  if (legacyEffect?.state === "delivered") {
+    const delivering = store.transitionCodingTaskDelivery({
+      deliveryId: delivery.deliveryId,
+      expectedRevision: delivery.revision,
+      expectedState: delivery.state,
+      nextState: "delivering",
+      attemptCount: schedule.attemptCount,
+      providerReceipt: legacyEffect.providerReceipt,
+      lastError: "",
+      updatedAt: now,
+    });
+    store.transitionCodingTaskDelivery({
+      deliveryId: delivering.deliveryId,
+      expectedRevision: delivering.revision,
+      expectedState: "delivering",
+      nextState: "delivered",
+      attemptCount: schedule.attemptCount,
+      providerReceipt: legacyEffect.providerReceipt,
+      lastError: "",
+      updatedAt: now,
+    });
+    registry.completeCodingDeliverySchedule(delivery.deliveryId, "completed", now);
+    return;
+  }
+  delivery = store.transitionCodingTaskDelivery({
+    deliveryId: delivery.deliveryId,
+    expectedRevision: delivery.revision,
+    expectedState: delivery.state,
+    nextState: "delivering",
+    attemptCount: schedule.attemptCount,
+    providerReceipt: delivery.providerReceipt,
+    lastError: "",
+    updatedAt: now,
+  });
+  try {
+    const health = channels.health(logicalTask.connectionId);
+    if (health.state !== "ready") {
+      throw new ChannelSendError("transient", `channel ${health.state}`);
+    }
+    const policy = pathPolicyForTask(
+      registry,
+      legacyTask,
+      options.knownSecrets?.() ?? [],
+    );
+    const content = policy.sanitize(delivery.content);
+    policy.assertSafe(content);
+    const receipt = await deliverDurableTaskMessage({
+      registry,
+      channels,
+      task: legacyTask,
+      delivery: { ...delivery, content },
+      responseId: schedule.responseId,
+    });
+    delivery = store.transitionCodingTaskDelivery({
+      deliveryId: delivery.deliveryId,
+      expectedRevision: delivery.revision,
+      expectedState: "delivering",
+      nextState: "delivered",
+      attemptCount: schedule.attemptCount,
+      providerReceipt: receipt.providerMessageId,
+      lastError: "",
+      updatedAt: now,
+    });
+    registry.completeCodingDeliverySchedule(delivery.deliveryId, "completed", now);
+    mirrorLegacyDelivery({
+      registry,
+      store,
+      task: legacyTask,
+      delivery,
+      workerId: options.workerId,
+      leaseMs: options.leaseMs,
+      now,
+    });
+  } catch (error) {
+    const classification = error instanceof ChannelSendError
+      ? error.classification
+      : "transient";
+    const detail = error instanceof Error ? error.message : String(error);
+    const retry = classification === "transient" &&
+      schedule.attemptCount < options.maxAttempts;
+    delivery = store.transitionCodingTaskDelivery({
+      deliveryId: delivery.deliveryId,
+      expectedRevision: delivery.revision,
+      expectedState: "delivering",
+      nextState: retry ? "retry" : "dead_letter",
+      attemptCount: schedule.attemptCount,
+      providerReceipt: "",
+      lastError: safeError(detail),
+      updatedAt: now,
+    });
+    if (retry) {
+      registry.retryCodingDeliverySchedule(
+        delivery.deliveryId,
+        now + retryDelay(schedule.attemptCount),
+      );
+    } else {
+      registry.completeCodingDeliverySchedule(delivery.deliveryId, "dead_letter", now);
+    }
+  }
+}
+
+async function deliverDurableTaskMessage(input: {
+  registry: Registry;
+  channels: NotificationChannelPort;
+  task: CodingTaskRecord;
+  delivery: CodingTaskDelivery;
+  responseId: string;
+}): Promise<SendReceipt> {
+  const target = messageEffectTarget(input.task, input.delivery.kind);
+  const connection = input.registry.getConnection(input.task.connectionId);
+  const capabilities = input.channels.capabilities?.(input.task.connectionId);
+  if (
+    input.delivery.kind === "completion_direct" &&
+    input.task.executionMode === "background" &&
+    connection?.streamingCardTemplateId !== null &&
+    connection?.streamingCardTemplateId !== undefined &&
+    capabilities?.streamingMessage === true &&
+    capabilities.directSend === true &&
+    input.channels.startStream !== undefined &&
+    input.channels.updateStream !== undefined
+  ) {
+    await input.channels.startStream({
+      target,
+      streamId: input.responseId,
+      templateId: connection.streamingCardTemplateId,
+      contentKey: connection.streamingCardContentKey,
+      content: input.delivery.content,
+      title: input.delivery.terminalStatus === "failed"
+        ? "编程任务未完成"
+        : input.delivery.terminalStatus === "cancelled"
+        ? "编程任务已取消"
+        : "编程任务结果",
+      feedbackEnabled: true,
+    });
+    await input.channels.updateStream({
+      connectionId: input.task.connectionId,
+      streamId: input.responseId,
+      operationId: notificationOperationId(input.delivery.deliveryId, 1),
+      contentKey: connection.streamingCardContentKey,
+      content: input.delivery.content,
+      full: true,
+      final: true,
+      error: input.delivery.terminalStatus === "failed",
+    });
+    return { providerMessageId: input.responseId, mode: "proactive" };
+  }
+  return await input.channels.send(target, {
+    format: input.delivery.kind === "acceptance" ? "text" : "markdown",
+    text: input.delivery.content,
+  });
+}
+
+function mirrorLegacyDelivery(input: {
+  registry: Registry;
+  store: WorkspaceStore;
+  task: CodingTaskRecord;
+  delivery: CodingTaskDelivery;
+  workerId: string;
+  leaseMs: number;
+  now: number;
+}): void {
+  const effect = input.store.getCodingTaskMessageEffect(
+    input.task.taskId,
+    input.delivery.kind,
+  );
+  if (effect === null || effect.state === "delivered" || effect.state === "failed") {
+    return;
+  }
+  let current = effect;
+  if (current.state !== "delivering") {
+    current = input.store.transitionCodingTaskMessageEffect({
+      taskId: input.task.taskId,
+      kind: current.kind,
+      expectedRevision: current.revision,
+      expectedState: current.state,
+      nextState: "delivering",
+      attemptCount: input.delivery.attemptCount,
+      providerReceipt: "",
+      lastError: "",
+      updatedAt: input.now,
+    });
+  }
+  input.store.transitionCodingTaskMessageEffect({
+    taskId: input.task.taskId,
+    kind: current.kind,
+    expectedRevision: current.revision,
+    expectedState: "delivering",
+    nextState: "delivered",
+    attemptCount: input.delivery.attemptCount,
+    providerReceipt: input.delivery.providerReceipt,
+    lastError: "",
+    updatedAt: input.now,
+  });
+  const legacySchedule = input.registry.claimCodingTaskMessageFor(
+    input.task.taskId,
+    input.delivery.kind,
+    input.workerId,
+    input.now,
+    input.leaseMs,
+  );
+  if (legacySchedule !== null) {
+    input.registry.completeCodingTaskMessageSchedule(
+      input.task.taskId,
+      input.delivery.kind,
+      "completed",
+      input.now,
+    );
+  }
+  if (input.delivery.kind === "acceptance") {
+    input.registry.releaseCodingTaskCompletionSchedules(input.task.taskId, input.now);
+  }
+  updateNotificationRollup(input.store, input.task.taskId, input.now);
+}
+
 async function deliverTaskMessage(
   registry: Registry,
   channels: NotificationChannelPort,
@@ -658,6 +1082,81 @@ function directCompletionContent(task: CodingTaskRecord): string {
   return summary === ""
     ? `你发起的编程任务没有顺利完成。\n\n集成状态：${integration}`
     : `你发起的编程任务没有顺利完成。\n\n${summary}\n\n集成状态：${integration}`;
+}
+
+function durableGroupCompletionContent(input: {
+  task: LogicalCodingTask;
+  result: CodingTaskResult | null;
+  terminalStatus: "completed" | "failed" | "cancelled";
+  fallbackSummary?: string;
+}): string {
+  const name = input.task.actorDisplayName
+    .replace(/[\u0000-\u001f\u007f@]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim() || "任务发起人";
+  const status = input.terminalStatus === "completed"
+    ? input.result?.quality === "with_gaps" ? "已完成，但有已知缺口" : "已完成"
+    : input.terminalStatus === "cancelled"
+    ? "已取消"
+    : "未顺利完成";
+  const summary = input.result?.summary.trim() || input.fallbackSummary?.trim() ||
+    "请查看单聊中的详细结果。";
+  return `${name} 发起的编程任务${status}。\n\n${summary.slice(0, 500)}`;
+}
+
+function durableDirectCompletionContent(input: {
+  permission: CodingPermissionSnapshot;
+  result: CodingTaskResult | null;
+  terminalStatus: "completed" | "failed" | "cancelled";
+  fallbackSummary?: string;
+}): string {
+  if (input.terminalStatus === "cancelled") {
+    return "你发起的编程任务已取消。";
+  }
+  if (input.terminalStatus === "failed" || input.result === null) {
+    const detail = input.fallbackSummary?.trim();
+    return detail === undefined || detail === ""
+      ? "你发起的编程任务没有顺利完成。"
+      : `你发起的编程任务没有顺利完成。\n\n${detail}`;
+  }
+  const closure = input.permission.accessMode === "controlled_write"
+    ? "Commit 或 PR"
+    : "Comments";
+  const quality = input.result.quality === "complete"
+    ? "完整"
+    : "有已知缺口";
+  const evidence = input.result.evidence.length === 0
+    ? []
+    : [
+        "",
+        "证据：",
+        ...input.result.evidence.map((item) =>
+          `- ${item.label}（${item.kind}）：${item.locator}`
+        ),
+      ];
+  const artifacts = input.result.artifacts.length === 0
+    ? []
+    : [
+        "",
+        "交付物：",
+        ...input.result.artifacts.map((item) =>
+          `- ${item.label}（${item.kind}）：${item.reference}`
+        ),
+      ];
+  const gaps = input.result.gaps.length === 0
+    ? []
+    : ["", "已知缺口：", ...input.result.gaps.map((item) => `- ${item}`)];
+  return [
+    "你发起的编程任务已完成。",
+    "",
+    input.result.summary,
+    "",
+    `结果质量：${quality}`,
+    `闭环：${closure}`,
+    ...evidence,
+    ...artifacts,
+    ...gaps,
+  ].join("\n");
 }
 
 function updateNotificationRollup(

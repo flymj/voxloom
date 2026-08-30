@@ -137,7 +137,7 @@ describe("registry", () => {
       reactionEmoji: "👀",
     });
     expect(registry.count("message_effects")).toBe(0);
-    expect(registry.schemaVersion()).toBe(20);
+    expect(registry.schemaVersion()).toBe(21);
   });
 
   test("persists the Agent coding execution mode and maps stored values explicitly", () => {
@@ -153,7 +153,7 @@ describe("registry", () => {
       modelId: "fixture:model",
       capabilityPacks: ["coding"],
     });
-    expect(registry.schemaVersion()).toBe(20);
+    expect(registry.schemaVersion()).toBe(21);
     expect(created.codingExecutionMode).toBe("background");
     expect(registry.count("coding_task_message_schedule")).toBe(0);
     expect(
@@ -211,7 +211,7 @@ describe("registry", () => {
 
     const registry = Registry.open(path);
     registries.push(registry);
-    expect(registry.schemaVersion()).toBe(20);
+    expect(registry.schemaVersion()).toBe(21);
     expect(registry.count("runtime_sessions")).toBe(2);
     expect(registry.getRuntimeSession("scope-1")).toMatchObject({
       createdInstructionRevision: 2,
@@ -713,16 +713,20 @@ describe("registry", () => {
     registry.completeCodingAttemptSchedule("attempt-a", "completed", 64);
     expect(registry.claimCodingAttempt("worker-c", 65, 50)).toBeNull();
 
-    expect(registry.ensureCodingDeliverySchedule({
+    const deliverySchedule = registry.ensureCodingDeliverySchedule({
       deliveryId: "delivery-a",
       attemptId: "attempt-a",
       installationId: "installation-a",
       availableAt: 20,
-    })).toMatchObject({
+    });
+    expect(deliverySchedule).toMatchObject({
       deliveryId: "delivery-a",
       attemptId: "attempt-a",
       status: "pending",
     });
+    expect(deliverySchedule.responseId).toMatch(/^[0-9a-f-]{36}$/u);
+    expect(registry.getCodingDeliveryByResponseId(deliverySchedule.responseId))
+      .toEqual(deliverySchedule);
     expect(registry.claimCodingDelivery("delivery-worker", 20, 40)).toMatchObject({
       deliveryId: "delivery-a",
       status: "processing",

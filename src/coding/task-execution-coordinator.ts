@@ -5,6 +5,7 @@ import type {
 } from "../storage/registry.ts";
 import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import {
+  buildCodingAttemptCompletionDeliveries,
   ensureCodingTaskNotification,
   materializeCodingTaskCompletionEffects,
 } from "./notification-service.ts";
@@ -23,6 +24,7 @@ import {
 import { reduceCodingExecutorObservation } from "./task-result-reducer.ts";
 import { PublicPathPolicy } from "../presentation/public-path-policy.ts";
 import { DEFAULT_WAITING_PROMPT_TTL_MS } from "./task-lineage.ts";
+import { CodingTaskOutboxReconciler } from "./task-outbox-reconciler.ts";
 
 export class CodingTaskExecutionCoordinator {
   constructor(
@@ -236,6 +238,8 @@ export class CodingTaskExecutionCoordinator {
         legacyTask: current,
         outcome,
       });
+      new CodingTaskOutboxReconciler({ registry, workspaces })
+        .reconcileInstallation(input.installation, outcome.completedAt);
       if (attention) {
         const paused = store.getCodingTask(task.taskId);
         if (paused === null || paused.status !== outcome.status) {
@@ -403,6 +407,10 @@ function persistDurableAttemptOutcome(input: {
   });
   const current = input.store.getCodingTaskAttempt(input.attempt.attemptId);
   if (current === null) throw new Error("coding task attempt disappeared");
+  const permission = input.store.getCodingPermissionSnapshot(
+    current.permissionSnapshotId,
+  );
+  if (permission === null) throw new Error("coding task attempt authority disappeared");
   if (reduction.status === "completed") {
     const result = createCodingTaskResult({
       resultId: resultId(current.attemptId),
@@ -414,7 +422,15 @@ function persistDurableAttemptOutcome(input: {
       attemptId: current.attemptId,
       expectedRevision: current.revision,
       result,
-      deliveries: [],
+      deliveries: buildCodingAttemptCompletionDeliveries({
+        task: input.logicalTask,
+        attempt: current,
+        permission,
+        result,
+        terminalStatus: "completed",
+        now: input.outcome.completedAt,
+        pathPolicy: policy,
+      }),
       endedAt: input.outcome.completedAt,
     });
     retainCodingTaskResultContext({
@@ -454,6 +470,16 @@ function persistDurableAttemptOutcome(input: {
     expectedStatus: "running",
     nextStatus: reduction.status,
     endedAt: input.outcome.completedAt,
+    deliveries: buildCodingAttemptCompletionDeliveries({
+      task: input.logicalTask,
+      attempt: current,
+      permission,
+      result: null,
+      terminalStatus: reduction.status,
+      fallbackSummary: errorText || resultText,
+      now: input.outcome.completedAt,
+      pathPolicy: policy,
+    }),
   });
   input.registry.completeCodingAttemptSchedule(
     current.attemptId,

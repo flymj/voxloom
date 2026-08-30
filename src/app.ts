@@ -110,6 +110,90 @@ export function createFeedbackAcceptance(
   workspaces: WorkspaceManager,
 ): AcceptFeedback {
   return async (feedback) => {
+    const codingDelivery = registry.getCodingDeliveryByResponseId(feedback.responseId);
+    if (codingDelivery !== null) {
+      const installation = registry.getInstallation(codingDelivery.installationId);
+      const connection = installation === null
+        ? null
+        : registry.getConnection(installation.connectionId);
+      if (
+        installation === null ||
+        connection === null ||
+        connection.connectionId !== feedback.connectionId ||
+        connection.provider !== feedback.provider
+      ) {
+        throw new Error("feedback response is not owned by this connection");
+      }
+      const store = workspaces.open(installation);
+      const delivery = store.getCodingTaskDelivery(codingDelivery.deliveryId);
+      const attempt = delivery === null
+        ? null
+        : store.getCodingTaskAttempt(delivery.attemptId);
+      const task = attempt === null
+        ? null
+        : store.getLogicalCodingTask(attempt.taskId);
+      const result = delivery?.resultId === null || delivery?.resultId === undefined
+        ? null
+        : store.getCodingTaskResult(delivery.resultId);
+      if (
+        delivery === null ||
+        delivery.state !== "delivered" ||
+        delivery.kind !== "completion_direct" ||
+        attempt === null ||
+        task === null ||
+        task.installationId !== installation.installationId ||
+        (delivery.resultId !== null && result === null)
+      ) {
+        throw new Error("feedback coding delivery is unavailable");
+      }
+      const recordedAt = Date.now();
+      const recorded = store.recordFeedback({
+        providerEventId: feedback.providerEventId,
+        responseId: feedback.responseId,
+        sourceInboxId: task.sourceInboxId,
+        provider: feedback.provider,
+        actorId: feedback.actorId,
+        sentiment: feedback.sentiment,
+        attemptId: attempt.attemptId,
+        resultId: result?.resultId ?? null,
+        deliveryId: delivery.deliveryId,
+        occurredAt: feedback.occurredAt,
+        recordedAt,
+      });
+      if (recorded.inserted) {
+        store.retainFeedbackMessage({
+          providerEventId: feedback.providerEventId,
+          actorId: feedback.actorId,
+          sentiment: feedback.sentiment,
+          occurredAt: feedback.occurredAt,
+          recordedAt,
+        });
+      }
+      if (recorded.inserted && feedback.sentiment === "positive" && result !== null) {
+        const messages = store.listConversationMessages();
+        const question = messages.find((message) =>
+          message.inboxId === task.sourceInboxId
+        );
+        const answerMessage = messages.find((message) =>
+          message.retentionKey === `coding-result:${result.resultId}`
+        );
+        if (question !== undefined) {
+          new DynamicKnowledgeService(store).propose({
+            sourceRuntimeRunId:
+              `feedback:${result.resultDigest}:${feedback.actorId}`,
+            question: question.text,
+            answer: result.summary,
+            kind: "solution",
+            sourceMessageIds: [
+              question.messageId,
+              ...(answerMessage === undefined ? [] : [answerMessage.messageId]),
+            ],
+            createdAt: recordedAt,
+          });
+        }
+      }
+      return { inboxId: task.sourceInboxId, duplicate: !recorded.inserted };
+    }
     const inbox = registry.getInboxByResponseId(feedback.responseId);
     if (
       inbox === null ||
