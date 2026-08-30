@@ -542,6 +542,103 @@ describe("coding command service", () => {
     expect(value.store.listPendingCodingScheduleIntents()).toHaveLength(1);
   });
 
+  test("records activation resend approval before requeue and survives projection rebuild", async () => {
+    const CodingCommandService = await loadCommandService();
+    const value = fixture();
+    const service = new CodingCommandService(value.store);
+    service.admit(value.input);
+    const attempt = value.input.attempt;
+    const run = {
+      runId: "run-activation-mismatch",
+      attemptId: attempt.attemptId,
+      generation: 1,
+      replacesRunId: null,
+      runtimeSessionId: "session-activation-mismatch",
+      runtimeRunId: "runtime-run-before-activation-change",
+      role: "parent" as const,
+      status: "running" as const,
+      authorityDigest: value.input.permissionSnapshot.snapshotDigest,
+      effectiveInputDigest: value.input.taskSpec.specDigest,
+      receipt: {},
+      createdAt: 115,
+      updatedAt: 115,
+      endedAt: null,
+    };
+    service.startRun({
+      commandId: "activation-run-start",
+      correlationId: value.input.correlationId,
+      actor: { kind: "executor", id: "aerie:test" },
+      run,
+    });
+    service.observeTerminal({
+      commandId: "activation-run-waiting",
+      correlationId: value.input.correlationId,
+      actor: { kind: "executor", id: "aerie:test" },
+      attemptId: attempt.attemptId,
+      runId: run.runId,
+      status: "waiting_input",
+      terminalDigest: "sha256:activation-mismatch",
+      observedAt: 120,
+    });
+    service.settleAttempt({
+      commandId: "activation-attempt-waiting",
+      correlationId: value.input.correlationId,
+      actor: { kind: "executor", id: "aerie:test" },
+      attemptId: attempt.attemptId,
+      decision: {
+        lifecycle: "waiting_user",
+        question: "Aerie Runtime changed; explicit operator approval is required",
+      },
+      endedAt: 120,
+      waitingExpiresAt: 1_000,
+    });
+    const waiting = value.store.getCodingTaskAttempt(attempt.attemptId)!;
+    const prompt = value.store.getCodingWaitingPrompt(waiting.waitingPromptId!)!;
+
+    const approved = service.approveActivationResend({
+      commandId: "approve-activation-resend",
+      correlationId: value.input.correlationId,
+      actor: { kind: "operator", id: "operator-1" },
+      attemptId: attempt.attemptId,
+      waitingPromptId: prompt.waitingPromptId,
+      expectedAttemptRevision: waiting.revision,
+      approvedSourceRunId: run.runtimeRunId,
+      authorityDigest: value.input.permissionSnapshot.snapshotDigest,
+      availableAt: 140,
+    });
+    expect(approved.result).toEqual({
+      attemptId: attempt.attemptId,
+      authorityDigest: value.input.permissionSnapshot.snapshotDigest,
+    });
+    expect(value.store.getCodingTaskAttempt(attempt.attemptId)).toMatchObject({
+      status: "queued",
+      waitingPromptId: null,
+      currentRunId: run.runId,
+    });
+    expect(value.store.getCodingWaitingPrompt(prompt.waitingPromptId)).toMatchObject({
+      state: "answered",
+      answeredByInboxId: null,
+    });
+    expect(value.store.getCodingPermissionSnapshot(
+      value.input.permissionSnapshot.permissionSnapshotId,
+    )?.snapshotDigest).toBe(value.input.permissionSnapshot.snapshotDigest);
+    expect(value.store.domainEvents().readAggregate("coding_attempt", attempt.attemptId)
+      .slice(-2).map((item) => item.eventType)).toEqual([
+        "CodingActivationResendApproved",
+        "CodingAttemptQueued",
+      ]);
+
+    value.store.projectionRunner().rebuild(codingEventProjector);
+    expect(value.store.getCodingTaskAttempt(attempt.attemptId)).toMatchObject({
+      status: "queued",
+      waitingPromptId: null,
+      currentRunId: run.runId,
+    });
+    expect(value.store.getCodingPermissionSnapshot(
+      value.input.permissionSnapshot.permissionSnapshotId,
+    )?.snapshotDigest).toBe(value.input.permissionSnapshot.snapshotDigest);
+  });
+
   test("records Run observation before atomically publishing the completed result and terminal delivery", async () => {
     const CodingCommandService = await loadCommandService();
     const value = fixture();

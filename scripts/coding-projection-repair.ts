@@ -3,6 +3,7 @@ import { resolvePaths } from "../src/config/paths.ts";
 import { codingEventProjector } from "../src/coding/coding-projection.ts";
 import { verifyCodingProjection } from "../src/coding/coding-projection-verifier.ts";
 import {
+  repairMissingActivationResendApprovals,
   repairProjectionOnlyCodingContinuations,
   repairProjectionOnlyCodingDeliverySchedules,
 } from "../src/coding/coding-event-repair.ts";
@@ -23,10 +24,12 @@ try {
   const reconciler = new CodingTaskOutboxReconciler({ registry, workspaces });
   const reports = registry.listInstallations().map((installation) => {
     const store = workspaces.open(installation);
-    const repaired = repairProjectionOnlyCodingContinuations(
+    const continuationRepairs = repairProjectionOnlyCodingContinuations(
       store,
       installation.provider,
     );
+    store.projectionRunner().rebuild(codingEventProjector);
+    const activationRepairs = repairMissingActivationResendApprovals(store);
     store.projectionRunner().rebuild(codingEventProjector);
     const repairedDeliveries = repairProjectionOnlyCodingDeliverySchedules(
       store,
@@ -36,6 +39,7 @@ try {
     );
     store.projectionRunner().rebuild(codingEventProjector);
     const outbox = reconciler.reconcileInstallation(installation, Date.now());
+    const repaired = [...continuationRepairs, ...activationRepairs];
     return {
       installationId: installation.installationId,
       repaired,

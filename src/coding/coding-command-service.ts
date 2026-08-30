@@ -101,6 +101,18 @@ export interface ResumeCodingWaitingAttemptCommand {
   availableAt: number;
 }
 
+export interface ApproveCodingActivationResendCommand {
+  commandId: string;
+  correlationId: string;
+  actor: DomainEventActor;
+  attemptId: string;
+  waitingPromptId: string;
+  expectedAttemptRevision: number;
+  approvedSourceRunId: string;
+  authorityDigest: string;
+  availableAt: number;
+}
+
 function event(
   eventId: string,
   eventType: string,
@@ -407,6 +419,91 @@ export class CodingCommandService {
         ],
       }],
       result: { attemptId: anchor.attemptId },
+    }, (appended) => runner.applyInline(codingEventProjector, appended));
+  }
+
+  approveActivationResend(
+    input: ApproveCodingActivationResendCommand,
+  ): AppendCommandResult<{ attemptId: string; authorityDigest: string }> {
+    const events = this.store.domainEvents();
+    const runner = this.store.projectionRunner();
+    runner.catchUp(codingEventProjector);
+    const existingCommandEvents = events.readCommand(input.commandId);
+    const attemptEvents = events.readAggregate("coding_attempt", input.attemptId);
+    if (existingCommandEvents.length === 0) {
+      const attempt = this.store.getCodingTaskAttempt(input.attemptId);
+      const permission = attempt === null
+        ? null
+        : this.store.getCodingPermissionSnapshot(attempt.permissionSnapshotId);
+      const prompt = this.store.getCodingWaitingPrompt(input.waitingPromptId);
+      const run = attempt?.currentRunId === null || attempt?.currentRunId === undefined
+        ? null
+        : this.store.getCodingExecutionRun(attempt.currentRunId);
+      if (
+        input.actor.kind !== "operator" ||
+        attempt === null ||
+        permission === null ||
+        prompt === null ||
+        run === null ||
+        attempt.status !== "waiting_user" ||
+        attempt.revision !== input.expectedAttemptRevision ||
+        attempt.waitingPromptId !== input.waitingPromptId ||
+        prompt.attemptId !== attempt.attemptId ||
+        prompt.state !== "active" ||
+        prompt.expectedAttemptRevision !== input.expectedAttemptRevision ||
+        prompt.expiresAt < input.availableAt ||
+        (permission.expiresAt !== null && permission.expiresAt < input.availableAt) ||
+        permission.snapshotDigest !== input.authorityDigest ||
+        run.status !== "waiting_input" ||
+        run.runtimeRunId !== input.approvedSourceRunId ||
+        run.authorityDigest !== input.authorityDigest
+      ) {
+        throw new Error("activation resend approval does not match frozen authority");
+      }
+    }
+    const approvedEventId = `${input.commandId}:activation-resend-approved`;
+    const result = {
+      attemptId: input.attemptId,
+      authorityDigest: input.authorityDigest,
+    };
+    return events.appendCommand({
+      commandId: input.commandId,
+      correlationId: input.correlationId,
+      appends: [{
+        aggregateType: "coding_attempt",
+        aggregateId: input.attemptId,
+        expectedSequence: existingCommandEvents.length === 0
+          ? attemptEvents.length
+          : existingCommandEvents[0]!.aggregateSequence - 1,
+        events: [
+          event(
+            approvedEventId,
+            "CodingActivationResendApproved",
+            input.availableAt,
+            input.actor,
+            existingCommandEvents.length === 0
+              ? attemptEvents.at(-1)?.eventId ?? null
+              : existingCommandEvents[0]!.causationEventId,
+            {
+              attemptId: input.attemptId,
+              waitingPromptId: input.waitingPromptId,
+              expectedAttemptRevision: input.expectedAttemptRevision,
+              approvedSourceRunId: input.approvedSourceRunId,
+              authorityDigest: input.authorityDigest,
+              approvedAt: input.availableAt,
+            },
+          ),
+          event(
+            `${input.commandId}:attempt-queued`,
+            "CodingAttemptQueued",
+            input.availableAt,
+            input.actor,
+            approvedEventId,
+            { attemptId: input.attemptId, availableAt: input.availableAt },
+          ),
+        ],
+      }],
+      result,
     }, (appended) => runner.applyInline(codingEventProjector, appended));
   }
 

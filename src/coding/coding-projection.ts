@@ -7,6 +7,7 @@ import {
   CODING_EVENT_TYPES,
   type CodingAttemptCreatedV1,
   type CodingAttemptQueuedV1,
+  type CodingActivationResendApprovedV1,
   type CodingAttemptTerminalV1,
   type CodingAttemptWaitingV1,
   type CodingDeliveryFailedV1,
@@ -527,6 +528,76 @@ function applyWaitingReplyAccepted(
   );
 }
 
+function applyActivationResendApproved(
+  database: Database,
+  event: DomainEventEnvelope,
+): void {
+  const payload = objectPayload<CodingActivationResendApprovedV1>(event);
+  if (event.actor.kind !== "operator") {
+    throw new Error("activation resend approval actor is invalid");
+  }
+  const row = database.query(
+    `SELECT a.status,a.revision,a.waiting_prompt_id,a.current_run_id,
+            p.snapshot_digest,
+            json_extract(p.snapshot_json,'$.expiresAt') AS permission_expires_at,
+            w.state,w.expected_attempt_revision,
+            w.expires_at,r.status AS run_status,r.runtime_run_id,r.authority_digest
+     FROM coding_task_attempts a
+     JOIN coding_permission_snapshots p
+       ON p.permission_snapshot_id=a.permission_snapshot_id
+     JOIN coding_waiting_prompts w
+       ON w.waiting_prompt_id=a.waiting_prompt_id AND w.attempt_id=a.attempt_id
+     JOIN coding_execution_runs r
+       ON r.run_id=a.current_run_id AND r.attempt_id=a.attempt_id
+     WHERE a.attempt_id=?`,
+  ).get(payload.attemptId) as {
+    status: string;
+    revision: number;
+    waiting_prompt_id: string;
+    current_run_id: string;
+    snapshot_digest: string;
+    permission_expires_at: number | null;
+    state: string;
+    expected_attempt_revision: number;
+    expires_at: number;
+    run_status: string;
+    runtime_run_id: string;
+    authority_digest: string;
+  } | null;
+  if (
+    row === null ||
+    row.status !== "waiting_user" ||
+    Number(row.revision) !== payload.expectedAttemptRevision ||
+    row.waiting_prompt_id !== payload.waitingPromptId ||
+    row.state !== "active" ||
+    Number(row.expected_attempt_revision) !== payload.expectedAttemptRevision ||
+    Number(row.expires_at) < payload.approvedAt ||
+    (row.permission_expires_at !== null &&
+      Number(row.permission_expires_at) < payload.approvedAt) ||
+    row.run_status !== "waiting_input" ||
+    row.runtime_run_id !== payload.approvedSourceRunId ||
+    row.snapshot_digest !== payload.authorityDigest ||
+    row.authority_digest !== payload.authorityDigest
+  ) {
+    throw new Error("activation resend approval projection violates frozen authority");
+  }
+  const changed = database.query(
+    `UPDATE coding_task_attempts SET status='queued',waiting_prompt_id=NULL,
+       revision=revision+1,updated_at=?
+     WHERE attempt_id=? AND status='waiting_user' AND revision=?`,
+  ).run(payload.approvedAt, payload.attemptId, payload.expectedAttemptRevision);
+  if (Number(changed.changes) !== 1) {
+    throw new Error("activation resend approval attempt revision conflict");
+  }
+  const promptChanged = database.query(
+    `UPDATE coding_waiting_prompts SET state='answered',answered_by_inbox_id=NULL,
+       updated_at=? WHERE waiting_prompt_id=? AND state='active'`,
+  ).run(payload.approvedAt, payload.waitingPromptId);
+  if (Number(promptChanged.changes) !== 1) {
+    throw new Error("activation resend approval prompt transition conflict");
+  }
+}
+
 function applyRunStarted(database: Database, event: DomainEventEnvelope): void {
   const { run } = objectPayload<CodingRunStartedV1>(event);
   const attempt = database.query(
@@ -1005,6 +1076,9 @@ export const codingEventProjector: EventProjector = {
         return;
       case "CodingWaitingReplyAccepted":
         applyWaitingReplyAccepted(database, event);
+        return;
+      case "CodingActivationResendApproved":
+        applyActivationResendApproved(database, event);
         return;
       case "CodingRunStarted":
         applyRunStarted(database, event);

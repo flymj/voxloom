@@ -1258,12 +1258,31 @@ export class CodingTaskService {
       contentDigest: sha256Text(content),
       createdAt: input.now,
     };
-    const resumed = store.answerCodingWaitingPrompt({
-      waitingPromptId: prompt.waitingPromptId,
-      expectedAttemptRevision: verified.expectedAttemptRevision,
-      reply,
-      answeredAt: input.now,
-    });
+    const eventSourced = store.domainEvents()
+      .readAggregate("coding_attempt", attempt.attemptId)
+      .some((event) => event.eventType === "CodingAttemptCreated");
+    const resumed = eventSourced
+      ? (() => {
+          new CodingCommandService(store).resumeWaitingAttempt({
+            commandId: `coding-waiting-reply:${attempt.attemptId}:${reply.ordinal}:${reply.contentDigest}`,
+            correlationId: input.sourceInboxId,
+            actor: { kind: "user", id: task.actorId },
+            anchor: input.anchor,
+            input: reply,
+            availableAt: input.now,
+          });
+          const projected = store.getCodingTaskAttempt(attempt.attemptId);
+          if (projected === null) {
+            throw new Error("coding waiting reply projection is unavailable");
+          }
+          return projected;
+        })()
+      : store.answerCodingWaitingPrompt({
+          waitingPromptId: prompt.waitingPromptId,
+          expectedAttemptRevision: verified.expectedAttemptRevision,
+          reply,
+          answeredAt: input.now,
+        });
     const resumeAttempt = this.schedule.resumeCodingAttemptSchedule;
     if (resumeAttempt === undefined) {
       throw new Error("coding attempt schedule does not support waiting resume");
@@ -1464,6 +1483,34 @@ export class CodingTaskService {
     if (!activationResend) {
       durableAttempt = this.#closeRetryPredecessor(store, current, durableAttempt, input.now);
     }
+    if (activationResend && durableAttempt.status === "waiting_user") {
+      const permission = store.getCodingPermissionSnapshot(
+        durableAttempt.permissionSnapshotId,
+      );
+      const prompt = durableAttempt.waitingPromptId === null
+        ? null
+        : store.getCodingWaitingPrompt(durableAttempt.waitingPromptId);
+      if (permission === null || prompt === null) {
+        throw new Error("activation resend has no frozen waiting authority");
+      }
+      new CodingCommandService(store).approveActivationResend({
+        commandId:
+          `coding-activation-resend:${durableAttempt.attemptId}:${durableAttempt.revision}:${sha256Text(current.resumeId || current.parentRuntimeRunId)}`,
+        correlationId: current.taskId,
+        actor: { kind: "operator", id: "coding-task-retry" },
+        attemptId: durableAttempt.attemptId,
+        waitingPromptId: prompt.waitingPromptId,
+        expectedAttemptRevision: durableAttempt.revision,
+        approvedSourceRunId: current.resumeId || current.parentRuntimeRunId,
+        authorityDigest: permission.snapshotDigest,
+        availableAt: input.now,
+      });
+      const projected = store.getCodingTaskAttempt(durableAttempt.attemptId);
+      if (projected === null) {
+        throw new Error("activation resend projection is unavailable");
+      }
+      durableAttempt = projected;
+    }
     const continuation = activationResend
       ? durableAttempt
       : this.#createContinuationAttempt({
@@ -1516,21 +1563,6 @@ export class CodingTaskService {
       installationId: result.installationId,
       availableAt: input.now,
     });
-    if (activationResend && durableAttempt.status === "waiting_user") {
-      durableAttempt = store.transitionCodingTaskAttempt({
-        attemptId: durableAttempt.attemptId,
-        expectedRevision: durableAttempt.revision,
-        expectedStatus: "waiting_user",
-        nextStatus: "queued",
-        updatedAt: input.now,
-        patch: { waitingPromptId: null },
-      });
-      const resume = this.schedule.resumeCodingAttemptSchedule;
-      if (resume === undefined) {
-        throw new Error("coding attempt schedule does not support waiting resume");
-      }
-      resume.call(this.schedule, durableAttempt.attemptId, input.now);
-    }
     this.#reconcileAttemptOutbox(input.installation, input.now);
     return Object.assign(result, {
       attemptId: continuation.attemptId,

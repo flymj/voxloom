@@ -3,6 +3,7 @@ import type { AggregateAppend, NewDomainEvent } from "../events/domain-event.ts"
 import type { CodingChannel, CodingTaskAdmittedV1 } from "./coding-events.ts";
 import type { CodingTaskAttempt } from "./task-attempt-model.ts";
 import { sha256Text } from "./canonical-digest.ts";
+import { CodingCommandService } from "./coding-command-service.ts";
 
 export interface CodingContinuationRepairResult {
   attemptId: string;
@@ -24,6 +25,12 @@ export interface CodingDeliveryScheduleRepairResult {
   attemptId: string;
   commandId: string;
   reasonCode: "projection_registry_divergence";
+}
+
+export interface CodingActivationResendRepairResult {
+  attemptId: string;
+  commandId: string;
+  migrationGaps: string[];
 }
 
 function event(
@@ -261,6 +268,85 @@ export function repairProjectionOnlyCodingDeliverySchedules(
       commandId,
       reasonCode,
     });
+  }
+  return repaired;
+}
+
+export function repairMissingActivationResendApprovals(
+  store: WorkspaceStore,
+): CodingActivationResendRepairResult[] {
+  const repaired: CodingActivationResendRepairResult[] = [];
+  const commands = new CodingCommandService(store);
+  for (const task of store.listLogicalCodingTasks()) {
+    const legacyApproval = store.listCodingTaskEvents(task.taskId)
+      .filter((item) => item.eventType === "operator.activation_resend")
+      .at(-1);
+    if (legacyApproval === undefined) continue;
+    const approvedSourceRunId = String(
+      legacyApproval.detail["approvedSourceRunId"] ?? "",
+    );
+    if (approvedSourceRunId === "") continue;
+    for (const attempt of store.listCodingTaskAttempts(task.taskId)) {
+      const attemptEvents = store.domainEvents().readAggregate(
+        "coding_attempt",
+        attempt.attemptId,
+      );
+      const waitingIndex = attemptEvents.findLastIndex((item) =>
+        item.eventType === "CodingAttemptWaitingForUser"
+      );
+      if (
+        waitingIndex < 0 ||
+        attemptEvents.slice(waitingIndex + 1).some((item) =>
+          item.eventType === "CodingActivationResendApproved"
+        ) ||
+        !attemptEvents.slice(waitingIndex + 1).some((item) =>
+          item.eventType === "CodingRunStarted"
+        ) ||
+        attempt.status !== "waiting_user" ||
+        attempt.waitingPromptId === null ||
+        attempt.currentRunId === null
+      ) {
+        continue;
+      }
+      const prompt = store.getCodingWaitingPrompt(attempt.waitingPromptId);
+      const run = store.getCodingExecutionRun(attempt.currentRunId);
+      const permission = store.getCodingPermissionSnapshot(
+        attempt.permissionSnapshotId,
+      );
+      if (
+        prompt === null ||
+        run === null ||
+        permission === null ||
+        prompt.state !== "active" ||
+        run.status !== "waiting_input" ||
+        run.runtimeRunId !== approvedSourceRunId ||
+        legacyApproval.createdAt > prompt.expiresAt ||
+        (permission.expiresAt !== null &&
+          legacyApproval.createdAt > permission.expiresAt)
+      ) {
+        continue;
+      }
+      const commandId =
+        `coding-repair-activation-resend:${attempt.attemptId}:${attempt.revision}:${sha256Text(approvedSourceRunId)}`;
+      commands.approveActivationResend({
+        commandId,
+        correlationId: task.taskId,
+        actor: { kind: "operator", id: "coding-projection-repair" },
+        attemptId: attempt.attemptId,
+        waitingPromptId: prompt.waitingPromptId,
+        expectedAttemptRevision: attempt.revision,
+        approvedSourceRunId,
+        authorityDigest: permission.snapshotDigest,
+        availableAt: legacyApproval.createdAt,
+      });
+      repaired.push({
+        attemptId: attempt.attemptId,
+        commandId,
+        migrationGaps: [
+          "activation_resend_approval_recovered_from_legacy_audit",
+        ],
+      });
+    }
   }
   return repaired;
 }

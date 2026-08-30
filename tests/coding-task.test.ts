@@ -39,6 +39,8 @@ import { ACTIVATION_RESEND_REQUIRED } from "../src/runtime/coding-task-runtime.t
 import { createWaitingPromptAnchor } from "../src/coding/task-lineage.ts";
 import { CodingTaskOutboxReconciler } from "../src/coding/task-outbox-reconciler.ts";
 import { CodingCommandService } from "../src/coding/coding-command-service.ts";
+import { codingEventProjector } from "../src/coding/coding-projection.ts";
+import { repairMissingActivationResendApprovals } from "../src/coding/coding-event-repair.ts";
 
 const roots: string[] = [];
 const registries: Registry[] = [];
@@ -2786,6 +2788,283 @@ test("only an explicit activation-resend retry authorizes a linked replacement",
       replacementSourceRunId: "aerie-run-old",
       replacementRequestId: "replacement-request-1",
     });
+});
+
+test("activation resend keeps its authority and queued state after event projection rebuild", () => {
+  const value = fixture("group-a");
+  const service = new CodingTaskService(value.registry, value.workspaces, {
+    executorKind: "aerie",
+    executorIdentity: "aerie-lineage-v1",
+  });
+  const admission = service.admitForIntake({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    brief: {
+      schemaVersion: "voxloom.coding-task-brief.v1",
+      intention: "验证激活重发权限",
+      steps: ["等待显式批准", "保持权限继续"],
+      deliverables: ["可重建的授权事件"],
+      source: "model",
+    },
+    backgroundAcknowledgement: "收到，后台处理中。",
+    workerId: "activation-projection-dispatcher",
+    leaseMs: 1_000,
+    requiresWrite: false,
+    admittedAt: 20,
+  });
+  const admitted = admission.task;
+  const store = value.workspaces.open(value.installation);
+  const logical = store.getLogicalCodingTask(admitted.taskId)!;
+  const attempt = store.getCodingTaskAttempt(logical.latestAttemptId)!;
+  const permission = store.getCodingPermissionSnapshot(attempt.permissionSnapshotId)!;
+  const spec = store.getCodingTaskSpec(attempt.taskSpecId)!;
+  const commands = new CodingCommandService(store);
+  const run = {
+    runId: `${attempt.attemptId}:activation-run`,
+    attemptId: attempt.attemptId,
+    generation: 1,
+    replacesRunId: null,
+    runtimeSessionId: "aerie-session-1",
+    runtimeRunId: "aerie-run-old",
+    role: "parent" as const,
+    status: "running" as const,
+    authorityDigest: permission.snapshotDigest,
+    effectiveInputDigest: spec.specDigest,
+    receipt: {},
+    createdAt: 25,
+    updatedAt: 25,
+    endedAt: null,
+  };
+  commands.startRun({
+    commandId: "activation-projection-run-start",
+    correlationId: admitted.taskId,
+    actor: { kind: "executor", id: "aerie-lineage-v1" },
+    run,
+  });
+  commands.observeTerminal({
+    commandId: "activation-projection-run-waiting",
+    correlationId: admitted.taskId,
+    actor: { kind: "executor", id: "aerie-lineage-v1" },
+    attemptId: attempt.attemptId,
+    runId: run.runId,
+    status: "waiting_input",
+    terminalDigest: "sha256:activation-attention",
+    observedAt: 30,
+  });
+  commands.settleAttempt({
+    commandId: "activation-projection-attempt-waiting",
+    correlationId: admitted.taskId,
+    actor: { kind: "executor", id: "aerie-lineage-v1" },
+    attemptId: attempt.attemptId,
+    decision: {
+      lifecycle: "waiting_user",
+      question: ACTIVATION_RESEND_REQUIRED,
+    },
+    endedAt: 30,
+    waitingExpiresAt: 1_000,
+  });
+  const legacyWaiting = store.transitionCodingTask({
+    taskId: admitted.taskId,
+    expectedRevision: admitted.revision,
+    expectedStatus: "queued",
+    nextStatus: "waiting",
+    updatedAt: 30,
+    eventType: "execution.waiting",
+    detail: {},
+    patch: {
+      runtimeSessionId: run.runtimeSessionId,
+      parentRuntimeRunId: run.runtimeRunId,
+      resumeId: run.runtimeRunId,
+      errorText: ACTIVATION_RESEND_REQUIRED,
+    },
+  });
+  value.registry.claimCodingTask("activation-projection-worker", 25, 1_000);
+  value.registry.completeCodingTaskSchedule(admitted.taskId, "waiting", 30);
+  const waitingAttempt = store.getCodingTaskAttempt(attempt.attemptId)!;
+
+  service.requestRetry({
+    installation: value.installation,
+    taskId: admitted.taskId,
+    expectedRevision: legacyWaiting.revision,
+    expectedAttemptId: waitingAttempt.attemptId,
+    expectedAttemptRevision: waitingAttempt.revision,
+    now: 40,
+  });
+
+  expect(store.domainEvents().readAggregate("coding_attempt", attempt.attemptId)
+    .slice(-2).map((event) => event.eventType)).toEqual([
+      "CodingActivationResendApproved",
+      "CodingAttemptQueued",
+    ]);
+  expect(store.getCodingTaskAttempt(attempt.attemptId)).toMatchObject({
+    status: "queued",
+    waitingPromptId: null,
+  });
+  expect(store.getCodingPermissionSnapshot(permission.permissionSnapshotId)?.snapshotDigest)
+    .toBe(permission.snapshotDigest);
+
+  store.projectionRunner().rebuild(codingEventProjector);
+  expect(store.getCodingTaskAttempt(attempt.attemptId)).toMatchObject({
+    status: "queued",
+    waitingPromptId: null,
+  });
+  expect(store.getCodingPermissionSnapshot(permission.permissionSnapshotId)?.snapshotDigest)
+    .toBe(permission.snapshotDigest);
+});
+
+test("projection repair recovers a legacy-audited activation approval without widening authority", () => {
+  const value = fixture("group-activation-repair");
+  const service = new CodingTaskService(value.registry, value.workspaces, {
+    executorKind: "aerie",
+    executorIdentity: "aerie-lineage-v1",
+  });
+  const admitted = service.admitForIntake({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    brief: {
+      schemaVersion: "voxloom.coding-task-brief.v1",
+      intention: "修复旧激活批准事件",
+      steps: ["重建事件状态"],
+      deliverables: ["权限不变的排队状态"],
+      source: "model",
+    },
+    backgroundAcknowledgement: "收到，后台处理中。",
+    workerId: "activation-repair-dispatcher",
+    leaseMs: 1_000,
+    requiresWrite: false,
+    admittedAt: 20,
+  }).task;
+  const store = value.workspaces.open(value.installation);
+  const attempt = store.getCodingTaskAttempt(
+    store.getLogicalCodingTask(admitted.taskId)!.latestAttemptId,
+  )!;
+  const permission = store.getCodingPermissionSnapshot(attempt.permissionSnapshotId)!;
+  const spec = store.getCodingTaskSpec(attempt.taskSpecId)!;
+  const commands = new CodingCommandService(store);
+  const firstRun = {
+    runId: `${attempt.attemptId}:repair-run:1`,
+    attemptId: attempt.attemptId,
+    generation: 1,
+    replacesRunId: null,
+    runtimeSessionId: "repair-session",
+    runtimeRunId: "repair-runtime-run-old",
+    role: "parent" as const,
+    status: "running" as const,
+    authorityDigest: permission.snapshotDigest,
+    effectiveInputDigest: spec.specDigest,
+    receipt: {},
+    createdAt: 25,
+    updatedAt: 25,
+    endedAt: null,
+  };
+  commands.startRun({
+    commandId: "repair-activation-run-1-start",
+    correlationId: admitted.taskId,
+    actor: { kind: "executor", id: "aerie-lineage-v1" },
+    run: firstRun,
+  });
+  commands.observeTerminal({
+    commandId: "repair-activation-run-1-waiting",
+    correlationId: admitted.taskId,
+    actor: { kind: "executor", id: "aerie-lineage-v1" },
+    attemptId: attempt.attemptId,
+    runId: firstRun.runId,
+    status: "waiting_input",
+    terminalDigest: "sha256:repair-waiting",
+    observedAt: 30,
+  });
+  commands.settleAttempt({
+    commandId: "repair-activation-attempt-waiting",
+    correlationId: admitted.taskId,
+    actor: { kind: "executor", id: "aerie-lineage-v1" },
+    attemptId: attempt.attemptId,
+    decision: { lifecycle: "waiting_user", question: ACTIVATION_RESEND_REQUIRED },
+    endedAt: 30,
+    waitingExpiresAt: 1_000,
+  });
+  const legacyWaiting = store.transitionCodingTask({
+    taskId: admitted.taskId,
+    expectedRevision: admitted.revision,
+    expectedStatus: "queued",
+    nextStatus: "waiting",
+    updatedAt: 30,
+    eventType: "execution.waiting",
+    detail: {},
+    patch: {
+      runtimeSessionId: firstRun.runtimeSessionId,
+      parentRuntimeRunId: firstRun.runtimeRunId,
+      resumeId: firstRun.runtimeRunId,
+      errorText: ACTIVATION_RESEND_REQUIRED,
+    },
+  });
+  store.transitionCodingTask({
+    taskId: admitted.taskId,
+    expectedRevision: legacyWaiting.revision,
+    expectedStatus: "waiting",
+    nextStatus: "queued",
+    updatedAt: 40,
+    eventType: "operator.activation_resend",
+    detail: { approvedSourceRunId: firstRun.runtimeRunId },
+    patch: { errorText: "" },
+  });
+  const waitingAttempt = store.getCodingTaskAttempt(attempt.attemptId)!;
+  store.transitionCodingTaskAttempt({
+    attemptId: attempt.attemptId,
+    expectedRevision: waitingAttempt.revision,
+    expectedStatus: "waiting_user",
+    nextStatus: "queued",
+    updatedAt: 40,
+    patch: { waitingPromptId: null },
+  });
+  const secondRun = {
+    ...firstRun,
+    runId: `${attempt.attemptId}:repair-run:2`,
+    generation: 2,
+    replacesRunId: firstRun.runId,
+    runtimeRunId: "repair-runtime-run-new",
+    status: "running" as const,
+    createdAt: 45,
+    updatedAt: 45,
+  };
+  commands.startRun({
+    commandId: "repair-activation-run-2-start",
+    correlationId: admitted.taskId,
+    actor: { kind: "executor", id: "aerie-lineage-v1" },
+    run: secondRun,
+  });
+  commands.observeTerminal({
+    commandId: "repair-activation-run-2-failed",
+    correlationId: admitted.taskId,
+    actor: { kind: "executor", id: "aerie-lineage-v1" },
+    attemptId: attempt.attemptId,
+    runId: secondRun.runId,
+    status: "failed",
+    terminalDigest: "sha256:repair-failed",
+    observedAt: 50,
+  });
+
+  store.projectionRunner().rebuild(codingEventProjector);
+  expect(store.getCodingTaskAttempt(attempt.attemptId)?.status).toBe("waiting_user");
+  expect(repairMissingActivationResendApprovals(store)).toEqual([
+    expect.objectContaining({ attemptId: attempt.attemptId }),
+  ]);
+  store.projectionRunner().rebuild(codingEventProjector);
+
+  expect(store.getCodingTaskAttempt(attempt.attemptId)).toMatchObject({
+    status: "queued",
+    waitingPromptId: null,
+  });
+  expect(store.getCodingPermissionSnapshot(permission.permissionSnapshotId)?.snapshotDigest)
+    .toBe(permission.snapshotDigest);
+  expect(store.domainEvents().readAggregate("coding_attempt", attempt.attemptId)
+    .slice(-2).map((event) => event.eventType)).toEqual([
+      "CodingActivationResendApproved",
+      "CodingAttemptQueued",
+    ]);
 });
 
 test("a later ordinary retry consumes an earlier activation-resend approval", async () => {
