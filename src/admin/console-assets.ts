@@ -346,7 +346,7 @@ function knowloomKbField(current) {
   return field("knowloomKb", "知识库（KnowLoom 联查）", current || "", { type: "select", required: false, choices: choices(items, current, "不联查知识库"), hint: "回答时实时检索，不受库大小限制；绑定这个 Agent 的所有会话都用它" });
 }
 function codingExecutionModeField(current) {
-  return field("codingExecutionMode", "编程任务执行方式", current || "background", { type: "select", choices: choices([{ value: "background", label: "后台执行（可继续聊天）" }, { value: "foreground", label: "当前会话执行（等待完成）" }], current || "background"), hint: "只影响需要修改代码的任务；知识问答和只读代码问题仍会当场回答。" });
+  return field("codingExecutionMode", "编程任务执行方式", current || "background", { type: "select", choices: choices([{ value: "background", label: "后台执行（可继续聊天）" }, { value: "foreground", label: "当前会话执行（等待完成）" }], current || "background"), hint: "由模型判断是否属于编程任务；知识问答当场回答，需要读取或修改代码的任务按此方式执行。" });
 }
 function openForm(kind, data) {
   let title = "设置", kicker = "EDIT", fields = "", revision = data && data.revision;

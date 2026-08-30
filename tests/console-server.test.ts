@@ -68,6 +68,10 @@ test("embeds a CSP-compatible localized workbench that remembers its token local
   expect(CONSOLE_JS).toContain("后台执行（可继续聊天）");
   expect(CONSOLE_JS).toContain("当前会话执行（等待完成）");
   expect(CONSOLE_JS).toContain(
+    "需要读取或修改代码的任务按此方式执行",
+  );
+  expect(CONSOLE_JS).not.toContain("只读代码问题仍会当场回答");
+  expect(CONSOLE_JS).toContain(
     'codingExecutionMode: values.get("codingExecutionMode")',
   );
   expect(CONSOLE_JS).toContain(
