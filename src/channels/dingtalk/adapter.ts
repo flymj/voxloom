@@ -374,18 +374,30 @@ export class DingTalkAdapter implements ChannelAdapter {
 
   async sendFinalized(input: FinalizedSend): Promise<SendReceipt> {
     const state = this.#activeState(input.target.connectionId);
-    if (
-      state.connection.streamingCardTemplateId === null ||
+    const templateId = state.connection.streamingCardTemplateId;
+    const preferText =
+      templateId === null ||
       !this.#finalizedCardsEnabled ||
-      input.presentation.kind === "text"
-    ) {
+      input.presentation.kind === "text";
+    if (preferText) {
       const message = input.presentation.kind === "text"
         ? { format: input.presentation.format, text: input.presentation.text }
         : {
             format: "markdown" as const,
             text: `## ${input.presentation.title}\n\n${input.presentation.body}`,
           };
-      return await this.send(input.target, message);
+      try {
+        return await this.send(input.target, message);
+      } catch (error) {
+        if (
+          templateId === null ||
+          !(error instanceof ChannelSendError) ||
+          error.classification !== "permanent"
+        ) throw error;
+      }
+    }
+    if (templateId === null) {
+      throw new ChannelSendError("permanent", "DingTalk card template is not configured");
     }
     const accessToken = await this.#accessToken(input.target.connectionId, state);
     try {
@@ -396,7 +408,7 @@ export class DingTalkAdapter implements ChannelAdapter {
         conversationKind: input.target.conversationKind,
         senderId: input.target.senderId,
         responseId: input.idempotencyKey,
-        templateId: state.connection.streamingCardTemplateId,
+        templateId,
         contentKey: state.connection.streamingCardContentKey,
         presentation: input.presentation,
       });

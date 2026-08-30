@@ -674,6 +674,7 @@ test("creates one non-streaming finalized card with a stable provider identity",
     "/v1.0/card/instances/deliver": {
       payload: { success: true, result: [{ success: true }] },
     },
+    "/v1.0/card/streaming": { payload: { success: true, result: true } },
   });
   const api = new DingTalkOpenApi(server.transport);
   const receipt = await api.sendFinalizedCard({
@@ -703,6 +704,14 @@ test("creates one non-streaming finalized card with a stable provider identity",
       feedbackEnabled: "true",
       flowStatus: "3",
     } },
+  });
+  expect(server.requests[2]?.body).toMatchObject({
+    outTrackId: "delivery-1",
+    key: "content",
+    content: "## 代码分析完成\n\n结论正文",
+    isFull: true,
+    isFinalize: true,
+    isError: false,
   });
 });
 
@@ -1005,6 +1014,57 @@ test("keeps finalized result cards disabled until their template is verified", a
     }),
   ]);
   expect(cardCalls).toBe(0);
+});
+
+test("falls back to a finalized card when proactive direct text is unavailable", async () => {
+  const client = new FakeStreamClient();
+  const cards: unknown[] = [];
+  const adapter = new DingTalkAdapter({
+    credentials: {
+      getDingTalkSecret: () => ({ value: "client-secret", generation: 1 }),
+    },
+    acceptInbound: async () => ({ inboxId: "inbox", duplicate: false }),
+    openApi: fakeOpenApi({
+      sendDirect: async () => {
+        throw new DingTalkDeliveryError("permanent", "robot direct send disabled");
+      },
+      sendFinalizedCard: async (input) => {
+        cards.push(input);
+        return input.responseId;
+      },
+    }),
+    clientFactory: () => client,
+    accessTokenFetcher: defaultTokenFetcher,
+  });
+  await adapter.connect({ ...connection, streamingCardTemplateId: "template-1" });
+
+  const receipt = await adapter.sendFinalized({
+    target: {
+      connectionId: "c1",
+      conversationId: "cid-direct-1",
+      conversationKind: "direct",
+      senderId: "staff-1",
+      inboundTransportEventId: "source-message-1",
+    },
+    idempotencyKey: "delivery-fallback-1",
+    replyToMessageId: "source-message-1",
+    presentation: {
+      kind: "text",
+      format: "markdown",
+      text: "收到，任务已经进入后台。",
+    },
+  });
+
+  expect(receipt.providerMessageId).toBe("delivery-fallback-1");
+  expect(cards).toEqual([
+    expect.objectContaining({
+      responseId: "delivery-fallback-1",
+      presentation: expect.objectContaining({
+        kind: "text",
+        text: "收到，任务已经进入后台。",
+      }),
+    }),
+  ]);
 });
 
 test("does not advertise reactions without tenant emotion configuration", async () => {

@@ -457,6 +457,29 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
         describeFailure("DingTalk finalized card delivery", delivered),
       );
     }
+    const streamed = await this.#put(
+      "/v1.0/card/streaming",
+      input.accessToken,
+      {
+        content: `## ${title}\n\n${body}`,
+        guid: crypto.randomUUID(),
+        isError: false,
+        isFinalize: true,
+        isFull: true,
+        key: input.contentKey,
+        outTrackId: input.responseId,
+      },
+    );
+    if (
+      streamed.status !== 200 ||
+      streamed.payload.success !== true ||
+      streamed.payload.result !== true
+    ) {
+      throw new DingTalkDeliveryError(
+        "transient",
+        describeFailure("DingTalk finalized card content update", streamed),
+      );
+    }
     return input.responseId;
   }
 }
