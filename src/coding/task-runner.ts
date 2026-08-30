@@ -17,6 +17,8 @@ import type {
   CodingRuntimeTaskInput,
 } from "../runtime/coding-task-runtime.ts";
 import { ACTIVATION_RESEND_REQUIRED } from "../runtime/coding-task-runtime.ts";
+import { canonicalDigest } from "./canonical-digest.ts";
+import type { CodingExecutionStatus } from "./task-attempt-model.ts";
 
 export type {
   CodingRuntimePort,
@@ -71,6 +73,104 @@ export class TaskRunner implements CodingTaskExecutor {
       throw new Error("coding task workspace authority changed after admission");
     }
     const store = this.#workspaces.open(installation);
+    const logicalTask = store.getLogicalCodingTask(task.taskId);
+    const attempt = logicalTask === null
+      ? null
+      : store.getCodingTaskAttempt(logicalTask.latestAttemptId);
+    const permission = attempt === null
+      ? null
+      : store.getCodingPermissionSnapshot(attempt.permissionSnapshotId);
+    const spec = attempt === null
+      ? null
+      : store.getCodingTaskSpec(attempt.taskSpecId);
+    if (
+      logicalTask === null ||
+      attempt === null ||
+      permission === null ||
+      spec === null ||
+      spec.specDigest !== canonicalDigest(
+        (({ specDigest: _digest, ...content }) => content)(spec),
+      ) ||
+      permission.snapshotDigest !== canonicalDigest(
+        (({ snapshotDigest: _digest, ...content }) => content)(permission),
+      ) ||
+      spec.permissionSnapshot.snapshotDigest !== permission.snapshotDigest ||
+      permission.codingWorkspaceRootDigest !== task.codingWorkspaceRootDigest ||
+      (permission.accessMode === "controlled_write") !==
+        task.authoritySnapshot.requiresWrite
+    ) {
+      throw new Error("coding attempt frozen authority changed after admission");
+    }
+    const attemptInputs = store.listCodingAttemptInputs(attempt.attemptId);
+    const effectiveInputDigest = canonicalDigest(attemptInputs.map((item) => ({
+      ordinal: item.ordinal,
+      kind: item.kind,
+      waitingPromptId: item.waitingPromptId,
+      contentDigest: item.contentDigest,
+    })));
+    const recordDurableRun = (record: {
+      runtimeRunId: string;
+      runtimeSessionId: string;
+      role: "parent" | "child";
+      status: CodingExecutionStatus;
+      receipt: Record<string, unknown>;
+      replacesRuntimeRunId?: string;
+      endedAt?: number | null;
+    }) => {
+      const runs = store.listCodingExecutionRuns(attempt.attemptId);
+      const existing = runs.find((item) =>
+        item.runtimeRunId === record.runtimeRunId && item.role === record.role
+      );
+      const latestParentGeneration = Math.max(
+        0,
+        ...runs.filter((item) => item.role === "parent")
+          .map((item) => item.generation),
+      );
+      const generation = existing?.generation ??
+        (record.role === "parent"
+          ? latestParentGeneration + 1
+          : Math.max(1, latestParentGeneration));
+      const predecessor = record.replacesRuntimeRunId === undefined
+        ? null
+        : runs.find((item) =>
+            item.runtimeRunId === record.replacesRuntimeRunId &&
+            item.role === "parent"
+          ) ?? null;
+      const durable = store.recordCodingExecutionRun({
+        runId: existing?.runId ??
+          `${attempt.attemptId}:execution:${generation}:${record.role}:${digest(record.runtimeRunId)}`,
+        attemptId: attempt.attemptId,
+        generation,
+        replacesRunId: existing?.replacesRunId ?? predecessor?.runId ?? null,
+        runtimeSessionId: record.runtimeSessionId,
+        runtimeRunId: record.runtimeRunId,
+        role: record.role,
+        status: record.status,
+        authorityDigest: permission.snapshotDigest,
+        effectiveInputDigest,
+        receipt: record.receipt,
+        createdAt: existing?.createdAt ?? task.startedAt ?? this.#now(),
+        updatedAt: this.#now(),
+        endedAt: record.endedAt ?? existing?.endedAt ?? null,
+      });
+      if (record.role === "parent") {
+        const currentAttempt = store.getCodingTaskAttempt(attempt.attemptId);
+        if (
+          currentAttempt?.status === "running" &&
+          currentAttempt.currentRunId !== durable.runId
+        ) {
+          store.transitionCodingTaskAttempt({
+            attemptId: currentAttempt.attemptId,
+            expectedRevision: currentAttempt.revision,
+            expectedStatus: "running",
+            nextStatus: "running",
+            updatedAt: this.#now(),
+            patch: { currentRunId: durable.runId },
+          });
+        }
+      }
+      return durable;
+    };
     const taskEvents = store.listCodingTaskEvents(task.taskId);
     const retryEvents = taskEvents.filter((event) =>
       event.eventType === "operator.retry" ||
@@ -101,6 +201,11 @@ export class TaskRunner implements CodingTaskExecutor {
       taskBrief: task.taskBrief,
       limits: runtimeLimits(task),
       requiresWrite: task.authoritySnapshot.requiresWrite,
+      attemptId: attempt.attemptId,
+      taskSpec: spec,
+      taskSpecDigest: spec.specDigest,
+      authorityDigest: permission.snapshotDigest,
+      effectiveInputDigest,
       ...(task.runtimeSessionId === ""
         ? {}
         : { existingSessionId: task.runtimeSessionId }),
@@ -157,6 +262,21 @@ export class TaskRunner implements CodingTaskExecutor {
               },
           createdAt: task.startedAt ?? this.#now(),
           updatedAt: this.#now(),
+        });
+        recordDurableRun({
+          runtimeRunId: started.runtimeRunId,
+          runtimeSessionId: started.runtimeSessionId,
+          role: "parent",
+          status: "running",
+          receipt: started.replacement === undefined
+            ? {}
+            : {
+                replacementSourceRunId: started.replacement.sourceRunId,
+                replacementRequestId: started.replacement.requestId,
+              },
+          ...(started.replacement === undefined
+            ? {}
+            : { replacesRuntimeRunId: started.replacement.sourceRunId }),
         });
       },
       onSessionPrepared: async (runtimeSessionId) => {
@@ -216,6 +336,27 @@ export class TaskRunner implements CodingTaskExecutor {
         createdAt: task.startedAt ?? this.#now(),
         updatedAt: this.#now(),
       });
+      recordDurableRun({
+        runtimeRunId: result.runtimeRunId,
+        runtimeSessionId: result.runtimeSessionId,
+        role: "parent",
+        status: executionStatus(result.status),
+        receipt: {
+          runtimeTaskId: result.runtimeTaskId,
+          resultDigest: digest(result.resultText),
+          errorDigest: digest(result.errorText),
+          ...(result.replacement === undefined
+            ? {}
+            : {
+                replacementSourceRunId: result.replacement.sourceRunId,
+                replacementRequestId: result.replacement.requestId,
+              }),
+        },
+        ...(result.replacement === undefined
+          ? {}
+          : { replacesRuntimeRunId: result.replacement.sourceRunId }),
+        endedAt: this.#now(),
+      });
     }
     const durableChildren = result.childRuns.map((child) => {
       const prior = store.getCodingTaskRun(task.taskId, child.runtimeRunId);
@@ -238,6 +379,14 @@ export class TaskRunner implements CodingTaskExecutor {
         receipt,
         createdAt: prior?.createdAt ?? task.startedAt ?? this.#now(),
         updatedAt: this.#now(),
+      });
+      recordDurableRun({
+        runtimeRunId: child.runtimeRunId,
+        runtimeSessionId: result.runtimeSessionId,
+        role: "child",
+        status: executionStatus(child.status),
+        receipt,
+        endedAt: this.#now(),
       });
       return { ...child, receipt };
     });
@@ -462,4 +611,12 @@ function codingInstructions(task: CodingTaskRecord): string[] {
 
 function digest(value: string): string {
   return `sha256:${createHash("sha256").update(value, "utf8").digest("hex")}`;
+}
+
+function executionStatus(value: string): CodingExecutionStatus {
+  if (value === "completed" || value === "partial") return "succeeded";
+  if (value === "waiting") return "waiting_input";
+  if (value === "cancelled") return "cancelled";
+  if (value === "timed_out") return "timed_out";
+  return "failed";
 }

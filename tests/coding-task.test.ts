@@ -1567,7 +1567,16 @@ test("fans coding work through one Runtime parent and persists isolated children
     modelId: value.agent.modelId,
     message: task.request,
     limits: { max_wall_seconds: 600, max_effects: 200 },
+    attemptId: `${task.taskId}:attempt:1`,
+    taskSpec: {
+      taskId: task.taskId,
+      attemptId: `${task.taskId}:attempt:1`,
+      permissionSnapshot: { accessMode: "controlled_write" },
+    },
   });
+  expect(runtime.runCalls[0]?.taskSpecDigest).toMatch(/^sha256:/);
+  expect(runtime.runCalls[0]?.authorityDigest).toMatch(/^sha256:/);
+  expect(runtime.runCalls[0]?.effectiveInputDigest).toMatch(/^sha256:/);
   expect(JSON.stringify(runtime.runCalls[0])).toContain("agent_task.spawn");
   expect(JSON.stringify(runtime.runCalls[0])).toContain("5");
   expect(JSON.stringify(runtime.runCalls[0])).toContain("180");
@@ -1578,6 +1587,23 @@ test("fans coding work through one Runtime parent and persists isolated children
       childRunId: "runtime-child-1",
     },
   ]);
+  const durableAttempt = value.workspaces.open(value.installation)
+    .getCodingTaskAttempt(`${task.taskId}:attempt:1`)!;
+  expect(value.workspaces.open(value.installation)
+    .listCodingExecutionRuns(durableAttempt.attemptId)).toEqual([
+      expect.objectContaining({
+        generation: 1,
+        role: "child",
+        runtimeRunId: "runtime-child-1",
+        status: "succeeded",
+      }),
+      expect.objectContaining({
+        generation: 1,
+        role: "parent",
+        runtimeRunId: "runtime-run-parent",
+        status: "succeeded",
+      }),
+    ]);
   const stored = value.workspaces.open(value.installation).getCodingTask(task.taskId)!;
   expect(stored).toMatchObject({
     status: "completed",
@@ -1661,6 +1687,56 @@ test("a failed execution with usable analysis keeps that result in public memory
     status: "failed",
     publicSummary: "根因已经定位：UI 与 CLI 的配置解析不一致。",
     errorText: "Runtime coding task failed",
+  });
+});
+
+test("a usable executor partial completes the immutable attempt with gaps", async () => {
+  const value = fixture("group-partial-v2");
+  const task = new CodingTaskService(value.registry, value.workspaces).admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    acknowledgement: "收到，任务已进入后台。",
+    requiresWrite: false,
+    admittedAt: 20,
+  });
+  const scheduler = new CodingTaskScheduler({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    workerId: "scheduler-partial-v2",
+    leaseMs: 1_000,
+    executor: {
+      async execute() {
+        return {
+          status: "partial",
+          resultText: "已经定位主流程，但缺少一处源码证据。",
+          errorText: "required goal obligations remain unsatisfied",
+          publicSummary: "已经定位主流程，但缺少一处源码证据。",
+          integrationState: "pending",
+          completedAt: 30,
+        };
+      },
+    },
+  });
+
+  await scheduler.tick(25);
+  await scheduler.stop();
+
+  const store = value.workspaces.open(value.installation);
+  const logical = store.getLogicalCodingTask(task.taskId)!;
+  const attempt = store.getCodingTaskAttempt(logical.latestAttemptId)!;
+  const result = attempt.resultId === null
+    ? null
+    : store.getCodingTaskResult(attempt.resultId);
+  expect(attempt).toMatchObject({ status: "completed" });
+  expect(result).toMatchObject({
+    quality: "with_gaps",
+    summary: "已经定位主流程，但缺少一处源码证据。",
+    gaps: ["required goal obligations remain unsatisfied"],
+  });
+  expect(value.registry.getCodingAttemptSchedule(attempt.attemptId)).toMatchObject({
+    status: "completed",
   });
 });
 

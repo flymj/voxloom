@@ -14,6 +14,7 @@ import { intentResolution, llmGateway } from "@aerie/agent-core";
 
 import { resolvePaths } from "../src/config/paths.ts";
 import {
+  codingTaskRequestedCapabilities,
   mapRuntimeRunStatus,
   RuntimeHost,
   RuntimeHostError,
@@ -21,6 +22,11 @@ import {
   type RuntimeRunOptions,
   type RuntimeOutputEvent,
 } from "../src/runtime/runtime-host.ts";
+
+test("coding Runtime grants write only to controlled-write attempts", () => {
+  expect(codingTaskRequestedCapabilities(false)).toEqual(["read"]);
+  expect(codingTaskRequestedCapabilities(true)).toEqual(["read", "write"]);
+});
 import { Registry } from "../src/storage/registry.ts";
 
 test("run status mapping keeps partial distinct instead of flattening to failed", () => {

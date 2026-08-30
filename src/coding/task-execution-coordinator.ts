@@ -10,8 +10,18 @@ import {
 } from "./notification-service.ts";
 import type { CodingTaskExecutor } from "./task-scheduler.ts";
 import type { CodingTaskRecord, CodingTaskStatus } from "./task-model.ts";
-import { retainCodingTaskContext } from "./task-context.ts";
+import {
+  retainCodingTaskContext,
+  retainCodingTaskResultContext,
+} from "./task-context.ts";
 import { canonicalDigest } from "./canonical-digest.ts";
+import {
+  createCodingTaskResult,
+  resultId,
+  type CodingTaskAttempt,
+} from "./task-attempt-model.ts";
+import { reduceCodingExecutorObservation } from "./task-result-reducer.ts";
+import { PublicPathPolicy } from "../presentation/public-path-policy.ts";
 
 export class CodingTaskExecutionCoordinator {
   constructor(
@@ -46,6 +56,44 @@ export class CodingTaskExecutionCoordinator {
     const wallStartedAt = Date.now();
     const now = this.options.now ??
       (() => owned.updatedAt + Math.max(0, Date.now() - wallStartedAt));
+    const logicalTask = store.getLogicalCodingTask(input.task.taskId);
+    let durableAttempt = logicalTask === null
+      ? null
+      : store.getCodingTaskAttempt(logicalTask.latestAttemptId);
+    if (logicalTask === null || durableAttempt === null) {
+      throw new Error("coding task has no durable attempt");
+    }
+    let ownedAttemptSchedule = registry.claimCodingAttemptFor(
+      durableAttempt.attemptId,
+      input.workerId,
+      now(),
+      input.leaseMs,
+    );
+    if (ownedAttemptSchedule === null) {
+      const currentSchedule = registry.getCodingAttemptSchedule(
+        durableAttempt.attemptId,
+      );
+      if (
+        currentSchedule?.leaseOwner !== input.workerId ||
+        currentSchedule.status !== "running"
+      ) {
+        return;
+      }
+      ownedAttemptSchedule = currentSchedule;
+    }
+    if (durableAttempt.status === "queued" || durableAttempt.status === "waiting_user") {
+      durableAttempt = store.transitionCodingTaskAttempt({
+        attemptId: durableAttempt.attemptId,
+        expectedRevision: durableAttempt.revision,
+        expectedStatus: durableAttempt.status,
+        nextStatus: "running",
+        updatedAt: now(),
+        patch: { startedAt: durableAttempt.startedAt ?? now() },
+      });
+    } else if (durableAttempt.status !== "running") {
+      return;
+    }
+    const durableAttemptId = durableAttempt.attemptId;
     let task = store.getCodingTask(input.task.taskId) ?? input.task;
     const recoveringForeground =
       input.onPublicOutput === undefined &&
@@ -120,6 +168,12 @@ export class CodingTaskExecutionCoordinator {
           now(),
           input.leaseMs,
         );
+        registry.heartbeatCodingAttempt(
+          durableAttemptId,
+          input.workerId,
+          now(),
+          input.leaseMs,
+        );
       } catch {
         ownershipLost = true;
       }
@@ -137,6 +191,9 @@ export class CodingTaskExecutionCoordinator {
             } }),
       });
       if (ownershipLost || !stillOwns(registry, task.taskId, input.workerId)) {
+        return;
+      }
+      if (!stillOwnsAttempt(registry, durableAttempt.attemptId, input.workerId)) {
         return;
       }
       const current = store.getCodingTask(task.taskId);
@@ -170,6 +227,14 @@ export class CodingTaskExecutionCoordinator {
           },
         });
       }
+      durableAttempt = persistDurableAttemptOutcome({
+        registry,
+        store,
+        attempt: durableAttempt,
+        logicalTask,
+        legacyTask: current,
+        outcome,
+      });
       if (attention) {
         const paused = store.getCodingTask(task.taskId);
         if (paused === null || paused.status !== outcome.status) {
@@ -293,10 +358,108 @@ export class CodingTaskExecutionCoordinator {
       } else if (latestSchedule?.status === "running") {
         registry.retryCodingTaskSchedule(task.taskId, retryAt);
       }
+      const latestAttemptSchedule = registry.getCodingAttemptSchedule(
+        durableAttempt.attemptId,
+      );
+      if (
+        latestAttemptSchedule?.status === "running" ||
+        latestAttemptSchedule?.status === "cancel_requested"
+      ) {
+        registry.retryCodingAttemptSchedule(durableAttempt.attemptId, retryAt);
+      }
     } finally {
       clearInterval(heartbeat);
     }
   }
+}
+
+function persistDurableAttemptOutcome(input: {
+  registry: Registry;
+  store: ReturnType<WorkspaceManager["open"]>;
+  attempt: CodingTaskAttempt;
+  logicalTask: NonNullable<ReturnType<ReturnType<WorkspaceManager["open"]>["getLogicalCodingTask"]>>;
+  legacyTask: CodingTaskRecord;
+  outcome: Awaited<ReturnType<CodingTaskExecutor["execute"]>>;
+}): CodingTaskAttempt {
+  const workspace = input.registry.getCodingWorkspace(input.legacyTask.codingWorkspaceId);
+  const policy = new PublicPathPolicy({
+    roots: workspace === null
+      ? []
+      : [{ path: workspace.rootPath, displayName: workspace.displayName }],
+  });
+  const resultText = policy.sanitize(
+    input.outcome.publicSummary?.trim() || input.outcome.resultText,
+  ).trim().slice(0, 6_000);
+  const errorText = policy.sanitize(input.outcome.errorText).trim().slice(0, 2_000);
+  const reduction = reduceCodingExecutorObservation({
+    executorStatus: input.outcome.status,
+    resultText,
+    errorText,
+    missingEvidence: [],
+    facts: [],
+    evidence: [],
+    artifacts: [],
+  });
+  const current = input.store.getCodingTaskAttempt(input.attempt.attemptId);
+  if (current === null) throw new Error("coding task attempt disappeared");
+  if (reduction.status === "completed") {
+    const result = createCodingTaskResult({
+      resultId: resultId(current.attemptId),
+      attemptId: current.attemptId,
+      draft: reduction.result,
+      createdAt: input.outcome.completedAt,
+    });
+    const completed = input.store.publishCodingAttemptResult({
+      attemptId: current.attemptId,
+      expectedRevision: current.revision,
+      result,
+      deliveries: [],
+      endedAt: input.outcome.completedAt,
+    });
+    retainCodingTaskResultContext({
+      store: input.store,
+      task: { ...input.logicalTask, status: "closed", closedAt: input.outcome.completedAt },
+      attempt: completed,
+      result,
+      actorId: input.legacyTask.agentId,
+      actorDisplayName: input.legacyTask.agentSnapshot.displayName,
+      recordedAt: input.outcome.completedAt,
+    });
+    input.registry.completeCodingAttemptSchedule(
+      current.attemptId,
+      "completed",
+      input.outcome.completedAt,
+    );
+    return completed;
+  }
+  if (reduction.status === "waiting_user") {
+    const waiting = input.store.transitionCodingTaskAttempt({
+      attemptId: current.attemptId,
+      expectedRevision: current.revision,
+      expectedStatus: "running",
+      nextStatus: "waiting_user",
+      updatedAt: input.outcome.completedAt,
+    });
+    input.registry.completeCodingAttemptSchedule(
+      current.attemptId,
+      "waiting_user",
+      input.outcome.completedAt,
+    );
+    return waiting;
+  }
+  const terminal = input.store.finishCodingTaskAttempt({
+    attemptId: current.attemptId,
+    expectedRevision: current.revision,
+    expectedStatus: "running",
+    nextStatus: reduction.status,
+    endedAt: input.outcome.completedAt,
+  });
+  input.registry.completeCodingAttemptSchedule(
+    current.attemptId,
+    reduction.status,
+    input.outcome.completedAt,
+  );
+  return terminal;
 }
 
 function stillOwns(
@@ -305,6 +468,17 @@ function stillOwns(
   workerId: string,
 ): boolean {
   const schedule = registry.getCodingTaskSchedule(taskId);
+  return schedule !== null &&
+    schedule.leaseOwner === workerId &&
+    (schedule.status === "running" || schedule.status === "cancel_requested");
+}
+
+function stillOwnsAttempt(
+  registry: Registry,
+  attemptId: string,
+  workerId: string,
+): boolean {
+  const schedule = registry.getCodingAttemptSchedule(attemptId);
   return schedule !== null &&
     schedule.leaseOwner === workerId &&
     (schedule.status === "running" || schedule.status === "cancel_requested");

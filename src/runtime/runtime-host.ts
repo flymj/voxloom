@@ -57,6 +57,12 @@ export interface GenericRunInput {
 
 export type RuntimeCapability = "read" | "write";
 
+export function codingTaskRequestedCapabilities(
+  requiresWrite: boolean,
+): readonly RuntimeCapability[] {
+  return requiresWrite ? ["read", "write"] : ["read"];
+}
+
 export interface IntentPreview {
   correlationId: string;
   selectedCapability: "assistant" | "coding";
@@ -552,7 +558,9 @@ export class RuntimeHost implements CodingRuntimePort {
       sessionScopeId: input.sessionScopeId,
       workspaceId: input.workspaceId,
       instructionRevision: input.instructionRevision,
-      requestedCapabilities: ["read", "write"],
+      requestedCapabilities: codingTaskRequestedCapabilities(
+        input.requiresWrite !== false,
+      ),
       repositoryRoot: input.repositoryRoot,
       instructions: [...input.instructions],
       modelId: input.modelId,

@@ -7,6 +7,7 @@ import { ACTIVATION_RESEND_REQUIRED } from "../runtime/coding-task-runtime.ts";
 import type { AerieCliRecord, AerieRunTerminal } from "./cli-protocol.ts";
 import { AerieExecutionLease } from "./execution-lease.ts";
 import type { AerieProcessInput, AerieProcessPort, AerieProcessResult } from "./process-port.ts";
+import { canonicalDigest } from "../coding/canonical-digest.ts";
 
 const DEFAULT_TIMEOUT_MS = 30 * 60 * 1_000;
 const TERMINAL_GRACE_MS = 10_000;
@@ -30,9 +31,13 @@ export interface AerieCodingRuntimeOptions {
 }
 
 function taskPrompt(input: CodingRuntimeTaskInput): string {
-  const intention = input.taskBrief?.intention.trim() || input.message;
-  const briefSteps = input.taskBrief?.steps ?? [];
-  const deliverables = input.taskBrief?.deliverables ?? [];
+  const intention = input.taskSpec?.goal.trim() ||
+    input.taskBrief?.intention.trim() || input.message;
+  const briefSteps = input.taskSpec?.acceptanceCriteria ??
+    input.taskBrief?.steps ?? [];
+  const deliverables = input.taskSpec?.requestedOutputs ??
+    input.taskBrief?.deliverables ?? [];
+  const references = input.taskSpec?.references ?? [];
   const text = [
     "You are the isolated coding executor for one VoxLoom task.",
     "Use only the repository provided as the process working directory.",
@@ -43,6 +48,12 @@ function taskPrompt(input: CodingRuntimeTaskInput): string {
     ...(briefSteps.length === 0 ? [] : ["Plan:", ...briefSteps.map((step, index) => `${index + 1}. ${step}`)]),
     `Deliverable: ${deliverables.length === 0 ? "a verified coding result and concise public summary" : deliverables.join("; ")}.`,
     `Authority: ${input.requiresWrite === true ? "controlled repository write in an isolated worktree" : "repository read and analysis only"}.`,
+    ...(references.length === 0
+      ? []
+      : [
+          "Referenced immutable results:",
+          ...references.map((reference) => JSON.stringify(reference)),
+        ]),
     "",
     "EXECUTION PLAN AND CONSTRAINTS",
     ...input.instructions,
@@ -54,6 +65,49 @@ function taskPrompt(input: CodingRuntimeTaskInput): string {
     throw new Error("Aerie task prompt exceeds the 256KiB boundary");
   }
   return text;
+}
+
+function assertFrozenAttemptInput(input: CodingRuntimeTaskInput): void {
+  const frozen = [
+    input.attemptId,
+    input.taskSpec,
+    input.taskSpecDigest,
+    input.authorityDigest,
+    input.effectiveInputDigest,
+  ];
+  if (frozen.every((value) => value === undefined)) return;
+  if (frozen.some((value) => value === undefined)) {
+    throw new Error("Aerie frozen attempt contract is incomplete");
+  }
+  const spec = input.taskSpec!;
+  if (input.attemptId !== spec.attemptId || input.taskId !== spec.taskId) {
+    throw new Error("Aerie TaskSpec attempt identity mismatch");
+  }
+  if (input.authorityDigest !== spec.permissionSnapshot.snapshotDigest) {
+    throw new Error("Aerie authority digest differs from the frozen TaskSpec");
+  }
+  if (input.taskSpecDigest !== spec.specDigest) {
+    throw new Error("Aerie TaskSpec digest differs from the frozen task");
+  }
+  const { snapshotDigest: _snapshotDigest, ...permissionContent } =
+    spec.permissionSnapshot;
+  if (canonicalDigest(permissionContent) !== spec.permissionSnapshot.snapshotDigest) {
+    throw new Error("Aerie frozen permission snapshot digest mismatch");
+  }
+  const { specDigest: _specDigest, ...specContent } = spec;
+  if (canonicalDigest(specContent) !== spec.specDigest) {
+    throw new Error("Aerie frozen TaskSpec content digest mismatch");
+  }
+  const requiresWrite = spec.permissionSnapshot.accessMode === "controlled_write";
+  if (requiresWrite !== (input.requiresWrite === true)) {
+    throw new Error("Aerie TaskSpec access mode differs from requested authority");
+  }
+  if (
+    spec.workspace.rootDigest !==
+      spec.permissionSnapshot.codingWorkspaceRootDigest
+  ) {
+    throw new Error("Aerie TaskSpec workspace authority mismatch");
+  }
 }
 
 function terminal(records: AerieCliRecord[]): AerieRunTerminal {
@@ -124,6 +178,7 @@ export class AerieCodingRuntime implements CodingRuntimePort {
   }
 
   async runCodingTask(input: CodingRuntimeTaskInput): Promise<CodingRuntimeTaskResult> {
+    assertFrozenAttemptInput(input);
     return await this.#lease.run(this.#dataIdentity, async () => {
       const approvalMode = input.requiresWrite === true ? "full_access" : "request_approval";
       const environment = { VIBE_CODING_RUNTIME_DATA_DIR: this.#dataDir };

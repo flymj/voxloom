@@ -3920,6 +3920,40 @@ export class Registry {
     }).immediate();
   }
 
+  claimCodingAttemptFor(
+    attemptId: string,
+    owner: string,
+    now: number,
+    leaseMs: number,
+  ): CodingAttemptScheduleRecord | null {
+    if (
+      attemptId.trim() === "" ||
+      owner.trim() === "" ||
+      !Number.isSafeInteger(now) ||
+      now < 0 ||
+      !Number.isSafeInteger(leaseMs) ||
+      leaseMs < 1
+    ) {
+      throw new Error("coding attempt lease is invalid");
+    }
+    return this.db.transaction(() => {
+      const changed = this.db.query(
+        `UPDATE coding_attempt_schedule
+         SET status=CASE WHEN status='cancel_requested'
+                         THEN 'cancel_requested' ELSE 'running' END,
+             attempt_count=attempt_count+1,lease_owner=?,lease_until=?,updated_at=?
+         WHERE attempt_id=?
+           AND ((status IN ('queued','retry') AND available_at<=?
+                 AND lease_until IS NULL)
+              OR (status='running' AND lease_until<?)
+              OR (status='cancel_requested' AND available_at<=?
+                  AND (lease_until IS NULL OR lease_until<?)))`,
+      ).run(owner, now + leaseMs, now, attemptId, now, now, now, now);
+      if (Number(changed.changes) !== 1) return null;
+      return this.getCodingAttemptSchedule(attemptId);
+    }).immediate();
+  }
+
   heartbeatCodingAttempt(
     attemptId: string,
     owner: string,
@@ -3957,6 +3991,22 @@ export class Registry {
     if (Number(changed.changes) !== 1) {
       throw new Error(`claimable coding attempt ${attemptId} not found`);
     }
+  }
+
+  resumeCodingAttemptSchedule(
+    attemptId: string,
+    availableAt: number,
+  ): CodingAttemptScheduleRecord {
+    const changed = this.db.query(
+      `UPDATE coding_attempt_schedule
+       SET status='queued',lease_owner=NULL,lease_until=NULL,
+           available_at=?,updated_at=?
+       WHERE attempt_id=? AND status='waiting_user'`,
+    ).run(availableAt, availableAt, attemptId);
+    if (Number(changed.changes) !== 1) {
+      throw new PersistenceConflictError("waiting coding attempt is not resumable");
+    }
+    return this.getCodingAttemptSchedule(attemptId)!;
   }
 
   completeCodingAttemptSchedule(

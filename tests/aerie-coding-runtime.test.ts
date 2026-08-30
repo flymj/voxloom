@@ -202,6 +202,64 @@ describe("Aerie execution lease", () => {
 });
 
 describe("Aerie coding Runtime adapter", () => {
+  test("rejects a frozen TaskSpec whose authority digest changed", async () => {
+    const process = new ScriptedProcess([]);
+    const runtime = new AerieCodingRuntime({
+      process,
+      dataIdentity: "identity-1",
+      dataDir: "/aerie-data",
+    });
+    const taskSpec = {
+      schemaVersion: "voxloom.coding-task-spec.v1",
+      taskSpecId: "task-1:attempt:1:spec",
+      taskId: "task-1",
+      attemptId: "task-1:attempt:1",
+      goal: "inspect implementation",
+      constraints: ["read only"],
+      acceptanceCriteria: ["return evidence"],
+      references: [],
+      permissionSnapshot: {
+        permissionSnapshotId: "task-1:attempt:1:authority",
+        attemptId: "task-1:attempt:1",
+        accessMode: "read_only",
+        capabilities: ["coding"],
+        limits: {
+          maxConcurrentTasks: null,
+          maxChildAgentsPerTask: null,
+          maxTaskRuntimeSeconds: null,
+          maxChildRuntimeSeconds: null,
+          maxToolCallsPerTask: null,
+        },
+        codingWorkspaceId: "workspace-1",
+        codingWorkspaceRevision: 1,
+        codingWorkspaceRootDigest: "sha256:root",
+        toolCatalogDigest: "sha256:tools",
+        knowledgeRevisions: [],
+        authorizedBy: "user-1",
+        authorizedAt: 1,
+        expiresAt: null,
+        snapshotDigest: "sha256:expected-authority",
+      },
+      workspace: {
+        workspaceId: "workspace-1",
+        displayName: "Repository",
+        rootDigest: "sha256:root",
+        worktreeMode: "none",
+      },
+      requestedOutputs: ["answer"],
+      specDigest: "sha256:spec",
+    };
+
+    await expect(runtime.runCodingTask(input({
+      attemptId: "task-1:attempt:1",
+      taskSpec,
+      taskSpecDigest: "sha256:spec",
+      authorityDigest: "sha256:changed-authority",
+      effectiveInputDigest: "sha256:input",
+    }) as never)).rejects.toThrow("authority digest");
+    expect(process.calls).toHaveLength(0);
+  });
+
   test("persists an isolated read session before submitting with the same authority", async () => {
     const process = new ScriptedProcess([
       [sessionRecord()],

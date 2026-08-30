@@ -90,6 +90,10 @@ export interface CodingTaskSchedulePort {
     availableAt: number;
   }): CodingAttemptScheduleRecord;
   getCodingAttemptSchedule?(attemptId: string): CodingAttemptScheduleRecord | null;
+  resumeCodingAttemptSchedule?(
+    attemptId: string,
+    availableAt: number,
+  ): CodingAttemptScheduleRecord;
   ensureCodingDeliverySchedule?(input: {
     deliveryId: string;
     attemptId: string;
@@ -1057,6 +1061,17 @@ export class CodingTaskService {
       installationId: result.installationId,
       availableAt: input.now,
     });
+    const logicalTask = store.getLogicalCodingTask(result.taskId);
+    const durableAttempt = logicalTask === null
+      ? null
+      : store.getCodingTaskAttempt(logicalTask.latestAttemptId);
+    if (durableAttempt?.status === "waiting_user") {
+      const resume = this.schedule.resumeCodingAttemptSchedule;
+      if (resume === undefined) {
+        throw new Error("coding attempt schedule does not support waiting resume");
+      }
+      resume.call(this.schedule, durableAttempt.attemptId, input.now);
+    }
     return result;
   }
 

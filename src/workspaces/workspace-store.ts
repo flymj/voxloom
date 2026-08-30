@@ -1922,6 +1922,31 @@ export class WorkspaceStore {
     return this.getCodingTaskAttempt(input.attemptId)!;
   }
 
+  finishCodingTaskAttempt(input: {
+    attemptId: string;
+    expectedRevision: number;
+    expectedStatus: "running";
+    nextStatus: "failed" | "cancelled";
+    endedAt: number;
+  }): CodingTaskAttempt {
+    this.#assertOpen();
+    return this.#database.transaction(() => {
+      const completed = this.transitionCodingTaskAttempt({
+        attemptId: input.attemptId,
+        expectedRevision: input.expectedRevision,
+        expectedStatus: input.expectedStatus,
+        nextStatus: input.nextStatus,
+        updatedAt: input.endedAt,
+        patch: { endedAt: input.endedAt },
+      });
+      this.#database.query(
+        `UPDATE coding_tasks_v2 SET status='closed',closed_at=?
+         WHERE task_id=? AND latest_attempt_id=?`,
+      ).run(input.endedAt, completed.taskId, completed.attemptId);
+      return completed;
+    }).immediate();
+  }
+
   publishCodingAttemptResult(input: {
     attemptId: string;
     expectedRevision: number;
@@ -3163,6 +3188,7 @@ function validAttemptTransition(
   from: CodingAttemptStatus,
   to: CodingAttemptStatus,
 ): boolean {
+  if (from === to) return !isTerminalAttempt(from);
   if (from === "queued") return to === "running" || to === "cancelled";
   if (from === "running") {
     return to === "waiting_user" || to === "completed" || to === "failed" ||
