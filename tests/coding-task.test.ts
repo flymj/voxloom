@@ -2340,6 +2340,68 @@ test("explicit continue of a completed result queues a fresh permission snapshot
   });
 });
 
+test("reconciliation requeues a continued task when the registry retained a completed schedule", async () => {
+  const value = fixture("group-completed-continue-recovery-v2");
+  const service = new CodingTaskService(value.registry, value.workspaces);
+  const task = service.admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    acknowledgement: "收到，任务已进入后台。",
+    requiresWrite: false,
+    admittedAt: 20,
+  });
+  const scheduler = new CodingTaskScheduler({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    workerId: "scheduler-completed-continue-recovery-v2",
+    leaseMs: 1_000,
+    executor: {
+      async execute() {
+        return {
+          status: "partial",
+          resultText: "已有可引用结论，但证据仍有缺口。",
+          errorText: "source evidence unavailable",
+          publicSummary: "已有可引用结论，但证据仍有缺口。",
+          integrationState: "pending",
+          completedAt: 30,
+        };
+      },
+    },
+  });
+  await scheduler.tick(25);
+  await scheduler.stop();
+
+  const store = value.workspaces.open(value.installation);
+  const completed = store.getCodingTask(task.taskId)!;
+  const predecessor = store.getCodingTaskAttempt(
+    store.getLogicalCodingTask(task.taskId)!.latestAttemptId,
+  )!;
+  service.requestContinue({
+    installation: value.installation,
+    taskId: task.taskId,
+    expectedRevision: completed.revision,
+    expectedAttemptId: predecessor.attemptId,
+    expectedAttemptRevision: predecessor.revision,
+    now: 40,
+  });
+
+  const claimed = value.registry.claimCodingTask("stale-registry-worker", 41, 1_000)!;
+  expect(claimed.taskId).toBe(task.taskId);
+  value.registry.completeCodingTaskSchedule(task.taskId, "completed", 42);
+  expect(store.getCodingTask(task.taskId)?.status).toBe("queued");
+  expect(value.registry.getCodingTaskSchedule(task.taskId)?.status).toBe("completed");
+
+  service.reconcileInstallation(value.installation, 50);
+
+  expect(value.registry.getCodingTaskSchedule(task.taskId)).toMatchObject({
+    status: "queued",
+    attemptCount: 0,
+    availableAt: 50,
+  });
+});
+
 test("a write result without a code artifact completes with explicit closure gaps", async () => {
   const value = fixture("group-write-closure-gaps");
   const task = new CodingTaskService(value.registry, value.workspaces).admit({

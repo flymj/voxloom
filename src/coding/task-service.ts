@@ -978,7 +978,10 @@ export class CodingTaskService {
         repaired += 1;
         continue;
       }
-      if (scheduled?.status === "failed" && task.status === "queued") {
+      if (
+        (scheduled?.status === "failed" || scheduled?.status === "completed") &&
+        task.status === "queued"
+      ) {
         const requeue = this.schedule.requeueFailedCodingTask;
         if (requeue === undefined) {
           throw new Error("coding task schedule does not support retry recovery");
