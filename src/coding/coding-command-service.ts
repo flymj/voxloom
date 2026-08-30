@@ -532,16 +532,23 @@ export class CodingCommandService {
       throw new Error("coding attempt is not running at settlement");
     }
     const aggregate = events.readAggregate("coding_attempt", input.attemptId);
+    const terminalObservation = [...aggregate].reverse().find((item) =>
+      item.eventType === "CodingRunTerminalObserved" &&
+      String((item.payload as { runId?: unknown }).runId ?? "") ===
+        (attempt.currentRunId ?? "")
+    );
     const firstExistingAttemptEvent = existingCommandEvents.find((item) =>
       item.aggregateType === "coding_attempt"
     );
     const causationEventId = replaying
       ? firstExistingAttemptEvent?.causationEventId ?? null
-      : aggregate.at(-1)?.eventId ?? null;
+      : maySettleWithoutRun
+      ? aggregate.at(-1)?.eventId ?? null
+      : terminalObservation?.eventId ?? null;
     if (
       !replaying &&
       !maySettleWithoutRun &&
-      aggregate.at(-1)?.eventType !== "CodingRunTerminalObserved"
+      terminalObservation === undefined
     ) {
       throw new Error("coding attempt has no terminal Run observation");
     }

@@ -20,6 +20,7 @@ import { canonicalDigest, sha256Text } from "../src/coding/canonical-digest.ts";
 import { WorkspaceStore } from "../src/workspaces/workspace-store.ts";
 import { IntakeDecisionCommandService } from "../src/intake/intake-events.ts";
 import { repairProjectionOnlyCodingContinuations } from "../src/coding/coding-event-repair.ts";
+import { CodingCommandService } from "../src/coding/coding-command-service.ts";
 
 const roots: string[] = [];
 
@@ -623,6 +624,34 @@ describe("coding event projection", () => {
     expect(store.getCodingExecutionRun(secondRun.runId)?.status).toBe("failed");
     expect(store.getCodingTaskDelivery(`${secondAttemptId}:delivery:acceptance`))
       .toMatchObject({ state: "pending", attemptCount: 0 });
+
+    expect(store.domainEvents().readAggregate("coding_attempt", secondAttemptId)
+      .map((item) => item.eventType)).toEqual([
+        "CodingRunStarted",
+        "CodingRunTerminalObserved",
+        "CodingAttemptCreated",
+        "CodingAttemptQueued",
+      ]);
+    new CodingCommandService(store).settleAttempt({
+      commandId: "repair-settle-failed",
+      correlationId: value.task.taskId,
+      actor: { kind: "agent", id: "agent-1" },
+      attemptId: secondAttemptId,
+      decision: {
+        lifecycle: "failed",
+        code: "coding_executor_failed",
+        message: "recovered terminal Run",
+        retryable: false,
+      },
+      endedAt: 170,
+      waitingExpiresAt: 1_000,
+    });
+    expect(store.getCodingTaskAttempt(secondAttemptId)).toMatchObject({
+      status: "failed",
+      endedAt: 170,
+    });
+    expect(store.getCodingTaskDelivery(`${secondAttemptId}:delivery:terminal`))
+      .toMatchObject({ state: "pending", terminalStatus: "failed" });
     expect(verifyCodingProjection(store).matches).toBeTrue();
     store.close();
   });
