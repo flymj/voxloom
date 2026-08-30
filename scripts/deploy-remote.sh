@@ -133,13 +133,17 @@ printf '%s' "\$report" | EXPECTED_VOXLOOM="\$expected_voxloom" EXPECTED_RUNTIME=
 '
 registry_identity=""
 for unit in voxloom.service voxloom-console.service; do
-  pid="\$(systemctl --user show "\$unit" -p MainPID --value)"
   current=""
-  for fd in /proc/"\$pid"/fd/*; do
-    target="\$(readlink "\$fd" 2>/dev/null || true)"
-    case "\$target" in
-      *registry.sqlite) current="\$(stat -Lc '%d:%i' "\$fd")"; break ;;
-    esac
+  for attempt in \$(seq 1 30); do
+    pid="\$(systemctl --user show "\$unit" -p MainPID --value)"
+    for fd in /proc/"\$pid"/fd/*; do
+      target="\$(readlink "\$fd" 2>/dev/null || true)"
+      case "\$target" in
+        *registry.sqlite) current="\$(stat -Lc '%d:%i' "\$fd")"; break ;;
+      esac
+    done
+    test -z "\$current" || break
+    sleep 1
   done
   test -n "\$current" || { echo "\$unit has no open registry" >&2; exit 1; }
   if test -z "\$registry_identity"; then registry_identity="\$current"; fi
