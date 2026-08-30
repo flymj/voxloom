@@ -833,6 +833,7 @@ export const codingEventProjector: EventProjector = {
   version: 1,
   reset: resetCodingProjection,
   apply(database, event) {
+    if (event.aggregateType === "intake") return;
     if (event.eventSchemaVersion !== 1) {
       throw new Error("unsupported coding event schema version");
     }

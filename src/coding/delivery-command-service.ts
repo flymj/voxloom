@@ -196,6 +196,7 @@ export class CodingDeliveryCommandService {
     payload: Record<string, unknown>;
   }): void {
     const events = inputStore.domainEvents();
+    inputStore.projectionRunner().catchUp(codingEventProjector);
     const aggregate = events.readAggregate("coding_delivery", input.payload.deliveryId as string);
     const newEvent: NewDomainEvent = {
       eventId: `${input.commandId}:event`,

@@ -1,4 +1,5 @@
 export type DomainAggregateType =
+  | "intake"
   | "coding_task"
   | "coding_attempt"
   | "coding_delivery"

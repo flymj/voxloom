@@ -41,9 +41,10 @@ import {
 } from "../events/sqlite-event-store.ts";
 import { ProjectionRunner } from "../events/projection-runner.ts";
 import type { DomainEventEnvelope, EventProjector } from "../events/domain-event.ts";
+import { ensureIntakeProjectionSchema } from "../intake/intake-events.ts";
 import { ensureCodingTaskV2Schema } from "./coding-task-v2-schema.ts";
 
-const WORKSPACE_SCHEMA_VERSION = 14;
+const WORKSPACE_SCHEMA_VERSION = 15;
 export const MESSAGE_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
 const COUNTABLE_TABLES = new Set([
   "workspace_meta",
@@ -74,6 +75,7 @@ const COUNTABLE_TABLES = new Set([
   "domain_events",
   "domain_commands",
   "projection_checkpoints",
+  "intake_decisions",
   "feedback_events",
   "response_feedback",
 ]);
@@ -833,6 +835,7 @@ export class WorkspaceStore {
           );
         `);
         ensureDomainEventSchema(database);
+        ensureIntakeProjectionSchema(database);
         const existing = database
           .query(
             "SELECT schema_version,workspace_id,installation_id FROM workspace_meta WHERE singleton=1",
@@ -859,7 +862,7 @@ export class WorkspaceStore {
           return;
         }
         if (
-          ![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
+          ![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
           existing.workspace_id !== workspaceId ||
           existing.installation_id !== installationId
         ) {

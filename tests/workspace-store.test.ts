@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -58,8 +59,8 @@ test("two installations open physically separate owner-only workspace stores", (
 
   expect(firstStore.paths.root).not.toBe(secondStore.paths.root);
   expect(firstStore.paths.database).not.toBe(secondStore.paths.database);
-  expect(firstStore.identity()).toEqual({ ...first, schemaVersion: 14 });
-  expect(secondStore.identity()).toEqual({ ...second, schemaVersion: 14 });
+  expect(firstStore.identity()).toEqual({ ...first, schemaVersion: 15 });
+  expect(secondStore.identity()).toEqual({ ...second, schemaVersion: 15 });
   expect(firstStore.count("coding_task_message_effects")).toBe(0);
   expect(firstStore.count("coding_task_attempts")).toBe(0);
   expect(firstStore.count("coding_task_results")).toBe(0);
@@ -134,4 +135,121 @@ test("workspace exposes an empty installation-owned domain event stream", () => 
 
   expect(store.domainEvents().readAfter(0, 10)).toEqual([]);
   store.close();
+});
+
+test("upgrades a version 14 event store to accept the intake aggregate without rewriting history", () => {
+  const root = fixtureRoot();
+  const workspacesDir = join(root, "workspaces");
+  const identity = {
+    workspaceId: crypto.randomUUID(),
+    installationId: crypto.randomUUID(),
+  };
+  const original = WorkspaceStore.open({
+    workspacesDir,
+    ...identity,
+    now: () => 100,
+  });
+  const first = original.domainEvents().appendCommand({
+    commandId: "coding-command",
+    correlationId: "coding-correlation",
+    appends: [{
+      aggregateType: "coding_attempt",
+      aggregateId: "attempt-1",
+      expectedSequence: 0,
+      events: [{
+        eventId: "coding-event",
+        eventType: "CodingAttemptQueued",
+        eventSchemaVersion: 1,
+        occurredAt: 90,
+        actor: { kind: "agent", id: "agent-1" },
+        causationEventId: null,
+        payload: { attemptId: "attempt-1" },
+      }],
+    }],
+    result: { attemptId: "attempt-1" },
+  });
+  const originalDigest = first.events[0]!.payloadDigest;
+  const databasePath = original.paths.database;
+  original.close();
+
+  const legacy = new Database(databasePath, { strict: true });
+  legacy.exec(`
+    DROP INDEX idx_domain_events_command;
+    DROP INDEX idx_domain_events_correlation;
+    ALTER TABLE domain_events RENAME TO domain_events_current;
+    CREATE TABLE domain_events(
+      global_position INTEGER PRIMARY KEY AUTOINCREMENT,
+      event_id TEXT NOT NULL UNIQUE,
+      aggregate_type TEXT NOT NULL CHECK(aggregate_type IN (
+        'coding_task','coding_attempt','coding_delivery','coding_feedback'
+      )),
+      aggregate_id TEXT NOT NULL,
+      aggregate_sequence INTEGER NOT NULL CHECK(aggregate_sequence > 0),
+      event_type TEXT NOT NULL,
+      event_schema_version INTEGER NOT NULL CHECK(event_schema_version > 0),
+      occurred_at INTEGER NOT NULL,
+      recorded_at INTEGER NOT NULL,
+      command_id TEXT NOT NULL,
+      correlation_id TEXT NOT NULL,
+      causation_event_id TEXT,
+      installation_id TEXT NOT NULL,
+      actor_json TEXT NOT NULL,
+      payload_json TEXT NOT NULL,
+      payload_digest TEXT NOT NULL,
+      UNIQUE(aggregate_type,aggregate_id,aggregate_sequence)
+    );
+    INSERT INTO domain_events SELECT * FROM domain_events_current;
+    DROP TABLE domain_events_current;
+    CREATE INDEX idx_domain_events_command
+      ON domain_events(command_id,global_position);
+    CREATE INDEX idx_domain_events_correlation
+      ON domain_events(correlation_id,global_position);
+    UPDATE workspace_meta SET schema_version=14;
+  `);
+  legacy.close();
+
+  const reopened = WorkspaceStore.open({
+    workspacesDir,
+    ...identity,
+    now: () => 110,
+  });
+  const appended = reopened.domainEvents().appendCommand({
+    commandId: "intake-decision:inbox-1",
+    correlationId: "inbox-1",
+    appends: [{
+      aggregateType: "intake",
+      aggregateId: "intake:inbox-1",
+      expectedSequence: 0,
+      events: [{
+        eventId: "intake-event",
+        eventType: "IntakeDecisionRecorded",
+        eventSchemaVersion: 1,
+        occurredAt: 105,
+        actor: { kind: "agent", id: "agent-1" },
+        causationEventId: null,
+        payload: { inboxId: "inbox-1" },
+      }],
+    }],
+    result: { inboxId: "inbox-1" },
+  });
+
+  expect(reopened.identity().schemaVersion).toBe(15);
+  expect(reopened.domainEvents().readAfter(0, 10).map((event) => ({
+    eventId: event.eventId,
+    position: event.globalPosition,
+    digest: event.payloadDigest,
+  }))).toEqual([
+    { eventId: "coding-event", position: 1, digest: originalDigest },
+    {
+      eventId: "intake-event",
+      position: 2,
+      digest: appended.events[0]!.payloadDigest,
+    },
+  ]);
+  reopened.close();
+
+  const database = new Database(databasePath, { strict: true });
+  expect(database.query("SELECT schema_version FROM workspace_meta").get())
+    .toEqual({ schema_version: 15 });
+  database.close();
 });

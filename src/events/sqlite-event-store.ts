@@ -55,7 +55,7 @@ export function ensureDomainEventSchema(database: Database): void {
       global_position INTEGER PRIMARY KEY AUTOINCREMENT,
       event_id TEXT NOT NULL UNIQUE,
       aggregate_type TEXT NOT NULL CHECK(aggregate_type IN (
-        'coding_task','coding_attempt','coding_delivery','coding_feedback'
+        'intake','coding_task','coding_attempt','coding_delivery','coding_feedback'
       )),
       aggregate_id TEXT NOT NULL,
       aggregate_sequence INTEGER NOT NULL CHECK(aggregate_sequence > 0),
@@ -92,6 +92,56 @@ export function ensureDomainEventSchema(database: Database): void {
       state_digest TEXT NOT NULL,
       updated_at INTEGER NOT NULL
     );
+  `);
+  upgradeDomainEventAggregateTypes(database);
+}
+
+export function upgradeDomainEventAggregateTypes(database: Database): void {
+  const row = database.query(
+    "SELECT sql FROM sqlite_master WHERE type='table' AND name='domain_events'",
+  ).get() as { sql: string } | null;
+  if (row === null || row.sql.includes("'intake'")) return;
+  database.exec(`
+    DROP INDEX IF EXISTS idx_domain_events_command;
+    DROP INDEX IF EXISTS idx_domain_events_correlation;
+    ALTER TABLE domain_events RENAME TO domain_events_before_intake;
+    CREATE TABLE domain_events(
+      global_position INTEGER PRIMARY KEY AUTOINCREMENT,
+      event_id TEXT NOT NULL UNIQUE,
+      aggregate_type TEXT NOT NULL CHECK(aggregate_type IN (
+        'intake','coding_task','coding_attempt','coding_delivery','coding_feedback'
+      )),
+      aggregate_id TEXT NOT NULL,
+      aggregate_sequence INTEGER NOT NULL CHECK(aggregate_sequence > 0),
+      event_type TEXT NOT NULL,
+      event_schema_version INTEGER NOT NULL CHECK(event_schema_version > 0),
+      occurred_at INTEGER NOT NULL,
+      recorded_at INTEGER NOT NULL,
+      command_id TEXT NOT NULL,
+      correlation_id TEXT NOT NULL,
+      causation_event_id TEXT,
+      installation_id TEXT NOT NULL,
+      actor_json TEXT NOT NULL,
+      payload_json TEXT NOT NULL,
+      payload_digest TEXT NOT NULL,
+      UNIQUE(aggregate_type,aggregate_id,aggregate_sequence)
+    );
+    INSERT INTO domain_events(
+      global_position,event_id,aggregate_type,aggregate_id,aggregate_sequence,
+      event_type,event_schema_version,occurred_at,recorded_at,command_id,
+      correlation_id,causation_event_id,installation_id,actor_json,payload_json,
+      payload_digest
+    ) SELECT
+      global_position,event_id,aggregate_type,aggregate_id,aggregate_sequence,
+      event_type,event_schema_version,occurred_at,recorded_at,command_id,
+      correlation_id,causation_event_id,installation_id,actor_json,payload_json,
+      payload_digest
+    FROM domain_events_before_intake ORDER BY global_position;
+    DROP TABLE domain_events_before_intake;
+    CREATE INDEX idx_domain_events_command
+      ON domain_events(command_id,global_position);
+    CREATE INDEX idx_domain_events_correlation
+      ON domain_events(correlation_id,global_position);
   `);
 }
 

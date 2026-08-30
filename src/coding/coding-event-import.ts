@@ -303,6 +303,7 @@ export class CodingEventImporter {
     task: CodingTaskRecord,
     options: LegacyCodingImportOptions,
   ): LegacyCodingImportResult {
+    this.store.projectionRunner().catchUp(codingEventProjector);
     const commandId = `legacy-import:${task.taskId}`;
     const attempt = initialAttemptId(task.taskId);
     const sourceTransportMessageId = options.sourceTransportMessageId?.trim() ||
