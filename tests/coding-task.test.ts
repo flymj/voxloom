@@ -4787,7 +4787,14 @@ test("restart settles a protocol-v3 terminal Run before closing its compatibilit
   const store = value.workspaces.open(value.installation);
   const attempt = store.getCodingTaskAttempt(admitted.attempt.attemptId)!;
   const permission = store.getCodingPermissionSnapshot(attempt.permissionSnapshotId)!;
-  const spec = store.getCodingTaskSpec(attempt.taskSpecId)!;
+  const effectiveInputDigest = canonicalDigest(
+    store.listCodingAttemptInputs(attempt.attemptId).map((item) => ({
+      ordinal: item.ordinal,
+      kind: item.kind,
+      waitingPromptId: item.waitingPromptId,
+      contentDigest: item.contentDigest,
+    })),
+  );
   const run = {
     runId: `${attempt.attemptId}:terminal-recovery-run`,
     attemptId: attempt.attemptId,
@@ -4798,7 +4805,7 @@ test("restart settles a protocol-v3 terminal Run before closing its compatibilit
     role: "parent" as const,
     status: "running" as const,
     authorityDigest: permission.snapshotDigest,
-    effectiveInputDigest: spec.specDigest,
+    effectiveInputDigest,
     receipt: {},
     createdAt: 25,
     updatedAt: 25,
@@ -4870,42 +4877,59 @@ test("restart settles a protocol-v3 terminal Run before closing its compatibilit
     10,
   );
   let executions = 0;
+  const runtime: CodingRuntimePort = {
+    async runCodingTask(input) {
+      executions += 1;
+      return {
+        correlationId: input.correlationId,
+        runtimeSessionId: run.runtimeSessionId,
+        runtimeRunId: run.runtimeRunId,
+        runtimeTaskId: run.runtimeRunId,
+        status: "completed",
+        resultText: "恢复后的结构化结论。",
+        errorText: "",
+        childRuns: [],
+        terminalDigest: "sha256:terminal-recovery",
+        codingResult: {
+          schemaVersion: "aerie.coding-result.v1",
+          runId: run.runtimeRunId,
+          status: "completed",
+          summary: "恢复完成",
+          details: "恢复后的结构化结论。",
+          proposedQuality: "complete",
+          facts: ["终态事件先于兼容状态。"],
+          evidence: [{
+            kind: "source",
+            label: "Source",
+            locator: "src/example.ts",
+            digest: "sha256:source",
+          }],
+          artifacts: [],
+          gaps: [],
+          waitingQuestion: null,
+          error: null,
+        },
+      };
+    },
+    async mergeCodingChild() { return {}; },
+    async cancelCodingTask() {},
+  };
   const scheduler = new CodingTaskScheduler({
     registry: value.registry,
     workspaces: value.workspaces,
-    executor: {
-      async execute() {
-        executions += 1;
-        return {
-          status: "completed",
-          resultText: "恢复后的结构化结论。",
-          errorText: "",
-          publicSummary: "恢复后的结构化结论。",
-          integrationState: "completed",
-          completedAt: 50,
-          terminalDigest: "sha256:terminal-recovery",
-          codingResult: {
-            schemaVersion: "aerie.coding-result.v1",
-            runId: run.runtimeRunId,
-            status: "completed",
-            summary: "恢复完成",
-            details: "恢复后的结构化结论。",
-            proposedQuality: "complete",
-            facts: ["终态事件先于兼容状态。"],
-            evidence: [{
-              kind: "source",
-              label: "Source",
-              locator: "src/example.ts",
-              digest: "sha256:source",
-            }],
-            artifacts: [],
-            gaps: [],
-            waitingQuestion: null,
-            error: null,
-          },
-        };
-      },
-    },
+    executor: new TaskRunner({
+      registry: value.registry,
+      workspaces: value.workspaces,
+      runtime,
+      integration: new IntegrationCoordinator({
+        registry: value.registry,
+        runtime,
+        workerId: "event-terminal-integration",
+        leaseMs: 100,
+        now: () => 50,
+      }),
+      now: () => 50,
+    }),
     workerId: "event-terminal-new-worker",
     leaseMs: 100,
     now: () => 50,
@@ -4915,6 +4939,7 @@ test("restart settles a protocol-v3 terminal Run before closing its compatibilit
   await scheduler.stop();
 
   expect(executions).toBe(1);
+  expect(store.getCodingTask(admitted.task.taskId)?.errorText).toBe("");
   expect(store.getCodingTaskAttempt(attempt.attemptId)).toMatchObject({
     status: "completed",
     resultId: `${attempt.attemptId}:result`,

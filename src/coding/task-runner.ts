@@ -139,6 +139,17 @@ export class TaskRunner implements CodingTaskExecutor {
         ? matchingRuns.find((item) => item.status === "running")
         : matchingRuns[0];
       const previousSameRuntime = matchingRuns[0] ?? null;
+      const replayedTerminal = eventSourced &&
+        record.role === "parent" &&
+        record.status !== "running" &&
+        record.terminalDigest !== undefined &&
+        previousSameRuntime !== null &&
+        previousSameRuntime.status === record.status &&
+        previousSameRuntime.runtimeSessionId === record.runtimeSessionId &&
+        previousSameRuntime.authorityDigest === permission.snapshotDigest &&
+        previousSameRuntime.effectiveInputDigest === effectiveInputDigest &&
+        previousSameRuntime.receipt["terminalDigest"] === record.terminalDigest;
+      if (replayedTerminal) return previousSameRuntime;
       const latestParentGeneration = Math.max(
         0,
         ...runs.filter((item) => item.role === "parent")
