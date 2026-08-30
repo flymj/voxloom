@@ -814,6 +814,7 @@ test("coding task diagnostics report schema and stranded ids without task conten
       },
     });
     const serialized = JSON.stringify(result);
+    expect(result.issues).not.toContain("unexpected workspace schemas 15");
     expect(serialized).not.toContain("sensitive missing schedule request");
     expect(serialized).not.toContain("sensitive acceptance content");
     expect(serialized).not.toContain("Sensitive User");

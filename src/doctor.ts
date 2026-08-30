@@ -62,6 +62,7 @@ import { WorkspaceManager } from "./workspaces/workspace-manager.ts";
 import {
   MESSAGE_RETENTION_MS,
   resolveWorkspacePaths,
+  WORKSPACE_SCHEMA_VERSION,
 } from "./workspaces/workspace-store.ts";
 
 export interface WorkspaceSummary {
@@ -433,7 +434,9 @@ export function inspectCodingTaskDiagnostics(
     );
   }
   if (
-    diagnostics.workspaceSchemaVersions.some((version) => version !== 14)
+    diagnostics.workspaceSchemaVersions.some(
+      (version) => version !== WORKSPACE_SCHEMA_VERSION,
+    )
   ) {
     issues.push(
       `unexpected workspace schemas ${diagnostics.workspaceSchemaVersions.join(",")}`,

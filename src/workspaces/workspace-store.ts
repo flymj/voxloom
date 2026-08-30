@@ -44,7 +44,7 @@ import type { DomainEventEnvelope, EventProjector } from "../events/domain-event
 import { ensureIntakeProjectionSchema } from "../intake/intake-events.ts";
 import { ensureCodingTaskV2Schema } from "./coding-task-v2-schema.ts";
 
-const WORKSPACE_SCHEMA_VERSION = 15;
+export const WORKSPACE_SCHEMA_VERSION = 15;
 export const MESSAGE_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
 const COUNTABLE_TABLES = new Set([
   "workspace_meta",
