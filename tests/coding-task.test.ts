@@ -1578,6 +1578,118 @@ test("a terminal Run closes a stranded attempt instead of reclaiming the task fo
   });
 });
 
+test("bounded recovery closes a failed Run before invoking a hanging executor again", async () => {
+  const value = fixture("group-bounded-terminal-recovery");
+  const admitted = new CodingTaskService(
+    value.registry,
+    value.workspaces,
+  ).admitForIntake({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    brief: {
+      schemaVersion: "voxloom.coding-task-brief.v1",
+      intention: "恢复终态结果",
+      steps: ["读取终态", "归约结果"],
+      deliverables: ["结果"],
+      source: "model",
+    },
+    backgroundAcknowledgement: "收到。",
+    workerId: "dispatcher-bounded-recovery",
+    leaseMs: 1_000,
+    requiresWrite: false,
+    admittedAt: 20,
+  });
+  const store = value.workspaces.open(value.installation);
+  const attemptId = `${admitted.task.taskId}:attempt:1`;
+  const attempt = store.getCodingTaskAttempt(attemptId)!;
+  const permission = store.getCodingPermissionSnapshot(attempt.permissionSnapshotId)!;
+  const spec = store.getCodingTaskSpec(attempt.taskSpecId)!;
+  const run = {
+    runId: `${attemptId}:execution:1:parent:${sha256Text("run-bounded")}`,
+    attemptId,
+    generation: 1,
+    replacesRunId: null,
+    runtimeSessionId: "session-bounded",
+    runtimeRunId: "run-bounded",
+    role: "parent" as const,
+    status: "running" as const,
+    authorityDigest: permission.snapshotDigest,
+    effectiveInputDigest: spec.specDigest,
+    receipt: {},
+    createdAt: 21,
+    updatedAt: 21,
+    endedAt: null,
+  };
+  const commands = new CodingCommandService(store);
+  commands.startRun({
+    commandId: `${run.runId}:start`,
+    correlationId: admitted.task.taskId,
+    actor: { kind: "executor", id: "aerie:test" },
+    run,
+  });
+  commands.observeTerminal({
+    commandId: `${run.runId}:terminal`,
+    correlationId: admitted.task.taskId,
+    actor: { kind: "executor", id: "aerie:test" },
+    attemptId,
+    runId: run.runId,
+    status: "failed",
+    terminalDigest: sha256Text("terminal-bounded"),
+    observedAt: 22,
+  });
+
+  let claimAt = Math.max(admitted.schedule.availableAt, 1_000);
+  for (let count = 1; count < 5; count += 1) {
+    const stale = value.registry.claimCodingTask(
+      `stale-task-worker-${count}`,
+      claimAt,
+      10,
+    );
+    expect(stale?.attemptCount).toBe(count);
+    value.registry.retryCodingTaskSchedule(admitted.task.taskId, claimAt + 1);
+    claimAt += 20;
+  }
+  const workerId = "scheduler-bounded-terminal-recovery";
+  const claimedTask = value.registry.claimCodingTask(workerId, claimAt, 1_000)!;
+  expect(claimedTask).toMatchObject({ attemptCount: 5, leaseOwner: workerId });
+  expect(value.registry.claimCodingAttemptFor(attemptId, workerId, claimAt, 1_000))
+    .toMatchObject({ status: "running", leaseOwner: workerId });
+
+  let executions = 0;
+  const coordinator = new CodingTaskExecutionCoordinator({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    executor: {
+      execute: async () => {
+        executions += 1;
+        await new Promise(() => {});
+        throw new Error("unreachable");
+      },
+    },
+    now: () => claimAt,
+  });
+  const execution = coordinator.executeClaimed({
+    schedule: claimedTask,
+    installation: value.installation,
+    task: store.getCodingTask(admitted.task.taskId)!,
+    workerId,
+    leaseMs: 1_000,
+  });
+  const outcome = await Promise.race([
+    execution.then(() => "settled" as const),
+    new Promise<"timed_out">((resolve) => setTimeout(() => resolve("timed_out"), 50)),
+  ]);
+
+  expect(outcome).toBe("settled");
+  expect(executions).toBe(0);
+  expect(store.getCodingTask(admitted.task.taskId)?.status).toBe("failed");
+  expect(store.getCodingTaskAttempt(attemptId)?.status).toBe("failed");
+  expect(value.registry.getCodingTaskSchedule(admitted.task.taskId)?.status).toBe("failed");
+  expect(value.registry.getCodingAttemptSchedule(attemptId)?.status).toBe("failed");
+});
+
 test("coordinator suppresses public output and terminal writes after ownership loss", async () => {
   const value = fixture("group-a");
   const foregroundAgent = value.registry.updateAgent(

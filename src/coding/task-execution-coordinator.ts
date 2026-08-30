@@ -79,6 +79,33 @@ export class CodingTaskExecutionCoordinator {
       input.task.taskId,
     ).some((event) => event.eventType === "CodingTaskAdmitted");
     let task = store.getCodingTask(input.task.taskId) ?? input.task;
+    const observedRun = durableAttempt.currentRunId === null
+      ? null
+      : store.getCodingExecutionRun(durableAttempt.currentRunId);
+    if (
+      owned.attemptCount >= MAX_EXECUTION_ATTEMPTS &&
+      observedRun !== null &&
+      (observedRun.status === "failed" || observedRun.status === "cancelled")
+    ) {
+      // Recovery can itself hang before returning an error. Enforce the retry
+      // ceiling from the durable task lease before invoking the executor again;
+      // the immutable failed/cancelled Run is sufficient to close safely.
+      settleTerminalExecution({
+        registry,
+        workspaces,
+        store,
+        installation: input.installation,
+        task,
+        logicalTask,
+        attempt: durableAttempt,
+        status: observedRun.status,
+        detail: observedRun.status === "cancelled"
+          ? "编程执行已取消。"
+          : "编程执行已经结束，但结果归约未完成；恢复次数已达上限，任务已按失败关闭。",
+        completedAt: now(),
+      });
+      return;
+    }
     if (
       owned.status === "cancel_requested" &&
       task.parentRuntimeRunId === ""
