@@ -39,7 +39,11 @@ export function renderCodingTaskAcknowledgement(
   _conversationKind: "group" | "direct",
 ): string {
   const steps = brief.steps.map((step, index) => `${index + 1}. ${step}`).join("\n");
-  return `收到，已交给后台 Coding Agent 处理。\n\n我的理解：${brief.intention}\n\n任务拆分：\n${steps}\n\n完成后我会回复你最初的这条消息。`;
+  const assumptions = brief.schemaVersion !== "voxloom.coding-task-brief.v2" ||
+      brief.assumptions.length === 0
+    ? ""
+    : `\n\n默认假设：${brief.assumptions.join("；")}`;
+  return `收到，已交给后台 Coding Agent 处理。\n\n我的理解：${brief.intention}${assumptions}\n\n任务拆分：\n${steps}\n\n完成后我会回复你最初的这条消息。`;
 }
 
 export function renderCodingTaskForegroundPreamble(
@@ -49,7 +53,11 @@ export function renderCodingTaskForegroundPreamble(
   const deliverables = brief.deliverables.length === 0
     ? ""
     : `\n\n预期交付：${brief.deliverables.join("、")}`;
-  return `收到，我会在当前会话完成这个任务。\n\n我的理解：${brief.intention}\n\n初步拆解：\n${steps}${deliverables}`;
+  const assumptions = brief.schemaVersion !== "voxloom.coding-task-brief.v2" ||
+      brief.assumptions.length === 0
+    ? ""
+    : `\n\n默认假设：${brief.assumptions.join("；")}`;
+  return `收到，我会在当前会话完成这个任务。\n\n我的理解：${brief.intention}${assumptions}\n\n初步拆解：\n${steps}${deliverables}`;
 }
 
 export function renderCodingTaskDeferredAcknowledgement(

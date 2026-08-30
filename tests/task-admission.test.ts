@@ -9,10 +9,12 @@ import {
 import { PublicPathPolicy } from "../src/presentation/public-path-policy.ts";
 
 const brief = {
-  schemaVersion: "voxloom.coding-task-brief.v1" as const,
+  schemaVersion: "voxloom.coding-task-brief.v2" as const,
   intention: "修复登录错误并准备合并请求",
   steps: ["定位登录失败路径", "实现并验证修复"],
   deliverables: ["Pull Request"],
+  assumptions: ["默认检查当前检出版本", "不对外发布"],
+  userVisibleScope: "在绑定编程空间内检查并修改登录实现",
   source: "model" as const,
 };
 
@@ -23,7 +25,9 @@ test("renders the persisted model brief without another preparation step", () =>
   expect(group).toContain("我的理解：修复登录错误并准备合并请求");
   expect(group).toContain("1. 定位登录失败路径");
   expect(group).toContain("任务拆分：");
+  expect(group).toContain("默认假设：默认检查当前检出版本；不对外发布");
   expect(group).toContain("完成后我会回复你最初的这条消息");
+  expect(group).not.toContain("在绑定编程空间内检查并修改登录实现");
   expect(direct).toBe(group);
   expect(renderCodingTaskForegroundPreamble(brief)).toContain("预期交付：Pull Request");
 });

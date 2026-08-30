@@ -1,4 +1,5 @@
 import type { CodingExecutionMode } from "../domain.ts";
+import { RuntimeHostError } from "../runtime/runtime-host.ts";
 import {
   DEFAULT_PUBLIC_PATH_POLICY,
   type PublicPathPolicy,
@@ -9,7 +10,6 @@ import {
 } from "./intake-events.ts";
 import {
   effectiveIntakeHandling,
-  INTAKE_CONFIDENCE_THRESHOLD,
   IntakeContractError,
   parseUnifiedIntakeDecision,
   type IntakeFailureClass,
@@ -19,6 +19,16 @@ import {
 
 class IntakeTimeoutError extends Error {}
 
+export class IntakeDeferredError extends Error {
+  readonly failureClass: "timeout" | "runtime_failed";
+
+  constructor(failureClass: "timeout" | "runtime_failed") {
+    super(`intake decision deferred after ${failureClass}`);
+    this.name = "IntakeDeferredError";
+    this.failureClass = failureClass;
+  }
+}
+
 export interface DurableIntakeInput extends UnifiedIntakeInput {
   inboxId: string;
   agentId: string;
@@ -27,6 +37,7 @@ export interface DurableIntakeInput extends UnifiedIntakeInput {
 export interface DurableIntakePolicy {
   codingExecutionMode: CodingExecutionMode;
   inboxAttemptNumber: number;
+  maxInboxAttempts: number;
 }
 
 export class DurableIntakeService {
@@ -66,6 +77,10 @@ export class DurableIntakeService {
       !Number.isSafeInteger(policy.inboxAttemptNumber) ||
       policy.inboxAttemptNumber < 1
     ) throw new Error("inbox attempt number must be a positive integer");
+    if (
+      !Number.isSafeInteger(policy.maxInboxAttempts) ||
+      policy.maxInboxAttempts < policy.inboxAttemptNumber
+    ) throw new Error("max inbox attempts must include the current attempt");
     const existing = this.commands.resolveRecorded(input.inboxId);
     if (existing !== null) {
       if (policy.inboxAttemptNumber > 1) {
@@ -82,6 +97,7 @@ export class DurableIntakeService {
     const startedAt = this.#now();
     let timer: ReturnType<typeof setTimeout> | undefined;
     let failureClass: IntakeFailureClass | null = null;
+    let retryableFailure = true;
     let decision: ReturnType<typeof parseUnifiedIntakeDecision> | null = null;
     const pending = Promise.resolve().then(async () => await this.port.resolveIntake(input));
     pending.catch(() => {});
@@ -96,11 +112,10 @@ export class DurableIntakeService {
       decision = parseUnifiedIntakeDecision(
         this.#pathPolicy.sanitizeValue(candidate),
       );
-      if (
-        decision.status === "ready" &&
-        decision.confidence < INTAKE_CONFIDENCE_THRESHOLD
-      ) failureClass = "low_confidence";
     } catch (error) {
+      if (error instanceof RuntimeHostError && !error.retryable) {
+        retryableFailure = false;
+      }
       failureClass = error instanceof IntakeTimeoutError
         ? "timeout"
         : error instanceof IntakeContractError || error instanceof SyntaxError ||
@@ -112,6 +127,22 @@ export class DurableIntakeService {
     }
 
     const latencyMs = Math.max(0, this.#now() - startedAt);
+    if (
+      (failureClass === "timeout" || failureClass === "runtime_failed") &&
+      retryableFailure &&
+      policy.inboxAttemptNumber < policy.maxInboxAttempts
+    ) {
+      this.commands.recordDeferred({
+        inboxId: input.inboxId,
+        correlationId: input.correlationId,
+        agentId: input.agentId,
+        failureClass,
+        inboxAttemptNumber: policy.inboxAttemptNumber,
+        modelId: input.modelId,
+        latencyMs,
+      });
+      throw new IntakeDeferredError(failureClass);
+    }
     if (failureClass !== null || decision === null) {
       return this.commands.recordFailure({
         inboxId: input.inboxId,

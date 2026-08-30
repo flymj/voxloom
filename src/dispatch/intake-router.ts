@@ -26,10 +26,120 @@ const CODING_ONLY_CLARIFICATION =
   "这个 Agent 当前只启用了编程能力。请把需求描述成明确的编程任务，例如在已绑定代码仓中完成修改、检查或测试。";
 const CODING_WORKSPACE_UNAVAILABLE =
   "我判断这是一个编程任务，但当前会话还没有绑定可用的代码工作区。请管理员完成绑定后再试。";
-const INTAKE_RETRY_MESSAGE =
-  "这次没有顺利完成任务判断，请重新发送一次；我不会在不确定时直接执行代码。";
-const EXPLICIT_READ_ONLY_MARKERS =
-  /(?:只读|仅(?:检查|分析|阅读)|(?:不|不要|无需)修改(?:任何)?(?:代码|源码|仓库|项目|工作区|文件)|别改(?:代码|源码|仓库|项目|工作区|文件)|\bread[ -]?only\b|\b(?:do not|don't) modify (?:the )?(?:code|source|repository|repo|project|workspace|files?)\b|\bwithout (?:modifying|changing) (?:any )?(?:code|source|repository|repo|project|workspace|files?)\b|\bno changes (?:to )?(?:the )?(?:code|source|repository|repo|project|workspace|files?)\b|\b(?:inspect|analy[sz]e) (?:the )?(?:code|source|repository|repo|project|workspace|files?) only\b)/iu;
+const INTAKE_SERVICE_FAILURE_MESSAGE =
+  "任务受理服务这次没有返回可用结果。我没有执行任何代码；这不是你的描述有问题。请稍后重试，原问题不需要重新表述。";
+const LEGACY_LOW_CONFIDENCE_QUESTION =
+  "我还不能确定你希望我直接回答、只读检查绑定代码，还是修改代码。建议先按只读检查处理；如果要修改，请告诉我具体目标。";
+const ABSOLUTE_READ_ONLY_MARKERS =
+  /(?:只读|不(?:要|需|需要|能|得)?(?:做|进行)?(?:任何|全部|所有)(?:修改|改动|变更|写入)|禁止(?:任何)?(?:修改|改动|变更|写入)|\bread[ -]?only\b|\b(?:do not|don't|without) (?:make|making|perform|performing)?\s*(?:any|all) (?:changes?|writes?|modifications?)\b|\bno (?:changes?|writes?|modifications?) (?:at all\b|to (?:the )?(?:code|source|repository|repo|project|workspace|files?)\b))/iu;
+const ENGLISH_WRITE_ACTION =
+  "fix|implement|add|remove|delete|refactor|commit|push|deploy|publish|change|update";
+const CHINESE_WRITE_ACTION =
+  "修改|改掉|改成|改一下|改代码|改实现|改文件|改配置|改逻辑|改模块|改功能|改项目|改仓库|改README|改测试|修复|修一下|新增|添加|增加|加上|加个|加一下|删除|移除|删掉|重构|更新|提交|推送|部署|发布|实现";
+
+function hasEnglishWriteAuthorization(clause: string): boolean {
+  const normalized = clause.trim().toLowerCase();
+  if (normalized.length === 0) return false;
+  if (/^(?:why|how|what|where|when|who|which)\b/u.test(normalized)) {
+    return false;
+  }
+
+  const patterns = [
+    new RegExp(`^(?:please\\s+)?(${ENGLISH_WRITE_ACTION})\\b`, "iu"),
+    new RegExp(
+      `^(?:can|could|would|will)\\s+you\\s+(?:please\\s+)?(${ENGLISH_WRITE_ACTION})\\b`,
+      "iu",
+    ),
+    new RegExp(
+      `^(?:i\\s+(?:want|need)\\s+you\\s+to|(?:please\\s+)?help\\s+me(?:\\s+to)?|go\\s+ahead\\s+and)\\s+(${ENGLISH_WRITE_ACTION})\\b`,
+      "iu",
+    ),
+  ];
+  const match = patterns.map((pattern) => pattern.exec(normalized)).find(Boolean);
+  if (match === undefined || match === null) return false;
+  if (
+    normalized.endsWith("?") &&
+    !/^(?:please\b|(?:can|could|would|will)\s+you\b|i\s+(?:want|need)\s+you\s+to\b|(?:please\s+)?help\s+me\b|go\s+ahead\s+and\b)/u.test(
+      normalized,
+    )
+  ) {
+    return false;
+  }
+
+  const action = match[1]?.toLowerCase() ?? "";
+  const tail = normalized.slice(match.index + match[0].length).trim();
+  if (
+    /^(?:failed|failure|status|history|process|workflow|documentation|docs|guide|instructions?|works?|working|means?|meaning|is|was)\b/u.test(
+      tail,
+    )
+  ) {
+    return false;
+  }
+  if ((action === "update" || action === "change") && /^(?:me|us)\b/u.test(tail)) {
+    return false;
+  }
+  return true;
+}
+
+function hasChineseWriteAuthorization(clause: string): boolean {
+  let normalized = clause.trim();
+  if (normalized.length === 0) return false;
+  if (
+    /^(?:为什么|为何|怎么|如何|什么|哪里|哪(?:个|些|里)?|是否|能否|可否|可不可以|解释|说明|介绍|分析|查看|看看|看一下|我想(?:知道|理解|了解)|帮我(?:看|分析|理解|了解))/u.test(
+      normalized,
+    )
+  ) {
+    return false;
+  }
+
+  const requestPrefix = /^(?:请你帮我|请帮我|麻烦(?:你)?|帮我|请(?:你)?|直接|现在|开始|继续|只)\s*/u
+    .exec(normalized);
+  const stronglyDirected = requestPrefix !== null &&
+    /^(?:请你帮我|请帮我|麻烦|帮我|请|直接)/u.test(requestPrefix[0]);
+  if (requestPrefix !== null) {
+    normalized = normalized.slice(requestPrefix[0].length);
+  }
+  const action = `(?:${CHINESE_WRITE_ACTION})`;
+  const startsWithAction = new RegExp(`^${action}`, "u").exec(normalized);
+  if (startsWithAction !== null) {
+    const tail = normalized.slice(startsWithAction[0].length).trim();
+    if (
+      /(?:为什么|为何|怎么|如何|是什么|有哪些|有啥|什么|哪些|哪(?:个|些|里)|多少|是否|能否)/u.test(
+        tail,
+      ) ||
+      /^(?:失败|状态|记录|历史|流程|方式|原理|说明)/u.test(
+        tail,
+      ) ||
+      (!stronglyDirected && /(?:吗|呢|[？?])\s*$/u.test(tail))
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  if (
+    new RegExp(
+      `^(?:(?:按[^，。；;！？!?]{1,48})?把|将|给)[^，。；;！？!?]{1,64}${action}`,
+      "u",
+    ).test(normalized)
+  ) {
+    return true;
+  }
+  return new RegExp(
+    `^[^，。；;！？!?]{1,48}(?:帮我|替我)(?:把[^，。；;！？!?]{0,48})?${action}`,
+    "u",
+  ).test(normalized);
+}
+
+function hasExplicitWriteAuthorization(message: string): boolean {
+  if (ABSOLUTE_READ_ONLY_MARKERS.test(message)) return false;
+  return message
+    .split(/[,，。；;！!\n]+/u)
+    .some((clause) =>
+      hasEnglishWriteAuthorization(clause) ||
+      hasChineseWriteAuthorization(clause)
+    );
+}
 export type IntakeRoute =
   | { kind: "assistant" }
   | {
@@ -56,6 +166,7 @@ export class IntakeRouter {
     private readonly briefBudget: {
       timeoutMs?: number;
       settlementMarginMs?: number;
+      maxInboxAttempts?: number;
     } = {},
   ) {}
 
@@ -142,6 +253,7 @@ export class IntakeRouter {
       roots: codingWorkspace === null
         ? []
         : [{ path: codingWorkspace.rootPath, displayName: codingWorkspace.displayName }],
+      knownSecrets: [agent.modelId],
     });
     const conversationContext = (input.conversationContext ?? []).slice(-8).map((message) => ({
       direction: message.direction,
@@ -150,8 +262,12 @@ export class IntakeRouter {
     }));
     const record = await new DurableIntakeService(this.runtime, commands, {
       pathPolicy,
-      ...this.briefBudget,
-      now: () => now,
+      ...(this.briefBudget.timeoutMs === undefined
+        ? {}
+        : { timeoutMs: this.briefBudget.timeoutMs }),
+      ...(this.briefBudget.settlementMarginMs === undefined
+        ? {}
+        : { settlementMarginMs: this.briefBudget.settlementMarginMs }),
     }).resolve({
       inboxId: inbox.inboxId,
       agentId: agent.agentId,
@@ -161,6 +277,7 @@ export class IntakeRouter {
       instructionRevision: agent.revision,
       modelId: agent.modelId,
       message: inbox.event.text,
+      currentTime: now,
       capabilityPacks: agent.capabilityPacks,
       codingWorkspace: {
         available: codingWorkspace !== null && codingWorkspace.enabled,
@@ -170,9 +287,15 @@ export class IntakeRouter {
     }, {
       codingExecutionMode: agent.codingExecutionMode,
       inboxAttemptNumber: Math.max(1, inbox.attemptCount),
+      maxInboxAttempts: this.briefBudget.maxInboxAttempts ?? 3,
     });
     if (record.state === "failed") {
-      return { kind: "clarification", message: INTAKE_RETRY_MESSAGE };
+      return {
+        kind: "clarification",
+        message: record.failureClass === "low_confidence"
+          ? LEGACY_LOW_CONFIDENCE_QUESTION
+          : INTAKE_SERVICE_FAILURE_MESSAGE,
+      };
     }
     const decision = record.decision;
     if (decision.status === "clarification_required") {
@@ -193,8 +316,8 @@ export class IntakeRouter {
     if (codingWorkspace === null || !codingWorkspace.enabled) {
       return { kind: "refusal", message: CODING_WORKSPACE_UNAVAILABLE };
     }
-    const explicitReadOnly = EXPLICIT_READ_ONLY_MARKERS.test(inbox.event.text);
-    const requiresWrite = explicitReadOnly ? false : decision.requiresWrite;
+    const requiresWrite = decision.requiresWrite &&
+      hasExplicitWriteAuthorization(inbox.event.text);
     if (
       inbox.event.conversationKind !== "group" &&
       inbox.event.conversationKind !== "direct"

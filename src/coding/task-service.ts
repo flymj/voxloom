@@ -646,20 +646,36 @@ export class CodingTaskService {
     const requestedOutputs: CodingTaskSpec["requestedOutputs"] = ["answer"];
     if (record.authoritySnapshot.requiresWrite) requestedOutputs.push("patch");
     const deliverables = record.taskBrief.deliverables.join(" ");
-    if (/\bcommit\b|提交/iu.test(deliverables)) requestedOutputs.push("commit");
-    if (/\bPR\b|pull[ -]?request|合并请求/iu.test(deliverables)) {
+    if (
+      record.authoritySnapshot.requiresWrite &&
+      /\bcommit\b|提交/iu.test(deliverables)
+    ) requestedOutputs.push("commit");
+    if (
+      record.authoritySnapshot.requiresWrite &&
+      /\bPR\b|pull[ -]?request|合并请求/iu.test(deliverables)
+    ) {
       requestedOutputs.push("pr");
     }
     if (/comment|评论|评审/iu.test(deliverables)) requestedOutputs.push("comments");
+    const routingConstraints = record.taskBrief.schemaVersion ===
+        "voxloom.coding-task-brief.v2"
+      ? [
+          record.taskBrief.userVisibleScope,
+          ...record.taskBrief.assumptions.map((value) => `默认假设：${value}`),
+        ]
+      : [];
     const specBase: Omit<CodingTaskSpec, "specDigest"> = {
       schemaVersion: "voxloom.coding-task-spec.v1",
       taskSpecId: attempt.taskSpecId,
       taskId: record.taskId,
       attemptId: firstAttemptId,
       goal: record.publicProjection.intention || record.publicProjection.summary,
-      constraints: record.authoritySnapshot.requiresWrite
-        ? ["直接在绑定仓库中串行进行受控写入。"]
-        : ["只读检查代码，不修改工作区。"],
+      constraints: [
+        ...routingConstraints,
+        record.authoritySnapshot.requiresWrite
+          ? "直接在绑定仓库中串行进行受控写入。"
+          : "只读检查代码，不修改工作区。",
+      ],
       acceptanceCriteria: record.taskBrief.steps.length === 0
         ? ["回答已确认的任务目标并明确验证结果。"]
         : record.taskBrief.steps.slice(0, 8),

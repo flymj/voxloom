@@ -9,7 +9,11 @@ import type {
   UnifiedIntakeInput,
   UnifiedIntakePort,
 } from "../src/intake/intake-model.ts";
-import { DurableIntakeService } from "../src/intake/intake-service.ts";
+import {
+  DurableIntakeService,
+  IntakeDeferredError,
+} from "../src/intake/intake-service.ts";
+import { RuntimeHostError } from "../src/runtime/runtime-host.ts";
 import { WorkspaceStore } from "../src/workspaces/workspace-store.ts";
 
 const roots: string[] = [];
@@ -79,14 +83,17 @@ describe("durable intake service", () => {
     const first = await service.resolve(input, {
       codingExecutionMode: "background",
       inboxAttemptNumber: 1,
+      maxInboxAttempts: 3,
     });
     const replay = await service.resolve(input, {
       codingExecutionMode: "background",
       inboxAttemptNumber: 2,
+      maxInboxAttempts: 3,
     });
     const duplicateReplay = await service.resolve(input, {
       codingExecutionMode: "background",
       inboxAttemptNumber: 2,
+      maxInboxAttempts: 3,
     });
 
     expect(first).toMatchObject({ state: "recorded", effectiveHandling: "async_coding" });
@@ -96,44 +103,156 @@ describe("durable intake service", () => {
     fixture.store.close();
   });
 
-  test("fails closed for timeout, malformed contract, and low confidence", async () => {
-    const cases = [
-      {
-        inboxId: "timeout",
-        port: new FakePort(codingDecision, true),
-        failureClass: "timeout",
+  test("records a timeout as deferred and accepts a later decision for the same inbox", async () => {
+    const fixture = commands();
+    let calls = 0;
+    const port: UnifiedIntakePort = {
+      async resolveIntake() {
+        calls += 1;
+        if (calls === 1) {
+          return await new Promise<UnifiedIntakeDecision>(() => {});
+        }
+        return codingDecision;
       },
-      {
-        inboxId: "malformed",
-        port: new FakePort({ ...codingDecision, brief: undefined }),
-        failureClass: "invalid_contract",
+    };
+    let wallClock = 100;
+    const service = new DurableIntakeService(port, fixture.commands, {
+      timeoutMs: 1,
+      settlementMarginMs: 0,
+      now: () => {
+        wallClock += 10;
+        return wallClock;
       },
-      {
-        inboxId: "low-confidence",
-        port: new FakePort({ ...codingDecision, confidence: 0.79 }),
-        failureClass: "low_confidence",
-      },
-    ] as const;
+    });
 
-    for (const value of cases) {
-      const fixture = commands();
-      const service = new DurableIntakeService(value.port, fixture.commands, {
-        timeoutMs: 1,
-        settlementMarginMs: 0,
-      });
-      const record = await service.resolve({ ...input, inboxId: value.inboxId }, {
+    await expect(service.resolve({ ...input, inboxId: "timeout" }, {
+      codingExecutionMode: "background",
+      inboxAttemptNumber: 1,
+      maxInboxAttempts: 3,
+    })).rejects.toBeInstanceOf(IntakeDeferredError);
+    expect(fixture.commands.resolveRecorded("timeout")).toBeNull();
+    expect(fixture.store.domainEvents().readAggregate("intake", "intake:timeout"))
+      .toMatchObject([{
+        eventType: "IntakeDecisionDeferred",
+        payload: {
+          failureClass: "timeout",
+          inboxAttemptNumber: 1,
+          latencyMs: 10,
+        },
+      }]);
+
+    const recovered = await service.resolve({ ...input, inboxId: "timeout" }, {
+      codingExecutionMode: "background",
+      inboxAttemptNumber: 2,
+      maxInboxAttempts: 3,
+    });
+    expect(recovered).toMatchObject({
+      state: "recorded",
+      effectiveHandling: "async_coding",
+    });
+    expect(fixture.store.domainEvents().readAggregate("intake", "intake:timeout")
+      .map((event) => event.eventType)).toEqual([
+        "IntakeDecisionDeferred",
+        "IntakeDecisionRecorded",
+      ]);
+    fixture.store.close();
+  });
+
+  test("keeps malformed contracts terminal but does not reject a valid low-confidence route", async () => {
+    const invalidFixture = commands();
+    const invalid = await new DurableIntakeService(
+      new FakePort({ ...codingDecision, brief: undefined }),
+      invalidFixture.commands,
+    ).resolve({ ...input, inboxId: "malformed" }, {
+      codingExecutionMode: "background",
+      inboxAttemptNumber: 1,
+      maxInboxAttempts: 3,
+    });
+    expect(invalid).toMatchObject({
+      state: "failed",
+      failureClass: "invalid_contract",
+    });
+    invalidFixture.store.close();
+
+    const confidenceFixture = commands();
+    const accepted = await new DurableIntakeService(
+      new FakePort({ ...codingDecision, confidence: 0.42 }),
+      confidenceFixture.commands,
+    ).resolve({ ...input, inboxId: "medium-confidence" }, {
+      codingExecutionMode: "background",
+      inboxAttemptNumber: 1,
+      maxInboxAttempts: 3,
+    });
+    expect(accepted).toMatchObject({
+      state: "recorded",
+      decision: { confidence: 0.42 },
+      effectiveHandling: "async_coding",
+    });
+    confidenceFixture.store.close();
+  });
+
+  test("defers transient Runtime failures until the final inbox attempt", async () => {
+    const fixture = commands();
+    const port: UnifiedIntakePort = {
+      async resolveIntake() {
+        throw new Error("temporary Runtime outage");
+      },
+    };
+    const service = new DurableIntakeService(port, fixture.commands);
+
+    await expect(service.resolve({ ...input, inboxId: "runtime-failed" }, {
+      codingExecutionMode: "background",
+      inboxAttemptNumber: 1,
+      maxInboxAttempts: 2,
+    })).rejects.toBeInstanceOf(IntakeDeferredError);
+    const terminal = await service.resolve({ ...input, inboxId: "runtime-failed" }, {
+      codingExecutionMode: "background",
+      inboxAttemptNumber: 2,
+      maxInboxAttempts: 2,
+    });
+
+    expect(terminal).toMatchObject({
+      state: "failed",
+      failureClass: "runtime_failed",
+    });
+    expect(fixture.store.domainEvents().readAggregate(
+      "intake",
+      "intake:runtime-failed",
+    ).map((event) => event.eventType)).toEqual([
+      "IntakeDecisionDeferred",
+      "IntakeDecisionFailed",
+    ]);
+    fixture.store.close();
+  });
+
+  test("does not retry a Runtime failure explicitly classified as deterministic", async () => {
+    const fixture = commands();
+    const port: UnifiedIntakePort = {
+      async resolveIntake() {
+        throw new RuntimeHostError(
+          "runtime_contract_invalid",
+          "unsupported intake contract",
+          false,
+        );
+      },
+    };
+    const record = await new DurableIntakeService(port, fixture.commands).resolve(
+      { ...input, inboxId: "deterministic-runtime-failure" },
+      {
         codingExecutionMode: "background",
         inboxAttemptNumber: 1,
-      });
-      expect(record).toMatchObject({
-        state: "failed",
-        failureClass: value.failureClass,
-      });
-      expect(fixture.store.domainEvents().readAggregate(
-        "intake",
-        `intake:${value.inboxId}`,
-      )).toHaveLength(1);
-      fixture.store.close();
-    }
+        maxInboxAttempts: 3,
+      },
+    );
+
+    expect(record).toMatchObject({
+      state: "failed",
+      failureClass: "runtime_failed",
+    });
+    expect(fixture.store.domainEvents().readAggregate(
+      "intake",
+      "intake:deterministic-runtime-failure",
+    ).map((event) => event.eventType)).toEqual(["IntakeDecisionFailed"]);
+    fixture.store.close();
   });
 });

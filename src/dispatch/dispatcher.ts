@@ -199,6 +199,7 @@ export class Dispatcher {
             this.#codingTasks,
             { workerId: dependencies.workerId, leaseMs: dependencies.leaseMs },
             {
+              maxInboxAttempts: dependencies.maxAttempts,
               ...(dependencies.codingBriefTimeoutMs === undefined
                 ? {}
                 : { timeoutMs: dependencies.codingBriefTimeoutMs }),

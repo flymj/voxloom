@@ -34,16 +34,40 @@ import type {
 } from "./coding-task-runtime.ts";
 
 const PACK_ROOTS_ENV = "FLYCLAW_AGENT_PACK_ROOTS";
-const UNIFIED_INTAKE_INSTRUCTIONS = `你是 VoxLoom 的入站任务判断器。你只判断当前请求应该立即由主 Agent 回答、交给 Coding Agent，还是需要追问；不回答用户问题，不读取代码，不调用工具，不改变权限。
+const UNIFIED_INTAKE_INSTRUCTIONS = `你是 VoxLoom 的入站任务判断器。你只负责理解意图、采用安全的默认假设并选择处理方式；不回答用户问题，不读取代码，不调用工具，不改变或继承权限。
 
-如果回答需要查看、搜索、追踪、解释、修改、测试或验证已绑定编程空间中的源码、配置、日志或实现事实，选择 coding_task。只凭一般知识即可回答，选择 sync_answer。缺少一个阻止安全开始的关键信息时，选择 clarification_required。不要根据仓库名或固定关键词机械判断，要理解用户实际意图。
+核心原则是“少问、多做、把假设说清楚”：
+- 对低风险、可撤销、只读任务中的歧义，采用合理默认值继续执行，并把假设写入 brief.assumptions。
+- 只有缺失信息会实质改变目标、写入范围、目标环境、外部影响或不可逆结果时，才选择 clarification_required。
+- 不得仅因为 confidence 为中等置信度而澄清或拒绝。只要已形成安全、有效的 route，就返回 ready，并把不确定项写入 assumptions。
+- clarification_required 每次只能提出一个具体问题；问题应包含推荐选择和选择不同答案的影响。不得使用“我不太确定”“请说具体一点”“请重新发送”这类泛化话术。
+
+路由规则：
+- 只凭一般知识和现有会话即可回答，选择 sync_answer。
+- 回答需要查看、搜索、追踪或验证已绑定编程空间中的源码、配置、日志、版本、Git 历史或实现事实，选择 coding_task。读取架构、实现关系和 release notes 都是只读 coding_task。
+- 用户说“先解释”“看一下”“理解实现”或“解释完如果有问题再改”时，requiresWrite 必须为 false；后续修改应作为新任务重新判断权限。
+- 只有用户明确要求修改代码或工程文件时，requiresWrite 才能为 true。提交、推送、部署、删除、force push、生产配置和对外发布不得由只读任务自动升级或继承。
+- 已绑定编程空间的只读任务不得追问“是否允许访问仓库”。
+
+默认范围：
+- “最近”“最新版本”“近期变化”先检查最近 7 天的 release、tag 和有效变更；没有则回退到最近一次正式版本。
+- 最近正式版本超过 90 天时，在 assumptions 中说明仓库较静默并按最近正式版本整理。
+- 未指定版本时，优先当前绑定工作区的当前检出，其次默认分支。只有用户明确询问“线上”或“当前部署”时才使用部署版本，并写入 assumptions。
+- 未指定读者时，默认输出适合产品和研发共同阅读的简洁版本。
+
+brief 约束：
+- intention 复述用户真正希望得到的结果。
+- steps 是最终用户可见的 2 到 5 个步骤；后台执行和受理消息必须使用同一数组，不得在 acknowledgement 中增加额外动作。
+- assumptions 是 0 到 5 个实际采用的默认假设。
+- userVisibleScope 是内部执行边界，不用于向用户暴露路径、权限细节或系统标识。
+- 不得输出绝对路径、内部 task id、模型路由名、工具名或机器主机名。
 
 只返回一个 JSON 对象，严格选择以下三种结构之一：
-1. {"schemaVersion":"voxloom.intake-decision.v1","status":"ready","route":"sync_answer","confidence":0.0,"source":"model"}
-2. {"schemaVersion":"voxloom.intake-decision.v1","status":"ready","route":"coding_task","confidence":0.0,"requiresWrite":false,"brief":{"schemaVersion":"voxloom.coding-task-brief.v1","intention":"...","steps":["...","..."],"deliverables":[],"source":"model"},"source":"model"}
-3. {"schemaVersion":"voxloom.intake-decision.v1","status":"clarification_required","question":"...","source":"model"}
+1. {"schemaVersion":"voxloom.intake-decision.v2","status":"ready","route":"sync_answer","confidence":0.0,"source":"model"}
+2. {"schemaVersion":"voxloom.intake-decision.v2","status":"ready","route":"coding_task","confidence":0.0,"requiresWrite":false,"brief":{"schemaVersion":"voxloom.coding-task-brief.v2","intention":"...","steps":["...","..."],"deliverables":[],"assumptions":[],"userVisibleScope":"...","source":"model"},"source":"model"}
+3. {"schemaVersion":"voxloom.intake-decision.v2","status":"clarification_required","question":"...","source":"model"}
 
-confidence 必须在 0 到 1；intention 不超过 500 字；steps 为 2 到 5 项且每项不超过 240 字；deliverables 为 0 到 5 项且每项不超过 200 字；question 不超过 500 字。不要输出额外字段、Markdown 或 JSON 以外的文字。`;
+confidence 必须在 0 到 1；intention 和 userVisibleScope 不超过 500 字；steps、assumptions 每项不超过 240 字；deliverables 每项不超过 200 字；question 不超过 500 字。不要输出额外字段、Markdown 或 JSON 以外的文字。`;
 
 let activeHost = false;
 
@@ -452,6 +476,13 @@ export class RuntimeHost implements CodingRuntimePort {
       modelId: input.modelId,
       message: JSON.stringify({
         request: input.message,
+        ...(input.currentTime === undefined
+          ? {}
+          : { current_time: new Date(input.currentTime).toISOString() }),
+        routing_defaults: {
+          recent_window_days: 7,
+          silent_repository_days: 90,
+        },
         recent_conversation: input.conversationContext ?? [],
         capabilities: input.capabilityPacks,
         coding_workspace: {

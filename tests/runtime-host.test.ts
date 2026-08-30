@@ -76,6 +76,7 @@ test("unified intake resolves route and coding brief in one read-only Runtime ca
     instructionRevision: 2,
     modelId: "fixture:model",
     message: "我想理解一下voxloom和aerie的关系",
+    currentTime: Date.UTC(2026, 7, 30),
     capabilityPacks: ["assistant", "coding"],
     codingWorkspace: { available: true, displayName: "VoxLoom" },
   });
@@ -93,6 +94,16 @@ test("unified intake resolves route and coding brief in one read-only Runtime ca
   expect(calls[0]?.repositoryRoot).toBeUndefined();
   expect(calls[0]?.workspaceRoot).toBeUndefined();
   expect(calls[0]?.message).not.toContain("repositoryRoot");
+  expect(JSON.parse(calls[0]!.message)).toMatchObject({
+    current_time: "2026-08-30T00:00:00.000Z",
+    routing_defaults: {
+      recent_window_days: 7,
+      silent_repository_days: 90,
+    },
+  });
+  expect(calls[0]?.instructions.join("\n")).toContain("低风险");
+  expect(calls[0]?.instructions.join("\n")).toContain("最近 7 天");
+  expect(calls[0]?.instructions.join("\n")).toContain("中等置信度");
 });
 
 test("invalid unified intake projections carry a deterministic contract error", async () => {

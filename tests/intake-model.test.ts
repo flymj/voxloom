@@ -7,16 +7,18 @@ import {
 } from "../src/intake/intake-model.ts";
 
 const codingDecision = {
-  schemaVersion: "voxloom.intake-decision.v1",
+  schemaVersion: "voxloom.intake-decision.v2",
   status: "ready",
   route: "coding_task",
   confidence: 0.96,
   requiresWrite: false,
   brief: {
-    schemaVersion: "voxloom.coding-task-brief.v1",
+    schemaVersion: "voxloom.coding-task-brief.v2",
     intention: "Inspect the bound repository and explain the relationship.",
     steps: ["Locate the integration boundary", "Trace the execution path"],
     deliverables: ["Source-grounded explanation"],
+    assumptions: ["Inspect the current checkout first"],
+    userVisibleScope: "Read-only inspection of the bound workspace",
     source: "model",
   },
   source: "model",
@@ -27,6 +29,10 @@ describe("unified intake model", () => {
     expect(parseUnifiedIntakeDecision(codingDecision)).toMatchObject({
       route: "coding_task",
       requiresWrite: false,
+      brief: {
+        assumptions: ["Inspect the current checkout first"],
+        userVisibleScope: "Read-only inspection of the bound workspace",
+      },
     });
     expect(parseUnifiedIntakeDecision({
       schemaVersion: "voxloom.intake-decision.v1",
@@ -41,6 +47,24 @@ describe("unified intake model", () => {
       question: "Which repository behavior should I inspect?",
       source: "model",
     })).toMatchObject({ status: "clarification_required" });
+    expect(parseUnifiedIntakeDecision({
+      schemaVersion: "voxloom.intake-decision.v1",
+      status: "ready",
+      route: "coding_task",
+      confidence: 0.91,
+      requiresWrite: false,
+      brief: {
+        schemaVersion: "voxloom.coding-task-brief.v1",
+        intention: "Inspect the legacy task.",
+        steps: ["Locate the boundary", "Summarize the result"],
+        deliverables: [],
+        source: "model",
+      },
+      source: "model",
+    })).toMatchObject({
+      schemaVersion: "voxloom.intake-decision.v1",
+      brief: { schemaVersion: "voxloom.coding-task-brief.v1" },
+    });
   });
 
   test("rejects unknown fields and incomplete or out-of-bounds decisions", () => {
@@ -60,7 +84,7 @@ describe("unified intake model", () => {
     })).toThrow();
     expect(() => parseUnifiedIntakeDecision({
       ...codingDecision,
-      schemaVersion: "voxloom.intake-decision.v2",
+      schemaVersion: "voxloom.intake-decision.v3",
     })).toThrow();
   });
 

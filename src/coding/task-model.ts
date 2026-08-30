@@ -1,12 +1,23 @@
 import type { AgentLimits, CodingExecutionMode } from "../domain.ts";
 
-export interface CodingTaskBrief {
-  schemaVersion: "voxloom.coding-task-brief.v1";
+interface CodingTaskBriefBase {
   intention: string;
   steps: string[];
   deliverables: string[];
   source: "model" | "fallback";
 }
+
+export interface CodingTaskBriefV1 extends CodingTaskBriefBase {
+  schemaVersion: "voxloom.coding-task-brief.v1";
+}
+
+export interface CodingTaskBriefV2 extends CodingTaskBriefBase {
+  schemaVersion: "voxloom.coding-task-brief.v2";
+  assumptions: string[];
+  userVisibleScope: string;
+}
+
+export type CodingTaskBrief = CodingTaskBriefV1 | CodingTaskBriefV2;
 
 export type CodingTaskMessageKind =
   | "acceptance"

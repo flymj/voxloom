@@ -145,6 +145,28 @@ describe("intake decision events", () => {
     store.close();
   });
 
+  test("rejects a deferred command replay whose payload changes", () => {
+    const store = workspace();
+    const commands = new IntakeDecisionCommandService(store, { now: () => 190 });
+    const base = {
+      inboxId: "inbox-deferred",
+      correlationId: "correlation-deferred",
+      agentId: "agent-1",
+      inboxAttemptNumber: 1,
+      modelId: "model-1",
+      latencyMs: 35_000,
+    } as const;
+    commands.recordDeferred({ ...base, failureClass: "timeout" });
+
+    expect(() => commands.recordDeferred({
+      ...base,
+      failureClass: "runtime_failed",
+    })).toThrow("domain command idempotency collision");
+    expect(store.domainEvents().readAggregate("intake", "intake:inbox-deferred"))
+      .toHaveLength(1);
+    store.close();
+  });
+
   test("rebuilds telemetry without retaining prompts or paths", () => {
     const handling = [
       "sync_answer",
@@ -162,6 +184,15 @@ describe("intake decision events", () => {
       },
     }));
     rawEvents.push({
+      aggregateType: "intake",
+      eventSchemaVersion: 1,
+      eventType: "IntakeDecisionDeferred",
+      payload: {
+        failureClass: "timeout",
+        inboxAttemptNumber: 1,
+        latencyMs: 350,
+      },
+    }, {
       aggregateType: "intake",
       eventSchemaVersion: 1,
       eventType: "IntakeDecisionFailed",
@@ -182,9 +213,10 @@ describe("intake decision events", () => {
       asyncCodingCount: 1,
       foregroundCodingCount: 1,
       clarificationCount: 1,
+      deferredCount: 1,
       failedCount: 1,
       replayCount: 1,
-      latencyMs: { count: 5, maximum: 900 },
+      latencyMs: { count: 6, maximum: 900 },
     });
     expect(JSON.stringify(telemetry)).not.toContain("/Users/private");
     expect(JSON.stringify(telemetry)).not.toContain("original prompt");

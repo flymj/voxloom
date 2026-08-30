@@ -1,6 +1,5 @@
 import { z } from "zod";
 
-import type { CodingTaskBrief } from "../coding/task-model.ts";
 import type { CodingExecutionMode } from "../domain.ts";
 
 export const INTAKE_CONFIDENCE_THRESHOLD = 0.8;
@@ -13,7 +12,7 @@ const boundedText = (maximum: number) =>
     .refine((value) => Array.from(value).length <= maximum)
     .refine((value) => !/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/u.test(value));
 
-export const codingTaskBriefSchema = z
+const codingTaskBriefV1Schema = z
   .object({
     schemaVersion: z.literal("voxloom.coding-task-brief.v1"),
     intention: boundedText(500),
@@ -23,7 +22,24 @@ export const codingTaskBriefSchema = z
   })
   .strict();
 
-const syncAnswerDecisionSchema = z
+const codingTaskBriefV2Schema = z
+  .object({
+    schemaVersion: z.literal("voxloom.coding-task-brief.v2"),
+    intention: boundedText(500),
+    steps: z.array(boundedText(240)).min(2).max(5),
+    deliverables: z.array(boundedText(200)).max(5),
+    assumptions: z.array(boundedText(240)).max(5),
+    userVisibleScope: boundedText(500),
+    source: z.literal("model"),
+  })
+  .strict();
+
+export const codingTaskBriefSchema = z.union([
+  codingTaskBriefV1Schema,
+  codingTaskBriefV2Schema,
+]);
+
+const syncAnswerDecisionV1Schema = z
   .object({
     schemaVersion: z.literal("voxloom.intake-decision.v1"),
     status: z.literal("ready"),
@@ -33,19 +49,35 @@ const syncAnswerDecisionSchema = z
   })
   .strict();
 
-const codingTaskDecisionSchema = z
+const syncAnswerDecisionV2Schema = syncAnswerDecisionV1Schema.extend({
+  schemaVersion: z.literal("voxloom.intake-decision.v2"),
+}).strict();
+
+const codingTaskDecisionV1Schema = z
   .object({
     schemaVersion: z.literal("voxloom.intake-decision.v1"),
     status: z.literal("ready"),
     route: z.literal("coding_task"),
     confidence: z.number().min(0).max(1),
     requiresWrite: z.boolean(),
-    brief: codingTaskBriefSchema,
+    brief: codingTaskBriefV1Schema,
     source: z.literal("model"),
   })
   .strict();
 
-const clarificationDecisionSchema = z
+const codingTaskDecisionV2Schema = z
+  .object({
+    schemaVersion: z.literal("voxloom.intake-decision.v2"),
+    status: z.literal("ready"),
+    route: z.literal("coding_task"),
+    confidence: z.number().min(0).max(1),
+    requiresWrite: z.boolean(),
+    brief: codingTaskBriefV2Schema,
+    source: z.literal("model"),
+  })
+  .strict();
+
+const clarificationDecisionV1Schema = z
   .object({
     schemaVersion: z.literal("voxloom.intake-decision.v1"),
     status: z.literal("clarification_required"),
@@ -54,35 +86,20 @@ const clarificationDecisionSchema = z
   })
   .strict();
 
+const clarificationDecisionV2Schema = clarificationDecisionV1Schema.extend({
+  schemaVersion: z.literal("voxloom.intake-decision.v2"),
+}).strict();
+
 const unifiedIntakeDecisionSchema = z.union([
-  syncAnswerDecisionSchema,
-  codingTaskDecisionSchema,
-  clarificationDecisionSchema,
+  syncAnswerDecisionV1Schema,
+  codingTaskDecisionV1Schema,
+  clarificationDecisionV1Schema,
+  syncAnswerDecisionV2Schema,
+  codingTaskDecisionV2Schema,
+  clarificationDecisionV2Schema,
 ]);
 
-export type UnifiedIntakeDecision =
-  | {
-      schemaVersion: "voxloom.intake-decision.v1";
-      status: "ready";
-      route: "sync_answer";
-      confidence: number;
-      source: "model";
-    }
-  | {
-      schemaVersion: "voxloom.intake-decision.v1";
-      status: "ready";
-      route: "coding_task";
-      confidence: number;
-      requiresWrite: boolean;
-      brief: CodingTaskBrief;
-      source: "model";
-    }
-  | {
-      schemaVersion: "voxloom.intake-decision.v1";
-      status: "clarification_required";
-      question: string;
-      source: "model";
-    };
+export type UnifiedIntakeDecision = z.infer<typeof unifiedIntakeDecisionSchema>;
 
 export type EffectiveIntakeHandling =
   | "sync_answer"
@@ -103,6 +120,7 @@ export interface UnifiedIntakeInput {
   instructionRevision: number;
   modelId: string;
   message: string;
+  currentTime?: number;
   capabilityPacks: readonly ("assistant" | "coding")[];
   codingWorkspace: { available: boolean; displayName: string };
   conversationContext?: ReadonlyArray<{

@@ -1,5 +1,6 @@
 import type { DomainEventEnvelope } from "../events/domain-event.ts";
 import type {
+  IntakeDecisionDeferredV1,
   IntakeDecisionFailedV1,
   IntakeDecisionRecordedV1,
 } from "./intake-events.ts";
@@ -11,6 +12,7 @@ export interface IntakeRoutingTelemetry {
   asyncCodingCount: number;
   foregroundCodingCount: number;
   clarificationCount: number;
+  deferredCount: number;
   failedCount: number;
   replayCount: number;
   latencyMs: { count: number; maximum: number };
@@ -26,6 +28,7 @@ export function rebuildIntakeTelemetry(
     asyncCodingCount: 0,
     foregroundCodingCount: 0,
     clarificationCount: 0,
+    deferredCount: 0,
     failedCount: 0,
     replayCount: 0,
     latencyMs: { count: 0, maximum: 0 },
@@ -48,6 +51,13 @@ export function rebuildIntakeTelemetry(
       } else if (payload.effectiveHandling === "clarification") {
         result.clarificationCount += 1;
       }
+      continue;
+    }
+    if (event.eventType === "IntakeDecisionDeferred") {
+      const payload = event.payload as IntakeDecisionDeferredV1;
+      result.deferredCount += 1;
+      result.latencyMs.count += 1;
+      result.latencyMs.maximum = Math.max(result.latencyMs.maximum, payload.latencyMs);
       continue;
     }
     if (event.eventType === "IntakeDecisionFailed") {

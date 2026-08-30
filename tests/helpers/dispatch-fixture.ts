@@ -30,7 +30,10 @@ import type {
   CodingTaskExecutionOutcome,
   CodingTaskExecutor,
 } from "../../src/coding/task-scheduler.ts";
-import type { CodingTaskBrief } from "../../src/coding/task-model.ts";
+import type {
+  CodingTaskBriefV1,
+  CodingTaskBriefV2,
+} from "../../src/coding/task-model.ts";
 import { Registry } from "../../src/storage/registry.ts";
 import { WorkspaceManager } from "../../src/workspaces/workspace-manager.ts";
 
@@ -40,8 +43,12 @@ const fixtures: Array<{
   workspaceManager: WorkspaceManager;
 }> = [];
 
+type FixtureCodingTaskBrief =
+  | (Omit<CodingTaskBriefV1, "source"> & { source: "model" })
+  | (Omit<CodingTaskBriefV2, "source"> & { source: "model" });
+
 type FixtureIntakePreparation =
-  | { status: "ready"; brief: CodingTaskBrief }
+  | { status: "ready"; brief: FixtureCodingTaskBrief }
   | { status: "clarification_required"; question: string };
 
 afterEach(() => {
@@ -65,6 +72,7 @@ export class FakeRuntime {
 
   intentFailuresRemaining = 0;
   knowledgeFailuresRemaining = 0;
+  intakeGate: Promise<void> | null = null;
   knowledgeResult: KnowledgeObservation | null = null;
   preparationResult: FixtureIntakePreparation = {
     status: "ready",
@@ -94,6 +102,7 @@ export class FakeRuntime {
 
   async resolveIntake(input: UnifiedIntakeInput): Promise<UnifiedIntakeDecision> {
     this.intakeCalls.push(input);
+    await this.intakeGate;
     if (this.intentFailuresRemaining > 0) {
       this.intentFailuresRemaining -= 1;
       throw new Error("fixture intent preview failure");
@@ -116,15 +125,26 @@ export class FakeRuntime {
         source: "model",
       };
     }
-    return {
-      schemaVersion: "voxloom.intake-decision.v1",
-      status: "ready",
-      route: "coding_task",
-      confidence: this.intentPreview.confidence,
-      requiresWrite: this.intentPreview.requiresWrite,
-      brief: this.preparationResult.brief,
-      source: "model",
-    };
+    const brief = this.preparationResult.brief;
+    return brief.schemaVersion === "voxloom.coding-task-brief.v2"
+      ? {
+          schemaVersion: "voxloom.intake-decision.v2",
+          status: "ready",
+          route: "coding_task",
+          confidence: this.intentPreview.confidence,
+          requiresWrite: this.intentPreview.requiresWrite,
+          brief,
+          source: "model",
+        }
+      : {
+          schemaVersion: "voxloom.intake-decision.v1",
+          status: "ready",
+          route: "coding_task",
+          confidence: this.intentPreview.confidence,
+          requiresWrite: this.intentPreview.requiresWrite,
+          brief,
+          source: "model",
+        };
   }
 
   async analyzeKnowledge(input: KnowledgeAnalysisInput): Promise<KnowledgeObservation | null> {

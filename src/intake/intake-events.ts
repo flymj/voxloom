@@ -12,6 +12,7 @@ import {
 
 export const INTAKE_EVENT_TYPES = new Set([
   "IntakeDecisionRecorded",
+  "IntakeDecisionDeferred",
   "IntakeDecisionFailed",
   "IntakeDecisionReplayed",
 ] as const);
@@ -29,6 +30,15 @@ export interface IntakeDecisionRecordedV1 {
 export interface IntakeDecisionFailedV1 {
   inboxId: string;
   failureClass: IntakeFailureClass;
+  modelId: string;
+  latencyMs: number;
+  recordedAt: number;
+}
+
+export interface IntakeDecisionDeferredV1 {
+  inboxId: string;
+  failureClass: "timeout" | "runtime_failed";
+  inboxAttemptNumber: number;
   modelId: string;
   latencyMs: number;
   recordedAt: number;
@@ -146,6 +156,28 @@ function failedPayload(event: DomainEventEnvelope): IntakeDecisionFailedV1 {
   };
 }
 
+function deferredPayload(event: DomainEventEnvelope): IntakeDecisionDeferredV1 {
+  const payload = objectPayload(event);
+  const failureClass = requiredText(
+    payload["failureClass"],
+    "intake deferred failure class",
+  );
+  if (failureClass !== "timeout" && failureClass !== "runtime_failed") {
+    throw new Error("intake deferred failure class is invalid");
+  }
+  return {
+    inboxId: requiredText(payload["inboxId"], "intake inbox id"),
+    failureClass,
+    inboxAttemptNumber: positiveInteger(
+      payload["inboxAttemptNumber"],
+      "inbox attempt number",
+    ),
+    modelId: requiredText(payload["modelId"], "intake model id"),
+    latencyMs: nonnegativeInteger(payload["latencyMs"], "intake latency"),
+    recordedAt: nonnegativeInteger(payload["recordedAt"], "intake recorded time"),
+  };
+}
+
 function replayedPayload(event: DomainEventEnvelope): IntakeDecisionReplayedV1 {
   const payload = objectPayload(event);
   return {
@@ -236,6 +268,10 @@ export const intakeEventProjector: EventProjector = {
       );
       return;
     }
+    if (event.eventType === "IntakeDecisionDeferred") {
+      deferredPayload(event);
+      return;
+    }
     const payload = replayedPayload(event);
     const updated = database.query(
       `UPDATE intake_decisions SET replay_count=replay_count+1,last_replayed_at=?
@@ -280,6 +316,16 @@ export interface RecordIntakeFailureInput {
   correlationId: string;
   agentId: string;
   failureClass: IntakeFailureClass;
+  modelId: string;
+  latencyMs: number;
+}
+
+export interface RecordIntakeDeferredInput {
+  inboxId: string;
+  correlationId: string;
+  agentId: string;
+  failureClass: "timeout" | "runtime_failed";
+  inboxAttemptNumber: number;
   modelId: string;
   latencyMs: number;
 }
@@ -365,6 +411,63 @@ export class IntakeDecisionCommandService {
     return this.#appendTerminal(input, "IntakeDecisionFailed", payload);
   }
 
+  recordDeferred(input: RecordIntakeDeferredInput): { replayed: boolean } {
+    const attempt = positiveInteger(input.inboxAttemptNumber, "inbox attempt number");
+    const commandId = `intake-deferred:${input.inboxId}:${attempt}`;
+    const existingCommand = this.workspace.domainEvents().readCommand(commandId);
+    if (existingCommand.length > 0) {
+      const existing = existingCommand.find((event) =>
+        event.eventType === "IntakeDecisionDeferred"
+      );
+      if (existing === undefined) throw new Error("domain command idempotency collision");
+      const payload = deferredPayload(existing);
+      if (
+        payload.inboxId !== requiredText(input.inboxId, "intake inbox id") ||
+        payload.failureClass !== input.failureClass ||
+        payload.inboxAttemptNumber !== attempt ||
+        payload.modelId !== requiredText(input.modelId, "intake model id") ||
+        payload.latencyMs !== nonnegativeInteger(input.latencyMs, "intake latency")
+      ) throw new Error("domain command idempotency collision");
+      return { replayed: true };
+    }
+    if (this.resolveRecorded(input.inboxId) !== null) {
+      throw new Error("intake deferral cannot follow a terminal decision");
+    }
+    const aggregateId = `intake:${requiredText(input.inboxId, "intake inbox id")}`;
+    const aggregate = this.workspace.domainEvents().readAggregate("intake", aggregateId);
+    const payload: IntakeDecisionDeferredV1 = {
+      inboxId: input.inboxId,
+      failureClass: input.failureClass,
+      inboxAttemptNumber: attempt,
+      modelId: requiredText(input.modelId, "intake model id"),
+      latencyMs: nonnegativeInteger(input.latencyMs, "intake latency"),
+      recordedAt: nonnegativeInteger(this.#now(), "intake recorded time"),
+    };
+    const result = this.workspace.domainEvents().appendCommand({
+      commandId,
+      correlationId: requiredText(input.correlationId, "intake correlation id"),
+      appends: [{
+        aggregateType: "intake",
+        aggregateId,
+        expectedSequence: aggregate.length,
+        events: [{
+          eventId: `${aggregateId}:deferred:${attempt}`,
+          eventType: "IntakeDecisionDeferred",
+          eventSchemaVersion: 1,
+          occurredAt: payload.recordedAt,
+          actor: { kind: "agent", id: requiredText(input.agentId, "intake agent id") },
+          causationEventId: aggregate.at(-1)?.eventId ?? null,
+          payload,
+        }],
+      }],
+      result: { inboxId: payload.inboxId, inboxAttemptNumber: attempt },
+    }, (events) => this.workspace.projectionRunner().applyInline(
+      intakeEventProjector,
+      events,
+    ));
+    return { replayed: result.replayed };
+  }
+
   recordReplay(input: RecordIntakeReplayInput): {
     replayed: boolean;
     record: IntakeDecisionRecord;
@@ -422,20 +525,21 @@ export class IntakeDecisionCommandService {
     payload: IntakeDecisionRecordedV1 | IntakeDecisionFailedV1,
   ): { replayed: boolean; record: IntakeDecisionRecord } {
     const aggregateId = `intake:${payload.inboxId}`;
+    const aggregate = this.workspace.domainEvents().readAggregate("intake", aggregateId);
     const result = this.workspace.domainEvents().appendCommand({
       commandId: `intake-decision:${payload.inboxId}`,
       correlationId: requiredText(input.correlationId, "intake correlation id"),
       appends: [{
         aggregateType: "intake",
         aggregateId,
-        expectedSequence: 0,
+        expectedSequence: aggregate.length,
         events: [{
           eventId: `${aggregateId}:terminal`,
           eventType,
           eventSchemaVersion: 1,
           occurredAt: payload.recordedAt,
           actor: { kind: "agent", id: requiredText(input.agentId, "intake agent id") },
-          causationEventId: null,
+          causationEventId: aggregate.at(-1)?.eventId ?? null,
           payload,
         }],
       }],

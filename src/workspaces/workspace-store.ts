@@ -3824,7 +3824,8 @@ export class WorkspaceStore {
         const parsed = JSON.parse(row.task_brief_json) as Partial<
           CodingTaskRecord["taskBrief"]
         >;
-        return parsed.schemaVersion === "voxloom.coding-task-brief.v1"
+        return parsed.schemaVersion === "voxloom.coding-task-brief.v1" ||
+            parsed.schemaVersion === "voxloom.coding-task-brief.v2"
           ? (parsed as CodingTaskRecord["taskBrief"])
           : {
               schemaVersion: "voxloom.coding-task-brief.v1",

@@ -193,10 +193,12 @@ test("capability routing admits coding-only work before acknowledging it", async
   fixture.runtime.preparationResult = {
     status: "ready",
     brief: {
-      schemaVersion: "voxloom.coding-task-brief.v1",
+      schemaVersion: "voxloom.coding-task-brief.v2",
       intention: "修改 README 并运行测试",
       steps: ["检查 README 和项目约定", "完成修改并运行测试"],
       deliverables: ["Commit"],
+      assumptions: ["默认使用当前检出版本"],
+      userVisibleScope: "在绑定编程空间内修改 README 并运行相关测试",
       source: "model",
     },
   };
@@ -231,6 +233,8 @@ test("capability routing admits coding-only work before acknowledging it", async
     "",
     "我的理解：修改 README 并运行测试",
     "",
+    "默认假设：默认使用当前检出版本",
+    "",
     "任务拆分：",
     "1. 检查 README 和项目约定",
     "2. 完成修改并运行测试",
@@ -241,6 +245,15 @@ test("capability routing admits coding-only work before acknowledging it", async
   const attempt = fixture.workspaceManager
     .open(installation)
     .listCodingTaskAttempts(tasks[0]!.taskId)[0]!;
+  expect(
+    fixture.workspaceManager
+      .open(installation)
+      .getCodingTaskSpec(attempt.taskSpecId)?.constraints,
+  ).toEqual([
+    "在绑定编程空间内修改 README 并运行相关测试",
+    "默认假设：默认使用当前检出版本",
+    "直接在绑定仓库中串行进行受控写入。",
+  ]);
   expect(
     fixture.workspaceManager
       .open(installation)
@@ -966,7 +979,7 @@ test("a finalized background ACK does not depend on reaction state", async () =>
   ).toMatchObject({ status: "queued" });
 });
 
-test("low-confidence intake fails closed before task admission", async () => {
+test("a valid medium-confidence read-only intake is admitted without clarification", async () => {
   const fixture = makeDispatchFixture();
   const installation = fixture.bind(
     "group-a",
@@ -976,20 +989,259 @@ test("low-confidence intake fails closed before task admission", async () => {
   );
   fixture.runtime.intentPreview = {
     selectedCapability: "coding",
-    intent: "change",
-    workflow: "implementation",
-    confidence: 0.79,
-    requiresWrite: true,
+    intent: "inspect repository",
+    workflow: "analysis",
+    confidence: 0.42,
+    requiresWrite: false,
   };
-  fixture.acceptMention("group-a", "event-low-confidence", "这个好像有点问题");
+  fixture.acceptMention("group-a", "event-low-confidence", "看看这个实现有没有问题");
 
   await new Dispatcher(fixture.dependencies).tick(1_000);
 
   expect(fixture.runtime.intakeCalls).toHaveLength(1);
   expect(
     fixture.workspaceManager.open(installation).listCodingTasks(),
-  ).toHaveLength(0);
-  expect(fixture.channel.sent[0]?.message.text).toContain("没有顺利完成任务判断");
+  ).toHaveLength(1);
+  expect(fixture.channel.sent[0]?.message.text).toContain("已交给后台 Coding Agent");
+});
+
+test("model write advice cannot widen explanation or inspection requests", async () => {
+  const requests = [
+    "先解释一下这个模块怎么实现的",
+    "看一下当前代码的架构",
+    "我想理解实现和调用关系",
+  ];
+
+  for (const [index, request] of requests.entries()) {
+    const fixture = makeDispatchFixture();
+    const installation = fixture.bind(
+      `read-only-${index}`,
+      "Repository Expert",
+      "Explain from source",
+      { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+    );
+    fixture.runtime.intentPreview = {
+      selectedCapability: "coding",
+      intent: "inspect repository",
+      workflow: "analysis",
+      confidence: 0.42,
+      requiresWrite: true,
+    };
+    fixture.runtime.preparationResult = {
+      status: "ready",
+      brief: {
+        schemaVersion: "voxloom.coding-task-brief.v1",
+        intention: "解释当前实现",
+        steps: ["定位实现边界", "整理调用关系"],
+        deliverables: ["Commit"],
+        source: "model",
+      },
+    };
+    fixture.acceptMention(`read-only-${index}`, `event-read-only-${index}`, request);
+
+    await new Dispatcher(fixture.dependencies).tick(1_000);
+
+    const store = fixture.workspaceManager.open(installation);
+    const task = store.listCodingTasks()[0]!;
+    const attempt = store.listCodingTaskAttempts(task.taskId)[0]!;
+    expect(task.authoritySnapshot.requiresWrite).toBe(false);
+    expect(store.getCodingTaskSpec(attempt.taskSpecId)).toMatchObject({
+      constraints: ["只读检查代码，不修改工作区。"],
+      requestedOutputs: ["answer"],
+    });
+  }
+});
+
+test("mentions of write effects are not treated as write authorization", async () => {
+  const requests = [
+    "Explain how git push works",
+    "Why did deploy fail?",
+    "解释一下怎么部署最新版本",
+    "为什么发布失败了？",
+    "更新日志有哪些？",
+    "更新了什么？",
+    "部署版本是什么？",
+  ];
+
+  for (const [index, request] of requests.entries()) {
+    const fixture = makeDispatchFixture();
+    const installation = fixture.bind(
+      `effect-question-${index}`,
+      "Repository Expert",
+      "Explain from source",
+      { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+    );
+    fixture.runtime.intentPreview = {
+      selectedCapability: "coding",
+      intent: "inspect repository behavior",
+      workflow: "analysis",
+      confidence: 0.91,
+      requiresWrite: true,
+    };
+    fixture.acceptMention(
+      `effect-question-${index}`,
+      `event-effect-question-${index}`,
+      request,
+    );
+
+    await new Dispatcher(fixture.dependencies).tick(1_000);
+
+    const task = fixture.workspaceManager
+      .open(installation)
+      .listCodingTasks()[0]!;
+    expect(task.authoritySnapshot.requiresWrite).toBe(false);
+  }
+});
+
+test("explicit effect requests retain controlled write authority", async () => {
+  const requests = [
+    "Please push the current branch",
+    "Deploy the latest version to staging",
+    "帮我把最新版本部署到测试环境",
+    "把登录重试加上",
+    "给 README 增加部署说明",
+    "提交并推送这些改动",
+    "不改业务代码，只更新配置",
+  ];
+
+  for (const [index, request] of requests.entries()) {
+    const fixture = makeDispatchFixture();
+    const installation = fixture.bind(
+      `effect-command-${index}`,
+      "Builder",
+      "Build and verify",
+      { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+    );
+    fixture.runtime.intentPreview = {
+      selectedCapability: "coding",
+      intent: "change repository",
+      workflow: "implementation",
+      confidence: 0.98,
+      requiresWrite: true,
+    };
+    fixture.acceptMention(
+      `effect-command-${index}`,
+      `event-effect-command-${index}`,
+      request,
+    );
+
+    await new Dispatcher(fixture.dependencies).tick(1_000);
+
+    const task = fixture.workspaceManager
+      .open(installation)
+      .listCodingTasks()[0]!;
+    expect(task.authoritySnapshot.requiresWrite).toBe(true);
+  }
+});
+
+test("intake output cannot expose the internal model routing identity", async () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind(
+    "model-id-redaction",
+    "Repository Expert",
+    "Explain from source",
+    { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+  );
+  fixture.runtime.intentPreview = {
+    selectedCapability: "coding",
+    intent: "inspect repository",
+    workflow: "analysis",
+    confidence: 0.9,
+    requiresWrite: false,
+  };
+  fixture.runtime.preparationResult = {
+    status: "ready",
+    brief: {
+      schemaVersion: "voxloom.coding-task-brief.v1",
+      intention: "让 fixture:model 检查当前实现",
+      steps: ["由 fixture:model 定位边界", "整理结论"],
+      deliverables: [],
+      source: "model",
+    },
+  };
+  fixture.acceptMention(
+    "model-id-redaction",
+    "event-model-id-redaction",
+    "检查当前实现",
+  );
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  const task = fixture.workspaceManager.open(installation).listCodingTasks()[0]!;
+  expect(task.taskBrief.intention).not.toContain("fixture:model");
+  expect(fixture.channel.sent[0]?.message.text).not.toContain("fixture:model");
+});
+
+test("a timed-out intake remains retryable and later admits exactly one task", async () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind(
+    "group-a",
+    "Builder",
+    "Build and verify",
+    { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+  );
+  fixture.runtime.intentPreview = {
+    selectedCapability: "coding",
+    intent: "inspect release history",
+    workflow: "analysis",
+    confidence: 0.9,
+    requiresWrite: false,
+  };
+  fixture.runtime.preparationResult = {
+    status: "ready",
+    brief: {
+      schemaVersion: "voxloom.coding-task-brief.v2",
+      intention: "整理最近版本的 release notes",
+      steps: ["核对最近版本记录", "按功能、改进和修复整理结果"],
+      deliverables: ["release notes"],
+      assumptions: ["先检查最近 7 天，没有发布则回退到最近正式版本"],
+      userVisibleScope: "只读查看当前检出版本的发布与提交记录",
+      source: "model",
+    },
+  };
+  let release!: () => void;
+  fixture.runtime.intakeGate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const inboxId = fixture.acceptMention(
+    "group-a",
+    "event-intake-timeout",
+    "整理最近版本的 release notes",
+  );
+  const dispatcher = new Dispatcher({
+    ...fixture.dependencies,
+    codingBriefTimeoutMs: 1,
+    codingBriefSettlementMarginMs: 0,
+  });
+
+  await dispatcher.tick(1_000);
+
+  expect(fixture.registry.getInbox(inboxId)?.status).toBe("retry");
+  expect(fixture.channel.sent).toHaveLength(0);
+  expect(fixture.channel.reactions).toHaveLength(1);
+  expect(fixture.workspaceManager.open(installation).listCodingTasks())
+    .toHaveLength(0);
+  expect(fixture.workspaceManager.open(installation).domainEvents().readAggregate(
+    "intake",
+    `intake:${inboxId}`,
+  ).map((event) => event.eventType)).toEqual(["IntakeDecisionDeferred"]);
+
+  release();
+  fixture.runtime.intakeGate = null;
+  await dispatcher.tick(2_001);
+
+  expect(fixture.registry.getInbox(inboxId)?.status).toBe("completed");
+  expect(fixture.workspaceManager.open(installation).listCodingTasks())
+    .toHaveLength(1);
+  expect(fixture.channel.sent).toHaveLength(1);
+  expect(fixture.channel.sent[0]?.message.text).toContain("release notes");
+  expect(fixture.workspaceManager.open(installation).domainEvents().readAggregate(
+    "intake",
+    `intake:${inboxId}`,
+  ).map((event) => event.eventType)).toEqual([
+    "IntakeDecisionDeferred",
+    "IntakeDecisionRecorded",
+  ]);
 });
 
 test("capability routing asks for coding work when a coding-only Agent sees chat", async () => {
@@ -1609,7 +1861,7 @@ test("a CodingTask outcome is available to the main Agent when the user asks why
     .toHaveLength(2);
 });
 
-test("capability routing closes a failed intake visibly without write authority or task", async () => {
+test("capability routing retries a transient intake failure without asking the user to resend", async () => {
   const fixture = makeDispatchFixture();
   const installation = fixture.bind(
     "group-a",
@@ -1618,22 +1870,39 @@ test("capability routing closes a failed intake visibly without write authority 
     { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
   );
   fixture.runtime.intentFailuresRemaining = 1;
+  fixture.runtime.intentPreview = {
+    selectedCapability: "coding",
+    intent: "modify code",
+    workflow: "implementation",
+    confidence: 0.95,
+    requiresWrite: true,
+  };
   const inboxId = fixture.acceptMention("group-a", "event-a", "修改代码");
+  const dispatcher = new Dispatcher(fixture.dependencies);
 
-  await new Dispatcher(fixture.dependencies).tick(1_000);
+  await dispatcher.tick(1_000);
 
-  expect(fixture.registry.getInbox(inboxId)?.status).toBe("completed");
+  expect(fixture.registry.getInbox(inboxId)?.status).toBe("retry");
   expect(fixture.runtime.calls).toHaveLength(0);
-  expect(fixture.channel.sent[0]?.message.text).toContain("没有顺利完成任务判断");
+  expect(fixture.channel.sent).toHaveLength(0);
   expect(
     fixture.workspaceManager.open(installation).domainEvents().readAggregate(
       "intake",
       `intake:${inboxId}`,
     )[0],
-  ).toMatchObject({ eventType: "IntakeDecisionFailed" });
+  ).toMatchObject({ eventType: "IntakeDecisionDeferred" });
   expect(
     fixture.workspaceManager.open(installation).listCodingTasks(),
   ).toHaveLength(0);
+
+  await dispatcher.tick(2_001);
+
+  expect(fixture.registry.getInbox(inboxId)?.status).toBe("completed");
+  expect(fixture.channel.sent).toHaveLength(1);
+  expect(fixture.channel.sent[0]?.message.text).toContain("已交给后台 Coding Agent");
+  expect(
+    fixture.workspaceManager.open(installation).listCodingTasks(),
+  ).toHaveLength(1);
 });
 
 test("background coding execution leaves same-group and other-group chat responsive", async () => {
