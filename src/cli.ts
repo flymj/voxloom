@@ -78,6 +78,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] task list [--installation ID] [--state STATE] [--json]
   voxloom [--data-dir PATH] task show --task ID [--json]
   voxloom [--data-dir PATH] task cancel|retry --task ID --expected-revision N --attempt ID --expected-attempt-revision N [--json]
+  voxloom [--data-dir PATH] task retry-delivery --task ID --attempt ID --stage acceptance|terminal --expected-delivery-revision N [--json]
   voxloom [--data-dir PATH] task repair-summary --task ID --expected-revision N --summary TEXT [--json]
   voxloom [--data-dir PATH] coding projection verify --installation ID [--json]
   voxloom [--data-dir PATH] console [--port N] [--host ADDR]
@@ -1537,6 +1538,27 @@ async function taskCommand(
         required(options, "--task"),
         integer(options, "--expected-revision")!,
         required(options, "--summary"),
+      ),
+      json,
+    );
+  }
+  if (action === "retry-delivery") {
+    const options = parseOptions(args.slice(1), [
+      "--task",
+      "--attempt",
+      "--stage",
+      "--expected-delivery-revision",
+    ]);
+    const stage = required(options, "--stage");
+    if (stage !== "acceptance" && stage !== "terminal") {
+      throw new Error("--stage must be acceptance or terminal");
+    }
+    return success(
+      admin.retryTaskDelivery(
+        required(options, "--task"),
+        required(options, "--attempt"),
+        stage,
+        integer(options, "--expected-delivery-revision")!,
       ),
       json,
     );

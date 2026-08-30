@@ -377,8 +377,7 @@ export class DingTalkAdapter implements ChannelAdapter {
     const templateId = state.connection.streamingCardTemplateId;
     const preferText =
       templateId === null ||
-      !this.#finalizedCardsEnabled ||
-      input.presentation.kind === "text";
+      !this.#finalizedCardsEnabled;
     if (preferText) {
       const message = input.presentation.kind === "text"
         ? { format: input.presentation.format, text: input.presentation.text }

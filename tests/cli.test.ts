@@ -8,6 +8,10 @@ import { AppHost, serveApp } from "../src/app.ts";
 import { AERIE_CODING_RESULT_V1_DIGEST } from "../src/aerie/coding-result-contract.ts";
 import { runCli } from "../src/cli.ts";
 import { CodingTaskService } from "../src/coding/task-service.ts";
+import { CodingDeliveryCommandService } from "../src/coding/delivery-command-service.ts";
+import { CodingTaskOutboxReconciler } from "../src/coding/task-outbox-reconciler.ts";
+import { codingEventProjector } from "../src/coding/coding-projection.ts";
+import { ChannelSendError } from "../src/channels/contracts.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { DynamicKnowledgeService } from "../src/knowledge/dynamic-service.ts";
 import { Registry } from "../src/storage/registry.ts";
@@ -914,6 +918,109 @@ test("cancels with revision checks and retries only a failed task as a new attem
     workspaces.close();
     registry.close();
   }
+});
+
+test("retries one dead-letter task delivery through an auditable recovery event", async () => {
+  const value = codingTaskCliFixture();
+  const paths = resolvePaths(value.dataDir);
+  const registry = Registry.open(paths.registryDb);
+  const workspaces = new WorkspaceManager(paths.workspacesDir);
+  const installation = registry.getInstallation(value.installationId)!;
+  const store = workspaces.open(installation);
+  const deliveryId = `${value.attemptId}:delivery:acceptance`;
+  const projectedDelivery = store.getCodingTaskDelivery(deliveryId)!;
+  const logicalTask = store.getLogicalCodingTask(value.taskId)!;
+  store.domainEvents().appendCommand({
+    commandId: "fixture-acceptance-request",
+    correlationId: value.taskId,
+    appends: [{
+      aggregateType: "coding_delivery",
+      aggregateId: deliveryId,
+      expectedSequence: 0,
+      events: [{
+        eventId: "fixture-acceptance-request:event",
+        eventType: "AcceptanceDeliveryRequested",
+        eventSchemaVersion: 1,
+        occurredAt: 20,
+        actor: { kind: "operator", id: "fixture" },
+        causationEventId: null,
+        payload: {
+          delivery: {
+            deliveryId,
+            attemptId: value.attemptId,
+            resultId: null,
+            terminalStatus: null,
+            stage: "acceptance",
+            channel: "dingtalk",
+            targetConversationId: logicalTask.conversationId,
+            sourceTransportMessageId: "task-message",
+            providerIdempotencyKey: deliveryId,
+            presentation: {
+              kind: "text",
+              format: "text",
+              text: projectedDelivery.content,
+            },
+            contentDigest: projectedDelivery.contentDigest,
+            createdAt: projectedDelivery.createdAt,
+          },
+        },
+      }],
+    }],
+    result: { deliveryId },
+  });
+  store.projectionRunner().catchUp(codingEventProjector);
+  new CodingTaskOutboxReconciler({ registry, workspaces })
+    .reconcileInstallation(installation, 35);
+  await new CodingDeliveryCommandService({
+    registry,
+    workspaces,
+    channels: {
+      health: () => ({ state: "ready", detail: "", updatedAt: 40 }),
+      capabilities: () => ({
+        reaction: false,
+        streamingMessage: true,
+        directSend: true,
+        nativeReply: false,
+        finalizedResultCard: true,
+        feedbackActions: true,
+        templateRevision: "template-1",
+        templateDigest: "sha256:template",
+      }),
+      sendFinalized: async () => {
+        throw new ChannelSendError("permanent", "fixture permanent failure");
+      },
+    },
+    workerId: "delivery-fixture",
+    leaseMs: 1_000,
+    maxAttempts: 1,
+  }).deliverNow(deliveryId, 40);
+  const deadLetter = store.getCodingTaskDelivery(deliveryId)!;
+  expect(deadLetter.state).toBe("dead_letter");
+  workspaces.close();
+  registry.close();
+
+  const recovered = await runCli([
+    "--data-dir", value.dataDir,
+    "task", "retry-delivery",
+    "--task", value.taskId,
+    "--attempt", value.attemptId,
+    "--stage", "acceptance",
+    "--expected-delivery-revision", String(deadLetter.revision),
+    "--json",
+  ]);
+  expect(recovered.code).toBe(0);
+  expect(JSON.parse(recovered.stdout)).toMatchObject({
+    deliveryId,
+    state: "pending",
+    attemptCount: 0,
+  });
+
+  const reopenedRegistry = Registry.open(paths.registryDb);
+  expect(reopenedRegistry.getCodingDeliverySchedule(deliveryId)).toMatchObject({
+    status: "pending",
+    attemptCount: 0,
+  });
+  reopenedRegistry.close();
 });
 
 test("repairs one historical task public summary through an explicit revision check", async () => {

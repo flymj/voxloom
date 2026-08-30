@@ -50,6 +50,8 @@ import {
 import { KnowledgeRetriever } from "../knowledge/retriever.ts";
 import { CodingTelemetryProjection } from "../coding/coding-telemetry.ts";
 import { codingEventProjector } from "../coding/coding-projection.ts";
+import { requestCodingDeliveryRecovery } from "../coding/delivery-recovery.ts";
+import { CodingTaskOutboxReconciler } from "../coding/task-outbox-reconciler.ts";
 
 const TASK_STATES = new Set<CodingTaskStatus>([
   "queued",
@@ -1070,6 +1072,47 @@ export class AdminService {
         now,
       }),
       () => this.#taskContext(taskId).task.revision,
+    );
+  }
+
+  retryTaskDelivery(
+    taskId: string,
+    attemptId: string,
+    stage: "acceptance" | "terminal",
+    expectedDeliveryRevision: number,
+    now = Date.now(),
+  ) {
+    const context = this.#taskContext(taskId);
+    return revisionChecked(
+      () => {
+        requestCodingDeliveryRecovery(context.store, {
+          taskId,
+          attemptId,
+          stage,
+          expectedDeliveryRevision,
+          actorId: "voxloom-admin",
+          now,
+        });
+        new CodingTaskOutboxReconciler({
+          registry: this.#registry,
+          workspaces: this.#workspaces,
+        }).reconcileInstallation(context.installation, now);
+        return context.store.listCodingTaskDeliveries(attemptId).find((item) =>
+          stage === "acceptance"
+            ? item.kind === "acceptance"
+            : item.kind !== "acceptance"
+        )!;
+      },
+      () => {
+        const delivery = this.#taskContext(taskId).store
+          .listCodingTaskDeliveries(attemptId)
+          .find((item) =>
+            stage === "acceptance"
+              ? item.kind === "acceptance"
+              : item.kind !== "acceptance"
+          );
+        return delivery?.revision ?? expectedDeliveryRevision;
+      },
     );
   }
 

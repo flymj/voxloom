@@ -957,6 +957,62 @@ test("sends plain finalized notifications as text even when a card template is c
   expect(cardCalls).toBe(0);
 });
 
+test("uses the verified finalized card for plain task acknowledgements", async () => {
+  const client = new FakeStreamClient();
+  const cards: unknown[] = [];
+  let directCalls = 0;
+  const adapter = new DingTalkAdapter({
+    credentials: {
+      getDingTalkSecret: () => ({ value: "client-secret", generation: 1 }),
+    },
+    acceptInbound: async () => ({ inboxId: "inbox", duplicate: false }),
+    openApi: fakeOpenApi({
+      sendDirect: async () => {
+        directCalls += 1;
+        return "unexpected-direct";
+      },
+      sendFinalizedCard: async (input) => {
+        cards.push(input);
+        return input.responseId;
+      },
+    }),
+    clientFactory: () => client,
+    accessTokenFetcher: defaultTokenFetcher,
+    finalizedCardsEnabled: true,
+  });
+  await adapter.connect({ ...connection, streamingCardTemplateId: "template-1" });
+
+  const receipt = await adapter.sendFinalized({
+    target: {
+      connectionId: "c1",
+      conversationId: "cid-direct-1",
+      conversationKind: "direct",
+      senderId: "staff-1",
+      inboundTransportEventId: "source-message-1",
+    },
+    idempotencyKey: "delivery-ack-1",
+    replyToMessageId: "source-message-1",
+    presentation: {
+      kind: "text",
+      format: "markdown",
+      text: "收到，任务已经进入后台。",
+    },
+  });
+
+  expect(receipt).toEqual({
+    providerMessageId: "delivery-ack-1",
+    mode: "proactive",
+  });
+  expect(directCalls).toBe(0);
+  expect(cards).toEqual([expect.objectContaining({
+    responseId: "delivery-ack-1",
+    presentation: expect.objectContaining({
+      kind: "text",
+      text: "收到，任务已经进入后台。",
+    }),
+  })]);
+});
+
 test("keeps finalized result cards disabled until their template is verified", async () => {
   const client = new FakeStreamClient();
   const direct: unknown[] = [];

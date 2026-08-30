@@ -358,6 +358,7 @@ export class AppHost {
       };
       const adapterOptions = {
         credentials,
+        finalizedCardsEnabled: true,
         acceptInbound: async (event: Parameters<Registry["acceptEvent"]>[0]) => {
           const accepted = registry.acceptEvent(event);
           return { inboxId: accepted.inboxId, duplicate: !accepted.inserted };

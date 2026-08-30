@@ -124,7 +124,7 @@ export interface CodingDeliveryRecoveryRequestedV1 {
   deliveryId: string;
   attemptId: string;
   availableAt: number;
-  reasonCode: "projection_registry_divergence";
+  reasonCode: "projection_registry_divergence" | "operator_retry";
   recoveredAt: number;
 }
 
