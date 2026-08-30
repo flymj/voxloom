@@ -42,7 +42,7 @@ bunx bun@${BUN_VERSION} run typecheck
 bunx bun@${BUN_VERSION} run compile
 EOF
 
-info "step 4/6 — stop both readers, back up the registry, and atomically restart"
+info "step 4/6 — stop readers, back up state, gate the candidate, and atomically restart"
 ssh ${SSH_OPTS} "${REMOTE_USER}@${REMOTE_HOST}" bash -s <<EOF
 set -euo pipefail
 export PATH="\$HOME/.bun/bin:\$PATH"
@@ -93,6 +93,32 @@ for path in "${REMOTE_DATA_DIR}"/registry.sqlite*; do
   test -e "\$path" || continue
   cp -a "\$path" "\$backup_dir/"
 done
+mkdir -p "\$backup_dir/workspaces"
+if test -d "${REMOTE_DATA_DIR}/workspaces"; then
+  while IFS= read -r -d '' workspace_db; do
+    relative="\${workspace_db#${REMOTE_DATA_DIR}/workspaces/}"
+    target_dir="\$backup_dir/workspaces/\$(dirname "\$relative")"
+    mkdir -p "\$target_dir"
+    cp -a "\$workspace_db" "\$target_dir/"
+  done < <(find "${REMOTE_DATA_DIR}/workspaces" -type f -name 'workspace.sqlite*' -print0)
+fi
+projection_report="\$(cd "${REMOTE_DIR}" && bunx bun@${BUN_VERSION} scripts/coding-projection-verify.ts --data-dir "${REMOTE_DATA_DIR}" --json)"
+printf '%s' "\$projection_report" | bunx bun@${BUN_VERSION} -e '
+  const report = JSON.parse(await Bun.stdin.text());
+  if (report.schemaVersion !== "voxloom.coding-projection-release-gate.v1") throw new Error("coding projection gate schema mismatch");
+  if (report.matches !== true) throw new Error("coding projection gate failed");
+  if ((report.reports || []).some((item) => item.lag !== 0 || item.matches !== true)) throw new Error("coding projection lag or divergence remains");
+'
+candidate_report="\$("${REMOTE_BIN}.next" --data-dir "${REMOTE_DATA_DIR}" doctor --json || true)"
+printf '%s' "\$candidate_report" | bunx bun@${BUN_VERSION} -e '
+  const report = JSON.parse(await Bun.stdin.text());
+  const release = report.codingProtocolRelease;
+  if (release?.eventSchemaSupport !== "ready") throw new Error("candidate does not support stored coding events");
+  if (release?.projection?.lag !== 0 || release?.projection?.divergenceCount !== 0) throw new Error("candidate projection gate failed");
+  if (release?.legacySenderState !== "disabled_for_protocol_v3") throw new Error("legacy coding sender is still active for protocol v3");
+  if (release?.providerPresentationCapability !== "verified") throw new Error("provider presentation capability is not verified");
+  if (release?.aerieContractCompatible !== true) throw new Error("Aerie result contract is incompatible");
+'
 mv -f "${REMOTE_BIN}.next" "${REMOTE_BIN}"
 binary_replaced=1
 mv -f "${REMOTE_AERIE_BIN}.next" "${REMOTE_AERIE_BIN}"
@@ -140,6 +166,12 @@ printf '%s' "\$report" | EXPECTED_VOXLOOM="\$expected_voxloom" EXPECTED_RUNTIME=
   if (coding?.kind !== "aerie" || coding?.status !== "ready") throw new Error("Aerie executor is not ready");
   if (!String(coding.runtimeBuildId || "").startsWith("git:" + process.env.EXPECTED_RUNTIME + ":")) throw new Error("Aerie Runtime revision mismatch");
   if (coding.pathFirewall !== "passed" || (coding.issues?.length ?? 0) !== 0) throw new Error("Aerie readiness gate failed");
+  const release = report.codingProtocolRelease;
+  if (release?.eventSchemaSupport !== "ready") throw new Error("coding event schema gate failed");
+  if (release?.projection?.lag !== 0 || release?.projection?.divergenceCount !== 0) throw new Error("coding projection gate failed");
+  if (release?.legacySenderState !== "disabled_for_protocol_v3") throw new Error("legacy protocol-v3 sender gate failed");
+  if (release?.providerPresentationCapability !== "verified") throw new Error("provider presentation gate failed");
+  if (release?.aerieContractCompatible !== true) throw new Error("Aerie contract gate failed");
 '
 registry_identity=""
 for unit in voxloom.service voxloom-console.service; do

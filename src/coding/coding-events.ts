@@ -44,6 +44,7 @@ export interface CodingAttemptCreatedV1 {
   taskSpec: CodingTaskSpec;
   initialInput: CodingAttemptInput;
   references: CodingTaskReference[];
+  migrationGaps?: string[];
 }
 
 export interface CodingAttemptQueuedV1 {

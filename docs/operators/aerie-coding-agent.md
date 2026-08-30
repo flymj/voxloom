@@ -64,8 +64,10 @@ counts, not executable, data, repository, or worktree paths.
 
 ## 4. Route and control work
 
-All repository-aware questions and changes become durable coding tasks. The
-Agent's `codingExecutionMode` selects presentation:
+All repository-aware questions and changes become durable coding tasks. A
+knowledge-only question remains foreground; the presence of a bound coding
+workspace does not by itself change that classification. Once the answer needs
+repository inspection, the Agent's `codingExecutionMode` selects presentation:
 
 - `background`: acknowledge the intention and task breakdown, release the
   conversation, then notify on attention or completion;
@@ -147,15 +149,35 @@ old VoxLoom and Aerie binaries until all in-flight tasks have settled.
 
 1. Install and hash Aerie.
 2. Configure its provider/model in the private data directory.
-3. Deploy VoxLoom and run doctor while coding admission is paused.
-4. Enable Aerie for new tasks only after readiness is green.
-5. Exercise one read-only task, one controlled-write task, waiting/resume,
+3. Back up the data directory, run the idempotent legacy event import, and
+   compare the live projection with a replay from position zero.
+4. Deploy VoxLoom and run doctor while coding admission is paused.
+5. Enable protocol v3 for one canary Agent only after readiness is green.
+6. Exercise one read-only task, one controlled-write task, waiting/resume,
    cancellation, restart recovery, and a path-leak canary.
+7. Collect `voxloom.coding-protocol-live.v1` receipts for DingTalk and Feishu,
+   then observe the canary for 24 hours with no unexplained lag, duplicates,
+   stranded attempts, or delivery dead letters before staged rollout.
 
-Workspace schema 11 migrates legacy `partial` rows deterministically: useful
+Workspace schema 14 migrates legacy `partial` rows deterministically: useful
 public output becomes `completed/with_gaps`, empty output becomes `failed`, and
-the old evidence remains auditable. Registry schema 22 converts the legacy
-schedule projection and removes `partial` from its CHECK constraint.
+the old evidence remains auditable. Registry schema 23 converts the legacy
+schedule projection and removes `partial` from its CHECK constraint. The event
+import uses `legacy-import:<taskId>` and deterministic attempt/result/delivery
+IDs; it preserves legacy rows and provider receipts.
+
+Before replacement, run:
+
+```bash
+bun run coding:projection:verify -- --data-dir /path/to/voxloom-data --json
+voxloom --data-dir /path/to/voxloom-data doctor --json
+```
+
+The projection gate must report `matches: true` with zero lag. Doctor must
+report compatible Aerie result contract, supported event schemas, zero
+projection divergence, `disabled_for_protocol_v3` legacy sender state, and a
+verified provider presentation capability. Restore the previous VoxLoom and
+Aerie binaries and the pre-import backup if a mandatory gate fails.
 
 Each attempt snapshots its executor kind and binary identity. Changing
 `VOXLOOM_CODING_EXECUTOR=runtime` rolls back new admission only; existing Aerie

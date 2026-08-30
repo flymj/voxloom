@@ -4430,6 +4430,18 @@ export class Registry {
     return row === null ? null : codingTaskMessageScheduleFromRow(row);
   }
 
+  disableLegacyCodingTaskMessageSchedules(taskId: string, now: number): number {
+    if (taskId.trim() === "" || !Number.isSafeInteger(now) || now < 0) {
+      throw new Error("legacy coding message schedule disable input is invalid");
+    }
+    const changed = this.db.query(
+      `UPDATE coding_task_message_schedule SET
+         status='failed',lease_owner=NULL,lease_until=NULL,updated_at=?
+       WHERE task_id=? AND status NOT IN ('completed','failed')`,
+    ).run(now, taskId);
+    return Number(changed.changes);
+  }
+
   claimCodingTaskMessage(
     owner: string,
     now: number,

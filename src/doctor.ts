@@ -15,6 +15,7 @@ import {
   inspectAerieReadiness,
   type AerieReadinessReport,
 } from "./aerie/readiness.ts";
+import { AERIE_CODING_RESULT_V1_DIGEST } from "./aerie/coding-result-contract.ts";
 export { inspectAerieReadiness } from "./aerie/readiness.ts";
 import type {
   ChannelAdapter,
@@ -31,6 +32,9 @@ import { Dispatcher } from "./dispatch/dispatcher.ts";
 import type { OutboundMessage } from "./domain.ts";
 import { CodingTaskService } from "./coding/task-service.ts";
 import { canonicalDigest } from "./coding/canonical-digest.ts";
+import { CODING_EVENT_TYPES } from "./coding/coding-events.ts";
+import { codingEventProjector } from "./coding/coding-projection.ts";
+import { verifyCodingProjection } from "./coding/coding-projection-verifier.ts";
 import { CodingTaskScheduler } from "./coding/task-scheduler.ts";
 import { TaskRunner, type CodingRuntimePort } from "./coding/task-runner.ts";
 import { IntegrationCoordinator } from "./coding/integration-coordinator.ts";
@@ -81,6 +85,22 @@ export interface CodingTaskDiagnostics {
   deadLetterDeliveries: DiagnosticIds;
 }
 
+export interface CodingProtocolReleaseDiagnostics {
+  eventSchemaSupport: "ready" | "failed";
+  unsupportedEventCount: number;
+  projection: {
+    latestPosition: number;
+    checkpointPosition: number;
+    lag: number;
+    divergenceCount: number;
+  };
+  legacySenderState: "disabled_for_protocol_v3" | "violation";
+  legacySenderViolationCount: number;
+  providerPresentationCapability: "verified" | "failed";
+  providerPresentationViolationCount: number;
+  aerieContractCompatible: boolean;
+}
+
 export interface DoctorReport {
   ok: boolean;
   binaryMode: string;
@@ -93,6 +113,7 @@ export interface DoctorReport {
   enabledConnections: number;
   workspaceSummary: WorkspaceSummary;
   codingTaskDiagnostics: CodingTaskDiagnostics;
+  codingProtocolRelease: CodingProtocolReleaseDiagnostics;
   codingExecutor: AerieReadinessReport;
   runtime: RuntimeIdentity | { unavailable: true };
   voxloomSourceRevision: string;
@@ -390,7 +411,7 @@ export function inspectCodingTaskDiagnostics(
     );
   }
   if (
-    diagnostics.workspaceSchemaVersions.some((version) => version !== 11)
+    diagnostics.workspaceSchemaVersions.some((version) => version !== 14)
   ) {
     issues.push(
       `unexpected workspace schemas ${diagnostics.workspaceSchemaVersions.join(",")}`,
@@ -412,6 +433,106 @@ export function inspectCodingTaskDiagnostics(
     if (set.count > 0) issues.push(`${label}: ${set.ids.join(",")}`);
   }
   return { diagnostics, issues };
+}
+
+export function inspectCodingProtocolRelease(
+  paths: VoxLoomPaths,
+  registry: Registry,
+): Omit<CodingProtocolReleaseDiagnostics, "aerieContractCompatible"> & {
+  issues: string[];
+} {
+  const manager = new WorkspaceManager(paths.workspacesDir);
+  let latestPosition = 0;
+  let checkpointPosition = 0;
+  let unsupportedEventCount = 0;
+  let divergenceCount = 0;
+  let legacySenderViolationCount = 0;
+  let providerPresentationViolationCount = 0;
+  try {
+    for (const installation of registry.listInstallations()) {
+      if (installation.enabled && installation.state === "active") {
+        const connection = registry.getConnection(installation.connectionId);
+        const presentationReady = connection !== null && connection.enabled &&
+          (installation.provider === "feishu" ||
+            (connection.streamingCardTemplateId?.trim() ?? "") !== "");
+        if (!presentationReady) providerPresentationViolationCount += 1;
+      }
+      const workspacePaths = resolveWorkspacePaths(
+        paths.workspacesDir,
+        installation.workspaceId,
+      );
+      if (!existsSync(workspacePaths.database)) continue;
+      const store = manager.open(installation);
+      store.projectionRunner().catchUp(codingEventProjector);
+      const latest = store.domainEvents().latestPosition();
+      const checkpoint = store.domainEvents().loadCheckpoint(codingEventProjector.name);
+      latestPosition += latest;
+      checkpointPosition += checkpoint?.globalPosition ?? 0;
+      if (!verifyCodingProjection(store).matches) divergenceCount += 1;
+      let position = 0;
+      while (true) {
+        const page = store.domainEvents().readAfter(position, 500);
+        if (page.length === 0) break;
+        unsupportedEventCount += page.filter((event) =>
+          event.eventSchemaVersion !== 1 ||
+          !CODING_EVENT_TYPES.has(event.eventType as never)
+        ).length;
+        position = page.at(-1)!.globalPosition;
+      }
+      for (const task of store.listLogicalCodingTasks()) {
+        const eventSourced = store.domainEvents().readAggregate(
+          "coding_task",
+          task.taskId,
+        ).some((event) => event.eventType === "CodingTaskAdmitted");
+        if (eventSourced) {
+          const liveLegacySchedules = [
+            "acceptance",
+            "completion_group",
+            "completion_direct",
+          ].filter((kind) => {
+            const schedule = registry.getCodingTaskMessageSchedule(
+              task.taskId,
+              kind as "acceptance" | "completion_group" | "completion_direct",
+            );
+            return schedule !== null &&
+              !["completed", "failed"].includes(schedule.status);
+          });
+          legacySenderViolationCount += liveLegacySchedules.length;
+        }
+      }
+    }
+  } finally {
+    manager.close();
+  }
+  const lag = Math.max(0, latestPosition - checkpointPosition);
+  const issues: string[] = [];
+  if (unsupportedEventCount > 0) {
+    issues.push("unsupported coding event schemas are present");
+  }
+  if (lag > 0) issues.push("coding event projection is behind the event log");
+  if (divergenceCount > 0) {
+    issues.push("coding event projection diverges from replay");
+  }
+  if (legacySenderViolationCount > 0) {
+    issues.push("legacy sender state exists for protocol-v3 tasks");
+  }
+  if (providerPresentationViolationCount > 0) {
+    issues.push("provider presentation capability is not verified");
+  }
+  return {
+    eventSchemaSupport: unsupportedEventCount === 0 ? "ready" : "failed",
+    unsupportedEventCount,
+    projection: { latestPosition, checkpointPosition, lag, divergenceCount },
+    legacySenderState: legacySenderViolationCount === 0
+      ? "disabled_for_protocol_v3"
+      : "violation",
+    legacySenderViolationCount,
+    providerPresentationCapability: providerPresentationViolationCount === 0
+      ? "verified"
+      : "failed",
+    providerPresentationViolationCount,
+    issues,
+  };
 }
 
 type DoctorLifecyclePhase = "reaction" | "stream-start" | "reaction-remove" | "stream-update" | "stream-final";
@@ -1948,8 +2069,18 @@ export async function runDoctor(
   issues.push(...workspaceInspection.issues);
   const codingTaskInspection = inspectCodingTaskDiagnostics(paths, registry);
   issues.push(...codingTaskInspection.issues);
+  const codingProtocolInspection = inspectCodingProtocolRelease(paths, registry);
+  issues.push(...codingProtocolInspection.issues);
   const codingExecutor = await inspectAerieReadiness(paths, registry);
   issues.push(...codingExecutor.issues);
+  const aerieContractCompatible = codingExecutor.kind !== "aerie" ||
+    codingExecutor.status === "unused" ||
+    (codingExecutor.status === "ready" &&
+      codingExecutor.codingResultContractDigest ===
+        AERIE_CODING_RESULT_V1_DIGEST);
+  if (!aerieContractCompatible) {
+    issues.push("Aerie coding result contract is incompatible");
+  }
   const diagnosticSecrets = connectionReadiness.redactionValues;
 
   let credentialFileMode = "not_created";
@@ -2095,6 +2226,19 @@ export async function runDoctor(
     enabledConnections: connectionReadiness.enabledConnections,
     workspaceSummary: workspaceInspection.summary,
     codingTaskDiagnostics: codingTaskInspection.diagnostics,
+    codingProtocolRelease: {
+      eventSchemaSupport: codingProtocolInspection.eventSchemaSupport,
+      unsupportedEventCount: codingProtocolInspection.unsupportedEventCount,
+      projection: codingProtocolInspection.projection,
+      legacySenderState: codingProtocolInspection.legacySenderState,
+      legacySenderViolationCount:
+        codingProtocolInspection.legacySenderViolationCount,
+      providerPresentationCapability:
+        codingProtocolInspection.providerPresentationCapability,
+      providerPresentationViolationCount:
+        codingProtocolInspection.providerPresentationViolationCount,
+      aerieContractCompatible,
+    },
     codingExecutor,
     runtime,
     voxloomSourceRevision: BUILD_INFO.voxloomSourceRevision,

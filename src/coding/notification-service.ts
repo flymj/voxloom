@@ -609,6 +609,19 @@ async function deliverClaimedCodingTaskMessage(options: {
   const store = workspaces.open(installation);
   const task = store.getCodingTask(schedule.taskId);
   let effect = store.getCodingTaskMessageEffect(schedule.taskId, schedule.kind);
+  const eventSourced = store.domainEvents().readAggregate(
+    "coding_task",
+    schedule.taskId,
+  ).some((event) => event.eventType === "CodingTaskAdmitted");
+  if (eventSourced) {
+    registry.completeCodingTaskMessageSchedule(
+      schedule.taskId,
+      schedule.kind,
+      "failed",
+      now,
+    );
+    return;
+  }
   if (task === null || effect === null || task.messageProtocolVersion !== 2) {
     registry.completeCodingTaskMessageSchedule(
       schedule.taskId,

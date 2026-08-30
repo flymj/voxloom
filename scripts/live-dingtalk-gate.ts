@@ -40,6 +40,9 @@ interface DirectProbe {
   runCount: number;
 }
 
+// This historical end-to-end gate remains available for regression coverage.
+// Release approval uses live-coding-protocol-gate.ts and its provider-neutral
+// voxloom.coding-protocol-live.v1 receipt.
 interface LiveReceipt {
   schemaVersion: "voxloom.dingtalk-live.v4";
   startedAt: string;

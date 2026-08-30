@@ -205,10 +205,10 @@ voxloom task list --installation INSTALLATION_ID --json
 voxloom task show --task TASK_ID --json
 ```
 
-Cancel or retry with the task's current revision. Retry is allowed for failed,
-waiting, and partial tasks. Waiting and partial tasks retain their Aerie
-session/run identity and resume explicitly; a failed task creates a new
-submission generation rather than replaying an old terminal result:
+Cancel or retry with the task's current task and attempt revisions. A failed
+or cancelled attempt is immutable; retry creates a new attempt with a fresh
+permission snapshot. Only an anchored reply to an active `waiting_user` card
+resumes that same attempt:
 
 ```bash
 voxloom task cancel --task TASK_ID --expected-revision REVISION --json
@@ -217,19 +217,25 @@ voxloom task retry --task TASK_ID --expected-revision REVISION --json
 
 ## 7. Completion notification behavior
 
-Terminal and attention notifications are independent from Aerie execution and code
-integration. New protocol-v2 background tasks deliver their acceptance before
-releasing completion effects. Group-originated work has independent group
-summary and direct-detail effects, so one delivery can retry without rerunning
-the task or suppressing the other. Direct-originated work has only its direct
-detail effect. Successful foreground execution finishes the source card and
-creates no duplicate completion effects; lease expiry or card failure switches
-the durable task to proactive recovery.
+Terminal and attention notifications are independent from Aerie execution and
+code integration. Protocol-v3 background tasks send one concise reply to the
+original question with the understood intention and task breakdown, then one
+finalized result reply after settlement. Each delivery has a stable provider
+idempotency key, so restart after a provider call cannot create a second visible
+message. Direct-originated work remains in that chat; group work remains
+attributed to the original sender.
 
-Waiting and partial results are attention states, not failures. Their message
-says the task can resume. Channel messages and main-Agent memory read only the
-task's public projection; raw execution output, errors, worktree receipts, and
-absolute repository paths remain private operator detail.
+`waiting_user` is an attention state. A useful executor partial is already a
+terminal `completed · with gaps` result; empty output is `failed`. Channel
+messages and main-Agent memory read only the public result projection. Raw
+execution output, errors, worktree receipts, and absolute repository paths
+remain private operator detail.
+
+Finalized result cards use the title area for a meaningful state such as
+“代码分析完成” or “代码修改完成”, the body for the result, and only 👍/👎 actions
+in the footer. Reactions and optional bounded comments are immutable feedback
+events linked to the delivery, attempt, and result. Positive result feedback
+may become a pending knowledge hint; it does not silently change the answer.
 
 Legacy protocol-v1 rows keep their previous direct-first notification and
 group fallback behavior. Migrations are forward-only and do not rewrite those
@@ -263,4 +269,7 @@ DingTalk or expose provider identities to Flyclaw Runtime.
 
 The local and compiled gates do not prove the provider behavior above. Keep
 real DingTalk callback, card, reaction, acceptance, group summary, and direct
-detail evidence as a separate redacted live acceptance receipt.
+detail evidence as a separate redacted live acceptance receipt. Run
+`bun run gate:coding:live -- --provider dingtalk --data-dir DATA --installation ID`
+and verify the original-reply relationship, meaningful title/body, and absence
+of a loading card.

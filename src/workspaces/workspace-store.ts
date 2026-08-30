@@ -3038,6 +3038,53 @@ export class WorkspaceStore {
       .all() as CodingTaskRow[]).map((row) => this.#codingTaskFromRow(row));
   }
 
+  /**
+   * Removes only the disposable compatibility projection for one legacy task.
+   * The legacy coding_tasks row and its audit tables remain the migration
+   * source of truth. The caller invokes this inside the atomic event-import
+   * command before applying the imported event stream.
+   */
+  replaceLegacyCodingProjection(taskId: string): void {
+    this.#assertOpen();
+    const task = this.#database.query(
+      "SELECT protocol_version FROM coding_tasks_v2 WHERE task_id=?",
+    ).get(taskId) as { protocol_version: number } | null;
+    if (task === null) return;
+    if (Number(task.protocol_version) === 3) {
+      throw new Error("event-sourced coding projection cannot be replaced by legacy import");
+    }
+    const attempts = (this.#database.query(
+      "SELECT attempt_id FROM coding_task_attempts WHERE task_id=? ORDER BY attempt_number",
+    ).all(taskId) as Array<{ attempt_id: string }>).map((row) => row.attempt_id);
+    if (attempts.length > 0) {
+      const placeholders = attempts.map(() => "?").join(",");
+      this.#database.query(
+        `DELETE FROM coding_delivery_schedule_outbox WHERE attempt_id IN (${placeholders})`,
+      ).run(...attempts);
+      this.#database.query(
+        `DELETE FROM coding_attempt_schedule_outbox WHERE attempt_id IN (${placeholders})`,
+      ).run(...attempts);
+      for (const table of [
+        "coding_waiting_prompts",
+        "coding_task_deliveries",
+        "coding_execution_runs",
+        "coding_attempt_inputs",
+        "coding_task_references",
+        "coding_task_results",
+        "coding_task_specs",
+        "coding_permission_snapshots",
+      ]) {
+        this.#database.query(
+          `DELETE FROM ${table} WHERE attempt_id IN (${placeholders})`,
+        ).run(...attempts);
+      }
+      this.#database.query(
+        `DELETE FROM coding_task_attempts WHERE attempt_id IN (${placeholders})`,
+      ).run(...attempts);
+    }
+    this.#database.query("DELETE FROM coding_tasks_v2 WHERE task_id=?").run(taskId);
+  }
+
   listRecoverableCodingTasks(): CodingTaskRecord[] {
     this.#assertOpen();
     return (this.#database

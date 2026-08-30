@@ -66,9 +66,10 @@ coding state remain separate.
 1. Open **Agents** and create a reusable definition.
 2. Keep **问答助手** for normal knowledge-backed help. Add **编程** only when
    the Agent should receive file, terminal, Git, and child-agent tools.
-   For write-required coding tasks, choose **后台执行（可继续聊天）** or
-   **当前会话执行（等待完成）**. This setting does not delay knowledge or
-   read-only repository answers.
+   Choose **后台执行（可继续聊天）** for repository reading and code changes,
+   or explicitly enable **当前会话执行（等待完成）** when an operator needs it.
+   Knowledge-only answers remain immediate; read-only repository inspection is
+   still a Coding Task and follows the selected execution mode.
 3. If coding is enabled, open **编程空间** and authorize an existing absolute
    repository directory.
 4. Open **渠道与会话**, choose **接入钉钉**, and enter the Client ID, Robot
@@ -108,11 +109,12 @@ durable background queue. Optional limits cover concurrent tasks, child agents
 per task, task and child runtimes, and tool calls. Empty limits use the Runtime
 default rather than inventing a console-only value.
 
-For a read-only repository question, VoxLoom queries the available knowledge
-and inspects the bound coding workspace concurrently. The foreground Agent
-then combines both internal evidence streams into one natural answer. Neither
-collector can grant write authority; requests that require changes enter the
-durable coding-task path and follow the Agent's selected execution mode.
+For a read-only repository question, VoxLoom admits an independently scheduled
+Coding Task with read-only authority. The main Agent immediately acknowledges
+the understood intention and breakdown, remains available for conversation,
+and later sends the finalized result. A bound workspace is not a knowledge
+base: a question that requires reading it is never treated as an immediate
+knowledge answer.
 
 ## Knowledge
 
@@ -145,11 +147,11 @@ those facts naturally instead of describing the retrieval process.
 ## Tasks and completion reminders
 
 The task overview contains aggregate counts only. Select an installation to
-see safe task IDs, states, revisions, digests, integration state, and reminder
-state. Open one exact task to view the recorded originator, original request,
-Runtime parent and child receipts, events, result, execution mode,
-completion-delivery disposition, message protocol, and each delivery effect's
-state. Effect content is not copied into overview cards.
+see safe task IDs, lifecycle, result quality, revisions, digests, integration,
+and delivery state. Open one exact task for the causal event timeline,
+projection checkpoint/lag, attempts, results, execution, feedback, and
+delivery. Execution completion and message delivery are displayed separately;
+`completed · with gaps` is never presented as a still-running partial task.
 
 Cancellation and retry are revision checked. A retry creates a new execution
 attempt and retains the prior receipts. When work reaches a terminal state,
