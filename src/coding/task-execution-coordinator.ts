@@ -83,7 +83,7 @@ export class CodingTaskExecutionCoordinator {
         attempt: durableAttempt,
         status: "cancelled",
         detail: "cancelled by the originating user",
-        completedAt: now(),
+        completedAt: owned.updatedAt,
       });
       return;
     }
