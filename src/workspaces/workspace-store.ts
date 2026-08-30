@@ -9,6 +9,21 @@ import { join } from "node:path";
 
 import { idSchema } from "../domain.ts";
 import type {
+  CodingAttemptInput,
+  CodingAttemptStatus,
+  CodingExecutionRun,
+  CodingPermissionSnapshot,
+  CodingTaskAttempt,
+  CodingTaskDelivery,
+  CodingTaskReference,
+  CodingTaskResult,
+  CodingTaskSpec,
+  LogicalCodingTask,
+} from "../coding/task-attempt-model.ts";
+import {
+  assertCodingTaskResult,
+} from "../coding/task-attempt-model.ts";
+import type {
   CodingTaskEventRecord,
   CodingTaskMessageEffect,
   CodingTaskMessageKind,
@@ -18,9 +33,10 @@ import type {
   CodingTaskRunRecord,
   CodingTaskStatus,
 } from "../coding/task-model.ts";
-import { canonicalDigest } from "../coding/canonical-digest.ts";
+import { canonicalDigest, sha256Text } from "../coding/canonical-digest.ts";
+import { ensureCodingTaskV2Schema } from "./coding-task-v2-schema.ts";
 
-const WORKSPACE_SCHEMA_VERSION = 8;
+const WORKSPACE_SCHEMA_VERSION = 9;
 export const MESSAGE_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
 const COUNTABLE_TABLES = new Set([
   "workspace_meta",
@@ -36,6 +52,18 @@ const COUNTABLE_TABLES = new Set([
   "coding_task_events",
   "coding_task_notifications",
   "coding_task_message_effects",
+  "coding_tasks_v2",
+  "coding_task_attempts",
+  "coding_permission_snapshots",
+  "coding_task_specs",
+  "coding_task_references",
+  "coding_attempt_inputs",
+  "coding_execution_runs",
+  "coding_task_results",
+  "coding_task_deliveries",
+  "coding_waiting_prompts",
+  "coding_attempt_schedule_outbox",
+  "coding_delivery_schedule_outbox",
   "feedback_events",
   "response_feedback",
 ]);
@@ -228,6 +256,25 @@ interface CodingTaskMessageEffectRow {
   last_error: string;
   revision: number;
   updated_at: number;
+}
+
+export interface CodingAttemptScheduleIntentRecord {
+  attemptId: string;
+  installationId: string;
+  availableAt: number;
+  state: "pending" | "materialized";
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CodingDeliveryScheduleIntentRecord {
+  deliveryId: string;
+  attemptId: string;
+  installationId: string;
+  availableAt: number;
+  state: "pending" | "materialized";
+  createdAt: number;
+  updatedAt: number;
 }
 
 export interface StaticSegmentRecord {
@@ -575,6 +622,7 @@ export class WorkspaceStore {
           )
           .get() as WorkspaceMetaRow | null;
         if (existing === null) {
+          ensureCodingTaskV2Schema(database, installationId, now);
           database.exec(`
             CREATE UNIQUE INDEX IF NOT EXISTS idx_workspace_message_retention_key
               ON conversation_messages(retention_key)
@@ -594,7 +642,7 @@ export class WorkspaceStore {
           return;
         }
         if (
-          ![1, 2, 3, 4, 5, 6, 7, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
+          ![1, 2, 3, 4, 5, 6, 7, 8, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
           existing.workspace_id !== workspaceId ||
           existing.installation_id !== installationId
         ) {
@@ -848,6 +896,7 @@ export class WorkspaceStore {
             )
             .run(WORKSPACE_SCHEMA_VERSION, now);
         }
+        ensureCodingTaskV2Schema(database, installationId, now);
       }).immediate();
       chmodSync(paths.database, 0o600);
       return new WorkspaceStore(paths, database, {
@@ -1600,6 +1649,499 @@ export class WorkspaceStore {
     return this.#bundleFromRow(row);
   }
 
+  admitCodingTaskAttempt(input: {
+    task: LogicalCodingTask;
+    attempt: CodingTaskAttempt;
+    permission: CodingPermissionSnapshot;
+    spec: CodingTaskSpec;
+    references: CodingTaskReference[];
+    initialInput: CodingAttemptInput;
+    acceptanceDelivery: Extract<CodingTaskDelivery, { kind: "acceptance" }>;
+    scheduleAvailableAt: number;
+  }): { task: LogicalCodingTask; attempt: CodingTaskAttempt } {
+    this.#assertOpen();
+    const { snapshotDigest: _permissionDigest, ...permissionContent } = input.permission;
+    if (input.permission.snapshotDigest !== canonicalDigest(permissionContent)) {
+      throw new Error("coding permission snapshot digest mismatch");
+    }
+    const { specDigest: _specDigest, ...specContent } = input.spec;
+    if (input.spec.specDigest !== canonicalDigest(specContent)) {
+      throw new Error("coding task specification digest mismatch");
+    }
+    if (input.initialInput.contentDigest !== sha256Text(input.initialInput.content)) {
+      throw new Error("coding attempt input digest mismatch");
+    }
+    if (
+      input.acceptanceDelivery.contentDigest !==
+        sha256Text(input.acceptanceDelivery.content)
+    ) {
+      throw new Error("coding task delivery digest mismatch");
+    }
+    if (
+      input.task.installationId !== this.#identity.installationId ||
+      input.attempt.taskId !== input.task.taskId ||
+      input.task.latestAttemptId !== input.attempt.attemptId ||
+      input.permission.attemptId !== input.attempt.attemptId ||
+      input.permission.permissionSnapshotId !== input.attempt.permissionSnapshotId ||
+      input.spec.attemptId !== input.attempt.attemptId ||
+      input.spec.taskId !== input.task.taskId ||
+      input.spec.taskSpecId !== input.attempt.taskSpecId ||
+      input.initialInput.attemptId !== input.attempt.attemptId ||
+      input.initialInput.kind !== "initial" ||
+      input.initialInput.ordinal !== 1 ||
+      input.acceptanceDelivery.attemptId !== input.attempt.attemptId ||
+      !Number.isSafeInteger(input.scheduleAvailableAt) ||
+      input.scheduleAvailableAt < 0
+    ) {
+      throw new Error("coding task attempt admission identity mismatch");
+    }
+    for (const reference of input.references) {
+      const result = this.getCodingTaskResult(reference.resultId);
+      if (
+        result === null ||
+        result.resultDigest !== reference.resultDigest ||
+        reference.taskId !== this.getCodingTaskAttempt(result.attemptId)?.taskId
+      ) {
+        throw new Error("coding task reference does not match an immutable result");
+      }
+    }
+    const existingTask = this.getLogicalCodingTask(input.task.taskId);
+    if (existingTask !== null) {
+      const existingAttempt = this.getCodingTaskAttempt(input.attempt.attemptId);
+      const existingSpec = this.getCodingTaskSpec(input.spec.taskSpecId);
+      if (
+        existingAttempt === null ||
+        existingSpec === null ||
+        existingTask.intentionDigest !== input.task.intentionDigest ||
+        existingSpec.specDigest !== input.spec.specDigest
+      ) {
+        throw new Error("coding task attempt replay differs from durable admission");
+      }
+      return { task: existingTask, attempt: existingAttempt };
+    }
+    return this.#database.transaction(() => {
+      this.#insertLogicalCodingTask(input.task);
+      this.#insertCodingTaskAttempt(input.attempt);
+      this.#database.query(
+        `INSERT INTO coding_permission_snapshots(
+           permission_snapshot_id,attempt_id,snapshot_json,snapshot_digest
+         ) VALUES(?,?,?,?)`,
+      ).run(
+        input.permission.permissionSnapshotId,
+        input.permission.attemptId,
+        JSON.stringify(input.permission),
+        input.permission.snapshotDigest,
+      );
+      this.#database.query(
+        `INSERT INTO coding_task_specs(task_spec_id,attempt_id,spec_json,spec_digest)
+         VALUES(?,?,?,?)`,
+      ).run(
+        input.spec.taskSpecId,
+        input.spec.attemptId,
+        JSON.stringify(input.spec),
+        input.spec.specDigest,
+      );
+      for (const [index, reference] of input.references.entries()) {
+        this.#database.query(
+          `INSERT INTO coding_task_references(
+             attempt_id,ordinal,task_id,result_id,result_digest,projection_json
+           ) VALUES(?,?,?,?,?,?)`,
+        ).run(
+          input.attempt.attemptId,
+          index + 1,
+          reference.taskId,
+          reference.resultId,
+          reference.resultDigest,
+          JSON.stringify(reference),
+        );
+      }
+      this.#insertCodingAttemptInput(input.initialInput);
+      this.#insertCodingTaskDelivery(input.acceptanceDelivery);
+      this.#database.query(
+        `INSERT INTO coding_attempt_schedule_outbox(
+           attempt_id,installation_id,available_at,state,created_at,updated_at
+         ) VALUES(?,?,?,'pending',?,?)`,
+      ).run(
+        input.attempt.attemptId,
+        input.task.installationId,
+        input.scheduleAvailableAt,
+        input.task.createdAt,
+        input.task.createdAt,
+      );
+      this.#database.query(
+        `INSERT INTO coding_delivery_schedule_outbox(
+           delivery_id,attempt_id,installation_id,available_at,state,
+           created_at,updated_at
+         ) VALUES(?,?,?,?,'pending',?,?)`,
+      ).run(
+        input.acceptanceDelivery.deliveryId,
+        input.attempt.attemptId,
+        input.task.installationId,
+        input.acceptanceDelivery.updatedAt,
+        input.acceptanceDelivery.createdAt,
+        input.acceptanceDelivery.updatedAt,
+      );
+      return {
+        task: this.getLogicalCodingTask(input.task.taskId)!,
+        attempt: this.getCodingTaskAttempt(input.attempt.attemptId)!,
+      };
+    }).immediate();
+  }
+
+  getLogicalCodingTask(taskId: string): LogicalCodingTask | null {
+    this.#assertOpen();
+    const row = this.#database.query(
+      "SELECT * FROM coding_tasks_v2 WHERE task_id=?",
+    ).get(taskId) as Record<string, unknown> | null;
+    return row === null ? null : logicalCodingTaskFromRow(row);
+  }
+
+  listLogicalCodingTasks(): LogicalCodingTask[] {
+    this.#assertOpen();
+    return (this.#database.query(
+      "SELECT * FROM coding_tasks_v2 ORDER BY created_at,task_id",
+    ).all() as Array<Record<string, unknown>>).map(logicalCodingTaskFromRow);
+  }
+
+  getCodingTaskAttempt(attemptId: string): CodingTaskAttempt | null {
+    this.#assertOpen();
+    const row = this.#database.query(
+      "SELECT * FROM coding_task_attempts WHERE attempt_id=?",
+    ).get(attemptId) as Record<string, unknown> | null;
+    return row === null ? null : codingTaskAttemptFromRow(row);
+  }
+
+  listCodingTaskAttempts(taskId: string): CodingTaskAttempt[] {
+    this.#assertOpen();
+    return (this.#database.query(
+      `SELECT * FROM coding_task_attempts
+       WHERE task_id=? ORDER BY attempt_number,attempt_id`,
+    ).all(taskId) as Array<Record<string, unknown>>).map(codingTaskAttemptFromRow);
+  }
+
+  getCodingPermissionSnapshot(id: string): CodingPermissionSnapshot | null {
+    this.#assertOpen();
+    const row = this.#database.query(
+      `SELECT snapshot_json FROM coding_permission_snapshots
+       WHERE permission_snapshot_id=?`,
+    ).get(id) as { snapshot_json: string } | null;
+    return row === null ? null : JSON.parse(row.snapshot_json) as CodingPermissionSnapshot;
+  }
+
+  getCodingTaskSpec(id: string): CodingTaskSpec | null {
+    this.#assertOpen();
+    const row = this.#database.query(
+      "SELECT spec_json FROM coding_task_specs WHERE task_spec_id=?",
+    ).get(id) as { spec_json: string } | null;
+    return row === null ? null : JSON.parse(row.spec_json) as CodingTaskSpec;
+  }
+
+  listCodingTaskReferences(attemptId: string): CodingTaskReference[] {
+    this.#assertOpen();
+    return (this.#database.query(
+      `SELECT projection_json FROM coding_task_references
+       WHERE attempt_id=? ORDER BY ordinal`,
+    ).all(attemptId) as Array<{ projection_json: string }>).map((row) =>
+      JSON.parse(row.projection_json) as CodingTaskReference
+    );
+  }
+
+  listCodingAttemptInputs(attemptId: string): CodingAttemptInput[] {
+    this.#assertOpen();
+    return (this.#database.query(
+      `SELECT * FROM coding_attempt_inputs
+       WHERE attempt_id=? ORDER BY ordinal`,
+    ).all(attemptId) as Array<Record<string, unknown>>).map(codingAttemptInputFromRow);
+  }
+
+  appendCodingAttemptInput(input: CodingAttemptInput): CodingAttemptInput {
+    this.#assertOpen();
+    const attempt = this.getCodingTaskAttempt(input.attemptId);
+    if (attempt === null) throw new Error(`coding task attempt ${input.attemptId} not found`);
+    if (isTerminalAttempt(attempt.status)) {
+      throw new Error("terminal coding task attempt is immutable");
+    }
+    const existing = this.#database.query(
+      `SELECT * FROM coding_attempt_inputs
+       WHERE attempt_id=? AND source_inbox_id=? AND content_digest=?`,
+    ).get(input.attemptId, input.sourceInboxId, input.contentDigest) as
+      | Record<string, unknown>
+      | null;
+    if (existing !== null) return codingAttemptInputFromRow(existing);
+    this.#insertCodingAttemptInput(input);
+    return this.listCodingAttemptInputs(input.attemptId).at(-1)!;
+  }
+
+  transitionCodingTaskAttempt(input: {
+    attemptId: string;
+    expectedRevision: number;
+    expectedStatus: CodingAttemptStatus;
+    nextStatus: CodingAttemptStatus;
+    updatedAt: number;
+    patch?: Partial<Pick<
+      CodingTaskAttempt,
+      "currentRunId" | "resultId" | "waitingPromptId" | "startedAt" | "endedAt"
+    >>;
+  }): CodingTaskAttempt {
+    this.#assertOpen();
+    const current = this.getCodingTaskAttempt(input.attemptId);
+    if (
+      current === null ||
+      current.revision !== input.expectedRevision ||
+      current.status !== input.expectedStatus
+    ) {
+      throw new Error(`coding task attempt ${input.attemptId} revision conflict`);
+    }
+    if (isTerminalAttempt(current.status)) {
+      throw new Error("terminal coding task attempt is immutable");
+    }
+    if (!validAttemptTransition(current.status, input.nextStatus)) {
+      throw new Error(`invalid coding task attempt transition ${current.status} -> ${input.nextStatus}`);
+    }
+    const next = { ...current, ...input.patch };
+    const changed = this.#database.query(
+      `UPDATE coding_task_attempts SET
+         status=?,current_run_id=?,result_id=?,waiting_prompt_id=?,
+         revision=revision+1,started_at=?,ended_at=?,updated_at=?
+       WHERE attempt_id=? AND revision=? AND status=?`,
+    ).run(
+      input.nextStatus,
+      next.currentRunId,
+      next.resultId,
+      next.waitingPromptId,
+      next.startedAt,
+      next.endedAt,
+      input.updatedAt,
+      input.attemptId,
+      input.expectedRevision,
+      input.expectedStatus,
+    );
+    if (Number(changed.changes) !== 1) {
+      throw new Error(`coding task attempt ${input.attemptId} revision conflict`);
+    }
+    return this.getCodingTaskAttempt(input.attemptId)!;
+  }
+
+  publishCodingAttemptResult(input: {
+    attemptId: string;
+    expectedRevision: number;
+    result: CodingTaskResult;
+    deliveries: CodingTaskDelivery[];
+    endedAt: number;
+  }): CodingTaskAttempt {
+    this.#assertOpen();
+    assertCodingTaskResult(input.result);
+    if (input.result.attemptId !== input.attemptId) {
+      throw new Error("coding task result attempt identity mismatch");
+    }
+    return this.#database.transaction(() => {
+      const current = this.getCodingTaskAttempt(input.attemptId);
+      if (current === null) throw new Error(`coding task attempt ${input.attemptId} not found`);
+      if (current.status === "completed") {
+        const existing = current.resultId === null
+          ? null
+          : this.getCodingTaskResult(current.resultId);
+        if (existing?.resultDigest !== input.result.resultDigest) {
+          throw new Error("completed coding task result replay differs");
+        }
+        return current;
+      }
+      if (
+        current.revision !== input.expectedRevision ||
+        current.status !== "running"
+      ) {
+        throw new Error(`coding task attempt ${input.attemptId} revision conflict`);
+      }
+      this.#database.query(
+        `INSERT INTO coding_task_results(
+           result_id,attempt_id,quality,summary,facts_json,evidence_json,
+           artifacts_json,gaps_json,result_digest,created_at
+         ) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+      ).run(
+        input.result.resultId,
+        input.result.attemptId,
+        input.result.quality,
+        input.result.summary,
+        JSON.stringify(input.result.facts),
+        JSON.stringify(input.result.evidence),
+        JSON.stringify(input.result.artifacts),
+        JSON.stringify(input.result.gaps),
+        input.result.resultDigest,
+        input.result.createdAt,
+      );
+      const completed = this.transitionCodingTaskAttempt({
+        attemptId: current.attemptId,
+        expectedRevision: current.revision,
+        expectedStatus: "running",
+        nextStatus: "completed",
+        updatedAt: input.endedAt,
+        patch: { resultId: input.result.resultId, endedAt: input.endedAt },
+      });
+      this.#database.query(
+        `UPDATE coding_tasks_v2 SET status='closed',closed_at=?
+         WHERE task_id=? AND latest_attempt_id=?`,
+      ).run(input.endedAt, current.taskId, current.attemptId);
+      const task = this.getLogicalCodingTask(current.taskId)!;
+      for (const delivery of input.deliveries) {
+        if (delivery.attemptId !== current.attemptId) {
+          throw new Error("coding task delivery attempt identity mismatch");
+        }
+        this.#insertCodingTaskDelivery(delivery);
+        this.#database.query(
+          `INSERT INTO coding_delivery_schedule_outbox(
+             delivery_id,attempt_id,installation_id,available_at,state,
+             created_at,updated_at
+           ) VALUES(?,?,?,?,'pending',?,?)`,
+        ).run(
+          delivery.deliveryId,
+          current.attemptId,
+          task.installationId,
+          delivery.updatedAt,
+          delivery.createdAt,
+          delivery.updatedAt,
+        );
+      }
+      return completed;
+    }).immediate();
+  }
+
+  getCodingTaskResult(id: string): CodingTaskResult | null {
+    this.#assertOpen();
+    const row = this.#database.query(
+      "SELECT * FROM coding_task_results WHERE result_id=?",
+    ).get(id) as Record<string, unknown> | null;
+    return row === null ? null : codingTaskResultFromRow(row);
+  }
+
+  recordCodingExecutionRun(record: CodingExecutionRun): CodingExecutionRun {
+    this.#assertOpen();
+    const attempt = this.getCodingTaskAttempt(record.attemptId);
+    if (attempt === null) throw new Error(`coding task attempt ${record.attemptId} not found`);
+    const permission = this.getCodingPermissionSnapshot(attempt.permissionSnapshotId);
+    if (permission === null || permission.snapshotDigest !== record.authorityDigest) {
+      throw new Error("coding execution authority digest mismatch");
+    }
+    this.#database.query(
+      `INSERT INTO coding_execution_runs(
+         run_id,attempt_id,generation,replaces_run_id,runtime_session_id,
+         runtime_run_id,role,status,authority_digest,effective_input_digest,
+         receipt_json,created_at,updated_at,ended_at
+       ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+       ON CONFLICT(run_id) DO UPDATE SET
+         status=excluded.status,receipt_json=excluded.receipt_json,
+         updated_at=excluded.updated_at,ended_at=excluded.ended_at
+       WHERE coding_execution_runs.attempt_id=excluded.attempt_id
+         AND coding_execution_runs.authority_digest=excluded.authority_digest
+         AND coding_execution_runs.effective_input_digest=excluded.effective_input_digest`,
+    ).run(
+      record.runId,
+      record.attemptId,
+      record.generation,
+      record.replacesRunId,
+      record.runtimeSessionId,
+      record.runtimeRunId,
+      record.role,
+      record.status,
+      record.authorityDigest,
+      record.effectiveInputDigest,
+      JSON.stringify(record.receipt),
+      record.createdAt,
+      record.updatedAt,
+      record.endedAt,
+    );
+    return this.getCodingExecutionRun(record.runId)!;
+  }
+
+  getCodingExecutionRun(id: string): CodingExecutionRun | null {
+    this.#assertOpen();
+    const row = this.#database.query(
+      "SELECT * FROM coding_execution_runs WHERE run_id=?",
+    ).get(id) as Record<string, unknown> | null;
+    return row === null ? null : codingExecutionRunFromRow(row);
+  }
+
+  listCodingExecutionRuns(attemptId: string): CodingExecutionRun[] {
+    this.#assertOpen();
+    return (this.#database.query(
+      `SELECT * FROM coding_execution_runs
+       WHERE attempt_id=? ORDER BY generation,role,run_id`,
+    ).all(attemptId) as Array<Record<string, unknown>>).map(codingExecutionRunFromRow);
+  }
+
+  getCodingTaskDelivery(id: string): CodingTaskDelivery | null {
+    this.#assertOpen();
+    const row = this.#database.query(
+      "SELECT * FROM coding_task_deliveries WHERE delivery_id=?",
+    ).get(id) as Record<string, unknown> | null;
+    return row === null ? null : codingTaskDeliveryFromRow(row);
+  }
+
+  createCodingTaskDelivery(input: {
+    delivery: CodingTaskDelivery;
+    installationId: string;
+    scheduleAvailableAt: number;
+  }): CodingTaskDelivery {
+    this.#assertOpen();
+    const existing = this.getCodingTaskDelivery(input.delivery.deliveryId);
+    if (existing !== null) {
+      if (existing.contentDigest !== input.delivery.contentDigest) {
+        throw new Error("coding task delivery replay differs");
+      }
+      return existing;
+    }
+    return this.#database.transaction(() => {
+      this.#insertCodingTaskDelivery(input.delivery);
+      this.#database.query(
+        `INSERT INTO coding_delivery_schedule_outbox(
+           delivery_id,attempt_id,installation_id,available_at,state,
+           created_at,updated_at
+         ) VALUES(?,?,?,?,'pending',?,?)`,
+      ).run(
+        input.delivery.deliveryId,
+        input.delivery.attemptId,
+        input.installationId,
+        input.scheduleAvailableAt,
+        input.delivery.createdAt,
+        input.delivery.updatedAt,
+      );
+      return this.getCodingTaskDelivery(input.delivery.deliveryId)!;
+    }).immediate();
+  }
+
+  listPendingCodingScheduleIntents(): CodingAttemptScheduleIntentRecord[] {
+    this.#assertOpen();
+    return (this.#database.query(
+      `SELECT * FROM coding_attempt_schedule_outbox
+       WHERE state='pending' ORDER BY created_at,attempt_id`,
+    ).all() as Array<Record<string, unknown>>).map(codingAttemptScheduleIntentFromRow);
+  }
+
+  markCodingScheduleIntentMaterialized(attemptId: string, now: number): void {
+    this.#assertOpen();
+    this.#database.query(
+      `UPDATE coding_attempt_schedule_outbox
+       SET state='materialized',updated_at=?
+       WHERE attempt_id=? AND state='pending'`,
+    ).run(now, attemptId);
+  }
+
+  listPendingCodingDeliveryScheduleIntents(): CodingDeliveryScheduleIntentRecord[] {
+    this.#assertOpen();
+    return (this.#database.query(
+      `SELECT * FROM coding_delivery_schedule_outbox
+       WHERE state='pending' ORDER BY created_at,delivery_id`,
+    ).all() as Array<Record<string, unknown>>).map(codingDeliveryScheduleIntentFromRow);
+  }
+
+  markCodingDeliveryScheduleIntentMaterialized(deliveryId: string, now: number): void {
+    this.#assertOpen();
+    this.#database.query(
+      `UPDATE coding_delivery_schedule_outbox
+       SET state='materialized',updated_at=?
+       WHERE delivery_id=? AND state='pending'`,
+    ).run(now, deliveryId);
+  }
+
   createCodingTask(
     record: CodingTaskRecord,
     initialMessageEffect?: Omit<CodingTaskMessageEffect, "contentDigest">,
@@ -2115,6 +2657,107 @@ export class WorkspaceStore {
     return this.getCodingTaskNotification(taskId);
   }
 
+  #insertLogicalCodingTask(task: LogicalCodingTask): void {
+    this.#database.query(
+      `INSERT INTO coding_tasks_v2(
+         task_id,installation_id,conversation_session_id,source_inbox_id,
+         connection_id,conversation_id,conversation_kind,actor_id,
+         actor_display_name,intention,intention_digest,coding_workspace_id,
+         execution_mode,status,latest_attempt_id,created_at,closed_at
+       ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    ).run(
+      task.taskId,
+      task.installationId,
+      task.conversationSessionId,
+      task.sourceInboxId,
+      task.connectionId,
+      task.conversationId,
+      task.conversationKind,
+      task.actorId,
+      task.actorDisplayName,
+      task.intention,
+      task.intentionDigest,
+      task.codingWorkspaceId,
+      task.executionMode,
+      task.status,
+      task.latestAttemptId,
+      task.createdAt,
+      task.closedAt,
+    );
+  }
+
+  #insertCodingTaskAttempt(attempt: CodingTaskAttempt): void {
+    this.#database.query(
+      `INSERT INTO coding_task_attempts(
+         attempt_id,task_id,attempt_number,continues_attempt_id,status,
+         task_spec_id,permission_snapshot_id,executor_kind,executor_identity,
+         current_run_id,result_id,waiting_prompt_id,revision,queued_at,
+         started_at,ended_at,updated_at
+       ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    ).run(
+      attempt.attemptId,
+      attempt.taskId,
+      attempt.attemptNumber,
+      attempt.continuesAttemptId,
+      attempt.status,
+      attempt.taskSpecId,
+      attempt.permissionSnapshotId,
+      attempt.executorKind,
+      attempt.executorIdentity,
+      attempt.currentRunId,
+      attempt.resultId,
+      attempt.waitingPromptId,
+      attempt.revision,
+      attempt.queuedAt,
+      attempt.startedAt,
+      attempt.endedAt,
+      attempt.updatedAt,
+    );
+  }
+
+  #insertCodingAttemptInput(input: CodingAttemptInput): void {
+    this.#database.query(
+      `INSERT INTO coding_attempt_inputs(
+         attempt_id,ordinal,kind,waiting_prompt_id,source_inbox_id,
+         content,content_digest,created_at
+       ) VALUES(?,?,?,?,?,?,?,?)`,
+    ).run(
+      input.attemptId,
+      input.ordinal,
+      input.kind,
+      input.waitingPromptId,
+      input.sourceInboxId,
+      input.content,
+      input.contentDigest,
+      input.createdAt,
+    );
+  }
+
+  #insertCodingTaskDelivery(delivery: CodingTaskDelivery): void {
+    this.#database.query(
+      `INSERT INTO coding_task_deliveries(
+         delivery_id,attempt_id,result_id,terminal_status,kind,state,content,
+         content_digest,provider_receipt,attempt_count,last_error,revision,
+         created_at,updated_at
+       ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    ).run(
+      delivery.deliveryId,
+      delivery.attemptId,
+      delivery.resultId,
+      delivery.terminalStatus,
+      delivery.kind,
+      delivery.state,
+      delivery.content,
+      delivery.contentDigest,
+      delivery.providerReceipt,
+      delivery.attemptCount,
+      delivery.lastError,
+      delivery.revision,
+      delivery.createdAt,
+      delivery.updatedAt,
+    );
+  }
+
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
@@ -2359,4 +3002,172 @@ export class WorkspaceStore {
       updatedAt: row.updated_at,
     };
   }
+}
+
+function logicalCodingTaskFromRow(row: Record<string, unknown>): LogicalCodingTask {
+  return {
+    taskId: String(row["task_id"]),
+    installationId: String(row["installation_id"]),
+    conversationSessionId: String(row["conversation_session_id"]),
+    sourceInboxId: String(row["source_inbox_id"]),
+    connectionId: String(row["connection_id"]),
+    conversationId: String(row["conversation_id"]),
+    conversationKind: row["conversation_kind"] as "group" | "direct",
+    actorId: String(row["actor_id"]),
+    actorDisplayName: String(row["actor_display_name"]),
+    intention: String(row["intention"]),
+    intentionDigest: String(row["intention_digest"]),
+    codingWorkspaceId: String(row["coding_workspace_id"]),
+    executionMode: row["execution_mode"] as LogicalCodingTask["executionMode"],
+    status: row["status"] as LogicalCodingTask["status"],
+    latestAttemptId: String(row["latest_attempt_id"]),
+    createdAt: Number(row["created_at"]),
+    closedAt: nullableNumber(row["closed_at"]),
+  };
+}
+
+function codingTaskAttemptFromRow(row: Record<string, unknown>): CodingTaskAttempt {
+  return {
+    attemptId: String(row["attempt_id"]),
+    taskId: String(row["task_id"]),
+    attemptNumber: Number(row["attempt_number"]),
+    continuesAttemptId: nullableString(row["continues_attempt_id"]),
+    status: row["status"] as CodingTaskAttempt["status"],
+    taskSpecId: String(row["task_spec_id"]),
+    permissionSnapshotId: String(row["permission_snapshot_id"]),
+    executorKind: row["executor_kind"] as CodingTaskAttempt["executorKind"],
+    executorIdentity: String(row["executor_identity"]),
+    currentRunId: nullableString(row["current_run_id"]),
+    resultId: nullableString(row["result_id"]),
+    waitingPromptId: nullableString(row["waiting_prompt_id"]),
+    revision: Number(row["revision"]),
+    queuedAt: Number(row["queued_at"]),
+    startedAt: nullableNumber(row["started_at"]),
+    endedAt: nullableNumber(row["ended_at"]),
+    updatedAt: Number(row["updated_at"]),
+  };
+}
+
+function codingAttemptInputFromRow(row: Record<string, unknown>): CodingAttemptInput {
+  return {
+    attemptId: String(row["attempt_id"]),
+    ordinal: Number(row["ordinal"]),
+    kind: row["kind"] as CodingAttemptInput["kind"],
+    waitingPromptId: nullableString(row["waiting_prompt_id"]),
+    sourceInboxId: String(row["source_inbox_id"]),
+    content: String(row["content"]),
+    contentDigest: String(row["content_digest"]),
+    createdAt: Number(row["created_at"]),
+  };
+}
+
+function codingTaskResultFromRow(row: Record<string, unknown>): CodingTaskResult {
+  return {
+    resultId: String(row["result_id"]),
+    attemptId: String(row["attempt_id"]),
+    quality: row["quality"] as CodingTaskResult["quality"],
+    summary: String(row["summary"]),
+    facts: JSON.parse(String(row["facts_json"])) as string[],
+    evidence: JSON.parse(String(row["evidence_json"])) as CodingTaskResult["evidence"],
+    artifacts: JSON.parse(String(row["artifacts_json"])) as CodingTaskResult["artifacts"],
+    gaps: JSON.parse(String(row["gaps_json"])) as string[],
+    resultDigest: String(row["result_digest"]),
+    createdAt: Number(row["created_at"]),
+  };
+}
+
+function codingExecutionRunFromRow(row: Record<string, unknown>): CodingExecutionRun {
+  return {
+    runId: String(row["run_id"]),
+    attemptId: String(row["attempt_id"]),
+    generation: Number(row["generation"]),
+    replacesRunId: nullableString(row["replaces_run_id"]),
+    runtimeSessionId: String(row["runtime_session_id"]),
+    runtimeRunId: String(row["runtime_run_id"]),
+    role: row["role"] as CodingExecutionRun["role"],
+    status: row["status"] as CodingExecutionRun["status"],
+    authorityDigest: String(row["authority_digest"]),
+    effectiveInputDigest: String(row["effective_input_digest"]),
+    receipt: JSON.parse(String(row["receipt_json"])) as Record<string, unknown>,
+    createdAt: Number(row["created_at"]),
+    updatedAt: Number(row["updated_at"]),
+    endedAt: nullableNumber(row["ended_at"]),
+  };
+}
+
+function codingTaskDeliveryFromRow(row: Record<string, unknown>): CodingTaskDelivery {
+  const base = {
+    deliveryId: String(row["delivery_id"]),
+    attemptId: String(row["attempt_id"]),
+    state: row["state"] as CodingTaskDelivery["state"],
+    content: String(row["content"]),
+    contentDigest: String(row["content_digest"]),
+    providerReceipt: String(row["provider_receipt"]),
+    attemptCount: Number(row["attempt_count"]),
+    lastError: String(row["last_error"]),
+    revision: Number(row["revision"]),
+    createdAt: Number(row["created_at"]),
+    updatedAt: Number(row["updated_at"]),
+  };
+  if (row["kind"] === "acceptance") {
+    return { ...base, kind: "acceptance", resultId: null, terminalStatus: null };
+  }
+  return {
+    ...base,
+    kind: row["kind"] as "completion_group" | "completion_direct",
+    resultId: nullableString(row["result_id"]),
+    terminalStatus: row["terminal_status"] as "completed" | "failed" | "cancelled",
+  };
+}
+
+function codingAttemptScheduleIntentFromRow(
+  row: Record<string, unknown>,
+): CodingAttemptScheduleIntentRecord {
+  return {
+    attemptId: String(row["attempt_id"]),
+    installationId: String(row["installation_id"]),
+    availableAt: Number(row["available_at"]),
+    state: row["state"] as CodingAttemptScheduleIntentRecord["state"],
+    createdAt: Number(row["created_at"]),
+    updatedAt: Number(row["updated_at"]),
+  };
+}
+
+function codingDeliveryScheduleIntentFromRow(
+  row: Record<string, unknown>,
+): CodingDeliveryScheduleIntentRecord {
+  return {
+    deliveryId: String(row["delivery_id"]),
+    attemptId: String(row["attempt_id"]),
+    installationId: String(row["installation_id"]),
+    availableAt: Number(row["available_at"]),
+    state: row["state"] as CodingDeliveryScheduleIntentRecord["state"],
+    createdAt: Number(row["created_at"]),
+    updatedAt: Number(row["updated_at"]),
+  };
+}
+
+function nullableString(value: unknown): string | null {
+  return value === null || value === undefined ? null : String(value);
+}
+
+function nullableNumber(value: unknown): number | null {
+  return value === null || value === undefined ? null : Number(value);
+}
+
+function isTerminalAttempt(status: CodingAttemptStatus): boolean {
+  return status === "completed" || status === "failed" || status === "cancelled";
+}
+
+function validAttemptTransition(
+  from: CodingAttemptStatus,
+  to: CodingAttemptStatus,
+): boolean {
+  if (from === "queued") return to === "running" || to === "cancelled";
+  if (from === "running") {
+    return to === "waiting_user" || to === "completed" || to === "failed" ||
+      to === "cancelled";
+  }
+  if (from === "waiting_user") return to === "running" || to === "cancelled";
+  return false;
 }
