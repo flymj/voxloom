@@ -1,0 +1,14 @@
+{
+  "schemaVersion": "aerie.coding-result.v1",
+  "runId": "run-4",
+  "status": "waiting_user",
+  "summary": "",
+  "details": "",
+  "proposedQuality": null,
+  "facts": [],
+  "evidence": [],
+  "artifacts": [],
+  "gaps": [],
+  "waitingQuestion": "Which target branch should I use?",
+  "error": null
+}

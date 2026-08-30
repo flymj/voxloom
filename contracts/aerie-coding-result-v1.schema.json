@@ -1,0 +1,94 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://aerie.dev/contracts/aerie-coding-result-v1.schema.json",
+  "title": "Aerie Coding Result v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "runId",
+    "status",
+    "summary",
+    "details",
+    "proposedQuality",
+    "facts",
+    "evidence",
+    "artifacts",
+    "gaps",
+    "waitingQuestion",
+    "error"
+  ],
+  "properties": {
+    "schemaVersion": { "const": "aerie.coding-result.v1" },
+    "runId": { "type": "string", "minLength": 1, "maxLength": 512 },
+    "status": {
+      "enum": ["completed", "failed", "waiting_user", "cancelled"]
+    },
+    "summary": { "type": "string", "maxLength": 2000 },
+    "details": { "type": "string", "maxLength": 64000 },
+    "proposedQuality": {
+      "type": ["string", "null"],
+      "enum": ["complete", "with_gaps", null]
+    },
+    "facts": {
+      "type": "array",
+      "maxItems": 64,
+      "items": { "type": "string", "minLength": 1, "maxLength": 2000 }
+    },
+    "evidence": {
+      "type": "array",
+      "maxItems": 128,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "label", "locator", "digest"],
+        "properties": {
+          "kind": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "label": { "type": "string", "minLength": 1, "maxLength": 500 },
+          "locator": { "type": "string", "minLength": 1, "maxLength": 1000 },
+          "digest": { "type": "string", "minLength": 1, "maxLength": 256 }
+        }
+      }
+    },
+    "artifacts": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "label", "reference", "digest"],
+        "properties": {
+          "kind": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "label": { "type": "string", "minLength": 1, "maxLength": 500 },
+          "reference": { "type": "string", "minLength": 1, "maxLength": 1000 },
+          "digest": { "type": "string", "minLength": 1, "maxLength": 256 }
+        }
+      }
+    },
+    "gaps": {
+      "type": "array",
+      "maxItems": 64,
+      "items": { "type": "string", "minLength": 1, "maxLength": 2000 }
+    },
+    "waitingQuestion": {
+      "type": ["string", "null"],
+      "minLength": 1,
+      "maxLength": 2000
+    },
+    "error": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["code", "message", "retryable"],
+          "properties": {
+            "code": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "message": { "type": "string", "minLength": 1, "maxLength": 4000 },
+            "retryable": { "type": "boolean" }
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "schemaVersion": "aerie.coding-result.v1",
+  "runId": "run-2",
+  "status": "completed",
+  "summary": "Located the delegation boundary with one known gap.",
+  "details": "The answer is useful, but one source reference was unavailable.",
+  "proposedQuality": "with_gaps",
+  "facts": ["Aerie executes one bounded task specification."],
+  "evidence": [],
+  "artifacts": [],
+  "gaps": ["Source evidence unavailable."],
+  "waitingQuestion": null,
+  "error": null
+}

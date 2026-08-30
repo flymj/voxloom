@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { AppHost, serveApp } from "../src/app.ts";
+import { AERIE_CODING_RESULT_V1_DIGEST } from "../src/aerie/coding-result-contract.ts";
 import { runCli } from "../src/cli.ts";
 import { CodingTaskService } from "../src/coding/task-service.ts";
 import { resolvePaths } from "../src/config/paths.ts";
@@ -1117,7 +1118,7 @@ test("Aerie executor readiness fails closed for coding Agents and supports Runti
   const executable = join(dataDir, "aerie-fixture");
   writeFileSync(executable, `#!/bin/sh
 if [ "$1" = "version" ]; then
-  printf '%s\\n' '{"schema_version":"aerie.cli.output.v1","ok":true,"type":"version.result","data":{"cli":"0.1.8","runtime_contract":"flyclaw.coding.v3","machine_contract":"aerie.machine.v1","linked_resend_contract":"aerie.linked-resend.v1","runtime_build_id":"fixture-runtime-build","coding_pack_digest":"sha256:${"a".repeat(64)}","runtime_transport":"in-process"}}'
+  printf '%s\\n' '{"schema_version":"aerie.cli.output.v1","ok":true,"type":"version.result","data":{"cli":"0.1.8","runtime_contract":"flyclaw.coding.v3","machine_contract":"aerie.machine.v1","linked_resend_contract":"aerie.linked-resend.v1","coding_result_contract_digest":"${AERIE_CODING_RESULT_V1_DIGEST}","runtime_build_id":"fixture-runtime-build","coding_pack_digest":"sha256:${"a".repeat(64)}","runtime_transport":"in-process"}}'
 elif [ "$1" = "config" ]; then
   printf '%s\\n' '{"schema_version":"aerie.cli.output.v1","ok":true,"type":"config.show","data":{"config":{},"models":[{"model_id":"fixture:model"}],"skill_roots":[]}}'
 elif [ "$1" = "--check-in-process-runtime" ]; then

@@ -1,0 +1,14 @@
+{
+  "schemaVersion": "aerie.coding-result.v1",
+  "runId": "run-3",
+  "status": "failed",
+  "summary": "",
+  "details": "",
+  "proposedQuality": null,
+  "facts": [],
+  "evidence": [],
+  "artifacts": [],
+  "gaps": [],
+  "waitingQuestion": null,
+  "error": {"code":"provider_failed","message":"The model provider rejected the request.","retryable":false}
+}

@@ -1,0 +1,14 @@
+{
+  "schemaVersion": "aerie.coding-result.v1",
+  "runId": "run-1",
+  "status": "completed",
+  "summary": "Located the delegation boundary.",
+  "details": "The main Agent admits the task and Aerie executes the bounded specification.",
+  "proposedQuality": "complete",
+  "facts": ["Aerie does not own channel delivery."],
+  "evidence": [],
+  "artifacts": [{"kind":"comment","label":"Delegation finding","reference":"source:delegation","digest":"fixture"}],
+  "gaps": [],
+  "waitingQuestion": null,
+  "error": null
+}

@@ -1,5 +1,10 @@
 import { z } from "zod";
 
+import {
+  parseAerieCodingResult,
+  type AerieCodingResultV1,
+} from "./coding-result-contract.ts";
+
 const CLI_OUTPUT_SCHEMA = "aerie.cli.output.v1";
 const CLI_EVENT_SCHEMA = "aerie.cli.event.v1";
 const MAX_LINE_BYTES = 64 * 1024;
@@ -38,6 +43,7 @@ const acceptedDataSchema = z.object({
   task_id: z.string().min(1),
   client_request_id: z.string().min(1),
   replaces_run_id: z.string().optional(),
+  coding_result: z.unknown(),
 }).strict();
 
 const runResultDataSchema = z.object({
@@ -68,6 +74,7 @@ const resumeResultDataSchema = z.object({
   exit_code: z.number().int(),
   resume_id: z.string().optional(),
   resumed: z.boolean().optional(),
+  coding_result: z.unknown().optional(),
 }).passthrough();
 
 const cancelResultDataSchema = z.object({
@@ -148,6 +155,7 @@ export interface AerieRunTerminal {
   exitCode: number;
   data: Record<string, unknown>;
   replacesRunId?: string;
+  codingResult?: AerieCodingResultV1;
 }
 
 function protocolError(message: string, cause?: unknown): Error {
@@ -173,6 +181,37 @@ function requireEnvelopeOk(ok: boolean, exitCode: number): void {
   if (ok !== (exitCode === 0)) {
     throw protocolError("terminal ok flag contradicts its exit code");
   }
+}
+
+function terminalCodingResult(
+  value: unknown,
+  runId: string,
+  exitCode: number,
+): AerieCodingResultV1 {
+  let result: AerieCodingResultV1;
+  try {
+    result = parseAerieCodingResult(value, { expectedRunId: runId });
+  } catch (error) {
+    throw protocolError(
+      `coding result is invalid${error instanceof Error ? `: ${error.message}` : ""}`,
+      error,
+    );
+  }
+  const expectedExitCode = {
+    completed: 0,
+    waiting_user: 3,
+    failed: 5,
+    cancelled: 130,
+  }[result.status];
+  if (exitCode !== expectedExitCode) {
+    throw protocolError("coding result status contradicts its exit code");
+  }
+  return result;
+}
+
+function codingExecutionState(result: AerieCodingResultV1): AerieExecutionState {
+  if (result.status === "waiting_user") return "waiting";
+  return result.status;
 }
 
 function parseJson(line: string): unknown {
@@ -226,10 +265,11 @@ export function parseAerieJsonLine(line: string): AerieCliRecord {
   if (envelope.type === "resend.result") {
     const data = resendResultDataSchema.parse(envelope.data);
     requireEnvelopeOk(envelope.ok, data.exit_code);
+    const codingResult = terminalCodingResult(data.coding_result, data.run_id, data.exit_code);
     return {
       kind: "terminal",
       command: "resend",
-      state: executionState(data.status, data.exit_code),
+      state: codingExecutionState(codingResult),
       runId: data.run_id,
       sessionId: data.session_id,
       taskId: data.task_id,
@@ -238,6 +278,7 @@ export function parseAerieJsonLine(line: string): AerieCliRecord {
       errorText: data.result_error,
       exitCode: data.exit_code,
       data: envelope.data,
+      codingResult,
       ...(data.replaces_run_id === undefined ? {} : { replacesRunId: data.replaces_run_id }),
     };
   }
@@ -255,10 +296,11 @@ export function parseAerieJsonLine(line: string): AerieCliRecord {
   if (envelope.type === "run.result") {
     const data = runResultDataSchema.parse(envelope.data);
     requireEnvelopeOk(envelope.ok, data.exit_code);
+    const codingResult = terminalCodingResult(data.coding_result, data.run_id, data.exit_code);
     return {
       kind: "terminal",
       command: "run",
-      state: executionState(data.status, data.exit_code),
+      state: codingExecutionState(codingResult),
       runId: data.run_id,
       sessionId: data.session_id,
       taskId: data.task_id,
@@ -267,6 +309,7 @@ export function parseAerieJsonLine(line: string): AerieCliRecord {
       errorText: data.result_error,
       exitCode: data.exit_code,
       data: envelope.data,
+      codingResult,
       ...(data.replaces_run_id === undefined ? {} : { replacesRunId: data.replaces_run_id }),
     };
   }
@@ -275,10 +318,15 @@ export function parseAerieJsonLine(line: string): AerieCliRecord {
     requireEnvelopeOk(envelope.ok, data.exit_code);
     const run = data.run;
     const status = run?.status ?? (data.exit_code === 0 ? "completed" : "failed");
+    const codingResult = run === null
+      ? undefined
+      : terminalCodingResult(data.coding_result, run.run_id, data.exit_code);
     return {
       kind: "terminal",
       command: "resume",
-      state: executionState(status, data.exit_code),
+      state: codingResult === undefined
+        ? executionState(status, data.exit_code)
+        : codingExecutionState(codingResult),
       runId: run?.run_id ?? "",
       sessionId: data.session_id,
       taskId: run?.task_id ?? "",
@@ -287,6 +335,7 @@ export function parseAerieJsonLine(line: string): AerieCliRecord {
       errorText: run?.result_error ?? "",
       exitCode: data.exit_code,
       data: envelope.data,
+      ...(codingResult === undefined ? {} : { codingResult }),
     };
   }
   if (envelope.type === "cancel.result") {

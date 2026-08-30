@@ -8,6 +8,7 @@ import type { Registry } from "../storage/registry.ts";
 import { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import { resolveWorkspacePaths } from "../workspaces/workspace-store.ts";
 import { AerieExecutionLease } from "./execution-lease.ts";
+import { AERIE_CODING_RESULT_V1_DIGEST } from "./coding-result-contract.ts";
 
 const PROBE_LIMIT_BYTES = 64 * 1024;
 const PROBE_TIMEOUT_MS = 5_000;
@@ -21,6 +22,7 @@ export interface AerieReadinessReport {
   runtimeContract: string;
   runtimeBuildId: string;
   agentPackDigest: string;
+  codingResultContractDigest: string;
   transport: "in-process" | "";
   modelStatus: "ready" | "failed" | "unused" | "not_applicable";
   dataIdentity: string;
@@ -68,6 +70,7 @@ export async function inspectAerieReadiness(
       runtimeContract: "",
       runtimeBuildId: "",
       agentPackDigest: "",
+      codingResultContractDigest: "",
       transport: "",
       modelStatus: "not_applicable",
       dataIdentity: "",
@@ -86,6 +89,7 @@ export async function inspectAerieReadiness(
       runtimeContract: "",
       runtimeBuildId: "",
       agentPackDigest: "",
+      codingResultContractDigest: "",
       transport: "",
       modelStatus: "unused",
       dataIdentity: "",
@@ -105,6 +109,7 @@ export async function inspectAerieReadiness(
       runtimeContract: "",
       runtimeBuildId: "",
       agentPackDigest: "",
+      codingResultContractDigest: "",
       transport: "",
       modelStatus: "failed",
       dataIdentity: dataIdentity(paths),
@@ -150,6 +155,7 @@ export async function inspectAerieReadiness(
         cliVersion: version.cli,
         machineContract: version.machineContract,
         linkedResendContract: version.linkedResendContract,
+        codingResultContractDigest: version.codingResultContractDigest,
         transport: runtime.transport,
         codingContract: runtime.codingContract,
         runtimeBuildId: runtime.runtimeBuildId,
@@ -164,6 +170,7 @@ export async function inspectAerieReadiness(
         runtimeContract: version.runtimeContract,
         runtimeBuildId: runtime.runtimeBuildId,
         agentPackDigest: runtime.agentPackDigest,
+        codingResultContractDigest: version.codingResultContractDigest,
         transport: runtime.transport,
         modelStatus: modelsReady ? "ready" as const : "failed" as const,
         dataIdentity: `sha256:${runtime.dataIdentity}`,
@@ -185,6 +192,7 @@ export async function inspectAerieReadiness(
       runtimeContract: "",
       runtimeBuildId: "",
       agentPackDigest: "",
+      codingResultContractDigest: "",
       transport: "",
       modelStatus: "failed",
       dataIdentity: dataIdentity(paths),
@@ -207,6 +215,7 @@ async function probeAerieVersion(
   transport: "in-process";
   machineContract: "aerie.machine.v1";
   linkedResendContract: "aerie.linked-resend.v1";
+  codingResultContractDigest: string;
 }> {
   const envelope = await probeAerieCommand(binary, ["version", "--json"], paths);
   const data = envelope.data;
@@ -225,6 +234,7 @@ async function probeAerieVersion(
     record.runtime_contract !== "flyclaw.coding.v3" ||
     record.machine_contract !== "aerie.machine.v1" ||
     record.linked_resend_contract !== "aerie.linked-resend.v1" ||
+    record.coding_result_contract_digest !== AERIE_CODING_RESULT_V1_DIGEST ||
     typeof record.runtime_build_id !== "string" || record.runtime_build_id.trim() === "" ||
     typeof record.coding_pack_digest !== "string" || !/^sha256:[0-9a-f]{64}$/u.test(record.coding_pack_digest) ||
     record.runtime_transport !== "in-process"
@@ -239,6 +249,7 @@ async function probeAerieVersion(
     transport: record.runtime_transport,
     machineContract: record.machine_contract,
     linkedResendContract: record.linked_resend_contract,
+    codingResultContractDigest: record.coding_result_contract_digest,
   };
 }
 
@@ -293,6 +304,7 @@ export function aerieExecutionCompatibilityIdentity(input: {
   cliVersion: string;
   machineContract: "aerie.machine.v1";
   linkedResendContract: "aerie.linked-resend.v1";
+  codingResultContractDigest: string;
   transport: "in-process";
   codingContract: string;
   runtimeBuildId: string;
@@ -303,6 +315,7 @@ export function aerieExecutionCompatibilityIdentity(input: {
     cli_version: input.cliVersion,
     machine_contract: input.machineContract,
     linked_resend_contract: input.linkedResendContract,
+    coding_result_contract_digest: input.codingResultContractDigest,
     transport: input.transport,
     coding_contract: input.codingContract,
     agent_pack_digest: input.agentPackDigest,
