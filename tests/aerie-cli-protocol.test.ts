@@ -89,6 +89,21 @@ describe("Aerie CLI protocol", () => {
       runId: "run-1",
       resumeId: "run-1",
     });
+    expect(parseAerieJsonLine(output("resume.result", {
+      session_id: "session-1",
+      exit_code: 130,
+      resume_id: "run-omitted",
+      coding_result: codingResult("run-omitted", "cancelled"),
+      output_omitted: "machine envelope exceeded the bounded line budget",
+    }, false))).toMatchObject({
+      kind: "terminal",
+      command: "resume",
+      state: "cancelled",
+      runId: "run-omitted",
+      resumeId: "run-omitted",
+      exitCode: 130,
+      codingResult: { status: "cancelled" },
+    });
     expect(parseAerieTranscript([
       event("run.accepted", {
         run_id: "run-2",

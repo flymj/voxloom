@@ -70,7 +70,7 @@ const resumeResultDataSchema = z.object({
     status: z.string().min(1),
     result_message: z.string().optional().default(""),
     result_error: z.string().optional().default(""),
-  }).passthrough().nullable(),
+  }).passthrough().nullable().optional(),
   exit_code: z.number().int(),
   resume_id: z.string().optional(),
   resumed: z.boolean().optional(),
@@ -316,21 +316,44 @@ export function parseAerieJsonLine(line: string): AerieCliRecord {
   if (envelope.type === "resume.result") {
     const data = resumeResultDataSchema.parse(envelope.data);
     requireEnvelopeOk(envelope.ok, data.exit_code);
-    const run = data.run;
+    const run = data.run ?? null;
     const status = run?.status ?? (data.exit_code === 0 ? "completed" : "failed");
-    const codingResult = run === null
-      ? undefined
-      : terminalCodingResult(data.coding_result, run.run_id, data.exit_code);
+    let codingResult: AerieCodingResultV1 | undefined;
+    if (data.coding_result !== undefined) {
+      if (run !== null) {
+        codingResult = terminalCodingResult(
+          data.coding_result,
+          run.run_id,
+          data.exit_code,
+        );
+      } else {
+        let resultIdentity: AerieCodingResultV1;
+        try {
+          resultIdentity = parseAerieCodingResult(data.coding_result);
+        } catch (error) {
+          throw protocolError(
+            `coding result is invalid${error instanceof Error ? `: ${error.message}` : ""}`,
+            error,
+          );
+        }
+        codingResult = terminalCodingResult(
+          data.coding_result,
+          resultIdentity.runId,
+          data.exit_code,
+        );
+      }
+    }
+    const runId = run?.run_id ?? codingResult?.runId ?? data.resume_id ?? "";
     return {
       kind: "terminal",
       command: "resume",
       state: codingResult === undefined
         ? executionState(status, data.exit_code)
         : codingExecutionState(codingResult),
-      runId: run?.run_id ?? "",
+      runId,
       sessionId: data.session_id,
       taskId: run?.task_id ?? "",
-      resumeId: data.resume_id ?? run?.run_id ?? "",
+      resumeId: data.resume_id ?? runId,
       resultText: run?.result_message ?? "",
       errorText: run?.result_error ?? "",
       exitCode: data.exit_code,
