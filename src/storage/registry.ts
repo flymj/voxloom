@@ -39,7 +39,7 @@ import {
   type WorkspacePoolCreate,
 } from "../automation/model.ts";
 
-const SCHEMA_VERSION = 19;
+const SCHEMA_VERSION = 20;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS schema_meta(
   singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -346,6 +346,42 @@ CREATE TABLE IF NOT EXISTS coding_task_message_schedule(
   updated_at INTEGER NOT NULL,
   PRIMARY KEY(task_id,kind)
 );
+CREATE TABLE IF NOT EXISTS coding_attempt_schedule(
+  attempt_id TEXT PRIMARY KEY,
+  installation_id TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN (
+    'queued','running','retry','cancel_requested','waiting_user',
+    'completed','failed','cancelled'
+  )),
+  attempt_count INTEGER NOT NULL,
+  lease_owner TEXT,
+  lease_until INTEGER,
+  available_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_coding_attempt_schedule_claim
+  ON coding_attempt_schedule(
+    status,available_at,lease_until,created_at,attempt_id
+  );
+CREATE TABLE IF NOT EXISTS coding_delivery_schedule(
+  delivery_id TEXT PRIMARY KEY,
+  attempt_id TEXT NOT NULL,
+  installation_id TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN (
+    'pending','processing','retry','completed','dead_letter'
+  )),
+  attempt_count INTEGER NOT NULL,
+  lease_owner TEXT,
+  lease_until INTEGER,
+  available_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_coding_delivery_schedule_claim
+  ON coding_delivery_schedule(
+    status,available_at,lease_until,created_at,delivery_id
+  );
 CREATE TABLE IF NOT EXISTS audit(
   audit_id TEXT PRIMARY KEY,
   action TEXT NOT NULL,
@@ -377,6 +413,8 @@ const COUNTABLE_TABLES = new Set([
   "coding_integration_leases",
   "coding_notification_schedule",
   "coding_task_message_schedule",
+  "coding_attempt_schedule",
+  "coding_delivery_schedule",
   "audit",
 ] as const);
 
@@ -474,6 +512,39 @@ export interface CodingTaskMessageScheduleRecord {
   kind: CodingTaskMessageKind;
   installationId: string;
   status: "pending" | "processing" | "retry" | "completed" | "failed" | "blocked";
+  attemptCount: number;
+  leaseOwner: string | null;
+  leaseUntil: number | null;
+  availableAt: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CodingAttemptScheduleRecord {
+  attemptId: string;
+  installationId: string;
+  status:
+    | "queued"
+    | "running"
+    | "retry"
+    | "cancel_requested"
+    | "waiting_user"
+    | "completed"
+    | "failed"
+    | "cancelled";
+  attemptCount: number;
+  leaseOwner: string | null;
+  leaseUntil: number | null;
+  availableAt: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CodingDeliveryScheduleRecord {
+  deliveryId: string;
+  attemptId: string;
+  installationId: string;
+  status: "pending" | "processing" | "retry" | "completed" | "dead_letter";
   attemptCount: number;
   leaseOwner: string | null;
   leaseUntil: number | null;
@@ -695,6 +766,31 @@ interface CodingTaskMessageScheduleRow {
   kind: CodingTaskMessageKind;
   installation_id: string;
   status: CodingTaskMessageScheduleRecord["status"];
+  attempt_count: number;
+  lease_owner: string | null;
+  lease_until: number | null;
+  available_at: number;
+  created_at: number;
+  updated_at: number;
+}
+
+interface CodingAttemptScheduleRow {
+  attempt_id: string;
+  installation_id: string;
+  status: CodingAttemptScheduleRecord["status"];
+  attempt_count: number;
+  lease_owner: string | null;
+  lease_until: number | null;
+  available_at: number;
+  created_at: number;
+  updated_at: number;
+}
+
+interface CodingDeliveryScheduleRow {
+  delivery_id: string;
+  attempt_id: string;
+  installation_id: string;
+  status: CodingDeliveryScheduleRecord["status"];
   attempt_count: number;
   lease_owner: string | null;
   lease_until: number | null;
@@ -1000,6 +1096,39 @@ function codingTaskMessageScheduleFromRow(
   return {
     taskId: row.task_id,
     kind: row.kind,
+    installationId: row.installation_id,
+    status: row.status,
+    attemptCount: row.attempt_count,
+    leaseOwner: row.lease_owner,
+    leaseUntil: row.lease_until,
+    availableAt: row.available_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function codingAttemptScheduleFromRow(
+  row: CodingAttemptScheduleRow,
+): CodingAttemptScheduleRecord {
+  return {
+    attemptId: row.attempt_id,
+    installationId: row.installation_id,
+    status: row.status,
+    attemptCount: row.attempt_count,
+    leaseOwner: row.lease_owner,
+    leaseUntil: row.lease_until,
+    availableAt: row.available_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function codingDeliveryScheduleFromRow(
+  row: CodingDeliveryScheduleRow,
+): CodingDeliveryScheduleRecord {
+  return {
+    deliveryId: row.delivery_id,
+    attemptId: row.attempt_id,
     installationId: row.installation_id,
     status: row.status,
     attemptCount: row.attempt_count,
@@ -1364,6 +1493,13 @@ export class Registry {
               );
           `);
           current = 19;
+        }
+        if (current === 19) {
+          // Attempt and delivery scheduling are keyed by immutable workspace
+          // records. SCHEMA has already created the additive v20 tables; this
+          // version step deliberately leaves the legacy task scheduler intact
+          // while installations are cut over through the durable outbox.
+          current = 20;
         }
         if (current !== version.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
@@ -3680,6 +3816,345 @@ export class Registry {
       throw new Error(`cancellable coding task ${taskId} not found`);
     }
     return this.getCodingTaskSchedule(taskId)!;
+  }
+
+  ensureCodingAttemptSchedule(input: {
+    attemptId: string;
+    installationId: string;
+    availableAt: number;
+  }): CodingAttemptScheduleRecord {
+    if (
+      input.attemptId.trim() === "" ||
+      input.installationId.trim() === "" ||
+      !Number.isSafeInteger(input.availableAt) ||
+      input.availableAt < 0
+    ) {
+      throw new Error("coding attempt schedule is invalid");
+    }
+    return this.db.transaction(() => {
+      const existing = this.getCodingAttemptSchedule(input.attemptId);
+      if (existing !== null) {
+        if (existing.installationId !== input.installationId) {
+          throw new PersistenceConflictError("coding attempt schedule replay differs");
+        }
+        return existing;
+      }
+      this.db.query(
+        `INSERT INTO coding_attempt_schedule(
+           attempt_id,installation_id,status,attempt_count,lease_owner,
+           lease_until,available_at,created_at,updated_at
+         ) VALUES(?,?,'queued',0,NULL,NULL,?,?,?)`,
+      ).run(
+        input.attemptId,
+        input.installationId,
+        input.availableAt,
+        input.availableAt,
+        input.availableAt,
+      );
+      return this.getCodingAttemptSchedule(input.attemptId)!;
+    }).immediate();
+  }
+
+  getCodingAttemptSchedule(attemptId: string): CodingAttemptScheduleRecord | null {
+    const row = this.db.query(
+      "SELECT * FROM coding_attempt_schedule WHERE attempt_id=?",
+    ).get(attemptId) as CodingAttemptScheduleRow | null;
+    return row === null ? null : codingAttemptScheduleFromRow(row);
+  }
+
+  listCodingAttemptSchedules(): CodingAttemptScheduleRecord[] {
+    return (this.db.query(
+      "SELECT * FROM coding_attempt_schedule ORDER BY created_at,attempt_id",
+    ).all() as CodingAttemptScheduleRow[]).map(codingAttemptScheduleFromRow);
+  }
+
+  countLiveCodingAttemptLeases(installationId: string, now: number): number {
+    if (
+      installationId.trim() === "" ||
+      !Number.isSafeInteger(now) ||
+      now < 0
+    ) {
+      throw new Error("coding attempt lease count is invalid");
+    }
+    return Number((this.db.query(
+      `SELECT COUNT(*) AS count FROM coding_attempt_schedule
+       WHERE installation_id=?
+         AND status IN ('running','cancel_requested')
+         AND lease_until IS NOT NULL AND lease_until>=?`,
+    ).get(installationId, now) as { count: number }).count);
+  }
+
+  claimCodingAttempt(
+    owner: string,
+    now: number,
+    leaseMs: number,
+  ): CodingAttemptScheduleRecord | null {
+    if (
+      owner.trim() === "" ||
+      !Number.isSafeInteger(now) ||
+      now < 0 ||
+      !Number.isSafeInteger(leaseMs) ||
+      leaseMs < 1
+    ) {
+      throw new Error("coding attempt lease is invalid");
+    }
+    return this.db.transaction(() => {
+      const row = this.db.query(
+        `SELECT attempt_id FROM coding_attempt_schedule
+         WHERE ((status IN ('queued','retry') AND available_at<=?
+                 AND lease_until IS NULL)
+            OR (status='running' AND lease_until<?)
+            OR (status='cancel_requested' AND available_at<=?
+                AND (lease_until IS NULL OR lease_until<?)))
+         ORDER BY created_at,attempt_id LIMIT 1`,
+      ).get(now, now, now, now) as { attempt_id: string } | null;
+      if (row === null) return null;
+      this.db.query(
+        `UPDATE coding_attempt_schedule
+         SET status=CASE WHEN status='cancel_requested'
+                         THEN 'cancel_requested' ELSE 'running' END,
+             attempt_count=attempt_count+1,lease_owner=?,lease_until=?,updated_at=?
+         WHERE attempt_id=?`,
+      ).run(owner, now + leaseMs, now, row.attempt_id);
+      return this.getCodingAttemptSchedule(row.attempt_id);
+    }).immediate();
+  }
+
+  heartbeatCodingAttempt(
+    attemptId: string,
+    owner: string,
+    now: number,
+    leaseMs: number,
+  ): CodingAttemptScheduleRecord {
+    if (
+      attemptId.trim() === "" ||
+      owner.trim() === "" ||
+      !Number.isSafeInteger(now) ||
+      now < 0 ||
+      !Number.isSafeInteger(leaseMs) ||
+      leaseMs < 1
+    ) {
+      throw new Error("coding attempt heartbeat is invalid");
+    }
+    const changed = this.db.query(
+      `UPDATE coding_attempt_schedule SET lease_until=?,updated_at=?
+       WHERE attempt_id=? AND status IN ('running','cancel_requested')
+         AND lease_owner=? AND lease_until>=?`,
+    ).run(now + leaseMs, now, attemptId, owner, now);
+    if (Number(changed.changes) !== 1) {
+      throw new PersistenceConflictError("coding attempt lease ownership changed");
+    }
+    return this.getCodingAttemptSchedule(attemptId)!;
+  }
+
+  retryCodingAttemptSchedule(attemptId: string, availableAt: number): void {
+    const changed = this.db.query(
+      `UPDATE coding_attempt_schedule
+       SET status='retry',lease_owner=NULL,lease_until=NULL,
+           available_at=?,updated_at=?
+       WHERE attempt_id=? AND status IN ('running','cancel_requested')`,
+    ).run(availableAt, Date.now(), attemptId);
+    if (Number(changed.changes) !== 1) {
+      throw new Error(`claimable coding attempt ${attemptId} not found`);
+    }
+  }
+
+  completeCodingAttemptSchedule(
+    attemptId: string,
+    status: "waiting_user" | "completed" | "failed" | "cancelled",
+    now: number,
+    options: { expectedStatus?: CodingAttemptScheduleRecord["status"] } = {},
+  ): CodingAttemptScheduleRecord {
+    return this.db.transaction(() => {
+      const existing = this.getCodingAttemptSchedule(attemptId);
+      if (existing === null) {
+        throw new Error(`coding attempt schedule ${attemptId} not found`);
+      }
+      if (existing.status === status) return existing;
+      const expectedStatus = options.expectedStatus;
+      if (expectedStatus !== undefined) {
+        if (existing.status !== expectedStatus) {
+          throw new PersistenceConflictError("coding attempt schedule status changed");
+        }
+      } else if (
+        existing.status !== "running" && existing.status !== "cancel_requested"
+      ) {
+        throw new PersistenceConflictError("coding attempt schedule is not running");
+      }
+      const changed = this.db.query(
+        `UPDATE coding_attempt_schedule
+         SET status=?,lease_owner=NULL,lease_until=NULL,updated_at=?
+         WHERE attempt_id=? AND status=?`,
+      ).run(status, now, attemptId, existing.status);
+      if (Number(changed.changes) !== 1) {
+        throw new PersistenceConflictError("coding attempt schedule status changed");
+      }
+      return this.getCodingAttemptSchedule(attemptId)!;
+    }).immediate();
+  }
+
+  requestCodingAttemptCancellation(
+    attemptId: string,
+    now: number,
+  ): CodingAttemptScheduleRecord {
+    const changed = this.db.query(
+      `UPDATE coding_attempt_schedule
+       SET status=CASE WHEN status IN ('queued','retry','waiting_user')
+                       THEN 'cancelled' ELSE 'cancel_requested' END,
+           lease_owner=CASE WHEN status IN ('queued','retry','waiting_user')
+                            THEN NULL ELSE lease_owner END,
+           lease_until=CASE WHEN status IN ('queued','retry','waiting_user')
+                            THEN NULL ELSE lease_until END,
+           updated_at=?
+       WHERE attempt_id=? AND status IN (
+         'queued','retry','running','cancel_requested','waiting_user'
+       )`,
+    ).run(now, attemptId);
+    if (Number(changed.changes) !== 1) {
+      throw new Error(`cancellable coding attempt ${attemptId} not found`);
+    }
+    return this.getCodingAttemptSchedule(attemptId)!;
+  }
+
+  ensureCodingDeliverySchedule(input: {
+    deliveryId: string;
+    attemptId: string;
+    installationId: string;
+    availableAt: number;
+  }): CodingDeliveryScheduleRecord {
+    if (
+      input.deliveryId.trim() === "" ||
+      input.attemptId.trim() === "" ||
+      input.installationId.trim() === "" ||
+      !Number.isSafeInteger(input.availableAt) ||
+      input.availableAt < 0
+    ) {
+      throw new Error("coding delivery schedule is invalid");
+    }
+    return this.db.transaction(() => {
+      const existing = this.getCodingDeliverySchedule(input.deliveryId);
+      if (existing !== null) {
+        if (
+          existing.attemptId !== input.attemptId ||
+          existing.installationId !== input.installationId
+        ) {
+          throw new PersistenceConflictError("coding delivery schedule replay differs");
+        }
+        return existing;
+      }
+      this.db.query(
+        `INSERT INTO coding_delivery_schedule(
+           delivery_id,attempt_id,installation_id,status,attempt_count,
+           lease_owner,lease_until,available_at,created_at,updated_at
+         ) VALUES(?,?,?,'pending',0,NULL,NULL,?,?,?)`,
+      ).run(
+        input.deliveryId,
+        input.attemptId,
+        input.installationId,
+        input.availableAt,
+        input.availableAt,
+        input.availableAt,
+      );
+      return this.getCodingDeliverySchedule(input.deliveryId)!;
+    }).immediate();
+  }
+
+  getCodingDeliverySchedule(deliveryId: string): CodingDeliveryScheduleRecord | null {
+    const row = this.db.query(
+      "SELECT * FROM coding_delivery_schedule WHERE delivery_id=?",
+    ).get(deliveryId) as CodingDeliveryScheduleRow | null;
+    return row === null ? null : codingDeliveryScheduleFromRow(row);
+  }
+
+  listCodingDeliverySchedules(): CodingDeliveryScheduleRecord[] {
+    return (this.db.query(
+      "SELECT * FROM coding_delivery_schedule ORDER BY created_at,delivery_id",
+    ).all() as CodingDeliveryScheduleRow[]).map(codingDeliveryScheduleFromRow);
+  }
+
+  claimCodingDelivery(
+    owner: string,
+    now: number,
+    leaseMs: number,
+  ): CodingDeliveryScheduleRecord | null {
+    if (
+      owner.trim() === "" ||
+      !Number.isSafeInteger(now) ||
+      now < 0 ||
+      !Number.isSafeInteger(leaseMs) ||
+      leaseMs < 1
+    ) {
+      throw new Error("coding delivery lease is invalid");
+    }
+    return this.db.transaction(() => {
+      const row = this.db.query(
+        `SELECT delivery_id FROM coding_delivery_schedule
+         WHERE ((status IN ('pending','retry') AND available_at<=?
+                 AND lease_until IS NULL)
+            OR (status='processing' AND lease_until<?))
+         ORDER BY created_at,delivery_id LIMIT 1`,
+      ).get(now, now) as { delivery_id: string } | null;
+      if (row === null) return null;
+      this.db.query(
+        `UPDATE coding_delivery_schedule
+         SET status='processing',attempt_count=attempt_count+1,
+             lease_owner=?,lease_until=?,updated_at=?
+         WHERE delivery_id=?`,
+      ).run(owner, now + leaseMs, now, row.delivery_id);
+      return this.getCodingDeliverySchedule(row.delivery_id);
+    }).immediate();
+  }
+
+  heartbeatCodingDelivery(
+    deliveryId: string,
+    owner: string,
+    now: number,
+    leaseMs: number,
+  ): CodingDeliveryScheduleRecord {
+    const changed = this.db.query(
+      `UPDATE coding_delivery_schedule SET lease_until=?,updated_at=?
+       WHERE delivery_id=? AND status='processing'
+         AND lease_owner=? AND lease_until>=?`,
+    ).run(now + leaseMs, now, deliveryId, owner, now);
+    if (Number(changed.changes) !== 1) {
+      throw new PersistenceConflictError("coding delivery lease ownership changed");
+    }
+    return this.getCodingDeliverySchedule(deliveryId)!;
+  }
+
+  retryCodingDeliverySchedule(deliveryId: string, availableAt: number): void {
+    const changed = this.db.query(
+      `UPDATE coding_delivery_schedule
+       SET status='retry',lease_owner=NULL,lease_until=NULL,
+           available_at=?,updated_at=?
+       WHERE delivery_id=? AND status='processing'`,
+    ).run(availableAt, Date.now(), deliveryId);
+    if (Number(changed.changes) !== 1) {
+      throw new Error(`processing coding delivery ${deliveryId} not found`);
+    }
+  }
+
+  completeCodingDeliverySchedule(
+    deliveryId: string,
+    status: "completed" | "dead_letter",
+    now: number,
+  ): CodingDeliveryScheduleRecord {
+    return this.db.transaction(() => {
+      const existing = this.getCodingDeliverySchedule(deliveryId);
+      if (existing === null) {
+        throw new Error(`coding delivery schedule ${deliveryId} not found`);
+      }
+      if (existing.status === status) return existing;
+      const changed = this.db.query(
+        `UPDATE coding_delivery_schedule
+         SET status=?,lease_owner=NULL,lease_until=NULL,updated_at=?
+         WHERE delivery_id=? AND status='processing'`,
+      ).run(status, now, deliveryId);
+      if (Number(changed.changes) !== 1) {
+        throw new PersistenceConflictError("coding delivery schedule is not processing");
+      }
+      return this.getCodingDeliverySchedule(deliveryId)!;
+    }).immediate();
   }
 
   acquireCodingIntegrationLease(input: {

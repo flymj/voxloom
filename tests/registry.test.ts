@@ -137,7 +137,7 @@ describe("registry", () => {
       reactionEmoji: "👀",
     });
     expect(registry.count("message_effects")).toBe(0);
-    expect(registry.schemaVersion()).toBe(19);
+    expect(registry.schemaVersion()).toBe(20);
   });
 
   test("persists the Agent coding execution mode and maps stored values explicitly", () => {
@@ -153,7 +153,7 @@ describe("registry", () => {
       modelId: "fixture:model",
       capabilityPacks: ["coding"],
     });
-    expect(registry.schemaVersion()).toBe(19);
+    expect(registry.schemaVersion()).toBe(20);
     expect(created.codingExecutionMode).toBe("background");
     expect(registry.count("coding_task_message_schedule")).toBe(0);
     expect(
@@ -211,7 +211,7 @@ describe("registry", () => {
 
     const registry = Registry.open(path);
     registries.push(registry);
-    expect(registry.schemaVersion()).toBe(19);
+    expect(registry.schemaVersion()).toBe(20);
     expect(registry.count("runtime_sessions")).toBe(2);
     expect(registry.getRuntimeSession("scope-1")).toMatchObject({
       createdInstructionRevision: 2,
@@ -674,6 +674,72 @@ describe("registry", () => {
       },
     });
     expect(registry.countLiveCodingTaskLeases("installation-a", 12)).toBe(1);
+  });
+
+  test("leases attempt and delivery schedules independently and reclaims expiry", () => {
+    const registry = createRegistry();
+
+    expect(registry.ensureCodingAttemptSchedule({
+      attemptId: "attempt-a",
+      installationId: "installation-a",
+      availableAt: 10,
+    })).toMatchObject({
+      attemptId: "attempt-a",
+      status: "queued",
+      attemptCount: 0,
+    });
+    expect(registry.ensureCodingAttemptSchedule({
+      attemptId: "attempt-waiting",
+      installationId: "installation-a",
+      availableAt: 10,
+    })).toMatchObject({ status: "queued" });
+    registry.completeCodingAttemptSchedule("attempt-waiting", "waiting_user", 11, {
+      expectedStatus: "queued",
+    });
+
+    expect(registry.claimCodingAttempt("worker-a", 12, 50)).toMatchObject({
+      attemptId: "attempt-a",
+      status: "running",
+      attemptCount: 1,
+      leaseOwner: "worker-a",
+      leaseUntil: 62,
+    });
+    expect(registry.claimCodingAttempt("worker-b", 61, 50)).toBeNull();
+    expect(registry.claimCodingAttempt("worker-b", 63, 50)).toMatchObject({
+      attemptId: "attempt-a",
+      attemptCount: 2,
+      leaseOwner: "worker-b",
+    });
+    registry.completeCodingAttemptSchedule("attempt-a", "completed", 64);
+    expect(registry.claimCodingAttempt("worker-c", 65, 50)).toBeNull();
+
+    expect(registry.ensureCodingDeliverySchedule({
+      deliveryId: "delivery-a",
+      attemptId: "attempt-a",
+      installationId: "installation-a",
+      availableAt: 20,
+    })).toMatchObject({
+      deliveryId: "delivery-a",
+      attemptId: "attempt-a",
+      status: "pending",
+    });
+    expect(registry.claimCodingDelivery("delivery-worker", 20, 40)).toMatchObject({
+      deliveryId: "delivery-a",
+      status: "processing",
+      leaseOwner: "delivery-worker",
+    });
+    registry.completeCodingDeliverySchedule("delivery-a", "completed", 21);
+
+    expect(registry.count("coding_attempt_schedule")).toBe(2);
+    expect(registry.count("coding_delivery_schedule")).toBe(1);
+    expect(() => registry.ensureCodingAttemptSchedule({
+      attemptId: "attempt-a",
+      installationId: "installation-b",
+      availableAt: 10,
+    })).toThrow(PersistenceConflictError);
+    expect(JSON.stringify(registry.listCodingAttemptSchedules())).not.toContain(
+      "repository",
+    );
   });
 
   test("persists one Runtime session per durable scope across instruction revisions", () => {
