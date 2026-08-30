@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 
 import { Dispatcher } from "../src/dispatch/dispatcher.ts";
 import { CodingTaskScheduler } from "../src/coding/task-scheduler.ts";
+import { CodingNotificationScheduler } from "../src/coding/notification-service.ts";
 import { CodingTaskService } from "../src/coding/task-service.ts";
 import { WorkspaceKnowledgeContext } from "../src/knowledge/context.ts";
 import { DynamicKnowledgeService } from "../src/knowledge/dynamic-service.ts";
@@ -759,6 +760,128 @@ test("coding task preparation may ask one clarification without creating work", 
     fixture.workspaceManager.open(installation).listCodingTasks(),
   ).toHaveLength(0);
   expect(fixture.channel.sent[0]?.message.text).toBe("需要修改哪个登录入口？");
+});
+
+test("direct coding clarification replies on the source card instead of proactive direct send", async () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind(
+    "direct-a",
+    "Builder",
+    "Build and verify",
+    {
+      capabilityPacks: ["assistant", "coding"],
+      codingWorkspace: true,
+      conversationKind: "direct",
+    },
+  );
+  fixture.runtime.intentPreview = {
+    selectedCapability: "coding",
+    intent: "change",
+    workflow: "implementation",
+    confidence: 0.9,
+    requiresWrite: true,
+  };
+  fixture.runtime.preparationResult = {
+    status: "clarification_required",
+    question: "需要修改哪个登录入口？",
+  };
+  const inboxId = fixture.acceptDirect("direct-a", "event-a", "修一下登录");
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  expect(
+    fixture.workspaceManager.open(installation).listCodingTasks(),
+  ).toHaveLength(0);
+  expect(fixture.channel.sent).toHaveLength(0);
+  expect(fixture.channel.starts).toHaveLength(1);
+  expect(fixture.channel.updates.at(-1)).toMatchObject({
+    content: "需要修改哪个登录入口？",
+    final: true,
+  });
+  expect(fixture.registry.getMessageEffect(inboxId)?.cardState).toBe("finalized");
+  expect(fixture.registry.count("outbound")).toBe(0);
+});
+
+test("direct background coding acceptance stays on a source card for later completion", async () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind(
+    "direct-a",
+    "Builder",
+    "Build and verify",
+    {
+      capabilityPacks: ["assistant", "coding"],
+      codingWorkspace: true,
+      codingExecutionMode: "background",
+      conversationKind: "direct",
+    },
+  );
+  fixture.runtime.intentPreview = {
+    selectedCapability: "coding",
+    intent: "inspect bound repository implementation",
+    workflow: "plan",
+    confidence: 1,
+    requiresWrite: false,
+  };
+  fixture.runtime.preparationResult = {
+    status: "ready",
+    brief: {
+      schemaVersion: "voxloom.coding-task-brief.v1",
+      intention: "只读定位异步 Coding Task 的入队位置",
+      steps: ["定位入队入口", "整理源码证据"],
+      deliverables: [],
+      source: "model",
+    },
+  };
+  const inboxId = fixture.acceptDirect(
+    "direct-a",
+    "event-a",
+    "请只读检查代码，说明异步 Coding Task 在哪里入队。",
+  );
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  const tasks = fixture.workspaceManager.open(installation).listCodingTasks();
+  expect(tasks).toHaveLength(1);
+  expect(tasks[0]).toMatchObject({ status: "queued", executionMode: "background" });
+  expect(fixture.channel.sent).toHaveLength(0);
+  expect(fixture.channel.starts).toHaveLength(1);
+  expect(fixture.channel.starts[0]?.content).toContain("收到，任务已进入后台");
+  expect(fixture.channel.updates).toHaveLength(0);
+  expect(fixture.registry.getMessageEffect(inboxId)?.cardState).toBe("delivered");
+  expect(
+    fixture.workspaceManager
+      .open(installation)
+      .getCodingTaskMessageEffect(tasks[0]!.taskId, "acceptance"),
+  ).toMatchObject({ state: "delivered" });
+  expect(fixture.registry.count("outbound")).toBe(0);
+
+  const execution = new CodingTaskScheduler({
+    registry: fixture.registry,
+    workspaces: fixture.workspaceManager,
+    executor: fixture.codingExecutor,
+    workerId: "background-worker",
+    leaseMs: 1_000,
+  });
+  await execution.tick(1_100);
+  await execution.stop();
+  const notification = new CodingNotificationScheduler({
+    registry: fixture.registry,
+    workspaces: fixture.workspaceManager,
+    channels: fixture.channel,
+    workerId: "notification-worker",
+    leaseMs: 1_000,
+    maxAttempts: 3,
+  });
+  await notification.tick(1_200);
+
+  expect(fixture.channel.starts).toHaveLength(1);
+  expect(fixture.channel.updates).toHaveLength(1);
+  expect(fixture.channel.updates[0]).toMatchObject({
+    streamId: fixture.channel.starts[0]?.streamId,
+    content: expect.stringContaining("implemented and verified"),
+    final: true,
+  });
+  expect(fixture.registry.getMessageEffect(inboxId)?.cardState).toBe("finalized");
 });
 
 test("low-confidence coding intent asks for clarification before task admission", async () => {

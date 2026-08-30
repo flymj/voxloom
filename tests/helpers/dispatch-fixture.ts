@@ -333,13 +333,14 @@ export function makeDispatchFixture(
         capabilityPacks?: Array<"assistant" | "coding">;
         codingWorkspace?: boolean;
         codingExecutionMode?: "background" | "foreground";
+        conversationKind?: "group" | "direct";
       } = {},
     ) {
       registry.discover({
         provider: "dingtalk",
         connectionId: "c1",
         conversationId,
-        conversationKind: "group",
+        conversationKind: options.conversationKind ?? "group",
         displayName: conversationId,
         seenAt: 1,
       });

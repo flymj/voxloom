@@ -824,6 +824,32 @@ async function deliverDurableTaskMessage(input: {
   const connection = input.registry.getConnection(input.task.connectionId);
   const capabilities = input.channels.capabilities?.(input.task.connectionId);
   if (
+    input.task.conversationKind === "direct" &&
+    input.task.executionMode === "background" &&
+    (input.delivery.kind === "acceptance" ||
+      input.delivery.kind === "completion_direct") &&
+    connection?.streamingCardTemplateId !== null &&
+    connection?.streamingCardTemplateId !== undefined &&
+    capabilities?.streamingMessage === true &&
+    input.channels.startStream !== undefined &&
+    input.channels.updateStream !== undefined
+  ) {
+    return await deliverOnSourceCard({
+      registry: input.registry,
+      channels: input.channels,
+      task: input.task,
+      target,
+      content: input.delivery.content,
+      templateId: connection.streamingCardTemplateId,
+      contentKey: connection.streamingCardContentKey,
+      final: input.delivery.kind === "completion_direct",
+      error:
+        input.delivery.kind === "completion_direct" &&
+        input.delivery.terminalStatus === "failed",
+      operationIdentity: input.delivery.deliveryId,
+    });
+  }
+  if (
     input.delivery.kind === "completion_direct" &&
     input.task.executionMode === "background" &&
     connection?.streamingCardTemplateId !== null &&
@@ -937,6 +963,29 @@ async function deliverTaskMessage(
   const connection = registry.getConnection(task.connectionId);
   const capabilities = channels.capabilities?.(task.connectionId);
   if (
+    task.conversationKind === "direct" &&
+    task.executionMode === "background" &&
+    (kind === "acceptance" || kind === "completion_direct") &&
+    connection?.streamingCardTemplateId !== null &&
+    connection?.streamingCardTemplateId !== undefined &&
+    capabilities?.streamingMessage === true &&
+    channels.startStream !== undefined &&
+    channels.updateStream !== undefined
+  ) {
+    return await deliverOnSourceCard({
+      registry,
+      channels,
+      task,
+      target,
+      content: message.text,
+      templateId: connection.streamingCardTemplateId,
+      contentKey: connection.streamingCardContentKey,
+      final: kind === "completion_direct",
+      error: false,
+      operationIdentity: `${task.taskId}:${kind}`,
+    });
+  }
+  if (
     kind === "completion_direct" &&
     task.executionMode === "background" &&
     connection?.streamingCardTemplateId !== null &&
@@ -985,6 +1034,66 @@ async function deliverTaskMessage(
     return { providerMessageId: card.outTrackId, mode: "proactive" };
   }
   return await channels.send(target, message);
+}
+
+async function deliverOnSourceCard(input: {
+  registry: Registry;
+  channels: NotificationChannelPort;
+  task: CodingTaskRecord;
+  target: MessageTarget;
+  content: string;
+  templateId: string;
+  contentKey: string;
+  final: boolean;
+  error: boolean;
+  operationIdentity: string;
+}): Promise<SendReceipt> {
+  let card = input.registry.ensureMessageEffect(input.task.sourceInboxId);
+  if (card.cardState === "finalized") {
+    return { providerMessageId: card.outTrackId, mode: "proactive" };
+  }
+  if (card.cardState !== "delivered" && card.cardState !== "streaming") {
+    input.registry.recordCardState(input.task.sourceInboxId, { status: "creating" });
+    await input.channels.startStream!({
+      target: input.target,
+      streamId: card.outTrackId,
+      templateId: input.templateId,
+      contentKey: input.contentKey,
+      content: input.content,
+      title: codingTaskCardTitle(input.task),
+      feedbackEnabled: true,
+    });
+    card = input.registry.recordCardState(input.task.sourceInboxId, {
+      status: "delivered",
+      content: input.content,
+    });
+  }
+  if (input.final) {
+    const sequence = card.providerSequence + 1;
+    await input.channels.updateStream!({
+      connectionId: input.task.connectionId,
+      streamId: card.outTrackId,
+      operationId: notificationOperationId(input.operationIdentity, sequence),
+      contentKey: input.contentKey,
+      content: input.content,
+      full: true,
+      final: true,
+      error: input.error,
+    });
+    input.registry.recordCardState(input.task.sourceInboxId, {
+      status: "finalized",
+      providerSequence: sequence,
+      content: input.content,
+    });
+  }
+  return { providerMessageId: card.outTrackId, mode: "proactive" };
+}
+
+function codingTaskCardTitle(task: CodingTaskRecord): string {
+  const normalized = task.taskBrief.intention.replace(/\s+/gu, " ").trim();
+  if (normalized === "") return "编程任务";
+  const clipped = Array.from(normalized).slice(0, 32).join("");
+  return clipped === normalized ? clipped : `${clipped}…`;
 }
 
 function isTerminal(task: CodingTaskRecord): boolean {

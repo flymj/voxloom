@@ -639,7 +639,33 @@ export class Dispatcher {
             }
             return;
           }
-          this.#enqueuePlain(inbox, route.message, now);
+          if (
+            event.conversationKind === "direct" &&
+            connection.streamingCardTemplateId !== null &&
+            capabilities.streamingMessage
+          ) {
+            const delivery = new StreamDelivery({
+              registry: this.#registry,
+              channels: this.#channels,
+              inbox,
+              templateId: connection.streamingCardTemplateId,
+              contentKey: connection.streamingCardContentKey,
+              reactionEnabled: capabilities.reaction,
+              pathPolicy: this.#pathPolicy(installation),
+            });
+            await delivery.start();
+            await delivery.finish({
+              inboxId: inbox.inboxId,
+              installationId: installation.installationId,
+              runtimeSessionId: "intake",
+              runtimeRunId: `${route.kind}:${inbox.inboxId}`,
+              status: "completed",
+              resultText: route.message,
+              errorText: "",
+            });
+          } else {
+            this.#enqueuePlain(inbox, route.message, now);
+          }
           this.#registry.completeInbox(inbox.inboxId);
           return;
         }

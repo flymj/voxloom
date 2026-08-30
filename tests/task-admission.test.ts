@@ -128,6 +128,7 @@ test("fails closed when model preparation cannot prove a contextual request is s
     "apply those changes",
     "make those edits",
     "go ahead",
+    "好的，开始吧",
   ]) {
     const result = await new TaskAdmissionService(failing, { timeoutMs: 25 }).prepare({
       ...input,
@@ -144,6 +145,68 @@ test("fails closed when model preparation cannot prove a contextual request is s
       question: "我暂时无法可靠解析当前请求所引用的上下文，请把要执行的具体改动再发一条。",
     });
   }
+});
+
+test("admits a self-contained request after preparation times out despite conversation history", async () => {
+  const pending: CodingTaskPreparationPort = {
+    async prepareCodingTask() {
+      return await new Promise(() => {});
+    },
+  };
+
+  const result = await new TaskAdmissionService(pending, { timeoutMs: 5 }).prepare({
+    ...input,
+    message: "请只读检查 VoxLoom 的代码，说明异步 Coding Task 在哪里入队，不修改代码。",
+    conversationContext: [{
+      direction: "assistant",
+      actorDisplayName: "Builder",
+      text: "我们之前讨论过另一个部署问题。",
+    }],
+  });
+
+  expect(result).toMatchObject({
+    status: "ready",
+    brief: {
+      intention: "请只读检查 VoxLoom 的代码，说明异步 Coding Task 在哪里入队，不修改代码。",
+      source: "fallback",
+    },
+  });
+});
+
+test("gives an explicitly contextual request a longer model-resolution margin", async () => {
+  const delayed: CodingTaskPreparationPort = {
+    async prepareCodingTask() {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      return {
+        status: "ready",
+        brief: {
+          schemaVersion: "voxloom.coding-task-brief.v1",
+          intention: "按前序方案统一环境变量解析",
+          steps: ["定位 UI 与 CLI 的解析差异", "统一实现并验证"],
+          deliverables: [],
+          source: "model",
+        },
+      };
+    },
+  };
+
+  const result = await new TaskAdmissionService(delayed, {
+    timeoutMs: 5,
+    contextualTimeoutMs: 50,
+  }).prepare({
+    ...input,
+    message: "照做",
+    conversationContext: [{
+      direction: "assistant",
+      actorDisplayName: "Builder",
+      text: "建议统一 UI 和 CLI 的环境变量解析。",
+    }],
+  });
+
+  expect(result).toMatchObject({
+    status: "ready",
+    brief: { intention: "按前序方案统一环境变量解析", source: "model" },
+  });
 });
 
 test("times out preparation and safely retains ordinary code markup", async () => {

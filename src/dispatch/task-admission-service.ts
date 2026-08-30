@@ -94,16 +94,31 @@ export function projectCodingTaskReference(input: {
 
 export class TaskAdmissionService {
   readonly #timeoutMs: number;
+  readonly #contextualTimeoutMs: number;
   readonly #pathPolicy: PublicPathPolicy;
 
   constructor(
     private readonly preparation: CodingTaskPreparationPort,
-    options: { timeoutMs?: number; pathPolicy?: PublicPathPolicy } = {},
+    options: {
+      timeoutMs?: number;
+      contextualTimeoutMs?: number;
+      pathPolicy?: PublicPathPolicy;
+    } = {},
   ) {
     this.#timeoutMs = options.timeoutMs ?? 2_500;
+    this.#contextualTimeoutMs =
+      options.contextualTimeoutMs ?? Math.max(this.#timeoutMs, 15_000);
     this.#pathPolicy = options.pathPolicy ?? DEFAULT_PUBLIC_PATH_POLICY;
     if (!Number.isSafeInteger(this.#timeoutMs) || this.#timeoutMs < 1) {
       throw new Error("task preparation timeout must be a positive integer");
+    }
+    if (
+      !Number.isSafeInteger(this.#contextualTimeoutMs) ||
+      this.#contextualTimeoutMs < this.#timeoutMs
+    ) {
+      throw new Error(
+        "contextual task preparation timeout must not be shorter than the normal timeout",
+      );
     }
   }
 
@@ -118,9 +133,12 @@ export class TaskAdmissionService {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const timeout = new Promise<never>((_, reject) => {
+        const timeoutMs = fallback.status === "clarification_required"
+          ? this.#contextualTimeoutMs
+          : this.#timeoutMs;
         timer = setTimeout(
           () => reject(new Error("coding task preparation timed out")),
-          this.#timeoutMs,
+          timeoutMs,
         );
       });
       const candidate = await Promise.race([pending, timeout]);
@@ -185,7 +203,10 @@ export function renderCodingTaskRecoveryAcknowledgement(
 
 function fallbackPreparation(input: CodingTaskPreparationInput): CodingTaskPreparation {
   const message = input.message;
-  if ((input.conversationContext?.length ?? 0) > 0) {
+  if (
+    (input.conversationContext?.length ?? 0) > 0 &&
+    dependsOnConversationContext(message)
+  ) {
     return {
       status: "clarification_required",
       question: "我暂时无法可靠解析当前请求所引用的上下文，请把要执行的具体改动再发一条。",
@@ -209,6 +230,17 @@ function fallbackPreparation(input: CodingTaskPreparationInput): CodingTaskPrepa
       source: "fallback",
     },
   };
+}
+
+function dependsOnConversationContext(message: string): boolean {
+  const normalized = safeText(message).normalize("NFKC").toLocaleLowerCase();
+  if (Array.from(normalized).length > 120) return false;
+  const explicitReference =
+    /^(?:按(?:刚才|上面|之前)|照做|就(?:这么|这样)(?:做|改)|继续(?:做|改|完成)|把(?:它|这个|那个)(?:改|做)|apply\s+(?:those|these)\s+changes|make\s+(?:those|these)\s+edits|go\s+ahead)/iu;
+  const shortAssent =
+    /^(?:好(?:的)?|可以|同意|行)[，,。.！!\s]*(?:(?:开始|继续|改|做)(?:吧)?)?$/iu;
+  return explicitReference.test(normalized) ||
+    (Array.from(normalized).length <= 20 && shortAssent.test(normalized));
 }
 
 function safeText(value: string): string {
