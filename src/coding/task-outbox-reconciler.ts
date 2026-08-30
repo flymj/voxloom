@@ -1,11 +1,24 @@
-import type { Registry } from "../storage/registry.ts";
 import type {
   InstallationWorkspaceIdentity,
   WorkspaceManager,
 } from "../workspaces/workspace-manager.ts";
 
+export interface CodingTaskOutboxRegistry {
+  ensureCodingAttemptSchedule(input: {
+    attemptId: string;
+    installationId: string;
+    availableAt: number;
+  }): unknown;
+  ensureCodingDeliverySchedule(input: {
+    deliveryId: string;
+    attemptId: string;
+    installationId: string;
+    availableAt: number;
+  }): unknown;
+}
+
 export interface CodingTaskOutboxReconcilerOptions {
-  registry: Registry;
+  registry: CodingTaskOutboxRegistry;
   workspaces: WorkspaceManager;
 }
 
@@ -20,7 +33,7 @@ export interface CodingTaskOutboxReconcileResult {
  * specifications, permissions and user content stay in the private workspace.
  */
 export class CodingTaskOutboxReconciler {
-  readonly #registry: Registry;
+  readonly #registry: CodingTaskOutboxRegistry;
   readonly #workspaces: WorkspaceManager;
 
   constructor(options: CodingTaskOutboxReconcilerOptions) {

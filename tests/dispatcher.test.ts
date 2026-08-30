@@ -900,13 +900,47 @@ test("read-only coding task is delegated without giving the main Agent a reposit
   expect(fixture.runtime.calls).toHaveLength(0);
   expect(fixture.runtime.prepareCalls).toHaveLength(1);
   expect(fixture.channel.starts).toHaveLength(0);
-  expect(
-    fixture.workspaceManager.open(installation).listCodingTasks()[0],
-  ).toMatchObject({
+  const store = fixture.workspaceManager.open(installation);
+  expect(store.listCodingTasks()[0]).toMatchObject({
     executorKind: "aerie",
     executorIdentity: "sha256:aerie-v1",
     authoritySnapshot: { requiresWrite: false },
   });
+  const logicalTask = store.listLogicalCodingTasks()[0]!;
+  const attempt = store.getCodingTaskAttempt(logicalTask.latestAttemptId)!;
+  const permission = store.getCodingPermissionSnapshot(
+    attempt.permissionSnapshotId,
+  )!;
+  const spec = store.getCodingTaskSpec(attempt.taskSpecId)!;
+  expect(logicalTask).toMatchObject({
+    conversationSessionId: `${installation.installationId}:foreground`,
+    executionMode: "background",
+  });
+  expect(attempt).toMatchObject({
+    attemptNumber: 1,
+    continuesAttemptId: null,
+    status: "queued",
+    executorKind: "aerie",
+  });
+  expect(permission).toMatchObject({
+    accessMode: "read_only",
+    authorizedBy: "user",
+  });
+  expect(spec).toMatchObject({
+    permissionSnapshot: { accessMode: "read_only" },
+    workspace: { worktreeMode: "none" },
+    requestedOutputs: ["answer"],
+  });
+  expect(JSON.stringify(spec)).not.toContain(
+    fixture.registry.getCodingWorkspace(installation.codingWorkspaceId!)!.rootPath,
+  );
+  expect(fixture.registry.getCodingAttemptSchedule(attempt.attemptId)).toMatchObject({
+    status: "queued",
+    installationId: installation.installationId,
+  });
+  expect(fixture.registry.getCodingDeliverySchedule(
+    `${attempt.attemptId}:delivery:acceptance`,
+  )).toMatchObject({ status: "pending" });
 });
 
 test("a repository-named implementation question becomes a background read-only task", async () => {
@@ -930,16 +964,28 @@ test("a repository-named implementation question becomes a background read-only 
     "voxloom现在对于编程任务是怎么处理的？",
   );
 
-  await new Dispatcher(fixture.dependencies).tick(1_000);
+  const dispatcher = new Dispatcher(fixture.dependencies);
+  await dispatcher.tick(1_000);
+  fixture.acceptMention(
+    "voxloom",
+    "event-repository-question-2",
+    "那 voxloom 的编程任务调度又是怎么实现的？",
+  );
+  await dispatcher.tick(2_000);
 
   expect(fixture.runtime.calls).toHaveLength(0);
-  expect(fixture.runtime.prepareCalls).toHaveLength(1);
-  expect(
-    fixture.workspaceManager.open(installation).listCodingTasks()[0],
-  ).toMatchObject({
+  expect(fixture.runtime.prepareCalls).toHaveLength(2);
+  const store = fixture.workspaceManager.open(installation);
+  expect(store.listCodingTasks()[0]).toMatchObject({
     executionMode: "background",
     authoritySnapshot: { requiresWrite: false },
   });
+  const logicalTasks = store.listLogicalCodingTasks();
+  expect(logicalTasks).toHaveLength(2);
+  expect(logicalTasks[0]!.taskId).not.toBe(logicalTasks[1]!.taskId);
+  expect(logicalTasks.map((task) =>
+    store.getCodingTaskAttempt(task.latestAttemptId)?.continuesAttemptId
+  )).toEqual([null, null]);
 });
 
 test("an English repository alias stays background even when the Agent defaults foreground", async () => {

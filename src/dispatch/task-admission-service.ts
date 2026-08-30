@@ -1,5 +1,9 @@
 import { z } from "zod";
 
+import type {
+  CodingTaskReference,
+  CodingTaskResult,
+} from "../coding/task-attempt-model.ts";
 import type { CodingTaskBrief } from "../coding/task-model.ts";
 import {
   DEFAULT_PUBLIC_PATH_POLICY,
@@ -57,6 +61,35 @@ export interface CodingTaskPreparationPort {
   prepareCodingTask(
     input: CodingTaskPreparationInput,
   ): Promise<CodingTaskPreparation>;
+}
+
+export function projectCodingTaskReference(input: {
+  taskId: string;
+  result: CodingTaskResult;
+  pathPolicy: PublicPathPolicy;
+}): CodingTaskReference {
+  const sanitize = (value: string, maximum = 2_000) =>
+    Array.from(input.pathPolicy.sanitize(value)).slice(0, maximum).join("");
+  return {
+    taskId: input.taskId,
+    resultId: input.result.resultId,
+    resultDigest: input.result.resultDigest,
+    summary: sanitize(input.result.summary),
+    facts: input.result.facts.slice(0, 32).map((value) => sanitize(value)),
+    evidence: input.result.evidence.slice(0, 64).map((item) => ({
+      kind: item.kind,
+      label: sanitize(item.label, 500),
+      locator: sanitize(item.locator, 1_000),
+      digest: item.digest,
+    })),
+    artifacts: input.result.artifacts.slice(0, 32).map((item) => ({
+      kind: item.kind,
+      label: sanitize(item.label, 500),
+      reference: sanitize(item.reference, 1_000),
+      digest: item.digest,
+    })),
+    gaps: input.result.gaps.slice(0, 32).map((value) => sanitize(value)),
+  };
 }
 
 export class TaskAdmissionService {

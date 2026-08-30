@@ -1,6 +1,11 @@
 import { expect, test } from "bun:test";
 
 import { Dispatcher } from "../src/dispatch/dispatcher.ts";
+import { retainCodingTaskResultContext } from "../src/coding/task-context.ts";
+import {
+  createCodingTaskResult,
+  initialAttemptId,
+} from "../src/coding/task-attempt-model.ts";
 import { MESSAGE_RETENTION_MS } from "../src/workspaces/workspace-store.ts";
 import { makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
 
@@ -114,6 +119,89 @@ test("CodingTask context retention is idempotent and independently queryable", (
       retentionKey: "coding-task:task-1:terminal",
       messageType: "coding_context",
       text: input.text,
+    }),
+  ]);
+});
+
+test("retains one immutable result projection keyed by result identity", () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind("group-a", "Builder", "Build", {
+    capabilityPacks: ["assistant", "coding"],
+    codingWorkspace: true,
+  });
+  const store = fixture.workspaceManager.open(installation);
+  const taskId = "task-result-context";
+  const attemptId = initialAttemptId(taskId);
+  const result = createCodingTaskResult({
+    resultId: `${attemptId}:result`,
+    attemptId,
+    draft: {
+      quality: "with_gaps",
+      summary: "已确认主调度路径",
+      facts: ["主 Agent 持有对话记忆"],
+      evidence: [],
+      artifacts: [{
+        kind: "comment",
+        label: "实现说明",
+        reference: "comment:1",
+        digest: "sha256:comment",
+      }],
+      gaps: ["尚未覆盖重启测试"],
+    },
+    createdAt: 1_000,
+  });
+  const input = {
+    store,
+    task: {
+      taskId,
+      installationId: installation.installationId,
+      conversationSessionId: `${installation.installationId}:foreground`,
+      sourceInboxId: "inbox-1",
+      connectionId: installation.connectionId,
+      conversationId: installation.conversationId,
+      conversationKind: "group" as const,
+      actorId: "user",
+      actorDisplayName: "User",
+      intention: "解释调度架构",
+      intentionDigest: "sha256:intention",
+      codingWorkspaceId: installation.codingWorkspaceId!,
+      executionMode: "background" as const,
+      status: "closed" as const,
+      latestAttemptId: attemptId,
+      createdAt: 900,
+      closedAt: 1_000,
+    },
+    attempt: {
+      attemptId,
+      taskId,
+      attemptNumber: 1,
+      continuesAttemptId: null,
+      status: "completed" as const,
+      taskSpecId: `${attemptId}:spec`,
+      permissionSnapshotId: `${attemptId}:authority`,
+      executorKind: "aerie" as const,
+      executorIdentity: "aerie:test",
+      currentRunId: "run-1",
+      resultId: result.resultId,
+      waitingPromptId: null,
+      revision: 3,
+      queuedAt: 900,
+      startedAt: 950,
+      endedAt: 1_000,
+      updatedAt: 1_000,
+    },
+    result,
+    actorId: installation.agentId,
+    actorDisplayName: "Builder",
+    recordedAt: 1_000,
+  };
+
+  expect(retainCodingTaskResultContext(input)).toBe(true);
+  expect(retainCodingTaskResultContext(input)).toBe(false);
+  expect(store.listRecentCodingContexts(5)).toEqual([
+    expect.objectContaining({
+      retentionKey: `coding-result:${result.resultId}`,
+      text: expect.stringContaining("质量: with_gaps"),
     }),
   ]);
 });

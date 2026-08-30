@@ -1,11 +1,13 @@
 import { expect, test } from "bun:test";
 
 import {
+  projectCodingTaskReference,
   renderCodingTaskAcknowledgement,
   TaskAdmissionService,
   type CodingTaskPreparation,
   type CodingTaskPreparationPort,
 } from "../src/dispatch/task-admission-service.ts";
+import { createCodingTaskResult } from "../src/coding/task-attempt-model.ts";
 import { PublicPathPolicy } from "../src/presentation/public-path-policy.ts";
 
 function service(result: unknown): TaskAdmissionService {
@@ -190,4 +192,51 @@ test("sanitizes repository paths before a task brief can become public", async (
   expect(result.brief.intention).toBe("请检查 src/app.ts 和 [本地路径已隐藏]");
   expect(renderCodingTaskAcknowledgement(result.brief, "group"))
     .not.toContain("/Users/name");
+});
+
+test("projects an immutable result reference without authority or private paths", () => {
+  const result = createCodingTaskResult({
+    resultId: "task-prior:attempt:1:result",
+    attemptId: "task-prior:attempt:1",
+    draft: {
+      quality: "with_gaps",
+      summary: "实现位于 /Users/name/project/src/dispatch.ts",
+      facts: ["入口会读取 /Users/name/project/src/config.ts"],
+      evidence: [{
+        kind: "source",
+        label: "调度入口",
+        locator: "/Users/name/project/src/dispatch.ts:20",
+        digest: "sha256:evidence",
+      }],
+      artifacts: [{
+        kind: "report",
+        label: "外部诊断",
+        reference: "/private/tmp/report.txt",
+        digest: "sha256:artifact",
+      }],
+      gaps: ["尚未检查 /private/tmp/slow-volume"],
+    },
+    createdAt: 100,
+  });
+  const reference = projectCodingTaskReference({
+    taskId: "task-prior",
+    result,
+    pathPolicy: new PublicPathPolicy({
+      roots: [{ path: "/Users/name/project", displayName: "Project" }],
+    }),
+  });
+
+  expect(reference).toMatchObject({
+    taskId: "task-prior",
+    resultId: result.resultId,
+    resultDigest: result.resultDigest,
+    summary: "实现位于 src/dispatch.ts",
+    facts: ["入口会读取 src/config.ts"],
+    evidence: [{ locator: "src/dispatch.ts:20" }],
+    artifacts: [{ reference: "[本地路径已隐藏]" }],
+    gaps: ["尚未检查 [本地路径已隐藏]"],
+  });
+  expect(JSON.stringify(reference)).not.toMatch(/authority|permission|capabilit/iu);
+  expect(JSON.stringify(reference)).not.toContain("/Users/name");
+  expect(JSON.stringify(reference)).not.toContain("/private/tmp");
 });

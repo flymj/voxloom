@@ -1,5 +1,52 @@
 import type { WorkspaceStore } from "../workspaces/workspace-store.ts";
+import type {
+  CodingTaskAttempt,
+  CodingTaskResult,
+  LogicalCodingTask,
+} from "./task-attempt-model.ts";
 import type { CodingTaskRecord } from "./task-model.ts";
+
+export function retainCodingTaskResultContext(input: {
+  store: WorkspaceStore;
+  task: LogicalCodingTask;
+  attempt: CodingTaskAttempt;
+  result: CodingTaskResult;
+  actorId: string;
+  actorDisplayName: string;
+  recordedAt: number;
+}): boolean {
+  if (
+    input.attempt.taskId !== input.task.taskId ||
+    input.result.attemptId !== input.attempt.attemptId ||
+    input.attempt.resultId !== input.result.resultId
+  ) {
+    throw new Error("coding task result context identity mismatch");
+  }
+  const lines = [
+    `编程任务 ${input.task.taskId}`,
+    `Attempt: ${input.attempt.attemptNumber}`,
+    "状态: completed",
+    `质量: ${input.result.quality}`,
+    `执行结果摘要: ${input.result.summary}`,
+    ...(input.result.facts.length === 0
+      ? []
+      : [`已确认事实: ${input.result.facts.join("；")}`]),
+    ...(input.result.gaps.length === 0
+      ? []
+      : [`已知缺口: ${input.result.gaps.join("；")}`]),
+    ...(input.result.artifacts.length === 0
+      ? []
+      : [`交付物: ${input.result.artifacts.map((item) => item.label).join("；")}`]),
+  ];
+  return input.store.retainAssistantContextOnce({
+    retentionKey: `coding-result:${input.result.resultId}`,
+    runtimeRunId: `coding-result-context:${input.result.resultId}`,
+    actorId: input.actorId,
+    actorDisplayName: input.actorDisplayName,
+    text: lines.join("\n"),
+    recordedAt: input.recordedAt,
+  });
+}
 
 export function retainCodingTaskContext(
   store: WorkspaceStore,

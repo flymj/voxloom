@@ -6,17 +6,32 @@ import type {
   ConversationInstallation,
 } from "../domain.ts";
 import type {
+  CodingAttemptScheduleRecord,
   CodingTaskScheduleAdmission,
   CodingTaskScheduleRecord,
   InboxRecord,
 } from "../storage/registry.ts";
 import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import type { CodingTaskBrief, CodingTaskRecord } from "./task-model.ts";
+import {
+  initialAttemptId,
+  permissionSnapshotId,
+  taskSpecId,
+  type CodingAcceptanceDelivery,
+  type CodingAttemptInput,
+  type CodingPermissionSnapshot,
+  type CodingTaskAttempt,
+  type CodingTaskReference,
+  type CodingTaskSpec,
+  type LogicalCodingTask,
+} from "./task-attempt-model.ts";
 import { materializeCodingTaskCompletionEffects } from "./notification-service.ts";
 import { PublicPathPolicy } from "../presentation/public-path-policy.ts";
 import { retainCodingTaskContext } from "./task-context.ts";
 import { canonicalDigest, canonicalJson, sha256Text } from "./canonical-digest.ts";
 import { ACTIVATION_RESEND_REQUIRED } from "../runtime/coding-task-runtime.ts";
+import { CodingTaskOutboxReconciler } from "./task-outbox-reconciler.ts";
+import { projectCodingTaskReference } from "../dispatch/task-admission-service.ts";
 
 export interface CodingTaskSchedulePort {
   getCodingWorkspace?(codingWorkspaceId: string): CodingWorkspaceDefinition | null;
@@ -69,11 +84,25 @@ export interface CodingTaskSchedulePort {
     owner: string,
     now: number,
   ): CodingTaskScheduleRecord;
+  ensureCodingAttemptSchedule?(input: {
+    attemptId: string;
+    installationId: string;
+    availableAt: number;
+  }): CodingAttemptScheduleRecord;
+  getCodingAttemptSchedule?(attemptId: string): CodingAttemptScheduleRecord | null;
+  ensureCodingDeliverySchedule?(input: {
+    deliveryId: string;
+    attemptId: string;
+    installationId: string;
+    availableAt: number;
+  }): unknown;
 }
 
 export interface CodingTaskAdmissionResult {
   task: CodingTaskRecord;
   schedule: CodingTaskScheduleRecord;
+  attempt: CodingTaskAttempt;
+  attemptSchedule: CodingAttemptScheduleRecord;
   disposition:
     | "background_queued"
     | "foreground_owned"
@@ -118,6 +147,7 @@ export class CodingTaskService {
     messageProtocolVersion?: 1 | 2;
     completionDelivery?: CodingTaskRecord["completionDelivery"];
     requiresWrite?: boolean;
+    referenceResultIds?: string[];
     scheduleClaim?: {
       owner: string;
       now: number;
@@ -168,6 +198,7 @@ export class CodingTaskService {
           existing.admittedAt,
         );
       }
+      this.#reconcileAttemptOutbox(installation, admittedAt);
       return existing;
     }
     const agentSnapshot = {
@@ -213,6 +244,9 @@ export class CodingTaskService {
       summary: publicPolicy.sanitize(inbox.event.text).slice(0, 2_000),
       resumable: false,
     };
+    const codingWorkspaceRootDigest = sha256Text(
+      realpathSync(codingWorkspace.rootPath),
+    );
     const pending: CodingTaskRecord = {
       taskId,
       installationId: installation.installationId,
@@ -230,7 +264,7 @@ export class CodingTaskService {
       agentSnapshotDigest: canonicalDigest(agentSnapshot),
       codingWorkspaceId: codingWorkspace.codingWorkspaceId,
       codingWorkspaceRevision: codingWorkspace.revision,
-      codingWorkspaceRootDigest: sha256Text(realpathSync(codingWorkspace.rootPath)),
+      codingWorkspaceRootDigest,
       authoritySnapshot,
       executionMode: agent.codingExecutionMode,
       taskBrief,
@@ -275,6 +309,20 @@ export class CodingTaskService {
           updatedAt: admittedAt,
         };
     const record = store.createCodingTask(pending, acceptanceEffect);
+    const attemptAdmission = this.#buildInitialAttemptAdmission({
+      store,
+      record,
+      codingWorkspace,
+      publicPolicy,
+      acknowledgement: input.acknowledgement ?? "收到，任务已受理。",
+      referenceResultIds: input.referenceResultIds ?? [],
+      admittedAt,
+    });
+    store.admitCodingTaskAttempt({
+      ...attemptAdmission,
+      scheduleAvailableAt: admittedAt,
+    });
+    this.#reconcileAttemptOutbox(installation, admittedAt);
     retainCodingTaskContext(store, record, "accepted", admittedAt);
     this.#admitSchedule(
       taskId,
@@ -298,6 +346,7 @@ export class CodingTaskService {
     workerId: string;
     leaseMs: number;
     requiresWrite?: boolean;
+    referenceResultIds?: string[];
     admittedAt: number;
   }): CodingTaskAdmissionResult {
     const foreground = input.agent.codingExecutionMode === "foreground";
@@ -318,6 +367,9 @@ export class CodingTaskService {
         ? "source_stream_pending"
         : "proactive_required",
       requiresWrite: input.requiresWrite ?? true,
+      ...(input.referenceResultIds === undefined
+        ? {}
+        : { referenceResultIds: input.referenceResultIds }),
       ...(foreground
         ? { scheduleClaim: {
             owner: input.workerId,
@@ -342,7 +394,20 @@ export class CodingTaskService {
         ? "foreground_owned"
         : "foreground_deferred"
       : "background_queued";
-    return { task, schedule, disposition };
+    const logicalTask = this.workspaces.open(input.installation)
+      .getLogicalCodingTask(task.taskId);
+    if (logicalTask === null) {
+      throw new Error("coding logical task admission was not persisted");
+    }
+    const attempt = this.workspaces.open(input.installation)
+      .getCodingTaskAttempt(logicalTask.latestAttemptId);
+    const attemptSchedule = attempt === null
+      ? null
+      : this.schedule.getCodingAttemptSchedule?.(attempt.attemptId);
+    if (attempt === null || attemptSchedule === null || attemptSchedule === undefined) {
+      throw new Error("coding attempt admission was not materialized");
+    }
+    return { task, schedule, attempt, attemptSchedule, disposition };
   }
 
   deferForegroundToBackground(input: {
@@ -377,6 +442,201 @@ export class CodingTaskService {
     }
     this.#ensureAcceptance(store, task, input.acknowledgement, input.now);
     return store.getCodingTask(task.taskId)!;
+  }
+
+  #buildInitialAttemptAdmission(input: {
+    store: ReturnType<WorkspaceManager["open"]>;
+    record: CodingTaskRecord;
+    codingWorkspace: CodingWorkspaceDefinition;
+    publicPolicy: PublicPathPolicy;
+    acknowledgement: string;
+    referenceResultIds: string[];
+    admittedAt: number;
+  }): {
+    task: LogicalCodingTask;
+    attempt: CodingTaskAttempt;
+    permission: CodingPermissionSnapshot;
+    spec: CodingTaskSpec;
+    references: CodingTaskReference[];
+    initialInput: CodingAttemptInput;
+    acceptanceDelivery: CodingAcceptanceDelivery;
+  } {
+    const { record, admittedAt } = input;
+    const firstAttemptId = initialAttemptId(record.taskId);
+    const referenceIds = [...new Set(input.referenceResultIds)];
+    if (referenceIds.length > 8 || referenceIds.some((id) => id.trim() === "")) {
+      throw new Error("coding task result references are invalid");
+    }
+    const references = referenceIds.map((id) => {
+      const result = input.store.getCodingTaskResult(id);
+      if (result === null) throw new Error(`coding task result ${id} not found`);
+      const sourceAttempt = input.store.getCodingTaskAttempt(result.attemptId);
+      const sourceTask = sourceAttempt === null
+        ? null
+        : input.store.getLogicalCodingTask(sourceAttempt.taskId);
+      if (
+        sourceAttempt === null ||
+        sourceTask === null ||
+        sourceTask.installationId !== record.installationId
+      ) {
+        throw new Error("coding task result reference belongs to another installation");
+      }
+      return projectCodingTaskReference({
+        taskId: sourceTask.taskId,
+        result,
+        pathPolicy: input.publicPolicy,
+      });
+    });
+    const permissionBase: Omit<CodingPermissionSnapshot, "snapshotDigest"> = {
+      permissionSnapshotId: permissionSnapshotId(firstAttemptId),
+      attemptId: firstAttemptId,
+      accessMode: record.authoritySnapshot.requiresWrite
+        ? "controlled_write"
+        : "read_only",
+      capabilities: ["coding"],
+      limits: { ...record.authoritySnapshot.limits },
+      codingWorkspaceId: record.codingWorkspaceId,
+      codingWorkspaceRevision: record.codingWorkspaceRevision,
+      codingWorkspaceRootDigest: record.codingWorkspaceRootDigest,
+      toolCatalogDigest: record.authoritySnapshot.toolCatalogDigest,
+      knowledgeRevisions: record.authoritySnapshot.knowledgeRevisions.map((item) => ({
+        ...item,
+      })),
+      authorizedBy: record.actorId,
+      authorizedAt: admittedAt,
+      expiresAt: null,
+    };
+    const permission: CodingPermissionSnapshot = {
+      ...permissionBase,
+      snapshotDigest: canonicalDigest(permissionBase),
+    };
+    const task: LogicalCodingTask = {
+      taskId: record.taskId,
+      installationId: record.installationId,
+      conversationSessionId: `${record.installationId}:foreground`,
+      sourceInboxId: record.sourceInboxId,
+      connectionId: record.connectionId,
+      conversationId: record.conversationId,
+      conversationKind: record.conversationKind,
+      actorId: record.actorId,
+      actorDisplayName: record.actorDisplayName,
+      intention: record.publicProjection.intention,
+      intentionDigest: sha256Text(record.publicProjection.intention),
+      codingWorkspaceId: record.codingWorkspaceId,
+      executionMode: record.executionMode,
+      status: "open",
+      latestAttemptId: firstAttemptId,
+      createdAt: admittedAt,
+      closedAt: null,
+    };
+    const attempt: CodingTaskAttempt = {
+      attemptId: firstAttemptId,
+      taskId: record.taskId,
+      attemptNumber: 1,
+      continuesAttemptId: null,
+      status: "queued",
+      taskSpecId: taskSpecId(firstAttemptId),
+      permissionSnapshotId: permission.permissionSnapshotId,
+      executorKind: record.executorKind,
+      executorIdentity: record.executorIdentity,
+      currentRunId: null,
+      resultId: null,
+      waitingPromptId: null,
+      revision: 1,
+      queuedAt: admittedAt,
+      startedAt: null,
+      endedAt: null,
+      updatedAt: admittedAt,
+    };
+    const requestedOutputs: CodingTaskSpec["requestedOutputs"] = ["answer"];
+    if (record.authoritySnapshot.requiresWrite) requestedOutputs.push("patch");
+    const deliverables = record.taskBrief.deliverables.join(" ");
+    if (/\bcommit\b|提交/iu.test(deliverables)) requestedOutputs.push("commit");
+    if (/\bPR\b|pull[ -]?request|合并请求/iu.test(deliverables)) {
+      requestedOutputs.push("pr");
+    }
+    if (/comment|评论|评审/iu.test(deliverables)) requestedOutputs.push("comments");
+    const specBase: Omit<CodingTaskSpec, "specDigest"> = {
+      schemaVersion: "voxloom.coding-task-spec.v1",
+      taskSpecId: attempt.taskSpecId,
+      taskId: record.taskId,
+      attemptId: firstAttemptId,
+      goal: record.publicProjection.intention || record.publicProjection.summary,
+      constraints: record.authoritySnapshot.requiresWrite
+        ? ["仅在隔离工作树内进行受控写入。"]
+        : ["只读检查代码，不修改工作区。"],
+      acceptanceCriteria: record.taskBrief.steps.length === 0
+        ? ["回答已确认的任务目标并明确验证结果。"]
+        : record.taskBrief.steps.slice(0, 8),
+      references,
+      permissionSnapshot: permission,
+      workspace: {
+        workspaceId: record.codingWorkspaceId,
+        displayName: input.codingWorkspace.displayName,
+        rootDigest: record.codingWorkspaceRootDigest,
+        worktreeMode: record.authoritySnapshot.requiresWrite ? "isolated" : "none",
+      },
+      requestedOutputs,
+    };
+    const spec: CodingTaskSpec = {
+      ...specBase,
+      specDigest: canonicalDigest(specBase),
+    };
+    const initialContent = input.publicPolicy.sanitize(record.request).slice(0, 64_000);
+    const initialInput: CodingAttemptInput = {
+      attemptId: firstAttemptId,
+      ordinal: 1,
+      kind: "initial",
+      waitingPromptId: null,
+      sourceInboxId: record.sourceInboxId,
+      content: initialContent,
+      contentDigest: sha256Text(initialContent),
+      createdAt: admittedAt,
+    };
+    const acceptanceContent = input.publicPolicy.sanitize(input.acknowledgement);
+    const acceptanceDelivery: CodingAcceptanceDelivery = {
+      deliveryId: `${firstAttemptId}:delivery:acceptance`,
+      attemptId: firstAttemptId,
+      kind: "acceptance",
+      resultId: null,
+      terminalStatus: null,
+      state: "pending",
+      content: acceptanceContent,
+      contentDigest: sha256Text(acceptanceContent),
+      providerReceipt: "",
+      attemptCount: 0,
+      lastError: "",
+      revision: 1,
+      createdAt: admittedAt,
+      updatedAt: admittedAt,
+    };
+    return {
+      task,
+      attempt,
+      permission,
+      spec,
+      references,
+      initialInput,
+      acceptanceDelivery,
+    };
+  }
+
+  #reconcileAttemptOutbox(
+    installation: ConversationInstallation,
+    now: number,
+  ): void {
+    const ensureAttempt = this.schedule.ensureCodingAttemptSchedule;
+    const ensureDelivery = this.schedule.ensureCodingDeliverySchedule;
+    if (ensureAttempt === undefined || ensureDelivery === undefined) return;
+    new CodingTaskOutboxReconciler({
+      registry: {
+        ensureCodingAttemptSchedule: (input) =>
+          ensureAttempt.call(this.schedule, input),
+        ensureCodingDeliverySchedule: (input) =>
+          ensureDelivery.call(this.schedule, input),
+      },
+      workspaces: this.workspaces,
+    }).reconcileInstallation(installation, now);
   }
 
   #ensureAcceptance(
