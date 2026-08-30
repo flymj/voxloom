@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 
-import type { EventProjector } from "./domain-event.ts";
+import type { DomainEventEnvelope, EventProjector } from "./domain-event.ts";
 import type { SqliteDomainEventStore } from "./sqlite-event-store.ts";
 
 export class ProjectionRunner {
@@ -10,6 +10,34 @@ export class ProjectionRunner {
   constructor(database: Database, events: SqliteDomainEventStore) {
     this.#database = database;
     this.#events = events;
+  }
+
+  applyInline(
+    projector: EventProjector,
+    events: readonly DomainEventEnvelope[],
+  ): { applied: number; position: number } {
+    if (events.length === 0) {
+      throw new Error("inline projection requires at least one event");
+    }
+    const existing = this.#events.loadCheckpoint(projector.name);
+    if (existing !== null && existing.projectionVersion !== projector.version) {
+      throw new Error("projection version changed without a rebuild");
+    }
+    let position = existing?.globalPosition ?? 0;
+    for (const event of events) {
+      if (event.globalPosition !== position + 1) {
+        throw new Error("inline projection is not caught up to the event stream");
+      }
+      projector.apply(this.#database, event);
+      position = event.globalPosition;
+    }
+    this.#events.saveCheckpoint({
+      projectionName: projector.name,
+      projectionVersion: projector.version,
+      globalPosition: position,
+      stateDigest: projector.digest(this.#database),
+    });
+    return { applied: events.length, position };
   }
 
   catchUp(

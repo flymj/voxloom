@@ -326,6 +326,13 @@ export class SqliteDomainEventStore {
     ).all(aggregateType, aggregateId) as EventRow[]).map(eventFromRow);
   }
 
+  readCommand(commandId: string): DomainEventEnvelope[] {
+    return (this.#database.query(
+      `SELECT * FROM domain_events WHERE command_id=? ORDER BY global_position`,
+    ).all(requiredText(commandId, "domain command id")) as EventRow[])
+      .map(eventFromRow);
+  }
+
   readAfter(globalPosition: number, limit: number): DomainEventEnvelope[] {
     nonnegativeInteger(globalPosition, "domain event cursor");
     positiveInteger(limit, "domain event page size");

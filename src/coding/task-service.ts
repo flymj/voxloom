@@ -39,6 +39,8 @@ import {
   inspectWaitingPromptAnchor,
   verifyWaitingPromptAnchor,
 } from "./task-lineage.ts";
+import { CodingCommandService } from "./coding-command-service.ts";
+import type { CodingDeliveryRequestV1 } from "./coding-events.ts";
 
 const EXPLICIT_PRIOR_RESULT_REFERENCE =
   /(?:刚才|前面|前序|之前(?:的)?(?:结果|分析|任务|代码)|上一个(?:结果|任务)|上述(?:结果|分析)|基于(?:刚才|前面|前序|之前|上述)|\b(?:previous|prior|earlier|above|last)\s+(?:result|analysis|task|answer)\b)/iu;
@@ -140,6 +142,16 @@ export interface CodingTaskAdmissionResult {
     | "existing";
 }
 
+interface InitialAttemptAdmission {
+  task: LogicalCodingTask;
+  attempt: CodingTaskAttempt;
+  permission: CodingPermissionSnapshot;
+  spec: CodingTaskSpec;
+  references: CodingTaskReference[];
+  initialInput: CodingAttemptInput;
+  acceptanceDelivery: CodingAcceptanceDelivery;
+}
+
 export function codingTaskIdForInbox(inboxId: string): string {
   if (inboxId.trim() === "") throw new Error("source inbox id is required");
   return `coding-task:${inboxId}`;
@@ -205,6 +217,7 @@ export class CodingTaskService {
     brief?: CodingTaskBrief;
     acknowledgement?: string;
     messageProtocolVersion?: 1 | 2;
+    eventSourced?: boolean;
     completionDelivery?: CodingTaskRecord["completionDelivery"];
     requiresWrite?: boolean;
     referenceResultIds?: string[];
@@ -250,7 +263,11 @@ export class CodingTaskService {
         existing.admittedAt,
         input.scheduleClaim,
       );
-      if (existing.messageProtocolVersion === 2 && input.acknowledgement !== undefined) {
+      if (
+        existing.messageProtocolVersion === 2 &&
+        input.acknowledgement !== undefined &&
+        input.eventSourced !== true
+      ) {
         this.#ensureAcceptance(
           store,
           existing,
@@ -355,7 +372,8 @@ export class CodingTaskService {
       completedAt: null,
       updatedAt: admittedAt,
     };
-    const acceptanceEffect = input.acknowledgement === undefined
+    const acceptanceEffect = input.acknowledgement === undefined ||
+        input.eventSourced === true
       ? undefined
       : {
           taskId,
@@ -378,10 +396,19 @@ export class CodingTaskService {
       referenceResultIds: input.referenceResultIds ?? [],
       admittedAt,
     });
-    store.admitCodingTaskAttempt({
-      ...attemptAdmission,
-      scheduleAvailableAt: admittedAt,
-    });
+    if (input.eventSourced === true) {
+      this.#admitEventSourcedAttempt({
+        store,
+        inbox,
+        admission: attemptAdmission,
+        admittedAt,
+      });
+    } else {
+      store.admitCodingTaskAttempt({
+        ...attemptAdmission,
+        scheduleAvailableAt: admittedAt,
+      });
+    }
     this.#reconcileAttemptOutbox(installation, admittedAt);
     retainCodingTaskContext(store, record, "accepted", admittedAt);
     this.#admitSchedule(
@@ -390,7 +417,11 @@ export class CodingTaskService {
       admittedAt,
       input.scheduleClaim,
     );
-    if (record.messageProtocolVersion === 2 && input.acknowledgement !== undefined) {
+    if (
+      record.messageProtocolVersion === 2 &&
+      input.acknowledgement !== undefined &&
+      input.eventSourced !== true
+    ) {
       this.#ensureAcceptance(store, record, input.acknowledgement, admittedAt);
     }
     return record;
@@ -423,6 +454,7 @@ export class CodingTaskService {
         ? {}
         : { acknowledgement: input.backgroundAcknowledgement }),
       messageProtocolVersion: 2,
+      eventSourced: !foreground,
       completionDelivery: foreground
         ? "source_stream_pending"
         : "proactive_required",
@@ -512,15 +544,7 @@ export class CodingTaskService {
     acknowledgement: string;
     referenceResultIds: string[];
     admittedAt: number;
-  }): {
-    task: LogicalCodingTask;
-    attempt: CodingTaskAttempt;
-    permission: CodingPermissionSnapshot;
-    spec: CodingTaskSpec;
-    references: CodingTaskReference[];
-    initialInput: CodingAttemptInput;
-    acceptanceDelivery: CodingAcceptanceDelivery;
-  } {
+  }): InitialAttemptAdmission {
     const { record, admittedAt } = input;
     const firstAttemptId = initialAttemptId(record.taskId);
     const referenceIds = [...new Set(input.referenceResultIds)];
@@ -679,6 +703,49 @@ export class CodingTaskService {
       initialInput,
       acceptanceDelivery,
     };
+  }
+
+  #admitEventSourcedAttempt(input: {
+    store: ReturnType<WorkspaceManager["open"]>;
+    inbox: InboxRecord;
+    admission: InitialAttemptAdmission;
+    admittedAt: number;
+  }): void {
+    const { admission, inbox } = input;
+    const acceptanceDelivery: CodingDeliveryRequestV1 = {
+      deliveryId: admission.acceptanceDelivery.deliveryId,
+      attemptId: admission.attempt.attemptId,
+      resultId: null,
+      terminalStatus: null,
+      stage: "acceptance",
+      channel: inbox.event.provider,
+      targetConversationId: admission.task.conversationId,
+      sourceTransportMessageId: inbox.event.transportEventId,
+      providerIdempotencyKey: admission.acceptanceDelivery.deliveryId,
+      presentation: {
+        kind: "text",
+        text: admission.acceptanceDelivery.content,
+        format: "text",
+      },
+      contentDigest: admission.acceptanceDelivery.contentDigest,
+      createdAt: input.admittedAt,
+    };
+    new CodingCommandService(input.store).admit({
+      commandId:
+        `coding-admit:${inbox.event.provider}:${inbox.event.connectionId}:${inbox.event.transportEventId}`,
+      correlationId: inbox.inboxId,
+      actor: { kind: "user", id: inbox.event.senderId },
+      task: admission.task,
+      sourceTransportMessageId: inbox.event.transportEventId,
+      sourceMessageDigest: sha256Text(inbox.event.text),
+      attempt: admission.attempt,
+      permissionSnapshot: admission.permission,
+      taskSpec: admission.spec,
+      initialInput: admission.initialInput,
+      references: admission.references,
+      acceptanceDelivery,
+      availableAt: input.admittedAt,
+    });
   }
 
   #reconcileAttemptOutbox(

@@ -110,6 +110,10 @@ export class IntakeRouter {
     private readonly runtime: IntentPreviewPort & CodingTaskPreparationPort,
     private readonly codingTasks: CodingTaskService,
     private readonly worker: { workerId: string; leaseMs: number },
+    private readonly briefBudget: {
+      timeoutMs?: number;
+      settlementMarginMs?: number;
+    } = {},
   ) {}
 
   async route(input: {
@@ -235,6 +239,7 @@ export class IntakeRouter {
     }));
     const preparation = await new TaskAdmissionService(this.runtime, {
       pathPolicy,
+      ...this.briefBudget,
     }).prepare({
       correlationId: `prepare:${inbox.inboxId}`,
       sessionScopeId: `coding-task-prepare:${inbox.inboxId}`,

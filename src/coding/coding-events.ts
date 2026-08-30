@@ -58,6 +58,14 @@ export interface CodingAttemptQueuedV1 {
   availableAt: number;
 }
 
+export interface CodingWaitingReplyAcceptedV1 {
+  attemptId: string;
+  waitingPromptId: string;
+  expectedAttemptRevision: number;
+  input: CodingAttemptInput;
+  answeredAt: number;
+}
+
 export interface CodingRunStartedV1 {
   run: CodingExecutionRun;
 }
@@ -135,6 +143,7 @@ export type CodingDomainEvent =
   | CodingEvent<"CodingTaskAdmitted", CodingTaskAdmittedV1>
   | CodingEvent<"CodingAttemptCreated", CodingAttemptCreatedV1>
   | CodingEvent<"CodingAttemptQueued", CodingAttemptQueuedV1>
+  | CodingEvent<"CodingWaitingReplyAccepted", CodingWaitingReplyAcceptedV1>
   | CodingEvent<"AcceptanceDeliveryRequested", CodingDeliveryRequestedV1>
   | CodingEvent<"CodingRunStarted", CodingRunStartedV1>
   | CodingEvent<"CodingRunTerminalObserved", CodingRunTerminalObservedV1>
@@ -153,6 +162,7 @@ export const CODING_EVENT_TYPES = new Set<CodingDomainEvent["eventType"]>([
   "CodingTaskAdmitted",
   "CodingAttemptCreated",
   "CodingAttemptQueued",
+  "CodingWaitingReplyAccepted",
   "AcceptanceDeliveryRequested",
   "CodingRunStarted",
   "CodingRunTerminalObserved",

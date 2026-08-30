@@ -13,6 +13,8 @@ import { z } from "zod";
 import type { VoxLoomPaths } from "./paths.ts";
 
 export const DEFAULT_KNOWLOOM_MCP_URL = "http://127.0.0.1:8100/mcp/";
+export const DEFAULT_CODING_BRIEF_TIMEOUT_MS = 30_000;
+export const DEFAULT_CODING_BRIEF_SETTLEMENT_MARGIN_MS = 5_000;
 
 const settingsSchema = z
   .object({
@@ -22,6 +24,18 @@ const settingsSchema = z
       .trim()
       .max(2_000)
       .default(DEFAULT_KNOWLOOM_MCP_URL),
+    codingBriefTimeoutMs: z
+      .number()
+      .int()
+      .min(1_000)
+      .max(300_000)
+      .default(DEFAULT_CODING_BRIEF_TIMEOUT_MS),
+    codingBriefSettlementMarginMs: z
+      .number()
+      .int()
+      .min(0)
+      .max(60_000)
+      .default(DEFAULT_CODING_BRIEF_SETTLEMENT_MARGIN_MS),
   })
   .strict();
 
@@ -61,21 +75,32 @@ export function readSettings(paths: VoxLoomPaths): VoxLoomSettings {
 
 export function writeSettings(
   paths: VoxLoomPaths,
-  patch: { knowloomMcpUrl?: string | undefined },
+  patch: {
+    knowloomMcpUrl?: string | undefined;
+    codingBriefTimeoutMs?: number | undefined;
+    codingBriefSettlementMarginMs?: number | undefined;
+  },
 ): VoxLoomSettings {
   const current = readSettings(paths);
   const next: VoxLoomSettings = { ...current };
   if (patch.knowloomMcpUrl !== undefined) {
     next.knowloomMcpUrl = requireLoopbackHttpUrl(patch.knowloomMcpUrl);
   }
+  if (patch.codingBriefTimeoutMs !== undefined) {
+    next.codingBriefTimeoutMs = patch.codingBriefTimeoutMs;
+  }
+  if (patch.codingBriefSettlementMarginMs !== undefined) {
+    next.codingBriefSettlementMarginMs = patch.codingBriefSettlementMarginMs;
+  }
+  const validated = settingsSchema.parse(next);
   const path = settingsPath(paths);
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const temporary = `${path}.${crypto.randomUUID().replaceAll("-", "")}.tmp`;
-  writeFileSync(temporary, `${JSON.stringify(next, null, 2)}\n`, {
+  writeFileSync(temporary, `${JSON.stringify(validated, null, 2)}\n`, {
     encoding: "utf8",
     mode: 0o600,
   });
   renameSync(temporary, path);
   chmodSync(path, 0o600);
-  return next;
+  return validated;
 }

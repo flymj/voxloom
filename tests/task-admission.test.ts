@@ -54,13 +54,12 @@ test("accepts one strict model brief and renders group/direct acknowledgements",
   if (result.status !== "ready") throw new Error("expected ready brief");
   const group = renderCodingTaskAcknowledgement(result.brief, "group");
   const direct = renderCodingTaskAcknowledgement(result.brief, "direct");
-  expect(group).toContain("收到，任务已进入后台");
+  expect(group).toContain("收到，已交给后台 Coding Agent 处理");
   expect(group).toContain("我的理解：修复登录错误并准备合并请求");
   expect(group).toContain("1. 定位登录失败路径");
-  expect(group).toContain("预期交付：Pull Request");
-  expect(group).toContain("群里提醒你，详细结果发到单聊");
-  expect(direct).toContain("完成后我会在这里发送详细结果");
-  expect(direct).not.toContain("群里提醒");
+  expect(group).toContain("任务拆分：");
+  expect(group).toContain("完成后我会回复你最初的这条消息");
+  expect(direct).toBe(group);
 });
 
 test("passes through one bounded clarification without admitting a task", async () => {
@@ -154,7 +153,10 @@ test("admits a self-contained request after preparation times out despite conver
     },
   };
 
-  const result = await new TaskAdmissionService(pending, { timeoutMs: 5 }).prepare({
+  const result = await new TaskAdmissionService(pending, {
+    timeoutMs: 5,
+    settlementMarginMs: 0,
+  }).prepare({
     ...input,
     message: "请只读检查 VoxLoom 的代码，说明异步 Coding Task 在哪里入队，不修改代码。",
     conversationContext: [{
@@ -209,13 +211,45 @@ test("gives an explicitly contextual request a longer model-resolution margin", 
   });
 });
 
+test("adds a configurable settlement margin to the model preparation budget", async () => {
+  const delayed: CodingTaskPreparationPort = {
+    async prepareCodingTask() {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      return {
+        status: "ready",
+        brief: {
+          schemaVersion: "voxloom.coding-task-brief.v1",
+          intention: "使用模型生成的任务拆分",
+          steps: ["检查协议", "验证任务拆分"],
+          deliverables: [],
+          source: "model",
+        },
+      };
+    },
+  };
+
+  const result = await new TaskAdmissionService(delayed, {
+    timeoutMs: 5,
+    contextualTimeoutMs: 5,
+    settlementMarginMs: 20,
+  }).prepare(input);
+
+  expect(result).toMatchObject({
+    status: "ready",
+    brief: { intention: "使用模型生成的任务拆分", source: "model" },
+  });
+});
+
 test("times out preparation and safely retains ordinary code markup", async () => {
   const pending: CodingTaskPreparationPort = {
     async prepareCodingTask() {
       return await new Promise(() => {});
     },
   };
-  const result = await new TaskAdmissionService(pending, { timeoutMs: 5 }).prepare({
+  const result = await new TaskAdmissionService(pending, {
+    timeoutMs: 5,
+    settlementMarginMs: 0,
+  }).prepare({
     ...input,
     message: "\u0000请修改 <button> 并 commit",
   });

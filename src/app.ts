@@ -445,6 +445,7 @@ export class AppHost {
           ? {}
           : { aerie: { identity: aerieIdentity, executor: aerieExecutor } }),
       });
+      const settings = readSettings(paths);
       dispatcher = new Dispatcher({
         registry,
         runtime,
@@ -456,6 +457,8 @@ export class AppHost {
         codingExecutor,
         codingExecutorKind: paths.codingExecutor,
         codingExecutorIdentity: executorIdentity,
+        codingBriefTimeoutMs: settings.codingBriefTimeoutMs,
+        codingBriefSettlementMarginMs: settings.codingBriefSettlementMarginMs,
         knownSecrets,
         knowledge: new WorkspaceKnowledgeContext(undefined, {
           // The bridge is created per search so a settings change to the

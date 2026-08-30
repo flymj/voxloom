@@ -31,6 +31,7 @@ import {
 } from "../knowledge/conversation-observer.ts";
 import { CodingTaskService } from "../coding/task-service.ts";
 import {
+  deliverCodingTaskDeliveryNow,
   deliverCodingTaskMessageNow,
   materializeCodingTaskCompletionEffects,
 } from "../coding/notification-service.ts";
@@ -98,6 +99,8 @@ export interface DispatcherDependencies {
   codingExecutor?: CodingTaskExecutor;
   codingExecutorKind?: CodingTaskRecord["executorKind"];
   codingExecutorIdentity?: string;
+  codingBriefTimeoutMs?: number;
+  codingBriefSettlementMarginMs?: number;
   knownSecrets?: () => readonly string[];
 }
 
@@ -212,6 +215,17 @@ export class Dispatcher {
             },
             this.#codingTasks,
             { workerId: dependencies.workerId, leaseMs: dependencies.leaseMs },
+            {
+              ...(dependencies.codingBriefTimeoutMs === undefined
+                ? {}
+                : { timeoutMs: dependencies.codingBriefTimeoutMs }),
+              ...(dependencies.codingBriefSettlementMarginMs === undefined
+                ? {}
+                : {
+                    settlementMarginMs:
+                      dependencies.codingBriefSettlementMarginMs,
+                  }),
+            },
           );
   }
 
@@ -563,7 +577,7 @@ export class Dispatcher {
                   route.task.taskBrief,
                   route.task.conversationKind,
                 ).replace(
-                  "收到，任务已进入后台。",
+                  "收到，已交给后台 Coding Agent 处理。",
                   "当前会话不支持前台流式执行，任务已转入后台。",
                 );
                 this.#codingTasks?.deferForegroundToBackground({
@@ -622,18 +636,38 @@ export class Dispatcher {
             }
             this.#registry.completeInbox(inbox.inboxId);
             try {
-              await deliverCodingTaskMessageNow({
-                registry: this.#registry,
-                workspaces: this.#workspaces!,
-                channels: this.#channels,
-                taskId: route.task.taskId,
-                kind: "acceptance",
-                workerId: this.#workerId,
-                leaseMs: this.#leaseMs,
-                maxAttempts: this.#maxAttempts,
-                now,
-                knownSecrets: this.#knownSecrets,
-              });
+              const taskStore = this.#workspaces!.open(installation);
+              const eventSourced = taskStore
+                .domainEvents()
+                .readAggregate("coding_task", route.task.taskId)
+                .some((event) => event.eventType === "CodingTaskAdmitted");
+              const attempt = taskStore.listCodingTaskAttempts(route.task.taskId)[0];
+              if (eventSourced && attempt !== undefined) {
+                await deliverCodingTaskDeliveryNow({
+                  registry: this.#registry,
+                  workspaces: this.#workspaces!,
+                  channels: this.#channels,
+                  deliveryId: `${attempt.attemptId}:delivery:acceptance`,
+                  workerId: this.#workerId,
+                  leaseMs: this.#leaseMs,
+                  maxAttempts: this.#maxAttempts,
+                  now,
+                  knownSecrets: this.#knownSecrets,
+                });
+              } else {
+                await deliverCodingTaskMessageNow({
+                  registry: this.#registry,
+                  workspaces: this.#workspaces!,
+                  channels: this.#channels,
+                  taskId: route.task.taskId,
+                  kind: "acceptance",
+                  workerId: this.#workerId,
+                  leaseMs: this.#leaseMs,
+                  maxAttempts: this.#maxAttempts,
+                  now,
+                  knownSecrets: this.#knownSecrets,
+                });
+              }
             } catch {
               // The durable message scheduler owns retry after lane release.
             }

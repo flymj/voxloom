@@ -109,6 +109,8 @@ test("serves and updates knowloom settings with strict validation", async () => 
   });
   expect(await initial.json()).toMatchObject({
     knowloomMcpUrl: DEFAULT_KNOWLOOM_MCP_URL,
+    codingBriefTimeoutMs: 30_000,
+    codingBriefSettlementMarginMs: 5_000,
   });
 
   const rejected = await fetch(`${origin}/api/admin/v1/settings`, {
@@ -121,11 +123,17 @@ test("serves and updates knowloom settings with strict validation", async () => 
   const updated = await fetch(`${origin}/api/admin/v1/settings`, {
     method: "PATCH",
     headers: headers(origin),
-    body: JSON.stringify({ knowloomMcpUrl: "http://127.0.0.1:9200/mcp/" }),
+    body: JSON.stringify({
+      knowloomMcpUrl: "http://127.0.0.1:9200/mcp/",
+      codingBriefTimeoutMs: 45_000,
+      codingBriefSettlementMarginMs: 7_500,
+    }),
   });
   expect(updated.status).toBe(200);
   expect(await updated.json()).toMatchObject({
     knowloomMcpUrl: "http://127.0.0.1:9200/mcp/",
+    codingBriefTimeoutMs: 45_000,
+    codingBriefSettlementMarginMs: 7_500,
   });
 
   const releases = await fetch(

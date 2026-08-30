@@ -169,6 +169,10 @@ test("persists the knowloom endpoint and queries through the bridge", async () =
   const value = fixture({ bridge });
   try {
     expect(value.service.settings().knowloomMcpUrl).toBe(DEFAULT_KNOWLOOM_MCP_URL);
+    expect(value.service.settings()).toMatchObject({
+      codingBriefTimeoutMs: 30_000,
+      codingBriefSettlementMarginMs: 5_000,
+    });
     expect(() => value.service.updateSettings({ knowloomMcpUrl: "not a url" })).toThrow(
       "valid URL",
     );
@@ -177,6 +181,13 @@ test("persists the knowloom endpoint and queries through the bridge", async () =
     });
     expect(updated.knowloomMcpUrl).toBe("http://127.0.0.1:9200/mcp/");
     expect(value.service.settings().knowloomMcpUrl).toBe("http://127.0.0.1:9200/mcp/");
+    expect(value.service.updateSettings({
+      codingBriefTimeoutMs: 45_000,
+      codingBriefSettlementMarginMs: 7_500,
+    })).toMatchObject({
+      codingBriefTimeoutMs: 45_000,
+      codingBriefSettlementMarginMs: 7_500,
+    });
 
     expect((await value.service.knowloomStatus()).reachable).toBe(true);
     expect((await value.service.knowloomKbs()).kbs[0]!.kbId).toBe("kb_team");

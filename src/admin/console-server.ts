@@ -73,6 +73,8 @@ const channelSmokeSchema = z.object({
 }).strict();
 const settingsPatchSchema = z.object({
   knowloomMcpUrl: z.string().trim().min(1).max(2_000).optional(),
+  codingBriefTimeoutMs: z.number().int().min(1_000).max(300_000).optional(),
+  codingBriefSettlementMarginMs: z.number().int().min(0).max(60_000).optional(),
 }).strict();
 const knowloomQuerySchema = z.object({
   question: z.string().trim().min(1).max(4_000),

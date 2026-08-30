@@ -234,19 +234,49 @@ test("capability routing admits coding-only work before acknowledging it", async
     messageProtocolVersion: 2,
     status: "queued",
   });
-  expect(fixture.channel.sent[0]?.message.text).toContain("收到，任务已进入后台");
-  expect(fixture.channel.sent[0]?.message.text).toContain(
+  expect(fixture.channel.sent[0]?.message.text).toBe([
+    "收到，已交给后台 Coding Agent 处理。",
+    "",
     "我的理解：修改 README 并运行测试",
-  );
-  expect(fixture.channel.sent[0]?.message.text).toContain(
+    "",
+    "任务拆分：",
     "1. 检查 README 和项目约定",
-  );
-  expect(fixture.channel.sent[0]?.message.text).toContain("预期交付：Commit");
+    "2. 完成修改并运行测试",
+    "",
+    "完成后我会回复你最初的这条消息。",
+  ].join("\n"));
+  expect(fixture.channel.starts).toHaveLength(0);
+  const attempt = fixture.workspaceManager
+    .open(installation)
+    .listCodingTaskAttempts(tasks[0]!.taskId)[0]!;
+  expect(
+    fixture.workspaceManager
+      .open(installation)
+      .getCodingTaskDelivery(`${attempt.attemptId}:delivery:acceptance`),
+  ).toMatchObject({ state: "delivered" });
   expect(
     fixture.workspaceManager
       .open(installation)
       .getCodingTaskMessageEffect(tasks[0]!.taskId, "acceptance"),
-  ).toMatchObject({ state: "delivered" });
+  ).toBeNull();
+  expect(
+    fixture.workspaceManager
+      .open(installation)
+      .domainEvents()
+      .readAfter(0, 10)
+      .map((event) => event.eventType),
+  ).toEqual([
+    "CodingTaskAdmitted",
+    "CodingAttemptCreated",
+    "CodingAttemptQueued",
+    "AcceptanceDeliveryRequested",
+  ]);
+  expect(
+    fixture.workspaceManager
+      .open(installation)
+      .domainEvents()
+      .loadCheckpoint("coding-registry-schedule-v1"),
+  ).toMatchObject({ globalPosition: 4 });
   expect(fixture.registry.count("outbound")).toBe(0);
   expect(fixture.registry.getInbox(inboxId)?.status).toBe("completed");
 });
@@ -802,7 +832,7 @@ test("direct coding clarification replies on the source card instead of proactiv
   expect(fixture.registry.count("outbound")).toBe(0);
 });
 
-test("direct background coding acceptance stays on a source card for later completion", async () => {
+test("direct background coding acceptance is one finalized reply without a stream", async () => {
   const fixture = makeDispatchFixture();
   const installation = fixture.bind(
     "direct-a",
@@ -843,19 +873,21 @@ test("direct background coding acceptance stays on a source card for later compl
   const tasks = fixture.workspaceManager.open(installation).listCodingTasks();
   expect(tasks).toHaveLength(1);
   expect(tasks[0]).toMatchObject({ status: "queued", executionMode: "background" });
-  expect(fixture.channel.sent).toHaveLength(0);
-  expect(fixture.channel.starts).toHaveLength(1);
-  expect(fixture.channel.starts[0]?.content).toContain("收到，任务已进入后台");
+  expect(fixture.channel.sent).toHaveLength(1);
+  expect(fixture.channel.sent[0]?.message.text).toContain(
+    "收到，已交给后台 Coding Agent 处理。",
+  );
+  expect(fixture.channel.starts).toHaveLength(0);
   expect(fixture.channel.updates).toHaveLength(0);
-  expect(fixture.channel.reactions).toHaveLength(1);
-  expect(fixture.registry.getMessageEffect(inboxId)).toMatchObject({
-    cardState: "delivered",
-    reactionState: "applied",
-  });
+  expect(fixture.channel.reactions).toHaveLength(0);
+  expect(fixture.registry.getMessageEffect(inboxId)).toBeNull();
+  const attempt = fixture.workspaceManager
+    .open(installation)
+    .listCodingTaskAttempts(tasks[0]!.taskId)[0]!;
   expect(
     fixture.workspaceManager
       .open(installation)
-      .getCodingTaskMessageEffect(tasks[0]!.taskId, "acceptance"),
+      .getCodingTaskDelivery(`${attempt.attemptId}:delivery:acceptance`),
   ).toMatchObject({ state: "delivered" });
   expect(fixture.registry.count("outbound")).toBe(0);
 
@@ -880,9 +912,7 @@ test("direct background coding acceptance stays on a source card for later compl
   await notification.tick(1_200);
 
   expect(fixture.channel.updates).toHaveLength(1);
-  expect(fixture.channel.removals).toHaveLength(1);
-  expect(fixture.registry.getMessageEffect(inboxId)?.reactionState)
-    .toBe("removal_failed");
+  expect(fixture.channel.removals).toHaveLength(0);
 
   await notification.tick(2_200);
 
@@ -893,14 +923,13 @@ test("direct background coding acceptance stays on a source card for later compl
     content: expect.stringContaining("implemented and verified"),
     final: true,
   });
-  expect(fixture.channel.removals).toHaveLength(2);
+  expect(fixture.channel.removals).toHaveLength(0);
   expect(fixture.registry.getMessageEffect(inboxId)).toMatchObject({
     cardState: "finalized",
-    reactionState: "removed",
   });
 });
 
-test("an unknown reaction outcome remains eligible for terminal cleanup", async () => {
+test("a finalized background ACK does not depend on reaction state", async () => {
   const fixture = makeDispatchFixture();
   const installation = fixture.bind(
     "direct-reaction-unknown",
@@ -938,35 +967,12 @@ test("an unknown reaction outcome remains eligible for terminal cleanup", async 
   );
 
   await new Dispatcher(fixture.dependencies).tick(1_000);
-  expect(fixture.registry.getMessageEffect(inboxId)?.reactionState).toBe("requested");
-
-  const execution = new CodingTaskScheduler({
-    registry: fixture.registry,
-    workspaces: fixture.workspaceManager,
-    executor: fixture.codingExecutor,
-    workerId: "background-worker",
-    leaseMs: 1_000,
-  });
-  await execution.tick(1_100);
-  await execution.stop();
-  const notification = new CodingNotificationScheduler({
-    registry: fixture.registry,
-    workspaces: fixture.workspaceManager,
-    channels: fixture.channel,
-    workerId: "notification-worker",
-    leaseMs: 1_000,
-    maxAttempts: 3,
-  });
-  await notification.tick(1_200);
-
-  expect(fixture.channel.removals).toHaveLength(1);
-  expect(fixture.registry.getMessageEffect(inboxId)).toMatchObject({
-    cardState: "finalized",
-    reactionState: "removed",
-  });
+  expect(fixture.channel.sent).toHaveLength(1);
+  expect(fixture.channel.reactions).toHaveLength(0);
+  expect(fixture.registry.getMessageEffect(inboxId)).toBeNull();
   expect(
     fixture.workspaceManager.open(installation).listCodingTasks()[0],
-  ).toMatchObject({ status: "completed" });
+  ).toMatchObject({ status: "queued" });
 });
 
 test("low-confidence coding intent asks for clarification before task admission", async () => {
@@ -1148,7 +1154,7 @@ test("read-only coding task is delegated without giving the main Agent a reposit
   });
   expect(fixture.registry.getCodingDeliverySchedule(
     `${attempt.attemptId}:delivery:acceptance`,
-  )).toMatchObject({ status: "pending" });
+  )).toMatchObject({ status: "completed" });
 });
 
 test("an explicit read-only request overrides a mistaken write classification", async () => {

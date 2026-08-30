@@ -1064,7 +1064,11 @@ export class AdminService {
     return readSettings(this.#requirePaths());
   }
 
-  updateSettings(patch: { knowloomMcpUrl?: string | undefined }): VoxLoomSettings {
+  updateSettings(patch: {
+    knowloomMcpUrl?: string | undefined;
+    codingBriefTimeoutMs?: number | undefined;
+    codingBriefSettlementMarginMs?: number | undefined;
+  }): VoxLoomSettings {
     const next = writeSettings(this.#requirePaths(), patch);
     this.#knowloomBridge = null;
     return next;

@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 
+import type { DomainEventEnvelope } from "../src/events/domain-event.ts";
+
 const opened: Database[] = [];
 
 afterEach(() => {
@@ -166,6 +168,53 @@ describe("SQLite domain event store", () => {
       globalPosition: 2,
       stateDigest: "count:2",
       updatedAt: 110,
+    });
+  });
+
+  test("advances a projection checkpoint atomically with an inline command projection", async () => {
+    const { ProjectionRunner, SqliteDomainEventStore } = await loadEventModules();
+    const db = database();
+    const events = new SqliteDomainEventStore(db, {
+      installationId: "installation-1",
+      now: () => 110,
+    });
+    const projector = {
+      name: "inline-event-count",
+      version: 1,
+      reset(database: Database) {
+        database.exec("DROP TABLE IF EXISTS inline_event_count");
+        database.exec("CREATE TABLE inline_event_count(value INTEGER NOT NULL)");
+        database.query("INSERT INTO inline_event_count(value) VALUES(0)").run();
+      },
+      apply(database: Database) {
+        database.query("UPDATE inline_event_count SET value=value+1").run();
+      },
+      digest(database: Database) {
+        const row = database.query(
+          "SELECT value FROM inline_event_count",
+        ).get() as { value: number };
+        return `count:${row.value}`;
+      },
+    };
+    projector.reset(db);
+    const runner = new ProjectionRunner(db, events);
+
+    events.appendCommand(
+      queuedCommand(),
+      (appended: readonly DomainEventEnvelope[]) =>
+        runner.applyInline(projector, appended),
+    );
+
+    expect(events.loadCheckpoint("inline-event-count")).toEqual({
+      projectionName: "inline-event-count",
+      projectionVersion: 1,
+      globalPosition: 1,
+      stateDigest: "count:1",
+      updatedAt: 110,
+    });
+    expect(runner.catchUp(projector)).toEqual({ applied: 0, position: 1 });
+    expect(db.query("SELECT value FROM inline_event_count").get()).toEqual({
+      value: 1,
     });
   });
 });

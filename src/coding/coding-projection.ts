@@ -17,6 +17,7 @@ import {
   type CodingRunStartedV1,
   type CodingRunTerminalObservedV1,
   type CodingTaskAdmittedV1,
+  type CodingWaitingReplyAcceptedV1,
   type FinalizedCodingPresentation,
 } from "./coding-events.ts";
 
@@ -192,6 +193,13 @@ function applyAttemptCreated(database: Database, event: DomainEventEnvelope): vo
     initialInput.contentDigest,
     initialInput.createdAt,
   );
+  const taskUpdated = database.query(
+    `UPDATE coding_tasks_v2 SET latest_attempt_id=?,status='open',closed_at=NULL
+     WHERE task_id=?`,
+  ).run(attempt.attemptId, attempt.taskId);
+  if (Number(taskUpdated.changes) !== 1) {
+    throw new Error("coding attempt has no logical task");
+  }
 }
 
 function applyAttemptQueued(database: Database, event: DomainEventEnvelope): void {
@@ -204,13 +212,71 @@ function applyAttemptQueued(database: Database, event: DomainEventEnvelope): voi
   database.query(
     `INSERT INTO coding_attempt_schedule_outbox(
        attempt_id,installation_id,available_at,state,created_at,updated_at
-     ) VALUES(?,?,?,'pending',?,?)`,
+     ) VALUES(?,?,?,'pending',?,?)
+     ON CONFLICT(attempt_id) DO UPDATE SET
+       installation_id=excluded.installation_id,
+       available_at=excluded.available_at,
+       state='pending',
+       updated_at=excluded.updated_at`,
   ).run(
     payload.attemptId,
     owner.installation_id,
     payload.availableAt,
     event.occurredAt,
     event.occurredAt,
+  );
+}
+
+function applyWaitingReplyAccepted(
+  database: Database,
+  event: DomainEventEnvelope,
+): void {
+  const payload = objectPayload<CodingWaitingReplyAcceptedV1>(event);
+  const input = payload.input;
+  const prompt = database.query(
+    `SELECT state,expected_attempt_revision FROM coding_waiting_prompts
+     WHERE waiting_prompt_id=? AND attempt_id=?`,
+  ).get(payload.waitingPromptId, payload.attemptId) as {
+    state: string;
+    expected_attempt_revision: number;
+  } | null;
+  if (
+    prompt === null ||
+    prompt.state !== "active" ||
+    Number(prompt.expected_attempt_revision) !== payload.expectedAttemptRevision
+  ) {
+    throw new Error("coding waiting reply has no active prompt");
+  }
+  const changed = database.query(
+    `UPDATE coding_task_attempts SET status='queued',waiting_prompt_id=NULL,
+       revision=revision+1,updated_at=?
+     WHERE attempt_id=? AND status='waiting_user' AND revision=?`,
+  ).run(
+    payload.answeredAt,
+    payload.attemptId,
+    payload.expectedAttemptRevision,
+  );
+  if (Number(changed.changes) !== 1) {
+    throw new Error("coding waiting reply attempt revision conflict");
+  }
+  database.query(
+    `UPDATE coding_waiting_prompts SET state='answered',answered_by_inbox_id=?,
+       updated_at=? WHERE waiting_prompt_id=?`,
+  ).run(input.sourceInboxId, payload.answeredAt, payload.waitingPromptId);
+  database.query(
+    `INSERT INTO coding_attempt_inputs(
+       attempt_id,ordinal,kind,waiting_prompt_id,source_inbox_id,content,
+       content_digest,created_at
+     ) VALUES(?,?,?,?,?,?,?,?)`,
+  ).run(
+    input.attemptId,
+    input.ordinal,
+    input.kind,
+    input.waitingPromptId,
+    input.sourceInboxId,
+    input.content,
+    input.contentDigest,
+    input.createdAt,
   );
 }
 
@@ -506,6 +572,9 @@ export const codingEventProjector: EventProjector = {
         return;
       case "CodingAttemptQueued":
         applyAttemptQueued(database, event);
+        return;
+      case "CodingWaitingReplyAccepted":
+        applyWaitingReplyAccepted(database, event);
         return;
       case "CodingRunStarted":
         applyRunStarted(database, event);

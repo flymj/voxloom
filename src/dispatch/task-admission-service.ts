@@ -95,6 +95,7 @@ export function projectCodingTaskReference(input: {
 export class TaskAdmissionService {
   readonly #timeoutMs: number;
   readonly #contextualTimeoutMs: number;
+  readonly #settlementMarginMs: number;
   readonly #pathPolicy: PublicPathPolicy;
 
   constructor(
@@ -102,12 +103,14 @@ export class TaskAdmissionService {
     options: {
       timeoutMs?: number;
       contextualTimeoutMs?: number;
+      settlementMarginMs?: number;
       pathPolicy?: PublicPathPolicy;
     } = {},
   ) {
-    this.#timeoutMs = options.timeoutMs ?? 2_500;
+    this.#timeoutMs = options.timeoutMs ?? 30_000;
     this.#contextualTimeoutMs =
-      options.contextualTimeoutMs ?? Math.max(this.#timeoutMs, 15_000);
+      options.contextualTimeoutMs ?? this.#timeoutMs;
+    this.#settlementMarginMs = options.settlementMarginMs ?? 5_000;
     this.#pathPolicy = options.pathPolicy ?? DEFAULT_PUBLIC_PATH_POLICY;
     if (!Number.isSafeInteger(this.#timeoutMs) || this.#timeoutMs < 1) {
       throw new Error("task preparation timeout must be a positive integer");
@@ -119,6 +122,12 @@ export class TaskAdmissionService {
       throw new Error(
         "contextual task preparation timeout must not be shorter than the normal timeout",
       );
+    }
+    if (
+      !Number.isSafeInteger(this.#settlementMarginMs) ||
+      this.#settlementMarginMs < 0
+    ) {
+      throw new Error("task preparation settlement margin must be nonnegative");
     }
   }
 
@@ -138,7 +147,7 @@ export class TaskAdmissionService {
           : this.#timeoutMs;
         timer = setTimeout(
           () => reject(new Error("coding task preparation timed out")),
-          timeoutMs,
+          timeoutMs + this.#settlementMarginMs,
         );
       });
       const candidate = await Promise.race([pending, timeout]);
@@ -159,16 +168,10 @@ export class TaskAdmissionService {
 
 export function renderCodingTaskAcknowledgement(
   brief: CodingTaskBrief,
-  conversationKind: "group" | "direct",
+  _conversationKind: "group" | "direct",
 ): string {
   const steps = brief.steps.map((step, index) => `${index + 1}. ${step}`).join("\n");
-  const deliverables = brief.deliverables.length === 0
-    ? ""
-    : `\n\n预期交付：${brief.deliverables.join("、")}`;
-  const completion = conversationKind === "direct"
-    ? "你可以继续聊天。完成后我会在这里发送详细结果。"
-    : "你可以继续聊天。完成后我会在群里提醒你，详细结果发到单聊。";
-  return `收到，任务已进入后台。\n\n我的理解：${brief.intention}\n\n初步拆解：\n${steps}${deliverables}\n\n${completion}`;
+  return `收到，已交给后台 Coding Agent 处理。\n\n我的理解：${brief.intention}\n\n任务拆分：\n${steps}\n\n完成后我会回复你最初的这条消息。`;
 }
 
 export function renderCodingTaskForegroundPreamble(
@@ -186,7 +189,7 @@ export function renderCodingTaskDeferredAcknowledgement(
   conversationKind: "group" | "direct",
 ): string {
   return renderCodingTaskAcknowledgement(brief, conversationKind).replace(
-    "收到，任务已进入后台。",
+    "收到，已交给后台 Coding Agent 处理。",
     "当前执行容量已满，任务已转入后台队列。",
   );
 }
@@ -196,7 +199,7 @@ export function renderCodingTaskRecoveryAcknowledgement(
   conversationKind: "group" | "direct",
 ): string {
   return renderCodingTaskAcknowledgement(brief, conversationKind).replace(
-    "收到，任务已进入后台。",
+    "收到，已交给后台 Coding Agent 处理。",
     "前台执行已中断，任务已转入后台恢复。",
   );
 }

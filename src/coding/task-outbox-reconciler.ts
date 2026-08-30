@@ -2,6 +2,13 @@ import type {
   InstallationWorkspaceIdentity,
   WorkspaceManager,
 } from "../workspaces/workspace-manager.ts";
+import { canonicalDigest } from "./canonical-digest.ts";
+import type {
+  CodingAttemptQueuedV1,
+  CodingDeliveryRequestedV1,
+} from "./coding-events.ts";
+
+const REGISTRY_SCHEDULE_PROJECTION = "coding-registry-schedule-v1";
 
 export interface CodingTaskOutboxRegistry {
   ensureCodingAttemptSchedule(input: {
@@ -59,6 +66,77 @@ export class CodingTaskOutboxReconciler {
     const store = this.#workspaces.open(identity);
     let attemptsMaterialized = 0;
     let deliveriesMaterialized = 0;
+
+    const eventStore = store.domainEvents();
+    const checkpoint = eventStore.loadCheckpoint(REGISTRY_SCHEDULE_PROJECTION);
+    if (checkpoint !== null && checkpoint.projectionVersion !== 1) {
+      throw new Error("coding registry schedule projection version changed");
+    }
+    let position = checkpoint?.globalPosition ?? 0;
+    while (true) {
+      const page = eventStore.readAfter(position, 200);
+      if (page.length === 0) break;
+      for (const event of page) {
+        if (event.globalPosition !== position + 1) {
+          throw new Error("coding registry schedule event position is not contiguous");
+        }
+        if (event.eventType === "CodingAttemptQueued") {
+          const payload = event.payload as CodingAttemptQueuedV1;
+          const attempt = store.getCodingTaskAttempt(payload.attemptId);
+          if (attempt === null) {
+            throw new Error(`coding attempt ${payload.attemptId} not found`);
+          }
+          const scheduled = this.#registry.getCodingAttemptSchedule?.(
+            payload.attemptId,
+          );
+          if (
+            scheduled?.status === "waiting_user" &&
+            attempt.status === "queued" &&
+            this.#registry.resumeCodingAttemptSchedule !== undefined
+          ) {
+            this.#registry.resumeCodingAttemptSchedule(
+              payload.attemptId,
+              payload.availableAt,
+            );
+          } else {
+            this.#registry.ensureCodingAttemptSchedule({
+              attemptId: payload.attemptId,
+              installationId: identity.installationId,
+              availableAt: payload.availableAt,
+            });
+          }
+          store.markCodingScheduleIntentMaterialized(payload.attemptId, now);
+          attemptsMaterialized += 1;
+        } else if (
+          event.eventType === "AcceptanceDeliveryRequested" ||
+          event.eventType === "TerminalDeliveryRequested"
+        ) {
+          const payload = event.payload as CodingDeliveryRequestedV1;
+          this.#registry.ensureCodingDeliverySchedule({
+            deliveryId: payload.delivery.deliveryId,
+            attemptId: payload.delivery.attemptId,
+            installationId: identity.installationId,
+            availableAt: payload.delivery.createdAt,
+          });
+          store.markCodingDeliveryScheduleIntentMaterialized(
+            payload.delivery.deliveryId,
+            now,
+          );
+          deliveriesMaterialized += 1;
+        }
+        position = event.globalPosition;
+      }
+      eventStore.saveCheckpoint({
+        projectionName: REGISTRY_SCHEDULE_PROJECTION,
+        projectionVersion: 1,
+        globalPosition: position,
+        stateDigest: canonicalDigest({
+          installationId: identity.installationId,
+          globalPosition: position,
+          lastEventId: page.at(-1)!.eventId,
+        }),
+      });
+    }
 
     for (const intent of store.listPendingCodingScheduleIntents()) {
       if (intent.installationId !== identity.installationId) {

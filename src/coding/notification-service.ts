@@ -830,8 +830,7 @@ async function deliverDurableTaskMessage(input: {
   if (
     input.task.conversationKind === "direct" &&
     input.task.executionMode === "background" &&
-    (input.delivery.kind === "acceptance" ||
-      input.delivery.kind === "completion_direct") &&
+    input.delivery.kind === "completion_direct" &&
     connection?.streamingCardTemplateId !== null &&
     connection?.streamingCardTemplateId !== undefined &&
     capabilities?.streamingMessage === true &&
