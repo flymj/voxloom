@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 
-import type {
-  ChannelAdapter,
-  MessageTarget,
+import {
+  ChannelReactionError,
+  type ChannelAdapter,
+  type MessageTarget,
 } from "../channels/contracts.ts";
 import type {
   CardState,
@@ -164,12 +165,19 @@ export class StreamDelivery {
       ) {
         this.#registry.recordReactionState(this.#inbox.inboxId, "requested");
         try {
-          await this.#channels.react(this.#target);
-          this.#registry.recordReactionState(this.#inbox.inboxId, "applied");
+          const reactionReceipt = await this.#channels.react(this.#target);
+          this.#registry.recordReactionState(
+            this.#inbox.inboxId,
+            "applied",
+            "",
+            typeof reactionReceipt === "string" ? reactionReceipt : "",
+          );
         } catch (error) {
           this.#registry.recordReactionState(
             this.#inbox.inboxId,
-            "apply_failed",
+            error instanceof ChannelReactionError && error.outcome === "unknown"
+              ? "requested"
+              : "apply_failed",
             errorText(error),
           );
         }
@@ -354,7 +362,10 @@ export class StreamDelivery {
     }
     this.#registry.recordReactionState(this.#inbox.inboxId, "removal_requested");
     try {
-      await this.#channels.removeReaction(this.#target);
+      await this.#channels.removeReaction(
+        this.#target,
+        current.reactionReceipt || undefined,
+      );
       this.#registry.recordReactionState(this.#inbox.inboxId, "removed");
     } catch (error) {
       this.#registry.recordReactionState(

@@ -4,6 +4,7 @@ import { FeishuAdapter } from "../src/channels/feishu/adapter.ts";
 import {
   FeishuDeliveryError,
   FeishuOpenApi,
+  FeishuOpenApiError,
   fetchFeishuTenantToken,
   type FeishuFetch,
   type FeishuOpenApiPort,
@@ -17,7 +18,10 @@ import type {
   FeishuMessageHandler,
   FeishuWsClient,
 } from "../src/channels/feishu/transport.ts";
-import { ChannelSendError } from "../src/channels/contracts.ts";
+import {
+  ChannelReactionError,
+  ChannelSendError,
+} from "../src/channels/contracts.ts";
 import type { ChannelConnection, ChannelEvent } from "../src/domain.ts";
 
 const RECEIVED_AT = 1_787_155_201_000;
@@ -300,6 +304,61 @@ test("adds and removes reactions by reaction id", async () => {
   expect(requests[1]!.method).toBe("DELETE");
 });
 
+test("finds the app reaction by emoji and treats an already-removed reaction as success", async () => {
+  const { transport, requests } = fakeTransport({
+    "/open-apis/im/v1/messages/om-1/reactions": {
+      payload: {
+        code: 0,
+        data: {
+          items: [
+            { reaction_id: "re-user", operator: { operator_type: "user" } },
+            {
+              reaction_id: "re-other-app",
+              operator: { operator_type: "app", operator_id: "other-app" },
+            },
+            {
+              reaction_id: "re-app",
+              operator: { operator_type: "app", operator_id: "app-id" },
+            },
+          ],
+          has_more: false,
+          page_token: "",
+        },
+      },
+    },
+    "/open-apis/im/v1/messages/om-1/reactions/re-app": {
+      payload: { code: 230011, msg: "reaction not found", data: {} },
+    },
+  });
+  const openApi = new FeishuOpenApi(transport);
+  expect(await openApi.findOwnReaction({
+    accessToken: "t-1",
+    messageId: "om-1",
+    emojiType: "Typing",
+    appId: "app-id",
+  })).toBe("re-app");
+  expect(requests[0]!.url).toContain("reaction_type=Typing");
+  await expect(openApi.removeReaction({
+    accessToken: "t-1",
+    messageId: "om-1",
+    reactionId: "re-app",
+  })).resolves.toBeUndefined();
+});
+
+test("does not treat unrelated not-found wording as a removed reaction", async () => {
+  const { transport } = fakeTransport({
+    "/open-apis/im/v1/messages/om-1/reactions/re-app": {
+      payload: { code: 99991663, msg: "app does not exist", data: {} },
+    },
+  });
+  const openApi = new FeishuOpenApi(transport);
+  await expect(openApi.removeReaction({
+    accessToken: "t-1",
+    messageId: "om-1",
+    reactionId: "re-app",
+  })).rejects.toThrow("99991663");
+});
+
 class FakeWsClient implements FeishuWsClient {
   started = false;
   closed = false;
@@ -352,6 +411,7 @@ function fakeFeishuOpenApi(
   return {
     sendMessage: async () => "om-send",
     addReaction: async () => "re-1",
+    findOwnReaction: async () => null,
     removeReaction: async () => {},
     createCard: async () => "card-1",
     deliverCard: async () => "om-card",
@@ -508,7 +568,7 @@ test("wraps send failures with the delivery classification and redacts secrets",
   expect((failure as ChannelSendError).message).not.toContain("app-secret");
 });
 
-test("remembers reaction ids and treats unknown removals as settled", async () => {
+test("returns a durable reaction id that removes the reaction after restart", async () => {
   const added: unknown[] = [];
   const removed: unknown[] = [];
   const h = harness({
@@ -523,12 +583,116 @@ test("remembers reaction ids and treats unknown removals as settled", async () =
   await h.adapter.connect(connection);
   await h.adapter.removeReaction(target);
   expect(removed).toHaveLength(0);
-  await h.adapter.react(target);
+  const reactionReceipt = await h.adapter.react(target);
+  expect(reactionReceipt).toBe("re-9");
   expect(added[0]).toMatchObject({ messageId: "om-1", emojiType: "Typing" });
-  await h.adapter.removeReaction(target);
+  const restarted = harness({
+    removeReaction: async (input) => {
+      removed.push(input);
+    },
+  });
+  await restarted.adapter.connect(connection);
+  await restarted.adapter.removeReaction(target, reactionReceipt);
   expect(removed[0]).toMatchObject({ messageId: "om-1", reactionId: "re-9" });
-  await h.adapter.removeReaction(target);
-  expect(removed).toHaveLength(1);
+});
+
+test("recovers a reaction receipt after the provider committed but its acknowledgement was lost", async () => {
+  let lookups = 0;
+  let adds = 0;
+  const first = harness({
+    findOwnReaction: async () => (++lookups === 1 ? null : "re-recovered"),
+    addReaction: async () => {
+      adds += 1;
+      throw new Error("response lost");
+    },
+  });
+  await first.adapter.connect(connection);
+  expect(await first.adapter.react(target)).toBe("re-recovered");
+  expect(adds).toBe(1);
+
+  const restarted = harness({
+    findOwnReaction: async () => "re-recovered",
+    addReaction: async () => {
+      adds += 1;
+      return "unexpected";
+    },
+  });
+  await restarted.adapter.connect(connection);
+  expect(await restarted.adapter.react(target)).toBe("re-recovered");
+  expect(adds).toBe(1);
+});
+
+test("reports an unknown outcome when both create acknowledgement and recovery lookup fail", async () => {
+  let lookups = 0;
+  const h = harness({
+    findOwnReaction: async () => {
+      lookups += 1;
+      if (lookups === 1) return null;
+      throw new FeishuOpenApiError("transient", 503, 230099, "lookup unavailable");
+    },
+    addReaction: async () => {
+      throw new Error("create acknowledgement lost");
+    },
+  });
+  await h.adapter.connect(connection);
+  let failure: unknown = null;
+  try {
+    await h.adapter.react(target);
+  } catch (error) {
+    failure = error;
+  }
+  expect(failure).toBeInstanceOf(ChannelReactionError);
+  expect((failure as ChannelReactionError).outcome).toBe("unknown");
+});
+
+test("does not create a reaction when ownership lookup fails transiently", async () => {
+  let adds = 0;
+  const h = harness({
+    findOwnReaction: async () => {
+      throw new FeishuOpenApiError("transient", 503, 230099, "lookup unavailable");
+    },
+    addReaction: async () => {
+      adds += 1;
+      return "unexpected";
+    },
+  });
+  await h.adapter.connect(connection);
+  await expect(h.adapter.react(target)).rejects.toThrow("lookup unavailable");
+  expect(adds).toBe(0);
+});
+
+test("creates a reaction when lookup is denied only because the read scope is absent", async () => {
+  let adds = 0;
+  const h = harness({
+    findOwnReaction: async () => {
+      throw new FeishuOpenApiError(
+        "permission_denied",
+        403,
+        99991672,
+        "missing reaction read scope",
+      );
+    },
+    addReaction: async () => {
+      adds += 1;
+      return "re-created";
+    },
+  });
+  await h.adapter.connect(connection);
+  expect(await h.adapter.react(target)).toBe("re-created");
+  expect(adds).toBe(1);
+});
+
+test("removes an unpersisted app reaction by looking it up after restart", async () => {
+  const removed: unknown[] = [];
+  const restarted = harness({
+    findOwnReaction: async () => "re-recovered",
+    removeReaction: async (input) => {
+      removed.push(input);
+    },
+  });
+  await restarted.adapter.connect(connection);
+  await restarted.adapter.removeReaction(target);
+  expect(removed[0]).toMatchObject({ messageId: "om-1", reactionId: "re-recovered" });
 });
 
 test("streams over cardkit with monotonic sequences and final settlement", async () => {

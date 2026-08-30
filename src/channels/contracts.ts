@@ -51,8 +51,8 @@ export interface StreamUpdate {
 
 export interface StreamedMessagePort {
   capabilities(connectionId: string): ChannelCapabilities;
-  react(target: MessageTarget): Promise<void>;
-  removeReaction(target: MessageTarget): Promise<void>;
+  react(target: MessageTarget): Promise<string | void>;
+  removeReaction(target: MessageTarget, reactionReceipt?: string): Promise<void>;
   startStream(input: StreamStart): Promise<void>;
   updateStream(input: StreamUpdate): Promise<void>;
 }
@@ -69,6 +69,16 @@ export class ChannelSendError extends Error {
   ) {
     super(message);
     this.name = "ChannelSendError";
+  }
+}
+
+export class ChannelReactionError extends Error {
+  constructor(
+    readonly outcome: "not_applied" | "unknown",
+    message: string,
+  ) {
+    super(message);
+    this.name = "ChannelReactionError";
   }
 }
 

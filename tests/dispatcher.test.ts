@@ -847,7 +847,11 @@ test("direct background coding acceptance stays on a source card for later compl
   expect(fixture.channel.starts).toHaveLength(1);
   expect(fixture.channel.starts[0]?.content).toContain("收到，任务已进入后台");
   expect(fixture.channel.updates).toHaveLength(0);
-  expect(fixture.registry.getMessageEffect(inboxId)?.cardState).toBe("delivered");
+  expect(fixture.channel.reactions).toHaveLength(1);
+  expect(fixture.registry.getMessageEffect(inboxId)).toMatchObject({
+    cardState: "delivered",
+    reactionState: "applied",
+  });
   expect(
     fixture.workspaceManager
       .open(installation)
@@ -872,7 +876,15 @@ test("direct background coding acceptance stays on a source card for later compl
     leaseMs: 1_000,
     maxAttempts: 3,
   });
+  fixture.channel.removalFailuresRemaining = 1;
   await notification.tick(1_200);
+
+  expect(fixture.channel.updates).toHaveLength(1);
+  expect(fixture.channel.removals).toHaveLength(1);
+  expect(fixture.registry.getMessageEffect(inboxId)?.reactionState)
+    .toBe("removal_failed");
+
+  await notification.tick(2_200);
 
   expect(fixture.channel.starts).toHaveLength(1);
   expect(fixture.channel.updates).toHaveLength(1);
@@ -881,7 +893,80 @@ test("direct background coding acceptance stays on a source card for later compl
     content: expect.stringContaining("implemented and verified"),
     final: true,
   });
-  expect(fixture.registry.getMessageEffect(inboxId)?.cardState).toBe("finalized");
+  expect(fixture.channel.removals).toHaveLength(2);
+  expect(fixture.registry.getMessageEffect(inboxId)).toMatchObject({
+    cardState: "finalized",
+    reactionState: "removed",
+  });
+});
+
+test("an unknown reaction outcome remains eligible for terminal cleanup", async () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind(
+    "direct-reaction-unknown",
+    "Builder",
+    "Build and verify",
+    {
+      capabilityPacks: ["assistant", "coding"],
+      codingWorkspace: true,
+      codingExecutionMode: "background",
+      conversationKind: "direct",
+    },
+  );
+  fixture.runtime.intentPreview = {
+    selectedCapability: "coding",
+    intent: "inspect repository",
+    workflow: "plan",
+    confidence: 1,
+    requiresWrite: false,
+  };
+  fixture.runtime.preparationResult = {
+    status: "ready",
+    brief: {
+      schemaVersion: "voxloom.coding-task-brief.v1",
+      intention: "检查异步任务实现",
+      steps: ["检查实现", "整理结论"],
+      deliverables: [],
+      source: "model",
+    },
+  };
+  fixture.channel.reactionUnknownFailuresRemaining = 1;
+  const inboxId = fixture.acceptDirect(
+    "direct-reaction-unknown",
+    "event-reaction-unknown",
+    "请检查异步任务实现",
+  );
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+  expect(fixture.registry.getMessageEffect(inboxId)?.reactionState).toBe("requested");
+
+  const execution = new CodingTaskScheduler({
+    registry: fixture.registry,
+    workspaces: fixture.workspaceManager,
+    executor: fixture.codingExecutor,
+    workerId: "background-worker",
+    leaseMs: 1_000,
+  });
+  await execution.tick(1_100);
+  await execution.stop();
+  const notification = new CodingNotificationScheduler({
+    registry: fixture.registry,
+    workspaces: fixture.workspaceManager,
+    channels: fixture.channel,
+    workerId: "notification-worker",
+    leaseMs: 1_000,
+    maxAttempts: 3,
+  });
+  await notification.tick(1_200);
+
+  expect(fixture.channel.removals).toHaveLength(1);
+  expect(fixture.registry.getMessageEffect(inboxId)).toMatchObject({
+    cardState: "finalized",
+    reactionState: "removed",
+  });
+  expect(
+    fixture.workspaceManager.open(installation).listCodingTasks()[0],
+  ).toMatchObject({ status: "completed" });
 });
 
 test("low-confidence coding intent asks for clarification before task admission", async () => {
@@ -1064,6 +1149,118 @@ test("read-only coding task is delegated without giving the main Agent a reposit
   expect(fixture.registry.getCodingDeliverySchedule(
     `${attempt.attemptId}:delivery:acceptance`,
   )).toMatchObject({ status: "pending" });
+});
+
+test("an explicit read-only request overrides a mistaken write classification", async () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind(
+    "group-read-only-override",
+    "Repository Expert",
+    "Answer from evidence",
+    { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+  );
+  fixture.runtime.intentPreview = {
+    selectedCapability: "coding",
+    intent: "inspect and change repository",
+    workflow: "implementation",
+    confidence: 0.98,
+    requiresWrite: true,
+  };
+  fixture.acceptMention(
+    "group-read-only-override",
+    "event-read-only-override",
+    "请只读检查 voxloom 的代码，说明异步 Coding Task 是在哪里入队的，不修改代码",
+  );
+
+  await new Dispatcher({
+    ...fixture.dependencies,
+    codingExecutorKind: "aerie",
+    codingExecutorIdentity: "sha256:aerie-v1",
+  }).tick(1_000);
+
+  const store = fixture.workspaceManager.open(installation);
+  const task = store.listCodingTasks()[0]!;
+  const logicalTask = store.getLogicalCodingTask(task.taskId)!;
+  const attempt = store.getCodingTaskAttempt(logicalTask.latestAttemptId)!;
+  const permission = store.getCodingPermissionSnapshot(
+    attempt.permissionSnapshotId,
+  )!;
+  const spec = store.getCodingTaskSpec(attempt.taskSpecId)!;
+  expect(task.authoritySnapshot.requiresWrite).toBe(false);
+  expect(permission.accessMode).toBe("read_only");
+  expect(spec).toMatchObject({
+    permissionSnapshot: { accessMode: "read_only" },
+    workspace: { worktreeMode: "none" },
+    requestedOutputs: ["answer"],
+  });
+});
+
+test("a file-scoped do-not-modify clause does not remove write authority", async () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind(
+    "group-write-with-local-guard",
+    "Builder",
+    "Build and verify",
+    { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+  );
+  fixture.runtime.intentPreview = {
+    selectedCapability: "coding",
+    intent: "fix repository implementation",
+    workflow: "implementation",
+    confidence: 0.98,
+    requiresWrite: true,
+  };
+  fixture.acceptMention(
+    "group-write-with-local-guard",
+    "event-write-with-local-guard",
+    "不要修改测试，只改实现中的异步任务入队逻辑",
+  );
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  const store = fixture.workspaceManager.open(installation);
+  const task = store.listCodingTasks()[0]!;
+  const logicalTask = store.getLogicalCodingTask(task.taskId)!;
+  const attempt = store.getCodingTaskAttempt(logicalTask.latestAttemptId)!;
+  const permission = store.getCodingPermissionSnapshot(
+    attempt.permissionSnapshotId,
+  )!;
+  expect(task.authoritySnapshot.requiresWrite).toBe(true);
+  expect(permission.accessMode).toBe("controlled_write");
+});
+
+test("an English file-scoped no-change clause does not remove write authority", async () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind(
+    "group-write-with-english-local-guard",
+    "Builder",
+    "Build and verify",
+    { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+  );
+  fixture.runtime.intentPreview = {
+    selectedCapability: "coding",
+    intent: "fix repository implementation",
+    workflow: "implementation",
+    confidence: 0.98,
+    requiresWrite: true,
+  };
+  fixture.acceptMention(
+    "group-write-with-english-local-guard",
+    "event-write-with-english-local-guard",
+    "Without modifying tests, fix the asynchronous task admission implementation",
+  );
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  const store = fixture.workspaceManager.open(installation);
+  const task = store.listCodingTasks()[0]!;
+  const logicalTask = store.getLogicalCodingTask(task.taskId)!;
+  const attempt = store.getCodingTaskAttempt(logicalTask.latestAttemptId)!;
+  const permission = store.getCodingPermissionSnapshot(
+    attempt.permissionSnapshotId,
+  )!;
+  expect(task.authoritySnapshot.requiresWrite).toBe(true);
+  expect(permission.accessMode).toBe("controlled_write");
 });
 
 test("a repository-named implementation question becomes a background read-only task", async () => {

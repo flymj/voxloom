@@ -9,13 +9,14 @@ import type {
   StreamStart,
   StreamUpdate,
 } from "../contracts.ts";
-import { ChannelSendError } from "../contracts.ts";
+import { ChannelReactionError, ChannelSendError } from "../contracts.ts";
 import type { ChannelConnection, OutboundMessage } from "../../domain.ts";
 import type { CredentialStore } from "../../secrets/credential-store.ts";
 import { redactSensitiveText } from "../../secrets/credential-store.ts";
 import {
   FeishuOpenApi,
   FeishuDeliveryError,
+  FeishuOpenApiError,
   fetchFeishuTenantToken,
   type FeishuOpenApiPort,
   type FeishuTenantToken,
@@ -212,38 +213,90 @@ export class FeishuAdapter implements ChannelAdapter {
     };
   }
 
-  async react(target: MessageTarget): Promise<void> {
+  async react(target: MessageTarget): Promise<string> {
     const state = this.#activeState(target.connectionId);
     const emojiType = this.#reactionEmoji(state);
     const accessToken = await this.#accessToken(target.connectionId, state);
+    const key = this.#reactionKey(
+      target.connectionId,
+      target.inboundTransportEventId,
+    );
+    try {
+      const existing = await this.#openApi.findOwnReaction({
+        accessToken,
+        messageId: target.inboundTransportEventId,
+        emojiType,
+        appId: state.connection.clientId,
+      });
+      if (existing !== null) {
+        this.#reactions.set(key, existing);
+        return existing;
+      }
+    } catch (error) {
+      // Reaction lookup requires a read scope that older installations may
+      // not yet grant. A normal create can still proceed with write access.
+      if (
+        !(error instanceof FeishuOpenApiError) ||
+        error.classification !== "permission_denied"
+      ) {
+        throw new Error(this.#redactError(error, state, [accessToken]));
+      }
+    }
     try {
       const reactionId = await this.#openApi.addReaction({
         accessToken,
         messageId: target.inboundTransportEventId,
         emojiType,
       });
-      this.#reactions.set(
-        this.#reactionKey(target.connectionId, target.inboundTransportEventId),
-        reactionId,
-      );
+      this.#reactions.set(key, reactionId);
+      return reactionId;
     } catch (error) {
-      throw new Error(this.#redactError(error, state, [accessToken]));
+      const outcome =
+        error instanceof FeishuOpenApiError &&
+          error.classification !== "transient"
+          ? "not_applied"
+          : "unknown";
+      try {
+        const recovered = await this.#openApi.findOwnReaction({
+          accessToken,
+          messageId: target.inboundTransportEventId,
+          emojiType,
+          appId: state.connection.clientId,
+        });
+        if (recovered !== null) {
+          this.#reactions.set(key, recovered);
+          return recovered;
+        }
+      } catch {
+        // The caller preserves an unknown outcome as requested so terminal
+        // cleanup can query again after the provider recovers.
+      }
+      throw new ChannelReactionError(
+        outcome,
+        this.#redactError(error, state, [accessToken]),
+      );
     }
   }
 
-  async removeReaction(target: MessageTarget): Promise<void> {
+  async removeReaction(
+    target: MessageTarget,
+    reactionReceipt?: string,
+  ): Promise<void> {
     const state = this.#activeState(target.connectionId);
     const key = this.#reactionKey(
       target.connectionId,
       target.inboundTransportEventId,
     );
-    const reactionId = this.#reactions.get(key);
-    // Nothing recorded (e.g. the process restarted between apply and
-    // removal): the reaction cannot be addressed anymore, so treat removal
-    // as settled rather than blocking the delivery lifecycle.
-    if (reactionId === undefined) return;
     const accessToken = await this.#accessToken(target.connectionId, state);
     try {
+      const reactionId = reactionReceipt?.trim() || this.#reactions.get(key) ||
+        await this.#openApi.findOwnReaction({
+          accessToken,
+          messageId: target.inboundTransportEventId,
+          emojiType: this.#reactionEmoji(state),
+          appId: state.connection.clientId,
+        });
+      if (reactionId === null) return;
       await this.#openApi.removeReaction({
         accessToken,
         messageId: target.inboundTransportEventId,

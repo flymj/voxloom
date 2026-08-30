@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 
 import {
+  ChannelReactionError,
   ChannelSendError,
   type ChannelHealth,
   type MessageTarget,
@@ -80,9 +81,12 @@ export interface NotificationChannelPort {
   health(connectionId: string): ChannelHealth;
   send(target: MessageTarget, message: OutboundMessage): Promise<SendReceipt>;
   capabilities?(connectionId: string): {
+    reaction?: boolean;
     streamingMessage: boolean;
     directSend: boolean;
   };
+  react?(target: MessageTarget): Promise<string | void>;
+  removeReaction?(target: MessageTarget, reactionReceipt?: string): Promise<void>;
   startStream?(input: StreamStart): Promise<void>;
   updateStream?(input: StreamUpdate): Promise<void>;
 }
@@ -1049,7 +1053,14 @@ async function deliverOnSourceCard(input: {
   operationIdentity: string;
 }): Promise<SendReceipt> {
   let card = input.registry.ensureMessageEffect(input.task.sourceInboxId);
+  if (!input.final) {
+    await applySourceReaction(input.registry, input.channels, input.task, input.target);
+    card = input.registry.ensureMessageEffect(input.task.sourceInboxId);
+  }
   if (card.cardState === "finalized") {
+    if (input.final) {
+      await removeSourceReaction(input.registry, input.channels, input.task, input.target);
+    }
     return { providerMessageId: card.outTrackId, mode: "proactive" };
   }
   if (card.cardState !== "delivered" && card.cardState !== "streaming") {
@@ -1085,8 +1096,74 @@ async function deliverOnSourceCard(input: {
       providerSequence: sequence,
       content: input.content,
     });
+    await removeSourceReaction(input.registry, input.channels, input.task, input.target);
   }
   return { providerMessageId: card.outTrackId, mode: "proactive" };
+}
+
+async function applySourceReaction(
+  registry: Registry,
+  channels: NotificationChannelPort,
+  task: CodingTaskRecord,
+  target: MessageTarget,
+): Promise<void> {
+  const capabilities = channels.capabilities?.(task.connectionId);
+  if (capabilities?.reaction !== true || channels.react === undefined) return;
+  const effect = registry.ensureMessageEffect(task.sourceInboxId);
+  if (
+    effect.reactionState !== "not_requested" &&
+    effect.reactionState !== "requested"
+  ) {
+    return;
+  }
+  registry.recordReactionState(task.sourceInboxId, "requested");
+  try {
+    const reactionReceipt = await channels.react(target);
+    registry.recordReactionState(
+      task.sourceInboxId,
+      "applied",
+      "",
+      typeof reactionReceipt === "string" ? reactionReceipt : "",
+    );
+  } catch (error) {
+    registry.recordReactionState(
+      task.sourceInboxId,
+      error instanceof ChannelReactionError && error.outcome === "unknown"
+        ? "requested"
+        : "apply_failed",
+      error instanceof Error ? error.message : String(error),
+    );
+  }
+}
+
+async function removeSourceReaction(
+  registry: Registry,
+  channels: NotificationChannelPort,
+  task: CodingTaskRecord,
+  target: MessageTarget,
+): Promise<void> {
+  const capabilities = channels.capabilities?.(task.connectionId);
+  if (capabilities?.reaction !== true || channels.removeReaction === undefined) return;
+  const effect = registry.ensureMessageEffect(task.sourceInboxId);
+  if (
+    effect.reactionState === "not_requested" ||
+    effect.reactionState === "apply_failed" ||
+    effect.reactionState === "removed"
+  ) {
+    return;
+  }
+  registry.recordReactionState(task.sourceInboxId, "removal_requested");
+  try {
+    await channels.removeReaction(target, effect.reactionReceipt || undefined);
+    registry.recordReactionState(task.sourceInboxId, "removed");
+  } catch (error) {
+    registry.recordReactionState(
+      task.sourceInboxId,
+      "removal_failed",
+      error instanceof Error ? error.message : String(error),
+    );
+    throw error;
+  }
 }
 
 function codingTaskCardTitle(task: CodingTaskRecord): string {

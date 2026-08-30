@@ -200,6 +200,15 @@ test("persists task content in one installation and only a minimal global schedu
   expect(globalProjection).not.toContain(first.codingWorkspace.rootPath);
   expect(first.registry.count("coding_task_schedule")).toBe(1);
   expect(first.workspaces.open(first.installation).count("coding_tasks")).toBe(1);
+  const logicalTask = first.workspaces.open(first.installation)
+    .getLogicalCodingTask(admitted.taskId)!;
+  const attempt = first.workspaces.open(first.installation)
+    .getCodingTaskAttempt(logicalTask.latestAttemptId)!;
+  expect(first.workspaces.open(first.installation).getCodingTaskSpec(attempt.taskSpecId))
+    .toMatchObject({
+      constraints: ["直接在绑定仓库中串行进行受控写入。"],
+      workspace: { worktreeMode: "none" },
+    });
 });
 
 test("migrates existing coding tasks to the runtime executor identity", () => {
@@ -3152,6 +3161,131 @@ test("reclaims a running cancellation after its worker lease expires", () => {
     attemptCount: 2,
     leaseOwner: "new-worker",
   });
+});
+
+test("settles a reclaimed cancellation before Runtime has produced a Run ID", async () => {
+  const value = fixture("group-cancel-before-run");
+  const service = new CodingTaskService(value.registry, value.workspaces);
+  const task = service.admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    admittedAt: 20,
+  });
+  value.registry.claimCodingTask("old-worker", 30, 50);
+  value.workspaces.open(value.installation).transitionCodingTask({
+    taskId: task.taskId,
+    expectedRevision: task.revision,
+    expectedStatus: "queued",
+    nextStatus: "running",
+    updatedAt: 30,
+    eventType: "test.running",
+    detail: {},
+  });
+  service.requestCancellation({
+    installation: value.installation,
+    taskId: task.taskId,
+    expectedRevision: value.workspaces.open(value.installation)
+      .getCodingTask(task.taskId)!.revision,
+    now: 40,
+  });
+  let executions = 0;
+  const scheduler = new CodingTaskScheduler({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    workerId: "recovery-worker",
+    leaseMs: 50,
+    executor: {
+      async execute() {
+        executions += 1;
+        throw new Error("Runtime must not start after pre-run cancellation");
+      },
+    },
+  });
+
+  await scheduler.tick(81);
+  await scheduler.stop();
+
+  expect(executions).toBe(0);
+  expect(value.registry.getCodingTaskSchedule(task.taskId)?.status).toBe("cancelled");
+  expect(value.workspaces.open(value.installation).getCodingTask(task.taskId))
+    .toMatchObject({ status: "cancelled", completedAt: 81 });
+});
+
+test("fails a deterministic executor error instead of retrying forever", async () => {
+  const value = fixture("group-deterministic-error");
+  const task = new CodingTaskService(value.registry, value.workspaces).admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    admittedAt: 20,
+  });
+  let executions = 0;
+  const scheduler = new CodingTaskScheduler({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    workerId: "deterministic-worker",
+    leaseMs: 1_000,
+    executor: {
+      async execute() {
+        executions += 1;
+        throw new Error("protocol mismatch");
+      },
+    },
+  });
+
+  await scheduler.tick(30);
+  await scheduler.stop();
+
+  expect(executions).toBe(1);
+  expect(value.registry.getCodingTaskSchedule(task.taskId)?.status).toBe("failed");
+  expect(value.workspaces.open(value.installation).getCodingTask(task.taskId))
+    .toMatchObject({ status: "failed", errorText: "protocol mismatch" });
+});
+
+test("bounds retries for explicitly retryable executor errors", async () => {
+  const value = fixture("group-retryable-error");
+  const task = new CodingTaskService(value.registry, value.workspaces).admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    admittedAt: 20,
+  });
+  let executions = 0;
+  let now = 30;
+  const scheduler = new CodingTaskScheduler({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    workerId: "retryable-worker",
+    leaseMs: 1_000,
+    pollMs: 10,
+    now: () => now,
+    executor: {
+      async execute() {
+        executions += 1;
+        throw Object.assign(new Error("executor temporarily unavailable"), {
+          code: "aerie_retryable",
+        });
+      },
+    },
+  });
+
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    await scheduler.tick(now);
+    await waitUntil(() => scheduler.activeCount === 0);
+    const schedule = value.registry.getCodingTaskSchedule(task.taskId)!;
+    if (schedule.status === "failed") break;
+    now = schedule.availableAt;
+  }
+  await scheduler.stop();
+
+  expect(executions).toBe(5);
+  expect(value.registry.getCodingTaskSchedule(task.taskId)?.status).toBe("failed");
+  expect(value.workspaces.open(value.installation).getCodingTask(task.taskId))
+    .toMatchObject({ status: "failed", errorText: "executor temporarily unavailable" });
 });
 
 test("operator retry appends a fresh terminal memory while replay stays idempotent", () => {

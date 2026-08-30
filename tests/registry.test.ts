@@ -137,7 +137,51 @@ describe("registry", () => {
       reactionEmoji: "👀",
     });
     expect(registry.count("message_effects")).toBe(0);
-    expect(registry.schemaVersion()).toBe(22);
+    expect(registry.schemaVersion()).toBe(23);
+  });
+
+  test("migrates a v22 message effect without losing its reaction state", () => {
+    const root = mkdtempSync(join(tmpdir(), "voxloom-registry-v22-"));
+    roots.push(root);
+    const path = join(root, "registry.sqlite");
+    const legacy = new Database(path, { create: true, strict: true });
+    legacy.exec(`
+      CREATE TABLE schema_meta(
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+        version INTEGER NOT NULL
+      );
+      INSERT INTO schema_meta(singleton,version) VALUES(1,22);
+      CREATE TABLE message_effects(
+        inbox_id TEXT PRIMARY KEY,
+        reaction_state TEXT NOT NULL DEFAULT 'not_requested',
+        runtime_cursor INTEGER NOT NULL DEFAULT 0,
+        output_id TEXT NOT NULL DEFAULT '',
+        output_disposition TEXT NOT NULL DEFAULT 'none',
+        out_track_id TEXT NOT NULL UNIQUE,
+        card_state TEXT NOT NULL DEFAULT 'not_created',
+        provider_sequence INTEGER NOT NULL DEFAULT 0,
+        content TEXT NOT NULL DEFAULT '',
+        content_digest TEXT NOT NULL,
+        last_error TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER NOT NULL
+      );
+      INSERT INTO message_effects VALUES(
+        'inbox-v22','applied',7,'output-v22','accepted','track-v22',
+        'delivered',3,'answer','sha256:legacy','','123'
+      );
+    `);
+    legacy.close();
+
+    const registry = Registry.open(path);
+    registries.push(registry);
+    expect(registry.schemaVersion()).toBe(23);
+    expect(registry.getMessageEffect("inbox-v22")).toMatchObject({
+      reactionState: "applied",
+      reactionReceipt: "",
+      runtimeCursor: 7,
+      outputId: "output-v22",
+      cardState: "delivered",
+    });
   });
 
   test("persists the Agent coding execution mode and maps stored values explicitly", () => {
@@ -153,7 +197,7 @@ describe("registry", () => {
       modelId: "fixture:model",
       capabilityPacks: ["coding"],
     });
-    expect(registry.schemaVersion()).toBe(22);
+    expect(registry.schemaVersion()).toBe(23);
     expect(created.codingExecutionMode).toBe("background");
     expect(registry.count("coding_task_message_schedule")).toBe(0);
     expect(
@@ -211,7 +255,7 @@ describe("registry", () => {
 
     const registry = Registry.open(path);
     registries.push(registry);
-    expect(registry.schemaVersion()).toBe(22);
+    expect(registry.schemaVersion()).toBe(23);
     expect(registry.count("runtime_sessions")).toBe(2);
     expect(registry.getRuntimeSession("scope-1")).toMatchObject({
       createdInstructionRevision: 2,
@@ -255,7 +299,7 @@ describe("registry", () => {
 
     const registry = Registry.open(path);
     registries.push(registry);
-    expect(registry.schemaVersion()).toBe(22);
+    expect(registry.schemaVersion()).toBe(23);
     expect(registry.getCodingTaskSchedule("legacy-task")?.status).toBe("completed");
     const raw = new Database(path, { strict: true });
     const scheduleSql = raw.query(
@@ -560,7 +604,14 @@ describe("registry", () => {
     expect(replay.outTrackId).toBe(first.outTrackId);
     expect(replay.runtimeCursor).toBe(0);
 
-    registry.recordReactionState(accepted.inboxId, "applied");
+    expect(
+      registry.recordReactionState(
+        accepted.inboxId,
+        "applied",
+        "",
+        "reaction-1",
+      ),
+    ).toMatchObject({ reactionReceipt: "reaction-1" });
     registry.recordOutputEvent(accepted.inboxId, {
       sequence: 10,
       kind: "started",

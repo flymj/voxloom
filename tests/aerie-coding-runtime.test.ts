@@ -52,13 +52,6 @@ function replacementAcceptedRecord(): Extract<AerieCliRecord, { kind: "accepted"
   };
 }
 
-function sessionListRecord(): AerieCliRecord {
-  return {
-    kind: "session_list",
-    sessions: [{ sessionId: "session-1", repositoryId: "repo-worktree" }],
-  };
-}
-
 function terminalRecord(
   state: "completed" | "waiting" | "partial" | "failed" | "cancelled" = "completed",
 ): AerieRunTerminal {
@@ -308,7 +301,7 @@ describe("Aerie coding Runtime adapter", () => {
     });
   });
 
-  test("creates a full-access managed worktree for write tasks", async () => {
+  test("creates a full-access direct-checkout session for write tasks", async () => {
     const process = new ScriptedProcess([
       [sessionRecord("full_access")],
       [acceptedRecord(), terminalRecord()],
@@ -317,15 +310,10 @@ describe("Aerie coding Runtime adapter", () => {
     const result = await runtime.runCodingTask(input({ requiresWrite: true }) as never);
     expect(process.calls[0]?.args).toEqual([
       "session", "create", "--model", "fixture:model",
-      "--approval-mode", "full_access", "--worktree=auto", "--json",
+      "--approval-mode", "full_access", "--json",
     ]);
     expect(process.calls[1]?.args).toContain("full_access");
-    expect(result.childRuns).toEqual([expect.objectContaining({
-      runtimeRunId: "repo-worktree",
-      status: "completed",
-      role: "aerie_managed_worktree",
-      readOnly: false,
-    })]);
+    expect(result.childRuns).toEqual([]);
   });
 
   test("requires a successful delivery receipt before reporting completion", async () => {
@@ -581,9 +569,8 @@ describe("Aerie coding Runtime adapter", () => {
     expect(started).toBe(false);
   });
 
-  test("recovers an older write task's worktree identity from its durable session", async () => {
+  test("resumes a direct-checkout write task without discovering a worktree", async () => {
     const process = new ScriptedProcess([
-      [sessionListRecord()],
       [{ ...terminalRecord(), command: "resume" }],
     ]);
     const runtime = new AerieCodingRuntime({ process, dataIdentity: "identity-1", dataDir: "/aerie-data" });
@@ -593,13 +580,9 @@ describe("Aerie coding Runtime adapter", () => {
       existingRunId: "run-1",
     }) as never);
     expect(process.calls.map((call) => call.args)).toEqual([
-      ["session", "list", "--all", "--json"],
       ["resume", "run-1", "--jsonl", "--no-tui"],
     ]);
-    expect(completed.childRuns[0]).toMatchObject({
-      runtimeRunId: "repo-worktree",
-      status: "completed",
-    });
+    expect(completed.childRuns).toEqual([]);
   });
 
   test("cancels by durable Run ID", async () => {

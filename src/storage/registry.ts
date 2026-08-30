@@ -39,7 +39,7 @@ import {
   type WorkspacePoolCreate,
 } from "../automation/model.ts";
 
-const SCHEMA_VERSION = 22;
+const SCHEMA_VERSION = 23;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS schema_meta(
   singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -278,6 +278,7 @@ CREATE TABLE IF NOT EXISTS outbound(
 CREATE TABLE IF NOT EXISTS message_effects(
   inbox_id TEXT PRIMARY KEY,
   reaction_state TEXT NOT NULL DEFAULT 'not_requested',
+  reaction_receipt TEXT NOT NULL DEFAULT '',
   runtime_cursor INTEGER NOT NULL DEFAULT 0,
   output_id TEXT NOT NULL DEFAULT '',
   output_disposition TEXT NOT NULL DEFAULT 'none',
@@ -820,6 +821,7 @@ interface OutboundRow {
 interface MessageEffectRow {
   inbox_id: string;
   reaction_state: ReactionState;
+  reaction_receipt: string;
   runtime_cursor: number;
   output_id: string;
   output_disposition: OutputDisposition;
@@ -1009,6 +1011,7 @@ function messageEffectFromRow(row: MessageEffectRow): MessageEffectRecord {
   return {
     inboxId: row.inbox_id,
     reactionState: row.reaction_state,
+    reactionReceipt: row.reaction_receipt,
     runtimeCursor: row.runtime_cursor,
     outputId: row.output_id,
     outputDisposition: row.output_disposition,
@@ -1186,6 +1189,7 @@ function addColumnIfMissing(
     | "connections"
     | "installations"
     | "runtime_sessions"
+    | "message_effects"
     | "coding_delivery_schedule",
   column: string,
   definition: string,
@@ -1558,6 +1562,15 @@ export class Registry {
               );
           `);
           current = 22;
+        }
+        if (current === 22) {
+          addColumnIfMissing(
+            db,
+            "message_effects",
+            "reaction_receipt",
+            "TEXT NOT NULL DEFAULT ''",
+          );
+          current = 23;
         }
         if (current !== version.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
@@ -3246,6 +3259,7 @@ export class Registry {
     inboxId: string,
     state: ReactionState,
     error = "",
+    reactionReceipt = "",
   ): MessageEffectRecord {
     const states = new Set<ReactionState>([
       "not_requested",
@@ -3259,13 +3273,22 @@ export class Registry {
     ]);
     if (!states.has(state)) throw new Error("invalid reaction state");
     return this.db.transaction(() => {
-      this.ensureMessageEffect(inboxId);
+      const current = this.ensureMessageEffect(inboxId);
+      const nextReceipt = state === "applied"
+        ? reactionReceipt
+            .replace(/[\u0000-\u001f\u007f]/gu, "")
+            .trim()
+            .slice(0, 512)
+        : state === "removed" || state === "apply_failed" || state === "failed"
+        ? ""
+        : current.reactionReceipt;
       this.db
         .query(
-          "UPDATE message_effects SET reaction_state=?,last_error=?,updated_at=? WHERE inbox_id=?",
+          "UPDATE message_effects SET reaction_state=?,reaction_receipt=?,last_error=?,updated_at=? WHERE inbox_id=?",
         )
         .run(
           state,
+          nextReceipt,
           state === "apply_failed" ||
             state === "removal_failed" ||
             state === "failed"

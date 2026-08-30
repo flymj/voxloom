@@ -3,14 +3,15 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import type {
-  ChannelAdapter,
-  ChannelCapabilities,
-  ChannelHealth,
-  MessageTarget,
-  SendReceipt,
-  StreamStart,
-  StreamUpdate,
+import {
+  ChannelReactionError,
+  type ChannelAdapter,
+  type ChannelCapabilities,
+  type ChannelHealth,
+  type MessageTarget,
+  type SendReceipt,
+  type StreamStart,
+  type StreamUpdate,
 } from "../../src/channels/contracts.ts";
 import type { OutboundMessage } from "../../src/domain.ts";
 import type {
@@ -165,6 +166,7 @@ export class FakeChannel implements ChannelAdapter {
   readonly updates: StreamUpdate[] = [];
   state: ChannelHealth["state"] = "ready";
   reactionFailuresRemaining = 0;
+  reactionUnknownFailuresRemaining = 0;
   removalFailuresRemaining = 0;
 
   constructor(private failuresRemaining: number) {}
@@ -179,6 +181,10 @@ export class FakeChannel implements ChannelAdapter {
 
   async react(target: MessageTarget): Promise<void> {
     this.reactions.push(target);
+    if (this.reactionUnknownFailuresRemaining > 0) {
+      this.reactionUnknownFailuresRemaining -= 1;
+      throw new ChannelReactionError("unknown", "fixture reaction outcome unknown");
+    }
     if (this.reactionFailuresRemaining > 0) {
       this.reactionFailuresRemaining -= 1;
       throw new Error("fixture reaction apply failure");

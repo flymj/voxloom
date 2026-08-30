@@ -63,6 +63,7 @@ class RecordingChannel implements ChannelAdapter {
   failStart = false;
   failNextUpdate = false;
   removalFailuresRemaining = 0;
+  readonly removalReceipts: Array<string | undefined> = [];
 
   async connect(): Promise<void> {}
   async disconnect(): Promise<void> {}
@@ -72,12 +73,17 @@ class RecordingChannel implements ChannelAdapter {
   capabilities(): ChannelCapabilities {
     return { reaction: true, streamingMessage: true, directSend: true };
   }
-  async react(_target: MessageTarget): Promise<void> {
+  async react(_target: MessageTarget): Promise<string> {
     this.order.push("react");
     if (this.failReaction) throw new Error("reaction token=secret-ticket");
+    return "reaction-1";
   }
-  async removeReaction(_target: MessageTarget): Promise<void> {
+  async removeReaction(
+    _target: MessageTarget,
+    reactionReceipt?: string,
+  ): Promise<void> {
     this.order.push("remove");
+    this.removalReceipts.push(reactionReceipt);
     if (this.removalFailuresRemaining > 0) {
       this.removalFailuresRemaining -= 1;
       throw new Error("removal access_token=secret-ticket");
@@ -263,6 +269,9 @@ test("creates one card, removes the reaction after delivery, and coalesces updat
     "update",
     "final",
   ]);
+  expect(fixture.channel.removalReceipts).toEqual(["reaction-1"]);
+  expect(fixture.registry.getMessageEffect(fixture.inboxId)?.reactionReceipt)
+    .toBe("");
   expect(fixture.channel.updates.at(-1)).toMatchObject({
     content: "规范的最终答案",
     full: true,

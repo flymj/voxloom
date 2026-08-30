@@ -29,6 +29,9 @@ function fakeOpenApi(): {
     async addReaction() {
       throw new Error("smoke must not use inbound reactions");
     },
+    async findOwnReaction() {
+      throw new Error("smoke must not use inbound reactions");
+    },
     async removeReaction() {
       throw new Error("smoke must not use inbound reactions");
     },

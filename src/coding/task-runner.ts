@@ -625,9 +625,9 @@ function codingInstructions(task: CodingTaskRecord): string[] {
     return [
       task.agentSnapshot.instructions,
       [
-        "Execute this durable coding task in the Aerie-managed repository context and verify the result before completion.",
+        "Execute this durable coding task in the bound repository context and verify the result before completion.",
         task.authoritySnapshot.requiresWrite
-          ? "Implement the requested change in the managed worktree, run relevant verification, and finish with a commit that can be integrated."
+          ? "Implement the requested change directly in the bound repository, run relevant verification, and finish with a commit."
           : "Keep the repository unchanged and return concise source-grounded comments with the evidence needed to support each conclusion.",
         "Do not expose absolute filesystem paths, credentials, or other private executor details in the result.",
       ].join("\n"),

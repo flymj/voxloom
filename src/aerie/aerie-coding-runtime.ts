@@ -42,7 +42,7 @@ function taskPrompt(input: CodingRuntimeTaskInput): string {
     item.kind === "waiting_reply"
   ) ?? [];
   const text = [
-    "You are the isolated coding executor for one VoxLoom task.",
+    "You are the coding executor for one VoxLoom task.",
     "Use only the repository provided as the process working directory.",
     "Return a concise result suitable for the parent agent; do not expose absolute filesystem paths.",
     "",
@@ -50,7 +50,7 @@ function taskPrompt(input: CodingRuntimeTaskInput): string {
     `Intention: ${intention}`,
     ...(briefSteps.length === 0 ? [] : ["Plan:", ...briefSteps.map((step, index) => `${index + 1}. ${step}`)]),
     `Deliverable: ${deliverables.length === 0 ? "a verified coding result and concise public summary" : deliverables.join("; ")}.`,
-    `Authority: ${input.requiresWrite === true ? "controlled repository write in an isolated worktree" : "repository read and analysis only"}.`,
+    `Authority: ${input.requiresWrite === true ? "controlled write directly in the bound repository" : "repository read and analysis only"}.`,
     ...(references.length === 0
       ? []
       : [
@@ -134,11 +134,6 @@ function recordObject(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
-function sessionRepositoryId(record: Extract<AerieCliRecord, { kind: "session_created" }>): string {
-  const session = recordObject(record.data["session"]);
-  return String(session?.["repository_id"] ?? "").trim();
-}
-
 function worktreeReceipt(data: Record<string, unknown>): {
   repositoryId: string;
   branch: string;
@@ -199,9 +194,10 @@ export class AerieCodingRuntime implements CodingRuntimePort {
             Math.max(1, input.limits.max_wall_seconds * 1_000 + TERMINAL_GRACE_MS),
           );
       let sessionId = input.existingSessionId ?? "";
-      let managedWorktreeId = input.requiresWrite === true
-        ? input.existingChildRunIds?.[0] ?? ""
-        : "";
+      // New tasks execute directly in the bound repository. Keep an existing
+      // child identity only so already-started legacy attempts can still be
+      // resumed and integrated after an upgrade.
+      let managedWorktreeId = input.existingChildRunIds?.[0] ?? "";
 
       if (sessionId === "") {
         const sessionArgs = [
@@ -209,7 +205,6 @@ export class AerieCodingRuntime implements CodingRuntimePort {
           "--model", input.modelId,
           "--approval-mode", approvalMode,
         ];
-        if (input.requiresWrite === true) sessionArgs.push("--worktree=auto");
         sessionArgs.push("--json");
         const created = await this.#process.execute({
           args: sessionArgs,
@@ -225,32 +220,7 @@ export class AerieCodingRuntime implements CodingRuntimePort {
           throw new Error("Aerie session authority differs from the requested task authority");
         }
         sessionId = record.sessionId;
-        const createdRepositoryId = sessionRepositoryId(record);
-        if (input.requiresWrite === true) {
-          if (createdRepositoryId === "" || createdRepositoryId === record.sourceRepositoryId) {
-            throw new Error("Aerie did not create the required managed worktree session");
-          }
-          managedWorktreeId = createdRepositoryId;
-        }
         await input.onSessionPrepared?.(sessionId);
-      } else if (input.requiresWrite === true && managedWorktreeId === "") {
-        // Tasks admitted before VoxLoom persisted synthetic child receipts
-        // still have a durable Aerie session. Recover its managed repository
-        // identity instead of stranding the in-flight task during upgrade.
-        const listed = await this.#process.execute({
-          args: ["session", "list", "--all", "--json"],
-          cwd: input.repositoryRoot,
-          environment,
-          stdin: "",
-          timeoutMs,
-        });
-        const sessions = listed.records.find((record) => record.kind === "session_list");
-        managedWorktreeId = sessions?.kind === "session_list"
-          ? sessions.sessions.find((session) => session.sessionId === sessionId)?.repositoryId ?? ""
-          : "";
-        if (listed.exitCode !== 0 || managedWorktreeId === "") {
-          throw new Error("Aerie could not recover the durable managed worktree session");
-        }
       }
 
       let acceptedRunId = "";
@@ -420,9 +390,6 @@ export class AerieCodingRuntime implements CodingRuntimePort {
           throw new Error("Aerie worktree receipt differs from the durable task worktree");
         }
         managedWorktreeId = receipt.repositoryId;
-      }
-      if (input.requiresWrite === true && managedWorktreeId === "") {
-        throw new Error("Aerie write task returned no durable worktree receipt");
       }
       const childRuns = managedWorktreeId === ""
         ? []

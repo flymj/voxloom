@@ -198,6 +198,7 @@ export type CardState =
 export interface MessageEffectRecord {
   inboxId: string;
   reactionState: ReactionState;
+  reactionReceipt: string;
   runtimeCursor: number;
   outputId: string;
   outputDisposition: OutputDisposition;

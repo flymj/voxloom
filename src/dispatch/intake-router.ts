@@ -33,6 +33,8 @@ const CODING_INTENT_CLARIFICATION =
   "我还不能确定你的意思。请确认一下：是否需要我检查并修改代码仓库？如果是，也请补充期望结果。";
 const REPOSITORY_INQUIRY_MARKERS =
   /(?:源码|代码|仓库|实现|架构|设计|模块|调用链|数据流|怎么(?:处理|实现|工作)|如何(?:处理|实现|工作)|\b(?:source|code|repository|repo|implementation|architecture|design|module|call\s*chain|data\s*flow)\b|\b(?:implement(?:ation|ed|ing|s)?|architect(?:ure|ed|ural)?|handle(?:d|s|ing)?|process(?:ed|es|ing)?|work(?:ed|s|ing)?)\b)/iu;
+const EXPLICIT_READ_ONLY_MARKERS =
+  /(?:只读|仅(?:检查|分析|阅读)|(?:不|不要|无需)修改(?:任何)?(?:代码|源码|仓库|项目|工作区|文件)|别改(?:代码|源码|仓库|项目|工作区|文件)|\bread[ -]?only\b|\b(?:do not|don't) modify (?:the )?(?:code|source|repository|repo|project|workspace|files?)\b|\bwithout (?:modifying|changing) (?:any )?(?:code|source|repository|repo|project|workspace|files?)\b|\bno changes (?:to )?(?:the )?(?:code|source|repository|repo|project|workspace|files?)\b|\b(?:inspect|analy[sz]e) (?:the )?(?:code|source|repository|repo|project|workspace|files?) only\b)/iu;
 const GENERIC_WORKSPACE_WORDS = new Set([
   "code",
   "project",
@@ -196,6 +198,7 @@ export class IntakeRouter {
       codingWorkspace !== null &&
       codingWorkspace.enabled &&
       asksAboutBoundRepository(inbox.event.text, codingWorkspace.displayName);
+    const explicitReadOnly = EXPLICIT_READ_ONLY_MARKERS.test(inbox.event.text);
     const effectivePreview = repositoryQuestion
       ? {
           ...preview,
@@ -205,6 +208,8 @@ export class IntakeRouter {
           confidence: 1,
           requiresWrite: false,
         }
+      : preview.selectedCapability === "coding" && explicitReadOnly
+      ? { ...preview, requiresWrite: false }
       : preview;
     if (effectivePreview.selectedCapability === "assistant") {
       return assistant

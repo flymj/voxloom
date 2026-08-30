@@ -383,7 +383,7 @@ export function inspectCodingTaskDiagnostics(
     deadLetterDeliveries: diagnosticIds(deadLetterDeliveries),
   };
   const issues: string[] = [];
-  if (diagnostics.registrySchemaVersion !== 22) {
+  if (diagnostics.registrySchemaVersion !== 23) {
     issues.push(
       `unexpected Registry schema ${diagnostics.registrySchemaVersion}`,
     );

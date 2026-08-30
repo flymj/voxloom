@@ -50,6 +50,13 @@ export interface FeishuReactionRemove {
   reactionId: string;
 }
 
+export interface FeishuReactionLookup {
+  accessToken: string;
+  messageId: string;
+  emojiType: string;
+  appId: string;
+}
+
 export interface FeishuCardCreate {
   accessToken: string;
   contentKey: string;
@@ -86,6 +93,7 @@ export interface FeishuCardFinish {
 export interface FeishuOpenApiPort {
   sendMessage(input: FeishuMessageSend): Promise<string>;
   addReaction(input: FeishuReactionAdd): Promise<string>;
+  findOwnReaction(input: FeishuReactionLookup): Promise<string | null>;
   removeReaction(input: FeishuReactionRemove): Promise<void>;
   createCard(input: FeishuCardCreate): Promise<string>;
   deliverCard(input: FeishuCardDeliver): Promise<string>;
@@ -100,6 +108,18 @@ export class FeishuDeliveryError extends Error {
   ) {
     super(message);
     this.name = "FeishuDeliveryError";
+  }
+}
+
+export class FeishuOpenApiError extends Error {
+  constructor(
+    readonly classification: "permission_denied" | "transient" | "permanent",
+    readonly status: number,
+    readonly code: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = "FeishuOpenApiError";
   }
 }
 
@@ -154,7 +174,18 @@ function describeFailure(label: string, response: FeishuResponse): string {
 
 function ensureOk(label: string, response: FeishuResponse): void {
   if (response.status !== 200 || response.code !== 0) {
-    throw new Error(describeFailure(label, response));
+    const classification =
+      response.status === 403 || response.code === 99991672
+        ? "permission_denied"
+        : response.status === 429 || response.status >= 500
+        ? "transient"
+        : "permanent";
+    throw new FeishuOpenApiError(
+      classification,
+      response.status,
+      response.code,
+      describeFailure(label, response),
+    );
   }
 }
 
@@ -276,7 +307,7 @@ export class FeishuOpenApi implements FeishuOpenApiPort {
   }
 
   async #request(
-    method: "POST" | "PUT" | "PATCH" | "DELETE",
+    method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
     path: string,
     accessToken: string,
     body: Record<string, unknown> | null,
@@ -335,6 +366,40 @@ export class FeishuOpenApi implements FeishuOpenApiPort {
     return reactionId;
   }
 
+  async findOwnReaction(input: FeishuReactionLookup): Promise<string | null> {
+    let pageToken = "";
+    do {
+      const query = new URLSearchParams({
+        reaction_type: input.emojiType,
+        page_size: "50",
+      });
+      if (pageToken !== "") query.set("page_token", pageToken);
+      const response = await this.#request(
+        "GET",
+        `/im/v1/messages/${encodeURIComponent(input.messageId)}/reactions?${query.toString()}`,
+        input.accessToken,
+        null,
+      );
+      ensureOk("Feishu reaction lookup", response);
+      const items = Array.isArray(response.data.items) ? response.data.items : [];
+      for (const item of items) {
+        if (!isRecord(item) || !isRecord(item.operator)) continue;
+        if (
+          String(item.operator.operator_type ?? "") !== "app" ||
+          String(item.operator.operator_id ?? "") !== input.appId
+        ) {
+          continue;
+        }
+        const reactionId = String(item.reaction_id ?? "").trim();
+        if (reactionId !== "") return reactionId;
+      }
+      if (response.data.has_more !== true) return null;
+      const nextPageToken = String(response.data.page_token ?? "").trim();
+      if (nextPageToken === "" || nextPageToken === pageToken) return null;
+      pageToken = nextPageToken;
+    } while (true);
+  }
+
   async removeReaction(input: FeishuReactionRemove): Promise<void> {
     const response = await this.#request(
       "DELETE",
@@ -344,6 +409,11 @@ export class FeishuOpenApi implements FeishuOpenApiPort {
       input.accessToken,
       null,
     );
+    if (
+      response.status === 404 || response.code === 230011
+    ) {
+      return;
+    }
     ensureOk("Feishu reaction removal", response);
   }
 

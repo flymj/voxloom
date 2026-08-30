@@ -623,7 +623,7 @@ export class CodingTaskService {
       attemptId: firstAttemptId,
       goal: record.publicProjection.intention || record.publicProjection.summary,
       constraints: record.authoritySnapshot.requiresWrite
-        ? ["仅在隔离工作树内进行受控写入。"]
+        ? ["直接在绑定仓库中串行进行受控写入。"]
         : ["只读检查代码，不修改工作区。"],
       acceptanceCriteria: record.taskBrief.steps.length === 0
         ? ["回答已确认的任务目标并明确验证结果。"]
@@ -634,7 +634,7 @@ export class CodingTaskService {
         workspaceId: record.codingWorkspaceId,
         displayName: input.codingWorkspace.displayName,
         rootDigest: record.codingWorkspaceRootDigest,
-        worktreeMode: record.authoritySnapshot.requiresWrite ? "isolated" : "none",
+        worktreeMode: "none",
       },
       requestedOutputs,
     };
@@ -1544,7 +1544,7 @@ export class CodingTaskService {
         workspaceId: workspace.codingWorkspaceId,
         displayName: workspace.displayName,
         rootDigest: workspaceRootDigest,
-        worktreeMode: permission.accessMode === "controlled_write" ? "isolated" : "none",
+        worktreeMode: "none",
       },
     };
     const spec: CodingTaskSpec = {

@@ -50,12 +50,18 @@ export class ChannelRouter implements ChannelAdapter {
     return this.#adapters[provider].capabilities(connectionId);
   }
 
-  async react(target: MessageTarget): Promise<void> {
-    await this.#adapter(target.connectionId).react(target);
+  async react(target: MessageTarget): Promise<string | void> {
+    return await this.#adapter(target.connectionId).react(target);
   }
 
-  async removeReaction(target: MessageTarget): Promise<void> {
-    await this.#adapter(target.connectionId).removeReaction(target);
+  async removeReaction(
+    target: MessageTarget,
+    reactionReceipt?: string,
+  ): Promise<void> {
+    await this.#adapter(target.connectionId).removeReaction(
+      target,
+      reactionReceipt,
+    );
   }
 
   async startStream(input: StreamStart): Promise<void> {
