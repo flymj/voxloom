@@ -5,8 +5,11 @@ REMOTE_HOST="${VOXLOOM_REMOTE_HOST:-30.21.200.104}"
 REMOTE_USER="${VOXLOOM_REMOTE_USER:-flymj}"
 REMOTE_DIR="${VOXLOOM_REMOTE_DIR:-/home/flymj/workspace/fly-family/voxloom}"
 REMOTE_RUNTIME_DIR="${VOXLOOM_REMOTE_RUNTIME_DIR:-/home/flymj/workspace/fly-family/flyclaw-runtime}"
+REMOTE_AERIE_DIR="${VOXLOOM_REMOTE_AERIE_DIR:-/home/flymj/workspace/fly-family/aerie}"
 REMOTE_BIN="${VOXLOOM_REMOTE_BIN:-/home/flymj/bin/voxloom}"
+REMOTE_AERIE_BIN="${VOXLOOM_REMOTE_AERIE_BIN:-/home/flymj/bin/aerie}"
 REMOTE_DATA_DIR="${VOXLOOM_REMOTE_DATA_DIR:-/home/flymj/.voxloom/data}"
+BUN_VERSION="${VOXLOOM_BUILD_BUN_VERSION:-1.3.14}"
 SSH_OPTS="-o ConnectTimeout=15 -o ControlPath=none -o ServerAliveInterval=10"
 
 info() { printf '\033[1;34m[deploy]\033[0m %s\n' "$*"; }
@@ -23,17 +26,20 @@ info "step 3/6 — update exact VoxLoom and Runtime revisions and build candidat
 ssh ${SSH_OPTS} "${REMOTE_USER}@${REMOTE_HOST}" bash -s <<EOF
 set -euo pipefail
 export PATH="\$HOME/.bun/bin:\$PATH"
-for source_dir in "${REMOTE_RUNTIME_DIR}" "${REMOTE_DIR}"; do
+for source_dir in "${REMOTE_RUNTIME_DIR}" "${REMOTE_AERIE_DIR}" "${REMOTE_DIR}"; do
   test -z "\$(git -C "\$source_dir" status --porcelain --untracked-files=normal)" || {
     echo "remote source checkout is dirty: \$source_dir" >&2
     exit 1
   }
   git -C "\$source_dir" pull --ff-only
 done
+cd "${REMOTE_AERIE_DIR}/cli"
+bunx bun@${BUN_VERSION} install --frozen-lockfile
+bunx bun@${BUN_VERSION} run install-local.ts --bin "${REMOTE_AERIE_BIN}.next"
 cd "${REMOTE_DIR}"
-bun install
-bun run typecheck
-bun run compile
+bunx bun@${BUN_VERSION} install --frozen-lockfile
+bunx bun@${BUN_VERSION} run typecheck
+bunx bun@${BUN_VERSION} run compile
 EOF
 
 info "step 4/6 — stop both readers, back up the registry, and atomically restart"
@@ -41,14 +47,21 @@ ssh ${SSH_OPTS} "${REMOTE_USER}@${REMOTE_HOST}" bash -s <<EOF
 set -euo pipefail
 services_stopped=0
 binary_replaced=0
+aerie_replaced=0
 rollback_on_failure() {
   status="\$?"
   trap - EXIT
   rm -f "${REMOTE_BIN}.next"
+  rm -f "${REMOTE_AERIE_BIN}.next"
   if test "\$status" -ne 0; then
-    if test "\$binary_replaced" -eq 1 && test -e "${REMOTE_BIN}.previous"; then
+    if test "\$binary_replaced" -eq 1 || test "\$aerie_replaced" -eq 1; then
       systemctl --user stop voxloom-console.service voxloom.service || true
+    fi
+    if test "\$binary_replaced" -eq 1 && test -e "${REMOTE_BIN}.previous"; then
       cp -a "${REMOTE_BIN}.previous" "${REMOTE_BIN}"
+    fi
+    if test "\$aerie_replaced" -eq 1 && test -e "${REMOTE_AERIE_BIN}.previous"; then
+      cp -a "${REMOTE_AERIE_BIN}.previous" "${REMOTE_AERIE_BIN}"
     fi
     if test "\$services_stopped" -eq 1; then
       systemctl --user start voxloom.service voxloom-console.service || true
@@ -58,6 +71,7 @@ rollback_on_failure() {
 }
 trap rollback_on_failure EXIT
 install -m 0755 "${REMOTE_DIR}/dist/voxloom" "${REMOTE_BIN}.next"
+test -x "${REMOTE_AERIE_BIN}.next"
 for unit in voxloom.service voxloom-console.service; do
   exec_start="\$(systemctl --user show "\$unit" -p ExecStart --value)"
   case "\$exec_start" in
@@ -66,6 +80,7 @@ for unit in voxloom.service voxloom-console.service; do
   esac
 done
 test ! -e "${REMOTE_BIN}" || cp -a "${REMOTE_BIN}" "${REMOTE_BIN}.previous"
+test ! -e "${REMOTE_AERIE_BIN}" || cp -a "${REMOTE_AERIE_BIN}" "${REMOTE_AERIE_BIN}.previous"
 systemctl --user stop voxloom-console.service voxloom.service
 services_stopped=1
 test "\$(systemctl --user is-active voxloom.service || true)" != active
@@ -78,6 +93,8 @@ for path in "${REMOTE_DATA_DIR}"/registry.sqlite*; do
 done
 mv -f "${REMOTE_BIN}.next" "${REMOTE_BIN}"
 binary_replaced=1
+mv -f "${REMOTE_AERIE_BIN}.next" "${REMOTE_AERIE_BIN}"
+aerie_replaced=1
 systemctl --user start voxloom.service voxloom-console.service
 for attempt in \$(seq 1 30); do
   service_state="\$(systemctl --user is-active voxloom.service || true)"
@@ -104,11 +121,15 @@ export PATH="\$HOME/.bun/bin:\$PATH"
 expected_voxloom="\$(git -C "${REMOTE_DIR}" rev-parse HEAD)"
 expected_runtime="\$(git -C "${REMOTE_RUNTIME_DIR}" rev-parse HEAD)"
 report="\$("${REMOTE_BIN}" --data-dir "${REMOTE_DATA_DIR}" doctor --json)"
-printf '%s' "\$report" | EXPECTED_VOXLOOM="\$expected_voxloom" EXPECTED_RUNTIME="\$expected_runtime" bun -e '
+printf '%s' "\$report" | EXPECTED_VOXLOOM="\$expected_voxloom" EXPECTED_RUNTIME="\$expected_runtime" bunx bun@${BUN_VERSION} -e '
   const report = JSON.parse(await Bun.stdin.text());
   if (report.voxloomSourceRevision !== process.env.EXPECTED_VOXLOOM) throw new Error("VoxLoom build revision mismatch");
   if (report.runtimeSourceRevision !== process.env.EXPECTED_RUNTIME) throw new Error("Runtime build revision mismatch");
   if (report.voxloomSourceDirty || report.runtimeSourceDirty) throw new Error("deployed binary has dirty source provenance");
+  const coding = report.codingExecutor;
+  if (coding?.kind !== "aerie" || coding?.status !== "ready") throw new Error("Aerie executor is not ready");
+  if (!String(coding.runtimeBuildId || "").startsWith("git:" + process.env.EXPECTED_RUNTIME + ":")) throw new Error("Aerie Runtime revision mismatch");
+  if (coding.pathFirewall !== "passed" || (coding.issues?.length ?? 0) !== 0) throw new Error("Aerie readiness gate failed");
 '
 registry_identity=""
 for unit in voxloom.service voxloom-console.service; do

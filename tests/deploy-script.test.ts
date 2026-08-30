@@ -1,0 +1,22 @@
+import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
+const script = readFileSync(
+  join(import.meta.dir, "..", "scripts", "deploy-remote.sh"),
+  "utf8",
+);
+
+test("deployment pins the build runtime and stages both unified binaries", () => {
+  expect(script).toContain("BUN_VERSION=\"${VOXLOOM_BUILD_BUN_VERSION:-1.3.14}\"");
+  expect(script).toContain("install-local.ts --bin \"${REMOTE_AERIE_BIN}.next\"");
+  expect(script).toContain("mv -f \"${REMOTE_AERIE_BIN}.next\" \"${REMOTE_AERIE_BIN}\"");
+  expect(script).toContain("Aerie Runtime revision mismatch");
+});
+
+test("deployment waits through activation and restores both binaries on failure", () => {
+  expect(script).toContain("for attempt in \\$(seq 1 30); do");
+  expect(script).not.toContain("sleep 3");
+  expect(script).toContain("cp -a \"${REMOTE_BIN}.previous\" \"${REMOTE_BIN}\"");
+  expect(script).toContain("cp -a \"${REMOTE_AERIE_BIN}.previous\" \"${REMOTE_AERIE_BIN}\"");
+});
