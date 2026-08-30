@@ -122,12 +122,19 @@ export interface CodingDeliveryFailedV1 {
 export interface CodingFeedbackRecordedV1 {
   feedback: {
     feedbackId: string;
+    responseId: string;
+    sourceInboxId: string;
+    provider: CodingChannel;
     attemptId: string;
     resultId: string | null;
     deliveryId: string;
     actorId: string;
     reaction: "positive" | "negative";
-    commentContentId: string | null;
+    comment: {
+      contentId: string;
+      content: string;
+      contentDigest: string;
+    } | null;
     providerEventId: string;
     createdAt: number;
   };

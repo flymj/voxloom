@@ -40,7 +40,7 @@ import {
   SqliteDomainEventStore,
 } from "../events/sqlite-event-store.ts";
 import { ProjectionRunner } from "../events/projection-runner.ts";
-import type { EventProjector } from "../events/domain-event.ts";
+import type { DomainEventEnvelope, EventProjector } from "../events/domain-event.ts";
 import { ensureCodingTaskV2Schema } from "./coding-task-v2-schema.ts";
 
 const WORKSPACE_SCHEMA_VERSION = 14;
@@ -332,6 +332,14 @@ export interface ResponseFeedbackRecord {
   resultId: string | null;
   deliveryId: string | null;
   updatedAt: number;
+}
+
+export interface FeedbackEventRecord extends ResponseFeedbackRecord {
+  providerEventId: string;
+  comment: string | null;
+  commentDigest: string | null;
+  occurredAt: number;
+  recordedAt: number;
 }
 
 interface DynamicCandidateRow {
@@ -806,6 +814,8 @@ export class WorkspaceStore {
             attempt_id TEXT,
             result_id TEXT,
             delivery_id TEXT,
+            comment_content TEXT,
+            comment_digest TEXT,
             occurred_at INTEGER NOT NULL,
             recorded_at INTEGER NOT NULL
           );
@@ -1113,6 +1123,17 @@ export class WorkspaceStore {
               }
             }
           }
+          const feedbackColumns = database.query(
+            "PRAGMA table_info(feedback_events)",
+          ).all() as Array<{ name: string }>;
+          for (const [column, type] of [
+            ["comment_content", "TEXT"],
+            ["comment_digest", "TEXT"],
+          ] as const) {
+            if (!feedbackColumns.some((item) => item.name === column)) {
+              database.exec(`ALTER TABLE feedback_events ADD COLUMN ${column} ${type}`);
+            }
+          }
           if (existing.schema_version < 11) {
             retireLegacyPartialCodingTasks(database);
           }
@@ -1159,6 +1180,44 @@ export class WorkspaceStore {
     return projector.digest(this.#database);
   }
 
+  listCodingDomainEvents(taskId: string): DomainEventEnvelope[] {
+    this.#assertOpen();
+    if (taskId.trim() === "") throw new Error("coding task id is required");
+    const attempts = new Set(
+      this.listCodingTaskAttempts(taskId).map((attempt) => attempt.attemptId),
+    );
+    const deliveries = new Set<string>();
+    for (const attemptId of attempts) {
+      for (const delivery of this.listCodingTaskDeliveries(attemptId)) {
+        deliveries.add(delivery.deliveryId);
+      }
+    }
+    const selected: DomainEventEnvelope[] = [];
+    let position = 0;
+    while (true) {
+      const page = this.#domainEvents.readAfter(position, 500);
+      if (page.length === 0) break;
+      for (const event of page) {
+        const payload = typeof event.payload === "object" && event.payload !== null
+          ? event.payload as Record<string, unknown>
+          : {};
+        const feedback = typeof payload.feedback === "object" && payload.feedback !== null
+          ? payload.feedback as Record<string, unknown>
+          : {};
+        if (
+          (event.aggregateType === "coding_task" && event.aggregateId === taskId) ||
+          (event.aggregateType === "coding_attempt" && attempts.has(event.aggregateId)) ||
+          (event.aggregateType === "coding_delivery" && deliveries.has(event.aggregateId)) ||
+          (event.aggregateType === "coding_feedback" &&
+            attempts.has(String(feedback.attemptId ?? ""))) ||
+          event.correlationId === taskId
+        ) selected.push(event);
+      }
+      position = page.at(-1)!.globalPosition;
+    }
+    return selected;
+  }
+
   recordFeedback(input: {
     providerEventId: string;
     responseId: string;
@@ -1169,6 +1228,7 @@ export class WorkspaceStore {
     attemptId?: string | null;
     resultId?: string | null;
     deliveryId?: string | null;
+    comment?: string | null;
     occurredAt: number;
     recordedAt: number;
   }): { inserted: boolean; current: ResponseFeedbackRecord } {
@@ -1194,8 +1254,9 @@ export class WorkspaceStore {
         .query(
           `INSERT INTO feedback_events(
              provider_event_id,response_id,source_inbox_id,provider,actor_id,
-             sentiment,attempt_id,result_id,delivery_id,occurred_at,recorded_at
-           ) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(provider_event_id) DO NOTHING`,
+             sentiment,attempt_id,result_id,delivery_id,comment_content,
+             comment_digest,occurred_at,recorded_at
+           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(provider_event_id) DO NOTHING`,
         )
         .run(
           input.providerEventId,
@@ -1207,6 +1268,8 @@ export class WorkspaceStore {
           input.attemptId ?? null,
           input.resultId ?? null,
           input.deliveryId ?? null,
+          input.comment?.trim().slice(0, 2_000) || null,
+          input.comment?.trim() ? sha256Text(input.comment.trim().slice(0, 2_000)) : null,
           input.occurredAt,
           input.recordedAt,
         );
@@ -1304,6 +1367,44 @@ export class WorkspaceStore {
         };
   }
 
+  listFeedbackEvents(deliveryId: string): FeedbackEventRecord[] {
+    this.#assertOpen();
+    if (deliveryId.trim() === "") throw new Error("feedback delivery id is required");
+    return (this.#database.query(
+      `SELECT * FROM feedback_events WHERE delivery_id=?
+       ORDER BY occurred_at,recorded_at,provider_event_id`,
+    ).all(deliveryId) as Array<{
+      provider_event_id: string;
+      response_id: string;
+      source_inbox_id: string;
+      provider: "dingtalk" | "feishu";
+      actor_id: string;
+      sentiment: "positive" | "negative";
+      attempt_id: string | null;
+      result_id: string | null;
+      delivery_id: string | null;
+      comment_content: string | null;
+      comment_digest: string | null;
+      occurred_at: number;
+      recorded_at: number;
+    }>).map((row) => ({
+      providerEventId: row.provider_event_id,
+      responseId: row.response_id,
+      sourceInboxId: row.source_inbox_id,
+      provider: row.provider,
+      actorId: row.actor_id,
+      sentiment: row.sentiment,
+      attemptId: row.attempt_id,
+      resultId: row.result_id,
+      deliveryId: row.delivery_id,
+      comment: row.comment_content,
+      commentDigest: row.comment_digest,
+      occurredAt: Number(row.occurred_at),
+      recordedAt: Number(row.recorded_at),
+      updatedAt: Number(row.recorded_at),
+    }));
+  }
+
   count(table: string): number {
     this.#assertOpen();
     if (!COUNTABLE_TABLES.has(table)) throw new Error("workspace table is not countable");
@@ -1325,7 +1426,7 @@ export class WorkspaceStore {
     this.#retainMessage({
       ...input,
       messageId: crypto.randomUUID(),
-      retentionKey: null,
+      retentionKey: `inbound:${input.inboxId}`,
       runtimeRunId: null,
       direction: "inbound",
     });
@@ -1359,7 +1460,7 @@ export class WorkspaceStore {
   }): void {
     this.#retainMessage({
       messageId: crypto.randomUUID(),
-      retentionKey: `feedback:${input.providerEventId}`,
+      retentionKey: `coding-feedback:${input.providerEventId}`,
       inboxId: null,
       runtimeRunId: null,
       direction: "inbound",

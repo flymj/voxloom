@@ -384,6 +384,22 @@ describe("coding event projection", () => {
       attemptCount: 1,
     });
     expect(store.getCodingTaskDelivery(terminal.deliveryId)?.state).toBe("pending");
+    expect(store.listConversationMessages()).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        retentionKey: `inbound:${value.task.sourceInboxId}`,
+        direction: "inbound",
+        actorId: value.task.actorId,
+      }),
+      expect.objectContaining({
+        retentionKey: `coding-ack:${value.attempt.attemptId}`,
+        direction: "assistant",
+      }),
+      expect.objectContaining({
+        retentionKey: `coding-result:${value.result.resultId}`,
+        direction: "assistant",
+        text: expect.stringContaining("质量: with_gaps"),
+      }),
+    ]));
     const liveCheckpoint = events.loadCheckpoint(codingEventProjector.name);
     expect(liveCheckpoint).not.toBeNull();
     if (liveCheckpoint === null) throw new Error("coding projection checkpoint is missing");
@@ -405,6 +421,12 @@ describe("coding event projection", () => {
       "delivered",
     );
     expect(store.getCodingTaskDelivery(terminal.deliveryId)?.state).toBe("pending");
+    expect(store.listConversationMessages().map((message) => message.retentionKey))
+      .toEqual([
+        `inbound:${value.task.sourceInboxId}`,
+        `coding-ack:${value.attempt.attemptId}`,
+        `coding-result:${value.result.resultId}`,
+      ]);
     store.close();
   });
 

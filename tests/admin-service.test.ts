@@ -306,6 +306,7 @@ test("keeps task list safe and exposes attribution only for exact detail", () =>
       agent,
       codingWorkspace,
       admittedAt: 20,
+      eventSourced: true,
     });
 
     const aggregate = value.service.listTasks({
@@ -341,6 +342,17 @@ test("keeps task list safe and exposes attribution only for exact detail", () =>
       }],
     });
     expect(JSON.stringify(detail.attempts)).not.toContain(value.codeRoot);
+    expect(detail.incidentTimeline).toMatchObject({
+      projection: { lag: 0, divergent: false },
+      execution: { lifecycle: "queued", quality: null },
+      delivery: { acceptance: "pending", terminal: null },
+    });
+    expect(detail.incidentTimeline.events.map((event) => event.eventType)).toEqual([
+      "CodingTaskAdmitted",
+      "CodingAttemptCreated",
+      "CodingAttemptQueued",
+      "AcceptanceDeliveryRequested",
+    ]);
   } finally {
     value.workspaces.close();
     value.registry.close();

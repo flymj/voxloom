@@ -48,6 +48,8 @@ import {
   type KnowLoomStatus,
 } from "../knowledge/knowloom-bridge.ts";
 import { KnowledgeRetriever } from "../knowledge/retriever.ts";
+import { CodingTelemetryProjection } from "../coding/coding-telemetry.ts";
+import { codingEventProjector } from "../coding/coding-projection.ts";
 
 const TASK_STATES = new Set<CodingTaskStatus>([
   "queued",
@@ -971,6 +973,42 @@ export class AdminService {
                 },
           };
         });
+    const domainEvents = context.store.domainEvents();
+    const timelineEvents = context.store.listCodingDomainEvents(taskId);
+    const checkpoint = domainEvents.loadCheckpoint(codingEventProjector.name);
+    const latestPosition = domainEvents.latestPosition();
+    const checkpointPosition = checkpoint?.globalPosition ?? 0;
+    const telemetryProjection = new CodingTelemetryProjection();
+    telemetryProjection.rebuild(timelineEvents);
+    const latestAttempt = attempts.at(-1) ?? null;
+    const acceptance = latestAttempt?.deliveries.find((delivery) =>
+      delivery.kind === "acceptance"
+    ) ?? null;
+    const terminal = latestAttempt?.deliveries.find((delivery) =>
+      delivery.kind !== "acceptance"
+    ) ?? null;
+    const incidentTimeline = {
+      events: timelineEvents,
+      projection: {
+        name: codingEventProjector.name,
+        version: codingEventProjector.version,
+        checkpointPosition,
+        latestPosition,
+        lag: Math.max(0, latestPosition - checkpointPosition),
+        divergent: checkpoint === null ||
+          checkpoint.globalPosition !== latestPosition ||
+          checkpoint.stateDigest !== context.store.projectionDigest(codingEventProjector),
+      },
+      execution: {
+        lifecycle: latestAttempt?.attempt.status ?? logicalTask?.status ?? context.task.status,
+        quality: latestAttempt?.result?.quality ?? null,
+      },
+      delivery: {
+        acceptance: acceptance?.state ?? null,
+        terminal: terminal?.state ?? null,
+      },
+      telemetry: telemetryProjection.snapshot({ projectionPosition: checkpointPosition }),
+    };
     return {
       task: context.task,
       logicalTask,
@@ -988,6 +1026,7 @@ export class AdminService {
           ),
         }),
       ),
+      incidentTimeline,
     };
   }
 

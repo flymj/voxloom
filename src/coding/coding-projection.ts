@@ -13,6 +13,7 @@ import {
   type CodingDeliveryRequestedV1,
   type CodingDeliveryStartedV1,
   type CodingDeliverySucceededV1,
+  type CodingFeedbackRecordedV1,
   type CodingResultPublishedV1,
   type CodingRunStartedV1,
   type CodingRunTerminalObservedV1,
@@ -20,6 +21,8 @@ import {
   type CodingWaitingReplyAcceptedV1,
   type FinalizedCodingPresentation,
 } from "./coding-events.ts";
+
+const CODING_MEMORY_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
 
 function objectPayload<T>(event: DomainEventEnvelope): T {
   if (typeof event.payload !== "object" || event.payload === null) {
@@ -42,8 +45,40 @@ function protocolThreeAttemptIds(database: Database): string[] {
 
 function resetCodingProjection(database: Database): void {
   const attempts = protocolThreeAttemptIds(database);
+  database.exec(`
+    DELETE FROM conversation_messages
+      WHERE retention_key IN (
+        SELECT 'coding-feedback:' || aggregate_id FROM domain_events
+        WHERE aggregate_type='coding_feedback' AND event_type='CodingFeedbackRecorded'
+      );
+    DELETE FROM response_feedback
+      WHERE EXISTS (
+        SELECT 1 FROM feedback_events feedback
+        JOIN domain_events event ON event.aggregate_id=feedback.provider_event_id
+        WHERE event.aggregate_type='coding_feedback'
+          AND event.event_type='CodingFeedbackRecorded'
+          AND feedback.response_id=response_feedback.response_id
+          AND feedback.actor_id=response_feedback.actor_id
+      );
+    DELETE FROM feedback_events
+      WHERE provider_event_id IN (
+        SELECT aggregate_id FROM domain_events
+        WHERE aggregate_type='coding_feedback' AND event_type='CodingFeedbackRecorded'
+      );
+  `);
   if (attempts.length === 0) return;
   const placeholders = attempts.map(() => "?").join(",");
+  database.query(
+    `DELETE FROM conversation_messages WHERE retention_key IN (
+       SELECT 'inbound:' || source_inbox_id FROM coding_tasks_v2 WHERE protocol_version=3
+       UNION ALL SELECT 'coding-ack:' || attempt_id FROM coding_task_attempts
+         WHERE attempt_id IN (${placeholders})
+       UNION ALL SELECT 'coding-result:' || result_id FROM coding_task_results
+         WHERE attempt_id IN (${placeholders})
+       UNION ALL SELECT 'coding-terminal:' || attempt_id FROM coding_task_attempts
+         WHERE attempt_id IN (${placeholders})
+     )`,
+  ).run(...attempts, ...attempts, ...attempts);
   for (const table of [
     "coding_delivery_schedule_outbox",
     "coding_attempt_schedule_outbox",
@@ -104,6 +139,118 @@ function applyTaskAdmitted(database: Database, event: DomainEventEnvelope): void
     task.latestAttemptId,
     task.createdAt,
     task.closedAt,
+  );
+  retainInboundCodingMemory(database, {
+    retentionKey: `inbound:${task.sourceInboxId}`,
+    inboxId: task.sourceInboxId,
+    actorId: task.actorId,
+    actorDisplayName: task.actorDisplayName,
+    text: task.intention,
+    occurredAt: task.createdAt,
+    recordedAt: event.recordedAt,
+  });
+}
+
+function taskMemoryActor(database: Database, attemptId: string): {
+  actorId: string;
+  actorDisplayName: string;
+} {
+  const row = database.query(
+    `SELECT legacy.agent_id,legacy.agent_snapshot_json
+     FROM coding_task_attempts attempt
+     JOIN coding_tasks_v2 task ON task.task_id=attempt.task_id
+     LEFT JOIN coding_tasks legacy ON legacy.task_id=task.task_id
+     WHERE attempt.attempt_id=?`,
+  ).get(attemptId) as { agent_id: string | null; agent_snapshot_json: string | null } | null;
+  let actorDisplayName = "Coding Agent";
+  try {
+    const snapshot = JSON.parse(row?.agent_snapshot_json ?? "{}") as {
+      displayName?: unknown;
+    };
+    if (
+      typeof snapshot.displayName === "string" &&
+      snapshot.displayName.trim() !== ""
+    ) actorDisplayName = snapshot.displayName.slice(0, 500);
+  } catch {
+    // A malformed legacy snapshot must not block deterministic event replay.
+  }
+  return {
+    actorId: row?.agent_id?.trim() || "coding-agent",
+    actorDisplayName,
+  };
+}
+
+function taskIntention(database: Database, attemptId: string): string {
+  const row = database.query(
+    `SELECT task.intention,input.content FROM coding_task_attempts attempt
+     JOIN coding_tasks_v2 task ON task.task_id=attempt.task_id
+     LEFT JOIN coding_attempt_inputs input
+       ON input.attempt_id=attempt.attempt_id AND input.ordinal=1
+     WHERE attempt.attempt_id=?`,
+  ).get(attemptId) as { intention: string; content: string | null } | null;
+  return row?.content?.trim() || row?.intention.trim() || "（没有公开请求摘要）";
+}
+
+function retainInboundCodingMemory(database: Database, input: {
+  retentionKey: string;
+  inboxId: string;
+  actorId: string;
+  actorDisplayName: string;
+  text: string;
+  occurredAt: number;
+  recordedAt: number;
+}): void {
+  const updated = database.query(
+    "UPDATE conversation_messages SET retention_key=? WHERE inbox_id=?",
+  ).run(input.retentionKey, input.inboxId);
+  if (Number(updated.changes) > 0) return;
+  database.query(
+    `INSERT INTO conversation_messages(
+       message_id,retention_key,inbox_id,runtime_run_id,direction,message_type,
+       actor_id,actor_display_name,text,occurred_at,recorded_at,expires_at
+     ) VALUES(?,?,?,?,?,'coding_request',?,?,?,?,?,?)
+     ON CONFLICT DO NOTHING`,
+  ).run(
+    input.retentionKey,
+    input.retentionKey,
+    input.inboxId,
+    null,
+    "inbound",
+    input.actorId,
+    input.actorDisplayName.slice(0, 500),
+    input.text.slice(0, 64_000),
+    input.occurredAt,
+    input.recordedAt,
+    input.recordedAt + CODING_MEMORY_RETENTION_MS,
+  );
+}
+
+function retainCodingContext(database: Database, input: {
+  retentionKey: string;
+  attemptId: string;
+  text: string;
+  occurredAt: number;
+  recordedAt: number;
+}): void {
+  const actor = taskMemoryActor(database, input.attemptId);
+  database.query(
+    `INSERT INTO conversation_messages(
+       message_id,retention_key,inbox_id,runtime_run_id,direction,message_type,
+       actor_id,actor_display_name,text,occurred_at,recorded_at,expires_at
+     ) VALUES(?,?,?,?,?,'coding_context',?,?,?,?,?,?)
+     ON CONFLICT DO NOTHING`,
+  ).run(
+    input.retentionKey,
+    input.retentionKey,
+    null,
+    `coding-context:${input.retentionKey}`,
+    "assistant",
+    actor.actorId,
+    actor.actorDisplayName,
+    input.text.slice(0, 64_000),
+    input.occurredAt,
+    input.recordedAt,
+    input.recordedAt + CODING_MEMORY_RETENTION_MS,
   );
 }
 
@@ -353,6 +500,22 @@ function applyResultPublished(database: Database, event: DomainEventEnvelope): v
     result.resultDigest,
     result.createdAt,
   );
+  retainCodingContext(database, {
+    retentionKey: `coding-result:${result.resultId}`,
+    attemptId: result.attemptId,
+    text: [
+      "状态: completed",
+      `质量: ${result.quality}`,
+      `执行结果摘要: ${result.summary}`,
+      ...(result.facts.length === 0 ? [] : [`已确认事实: ${result.facts.join("；")}`]),
+      ...(result.gaps.length === 0 ? [] : [`已知缺口: ${result.gaps.join("；")}`]),
+      ...(result.artifacts.length === 0
+        ? []
+        : [`交付物: ${result.artifacts.map((item) => item.label).join("；")}`]),
+    ].join("\n"),
+    occurredAt: result.createdAt,
+    recordedAt: event.recordedAt,
+  });
 }
 
 function applyAttemptTerminal(
@@ -388,6 +551,19 @@ function applyAttemptTerminal(
     `UPDATE coding_tasks_v2 SET status='closed',closed_at=?
      WHERE task_id=(SELECT task_id FROM coding_task_attempts WHERE attempt_id=?)`,
   ).run(payload.endedAt, payload.attemptId);
+  if (status !== "completed") {
+    retainCodingContext(database, {
+      retentionKey: `coding-terminal:${payload.attemptId}`,
+      attemptId: payload.attemptId,
+      text: [
+        `状态: ${status}`,
+        `已理解意图: ${taskIntention(database, payload.attemptId)}`,
+        `原因: ${payload.reasonCode}`,
+      ].join("\n"),
+      occurredAt: payload.endedAt,
+      recordedAt: event.recordedAt,
+    });
+  }
 }
 
 function applyAttemptWaiting(database: Database, event: DomainEventEnvelope): void {
@@ -416,6 +592,17 @@ function applyAttemptWaiting(database: Database, event: DomainEventEnvelope): vo
        revision=revision+1,updated_at=?
      WHERE attempt_id=? AND status='running'`,
   ).run(prompt.waitingPromptId, prompt.updatedAt, payload.attemptId);
+  retainCodingContext(database, {
+    retentionKey: `coding-terminal:${payload.attemptId}`,
+    attemptId: payload.attemptId,
+    text: [
+      "状态: waiting_user",
+      `已理解意图: ${taskIntention(database, payload.attemptId)}`,
+      `需要用户补充: ${prompt.prompt}`,
+    ].join("\n"),
+    occurredAt: prompt.updatedAt,
+    recordedAt: event.recordedAt,
+  });
 }
 
 function applyDeliveryRequested(database: Database, event: DomainEventEnvelope): void {
@@ -472,6 +659,15 @@ function applyDeliveryRequested(database: Database, event: DomainEventEnvelope):
     delivery.createdAt,
     delivery.createdAt,
   );
+  if (delivery.stage === "acceptance") {
+    retainCodingContext(database, {
+      retentionKey: `coding-ack:${delivery.attemptId}`,
+      attemptId: delivery.attemptId,
+      text: presentationText(delivery.presentation),
+      occurredAt: delivery.createdAt,
+      recordedAt: event.recordedAt,
+    });
+  }
 }
 
 function applyDeliveryStarted(database: Database, event: DomainEventEnvelope): void {
@@ -528,12 +724,90 @@ function applyDeliveryFailed(database: Database, event: DomainEventEnvelope): vo
   );
 }
 
+function applyFeedbackRecorded(database: Database, event: DomainEventEnvelope): void {
+  const { feedback } = objectPayload<CodingFeedbackRecordedV1>(event);
+  database.query(
+    `INSERT INTO feedback_events(
+       provider_event_id,response_id,source_inbox_id,provider,actor_id,
+       sentiment,attempt_id,result_id,delivery_id,comment_content,
+       comment_digest,occurred_at,recorded_at
+     ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+     ON CONFLICT(provider_event_id) DO NOTHING`,
+  ).run(
+    feedback.providerEventId,
+    feedback.responseId,
+    feedback.sourceInboxId,
+    feedback.provider,
+    feedback.actorId,
+    feedback.reaction,
+    feedback.attemptId,
+    feedback.resultId,
+    feedback.deliveryId,
+    feedback.comment?.content ?? null,
+    feedback.comment?.contentDigest ?? null,
+    feedback.createdAt,
+    feedback.createdAt,
+  );
+  database.query(
+    `INSERT INTO response_feedback(
+       response_id,actor_id,source_inbox_id,provider,sentiment,
+       attempt_id,result_id,delivery_id,updated_at
+     ) VALUES(?,?,?,?,?,?,?,?,?)
+     ON CONFLICT(response_id,actor_id) DO UPDATE SET
+       source_inbox_id=excluded.source_inbox_id,
+       provider=excluded.provider,
+       sentiment=excluded.sentiment,
+       attempt_id=excluded.attempt_id,
+       result_id=excluded.result_id,
+       delivery_id=excluded.delivery_id,
+       updated_at=excluded.updated_at
+     WHERE excluded.updated_at>=response_feedback.updated_at`,
+  ).run(
+    feedback.responseId,
+    feedback.actorId,
+    feedback.sourceInboxId,
+    feedback.provider,
+    feedback.reaction,
+    feedback.attemptId,
+    feedback.resultId,
+    feedback.deliveryId,
+    feedback.createdAt,
+  );
+  database.query(
+    `INSERT INTO conversation_messages(
+       message_id,retention_key,inbox_id,runtime_run_id,direction,message_type,
+       actor_id,actor_display_name,text,occurred_at,recorded_at,expires_at
+     ) VALUES(?,?,?,?,?,'feedback',?,?,?,?,?,?)
+     ON CONFLICT DO NOTHING`,
+  ).run(
+    `coding-feedback:${feedback.feedbackId}`,
+    `coding-feedback:${feedback.providerEventId}`,
+    null,
+    null,
+    "inbound",
+    feedback.actorId,
+    "用户反馈",
+    feedback.reaction === "positive" ? "用户反馈：👍" : "用户反馈：👎",
+    feedback.createdAt,
+    feedback.createdAt,
+    feedback.createdAt + CODING_MEMORY_RETENTION_MS,
+  );
+}
+
 function projectionRows(database: Database): Record<string, unknown> {
   const tasks = database.query(
     "SELECT * FROM coding_tasks_v2 WHERE protocol_version=3 ORDER BY task_id",
   ).all();
   const attempts = protocolThreeAttemptIds(database);
-  if (attempts.length === 0) return { tasks, attempts: [] };
+  const feedbackEvents = database.query(
+    `SELECT * FROM feedback_events WHERE delivery_id IS NOT NULL
+     ORDER BY occurred_at,provider_event_id`,
+  ).all();
+  const currentFeedback = database.query(
+    `SELECT * FROM response_feedback WHERE delivery_id IS NOT NULL
+     ORDER BY response_id,actor_id`,
+  ).all();
+  if (attempts.length === 0) return { tasks, attempts: [], feedbackEvents, currentFeedback };
   const placeholders = attempts.map(() => "?").join(",");
   const rows = (table: string, order: string) => database.query(
     `SELECT * FROM ${table} WHERE attempt_id IN (${placeholders}) ORDER BY ${order}`,
@@ -549,6 +823,8 @@ function projectionRows(database: Database): Record<string, unknown> {
     results: rows("coding_task_results", "result_id"),
     deliveries: rows("coding_task_deliveries", "delivery_id"),
     waitingPrompts: rows("coding_waiting_prompts", "waiting_prompt_id"),
+    feedbackEvents,
+    currentFeedback,
   };
 }
 
@@ -611,6 +887,7 @@ export const codingEventProjector: EventProjector = {
         applyDeliveryFailed(database, event);
         return;
       case "CodingFeedbackRecorded":
+        applyFeedbackRecorded(database, event);
         return;
     }
   },

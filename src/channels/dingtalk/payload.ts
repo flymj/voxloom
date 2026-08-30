@@ -207,6 +207,10 @@ export function normalizeDingTalkFeedback(
       ? "negative"
       : null;
   if (sentiment === null) throw new Error("DingTalk feedback sentiment is invalid");
+  const comment = optionalString(
+    params.comment ?? params.reason ?? content.comment ?? content.reason,
+    2_000,
+  );
   return {
     provider: "dingtalk",
     connectionId,
@@ -214,6 +218,7 @@ export function normalizeDingTalkFeedback(
     responseId: requiredString(payload.outTrackId, "outTrackId"),
     actorId: requiredString(payload.userId, "feedback userId"),
     sentiment,
+    ...(comment === "" ? {} : { comment }),
     occurredAt,
   };
 }

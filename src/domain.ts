@@ -90,6 +90,7 @@ export interface FeedbackEvent {
   responseId: string;
   actorId: string;
   sentiment: "positive" | "negative";
+  comment?: string | null;
   occurredAt: number;
 }
 

@@ -11,6 +11,7 @@ import {
 import { buildCodingAttemptCompletionDeliveries } from "../src/coding/notification-service.ts";
 import { CodingTaskOutboxReconciler } from "../src/coding/task-outbox-reconciler.ts";
 import { retainCodingTaskResultContext } from "../src/coding/task-context.ts";
+import { verifyCodingProjection } from "../src/coding/coding-projection-verifier.ts";
 
 test("positive card feedback is idempotent and creates one pending knowledge hint", async () => {
   const fixture = makeDispatchFixture();
@@ -205,11 +206,40 @@ test("coding result feedback links delivery, attempt, and immutable result", asy
     occurredAt: 40,
   })).resolves.toEqual({ inboxId, duplicate: false });
 
+  await expect(accept({
+    provider: "dingtalk",
+    connectionId: "c1",
+    providerEventId: "feedback-coding-result-2",
+    responseId: schedule.responseId,
+    actorId: "user",
+    sentiment: "negative",
+    comment: "这个结论还缺少边界条件",
+    occurredAt: 41,
+  })).resolves.toEqual({ inboxId, duplicate: false });
+
   expect(store.getResponseFeedback(schedule.responseId, "user")).toMatchObject({
     attemptId: running.attemptId,
     resultId: result.resultId,
     deliveryId: direct.deliveryId,
+    sentiment: "negative",
   });
+  expect(store.listFeedbackEvents(direct.deliveryId)).toEqual([
+    expect.objectContaining({ sentiment: "positive", comment: null }),
+    expect.objectContaining({
+      sentiment: "negative",
+      comment: "这个结论还缺少边界条件",
+      commentDigest: expect.stringMatching(/^sha256:/),
+    }),
+  ]);
+  expect(
+    store.domainEvents().readAggregate("coding_feedback", "feedback-coding-result")
+      .map((event) => event.eventType),
+  ).toEqual(["CodingFeedbackRecorded"]);
+  expect(verifyCodingProjection(store)).toMatchObject({ matches: true });
+  expect(
+    store.domainEvents().readAggregate("coding_feedback", "feedback-coding-result-2")
+      .map((event) => event.eventType),
+  ).toEqual(["CodingFeedbackRecorded"]);
   expect(store.listDynamicCandidates()).toEqual([
     expect.objectContaining({
       status: "pending",

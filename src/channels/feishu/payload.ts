@@ -183,6 +183,7 @@ export function normalizeFeishuFeedback(
       actorId,
       sentiment,
     ].join(":");
+  const comment = optionalString(rawValue.comment ?? rawValue.reason, 2_000);
   return {
     provider: "feishu",
     connectionId,
@@ -190,6 +191,7 @@ export function normalizeFeishuFeedback(
     responseId,
     actorId,
     sentiment,
+    ...(comment === "" ? {} : { comment }),
     occurredAt,
   };
 }

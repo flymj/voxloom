@@ -23,6 +23,7 @@ test("retains one inbound and one canonical assistant message across duplicate d
   const store = fixture.workspaceManager.open(installation);
   expect(store.listConversationMessages()).toEqual([
     expect.objectContaining({
+      retentionKey: `inbound:${inboxId}`,
       inboxId,
       direction: "inbound",
       text: "保留这条问题",
@@ -204,4 +205,25 @@ test("retains one immutable result projection keyed by result identity", () => {
       text: expect.stringContaining("质量: with_gaps"),
     }),
   ]);
+});
+
+test("keeps the foreground session scope stable across Agent revisions", async () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind("group-a", "Agent", "Instruction v1");
+  fixture.acceptMention("group-a", "event-a", "第一问");
+  const dispatcher = new Dispatcher(fixture.dependencies);
+  await dispatcher.tick(1_000);
+
+  const agent = fixture.registry.getAgent(installation.agentId)!;
+  fixture.registry.updateAgent(agent.agentId, agent.revision, {
+    instructions: "Instruction v2",
+  });
+  fixture.acceptMention("group-a", "event-b", "第二问");
+  await dispatcher.tick(2_000);
+
+  expect(fixture.runtime.calls.map((call) => call.sessionScopeId)).toEqual([
+    `${installation.installationId}:foreground`,
+    `${installation.installationId}:foreground`,
+  ]);
+  expect(fixture.runtime.calls.map((call) => call.instructionRevision)).toEqual([1, 2]);
 });

@@ -333,6 +333,20 @@ export class SqliteDomainEventStore {
       .map(eventFromRow);
   }
 
+  readCorrelation(correlationId: string): DomainEventEnvelope[] {
+    return (this.#database.query(
+      `SELECT * FROM domain_events WHERE correlation_id=? ORDER BY global_position`,
+    ).all(requiredText(correlationId, "domain event correlation id")) as EventRow[])
+      .map(eventFromRow);
+  }
+
+  latestPosition(): number {
+    const row = this.#database.query(
+      "SELECT COALESCE(MAX(global_position),0) AS position FROM domain_events",
+    ).get() as { position: number };
+    return Number(row.position);
+  }
+
   readAfter(globalPosition: number, limit: number): DomainEventEnvelope[] {
     nonnegativeInteger(globalPosition, "domain event cursor");
     positiveInteger(limit, "domain event page size");

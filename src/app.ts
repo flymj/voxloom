@@ -28,6 +28,7 @@ import { CredentialStore } from "./secrets/credential-store.ts";
 import { Registry } from "./storage/registry.ts";
 import { WorkspaceManager } from "./workspaces/workspace-manager.ts";
 import { DynamicKnowledgeService } from "./knowledge/dynamic-service.ts";
+import { CodingFeedbackCommandService } from "./coding/coding-feedback-command-service.ts";
 import {
   AutomationScheduler,
   ensureLocalAutomationResources,
@@ -146,30 +147,21 @@ export function createFeedbackAcceptance(
       ) {
         throw new Error("feedback coding delivery is unavailable");
       }
-      const recordedAt = Date.now();
-      const recorded = store.recordFeedback({
+      const recorded = new CodingFeedbackCommandService(store).record({
         providerEventId: feedback.providerEventId,
         responseId: feedback.responseId,
         sourceInboxId: task.sourceInboxId,
         provider: feedback.provider,
         actorId: feedback.actorId,
-        sentiment: feedback.sentiment,
+        reaction: feedback.sentiment,
+        ...(feedback.comment === undefined ? {} : { comment: feedback.comment }),
         attemptId: attempt.attemptId,
         resultId: result?.resultId ?? null,
         deliveryId: delivery.deliveryId,
         occurredAt: feedback.occurredAt,
-        recordedAt,
       });
-      if (recorded.inserted) {
-        store.retainFeedbackMessage({
-          providerEventId: feedback.providerEventId,
-          actorId: feedback.actorId,
-          sentiment: feedback.sentiment,
-          occurredAt: feedback.occurredAt,
-          recordedAt,
-        });
-      }
-      if (recorded.inserted && feedback.sentiment === "positive" && result !== null) {
+      const recordedAt = Date.now();
+      if (!recorded.replayed && feedback.sentiment === "positive" && result !== null) {
         const messages = store.listConversationMessages();
         const question = messages.find((message) =>
           message.inboxId === task.sourceInboxId
@@ -192,7 +184,7 @@ export function createFeedbackAcceptance(
           });
         }
       }
-      return { inboxId: task.sourceInboxId, duplicate: !recorded.inserted };
+      return { inboxId: task.sourceInboxId, duplicate: recorded.replayed };
     }
     const inbox = registry.getInboxByResponseId(feedback.responseId);
     if (
@@ -219,6 +211,7 @@ export function createFeedbackAcceptance(
       provider: feedback.provider,
       actorId: feedback.actorId,
       sentiment: feedback.sentiment,
+      ...(feedback.comment === undefined ? {} : { comment: feedback.comment }),
       occurredAt: feedback.occurredAt,
       recordedAt,
     });
