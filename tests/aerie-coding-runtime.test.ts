@@ -206,6 +206,46 @@ describe("Aerie execution lease", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test("keeps the host event loop responsive while another process owns the lease", async () => {
+    const root = mkdtempSync(join(tmpdir(), "voxloom-aerie-responsive-lease-"));
+    const lockFile = join(root, "executor.sqlite");
+    const eventsFile = join(root, "events.log");
+    const worker = join(import.meta.dir, "fixtures/aerie-lease-worker.ts");
+    try {
+      const holder = Bun.spawn([
+        process.execPath,
+        worker,
+        lockFile,
+        eventsFile,
+        "holder",
+        "150",
+      ], { stdout: "pipe", stderr: "pipe" });
+      const deadline = Date.now() + 2_000;
+      while (
+        (!existsSync(eventsFile) || !readFileSync(eventsFile, "utf8").includes("holder:start")) &&
+        Date.now() < deadline
+      ) await new Promise((resolve) => setTimeout(resolve, 5));
+      expect(readFileSync(eventsFile, "utf8")).toContain("holder:start");
+
+      const observed: string[] = [];
+      const responsiveness = new Promise<void>((resolve) => {
+        setTimeout(() => {
+          observed.push("host:responsive");
+          resolve();
+        }, 20);
+      });
+      const lease = new AerieExecutionLease({ lockFile, acquireTimeoutMs: 1_000 });
+      await lease.run("identity-1", async () => {
+        observed.push("lease:acquired");
+      });
+      await responsiveness;
+      expect(await holder.exited).toBe(0);
+      expect(observed).toEqual(["host:responsive", "lease:acquired"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("Aerie coding Runtime adapter", () => {
