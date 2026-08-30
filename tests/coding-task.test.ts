@@ -218,7 +218,7 @@ test("migrates existing coding tasks to the runtime executor identity", () => {
   raw.close();
 
   const reopened = value.workspaces.open(value.installation);
-  expect(reopened.identity().schemaVersion).toBe(10);
+  expect(reopened.identity().schemaVersion).toBe(11);
   expect(reopened.getCodingTask(task.taskId)).toMatchObject({
     request: task.request,
     executorKind: "runtime",
@@ -1733,6 +1733,10 @@ test("a usable executor partial completes the immutable attempt with gaps", asyn
   const result = attempt.resultId === null
     ? null
     : store.getCodingTaskResult(attempt.resultId);
+  expect(store.getCodingTask(task.taskId)).toMatchObject({
+    status: "completed",
+    publicProjection: { status: "completed", resumable: false },
+  });
   expect(attempt).toMatchObject({ status: "completed" });
   expect(result).toMatchObject({
     quality: "with_gaps",

@@ -29,6 +29,7 @@ import { resolvePaths, type VoxLoomPaths } from "./config/paths.ts";
 import { Dispatcher } from "./dispatch/dispatcher.ts";
 import type { OutboundMessage } from "./domain.ts";
 import { CodingTaskService } from "./coding/task-service.ts";
+import { canonicalDigest } from "./coding/canonical-digest.ts";
 import { CodingTaskScheduler } from "./coding/task-scheduler.ts";
 import { TaskRunner, type CodingRuntimePort } from "./coding/task-runner.ts";
 import { IntegrationCoordinator } from "./coding/integration-coordinator.ts";
@@ -72,6 +73,11 @@ export interface CodingTaskDiagnostics {
   effectsWithoutSchedules: DiagnosticIds;
   schedulesWithoutEffects: DiagnosticIds;
   blockedAfterAcceptance: DiagnosticIds;
+  strandedAttempts: DiagnosticIds;
+  authorityMismatches: DiagnosticIds;
+  missingResults: DiagnosticIds;
+  pendingOutboxIntents: DiagnosticIds;
+  deadLetterDeliveries: DiagnosticIds;
 }
 
 export interface DoctorReport {
@@ -207,6 +213,12 @@ export function inspectCodingTaskDiagnostics(
       >;
     }
   >();
+  const strandedAttempts: string[] = [];
+  const attemptStores = new Map<string, string>();
+  const authorityMismatches: string[] = [];
+  const missingResults: string[] = [];
+  const pendingOutboxIntents: string[] = [];
+  const deadLetterDeliveries: string[] = [];
   try {
     for (const installation of registry.listInstallations()) {
       const workspacePaths = resolveWorkspacePaths(
@@ -226,9 +238,76 @@ export function inspectCodingTaskDiagnostics(
           ),
         });
       }
+      for (const task of store.listLogicalCodingTasks()) {
+        for (const attempt of store.listCodingTaskAttempts(task.taskId)) {
+          attemptStores.set(attempt.attemptId, installation.installationId);
+          const schedule = registry.getCodingAttemptSchedule(attempt.attemptId);
+          if (
+            schedule === null ||
+            schedule.installationId !== installation.installationId
+          ) {
+            strandedAttempts.push(attempt.attemptId);
+          }
+          const permission = store.getCodingPermissionSnapshot(
+            attempt.permissionSnapshotId,
+          );
+          const spec = store.getCodingTaskSpec(attempt.taskSpecId);
+          const permissionDigestValid = permission === null
+            ? false
+            : (() => {
+                const { snapshotDigest: _snapshotDigest, ...body } = permission;
+                return canonicalDigest(body) === permission.snapshotDigest;
+              })();
+          const specDigestValid = spec === null
+            ? false
+            : (() => {
+                const { specDigest: _specDigest, ...body } = spec;
+                return canonicalDigest(body) === spec.specDigest;
+              })();
+          if (
+            permission === null ||
+            spec === null ||
+            !permissionDigestValid ||
+            !specDigestValid ||
+            permission.attemptId !== attempt.attemptId ||
+            spec.attemptId !== attempt.attemptId ||
+            spec.permissionSnapshot.permissionSnapshotId !==
+              attempt.permissionSnapshotId ||
+            spec.permissionSnapshot.snapshotDigest !== permission.snapshotDigest
+          ) {
+            authorityMismatches.push(attempt.attemptId);
+          }
+          if (
+            attempt.status === "completed" &&
+            (attempt.resultId === null ||
+              store.getCodingTaskResult(attempt.resultId) === null)
+          ) {
+            missingResults.push(attempt.attemptId);
+          }
+          for (const delivery of store.listCodingTaskDeliveries(attempt.attemptId)) {
+            if (delivery.state === "dead_letter") {
+              deadLetterDeliveries.push(delivery.deliveryId);
+            }
+          }
+        }
+      }
+      pendingOutboxIntents.push(
+        ...store.listPendingCodingScheduleIntents().map((intent) =>
+          `attempt:${intent.attemptId}`
+        ),
+        ...store.listPendingCodingDeliveryScheduleIntents().map((intent) =>
+          `delivery:${intent.deliveryId}`
+        ),
+      );
     }
   } finally {
     manager.close();
+  }
+
+  for (const schedule of registry.listCodingAttemptSchedules()) {
+    if (attemptStores.get(schedule.attemptId) !== schedule.installationId) {
+      strandedAttempts.push(schedule.attemptId);
+    }
   }
 
   const schedulesWithoutTasks: string[] = [];
@@ -297,15 +376,20 @@ export function inspectCodingTaskDiagnostics(
     effectsWithoutSchedules: diagnosticIds(effectsWithoutSchedules),
     schedulesWithoutEffects: diagnosticIds(schedulesWithoutEffects),
     blockedAfterAcceptance: diagnosticIds(blockedAfterAcceptance),
+    strandedAttempts: diagnosticIds(strandedAttempts),
+    authorityMismatches: diagnosticIds(authorityMismatches),
+    missingResults: diagnosticIds(missingResults),
+    pendingOutboxIntents: diagnosticIds(pendingOutboxIntents),
+    deadLetterDeliveries: diagnosticIds(deadLetterDeliveries),
   };
   const issues: string[] = [];
-  if (diagnostics.registrySchemaVersion !== 21) {
+  if (diagnostics.registrySchemaVersion !== 22) {
     issues.push(
       `unexpected Registry schema ${diagnostics.registrySchemaVersion}`,
     );
   }
   if (
-    diagnostics.workspaceSchemaVersions.some((version) => version !== 10)
+    diagnostics.workspaceSchemaVersions.some((version) => version !== 11)
   ) {
     issues.push(
       `unexpected workspace schemas ${diagnostics.workspaceSchemaVersions.join(",")}`,
@@ -317,6 +401,11 @@ export function inspectCodingTaskDiagnostics(
     ["message effects without schedules", diagnostics.effectsWithoutSchedules],
     ["message schedules without effects", diagnostics.schedulesWithoutEffects],
     ["blocked completions after terminal acceptance", diagnostics.blockedAfterAcceptance],
+    ["attempts without durable schedules", diagnostics.strandedAttempts],
+    ["attempt authority mismatches", diagnostics.authorityMismatches],
+    ["completed attempts without results", diagnostics.missingResults],
+    ["pending coding outbox intents", diagnostics.pendingOutboxIntents],
+    ["dead-letter coding deliveries", diagnostics.deadLetterDeliveries],
   ] as const;
   for (const [label, set] of stranded) {
     if (set.count > 0) issues.push(`${label}: ${set.ids.join(",")}`);

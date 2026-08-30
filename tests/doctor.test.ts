@@ -607,6 +607,46 @@ test("coding task diagnostics report schema and stranded ids without task conten
       codingWorkspace,
       admittedAt: 21,
     });
+    const durableTask = store.getLogicalCodingTask(scheduledTask.taskId)!;
+    const queuedAttempt = store.getCodingTaskAttempt(durableTask.latestAttemptId)!;
+    const runningAttempt = store.transitionCodingTaskAttempt({
+      attemptId: queuedAttempt.attemptId,
+      expectedRevision: queuedAttempt.revision,
+      expectedStatus: "queued",
+      nextStatus: "running",
+      updatedAt: 21,
+    });
+    store.transitionCodingTaskAttempt({
+      attemptId: runningAttempt.attemptId,
+      expectedRevision: runningAttempt.revision,
+      expectedStatus: "running",
+      nextStatus: "completed",
+      updatedAt: 22,
+      patch: { endedAt: 22 },
+    });
+    const durableAcceptance = store.getCodingTaskDelivery(
+      `${queuedAttempt.attemptId}:delivery:acceptance`,
+    )!;
+    const deliveringAcceptance = store.transitionCodingTaskDelivery({
+      deliveryId: durableAcceptance.deliveryId,
+      expectedRevision: durableAcceptance.revision,
+      expectedState: "pending",
+      nextState: "delivering",
+      attemptCount: 1,
+      providerReceipt: "",
+      lastError: "",
+      updatedAt: 21,
+    });
+    store.transitionCodingTaskDelivery({
+      deliveryId: deliveringAcceptance.deliveryId,
+      expectedRevision: deliveringAcceptance.revision,
+      expectedState: "delivering",
+      nextState: "dead_letter",
+      attemptCount: 1,
+      providerReceipt: "",
+      lastError: "diagnostic delivery failure",
+      updatedAt: 22,
+    });
     const acceptance = store.createCodingTaskMessageEffect({
       taskId: scheduledTask.taskId,
       kind: "acceptance",
@@ -662,8 +702,8 @@ test("coding task diagnostics report schema and stranded ids without task conten
 
     const result = inspectCodingTaskDiagnostics(value.paths, value.registry);
     expect(result.diagnostics).toMatchObject({
-      registrySchemaVersion: 21,
-      workspaceSchemaVersions: [10],
+      registrySchemaVersion: 22,
+      workspaceSchemaVersions: [11],
       schedulesWithoutTasks: { count: 1, ids: ["orphan-global-task"] },
       tasksWithoutSchedules: {
         count: 1,
@@ -686,6 +726,20 @@ test("coding task diagnostics report schema and stranded ids without task conten
           `${scheduledTask.taskId}:completion_direct`,
           `${scheduledTask.taskId}:completion_group`,
         ],
+      },
+      strandedAttempts: {
+        count: 0,
+        ids: [],
+      },
+      authorityMismatches: { count: 0, ids: [] },
+      missingResults: { count: 1, ids: [queuedAttempt.attemptId] },
+      pendingOutboxIntents: {
+        count: 0,
+        ids: [],
+      },
+      deadLetterDeliveries: {
+        count: 1,
+        ids: [durableAcceptance.deliveryId],
       },
     });
     const serialized = JSON.stringify(result);

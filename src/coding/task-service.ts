@@ -743,7 +743,7 @@ export class CodingTaskService {
         task.status === "completed" ||
         task.status === "failed" ||
         task.status === "cancelled";
-      const attentionTask = task.status === "waiting" || task.status === "partial";
+      const attentionTask = task.status === "waiting";
       const reportableTask = terminalTask || attentionTask;
       const foregroundNeedsProactiveRecovery =
         task.executionMode === "foreground" &&
@@ -876,8 +876,7 @@ export class CodingTaskService {
           task.status !== "completed" &&
           task.status !== "failed" &&
           task.status !== "cancelled" &&
-          task.status !== "waiting" &&
-          task.status !== "partial"
+          task.status !== "waiting"
         ) {
           continue;
         }
@@ -917,8 +916,7 @@ export class CodingTaskService {
       current.status !== "completed" &&
       current.status !== "failed" &&
       current.status !== "cancelled" &&
-      current.status !== "waiting" &&
-      current.status !== "partial"
+      current.status !== "waiting"
     ) {
       throw new Error("only a reportable coding task can repair its public projection");
     }
@@ -934,7 +932,7 @@ export class CodingTaskService {
     const publicProjection = {
       ...current.publicProjection,
       summary,
-      resumable: current.status === "waiting" || current.status === "partial",
+      resumable: current.status === "waiting",
     };
     const repaired = store.transitionCodingTask({
       taskId: current.taskId,
@@ -952,7 +950,7 @@ export class CodingTaskService {
     retainCodingTaskContext(
       store,
       repaired,
-      repaired.status === "waiting" || repaired.status === "partial" ? "attention" : "terminal",
+      repaired.status === "waiting" ? "attention" : "terminal",
       input.now,
     );
     return repaired;
@@ -1219,7 +1217,6 @@ export class CodingTaskService {
     if (
       current.status !== "failed" &&
       current.status !== "waiting" &&
-      current.status !== "partial" &&
       current.status !== "completed"
     ) {
       throw new Error(`coding task ${input.taskId} is not retryable`);
@@ -1372,10 +1369,8 @@ export class CodingTaskService {
       });
     }
     const summary = legacyTask.publicProjection.summary.trim();
-    if ((legacyTask.status === "completed" || legacyTask.status === "partial") && summary !== "") {
-      const gaps = legacyTask.status === "partial"
-        ? [legacyTask.errorText.trim() || "旧执行未满足全部验收条件"]
-        : [];
+    if (legacyTask.status === "completed" && summary !== "") {
+      const gaps: string[] = [];
       const result = createCodingTaskResult({
         resultId: resultId(running.attemptId),
         attemptId: running.attemptId,

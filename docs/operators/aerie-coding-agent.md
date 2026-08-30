@@ -76,17 +76,48 @@ Ordinary knowledge questions remain immediate main-Agent answers. Read-only
 coding work receives no write authority; implementation work uses Aerie's
 controlled-write workflow.
 
-Inspect exact private task detail only through authenticated operator tools:
+The main Agent owns a logical task and its conversation lineage. Every run is
+an immutable attempt with a fresh permission snapshot and frozen TaskSpec.
+Aerie receives that TaskSpec plus bounded result references, never the raw
+conversation. A completed attempt owns an immutable result; delivery retries
+and card feedback refer to the result without reopening the attempt.
+
+Inspect exact private task detail only through authenticated operator tools.
+`task show` includes the attempt timeline, run generations, result quality,
+waiting prompt, and delivery states:
 
 ```bash
 voxloom task show --task TASK_ID --json
-voxloom task retry --task TASK_ID --expected-revision REVISION --json
-voxloom task cancel --task TASK_ID --expected-revision REVISION --json
+voxloom task retry --task TASK_ID --expected-revision REVISION \
+  --attempt ATTEMPT_ID --expected-attempt-revision ATTEMPT_REVISION --json
+voxloom task cancel --task TASK_ID --expected-revision REVISION \
+  --attempt ATTEMPT_ID --expected-attempt-revision ATTEMPT_REVISION --json
 ```
 
-`waiting` and `partial` are resumable attention states. Retry resumes their
-stored Aerie session/run. Failed tasks start a new submission generation.
-Cancellation targets the stored Aerie run and is idempotent.
+Only `waiting_user` is resumable, and only a reply carrying the active signed
+waiting anchor resumes that attempt. The anchor expires after seven days and
+then cancels the attempt. A completion-gate rejection with useful output is
+stored as `completed` with result quality `with_gaps`; unusable output is
+`failed`. No persisted task, attempt, or schedule status is `partial`.
+
+Ordinary follow-up questions create a new logical task and may reference prior
+immutable results. Only an explicit retry/continue action creates a new attempt
+on the same logical task. It snapshots authority again; neither references nor
+continuation inherit a prior permission grant. Cancellation targets the active
+Aerie run and is idempotent.
+
+Delivery is independently retryable. A direct result card carries its own
+delivery response ID, links feedback to the exact attempt/result, and may enter
+`dead_letter` without changing a completed result. Positive feedback becomes a
+pending knowledge hint only when the card has an immutable result; failure-card
+feedback is retained but never promoted as a solution.
+
+`voxloom doctor --json` reports opaque IDs and counts for attempts without
+schedules, authority mismatches, completed attempts without results, pending
+outbox intents, and dead-letter deliveries. Pending workspace outbox records
+are repaired idempotently during admission, execution, and startup
+reconciliation; do not repair them by copying request or result content into
+the global Registry.
 
 ## 5. Service isolation
 
@@ -117,9 +148,14 @@ old VoxLoom and Aerie binaries until all in-flight tasks have settled.
 5. Exercise one read-only task, one controlled-write task, waiting/resume,
    cancellation, restart recovery, and a path-leak canary.
 
-Each task snapshots its executor kind and binary identity. Changing
+Workspace schema 11 migrates legacy `partial` rows deterministically: useful
+public output becomes `completed/with_gaps`, empty output becomes `failed`, and
+the old evidence remains auditable. Registry schema 22 converts the legacy
+schedule projection and removes `partial` from its CHECK constraint.
+
+Each attempt snapshots its executor kind and binary identity. Changing
 `VOXLOOM_CODING_EXECUTOR=runtime` rolls back new admission only; existing Aerie
-tasks still require their matching Aerie binary until they settle. Likewise,
+attempts still require their matching Aerie binary until they settle. Likewise,
 legacy Runtime tasks continue through Runtime after Aerie becomes the default.
 Do not replace the Aerie binary while a resumable task still references its old
 identity.

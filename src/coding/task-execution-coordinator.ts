@@ -201,11 +201,17 @@ export class CodingTaskExecutionCoordinator {
       }
       const current = store.getCodingTask(task.taskId);
       if (current === null) throw new Error(`coding task ${task.taskId} disappeared`);
-      const attention = outcome.status === "waiting" || outcome.status === "partial";
+      const persistedStatus = outcome.status === "partial"
+        ? (outcome.resultText.trim() === "" &&
+            (outcome.publicSummary?.trim() ?? "") === ""
+          ? "failed"
+          : "completed")
+        : outcome.status;
+      const attention = persistedStatus === "waiting";
       if (!isTerminal(current.status)) {
         const publicProjection = {
           ...current.publicProjection,
-          status: outcome.status,
+          status: persistedStatus,
           summary: outcome.publicSummary?.trim() || current.publicProjection.summary,
           resumable: attention,
         };
@@ -213,10 +219,12 @@ export class CodingTaskExecutionCoordinator {
           taskId: current.taskId,
           expectedRevision: current.revision,
           expectedStatus: current.status,
-          nextStatus: outcome.status,
+          nextStatus: persistedStatus,
           updatedAt: outcome.completedAt,
-          eventType: `execution.${outcome.status}`,
-          detail: {},
+          eventType: `execution.${persistedStatus}`,
+          detail: outcome.status === "partial"
+            ? { executorObservation: "partial" }
+            : {},
           patch: {
             resultText: outcome.resultText,
             errorText: outcome.errorText,
@@ -242,7 +250,7 @@ export class CodingTaskExecutionCoordinator {
         .reconcileInstallation(input.installation, outcome.completedAt);
       if (attention) {
         const paused = store.getCodingTask(task.taskId);
-        if (paused === null || paused.status !== outcome.status) {
+        if (paused === null || paused.status !== persistedStatus) {
           throw new Error(`coding task ${task.taskId} did not enter attention state`);
         }
         retainCodingTaskContext(store, paused, "attention", outcome.completedAt);
@@ -258,7 +266,7 @@ export class CodingTaskExecutionCoordinator {
         }
         registry.completeCodingTaskSchedule(
           task.taskId,
-          outcome.status,
+          persistedStatus,
           outcome.completedAt,
         );
         return;
@@ -280,7 +288,7 @@ export class CodingTaskExecutionCoordinator {
       }
       registry.completeCodingTaskSchedule(
         task.taskId,
-        outcome.status,
+        persistedStatus,
         outcome.completedAt,
       );
     } catch (error) {

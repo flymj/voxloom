@@ -76,7 +76,7 @@ export function retainCodingTaskContext(
     `状态: ${task.status}`,
     `${summaryLabel}: ${summary}`,
     `已理解意图: ${intention}`,
-    `可恢复: ${task.status === "waiting" || task.status === "partial" ? "是" : "否"}`,
+    `可恢复: ${task.status === "waiting" ? "是" : "否"}`,
     `集成状态: ${task.integrationState}`,
   ].join("\n");
   return store.retainAssistantContextOnce({

@@ -451,7 +451,7 @@ function inspectAerieTaskRequirements(
           task.status === "cancelled"
         ) continue;
         modelIds.add(task.agentSnapshot.modelId);
-        if (task.status === "waiting" || task.status === "partial") {
+        if (task.status === "waiting") {
           resumableTaskCount += 1;
         }
       }

@@ -214,8 +214,8 @@ export interface RunReceipt {
   installationId: string;
   runtimeSessionId: string;
   runtimeRunId: string;
-  // "partial": the Runtime stopped before satisfying its completion gate but
-  // preserved a final answer; delivery degrades to presenting that answer.
+  // "partial" is a generic Runtime observation only. CodingTask reduces it to
+  // completed/with_gaps or failed before writing task lifecycle state.
   status: "running" | "completed" | "partial" | "failed";
   resultText: string;
   errorText: string;

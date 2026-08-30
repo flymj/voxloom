@@ -17,6 +17,8 @@ import type { CodingTaskRecord } from "./task-model.ts";
 const DEFAULT_POLL_MS = 250;
 
 export interface CodingTaskExecutionOutcome {
+  // `partial` is accepted only at the executor boundary. The coordinator
+  // reduces it before persisting compatibility or attempt lifecycle state.
   status: "completed" | "waiting" | "partial" | "failed" | "cancelled";
   resultText: string;
   errorText: string;

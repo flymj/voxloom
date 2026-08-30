@@ -992,7 +992,7 @@ function isTerminal(task: CodingTaskRecord): boolean {
 }
 
 function isReportable(task: CodingTaskRecord): boolean {
-  return isTerminal(task) || task.status === "waiting" || task.status === "partial";
+  return isTerminal(task) || task.status === "waiting";
 }
 
 function messageEffectTarget(
@@ -1040,8 +1040,6 @@ function groupCompletionContent(task: CodingTaskRecord): string {
     ? "已取消"
     : task.status === "waiting"
     ? "已暂停，等待继续"
-    : task.status === "partial"
-    ? "已部分完成，需要关注"
     : "未顺利完成";
   const summary = task.publicProjection.summary
     .split(/\r?\n/)
@@ -1064,11 +1062,6 @@ function directCompletionContent(task: CodingTaskRecord): string {
     return summary === ""
       ? "你发起的编程任务已暂停，当前需要关注；该任务可恢复继续。"
       : `你发起的编程任务已暂停，当前需要关注。\n\n${summary}\n\n该任务可恢复继续。`;
-  }
-  if (task.status === "partial") {
-    return summary === ""
-      ? "你发起的编程任务已部分完成，当前需要关注；该任务可恢复继续。"
-      : `你发起的编程任务已部分完成，当前需要关注。\n\n${summary}\n\n该任务可恢复继续。`;
   }
   if (task.status === "completed") {
     const closure = task.authoritySnapshot.requiresWrite ? "Commit" : "Comments";
@@ -1220,13 +1213,12 @@ function legacyNotificationMessage(
     };
   }
   const summary = task.publicProjection.summary.trim().slice(0, 2_000);
-  if (task.status === "waiting" || task.status === "partial") {
-    const status = task.status === "waiting" ? "已暂停" : "已部分完成";
+  if (task.status === "waiting") {
     return {
       format: "text",
       text: summary === ""
-        ? `你发起的编程任务${status}，当前需要关注；该任务可恢复继续。`
-        : `你发起的编程任务${status}，当前需要关注。\n\n${summary}\n\n该任务可恢复继续。`,
+        ? "你发起的编程任务已暂停，当前需要关注；该任务可恢复继续。"
+        : `你发起的编程任务已暂停，当前需要关注。\n\n${summary}\n\n该任务可恢复继续。`,
     };
   }
   if (task.status === "completed") {

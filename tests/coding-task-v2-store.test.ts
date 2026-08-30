@@ -270,10 +270,13 @@ test("backfills legacy partial rows without preserving partial as lifecycle", ()
     [3, "completed", "完整答案", ""],
     [4, "waiting", "请选择目标分支", ""],
   ] as const) {
+    const persistedStatus = status === "partial"
+      ? (resultText === "" ? "failed" : "completed")
+      : status;
     store.createCodingTask(legacyTask(
       value.identity.installationId,
       `legacy-${index}`,
-      status,
+      persistedStatus,
       resultText,
       errorText,
     ));
@@ -297,7 +300,19 @@ test("backfills legacy partial rows without preserving partial as lifecycle", ()
   ]) {
     raw.query(`DELETE FROM ${table}`).run();
   }
-  raw.query("UPDATE workspace_meta SET schema_version=8 WHERE singleton=1").run();
+  raw.exec("PRAGMA ignore_check_constraints=ON");
+  for (const taskId of ["legacy-1", "legacy-2"]) {
+    const projection = JSON.parse((raw.query(
+      "SELECT public_projection_json FROM coding_tasks WHERE task_id=?",
+    ).get(taskId) as { public_projection_json: string }).public_projection_json) as
+      Record<string, unknown>;
+    raw.query(
+      `UPDATE coding_tasks SET status='partial',public_projection_json=?
+       WHERE task_id=?`,
+    ).run(JSON.stringify({ ...projection, status: "partial", resumable: true }), taskId);
+  }
+  raw.exec("PRAGMA ignore_check_constraints=OFF");
+  raw.query("UPDATE workspace_meta SET schema_version=10 WHERE singleton=1").run();
   raw.close();
 
   const reopened = WorkspaceStore.open({
@@ -312,6 +327,9 @@ test("backfills legacy partial rows without preserving partial as lifecycle", ()
 
   expect(usable.status).toBe("completed");
   expect(reopened.getCodingTaskResult(usable.resultId!)?.quality).toBe("with_gaps");
+  expect(reopened.getCodingTask("legacy-1")?.publicProjection).not.toHaveProperty(
+    "migrationQuality",
+  );
   expect(empty.status).toBe("failed");
   expect(empty.resultId).toBeNull();
   expect(complete.status).toBe("completed");
@@ -319,13 +337,20 @@ test("backfills legacy partial rows without preserving partial as lifecycle", ()
   expect(waiting.status).toBe("waiting_user");
   expect(waiting.waitingPromptId).not.toBeNull();
   expect(reopened.count("coding_task_attempts")).toBe(4);
+  const schema = new Database(reopened.paths.database, { strict: true });
+  const legacyTaskSql = schema.query(
+    "SELECT sql FROM sqlite_master WHERE type='table' AND name='coding_tasks'",
+  ).get() as { sql: string };
+  expect(legacyTaskSql.sql).not.toContain("'partial'");
+  expect(reopened.identity().schemaVersion).toBe(11);
+  schema.close();
   reopened.close();
 });
 
 function legacyTask(
   installationId: string,
   taskId: string,
-  status: CodingTaskRecord["status"],
+  status: CodingTaskRecord["status"] | "partial",
   resultText: string,
   errorText: string,
 ): CodingTaskRecord {
@@ -410,5 +435,5 @@ function legacyTask(
     startedAt: now,
     completedAt: status === "completed" ? now + 1 : null,
     updatedAt: now,
-  };
+  } as CodingTaskRecord;
 }

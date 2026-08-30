@@ -843,20 +843,30 @@ export class Dispatcher {
       task.status === "completed" ||
       task.status === "failed" ||
       task.status === "cancelled";
-    const attention = task.status === "waiting" || task.status === "partial";
+    const attention = task.status === "waiting";
     const reportable = terminal || attention;
     const scheduleTerminal =
       schedule.status === "completed" ||
       schedule.status === "failed" ||
       schedule.status === "cancelled";
     const scheduleReportable =
-      scheduleTerminal || schedule.status === "waiting" || schedule.status === "partial";
+      scheduleTerminal || schedule.status === "waiting";
     if (
       reportable &&
       scheduleReportable &&
       task.completionDelivery === "source_stream_pending"
     ) {
-      const resultText = foregroundCodingResult(task);
+      const latestAttempt = store.getCodingTaskAttempt(
+        store.getLogicalCodingTask(task.taskId)?.latestAttemptId ?? "",
+      );
+      const immutableResult = latestAttempt?.resultId === null ||
+          latestAttempt?.resultId === undefined
+        ? null
+        : store.getCodingTaskResult(latestAttempt.resultId);
+      const resultText = foregroundCodingResult(
+        task,
+        immutableResult?.quality ?? null,
+      );
       try {
         const presentation = await delivery.finish(
           {
@@ -1007,19 +1017,22 @@ export class Dispatcher {
   }
 }
 
-function foregroundCodingResult(task: CodingTaskRecord): string {
+function foregroundCodingResult(
+  task: CodingTaskRecord,
+  quality: "complete" | "with_gaps" | null,
+): string {
   const summary = task.publicProjection.summary.trim().slice(0, 6_000);
   if (task.status === "waiting") {
     return summary === ""
       ? "编程任务已暂停，当前需要关注；该任务可恢复继续。"
       : `编程任务已暂停，当前需要关注。\n\n${summary}\n\n该任务可恢复继续。`;
   }
-  if (task.status === "partial") {
-    return summary === ""
-      ? "编程任务已部分完成，当前需要关注；该任务可恢复继续。"
-      : `编程任务已部分完成，当前需要关注。\n\n${summary}\n\n该任务可恢复继续。`;
-  }
   if (task.status === "completed") {
+    if (quality === "with_gaps") {
+      return summary === ""
+        ? "编程任务已完成，但仍有已知缺口；结果已经冻结，可供后续任务引用。"
+        : `编程任务已完成，但仍有已知缺口。\n\n${summary}\n\n结果已经冻结，可供后续任务引用。`;
+    }
     return summary === "" ? "编程任务已完成。" : `编程任务已完成。\n\n${summary}`;
   }
   if (task.status === "cancelled") return "编程任务已取消。";

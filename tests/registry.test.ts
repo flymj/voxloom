@@ -137,7 +137,7 @@ describe("registry", () => {
       reactionEmoji: "👀",
     });
     expect(registry.count("message_effects")).toBe(0);
-    expect(registry.schemaVersion()).toBe(21);
+    expect(registry.schemaVersion()).toBe(22);
   });
 
   test("persists the Agent coding execution mode and maps stored values explicitly", () => {
@@ -153,7 +153,7 @@ describe("registry", () => {
       modelId: "fixture:model",
       capabilityPacks: ["coding"],
     });
-    expect(registry.schemaVersion()).toBe(21);
+    expect(registry.schemaVersion()).toBe(22);
     expect(created.codingExecutionMode).toBe("background");
     expect(registry.count("coding_task_message_schedule")).toBe(0);
     expect(
@@ -211,7 +211,7 @@ describe("registry", () => {
 
     const registry = Registry.open(path);
     registries.push(registry);
-    expect(registry.schemaVersion()).toBe(21);
+    expect(registry.schemaVersion()).toBe(22);
     expect(registry.count("runtime_sessions")).toBe(2);
     expect(registry.getRuntimeSession("scope-1")).toMatchObject({
       createdInstructionRevision: 2,
@@ -220,6 +220,49 @@ describe("registry", () => {
       createdAt: 20,
       updatedAt: 20,
     });
+  });
+
+  test("migrates legacy partial schedules without retaining partial in storage", () => {
+    const root = mkdtempSync(join(tmpdir(), "voxloom-registry-v21-partial-"));
+    roots.push(root);
+    const path = join(root, "registry.sqlite");
+    const legacy = new Database(path, { create: true, strict: true });
+    legacy.exec(`
+      CREATE TABLE schema_meta(
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+        version INTEGER NOT NULL
+      );
+      INSERT INTO schema_meta(singleton,version) VALUES(1,21);
+      CREATE TABLE coding_task_schedule(
+        task_id TEXT PRIMARY KEY,
+        installation_id TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN (
+          'queued','running','retry','cancel_requested','waiting','partial',
+          'completed','failed','cancelled'
+        )),
+        attempt_count INTEGER NOT NULL,
+        lease_owner TEXT,
+        lease_until INTEGER,
+        available_at INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      INSERT INTO coding_task_schedule VALUES(
+        'legacy-task','legacy-installation','partial',1,NULL,NULL,10,10,20
+      );
+    `);
+    legacy.close();
+
+    const registry = Registry.open(path);
+    registries.push(registry);
+    expect(registry.schemaVersion()).toBe(22);
+    expect(registry.getCodingTaskSchedule("legacy-task")?.status).toBe("completed");
+    const raw = new Database(path, { strict: true });
+    const scheduleSql = raw.query(
+      "SELECT sql FROM sqlite_master WHERE type='table' AND name='coding_task_schedule'",
+    ).get() as { sql: string };
+    expect(scheduleSql.sql).not.toContain("'partial'");
+    raw.close();
   });
 
   test("deduplicates one transport event transactionally", () => {

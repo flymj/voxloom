@@ -409,7 +409,9 @@ function backfillLegacyCodingTask(
   );
 
   if (outputResultId !== null) {
-    const gaps = row.status === "completed"
+    const migratedProjection = safeObject(row.public_projection_json);
+    const migratedWithGaps = migratedProjection["migrationQuality"] === "with_gaps";
+    const gaps = row.status === "completed" && !migratedWithGaps
       ? []
       : [firstText(row.error_text, "旧任务未满足全部验收条件")];
     const result = createCodingTaskResult({

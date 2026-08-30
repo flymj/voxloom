@@ -39,7 +39,7 @@ import {
   type WorkspacePoolCreate,
 } from "../automation/model.ts";
 
-const SCHEMA_VERSION = 21;
+const SCHEMA_VERSION = 22;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS schema_meta(
   singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -294,7 +294,7 @@ CREATE TABLE IF NOT EXISTS coding_task_schedule(
   task_id TEXT PRIMARY KEY,
   installation_id TEXT NOT NULL,
   status TEXT NOT NULL CHECK(status IN (
-    'queued','running','retry','cancel_requested','waiting','partial',
+    'queued','running','retry','cancel_requested','waiting',
     'completed','failed','cancelled'
   )),
   attempt_count INTEGER NOT NULL,
@@ -471,7 +471,6 @@ export interface CodingTaskScheduleRecord {
     | "retry"
     | "cancel_requested"
     | "waiting"
-    | "partial"
     | "completed"
     | "failed"
     | "cancelled";
@@ -1480,7 +1479,7 @@ export class Registry {
               task_id TEXT PRIMARY KEY,
               installation_id TEXT NOT NULL,
               status TEXT NOT NULL CHECK(status IN (
-                'queued','running','retry','cancel_requested','waiting','partial',
+                'queued','running','retry','cancel_requested','waiting',
                 'completed','failed','cancelled'
               )),
               attempt_count INTEGER NOT NULL,
@@ -1490,7 +1489,11 @@ export class Registry {
               created_at INTEGER NOT NULL,
               updated_at INTEGER NOT NULL
             );
-            INSERT INTO coding_task_schedule SELECT * FROM coding_task_schedule_v18;
+            INSERT INTO coding_task_schedule
+            SELECT task_id,installation_id,
+              CASE WHEN status='partial' THEN 'completed' ELSE status END,
+              attempt_count,lease_owner,lease_until,available_at,created_at,updated_at
+            FROM coding_task_schedule_v18;
             DROP TABLE coding_task_schedule_v18;
             CREATE INDEX idx_coding_task_schedule_claim
               ON coding_task_schedule(
@@ -1525,6 +1528,36 @@ export class Registry {
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_coding_delivery_response ON coding_delivery_schedule(response_id)",
           );
           current = 21;
+        }
+        if (current === 21) {
+          db.exec(`
+            UPDATE coding_task_schedule
+              SET status='completed',lease_owner=NULL,lease_until=NULL
+              WHERE status='partial';
+            DROP INDEX IF EXISTS idx_coding_task_schedule_claim;
+            ALTER TABLE coding_task_schedule RENAME TO coding_task_schedule_v21;
+            CREATE TABLE coding_task_schedule(
+              task_id TEXT PRIMARY KEY,
+              installation_id TEXT NOT NULL,
+              status TEXT NOT NULL CHECK(status IN (
+                'queued','running','retry','cancel_requested','waiting',
+                'completed','failed','cancelled'
+              )),
+              attempt_count INTEGER NOT NULL,
+              lease_owner TEXT,
+              lease_until INTEGER,
+              available_at INTEGER NOT NULL,
+              created_at INTEGER NOT NULL,
+              updated_at INTEGER NOT NULL
+            );
+            INSERT INTO coding_task_schedule SELECT * FROM coding_task_schedule_v21;
+            DROP TABLE coding_task_schedule_v21;
+            CREATE INDEX idx_coding_task_schedule_claim
+              ON coding_task_schedule(
+                status,available_at,lease_until,created_at,task_id
+              );
+          `);
+          current = 22;
         }
         if (current !== version.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
@@ -3679,7 +3712,7 @@ export class Registry {
              status='queued',attempt_count=0,lease_owner=NULL,lease_until=NULL,
              available_at=?,updated_at=?
            WHERE task_id=? AND installation_id=?
-             AND status IN ('failed','waiting','partial')`,
+             AND status IN ('failed','waiting')`,
         )
         .run(
           input.availableAt,
@@ -3808,7 +3841,7 @@ export class Registry {
 
   completeCodingTaskSchedule(
     taskId: string,
-    status: "completed" | "waiting" | "partial" | "failed" | "cancelled",
+    status: "completed" | "waiting" | "failed" | "cancelled",
     now: number,
   ): void {
     const changed = this.db
@@ -3833,7 +3866,7 @@ export class Registry {
              lease_until=CASE WHEN status IN ('queued','retry') THEN NULL ELSE lease_until END,
              updated_at=?
          WHERE task_id=? AND status IN (
-           'queued','retry','running','waiting','partial'
+           'queued','retry','running','waiting'
          )`,
       )
       .run(now, taskId);

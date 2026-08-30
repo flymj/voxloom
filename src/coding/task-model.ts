@@ -31,7 +31,6 @@ export type CodingTaskStatus =
   | "running"
   | "cancelling"
   | "waiting"
-  | "partial"
   | "completed"
   | "failed"
   | "cancelled";
