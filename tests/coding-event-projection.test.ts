@@ -309,6 +309,13 @@ describe("coding event projection", () => {
             deliveryId: acceptance.deliveryId,
             attemptNumber: 1,
             startedAt: 110,
+            capabilitySnapshot: {
+              nativeReply: false,
+              finalizedResultCard: true,
+              feedbackActions: true,
+              templateRevision: "template-v1",
+              templateDigest: "sha256:template",
+            },
           }, 110, "event-ack-requested"),
           event("event-ack-succeeded", "CodingDeliverySucceeded", {
             deliveryId: acceptance.deliveryId,

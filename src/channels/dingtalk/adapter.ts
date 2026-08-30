@@ -4,6 +4,7 @@ import {
   TOPIC_ROBOT,
   type DWClientDownStream,
 } from "dingtalk-stream";
+import { createHash } from "node:crypto";
 
 import type {
   AcceptInbound,
@@ -11,6 +12,7 @@ import type {
   ChannelAdapter,
   ChannelCapabilities,
   ChannelHealth,
+  FinalizedSend,
   MessageTarget,
   SendReceipt,
   StreamStart,
@@ -238,10 +240,18 @@ export class DingTalkAdapter implements ChannelAdapter {
 
   capabilities(connectionId: string): ChannelCapabilities {
     const connection = this.#connections.get(connectionId)?.connection;
+    const templateId = connection?.streamingCardTemplateId ?? null;
     return {
       reaction: (connection?.reactionEmoji?.trim() ?? "") !== "",
       streamingMessage: true,
       directSend: true,
+      nativeReply: false,
+      finalizedResultCard: templateId !== null,
+      feedbackActions: templateId !== null,
+      templateRevision: templateId,
+      templateDigest: templateId === null || connection === undefined
+        ? null
+        : templateDigest(templateId, connection.streamingCardContentKey),
     };
   }
 
@@ -358,6 +368,39 @@ export class DingTalkAdapter implements ChannelAdapter {
     }
   }
 
+  async sendFinalized(input: FinalizedSend): Promise<SendReceipt> {
+    const state = this.#activeState(input.target.connectionId);
+    if (state.connection.streamingCardTemplateId === null) {
+      const message = input.presentation.kind === "text"
+        ? { format: input.presentation.format, text: input.presentation.text }
+        : {
+            format: "markdown" as const,
+            text: `## ${input.presentation.title}\n\n${input.presentation.body}`,
+          };
+      return await this.send(input.target, message);
+    }
+    const accessToken = await this.#accessToken(input.target.connectionId, state);
+    try {
+      const providerMessageId = await this.#openApi.sendFinalizedCard({
+        accessToken,
+        robotCode: state.connection.robotCode,
+        conversationId: input.target.conversationId,
+        conversationKind: input.target.conversationKind,
+        senderId: input.target.senderId,
+        responseId: input.idempotencyKey,
+        templateId: state.connection.streamingCardTemplateId,
+        contentKey: state.connection.streamingCardContentKey,
+        presentation: input.presentation,
+      });
+      return { providerMessageId, mode: "proactive" };
+    } catch (error) {
+      throw new ChannelSendError(
+        error instanceof DingTalkDeliveryError ? error.classification : "transient",
+        this.#redactError(error, state, [accessToken]),
+      );
+    }
+  }
+
   #activeState(connectionId: string): ConnectionState {
     const state = this.#connections.get(connectionId);
     if (state === undefined) {
@@ -423,6 +466,10 @@ export class DingTalkAdapter implements ChannelAdapter {
       ...additional,
     ]);
   }
+}
+
+function templateDigest(templateId: string, contentKey: string): string {
+  return `sha256:${createHash("sha256").update(`${templateId}\0${contentKey}`).digest("hex")}`;
 }
 
 // Compile-time conformance check for the official SDK shape. Keeping this in

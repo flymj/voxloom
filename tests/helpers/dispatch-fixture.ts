@@ -8,6 +8,7 @@ import {
   type ChannelAdapter,
   type ChannelCapabilities,
   type ChannelHealth,
+  type FinalizedSend,
   type MessageTarget,
   type SendReceipt,
   type StreamStart,
@@ -176,7 +177,16 @@ export class FakeChannel implements ChannelAdapter {
   async disconnect(): Promise<void> {}
 
   capabilities(): ChannelCapabilities {
-    return { reaction: true, streamingMessage: true, directSend: true };
+    return {
+      reaction: true,
+      streamingMessage: true,
+      directSend: true,
+      nativeReply: true,
+      finalizedResultCard: true,
+      feedbackActions: true,
+      templateRevision: "fixture-v1",
+      templateDigest: "sha256:fixture",
+    };
   }
 
   async react(target: MessageTarget): Promise<void> {
@@ -221,6 +231,16 @@ export class FakeChannel implements ChannelAdapter {
       providerMessageId: `sent:${this.sent.length}`,
       mode: "proactive",
     };
+  }
+
+  async sendFinalized(input: FinalizedSend): Promise<SendReceipt> {
+    const message = input.presentation.kind === "text"
+      ? { text: input.presentation.text, format: input.presentation.format }
+      : {
+          text: `## ${input.presentation.title}\n\n${input.presentation.body}`,
+          format: "markdown" as const,
+        };
+    return await this.send(input.target, message);
   }
 }
 

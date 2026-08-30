@@ -49,6 +49,9 @@ function fakeOpenApi(): {
     async finishCard(input) {
       finishes.push(input);
     },
+    async sendFinalizedReply() {
+      return "om-finalized";
+    },
   };
   return { port, sends, creates, delivers, finishes };
 }

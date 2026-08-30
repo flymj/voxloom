@@ -7,6 +7,7 @@ import type {
   ChannelAdapter,
   ChannelCapabilities,
   ChannelHealth,
+  FinalizedSend,
   MessageTarget,
   SendReceipt,
   StreamStart,
@@ -71,7 +72,16 @@ class RecordingChannel implements ChannelAdapter {
     return { state: "ready", detail: "", updatedAt: 0 };
   }
   capabilities(): ChannelCapabilities {
-    return { reaction: true, streamingMessage: true, directSend: true };
+    return {
+      reaction: true,
+      streamingMessage: true,
+      directSend: true,
+      nativeReply: false,
+      finalizedResultCard: false,
+      feedbackActions: false,
+      templateRevision: null,
+      templateDigest: null,
+    };
   }
   async react(_target: MessageTarget): Promise<string> {
     this.order.push("react");
@@ -104,6 +114,9 @@ class RecordingChannel implements ChannelAdapter {
   }
   async send(_target: MessageTarget, _message: OutboundMessage): Promise<SendReceipt> {
     throw new Error("plain send is not used by StreamDelivery");
+  }
+  async sendFinalized(_input: FinalizedSend): Promise<SendReceipt> {
+    throw new Error("finalized send is not used by StreamDelivery");
   }
 }
 

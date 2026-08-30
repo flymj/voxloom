@@ -479,7 +479,7 @@ function applyDeliveryStarted(database: Database, event: DomainEventEnvelope): v
   const changed = database.query(
     `UPDATE coding_task_deliveries SET state='delivering',attempt_count=?,
        revision=revision+1,updated_at=?
-     WHERE delivery_id=? AND state IN ('pending','retry')`,
+     WHERE delivery_id=? AND state IN ('pending','retry','delivering')`,
   ).run(payload.attemptNumber, payload.startedAt, payload.deliveryId);
   if (Number(changed.changes) !== 1) {
     throw new Error("coding delivery start transition is invalid");
@@ -509,7 +509,7 @@ function applyDeliverySucceeded(database: Database, event: DomainEventEnvelope):
 
 function applyDeliveryFailed(database: Database, event: DomainEventEnvelope): void {
   const payload = objectPayload<CodingDeliveryFailedV1>(event);
-  const state = payload.classification === "permanent" ? "dead_letter" : "retry";
+  const state = payload.retryAt === null ? "dead_letter" : "retry";
   const changed = database.query(
     `UPDATE coding_task_deliveries SET state=?,last_error=?,revision=revision+1,
        updated_at=? WHERE delivery_id=? AND state='delivering'`,

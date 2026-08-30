@@ -220,6 +220,35 @@ test("classifies message-send failures as delivery errors", async () => {
   await expect(failure).rejects.toThrow("99991663");
 });
 
+test("replies to the original Feishu message with one finalized feedback card", async () => {
+  const { transport, requests } = fakeTransport({
+    "/open-apis/im/v1/messages/om-source/reply": {
+      payload: { code: 0, data: { message_id: "om-result" } },
+    },
+  });
+  const openApi = new FeishuOpenApi(transport);
+  const receipt = await openApi.sendFinalizedReply({
+    accessToken: "t-1",
+    replyToMessageId: "om-source",
+    idempotencyKey: "delivery-1",
+    presentation: {
+      kind: "result_card",
+      title: "代码分析完成",
+      body: "结论正文",
+      responseId: "feedback-1",
+      feedback: ["positive", "negative"],
+    },
+  });
+  expect(receipt).toBe("om-result");
+  expect(requests[0]?.url).toEndWith("/im/v1/messages/om-source/reply");
+  expect(requests[0]?.body).toMatchObject({
+    msg_type: "interactive",
+    uuid: "delivery-1",
+    reply_in_thread: false,
+  });
+  expect(String((requests[0]?.body as { content: string }).content)).toContain("positive");
+});
+
 test("drives a cardkit stream: create, deliver, update, finish", async () => {
   const { transport, requests } = fakeTransport({
     "/open-apis/cardkit/v1/cards": { payload: { code: 0, data: { card_id: "card-1" } } },
@@ -417,6 +446,7 @@ function fakeFeishuOpenApi(
     deliverCard: async () => "om-card",
     updateCardContent: async () => {},
     finishCard: async () => {},
+    sendFinalizedReply: async () => "om-finalized",
     ...overrides,
   };
 }
@@ -783,6 +813,33 @@ test("advertises capabilities from the connection configuration", async () => {
     reaction: true,
     streamingMessage: true,
     directSend: true,
+    nativeReply: true,
+    finalizedResultCard: true,
+    feedbackActions: true,
+    templateRevision: "cardkit",
+    templateDigest: expect.stringMatching(/^sha256:[0-9a-f]{64}$/),
   });
   expect(h.adapter.capabilities("unknown").reaction).toBe(false);
+});
+
+test("uses the native message reply surface for finalized results", async () => {
+  const replies: unknown[] = [];
+  const h = harness({
+    sendFinalizedReply: async (input) => {
+      replies.push(input);
+      return "om-finalized";
+    },
+  });
+  await h.adapter.connect(connection);
+  const receipt = await h.adapter.sendFinalized({
+    target,
+    idempotencyKey: "delivery-1",
+    replyToMessageId: "om-source",
+    presentation: { kind: "text", text: "收到", format: "text" },
+  });
+  expect(receipt).toEqual({ providerMessageId: "om-finalized", mode: "native_reply" });
+  expect(replies).toEqual([expect.objectContaining({
+    replyToMessageId: "om-source",
+    idempotencyKey: "delivery-1",
+  })]);
 });

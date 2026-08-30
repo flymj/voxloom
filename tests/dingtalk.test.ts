@@ -229,6 +229,7 @@ function fakeOpenApi(
     recallEmotion: async () => {},
     createStream: async () => {},
     updateStream: async () => {},
+    sendFinalizedCard: async (input) => input.responseId,
     ...overrides,
   };
 }
@@ -667,6 +668,44 @@ test("classifies an invalid proactive direct recipient as permanent", async () =
   expect(failure).toMatchObject({ classification: "permanent" });
 });
 
+test("creates one non-streaming finalized card with a stable provider identity", async () => {
+  const server = fakeTransport({
+    "/v1.0/card/instances": { payload: { success: true } },
+    "/v1.0/card/instances/deliver": {
+      payload: { success: true, result: [{ success: true }] },
+    },
+  });
+  const api = new DingTalkOpenApi(server.transport);
+  const receipt = await api.sendFinalizedCard({
+    accessToken: "access-token",
+    robotCode: "robot-1",
+    conversationId: "cid-group-1",
+    conversationKind: "group",
+    senderId: "staff-1",
+    responseId: "delivery-1",
+    templateId: "template-1",
+    contentKey: "content",
+    presentation: {
+      kind: "result_card",
+      title: "代码分析完成",
+      body: "结论正文",
+      responseId: "feedback-1",
+      feedback: ["positive", "negative"],
+    },
+  });
+  expect(receipt).toBe("delivery-1");
+  expect(server.requests[0]?.body).toMatchObject({
+    outTrackId: "delivery-1",
+    callbackType: "STREAM",
+    cardData: { cardParamMap: {
+      title: "代码分析完成",
+      content: "结论正文",
+      feedbackEnabled: "true",
+      flowStatus: "3",
+    } },
+  });
+});
+
 test("preserves permanent direct-send classification through the adapter", async () => {
   const client = new FakeStreamClient();
   const adapter = new DingTalkAdapter({
@@ -766,6 +805,11 @@ test("advertises lifecycle capabilities and shares one access token", async () =
     reaction: true,
     streamingMessage: true,
     directSend: true,
+    nativeReply: false,
+    finalizedResultCard: true,
+    feedbackActions: true,
+    templateRevision: "template-1",
+    templateDigest: expect.stringMatching(/^sha256:[0-9a-f]{64}$/),
   });
 
   const target = {
@@ -799,6 +843,50 @@ test("advertises lifecycle capabilities and shares one access token", async () =
 
   expect(operations).toEqual(["react", "remove", "start:direct", "update"]);
   expect(tokenRequests).toBe(1);
+});
+
+test("sends finalized results without opening or updating a stream", async () => {
+  const client = new FakeStreamClient();
+  const finalized: unknown[] = [];
+  let streamCalls = 0;
+  const adapter = new DingTalkAdapter({
+    credentials: {
+      getDingTalkSecret: () => ({ value: "client-secret", generation: 1 }),
+    },
+    acceptInbound: async () => ({ inboxId: "inbox", duplicate: false }),
+    openApi: fakeOpenApi({
+      sendFinalizedCard: async (input) => {
+        finalized.push(input);
+        return input.responseId;
+      },
+      createStream: async () => { streamCalls += 1; },
+      updateStream: async () => { streamCalls += 1; },
+    }),
+    clientFactory: () => client,
+    accessTokenFetcher: defaultTokenFetcher,
+  });
+  await adapter.connect({ ...connection, streamingCardTemplateId: "template-1" });
+  const receipt = await adapter.sendFinalized({
+    target: {
+      connectionId: "c1",
+      conversationId: "cid-group-1",
+      conversationKind: "group",
+      senderId: "staff-1",
+      inboundTransportEventId: "source-message-1",
+    },
+    idempotencyKey: "delivery-1",
+    replyToMessageId: "source-message-1",
+    presentation: {
+      kind: "result_card",
+      title: "代码分析完成",
+      body: "结论正文",
+      responseId: "feedback-1",
+      feedback: ["positive", "negative"],
+    },
+  });
+  expect(receipt).toEqual({ providerMessageId: "delivery-1", mode: "proactive" });
+  expect(finalized).toHaveLength(1);
+  expect(streamCalls).toBe(0);
 });
 
 test("does not advertise reactions without tenant emotion configuration", async () => {

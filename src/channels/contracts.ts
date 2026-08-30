@@ -26,6 +26,28 @@ export interface ChannelCapabilities {
   reaction: boolean;
   streamingMessage: boolean;
   directSend: boolean;
+  nativeReply: boolean;
+  finalizedResultCard: boolean;
+  feedbackActions: boolean;
+  templateRevision: string | null;
+  templateDigest: string | null;
+}
+
+export type FinalizedPresentation =
+  | { kind: "text"; text: string; format: "text" | "markdown" }
+  | {
+      kind: "result_card";
+      title: string;
+      body: string;
+      responseId: string;
+      feedback: readonly ["positive", "negative"];
+    };
+
+export interface FinalizedSend {
+  target: MessageTarget;
+  idempotencyKey: string;
+  replyToMessageId: string;
+  presentation: FinalizedPresentation;
 }
 
 export interface StreamStart {
@@ -59,7 +81,7 @@ export interface StreamedMessagePort {
 
 export interface SendReceipt {
   providerMessageId: string;
-  mode: "reply_capability" | "proactive";
+  mode: "reply_capability" | "native_reply" | "proactive";
 }
 
 export class ChannelSendError extends Error {
@@ -92,6 +114,7 @@ export interface ChannelAdapter extends StreamedMessagePort {
   connect(connection: ChannelConnection): Promise<void>;
   disconnect(connectionId: string): Promise<void>;
   send(target: MessageTarget, message: OutboundMessage): Promise<SendReceipt>;
+  sendFinalized(input: FinalizedSend): Promise<SendReceipt>;
   health(connectionId: string): ChannelHealth;
 }
 

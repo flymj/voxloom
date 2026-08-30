@@ -19,6 +19,7 @@ import { canonicalDigest, sha256Text } from "./canonical-digest.ts";
 import {
   createCodingTaskResult,
   resultId,
+  type CodingExecutionRun,
   type CodingTaskAttempt,
 } from "./task-attempt-model.ts";
 import { reduceCodingExecutorObservation } from "./task-result-reducer.ts";
@@ -237,6 +238,66 @@ export class CodingTaskExecutionCoordinator {
       }
       const current = store.getCodingTask(task.taskId);
       if (current === null) throw new Error(`coding task ${task.taskId} disappeared`);
+      if (
+        eventSourced &&
+        store.domainEvents().readAggregate("coding_attempt", durableAttempt.attemptId)
+          .at(-1)?.eventType !== "CodingRunTerminalObserved"
+      ) {
+        const permission = store.getCodingPermissionSnapshot(
+          durableAttempt.permissionSnapshotId,
+        );
+        const spec = store.getCodingTaskSpec(durableAttempt.taskSpecId);
+        if (permission === null || spec === null) {
+          throw new Error("coding executor terminal observation lost frozen authority");
+        }
+        const runtimeRunId = current.parentRuntimeRunId ||
+          `executor:${durableAttempt.attemptId}:${durableAttempt.revision}`;
+        const run: CodingExecutionRun = {
+          runId: `${durableAttempt.attemptId}:execution:1:parent:${sha256Text(runtimeRunId)}`,
+          attemptId: durableAttempt.attemptId,
+          generation: 1,
+          replacesRunId: null,
+          runtimeSessionId: current.runtimeSessionId || `executor:${durableAttempt.attemptId}`,
+          runtimeRunId,
+          role: "parent",
+          status: "running",
+          authorityDigest: permission.snapshotDigest,
+          effectiveInputDigest: spec.specDigest,
+          receipt: { synthesizedBy: "execution_coordinator" },
+          createdAt: current.startedAt ?? owned.updatedAt,
+          updatedAt: outcome.completedAt,
+          endedAt: null,
+        };
+        const commands = new CodingCommandService(store);
+        commands.startRun({
+          commandId: `coding-run-start:${run.runId}`,
+          correlationId: current.taskId,
+          actor: { kind: "executor", id: durableAttempt.executorIdentity || durableAttempt.executorKind },
+          run,
+        });
+        const terminalDigest = outcome.terminalDigest ?? canonicalDigest({
+          status: outcome.status,
+          resultText: outcome.resultText,
+          errorText: outcome.errorText,
+        });
+        commands.observeTerminal({
+          commandId: `executor-terminal:${durableAttempt.attemptId}:${run.runId}:${terminalDigest}`,
+          correlationId: current.taskId,
+          actor: { kind: "executor", id: durableAttempt.executorIdentity || durableAttempt.executorKind },
+          attemptId: durableAttempt.attemptId,
+          runId: run.runId,
+          status: outcome.status === "waiting"
+            ? "waiting_input"
+            : outcome.status === "failed"
+            ? "failed"
+            : outcome.status === "cancelled"
+            ? "cancelled"
+            : "succeeded",
+          terminalDigest,
+          observedAt: outcome.completedAt,
+        });
+        durableAttempt = store.getCodingTaskAttempt(durableAttempt.attemptId)!;
+      }
       const terminalDecision = eventSourced
         ? terminalDecisionFromOutcome(outcome)
         : null;

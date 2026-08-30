@@ -20,6 +20,7 @@ import type {
   ChannelAdapter,
   ChannelCapabilities,
   ChannelHealth,
+  FinalizedSend,
   MessageTarget,
   SendReceipt,
   StreamStart,
@@ -437,7 +438,16 @@ class DoctorChannel implements ChannelAdapter {
   async disconnect(): Promise<void> {}
 
   capabilities(): ChannelCapabilities {
-    return { reaction: true, streamingMessage: true, directSend: true };
+    return {
+      reaction: true,
+      streamingMessage: true,
+      directSend: true,
+      nativeReply: true,
+      finalizedResultCard: true,
+      feedbackActions: true,
+      templateRevision: "doctor-v1",
+      templateDigest: "sha256:doctor",
+    };
   }
 
   async react(target: MessageTarget): Promise<void> {
@@ -496,6 +506,16 @@ class DoctorChannel implements ChannelAdapter {
       providerMessageId: `doctor:${this.sent.length}`,
       mode: "proactive",
     };
+  }
+
+  async sendFinalized(input: FinalizedSend): Promise<SendReceipt> {
+    const message = input.presentation.kind === "text"
+      ? { text: input.presentation.text, format: input.presentation.format }
+      : {
+          text: `## ${input.presentation.title}\n\n${input.presentation.body}`,
+          format: "markdown" as const,
+        };
+    return await this.send(input.target, message);
   }
 }
 

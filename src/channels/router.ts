@@ -4,6 +4,7 @@ import type {
   ChannelAdapter,
   ChannelCapabilities,
   ChannelHealth,
+  FinalizedSend,
   MessageTarget,
   SendReceipt,
   StreamStart,
@@ -45,7 +46,16 @@ export class ChannelRouter implements ChannelAdapter {
     if (provider === undefined) {
       // Unknown connections advertise nothing; the dispatcher answers with
       // its setup hint instead of attempting deliveries that must fail.
-      return { reaction: false, streamingMessage: false, directSend: false };
+      return {
+        reaction: false,
+        streamingMessage: false,
+        directSend: false,
+        nativeReply: false,
+        finalizedResultCard: false,
+        feedbackActions: false,
+        templateRevision: null,
+        templateDigest: null,
+      };
     }
     return this.#adapters[provider].capabilities(connectionId);
   }
@@ -77,6 +87,10 @@ export class ChannelRouter implements ChannelAdapter {
     message: OutboundMessage,
   ): Promise<SendReceipt> {
     return await this.#adapter(target.connectionId).send(target, message);
+  }
+
+  async sendFinalized(input: FinalizedSend): Promise<SendReceipt> {
+    return await this.#adapter(input.target.connectionId).sendFinalized(input);
   }
 
   #adapter(connectionId: string): ChannelAdapter {

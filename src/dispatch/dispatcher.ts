@@ -31,11 +31,11 @@ import {
 } from "../knowledge/conversation-observer.ts";
 import { CodingTaskService } from "../coding/task-service.ts";
 import {
-  deliverCodingTaskDeliveryNow,
   deliverCodingTaskMessageNow,
   materializeCodingTaskCompletionEffects,
 } from "../coding/notification-service.ts";
 import { CodingTaskExecutionCoordinator } from "../coding/task-execution-coordinator.ts";
+import { CodingDeliveryCommandService } from "../coding/delivery-command-service.ts";
 import type { CodingTaskExecutor } from "../coding/task-scheduler.ts";
 import type { CodingTaskRecord } from "../coding/task-model.ts";
 import { IntakeRouter } from "./intake-router.ts";
@@ -641,19 +641,21 @@ export class Dispatcher {
                 .domainEvents()
                 .readAggregate("coding_task", route.task.taskId)
                 .some((event) => event.eventType === "CodingTaskAdmitted");
-              const attempt = taskStore.listCodingTaskAttempts(route.task.taskId)[0];
-              if (eventSourced && attempt !== undefined) {
-                await deliverCodingTaskDeliveryNow({
-                  registry: this.#registry,
-                  workspaces: this.#workspaces!,
-                  channels: this.#channels,
-                  deliveryId: `${attempt.attemptId}:delivery:acceptance`,
-                  workerId: this.#workerId,
-                  leaseMs: this.#leaseMs,
-                  maxAttempts: this.#maxAttempts,
-                  now,
-                  knownSecrets: this.#knownSecrets,
-                });
+              if (eventSourced) {
+                const attempt = taskStore.listCodingTaskAttempts(route.task.taskId)[0];
+                if (attempt !== undefined) {
+                  await new CodingDeliveryCommandService({
+                    registry: this.#registry,
+                    workspaces: this.#workspaces!,
+                    channels: this.#channels,
+                    workerId: this.#workerId,
+                    leaseMs: this.#leaseMs,
+                    maxAttempts: this.#maxAttempts,
+                  }).deliverNow(
+                    `${attempt.attemptId}:delivery:acceptance`,
+                    now,
+                  );
+                }
               } else {
                 await deliverCodingTaskMessageNow({
                   registry: this.#registry,

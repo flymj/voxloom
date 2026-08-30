@@ -270,6 +270,8 @@ test("capability routing admits coding-only work before acknowledging it", async
     "CodingAttemptCreated",
     "CodingAttemptQueued",
     "AcceptanceDeliveryRequested",
+    "CodingDeliveryStarted",
+    "CodingDeliverySucceeded",
   ]);
   expect(
     fixture.workspaceManager
@@ -908,25 +910,19 @@ test("direct background coding acceptance is one finalized reply without a strea
     leaseMs: 1_000,
     maxAttempts: 3,
   });
-  fixture.channel.removalFailuresRemaining = 1;
   await notification.tick(1_200);
 
-  expect(fixture.channel.updates).toHaveLength(1);
+  expect(fixture.channel.sent).toHaveLength(2);
+  expect(fixture.channel.sent[1]?.message.text).toContain("implemented and verified");
+  expect(fixture.channel.starts).toHaveLength(0);
+  expect(fixture.channel.updates).toHaveLength(0);
   expect(fixture.channel.removals).toHaveLength(0);
 
   await notification.tick(2_200);
 
-  expect(fixture.channel.starts).toHaveLength(1);
-  expect(fixture.channel.updates).toHaveLength(1);
-  expect(fixture.channel.updates[0]).toMatchObject({
-    streamId: fixture.channel.starts[0]?.streamId,
-    content: expect.stringContaining("implemented and verified"),
-    final: true,
-  });
+  expect(fixture.channel.sent).toHaveLength(2);
   expect(fixture.channel.removals).toHaveLength(0);
-  expect(fixture.registry.getMessageEffect(inboxId)).toMatchObject({
-    cardState: "finalized",
-  });
+  expect(fixture.registry.getMessageEffect(inboxId)).toBeNull();
 });
 
 test("a finalized background ACK does not depend on reaction state", async () => {

@@ -10,18 +10,11 @@ import type {
   CodingWaitingPrompt,
   LogicalCodingTask,
 } from "./task-attempt-model.ts";
+import type { FinalizedPresentation } from "../channels/contracts.ts";
 
 export type CodingChannel = "dingtalk" | "feishu";
 
-export type FinalizedCodingPresentation =
-  | { kind: "text"; text: string; format: "text" | "markdown" }
-  | {
-      kind: "result_card";
-      title: string;
-      body: string;
-      responseId: string;
-      feedback: ["positive", "negative"];
-    };
+export type FinalizedCodingPresentation = FinalizedPresentation;
 
 export interface CodingDeliveryRequestV1 {
   deliveryId: string;
@@ -102,6 +95,13 @@ export interface CodingDeliveryStartedV1 {
   deliveryId: string;
   attemptNumber: number;
   startedAt: number;
+  capabilitySnapshot: {
+    nativeReply: boolean;
+    finalizedResultCard: boolean;
+    feedbackActions: boolean;
+    templateRevision: string | null;
+    templateDigest: string | null;
+  };
 }
 
 export interface CodingDeliverySucceededV1 {

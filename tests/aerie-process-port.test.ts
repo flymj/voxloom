@@ -35,7 +35,27 @@ if (args.includes("stream")) {
     schema_version: "aerie.cli.output.v1",
     ok: true,
     type: "run.result",
-    data: { run_id: "run-1", session_id: "session-1", task_id: "task-1", status: "completed", exit_code: 0 },
+    data: {
+      run_id: "run-1",
+      session_id: "session-1",
+      task_id: "task-1",
+      status: "completed",
+      exit_code: 0,
+      coding_result: {
+        schemaVersion: "aerie.coding-result.v1",
+        runId: "run-1",
+        status: "completed",
+        summary: "分析完成",
+        details: "已完成用于验证接单与终态时序的分析。",
+        proposedQuality: "complete",
+        facts: [],
+        evidence: [],
+        artifacts: [],
+        gaps: [],
+        waitingQuestion: null,
+        error: null,
+      },
+    },
   }) + "\\n")
 } else if (args.includes("hang")) {
   setInterval(() => {}, 1000)

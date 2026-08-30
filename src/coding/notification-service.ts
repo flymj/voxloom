@@ -3,6 +3,8 @@ import { createHash } from "node:crypto";
 import {
   ChannelReactionError,
   ChannelSendError,
+  type ChannelCapabilities,
+  type FinalizedSend,
   type ChannelHealth,
   type MessageTarget,
   type SendReceipt,
@@ -35,6 +37,7 @@ import {
   DEFAULT_PUBLIC_PATH_POLICY,
   PublicPathPolicy,
 } from "../presentation/public-path-policy.ts";
+import { CodingDeliveryCommandService } from "./delivery-command-service.ts";
 
 const DEFAULT_POLL_MS = 250;
 
@@ -84,7 +87,8 @@ export interface NotificationChannelPort {
     reaction?: boolean;
     streamingMessage: boolean;
     directSend: boolean;
-  };
+  } | ChannelCapabilities;
+  sendFinalized?(input: FinalizedSend): Promise<SendReceipt>;
   react?(target: MessageTarget): Promise<string | void>;
   removeReaction?(target: MessageTarget, reactionReceipt?: string): Promise<void>;
   startStream?(input: StreamStart): Promise<void>;
@@ -228,6 +232,7 @@ export class CodingNotificationScheduler {
   #timer: ReturnType<typeof setInterval> | null = null;
   #queue: Promise<void> = Promise.resolve();
   #preferProtocol2 = true;
+  readonly #eventDelivery: CodingDeliveryCommandService | null;
 
   constructor(options: {
     registry: Registry;
@@ -260,6 +265,37 @@ export class CodingNotificationScheduler {
     this.#pollMs = pollMs;
     this.#now = options.now ?? Date.now;
     this.#knownSecrets = options.knownSecrets ?? (() => []);
+    this.#eventDelivery = options.channels.capabilities !== undefined &&
+        options.channels.sendFinalized !== undefined
+      ? new CodingDeliveryCommandService({
+          registry: options.registry,
+          workspaces: options.workspaces,
+          channels: {
+            health: (connectionId) => options.channels.health(connectionId),
+            capabilities: (connectionId) => {
+              const value = options.channels.capabilities!(connectionId);
+              return {
+                reaction: value.reaction === true,
+                streamingMessage: value.streamingMessage,
+                directSend: value.directSend,
+                nativeReply: "nativeReply" in value && value.nativeReply === true,
+                finalizedResultCard:
+                  "finalizedResultCard" in value && value.finalizedResultCard === true,
+                feedbackActions:
+                  "feedbackActions" in value && value.feedbackActions === true,
+                templateRevision:
+                  "templateRevision" in value ? value.templateRevision : null,
+                templateDigest: "templateDigest" in value ? value.templateDigest : null,
+              };
+            },
+            sendFinalized: async (input) =>
+              await options.channels.sendFinalized!(input),
+          },
+          workerId: options.workerId,
+          leaseMs: options.leaseMs,
+          maxAttempts: options.maxAttempts,
+        })
+      : null;
   }
 
   start(): void {
@@ -286,6 +322,7 @@ export class CodingNotificationScheduler {
   }
 
   async #tickOnce(now: number): Promise<void> {
+    if (await this.#eventDelivery?.tick(now)) return;
     if (await this.#tickCompletionDelivery(now)) return;
     const protocol2First = this.#preferProtocol2;
     this.#preferProtocol2 = !this.#preferProtocol2;
@@ -309,6 +346,13 @@ export class CodingNotificationScheduler {
       const installation = this.#registry.getInstallation(scheduled.installationId);
       if (installation === null) continue;
       const store = this.#workspaces.open(installation);
+      if (
+        store.domainEvents().readAggregate("coding_delivery", scheduled.deliveryId)
+          .some((event) =>
+            event.eventType === "AcceptanceDeliveryRequested" ||
+            event.eventType === "TerminalDeliveryRequested"
+          )
+      ) continue;
       const delivery = store.getCodingTaskDelivery(scheduled.deliveryId);
       if (delivery === null || delivery.kind === "acceptance") continue;
       const attempt = store.getCodingTaskAttempt(delivery.attemptId);
@@ -359,24 +403,42 @@ export class CodingNotificationScheduler {
   }
 
   async #tickDelivery(now: number): Promise<boolean> {
-    const delivery = this.#registry.claimCodingDelivery(
-      this.#workerId,
-      now,
-      this.#leaseMs,
-    );
-    if (delivery === null) return false;
-    await deliverClaimedCodingTaskDelivery({
-      registry: this.#registry,
-      workspaces: this.#workspaces,
-      channels: this.#channels,
-      schedule: delivery,
-      workerId: this.#workerId,
-      leaseMs: this.#leaseMs,
-      maxAttempts: this.#maxAttempts,
-      now,
-      knownSecrets: this.#knownSecrets,
-    });
-    return true;
+    for (const scheduled of this.#registry.listCodingDeliverySchedules()) {
+      if (
+        !["pending", "retry"].includes(scheduled.status) ||
+        scheduled.availableAt > now
+      ) continue;
+      const installation = this.#registry.getInstallation(scheduled.installationId);
+      if (installation === null) continue;
+      const store = this.#workspaces.open(installation);
+      if (
+        store.domainEvents().readAggregate("coding_delivery", scheduled.deliveryId)
+          .some((event) =>
+            event.eventType === "AcceptanceDeliveryRequested" ||
+            event.eventType === "TerminalDeliveryRequested"
+          )
+      ) continue;
+      const delivery = this.#registry.claimCodingDeliveryFor(
+        scheduled.deliveryId,
+        this.#workerId,
+        now,
+        this.#leaseMs,
+      );
+      if (delivery === null) continue;
+      await deliverClaimedCodingTaskDelivery({
+        registry: this.#registry,
+        workspaces: this.#workspaces,
+        channels: this.#channels,
+        schedule: delivery,
+        workerId: this.#workerId,
+        leaseMs: this.#leaseMs,
+        maxAttempts: this.#maxAttempts,
+        now,
+        knownSecrets: this.#knownSecrets,
+      });
+      return true;
+    }
+    return false;
   }
 
   async #tickProtocol2(now: number): Promise<boolean> {

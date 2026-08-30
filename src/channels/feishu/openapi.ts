@@ -1,4 +1,5 @@
 import type { OutboundMessage } from "../../domain.ts";
+import type { FinalizedPresentation } from "../contracts.ts";
 
 // The official @larksuiteoapi/node-sdk client would work for these calls,
 // but voxloom keeps the data plane on plain JSON-over-HTTPS so tests can
@@ -90,6 +91,13 @@ export interface FeishuCardFinish {
   operationId: string;
 }
 
+export interface FeishuFinalizedReply {
+  accessToken: string;
+  replyToMessageId: string;
+  idempotencyKey: string;
+  presentation: FinalizedPresentation;
+}
+
 export interface FeishuOpenApiPort {
   sendMessage(input: FeishuMessageSend): Promise<string>;
   addReaction(input: FeishuReactionAdd): Promise<string>;
@@ -99,6 +107,7 @@ export interface FeishuOpenApiPort {
   deliverCard(input: FeishuCardDeliver): Promise<string>;
   updateCardContent(input: FeishuCardContentUpdate): Promise<void>;
   finishCard(input: FeishuCardFinish): Promise<void>;
+  sendFinalizedReply(input: FeishuFinalizedReply): Promise<string>;
 }
 
 export class FeishuDeliveryError extends Error {
@@ -299,6 +308,41 @@ function messageBody(message: OutboundMessage): {
   return { msgType: "text", content: JSON.stringify({ text: message.text }) };
 }
 
+function finalizedBody(presentation: FinalizedPresentation): {
+  msgType: string;
+  content: string;
+} {
+  if (presentation.kind === "text") {
+    return messageBody({ text: presentation.text, format: presentation.format });
+  }
+  return {
+    msgType: "interactive",
+    content: JSON.stringify({
+      schema: "2.0",
+      config: { summary: { content: presentation.title } },
+      header: {
+        title: { tag: "plain_text", content: presentation.title },
+        template: "blue",
+      },
+      body: {
+        elements: [
+          { tag: "markdown", content: presentation.body },
+          { tag: "hr" },
+          {
+            tag: "column_set",
+            flex_mode: "none",
+            horizontal_spacing: "8px",
+            columns: [
+              feedbackColumn("👍", "positive", presentation.responseId),
+              feedbackColumn("👎", "negative", presentation.responseId),
+            ],
+          },
+        ],
+      },
+    }),
+  };
+}
+
 export class FeishuOpenApi implements FeishuOpenApiPort {
   readonly #transport: FeishuFetch;
 
@@ -346,6 +390,35 @@ export class FeishuOpenApi implements FeishuOpenApiPort {
       throw new FeishuDeliveryError(
         "transient",
         "Feishu message send returned no message id",
+      );
+    }
+    return messageId;
+  }
+
+  async sendFinalizedReply(input: FeishuFinalizedReply): Promise<string> {
+    const body = finalizedBody(input.presentation);
+    const response = await this.#request(
+      "POST",
+      `/im/v1/messages/${encodeURIComponent(input.replyToMessageId)}/reply`,
+      input.accessToken,
+      {
+        msg_type: body.msgType,
+        content: body.content,
+        uuid: input.idempotencyKey,
+        reply_in_thread: false,
+      },
+    );
+    if (response.status !== 200 || response.code !== 0) {
+      throw new FeishuDeliveryError(
+        "transient",
+        describeFailure("Feishu finalized reply", response),
+      );
+    }
+    const messageId = String(response.data.message_id ?? "").trim();
+    if (messageId === "") {
+      throw new FeishuDeliveryError(
+        "transient",
+        "Feishu finalized reply returned no message id",
       );
     }
     return messageId;

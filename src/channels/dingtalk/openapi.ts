@@ -1,4 +1,5 @@
 import type { OutboundMessage } from "../../domain.ts";
+import type { FinalizedPresentation } from "../contracts.ts";
 import {
   createDingTalkFetch,
   type DingTalkFetch,
@@ -63,6 +64,18 @@ export interface DingTalkStreamUpdate {
   error: boolean;
 }
 
+export interface DingTalkFinalizedCardSend {
+  accessToken: string;
+  robotCode: string;
+  conversationId: string;
+  conversationKind: "group" | "direct";
+  senderId: string;
+  responseId: string;
+  templateId: string;
+  contentKey: string;
+  presentation: FinalizedPresentation;
+}
+
 export interface DingTalkOpenApiPort {
   sendGroup(input: ProactiveGroupSend): Promise<string>;
   sendDirect(input: ProactiveDirectSend): Promise<string>;
@@ -70,6 +83,7 @@ export interface DingTalkOpenApiPort {
   recallEmotion(input: DingTalkReaction): Promise<void>;
   createStream(input: DingTalkStreamCreate): Promise<void>;
   updateStream(input: DingTalkStreamUpdate): Promise<void>;
+  sendFinalizedCard(input: DingTalkFinalizedCardSend): Promise<string>;
 }
 
 export class DingTalkDeliveryError extends Error {
@@ -369,6 +383,81 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
     if (settled.status !== 200 || settled.payload.success === false) {
       throw new Error(describeFailure("DingTalk streaming card finalization", settled));
     }
+  }
+
+  async sendFinalizedCard(input: DingTalkFinalizedCardSend): Promise<string> {
+    const group = input.conversationKind === "group";
+    const title = input.presentation.kind === "result_card"
+      ? input.presentation.title
+      : input.presentation.format === "text"
+      ? "任务已受理"
+      : "编程任务更新";
+    const body = input.presentation.kind === "result_card"
+      ? input.presentation.body
+      : input.presentation.text;
+    const feedbackEnabled = input.presentation.kind === "result_card" &&
+      input.presentation.feedback.length > 0;
+    const created = await this.#post("/v1.0/card/instances", input.accessToken, {
+      cardTemplateId: input.templateId,
+      outTrackId: input.responseId,
+      // Card callbacks support HTTP or STREAM. VoxLoom's connection already
+      // owns the Stream callback topic used by the feedback buttons.
+      callbackType: "STREAM",
+      cardData: {
+        cardParamMap: {
+          [input.contentKey]: body,
+          title,
+          feedbackEnabled: feedbackEnabled ? "true" : "false",
+          flowStatus: "3",
+          ...aiCardLayoutParams(input.contentKey),
+        },
+      },
+      imGroupOpenSpaceModel: { supportForward: true },
+      imRobotOpenSpaceModel: { supportForward: true },
+    });
+    if (created.status !== 200 || created.payload.success === false) {
+      throw new DingTalkDeliveryError(
+        "transient",
+        describeFailure("DingTalk finalized card creation", created),
+      );
+    }
+    const delivered = await this.#post(
+      "/v1.0/card/instances/deliver",
+      input.accessToken,
+      {
+        outTrackId: input.responseId,
+        userIdType: 1,
+        openSpaceId: group
+          ? `dtv1.card//IM_GROUP.${input.conversationId}`
+          : `dtv1.card//IM_ROBOT.${input.senderId}`,
+        ...(group
+          ? { imGroupOpenDeliverModel: { robotCode: input.robotCode } }
+          : {
+              imRobotOpenDeliverModel: {
+                spaceType: "IM_ROBOT",
+                robotCode: input.robotCode,
+              },
+            }),
+      },
+    );
+    const result = delivered.payload.result;
+    const deliveries = Array.isArray(result)
+      ? result
+      : isRecord(result) && Array.isArray(result.deliverResults)
+      ? result.deliverResults
+      : [];
+    if (
+      delivered.status !== 200 ||
+      delivered.payload.success === false ||
+      deliveries.length === 0 ||
+      deliveries.some((item) => isRecord(item) && item.success !== true)
+    ) {
+      throw new DingTalkDeliveryError(
+        "transient",
+        describeFailure("DingTalk finalized card delivery", delivered),
+      );
+    }
+    return input.responseId;
   }
 }
 

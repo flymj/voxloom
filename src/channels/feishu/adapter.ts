@@ -1,9 +1,12 @@
+import { createHash } from "node:crypto";
+
 import type {
   AcceptFeedback,
   AcceptInbound,
   ChannelAdapter,
   ChannelCapabilities,
   ChannelHealth,
+  FinalizedSend,
   MessageTarget,
   SendReceipt,
   StreamStart,
@@ -206,10 +209,18 @@ export class FeishuAdapter implements ChannelAdapter {
 
   capabilities(connectionId: string): ChannelCapabilities {
     const connection = this.#connections.get(connectionId)?.connection;
+    const templateId = connection?.streamingCardTemplateId ?? "feishu-inline-v1";
     return {
       reaction: (connection?.reactionEmoji?.trim() ?? "") !== "",
       streamingMessage: true,
       directSend: true,
+      nativeReply: connection !== undefined,
+      finalizedResultCard: connection !== undefined,
+      feedbackActions: connection !== undefined,
+      templateRevision: connection === undefined ? null : templateId,
+      templateDigest: connection === undefined
+        ? null
+        : templateDigest(templateId, connection.streamingCardContentKey),
     };
   }
 
@@ -405,6 +416,25 @@ export class FeishuAdapter implements ChannelAdapter {
     }
   }
 
+  async sendFinalized(input: FinalizedSend): Promise<SendReceipt> {
+    const state = this.#activeState(input.target.connectionId);
+    const accessToken = await this.#accessToken(input.target.connectionId, state);
+    try {
+      const providerMessageId = await this.#openApi.sendFinalizedReply({
+        accessToken,
+        replyToMessageId: input.replyToMessageId,
+        idempotencyKey: input.idempotencyKey,
+        presentation: input.presentation,
+      });
+      return { providerMessageId, mode: "native_reply" };
+    } catch (error) {
+      throw new ChannelSendError(
+        error instanceof FeishuDeliveryError ? error.classification : "transient",
+        this.#redactError(error, state, [accessToken]),
+      );
+    }
+  }
+
   #activeState(connectionId: string): ConnectionState {
     const state = this.#connections.get(connectionId);
     if (state === undefined) {
@@ -477,4 +507,8 @@ export class FeishuAdapter implements ChannelAdapter {
       ...additional,
     ]);
   }
+}
+
+function templateDigest(templateId: string, contentKey: string): string {
+  return `sha256:${createHash("sha256").update(`${templateId}\0${contentKey}`).digest("hex")}`;
 }

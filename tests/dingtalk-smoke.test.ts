@@ -43,6 +43,9 @@ function fakeOpenApi(): {
     async updateStream(input) {
       updates.push(input);
     },
+    async sendFinalizedCard(input) {
+      return input.responseId;
+    },
   };
   return { port, groups, directs, streams, updates };
 }
