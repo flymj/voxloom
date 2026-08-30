@@ -2274,6 +2274,72 @@ test("a usable executor partial completes the immutable attempt with gaps", asyn
   expect(store.getCodingTaskAttempt(attempt.attemptId)).toEqual(immutableAttempt);
 });
 
+test("explicit continue of a completed result queues a fresh permission snapshot", async () => {
+  const value = fixture("group-completed-continue-v2");
+  const service = new CodingTaskService(value.registry, value.workspaces);
+  const task = service.admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    acknowledgement: "收到，任务已进入后台。",
+    requiresWrite: false,
+    admittedAt: 20,
+  });
+  const scheduler = new CodingTaskScheduler({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    workerId: "scheduler-completed-continue-v2",
+    leaseMs: 1_000,
+    executor: {
+      async execute() {
+        return {
+          status: "partial",
+          resultText: "已有可引用结论，但证据仍有缺口。",
+          errorText: "source evidence unavailable",
+          publicSummary: "已有可引用结论，但证据仍有缺口。",
+          integrationState: "pending",
+          completedAt: 30,
+        };
+      },
+    },
+  });
+  await scheduler.tick(25);
+  await scheduler.stop();
+
+  const store = value.workspaces.open(value.installation);
+  const completed = store.getCodingTask(task.taskId)!;
+  const predecessor = store.getCodingTaskAttempt(
+    store.getLogicalCodingTask(task.taskId)!.latestAttemptId,
+  )!;
+  const continued = service.requestContinue({
+    installation: value.installation,
+    taskId: task.taskId,
+    expectedRevision: completed.revision,
+    expectedAttemptId: predecessor.attemptId,
+    expectedAttemptRevision: predecessor.revision,
+    now: 40,
+  });
+
+  expect(continued).toMatchObject({
+    status: "queued",
+    attemptNumber: 2,
+    continuesAttemptId: predecessor.attemptId,
+  });
+  expect(store.getCodingTaskAttempt(predecessor.attemptId)).toEqual(predecessor);
+  const next = store.getCodingTaskAttempt(continued.attemptId)!;
+  expect(next).toMatchObject({ status: "queued", continuesAttemptId: predecessor.attemptId });
+  expect(store.getCodingPermissionSnapshot(next.permissionSnapshotId)).toMatchObject({
+    attemptId: next.attemptId,
+    accessMode: "read_only",
+    authorizedAt: 40,
+  });
+  expect(value.registry.getCodingTaskSchedule(task.taskId)).toMatchObject({
+    status: "queued",
+    attemptCount: 0,
+  });
+});
+
 test("a write result without a code artifact completes with explicit closure gaps", async () => {
   const value = fixture("group-write-closure-gaps");
   const task = new CodingTaskService(value.registry, value.workspaces).admit({

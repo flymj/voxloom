@@ -3735,7 +3735,7 @@ export class Registry {
              status='queued',attempt_count=0,lease_owner=NULL,lease_until=NULL,
              available_at=?,updated_at=?
            WHERE task_id=? AND installation_id=?
-             AND status IN ('failed','waiting')`,
+             AND status IN ('failed','waiting','completed')`,
         )
         .run(
           input.availableAt,
@@ -3745,7 +3745,7 @@ export class Registry {
         );
       if (Number(changed.changes) !== 1) {
         throw new PersistenceConflictError(
-          `failed coding task ${input.taskId} is not retryable`,
+          `coding task ${input.taskId} is not retryable`,
         );
       }
       this.db
