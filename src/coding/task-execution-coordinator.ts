@@ -107,6 +107,37 @@ export class CodingTaskExecutionCoordinator {
       const currentSchedule = registry.getCodingAttemptSchedule(
         durableAttempt.attemptId,
       );
+      const currentRun = durableAttempt.currentRunId === null
+        ? null
+        : store.getCodingExecutionRun(durableAttempt.currentRunId);
+      if (
+        currentSchedule !== null &&
+        (currentSchedule.status === "completed" ||
+          currentSchedule.status === "failed" ||
+          currentSchedule.status === "cancelled") &&
+        currentRun !== null &&
+        currentRun.status !== "running"
+      ) {
+        // The event stream is authoritative. A crash or historical repair can
+        // leave the registry schedule terminal after the Run observation but
+        // before attempt reduction. Re-executing that immutable Run is unsafe;
+        // close the stranded attempt from its durable terminal receipt.
+        settleTerminalExecution({
+          registry,
+          workspaces,
+          store,
+          installation: input.installation,
+          task,
+          logicalTask,
+          attempt: durableAttempt,
+          status: currentRun.status === "cancelled" ? "cancelled" : "failed",
+          detail: currentRun.status === "cancelled"
+            ? "编程执行已取消。"
+            : "编程执行已经结束，但结果归约未完成；为避免重复执行，任务已按失败关闭。",
+          completedAt: now(),
+        });
+        return;
+      }
       if (
         currentSchedule?.leaseOwner !== input.workerId ||
         (currentSchedule.status !== "running" &&

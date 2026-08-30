@@ -19,7 +19,7 @@ import {
 } from "../src/coding/task-runner.ts";
 import { IntegrationCoordinator } from "../src/coding/integration-coordinator.ts";
 import { retainCodingTaskContext } from "../src/coding/task-context.ts";
-import { canonicalDigest } from "../src/coding/canonical-digest.ts";
+import { canonicalDigest, sha256Text } from "../src/coding/canonical-digest.ts";
 import {
   CodingNotificationScheduler,
   buildCodingAttemptCompletionDeliveries,
@@ -38,6 +38,7 @@ import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
 import { ACTIVATION_RESEND_REQUIRED } from "../src/runtime/coding-task-runtime.ts";
 import { createWaitingPromptAnchor } from "../src/coding/task-lineage.ts";
 import { CodingTaskOutboxReconciler } from "../src/coding/task-outbox-reconciler.ts";
+import { CodingCommandService } from "../src/coding/coding-command-service.ts";
 
 const roots: string[] = [];
 const registries: Registry[] = [];
@@ -1446,6 +1447,134 @@ test("background Aerie execution settles through the event stream before request
   expect(store.getCodingTaskDelivery(`${attempt.attemptId}:delivery:terminal`)).toMatchObject({
     state: "pending",
     terminalStatus: "completed",
+  });
+});
+
+test("a terminal Run closes a stranded attempt instead of reclaiming the task forever", async () => {
+  const value = fixture("group-terminal-run-recovery");
+  const admitted = new CodingTaskService(
+    value.registry,
+    value.workspaces,
+  ).admitForIntake({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    brief: {
+      schemaVersion: "voxloom.coding-task-brief.v1",
+      intention: "解释后台执行链路",
+      steps: ["阅读代码", "给出证据"],
+      deliverables: ["分析结论"],
+      source: "model",
+    },
+    backgroundAcknowledgement: "收到，已交给后台 Coding Agent 处理。",
+    workerId: "dispatcher-terminal-recovery",
+    leaseMs: 1_000,
+    requiresWrite: false,
+    admittedAt: 20,
+  });
+  const store = value.workspaces.open(value.installation);
+  const attemptId = `${admitted.task.taskId}:attempt:1`;
+  const attempt = store.getCodingTaskAttempt(attemptId)!;
+  const permission = store.getCodingPermissionSnapshot(attempt.permissionSnapshotId)!;
+  const spec = store.getCodingTaskSpec(attempt.taskSpecId)!;
+  const run = {
+    runId: `${attemptId}:execution:1:parent:${sha256Text("run-stranded")}`,
+    attemptId,
+    generation: 1,
+    replacesRunId: null,
+    runtimeSessionId: "session-stranded",
+    runtimeRunId: "run-stranded",
+    role: "parent" as const,
+    status: "running" as const,
+    authorityDigest: permission.snapshotDigest,
+    effectiveInputDigest: spec.specDigest,
+    receipt: {},
+    createdAt: 21,
+    updatedAt: 21,
+    endedAt: null,
+  };
+  const commands = new CodingCommandService(store);
+  commands.startRun({
+    commandId: `${run.runId}:start`,
+    correlationId: admitted.task.taskId,
+    actor: { kind: "executor", id: "aerie:test" },
+    run,
+  });
+  commands.observeTerminal({
+    commandId: `${run.runId}:terminal`,
+    correlationId: admitted.task.taskId,
+    actor: { kind: "executor", id: "aerie:test" },
+    attemptId,
+    runId: run.runId,
+    status: "failed",
+    terminalDigest: sha256Text("terminal-stranded"),
+    observedAt: 22,
+  });
+  const recoveredAt = Math.max(
+    admitted.schedule.availableAt,
+    admitted.attemptSchedule.availableAt,
+  ) + 1_000;
+  value.registry.claimCodingAttemptFor(attemptId, "stale-worker", recoveredAt, 100);
+  value.registry.completeCodingAttemptSchedule(attemptId, "failed", recoveredAt + 1);
+  expect(value.registry.getCodingTaskSchedule(admitted.task.taskId)).toMatchObject({
+    status: "queued",
+    availableAt: admitted.schedule.availableAt,
+    leaseOwner: null,
+    leaseUntil: null,
+  });
+
+  let executions = 0;
+  const workerId = "scheduler-terminal-recovery";
+  const claimed = value.registry.claimCodingTask(
+    workerId,
+    recoveredAt + 2,
+    1_000,
+  )!;
+  expect(claimed).toMatchObject({
+    taskId: admitted.task.taskId,
+    status: "running",
+    leaseOwner: workerId,
+  });
+  const coordinator = new CodingTaskExecutionCoordinator({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    executor: {
+      execute: async () => {
+        executions += 1;
+        throw new Error("terminal Run must not execute again");
+      },
+    },
+    now: () => recoveredAt + 2,
+  });
+
+  await coordinator.executeClaimed({
+    schedule: claimed,
+    installation: value.installation,
+    task: store.getCodingTask(admitted.task.taskId)!,
+    workerId,
+    leaseMs: 1_000,
+  });
+
+  expect(executions).toBe(0);
+  expect(store.getCodingTask(admitted.task.taskId)).toMatchObject({
+    status: "failed",
+    completedAt: recoveredAt + 2,
+  });
+  expect(store.getCodingTaskAttempt(attemptId)).toMatchObject({
+    status: "failed",
+    endedAt: recoveredAt + 2,
+  });
+  expect(store.getLogicalCodingTask(admitted.task.taskId)).toMatchObject({
+    status: "closed",
+    closedAt: recoveredAt + 2,
+  });
+  expect(value.registry.getCodingTaskSchedule(admitted.task.taskId)).toMatchObject({
+    status: "failed",
+  });
+  expect(store.getCodingTaskDelivery(`${attemptId}:delivery:terminal`)).toMatchObject({
+    state: "pending",
+    terminalStatus: "failed",
   });
 });
 
