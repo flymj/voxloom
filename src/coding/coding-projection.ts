@@ -31,6 +31,54 @@ function objectPayload<T>(event: DomainEventEnvelope): T {
   return event.payload as T;
 }
 
+function ensureDeferredCodingEvents(database: Database): void {
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS coding_projection_deferred_events(
+      event_id TEXT PRIMARY KEY,
+      aggregate_id TEXT NOT NULL,
+      global_position INTEGER NOT NULL,
+      envelope_json TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_coding_projection_deferred_attempt
+      ON coding_projection_deferred_events(aggregate_id,global_position);
+  `);
+}
+
+function deferCodingEvent(database: Database, event: DomainEventEnvelope): void {
+  ensureDeferredCodingEvents(database);
+  database.query(
+    `INSERT INTO coding_projection_deferred_events(
+       event_id,aggregate_id,global_position,envelope_json
+     ) VALUES(?,?,?,?) ON CONFLICT(event_id) DO NOTHING`,
+  ).run(
+    event.eventId,
+    event.aggregateId,
+    event.globalPosition,
+    JSON.stringify(event),
+  );
+}
+
+function drainDeferredAttemptEvents(database: Database, attemptId: string): void {
+  ensureDeferredCodingEvents(database);
+  const rows = database.query(
+    `SELECT event_id,envelope_json FROM coding_projection_deferred_events
+     WHERE aggregate_id=? ORDER BY global_position,event_id`,
+  ).all(attemptId) as Array<{ event_id: string; envelope_json: string }>;
+  for (const row of rows) {
+    const event = JSON.parse(row.envelope_json) as DomainEventEnvelope;
+    if (event.eventType === "CodingRunStarted") {
+      applyRunStarted(database, event);
+    } else if (event.eventType === "CodingRunTerminalObserved") {
+      applyRunTerminal(database, event);
+    } else {
+      throw new Error(`unsupported deferred coding event ${event.eventType}`);
+    }
+    database.query(
+      "DELETE FROM coding_projection_deferred_events WHERE event_id=?",
+    ).run(row.event_id);
+  }
+}
+
 function presentationText(presentation: FinalizedCodingPresentation): string {
   return presentation.kind === "text" ? presentation.text : presentation.body;
 }
@@ -44,6 +92,8 @@ function protocolThreeAttemptIds(database: Database): string[] {
 }
 
 function resetCodingProjection(database: Database): void {
+  ensureDeferredCodingEvents(database);
+  database.query("DELETE FROM coding_projection_deferred_events").run();
   const attempts = protocolThreeAttemptIds(database);
   database.exec(`
     DELETE FROM conversation_messages
@@ -266,6 +316,54 @@ function applyAttemptCreated(database: Database, event: DomainEventEnvelope): vo
   if (canonicalDigest(specWithoutDigest) !== taskSpec.specDigest) {
     throw new Error("coding task specification digest mismatch");
   }
+  const existing = database.query(
+    `SELECT attempt_id,task_id,attempt_number,continues_attempt_id,
+            task_spec_id,permission_snapshot_id
+     FROM coding_task_attempts WHERE attempt_id=?`,
+  ).get(attempt.attemptId) as {
+    attempt_id: string;
+    task_id: string;
+    attempt_number: number;
+    continues_attempt_id: string | null;
+    task_spec_id: string;
+    permission_snapshot_id: string;
+  } | null;
+  if (existing !== null) {
+    const permissionRow = database.query(
+      `SELECT snapshot_digest FROM coding_permission_snapshots
+       WHERE permission_snapshot_id=? AND attempt_id=?`,
+    ).get(attempt.permissionSnapshotId, attempt.attemptId) as {
+      snapshot_digest: string;
+    } | null;
+    const specRow = database.query(
+      `SELECT spec_digest FROM coding_task_specs
+       WHERE task_spec_id=? AND attempt_id=?`,
+    ).get(attempt.taskSpecId, attempt.attemptId) as { spec_digest: string } | null;
+    const inputRow = database.query(
+      `SELECT content_digest FROM coding_attempt_inputs
+       WHERE attempt_id=? AND ordinal=?`,
+    ).get(initialInput.attemptId, initialInput.ordinal) as {
+      content_digest: string;
+    } | null;
+    if (
+      existing.task_id !== attempt.taskId ||
+      existing.attempt_number !== attempt.attemptNumber ||
+      existing.continues_attempt_id !== attempt.continuesAttemptId ||
+      existing.task_spec_id !== attempt.taskSpecId ||
+      existing.permission_snapshot_id !== attempt.permissionSnapshotId ||
+      permissionRow?.snapshot_digest !== permissionSnapshot.snapshotDigest ||
+      specRow?.spec_digest !== taskSpec.specDigest ||
+      inputRow?.content_digest !== initialInput.contentDigest
+    ) {
+      throw new Error("late coding attempt repair differs from its durable projection");
+    }
+    database.query(
+      `UPDATE coding_tasks_v2 SET latest_attempt_id=?,status='open',closed_at=NULL
+       WHERE task_id=?`,
+    ).run(attempt.attemptId, attempt.taskId);
+    drainDeferredAttemptEvents(database, attempt.attemptId);
+    return;
+  }
   database.query(
     `INSERT INTO coding_task_attempts(
        attempt_id,task_id,attempt_number,continues_attempt_id,status,
@@ -347,6 +445,7 @@ function applyAttemptCreated(database: Database, event: DomainEventEnvelope): vo
   if (Number(taskUpdated.changes) !== 1) {
     throw new Error("coding attempt has no logical task");
   }
+  drainDeferredAttemptEvents(database, attempt.attemptId);
 }
 
 function applyAttemptQueued(database: Database, event: DomainEventEnvelope): void {
@@ -429,6 +528,13 @@ function applyWaitingReplyAccepted(
 
 function applyRunStarted(database: Database, event: DomainEventEnvelope): void {
   const { run } = objectPayload<CodingRunStartedV1>(event);
+  const attempt = database.query(
+    "SELECT attempt_id FROM coding_task_attempts WHERE attempt_id=?",
+  ).get(run.attemptId);
+  if (attempt === null) {
+    deferCodingEvent(database, event);
+    return;
+  }
   database.query(
     `INSERT INTO coding_execution_runs(
        run_id,attempt_id,generation,replaces_run_id,runtime_session_id,
@@ -461,6 +567,13 @@ function applyRunStarted(database: Database, event: DomainEventEnvelope): void {
 
 function applyRunTerminal(database: Database, event: DomainEventEnvelope): void {
   const payload = objectPayload<CodingRunTerminalObservedV1>(event);
+  const run = database.query(
+    "SELECT run_id FROM coding_execution_runs WHERE run_id=? AND attempt_id=?",
+  ).get(payload.runId, payload.attemptId);
+  if (run === null) {
+    deferCodingEvent(database, event);
+    return;
+  }
   const changed = database.query(
     `UPDATE coding_execution_runs SET status=?,receipt_json=?,updated_at=?,ended_at=?
      WHERE run_id=? AND attempt_id=?`,
@@ -607,6 +720,22 @@ function applyAttemptWaiting(database: Database, event: DomainEventEnvelope): vo
 
 function applyDeliveryRequested(database: Database, event: DomainEventEnvelope): void {
   const { delivery } = objectPayload<CodingDeliveryRequestedV1>(event);
+  const existing = database.query(
+    `SELECT attempt_id,content_digest FROM coding_task_deliveries
+     WHERE delivery_id=?`,
+  ).get(delivery.deliveryId) as {
+    attempt_id: string;
+    content_digest: string;
+  } | null;
+  if (existing !== null) {
+    if (
+      existing.attempt_id !== delivery.attemptId ||
+      existing.content_digest !== delivery.contentDigest
+    ) {
+      throw new Error("late coding delivery repair differs from its durable projection");
+    }
+    return;
+  }
   const target = database.query(
     `SELECT t.installation_id,t.conversation_kind FROM coding_task_attempts a
      JOIN coding_tasks_v2 t ON t.task_id=a.task_id WHERE a.attempt_id=?`,

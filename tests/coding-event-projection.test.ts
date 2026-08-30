@@ -19,6 +19,7 @@ import {
 import { canonicalDigest, sha256Text } from "../src/coding/canonical-digest.ts";
 import { WorkspaceStore } from "../src/workspaces/workspace-store.ts";
 import { IntakeDecisionCommandService } from "../src/intake/intake-events.ts";
+import { repairProjectionOnlyCodingContinuations } from "../src/coding/coding-event-repair.ts";
 
 const roots: string[] = [];
 
@@ -453,6 +454,176 @@ describe("coding event projection", () => {
       "unsupported coding event schema version",
     );
     expect(store.domainEvents().loadCheckpoint(codingEventProjector.name)).toBeNull();
+    store.close();
+  });
+
+  test("repairs a projection-only continuation after its run observations", async () => {
+    const { codingEventProjector, verifyCodingProjection } = await loadProjection();
+    const store = openStore();
+    const value = fixture(store.identity().installationId);
+    store.domainEvents().appendCommand({
+      commandId: "repair-admit",
+      correlationId: value.task.taskId,
+      appends: [
+        {
+          aggregateType: "coding_task",
+          aggregateId: value.task.taskId,
+          expectedSequence: 0,
+          events: [event("repair-task", "CodingTaskAdmitted", {
+            task: value.task,
+            protocolVersion: 3,
+            sourceTransportMessageId: "source-message-repair",
+            sourceMessageDigest: sha256Text("repair request"),
+          }, 100, null)],
+        },
+        {
+          aggregateType: "coding_attempt",
+          aggregateId: value.attempt.attemptId,
+          expectedSequence: 0,
+          events: [
+            event("repair-first-created", "CodingAttemptCreated", {
+              attempt: value.attempt,
+              permissionSnapshot: value.permission,
+              taskSpec: value.taskSpec,
+              initialInput: value.initialInput,
+              references: [],
+            }, 100, "repair-task"),
+            event("repair-first-queued", "CodingAttemptQueued", {
+              attemptId: value.attempt.attemptId,
+              availableAt: 100,
+            }, 100, "repair-first-created"),
+          ],
+        },
+      ],
+      result: { taskId: value.task.taskId },
+    });
+    store.projectionRunner().catchUp(codingEventProjector);
+    const firstRunning = store.transitionCodingTaskAttempt({
+      attemptId: value.attempt.attemptId,
+      expectedRevision: 1,
+      expectedStatus: "queued",
+      nextStatus: "running",
+      updatedAt: 120,
+      patch: { startedAt: 120 },
+    });
+    const firstFailed = store.finishCodingTaskAttempt({
+      attemptId: value.attempt.attemptId,
+      expectedRevision: firstRunning.revision,
+      expectedStatus: "running",
+      nextStatus: "failed",
+      endedAt: 130,
+    });
+    const secondAttemptId = `${value.task.taskId}:attempt:2`;
+    const permissionContent = {
+      ...value.permission,
+      permissionSnapshotId: permissionSnapshotId(secondAttemptId),
+      attemptId: secondAttemptId,
+      authorizedAt: 140,
+    };
+    const { snapshotDigest: _oldPermissionDigest, ...permissionWithoutDigest } =
+      permissionContent;
+    const secondPermission = {
+      ...permissionWithoutDigest,
+      snapshotDigest: canonicalDigest(permissionWithoutDigest),
+    };
+    const secondAttempt: CodingTaskAttempt = {
+      ...value.attempt,
+      attemptId: secondAttemptId,
+      attemptNumber: 2,
+      continuesAttemptId: value.attempt.attemptId,
+      taskSpecId: taskSpecId(secondAttemptId),
+      permissionSnapshotId: secondPermission.permissionSnapshotId,
+      queuedAt: 140,
+      updatedAt: 140,
+    };
+    const specContent = {
+      ...value.taskSpec,
+      taskSpecId: secondAttempt.taskSpecId,
+      attemptId: secondAttemptId,
+      permissionSnapshot: secondPermission,
+    };
+    const { specDigest: _oldSpecDigest, ...specWithoutDigest } = specContent;
+    const secondSpec = {
+      ...specWithoutDigest,
+      specDigest: canonicalDigest(specWithoutDigest),
+    };
+    const secondInput = {
+      ...value.initialInput,
+      attemptId: secondAttemptId,
+      createdAt: 140,
+    };
+    const acceptanceContent = "已创建新的编程任务尝试。";
+    store.admitCodingTaskContinuation({
+      taskId: value.task.taskId,
+      predecessorAttemptId: firstFailed.attemptId,
+      expectedPredecessorRevision: firstFailed.revision,
+      attempt: secondAttempt,
+      permission: secondPermission,
+      spec: secondSpec,
+      references: [],
+      initialInput: secondInput,
+      acceptanceDelivery: {
+        deliveryId: `${secondAttemptId}:delivery:acceptance`,
+        attemptId: secondAttemptId,
+        kind: "acceptance",
+        resultId: null,
+        terminalStatus: null,
+        state: "dead_letter",
+        content: acceptanceContent,
+        contentDigest: sha256Text(acceptanceContent),
+        providerReceipt: "",
+        attemptCount: 5,
+        lastError: "legacy delivery failed",
+        revision: 6,
+        createdAt: 140,
+        updatedAt: 145,
+      },
+      scheduleAvailableAt: 140,
+    });
+    const secondRun = {
+      ...value.run,
+      runId: `${secondAttemptId}:run:1`,
+      attemptId: secondAttemptId,
+      status: "running" as const,
+      authorityDigest: secondPermission.snapshotDigest,
+      createdAt: 150,
+      updatedAt: 150,
+    };
+    store.domainEvents().appendCommand({
+      commandId: "repair-orphan-run",
+      correlationId: value.task.taskId,
+      appends: [{
+        aggregateType: "coding_attempt",
+        aggregateId: secondAttemptId,
+        expectedSequence: 0,
+        events: [
+          event("repair-run-started", "CodingRunStarted", { run: secondRun }, 150, null),
+          event("repair-run-terminal", "CodingRunTerminalObserved", {
+            attemptId: secondAttemptId,
+            runId: secondRun.runId,
+            status: "failed",
+            terminalContentId: "repair-terminal",
+            terminalDigest: "sha256:repair-terminal",
+            observedAt: 160,
+          }, 160, "repair-run-started"),
+        ],
+      }],
+      result: { runId: secondRun.runId },
+    });
+
+    expect(repairProjectionOnlyCodingContinuations(store, "dingtalk")).toEqual([
+      expect.objectContaining({ attemptId: secondAttemptId }),
+    ]);
+    store.projectionRunner().rebuild(codingEventProjector);
+
+    expect(store.getCodingTaskAttempt(secondAttemptId)).toMatchObject({
+      status: "running",
+      currentRunId: secondRun.runId,
+    });
+    expect(store.getCodingExecutionRun(secondRun.runId)?.status).toBe("failed");
+    expect(store.getCodingTaskDelivery(`${secondAttemptId}:delivery:acceptance`))
+      .toMatchObject({ state: "pending", attemptCount: 0 });
+    expect(verifyCodingProjection(store).matches).toBeTrue();
     store.close();
   });
 

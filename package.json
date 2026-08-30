@@ -13,6 +13,7 @@
     "compile": "bun scripts/build.ts",
     "smoke:compiled": "bun scripts/smoke-compiled.ts",
     "coding:projection:verify": "bun scripts/coding-projection-verify.ts",
+    "coding:projection:repair": "bun scripts/coding-projection-repair.ts",
     "gate:coding:live": "bun scripts/live-coding-protocol-gate.ts",
     "gate:dingtalk:legacy": "bun scripts/live-dingtalk-gate.ts",
     "gate:live": "bun run gate:coding:live",

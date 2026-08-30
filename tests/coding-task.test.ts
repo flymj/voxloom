@@ -3308,6 +3308,7 @@ test("explicit retry creates a fresh immutable attempt and authority snapshot", 
     agent: value.agent,
     codingWorkspace: value.codingWorkspace,
     acknowledgement: "收到。",
+    eventSourced: true,
     admittedAt: 20,
   });
   const store = value.workspaces.open(value.installation);
@@ -3377,6 +3378,16 @@ test("explicit retry creates a fresh immutable attempt and authority snapshot", 
   expect(value.registry.getCodingAttemptSchedule(second.attemptId)).toMatchObject({
     status: "queued",
   });
+  expect(
+    store.domainEvents().readAggregate("coding_attempt", second.attemptId)
+      .map((event) => event.eventType),
+  ).toEqual(["CodingAttemptCreated", "CodingAttemptQueued"]);
+  expect(
+    store.domainEvents().readAggregate(
+      "coding_delivery",
+      `${second.attemptId}:delivery:acceptance`,
+    ).map((event) => event.eventType),
+  ).toEqual(["AcceptanceDeliveryRequested"]);
 });
 
 test("only a signed active waiting anchor appends input and resumes its attempt", () => {

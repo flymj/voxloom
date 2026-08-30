@@ -102,6 +102,12 @@ if test -d "${REMOTE_DATA_DIR}/workspaces"; then
     cp -a "\$workspace_db" "\$target_dir/"
   done < <(find "${REMOTE_DATA_DIR}/workspaces" -type f -name 'workspace.sqlite*' -print0)
 fi
+repair_report="\$(cd "${REMOTE_DIR}" && bunx bun@${BUN_VERSION} scripts/coding-projection-repair.ts --data-dir "${REMOTE_DATA_DIR}" --json)"
+printf '%s' "\$repair_report" | bunx bun@${BUN_VERSION} -e '
+  const report = JSON.parse(await Bun.stdin.text());
+  if (report.schemaVersion !== "voxloom.coding-projection-repair.v1") throw new Error("coding projection repair schema mismatch");
+  if (report.matches !== true) throw new Error("coding projection repair failed");
+'
 projection_report="\$(cd "${REMOTE_DIR}" && bunx bun@${BUN_VERSION} scripts/coding-projection-verify.ts --data-dir "${REMOTE_DATA_DIR}" --json)"
 printf '%s' "\$projection_report" | bunx bun@${BUN_VERSION} -e '
   const report = JSON.parse(await Bun.stdin.text());

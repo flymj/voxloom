@@ -36,11 +36,15 @@ import { ACTIVATION_RESEND_REQUIRED } from "../runtime/coding-task-runtime.ts";
 import { CodingTaskOutboxReconciler } from "./task-outbox-reconciler.ts";
 import { projectCodingTaskReference } from "../dispatch/task-admission-service.ts";
 import {
+  createContinuationAnchor,
   inspectWaitingPromptAnchor,
   verifyWaitingPromptAnchor,
 } from "./task-lineage.ts";
 import { CodingCommandService } from "./coding-command-service.ts";
-import type { CodingDeliveryRequestV1 } from "./coding-events.ts";
+import type {
+  CodingDeliveryRequestV1,
+  CodingTaskAdmittedV1,
+} from "./coding-events.ts";
 
 const EXPLICIT_PRIOR_RESULT_REFERENCE =
   /(?:刚才|前面|前序|之前(?:的)?(?:结果|分析|任务|代码)|上一个(?:结果|任务)|上述(?:结果|分析)|基于(?:刚才|前面|前序|之前|上述)|\b(?:previous|prior|earlier|above|last)\s+(?:result|analysis|task|answer)\b)/iu;
@@ -1724,34 +1728,86 @@ export class CodingTaskService {
       createdAt: input.now,
     };
     const acceptanceContent = "已创建新的编程任务尝试。";
-    const acceptanceDelivery: CodingAcceptanceDelivery = {
+    const admittedEvent = input.store.domainEvents()
+      .readAggregate("coding_task", input.legacyTask.taskId)
+      .find((event) => event.eventType === "CodingTaskAdmitted");
+    const admittedPayload = admittedEvent?.payload as
+      | CodingTaskAdmittedV1
+      | undefined;
+    if (admittedPayload === undefined) {
+      const legacyAcceptance: CodingAcceptanceDelivery = {
+        deliveryId: `${attempt.attemptId}:delivery:acceptance`,
+        attemptId: attempt.attemptId,
+        kind: "acceptance",
+        resultId: null,
+        terminalStatus: null,
+        state: "pending",
+        content: acceptanceContent,
+        contentDigest: sha256Text(acceptanceContent),
+        providerReceipt: "",
+        attemptCount: 0,
+        lastError: "",
+        revision: 1,
+        createdAt: input.now,
+        updatedAt: input.now,
+      };
+      return input.store.admitCodingTaskContinuation({
+        taskId: input.legacyTask.taskId,
+        predecessorAttemptId: input.predecessor.attemptId,
+        expectedPredecessorRevision: input.predecessor.revision,
+        attempt,
+        permission,
+        spec,
+        references: uniqueReferences,
+        initialInput,
+        acceptanceDelivery: legacyAcceptance,
+        scheduleAvailableAt: input.now,
+      }).attempt;
+    }
+    if (admittedPayload?.sourceTransportMessageId.trim() === "") {
+      throw new Error("coding task continuation has no source transport message");
+    }
+    const acceptanceDelivery: CodingDeliveryRequestV1 = {
       deliveryId: `${attempt.attemptId}:delivery:acceptance`,
       attemptId: attempt.attemptId,
-      kind: "acceptance",
       resultId: null,
       terminalStatus: null,
-      state: "pending",
-      content: acceptanceContent,
+      stage: "acceptance",
+      channel: input.installation.provider,
+      targetConversationId: input.legacyTask.conversationId,
+      sourceTransportMessageId: admittedPayload.sourceTransportMessageId,
+      providerIdempotencyKey: `${attempt.attemptId}:delivery:acceptance`,
+      presentation: {
+        kind: "text",
+        text: acceptanceContent,
+        format: "text",
+      },
       contentDigest: sha256Text(acceptanceContent),
-      providerReceipt: "",
-      attemptCount: 0,
-      lastError: "",
-      revision: 1,
       createdAt: input.now,
-      updatedAt: input.now,
     };
-    return input.store.admitCodingTaskContinuation({
+    const anchor = createContinuationAnchor({
       taskId: input.legacyTask.taskId,
-      predecessorAttemptId: input.predecessor.attemptId,
-      expectedPredecessorRevision: input.predecessor.revision,
+      attemptId: input.predecessor.attemptId,
+      expectedAttemptRevision: input.predecessor.revision,
+    }, previousPermission.snapshotDigest);
+    const result = new CodingCommandService(input.store).createContinuation({
+      commandId: `coding-continue:${attempt.attemptId}`,
+      correlationId: input.legacyTask.taskId,
+      actor: { kind: "user", id: input.legacyTask.actorId },
+      anchor,
       attempt,
-      permission,
-      spec,
+      permissionSnapshot: permission,
+      taskSpec: spec,
       references: uniqueReferences,
       initialInput,
       acceptanceDelivery,
-      scheduleAvailableAt: input.now,
-    }).attempt;
+      availableAt: input.now,
+    });
+    const created = input.store.getCodingTaskAttempt(result.result.attemptId);
+    if (created === null) {
+      throw new Error("coding task continuation projection is unavailable");
+    }
+    return created;
   }
 
   #materializeCompletion(

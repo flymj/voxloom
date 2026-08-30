@@ -14,6 +14,7 @@ export interface CodingProjectionVerification {
   shadowPosition: number;
   liveDigest: string;
   shadowDigest: string;
+  orphanExecutionEventCount: number;
   intakeProjection: {
     livePosition: number;
     shadowPosition: number;
@@ -97,6 +98,16 @@ export function verifyCodingProjection(
   source.projectionRunner().catchUp(codingEventProjector);
   const intakeLive = source.projectionRunner().catchUp(intakeEventProjector);
   const allEvents = readAllEvents(source);
+  const createdAttempts = new Set(
+    allEvents
+      .filter((event) => event.eventType === "CodingAttemptCreated")
+      .map((event) => event.aggregateId),
+  );
+  const orphanExecutionEventCount = allEvents.filter((event) =>
+    (event.eventType === "CodingRunStarted" ||
+      event.eventType === "CodingRunTerminalObserved") &&
+    !createdAttempts.has(event.aggregateId)
+  ).length;
   const livePosition = allEvents.at(-1)?.globalPosition ?? 0;
   const liveDigest = source.projectionDigest(codingEventProjector);
   const liveIntakeDigest = source.projectionDigest(intakeEventProjector);
@@ -126,6 +137,7 @@ export function verifyCodingProjection(
       shadowPosition: caughtUp.position,
       liveDigest,
       shadowDigest,
+      orphanExecutionEventCount,
       intakeProjection: {
         livePosition: intakeLive.position,
         shadowPosition: intakeCaughtUp.position,
@@ -133,7 +145,7 @@ export function verifyCodingProjection(
         shadowDigest: shadowIntakeDigest,
         matches: intakeMatches,
       },
-      matches: codingMatches && intakeMatches,
+      matches: codingMatches && intakeMatches && orphanExecutionEventCount === 0,
     };
   } finally {
     shadow?.close();
