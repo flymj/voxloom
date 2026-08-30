@@ -6,6 +6,7 @@ import { CodingTaskService } from "../src/coding/task-service.ts";
 import { WorkspaceKnowledgeContext } from "../src/knowledge/context.ts";
 import { DynamicKnowledgeService } from "../src/knowledge/dynamic-service.ts";
 import { tokenize } from "../src/knowledge/tokenizer.ts";
+import { RuntimeHostError } from "../src/runtime/runtime-host.ts";
 import type { WorkspaceStore } from "../src/workspaces/workspace-store.ts";
 import { makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
 
@@ -906,6 +907,216 @@ test("read-only coding task is delegated without giving the main Agent a reposit
     executorIdentity: "sha256:aerie-v1",
     authoritySnapshot: { requiresWrite: false },
   });
+});
+
+test("a repository-named implementation question becomes a background read-only task", async () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind(
+    "voxloom",
+    "Repository Expert",
+    "Answer from evidence",
+    { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+  );
+  fixture.runtime.intentPreview = {
+    selectedCapability: "assistant",
+    intent: "conversation",
+    workflow: "conversation",
+    confidence: 0.88,
+    requiresWrite: false,
+  };
+  fixture.acceptMention(
+    "voxloom",
+    "event-repository-question",
+    "voxloom现在对于编程任务是怎么处理的？",
+  );
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  expect(fixture.runtime.calls).toHaveLength(0);
+  expect(fixture.runtime.prepareCalls).toHaveLength(1);
+  expect(
+    fixture.workspaceManager.open(installation).listCodingTasks()[0],
+  ).toMatchObject({
+    executionMode: "background",
+    authoritySnapshot: { requiresWrite: false },
+  });
+});
+
+test("an English repository alias stays background even when the Agent defaults foreground", async () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind(
+    "flyclaw-runtime",
+    "Repository Expert",
+    "Answer from evidence",
+    {
+      capabilityPacks: ["assistant", "coding"],
+      codingWorkspace: true,
+      codingExecutionMode: "foreground",
+    },
+  );
+  fixture.runtime.intentPreview = {
+    selectedCapability: "assistant",
+    intent: "conversation",
+    workflow: "conversation",
+    confidence: 0.88,
+    requiresWrite: false,
+  };
+  fixture.acceptMention(
+    "flyclaw-runtime",
+    "event-english-repository-question",
+    "How does flyclaw implement coding tasks?",
+  );
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  expect(fixture.runtime.calls).toHaveLength(0);
+  expect(fixture.runtime.prepareCalls).toHaveLength(1);
+  expect(
+    fixture.workspaceManager.open(installation).listCodingTasks()[0],
+  ).toMatchObject({
+    executionMode: "background",
+    authoritySnapshot: { requiresWrite: false },
+  });
+});
+
+test("a generic repository-name token does not turn a knowledge question into coding", async () => {
+  const fixture = makeDispatchFixture();
+  fixture.bind(
+    "acme-runtime",
+    "Repository Expert",
+    "Answer from evidence",
+    { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+  );
+  fixture.runtime.intentPreview = {
+    selectedCapability: "assistant",
+    intent: "conversation",
+    workflow: "conversation",
+    confidence: 0.88,
+    requiresWrite: false,
+  };
+  fixture.acceptMention(
+    "acme-runtime",
+    "event-generic-runtime-question",
+    "JavaScript runtime 怎么工作？",
+  );
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  expect(fixture.runtime.calls).toHaveLength(1);
+  expect(fixture.runtime.prepareCalls).toHaveLength(0);
+});
+
+test("an English domain question naming the workspace remains conversation", async () => {
+  const fixture = makeDispatchFixture();
+  fixture.bind(
+    "flyclaw",
+    "Repository Expert",
+    "Answer from evidence",
+    { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+  );
+  fixture.runtime.intentPreview = {
+    selectedCapability: "assistant",
+    intent: "conversation",
+    workflow: "conversation",
+    confidence: 0.88,
+    requiresWrite: false,
+  };
+  fixture.acceptMention(
+    "flyclaw",
+    "event-english-domain-question",
+    "How does flyclaw compare financially?",
+  );
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  expect(fixture.runtime.calls).toHaveLength(1);
+  expect(fixture.runtime.prepareCalls).toHaveLength(0);
+});
+
+test("a short repository name routes only when its full display name is present", async () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind(
+    "go",
+    "Repository Expert",
+    "Answer from evidence",
+    { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+  );
+  fixture.runtime.intentPreview = {
+    selectedCapability: "assistant",
+    intent: "conversation",
+    workflow: "conversation",
+    confidence: 0.88,
+    requiresWrite: false,
+  };
+  fixture.acceptMention(
+    "go",
+    "event-short-full-name",
+    "How is the Go repository implementation organized?",
+  );
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  expect(fixture.runtime.calls).toHaveLength(0);
+  expect(fixture.runtime.prepareCalls).toHaveLength(1);
+  expect(
+    fixture.workspaceManager.open(installation).listCodingTasks()[0],
+  ).toMatchObject({ executionMode: "background" });
+});
+
+test("a deterministic Runtime contract error fails once and preserves diagnostics", async () => {
+  const fixture = makeDispatchFixture({ runtimeFailures: 1 });
+  const installation = fixture.bind(
+    "group-a",
+    "Assistant",
+    "Answer only",
+    { capabilityPacks: ["assistant"] },
+  );
+  fixture.runtime.runError = new RuntimeHostError(
+    "runtime_contract_invalid",
+    "Runtime returned an invalid capability_defaults projection",
+    false,
+  );
+  const inboxId = fixture.acceptMention(
+    "group-a",
+    "event-contract-error",
+    "继续刚才的问题",
+  );
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  expect(fixture.runtime.calls).toHaveLength(1);
+  expect(fixture.registry.getInbox(inboxId)).toMatchObject({
+    status: "completed",
+    attemptCount: 1,
+  });
+  expect(fixture.registry.getRun(inboxId)).toMatchObject({
+    status: "failed",
+    errorText: expect.stringContaining("capability_defaults"),
+  });
+  expect(
+    fixture.workspaceManager.open(installation).listRecentConversationMessages(5),
+  ).toHaveLength(1);
+});
+
+test("an untyped failure that resembles a Runtime code remains retryable", async () => {
+  const fixture = makeDispatchFixture({ runtimeFailures: 1 });
+  fixture.bind("group-a", "Assistant", "Answer only", {
+    capabilityPacks: ["assistant"],
+  });
+  fixture.runtime.runError = new Error("upstream invalid_request transport failure");
+  const inboxId = fixture.acceptMention(
+    "group-a",
+    "event-untyped-error",
+    "继续刚才的问题",
+  );
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  expect(fixture.registry.getInbox(inboxId)).toMatchObject({
+    status: "retry",
+    attemptCount: 1,
+  });
+  expect(fixture.registry.getRun(inboxId)).toBeNull();
 });
 
 test("repository inspection never falls back to a foreground Runtime code-evidence run", async () => {

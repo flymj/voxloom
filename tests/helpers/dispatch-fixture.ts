@@ -54,6 +54,7 @@ export class FakeRuntime {
   readonly cursors: number[] = [];
   readonly submittedCorrelations = new Set<string>();
   readonly runGates = new Map<string, Promise<void>>();
+  runError: Error = new Error("fixture Runtime failure");
 
   constructor(private failuresRemaining = 0) {}
 
@@ -116,7 +117,7 @@ export class FakeRuntime {
     this.submittedCorrelations.add(input.correlationId);
     if (this.failuresRemaining > 0) {
       this.failuresRemaining -= 1;
-      throw new Error("fixture Runtime failure");
+      throw this.runError;
     }
     await this.runGates.get(input.message);
     const events = [

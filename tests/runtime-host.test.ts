@@ -16,6 +16,7 @@ import { resolvePaths } from "../src/config/paths.ts";
 import {
   mapRuntimeRunStatus,
   RuntimeHost,
+  RuntimeHostError,
   type GenericRunInput,
   type RuntimeRunOptions,
   type RuntimeOutputEvent,
@@ -80,6 +81,41 @@ test("coding task preparation uses a read-only bounded Runtime envelope", async 
   expect(calls[0]?.repositoryRoot).toBeUndefined();
   expect(calls[0]?.instructions).toHaveLength(1);
   expect(calls[0]?.instructions[0]).not.toContain("Build and verify");
+});
+
+test("invalid Runtime projections carry a deterministic structured error", async () => {
+  const host = Object.create(RuntimeHost.prototype) as RuntimeHost;
+  Object.defineProperty(host, "run", {
+    value: async () => ({
+      correlationId: "prepare:invalid",
+      runtimeSessionId: "session-invalid",
+      runtimeRunId: "run-invalid",
+      status: "completed" as const,
+      resultText: "[]",
+      errorText: "",
+    }),
+  });
+
+  let caught: unknown = null;
+  try {
+    await host.prepareCodingTask({
+      correlationId: "prepare:invalid",
+      sessionScopeId: "coding-task-prepare:invalid",
+      workspaceId: "workspace-1",
+      instructionRevision: 1,
+      modelId: "fixture:model",
+      workspaceDisplayName: "VoxLoom",
+      message: "解释实现",
+    });
+  } catch (error) {
+    caught = error;
+  }
+
+  expect(caught).toBeInstanceOf(RuntimeHostError);
+  expect(caught).toMatchObject({
+    code: "runtime_contract_invalid",
+    retryable: false,
+  });
 });
 
 const processLifetimeRoots: string[] = [];

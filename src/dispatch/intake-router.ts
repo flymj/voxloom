@@ -3,7 +3,10 @@ import type {
   CodingWorkspaceDefinition,
   ConversationInstallation,
 } from "../domain.ts";
-import type { IntentPreview } from "../runtime/runtime-host.ts";
+import {
+  RuntimeHostError,
+  type IntentPreview,
+} from "../runtime/runtime-host.ts";
 import type {
   CodingTaskScheduleRecord,
   InboxRecord,
@@ -28,6 +31,52 @@ const CODING_WORKSPACE_UNAVAILABLE =
 const CODING_INTENT_CONFIDENCE_THRESHOLD = 0.8;
 const CODING_INTENT_CLARIFICATION =
   "我还不能确定你的意思。请确认一下：是否需要我检查并修改代码仓库？如果是，也请补充期望结果。";
+const REPOSITORY_INQUIRY_MARKERS =
+  /(?:源码|代码|仓库|实现|架构|设计|模块|调用链|数据流|怎么(?:处理|实现|工作)|如何(?:处理|实现|工作)|\b(?:source|code|repository|repo|implementation|architecture|design|module|call\s*chain|data\s*flow)\b|\b(?:implement(?:ation|ed|ing|s)?|architect(?:ure|ed|ural)?|handle(?:d|s|ing)?|process(?:ed|es|ing)?|work(?:ed|s|ing)?)\b)/iu;
+const GENERIC_WORKSPACE_WORDS = new Set([
+  "code",
+  "project",
+  "repository",
+  "repo",
+  "runtime",
+  "server",
+  "service",
+  "system",
+  "core",
+  "app",
+  "web",
+  "agent",
+  "the",
+  "workspace",
+  "代码",
+  "仓库",
+  "项目",
+  "工作区",
+]);
+
+function normalizedReference(value: string): string {
+  return value.normalize("NFKC").toLocaleLowerCase().replace(/\s+/gu, "");
+}
+
+function asksAboutBoundRepository(message: string, displayName: string): boolean {
+  if (!REPOSITORY_INQUIRY_MARKERS.test(message)) return false;
+  const normalizedMessage = normalizedReference(message);
+  const baseName = displayName.trim().replace(
+    /\s+(?:code|project|repository|repo|workspace|代码|仓库|项目|工作区)$/iu,
+    "",
+  );
+  const distinctiveTokens = baseName
+    .split(/[\s/\\:：·|()[\]{}._-]+/gu)
+    .map((value) => normalizedReference(value))
+    .filter((value) => value.length >= 3 && !GENERIC_WORKSPACE_WORDS.has(value));
+  const names = [
+    normalizedReference(displayName),
+    normalizedReference(baseName),
+    distinctiveTokens[0] ?? "",
+  ]
+    .filter((value) => value.length >= 3 && !GENERIC_WORKSPACE_WORDS.has(value));
+  return names.some((name) => normalizedMessage.includes(name));
+}
 
 export interface IntentPreviewPort {
   resolveIntent(input: {
@@ -131,23 +180,43 @@ export class IntakeRouter {
       preview.correlationId !== inbox.inboxId ||
       (preview.selectedCapability === "assistant" && preview.requiresWrite)
     ) {
-      throw new Error("Runtime returned an inconsistent intent preview");
-    }
-    if (preview.selectedCapability === "assistant") {
-      return assistant
-        ? { kind: "assistant" }
-        : { kind: "refusal", message: CODING_ONLY_CLARIFICATION };
-    }
-    if (preview.confidence < CODING_INTENT_CONFIDENCE_THRESHOLD) {
-      return { kind: "clarification", message: CODING_INTENT_CLARIFICATION };
-    }
-    if (!coding) {
-      throw new Error("Runtime selected a capability the Agent does not grant");
+      throw new RuntimeHostError(
+        "runtime_contract_invalid",
+        "Runtime returned an inconsistent intent preview",
+        false,
+      );
     }
     const codingWorkspace =
       installation.codingWorkspaceId === null
         ? null
         : this.registry.getCodingWorkspace(installation.codingWorkspaceId);
+    const repositoryQuestion =
+      preview.selectedCapability === "assistant" &&
+      coding &&
+      codingWorkspace !== null &&
+      codingWorkspace.enabled &&
+      asksAboutBoundRepository(inbox.event.text, codingWorkspace.displayName);
+    const effectivePreview = repositoryQuestion
+      ? {
+          ...preview,
+          selectedCapability: "coding" as const,
+          intent: "inspect bound repository implementation",
+          workflow: "plan",
+          confidence: 1,
+          requiresWrite: false,
+        }
+      : preview;
+    if (effectivePreview.selectedCapability === "assistant") {
+      return assistant
+        ? { kind: "assistant" }
+        : { kind: "refusal", message: CODING_ONLY_CLARIFICATION };
+    }
+    if (effectivePreview.confidence < CODING_INTENT_CONFIDENCE_THRESHOLD) {
+      return { kind: "clarification", message: CODING_INTENT_CLARIFICATION };
+    }
+    if (!coding) {
+      throw new Error("Runtime selected a capability the Agent does not grant");
+    }
     if (codingWorkspace === null || !codingWorkspace.enabled) {
       return { kind: "refusal", message: CODING_WORKSPACE_UNAVAILABLE };
     }
@@ -184,19 +253,22 @@ export class IntakeRouter {
       preparation.brief,
       inbox.event.conversationKind,
     );
+    const taskAgent = repositoryQuestion && agent.codingExecutionMode === "foreground"
+      ? { ...agent, codingExecutionMode: "background" as const }
+      : agent;
     let admitted = this.codingTasks.admitForIntake({
       installation,
       inbox,
-      agent,
+      agent: taskAgent,
       codingWorkspace,
       brief: preparation.brief,
       backgroundAcknowledgement: acknowledgement,
       workerId: this.worker.workerId,
       leaseMs: this.worker.leaseMs,
-      requiresWrite: preview.requiresWrite,
+      requiresWrite: effectivePreview.requiresWrite,
       admittedAt: now,
     });
-    let message = agent.codingExecutionMode === "foreground"
+    let message = taskAgent.codingExecutionMode === "foreground"
       ? renderCodingTaskForegroundPreamble(preparation.brief)
       : acknowledgement;
     if (admitted.disposition === "foreground_deferred") {

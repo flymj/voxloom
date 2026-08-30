@@ -5,11 +5,12 @@ import {
   type OutboundMessage,
   type RunReceipt,
 } from "../domain.ts";
-import type {
-  GenericRunInput,
-  IntentPreview,
-  RuntimeRunOptions,
-  RuntimeRunResult,
+import {
+  RuntimeHostError,
+  type GenericRunInput,
+  type IntentPreview,
+  type RuntimeRunOptions,
+  type RuntimeRunResult,
 } from "../runtime/runtime-host.ts";
 import {
   type CodingTaskScheduleRecord,
@@ -106,6 +107,13 @@ function errorText(error: unknown): string {
 
 function retryDelay(attemptCount: number): number {
   return Math.min(60_000, 1_000 * 2 ** Math.max(0, attemptCount - 1));
+}
+
+function retryableInboxError(error: unknown): boolean {
+  // The outer dispatch catch also receives channel, storage, and presentation
+  // errors. Only the Runtime adapter may declare one of its own failures
+  // deterministic; every unrelated failure keeps the normal retry policy.
+  return !(error instanceof RuntimeHostError && !error.retryable);
 }
 
 function outboundBody(run: RunReceipt): OutboundMessage {
@@ -748,7 +756,7 @@ export class Dispatcher {
         );
         return;
       }
-      if (inbox.attemptCount >= this.#maxAttempts) {
+      if (!retryableInboxError(error) || inbox.attemptCount >= this.#maxAttempts) {
         const terminal = this.#terminalFailure(inbox, error);
         let presented = false;
         const connection = this.#registry.getConnection(event.connectionId);
@@ -944,6 +952,9 @@ export class Dispatcher {
     }
     const existing = this.#registry.getRun(inbox.inboxId);
     if (existing !== null) return existing;
+    const diagnostic = this.#pathPolicyForInbox(inbox)
+      .sanitize(errorText(error))
+      .slice(0, 2_000);
     return this.#registry.recordRun({
       inboxId: inbox.inboxId,
       installationId: installation.installationId,
@@ -951,7 +962,7 @@ export class Dispatcher {
       runtimeRunId: `unavailable:${inbox.inboxId}`,
       status: "failed",
       resultText: "",
-      errorText: "Runtime execution failed after retries",
+      errorText: diagnostic || "Runtime execution failed after retries",
     });
   }
 

@@ -135,29 +135,46 @@ export interface RuntimeIdentity {
   dataIdentity: string;
 }
 
+export class RuntimeHostError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+    readonly retryable: boolean,
+  ) {
+    super(message);
+    this.name = "RuntimeHostError";
+  }
+}
+
+function runtimeContractError(message: string): RuntimeHostError {
+  return new RuntimeHostError("runtime_contract_invalid", message, false);
+}
+
 function record(value: unknown, label: string): Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    throw new Error(`Runtime returned an invalid ${label}`);
+    throw runtimeContractError(`Runtime returned an invalid ${label}`);
   }
   return value as Record<string, unknown>;
 }
 
 function requiredText(value: unknown, label: string): string {
   const result = String(value ?? "").trim();
-  if (result === "") throw new Error(`Runtime response is missing ${label}`);
+  if (result === "") {
+    throw runtimeContractError(`Runtime response is missing ${label}`);
+  }
   return result;
 }
 
 function requiredInteger(value: unknown, label: string): number {
   if (typeof value !== "number" || !Number.isInteger(value)) {
-    throw new Error(`Runtime returned an invalid ${label}`);
+    throw runtimeContractError(`Runtime returned an invalid ${label}`);
   }
   return value;
 }
 
 function requiredNumber(value: unknown, label: string): number {
   if (typeof value !== "number" || !Number.isFinite(value)) {
-    throw new Error(`Runtime returned an invalid ${label}`);
+    throw runtimeContractError(`Runtime returned an invalid ${label}`);
   }
   return value;
 }
@@ -175,7 +192,7 @@ function projectOutputEvent(event: Record<string, unknown>): RuntimeOutputEvent 
       return { ...base, kind: "started" };
     case "run.output.delta": {
       if (typeof data.delta !== "string" || data.delta === "") {
-        throw new Error("Runtime returned an invalid output delta");
+        throw runtimeContractError("Runtime returned an invalid output delta");
       }
       return { ...base, kind: "delta", delta: data.delta };
     }
@@ -188,7 +205,9 @@ function projectOutputEvent(event: Record<string, unknown>): RuntimeOutputEvent 
     case "run.output.accepted":
       return { ...base, kind: "accepted" };
     default:
-      throw new Error(`Runtime returned an unsupported public output event: ${type}`);
+      throw runtimeContractError(
+        `Runtime returned an unsupported public output event: ${type}`,
+      );
   }
 }
 
@@ -206,11 +225,53 @@ function safeSegment(value: string, label: string): string {
   return normalized;
 }
 
-function rpcError(response: RpcResponse, method: string): Error {
+const NON_RETRYABLE_RUNTIME_RPC_CODES = new Set([
+  "protocol_incompatible",
+  "invalid_request",
+  "intent_request_invalid",
+  "submission_idempotency_conflict",
+  "execution_authority_mismatch",
+]);
+const RUNTIME_VALIDATION_ISSUE_CODES = new Set([
+  "invalid_type",
+  "invalid_literal",
+  "unrecognized_keys",
+  "invalid_union",
+  "invalid_enum_value",
+  "invalid_arguments",
+  "invalid_return_type",
+  "invalid_date",
+  "invalid_string",
+  "too_small",
+  "too_big",
+  "custom",
+]);
+
+function hasRuntimeValidationIssues(message: string): boolean {
+  try {
+    const issues = JSON.parse(message) as unknown;
+    return Array.isArray(issues) && issues.some((issue) =>
+      typeof issue === "object" &&
+      issue !== null &&
+      RUNTIME_VALIDATION_ISSUE_CODES.has(
+        String((issue as Record<string, unknown>).code ?? ""),
+      )
+    );
+  } catch {
+    return false;
+  }
+}
+
+function rpcError(response: RpcResponse, method: string): RuntimeHostError {
   const error = record(response.payload.error ?? {}, `${method} error`);
-  const code = String(error.code ?? "runtime_error");
+  const wireCode = String(error.code ?? "runtime_error");
   const message = String(error.message ?? `${method} failed`);
-  return new Error(`${method} failed (${code}): ${message}`);
+  const validationFailure = hasRuntimeValidationIssues(message);
+  return new RuntimeHostError(
+    validationFailure ? "runtime_contract_invalid" : wireCode,
+    `${method} failed (${wireCode}): ${message}`,
+    !validationFailure && !NON_RETRYABLE_RUNTIME_RPC_CODES.has(wireCode),
+  );
 }
 
 function digest(value: string): string {
@@ -346,7 +407,9 @@ export class RuntimeHost implements CodingRuntimePort {
       const envelope = record(event, "run event");
       const sequence = requiredInteger(envelope.sequence, "run event sequence");
       if (sequence <= lastSequence) {
-        throw new Error("Runtime returned a non-monotonic run event sequence");
+        throw runtimeContractError(
+          "Runtime returned a non-monotonic run event sequence",
+        );
       }
       lastSequence = sequence;
       const output = projectOutputEvent(envelope);
@@ -390,7 +453,9 @@ export class RuntimeHost implements CodingRuntimePort {
     const workflow = requiredText(decision.workflow, "intent workflow");
     const confidence = requiredNumber(decision.confidence, "intent confidence");
     if (typeof decision.requires_write !== "boolean") {
-      throw new Error("Runtime returned an invalid intent requires_write");
+      throw runtimeContractError(
+        "Runtime returned an invalid intent requires_write",
+      );
     }
     return {
       correlationId,
@@ -439,7 +504,9 @@ export class RuntimeHost implements CodingRuntimePort {
     }
     const parsed = JSON.parse(result.resultText) as unknown;
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-      throw new Error("Runtime returned an invalid coding task preparation");
+      throw runtimeContractError(
+        "Runtime returned an invalid coding task preparation",
+      );
     }
     return parsed as CodingTaskPreparation;
   }
@@ -506,7 +573,7 @@ export class RuntimeHost implements CodingRuntimePort {
     });
     const rawChildren = childrenResult.children;
     if (!Array.isArray(rawChildren)) {
-      throw new Error("Runtime returned an invalid coding child list");
+      throw runtimeContractError("Runtime returned an invalid coding child list");
     }
     const childRuns: CodingRuntimeChild[] = rawChildren.map((value) => {
       const child = record(value, "coding child");
@@ -651,7 +718,7 @@ export class RuntimeHost implements CodingRuntimePort {
       !Array.isArray(capabilityDefaults) ||
       JSON.stringify(capabilityDefaults) !== JSON.stringify(expectedDefaults)
     ) {
-      throw new Error(
+      throw runtimeContractError(
         `Runtime created a session with unexpected capabilities: ${JSON.stringify(capabilityDefaults)}`,
       );
     }
