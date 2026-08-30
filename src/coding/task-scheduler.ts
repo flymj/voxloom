@@ -136,10 +136,19 @@ export class CodingTaskScheduler {
       this.#registry.retryCodingTaskSchedule(schedule.taskId, now + this.#pollMs);
       return;
     }
+    const logicalTask = store.getLogicalCodingTask(task.taskId);
+    const latestAttempt = logicalTask === null
+      ? null
+      : store.getCodingTaskAttempt(logicalTask.latestAttemptId);
+    const eventSourcedAttemptPending = latestAttempt !== null &&
+      !["completed", "failed", "cancelled"].includes(latestAttempt.status) &&
+      store.domainEvents().readAggregate("coding_task", task.taskId)
+        .some((event) => event.eventType === "CodingTaskAdmitted");
     if (
-      task.status === "completed" ||
-      task.status === "failed" ||
-      task.status === "cancelled"
+      !eventSourcedAttemptPending &&
+      (task.status === "completed" ||
+        task.status === "failed" ||
+        task.status === "cancelled")
     ) {
       if (
         task.messageProtocolVersion === 2 &&

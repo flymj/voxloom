@@ -197,25 +197,27 @@ export class CodingTaskExecutionCoordinator {
       input.onPublicOutput === undefined &&
       task.completionDelivery === "source_stream_pending";
     const recovering = task.status !== "queued" || recoveringForeground;
-    task = store.transitionCodingTask({
-      taskId: task.taskId,
-      expectedRevision: task.revision,
-      expectedStatus: task.status,
-      nextStatus:
-        task.status === "cancelling" || owned.status === "cancel_requested"
-          ? "cancelling"
-          : "running",
-      updatedAt: now(),
-      eventType: recovering ? "schedule.recovered" : "schedule.claimed",
-      detail: { attempt: owned.attemptCount },
-      patch: {
-        attemptCount: owned.attemptCount,
-        startedAt: task.startedAt ?? now(),
-        ...(recoveringForeground
-          ? { completionDelivery: "proactive_required" as const }
-          : {}),
-      },
-    });
+    if (!(eventSourced && isTerminal(task.status))) {
+      task = store.transitionCodingTask({
+        taskId: task.taskId,
+        expectedRevision: task.revision,
+        expectedStatus: task.status,
+        nextStatus:
+          task.status === "cancelling" || owned.status === "cancel_requested"
+            ? "cancelling"
+            : "running",
+        updatedAt: now(),
+        eventType: recovering ? "schedule.recovered" : "schedule.claimed",
+        detail: { attempt: owned.attemptCount },
+        patch: {
+          attemptCount: owned.attemptCount,
+          startedAt: task.startedAt ?? now(),
+          ...(recoveringForeground
+            ? { completionDelivery: "proactive_required" as const }
+            : {}),
+        },
+      });
+    }
     let cancellationAttempt: Promise<boolean> | null = null;
     let ownershipLost = false;
     const observeCancellation = async (): Promise<boolean> => {

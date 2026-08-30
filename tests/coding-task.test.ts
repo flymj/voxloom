@@ -4760,6 +4760,175 @@ test("restart closes a terminal local task without rerunning Runtime", async () 
   );
 });
 
+test("restart settles a protocol-v3 terminal Run before closing its compatibility task", async () => {
+  const value = fixture("group-event-terminal-recovery");
+  const service = new CodingTaskService(
+    value.registry,
+    value.workspaces,
+  );
+  const admitted = service.admitForIntake({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    brief: {
+      schemaVersion: "voxloom.coding-task-brief.v1",
+      intention: "恢复已完成的只读核查",
+      steps: ["恢复结构化结果"],
+      deliverables: ["带证据的结论"],
+      source: "model",
+    },
+    backgroundAcknowledgement: "收到，后台处理中。",
+    workerId: "event-terminal-old-worker",
+    leaseMs: 10,
+    requiresWrite: false,
+    admittedAt: 20,
+  });
+  const store = value.workspaces.open(value.installation);
+  const attempt = store.getCodingTaskAttempt(admitted.attempt.attemptId)!;
+  const permission = store.getCodingPermissionSnapshot(attempt.permissionSnapshotId)!;
+  const spec = store.getCodingTaskSpec(attempt.taskSpecId)!;
+  const run = {
+    runId: `${attempt.attemptId}:terminal-recovery-run`,
+    attemptId: attempt.attemptId,
+    generation: 1,
+    replacesRunId: null,
+    runtimeSessionId: "terminal-recovery-session",
+    runtimeRunId: "terminal-recovery-runtime-run",
+    role: "parent" as const,
+    status: "running" as const,
+    authorityDigest: permission.snapshotDigest,
+    effectiveInputDigest: spec.specDigest,
+    receipt: {},
+    createdAt: 25,
+    updatedAt: 25,
+    endedAt: null,
+  };
+  const commands = new CodingCommandService(store);
+  commands.startRun({
+    commandId: "terminal-recovery-run-start",
+    correlationId: admitted.task.taskId,
+    actor: { kind: "executor", id: "aerie:test" },
+    run,
+  });
+  commands.observeTerminal({
+    commandId: "terminal-recovery-run-observed",
+    correlationId: admitted.task.taskId,
+    actor: { kind: "executor", id: "aerie:test" },
+    attemptId: attempt.attemptId,
+    runId: run.runId,
+    status: "succeeded",
+    terminalDigest: "sha256:terminal-recovery",
+    observedAt: 30,
+  });
+  const compatibilityProjection = {
+    ...admitted.task.publicProjection,
+    status: "completed" as const,
+    summary: "执行完成，等待事件结果归约。",
+    resumable: false,
+  };
+  store.transitionCodingTask({
+    taskId: admitted.task.taskId,
+    expectedRevision: admitted.task.revision,
+    expectedStatus: "queued",
+    nextStatus: "completed",
+    updatedAt: 30,
+    eventType: "execution.completed",
+    detail: {},
+    patch: {
+      runtimeSessionId: run.runtimeSessionId,
+      parentRuntimeRunId: run.runtimeRunId,
+      resumeId: run.runtimeRunId,
+      resultText: "执行完成，等待事件结果归约。",
+      integrationState: "completed",
+      publicProjection: compatibilityProjection,
+      publicProjectionDigest: canonicalDigest(compatibilityProjection),
+      completedAt: 30,
+    },
+  });
+  expect(value.registry.claimCodingTask(
+    "event-terminal-old-worker",
+    20,
+    10,
+  )?.taskId).toBe(admitted.task.taskId);
+  value.registry.completeCodingTaskSchedule(
+    admitted.task.taskId,
+    "completed",
+    31,
+  );
+  expect(value.registry.getCodingTaskSchedule(admitted.task.taskId)?.status)
+    .toBe("completed");
+  expect(service.reconcileInstallation(value.installation, 40)).toBeGreaterThan(0);
+  expect(value.registry.getCodingTaskSchedule(admitted.task.taskId)).toMatchObject({
+    status: "queued",
+    availableAt: 40,
+  });
+  value.registry.claimCodingAttemptFor(
+    attempt.attemptId,
+    "event-terminal-old-worker",
+    20,
+    10,
+  );
+  let executions = 0;
+  const scheduler = new CodingTaskScheduler({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    executor: {
+      async execute() {
+        executions += 1;
+        return {
+          status: "completed",
+          resultText: "恢复后的结构化结论。",
+          errorText: "",
+          publicSummary: "恢复后的结构化结论。",
+          integrationState: "completed",
+          completedAt: 50,
+          terminalDigest: "sha256:terminal-recovery",
+          codingResult: {
+            schemaVersion: "aerie.coding-result.v1",
+            runId: run.runtimeRunId,
+            status: "completed",
+            summary: "恢复完成",
+            details: "恢复后的结构化结论。",
+            proposedQuality: "complete",
+            facts: ["终态事件先于兼容状态。"],
+            evidence: [{
+              kind: "source",
+              label: "Source",
+              locator: "src/example.ts",
+              digest: "sha256:source",
+            }],
+            artifacts: [],
+            gaps: [],
+            waitingQuestion: null,
+            error: null,
+          },
+        };
+      },
+    },
+    workerId: "event-terminal-new-worker",
+    leaseMs: 100,
+    now: () => 50,
+  });
+
+  await scheduler.tick(50);
+  await scheduler.stop();
+
+  expect(executions).toBe(1);
+  expect(store.getCodingTaskAttempt(attempt.attemptId)).toMatchObject({
+    status: "completed",
+    resultId: `${attempt.attemptId}:result`,
+  });
+  expect(store.getCodingTaskResult(`${attempt.attemptId}:result`)).toMatchObject({
+    quality: "complete",
+    evidence: [expect.objectContaining({ locator: "src/example.ts" })],
+  });
+  expect(value.registry.getCodingAttemptSchedule(attempt.attemptId)?.status)
+    .toBe("completed");
+  expect(value.registry.getCodingTaskSchedule(admitted.task.taskId)?.status)
+    .toBe("completed");
+});
+
 test("manual retry preserves prior receipts and uses a new Runtime submission generation", async () => {
   const value = fixture("group-a");
   const service = new CodingTaskService(value.registry, value.workspaces);

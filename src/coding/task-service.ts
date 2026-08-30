@@ -861,18 +861,45 @@ export class CodingTaskService {
     for (const persisted of store.listCodingTasks()) {
       let task = persisted;
       if (task.messageProtocolVersion !== 2) continue;
-      const taskSchedule = this.schedule.getCodingTaskSchedule?.(task.taskId);
+      let taskSchedule = this.schedule.getCodingTaskSchedule?.(task.taskId);
+      const logical = store.getLogicalCodingTask(task.taskId);
+      const latestAttempt = logical === null
+        ? null
+        : store.getCodingTaskAttempt(logical.latestAttemptId);
+      const eventSourcedAttemptPending = latestAttempt !== null &&
+        !["completed", "failed", "cancelled"].includes(latestAttempt.status) &&
+        store.domainEvents().readAggregate("coding_task", task.taskId)
+          .some((event) => event.eventType === "CodingTaskAdmitted");
+      if (
+        eventSourcedAttemptPending &&
+        (task.status === "completed" || task.status === "failed") &&
+        (taskSchedule?.status === "completed" || taskSchedule?.status === "failed")
+      ) {
+        const requeue = this.schedule.requeueFailedCodingTask;
+        if (requeue === undefined) {
+          throw new Error("coding task schedule does not support event recovery");
+        }
+        store.resetCodingTaskNotification(task.taskId, now);
+        requeue.call(this.schedule, {
+          taskId: task.taskId,
+          installationId: installation.installationId,
+          availableAt: now,
+        });
+        taskSchedule = this.schedule.getCodingTaskSchedule?.(task.taskId);
+        repaired += 1;
+      }
       const terminalTask =
-        task.status === "completed" ||
-        task.status === "failed" ||
-        task.status === "cancelled";
+        !eventSourcedAttemptPending &&
+        (task.status === "completed" ||
+          task.status === "failed" ||
+          task.status === "cancelled");
       if (
         task.status === "cancelled" &&
         this.#reconcileCancelledAttempt(store, task, now)
       ) {
         repaired += 1;
       }
-      const attentionTask = task.status === "waiting";
+      const attentionTask = !eventSourcedAttemptPending && task.status === "waiting";
       const reportableTask = terminalTask || attentionTask;
       const foregroundNeedsProactiveRecovery =
         task.executionMode === "foreground" &&

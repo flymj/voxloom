@@ -637,6 +637,75 @@ describe("coding command service", () => {
     expect(value.store.getCodingPermissionSnapshot(
       value.input.permissionSnapshot.permissionSnapshotId,
     )?.snapshotDigest).toBe(value.input.permissionSnapshot.snapshotDigest);
+
+    const replacementRun = {
+      ...run,
+      runId: "run-after-activation-approval",
+      generation: 2,
+      replacesRunId: run.runId,
+      runtimeRunId: "runtime-run-after-activation-change",
+      status: "running" as const,
+      createdAt: 150,
+      updatedAt: 150,
+    };
+    service.startRun({
+      commandId: "activation-replacement-run-start",
+      correlationId: value.input.correlationId,
+      actor: { kind: "executor", id: "aerie:test" },
+      run: replacementRun,
+    });
+    service.observeTerminal({
+      commandId: "activation-replacement-run-completed",
+      correlationId: value.input.correlationId,
+      actor: { kind: "executor", id: "aerie:test" },
+      attemptId: attempt.attemptId,
+      runId: replacementRun.runId,
+      status: "succeeded",
+      terminalDigest: "sha256:activation-completed",
+      observedAt: 160,
+    });
+    const completed = service.settleAttempt({
+      commandId: "activation-attempt-completed",
+      correlationId: value.input.correlationId,
+      actor: { kind: "agent", id: "agent-1" },
+      attemptId: attempt.attemptId,
+      decision: {
+        lifecycle: "completed",
+        result: {
+          quality: "complete",
+          summary: "已在原只读权限下完成核查。",
+          facts: ["权限摘要保持不变。"],
+          evidence: [{
+            kind: "source",
+            label: "Source",
+            locator: "src/example.ts",
+            digest: "sha256:source",
+          }],
+          artifacts: [{
+            kind: "comment",
+            label: "审阅结论",
+            reference: "result:review",
+            digest: "sha256:review",
+          }],
+          gaps: [],
+        },
+      },
+      endedAt: 160,
+      waitingExpiresAt: 1_000,
+    });
+    expect(completed.result.deliveryId).not.toBe(
+      `${attempt.attemptId}:delivery:terminal`,
+    );
+    expect(value.store.getCodingTaskAttempt(attempt.attemptId)).toMatchObject({
+      status: "completed",
+      resultId: `${attempt.attemptId}:result`,
+    });
+    expect(value.store.listCodingTaskDeliveries(attempt.attemptId)
+      .filter((delivery) => delivery.kind !== "acceptance")
+      .map((delivery) => delivery.terminalStatus)).toEqual([
+        "waiting_user",
+        "completed",
+      ]);
   });
 
   test("records Run observation before atomically publishing the completed result and terminal delivery", async () => {

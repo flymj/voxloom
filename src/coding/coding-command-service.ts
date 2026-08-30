@@ -732,7 +732,15 @@ export class CodingCommandService {
     }
     const terminalStatus = input.decision.lifecycle;
     const content = terminalContent(input.decision);
-    const deliveryId = `${input.attemptId}:delivery:terminal`;
+    const baseDeliveryId = `${input.attemptId}:delivery:terminal`;
+    const replayedDeliveryEvent = existingCommandEvents.find((item) =>
+      item.aggregateType === "coding_delivery" &&
+      item.eventType === "TerminalDeliveryRequested"
+    );
+    const deliveryId = replayedDeliveryEvent?.aggregateId ??
+      (events.readAggregate("coding_delivery", baseDeliveryId).length === 0
+        ? baseDeliveryId
+        : `${baseDeliveryId}:${sha256Text(input.commandId)}`);
     const delivery: CodingDeliveryRequestV1 = {
       deliveryId,
       attemptId: input.attemptId,
@@ -763,7 +771,9 @@ export class CodingCommandService {
         {
           aggregateType: "coding_delivery",
           aggregateId: deliveryId,
-          expectedSequence: 0,
+          expectedSequence: replayedDeliveryEvent === undefined
+            ? 0
+            : replayedDeliveryEvent.aggregateSequence - 1,
           events: [event(
             `${input.commandId}:terminal-delivery-requested`,
             "TerminalDeliveryRequested",
