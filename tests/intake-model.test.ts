@@ -1,0 +1,88 @@
+import { describe, expect, test } from "bun:test";
+
+import {
+  effectiveIntakeHandling,
+  INTAKE_CONFIDENCE_THRESHOLD,
+  parseUnifiedIntakeDecision,
+} from "../src/intake/intake-model.ts";
+
+const codingDecision = {
+  schemaVersion: "voxloom.intake-decision.v1",
+  status: "ready",
+  route: "coding_task",
+  confidence: 0.96,
+  requiresWrite: false,
+  brief: {
+    schemaVersion: "voxloom.coding-task-brief.v1",
+    intention: "Inspect the bound repository and explain the relationship.",
+    steps: ["Locate the integration boundary", "Trace the execution path"],
+    deliverables: ["Source-grounded explanation"],
+    source: "model",
+  },
+  source: "model",
+} as const;
+
+describe("unified intake model", () => {
+  test("parses every supported branch", () => {
+    expect(parseUnifiedIntakeDecision(codingDecision)).toMatchObject({
+      route: "coding_task",
+      requiresWrite: false,
+    });
+    expect(parseUnifiedIntakeDecision({
+      schemaVersion: "voxloom.intake-decision.v1",
+      status: "ready",
+      route: "sync_answer",
+      confidence: 0.93,
+      source: "model",
+    })).toMatchObject({ route: "sync_answer" });
+    expect(parseUnifiedIntakeDecision({
+      schemaVersion: "voxloom.intake-decision.v1",
+      status: "clarification_required",
+      question: "Which repository behavior should I inspect?",
+      source: "model",
+    })).toMatchObject({ status: "clarification_required" });
+  });
+
+  test("rejects unknown fields and incomplete or out-of-bounds decisions", () => {
+    expect(() => parseUnifiedIntakeDecision({
+      ...codingDecision,
+      unexpected: true,
+    })).toThrow();
+    const { brief: _brief, ...withoutBrief } = codingDecision;
+    expect(() => parseUnifiedIntakeDecision(withoutBrief)).toThrow();
+    expect(() => parseUnifiedIntakeDecision({
+      ...codingDecision,
+      confidence: 1.01,
+    })).toThrow();
+    expect(() => parseUnifiedIntakeDecision({
+      ...codingDecision,
+      brief: { ...codingDecision.brief, steps: ["Only one step"] },
+    })).toThrow();
+    expect(() => parseUnifiedIntakeDecision({
+      ...codingDecision,
+      schemaVersion: "voxloom.intake-decision.v2",
+    })).toThrow();
+  });
+
+  test("maps model routes through the Agent execution policy", () => {
+    const syncDecision = parseUnifiedIntakeDecision({
+      schemaVersion: "voxloom.intake-decision.v1",
+      status: "ready",
+      route: "sync_answer",
+      confidence: INTAKE_CONFIDENCE_THRESHOLD,
+      source: "model",
+    });
+    const parsedCoding = parseUnifiedIntakeDecision(codingDecision);
+    const clarification = parseUnifiedIntakeDecision({
+      schemaVersion: "voxloom.intake-decision.v1",
+      status: "clarification_required",
+      question: "What should I change?",
+      source: "model",
+    });
+
+    expect(effectiveIntakeHandling(syncDecision, "background")).toBe("sync_answer");
+    expect(effectiveIntakeHandling(parsedCoding, "background")).toBe("async_coding");
+    expect(effectiveIntakeHandling(parsedCoding, "foreground")).toBe("foreground_coding");
+    expect(effectiveIntakeHandling(clarification, "foreground")).toBe("clarification");
+  });
+});
