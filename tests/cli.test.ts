@@ -1018,7 +1018,7 @@ test("retries one dead-letter task delivery through an auditable recovery event"
   const reopenedRegistry = Registry.open(paths.registryDb);
   expect(reopenedRegistry.getCodingDeliverySchedule(deliveryId)).toMatchObject({
     status: "pending",
-    attemptCount: 0,
+    attemptCount: 1,
   });
   reopenedRegistry.close();
 });

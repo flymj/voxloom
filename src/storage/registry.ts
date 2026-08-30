@@ -4339,7 +4339,7 @@ export class Registry {
       }
       const changed = this.db.query(
         `UPDATE coding_delivery_schedule
-         SET status='pending',attempt_count=0,lease_owner=NULL,lease_until=NULL,
+         SET status='pending',lease_owner=NULL,lease_until=NULL,
              available_at=?,updated_at=?
          WHERE delivery_id=? AND attempt_id=? AND installation_id=?
            AND status='dead_letter'`,

@@ -123,10 +123,21 @@ test("replays an event-sourced delivery recovery into a dead-letter registry sch
   expect(registry.getCodingDeliverySchedule(bundle.acceptanceDelivery.deliveryId))
     .toMatchObject({
       status: "pending",
-      attemptCount: 0,
+      attemptCount: 1,
       leaseOwner: null,
       availableAt: 120,
     });
+  expect(registry.claimCodingDeliveryFor(
+    bundle.acceptanceDelivery.deliveryId,
+    "delivery-worker-2",
+    121,
+    40,
+  )).toMatchObject({ attemptCount: 2 });
+  registry.completeCodingDeliverySchedule(
+    bundle.acceptanceDelivery.deliveryId,
+    "completed",
+    122,
+  );
   expect(repairProjectionOnlyCodingDeliverySchedules(
     store,
     registry,
