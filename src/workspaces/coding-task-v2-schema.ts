@@ -70,6 +70,9 @@ export function ensureCodingTaskV2Schema(
       intention_digest TEXT NOT NULL,
       coding_workspace_id TEXT NOT NULL,
       execution_mode TEXT NOT NULL CHECK(execution_mode IN ('background','foreground')),
+      protocol_version INTEGER NOT NULL DEFAULT 2,
+      source_transport_message_id TEXT NOT NULL DEFAULT '',
+      source_message_digest TEXT NOT NULL DEFAULT '',
       status TEXT NOT NULL CHECK(status IN ('open','closed')),
       latest_attempt_id TEXT NOT NULL,
       created_at INTEGER NOT NULL,
@@ -179,12 +182,19 @@ export function ensureCodingTaskV2Schema(
       kind TEXT NOT NULL CHECK(kind IN (
         'acceptance','completion_group','completion_direct'
       )),
+      stage TEXT NOT NULL DEFAULT 'acceptance',
+      channel TEXT NOT NULL DEFAULT '',
+      target_conversation_id TEXT NOT NULL DEFAULT '',
+      source_transport_message_id TEXT NOT NULL DEFAULT '',
+      provider_idempotency_key TEXT NOT NULL DEFAULT '',
+      presentation_json TEXT NOT NULL DEFAULT '{}',
       state TEXT NOT NULL CHECK(state IN (
         'pending','delivering','retry','delivered','dead_letter'
       )),
       content TEXT NOT NULL,
       content_digest TEXT NOT NULL,
       provider_receipt TEXT NOT NULL,
+      provider_message_id TEXT NOT NULL DEFAULT '',
       attempt_count INTEGER NOT NULL,
       last_error TEXT NOT NULL,
       revision INTEGER NOT NULL,
@@ -226,7 +236,56 @@ export function ensureCodingTaskV2Schema(
     );
   `);
 
+  ensureColumn(
+    database,
+    "coding_tasks_v2",
+    "protocol_version",
+    "INTEGER NOT NULL DEFAULT 2",
+  );
+  ensureColumn(
+    database,
+    "coding_tasks_v2",
+    "source_transport_message_id",
+    "TEXT NOT NULL DEFAULT ''",
+  );
+  ensureColumn(
+    database,
+    "coding_tasks_v2",
+    "source_message_digest",
+    "TEXT NOT NULL DEFAULT ''",
+  );
+  for (const [name, definition] of [
+    ["stage", "TEXT NOT NULL DEFAULT 'acceptance'"],
+    ["channel", "TEXT NOT NULL DEFAULT ''"],
+    ["target_conversation_id", "TEXT NOT NULL DEFAULT ''"],
+    ["source_transport_message_id", "TEXT NOT NULL DEFAULT ''"],
+    ["provider_idempotency_key", "TEXT NOT NULL DEFAULT ''"],
+    ["presentation_json", "TEXT NOT NULL DEFAULT '{}'"],
+    ["provider_message_id", "TEXT NOT NULL DEFAULT ''"],
+  ] as const) {
+    ensureColumn(database, "coding_task_deliveries", name, definition);
+  }
+  database.exec(`
+    UPDATE coding_task_deliveries
+    SET stage=CASE WHEN kind='acceptance' THEN 'acceptance' ELSE 'terminal' END
+    WHERE stage='' OR (stage='acceptance' AND kind!='acceptance');
+  `);
+
   backfillLegacyCodingTasks(database, installationId, now);
+}
+
+function ensureColumn(
+  database: Database,
+  table: string,
+  name: string,
+  definition: string,
+): void {
+  const columns = database.query(`PRAGMA table_info(${table})`).all() as Array<{
+    name: string;
+  }>;
+  if (!columns.some((column) => column.name === name)) {
+    database.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
+  }
 }
 
 function backfillLegacyCodingTasks(

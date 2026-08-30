@@ -11,6 +11,7 @@ import type {
 } from "./domain.ts";
 import { runDoctor } from "./doctor.ts";
 import type { CodingTaskStatus } from "./coding/task-model.ts";
+import { verifyCodingProjection } from "./coding/coding-projection-verifier.ts";
 import {
   CredentialStore,
   readInjectedDingTalkSecret,
@@ -78,6 +79,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] task show --task ID [--json]
   voxloom [--data-dir PATH] task cancel|retry --task ID --expected-revision N --attempt ID --expected-attempt-revision N [--json]
   voxloom [--data-dir PATH] task repair-summary --task ID --expected-revision N --summary TEXT [--json]
+  voxloom [--data-dir PATH] coding projection verify --installation ID [--json]
   voxloom [--data-dir PATH] console [--port N] [--host ADDR]
   voxloom [--data-dir PATH] serve
   voxloom [--data-dir PATH] tick [--until-idle] [--max-jobs N] [--json]
@@ -1542,6 +1544,24 @@ async function taskCommand(
   throw new Error("unknown task command");
 }
 
+async function codingCommand(
+  registry: Registry,
+  workspaces: WorkspaceManager,
+  args: readonly string[],
+  json: boolean,
+): Promise<CliResult> {
+  if (args[0] !== "projection" || args[1] !== "verify") {
+    throw new Error("unknown coding command");
+  }
+  const options = parseOptions(args.slice(2), ["--installation"]);
+  const installation = registry.getInstallation(
+    required(options, "--installation"),
+  ) ?? notFound("Conversation installation");
+  const report = verifyCodingProjection(workspaces.open(installation));
+  const rendered = success(report, json);
+  return report.matches ? rendered : { ...rendered, code: 1 };
+}
+
 export async function runCli(argv: readonly string[]): Promise<CliResult> {
   const knownSecrets = collectCliSecrets(argv, ["--api-key"]);
   try {
@@ -1682,6 +1702,9 @@ export async function runCli(argv: readonly string[]): Promise<CliResult> {
       }
       if (command === "task") {
         return await taskCommand(admin, args, invocation.json);
+      }
+      if (command === "coding") {
+        return await codingCommand(registry, workspaces, args, invocation.json);
       }
       if (command === "doctor") {
         const options = parseOptions(args, [], ["--deep"]);

@@ -39,9 +39,11 @@ import {
   ensureDomainEventSchema,
   SqliteDomainEventStore,
 } from "../events/sqlite-event-store.ts";
+import { ProjectionRunner } from "../events/projection-runner.ts";
+import type { EventProjector } from "../events/domain-event.ts";
 import { ensureCodingTaskV2Schema } from "./coding-task-v2-schema.ts";
 
-const WORKSPACE_SCHEMA_VERSION = 12;
+const WORKSPACE_SCHEMA_VERSION = 13;
 export const MESSAGE_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
 const COUNTABLE_TABLES = new Set([
   "workspace_meta",
@@ -847,7 +849,7 @@ export class WorkspaceStore {
           return;
         }
         if (
-          ![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
+          ![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
           existing.workspace_id !== workspaceId ||
           existing.installation_id !== installationId
         ) {
@@ -1142,6 +1144,16 @@ export class WorkspaceStore {
   domainEvents(): SqliteDomainEventStore {
     this.#assertOpen();
     return this.#domainEvents;
+  }
+
+  projectionRunner(): ProjectionRunner {
+    this.#assertOpen();
+    return new ProjectionRunner(this.#database, this.#domainEvents);
+  }
+
+  projectionDigest(projector: EventProjector): string {
+    this.#assertOpen();
+    return projector.digest(this.#database);
   }
 
   recordFeedback(input: {

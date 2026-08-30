@@ -779,6 +779,37 @@ test("lists task aggregates without leaking task content and scopes installation
   expect(scoped.stdout).not.toContain(value.codeRoot);
 });
 
+test("verifies coding projections by rebuilding an isolated shadow workspace", async () => {
+  const value = codingTaskCliFixture();
+
+  const result = await runCli([
+    "--data-dir", value.dataDir,
+    "coding", "projection", "verify",
+    "--installation", value.installationId,
+    "--json",
+  ]);
+
+  expect(result.code).toBe(0);
+  const report = JSON.parse(result.stdout) as {
+    schemaVersion: string;
+    installationId: string;
+    livePosition: number;
+    shadowPosition: number;
+    liveDigest: string;
+    shadowDigest: string;
+    matches: boolean;
+  };
+  expect(report).toMatchObject({
+    schemaVersion: "voxloom.coding-projection-verification.v1",
+    installationId: value.installationId,
+    livePosition: 0,
+    shadowPosition: 0,
+    matches: true,
+  });
+  expect(report.liveDigest).toBe(report.shadowDigest);
+  expect(result.stdout).not.toContain(value.codeRoot);
+});
+
 test("shows one task with attribution, Runtime receipts, events, and notification", async () => {
   const value = codingTaskCliFixture("failed");
   const result = await runCli([
