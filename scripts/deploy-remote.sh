@@ -105,8 +105,9 @@ fi
 repair_report="\$(cd "${REMOTE_DIR}" && bunx bun@${BUN_VERSION} scripts/coding-projection-repair.ts --data-dir "${REMOTE_DATA_DIR}" --json)"
 printf '%s' "\$repair_report" | bunx bun@${BUN_VERSION} -e '
   const report = JSON.parse(await Bun.stdin.text());
-  if (report.schemaVersion !== "voxloom.coding-projection-repair.v1") throw new Error("coding projection repair schema mismatch");
+  if (report.schemaVersion !== "voxloom.coding-projection-repair.v2") throw new Error("coding projection repair schema mismatch");
   if (report.matches !== true) throw new Error("coding projection repair failed");
+  if (!Number.isSafeInteger(report.repairedDeliveryCount) || report.repairedDeliveryCount < 0) throw new Error("coding delivery repair evidence is invalid");
 '
 projection_report="\$(cd "${REMOTE_DIR}" && bunx bun@${BUN_VERSION} scripts/coding-projection-verify.ts --data-dir "${REMOTE_DATA_DIR}" --json)"
 printf '%s' "\$projection_report" | bunx bun@${BUN_VERSION} -e '

@@ -59,3 +59,10 @@ test("deployment rejects intake event or projection incompatibility", () => {
   expect(script).toContain('item.intakeProjection?.lag !== 0');
   expect(script).toContain("intake projection gate failed");
 });
+
+test("deployment accepts the event-sourced delivery repair report", () => {
+  expect(script).toContain(
+    'report.schemaVersion !== "voxloom.coding-projection-repair.v2"',
+  );
+  expect(script).toContain("report.repairedDeliveryCount");
+});
