@@ -1,0 +1,166 @@
+import { afterEach, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import {
+  registryContinuityDigest,
+  registryContinuitySnapshot,
+} from "../src/deploy/registry-continuity.ts";
+import { Registry } from "../src/storage/registry.ts";
+
+const roots: string[] = [];
+
+afterEach(() => {
+  for (const root of roots.splice(0)) {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("captures effective coding authorization in the deployment continuity digest", () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "voxloom-continuity-data-"));
+  const codeRoot = mkdtempSync(join(tmpdir(), "voxloom-continuity-code-"));
+  roots.push(dataDir, codeRoot);
+  mkdirSync(join(codeRoot, "repo"));
+  const registryPath = join(dataDir, "registry.sqlite");
+  const registry = Registry.open(registryPath);
+  const agentV1 = registry.createAgent({
+    displayName: "Builder",
+    instructions: "Build safely.",
+    modelId: "fixture:model",
+    capabilityPacks: ["assistant"],
+  });
+  registry.createConnection({
+    connectionId: "connection-1",
+    displayName: "DingTalk",
+    clientId: "app-1",
+    robotCode: "robot-1",
+    secretRef: "dingtalk/connection-1",
+    secretGeneration: 1,
+  });
+  registry.discover({
+    provider: "dingtalk",
+    connectionId: "connection-1",
+    conversationId: "conversation-1",
+    conversationKind: "direct",
+    displayName: "Direct chat",
+    seenAt: 1,
+  });
+  const installationV1 = registry.bindGroup(
+    "connection-1",
+    "conversation-1",
+    agentV1.agentId,
+    null,
+  );
+  const initialDigest = registryContinuityDigest(registryPath);
+
+  const codingWorkspace = registry.createCodingWorkspace({
+    displayName: "voxloom",
+    rootPath: join(codeRoot, "repo"),
+  });
+  const agentV2 = registry.updateAgent(agentV1.agentId, agentV1.revision, {
+    capabilityPacks: ["assistant", "coding"],
+    codingExecutionMode: "background",
+  });
+  const installationV2 = registry.rebindInstallation(
+    installationV1.installationId,
+    agentV2.agentId,
+    installationV1.revision,
+    { codingWorkspaceId: codingWorkspace.codingWorkspaceId },
+  );
+  const configuredDigest = registryContinuityDigest(registryPath);
+  const snapshot = registryContinuitySnapshot(registryPath);
+
+  expect(configuredDigest).not.toBe(initialDigest);
+  expect(snapshot).toMatchObject({
+    agents: [{
+      agentId: agentV2.agentId,
+      capabilityPacks: ["assistant", "coding"],
+      codingExecutionMode: "background",
+      enabled: true,
+      instructions: "Build safely.",
+      revision: agentV2.revision,
+    }],
+    codingWorkspaces: [{
+      codingWorkspaceId: codingWorkspace.codingWorkspaceId,
+      displayName: "voxloom",
+      enabled: true,
+      revision: codingWorkspace.revision,
+      rootPath: codingWorkspace.rootPath,
+    }],
+    installations: [{
+      agentId: agentV2.agentId,
+      codingWorkspaceId: codingWorkspace.codingWorkspaceId,
+      enabled: true,
+      installationId: installationV2.installationId,
+      revision: installationV2.revision,
+      state: "active",
+    }],
+  });
+  registry.close();
+});
+
+test("prints the registry continuity digest for deployment scripts", () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "voxloom-continuity-cli-"));
+  roots.push(dataDir);
+  const registryPath = join(dataDir, "registry.sqlite");
+  const registry = Registry.open(registryPath);
+  registry.createAgent({
+    displayName: "Assistant",
+    instructions: "Answer.",
+    modelId: "fixture:model",
+    capabilityPacks: ["assistant"],
+  });
+  registry.close();
+
+  const result = Bun.spawnSync({
+    cmd: [
+      process.execPath,
+      join(import.meta.dir, "..", "scripts", "registry-continuity.ts"),
+      registryPath,
+    ],
+    cwd: join(import.meta.dir, ".."),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+
+  expect(result.exitCode).toBe(0);
+  expect(result.stdout.toString().trim()).toBe(
+    registryContinuityDigest(registryPath),
+  );
+});
+
+test("rejects a deployment when effective registry configuration changed", () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "voxloom-continuity-assert-"));
+  roots.push(dataDir);
+  const registryPath = join(dataDir, "registry.sqlite");
+  const registry = Registry.open(registryPath);
+  const agent = registry.createAgent({
+    displayName: "Assistant",
+    instructions: "Answer.",
+    modelId: "fixture:model",
+    capabilityPacks: ["assistant"],
+  });
+  const expectedDigest = registryContinuityDigest(registryPath);
+  registry.updateAgent(agent.agentId, agent.revision, {
+    capabilityPacks: ["assistant", "coding"],
+  });
+  registry.close();
+
+  const result = Bun.spawnSync({
+    cmd: [
+      process.execPath,
+      join(import.meta.dir, "..", "scripts", "registry-continuity.ts"),
+      registryPath,
+      expectedDigest,
+    ],
+    cwd: join(import.meta.dir, ".."),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+
+  expect(result.exitCode).toBe(1);
+  expect(result.stderr.toString()).toContain(
+    "effective registry configuration changed during deployment",
+  );
+});

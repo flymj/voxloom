@@ -45,6 +45,7 @@ EOF
 info "step 4/6 — stop both readers, back up the registry, and atomically restart"
 ssh ${SSH_OPTS} "${REMOTE_USER}@${REMOTE_HOST}" bash -s <<EOF
 set -euo pipefail
+export PATH="\$HOME/.bun/bin:\$PATH"
 services_stopped=0
 binary_replaced=0
 aerie_replaced=0
@@ -85,6 +86,7 @@ systemctl --user stop voxloom-console.service voxloom.service
 services_stopped=1
 test "\$(systemctl --user is-active voxloom.service || true)" != active
 test "\$(systemctl --user is-active voxloom-console.service || true)" != active
+registry_continuity_before="\$(cd "${REMOTE_DIR}" && bunx bun@${BUN_VERSION} scripts/registry-continuity.ts "${REMOTE_DATA_DIR}/registry.sqlite")"
 backup_dir="${REMOTE_DATA_DIR}/backups/deploy-\$(date +%Y%m%d-%H%M%S)"
 mkdir -p "\$backup_dir"
 for path in "${REMOTE_DATA_DIR}"/registry.sqlite*; do
@@ -110,6 +112,7 @@ for attempt in \$(seq 1 30); do
 done
 systemctl --user is-active --quiet voxloom.service
 systemctl --user is-active --quiet voxloom-console.service
+(cd "${REMOTE_DIR}" && bunx bun@${BUN_VERSION} scripts/registry-continuity.ts "${REMOTE_DATA_DIR}/registry.sqlite" "\$registry_continuity_before")
 services_stopped=0
 trap - EXIT
 EOF

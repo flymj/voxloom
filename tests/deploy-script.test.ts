@@ -26,3 +26,23 @@ test("deployment still validates doctor JSON when historical diagnostics exit no
   expect(script).toContain("doctor_status=\"\\$?\"");
   expect(script).toContain("doctor reported non-release diagnostics");
 });
+
+test("deployment rejects effective registry configuration drift across restart", () => {
+  const capture = script.indexOf("registry_continuity_before=");
+  const stopReaders = script.lastIndexOf(
+    "systemctl --user stop voxloom-console.service voxloom.service",
+    capture,
+  );
+  const restart = script.indexOf(
+    "systemctl --user start voxloom.service voxloom-console.service",
+    capture,
+  );
+  const verify = script.indexOf(
+    '"\\$registry_continuity_before"',
+    restart,
+  );
+
+  expect(capture).toBeGreaterThan(stopReaders);
+  expect(restart).toBeGreaterThan(capture);
+  expect(verify).toBeGreaterThan(restart);
+});
