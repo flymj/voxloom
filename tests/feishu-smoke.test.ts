@@ -70,7 +70,14 @@ test("delivers the fixed emoji as a card to one user", async () => {
   expect(tokenRequests).toEqual([{ appId: "app-id", appSecret: "app-secret" }]);
   expect(openApi.sends).toHaveLength(0);
   expect(openApi.creates).toEqual([
-    { accessToken: "token-1", contentKey: "content", content: FEISHU_SMOKE_MESSAGE.text },
+    {
+      accessToken: "token-1",
+      contentKey: "content",
+      content: FEISHU_SMOKE_MESSAGE.text,
+      title: "VoxLoom 渠道测试",
+      responseId: expect.stringMatching(/^smoke-/),
+      feedbackEnabled: false,
+    },
   ]);
   expect(openApi.delivers).toEqual([
     {

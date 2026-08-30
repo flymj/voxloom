@@ -28,6 +28,8 @@ import {
 import {
   ChannelSendError,
   type MessageTarget,
+  type StreamStart,
+  type StreamUpdate,
 } from "../src/channels/contracts.ts";
 import { Registry } from "../src/storage/registry.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
@@ -212,7 +214,7 @@ test("migrates existing coding tasks to the runtime executor identity", () => {
   raw.close();
 
   const reopened = value.workspaces.open(value.installation);
-  expect(reopened.identity().schemaVersion).toBe(7);
+  expect(reopened.identity().schemaVersion).toBe(8);
   expect(reopened.getCodingTask(task.taskId)).toMatchObject({
     request: task.request,
     executorKind: "runtime",
@@ -537,6 +539,100 @@ test("protocol-v2 background completion waits for acceptance then delivers group
   expect(store.getCodingTask(task.taskId)).toMatchObject({
     status: "completed",
     notificationState: "delivered",
+  });
+});
+
+test("protocol-v2 direct completion uses a titled feedback card", async () => {
+  const value = fixture("group-a");
+  const connection = value.registry.getConnection("c1")!;
+  value.registry.configureConnection(
+    "c1",
+    {
+      defaultAgentId: connection.defaultAgentId,
+      streamingCardTemplateId: "template-v1",
+      streamingCardContentKey: "content",
+    },
+    connection.revision,
+  );
+  const task = new CodingTaskService(value.registry, value.workspaces).admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    acknowledgement: "收到，任务已进入后台。",
+    requiresWrite: false,
+    admittedAt: 20,
+  });
+  const store = value.workspaces.open(value.installation);
+  const completed = store.transitionCodingTask({
+    taskId: task.taskId,
+    expectedRevision: task.revision,
+    expectedStatus: "queued",
+    nextStatus: "completed",
+    updatedAt: 30,
+    eventType: "test.completed",
+    detail: {},
+    patch: {
+      resultText: "架构分析完成。",
+      publicProjection: {
+        ...task.publicProjection,
+        status: "completed",
+        summary: "架构分析完成。",
+        resumable: false,
+      },
+      integrationState: "completed",
+      completedAt: 30,
+    },
+  });
+  materializeCodingTaskCompletionEffects(value.registry, store, completed, 30);
+
+  const sent: string[] = [];
+  const starts: StreamStart[] = [];
+  const updates: StreamUpdate[] = [];
+  const scheduler = new CodingNotificationScheduler({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    channels: {
+      health: () => ({ state: "ready", detail: "", updatedAt: 0 }),
+      capabilities: () => ({
+        reaction: true,
+        streamingMessage: true,
+        directSend: true,
+      }),
+      send: async (_target, message) => {
+        sent.push(message.text);
+        return { providerMessageId: `receipt-${sent.length}`, mode: "proactive" };
+      },
+      startStream: async (input) => {
+        starts.push(input);
+      },
+      updateStream: async (input) => {
+        updates.push(input);
+      },
+    },
+    workerId: "notification-a",
+    leaseMs: 1_000,
+    maxAttempts: 3,
+  });
+
+  await scheduler.tick(40);
+  await scheduler.tick(41);
+  await scheduler.tick(42);
+
+  expect(sent).toHaveLength(2);
+  expect(starts).toHaveLength(1);
+  expect(starts[0]).toMatchObject({
+    templateId: "template-v1",
+    contentKey: "content",
+    title: "编程任务结果",
+    feedbackEnabled: true,
+    target: { conversationKind: "direct", addressing: "originator" },
+  });
+  expect(starts[0]?.content).toContain("闭环：Comments");
+  expect(updates).toHaveLength(1);
+  expect(updates[0]).toMatchObject({ final: true, full: true, error: false });
+  expect(value.registry.ensureMessageEffect(value.inbox.inboxId)).toMatchObject({
+    cardState: "finalized",
   });
 });
 
@@ -1646,6 +1742,8 @@ test("Aerie executor identity and waiting task remain durable until explicit res
   expect(calls[0]).toMatchObject({
     requiresWrite: false,
   });
+  expect(calls[0]?.instructions.join("\n")).toContain("source-grounded comments");
+  expect(calls[0]?.instructions.join("\n")).not.toContain("Runtime-governed tools");
   expect(calls[0]?.existingSessionId).toBeUndefined();
   expect(calls[0]?.existingRunId).toBeUndefined();
   expect(value.workspaces.open(value.installation).getCodingTask(task.taskId)).toMatchObject({

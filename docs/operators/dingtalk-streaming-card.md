@@ -1,8 +1,9 @@
 # DingTalk streaming card setup
 
 VoxLoom uses one DingTalk AI card instance for each answer. The card is created
-when the first public answer text arrives and is then updated in place until the
-Runtime accepts the final answer. The required variable name is `content`.
+as soon as the request is accepted and is then updated in place until the
+Runtime accepts the final answer. The card also carries a real title and a
+compact 👍/👎 feedback footer.
 
 ## Import the template
 
@@ -12,10 +13,15 @@ Runtime accepts the final answer. The required variable name is `content`.
 3. Import
    [`assets/dingtalk/voxloom-ai-card-template.json`](../../assets/dingtalk/voxloom-ai-card-template.json).
 4. Confirm that the template is an AI card and contains:
+   - a public string variable named `title`;
    - a public Markdown variable named `content`;
    - a hidden string variable named `flowStatus`;
+   - a completed-state `Feedback` component with like/dislike enabled;
    - pending, writing, completed, and failed states.
-5. Save and publish the template, then copy the generated template ID. The
+5. Save and publish the template, then copy the generated template ID. An
+   existing published template is not changed merely by upgrading VoxLoom:
+   re-import this asset and publish the new template revision before testing
+   title or feedback behavior. The
    import file deliberately contains no application identity or credentials.
 
 The import envelope and AI-card schema were checked against DingTalk's official
@@ -87,7 +93,10 @@ For an eligible direct message or a mentioned, bound group message:
 2. The first visible answer text creates one card and removes the reaction.
 3. Further text updates that same card.
 4. The terminal update contains the Runtime's canonical accepted answer.
-5. On a terminal failure, VoxLoom removes the reaction and shows a short,
+5. The completed card shows 👍/👎; a click is durably stored before the Stream
+   callback is acknowledged. A later click by the same user updates the current
+   reaction without deleting the audit event.
+6. On a terminal failure, VoxLoom removes the reaction and shows a short,
    non-sensitive failure message.
 
 If no card appears, first check the published template ID and the `content`

@@ -75,6 +75,9 @@ export async function runFeishuSmoke(
       accessToken,
       contentKey,
       content: FEISHU_SMOKE_MESSAGE.text,
+      title: "VoxLoom 渠道测试",
+      responseId: `smoke-${crypto.randomUUID()}`,
+      feedbackEnabled: false,
     });
     const providerMessageId = await openApi.deliverCard({
       accessToken,

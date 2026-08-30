@@ -1,4 +1,5 @@
 import type {
+  AcceptFeedback,
   AcceptInbound,
   ChannelAdapter,
   ChannelCapabilities,
@@ -25,7 +26,7 @@ import {
   type FeishuClientFactory,
   type FeishuWsClient,
 } from "./transport.ts";
-import { normalizeFeishuEvent } from "./payload.ts";
+import { normalizeFeishuEvent, normalizeFeishuFeedback } from "./payload.ts";
 
 // Tenant tokens report their own expiry (default 7200s); refresh with a
 // margin so an in-flight call never rides a token that lapses mid-request.
@@ -44,6 +45,7 @@ export interface FeishuAdapterOptions {
   // hood: it resolves whatever secretRef the connection carries.
   credentials: Pick<CredentialStore, "getDingTalkSecret">;
   acceptInbound: AcceptInbound;
+  acceptFeedback?: AcceptFeedback;
   openApi?: FeishuOpenApiPort;
   clientFactory?: FeishuClientFactory;
   tokenFetcher?: FeishuTokenFetcher;
@@ -74,6 +76,7 @@ function errorText(error: unknown): string {
 export class FeishuAdapter implements ChannelAdapter {
   readonly #credentials: Pick<CredentialStore, "getDingTalkSecret">;
   readonly #acceptInbound: AcceptInbound;
+  readonly #acceptFeedback: AcceptFeedback;
   readonly #openApi: FeishuOpenApiPort;
   readonly #clientFactory: FeishuClientFactory;
   readonly #tokenFetcher: FeishuTokenFetcher;
@@ -93,6 +96,10 @@ export class FeishuAdapter implements ChannelAdapter {
   constructor(options: FeishuAdapterOptions) {
     this.#credentials = options.credentials;
     this.#acceptInbound = options.acceptInbound;
+    this.#acceptFeedback = options.acceptFeedback ?? (async () => ({
+      inboxId: "feedback-unhandled",
+      duplicate: false,
+    }));
     this.#openApi = options.openApi ?? new FeishuOpenApi();
     this.#clientFactory = options.clientFactory ?? defaultFeishuClientFactory;
     this.#tokenFetcher = options.tokenFetcher ?? fetchFeishuTenantToken;
@@ -123,14 +130,26 @@ export class FeishuAdapter implements ChannelAdapter {
     this.#setHealth(connection.connectionId, "connecting", "");
     let state: ConnectionState | null = null;
     try {
-      const client = this.#clientFactory(connection, appSecret, async (data) => {
-        const event = normalizeFeishuEvent(
-          connection.connectionId,
-          data,
-          this.#now(),
-        );
-        await this.#acceptInbound(event);
-      });
+      const client = this.#clientFactory(
+        connection,
+        appSecret,
+        async (data) => {
+          const event = normalizeFeishuEvent(
+            connection.connectionId,
+            data,
+            this.#now(),
+          );
+          await this.#acceptInbound(event);
+        },
+        async (data) => {
+          const event = normalizeFeishuFeedback(
+            connection.connectionId,
+            data,
+            this.#now(),
+          );
+          await this.#acceptFeedback(event);
+        },
+      );
       state = { connection, client, appSecret };
       this.#connections.set(connection.connectionId, state);
       await client.start();
@@ -257,6 +276,9 @@ export class FeishuAdapter implements ChannelAdapter {
         accessToken,
         contentKey: input.contentKey,
         content: input.content,
+        title: input.title,
+        responseId: input.streamId,
+        feedbackEnabled: input.feedbackEnabled,
       });
       // Feishu p2p chats carry a chat_id too, so group and direct delivery
       // share the chat_id addressing path.

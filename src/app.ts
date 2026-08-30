@@ -1,4 +1,4 @@
-import type { ChannelHealth } from "./channels/contracts.ts";
+import type { AcceptFeedback, ChannelHealth } from "./channels/contracts.ts";
 import { accessSync, constants, mkdirSync, realpathSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { DingTalkAdapter } from "./channels/dingtalk/adapter.ts";
@@ -9,7 +9,10 @@ import { readSettings } from "./config/settings.ts";
 import { Dispatcher } from "./dispatch/dispatcher.ts";
 import { WorkspaceKnowledgeContext } from "./knowledge/context.ts";
 import { KnowLoomBridge } from "./knowledge/knowloom-bridge.ts";
-import { CodingTaskService } from "./coding/task-service.ts";
+import {
+  CodingTaskService,
+  codingTaskIdForInbox,
+} from "./coding/task-service.ts";
 import { CodingTaskScheduler } from "./coding/task-scheduler.ts";
 import { TaskRunner } from "./coding/task-runner.ts";
 import { CodingTaskExecutorRouter } from "./coding/executor-router.ts";
@@ -24,6 +27,7 @@ import { inspectAerieReadiness } from "./aerie/readiness.ts";
 import { CredentialStore } from "./secrets/credential-store.ts";
 import { Registry } from "./storage/registry.ts";
 import { WorkspaceManager } from "./workspaces/workspace-manager.ts";
+import { DynamicKnowledgeService } from "./knowledge/dynamic-service.ts";
 import {
   AutomationScheduler,
   ensureLocalAutomationResources,
@@ -99,6 +103,82 @@ function hasUnfinishedAerieTasks(
     }
   }
   return false;
+}
+
+export function createFeedbackAcceptance(
+  registry: Registry,
+  workspaces: WorkspaceManager,
+): AcceptFeedback {
+  return async (feedback) => {
+    const inbox = registry.getInboxByResponseId(feedback.responseId);
+    if (
+      inbox === null ||
+      inbox.event.connectionId !== feedback.connectionId ||
+      inbox.event.provider !== feedback.provider
+    ) {
+      throw new Error("feedback response is not owned by this connection");
+    }
+    const installation = registry.findInstallation(
+      inbox.event.provider,
+      inbox.event.connectionId,
+      inbox.event.conversationId,
+    );
+    if (installation === null) {
+      throw new Error("feedback installation is unavailable");
+    }
+    const store = workspaces.open(installation);
+    const recordedAt = Date.now();
+    const recorded = store.recordFeedback({
+      providerEventId: feedback.providerEventId,
+      responseId: feedback.responseId,
+      sourceInboxId: inbox.inboxId,
+      provider: feedback.provider,
+      actorId: feedback.actorId,
+      sentiment: feedback.sentiment,
+      occurredAt: feedback.occurredAt,
+      recordedAt,
+    });
+    if (recorded.inserted) {
+      store.retainFeedbackMessage({
+        providerEventId: feedback.providerEventId,
+        actorId: feedback.actorId,
+        sentiment: feedback.sentiment,
+        occurredAt: feedback.occurredAt,
+        recordedAt,
+      });
+    }
+    if (recorded.inserted && feedback.sentiment === "positive") {
+      const messages = store.listConversationMessages();
+      const question = messages.find(
+        (message) => message.inboxId === inbox.inboxId,
+      );
+      const taskId = codingTaskIdForInbox(inbox.inboxId);
+      const task = store.getCodingTask(taskId);
+      const foregroundRunId = registry.getRun(inbox.inboxId)?.runtimeRunId;
+      const answerMessage = [...messages].reverse().find((message) =>
+        message.direction === "assistant" &&
+        (message.runtimeRunId === foregroundRunId ||
+          message.runtimeRunId === task?.parentRuntimeRunId ||
+          message.runtimeRunId?.startsWith(`coding-context:${taskId}:`) === true)
+      );
+      const answer = task?.publicProjection.summary.trim() || answerMessage?.text.trim() || "";
+      if (question !== undefined && answer !== "") {
+        new DynamicKnowledgeService(store).propose({
+          sourceRuntimeRunId:
+            `feedback:${feedback.responseId}:${feedback.actorId}`,
+          question: question.text,
+          answer,
+          kind: "solution",
+          sourceMessageIds: [
+            question.messageId,
+            ...(answerMessage === undefined ? [] : [answerMessage.messageId]),
+          ],
+          createdAt: recordedAt,
+        });
+      }
+    }
+    return { inboxId: inbox.inboxId, duplicate: !recorded.inserted };
+  };
 }
 
 export interface AppReadiness {
@@ -205,6 +285,7 @@ export class AppHost {
           const accepted = registry.acceptEvent(event);
           return { inboxId: accepted.inboxId, duplicate: !accepted.inserted };
         },
+        acceptFeedback: createFeedbackAcceptance(registry, workspaces),
         onHealth: (connectionId: string, health: ChannelHealth) => {
           registry.updateConnectionHealth(connectionId, health.state, health.detail);
           readiness.channels[connectionId] = health;

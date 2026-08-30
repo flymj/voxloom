@@ -54,6 +54,9 @@ export interface FeishuCardCreate {
   accessToken: string;
   contentKey: string;
   content: string;
+  title: string;
+  responseId: string;
+  feedbackEnabled: boolean;
 }
 
 export interface FeishuCardDeliver {
@@ -185,7 +188,21 @@ export async function fetchFeishuTenantToken(
 // Streaming CardKit card in schema 2.0: one markdown element whose
 // element_id doubles as the connection's streaming content key, so
 // updateStream can address it directly.
-function streamingCardJson(contentKey: string, content: string): string {
+function streamingCardJson(input: FeishuCardCreate): string {
+  const feedback = input.feedbackEnabled
+    ? [
+        { tag: "hr" },
+        {
+          tag: "column_set",
+          flex_mode: "none",
+          horizontal_spacing: "8px",
+          columns: [
+            feedbackColumn("👍", "positive", input.responseId),
+            feedbackColumn("👎", "negative", input.responseId),
+          ],
+        },
+      ]
+    : [];
   return JSON.stringify({
     schema: "2.0",
     config: {
@@ -196,10 +213,41 @@ function streamingCardJson(contentKey: string, content: string): string {
         print_step: { default: 1 },
       },
     },
+    header: {
+      title: { tag: "plain_text", content: input.title },
+      template: "blue",
+    },
     body: {
-      elements: [{ tag: "markdown", content, element_id: contentKey }],
+      elements: [
+        {
+          tag: "markdown",
+          content: input.content,
+          element_id: input.contentKey,
+        },
+        ...feedback,
+      ],
     },
   });
+}
+
+function feedbackColumn(
+  label: string,
+  sentiment: "positive" | "negative",
+  responseId: string,
+): Record<string, unknown> {
+  return {
+    tag: "column",
+    width: "auto",
+    elements: [{
+      tag: "button",
+      text: { tag: "plain_text", content: label },
+      type: "text",
+      behaviors: [{
+        type: "callback",
+        value: { action: "voxloom_feedback", sentiment, response_id: responseId },
+      }],
+    }],
+  };
 }
 
 function messageBody(message: OutboundMessage): {
@@ -306,7 +354,7 @@ export class FeishuOpenApi implements FeishuOpenApiPort {
       input.accessToken,
       {
         type: "card_json",
-        data: streamingCardJson(input.contentKey, input.content),
+        data: streamingCardJson(input),
       },
     );
     ensureOk("Feishu streaming card creation", response);

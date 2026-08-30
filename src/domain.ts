@@ -83,6 +83,16 @@ export type AgentCreateInput = z.input<typeof agentCreateSchema>;
 export type ChannelEvent = z.infer<typeof channelEventSchema>;
 export type Provider = z.infer<typeof providerSchema>;
 
+export interface FeedbackEvent {
+  provider: Provider;
+  connectionId: string;
+  providerEventId: string;
+  responseId: string;
+  actorId: string;
+  sentiment: "positive" | "negative";
+  occurredAt: number;
+}
+
 export interface AgentDefinition extends AgentCreate {
   agentId: string;
   enabled: boolean;

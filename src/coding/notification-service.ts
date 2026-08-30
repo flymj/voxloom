@@ -1,8 +1,12 @@
+import { createHash } from "node:crypto";
+
 import {
   ChannelSendError,
   type ChannelHealth,
   type MessageTarget,
   type SendReceipt,
+  type StreamStart,
+  type StreamUpdate,
 } from "../channels/contracts.ts";
 import type { OutboundMessage } from "../domain.ts";
 import type {
@@ -27,6 +31,12 @@ const DEFAULT_POLL_MS = 250;
 export interface NotificationChannelPort {
   health(connectionId: string): ChannelHealth;
   send(target: MessageTarget, message: OutboundMessage): Promise<SendReceipt>;
+  capabilities?(connectionId: string): {
+    streamingMessage: boolean;
+    directSend: boolean;
+  };
+  startStream?(input: StreamStart): Promise<void>;
+  updateStream?(input: StreamUpdate): Promise<void>;
 }
 
 export interface CodingTaskMessageMaterializationPort {
@@ -423,8 +433,11 @@ async function deliverClaimedCodingTaskMessage(options: {
     const policy = pathPolicyForTask(registry, task, options.knownSecrets?.() ?? []);
     const safeContent = policy.sanitize(effect.content);
     policy.assertSafe(safeContent);
-    const receipt = await channels.send(
-      messageEffectTarget(task, effect.kind),
+    const receipt = await deliverTaskMessage(
+      registry,
+      channels,
+      task,
+      effect.kind,
       {
         format: effect.kind === "acceptance" ? "text" : "markdown",
         text: safeContent,
@@ -487,6 +500,67 @@ async function deliverClaimedCodingTaskMessage(options: {
     registry.releaseCodingTaskCompletionSchedules(task.taskId, now);
   }
   updateNotificationRollup(store, task.taskId, now);
+}
+
+async function deliverTaskMessage(
+  registry: Registry,
+  channels: NotificationChannelPort,
+  task: CodingTaskRecord,
+  kind: CodingTaskMessageKind,
+  message: OutboundMessage,
+): Promise<SendReceipt> {
+  const target = messageEffectTarget(task, kind);
+  const connection = registry.getConnection(task.connectionId);
+  const capabilities = channels.capabilities?.(task.connectionId);
+  if (
+    kind === "completion_direct" &&
+    task.executionMode === "background" &&
+    connection?.streamingCardTemplateId !== null &&
+    connection?.streamingCardTemplateId !== undefined &&
+    capabilities?.streamingMessage === true &&
+    capabilities.directSend === true &&
+    channels.startStream !== undefined &&
+    channels.updateStream !== undefined
+  ) {
+    let card = registry.ensureMessageEffect(task.sourceInboxId);
+    if (card.cardState === "finalized") {
+      return { providerMessageId: card.outTrackId, mode: "proactive" };
+    }
+    if (card.cardState !== "delivered" && card.cardState !== "streaming") {
+      registry.recordCardState(task.sourceInboxId, { status: "creating" });
+      await channels.startStream({
+        target,
+        streamId: card.outTrackId,
+        templateId: connection.streamingCardTemplateId,
+        contentKey: connection.streamingCardContentKey,
+        content: message.text,
+        title: "编程任务结果",
+        feedbackEnabled: true,
+      });
+      card = registry.recordCardState(task.sourceInboxId, {
+        status: "delivered",
+        content: message.text,
+      });
+    }
+    const sequence = card.providerSequence + 1;
+    await channels.updateStream({
+      connectionId: task.connectionId,
+      streamId: card.outTrackId,
+      operationId: notificationOperationId(task.taskId, sequence),
+      contentKey: connection.streamingCardContentKey,
+      content: message.text,
+      full: true,
+      final: true,
+      error: false,
+    });
+    registry.recordCardState(task.sourceInboxId, {
+      status: "finalized",
+      providerSequence: sequence,
+      content: message.text,
+    });
+    return { providerMessageId: card.outTrackId, mode: "proactive" };
+  }
+  return await channels.send(target, message);
 }
 
 function isTerminal(task: CodingTaskRecord): boolean {
@@ -573,9 +647,10 @@ function directCompletionContent(task: CodingTaskRecord): string {
       : `你发起的编程任务已部分完成，当前需要关注。\n\n${summary}\n\n该任务可恢复继续。`;
   }
   if (task.status === "completed") {
+    const closure = task.authoritySnapshot.requiresWrite ? "Commit" : "Comments";
     return summary === ""
-      ? `你发起的编程任务已完成。\n\n集成状态：${integration}`
-      : `你发起的编程任务已完成。\n\n${summary}\n\n集成状态：${integration}`;
+      ? `你发起的编程任务已完成。\n\n闭环：${closure}\n集成状态：${integration}`
+      : `你发起的编程任务已完成。\n\n${summary}\n\n闭环：${closure}\n集成状态：${integration}`;
   }
   if (task.status === "cancelled") {
     return "你发起的编程任务已取消。";
@@ -678,6 +753,19 @@ function retryDelay(attemptCount: number): number {
 
 function safeError(value: string): string {
   return value.replace(/[\r\n]/g, " ").slice(0, 500);
+}
+
+function notificationOperationId(taskId: string, sequence: number): string {
+  const bytes = Buffer.from(
+    createHash("sha256")
+      .update(`${taskId}\0${sequence}`, "utf8")
+      .digest()
+      .subarray(0, 16),
+  );
+  bytes[6] = (bytes[6]! & 0x0f) | 0x50;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = bytes.toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
 function pathPolicyForTask(

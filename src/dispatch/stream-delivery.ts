@@ -82,6 +82,13 @@ function stableOperationId(streamId: string, sequence: number): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
+function cardTitle(question: string): string {
+  const normalized = question.replace(/\s+/g, " ").trim();
+  if (normalized === "") return "VoxLoom 回答";
+  const clipped = [...normalized].slice(0, 32).join("");
+  return clipped === normalized ? clipped : `${clipped}…`;
+}
+
 export class StreamDelivery {
   readonly #registry: Registry;
   readonly #channels: ChannelAdapter;
@@ -319,6 +326,8 @@ export class StreamDelivery {
         templateId: this.#templateId,
         contentKey: this.#contentKey,
         content,
+        title: cardTitle(this.#inbox.event.text),
+        feedbackEnabled: true,
       });
       this.#registry.recordCardState(this.#inbox.inboxId, {
         status: "delivered",

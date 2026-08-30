@@ -327,6 +327,7 @@ test("creates and revision-updates a coding-capable Agent", async () => {
     "--agent", created.agentId,
     "--expected-revision", String(created.revision),
     "--capabilities", "coding",
+    "--coding-execution-mode", "foreground",
     "--max-concurrent-tasks", "4",
     "--max-child-agents", "unbounded",
     "--max-task-runtime-seconds", "1200",
@@ -339,6 +340,7 @@ test("creates and revision-updates a coding-capable Agent", async () => {
   expect(JSON.parse(updatedResult.stdout)).toMatchObject({
     agentId: created.agentId,
     capabilityPacks: ["coding"],
+    codingExecutionMode: "foreground",
     limits: {
       maxConcurrentTasks: 4,
       maxChildAgentsPerTask: null,

@@ -20,7 +20,7 @@ import type {
 } from "../coding/task-model.ts";
 import { canonicalDigest } from "../coding/canonical-digest.ts";
 
-const WORKSPACE_SCHEMA_VERSION = 7;
+const WORKSPACE_SCHEMA_VERSION = 8;
 export const MESSAGE_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
 const COUNTABLE_TABLES = new Set([
   "workspace_meta",
@@ -36,6 +36,8 @@ const COUNTABLE_TABLES = new Set([
   "coding_task_events",
   "coding_task_notifications",
   "coding_task_message_effects",
+  "feedback_events",
+  "response_feedback",
 ]);
 
 export interface WorkspacePaths {
@@ -100,6 +102,15 @@ export interface DynamicKnowledgeCandidate {
 }
 
 export type DynamicKnowledgeKind = "solution" | "decision" | "suggestion" | "issue";
+
+export interface ResponseFeedbackRecord {
+  responseId: string;
+  sourceInboxId: string;
+  provider: "dingtalk" | "feishu";
+  actorId: string;
+  sentiment: "positive" | "negative";
+  updatedAt: number;
+}
 
 interface DynamicCandidateRow {
   candidate_id: string;
@@ -538,6 +549,25 @@ export class WorkspaceStore {
             updated_at INTEGER NOT NULL,
             PRIMARY KEY(task_id,kind)
           );
+          CREATE TABLE IF NOT EXISTS feedback_events(
+            provider_event_id TEXT PRIMARY KEY,
+            response_id TEXT NOT NULL,
+            source_inbox_id TEXT NOT NULL,
+            provider TEXT NOT NULL CHECK(provider IN ('dingtalk','feishu')),
+            actor_id TEXT NOT NULL,
+            sentiment TEXT NOT NULL CHECK(sentiment IN ('positive','negative')),
+            occurred_at INTEGER NOT NULL,
+            recorded_at INTEGER NOT NULL
+          );
+          CREATE TABLE IF NOT EXISTS response_feedback(
+            response_id TEXT NOT NULL,
+            actor_id TEXT NOT NULL,
+            source_inbox_id TEXT NOT NULL,
+            provider TEXT NOT NULL CHECK(provider IN ('dingtalk','feishu')),
+            sentiment TEXT NOT NULL CHECK(sentiment IN ('positive','negative')),
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY(response_id,actor_id)
+          );
         `);
         const existing = database
           .query(
@@ -564,7 +594,7 @@ export class WorkspaceStore {
           return;
         }
         if (
-          ![1, 2, 3, 4, 5, 6, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
+          ![1, 2, 3, 4, 5, 6, 7, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
           existing.workspace_id !== workspaceId ||
           existing.installation_id !== installationId
         ) {
@@ -789,6 +819,29 @@ export class WorkspaceStore {
                 WHERE retention_key IS NOT NULL;
             `);
           }
+          if (existing.schema_version < 8) {
+            database.exec(`
+              CREATE TABLE IF NOT EXISTS feedback_events(
+                provider_event_id TEXT PRIMARY KEY,
+                response_id TEXT NOT NULL,
+                source_inbox_id TEXT NOT NULL,
+                provider TEXT NOT NULL CHECK(provider IN ('dingtalk','feishu')),
+                actor_id TEXT NOT NULL,
+                sentiment TEXT NOT NULL CHECK(sentiment IN ('positive','negative')),
+                occurred_at INTEGER NOT NULL,
+                recorded_at INTEGER NOT NULL
+              );
+              CREATE TABLE IF NOT EXISTS response_feedback(
+                response_id TEXT NOT NULL,
+                actor_id TEXT NOT NULL,
+                source_inbox_id TEXT NOT NULL,
+                provider TEXT NOT NULL CHECK(provider IN ('dingtalk','feishu')),
+                sentiment TEXT NOT NULL CHECK(sentiment IN ('positive','negative')),
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY(response_id,actor_id)
+              );
+            `);
+          }
           database
             .query(
               "UPDATE workspace_meta SET schema_version=?,maintained_at=? WHERE singleton=1",
@@ -810,6 +863,99 @@ export class WorkspaceStore {
 
   identity(): WorkspaceIdentity {
     return { ...this.#identity };
+  }
+
+  recordFeedback(input: {
+    providerEventId: string;
+    responseId: string;
+    sourceInboxId: string;
+    provider: "dingtalk" | "feishu";
+    actorId: string;
+    sentiment: "positive" | "negative";
+    occurredAt: number;
+    recordedAt: number;
+  }): { inserted: boolean; current: ResponseFeedbackRecord } {
+    this.#assertOpen();
+    for (const value of [
+      input.providerEventId,
+      input.responseId,
+      input.sourceInboxId,
+      input.actorId,
+    ]) {
+      if (value.trim() === "") throw new Error("feedback identity is required");
+    }
+    if (
+      !Number.isSafeInteger(input.occurredAt) ||
+      input.occurredAt < 0 ||
+      !Number.isSafeInteger(input.recordedAt) ||
+      input.recordedAt < 0
+    ) {
+      throw new Error("feedback time is invalid");
+    }
+    return this.#database.transaction(() => {
+      const inserted = this.#database
+        .query(
+          `INSERT INTO feedback_events(
+             provider_event_id,response_id,source_inbox_id,provider,actor_id,
+             sentiment,occurred_at,recorded_at
+           ) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(provider_event_id) DO NOTHING`,
+        )
+        .run(
+          input.providerEventId,
+          input.responseId,
+          input.sourceInboxId,
+          input.provider,
+          input.actorId,
+          input.sentiment,
+          input.occurredAt,
+          input.recordedAt,
+        );
+      if (Number(inserted.changes) === 1) {
+        this.#database
+          .query(
+            `INSERT INTO response_feedback(
+               response_id,actor_id,source_inbox_id,provider,sentiment,updated_at
+             ) VALUES(?,?,?,?,?,?)
+             ON CONFLICT(response_id,actor_id) DO UPDATE SET
+               source_inbox_id=excluded.source_inbox_id,
+               provider=excluded.provider,
+               sentiment=excluded.sentiment,
+               updated_at=excluded.updated_at`,
+          )
+          .run(
+            input.responseId,
+            input.actorId,
+            input.sourceInboxId,
+            input.provider,
+            input.sentiment,
+            input.recordedAt,
+          );
+      }
+      const row = this.#database
+        .query(
+          "SELECT * FROM response_feedback WHERE response_id=? AND actor_id=?",
+        )
+        .get(input.responseId, input.actorId) as {
+          response_id: string;
+          source_inbox_id: string;
+          provider: "dingtalk" | "feishu";
+          actor_id: string;
+          sentiment: "positive" | "negative";
+          updated_at: number;
+        } | null;
+      if (row === null) throw new Error("feedback replay target is missing");
+      return {
+        inserted: Number(inserted.changes) === 1,
+        current: {
+          responseId: row.response_id,
+          sourceInboxId: row.source_inbox_id,
+          provider: row.provider,
+          actorId: row.actor_id,
+          sentiment: row.sentiment,
+          updatedAt: row.updated_at,
+        },
+      };
+    }).immediate();
   }
 
   count(table: string): number {
@@ -855,6 +1001,28 @@ export class WorkspaceStore {
       direction: "assistant",
       messageType: input.messageType ?? "text",
       occurredAt: input.recordedAt,
+    });
+  }
+
+  retainFeedbackMessage(input: {
+    providerEventId: string;
+    actorId: string;
+    sentiment: "positive" | "negative";
+    occurredAt: number;
+    recordedAt: number;
+  }): void {
+    this.#retainMessage({
+      messageId: crypto.randomUUID(),
+      retentionKey: `feedback:${input.providerEventId}`,
+      inboxId: null,
+      runtimeRunId: null,
+      direction: "inbound",
+      messageType: "feedback",
+      actorId: input.actorId,
+      actorDisplayName: "用户反馈",
+      text: input.sentiment === "positive" ? "用户反馈：👍" : "用户反馈：👎",
+      occurredAt: input.occurredAt,
+      recordedAt: input.recordedAt,
     });
   }
 

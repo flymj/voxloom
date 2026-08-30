@@ -3007,6 +3007,19 @@ export class Registry {
     return row === null ? null : inboxFromRow(row);
   }
 
+  getInboxByResponseId(responseId: string): InboxRecord | null {
+    const normalized = responseId.trim();
+    if (normalized === "") throw new Error("responseId is required");
+    const row = this.db
+      .query(
+        `SELECT inbox.* FROM inbox
+         JOIN message_effects ON message_effects.inbox_id=inbox.inbox_id
+         WHERE message_effects.out_track_id=?`,
+      )
+      .get(normalized) as InboxRow | null;
+    return row === null ? null : inboxFromRow(row);
+  }
+
   ensureMessageEffect(inboxId: string): MessageEffectRecord {
     const normalizedInboxId = inboxId.trim();
     if (normalizedInboxId === "") throw new Error("inboxId is required");
