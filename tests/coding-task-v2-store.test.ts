@@ -347,7 +347,7 @@ test("backfills legacy partial rows without preserving partial as lifecycle", ()
   reopened.close();
 });
 
-test("upgrades the v13 terminal delivery constraint without losing delivery outbox rows", () => {
+test("upgrades the v11 delivery shape and terminal constraint without losing delivery outbox rows", () => {
   const value = openStore();
   const bundle = admission(value.identity, "task-v13-delivery");
   value.store.admitCodingTaskAttempt({
@@ -361,25 +361,18 @@ test("upgrades the v13 terminal delivery constraint without losing delivery outb
   const raw = new Database(databasePath, { strict: true });
   raw.exec(`
     PRAGMA foreign_keys=OFF;
-    ALTER TABLE coding_delivery_schedule_outbox RENAME TO coding_delivery_schedule_outbox_v14;
-    ALTER TABLE coding_task_deliveries RENAME TO coding_task_deliveries_v14;
+    ALTER TABLE coding_delivery_schedule_outbox RENAME TO coding_delivery_schedule_outbox_v11;
+    ALTER TABLE coding_task_deliveries RENAME TO coding_task_deliveries_v11;
     CREATE TABLE coding_task_deliveries(
       delivery_id TEXT PRIMARY KEY,
       attempt_id TEXT NOT NULL REFERENCES coding_task_attempts(attempt_id),
       result_id TEXT,
       terminal_status TEXT CHECK(terminal_status IN ('completed','failed','cancelled')),
       kind TEXT NOT NULL CHECK(kind IN ('acceptance','completion_group','completion_direct')),
-      stage TEXT NOT NULL DEFAULT 'acceptance',
-      channel TEXT NOT NULL DEFAULT '',
-      target_conversation_id TEXT NOT NULL DEFAULT '',
-      source_transport_message_id TEXT NOT NULL DEFAULT '',
-      provider_idempotency_key TEXT NOT NULL DEFAULT '',
-      presentation_json TEXT NOT NULL DEFAULT '{}',
       state TEXT NOT NULL CHECK(state IN ('pending','delivering','retry','delivered','dead_letter')),
       content TEXT NOT NULL,
       content_digest TEXT NOT NULL,
       provider_receipt TEXT NOT NULL,
-      provider_message_id TEXT NOT NULL DEFAULT '',
       attempt_count INTEGER NOT NULL,
       last_error TEXT NOT NULL,
       revision INTEGER NOT NULL,
@@ -390,7 +383,15 @@ test("upgrades the v13 terminal delivery constraint without losing delivery outb
         OR (kind!='acceptance' AND terminal_status IS NOT NULL)
       )
     );
-    INSERT INTO coding_task_deliveries SELECT * FROM coding_task_deliveries_v14;
+    INSERT INTO coding_task_deliveries(
+      delivery_id,attempt_id,result_id,terminal_status,kind,state,content,
+      content_digest,provider_receipt,attempt_count,last_error,revision,
+      created_at,updated_at
+    ) SELECT
+      delivery_id,attempt_id,result_id,terminal_status,kind,state,content,
+      content_digest,provider_receipt,attempt_count,last_error,revision,
+      created_at,updated_at
+    FROM coding_task_deliveries_v11;
     CREATE TABLE coding_delivery_schedule_outbox(
       delivery_id TEXT PRIMARY KEY REFERENCES coding_task_deliveries(delivery_id),
       attempt_id TEXT NOT NULL,
@@ -400,12 +401,12 @@ test("upgrades the v13 terminal delivery constraint without losing delivery outb
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
     );
-    INSERT INTO coding_delivery_schedule_outbox SELECT * FROM coding_delivery_schedule_outbox_v14;
-    DROP TABLE coding_delivery_schedule_outbox_v14;
-    DROP TABLE coding_task_deliveries_v14;
+    INSERT INTO coding_delivery_schedule_outbox SELECT * FROM coding_delivery_schedule_outbox_v11;
+    DROP TABLE coding_delivery_schedule_outbox_v11;
+    DROP TABLE coding_task_deliveries_v11;
     PRAGMA foreign_keys=ON;
   `);
-  raw.query("UPDATE workspace_meta SET schema_version=13 WHERE singleton=1").run();
+  raw.query("UPDATE workspace_meta SET schema_version=11 WHERE singleton=1").run();
   raw.close();
 
   const reopened = WorkspaceStore.open({
@@ -430,6 +431,19 @@ test("upgrades the v13 terminal delivery constraint without losing delivery outb
     "SELECT sql FROM sqlite_schema WHERE type='table' AND name='coding_task_deliveries'",
   ).get() as { sql: string };
   expect(deliverySql.sql).toContain("'waiting_user'");
+  expect(schema.query(
+    `SELECT stage,channel,target_conversation_id,source_transport_message_id,
+            provider_idempotency_key,presentation_json,provider_message_id
+       FROM coding_task_deliveries WHERE delivery_id=?`,
+  ).get(bundle.acceptanceDelivery.deliveryId)).toEqual({
+    stage: "acceptance",
+    channel: "",
+    target_conversation_id: "",
+    source_transport_message_id: "",
+    provider_idempotency_key: `legacy:${bundle.acceptanceDelivery.deliveryId}`,
+    presentation_json: "{}",
+    provider_message_id: "",
+  });
   schema.close();
   reopened.close();
 });

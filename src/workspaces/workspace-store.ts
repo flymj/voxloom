@@ -3936,6 +3936,11 @@ function upgradeCodingDeliveryTerminalStatus(database: Database): void {
     "SELECT sql FROM sqlite_schema WHERE type='table' AND name='coding_task_deliveries'",
   ).get() as { sql: string } | null;
   if (table === null || table.sql.includes("waiting_user")) return;
+  const legacyColumns = new Set((database.query(
+    "PRAGMA table_info(coding_task_deliveries)",
+  ).all() as Array<{ name: string }>).map((column) => column.name));
+  const legacyValue = (column: string, fallback: string): string =>
+    legacyColumns.has(column) ? column : fallback;
   database.exec(`
     ALTER TABLE coding_delivery_schedule_outbox RENAME TO coding_delivery_schedule_outbox_v13;
     ALTER TABLE coding_task_deliveries RENAME TO coding_task_deliveries_v13;
@@ -3966,7 +3971,24 @@ function upgradeCodingDeliveryTerminalStatus(database: Database): void {
         OR (kind!='acceptance' AND terminal_status IS NOT NULL)
       )
     );
-    INSERT INTO coding_task_deliveries SELECT * FROM coding_task_deliveries_v13;
+    INSERT INTO coding_task_deliveries(
+      delivery_id,attempt_id,result_id,terminal_status,kind,stage,channel,
+      target_conversation_id,source_transport_message_id,
+      provider_idempotency_key,presentation_json,state,content,content_digest,
+      provider_receipt,provider_message_id,attempt_count,last_error,revision,
+      created_at,updated_at
+    ) SELECT
+      delivery_id,attempt_id,result_id,terminal_status,kind,
+      ${legacyValue("stage", "CASE WHEN kind='acceptance' THEN 'acceptance' ELSE 'terminal' END")},
+      ${legacyValue("channel", "''")},
+      ${legacyValue("target_conversation_id", "''")},
+      ${legacyValue("source_transport_message_id", "''")},
+      ${legacyValue("provider_idempotency_key", "'legacy:' || delivery_id")},
+      ${legacyValue("presentation_json", "'{}'")},
+      state,content,content_digest,provider_receipt,
+      ${legacyValue("provider_message_id", "''")},
+      attempt_count,last_error,revision,created_at,updated_at
+    FROM coding_task_deliveries_v13;
     CREATE TABLE coding_delivery_schedule_outbox(
       delivery_id TEXT PRIMARY KEY REFERENCES coding_task_deliveries(delivery_id),
       attempt_id TEXT NOT NULL,
@@ -3976,7 +3998,11 @@ function upgradeCodingDeliveryTerminalStatus(database: Database): void {
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
     );
-    INSERT INTO coding_delivery_schedule_outbox SELECT * FROM coding_delivery_schedule_outbox_v13;
+    INSERT INTO coding_delivery_schedule_outbox(
+      delivery_id,attempt_id,installation_id,available_at,state,created_at,updated_at
+    ) SELECT
+      delivery_id,attempt_id,installation_id,available_at,state,created_at,updated_at
+    FROM coding_delivery_schedule_outbox_v13;
     DROP TABLE coding_delivery_schedule_outbox_v13;
     DROP TABLE coding_task_deliveries_v13;
   `);
