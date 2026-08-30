@@ -25,6 +25,11 @@ import { reduceCodingExecutorObservation } from "./task-result-reducer.ts";
 import { PublicPathPolicy } from "../presentation/public-path-policy.ts";
 import { DEFAULT_WAITING_PROMPT_TTL_MS } from "./task-lineage.ts";
 import { CodingTaskOutboxReconciler } from "./task-outbox-reconciler.ts";
+import {
+  mapAerieCodingResult,
+  type CodingTerminalDecision,
+} from "./aerie-result-mapper.ts";
+import { CodingCommandService } from "./coding-command-service.ts";
 
 const MAX_EXECUTION_ATTEMPTS = 5;
 
@@ -68,6 +73,10 @@ export class CodingTaskExecutionCoordinator {
     if (logicalTask === null || durableAttempt === null) {
       throw new Error("coding task has no durable attempt");
     }
+    const eventSourced = store.domainEvents().readAggregate(
+      "coding_task",
+      input.task.taskId,
+    ).some((event) => event.eventType === "CodingTaskAdmitted");
     let task = store.getCodingTask(input.task.taskId) ?? input.task;
     if (
       owned.status === "cancel_requested" &&
@@ -106,7 +115,10 @@ export class CodingTaskExecutionCoordinator {
       }
       ownedAttemptSchedule = currentSchedule;
     }
-    if (durableAttempt.status === "queued" || durableAttempt.status === "waiting_user") {
+    if (
+      !eventSourced &&
+      (durableAttempt.status === "queued" || durableAttempt.status === "waiting_user")
+    ) {
       durableAttempt = store.transitionCodingTaskAttempt({
         attemptId: durableAttempt.attemptId,
         expectedRevision: durableAttempt.revision,
@@ -115,7 +127,10 @@ export class CodingTaskExecutionCoordinator {
         updatedAt: now(),
         patch: { startedAt: durableAttempt.startedAt ?? now() },
       });
-    } else if (durableAttempt.status !== "running") {
+    } else if (
+      durableAttempt.status !== "running" &&
+      !(eventSourced && durableAttempt.status === "queued")
+    ) {
       return;
     }
     const durableAttemptId = durableAttempt.attemptId;
@@ -222,12 +237,19 @@ export class CodingTaskExecutionCoordinator {
       }
       const current = store.getCodingTask(task.taskId);
       if (current === null) throw new Error(`coding task ${task.taskId} disappeared`);
-      const persistedStatus = outcome.status === "partial"
-        ? (outcome.resultText.trim() === "" &&
-            (outcome.publicSummary?.trim() ?? "") === ""
-          ? "failed"
-          : "completed")
-        : outcome.status;
+      const terminalDecision = eventSourced
+        ? terminalDecisionFromOutcome(outcome)
+        : null;
+      const persistedStatus = terminalDecision === null
+        ? outcome.status === "partial"
+          ? (outcome.resultText.trim() === "" &&
+              (outcome.publicSummary?.trim() ?? "") === ""
+            ? "failed"
+            : "completed")
+          : outcome.status
+        : terminalDecision.lifecycle === "waiting_user"
+        ? "waiting"
+        : terminalDecision.lifecycle;
       const attention = persistedStatus === "waiting";
       if (!isTerminal(current.status)) {
         const publicProjection = {
@@ -259,14 +281,23 @@ export class CodingTaskExecutionCoordinator {
           },
         });
       }
-      durableAttempt = persistDurableAttemptOutcome({
-        registry,
-        store,
-        attempt: durableAttempt,
-        logicalTask,
-        legacyTask: current,
-        outcome,
-      });
+      durableAttempt = terminalDecision === null
+        ? persistDurableAttemptOutcome({
+            registry,
+            store,
+            attempt: durableAttempt,
+            logicalTask,
+            legacyTask: current,
+            outcome,
+          })
+        : persistEventSourcedAttemptOutcome({
+            registry,
+            store,
+            attempt: durableAttempt,
+            legacyTask: current,
+            outcome,
+            decision: terminalDecision,
+          });
       new CodingTaskOutboxReconciler({ registry, workspaces })
         .reconcileInstallation(input.installation, outcome.completedAt);
       if (attention) {
@@ -275,7 +306,9 @@ export class CodingTaskExecutionCoordinator {
           throw new Error(`coding task ${task.taskId} did not enter attention state`);
         }
         retainCodingTaskContext(store, paused, "attention", outcome.completedAt);
-        if (paused.messageProtocolVersion === 1) {
+        if (eventSourced) {
+          // Protocol v3 delivery is projected exclusively from domain events.
+        } else if (paused.messageProtocolVersion === 1) {
           ensureCodingTaskNotification(registry, store, paused, outcome.completedAt);
         } else if (paused.completionDelivery === "proactive_required") {
           materializeCodingTaskCompletionEffects(
@@ -297,7 +330,9 @@ export class CodingTaskExecutionCoordinator {
         throw new Error(`coding task ${task.taskId} did not become terminal`);
       }
       retainCodingTaskContext(store, terminal, "terminal", outcome.completedAt);
-      if (terminal.messageProtocolVersion === 1) {
+      if (eventSourced) {
+        // Protocol v3 delivery is projected exclusively from domain events.
+      } else if (terminal.messageProtocolVersion === 1) {
         ensureCodingTaskNotification(registry, store, terminal, outcome.completedAt);
       } else if (terminal.completionDelivery === "proactive_required") {
         materializeCodingTaskCompletionEffects(
@@ -423,6 +458,63 @@ function settleTerminalExecution(input: {
   const summary = input.status === "cancelled"
     ? "任务已取消。"
     : safeDetail || "编程任务执行失败。";
+  const eventSourced = input.store.domainEvents().readAggregate(
+    "coding_task",
+    input.task.taskId,
+  ).some((event) => event.eventType === "CodingTaskAdmitted");
+  if (eventSourced) {
+    const commands = new CodingCommandService(input.store);
+    const currentAttempt = input.store.getCodingTaskAttempt(input.attempt.attemptId);
+    const currentRun = currentAttempt?.currentRunId === null || currentAttempt === null
+      ? null
+      : input.store.getCodingExecutionRun(currentAttempt.currentRunId);
+    const terminalDigest = canonicalDigest({
+      status: input.status,
+      detailDigest: sha256Text(safeDetail),
+    });
+    if (currentRun?.status === "running") {
+      commands.observeTerminal({
+        commandId: `coding-terminal-fallback:${currentRun.runId}:${terminalDigest}`,
+        correlationId: input.task.taskId,
+        actor: {
+          kind: "executor",
+          id: input.attempt.executorIdentity || input.attempt.executorKind,
+        },
+        attemptId: input.attempt.attemptId,
+        runId: currentRun.runId,
+        status: input.status === "cancelled" ? "cancelled" : "failed",
+        terminalDigest,
+        observedAt: input.completedAt,
+      });
+    }
+    commands.settleAttempt({
+      commandId: `coding-settle:${input.attempt.attemptId}:${terminalDigest}`,
+      correlationId: input.task.taskId,
+      actor: { kind: "agent", id: input.task.agentId },
+      attemptId: input.attempt.attemptId,
+      decision: input.status === "cancelled"
+        ? { lifecycle: "cancelled", reason: safeDetail || "coding task was cancelled" }
+        : {
+            lifecycle: "failed",
+            code: "coding_executor_failed",
+            message: safeDetail || "coding executor failed",
+            retryable: false,
+          },
+      endedAt: input.completedAt,
+      waitingExpiresAt: input.completedAt + DEFAULT_WAITING_PROMPT_TTL_MS,
+    });
+    const attemptSchedule = input.registry.getCodingAttemptSchedule(input.attempt.attemptId);
+    if (
+      attemptSchedule?.status === "running" ||
+      attemptSchedule?.status === "cancel_requested"
+    ) {
+      input.registry.completeCodingAttemptSchedule(
+        input.attempt.attemptId,
+        input.status,
+        input.completedAt,
+      );
+    }
+  }
   const projection = {
     ...latest.publicProjection,
     status: input.status,
@@ -495,7 +587,9 @@ function settleTerminalExecution(input: {
     workspaces: input.workspaces,
   }).reconcileInstallation(input.installation, input.completedAt);
   retainCodingTaskContext(input.store, terminal, "terminal", input.completedAt);
-  if (terminal.messageProtocolVersion === 1) {
+  if (eventSourced) {
+    // Protocol v3 delivery is projected exclusively from domain events.
+  } else if (terminal.messageProtocolVersion === 1) {
     ensureCodingTaskNotification(
       input.registry,
       input.store,
@@ -525,6 +619,112 @@ function isRetryableExecutionError(error: unknown): boolean {
 
 function executionRetryDelay(baseMs: number, attemptCount: number): number {
   return Math.min(30_000, baseMs * 2 ** Math.max(0, attemptCount - 1));
+}
+
+function terminalDecisionFromOutcome(
+  outcome: Awaited<ReturnType<CodingTaskExecutor["execute"]>>,
+): CodingTerminalDecision {
+  if (outcome.codingResult !== undefined) {
+    return mapAerieCodingResult(outcome.codingResult);
+  }
+  const reduction = reduceCodingExecutorObservation({
+    executorStatus: outcome.status,
+    resultText: outcome.publicSummary?.trim() || outcome.resultText,
+    errorText: outcome.errorText,
+    missingEvidence: [],
+    facts: [],
+    evidence: outcome.evidence ?? [],
+    artifacts: outcome.artifacts ?? [],
+  });
+  if (reduction.status === "completed") {
+    return { lifecycle: "completed", result: reduction.result };
+  }
+  if (reduction.status === "waiting_user") {
+    return { lifecycle: "waiting_user", question: reduction.prompt };
+  }
+  if (reduction.status === "cancelled") {
+    return { lifecycle: "cancelled", reason: reduction.failure };
+  }
+  return {
+    lifecycle: "failed",
+    code: "coding_executor_failed",
+    message: reduction.failure,
+    retryable: false,
+  };
+}
+
+function persistEventSourcedAttemptOutcome(input: {
+  registry: Registry;
+  store: ReturnType<WorkspaceManager["open"]>;
+  attempt: CodingTaskAttempt;
+  legacyTask: CodingTaskRecord;
+  outcome: Awaited<ReturnType<CodingTaskExecutor["execute"]>>;
+  decision: CodingTerminalDecision;
+}): CodingTaskAttempt {
+  const current = input.store.getCodingTaskAttempt(input.attempt.attemptId);
+  if (current === null) throw new Error("coding task attempt disappeared");
+  const permission = input.store.getCodingPermissionSnapshot(
+    current.permissionSnapshotId,
+  );
+  if (permission === null) throw new Error("coding task attempt authority disappeared");
+  let decision = input.decision;
+  if (decision.lifecycle === "completed") {
+    const artifacts = [...decision.result.artifacts];
+    const gaps = [...decision.result.gaps];
+    if (
+      permission.accessMode === "read_only" &&
+      !artifacts.some((artifact) => artifact.kind === "comment" || artifact.kind === "report")
+    ) {
+      artifacts.push({
+        kind: "comment",
+        label: "代码审阅结论",
+        reference: `result:${resultId(current.attemptId)}`,
+        digest: sha256Text(decision.result.summary),
+      });
+    }
+    if (
+      permission.accessMode === "controlled_write" &&
+      !artifacts.some((artifact) =>
+        artifact.kind === "patch" || artifact.kind === "commit" || artifact.kind === "pull_request"
+      )
+    ) {
+      gaps.push("未提供 Patch、Commit 或 PR 产物");
+    }
+    if (permission.accessMode === "controlled_write" && decision.result.evidence.length === 0) {
+      gaps.push("未提供结构化验证证据");
+    }
+    decision = {
+      lifecycle: "completed",
+      result: {
+        ...decision.result,
+        quality: gaps.length === 0 ? "complete" : "with_gaps",
+        artifacts,
+        gaps: [...new Set(gaps)],
+      },
+    };
+  }
+  const terminalDigest = input.outcome.terminalDigest ?? canonicalDigest({
+    status: input.outcome.status,
+    resultTextDigest: sha256Text(input.outcome.resultText),
+    errorTextDigest: sha256Text(input.outcome.errorText),
+  });
+  new CodingCommandService(input.store).settleAttempt({
+    commandId: `coding-settle:${current.attemptId}:${terminalDigest}`,
+    correlationId: input.legacyTask.taskId,
+    actor: { kind: "agent", id: input.legacyTask.agentId },
+    attemptId: current.attemptId,
+    decision,
+    endedAt: input.outcome.completedAt,
+    waitingExpiresAt: input.outcome.completedAt + DEFAULT_WAITING_PROMPT_TTL_MS,
+  });
+  const settled = input.store.getCodingTaskAttempt(current.attemptId);
+  if (settled === null) throw new Error("settled coding attempt disappeared");
+  input.registry.completeCodingAttemptSchedule(
+    current.attemptId,
+    decision.lifecycle,
+    input.outcome.completedAt,
+  );
+  return settled;
 }
 
 function persistDurableAttemptOutcome(input: {

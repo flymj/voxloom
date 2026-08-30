@@ -11,6 +11,7 @@ import type {
   CodingTaskReference,
   CodingTaskSpec,
   LogicalCodingTask,
+  CodingExecutionRun,
 } from "./task-attempt-model.ts";
 import type { CodingDeliveryRequestV1 } from "./coding-events.ts";
 import { codingEventProjector } from "./coding-projection.ts";
@@ -21,6 +22,39 @@ import {
   verifyWaitingPromptAnchor,
 } from "./task-lineage.ts";
 import { sha256Text } from "./canonical-digest.ts";
+import {
+  createCodingTaskResult,
+  resultId,
+} from "./task-attempt-model.ts";
+import type { CodingTerminalDecision } from "./aerie-result-mapper.ts";
+
+export interface StartCodingRunCommand {
+  commandId: string;
+  correlationId: string;
+  actor: DomainEventActor;
+  run: CodingExecutionRun;
+}
+
+export interface ObserveCodingTerminalCommand {
+  commandId: string;
+  correlationId: string;
+  actor: DomainEventActor;
+  attemptId: string;
+  runId: string;
+  status: CodingExecutionRun["status"];
+  terminalDigest: string;
+  observedAt: number;
+}
+
+export interface SettleCodingAttemptCommand {
+  commandId: string;
+  correlationId: string;
+  actor: DomainEventActor;
+  attemptId: string;
+  decision: CodingTerminalDecision;
+  endedAt: number;
+  waitingExpiresAt: number;
+}
 
 export interface AdmitCodingTaskCommand {
   commandId: string;
@@ -375,4 +409,280 @@ export class CodingCommandService {
       result: { attemptId: anchor.attemptId },
     }, (appended) => runner.applyInline(codingEventProjector, appended));
   }
+
+  startRun(
+    input: StartCodingRunCommand,
+  ): AppendCommandResult<{ runId: string }> {
+    const events = this.store.domainEvents();
+    const runner = this.store.projectionRunner();
+    runner.catchUp(codingEventProjector);
+    const existingCommandEvents = events.readCommand(input.commandId);
+    const replaying = existingCommandEvents.length > 0;
+    const attempt = this.store.getCodingTaskAttempt(input.run.attemptId);
+    const permission = attempt === null
+      ? null
+      : this.store.getCodingPermissionSnapshot(attempt.permissionSnapshotId);
+    if (
+      attempt === null ||
+      permission === null ||
+      (!replaying && attempt.status !== "queued") ||
+      input.run.status !== "running" ||
+      input.run.authorityDigest !== permission.snapshotDigest
+    ) {
+      throw new Error("coding Run start does not match the queued attempt authority");
+    }
+    const aggregate = events.readAggregate("coding_attempt", attempt.attemptId);
+    const existingEvent = existingCommandEvents.find((item) =>
+      item.aggregateType === "coding_attempt"
+    );
+    const eventId = `${input.commandId}:run-started`;
+    return events.appendCommand({
+      commandId: input.commandId,
+      correlationId: input.correlationId,
+      appends: [{
+        aggregateType: "coding_attempt",
+        aggregateId: attempt.attemptId,
+        expectedSequence: replaying
+          ? (existingEvent?.aggregateSequence ?? 1) - 1
+          : aggregate.length,
+        events: [event(
+          eventId,
+          "CodingRunStarted",
+          input.run.createdAt,
+          input.actor,
+          replaying ? existingEvent?.causationEventId ?? null : aggregate.at(-1)?.eventId ?? null,
+          { run: input.run },
+        )],
+      }],
+      result: { runId: input.run.runId },
+    }, (appended) => runner.applyInline(codingEventProjector, appended));
+  }
+
+  observeTerminal(
+    input: ObserveCodingTerminalCommand,
+  ): AppendCommandResult<{ runId: string }> {
+    const events = this.store.domainEvents();
+    const runner = this.store.projectionRunner();
+    runner.catchUp(codingEventProjector);
+    const existingCommandEvents = events.readCommand(input.commandId);
+    const replaying = existingCommandEvents.length > 0;
+    const run = this.store.getCodingExecutionRun(input.runId);
+    if (
+      run === null ||
+      run.attemptId !== input.attemptId ||
+      (!replaying && run.status !== "running") ||
+      input.status === "queued" ||
+      input.status === "running"
+    ) {
+      throw new Error("coding terminal observation has no running Run");
+    }
+    const aggregate = events.readAggregate("coding_attempt", input.attemptId);
+    const existingEvent = existingCommandEvents.find((item) =>
+      item.aggregateType === "coding_attempt"
+    );
+    const eventId = `${input.commandId}:terminal-observed`;
+    return events.appendCommand({
+      commandId: input.commandId,
+      correlationId: input.correlationId,
+      appends: [{
+        aggregateType: "coding_attempt",
+        aggregateId: input.attemptId,
+        expectedSequence: replaying
+          ? (existingEvent?.aggregateSequence ?? 1) - 1
+          : aggregate.length,
+        events: [event(
+          eventId,
+          "CodingRunTerminalObserved",
+          input.observedAt,
+          input.actor,
+          replaying ? existingEvent?.causationEventId ?? null : aggregate.at(-1)?.eventId ?? null,
+          {
+            attemptId: input.attemptId,
+            runId: input.runId,
+            status: input.status,
+            terminalContentId: `terminal:${input.terminalDigest}`,
+            terminalDigest: input.terminalDigest,
+            observedAt: input.observedAt,
+          },
+        )],
+      }],
+      result: { runId: input.runId },
+    }, (appended) => runner.applyInline(codingEventProjector, appended));
+  }
+
+  settleAttempt(
+    input: SettleCodingAttemptCommand,
+  ): AppendCommandResult<{
+    attemptId: string;
+    resultId: string | null;
+    deliveryId: string;
+  }> {
+    const events = this.store.domainEvents();
+    const runner = this.store.projectionRunner();
+    runner.catchUp(codingEventProjector);
+    const existingCommandEvents = events.readCommand(input.commandId);
+    const replaying = existingCommandEvents.length > 0;
+    const attempt = this.store.getCodingTaskAttempt(input.attemptId);
+    const maySettleWithoutRun = attempt?.status === "queued" &&
+      (input.decision.lifecycle === "failed" || input.decision.lifecycle === "cancelled");
+    if (
+      attempt === null ||
+      (!replaying && attempt.status !== "running" && !maySettleWithoutRun)
+    ) {
+      throw new Error("coding attempt is not running at settlement");
+    }
+    const aggregate = events.readAggregate("coding_attempt", input.attemptId);
+    const firstExistingAttemptEvent = existingCommandEvents.find((item) =>
+      item.aggregateType === "coding_attempt"
+    );
+    const causationEventId = replaying
+      ? firstExistingAttemptEvent?.causationEventId ?? null
+      : aggregate.at(-1)?.eventId ?? null;
+    if (
+      !replaying &&
+      !maySettleWithoutRun &&
+      aggregate.at(-1)?.eventType !== "CodingRunTerminalObserved"
+    ) {
+      throw new Error("coding attempt has no terminal Run observation");
+    }
+    const acceptanceId = `${input.attemptId}:delivery:acceptance`;
+    const acceptanceEvent = events.readAggregate("coding_delivery", acceptanceId)
+      .find((item) => item.eventType === "AcceptanceDeliveryRequested");
+    const acceptance = acceptanceEvent?.payload as {
+      delivery?: CodingDeliveryRequestV1;
+    } | undefined;
+    if (acceptance?.delivery === undefined) {
+      throw new Error("coding attempt has no acceptance delivery anchor");
+    }
+
+    const settlementEvents: NewDomainEvent[] = [];
+    let publishedResultId: string | null = null;
+    let lifecycleEventId: string;
+    if (input.decision.lifecycle === "completed") {
+      const result = createCodingTaskResult({
+        resultId: resultId(input.attemptId),
+        attemptId: input.attemptId,
+        draft: input.decision.result,
+        createdAt: input.endedAt,
+      });
+      publishedResultId = result.resultId;
+      const resultEventId = `${input.commandId}:result-published`;
+      settlementEvents.push(event(
+        resultEventId,
+        "CodingResultPublished",
+        input.endedAt,
+        input.actor,
+        causationEventId,
+        { result },
+      ));
+      lifecycleEventId = `${input.commandId}:attempt-completed`;
+      settlementEvents.push(event(
+        lifecycleEventId,
+        "CodingAttemptCompleted",
+        input.endedAt,
+        input.actor,
+        resultEventId,
+        { attemptId: input.attemptId, endedAt: input.endedAt, reasonCode: "completed" },
+      ));
+    } else if (input.decision.lifecycle === "waiting_user") {
+      lifecycleEventId = `${input.commandId}:attempt-waiting`;
+      settlementEvents.push(event(
+        lifecycleEventId,
+        "CodingAttemptWaitingForUser",
+        input.endedAt,
+        input.actor,
+        causationEventId,
+        {
+          attemptId: input.attemptId,
+          waitingPrompt: {
+            waitingPromptId: `${input.attemptId}:waiting:${replaying ? attempt.revision : attempt.revision + 1}`,
+            attemptId: input.attemptId,
+            prompt: input.decision.question,
+            promptDigest: sha256Text(input.decision.question),
+            state: "active",
+            expectedAttemptRevision: replaying ? attempt.revision : attempt.revision + 1,
+            expiresAt: input.waitingExpiresAt,
+            answeredByInboxId: null,
+            createdAt: input.endedAt,
+            updatedAt: input.endedAt,
+          },
+        },
+      ));
+    } else {
+      const cancelled = input.decision.lifecycle === "cancelled";
+      lifecycleEventId = `${input.commandId}:attempt-${cancelled ? "cancelled" : "failed"}`;
+      settlementEvents.push(event(
+        lifecycleEventId,
+        cancelled ? "CodingAttemptCancelled" : "CodingAttemptFailed",
+        input.endedAt,
+        input.actor,
+        causationEventId,
+        {
+          attemptId: input.attemptId,
+          endedAt: input.endedAt,
+          reasonCode: input.decision.lifecycle === "failed"
+            ? input.decision.code
+            : "cancelled",
+        },
+      ));
+    }
+    const terminalStatus = input.decision.lifecycle;
+    const content = terminalContent(input.decision);
+    const deliveryId = `${input.attemptId}:delivery:terminal`;
+    const delivery: CodingDeliveryRequestV1 = {
+      deliveryId,
+      attemptId: input.attemptId,
+      resultId: publishedResultId,
+      terminalStatus,
+      stage: "terminal",
+      channel: acceptance.delivery.channel,
+      targetConversationId: acceptance.delivery.targetConversationId,
+      sourceTransportMessageId: acceptance.delivery.sourceTransportMessageId,
+      providerIdempotencyKey: deliveryId,
+      presentation: { kind: "text", text: content, format: "markdown" },
+      contentDigest: sha256Text(content),
+      createdAt: input.endedAt,
+    };
+    const result = { attemptId: input.attemptId, resultId: publishedResultId, deliveryId };
+    return events.appendCommand({
+      commandId: input.commandId,
+      correlationId: input.correlationId,
+      appends: [
+        {
+          aggregateType: "coding_attempt",
+          aggregateId: input.attemptId,
+          expectedSequence: replaying
+            ? (firstExistingAttemptEvent?.aggregateSequence ?? 1) - 1
+            : aggregate.length,
+          events: settlementEvents,
+        },
+        {
+          aggregateType: "coding_delivery",
+          aggregateId: deliveryId,
+          expectedSequence: 0,
+          events: [event(
+            `${input.commandId}:terminal-delivery-requested`,
+            "TerminalDeliveryRequested",
+            input.endedAt,
+            input.actor,
+            lifecycleEventId,
+            { delivery },
+          )],
+        },
+      ],
+      result,
+    }, (appended) => runner.applyInline(codingEventProjector, appended));
+  }
+}
+
+function terminalContent(decision: CodingTerminalDecision): string {
+  if (decision.lifecycle === "completed") {
+    const quality = decision.result.quality === "complete" ? "完整" : "有已知缺口";
+    return `代码任务已完成（${quality}）。\n\n${decision.result.summary}`;
+  }
+  if (decision.lifecycle === "waiting_user") {
+    return `代码任务需要你的补充信息。\n\n${decision.question}`;
+  }
+  if (decision.lifecycle === "cancelled") return `代码任务已取消。\n\n${decision.reason}`;
+  return `代码任务执行失败（${decision.code}）。\n\n${decision.message}`;
 }

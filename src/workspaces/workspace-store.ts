@@ -43,7 +43,7 @@ import { ProjectionRunner } from "../events/projection-runner.ts";
 import type { EventProjector } from "../events/domain-event.ts";
 import { ensureCodingTaskV2Schema } from "./coding-task-v2-schema.ts";
 
-const WORKSPACE_SCHEMA_VERSION = 13;
+const WORKSPACE_SCHEMA_VERSION = 14;
 export const MESSAGE_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
 const COUNTABLE_TABLES = new Set([
   "workspace_meta",
@@ -849,7 +849,7 @@ export class WorkspaceStore {
           return;
         }
         if (
-          ![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
+          ![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
           existing.workspace_id !== workspaceId ||
           existing.installation_id !== installationId
         ) {
@@ -1115,6 +1115,9 @@ export class WorkspaceStore {
           }
           if (existing.schema_version < 11) {
             retireLegacyPartialCodingTasks(database);
+          }
+          if (existing.schema_version < 14) {
+            upgradeCodingDeliveryTerminalStatus(database);
           }
           database
             .query(
@@ -3780,6 +3783,57 @@ export class WorkspaceStore {
   }
 }
 
+function upgradeCodingDeliveryTerminalStatus(database: Database): void {
+  const table = database.query(
+    "SELECT sql FROM sqlite_schema WHERE type='table' AND name='coding_task_deliveries'",
+  ).get() as { sql: string } | null;
+  if (table === null || table.sql.includes("waiting_user")) return;
+  database.exec(`
+    ALTER TABLE coding_delivery_schedule_outbox RENAME TO coding_delivery_schedule_outbox_v13;
+    ALTER TABLE coding_task_deliveries RENAME TO coding_task_deliveries_v13;
+    CREATE TABLE coding_task_deliveries(
+      delivery_id TEXT PRIMARY KEY,
+      attempt_id TEXT NOT NULL REFERENCES coding_task_attempts(attempt_id),
+      result_id TEXT,
+      terminal_status TEXT CHECK(terminal_status IN ('completed','failed','waiting_user','cancelled')),
+      kind TEXT NOT NULL CHECK(kind IN ('acceptance','completion_group','completion_direct')),
+      stage TEXT NOT NULL DEFAULT 'acceptance',
+      channel TEXT NOT NULL DEFAULT '',
+      target_conversation_id TEXT NOT NULL DEFAULT '',
+      source_transport_message_id TEXT NOT NULL DEFAULT '',
+      provider_idempotency_key TEXT NOT NULL DEFAULT '',
+      presentation_json TEXT NOT NULL DEFAULT '{}',
+      state TEXT NOT NULL CHECK(state IN ('pending','delivering','retry','delivered','dead_letter')),
+      content TEXT NOT NULL,
+      content_digest TEXT NOT NULL,
+      provider_receipt TEXT NOT NULL,
+      provider_message_id TEXT NOT NULL DEFAULT '',
+      attempt_count INTEGER NOT NULL,
+      last_error TEXT NOT NULL,
+      revision INTEGER NOT NULL,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      CHECK(
+        (kind='acceptance' AND result_id IS NULL AND terminal_status IS NULL)
+        OR (kind!='acceptance' AND terminal_status IS NOT NULL)
+      )
+    );
+    INSERT INTO coding_task_deliveries SELECT * FROM coding_task_deliveries_v13;
+    CREATE TABLE coding_delivery_schedule_outbox(
+      delivery_id TEXT PRIMARY KEY REFERENCES coding_task_deliveries(delivery_id),
+      attempt_id TEXT NOT NULL,
+      installation_id TEXT NOT NULL,
+      available_at INTEGER NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('pending','materialized')),
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    INSERT INTO coding_delivery_schedule_outbox SELECT * FROM coding_delivery_schedule_outbox_v13;
+    DROP TABLE coding_delivery_schedule_outbox_v13;
+    DROP TABLE coding_task_deliveries_v13;
+  `);
+}
+
 function logicalCodingTaskFromRow(row: Record<string, unknown>): LogicalCodingTask {
   return {
     taskId: String(row["task_id"]),
@@ -3907,7 +3961,7 @@ function codingTaskDeliveryFromRow(row: Record<string, unknown>): CodingTaskDeli
     ...base,
     kind: row["kind"] as "completion_group" | "completion_direct",
     resultId: nullableString(row["result_id"]),
-    terminalStatus: row["terminal_status"] as "completed" | "failed" | "cancelled",
+    terminalStatus: row["terminal_status"] as "completed" | "failed" | "waiting_user" | "cancelled",
   };
 }
 

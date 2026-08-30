@@ -342,7 +342,94 @@ test("backfills legacy partial rows without preserving partial as lifecycle", ()
     "SELECT sql FROM sqlite_master WHERE type='table' AND name='coding_tasks'",
   ).get() as { sql: string };
   expect(legacyTaskSql.sql).not.toContain("'partial'");
-  expect(reopened.identity().schemaVersion).toBe(13);
+  expect(reopened.identity().schemaVersion).toBe(14);
+  schema.close();
+  reopened.close();
+});
+
+test("upgrades the v13 terminal delivery constraint without losing delivery outbox rows", () => {
+  const value = openStore();
+  const bundle = admission(value.identity, "task-v13-delivery");
+  value.store.admitCodingTaskAttempt({
+    ...bundle,
+    references: [],
+    scheduleAvailableAt: 100,
+  });
+  const databasePath = value.store.paths.database;
+  value.store.close();
+
+  const raw = new Database(databasePath, { strict: true });
+  raw.exec(`
+    PRAGMA foreign_keys=OFF;
+    ALTER TABLE coding_delivery_schedule_outbox RENAME TO coding_delivery_schedule_outbox_v14;
+    ALTER TABLE coding_task_deliveries RENAME TO coding_task_deliveries_v14;
+    CREATE TABLE coding_task_deliveries(
+      delivery_id TEXT PRIMARY KEY,
+      attempt_id TEXT NOT NULL REFERENCES coding_task_attempts(attempt_id),
+      result_id TEXT,
+      terminal_status TEXT CHECK(terminal_status IN ('completed','failed','cancelled')),
+      kind TEXT NOT NULL CHECK(kind IN ('acceptance','completion_group','completion_direct')),
+      stage TEXT NOT NULL DEFAULT 'acceptance',
+      channel TEXT NOT NULL DEFAULT '',
+      target_conversation_id TEXT NOT NULL DEFAULT '',
+      source_transport_message_id TEXT NOT NULL DEFAULT '',
+      provider_idempotency_key TEXT NOT NULL DEFAULT '',
+      presentation_json TEXT NOT NULL DEFAULT '{}',
+      state TEXT NOT NULL CHECK(state IN ('pending','delivering','retry','delivered','dead_letter')),
+      content TEXT NOT NULL,
+      content_digest TEXT NOT NULL,
+      provider_receipt TEXT NOT NULL,
+      provider_message_id TEXT NOT NULL DEFAULT '',
+      attempt_count INTEGER NOT NULL,
+      last_error TEXT NOT NULL,
+      revision INTEGER NOT NULL,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      CHECK(
+        (kind='acceptance' AND result_id IS NULL AND terminal_status IS NULL)
+        OR (kind!='acceptance' AND terminal_status IS NOT NULL)
+      )
+    );
+    INSERT INTO coding_task_deliveries SELECT * FROM coding_task_deliveries_v14;
+    CREATE TABLE coding_delivery_schedule_outbox(
+      delivery_id TEXT PRIMARY KEY REFERENCES coding_task_deliveries(delivery_id),
+      attempt_id TEXT NOT NULL,
+      installation_id TEXT NOT NULL,
+      available_at INTEGER NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('pending','materialized')),
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    INSERT INTO coding_delivery_schedule_outbox SELECT * FROM coding_delivery_schedule_outbox_v14;
+    DROP TABLE coding_delivery_schedule_outbox_v14;
+    DROP TABLE coding_task_deliveries_v14;
+    PRAGMA foreign_keys=ON;
+  `);
+  raw.query("UPDATE workspace_meta SET schema_version=13 WHERE singleton=1").run();
+  raw.close();
+
+  const reopened = WorkspaceStore.open({
+    workspacesDir: join(value.root, "workspaces"),
+    ...value.identity,
+    now: () => 200,
+  });
+  expect(reopened.identity().schemaVersion).toBe(14);
+  expect(reopened.getCodingTaskDelivery(bundle.acceptanceDelivery.deliveryId))
+    .toEqual(bundle.acceptanceDelivery);
+  expect(reopened.listPendingCodingDeliveryScheduleIntents()).toEqual([{
+    deliveryId: bundle.acceptanceDelivery.deliveryId,
+    attemptId: bundle.attempt.attemptId,
+    installationId: value.identity.installationId,
+    availableAt: 100,
+    state: "pending",
+    createdAt: 100,
+    updatedAt: 100,
+  }]);
+  const schema = new Database(reopened.paths.database, { strict: true });
+  const deliverySql = schema.query(
+    "SELECT sql FROM sqlite_schema WHERE type='table' AND name='coding_task_deliveries'",
+  ).get() as { sql: string };
+  expect(deliverySql.sql).toContain("'waiting_user'");
   schema.close();
   reopened.close();
 });

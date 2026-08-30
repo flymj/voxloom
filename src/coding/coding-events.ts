@@ -27,7 +27,7 @@ export interface CodingDeliveryRequestV1 {
   deliveryId: string;
   attemptId: string;
   resultId: string | null;
-  terminalStatus: "completed" | "failed" | "cancelled" | null;
+  terminalStatus: "completed" | "failed" | "waiting_user" | "cancelled" | null;
   stage: "acceptance" | "terminal";
   channel: CodingChannel;
   targetConversationId: string;

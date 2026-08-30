@@ -203,7 +203,7 @@ export type CodingAcceptanceDelivery = CodingDeliveryBase & {
 export type CodingCompletionDelivery = CodingDeliveryBase & {
   kind: "completion_group" | "completion_direct";
   resultId: string | null;
-  terminalStatus: "completed" | "failed" | "cancelled";
+  terminalStatus: "completed" | "failed" | "waiting_user" | "cancelled";
 };
 
 export type CodingTaskDelivery =

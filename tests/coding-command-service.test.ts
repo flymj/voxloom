@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { canonicalDigest, sha256Text } from "../src/coding/canonical-digest.ts";
+import type { CodingTerminalDecision } from "../src/coding/aerie-result-mapper.ts";
 import type { CodingDeliveryRequestV1 } from "../src/coding/coding-events.ts";
 import {
   attemptId,
@@ -539,5 +540,158 @@ describe("coding command service", () => {
       .toMatchObject({ state: "answered", answeredByInboxId: "reply-inbox-1" });
     expect(value.store.listCodingAttemptInputs(attempt.attemptId)).toHaveLength(2);
     expect(value.store.listPendingCodingScheduleIntents()).toHaveLength(1);
+  });
+
+  test("records Run observation before atomically publishing the completed result and terminal delivery", async () => {
+    const CodingCommandService = await loadCommandService();
+    const value = fixture();
+    const service = new CodingCommandService(value.store);
+    service.admit(value.input);
+    const run = {
+      runId: `${value.input.attempt.attemptId}:execution:1:parent:run-1`,
+      attemptId: value.input.attempt.attemptId,
+      generation: 1,
+      replacesRunId: null,
+      runtimeSessionId: "session-1",
+      runtimeRunId: "run-1",
+      role: "parent" as const,
+      status: "running" as const,
+      authorityDigest: value.input.permissionSnapshot.snapshotDigest,
+      effectiveInputDigest: value.input.taskSpec.specDigest,
+      receipt: {},
+      createdAt: 120,
+      updatedAt: 120,
+      endedAt: null,
+    };
+    const startCommand = {
+      commandId: `coding-run-start:${run.runId}`,
+      correlationId: value.input.correlationId,
+      actor: { kind: "executor" as const, id: "aerie:test" },
+      run,
+    };
+    const started = service.startRun(startCommand);
+    expect(service.startRun(startCommand)).toEqual({ ...started, replayed: true });
+    const observeCommand = {
+      commandId: `aerie-terminal:${run.runId}:sha256:terminal`,
+      correlationId: value.input.correlationId,
+      actor: { kind: "executor" as const, id: "aerie:test" },
+      attemptId: run.attemptId,
+      runId: run.runId,
+      status: "succeeded" as const,
+      terminalDigest: "sha256:terminal",
+      observedAt: 130,
+    };
+    const observed = service.observeTerminal(observeCommand);
+    expect(service.observeTerminal(observeCommand)).toEqual({ ...observed, replayed: true });
+    expect(value.store.getCodingExecutionRun(run.runId)?.status).toBe("succeeded");
+    expect(value.store.getCodingTaskAttempt(run.attemptId)?.status).toBe("running");
+
+    const decision: CodingTerminalDecision = {
+      lifecycle: "completed",
+      result: {
+        quality: "with_gaps",
+        summary: "分析已完成。",
+        facts: [],
+        evidence: [],
+        artifacts: [{ kind: "comment", label: "结论", reference: "result:analysis", digest: "sha256:artifact" }],
+        gaps: ["source evidence unavailable"],
+      },
+    };
+    const settled = service.settleAttempt({
+      commandId: `coding-settle:${run.attemptId}:sha256:terminal`,
+      correlationId: value.input.correlationId,
+      actor: { kind: "agent", id: "agent-1" },
+      attemptId: run.attemptId,
+      decision,
+      endedAt: 140,
+      waitingExpiresAt: 1_000,
+    });
+    expect(service.settleAttempt({
+      commandId: `coding-settle:${run.attemptId}:sha256:terminal`,
+      correlationId: value.input.correlationId,
+      actor: { kind: "agent", id: "agent-1" },
+      attemptId: run.attemptId,
+      decision,
+      endedAt: 140,
+      waitingExpiresAt: 1_000,
+    })).toEqual({ ...settled, replayed: true });
+    expect(value.store.getCodingTaskAttempt(run.attemptId)).toMatchObject({
+      status: "completed",
+      resultId: `${run.attemptId}:result`,
+    });
+    expect(value.store.getCodingTaskResult(`${run.attemptId}:result`)).toMatchObject({
+      quality: "with_gaps",
+      summary: "分析已完成。",
+    });
+    expect(value.store.getCodingTaskDelivery(`${run.attemptId}:delivery:terminal`)).toMatchObject({
+      state: "pending",
+      terminalStatus: "completed",
+      resultId: `${run.attemptId}:result`,
+    });
+    expect(value.store.domainEvents().readAggregate("coding_attempt", run.attemptId)
+      .map((event) => event.eventType)).toEqual([
+        "CodingAttemptCreated",
+        "CodingAttemptQueued",
+        "CodingRunStarted",
+        "CodingRunTerminalObserved",
+        "CodingResultPublished",
+        "CodingAttemptCompleted",
+      ]);
+  });
+
+  test("publishes a waiting prompt and anchored terminal delivery without closing the logical task", async () => {
+    const CodingCommandService = await loadCommandService();
+    const value = fixture();
+    const service = new CodingCommandService(value.store);
+    service.admit(value.input);
+    const run = {
+      runId: `${value.input.attempt.attemptId}:execution:1:parent:waiting`,
+      attemptId: value.input.attempt.attemptId,
+      generation: 1,
+      replacesRunId: null,
+      runtimeSessionId: "session-1",
+      runtimeRunId: "run-waiting",
+      role: "parent" as const,
+      status: "running" as const,
+      authorityDigest: value.input.permissionSnapshot.snapshotDigest,
+      effectiveInputDigest: value.input.taskSpec.specDigest,
+      receipt: {},
+      createdAt: 120,
+      updatedAt: 120,
+      endedAt: null,
+    };
+    service.startRun({
+      commandId: "start-waiting",
+      correlationId: value.input.correlationId,
+      actor: { kind: "executor", id: "aerie:test" },
+      run,
+    });
+    service.observeTerminal({
+      commandId: "observe-waiting",
+      correlationId: value.input.correlationId,
+      actor: { kind: "executor", id: "aerie:test" },
+      attemptId: run.attemptId,
+      runId: run.runId,
+      status: "waiting_input",
+      terminalDigest: "sha256:waiting",
+      observedAt: 130,
+    });
+    service.settleAttempt({
+      commandId: "settle-waiting",
+      correlationId: value.input.correlationId,
+      actor: { kind: "agent", id: "agent-1" },
+      attemptId: run.attemptId,
+      decision: { lifecycle: "waiting_user", question: "请选择目标分支。" },
+      endedAt: 140,
+      waitingExpiresAt: 1_000,
+    });
+    expect(value.store.getCodingTaskAttempt(run.attemptId)).toMatchObject({
+      status: "waiting_user",
+    });
+    expect(value.store.getLogicalCodingTask(value.input.task.taskId)?.status).toBe("open");
+    expect(value.store.getCodingTaskDelivery(`${run.attemptId}:delivery:terminal`)).toMatchObject({
+      terminalStatus: "waiting_user",
+      state: "pending",
+    });
   });
 });

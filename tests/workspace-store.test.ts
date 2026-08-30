@@ -58,8 +58,8 @@ test("two installations open physically separate owner-only workspace stores", (
 
   expect(firstStore.paths.root).not.toBe(secondStore.paths.root);
   expect(firstStore.paths.database).not.toBe(secondStore.paths.database);
-  expect(firstStore.identity()).toEqual({ ...first, schemaVersion: 13 });
-  expect(secondStore.identity()).toEqual({ ...second, schemaVersion: 13 });
+  expect(firstStore.identity()).toEqual({ ...first, schemaVersion: 14 });
+  expect(secondStore.identity()).toEqual({ ...second, schemaVersion: 14 });
   expect(firstStore.count("coding_task_message_effects")).toBe(0);
   expect(firstStore.count("coding_task_attempts")).toBe(0);
   expect(firstStore.count("coding_task_results")).toBe(0);

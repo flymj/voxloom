@@ -55,20 +55,34 @@ function replacementAcceptedRecord(): Extract<AerieCliRecord, { kind: "accepted"
 function terminalRecord(
   state: "completed" | "waiting" | "partial" | "failed" | "cancelled" = "completed",
 ): AerieRunTerminal {
+  const codingStatus = state === "partial" ? "completed" : state === "waiting" ? "waiting_user" : state;
+  const useful = state === "completed" || state === "partial";
   return {
     kind: "terminal",
     command: "run",
-    state,
+    state: state === "partial" ? "completed" : state,
     runId: "run-1",
     sessionId: "session-1",
     taskId: "task-1",
     resumeId: "run-1",
     resultText: state === "completed" ? "done" : "work so far",
     errorText: state === "failed" ? "failed" : "",
-    exitCode: state === "completed" ? 0 : state === "partial" ? 4 : state === "cancelled" ? 130 : 3,
-    data: state === "completed"
-      ? { delivery: { status: "completed", agent_run_id: "run-1" } }
-      : { delivery: { status: state } },
+    exitCode: useful ? 0 : state === "cancelled" ? 130 : state === "failed" ? 5 : 3,
+    data: {},
+    codingResult: {
+      schemaVersion: "aerie.coding-result.v1",
+      runId: "run-1",
+      status: codingStatus,
+      summary: useful ? (state === "partial" ? "work so far" : "done") : "",
+      details: useful ? (state === "partial" ? "work so far" : "done") : "",
+      proposedQuality: useful ? (state === "partial" ? "with_gaps" : "complete") : null,
+      facts: [],
+      evidence: useful ? [{ kind: "source", label: "source", locator: "src:main", digest: "sha256:evidence" }] : [],
+      artifacts: [],
+      gaps: state === "partial" ? ["source evidence unavailable"] : [],
+      waitingQuestion: state === "waiting" ? "work so far" : null,
+      error: state === "failed" ? { code: "failed", message: "failed", retryable: false } : null,
+    },
   };
 }
 
@@ -316,7 +330,7 @@ describe("Aerie coding Runtime adapter", () => {
     expect(result.childRuns).toEqual([]);
   });
 
-  test("requires a successful delivery receipt before reporting completion", async () => {
+  test("uses the versioned coding result without trusting Aerie delivery receipts", async () => {
     const completedWithoutDelivery = terminalRecord();
     completedWithoutDelivery.data = {};
     const process = new ScriptedProcess([
@@ -324,36 +338,23 @@ describe("Aerie coding Runtime adapter", () => {
       [acceptedRecord(), completedWithoutDelivery],
     ]);
     const runtime = new AerieCodingRuntime({ process, dataIdentity: "identity-1", dataDir: "/aerie-data" });
-    await expect(runtime.runCodingTask(input() as never)).rejects.toThrow(
-      "successful delivery receipt",
-    );
+    await expect(runtime.runCodingTask(input() as never)).resolves.toMatchObject({
+      status: "completed",
+      resultText: "done",
+      codingResult: { schemaVersion: "aerie.coding-result.v1", status: "completed" },
+    });
   });
 
-  test("rejects a completed delivery receipt without its Aerie Run identity", async () => {
-    const missingIdentity = terminalRecord();
-    missingIdentity.data = { delivery: { status: "completed" } };
+  test("rejects a terminal Run without its versioned coding result", async () => {
+    const missingResult = terminalRecord();
+    delete missingResult.codingResult;
     const process = new ScriptedProcess([
       [sessionRecord()],
-      [acceptedRecord(), missingIdentity],
+      [acceptedRecord(), missingResult],
     ]);
     const runtime = new AerieCodingRuntime({ process, dataIdentity: "identity-1", dataDir: "/aerie-data" });
     await expect(runtime.runCodingTask(input() as never)).rejects.toThrow(
-      "delivery receipt has no Run identity",
-    );
-  });
-
-  test("rejects a completed delivery receipt for a foreign Aerie Run", async () => {
-    const foreignDelivery = terminalRecord();
-    foreignDelivery.data = {
-      delivery: { status: "completed", agent_run_id: "foreign-run" },
-    };
-    const process = new ScriptedProcess([
-      [sessionRecord()],
-      [acceptedRecord(), foreignDelivery],
-    ]);
-    const runtime = new AerieCodingRuntime({ process, dataIdentity: "identity-1", dataDir: "/aerie-data" });
-    await expect(runtime.runCodingTask(input() as never)).rejects.toThrow(
-      "delivery receipt belongs to a foreign Run",
+      "versioned coding result",
     );
   });
 
@@ -406,7 +407,7 @@ describe("Aerie coding Runtime adapter", () => {
     expect(uncertain.calls).toHaveLength(1);
     expect(uncertain.calls[0]?.args[0]).toBe("run");
     expect(uncertain.calls[0]?.args).toContain("voxloom:task-1");
-    expect(partial).toMatchObject({ status: "partial", runtimeRunId: "run-1" });
+    expect(partial).toMatchObject({ status: "completed", runtimeRunId: "run-1" });
 
     const resumedProcess = new ScriptedProcess([[
       { ...terminalRecord("waiting"), command: "resume" },
@@ -451,6 +452,7 @@ describe("Aerie coding Runtime adapter", () => {
     replacement.taskId = "task-2";
     replacement.resumeId = "run-2";
     replacement.replacesRunId = "run-1";
+    replacement.codingResult = { ...replacement.codingResult!, runId: "run-2" };
     replacement.data = {
       delivery: { status: "completed", agent_run_id: "run-2" },
       replaces_run_id: "run-1",

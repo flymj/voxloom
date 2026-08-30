@@ -17,6 +17,7 @@ import type {
   CodingArtifact,
   CodingEvidence,
 } from "./task-attempt-model.ts";
+import type { AerieCodingResultV1 } from "../aerie/coding-result-contract.ts";
 
 const DEFAULT_POLL_MS = 250;
 
@@ -33,6 +34,8 @@ export interface CodingTaskExecutionOutcome {
   completedAt: number;
   resumeId?: string;
   childRuntimeRunIds?: string[];
+  codingResult?: AerieCodingResultV1;
+  terminalDigest?: string;
 }
 
 export interface CodingTaskExecutor {

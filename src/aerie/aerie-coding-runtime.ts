@@ -150,22 +150,6 @@ function worktreeReceipt(data: Record<string, unknown>): {
   };
 }
 
-function assertCompletedDelivery(result: AerieRunTerminal): void {
-  if (result.state !== "completed") return;
-  const delivery = recordObject(result.data["delivery"]);
-  const status = String(delivery?.["status"] ?? "").trim().toLowerCase();
-  if (!["completed", "delivered", "success"].includes(status)) {
-    throw new Error("Aerie completed without a successful delivery receipt");
-  }
-  const agentRunId = String(delivery?.["agent_run_id"] ?? "").trim();
-  if (agentRunId === "") {
-    throw new Error("Aerie delivery receipt has no Run identity");
-  }
-  if (agentRunId !== result.runId) {
-    throw new Error("Aerie delivery receipt belongs to a foreign Run");
-  }
-}
-
 export class AerieCodingRuntime implements CodingRuntimePort {
   readonly #process: AerieProcessPort;
   readonly #dataIdentity: string;
@@ -320,6 +304,20 @@ export class AerieCodingRuntime implements CodingRuntimePort {
               errorText: ACTIVATION_RESEND_REQUIRED,
               exitCode: 3,
               data: { delivery: { status: "waiting_user" } },
+              codingResult: {
+                schemaVersion: "aerie.coding-result.v1",
+                runId: input.existingRunId,
+                status: "waiting_user",
+                summary: "",
+                details: "",
+                proposedQuality: null,
+                facts: [],
+                evidence: [],
+                artifacts: [],
+                gaps: [],
+                waitingQuestion: ACTIVATION_RESEND_REQUIRED,
+                error: null,
+              },
             };
           } else {
             // This is a deliberate host decision, not a silent resume fallback:
@@ -383,7 +381,10 @@ export class AerieCodingRuntime implements CodingRuntimePort {
       if (result.state === "temporary" || result.state === "unavailable") {
         throw new AerieRetryableError(result.state);
       }
-      assertCompletedDelivery(result);
+      const codingResult = result.codingResult;
+      if (codingResult === undefined) {
+        throw new Error("Aerie terminal result has no versioned coding result");
+      }
       const receipt = worktreeReceipt(result.data);
       if (receipt !== null) {
         if (managedWorktreeId !== "" && managedWorktreeId !== receipt.repositoryId) {
@@ -413,9 +414,27 @@ export class AerieCodingRuntime implements CodingRuntimePort {
         runtimeTaskId: result.taskId || result.runId,
         resumeId: result.resumeId || result.runId,
         status: result.state,
-        resultText: result.resultText,
-        errorText: result.errorText,
+        resultText: codingResult.status === "completed"
+          ? codingResult.details
+          : codingResult.status === "waiting_user"
+          ? codingResult.waitingQuestion ?? ""
+          : "",
+        errorText: codingResult.status === "failed"
+          ? codingResult.error?.message ?? ""
+          : codingResult.status === "cancelled"
+          ? codingResult.error?.message ?? ""
+          : codingResult.status === "waiting_user"
+          ? result.errorText
+          : "",
         childRuns,
+        codingResult,
+        terminalDigest: canonicalDigest({
+          command: result.command,
+          runId: result.runId,
+          exitCode: result.exitCode,
+          data: result.data,
+          codingResult,
+        }),
         ...(replacement === undefined ? {} : { replacement }),
       };
     });

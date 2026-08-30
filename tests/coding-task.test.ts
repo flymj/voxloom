@@ -227,7 +227,7 @@ test("migrates existing coding tasks to the runtime executor identity", () => {
   raw.close();
 
   const reopened = value.workspaces.open(value.installation);
-  expect(reopened.identity().schemaVersion).toBe(13);
+  expect(reopened.identity().schemaVersion).toBe(14);
   expect(reopened.getCodingTask(task.taskId)).toMatchObject({
     request: task.request,
     executorKind: "runtime",
@@ -1336,6 +1336,119 @@ test("foreground admission replay reports the existing live owner", () => {
   ).toBeNull();
 });
 
+test("background Aerie execution settles through the event stream before requesting one terminal delivery", async () => {
+  const value = fixture("group-event-terminal");
+  const admitted = new CodingTaskService(
+    value.registry,
+    value.workspaces,
+  ).admitForIntake({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    brief: {
+      schemaVersion: "voxloom.coding-task-brief.v1",
+      intention: "解释后台执行链路",
+      steps: ["阅读代码", "给出证据"],
+      deliverables: ["分析结论"],
+      source: "model",
+    },
+    backgroundAcknowledgement: "收到，已交给后台 Coding Agent 处理。",
+    workerId: "dispatcher-event",
+    leaseMs: 1_000,
+    requiresWrite: false,
+    admittedAt: 20,
+  });
+  const runtime: CodingRuntimePort = {
+    async runCodingTask(input) {
+      await input.onSessionPrepared?.("session-event");
+      await input.onStarted?.({
+        runtimeSessionId: "session-event",
+        runtimeRunId: "run-event",
+      });
+      return {
+        correlationId: input.correlationId,
+        runtimeSessionId: "session-event",
+        runtimeRunId: "run-event",
+        runtimeTaskId: "task-event",
+        status: "completed",
+        resultText: "后台执行由事件驱动。",
+        errorText: "",
+        childRuns: [],
+        terminalDigest: "sha256:terminal-event",
+        codingResult: {
+          schemaVersion: "aerie.coding-result.v1",
+          runId: "run-event",
+          status: "completed",
+          summary: "后台执行由事件驱动。",
+          details: "后台执行由事件驱动，终态结果和发送状态相互独立。",
+          proposedQuality: "complete",
+          facts: ["终态观察先于结果发布。"],
+          evidence: [{
+            kind: "source",
+            label: "执行协调器",
+            locator: "src:task-execution-coordinator",
+            digest: "sha256:evidence",
+          }],
+          artifacts: [],
+          gaps: [],
+          waitingQuestion: null,
+          error: null,
+        },
+      };
+    },
+    async mergeCodingChild() { return {}; },
+    async cancelCodingTask() {},
+  };
+  const runner = new TaskRunner({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    runtime,
+    integration: new IntegrationCoordinator({
+      registry: value.registry,
+      runtime,
+      workerId: "integration-event",
+      leaseMs: 1_000,
+    }),
+    now: () => 30,
+  });
+  const scheduler = new CodingTaskScheduler({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    executor: runner,
+    workerId: "scheduler-event",
+    leaseMs: 1_000,
+    now: () => 25,
+  });
+
+  await scheduler.tick(25);
+  await scheduler.stop();
+
+  const store = value.workspaces.open(value.installation);
+  expect(store.getCodingTask(admitted.task.taskId)?.errorText).toBe("");
+  expect(store.domainEvents().readAfter(0, 32).map((event) => event.eventType)).toEqual([
+    "CodingTaskAdmitted",
+    "CodingAttemptCreated",
+    "CodingAttemptQueued",
+    "AcceptanceDeliveryRequested",
+    "CodingRunStarted",
+    "CodingRunTerminalObserved",
+    "CodingResultPublished",
+    "CodingAttemptCompleted",
+    "TerminalDeliveryRequested",
+  ]);
+  const attempt = store.getCodingTaskAttempt(`${admitted.task.taskId}:attempt:1`)!;
+  expect(attempt).toMatchObject({ status: "completed" });
+  expect(store.getCodingTaskResult(attempt.resultId!)).toMatchObject({
+    quality: "complete",
+    summary: "后台执行由事件驱动，终态结果和发送状态相互独立。",
+  });
+  expect(store.getCodingTaskDelivery(`${attempt.attemptId}:delivery:terminal`)).toMatchObject({
+    state: "pending",
+    terminalStatus: "completed",
+  });
+});
+
 test("coordinator suppresses public output and terminal writes after ownership loss", async () => {
   const value = fixture("group-a");
   const foregroundAgent = value.registry.updateAgent(
@@ -2192,6 +2305,15 @@ test("Aerie executor identity and waiting task remain durable until explicit res
     executorKind: "aerie",
     executorIdentity: "sha256:aerie-binary-v1",
   });
+  const latestAttemptId = value.workspaces.open(value.installation)
+    .getLogicalCodingTask(task.taskId)!.latestAttemptId;
+  expect(value.workspaces.open(value.installation)
+    .listCodingExecutionRuns(latestAttemptId)
+    .filter((run) => run.role === "parent")
+    .map((run) => ({ generation: run.generation, status: run.status })))
+    .toEqual([
+      { generation: 1, status: "succeeded" },
+    ]);
 });
 
 test("only an explicit activation-resend retry authorizes a linked replacement", async () => {

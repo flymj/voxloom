@@ -5,6 +5,7 @@ import type {
   CodingTaskSpec,
 } from "../coding/task-attempt-model.ts";
 import type { RuntimeOutputEvent } from "../domain.ts";
+import type { AerieCodingResultV1 } from "../aerie/coding-result-contract.ts";
 
 export const ACTIVATION_RESEND_REQUIRED =
   "Aerie Runtime changed; explicit operator approval is required before linked resend";
@@ -63,6 +64,8 @@ export interface CodingRuntimeTaskResult {
   resultText: string;
   errorText: string;
   childRuns: CodingRuntimeChild[];
+  codingResult?: AerieCodingResultV1;
+  terminalDigest?: string;
   replacement?: {
     sourceRunId: string;
     requestId: string;

@@ -178,7 +178,7 @@ export function ensureCodingTaskV2Schema(
       delivery_id TEXT PRIMARY KEY,
       attempt_id TEXT NOT NULL REFERENCES coding_task_attempts(attempt_id),
       result_id TEXT,
-      terminal_status TEXT CHECK(terminal_status IN ('completed','failed','cancelled')),
+      terminal_status TEXT CHECK(terminal_status IN ('completed','failed','waiting_user','cancelled')),
       kind TEXT NOT NULL CHECK(kind IN (
         'acceptance','completion_group','completion_direct'
       )),

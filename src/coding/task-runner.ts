@@ -18,9 +18,11 @@ import type {
 } from "../runtime/coding-task-runtime.ts";
 import { ACTIVATION_RESEND_REQUIRED } from "../runtime/coding-task-runtime.ts";
 import { canonicalDigest } from "./canonical-digest.ts";
+import { CodingCommandService } from "./coding-command-service.ts";
 import type {
   CodingArtifact,
   CodingEvidence,
+  CodingExecutionRun,
   CodingExecutionStatus,
 } from "./task-attempt-model.ts";
 
@@ -106,6 +108,8 @@ export class TaskRunner implements CodingTaskExecutor {
       throw new Error("coding attempt frozen authority changed after admission");
     }
     const attemptInputs = store.listCodingAttemptInputs(attempt.attemptId);
+    const eventSourced = store.domainEvents().readAggregate("coding_task", task.taskId)
+      .some((event) => event.eventType === "CodingTaskAdmitted");
     const effectiveInputDigest = canonicalDigest(attemptInputs.map((item) => ({
       ordinal: item.ordinal,
       kind: item.kind,
@@ -120,11 +124,21 @@ export class TaskRunner implements CodingTaskExecutor {
       receipt: Record<string, unknown>;
       replacesRuntimeRunId?: string;
       endedAt?: number | null;
+      terminalDigest?: string;
     }) => {
       const runs = store.listCodingExecutionRuns(attempt.attemptId);
-      const existing = runs.find((item) =>
-        item.runtimeRunId === record.runtimeRunId && item.role === record.role
-      );
+      const matchingRuns = runs
+        .filter((item) =>
+          item.runtimeRunId === record.runtimeRunId && item.role === record.role
+        )
+        .sort((left, right) => right.generation - left.generation);
+      // Aerie resumes a waiting run under the same external run id. A terminal
+      // observation after that resume is a new execution generation, not a
+      // mutation of the already-terminal waiting generation.
+      const existing = record.role === "parent"
+        ? matchingRuns.find((item) => item.status === "running")
+        : matchingRuns[0];
+      const previousSameRuntime = matchingRuns[0] ?? null;
       const latestParentGeneration = Math.max(
         0,
         ...runs.filter((item) => item.role === "parent")
@@ -135,12 +149,14 @@ export class TaskRunner implements CodingTaskExecutor {
           ? latestParentGeneration + 1
           : Math.max(1, latestParentGeneration));
       const predecessor = record.replacesRuntimeRunId === undefined
-        ? null
-        : runs.find((item) =>
+        ? previousSameRuntime
+        : runs
+          .filter((item) =>
             item.runtimeRunId === record.replacesRuntimeRunId &&
             item.role === "parent"
-          ) ?? null;
-      const durable = store.recordCodingExecutionRun({
+          )
+          .sort((left, right) => right.generation - left.generation)[0] ?? null;
+      const durableRecord: CodingExecutionRun = {
         runId: existing?.runId ??
           `${attempt.attemptId}:execution:${generation}:${record.role}:${digest(record.runtimeRunId)}`,
         attemptId: attempt.attemptId,
@@ -153,11 +169,60 @@ export class TaskRunner implements CodingTaskExecutor {
         authorityDigest: permission.snapshotDigest,
         effectiveInputDigest,
         receipt: record.receipt,
-        createdAt: existing?.createdAt ?? task.startedAt ?? this.#now(),
+        createdAt: existing?.createdAt ?? this.#now(),
         updatedAt: this.#now(),
         endedAt: record.endedAt ?? existing?.endedAt ?? null,
-      });
-      if (record.role === "parent") {
+      };
+      let durable;
+      if (eventSourced && record.role === "parent") {
+        const commands = new CodingCommandService(store);
+        if (existing === undefined) {
+          const startedRecord: CodingExecutionRun = record.status === "running"
+            ? durableRecord
+            : {
+                ...durableRecord,
+                status: "running",
+                updatedAt: durableRecord.createdAt,
+                endedAt: null,
+              };
+          commands.startRun({
+            commandId: `coding-run-start:${durableRecord.runId}`,
+            correlationId: task.taskId,
+            actor: { kind: "executor", id: attempt.executorIdentity || attempt.executorKind },
+            run: startedRecord,
+          });
+          if (record.status !== "running") {
+            const terminalDigest = record.terminalDigest ?? canonicalDigest(record.receipt);
+            commands.observeTerminal({
+              commandId: `aerie-terminal:${attempt.attemptId}:${durableRecord.runId}:${terminalDigest}`,
+              correlationId: task.taskId,
+              actor: { kind: "executor", id: attempt.executorIdentity || attempt.executorKind },
+              attemptId: attempt.attemptId,
+              runId: durableRecord.runId,
+              status: record.status,
+              terminalDigest,
+              observedAt: durableRecord.updatedAt,
+            });
+          }
+        } else if (existing.status === "running" && record.status !== "running") {
+          const terminalDigest = record.terminalDigest ?? canonicalDigest(record.receipt);
+          commands.observeTerminal({
+            commandId: `aerie-terminal:${attempt.attemptId}:${durableRecord.runId}:${terminalDigest}`,
+            correlationId: task.taskId,
+            actor: { kind: "executor", id: attempt.executorIdentity || attempt.executorKind },
+            attemptId: attempt.attemptId,
+            runId: durableRecord.runId,
+            status: record.status,
+            terminalDigest,
+            observedAt: durableRecord.updatedAt,
+          });
+        }
+        durable = store.getCodingExecutionRun(durableRecord.runId);
+        if (durable === null) throw new Error("event-sourced coding Run was not projected");
+      } else {
+        durable = store.recordCodingExecutionRun(durableRecord);
+      }
+      if (!eventSourced && record.role === "parent") {
         const currentAttempt = store.getCodingTaskAttempt(attempt.attemptId);
         if (
           currentAttempt?.status === "running" &&
@@ -361,6 +426,9 @@ export class TaskRunner implements CodingTaskExecutor {
           ? {}
           : { replacesRuntimeRunId: result.replacement.sourceRunId }),
         endedAt: this.#now(),
+        ...(result.terminalDigest === undefined
+          ? {}
+          : { terminalDigest: result.terminalDigest }),
       });
     }
     const durableChildren = result.childRuns.map((child) => {
@@ -419,6 +487,12 @@ export class TaskRunner implements CodingTaskExecutor {
       });
     }
     const runtimeSettledTask = store.getCodingTask(task.taskId);
+    const executorTerminal = result.codingResult === undefined
+      ? {}
+      : {
+          codingResult: result.codingResult,
+          terminalDigest: result.terminalDigest ?? canonicalDigest(result.codingResult),
+        };
     if (runtimeSettledTask?.status === "cancelling") {
       return {
         status: "cancelled",
@@ -428,6 +502,7 @@ export class TaskRunner implements CodingTaskExecutor {
         integrationState: "pending",
         completedAt: this.#now(),
         childRuntimeRunIds: result.childRuns.map((child) => child.runtimeRunId),
+        ...executorTerminal,
       };
     }
     if (result.status === "failed") {
@@ -439,6 +514,7 @@ export class TaskRunner implements CodingTaskExecutor {
         integrationState: "pending",
         completedAt: this.#now(),
         childRuntimeRunIds: result.childRuns.map((child) => child.runtimeRunId),
+        ...executorTerminal,
       };
     }
     if (result.status === "cancelled") {
@@ -451,6 +527,7 @@ export class TaskRunner implements CodingTaskExecutor {
         completedAt: this.#now(),
         ...(result.resumeId === undefined ? {} : { resumeId: result.resumeId }),
         childRuntimeRunIds: result.childRuns.map((child) => child.runtimeRunId),
+        ...executorTerminal,
       };
     }
     if (result.status === "waiting" || result.status === "partial") {
@@ -463,6 +540,7 @@ export class TaskRunner implements CodingTaskExecutor {
         completedAt: this.#now(),
         resumeId: result.resumeId ?? result.runtimeRunId,
         childRuntimeRunIds: result.childRuns.map((child) => child.runtimeRunId),
+        ...executorTerminal,
       };
     }
     const integration = await this.#integration.integrate({
@@ -493,6 +571,7 @@ export class TaskRunner implements CodingTaskExecutor {
         integrationState: "conflict",
         completedAt: this.#now(),
         childRuntimeRunIds: result.childRuns.map((child) => child.runtimeRunId),
+        ...executorTerminal,
       };
     }
     const integratedPublicSummary = appendIntegrationArtifacts(
@@ -511,6 +590,7 @@ export class TaskRunner implements CodingTaskExecutor {
       integrationState: "completed",
       completedAt: this.#now(),
       childRuntimeRunIds: result.childRuns.map((child) => child.runtimeRunId),
+      ...executorTerminal,
     };
   }
 
