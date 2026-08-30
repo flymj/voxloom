@@ -116,6 +116,13 @@ export interface UnifiedIntakePort {
   resolveIntake(input: UnifiedIntakeInput): Promise<UnifiedIntakeDecision>;
 }
 
+export class IntakeContractError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "IntakeContractError";
+  }
+}
+
 export function parseUnifiedIntakeDecision(input: unknown): UnifiedIntakeDecision {
   return unifiedIntakeDecisionSchema.parse(input) as UnifiedIntakeDecision;
 }

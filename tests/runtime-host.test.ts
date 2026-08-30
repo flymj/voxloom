@@ -89,6 +89,63 @@ test("coding task preparation uses a read-only bounded Runtime envelope", async 
   expect(calls[0]?.instructions[0]).not.toContain("Build and verify");
 });
 
+test("unified intake resolves route and coding brief in one read-only Runtime call", async () => {
+  const calls: GenericRunInput[] = [];
+  const host = Object.create(RuntimeHost.prototype) as RuntimeHost;
+  Object.defineProperty(host, "run", {
+    value: async (input: GenericRunInput) => {
+      calls.push(input);
+      return {
+        correlationId: input.correlationId,
+        runtimeSessionId: "session-intake",
+        runtimeRunId: "run-intake",
+        status: "completed" as const,
+        resultText: JSON.stringify({
+          schemaVersion: "voxloom.intake-decision.v1",
+          status: "ready",
+          route: "coding_task",
+          confidence: 0.96,
+          requiresWrite: false,
+          brief: {
+            schemaVersion: "voxloom.coding-task-brief.v1",
+            intention: "解释 VoxLoom 与 Aerie 的关系",
+            steps: ["定位集成边界", "追踪调用路径"],
+            deliverables: ["有源码依据的说明"],
+            source: "model",
+          },
+          source: "model",
+        }),
+        errorText: "",
+      };
+    },
+  });
+
+  const result = await host.resolveIntake({
+    correlationId: "intake:inbox-1",
+    sessionScopeId: "intake:inbox-1",
+    workspaceId: "workspace-1",
+    instructionRevision: 2,
+    modelId: "fixture:model",
+    message: "我想理解一下voxloom和aerie的关系",
+    capabilityPacks: ["assistant", "coding"],
+    codingWorkspace: { available: true, displayName: "VoxLoom" },
+  });
+
+  expect(result).toMatchObject({
+    route: "coding_task",
+    requiresWrite: false,
+    brief: { steps: ["定位集成边界", "追踪调用路径"] },
+  });
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toMatchObject({
+    requestedCapabilities: ["read"],
+    intentMode: "fast",
+  });
+  expect(calls[0]?.repositoryRoot).toBeUndefined();
+  expect(calls[0]?.workspaceRoot).toBeUndefined();
+  expect(calls[0]?.message).not.toContain("repositoryRoot");
+});
+
 test("invalid Runtime projections carry a deterministic structured error", async () => {
   const host = Object.create(RuntimeHost.prototype) as RuntimeHost;
   Object.defineProperty(host, "run", {
