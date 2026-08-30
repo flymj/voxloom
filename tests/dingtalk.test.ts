@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
+  DINGTALK_CARD_CALLBACK_TOPIC,
   DingTalkAdapter,
   type DingTalkStreamClient,
   type DingTalkStreamFrame,
@@ -15,7 +16,10 @@ import {
 } from "../src/channels/dingtalk/openapi.ts";
 import type { DingTalkFetch } from "../src/channels/dingtalk/ipv4-transport.ts";
 import { ChannelSendError } from "../src/channels/contracts.ts";
-import { normalizeDingTalkCallback } from "../src/channels/dingtalk/payload.ts";
+import {
+  normalizeDingTalkCallback,
+  normalizeDingTalkFeedback,
+} from "../src/channels/dingtalk/payload.ts";
 import type { ChannelConnection } from "../src/domain.ts";
 import { Registry } from "../src/storage/registry.ts";
 import rich from "./fixtures/dingtalk/rich-text.json";
@@ -71,6 +75,44 @@ test("rejects a callback without a conversation type", () => {
   ).toThrow("conversationType");
 });
 
+test("normalizes a Stream card feedback callback", () => {
+  expect(normalizeDingTalkFeedback(
+    "c1",
+    "feedback-frame-1",
+    JSON.stringify({
+      outTrackId: "stream-1",
+      userId: "staff-1",
+      content: JSON.stringify({
+        cardPrivateData: { params: { sentiment: "positive" } },
+      }),
+    }),
+    1_787_155_201_000,
+  )).toMatchObject({
+    provider: "dingtalk",
+    providerEventId: "feedback-frame-1",
+    responseId: "stream-1",
+    actorId: "staff-1",
+    sentiment: "positive",
+  });
+});
+
+test("normalizes the built-in Feedback component's compact value", () => {
+  expect(normalizeDingTalkFeedback(
+    "c1",
+    "feedback-compact",
+    JSON.stringify({
+      outTrackId: "response-compact",
+      userId: "user-compact",
+      content: "thumbDown",
+    }),
+    10,
+  )).toMatchObject({
+    responseId: "response-compact",
+    actorId: "user-compact",
+    sentiment: "negative",
+  });
+});
+
 const defaultTokenFetcher = async () => "access-token";
 
 interface RecordedRequest {
@@ -105,13 +147,15 @@ class FakeStreamClient implements DingTalkStreamClient {
   connected = false;
   reconnecting = false;
   callback: ((frame: DingTalkStreamFrame) => void | Promise<void>) | null = null;
+  feedbackCallback: ((frame: DingTalkStreamFrame) => void | Promise<void>) | null = null;
   callbackResponses: Array<{ messageId: string; body: unknown }> = [];
 
   registerCallbackListener(
-    _topic: string,
+    topic: string,
     callback: (frame: DingTalkStreamFrame) => void | Promise<void>,
   ): this {
-    this.callback = callback;
+    if (topic === DINGTALK_CARD_CALLBACK_TOPIC) this.feedbackCallback = callback;
+    else this.callback = callback;
     return this;
   }
 
@@ -219,6 +263,45 @@ test("persists a callback before ACK and uses durable proactive delivery", async
   );
   expect(receipt.mode).toBe("proactive");
   expect(proactive).toHaveLength(1);
+});
+
+test("persists Stream card feedback before acknowledging the callback", async () => {
+  const client = new FakeStreamClient();
+  const feedback: unknown[] = [];
+  const adapter = new DingTalkAdapter({
+    credentials: {
+      getDingTalkSecret: () => ({ value: "client-secret", generation: 1 }),
+    },
+    acceptInbound: async () => ({ inboxId: "inbox-1", duplicate: false }),
+    acceptFeedback: async (event) => {
+      feedback.push(event);
+      return { inboxId: "inbox-1", duplicate: false };
+    },
+    openApi: fakeOpenApi(),
+    clientFactory: () => client,
+    accessTokenFetcher: defaultTokenFetcher,
+    now: () => 1_787_155_201_000,
+  });
+  await adapter.connect(connection);
+
+  await client.feedbackCallback?.({
+    headers: { messageId: "feedback-frame-1" },
+    data: JSON.stringify({
+      outTrackId: "stream-1",
+      userId: "staff-1",
+      content: JSON.stringify({
+        cardPrivateData: { params: { sentiment: "negative" } },
+      }),
+    }),
+  });
+
+  expect(feedback).toEqual([
+    expect.objectContaining({ responseId: "stream-1", sentiment: "negative" }),
+  ]);
+  expect(client.callbackResponses.at(-1)).toEqual({
+    messageId: "feedback-frame-1",
+    body: { accepted: true, duplicate: false },
+  });
 });
 
 test("falls back to proactive delivery and caches access tokens", async () => {
@@ -401,6 +484,8 @@ test("builds official reaction, direct, and streaming card requests", async () =
     templateId: "template-1",
     contentKey: "content",
     content: "第一段",
+    title: "群回答",
+    feedbackEnabled: true,
   });
   await api.createStream({
     accessToken: "access-token",
@@ -412,6 +497,8 @@ test("builds official reaction, direct, and streaming card requests", async () =
     templateId: "template-1",
     contentKey: "content",
     content: "第一段",
+    title: "单聊回答",
+    feedbackEnabled: true,
   });
   const cardCreates = server.requests.filter(
     (request) => request.url === "https://api.dingtalk.com/v1.0/card/instances",
@@ -424,6 +511,8 @@ test("builds official reaction, direct, and streaming card requests", async () =
       cardData: {
         cardParamMap: {
           content: "第一段",
+          title: "群回答",
+          feedbackEnabled: "true",
           flowStatus: "2",
           config: JSON.stringify({ autoLayout: true }),
           sys_full_json_obj: JSON.stringify({ order: ["content"] }),
@@ -439,6 +528,8 @@ test("builds official reaction, direct, and streaming card requests", async () =
       cardData: {
         cardParamMap: {
           content: "第一段",
+          title: "单聊回答",
+          feedbackEnabled: "true",
           flowStatus: "2",
           config: JSON.stringify({ autoLayout: true }),
           sys_full_json_obj: JSON.stringify({ order: ["content"] }),
@@ -611,6 +702,8 @@ test("fails closed when DingTalk returns no card delivery result", async () => {
       templateId: "template-1",
       contentKey: "content",
       content: "第一段",
+      title: "单聊回答",
+      feedbackEnabled: true,
     }),
   ).rejects.toThrow("streaming card delivery failed");
 });
@@ -669,6 +762,8 @@ test("advertises lifecycle capabilities and shares one access token", async () =
     templateId: "template-1",
     contentKey: "content",
     content: "第一段",
+    title: "单聊回答",
+    feedbackEnabled: true,
   });
   await adapter.updateStream({
     connectionId: "c1",

@@ -327,6 +327,7 @@ test(
         workspaceId: "workspace-3",
         instructionRevision: 1,
         repositoryRoot: codingRoot,
+        accessMode: "controlled_write",
         instructions: [
           "Use Runtime controls.",
           "Use agent_task.spawn/list/wait/cancel for fan-out.",

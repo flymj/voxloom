@@ -1,4 +1,8 @@
-import { channelEventSchema, type ChannelEvent } from "../../domain.ts";
+import {
+  channelEventSchema,
+  type ChannelEvent,
+  type FeedbackEvent,
+} from "../../domain.ts";
 
 const TRUSTED_REPLY_HOSTS = new Set(["api.dingtalk.com", "oapi.dingtalk.com"]);
 
@@ -137,4 +141,72 @@ export function normalizeDingTalkCallback(
     receivedAt,
   });
   return { event, replyCapability: parseReplyCapability(payload) };
+}
+
+export function normalizeDingTalkFeedback(
+  connectionId: string,
+  providerEventId: string,
+  data: string,
+  occurredAt: number,
+): FeedbackEvent {
+  requiredString(connectionId, "connectionId");
+  requiredString(providerEventId, "providerEventId");
+  if (!Number.isSafeInteger(occurredAt) || occurredAt < 0) {
+    throw new Error("feedback time must be a nonnegative integer");
+  }
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(data) as unknown;
+  } catch {
+    throw new Error("DingTalk feedback callback is not valid JSON");
+  }
+  const payload = object(decoded, "DingTalk feedback callback");
+  const rawContent = payload.content ?? payload.value;
+  let content: Record<string, unknown> = {};
+  if (typeof rawContent === "string" && rawContent.trim() !== "") {
+    try {
+      content = object(JSON.parse(rawContent) as unknown, "DingTalk feedback content");
+    } catch {
+      content = { value: rawContent.trim() };
+    }
+  } else if (typeof rawContent === "object" && rawContent !== null) {
+    content = object(rawContent, "DingTalk feedback content");
+  }
+  const privateData = typeof content.cardPrivateData === "object" &&
+      content.cardPrivateData !== null &&
+      !Array.isArray(content.cardPrivateData)
+    ? content.cardPrivateData as Record<string, unknown>
+    : {};
+  const params = typeof (content.params ?? privateData.params) === "object" &&
+      (content.params ?? privateData.params) !== null &&
+      !Array.isArray(content.params ?? privateData.params)
+    ? (content.params ?? privateData.params) as Record<string, unknown>
+    : {};
+  const rawSentiment = optionalString(
+    params.sentiment ??
+      params.action ??
+      content.sentiment ??
+      content.action ??
+      content.actionId ??
+      content.feedbackType ??
+      content.value ??
+      privateData.sentiment ??
+      privateData.action,
+    40,
+  ).replace(/[_\s-]/g, "").toLowerCase();
+  const sentiment = ["positive", "like", "thumbup", "up", "good"].includes(rawSentiment)
+    ? "positive"
+    : ["negative", "dislike", "thumbdown", "down", "bad"].includes(rawSentiment)
+      ? "negative"
+      : null;
+  if (sentiment === null) throw new Error("DingTalk feedback sentiment is invalid");
+  return {
+    provider: "dingtalk",
+    connectionId,
+    providerEventId,
+    responseId: requiredString(payload.outTrackId, "outTrackId"),
+    actorId: requiredString(payload.userId, "feedback userId"),
+    sentiment,
+    occurredAt,
+  };
 }

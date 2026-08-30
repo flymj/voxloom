@@ -9,6 +9,7 @@ import type {
 import type { InboxRecord } from "../storage/registry.ts";
 import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import type { CodingTaskRecord } from "./task-model.ts";
+import type { CodingTaskAccessMode } from "./task-model.ts";
 
 export interface CodingTaskSchedulePort {
   ensureCodingTaskSchedule(input: {
@@ -64,9 +65,11 @@ export class CodingTaskService {
     inbox: InboxRecord;
     agent: AgentDefinition;
     codingWorkspace: CodingWorkspaceDefinition;
+    accessMode?: CodingTaskAccessMode;
     admittedAt: number;
   }): CodingTaskRecord {
     const { installation, inbox, agent, codingWorkspace, admittedAt } = input;
+    const accessMode = input.accessMode ?? "controlled_write";
     if (!Number.isSafeInteger(admittedAt) || admittedAt < 0) {
       throw new Error("coding task admission time is invalid");
     }
@@ -110,6 +113,7 @@ export class CodingTaskService {
     };
     const authoritySnapshot = {
       capabilities: ["coding"] as ["coding"],
+      accessMode,
       limits: { ...agent.limits },
       toolCatalogDigest: digest(
         canonicalJson([
@@ -139,6 +143,7 @@ export class CodingTaskService {
       codingWorkspaceId: codingWorkspace.codingWorkspaceId,
       codingWorkspaceRevision: codingWorkspace.revision,
       codingWorkspaceRootDigest: digest(realpathSync(codingWorkspace.rootPath)),
+      accessMode,
       authoritySnapshot,
       status: "queued",
       attemptCount: 0,
@@ -146,7 +151,7 @@ export class CodingTaskService {
       runtimeSessionId: "",
       parentRuntimeRunId: "",
       childRuntimeRunIds: [],
-      integrationState: "pending",
+      integrationState: accessMode === "read_only" ? "completed" : "pending",
       resultText: "",
       errorText: "",
       notificationState: "pending",

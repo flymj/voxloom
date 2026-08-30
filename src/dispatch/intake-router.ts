@@ -12,8 +12,33 @@ const CODING_ONLY_CLARIFICATION =
   "这个 Agent 当前只启用了编程能力。请把需求描述成明确的编程任务，例如在已绑定代码仓中完成修改、检查或测试。";
 const CODING_WORKSPACE_UNAVAILABLE =
   "我判断这是一个编程任务，但当前会话还没有绑定可用的代码工作区。请管理员完成绑定后再试。";
-const CODING_ACKNOWLEDGEMENT =
-  "已收到，我会把这个编程任务放到后台处理；期间仍可继续和我对话，完成后会单独提醒发起人。";
+function codingAcknowledgement(input: {
+  request: string;
+  intent: string;
+  accessMode: "read_only" | "controlled_write";
+  executionMode: AgentDefinition["codingExecutionMode"];
+}): string {
+  const action = input.accessMode === "read_only"
+    ? "阅读代码并给出有依据的分析意见"
+    : "在隔离环境中实施修改并完成验证";
+  const delivery = input.executionMode === "background"
+    ? "任务已进入后台，你可以继续聊天；完成后我会回来通知。"
+    : "任务会在当前会话中执行并返回结果。";
+  return [
+    "收到任务。",
+    "",
+    `我的理解：${input.intent.trim() || input.request.trim()}`,
+    "",
+    "任务拆解：",
+    "1. 确认相关代码范围和当前行为",
+    `2. ${action}`,
+    input.accessMode === "read_only"
+      ? "3. 汇总结论、依据和建议 comments"
+      : "3. 运行验证并提供 commit 或 PR 交付信息",
+    "",
+    delivery,
+  ].join("\n");
+}
 
 export interface IntentPreviewPort {
   resolveIntent(input: {
@@ -72,16 +97,24 @@ export class IntakeRouter {
     if (codingWorkspace === null || !codingWorkspace.enabled) {
       return { kind: "refusal", message: CODING_WORKSPACE_UNAVAILABLE };
     }
-    if (!preview.requiresWrite) {
-      return { kind: "assistant", codingWorkspace };
-    }
+    const accessMode = preview.requiresWrite ? "controlled_write" : "read_only";
     const task = this.codingTasks.admit({
       installation,
       inbox,
       agent,
       codingWorkspace,
+      accessMode,
       admittedAt: now,
     });
-    return { kind: "coding", task, message: CODING_ACKNOWLEDGEMENT };
+    return {
+      kind: "coding",
+      task,
+      message: codingAcknowledgement({
+        request: inbox.event.text,
+        intent: preview.intent,
+        accessMode,
+        executionMode: agent.codingExecutionMode,
+      }),
+    };
   }
 }

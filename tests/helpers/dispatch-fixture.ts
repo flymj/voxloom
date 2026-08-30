@@ -16,9 +16,11 @@ import type { OutboundMessage } from "../../src/domain.ts";
 import type {
   GenericRunInput,
   IntentPreview,
+  KnowledgeAnalysisInput,
   RuntimeRunOptions,
   RuntimeRunResult,
 } from "../../src/runtime/runtime-host.ts";
+import type { KnowledgeObservation } from "../../src/knowledge/conversation-observer.ts";
 import { Registry } from "../../src/storage/registry.ts";
 import { WorkspaceManager } from "../../src/workspaces/workspace-manager.ts";
 
@@ -39,6 +41,7 @@ afterEach(() => {
 export class FakeRuntime {
   readonly calls: GenericRunInput[] = [];
   readonly intentCalls: Array<{ correlationId: string; message: string }> = [];
+  readonly knowledgeCalls: KnowledgeAnalysisInput[] = [];
   readonly cursors: number[] = [];
   readonly submittedCorrelations = new Set<string>();
   readonly runGates = new Map<string, Promise<void>>();
@@ -46,6 +49,8 @@ export class FakeRuntime {
   constructor(private failuresRemaining = 0) {}
 
   intentFailuresRemaining = 0;
+  knowledgeFailuresRemaining = 0;
+  knowledgeResult: KnowledgeObservation | null = null;
   runStatus: RuntimeRunResult["status"] = "completed";
   intentPreview: Omit<IntentPreview, "correlationId"> = {
     selectedCapability: "assistant",
@@ -65,6 +70,15 @@ export class FakeRuntime {
       throw new Error("fixture intent preview failure");
     }
     return { correlationId: input.correlationId, ...this.intentPreview };
+  }
+
+  async analyzeKnowledge(input: KnowledgeAnalysisInput): Promise<KnowledgeObservation | null> {
+    this.knowledgeCalls.push(input);
+    if (this.knowledgeFailuresRemaining > 0) {
+      this.knowledgeFailuresRemaining -= 1;
+      throw new Error("fixture knowledge analysis failure");
+    }
+    return this.knowledgeResult;
   }
 
   async run(
@@ -247,6 +261,7 @@ export function makeDispatchFixture(
       options: {
         capabilityPacks?: Array<"assistant" | "coding">;
         codingWorkspace?: boolean;
+        codingExecutionMode?: "background" | "foreground";
       } = {},
     ) {
       registry.discover({
@@ -262,6 +277,7 @@ export function makeDispatchFixture(
         instructions,
         modelId: "fixture:model",
         capabilityPacks: options.capabilityPacks ?? ["assistant"],
+        codingExecutionMode: options.codingExecutionMode ?? "background",
       });
       let codingWorkspaceId: string | undefined;
       if (options.codingWorkspace === true) {
@@ -283,6 +299,16 @@ export function makeDispatchFixture(
     accept(conversationId: string, transportEventId: string, mentioned: boolean) {
       return registry.acceptEvent(
         event(conversationId, transportEventId, mentioned),
+      ).inboxId;
+    },
+    acceptText(
+      conversationId: string,
+      transportEventId: string,
+      mentioned: boolean,
+      text: string,
+    ) {
+      return registry.acceptEvent(
+        event(conversationId, transportEventId, mentioned, text),
       ).inboxId;
     },
     acceptMention(conversationId: string, transportEventId: string, text: string) {

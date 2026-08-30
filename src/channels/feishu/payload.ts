@@ -1,4 +1,8 @@
-import { channelEventSchema, type ChannelEvent } from "../../domain.ts";
+import {
+  channelEventSchema,
+  type ChannelEvent,
+  type FeedbackEvent,
+} from "../../domain.ts";
 
 // Normalizes an im.message.receive_v1 long-connection event (the flattened
 // shape the SDK EventDispatcher hands to handlers: event_id and sender /
@@ -142,4 +146,50 @@ export function normalizeFeishuEvent(
     occurredAt: nonnegativeTimestamp(message.create_time, receivedAt),
     receivedAt,
   });
+}
+
+export function normalizeFeishuFeedback(
+  connectionId: string,
+  data: unknown,
+  occurredAt: number,
+): FeedbackEvent {
+  requiredString(connectionId, "connectionId");
+  if (!Number.isSafeInteger(occurredAt) || occurredAt < 0) {
+    throw new Error("feedback time must be a nonnegative integer");
+  }
+  const payload = object(data, "Feishu card action");
+  const action = object(payload.action, "Feishu card action payload");
+  const operator = object(payload.operator, "Feishu card action operator");
+  const rawValue = typeof action.value === "string"
+    ? parseContent(action.value)
+    : object(action.value, "Feishu card action value");
+  if (rawValue.action !== "voxloom_feedback") {
+    throw new Error("Feishu card action is not VoxLoom feedback");
+  }
+  const sentiment = requiredString(rawValue.sentiment, "feedback sentiment", 20);
+  if (sentiment !== "positive" && sentiment !== "negative") {
+    throw new Error("Feishu feedback sentiment is invalid");
+  }
+  const responseId = requiredString(rawValue.response_id, "feedback response id");
+  const actorId = requiredString(operator.open_id, "feedback actor open_id");
+  const context = typeof payload.context === "object" &&
+      payload.context !== null &&
+      !Array.isArray(payload.context)
+    ? payload.context as Record<string, unknown>
+    : {};
+  const providerEventId = optionalString(payload.event_id, 512) ||
+    [
+      optionalString(context.open_message_id, 512) || responseId,
+      actorId,
+      sentiment,
+    ].join(":");
+  return {
+    provider: "feishu",
+    connectionId,
+    providerEventId,
+    responseId,
+    actorId,
+    sentiment,
+    occurredAt,
+  };
 }

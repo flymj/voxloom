@@ -12,6 +12,11 @@ import {
 
 import type { VoxLoomPaths } from "../config/paths.ts";
 import type { RuntimeOutputEvent } from "../domain.ts";
+import {
+  KNOWLEDGE_OBSERVER_INSTRUCTIONS,
+  parseKnowledgeObservation,
+  type KnowledgeObservation,
+} from "../knowledge/conversation-observer.ts";
 import type { RuntimeSessionRecord } from "../storage/registry.ts";
 import { materializeRuntimePack } from "./pack.ts";
 import type {
@@ -61,6 +66,21 @@ export interface RuntimeRunResult {
   status: "completed" | "partial" | "failed";
   resultText: string;
   errorText: string;
+}
+
+export interface KnowledgeAnalysisInput {
+  correlationId: string;
+  sessionScopeId: string;
+  workspaceId: string;
+  instructionRevision: number;
+  modelId: string;
+  messages: ReadonlyArray<{
+    messageId: string;
+    direction: "inbound" | "assistant";
+    actorDisplayName: string;
+    text: string;
+    occurredAt: number;
+  }>;
 }
 
 export function mapRuntimeRunStatus(
@@ -374,15 +394,51 @@ export class RuntimeHost implements CodingRuntimePort {
     };
   }
 
-  async runCodingTask(
-    input: CodingRuntimeTaskInput,
-  ): Promise<CodingRuntimeTaskResult> {
+  async analyzeKnowledge(input: KnowledgeAnalysisInput): Promise<KnowledgeObservation | null> {
+    if (input.messages.length === 0 || input.messages.length > 100) {
+      throw new Error("knowledge analysis requires a bounded conversation window");
+    }
     const result = await this.run({
       correlationId: input.correlationId,
       sessionScopeId: input.sessionScopeId,
       workspaceId: input.workspaceId,
       instructionRevision: input.instructionRevision,
-      requestedCapabilities: ["read", "write"],
+      requestedCapabilities: ["read"],
+      instructions: [KNOWLEDGE_OBSERVER_INSTRUCTIONS],
+      modelId: input.modelId,
+      message: JSON.stringify(
+        input.messages.map((message) => ({
+          message_id: message.messageId,
+          direction: message.direction,
+          actor: message.actorDisplayName,
+          text: message.text,
+          occurred_at: message.occurredAt,
+        })),
+      ),
+      intentMode: "fast",
+    });
+    if (result.status !== "completed") return null;
+    const draft = parseKnowledgeObservation(result.resultText);
+    if (draft === null) return null;
+    return {
+      ...draft,
+      sourceRuntimeRunId: result.runtimeRunId,
+      sourceMessageIds: [...new Set(input.messages.map((message) => message.messageId))],
+    };
+  }
+
+  async runCodingTask(
+    input: CodingRuntimeTaskInput,
+  ): Promise<CodingRuntimeTaskResult> {
+    const requestedCapabilities = input.accessMode === "read_only"
+      ? (["read"] as const)
+      : (["read", "write"] as const);
+    const result = await this.run({
+      correlationId: input.correlationId,
+      sessionScopeId: input.sessionScopeId,
+      workspaceId: input.workspaceId,
+      instructionRevision: input.instructionRevision,
+      requestedCapabilities: [...requestedCapabilities],
       repositoryRoot: input.repositoryRoot,
       instructions: [...input.instructions],
       modelId: input.modelId,
@@ -417,7 +473,13 @@ export class RuntimeHost implements CodingRuntimePort {
       ...result,
       // Coding task scheduling only distinguishes completed/failed; a partial
       // run did not satisfy its completion gate, so the task is not done.
-      status: result.status === "completed" ? "completed" : "failed",
+      status:
+        result.status === "completed" ||
+          (input.accessMode === "read_only" &&
+            result.status === "partial" &&
+            result.resultText.trim() !== "")
+          ? "completed"
+          : "failed",
       runtimeTaskId,
       childRuns,
     };

@@ -1,4 +1,7 @@
-import type { ChannelHealth } from "./channels/contracts.ts";
+import type {
+  AcceptFeedback,
+  ChannelHealth,
+} from "./channels/contracts.ts";
 import { DingTalkAdapter } from "./channels/dingtalk/adapter.ts";
 import { FeishuAdapter } from "./channels/feishu/adapter.ts";
 import { ChannelRouter } from "./channels/router.ts";
@@ -7,7 +10,10 @@ import { readSettings } from "./config/settings.ts";
 import { Dispatcher } from "./dispatch/dispatcher.ts";
 import { WorkspaceKnowledgeContext } from "./knowledge/context.ts";
 import { KnowLoomBridge } from "./knowledge/knowloom-bridge.ts";
-import { CodingTaskService } from "./coding/task-service.ts";
+import {
+  CodingTaskService,
+  codingTaskIdForInbox,
+} from "./coding/task-service.ts";
 import { CodingTaskScheduler } from "./coding/task-scheduler.ts";
 import { TaskRunner } from "./coding/task-runner.ts";
 import { IntegrationCoordinator } from "./coding/integration-coordinator.ts";
@@ -16,6 +22,7 @@ import { RuntimeHost } from "./runtime/runtime-host.ts";
 import { CredentialStore } from "./secrets/credential-store.ts";
 import { Registry } from "./storage/registry.ts";
 import { WorkspaceManager } from "./workspaces/workspace-manager.ts";
+import { DynamicKnowledgeService } from "./knowledge/dynamic-service.ts";
 import {
   AutomationScheduler,
   ensureLocalAutomationResources,
@@ -37,6 +44,77 @@ function purgeEnabledWorkspaces(
       // workspace commands surface the affected installation.
     }
   }
+}
+
+export function createFeedbackAcceptance(
+  registry: Registry,
+  workspaces: WorkspaceManager,
+): AcceptFeedback {
+  return async (feedback) => {
+    const inbox = registry.getInboxByResponseId(feedback.responseId);
+    if (
+      inbox === null ||
+      inbox.event.connectionId !== feedback.connectionId ||
+      inbox.event.provider !== feedback.provider
+    ) {
+      throw new Error("feedback response is not owned by this connection");
+    }
+    const installation = registry.findInstallation(
+      inbox.event.provider,
+      inbox.event.connectionId,
+      inbox.event.conversationId,
+    );
+    if (installation === null) {
+      throw new Error("feedback installation is unavailable");
+    }
+    const store = workspaces.open(installation);
+    const recordedAt = Date.now();
+    const recorded = store.recordFeedback({
+      providerEventId: feedback.providerEventId,
+      responseId: feedback.responseId,
+      sourceInboxId: inbox.inboxId,
+      provider: feedback.provider,
+      actorId: feedback.actorId,
+      sentiment: feedback.sentiment,
+      occurredAt: feedback.occurredAt,
+      recordedAt,
+    });
+    if (recorded.inserted) {
+      store.retainFeedbackMessage({
+        providerEventId: feedback.providerEventId,
+        actorId: feedback.actorId,
+        sentiment: feedback.sentiment,
+        occurredAt: feedback.occurredAt,
+        recordedAt,
+      });
+    }
+    if (recorded.inserted && feedback.sentiment === "positive") {
+      const messages = store.listConversationMessages();
+      const question = messages.find(
+        (message) => message.inboxId === inbox.inboxId,
+      );
+      const foregroundRunId = registry.getRun(inbox.inboxId)?.runtimeRunId;
+      const taskId = codingTaskIdForInbox(inbox.inboxId);
+      const answer = [...messages].reverse().find((message) =>
+        message.direction === "assistant" &&
+        (message.runtimeRunId === foregroundRunId ||
+          message.runtimeRunId === `coding-notification:${taskId}` ||
+          message.runtimeRunId === `coding-foreground:${taskId}`)
+      );
+      if (question !== undefined && answer !== undefined) {
+        new DynamicKnowledgeService(store).propose({
+          sourceRuntimeRunId:
+            `feedback:${feedback.responseId}:${feedback.actorId}`,
+          question: question.text,
+          answer: answer.text,
+          kind: "solution",
+          sourceMessageIds: [question.messageId, answer.messageId],
+          createdAt: recordedAt,
+        });
+      }
+    }
+    return { inboxId: inbox.inboxId, duplicate: !recorded.inserted };
+  };
 }
 
 export interface AppReadiness {
@@ -132,6 +210,7 @@ export class AppHost {
           const accepted = registry.acceptEvent(event);
           return { inboxId: accepted.inboxId, duplicate: !accepted.inserted };
         },
+        acceptFeedback: createFeedbackAcceptance(registry, workspaces),
         onHealth: (connectionId: string, health: ChannelHealth) => {
           registry.updateConnectionHealth(connectionId, health.state, health.detail);
           readiness.channels[connectionId] = health;
@@ -140,25 +219,6 @@ export class AppHost {
       channels = new ChannelRouter({
         dingtalk: new DingTalkAdapter(adapterOptions),
         feishu: new FeishuAdapter(adapterOptions),
-      });
-      dispatcher = new Dispatcher({
-        registry,
-        runtime,
-        channels,
-        workerId: `voxloom:${process.pid}`,
-        leaseMs: 30_000,
-        maxAttempts: 5,
-        workspaces,
-        knowledge: new WorkspaceKnowledgeContext(undefined, {
-          // The bridge is created per search so a settings change to the
-          // MCP endpoint applies without restarting serve; retrieval is
-          // fail-soft with a bounded inline budget.
-          search: async (kb, query) =>
-            await new KnowLoomBridge({
-              endpoint: readSettings(paths).knowloomMcpUrl,
-              timeoutMs: 12_000,
-            }).search({ question: query, kb, topK: 6 }),
-        }),
       });
       const taskService = new CodingTaskService(registry, workspaces);
       for (const installation of registry.listInstallations()) {
@@ -183,6 +243,26 @@ export class AppHost {
         }),
         workerId: `voxloom-coding:${process.pid}`,
         leaseMs: 30_000,
+      });
+      dispatcher = new Dispatcher({
+        registry,
+        runtime,
+        channels,
+        workerId: `voxloom:${process.pid}`,
+        leaseMs: 30_000,
+        maxAttempts: 5,
+        workspaces,
+        foregroundCoding: taskScheduler,
+        knowledge: new WorkspaceKnowledgeContext(undefined, {
+          // The bridge is created per search so a settings change to the
+          // MCP endpoint applies without restarting serve; retrieval is
+          // fail-soft with a bounded inline budget.
+          search: async (kb, query) =>
+            await new KnowLoomBridge({
+              endpoint: readSettings(paths).knowloomMcpUrl,
+              timeoutMs: 12_000,
+            }).search({ question: query, kb, topK: 6 }),
+        }),
       });
       notificationScheduler = new CodingNotificationScheduler({
         registry,

@@ -177,6 +177,7 @@ describe("registry", () => {
       instructions: "Answer and code.",
       modelId: "fixture:builder",
       capabilityPacks: ["assistant", "coding"],
+      codingExecutionMode: "foreground",
       limits: {
         maxConcurrentTasks: 3,
         maxChildAgentsPerTask: null,
@@ -189,6 +190,7 @@ describe("registry", () => {
     expect(created).toMatchObject({
       displayName: "A",
       capabilityPacks: ["assistant"],
+      codingExecutionMode: "background",
       revision: 1,
     });
     expect(updated).toMatchObject({
@@ -196,6 +198,7 @@ describe("registry", () => {
       instructions: "Answer and code.",
       modelId: "fixture:builder",
       capabilityPacks: ["assistant", "coding"],
+      codingExecutionMode: "foreground",
       limits: {
         maxConcurrentTasks: 3,
         maxChildAgentsPerTask: null,

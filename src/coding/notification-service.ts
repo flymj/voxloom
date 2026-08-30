@@ -1,13 +1,18 @@
+import { createHash } from "node:crypto";
+
 import {
   ChannelSendError,
   type ChannelHealth,
   type MessageTarget,
   type SendReceipt,
+  type StreamStart,
+  type StreamUpdate,
 } from "../channels/contracts.ts";
 import type { OutboundMessage } from "../domain.ts";
 import type { Registry } from "../storage/registry.ts";
 import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import type { WorkspaceStore } from "../workspaces/workspace-store.ts";
+import { sanitizePublicText } from "../security/public-text.ts";
 import type {
   CodingTaskNotificationRecord,
   CodingTaskRecord,
@@ -18,6 +23,12 @@ const DEFAULT_POLL_MS = 250;
 export interface NotificationChannelPort {
   health(connectionId: string): ChannelHealth;
   send(target: MessageTarget, message: OutboundMessage): Promise<SendReceipt>;
+  capabilities?(connectionId: string): {
+    streamingMessage: boolean;
+    directSend: boolean;
+  };
+  startStream?(input: StreamStart): Promise<void>;
+  updateStream?(input: StreamUpdate): Promise<void>;
 }
 
 export function ensureCodingTaskNotification(
@@ -145,9 +156,20 @@ export class CodingNotificationScheduler {
       if (health.state !== "ready") {
         throw new ChannelSendError("transient", `channel ${health.state}`);
       }
-      const receipt = await this.#channels.send(
-        notificationTarget(task, notification.targetKind),
-        notificationMessage(task, notification.targetKind),
+      const message = notificationMessage(task, notification.targetKind);
+      const retained = notificationMessage(task, "direct");
+      store.retainAssistantMessage({
+        runtimeRunId: `coding-notification:${task.taskId}`,
+        actorId: task.agentId,
+        actorDisplayName: task.agentSnapshot.displayName,
+        text: retained.text,
+        recordedAt: now,
+        messageType: "coding_result",
+      });
+      const receipt = await this.#deliver(
+        task,
+        notification.targetKind,
+        message,
       );
       store.transitionCodingTaskNotification({
         taskId: task.taskId,
@@ -161,6 +183,7 @@ export class CodingNotificationScheduler {
         updatedAt: now,
       });
       this.#registry.completeCodingNotification(task.taskId, "completed", now);
+      syncTaskNotificationState(store, task.taskId, "delivered", now);
     } catch (error) {
       const classification =
         error instanceof ChannelSendError ? error.classification : "transient";
@@ -204,8 +227,70 @@ export class CodingNotificationScheduler {
         );
       } else {
         this.#registry.completeCodingNotification(task.taskId, "failed", now);
+        syncTaskNotificationState(store, task.taskId, "failed", now);
       }
     }
+  }
+
+  async #deliver(
+    task: CodingTaskRecord,
+    targetKind: "direct" | "group",
+    message: OutboundMessage,
+  ): Promise<SendReceipt> {
+    const target = notificationTarget(task, targetKind);
+    const connection = this.#registry.getConnection(task.connectionId);
+    const capabilities = this.#channels.capabilities?.(task.connectionId);
+    if (
+      targetKind === "direct" &&
+      connection?.streamingCardTemplateId !== null &&
+      connection?.streamingCardTemplateId !== undefined &&
+      capabilities?.streamingMessage === true &&
+      capabilities.directSend === true &&
+      this.#channels.startStream !== undefined &&
+      this.#channels.updateStream !== undefined
+    ) {
+      const effect = this.#registry.ensureMessageEffect(task.sourceInboxId);
+      if (effect.cardState !== "finalized") {
+        if (
+          effect.cardState !== "delivered" &&
+          effect.cardState !== "streaming"
+        ) {
+          this.#registry.recordCardState(task.sourceInboxId, { status: "creating" });
+          await this.#channels.startStream({
+            target,
+            streamId: effect.outTrackId,
+            templateId: connection.streamingCardTemplateId,
+            contentKey: connection.streamingCardContentKey,
+            content: message.text,
+            title: "编程任务结果",
+            feedbackEnabled: true,
+          });
+          this.#registry.recordCardState(task.sourceInboxId, {
+            status: "delivered",
+            content: message.text,
+          });
+        }
+        const current = this.#registry.ensureMessageEffect(task.sourceInboxId);
+        const sequence = current.providerSequence + 1;
+        await this.#channels.updateStream({
+          connectionId: task.connectionId,
+          streamId: current.outTrackId,
+          operationId: notificationOperationId(task.taskId, sequence),
+          contentKey: connection.streamingCardContentKey,
+          content: message.text,
+          full: true,
+          final: true,
+          error: false,
+        });
+        this.#registry.recordCardState(task.sourceInboxId, {
+          status: "finalized",
+          providerSequence: sequence,
+          content: message.text,
+        });
+      }
+      return { providerMessageId: effect.outTrackId, mode: "proactive" };
+    }
+    return await this.#channels.send(target, message);
   }
 }
 
@@ -238,7 +323,7 @@ function notificationMessage(
     };
   }
   if (task.status === "completed") {
-    const result = task.resultText.trim().slice(0, 2_000);
+    const result = sanitizePublicText(task.resultText).trim().slice(0, 2_000);
     return {
       format: "markdown",
       text: result === ""
@@ -261,4 +346,34 @@ function retryDelay(attemptCount: number): number {
 
 function safeError(value: string): string {
   return value.replace(/[\r\n]/g, " ").slice(0, 500);
+}
+
+function syncTaskNotificationState(
+  store: WorkspaceStore,
+  taskId: string,
+  state: CodingTaskRecord["notificationState"],
+  now: number,
+): void {
+  const current = store.getCodingTask(taskId);
+  if (current === null || current.notificationState === state) return;
+  store.transitionCodingTask({
+    taskId,
+    expectedRevision: current.revision,
+    expectedStatus: current.status,
+    nextStatus: current.status,
+    updatedAt: now,
+    eventType: `notification.${state}`,
+    detail: {},
+    patch: { notificationState: state },
+  });
+}
+
+function notificationOperationId(taskId: string, sequence: number): string {
+  const bytes = Buffer.from(
+    createHash("sha256").update(`${taskId}\0${sequence}`, "utf8").digest().subarray(0, 16),
+  );
+  bytes[6] = (bytes[6]! & 0x0f) | 0x50;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = bytes.toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }

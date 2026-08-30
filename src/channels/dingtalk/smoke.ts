@@ -73,6 +73,8 @@ export async function runDingTalkSmoke(
       templateId,
       contentKey: input.connection.streamingCardContentKey || "content",
       content: SMOKE_MESSAGE.text,
+      title: "VoxLoom 渠道测试",
+      feedbackEnabled: false,
     });
     await openApi.updateStream({
       accessToken,

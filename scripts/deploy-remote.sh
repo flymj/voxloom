@@ -4,47 +4,121 @@ set -euo pipefail
 REMOTE_HOST="${VOXLOOM_REMOTE_HOST:-30.21.200.104}"
 REMOTE_USER="${VOXLOOM_REMOTE_USER:-flymj}"
 REMOTE_DIR="${VOXLOOM_REMOTE_DIR:-/home/flymj/workspace/fly-family/voxloom}"
+REMOTE_RUNTIME_DIR="${VOXLOOM_REMOTE_RUNTIME_DIR:-/home/flymj/workspace/fly-family/flyclaw-runtime}"
 REMOTE_BIN="${VOXLOOM_REMOTE_BIN:-/home/flymj/bin/voxloom}"
+REMOTE_DATA_DIR="${VOXLOOM_REMOTE_DATA_DIR:-/home/flymj/.voxloom/data}"
 SSH_OPTS="-o ConnectTimeout=15 -o ControlPath=none -o ServerAliveInterval=10"
 
 info() { printf '\033[1;34m[deploy]\033[0m %s\n' "$*"; }
 
 info "target: ${REMOTE_USER}@${REMOTE_HOST}:${REMOTE_DIR}"
 
-info "step 1/5 — local verify (typecheck + test + compile)"
-bun run typecheck
-bun test
-bun run compile
+info "step 1/6 — local verify"
+bun run verify
 
-info "step 2/5 — push to origin"
+info "step 2/6 — push to origin"
 git push origin master
 
-info "step 3/5 — remote pull + install + compile"
+info "step 3/6 — update exact VoxLoom and Runtime revisions and build candidate"
 ssh ${SSH_OPTS} "${REMOTE_USER}@${REMOTE_HOST}" bash -s <<EOF
 set -euo pipefail
 export PATH="\$HOME/.bun/bin:\$PATH"
+for source_dir in "${REMOTE_RUNTIME_DIR}" "${REMOTE_DIR}"; do
+  test -z "\$(git -C "\$source_dir" status --porcelain --untracked-files=normal)" || {
+    echo "remote source checkout is dirty: \$source_dir" >&2
+    exit 1
+  }
+  git -C "\$source_dir" pull --ff-only
+done
 cd "${REMOTE_DIR}"
-git pull --ff-only
 bun install
+bun run typecheck
 bun run compile
 EOF
 
-info "step 4/5 — stop services, replace binary, start services"
+info "step 4/6 — stop both readers, back up the registry, and atomically restart"
 ssh ${SSH_OPTS} "${REMOTE_USER}@${REMOTE_HOST}" bash -s <<EOF
 set -euo pipefail
-systemctl --user stop voxloom-console.service voxloom.service 2>/dev/null || true
-sleep 1
-pkill -f "${REMOTE_BIN}" 2>/dev/null || true
-sleep 1
-rm -f "${REMOTE_BIN}"
-cp "${REMOTE_DIR}/dist/voxloom" "${REMOTE_BIN}"
-chmod +x "${REMOTE_BIN}"
+services_stopped=0
+binary_replaced=0
+rollback_on_failure() {
+  status="\$?"
+  trap - EXIT
+  rm -f "${REMOTE_BIN}.next"
+  if test "\$status" -ne 0; then
+    if test "\$binary_replaced" -eq 1 && test -e "${REMOTE_BIN}.previous"; then
+      cp -a "${REMOTE_BIN}.previous" "${REMOTE_BIN}"
+    fi
+    if test "\$services_stopped" -eq 1; then
+      systemctl --user start voxloom.service voxloom-console.service || true
+    fi
+  fi
+  exit "\$status"
+}
+trap rollback_on_failure EXIT
+install -m 0755 "${REMOTE_DIR}/dist/voxloom" "${REMOTE_BIN}.next"
+for unit in voxloom.service voxloom-console.service; do
+  exec_start="\$(systemctl --user show "\$unit" -p ExecStart --value)"
+  case "\$exec_start" in
+    *"--data-dir ${REMOTE_DATA_DIR}"*) ;;
+    *) echo "\$unit does not use the expected VoxLoom data directory" >&2; exit 1 ;;
+  esac
+done
+test ! -e "${REMOTE_BIN}" || cp -a "${REMOTE_BIN}" "${REMOTE_BIN}.previous"
+systemctl --user stop voxloom-console.service voxloom.service
+services_stopped=1
+test "\$(systemctl --user is-active voxloom.service || true)" != active
+test "\$(systemctl --user is-active voxloom-console.service || true)" != active
+backup_dir="${REMOTE_DATA_DIR}/backups/deploy-\$(date +%Y%m%d-%H%M%S)"
+mkdir -p "\$backup_dir"
+for path in "${REMOTE_DATA_DIR}"/registry.sqlite*; do
+  test -e "\$path" || continue
+  cp -a "\$path" "\$backup_dir/"
+done
+mv -f "${REMOTE_BIN}.next" "${REMOTE_BIN}"
+binary_replaced=1
 systemctl --user start voxloom.service voxloom-console.service
 sleep 3
 systemctl --user is-active voxloom.service voxloom-console.service
+services_stopped=0
+trap - EXIT
 EOF
 
-info "step 5/5 — verify"
-ssh ${SSH_OPTS} "${REMOTE_USER}@${REMOTE_HOST}" "ps aux | grep '${REMOTE_BIN}' | grep -v grep"
+info "step 5/6 — verify embedded source revisions and registry identity"
+ssh ${SSH_OPTS} "${REMOTE_USER}@${REMOTE_HOST}" bash -s <<EOF
+set -euo pipefail
+export PATH="\$HOME/.bun/bin:\$PATH"
+expected_voxloom="\$(git -C "${REMOTE_DIR}" rev-parse HEAD)"
+expected_runtime="\$(git -C "${REMOTE_RUNTIME_DIR}" rev-parse HEAD)"
+report="\$("${REMOTE_BIN}" --data-dir "${REMOTE_DATA_DIR}" doctor --json)"
+printf '%s' "\$report" | EXPECTED_VOXLOOM="\$expected_voxloom" EXPECTED_RUNTIME="\$expected_runtime" bun -e '
+  const report = JSON.parse(await Bun.stdin.text());
+  if (report.voxloomSourceRevision !== process.env.EXPECTED_VOXLOOM) throw new Error("VoxLoom build revision mismatch");
+  if (report.runtimeSourceRevision !== process.env.EXPECTED_RUNTIME) throw new Error("Runtime build revision mismatch");
+  if (report.voxloomSourceDirty || report.runtimeSourceDirty) throw new Error("deployed binary has dirty source provenance");
+'
+registry_identity=""
+for unit in voxloom.service voxloom-console.service; do
+  pid="\$(systemctl --user show "\$unit" -p MainPID --value)"
+  current=""
+  for fd in /proc/"\$pid"/fd/*; do
+    target="\$(readlink "\$fd" 2>/dev/null || true)"
+    case "\$target" in
+      *registry.sqlite) current="\$(stat -Lc '%d:%i' "\$fd")"; break ;;
+    esac
+  done
+  test -n "\$current" || { echo "\$unit has no open registry" >&2; exit 1; }
+  if test -z "\$registry_identity"; then registry_identity="\$current"; fi
+  test "\$current" = "\$registry_identity" || {
+    echo "VoxLoom service and console opened different registry identities" >&2
+    exit 1
+  }
+done
+disk_identity="\$(stat -Lc '%d:%i' "${REMOTE_DATA_DIR}/registry.sqlite")"
+test "\$disk_identity" = "\$registry_identity"
+EOF
+
+info "step 6/6 — process health"
+ssh ${SSH_OPTS} "${REMOTE_USER}@${REMOTE_HOST}" "systemctl --user --no-pager --full status voxloom.service voxloom-console.service | sed -n '1,32p'"
 
 info "done. console: http://${REMOTE_HOST}:47821/"

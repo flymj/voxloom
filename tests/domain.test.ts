@@ -27,6 +27,7 @@ describe("domain boundary", () => {
       }),
     ).toMatchObject({
       capabilityPacks: ["assistant"],
+      codingExecutionMode: "background",
       limits: {
         maxConcurrentTasks: null,
         maxChildAgentsPerTask: null,
@@ -35,6 +36,25 @@ describe("domain boundary", () => {
         maxToolCallsPerTask: null,
       },
     });
+  });
+
+  test("accepts foreground as an explicit Agent coding execution mode", () => {
+    expect(
+      agentCreateSchema.parse({
+        displayName: "Attached builder",
+        modelId: "openai:gpt-5",
+        capabilityPacks: ["assistant", "coding"],
+        codingExecutionMode: "foreground",
+      }),
+    ).toMatchObject({ codingExecutionMode: "foreground" });
+
+    expect(() =>
+      agentCreateSchema.parse({
+        displayName: "Invalid builder",
+        modelId: "openai:gpt-5",
+        codingExecutionMode: "sometimes",
+      }),
+    ).toThrow();
   });
 
   test("defaults new Agent behavior while preserving an explicit override", () => {

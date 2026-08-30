@@ -626,7 +626,7 @@ async function deepCodingChecks(input: {
         runtimeRunId: "doctor-coding-run-a",
         runtimeTaskId: "doctor-coding-runtime-task-a",
         status: "completed",
-        resultText: "doctor coding task completed",
+        resultText: "doctor coding task completed\n\nCommit: abc123",
         errorText: "",
         childRuns: [],
       };
@@ -788,6 +788,7 @@ async function deepCodingChecks(input: {
     workspaceId: installationB.workspaceId,
     instructionRevision: taskB.agentRevision,
     repositoryRoot: codeRootB,
+    accessMode: "controlled_write",
     instructions: ["Doctor recovery submission."],
     modelId: taskB.agentSnapshot.modelId,
     message: taskB.request,
@@ -935,8 +936,8 @@ async function deepCodingChecks(input: {
     rebindTaskContinuity:
       rebound.workspaceId === installationBeforeRebind.workspaceId &&
       rebound.revision === installationBeforeRebind.revision + 1 &&
-      `${rebound.installationId}:foreground:${rebound.revision}` !==
-        `${installationBeforeRebind.installationId}:foreground:${installationBeforeRebind.revision}` &&
+      `${rebound.installationId}:foreground` ===
+        `${installationBeforeRebind.installationId}:foreground` &&
       taskAfterRebind?.agentSnapshotDigest === taskBeforeRebind.agentSnapshotDigest &&
       taskAfterRebind?.requestDigest === taskBeforeRebind.requestDigest,
   };
@@ -980,7 +981,7 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
     ...scriptedTurnSet("doctor-answer-b"),
     ...scriptedTurnSet("doctor-direct-answer-a"),
     ...scriptedTurnSet("doctor-direct-answer-b"),
-    ...scriptedTurnSet("doctor-coding-recovery"),
+    ...scriptedTurnSet("doctor-coding-recovery\n\nCommit: abc123"),
   ];
   const registry = Registry.open(deepPaths.registryDb);
   const workspaces = new WorkspaceManager(deepPaths.workspacesDir);
@@ -1219,7 +1220,7 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
       installation === null
         ? null
         : registry.getRuntimeSession(
-            `${installation.installationId}:foreground:${installation.revision}`,
+            `${installation.installationId}:foreground`,
             registry.resolveInstallationAgent(installation)?.revision ?? 0,
           ),
     );
@@ -1255,13 +1256,13 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
       privateKnowledgeVisible:
         runtimeInstructions
           .get(
-            `${seededDirectInstallations[0]!.installationId}:foreground:${seededDirectInstallations[0]!.revision}`,
+            `${seededDirectInstallations[0]!.installationId}:foreground`,
           )?.[1]
           ?.includes("amberdoctor") === true,
       privateKnowledgeIsolated:
         runtimeInstructions
           .get(
-            `${seededDirectInstallations[1]!.installationId}:foreground:${seededDirectInstallations[1]!.revision}`,
+            `${seededDirectInstallations[1]!.installationId}:foreground`,
           )?.[1]
           ?.includes("amberdoctor") !== true,
       retainedPerDirect:

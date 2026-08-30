@@ -70,3 +70,24 @@ test("retains delivered bound non-mentions but excludes unbound and disabled con
   await dispatcher.tick(2_000);
   expect(store.count("conversation_messages")).toBe(1);
 });
+
+test("recent conversation windows are bounded and remain chronological", async () => {
+  const fixture = makeDispatchFixture();
+  fixture.createDefaultAgent();
+  fixture.acceptDirect("direct-a", "event-a", "第一条");
+  fixture.acceptDirect("direct-a", "event-b", "第二条");
+  fixture.acceptDirect("direct-a", "event-c", "第三条");
+  const dispatcher = new Dispatcher(fixture.dependencies);
+
+  await dispatcher.tick(1_000);
+  await dispatcher.tick(2_000);
+  await dispatcher.tick(3_000);
+
+  const installation = fixture.registry.findInstallation("dingtalk", "c1", "direct-a")!;
+  const store = fixture.workspaceManager.open(installation);
+  expect(store.listRecentConversationMessages(3).map((message) => message.text)).toEqual([
+    "answer:第二条",
+    "第三条",
+    "answer:第三条",
+  ]);
+});

@@ -38,7 +38,7 @@ import {
   type WorkspacePoolCreate,
 } from "../automation/model.ts";
 
-const SCHEMA_VERSION = 16;
+const SCHEMA_VERSION = 17;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS schema_meta(
   singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -50,6 +50,7 @@ CREATE TABLE IF NOT EXISTS agents(
   instructions TEXT NOT NULL,
   model_id TEXT NOT NULL,
   capability_packs TEXT NOT NULL,
+  coding_execution_mode TEXT NOT NULL DEFAULT 'background' CHECK(coding_execution_mode IN ('background','foreground')),
   limits_json TEXT NOT NULL DEFAULT '{"maxConcurrentTasks":null,"maxChildAgentsPerTask":null,"maxTaskRuntimeSeconds":null,"maxChildRuntimeSeconds":null,"maxToolCallsPerTask":null}',
   knowloom_kb TEXT,
   enabled INTEGER NOT NULL,
@@ -64,6 +65,7 @@ CREATE TABLE IF NOT EXISTS agent_revisions(
   instructions TEXT NOT NULL,
   model_id TEXT NOT NULL,
   capability_packs TEXT NOT NULL,
+  coding_execution_mode TEXT NOT NULL DEFAULT 'background' CHECK(coding_execution_mode IN ('background','foreground')),
   limits_json TEXT NOT NULL,
   knowloom_kb TEXT,
   enabled INTEGER NOT NULL,
@@ -452,6 +454,7 @@ interface AgentRow {
   instructions: string;
   model_id: string;
   capability_packs: string;
+  coding_execution_mode: AgentDefinition["codingExecutionMode"];
   limits_json: string;
   knowloom_kb: string | null;
   enabled: number;
@@ -677,6 +680,7 @@ function agentFromRow(row: AgentRow): AgentDefinition {
     instructions: row.instructions,
     modelId: row.model_id,
     capabilityPacks: JSON.parse(row.capability_packs),
+    codingExecutionMode: row.coding_execution_mode,
     limits: JSON.parse(row.limits_json),
     knowloomKb: row.knowloom_kb ?? null,
   });
@@ -1203,6 +1207,21 @@ export class Registry {
           `);
           current = 16;
         }
+        if (current === 16) {
+          addColumnIfMissing(
+            db,
+            "agents",
+            "coding_execution_mode",
+            "TEXT NOT NULL DEFAULT 'background'",
+          );
+          addColumnIfMissing(
+            db,
+            "agent_revisions",
+            "coding_execution_mode",
+            "TEXT NOT NULL DEFAULT 'background'",
+          );
+          current = 17;
+        }
         if (current !== version.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
         }
@@ -1230,7 +1249,7 @@ export class Registry {
     this.db.transaction(() => {
       this.db
         .query(
-          "INSERT INTO agents(agent_id,display_name,instructions,model_id,capability_packs,limits_json,knowloom_kb,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,1,1,?,?)",
+          "INSERT INTO agents(agent_id,display_name,instructions,model_id,capability_packs,coding_execution_mode,limits_json,knowloom_kb,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,1,1,?,?)",
         )
         .run(
           agentId,
@@ -1238,6 +1257,7 @@ export class Registry {
           parsed.instructions,
           parsed.modelId,
           JSON.stringify(parsed.capabilityPacks),
+          parsed.codingExecutionMode,
           JSON.stringify(parsed.limits),
           parsed.knowloomKb,
           now,
@@ -1286,6 +1306,8 @@ export class Registry {
         instructions: patch.instructions ?? current.instructions,
         modelId: patch.modelId ?? current.modelId,
         capabilityPacks: patch.capabilityPacks ?? current.capabilityPacks,
+        codingExecutionMode:
+          patch.codingExecutionMode ?? current.codingExecutionMode,
         limits:
           patch.limits === undefined
             ? current.limits
@@ -1297,7 +1319,7 @@ export class Registry {
       const changed = this.db
         .query(
           `UPDATE agents
-           SET display_name=?,instructions=?,model_id=?,capability_packs=?,limits_json=?,
+           SET display_name=?,instructions=?,model_id=?,capability_packs=?,coding_execution_mode=?,limits_json=?,
                knowloom_kb=?,revision=revision+1,updated_at=?
            WHERE agent_id=? AND revision=?`,
         )
@@ -1306,6 +1328,7 @@ export class Registry {
           parsed.instructions,
           parsed.modelId,
           JSON.stringify(parsed.capabilityPacks),
+          parsed.codingExecutionMode,
           JSON.stringify(parsed.limits),
           parsed.knowloomKb,
           now,
@@ -1345,10 +1368,10 @@ export class Registry {
       .query(
         `INSERT INTO agent_revisions(
            agent_id,revision,display_name,instructions,model_id,
-           capability_packs,limits_json,knowloom_kb,enabled,created_at
+           capability_packs,coding_execution_mode,limits_json,knowloom_kb,enabled,created_at
          )
          SELECT agent_id,revision,display_name,instructions,model_id,
-                capability_packs,limits_json,knowloom_kb,enabled,?
+                capability_packs,coding_execution_mode,limits_json,knowloom_kb,enabled,?
          FROM agents WHERE agent_id=?`,
       )
       .run(createdAt, agentId);
@@ -2834,6 +2857,19 @@ export class Registry {
     return row === null ? null : inboxFromRow(row);
   }
 
+  getInboxByResponseId(responseId: string): InboxRecord | null {
+    const normalized = responseId.trim();
+    if (normalized === "") throw new Error("responseId is required");
+    const row = this.db
+      .query(
+        `SELECT inbox.* FROM inbox
+         JOIN message_effects ON message_effects.inbox_id=inbox.inbox_id
+         WHERE message_effects.out_track_id=?`,
+      )
+      .get(normalized) as InboxRow | null;
+    return row === null ? null : inboxFromRow(row);
+  }
+
   ensureMessageEffect(inboxId: string): MessageEffectRecord {
     const normalizedInboxId = inboxId.trim();
     if (normalizedInboxId === "") throw new Error("inboxId is required");
@@ -3197,6 +3233,25 @@ export class Registry {
     now: number,
     leaseMs: number,
   ): CodingTaskScheduleRecord | null {
+    return this.#claimCodingTask(owner, now, leaseMs, null);
+  }
+
+  claimCodingTaskById(
+    taskId: string,
+    owner: string,
+    now: number,
+    leaseMs: number,
+  ): CodingTaskScheduleRecord | null {
+    if (taskId.trim() === "") throw new Error("coding task id is required");
+    return this.#claimCodingTask(owner, now, leaseMs, taskId);
+  }
+
+  #claimCodingTask(
+    owner: string,
+    now: number,
+    leaseMs: number,
+    taskId: string | null,
+  ): CodingTaskScheduleRecord | null {
     if (
       owner.trim() === "" ||
       !Number.isSafeInteger(now) ||
@@ -3214,9 +3269,10 @@ export class Registry {
               OR (status='running' AND lease_until<?)
               OR (status='cancel_requested' AND available_at<=?
                   AND (lease_until IS NULL OR lease_until<?)))
+             AND (? IS NULL OR task_id=?)
            ORDER BY created_at,task_id LIMIT 1`,
         )
-        .get(now, now, now, now) as { task_id: string } | null;
+        .get(now, now, now, now, taskId, taskId) as { task_id: string } | null;
       if (row === null) return null;
       this.db
         .query(

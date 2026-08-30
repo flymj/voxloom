@@ -20,17 +20,20 @@ export interface FeishuWsClient {
 }
 
 export type FeishuMessageHandler = (data: unknown) => Promise<void>;
+export type FeishuFeedbackHandler = (data: unknown) => Promise<void>;
 
 export type FeishuClientFactory = (
   connection: ChannelConnection,
   appSecret: string,
   onMessage: FeishuMessageHandler,
+  onFeedback: FeishuFeedbackHandler,
 ) => FeishuWsClient;
 
 export const defaultFeishuClientFactory: FeishuClientFactory = (
   connection,
   appSecret,
   onMessage,
+  onFeedback,
 ) => {
   installRedactingConsole([appSecret]);
   const client = new Lark.WSClient({
@@ -42,6 +45,10 @@ export const defaultFeishuClientFactory: FeishuClientFactory = (
   const eventDispatcher = new Lark.EventDispatcher({}).register({
     "im.message.receive_v1": async (data) => {
       await onMessage(data);
+    },
+    "card.action.trigger": async (data: unknown) => {
+      await onFeedback(data);
+      return {};
     },
   });
   return {

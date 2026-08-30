@@ -77,6 +77,7 @@ export class TaskRunner implements CodingTaskExecutor {
       workspaceId: installation.workspaceId,
       instructionRevision: task.agentRevision,
       repositoryRoot: workspace.rootPath,
+      accessMode: task.accessMode,
       instructions: codingInstructions(task),
       modelId: task.agentSnapshot.modelId,
       message: task.request,
@@ -186,6 +187,16 @@ export class TaskRunner implements CodingTaskExecutor {
         childRuntimeRunIds: result.childRuns.map((child) => child.runtimeRunId),
       };
     }
+    if (task.accessMode === "read_only") {
+      return {
+        status: "completed",
+        resultText: commentsResult(result.resultText),
+        errorText: "",
+        integrationState: "completed",
+        completedAt: this.#now(),
+        childRuntimeRunIds: result.childRuns.map((child) => child.runtimeRunId),
+      };
+    }
     const integration = await this.#integration.integrate({
       installationId: installation.installationId,
       runtimeTaskId: result.runtimeTaskId,
@@ -210,9 +221,20 @@ export class TaskRunner implements CodingTaskExecutor {
         childRuntimeRunIds: result.childRuns.map((child) => child.runtimeRunId),
       };
     }
+    const closure = deliveryReference(result.resultText, integration.children);
+    if (closure === null) {
+      return {
+        status: "failed",
+        resultText: result.resultText,
+        errorText: "coding task completed without a commit or pull request reference",
+        integrationState: "completed",
+        completedAt: this.#now(),
+        childRuntimeRunIds: result.childRuns.map((child) => child.runtimeRunId),
+      };
+    }
     return {
       status: "completed",
-      resultText: result.resultText,
+      resultText: closureResult(result.resultText, closure),
       errorText: "",
       integrationState: "completed",
       completedAt: this.#now(),
@@ -260,16 +282,86 @@ function codingInstructions(task: CodingTaskRecord): string[] {
   }
   return [
     task.agentSnapshot.instructions,
-    [
-      "Execute this durable coding task and verify the result before completion.",
-      "Use only Runtime-governed tools. Use agent_task.spawn/list/wait/cancel for fan-out.",
-      "Delegate repository writes to build.isolated children; do not edit the parent repository directly.",
-      "Wait for every spawned child and report partial or failed children explicitly.",
-      ...constraints,
-    ].join("\n"),
+    task.accessMode === "read_only"
+      ? [
+          "Inspect this repository as a durable read-only coding task.",
+          "Do not modify files, create commits, or access paths outside the registered repository.",
+          "Return concise Comments with source-grounded findings and explicitly state uncertainty.",
+          ...constraints,
+        ].join("\n")
+      : [
+          "Execute this durable coding task and verify the result before completion.",
+          "Use only Runtime-governed tools. Use agent_task.spawn/list/wait/cancel for fan-out.",
+          "Delegate repository writes to build.isolated children; do not edit the parent repository directly.",
+          "Wait for every spawned child and report partial or failed children explicitly.",
+          "The final result must include the commit or pull request reference and verification summary.",
+          ...constraints,
+        ].join("\n"),
   ];
 }
 
 function digest(value: string): string {
   return `sha256:${createHash("sha256").update(value, "utf8").digest("hex")}`;
+}
+
+function commentsResult(value: string): string {
+  const text = value.trim();
+  if (/^comments\s*[:：]?/i.test(text)) return text;
+  return text === "" ? "Comments\n\n没有形成可交付的分析结论。" : `Comments\n\n${text}`;
+}
+
+function deliveryReference(
+  resultText: string,
+  children: ReadonlyArray<{ receipt: Record<string, unknown> }>,
+): { label: "Commit" | "Pull request"; value: string } | null {
+  const pullRequest = resultText.match(/https?:\/\/\S+\/(?:pull|merge_requests)\/\d+/i);
+  if (pullRequest !== null) {
+    return { label: "Pull request", value: pullRequest[0] };
+  }
+  const namedCommit = resultText.match(/(?:commit|提交)\s*[:：#]?\s*([0-9a-f]{6,40})/i);
+  if (namedCommit !== null) return { label: "Commit", value: namedCommit[1]! };
+  for (const child of children) {
+    const found = referenceInRecord(child.receipt);
+    if (found !== null) return found;
+  }
+  return null;
+}
+
+function referenceInRecord(
+  record: Record<string, unknown>,
+): { label: "Commit" | "Pull request"; value: string } | null {
+  const pullRequestKeys = new Set(["pullRequestUrl", "pull_request_url", "prUrl"]);
+  const commitKeys = new Set([
+    "commit",
+    "commitId",
+    "commit_id",
+    "mergedHead",
+    "headSha",
+    "head_sha",
+    "sha",
+  ]);
+  for (const [key, value] of Object.entries(record)) {
+    if (typeof value === "string" && value.trim() !== "") {
+      if (pullRequestKeys.has(key)) {
+        return { label: "Pull request", value: value.trim() };
+      }
+      if (commitKeys.has(key) && /^[0-9a-f]{6,40}$/i.test(value.trim())) {
+        return { label: "Commit", value: value.trim() };
+      }
+    }
+    if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+      const nested = referenceInRecord(value as Record<string, unknown>);
+      if (nested !== null) return nested;
+    }
+  }
+  return null;
+}
+
+function closureResult(
+  value: string,
+  closure: { label: "Commit" | "Pull request"; value: string },
+): string {
+  const text = value.trim();
+  if (text.includes(closure.value)) return text;
+  return `${text}\n\nClosure\n\n${closure.label}: ${closure.value}`.trim();
 }

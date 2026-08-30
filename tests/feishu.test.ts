@@ -8,7 +8,10 @@ import {
   type FeishuFetch,
   type FeishuOpenApiPort,
 } from "../src/channels/feishu/openapi.ts";
-import { normalizeFeishuEvent } from "../src/channels/feishu/payload.ts";
+import {
+  normalizeFeishuEvent,
+  normalizeFeishuFeedback,
+} from "../src/channels/feishu/payload.ts";
 import type {
   FeishuConnectionState,
   FeishuMessageHandler,
@@ -98,6 +101,31 @@ test("rejects message content that is not valid JSON", () => {
   expect(() =>
     normalizeFeishuEvent("f1", inboundText({ content: "not-json" }), RECEIVED_AT),
   ).toThrow("not valid JSON");
+});
+
+test("normalizes card feedback callbacks", () => {
+  expect(
+    normalizeFeishuFeedback("f1", {
+      event_id: "feedback-event-1",
+      operator: { open_id: "ou-user" },
+      action: {
+        value: {
+          action: "voxloom_feedback",
+          sentiment: "positive",
+          response_id: "stream-1",
+        },
+      },
+      context: { open_message_id: "om-card" },
+    }, RECEIVED_AT),
+  ).toEqual({
+    provider: "feishu",
+    connectionId: "f1",
+    providerEventId: "feedback-event-1",
+    responseId: "stream-1",
+    actorId: "ou-user",
+    sentiment: "positive",
+    occurredAt: RECEIVED_AT,
+  });
 });
 
 interface RecordedRequest {
@@ -202,14 +230,22 @@ test("drives a cardkit stream: create, deliver, update, finish", async () => {
     accessToken: "t-1",
     contentKey: "content",
     content: "…",
+    title: "代码架构",
+    responseId: "stream-1",
+    feedbackEnabled: true,
   });
   expect(cardId).toBe("card-1");
   const card = JSON.parse((requests[0]!.body as { data: string }).data) as {
     config: { streaming_mode: boolean };
-    body: { elements: Array<{ element_id: string }> };
+    header: { title: { content: string } };
+    body: { elements: Array<Record<string, unknown>> };
   };
   expect(card.config.streaming_mode).toBe(true);
+  expect(card.header.title.content).toBe("代码架构");
   expect(card.body.elements[0]!.element_id).toBe("content");
+  expect(JSON.stringify(card.body.elements)).toContain("positive");
+  expect(JSON.stringify(card.body.elements)).toContain("negative");
+  expect(JSON.stringify(card.body.elements)).toContain("stream-1");
   await openApi.deliverCard({
     accessToken: "t-1",
     receiveId: "oc-1",
@@ -470,8 +506,8 @@ test("remembers reaction ids and treats unknown removals as settled", async () =
 });
 
 test("streams over cardkit with monotonic sequences and final settlement", async () => {
-  const updates: Array<{ sequence: number; content: string; operationId: string }> = [];
-  const finishes: Array<{ sequence: number; content: string; operationId: string }> = [];
+  const updates: Parameters<FeishuOpenApiPort["updateCardContent"]>[0][] = [];
+  const finishes: Parameters<FeishuOpenApiPort["finishCard"]>[0][] = [];
   const delivered: unknown[] = [];
   const h = harness({
     deliverCard: async (input) => {
@@ -492,6 +528,8 @@ test("streams over cardkit with monotonic sequences and final settlement", async
     templateId: "cardkit",
     contentKey: "content",
     content: "…",
+    title: "帮我总结一下",
+    feedbackEnabled: true,
   });
   expect(delivered[0]).toMatchObject({ receiveId: "oc-1", receiveIdType: "chat_id" });
   await h.adapter.updateStream({
@@ -542,6 +580,8 @@ test("verifies the stream template against the connection configuration", async 
       templateId: "other-template",
       contentKey: "content",
       content: "…",
+      title: "帮我总结一下",
+      feedbackEnabled: true,
     }),
   ).rejects.toThrow("configuration mismatch");
 });

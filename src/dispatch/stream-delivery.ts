@@ -10,6 +10,7 @@ import type {
   RuntimeOutputEvent,
 } from "../domain.ts";
 import type { InboxRecord, Registry } from "../storage/registry.ts";
+import { sanitizePublicText } from "../security/public-text.ts";
 
 export const PROCESSING_CONTENT = "正在整理答案…";
 export const SAFE_FAILURE_CONTENT = "这次没有顺利完成，请稍后再试。";
@@ -32,6 +33,7 @@ export interface StreamDeliveryOptions {
   flushMs?: number;
   flushCharacters?: number;
   reactionEnabled?: boolean;
+  initialContent?: string;
 }
 
 export interface StreamFinishResult {
@@ -76,6 +78,13 @@ function stableOperationId(streamId: string, sequence: number): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
+function cardTitle(question: string): string {
+  const normalized = question.replace(/\s+/g, " ").trim();
+  if (normalized === "") return "VoxLoom 回答";
+  const clipped = [...normalized].slice(0, 32).join("");
+  return clipped === normalized ? clipped : `${clipped}…`;
+}
+
 export class StreamDelivery {
   readonly #registry: Registry;
   readonly #channels: ChannelAdapter;
@@ -87,6 +96,7 @@ export class StreamDelivery {
   readonly #flushMs: number;
   readonly #flushCharacters: number;
   readonly #reactionEnabled: boolean;
+  readonly #initialContent: string;
   #pendingCharacters = 0;
   #timer: unknown = null;
   #tail: Promise<void> = Promise.resolve();
@@ -113,6 +123,9 @@ export class StreamDelivery {
     this.#flushCharacters =
       options.flushCharacters ?? DEFAULT_FLUSH_CHARACTERS;
     this.#reactionEnabled = options.reactionEnabled ?? true;
+    this.#initialContent = sanitizePublicText(
+      options.initialContent ?? PROCESSING_CONTENT,
+    );
     if (!Number.isSafeInteger(this.#flushMs) || this.#flushMs < 1) {
       throw new Error("flushMs must be a positive integer");
     }
@@ -153,7 +166,7 @@ export class StreamDelivery {
         // answer before the first model token arrives; streaming updates
         // then replace the placeholder in place.
         await this.#ensureCard(
-          current.content !== "" ? current.content : PROCESSING_CONTENT,
+          current.content !== "" ? current.content : this.#initialContent,
         );
       } else if (current.reactionState !== "removed") {
         // Recovery: an earlier attempt already presented the card.
@@ -164,14 +177,17 @@ export class StreamDelivery {
 
   async onOutput(event: RuntimeOutputEvent): Promise<void> {
     await this.#enqueue(async () => {
-      this.#registry.recordOutputEvent(this.#inbox.inboxId, event);
+      const publicEvent = event.kind === "delta"
+        ? { ...event, delta: sanitizePublicText(event.delta) }
+        : event;
+      this.#registry.recordOutputEvent(this.#inbox.inboxId, publicEvent);
       const effect = this.#registry.getMessageEffect(this.#inbox.inboxId)!;
-      if (event.kind === "started") {
+      if (publicEvent.kind === "started") {
         this.#pendingCharacters = 0;
         this.#cancelTimer();
         return;
       }
-      if (event.kind === "discarded") {
+      if (publicEvent.kind === "discarded") {
         this.#pendingCharacters = 0;
         this.#cancelTimer();
         if (isCardVisible(effect.cardState)) {
@@ -179,14 +195,14 @@ export class StreamDelivery {
         }
         return;
       }
-      if (event.kind === "accepted") return;
+      if (publicEvent.kind === "accepted") return;
 
       if (!isCardVisible(effect.cardState)) {
         await this.#ensureCard(effect.content);
         this.#pendingCharacters = 0;
         return;
       }
-      this.#pendingCharacters += [...event.delta].length;
+      this.#pendingCharacters += [...publicEvent.delta].length;
       if (
         effect.providerSequence === 0 ||
         this.#pendingCharacters >= this.#flushCharacters
@@ -245,8 +261,9 @@ export class StreamDelivery {
       // model turns emit no run.output.* projection; the durable run receipt
       // still carries the canonical answer, so present that instead of
       // failing the delivery.
-      const finalText =
-        run.resultText.trim() === "" ? effect.content : run.resultText;
+      const finalText = sanitizePublicText(
+        run.resultText.trim() === "" ? effect.content : run.resultText,
+      );
       if (!isCardVisible(effect.cardState)) {
         await this.#ensureCard(finalText);
       }
@@ -276,6 +293,8 @@ export class StreamDelivery {
         templateId: this.#templateId,
         contentKey: this.#contentKey,
         content,
+        title: cardTitle(this.#inbox.event.text),
+        feedbackEnabled: true,
       });
       this.#registry.recordCardState(this.#inbox.inboxId, {
         status: "delivered",
@@ -329,13 +348,14 @@ export class StreamDelivery {
   async #sendUpdate(content: string, final: boolean, error: boolean): Promise<void> {
     const current = this.#registry.ensureMessageEffect(this.#inbox.inboxId);
     const providerSequence = current.providerSequence + 1;
+    const publicContent = sanitizePublicText(content);
     try {
       await this.#channels.updateStream({
         connectionId: this.#target.connectionId,
         streamId: current.outTrackId,
         operationId: stableOperationId(current.outTrackId, providerSequence),
         contentKey: this.#contentKey,
-        content,
+        content: publicContent,
         full: true,
         final,
         error,
@@ -343,7 +363,7 @@ export class StreamDelivery {
       this.#registry.recordCardState(this.#inbox.inboxId, {
         status: final ? "finalized" : "streaming",
         providerSequence,
-        content,
+        content: publicContent,
       });
     } catch (cause) {
       this.#registry.recordCardState(this.#inbox.inboxId, {

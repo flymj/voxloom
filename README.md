@@ -14,7 +14,9 @@ mode for cron or systemd timers.
 The executable embeds the TypeScript Flyclaw Runtime in process. It does not
 start Python, a Runtime sidecar, or KnowLoom. KnowLoom releases can be imported
 as immutable static knowledge, while conversation-derived knowledge remains in
-the installation that produced it.
+the installation that produced it. Delivered group conversation windows can
+produce typed, pending solution/decision/suggestion/issue candidates; only an
+explicit confirmation activates them.
 
 ## Build and verify
 

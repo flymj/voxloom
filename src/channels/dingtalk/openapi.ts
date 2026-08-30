@@ -48,6 +48,8 @@ export interface DingTalkStreamCreate {
   templateId: string;
   contentKey: string;
   content: string;
+  title: string;
+  feedbackEnabled: boolean;
 }
 
 export interface DingTalkStreamUpdate {
@@ -266,6 +268,8 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
       cardData: {
         cardParamMap: {
           [input.contentKey]: input.content,
+          title: input.title,
+          feedbackEnabled: input.feedbackEnabled ? "true" : "false",
           flowStatus: "2",
           ...aiCardLayoutParams(input.contentKey),
         },

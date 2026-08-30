@@ -7,6 +7,7 @@ import {
 
 import type {
   AcceptInbound,
+  AcceptFeedback,
   ChannelAdapter,
   ChannelCapabilities,
   ChannelHealth,
@@ -32,8 +33,10 @@ import {
   type DingTalkAccessTokenInput,
 } from "./ipv4-transport.ts";
 import { normalizeDingTalkCallback } from "./payload.ts";
+import { normalizeDingTalkFeedback } from "./payload.ts";
 
 const TOKEN_CACHE_MS = 90 * 60 * 1_000;
+export const DINGTALK_CARD_CALLBACK_TOPIC = "/v1.0/card/instances/callback";
 
 export interface DingTalkStreamFrame {
   headers: { messageId: string };
@@ -74,6 +77,7 @@ interface HealthSink {
 export interface DingTalkAdapterOptions {
   credentials: Pick<CredentialStore, "getDingTalkSecret">;
   acceptInbound: AcceptInbound;
+  acceptFeedback?: AcceptFeedback;
   openApi?: DingTalkOpenApiPort;
   clientFactory?: DingTalkClientFactory;
   // OpenAPI access tokens go through the IPv4-pinned transport by default
@@ -117,6 +121,7 @@ function errorText(error: unknown): string {
 export class DingTalkAdapter implements ChannelAdapter {
   readonly #credentials: Pick<CredentialStore, "getDingTalkSecret">;
   readonly #acceptInbound: AcceptInbound;
+  readonly #acceptFeedback: AcceptFeedback;
   readonly #openApi: DingTalkOpenApiPort;
   readonly #clientFactory: DingTalkClientFactory;
   readonly #accessTokenFetcher: AccessTokenFetcher;
@@ -129,6 +134,10 @@ export class DingTalkAdapter implements ChannelAdapter {
   constructor(options: DingTalkAdapterOptions) {
     this.#credentials = options.credentials;
     this.#acceptInbound = options.acceptInbound;
+    this.#acceptFeedback = options.acceptFeedback ?? (async () => ({
+      inboxId: "feedback-unhandled",
+      duplicate: false,
+    }));
     this.#openApi = options.openApi ?? new DingTalkOpenApi();
     this.#clientFactory = options.clientFactory ?? defaultClientFactory;
     this.#accessTokenFetcher = options.accessTokenFetcher ?? fetchDingTalkAccessToken;
@@ -169,6 +178,19 @@ export class DingTalkAdapter implements ChannelAdapter {
           this.#now(),
         );
         const accepted = await this.#acceptInbound(normalized.event);
+        client.socketCallBackResponse(frame.headers.messageId, {
+          accepted: true,
+          duplicate: accepted.duplicate,
+        });
+      });
+      client.registerCallbackListener(DINGTALK_CARD_CALLBACK_TOPIC, async (frame) => {
+        const feedback = normalizeDingTalkFeedback(
+          connection.connectionId,
+          frame.headers.messageId,
+          frame.data,
+          this.#now(),
+        );
+        const accepted = await this.#acceptFeedback(feedback);
         client.socketCallBackResponse(frame.headers.messageId, {
           accepted: true,
           duplicate: accepted.duplicate,
@@ -284,6 +306,8 @@ export class DingTalkAdapter implements ChannelAdapter {
         templateId: input.templateId,
         contentKey: input.contentKey,
         content: input.content,
+        title: input.title,
+        feedbackEnabled: input.feedbackEnabled,
       });
     } catch (error) {
       throw new Error(this.#redactError(error, state, [accessToken]));

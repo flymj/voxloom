@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { Database } from "bun:sqlite";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -116,6 +117,79 @@ test("rejection keeps a candidate out of retrieval", () => {
       "rejected",
     );
     expect(new KnowledgeRetriever(workspace).search("rejectneedle").hits).toEqual([]);
+  } finally {
+    workspace.close();
+  }
+});
+
+test("typed conversation candidates retain their source message window", () => {
+  const workspace = store();
+  try {
+    const candidate = new DynamicKnowledgeService(workspace).proposeExtracted({
+      sourceRuntimeRunId: "observer-run",
+      kind: "suggestion",
+      title: "让机器人旁听群聊",
+      content: "建议在不 @ 机器人的情况下，也能从群聊中整理待确认知识。",
+      sourceMessageIds: ["message-a", "message-b", "message-a"],
+      createdAt: 10,
+    });
+
+    expect(candidate).toMatchObject({
+      sourceRuntimeRunId: "observer-run",
+      kind: "suggestion",
+      sourceMessageIds: ["message-a", "message-b"],
+      title: "让机器人旁听群聊",
+      status: "pending",
+    });
+  } finally {
+    workspace.close();
+  }
+});
+
+test("schema v3 candidates migrate with safe metadata defaults", () => {
+  const root = mkdtempSync(join(tmpdir(), "voxloom-dynamic-v3-"));
+  roots.push(root);
+  const workspacesDir = join(root, "workspaces");
+  const workspaceId = crypto.randomUUID();
+  const installationId = crypto.randomUUID();
+  const workspaceRoot = join(workspacesDir, workspaceId);
+  mkdirSync(workspaceRoot, { recursive: true });
+  const database = new Database(join(workspaceRoot, "workspace.sqlite"), { create: true });
+  database.exec(`
+    CREATE TABLE workspace_meta(
+      singleton INTEGER PRIMARY KEY,
+      schema_version INTEGER NOT NULL,
+      workspace_id TEXT NOT NULL,
+      installation_id TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      maintained_at INTEGER NOT NULL
+    );
+    INSERT INTO workspace_meta VALUES(1,3,'${workspaceId}','${installationId}',1,1);
+    CREATE TABLE dynamic_candidates(
+      candidate_id TEXT PRIMARY KEY,
+      source_runtime_run_id TEXT NOT NULL UNIQUE,
+      title TEXT NOT NULL,
+      content TEXT NOT NULL,
+      content_digest TEXT NOT NULL,
+      status TEXT NOT NULL,
+      revision INTEGER NOT NULL,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      activated_at INTEGER
+    );
+    INSERT INTO dynamic_candidates VALUES(
+      'candidate-old','run-old','旧知识','旧内容','digest','pending',1,1,1,NULL
+    );
+  `);
+  database.close();
+
+  const workspace = WorkspaceStore.open({ workspacesDir, workspaceId, installationId });
+  try {
+    expect(workspace.identity().schemaVersion).toBe(6);
+    expect(workspace.getDynamicCandidate("candidate-old")).toMatchObject({
+      kind: "solution",
+      sourceMessageIds: [],
+    });
   } finally {
     workspace.close();
   }

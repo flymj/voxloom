@@ -22,6 +22,8 @@ import {
 import {
   ChannelSendError,
   type MessageTarget,
+  type StreamStart,
+  type StreamUpdate,
 } from "../src/channels/contracts.ts";
 import { Registry } from "../src/storage/registry.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
@@ -152,6 +154,7 @@ test("persists task content in one installation and only a minimal global schedu
     agentRevision: first.agent.revision,
     codingWorkspaceId: first.codingWorkspace.codingWorkspaceId,
     codingWorkspaceRevision: first.codingWorkspace.revision,
+    accessMode: "controlled_write",
     status: "queued",
     attemptCount: 0,
     notificationState: "pending",
@@ -159,6 +162,7 @@ test("persists task content in one installation and only a minimal global schedu
   expect(admitted.requestDigest).toMatch(/^sha256:[0-9a-f]{64}$/);
   expect(admitted.authoritySnapshot).toMatchObject({
     capabilities: ["coding"],
+    accessMode: "controlled_write",
     limits: first.agent.limits,
   });
 
@@ -175,6 +179,27 @@ test("persists task content in one installation and only a minimal global schedu
   expect(globalProjection).not.toContain(first.codingWorkspace.rootPath);
   expect(first.registry.count("coding_task_schedule")).toBe(1);
   expect(first.workspaces.open(first.installation).count("coding_tasks")).toBe(1);
+});
+
+test("persists immutable read-only authority for repository analysis", () => {
+  const value = fixture("group-read-only");
+  const task = new CodingTaskService(value.registry, value.workspaces).admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    accessMode: "read_only",
+    admittedAt: 20,
+  });
+
+  expect(task).toMatchObject({
+    accessMode: "read_only",
+    integrationState: "completed",
+    authoritySnapshot: {
+      accessMode: "read_only",
+      capabilities: ["coding"],
+    },
+  });
 });
 
 test("keeps task content invisible across installation workspaces", () => {
@@ -410,6 +435,50 @@ test("schedules unbounded installation tasks without blocking foreground work", 
   );
 });
 
+test("executes one admitted task immediately without creating a later notification", async () => {
+  const value = fixture("group-a");
+  const task = new CodingTaskService(value.registry, value.workspaces).admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    accessMode: "read_only",
+    admittedAt: 20,
+  });
+  const scheduler = new CodingTaskScheduler({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    workerId: "foreground-worker",
+    leaseMs: 1_000,
+    executor: {
+      execute: async () => ({
+        status: "completed",
+        resultText: "Comments\n\nRead-only findings.",
+        errorText: "",
+        integrationState: "completed",
+        completedAt: 40,
+      }),
+    },
+  });
+
+  const terminal = await scheduler.executeNow(task.taskId, 30);
+  const replay = await scheduler.executeNow(task.taskId, 50);
+
+  expect(terminal).toMatchObject({
+    taskId: task.taskId,
+    status: "completed",
+    notificationState: "delivered",
+  });
+  expect(replay).toMatchObject({ taskId: task.taskId, status: "completed" });
+  expect(value.registry.getCodingTaskSchedule(task.taskId)?.status).toBe(
+    "completed",
+  );
+  expect(value.registry.getCodingNotificationSchedule(task.taskId)).toBeNull();
+  expect(
+    value.workspaces.open(value.installation).getCodingTaskNotification(task.taskId),
+  ).toBeNull();
+});
+
 test("fans coding work through one Runtime parent and persists isolated children", async () => {
   const value = fixture("group-a");
   const service = new CodingTaskService(value.registry, value.workspaces);
@@ -488,6 +557,7 @@ test("fans coding work through one Runtime parent and persists isolated children
     workspaceId: value.installation.workspaceId,
     instructionRevision: value.agent.revision,
     repositoryRoot: value.codingWorkspace.rootPath,
+    accessMode: "controlled_write",
     modelId: value.agent.modelId,
     message: task.request,
     limits: { max_wall_seconds: 600, max_effects: 200 },
@@ -509,13 +579,83 @@ test("fans coding work through one Runtime parent and persists isolated children
     parentRuntimeRunId: "runtime-run-parent",
     childRuntimeRunIds: ["runtime-child-1"],
     integrationState: "completed",
-    resultText: "implemented and verified",
+    resultText: "implemented and verified\n\nClosure\n\nCommit: abc123",
   });
   expect(
     value.workspaces
       .open(value.installation)
       .getCodingTaskRun(task.taskId, "runtime-child-1"),
   ).toMatchObject({ role: "child", status: "completed" });
+});
+
+test("runs read-only analysis without worktree integration", async () => {
+  const value = fixture("group-read-runner");
+  const task = new CodingTaskService(value.registry, value.workspaces).admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    accessMode: "read_only",
+    admittedAt: 20,
+  });
+  const calls: CodingRuntimeTaskInput[] = [];
+  let integrationCalls = 0;
+  const runtime: CodingRuntimePort = {
+    async runCodingTask(input) {
+      calls.push(input);
+      return {
+        correlationId: task.taskId,
+        runtimeSessionId: "read-session",
+        runtimeRunId: "read-run",
+        runtimeTaskId: "read-task",
+        status: "completed",
+        resultText: "Comments:\n- 入口在 dispatcher。",
+        errorText: "",
+        childRuns: [],
+      };
+    },
+    async mergeCodingChild() {
+      integrationCalls += 1;
+      return {};
+    },
+    async cancelCodingTask() {},
+  };
+  const runner = new TaskRunner({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    runtime,
+    integration: {
+      async integrate() {
+        integrationCalls += 1;
+        throw new Error("read-only task must not integrate");
+      },
+    } as unknown as IntegrationCoordinator,
+    now: () => 40,
+  });
+  const schedule = value.registry.claimCodingTask("reader", 30, 1_000)!;
+  const running = value.workspaces.open(value.installation).transitionCodingTask({
+    taskId: task.taskId,
+    expectedRevision: task.revision,
+    expectedStatus: "queued",
+    nextStatus: "running",
+    updatedAt: 30,
+    eventType: "test.claimed",
+    detail: {},
+  });
+
+  const result = await runner.execute({
+    schedule,
+    installation: value.installation,
+    task: running,
+  });
+
+  expect(calls[0]).toMatchObject({ accessMode: "read_only" });
+  expect(integrationCalls).toBe(0);
+  expect(result).toMatchObject({
+    status: "completed",
+    integrationState: "completed",
+    resultText: "Comments:\n- 入口在 dispatcher。",
+  });
 });
 
 test("turns a Runtime child merge conflict into an explicit failed task", async () => {
@@ -925,7 +1065,7 @@ test("manual retry preserves prior receipts and uses a new Runtime submission ge
         runtimeRunId: "new-run",
         runtimeTaskId: "new-runtime-task",
         status: "completed",
-        resultText: "retry completed",
+        resultText: "retry completed\n\nCommit: abc123",
         errorText: "",
         childRuns: [],
       };
@@ -961,7 +1101,7 @@ test("manual retry preserves prior receipts and uses a new Runtime submission ge
   expect(correlations).toEqual([`${task.taskId}:retry:1`]);
   expect(store.getCodingTask(task.taskId)).toMatchObject({
     status: "completed",
-    resultText: "retry completed",
+    resultText: "retry completed\n\nCommit: abc123",
   });
   expect(store.listCodingTaskRuns(task.taskId).map((run) => run.runtimeRunId)).toEqual([
     "old-run",
@@ -1036,7 +1176,8 @@ test("notification delivers terminal task detail directly to its originator", as
     eventType: "test.completed",
     detail: {},
     patch: {
-      resultText: "README 已更新，测试通过。",
+      resultText:
+        `README 已更新，测试通过。内部位置：${value.codingWorkspace.rootPath}/README.md`,
       integrationState: "completed",
       completedAt: 30,
     },
@@ -1066,12 +1207,90 @@ test("notification delivers terminal task detail directly to its originator", as
     senderId: "staff-group-a",
   });
   expect(sent[0]?.text).toContain("README 已更新");
+  expect(sent[0]?.text).not.toContain(value.codingWorkspace.rootPath);
+  expect(sent[0]?.text).toContain("[内部路径]");
+  expect(
+    store.listRecentConversationMessages(20).some((message) =>
+      message.messageType === "coding_result" &&
+      message.text.includes("README 已更新") &&
+      !message.text.includes(value.codingWorkspace.rootPath)
+    ),
+  ).toBe(true);
   expect(store.getCodingTaskNotification(task.taskId)).toMatchObject({
     state: "delivered",
     targetKind: "direct",
     providerReceipt: "direct-receipt",
   });
   expect(store.getCodingTask(task.taskId)?.status).toBe("completed");
+});
+
+test("completed background tasks use a titled feedback card when the channel supports it", async () => {
+  const value = fixture("group-card");
+  const connection = value.registry.getConnection("c1")!;
+  value.registry.configureConnection("c1", {
+    defaultAgentId: connection.defaultAgentId,
+    streamingCardTemplateId: "template-feedback",
+    streamingCardContentKey: "content",
+  }, connection.revision);
+  const task = new CodingTaskService(value.registry, value.workspaces).admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    admittedAt: 20,
+  });
+  const store = value.workspaces.open(value.installation);
+  const completed = store.transitionCodingTask({
+    taskId: task.taskId,
+    expectedRevision: task.revision,
+    expectedStatus: "queued",
+    nextStatus: "completed",
+    updatedAt: 30,
+    eventType: "test.completed",
+    detail: {},
+    patch: {
+      resultText: "实现完成。\n\nCommit: abc123",
+      integrationState: "completed",
+      completedAt: 30,
+    },
+  });
+  ensureCodingTaskNotification(value.registry, store, completed, 30);
+  const starts: StreamStart[] = [];
+  const updates: StreamUpdate[] = [];
+  let plainSends = 0;
+  const scheduler = new CodingNotificationScheduler({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    channels: {
+      health: () => ({ state: "ready", detail: "", updatedAt: 0 }),
+      capabilities: () => ({ streamingMessage: true, directSend: true }),
+      startStream: async (input) => { starts.push(input); },
+      updateStream: async (input) => { updates.push(input); },
+      send: async () => {
+        plainSends += 1;
+        return { providerMessageId: "plain", mode: "proactive" };
+      },
+    },
+    workerId: "notification-card",
+    leaseMs: 1_000,
+    maxAttempts: 3,
+  });
+
+  await scheduler.tick(40);
+
+  expect(plainSends).toBe(0);
+  expect(starts).toEqual([
+    expect.objectContaining({
+      title: "编程任务结果",
+      feedbackEnabled: true,
+      content: expect.stringContaining("Commit: abc123"),
+      target: expect.objectContaining({ conversationKind: "direct" }),
+    }),
+  ]);
+  expect(updates).toEqual([
+    expect.objectContaining({ final: true, content: expect.stringContaining("Commit: abc123") }),
+  ]);
+  expect(store.getCodingTask(task.taskId)?.notificationState).toBe("delivered");
 });
 
 test("notification falls back once to the source group on permanent direct failure", async () => {

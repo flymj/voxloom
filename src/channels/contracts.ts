@@ -1,6 +1,7 @@
 import type {
   ChannelConnection,
   ChannelEvent,
+  FeedbackEvent,
   OutboundMessage,
 } from "../domain.ts";
 
@@ -32,6 +33,8 @@ export interface StreamStart {
   templateId: string;
   contentKey: string;
   content: string;
+  title: string;
+  feedbackEnabled: boolean;
 }
 
 export interface StreamUpdate {
@@ -82,3 +85,4 @@ export interface ChannelAdapter extends StreamedMessagePort {
 }
 
 export type AcceptInbound = (event: ChannelEvent) => Promise<InboundAcceptance>;
+export type AcceptFeedback = (event: FeedbackEvent) => Promise<InboundAcceptance>;

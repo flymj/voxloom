@@ -17,7 +17,7 @@ import type {
   CodingTaskStatus,
 } from "../coding/task-model.ts";
 
-const WORKSPACE_SCHEMA_VERSION = 3;
+const WORKSPACE_SCHEMA_VERSION = 6;
 export const MESSAGE_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
 const COUNTABLE_TABLES = new Set([
   "workspace_meta",
@@ -32,6 +32,8 @@ const COUNTABLE_TABLES = new Set([
   "coding_task_runs",
   "coding_task_events",
   "coding_task_notifications",
+  "feedback_events",
+  "response_feedback",
 ]);
 
 export interface WorkspacePaths {
@@ -82,6 +84,8 @@ export interface ConversationMessageRecord {
 export interface DynamicKnowledgeCandidate {
   candidateId: string;
   sourceRuntimeRunId: string;
+  kind: DynamicKnowledgeKind;
+  sourceMessageIds: string[];
   title: string;
   content: string;
   contentDigest: string;
@@ -92,9 +96,22 @@ export interface DynamicKnowledgeCandidate {
   activatedAt: number | null;
 }
 
+export type DynamicKnowledgeKind = "solution" | "decision" | "suggestion" | "issue";
+
+export interface ResponseFeedbackRecord {
+  responseId: string;
+  sourceInboxId: string;
+  provider: "dingtalk" | "feishu";
+  actorId: string;
+  sentiment: "positive" | "negative";
+  updatedAt: number;
+}
+
 interface DynamicCandidateRow {
   candidate_id: string;
   source_runtime_run_id: string;
+  kind: DynamicKnowledgeKind;
+  source_message_ids_json: string;
   title: string;
   content: string;
   content_digest: string;
@@ -137,6 +154,7 @@ interface CodingTaskRow {
   coding_workspace_id: string;
   coding_workspace_revision: number;
   coding_workspace_root_digest: string;
+  access_mode: CodingTaskRecord["accessMode"];
   authority_snapshot_json: string;
   status: CodingTaskRecord["status"];
   attempt_count: number;
@@ -374,6 +392,10 @@ export class WorkspaceStore {
           CREATE TABLE IF NOT EXISTS dynamic_candidates(
             candidate_id TEXT PRIMARY KEY,
             source_runtime_run_id TEXT NOT NULL UNIQUE,
+            kind TEXT NOT NULL DEFAULT 'solution' CHECK(kind IN (
+              'solution','decision','suggestion','issue'
+            )),
+            source_message_ids_json TEXT NOT NULL DEFAULT '[]',
             title TEXT NOT NULL,
             content TEXT NOT NULL,
             content_digest TEXT NOT NULL,
@@ -407,6 +429,7 @@ export class WorkspaceStore {
             coding_workspace_id TEXT NOT NULL,
             coding_workspace_revision INTEGER NOT NULL,
             coding_workspace_root_digest TEXT NOT NULL,
+            access_mode TEXT NOT NULL DEFAULT 'controlled_write' CHECK(access_mode IN ('read_only','controlled_write')),
             authority_snapshot_json TEXT NOT NULL,
             status TEXT NOT NULL CHECK(status IN (
               'queued','running','cancelling','completed','failed','cancelled'
@@ -460,6 +483,25 @@ export class WorkspaceStore {
             revision INTEGER NOT NULL DEFAULT 1,
             updated_at INTEGER NOT NULL
           );
+          CREATE TABLE IF NOT EXISTS feedback_events(
+            provider_event_id TEXT PRIMARY KEY,
+            response_id TEXT NOT NULL,
+            source_inbox_id TEXT NOT NULL,
+            provider TEXT NOT NULL CHECK(provider IN ('dingtalk','feishu')),
+            actor_id TEXT NOT NULL,
+            sentiment TEXT NOT NULL CHECK(sentiment IN ('positive','negative')),
+            occurred_at INTEGER NOT NULL,
+            recorded_at INTEGER NOT NULL
+          );
+          CREATE TABLE IF NOT EXISTS response_feedback(
+            response_id TEXT NOT NULL,
+            actor_id TEXT NOT NULL,
+            source_inbox_id TEXT NOT NULL,
+            provider TEXT NOT NULL CHECK(provider IN ('dingtalk','feishu')),
+            sentiment TEXT NOT NULL CHECK(sentiment IN ('positive','negative')),
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY(response_id,actor_id)
+          );
         `);
         const existing = database
           .query(
@@ -481,7 +523,7 @@ export class WorkspaceStore {
           return;
         }
         if (
-          ![1, 2, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
+          ![1, 2, 3, 4, 5, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
           existing.workspace_id !== workspaceId ||
           existing.installation_id !== installationId
         ) {
@@ -506,6 +548,55 @@ export class WorkspaceStore {
               );
             }
           }
+          if (existing.schema_version < 4) {
+            const candidateColumns = database
+              .query("PRAGMA table_info(dynamic_candidates)")
+              .all() as Array<{ name: string }>;
+            const names = new Set(candidateColumns.map((item) => item.name));
+            if (!names.has("kind")) {
+              database.exec(
+                "ALTER TABLE dynamic_candidates ADD COLUMN kind TEXT NOT NULL DEFAULT 'solution'",
+              );
+            }
+            if (!names.has("source_message_ids_json")) {
+              database.exec(
+                "ALTER TABLE dynamic_candidates ADD COLUMN source_message_ids_json TEXT NOT NULL DEFAULT '[]'",
+              );
+            }
+          }
+          if (existing.schema_version < 5) {
+            const codingTaskColumns = database
+              .query("PRAGMA table_info(coding_tasks)")
+              .all() as Array<{ name: string }>;
+            if (!codingTaskColumns.some((item) => item.name === "access_mode")) {
+              database.exec(
+                "ALTER TABLE coding_tasks ADD COLUMN access_mode TEXT NOT NULL DEFAULT 'controlled_write'",
+              );
+            }
+          }
+          if (existing.schema_version < 6) {
+            database.exec(`
+              CREATE TABLE IF NOT EXISTS feedback_events(
+                provider_event_id TEXT PRIMARY KEY,
+                response_id TEXT NOT NULL,
+                source_inbox_id TEXT NOT NULL,
+                provider TEXT NOT NULL CHECK(provider IN ('dingtalk','feishu')),
+                actor_id TEXT NOT NULL,
+                sentiment TEXT NOT NULL CHECK(sentiment IN ('positive','negative')),
+                occurred_at INTEGER NOT NULL,
+                recorded_at INTEGER NOT NULL
+              );
+              CREATE TABLE IF NOT EXISTS response_feedback(
+                response_id TEXT NOT NULL,
+                actor_id TEXT NOT NULL,
+                source_inbox_id TEXT NOT NULL,
+                provider TEXT NOT NULL CHECK(provider IN ('dingtalk','feishu')),
+                sentiment TEXT NOT NULL CHECK(sentiment IN ('positive','negative')),
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY(response_id,actor_id)
+              );
+            `);
+          }
           database
             .query(
               "UPDATE workspace_meta SET schema_version=?,maintained_at=? WHERE singleton=1",
@@ -527,6 +618,99 @@ export class WorkspaceStore {
 
   identity(): WorkspaceIdentity {
     return { ...this.#identity };
+  }
+
+  recordFeedback(input: {
+    providerEventId: string;
+    responseId: string;
+    sourceInboxId: string;
+    provider: "dingtalk" | "feishu";
+    actorId: string;
+    sentiment: "positive" | "negative";
+    occurredAt: number;
+    recordedAt: number;
+  }): { inserted: boolean; current: ResponseFeedbackRecord } {
+    this.#assertOpen();
+    for (const value of [
+      input.providerEventId,
+      input.responseId,
+      input.sourceInboxId,
+      input.actorId,
+    ]) {
+      if (value.trim() === "") throw new Error("feedback identity is required");
+    }
+    if (
+      !Number.isSafeInteger(input.occurredAt) ||
+      input.occurredAt < 0 ||
+      !Number.isSafeInteger(input.recordedAt) ||
+      input.recordedAt < 0
+    ) {
+      throw new Error("feedback time is invalid");
+    }
+    return this.#database.transaction(() => {
+      const inserted = this.#database
+        .query(
+          `INSERT INTO feedback_events(
+             provider_event_id,response_id,source_inbox_id,provider,actor_id,
+             sentiment,occurred_at,recorded_at
+           ) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(provider_event_id) DO NOTHING`,
+        )
+        .run(
+          input.providerEventId,
+          input.responseId,
+          input.sourceInboxId,
+          input.provider,
+          input.actorId,
+          input.sentiment,
+          input.occurredAt,
+          input.recordedAt,
+        );
+      if (Number(inserted.changes) === 1) {
+        this.#database
+          .query(
+            `INSERT INTO response_feedback(
+               response_id,actor_id,source_inbox_id,provider,sentiment,updated_at
+             ) VALUES(?,?,?,?,?,?)
+             ON CONFLICT(response_id,actor_id) DO UPDATE SET
+               source_inbox_id=excluded.source_inbox_id,
+               provider=excluded.provider,
+               sentiment=excluded.sentiment,
+               updated_at=excluded.updated_at`,
+          )
+          .run(
+            input.responseId,
+            input.actorId,
+            input.sourceInboxId,
+            input.provider,
+            input.sentiment,
+            input.recordedAt,
+          );
+      }
+      const row = this.#database
+        .query(
+          "SELECT * FROM response_feedback WHERE response_id=? AND actor_id=?",
+        )
+        .get(input.responseId, input.actorId) as {
+          response_id: string;
+          source_inbox_id: string;
+          provider: "dingtalk" | "feishu";
+          actor_id: string;
+          sentiment: "positive" | "negative";
+          updated_at: number;
+        } | null;
+      if (row === null) throw new Error("feedback replay target is missing");
+      return {
+        inserted: Number(inserted.changes) === 1,
+        current: {
+          responseId: row.response_id,
+          sourceInboxId: row.source_inbox_id,
+          provider: row.provider,
+          actorId: row.actor_id,
+          sentiment: row.sentiment,
+          updatedAt: row.updated_at,
+        },
+      };
+    }).immediate();
   }
 
   count(table: string): number {
@@ -573,6 +757,27 @@ export class WorkspaceStore {
     });
   }
 
+  retainFeedbackMessage(input: {
+    providerEventId: string;
+    actorId: string;
+    sentiment: "positive" | "negative";
+    occurredAt: number;
+    recordedAt: number;
+  }): void {
+    this.#retainMessage({
+      messageId: crypto.randomUUID(),
+      inboxId: null,
+      runtimeRunId: `feedback:${input.providerEventId}`,
+      direction: "inbound",
+      messageType: "feedback",
+      actorId: input.actorId,
+      actorDisplayName: "用户反馈",
+      text: input.sentiment === "positive" ? "用户反馈：👍" : "用户反馈：👎",
+      occurredAt: input.occurredAt,
+      recordedAt: input.recordedAt,
+    });
+  }
+
   listConversationMessages(): ConversationMessageRecord[] {
     this.#assertOpen();
     return (
@@ -584,6 +789,41 @@ export class WorkspaceStore {
              message_id`,
         )
         .all() as ConversationMessageRow[]
+    ).map((row) => ({
+      messageId: row.message_id,
+      inboxId: row.inbox_id,
+      runtimeRunId: row.runtime_run_id,
+      direction: row.direction,
+      messageType: row.message_type,
+      actorId: row.actor_id,
+      actorDisplayName: row.actor_display_name,
+      text: row.text,
+      occurredAt: row.occurred_at,
+      recordedAt: row.recorded_at,
+      expiresAt: row.expires_at,
+    }));
+  }
+
+  listRecentConversationMessages(limit = 12): ConversationMessageRecord[] {
+    this.#assertOpen();
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
+      throw new Error("recent message limit must be between 1 and 100");
+    }
+    return (
+      this.#database
+        .query(
+          `SELECT * FROM (
+             SELECT * FROM conversation_messages
+             ORDER BY recorded_at DESC,
+               CASE direction WHEN 'inbound' THEN 0 ELSE 1 END DESC,
+               message_id DESC
+             LIMIT ?
+           )
+           ORDER BY recorded_at,
+             CASE direction WHEN 'inbound' THEN 0 ELSE 1 END,
+             message_id`,
+        )
+        .all(limit) as ConversationMessageRow[]
     ).map((row) => ({
       messageId: row.message_id,
       inboxId: row.inbox_id,
@@ -623,14 +863,38 @@ export class WorkspaceStore {
     return Number(row.count);
   }
 
+  inboundMessageCount(): number {
+    this.#assertOpen();
+    const row = this.#database
+      .query(
+        "SELECT COUNT(*) AS count FROM conversation_messages WHERE direction='inbound' AND message_type='text'",
+      )
+      .get() as { count: number };
+    return Number(row.count);
+  }
+
   createDynamicCandidate(input: {
     candidateId: string;
     sourceRuntimeRunId: string;
+    kind?: DynamicKnowledgeKind;
+    sourceMessageIds?: readonly string[];
     title: string;
     content: string;
     createdAt: number;
   }): DynamicKnowledgeCandidate {
     this.#assertOpen();
+    const kind = input.kind ?? "solution";
+    const sourceMessageIds = [...new Set(input.sourceMessageIds ?? [])];
+    if (
+      !["solution", "decision", "suggestion", "issue"].includes(kind) ||
+      sourceMessageIds.length > 32 ||
+      sourceMessageIds.some((messageId) => {
+        const normalized = messageId.trim();
+        return normalized === "" || normalized.length > 512;
+      })
+    ) {
+      throw new Error("dynamic candidate metadata is invalid");
+    }
     const existing = this.#database
       .query("SELECT * FROM dynamic_candidates WHERE source_runtime_run_id=?")
       .get(input.sourceRuntimeRunId) as DynamicCandidateRow | null;
@@ -638,13 +902,15 @@ export class WorkspaceStore {
     this.#database
       .query(
         `INSERT INTO dynamic_candidates(
-           candidate_id,source_runtime_run_id,title,content,content_digest,
-           status,revision,created_at,updated_at
-         ) VALUES(?,?,?,?,?,'pending',1,?,?)`,
+           candidate_id,source_runtime_run_id,kind,source_message_ids_json,
+           title,content,content_digest,status,revision,created_at,updated_at
+         ) VALUES(?,?,?,?,?,?,?,'pending',1,?,?)`,
       )
       .run(
         input.candidateId,
         input.sourceRuntimeRunId,
+        kind,
+        JSON.stringify(sourceMessageIds),
         input.title,
         input.content,
         contentDigest(input.content),
@@ -1074,6 +1340,7 @@ export class WorkspaceStore {
       record.codingWorkspaceId,
       record.codingWorkspaceRevision,
       record.codingWorkspaceRootDigest,
+      record.accessMode,
       JSON.stringify(record.authoritySnapshot),
       record.status,
       record.attemptCount,
@@ -1099,7 +1366,7 @@ export class WorkspaceStore {
              conversation_id,conversation_kind,actor_id,actor_display_name,
              request,request_digest,agent_id,agent_revision,agent_snapshot_json,
              agent_snapshot_digest,coding_workspace_id,coding_workspace_revision,
-             coding_workspace_root_digest,authority_snapshot_json,status,
+             coding_workspace_root_digest,access_mode,authority_snapshot_json,status,
              attempt_count,revision,runtime_session_id,parent_runtime_run_id,
              child_runtime_run_ids_json,integration_state,result_text,error_text,
              notification_state,admitted_at,started_at,completed_at,updated_at
@@ -1449,6 +1716,8 @@ export class WorkspaceStore {
     return {
       candidateId: row.candidate_id,
       sourceRuntimeRunId: row.source_runtime_run_id,
+      kind: row.kind,
+      sourceMessageIds: JSON.parse(row.source_message_ids_json) as string[],
       title: row.title,
       content: row.content,
       contentDigest: row.content_digest,
@@ -1479,9 +1748,15 @@ export class WorkspaceStore {
       codingWorkspaceId: row.coding_workspace_id,
       codingWorkspaceRevision: row.coding_workspace_revision,
       codingWorkspaceRootDigest: row.coding_workspace_root_digest,
-      authoritySnapshot: JSON.parse(
-        row.authority_snapshot_json,
-      ) as CodingTaskRecord["authoritySnapshot"],
+      accessMode: row.access_mode,
+      authoritySnapshot: {
+        ...(JSON.parse(
+          row.authority_snapshot_json,
+        ) as Omit<CodingTaskRecord["authoritySnapshot"], "accessMode"> & {
+          accessMode?: CodingTaskRecord["accessMode"];
+        }),
+        accessMode: row.access_mode,
+      },
       status: row.status,
       attemptCount: row.attempt_count,
       revision: row.revision,

@@ -58,14 +58,74 @@ test("two installations open physically separate owner-only workspace stores", (
 
   expect(firstStore.paths.root).not.toBe(secondStore.paths.root);
   expect(firstStore.paths.database).not.toBe(secondStore.paths.database);
-  expect(firstStore.identity()).toEqual({ ...first, schemaVersion: 3 });
-  expect(secondStore.identity()).toEqual({ ...second, schemaVersion: 3 });
+  expect(firstStore.identity()).toEqual({ ...first, schemaVersion: 6 });
+  expect(secondStore.identity()).toEqual({ ...second, schemaVersion: 6 });
   expect(statSync(firstStore.paths.root).mode & 0o777).toBe(0o700);
   expect(statSync(firstStore.paths.database).mode & 0o777).toBe(0o600);
   expect(statSync(secondStore.paths.root).mode & 0o777).toBe(0o700);
   expect(statSync(secondStore.paths.database).mode & 0o777).toBe(0o600);
 
   manager.close();
+});
+
+test("feedback events are idempotent while a later reaction updates current state", () => {
+  const root = fixtureRoot();
+  const store = WorkspaceStore.open({
+    workspacesDir: join(root, "workspaces"),
+    workspaceId: crypto.randomUUID(),
+    installationId: crypto.randomUUID(),
+  });
+  const first = store.recordFeedback({
+    providerEventId: "feedback-1",
+    responseId: "response-1",
+    sourceInboxId: "inbox-1",
+    provider: "feishu",
+    actorId: "user-1",
+    sentiment: "positive",
+    occurredAt: 10,
+    recordedAt: 11,
+  });
+  const replay = store.recordFeedback({
+    providerEventId: "feedback-1",
+    responseId: "response-1",
+    sourceInboxId: "inbox-1",
+    provider: "feishu",
+    actorId: "user-1",
+    sentiment: "positive",
+    occurredAt: 10,
+    recordedAt: 12,
+  });
+  const changed = store.recordFeedback({
+    providerEventId: "feedback-2",
+    responseId: "response-1",
+    sourceInboxId: "inbox-1",
+    provider: "feishu",
+    actorId: "user-1",
+    sentiment: "negative",
+    occurredAt: 13,
+    recordedAt: 14,
+  });
+
+  expect(first).toMatchObject({ inserted: true, current: { sentiment: "positive" } });
+  expect(replay).toMatchObject({ inserted: false, current: { sentiment: "positive" } });
+  expect(changed).toMatchObject({ inserted: true, current: { sentiment: "negative" } });
+  expect(store.count("feedback_events")).toBe(2);
+  expect(store.count("response_feedback")).toBe(1);
+  store.retainFeedbackMessage({
+    providerEventId: "feedback-2",
+    actorId: "user-1",
+    sentiment: "negative",
+    occurredAt: 13,
+    recordedAt: 14,
+  });
+  expect(store.listConversationMessages()).toEqual([
+    expect.objectContaining({
+      direction: "inbound",
+      messageType: "feedback",
+      text: "用户反馈：👎",
+    }),
+  ]);
+  store.close();
 });
 
 test("a workspace database refuses a different installation identity", () => {

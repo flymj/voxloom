@@ -8,8 +8,11 @@ export type CodingTaskStatus =
   | "failed"
   | "cancelled";
 
+export type CodingTaskAccessMode = "read_only" | "controlled_write";
+
 export interface CodingTaskAuthoritySnapshot {
   capabilities: ["coding"];
+  accessMode: CodingTaskAccessMode;
   limits: AgentLimits;
   toolCatalogDigest: string;
   knowledgeRevisions: Array<{
@@ -43,6 +46,7 @@ export interface CodingTaskRecord {
   codingWorkspaceId: string;
   codingWorkspaceRevision: number;
   codingWorkspaceRootDigest: string;
+  accessMode: CodingTaskAccessMode;
   authoritySnapshot: CodingTaskAuthoritySnapshot;
   status: CodingTaskStatus;
   attemptCount: number;

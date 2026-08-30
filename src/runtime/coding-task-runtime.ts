@@ -1,4 +1,5 @@
 import type { IntegrableCodingChild } from "../coding/integration-coordinator.ts";
+import type { CodingTaskAccessMode } from "../coding/task-model.ts";
 
 export interface CodingRuntimeLimits {
   max_effects?: number;
@@ -16,6 +17,7 @@ export interface CodingRuntimeTaskInput {
   workspaceId: string;
   instructionRevision: number;
   repositoryRoot: string;
+  accessMode: CodingTaskAccessMode;
   instructions: string[];
   modelId: string;
   message: string;
