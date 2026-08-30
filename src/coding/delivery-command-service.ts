@@ -12,11 +12,14 @@ import type { DomainEventActor, NewDomainEvent } from "../events/domain-event.ts
 import { codingEventProjector } from "./coding-projection.ts";
 import type { CodingDeliveryRequestV1 } from "./coding-events.ts";
 import { renderCodingDeliveryPresentation } from "./delivery-presentation.ts";
+import { removeProcessingReaction } from "../dispatch/processing-reaction.ts";
 
 export interface FinalizedCodingChannelPort {
   health(connectionId: string): ChannelHealth;
   capabilities(connectionId: string): ChannelCapabilities;
   sendFinalized(input: FinalizedSend): Promise<SendReceipt>;
+  react?(target: FinalizedSend["target"]): Promise<unknown>;
+  removeReaction?(target: FinalizedSend["target"]): Promise<unknown>;
 }
 
 export class CodingDeliveryCommandService {
@@ -143,6 +146,20 @@ export class CodingDeliveryCommandService {
         replyToMessageId: request.sourceTransportMessageId,
         presentation,
       });
+      if (request.stage === "acceptance") {
+        await removeProcessingReaction({
+          registry: this.#registry,
+          channels: this.#channels,
+          inboxId: task.sourceInboxId,
+          target: {
+            connectionId: task.connectionId,
+            conversationId: request.targetConversationId,
+            conversationKind: task.conversationKind,
+            senderId: task.actorId,
+            inboundTransportEventId: request.sourceTransportMessageId,
+          },
+        });
+      }
       this.#append(store, {
         commandId: `${request.deliveryId}:delivery-success:${attemptNumber}`,
         correlationId: task.taskId,

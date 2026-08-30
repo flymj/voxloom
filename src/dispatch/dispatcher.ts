@@ -45,6 +45,10 @@ import {
   SAFE_FAILURE_CONTENT,
   StreamDelivery,
 } from "./stream-delivery.ts";
+import {
+  applyProcessingReaction,
+  removeProcessingReaction,
+} from "./processing-reaction.ts";
 
 const SETUP_HINT =
   "这个群还没有绑定 VoxLoom Agent。管理员可以先运行 voxloom group discovered，再用 voxloom group bind 完成绑定。";
@@ -507,6 +511,19 @@ export class Dispatcher {
         if (workspace === undefined) {
           throw new Error("coding-capable intake requires an installation workspace");
         }
+        const processingTarget = {
+          connectionId: event.connectionId,
+          conversationId: event.conversationId,
+          conversationKind: event.conversationKind,
+          senderId: event.senderId,
+          inboundTransportEventId: event.transportEventId,
+        } as const;
+        await applyProcessingReaction({
+          registry: this.#registry,
+          channels: this.#channels,
+          inboxId: inbox.inboxId,
+          target: processingTarget,
+        });
         const route = await this.#intake.route({
           installation,
           inbox,
@@ -546,6 +563,12 @@ export class Dispatcher {
               return;
             }
             if (route.ownership === "terminal" || route.ownership === "foreign_owned") {
+              await removeProcessingReaction({
+                registry: this.#registry,
+                channels: this.#channels,
+                inboxId: inbox.inboxId,
+                target: processingTarget,
+              });
               this.#registry.completeInbox(inbox.inboxId);
               return;
             }

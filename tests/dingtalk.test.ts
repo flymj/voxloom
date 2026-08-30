@@ -796,6 +796,7 @@ test("advertises lifecycle capabilities and shares one access token", async () =
       tokenRequests += 1;
       return "access-token";
     },
+    finalizedCardsEnabled: true,
   });
   await adapter.connect({
     ...connection,
@@ -864,6 +865,7 @@ test("sends finalized results without opening or updating a stream", async () =>
     }),
     clientFactory: () => client,
     accessTokenFetcher: defaultTokenFetcher,
+    finalizedCardsEnabled: true,
   });
   await adapter.connect({ ...connection, streamingCardTemplateId: "template-1" });
   const receipt = await adapter.sendFinalized({
@@ -887,6 +889,122 @@ test("sends finalized results without opening or updating a stream", async () =>
   expect(receipt).toEqual({ providerMessageId: "delivery-1", mode: "proactive" });
   expect(finalized).toHaveLength(1);
   expect(streamCalls).toBe(0);
+});
+
+test("sends plain finalized notifications as text even when a card template is configured", async () => {
+  const client = new FakeStreamClient();
+  const direct: unknown[] = [];
+  let cardCalls = 0;
+  const adapter = new DingTalkAdapter({
+    credentials: {
+      getDingTalkSecret: () => ({ value: "client-secret", generation: 1 }),
+    },
+    acceptInbound: async () => ({ inboxId: "inbox", duplicate: false }),
+    openApi: fakeOpenApi({
+      sendDirect: async (input) => {
+        direct.push(input);
+        return "direct-notification";
+      },
+      sendFinalizedCard: async () => {
+        cardCalls += 1;
+        return "unexpected-card";
+      },
+    }),
+    clientFactory: () => client,
+    accessTokenFetcher: defaultTokenFetcher,
+  });
+  await adapter.connect({ ...connection, streamingCardTemplateId: "template-1" });
+
+  const receipt = await adapter.sendFinalized({
+    target: {
+      connectionId: "c1",
+      conversationId: "cid-direct-1",
+      conversationKind: "direct",
+      senderId: "staff-1",
+      inboundTransportEventId: "source-message-1",
+    },
+    idempotencyKey: "delivery-notification-1",
+    replyToMessageId: "source-message-1",
+    presentation: {
+      kind: "text",
+      format: "markdown",
+      text: "收到，任务已经进入后台。",
+    },
+  });
+
+  expect(receipt).toEqual({
+    providerMessageId: "direct-notification",
+    mode: "proactive",
+  });
+  expect(direct).toEqual([
+    expect.objectContaining({
+      senderId: "staff-1",
+      message: {
+        format: "markdown",
+        text: "收到，任务已经进入后台。",
+      },
+    }),
+  ]);
+  expect(cardCalls).toBe(0);
+});
+
+test("keeps finalized result cards disabled until their template is verified", async () => {
+  const client = new FakeStreamClient();
+  const direct: unknown[] = [];
+  let cardCalls = 0;
+  const adapter = new DingTalkAdapter({
+    credentials: {
+      getDingTalkSecret: () => ({ value: "client-secret", generation: 1 }),
+    },
+    acceptInbound: async () => ({ inboxId: "inbox", duplicate: false }),
+    openApi: fakeOpenApi({
+      sendDirect: async (input) => {
+        direct.push(input);
+        return "direct-result";
+      },
+      sendFinalizedCard: async () => {
+        cardCalls += 1;
+        return "unexpected-card";
+      },
+    }),
+    clientFactory: () => client,
+    accessTokenFetcher: defaultTokenFetcher,
+  });
+  await adapter.connect({ ...connection, streamingCardTemplateId: "template-1" });
+
+  expect(adapter.capabilities("c1")).toMatchObject({
+    finalizedResultCard: false,
+    feedbackActions: false,
+  });
+  const receipt = await adapter.sendFinalized({
+    target: {
+      connectionId: "c1",
+      conversationId: "cid-direct-1",
+      conversationKind: "direct",
+      senderId: "staff-1",
+      inboundTransportEventId: "source-message-1",
+    },
+    idempotencyKey: "delivery-result-1",
+    replyToMessageId: "source-message-1",
+    presentation: {
+      kind: "result_card",
+      title: "代码分析完成",
+      body: "结论正文",
+      responseId: "feedback-1",
+      feedback: ["positive", "negative"],
+    },
+  });
+
+  expect(receipt.providerMessageId).toBe("direct-result");
+  expect(direct).toEqual([
+    expect.objectContaining({
+      message: {
+        format: "markdown",
+        text: "## 代码分析完成\n\n结论正文",
+      },
+    }),
+  ]);
+  expect(cardCalls).toBe(0);
 });
 
 test("does not advertise reactions without tenant emotion configuration", async () => {

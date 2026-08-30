@@ -88,6 +88,8 @@ export interface DingTalkAdapterOptions {
   accessTokenFetcher?: AccessTokenFetcher;
   now?: () => number;
   onHealth?: HealthSink;
+  /** Enable only after the configured template has been published and verified. */
+  finalizedCardsEnabled?: boolean;
 }
 
 interface ConnectionState {
@@ -129,6 +131,7 @@ export class DingTalkAdapter implements ChannelAdapter {
   readonly #accessTokenFetcher: AccessTokenFetcher;
   readonly #now: () => number;
   readonly #onHealth: HealthSink | undefined;
+  readonly #finalizedCardsEnabled: boolean;
   readonly #connections = new Map<string, ConnectionState>();
   readonly #tokens = new Map<string, CachedToken>();
   readonly #health = new Map<string, ChannelHealth>();
@@ -145,6 +148,7 @@ export class DingTalkAdapter implements ChannelAdapter {
     this.#accessTokenFetcher = options.accessTokenFetcher ?? fetchDingTalkAccessToken;
     this.#now = options.now ?? Date.now;
     this.#onHealth = options.onHealth;
+    this.#finalizedCardsEnabled = options.finalizedCardsEnabled ?? false;
   }
 
   async connect(connection: ChannelConnection): Promise<void> {
@@ -246,8 +250,8 @@ export class DingTalkAdapter implements ChannelAdapter {
       streamingMessage: true,
       directSend: true,
       nativeReply: false,
-      finalizedResultCard: templateId !== null,
-      feedbackActions: templateId !== null,
+      finalizedResultCard: templateId !== null && this.#finalizedCardsEnabled,
+      feedbackActions: templateId !== null && this.#finalizedCardsEnabled,
       templateRevision: templateId,
       templateDigest: templateId === null || connection === undefined
         ? null
@@ -370,7 +374,11 @@ export class DingTalkAdapter implements ChannelAdapter {
 
   async sendFinalized(input: FinalizedSend): Promise<SendReceipt> {
     const state = this.#activeState(input.target.connectionId);
-    if (state.connection.streamingCardTemplateId === null) {
+    if (
+      state.connection.streamingCardTemplateId === null ||
+      !this.#finalizedCardsEnabled ||
+      input.presentation.kind === "text"
+    ) {
       const message = input.presentation.kind === "text"
         ? { format: input.presentation.format, text: input.presentation.text }
         : {

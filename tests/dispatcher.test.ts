@@ -874,8 +874,9 @@ test("direct background coding acceptance is one finalized reply without a strea
   );
   expect(fixture.channel.starts).toHaveLength(0);
   expect(fixture.channel.updates).toHaveLength(0);
-  expect(fixture.channel.reactions).toHaveLength(0);
-  expect(fixture.registry.getMessageEffect(inboxId)).toBeNull();
+  expect(fixture.channel.reactions).toHaveLength(1);
+  expect(fixture.channel.removals).toHaveLength(1);
+  expect(fixture.registry.getMessageEffect(inboxId)?.reactionState).toBe("removed");
   const attempt = fixture.workspaceManager
     .open(installation)
     .listCodingTaskAttempts(tasks[0]!.taskId)[0]!;
@@ -909,13 +910,13 @@ test("direct background coding acceptance is one finalized reply without a strea
   expect(fixture.channel.sent[1]?.message.text).toContain("implemented and verified");
   expect(fixture.channel.starts).toHaveLength(0);
   expect(fixture.channel.updates).toHaveLength(0);
-  expect(fixture.channel.removals).toHaveLength(0);
+  expect(fixture.channel.removals).toHaveLength(1);
 
   await notification.tick(2_200);
 
   expect(fixture.channel.sent).toHaveLength(2);
-  expect(fixture.channel.removals).toHaveLength(0);
-  expect(fixture.registry.getMessageEffect(inboxId)).toBeNull();
+  expect(fixture.channel.removals).toHaveLength(1);
+  expect(fixture.registry.getMessageEffect(inboxId)?.reactionState).toBe("removed");
 });
 
 test("a finalized background ACK does not depend on reaction state", async () => {
@@ -957,8 +958,9 @@ test("a finalized background ACK does not depend on reaction state", async () =>
 
   await new Dispatcher(fixture.dependencies).tick(1_000);
   expect(fixture.channel.sent).toHaveLength(1);
-  expect(fixture.channel.reactions).toHaveLength(0);
-  expect(fixture.registry.getMessageEffect(inboxId)).toBeNull();
+  expect(fixture.channel.reactions).toHaveLength(1);
+  expect(fixture.channel.removals).toHaveLength(1);
+  expect(fixture.registry.getMessageEffect(inboxId)?.reactionState).toBe("removed");
   expect(
     fixture.workspaceManager.open(installation).listCodingTasks()[0],
   ).toMatchObject({ status: "queued" });
@@ -1335,6 +1337,8 @@ test("a model-routed repository relationship question becomes a background read-
 
   expect(fixture.runtime.calls).toHaveLength(0);
   expect(fixture.runtime.intakeCalls).toHaveLength(1);
+  expect(fixture.channel.reactions).toHaveLength(1);
+  expect(fixture.channel.removals).toHaveLength(1);
   const task = fixture.workspaceManager.open(installation).listCodingTasks()[0]!;
   expect(task).toMatchObject({
     executionMode: "background",
