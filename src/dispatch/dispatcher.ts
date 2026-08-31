@@ -574,8 +574,10 @@ export class Dispatcher {
               return;
             }
             if (route.ownership === "foreground_owned") {
+              const codingTemplateId = connection.codingCardTemplateId ??
+                connection.streamingCardTemplateId;
               if (
-                connection.streamingCardTemplateId === null ||
+                codingTemplateId === null ||
                 !capabilities.streamingMessage ||
                 this.#codingCoordinator === null ||
                 this.#codingTasks === null
@@ -619,7 +621,7 @@ export class Dispatcher {
                 task: route.task,
                 schedule: route.schedule,
                 preamble: route.message,
-                templateId: connection.streamingCardTemplateId,
+                templateId: codingTemplateId,
                 contentKey: connection.streamingCardContentKey,
                 reactionEnabled: capabilities.reaction,
                 now,
@@ -693,6 +695,7 @@ export class Dispatcher {
               inbox,
               templateId: connection.streamingCardTemplateId,
               contentKey: connection.streamingCardContentKey,
+              modelId: agent.modelId,
               reactionEnabled: capabilities.reaction,
               pathPolicy: this.#pathPolicy(installation),
             });
@@ -729,6 +732,7 @@ export class Dispatcher {
         inbox,
         templateId: connection.streamingCardTemplateId,
         contentKey: connection.streamingCardContentKey,
+        modelId: agent.modelId,
         reactionEnabled: capabilities.reaction,
         pathPolicy: this.#pathPolicy(installation),
       });
@@ -838,6 +842,7 @@ export class Dispatcher {
               inbox,
               templateId: connection.streamingCardTemplateId,
               contentKey: connection.streamingCardContentKey,
+              modelId: "unknown",
               reactionEnabled: capabilities.reaction,
               pathPolicy: this.#pathPolicyForInbox(inbox),
             });
@@ -889,6 +894,7 @@ export class Dispatcher {
       inbox: input.inbox,
       templateId: input.templateId,
       contentKey: input.contentKey,
+      modelId: input.task.agentSnapshot.modelId,
       reactionEnabled: input.reactionEnabled,
       pathPolicy: this.#pathPolicy(input.installation),
     });

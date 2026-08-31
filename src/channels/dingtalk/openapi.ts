@@ -51,6 +51,7 @@ export interface DingTalkStreamCreate {
   content: string;
   title: string;
   feedbackEnabled: boolean;
+  generationMeta?: string;
 }
 
 export interface DingTalkStreamUpdate {
@@ -62,6 +63,7 @@ export interface DingTalkStreamUpdate {
   full: boolean;
   final: boolean;
   error: boolean;
+  generationMeta?: string;
 }
 
 export interface DingTalkFinalizedCardSend {
@@ -284,6 +286,7 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
           [input.contentKey]: input.content,
           title: input.title,
           feedbackEnabled: input.feedbackEnabled ? "true" : "false",
+          generationMeta: input.generationMeta ?? "",
           flowStatus: "2",
           ...aiCardLayoutParams(input.contentKey),
         },
@@ -374,6 +377,7 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
       cardData: {
         cardParamMap: {
           [input.contentKey]: input.content,
+          generationMeta: input.error ? "" : input.generationMeta ?? "",
           flowStatus: input.error ? "5" : "3",
           ...aiCardLayoutParams(input.contentKey),
         },
@@ -397,6 +401,9 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
       : input.presentation.text;
     const feedbackEnabled = input.presentation.kind === "result_card" &&
       input.presentation.feedback.length > 0;
+    const generationMeta = input.presentation.kind === "result_card"
+      ? input.presentation.generationMeta ?? ""
+      : "";
     const created = await this.#post("/v1.0/card/instances", input.accessToken, {
       cardTemplateId: input.templateId,
       outTrackId: input.responseId,
@@ -408,6 +415,7 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
           [input.contentKey]: body,
           title,
           feedbackEnabled: feedbackEnabled ? "true" : "false",
+          generationMeta,
           flowStatus: "3",
           ...aiCardLayoutParams(input.contentKey),
         },

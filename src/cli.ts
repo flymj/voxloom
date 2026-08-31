@@ -66,7 +66,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] model list|upsert|delete|test [options] [--json]
   voxloom [--data-dir PATH] channel add --name NAME --client-id ID [--provider dingtalk|feishu] [--robot-code CODE] [--json]
   voxloom [--data-dir PATH] channel list|show|enable|disable|status [options] [--json]
-  voxloom [--data-dir PATH] channel configure --connection ID [--name NAME] [--client-id ID] [--robot-code CODE] [--streaming-card-template-id ID] [--streaming-card-content-key KEY] [--reaction-emoji EMOJI] --expected-revision N [--json]
+  voxloom [--data-dir PATH] channel configure --connection ID [--name NAME] [--client-id ID] [--robot-code CODE] [--streaming-card-template-id ID] [--coding-card-template-id ID] [--streaming-card-content-key KEY] [--reaction-emoji EMOJI] --expected-revision N [--json]
   voxloom [--data-dir PATH] channel rotate-secret --connection ID --expected-revision N [--json]
   voxloom [--data-dir PATH] channel default-agent --connection ID (--agent ID | --clear) --expected-revision N [--json]
   voxloom [--data-dir PATH] channel smoke --connection ID (--conversation ID | --user ID) [--json]
@@ -506,11 +506,12 @@ async function channelCommand(
         "--client-id",
         "--robot-code",
         "--streaming-card-template-id",
+        "--coding-card-template-id",
         "--streaming-card-content-key",
         "--reaction-emoji",
         "--expected-revision",
       ],
-      ["--clear-streaming-card-template"],
+      ["--clear-streaming-card-template", "--clear-coding-card-template"],
     );
     if (
       options.flags.has("--clear-streaming-card-template") &&
@@ -518,6 +519,14 @@ async function channelCommand(
     ) {
       throw new Error(
         "--streaming-card-template-id conflicts with --clear-streaming-card-template",
+      );
+    }
+    if (
+      options.flags.has("--clear-coding-card-template") &&
+      options.values.has("--coding-card-template-id")
+    ) {
+      throw new Error(
+        "--coding-card-template-id conflicts with --clear-coding-card-template",
       );
     }
     const connectionId = required(options, "--connection");
@@ -533,6 +542,10 @@ async function channelCommand(
           ? null
           : options.values.get("--streaming-card-template-id") ??
             current.streamingCardTemplateId,
+        codingCardTemplateId: options.flags.has("--clear-coding-card-template")
+          ? null
+          : options.values.get("--coding-card-template-id") ??
+            current.codingCardTemplateId,
         streamingCardContentKey:
           options.values.get("--streaming-card-content-key") ??
           current.streamingCardContentKey,
@@ -556,6 +569,7 @@ async function channelCommand(
         expectedRevision: integer(options, "--expected-revision")!,
         clientSecret: secret,
         streamingCardTemplateId: current.streamingCardTemplateId,
+        codingCardTemplateId: current.codingCardTemplateId,
         streamingCardContentKey: current.streamingCardContentKey,
         reactionEmoji: current.reactionEmoji,
       }),

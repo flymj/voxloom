@@ -422,6 +422,7 @@ const connection: ChannelConnection = {
   healthDetail: "",
   defaultAgentId: null,
   streamingCardTemplateId: "cardkit",
+  codingCardTemplateId: null,
   streamingCardContentKey: "content",
   reactionEmoji: "Typing",
 };

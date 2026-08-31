@@ -13,6 +13,7 @@ import { codingEventProjector } from "./coding-projection.ts";
 import type { CodingDeliveryRequestV1 } from "./coding-events.ts";
 import { renderCodingDeliveryPresentation } from "./delivery-presentation.ts";
 import { removeProcessingReaction } from "../dispatch/processing-reaction.ts";
+import { formatGenerationMetadata } from "../presentation/generation-metadata.ts";
 
 export interface FinalizedCodingChannelPort {
   health(connectionId: string): ChannelHealth;
@@ -128,12 +129,25 @@ export class CodingDeliveryCommandService {
       const result = request.resultId === null
         ? null
         : store.getCodingTaskResult(request.resultId);
-      const presentation = renderCodingDeliveryPresentation({
+      const renderedPresentation = renderCodingDeliveryPresentation({
         request,
         result,
         responseId,
         capabilities,
       });
+      const legacyTask = store.getCodingTask(task.taskId);
+      const presentation = renderedPresentation.kind === "result_card" &&
+          request.terminalStatus === "completed" && result !== null
+        ? {
+            ...renderedPresentation,
+            generationMeta: formatGenerationMetadata({
+              modelId: legacyTask?.agentSnapshot.modelId ?? "未知模型",
+              startedAt: attempt.startedAt ?? attempt.queuedAt,
+              completedAt: attempt.endedAt ?? result.createdAt,
+              content: renderedPresentation.body,
+            }),
+          }
+        : renderedPresentation;
       const receipt = await this.#channels.sendFinalized({
         target: {
           connectionId: task.connectionId,

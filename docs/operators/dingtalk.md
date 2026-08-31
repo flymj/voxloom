@@ -102,21 +102,23 @@ voxloom channel add \
   --json
 ```
 
-Configure a published AI card, organization-specific reaction IDs, and the
-default Agent for newly discovered direct chats:
+Configure the published general-answer card and, optionally, a dedicated code
+review card. If the code card is omitted, coding work uses the answer card:
 
 ```bash
 voxloom channel show --connection CONNECTION_ID --json
 voxloom channel configure \
   --connection CONNECTION_ID \
-  --default-agent AGENT_ID \
-  --streaming-card-template-id CARD_TEMPLATE_ID \
+  --streaming-card-template-id ANSWER_CARD_TEMPLATE_ID \
+  --coding-card-template-id CODE_REVIEW_CARD_TEMPLATE_ID \
   --streaming-card-content-key content \
-  --reaction-emotion-id ORGANIZATION_EYE_EMOTION_ID \
-  --reaction-background-id ORGANIZATION_EYE_BACKGROUND_ID \
+  --reaction-emoji '👀' \
   --expected-revision REVISION \
   --json
 ```
+
+Configure the default Agent for newly discovered direct chats separately with
+`voxloom channel default-agent`.
 
 Follow [the card setup guide](dingtalk-streaming-card.md) before serving.
 

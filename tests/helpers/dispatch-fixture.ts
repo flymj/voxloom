@@ -351,6 +351,7 @@ export function makeDispatchFixture(
     {
       defaultAgentId: null,
       streamingCardTemplateId: "template-1",
+      codingCardTemplateId: "coding-template-1",
       streamingCardContentKey: "content",
       reactionEmoji: "👀",
     },
@@ -494,6 +495,19 @@ export function makeDispatchFixture(
         {
           defaultAgentId: current.defaultAgentId,
           streamingCardTemplateId: null,
+          streamingCardContentKey: current.streamingCardContentKey,
+        },
+        current.revision,
+      );
+    },
+    clearCodingTemplate() {
+      const current = registry.getConnection("c1")!;
+      registry.configureConnection(
+        "c1",
+        {
+          defaultAgentId: current.defaultAgentId,
+          streamingCardTemplateId: current.streamingCardTemplateId,
+          codingCardTemplateId: null,
           streamingCardContentKey: current.streamingCardContentKey,
         },
         current.revision,

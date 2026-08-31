@@ -40,7 +40,7 @@ import {
   type WorkspacePoolCreate,
 } from "../automation/model.ts";
 
-const SCHEMA_VERSION = 24;
+const SCHEMA_VERSION = 25;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS schema_meta(
   singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -183,6 +183,7 @@ CREATE TABLE IF NOT EXISTS connections(
   health_detail TEXT NOT NULL DEFAULT '',
   default_agent_id TEXT,
   streaming_card_template_id TEXT,
+  coding_card_template_id TEXT,
   streaming_card_content_key TEXT NOT NULL DEFAULT 'content',
   reaction_emotion_id TEXT,
   reaction_background_id TEXT,
@@ -742,6 +743,7 @@ interface ConnectionRow {
   health_detail: string;
   default_agent_id: string | null;
   streaming_card_template_id: string | null;
+  coding_card_template_id: string | null;
   streaming_card_content_key: string;
   reaction_emotion_id: string | null;
   reaction_background_id: string | null;
@@ -1032,6 +1034,7 @@ function connectionFromRow(row: ConnectionRow): ChannelConnection {
     healthDetail: row.health_detail,
     defaultAgentId: row.default_agent_id,
     streamingCardTemplateId: row.streaming_card_template_id,
+    codingCardTemplateId: row.coding_card_template_id,
     streamingCardContentKey: row.streaming_card_content_key,
     reactionEmoji: row.reaction_emoji,
   };
@@ -1646,6 +1649,10 @@ export class Registry {
           // Agent announcements are event-sourced; SCHEMA has already
           // created their immutable stream and rebuildable projections.
           current = 24;
+        }
+        if (current === 24) {
+          addColumnIfMissing(db, "connections", "coding_card_template_id", "TEXT");
+          current = 25;
         }
         if (current !== version.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
@@ -2724,6 +2731,7 @@ export class Registry {
       robotCode?: string;
       secretGeneration?: number;
       streamingCardTemplateId: string | null;
+      codingCardTemplateId?: string | null;
       streamingCardContentKey: string;
       reactionEmoji?: string | null;
     },
@@ -2735,6 +2743,9 @@ export class Registry {
       const contentKey = configuration.streamingCardContentKey.trim();
       const current = this.getConnection(connectionId);
       if (current === null) throw new Error(`connection ${connectionId} not found`);
+      const codingTemplateId = configuration.codingCardTemplateId === undefined
+        ? current.codingCardTemplateId
+        : configuration.codingCardTemplateId?.trim() || null;
       const displayName =
         configuration.displayName === undefined
           ? current.displayName
@@ -2783,6 +2794,9 @@ export class Registry {
       if (templateId !== null && templateId.length > 500) {
         throw new Error("invalid streaming card template id");
       }
+      if (codingTemplateId !== null && codingTemplateId.length > 500) {
+        throw new Error("invalid coding card template id");
+      }
       if (reactionEmoji !== null && reactionEmoji.length > 64) {
         throw new Error("invalid DingTalk reaction emoji");
       }
@@ -2796,7 +2810,7 @@ export class Registry {
         .query(
           `UPDATE connections
            SET display_name=?,client_id=?,robot_code=?,secret_generation=?,
-               default_agent_id=?,streaming_card_template_id=?,
+               default_agent_id=?,streaming_card_template_id=?,coding_card_template_id=?,
                streaming_card_content_key=?,reaction_emoji=?,
                revision=revision+1,updated_at=?
            WHERE connection_id=? AND revision=?`,
@@ -2808,6 +2822,7 @@ export class Registry {
           secretGeneration,
           defaultAgentId,
           templateId,
+          codingTemplateId,
           contentKey,
           reactionEmoji,
           Date.now(),
@@ -2825,6 +2840,7 @@ export class Registry {
         secretGeneration,
         defaultAgentId,
         hasStreamingCardTemplate: templateId !== null,
+        hasCodingCardTemplate: codingTemplateId !== null,
         streamingCardContentKey: contentKey,
         hasReactionEmotion: reactionEmoji !== null,
         revision: connection.revision,

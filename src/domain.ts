@@ -114,6 +114,7 @@ export interface ChannelConnection {
   healthDetail: string;
   defaultAgentId: string | null;
   streamingCardTemplateId: string | null;
+  codingCardTemplateId: string | null;
   streamingCardContentKey: string;
   // The user-facing "received" emoji; the tenant emotion/background IDs are
   // fixed DingTalk constants applied at the OpenAPI layer. Null disables

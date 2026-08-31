@@ -500,41 +500,42 @@ test("Aerie readiness escalates and reaps a timed-out probe that ignores SIGTERM
   }
 }, 12_000);
 
-test("shipped AI card asset keeps the official import envelope and no credentials", () => {
-  const assetPath = join(
-    import.meta.dir,
-    "..",
-    "assets",
-    "dingtalk",
+test("shipped AI card assets keep the official import envelope and no credentials", () => {
+  for (const filename of [
     "voxloom-ai-card-template.json",
-  );
-  const source = readFileSync(assetPath, "utf8");
-  const document = JSON.parse(source) as Record<string, unknown>;
+    "voxloom-code-review-card-template.json",
+  ]) {
+    const assetPath = join(import.meta.dir, "..", "assets", "dingtalk", filename);
+    const source = readFileSync(assetPath, "utf8");
+    const document = JSON.parse(source) as Record<string, unknown>;
 
-  expect(Object.keys(document).sort()).toEqual(
-    ["editorData", "mode", "type", "widgetInfo"].sort(),
-  );
-  expect(document.type).toBe("im");
-  expect(document.mode).toBe("card");
-  expect(typeof document.widgetInfo).toBe("string");
-  const editor = JSON.parse(String(document.editorData)) as Record<string, any>;
-  expect(editor.schemaVersion).toBe("2.0.0");
-  expect(editor.extension.extendType).toBe("AI");
-  expect(editor.extension.aiStatusList).toEqual([1, 2, 3, 5]);
-  expect(editor.variableList).toEqual(
-    expect.arrayContaining([
-      expect.objectContaining({ name: "content", type: "markdown" }),
-      expect.objectContaining({ name: "flowStatus", type: "string" }),
-    ]),
-  );
-  const tree = JSON.stringify(editor.schema.componentsTree);
-  expect(tree).toContain('"componentName":"AICardContainer"');
-  expect(tree).toContain('"componentName":"MarkdownBlock"');
-  expect(tree).toContain('"isStreaming":true');
-  expect(tree).toContain('"variable":"content"');
-  expect(source).not.toMatch(
-    /(?:client[_-]?id|app[_-]?key|client[_-]?secret|app[_-]?secret|access[_-]?token|robot[_-]?code|callback)/i,
-  );
+    expect(Object.keys(document).sort()).toEqual(
+      ["editorData", "mode", "type", "widgetInfo"].sort(),
+    );
+    expect(document.type).toBe("im");
+    expect(document.mode).toBe("card");
+    expect(typeof document.widgetInfo).toBe("string");
+    const editor = JSON.parse(String(document.editorData)) as Record<string, any>;
+    expect(editor.schemaVersion).toBe("3.0.0");
+    expect(editor.extension.extendType).toBe("AI");
+    expect(editor.extension.aiStatusList).toEqual([1, 2, 3, 5]);
+    expect(editor.variableList).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: "content", type: "markdown" }),
+        expect.objectContaining({ name: "generationMeta", type: "markdown" }),
+        expect.objectContaining({ name: "flowStatus", type: "string" }),
+      ]),
+    );
+    const tree = JSON.stringify(editor.schema.componentsTree);
+    expect(tree).toContain('"componentName":"AICardContainer"');
+    expect(tree).toContain('"componentName":"MarkdownBlock"');
+    expect(tree).toContain('"isStreaming":true');
+    expect(tree).toContain('"variable":"content"');
+    expect(tree).toContain('"variable":"generationMeta"');
+    expect(source).not.toMatch(
+      /(?:client[_-]?id|app[_-]?key|client[_-]?secret|app[_-]?secret|access[_-]?token|robot[_-]?code|callback)/i,
+    );
+  }
 });
 
 test("workspace diagnostics expose only aggregate counts and release digests", () => {
@@ -773,7 +774,7 @@ test("coding task diagnostics report schema and stranded ids without task conten
 
     const result = inspectCodingTaskDiagnostics(value.paths, value.registry);
     expect(result.diagnostics).toMatchObject({
-      registrySchemaVersion: 24,
+      registrySchemaVersion: 25,
       workspaceSchemaVersions: [15],
       schedulesWithoutTasks: { count: 1, ids: ["orphan-global-task"] },
       tasksWithoutSchedules: {

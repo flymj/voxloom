@@ -16,6 +16,7 @@ import {
   type PublicPathPolicy,
 } from "../presentation/public-path-policy.ts";
 import { PublicStreamProjector } from "../presentation/public-stream-projector.ts";
+import { formatGenerationMetadata } from "../presentation/generation-metadata.ts";
 
 export const PROCESSING_CONTENT = "正在整理答案…";
 export const SAFE_FAILURE_CONTENT = "这次没有顺利完成，请稍后再试。";
@@ -34,6 +35,9 @@ export interface StreamDeliveryOptions {
   inbox: InboxRecord;
   templateId: string;
   contentKey: string;
+  modelId: string;
+  now?: () => number;
+  timeZone?: string;
   scheduler?: DeliveryScheduler;
   flushMs?: number;
   flushCharacters?: number;
@@ -97,6 +101,10 @@ export class StreamDelivery {
   readonly #target: MessageTarget;
   readonly #templateId: string;
   readonly #contentKey: string;
+  readonly #modelId: string;
+  readonly #now: () => number;
+  readonly #timeZone: string | undefined;
+  readonly #deliveryStartedAt: number;
   readonly #scheduler: DeliveryScheduler;
   readonly #flushMs: number;
   readonly #flushCharacters: number;
@@ -108,6 +116,7 @@ export class StreamDelivery {
   #tail: Promise<void> = Promise.resolve();
   #backgroundError: unknown = null;
   #initialContent = "";
+  #outputStartedAt: number | null = null;
 
   constructor(options: StreamDeliveryOptions) {
     if (options.templateId.trim() === "") throw new Error("templateId is required");
@@ -125,6 +134,10 @@ export class StreamDelivery {
     };
     this.#templateId = options.templateId;
     this.#contentKey = options.contentKey;
+    this.#modelId = options.modelId;
+    this.#now = options.now ?? Date.now;
+    this.#timeZone = options.timeZone;
+    this.#deliveryStartedAt = this.#now();
     this.#scheduler = options.scheduler ?? defaultScheduler;
     this.#flushMs = options.flushMs ?? DEFAULT_FLUSH_MS;
     this.#flushCharacters =
@@ -199,6 +212,12 @@ export class StreamDelivery {
 
   async onOutput(event: RuntimeOutputEvent): Promise<void> {
     await this.#enqueue(async () => {
+      if (
+        this.#outputStartedAt === null &&
+        (event.kind === "started" || event.kind === "delta")
+      ) {
+        this.#outputStartedAt = event.occurredAt;
+      }
       if (event.kind === "started" || event.kind === "discarded") {
         this.#projector.reset();
       }
@@ -310,7 +329,15 @@ export class StreamDelivery {
       // The reaction marks "thinking"; drop it before the answer finalizes
       // so the lifecycle reads reaction → card → reaction removed → final.
       await this.#removeReaction();
-      await this.#sendUpdate(finalText, true, false);
+      const completedAt = this.#now();
+      const generationMeta = formatGenerationMetadata({
+        modelId: this.#modelId,
+        startedAt: this.#outputStartedAt ?? this.#deliveryStartedAt,
+        completedAt,
+        content: finalText,
+        ...(this.#timeZone === undefined ? {} : { timeZone: this.#timeZone }),
+      });
+      await this.#sendUpdate(finalText, true, false, generationMeta);
       await this.#removeReaction(true);
       result = { presented: true };
     });
@@ -336,6 +363,7 @@ export class StreamDelivery {
         content,
         title: cardTitle(this.#inbox.event.text),
         feedbackEnabled: true,
+        generationMeta: "",
       });
       this.#registry.recordCardState(this.#inbox.inboxId, {
         status: "delivered",
@@ -389,7 +417,12 @@ export class StreamDelivery {
     await this.#removeReaction();
   }
 
-  async #sendUpdate(content: string, final: boolean, error: boolean): Promise<void> {
+  async #sendUpdate(
+    content: string,
+    final: boolean,
+    error: boolean,
+    generationMeta = "",
+  ): Promise<void> {
     content = this.#pathPolicy.sanitize(content);
     const current = this.#registry.ensureMessageEffect(this.#inbox.inboxId);
     const providerSequence = current.providerSequence + 1;
@@ -403,6 +436,7 @@ export class StreamDelivery {
         full: true,
         final,
         error,
+        generationMeta,
       });
       this.#registry.recordCardState(this.#inbox.inboxId, {
         status: final ? "finalized" : "streaming",

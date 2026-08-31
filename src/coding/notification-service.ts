@@ -38,6 +38,7 @@ import {
   PublicPathPolicy,
 } from "../presentation/public-path-policy.ts";
 import { CodingDeliveryCommandService } from "./delivery-command-service.ts";
+import { formatGenerationMetadata } from "../presentation/generation-metadata.ts";
 
 const DEFAULT_POLL_MS = 250;
 
@@ -901,13 +902,16 @@ async function deliverDurableTaskMessage(input: {
 }): Promise<SendReceipt> {
   const target = messageEffectTarget(input.task, input.delivery.kind);
   const connection = input.registry.getConnection(input.task.connectionId);
+  const codingTemplateId = connection?.codingCardTemplateId ??
+    connection?.streamingCardTemplateId;
   const capabilities = input.channels.capabilities?.(input.task.connectionId);
   if (
     input.task.conversationKind === "direct" &&
     input.task.executionMode === "background" &&
     input.delivery.kind === "completion_direct" &&
-    connection?.streamingCardTemplateId !== null &&
-    connection?.streamingCardTemplateId !== undefined &&
+    connection !== null &&
+    codingTemplateId !== null &&
+    codingTemplateId !== undefined &&
     capabilities?.streamingMessage === true &&
     input.channels.startStream !== undefined &&
     input.channels.updateStream !== undefined
@@ -918,7 +922,7 @@ async function deliverDurableTaskMessage(input: {
       task: input.task,
       target,
       content: input.delivery.content,
-      templateId: connection.streamingCardTemplateId,
+      templateId: codingTemplateId,
       contentKey: connection.streamingCardContentKey,
       final: input.delivery.kind === "completion_direct",
       error:
@@ -930,8 +934,9 @@ async function deliverDurableTaskMessage(input: {
   if (
     input.delivery.kind === "completion_direct" &&
     input.task.executionMode === "background" &&
-    connection?.streamingCardTemplateId !== null &&
-    connection?.streamingCardTemplateId !== undefined &&
+    connection !== null &&
+    codingTemplateId !== null &&
+    codingTemplateId !== undefined &&
     capabilities?.streamingMessage === true &&
     capabilities.directSend === true &&
     input.channels.startStream !== undefined &&
@@ -940,7 +945,7 @@ async function deliverDurableTaskMessage(input: {
     await input.channels.startStream({
       target,
       streamId: input.responseId,
-      templateId: connection.streamingCardTemplateId,
+      templateId: codingTemplateId,
       contentKey: connection.streamingCardContentKey,
       content: input.delivery.content,
       title: input.delivery.terminalStatus === "failed"
@@ -949,6 +954,7 @@ async function deliverDurableTaskMessage(input: {
         ? "编程任务已取消"
         : "编程任务结果",
       feedbackEnabled: true,
+      generationMeta: "",
     });
     await input.channels.updateStream({
       connectionId: input.task.connectionId,
@@ -959,6 +965,9 @@ async function deliverDurableTaskMessage(input: {
       full: true,
       final: true,
       error: input.delivery.terminalStatus === "failed",
+      generationMeta: input.delivery.terminalStatus === "completed"
+        ? codingTaskGenerationMeta(input.task, input.delivery.content)
+        : "",
     });
     return { providerMessageId: input.responseId, mode: "proactive" };
   }
@@ -1039,13 +1048,16 @@ async function deliverTaskMessage(
 ): Promise<SendReceipt> {
   const target = messageEffectTarget(task, kind);
   const connection = registry.getConnection(task.connectionId);
+  const codingTemplateId = connection?.codingCardTemplateId ??
+    connection?.streamingCardTemplateId;
   const capabilities = channels.capabilities?.(task.connectionId);
   if (
     task.conversationKind === "direct" &&
     task.executionMode === "background" &&
     (kind === "acceptance" || kind === "completion_direct") &&
-    connection?.streamingCardTemplateId !== null &&
-    connection?.streamingCardTemplateId !== undefined &&
+    connection !== null &&
+    codingTemplateId !== null &&
+    codingTemplateId !== undefined &&
     capabilities?.streamingMessage === true &&
     channels.startStream !== undefined &&
     channels.updateStream !== undefined
@@ -1056,7 +1068,7 @@ async function deliverTaskMessage(
       task,
       target,
       content: message.text,
-      templateId: connection.streamingCardTemplateId,
+      templateId: codingTemplateId,
       contentKey: connection.streamingCardContentKey,
       final: kind === "completion_direct",
       error: false,
@@ -1066,8 +1078,9 @@ async function deliverTaskMessage(
   if (
     kind === "completion_direct" &&
     task.executionMode === "background" &&
-    connection?.streamingCardTemplateId !== null &&
-    connection?.streamingCardTemplateId !== undefined &&
+    connection !== null &&
+    codingTemplateId !== null &&
+    codingTemplateId !== undefined &&
     capabilities?.streamingMessage === true &&
     capabilities.directSend === true &&
     channels.startStream !== undefined &&
@@ -1082,11 +1095,12 @@ async function deliverTaskMessage(
       await channels.startStream({
         target,
         streamId: card.outTrackId,
-        templateId: connection.streamingCardTemplateId,
+        templateId: codingTemplateId,
         contentKey: connection.streamingCardContentKey,
         content: message.text,
         title: "编程任务结果",
         feedbackEnabled: true,
+        generationMeta: "",
       });
       card = registry.recordCardState(task.sourceInboxId, {
         status: "delivered",
@@ -1103,6 +1117,7 @@ async function deliverTaskMessage(
       full: true,
       final: true,
       error: false,
+      generationMeta: codingTaskGenerationMeta(task, message.text),
     });
     registry.recordCardState(task.sourceInboxId, {
       status: "finalized",
@@ -1147,6 +1162,7 @@ async function deliverOnSourceCard(input: {
       content: input.content,
       title: codingTaskCardTitle(input.task),
       feedbackEnabled: true,
+      generationMeta: "",
     });
     card = input.registry.recordCardState(input.task.sourceInboxId, {
       status: "delivered",
@@ -1164,6 +1180,9 @@ async function deliverOnSourceCard(input: {
       full: true,
       final: true,
       error: input.error,
+      generationMeta: input.error
+        ? ""
+        : codingTaskGenerationMeta(input.task, input.content),
     });
     input.registry.recordCardState(input.task.sourceInboxId, {
       status: "finalized",
@@ -1245,6 +1264,16 @@ function codingTaskCardTitle(task: CodingTaskRecord): string {
   if (normalized === "") return "编程任务";
   const clipped = Array.from(normalized).slice(0, 32).join("");
   return clipped === normalized ? clipped : `${clipped}…`;
+}
+
+function codingTaskGenerationMeta(task: CodingTaskRecord, content: string): string {
+  if (task.status !== "completed" || task.completedAt === null) return "";
+  return formatGenerationMetadata({
+    modelId: task.agentSnapshot.modelId,
+    startedAt: task.startedAt ?? task.admittedAt,
+    completedAt: task.completedAt,
+    content,
+  });
 }
 
 function isTerminal(task: CodingTaskRecord): boolean {

@@ -196,7 +196,7 @@ if (
   report.codingNotificationRecovery !== "passed" ||
   report.codingForegroundRecovery !== "passed" ||
   report.codingProtocolCompatibility !== "passed" ||
-  codingTaskDiagnostics?.registrySchemaVersion !== 24 ||
+  codingTaskDiagnostics?.registrySchemaVersion !== 25 ||
   !Array.isArray(codingTaskDiagnostics.workspaceSchemaVersions) ||
   codingTaskDiagnostics.workspaceSchemaVersions.length !== 0 ||
   !diagnosticSetIsEmpty("schedulesWithoutTasks") ||

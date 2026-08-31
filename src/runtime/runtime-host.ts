@@ -466,32 +466,67 @@ export class RuntimeHost implements CodingRuntimePort {
   }
 
   async resolveIntake(input: UnifiedIntakeInput): Promise<UnifiedIntakeDecision> {
-    const result = await this.run({
-      correlationId: input.correlationId,
-      sessionScopeId: input.sessionScopeId,
-      workspaceId: input.workspaceId,
-      instructionRevision: input.instructionRevision,
-      requestedCapabilities: ["read"],
-      instructions: [UNIFIED_INTAKE_INSTRUCTIONS],
-      modelId: input.modelId,
-      message: JSON.stringify({
-        request: input.message,
-        ...(input.currentTime === undefined
-          ? {}
-          : { current_time: new Date(input.currentTime).toISOString() }),
-        routing_defaults: {
-          recent_window_days: 7,
-          silent_repository_days: 90,
+    let runtimeRunId = "";
+    let acceptedDecision: UnifiedIntakeDecision | null = null;
+    const outputById = new Map<string, string>();
+    const acceptedSignal = new Error("unified intake decision accepted");
+    let result: RuntimeRunResult;
+    try {
+      result = await this.run({
+        correlationId: input.correlationId,
+        sessionScopeId: input.sessionScopeId,
+        workspaceId: input.workspaceId,
+        instructionRevision: input.instructionRevision,
+        requestedCapabilities: ["read"],
+        instructions: [UNIFIED_INTAKE_INSTRUCTIONS],
+        modelId: input.modelId,
+        message: JSON.stringify({
+          request: input.message,
+          ...(input.currentTime === undefined
+            ? {}
+            : { current_time: new Date(input.currentTime).toISOString() }),
+          routing_defaults: {
+            recent_window_days: 7,
+            silent_repository_days: 90,
+          },
+          recent_conversation: input.conversationContext ?? [],
+          capabilities: input.capabilityPacks,
+          coding_workspace: {
+            available: input.codingWorkspace.available,
+            display_name: input.codingWorkspace.displayName,
+          },
+        }),
+        intentMode: "fast",
+      }, {
+        onStarted: async (started) => {
+          runtimeRunId = started.runtimeRunId;
         },
-        recent_conversation: input.conversationContext ?? [],
-        capabilities: input.capabilityPacks,
-        coding_workspace: {
-          available: input.codingWorkspace.available,
-          display_name: input.codingWorkspace.displayName,
+        onOutput: async (event) => {
+          if (event.kind === "started") {
+            outputById.set(event.outputId, "");
+            return;
+          }
+          if (event.kind !== "delta") return;
+          const candidateText = `${outputById.get(event.outputId) ?? ""}${event.delta}`;
+          outputById.set(event.outputId, candidateText);
+          try {
+            acceptedDecision = parseUnifiedIntakeDecision(JSON.parse(candidateText));
+          } catch {
+            return;
+          }
+          await this.cancelCodingTask({
+            runtimeRunId,
+            operationId: `voxloom:intake-accepted:${input.correlationId}`,
+          });
+          throw acceptedSignal;
         },
-      }),
-      intentMode: "fast",
-    });
+      });
+    } catch (error) {
+      if (error === acceptedSignal && acceptedDecision !== null) {
+        return acceptedDecision;
+      }
+      throw error;
+    }
     if (result.status !== "completed" || result.resultText.trim() === "") {
       throw new Error("Runtime did not complete unified intake");
     }

@@ -150,6 +150,7 @@ function setup(pathPolicy?: PublicPathPolicy) {
   const inbox = registry.getInbox(inboxId)!;
   const channel = new RecordingChannel();
   const scheduler = new ManualScheduler();
+  const clock = { now: Date.parse("2026-08-31T07:42:00.000Z") };
   const delivery = () =>
     new StreamDelivery({
       registry,
@@ -157,6 +158,9 @@ function setup(pathPolicy?: PublicPathPolicy) {
       inbox,
       templateId: "template-1",
       contentKey: "content",
+      modelId: "gpt-5.4",
+      now: () => clock.now,
+      timeZone: "Asia/Shanghai",
       scheduler,
       ...(pathPolicy === undefined ? {} : { pathPolicy }),
     });
@@ -169,8 +173,33 @@ function setup(pathPolicy?: PublicPathPolicy) {
     resultText,
     errorText: status === "failed" ? "internal secret" : "",
   });
-  return { registry, inboxId, channel, scheduler, delivery, run };
+  return { registry, inboxId, channel, scheduler, clock, delivery, run };
 }
+
+test("adds generation metadata only when a streamed answer completes", async () => {
+  const fixture = setup();
+  const delivery = fixture.delivery();
+  await delivery.start();
+  await delivery.onOutput({
+    sequence: 1,
+    outputId: "answer-1",
+    occurredAt: Date.parse("2026-08-31T07:41:58.000Z"),
+    kind: "started",
+  });
+  await delivery.onOutput({
+    sequence: 2,
+    outputId: "answer-1",
+    occurredAt: Date.parse("2026-08-31T07:41:59.000Z"),
+    kind: "delta",
+    delta: "你好🙂a",
+  });
+  await delivery.finish(fixture.run("completed", "你好🙂a"));
+
+  expect(fixture.channel.starts[0]?.generationMeta).toBe("");
+  expect(fixture.channel.updates.at(-1)?.generationMeta).toBe(
+    "gpt-5.4 · 2.0 秒 · 2 字/秒 · 生成于 15:42",
+  );
+});
 
 test("buffers split output lines so an absolute repository path is never streamed", async () => {
   const fixture = setup(new PublicPathPolicy({

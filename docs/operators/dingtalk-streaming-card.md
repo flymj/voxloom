@@ -1,8 +1,10 @@
 # DingTalk streaming card setup
 
-VoxLoom uses one DingTalk AI card instance for each answer. The card is created
-as soon as the request is accepted and is then updated in place until the
-Runtime accepts the final answer. The card also carries a real title and a
+VoxLoom uses one DingTalk AI card instance for each answer. General answers and
+coding work may use separate templates while sharing the same public output
+contract. The card is created as soon as the request is accepted and is then
+updated in place until the Runtime accepts the final answer. Completed cards
+carry the actual model, elapsed time, generation speed, completion time, and a
 compact 👍/👎 feedback footer.
 
 ## Import the template
@@ -10,11 +12,15 @@ compact 👍/👎 feedback footer.
 1. Open the DingTalk [Card Platform](https://open-dev.dingtalk.com/fe/card) and
    create an IM card template.
 2. From the menu in the upper-right corner, choose **More → Import**.
-3. Import
+3. Import the general-answer template:
    [`assets/dingtalk/voxloom-ai-card-template.json`](../../assets/dingtalk/voxloom-ai-card-template.json).
+   To give coding work its own discovery/review presentation, also create a
+   second AI card and import
+   [`assets/dingtalk/voxloom-code-review-card-template.json`](../../assets/dingtalk/voxloom-code-review-card-template.json).
 4. Confirm that the template is an AI card and contains:
    - a public string variable named `title`;
    - a public Markdown variable named `content`;
+   - a public Markdown variable named `generationMeta`;
    - a hidden string variable named `flowStatus`;
    - a completed-state `Feedback` component with like/dislike enabled;
    - pending, writing, completed, and failed states.
@@ -41,22 +47,23 @@ Read the current connection revision:
 voxloom channel show --connection CONNECTION_ID --json
 ```
 
-Then attach the published card and, if direct chat should auto-bind, the
-default Agent. The reaction IDs must come from this DingTalk organization's
-text-emotion catalog; sample IDs from another organization are not portable.
-Configure the emotion and background IDs as a pair:
+Then attach the published general-answer card and, optionally, the coding card:
 
 ```bash
 voxloom channel configure \
   --connection CONNECTION_ID \
-  --default-agent AGENT_ID \
-  --streaming-card-template-id CARD_TEMPLATE_ID \
+  --streaming-card-template-id ANSWER_CARD_TEMPLATE_ID \
+  --coding-card-template-id CODE_REVIEW_CARD_TEMPLATE_ID \
   --streaming-card-content-key content \
-  --reaction-emotion-id ORGANIZATION_EYE_EMOTION_ID \
-  --reaction-background-id ORGANIZATION_EYE_BACKGROUND_ID \
+  --reaction-emoji '👀' \
   --expected-revision REVISION \
   --json
 ```
+
+`--coding-card-template-id` is optional. When omitted or cleared, every coding
+path falls back to the general-answer template, so existing connections retain
+their previous behavior. Set the default Agent independently with `voxloom
+channel default-agent`.
 
 Changing the default Agent affects only new direct conversations. Existing
 direct conversations retain their own installation, workspace, and Runtime

@@ -27,7 +27,7 @@ const CODING_ONLY_CLARIFICATION =
 const CODING_WORKSPACE_UNAVAILABLE =
   "我判断这是一个编程任务，但当前会话还没有绑定可用的代码工作区。请管理员完成绑定后再试。";
 const INTAKE_SERVICE_FAILURE_MESSAGE =
-  "任务受理服务这次没有返回可用结果。我没有执行任何代码；这不是你的描述有问题。请稍后重试，原问题不需要重新表述。";
+  "这次不是你的问题描述不清，而是我在判断应直接回答还是进入代码任务时失败了，尚未执行你的请求。请稍后直接重试，原问题无需重新表述。";
 const LEGACY_LOW_CONFIDENCE_QUESTION =
   "我还不能确定你希望我直接回答、只读检查绑定代码，还是修改代码。建议先按只读检查处理；如果要修改，请告诉我具体目标。";
 const ABSOLUTE_READ_ONLY_MARKERS =

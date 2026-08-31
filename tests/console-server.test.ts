@@ -408,6 +408,7 @@ test("updates an existing DingTalk channel identity from the console", async () 
         robotCode: "dingexampleappkey",
         clientSecret: rotated,
         streamingCardTemplateId: null,
+        codingCardTemplateId: "coding-template-console",
         streamingCardContentKey: "content",
         reactionEmoji: null,
       }),
@@ -420,6 +421,7 @@ test("updates an existing DingTalk channel identity from the console", async () 
     clientId: "dingexampleappkey",
     robotCode: "dingexampleappkey",
     secretGeneration: created.secretGeneration + 1,
+    codingCardTemplateId: "coding-template-console",
   });
   expect(JSON.stringify(patched)).not.toContain(rotated);
   expect(JSON.stringify(patched)).not.toContain("old-secret");

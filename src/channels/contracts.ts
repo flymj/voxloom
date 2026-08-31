@@ -41,6 +41,7 @@ export type FinalizedPresentation =
       body: string;
       responseId: string;
       feedback: readonly ["positive", "negative"];
+      generationMeta?: string;
     };
 
 export interface FinalizedSend {
@@ -58,6 +59,7 @@ export interface StreamStart {
   content: string;
   title: string;
   feedbackEnabled: boolean;
+  generationMeta?: string;
 }
 
 export interface StreamUpdate {
@@ -69,6 +71,7 @@ export interface StreamUpdate {
   full: boolean;
   final: boolean;
   error: boolean;
+  generationMeta?: string;
 }
 
 export interface StreamedMessagePort {

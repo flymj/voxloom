@@ -215,6 +215,7 @@ const connection: ChannelConnection = {
   healthDetail: "",
   defaultAgentId: null,
   streamingCardTemplateId: null,
+  codingCardTemplateId: null,
   streamingCardContentKey: "content",
   reactionEmoji: "👀",
 };
@@ -508,6 +509,7 @@ test("builds official reaction, direct, and streaming card requests", async () =
     content: "第一段",
     title: "群回答",
     feedbackEnabled: true,
+    generationMeta: "",
   });
   await api.createStream({
     accessToken: "access-token",
@@ -521,6 +523,7 @@ test("builds official reaction, direct, and streaming card requests", async () =
     content: "第一段",
     title: "单聊回答",
     feedbackEnabled: true,
+    generationMeta: "",
   });
   const cardCreates = server.requests.filter(
     (request) => request.url === "https://api.dingtalk.com/v1.0/card/instances",
@@ -535,6 +538,7 @@ test("builds official reaction, direct, and streaming card requests", async () =
           content: "第一段",
           title: "群回答",
           feedbackEnabled: "true",
+          generationMeta: "",
           flowStatus: "2",
           config: JSON.stringify({ autoLayout: true }),
           sys_full_json_obj: JSON.stringify({ order: ["content"] }),
@@ -552,6 +556,7 @@ test("builds official reaction, direct, and streaming card requests", async () =
           content: "第一段",
           title: "单聊回答",
           feedbackEnabled: "true",
+          generationMeta: "",
           flowStatus: "2",
           config: JSON.stringify({ autoLayout: true }),
           sys_full_json_obj: JSON.stringify({ order: ["content"] }),
@@ -617,6 +622,7 @@ test("builds official reaction, direct, and streaming card requests", async () =
     full: true,
     final: true,
     error: false,
+    generationMeta: "gpt-5.4 · 8.3 秒 · 124 字/秒 · 生成于 15:42",
   });
   const finalized = server.requests.at(-1)!;
   expect(finalized.method).toBe("PUT");
@@ -626,6 +632,7 @@ test("builds official reaction, direct, and streaming card requests", async () =
     cardData: {
       cardParamMap: {
         content: "第一段第二段",
+        generationMeta: "gpt-5.4 · 8.3 秒 · 124 字/秒 · 生成于 15:42",
         flowStatus: "3",
         config: JSON.stringify({ autoLayout: true }),
         sys_full_json_obj: JSON.stringify({ order: ["content"] }),
@@ -692,6 +699,7 @@ test("creates one non-streaming finalized card with a stable provider identity",
       body: "结论正文",
       responseId: "feedback-1",
       feedback: ["positive", "negative"],
+      generationMeta: "gpt-5.4 · 8.3 秒 · 124 字/秒 · 生成于 15:42",
     },
   });
   expect(receipt).toBe("delivery-1");
@@ -702,6 +710,7 @@ test("creates one non-streaming finalized card with a stable provider identity",
       title: "代码分析完成",
       content: "结论正文",
       feedbackEnabled: "true",
+      generationMeta: "gpt-5.4 · 8.3 秒 · 124 字/秒 · 生成于 15:42",
       flowStatus: "3",
     } },
   });
@@ -810,6 +819,7 @@ test("advertises lifecycle capabilities and shares one access token", async () =
   await adapter.connect({
     ...connection,
     streamingCardTemplateId: "template-1",
+    codingCardTemplateId: "coding-template-1",
   });
   expect(adapter.capabilities("c1")).toEqual({
     reaction: true,
@@ -818,7 +828,7 @@ test("advertises lifecycle capabilities and shares one access token", async () =
     nativeReply: false,
     finalizedResultCard: true,
     feedbackActions: true,
-    templateRevision: "template-1",
+    templateRevision: "coding-template-1",
     templateDigest: expect.stringMatching(/^sha256:[0-9a-f]{64}$/),
   });
 
@@ -840,6 +850,15 @@ test("advertises lifecycle capabilities and shares one access token", async () =
     title: "单聊回答",
     feedbackEnabled: true,
   });
+  await adapter.startStream({
+    target,
+    streamId: "coding-stream-1",
+    templateId: "coding-template-1",
+    contentKey: "content",
+    content: "正在分析代码",
+    title: "代码审查",
+    feedbackEnabled: true,
+  });
   await adapter.updateStream({
     connectionId: "c1",
     streamId: "stream-1",
@@ -851,7 +870,13 @@ test("advertises lifecycle capabilities and shares one access token", async () =
     error: false,
   });
 
-  expect(operations).toEqual(["react", "remove", "start:direct", "update"]);
+  expect(operations).toEqual([
+    "react",
+    "remove",
+    "start:direct",
+    "start:direct",
+    "update",
+  ]);
   expect(tokenRequests).toBe(1);
 });
 
@@ -876,7 +901,11 @@ test("sends finalized results without opening or updating a stream", async () =>
     accessTokenFetcher: defaultTokenFetcher,
     finalizedCardsEnabled: true,
   });
-  await adapter.connect({ ...connection, streamingCardTemplateId: "template-1" });
+  await adapter.connect({
+    ...connection,
+    streamingCardTemplateId: "template-1",
+    codingCardTemplateId: "coding-template-1",
+  });
   const receipt = await adapter.sendFinalized({
     target: {
       connectionId: "c1",
@@ -897,6 +926,7 @@ test("sends finalized results without opening or updating a stream", async () =>
   });
   expect(receipt).toEqual({ providerMessageId: "delivery-1", mode: "proactive" });
   expect(finalized).toHaveLength(1);
+  expect(finalized[0]).toMatchObject({ templateId: "coding-template-1" });
   expect(streamCalls).toBe(0);
 });
 

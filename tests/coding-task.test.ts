@@ -566,6 +566,7 @@ test("protocol-v2 direct completion uses a titled feedback card", async () => {
     {
       defaultAgentId: connection.defaultAgentId,
       streamingCardTemplateId: "template-v1",
+      codingCardTemplateId: "coding-template-v1",
       streamingCardContentKey: "content",
     },
     connection.revision,
@@ -638,15 +639,23 @@ test("protocol-v2 direct completion uses a titled feedback card", async () => {
   expect(sent).toHaveLength(2);
   expect(starts).toHaveLength(1);
   expect(starts[0]).toMatchObject({
-    templateId: "template-v1",
+    templateId: "coding-template-v1",
     contentKey: "content",
     title: "编程任务结果",
     feedbackEnabled: true,
+    generationMeta: "",
     target: { conversationKind: "direct", addressing: "originator" },
   });
   expect(starts[0]?.content).toContain("闭环：Comments");
   expect(updates).toHaveLength(1);
-  expect(updates[0]).toMatchObject({ final: true, full: true, error: false });
+  expect(updates[0]).toMatchObject({
+    final: true,
+    full: true,
+    error: false,
+    generationMeta: expect.stringMatching(
+      /^fixture:model · <0\.1 秒 · \d+ 字\/秒 · 生成于 \d{2}:\d{2}$/,
+    ),
+  });
   expect(value.registry.ensureMessageEffect(value.inbox.inboxId)).toMatchObject({
     cardState: "finalized",
   });

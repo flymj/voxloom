@@ -64,6 +64,7 @@ const channelPatchSchema = z.object({
   robotCode: z.string().trim().min(1).max(500).optional(),
   clientSecret: z.string().max(4_096).optional(),
   streamingCardTemplateId: z.string().trim().min(1).max(500).nullable(),
+  codingCardTemplateId: z.string().trim().min(1).max(500).nullable(),
   streamingCardContentKey: z.string().trim().min(1).max(100),
   reactionEmoji: z.string().trim().min(1).max(64).nullable(),
 }).strict();

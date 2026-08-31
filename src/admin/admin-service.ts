@@ -82,6 +82,7 @@ export type AdminChannelConnection = Pick<
   | "healthState"
   | "defaultAgentId"
   | "streamingCardTemplateId"
+  | "codingCardTemplateId"
   | "streamingCardContentKey"
   | "reactionEmoji"
 >;
@@ -99,6 +100,7 @@ function presentChannel(channel: ChannelConnection): AdminChannelConnection {
     healthState: channel.healthState,
     defaultAgentId: channel.defaultAgentId,
     streamingCardTemplateId: channel.streamingCardTemplateId,
+    codingCardTemplateId: channel.codingCardTemplateId,
     streamingCardContentKey: channel.streamingCardContentKey,
     reactionEmoji: channel.reactionEmoji,
   };
@@ -361,6 +363,7 @@ export class AdminService {
     robotCode?: string | undefined;
     clientSecret?: string | undefined;
     streamingCardTemplateId: string | null;
+    codingCardTemplateId?: string | null | undefined;
     streamingCardContentKey: string;
     reactionEmoji: string | null;
   }): AdminChannelConnection {
@@ -386,6 +389,9 @@ export class AdminService {
           robotCode: input.robotCode ?? current.robotCode,
           secretGeneration,
           streamingCardTemplateId: input.streamingCardTemplateId,
+          codingCardTemplateId: input.codingCardTemplateId === undefined
+            ? current.codingCardTemplateId
+            : input.codingCardTemplateId,
           streamingCardContentKey: input.streamingCardContentKey,
           reactionEmoji: input.reactionEmoji,
         },
@@ -407,6 +413,7 @@ export class AdminService {
         {
           defaultAgentId: input.defaultAgentId,
           streamingCardTemplateId: current.streamingCardTemplateId,
+          codingCardTemplateId: current.codingCardTemplateId,
           streamingCardContentKey: current.streamingCardContentKey,
           reactionEmoji: current.reactionEmoji,
         },

@@ -75,6 +75,7 @@ export async function runDingTalkSmoke(
       content: SMOKE_MESSAGE.text,
       title: "VoxLoom 渠道测试",
       feedbackEnabled: false,
+      generationMeta: "",
     });
     await openApi.updateStream({
       accessToken,
@@ -85,6 +86,7 @@ export async function runDingTalkSmoke(
       full: true,
       final: true,
       error: false,
+      generationMeta: "",
     });
     return {
       ok: true,

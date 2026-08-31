@@ -240,18 +240,21 @@ test("keeps channel delivery configuration independent from the default Agent bi
       connectionId: channel.connectionId,
       expectedRevision: bound.revision,
       streamingCardTemplateId: "template-v1",
+      codingCardTemplateId: "coding-template-v1",
       streamingCardContentKey: "content",
       reactionEmoji: "👀",
     });
     // Delivery configuration must not clear the independent Agent binding.
     expect(configured.defaultAgentId).toBe(agent.agentId);
     expect(configured.streamingCardTemplateId).toBe("template-v1");
+    expect(configured.codingCardTemplateId).toBe("coding-template-v1");
     expect(configured.robotCode).toBe("robot-1");
     const recoded = value.service.configureChannel({
       connectionId: channel.connectionId,
       expectedRevision: configured.revision,
       robotCode: "dingexampleappkey",
       streamingCardTemplateId: configured.streamingCardTemplateId,
+      codingCardTemplateId: configured.codingCardTemplateId,
       streamingCardContentKey: configured.streamingCardContentKey,
       reactionEmoji: configured.reactionEmoji,
     });
@@ -265,6 +268,7 @@ test("keeps channel delivery configuration independent from the default Agent bi
       robotCode: "dingexampleappkey",
       clientSecret: "rotated-secret",
       streamingCardTemplateId: recoded.streamingCardTemplateId,
+      codingCardTemplateId: recoded.codingCardTemplateId,
       streamingCardContentKey: recoded.streamingCardContentKey,
       reactionEmoji: recoded.reactionEmoji,
     });

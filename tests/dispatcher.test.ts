@@ -380,6 +380,7 @@ test("foreground coding owns the durable task and finalizes the source stream", 
   expect(fixture.channel.starts[0]?.content).toContain(
     "收到，我会在当前会话完成这个任务",
   );
+  expect(fixture.channel.starts[0]?.templateId).toBe("coding-template-1");
   expect(fixture.channel.updates[0]?.content).toContain("我的理解：修改 README");
   expect(fixture.channel.updates[0]?.content).toContain("正在实施并验证");
   expect(fixture.channel.updates.at(-1)).toMatchObject({
@@ -536,6 +537,7 @@ test("foreground coding degrades to proactive delivery when streaming is unavail
     },
   );
   fixture.clearStreamingTemplate();
+  fixture.clearCodingTemplate();
   fixture.runtime.intentPreview = {
     selectedCapability: "coding",
     intent: "change",
@@ -1903,6 +1905,25 @@ test("capability routing retries a transient intake failure without asking the u
   expect(
     fixture.workspaceManager.open(installation).listCodingTasks(),
   ).toHaveLength(1);
+});
+
+test("a terminal intake failure explains the internal routing failure without blaming the request", async () => {
+  const fixture = makeDispatchFixture();
+  fixture.bind(
+    "group-a",
+    "Teammate",
+    "Help and build",
+    { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+  );
+  fixture.runtime.intentFailuresRemaining = 1;
+  fixture.acceptMention("group-a", "event-a", "怎么让 reviewing 停下来？");
+
+  await new Dispatcher({ ...fixture.dependencies, maxAttempts: 1 }).tick(1_000);
+
+  expect(fixture.channel.sent).toHaveLength(1);
+  expect(fixture.channel.sent[0]?.message.text).toBe(
+    "这次不是你的问题描述不清，而是我在判断应直接回答还是进入代码任务时失败了，尚未执行你的请求。请稍后直接重试，原问题无需重新表述。",
+  );
 });
 
 test("background coding execution leaves same-group and other-group chat responsive", async () => {

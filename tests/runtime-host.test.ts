@@ -138,6 +138,79 @@ test("invalid unified intake projections carry a deterministic contract error", 
   expect(caught).toBeInstanceOf(IntakeContractError);
 });
 
+test("unified intake accepts the first valid public output without expanding another model turn", async () => {
+  const decision = JSON.stringify({
+    schemaVersion: "voxloom.intake-decision.v2",
+    status: "ready",
+    route: "sync_answer",
+    confidence: 0.8,
+    source: "model",
+  });
+  const cancelled: Array<{ runtimeRunId: string; operationId: string }> = [];
+  let expanded = false;
+  const host = Object.create(RuntimeHost.prototype) as RuntimeHost;
+  Object.defineProperty(host, "run", {
+    value: async (
+      input: GenericRunInput,
+      options: RuntimeRunOptions = {},
+    ) => {
+      await options.onStarted?.({
+        runtimeSessionId: "session-intake",
+        runtimeRunId: "run-intake",
+      });
+      await options.onOutput?.({
+        kind: "started",
+        sequence: 1,
+        outputId: "model-turn-1",
+        occurredAt: 1,
+      });
+      await options.onOutput?.({
+        kind: "delta",
+        sequence: 2,
+        outputId: "model-turn-1",
+        occurredAt: 2,
+        delta: decision,
+      });
+      expanded = true;
+      return {
+        correlationId: input.correlationId,
+        runtimeSessionId: "session-intake",
+        runtimeRunId: "run-intake",
+        status: "partial" as const,
+        resultText: "This should never become the intake result.",
+        errorText: "completion gate rejected the route and expanded the run",
+      };
+    },
+  });
+  Object.defineProperty(host, "cancelCodingTask", {
+    value: async (input: { runtimeRunId: string; operationId: string }) => {
+      cancelled.push(input);
+    },
+  });
+
+  const result = await host.resolveIntake({
+    correlationId: "intake:early-route",
+    sessionScopeId: "intake:early-route",
+    workspaceId: "workspace-1",
+    instructionRevision: 1,
+    modelId: "fixture:model",
+    message: "怎么让 reviewing 停下来？",
+    capabilityPacks: ["assistant", "coding"],
+    codingWorkspace: { available: true, displayName: "VoxLoom" },
+  });
+
+  expect(result).toMatchObject({
+    status: "ready",
+    route: "sync_answer",
+    confidence: 0.8,
+  });
+  expect(expanded).toBe(false);
+  expect(cancelled).toEqual([{
+    runtimeRunId: "run-intake",
+    operationId: "voxloom:intake-accepted:intake:early-route",
+  }]);
+});
+
 const processLifetimeRoots: string[] = [];
 process.once("exit", () => {
   for (const root of processLifetimeRoots) {

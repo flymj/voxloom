@@ -244,7 +244,8 @@ export class DingTalkAdapter implements ChannelAdapter {
 
   capabilities(connectionId: string): ChannelCapabilities {
     const connection = this.#connections.get(connectionId)?.connection;
-    const templateId = connection?.streamingCardTemplateId ?? null;
+    const templateId = connection?.codingCardTemplateId ??
+      connection?.streamingCardTemplateId ?? null;
     return {
       reaction: (connection?.reactionEmoji?.trim() ?? "") !== "",
       streamingMessage: true,
@@ -295,13 +296,17 @@ export class DingTalkAdapter implements ChannelAdapter {
 
   async startStream(input: StreamStart): Promise<void> {
     const state = this.#activeState(input.target.connectionId);
-    if (state.connection.streamingCardTemplateId === null) {
+    const allowedTemplateIds = new Set([
+      state.connection.streamingCardTemplateId,
+      state.connection.codingCardTemplateId,
+    ].filter((templateId): templateId is string => typeof templateId === "string"));
+    if (allowedTemplateIds.size === 0) {
       throw new Error(
         `DingTalk connection ${input.target.connectionId} has no streaming card template`,
       );
     }
     if (
-      input.templateId !== state.connection.streamingCardTemplateId ||
+      !allowedTemplateIds.has(input.templateId) ||
       input.contentKey !== state.connection.streamingCardContentKey
     ) {
       throw new Error(
@@ -322,6 +327,7 @@ export class DingTalkAdapter implements ChannelAdapter {
         content: input.content,
         title: input.title,
         feedbackEnabled: input.feedbackEnabled,
+        generationMeta: input.generationMeta ?? "",
       });
     } catch (error) {
       throw new Error(this.#redactError(error, state, [accessToken]));
@@ -374,7 +380,10 @@ export class DingTalkAdapter implements ChannelAdapter {
 
   async sendFinalized(input: FinalizedSend): Promise<SendReceipt> {
     const state = this.#activeState(input.target.connectionId);
-    const templateId = state.connection.streamingCardTemplateId;
+    const templateId = input.presentation.kind === "result_card"
+      ? state.connection.codingCardTemplateId ??
+        state.connection.streamingCardTemplateId
+      : state.connection.streamingCardTemplateId;
     const preferText =
       templateId === null ||
       !this.#finalizedCardsEnabled;

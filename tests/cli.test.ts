@@ -509,6 +509,7 @@ test("configures a default Agent and streaming card with revision checks", async
     "--client-id", "configure-app-updated",
     "--robot-code", "configure-robot-updated",
     "--streaming-card-template-id", "template-v1",
+    "--coding-card-template-id", "coding-template-v1",
     "--streaming-card-content-key", "content",
     "--reaction-emoji", "👀",
     "--expected-revision", String(connection.revision),
@@ -522,6 +523,7 @@ test("configures a default Agent and streaming card with revision checks", async
     clientId: "configure-app-updated",
     robotCode: "configure-robot-updated",
     streamingCardTemplateId: "template-v1",
+    codingCardTemplateId: "coding-template-v1",
     streamingCardContentKey: "content",
     reactionEmoji: "👀",
     revision: 2,
@@ -541,6 +543,7 @@ test("configures a default Agent and streaming card with revision checks", async
   expect(bound).toMatchObject({
     defaultAgentId: agent.agentId,
     streamingCardTemplateId: "template-v1",
+    codingCardTemplateId: "coding-template-v1",
     revision: 3,
   });
 
@@ -1081,7 +1084,7 @@ test("doctor deep proves two isolated groups without live credentials", async ()
   expect(report.codingForegroundRecovery).toBe("passed");
   expect(report.codingProtocolCompatibility).toBe("passed");
   expect(report.codingTaskDiagnostics).toMatchObject({
-    registrySchemaVersion: 24,
+    registrySchemaVersion: 25,
     workspaceSchemaVersions: [],
     schedulesWithoutTasks: { count: 0, ids: [] },
     tasksWithoutSchedules: { count: 0, ids: [] },
