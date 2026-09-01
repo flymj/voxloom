@@ -1,0 +1,274 @@
+import { afterEach, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { AdminService } from "../src/admin/admin-service.ts";
+import { WorkbenchAdapter } from "../src/channels/workbench/adapter.ts";
+import { ensureWorkbenchConnection } from "../src/channels/workbench/ensure.ts";
+import {
+  WORKBENCH_CLIENT_ID,
+  WORKBENCH_TEMPLATE_ID,
+  workbenchConversationId,
+} from "../src/channels/workbench/model.ts";
+import { resolvePaths } from "../src/config/paths.ts";
+import type { ChannelEvent } from "../src/domain.ts";
+import { CredentialStore } from "../src/secrets/credential-store.ts";
+import { Registry } from "../src/storage/registry.ts";
+import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
+
+const roots: string[] = [];
+const live: Array<{ adapter: WorkbenchAdapter; connectionId: string }> = [];
+
+afterEach(async () => {
+  for (const item of live.splice(0)) {
+    await item.adapter.disconnect(item.connectionId);
+  }
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+function fixture() {
+  const root = mkdtempSync(join(tmpdir(), "voxloom-workbench-"));
+  roots.push(root);
+  const paths = resolvePaths(root);
+  const registry = Registry.open(paths.registryDb);
+  const workspaces = new WorkspaceManager(paths.workspacesDir);
+  const credentials = CredentialStore.open(paths.credentialsFile);
+  return { root, paths, registry, workspaces, credentials };
+}
+
+test("registry schema accepts a workbench connection without replacing IM providers", () => {
+  const value = fixture();
+  try {
+    expect(value.registry.schemaVersion()).toBe(26);
+    const dingtalk = value.registry.createConnection({
+      displayName: "IM",
+      clientId: "ding-app",
+      robotCode: "robot",
+      secretRef: "dingtalk/im",
+      secretGeneration: 1,
+    });
+    const feishu = value.registry.createConnection({
+      provider: "feishu",
+      displayName: "飞书",
+      clientId: "cli_feishu",
+      robotCode: "cli_feishu",
+      secretRef: "feishu/im",
+      secretGeneration: 1,
+    });
+    const workbench = value.registry.createConnection({
+      provider: "workbench",
+      displayName: "本地工作台",
+      clientId: WORKBENCH_CLIENT_ID,
+      robotCode: "workbench",
+      secretRef: "workbench/local",
+      secretGeneration: 1,
+    });
+    expect(dingtalk.provider).toBe("dingtalk");
+    expect(feishu.provider).toBe("feishu");
+    expect(workbench).toMatchObject({
+      provider: "workbench",
+      streamingCardTemplateId: WORKBENCH_TEMPLATE_ID,
+      reactionEmoji: null,
+    });
+    expect(value.registry.listConnections().map((item) => item.provider).sort()).toEqual([
+      "dingtalk",
+      "feishu",
+      "workbench",
+    ]);
+  } finally {
+    value.workspaces.close();
+    value.registry.close();
+  }
+});
+
+test("workbench adapter ingests a direct event and streams to subscribers", async () => {
+  const value = fixture();
+  const inbound: ChannelEvent[] = [];
+  const connection = ensureWorkbenchConnection(value.registry, value.credentials);
+  const adapter = new WorkbenchAdapter({
+    credentials: value.credentials,
+    acceptInbound: async (event) => {
+      inbound.push(event);
+      return { inboxId: "inbox-1", duplicate: false };
+    },
+    listen: { enabled: false },
+    now: () => 1_700_000_000_000,
+  });
+  try {
+    await adapter.connect(connection);
+    live.push({ adapter, connectionId: connection.connectionId });
+    const events: Array<{ type: string }> = [];
+    const conversationId = workbenchConversationId("agent-1");
+    const stop = adapter.hub.subscribe(conversationId, (event) => events.push(event));
+    const accepted = await adapter.ingest({
+      connectionId: connection.connectionId,
+      conversationId,
+      text: "黑井架构和 B200 有什么区别？",
+      conversationTitle: "幕僚长",
+    });
+    expect(accepted.duplicate).toBe(false);
+    expect(inbound[0]).toMatchObject({
+      provider: "workbench",
+      conversationKind: "direct",
+      mentioned: true,
+      text: "黑井架构和 B200 有什么区别？",
+    });
+    await adapter.startStream({
+      target: {
+        connectionId: connection.connectionId,
+        conversationId,
+        inboundTransportEventId: accepted.transportEventId,
+        conversationKind: "direct",
+        senderId: "local-operator",
+      },
+      streamId: "stream-1",
+      templateId: WORKBENCH_TEMPLATE_ID,
+      contentKey: "content",
+      content: "正在整理答案…",
+      title: "回答",
+      feedbackEnabled: false,
+    });
+    await adapter.updateStream({
+      connectionId: connection.connectionId,
+      streamId: "stream-1",
+      operationId: "op-1",
+      contentKey: "content",
+      content: "B200 是 Blackwell 的 GPU。",
+      full: true,
+      final: true,
+      error: false,
+    });
+    expect(events.map((item) => item.type)).toEqual(["inbound", "status", "start", "delta"]);
+    expect(adapter.capabilities(connection.connectionId)).toMatchObject({
+      streamingMessage: true,
+      directSend: true,
+      reaction: false,
+    });
+    stop();
+    await adapter.disconnect(connection.connectionId);
+  } finally {
+    value.workspaces.close();
+    value.registry.close();
+  }
+});
+
+test("workbench HTTP opens an agent thread and accepts a message", async () => {
+  const value = fixture();
+  const inbound: ChannelEvent[] = [];
+  const agent = value.registry.createAgent({
+    displayName: "幕僚长",
+    instructions: "Answer.",
+    modelId: "fixture:model",
+    capabilityPacks: ["assistant"],
+  });
+  const connection = ensureWorkbenchConnection(value.registry, value.credentials);
+  const adapter = new WorkbenchAdapter({
+    credentials: value.credentials,
+    acceptInbound: async (event) => {
+      inbound.push(event);
+      const accepted = value.registry.acceptEvent(event);
+      return { inboxId: accepted.inboxId, duplicate: !accepted.inserted };
+    },
+    listen: { hostname: "127.0.0.1", port: 0 },
+    registry: value.registry,
+    workspaces: value.workspaces,
+  });
+  try {
+    await adapter.connect(connection);
+    live.push({ adapter, connectionId: connection.connectionId });
+    const openUrl = adapter.openUrl();
+    expect(openUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/#token=/);
+    const origin = openUrl!.slice(0, openUrl!.indexOf("/#"));
+    const token = new URL(openUrl!).hash.replace(/^#token=/, "");
+    const headers = {
+      authorization: `Bearer ${decodeURIComponent(token)}`,
+      origin,
+      "content-type": "application/json",
+    };
+    const home = await fetch(`${origin}/`);
+    expect(home.ok).toBe(true);
+    const homeHtml = await home.text();
+    expect(homeHtml).toContain("LOCAL WORKBENCH");
+    expect(homeHtml).toContain("team-chips");
+    expect(homeHtml).toContain("busy-bar");
+    const script = await fetch(`${origin}/assets/workbench.js`);
+    expect(script.ok).toBe(true);
+    const scriptText = await script.text();
+    expect(() => new Function(scriptText)).not.toThrow();
+    expect(scriptText).toContain("正在思考");
+    const session = await fetch(`${origin}/api/workbench/v1/session`, {
+      headers: { authorization: headers.authorization },
+    });
+    const sessionBody = await session.json() as {
+      agents: Array<{ agentId: string; displayName: string }>;
+    };
+    expect(sessionBody.agents).toEqual([
+      expect.objectContaining({ agentId: agent.agentId, displayName: "幕僚长" }),
+    ]);
+    const thread = await fetch(`${origin}/api/workbench/v1/threads`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ agentId: agent.agentId }),
+    });
+    expect(thread.status).toBe(200);
+    const opened = await thread.json() as { conversationId: string };
+    expect(opened.conversationId).toBe(workbenchConversationId(agent.agentId));
+    expect(
+      value.registry.findInstallation(
+        "workbench",
+        connection.connectionId,
+        opened.conversationId,
+      )?.agentId,
+    ).toBe(agent.agentId);
+    const posted = await fetch(
+      `${origin}/api/workbench/v1/conversations/${encodeURIComponent(opened.conversationId)}/messages`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ text: "你好" }),
+      },
+    );
+    expect(posted.status).toBe(202);
+    expect(inbound[0]?.text).toBe("你好");
+    expect(inbound[0]?.provider).toBe("workbench");
+    await adapter.disconnect(connection.connectionId);
+  } finally {
+    value.workspaces.close();
+    value.registry.close();
+  }
+});
+
+test("admin can add a workbench channel without an IM secret", () => {
+  const value = fixture();
+  try {
+    const service = new AdminService({
+      registry: value.registry,
+      workspaces: value.workspaces,
+      credentials: value.credentials,
+    });
+    const channel = service.createChannel({
+      provider: "workbench",
+      displayName: "本机",
+      clientId: "",
+      clientSecret: "",
+    });
+    expect(channel).toMatchObject({
+      provider: "workbench",
+      displayName: "本机",
+      clientId: WORKBENCH_CLIENT_ID,
+      streamingCardTemplateId: WORKBENCH_TEMPLATE_ID,
+    });
+    expect(() =>
+      service.createChannel({
+        provider: "workbench",
+        displayName: "重复",
+        clientId: "",
+        clientSecret: "",
+      }),
+    ).toThrow("A local workbench Channel already exists");
+  } finally {
+    value.workspaces.close();
+    value.registry.close();
+  }
+});

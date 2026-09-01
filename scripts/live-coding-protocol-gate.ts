@@ -15,7 +15,7 @@ type Observation = "yes" | "no" | "not_observed";
 
 interface CodingProtocolLiveReceipt {
   schemaVersion: "voxloom.coding-protocol-live.v1";
-  provider: "dingtalk" | "feishu";
+  provider: Provider;
   sourceMessageDigest: string;
   taskId: string;
   attemptId: string;

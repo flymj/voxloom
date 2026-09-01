@@ -37,6 +37,11 @@ import {
   type FeishuSmokeInput,
   type FeishuSmokeResult,
 } from "../channels/feishu/smoke.ts";
+import {
+  mintWorkbenchToken,
+  WORKBENCH_CLIENT_ID,
+  WORKBENCH_ROBOT_CODE,
+} from "../channels/workbench/model.ts";
 import { DynamicKnowledgeService } from "../knowledge/dynamic-service.ts";
 import { KnowledgeImportService } from "../knowledge/import-service.ts";
 import {
@@ -314,6 +319,34 @@ export class AdminService {
     clientSecret: string;
   }): AdminChannelConnection {
     const provider: Provider = input.provider ?? "dingtalk";
+    if (provider === "workbench") {
+      if (this.#registry.listConnections().some((item) => item.provider === "workbench")) {
+        throw new Error("A local workbench Channel already exists");
+      }
+      const connectionId = crypto.randomUUID();
+      const clientId = input.clientId.trim() || WORKBENCH_CLIENT_ID;
+      if (
+        this.#registry.listConnections().some((item) => item.clientId === clientId)
+      ) {
+        throw new Error("Workbench client ID already exists");
+      }
+      const displayName = input.displayName.trim() || "本地工作台";
+      const secret = input.clientSecret.trim() || mintWorkbenchToken();
+      const secretRef = `workbench/${connectionId}`;
+      const secretGeneration = this.#credentials.putDingTalkSecret(
+        secretRef,
+        secret,
+      );
+      return presentChannel(this.#registry.createConnection({
+        connectionId,
+        provider,
+        displayName,
+        clientId,
+        robotCode: input.robotCode?.trim() || WORKBENCH_ROBOT_CODE,
+        secretRef,
+        secretGeneration,
+      }));
+    }
     if (
       this.#registry.listConnections().some((item) =>
         item.clientId === input.clientId.trim()
@@ -430,6 +463,11 @@ export class AdminService {
   }): Promise<DingTalkSmokeResult | FeishuSmokeResult> {
     const connection = this.#registry.getConnection(input.connectionId) ??
       notFound("Channel connection");
+    if (connection.provider === "workbench") {
+      throw new Error(
+        "Local workbench does not use a provider smoke test; open the URL printed by voxloom serve",
+      );
+    }
     const conversationId = input.conversationId?.trim() || null;
     const userId = input.userId?.trim() || null;
     if ((conversationId === null) === (userId === null)) {

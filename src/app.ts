@@ -3,6 +3,8 @@ import { accessSync, constants, mkdirSync, realpathSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { DingTalkAdapter } from "./channels/dingtalk/adapter.ts";
 import { FeishuAdapter } from "./channels/feishu/adapter.ts";
+import { WorkbenchAdapter } from "./channels/workbench/adapter.ts";
+import { ensureWorkbenchConnection } from "./channels/workbench/ensure.ts";
 import { ChannelRouter } from "./channels/router.ts";
 import type { VoxLoomPaths } from "./config/paths.ts";
 import { readSettings } from "./config/settings.ts";
@@ -203,6 +205,9 @@ export function createFeedbackAcceptance(
     if (installation === null) {
       throw new Error("feedback installation is unavailable");
     }
+    if (feedback.provider !== "dingtalk" && feedback.provider !== "feishu") {
+      throw new Error("feedback is not supported on this channel");
+    }
     const store = workspaces.open(installation);
     const recordedAt = Date.now();
     const recorded = store.recordFeedback({
@@ -284,8 +289,17 @@ export function waitForShutdownSignal(): Promise<void> {
   });
 }
 
+export interface AppHostOptions {
+  workbench?: {
+    hostname?: string;
+    port?: number;
+    autoCreate?: boolean;
+  };
+}
+
 export class AppHost {
   readonly readiness: AppReadiness;
+  readonly workbenchOpenUrl: string | null;
   readonly #registry: Registry;
   readonly #runtime: RuntimeHost;
   readonly #dispatcher: Dispatcher;
@@ -314,6 +328,7 @@ export class AppHost {
     healthTimer?: ReturnType<typeof setInterval> | null;
     maintenanceTimer?: ReturnType<typeof setInterval> | null;
     workspaces: WorkspaceManager;
+    workbenchOpenUrl?: string | null;
   }) {
     this.#registry = options.registry;
     this.#runtime = options.runtime;
@@ -328,9 +343,13 @@ export class AppHost {
     this.#maintenanceTimer = options.maintenanceTimer ?? null;
     this.#workspaces = options.workspaces;
     this.readiness = options.readiness;
+    this.workbenchOpenUrl = options.workbenchOpenUrl ?? null;
   }
 
-  static async start(paths: VoxLoomPaths): Promise<AppHost> {
+  static async start(
+    paths: VoxLoomPaths,
+    options: AppHostOptions = {},
+  ): Promise<AppHost> {
     const registry = Registry.open(paths.registryDb);
     let runtime: RuntimeHost | null = null;
     let dispatcher: Dispatcher | null = null;
@@ -374,9 +393,22 @@ export class AppHost {
           readiness.channels[connectionId] = health;
         },
       };
+      if (options.workbench?.autoCreate !== false) {
+        ensureWorkbenchConnection(registry, credentials);
+      }
+      const workbenchAdapter = new WorkbenchAdapter({
+        ...adapterOptions,
+        registry,
+        workspaces,
+        listen: {
+          hostname: options.workbench?.hostname ?? "127.0.0.1",
+          port: options.workbench?.port ?? 0,
+        },
+      });
       channels = new ChannelRouter({
         dingtalk: new DingTalkAdapter(adapterOptions),
         feishu: new FeishuAdapter(adapterOptions),
+        workbench: workbenchAdapter,
       });
       const codingConfigured = registry.listAgents().some(
         (agent) => agent.enabled && agent.capabilityPacks.includes("coding"),
@@ -449,6 +481,7 @@ export class AppHost {
         registry,
         runtime,
         channels,
+        workbench: workbenchAdapter,
         workerId: `voxloom:${process.pid}`,
         leaseMs: 30_000,
         maxAttempts: 5,
@@ -591,6 +624,7 @@ export class AppHost {
         healthTimer,
         maintenanceTimer,
         workspaces,
+        workbenchOpenUrl: workbenchAdapter.openUrl(),
       });
     } catch (error) {
       if (healthTimer !== null) clearInterval(healthTimer);
@@ -637,9 +671,13 @@ export class AppHost {
 export async function serveApp(
   paths: VoxLoomPaths,
   waitForShutdown: ShutdownWaiter = waitForShutdownSignal,
+  options: AppHostOptions = {},
 ): Promise<void> {
-  const host = await AppHost.start(paths);
+  const host = await AppHost.start(paths, options);
   try {
+    if (host.workbenchOpenUrl) {
+      process.stdout.write(`VoxLoom workbench: ${host.workbenchOpenUrl}\n`);
+    }
     await waitForShutdown();
   } finally {
     await host.close();

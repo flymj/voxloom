@@ -51,8 +51,15 @@ voxloom --data-dir DATA routine add|list|show|update|enable|disable|run-now --js
 voxloom --data-dir DATA job list|show|plan|cancel|retry --json
 voxloom --data-dir DATA lease list --json
 voxloom --data-dir DATA tick --until-idle --json
-voxloom --data-dir DATA serve
+voxloom --data-dir DATA serve [--workbench-port N] [--workbench-host ADDR]
 ```
+
+`serve` keeps Channel loops (DingTalk, Feishu, and the local workbench) and
+the automation scheduler alive. The workbench is a first-party Channel: it
+does not replace DingTalk or Feishu. `serve` prints a URL with a token; open
+that URL to talk to Agents, `@` a teammate, or let the current Agent hand
+work off. Default bind is loopback; use `--workbench-host 0.0.0.0` on a
+trusted intranet.
 
 If `routine add` omits `--workspace-pool`, the scheduler selects an enabled
 Pool on the local Node with available Node and Pool capacity. `job plan`
@@ -102,9 +109,18 @@ If a target is paused, disabled, unbound, or no longer attached to the frozen
 Agent, confirmation or delivery rejects that target instead of silently
 redirecting the message.
 
-## DingTalk Channel
+## Channels
+
+DingTalk and Feishu remain the team IM Channels. `workbench` is an additional
+local Channel that `serve` auto-creates. On a closed intranet, pass
+`--workbench-host 0.0.0.0` so other machines can open the printed URL; the
+token is still required. The workbench lists every Agent, lets you talk to
+each one, and can `@` or automatically hand a task to a teammate. The
+specialist answers in its own thread and the result is copied back. This does
+not go through DingTalk or Feishu.
 
 ```text
+voxloom --data-dir DATA channel add --name NAME --provider dingtalk|feishu|workbench [--client-id ID] [--robot-code CODE] --json
 voxloom --data-dir DATA channel add|list|show|configure|rotate-secret|enable|disable|status --json
 voxloom --data-dir DATA channel default-agent --json
 voxloom --data-dir DATA channel smoke --json
@@ -113,12 +129,14 @@ voxloom --data-dir DATA installation pause|resume|rebind|unbind --json
 ```
 
 The `group` command is a compatibility alias for `conversation`. Channel
-configuration owns DingTalk credentials, rendering, reactions, and connection
+configuration owns provider credentials, rendering, reactions, and connection
 health. The conversation Installation owns the isolated workspace and Agent
 binding until it is migrated to the general Thread/SurfaceBinding model.
 
-For live verification, run the repository's DingTalk live gate and retain its
-redacted receipt. Do not treat a local smoke response as provider acceptance.
+For live verification of DingTalk or Feishu, run the repository's live gate
+and retain its redacted receipt. Do not treat a local smoke response as
+provider acceptance. Open the workbench URL printed by `serve` to verify the
+local Channel.
 
 ## Existing coding tasks
 

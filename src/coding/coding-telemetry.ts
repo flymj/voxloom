@@ -173,7 +173,10 @@ export class CodingTelemetryProjection {
       const delivery = record(payload.delivery);
       const deliveryId = text(delivery.deliveryId);
       const provider = text(delivery.channel);
-      if (deliveryId !== "" && (provider === "dingtalk" || provider === "feishu")) {
+      if (
+        deliveryId !== "" &&
+        (provider === "dingtalk" || provider === "feishu" || provider === "workbench")
+      ) {
         this.#deliveryProvider.set(deliveryId, provider);
       }
       return;

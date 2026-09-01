@@ -10,6 +10,7 @@ import type {
   AnnouncementTargetSnapshot,
   ClaimedAnnouncementDelivery,
 } from "./model.ts";
+import type { Provider } from "../domain.ts";
 
 interface AnnouncementRow {
   announcement_id: string;
@@ -33,7 +34,7 @@ interface TargetRow {
   target_id: string;
   ordinal: number;
   installation_id: string;
-  provider: "dingtalk" | "feishu";
+  provider: Provider;
   connection_id: string;
   conversation_id: string;
   conversation_kind: "group" | "direct";

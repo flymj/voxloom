@@ -1,0 +1,101 @@
+import type { FinalizedPresentation } from "../contracts.ts";
+
+export const WORKBENCH_CLIENT_ID = "voxloom-workbench";
+export const WORKBENCH_ROBOT_CODE = "workbench";
+export const WORKBENCH_TEMPLATE_ID = "workbench-stream";
+export const WORKBENCH_CONTENT_KEY = "content";
+export const WORKBENCH_DEFAULT_PORT = 47_823;
+export const WORKBENCH_SENDER_ID = "local-operator";
+export const WORKBENCH_SENDER_NAME = "我";
+
+export function workbenchConversationId(agentId: string): string {
+  return `agent:${agentId}`;
+}
+
+export function parseWorkbenchAgentId(conversationId: string): string | null {
+  if (!conversationId.startsWith("agent:")) return null;
+  const agentId = conversationId.slice("agent:".length);
+  return agentId === "" ? null : agentId;
+}
+
+export function mintWorkbenchToken(): string {
+  return crypto.randomUUID().replaceAll("-", "");
+}
+
+export type WorkbenchPushEvent =
+  | {
+    type: "start";
+    conversationId: string;
+    streamId: string;
+    content: string;
+    title: string;
+    generationMeta?: string;
+  }
+  | {
+    type: "delta";
+    conversationId: string;
+    streamId: string;
+    content: string;
+    final: boolean;
+    error: boolean;
+    generationMeta?: string;
+  }
+  | {
+    type: "message";
+    conversationId: string;
+    providerMessageId: string;
+    content: string;
+    format: "text" | "markdown";
+  }
+  | {
+    type: "inbound";
+    conversationId: string;
+    text: string;
+    senderId: string;
+    senderDisplayName: string;
+  }
+  | {
+    type: "status";
+    conversationId: string;
+    phase: "thinking";
+    label: string;
+  }
+  | {
+    type: "peer";
+    conversationId: string;
+    agentId: string;
+    displayName: string;
+    text: string;
+  }
+  | {
+    type: "finalized";
+    conversationId: string;
+    providerMessageId: string;
+    presentation: FinalizedPresentation;
+  };
+
+export class WorkbenchHub {
+  readonly #subscribers = new Map<string, Set<(event: WorkbenchPushEvent) => void>>();
+
+  subscribe(
+    conversationId: string,
+    listener: (event: WorkbenchPushEvent) => void,
+  ): () => void {
+    let set = this.#subscribers.get(conversationId);
+    if (set === undefined) {
+      set = new Set();
+      this.#subscribers.set(conversationId, set);
+    }
+    set.add(listener);
+    return () => {
+      set.delete(listener);
+      if (set.size === 0) this.#subscribers.delete(conversationId);
+    };
+  }
+
+  publish(event: WorkbenchPushEvent): void {
+    for (const listener of this.#subscribers.get(event.conversationId) ?? []) {
+      listener(event);
+    }
+  }
+}

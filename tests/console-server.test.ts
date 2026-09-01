@@ -59,6 +59,7 @@ test("embeds a CSP-compatible localized workbench that remembers its token local
   expect(CONSOLE_JS).toContain('autocomplete: "new-password"');
   expect(CONSOLE_JS).toContain("设置已接入的\" + vendorLabel(data.provider)");
   expect(CONSOLE_JS).toContain('{ value: "feishu", label: "飞书" }');
+  expect(CONSOLE_JS).toContain('{ value: "workbench", label: "本地工作台" }');
   expect(CONSOLE_JS).toContain("留空保持现有凭据");
   expect(CONSOLE_JS).toContain("收到消息时的表情");
   expect(CONSOLE_JS).toContain("思考期间点在你发的那条消息上");

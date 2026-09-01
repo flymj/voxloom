@@ -115,7 +115,7 @@ function defaultClientFactory(
     debug: false,
     maxPendingCallbackHandlers: 20,
     maxPendingEventHandlers: 20,
-  }) as unknown as DingTalkStreamClient;
+  } as unknown as ConstructorParameters<typeof DWClient>[0]) as unknown as DingTalkStreamClient;
 }
 
 function errorText(error: unknown): string {

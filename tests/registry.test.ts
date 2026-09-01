@@ -138,7 +138,7 @@ describe("registry", () => {
       reactionEmoji: "👀",
     });
     expect(registry.count("message_effects")).toBe(0);
-    expect(registry.schemaVersion()).toBe(25);
+    expect(registry.schemaVersion()).toBe(26);
   });
 
   test("migrates a v22 message effect without losing its reaction state", () => {
@@ -175,7 +175,7 @@ describe("registry", () => {
 
     const registry = Registry.open(path);
     registries.push(registry);
-    expect(registry.schemaVersion()).toBe(25);
+    expect(registry.schemaVersion()).toBe(26);
     expect(registry.getMessageEffect("inbox-v22")).toMatchObject({
       reactionState: "applied",
       reactionReceipt: "",
@@ -198,7 +198,7 @@ describe("registry", () => {
       modelId: "fixture:model",
       capabilityPacks: ["coding"],
     });
-    expect(registry.schemaVersion()).toBe(25);
+    expect(registry.schemaVersion()).toBe(26);
     expect(created.codingExecutionMode).toBe("background");
     expect(registry.count("coding_task_message_schedule")).toBe(0);
     expect(
@@ -256,7 +256,7 @@ describe("registry", () => {
 
     const registry = Registry.open(path);
     registries.push(registry);
-    expect(registry.schemaVersion()).toBe(25);
+    expect(registry.schemaVersion()).toBe(26);
     expect(registry.count("runtime_sessions")).toBe(2);
     expect(registry.getRuntimeSession("scope-1")).toMatchObject({
       createdInstructionRevision: 2,
@@ -300,7 +300,7 @@ describe("registry", () => {
 
     const registry = Registry.open(path);
     registries.push(registry);
-    expect(registry.schemaVersion()).toBe(25);
+    expect(registry.schemaVersion()).toBe(26);
     expect(registry.getCodingTaskSchedule("legacy-task")?.status).toBe("completed");
     const raw = new Database(path, { strict: true });
     const scheduleSql = raw.query(

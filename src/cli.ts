@@ -64,7 +64,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] config show|set [--knowloom-mcp-url URL] [--json]
   voxloom [--data-dir PATH] provider list|upsert|delete|discover|import [options] [--json]
   voxloom [--data-dir PATH] model list|upsert|delete|test [options] [--json]
-  voxloom [--data-dir PATH] channel add --name NAME --client-id ID [--provider dingtalk|feishu] [--robot-code CODE] [--json]
+  voxloom [--data-dir PATH] channel add --name NAME [--provider dingtalk|feishu|workbench] [--client-id ID] [--robot-code CODE] [--json]
   voxloom [--data-dir PATH] channel list|show|enable|disable|status [options] [--json]
   voxloom [--data-dir PATH] channel configure --connection ID [--name NAME] [--client-id ID] [--robot-code CODE] [--streaming-card-template-id ID] [--coding-card-template-id ID] [--streaming-card-content-key KEY] [--reaction-emoji EMOJI] --expected-revision N [--json]
   voxloom [--data-dir PATH] channel rotate-secret --connection ID --expected-revision N [--json]
@@ -89,7 +89,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] announcement list|show|edit|confirm|retry-target [options] [--json]
   voxloom [--data-dir PATH] coding projection verify --installation ID [--json]
   voxloom [--data-dir PATH] console [--port N] [--host ADDR]
-  voxloom [--data-dir PATH] serve
+  voxloom [--data-dir PATH] serve [--workbench-port N] [--workbench-host ADDR]
   voxloom [--data-dir PATH] tick [--until-idle] [--max-jobs N] [--json]
   voxloom [--data-dir PATH] doctor [--deep] [--json]`;
 
@@ -322,8 +322,8 @@ async function readMaskedSecret(prompt: string): Promise<string | null> {
 
 function channelProviderOption(options: ParsedOptions): Provider {
   const value = options.values.get("--provider") ?? "dingtalk";
-  if (value !== "dingtalk" && value !== "feishu") {
-    throw new Error("--provider must be dingtalk or feishu");
+  if (value !== "dingtalk" && value !== "feishu" && value !== "workbench") {
+    throw new Error("--provider must be dingtalk, feishu, or workbench");
   }
   return value;
 }
@@ -455,6 +455,18 @@ async function channelCommand(
       "--provider",
     ]);
     const provider = channelProviderOption(options);
+    if (provider === "workbench") {
+      return success(
+        admin.createChannel({
+          provider,
+          displayName: options.values.get("--name")?.trim() || "本地工作台",
+          clientId: options.values.get("--client-id") ?? "",
+          robotCode: options.values.get("--robot-code") ?? "",
+          clientSecret: "",
+        }),
+        json,
+      );
+    }
     const clientId = required(options, "--client-id");
     const secret = await channelSecretInput(provider, knownSecrets);
     return success(
@@ -1722,8 +1734,15 @@ export async function runCli(
     }
     mkdirSync(invocation.paths.root, { recursive: true });
     if (command === "serve") {
-      parseOptions(args, []);
-      await serveApp(invocation.paths);
+      const options = parseOptions(args, ["--workbench-port", "--workbench-host"]);
+      const workbenchPort = integer(options, "--workbench-port", false) ?? 47_823;
+      const hostname = options.values.get("--workbench-host");
+      await serveApp(invocation.paths, waitForShutdownSignal, {
+        workbench: {
+          port: workbenchPort,
+          ...(hostname === undefined ? {} : { hostname }),
+        },
+      });
       return success("VoxLoom stopped", false);
     }
     if (command === "console") {

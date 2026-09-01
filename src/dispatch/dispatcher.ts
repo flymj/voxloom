@@ -1,6 +1,8 @@
 import type { ChannelAdapter } from "../channels/contracts.ts";
 import {
   externalConversationKey,
+  type AgentDefinition,
+  type ChannelEvent,
   type ConversationInstallation,
   type OutboundMessage,
   type RunReceipt,
@@ -49,6 +51,19 @@ import {
   applyProcessingReaction,
   removeProcessingReaction,
 } from "./processing-reaction.ts";
+import type { WorkbenchCollaboration } from "../channels/workbench/team.ts";
+import {
+  isWorkbenchOperator,
+  parseWorkbenchMention,
+  parseWorkbenchTeamDecision,
+  resolveWorkbenchTeammate,
+  workbenchHandoffNote,
+  workbenchPeerTaskText,
+  workbenchReplyConversationId,
+  workbenchTeamInstruction,
+  workbenchTeamRouteInstruction,
+  WORKBENCH_TEAM_ROUTE_SCOPE,
+} from "../channels/workbench/team.ts";
 
 const SETUP_HINT =
   "这个群还没有绑定 VoxLoom Agent。管理员可以先运行 voxloom group discovered，再用 voxloom group bind 完成绑定。";
@@ -95,6 +110,7 @@ export interface DispatcherDependencies {
   codingBriefTimeoutMs?: number;
   codingBriefSettlementMarginMs?: number;
   knownSecrets?: () => readonly string[];
+  workbench?: WorkbenchCollaboration;
 }
 
 function errorText(error: unknown): string {
@@ -151,6 +167,7 @@ export class Dispatcher {
   readonly #intake: IntakeRouter | null;
   readonly #codingTasks: CodingTaskService | null;
   readonly #codingCoordinator: CodingTaskExecutionCoordinator | null;
+  readonly #workbench: WorkbenchCollaboration | undefined;
   #timer: ReturnType<typeof setInterval> | null = null;
   readonly #foregroundLanes = new Map<string, Promise<void>>();
   readonly #ownedInboxIds = new Set<string>();
@@ -176,6 +193,7 @@ export class Dispatcher {
     this.#workspaces = dependencies.workspaces;
     this.#knowledge = dependencies.knowledge ?? new WorkspaceKnowledgeContext();
     this.#knownSecrets = dependencies.knownSecrets ?? (() => []);
+    this.#workbench = dependencies.workbench;
     this.#codingTasks = dependencies.workspaces === undefined
       ? null
       : new CodingTaskService(dependencies.registry, dependencies.workspaces, {
@@ -422,6 +440,17 @@ export class Dispatcher {
           return;
         }
       }
+      if (
+        await this.#handoffWorkbench({
+          inbox,
+          event,
+          installation,
+          agent,
+          now,
+        })
+      ) {
+        return;
+      }
       const blockedNonMention =
         event.conversationKind === "group" &&
         installation.replyMode === "mention_only" &&
@@ -557,6 +586,7 @@ export class Dispatcher {
             recordedAt: now,
             messageType: route.kind,
           });
+          this.#echoWorkbenchPeer(event, agent, route.message, now);
           if (route.kind === "coding") {
             if (route.task.messageProtocolVersion === 1) {
               this.#enqueuePlain(inbox, route.message, now);
@@ -763,6 +793,7 @@ export class Dispatcher {
             instructions:
               [
                 agent.instructions,
+                ...this.#workbenchInstructions(event, agent),
                 ...(knowledgeInstruction === null ? [] : [knowledgeInstruction]),
                 ...(codingContextInstruction === null ? [] : [codingContextInstruction]),
               ],
@@ -791,6 +822,7 @@ export class Dispatcher {
         text: this.#pathPolicy(installation).sanitize(outboundBody(run).text),
         recordedAt: now,
       });
+      this.#echoWorkbenchPeer(event, agent, outboundBody(run).text, now);
       let candidate = null;
       if (workspace !== undefined && dynamic !== null && run.status === "completed") {
         const signalKind = knowledgeSignalKind(event.text);
@@ -1054,6 +1086,167 @@ export class Dispatcher {
   #enqueueRunResult(inbox: InboxRecord, run: RunReceipt, now: number): void {
     this.#enqueuePlain(inbox, outboundBody(run).text, now);
     this.#registry.completeInbox(inbox.inboxId);
+  }
+
+  #workbenchInstructions(
+    event: ChannelEvent,
+    agent: AgentDefinition,
+  ): string[] {
+    if (event.provider !== "workbench") return [];
+    const teammates = this.#registry.listAgents().filter(
+      (item) => item.enabled && item.agentId !== agent.agentId,
+    );
+    const instruction = workbenchTeamInstruction(agent, teammates);
+    return instruction === "" ? [] : [instruction];
+  }
+
+  async #handoffWorkbench(input: {
+    inbox: InboxRecord;
+    event: ChannelEvent;
+    installation: ConversationInstallation;
+    agent: AgentDefinition;
+    now: number;
+  }): Promise<boolean> {
+    if (input.event.provider !== "workbench" || this.#workbench === undefined) {
+      return false;
+    }
+    if (!isWorkbenchOperator(input.event.senderId)) return false;
+    const teammates = this.#registry.listAgents().filter(
+      (item) => item.enabled && item.agentId !== input.agent.agentId,
+    );
+    const mentioned = parseWorkbenchMention(input.event.text);
+    const mentionedAgent = mentioned === null
+      ? null
+      : resolveWorkbenchTeammate(
+        teammates,
+        mentioned.token,
+        input.agent.agentId,
+      );
+    if (mentionedAgent !== null && mentioned !== null) {
+      await this.#delegateWorkbench({
+        inbox: input.inbox,
+        event: input.event,
+        installation: input.installation,
+        from: input.agent,
+        to: mentionedAgent,
+        brief: mentioned.rest,
+        note: workbenchHandoffNote(mentionedAgent.displayName, mentioned.rest),
+        now: input.now,
+      });
+      return true;
+    }
+    if (teammates.length === 0) return false;
+    let decision = parseWorkbenchTeamDecision("");
+    try {
+      const routed = await this.#runtime.run({
+        correlationId: `team:${input.inbox.inboxId}`,
+        sessionScopeId:
+          `${input.installation.installationId}:${WORKBENCH_TEAM_ROUTE_SCOPE}`,
+        workspaceId: input.installation.workspaceId,
+        instructionRevision: input.agent.revision,
+        requestedCapabilities: ["read"],
+        instructions: [
+          workbenchTeamRouteInstruction(input.agent, teammates),
+        ],
+        modelId: input.agent.modelId,
+        message: input.event.text,
+        intentMode: "fast",
+      });
+      if (routed.status === "completed") {
+        decision = parseWorkbenchTeamDecision(routed.resultText);
+      }
+    } catch {
+      decision = { action: "handle" };
+    }
+    if (decision.action !== "delegate") return false;
+    const target = resolveWorkbenchTeammate(
+      teammates,
+      decision.agentId,
+      input.agent.agentId,
+    );
+    if (target === null) return false;
+    await this.#delegateWorkbench({
+      inbox: input.inbox,
+      event: input.event,
+      installation: input.installation,
+      from: input.agent,
+      to: target,
+      brief: decision.brief,
+      note: decision.note,
+      now: input.now,
+    });
+    return true;
+  }
+
+  async #delegateWorkbench(input: {
+    inbox: InboxRecord;
+    event: ChannelEvent;
+    installation: ConversationInstallation;
+    from: AgentDefinition;
+    to: AgentDefinition;
+    brief: string;
+    note: string;
+    now: number;
+  }): Promise<void> {
+    const workbench = this.#workbench;
+    if (workbench === undefined) return;
+    const opened = workbench.openAgentThread(
+      input.event.connectionId,
+      input.to.agentId,
+    );
+    await workbench.ingest({
+      connectionId: input.event.connectionId,
+      conversationId: opened.conversationId,
+      text: workbenchPeerTaskText(input.from.displayName, input.brief),
+      conversationTitle: input.to.displayName,
+      senderId: input.from.agentId,
+      senderDisplayName: input.from.displayName,
+      replyToConversationId: input.event.conversationId,
+    });
+    this.#enqueuePlain(input.inbox, input.note, input.now);
+    this.#workspaces?.open(input.installation).retainAssistantMessage({
+      runtimeRunId: `handoff:${input.inbox.inboxId}`,
+      actorId: input.from.agentId,
+      actorDisplayName: input.from.displayName,
+      text: input.note,
+      recordedAt: input.now,
+    });
+    this.#registry.completeInbox(input.inbox.inboxId);
+  }
+
+  #echoWorkbenchPeer(
+    event: ChannelEvent,
+    agent: AgentDefinition,
+    text: string,
+    now: number,
+  ): void {
+    if (event.provider !== "workbench" || this.#workbench === undefined) return;
+    const replyTo = workbenchReplyConversationId(event);
+    if (replyTo === null || replyTo === event.conversationId) return;
+    const installation = this.#registry.findInstallation(
+      "workbench",
+      event.connectionId,
+      replyTo,
+    );
+    if (installation === null || this.#workspaces === undefined) return;
+    const publicText = this.#pathPolicy(installation).sanitize(text).trim();
+    if (publicText === "") return;
+    try {
+      this.#workspaces.open(installation).retainAssistantMessage({
+        runtimeRunId: `peer:${event.transportEventId}`,
+        actorId: agent.agentId,
+        actorDisplayName: agent.displayName,
+        text: publicText,
+        recordedAt: now,
+      });
+    } catch {
+      return;
+    }
+    this.#workbench.announcePeer(replyTo, {
+      agentId: agent.agentId,
+      displayName: agent.displayName,
+      text: publicText,
+    });
   }
 
   #enqueuePlain(inbox: InboxRecord, text: string, now: number): void {
