@@ -1,3 +1,5 @@
+import { workbenchMarkdownBrowserSource } from "./markdown.ts";
+
 export const WORKBENCH_HTML = `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -139,12 +141,41 @@ body { background: var(--bg); }
 .transcript { overflow: auto; padding: 1.25rem 8% 2rem; display: grid; align-content: start; gap: 1.1rem; }
 .empty-copy { color: var(--muted); text-align: center; padding: 4rem 1rem; }
 .msg { max-width: min(46rem, 100%); }
-.msg.is-user { justify-self: end; background: var(--bubble); border-radius: 1.1rem; padding: .75rem 1rem; }
-.msg.is-bot, .msg.is-peer { justify-self: start; line-height: 1.65; }
+.msg.is-user { justify-self: end; background: var(--bubble); border-radius: 1.1rem; padding: .75rem 1rem; white-space: pre-wrap; word-break: break-word; }
+.msg.is-bot, .msg.is-peer { justify-self: start; line-height: 1.65; min-width: 0; }
 .msg.is-peer { background: #1a2430; border-radius: 1.1rem; padding: .75rem 1rem; }
 .msg a { color: #9ecbff; }
-.msg code { font-family: ui-monospace, SFMono-Regular, monospace; background: #222; padding: .1rem .35rem; border-radius: .35rem; }
+.msg code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background: #222; padding: .1rem .35rem; border-radius: .35rem; font-size: .88em; }
 .msg .meta { color: var(--muted); font-size: .75rem; margin-bottom: .35rem; }
+.msg .md > :first-child { margin-top: 0; }
+.msg .md > :last-child { margin-bottom: 0; }
+.msg .md h1, .msg .md h2, .msg .md h3, .msg .md h4, .msg .md h5, .msg .md h6 {
+  margin: .95em 0 .4em; line-height: 1.3; font-weight: 650; letter-spacing: .01em;
+}
+.msg .md h1 { font-size: 1.32rem; }
+.msg .md h2 { font-size: 1.16rem; }
+.msg .md h3 { font-size: 1.04rem; }
+.msg .md h4, .msg .md h5, .msg .md h6 { font-size: 1rem; }
+.msg .md p { margin: .45em 0; }
+.msg .md ul, .msg .md ol { margin: .45em 0; padding-left: 1.35rem; }
+.msg .md li { margin: .18em 0; }
+.msg .md li.task { list-style: none; margin-left: -1.15rem; }
+.msg .md li.task input { margin-right: .35rem; }
+.msg .md pre {
+  margin: .65em 0; padding: .85rem 1rem; overflow: auto; max-width: 100%;
+  background: #161616; border: 1px solid var(--line); border-radius: .8rem;
+  font-size: .82rem; line-height: 1.5;
+}
+.msg .md pre code { background: none; padding: 0; font-size: inherit; }
+.msg .md blockquote {
+  margin: .6em 0; padding: .1rem 0 .1rem .9rem;
+  border-left: 3px solid var(--accent); color: var(--muted);
+}
+.msg .md hr { border: 0; border-top: 1px solid var(--line); margin: .9em 0; }
+.msg .md table { border-collapse: collapse; margin: .6em 0; width: max-content; max-width: 100%; display: block; overflow-x: auto; }
+.msg .md th, .msg .md td { border: 1px solid var(--line); padding: .35rem .65rem; }
+.msg .md th { background: #1a1a1a; font-weight: 650; }
+.msg .md del { color: var(--muted); }
 .msg.is-pending { color: var(--muted); }
 .thinking { display: flex; gap: .28rem; align-items: center; height: 1.4rem; }
 .thinking i {
@@ -179,7 +210,7 @@ body { background: var(--bg); }
 }
 `;
 
-export const WORKBENCH_JS = `
+const WORKBENCH_JS_TEMPLATE = `
 const TOKEN_KEY = "voxloom.workbench.token";
 const loginVeil = document.querySelector("#login-veil");
 const loginForm = document.querySelector("#login-form");
@@ -222,12 +253,7 @@ function hue(id) {
 }
 function avatarStyle(id) { return "background: hsl(" + hue(id) + " 62% 62%)"; }
 function mark(name) { return esc(String(name || "·").slice(0, 1)); }
-function renderMarkdown(text) {
-  return esc(text)
-    .replace(/\\*\\*([^*]+)\\*\\*/g, "<strong>$1</strong>")
-    .replace(/\\[([^\\]]+)\\]\\((https?:[^)]+)\\)/g, '<a href="$2" target="_blank" rel="noreferrer">$1</a>')
-    .replace(/\\n/g, "<br>");
-}
+/*WORKBENCH_MARKDOWN*/
 function storeToken(value) {
   if (value) window.localStorage.setItem(TOKEN_KEY, value);
   else window.localStorage.removeItem(TOKEN_KEY);
@@ -359,11 +385,12 @@ function renderTranscript() {
         : esc(message.actorDisplayName || agent.displayName));
     return '<article class="msg ' + klass + '">' +
       (meta ? '<div class="meta">' + meta + '</div>' : "") +
-      '<div>' + (mine ? esc(message.text) : renderMarkdown(message.text)) + '</div></article>';
+      '<div' + (mine ? "" : ' class="md"') + '>' +
+      (mine ? esc(message.text) : renderMarkdown(message.text)) + '</div></article>';
   });
   if (state.stream && hasVisibleAnswer(state.stream.content)) {
     rows.push('<article class="msg is-bot"><div class="meta">' +
-      esc(agent.displayName) + '</div><div>' + renderMarkdown(state.stream.content) + '</div></article>');
+      esc(agent.displayName) + '</div><div class="md">' + renderMarkdown(state.stream.content) + '</div></article>');
   } else if (busy) {
     rows.push(thinkingMarkup(agent.displayName, label));
   }
@@ -583,3 +610,8 @@ state.token = captureTokenFromUrl();
 if (state.token) boot().catch(function() { state.token = ""; storeToken(""); showLogin("访问令牌无效或已失效，请重新输入。"); });
 else showLogin();
 `;
+
+export const WORKBENCH_JS = WORKBENCH_JS_TEMPLATE.replace(
+  "/*WORKBENCH_MARKDOWN*/",
+  workbenchMarkdownBrowserSource(),
+);

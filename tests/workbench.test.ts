@@ -197,6 +197,10 @@ test("workbench HTTP opens an agent thread and accepts a message", async () => {
     const scriptText = await script.text();
     expect(() => new Function(scriptText)).not.toThrow();
     expect(scriptText).toContain("正在思考");
+    expect(scriptText).toContain("function renderWorkbenchMarkdown");
+    expect(scriptText).toContain('class="md"');
+    const css = await fetch(`${origin}/assets/workbench.css`);
+    expect((await css.text())).toContain(".msg .md pre");
     const session = await fetch(`${origin}/api/workbench/v1/session`, {
       headers: { authorization: headers.authorization },
     });
