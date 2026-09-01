@@ -628,6 +628,151 @@ test("conversation commands and legacy group aliases address the same installati
   expect(JSON.parse(unbound.stdout).enabled).toBe(false);
 });
 
+test("configures dream schedules and reads the dream journal from the CLI", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "voxloom-cli-dream-"));
+  roots.push(dataDir);
+  const registry = Registry.open(resolvePaths(dataDir).registryDb);
+  registry.createConnection({
+    connectionId: "dream-c",
+    displayName: "D",
+    clientId: "dream-app",
+    robotCode: "dream-robot",
+    secretRef: "dingtalk/dream-c",
+    secretGeneration: 1,
+  });
+  registry.discover({
+    provider: "dingtalk",
+    connectionId: "dream-c",
+    conversationId: "dream-group",
+    conversationKind: "group",
+    displayName: "Dream Group",
+    seenAt: 1,
+  });
+  registry.close();
+
+  const invalidAgent = await runCli([
+    "--data-dir", dataDir,
+    "agent", "add",
+    "--name", "Dreamer",
+    "--model", "fixture:model",
+    "--instructions", "Answer.",
+    "--dream-time", "25:99",
+    "--json",
+  ]);
+  expect(invalidAgent.code).not.toBe(0);
+  expect(invalidAgent.stderr).toContain("--dream-time");
+
+  const agentResult = await runCli([
+    "--data-dir", dataDir,
+    "agent", "add",
+    "--name", "Dreamer",
+    "--model", "fixture:model",
+    "--instructions", "Answer.",
+    "--dream-time", "03:30",
+    "--json",
+  ]);
+  expect(agentResult.code).toBe(0);
+  const agent = JSON.parse(agentResult.stdout) as {
+    agentId: string;
+    revision: number;
+    dreamTime: string | null;
+  };
+  expect(agent.dreamTime).toBe("03:30");
+
+  const cleared = await runCli([
+    "--data-dir", dataDir,
+    "agent", "update",
+    "--agent", agent.agentId,
+    "--expected-revision", String(agent.revision),
+    "--dream-time", "none",
+    "--json",
+  ]);
+  expect(JSON.parse(cleared.stdout).dreamTime).toBeNull();
+
+  const boundResult = await runCli([
+    "--data-dir", dataDir,
+    "conversation", "bind",
+    "--connection", "dream-c",
+    "--conversation", "dream-group",
+    "--agent", agent.agentId,
+    "--dream-time", "none",
+    "--json",
+  ]);
+  expect(boundResult.code).toBe(0);
+  const bound = JSON.parse(boundResult.stdout) as {
+    installationId: string;
+    workspaceId: string;
+    revision: number;
+    dreamTimeOverride: string | null;
+  };
+  expect(bound.dreamTimeOverride).toBe("none");
+
+  const rebound = await runCli([
+    "--data-dir", dataDir,
+    "installation", "rebind",
+    "--installation", bound.installationId,
+    "--agent", agent.agentId,
+    "--expected-revision", String(bound.revision),
+    "--dream-time", "07:15",
+    "--json",
+  ]);
+  expect(JSON.parse(rebound.stdout).dreamTimeOverride).toBe("07:15");
+  const reboundRevision = JSON.parse(rebound.stdout).revision as number;
+
+  const inherited = await runCli([
+    "--data-dir", dataDir,
+    "installation", "rebind",
+    "--installation", bound.installationId,
+    "--agent", agent.agentId,
+    "--expected-revision", String(reboundRevision),
+    "--dream-time", "inherit",
+    "--json",
+  ]);
+  expect(JSON.parse(inherited.stdout).dreamTimeOverride).toBeNull();
+
+  const workspaces = new WorkspaceManager(resolvePaths(dataDir).workspacesDir);
+  workspaces.open({
+    workspaceId: bound.workspaceId,
+    installationId: bound.installationId,
+  }).recordDreamOutcome({
+    journal: {
+      dreamDay: "2026-09-01",
+      status: "completed",
+      rangeStartAt: 1,
+      rangeEndAt: 9,
+      messageCount: 4,
+      chunkCount: 1,
+      summary: "沉淀了部署要点",
+      entryCount: 2,
+      runtimeRunIds: ["run-dream"],
+      errorText: "",
+    },
+    cursor: { recordedAt: 9, messageId: "msg-9" },
+    now: 10,
+  });
+  workspaces.close();
+
+  const journalResult = await runCli([
+    "--data-dir", dataDir,
+    "dream", "journal",
+    "--installation", bound.installationId,
+    "--json",
+  ]);
+  expect(journalResult.code).toBe(0);
+  expect(JSON.parse(journalResult.stdout)).toMatchObject({
+    installationId: bound.installationId,
+    dreamState: { lastDreamDay: "2026-09-01" },
+    journal: [{ dreamDay: "2026-09-01", status: "completed", entryCount: 2 }],
+  });
+
+  const missingInstallation = await runCli([
+    "--data-dir", dataDir,
+    "dream", "journal",
+    "--json",
+  ]);
+  expect(missingInstallation.code).not.toBe(0);
+});
+
 test("registers a coding workspace and manages a retained installation lifecycle", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "voxloom-cli-installation-"));
   const codeRoot = mkdtempSync(join(tmpdir(), "voxloom-cli-code-"));

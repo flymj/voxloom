@@ -310,6 +310,124 @@ describe("registry", () => {
     raw.close();
   });
 
+  test("migrates a v10 registry and persists dream schedule fields", () => {
+    const root = mkdtempSync(join(tmpdir(), "voxloom-registry-v10-"));
+    roots.push(root);
+    const path = join(root, "registry.sqlite");
+    const legacy = new Database(path, { create: true, strict: true });
+    legacy.exec(`
+      CREATE TABLE schema_meta(
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+        version INTEGER NOT NULL
+      );
+      INSERT INTO schema_meta(singleton,version) VALUES(1,10);
+      CREATE TABLE agents(
+        agent_id TEXT PRIMARY KEY,
+        display_name TEXT NOT NULL,
+        instructions TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        capability_packs TEXT NOT NULL,
+        limits_json TEXT NOT NULL,
+        enabled INTEGER NOT NULL,
+        revision INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      INSERT INTO agents VALUES(
+        '00000000-0000-4000-8000-000000000010',
+        'Legacy v10','Answer.','fixture:model','["assistant"]',
+        '{"maxConcurrentTasks":null,"maxChildAgentsPerTask":null,"maxTaskRuntimeSeconds":null,"maxChildRuntimeSeconds":null,"maxToolCallsPerTask":null}',
+        1,2,1,2
+      );
+      CREATE TABLE agent_revisions(
+        agent_id TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        display_name TEXT NOT NULL,
+        instructions TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        capability_packs TEXT NOT NULL,
+        limits_json TEXT NOT NULL,
+        enabled INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY(agent_id, revision)
+      );
+      INSERT INTO agent_revisions VALUES(
+        '00000000-0000-4000-8000-000000000010',2,
+        'Legacy v10','Answer.','fixture:model','["assistant"]',
+        '{"maxConcurrentTasks":null,"maxChildAgentsPerTask":null,"maxTaskRuntimeSeconds":null,"maxChildRuntimeSeconds":null,"maxToolCallsPerTask":null}',
+        1,2
+      );
+      CREATE TABLE installations(
+        installation_id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL UNIQUE,
+        provider TEXT NOT NULL,
+        connection_id TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'active',
+        agent_revision_policy TEXT NOT NULL DEFAULT 'follow_latest',
+        pinned_agent_revision INTEGER,
+        coding_workspace_id TEXT,
+        enabled INTEGER NOT NULL,
+        revision INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        UNIQUE(provider, connection_id, conversation_id)
+      );
+      INSERT INTO installations VALUES(
+        'legacy-inst','legacy-ws','dingtalk','c1','g1',
+        '00000000-0000-4000-8000-000000000010',
+        'active','follow_latest',NULL,NULL,1,3,1,2
+      );
+    `);
+    legacy.close();
+
+    const registry = Registry.open(path);
+    registries.push(registry);
+
+    const migratedAgent = registry.getAgent("00000000-0000-4000-8000-000000000010");
+    expect(migratedAgent).toMatchObject({
+      displayName: "Legacy v10",
+      revision: 2,
+      dreamTime: null,
+    });
+    expect(
+      registry.getAgentRevision("00000000-0000-4000-8000-000000000010", 2),
+    ).toMatchObject({ dreamTime: null });
+    expect(registry.getInstallation("legacy-inst")).toMatchObject({
+      installationId: "legacy-inst",
+      workspaceId: "legacy-ws",
+      revision: 3,
+      dreamTimeOverride: null,
+    });
+
+    const scheduled = registry.updateAgent(
+      migratedAgent!.agentId,
+      migratedAgent!.revision,
+      { dreamTime: "03:30" },
+    );
+    expect(scheduled.dreamTime).toBe("03:30");
+    expect(
+      registry.getAgentRevision(scheduled.agentId, scheduled.revision),
+    ).toMatchObject({ dreamTime: "03:30" });
+
+    const overridden = registry.rebindInstallation(
+      "legacy-inst",
+      scheduled.agentId,
+      3,
+      { dreamTimeOverride: "none" },
+    );
+    expect(overridden.dreamTimeOverride).toBe("none");
+    expect(() =>
+      registry.rebindInstallation("legacy-inst", scheduled.agentId, overridden.revision, {
+        dreamTimeOverride: "25:00",
+      }),
+    ).toThrow();
+    expect(() =>
+      registry.updateAgent(scheduled.agentId, scheduled.revision, { dreamTime: "9:5" }),
+    ).toThrow();
+  });
+
   test("deduplicates one transport event transactionally", () => {
     const registry = createRegistry();
 

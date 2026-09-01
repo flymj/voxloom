@@ -97,6 +97,30 @@ export class DynamicKnowledgeService {
     });
   }
 
+  ingestDistilled(input: {
+    sourceRuntimeRunId: string;
+    title: string;
+    content: string;
+    createdAt: number;
+  }): DynamicKnowledgeCandidate {
+    const title = bounded(input.title, "dynamic title", 120);
+    const content = bounded(input.content, "dynamic content", 64_000);
+    const candidate = this.store.createDynamicCandidate({
+      candidateId: crypto.randomUUID(),
+      sourceRuntimeRunId: bounded(input.sourceRuntimeRunId, "source Runtime run", 512),
+      title,
+      content,
+      createdAt: input.createdAt,
+    });
+    if (candidate.status !== "pending") return candidate;
+    return this.store.activateDynamicCandidate({
+      candidateId: candidate.candidateId,
+      expectedRevision: candidate.revision,
+      terms: tokenize(`${candidate.title}\n${candidate.content}`),
+      activatedAt: input.createdAt,
+    });
+  }
+
   edit(
     candidateId: string,
     expectedRevision: number,

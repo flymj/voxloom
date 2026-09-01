@@ -437,3 +437,78 @@ test("mutates installation knowledge through revision-checked shared operations"
     value.registry.close();
   }
 });
+
+test("administers dream schedules and exposes the per-installation dream journal", () => {
+  const value = fixture();
+  try {
+    const agent = value.service.createAgent({
+      displayName: "Dreamer",
+      instructions: "Answer.",
+      modelId: "fixture:model",
+      dreamTime: "03:30",
+    });
+    expect(agent.dreamTime).toBe("03:30");
+    value.registry.createConnection({
+      connectionId: "dream-channel",
+      displayName: "DingTalk",
+      clientId: "dream-client",
+      robotCode: "dream-robot",
+      secretRef: "dingtalk/dream-channel",
+      secretGeneration: 1,
+    });
+    value.registry.discover({
+      provider: "dingtalk",
+      connectionId: "dream-channel",
+      conversationId: "dream-group",
+      conversationKind: "group",
+      displayName: "dream-group",
+      seenAt: 1,
+    });
+
+    const installation = value.service.bindInstallation({
+      connectionId: "dream-channel",
+      conversationId: "dream-group",
+      agentId: agent.agentId,
+      agentRevisionPolicy: "follow_latest",
+      pinnedAgentRevision: null,
+      codingWorkspaceId: null,
+      dreamTimeOverride: "none",
+      expectedRevision: null,
+    });
+    expect(installation.dreamTimeOverride).toBe("none");
+
+    const rebound = value.service.rebindInstallation({
+      installationId: installation.installationId,
+      agentId: agent.agentId,
+      expectedRevision: installation.revision,
+      dreamTimeOverride: "07:30",
+    });
+    expect(rebound.dreamTimeOverride).toBe("07:30");
+
+    value.workspaces.open(rebound).recordDreamOutcome({
+      journal: {
+        dreamDay: "2026-09-01",
+        status: "completed",
+        rangeStartAt: 1,
+        rangeEndAt: 9,
+        messageCount: 4,
+        chunkCount: 1,
+        summary: "沉淀了部署要点",
+        entryCount: 2,
+        runtimeRunIds: ["run-dream"],
+        errorText: "",
+      },
+      cursor: { recordedAt: 9, messageId: "msg-9" },
+      now: 10,
+    });
+    expect(value.service.dreamJournal(rebound.installationId)).toMatchObject({
+      installationId: rebound.installationId,
+      dreamState: { lastDreamDay: "2026-09-01" },
+      journal: [{ dreamDay: "2026-09-01", status: "completed", entryCount: 2 }],
+    });
+    expect(() => value.service.dreamJournal(crypto.randomUUID())).toThrow();
+  } finally {
+    value.workspaces.close();
+    value.registry.close();
+  }
+});

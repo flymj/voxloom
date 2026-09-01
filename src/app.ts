@@ -18,6 +18,8 @@ import { TaskRunner } from "./coding/task-runner.ts";
 import { CodingTaskExecutorRouter } from "./coding/executor-router.ts";
 import { IntegrationCoordinator } from "./coding/integration-coordinator.ts";
 import { CodingNotificationScheduler } from "./coding/notification-service.ts";
+import { DreamScheduler } from "./dream/dream-scheduler.ts";
+import { DreamService } from "./dream/dream-service.ts";
 import { RuntimeHost } from "./runtime/runtime-host.ts";
 import type { CodingRuntimePort } from "./runtime/coding-task-runtime.ts";
 import { AerieCodingRuntime } from "./aerie/aerie-coding-runtime.ts";
@@ -293,6 +295,7 @@ export class AppHost {
   readonly #notificationScheduler: CodingNotificationScheduler;
   readonly #automationScheduler: AutomationScheduler;
   readonly #announcementScheduler: AnnouncementScheduler;
+  readonly #dreamScheduler: DreamScheduler;
   readonly #channels: ChannelRouter;
   readonly #connectionIds: string[];
   readonly #healthTimer: ReturnType<typeof setInterval> | null;
@@ -308,6 +311,7 @@ export class AppHost {
     notificationScheduler: CodingNotificationScheduler;
     automationScheduler: AutomationScheduler;
     announcementScheduler: AnnouncementScheduler;
+    dreamScheduler: DreamScheduler;
     channels: ChannelRouter;
     connectionIds: string[];
     readiness: AppReadiness;
@@ -322,6 +326,7 @@ export class AppHost {
     this.#notificationScheduler = options.notificationScheduler;
     this.#automationScheduler = options.automationScheduler;
     this.#announcementScheduler = options.announcementScheduler;
+    this.#dreamScheduler = options.dreamScheduler;
     this.#channels = options.channels;
     this.#connectionIds = options.connectionIds;
     this.#healthTimer = options.healthTimer ?? null;
@@ -338,6 +343,7 @@ export class AppHost {
     let notificationScheduler: CodingNotificationScheduler | null = null;
     let automationScheduler: AutomationScheduler | null = null;
     let announcementScheduler: AnnouncementScheduler | null = null;
+    let dreamScheduler: DreamScheduler | null = null;
     let channels: ChannelRouter | null = null;
     let connectionIds: string[] = [];
     let healthTimer: ReturnType<typeof setInterval> | null = null;
@@ -513,6 +519,11 @@ export class AppHost {
         maxAttempts: 5,
         knownSecrets,
       });
+      dreamScheduler = new DreamScheduler({
+        registry,
+        workspaces,
+        service: new DreamService({ registry, workspaces, runtime }),
+      });
       const connections = registry.listConnections().filter((item) => item.enabled);
       connectionIds = connections.map((item) => item.connectionId);
       const adapter = channels;
@@ -577,6 +588,7 @@ export class AppHost {
       notificationScheduler.start();
       automationScheduler.start();
       announcementScheduler.start();
+      dreamScheduler.start();
       return new AppHost({
         registry,
         runtime,
@@ -585,6 +597,7 @@ export class AppHost {
         notificationScheduler,
         automationScheduler,
         announcementScheduler,
+        dreamScheduler,
         channels: adapter,
         connectionIds,
         readiness,
@@ -600,6 +613,7 @@ export class AppHost {
       if (notificationScheduler !== null) await notificationScheduler.stop();
       if (automationScheduler !== null) await automationScheduler.stop();
       if (announcementScheduler !== null) await announcementScheduler.stop();
+      if (dreamScheduler !== null) await dreamScheduler.stop();
       if (channels !== null) {
         await Promise.allSettled(
           connectionIds.map((connectionId) => channels!.disconnect(connectionId)),
@@ -622,6 +636,7 @@ export class AppHost {
     await this.#notificationScheduler.stop();
     await this.#automationScheduler.stop();
     await this.#announcementScheduler.stop();
+    await this.#dreamScheduler.stop();
     await Promise.allSettled(
       this.#connectionIds.map((connectionId) =>
         this.#channels.disconnect(connectionId),

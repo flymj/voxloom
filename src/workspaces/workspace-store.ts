@@ -44,7 +44,7 @@ import type { DomainEventEnvelope, EventProjector } from "../events/domain-event
 import { ensureIntakeProjectionSchema } from "../intake/intake-events.ts";
 import { ensureCodingTaskV2Schema } from "./coding-task-v2-schema.ts";
 
-export const WORKSPACE_SCHEMA_VERSION = 15;
+export const WORKSPACE_SCHEMA_VERSION = 16;
 export const MESSAGE_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
 const COUNTABLE_TABLES = new Set([
   "workspace_meta",
@@ -55,6 +55,7 @@ const COUNTABLE_TABLES = new Set([
   "knowledge_queries",
   "dynamic_candidates",
   "dynamic_terms",
+  "dream_journal",
   "coding_tasks",
   "coding_task_runs",
   "coding_task_events",
@@ -342,6 +343,48 @@ export interface FeedbackEventRecord extends ResponseFeedbackRecord {
   commentDigest: string | null;
   occurredAt: number;
   recordedAt: number;
+}
+
+export interface DreamState {
+  lastDreamDay: string;
+  cursorRecordedAt: number;
+  cursorMessageId: string;
+}
+
+export interface DreamJournalRecord {
+  dreamId: string;
+  dreamDay: string;
+  status: "completed" | "skipped_empty" | "failed";
+  rangeStartAt: number;
+  rangeEndAt: number;
+  messageCount: number;
+  chunkCount: number;
+  summary: string;
+  entryCount: number;
+  runtimeRunIds: string[];
+  errorText: string;
+  createdAt: number;
+}
+
+interface DreamStateRow {
+  last_dream_day: string;
+  cursor_recorded_at: number;
+  cursor_message_id: string;
+}
+
+interface DreamJournalRow {
+  dream_id: string;
+  dream_day: string;
+  status: DreamJournalRecord["status"];
+  range_start_at: number;
+  range_end_at: number;
+  message_count: number;
+  chunk_count: number;
+  summary: string;
+  entry_count: number;
+  runtime_run_ids_json: string;
+  error_text: string;
+  created_at: number;
 }
 
 interface DynamicCandidateRow {
@@ -833,6 +876,27 @@ export class WorkspaceStore {
             updated_at INTEGER NOT NULL,
             PRIMARY KEY(response_id,actor_id)
           );
+          CREATE TABLE IF NOT EXISTS dream_journal(
+            dream_id TEXT PRIMARY KEY,
+            dream_day TEXT NOT NULL UNIQUE,
+            status TEXT NOT NULL CHECK(status IN ('completed','skipped_empty','failed')),
+            range_start_at INTEGER NOT NULL,
+            range_end_at INTEGER NOT NULL,
+            message_count INTEGER NOT NULL,
+            chunk_count INTEGER NOT NULL,
+            summary TEXT NOT NULL,
+            entry_count INTEGER NOT NULL,
+            runtime_run_ids_json TEXT NOT NULL,
+            error_text TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL
+          );
+          CREATE TABLE IF NOT EXISTS dream_state(
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+            last_dream_day TEXT NOT NULL DEFAULT '',
+            cursor_recorded_at INTEGER NOT NULL DEFAULT 0,
+            cursor_message_id TEXT NOT NULL DEFAULT '',
+            updated_at INTEGER NOT NULL
+          );
         `);
         ensureDomainEventSchema(database);
         ensureIntakeProjectionSchema(database);
@@ -862,7 +926,7 @@ export class WorkspaceStore {
           return;
         }
         if (
-          ![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
+          ![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
           existing.workspace_id !== workspaceId ||
           existing.installation_id !== installationId
         ) {
@@ -1627,6 +1691,144 @@ export class WorkspaceStore {
         .run(now);
       return Number(changed.changes);
     }).immediate();
+  }
+
+  listConversationMessagesSince(cursor: {
+    recordedAt: number;
+    messageId: string;
+  }): ConversationMessageRecord[] {
+    this.#assertOpen();
+    return (
+      this.#database
+        .query(
+          `SELECT * FROM conversation_messages
+           WHERE recorded_at > ?1 OR (recorded_at = ?1 AND message_id > ?2)
+           ORDER BY recorded_at,
+             CASE direction WHEN 'inbound' THEN 0 ELSE 1 END,
+             message_id`,
+        )
+        .all(cursor.recordedAt, cursor.messageId) as ConversationMessageRow[]
+    ).map((row) => ({
+      messageId: row.message_id,
+      inboxId: row.inbox_id,
+      runtimeRunId: row.runtime_run_id,
+      direction: row.direction,
+      messageType: row.message_type,
+      actorId: row.actor_id,
+      actorDisplayName: row.actor_display_name,
+      text: row.text,
+      occurredAt: row.occurred_at,
+      recordedAt: row.recorded_at,
+      expiresAt: row.expires_at,
+    }));
+  }
+
+  getDreamState(): DreamState {
+    this.#assertOpen();
+    const row = this.#database
+      .query("SELECT * FROM dream_state WHERE singleton=1")
+      .get() as DreamStateRow | null;
+    if (row === null) {
+      return { lastDreamDay: "", cursorRecordedAt: 0, cursorMessageId: "" };
+    }
+    return {
+      lastDreamDay: row.last_dream_day,
+      cursorRecordedAt: row.cursor_recorded_at,
+      cursorMessageId: row.cursor_message_id,
+    };
+  }
+
+  recordDreamOutcome(input: {
+    journal: Omit<DreamJournalRecord, "dreamId" | "createdAt">;
+    cursor: { recordedAt: number; messageId: string } | null;
+    now: number;
+  }): DreamJournalRecord {
+    this.#assertOpen();
+    return this.#database.transaction(() => {
+      this.#database
+        .query(
+          `INSERT INTO dream_journal(
+             dream_id,dream_day,status,range_start_at,range_end_at,
+             message_count,chunk_count,summary,entry_count,
+             runtime_run_ids_json,error_text,created_at
+           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(dream_day) DO NOTHING`,
+        )
+        .run(
+          crypto.randomUUID(),
+          input.journal.dreamDay,
+          input.journal.status,
+          input.journal.rangeStartAt,
+          input.journal.rangeEndAt,
+          input.journal.messageCount,
+          input.journal.chunkCount,
+          input.journal.summary,
+          input.journal.entryCount,
+          JSON.stringify(input.journal.runtimeRunIds),
+          input.journal.errorText,
+          input.now,
+        );
+      const state = this.getDreamState();
+      const cursor = input.cursor ?? {
+        recordedAt: state.cursorRecordedAt,
+        messageId: state.cursorMessageId,
+      };
+      this.#database
+        .query(
+          `INSERT INTO dream_state(
+             singleton,last_dream_day,cursor_recorded_at,cursor_message_id,updated_at
+           ) VALUES(1,?,?,?,?)
+           ON CONFLICT(singleton) DO UPDATE SET
+             last_dream_day=excluded.last_dream_day,
+             cursor_recorded_at=excluded.cursor_recorded_at,
+             cursor_message_id=excluded.cursor_message_id,
+             updated_at=excluded.updated_at`,
+        )
+        .run(
+          input.journal.dreamDay,
+          cursor.recordedAt,
+          cursor.messageId,
+          input.now,
+        );
+      return this.getDreamJournal(input.journal.dreamDay)!;
+    }).immediate();
+  }
+
+  listDreamJournal(limit = 30): DreamJournalRecord[] {
+    this.#assertOpen();
+    if (!Number.isSafeInteger(limit) || limit < 1) {
+      throw new Error("dream journal limit is invalid");
+    }
+    return (
+      this.#database
+        .query("SELECT * FROM dream_journal ORDER BY dream_day DESC LIMIT ?")
+        .all(limit) as DreamJournalRow[]
+    ).map((row) => this.#dreamJournalFromRow(row));
+  }
+
+  getDreamJournal(dreamDay: string): DreamJournalRecord | null {
+    this.#assertOpen();
+    const row = this.#database
+      .query("SELECT * FROM dream_journal WHERE dream_day=?")
+      .get(dreamDay) as DreamJournalRow | null;
+    return row === null ? null : this.#dreamJournalFromRow(row);
+  }
+
+  #dreamJournalFromRow(row: DreamJournalRow): DreamJournalRecord {
+    return {
+      dreamId: row.dream_id,
+      dreamDay: row.dream_day,
+      status: row.status,
+      rangeStartAt: row.range_start_at,
+      rangeEndAt: row.range_end_at,
+      messageCount: row.message_count,
+      chunkCount: row.chunk_count,
+      summary: row.summary,
+      entryCount: row.entry_count,
+      runtimeRunIds: JSON.parse(row.runtime_run_ids_json) as string[],
+      errorText: row.error_text,
+      createdAt: row.created_at,
+    };
   }
 
   completedAssistantCount(): number {

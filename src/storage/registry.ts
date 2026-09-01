@@ -6,6 +6,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import {
   agentCreateSchema,
   channelEventSchema,
+  dreamTimeOverrideSchema,
   type AgentCreateInput,
   type AgentDefinition,
   type CardState,
@@ -40,7 +41,7 @@ import {
   type WorkspacePoolCreate,
 } from "../automation/model.ts";
 
-const SCHEMA_VERSION = 25;
+const SCHEMA_VERSION = 26;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS schema_meta(
   singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -55,6 +56,7 @@ CREATE TABLE IF NOT EXISTS agents(
   coding_execution_mode TEXT NOT NULL DEFAULT 'background',
   limits_json TEXT NOT NULL DEFAULT '{"maxConcurrentTasks":null,"maxChildAgentsPerTask":null,"maxTaskRuntimeSeconds":null,"maxChildRuntimeSeconds":null,"maxToolCallsPerTask":null}',
   knowloom_kb TEXT,
+  dream_time TEXT,
   enabled INTEGER NOT NULL,
   revision INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
@@ -70,6 +72,7 @@ CREATE TABLE IF NOT EXISTS agent_revisions(
   coding_execution_mode TEXT NOT NULL DEFAULT 'background',
   limits_json TEXT NOT NULL,
   knowloom_kb TEXT,
+  dream_time TEXT,
   enabled INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
   PRIMARY KEY(agent_id, revision)
@@ -214,6 +217,7 @@ CREATE TABLE IF NOT EXISTS installations(
   coding_workspace_id TEXT,
   knowloom_kb TEXT,
   reply_mode TEXT NOT NULL DEFAULT 'mention_only',
+  dream_time_override TEXT,
   enabled INTEGER NOT NULL,
   revision INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
@@ -500,6 +504,7 @@ export interface InstallationBindingOptions {
   agentRevisionPolicy?: ConversationInstallation["agentRevisionPolicy"];
   pinnedAgentRevision?: number | null;
   codingWorkspaceId?: string | null;
+  dreamTimeOverride?: string | null;
 }
 
 export interface InboxRecord {
@@ -645,6 +650,7 @@ interface AgentRow {
   coding_execution_mode: "background" | "foreground";
   limits_json: string;
   knowloom_kb: string | null;
+  dream_time: string | null;
   enabled: number;
   revision: number;
 }
@@ -774,6 +780,7 @@ interface InstallationRow {
   coding_workspace_id: string | null;
   knowloom_kb: string | null;
   reply_mode: string;
+  dream_time_override: string | null;
   enabled: number;
   revision: number;
 }
@@ -914,6 +921,7 @@ function agentFromRow(row: AgentRow): AgentDefinition {
     codingExecutionMode: row.coding_execution_mode,
     limits: JSON.parse(row.limits_json),
     knowloomKb: row.knowloom_kb ?? null,
+    dreamTime: row.dream_time ?? null,
   });
   return {
     agentId: row.agent_id,
@@ -1075,6 +1083,7 @@ function installationFromRow(row: InstallationRow): ConversationInstallation {
     codingWorkspaceId: row.coding_workspace_id,
     knowloomKb: row.knowloom_kb,
     replyMode: row.reply_mode === "adaptive" ? "adaptive" : "mention_only",
+    dreamTimeOverride: row.dream_time_override,
     enabled: row.state === "active" && row.enabled === 1,
     revision: row.revision,
   };
@@ -1654,6 +1663,12 @@ export class Registry {
           addColumnIfMissing(db, "connections", "coding_card_template_id", "TEXT");
           current = 25;
         }
+        if (current === 25) {
+          addColumnIfMissing(db, "agents", "dream_time", "TEXT");
+          addColumnIfMissing(db, "agent_revisions", "dream_time", "TEXT");
+          addColumnIfMissing(db, "installations", "dream_time_override", "TEXT");
+          current = 26;
+        }
         if (current !== version.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
         }
@@ -1692,7 +1707,7 @@ export class Registry {
     this.db.transaction(() => {
       this.db
         .query(
-          "INSERT INTO agents(agent_id,display_name,instructions,model_id,capability_packs,coding_execution_mode,limits_json,knowloom_kb,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,1,1,?,?)",
+          "INSERT INTO agents(agent_id,display_name,instructions,model_id,capability_packs,coding_execution_mode,limits_json,knowloom_kb,dream_time,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,1,1,?,?)",
         )
         .run(
           agentId,
@@ -1703,6 +1718,7 @@ export class Registry {
           parsed.codingExecutionMode,
           JSON.stringify(parsed.limits),
           parsed.knowloomKb,
+          parsed.dreamTime,
           now,
           now,
         );
@@ -1757,13 +1773,15 @@ export class Registry {
             : { ...current.limits, ...patch.limits },
         knowloomKb:
           patch.knowloomKb === undefined ? current.knowloomKb : patch.knowloomKb,
+        dreamTime:
+          patch.dreamTime === undefined ? current.dreamTime : patch.dreamTime,
       });
       const now = Date.now();
       const changed = this.db
         .query(
           `UPDATE agents
            SET display_name=?,instructions=?,model_id=?,capability_packs=?,coding_execution_mode=?,limits_json=?,
-               knowloom_kb=?,revision=revision+1,updated_at=?
+               knowloom_kb=?,dream_time=?,revision=revision+1,updated_at=?
            WHERE agent_id=? AND revision=?`,
         )
         .run(
@@ -1774,6 +1792,7 @@ export class Registry {
           parsed.codingExecutionMode,
           JSON.stringify(parsed.limits),
           parsed.knowloomKb,
+          parsed.dreamTime,
           now,
           agentId,
           expectedRevision,
@@ -1811,10 +1830,10 @@ export class Registry {
       .query(
         `INSERT INTO agent_revisions(
            agent_id,revision,display_name,instructions,model_id,
-           capability_packs,coding_execution_mode,limits_json,knowloom_kb,enabled,created_at
+           capability_packs,coding_execution_mode,limits_json,knowloom_kb,dream_time,enabled,created_at
          )
          SELECT agent_id,revision,display_name,instructions,model_id,
-                capability_packs,coding_execution_mode,limits_json,knowloom_kb,enabled,?
+                capability_packs,coding_execution_mode,limits_json,knowloom_kb,dream_time,enabled,?
          FROM agents WHERE agent_id=?`,
       )
       .run(createdAt, agentId);
@@ -3016,8 +3035,8 @@ export class Registry {
             `INSERT INTO installations(
                installation_id,workspace_id,provider,connection_id,conversation_id,
                agent_id,state,agent_revision_policy,pinned_agent_revision,
-               coding_workspace_id,enabled,revision,created_at,updated_at
-             ) VALUES(?,?,?,?,?,?,'active',?,?,?,1,1,?,?)`,
+               coding_workspace_id,dream_time_override,enabled,revision,created_at,updated_at
+             ) VALUES(?,?,?,?,?,?,'active',?,?,?,?,1,1,?,?)`,
           )
           .run(
             installationId,
@@ -3029,6 +3048,7 @@ export class Registry {
             binding.agentRevisionPolicy,
             binding.pinnedAgentRevision,
             binding.codingWorkspaceId,
+            binding.dreamTimeOverride,
             now,
             now,
           );
@@ -3041,7 +3061,7 @@ export class Registry {
           .query(
             `UPDATE installations
              SET agent_id=?,state='active',agent_revision_policy=?,
-                 pinned_agent_revision=?,coding_workspace_id=?,enabled=1,
+                 pinned_agent_revision=?,coding_workspace_id=?,dream_time_override=?,enabled=1,
                  revision=revision+1,updated_at=?
              WHERE installation_id=? AND revision=?`,
           )
@@ -3050,6 +3070,7 @@ export class Registry {
             binding.agentRevisionPolicy,
             binding.pinnedAgentRevision,
             binding.codingWorkspaceId,
+            binding.dreamTimeOverride,
             now,
             installationId,
             expectedRevision,
@@ -3161,6 +3182,10 @@ export class Registry {
           options.codingWorkspaceId === undefined
             ? current.codingWorkspaceId
             : options.codingWorkspaceId,
+        dreamTimeOverride:
+          options.dreamTimeOverride === undefined
+            ? current.dreamTimeOverride
+            : options.dreamTimeOverride,
       };
       if (
         options.agentRevisionPolicy === undefined &&
@@ -3175,7 +3200,7 @@ export class Registry {
         .query(
           `UPDATE installations
            SET agent_id=?,state='active',agent_revision_policy=?,
-               pinned_agent_revision=?,coding_workspace_id=?,enabled=1,
+               pinned_agent_revision=?,coding_workspace_id=?,dream_time_override=?,enabled=1,
                revision=revision+1,updated_at=?
            WHERE installation_id=? AND revision=?`,
         )
@@ -3184,6 +3209,7 @@ export class Registry {
           binding.agentRevisionPolicy,
           binding.pinnedAgentRevision,
           binding.codingWorkspaceId,
+          binding.dreamTimeOverride,
           Date.now(),
           installationId,
           expectedRevision,
@@ -4998,10 +5024,14 @@ export class Registry {
         throw new Error("active coding workspace not found");
       }
     }
+    const dreamTimeOverride = dreamTimeOverrideSchema.parse(
+      options.dreamTimeOverride ?? null,
+    );
     return {
       agentRevisionPolicy,
       pinnedAgentRevision,
       codingWorkspaceId,
+      dreamTimeOverride,
     };
   }
 

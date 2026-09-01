@@ -42,6 +42,13 @@ const agentCapabilitiesSchema = z
   })
   .default(["assistant"]);
 
+export const dreamTimeSchema = z
+  .string()
+  .regex(/^([01]\d|2[0-3]):[0-5]\d$/, "dream time must be HH:mm");
+export const dreamTimeOverrideSchema = dreamTimeSchema
+  .or(z.literal("none"))
+  .nullable();
+
 export const agentCreateSchema = z
   .object({
     displayName: z.string().trim().min(1).max(120),
@@ -54,6 +61,7 @@ export const agentCreateSchema = z
     // knowledge source rides its definition (and revision snapshots), so
     // every conversation bound to this Agent searches the same KB.
     knowloomKb: z.string().trim().min(1).max(512).nullable().default(null),
+    dreamTime: dreamTimeSchema.nullable().default(null),
   })
   .strict();
 
@@ -147,6 +155,7 @@ export interface ConversationInstallation {
   // definition; the column stays for migration provenance only.
   knowloomKb: string | null;
   replyMode: "mention_only" | "adaptive";
+  dreamTimeOverride: string | null;
   enabled: boolean;
   revision: number;
 }
