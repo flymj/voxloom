@@ -1710,6 +1710,7 @@ export class WorkspaceStore {
         .all(cursor.recordedAt, cursor.messageId) as ConversationMessageRow[]
     ).map((row) => ({
       messageId: row.message_id,
+      retentionKey: row.retention_key,
       inboxId: row.inbox_id,
       runtimeRunId: row.runtime_run_id,
       direction: row.direction,

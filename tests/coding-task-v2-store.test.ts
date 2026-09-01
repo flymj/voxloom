@@ -342,7 +342,7 @@ test("backfills legacy partial rows without preserving partial as lifecycle", ()
     "SELECT sql FROM sqlite_master WHERE type='table' AND name='coding_tasks'",
   ).get() as { sql: string };
   expect(legacyTaskSql.sql).not.toContain("'partial'");
-  expect(reopened.identity().schemaVersion).toBe(15);
+  expect(reopened.identity().schemaVersion).toBe(16);
   schema.close();
   reopened.close();
 });
@@ -414,7 +414,7 @@ test("upgrades the v11 delivery shape and terminal constraint without losing del
     ...value.identity,
     now: () => 200,
   });
-  expect(reopened.identity().schemaVersion).toBe(15);
+  expect(reopened.identity().schemaVersion).toBe(16);
   expect(reopened.getCodingTaskDelivery(bundle.acceptanceDelivery.deliveryId))
     .toEqual(bundle.acceptanceDelivery);
   expect(reopened.listPendingCodingDeliveryScheduleIntents()).toEqual([{

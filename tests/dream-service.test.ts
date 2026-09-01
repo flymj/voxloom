@@ -258,6 +258,7 @@ test("chunkTranscript never splits a message and truncates oversized text", () =
   const messages = [
     {
       messageId: "m1",
+      retentionKey: null,
       inboxId: null,
       runtimeRunId: null,
       direction: "inbound" as const,
