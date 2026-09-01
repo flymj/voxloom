@@ -1,4 +1,4 @@
-import { intentResolution, llmGateway } from "@aerie/agent-core";
+import { llmGateway } from "@aerie/agent-core";
 import {
   existsSync,
   mkdirSync,
@@ -428,7 +428,7 @@ export function inspectCodingTaskDiagnostics(
     deadLetterDeliveries: diagnosticIds(deadLetterDeliveries),
   };
   const issues: string[] = [];
-  if (diagnostics.registrySchemaVersion !== 25) {
+  if (diagnostics.registrySchemaVersion !== 26) {
     issues.push(
       `unexpected Registry schema ${diagnostics.registrySchemaVersion}`,
     );
@@ -727,82 +727,8 @@ class DoctorChannel implements ChannelAdapter {
   }
 }
 
-function modelDecision(): Record<string, unknown> {
-  return {
-    schema_version: "flyclaw.intent.model-decision.v1",
-    status: "resolved",
-    goal: {
-      goal: "Answer the question.",
-      original_language_summary: "回答问题",
-      constraints: [],
-      requested_output: "brief response",
-      referenced_turn_refs: [],
-      referenced_resource_refs: [],
-      grounding_scope: {},
-    },
-    capability_requirements: [],
-    path: {
-      revision: 1,
-      hypotheses: [],
-      steps: [
-        {
-          step_id: "respond",
-          purpose: "answer directly",
-          capability_requirement_ids: [],
-          expected_observations: [],
-          evidence_goal_ids: [],
-          adaptable: true,
-        },
-      ],
-      stop_conditions: [
-        {
-          condition_id: "answered",
-          kind: "goal_satisfied",
-          description: "Answered.",
-        },
-      ],
-      clarification_points: [],
-    },
-    evidence_requirements: [],
-    requested_effects: [],
-    clarification: { required: false, question: "", reason_code: "" },
-    confidence: 0.99,
-  };
-}
-
 function scriptedTurnSet(answer: string): llmGateway.ModelStreamEvent[][] {
-  const decision = modelDecision();
-  const digest = intentResolution.digestJson(
-    intentResolution.dumpModelIntentDecision(
-      intentResolution.makeModelIntentDecision(decision),
-    ),
-  );
   return [
-    [
-      { kind: "model.request.started", payload: { request_id: "intent" } },
-      {
-        kind: "model.content.delta",
-        payload: { delta: JSON.stringify(decision) },
-      },
-      { kind: "model.stop", payload: { reason: "stop" } },
-    ],
-    [
-      { kind: "model.request.started", payload: { request_id: "coverage" } },
-      {
-        kind: "model.content.delta",
-        payload: {
-          delta: JSON.stringify({
-            schema_version: "flyclaw.intent.model-coverage-review.v1",
-            reviewed_resolution_digest: digest,
-            verdict: "complete",
-            omissions: [],
-            clarification_question: "",
-            confidence: 0.99,
-          }),
-        },
-      },
-      { kind: "model.stop", payload: { reason: "stop" } },
-    ],
     [
       { kind: "model.request.started", payload: { request_id: "answer" } },
       { kind: "model.content.delta", payload: { delta: answer } },

@@ -106,6 +106,10 @@ const codingWorkspaceCreateSchema = z.object({
   displayName: z.string().trim().min(1).max(200),
   rootPath: z.string().trim().min(1).max(4_096),
 }).strict();
+const dreamTimeOverrideFieldSchema = z
+  .string()
+  .regex(/^(([01]\d|2[0-3]):[0-5]\d|none)$/u)
+  .nullable();
 const bindSchema = z.object({
   connectionId: z.string().min(1).max(512),
   conversationId: z.string().min(1).max(512),
@@ -113,6 +117,7 @@ const bindSchema = z.object({
   agentRevisionPolicy: z.enum(["follow_latest", "pinned"]),
   pinnedAgentRevision: z.number().int().positive().nullable(),
   codingWorkspaceId: z.string().uuid().nullable(),
+  dreamTimeOverride: dreamTimeOverrideFieldSchema.default(null),
   expectedRevision: z.number().int().positive().nullable(),
 }).strict();
 const rebindSchema = z.object({
@@ -121,6 +126,7 @@ const rebindSchema = z.object({
   agentRevisionPolicy: z.enum(["follow_latest", "pinned"]),
   pinnedAgentRevision: z.number().int().positive().nullable(),
   codingWorkspaceId: z.string().uuid().nullable(),
+  dreamTimeOverride: dreamTimeOverrideFieldSchema.optional(),
 }).strict();
 const revisionSchema = z.object({
   expectedRevision: z.number().int().positive(),
@@ -666,6 +672,14 @@ async function routeRequest(
   if (knowledgeMatch !== null && request.method === "GET") {
     return jsonResponse(200, admin.installationKnowledge(
       decodeURIComponent(knowledgeMatch[1]!),
+    ));
+  }
+  const dreamJournalMatch = path.match(
+    /^\/api\/admin\/v1\/installations\/([^/]+)\/dream-journal$/u,
+  );
+  if (dreamJournalMatch !== null && request.method === "GET") {
+    return jsonResponse(200, admin.dreamJournal(
+      decodeURIComponent(dreamJournalMatch[1]!),
     ));
   }
   const knowledgeImport = path.match(

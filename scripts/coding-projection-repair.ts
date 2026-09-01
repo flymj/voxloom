@@ -3,6 +3,7 @@ import { resolvePaths } from "../src/config/paths.ts";
 import { codingEventProjector } from "../src/coding/coding-projection.ts";
 import { verifyCodingProjection } from "../src/coding/coding-projection-verifier.ts";
 import {
+  eventSourcedCodingTaskIds,
   repairMissingActivationResendApprovals,
   repairProjectionOnlyCodingContinuations,
   repairProjectionOnlyCodingDeliverySchedules,
@@ -37,6 +38,13 @@ try {
       installation.installationId,
       Date.now(),
     );
+    const repairedLegacySchedules = eventSourcedCodingTaskIds(store)
+      .map((taskId) => ({
+        taskId,
+        disabledScheduleCount:
+          registry.disableLegacyCodingTaskMessageSchedules(taskId, Date.now()),
+      }))
+      .filter((repair) => repair.disabledScheduleCount > 0);
     store.projectionRunner().rebuild(codingEventProjector);
     const outbox = reconciler.reconcileInstallation(installation, Date.now());
     const repaired = [...continuationRepairs, ...activationRepairs];
@@ -44,6 +52,7 @@ try {
       installationId: installation.installationId,
       repaired,
       repairedDeliveries,
+      repairedLegacySchedules,
       outbox,
       verification: verifyCodingProjection(store),
     };
@@ -56,6 +65,15 @@ try {
     ),
     repairedDeliveryCount: reports.reduce(
       (count, report) => count + report.repairedDeliveries.length,
+      0,
+    ),
+    repairedLegacyScheduleCount: reports.reduce(
+      (count, report) =>
+        count + report.repairedLegacySchedules.reduce(
+          (installationCount, repair) =>
+            installationCount + repair.disabledScheduleCount,
+          0,
+        ),
       0,
     ),
     matches: reports.every((report) => report.verification.matches),

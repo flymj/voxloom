@@ -41,6 +41,7 @@ import {
   verifyWaitingPromptAnchor,
 } from "./task-lineage.ts";
 import { CodingCommandService } from "./coding-command-service.ts";
+import { eventSourcedCodingTaskIds } from "./coding-event-repair.ts";
 import type {
   CodingDeliveryRequestV1,
   CodingTaskAdmittedV1,
@@ -82,6 +83,7 @@ export interface CodingTaskSchedulePort {
     taskId: string,
     kind: "acceptance" | "completion_group" | "completion_direct",
   ): unknown | null;
+  disableLegacyCodingTaskMessageSchedules?(taskId: string, now: number): number;
   releaseCodingTaskCompletionSchedules?(taskId: string, now: number): number;
   deleteCodingTaskCompletionSchedules?(taskId: string): number;
   admitCodingTaskSchedule?(input: {
@@ -874,6 +876,14 @@ export class CodingTaskService {
     }
     let repaired = 0;
     const store = this.workspaces.open(installation);
+    const eventSourcedTaskIds = new Set(eventSourcedCodingTaskIds(store));
+    const disableLegacySchedules =
+      this.schedule.disableLegacyCodingTaskMessageSchedules;
+    if (disableLegacySchedules !== undefined) {
+      for (const taskId of eventSourcedTaskIds) {
+        repaired += disableLegacySchedules.call(this.schedule, taskId, now);
+      }
+    }
     for (const persisted of store.listCodingTasks()) {
       let task = persisted;
       if (task.messageProtocolVersion !== 2) continue;
@@ -882,10 +892,9 @@ export class CodingTaskService {
       const latestAttempt = logical === null
         ? null
         : store.getCodingTaskAttempt(logical.latestAttemptId);
-      const eventSourcedAttemptPending = latestAttempt !== null &&
-        !["completed", "failed", "cancelled"].includes(latestAttempt.status) &&
-        store.domainEvents().readAggregate("coding_task", task.taskId)
-          .some((event) => event.eventType === "CodingTaskAdmitted");
+      const eventSourced = eventSourcedTaskIds.has(task.taskId);
+      const eventSourcedAttemptPending = eventSourced && latestAttempt !== null &&
+        !["completed", "failed", "cancelled"].includes(latestAttempt.status);
       if (
         eventSourcedAttemptPending &&
         (task.status === "completed" || task.status === "failed") &&
@@ -945,6 +954,17 @@ export class CodingTaskService {
           );
         }
         repaired += 1;
+      }
+      if (eventSourced) {
+        if (reportableTask) {
+          retainCodingTaskContext(
+            store,
+            task,
+            attentionTask ? "attention" : "terminal",
+            now,
+          );
+        }
+        continue;
       }
       const acceptance = store.getCodingTaskMessageEffect(task.taskId, "acceptance");
       if (acceptance !== null) {

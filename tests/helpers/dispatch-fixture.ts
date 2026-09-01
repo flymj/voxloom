@@ -407,6 +407,8 @@ export function makeDispatchFixture(
         codingWorkspace?: boolean;
         codingExecutionMode?: "background" | "foreground";
         conversationKind?: "group" | "direct";
+        dreamTime?: string | null;
+        dreamTimeOverride?: string | null;
       } = {},
     ) {
       registry.discover({
@@ -423,6 +425,7 @@ export function makeDispatchFixture(
         modelId: "fixture:model",
         capabilityPacks: options.capabilityPacks ?? ["assistant"],
         codingExecutionMode: options.codingExecutionMode ?? "background",
+        ...(options.dreamTime === undefined ? {} : { dreamTime: options.dreamTime }),
       });
       let codingWorkspaceId: string | undefined;
       if (options.codingWorkspace === true) {
@@ -438,7 +441,12 @@ export function makeDispatchFixture(
         conversationId,
         agent.agentId,
         null,
-        codingWorkspaceId === undefined ? {} : { codingWorkspaceId },
+        {
+          ...(codingWorkspaceId === undefined ? {} : { codingWorkspaceId }),
+          ...(options.dreamTimeOverride === undefined
+            ? {}
+            : { dreamTimeOverride: options.dreamTimeOverride }),
+        },
       );
     },
     accept(conversationId: string, transportEventId: string, mentioned: boolean) {

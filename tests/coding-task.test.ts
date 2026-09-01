@@ -230,7 +230,7 @@ test("migrates existing coding tasks to the runtime executor identity", () => {
   raw.close();
 
   const reopened = value.workspaces.open(value.installation);
-  expect(reopened.identity().schemaVersion).toBe(15);
+  expect(reopened.identity().schemaVersion).toBe(16);
   expect(reopened.getCodingTask(task.taskId)).toMatchObject({
     request: task.request,
     executorKind: "runtime",
@@ -1013,6 +1013,47 @@ test("repairs a missing global index after local task admission commits", () => 
   expect(
     value.registry.getCodingTaskMessageSchedule(taskId, "acceptance"),
   ).toMatchObject({ status: "pending" });
+});
+
+test("reconciliation disables legacy sender schedules for event-sourced tasks", () => {
+  const value = fixture("group-event-sourced-legacy-senders");
+  const service = new CodingTaskService(value.registry, value.workspaces);
+  const task = service.admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    acknowledgement: "收到，任务已进入后台。",
+    messageProtocolVersion: 2,
+    eventSourced: true,
+    admittedAt: 20,
+  });
+  for (const kind of [
+    "acceptance",
+    "completion_group",
+    "completion_direct",
+  ] as const) {
+    value.registry.ensureCodingTaskMessageSchedule({
+      taskId: task.taskId,
+      kind,
+      installationId: task.installationId,
+      status: kind === "acceptance" ? "pending" : "blocked",
+      availableAt: 30,
+    });
+  }
+
+  expect(service.reconcileInstallation(value.installation, 40)).toBeGreaterThanOrEqual(3);
+  for (const kind of [
+    "acceptance",
+    "completion_group",
+    "completion_direct",
+  ] as const) {
+    expect(value.registry.getCodingTaskMessageSchedule(task.taskId, kind))
+      .toMatchObject({ status: "failed" });
+  }
+  service.reconcileInstallation(value.installation, 50);
+  expect(value.registry.getCodingTaskMessageSchedule(task.taskId, "acceptance"))
+    .toMatchObject({ status: "failed" });
 });
 
 test("reconciliation preserves resumable attention notifications", () => {

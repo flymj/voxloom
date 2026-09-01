@@ -52,7 +52,7 @@ interface ParsedOptions {
 
 const HELP = `Usage:
   voxloom [--data-dir PATH] init [--json]
-  voxloom [--data-dir PATH] agent add --name NAME --model MODEL [--instructions TEXT] [--capabilities assistant,coding] [--coding-execution-mode background|foreground] [--knowloom-kb KB] [limits] [--json]
+  voxloom [--data-dir PATH] agent add --name NAME --model MODEL [--instructions TEXT] [--capabilities assistant,coding] [--coding-execution-mode background|foreground] [--knowloom-kb KB] [--dream-time HH:mm|none] [limits] [--json]
   voxloom [--data-dir PATH] agent list|show|update|enable|disable [options] [--json]
   voxloom [--data-dir PATH] coding-workspace add|list|show|enable|disable [options] [--json]
   voxloom [--data-dir PATH] node list|show|configure|enable|disable [options] [--json]
@@ -72,12 +72,13 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] channel smoke --connection ID (--conversation ID | --user ID) [--json]
   ${CONNECT_HELP}
   voxloom [--data-dir PATH] conversation discovered|list|show [options] [--json]
-  voxloom [--data-dir PATH] conversation bind --connection ID --conversation ID --agent ID [--revision-policy latest|pinned] [--agent-revision N] [--coding-workspace ID] [--expected-revision N] [--json]
+  voxloom [--data-dir PATH] conversation bind --connection ID --conversation ID --agent ID [--revision-policy latest|pinned] [--agent-revision N] [--coding-workspace ID] [--dream-time HH:mm|none|inherit] [--expected-revision N] [--json]
   voxloom [--data-dir PATH] conversation unbind --installation ID --expected-revision N [--json]
   voxloom [--data-dir PATH] installation pause|resume|rebind|unbind [options] [--json]
   voxloom [--data-dir PATH] group ...  # compatibility alias for conversation
   voxloom [--data-dir PATH] knowledge import|list|show|disable|search [options] [--json]
   voxloom [--data-dir PATH] knowledge candidate list|show|edit|confirm|reject [options] [--json]
+  voxloom [--data-dir PATH] dream journal --installation ID [--limit N] [--json]
   voxloom [--data-dir PATH] workspace status|purge|purge-all [options] [--json]
   voxloom [--data-dir PATH] task list [--installation ID] [--state STATE] [--json]
   voxloom [--data-dir PATH] task show --task ID [--json]
@@ -186,6 +187,7 @@ const AGENT_CONFIG_OPTIONS = [
   "--capabilities",
   "--coding-execution-mode",
   "--knowloom-kb",
+  "--dream-time",
   "--max-concurrent-tasks",
   "--max-child-agents",
   "--max-task-runtime-seconds",
@@ -225,6 +227,29 @@ function agentCodingExecutionMode(
     );
   }
   return value;
+}
+
+const DREAM_TIME_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+function agentDreamTime(options: ParsedOptions): string | null | undefined {
+  const raw = options.values.get("--dream-time");
+  if (raw === undefined) return undefined;
+  if (raw === "none") return null;
+  if (!DREAM_TIME_PATTERN.test(raw)) {
+    throw new Error("--dream-time must be HH:mm or none");
+  }
+  return raw;
+}
+
+function dreamTimeOverrideOption(options: ParsedOptions): string | null | undefined {
+  const raw = options.values.get("--dream-time");
+  if (raw === undefined) return undefined;
+  if (raw === "inherit") return null;
+  if (raw === "none") return "none";
+  if (!DREAM_TIME_PATTERN.test(raw)) {
+    throw new Error("--dream-time must be HH:mm, none, or inherit");
+  }
+  return raw;
 }
 
 function unboundedInteger(
@@ -366,6 +391,7 @@ async function agentCommand(
     const codingExecutionMode = agentCodingExecutionMode(options);
     const limits = agentLimits(options);
     const knowloomKb = agentKnowloomKb(options);
+    const dreamTime = agentDreamTime(options);
     const input: AgentCreateInput = {
       displayName: required(options, "--name"),
       modelId: required(options, "--model"),
@@ -378,6 +404,7 @@ async function agentCommand(
     }
     if (limits !== undefined) input.limits = limits;
     if (knowloomKb !== undefined) input.knowloomKb = knowloomKb;
+    if (dreamTime !== undefined) input.dreamTime = dreamTime;
     return success(
       admin.createAgent(input),
       json,
@@ -408,6 +435,7 @@ async function agentCommand(
     const codingExecutionMode = agentCodingExecutionMode(options);
     const limits = agentLimits(options);
     const knowloomKb = agentKnowloomKb(options);
+    const dreamTime = agentDreamTime(options);
     if (displayName !== undefined) patch.displayName = displayName;
     if (modelId !== undefined) patch.modelId = modelId;
     if (instructions !== undefined) patch.instructions = instructions;
@@ -417,6 +445,7 @@ async function agentCommand(
     }
     if (limits !== undefined) patch.limits = limits;
     if (knowloomKb !== undefined) patch.knowloomKb = knowloomKb;
+    if (dreamTime !== undefined) patch.dreamTime = dreamTime;
     return success(
       admin.updateAgent(
         required(options, "--agent"),
@@ -1320,6 +1349,7 @@ async function conversationCommand(
       "--revision-policy",
       "--agent-revision",
       "--coding-workspace",
+      "--dream-time",
       "--expected-revision",
     ]);
     const binding = bindingOptions(options, true);
@@ -1333,6 +1363,7 @@ async function conversationCommand(
           binding.agentRevisionPolicy ?? "follow_latest",
         pinnedAgentRevision: binding.pinnedAgentRevision ?? null,
         codingWorkspaceId: binding.codingWorkspaceId ?? null,
+        dreamTimeOverride: dreamTimeOverrideOption(options) ?? null,
         expectedRevision: integer(options, "--expected-revision", false),
       }),
       json,
@@ -1384,6 +1415,7 @@ async function installationCommand(
         "--revision-policy",
         "--agent-revision",
         "--coding-workspace",
+        "--dream-time",
         "--expected-revision",
       ],
       ["--clear-coding-workspace"],
@@ -1400,6 +1432,10 @@ async function installationCommand(
     } else if (options.values.has("--coding-workspace")) {
       binding.codingWorkspaceId = options.values.get("--coding-workspace")!;
     }
+    const dreamTimeOverride = dreamTimeOverrideOption(options);
+    if (dreamTimeOverride !== undefined) {
+      binding.dreamTimeOverride = dreamTimeOverride;
+    }
     return success(
       admin.rebindInstallation({
         installationId: required(options, "--installation"),
@@ -1411,6 +1447,25 @@ async function installationCommand(
     );
   }
   throw new Error("unknown installation command");
+}
+
+async function dreamCommand(
+  admin: AdminService,
+  args: readonly string[],
+  json: boolean,
+): Promise<CliResult> {
+  const action = args[0] ?? "";
+  if (action === "journal") {
+    const options = parseOptions(args.slice(1), ["--installation", "--limit"]);
+    return success(
+      admin.dreamJournal(
+        required(options, "--installation"),
+        integer(options, "--limit", false) ?? 30,
+      ),
+      json,
+    );
+  }
+  throw new Error("unknown dream command");
 }
 
 async function knowledgeCommand(
@@ -1888,6 +1943,9 @@ export async function runCli(
       }
       if (command === "knowledge") {
         return await knowledgeCommand(admin, args, invocation.json);
+      }
+      if (command === "dream") {
+        return await dreamCommand(admin, args, invocation.json);
       }
       if (command === "workspace") {
         return await workspaceCommand(registry, workspaces, args, invocation.json);

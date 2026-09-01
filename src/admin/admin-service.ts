@@ -712,6 +712,7 @@ export class AdminService {
     agentRevisionPolicy: ConversationInstallation["agentRevisionPolicy"];
     pinnedAgentRevision: number | null;
     codingWorkspaceId: string | null;
+    dreamTimeOverride?: string | null;
     expectedRevision: number | null;
   }): ConversationInstallation {
     return revisionChecked(
@@ -724,6 +725,7 @@ export class AdminService {
           agentRevisionPolicy: input.agentRevisionPolicy,
           pinnedAgentRevision: input.pinnedAgentRevision,
           codingWorkspaceId: input.codingWorkspaceId,
+          dreamTimeOverride: input.dreamTimeOverride ?? null,
         },
       ),
       () =>
@@ -785,6 +787,7 @@ export class AdminService {
     agentRevisionPolicy?: ConversationInstallation["agentRevisionPolicy"];
     pinnedAgentRevision?: number | null;
     codingWorkspaceId?: string | null;
+    dreamTimeOverride?: string | null | undefined;
   }): ConversationInstallation {
     return revisionChecked(
       () => this.#registry.rebindInstallation(
@@ -801,6 +804,9 @@ export class AdminService {
           ...(input.codingWorkspaceId === undefined
             ? {}
             : { codingWorkspaceId: input.codingWorkspaceId }),
+          ...(input.dreamTimeOverride === undefined
+            ? {}
+            : { dreamTimeOverride: input.dreamTimeOverride }),
         },
       ),
       () => this.installation(input.installationId).revision,
@@ -1004,6 +1010,16 @@ export class AdminService {
       installationId,
       staticBundles: store.listStaticBundles(),
       dynamicCandidates: store.listDynamicCandidates(),
+    };
+  }
+
+  dreamJournal(installationId: string, limit = 30) {
+    const installation = this.installation(installationId);
+    const store = this.#workspaces.open(installation);
+    return {
+      installationId,
+      dreamState: store.getDreamState(),
+      journal: store.listDreamJournal(limit),
     };
   }
 

@@ -33,6 +33,15 @@ export interface CodingActivationResendRepairResult {
   migrationGaps: string[];
 }
 
+export function eventSourcedCodingTaskIds(store: WorkspaceStore): string[] {
+  return store.listLogicalCodingTasks()
+    .filter((task) =>
+      store.domainEvents().readAggregate("coding_task", task.taskId)
+        .some((event) => event.eventType === "CodingTaskAdmitted")
+    )
+    .map((task) => task.taskId);
+}
+
 function event(
   eventId: string,
   eventType: string,

@@ -648,3 +648,130 @@ test("returns the knowledge import failure instead of a generic error", async ()
     message: "KnowLoom release root must be a directory",
   });
 });
+
+test("binds dream overrides and serves the dream journal through the API", async () => {
+  const value = fixture();
+  const registry = Registry.open(value.paths.registryDb);
+  const agent = registry.createAgent({
+    displayName: "Dream Agent",
+    instructions: "Answer.",
+    modelId: "fixture:model",
+    capabilityPacks: ["assistant"],
+    dreamTime: "04:00",
+  });
+  registry.createConnection({
+    connectionId: "dream-channel",
+    displayName: "DingTalk",
+    clientId: "dream-client",
+    robotCode: "dream-robot",
+    secretRef: "dingtalk/dream-channel",
+    secretGeneration: 1,
+  });
+  registry.discover({
+    provider: "dingtalk",
+    connectionId: "dream-channel",
+    conversationId: "dream-group",
+    conversationKind: "group",
+    displayName: "Dream group",
+    seenAt: 1,
+  });
+  registry.close();
+
+  const console = await startAdminConsole({
+    paths: value.paths,
+    hostname: "127.0.0.1",
+    port: 0,
+    token: "test-console-token",
+  });
+  stops.push(console.stop);
+
+  const invalid = await fetch(`${console.origin}/api/admin/v1/installations/bind`, {
+    method: "POST",
+    headers: headers(console.origin),
+    body: JSON.stringify({
+      connectionId: "dream-channel",
+      conversationId: "dream-group",
+      agentId: agent.agentId,
+      agentRevisionPolicy: "follow_latest",
+      pinnedAgentRevision: null,
+      codingWorkspaceId: null,
+      dreamTimeOverride: "25:00",
+      expectedRevision: null,
+    }),
+  });
+  expect(invalid.status).toBe(400);
+
+  const boundResponse = await fetch(`${console.origin}/api/admin/v1/installations/bind`, {
+    method: "POST",
+    headers: headers(console.origin),
+    body: JSON.stringify({
+      connectionId: "dream-channel",
+      conversationId: "dream-group",
+      agentId: agent.agentId,
+      agentRevisionPolicy: "follow_latest",
+      pinnedAgentRevision: null,
+      codingWorkspaceId: null,
+      dreamTimeOverride: "none",
+      expectedRevision: null,
+    }),
+  });
+  expect(boundResponse.status).toBe(201);
+  const bound = await boundResponse.json() as {
+    installationId: string;
+    workspaceId: string;
+    revision: number;
+    dreamTimeOverride: string | null;
+  };
+  expect(bound.dreamTimeOverride).toBe("none");
+
+  const reboundResponse = await fetch(
+    `${console.origin}/api/admin/v1/installations/${bound.installationId}/rebind`,
+    {
+      method: "POST",
+      headers: headers(console.origin),
+      body: JSON.stringify({
+        expectedRevision: bound.revision,
+        agentId: agent.agentId,
+        agentRevisionPolicy: "follow_latest",
+        pinnedAgentRevision: null,
+        codingWorkspaceId: null,
+        dreamTimeOverride: "07:15",
+      }),
+    },
+  );
+  expect(reboundResponse.status).toBe(200);
+  expect(await reboundResponse.json()).toMatchObject({ dreamTimeOverride: "07:15" });
+
+  const workspaces = new WorkspaceManager(value.paths.workspacesDir);
+  workspaces.open({
+    workspaceId: bound.workspaceId,
+    installationId: bound.installationId,
+  }).recordDreamOutcome({
+    journal: {
+      dreamDay: "2026-09-01",
+      status: "completed",
+      rangeStartAt: 1,
+      rangeEndAt: 9,
+      messageCount: 4,
+      chunkCount: 1,
+      summary: "沉淀了部署要点",
+      entryCount: 2,
+      runtimeRunIds: ["run-dream"],
+      errorText: "",
+    },
+    cursor: { recordedAt: 9, messageId: "msg-9" },
+    now: 10,
+  });
+  workspaces.close();
+
+  const journalResponse = await fetch(
+    `${console.origin}/api/admin/v1/installations/${bound.installationId}/dream-journal`,
+    { headers: headers(console.origin) },
+  );
+  expect(journalResponse.status).toBe(200);
+  expect(await journalResponse.json()).toMatchObject({
+    installationId: bound.installationId,
+    dreamState: { lastDreamDay: "2026-09-01" },
+    journal: [{ dreamDay: "2026-09-01", status: "completed", entryCount: 2 }],
+  });
+});

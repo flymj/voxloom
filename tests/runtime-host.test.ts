@@ -10,7 +10,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { intentResolution, llmGateway } from "@aerie/agent-core";
+import { llmGateway } from "@aerie/agent-core";
 
 import { resolvePaths } from "../src/config/paths.ts";
 import { IntakeContractError } from "../src/intake/intake-model.ts";
@@ -251,23 +251,25 @@ test("binds an authorized repository to a read-only Runtime session", async () =
   );
   const repositoryRoot = join(root, "authorized-read-repository");
   mkdirSync(repositoryRoot);
-  const gateway = new llmGateway.ScriptedCorpusGateway([
-    [
-      { kind: "model.request.started", payload: { request_id: "answer" } },
-      { kind: "model.content.delta", payload: { delta: "代码事实。" } },
-      { kind: "model.stop", payload: { reason: "stop" } },
-    ],
-    [
-      { kind: "model.request.started", payload: { request_id: "answer-2" } },
-      { kind: "model.content.delta", payload: { delta: "仍然记得。" } },
-      { kind: "model.stop", payload: { reason: "stop" } },
-    ],
-    [
-      { kind: "model.request.started", payload: { request_id: "answer-3" } },
-      { kind: "model.content.delta", payload: { delta: "新权限边界。" } },
-      { kind: "model.stop", payload: { reason: "stop" } },
-    ],
-  ]);
+  const gateway = new RecordingGateway(
+    new llmGateway.ScriptedCorpusGateway([
+      [
+        { kind: "model.request.started", payload: { request_id: "answer" } },
+        { kind: "model.content.delta", payload: { delta: "代码事实。" } },
+        { kind: "model.stop", payload: { reason: "stop" } },
+      ],
+      [
+        { kind: "model.request.started", payload: { request_id: "answer-2" } },
+        { kind: "model.content.delta", payload: { delta: "仍然记得。" } },
+        { kind: "model.stop", payload: { reason: "stop" } },
+      ],
+      [
+        { kind: "model.request.started", payload: { request_id: "answer-3" } },
+        { kind: "model.content.delta", payload: { delta: "新权限边界。" } },
+        { kind: "model.stop", payload: { reason: "stop" } },
+      ],
+    ]),
+  );
   const registry = Registry.open(paths.registryDb);
   const host = await RuntimeHost.start({
     paths,
@@ -302,6 +304,11 @@ test("binds an authorized repository to a read-only Runtime session", async () =
     expect(first.status).toBe("completed");
     expect(second.status).toBe("completed");
     expect(second.runtimeSessionId).toBe(first.runtimeSessionId);
+    expect(
+      gateway.requests[1]?.tool_schemas.map((schema) =>
+        String((schema.function as Record<string, unknown>)?.name ?? "")
+      ),
+    ).toContain("read_file");
     expect(registry.count("runtime_sessions")).toBe(1);
     expect(registry.getRuntimeSession("scope-read-repo")).toMatchObject({
       createdInstructionRevision: 1,
@@ -364,93 +371,26 @@ test(
         },
       }),
     );
-    const decision: Record<string, unknown> = {
-      schema_version: "flyclaw.intent.model-decision.v1",
-      status: "resolved",
-      goal: {
-        goal: "Answer.",
-        original_language_summary: "请介绍一下你自己",
-        constraints: [],
-        requested_output: "brief response",
-        referenced_turn_refs: [],
-        referenced_resource_refs: [],
-        grounding_scope: {},
-      },
-      capability_requirements: [],
-      path: {
-        revision: 1,
-        hypotheses: [],
-        steps: [
-          {
-            step_id: "respond",
-            purpose: "answer directly",
-            capability_requirement_ids: [],
-            expected_observations: [],
-            evidence_goal_ids: [],
-            adaptable: true,
-          },
-        ],
-        stop_conditions: [
-          {
-            condition_id: "answered",
-            kind: "goal_satisfied",
-            description: "Answered.",
-          },
-        ],
-        clarification_points: [],
-      },
-      evidence_requirements: [],
-      requested_effects: [],
-      clarification: { required: false, question: "", reason_code: "" },
-      confidence: 0.99,
-    };
-    const digest = intentResolution.digestJson(
-      intentResolution.dumpModelIntentDecision(
-        intentResolution.makeModelIntentDecision(decision),
-      ),
-    );
-    const turns: llmGateway.ModelStreamEvent[][] = [
-      [
-        { kind: "model.request.started", payload: { request_id: "intent" } },
-        {
-          kind: "model.content.delta",
-          payload: { delta: JSON.stringify(decision) },
-        },
-        { kind: "model.stop", payload: { reason: "stop" } },
-      ],
-      [
-        { kind: "model.request.started", payload: { request_id: "coverage" } },
-        {
-          kind: "model.content.delta",
-          payload: {
-            delta: JSON.stringify({
-              schema_version: "flyclaw.intent.model-coverage-review.v1",
-              reviewed_resolution_digest: digest,
-              verdict: "complete",
-              omissions: [],
-              clarification_question: "",
-              confidence: 0.99,
-            }),
-          },
-        },
-        { kind: "model.stop", payload: { reason: "stop" } },
-      ],
-      [
-        { kind: "model.request.started", payload: { request_id: "answer" } },
-        {
-          kind: "model.content.delta",
-          payload: { delta: "你好，我是 VoxLoom。" },
-        },
-        { kind: "model.stop", payload: { reason: "stop" } },
-      ],
-    ];
     const gateway = new RecordingGateway(
       new llmGateway.ScriptedCorpusGateway([
-        ...turns,
-        ...turns,
+        [
+          { kind: "model.request.started", payload: { request_id: "answer-1" } },
+          { kind: "model.content.delta", payload: { delta: "你好，我是 VoxLoom。" } },
+          { kind: "model.stop", payload: { reason: "stop" } },
+        ],
+        [
+          { kind: "model.request.started", payload: { request_id: "answer-2" } },
+          { kind: "model.content.delta", payload: { delta: "你好，我是 VoxLoom。" } },
+          { kind: "model.stop", payload: { reason: "stop" } },
+        ],
         [
           { kind: "model.request.started", payload: { request_id: "task-answer" } },
           { kind: "model.content.delta", payload: { delta: "任务完成。" } },
+          { kind: "model.stop", payload: { reason: "stop" } },
+        ],
+        [
+          { kind: "model.request.started", payload: { request_id: "answer-3" } },
+          { kind: "model.content.delta", payload: { delta: "新权限边界。" } },
           { kind: "model.stop", payload: { reason: "stop" } },
         ],
       ]),
@@ -540,18 +480,14 @@ test(
       expect(requests).not.toContain("conversationId");
       expect(requests).not.toContain("connectionId");
       expect(requests).not.toContain("agentId");
-      expect(gateway.requests[2]?.tool_schemas).toEqual([]);
-      for (const forbidden of [
-        "agent_task.spawn",
-        "shell",
-        "git.push",
-        "filesystem.write",
-        "deploy",
-      ]) {
-        const assistantRequests = JSON.stringify(
-          gateway.requests.slice(0, 3).map((request) => request.tool_schemas),
-        );
-        expect(assistantRequests).not.toContain(forbidden);
+      expect(gateway.requests).toHaveLength(2);
+      expect(gateway.requests[0]?.tool_schemas.length).toBeGreaterThan(0);
+      expect(gateway.requests[1]?.tool_schemas.length).toBeGreaterThan(0);
+      const readOnlyToolNames = gateway.requests[0]!.tool_schemas.map((schema) =>
+        String((schema.function as Record<string, unknown>)?.name ?? "")
+      );
+      for (const forbidden of ["apply_patch", "bash", "write_file", "git_push", "deploy"]) {
+        expect(readOnlyToolNames).not.toContain(forbidden);
       }
       const codingOutput: RuntimeOutputEvent[] = [];
       let codingOutputForwarded = false;
@@ -603,7 +539,7 @@ test(
       expect(JSON.stringify(codingOutput)).not.toContain("agent_task.spawn");
       expect(
         gateway.requests
-          .slice(6)
+          .slice(2)
           .some((request) =>
             JSON.stringify(request.tool_schemas).includes("agent_task.spawn")
           ),

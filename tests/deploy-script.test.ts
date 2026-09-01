@@ -65,4 +65,5 @@ test("deployment accepts the event-sourced delivery repair report", () => {
     'report.schemaVersion !== "voxloom.coding-projection-repair.v2"',
   );
   expect(script).toContain("report.repairedDeliveryCount");
+  expect(script).toContain("report.repairedLegacyScheduleCount");
 });

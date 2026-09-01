@@ -59,8 +59,8 @@ test("two installations open physically separate owner-only workspace stores", (
 
   expect(firstStore.paths.root).not.toBe(secondStore.paths.root);
   expect(firstStore.paths.database).not.toBe(secondStore.paths.database);
-  expect(firstStore.identity()).toEqual({ ...first, schemaVersion: 15 });
-  expect(secondStore.identity()).toEqual({ ...second, schemaVersion: 15 });
+  expect(firstStore.identity()).toEqual({ ...first, schemaVersion: 16 });
+  expect(secondStore.identity()).toEqual({ ...second, schemaVersion: 16 });
   expect(firstStore.count("coding_task_message_effects")).toBe(0);
   expect(firstStore.count("coding_task_attempts")).toBe(0);
   expect(firstStore.count("coding_task_results")).toBe(0);
@@ -233,7 +233,7 @@ test("upgrades a version 14 event store to accept the intake aggregate without r
     result: { inboxId: "inbox-1" },
   });
 
-  expect(reopened.identity().schemaVersion).toBe(15);
+  expect(reopened.identity().schemaVersion).toBe(16);
   expect(reopened.domainEvents().readAfter(0, 10).map((event) => ({
     eventId: event.eventId,
     position: event.globalPosition,
@@ -250,6 +250,125 @@ test("upgrades a version 14 event store to accept the intake aggregate without r
 
   const database = new Database(databasePath, { strict: true });
   expect(database.query("SELECT schema_version FROM workspace_meta").get())
-    .toEqual({ schema_version: 15 });
+    .toEqual({ schema_version: 16 });
   database.close();
+});
+
+test("incremental message cursor is exclusive and tie-breaks on message id", () => {
+  const root = fixtureRoot();
+  const store = WorkspaceStore.open({
+    workspacesDir: join(root, "workspaces"),
+    workspaceId: crypto.randomUUID(),
+    installationId: crypto.randomUUID(),
+  });
+  try {
+    for (const [index, recordedAt] of [4, 5, 5, 5, 6].entries()) {
+      store.retainInboundMessage({
+        inboxId: `inbox-${index}`,
+        messageType: "text",
+        actorId: "u1",
+        actorDisplayName: "U",
+        text: `m${index}`,
+        occurredAt: recordedAt,
+        recordedAt,
+      });
+    }
+    const tied = store
+      .listConversationMessages()
+      .filter((message) => message.recordedAt === 5)
+      .map((message) => message.messageId)
+      .sort();
+    expect(tied).toHaveLength(3);
+
+    const since = store.listConversationMessagesSince({
+      recordedAt: 5,
+      messageId: tied[0]!,
+    });
+    expect(since.map((message) => message.messageId).sort()).toEqual(
+      [...tied.slice(1), ...store
+        .listConversationMessages()
+        .filter((message) => message.recordedAt === 6)
+        .map((message) => message.messageId)].sort(),
+    );
+    expect(
+      store.listConversationMessagesSince({ recordedAt: 6, messageId: "\uffff" }),
+    ).toEqual([]);
+  } finally {
+    store.close();
+  }
+});
+
+test("dream outcomes are idempotent per day and only advance state forward", () => {
+  const root = fixtureRoot();
+  const store = WorkspaceStore.open({
+    workspacesDir: join(root, "workspaces"),
+    workspaceId: crypto.randomUUID(),
+    installationId: crypto.randomUUID(),
+  });
+  try {
+    expect(store.getDreamState()).toEqual({
+      lastDreamDay: "",
+      cursorRecordedAt: 0,
+      cursorMessageId: "",
+    });
+
+    const journal = (dreamDay: string, summary: string) => ({
+      dreamDay,
+      status: "completed" as const,
+      rangeStartAt: 1,
+      rangeEndAt: 5,
+      messageCount: 3,
+      chunkCount: 1,
+      summary,
+      entryCount: 2,
+      runtimeRunIds: ["run-1"],
+      errorText: "",
+    });
+
+    const first = store.recordDreamOutcome({
+      journal: journal("2026-09-01", "第一次"),
+      cursor: { recordedAt: 5, messageId: "msg-5" },
+      now: 10,
+    });
+    const replay = store.recordDreamOutcome({
+      journal: journal("2026-09-01", "重放不应覆盖"),
+      cursor: null,
+      now: 11,
+    });
+    expect(replay.dreamId).toBe(first.dreamId);
+    expect(replay.summary).toBe("第一次");
+    expect(store.getDreamState()).toEqual({
+      lastDreamDay: "2026-09-01",
+      cursorRecordedAt: 5,
+      cursorMessageId: "msg-5",
+    });
+
+    store.recordDreamOutcome({
+      journal: { ...journal("2026-09-02", ""), status: "skipped_empty", entryCount: 0 },
+      cursor: null,
+      now: 20,
+    });
+    expect(store.getDreamState()).toEqual({
+      lastDreamDay: "2026-09-02",
+      cursorRecordedAt: 5,
+      cursorMessageId: "msg-5",
+    });
+
+    expect(store.count("dream_journal")).toBe(2);
+    expect(store.listDreamJournal().map((entry) => entry.dreamDay)).toEqual([
+      "2026-09-02",
+      "2026-09-01",
+    ]);
+    expect(store.listDreamJournal(1).map((entry) => entry.dreamDay)).toEqual([
+      "2026-09-02",
+    ]);
+    expect(store.getDreamJournal("2026-09-01")).toMatchObject({
+      summary: "第一次",
+      runtimeRunIds: ["run-1"],
+    });
+    expect(store.getDreamJournal("2026-08-31")).toBeNull();
+    expect(() => store.listDreamJournal(0)).toThrow("dream journal limit is invalid");
+  } finally {
+    store.close();
+  }
 });
