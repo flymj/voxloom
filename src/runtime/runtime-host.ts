@@ -516,7 +516,7 @@ export class RuntimeHost implements CodingRuntimePort {
           const candidateText = `${outputById.get(event.outputId) ?? ""}${event.delta}`;
           outputById.set(event.outputId, candidateText);
           try {
-            acceptedDecision = parseUnifiedIntakeDecision(JSON.parse(candidateText));
+            acceptedDecision = parseUnifiedIntakeDecision(candidateText);
           } catch {
             return;
           }
@@ -537,7 +537,7 @@ export class RuntimeHost implements CodingRuntimePort {
       throw new Error("Runtime did not complete unified intake");
     }
     try {
-      return parseUnifiedIntakeDecision(JSON.parse(result.resultText));
+      return parseUnifiedIntakeDecision(result.resultText);
     } catch (error) {
       throw new IntakeContractError(
         error instanceof Error

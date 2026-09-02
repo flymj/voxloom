@@ -138,6 +138,43 @@ test("invalid unified intake projections carry a deterministic contract error", 
   expect(caught).toBeInstanceOf(IntakeContractError);
 });
 
+test("unified intake recovers a fenced final decision instead of failing the inbox", async () => {
+  const host = Object.create(RuntimeHost.prototype) as RuntimeHost;
+  Object.defineProperty(host, "run", {
+    value: async () => ({
+      correlationId: "prepare:fenced",
+      runtimeSessionId: "session-fenced",
+      runtimeRunId: "run-fenced",
+      status: "completed" as const,
+      resultText: [
+        "判断结果：",
+        "```json",
+        JSON.stringify({
+          schemaVersion: "voxloom.intake-decision.v2",
+          status: "ready",
+          route: "sync_answer",
+          confidence: 0.9,
+          reasoning: "一般知识即可回答",
+          source: "model",
+        }),
+        "```",
+      ].join("\n"),
+      errorText: "",
+    }),
+  });
+
+  await expect(host.resolveIntake({
+    correlationId: "intake:fenced",
+    sessionScopeId: "intake:fenced",
+    workspaceId: "workspace-1",
+    instructionRevision: 1,
+    modelId: "fixture:model",
+    message: "所以你是单线程按顺序返回的吗？",
+    capabilityPacks: ["assistant", "coding"],
+    codingWorkspace: { available: true, displayName: "VoxLoom" },
+  })).resolves.toMatchObject({ route: "sync_answer", confidence: 0.9 });
+});
+
 test("unified intake accepts the first valid public output without expanding another model turn", async () => {
   const decision = JSON.stringify({
     schemaVersion: "voxloom.intake-decision.v2",

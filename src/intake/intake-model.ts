@@ -134,6 +134,67 @@ export interface UnifiedIntakePort {
   resolveIntake(input: UnifiedIntakeInput): Promise<UnifiedIntakeDecision>;
 }
 
+const INTAKE_DISCARDABLE_KEYS = new Set([
+  "reasoning",
+  "rationale",
+  "thinking",
+  "thought",
+  "explanation",
+  "commentary",
+  "notes",
+  "note",
+  "comment",
+  "analysis",
+]);
+
+function unwrapMarkdownFence(text: string): string {
+  const fenced = /```[a-zA-Z]*[ \t]*\r?\n?([\s\S]*?)```/u.exec(text);
+  return fenced?.[1] ?? text;
+}
+
+function firstBalancedJsonObject(text: string): string | null {
+  let start = -1;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let index = 0; index < text.length; index += 1) {
+    const character = text[index];
+    if (character === undefined) continue;
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (character === "\\") escaped = true;
+      else if (character === "\"") inString = false;
+      continue;
+    }
+    if (character === "\"") inString = true;
+    else if (character === "{") {
+      if (depth === 0) start = index;
+      depth += 1;
+    } else if (character === "}") {
+      depth -= 1;
+      if (depth === 0 && start >= 0) return text.slice(start, index + 1);
+      if (depth < 0) depth = 0;
+    }
+  }
+  return null;
+}
+
+function normalizeJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map((entry) => normalizeJsonValue(entry));
+  if (value === null || typeof value !== "object") return value;
+  const normalized: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (INTAKE_DISCARDABLE_KEYS.has(key.trim().toLowerCase())) continue;
+    normalized[key] = normalizeJsonValue(entry);
+  }
+  const confidence = normalized["confidence"];
+  if (typeof confidence === "string" && confidence.trim() !== "") {
+    const numeric = Number(confidence.trim());
+    if (Number.isFinite(numeric)) normalized["confidence"] = numeric;
+  }
+  return normalized;
+}
+
 export class IntakeContractError extends Error {
   constructor(message: string) {
     super(message);
@@ -141,8 +202,32 @@ export class IntakeContractError extends Error {
   }
 }
 
+export function coerceUnifiedIntakePayload(input: unknown): unknown {
+  if (typeof input !== "string") return input;
+  const objectText = firstBalancedJsonObject(unwrapMarkdownFence(input))
+    ?? firstBalancedJsonObject(input);
+  if (objectText === null) {
+    throw new IntakeContractError(
+      "Runtime returned no JSON object in the unified intake decision",
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(objectText);
+  } catch (error) {
+    throw new IntakeContractError(
+      error instanceof Error
+        ? `Runtime returned unparsable unified intake JSON: ${error.message}`
+        : "Runtime returned unparsable unified intake JSON",
+    );
+  }
+  return normalizeJsonValue(parsed);
+}
+
 export function parseUnifiedIntakeDecision(input: unknown): UnifiedIntakeDecision {
-  return unifiedIntakeDecisionSchema.parse(input) as UnifiedIntakeDecision;
+  return unifiedIntakeDecisionSchema.parse(
+    coerceUnifiedIntakePayload(input),
+  ) as UnifiedIntakeDecision;
 }
 
 export function effectiveIntakeHandling(

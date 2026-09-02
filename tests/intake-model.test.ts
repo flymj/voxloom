@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import {
   effectiveIntakeHandling,
   INTAKE_CONFIDENCE_THRESHOLD,
+  IntakeContractError,
   parseUnifiedIntakeDecision,
 } from "../src/intake/intake-model.ts";
 
@@ -86,6 +87,41 @@ describe("unified intake model", () => {
       ...codingDecision,
       schemaVersion: "voxloom.intake-decision.v3",
     })).toThrow();
+  });
+
+  test("recovers a decision from fenced, wrapped, or chatty model text", () => {
+    const verbose = {
+      ...codingDecision,
+      confidence: "0.96",
+      reasoning: "the user asks about source behaviour",
+      brief: {
+        ...codingDecision.brief,
+        intention: "解释 {VoxLoom} 与 Aerie 的关系",
+        explanation: "checked the integration boundary",
+      },
+    };
+    const parsed = parseUnifiedIntakeDecision(
+      `我的判断如下:\n\`\`\`json\n${JSON.stringify(verbose)}\n\`\`\`\n完毕。`,
+    );
+
+    expect(parsed).toMatchObject({
+      route: "coding_task",
+      confidence: 0.96,
+      brief: { intention: "解释 {VoxLoom} 与 Aerie 的关系" },
+    });
+    expect(parsed).not.toHaveProperty("reasoning");
+  });
+
+  test("stops recovering text once the decision itself is out of contract", () => {
+    expect(() => parseUnifiedIntakeDecision(
+      JSON.stringify({ ...codingDecision, unexpected: true }),
+    )).toThrow();
+    expect(() => parseUnifiedIntakeDecision(
+      `{"schemaVersion":"voxloom.intake-decision.v2","status":"ready"`,
+    )).toThrow();
+    expect(() => parseUnifiedIntakeDecision("我需要更多信息才能判断。")).toThrow(
+      IntakeContractError,
+    );
   });
 
   test("maps model routes through the Agent execution policy", () => {
