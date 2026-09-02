@@ -118,9 +118,14 @@ printf '%s' "\$projection_report" | bunx bun@${BUN_VERSION} -e '
   if ((report.reports || []).some((item) => item.lag !== 0 || item.matches !== true)) throw new Error("coding projection lag or divergence remains");
   if ((report.reports || []).some((item) => item.intakeProjection?.lag !== 0 || item.intakeProjection?.matches !== true)) throw new Error("intake projection lag or divergence remains");
 '
-candidate_report="\$(VOXLOOM_AERIE_BINARY="${REMOTE_AERIE_BIN}.next" "${REMOTE_BIN}.next" --data-dir "${REMOTE_DATA_DIR}" doctor --json || true)"
-printf '%s' "\$candidate_report" | bunx bun@${BUN_VERSION} -e '
+expected_runtime="\$(git -C "${REMOTE_RUNTIME_DIR}" rev-parse HEAD)"
+candidate_report="\$(VOXLOOM_CODING_EXECUTOR=aerie VOXLOOM_AERIE_BINARY="${REMOTE_AERIE_BIN}.next" "${REMOTE_BIN}.next" --data-dir "${REMOTE_DATA_DIR}" doctor --json || true)"
+printf '%s' "\$candidate_report" | EXPECTED_RUNTIME="\$expected_runtime" bunx bun@${BUN_VERSION} -e '
   const report = JSON.parse(await Bun.stdin.text());
+  const coding = report.codingExecutor;
+  if (coding?.kind !== "aerie" || coding?.status !== "ready") throw new Error("staged Aerie executor is not ready");
+  if (!String(coding.runtimeBuildId || "").startsWith("git:" + process.env.EXPECTED_RUNTIME + ":")) throw new Error("staged Aerie Runtime revision mismatch");
+  if (coding.pathFirewall !== "passed" || (coding.issues?.length ?? 0) !== 0) throw new Error("staged Aerie readiness gate failed");
   const release = report.codingProtocolRelease;
   if (release?.eventSchemaSupport !== "ready") throw new Error("candidate does not support stored coding events");
   if (release?.projection?.lag !== 0 || release?.projection?.divergenceCount !== 0) throw new Error("candidate projection gate failed");
@@ -175,9 +180,10 @@ printf '%s' "\$report" | EXPECTED_VOXLOOM="\$expected_voxloom" EXPECTED_RUNTIME=
   if (report.runtimeSourceRevision !== process.env.EXPECTED_RUNTIME) throw new Error("Runtime build revision mismatch");
   if (report.voxloomSourceDirty || report.runtimeSourceDirty) throw new Error("deployed binary has dirty source provenance");
   const coding = report.codingExecutor;
-  if (coding?.kind !== "aerie" || coding?.status !== "ready") throw new Error("Aerie executor is not ready");
-  if (!String(coding.runtimeBuildId || "").startsWith("git:" + process.env.EXPECTED_RUNTIME + ":")) throw new Error("Aerie Runtime revision mismatch");
-  if (coding.pathFirewall !== "passed" || (coding.issues?.length ?? 0) !== 0) throw new Error("Aerie readiness gate failed");
+  if (coding?.status !== "ready" || (coding.kind !== "runtime" && coding.kind !== "aerie")) throw new Error("coding executor is not ready");
+  if (coding.kind === "aerie" &&
+      !String(coding.runtimeBuildId || "").startsWith("git:" + process.env.EXPECTED_RUNTIME + ":")) throw new Error("Aerie Runtime revision mismatch");
+  if (coding.pathFirewall !== "passed" || (coding.issues?.length ?? 0) !== 0) throw new Error("coding executor readiness gate failed");
   const release = report.codingProtocolRelease;
   if (release?.eventSchemaSupport !== "ready") throw new Error("coding event schema gate failed");
   if (release?.projection?.lag !== 0 || release?.projection?.divergenceCount !== 0) throw new Error("coding projection gate failed");

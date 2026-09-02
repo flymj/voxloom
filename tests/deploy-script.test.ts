@@ -16,8 +16,17 @@ test("deployment pins the build runtime and stages both unified binaries", () =>
 
 test("candidate doctor validates the staged Aerie binary before replacement", () => {
   expect(script).toContain(
-    'VOXLOOM_AERIE_BINARY="${REMOTE_AERIE_BIN}.next" "${REMOTE_BIN}.next" --data-dir',
+    'VOXLOOM_CODING_EXECUTOR=aerie VOXLOOM_AERIE_BINARY="${REMOTE_AERIE_BIN}.next" "${REMOTE_BIN}.next" --data-dir',
   );
+  expect(script).toContain('coding?.kind !== "aerie" || coding?.status !== "ready"');
+});
+
+test("post-deploy doctor accepts the default Runtime and keeps explicit Aerie strict", () => {
+  expect(script).toContain(
+    'coding.kind !== "runtime" && coding.kind !== "aerie"',
+  );
+  expect(script).toContain('coding.kind === "aerie" &&');
+  expect(script).toContain("Aerie Runtime revision mismatch");
 });
 
 test("deployment waits through activation and restores both binaries on failure", () => {
