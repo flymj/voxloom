@@ -358,5 +358,7 @@ export function workbenchMarkdownBrowserSource(): string {
   if (source.includes(": string") || source.includes(" as ") || source.includes("MarkdownRenderer")) {
     throw new Error("renderWorkbenchMarkdown.toString() leaked TypeScript syntax");
   }
-  return source + "\nfunction renderMarkdown(text) { return renderWorkbenchMarkdown(text); }\n";
+  // The bundle may rename the declared function (e.g. renderWorkbenchMarkdown2),
+  // so bind the stringified body to a canonical name instead of trusting its own.
+  return "const renderWorkbenchMarkdown = " + source + ";\nfunction renderMarkdown(text) { return renderWorkbenchMarkdown(text); }\n";
 }

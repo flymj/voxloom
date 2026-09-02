@@ -98,3 +98,11 @@ test("workbench markdown browser source is valid JS and the page still parses", 
   expect(WORKBENCH_CSS).toContain(".msg .md pre");
   expect(WORKBENCH_CSS).toContain(".msg .md table");
 });
+
+test("workbench markdown binding survives bundle identifier renaming", () => {
+  const source = workbenchMarkdownBrowserSource();
+  expect(source).toMatch(/^const renderWorkbenchMarkdown = function/m);
+  const renamed = source.replace(/= function [A-Za-z_$][\w$]*/, "= function mangledMarkdown");
+  const html = new Function(renamed + "\nreturn renderMarkdown('# Hi *there*');")();
+  expect(html).toBe("<h1>Hi <em>there</em></h1>");
+});
