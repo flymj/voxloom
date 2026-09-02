@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -98,6 +99,38 @@ test("captures effective coding authorization in the deployment continuity diges
     }],
   });
   registry.close();
+});
+
+test("preserves the continuity digest while upgrading a schema v26 registry", () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "voxloom-continuity-v26-"));
+  roots.push(dataDir);
+  const registryPath = join(dataDir, "registry.sqlite");
+  const registry = Registry.open(registryPath);
+  registry.createAgent({
+    displayName: "Legacy assistant",
+    instructions: "Answer from the bound knowledge base.",
+    modelId: "fixture:model",
+    capabilityPacks: ["assistant"],
+    knowloomKb: "legacy-kb",
+  });
+  registry.close();
+
+  const legacy = new Database(registryPath);
+  legacy.exec(`
+    ALTER TABLE agents DROP COLUMN knowloom_kbs;
+    ALTER TABLE agent_revisions DROP COLUMN knowloom_kbs;
+    UPDATE schema_meta SET version=26 WHERE singleton=1;
+  `);
+  legacy.close();
+
+  const beforeUpgrade = registryContinuityDigest(registryPath);
+  const upgraded = Registry.open(registryPath);
+  upgraded.close();
+
+  expect(registryContinuityDigest(registryPath)).toBe(beforeUpgrade);
+  expect(registryContinuitySnapshot(registryPath).agents[0]?.knowloomKbs).toEqual([
+    "legacy-kb",
+  ]);
 });
 
 test("prints the registry continuity digest for deployment scripts", () => {

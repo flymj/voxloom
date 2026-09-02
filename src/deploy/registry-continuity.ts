@@ -41,6 +41,17 @@ interface InstallationContinuityRow {
   revision: number;
 }
 
+function tableHasColumn(
+  db: Database,
+  table: string,
+  column: string,
+): boolean {
+  const row = db
+    .query("SELECT 1 AS present FROM pragma_table_info(?) WHERE name=? LIMIT 1")
+    .get(table, column) as { present: number } | null;
+  return row?.present === 1;
+}
+
 function parseContinuityKnowloomKbs(
   rawJson: string | null,
   legacy: string | null,
@@ -105,9 +116,13 @@ export function registryContinuitySnapshot(
 ): RegistryContinuitySnapshot {
   const db = new Database(registryPath, { readonly: true, strict: true });
   try {
+    const knowloomKbsProjection = tableHasColumn(db, "agents", "knowloom_kbs")
+      ? "knowloom_kbs"
+      : "NULL AS knowloom_kbs";
     const agents = db.query(`
       SELECT agent_id,display_name,instructions,model_id,capability_packs,
-             coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,enabled,revision
+             coding_execution_mode,limits_json,knowloom_kb,${knowloomKbsProjection},
+             enabled,revision
       FROM agents ORDER BY agent_id
     `).all() as AgentContinuityRow[];
     const codingWorkspaces = db.query(`
