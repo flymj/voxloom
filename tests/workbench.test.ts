@@ -40,7 +40,7 @@ function fixture() {
 test("registry schema accepts a workbench connection without replacing IM providers", () => {
   const value = fixture();
   try {
-    expect(value.registry.schemaVersion()).toBe(27);
+    expect(value.registry.schemaVersion()).toBe(28);
     const dingtalk = value.registry.createConnection({
       displayName: "IM",
       clientId: "ding-app",
@@ -189,7 +189,7 @@ test("workbench HTTP opens an agent thread and accepts a message", async () => {
     const home = await fetch(`${origin}/`);
     expect(home.ok).toBe(true);
     const homeHtml = await home.text();
-    expect(homeHtml).toContain("LOCAL WORKBENCH");
+    expect(homeHtml).toContain("LOCAL APP");
     expect(homeHtml).toContain("team-chips");
     expect(homeHtml).toContain("busy-bar");
     const script = await fetch(`${origin}/assets/workbench.js`);
@@ -199,6 +199,20 @@ test("workbench HTTP opens an agent thread and accepts a message", async () => {
     expect(scriptText).toContain("正在思考");
     expect(scriptText).toContain("function renderWorkbenchMarkdown");
     expect(scriptText).toContain('class="md"');
+    expect(scriptText).toContain("syncConversation");
+    expect(scriptText).toContain("event.type === \"snapshot\"");
+    expect(scriptText).toContain("restoreSession");
+    expect(scriptText).toContain("error.status === 401");
+    const manifest = await fetch(`${origin}/manifest.webmanifest`);
+    expect(manifest.ok).toBe(true);
+    expect(await manifest.json()).toMatchObject({
+      name: "VoxLoom",
+      display: "standalone",
+      start_url: "/",
+    });
+    const icon = await fetch(`${origin}/assets/app.svg`);
+    expect(icon.ok).toBe(true);
+    expect(await icon.text()).toContain("svg");
     const css = await fetch(`${origin}/assets/workbench.css`);
     expect((await css.text())).toContain(".msg .md pre");
     const session = await fetch(`${origin}/api/workbench/v1/session`, {
@@ -236,7 +250,54 @@ test("workbench HTTP opens an agent thread and accepts a message", async () => {
     expect(posted.status).toBe(202);
     expect(inbound[0]?.text).toBe("你好");
     expect(inbound[0]?.provider).toBe("workbench");
+    const sseAbort = new AbortController();
+    const sse = await fetch(
+      `${origin}/api/workbench/v1/conversations/${encodeURIComponent(opened.conversationId)}/events`,
+      {
+        headers: { authorization: headers.authorization },
+        signal: sseAbort.signal,
+      },
+    );
+    expect(sse.ok).toBe(true);
+    expect(sse.headers.get("content-type")).toContain("text/event-stream");
+    const reader = sse.body!.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let snapshot: { type?: string; messages?: Array<{ text: string }> } | null = null;
+    while (snapshot === null) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      buffer += decoder.decode(chunk.value, { stream: true });
+      const parts = buffer.split("\n\n");
+      buffer = parts.pop() ?? "";
+      for (const part of parts) {
+        const line = part.split("\n").find((item) => item.startsWith("data: "));
+        if (line === undefined) continue;
+        const event = JSON.parse(line.slice(6)) as { type?: string; messages?: Array<{ text: string }> };
+        if (event.type === "snapshot") {
+          snapshot = event;
+          break;
+        }
+      }
+    }
+    sseAbort.abort();
+    expect(snapshot?.type).toBe("snapshot");
+    expect(Array.isArray(snapshot?.messages)).toBe(true);
     await adapter.disconnect(connection.connectionId);
+  } finally {
+    value.workspaces.close();
+    value.registry.close();
+  }
+});
+
+test("workbench reuses one persisted access token", () => {
+  const value = fixture();
+  try {
+    const first = ensureWorkbenchConnection(value.registry, value.credentials);
+    const token = value.credentials.getDingTalkSecret(first.secretRef).value;
+    const second = ensureWorkbenchConnection(value.registry, value.credentials);
+    expect(second.connectionId).toBe(first.connectionId);
+    expect(value.credentials.getDingTalkSecret(second.secretRef).value).toBe(token);
   } finally {
     value.workspaces.close();
     value.registry.close();

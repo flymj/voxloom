@@ -24,7 +24,7 @@ import {
   type KnowledgeObservation,
 } from "../knowledge/conversation-observer.ts";
 import type { RuntimeSessionRecord } from "../storage/registry.ts";
-import { materializeRuntimePack } from "./pack.ts";
+import { ASSISTANT_PACK_DIR, materializeRuntimePack } from "./pack.ts";
 import type {
   CodingRuntimeChild,
   CodingRuntimeLimits,
@@ -370,7 +370,13 @@ export class RuntimeHost implements CodingRuntimePort {
     mkdirSync(options.paths.workspacesDir, { recursive: true });
 
     const previousPackRoots = process.env[PACK_ROOTS_ENV];
-    process.env[PACK_ROOTS_ENV] = options.paths.runtimePackDir;
+    // Coding requires exactly one trusted Task Pack. Conversation keeps the
+    // VoxLoom assistant pack; the compiled binary still materializes the
+    // embedded Aerie coding pack beside it for in-process coding delivery.
+    process.env[PACK_ROOTS_ENV] = join(
+      options.paths.runtimePackDir,
+      ASSISTANT_PACK_DIR,
+    );
     activeHost = true;
     try {
       const runtimeOptions: inProcess.InProcessRuntimeOptions = {

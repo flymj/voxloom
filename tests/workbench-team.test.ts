@@ -48,7 +48,8 @@ function agent(name: string, id = crypto.randomUUID()): AgentDefinition {
       maxChildRuntimeSeconds: null,
       maxToolCallsPerTask: null,
     },
-    knowloomKb: null,
+    knowloomKbs: [],
+    dreamTime: null,
     enabled: true,
     revision: 1,
   };

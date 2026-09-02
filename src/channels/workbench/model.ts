@@ -22,7 +22,22 @@ export function mintWorkbenchToken(): string {
   return crypto.randomUUID().replaceAll("-", "");
 }
 
+export interface WorkbenchStoredMessage {
+  messageId: string;
+  direction: "inbound" | "assistant";
+  actorId: string;
+  actorDisplayName: string;
+  text: string;
+  messageType: string;
+  occurredAt: number;
+}
+
 export type WorkbenchPushEvent =
+  | {
+    type: "snapshot";
+    conversationId: string;
+    messages: WorkbenchStoredMessage[];
+  }
   | {
     type: "start";
     conversationId: string;

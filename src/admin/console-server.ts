@@ -11,6 +11,7 @@ import { z } from "zod";
 
 import type { VoxLoomPaths } from "../config/paths.ts";
 import {
+  agentCreateObjectSchema,
   agentCreateSchema,
   type AgentCreateInput,
 } from "../domain.ts";
@@ -46,7 +47,7 @@ const SECURITY_HEADERS = {
   "x-frame-options": "DENY",
 } as const;
 
-const agentPatchSchema = agentCreateSchema.partial().extend({
+const agentPatchSchema = agentCreateObjectSchema.partial().extend({
   expectedRevision: z.number().int().positive(),
 }).strict();
 const channelCreateSchema = z.object({

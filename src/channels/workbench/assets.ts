@@ -7,15 +7,21 @@ export const WORKBENCH_HTML = `<!doctype html>
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="dark">
   <meta name="theme-color" content="#141414">
-  <title>VoxLoom · 工作台</title>
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="VoxLoom">
+  <title>VoxLoom</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/assets/app.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/assets/app.svg">
   <link rel="stylesheet" href="/assets/workbench.css">
 </head>
 <body>
   <div class="login-veil" id="login-veil" hidden>
     <form class="login-card" id="login-form">
-      <p class="eyebrow">LOCAL WORKBENCH</p>
-      <h1>进入本地工作台</h1>
-      <p class="hint" id="login-hint">粘贴 serve 启动链接中的访问令牌。</p>
+      <p class="eyebrow">LOCAL APP</p>
+      <h1>进入 VoxLoom</h1>
+      <p class="hint" id="login-hint">粘贴启动链接中的访问令牌。输入一次后会保存在这台浏览器上。</p>
       <label><span>访问令牌</span><input id="login-token" name="token" type="password" autocomplete="off" spellcheck="false" placeholder="voxloom…"></label>
       <button type="submit">进入工作台</button>
     </form>
@@ -260,7 +266,7 @@ function storeToken(value) {
 }
 function readStoredToken() { return window.localStorage.getItem(TOKEN_KEY) || ""; }
 function showLogin(message) {
-  loginHint.textContent = message || "粘贴 serve 启动链接中的访问令牌。";
+  loginHint.textContent = message || "粘贴启动链接中的访问令牌。输入一次后会保存在这台浏览器上。";
   loginHint.classList.toggle("is-error", Boolean(message));
   loginVeil.hidden = false;
   loginInput.value = "";
@@ -398,7 +404,19 @@ function renderTranscript() {
   transcript.scrollTop = transcript.scrollHeight;
 }
 
+function applySnapshot(messages) {
+  state.messages = Array.isArray(messages) ? messages : [];
+  const last = state.messages[state.messages.length - 1];
+  if (!last || last.direction === "assistant") {
+    state.stream = null;
+    state.activity = null;
+  }
+}
 function applyWorkbenchEvent(event) {
+  if (event.type === "snapshot") {
+    applySnapshot(event.messages);
+    return;
+  }
   if (event.type === "start" || event.type === "delta") {
     state.stream = { streamId: event.streamId, content: event.content || "" };
     if (hasVisibleAnswer(event.content)) state.activity = null;
@@ -456,12 +474,19 @@ function applyWorkbenchEvent(event) {
   }
 }
 
+async function syncConversation(conversationId) {
+  const payload = await api("/conversations/" + encodeURIComponent(conversationId) + "/messages");
+  applySnapshot(payload.messages || []);
+  renderThreads();
+  renderTranscript();
+}
 async function listen(conversationId) {
   if (state.abort) state.abort.abort();
   const abort = new AbortController();
   state.abort = abort;
   while (!abort.signal.aborted) {
     try {
+      await syncConversation(conversationId);
       const response = await api("/conversations/" + encodeURIComponent(conversationId) + "/events", {
         stream: true,
         signal: abort.signal,
@@ -524,11 +549,39 @@ function captureTokenFromUrl() {
   const hash = new URLSearchParams(window.location.hash.replace(/^#/, ""));
   const fromHash = hash.get("token");
   if (fromHash) {
-    storeToken(fromHash);
     history.replaceState(null, "", window.location.pathname + window.location.search);
     return fromHash;
   }
-  return readStoredToken();
+  return "";
+}
+async function enterWithToken(candidate) {
+  state.token = candidate;
+  await boot();
+  storeToken(candidate);
+}
+async function restoreSession() {
+  const fromHash = captureTokenFromUrl();
+  const stored = readStoredToken();
+  const candidates = [];
+  if (fromHash) candidates.push(fromHash);
+  if (stored && stored !== fromHash) candidates.push(stored);
+  if (!candidates.length) { showLogin(); return; }
+  let lastError = null;
+  for (const candidate of candidates) {
+    try {
+      await enterWithToken(candidate);
+      return;
+    } catch (error) {
+      lastError = error;
+      if (!(error && error.status === 401)) {
+        showLogin(error && error.message ? error.message : "无法进入工作台");
+        return;
+      }
+    }
+  }
+  state.token = "";
+  storeToken("");
+  showLogin(lastError && lastError.message ? lastError.message : "访问令牌无效或已失效，请重新输入。");
 }
 
 threadList.addEventListener("click", function(event) {
@@ -598,20 +651,44 @@ composer.addEventListener("submit", async function(event) {
 });
 loginForm.addEventListener("submit", async function(event) {
   event.preventDefault();
-  state.token = loginInput.value.trim();
-  if (!state.token) return;
-  storeToken(state.token);
-  try { await boot(); } catch (error) {
-    state.token = ""; storeToken(""); showLogin(error.message || "无法进入工作台");
+  const value = loginInput.value.trim();
+  if (!value) return;
+  try { await enterWithToken(value); } catch (error) {
+    if (error && error.status === 401) {
+      state.token = ""; storeToken(""); showLogin(error.message || "访问令牌无效或已失效，请重新输入。");
+      return;
+    }
+    showLogin(error && error.message ? error.message : "无法进入工作台");
   }
 });
 
-state.token = captureTokenFromUrl();
-if (state.token) boot().catch(function() { state.token = ""; storeToken(""); showLogin("访问令牌无效或已失效，请重新输入。"); });
-else showLogin();
+restoreSession();
 `;
 
 export const WORKBENCH_JS = WORKBENCH_JS_TEMPLATE.replace(
   "/*WORKBENCH_MARKDOWN*/",
   workbenchMarkdownBrowserSource(),
 );
+
+export const WORKBENCH_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="VoxLoom">
+  <rect width="64" height="64" rx="14" fill="#141414"/>
+  <path d="M14 44 L24 18 L32 34 L40 18 L50 44" fill="none" stroke="#ff6a3d" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>`;
+
+export const WORKBENCH_MANIFEST = `${JSON.stringify({
+  name: "VoxLoom",
+  short_name: "VoxLoom",
+  description: "本地 Agent 工作台",
+  start_url: "/",
+  display: "standalone",
+  background_color: "#111111",
+  theme_color: "#141414",
+  icons: [
+    {
+      src: "/assets/app.svg",
+      sizes: "any",
+      type: "image/svg+xml",
+      purpose: "any",
+    },
+  ],
+}, null, 2)}\n`;

@@ -18,7 +18,13 @@ import type { ChannelConnection, OutboundMessage } from "../../domain.ts";
 import type { CredentialStore } from "../../secrets/credential-store.ts";
 import type { Registry } from "../../storage/registry.ts";
 import type { WorkspaceManager } from "../../workspaces/workspace-manager.ts";
-import { WORKBENCH_CSS, WORKBENCH_HTML, WORKBENCH_JS } from "./assets.ts";
+import {
+  WORKBENCH_CSS,
+  WORKBENCH_HTML,
+  WORKBENCH_ICON_SVG,
+  WORKBENCH_JS,
+  WORKBENCH_MANIFEST,
+} from "./assets.ts";
 import {
   parseWorkbenchAgentId,
   WORKBENCH_CONTENT_KEY,
@@ -28,6 +34,7 @@ import {
   WorkbenchHub,
   workbenchConversationId,
   type WorkbenchPushEvent,
+  type WorkbenchStoredMessage,
 } from "./model.ts";
 import type {
   WorkbenchCollaboration,
@@ -118,16 +125,6 @@ function jsonResponse(status: number, body: unknown): Response {
       "content-type": "application/json; charset=utf-8",
     },
   });
-}
-
-interface WorkbenchStoredMessage {
-  messageId: string;
-  direction: "inbound" | "assistant";
-  actorId: string;
-  actorDisplayName: string;
-  text: string;
-  messageType: string;
-  occurredAt: number;
 }
 
 function publicError(error: unknown): string {
@@ -425,6 +422,12 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     if (request.method === "GET" && url.pathname === "/") {
       return textResponse(WORKBENCH_HTML, "text/html; charset=utf-8");
     }
+    if (request.method === "GET" && url.pathname === "/manifest.webmanifest") {
+      return textResponse(WORKBENCH_MANIFEST, "application/manifest+json; charset=utf-8");
+    }
+    if (request.method === "GET" && url.pathname === "/assets/app.svg") {
+      return textResponse(WORKBENCH_ICON_SVG, "image/svg+xml; charset=utf-8");
+    }
     if (request.method === "GET" && url.pathname === "/assets/workbench.css") {
       return textResponse(WORKBENCH_CSS, "text/css; charset=utf-8");
     }
@@ -505,7 +508,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
       /^\/api\/workbench\/v1\/conversations\/([^/]+)\/events$/u,
     );
     if (events !== null && request.method === "GET") {
-      return this.#sse(decodeURIComponent(events[1]!));
+      return this.#sse(connectionId, decodeURIComponent(events[1]!));
     }
     return jsonResponse(404, { code: "not_found", message: "Not found." });
   }
@@ -635,7 +638,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     return this.#registry.getAgent(agentId)?.displayName ?? "";
   }
 
-  #sse(conversationId: string): Response {
+  #sse(connectionId: string, conversationId: string): Response {
     const encoder = new TextEncoder();
     let unsubscribe: (() => void) | null = null;
     let heartbeat: ReturnType<typeof setInterval> | null = null;
@@ -647,6 +650,11 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
           );
         };
         unsubscribe = this.hub.subscribe(conversationId, send);
+        send({
+          type: "snapshot",
+          conversationId,
+          messages: this.#messages(connectionId, conversationId),
+        });
         heartbeat = setInterval(() => {
           controller.enqueue(encoder.encode(`: ping\n\n`));
         }, 5_000);

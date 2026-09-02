@@ -774,7 +774,7 @@ export class Dispatcher {
         try {
           knowledgeInstruction = workspace === undefined
             ? null
-            : await this.#knowledge.build(workspace, event.text, agent.knowloomKb);
+            : await this.#knowledge.build(workspace, event.text, agent.knowloomKbs);
         } catch {
           knowledgeInstruction = null;
         }

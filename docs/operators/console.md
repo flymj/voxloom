@@ -32,8 +32,9 @@ The process prints one local URL. Open the complete URL, including its
 - Do not share the startup URL or copy it into tickets, chat, screenshots, or
   logs. Anyone with access to the same browser profile can read the stored
   token, so only use this on a trusted machine.
-- Restarting the console issues a new token; the old stored token stops working
-  and the sign-in screen appears.
+- The console token is stored in the data directory and reused across restarts.
+  After the first successful sign-in, the browser keeps it in local storage, so
+  later visits do not ask again unless the token file is deleted.
 - Stop the console with `Ctrl-C`.
 
 An alternate local port can be selected with `console --port 47822`. The
@@ -46,7 +47,8 @@ copy.
 The console deliberately separates a reusable Agent from a running instance:
 
 - **Agent** is a reusable definition containing a name, model, instructions,
-  capabilities, coding execution mode, limits, enabled state, and revision.
+  capabilities, coding execution mode, one or more KnowLoom knowledge bases,
+  limits, enabled state, and revision.
 - **Channel** is one provider connection. One DingTalk Channel can receive many
   groups and direct chats.
 - **Discovered conversation** is a group or direct chat observed by a Channel.

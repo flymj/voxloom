@@ -124,6 +124,13 @@ function verifyInstalledRuntimePackage(
   }
 }
 
+const packageManifest = JSON.parse(readFileSync("package.json", "utf8")) as {
+  version?: unknown;
+};
+if (typeof packageManifest.version !== "string" || packageManifest.version.trim() === "") {
+  throw new Error("package.json is missing a version");
+}
+const packageVersion = packageManifest.version.trim();
 const sourceRevision = gitValue(".", ["rev-parse", "HEAD"]);
 const voxloomDirty = sourceDirty(".");
 const agentCorePath = realpathSync(join("node_modules", "@aerie", "agent-core"));
@@ -155,6 +162,8 @@ const build = Bun.spawnSync([
   "src/main.ts",
   "--outfile",
   outfile,
+  "--define",
+  `VOXLOOM_VERSION=${JSON.stringify(packageVersion)}`,
   "--define",
   `VOXLOOM_SOURCE_REVISION=${JSON.stringify(sourceRevision)}`,
   "--define",

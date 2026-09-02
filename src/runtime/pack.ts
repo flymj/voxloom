@@ -1,14 +1,23 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 
-const PACK_ID = "voxloom.assistant";
+import { AERIE_CODING_PACK_ASSETS } from "./coding-pack-assets.ts";
 
-export function materializeRuntimePack(root: string): void {
+const ASSISTANT_PACK_ID = "voxloom.assistant";
+export const ASSISTANT_PACK_DIR = "voxloom.assistant";
+export const CODING_PACK_DIR = "aerie.coding";
+
+function writeUtf8(path: string, contents: string): void {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, contents, "utf8");
+}
+
+function materializeAssistantPack(root: string): void {
   mkdirSync(join(root, "prompts"), { recursive: true });
   mkdirSync(join(root, "intent"), { recursive: true });
 
-  writeFileSync(
+  writeUtf8(
     join(root, "prompts", "task.md"),
     [
       "# VoxLoom Assistant",
@@ -17,12 +26,11 @@ export function materializeRuntimePack(root: string): void {
       "Keep channel and application identities outside the model context.",
       "",
     ].join("\n"),
-    "utf8",
   );
 
   const intentPack = JSON.stringify({
     schema_version: "flyclaw.host-intent-pack.v2",
-    pack_id: PACK_ID,
+    pack_id: ASSISTANT_PACK_ID,
     version: "1.0.0",
     host_id: "voxloom",
     capability_definitions: [],
@@ -36,14 +44,14 @@ export function materializeRuntimePack(root: string): void {
     },
     provenance: {},
   });
-  writeFileSync(join(root, "intent", "host-intent-pack.json"), intentPack, "utf8");
+  writeUtf8(join(root, "intent", "host-intent-pack.json"), intentPack);
 
   const digest = `sha256:${createHash("sha256").update(intentPack, "utf8").digest("hex")}`;
-  writeFileSync(
+  writeUtf8(
     join(root, "pack.yaml"),
     [
       "schema: flyclaw.agent-pack.v1",
-      `id: ${PACK_ID}`,
+      `id: ${ASSISTANT_PACK_ID}`,
       "version: 1.0.0",
       "kind: task",
       "title: VoxLoom Assistant",
@@ -67,6 +75,25 @@ export function materializeRuntimePack(root: string): void {
       `  digest: ${digest}`,
       "",
     ].join("\n"),
-    "utf8",
   );
+}
+
+function materializeCodingPack(root: string): void {
+  for (const [relative, source] of Object.entries(AERIE_CODING_PACK_ASSETS)) {
+    const path = join(root, relative);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, readFileSync(source));
+  }
+}
+
+export function materializeRuntimePack(root: string): void {
+  mkdirSync(root, { recursive: true });
+  materializeAssistantPack(join(root, ASSISTANT_PACK_DIR));
+  materializeCodingPack(join(root, CODING_PACK_DIR));
+  // Discovery stops at a parent that itself contains pack.yaml.
+  try {
+    unlinkSync(join(root, "pack.yaml"));
+  } catch {
+    // Older data dirs may already be a pack parent without a root manifest.
+  }
 }

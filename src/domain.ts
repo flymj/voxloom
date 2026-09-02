@@ -49,7 +49,49 @@ export const dreamTimeOverrideSchema = dreamTimeSchema
   .or(z.literal("none"))
   .nullable();
 
-export const agentCreateSchema = z
+const knowloomKbIdSchema = z.string().trim().min(1).max(512);
+export const knowloomKbsSchema = z
+  .array(knowloomKbIdSchema)
+  .max(16)
+  .refine((items) => new Set(items).size === items.length, {
+    message: "KnowLoom knowledge bases must be unique",
+  });
+
+function resolveKnowloomKbs(input: {
+  knowloomKbs?: string[] | undefined;
+  knowloomKb?: string | null | undefined;
+}): string[] {
+  if (input.knowloomKbs !== undefined) return [...input.knowloomKbs];
+  const single = input.knowloomKb?.trim() || "";
+  return single === "" ? [] : [single];
+}
+
+export function boundKnowloomKbs(agent: {
+  knowloomKbs?: readonly string[] | null;
+  knowloomKb?: string | null;
+}): string[] {
+  if (Array.isArray(agent.knowloomKbs) && agent.knowloomKbs.length > 0) {
+    return [...agent.knowloomKbs];
+  }
+  const single = agent.knowloomKb?.trim() || "";
+  return single === "" ? [] : [single];
+}
+
+function foldKnowloomInput(value: unknown): unknown {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return value;
+  const record = { ...(value as Record<string, unknown>) };
+  if (record.knowloomKbs === undefined) {
+    record.knowloomKbs = resolveKnowloomKbs({
+      knowloomKb: typeof record.knowloomKb === "string" || record.knowloomKb === null
+        ? record.knowloomKb as string | null
+        : undefined,
+    });
+  }
+  delete record.knowloomKb;
+  return record;
+}
+
+export const agentCreateObjectSchema = z
   .object({
     displayName: z.string().trim().min(1).max(120),
     instructions: z.string().trim().min(1).max(64_000).default(BUILTIN_AGENT_INSTRUCTIONS),
@@ -57,13 +99,17 @@ export const agentCreateSchema = z
     capabilityPacks: agentCapabilitiesSchema,
     codingExecutionMode: codingExecutionModeSchema.default("background"),
     limits: agentLimitsSchema,
-    // KnowLoom KB selector for query-time MCP retrieval: the Agent's
-    // knowledge source rides its definition (and revision snapshots), so
-    // every conversation bound to this Agent searches the same KB.
-    knowloomKb: z.string().trim().min(1).max(512).nullable().default(null),
+    // Query-time KnowLoom retrieval: every conversation bound to this Agent
+    // searches the same set of KBs.
+    knowloomKbs: knowloomKbsSchema.default([]),
     dreamTime: dreamTimeSchema.nullable().default(null),
   })
   .strict();
+
+export const agentCreateSchema = z.preprocess(
+  foldKnowloomInput,
+  agentCreateObjectSchema,
+);
 
 export const channelEventSchema = z
   .object({
@@ -88,8 +134,10 @@ export const channelEventSchema = z
 export type AgentCapability = z.infer<typeof agentCapabilitySchema>;
 export type CodingExecutionMode = z.infer<typeof codingExecutionModeSchema>;
 export type AgentLimits = z.infer<typeof agentLimitsSchema>;
-export type AgentCreate = z.output<typeof agentCreateSchema>;
-export type AgentCreateInput = z.input<typeof agentCreateSchema>;
+export type AgentCreate = z.output<typeof agentCreateObjectSchema>;
+export type AgentCreateInput = z.input<typeof agentCreateObjectSchema> & {
+  knowloomKb?: string | null;
+};
 export type ChannelEvent = z.infer<typeof channelEventSchema>;
 export type Provider = z.infer<typeof providerSchema>;
 

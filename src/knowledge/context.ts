@@ -9,7 +9,7 @@ export interface KnowledgeContextPort {
   build(
     store: WorkspaceStore,
     query: string,
-    knowloomKb?: string | null,
+    knowloomKbs?: readonly string[] | string | null,
   ): string | null | Promise<string | null>;
 }
 
@@ -43,6 +43,17 @@ const MARKDOWN_LOCATOR =
   /^(\s*(?:[-*+]\s*)?)(?:`?[^`\s:：]+\.md`?):\d+(?:-\d+)?[：:]\s*/u;
 const SOURCE_HEADING =
   /^\s*#{1,6}\s*(?:hits?|search results?|sources?|检索结果|搜索结果|证据|来源)\s*$/iu;
+
+function normalizeKnowloomKbs(
+  value: readonly string[] | string | null | undefined,
+): string[] {
+  if (value == null) return [];
+  if (typeof value === "string") {
+    const single = value.trim();
+    return single === "" ? [] : [single];
+  }
+  return [...new Set(value.map((item) => item.trim()).filter((item) => item !== ""))];
+}
 
 function internalFacts(markdown: string): string | null {
   const facts = markdown
@@ -79,43 +90,46 @@ export class WorkspaceKnowledgeContext implements KnowledgeContextPort {
   build(
     store: WorkspaceStore,
     query: string,
-    knowloomKb: string | null = null,
+    knowloomKbs: readonly string[] | string | null = null,
   ): string | null | Promise<string | null> {
-    const kb = this.#knowloom === null ? null : knowloomKb?.trim() || null;
+    const kbs = this.#knowloom === null ? [] : normalizeKnowloomKbs(knowloomKbs);
     const hasLocalKnowledge = store.activeStaticDocumentCount() > 0;
     if (
       decideKnowledgeUse({
         message: query,
-        hasActiveKnowledge: hasLocalKnowledge || kb !== null,
+        hasActiveKnowledge: hasLocalKnowledge || kbs.length > 0,
       }) === "skip"
     ) {
       return null;
     }
     const local = hasLocalKnowledge ? this.#localSection(store, query) : null;
-    if (kb === null) {
+    if (kbs.length === 0) {
       if (local === null) return UNAVAILABLE;
       return local.hits === 0 ? NO_EVIDENCE : `${GUARD}\n\n${local.section}`;
     }
-    return this.#withKnowloom(kb, query, local);
+    return this.#withKnowloom(kbs, query, local);
   }
 
   async #withKnowloom(
-    kb: string,
+    kbs: readonly string[],
     query: string,
     local: { section: string; hits: number } | null,
   ): Promise<string | null> {
-    let federated: string | null;
-    let unavailable = false;
-    try {
-      const markdown = (await this.#knowloom!.search(kb, query)).trim();
-      federated = internalFacts(markdown);
-    } catch {
-      federated = null;
-      unavailable = true;
-    }
+    const searches = await Promise.all(kbs.map(async (kb) => {
+      try {
+        const markdown = (await this.#knowloom!.search(kb, query)).trim();
+        return { facts: internalFacts(markdown), unavailable: false };
+      } catch {
+        return { facts: null, unavailable: true };
+      }
+    }));
+    const federated = searches
+      .map((item) => item.facts)
+      .filter((facts): facts is string => facts !== null);
+    const unavailable = searches.length > 0 && searches.every((item) => item.unavailable);
     const sections = [
       ...(local !== null && local.hits > 0 ? [local.section] : []),
-      ...(federated !== null ? [federated] : []),
+      ...federated,
     ];
     if (sections.length === 0) return unavailable ? UNAVAILABLE : NO_EVIDENCE;
     return `${GUARD}\n\n${sections.join("\n\n")}`;

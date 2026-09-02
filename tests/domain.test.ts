@@ -64,6 +64,21 @@ describe("domain boundary", () => {
     });
     expect(defaulted.instructions).toContain("直接、自然地回答用户的问题");
     expect(defaulted.instructions).toContain("不要提及知识库");
+    expect(defaulted.knowloomKbs).toEqual([]);
+    expect(
+      agentCreateSchema.parse({
+        displayName: "Helper",
+        modelId: "openai:gpt-5",
+        knowloomKb: "kb_cuda",
+      }).knowloomKbs,
+    ).toEqual(["kb_cuda"]);
+    expect(
+      agentCreateSchema.parse({
+        displayName: "Helper",
+        modelId: "openai:gpt-5",
+        knowloomKbs: ["kb_cuda", "kb_semi"],
+      }).knowloomKbs,
+    ).toEqual(["kb_cuda", "kb_semi"]);
 
     const customized = agentCreateSchema.parse({
       displayName: "Specialist",

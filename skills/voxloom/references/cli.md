@@ -9,6 +9,8 @@ voxloom --data-dir DATA provider list|upsert|delete|discover|import --json
 voxloom --data-dir DATA model list|upsert|delete|test --json
 voxloom --data-dir DATA skill-root list|add|sync|refresh --json
 voxloom --data-dir DATA doctor --deep --json
+voxloom version [--json]
+voxloom update [--check] [--yes] [--url URL] [--family-root PATH] [--set-url URL] [--json]
 ```
 
 `connect` remains the shortest path for adding one provider/model credential
@@ -28,7 +30,8 @@ conversation Installation until the Bot/Thread migration promotes that scope.
 `agent add` requires `--name` and `--model`; `--instructions` is optional and
 defaults to the built-in natural-answer behavior. Supplying it stores the
 custom text, while later built-in template updates leave existing Agents
-unchanged.
+unchanged. `--knowloom-kb` accepts one or more comma-separated KnowLoom KB
+ids; `none` clears the binding.
 
 Coding-capable Agents accept:
 
@@ -52,14 +55,28 @@ voxloom --data-dir DATA job list|show|plan|cancel|retry --json
 voxloom --data-dir DATA lease list --json
 voxloom --data-dir DATA tick --until-idle --json
 voxloom --data-dir DATA serve [--workbench-port N] [--workbench-host ADDR]
+voxloom --data-dir DATA app [--port N] [--host ADDR] [--no-open]
 ```
+
+`bun run compile` writes `dist/voxloom`. `bun run install:local` copies it to
+`~/.local/bin/voxloom` and, unless `--no-publish`, writes the family channel
+under `/ppusw/share/flymj_share/flyclaw-family/voxloom/` (override with
+`--family-root` or `FLYCLAW_FAMILY_ROOT`). `voxloom update` reads that
+`manifest.json`, verifies SHA-256, and replaces the installed binary.
 
 `serve` keeps Channel loops (DingTalk, Feishu, and the local workbench) and
 the automation scheduler alive. The workbench is a first-party Channel: it
 does not replace DingTalk or Feishu. `serve` prints a URL with a token; open
 that URL to talk to Agents, `@` a teammate, or let the current Agent hand
 work off. Default bind is loopback; use `--workbench-host 0.0.0.0` on a
-trusted intranet.
+trusted intranet. The token is persisted in the data directory and in the
+browser; later visits do not ask again unless that token is deleted.
+Reconnects reload conversation history instead of staying on a thinking
+placeholder.
+
+`app` is the same process in application form: it starts serve, prints the
+workbench URL, and opens it. The workbench advertises a standalone web app
+manifest so it can be installed from the browser.
 
 If `routine add` omits `--workspace-pool`, the scheduler selects an enabled
 Pool on the local Node with available Node and Pool capacity. `job plan`

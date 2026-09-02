@@ -41,7 +41,7 @@ import {
   type WorkspacePoolCreate,
 } from "../automation/model.ts";
 
-const SCHEMA_VERSION = 27;
+const SCHEMA_VERSION = 28;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS schema_meta(
   singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS agents(
   coding_execution_mode TEXT NOT NULL DEFAULT 'background',
   limits_json TEXT NOT NULL DEFAULT '{"maxConcurrentTasks":null,"maxChildAgentsPerTask":null,"maxTaskRuntimeSeconds":null,"maxChildRuntimeSeconds":null,"maxToolCallsPerTask":null}',
   knowloom_kb TEXT,
+  knowloom_kbs TEXT NOT NULL DEFAULT '[]',
   dream_time TEXT,
   enabled INTEGER NOT NULL,
   revision INTEGER NOT NULL,
@@ -72,6 +73,7 @@ CREATE TABLE IF NOT EXISTS agent_revisions(
   coding_execution_mode TEXT NOT NULL DEFAULT 'background',
   limits_json TEXT NOT NULL,
   knowloom_kb TEXT,
+  knowloom_kbs TEXT NOT NULL DEFAULT '[]',
   dream_time TEXT,
   enabled INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
@@ -650,6 +652,7 @@ interface AgentRow {
   coding_execution_mode: "background" | "foreground";
   limits_json: string;
   knowloom_kb: string | null;
+  knowloom_kbs: string | null;
   dream_time: string | null;
   enabled: number;
   revision: number;
@@ -912,6 +915,38 @@ interface MessageEffectRow {
   last_error: string;
 }
 
+function nextKnowloomKbs(
+  current: readonly string[],
+  patch: Partial<AgentCreateInput>,
+): string[] {
+  if (patch.knowloomKbs !== undefined) return [...patch.knowloomKbs];
+  if (patch.knowloomKb !== undefined) {
+    const single = patch.knowloomKb?.trim() || "";
+    return single === "" ? [] : [single];
+  }
+  return [...current];
+}
+
+function parsePersistedKnowloomKbs(
+  rawJson: string | null | undefined,
+  legacy: string | null | undefined,
+): string[] {
+  if (typeof rawJson === "string" && rawJson.trim() !== "") {
+    try {
+      const parsed = JSON.parse(rawJson) as unknown;
+      if (Array.isArray(parsed)) {
+        return [...new Set(
+          parsed.map((item) => String(item).trim()).filter((item) => item !== ""),
+        )];
+      }
+    } catch {
+      // Fall through to the legacy single-KB column.
+    }
+  }
+  const single = legacy?.trim() || "";
+  return single === "" ? [] : [single];
+}
+
 function agentFromRow(row: AgentRow): AgentDefinition {
   const parsed = agentCreateSchema.parse({
     displayName: row.display_name,
@@ -920,7 +955,7 @@ function agentFromRow(row: AgentRow): AgentDefinition {
     capabilityPacks: JSON.parse(row.capability_packs),
     codingExecutionMode: row.coding_execution_mode,
     limits: JSON.parse(row.limits_json),
-    knowloomKb: row.knowloom_kb ?? null,
+    knowloomKbs: parsePersistedKnowloomKbs(row.knowloom_kbs, row.knowloom_kb),
     dreamTime: row.dream_time ?? null,
   });
   return {
@@ -1749,6 +1784,31 @@ export class Registry {
           `);
           current = 27;
         }
+        if (current === 27) {
+          addColumnIfMissing(
+            db,
+            "agents",
+            "knowloom_kbs",
+            "TEXT NOT NULL DEFAULT '[]'",
+          );
+          addColumnIfMissing(
+            db,
+            "agent_revisions",
+            "knowloom_kbs",
+            "TEXT NOT NULL DEFAULT '[]'",
+          );
+          db.exec(`
+            UPDATE agents
+               SET knowloom_kbs = json_array(knowloom_kb)
+             WHERE knowloom_kb IS NOT NULL AND trim(knowloom_kb) != ''
+               AND (knowloom_kbs IS NULL OR knowloom_kbs = '[]');
+            UPDATE agent_revisions
+               SET knowloom_kbs = json_array(knowloom_kb)
+             WHERE knowloom_kb IS NOT NULL AND trim(knowloom_kb) != ''
+               AND (knowloom_kbs IS NULL OR knowloom_kbs = '[]');
+          `);
+          current = 28;
+        }
         if (current !== version.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
         }
@@ -1787,7 +1847,7 @@ export class Registry {
     this.db.transaction(() => {
       this.db
         .query(
-          "INSERT INTO agents(agent_id,display_name,instructions,model_id,capability_packs,coding_execution_mode,limits_json,knowloom_kb,dream_time,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,1,1,?,?)",
+          "INSERT INTO agents(agent_id,display_name,instructions,model_id,capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,1,1,?,?)",
         )
         .run(
           agentId,
@@ -1797,7 +1857,8 @@ export class Registry {
           JSON.stringify(parsed.capabilityPacks),
           parsed.codingExecutionMode,
           JSON.stringify(parsed.limits),
-          parsed.knowloomKb,
+          parsed.knowloomKbs[0] ?? null,
+          JSON.stringify(parsed.knowloomKbs),
           parsed.dreamTime,
           now,
           now,
@@ -1851,8 +1912,7 @@ export class Registry {
           patch.limits === undefined
             ? current.limits
             : { ...current.limits, ...patch.limits },
-        knowloomKb:
-          patch.knowloomKb === undefined ? current.knowloomKb : patch.knowloomKb,
+        knowloomKbs: nextKnowloomKbs(current.knowloomKbs, patch),
         dreamTime:
           patch.dreamTime === undefined ? current.dreamTime : patch.dreamTime,
       });
@@ -1861,7 +1921,7 @@ export class Registry {
         .query(
           `UPDATE agents
            SET display_name=?,instructions=?,model_id=?,capability_packs=?,coding_execution_mode=?,limits_json=?,
-               knowloom_kb=?,dream_time=?,revision=revision+1,updated_at=?
+               knowloom_kb=?,knowloom_kbs=?,dream_time=?,revision=revision+1,updated_at=?
            WHERE agent_id=? AND revision=?`,
         )
         .run(
@@ -1871,7 +1931,8 @@ export class Registry {
           JSON.stringify(parsed.capabilityPacks),
           parsed.codingExecutionMode,
           JSON.stringify(parsed.limits),
-          parsed.knowloomKb,
+          parsed.knowloomKbs[0] ?? null,
+          JSON.stringify(parsed.knowloomKbs),
           parsed.dreamTime,
           now,
           agentId,
@@ -1910,10 +1971,10 @@ export class Registry {
       .query(
         `INSERT INTO agent_revisions(
            agent_id,revision,display_name,instructions,model_id,
-           capability_packs,coding_execution_mode,limits_json,knowloom_kb,dream_time,enabled,created_at
+           capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,enabled,created_at
          )
          SELECT agent_id,revision,display_name,instructions,model_id,
-                capability_packs,coding_execution_mode,limits_json,knowloom_kb,dream_time,enabled,?
+                capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,enabled,?
          FROM agents WHERE agent_id=?`,
       )
       .run(createdAt, agentId);

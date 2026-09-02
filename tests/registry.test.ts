@@ -138,7 +138,7 @@ describe("registry", () => {
       reactionEmoji: "👀",
     });
     expect(registry.count("message_effects")).toBe(0);
-    expect(registry.schemaVersion()).toBe(27);
+    expect(registry.schemaVersion()).toBe(28);
   });
 
   test("migrates a v22 message effect without losing its reaction state", () => {
@@ -175,7 +175,7 @@ describe("registry", () => {
 
     const registry = Registry.open(path);
     registries.push(registry);
-    expect(registry.schemaVersion()).toBe(27);
+    expect(registry.schemaVersion()).toBe(28);
     expect(registry.getMessageEffect("inbox-v22")).toMatchObject({
       reactionState: "applied",
       reactionReceipt: "",
@@ -198,7 +198,7 @@ describe("registry", () => {
       modelId: "fixture:model",
       capabilityPacks: ["coding"],
     });
-    expect(registry.schemaVersion()).toBe(27);
+    expect(registry.schemaVersion()).toBe(28);
     expect(created.codingExecutionMode).toBe("background");
     expect(registry.count("coding_task_message_schedule")).toBe(0);
     expect(
@@ -256,7 +256,7 @@ describe("registry", () => {
 
     const registry = Registry.open(path);
     registries.push(registry);
-    expect(registry.schemaVersion()).toBe(27);
+    expect(registry.schemaVersion()).toBe(28);
     expect(registry.count("runtime_sessions")).toBe(2);
     expect(registry.getRuntimeSession("scope-1")).toMatchObject({
       createdInstructionRevision: 2,
@@ -300,7 +300,7 @@ describe("registry", () => {
 
     const registry = Registry.open(path);
     registries.push(registry);
-    expect(registry.schemaVersion()).toBe(27);
+    expect(registry.schemaVersion()).toBe(28);
     expect(registry.getCodingTaskSchedule("legacy-task")?.status).toBe("completed");
     const raw = new Database(path, { strict: true });
     const scheduleSql = raw.query(
@@ -390,6 +390,7 @@ describe("registry", () => {
       displayName: "Legacy v10",
       revision: 2,
       dreamTime: null,
+      knowloomKbs: [],
     });
     expect(
       registry.getAgentRevision("00000000-0000-4000-8000-000000000010", 2),
@@ -426,6 +427,73 @@ describe("registry", () => {
     expect(() =>
       registry.updateAgent(scheduled.agentId, scheduled.revision, { dreamTime: "9:5" }),
     ).toThrow();
+  });
+
+  test("migrates a v27 single KnowLoom binding into a KB list", () => {
+    const root = mkdtempSync(join(tmpdir(), "voxloom-registry-v27-kb-"));
+    roots.push(root);
+    const path = join(root, "registry.sqlite");
+    const legacy = new Database(path, { create: true, strict: true });
+    legacy.exec(`
+      CREATE TABLE schema_meta(
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+        version INTEGER NOT NULL
+      );
+      INSERT INTO schema_meta(singleton,version) VALUES(1,27);
+      CREATE TABLE agents(
+        agent_id TEXT PRIMARY KEY,
+        display_name TEXT NOT NULL,
+        instructions TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        capability_packs TEXT NOT NULL,
+        coding_execution_mode TEXT NOT NULL DEFAULT 'background',
+        limits_json TEXT NOT NULL,
+        knowloom_kb TEXT,
+        dream_time TEXT,
+        enabled INTEGER NOT NULL,
+        revision INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      INSERT INTO agents VALUES(
+        '00000000-0000-4000-8000-000000000027',
+        'Legacy v27','Answer.','fixture:model','["assistant"]','background',
+        '{"maxConcurrentTasks":null,"maxChildAgentsPerTask":null,"maxTaskRuntimeSeconds":null,"maxChildRuntimeSeconds":null,"maxToolCallsPerTask":null}',
+        'kb_cuda',NULL,1,1,1,1
+      );
+      CREATE TABLE agent_revisions(
+        agent_id TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        display_name TEXT NOT NULL,
+        instructions TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        capability_packs TEXT NOT NULL,
+        coding_execution_mode TEXT NOT NULL DEFAULT 'background',
+        limits_json TEXT NOT NULL,
+        knowloom_kb TEXT,
+        dream_time TEXT,
+        enabled INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY(agent_id, revision)
+      );
+      INSERT INTO agent_revisions VALUES(
+        '00000000-0000-4000-8000-000000000027',1,
+        'Legacy v27','Answer.','fixture:model','["assistant"]','background',
+        '{"maxConcurrentTasks":null,"maxChildAgentsPerTask":null,"maxTaskRuntimeSeconds":null,"maxChildRuntimeSeconds":null,"maxToolCallsPerTask":null}',
+        'kb_cuda',NULL,1,1
+      );
+    `);
+    legacy.close();
+
+    const registry = Registry.open(path);
+    registries.push(registry);
+    expect(registry.schemaVersion()).toBe(28);
+    expect(registry.getAgent("00000000-0000-4000-8000-000000000027")).toMatchObject({
+      knowloomKbs: ["kb_cuda"],
+    });
+    expect(
+      registry.getAgentRevision("00000000-0000-4000-8000-000000000027", 1),
+    ).toMatchObject({ knowloomKbs: ["kb_cuda"] });
   });
 
   test("deduplicates one transport event transactionally", () => {

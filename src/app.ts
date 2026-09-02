@@ -296,6 +296,8 @@ export interface AppHostOptions {
     hostname?: string;
     port?: number;
     autoCreate?: boolean;
+    application?: boolean;
+    open?: boolean;
   };
 }
 
@@ -683,6 +685,19 @@ export class AppHost {
 
 }
 
+function openLocalApplication(url: string): void {
+  const command = process.platform === "darwin"
+    ? ["open", url]
+    : process.platform === "win32"
+    ? ["cmd", "/c", "start", "", url]
+    : ["xdg-open", url];
+  try {
+    Bun.spawn(command, { stdout: "ignore", stderr: "ignore", stdin: "ignore" });
+  } catch {
+    // The printed URL is enough when a browser cannot be launched.
+  }
+}
+
 export async function serveApp(
   paths: VoxLoomPaths,
   waitForShutdown: ShutdownWaiter = waitForShutdownSignal,
@@ -691,7 +706,13 @@ export async function serveApp(
   const host = await AppHost.start(paths, options);
   try {
     if (host.workbenchOpenUrl) {
-      process.stdout.write(`VoxLoom workbench: ${host.workbenchOpenUrl}\n`);
+      const label = options.workbench?.application === true
+        ? "VoxLoom app"
+        : "VoxLoom workbench";
+      process.stdout.write(`${label}: ${host.workbenchOpenUrl}\n`);
+      if (options.workbench?.open === true) {
+        openLocalApplication(host.workbenchOpenUrl);
+      }
     }
     await waitForShutdown();
   } finally {

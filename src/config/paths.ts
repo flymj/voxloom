@@ -23,7 +23,7 @@ export function resolvePaths(
   const root = isAbsolute(configuredRoot)
     ? resolve(configuredRoot)
     : resolve(process.cwd(), configuredRoot);
-  const rawExecutor = environment.VOXLOOM_CODING_EXECUTOR?.trim() || "aerie";
+  const rawExecutor = environment.VOXLOOM_CODING_EXECUTOR?.trim() || "runtime";
   if (rawExecutor !== "aerie" && rawExecutor !== "runtime") {
     throw new Error("VOXLOOM_CODING_EXECUTOR must be aerie or runtime");
   }

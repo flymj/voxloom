@@ -47,25 +47,29 @@ test("binds and clears the Agent-level KnowLoom KB with revision snapshots", () 
   const value = fixture();
   try {
     const agent = value.registry.getAgent(value.installation.agentId)!;
-    expect(agent.knowloomKb).toBeNull();
+    expect(agent.knowloomKbs).toEqual([]);
     const bound = value.registry.updateAgent(agent.agentId, agent.revision, {
       knowloomKb: "kb_cuda",
     });
-    expect(bound.knowloomKb).toBe("kb_cuda");
+    expect(bound.knowloomKbs).toEqual(["kb_cuda"]);
     // The pinned revision snapshot carries the binding.
     expect(
-      value.registry.getAgentRevision(agent.agentId, bound.revision)?.knowloomKb,
-    ).toBe("kb_cuda");
+      value.registry.getAgentRevision(agent.agentId, bound.revision)?.knowloomKbs,
+    ).toEqual(["kb_cuda"]);
     // resolveInstallationAgent surfaces the binding for dispatch.
     expect(
       value.registry.resolveInstallationAgent(
         value.registry.getInstallation(value.installation.installationId)!,
-      )?.knowloomKb,
-    ).toBe("kb_cuda");
-    const cleared = value.registry.updateAgent(agent.agentId, bound.revision, {
+      )?.knowloomKbs,
+    ).toEqual(["kb_cuda"]);
+    const many = value.registry.updateAgent(bound.agentId, bound.revision, {
+      knowloomKbs: ["kb_cuda", "kb_semi"],
+    });
+    expect(many.knowloomKbs).toEqual(["kb_cuda", "kb_semi"]);
+    const cleared = value.registry.updateAgent(many.agentId, many.revision, {
       knowloomKb: null,
     });
-    expect(cleared.knowloomKb).toBeNull();
+    expect(cleared.knowloomKbs).toEqual([]);
     // A second Agent keeps its own binding independently.
     const other = value.registry.createAgent({
       displayName: "Semi Guru",
@@ -73,8 +77,8 @@ test("binds and clears the Agent-level KnowLoom KB with revision snapshots", () 
       modelId: "fixture:model",
       knowloomKb: "kb_semi",
     });
-    expect(other.knowloomKb).toBe("kb_semi");
-    expect(value.registry.getAgent(agent.agentId)?.knowloomKb).toBeNull();
+    expect(other.knowloomKbs).toEqual(["kb_semi"]);
+    expect(value.registry.getAgent(agent.agentId)?.knowloomKbs).toEqual([]);
   } finally {
     value.workspaces.close();
     value.registry.close();
@@ -110,9 +114,20 @@ test("a bound KB exposes facts without provenance metadata", async () => {
       { kb: "kb_cuda", query: "Rivet 支持删除 review report 吗？" },
     ]);
 
+    const both = await context.build(store, "Rivet 支持删除 review report 吗？", [
+      "kb_cuda",
+      "kb_semi",
+    ]);
+    expect(both).toContain("是的，已支持。");
+    expect(searches).toEqual([
+      { kb: "kb_cuda", query: "Rivet 支持删除 review report 吗？" },
+      { kb: "kb_cuda", query: "Rivet 支持删除 review report 吗？" },
+      { kb: "kb_semi", query: "Rivet 支持删除 review report 吗？" },
+    ]);
+
     // Greetings still skip retrieval entirely.
     expect(await context.build(store, "你好", "kb_cuda")).toBeNull();
-    expect(searches).toHaveLength(1);
+    expect(searches).toHaveLength(3);
   } finally {
     value.workspaces.close();
     value.registry.close();

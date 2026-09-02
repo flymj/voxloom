@@ -11,6 +11,7 @@ interface AgentContinuityRow {
   coding_execution_mode: "background" | "foreground";
   limits_json: string;
   knowloom_kb: string | null;
+  knowloom_kbs: string | null;
   enabled: number;
   revision: number;
 }
@@ -40,6 +41,26 @@ interface InstallationContinuityRow {
   revision: number;
 }
 
+function parseContinuityKnowloomKbs(
+  rawJson: string | null,
+  legacy: string | null,
+): string[] {
+  if (typeof rawJson === "string" && rawJson.trim() !== "") {
+    try {
+      const parsed = JSON.parse(rawJson) as unknown;
+      if (Array.isArray(parsed)) {
+        return [...new Set(
+          parsed.map((item) => String(item).trim()).filter((item) => item !== ""),
+        )];
+      }
+    } catch {
+      // Fall through to the legacy single-KB column.
+    }
+  }
+  const single = legacy?.trim() || "";
+  return single === "" ? [] : [single];
+}
+
 export interface RegistryContinuitySnapshot {
   agents: Array<{
     agentId: string;
@@ -50,6 +71,7 @@ export interface RegistryContinuitySnapshot {
     codingExecutionMode: "background" | "foreground";
     limits: unknown;
     knowloomKb: string | null;
+    knowloomKbs: string[];
     enabled: boolean;
     revision: number;
   }>;
@@ -85,7 +107,7 @@ export function registryContinuitySnapshot(
   try {
     const agents = db.query(`
       SELECT agent_id,display_name,instructions,model_id,capability_packs,
-             coding_execution_mode,limits_json,knowloom_kb,enabled,revision
+             coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,enabled,revision
       FROM agents ORDER BY agent_id
     `).all() as AgentContinuityRow[];
     const codingWorkspaces = db.query(`
@@ -108,6 +130,7 @@ export function registryContinuitySnapshot(
         codingExecutionMode: row.coding_execution_mode,
         limits: JSON.parse(row.limits_json) as unknown,
         knowloomKb: row.knowloom_kb,
+        knowloomKbs: parseContinuityKnowloomKbs(row.knowloom_kbs, row.knowloom_kb),
         enabled: row.enabled === 1,
         revision: row.revision,
       })),

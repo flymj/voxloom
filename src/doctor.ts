@@ -125,6 +125,7 @@ export interface IntakeRoutingDiagnostics {
 
 export interface DoctorReport {
   ok: boolean;
+  version: string;
   binaryMode: string;
   dataDir: string;
   configuredRuntimeModel: string;
@@ -428,7 +429,7 @@ export function inspectCodingTaskDiagnostics(
     deadLetterDeliveries: diagnosticIds(deadLetterDeliveries),
   };
   const issues: string[] = [];
-  if (diagnostics.registrySchemaVersion !== 26) {
+  if (diagnostics.registrySchemaVersion !== 28) {
     issues.push(
       `unexpected Registry schema ${diagnostics.registrySchemaVersion}`,
     );
@@ -2230,6 +2231,7 @@ export async function runDoctor(
     deep && restartPhase === undefined && !("unavailable" in runtime);
   const report: DoctorReport = {
     ok: issues.length === 0,
+    version: BUILD_INFO.version,
     binaryMode: BUILD_INFO.binaryMode,
     dataDir: paths.root,
     configuredRuntimeModel,

@@ -44,6 +44,8 @@ test("embeds a CSP-compatible localized workbench that remembers its token local
   expect(CONSOLE_HTML).not.toMatch(/\sstyle=/iu);
   expect(CONSOLE_HTML).toContain("login-veil");
   expect(CONSOLE_JS).toContain("voxloom.console.token");
+  expect(CONSOLE_JS).toContain("function agentKbIds");
+  expect(CONSOLE_JS).toContain("knowloomKbs");
   expect(CONSOLE_JS).toContain("window.localStorage.setItem");
   expect(CONSOLE_JS).toContain("window.localStorage.removeItem");
   expect(CONSOLE_JS).toContain("history.replaceState");

@@ -32,6 +32,17 @@ import {
   RuntimeAnnouncementDraftPort,
   type AnnouncementDraftPort,
 } from "./announcements/draft-service.ts";
+import { BUILD_INFO } from "./build-info.ts";
+import {
+  downloadArtifact,
+  fetchManifest,
+  inspectUpdate,
+  installTarget,
+  persistUpdateUrl,
+  replaceBinary,
+  resolveUpdateUrl,
+  UpdateError,
+} from "./release/update.ts";
 
 export interface CliResult {
   code: number;
@@ -52,7 +63,7 @@ interface ParsedOptions {
 
 const HELP = `Usage:
   voxloom [--data-dir PATH] init [--json]
-  voxloom [--data-dir PATH] agent add --name NAME --model MODEL [--instructions TEXT] [--capabilities assistant,coding] [--coding-execution-mode background|foreground] [--knowloom-kb KB] [--dream-time HH:mm|none] [limits] [--json]
+  voxloom [--data-dir PATH] agent add --name NAME --model MODEL [--instructions TEXT] [--capabilities assistant,coding] [--coding-execution-mode background|foreground] [--knowloom-kb KB[,KB...]] [--dream-time HH:mm|none] [limits] [--json]
   voxloom [--data-dir PATH] agent list|show|update|enable|disable [options] [--json]
   voxloom [--data-dir PATH] coding-workspace add|list|show|enable|disable [options] [--json]
   voxloom [--data-dir PATH] node list|show|configure|enable|disable [options] [--json]
@@ -90,9 +101,12 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] announcement list|show|edit|confirm|retry-target [options] [--json]
   voxloom [--data-dir PATH] coding projection verify --installation ID [--json]
   voxloom [--data-dir PATH] console [--port N] [--host ADDR]
+  voxloom [--data-dir PATH] app [--port N] [--host ADDR] [--no-open]
   voxloom [--data-dir PATH] serve [--workbench-port N] [--workbench-host ADDR]
   voxloom [--data-dir PATH] tick [--until-idle] [--max-jobs N] [--json]
-  voxloom [--data-dir PATH] doctor [--deep] [--json]`;
+  voxloom [--data-dir PATH] doctor [--deep] [--json]
+  voxloom version [--json]
+  voxloom update [--check] [--yes] [--url URL] [--family-root PATH] [--set-url URL] [--json]`;
 
 function optionName(token: string): string {
   return token.split("=", 1)[0] ?? token;
@@ -195,12 +209,17 @@ const AGENT_CONFIG_OPTIONS = [
   "--max-tool-calls",
 ] as const;
 
-// "none" clears the binding on update; a bare selector sets it.
-function agentKnowloomKb(options: ParsedOptions): string | null | undefined {
+// "none" clears the binding on update; comma-separated selectors set many.
+function agentKnowloomKbs(options: ParsedOptions): string[] | undefined {
   const raw = options.values.get("--knowloom-kb");
   if (raw === undefined) return undefined;
   const value = raw.trim();
-  return value === "" || value === "none" ? null : value;
+  if (value === "" || value === "none") return [];
+  const items = [...new Set(value.split(",").map((item) => item.trim()).filter(Boolean))];
+  if (items.some((item) => item.length > 512)) {
+    throw new Error("--knowloom-kb entries must be at most 512 characters");
+  }
+  return items;
 }
 
 function agentCapabilities(options: ParsedOptions): AgentCapability[] | undefined {
@@ -293,6 +312,72 @@ function labels(options: ParsedOptions, name = "--labels"): string[] | undefined
     .map((item) => item.trim())
     .filter((item) => item !== "");
   return values;
+}
+
+async function updateCommand(args: readonly string[], json: boolean): Promise<CliResult> {
+  const options = parseOptions(
+    args,
+    ["--url", "--family-root", "--set-url"],
+    ["--check", "--yes"],
+  );
+  const setUrl = options.values.get("--set-url");
+  if (setUrl !== undefined) persistUpdateUrl(setUrl);
+  const flaggedUrl = options.values.get("--url");
+  const flaggedFamily = options.values.get("--family-root");
+  const url = resolveUpdateUrl({
+    ...(flaggedUrl === undefined ? {} : { url: flaggedUrl }),
+    ...(flaggedFamily === undefined ? {} : { familyRoot: flaggedFamily }),
+  });
+  if (setUrl !== undefined && options.values.get("--url") === undefined && !options.flags.has("--check")) {
+    return success(
+      json ? { url, text: `OTA manifest: ${url}` } : `OTA manifest: ${url}`,
+      json,
+    );
+  }
+  const manifest = await fetchManifest(url);
+  const check = inspectUpdate(manifest, url);
+  const size = check.artifact?.size
+    ? `  ${Math.round(check.artifact.size / 1024 / 1024)}MB`
+    : "";
+  const summary = [
+    `current: ${check.current}`,
+    `latest:  ${check.latest}`,
+    `source:  ${url}`,
+    `target:  ${check.platform}${size}`,
+    check.notes === "" ? "" : `notes:   ${check.notes}`,
+  ].filter(Boolean).join("\n");
+  if (!check.newer) {
+    return success(
+      json ? { ...check, text: `${summary}\nAlready up to date.` } : `${summary}\nAlready up to date.`,
+      json,
+    );
+  }
+  if (check.artifact === null) {
+    throw new Error(`Update ${check.latest} has no artifact for ${check.platform}`);
+  }
+  if (options.flags.has("--check")) {
+    return success(
+      json
+        ? { ...check, text: `${summary}\nUpdate available. Run \`voxloom update\` to install.` }
+        : `${summary}\nUpdate available. Run \`voxloom update\` to install.`,
+      json,
+    );
+  }
+  if (!options.flags.has("--yes")) {
+    return success(
+      json ? { ...check, text: `${summary}\nPass --yes to install ${check.latest}.` } : `${summary}\nPass --yes to install ${check.latest}.`,
+      json,
+    );
+  }
+  const bytes = await downloadArtifact(check.artifact);
+  const target = installTarget();
+  replaceBinary(target, bytes);
+  return success(
+    json
+      ? { ...check, path: target, text: `Updated ${target} to ${check.latest}. Restart voxloom to use it.` }
+      : `Updated ${target} to ${check.latest}. Restart voxloom to use it.`,
+    json,
+  );
 }
 
 function success(value: unknown, json: boolean): CliResult {
@@ -390,7 +475,7 @@ async function agentCommand(
     const capabilities = agentCapabilities(options);
     const codingExecutionMode = agentCodingExecutionMode(options);
     const limits = agentLimits(options);
-    const knowloomKb = agentKnowloomKb(options);
+    const knowloomKbs = agentKnowloomKbs(options);
     const dreamTime = agentDreamTime(options);
     const input: AgentCreateInput = {
       displayName: required(options, "--name"),
@@ -403,7 +488,7 @@ async function agentCommand(
       input.codingExecutionMode = codingExecutionMode;
     }
     if (limits !== undefined) input.limits = limits;
-    if (knowloomKb !== undefined) input.knowloomKb = knowloomKb;
+    if (knowloomKbs !== undefined) input.knowloomKbs = knowloomKbs;
     if (dreamTime !== undefined) input.dreamTime = dreamTime;
     return success(
       admin.createAgent(input),
@@ -434,7 +519,7 @@ async function agentCommand(
     const capabilities = agentCapabilities(options);
     const codingExecutionMode = agentCodingExecutionMode(options);
     const limits = agentLimits(options);
-    const knowloomKb = agentKnowloomKb(options);
+    const knowloomKbs = agentKnowloomKbs(options);
     const dreamTime = agentDreamTime(options);
     if (displayName !== undefined) patch.displayName = displayName;
     if (modelId !== undefined) patch.modelId = modelId;
@@ -444,7 +529,7 @@ async function agentCommand(
       patch.codingExecutionMode = codingExecutionMode;
     }
     if (limits !== undefined) patch.limits = limits;
-    if (knowloomKb !== undefined) patch.knowloomKb = knowloomKb;
+    if (knowloomKbs !== undefined) patch.knowloomKbs = knowloomKbs;
     if (dreamTime !== undefined) patch.dreamTime = dreamTime;
     return success(
       admin.updateAgent(
@@ -1787,18 +1872,51 @@ export async function runCli(
     if (command === undefined || command === "help" || command === "--help" || command === "-h") {
       return success(HELP, false);
     }
+    if (command === "version" || command === "--version" || command === "-V") {
+      parseOptions(args, []);
+      const compiled = BUILD_INFO.binaryMode === "compiled";
+      return success(
+        invocation.json
+          ? {
+            version: BUILD_INFO.version,
+            binary: BUILD_INFO.binaryMode,
+            sourceRevision: BUILD_INFO.voxloomSourceRevision,
+            sourceDirty: BUILD_INFO.voxloomSourceDirty,
+            runtimeRevision: BUILD_INFO.runtimeSourceRevision,
+            runtimeDirty: BUILD_INFO.runtimeSourceDirty,
+          }
+          : `voxloom ${BUILD_INFO.version}${compiled ? " (self-contained)" : ""}`,
+        invocation.json,
+      );
+    }
+    if (command === "update") {
+      return await updateCommand(args, invocation.json);
+    }
     mkdirSync(invocation.paths.root, { recursive: true });
-    if (command === "serve") {
-      const options = parseOptions(args, ["--workbench-port", "--workbench-host"]);
-      const workbenchPort = integer(options, "--workbench-port", false) ?? 47_823;
-      const hostname = options.values.get("--workbench-host");
+    if (command === "serve" || command === "app") {
+      const application = command === "app";
+      const options = parseOptions(
+        args,
+        application
+          ? ["--port", "--host"]
+          : ["--workbench-port", "--workbench-host"],
+        application ? ["--no-open"] : [],
+      );
+      const workbenchPort = integer(
+        options,
+        application ? "--port" : "--workbench-port",
+        false,
+      ) ?? 47_823;
+      const hostname = options.values.get(application ? "--host" : "--workbench-host");
       await serveApp(invocation.paths, waitForShutdownSignal, {
         workbench: {
           port: workbenchPort,
+          application,
+          open: application && !options.flags.has("--no-open"),
           ...(hostname === undefined ? {} : { hostname }),
         },
       });
-      return success("VoxLoom stopped", false);
+      return success(application ? "VoxLoom app stopped" : "VoxLoom stopped", false);
     }
     if (command === "console") {
       const options = parseOptions(args, ["--port", "--host"]);
@@ -1977,7 +2095,7 @@ export async function runCli(
     }
   } catch (error) {
     return {
-      code: 2,
+      code: error instanceof UpdateError ? 1 : 2,
       stdout: "",
       stderr: String(redact(error instanceof Error ? error.message : String(error), knownSecrets)),
     };

@@ -31,6 +31,7 @@ test("resolves an Aerie coding executor with an explicit Runtime rollback", () =
     aerieBinary: "/opt/aerie/bin/aerie",
     aerieDataDir: "/srv/aerie-data",
   });
+  expect(resolvePaths(dataDir).codingExecutor).toBe("runtime");
   expect(resolvePaths(dataDir, { VOXLOOM_CODING_EXECUTOR: "runtime" }).codingExecutor)
     .toBe("runtime");
   expect(() => resolvePaths(dataDir, { VOXLOOM_CODING_EXECUTOR: "other" }))
@@ -280,6 +281,7 @@ test("initializes and creates two distinct Agents", async () => {
   expect(JSON.parse(first.stdout).agentId).not.toBe(JSON.parse(second.stdout).agentId);
   expect(JSON.parse(first.stdout)).toMatchObject({
     capabilityPacks: ["assistant"],
+    knowloomKbs: [],
     limits: {
       maxConcurrentTasks: null,
       maxChildAgentsPerTask: null,
@@ -288,6 +290,42 @@ test("initializes and creates two distinct Agents", async () => {
       maxToolCallsPerTask: null,
     },
   });
+});
+
+test("binds multiple KnowLoom KBs from a comma-separated CLI flag", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "voxloom-cli-kbs-"));
+  roots.push(dataDir);
+  const created = await runCli([
+    "--data-dir",
+    dataDir,
+    "agent",
+    "add",
+    "--name",
+    "Guru",
+    "--model",
+    "fixture:model",
+    "--knowloom-kb",
+    "kb_cuda,kb_semi",
+    "--json",
+  ]);
+  expect(created.code).toBe(0);
+  expect(JSON.parse(created.stdout).knowloomKbs).toEqual(["kb_cuda", "kb_semi"]);
+  const agentId = JSON.parse(created.stdout).agentId as string;
+  const updated = await runCli([
+    "--data-dir",
+    dataDir,
+    "agent",
+    "update",
+    "--agent",
+    agentId,
+    "--expected-revision",
+    "1",
+    "--knowloom-kb",
+    "none",
+    "--json",
+  ]);
+  expect(updated.code).toBe(0);
+  expect(JSON.parse(updated.stdout).knowloomKbs).toEqual([]);
 });
 
 test("creates an Agent with built-in behavior when instructions are omitted", async () => {
@@ -1229,7 +1267,7 @@ test("doctor deep proves two isolated groups without live credentials", async ()
   expect(report.codingForegroundRecovery).toBe("passed");
   expect(report.codingProtocolCompatibility).toBe("passed");
   expect(report.codingTaskDiagnostics).toMatchObject({
-    registrySchemaVersion: 26,
+    registrySchemaVersion: 28,
     workspaceSchemaVersions: [],
     schedulesWithoutTasks: { count: 0, ids: [] },
     tasksWithoutSchedules: { count: 0, ids: [] },

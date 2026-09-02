@@ -21,20 +21,46 @@ the installation that produced it. Delivered group conversation windows can
 produce typed, pending solution/decision/suggestion/issue candidates; only an
 explicit confirmation activates them.
 
-## Build and verify
+## Build, install, and release
+
+Compile one self-contained binary (Bun is not required on the target machine):
 
 ```bash
 bun install --frozen-lockfile
 bun test
 bun run typecheck
-bun run compile
-bun run smoke:compiled
+bun run compile                 # writes dist/voxloom for this host
+VOXLOOM_BUILD_TARGET=bun-linux-x64 bun run compile   # dist/voxloom-linux-x64
+```
+
+Install locally and publish the family channel, the same way Aerie and Rivet do:
+
+```bash
+bun run install:local -- --notes "what changed"
+# copies dist/voxloom to ~/.local/bin/voxloom
+# writes /ppusw/share/flymj_share/flyclaw-family/voxloom/manifest.json
+```
+
+`--no-publish` installs only the local binary. `--family-root PATH` publishes
+somewhere else. `FLYCLAW_FAMILY_ROOT` and `VOXLOOM_FAMILY_ROOT` also work.
+Cross-compile every platform you ship, then `bun run publish:family`.
+
+Clients:
+
+```bash
+voxloom version
+voxloom update --check
+voxloom update --yes
 ```
 
 The compiled smoke starts `dist/voxloom` from a source-free working directory,
 runs the deep doctor, exercises two separate compiled-process recovery phases,
 loads the embedded administration console, performs a revision-checked Agent
-mutation, and samples both process trees for Python or sidecars.
+mutation, and samples both process trees for Python or sidecars:
+
+```bash
+bun run smoke:compiled
+```
 
 ## Local administration console
 
@@ -44,12 +70,24 @@ Start the non-technical workbench from the same executable:
 ./dist/voxloom --data-dir /path/to/voxloom-data console
 ```
 
-Open the complete local URL printed at startup. It includes a temporary token
-in the URL fragment; do not share it. The console listens on loopback only and
-can run alongside `voxloom serve` against the same data directory. The browser
-remembers the token in local storage, so later visits reopen the console
-without pasting it; if no token is stored, a sign-in screen asks for it once.
-Stop it with `Ctrl-C`.
+Open the complete local URL printed at startup. It includes a token in the URL
+fragment; do not share it. The token is stored in the data directory and reused
+across restarts. The console listens on loopback only and can run alongside
+`voxloom serve` against the same data directory. The browser remembers the
+token in local storage, so later visits reopen the console without pasting it;
+if no token is stored, a sign-in screen asks for it once. Stop it with
+`Ctrl-C`.
+
+Start the workbench as a local application from the same executable:
+
+```bash
+./dist/voxloom --data-dir /path/to/voxloom-data app
+```
+
+The process prints a loopback URL and opens it. The workbench is also an
+installable web app (`display: standalone`). After the first sign-in, the
+browser keeps the token; reconnecting the live transcript reloads history
+instead of staying on “正在思考”.
 
 ## Operator flow
 
