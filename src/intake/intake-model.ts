@@ -26,6 +26,7 @@ const codingTaskBriefV2Schema = z
   .object({
     schemaVersion: z.literal("voxloom.coding-task-brief.v2"),
     intention: boundedText(500),
+    spoken: boundedText(240).optional(),
     steps: z.array(boundedText(240)).min(2).max(5),
     deliverables: z.array(boundedText(200)).max(5),
     assumptions: z.array(boundedText(240)).max(5),

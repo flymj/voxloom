@@ -18,18 +18,24 @@ const brief = {
   source: "model" as const,
 };
 
-test("renders the persisted model brief without another preparation step", () => {
+test("renders a spoken acknowledgement without the internal investigation form", () => {
   const group = renderCodingTaskAcknowledgement(brief, "group");
   const direct = renderCodingTaskAcknowledgement(brief, "direct");
-  expect(group).toContain("收到，已交给后台 Coding Agent 处理");
-  expect(group).toContain("我的理解：修复登录错误并准备合并请求");
-  expect(group).toContain("1. 定位登录失败路径");
-  expect(group).toContain("任务拆分：");
-  expect(group).toContain("默认假设：默认检查当前检出版本；不对外发布");
-  expect(group).toContain("完成后我会回复你最初的这条消息");
+  expect(group).toBe(
+    "好，我去处理：修复登录错误并准备合并请求\n\n完成后我会回复你最初的这条消息。",
+  );
+  expect(group).not.toContain("任务拆分");
+  expect(group).not.toContain("默认假设");
+  expect(group).not.toContain("定位登录失败路径");
   expect(group).not.toContain("在绑定编程空间内检查并修改登录实现");
   expect(direct).toBe(group);
-  expect(renderCodingTaskForegroundPreamble(brief)).toContain("预期交付：Pull Request");
+  expect(renderCodingTaskForegroundPreamble(brief)).toBe(
+    "好，我在当前会话做这件事：修复登录错误并准备合并请求",
+  );
+  expect(renderCodingTaskForegroundPreamble({
+    ...brief,
+    spoken: "我去修登录，修好回你。",
+  })).toBe("好，我在当前会话做这件事：我去修登录，修好回你。");
 });
 
 test("projects an immutable result reference without authority or private paths", () => {

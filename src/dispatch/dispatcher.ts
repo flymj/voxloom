@@ -41,10 +41,10 @@ import { CodingDeliveryCommandService } from "../coding/delivery-command-service
 import type { CodingTaskExecutor } from "../coding/task-scheduler.ts";
 import type { CodingTaskRecord } from "../coding/task-model.ts";
 import { IntakeRouter } from "./intake-router.ts";
-import { renderCodingTaskAcknowledgement } from "./task-admission-service.ts";
+import { renderCodingTaskStreamingUnavailableAcknowledgement } from "./task-admission-service.ts";
 import { PublicPathPolicy } from "../presentation/public-path-policy.ts";
 import {
-  SAFE_FAILURE_CONTENT,
+  publicReplyText,
   StreamDelivery,
 } from "./stream-delivery.ts";
 import {
@@ -129,13 +129,8 @@ function retryableInboxError(error: unknown): boolean {
 }
 
 function outboundBody(run: RunReceipt): OutboundMessage {
-  const answer =
-    run.status === "completed" || run.status === "partial"
-      ? run.resultText.trim()
-      : "";
   return {
-    // Failsafe: never deliver an empty reply.
-    text: answer === "" ? SAFE_FAILURE_CONTENT : run.resultText,
+    text: publicReplyText(run),
     format: "text",
   };
 }
@@ -612,12 +607,9 @@ export class Dispatcher {
                 this.#codingCoordinator === null ||
                 this.#codingTasks === null
               ) {
-                const fallback = renderCodingTaskAcknowledgement(
+                const fallback = renderCodingTaskStreamingUnavailableAcknowledgement(
                   route.task.taskBrief,
                   route.task.conversationKind,
-                ).replace(
-                  "收到，已交给后台 Coding Agent 处理。",
-                  "当前会话不支持前台流式执行，任务已转入后台。",
                 );
                 this.#codingTasks?.deferForegroundToBackground({
                   installation,

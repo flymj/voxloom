@@ -290,6 +290,9 @@ export class IntakeRouter {
       maxInboxAttempts: this.briefBudget.maxInboxAttempts ?? 3,
     });
     if (record.state === "failed") {
+      if (assistant) {
+        return { kind: "assistant" };
+      }
       return {
         kind: "clarification",
         message: record.failureClass === "low_confidence"

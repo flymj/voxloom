@@ -20,6 +20,19 @@ import { formatGenerationMetadata } from "../presentation/generation-metadata.ts
 
 export const PROCESSING_CONTENT = "正在整理答案…";
 export const SAFE_FAILURE_CONTENT = "这次没有顺利完成，请稍后再试。";
+export const RECOVERABLE_FAILURE_CONTENT =
+  "这一轮没答完。请再发一次，或把问题说具体一点。";
+
+export function publicReplyText(run: {
+  status: string;
+  resultText: string;
+}): string {
+  const trimmed = run.resultText.trim();
+  if (run.status === "completed" || run.status === "partial") {
+    return trimmed === "" ? SAFE_FAILURE_CONTENT : run.resultText;
+  }
+  return trimmed === "" ? RECOVERABLE_FAILURE_CONTENT : run.resultText;
+}
 
 const DEFAULT_FLUSH_MS = 250;
 const DEFAULT_FLUSH_CHARACTERS = 256;
@@ -298,8 +311,9 @@ export class StreamDelivery {
           if (canReconcileCard(effect.cardState)) {
             // Failsafe: the failure notice goes out as normal content with a
             // final flag — DingTalk renders an empty bubble when the update
-            // carries the error flag.
-            await this.#sendUpdate(SAFE_FAILURE_CONTENT, true, false);
+            // carries the error flag. A failed Runtime turn is recoverable
+            // conversation, not a transport crash.
+            await this.#sendUpdate(publicReplyText(run), true, false);
             result = { presented: true };
           }
         } finally {

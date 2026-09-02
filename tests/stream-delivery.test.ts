@@ -15,6 +15,7 @@ import type {
 } from "../src/channels/contracts.ts";
 import {
   PROCESSING_CONTENT,
+  RECOVERABLE_FAILURE_CONTENT,
   SAFE_FAILURE_CONTENT,
   StreamDelivery,
   type DeliveryScheduler,
@@ -524,7 +525,7 @@ test("a partial run without any answer falls back to the safe failure text", asy
   });
 });
 
-test("a failed run presents the safe failure text as a normal final update", async () => {
+test("a failed run presents a recoverable failure instead of a crash notice", async () => {
   const fixture = setup();
   const delivery = fixture.delivery();
   await delivery.start();
@@ -533,7 +534,7 @@ test("a failed run presents the safe failure text as a normal final update", asy
     presented: true,
   });
   expect(fixture.channel.updates.at(-1)).toMatchObject({
-    content: SAFE_FAILURE_CONTENT,
+    content: RECOVERABLE_FAILURE_CONTENT,
     full: true,
     final: true,
     error: false,

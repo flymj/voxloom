@@ -17,6 +17,7 @@ import { IntakeContractError } from "../src/intake/intake-model.ts";
 import {
   codingTaskRequestedCapabilities,
   mapRuntimeRunStatus,
+  runtimeRequestedMode,
   RuntimeHost,
   RuntimeHostError,
   type GenericRunInput,
@@ -27,6 +28,11 @@ import {
 test("coding Runtime grants write only to controlled-write attempts", () => {
   expect(codingTaskRequestedCapabilities(false)).toEqual(["read"]);
   expect(codingTaskRequestedCapabilities(true)).toEqual(["read", "write"]);
+});
+
+test("assistant sessions stay on Plan; only write coding sessions request Build", () => {
+  expect(runtimeRequestedMode(["read"])).toBe("plan");
+  expect(runtimeRequestedMode(["read", "write"])).toBe("build");
 });
 import { Registry } from "../src/storage/registry.ts";
 

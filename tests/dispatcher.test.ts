@@ -229,15 +229,7 @@ test("capability routing admits coding-only work before acknowledging it", async
     status: "queued",
   });
   expect(fixture.channel.sent[0]?.message.text).toBe([
-    "收到，已交给后台 Coding Agent 处理。",
-    "",
-    "我的理解：修改 README 并运行测试",
-    "",
-    "默认假设：默认使用当前检出版本",
-    "",
-    "任务拆分：",
-    "1. 检查 README 和项目约定",
-    "2. 完成修改并运行测试",
+    "好，我去处理：修改 README 并运行测试",
     "",
     "完成后我会回复你最初的这条消息。",
   ].join("\n"));
@@ -330,7 +322,7 @@ test("protocol-v1 admission replay keeps its legacy acknowledgement path", async
   expect(task.messageProtocolVersion).toBe(1);
   expect(fixture.runtime.intakeCalls).toHaveLength(0);
   expect(fixture.channel.sent).toHaveLength(1);
-  expect(fixture.channel.sent[0]?.message.text).toContain("我的理解：修改 README");
+  expect(fixture.channel.sent[0]?.message.text).toContain("好，我去处理：修改 README");
   expect(
     fixture.workspaceManager
       .open(installation)
@@ -378,10 +370,10 @@ test("foreground coding owns the durable task and finalizes the source stream", 
   const task = fixture.workspaceManager.open(installation).listCodingTasks()[0]!;
   expect(fixture.codingExecutor.calls).toHaveLength(1);
   expect(fixture.channel.starts[0]?.content).toContain(
-    "收到，我会在当前会话完成这个任务",
+    "好，我在当前会话做这件事：修改 README 并运行测试",
   );
   expect(fixture.channel.starts[0]?.templateId).toBe("coding-template-1");
-  expect(fixture.channel.updates[0]?.content).toContain("我的理解：修改 README");
+  expect(fixture.channel.updates[0]?.content).toContain("好，我在当前会话做这件事：修改 README");
   expect(fixture.channel.updates[0]?.content).toContain("正在实施并验证");
   expect(fixture.channel.updates.at(-1)).toMatchObject({
     final: true,
@@ -658,7 +650,7 @@ test("expired foreground replay acknowledges background recovery before executio
   expect(task.disposition).toBe("foreground_owned");
   expect(fixture.codingExecutor.calls).toHaveLength(0);
   expect(fixture.channel.sent[0]?.message.text).toContain(
-    "前台执行已中断，任务已转入后台恢复",
+    "前台执行已中断，已转入后台恢复：",
   );
   expect(
     fixture.workspaceManager
@@ -885,7 +877,7 @@ test("direct background coding acceptance is one finalized reply without a strea
   expect(tasks[0]).toMatchObject({ status: "queued", executionMode: "background" });
   expect(fixture.channel.sent).toHaveLength(1);
   expect(fixture.channel.sent[0]?.message.text).toContain(
-    "收到，已交给后台 Coding Agent 处理。",
+    "好，我去处理：",
   );
   expect(fixture.channel.starts).toHaveLength(0);
   expect(fixture.channel.updates).toHaveLength(0);
@@ -1004,7 +996,7 @@ test("a valid medium-confidence read-only intake is admitted without clarificati
   expect(
     fixture.workspaceManager.open(installation).listCodingTasks(),
   ).toHaveLength(1);
-  expect(fixture.channel.sent[0]?.message.text).toContain("已交给后台 Coding Agent");
+  expect(fixture.channel.sent[0]?.message.text).toContain("好，我去处理：");
 });
 
 test("model write advice cannot widen explanation or inspection requests", async () => {
@@ -1600,7 +1592,7 @@ test("a model-routed repository relationship question becomes a background read-
   });
   expect(task.taskBrief).toEqual(fixture.runtime.intakeDecision.brief);
   expect(fixture.channel.sent[0]?.message.text).toContain(
-    "我的理解：理解 VoxLoom 与 Aerie 在代码任务代理中的关系",
+    "好，我去处理：理解 VoxLoom 与 Aerie 在代码任务代理中的关系",
   );
 });
 
@@ -1901,13 +1893,13 @@ test("capability routing retries a transient intake failure without asking the u
 
   expect(fixture.registry.getInbox(inboxId)?.status).toBe("completed");
   expect(fixture.channel.sent).toHaveLength(1);
-  expect(fixture.channel.sent[0]?.message.text).toContain("已交给后台 Coding Agent");
+  expect(fixture.channel.sent[0]?.message.text).toContain("好，我去处理：");
   expect(
     fixture.workspaceManager.open(installation).listCodingTasks(),
   ).toHaveLength(1);
 });
 
-test("a terminal intake failure explains the internal routing failure without blaming the request", async () => {
+test("a terminal intake failure falls back to a direct answer instead of a dead-end", async () => {
   const fixture = makeDispatchFixture();
   fixture.bind(
     "group-a",
@@ -1916,14 +1908,16 @@ test("a terminal intake failure explains the internal routing failure without bl
     { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
   );
   fixture.runtime.intentFailuresRemaining = 1;
-  fixture.acceptMention("group-a", "event-a", "怎么让 reviewing 停下来？");
+  fixture.acceptMention("group-a", "event-a", "所以你是单线程按顺序返回的吗？");
 
   await new Dispatcher({ ...fixture.dependencies, maxAttempts: 1 }).tick(1_000);
 
-  expect(fixture.channel.sent).toHaveLength(1);
-  expect(fixture.channel.sent[0]?.message.text).toBe(
-    "这次不是你的问题描述不清，而是我在判断应直接回答还是进入代码任务时失败了，尚未执行你的请求。请稍后直接重试，原问题无需重新表述。",
-  );
+  expect(fixture.runtime.calls).toHaveLength(1);
+  expect(fixture.channel.sent).toHaveLength(0);
+  expect(fixture.channel.updates.some((update) => update.final)).toBe(true);
+  expect(
+    fixture.channel.updates.find((update) => update.final)?.content,
+  ).toContain("所以你是单线程按顺序返回的吗？");
 });
 
 test("background coding execution leaves same-group and other-group chat responsive", async () => {
@@ -2142,7 +2136,7 @@ test("keeps pre-output terminal failure retryable until its reaction is removed"
   // The safe failure is presented inside the card, not as a plain message.
   expect(fixture.channel.sent).toHaveLength(0);
   expect(fixture.channel.updates.at(-1)).toMatchObject({
-    content: "这次没有顺利完成，请稍后再试。",
+    content: "这一轮没答完。请再发一次，或把问题说具体一点。",
     final: true,
     error: false,
   });
@@ -2211,7 +2205,7 @@ test("turns the final Runtime failure into one safe persisted reply", async () =
   expect(fixture.channel.sent).toHaveLength(0);
   expect(fixture.channel.starts).toHaveLength(1);
   expect(fixture.channel.updates.at(-1)).toMatchObject({
-    content: "这次没有顺利完成，请稍后再试。",
+    content: "这一轮没答完。请再发一次，或把问题说具体一点。",
     final: true,
     // The failure text must render as normal card content: DingTalk shows
     // an empty bubble when a final update carries the error flag.

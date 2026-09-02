@@ -71,6 +71,7 @@ export class FakeRuntime {
   constructor(private failuresRemaining = 0) {}
 
   intentFailuresRemaining = 0;
+  malformedIntake = false;
   knowledgeFailuresRemaining = 0;
   intakeGate: Promise<void> | null = null;
   knowledgeResult: KnowledgeObservation | null = null;
@@ -85,6 +86,7 @@ export class FakeRuntime {
     },
   };
   runStatus: RuntimeRunResult["status"] = "completed";
+  emptyFailedResult = false;
   intakeDecision: UnifiedIntakeDecision | null = null;
   intentPreview: {
     selectedCapability: "assistant" | "coding";
@@ -106,6 +108,12 @@ export class FakeRuntime {
     if (this.intentFailuresRemaining > 0) {
       this.intentFailuresRemaining -= 1;
       throw new Error("fixture intent preview failure");
+    }
+    if (this.malformedIntake) {
+      return {
+        schemaVersion: "broken",
+        status: "ready",
+      } as unknown as UnifiedIntakeDecision;
     }
     if (this.intakeDecision !== null) return this.intakeDecision;
     if (this.preparationResult.status === "clarification_required") {
@@ -194,13 +202,16 @@ export class FakeRuntime {
         await options.onOutput?.(event);
       }
     }
+    const failedEmpty = this.runStatus === "failed" && this.emptyFailedResult;
     return {
       correlationId: input.correlationId,
       runtimeSessionId: `session:${input.sessionScopeId}`,
       runtimeRunId: `run:${input.correlationId}`,
       status: this.runStatus,
-      resultText: `answer:${input.message}`,
-      errorText: "",
+      resultText: failedEmpty ? "" : `answer:${input.message}`,
+      errorText: failedEmpty
+        ? "checkpoint admission is outside the migration slice"
+        : "",
     };
   }
 }

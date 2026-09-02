@@ -13,6 +13,7 @@ export interface CodingTaskBriefV1 extends CodingTaskBriefBase {
 
 export interface CodingTaskBriefV2 extends CodingTaskBriefBase {
   schemaVersion: "voxloom.coding-task-brief.v2";
+  spoken?: string;
   assumptions: string[];
   userVisibleScope: string;
 }

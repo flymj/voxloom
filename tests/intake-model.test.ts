@@ -112,6 +112,31 @@ describe("unified intake model", () => {
     expect(parsed).not.toHaveProperty("reasoning");
   });
 
+  test("keeps an optional spoken acknowledgement on a v2 coding brief", () => {
+    const parsed = parseUnifiedIntakeDecision({
+      schemaVersion: "voxloom.intake-decision.v2",
+      status: "ready",
+      route: "coding_task",
+      confidence: 0.9,
+      requiresWrite: false,
+      brief: {
+        schemaVersion: "voxloom.coding-task-brief.v2",
+        intention: "在代码里定位这句话为什么出现",
+        spoken: "我去代码里把这句话的出处找出来。",
+        steps: ["定位文案", "核对入站路径"],
+        deliverables: [],
+        assumptions: [],
+        userVisibleScope: "只读排查绑定仓库",
+        source: "model",
+      },
+      source: "model",
+    });
+    expect(parsed).toMatchObject({
+      route: "coding_task",
+      brief: { spoken: "我去代码里把这句话的出处找出来。" },
+    });
+  });
+
   test("stops recovering text once the decision itself is out of contract", () => {
     expect(() => parseUnifiedIntakeDecision(
       JSON.stringify({ ...codingDecision, unexpected: true }),

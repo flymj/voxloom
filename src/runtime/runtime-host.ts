@@ -43,7 +43,7 @@ const UNIFIED_INTAKE_INSTRUCTIONS = `你是 VoxLoom 的入站任务判断器。�
 - clarification_required 每次只能提出一个具体问题；问题应包含推荐选择和选择不同答案的影响。不得使用“我不太确定”“请说具体一点”“请重新发送”这类泛化话术。
 
 路由规则：
-- 只凭一般知识和现有会话即可回答，选择 sync_answer。
+- 只凭一般知识和现有会话即可回答，选择 sync_answer。闲聊、元问题、对机器人能力或失败现象的追问也选择 sync_answer。
 - 回答需要查看、搜索、追踪或验证已绑定编程空间中的源码、配置、日志、版本、Git 历史或实现事实，选择 coding_task。读取架构、实现关系和 release notes 都是只读 coding_task。
 - 用户说“先解释”“看一下”“理解实现”或“解释完如果有问题再改”时，requiresWrite 必须为 false；后续修改应作为新任务重新判断权限。
 - 只有用户明确要求修改代码或工程文件时，requiresWrite 才能为 true。提交、推送、部署、删除、force push、生产配置和对外发布不得由只读任务自动升级或继承。
@@ -56,9 +56,9 @@ const UNIFIED_INTAKE_INSTRUCTIONS = `你是 VoxLoom 的入站任务判断器。�
 - 未指定读者时，默认输出适合产品和研发共同阅读的简洁版本。
 
 brief 约束：
-- intention 复述用户真正希望得到的结果。
-- steps 是最终用户可见的 2 到 5 个步骤；后台执行和受理消息必须使用同一数组，不得在 acknowledgement 中增加额外动作。
-- assumptions 是 0 到 5 个实际采用的默认假设。
+- intention 是对用户说的一句短复述，像人口语，不要写成调查提纲。
+- spoken 可选，更口语，不超过 240 字；有则用于对用户说话，没有则用 intention。
+- steps、assumptions、deliverables 只给后台执行用，用户默认看不到，不要写成“定位/沿链路检查/输出结论”这种 SOP。
 - userVisibleScope 是内部执行边界，不用于向用户暴露路径、权限细节或系统标识。
 - 不得输出绝对路径、内部 task id、模型路由名、工具名或机器主机名。
 
@@ -94,6 +94,12 @@ export function codingTaskRequestedCapabilities(
   requiresWrite: boolean,
 ): readonly RuntimeCapability[] {
   return requiresWrite ? ["read", "write"] : ["read"];
+}
+
+export function runtimeRequestedMode(
+  capabilities: readonly RuntimeCapability[],
+): "plan" | "build" {
+  return capabilities.includes("write") ? "build" : "plan";
 }
 
 export interface RuntimeRunResult {
@@ -742,9 +748,10 @@ export class RuntimeHost implements CodingRuntimePort {
       contract_version: sessionManager.AGENT_RUN_CODING_CONTRACT_VERSION,
       requested_capabilities: capabilities,
       access_mode: capabilities.includes("write") ? "controlled_write" : "read_only",
-      approval_mode: capabilities.includes("write")
-        ? "full_access"
-        : "request_approval",
+      // Read-only access_mode already forbids writes. request_approval maps
+      // remaining tools onto a missing checkpoint coordinator and collapses
+      // the whole conversation turn.
+      approval_mode: "full_access",
       default_model_id: input.modelId,
     });
     const runtimeSession = record(created.session, "created session");
@@ -803,8 +810,8 @@ export class RuntimeHost implements CodingRuntimePort {
       model_id: input.modelId,
       client_request_id: clientRequestId,
       host_id: "voxloom",
-      requested_mode: "auto",
-      intent_mode: input.intentMode ?? "auto",
+      requested_mode: runtimeRequestedMode(input.requestedCapabilities),
+      intent_mode: input.intentMode ?? "fast",
       access_mode: input.requestedCapabilities.includes("write")
         ? "controlled_write"
         : "read_only",
