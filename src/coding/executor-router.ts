@@ -9,13 +9,16 @@ interface ExecutorBinding {
 export class CodingTaskExecutorRouter implements CodingTaskExecutor {
   readonly #runtime: ExecutorBinding;
   readonly #aerie: ExecutorBinding | null;
+  readonly #qca: ExecutorBinding | null;
 
   constructor(options: {
     runtime: ExecutorBinding;
     aerie?: ExecutorBinding | null;
+    qca?: ExecutorBinding | null;
   }) {
     this.#runtime = options.runtime;
     this.#aerie = options.aerie ?? null;
+    this.#qca = options.qca ?? null;
   }
 
   async execute(
@@ -31,21 +34,35 @@ export class CodingTaskExecutorRouter implements CodingTaskExecutor {
   }
 
   #binding(task: CodingTaskRecord): ExecutorBinding {
-    if (task.executorKind === "runtime") {
-      if (
-        task.executorIdentity !== "" &&
-        task.executorIdentity !== this.#runtime.identity
-      ) {
-        throw new Error("coding task Runtime executor identity is unavailable");
-      }
-      return this.#runtime;
+    switch (task.executorKind) {
+      case "runtime":
+        if (
+          task.executorIdentity !== "" &&
+          task.executorIdentity !== this.#runtime.identity
+        ) {
+          throw new Error("coding task Runtime executor identity is unavailable");
+        }
+        return this.#runtime;
+      case "aerie":
+        if (this.#aerie === null) {
+          throw new Error("coding task Aerie executor is unavailable");
+        }
+        if (task.executorIdentity !== this.#aerie.identity) {
+          throw new Error("coding task Aerie executor identity is unavailable");
+        }
+        return this.#aerie;
+      case "qca":
+        if (this.#qca === null) {
+          throw new Error("coding task QCA executor is unavailable");
+        }
+        if (task.executorIdentity !== this.#qca.identity) {
+          throw new Error("coding task QCA executor identity is unavailable");
+        }
+        return this.#qca;
+      default:
+        throw new Error(
+          `coding task executor kind ${task.executorKind satisfies never as string} is unrecognized`,
+        );
     }
-    if (this.#aerie === null) {
-      throw new Error("coding task Aerie executor is unavailable");
-    }
-    if (task.executorIdentity !== this.#aerie.identity) {
-      throw new Error("coding task Aerie executor identity is unavailable");
-    }
-    return this.#aerie;
   }
 }

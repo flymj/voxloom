@@ -12,6 +12,7 @@ import {
 import { CodingTaskScheduler } from "../src/coding/task-scheduler.ts";
 import { CodingTaskExecutionCoordinator } from "../src/coding/task-execution-coordinator.ts";
 import { CodingTaskExecutorRouter } from "../src/coding/executor-router.ts";
+import type { CodingTaskRecord } from "../src/coding/task-model.ts";
 import {
   TaskRunner,
   type CodingRuntimeTaskInput,
@@ -304,6 +305,87 @@ test("executor routing keeps in-flight tasks on their snapshotted host", async (
   })).rejects.toThrow("identity");
 
   expect(calls).toEqual(["runtime", "aerie"]);
+});
+
+test("routes qca tasks to the qca binding and rejects unrecognized kinds", async () => {
+  const value = fixture("group-a");
+  const task = new CodingTaskService(value.registry, value.workspaces).admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    admittedAt: 20,
+  });
+  const schedule = value.registry.claimCodingTask("worker", 21, 1_000)!;
+  const calls: string[] = [];
+  const outcome = {
+    status: "completed" as const,
+    resultText: "done",
+    errorText: "",
+    integrationState: "completed" as const,
+    completedAt: 30,
+  };
+  const runtime = {
+    identity: "runtime",
+    executor: {
+      async execute() {
+        calls.push("runtime");
+        return outcome;
+      },
+    },
+  };
+  const router = new CodingTaskExecutorRouter({
+    runtime,
+    qca: {
+      identity: "qca",
+      executor: {
+        async execute() {
+          calls.push("qca");
+          return outcome;
+        },
+      },
+    },
+  });
+
+  await router.execute({
+    schedule,
+    installation: value.installation,
+    task: { ...task, executorKind: "qca", executorIdentity: "qca" },
+  });
+  expect(calls).toEqual(["qca"]);
+
+  await expect(router.execute({
+    schedule,
+    installation: value.installation,
+    task: { ...task, executorKind: "qca", executorIdentity: "qca-v0" },
+  })).rejects.toThrow("QCA executor identity is unavailable");
+
+  const bare = new CodingTaskExecutorRouter({ runtime });
+  await expect(bare.execute({
+    schedule,
+    installation: value.installation,
+    task: { ...task, executorKind: "qca", executorIdentity: "qca" },
+  })).rejects.toThrow("QCA executor is unavailable");
+
+  await expect(router.execute({
+    schedule,
+    installation: value.installation,
+    task: {
+      ...task,
+      executorKind: "hosted" as CodingTaskRecord["executorKind"],
+      executorIdentity: "",
+    },
+  })).rejects.toThrow("unrecognized");
+  await expect(bare.execute({
+    schedule,
+    installation: value.installation,
+    task: {
+      ...task,
+      executorKind: "hosted" as CodingTaskRecord["executorKind"],
+      executorIdentity: "",
+    },
+  })).rejects.toThrow("unrecognized");
+  expect(calls).toEqual(["qca"]);
 });
 
 test("keeps task content invisible across installation workspaces", () => {
