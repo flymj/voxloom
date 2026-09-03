@@ -164,42 +164,54 @@ Three items. None depends on the blocker or on a token.
 
 ---
 
-## 4. The verification gate — everything below it is blocked on this
+## 4. The verification gate — cleared
 
 Plan 1's Tasks 3 to 5 had to be halted mid-flight because they encoded a contract
-that turned out to be wrong. **Do not repeat that.** Plans 2 and 3 both depend on
-platform behavior that has no evidence yet, so verification comes before code.
+that turned out to be wrong, so Plans 2 and 3 were gated behind live evidence
+rather than inference. All three questions were answered on 2026-09-03 with a real
+PAT. Full evidence is in spec section 3.4; the verdicts and their consequences:
 
-Three questions, all needing one live session with a real PAT:
+- [x] **V1. Version pinning is real.** The object form `agent: { id, type, version }`
+  returns `200`; the same request with `version: 99999` returns `404 not_found_error`.
+  The version participates in agent resolution, so it cannot be silently ignored.
+  **Consequence:** spec decision 10 stands as originally written, my earlier
+  downgrade to post-hoc detection is withdrawn, and Plan 2 replaces the detection
+  in `QcaClient.createSession` with a real pin.
 
-- [ ] **V1. Does `POST /sessions` accept the object form of `agent` with a
-  `version`?** The workshop client sends a plain string. The MCP connector accepts
-  `{ id, type: "agent", version }`. If REST rejects the object form, agent version
-  pinning does not exist on REST and spec decision 10 stays downgraded to the
-  detection already implemented in `QcaClient.createSession`. If it accepts it,
-  pinning becomes real and the delegate contract can promise it.
+- [x] **V2. `metadata` is accepted and survives read-back.** A `voxloom_task_id`
+  sent on create came back on `GET /sessions/{id}` and on the collection listing.
+  **Consequence:** correlation rides `metadata`; no fallback to `title` and no
+  local-only mapping table. The storage shape planned for the task record is
+  unchanged.
 
-- [ ] **V2. Does `POST /sessions` accept `metadata`?** The connector schema allows
-  16 keys; the workshop client never sends any. Plan 2's design carries the VoxLoom
-  `taskId` in `metadata` to correlate a remote session back to a local task. If
-  metadata is rejected or silently dropped, correlation must move to the session
-  `title` or to a local-only mapping, and the `CodingTaskDelegated` event becomes
-  the sole correlation record.
+- [x] **V3. There is no cursor resume — the stream is live-only.** Reopening the
+  stream with `after_id` on a finished session delivered zero bytes until the idle
+  timeout; a control run without `after_id` behaved identically, ruling out the
+  parameter as the cause. **Consequence:** `QcaTaskExecutor` recovers by polling
+  `GET /sessions/{id}/events?after_id=`, which is verified working. It does not
+  attempt stream reconnection.
 
-- [ ] **V3. Can the SSE stream resume from a record cursor after a disconnect?**
-  Polling `GET /sessions/{id}/events?after_id=` is known to work, so recovery has a
-  floor either way. This only decides whether `QcaTaskExecutor` reconnects the
-  stream or falls back to polling after an interruption.
+Two incidental findings that change how the executor must be written:
 
-The probe: set `VOXLOOM_QCA_ENDPOINT=https://api.qoder.com/api/v1/cloud` and
-`VOXLOOM_QCA_PAT` in a shell, then exercise `QcaClient` directly against agent
-`agent_00o8tennlspa8gg24bn9` and environment `env_00o8t90v62cxtaibrvv3`. The client
-already exists, so this is a script, not new production code. One session costs
-roughly 7 credits based on the earlier probe (`sess_00oavddqqlxq8xzqrxqx`,
-6.93 credits, 13.1 active seconds).
+- **SSE frames carry no `event:` name.** The fallback to `data.type` is the only
+  reason frames parse at all — it is load-bearing, not defensive.
+- **Subscribe before posting.** Because the stream is live-only, opening it first
+  and then sending the message delivered all 8 events including the turn-end
+  `session.status_idle` in 3.8s; the reverse order races the turn and can miss it.
 
-**The token must not be pasted into a conversation.** It is read from the
-environment by `readInjectedQcaPat()` and is already in `redactionSecrets()`.
+`scripts/qca-probe.ts` and `scripts/qca-sessions.ts` are committed, so every check
+above is repeatable and the probe cleans up the sessions it creates. Both read the
+PAT from the environment and print no secret. One turn costs roughly 7 credits.
+
+**One process note worth keeping.** The first version of the probe hung for over
+five minutes and had to be killed. It printed nothing, because it only reported at
+the very end — so the V1 and V2 answers it had already obtained were lost and had
+to be recovered by listing sessions. The rewrite emits each finding as it resolves
+and bounds every stream read with a wall-clock limit in addition to the port's idle
+deadline. I attributed the hang to heartbeats resetting the idle deadline; the
+later live run showed no heartbeats at all during an active turn, so **that
+explanation is unsupported and the true cause is unresolved.** It is recorded as
+open rather than explained away.
 
 ---
 
@@ -208,10 +220,10 @@ environment by `readInjectedQcaPat()` and is already in `redactionSecrets()`.
 **Deliverable:** a hand-created `executorKind: "qca"` task runs end to end and
 returns an answer, with no conversational entry point yet.
 
-Blocked on: V1 and V2. V1 decides whether `delegate.qcaAgentVersion` is a pin or a
-post-hoc check; V2 decides how a remote session is correlated to a local task.
-Both are recorded in the task record, so getting them wrong means a storage
-migration later.
+**Blocked on: nothing.** The gate in section 4 is cleared, and the answers landed
+where the design wanted them: the pin is real, `metadata` carries the correlation,
+and recovery polls. No storage shape changed as a result, so the migrations below
+are the ones already planned.
 
 Scope, in dependency order:
 
@@ -230,7 +242,15 @@ Scope, in dependency order:
    must start throwing — that is new behavior and needs its own test.
 6. `QcaTaskExecutor implements CodingTaskExecutor`, consuming the existing
    `QcaClient`. Not a `CodingRuntimePort`: spec section 4 explains why, and the
-   reason is that a remote task carries no repository.
+   reason is that a remote task carries no repository. Four constraints come
+   directly from the section 4 probe and are not negotiable:
+   - Send `agent` in object form so the version is pinned. `QcaClient.createSession`
+     must gain this; its current `expectedAgentVersion` check becomes redundant.
+   - Carry the VoxLoom `taskId` in `metadata`.
+   - **Open the event stream before posting the user message.** The stream is
+     live-only, so the reverse order races the turn.
+   - On disconnect, resume by polling `listEvents({ afterId })`. Do not reconnect
+     the stream expecting a replay; there is none.
 7. Admission path: `executorKind: "qca"`, frozen `delegate`, empty workspace
    fields, `requiresWrite: false`.
 

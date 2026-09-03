@@ -151,28 +151,59 @@ Two earlier claims in this document came from the connector and are wrong for
 REST. They are recorded rather than deleted so the reasoning stays auditable.
 
 - The collection envelope. See above.
-- **Agent version pinning is not established on REST.** Section 2 decision 10 and
-  section 6.2 assume a session can be pinned to a concrete agent version, on the
-  strength of the connector accepting `{ id, type: "agent", version }`. The REST
-  client sends only a string, so pinning may be connector-only. `qcaAgentVersion`
-  is still recorded in the delegate for provenance, but the guarantee that a
-  running task cannot drift onto a newer agent version is **unproven** until a
-  live request with the object form is tried. If REST rejects the object form,
-  the honest options are to accept the drift and say so, or to detect it by
-  comparing the version reported on the created session against the pinned value
-  and failing the attempt on mismatch. Do not describe the task as pinned before
-  one of those is implemented.
+- **Agent version pinning: downgraded, then restored by the live probe.** Section 2
+  decision 10 and section 6.2 assume a session can be pinned to a concrete agent
+  version. Because the REST client in the workshop repository sends `agent` as a
+  plain string, this document briefly downgraded the guarantee to post-hoc
+  detection. **That downgrade was wrong and is withdrawn** — see section 3.4, where
+  a live request establishes that REST accepts the object form and enforces the
+  version. `QcaClient.createSession` currently implements the weaker detection
+  form; Plan 2 replaces it with a real pin.
 
-### 3.4 Still unverified
+### 3.4 The three gating questions, answered live
 
-- Whether `POST /sessions` accepts the object form of `agent` with a `version`,
-  and whether it rejects or silently ignores an unknown field.
-- Whether `POST /sessions` accepts `metadata`. The connector schema allows it and
-  bounds it at 16 keys, but the REST client never sends it. The delegate design
-  uses it to carry the VoxLoom `taskId`, so this needs a live check.
-- Whether the SSE stream can resume from a record cursor after a disconnect, or
-  whether recovery must fall back to `GET /sessions/{id}/events?after_id=`.
-  The polling form is known to work, so recovery has a floor either way.
+Observed 2026-09-03 against `https://api.qoder.com/api/v1/cloud` with a real PAT,
+using `scripts/qca-probe.ts`. These were the questions blocking Plan 2.
+
+**V1 — the object form of `agent` is accepted and its `version` is enforced.**
+`POST /sessions` with `agent: { id, type: "agent", version: 1 }` returned `200`
+and echoed `agent.version: 1`. Acceptance alone proves nothing, since sending the
+current version is indistinguishable from the field being ignored, so the same
+request was repeated with `version: 99999`. It returned `404`:
+
+```json
+{"error":{"message":"Agent 'agent_00o8tennlspa8gg24bn9' was not found.",
+  "type":"not_found_error"},"request_id":"…","type":"error"}
+```
+
+The version participates in agent resolution — a wrong version means the pair does
+not exist. **Pinning is real.** Decision 10 stands as originally written, and this
+also confirms the error envelope shape `{ request_id, error: { type, message } }`.
+
+**V2 — `metadata` is accepted and survives a read-back.** A session created with
+`metadata: { voxloom_task_id: "vox-probe-…" }` returned that object on create and
+on both `GET /sessions/{id}` and the collection listing. Correlation from a remote
+session back to a local task can therefore ride `metadata`, and does not need to
+fall back to the session `title`.
+
+**V3 — there is no cursor resume; the stream is live-only.** Reopening
+`GET /sessions/{id}/events/stream?after_id=…` on a session whose turn had finished
+delivered zero bytes until the idle timeout fired. A control run without
+`after_id` behaved identically, so the parameter is not the cause: the endpoint
+replays nothing and emits no keep-alive once a session is idle. **Recovery after a
+disconnect must poll `GET /sessions/{id}/events?after_id=`**, which is verified
+working (8 events read back from a completed turn).
+
+Two incidental findings, both load-bearing:
+
+- **SSE frames carry no `event:` name.** Every frame in a live turn arrived with
+  the field absent, so the fallback to `data.type` is not defensive — it is the
+  only way the frames parse at all.
+- **The subscribe-then-send order is mandatory.** Subscribing first and then
+  posting the message delivered all 8 events including the turn-end
+  `session.status_idle` in 3.8s. Because the stream is live-only, sending first and
+  subscribing after races the turn and can miss it entirely. `QcaTaskExecutor`
+  must open the stream before posting.
 
 ## 4. Architecture
 
