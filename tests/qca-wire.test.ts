@@ -105,13 +105,24 @@ describe("QCA session parsing", () => {
 });
 
 describe("QCA session event collection", () => {
-  test("preserves the record order the server sent", () => {
+  // These processed_at values disagree with record order on purpose: spec 3.1 observed a
+  // real session listing an event before its own cause at the same timestamp, so do not tidy.
+  test("preserves the record order the server sent even when timestamps disagree", () => {
     const events = parseQcaSessionEvents({
       data: [
-        wireEvent("evt_1", "session.status_running", { session_thread_id: "sthr_1" }),
-        wireEvent("evt_2", "user.message", { payload: { content: textBlocks("go") } }),
-        wireEvent("evt_3", "agent.message", { payload: { content: textBlocks("done") } }),
-        wireEvent("evt_4", "session.status_idle"),
+        wireEvent("evt_1", "session.status_running", {
+          session_thread_id: "sthr_1",
+          processed_at: "2026-09-03T04:05:09Z",
+        }),
+        wireEvent("evt_2", "user.message", {
+          payload: { content: textBlocks("go") },
+          processed_at: "2026-09-03T04:05:06Z",
+        }),
+        wireEvent("evt_3", "agent.message", {
+          payload: { content: textBlocks("done") },
+          processed_at: "2026-09-03T04:05:07Z",
+        }),
+        wireEvent("evt_4", "session.status_idle", { processed_at: "2026-09-03T04:05:06Z" }),
       ],
     });
     expect(events.map((event) => event.type)).toEqual([
@@ -121,6 +132,36 @@ describe("QCA session event collection", () => {
       "session.status_idle",
     ]);
     expect(events.map((event) => event.id)).toEqual(["evt_1", "evt_2", "evt_3", "evt_4"]);
+    expect(events.map((event) => event.processedAt)).toEqual([
+      "2026-09-03T04:05:09Z",
+      "2026-09-03T04:05:06Z",
+      "2026-09-03T04:05:07Z",
+      "2026-09-03T04:05:06Z",
+    ]);
+  });
+
+  // Mixed case from spec 3.1: a shared processed_at interleaved with differing ones, which a
+  // stable sort would partially preserve and so hide the reordering.
+  test("keeps record order when one timestamp repeats among differing neighbours", () => {
+    const shared = "2026-09-03T04:05:06Z";
+    const events = parseQcaSessionEvents({
+      data: [
+        wireEvent("evt_1", "session.status_running", { processed_at: shared }),
+        wireEvent("evt_2", "user.message", { processed_at: "2026-09-03T04:05:11Z" }),
+        wireEvent("evt_3", "agent.tool_use", { processed_at: shared }),
+        wireEvent("evt_4", "agent.message", { processed_at: shared }),
+        wireEvent("evt_5", "session.status_idle", { processed_at: "2026-09-03T04:05:08Z" }),
+      ],
+    });
+    expect(events.map((event) => event.id))
+      .toEqual(["evt_1", "evt_2", "evt_3", "evt_4", "evt_5"]);
+    expect(events.map((event) => event.type)).toEqual([
+      "session.status_running",
+      "user.message",
+      "agent.tool_use",
+      "agent.message",
+      "session.status_idle",
+    ]);
   });
 
   test("parses an event that carries no payload and no thread", () => {
@@ -296,6 +337,30 @@ describe("QCA message text extraction", () => {
         { type: "text", text: "is 42." },
       ],
     })).toBe("The answer is 42.");
+  });
+
+  test("skips a non-text block by its type even when it carries a text field", () => {
+    expect(extractQcaMessageText({
+      content: [
+        { type: "tool_use", text: "LEAK" },
+        { type: "text", text: "ok" },
+      ],
+    })).toBe("ok");
+
+    const extracted = extractQcaMessageText({
+      content: [
+        { type: "thinking", text: "SECRET_THOUGHT" },
+        { type: "text", text: "The answer " },
+        { type: "tool_result", text: "RAW_TOOL_OUTPUT" },
+        { type: "image", text: "ALT_TEXT_LEAK", source: { data: "…" } },
+        { type: "text", text: "is 42." },
+      ],
+    });
+    expect(extracted).toBe("The answer is 42.");
+    expect(extracted).not.toContain("SECRET_THOUGHT");
+    expect(extracted).not.toContain("RAW_TOOL_OUTPUT");
+    expect(extracted).not.toContain("ALT_TEXT_LEAK");
+    expect(extractQcaMessageText({ content: [{ type: "tool_use", text: "LEAK" }] })).toBe("");
   });
 
   test("returns an empty string when nothing usable is present", () => {
