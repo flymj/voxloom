@@ -64,42 +64,87 @@ conversation carrying the delegate's name.
 10. The remote agent version is pinned at admission, consistent with how VoxLoom
     freezes `agentRevision` and `agentSnapshotDigest` for local execution.
 
-## 3. Verified and unverified platform facts
+## 3. Platform facts and their evidence
 
-The following were read directly from the Qoder Cloud Agents MCP tool schemas on
-2026-09-03 and are treated as authoritative for the resource model:
+Three tiers of evidence back this design. The distinction matters because the
+executor is specified against direct REST, while the strongest evidence available
+so far came through the Qoder desktop MCP connector.
 
-- Identifier shapes: `agent_*`, `env_*`, `sess_*`, `file_*`, `memstore_*`,
-  `vault_*`, `sthr_*`.
-- A session requires an agent and an `environment_id`. The agent may be pinned:
-  `{ id, type: "agent", version }`, where an omitted or zero version means the
-  latest active version.
-- A session accepts `metadata`: at most 16 keys, key length at most 64, value
-  length at most 512.
-- A user message must be `content: [{ type: "text", text }]`. A bare string is
-  rejected by the platform.
-- The final agent output event type is `agent.message`, **not**
-  `assistant.message`.
-- Session events are paginated by opaque record cursor (`after_id`), not by
-  timestamp.
-- `user.interrupt` is an in-session event and is distinct from cancelling the
-  session.
-- Cancelling a session stops the agent and releases its sandbox. Cancellation is
-  therefore real, and VoxLoom must not hedge about it in user-facing text.
+### 3.1 Confirmed by a live session round-trip
 
-The following are **not** verified and must be confirmed against a live endpoint
-as the first implementation step, before any executor code is written:
+Probe run 2026-09-03 against agent `agent_00o8tennlspa8gg24bn9` version 1 in
+environment `env_00o8t90v62cxtaibrvv3`, session `sess_00oavddqqlxq8xzqrxqx`.
+
+- The terminal state of one turn is `session.status_idle`, immediately preceded by
+  `session.thread_status_idle` for the active thread.
+- The final answer is carried by `agent.message`. `assistant.message` did not
+  appear at all.
+- The full event vocabulary observed for a two-tool turn:
+  `session.status_running`, `session.thread_status_running`, `user.message`,
+  `span.model_request_start`, `agent.thinking`, `agent.tool_use`,
+  `span.model_request_end`, `agent.tool_result`, `agent.message`,
+  `session.thread_status_idle`, `session.status_idle`.
+- **Event order is record order, not timestamp order.** Many events in one turn
+  share an identical `processed_at`, and `session.status_running` was listed
+  before the `user.message` that caused it despite sharing a timestamp. Consuming
+  by timestamp would reorder and duplicate. The `after_id` record cursor is
+  mandatory, not a preference.
+- `agent.tool_result.payload.tool_use_id` references the `id` of the
+  corresponding `agent.tool_use` event, so tool pairing is by event identifier.
+- Session `metadata` round-trips unchanged through creation and through
+  `get_session`, so it is a usable correlation channel for the VoxLoom `taskId`.
+- The session record embeds a full snapshot of the agent it was created with —
+  `version`, `system`, `model`, `tools`, `skills`, `mcp_servers` — which gives
+  admission everything it needs to record a remote authority digest.
+- `get_session` reports `usage.total_credits` and
+  `stats.active_seconds` / `duration_seconds`. A trivial two-tool turn cost 6.93
+  credits over 13.1 active seconds. Delegation has a directly measurable price.
+- Outbound HTTPS works from the `Default` environment even though its networking
+  is `{ type: "limited", allowed_hosts: [], allow_mcp_servers: false }`. Two
+  independent external hosts returned 200 from `curl`. An empty `allowed_hosts`
+  under `limited` is therefore not a deny-all, and no environment change is
+  required for research-shaped delegation.
+- The delegate's available tools include `WebSearch` and `WebFetch` alongside
+  `Read`, `Grep`, `Glob`, `Write`, `Edit`, `Bash`, `browser_*`, and
+  `DeliverArtifacts`. `allow_mcp_servers: false` removes MCP, not web access.
+
+### 3.2 Read from tool schemas
+
+- Identifier shapes: `agent_*`, `env_*`, `sess_*`, `sthr_*`, `file_*`,
+  `memstore_*`, `vault_*`, `evt_*`.
+- An agent may be pinned as `{ id, type: "agent", version }`. An omitted or zero
+  version means "latest active", so a concrete version must be supplied to avoid
+  drift. `list_agents` returns the concrete `version`, so admission can resolve it
+  without an extra call.
+- Session `metadata` allows at most 16 keys, key length 64, value length 512.
+- A user message must be `content: [{ type: "text", text }]`; a bare string is
+  rejected.
+- `user.interrupt` is an in-session event, distinct from cancelling the session.
+- Cancelling a session stops the agent and releases its sandbox, so cancellation
+  is real and VoxLoom must not hedge about it in user-facing text.
+- Collection responses use the envelope
+  `{ items, first_id, last_id, has_more, status_code }`.
+
+### 3.3 Still unverified
+
+Every observation above arrived through the MCP connector. The connector is a
+Qoder desktop component; VoxLoom is a standalone process and will speak HTTPS
+directly. The following must be confirmed against a live endpoint with a real
+Personal Access Token as the first implementation task, before any executor code
+is written:
 
 - The REST base URL and API version prefix.
 - The authentication header format for the Personal Access Token.
-- The request and response envelopes for session creation, event submission, and
-  event listing.
-- Whether a server-sent event stream is available, its media type, its framing,
-  and whether it supports resumption from a record cursor.
+- Whether the REST request and response envelopes match what the connector
+  returns, or whether the connector reshapes them.
+- Whether a server-sent event stream exists, its media type, its framing, and
+  whether it can resume from a record cursor.
 
-If no usable event stream exists, the executor polls `list_session_events` with
-an `after_id` cursor. The rest of this design is unaffected by that outcome; only
-`qca-client.ts` and `qca-event-mapping.ts` change.
+If no usable stream exists, the executor polls `list_session_events` with an
+`after_id` cursor. Section 3.1 already establishes that cursor-ordered reads are
+required regardless, so the polling fallback is not a degraded path — it is the
+same consumption model without the push. Only `qca-client.ts` and
+`qca-event-mapping.ts` are affected by the outcome.
 
 ## 4. Architecture
 
@@ -409,9 +454,14 @@ remote plane as unused.
 
 Unit, against recorded platform payloads:
 
-- `qca-event-mapping`: terminal classification, final answer extraction from
-  `agent.message` including the case where `assistant.message` is also present,
-  and cursor ordering.
+- `qca-event-mapping`, against the probe sequence from section 3.1 committed as a
+  fixture: `session.status_idle` is the only terminal signal;
+  `session.thread_status_idle`, `span.model_request_start`,
+  `span.model_request_end`, and `agent.thinking` are consumed without being
+  mistaken for output or termination; the final answer is taken from
+  `agent.message` even when an `assistant.message` is also present; events sharing
+  one `processed_at` retain record order; and `agent.tool_result` pairs to
+  `agent.tool_use` by event identifier.
 - `qca-client`: retry classification per status code, and cursor-resumed reads.
 - `remote-agent`: a `kind: "qca"` Agent cannot be an installation's `agentId` or
   a connection's `defaultAgentId`; a `kind: "qca"` Agent without a valid
