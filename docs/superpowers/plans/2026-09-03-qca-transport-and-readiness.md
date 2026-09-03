@@ -10,6 +10,25 @@
 
 **Spec:** `docs/superpowers/specs/2026-09-03-voxloom-qca-remote-delegate-design.md` (commit `a8f778e`), sections 3, 5, 10, 11.
 
+> ## STOP — Tasks 3, 4 and 5 are out of date
+>
+> Their code blocks were written from the Qoder desktop MCP connector's schemas,
+> before the real REST contract was read from `shared/ts/qcaClient.ts` in the
+> `qca-workshop` repository. The connector reshapes payloads, so several of those
+> blocks are simply wrong. Do not copy them. Spec sections 3.2, 3.3 and 3.4
+> (commit `ef43028`) hold the verified contract.
+>
+> Known wrong:
+>
+> - **Collection envelope.** `wire.ts` parses `{ items, first_id, last_id, has_more }`. REST returns `{ data: [...] }`.
+> - **Terminal detection.** `isTerminalStatus` tests session *status* strings. A turn ends on one of three *event names*: `session.status_idle`, `session.status_terminated`, `session.error`.
+> - **Session creation.** `createSession` sends `agent: { id, type: "agent", version }`. REST takes `agent` as a plain id string, and `environment_id` is optional. Whether the object form is accepted at all is unverified, which also puts the version pinning promised in spec decision 10 in doubt.
+> - **Missing entirely: SSE framing.** There is no heartbeat filtering, no comment-line handling, and no fallback from a missing `event:` name to `data.type`. All three are required.
+> - **Error envelope.** The client reports only an HTTP status. REST returns `{ request_id, error: { type, message } }`, and both fields are server-generated, safe to surface, and what an operator needs.
+>
+> Tasks 1 and 2 are unaffected. Task 1 is already implemented and reviewed.
+> Revise Tasks 3 to 5 against spec section 3.2 before executing them.
+
 **This is Plan 1 of 3.** It deliberately excludes the Agent kind, the storage migration, the executor, the router change, the intake route, and attribution. Those depend on the wire format Task 2 discovers.
 
 - Plan 1 (this document): transport, credentials, readiness, doctor. Deliverable — `voxloom doctor` reports the remote plane, and `bun scripts/qca-probe.ts` completes a real session round-trip.
