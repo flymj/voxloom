@@ -81,6 +81,53 @@ earlier review run.
 a call this document makes. Once those files are committed, `bun run verify` is
 expected to pass end to end with no further VoxLoom change.
 
+### 2.1 The dangling-checkpoint question, resolved
+
+Reading that sibling diff raised one question this document owns, because it
+concerns a runtime seam VoxLoom's local executor path sits on top of.
+
+`_abort_admission` (`agent-core/src/tool-execution/broker.ts:1112-1122`) calls
+`finish` inside `try { } catch { }` with the comment "Coordinator finish is
+best-effort on the abort path", where the success path
+(`broker.ts:2119`) converts a failed `finish` into `reconciliation_required`. So
+if `finish` throws while aborting, the checkpoint projection is left in
+`consumed` — a non-terminal status, since the terminal set is
+`["completed", "failed", "reconciliation_required", "cancelled", "conflict"]`
+(`rpc-server/checkpoints.ts:1238`).
+
+**Nothing sweeps it, and that is deliberate.** `consumed` is instead treated as an
+*ambiguous effect* by three independent fail-closed gates:
+
+| Gate | Behavior |
+| --- | --- |
+| `rpc-server/run-lifecycle.ts:906-921` | resend refuses with `effect_reconciliation_required` |
+| `rpc-server/run-lifecycle.ts:1624-1640` | resuming a `reconciliation_required` run refuses the same way |
+| `rpc-server/approvals.ts:760-777` | `effectApprovalDispatchIsAmbiguous` returns true, routing to `markAbandonedEffectApprovalReconciliation` |
+
+Recovery is operator-triggered, not scheduled: `CodingCheckpointCoordinator.resume`
+(`checkpoints.ts:1194`) moves `recovery_pending → authorized`, driven from
+`approvals.ts:1429`. So the answer is neither of the two alternatives originally
+posed — the record is not swept, and the abort is not considered self-explanatory.
+It wedges the affected run until a human reconciles it. For a system that has
+already applied a side effect it cannot prove it finished, refusing to move is the
+correct choice.
+
+**Impact on VoxLoom today: none, and it is worth knowing why.** VoxLoom never
+resumes or resends a runtime run — no call site matches `.resume` or `.resend`
+against a run anywhere in `src/`. Each attempt is one run, driven to a terminal
+state. The gate is therefore unreachable through VoxLoom's current call pattern.
+Its retry classification is delivery-side only
+(`src/coding/delivery-command-service.ts:192-216`), covering channel sends rather
+than run execution.
+
+**Forward constraint.** If VoxLoom ever adds run resumption or attempt retry
+against the runtime, `effect_reconciliation_required` must be classified as
+terminal-until-human, never as transient. Retrying it cannot succeed — the gate is
+a projection scan, not a race — and a retry loop would convert one wedged run into
+an indefinite one. No code in `src/` recognizes that error code today. This is a
+precondition on any future retry work, not on Plan 2 or Plan 3, neither of which
+adds a resume path.
+
 ---
 
 ## 3. Immediate closeout — executable now, no credentials needed
