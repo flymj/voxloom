@@ -125,17 +125,36 @@ export interface VoxLoomPaths {
 }
 ```
 
-Inside `resolvePaths`, after the `configuredAerieData` line, add:
+Inside `resolvePaths`, after the `configuredAerieData` line, add a call to a
+non-exported module-level helper. A prefix check on `https://` is not sufficient:
+`"https://"` passes it, and then stripping trailing slashes yields `"https:"`, so
+`resolvePaths` would return a value that fails its own validation. Parse instead,
+and strip only after validation succeeds:
 
 ```ts
-  const rawQcaEndpoint = environment.VOXLOOM_QCA_ENDPOINT?.trim() ?? "";
-  if (rawQcaEndpoint !== "" && !rawQcaEndpoint.startsWith("https://")) {
-    throw new Error("VOXLOOM_QCA_ENDPOINT must be an https URL");
-  }
-  const qcaEndpoint = rawQcaEndpoint.replace(/\/+$/u, "");
+  const qcaEndpoint = normalizeQcaEndpoint(environment.VOXLOOM_QCA_ENDPOINT);
 ```
 
-Add `qcaEndpoint,` to the returned object.
+```ts
+function normalizeQcaEndpoint(raw: string | undefined): string {
+  const trimmed = raw?.trim() ?? "";
+  if (trimmed === "") return "";
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error("VOXLOOM_QCA_ENDPOINT must be an https URL");
+  }
+  if (parsed.protocol !== "https:" || parsed.hostname === "") {
+    throw new Error("VOXLOOM_QCA_ENDPOINT must be an https URL");
+  }
+  return parsed.href.replace(/\/+$/u, "");
+}
+```
+
+Stripping from `parsed.href` rather than the raw string means the stored value is
+always canonically serialized, so `"HTTPS://example.invalid"` is accepted and
+normalized rather than rejected on case. Add `qcaEndpoint,` to the returned object.
 
 - [ ] **Step 4: Add the token reader**
 
@@ -167,8 +186,13 @@ In `src/secrets/credential-store.ts`, extend `redactionSecrets` (line 236) so th
 
 - [ ] **Step 6: Run tests to verify they pass**
 
+Add three further cases to `tests/qca-config.test.ts` covering what the prefix
+check could not express: a bare `"https://"` and a non-URL string are both
+rejected; multiple trailing slashes are stripped, which exercises the `+` in the
+strip pattern; and an uppercase scheme is accepted and normalized.
+
 Run: `bun test tests/qca-config.test.ts`
-Expected: PASS, 4 tests.
+Expected: PASS, 7 tests.
 
 - [ ] **Step 7: Run typecheck**
 
@@ -729,6 +753,12 @@ export class FetchQcaHttpPort implements QcaHttpPort {
 
 If Task 2 showed a header other than `authorization: Bearer <token>`, change it
 here. This is the only place the header appears.
+
+The constructor's `https://` guard is a defensive check for a class that can be
+constructed with any string. It is not the primary endpoint validation — Task 1's
+`normalizeQcaEndpoint` already guarantees `paths.qcaEndpoint` is either empty or a
+canonically serialized https URL, so this guard only fires for a caller that
+bypasses config.
 
 - [ ] **Step 2: Run typecheck**
 
@@ -1299,9 +1329,9 @@ export async function inspectQcaReadiness(input: {
       issues: ["QCA endpoint is configured but VOXLOOM_QCA_PAT is not set"],
     };
   }
-  const port = input.port ?? new FetchQcaHttpPort({ endpoint, token });
-  const client = new QcaClient({ port, timeoutMs: PROBE_TIMEOUT_MS });
   try {
+    const port = input.port ?? new FetchQcaHttpPort({ endpoint, token });
+    const client = new QcaClient({ port, timeoutMs: PROBE_TIMEOUT_MS });
     const [environments, agents] = await Promise.all([
       client.listEnvironments(),
       client.listAgents(),
