@@ -72,7 +72,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] job list|show|plan|cancel|retry [options] [--json]
   voxloom [--data-dir PATH] lease list [--job ID] [--json]
   voxloom [--data-dir PATH] skill-root list|add|sync|refresh [options] [--json]
-  voxloom [--data-dir PATH] config show|set [--knowloom-mcp-url URL] [--json]
+  voxloom [--data-dir PATH] config show|set [--knowloom-mcp-url URL] [--max-concurrent-inbox N] [--json]
   voxloom [--data-dir PATH] provider list|upsert|delete|discover|import [options] [--json]
   voxloom [--data-dir PATH] model list|upsert|delete|test [options] [--json]
   voxloom [--data-dir PATH] channel add --name NAME [--provider dingtalk|feishu|workbench] [--client-id ID] [--robot-code CODE] [--json]
@@ -1266,13 +1266,28 @@ async function configCommand(
     return success(admin.settings(), json);
   }
   if (action === "set") {
-    const options = parseOptions(args.slice(1), ["--knowloom-mcp-url"]);
-    return success(
-      admin.updateSettings({
-        knowloomMcpUrl: required(options, "--knowloom-mcp-url"),
-      }),
-      json,
-    );
+    const options = parseOptions(args.slice(1), [
+      "--knowloom-mcp-url",
+      "--max-concurrent-inbox",
+    ]);
+    const knowloomMcpUrl = options.values.get("--knowloom-mcp-url");
+    const maxConcurrentInboxText = options.values.get("--max-concurrent-inbox");
+    const patch: {
+      knowloomMcpUrl?: string;
+      maxConcurrentInbox?: number;
+    } = {};
+    if (knowloomMcpUrl !== undefined) patch.knowloomMcpUrl = knowloomMcpUrl;
+    if (maxConcurrentInboxText !== undefined) {
+      const maxConcurrentInbox = Number(maxConcurrentInboxText);
+      if (!Number.isSafeInteger(maxConcurrentInbox)) {
+        throw new Error("max concurrent inbox must be an integer");
+      }
+      patch.maxConcurrentInbox = maxConcurrentInbox;
+    }
+    if (Object.keys(patch).length === 0) {
+      throw new Error("config set requires --knowloom-mcp-url or --max-concurrent-inbox");
+    }
+    return success(admin.updateSettings(patch), json);
   }
   throw new Error("unknown config command");
 }

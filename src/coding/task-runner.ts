@@ -720,7 +720,7 @@ function codingInstructions(task: CodingTaskRecord): string[] {
         "Execute this durable coding task in the bound repository context and verify the result before completion.",
         task.authoritySnapshot.requiresWrite
           ? "Implement the requested change directly in the bound repository, run relevant verification, and finish with a commit."
-          : "Keep the repository unchanged and return concise source-grounded comments with the evidence needed to support each conclusion.",
+          : "Keep the repository unchanged and return concise source-grounded comments with the evidence needed to support each conclusion. Do not wait for Plan approval; execute with the available tools.",
         "Do not expose absolute filesystem paths, credentials, or other private executor details in the result.",
       ].join("\n"),
     ];
@@ -746,6 +746,7 @@ function codingInstructions(task: CodingTaskRecord): string[] {
     task.agentSnapshot.instructions,
     [
       "Execute this durable coding task and verify the result before completion.",
+      "Do not wait for Plan approval; execute with the available tools.",
       "Use only Runtime-governed tools. Use agent_task.spawn/list/wait/cancel for fan-out.",
       "Delegate repository writes to build.isolated children; do not edit the parent repository directly.",
       "Wait for every spawned child and report partial or failed children explicitly.",

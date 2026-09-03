@@ -18,6 +18,7 @@ import type { UnifiedIntakePort } from "../intake/intake-model.ts";
 import {
   type CodingTaskScheduleRecord,
   type InboxRecord,
+  type OutboundRecord,
   type Registry,
 } from "../storage/registry.ts";
 import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
@@ -74,6 +75,26 @@ const STREAMING_SETUP_HINT =
   "流式回复暂时还没有配置好，请管理员检查此通道的 AI 卡片模板设置。";
 const SETUP_HINT_WINDOW_MS = 24 * 60 * 60 * 1_000;
 const DEFAULT_POLL_MS = 250;
+const DEFAULT_DISPATCH_CONCURRENCY = 1;
+const MAX_DISPATCH_CONCURRENCY = 32;
+
+export function conversationSessionScopeId(
+  installationId: string,
+  senderId = "",
+): string {
+  const sender = senderId.trim();
+  return sender === ""
+    ? `${installationId}:foreground`
+    : `${installationId}:foreground:${sender}`;
+}
+
+function resolveMaxConcurrentInbox(
+  value: number | (() => number) | undefined,
+): number {
+  const raw = typeof value === "function" ? value() : value ?? DEFAULT_DISPATCH_CONCURRENCY;
+  if (!Number.isSafeInteger(raw) || raw < 1) return DEFAULT_DISPATCH_CONCURRENCY;
+  return Math.min(MAX_DISPATCH_CONCURRENCY, raw);
+}
 
 export interface RuntimePort extends UnifiedIntakePort {
   run(
@@ -112,6 +133,7 @@ export interface DispatcherDependencies {
   codingBriefSettlementMarginMs?: number;
   knownSecrets?: () => readonly string[];
   workbench?: WorkbenchCollaboration;
+  maxConcurrentInbox?: number | (() => number);
 }
 
 function errorText(error: unknown): string {
@@ -164,9 +186,12 @@ export class Dispatcher {
   readonly #codingTasks: CodingTaskService | null;
   readonly #codingCoordinator: CodingTaskExecutionCoordinator | null;
   readonly #workbench: WorkbenchCollaboration | undefined;
+  readonly #maxConcurrentInbox: () => number;
   #timer: ReturnType<typeof setInterval> | null = null;
   readonly #foregroundLanes = new Map<string, Promise<void>>();
   readonly #ownedInboxIds = new Set<string>();
+  #activeInbox = 0;
+  #inboxSlots: Array<() => void> = [];
   #outboundQueue: Promise<void> = Promise.resolve();
 
   constructor(dependencies: DispatcherDependencies) {
@@ -190,6 +215,10 @@ export class Dispatcher {
     this.#knowledge = dependencies.knowledge ?? new WorkspaceKnowledgeContext();
     this.#knownSecrets = dependencies.knownSecrets ?? (() => []);
     this.#workbench = dependencies.workbench;
+    const maxConcurrentInbox = dependencies.maxConcurrentInbox;
+    this.#maxConcurrentInbox = typeof maxConcurrentInbox === "function"
+      ? maxConcurrentInbox
+      : () => maxConcurrentInbox ?? DEFAULT_DISPATCH_CONCURRENCY;
     this.#codingTasks = dependencies.workspaces === undefined
       ? null
       : new CodingTaskService(dependencies.registry, dependencies.workspaces, {
@@ -248,13 +277,18 @@ export class Dispatcher {
         this.#ownedInboxIds.delete(inboxId);
       }
     }
-    const inbox = this.#registry.claimInbox(this.#workerId, now, this.#leaseMs);
-    if (inbox !== null) this.#ownedInboxIds.add(inbox.inboxId);
-    const foreground =
-      inbox === null
-        ? Promise.resolve()
-        : this.#enqueueForeground(inbox, now);
-    return foreground.then(async () => await this.#enqueueOutbound(now));
+    const claimed: InboxRecord[] = [];
+    const limit = resolveMaxConcurrentInbox(this.#maxConcurrentInbox);
+    while (claimed.length < limit) {
+      const inbox = this.#registry.claimInbox(this.#workerId, now, this.#leaseMs);
+      if (inbox === null) break;
+      this.#ownedInboxIds.add(inbox.inboxId);
+      claimed.push(inbox);
+    }
+    const inboxWork = claimed.map((inbox) => this.#dispatchClaimedInbox(inbox, now));
+    return Promise.all(inboxWork).then(async () => {
+      await this.#drainOutbound(now);
+    });
   }
 
   async stop(): Promise<void> {
@@ -264,19 +298,69 @@ export class Dispatcher {
     await this.#outboundQueue;
   }
 
+  async #dispatchClaimedInbox(inbox: InboxRecord, now: number): Promise<void> {
+    try {
+      await this.#acknowledgeInbox(inbox);
+      await this.#enqueueForeground(inbox, now);
+    } finally {
+      this.#ownedInboxIds.delete(inbox.inboxId);
+    }
+  }
+
+  async #acknowledgeInbox(inbox: InboxRecord): Promise<void> {
+    const event = inbox.event;
+    if (event.conversationKind !== "group" && event.conversationKind !== "direct") {
+      return;
+    }
+    await applyProcessingReaction({
+      registry: this.#registry,
+      channels: this.#channels,
+      inboxId: inbox.inboxId,
+      target: {
+        connectionId: event.connectionId,
+        conversationId: event.conversationId,
+        conversationKind: event.conversationKind,
+        senderId: event.senderId,
+        inboundTransportEventId: event.transportEventId,
+      },
+    });
+  }
+
+  async #drainOutbound(now: number): Promise<void> {
+    const work = this.#outboundQueue.then(async () => {
+      for (;;) {
+        const outbound = this.#registry.claimOutbound(
+          this.#workerId,
+          now,
+          this.#leaseMs,
+        );
+        if (outbound === null) return;
+        await this.#deliverClaimedOutbound(outbound, now);
+      }
+    });
+    this.#outboundQueue = work.catch(() => {});
+    await work;
+  }
+
   #enqueueForeground(inbox: InboxRecord, now: number): Promise<void> {
     const event = inbox.event;
-    const key = externalConversationKey(
+    const key = `${externalConversationKey(
       event.provider,
       event.connectionId,
       event.conversationId,
-    );
+    )}\0${event.senderId}`;
     const previous = this.#foregroundLanes.get(key) ?? Promise.resolve();
-    const work = previous.then(async () => await this.#processInbox(inbox, now));
+    const work = previous.then(async () => {
+      await this.#acquireInboxSlot();
+      try {
+        await this.#processInbox(inbox, now);
+      } finally {
+        this.#releaseInboxSlot();
+      }
+    });
     const settled = work.catch(() => {});
     this.#foregroundLanes.set(key, settled);
     void settled.then(() => {
-      this.#ownedInboxIds.delete(inbox.inboxId);
       if (this.#foregroundLanes.get(key) === settled) {
         this.#foregroundLanes.delete(key);
       }
@@ -284,21 +368,30 @@ export class Dispatcher {
     return work;
   }
 
-  #enqueueOutbound(now: number): Promise<void> {
-    const work = this.#outboundQueue.then(
-      async () => await this.#processOutboundOnce(now),
-    );
-    this.#outboundQueue = work.catch(() => {});
-    return work;
+  async #acquireInboxSlot(): Promise<void> {
+    const limit = resolveMaxConcurrentInbox(this.#maxConcurrentInbox);
+    if (this.#activeInbox < limit) {
+      this.#activeInbox += 1;
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      this.#inboxSlots.push(resolve);
+    });
   }
 
-  async #processOutboundOnce(now: number): Promise<void> {
-    const outbound = this.#registry.claimOutbound(
-      this.#workerId,
-      now,
-      this.#leaseMs,
-    );
-    if (outbound === null) return;
+  #releaseInboxSlot(): void {
+    const next = this.#inboxSlots.shift();
+    if (next !== undefined) {
+      next();
+      return;
+    }
+    this.#activeInbox = Math.max(0, this.#activeInbox - 1);
+  }
+
+  async #deliverClaimedOutbound(
+    outbound: OutboundRecord,
+    now: number,
+  ): Promise<void> {
     const health = this.#channels.health(outbound.connectionId);
     if (health.state !== "ready") {
       this.#registry.deferOutbound(
@@ -787,8 +880,10 @@ export class Dispatcher {
         const result = await this.#runtime.run(
           {
             correlationId: inbox.inboxId,
-            sessionScopeId:
-              `${installation.installationId}:foreground`,
+            sessionScopeId: conversationSessionScopeId(
+              installation.installationId,
+              event.senderId,
+            ),
             workspaceId: installation.workspaceId,
             instructionRevision: agent.revision,
             requestedCapabilities: authority.requestedCapabilities,

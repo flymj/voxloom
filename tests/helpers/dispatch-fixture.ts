@@ -377,6 +377,7 @@ export function makeDispatchFixture(
     mentioned: boolean,
     text = "question",
     conversationKind: "group" | "direct" = "group",
+    senderId = "user",
   ) => ({
     provider: "dingtalk" as const,
     connectionId: "c1",
@@ -384,8 +385,8 @@ export function makeDispatchFixture(
     conversationId,
     conversationKind,
     conversationTitle: conversationId,
-    senderId: "user",
-    senderDisplayName: "User",
+    senderId,
+    senderDisplayName: senderId === "user" ? "User" : senderId,
     mentioned,
     messageType: "text" as const,
     text,
@@ -477,9 +478,14 @@ export function makeDispatchFixture(
         event(conversationId, transportEventId, mentioned, text),
       ).inboxId;
     },
-    acceptMention(conversationId: string, transportEventId: string, text: string) {
+    acceptMention(
+      conversationId: string,
+      transportEventId: string,
+      text: string,
+      senderId = "user",
+    ) {
       return registry.acceptEvent(
-        event(conversationId, transportEventId, true, text),
+        event(conversationId, transportEventId, true, text, "group", senderId),
       ).inboxId;
     },
     acceptDirect(conversationId: string, transportEventId: string, text: string) {

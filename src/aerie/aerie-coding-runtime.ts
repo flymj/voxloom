@@ -10,6 +10,7 @@ import {
   aerieRepositoryId,
   appendKnowloomInstruction,
   persistAerieKnowloomMcp,
+  warnKnowloomMcp,
 } from "../knowledge/knowloom-runtime.ts";
 import type { AerieCliRecord, AerieRunTerminal } from "./cli-protocol.ts";
 import { AerieExecutionLease } from "./execution-lease.ts";
@@ -518,14 +519,19 @@ export class AerieCodingRuntime implements CodingRuntimePort {
     const url = this.#knowloomMcpUrl?.().trim() ?? "";
     if (url === "") return;
     try {
-      await persistAerieKnowloomMcp({
+      const outcome = await persistAerieKnowloomMcp({
         dataDir: this.#dataDir,
         repositoryId: aerieRepositoryId(realpathSync(repositoryRoot)),
         url,
       });
-    } catch {
-      // KnowLoom is fail-soft. full_access already exposes bash so the
-      // executor can still run `knowloom query` when MCP is unreachable.
+      if (outcome === "failed") {
+        warnKnowloomMcp("Aerie MCP persist recorded a failed probe");
+      }
+    } catch (error) {
+      warnKnowloomMcp(
+        "Aerie MCP persist failed",
+        error instanceof Error ? error.message : String(error),
+      );
     }
   }
 }

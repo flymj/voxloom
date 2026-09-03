@@ -498,6 +498,7 @@ export class AppHost {
         workerId: `voxloom:${process.pid}`,
         leaseMs: 30_000,
         maxAttempts: 5,
+        maxConcurrentInbox: () => readSettings(paths).maxConcurrentInbox,
         workspaces,
         codingExecutor,
         codingExecutorKind: paths.codingExecutor,

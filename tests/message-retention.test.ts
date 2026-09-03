@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { Dispatcher } from "../src/dispatch/dispatcher.ts";
+import { Dispatcher, conversationSessionScopeId } from "../src/dispatch/dispatcher.ts";
 import { retainCodingTaskResultContext } from "../src/coding/task-context.ts";
 import {
   createCodingTaskResult,
@@ -222,8 +222,8 @@ test("keeps the foreground session scope stable across Agent revisions", async (
   await dispatcher.tick(2_000);
 
   expect(fixture.runtime.calls.map((call) => call.sessionScopeId)).toEqual([
-    `${installation.installationId}:foreground`,
-    `${installation.installationId}:foreground`,
+    conversationSessionScopeId(installation.installationId, "user"),
+    conversationSessionScopeId(installation.installationId, "user"),
   ]);
   expect(fixture.runtime.calls.map((call) => call.instructionRevision)).toEqual([1, 2]);
 });

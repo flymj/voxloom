@@ -111,6 +111,7 @@ test("serves and updates knowloom settings with strict validation", async () => 
     knowloomMcpUrl: DEFAULT_KNOWLOOM_MCP_URL,
     codingBriefTimeoutMs: 30_000,
     codingBriefSettlementMarginMs: 5_000,
+    maxConcurrentInbox: 4,
   });
 
   const rejected = await fetch(`${origin}/api/admin/v1/settings`, {

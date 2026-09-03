@@ -15,6 +15,8 @@ import type { RuntimeOutputEvent } from "../domain.ts";
 import {
   appendKnowloomInstruction,
   knowloomMcpServerConfig,
+  shouldReuseKnowloomProbe,
+  warnKnowloomMcp,
 } from "../knowledge/knowloom-runtime.ts";
 import {
   IntakeContractError,
@@ -96,9 +98,12 @@ export interface GenericRunInput {
 export type RuntimeCapability = "read" | "write";
 
 export function codingTaskRequestedCapabilities(
-  requiresWrite: boolean,
+  _requiresWrite: boolean,
 ): readonly RuntimeCapability[] {
-  return requiresWrite ? ["read", "write"] : ["read"];
+  // Builtin Runtime must match Aerie CLI full_access. VoxLoom has no
+  // Plan-approval host, and Aerie caps read_only at Plan. requiresWrite stays
+  // a prompt/TaskSpec fence, not a missing checkpoint coordinator.
+  return ["read", "write"];
 }
 
 export function runtimeRequestedMode(
@@ -117,6 +122,10 @@ export function conversationRunAuthority(input: {
   requestedCapabilities: readonly RuntimeCapability[];
   repositoryRoot?: string;
 } {
+  // VoxLoom has no Plan-approval host. Aerie admits Build/bash/git only on a
+  // write-eligible session, so coding chat with a bound repo must request
+  // write even when the user question is read-only. requiresWrite remains a
+  // prompt/TaskSpec fence on derived coding_task runs.
   const root = input.codingWorkspaceRoot?.trim() ?? "";
   if (input.hasCoding && root !== "") {
     return { requestedCapabilities: ["read", "write"], repositoryRoot: root };
@@ -378,6 +387,7 @@ export class RuntimeHost implements CodingRuntimePort {
   readonly #paths: VoxLoomPaths;
   readonly #sessionStore: RuntimeSessionStore;
   readonly #knowloomMcpUrl: (() => string) | undefined;
+  readonly #knowloomMcpState = new Map<string, Record<string, unknown>>();
   readonly #previousPackRoots: string | undefined;
   #closed = false;
 
@@ -866,15 +876,32 @@ export class RuntimeHost implements CodingRuntimePort {
   async #ensureKnowloomMcp(repositoryId: string): Promise<void> {
     const url = this.#knowloomMcpUrl?.().trim() ?? "";
     if (url === "") return;
+    if (shouldReuseKnowloomProbe({
+      previous: this.#knowloomMcpState.get(repositoryId),
+      url,
+    })) {
+      return;
+    }
     try {
       await this.#dispatchResult("runtime.coding.upsert_mcp", {
         repository_id: repositoryId,
         name: "knowloom",
         config: knowloomMcpServerConfig(url),
       });
-    } catch {
-      // KnowLoom is fail-soft: conversation and coding still proceed with
-      // repository tools. The agent can retry or fall back to CLI query.
+      this.#knowloomMcpState.set(repositoryId, {
+        url,
+        status: "connected",
+        tools: [{ name: "knowloom" }],
+        probed_at: Date.now(),
+      });
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      warnKnowloomMcp("runtime.coding.upsert_mcp failed", detail);
+      this.#knowloomMcpState.set(repositoryId, {
+        url,
+        status: "failed",
+        probed_at: Date.now(),
+      });
     }
   }
 

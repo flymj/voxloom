@@ -26,8 +26,8 @@ import {
   type RuntimeOutputEvent,
 } from "../src/runtime/runtime-host.ts";
 
-test("coding Runtime grants write only to controlled-write attempts", () => {
-  expect(codingTaskRequestedCapabilities(false)).toEqual(["read"]);
+test("coding Runtime always requests write-eligible Build like Aerie full_access", () => {
+  expect(codingTaskRequestedCapabilities(false)).toEqual(["read", "write"]);
   expect(codingTaskRequestedCapabilities(true)).toEqual(["read", "write"]);
 });
 

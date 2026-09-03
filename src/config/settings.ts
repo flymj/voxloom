@@ -15,6 +15,8 @@ import type { VoxLoomPaths } from "./paths.ts";
 export const DEFAULT_KNOWLOOM_MCP_URL = "http://127.0.0.1:8100/mcp/";
 export const DEFAULT_CODING_BRIEF_TIMEOUT_MS = 30_000;
 export const DEFAULT_CODING_BRIEF_SETTLEMENT_MARGIN_MS = 5_000;
+export const DEFAULT_MAX_CONCURRENT_INBOX = 4;
+export const MAX_CONCURRENT_INBOX = 32;
 
 const settingsSchema = z
   .object({
@@ -36,6 +38,12 @@ const settingsSchema = z
       .min(0)
       .max(60_000)
       .default(DEFAULT_CODING_BRIEF_SETTLEMENT_MARGIN_MS),
+    maxConcurrentInbox: z
+      .number()
+      .int()
+      .min(1)
+      .max(MAX_CONCURRENT_INBOX)
+      .default(DEFAULT_MAX_CONCURRENT_INBOX),
   })
   .strict();
 
@@ -79,6 +87,7 @@ export function writeSettings(
     knowloomMcpUrl?: string | undefined;
     codingBriefTimeoutMs?: number | undefined;
     codingBriefSettlementMarginMs?: number | undefined;
+    maxConcurrentInbox?: number | undefined;
   },
 ): VoxLoomSettings {
   const current = readSettings(paths);
@@ -91,6 +100,9 @@ export function writeSettings(
   }
   if (patch.codingBriefSettlementMarginMs !== undefined) {
     next.codingBriefSettlementMarginMs = patch.codingBriefSettlementMarginMs;
+  }
+  if (patch.maxConcurrentInbox !== undefined) {
+    next.maxConcurrentInbox = patch.maxConcurrentInbox;
   }
   const validated = settingsSchema.parse(next);
   const path = settingsPath(paths);

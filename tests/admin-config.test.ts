@@ -172,6 +172,7 @@ test("persists the knowloom endpoint and queries through the bridge", async () =
     expect(value.service.settings()).toMatchObject({
       codingBriefTimeoutMs: 30_000,
       codingBriefSettlementMarginMs: 5_000,
+      maxConcurrentInbox: 4,
     });
     expect(() => value.service.updateSettings({ knowloomMcpUrl: "not a url" })).toThrow(
       "valid URL",
@@ -184,9 +185,11 @@ test("persists the knowloom endpoint and queries through the bridge", async () =
     expect(value.service.updateSettings({
       codingBriefTimeoutMs: 45_000,
       codingBriefSettlementMarginMs: 7_500,
+      maxConcurrentInbox: 8,
     })).toMatchObject({
       codingBriefTimeoutMs: 45_000,
       codingBriefSettlementMarginMs: 7_500,
+      maxConcurrentInbox: 8,
     });
 
     expect((await value.service.knowloomStatus()).reachable).toBe(true);

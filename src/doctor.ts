@@ -28,7 +28,7 @@ import type {
   StreamUpdate,
 } from "./channels/contracts.ts";
 import { resolvePaths, type VoxLoomPaths } from "./config/paths.ts";
-import { Dispatcher } from "./dispatch/dispatcher.ts";
+import { Dispatcher, conversationSessionScopeId } from "./dispatch/dispatcher.ts";
 import type { OutboundMessage } from "./domain.ts";
 import type { DomainEventEnvelope } from "./events/domain-event.ts";
 import { CodingTaskService } from "./coding/task-service.ts";
@@ -1736,11 +1736,14 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
         item.conversationId,
       ),
     );
-    const directSessions = directInstallations.map((installation) =>
+    const directSessions = directInstallations.map((installation, index) =>
       installation === null
         ? null
         : registry.getRuntimeSession(
-            `${installation.installationId}:foreground`,
+            conversationSessionScopeId(
+              installation.installationId,
+              directEvents[index]!.senderId,
+            ),
           ),
     );
     const deepChecks = {
@@ -1775,13 +1778,19 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
       privateKnowledgeVisible:
         runtimeInstructions
           .get(
-            `${seededDirectInstallations[0]!.installationId}:foreground`,
+            conversationSessionScopeId(
+              seededDirectInstallations[0]!.installationId,
+              "doctor-user-a",
+            ),
           )?.[1]
           ?.includes("amberdoctor") === true,
       privateKnowledgeIsolated:
         runtimeInstructions
           .get(
-            `${seededDirectInstallations[1]!.installationId}:foreground`,
+            conversationSessionScopeId(
+              seededDirectInstallations[1]!.installationId,
+              "doctor-user-b",
+            ),
           )?.[1]
           ?.includes("amberdoctor") !== true,
       retainedPerDirect:

@@ -1383,6 +1383,7 @@ export class AdminService {
     knowloomMcpUrl?: string | undefined;
     codingBriefTimeoutMs?: number | undefined;
     codingBriefSettlementMarginMs?: number | undefined;
+    maxConcurrentInbox?: number | undefined;
   }): VoxLoomSettings {
     const next = writeSettings(this.#requirePaths(), patch);
     this.#knowloomBridge = null;
