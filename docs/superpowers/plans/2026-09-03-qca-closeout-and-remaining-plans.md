@@ -21,12 +21,12 @@ Evidence, not recollection. All figures observed on 2026-09-03.
 | Claim | Evidence |
 | --- | --- |
 | VoxLoom tree is clean | `git status --porcelain` empty |
-| 3 commits unpushed | `git rev-list --left-right --count origin/master...HEAD` → `0 3` (`44cfd5c`, `c4b5ed9`, `0131247`) |
-| Test suite green | `bun test` → 712 pass, 0 fail, 75 files |
-| Typecheck clean | `bun run typecheck` → 0 errors, after fixing 2 in the sibling repo |
+| 5 commits unpushed | `git rev-list --left-right --count origin/master...HEAD` → `0 5` (`44cfd5c`, `c4b5ed9`, `0131247`, `75e496a`, `6d5e71d`) |
+| Test suite green | `bun test` → 712 pass, 0 fail, 75 files, 4007 assertions |
+| Typecheck clean | `bun run typecheck` → 0 errors |
 | `doctor` reports the plane | `bun src/main.ts doctor` → `qca.status: "unused"`, `issues: []` |
 | Configured-but-tokenless is actionable | `VOXLOOM_QCA_ENDPOINT=… bun src/main.ts doctor` → `failed` + `QCA endpoint is configured but VOXLOOM_QCA_PAT is not set` |
-| `bun run verify` fails | exit 1 at `smoke:compiled`, `compiled provenance is dirty` |
+| **`bun run verify` passes end to end** | exit 0; `smoke:compiled` → `{"status":"passed", …}` with `seededDurableRunRecovery: "passed"`, empty `forbiddenDescendants`, and the administration console asserted |
 
 Plan 1 shipped as `src/qca/` (wire contracts, HTTP port, client, readiness) plus a
 `doctor` field, across ten commits, with 120 QCA tests.
@@ -44,42 +44,43 @@ what exists. Do not read it as documentation.
 
 ---
 
-## 2. The one blocker, and it is not ours
+## 2. The blocker, and how it cleared
 
 `smoke:compiled` calls `assertCompiledProvenance`, which requires both
 `voxloomSourceDirty === false` and `runtimeSourceDirty === false`. VoxLoom's tree
-is clean. `../flyclaw-runtime` has 8 uncommitted files:
+was clean throughout; `../flyclaw-runtime` was not. Clearing it took three
+distinct steps, recorded because only the first was anticipated.
 
-```
- M agent-core/src/agent-run/governed-assembly.ts
- M agent-core/src/tool-execution/broker-missing-checkpoint-coordinator.test.ts
- M agent-core/src/tool-execution/broker.ts                      (+327)
- M agent-core/src/tool-execution/contracts.ts
-?? agent-core/src/agent-run/checkpoint-port.ts
-?? agent-core/src/tool-execution/broker-checkpoint-admission.test.ts
-?? docs/reviews/run-20260828-205914/
-?? vibe_images/
-```
+**1. The sibling feature was committed.** Eight uncommitted files in
+`../flyclaw-runtime` were a checkpoint-admission feature: journal+db hosts now
+admit `full_access` writes through `propose`/`consume`/`finish` instead of denying
+them as `tool_approval_unavailable`. The operator committed it as `61ee750`,
+which also carried the two `exactOptionalPropertyTypes` spread-guard fixes in
+`agent-core/src/agent-run/checkpoint-port.ts` that VoxLoom's `tsc` had required.
+`docs/reviews/run-20260828-205914/` proved unrelated — it touches four files that
+do not appear in the working tree at all.
 
-The check is doing its job: it refuses to certify a binary built from a dirty
-tree. There is nothing to fix in VoxLoom.
+**2. The installed runtime package was stale.** With the source committed,
+`bun run compile` began failing instead: `verifyInstalledRuntimePackage` hashes
+every tracked file of the runtime package against the installed copy under
+`node_modules/@aerie/agent-core`, and the newly added `checkpoint-port.ts` had no
+counterpart there. A `file:` dependency is not live — `bun install` had to
+re-materialize it. Worth knowing for any future runtime-side change: **committing
+in the sibling repo is not enough; the dependency must be reinstalled.**
 
-That sibling work is a checkpoint-admission feature — journal+db hosts admit
-`full_access` writes through `propose`/`consume`/`finish` instead of denying them
-as `tool_approval_unavailable`. Its state, verified rather than assumed:
-`bun test` in `agent-core` → 1916 pass, 0 fail, 167 files; no TODO, FIXME or
-unimplemented marker in any of the four touched source files; `tsc --noEmit`
-clean after two `exactOptionalPropertyTypes` fixes in `checkpoint-port.ts`.
+**3. Untracked scratch was making the tree dirty.** `sourceDirty` in
+`scripts/build.ts` tolerates exactly three untracked patterns — `*.bun-build`,
+`receipts/`, and dated verification receipts — so three artifact directories left
+`runtimeSourceDirty: true` while `voxloomSourceDirty: false`:
+`.archaeon/history/` (1.3M), `docs/reviews/` (20K), `vibe_images/` (148K). None is
+source and none was from this work. They were gitignored in `../flyclaw-runtime`
+as `b0b44b2`, scoped so that `.archaeon/` itself — 81 tracked model files — stays
+tracked. Widening VoxLoom's own allowlist was rejected as the alternative: it
+would weaken the provenance gate to accommodate another repository's scratch, and
+would need extending again for every new tool.
 
-`docs/reviews/run-20260828-205914/diff.patch` is unrelated: it touches
-`rpc-server/http.ts`, `rpc-server/run-advance.ts`,
-`runtime-host/host-conformance.test.ts` and `testing/waiting-settlement-live.test.ts`,
-none of which appear in the current working tree. It is a stray artifact from an
-earlier review run.
-
-**Owner: the human operator.** Committing someone else's in-flight feature is not
-a call this document makes. Once those files are committed, `bun run verify` is
-expected to pass end to end with no further VoxLoom change.
+With all three done, `bun run verify` exits 0. **Task 8 is passed.** No VoxLoom
+code changed to achieve it.
 
 ### 2.1 The dangling-checkpoint question, resolved
 
@@ -134,14 +135,15 @@ adds a resume path.
 
 Three items. None depends on the blocker or on a token.
 
-- [ ] **C1. Mark Plan 1's document superseded.** Add a header to
-  `docs/superpowers/plans/2026-09-03-qca-transport-and-readiness.md` stating that
-  Tasks 1 and 6 to 8 describe shipped code, that Tasks 3 to 5 are superseded by
-  spec section 3.2, and that Task 2 was replaced by reading the workshop client.
-  A reader arriving cold currently cannot tell which parts are real.
+- [x] **C1. Mark Plan 1's document superseded.** Done in `75e496a`.
+  `docs/superpowers/plans/2026-09-03-qca-transport-and-readiness.md` now carries a
+  per-task STATUS header and a STOP banner: Tasks 1 and 6 to 8 describe shipped
+  code, Tasks 3 to 5 are superseded by spec section 3.2 with the five wrong
+  contracts listed verbatim, and Task 2 was replaced by reading the workshop client.
 
-- [ ] **C2. Record the two accepted trade-offs in the spec.** Both were decided
-  during implementation and exist only in commit messages and this session:
+- [x] **C2. Record the two accepted trade-offs in the spec.** Done in `75e496a`,
+  as spec section 11.1. Both were decided during implementation and had existed
+  only in commit messages:
   - Routing QCA client error text through the shared `redactSensitiveText` closes
     a bare-token leak but costs one word of diagnostic text: the common 401
     message `personal access token is invalid` renders as
@@ -155,8 +157,10 @@ Three items. None depends on the blocker or on a token.
     `credentials.redactionSecrets()` to `diagnosticSecrets` would give a second
     line of defence.
 
-- [ ] **C3. Push the three local commits** once the operator confirms. `44cfd5c`
-  (security fix), `c4b5ed9` (readiness), `0131247` (doctor). Not done unilaterally.
+- [ ] **C3. Push the five local commits** once the operator confirms. `44cfd5c`
+  (security fix), `c4b5ed9` (readiness), `0131247` (doctor), `75e496a` (Plan 1
+  closeout), `6d5e71d` (the section 2.1 finding). Not done unilaterally. The
+  sibling repo also holds `b0b44b2`, which is the operator's to push.
 
 ---
 
