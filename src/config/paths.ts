@@ -58,8 +58,15 @@ function normalizeQcaEndpoint(raw: string | undefined): string {
   } catch {
     throw new Error("VOXLOOM_QCA_ENDPOINT must be an https URL");
   }
-  if (parsed.protocol !== "https:" || parsed.hostname === "") {
+  // Userinfo is rejected because redaction never sees it, so the password would print in cleartext.
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    parsed.search !== "" ||
+    parsed.hash !== ""
+  ) {
     throw new Error("VOXLOOM_QCA_ENDPOINT must be an https URL");
   }
-  return parsed.href.replace(/\/+$/u, "");
+  return `${parsed.origin}${parsed.pathname.replace(/\/+$/u, "")}`;
 }
