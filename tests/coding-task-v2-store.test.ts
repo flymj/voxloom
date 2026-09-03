@@ -342,7 +342,7 @@ test("backfills legacy partial rows without preserving partial as lifecycle", ()
     "SELECT sql FROM sqlite_master WHERE type='table' AND name='coding_tasks'",
   ).get() as { sql: string };
   expect(legacyTaskSql.sql).not.toContain("'partial'");
-  expect(reopened.identity().schemaVersion).toBe(16);
+  expect(reopened.identity().schemaVersion).toBe(17);
   schema.close();
   reopened.close();
 });
@@ -414,7 +414,7 @@ test("upgrades the v11 delivery shape and terminal constraint without losing del
     ...value.identity,
     now: () => 200,
   });
-  expect(reopened.identity().schemaVersion).toBe(16);
+  expect(reopened.identity().schemaVersion).toBe(17);
   expect(reopened.getCodingTaskDelivery(bundle.acceptanceDelivery.deliveryId))
     .toEqual(bundle.acceptanceDelivery);
   expect(reopened.listPendingCodingDeliveryScheduleIntents()).toEqual([{
@@ -447,6 +447,302 @@ test("upgrades the v11 delivery shape and terminal constraint without losing del
   schema.close();
   reopened.close();
 });
+
+test("persists a frozen qca delegate and reads null for local tasks", () => {
+  const value = openStore();
+
+  const created = value.store.createCodingTask(
+    qcaTask(value.identity.installationId, "qca-1"),
+  );
+
+  expect(created.executorKind).toBe("qca");
+  expect(created.delegate).toEqual(qcaDelegate());
+  expect(value.store.getCodingTask("qca-1")!.delegate).toEqual(qcaDelegate());
+  expect(value.store.createCodingTask(
+    legacyTask(value.identity.installationId, "local-1", "queued", "", ""),
+  ).delegate).toBeNull();
+  expect(() => value.store.createCodingTask({
+    ...qcaTask(value.identity.installationId, "qca-1"),
+    delegate: { ...qcaDelegate(), qcaAgentVersion: 6 },
+  })).toThrow("replay");
+  value.store.close();
+});
+
+test("accepts only the session-binding delegate patch", () => {
+  const value = openStore();
+  const task = value.store.createCodingTask(
+    qcaTask(value.identity.installationId, "qca-2"),
+  );
+  const start = {
+    taskId: task.taskId,
+    expectedRevision: 1,
+    expectedStatus: "queued" as const,
+    nextStatus: "running" as const,
+    updatedAt: 110,
+    eventType: "started",
+    detail: {},
+  };
+
+  expect(() => value.store.transitionCodingTask({
+    ...start,
+    patch: {
+      delegate: { ...qcaDelegate(), qcaAgentVersion: 6, qcaSessionId: "sess_01x" },
+    },
+  })).toThrow("delegate");
+  expect(() => value.store.transitionCodingTask({
+    ...start,
+    patch: { delegate: { ...qcaDelegate(), qcaSessionId: "not-a-session" } },
+  })).toThrow("delegate");
+
+  const running = value.store.transitionCodingTask({
+    ...start,
+    patch: {
+      delegate: { ...qcaDelegate(), qcaSessionId: "sess_A-b_0" },
+      startedAt: 110,
+    },
+  });
+  expect(running.delegate).toEqual({ ...qcaDelegate(), qcaSessionId: "sess_A-b_0" });
+
+  expect(() => value.store.transitionCodingTask({
+    ...start,
+    expectedRevision: 2,
+    expectedStatus: "running",
+    nextStatus: "waiting",
+    patch: { delegate: { ...qcaDelegate(), qcaSessionId: "sess_02y" } },
+  })).toThrow("delegate");
+  const waiting = value.store.transitionCodingTask({
+    ...start,
+    expectedRevision: 2,
+    expectedStatus: "running",
+    nextStatus: "waiting",
+    updatedAt: 120,
+    eventType: "waiting",
+  });
+  expect(waiting.delegate).toEqual({ ...qcaDelegate(), qcaSessionId: "sess_A-b_0" });
+
+  value.store.createCodingTask(
+    legacyTask(value.identity.installationId, "local-2", "queued", "", ""),
+  );
+  expect(() => value.store.transitionCodingTask({
+    ...start,
+    taskId: "local-2",
+    patch: { delegate: { ...qcaDelegate(), qcaSessionId: "sess_01x" } },
+  })).toThrow("delegate");
+  value.store.close();
+});
+
+test("migrates a v16 workspace to admit qca executors and the delegate column", () => {
+  const value = openStore();
+  const bundle = admission(value.identity, "task-mig");
+  value.store.admitCodingTaskAttempt({
+    ...bundle,
+    references: [],
+    scheduleAvailableAt: 100,
+  });
+  const legacy = value.store.createCodingTask(legacyTask(
+    value.identity.installationId,
+    "legacy-mig",
+    "completed",
+    "done",
+    "",
+  ));
+  const databasePath = value.store.paths.database;
+  value.store.close();
+
+  const raw = new Database(databasePath, { strict: true });
+  raw.exec(`
+    CREATE TABLE coding_tasks_v16_fixture(
+      task_id TEXT PRIMARY KEY,
+      installation_id TEXT NOT NULL,
+      source_inbox_id TEXT NOT NULL UNIQUE,
+      connection_id TEXT NOT NULL,
+      conversation_id TEXT NOT NULL,
+      conversation_kind TEXT NOT NULL CHECK(conversation_kind IN ('group','direct')),
+      actor_id TEXT NOT NULL,
+      actor_display_name TEXT NOT NULL,
+      request TEXT NOT NULL,
+      request_digest TEXT NOT NULL,
+      agent_id TEXT NOT NULL,
+      agent_revision INTEGER NOT NULL,
+      agent_snapshot_json TEXT NOT NULL,
+      agent_snapshot_digest TEXT NOT NULL,
+      coding_workspace_id TEXT NOT NULL,
+      coding_workspace_revision INTEGER NOT NULL,
+      coding_workspace_root_digest TEXT NOT NULL,
+      authority_snapshot_json TEXT NOT NULL,
+      execution_mode TEXT NOT NULL DEFAULT 'background' CHECK(execution_mode IN (
+        'background','foreground'
+      )),
+      task_brief_json TEXT NOT NULL DEFAULT '{}',
+      task_brief_digest TEXT NOT NULL DEFAULT '',
+      message_protocol_version INTEGER NOT NULL DEFAULT 1 CHECK(
+        message_protocol_version IN (1,2)
+      ),
+      completion_delivery TEXT NOT NULL DEFAULT 'proactive_required' CHECK(
+        completion_delivery IN (
+          'source_stream_pending','source_stream_delivered','proactive_required'
+        )
+      ),
+      status TEXT NOT NULL CHECK(status IN (
+        'queued','running','cancelling','waiting',
+        'completed','failed','cancelled'
+      )),
+      executor_kind TEXT NOT NULL DEFAULT 'runtime' CHECK(executor_kind IN (
+        'runtime','aerie'
+      )),
+      executor_identity TEXT NOT NULL DEFAULT '',
+      attempt_count INTEGER NOT NULL,
+      revision INTEGER NOT NULL,
+      runtime_session_id TEXT NOT NULL,
+      parent_runtime_run_id TEXT NOT NULL,
+      resume_id TEXT NOT NULL DEFAULT '',
+      child_runtime_run_ids_json TEXT NOT NULL,
+      integration_state TEXT NOT NULL CHECK(integration_state IN (
+        'pending','integrating','completed','conflict'
+      )),
+      result_text TEXT NOT NULL,
+      error_text TEXT NOT NULL,
+      notification_state TEXT NOT NULL CHECK(notification_state IN (
+        'pending','delivering','delivered','failed'
+      )),
+      public_projection_json TEXT NOT NULL DEFAULT '{}',
+      public_projection_digest TEXT NOT NULL DEFAULT '',
+      admitted_at INTEGER NOT NULL,
+      started_at INTEGER,
+      completed_at INTEGER,
+      updated_at INTEGER NOT NULL
+    );
+    INSERT INTO coding_tasks_v16_fixture(${V16_CODING_TASK_COLUMNS})
+      SELECT ${V16_CODING_TASK_COLUMNS} FROM coding_tasks;
+    DROP TABLE coding_tasks;
+    ALTER TABLE coding_tasks_v16_fixture RENAME TO coding_tasks;
+
+    CREATE TABLE coding_task_attempts_v16_fixture(
+      attempt_id TEXT PRIMARY KEY,
+      task_id TEXT NOT NULL REFERENCES coding_tasks_v2(task_id),
+      attempt_number INTEGER NOT NULL CHECK(attempt_number > 0),
+      continues_attempt_id TEXT,
+      status TEXT NOT NULL CHECK(status IN (
+        'queued','running','waiting_user','completed','failed','cancelled'
+      )),
+      task_spec_id TEXT NOT NULL UNIQUE,
+      permission_snapshot_id TEXT NOT NULL UNIQUE,
+      executor_kind TEXT NOT NULL CHECK(executor_kind IN ('runtime','aerie')),
+      executor_identity TEXT NOT NULL,
+      current_run_id TEXT,
+      result_id TEXT,
+      waiting_prompt_id TEXT,
+      revision INTEGER NOT NULL,
+      queued_at INTEGER NOT NULL,
+      started_at INTEGER,
+      ended_at INTEGER,
+      updated_at INTEGER NOT NULL,
+      UNIQUE(task_id,attempt_number)
+    );
+    INSERT INTO coding_task_attempts_v16_fixture(${V16_CODING_ATTEMPT_COLUMNS})
+      SELECT ${V16_CODING_ATTEMPT_COLUMNS} FROM coding_task_attempts;
+    DROP TABLE coding_task_attempts;
+    ALTER TABLE coding_task_attempts_v16_fixture RENAME TO coding_task_attempts;
+  `);
+  raw.query("UPDATE workspace_meta SET schema_version=16 WHERE singleton=1").run();
+  raw.close();
+
+  const reopened = WorkspaceStore.open({
+    workspacesDir: join(value.root, "workspaces"),
+    ...value.identity,
+    now: () => 200,
+  });
+  expect(reopened.identity().schemaVersion).toBe(17);
+  expect(reopened.getCodingTask("legacy-mig")).toEqual({ ...legacy, delegate: null });
+  expect(reopened.listCodingTaskEvents("legacy-mig")).toHaveLength(1);
+  expect(reopened.getCodingTaskAttempt(bundle.attempt.attemptId)).toEqual(
+    bundle.attempt,
+  );
+  expect(reopened.getCodingTaskDelivery(bundle.acceptanceDelivery.deliveryId))
+    .toEqual(bundle.acceptanceDelivery);
+  expect(reopened.listPendingCodingScheduleIntents()).toMatchObject([
+    { attemptId: bundle.attempt.attemptId, state: "pending" },
+  ]);
+
+  const qca = reopened.createCodingTask(
+    qcaTask(value.identity.installationId, "qca-post"),
+  );
+  expect(qca.delegate).toEqual(qcaDelegate());
+  const qcaBundle = admission(value.identity, "task-qca-attempt");
+  qcaBundle.attempt.executorKind = "qca";
+  qcaBundle.attempt.executorIdentity = "qca";
+  reopened.admitCodingTaskAttempt({
+    ...qcaBundle,
+    references: [],
+    scheduleAvailableAt: 210,
+  });
+  expect(reopened.getCodingTaskAttempt(qcaBundle.attempt.attemptId))
+    .toMatchObject({ executorKind: "qca", executorIdentity: "qca" });
+
+  const schema = new Database(reopened.paths.database, { strict: true });
+  for (const name of ["coding_tasks", "coding_task_attempts"]) {
+    const sql = (schema.query(
+      "SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
+    ).get(name) as { sql: string }).sql;
+    expect(sql).toContain("'qca'");
+  }
+  expect((schema.query(
+    "SELECT sql FROM sqlite_master WHERE type='table' AND name='coding_tasks'",
+  ).get() as { sql: string }).sql).toContain("delegate_json");
+  schema.close();
+  reopened.close();
+});
+
+const V16_CODING_TASK_COLUMNS = [
+  "task_id", "installation_id", "source_inbox_id", "connection_id",
+  "conversation_id", "conversation_kind", "actor_id", "actor_display_name",
+  "request", "request_digest", "agent_id", "agent_revision",
+  "agent_snapshot_json", "agent_snapshot_digest", "coding_workspace_id",
+  "coding_workspace_revision", "coding_workspace_root_digest",
+  "authority_snapshot_json", "execution_mode", "task_brief_json",
+  "task_brief_digest", "message_protocol_version", "completion_delivery",
+  "status", "executor_kind", "executor_identity", "attempt_count", "revision",
+  "runtime_session_id", "parent_runtime_run_id", "resume_id",
+  "child_runtime_run_ids_json", "integration_state", "result_text",
+  "error_text", "notification_state", "public_projection_json",
+  "public_projection_digest", "admitted_at", "started_at", "completed_at",
+  "updated_at",
+].join(",");
+
+const V16_CODING_ATTEMPT_COLUMNS = [
+  "attempt_id", "task_id", "attempt_number", "continues_attempt_id", "status",
+  "task_spec_id", "permission_snapshot_id", "executor_kind",
+  "executor_identity", "current_run_id", "result_id", "waiting_prompt_id",
+  "revision", "queued_at", "started_at", "ended_at", "updated_at",
+].join(",");
+
+function qcaDelegate() {
+  return {
+    agentId: "00000000-0000-4000-8000-000000000042",
+    displayName: "远端专家",
+    agentRevision: 3,
+    qcaAgentId: "agent_00o8tennlspa8gg24bn9",
+    qcaAgentVersion: 5,
+    qcaEnvironmentId: "env_00o8t90v62cxtaibrvv3",
+    qcaSessionId: "",
+  };
+}
+
+function qcaTask(installationId: string, taskId: string): CodingTaskRecord {
+  return {
+    ...legacyTask(installationId, taskId, "queued", "", ""),
+    executorKind: "qca",
+    executorIdentity: "qca",
+    codingWorkspaceId: "",
+    codingWorkspaceRevision: 0,
+    codingWorkspaceRootDigest: "",
+    runtimeSessionId: "",
+    parentRuntimeRunId: "",
+    integrationState: "pending",
+    startedAt: null,
+    delegate: qcaDelegate(),
+  };
+}
 
 function legacyTask(
   installationId: string,
@@ -514,6 +810,7 @@ function legacyTask(
     status,
     executorKind: "aerie",
     executorIdentity: "aerie:test",
+    delegate: null,
     attemptCount: 0,
     revision: 1,
     runtimeSessionId: `session:${taskId}`,

@@ -100,6 +100,7 @@ function legacyTask(
     status,
     executorKind: "aerie",
     executorIdentity: "aerie:test",
+    delegate: null,
     attemptCount: 1,
     revision: 2,
     runtimeSessionId: `session:${taskId}`,

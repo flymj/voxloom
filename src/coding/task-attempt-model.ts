@@ -39,7 +39,7 @@ export interface CodingTaskAttempt {
   status: CodingAttemptStatus;
   taskSpecId: string;
   permissionSnapshotId: string;
-  executorKind: "runtime" | "aerie";
+  executorKind: "runtime" | "aerie" | "qca";
   executorIdentity: string;
   currentRunId: string | null;
   resultId: string | null;

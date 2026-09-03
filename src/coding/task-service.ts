@@ -368,6 +368,7 @@ export class CodingTaskService {
       status: "queued",
       executorKind: this.executor.executorKind,
       executorIdentity: this.executor.executorIdentity,
+      delegate: null,
       attemptCount: 0,
       revision: 1,
       runtimeSessionId: "",

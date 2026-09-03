@@ -67,6 +67,16 @@ export interface CodingTaskAuthoritySnapshot {
   }>;
 }
 
+export interface CodingTaskDelegate {
+  agentId: string;
+  displayName: string;
+  agentRevision: number;
+  qcaAgentId: string;
+  qcaAgentVersion: number;
+  qcaEnvironmentId: string;
+  qcaSessionId: string;
+}
+
 export interface CodingTaskRecord {
   taskId: string;
   installationId: string;
@@ -102,8 +112,9 @@ export interface CodingTaskRecord {
     | "source_stream_delivered"
     | "proactive_required";
   status: CodingTaskStatus;
-  executorKind: "runtime" | "aerie";
+  executorKind: "runtime" | "aerie" | "qca";
   executorIdentity: string;
+  delegate: CodingTaskDelegate | null;
   attemptCount: number;
   revision: number;
   runtimeSessionId: string;
@@ -137,6 +148,7 @@ export type CodingTaskMutablePatch = Partial<
     | "publicProjection"
     | "publicProjectionDigest"
     | "completionDelivery"
+    | "delegate"
     | "startedAt"
     | "completedAt"
   >

@@ -36,7 +36,7 @@ interface LegacyCodingTaskRow {
   task_brief_json: string;
   task_brief_digest: string;
   status: string;
-  executor_kind: "runtime" | "aerie";
+  executor_kind: "runtime" | "aerie" | "qca";
   executor_identity: string;
   runtime_session_id: string;
   parent_runtime_run_id: string;
@@ -91,7 +91,7 @@ export function ensureCodingTaskV2Schema(
       )),
       task_spec_id TEXT NOT NULL UNIQUE,
       permission_snapshot_id TEXT NOT NULL UNIQUE,
-      executor_kind TEXT NOT NULL CHECK(executor_kind IN ('runtime','aerie')),
+      executor_kind TEXT NOT NULL CHECK(executor_kind IN ('runtime','aerie','qca')),
       executor_identity TEXT NOT NULL,
       current_run_id TEXT,
       result_id TEXT,
@@ -271,7 +271,280 @@ export function ensureCodingTaskV2Schema(
     WHERE stage='' OR (stage='acceptance' AND kind!='acceptance');
   `);
 
+  widenAttemptExecutorKinds(database);
+
   backfillLegacyCodingTasks(database, installationId, now);
+}
+
+function widenAttemptExecutorKinds(database: Database): void {
+  const attemptsSql = (database
+    .query(
+      "SELECT sql FROM sqlite_master WHERE type='table' AND name='coding_task_attempts'",
+    )
+    .get() as { sql: string } | null)?.sql ?? "";
+  if (attemptsSql.includes("'qca'")) return;
+  database.exec(`
+    DROP INDEX IF EXISTS idx_coding_task_attempts_status;
+    DROP INDEX IF EXISTS idx_coding_execution_runs_attempt;
+    ALTER TABLE coding_permission_snapshots RENAME TO coding_permission_snapshots_old;
+    ALTER TABLE coding_task_specs RENAME TO coding_task_specs_old;
+    ALTER TABLE coding_task_references RENAME TO coding_task_references_old;
+    ALTER TABLE coding_attempt_inputs RENAME TO coding_attempt_inputs_old;
+    ALTER TABLE coding_execution_runs RENAME TO coding_execution_runs_old;
+    ALTER TABLE coding_task_results RENAME TO coding_task_results_old;
+    ALTER TABLE coding_delivery_schedule_outbox RENAME TO coding_delivery_schedule_outbox_old;
+    ALTER TABLE coding_task_deliveries RENAME TO coding_task_deliveries_old;
+    ALTER TABLE coding_waiting_prompts RENAME TO coding_waiting_prompts_old;
+    ALTER TABLE coding_attempt_schedule_outbox RENAME TO coding_attempt_schedule_outbox_old;
+    ALTER TABLE coding_task_attempts RENAME TO coding_task_attempts_old;
+
+    CREATE TABLE coding_task_attempts(
+      attempt_id TEXT PRIMARY KEY,
+      task_id TEXT NOT NULL REFERENCES coding_tasks_v2(task_id),
+      attempt_number INTEGER NOT NULL CHECK(attempt_number > 0),
+      continues_attempt_id TEXT,
+      status TEXT NOT NULL CHECK(status IN (
+        'queued','running','waiting_user','completed','failed','cancelled'
+      )),
+      task_spec_id TEXT NOT NULL UNIQUE,
+      permission_snapshot_id TEXT NOT NULL UNIQUE,
+      executor_kind TEXT NOT NULL CHECK(executor_kind IN ('runtime','aerie','qca')),
+      executor_identity TEXT NOT NULL,
+      current_run_id TEXT,
+      result_id TEXT,
+      waiting_prompt_id TEXT,
+      revision INTEGER NOT NULL,
+      queued_at INTEGER NOT NULL,
+      started_at INTEGER,
+      ended_at INTEGER,
+      updated_at INTEGER NOT NULL,
+      UNIQUE(task_id,attempt_number)
+    );
+    INSERT INTO coding_task_attempts(
+      attempt_id,task_id,attempt_number,continues_attempt_id,status,
+      task_spec_id,permission_snapshot_id,executor_kind,executor_identity,
+      current_run_id,result_id,waiting_prompt_id,revision,queued_at,
+      started_at,ended_at,updated_at
+    )
+    SELECT attempt_id,task_id,attempt_number,continues_attempt_id,status,
+      task_spec_id,permission_snapshot_id,executor_kind,executor_identity,
+      current_run_id,result_id,waiting_prompt_id,revision,queued_at,
+      started_at,ended_at,updated_at
+    FROM coding_task_attempts_old;
+    CREATE INDEX idx_coding_task_attempts_status
+      ON coding_task_attempts(status,queued_at,attempt_id);
+
+    CREATE TABLE coding_permission_snapshots(
+      permission_snapshot_id TEXT PRIMARY KEY,
+      attempt_id TEXT NOT NULL UNIQUE REFERENCES coding_task_attempts(attempt_id),
+      snapshot_json TEXT NOT NULL,
+      snapshot_digest TEXT NOT NULL
+    );
+    INSERT INTO coding_permission_snapshots(
+      permission_snapshot_id,attempt_id,snapshot_json,snapshot_digest
+    )
+    SELECT permission_snapshot_id,attempt_id,snapshot_json,snapshot_digest
+    FROM coding_permission_snapshots_old;
+    CREATE TABLE coding_task_specs(
+      task_spec_id TEXT PRIMARY KEY,
+      attempt_id TEXT NOT NULL UNIQUE REFERENCES coding_task_attempts(attempt_id),
+      spec_json TEXT NOT NULL,
+      spec_digest TEXT NOT NULL
+    );
+    INSERT INTO coding_task_specs(task_spec_id,attempt_id,spec_json,spec_digest)
+    SELECT task_spec_id,attempt_id,spec_json,spec_digest
+    FROM coding_task_specs_old;
+    CREATE TABLE coding_task_references(
+      attempt_id TEXT NOT NULL REFERENCES coding_task_attempts(attempt_id),
+      ordinal INTEGER NOT NULL CHECK(ordinal > 0),
+      task_id TEXT NOT NULL,
+      result_id TEXT NOT NULL,
+      result_digest TEXT NOT NULL,
+      projection_json TEXT NOT NULL,
+      PRIMARY KEY(attempt_id,ordinal),
+      UNIQUE(attempt_id,result_id)
+    );
+    INSERT INTO coding_task_references(
+      attempt_id,ordinal,task_id,result_id,result_digest,projection_json
+    )
+    SELECT attempt_id,ordinal,task_id,result_id,result_digest,projection_json
+    FROM coding_task_references_old;
+    CREATE TABLE coding_attempt_inputs(
+      attempt_id TEXT NOT NULL REFERENCES coding_task_attempts(attempt_id),
+      ordinal INTEGER NOT NULL CHECK(ordinal > 0),
+      kind TEXT NOT NULL CHECK(kind IN ('initial','waiting_reply')),
+      waiting_prompt_id TEXT,
+      source_inbox_id TEXT NOT NULL,
+      content TEXT NOT NULL,
+      content_digest TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY(attempt_id,ordinal),
+      UNIQUE(attempt_id,source_inbox_id,content_digest)
+    );
+    INSERT INTO coding_attempt_inputs(
+      attempt_id,ordinal,kind,waiting_prompt_id,source_inbox_id,
+      content,content_digest,created_at
+    )
+    SELECT attempt_id,ordinal,kind,waiting_prompt_id,source_inbox_id,
+      content,content_digest,created_at
+    FROM coding_attempt_inputs_old;
+    CREATE TABLE coding_execution_runs(
+      run_id TEXT PRIMARY KEY,
+      attempt_id TEXT NOT NULL REFERENCES coding_task_attempts(attempt_id),
+      generation INTEGER NOT NULL CHECK(generation > 0),
+      replaces_run_id TEXT,
+      runtime_session_id TEXT NOT NULL,
+      runtime_run_id TEXT NOT NULL,
+      role TEXT NOT NULL CHECK(role IN ('parent','child')),
+      status TEXT NOT NULL CHECK(status IN (
+        'queued','running','waiting_input','succeeded','failed',
+        'timed_out','cancelled','lost'
+      )),
+      authority_digest TEXT NOT NULL,
+      effective_input_digest TEXT NOT NULL,
+      receipt_json TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      ended_at INTEGER,
+      UNIQUE(attempt_id,generation,role,runtime_run_id)
+    );
+    INSERT INTO coding_execution_runs(
+      run_id,attempt_id,generation,replaces_run_id,runtime_session_id,
+      runtime_run_id,role,status,authority_digest,effective_input_digest,
+      receipt_json,created_at,updated_at,ended_at
+    )
+    SELECT run_id,attempt_id,generation,replaces_run_id,runtime_session_id,
+      runtime_run_id,role,status,authority_digest,effective_input_digest,
+      receipt_json,created_at,updated_at,ended_at
+    FROM coding_execution_runs_old;
+    CREATE INDEX idx_coding_execution_runs_attempt
+      ON coding_execution_runs(attempt_id,generation,role,run_id);
+    CREATE TABLE coding_task_results(
+      result_id TEXT PRIMARY KEY,
+      attempt_id TEXT NOT NULL UNIQUE REFERENCES coding_task_attempts(attempt_id),
+      quality TEXT NOT NULL CHECK(quality IN ('complete','with_gaps')),
+      summary TEXT NOT NULL,
+      facts_json TEXT NOT NULL,
+      evidence_json TEXT NOT NULL,
+      artifacts_json TEXT NOT NULL,
+      gaps_json TEXT NOT NULL,
+      result_digest TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+    INSERT INTO coding_task_results(
+      result_id,attempt_id,quality,summary,facts_json,evidence_json,
+      artifacts_json,gaps_json,result_digest,created_at
+    )
+    SELECT result_id,attempt_id,quality,summary,facts_json,evidence_json,
+      artifacts_json,gaps_json,result_digest,created_at
+    FROM coding_task_results_old;
+    CREATE TABLE coding_task_deliveries(
+      delivery_id TEXT PRIMARY KEY,
+      attempt_id TEXT NOT NULL REFERENCES coding_task_attempts(attempt_id),
+      result_id TEXT,
+      terminal_status TEXT CHECK(terminal_status IN ('completed','failed','waiting_user','cancelled')),
+      kind TEXT NOT NULL CHECK(kind IN (
+        'acceptance','completion_group','completion_direct'
+      )),
+      stage TEXT NOT NULL DEFAULT 'acceptance',
+      channel TEXT NOT NULL DEFAULT '',
+      target_conversation_id TEXT NOT NULL DEFAULT '',
+      source_transport_message_id TEXT NOT NULL DEFAULT '',
+      provider_idempotency_key TEXT NOT NULL DEFAULT '',
+      presentation_json TEXT NOT NULL DEFAULT '{}',
+      state TEXT NOT NULL CHECK(state IN (
+        'pending','delivering','retry','delivered','dead_letter'
+      )),
+      content TEXT NOT NULL,
+      content_digest TEXT NOT NULL,
+      provider_receipt TEXT NOT NULL,
+      provider_message_id TEXT NOT NULL DEFAULT '',
+      attempt_count INTEGER NOT NULL,
+      last_error TEXT NOT NULL,
+      revision INTEGER NOT NULL,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      CHECK(
+        (kind='acceptance' AND result_id IS NULL AND terminal_status IS NULL)
+        OR (kind!='acceptance' AND terminal_status IS NOT NULL)
+      )
+    );
+    INSERT INTO coding_task_deliveries(
+      delivery_id,attempt_id,result_id,terminal_status,kind,stage,channel,
+      target_conversation_id,source_transport_message_id,
+      provider_idempotency_key,presentation_json,state,content,content_digest,
+      provider_receipt,provider_message_id,attempt_count,last_error,revision,
+      created_at,updated_at
+    )
+    SELECT delivery_id,attempt_id,result_id,terminal_status,kind,stage,channel,
+      target_conversation_id,source_transport_message_id,
+      provider_idempotency_key,presentation_json,state,content,content_digest,
+      provider_receipt,provider_message_id,attempt_count,last_error,revision,
+      created_at,updated_at
+    FROM coding_task_deliveries_old;
+    CREATE TABLE coding_waiting_prompts(
+      waiting_prompt_id TEXT PRIMARY KEY,
+      attempt_id TEXT NOT NULL UNIQUE REFERENCES coding_task_attempts(attempt_id),
+      prompt TEXT NOT NULL,
+      prompt_digest TEXT NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('active','answered','expired')),
+      expected_attempt_revision INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      answered_by_inbox_id TEXT,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    INSERT INTO coding_waiting_prompts(
+      waiting_prompt_id,attempt_id,prompt,prompt_digest,state,
+      expected_attempt_revision,expires_at,answered_by_inbox_id,
+      created_at,updated_at
+    )
+    SELECT waiting_prompt_id,attempt_id,prompt,prompt_digest,state,
+      expected_attempt_revision,expires_at,answered_by_inbox_id,
+      created_at,updated_at
+    FROM coding_waiting_prompts_old;
+    CREATE TABLE coding_attempt_schedule_outbox(
+      attempt_id TEXT PRIMARY KEY REFERENCES coding_task_attempts(attempt_id),
+      installation_id TEXT NOT NULL,
+      available_at INTEGER NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('pending','materialized')),
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    INSERT INTO coding_attempt_schedule_outbox(
+      attempt_id,installation_id,available_at,state,created_at,updated_at
+    )
+    SELECT attempt_id,installation_id,available_at,state,created_at,updated_at
+    FROM coding_attempt_schedule_outbox_old;
+    CREATE TABLE coding_delivery_schedule_outbox(
+      delivery_id TEXT PRIMARY KEY REFERENCES coding_task_deliveries(delivery_id),
+      attempt_id TEXT NOT NULL,
+      installation_id TEXT NOT NULL,
+      available_at INTEGER NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('pending','materialized')),
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    INSERT INTO coding_delivery_schedule_outbox(
+      delivery_id,attempt_id,installation_id,available_at,state,
+      created_at,updated_at
+    )
+    SELECT delivery_id,attempt_id,installation_id,available_at,state,
+      created_at,updated_at
+    FROM coding_delivery_schedule_outbox_old;
+
+    DROP TABLE coding_permission_snapshots_old;
+    DROP TABLE coding_task_specs_old;
+    DROP TABLE coding_task_references_old;
+    DROP TABLE coding_attempt_inputs_old;
+    DROP TABLE coding_execution_runs_old;
+    DROP TABLE coding_task_results_old;
+    DROP TABLE coding_delivery_schedule_outbox_old;
+    DROP TABLE coding_task_deliveries_old;
+    DROP TABLE coding_waiting_prompts_old;
+    DROP TABLE coding_attempt_schedule_outbox_old;
+    DROP TABLE coding_task_attempts_old;
+  `);
 }
 
 function ensureColumn(
