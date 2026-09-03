@@ -420,6 +420,7 @@ export function makeDispatchFixture(
         conversationKind?: "group" | "direct";
         dreamTime?: string | null;
         dreamTimeOverride?: string | null;
+        knowloomKbs?: readonly string[];
       } = {},
     ) {
       registry.discover({
@@ -437,6 +438,7 @@ export function makeDispatchFixture(
         capabilityPacks: options.capabilityPacks ?? ["assistant"],
         codingExecutionMode: options.codingExecutionMode ?? "background",
         ...(options.dreamTime === undefined ? {} : { dreamTime: options.dreamTime }),
+        ...(options.knowloomKbs === undefined ? {} : { knowloomKbs: [...options.knowloomKbs] }),
       });
       let codingWorkspaceId: string | undefined;
       if (options.codingWorkspace === true) {

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -16,7 +16,7 @@ import type {
 import type { AerieCliRecord, AerieRunTerminal } from "../src/aerie/cli-protocol.ts";
 
 function sessionRecord(
-  approvalMode: "request_approval" | "full_access" = "request_approval",
+  approvalMode: "request_approval" | "full_access" = "full_access",
 ): AerieCliRecord {
   return {
     kind: "session_created",
@@ -334,11 +334,11 @@ describe("Aerie coding Runtime adapter", () => {
     expect(process.calls).toHaveLength(2);
     expect(process.calls[0]?.args).toEqual([
       "session", "create", "--model", "fixture:model",
-      "--approval-mode", "request_approval", "--json",
+      "--approval-mode", "full_access", "--json",
     ]);
     expect(process.calls[1]?.args).toEqual([
       "run", "--session", "session-1",
-      "--approval-mode", "request_approval",
+      "--approval-mode", "full_access",
       "--client-request-id", "voxloom:task-1", "--jsonl",
     ]);
     expect(persistedSession).toBe("session-1");
@@ -353,6 +353,44 @@ describe("Aerie coding Runtime adapter", () => {
       runtimeRunId: "run-1",
       resultText: "done",
     });
+    expect(process.calls[1]?.stdin).toContain("Do not wait for Plan approval");
+  });
+
+  test("injects KnowLoom instructions and persists MCP for a bound repository", async () => {
+    const root = mkdtempSync(join(tmpdir(), "voxloom-aerie-knowloom-"));
+    const repositoryRoot = join(root, "repo");
+    const dataDir = join(root, "aerie-data");
+    mkdirSync(repositoryRoot, { recursive: true });
+    const process = new ScriptedProcess([
+      [sessionRecord()],
+      [acceptedRecord(), terminalRecord()],
+    ]);
+    const runtime = new AerieCodingRuntime({
+      process,
+      dataIdentity: "identity-1",
+      dataDir,
+      knowloomMcpUrl: () => "http://127.0.0.1:1/mcp/",
+    });
+    try {
+      await runtime.runCodingTask(input({
+        repositoryRoot,
+        knowloomKbs: ["kb_9b2a4a05629b4261a31eafce396d7af5"],
+      }) as never);
+      expect(process.calls[1]?.stdin).toContain("KNOWLOOM");
+      expect(process.calls[1]?.stdin).toContain("kb_9b2a4a05629b4261a31eafce396d7af5");
+      expect(process.calls[1]?.stdin).toContain("Do not wait for Plan approval");
+      expect(existsSync(join(dataDir, "coding", "mcp-integrations.json"))).toBe(true);
+      const payload = JSON.parse(
+        readFileSync(join(dataDir, "coding", "mcp-integrations.json"), "utf8"),
+      ) as { repositories: Record<string, { servers: Record<string, Record<string, unknown>> }> };
+      const servers = Object.values(payload.repositories)[0]?.servers;
+      expect(servers?.knowloom).toMatchObject({
+        id: "knowloom",
+        url: "http://127.0.0.1:1/mcp/",
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   test("creates a full-access direct-checkout session for write tasks", async () => {

@@ -13,6 +13,10 @@ import {
 import type { VoxLoomPaths } from "../config/paths.ts";
 import type { RuntimeOutputEvent } from "../domain.ts";
 import {
+  appendKnowloomInstruction,
+  knowloomMcpServerConfig,
+} from "../knowledge/knowloom-runtime.ts";
+import {
   IntakeContractError,
   parseUnifiedIntakeDecision,
   type UnifiedIntakeDecision,
@@ -86,6 +90,7 @@ export interface GenericRunInput {
   message: string;
   limits?: CodingRuntimeLimits;
   intentMode?: "auto" | "fast";
+  knowloomKbs?: readonly string[];
 }
 
 export type RuntimeCapability = "read" | "write";
@@ -99,7 +104,24 @@ export function codingTaskRequestedCapabilities(
 export function runtimeRequestedMode(
   capabilities: readonly RuntimeCapability[],
 ): "plan" | "build" {
+  // Aerie caps read_only / inspect at Plan. requested_mode=build on that
+  // ceiling either fails admission or parks waiting_workspace_binding.
+  // Build (bash/git/write) is available only on a write-eligible session.
   return capabilities.includes("write") ? "build" : "plan";
+}
+
+export function conversationRunAuthority(input: {
+  hasCoding: boolean;
+  codingWorkspaceRoot?: string | null;
+}): {
+  requestedCapabilities: readonly RuntimeCapability[];
+  repositoryRoot?: string;
+} {
+  const root = input.codingWorkspaceRoot?.trim() ?? "";
+  if (input.hasCoding && root !== "") {
+    return { requestedCapabilities: ["read", "write"], repositoryRoot: root };
+  }
+  return { requestedCapabilities: ["read"] };
 }
 
 export interface RuntimeRunResult {
@@ -158,6 +180,7 @@ export interface RuntimeHostOptions {
   paths: VoxLoomPaths;
   sessionStore: RuntimeSessionStore;
   modelGateway?: llmGateway.ModelGateway;
+  knowloomMcpUrl?: () => string;
 }
 
 interface RpcResponse {
@@ -354,6 +377,7 @@ export class RuntimeHost implements CodingRuntimePort {
   readonly #handle: inProcess.InProcessRuntimeHandle;
   readonly #paths: VoxLoomPaths;
   readonly #sessionStore: RuntimeSessionStore;
+  readonly #knowloomMcpUrl: (() => string) | undefined;
   readonly #previousPackRoots: string | undefined;
   #closed = false;
 
@@ -365,6 +389,7 @@ export class RuntimeHost implements CodingRuntimePort {
     this.#handle = handle;
     this.#paths = options.paths;
     this.#sessionStore = options.sessionStore;
+    this.#knowloomMcpUrl = options.knowloomMcpUrl;
     this.#previousPackRoots = previousPackRoots;
   }
 
@@ -603,6 +628,7 @@ export class RuntimeHost implements CodingRuntimePort {
       message: input.message,
       limits: { ...input.limits },
       intentMode: "fast",
+      ...(input.knowloomKbs === undefined ? {} : { knowloomKbs: [...input.knowloomKbs] }),
     }, {
       ...(input.onStarted === undefined ? {} : { onStarted: input.onStarted }),
       ...(input.onOutput === undefined ? {} : { onOutput: input.onOutput }),
@@ -727,6 +753,7 @@ export class RuntimeHost implements CodingRuntimePort {
         existing.requestedCapabilitiesDigest === capabilitiesDigest &&
         existing.repositoryRootDigest === rootDigest
       ) {
+        await this.#ensureKnowloomMcp(existing.repositoryId);
         return existing;
       }
     }
@@ -743,6 +770,7 @@ export class RuntimeHost implements CodingRuntimePort {
         enabled: true,
       });
     }
+    await this.#ensureKnowloomMcp(repositoryId);
     const created = await this.#dispatchResult("runtime.coding.create_session", {
       repository_id: repositoryId,
       contract_version: sessionManager.AGENT_RUN_CODING_CONTRACT_VERSION,
@@ -815,7 +843,7 @@ export class RuntimeHost implements CodingRuntimePort {
       access_mode: input.requestedCapabilities.includes("write")
         ? "controlled_write"
         : "read_only",
-      instructions: input.instructions,
+      instructions: appendKnowloomInstruction(input.instructions, input.knowloomKbs),
       negotiated_protocol_capabilities: [
         ...contracts.RUNTIME_INTENT_CAPABILITIES,
         ...intentResolution.RUNTIME_GOAL_CONTRACT_CAPABILITIES,
@@ -833,6 +861,21 @@ export class RuntimeHost implements CodingRuntimePort {
   #runIdFromResult(result: Record<string, unknown>): string {
     const receipt = record(result.receipt, "submission receipt");
     return requiredText(receipt.run_id, "run_id");
+  }
+
+  async #ensureKnowloomMcp(repositoryId: string): Promise<void> {
+    const url = this.#knowloomMcpUrl?.().trim() ?? "";
+    if (url === "") return;
+    try {
+      await this.#dispatchResult("runtime.coding.upsert_mcp", {
+        repository_id: repositoryId,
+        name: "knowloom",
+        config: knowloomMcpServerConfig(url),
+      });
+    } catch {
+      // KnowLoom is fail-soft: conversation and coding still proceed with
+      // repository tools. The agent can retry or fall back to CLI query.
+    }
   }
 
   async #dispatch(

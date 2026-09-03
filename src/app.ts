@@ -72,6 +72,7 @@ function createAerieRuntime(
     lease: new AerieExecutionLease({
       lockFile: join(paths.aerieDataDir, ".voxloom-executor-lease.sqlite"),
     }),
+    knowloomMcpUrl: () => readSettings(paths).knowloomMcpUrl,
   });
 }
 
@@ -373,7 +374,11 @@ export class AppHost {
     try {
       const credentials = CredentialStore.open(paths.credentialsFile);
       const knownSecrets = () => credentials.redactionSecrets();
-      runtime = await RuntimeHost.start({ paths, sessionStore: registry });
+      runtime = await RuntimeHost.start({
+        paths,
+        sessionStore: registry,
+        knowloomMcpUrl: () => readSettings(paths).knowloomMcpUrl,
+      });
       const automationResources = ensureLocalAutomationResources(
         registry,
         paths,

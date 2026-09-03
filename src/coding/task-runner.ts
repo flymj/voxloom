@@ -277,6 +277,7 @@ export class TaskRunner implements CodingTaskExecutor {
       repositoryRoot: workspace.rootPath,
       instructions: codingInstructions(task),
       modelId: task.agentSnapshot.modelId,
+      knowloomKbs: this.#registry.getAgent(task.agentId)?.knowloomKbs ?? [],
       message: task.request,
       taskBrief: task.taskBrief,
       limits: runtimeLimits(task),

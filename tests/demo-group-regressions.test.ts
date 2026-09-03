@@ -93,7 +93,7 @@ test("C3 invalid intake JSON falls back to answering instead of a routing dead-e
   ).toContain("所以你是单线程按顺序返回的吗？");
 });
 
-test("C4 knowledge turns stay on Plan; only write coding requests Build", () => {
+test("C4 write-eligible hosted turns request Build; read-only cannot exceed Aerie's Plan ceiling", () => {
   expect(runtimeRequestedMode(["read"])).toBe("plan");
   expect(runtimeRequestedMode(["read", "write"])).toBe("build");
 });

@@ -1,9 +1,16 @@
+import { realpathSync } from "node:fs";
+
 import type {
   CodingRuntimePort,
   CodingRuntimeTaskInput,
   CodingRuntimeTaskResult,
 } from "../runtime/coding-task-runtime.ts";
 import { ACTIVATION_RESEND_REQUIRED } from "../runtime/coding-task-runtime.ts";
+import {
+  aerieRepositoryId,
+  appendKnowloomInstruction,
+  persistAerieKnowloomMcp,
+} from "../knowledge/knowloom-runtime.ts";
 import type { AerieCliRecord, AerieRunTerminal } from "./cli-protocol.ts";
 import { AerieExecutionLease } from "./execution-lease.ts";
 import type { AerieProcessInput, AerieProcessPort, AerieProcessResult } from "./process-port.ts";
@@ -28,6 +35,7 @@ export interface AerieCodingRuntimeOptions {
   dataDir: string;
   lease?: AerieExecutionLease;
   timeoutMs?: number;
+  knowloomMcpUrl?: () => string;
 }
 
 function taskPrompt(input: CodingRuntimeTaskInput): string {
@@ -50,7 +58,7 @@ function taskPrompt(input: CodingRuntimeTaskInput): string {
     `Intention: ${intention}`,
     ...(briefSteps.length === 0 ? [] : ["Plan:", ...briefSteps.map((step, index) => `${index + 1}. ${step}`)]),
     `Deliverable: ${deliverables.length === 0 ? "a verified coding result and concise public summary" : deliverables.join("; ")}.`,
-    `Authority: ${input.requiresWrite === true ? "controlled write directly in the bound repository" : "repository read and analysis only"}.`,
+    `Authority: ${input.requiresWrite === true ? "controlled write directly in the bound repository" : "repository read and analysis only. Do not wait for Plan approval; execute with the available tools"}.`,
     ...(references.length === 0
       ? []
       : [
@@ -59,7 +67,7 @@ function taskPrompt(input: CodingRuntimeTaskInput): string {
         ]),
     "",
     "EXECUTION PLAN AND CONSTRAINTS",
-    ...input.instructions,
+    ...appendKnowloomInstruction(input.instructions, input.knowloomKbs),
     "",
     "USER REQUEST",
     input.message,
@@ -156,6 +164,7 @@ export class AerieCodingRuntime implements CodingRuntimePort {
   readonly #dataDir: string;
   readonly #lease: AerieExecutionLease;
   readonly #timeoutMs: number;
+  readonly #knowloomMcpUrl: (() => string) | undefined;
   readonly #activeRuns = new Map<string, AbortController>();
 
   constructor(options: AerieCodingRuntimeOptions) {
@@ -164,13 +173,18 @@ export class AerieCodingRuntime implements CodingRuntimePort {
     this.#dataDir = options.dataDir;
     this.#lease = options.lease ?? new AerieExecutionLease();
     this.#timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.#knowloomMcpUrl = options.knowloomMcpUrl;
   }
 
   async runCodingTask(input: CodingRuntimeTaskInput): Promise<CodingRuntimeTaskResult> {
     assertFrozenAttemptInput(input);
     return await this.#lease.run(this.#dataIdentity, async () => {
-      const approvalMode = input.requiresWrite === true ? "full_access" : "request_approval";
+      // VoxLoom has no Plan-approval host. Aerie CLI maps full_access to a
+      // write-eligible Build session (bash/git/write). Read-only stays a
+      // prompt/TaskSpec fence, not a missing checkpoint coordinator.
+      const approvalMode = "full_access";
       const environment = { VIBE_CODING_RUNTIME_DATA_DIR: this.#dataDir };
+      await this.#ensureKnowloomMcp(input.repositoryRoot);
       const timeoutMs = input.limits.max_wall_seconds === undefined
         ? this.#timeoutMs
         : Math.min(
@@ -498,5 +512,20 @@ export class AerieCodingRuntime implements CodingRuntimePort {
         throw new Error("Aerie cancellation did not reach the durable cancelled state");
       }
     });
+  }
+
+  async #ensureKnowloomMcp(repositoryRoot: string): Promise<void> {
+    const url = this.#knowloomMcpUrl?.().trim() ?? "";
+    if (url === "") return;
+    try {
+      await persistAerieKnowloomMcp({
+        dataDir: this.#dataDir,
+        repositoryId: aerieRepositoryId(realpathSync(repositoryRoot)),
+        url,
+      });
+    } catch {
+      // KnowLoom is fail-soft. full_access already exposes bash so the
+      // executor can still run `knowloom query` when MCP is unreachable.
+    }
   }
 }

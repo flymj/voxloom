@@ -2024,6 +2024,31 @@ test("a pinned installation runs its immutable Agent revision", async () => {
   });
 });
 
+test("coding conversation with a bound workspace requests write tools and forwards KnowLoom kbs", async () => {
+  const fixture = makeDispatchFixture();
+  const installed = fixture.bind(
+    "group-a",
+    "Builder",
+    "Build and verify",
+    {
+      capabilityPacks: ["assistant", "coding"],
+      codingWorkspace: true,
+      knowloomKbs: ["kb_9b2a4a05629b4261a31eafce396d7af5"],
+    },
+  );
+  fixture.acceptMention("group-a", "event-a", "PZ1 属于哪个 palladium");
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  expect(fixture.runtime.calls).toHaveLength(1);
+  expect(fixture.runtime.calls[0]).toMatchObject({
+    sessionScopeId: `${installed.installationId}:foreground`,
+    requestedCapabilities: ["read", "write"],
+    knowloomKbs: ["kb_9b2a4a05629b4261a31eafce396d7af5"],
+  });
+  expect(fixture.runtime.calls[0]?.repositoryRoot).toContain("repositories/group-a");
+});
+
 test("unbound and non-mentioned group events never reach Runtime", async () => {
   const fixture = makeDispatchFixture();
   fixture.accept("unbound", "event-1", true);

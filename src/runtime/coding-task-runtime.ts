@@ -32,6 +32,7 @@ export interface CodingRuntimeTaskInput {
   taskBrief?: CodingTaskBrief;
   limits: CodingRuntimeLimits;
   requiresWrite?: boolean;
+  knowloomKbs?: readonly string[];
   attemptId?: string;
   taskSpec?: CodingTaskSpec;
   taskSpecDigest?: string;

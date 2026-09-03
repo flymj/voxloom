@@ -60,6 +60,12 @@ export interface KnowLoomRelease {
   createdAt: string;
 }
 
+export interface KnowLoomToolDescriptor {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
 interface JsonRpcEnvelope {
   jsonrpc?: string;
   id?: number | string | null;
@@ -150,17 +156,31 @@ export class KnowLoomBridge {
     this.#timeoutMs = options.timeoutMs ?? 60_000;
   }
 
+  async listTools(): Promise<KnowLoomToolDescriptor[]> {
+    await this.#ensureInitialized();
+    const listed = await this.#rpc("tools/list", {});
+    const raw = isRecord(listed) && Array.isArray(listed.tools) ? listed.tools : [];
+    return raw.flatMap((item) => {
+      if (!isRecord(item)) return [];
+      const name = String(item.name ?? "").trim();
+      if (name === "") return [];
+      const schema = isRecord(item.inputSchema)
+        ? item.inputSchema
+        : isRecord(item.input_schema)
+          ? item.input_schema
+          : { type: "object", properties: {} };
+      return [{
+        name,
+        description: String(item.description ?? ""),
+        inputSchema: schema,
+      }];
+    });
+  }
+
   async status(): Promise<KnowLoomStatus> {
     try {
       const initialized = await this.#ensureInitialized();
-      const listed = await this.#rpc("tools/list", {});
-      const tools = Array.isArray((listed as Record<string, unknown>).tools)
-        ? ((listed as Record<string, unknown>).tools as unknown[])
-            .filter((item): item is Record<string, unknown> => isRecord(item))
-            .map((item) => String(item.name ?? ""))
-            .filter((name) => name !== "")
-            .sort()
-        : [];
+      const tools = (await this.listTools()).map((tool) => tool.name).sort();
       return {
         endpoint: this.endpoint,
         reachable: true,

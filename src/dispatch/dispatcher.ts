@@ -8,6 +8,7 @@ import {
   type RunReceipt,
 } from "../domain.ts";
 import {
+  conversationRunAuthority,
   RuntimeHostError,
   type GenericRunInput,
   type RuntimeRunOptions,
@@ -774,6 +775,15 @@ export class Dispatcher {
           workspace,
           this.#pathPolicy(installation),
         );
+        const codingWorkspace = installation.codingWorkspaceId === null
+          ? null
+          : this.#registry.getCodingWorkspace(installation.codingWorkspaceId);
+        const authority = conversationRunAuthority({
+          hasCoding: agent.capabilityPacks.includes("coding"),
+          codingWorkspaceRoot: codingWorkspace !== null && codingWorkspace.enabled
+            ? codingWorkspace.rootPath
+            : null,
+        });
         const result = await this.#runtime.run(
           {
             correlationId: inbox.inboxId,
@@ -781,7 +791,10 @@ export class Dispatcher {
               `${installation.installationId}:foreground`,
             workspaceId: installation.workspaceId,
             instructionRevision: agent.revision,
-            requestedCapabilities: ["read"],
+            requestedCapabilities: authority.requestedCapabilities,
+            ...(authority.repositoryRoot === undefined
+              ? {}
+              : { repositoryRoot: authority.repositoryRoot }),
             instructions:
               [
                 agent.instructions,
@@ -791,6 +804,7 @@ export class Dispatcher {
               ],
             modelId: agent.modelId,
             message: event.text,
+            knowloomKbs: agent.knowloomKbs,
           },
           {
             afterSequence: delivery.afterSequence,

@@ -16,6 +16,7 @@ import { resolvePaths } from "../src/config/paths.ts";
 import { IntakeContractError } from "../src/intake/intake-model.ts";
 import {
   codingTaskRequestedCapabilities,
+  conversationRunAuthority,
   mapRuntimeRunStatus,
   runtimeRequestedMode,
   RuntimeHost,
@@ -30,9 +31,28 @@ test("coding Runtime grants write only to controlled-write attempts", () => {
   expect(codingTaskRequestedCapabilities(true)).toEqual(["read", "write"]);
 });
 
-test("assistant sessions stay on Plan; only write coding sessions request Build", () => {
+test("Build is requested only for write-eligible sessions; read-only stays on Aerie's Plan ceiling", () => {
   expect(runtimeRequestedMode(["read"])).toBe("plan");
   expect(runtimeRequestedMode(["read", "write"])).toBe("build");
+});
+
+test("conversation with a coding workspace requests the coding tool surface", () => {
+  expect(conversationRunAuthority({ hasCoding: false })).toEqual({
+    requestedCapabilities: ["read"],
+  });
+  expect(conversationRunAuthority({
+    hasCoding: true,
+    codingWorkspaceRoot: null,
+  })).toEqual({
+    requestedCapabilities: ["read"],
+  });
+  expect(conversationRunAuthority({
+    hasCoding: true,
+    codingWorkspaceRoot: "/authorized/repo",
+  })).toEqual({
+    requestedCapabilities: ["read", "write"],
+    repositoryRoot: "/authorized/repo",
+  });
 });
 import { Registry } from "../src/storage/registry.ts";
 

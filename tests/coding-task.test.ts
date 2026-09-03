@@ -2590,6 +2590,9 @@ test("an explicit prior-result follow-up creates a new referenced task", async (
 
 test("Aerie executor identity and waiting task remain durable until explicit resume", async () => {
   const value = fixture("group-a");
+  value.registry.updateAgent(value.agent.agentId, value.agent.revision, {
+    knowloomKbs: ["kb_9b2a4a05629b4261a31eafce396d7af5"],
+  });
   const service = new CodingTaskService(value.registry, value.workspaces, {
     executorKind: "aerie",
     executorIdentity: "sha256:aerie-binary-v1",
@@ -2665,6 +2668,7 @@ test("Aerie executor identity and waiting task remain durable until explicit res
   await waitUntil(() => scheduler.activeCount === 0);
   expect(calls[0]).toMatchObject({
     requiresWrite: false,
+    knowloomKbs: ["kb_9b2a4a05629b4261a31eafce396d7af5"],
   });
   expect(calls[0]?.instructions.join("\n")).toContain("source-grounded comments");
   expect(calls[0]?.instructions.join("\n")).not.toContain("Runtime-governed tools");
