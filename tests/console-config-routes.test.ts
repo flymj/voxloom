@@ -72,6 +72,21 @@ test("routes model configuration reads and writes through the runtime dispatch",
   });
   expect(upserted.status).toBe(200);
 
+  const modelUpserted = await fetch(
+    `${origin}/api/admin/v1/models/${encodeURIComponent("demo:one")}`,
+    {
+      method: "PUT",
+      headers: headers(origin),
+      body: JSON.stringify({
+        providerId: "demo",
+        upstreamModel: "one",
+        label: "Demo One",
+        apiFormat: "openai-responses",
+      }),
+    },
+  );
+  expect(modelUpserted.status).toBe(200);
+
   const tested = await fetch(
     `${origin}/api/admin/v1/models/${encodeURIComponent("demo:one")}/test`,
     { method: "POST", headers: headers(origin), body: "{}" },
@@ -88,6 +103,7 @@ test("routes model configuration reads and writes through the runtime dispatch",
   expect(value.dispatches.map((item) => item.method)).toEqual([
     "runtime.config.get",
     "runtime.config.upsert_provider",
+    "runtime.config.upsert_model",
     "runtime.config.test_model",
     "runtime.config.discover_provider_models",
   ]);
@@ -96,6 +112,10 @@ test("routes model configuration reads and writes through the runtime dispatch",
     label: "Demo",
     base_url: "https://api.demo/v1",
     api_key: "sk-demo",
+    api_format: "openai-responses",
+  });
+  expect(value.dispatches[2]!.params).toMatchObject({
+    model_id: "demo:one",
     api_format: "openai-responses",
   });
 });

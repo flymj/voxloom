@@ -132,8 +132,11 @@ describe("automation resources and routines", () => {
       "one",
       "--label",
       "One",
+      "--format",
+      "openai-responses",
     ]);
     expect(model.code).toBe(0);
+    expect(model.stdout).toContain("openai-responses");
     const catalog = await subprocessCli(dataDir, [
       "model",
       "list",

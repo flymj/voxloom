@@ -90,6 +90,7 @@ test("bridges model configuration to the runtime.config RPC face", async () => {
       providerId: "demo",
       upstreamModel: "one",
       label: "One",
+      apiFormat: "openai-responses",
     });
     await value.service.discoverProviderModels("demo");
     await value.service.importProviderModels("demo", true);
@@ -119,6 +120,7 @@ test("bridges model configuration to the runtime.config RPC face", async () => {
       model_id: "demo:one",
       provider_id: "demo",
       upstream_model: "one",
+      api_format: "openai-responses",
     });
     expect(value.dispatches[4]!.params).toEqual({ provider_id: "demo", refresh: true });
   } finally {

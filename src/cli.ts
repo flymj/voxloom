@@ -23,7 +23,7 @@ import type { InstallationBindingOptions } from "./storage/registry.ts";
 import { WorkspaceManager } from "./workspaces/workspace-manager.ts";
 import { AdminService } from "./admin/admin-service.ts";
 import { startAdminConsole } from "./admin/console-server.ts";
-import { connectCommand, CONNECT_HELP } from "./connect-cli.ts";
+import { connectCommand, CONNECT_HELP, parseApiFormat } from "./connect-cli.ts";
 import { runAutomationTick } from "./automation/tick-host.ts";
 import { ensureLocalAutomationResources } from "./automation/scheduler.ts";
 import type { AutomationJobStatus } from "./automation/model.ts";
@@ -1368,13 +1368,16 @@ async function modelCommand(
       "--provider",
       "--upstream-model",
       "--label",
+      "--format",
     ]);
+    const apiFormat = parseApiFormat(options.values.get("--format") ?? "");
     return success(
       await admin.upsertModel({
         modelId: required(options, "--model"),
         providerId: required(options, "--provider"),
         upstreamModel: required(options, "--upstream-model"),
         label: required(options, "--label"),
+        ...(apiFormat ? { apiFormat } : {}),
       }),
       json,
     );

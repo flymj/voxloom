@@ -17,6 +17,7 @@ const roots: string[] = [];
 
 test("provider editor exposes OpenAI Responses without adding host-side protocol logic", () => {
   expect(CONSOLE_JS).toContain('{ value: "openai-responses", label: "OpenAI Responses" }');
+  expect(CONSOLE_JS).toContain('field("apiFormat", "模型 API 格式"');
 });
 
 afterEach(() => {

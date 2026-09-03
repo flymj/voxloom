@@ -21,7 +21,7 @@ export interface ConnectCliResult {
 export const CONNECT_HELP =
   "voxloom [--data-dir PATH] connect [PROVIDER/MODEL] [--api-key KEY] [--base-url URL] [--format openai|openai-responses|anthropic] [--agent ID] [--json]";
 
-function parseApiFormat(value: string): ConnectInput["apiFormat"] {
+export function parseApiFormat(value: string): ConnectInput["apiFormat"] {
   if (value === "") return undefined;
   if (value === "openai" || value === "openai-responses" || value === "anthropic") {
     return value;
