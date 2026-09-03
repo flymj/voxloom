@@ -1,3 +1,4 @@
+import { redactSensitiveText } from "../secrets/credential-store.ts";
 import type {
   QcaHttpMethod,
   QcaHttpPort,
@@ -73,16 +74,13 @@ export class QcaClientError extends Error {
   }
 }
 
-function withoutBearerTokens(text: string): string {
-  return text.replace(/\bBearer\s+[^\s,;"']+/giu, "Bearer [REDACTED]");
-}
-
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
 function suffix(detail: string): string {
-  const trimmed = withoutBearerTokens(detail).trim();
+  // The shared redactor, not a local regex: it covers bare `token <value>` and ws urls too.
+  const trimmed = redactSensitiveText(detail, []).trim();
   return trimmed === "" ? "" : `: ${trimmed}`;
 }
 

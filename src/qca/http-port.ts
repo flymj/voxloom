@@ -205,10 +205,15 @@ export class FetchQcaHttpPort implements QcaHttpPort {
       throw error;
     }
     if (response.status < 200 || response.status > 299) {
-      deadline.clear();
-      const body = await response.text().catch(() => "");
-      controller.abort();
-      return { ok: false, status: response.status, body };
+      try {
+        const reading = response.text().catch(() => "");
+        const body = await Promise.race([reading, deadline.fired]);
+        if (body === EXPIRED) throw new Error(`qca stream was idle for ${idleTimeoutMs}ms`);
+        return { ok: false, status: response.status, body };
+      } finally {
+        deadline.clear();
+        controller.abort();
+      }
     }
     const body = response.body;
     if (body === null) {

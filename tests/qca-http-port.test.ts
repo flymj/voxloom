@@ -253,6 +253,17 @@ describe("FetchQcaHttpPort streaming", () => {
     expect(readerTaken).toBe(false);
   });
 
+  test("bounds the error body read so a stalled text() cannot hang the open", async () => {
+    const { calls, fetchFn } = recorder(() => ({
+      status: 502,
+      text: () => new Promise<string>(() => {}),
+      body: null,
+    }));
+    await expect(port(fetchFn).stream({ path: "/x/events/stream", idleTimeoutMs: 30 }))
+      .rejects.toThrow("qca stream was idle for 30ms");
+    expect(calls[0]?.signal.aborted).toBe(true);
+  });
+
   test("fails once chunks stop arriving for the idle interval", async () => {
     const body = new ReadableStream<Uint8Array>({
       start(controller) {

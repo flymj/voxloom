@@ -374,7 +374,10 @@ describe("QcaClient failure classification", () => {
     expect(String(error)).not.toContain(TOKEN);
     expect(error.stack ?? "").not.toContain(TOKEN);
     expect(JSON.stringify({ ...error, message: error.message })).not.toContain(TOKEN);
-    expect(error.message).toContain("personal access token is invalid");
+    // The label rules also consume the word after "token", the accepted cost of catching bare ones.
+    expect(error.message).toBe(
+      "qca get session failed with status 401: personal access token [REDACTED]",
+    );
   });
 
   test("never leaks the token when the server error message itself repeats it", async () => {
@@ -387,6 +390,21 @@ describe("QcaClient failure classification", () => {
     const error = await failure(client(fake).listAgents());
 
     expect(error.message).not.toContain(TOKEN);
+  });
+
+  test("never leaks the token when the server error message names it without a bearer prefix", async () => {
+    const body = JSON.stringify({
+      request_id: "req_00oa14",
+      error: { type: "authentication_error", message: `token ${TOKEN} is invalid` },
+    });
+    const fake = fakePort(respondWith(401, body));
+
+    const error = await failure(client(fake).listAgents());
+
+    expect(error.message).not.toContain(TOKEN);
+    expect(String(error)).not.toContain(TOKEN);
+    expect(error.message).toContain("401");
+    expect(error.message).toContain("is invalid");
   });
 
   test("falls back to the status alone when the body does not parse", async () => {
@@ -411,9 +429,9 @@ describe("QcaClient turn streaming", () => {
         chunks: {
           async *[Symbol.asyncIterator]() {
             try {
-              yield frame("heartbeat", {});
+              yield frame("heartbeat", eventWire("evt_0000", "heartbeat", { processed: true }));
               yield frame("session.status_running", eventWire("evt_0001", "session.status_running"));
-              yield frame("heartbeat", {});
+              yield frame("heartbeat", eventWire("evt_0005", "heartbeat"));
               yield frame("agent.message", eventWire("evt_0002", "agent.message", {
                 content: [{ type: "text", text: "done" }],
               }));
@@ -437,6 +455,7 @@ describe("QcaClient turn streaming", () => {
       "agent.message",
       "session.status_idle",
     ]);
+    expect(turn.events.map((event) => event.id)).toEqual(["evt_0001", "evt_0002", "evt_0003"]);
     expect(turn.events.map((event) => event.id)).not.toContain("evt_0004");
     expect(turn.turnEnd).toBe("session.status_idle");
     expect(sourceClosed).toBe(true);
@@ -635,6 +654,10 @@ describe("QcaClient agent version drift detection", () => {
     );
 
     expect(session.agent.version).toBe(3);
+    // REST cannot pin a version, so the expectation must never reach the wire under any name.
+    const request = only(fake.sent);
+    expect(request.body).toEqual({ agent: AGENT_ID });
+    expect(Object.keys(request.body as object)).toEqual(["agent"]);
   });
 
   test("fails terminally when the created session reports another agent version", async () => {
