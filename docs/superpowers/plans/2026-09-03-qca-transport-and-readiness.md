@@ -145,16 +145,31 @@ function normalizeQcaEndpoint(raw: string | undefined): string {
   } catch {
     throw new Error("VOXLOOM_QCA_ENDPOINT must be an https URL");
   }
-  if (parsed.protocol !== "https:" || parsed.hostname === "") {
+  // Userinfo is rejected because redaction never sees it, so the password would print in cleartext.
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    parsed.search !== "" ||
+    parsed.hash !== ""
+  ) {
     throw new Error("VOXLOOM_QCA_ENDPOINT must be an https URL");
   }
-  return parsed.href.replace(/\/+$/u, "");
+  return `${parsed.origin}${parsed.pathname.replace(/\/+$/u, "")}`;
 }
 ```
 
-Stripping from `parsed.href` rather than the raw string means the stored value is
-always canonically serialized, so `"HTTPS://example.invalid"` is accepted and
-normalized rather than rejected on case. Add `qcaEndpoint,` to the returned object.
+Three details are load-bearing:
+
+- **Userinfo is rejected** because `paths.qcaEndpoint` reaches `doctor` output in Task 7, and a password embedded in the URL is not in `redactionSecrets()`, so it would print in cleartext.
+- **A query or fragment is rejected** because this value is a base URL that later code joins paths onto; `https://host/?q=1` plus `/agents` yields nonsense.
+- **The result is rebuilt from `origin` plus `pathname`**, not from `href`. `origin` structurally cannot contain userinfo, path, query, or fragment, so the trailing-slash strip can only ever touch the path. Stripping `href` instead would eat a slash from inside a query value or fragment.
+
+There is deliberately no `hostname === ""` check: `https:` is a WHATWG special scheme, so an empty host always fails inside `new URL()` and never reaches a successful parse.
+
+Stripping the path rather than the raw string also means the stored value is canonically
+serialized, so `"HTTPS://example.invalid"` is accepted and normalized rather than
+rejected on case. Add `qcaEndpoint,` to the returned object.
 
 - [ ] **Step 4: Add the token reader**
 
@@ -186,13 +201,17 @@ In `src/secrets/credential-store.ts`, extend `redactionSecrets` (line 236) so th
 
 - [ ] **Step 6: Run tests to verify they pass**
 
-Add three further cases to `tests/qca-config.test.ts` covering what the prefix
-check could not express: a bare `"https://"` and a non-URL string are both
-rejected; multiple trailing slashes are stripped, which exercises the `+` in the
-strip pattern; and an uppercase scheme is accepted and normalized.
+Add seven further cases to `tests/qca-config.test.ts` covering what a prefix check
+could not express: a bare `"https://"` and a non-URL string are both rejected;
+multiple trailing slashes are stripped, which exercises the `+` in the strip
+pattern; an uppercase scheme is accepted and normalized; userinfo is rejected both
+with and without a password; a query string is rejected; a fragment is rejected; a
+non-default port survives, which became load-bearing once the result is rebuilt
+from `origin`; and a plain path such as `https://e.invalid/api/v1` passes through
+untouched.
 
 Run: `bun test tests/qca-config.test.ts`
-Expected: PASS, 7 tests.
+Expected: PASS, 11 tests.
 
 - [ ] **Step 7: Run typecheck**
 
