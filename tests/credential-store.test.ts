@@ -28,6 +28,7 @@ const roots: string[] = [];
 afterEach(() => {
   delete process.env.VOXLOOM_DINGTALK_CLIENT_SECRET;
   delete process.env.VOXLOOM_FEISHU_CLIENT_SECRET;
+  delete process.env.VOXLOOM_QCA_PAT;
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
@@ -74,10 +75,12 @@ test("collects persisted and injected credential values for public redaction", (
   store.putDingTalkSecret("dingtalk/c1", "persisted-channel-secret");
   process.env.VOXLOOM_DINGTALK_CLIENT_SECRET = "injected-dingtalk-secret";
   process.env.VOXLOOM_FEISHU_CLIENT_SECRET = "injected-feishu-secret";
+  process.env.VOXLOOM_QCA_PAT = "injected-qca-pat";
 
   expect(store.redactionSecrets().sort()).toEqual([
     "injected-dingtalk-secret",
     "injected-feishu-secret",
+    "injected-qca-pat",
     "persisted-channel-secret",
   ]);
 });
