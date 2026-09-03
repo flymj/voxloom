@@ -94,7 +94,7 @@ const providerUpsertSchema = z.object({
   label: z.string().trim().max(200).default(""),
   baseUrl: z.string().trim().max(2_000).default(""),
   apiKey: z.string().max(4_096).default(""),
-  apiFormat: z.enum(["openai", "anthropic"]).default("openai"),
+  apiFormat: z.enum(["openai", "openai-responses", "anthropic"]).default("openai"),
 }).strict();
 const modelUpsertSchema = z.object({
   providerId: z.string().trim().min(1).max(128),

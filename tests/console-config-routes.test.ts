@@ -67,7 +67,7 @@ test("routes model configuration reads and writes through the runtime dispatch",
       label: "Demo",
       baseUrl: "https://api.demo/v1",
       apiKey: "sk-demo",
-      apiFormat: "openai",
+      apiFormat: "openai-responses",
     }),
   });
   expect(upserted.status).toBe(200);
@@ -96,7 +96,7 @@ test("routes model configuration reads and writes through the runtime dispatch",
     label: "Demo",
     base_url: "https://api.demo/v1",
     api_key: "sk-demo",
-    api_format: "openai",
+    api_format: "openai-responses",
   });
 });
 

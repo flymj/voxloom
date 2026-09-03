@@ -83,7 +83,7 @@ test("bridges model configuration to the runtime.config RPC face", async () => {
       label: "Demo",
       baseUrl: "https://api.demo/v1",
       apiKey: "sk-demo",
-      apiFormat: "openai",
+      apiFormat: "openai-responses",
     });
     await value.service.upsertModel({
       modelId: "demo:one",
@@ -113,7 +113,7 @@ test("bridges model configuration to the runtime.config RPC face", async () => {
       label: "Demo",
       base_url: "https://api.demo/v1",
       api_key: "sk-demo",
-      api_format: "openai",
+      api_format: "openai-responses",
     });
     expect(value.dispatches[2]!.params).toMatchObject({
       model_id: "demo:one",

@@ -1311,8 +1311,8 @@ async function providerCommand(
       "--format",
     ]);
     const format = options.values.get("--format") ?? "openai";
-    if (format !== "openai" && format !== "anthropic") {
-      throw new Error("--format must be openai or anthropic");
+    if (format !== "openai" && format !== "openai-responses" && format !== "anthropic") {
+      throw new Error("--format must be openai, openai-responses, or anthropic");
     }
     return success(
       await admin.upsertModelProvider({

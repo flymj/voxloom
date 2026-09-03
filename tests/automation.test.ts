@@ -117,7 +117,7 @@ describe("automation resources and routines", () => {
       "--api-key",
       "sk-private-fixture",
       "--format",
-      "openai",
+      "openai-responses",
     ]);
     expect(provider.code).toBe(0);
     expect(provider.stdout).not.toContain("sk-private-fixture");
