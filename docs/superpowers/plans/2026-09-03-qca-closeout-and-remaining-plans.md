@@ -1,0 +1,240 @@
+# QCA Remote Delegate — Closeout and Remaining Plans
+
+**Author:** VoxLoom engineering
+
+**Date:** 2026-09-03
+
+**Status:** Active
+
+**Spec:** `docs/superpowers/specs/2026-09-03-voxloom-qca-remote-delegate-design.md`
+
+This document closes out Plan 1 and sequences everything that remains. It exists
+because the work fanned out across two repositories and three unverified platform
+questions, and the sequencing — not the coding — is what needs deciding.
+
+---
+
+## 1. Where things actually stand
+
+Evidence, not recollection. All figures observed on 2026-09-03.
+
+| Claim | Evidence |
+| --- | --- |
+| VoxLoom tree is clean | `git status --porcelain` empty |
+| 3 commits unpushed | `git rev-list --left-right --count origin/master...HEAD` → `0 3` (`44cfd5c`, `c4b5ed9`, `0131247`) |
+| Test suite green | `bun test` → 712 pass, 0 fail, 75 files |
+| Typecheck clean | `bun run typecheck` → 0 errors, after fixing 2 in the sibling repo |
+| `doctor` reports the plane | `bun src/main.ts doctor` → `qca.status: "unused"`, `issues: []` |
+| Configured-but-tokenless is actionable | `VOXLOOM_QCA_ENDPOINT=… bun src/main.ts doctor` → `failed` + `QCA endpoint is configured but VOXLOOM_QCA_PAT is not set` |
+| `bun run verify` fails | exit 1 at `smoke:compiled`, `compiled provenance is dirty` |
+
+Plan 1 shipped as `src/qca/` (wire contracts, HTTP port, client, readiness) plus a
+`doctor` field, across ten commits, with 120 QCA tests.
+
+**Plan 1's Task 2 was superseded rather than executed.** Its purpose was to
+discover the REST wire format by probing. The format was instead read from
+`shared/ts/qcaClient.ts` in the `qca-workshop` repository, which is stronger
+evidence than a probe. Three narrow questions survive; see section 4.
+
+**Plan 1's own document is stale.** Tasks 3 to 5 carry a STOP banner because they
+were written from MCP connector schemas that reshape payloads. The shipped code
+follows spec section 3.2 instead. `docs/superpowers/plans/2026-09-03-qca-transport-and-readiness.md`
+is therefore a record of intent plus a correction notice, not a description of
+what exists. Do not read it as documentation.
+
+---
+
+## 2. The one blocker, and it is not ours
+
+`smoke:compiled` calls `assertCompiledProvenance`, which requires both
+`voxloomSourceDirty === false` and `runtimeSourceDirty === false`. VoxLoom's tree
+is clean. `../flyclaw-runtime` has 8 uncommitted files:
+
+```
+ M agent-core/src/agent-run/governed-assembly.ts
+ M agent-core/src/tool-execution/broker-missing-checkpoint-coordinator.test.ts
+ M agent-core/src/tool-execution/broker.ts                      (+327)
+ M agent-core/src/tool-execution/contracts.ts
+?? agent-core/src/agent-run/checkpoint-port.ts
+?? agent-core/src/tool-execution/broker-checkpoint-admission.test.ts
+?? docs/reviews/run-20260828-205914/
+?? vibe_images/
+```
+
+The check is doing its job: it refuses to certify a binary built from a dirty
+tree. There is nothing to fix in VoxLoom.
+
+That sibling work is a checkpoint-admission feature — journal+db hosts admit
+`full_access` writes through `propose`/`consume`/`finish` instead of denying them
+as `tool_approval_unavailable`. Its state, verified rather than assumed:
+`bun test` in `agent-core` → 1916 pass, 0 fail, 167 files; no TODO, FIXME or
+unimplemented marker in any of the four touched source files; `tsc --noEmit`
+clean after two `exactOptionalPropertyTypes` fixes in `checkpoint-port.ts`.
+
+`docs/reviews/run-20260828-205914/diff.patch` is unrelated: it touches
+`rpc-server/http.ts`, `rpc-server/run-advance.ts`,
+`runtime-host/host-conformance.test.ts` and `testing/waiting-settlement-live.test.ts`,
+none of which appear in the current working tree. It is a stray artifact from an
+earlier review run.
+
+**Owner: the human operator.** Committing someone else's in-flight feature is not
+a call this document makes. Once those files are committed, `bun run verify` is
+expected to pass end to end with no further VoxLoom change.
+
+---
+
+## 3. Immediate closeout — executable now, no credentials needed
+
+Three items. None depends on the blocker or on a token.
+
+- [ ] **C1. Mark Plan 1's document superseded.** Add a header to
+  `docs/superpowers/plans/2026-09-03-qca-transport-and-readiness.md` stating that
+  Tasks 1 and 6 to 8 describe shipped code, that Tasks 3 to 5 are superseded by
+  spec section 3.2, and that Task 2 was replaced by reading the workshop client.
+  A reader arriving cold currently cannot tell which parts are real.
+
+- [ ] **C2. Record the two accepted trade-offs in the spec.** Both were decided
+  during implementation and exist only in commit messages and this session:
+  - Routing QCA client error text through the shared `redactSensitiveText` closes
+    a bare-token leak but costs one word of diagnostic text: the common 401
+    message `personal access token is invalid` renders as
+    `personal access token [REDACTED]`. Fixing that belongs in
+    `redactSensitiveText`, which also serves DingTalk, Feishu, announcements and
+    public-path callers — out of scope for a QCA change.
+  - `doctor`'s `redact` net is seeded only from `connectionReadiness.redactionValues`
+    and does not include the QCA PAT. The token stays out of `doctor` output
+    purely because `QcaReadinessReport` accepts only booleans, counts, agent
+    summaries and already-redacted issue strings. Adding
+    `credentials.redactionSecrets()` to `diagnosticSecrets` would give a second
+    line of defence.
+
+- [ ] **C3. Push the three local commits** once the operator confirms. `44cfd5c`
+  (security fix), `c4b5ed9` (readiness), `0131247` (doctor). Not done unilaterally.
+
+---
+
+## 4. The verification gate — everything below it is blocked on this
+
+Plan 1's Tasks 3 to 5 had to be halted mid-flight because they encoded a contract
+that turned out to be wrong. **Do not repeat that.** Plans 2 and 3 both depend on
+platform behavior that has no evidence yet, so verification comes before code.
+
+Three questions, all needing one live session with a real PAT:
+
+- [ ] **V1. Does `POST /sessions` accept the object form of `agent` with a
+  `version`?** The workshop client sends a plain string. The MCP connector accepts
+  `{ id, type: "agent", version }`. If REST rejects the object form, agent version
+  pinning does not exist on REST and spec decision 10 stays downgraded to the
+  detection already implemented in `QcaClient.createSession`. If it accepts it,
+  pinning becomes real and the delegate contract can promise it.
+
+- [ ] **V2. Does `POST /sessions` accept `metadata`?** The connector schema allows
+  16 keys; the workshop client never sends any. Plan 2's design carries the VoxLoom
+  `taskId` in `metadata` to correlate a remote session back to a local task. If
+  metadata is rejected or silently dropped, correlation must move to the session
+  `title` or to a local-only mapping, and the `CodingTaskDelegated` event becomes
+  the sole correlation record.
+
+- [ ] **V3. Can the SSE stream resume from a record cursor after a disconnect?**
+  Polling `GET /sessions/{id}/events?after_id=` is known to work, so recovery has a
+  floor either way. This only decides whether `QcaTaskExecutor` reconnects the
+  stream or falls back to polling after an interruption.
+
+The probe: set `VOXLOOM_QCA_ENDPOINT=https://api.qoder.com/api/v1/cloud` and
+`VOXLOOM_QCA_PAT` in a shell, then exercise `QcaClient` directly against agent
+`agent_00o8tennlspa8gg24bn9` and environment `env_00o8t90v62cxtaibrvv3`. The client
+already exists, so this is a script, not new production code. One session costs
+roughly 7 credits based on the earlier probe (`sess_00oavddqqlxq8xzqrxqx`,
+6.93 credits, 13.1 active seconds).
+
+**The token must not be pasted into a conversation.** It is read from the
+environment by `readInjectedQcaPat()` and is already in `redactionSecrets()`.
+
+---
+
+## 5. Plan 2 — the remote task executor
+
+**Deliverable:** a hand-created `executorKind: "qca"` task runs end to end and
+returns an answer, with no conversational entry point yet.
+
+Blocked on: V1 and V2. V1 decides whether `delegate.qcaAgentVersion` is a pin or a
+post-hoc check; V2 decides how a remote session is correlated to a local task.
+Both are recorded in the task record, so getting them wrong means a storage
+migration later.
+
+Scope, in dependency order:
+
+1. `kind: "local" | "qca"` on the Agent definition, with `qcaAgentId` and
+   `qcaEnvironmentId`, plus registry-level rules that a `kind: "qca"` Agent cannot
+   be an installation's `agentId` nor a connection's `defaultAgentId`. Spec 6.1.
+2. Registry schema migration. Current version is 28; the established idiom is
+   `addColumnIfMissing` on both `agents` and `agent_revisions`.
+3. Workspace schema migration for the task record: widen `executor_kind` to admit
+   `qca` and add the `delegate` column. The `executor_kind` CHECK constraint means
+   SQLite cannot relax it in place — the table must be rebuilt, following the v18
+   and v21 precedents in `registry.ts`. Current workspace version is 16.
+4. `CodingTaskDelegated` domain event plus its `CODING_EVENT_TYPES` entry.
+5. `CodingTaskExecutorRouter` from two-way to three-way. Today anything that is
+   not `"runtime"` falls through to the Aerie binding, so an unrecognized kind
+   must start throwing — that is new behavior and needs its own test.
+6. `QcaTaskExecutor implements CodingTaskExecutor`, consuming the existing
+   `QcaClient`. Not a `CodingRuntimePort`: spec section 4 explains why, and the
+   reason is that a remote task carries no repository.
+7. Admission path: `executorKind: "qca"`, frozen `delegate`, empty workspace
+   fields, `requiresWrite: false`.
+
+Risk to watch: step 3 rebuilds a table that every local coding task depends on. It
+is the only step in Plan 2 that can lose data.
+
+---
+
+## 6. Plan 3 — the conversational entry point
+
+**Deliverable:** a group message produces a delegated answer signed by the remote
+agent, with a facade → delegate → facade attribution chain in the conversation
+history.
+
+Blocked on: Plan 2.
+
+Scope:
+
+1. `UnifiedIntakeDecision` gains a `remote_delegate` route plus a roster of
+   eligible delegates on the input. **This is the highest-risk change in the whole
+   design** — it is the main path for every message in every conversation, it was
+   completed recently, and it has already needed three follow-up fixes
+   (`28563c3`, `79ea66a`, `d0a7f20`). The mitigation is that an empty roster makes
+   the route unreachable, so a deployment with no remote agents sees a schema
+   widening and nothing else.
+2. Two intake guards: a decision naming an unknown, disabled or non-`qca` Agent
+   degrades to the route it would otherwise have taken rather than failing the
+   request; `requiresWrite` is forced false because a remote delegate has no
+   repository.
+3. The section 7.1 asymmetry must reach the prompt. Local executors have a
+   KnowLoom tool surface; a remote delegate does not, because the environment runs
+   with `allow_mcp_servers: false`. Delegation trades team knowledge for a cloud
+   sandbox, and the prompt must not present a delegate as the more capable option.
+4. Attribution in three places: the acknowledgement stops saying "I will handle
+   this" and names the delegate; the completion message is signed by the delegate;
+   the card's generation metadata records it. `executorKind` and `executorIdentity`
+   are technical identifiers and are not fit for display.
+5. Trace via `retainAssistantMessage` actor identity — facade on the
+   acknowledgement, delegate on the result — which `conversationContext` and the
+   dream pass already read.
+6. `gate:qca:live`, following `scripts/live-coding-protocol-gate.ts`. Not part of
+   `bun run verify`; it consumes real quota.
+
+---
+
+## 7. Out of scope, deliberately
+
+Recorded so a future reader does not mistake absence for oversight.
+
+- Repository materialization. Session resources do support a repository mount, but
+  the checkout selector accepts a branch name only, not a commit — so a Git
+  reference phase cannot pin an immutable revision through that field and needs
+  its own design.
+- Fan-out and aggregation; multi-level delegation; local Agent-to-Agent handoff on
+  DingTalk and Feishu; provisioning remote resources from VoxLoom; webhooks;
+  remote progress relay; a read path for the `coding_task` event stream.
+- Tightening the workspace fields into a discriminated union. Recorded in spec
+  6.2 as a follow-up, triggered when a second repository-less executor appears.

@@ -488,14 +488,43 @@ before the new route is exercised.
 
 ## 11. Configuration
 
-- `VOXLOOM_QCA_ENDPOINT` — REST base URL. Absent disables the plane.
-- `VOXLOOM_QCA_PAT` — Personal Access Token, read through the existing
-  `src/secrets/credential-store.ts` and registered with `knownSecrets` so it can
-  never appear in public content, a log line, or a task result.
+- `VOXLOOM_QCA_ENDPOINT` — REST base URL. Absent disables the plane. Validated at
+  the config boundary: it must parse as an https URL with a host, and must carry
+  no userinfo, query or fragment — it is a base that later code joins paths onto,
+  and a password embedded in the URL would reach operator-visible output.
+- `VOXLOOM_QCA_PAT` — Personal Access Token, read through
+  `src/secrets/credential-store.ts` and included in `redactionSecrets()`, so
+  exact-value redaction covers it wherever that list is consumed.
 
 Absent configuration is not an error. A deployment with no remote agents and no
-endpoint behaves exactly as it does today; `readiness.codingExecutor` reports the
-remote plane as unused.
+endpoint behaves exactly as it does today; the remote plane reports as unused,
+contributes no issue, and leaves the `doctor` verdict unchanged.
+
+### 11.1 Two redaction trade-offs accepted during implementation
+
+Both were decided while building the client and would otherwise survive only in
+commit messages.
+
+**Diagnostic text is shortened in order to close a leak.** The client's error
+detail passes through the shared `redactSensitiveText`. That closed a real leak: a
+server message carrying the token with no `Bearer` prefix — for instance
+`token pat_… is invalid` — previously reached `QcaClientError.message` verbatim.
+The cost is that the shared function's label rule also consumes the word following
+a sensitive label, so the most common 401 renders as
+`personal access token [REDACTED]` instead of `… is invalid`. Recovering the full
+sentence means changing `redactSensitiveText` itself, which also serves the
+DingTalk, Feishu, announcement and public-path callers. A narrower regex local to
+the QCA client is not the answer — that is exactly the weaker duplicate that
+caused the leak.
+
+**`doctor` has no second line of defence for this token.** `doctor`'s final
+`redact` is seeded only from `connectionReadiness.redactionValues`, which does not
+include the QCA PAT. The token stays out of `doctor` output purely because
+`QcaReadinessReport` accepts nothing but booleans, counts, agent summaries and
+already-redacted issue strings. That holds today and a test pins it, but if the
+report ever gains a field that echoes request context, nothing else would catch
+it. Adding `credentials.redactionSecrets()` — which already contains the PAT — to
+`diagnosticSecrets` would close the gap.
 
 ## 12. Testing
 

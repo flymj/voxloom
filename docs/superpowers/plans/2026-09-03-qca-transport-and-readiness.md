@@ -10,24 +10,30 @@
 
 **Spec:** `docs/superpowers/specs/2026-09-03-voxloom-qca-remote-delegate-design.md` (commit `a8f778e`), sections 3, 5, 10, 11.
 
-> ## STOP — Tasks 3, 4 and 5 are out of date
+> ## STATUS — this is a record of intent, not of what shipped
 >
-> Their code blocks were written from the Qoder desktop MCP connector's schemas,
-> before the real REST contract was read from `shared/ts/qcaClient.ts` in the
-> `qca-workshop` repository. The connector reshapes payloads, so several of those
-> blocks are simply wrong. Do not copy them. Spec sections 3.2, 3.3 and 3.4
-> (commit `ef43028`) hold the verified contract.
+> Plan 1 is implemented. Read the code and the spec for truth; read this for the
+> reasoning that produced them. Validity differs per task:
 >
-> Known wrong:
+> | Task | Status |
+> | --- | --- |
+> | 1 — config and credentials | **Shipped**, then hardened twice. The snippet below was already replaced during execution — see the `normalizeQcaEndpoint` block, which rejects userinfo, query and fragment and rebuilds from `origin` plus `pathname`. |
+> | 2 — discovery probe | **Superseded, never executed.** The wire format was read from `shared/ts/qcaClient.ts` in the `qca-workshop` repository instead, which is stronger evidence than a probe. Three narrow questions survive. |
+> | 3, 4, 5 — wire, port, client | **Superseded.** Their code came from the Qoder desktop MCP connector's schemas, which reshape payloads. Spec sections 3.2 to 3.4 hold the verified REST contract. Specifics below. |
+> | 6 — readiness | **Shipped**, written against the real client API rather than this document. |
+> | 7 — doctor | **Shipped.** |
+> | 8 — full verification | **Not passed.** `bun test`, `tsc --noEmit` and `compile` are green; `smoke:compiled` refuses because `../flyclaw-runtime` has uncommitted work and provenance requires a clean runtime tree. |
 >
-> - **Collection envelope.** `wire.ts` parses `{ items, first_id, last_id, has_more }`. REST returns `{ data: [...] }`.
+> What Tasks 3 to 5 got wrong, kept visible rather than quietly revised:
+>
+> - **Collection envelope.** They parse `{ items, first_id, last_id, has_more }`. REST returns `{ data: [...] }`.
 > - **Terminal detection.** `isTerminalStatus` tests session *status* strings. A turn ends on one of three *event names*: `session.status_idle`, `session.status_terminated`, `session.error`.
-> - **Session creation.** `createSession` sends `agent: { id, type: "agent", version }`. REST takes `agent` as a plain id string, and `environment_id` is optional. Whether the object form is accepted at all is unverified, which also puts the version pinning promised in spec decision 10 in doubt.
-> - **Missing entirely: SSE framing.** There is no heartbeat filtering, no comment-line handling, and no fallback from a missing `event:` name to `data.type`. All three are required.
-> - **Error envelope.** The client reports only an HTTP status. REST returns `{ request_id, error: { type, message } }`, and both fields are server-generated, safe to surface, and what an operator needs.
+> - **Session creation.** They send `agent: { id, type: "agent", version }`. REST takes `agent` as a plain id string and `environment_id` is optional. Whether the object form is accepted at all is still unverified, which is why spec decision 10's version pinning was downgraded to post-hoc detection.
+> - **Missing entirely: SSE framing.** No heartbeat filtering, no comment-line handling, no fallback from a missing `event:` name to `data.type`. All three are required and all three shipped.
+> - **Error envelope.** They report only an HTTP status. REST returns `{ request_id, error: { type, message } }`, and both fields are server-generated and safe to surface.
 >
-> Tasks 1 and 2 are unaffected. Task 1 is already implemented and reviewed.
-> Revise Tasks 3 to 5 against spec section 3.2 before executing them.
+> Remaining work is sequenced in
+> `docs/superpowers/plans/2026-09-03-qca-closeout-and-remaining-plans.md`.
 
 **This is Plan 1 of 3.** It deliberately excludes the Agent kind, the storage migration, the executor, the router change, the intake route, and attribution. Those depend on the wire format Task 2 discovers.
 
