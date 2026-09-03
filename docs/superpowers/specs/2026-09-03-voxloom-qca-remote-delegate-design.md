@@ -108,43 +108,71 @@ environment `env_00o8t90v62cxtaibrvv3`, session `sess_00oavddqqlxq8xzqrxqx`.
   `Read`, `Grep`, `Glob`, `Write`, `Edit`, `Bash`, `browser_*`, and
   `DeliverArtifacts`. `allow_mcp_servers: false` removes MCP, not web access.
 
-### 3.2 Read from tool schemas
+### 3.2 Read from the REST client source
 
-- Identifier shapes: `agent_*`, `env_*`, `sess_*`, `sthr_*`, `file_*`,
-  `memstore_*`, `vault_*`, `evt_*`.
-- An agent may be pinned as `{ id, type: "agent", version }`. An omitted or zero
-  version means "latest active", so a concrete version must be supplied to avoid
-  drift. `list_agents` returns the concrete `version`, so admission can resolve it
-  without an extra call.
-- Session `metadata` allows at most 16 keys, key length 64, value length 512.
-- A user message must be `content: [{ type: "text", text }]`; a bare string is
-  rejected.
-- `user.interrupt` is an in-session event, distinct from cancelling the session.
-- Cancelling a session stops the agent and releases its sandbox, so cancellation
-  is real and VoxLoom must not hedge about it in user-facing text.
-- Collection responses use the envelope
-  `{ items, first_id, last_id, has_more, status_code }`.
+Read 2026-09-03 from `shared/ts/qcaClient.ts` on `cloud-agents/qca-workshop`
+master (`6de3244a`). This is the interface VoxLoom will speak, so it outranks the
+connector schemas wherever the two disagree.
 
-### 3.3 Still unverified
+- **Base URL is `https://api.qoder.com/api/v1/cloud`**, overridable by
+  `QODER_CLOUD_BASE_URL`. Authentication is `Authorization: Bearer <pat>` with
+  `Content-Type: application/json`. A 401 means the token is expired or revoked.
+- **Collection responses are `{ data: [...] }`.** The connector's
+  `{ items, first_id, last_id, has_more }` is a reshaping and does not exist on
+  REST. Any contract written against `items` is wrong.
+- **Error responses are `{ request_id, error: { type, message } }`.** Both the
+  message and the request id are server-generated and safe to surface; they are
+  what an operator needs to file a report.
+- `POST /sessions` takes `agent` as a **plain agent id string**, plus optional
+  `environment_id`, `title`, `resources`, `vault_ids`. The field is `agent`, not
+  `agent_id`.
+- `POST /sessions/{id}/events` takes
+  `{ events: [{ type: "user.message", content: [{ type: "text", text }] }] }`.
+  A bare string is rejected with 400.
+- `GET /sessions/{id}/events` takes `limit`, `order` (`asc` by default) and
+  `after_id`. `GET /sessions/{id}/events/stream` is the SSE form.
+- `POST /sessions/{id}/cancel` cancels. `/archive` and `DELETE` also exist.
+- `GET /environments` and `GET /models` exist and are cheap readiness probes.
+- A session is created `idle`; it does nothing until a `user.message` arrives.
+- **A turn ends on any of three event names**, not one:
+  `session.status_idle`, `session.status_terminated`, `session.error`.
+- **SSE framing requires deliberate handling.** Every event carries an `event:`
+  name, so a generic `onmessage` receives nothing. Lines beginning with `:` are
+  comments used for keep-alive. A blank line terminates an event. Multiple
+  `data:` lines join with a newline. `event: heartbeat` with `data: {}` is
+  emitted as a real event and the consumer must ignore it. When `event:` is
+  absent, fall back to `data.type`.
+- Agent updates are `POST /agents/{id}` carrying the current `version`, and a
+  stale version returns 409.
 
-Every observation above arrived through the MCP connector. The connector is a
-Qoder desktop component; VoxLoom is a standalone process and will speak HTTPS
-directly. The following must be confirmed against a live endpoint with a real
-Personal Access Token as the first implementation task, before any executor code
-is written:
+### 3.3 Corrections this forced
 
-- The REST base URL and API version prefix.
-- The authentication header format for the Personal Access Token.
-- Whether the REST request and response envelopes match what the connector
-  returns, or whether the connector reshapes them.
-- Whether a server-sent event stream exists, its media type, its framing, and
-  whether it can resume from a record cursor.
+Two earlier claims in this document came from the connector and are wrong for
+REST. They are recorded rather than deleted so the reasoning stays auditable.
 
-If no usable stream exists, the executor polls `list_session_events` with an
-`after_id` cursor. Section 3.1 already establishes that cursor-ordered reads are
-required regardless, so the polling fallback is not a degraded path — it is the
-same consumption model without the push. Only `qca-client.ts` and
-`qca-event-mapping.ts` are affected by the outcome.
+- The collection envelope. See above.
+- **Agent version pinning is not established on REST.** Section 2 decision 10 and
+  section 6.2 assume a session can be pinned to a concrete agent version, on the
+  strength of the connector accepting `{ id, type: "agent", version }`. The REST
+  client sends only a string, so pinning may be connector-only. `qcaAgentVersion`
+  is still recorded in the delegate for provenance, but the guarantee that a
+  running task cannot drift onto a newer agent version is **unproven** until a
+  live request with the object form is tried. If REST rejects the object form,
+  the honest options are to accept the drift and say so, or to detect it by
+  comparing the version reported on the created session against the pinned value
+  and failing the attempt on mismatch. Do not describe the task as pinned before
+  one of those is implemented.
+
+### 3.4 Still unverified
+
+- Whether `POST /sessions` accepts the object form of `agent` with a `version`,
+  and whether it rejects or silently ignores an unknown field.
+- Whether `POST /sessions` accepts `metadata`. The connector schema allows it and
+  bounds it at 16 keys, but the REST client never sends it. The delegate design
+  uses it to carry the VoxLoom `taskId`, so this needs a live check.
+- Whether the SSE stream can resume from a record cursor after a disconnect, or
+  whether recovery must fall back to `GET /sessions/{id}/events?after_id=`.
+  The polling form is known to work, so recovery has a floor either way.
 
 ## 4. Architecture
 
