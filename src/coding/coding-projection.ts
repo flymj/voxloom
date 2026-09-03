@@ -1068,6 +1068,8 @@ export const codingEventProjector: EventProjector = {
       case "CodingTaskAdmitted":
         applyTaskAdmitted(database, event);
         return;
+      case "CodingTaskDelegated":
+        return;
       case "CodingAttemptCreated":
         applyAttemptCreated(database, event);
         return;

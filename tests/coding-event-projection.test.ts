@@ -458,6 +458,76 @@ describe("coding event projection", () => {
     store.close();
   });
 
+  test("records CodingTaskDelegated as ledger-only without disturbing the projection", async () => {
+    const { codingEventProjector } = await loadProjection();
+    const store = openStore();
+    const value = fixture(store.identity().installationId);
+    const events = store.domainEvents();
+    events.appendCommand({
+      commandId: "command-admit-delegate",
+      correlationId: "correlation-delegate",
+      appends: [
+        {
+          aggregateType: "coding_task",
+          aggregateId: value.task.taskId,
+          expectedSequence: 0,
+          events: [event("event-task", "CodingTaskAdmitted", {
+            task: value.task,
+            protocolVersion: 3,
+            sourceTransportMessageId: "source-message-1",
+            sourceMessageDigest: sha256Text("original message"),
+          }, 100, null)],
+        },
+        {
+          aggregateType: "coding_attempt",
+          aggregateId: value.attempt.attemptId,
+          expectedSequence: 0,
+          events: [event("event-attempt", "CodingAttemptCreated", {
+            attempt: value.attempt,
+            permissionSnapshot: value.permission,
+            taskSpec: value.taskSpec,
+            initialInput: value.initialInput,
+            references: [],
+          }, 100, "event-task")],
+        },
+      ],
+      result: { taskId: value.task.taskId },
+    });
+    store.projectionRunner().catchUp(codingEventProjector);
+    const before = events.loadCheckpoint(codingEventProjector.name);
+    expect(before).not.toBeNull();
+    if (before === null) throw new Error("checkpoint missing before delegation");
+
+    events.appendCommand({
+      commandId: "command-delegated",
+      correlationId: "correlation-delegate",
+      appends: [{
+        aggregateType: "coding_task",
+        aggregateId: value.task.taskId,
+        expectedSequence: 1,
+        events: [event("event-delegated", "CodingTaskDelegated", {
+          taskId: value.task.taskId,
+          attemptId: value.attempt.attemptId,
+          delegateAgentId: "agent-facade",
+          delegateDisplayName: "研发喵",
+          qcaAgentId: "agent_00oavddqqlxq8xzqrxqx",
+          qcaAgentVersion: 3,
+          qcaEnvironmentId: "env_00o8t90v62cxtaibrvv3",
+          qcaSessionId: "sess_00oavddqqlxq8xzqrxqx",
+          delegatedAt: 105,
+        }, 105, "event-task")],
+      }],
+      result: { taskId: value.task.taskId },
+    });
+    store.projectionRunner().catchUp(codingEventProjector);
+    const after = events.loadCheckpoint(codingEventProjector.name);
+    expect(after).not.toBeNull();
+    if (after === null) throw new Error("checkpoint missing after delegation");
+    expect(after.globalPosition).toBe(before.globalPosition + 1);
+    expect(after.stateDigest).toBe(before.stateDigest);
+    store.close();
+  });
+
   test("repairs a projection-only continuation after its run observations", async () => {
     const { codingEventProjector, verifyCodingProjection } = await loadProjection();
     const store = openStore();

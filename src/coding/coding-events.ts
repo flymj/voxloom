@@ -158,6 +158,18 @@ export interface CodingFeedbackRecordedV1 {
   };
 }
 
+export interface CodingTaskDelegatedV1 {
+  taskId: string;
+  attemptId: string;
+  delegateAgentId: string;
+  delegateDisplayName: string;
+  qcaAgentId: string;
+  qcaAgentVersion: number;
+  qcaEnvironmentId: string;
+  qcaSessionId: string;
+  delegatedAt: number;
+}
+
 export interface CodingEvent<K extends string, P> {
   eventType: K;
   eventSchemaVersion: 1;
@@ -166,6 +178,7 @@ export interface CodingEvent<K extends string, P> {
 
 export type CodingDomainEvent =
   | CodingEvent<"CodingTaskAdmitted", CodingTaskAdmittedV1>
+  | CodingEvent<"CodingTaskDelegated", CodingTaskDelegatedV1>
   | CodingEvent<"CodingAttemptCreated", CodingAttemptCreatedV1>
   | CodingEvent<"CodingAttemptQueued", CodingAttemptQueuedV1>
   | CodingEvent<"CodingWaitingReplyAccepted", CodingWaitingReplyAcceptedV1>
@@ -187,6 +200,7 @@ export type CodingDomainEvent =
 
 export const CODING_EVENT_TYPES = new Set<CodingDomainEvent["eventType"]>([
   "CodingTaskAdmitted",
+  "CodingTaskDelegated",
   "CodingAttemptCreated",
   "CodingAttemptQueued",
   "CodingWaitingReplyAccepted",
