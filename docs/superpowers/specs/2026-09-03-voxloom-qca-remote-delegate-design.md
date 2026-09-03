@@ -1,0 +1,457 @@
+# VoxLoom QCA remote delegate
+
+**Author:** VoxLoom engineering
+
+**Date:** 2026-09-03
+
+**Status:** Proposed design
+
+**Scope:** A third coding executor plane that delegates a durable task to a
+pre-provisioned Qoder Cloud Agent, with conversation-visible attribution and a
+durable delegation trace
+
+This specification adds an executor plane. It does not change the approved
+Agent-level foreground/background behavior from
+`2026-08-27-coding-task-admission-and-execution-mode-design.md`, the Aerie
+delivery contract from `2026-08-29-voxloom-aerie-coding-executor-design.md`, or
+the public-path privacy rule that a local absolute path is never public content.
+
+It does change the unified intake decision contract established in
+`2026-08-30-unified-llm-intake-design.md`. That is the highest-risk element of
+this design and is called out in section 10.
+
+## 1. Summary
+
+A VoxLoom Agent is the facade. It answers the user directly, or it delegates the
+whole request to one other agent and reports that agent's answer back with
+attribution. The set of possible delegates includes agents that do not run
+locally: a `kind: "qca"` Agent is a local reference to a pre-provisioned Qoder
+Cloud Agent that executes in a managed cloud sandbox.
+
+A Qoder Cloud Agent has no channel of its own. It cannot be bound to a DingTalk
+or Feishu conversation and it never speaks to a user directly. VoxLoom is the
+transport, the authorization boundary, the task ledger, and the presentation
+layer. This is the same relationship VoxLoom already has with Aerie, moved from
+a local subprocess to a remote control plane.
+
+Delegation is handoff, not fan-out. The facade Agent decides once, hands the
+whole request over, and the delegate's result returns to the originating
+conversation carrying the delegate's name.
+
+## 2. Decisions
+
+1. A delegate is selected per Agent, not per deployment. `VOXLOOM_CODING_EXECUTOR`
+   remains a deployment-wide default for local execution; remote delegation is
+   expressed on the Agent definition.
+2. VoxLoom references pre-provisioned Qoder Cloud Agents. It never creates,
+   updates, or archives a remote Agent, Environment, Skill, Memory Store, or
+   Vault. Qoder Cloud Agents is the sole control plane for those resources.
+3. A remote delegate task carries no repository. Repository materialization —
+   Git reference, snapshot upload, or working-tree transfer — is out of scope.
+4. A remote delegate task is an ordinary durable coding task. It reuses the
+   existing lease, attempt lifecycle, cancellation, notification delivery, and
+   public projection machinery without a parallel scheduler.
+5. `QcaTaskExecutor` implements `CodingTaskExecutor` directly. It does not
+   implement `CodingRuntimePort` and does not reuse `TaskRunner`.
+6. Delegation is triggered by the existing unified intake decision. There is no
+   second routing model call.
+7. Remote delegation is available on every channel. Local Agent-to-Agent handoff
+   remains Workbench-only and is untouched.
+8. The delegate's identity is public content. The acknowledgement names it, the
+   completion message is signed by it, and the generation metadata records it.
+9. VoxLoom talks to Qoder Cloud Agents over HTTPS REST with a Personal Access
+   Token. It does not proxy through the Qoder desktop MCP connector.
+10. The remote agent version is pinned at admission, consistent with how VoxLoom
+    freezes `agentRevision` and `agentSnapshotDigest` for local execution.
+
+## 3. Verified and unverified platform facts
+
+The following were read directly from the Qoder Cloud Agents MCP tool schemas on
+2026-09-03 and are treated as authoritative for the resource model:
+
+- Identifier shapes: `agent_*`, `env_*`, `sess_*`, `file_*`, `memstore_*`,
+  `vault_*`, `sthr_*`.
+- A session requires an agent and an `environment_id`. The agent may be pinned:
+  `{ id, type: "agent", version }`, where an omitted or zero version means the
+  latest active version.
+- A session accepts `metadata`: at most 16 keys, key length at most 64, value
+  length at most 512.
+- A user message must be `content: [{ type: "text", text }]`. A bare string is
+  rejected by the platform.
+- The final agent output event type is `agent.message`, **not**
+  `assistant.message`.
+- Session events are paginated by opaque record cursor (`after_id`), not by
+  timestamp.
+- `user.interrupt` is an in-session event and is distinct from cancelling the
+  session.
+- Cancelling a session stops the agent and releases its sandbox. Cancellation is
+  therefore real, and VoxLoom must not hedge about it in user-facing text.
+
+The following are **not** verified and must be confirmed against a live endpoint
+as the first implementation step, before any executor code is written:
+
+- The REST base URL and API version prefix.
+- The authentication header format for the Personal Access Token.
+- The request and response envelopes for session creation, event submission, and
+  event listing.
+- Whether a server-sent event stream is available, its media type, its framing,
+  and whether it supports resumption from a record cursor.
+
+If no usable event stream exists, the executor polls `list_session_events` with
+an `after_id` cursor. The rest of this design is unaffected by that outcome; only
+`qca-client.ts` and `qca-event-mapping.ts` change.
+
+## 4. Architecture
+
+Remote delegation adds an executor plane. It adds no channel, no scheduler, and
+no conversation subject.
+
+```
+DingTalk / Feishu / Workbench
+        |
+        v
+    Dispatcher --> IntakeRouter --> unified intake decision
+                                      |-- sync_answer      --> assistant
+                                      |-- coding           --> runtime | aerie
+                                      '-- remote_delegate  --> qca
+                                                                |
+                                                                v
+                                                    CodingTaskScheduler
+                                                                |
+                                                                v
+                                                  CodingTaskExecutorRouter
+                                                                |
+                                                                v
+                                                      QcaTaskExecutor
+                                                                |
+                                                       HTTPS REST + PAT
+                                                                |
+                                                                v
+                                                   Qoder Cloud Agents
+```
+
+`TaskRunner` is not on this path. Its first hundred lines exist to prove that
+local repository authority has not changed since admission: it re-resolves
+`workspace.rootPath` through `realpathSync`, compares the digest against the
+frozen `codingWorkspaceRootDigest`, and validates the frozen
+`CodingPermissionSnapshot` and `CodingTaskSpec`. None of that has meaning for a
+task that carries no repository.
+
+Aerie was correctly introduced as a `CodingRuntimePort` because Aerie, like the
+embedded Runtime, executes inside a local repository and needs exactly those
+guarantees. A remote delegate does not, so it attaches one seam higher, at
+`CodingTaskExecutor`. Forcing it into `TaskRunner` would require either relaxing
+the local authority checks — unacceptable, because it weakens local tasks — or
+threading `executorKind === "qca"` branches through a file that is already 767
+lines long.
+
+## 5. Components
+
+New directory `src/qca/`:
+
+| File | Responsibility |
+| --- | --- |
+| `qca-client.ts` | HTTPS transport. Create session, send events, read the event stream or poll by cursor, cancel session, probe agent and environment. Knows nothing about VoxLoom. |
+| `qca-event-mapping.ts` | Maps platform session events to `RuntimeOutputEvent`, extracts the final `agent.message` text, and classifies terminal state. |
+| `qca-task-executor.ts` | `implements CodingTaskExecutor`. Creates or resumes a session, records the delegate identity, submits the request, consumes events, produces `CodingTaskExecutionOutcome`, and cancels on request. |
+| `remote-agent.ts` | Validation rules for `kind: "qca"` Agents. |
+| `readiness.ts` | Strict readiness probe used by `voxloom doctor` and by service startup. |
+
+`qca-client.ts` owns retry classification and nothing else about policy. It
+raises a typed error carrying `retryable: boolean`; the executor maps that onto
+the scheduler's existing lease and `attemptCount` behavior.
+
+## 6. Data model changes
+
+### 6.1 Agent definition
+
+`agentCreateObjectSchema` in `src/domain.ts` gains:
+
+- `kind: "local" | "qca"`, defaulting to `"local"`.
+- `qcaAgentId: string`, required and matching `^agent_[A-Za-z0-9_-]{1,120}$` when
+  `kind` is `"qca"`, otherwise the empty string.
+- `qcaEnvironmentId: string`, required and matching `^env_[A-Za-z0-9_-]{1,120}$`
+  when `kind` is `"qca"`, otherwise the empty string.
+
+A `kind: "qca"` Agent must satisfy two additional rules enforced in
+`remote-agent.ts` and applied at the registry boundary:
+
+- It cannot be the `agentId` of a `ConversationInstallation`, and it cannot be a
+  connection's `defaultAgentId`. A remote agent has no channel and must never
+  become a conversation's facade.
+- Its `capabilityPacks`, `codingExecutionMode`, `knowloomKbs`, and `dreamTime`
+  are inert. Instructions and model are owned by the remote platform, so
+  `instructions` and `modelId` are recorded for display and roster purposes only
+  and are never sent to the platform.
+
+### 6.2 Task record
+
+`CodingTaskRecord` in `src/coding/task-model.ts`:
+
+- `executorKind` becomes `"runtime" | "aerie" | "qca"`.
+- New field `delegate: CodingTaskDelegate | null`.
+
+```ts
+export interface CodingTaskDelegate {
+  agentId: string;          // the VoxLoom kind:"qca" Agent
+  displayName: string;      // public attribution
+  agentRevision: number;    // VoxLoom-side revision, frozen at admission
+  qcaAgentId: string;       // agent_*
+  qcaAgentVersion: number;  // pinned; 0 is not accepted
+  qcaEnvironmentId: string; // env_*
+  qcaSessionId: string;     // sess_*, empty until the session exists
+}
+```
+
+`qcaAgentVersion` is a concrete version number, never zero. The platform treats
+an omitted or zero version as "latest active", which would let a remote Agent
+change underneath a running task — the exact drift VoxLoom prevents locally by
+freezing `agentRevision` and `agentSnapshotDigest`. Admission therefore resolves
+the current active version from the readiness probe's agent lookup and records
+it. A task pinned to a version that the platform later archives fails its
+attempt with a terminal error rather than silently running a different agent.
+
+`delegate` is added to `CodingTaskMutablePatch`, but the transition is
+constrained: the patch is accepted only when it changes `qcaSessionId` from the
+empty string to a `sess_*` identifier and leaves every other field byte-identical
+to the admitted value. Any other delegate patch is rejected. This keeps the
+delegate identity as frozen as the rest of the authority snapshot while still
+allowing the one field that cannot be known until the remote session exists.
+
+`CodingTaskAttempt.executorKind` in `src/coding/task-attempt-model.ts` widens the
+same way.
+
+For a `qca` task, `codingWorkspaceId`, `codingWorkspaceRevision`, and
+`codingWorkspaceRootDigest` are the empty string, zero, and the empty string.
+The declared types do not change. This is a deliberately weak constraint:
+passing a workspace to a remote task is silently ignored rather than rejected at
+compile time. Tightening it into a discriminated union
+(`{ kind: "local", ... } | { kind: "remote" }`) would require a storage-layer
+migration across every existing local read and write path, and is recorded here
+as a follow-up to revisit when a second repository-less executor appears.
+
+### 6.3 Domain event
+
+`CodingDomainEvent` in `src/coding/coding-events.ts` gains
+`CodingTaskDelegated`:
+
+```ts
+export interface CodingTaskDelegatedV1 {
+  taskId: string;
+  attemptId: string;
+  delegateAgentId: string;
+  delegateDisplayName: string;
+  qcaAgentId: string;
+  qcaAgentVersion: number;
+  qcaEnvironmentId: string;
+  qcaSessionId: string;
+  delegatedAt: number;
+}
+```
+
+The event type is added to `CODING_EVENT_TYPES`.
+
+## 7. Intake decision contract
+
+`UnifiedIntakeDecision` gains a third route, `remote_delegate`, carrying the
+target Agent identifier and the existing task brief. `UnifiedIntakeInput` gains a
+roster of eligible delegates:
+
+```ts
+remoteDelegates?: ReadonlyArray<{
+  agentId: string;
+  displayName: string;
+  summary: string;   // sanitized, truncated instructions
+}>;
+```
+
+The roster is built from enabled `kind: "qca"` Agents. When it is empty the field
+is omitted, the prompt says nothing about delegation, and the decision schema
+rejects `remote_delegate`. A deployment with no remote agents therefore sees no
+behavioral change beyond a schema widening.
+
+`IntakeRoute` in `src/dispatch/intake-router.ts` gains a matching variant. Two
+guards apply:
+
+- A `remote_delegate` decision naming an unknown, disabled, or non-`qca` Agent
+  degrades to the route the decision would otherwise have taken — `assistant`
+  when the facade Agent grants the assistant pack, otherwise a clarification.
+  A hallucinated delegate identifier never fails a user request.
+- `requiresWrite` is forced to `false`. A remote delegate has no repository, so
+  write authority is meaningless and must not be recorded as granted.
+
+Existing tolerance for fenced and conversational model output (commit `28563c3`)
+covers the new route without change.
+
+## 8. Attribution and trace
+
+Both the storage for attribution and the storage for trace already exist. This
+design connects identity to them; it adds no new table.
+
+**Attribution** lands in three places:
+
+1. The acknowledgement. `renderCodingTaskAcknowledgement` in
+   `src/dispatch/task-admission-service.ts` currently emits the first person:
+   `好，我去处理：…`. When a task has a delegate, that sentence is false. A
+   delegated task instead says who was asked, naming the delegate.
+2. The completion message. `groupCompletionContent` and
+   `directCompletionContent` in `src/coding/notification-service.ts` currently
+   name only the requester. A delegated task's completion names the delegate as
+   the source of the answer.
+3. The card metadata. `codingTaskGenerationMeta` currently reports model and
+   elapsed time. For a delegated task it also reports the delegate. This footer
+   already answers "where did this content come from", which is exactly the
+   question attribution answers.
+
+`executorKind` and `executorIdentity` are not used for attribution. They are
+technical identifiers — the literal `"runtime"`, or an Aerie data-directory
+identity hash — and neither is fit to show a user.
+
+**Trace** lands in two places:
+
+1. Conversation messages. `conversation_messages` already carries `actorId` and
+   `actorDisplayName`, and `retainAnnouncementMessage` already uses them to
+   record an Agent identity. The acknowledgement is retained under the facade
+   Agent's identity; the result is retained under the delegate's identity. The
+   conversation history therefore contains a complete facade → delegate → facade
+   attribution chain, readable by `conversationContext` and by the dream
+   distillation pass without any new query.
+2. The domain event ledger. `CodingTaskDelegated` records the remote session
+   identifier, so a task can be correlated back to the platform side. The
+   platform side is correlated forward through session `metadata`, which carries
+   the VoxLoom `taskId`, `installationId`, and `attemptId`.
+
+Intermediate remote progress is not broadcast. The group sees the
+acknowledgement and the signed result. Relaying remote tool activity would add a
+new disclosure surface — remote tool arguments would have to pass
+`PublicPathPolicy` — for a channel whose purpose is conclusions rather than logs.
+
+The `coding_task` event stream has no read path outside the process today, and
+this design does not add one.
+
+## 9. Execution flow
+
+1. A user addresses the facade Agent in a group.
+2. `IntakeRouter.route` calls the unified intake decision with the remote
+   delegate roster and receives `remote_delegate` with a target and a brief.
+3. `CodingTaskService` admits a task with `executorKind: "qca"`, a fully frozen
+   `delegate` except `qcaSessionId`, empty workspace fields, and
+   `requiresWrite: false`. Admission rejects the task if the referenced remote
+   agent or environment failed its readiness probe.
+4. The acknowledgement is delivered and retained under the facade Agent's
+   identity.
+5. `CodingTaskScheduler` claims the task and `CodingTaskExecutorRouter` selects
+   the `qca` binding.
+6. `QcaTaskExecutor` creates a session pinned to `qcaAgentVersion` in
+   `qcaEnvironmentId`, with `metadata` carrying `taskId`, `installationId`, and
+   `attemptId`. It patches `delegate.qcaSessionId` and appends
+   `CodingTaskDelegated` before submitting any input, so a crash between session
+   creation and input submission is recoverable rather than orphaning a sandbox.
+7. It submits one `user.message` whose content is a single text block built from
+   the task brief.
+8. It consumes session events until a terminal state, forwarding mapped
+   `RuntimeOutputEvent`s to `onPublicOutput`.
+9. It returns an outcome. `integrationState` is `"completed"`: there is no local
+   repository, so there is nothing to integrate. Evidence and artifacts come only
+   from what the remote agent stated in its answer; nothing is synthesized.
+10. The completion message is delivered with the delegate's signature and
+    retained under the delegate's identity.
+
+## 10. Failure handling
+
+**Transport and platform errors.** `qca-client.ts` classifies HTTP 429 and 5xx,
+connection failures, and stream interruptions as retryable, and 4xx other than
+429 as terminal. Retryable failures propagate to the scheduler, which already
+owns lease expiry and `attemptCount`.
+
+**Expired or revoked token.** Terminal for the attempt, and the readiness probe
+reports it so `voxloom doctor` explains the cause rather than surfacing a bare
+authorization failure.
+
+**Interrupted event consumption.** The executor resumes from the last consumed
+record cursor. It never resubmits the `user.message`; the persisted
+`qcaSessionId` is the idempotency anchor.
+
+**Process restart.** A claimed task whose `delegate.qcaSessionId` is non-empty
+resumes by reading events. It does not create a second session. A claimed task
+whose `qcaSessionId` is empty may safely create one, because step 6 orders
+persistence before input submission.
+
+**Cancellation.** `cancel` cancels the remote session, which stops the agent and
+releases the sandbox. Because the platform guarantees this, VoxLoom reports
+cancellation as cancellation and does not hedge.
+
+**Missing remote resources.** A remote agent or environment that has been
+archived on the platform fails the readiness probe. Affected `kind: "qca"`
+Agents are reported as unavailable and admission refuses to delegate to them, so
+no task is created that cannot run.
+
+**Highest risk.** The unified intake decision is the main path for every message
+in every conversation. It was completed recently and has needed three follow-up
+fixes (`28563c3`, `79ea66a`, `d0a7f20`). Adding a route touches the prompt, the
+schema, and the parser. The mitigation is that the roster is absent when no
+remote agents exist, which keeps the new route unreachable for deployments that
+do not use it; and that the full existing intake test suite must pass unchanged
+before the new route is exercised.
+
+## 11. Configuration
+
+- `VOXLOOM_QCA_ENDPOINT` — REST base URL. Absent disables the plane.
+- `VOXLOOM_QCA_PAT` — Personal Access Token, read through the existing
+  `src/secrets/credential-store.ts` and registered with `knownSecrets` so it can
+  never appear in public content, a log line, or a task result.
+
+Absent configuration is not an error. A deployment with no remote agents and no
+endpoint behaves exactly as it does today; `readiness.codingExecutor` reports the
+remote plane as unused.
+
+## 12. Testing
+
+Unit, against recorded platform payloads:
+
+- `qca-event-mapping`: terminal classification, final answer extraction from
+  `agent.message` including the case where `assistant.message` is also present,
+  and cursor ordering.
+- `qca-client`: retry classification per status code, and cursor-resumed reads.
+- `remote-agent`: a `kind: "qca"` Agent cannot be an installation's `agentId` or
+  a connection's `defaultAgentId`; a `kind: "qca"` Agent without a valid
+  `qcaAgentId` or `qcaEnvironmentId` is rejected.
+- Delegate freezing: admission records a concrete non-zero `qcaAgentVersion`; the
+  constrained `delegate` patch accepts filling `qcaSessionId` once and rejects a
+  second write, a change to any other delegate field, and a reset to empty.
+- `executor-router`: each of the three bindings resolves and validates identity,
+  and an unrecognized `executorKind` throws. The last case is new behavior —
+  today anything that is not `"runtime"` falls through to the Aerie binding.
+- Intake: `remote_delegate` parses from clean, fenced, and conversational output;
+  an unknown delegate degrades rather than failing; `requiresWrite` is forced
+  false; an empty roster rejects the route.
+- Presentation: acknowledgement and both completion renderers, with and without
+  a delegate, asserting the delegate name is present when it should be and the
+  existing local wording is byte-identical when it should not.
+
+End to end, as a new `gate:qca:live` following the pattern in
+`scripts/live-coding-protocol-gate.ts`. Against a real token and a real remote
+agent it must observe: two conversation-visible messages; the delegate named in
+the acknowledgement and signing the completion; a facade → delegate → facade
+`actorId` chain in `conversation_messages`; a `CodingTaskDelegated` event
+carrying a real `sess_*`; and a persisted `delegate.qcaSessionId`.
+
+`bun run verify` must pass. The live gate is not part of `verify` because it
+consumes real platform quota.
+
+## 13. Out of scope
+
+- Repository materialization. Session resources do support a repository mount,
+  but the platform's checkout selector accepts a branch name only, not a commit
+  identifier — so a future Git-reference phase cannot pin an immutable revision
+  through that field and will need its own design.
+- Fan-out and aggregation. One delegate per task.
+- Multi-level delegation. A delegate does not re-delegate.
+- Local Agent-to-Agent handoff on DingTalk and Feishu. It stays Workbench-only.
+- Provisioning remote Agents, Environments, Skills, Memory Stores, or Vaults
+  from VoxLoom.
+- Webhook delivery. VoxLoom has no public ingress; it reads the event stream and
+  resumes by cursor.
+- Remote progress relay into the conversation.
+- A read path for the `coding_task` event stream.
+- Deployments, schedules, and batch execution on the platform.
