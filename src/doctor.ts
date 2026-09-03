@@ -51,9 +51,14 @@ import { CodingNotificationScheduler } from "./coding/notification-service.ts";
 import { tokenize } from "./knowledge/tokenizer.ts";
 import { DynamicKnowledgeService } from "./knowledge/dynamic-service.ts";
 import { KnowledgeRetriever } from "./knowledge/retriever.ts";
+import {
+  inspectQcaReadiness,
+  type QcaReadinessReport,
+} from "./qca/readiness.ts";
 import { materializeRuntimePack } from "./runtime/pack.ts";
 import { RuntimeHost, type RuntimeIdentity } from "./runtime/runtime-host.ts";
 import {
+  readInjectedQcaPat,
   redact,
   type CredentialStore,
 } from "./secrets/credential-store.ts";
@@ -139,6 +144,7 @@ export interface DoctorReport {
   codingProtocolRelease: CodingProtocolReleaseDiagnostics;
   intakeRouting: IntakeRoutingDiagnostics;
   codingExecutor: AerieReadinessReport;
+  qca: QcaReadinessReport;
   runtime: RuntimeIdentity | { unavailable: true };
   voxloomSourceRevision: string;
   voxloomSourceDirty: boolean;
@@ -2105,6 +2111,11 @@ export async function runDoctor(
   if (!aerieContractCompatible) {
     issues.push("Aerie coding result contract is incompatible");
   }
+  const qca = await inspectQcaReadiness({
+    endpoint: paths.qcaEndpoint,
+    token: readInjectedQcaPat() ?? "",
+  });
+  issues.push(...qca.issues);
   const diagnosticSecrets = connectionReadiness.redactionValues;
 
   let credentialFileMode = "not_created";
@@ -2271,6 +2282,7 @@ export async function runDoctor(
       telemetry: intakeRoutingInspection.telemetry,
     },
     codingExecutor,
+    qca,
     runtime,
     voxloomSourceRevision: BUILD_INFO.voxloomSourceRevision,
     voxloomSourceDirty: BUILD_INFO.voxloomSourceDirty,
