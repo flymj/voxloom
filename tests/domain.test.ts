@@ -167,6 +167,82 @@ describe("domain boundary", () => {
     ).toThrow();
   });
 
+  test("defaults an Agent to local kind with no remote identity", () => {
+    expect(
+      agentCreateSchema.parse({
+        displayName: "Helper",
+        instructions: "Answer briefly.",
+        modelId: "openai:gpt-5",
+      }),
+    ).toMatchObject({ kind: "local", qcaAgentId: "", qcaEnvironmentId: "" });
+  });
+
+  test("accepts a qca Agent carrying well-formed platform identifiers", () => {
+    expect(
+      agentCreateSchema.parse({
+        displayName: "Remote specialist",
+        instructions: "Displayed on the roster only.",
+        modelId: "qca:remote",
+        kind: "qca",
+        qcaAgentId: "agent_00o8tennlspa8gg24bn9",
+        qcaEnvironmentId: "env_00o8t90v62cxtaibrvv3",
+      }),
+    ).toMatchObject({
+      kind: "qca",
+      qcaAgentId: "agent_00o8tennlspa8gg24bn9",
+      qcaEnvironmentId: "env_00o8t90v62cxtaibrvv3",
+    });
+  });
+
+  test("rejects a qca Agent with missing or malformed platform identifiers", () => {
+    const base = {
+      displayName: "Remote specialist",
+      instructions: "Displayed on the roster only.",
+      modelId: "qca:remote",
+      kind: "qca",
+    };
+    expect(() => agentCreateSchema.parse(base)).toThrow();
+    expect(() =>
+      agentCreateSchema.parse({
+        ...base,
+        qcaAgentId: "bogus",
+        qcaEnvironmentId: "env_00o8t90v62cxtaibrvv3",
+      }),
+    ).toThrow();
+    expect(() =>
+      agentCreateSchema.parse({
+        ...base,
+        qcaAgentId: "agent_00o8tennlspa8gg24bn9",
+        qcaEnvironmentId: "environment",
+      }),
+    ).toThrow();
+    expect(() =>
+      agentCreateSchema.parse({
+        ...base,
+        qcaAgentId: `agent_${"a".repeat(121)}`,
+        qcaEnvironmentId: "env_00o8t90v62cxtaibrvv3",
+      }),
+    ).toThrow();
+  });
+
+  test("rejects remote identifiers on a local Agent", () => {
+    const base = {
+      displayName: "Helper",
+      instructions: "Answer briefly.",
+      modelId: "openai:gpt-5",
+    };
+    expect(() =>
+      agentCreateSchema.parse({ ...base, qcaAgentId: "agent_00o8tennlspa8gg24bn9" }),
+    ).toThrow();
+    expect(() =>
+      agentCreateSchema.parse({
+        ...base,
+        kind: "local",
+        qcaEnvironmentId: "env_00o8t90v62cxtaibrvv3",
+      }),
+    ).toThrow();
+  });
+
   test("requires a verified boolean mention", () => {
     expect(() =>
       channelEventSchema.parse({

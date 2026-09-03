@@ -62,7 +62,7 @@ import {
   redact,
   type CredentialStore,
 } from "./secrets/credential-store.ts";
-import { Registry } from "./storage/registry.ts";
+import { Registry, REGISTRY_SCHEMA_VERSION } from "./storage/registry.ts";
 import { WorkspaceManager } from "./workspaces/workspace-manager.ts";
 import {
   MESSAGE_RETENTION_MS,
@@ -435,7 +435,7 @@ export function inspectCodingTaskDiagnostics(
     deadLetterDeliveries: diagnosticIds(deadLetterDeliveries),
   };
   const issues: string[] = [];
-  if (diagnostics.registrySchemaVersion !== 28) {
+  if (diagnostics.registrySchemaVersion !== REGISTRY_SCHEMA_VERSION) {
     issues.push(
       `unexpected Registry schema ${diagnostics.registrySchemaVersion}`,
     );

@@ -50,6 +50,9 @@ function agent(name: string, id = crypto.randomUUID()): AgentDefinition {
     },
     knowloomKbs: [],
     dreamTime: null,
+    kind: "local" as const,
+    qcaAgentId: "",
+    qcaEnvironmentId: "",
     enabled: true,
     revision: 1,
   };

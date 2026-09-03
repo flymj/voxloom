@@ -40,7 +40,7 @@ function fixture() {
 test("registry schema accepts a workbench connection without replacing IM providers", () => {
   const value = fixture();
   try {
-    expect(value.registry.schemaVersion()).toBe(28);
+    expect(value.registry.schemaVersion()).toBe(29);
     const dingtalk = value.registry.createConnection({
       displayName: "IM",
       clientId: "ding-app",

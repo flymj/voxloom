@@ -127,6 +127,26 @@ describe("registry", () => {
       displayName: "Legacy",
       codingExecutionMode: "background",
       revision: 3,
+      kind: "local",
+      qcaAgentId: "",
+      qcaEnvironmentId: "",
+    });
+    // Prove the migrated tables physically carry the qca columns: a fresh qca
+    // Agent must persist and read back on the migrated database, not just fall
+    // through zod defaults.
+    expect(
+      registry.createAgent({
+        displayName: "Migrated Remote",
+        instructions: "Delegate.",
+        modelId: "qca:remote",
+        kind: "qca",
+        qcaAgentId: "agent_00o8tennlspa8gg24bn9",
+        qcaEnvironmentId: "env_00o8t90v62cxtaibrvv3",
+      }),
+    ).toMatchObject({
+      kind: "qca",
+      qcaAgentId: "agent_00o8tennlspa8gg24bn9",
+      qcaEnvironmentId: "env_00o8t90v62cxtaibrvv3",
     });
     expect(registry.getConnection("legacy-c")).toMatchObject({
       connectionId: "legacy-c",
@@ -138,7 +158,7 @@ describe("registry", () => {
       reactionEmoji: "👀",
     });
     expect(registry.count("message_effects")).toBe(0);
-    expect(registry.schemaVersion()).toBe(28);
+    expect(registry.schemaVersion()).toBe(29);
   });
 
   test("migrates a v22 message effect without losing its reaction state", () => {
@@ -175,7 +195,7 @@ describe("registry", () => {
 
     const registry = Registry.open(path);
     registries.push(registry);
-    expect(registry.schemaVersion()).toBe(28);
+    expect(registry.schemaVersion()).toBe(29);
     expect(registry.getMessageEffect("inbox-v22")).toMatchObject({
       reactionState: "applied",
       reactionReceipt: "",
@@ -198,7 +218,7 @@ describe("registry", () => {
       modelId: "fixture:model",
       capabilityPacks: ["coding"],
     });
-    expect(registry.schemaVersion()).toBe(28);
+    expect(registry.schemaVersion()).toBe(29);
     expect(created.codingExecutionMode).toBe("background");
     expect(registry.count("coding_task_message_schedule")).toBe(0);
     expect(
@@ -256,7 +276,7 @@ describe("registry", () => {
 
     const registry = Registry.open(path);
     registries.push(registry);
-    expect(registry.schemaVersion()).toBe(28);
+    expect(registry.schemaVersion()).toBe(29);
     expect(registry.count("runtime_sessions")).toBe(2);
     expect(registry.getRuntimeSession("scope-1")).toMatchObject({
       createdInstructionRevision: 2,
@@ -300,7 +320,7 @@ describe("registry", () => {
 
     const registry = Registry.open(path);
     registries.push(registry);
-    expect(registry.schemaVersion()).toBe(28);
+    expect(registry.schemaVersion()).toBe(29);
     expect(registry.getCodingTaskSchedule("legacy-task")?.status).toBe("completed");
     const raw = new Database(path, { strict: true });
     const scheduleSql = raw.query(
@@ -487,7 +507,7 @@ describe("registry", () => {
 
     const registry = Registry.open(path);
     registries.push(registry);
-    expect(registry.schemaVersion()).toBe(28);
+    expect(registry.schemaVersion()).toBe(29);
     expect(registry.getAgent("00000000-0000-4000-8000-000000000027")).toMatchObject({
       knowloomKbs: ["kb_cuda"],
     });
@@ -781,6 +801,144 @@ describe("registry", () => {
     expect(registry.discoverAndInstallDirect(directEvent("d4", "dm-5")).installation)
       .toBeNull();
     expect(reconfigured.defaultAgentId).toBe(secondAgent.agentId);
+  });
+
+  test("persists a remote Agent identity across revisions", () => {
+    const registry = createRegistry();
+    const remote = registry.createAgent({
+      displayName: "Remote specialist",
+      instructions: "Roster display only.",
+      modelId: "qca:remote",
+      capabilityPacks: ["assistant"],
+      kind: "qca",
+      qcaAgentId: "agent_00o8tennlspa8gg24bn9",
+      qcaEnvironmentId: "env_00o8t90v62cxtaibrvv3",
+    });
+    expect(remote).toMatchObject({
+      kind: "qca",
+      qcaAgentId: "agent_00o8tennlspa8gg24bn9",
+      qcaEnvironmentId: "env_00o8t90v62cxtaibrvv3",
+    });
+
+    const updated = registry.updateAgent(remote.agentId, remote.revision, {
+      displayName: "Remote specialist v2",
+    });
+    expect(updated).toMatchObject({
+      kind: "qca",
+      qcaAgentId: "agent_00o8tennlspa8gg24bn9",
+      qcaEnvironmentId: "env_00o8t90v62cxtaibrvv3",
+      revision: 2,
+    });
+    expect(registry.getAgentRevision(remote.agentId, 1)).toMatchObject({
+      kind: "qca",
+      qcaAgentId: "agent_00o8tennlspa8gg24bn9",
+      qcaEnvironmentId: "env_00o8t90v62cxtaibrvv3",
+    });
+
+    expect(() =>
+      registry.createAgent({
+        displayName: "Broken remote",
+        instructions: "Roster display only.",
+        modelId: "qca:remote",
+        capabilityPacks: ["assistant"],
+        kind: "qca",
+      }),
+    ).toThrow();
+  });
+
+  test("refuses to make a remote Agent a conversation facade", () => {
+    const registry = createRegistry();
+    const { agent, connection } = createAgentAndConnection(registry);
+    const remote = registry.createAgent({
+      displayName: "Remote specialist",
+      instructions: "Roster display only.",
+      modelId: "qca:remote",
+      capabilityPacks: ["assistant"],
+      kind: "qca",
+      qcaAgentId: "agent_00o8tennlspa8gg24bn9",
+      qcaEnvironmentId: "env_00o8t90v62cxtaibrvv3",
+    });
+    registry.discover({
+      provider: "dingtalk",
+      connectionId: "c1",
+      conversationId: "g1",
+      conversationKind: "group",
+      displayName: "G",
+      seenAt: 1,
+    });
+
+    expect(() => registry.bindGroup("c1", "g1", remote.agentId, null)).toThrow(
+      /remote Agent/,
+    );
+    const installation = registry.bindGroup("c1", "g1", agent.agentId, null);
+    expect(() =>
+      registry.rebindInstallation(
+        installation.installationId,
+        remote.agentId,
+        installation.revision,
+      ),
+    ).toThrow(/remote Agent/);
+    expect(() =>
+      registry.configureConnection(
+        connection.connectionId,
+        {
+          defaultAgentId: remote.agentId,
+          streamingCardTemplateId: null,
+          streamingCardContentKey: "content",
+        },
+        connection.revision,
+      ),
+    ).toThrow(/remote Agent/);
+  });
+
+  test("refuses to convert a referenced Agent to remote until it is released", () => {
+    const registry = createRegistry();
+    const { agent, connection } = createAgentAndConnection(registry);
+    registry.discover({
+      provider: "dingtalk",
+      connectionId: "c1",
+      conversationId: "g1",
+      conversationKind: "group",
+      displayName: "G",
+      seenAt: 1,
+    });
+    const installation = registry.bindGroup("c1", "g1", agent.agentId, null);
+    const remotePatch = {
+      kind: "qca" as const,
+      qcaAgentId: "agent_00o8tennlspa8gg24bn9",
+      qcaEnvironmentId: "env_00o8t90v62cxtaibrvv3",
+    };
+
+    expect(() =>
+      registry.updateAgent(agent.agentId, agent.revision, remotePatch),
+    ).toThrow(/remote/);
+
+    registry.unbindInstallation(installation.installationId, installation.revision);
+    const configured = registry.configureConnection(
+      connection.connectionId,
+      {
+        defaultAgentId: agent.agentId,
+        streamingCardTemplateId: null,
+        streamingCardContentKey: "content",
+      },
+      connection.revision,
+    );
+    expect(() =>
+      registry.updateAgent(agent.agentId, agent.revision, remotePatch),
+    ).toThrow(/remote/);
+
+    registry.configureConnection(
+      connection.connectionId,
+      {
+        defaultAgentId: null,
+        streamingCardTemplateId: null,
+        streamingCardContentKey: "content",
+      },
+      configured.revision,
+    );
+    expect(
+      registry.updateAgent(agent.agentId, agent.revision, remotePatch),
+    ).toMatchObject({ kind: "qca", qcaAgentId: "agent_00o8tennlspa8gg24bn9" });
   });
 
   test("persists monotonic message effects and replacement candidates", () => {

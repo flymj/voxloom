@@ -774,7 +774,7 @@ test("coding task diagnostics report schema and stranded ids without task conten
 
     const result = inspectCodingTaskDiagnostics(value.paths, value.registry);
     expect(result.diagnostics).toMatchObject({
-      registrySchemaVersion: 28,
+      registrySchemaVersion: 29,
       workspaceSchemaVersions: [16],
       schedulesWithoutTasks: { count: 1, ids: ["orphan-global-task"] },
       tasksWithoutSchedules: {

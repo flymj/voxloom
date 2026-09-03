@@ -25,6 +25,7 @@ import {
 } from "../domain.ts";
 import type { CodingTaskMessageKind } from "../coding/task-model.ts";
 import { AnnouncementStore } from "../announcements/store.ts";
+import { assertConversationFacadeAgent } from "../qca/remote-agent.ts";
 import {
   executionNodeCreateSchema,
   routineCreateSchema,
@@ -41,7 +42,8 @@ import {
   type WorkspacePoolCreate,
 } from "../automation/model.ts";
 
-const SCHEMA_VERSION = 28;
+export const REGISTRY_SCHEMA_VERSION = 29;
+const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS schema_meta(
   singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -58,6 +60,9 @@ CREATE TABLE IF NOT EXISTS agents(
   knowloom_kb TEXT,
   knowloom_kbs TEXT NOT NULL DEFAULT '[]',
   dream_time TEXT,
+  kind TEXT NOT NULL DEFAULT 'local',
+  qca_agent_id TEXT NOT NULL DEFAULT '',
+  qca_environment_id TEXT NOT NULL DEFAULT '',
   enabled INTEGER NOT NULL,
   revision INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
@@ -75,6 +80,9 @@ CREATE TABLE IF NOT EXISTS agent_revisions(
   knowloom_kb TEXT,
   knowloom_kbs TEXT NOT NULL DEFAULT '[]',
   dream_time TEXT,
+  kind TEXT NOT NULL DEFAULT 'local',
+  qca_agent_id TEXT NOT NULL DEFAULT '',
+  qca_environment_id TEXT NOT NULL DEFAULT '',
   enabled INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
   PRIMARY KEY(agent_id, revision)
@@ -654,6 +662,9 @@ interface AgentRow {
   knowloom_kb: string | null;
   knowloom_kbs: string | null;
   dream_time: string | null;
+  kind: string;
+  qca_agent_id: string;
+  qca_environment_id: string;
   enabled: number;
   revision: number;
 }
@@ -957,6 +968,9 @@ function agentFromRow(row: AgentRow): AgentDefinition {
     limits: JSON.parse(row.limits_json),
     knowloomKbs: parsePersistedKnowloomKbs(row.knowloom_kbs, row.knowloom_kb),
     dreamTime: row.dream_time ?? null,
+    kind: row.kind,
+    qcaAgentId: row.qca_agent_id,
+    qcaEnvironmentId: row.qca_environment_id,
   });
   return {
     agentId: row.agent_id,
@@ -1809,6 +1823,14 @@ export class Registry {
           `);
           current = 28;
         }
+        if (current === 28) {
+          for (const table of ["agents", "agent_revisions"] as const) {
+            addColumnIfMissing(db, table, "kind", "TEXT NOT NULL DEFAULT 'local'");
+            addColumnIfMissing(db, table, "qca_agent_id", "TEXT NOT NULL DEFAULT ''");
+            addColumnIfMissing(db, table, "qca_environment_id", "TEXT NOT NULL DEFAULT ''");
+          }
+          current = 29;
+        }
         if (current !== version.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
         }
@@ -1847,7 +1869,7 @@ export class Registry {
     this.db.transaction(() => {
       this.db
         .query(
-          "INSERT INTO agents(agent_id,display_name,instructions,model_id,capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,1,1,?,?)",
+          "INSERT INTO agents(agent_id,display_name,instructions,model_id,capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,kind,qca_agent_id,qca_environment_id,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,1,1,?,?)",
         )
         .run(
           agentId,
@@ -1860,6 +1882,9 @@ export class Registry {
           parsed.knowloomKbs[0] ?? null,
           JSON.stringify(parsed.knowloomKbs),
           parsed.dreamTime,
+          parsed.kind,
+          parsed.qcaAgentId,
+          parsed.qcaEnvironmentId,
           now,
           now,
         );
@@ -1915,13 +1940,20 @@ export class Registry {
         knowloomKbs: nextKnowloomKbs(current.knowloomKbs, patch),
         dreamTime:
           patch.dreamTime === undefined ? current.dreamTime : patch.dreamTime,
+        kind: patch.kind ?? current.kind,
+        qcaAgentId: patch.qcaAgentId ?? current.qcaAgentId,
+        qcaEnvironmentId: patch.qcaEnvironmentId ?? current.qcaEnvironmentId,
       });
+      if (parsed.kind === "qca" && current.kind !== "qca") {
+        this.#assertAgentFrontsNoConversation(agentId);
+      }
       const now = Date.now();
       const changed = this.db
         .query(
           `UPDATE agents
            SET display_name=?,instructions=?,model_id=?,capability_packs=?,coding_execution_mode=?,limits_json=?,
-               knowloom_kb=?,knowloom_kbs=?,dream_time=?,revision=revision+1,updated_at=?
+               knowloom_kb=?,knowloom_kbs=?,dream_time=?,kind=?,qca_agent_id=?,qca_environment_id=?,
+               revision=revision+1,updated_at=?
            WHERE agent_id=? AND revision=?`,
         )
         .run(
@@ -1934,6 +1966,9 @@ export class Registry {
           parsed.knowloomKbs[0] ?? null,
           JSON.stringify(parsed.knowloomKbs),
           parsed.dreamTime,
+          parsed.kind,
+          parsed.qcaAgentId,
+          parsed.qcaEnvironmentId,
           now,
           agentId,
           expectedRevision,
@@ -1966,15 +2001,38 @@ export class Registry {
     }).immediate();
   }
 
+  #assertAgentFrontsNoConversation(agentId: string): void {
+    const installation = this.db
+      .query(
+        "SELECT COUNT(*) AS count FROM installations WHERE agent_id=? AND state IN ('active','paused')",
+      )
+      .get(agentId) as { count: number };
+    if (Number(installation.count) > 0) {
+      throw new Error(
+        `agent ${agentId} still fronts a conversation and cannot become a remote Agent`,
+      );
+    }
+    const connection = this.db
+      .query("SELECT COUNT(*) AS count FROM connections WHERE default_agent_id=?")
+      .get(agentId) as { count: number };
+    if (Number(connection.count) > 0) {
+      throw new Error(
+        `agent ${agentId} is a connection's default Agent and cannot become a remote Agent`,
+      );
+    }
+  }
+
   #recordCurrentAgentRevision(agentId: string, createdAt: number): void {
     this.db
       .query(
         `INSERT INTO agent_revisions(
            agent_id,revision,display_name,instructions,model_id,
-           capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,enabled,created_at
+           capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,
+           kind,qca_agent_id,qca_environment_id,enabled,created_at
          )
          SELECT agent_id,revision,display_name,instructions,model_id,
-                capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,enabled,?
+                capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,
+                kind,qca_agent_id,qca_environment_id,enabled,?
          FROM agents WHERE agent_id=?`,
       )
       .run(createdAt, agentId);
@@ -2973,6 +3031,7 @@ export class Registry {
         if (agent === null || !agent.enabled) {
           throw new Error("active default Agent not found");
         }
+        assertConversationFacadeAgent(agent, "a connection's default Agent");
       }
       const changed = this.db
         .query(
@@ -3171,6 +3230,7 @@ export class Registry {
       const discovery = this.getDiscovered(connectionId, conversationId);
       if (connection === null || !connection.enabled) throw new Error("active connection not found");
       if (agent === null || !agent.enabled) throw new Error("active Agent not found");
+      assertConversationFacadeAgent(agent, "a conversation binding");
       if (discovery === null) throw new Error("discovered conversation not found");
       const binding = this.#validateBinding(agentId, options);
       const existing = this.findInstallation(connection.provider, connectionId, conversationId);
@@ -3324,6 +3384,7 @@ export class Registry {
         throw new RevisionConflictError("binding revision conflict");
       }
       if (agent === null || !agent.enabled) throw new Error("active Agent not found");
+      assertConversationFacadeAgent(agent, "a conversation binding");
       const bindingInput: InstallationBindingOptions = {
         agentRevisionPolicy:
           options.agentRevisionPolicy ?? current.agentRevisionPolicy,

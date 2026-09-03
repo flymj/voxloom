@@ -91,6 +91,10 @@ function foldKnowloomInput(value: unknown): unknown {
   return record;
 }
 
+export const agentKindSchema = z.enum(["local", "qca"]);
+const QCA_AGENT_ID_PATTERN = /^agent_[A-Za-z0-9_-]{1,120}$/;
+const QCA_ENVIRONMENT_ID_PATTERN = /^env_[A-Za-z0-9_-]{1,120}$/;
+
 export const agentCreateObjectSchema = z
   .object({
     displayName: z.string().trim().min(1).max(120),
@@ -103,12 +107,52 @@ export const agentCreateObjectSchema = z
     // searches the same set of KBs.
     knowloomKbs: knowloomKbsSchema.default([]),
     dreamTime: dreamTimeSchema.nullable().default(null),
+    kind: agentKindSchema.default("local"),
+    qcaAgentId: z.string().trim().max(200).default(""),
+    qcaEnvironmentId: z.string().trim().max(200).default(""),
   })
   .strict();
 
+function validateAgentKindIdentity(
+  value: { kind: "local" | "qca"; qcaAgentId: string; qcaEnvironmentId: string },
+  ctx: z.RefinementCtx,
+): void {
+  if (value.kind === "qca") {
+    if (!QCA_AGENT_ID_PATTERN.test(value.qcaAgentId)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["qcaAgentId"],
+        message: "a qca Agent requires a qcaAgentId matching agent_*",
+      });
+    }
+    if (!QCA_ENVIRONMENT_ID_PATTERN.test(value.qcaEnvironmentId)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["qcaEnvironmentId"],
+        message: "a qca Agent requires a qcaEnvironmentId matching env_*",
+      });
+    }
+    return;
+  }
+  if (value.qcaAgentId !== "") {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["qcaAgentId"],
+      message: "a local Agent must not carry a qcaAgentId",
+    });
+  }
+  if (value.qcaEnvironmentId !== "") {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["qcaEnvironmentId"],
+      message: "a local Agent must not carry a qcaEnvironmentId",
+    });
+  }
+}
+
 export const agentCreateSchema = z.preprocess(
   foldKnowloomInput,
-  agentCreateObjectSchema,
+  agentCreateObjectSchema.superRefine(validateAgentKindIdentity),
 );
 
 export const channelEventSchema = z
@@ -132,6 +176,7 @@ export const channelEventSchema = z
   .strict();
 
 export type AgentCapability = z.infer<typeof agentCapabilitySchema>;
+export type AgentKind = z.infer<typeof agentKindSchema>;
 export type CodingExecutionMode = z.infer<typeof codingExecutionModeSchema>;
 export type AgentLimits = z.infer<typeof agentLimitsSchema>;
 export type AgentCreate = z.output<typeof agentCreateObjectSchema>;
