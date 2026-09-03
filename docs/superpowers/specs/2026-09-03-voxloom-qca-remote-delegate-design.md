@@ -328,6 +328,25 @@ guards apply:
 Existing tolerance for fenced and conversational model output (commit `28563c3`)
 covers the new route without change.
 
+### 7.1 Capability asymmetry the router must respect
+
+Commit `eb11421` gave both local executors a KnowLoom tool surface —
+`knowloomMcpUrl` is threaded into `src/runtime/runtime-host.ts` and
+`src/aerie/aerie-coding-runtime.ts`. A remote delegate has no equivalent: the
+probe in section 3.1 confirmed the environment runs with
+`allow_mcp_servers: false`, and VoxLoom does not manage remote environments.
+
+So delegation is not a neutral change of venue. It trades the team knowledge base
+for a cloud sandbox. A delegate can read the public web and run shell commands
+but cannot consult anything VoxLoom knows. A question answerable from the bound
+knowledge bases is answered better locally, and delegating it is a downgrade
+dressed as scale.
+
+The intake prompt must therefore describe a delegate as remote execution without
+access to team knowledge, not as a more capable assistant. When a request needs
+both bound knowledge and remote execution, the correct decision is the local
+route; splitting the work across both is fan-out and is out of scope.
+
 ## 8. Attribution and trace
 
 Both the storage for attribution and the storage for trace already exist. This
