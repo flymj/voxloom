@@ -1413,8 +1413,8 @@ async function deepCodingChecks(input: {
     runtimeAuthorityIsolation:
       assistantInputs.length === 1 &&
       JSON.stringify(assistantInputs[0]!.requestedCapabilities) ===
-        JSON.stringify(["read"]) &&
-      assistantInputs[0]!.repositoryRoot === undefined &&
+        JSON.stringify(["read", "write"]) &&
+      assistantInputs[0]!.repositoryRoot === codingWorkspaceA.rootPath &&
       codingInputs.length === 1 &&
       codingInputs[0]!.repositoryRoot === codingWorkspaceA.rootPath &&
       taskB.authoritySnapshot.capabilities[0] === "coding" &&
