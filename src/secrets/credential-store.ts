@@ -238,6 +238,7 @@ export class CredentialStore {
       ...Object.values(this.read().values).map((item) => item.value.trim()),
       readInjectedDingTalkSecret() ?? "",
       readInjectedFeishuSecret() ?? "",
+      readInjectedQcaPat() ?? "",
     ].filter(Boolean))];
   }
 }
@@ -249,6 +250,13 @@ export function readInjectedDingTalkSecret(): string | null {
 
 export function readInjectedFeishuSecret(): string | null {
   const value = process.env.VOXLOOM_FEISHU_CLIENT_SECRET?.trim();
+  return value ? value : null;
+}
+
+export function readInjectedQcaPat(
+  environment: Readonly<Record<string, string | undefined>> = process.env,
+): string | null {
+  const value = environment.VOXLOOM_QCA_PAT?.trim();
   return value ? value : null;
 }
 

@@ -13,6 +13,7 @@ export interface VoxLoomPaths {
   codingExecutor: "aerie" | "runtime";
   aerieBinary: string;
   aerieDataDir: string;
+  qcaEndpoint: string;
 }
 
 export function resolvePaths(
@@ -29,6 +30,11 @@ export function resolvePaths(
   }
   const aerieBinary = environment.VOXLOOM_AERIE_BINARY?.trim() || "aerie";
   const configuredAerieData = environment.VOXLOOM_AERIE_DATA_DIR?.trim() || join(root, "aerie");
+  const rawQcaEndpoint = environment.VOXLOOM_QCA_ENDPOINT?.trim() ?? "";
+  if (rawQcaEndpoint !== "" && !rawQcaEndpoint.startsWith("https://")) {
+    throw new Error("VOXLOOM_QCA_ENDPOINT must be an https URL");
+  }
+  const qcaEndpoint = rawQcaEndpoint.replace(/\/+$/u, "");
   return {
     root,
     registryDb: join(root, "registry.sqlite"),
@@ -43,5 +49,6 @@ export function resolvePaths(
     aerieDataDir: isAbsolute(configuredAerieData)
       ? resolve(configuredAerieData)
       : resolve(root, configuredAerieData),
+    qcaEndpoint,
   };
 }
