@@ -15,13 +15,25 @@ remote agent to point at.
 ## Prerequisites
 
 1. `VOXLOOM_QCA_ENDPOINT` set to an https URL and `VOXLOOM_QCA_PAT` set to a
-   personal access token that can reach it. `bun run start` with
-   `voxloom doctor` green on the QCA section confirms both.
-2. A remote Agent registered in VoxLoom with `qcaAgentId` and
-   `qcaEnvironmentId` filled in, and enabled for the `coding` capability pack.
-3. One real message sent to a facade Agent in a group the installation serves,
-   routed to that remote delegate, and allowed to finish. Wait for the group to
-   receive the completion reply before running the gate.
+   personal access token that can reach it. `bun run start doctor` green on the
+   QCA section confirms both.
+2. A remote Agent registered in VoxLoom with `kind: "qca"` and `qcaAgentId` /
+   `qcaEnvironmentId` filled in, and enabled. The roster that offers delegates to
+   the routing model — `buildRemoteDelegateRoster` in `src/qca/delegate-roster.ts`
+   — filters on `enabled && kind === "qca"` alone, so no capability pack is
+   required of it. `capabilityPacks` still cannot be empty, since
+   `agentCapabilitiesSchema` in `src/domain.ts` wants one or two entries. The
+   `coding` pack that actually gates delegation belongs to the **facade**:
+   `IntakeRouter` returns an inline answer before the model is called when the
+   facade has `assistant` but not `coding`, and `admitDelegated` in
+   `src/coding/task-service.ts` throws "Agent does not grant coding capability"
+   for a facade without it.
+3. One real message sent to a facade Agent in a group or direct conversation the
+   installation serves, routed to that remote delegate, and allowed to finish.
+   Wait for the conversation to receive the completion reply before running the
+   gate. Both kinds qualify — anything else trips "coding task source
+   conversation is unsupported" in `src/dispatch/intake-router.ts` — and the
+   workbench provider always reports `direct`.
 
 ## Running it
 
