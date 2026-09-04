@@ -332,6 +332,29 @@ function failingTurnClient(
   };
 }
 
+// The complementary case: a turn that ends cleanly but never answers. The
+// executor's recovery at src/qca/qca-task-executor.ts:179-184 re-lists events
+// when idle lands with an empty answer, so this client returns an empty page
+// too — what reaches #outcome is status "completed" with resultText "".
+function silentIdleTurnClient(
+  value: ReturnType<typeof fixture>,
+): QcaSessionClientPort {
+  return {
+    ...completedTurnClient(value),
+    async *streamTurnEvents(): AsyncGenerator<
+      QcaSessionEvent,
+      QcaTurnEndEventType | undefined
+    > {
+      yield {
+        id: "evt_0001",
+        type: "session.status_idle",
+        processedAt: "2026-09-04T10:00:00.000Z",
+      };
+      return "session.status_idle";
+    },
+  };
+}
+
 async function runDelegatedTurn(input: {
   value: ReturnType<typeof fixture>;
   taskId: string;
@@ -464,6 +487,52 @@ test("does not claim the delegate replied when the delegated turn fails", async 
   // when it did not. Both families have to agree, because whichever lands
   // first is what the channel sends. The emptiness guards keep the loops below
   // from passing by asserting nothing.
+  const attemptId = store.getLogicalCodingTask(record.taskId)!.latestAttemptId;
+  const deliveries = store.listCodingTaskDeliveries(attemptId);
+  expect(deliveries.length).toBeGreaterThan(0);
+  for (const delivery of deliveries) {
+    expect(delivery.content).not.toContain("执行并回复");
+  }
+
+  const effects = store.listCodingTaskMessageEffects(record.taskId);
+  expect(effects.length).toBeGreaterThan(0);
+  for (const effect of effects) {
+    expect(effect.content).not.toContain("执行并回复");
+  }
+});
+
+test("does not claim the delegate replied when it completed without answering", async () => {
+  const value = fixture("qca-group-empty-answer");
+  const service = new CodingTaskService(value.registry, value.workspaces);
+  const record = service.admitDelegated({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.facade,
+    delegate: value.delegate,
+    acknowledgement: "好，我交给远端专家处理：核对许可证。",
+    admittedAt: Date.now(),
+  });
+
+  await runDelegatedTurn({
+    value,
+    taskId: record.taskId,
+    client: silentIdleTurnClient(value),
+  });
+
+  const store = value.workspaces.open(value.installation);
+  const finished = store.getCodingTask(record.taskId)!;
+  // QcaTaskExecutor reports a silent idle turn as "completed", so the
+  // failing-turn test above never reaches this path.
+  expect(finished.status).toBe("completed");
+  expect(finished.resultText).toBe("");
+
+  // Both families are checked because they disagree about this outcome. The
+  // durable one runs it through reduceCodingExecutorObservation, which maps an
+  // empty resultText to "failed" and so never signs. The legacy record is
+  // persisted as "completed" — the emptiness guard at
+  // task-execution-coordinator.ts:367-370 covers only "partial" — so keying the
+  // signature on status claims a reply over a body that fell back to the
+  // requester's own question.
   const attemptId = store.getLogicalCodingTask(record.taskId)!.latestAttemptId;
   const deliveries = store.listCodingTaskDeliveries(attemptId);
   expect(deliveries.length).toBeGreaterThan(0);

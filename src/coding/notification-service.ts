@@ -1377,15 +1377,25 @@ function directCompletionBody(task: CodingTaskRecord): string {
     : `你发起的编程任务没有顺利完成。\n\n${summary}\n\n集成状态：${integration}`;
 }
 
+// `task.status === "completed"` is not sufficient here. The coordinator's
+// emptiness guard (task-execution-coordinator.ts:367-370) covers only a
+// `partial` outcome, so a legacy record can be persisted as completed with an
+// empty resultText — a remote agent that went idle without answering. The
+// durable family cannot: its terminalStatus is the reducer's status, which
+// maps an empty result to failed.
+function delegateAnswered(task: CodingTaskRecord): boolean {
+  return task.status === "completed" && task.resultText.trim() !== "";
+}
+
 function groupCompletionContent(task: CodingTaskRecord): string {
   return `${groupCompletionBody(task)}${
-    delegateSignature(task.delegate, task.status === "completed")
+    delegateSignature(task.delegate, delegateAnswered(task))
   }`;
 }
 
 function directCompletionContent(task: CodingTaskRecord): string {
   return `${directCompletionBody(task)}${
-    delegateSignature(task.delegate, task.status === "completed")
+    delegateSignature(task.delegate, delegateAnswered(task))
   }`;
 }
 
