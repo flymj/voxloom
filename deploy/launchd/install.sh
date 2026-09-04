@@ -19,6 +19,12 @@
 #   VOXLOOM_CONSOLE_PORT   47821
 #   VOXLOOM_CONSOLE_HOST   (empty = loopback default)
 #   VOXLOOM_AERIE_BINARY   (auto-detected from PATH when possible)
+#   VOXLOOM_QCA_ENDPOINT   (empty = QCA stays unused; usually already exported by
+#                          the shell profile, so run this from an interactive shell)
+#
+# There is deliberately no VOXLOOM_QCA_PAT override. The plists are mode 644, so
+# the token is read at exec time from the mode 600 $VOXLOOM_DATA_DIR/qca-pat by
+# load-qca-env.sh instead of being baked into anything world-readable.
 
 set -euo pipefail
 
@@ -32,6 +38,7 @@ CONSOLE_PORT="${VOXLOOM_CONSOLE_PORT:-47821}"
 CONSOLE_HOST="${VOXLOOM_CONSOLE_HOST:-}"
 AGENT_PATH="${VOXLOOM_AGENT_PATH:-$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin}"
 AERIE_BIN="${VOXLOOM_AERIE_BINARY:-}"
+QCA_ENDPOINT="${VOXLOOM_QCA_ENDPOINT:-}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 DOMAIN="gui/$(id -u)"
@@ -39,6 +46,7 @@ LAUNCH_AGENTS_DIR="$HOME/Library/LaunchAgents"
 SERVE_LABEL="com.voxloom.serve"
 CONSOLE_LABEL="com.voxloom.console"
 WAIT_SCRIPT="$SCRIPT_DIR/wait-then-exec.sh"
+QCA_ENV_SCRIPT="$SCRIPT_DIR/load-qca-env.sh"
 
 if [[ -z "$AERIE_BIN" ]]; then
   AERIE_BIN="$(PATH="$AGENT_PATH:$PATH" command -v aerie 2>/dev/null || true)"
@@ -89,6 +97,7 @@ $(xml_strings "${args[@]}")
         <key>VOXLOOM_CODING_EXECUTOR</key>
         <string>aerie</string>
 $( [[ -n "$AERIE_BIN" ]] && printf '        <key>VOXLOOM_AERIE_BINARY</key>\n        <string>%s</string>\n' "$(xml_escape "$AERIE_BIN")" )
+$( [[ -n "$QCA_ENDPOINT" ]] && printf '        <key>VOXLOOM_QCA_ENDPOINT</key>\n        <string>%s</string>\n' "$(xml_escape "$QCA_ENDPOINT")" )
     </dict>
     <key>WorkingDirectory</key>
     <string>$(xml_escape "$HOME")</string>
@@ -128,11 +137,13 @@ install_agents() {
   touch "$LOG_DIR/serve.out.log" "$LOG_DIR/serve.err.log" \
         "$LOG_DIR/console.out.log" "$LOG_DIR/console.err.log"
   chmod 600 "$LOG_DIR"/*.log
-  chmod 700 "$WAIT_SCRIPT"
+  chmod 700 "$WAIT_SCRIPT" "$QCA_ENV_SCRIPT"
 
   local serve_args=() console_args=()
   while IFS= read -r line; do serve_args+=("$line"); done < <(serve_command_args)
-  console_args=(/bin/bash "$WAIT_SCRIPT" "http://127.0.0.1:${WORKBENCH_PORT}/" \
+  serve_args=(/bin/bash "$QCA_ENV_SCRIPT" "$DATA_DIR" "${serve_args[@]}")
+  console_args=(/bin/bash "$QCA_ENV_SCRIPT" "$DATA_DIR" /bin/bash "$WAIT_SCRIPT" \
+    "http://127.0.0.1:${WORKBENCH_PORT}/" \
     "$VOXLOOM_BIN" --data-dir "$DATA_DIR" console --port "$CONSOLE_PORT")
   if [[ -n "$CONSOLE_HOST" ]]; then
     console_args+=(--host "$CONSOLE_HOST")
