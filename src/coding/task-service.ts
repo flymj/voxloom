@@ -12,7 +12,11 @@ import type {
   InboxRecord,
 } from "../storage/registry.ts";
 import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
-import type { CodingTaskBrief, CodingTaskRecord } from "./task-model.ts";
+import type {
+  CodingTaskBrief,
+  CodingTaskDelegate,
+  CodingTaskRecord,
+} from "./task-model.ts";
 import {
   attemptId,
   createCodingTaskResult,
@@ -441,6 +445,198 @@ export class CodingTaskService {
     return record;
   }
 
+  admitDelegated(input: {
+    installation: ConversationInstallation;
+    inbox: InboxRecord;
+    agent: AgentDefinition;
+    delegate: CodingTaskDelegate;
+    brief?: CodingTaskBrief;
+    acknowledgement?: string;
+    scheduleClaim?: {
+      owner: string;
+      now: number;
+      leaseMs: number;
+      maxConcurrentTasks: number | null;
+    };
+    admittedAt: number;
+  }): CodingTaskRecord {
+    const { installation, inbox, agent, delegate, admittedAt } = input;
+    if (!Number.isSafeInteger(admittedAt) || admittedAt < 0) {
+      throw new Error("coding task admission time is invalid");
+    }
+    if (
+      installation.state !== "active" ||
+      !installation.enabled ||
+      installation.agentId !== agent.agentId ||
+      inbox.event.connectionId !== installation.connectionId ||
+      inbox.event.conversationId !== installation.conversationId ||
+      (inbox.event.conversationKind !== "group" &&
+        inbox.event.conversationKind !== "direct")
+    ) {
+      throw new Error("coding task admission does not match its installation");
+    }
+    if (!agent.enabled || !agent.capabilityPacks.includes("coding")) {
+      throw new Error("Agent does not grant coding capability");
+    }
+    if (delegate.qcaSessionId !== "") {
+      throw new Error("delegated admission requires an unbound qca session");
+    }
+    if (
+      !Number.isSafeInteger(delegate.qcaAgentVersion) ||
+      delegate.qcaAgentVersion < 1
+    ) {
+      throw new Error("delegated admission requires a pinned qca agent version");
+    }
+    const taskId = codingTaskIdForInbox(inbox.inboxId);
+    const store = this.workspaces.open(installation);
+    const existing = store.getCodingTask(taskId);
+    if (existing !== null) {
+      this.#admitSchedule(
+        taskId,
+        installation.installationId,
+        existing.admittedAt,
+        input.scheduleClaim,
+      );
+      if (
+        existing.messageProtocolVersion === 2 &&
+        input.acknowledgement !== undefined
+      ) {
+        this.#ensureAcceptance(
+          store,
+          existing,
+          input.acknowledgement,
+          existing.admittedAt,
+        );
+      }
+      this.#reconcileAttemptOutbox(installation, admittedAt);
+      return existing;
+    }
+    const agentSnapshot = {
+      displayName: agent.displayName,
+      instructions: agent.instructions,
+      modelId: agent.modelId,
+      capabilityPacks: [...agent.capabilityPacks],
+      codingExecutionMode: agent.codingExecutionMode,
+      limits: { ...agent.limits },
+    };
+    const authoritySnapshot = {
+      capabilities: ["coding"] as ["coding"],
+      // A remote delegate carries no repository, so nothing local is writable
+      // and no local knowledge bundle reaches the remote environment.
+      requiresWrite: false,
+      limits: { ...agent.limits },
+      toolCatalogDigest: sha256Text(canonicalJson(["qca.session.v1"])),
+      knowledgeRevisions: [],
+    };
+    const taskBrief = input.brief ?? {
+      schemaVersion: "voxloom.coding-task-brief.v1" as const,
+      intention: "",
+      steps: [],
+      deliverables: [],
+      source: "fallback" as const,
+    };
+    const publicPolicy = new PublicPathPolicy({
+      roots: [],
+      knownSecrets: this.executor.knownSecrets?.() ?? [],
+    });
+    const publicProjection = {
+      schemaVersion: "voxloom.coding-public-projection.v1" as const,
+      intention: publicPolicy.sanitize(taskBrief.intention).slice(0, 2_000),
+      status: "queued" as const,
+      summary: publicPolicy.sanitize(inbox.event.text).slice(0, 2_000),
+      resumable: false,
+    };
+    const pending: CodingTaskRecord = {
+      taskId,
+      installationId: installation.installationId,
+      sourceInboxId: inbox.inboxId,
+      connectionId: installation.connectionId,
+      conversationId: installation.conversationId,
+      conversationKind: inbox.event.conversationKind,
+      actorId: inbox.event.senderId,
+      actorDisplayName: inbox.event.senderDisplayName,
+      request: inbox.event.text,
+      requestDigest: sha256Text(inbox.event.text),
+      agentId: agent.agentId,
+      agentRevision: agent.revision,
+      agentSnapshot,
+      agentSnapshotDigest: canonicalDigest(agentSnapshot),
+      codingWorkspaceId: "",
+      codingWorkspaceRevision: 0,
+      codingWorkspaceRootDigest: "",
+      authoritySnapshot,
+      executionMode: "background",
+      taskBrief,
+      taskBriefDigest:
+        taskBrief.intention === "" ? "" : canonicalDigest(taskBrief),
+      messageProtocolVersion:
+        input.acknowledgement === undefined ? 1 : 2,
+      completionDelivery: "proactive_required",
+      status: "queued",
+      executorKind: "qca",
+      executorIdentity: "qca",
+      delegate: { ...delegate },
+      attemptCount: 0,
+      revision: 1,
+      runtimeSessionId: "",
+      parentRuntimeRunId: "",
+      resumeId: "",
+      childRuntimeRunIds: [],
+      integrationState: "pending",
+      resultText: "",
+      errorText: "",
+      notificationState: "pending",
+      publicProjection,
+      publicProjectionDigest: canonicalDigest(publicProjection),
+      admittedAt,
+      startedAt: null,
+      completedAt: null,
+      updatedAt: admittedAt,
+    };
+    const acceptanceEffect = input.acknowledgement === undefined
+      ? undefined
+      : {
+          taskId,
+          kind: "acceptance" as const,
+          state: "pending" as const,
+          attemptCount: 0,
+          content: publicPolicy.sanitize(input.acknowledgement),
+          providerReceipt: "",
+          lastError: "",
+          revision: 1,
+          updatedAt: admittedAt,
+        };
+    const record = store.createCodingTask(pending, acceptanceEffect);
+    const attemptAdmission = this.#buildInitialAttemptAdmission({
+      store,
+      record,
+      codingWorkspace: { displayName: "" },
+      publicPolicy,
+      acknowledgement: input.acknowledgement ?? "收到，任务已受理。",
+      referenceResultIds: [],
+      admittedAt,
+    });
+    store.admitCodingTaskAttempt({
+      ...attemptAdmission,
+      scheduleAvailableAt: admittedAt,
+    });
+    this.#reconcileAttemptOutbox(installation, admittedAt);
+    retainCodingTaskContext(store, record, "accepted", admittedAt);
+    this.#admitSchedule(
+      taskId,
+      installation.installationId,
+      admittedAt,
+      input.scheduleClaim,
+    );
+    if (
+      record.messageProtocolVersion === 2 &&
+      input.acknowledgement !== undefined
+    ) {
+      this.#ensureAcceptance(store, record, input.acknowledgement, admittedAt);
+    }
+    return record;
+  }
+
   admitForIntake(input: {
     installation: ConversationInstallation;
     inbox: InboxRecord;
@@ -553,7 +749,7 @@ export class CodingTaskService {
   #buildInitialAttemptAdmission(input: {
     store: ReturnType<WorkspaceManager["open"]>;
     record: CodingTaskRecord;
-    codingWorkspace: CodingWorkspaceDefinition;
+    codingWorkspace: Pick<CodingWorkspaceDefinition, "displayName">;
     publicPolicy: PublicPathPolicy;
     acknowledgement: string;
     referenceResultIds: string[];

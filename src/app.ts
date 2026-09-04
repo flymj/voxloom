@@ -28,7 +28,13 @@ import { AerieCodingRuntime } from "./aerie/aerie-coding-runtime.ts";
 import { AerieExecutionLease } from "./aerie/execution-lease.ts";
 import { BunAerieProcessPort } from "./aerie/process-port.ts";
 import { inspectAerieReadiness } from "./aerie/readiness.ts";
-import { CredentialStore } from "./secrets/credential-store.ts";
+import { FetchQcaHttpPort } from "./qca/http-port.ts";
+import { QcaClient } from "./qca/qca-client.ts";
+import { QcaTaskExecutor } from "./qca/qca-task-executor.ts";
+import {
+  CredentialStore,
+  readInjectedQcaPat,
+} from "./secrets/credential-store.ts";
 import { Registry } from "./storage/registry.ts";
 import { WorkspaceManager } from "./workspaces/workspace-manager.ts";
 import { DynamicKnowledgeService } from "./knowledge/dynamic-service.ts";
@@ -483,11 +489,26 @@ export class AppHost {
             }),
             knownSecrets,
           });
+      const qcaPat = readInjectedQcaPat() ?? "";
+      const qcaExecutor = paths.qcaEndpoint !== "" && qcaPat.trim() !== ""
+        ? new QcaTaskExecutor({
+            workspaces,
+            client: new QcaClient({
+              port: new FetchQcaHttpPort({
+                endpoint: paths.qcaEndpoint,
+                token: qcaPat,
+              }),
+            }),
+          })
+        : null;
       const codingExecutor = new CodingTaskExecutorRouter({
         runtime: { identity: "runtime", executor: runtimeExecutor },
         ...(aerieExecutor === null
           ? {}
           : { aerie: { identity: aerieIdentity, executor: aerieExecutor } }),
+        ...(qcaExecutor === null
+          ? {}
+          : { qca: { identity: "qca", executor: qcaExecutor } }),
       });
       const settings = readSettings(paths);
       dispatcher = new Dispatcher({

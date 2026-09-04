@@ -1,0 +1,285 @@
+// Delegated (qca) admission: no coding workspace, a frozen delegate, read-only
+// authority — the shape QcaTaskExecutor expects to find in the store.
+import { afterEach, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { CodingTaskService } from "../src/coding/task-service.ts";
+import type { CodingTaskDelegate } from "../src/coding/task-model.ts";
+import { CodingTaskScheduler } from "../src/coding/task-scheduler.ts";
+import { CodingTaskExecutorRouter } from "../src/coding/executor-router.ts";
+import {
+  QcaTaskExecutor,
+  type QcaSessionClientPort,
+} from "../src/qca/qca-task-executor.ts";
+import type {
+  QcaSessionEvent,
+  QcaTurnEndEventType,
+} from "../src/qca/wire.ts";
+import { Registry } from "../src/storage/registry.ts";
+import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
+
+const roots: string[] = [];
+const registries: Registry[] = [];
+const managers: WorkspaceManager[] = [];
+
+afterEach(() => {
+  for (const manager of managers.splice(0)) manager.close();
+  for (const registry of registries.splice(0)) registry.close();
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+function fixture(conversationId: string) {
+  const root = mkdtempSync(join(tmpdir(), "voxloom-coding-delegated-"));
+  roots.push(root);
+  const registry = Registry.open(join(root, "registry.sqlite"));
+  const workspaces = new WorkspaceManager(join(root, "workspaces"));
+  registries.push(registry);
+  managers.push(workspaces);
+  const facade = registry.createAgent({
+    displayName: "Facade",
+    instructions: "Delegate remote questions.",
+    modelId: "fixture:model",
+    capabilityPacks: ["assistant", "coding"],
+    limits: {
+      maxConcurrentTasks: null,
+      maxChildAgentsPerTask: 5,
+      maxTaskRuntimeSeconds: 600,
+      maxChildRuntimeSeconds: 180,
+      maxToolCallsPerTask: 200,
+    },
+  });
+  const remote = registry.createAgent({
+    displayName: "远端专家",
+    instructions: "Remote QCA expert.",
+    modelId: "fixture:model",
+    capabilityPacks: ["assistant", "coding"],
+    kind: "qca",
+    qcaAgentId: "agent_00o8tennlspa8gg24bn9",
+    qcaEnvironmentId: "env_00o8t90v62cxtaibrvv3",
+    limits: {
+      maxConcurrentTasks: null,
+      maxChildAgentsPerTask: null,
+      maxTaskRuntimeSeconds: null,
+      maxChildRuntimeSeconds: null,
+      maxToolCallsPerTask: null,
+    },
+  });
+  registry.createConnection({
+    connectionId: "c1",
+    displayName: "DingTalk",
+    clientId: `app-${crypto.randomUUID()}`,
+    robotCode: "robot",
+    secretRef: "dingtalk/c1",
+    secretGeneration: 1,
+  });
+  registry.discover({
+    provider: "dingtalk",
+    connectionId: "c1",
+    conversationId,
+    conversationKind: "group",
+    displayName: conversationId,
+    seenAt: 1,
+  });
+  // Deliberately no coding workspace: a delegated task carries no repository.
+  const installation = registry.bindGroup("c1", conversationId, facade.agentId, null);
+  const accepted = registry.acceptEvent({
+    provider: "dingtalk",
+    connectionId: "c1",
+    transportEventId: `event-${conversationId}`,
+    conversationId,
+    conversationKind: "group",
+    conversationTitle: conversationId,
+    senderId: `staff-${conversationId}`,
+    senderDisplayName: `User ${conversationId}`,
+    mentioned: true,
+    messageType: "text",
+    text: `请远端专家总结 ${conversationId} 的现状`,
+    occurredAt: 10,
+    receivedAt: 11,
+  });
+  const delegate: CodingTaskDelegate = {
+    agentId: remote.agentId,
+    displayName: remote.displayName,
+    agentRevision: remote.revision,
+    qcaAgentId: remote.qcaAgentId,
+    qcaAgentVersion: 5,
+    qcaEnvironmentId: remote.qcaEnvironmentId,
+    qcaSessionId: "",
+  };
+  return {
+    registry,
+    workspaces,
+    facade,
+    installation,
+    inbox: registry.getInbox(accepted.inboxId)!,
+    delegate,
+  };
+}
+
+test("admits a delegated task with no workspace and a frozen delegate", () => {
+  const value = fixture("qca-group-a");
+  const service = new CodingTaskService(value.registry, value.workspaces);
+
+  const record = service.admitDelegated({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.facade,
+    delegate: value.delegate,
+    admittedAt: 100,
+  });
+
+  expect(record.executorKind).toBe("qca");
+  expect(record.executorIdentity).toBe("qca");
+  expect(record.delegate).toEqual(value.delegate);
+  expect(record.codingWorkspaceId).toBe("");
+  expect(record.codingWorkspaceRevision).toBe(0);
+  expect(record.codingWorkspaceRootDigest).toBe("");
+  expect(record.authoritySnapshot.requiresWrite).toBe(false);
+  expect(record.status).toBe("queued");
+
+  const store = value.workspaces.open(value.installation);
+  const logical = store.getLogicalCodingTask(record.taskId);
+  expect(logical).not.toBeNull();
+  const attempt = store.getCodingTaskAttempt(logical!.latestAttemptId);
+  expect(attempt?.executorKind).toBe("qca");
+  expect(value.registry.getCodingTaskSchedule(record.taskId)).not.toBeNull();
+
+  const replay = service.admitDelegated({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.facade,
+    delegate: value.delegate,
+    admittedAt: 200,
+  });
+  expect(replay.taskId).toBe(record.taskId);
+  expect(replay.admittedAt).toBe(100);
+});
+
+test("rejects a bound or unversioned delegate at admission", () => {
+  const value = fixture("qca-group-b");
+  const service = new CodingTaskService(value.registry, value.workspaces);
+
+  expect(() =>
+    service.admitDelegated({
+      installation: value.installation,
+      inbox: value.inbox,
+      agent: value.facade,
+      delegate: { ...value.delegate, qcaSessionId: "sess_already_bound" },
+      admittedAt: 100,
+    })
+  ).toThrow(/session/);
+  expect(() =>
+    service.admitDelegated({
+      installation: value.installation,
+      inbox: value.inbox,
+      agent: value.facade,
+      delegate: { ...value.delegate, qcaAgentVersion: 0 },
+      admittedAt: 100,
+    })
+  ).toThrow(/version/);
+});
+
+async function waitUntil(predicate: () => boolean): Promise<void> {
+  for (let attempt = 0; attempt < 400; attempt += 1) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  throw new Error("timed out waiting for the delegated task to finish");
+}
+
+test("runs a delegated task end to end through the scheduler", async () => {
+  const value = fixture("qca-group-c");
+  const service = new CodingTaskService(value.registry, value.workspaces);
+  const record = service.admitDelegated({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.facade,
+    delegate: value.delegate,
+    admittedAt: Date.now(),
+  });
+
+  let released: (() => void) | null = null;
+  const turnGate = new Promise<void>((resolve) => {
+    released = resolve;
+  });
+  const client: QcaSessionClientPort = {
+    async createSession() {
+      return {
+        id: "sess_00oavddqqlxq8xzqrxqx",
+        status: "running",
+        environmentId: value.delegate.qcaEnvironmentId,
+        agent: {
+          id: value.delegate.qcaAgentId,
+          version: value.delegate.qcaAgentVersion,
+        },
+      };
+    },
+    async sendUserMessage() {
+      released?.();
+    },
+    async listEvents() {
+      return [];
+    },
+    async cancelSession() {},
+    async *streamTurnEvents(): AsyncGenerator<
+      QcaSessionEvent,
+      QcaTurnEndEventType | undefined
+    > {
+      await turnGate;
+      yield {
+        id: "evt_0001",
+        type: "agent.message",
+        processedAt: "2026-09-04T10:00:00.000Z",
+        payload: { content: [{ type: "text", text: "远端答案：链路贯通。" }] },
+      };
+      yield {
+        id: "evt_0002",
+        type: "session.status_idle",
+        processedAt: "2026-09-04T10:00:01.000Z",
+      };
+      return "session.status_idle";
+    },
+  };
+  const router = new CodingTaskExecutorRouter({
+    runtime: {
+      identity: "runtime",
+      executor: {
+        execute: async () => {
+          throw new Error("runtime executor must not run a qca task");
+        },
+      },
+    },
+    qca: {
+      identity: "qca",
+      executor: new QcaTaskExecutor({
+        workspaces: value.workspaces,
+        client,
+        pollMs: 5,
+      }),
+    },
+  });
+  const scheduler = new CodingTaskScheduler({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    executor: router,
+    workerId: "test-worker",
+    leaseMs: 10_000,
+    pollMs: 5,
+  });
+
+  const store = value.workspaces.open(value.installation);
+  await scheduler.tick();
+  await waitUntil(() => {
+    const current = store.getCodingTask(record.taskId);
+    return current !== null &&
+      ["completed", "failed", "cancelled"].includes(current.status);
+  });
+  await scheduler.stop();
+
+  const finished = store.getCodingTask(record.taskId)!;
+  expect(finished.status).toBe("completed");
+  expect(finished.resultText).toBe("远端答案：链路贯通。");
+  expect(finished.delegate!.qcaSessionId).toBe("sess_00oavddqqlxq8xzqrxqx");
+});
