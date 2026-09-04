@@ -78,6 +78,22 @@ const codingTaskDecisionV2Schema = z
   })
   .strict();
 
+const remoteDelegateDecisionV2Schema = z
+  .object({
+    schemaVersion: z.literal("voxloom.intake-decision.v2"),
+    status: z.literal("ready"),
+    route: z.literal("remote_delegate"),
+    confidence: z.number().min(0).max(1),
+    // Carried so a model that copies the coding_task shape still parses. The
+    // router ignores the value: admitDelegated records requiresWrite false
+    // because a remote delegate has no repository to write to.
+    requiresWrite: z.boolean(),
+    delegateAgentId: boundedText(200),
+    brief: codingTaskBriefV2Schema,
+    source: z.literal("model"),
+  })
+  .strict();
+
 const clarificationDecisionV1Schema = z
   .object({
     schemaVersion: z.literal("voxloom.intake-decision.v1"),
@@ -97,6 +113,7 @@ const unifiedIntakeDecisionSchema = z.union([
   clarificationDecisionV1Schema,
   syncAnswerDecisionV2Schema,
   codingTaskDecisionV2Schema,
+  remoteDelegateDecisionV2Schema,
   clarificationDecisionV2Schema,
 ]);
 
@@ -237,6 +254,10 @@ export function effectiveIntakeHandling(
 ): EffectiveIntakeHandling {
   if (decision.status === "clarification_required") return "clarification";
   if (decision.route === "sync_answer") return "sync_answer";
+  // A delegation always runs in the background on the platform. Reading the
+  // facade's own codingExecutionMode here would report foreground_coding for a
+  // route that has no foreground path.
+  if (decision.route === "remote_delegate") return "async_coding";
   return codingExecutionMode === "background"
     ? "async_coding"
     : "foreground_coding";

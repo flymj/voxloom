@@ -170,4 +170,61 @@ describe("unified intake model", () => {
     expect(effectiveIntakeHandling(parsedCoding, "foreground")).toBe("foreground_coding");
     expect(effectiveIntakeHandling(clarification, "foreground")).toBe("clarification");
   });
+
+  const remoteDelegateDecision = {
+    schemaVersion: "voxloom.intake-decision.v2",
+    status: "ready",
+    route: "remote_delegate",
+    confidence: 0.94,
+    requiresWrite: false,
+    delegateAgentId: "3f2b1c9d-6a4e-4b7f-9c1a-8d5e2f0b7a63",
+    brief: codingDecision.brief,
+    source: "model",
+  } as const;
+
+  test("parses a remote_delegate decision from clean, fenced, and chatty output", () => {
+    const expected = {
+      route: "remote_delegate",
+      delegateAgentId: "3f2b1c9d-6a4e-4b7f-9c1a-8d5e2f0b7a63",
+    };
+    expect(parseUnifiedIntakeDecision(remoteDelegateDecision)).toMatchObject(expected);
+    expect(parseUnifiedIntakeDecision(
+      "```json\n" + JSON.stringify(remoteDelegateDecision) + "\n```",
+    )).toMatchObject(expected);
+    expect(parseUnifiedIntakeDecision(
+      `我判断这件事应该交给远端执行者。${JSON.stringify(remoteDelegateDecision)} 以上就是我的判断。`,
+    )).toMatchObject(expected);
+  });
+
+  test("keeps requiresWrite on a remote_delegate decision so a model copying the coding_task shape still parses", () => {
+    expect(parseUnifiedIntakeDecision({
+      ...remoteDelegateDecision,
+      requiresWrite: true,
+    })).toMatchObject({ route: "remote_delegate", requiresWrite: true });
+  });
+
+  test("rejects a v1 remote_delegate decision because the route has no v1 history", () => {
+    expect(() => parseUnifiedIntakeDecision({
+      ...remoteDelegateDecision,
+      schemaVersion: "voxloom.intake-decision.v1",
+    })).toThrow();
+  });
+
+  test("rejects a remote_delegate decision with no delegateAgentId", () => {
+    const { delegateAgentId: _omitted, ...rest } = remoteDelegateDecision;
+    expect(() => parseUnifiedIntakeDecision(rest)).toThrow();
+  });
+
+  test("rejects a remote_delegate decision carrying an extra field", () => {
+    expect(() => parseUnifiedIntakeDecision({
+      ...remoteDelegateDecision,
+      delegateAgentVersion: 3,
+    })).toThrow();
+  });
+
+  test("a remote_delegate decision is always background handling, whatever the facade's own mode says", () => {
+    const decision = parseUnifiedIntakeDecision(remoteDelegateDecision);
+    expect(effectiveIntakeHandling(decision, "foreground")).toBe("async_coding");
+    expect(effectiveIntakeHandling(decision, "background")).toBe("async_coding");
+  });
 });
