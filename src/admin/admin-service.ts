@@ -1476,6 +1476,7 @@ export class AdminService {
     providerId: string;
     upstreamModel: string;
     label: string;
+    apiFormat?: string;
   }): Promise<Record<string, unknown>> {
     return await this.#requireRuntimeConfig()("runtime.config.upsert_model", {
       model_id: input.modelId,
@@ -1483,6 +1484,7 @@ export class AdminService {
       upstream_model: input.upstreamModel,
       label: input.label,
       capabilities: ["text_generation"],
+      ...(input.apiFormat ? { api_format: input.apiFormat } : {}),
     });
   }
 

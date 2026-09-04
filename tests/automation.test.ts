@@ -117,7 +117,7 @@ describe("automation resources and routines", () => {
       "--api-key",
       "sk-private-fixture",
       "--format",
-      "openai",
+      "openai-responses",
     ]);
     expect(provider.code).toBe(0);
     expect(provider.stdout).not.toContain("sk-private-fixture");
@@ -132,8 +132,11 @@ describe("automation resources and routines", () => {
       "one",
       "--label",
       "One",
+      "--format",
+      "openai-responses",
     ]);
     expect(model.code).toBe(0);
+    expect(model.stdout).toContain("openai-responses");
     const catalog = await subprocessCli(dataDir, [
       "model",
       "list",

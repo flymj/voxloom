@@ -5,6 +5,7 @@
 // VoxLoom's deployment policy is agent binding: `--agent ID` points that
 // agent at the connected model.
 import { connect } from "@aerie/agent-core";
+import type { ConnectInput } from "@aerie/agent-core/connect";
 
 import type { AdminService } from "./admin/admin-service.ts";
 import type { VoxLoomPaths } from "./config/paths.ts";
@@ -20,8 +21,13 @@ export interface ConnectCliResult {
 export const CONNECT_HELP =
   "voxloom [--data-dir PATH] connect [PROVIDER/MODEL] [--api-key KEY] [--base-url URL] [--format openai|openai-responses|anthropic] [--agent ID] [--json]";
 
-type ApiFormat = NonNullable<connect.ConnectInput["apiFormat"]>;
-const API_FORMATS = ["openai", "openai-responses", "anthropic"] as const satisfies readonly ApiFormat[];
+export function parseApiFormat(value: string): ConnectInput["apiFormat"] {
+  if (value === "") return undefined;
+  if (value === "openai" || value === "openai-responses" || value === "anthropic") {
+    return value;
+  }
+  throw new Error("--format must be openai, openai-responses, or anthropic");
+}
 
 export async function connectCommand(
   paths: VoxLoomPaths,
@@ -48,11 +54,7 @@ export async function connectCommand(
     values.set(name, value);
   }
 
-  const formatText = values.get("format") ?? "";
-  if (formatText !== "" && !API_FORMATS.includes(formatText as ApiFormat)) {
-    throw new Error(`--format must be one of ${API_FORMATS.join(", ")}`);
-  }
-
+  const apiFormat = parseApiFormat(values.get("format") ?? "");
   const host = await RuntimeHost.start({ paths, sessionStore: registry });
   try {
     const outcome = await connect.applyConnect({
@@ -62,7 +64,7 @@ export async function connectCommand(
         ...(refText === "" ? {} : { ref: connect.parseConnectModelRef(refText) }),
         apiKey: values.get("api-key") ?? "",
         baseUrl: values.get("base-url") ?? "",
-        ...(formatText === "" ? {} : { apiFormat: formatText as ApiFormat }),
+        ...(apiFormat ? { apiFormat } : {}),
       },
     });
 

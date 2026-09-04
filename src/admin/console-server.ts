@@ -94,12 +94,13 @@ const providerUpsertSchema = z.object({
   label: z.string().trim().max(200).default(""),
   baseUrl: z.string().trim().max(2_000).default(""),
   apiKey: z.string().max(4_096).default(""),
-  apiFormat: z.enum(["openai", "anthropic"]).default("openai"),
+  apiFormat: z.enum(["openai", "openai-responses", "anthropic"]).default("openai"),
 }).strict();
 const modelUpsertSchema = z.object({
   providerId: z.string().trim().min(1).max(128),
   upstreamModel: z.string().trim().min(1).max(500),
   label: z.string().trim().max(200).default(""),
+  apiFormat: z.enum(["openai", "openai-responses", "anthropic"]).optional(),
 }).strict();
 const providerImportSchema = z.object({
   refresh: z.boolean().default(false),
@@ -554,7 +555,10 @@ async function routeRequest(
     const body = modelUpsertSchema.parse(await requestBody(request));
     return jsonResponse(200, await admin.upsertModel({
       modelId: decodeURIComponent(modelRoute[1]!),
-      ...body,
+      providerId: body.providerId,
+      upstreamModel: body.upstreamModel,
+      label: body.label,
+      ...(body.apiFormat ? { apiFormat: body.apiFormat } : {}),
     }));
   }
   if (

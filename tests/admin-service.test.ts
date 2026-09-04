@@ -11,8 +11,14 @@ import { DynamicKnowledgeService } from "../src/knowledge/dynamic-service.ts";
 import { CredentialStore } from "../src/secrets/credential-store.ts";
 import { Registry } from "../src/storage/registry.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
+import { CONSOLE_JS } from "../src/admin/console-assets.ts";
 
 const roots: string[] = [];
+
+test("provider editor exposes OpenAI Responses without adding host-side protocol logic", () => {
+  expect(CONSOLE_JS).toContain('{ value: "openai-responses", label: "OpenAI Responses" }');
+  expect(CONSOLE_JS).toContain('field("apiFormat", "模型 API 格式"');
+});
 
 afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
