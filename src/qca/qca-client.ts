@@ -36,9 +36,10 @@ export interface QcaClientOptions {
 
 export interface QcaCreateSessionInput {
   agentId: string;
+  agentVersion: number;
   environmentId?: string;
   title?: string;
-  expectedAgentVersion?: number;
+  metadata?: Record<string, string>;
 }
 
 export interface QcaListEventsInput {
@@ -134,26 +135,19 @@ export class QcaClient {
   }
 
   async createSession(input: QcaCreateSessionInput): Promise<QcaSession> {
+    // The object form pins the agent version: the platform resolves it and
+    // rejects a stale pin with 404, so no post-hoc drift check is needed here.
     const body = {
-      agent: input.agentId,
+      agent: { id: input.agentId, type: "agent", version: input.agentVersion },
       ...(input.environmentId === undefined ? {} : { environment_id: input.environmentId }),
       ...(input.title === undefined ? {} : { title: input.title }),
+      ...(input.metadata === undefined ? {} : { metadata: input.metadata }),
     };
-    const session = await this.#json(
+    return await this.#json(
       { method: "POST", path: "/sessions", body },
       "create session",
       parseQcaSession,
     );
-    // REST accepts only an agent id, so a version cannot be pinned. This compares what the
-    // server reports against the expectation and fails loudly; it is a check, never a pin.
-    const expected = input.expectedAgentVersion;
-    if (expected !== undefined && session.agent.version !== expected) {
-      throw new QcaClientError(
-        `qca agent version check failed: session ${session.id} reports agent version ${session.agent.version} but version ${expected} was expected`,
-        { retryable: false, status: NO_HTTP_STATUS, errorType: "", requestId: "" },
-      );
-    }
-    return session;
   }
 
   async getSession(sessionId: string): Promise<QcaSession> {

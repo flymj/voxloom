@@ -87,7 +87,7 @@ function client(fake: FakePort): QcaClient {
 }
 
 function createInput(overrides: Partial<QcaCreateSessionInput> = {}): QcaCreateSessionInput {
-  return { agentId: AGENT_ID, ...overrides };
+  return { agentId: AGENT_ID, agentVersion: 1, ...overrides };
 }
 
 function only(sent: QcaHttpRequest[]): QcaHttpRequest {
@@ -124,7 +124,7 @@ async function drainTurn(
 }
 
 describe("QcaClient session operations", () => {
-  test("creates a session with agent as a plain id string and omits an absent environment", async () => {
+  test("pins the agent version with the object form and omits absent optionals", async () => {
     const fake = fakePort(respondWith(200, sessionWire()));
 
     const session = await client(fake).createSession(createInput());
@@ -133,9 +133,10 @@ describe("QcaClient session operations", () => {
     expect(request.method).toBe("POST");
     expect(request.path).toBe("/sessions");
     expect(request.timeoutMs).toBe(5_000);
-    expect(request.body).toEqual({ agent: AGENT_ID });
-    expect(typeof (request.body as { agent: unknown }).agent).toBe("string");
-    expect(Object.keys(request.body as object)).not.toContain("environment_id");
+    expect(request.body).toEqual({
+      agent: { id: AGENT_ID, type: "agent", version: 1 },
+    });
+    expect(Object.keys(request.body as object)).toEqual(["agent"]);
     expect(session).toEqual({
       id: SESSION_ID,
       status: "idle",
@@ -144,17 +145,22 @@ describe("QcaClient session operations", () => {
     });
   });
 
-  test("creates a session with environment and title when supplied", async () => {
+  test("creates a session with environment, title and metadata when supplied", async () => {
     const fake = fakePort(respondWith(200, sessionWire()));
 
     await client(fake).createSession(
-      createInput({ environmentId: ENVIRONMENT_ID, title: "research spike" }),
+      createInput({
+        environmentId: ENVIRONMENT_ID,
+        title: "research spike",
+        metadata: { voxloom_task_id: "coding-task:inbox-1" },
+      }),
     );
 
     expect(only(fake.sent).body).toEqual({
-      agent: AGENT_ID,
+      agent: { id: AGENT_ID, type: "agent", version: 1 },
       environment_id: ENVIRONMENT_ID,
       title: "research spike",
+      metadata: { voxloom_task_id: "coding-task:inbox-1" },
     });
   });
 
@@ -645,40 +651,42 @@ describe("QcaClient turn streaming", () => {
   });
 });
 
-describe("QcaClient agent version drift detection", () => {
-  test("accepts a session whose reported agent version matches the expectation", async () => {
+describe("QcaClient agent version pinning", () => {
+  test("always sends the pinned version so the platform can enforce it", async () => {
     const fake = fakePort(respondWith(200, sessionWire(3)));
 
     const session = await client(fake).createSession(
-      createInput({ expectedAgentVersion: 3 }),
+      createInput({ agentVersion: 3 }),
     );
 
     expect(session.agent.version).toBe(3);
-    // REST cannot pin a version, so the expectation must never reach the wire under any name.
-    const request = only(fake.sent);
-    expect(request.body).toEqual({ agent: AGENT_ID });
-    expect(Object.keys(request.body as object)).toEqual(["agent"]);
+    // The platform resolves `agent.version` and rejects a stale pin with 404,
+    // so no post-hoc drift check exists on this side.
+    expect((only(fake.sent).body as { agent: unknown }).agent).toEqual({
+      id: AGENT_ID,
+      type: "agent",
+      version: 3,
+    });
   });
 
-  test("fails terminally when the created session reports another agent version", async () => {
-    const fake = fakePort(respondWith(200, sessionWire(5)));
+  test("surfaces a stale pin rejection as a terminal error", async () => {
+    const fake = fakePort(
+      respondWith(
+        404,
+        JSON.stringify({
+          type: "error",
+          error: { type: "not_found_error", message: "agent version not found" },
+          request_id: "req_pin",
+        }),
+      ),
+    );
 
     const error = await failure(
-      client(fake).createSession(createInput({ expectedAgentVersion: 3 })),
+      client(fake).createSession(createInput({ agentVersion: 99_999 })),
     );
 
     expect(error.retryable).toBe(false);
-    expect(error.message).toContain("5");
-    expect(error.message).toContain("3");
-    expect(error.message).toMatch(/version/u);
-  });
-
-  test("does not check the version when no expectation is supplied", async () => {
-    const fake = fakePort(respondWith(200, sessionWire(7)));
-
-    const session = await client(fake).createSession(createInput());
-
-    expect(session.agent.version).toBe(7);
-    expect(only(fake.sent).body).toEqual({ agent: AGENT_ID });
+    expect(error.status).toBe(404);
+    expect(error.errorType).toBe("not_found_error");
   });
 });
