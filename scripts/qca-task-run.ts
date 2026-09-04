@@ -57,6 +57,7 @@ emit("resolved", {
 });
 
 const root = mkdtempSync(join(tmpdir(), "voxloom-qca-task-run-"));
+let exitCode = 0;
 try {
   const registry = Registry.open(join(root, "registry.sqlite"));
   const workspaces = new WorkspaceManager(join(root, "workspaces"));
@@ -151,6 +152,7 @@ try {
   const store = workspaces.open(installation);
   const startedAt = Date.now();
   let lastStatus = "";
+  let settled = false;
   while (Date.now() - startedAt < WALL_BOUND_MS) {
     await scheduler.tick();
     const current = store.getCodingTask(record.taskId);
@@ -170,15 +172,21 @@ try {
         resultText: current.resultText,
         errorText: current.errorText,
       });
-      await scheduler.stop();
-      registry.close();
-      workspaces.close();
-      process.exit(current.status === "completed" ? 0 : 1);
+      exitCode = current.status === "completed" ? 0 : 1;
+      settled = true;
+      break;
     }
     await new Promise((resolve) => setTimeout(resolve, TICK_MS));
   }
   await scheduler.stop();
-  throw new Error(`the delegated task did not finish within ${WALL_BOUND_MS}ms`);
+  if (!settled) {
+    throw new Error(`the delegated task did not finish within ${WALL_BOUND_MS}ms`);
+  }
+  registry.close();
+  workspaces.close();
 } finally {
   rmSync(root, { recursive: true, force: true });
 }
+// Set rather than `process.exit()`: exiting from inside the `try` above would
+// skip the cleanup, leaking a temp directory on every live run.
+process.exitCode = exitCode;
