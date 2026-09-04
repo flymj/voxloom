@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { CodingTaskService } from "../src/coding/task-service.ts";
+import type { AgentDefinition, ConversationInstallation } from "../src/domain.ts";
 import type { CodingTaskDelegate } from "../src/coding/task-model.ts";
 import { CodingTaskScheduler } from "../src/coding/task-scheduler.ts";
 import { CodingTaskExecutorRouter } from "../src/coding/executor-router.ts";
@@ -216,6 +217,40 @@ test("rejects a bound or unversioned delegate at admission", () => {
       admittedAt: 100,
     })
   ).toThrow(/version/);
+});
+
+test("refuses a delegated admission whose time, installation, or capability does not hold", () => {
+  const value = fixture("qca-group-guards");
+  const service = new CodingTaskService(value.registry, value.workspaces);
+  const admit = (overrides: {
+    installation?: ConversationInstallation;
+    agent?: AgentDefinition;
+    admittedAt?: number;
+  }) => () =>
+    service.admitDelegated({
+      installation: overrides.installation ?? value.installation,
+      inbox: value.inbox,
+      agent: overrides.agent ?? value.facade,
+      delegate: value.delegate,
+      admittedAt: overrides.admittedAt ?? 100,
+    });
+
+  expect(admit({ admittedAt: -1 })).toThrow("coding task admission time is invalid");
+  expect(admit({ admittedAt: 1.5 })).toThrow("coding task admission time is invalid");
+
+  const mismatch = "coding task admission does not match its installation";
+  expect(admit({ installation: { ...value.installation, enabled: false } })).toThrow(mismatch);
+  expect(admit({ installation: { ...value.installation, state: "paused" } })).toThrow(mismatch);
+  expect(admit({
+    installation: {
+      ...value.installation,
+      agentId: "00000000-0000-4000-8000-0000000000ff",
+    },
+  })).toThrow(mismatch);
+
+  const capability = "Agent does not grant coding capability";
+  expect(admit({ agent: { ...value.facade, enabled: false } })).toThrow(capability);
+  expect(admit({ agent: { ...value.facade, capabilityPacks: ["assistant"] } })).toThrow(capability);
 });
 
 async function waitUntil(predicate: () => boolean): Promise<void> {
