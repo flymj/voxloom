@@ -18,7 +18,10 @@ export interface ConnectCliResult {
 }
 
 export const CONNECT_HELP =
-  "voxloom [--data-dir PATH] connect [PROVIDER/MODEL] [--api-key KEY] [--base-url URL] [--format openai|anthropic] [--agent ID] [--json]";
+  "voxloom [--data-dir PATH] connect [PROVIDER/MODEL] [--api-key KEY] [--base-url URL] [--format openai|openai-responses|anthropic] [--agent ID] [--json]";
+
+type ApiFormat = NonNullable<connect.ConnectInput["apiFormat"]>;
+const API_FORMATS = ["openai", "openai-responses", "anthropic"] as const satisfies readonly ApiFormat[];
 
 export async function connectCommand(
   paths: VoxLoomPaths,
@@ -45,6 +48,11 @@ export async function connectCommand(
     values.set(name, value);
   }
 
+  const formatText = values.get("format") ?? "";
+  if (formatText !== "" && !API_FORMATS.includes(formatText as ApiFormat)) {
+    throw new Error(`--format must be one of ${API_FORMATS.join(", ")}`);
+  }
+
   const host = await RuntimeHost.start({ paths, sessionStore: registry });
   try {
     const outcome = await connect.applyConnect({
@@ -54,7 +62,7 @@ export async function connectCommand(
         ...(refText === "" ? {} : { ref: connect.parseConnectModelRef(refText) }),
         apiKey: values.get("api-key") ?? "",
         baseUrl: values.get("base-url") ?? "",
-        apiFormat: values.get("format") ?? "",
+        ...(formatText === "" ? {} : { apiFormat: formatText as ApiFormat }),
       },
     });
 

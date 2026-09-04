@@ -68,6 +68,20 @@ describe("voxloom connect", () => {
     expect(shown.stdout).toContain("smokeprov:test-v2");
   }, 30_000);
 
+  test("rejects an unknown --format instead of passing it through", async () => {
+    const result = await runCli([
+      "--data-dir", dataDir,
+      "connect", "smokeprov/test-v3",
+      "--api-key", "sk-connect-test",
+      "--base-url", "http://127.0.0.1:59996/v1",
+      "--format", "sideways",
+      "--json",
+    ]);
+    expect(result.code).not.toBe(0);
+    expect(result.stderr).toContain("--format");
+    expect(result.stderr).toContain("openai-responses");
+  }, 30_000);
+
   test("non-interactive connect without a key fails with an actionable error", async () => {
     const result = await runCli([
       "--data-dir", dataDir,
