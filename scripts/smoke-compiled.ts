@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { assertCompiledProvenance } from "./compiled-provenance.ts";
+import { REGISTRY_SCHEMA_VERSION } from "../src/storage/registry.ts";
 
 const root = mkdtempSync(join(tmpdir(), "voxloom-compiled-"));
 process.on("exit", () => rmSync(root, { recursive: true, force: true }));
@@ -196,7 +197,7 @@ if (
   report.codingNotificationRecovery !== "passed" ||
   report.codingForegroundRecovery !== "passed" ||
   report.codingProtocolCompatibility !== "passed" ||
-  codingTaskDiagnostics?.registrySchemaVersion !== 28 ||
+  codingTaskDiagnostics?.registrySchemaVersion !== REGISTRY_SCHEMA_VERSION ||
   !Array.isArray(codingTaskDiagnostics.workspaceSchemaVersions) ||
   codingTaskDiagnostics.workspaceSchemaVersions.length !== 0 ||
   !diagnosticSetIsEmpty("schedulesWithoutTasks") ||
