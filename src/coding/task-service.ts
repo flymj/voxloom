@@ -525,7 +525,14 @@ export class CodingTaskService {
       // and no local knowledge bundle reaches the remote environment.
       requiresWrite: false,
       limits: { ...agent.limits },
-      toolCatalogDigest: sha256Text(canonicalJson(["qca.session.v1"])),
+      // VoxLoom cannot enumerate a remote agent's tools, so the pin that
+      // decides them is what the durable authority snapshot can honestly record.
+      toolCatalogDigest: sha256Text(canonicalJson([
+        "qca.session.v1",
+        input.delegate.qcaAgentId,
+        input.delegate.qcaAgentVersion,
+        input.delegate.qcaEnvironmentId,
+      ])),
       knowledgeRevisions: [],
     };
     const taskBrief = input.brief ?? {

@@ -157,6 +157,43 @@ test("admits a delegated task with no workspace and a frozen delegate", () => {
   expect(replay.admittedAt).toBe(100);
 });
 
+test("records the pinned remote authority in the delegated tool catalog digest", () => {
+  const base = fixture("qca-group-digest-a");
+  const baseRecord = new CodingTaskService(base.registry, base.workspaces).admitDelegated({
+    installation: base.installation,
+    inbox: base.inbox,
+    agent: base.facade,
+    delegate: base.delegate,
+    admittedAt: 100,
+  });
+
+  const same = fixture("qca-group-digest-b");
+  const sameRecord = new CodingTaskService(same.registry, same.workspaces).admitDelegated({
+    installation: same.installation,
+    inbox: same.inbox,
+    agent: same.facade,
+    delegate: same.delegate,
+    admittedAt: 100,
+  });
+
+  const bumped = fixture("qca-group-digest-c");
+  const bumpedRecord = new CodingTaskService(bumped.registry, bumped.workspaces).admitDelegated({
+    installation: bumped.installation,
+    inbox: bumped.inbox,
+    agent: bumped.facade,
+    delegate: { ...bumped.delegate, qcaAgentVersion: 6 },
+    admittedAt: 100,
+  });
+
+  // VoxLoom cannot enumerate a remote agent's tools, so the pin that decides
+  // them is the only honest content for the digest — and it has to move when
+  // the pin moves, while staying free of per-installation identifiers.
+  expect(sameRecord.authoritySnapshot.toolCatalogDigest)
+    .toBe(baseRecord.authoritySnapshot.toolCatalogDigest);
+  expect(bumpedRecord.authoritySnapshot.toolCatalogDigest)
+    .not.toBe(baseRecord.authoritySnapshot.toolCatalogDigest);
+});
+
 test("rejects a bound or unversioned delegate at admission", () => {
   const value = fixture("qca-group-b");
   const service = new CodingTaskService(value.registry, value.workspaces);

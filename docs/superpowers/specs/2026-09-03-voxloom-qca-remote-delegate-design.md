@@ -89,13 +89,20 @@ environment `env_00o8t90v62cxtaibrvv3`, session `sess_00oavddqqlxq8xzqrxqx`.
   before the `user.message` that caused it despite sharing a timestamp. Consuming
   by timestamp would reorder and duplicate. The `after_id` record cursor is
   mandatory, not a preference.
-- `agent.tool_result.payload.tool_use_id` references the `id` of the
-  corresponding `agent.tool_use` event, so tool pairing is by event identifier.
+- `agent.tool_result.tool_use_id` references the `id` of the corresponding
+  `agent.tool_use` event, so tool pairing is by event identifier. (Corrected
+  2026-09-04: this field is flat on REST. The nested `payload.tool_use_id` form
+  recorded here earlier is an artifact of the desktop MCP connector, which
+  reshapes events; a side-by-side capture of one session through REST and
+  through the connector settled it. See §3.3.)
 - Session `metadata` round-trips unchanged through creation and through
   `get_session`, so it is a usable correlation channel for the VoxLoom `taskId`.
 - The session record embeds a full snapshot of the agent it was created with —
-  `version`, `system`, `model`, `tools`, `skills`, `mcp_servers` — which gives
-  admission everything it needs to record a remote authority digest.
+  `version`, `system`, `model`, `tools`, `skills`, `mcp_servers`. (Corrected
+  2026-09-04: this snapshot is *not* available to admission, which runs before
+  `createSession` and therefore before any session exists. The authority digest
+  records the pin admission does hold — remote agent id, pinned version, and
+  environment — not an enumerated remote tool catalog.)
 - `get_session` reports `usage.total_credits` and
   `stats.active_seconds` / `duration_seconds`. A trivial two-tool turn cost 6.93
   credits over 13.1 active seconds. Delegation has a directly measurable price.
@@ -147,10 +154,18 @@ connector schemas wherever the two disagree.
 
 ### 3.3 Corrections this forced
 
-Two earlier claims in this document came from the connector and are wrong for
+Three earlier claims in this document came from the connector and are wrong for
 REST. They are recorded rather than deleted so the reasoning stays auditable.
 
 - The collection envelope. See above.
+- **The nested event `payload`.** REST puts every content-bearing field flat
+  beside a four-key envelope (`id`, `type`, `processed_at`,
+  `session_thread_id`); only the desktop MCP connector gathers them under
+  `payload`. This one cost real debugging time: `src/qca/wire.ts` parsed the
+  connector shape and its test fakes were written from the same wrong
+  assumption, so the whole suite stayed green while a live delegated turn
+  returned an empty answer. Fixed in `0908a59` against verbatim captured
+  bodies from both REST and the SSE stream.
 - **Agent version pinning: downgraded, then restored by the live probe.** Section 2
   decision 10 and section 6.2 assume a session can be pinned to a concrete agent
   version. Because the REST client in the workshop repository sends `agent` as a
