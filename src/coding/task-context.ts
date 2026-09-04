@@ -6,6 +6,35 @@ import type {
 } from "./task-attempt-model.ts";
 import type { CodingTaskRecord } from "./task-model.ts";
 
+/**
+ * The identity a completed task's result is retained under. A delegated answer
+ * came from the delegate, so the conversation history attributes it there,
+ * while the facade keeps the acknowledgement and the terminal context because
+ * it still owns the channel the reply arrives on.
+ *
+ * This decides attribution, not ordering: the terminal and result contexts share
+ * a recordedAt, so listRecentCodingContexts tie-breaks them on a random
+ * message_id.
+ *
+ * Neither branch reads executorKind or executorIdentity. Those are technical
+ * identifiers — the literal "runtime", or an Aerie data-directory identity hash
+ * — and neither is fit to show a user.
+ */
+export function codingTaskResultActor(task: CodingTaskRecord): {
+  actorId: string;
+  actorDisplayName: string;
+} {
+  return task.delegate === null
+    ? {
+        actorId: task.agentId,
+        actorDisplayName: task.agentSnapshot.displayName,
+      }
+    : {
+        actorId: task.delegate.agentId,
+        actorDisplayName: task.delegate.displayName,
+      };
+}
+
 export function retainCodingTaskResultContext(input: {
   store: WorkspaceStore;
   task: LogicalCodingTask;

@@ -12,6 +12,7 @@ import {
 import type { CodingTaskExecutor } from "./task-scheduler.ts";
 import type { CodingTaskRecord, CodingTaskStatus } from "./task-model.ts";
 import {
+  codingTaskResultActor,
   retainCodingTaskContext,
   retainCodingTaskResultContext,
 } from "./task-context.ts";
@@ -937,8 +938,7 @@ function persistDurableAttemptOutcome(input: {
       task: { ...input.logicalTask, status: "closed", closedAt: input.outcome.completedAt },
       attempt: completed,
       result,
-      actorId: input.legacyTask.agentId,
-      actorDisplayName: input.legacyTask.agentSnapshot.displayName,
+      ...codingTaskResultActor(input.legacyTask),
       recordedAt: input.outcome.completedAt,
     });
     input.registry.completeCodingAttemptSchedule(

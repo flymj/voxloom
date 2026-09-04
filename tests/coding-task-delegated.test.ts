@@ -1,6 +1,6 @@
 // Delegated (qca) admission: no coding workspace, a frozen delegate, read-only
 // authority — the shape QcaTaskExecutor expects to find in the store.
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,7 +8,8 @@ import { join } from "node:path";
 import { CodingTaskService } from "../src/coding/task-service.ts";
 import { codingTaskGenerationMeta } from "../src/coding/notification-service.ts";
 import type { AgentDefinition, ConversationInstallation } from "../src/domain.ts";
-import type { CodingTaskDelegate } from "../src/coding/task-model.ts";
+import type { CodingTaskDelegate, CodingTaskRecord } from "../src/coding/task-model.ts";
+import { codingTaskResultActor } from "../src/coding/task-context.ts";
 import { CodingTaskScheduler } from "../src/coding/task-scheduler.ts";
 import { CodingTaskExecutorRouter } from "../src/coding/executor-router.ts";
 import {
@@ -422,4 +423,84 @@ test("appends the delegate to the card footer", async () => {
   expect(finished.status).toBe("completed");
   const generationMeta = codingTaskGenerationMeta(finished, "远端答案：链路贯通。");
   expect(generationMeta).toContain("由 远端专家 执行");
+});
+
+test("retains the delegated result between two facade contexts", async () => {
+  const value = fixture("qca-group-chain");
+  const service = new CodingTaskService(value.registry, value.workspaces);
+  const record = service.admitDelegated({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.facade,
+    delegate: value.delegate,
+    acknowledgement: "好，我交给远端专家处理：核对许可证。",
+    admittedAt: Date.now(),
+  });
+
+  await runDelegatedTurn({ value, taskId: record.taskId });
+
+  const store = value.workspaces.open(value.installation);
+  const contexts = store.listRecentCodingContexts(20).map((item) => ({
+    key: item.retentionKey ?? "",
+    actorId: item.actorId,
+    actorDisplayName: item.actorDisplayName,
+  }));
+
+  // Three contexts, three writers. retainCodingTaskResultContext owns the
+  // coding-result: key and must attribute the answer to the delegate; the
+  // accepted and terminal contexts come from retainCodingTaskContext and stay
+  // under the facade, which owns the channel the reply arrives on. This asserts
+  // attribution rather than order: the run showed terminal and result share a
+  // recordedAt, so listRecentCodingContexts tie-breaks them on a random
+  // message_id and their relative order is not stable.
+  const result = contexts.find((item) =>
+    item.key.startsWith(`coding-result:${record.taskId}:`));
+  expect(result?.actorId).toBe(value.delegate.agentId);
+  expect(result?.actorDisplayName).toBe("远端专家");
+
+  const accepted = contexts.find((item) =>
+    item.key === `coding-task:${record.taskId}:accepted`);
+  expect(accepted?.actorId).toBe(value.facade.agentId);
+  expect(accepted?.actorDisplayName).toBe("Facade");
+
+  const terminal = contexts.find((item) =>
+    item.key.startsWith(`coding-task:${record.taskId}:`) &&
+    item.key.includes(":terminal:"));
+  expect(terminal?.actorId).toBe(value.facade.agentId);
+  expect(terminal?.actorDisplayName).toBe("Facade");
+});
+
+describe("codingTaskResultActor", () => {
+  test("attributes a delegated result to the delegate, not the facade", () => {
+    const facadeId = "facade-agent";
+    const task = {
+      agentId: facadeId,
+      agentSnapshot: { displayName: "门面" },
+      delegate: {
+        agentId: "delegate-agent",
+        displayName: "远端专家",
+        agentRevision: 1,
+        qcaAgentId: "agent_00o8tennlspa8gg24bn9",
+        qcaAgentVersion: 7,
+        qcaEnvironmentId: "env_00o8t90v62cxtaibrvv3",
+        qcaSessionId: "sess_00o8tfake",
+      },
+    } as unknown as CodingTaskRecord;
+    expect(codingTaskResultActor(task)).toEqual({
+      actorId: "delegate-agent",
+      actorDisplayName: "远端专家",
+    });
+  });
+
+  test("attributes a local result to the Agent that owns the conversation", () => {
+    const task = {
+      agentId: "facade-agent",
+      agentSnapshot: { displayName: "门面" },
+      delegate: null,
+    } as unknown as CodingTaskRecord;
+    expect(codingTaskResultActor(task)).toEqual({
+      actorId: "facade-agent",
+      actorDisplayName: "门面",
+    });
+  });
 });
