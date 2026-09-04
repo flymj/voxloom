@@ -273,6 +273,35 @@ export function createFeedbackAcceptance(
   };
 }
 
+export interface QcaExecutorBinding {
+  qca?: { identity: string; executor: QcaTaskExecutor };
+}
+
+// Delegated tasks are refused at runtime when nothing is bound for the `qca`
+// kind, so this decision is the whole difference between a facade that can
+// reach the platform and one that silently cannot.
+export function qcaExecutorBinding(options: {
+  endpoint: string;
+  token: string;
+  workspaces: WorkspaceManager;
+}): QcaExecutorBinding {
+  if (options.endpoint === "" || options.token.trim() === "") return {};
+  return {
+    qca: {
+      identity: "qca",
+      executor: new QcaTaskExecutor({
+        workspaces: options.workspaces,
+        client: new QcaClient({
+          port: new FetchQcaHttpPort({
+            endpoint: options.endpoint,
+            token: options.token,
+          }),
+        }),
+      }),
+    },
+  };
+}
+
 export interface AppReadiness {
   storage: "ready";
   runtime: "ready";
@@ -489,26 +518,16 @@ export class AppHost {
             }),
             knownSecrets,
           });
-      const qcaPat = readInjectedQcaPat() ?? "";
-      const qcaExecutor = paths.qcaEndpoint !== "" && qcaPat.trim() !== ""
-        ? new QcaTaskExecutor({
-            workspaces,
-            client: new QcaClient({
-              port: new FetchQcaHttpPort({
-                endpoint: paths.qcaEndpoint,
-                token: qcaPat,
-              }),
-            }),
-          })
-        : null;
       const codingExecutor = new CodingTaskExecutorRouter({
         runtime: { identity: "runtime", executor: runtimeExecutor },
         ...(aerieExecutor === null
           ? {}
           : { aerie: { identity: aerieIdentity, executor: aerieExecutor } }),
-        ...(qcaExecutor === null
-          ? {}
-          : { qca: { identity: "qca", executor: qcaExecutor } }),
+        ...qcaExecutorBinding({
+          endpoint: paths.qcaEndpoint,
+          token: readInjectedQcaPat() ?? "",
+          workspaces,
+        }),
       });
       const settings = readSettings(paths);
       dispatcher = new Dispatcher({
