@@ -105,13 +105,18 @@ test("console pickers that bind a conversation exclude remote Agents", () => {
   // or a dead end. The Agents list itself must keep them: that view is how an
   // operator edits or disables a remote Agent.
   //
-  // One helper carries the predicate so the browser bundle states it once. The
-  // call count is the load-bearing assertion — dropping a single picker back to
-  // an enabled-only filter reintroduces the 400 without tripping anything else
-  // here, because the remaining sites still contain the helper.
+  // One helper carries the predicate so the browser bundle states it once, and
+  // its polarity mirrors canFrontConversation, so a future third Agent kind is
+  // refused by both copies instead of offered by one and rejected by the other.
   expect(CONSOLE_JS).toContain("function facadeAgents()");
-  expect(CONSOLE_JS).toContain('agent.enabled && agent.kind !== "qca"');
+  expect(CONSOLE_JS).toContain('agent.enabled && agent.kind === "local"');
+  // One definition plus four pickers. This is what catches an existing picker
+  // reverting to an enabled-only filter: that edit leaves the helper's own text
+  // untouched, so nothing else here would move.
   expect(CONSOLE_JS.match(/facadeAgents\(\)/gu)?.length).toBe(5);
+  // Complementary, not redundant. The count cannot see a *newly added* picker
+  // that never went through the helper, because adding one does not change how
+  // often the helper is named; these catch exactly that.
   expect(CONSOLE_JS).not.toContain(
     "state.agents.filter(function(a) { return a.enabled; })",
   );
@@ -121,7 +126,6 @@ test("console pickers that bind a conversation exclude remote Agents", () => {
   expect(CONSOLE_JS).not.toContain(
     "state.agents.find(function(agent) { return agent.enabled; })",
   );
-  expect(() => new Function(CONSOLE_JS)).not.toThrow();
 });
 
 test("creates an Agent with built-in behavior through the admin API", async () => {

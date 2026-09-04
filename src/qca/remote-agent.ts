@@ -1,21 +1,26 @@
 import type { AgentDefinition } from "../domain.ts";
 
 /**
- * A kind:"qca" Agent is a capability, not a facade: it has no channel of its
- * own, so it can never front a conversation.
+ * Whether an Agent can own a conversation. A kind:"qca" Agent delegates to a
+ * remote session and has no channel of its own, so it cannot.
  *
- * Every roster that offers Agents as conversation fronts filters on this, not
- * only on `enabled`. Offering one anyway is not a harmless extra entry: acting
- * on the offer reaches a Registry binding write, which
- * assertConversationFacadeAgent rejects, and the request that triggered it is
- * retried to exhaustion and dropped with no reply. Remote delegation has its
- * own route — IntakeRouter's remote_delegate — which pins a delegate without
- * binding it to any conversation.
+ * Fail-closed on purpose: assertConversationFacadeAgent below is the Registry's
+ * last line of defence and is written in terms of this predicate, so the
+ * opposite polarity (`kind !== "qca"`) would make a future third kind frontable
+ * and disarm that defence in the same edit, with nothing to signal either
+ * change. tests/registry.test.ts pins it.
+ *
+ * Rosters that offer Agents as conversation fronts filter on this instead of on
+ * `enabled` alone. The browser copy in src/admin/console-assets.ts restates the
+ * predicate, because a bundle can interpolate a value but not import a
+ * function; tests/console-server.test.ts pins its text, so the two cannot drift
+ * in silence. Remote delegation needs none of this: IntakeRouter's
+ * remote_delegate route pins a delegate without binding it to a conversation.
  */
 export function canFrontConversation(
   agent: Pick<AgentDefinition, "kind">,
 ): boolean {
-  return agent.kind !== "qca";
+  return agent.kind === "local";
 }
 
 /**

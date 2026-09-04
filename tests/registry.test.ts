@@ -9,6 +9,8 @@ import {
   Registry,
   RevisionConflictError,
 } from "../src/storage/registry.ts";
+import type { AgentKind } from "../src/domain.ts";
+import { canFrontConversation } from "../src/qca/remote-agent.ts";
 
 const roots: string[] = [];
 const registries: Registry[] = [];
@@ -889,6 +891,18 @@ describe("registry", () => {
         connection.revision,
       ),
     ).toThrow(/remote Agent/);
+  });
+
+  test("refuses to let an unrecognised Agent kind front a conversation", () => {
+    // The enum is closed today, so the third case needs a cast. The polarity is
+    // what this pins: assertConversationFacadeAgent is expressed in terms of
+    // canFrontConversation, so a predicate written as `kind !== "qca"` would make
+    // a future third kind frontable *and* silently disarm the Registry's last line
+    // of defence at the same moment. Written as `kind === "local"` it refuses the
+    // new kind until someone opts it in, and the refusal is loud.
+    expect(canFrontConversation({ kind: "local" })).toBe(true);
+    expect(canFrontConversation({ kind: "qca" })).toBe(false);
+    expect(canFrontConversation({ kind: "hosted" as AgentKind })).toBe(false);
   });
 
   test("refuses to convert a referenced Agent to remote until it is released", () => {

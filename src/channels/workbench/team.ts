@@ -1,4 +1,5 @@
 import type { AgentDefinition, ChannelEvent } from "../../domain.ts";
+import { canFrontConversation } from "../../qca/remote-agent.ts";
 import { WORKBENCH_SENDER_ID } from "./model.ts";
 
 export const WORKBENCH_TEAM_ROUTE_SCOPE = "team-route";
@@ -54,7 +55,9 @@ export function resolveWorkbenchTeammate(
   currentAgentId: string,
 ): AgentDefinition | null {
   const enabled = agents.filter(
-    (agent) => agent.enabled && agent.agentId !== currentAgentId,
+    (agent) => agent.enabled &&
+      canFrontConversation(agent) &&
+      agent.agentId !== currentAgentId,
   );
   if (enabled.length === 0) return null;
   const exactId = enabled.find((agent) => agent.agentId === token);

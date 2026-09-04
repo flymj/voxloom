@@ -1193,12 +1193,11 @@ export class Dispatcher {
     this.#registry.completeInbox(inbox.inboxId);
   }
 
-  // The workbench peer handoff opens a thread for whoever it picks, and opening
-  // a thread binds that Agent as the conversation's facade. A remote Agent
-  // cannot be bound, so it is not a teammate: naming one makes openAgentThread
-  // throw, and the operator's message is retried to exhaustion and dropped with
-  // no reply. Remote delegation is a separate route (IntakeRouter's
-  // remote_delegate) and never needs a thread of its own here.
+  // The peer handoff opens a thread for whoever it picks, and opening a thread
+  // binds that Agent as the conversation's facade — see canFrontConversation.
+  // Offering one here is worse than the 400 the console and session paths
+  // produce: openAgentThread throws inside the dispatch loop, so the operator's
+  // message is retried to exhaustion and dropped with no reply at all.
   #workbenchTeammates(currentAgentId: string): AgentDefinition[] {
     return this.#registry.listAgents().filter(
       (item) => item.enabled &&

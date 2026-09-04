@@ -211,7 +211,7 @@ function pill(value) { return '<span class="state-pill is-' + esc(value) + '">' 
 function chip(value) { return '<span class="chip ' + (value === "coding" ? "is-coding" : "") + '">' + (value === "coding" ? "编程" : "问答") + '</span>'; }
 function empty(title, text, action, label) { return '<section class="empty-state"><div><div class="empty-mark" aria-hidden="true">∅</div><h2>' + esc(title) + '</h2><p>' + esc(text) + '</p>' + (action ? '<button type="button" class="primary-button" data-action="' + esc(action) + '" data-mutation>' + esc(label) + '</button>' : "") + '</div></section>'; }
 function head(kicker, title, accent, intro, actions) { return '<header class="page-head"><div><p class="eyebrow">' + esc(kicker) + '</p><h1>' + esc(title) + (accent ? ' <em>' + esc(accent) + '</em>' : "") + '</h1><p class="page-intro">' + esc(intro) + '</p></div><div class="head-actions">' + (actions || "") + '</div></header>'; }
-function facadeAgents() { return state.agents.filter(function(agent) { return agent.enabled && agent.kind !== "qca"; }); }
+function facadeAgents() { return state.agents.filter(function(agent) { return agent.enabled && agent.kind === "local"; }); }
 function byAgent(id) { return state.agents.find(function(item) { return item.agentId === id; }); }
 function byChannel(id) { return state.channels.find(function(item) { return item.connectionId === id; }); }
 function byWorkspace(id) { return state.workspaces.find(function(item) { return item.codingWorkspaceId === id; }); }

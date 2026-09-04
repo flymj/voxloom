@@ -529,8 +529,8 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     if (registry === undefined) {
       return { connectionId, agents: [] };
     }
-    // Every Agent listed here is a thread the UI can open, and opening one binds
-    // it as that conversation's facade, so a remote Agent must not be offered.
+    // Every Agent listed here is rendered as a thread the operator can open, and
+    // opening one binds it as a facade — see canFrontConversation.
     const agents = registry.listAgents().filter(
       (agent) => agent.enabled && canFrontConversation(agent),
     );
