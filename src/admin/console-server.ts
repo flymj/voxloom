@@ -20,7 +20,11 @@ import {
   RuntimeAnnouncementDraftPort,
   type AnnouncementDraftPort,
 } from "../announcements/draft-service.ts";
-import { CredentialStore } from "../secrets/credential-store.ts";
+import { CredentialStore, readInjectedQcaPat } from "../secrets/credential-store.ts";
+import {
+  inspectQcaReadiness,
+  type QcaReadinessReport,
+} from "../qca/readiness.ts";
 import { Registry } from "../storage/registry.ts";
 import { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import {
@@ -197,6 +201,8 @@ export async function startAdminConsole(options: {
   // Test seam: replaces the lazy in-process Runtime used for the
   // runtime.config.* model configuration face.
   runtimeConfig?: RuntimeConfigDispatch;
+  // Test seam: replaces the QCA platform call behind /qca/catalog.
+  qcaReadiness?: () => Promise<QcaReadinessReport>;
   announcementDraft?: AnnouncementDraftPort;
 }): Promise<AdminConsoleHost> {
   const hostname = options.hostname ?? "127.0.0.1";
@@ -246,6 +252,17 @@ export async function startAdminConsole(options: {
     credentials,
     paths: options.paths,
     runtimeConfig,
+    // Same two inputs app.ts feeds qcaDelegateProbe, so the console and serve
+    // cannot disagree about which platform they are looking at. The token is read
+    // inside the thunk, not when composing it: a credential rotated after the
+    // console started then takes effect on the next fetch rather than being
+    // frozen at boot.
+    qcaReadiness: options.qcaReadiness ??
+      (() =>
+        inspectQcaReadiness({
+          endpoint: options.paths.qcaEndpoint,
+          token: readInjectedQcaPat() ?? "",
+        })),
     announcementDraft:
       options.announcementDraft ??
       new RuntimeAnnouncementDraftPort({
@@ -560,6 +577,9 @@ async function routeRequest(
       label: body.label,
       ...(body.apiFormat ? { apiFormat: body.apiFormat } : {}),
     }));
+  }
+  if (request.method === "GET" && path === "/api/admin/v1/qca/catalog") {
+    return jsonResponse(200, await admin.qcaCatalog());
   }
   if (
     request.method === "GET" &&

@@ -807,3 +807,85 @@ test("binds dream overrides and serves the dream journal through the API", async
     journal: [{ dreamDay: "2026-09-01", status: "completed", entryCount: 2 }],
   });
 });
+
+test("serves the QCA catalog to an authorized caller and leaks neither credential", async () => {
+  const value = fixture();
+  // Built with a non-empty endpoint on purpose. A fresh temp data dir resolves
+  // qcaEndpoint to "", and not.toContain("") is trivially true of any string, so
+  // the leak assertion below would pass vacuously without this.
+  const paths = resolvePaths(value.root, {
+    VOXLOOM_QCA_ENDPOINT: "https://qca.example.internal/api/v1",
+  });
+  const report = {
+    kind: "qca" as const,
+    status: "ready" as const,
+    endpointConfigured: true,
+    tokenConfigured: true,
+    environments: [{ id: "env_00o8t90v62cxtaibrvv3", name: "Default" }],
+    agents: [{ id: "agent_00o8tennlspa8gg24bn9", name: "flymj", version: 1 }],
+    issues: [],
+  };
+  const console = await startAdminConsole({
+    paths,
+    hostname: "127.0.0.1",
+    port: 0,
+    token: "test-console-token",
+    qcaReadiness: async () => report,
+  });
+  stops.push(console.stop);
+
+  const unauthorized = await fetch(`${console.origin}/api/admin/v1/qca/catalog`);
+  expect(unauthorized.status).toBe(401);
+
+  const response = await fetch(`${console.origin}/api/admin/v1/qca/catalog`, {
+    headers: headers(console.origin),
+  });
+  expect(response.status).toBe(200);
+  const body = await response.json();
+  expect(body).toEqual(report);
+
+  // QcaReadinessReport has no endpoint field and no token field, so this holds by
+  // construction rather than by a filter that could be forgotten. Assert it
+  // anyway: this route is where a future field would leak first.
+  const serialized = JSON.stringify(body);
+  expect(serialized).not.toContain(paths.qcaEndpoint);
+  expect(serialized).not.toContain(console.token);
+});
+
+test("the QCA catalog falls back to the real probe and reports an unconfigured install", async () => {
+  const value = fixture();
+  // No qcaReadiness injected, so this exercises the fallback the console always
+  // wires — the neighbouring test replaces it and never reaches
+  // inspectQcaReadiness. A fresh temp data dir has no VOXLOOM_QCA_ENDPOINT, so
+  // the probe classifies the install as unused without any network call.
+  //
+  // The "unavailable in this host" rejection is deliberately not asserted here:
+  // the console always has paths and so always wires the port, which makes that
+  // path unreachable through HTTP. AdminService's own test covers it.
+  const console = await startAdminConsole({
+    // Resolved against an explicitly empty environment: resolvePaths reads
+    // process.env by default, so an ambient VOXLOOM_QCA_ENDPOINT would make
+    // endpointConfigured true and this test would depend on the runner's shell.
+    paths: resolvePaths(value.root, {}),
+    hostname: "127.0.0.1",
+    port: 0,
+    token: "test-console-token",
+  });
+  stops.push(console.stop);
+
+  const response = await fetch(`${console.origin}/api/admin/v1/qca/catalog`, {
+    headers: headers(console.origin),
+  });
+  expect(response.status).toBe(200);
+  // This is the shape the dialog renders as a disabled 远端（QCA）option, so an
+  // unconfigured install must produce a report rather than an error. Matched
+  // rather than compared whole: tokenConfigured mirrors whatever
+  // VOXLOOM_QCA_PAT the ambient process has, which is not what is under test.
+  expect(await response.json()).toMatchObject({
+    kind: "qca",
+    status: "unused",
+    endpointConfigured: false,
+    environments: [],
+    agents: [],
+  });
+});
