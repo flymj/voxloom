@@ -644,3 +644,33 @@ test("backfills the answer when the stream reports idle without the message", as
     integrationState: "completed",
   });
 });
+
+test("fails the turn and cancels the session when the poll loop exceeds the deadline", async () => {
+  const value = fixture("qca-task-11", SESSION_ID);
+  let clock = NOW;
+  const base = fakeClient({ recorded: [] });
+  const client: FakeClient = {
+    ...base,
+    async listEvents(input) {
+      clock += 400;
+      return base.listEvents(input);
+    },
+  };
+
+  const outcome = await new QcaTaskExecutor({
+    workspaces: value.workspaces,
+    client,
+    now: () => clock,
+    pollMs: 1,
+    turnTimeoutMs: 1_000,
+  }).execute({
+    schedule: schedule("qca-task-11"),
+    installation: installation(),
+    task: value.task,
+  });
+
+  expect(outcome.status).toBe("failed");
+  expect(outcome.errorText).toContain("timed out");
+  expect(outcome.integrationState).toBe("completed");
+  expect(client.cancelledSessions).toEqual([SESSION_ID]);
+});

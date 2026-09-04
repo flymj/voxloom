@@ -26,6 +26,7 @@ import {
 } from "./wire.ts";
 
 const DEFAULT_POLL_MS = 1_000;
+const DEFAULT_TURN_TIMEOUT_MS = 900_000;
 
 export interface QcaSessionClientPort {
   createSession(input: QcaCreateSessionInput): Promise<QcaSession>;
@@ -42,6 +43,7 @@ export interface QcaTaskExecutorOptions {
   client: QcaSessionClientPort;
   now?: () => number;
   pollMs?: number;
+  turnTimeoutMs?: number;
 }
 
 interface TurnState {
@@ -66,16 +68,22 @@ export class QcaTaskExecutor implements CodingTaskExecutor {
   readonly #client: QcaSessionClientPort;
   readonly #now: () => number;
   readonly #pollMs: number;
+  readonly #turnTimeoutMs: number;
 
   constructor(options: QcaTaskExecutorOptions) {
     const pollMs = options.pollMs ?? DEFAULT_POLL_MS;
     if (!Number.isSafeInteger(pollMs) || pollMs < 1) {
       throw new Error("pollMs must be a positive integer");
     }
+    const turnTimeoutMs = options.turnTimeoutMs ?? DEFAULT_TURN_TIMEOUT_MS;
+    if (!Number.isSafeInteger(turnTimeoutMs) || turnTimeoutMs < 1) {
+      throw new Error("turnTimeoutMs must be a positive integer");
+    }
     this.#workspaces = options.workspaces;
     this.#client = options.client;
     this.#now = options.now ?? Date.now;
     this.#pollMs = pollMs;
+    this.#turnTimeoutMs = turnTimeoutMs;
   }
 
   async execute(input: {
@@ -160,7 +168,22 @@ export class QcaTaskExecutor implements CodingTaskExecutor {
 
     // The stream has no replay: after a silent close (or on a replayed task)
     // the recorded events are the only source of truth.
+    const deadline = this.#now() + this.#turnTimeoutMs;
     while (state.end === undefined) {
+      if (this.#now() > deadline) {
+        try {
+          await this.#client.cancelSession(sessionId);
+        } catch {
+          // Best effort: the timeout outcome stands either way.
+        }
+        return {
+          status: "failed",
+          resultText: "",
+          errorText: `qca session turn timed out after ${this.#turnTimeoutMs}ms`,
+          integrationState: "completed",
+          completedAt: this.#now(),
+        };
+      }
       const page = await this.#client.listEvents({
         sessionId,
         ...(state.lastEventId === undefined
