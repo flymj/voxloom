@@ -66,7 +66,7 @@ describe("inspectQcaReadiness when the plane is not configured", () => {
     expect(report.status).toBe("unused");
     expect(report.issues).toEqual([]);
     expect(report.endpointConfigured).toBe(false);
-    expect(report.environmentCount).toBe(0);
+    expect(report.environments).toEqual([]);
     expect(report.agents).toEqual([]);
     expect(fake.sent).toEqual([]);
   });
@@ -111,7 +111,16 @@ describe("inspectQcaReadiness when the plane answers", () => {
     expect(report.status).toBe("ready");
     expect(report.endpointConfigured).toBe(true);
     expect(report.tokenConfigured).toBe(true);
-    expect(report.environmentCount).toBe(2);
+    // A count cannot populate a dropdown, and an operator transcribing an env_*
+    // id is the failure this list exists to prevent: a well-formed but
+    // non-existent id passes the schema regex, then pinRemoteDelegate returns
+    // null for it, and the router degrades to the facade answering inline with
+    // no error anywhere. The id and the name both matter — the id is stored, the
+    // name is what the operator recognises.
+    expect(report.environments).toEqual([
+      { id: ENVIRONMENT_ID, name: "Default" },
+      { id: OTHER_ENVIRONMENT_ID, name: "Sandbox" },
+    ]);
     expect(report.agents).toEqual([
       { id: AGENT_ID, name: "Researcher", version: 3 },
       { id: OTHER_AGENT_ID, name: "Reviewer", version: 11 },
@@ -148,7 +157,7 @@ describe("inspectQcaReadiness when the plane answers", () => {
     const report = await inspectQcaReadiness({ endpoint: ENDPOINT, token: TOKEN, port: fake.port });
 
     expect(report.status).toBe("ready");
-    expect(report.environmentCount).toBe(0);
+    expect(report.environments).toEqual([]);
     expect(report.issues).toEqual([
       "QCA is reachable but no environment is visible to this token",
     ]);
@@ -189,7 +198,7 @@ describe("inspectQcaReadiness when the plane rejects or cannot be reached", () =
     const report = await inspectQcaReadiness({ endpoint: ENDPOINT, token: TOKEN, port: fake.port });
 
     expect(report.status).toBe("failed");
-    expect(report.environmentCount).toBe(0);
+    expect(report.environments).toEqual([]);
     expect(report.agents).toEqual([]);
     expect(report.issues).toHaveLength(1);
     expect(firstIssue(report.issues)).toContain("401");

@@ -11,12 +11,17 @@ export interface QcaReadinessAgent {
   version: number;
 }
 
+export interface QcaReadinessEnvironment {
+  id: string;
+  name: string;
+}
+
 export interface QcaReadinessReport {
   kind: "qca";
   status: "ready" | "unused" | "failed";
   endpointConfigured: boolean;
   tokenConfigured: boolean;
-  environmentCount: number;
+  environments: QcaReadinessEnvironment[];
   agents: QcaReadinessAgent[];
   issues: string[];
 }
@@ -54,7 +59,10 @@ export async function inspectQcaReadiness(
     return report("ready", {
       endpointConfigured: true,
       tokenConfigured: true,
-      environmentCount: environments.length,
+      environments: environments.map((environment) => ({
+        id: environment.id,
+        name: environment.name,
+      })),
       agents: agents.map((agent) => ({ id: agent.id, name: agent.name, version: agent.version })),
       issues: [
         ...(environments.length === 0
@@ -79,7 +87,7 @@ function report(
   fields: {
     endpointConfigured: boolean;
     tokenConfigured: boolean;
-    environmentCount?: number;
+    environments?: QcaReadinessEnvironment[];
     agents?: QcaReadinessAgent[];
     issues?: string[];
   },
@@ -89,7 +97,7 @@ function report(
     status,
     endpointConfigured: fields.endpointConfigured,
     tokenConfigured: fields.tokenConfigured,
-    environmentCount: fields.environmentCount ?? 0,
+    environments: fields.environments ?? [],
     agents: fields.agents ?? [],
     issues: fields.issues ?? [],
   };
