@@ -8,6 +8,7 @@ import { AdminService } from "../src/admin/admin-service.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { CodingTaskService } from "../src/coding/task-service.ts";
 import { DynamicKnowledgeService } from "../src/knowledge/dynamic-service.ts";
+import type { QcaReadinessReport } from "../src/qca/readiness.ts";
 import { CredentialStore } from "../src/secrets/credential-store.ts";
 import { Registry } from "../src/storage/registry.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
@@ -513,6 +514,71 @@ test("administers dream schedules and exposes the per-installation dream journal
       journal: [{ dreamDay: "2026-09-01", status: "completed", entryCount: 2 }],
     });
     expect(() => value.service.dreamJournal(crypto.randomUUID())).toThrow();
+  } finally {
+    value.workspaces.close();
+    value.registry.close();
+  }
+});
+
+function catalogReport(): QcaReadinessReport {
+  return {
+    kind: "qca",
+    status: "ready",
+    endpointConfigured: true,
+    tokenConfigured: true,
+    environments: [{ id: "env_00o8t90v62cxtaibrvv3", name: "Default" }],
+    agents: [{ id: "agent_00o8tennlspa8gg24bn9", name: "flymj", version: 1 }],
+    issues: [],
+  };
+}
+
+test("qcaCatalog returns the port's report unchanged and does not cache it", async () => {
+  const value = fixture();
+  const calls: number[] = [];
+  // The fixture's own service is built without paths and without this port, so
+  // these two construct one from the same handles.
+  const admin = new AdminService({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    credentials: value.credentials,
+    paths: value.paths,
+    qcaReadiness: async () => {
+      calls.push(1);
+      return catalogReport();
+    },
+  });
+  try {
+    expect(await admin.qcaCatalog()).toEqual(catalogReport());
+    expect(await admin.qcaCatalog()).toEqual(catalogReport());
+    // Two calls must reach the port twice. A cache would offer identifiers the
+    // platform no longer lists, which is the silent delegation failure the
+    // catalog exists to prevent: pinRemoteDelegate returns null for an agent the
+    // platform does not list, and the router degrades to the facade answering
+    // inline, with nothing logged.
+    expect(calls).toHaveLength(2);
+  } finally {
+    value.workspaces.close();
+    value.registry.close();
+  }
+});
+
+test("qcaCatalog rejects when the host cannot reach QCA", async () => {
+  const value = fixture();
+  const admin = new AdminService({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    credentials: value.credentials,
+    paths: value.paths,
+  });
+  try {
+    // qcaCatalog is async, so the guard's throw surfaces as a rejection rather
+    // than a synchronous throw. expect(() => …).toThrow would pass vacuously
+    // here against a function that never throws synchronously.
+    //
+    // No unconfigured report is synthesised: inspectQcaReadiness already returns
+    // status "unused" for an empty endpoint and token, so the classification has
+    // one owner. This guard covers only a host that never wired the port.
+    await expect(admin.qcaCatalog()).rejects.toThrow(/unavailable in this host/u);
   } finally {
     value.workspaces.close();
     value.registry.close();

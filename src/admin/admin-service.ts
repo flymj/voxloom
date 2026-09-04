@@ -7,6 +7,7 @@ import type {
   Provider,
 } from "../domain.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
+import type { QcaReadinessReport } from "../qca/readiness.ts";
 import {
   readSettings,
   writeSettings,
@@ -152,11 +153,15 @@ export interface AdminServiceOptions {
   registry: Registry;
   workspaces: WorkspaceManager;
   credentials: CredentialStore;
-  // Optional faces wired by hosts that can reach them: the console provides
-  // all three; CLI commands that never touch them may omit them.
+  // Optional faces wired by hosts that can reach them; CLI commands that never
+  // touch them may omit them.
   paths?: VoxLoomPaths;
   runtimeConfig?: RuntimeConfigDispatch;
   knowloomBridgeFactory?: KnowLoomBridgeFactory;
+  // The QCA platform catalog behind the Agent dialog's two remote dropdowns. A
+  // thunk rather than a report so each call reaches the platform: a cached list
+  // would offer identifiers the platform no longer lists.
+  qcaReadiness?: () => Promise<QcaReadinessReport>;
   dingTalkSmoke?: (input: DingTalkSmokeInput) => Promise<DingTalkSmokeResult>;
   feishuSmoke?: (input: FeishuSmokeInput) => Promise<FeishuSmokeResult>;
   announcementDraft?: AnnouncementDraftPort;
@@ -185,6 +190,7 @@ export class AdminService {
   readonly #credentials: CredentialStore;
   readonly #paths: VoxLoomPaths | null;
   readonly #runtimeConfig: RuntimeConfigDispatch | null;
+  readonly #qcaReadiness: (() => Promise<QcaReadinessReport>) | null;
   readonly #knowloomBridgeFactory: KnowLoomBridgeFactory;
   readonly #dingTalkSmoke: (input: DingTalkSmokeInput) => Promise<DingTalkSmokeResult>;
   readonly #feishuSmoke: (input: FeishuSmokeInput) => Promise<FeishuSmokeResult>;
@@ -197,6 +203,7 @@ export class AdminService {
     this.#credentials = options.credentials;
     this.#paths = options.paths ?? null;
     this.#runtimeConfig = options.runtimeConfig ?? null;
+    this.#qcaReadiness = options.qcaReadiness ?? null;
     this.#knowloomBridgeFactory =
       options.knowloomBridgeFactory ??
       ((endpoint) => new KnowLoomBridge({ endpoint }));
@@ -1500,6 +1507,14 @@ export class AdminService {
     });
   }
 
+  // Returned unchanged and un-cached. No unconfigured state is synthesised here:
+  // inspectQcaReadiness already reports status "unused" for an empty endpoint or
+  // token, so the classification keeps one owner and the console can show the
+  // same reason doctor would.
+  async qcaCatalog(): Promise<QcaReadinessReport> {
+    return await this.#requireQcaReadiness()();
+  }
+
   #knowloom(): KnowLoomBridgePort {
     const endpoint = this.settings().knowloomMcpUrl;
     if (this.#knowloomBridge === null || this.#knowloomBridge.endpoint !== endpoint) {
@@ -1520,6 +1535,13 @@ export class AdminService {
       throw new Error("Runtime model configuration is unavailable in this host");
     }
     return this.#runtimeConfig;
+  }
+
+  #requireQcaReadiness(): () => Promise<QcaReadinessReport> {
+    if (this.#qcaReadiness === null) {
+      throw new Error("QCA platform catalog is unavailable in this host");
+    }
+    return this.#qcaReadiness;
   }
 
   #taskContext(taskId: string) {
