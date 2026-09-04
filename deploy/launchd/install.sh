@@ -19,8 +19,15 @@
 #   VOXLOOM_CONSOLE_PORT   47821
 #   VOXLOOM_CONSOLE_HOST   (empty = loopback default)
 #   VOXLOOM_AERIE_BINARY   (auto-detected from PATH when possible)
+#   VOXLOOM_CODING_EXECUTOR aerie (or "runtime" for the in-process Runtime)
 #   VOXLOOM_QCA_ENDPOINT   (empty = QCA stays unused; usually already exported by
 #                          the shell profile, so run this from an interactive shell)
+#
+# VOXLOOM_CODING_EXECUTOR=aerie makes serve refuse to start unless the installed
+# Aerie CLI passes its strict readiness probe, and that probe becomes mandatory
+# as soon as any enabled Agent carries the "coding" capability pack. Use
+# "runtime" when the installed CLI does not speak the contract this VoxLoom
+# expects. Remote (qca) delegation is independent of this setting either way.
 #
 # There is deliberately no VOXLOOM_QCA_PAT override. The plists are mode 644, so
 # the token is read at exec time from the mode 600 $VOXLOOM_DATA_DIR/qca-pat by
@@ -38,6 +45,7 @@ CONSOLE_PORT="${VOXLOOM_CONSOLE_PORT:-47821}"
 CONSOLE_HOST="${VOXLOOM_CONSOLE_HOST:-}"
 AGENT_PATH="${VOXLOOM_AGENT_PATH:-$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin}"
 AERIE_BIN="${VOXLOOM_AERIE_BINARY:-}"
+CODING_EXECUTOR="${VOXLOOM_CODING_EXECUTOR:-aerie}"
 QCA_ENDPOINT="${VOXLOOM_QCA_ENDPOINT:-}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -50,6 +58,14 @@ QCA_ENV_SCRIPT="$SCRIPT_DIR/load-qca-env.sh"
 
 if [[ -z "$AERIE_BIN" ]]; then
   AERIE_BIN="$(PATH="$AGENT_PATH:$PATH" command -v aerie 2>/dev/null || true)"
+fi
+
+# resolvePaths rejects any other value, and these agents are KeepAlive-supervised,
+# so a typo baked into a plist crash-loops every ThrottleInterval instead of
+# failing here once.
+if [[ "$CODING_EXECUTOR" != "aerie" && "$CODING_EXECUTOR" != "runtime" ]]; then
+  echo "VOXLOOM_CODING_EXECUTOR must be aerie or runtime, got: $CODING_EXECUTOR" >&2
+  exit 64
 fi
 
 xml_escape() {
@@ -95,7 +111,7 @@ $(xml_strings "${args[@]}")
         <key>HOME</key>
         <string>$(xml_escape "$HOME")</string>
         <key>VOXLOOM_CODING_EXECUTOR</key>
-        <string>aerie</string>
+        <string>$(xml_escape "$CODING_EXECUTOR")</string>
 $( [[ -n "$AERIE_BIN" ]] && printf '        <key>VOXLOOM_AERIE_BINARY</key>\n        <string>%s</string>\n' "$(xml_escape "$AERIE_BIN")" )
 $( [[ -n "$QCA_ENDPOINT" ]] && printf '        <key>VOXLOOM_QCA_ENDPOINT</key>\n        <string>%s</string>\n' "$(xml_escape "$QCA_ENDPOINT")" )
     </dict>
