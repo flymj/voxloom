@@ -43,18 +43,31 @@ failed; the receipt says which. The receipt is written to
 
 ## What the automated half verifies
 
-The acknowledgement names the delegate using the same sanitized display name
-the renderers use, and was retained in workspace history under the facade's
-actor id. The completion carries the delegate's signature and was retained under
-the delegate's actor id, not the facade's. Both messages were actually
-delivered, not merely queued. A `CodingTaskDelegated` domain event exists and
-its session id agrees with the persisted delegate record. The facade's context
-precedes the delegate's in retained history.
+The task reached `completed` status and carries a non-empty answer. The
+acknowledgement names the delegate using the same sanitized display name the
+renderers use, and was retained in workspace history under the facade's actor
+id. The completion carries the delegate's signature and was retained under the
+delegate's actor id, not the facade's. Both messages were actually delivered,
+not merely queued. A `CodingTaskDelegated` domain event exists and its session
+id agrees with the persisted delegate record. The facade's context precedes the
+delegate's in retained history.
 
-Two receipt fields are informational rather than independent evidence: the
+The completion text is resolved per message kind, not unioned across the two
+delivery families. When the legacy effect for a kind is already delivered, the
+durable delivery of that same kind is marked delivered without being sent, so a
+delivered durable row is not evidence that its content reached the channel. The
+gate reports the one body that was actually sent.
+
+Three receipt fields are informational rather than independent evidence. The
 `sess_` prefix and the pinned agent version are both already enforced when the
-record is written, so they cannot be wrong on legitimately persisted data. They
+record is written, so they cannot be wrong on legitimately persisted data; they
 are reported so a future relaxation of those write guards shows up here.
+`completion.answered` and `completion.signedByDelegate` are redundant with each
+other on every state currently reachable: dropping either one from the pass
+condition was measured to leave all five harness receipts unchanged. `answered`
+is kept because it states the gate's defining property from the record instead
+of inferring it from rendered text, so it stays honest if the signature wording
+or the renderer ever changes.
 
 `actorChain` order is not stable across runs. The terminal facade context and
 the delegate result share a recorded time and tie-break on a random message id,
@@ -64,19 +77,29 @@ difference in this array as a difference in behaviour.
 
 ## What the operator confirms
 
-Three visible facts in the group, which no local state can prove: the
-acknowledgement said who it was handing the work to, the completion reply was
-signed by that same remote delegate rather than by the facade, and the reply
-answered the original question instead of restating it.
+Three visible facts in the group. Two of them no local state can prove: the
+acknowledgement read as a handoff to a named remote delegate rather than as the
+facade answering for itself, and the completion reply was signed by that same
+delegate rather than by the facade.
+
+The third is now only partly the operator's. That the completion body carries
+the remote answer rather than restating the request is pinned locally by
+`tests/coding-task-delegated.test.ts`, and `completion.answered` reports it in
+the receipt. What remains for the operator is whether that answer actually
+addresses the question asked — local state can show which text was sent, never
+whether it is a good answer.
 
 ## On failure
 
 Read `taskStatus` and `integrationState` in the receipt first. A task that is
 still `running` or `waiting` has not finished, and the gate is simply being run
 too early — wait and rerun. `failed` or `cancelled` means the delegation itself
-did not work; diagnose that before looking at the retention fields. Only once
-the task genuinely completed does a false retention or signature field indicate
-a defect in the delegation path.
+did not work; diagnose that before looking at the retention fields. A task that
+reached `completed` with `completion.answered` false is the remote agent going
+idle without answering: the delegation transport worked and the delegate
+produced nothing, so look at the QCA session rather than at VoxLoom. Only once
+the task genuinely completed with an answer does a false retention or signature
+field indicate a defect in the delegation path.
 
 Never rerun the gate to "get a clean receipt". It reports what happened, and a
 failed receipt from a real run is worth more than a passed one from a task that

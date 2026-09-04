@@ -30,7 +30,11 @@ interface QcaDelegateLiveReceipt {
   };
   conversationVisibleMessages: number;
   acknowledgement: { namedDelegate: boolean; retainedUnderFacade: boolean };
-  completion: { signedByDelegate: boolean; retainedUnderDelegate: boolean };
+  completion: {
+    answered: boolean;
+    signedByDelegate: boolean;
+    retainedUnderDelegate: boolean;
+  };
   actorChain: string[];
   delegatedEvent: { present: boolean; sessionMatchesRecord: boolean };
   status: "passed" | "failed";
@@ -75,17 +79,39 @@ try {
   // acceptance delivery and an acceptance effect, so counting those here made
   // the completion text non-empty — and the visible-message count 2 — for a
   // task whose acknowledgement was the only thing the group ever saw.
+  //
+  // The delivered state is read per kind below rather than filtered up front,
+  // because it decides which of the two families was actually sent.
   const deliveries = store.listCodingTaskDeliveries(attempt).filter(
-    (delivery) => delivery.kind !== "acceptance" && delivery.state === "delivered",
+    (delivery) => delivery.kind !== "acceptance",
   );
   const effects = store.listCodingTaskMessageEffects(task.taskId).filter(
-    (effect) => effect.kind !== "acceptance" && effect.state === "delivered",
+    (effect) => effect.kind !== "acceptance",
   );
   const acceptance = store.getCodingTaskMessageEffect(task.taskId, "acceptance");
-  const completionText = [
-    ...deliveries.map((delivery) => delivery.content),
-    ...effects.map((effect) => effect.content),
-  ].join("\n");
+  // Per-kind precedence, from notification-service.ts:801-823: when the legacy
+  // effect for a kind is already delivered, the durable delivery of that same
+  // kind is transitioned pending→delivering→delivered *without being sent*, so
+  // a delivered durable row is not evidence that its content reached the
+  // channel. Unioning both families reported the two bodies as one message even
+  // though they can contradict each other — an answer-less turn reduces to
+  // failed in the durable family while the legacy record is persisted as
+  // completed.
+  //
+  // This is a truthfulness fix, not a detection fix. Reverting it to the union
+  // leaves every harness case unchanged, because no naturally-reachable state
+  // makes one family signed and the other unsigned any more.
+  const completionKinds = [
+    ...new Set([...deliveries, ...effects].map((row) => row.kind)),
+  ];
+  const completionText = completionKinds
+    .map((kind) => {
+      const effect = effects.find((row) => row.kind === kind);
+      if (effect?.state === "delivered") return effect.content;
+      const delivery = deliveries.find((row) => row.kind === kind);
+      return delivery?.state === "delivered" ? delivery.content : "";
+    })
+    .join("\n");
   // The renderers sign with the sanitized name, not the registry name, so the
   // gate has to compare against the same string or a delegate named "@ops"
   // reports a false failure. The signature itself is read through the renderer
@@ -160,6 +186,10 @@ try {
       retainedUnderFacade: taskActorChain.includes(task.agentId),
     },
     completion: {
+      // States the gate's defining property from the record rather than
+      // inferring it from rendered text. Redundant with signedByDelegate today;
+      // it stays honest if the signature wording or renderer ever changes.
+      answered: task.resultText.trim() !== "",
       signedByDelegate: completionText.includes(signature),
       retainedUnderDelegate: taskActorChain.includes(task.delegate.agentId),
     },
@@ -172,9 +202,11 @@ try {
     status: "failed",
   };
   const automated =
+    receipt.taskStatus === "completed" &&
     receipt.conversationVisibleMessages === 2 &&
     receipt.acknowledgement.namedDelegate &&
     receipt.acknowledgement.retainedUnderFacade &&
+    receipt.completion.answered &&
     receipt.completion.signedByDelegate &&
     receipt.completion.retainedUnderDelegate &&
     receipt.delegatedEvent.present &&
