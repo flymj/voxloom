@@ -20,6 +20,7 @@ import { TaskRunner } from "./coding/task-runner.ts";
 import { CodingTaskExecutorRouter } from "./coding/executor-router.ts";
 import { IntegrationCoordinator } from "./coding/integration-coordinator.ts";
 import { CodingNotificationScheduler } from "./coding/notification-service.ts";
+import { requiresLocalCodingExecutor } from "./coding/local-executor.ts";
 import { DreamScheduler } from "./dream/dream-scheduler.ts";
 import { DreamService } from "./dream/dream-service.ts";
 import { RuntimeHost } from "./runtime/runtime-host.ts";
@@ -477,9 +478,7 @@ export class AppHost {
         feishu: new FeishuAdapter(adapterOptions),
         workbench: workbenchAdapter,
       });
-      const codingConfigured = registry.listAgents().some(
-        (agent) => agent.enabled && agent.capabilityPacks.includes("coding"),
-      );
+      const codingConfigured = requiresLocalCodingExecutor(registry.listAgents());
       const unfinishedAerieTasks = hasUnfinishedAerieTasks(registry, workspaces);
       const aerieRequired =
         unfinishedAerieTasks || (paths.codingExecutor === "aerie" && codingConfigured);

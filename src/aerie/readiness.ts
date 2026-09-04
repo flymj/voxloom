@@ -3,6 +3,7 @@ import { accessSync, constants, existsSync, readFileSync, realpathSync } from "n
 import { isAbsolute, join } from "node:path";
 
 import type { VoxLoomPaths } from "../config/paths.ts";
+import { localCodingAgents } from "../coding/local-executor.ts";
 import { PublicPathPolicy } from "../presentation/public-path-policy.ts";
 import type { Registry } from "../storage/registry.ts";
 import { WorkspaceManager } from "../workspaces/workspace-manager.ts";
@@ -54,9 +55,7 @@ export async function inspectAerieReadiness(
   registry: Registry,
   options: { requireAerie?: boolean } = {},
 ): Promise<AerieReadinessReport> {
-  const configured = registry.listAgents().some(
-    (agent) => agent.enabled && agent.capabilityPacks.includes("coding"),
-  );
+  const configured = localCodingAgents(registry.listAgents()).length > 0;
   const taskRequirements = inspectAerieTaskRequirements(paths, registry);
   const resumableTaskCount = taskRequirements.resumableTaskCount;
   const required = options.requireAerie === true || configured || taskRequirements.modelIds.size > 0;
@@ -121,9 +120,7 @@ export async function inspectAerieReadiness(
   }
   const binaryIdentity = aerieExecutableIdentity(binary);
   const configuredModelIds = new Set(paths.codingExecutor === "aerie"
-    ? registry.listAgents()
-      .filter((agent) => agent.enabled && agent.capabilityPacks.includes("coding"))
-      .map((agent) => agent.modelId)
+    ? localCodingAgents(registry.listAgents()).map((agent) => agent.modelId)
     : []);
   for (const modelId of taskRequirements.modelIds) configuredModelIds.add(modelId);
   try {

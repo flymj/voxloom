@@ -4,7 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { qcaDelegateProbe, qcaExecutorBinding } from "../src/app.ts";
-import type { AgentKind } from "../src/domain.ts";
+import {
+  localCodingAgents,
+  requiresLocalCodingExecutor,
+} from "../src/coding/local-executor.ts";
+import type { AgentDefinition, AgentKind } from "../src/domain.ts";
 import { QcaClient } from "../src/qca/qca-client.ts";
 import { runsCodingLocally } from "../src/qca/remote-agent.ts";
 import { QcaTaskExecutor } from "../src/qca/qca-task-executor.ts";
@@ -96,4 +100,81 @@ test("runsCodingLocally refuses to guess about an unrecognised kind", () => {
   expect(() => runsCodingLocally({ kind: "hosted" as AgentKind })).toThrow(
     /unrecognized Agent kind hosted/u,
   );
+});
+
+function agent(overriding: {
+  enabled?: boolean;
+  kind?: AgentKind;
+  capabilityPacks?: AgentDefinition["capabilityPacks"];
+  modelId?: string;
+}): AgentDefinition {
+  return {
+    agentId: crypto.randomUUID(),
+    displayName: "fixture",
+    instructions: "fixture",
+    modelId: overriding.modelId ?? "fixture:model",
+    capabilityPacks: overriding.capabilityPacks ?? ["assistant"],
+    codingExecutionMode: "background",
+    limits: {
+      maxConcurrentTasks: null,
+      maxChildAgentsPerTask: null,
+      maxTaskRuntimeSeconds: null,
+      maxChildRuntimeSeconds: null,
+      maxToolCallsPerTask: null,
+    },
+    knowloomKbs: [],
+    dreamTime: null,
+    kind: overriding.kind ?? "local",
+    qcaAgentId: overriding.kind === "qca" ? "agent_00o8tennlspa8gg24bn9" : "",
+    qcaEnvironmentId:
+      overriding.kind === "qca" ? "env_00o8t90v62cxtaibrvv3" : "",
+    enabled: overriding.enabled ?? true,
+    revision: 1,
+  };
+}
+
+test("requiresLocalCodingExecutor ignores remote Agents", () => {
+  // A remote Agent's coding runs on the QCA platform through QcaTaskExecutor,
+  // selected by the router on the task's own executorKind. It never touches a
+  // local executor, so it must not make one mandatory at startup.
+  expect(requiresLocalCodingExecutor([])).toBe(false);
+  expect(requiresLocalCodingExecutor([
+    agent({ kind: "qca", capabilityPacks: ["coding"] }),
+  ])).toBe(false);
+  expect(requiresLocalCodingExecutor([
+    agent({ capabilityPacks: ["assistant"] }),
+  ])).toBe(false);
+  expect(requiresLocalCodingExecutor([
+    agent({ enabled: false, capabilityPacks: ["coding"] }),
+  ])).toBe(false);
+  expect(requiresLocalCodingExecutor([
+    agent({ capabilityPacks: ["assistant", "coding"] }),
+  ])).toBe(true);
+  expect(requiresLocalCodingExecutor([
+    agent({ kind: "qca", capabilityPacks: ["coding"] }),
+    agent({ capabilityPacks: ["coding"] }),
+  ])).toBe(true);
+});
+
+test("localCodingAgents keeps a remote Agent's modelId out of the local set", () => {
+  // The list, not just the boolean, is what src/aerie/readiness.ts maps to
+  // configuredModelIds — and modelsReady requires the Aerie model probe to
+  // recognise every id in it. A remote Agent carries the qca:remote sentinel,
+  // which no probe returns, so leaking it here fails the Aerie readiness probe
+  // and can stop serve from starting once any local Agent also codes.
+  const remote = agent({
+    kind: "qca",
+    capabilityPacks: ["coding"],
+    modelId: "qca:remote",
+  });
+  const local = agent({
+    capabilityPacks: ["coding"],
+    modelId: "bailian:qwen3.8-flash",
+  });
+
+  expect(localCodingAgents([remote])).toEqual([]);
+  expect(localCodingAgents([remote, local])).toEqual([local]);
+  expect(localCodingAgents([remote, local]).map((item) => item.modelId)).toEqual([
+    "bailian:qwen3.8-flash",
+  ]);
 });
