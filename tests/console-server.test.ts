@@ -959,3 +959,20 @@ test("the Agent dialog offers a kind selector fed by the platform catalog", () =
   expect(CONSOLE_JS).toContain('modelId: String(values.get("modelId") || "")');
   expect(() => new Function(CONSOLE_JS)).not.toThrow();
 });
+
+test("the Agents list distinguishes a remote Agent and shows what it points at", () => {
+  // renderAgents never read agent.kind, so a remote Agent was visually identical
+  // to a local one, and its monospace line printed qca:remote -- a sentinel that
+  // is required by the schema but inert, because the remote session runs on the
+  // platform agent's own model. Printing the platform agent id instead is what
+  // lets an operator tell two facades over different remote agents apart.
+  expect(CONSOLE_JS).toContain(
+    'agent.kind === "qca" ? agent.qcaAgentId : agent.modelId',
+  );
+  expect(CONSOLE_JS).toContain("远端 QCA");
+  // Exactly one use, the chip. Without a count, a second occurrence of this
+  // label anywhere in the bundle -- a hint, an option, an error string -- would
+  // keep the assertion above green after the chip itself was deleted.
+  expect(CONSOLE_JS.match(/远端 QCA/gu)?.length).toBe(1);
+  expect(() => new Function(CONSOLE_JS)).not.toThrow();
+});
