@@ -489,7 +489,7 @@ test("classifies a session error as a failed outcome", async () => {
   expect(outcome.status).toBe("failed");
   expect(outcome.errorText).toContain("agent exploded");
   expect(outcome.resultText).toBe("");
-  expect(outcome.integrationState).toBe("completed");
+  expect(outcome.integrationState).toBe("pending");
 });
 
 test("classifies a terminated session as cancelled when cancellation was requested", async () => {
@@ -523,7 +523,7 @@ test("classifies a terminated session as cancelled when cancellation was request
   });
 
   expect(outcome.status).toBe("cancelled");
-  expect(outcome.integrationState).toBe("completed");
+  expect(outcome.integrationState).toBe("pending");
 });
 
 test("cancel forwards to the platform only when a session is bound", async () => {
@@ -671,6 +671,91 @@ test("fails the turn and cancels the session when the poll loop exceeds the dead
 
   expect(outcome.status).toBe("failed");
   expect(outcome.errorText).toContain("timed out");
-  expect(outcome.integrationState).toBe("completed");
+  expect(outcome.integrationState).toBe("pending");
+  expect(client.cancelledSessions).toEqual([SESSION_ID]);
+});
+
+test("bounds the streaming phase by the same deadline as the poll loop", async () => {
+  const value = fixture("qca-task-12");
+  let clock = NOW;
+  let produced = 0;
+  const base = fakeClient({ recorded: [] });
+  const client: FakeClient = {
+    ...base,
+    async listEvents(input) {
+      clock += 400;
+      return base.listEvents(input);
+    },
+    // A remote agent that never stops emitting non-turn-end events. Each one
+    // resets the transport's idle deadline, so only the turn bound can stop it.
+    async *streamTurnEvents() {
+      for (let index = 0; index < 50; index += 1) {
+        clock += 400;
+        produced += 1;
+        yield qcaEvent(`evt_${index}`, "agent.thinking", { text: "still working" });
+      }
+      return undefined;
+    },
+  };
+
+  const outcome = await new QcaTaskExecutor({
+    workspaces: value.workspaces,
+    client,
+    now: () => clock,
+    pollMs: 1,
+    turnTimeoutMs: 1_000,
+  }).execute({
+    schedule: schedule("qca-task-12"),
+    installation: installation(),
+    task: value.task,
+  });
+
+  expect(produced).toBeLessThan(10);
+  expect(outcome.status).toBe("failed");
+  expect(outcome.errorText).toContain("timed out");
+  expect(outcome.integrationState).toBe("pending");
+  expect(client.cancelledSessions).toEqual([SESSION_ID]);
+});
+
+test("classifies a turn that times out after a cancellation request as cancelled", async () => {
+  const value = fixture("qca-task-13", SESSION_ID);
+  let clock = NOW;
+  let polls = 0;
+  const base = fakeClient({ recorded: [] });
+  const client: FakeClient = {
+    ...base,
+    async listEvents(input) {
+      clock += 400;
+      polls += 1;
+      if (polls === 1) {
+        const current = value.store.getCodingTask("qca-task-13")!;
+        value.store.transitionCodingTask({
+          taskId: current.taskId,
+          expectedRevision: current.revision,
+          expectedStatus: "running",
+          nextStatus: "cancelling",
+          updatedAt: 30,
+          eventType: "cancel.requested",
+          detail: {},
+        });
+      }
+      return base.listEvents(input);
+    },
+  };
+
+  const outcome = await new QcaTaskExecutor({
+    workspaces: value.workspaces,
+    client,
+    now: () => clock,
+    pollMs: 1,
+    turnTimeoutMs: 1_000,
+  }).execute({
+    schedule: schedule("qca-task-13"),
+    installation: installation(),
+    task: value.task,
+  });
+
+  expect(outcome.status).toBe("cancelled");
+  expect(outcome.integrationState).toBe("pending");
   expect(client.cancelledSessions).toEqual([SESSION_ID]);
 });

@@ -116,6 +116,11 @@ export class QcaTaskExecutor implements CodingTaskExecutor {
       throw new Error(`coding task ${task.taskId} has no delegate record`);
     }
     const delegate = record.delegate;
+    // One bound for the whole turn. The transport's stream deadline is an idle
+    // deadline that a chatty remote agent resets on every event, so elapsed
+    // time has to be enforced here — across the streaming phase, not just the
+    // poll loop that follows it.
+    const deadline = this.#now() + this.#turnTimeoutMs;
 
     const state: TurnState = {
       lastEventId: undefined,
@@ -144,9 +149,14 @@ export class QcaTaskExecutor implements CodingTaskExecutor {
       const stream = this.#client.streamTurnEvents(sessionId);
       const first = stream.next();
       await this.#client.sendUserMessage(sessionId, task.request);
+      let streamTimedOut = false;
       try {
         let step = await first;
         while (step.done !== true) {
+          if (this.#now() > deadline) {
+            streamTimedOut = true;
+            break;
+          }
           await this.#observe(step.value, state, input.onPublicOutput);
           step = await stream.next();
         }
@@ -154,7 +164,15 @@ export class QcaTaskExecutor implements CodingTaskExecutor {
         // A dropped stream is not a failed turn: the poll loop below picks up
         // from the last observed event. Anything non-retryable is real.
         if (!(error instanceof QcaClientError) || !error.retryable) throw error;
+      } finally {
+        // Releasing the generator is what aborts the underlying SSE request.
+        try {
+          await stream.return?.(undefined);
+        } catch {
+          // Closing an already-broken stream is best effort.
+        }
       }
+      if (streamTimedOut) return await this.#timeout(store, task.taskId, sessionId);
 
       // The SSE subscription can land mid-turn and catch the idle marker while
       // missing the answer itself; the recorded events still have it.
@@ -168,21 +186,9 @@ export class QcaTaskExecutor implements CodingTaskExecutor {
 
     // The stream has no replay: after a silent close (or on a replayed task)
     // the recorded events are the only source of truth.
-    const deadline = this.#now() + this.#turnTimeoutMs;
     while (state.end === undefined) {
       if (this.#now() > deadline) {
-        try {
-          await this.#client.cancelSession(sessionId);
-        } catch {
-          // Best effort: the timeout outcome stands either way.
-        }
-        return {
-          status: "failed",
-          resultText: "",
-          errorText: `qca session turn timed out after ${this.#turnTimeoutMs}ms`,
-          integrationState: "completed",
-          completedAt: this.#now(),
-        };
+        return await this.#timeout(store, task.taskId, sessionId);
       }
       const page = await this.#client.listEvents({
         sessionId,
@@ -309,6 +315,30 @@ export class QcaTaskExecutor implements CodingTaskExecutor {
     }
   }
 
+  async #timeout(
+    store: WorkspaceStore,
+    taskId: string,
+    sessionId: string,
+  ): Promise<CodingTaskExecutionOutcome> {
+    try {
+      await this.#client.cancelSession(sessionId);
+    } catch {
+      // Best effort: the timeout outcome stands either way.
+    }
+    // The coordinator polls cancellation on its heartbeat, so a turn that runs
+    // out of time may already have been cancelled by the user.
+    const cancelling = store.getCodingTask(taskId)?.status === "cancelling";
+    return {
+      status: cancelling ? "cancelled" : "failed",
+      resultText: "",
+      errorText: cancelling
+        ? ""
+        : `qca session turn timed out after ${this.#turnTimeoutMs}ms`,
+      integrationState: "pending",
+      completedAt: this.#now(),
+    };
+  }
+
   #outcome(
     store: WorkspaceStore,
     taskId: string,
@@ -332,7 +362,7 @@ export class QcaTaskExecutor implements CodingTaskExecutor {
         status: "failed",
         resultText: "",
         errorText: `qca session failed: ${detail}`,
-        integrationState: "completed",
+        integrationState: "pending",
         completedAt,
       };
     }
@@ -341,7 +371,7 @@ export class QcaTaskExecutor implements CodingTaskExecutor {
       status: cancelling ? "cancelled" : "failed",
       resultText: "",
       errorText: cancelling ? "" : "qca session terminated unexpectedly",
-      integrationState: "completed",
+      integrationState: "pending",
       completedAt,
     };
   }
