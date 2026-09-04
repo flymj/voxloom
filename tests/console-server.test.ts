@@ -938,6 +938,14 @@ test("the Agent dialog offers a kind selector fed by the platform catalog", () =
   // console and doctor cannot tell the operator two different stories.
   expect(CONSOLE_JS).toContain('catalog.status === "ready"');
   expect(CONSOLE_JS).toContain("catalog.issues[0]");
+  // Pinning the two ternaries as one concatenation, not " disabled" on its own:
+  // a flipped polarity would disable the remote option exactly when the catalog
+  // is ready and enable it when it is not, which a substring check on either
+  // fragment still passes. Deleting the guard entirely was mutation M10, and it
+  // survived every assertion this test had before this one.
+  expect(CONSOLE_JS).toContain(
+    '(item.kind === "qca" ? " selected" : "") + (ready ? "" : " disabled")',
+  );
   // A platform agent already registered locally is annotated rather than
   // blocked: qca_agent_id has no uniqueness constraint, so a duplicate is legal.
   expect(CONSOLE_JS).toContain("已注册为「");
