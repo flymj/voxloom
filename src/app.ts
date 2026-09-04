@@ -303,9 +303,11 @@ export function qcaExecutorBinding(options: {
   };
 }
 
-// Kept separate from qcaExecutorBinding rather than folded into its return
-// value: that object is spread directly into the CodingTaskExecutorRouter
-// constructor, and an extra key there is an excess property.
+// Separate from qcaExecutorBinding rather than folded into its return value:
+// that object is spread into the CodingTaskExecutorRouter constructor, and a
+// spread carries no excess-property check, so an extra key would be passed
+// along and silently ignored rather than caught. The inputs differ too — the
+// binding needs a WorkspaceManager, the probe does not.
 export function qcaDelegateProbe(options: {
   endpoint: string;
   token: string;
@@ -535,6 +537,10 @@ export class AppHost {
             }),
             knownSecrets,
           });
+      // Read once and shared: the executor binding and the delegate probe must
+      // agree on the credential, and two separate reads would make that
+      // agreement a coincidence rather than a construction.
+      const qcaToken = readInjectedQcaPat() ?? "";
       const codingExecutor = new CodingTaskExecutorRouter({
         runtime: { identity: "runtime", executor: runtimeExecutor },
         ...(aerieExecutor === null
@@ -542,14 +548,14 @@ export class AppHost {
           : { aerie: { identity: aerieIdentity, executor: aerieExecutor } }),
         ...qcaExecutorBinding({
           endpoint: paths.qcaEndpoint,
-          token: readInjectedQcaPat() ?? "",
+          token: qcaToken,
           workspaces,
         }),
       });
       const settings = readSettings(paths);
       const delegateProbe = qcaDelegateProbe({
         endpoint: paths.qcaEndpoint,
-        token: readInjectedQcaPat() ?? "",
+        token: qcaToken,
       });
       dispatcher = new Dispatcher({
         registry,

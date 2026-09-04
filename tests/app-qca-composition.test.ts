@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { qcaDelegateProbe, qcaExecutorBinding } from "../src/app.ts";
+import { QcaClient } from "../src/qca/qca-client.ts";
 import { QcaTaskExecutor } from "../src/qca/qca-task-executor.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
 
@@ -44,15 +45,32 @@ test("qcaDelegateProbe is undefined when the endpoint or token is missing", () =
   expect(qcaDelegateProbe({ endpoint: "https://qca.example", token: "   " })).toBeUndefined();
 });
 
-test("qcaDelegateProbe is configured under exactly the same conditions as qcaExecutorBinding", () => {
-  const manager = workspaces();
-  const cases = [
-    { endpoint: "", token: PAT },
-    { endpoint: ENDPOINT, token: "" },
-    { endpoint: ENDPOINT, token: "   " },
-    { endpoint: ENDPOINT, token: PAT },
-  ];
-  for (const options of cases) {
+test("qcaDelegateProbe builds its client from the endpoint it is given", () => {
+  // The guard is the only thing between a caller and FetchQcaHttpPort's
+  // constructor, which rejects a non-https endpoint. So this throws only if
+  // options.endpoint really reaches the port: a probe hardcoded to some other
+  // endpoint would construct happily and pass every negative assertion above.
+  //
+  // The token has no equivalent observation. The guard already returns
+  // undefined for a blank one, so the port's empty-token rejection is
+  // unreachable from here, and nothing else exposes the value.
+  expect(() => qcaDelegateProbe({ endpoint: "http://qca.example", token: PAT })).toThrow(
+    "qca endpoint must be an https url",
+  );
+  expect(qcaDelegateProbe({ endpoint: ENDPOINT, token: PAT })).toBeInstanceOf(QcaClient);
+});
+
+const PARITY_CASES = [
+  { endpoint: "", token: PAT },
+  { endpoint: ENDPOINT, token: "" },
+  { endpoint: ENDPOINT, token: "   " },
+  { endpoint: ENDPOINT, token: PAT },
+];
+
+test.each(PARITY_CASES)(
+  "qcaDelegateProbe agrees with qcaExecutorBinding for %j",
+  (options) => {
+    const manager = workspaces();
     const probe = qcaDelegateProbe(options);
     const bound = qcaExecutorBinding({ ...options, workspaces: manager });
     // A deployment that can run a remote turn must also be able to pin its
@@ -60,5 +78,5 @@ test("qcaDelegateProbe is configured under exactly the same conditions as qcaExe
     // admission cannot honour — and a whitespace-only token is exactly the
     // case that diverges if one guard trims and the other does not.
     expect(probe === undefined).toBe(bound.qca === undefined);
-  }
-});
+  },
+);
