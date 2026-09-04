@@ -44,6 +44,7 @@ import type { CodingTaskExecutor } from "../coding/task-scheduler.ts";
 import type { CodingTaskRecord } from "../coding/task-model.ts";
 import { IntakeRouter } from "./intake-router.ts";
 import type { QcaDelegateProbe } from "../qca/delegate-roster.ts";
+import { canFrontConversation } from "../qca/remote-agent.ts";
 import { renderCodingTaskStreamingUnavailableAcknowledgement } from "./task-admission-service.ts";
 import { PublicPathPolicy } from "../presentation/public-path-policy.ts";
 import {
@@ -1192,14 +1193,26 @@ export class Dispatcher {
     this.#registry.completeInbox(inbox.inboxId);
   }
 
+  // The workbench peer handoff opens a thread for whoever it picks, and opening
+  // a thread binds that Agent as the conversation's facade. A remote Agent
+  // cannot be bound, so it is not a teammate: naming one makes openAgentThread
+  // throw, and the operator's message is retried to exhaustion and dropped with
+  // no reply. Remote delegation is a separate route (IntakeRouter's
+  // remote_delegate) and never needs a thread of its own here.
+  #workbenchTeammates(currentAgentId: string): AgentDefinition[] {
+    return this.#registry.listAgents().filter(
+      (item) => item.enabled &&
+        canFrontConversation(item) &&
+        item.agentId !== currentAgentId,
+    );
+  }
+
   #workbenchInstructions(
     event: ChannelEvent,
     agent: AgentDefinition,
   ): string[] {
     if (event.provider !== "workbench") return [];
-    const teammates = this.#registry.listAgents().filter(
-      (item) => item.enabled && item.agentId !== agent.agentId,
-    );
+    const teammates = this.#workbenchTeammates(agent.agentId);
     const instruction = workbenchTeamInstruction(agent, teammates);
     return instruction === "" ? [] : [instruction];
   }
@@ -1215,9 +1228,7 @@ export class Dispatcher {
       return false;
     }
     if (!isWorkbenchOperator(input.event.senderId)) return false;
-    const teammates = this.#registry.listAgents().filter(
-      (item) => item.enabled && item.agentId !== input.agent.agentId,
-    );
+    const teammates = this.#workbenchTeammates(input.agent.agentId);
     const mentioned = parseWorkbenchMention(input.event.text);
     const mentionedAgent = mentioned === null
       ? null

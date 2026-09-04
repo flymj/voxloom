@@ -290,6 +290,61 @@ test("workbench HTTP opens an agent thread and accepts a message", async () => {
   }
 });
 
+test("workbench session does not list a remote Agent as an openable thread", async () => {
+  const value = fixture();
+  const facade = value.registry.createAgent({
+    displayName: "幕僚长",
+    instructions: "Answer.",
+    modelId: "fixture:model",
+    capabilityPacks: ["assistant", "coding"],
+  });
+  value.registry.createAgent({
+    displayName: "远端编码专家",
+    instructions: "在远端环境里执行编码工作。",
+    modelId: "fixture:model",
+    capabilityPacks: ["coding"],
+    kind: "qca",
+    qcaAgentId: "agent_00o8tennlspa8gg24bn9",
+    qcaEnvironmentId: "env_00o8t90v62cxtaibrvv3",
+  });
+  const connection = ensureWorkbenchConnection(value.registry, value.credentials);
+  const adapter = new WorkbenchAdapter({
+    credentials: value.credentials,
+    acceptInbound: async (event) => {
+      const accepted = value.registry.acceptEvent(event);
+      return { inboxId: accepted.inboxId, duplicate: !accepted.inserted };
+    },
+    listen: { hostname: "127.0.0.1", port: 0 },
+    registry: value.registry,
+    workspaces: value.workspaces,
+  });
+  try {
+    await adapter.connect(connection);
+    live.push({ adapter, connectionId: connection.connectionId });
+    const openUrl = adapter.openUrl()!;
+    const origin = openUrl.slice(0, openUrl.indexOf("/#"));
+    const token = decodeURIComponent(
+      new URL(openUrl).hash.replace(/^#token=/, ""),
+    );
+    const session = await fetch(`${origin}/api/workbench/v1/session`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    const body = await session.json() as {
+      agents: Array<{ agentId: string; conversationId: string }>;
+    };
+    // Each listed Agent is a thread the UI can open, and opening one binds it as
+    // a conversation facade. A kind:"qca" Agent has no channel of its own, so
+    // listing it offers a click that assertConversationFacadeAgent rejects.
+    expect(body.agents.map((agent) => agent.agentId)).toEqual([facade.agentId]);
+    expect(body.agents.map((agent) => agent.conversationId)).toEqual([
+      workbenchConversationId(facade.agentId),
+    ]);
+  } finally {
+    value.workspaces.close();
+    value.registry.close();
+  }
+});
+
 test("workbench reuses one persisted access token", () => {
   const value = fixture();
   try {

@@ -18,6 +18,7 @@ import type { ChannelConnection, OutboundMessage } from "../../domain.ts";
 import type { CredentialStore } from "../../secrets/credential-store.ts";
 import type { Registry } from "../../storage/registry.ts";
 import type { WorkspaceManager } from "../../workspaces/workspace-manager.ts";
+import { canFrontConversation } from "../../qca/remote-agent.ts";
 import {
   WORKBENCH_CSS,
   WORKBENCH_HTML,
@@ -528,7 +529,11 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     if (registry === undefined) {
       return { connectionId, agents: [] };
     }
-    const agents = registry.listAgents().filter((agent) => agent.enabled);
+    // Every Agent listed here is a thread the UI can open, and opening one binds
+    // it as that conversation's facade, so a remote Agent must not be offered.
+    const agents = registry.listAgents().filter(
+      (agent) => agent.enabled && canFrontConversation(agent),
+    );
     return {
       connectionId,
       agents: agents.map((agent) => {

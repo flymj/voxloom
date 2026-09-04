@@ -266,3 +266,181 @@ test("current Agent can delegate to a teammate without an @mention", async () =>
     registry.close();
   }
 });
+
+// A kind:"qca" Agent has no channel of its own, so it can never front a
+// conversation. Enumerating it as a workbench teammate therefore hands the
+// team-route model a colleague that openAgentThread cannot open: bindGroup
+// reaches assertConversationFacadeAgent and throws, and the operator's message
+// is retried to exhaustion and dropped with no reply.
+async function teamWithRemoteAgent(workerId: string) {
+  const root = mkdtempSync(join(tmpdir(), "voxloom-workbench-remote-"));
+  roots.push(root);
+  const paths = resolvePaths(root);
+  const registry = Registry.open(paths.registryDb);
+  const workspaces = new WorkspaceManager(paths.workspacesDir);
+  const credentials = CredentialStore.open(paths.credentialsFile);
+  const inbound: ChannelEvent[] = [];
+  const connection = ensureWorkbenchConnection(registry, credentials);
+  const adapter = new WorkbenchAdapter({
+    credentials,
+    acceptInbound: async (event) => {
+      inbound.push(event);
+      const accepted = registry.acceptEvent(event);
+      return { inboxId: accepted.inboxId, duplicate: !accepted.inserted };
+    },
+    listen: { enabled: false },
+    registry,
+    workspaces,
+  });
+  const lead = registry.createAgent({
+    displayName: "幕僚长",
+    instructions: "协调同事。",
+    modelId: "fixture:model",
+    capabilityPacks: ["assistant", "coding"],
+  });
+  const coder = registry.createAgent({
+    displayName: "研发助手",
+    instructions: "处理代码。",
+    modelId: "fixture:model",
+    capabilityPacks: ["assistant"],
+  });
+  const remote = registry.createAgent({
+    displayName: "远端编码专家",
+    instructions: "在远端环境里执行编码工作。",
+    modelId: "fixture:model",
+    capabilityPacks: ["coding"],
+    kind: "qca",
+    qcaAgentId: "agent_00o8tennlspa8gg24bn9",
+    qcaEnvironmentId: "env_00o8t90v62cxtaibrvv3",
+  });
+  await adapter.connect(connection);
+  live.push({ adapter, connectionId: connection.connectionId });
+  adapter.openAgentThread(connection.connectionId, lead.agentId);
+  adapter.openAgentThread(connection.connectionId, coder.agentId);
+  return { registry, workspaces, adapter, connection, inbound, lead, coder, remote, workerId };
+}
+
+test("does not offer a remote Agent to either workbench team roster", async () => {
+  const value = await teamWithRemoteAgent("workbench-roster");
+  const runtime = new FakeRuntime();
+  const originalRun = runtime.run.bind(runtime);
+  // The override returns without calling originalRun, so FakeRuntime.calls never
+  // sees the team-route input. Capture its instruction here instead.
+  let teamRouteRoster = "";
+  runtime.run = async (input, options) => {
+    if (input.sessionScopeId.endsWith("team-route")) {
+      teamRouteRoster = input.instructions.join("\n");
+      return {
+        correlationId: input.correlationId,
+        runtimeSessionId: `session:${input.sessionScopeId}`,
+        runtimeRunId: `run:${input.correlationId}`,
+        status: "completed" as const,
+        resultText: '{"action":"handle"}',
+        errorText: "",
+      };
+    }
+    return await originalRun(input, options);
+  };
+  try {
+    const dispatcher = new Dispatcher({
+      registry: value.registry,
+      runtime,
+      channels: value.adapter,
+      workbench: value.adapter,
+      workerId: value.workerId,
+      leaseMs: 1_000,
+      maxAttempts: 3,
+      workspaces: value.workspaces,
+    });
+    await value.adapter.ingest({
+      connectionId: value.connection.connectionId,
+      conversationId: workbenchConversationId(value.lead.agentId),
+      text: "仓库发布流程要怎么改？",
+      conversationTitle: "幕僚长",
+    });
+    await dispatcher.tick();
+
+    // The local teammate stays available; only the remote Agent is withdrawn.
+    expect(teamRouteRoster).toContain(value.coder.displayName);
+    expect(teamRouteRoster).not.toContain(value.remote.displayName);
+    expect(teamRouteRoster).not.toContain(value.remote.agentId);
+
+    const operatorFacing = runtime.calls
+      .flatMap((call) => call.instructions)
+      .find((instruction) => instruction.startsWith("WORKBENCH_TEAM")) ?? "";
+    expect(operatorFacing).toContain(value.coder.displayName);
+    expect(operatorFacing).not.toContain(value.remote.displayName);
+    expect(operatorFacing).not.toContain(value.remote.agentId);
+  } finally {
+    value.workspaces.close();
+    value.registry.close();
+  }
+});
+
+test("does not hand work to a remote Agent the team-route model named anyway", async () => {
+  const value = await teamWithRemoteAgent("workbench-remote-handoff");
+  const runtime = new FakeRuntime();
+  const originalRun = runtime.run.bind(runtime);
+  runtime.run = async (input, options) => {
+    if (input.sessionScopeId.endsWith("team-route")) {
+      return {
+        correlationId: input.correlationId,
+        runtimeSessionId: `session:${input.sessionScopeId}`,
+        runtimeRunId: `run:${input.correlationId}`,
+        status: "completed" as const,
+        resultText: JSON.stringify({
+          action: "delegate",
+          agentId: value.remote.agentId,
+          brief: "在远端实现 isPalindrome。",
+          note: "这件事交给远端编码专家。",
+        }),
+        errorText: "",
+      };
+    }
+    return await originalRun(input, options);
+  };
+  try {
+    const dispatcher = new Dispatcher({
+      registry: value.registry,
+      runtime,
+      channels: value.adapter,
+      workbench: value.adapter,
+      workerId: value.workerId,
+      leaseMs: 1_000,
+      maxAttempts: 3,
+      workspaces: value.workspaces,
+    });
+    const posted = await value.adapter.ingest({
+      connectionId: value.connection.connectionId,
+      conversationId: workbenchConversationId(value.lead.agentId),
+      text: "请在远端实现一个 isPalindrome 函数。",
+      conversationTitle: "幕僚长",
+    });
+    await dispatcher.tick();
+
+    // openAgentThread throws before the peer ingest, so an absent peer event
+    // proves nothing, and getRun is still null on the first attempt because the
+    // error is classified retryable and the backoff grows — production needed
+    // five attempts to reach a terminal receipt. The inbox row and the retained
+    // reply discriminate on a single tick: the throw parks the message with the
+    // facade assertion in lastError and retains nothing, while falling through
+    // completes it and answers.
+    const inbox = value.registry.getInbox(posted.inboxId)!;
+    expect(inbox.lastError).toBe("");
+    expect(inbox.status).toBe("completed");
+    expect(value.inbound.some((event) =>
+      event.conversationId === workbenchConversationId(value.remote.agentId)
+    )).toBe(false);
+    const leadMessages = value.workspaces.open(
+      value.registry.findInstallation(
+        "workbench",
+        value.connection.connectionId,
+        workbenchConversationId(value.lead.agentId),
+      )!,
+    ).listConversationMessages();
+    expect(leadMessages.some((message) => message.direction === "assistant")).toBe(true);
+  } finally {
+    value.workspaces.close();
+    value.registry.close();
+  }
+});
