@@ -36,12 +36,14 @@ macOS: there is no `timeout` command. zsh errors on a non-matching glob. A pipe 
 |---|---|
 | `src/qca/remote-agent.ts` | Everything an Agent `kind` may and may not do. Gains `runsCodingLocally` beside the existing `canFrontConversation` and `assertConversationFacadeAgent`. |
 | `src/qca/readiness.ts` | Probes the platform and classifies the result. Its report gains `environments` in place of `environmentCount`. |
-| `src/app.ts` | Composition root. Gains the exported pure predicate `requiresLocalCodingExecutor` and uses it at startup. |
+| `src/coding/local-executor.ts` | **New leaf.** Which Agents make a local coding executor necessary. Consumed by both `src/app.ts` and `src/aerie/readiness.ts`, so it cannot live in either — `app.ts` already imports readiness. |
+| `src/app.ts` | Composition root. Replaces its inline `codingConfigured` scan with the leaf's predicate. |
+| `src/aerie/readiness.ts` | Aerie readiness probe. Replaces two more inline scans of the same shape — `configured` and `configuredModelIds`. |
 | `src/admin/admin-service.ts` | Console-facing operations. Gains the optional `qcaReadiness` port and `qcaCatalog()`. |
 | `src/admin/console-server.ts` | HTTP surface. Wires the port and adds the catalog route. |
 | `src/admin/console-assets.ts` | The browser bundle. Gains catalog state and loading, the kind selector, the two remote dropdowns, the local-only field group, the submit body, and the list badge. |
 | `tests/qca-readiness.test.ts` | Report shape. |
-| `tests/app-qca-composition.test.ts` | Both startup predicates. |
+| `tests/app-qca-composition.test.ts` | All three startup predicates: `runsCodingLocally`, `localCodingAgents`, `requiresLocalCodingExecutor`. |
 | `tests/admin-service.test.ts` | The port and `qcaCatalog()`. |
 | `tests/console-server.test.ts` | The route, its auth, what it cannot leak, and the bundle's source-level shape. |
 
@@ -139,39 +141,47 @@ git commit -m "feat: add a predicate for whether an Agent codes on this machine"
 
 ---
 
-### Task 2: `requiresLocalCodingExecutor` (spec §7)
+### Task 2: the local-executor rule, applied at all three sites (spec §7)
 
 **Files:**
-- Modify: `src/app.ts` — the startup scan, and a new exported function
+- Create: `src/coding/local-executor.ts`
+- Modify: `src/app.ts` — the startup scan
+- Modify: `src/aerie/readiness.ts` — two more scans of the same shape
 - Test: `tests/app-qca-composition.test.ts`
 
-This is the prerequisite for the dialog. Today `src/app.ts` decides whether the Aerie executor is mandatory by scanning every enabled Agent for the `coding` pack, including remote ones whose coding runs on the platform. On 2026-09-04 that put the local installation into a 24-attempt crash loop.
+This is the prerequisite for the dialog. Three places decide whether an Agent needs a local coding executor by scanning every enabled Agent for the `coding` pack, including remote ones whose coding runs on the QCA platform:
+
+- `src/app.ts` — `codingConfigured`, which feeds `aerieRequired` and can make `serve` throw at startup. On 2026-09-04 that produced a 24-attempt crash loop.
+- `src/aerie/readiness.ts` — `configured`, which feeds `required`. The app call site passes `requireAerie: true` unconditionally, so this probe runs regardless of what `app.ts` decides, and it would report `status: "failed"` for a remote-only installation. That is a false alarm in `doctor`.
+- `src/aerie/readiness.ts` — `configuredModelIds`, which collects `agent.modelId` for every enabled `coding` Agent and then requires the Aerie model probe to recognise each one. A remote Agent contributes the `qca:remote` sentinel from Task 7, which no probe will ever return, so `modelsReady` is false. Once the operator later adds a local coding Agent, `aerieRequired` turns true and `serve` refuses to start because of the *remote* Agent's sentinel — the same outage by a second route.
+
+The rule cannot live in `src/app.ts`: `app.ts` already imports `inspectAerieReadiness`, so `readiness.ts` importing back would be a cycle. It goes in a new leaf. `src/aerie/` already imports from `src/coding/` elsewhere (`canonical-digest`), and nothing in `src/coding/` imports `src/aerie/`, so the direction is established and acyclic.
 
 - [ ] **Step 1: Write the failing test**
 
-Append to `tests/app-qca-composition.test.ts`, and add `requiresLocalCodingExecutor` to the existing `../src/app.ts` import:
+Append to `tests/app-qca-composition.test.ts`. Add the import:
 
 ```ts
 import {
-  qcaDelegateProbe,
-  qcaExecutorBinding,
+  localCodingAgents,
   requiresLocalCodingExecutor,
-} from "../src/app.ts";
+} from "../src/coding/local-executor.ts";
 ```
 
-The test needs Agent-shaped values. `src/app.ts` reads only `enabled`, `kind` and `capabilityPacks`, but the parameter type is `readonly AgentDefinition[]`, so build them with a local helper rather than casting — a cast would let the function's real input contract drift unnoticed:
+The tests need Agent-shaped values. The functions read only `enabled`, `kind`, `capabilityPacks` and `modelId`, but the parameter type is `readonly AgentDefinition[]`, so build real ones rather than casting — a cast would let the input contract drift unnoticed:
 
 ```ts
 function agent(overriding: {
   enabled?: boolean;
   kind?: AgentKind;
   capabilityPacks?: AgentDefinition["capabilityPacks"];
+  modelId?: string;
 }): AgentDefinition {
   return {
     agentId: crypto.randomUUID(),
     displayName: "fixture",
     instructions: "fixture",
-    modelId: "fixture:model",
+    modelId: overriding.modelId ?? "fixture:model",
     capabilityPacks: overriding.capabilityPacks ?? ["assistant"],
     codingExecutionMode: "background",
     limits: {
@@ -206,6 +216,22 @@ test("requiresLocalCodingExecutor ignores remote Agents", () => {
     agent({ capabilityPacks: ["coding"] }),
   ])).toBe(true);
 });
+
+test("localCodingAgents keeps a remote Agent's modelId out of the local set", () => {
+  // The list, not just the boolean, is what src/aerie/readiness.ts maps to
+  // configuredModelIds — and modelsReady requires the Aerie model probe to
+  // recognise every id in it. A remote Agent carries the qca:remote sentinel,
+  // which no probe returns, so leaking it here fails the Aerie readiness probe
+  // and can stop serve from starting once any local Agent also codes.
+  const remote = agent({ kind: "qca", capabilityPacks: ["coding"], modelId: "qca:remote" });
+  const local = agent({ capabilityPacks: ["coding"], modelId: "bailian:qwen3.8-flash" });
+
+  expect(localCodingAgents([remote])).toEqual([]);
+  expect(localCodingAgents([remote, local])).toEqual([local]);
+  expect(localCodingAgents([remote, local]).map((item) => item.modelId)).toEqual([
+    "bailian:qwen3.8-flash",
+  ]);
+});
 ```
 
 Extend the `../src/domain.ts` type import that Task 1 added, so the file keeps one import from that module:
@@ -214,41 +240,147 @@ Extend the `../src/domain.ts` type import that Task 1 added, so the file keeps o
 import type { AgentDefinition, AgentKind } from "../src/domain.ts";
 ```
 
-- [ ] **Step 2: Run it and verify it fails**
+**And a second test, in `tests/aerie-readiness.test.ts`.** Without it, reverting either `readiness.ts` site to its inline scan survives the entire suite — the leaf-module tests never call `inspectAerieReadiness`, so nothing observes those two call sites. This one is cheap because the `codingExecutor === "runtime"` branch returns before probing anything, so no Aerie binary is needed and `status` is driven purely by `configured`.
 
-Run: `bun test ./tests/app-qca-composition.test.ts`
-Expected: FAIL with `SyntaxError: Export named 'requiresLocalCodingExecutor' not found in module '../src/app.ts'`, or the whole file failing to load. That is the correct RED.
-
-- [ ] **Step 3: Write the implementation**
-
-In `src/app.ts`, add the import beside the existing qca imports (currently lines 31–34):
+Add the imports that file does not yet have:
 
 ```ts
-import { runsCodingLocally } from "./qca/remote-agent.ts";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { inspectAerieReadiness } from "../src/aerie/readiness.ts";
+import { resolvePaths } from "../src/config/paths.ts";
+import { Registry } from "../src/storage/registry.ts";
 ```
 
-and add `AgentDefinition` to the type import from `./domain.ts`. `src/app.ts` does **not** currently import it — check the existing `from "./domain.ts"` import block and add it there rather than creating a second import statement.
-
-Add the exported function near the top of the module, beside `hasUnfinishedAerieTasks`:
+and the test:
 
 ```ts
-// A remote Agent's coding runs on the QCA platform, so it must not make the
-// local executor mandatory. Exported because serveApp is too heavy an entry
-// point to test this through, and this file already establishes the pattern of
-// testing such decisions as pure functions.
-export function requiresLocalCodingExecutor(
+describe("inspectAerieReadiness when only a remote Agent codes", () => {
+  test("a remote-only installation does not claim the local executor is configured", async () => {
+    // Reached without an Aerie binary: with codingExecutor "runtime" and no
+    // requireAerie, inspectAerieReadiness returns before probing, and its
+    // status is driven purely by `configured`. Before the filter, one remote
+    // Agent carrying `coding` made this "ready" — a claim that this machine is
+    // set up for local coding when nothing local will ever run, which is what
+    // doctor would then report to an operator.
+    const root = mkdtempSync(join(tmpdir(), "voxloom-local-executor-"));
+    const paths = resolvePaths(root, { VOXLOOM_CODING_EXECUTOR: "runtime" });
+    const registry = Registry.open(paths.registryDb);
+    try {
+      registry.createAgent({
+        displayName: "远端编码专家",
+        instructions: "在远端环境里执行编码工作。",
+        modelId: "qca:remote",
+        capabilityPacks: ["coding"],
+        kind: "qca",
+        qcaAgentId: "agent_00o8tennlspa8gg24bn9",
+        qcaEnvironmentId: "env_00o8t90v62cxtaibrvv3",
+      });
+
+      const report = await inspectAerieReadiness(paths, registry);
+
+      expect(report.kind).toBe("runtime");
+      expect(report.status).toBe("unused");
+    } finally {
+      registry.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a local coding Agent still makes it configured", async () => {
+    // The companion case: the filter must withdraw remote Agents only. Without
+    // this, a mutation that makes `configured` constant false would pass the
+    // test above.
+    const root = mkdtempSync(join(tmpdir(), "voxloom-local-executor-"));
+    const paths = resolvePaths(root, { VOXLOOM_CODING_EXECUTOR: "runtime" });
+    const registry = Registry.open(paths.registryDb);
+    try {
+      registry.createAgent({
+        displayName: "本地编码者",
+        instructions: "在本机执行编码工作。",
+        modelId: "bailian:qwen3.8-flash",
+        capabilityPacks: ["assistant", "coding"],
+      });
+
+      const report = await inspectAerieReadiness(paths, registry);
+
+      expect(report.status).toBe("ready");
+    } finally {
+      registry.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+```
+
+Note what this pair does **not** cover: the `configuredModelIds` site is only reached when `codingExecutor === "aerie"`, which requires a binary answering three probes plus an execution lease. Reverting that one site survives the suite. Task 9 records this as a known surviving mutation rather than pretending otherwise; the compensating controls are Task 2 Step 7's grep and the leaf's own modelId test.
+
+- [ ] **Step 2: Run them and verify they fail**
+
+Run: `bun test ./tests/app-qca-composition.test.ts`
+Expected: FAIL — the module `../src/coding/local-executor.ts` does not exist, so the import cannot resolve.
+
+Run: `bun test ./tests/aerie-readiness.test.ts`
+Expected: FAIL on `a remote-only installation does not claim the local executor is configured`, with `status` received as `"ready"` and expected `"unused"`. That is the defect, observed. The companion test `a local coding Agent still makes it configured` should already PASS — it pins the behaviour that must not change, and a test that fails both before and after proves nothing.
+
+Both together are the correct RED.
+
+- [ ] **Step 3: Create the leaf module**
+
+Create `src/coding/local-executor.ts`:
+
+```ts
+import type { AgentDefinition } from "../domain.ts";
+import { runsCodingLocally } from "../qca/remote-agent.ts";
+
+/**
+ * The Agents whose coding work needs an executor on this machine: enabled,
+ * local, and carrying the coding pack.
+ *
+ * A remote Agent is excluded because its coding runs on the QCA platform
+ * through QcaTaskExecutor, selected by the router on the task's own
+ * executorKind. Including one has two consequences, both bad: it makes the
+ * local Aerie executor mandatory at startup for work that will never use it,
+ * and its modelId — a sentinel, since no local model runs — lands in the Aerie
+ * model requirement set, which the probe then fails on an id it cannot know.
+ *
+ * A leaf module because src/app.ts already imports src/aerie/readiness.ts and
+ * both need this rule; putting it in either would be a cycle.
+ */
+export function localCodingAgents(
   agents: readonly AgentDefinition[],
-): boolean {
-  return agents.some(
+): AgentDefinition[] {
+  return agents.filter(
     (agent) =>
       agent.enabled &&
       runsCodingLocally(agent) &&
       agent.capabilityPacks.includes("coding"),
   );
 }
+
+export function requiresLocalCodingExecutor(
+  agents: readonly AgentDefinition[],
+): boolean {
+  return localCodingAgents(agents).length > 0;
+}
 ```
 
-Replace the inline scan in the startup path. Find:
+- [ ] **Step 4: Run the tests and verify they pass**
+
+Run: `bun test ./tests/app-qca-composition.test.ts`
+Expected: PASS, both new tests green.
+
+- [ ] **Step 5: Apply it at the `src/app.ts` site**
+
+Add the import beside the existing `./coding/` imports:
+
+```ts
+import { requiresLocalCodingExecutor } from "./coding/local-executor.ts";
+```
+
+`src/app.ts` does **not** need `AgentDefinition` or `runsCodingLocally` — the leaf owns both. Find:
 
 ```ts
       const codingConfigured = registry.listAgents().some(
@@ -264,25 +396,76 @@ and replace it with:
 
 Leave the `aerieRequired` and `shouldCreateAerie` lines that follow unchanged.
 
-- [ ] **Step 4: Run the tests and verify they pass**
+- [ ] **Step 6: Apply it at the two `src/aerie/readiness.ts` sites**
 
-Run: `bun test ./tests/app-qca-composition.test.ts`
-Expected: PASS.
+Add the import beside the existing `../` imports:
 
-Then the full suite, because this touches a startup path many tests exercise:
-
-Run: `bun test`
-Expected: the existing count plus one, `0 fail`. If an Aerie-related test now fails, it was asserting the old behaviour of counting remote Agents; read it before changing it, and do not weaken it just to go green.
-
-- [ ] **Step 5: Typecheck and commit**
-
-```bash
-bun run typecheck
-git add src/app.ts src/qca/remote-agent.ts tests/app-qca-composition.test.ts
-git commit -m "fix: stop a remote Agent making the local coding executor mandatory"
+```ts
+import { localCodingAgents } from "../coding/local-executor.ts";
 ```
 
-Note `src/qca/remote-agent.ts` is staged only if Task 1 was not committed separately. Check `git status --porcelain` first and add exactly the files you changed — never `git add -A`, because other sessions work on this branch.
+In `inspectAerieReadiness`, find:
+
+```ts
+  const configured = registry.listAgents().some(
+    (agent) => agent.enabled && agent.capabilityPacks.includes("coding"),
+  );
+```
+
+and replace it with:
+
+```ts
+  const configured = localCodingAgents(registry.listAgents()).length > 0;
+```
+
+Then find:
+
+```ts
+  const configuredModelIds = new Set(paths.codingExecutor === "aerie"
+    ? registry.listAgents()
+      .filter((agent) => agent.enabled && agent.capabilityPacks.includes("coding"))
+      .map((agent) => agent.modelId)
+    : []);
+```
+
+and replace it with:
+
+```ts
+  const configuredModelIds = new Set(paths.codingExecutor === "aerie"
+    ? localCodingAgents(registry.listAgents()).map((agent) => agent.modelId)
+    : []);
+```
+
+Leave the `paths.codingExecutor === "aerie"` condition alone — under the `runtime` executor this set is empty by design, and that is unrelated to the kind filter.
+
+Then verify the second test file went green here, not later:
+
+Run: `bun test ./tests/aerie-readiness.test.ts`
+Expected: PASS, both tests — the remote-only one now reports `unused`, and the local one still reports `ready`.
+
+- [ ] **Step 7: Confirm no fourth site was missed**
+
+Run: `grep -rn 'capabilityPacks.includes("coding")' src/`
+
+Expected: the remaining hits are `src/dispatch/intake-router.ts` (the facade capability gate, which short-circuits before the model is called), `src/dispatch/dispatcher.ts` twice, `src/coding/task-service.ts` twice (admission guards on the facade), and `src/admin/console-assets.ts` twice (rendering). **None of those decide whether a local executor is needed**, so none of them take the filter. If a new hit appears that does decide it, stop and raise it rather than guessing.
+
+- [ ] **Step 8: Full suite and typecheck**
+
+Run: `bun test`
+Expected: `0 fail`. If an Aerie-related test now fails, it was asserting the old behaviour of counting remote Agents; read it before changing it, and do not weaken it just to go green.
+
+Run: `bun run typecheck`
+Expected: exit 0.
+
+- [ ] **Step 9: Commit**
+
+```bash
+git status --porcelain
+git add src/coding/local-executor.ts src/app.ts src/aerie/readiness.ts tests/app-qca-composition.test.ts tests/aerie-readiness.test.ts
+git commit -m "fix: stop a remote Agent requiring a local coding executor"
+```
+
+Add exactly the files you changed — never `git add -A`, because other sessions work on this branch. If Task 1 was not committed separately, `src/qca/remote-agent.ts` belongs in this commit too.
 
 ---
 
@@ -1075,12 +1258,16 @@ For each row: apply the change, run the command, record which test failed, then 
 |---|---|---|---|
 | M1 | `runsCodingLocally`: delete the `default:` throw and `return false` instead | `bun test ./tests/app-qca-composition.test.ts` | `runsCodingLocally refuses to guess about an unrecognised kind` |
 | M2 | `runsCodingLocally`: swap `case "local"` and `case "qca"` return values | `bun test` | both new predicate tests and the Aerie readiness tests |
-| M3 | `requiresLocalCodingExecutor`: delete `runsCodingLocally(agent) &&` | `bun test ./tests/app-qca-composition.test.ts` | `requiresLocalCodingExecutor ignores remote Agents` |
-| M4 | `requiresLocalCodingExecutor`: delete `agent.enabled &&` | `bun test ./tests/app-qca-composition.test.ts` | the disabled-local case in the same test |
-| M5 | `readiness.ts`: revert `environments` to `environments.length` under the old key | `bun run typecheck` | compile error, plus the four updated readiness assertions |
-| M6 | `readiness.ts`: in the ready branch, hardcode `environments: []` | `bun test ./tests/qca-readiness.test.ts` | `the environment list carries the id the console must store` |
-| M7 | `admin-service.ts`: make `qcaCatalog()` cache its first result in a field | `bun test ./tests/admin-service.test.ts` | `qcaCatalog returns the port's report unchanged` (the two-call count) |
-| M8 | `admin-service.ts`: make `#requireQcaReadiness` return a synthesised `unused` report instead of throwing | `bun test ./tests/admin-service.test.ts` | `qcaCatalog says so when the host cannot reach QCA` |
+| M3 | `local-executor.ts`: delete `runsCodingLocally(agent) &&` from `localCodingAgents` | `bun test` | `requiresLocalCodingExecutor ignores remote Agents`, `localCodingAgents keeps a remote Agent's modelId out of the local set`, and `a remote-only installation does not claim the local executor is configured` |
+| M4 | `local-executor.ts`: delete `agent.enabled &&` | `bun test ./tests/app-qca-composition.test.ts` | the disabled-local case in `requiresLocalCodingExecutor ignores remote Agents` |
+| M4b | `local-executor.ts`: make `requiresLocalCodingExecutor` return `agents.length > 0`, bypassing the filter | `bun test ./tests/app-qca-composition.test.ts` | `requiresLocalCodingExecutor ignores remote Agents` |
+| M4c | `aerie/readiness.ts`: revert `configured` to the inline `registry.listAgents().some(…)` scan | `bun test ./tests/aerie-readiness.test.ts` | `a remote-only installation does not claim the local executor is configured` |
+| M4d | `aerie/readiness.ts`: hardcode `const configured = false` | `bun test ./tests/aerie-readiness.test.ts` | `a local coding Agent still makes it configured` |
+| M4e | `aerie/readiness.ts`: revert `configuredModelIds` to the inline scan | `bun test` | **expected to SURVIVE.** That site is reached only when `codingExecutor === "aerie"`, which needs a binary answering three probes plus an execution lease. Record it as survived with this reason; do not claim it killed. The compensating controls are M3 (the shared filter the site calls), Task 2 Step 7's grep for a fourth site, and `localCodingAgents keeps a remote Agent's modelId out of the local set`, which pins the exact list this site maps over. |
+| M5 | `qca/readiness.ts`: revert `environments` to `environments.length` under the old key | `bun run typecheck` | compile error, plus the four updated readiness assertions |
+| M6 | `qca/readiness.ts`: in the ready branch, hardcode `environments: []` | `bun test ./tests/qca-readiness.test.ts` | `the environment list carries the id the console must store` |
+| M7 | `admin-service.ts`: make `qcaCatalog()` cache its first result in a field | `bun test ./tests/admin-service.test.ts` | `qcaCatalog returns the port's report unchanged and does not cache it` (the two-call count) |
+| M8 | `admin-service.ts`: make `#requireQcaReadiness` return a synthesised `unused` report instead of throwing | `bun test ./tests/admin-service.test.ts` | `qcaCatalog rejects when the host cannot reach QCA` |
 | M9 | `console-server.ts`: move the catalog route above the authorization check | `bun test ./tests/console-server.test.ts` | the 401 assertion in `serves the QCA catalog to an authorized caller` |
 | M10 | `console-assets.ts`: drop the `disabled` attribute from the remote `<option>` | `bun test ./tests/console-server.test.ts` | `the Agent dialog offers a kind selector fed by the platform catalog` |
 | M11 | `console-assets.ts`: change `qcaAgentId: remote ? values.get("qcaAgentId") : ""` to omit the field when local | `bun test ./tests/console-server.test.ts` | the same test's clearing assertion |

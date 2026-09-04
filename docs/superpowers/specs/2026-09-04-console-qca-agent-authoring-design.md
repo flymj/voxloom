@@ -171,7 +171,7 @@ Established by reading every consumer, not assumed:
 | `displayName` | **live** | it is the attribution name and the roster entry's name |
 | `instructions` | **live, and the most consequential** | `buildRemoteDelegateRoster` uses it as the delegate `summary`, clipped to 240 characters, and that summary is what the routing model reads to decide whether to delegate |
 | `capabilityPacks` | **not inert — see §7** | the delegation path does not read it (`admitDelegated`'s `coding` check applies to the facade, proven by its `installation.agentId !== agent.agentId` comparison), but `src/app.ts` scans it at startup |
-| `modelId` | inert | the remote session uses the platform agent's own model |
+| `modelId` | inert **only once §7 lands** | the remote session uses the platform agent's own model, but `src/aerie/readiness.ts` feeds every enabled `coding` Agent's `modelId` into the Aerie model requirement set and fails the probe on any id it does not recognise |
 | `codingExecutionMode` | inert | `IntakeRouter` reads the facade's |
 | `knowloomKbs` | inert | retrieval is per conversation, and a remote Agent can never own one |
 | `dreamTime` | inert | the dream scheduler runs per installation |
@@ -226,11 +226,20 @@ remains the single home of "what a `kind` may and may not do".
 
 **`src/qca/readiness.ts`** — the report change in §3.
 
-**`src/app.ts`** — gains `requiresLocalCodingExecutor(agents)`, an exported pure
-function, and uses it where the inline `codingConfigured` scan is today (§7).
-Exported because `serveApp` is too heavy an entry point to test this through,
-and `tests/app-qca-composition.test.ts` already establishes the pattern of
-testing such decisions as pure functions.
+**`src/coding/local-executor.ts`** (new leaf) — owns `localCodingAgents(agents)`
+and `requiresLocalCodingExecutor(agents)`, the rule deciding which Agents make a
+local coding executor necessary (§7). A leaf importing only `AgentDefinition` and
+`runsCodingLocally`, because `src/app.ts` already imports
+`src/aerie/readiness.ts` and both need this rule, so it cannot live in either.
+Exported as pure functions because `serveApp` is too heavy an entry point to test
+the decision through, and `inspectAerieReadiness` would need a registry, a temp
+data dir and an Aerie binary that answers three probes.
+
+**`src/app.ts`** — replaces its inline `codingConfigured` scan with
+`requiresLocalCodingExecutor` (§7).
+
+**`src/aerie/readiness.ts`** — replaces its two inline scans with
+`localCodingAgents` (§7).
 
 **`src/admin/admin-service.ts`** — `AdminServiceOptions` gains one optional
 port, following the file's existing convention that its comment states as
@@ -295,16 +304,23 @@ With 远端（QCA）selected:
   pointing at the same remote one is legal. It is only made visible.
 - The inert fields from D7 are hidden, and the dialog submits fixed values for
   the two the schema requires: `modelId: "qca:remote"` and
-  `capabilityPacks: ["coding"]`. The sentinel is safe because nothing validates
-  an Agent's `modelId` against the runtime model catalog —
-  `inspectModelCatalog` in `src/doctor.ts` reads only the catalog file and never
-  iterates Agents — and `src/dispatch/dispatcher.ts` already uses the
-  non-catalog value `"unknown"` where no model applies. `"qca:remote"` is
-  preferred over `"unknown"` because here the absence is a positive fact rather
-  than a failure to determine one. The Agents list change below replaces the
-  card's monospace line, so the sentinel is never displayed.
+  `capabilityPacks: ["coding"]`. The sentinel is never displayed, because the
+  Agents list change below replaces the card's monospace line.
   `capabilityPacks: ["coding"]` is what makes §7 a prerequisite rather than a
   companion fix.
+
+  The sentinel's safety is **conditional on §7**, and an earlier draft of this
+  spec got that wrong. It claimed nothing validates an Agent's `modelId` against
+  a model catalog, which was checked only against `inspectModelCatalog` in
+  `src/doctor.ts` — that one does read only the catalog file and never iterates
+  Agents. But `src/aerie/readiness.ts` collects `agent.modelId` for every enabled
+  Agent carrying `coding` and then requires the Aerie model probe to recognise
+  each one, reporting `status: "failed"` when any is missing. So an unfiltered
+  remote Agent would contribute `qca:remote` to that set and fail the probe.
+  §7's filter is what keeps the sentinel away from it. `src/dispatch/dispatcher.ts`
+  already uses the non-catalog value `"unknown"` where no model applies, and
+  `"qca:remote"` is preferred here because the absence is a positive fact rather
+  than a failure to determine one.
 - `instructions` stays, with a hint that it is clipped to 240 characters and is
   what the routing model reads when deciding whether to delegate.
 - A form note states that the remote version is pinned per delegation (D8).
@@ -357,27 +373,66 @@ trigger was registering Agents carrying the `coding` pack. Because both launchd
 agents are `KeepAlive`-supervised, the result was not one error line but a
 permanent outage with no listener on either port.
 
-Replaced by:
+**The same unfiltered scan exists in two more places**, both inside
+`src/aerie/readiness.ts`, and fixing only `src/app.ts` leaves the goal half met:
+
+- `configured`, computed the same way, feeds `required`. The app call site passes
+  `requireAerie: true` unconditionally, so the readiness probe runs its full
+  sequence regardless of what `src/app.ts` decides — and reports `status:
+  "failed"` for a remote-only installation. `doctor` would then show an Aerie
+  failure caused entirely by an Agent that will never touch Aerie.
+- `configuredModelIds` collects `agent.modelId` for every enabled Agent carrying
+  `coding`, and `modelsReady` requires the Aerie model probe to recognise each
+  one. A remote Agent contributes the `qca:remote` sentinel, which no probe will
+  ever return, so `modelsReady` is false and `status` becomes `"failed"`. Once
+  the operator later adds a *local* coding Agent, `aerieRequired` turns true and
+  `serve` refuses to start — because of the remote Agent's sentinel. That is the
+  outage this section exists to prevent, arriving by a second route.
+
+So all three sites filter on the same rule. It cannot live in `src/app.ts`:
+`app.ts` already imports `inspectAerieReadiness`, so `readiness.ts` importing
+back would be a cycle. It goes in a new leaf module, `src/coding/local-executor.ts`,
+importing only `AgentDefinition` and `runsCodingLocally`. `src/aerie/` already
+imports from `src/coding/` elsewhere (`canonical-digest`), and nothing in
+`src/coding/` imports `src/aerie/`, so the direction is established and acyclic.
 
 ```ts
-export function requiresLocalCodingExecutor(
+export function localCodingAgents(
   agents: readonly AgentDefinition[],
-): boolean {
-  return agents.some(
+): AgentDefinition[] {
+  return agents.filter(
     (agent) =>
       agent.enabled &&
       runsCodingLocally(agent) &&
       agent.capabilityPacks.includes("coding"),
   );
 }
+
+export function requiresLocalCodingExecutor(
+  agents: readonly AgentDefinition[],
+): boolean {
+  return localCodingAgents(agents).length > 0;
+}
 ```
+
+`src/app.ts` replaces its inline scan with `requiresLocalCodingExecutor(registry.listAgents())`.
+`src/aerie/readiness.ts` replaces `configured` with
+`localCodingAgents(registry.listAgents()).length > 0` and builds
+`configuredModelIds` from `localCodingAgents(...).map((agent) => agent.modelId)`.
+
+Extracting a list rather than only a boolean is what lets the model-id site
+reuse it; a boolean alone would leave that site with its own filter.
+
+This revises §4, which placed `requiresLocalCodingExecutor` in `src/app.ts` and
+listed six touched files. There are seven, and the function lives in the leaf.
 
 Scope note, stated so the fix is not over-credited: on that date **two** Agents
 carried `coding` — the remote delegate and the local facade, which was granted
 the pack so that `IntakeRouter` would not short-circuit to an inline answer
 before consulting the model. Either alone would have triggered the outage, so
 this change would not by itself have prevented it. What it does is stop a
-remote-only installation from requiring a local executor it will never use.
+remote-only installation from requiring a local executor it will never use, and
+stop a remote Agent from poisoning the Aerie model requirements.
 
 ## 8. Failure handling
 
@@ -400,9 +455,14 @@ assertions become assertions on `environments`; a new case asserts the list
 carries both `id` and `name`, and that the `unused` and `failed` branches return
 an empty list rather than omitting the field.
 
-**`tests/app-qca-composition.test.ts`** — `requiresLocalCodingExecutor`: true for
-an enabled local Agent with `coding`; false for an enabled remote Agent with
-`coding` and no local one; false for a disabled local Agent with `coding`. Plus
+**`tests/app-qca-composition.test.ts`** — `localCodingAgents` and
+`requiresLocalCodingExecutor` from the new leaf: an enabled local Agent with
+`coding` is included and makes the executor required; an enabled remote Agent
+with `coding` and no local one is excluded and does not; a disabled local Agent
+with `coding` is excluded. The remote case must assert on the **returned list**,
+not only the boolean, because the list is what `src/aerie/readiness.ts` maps to
+`configuredModelIds` — a remote Agent leaking into it puts the `qca:remote`
+sentinel into the Aerie model requirements and fails that probe. Plus
 `runsCodingLocally`: true for `local`, false for `qca`, and throws for a kind
 outside the enum, cast in the test with a comment saying why the cast is
 necessary. That last case is what makes D6's asymmetry real rather than
