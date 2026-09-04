@@ -364,6 +364,59 @@ test("delegates a fresh task: pins the agent, binds the session before sending, 
   });
 });
 
+test("caps the delegated public summary at the 6 000-character convention", async () => {
+  const value = fixture("qca-task-summary-cap");
+  const client = fakeClient({
+    turns: [{
+      events: [
+        agentMessage("evt_0001", "远".repeat(9_000)),
+        qcaEvent("evt_0002", "session.status_idle"),
+      ],
+      end: "session.status_idle",
+    }],
+  });
+
+  const outcome = await executor(value.workspaces, client).execute({
+    schedule: schedule("qca-task-summary-cap"),
+    installation: installation(),
+    task: value.task,
+  });
+
+  // task-runner.ts:388-392 is the only other publicSummary producer and it caps
+  // at 6 000. The coordinator writes publicSummary into publicProjection.summary
+  // with no cap of its own (task-execution-coordinator.ts:380),
+  // retainCodingTaskContext embeds that summary verbatim into retained history
+  // (task-context.ts:109-120), and retainAssistantContextOnce does not bound it
+  // either — so an uncapped remote answer grows the task row, the projection
+  // digest, and a conversation_messages row without limit.
+  expect(outcome.publicSummary).toHaveLength(6_000);
+  // resultText stays the raw internal record: the local runner returns
+  // result.resultText uncapped in every branch too.
+  expect(outcome.resultText).toHaveLength(9_000);
+});
+
+test("sanitizes an absolute local path out of the delegated public summary", async () => {
+  const value = fixture("qca-task-summary-sanitize");
+  const client = fakeClient({
+    turns: [{
+      events: [
+        agentMessage("evt_0001", "许可证在 /etc/voxloom/license.txt 里"),
+        qcaEvent("evt_0002", "session.status_idle"),
+      ],
+      end: "session.status_idle",
+    }],
+  });
+
+  const outcome = await executor(value.workspaces, client).execute({
+    schedule: schedule("qca-task-summary-sanitize"),
+    installation: installation(),
+    task: value.task,
+  });
+
+  expect(outcome.publicSummary).toContain("[本地路径已隐藏]");
+  expect(outcome.publicSummary).not.toContain("/etc/voxloom");
+});
+
 test("replays a delegated session idempotently: no new session, no resent message", async () => {
   const value = fixture("qca-task-2", SESSION_ID);
   const client = fakeClient({

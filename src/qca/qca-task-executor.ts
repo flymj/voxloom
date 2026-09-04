@@ -15,6 +15,7 @@ import type {
   QcaCreateSessionInput,
   QcaListEventsInput,
 } from "./qca-client.ts";
+import { DEFAULT_PUBLIC_PATH_POLICY } from "../presentation/public-path-policy.ts";
 import { QcaClientError } from "./qca-client.ts";
 import {
   extractQcaMessageText,
@@ -346,15 +347,21 @@ export class QcaTaskExecutor implements CodingTaskExecutor {
   ): CodingTaskExecutionOutcome {
     const completedAt = this.#now();
     if (state.end === "session.status_idle") {
+      // The legacy completion family renders publicProjection.summary, which
+      // admission seeds with the requester's own text and the coordinator
+      // replaces only from publicSummary. Reporting the answer as resultText
+      // alone left the two families disagreeing: the durable one reduced
+      // resultText and showed the answer, the legacy one showed the question.
+      // publicSummary is the publishable projection, so it takes the same
+      // sanitize-and-cap as its only other producer (task-runner.ts:388-392);
+      // resultText stays the raw internal record, as the local runner returns it.
+      const publicSummary = DEFAULT_PUBLIC_PATH_POLICY.sanitize(state.answer)
+        .trim()
+        .slice(0, 6_000);
       return {
         status: "completed",
         resultText: state.answer,
-        // The legacy completion family renders publicProjection.summary, which
-        // admission seeds with the requester's own text and the coordinator
-        // replaces only from publicSummary. Reporting the answer as resultText
-        // alone left the two families disagreeing: the durable one reduced
-        // resultText and showed the answer, the legacy one showed the question.
-        publicSummary: state.answer,
+        publicSummary,
         errorText: "",
         integrationState: "completed",
         completedAt,

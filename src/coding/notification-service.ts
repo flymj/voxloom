@@ -1281,8 +1281,10 @@ export function codingTaskGenerationMeta(task: CodingTaskRecord, content: string
     content,
   });
   // The footer already answers "where did this content come from", which is the
-  // question attribution answers.
-  return task.delegate === null
+  // question attribution answers — so it must not answer it with the delegate
+  // when the delegate produced nothing. delegateAnswered is what separates that
+  // case from a real reply; see its comment.
+  return task.delegate === null || !delegateAnswered(task)
     ? generation
     : `${generation} · 由 ${delegateAttributionName(task.delegate)} 执行`;
 }

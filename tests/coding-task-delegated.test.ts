@@ -612,6 +612,38 @@ test("appends the delegate to the card footer", async () => {
   expect(generationMeta).toContain("由 远端专家 执行");
 });
 
+test("does not sign the card footer when the delegate completed without answering", async () => {
+  const value = fixture("qca-card-silent-idle");
+  const service = new CodingTaskService(value.registry, value.workspaces);
+  const record = service.admitDelegated({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.facade,
+    delegate: value.delegate,
+    acknowledgement: "好，我交给远端专家处理：核对许可证。",
+    admittedAt: Date.now(),
+  });
+
+  await runDelegatedTurn({
+    value,
+    taskId: record.taskId,
+    client: silentIdleTurnClient(value),
+  });
+
+  const store = value.workspaces.open(value.installation);
+  const finished = store.getCodingTask(record.taskId)!;
+  expect(finished.status).toBe("completed");
+  expect(finished.resultText).toBe("");
+
+  // The card footer is a third user-visible surface keyed on the same record as
+  // the two completion families, which already decline to sign an answer-less
+  // turn. codingTaskGenerationMeta gates on status and delegate presence only,
+  // so without an answered check it attributes a body that fell back to the
+  // requester's own question to the remote expert.
+  const generationMeta = codingTaskGenerationMeta(finished, "请远端专家核对许可证。");
+  expect(generationMeta).not.toContain("由 远端专家 执行");
+});
+
 test("retains the delegated result between two facade contexts", async () => {
   const value = fixture("qca-group-chain");
   const service = new CodingTaskService(value.registry, value.workspaces);
