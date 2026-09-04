@@ -10,3 +10,4 @@ dist/
 credentials.json
 receipts/live-*.json
 .omo/
+.qoder/
