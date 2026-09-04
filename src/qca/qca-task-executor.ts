@@ -349,6 +349,12 @@ export class QcaTaskExecutor implements CodingTaskExecutor {
       return {
         status: "completed",
         resultText: state.answer,
+        // The legacy completion family renders publicProjection.summary, which
+        // admission seeds with the requester's own text and the coordinator
+        // replaces only from publicSummary. Reporting the answer as resultText
+        // alone left the two families disagreeing: the durable one reduced
+        // resultText and showed the answer, the legacy one showed the question.
+        publicSummary: state.answer,
         errorText: "",
         integrationState: "completed",
         completedAt,

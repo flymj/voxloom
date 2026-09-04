@@ -547,6 +547,50 @@ test("does not claim the delegate replied when it completed without answering", 
   }
 });
 
+test("puts the remote answer, not the request, in the legacy completion body", async () => {
+  const value = fixture("qca-group-answer-body");
+  const service = new CodingTaskService(value.registry, value.workspaces);
+  const record = service.admitDelegated({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.facade,
+    delegate: value.delegate,
+    acknowledgement: "好，我交给远端专家处理：核对许可证。",
+    admittedAt: Date.now(),
+  });
+
+  await runDelegatedTurn({ value, taskId: record.taskId });
+
+  const store = value.workspaces.open(value.installation);
+  const request = "请远端专家总结 qca-group-answer-body 的现状";
+  const answer = "远端答案：链路贯通。";
+
+  // The legacy family renders publicProjection.summary, which admission seeds
+  // with the sanitized request text. The coordinator only replaces it from
+  // outcome.publicSummary, so an executor that reports the answer solely as
+  // resultText leaves the group reading its own question back — signed as the
+  // delegate's reply. The durable family renders the reduced result instead and
+  // already showed the answer, and whichever family is delivered first is what
+  // the channel sends.
+  const effects = store.listCodingTaskMessageEffects(record.taskId);
+  const legacyGroup = effects.find((effect) => effect.kind === "completion_group");
+  expect(legacyGroup?.content).toContain(answer);
+  expect(legacyGroup?.content).not.toContain(request);
+
+  const legacyDirect = effects.find((effect) => effect.kind === "completion_direct");
+  expect(legacyDirect?.content).toContain(answer);
+  expect(legacyDirect?.content).not.toContain(request);
+
+  const attemptId = store.getLogicalCodingTask(record.taskId)!.latestAttemptId;
+  const deliveries = store.listCodingTaskDeliveries(attemptId);
+  expect(
+    deliveries.find((item) => item.kind === "completion_group")?.content,
+  ).toContain(answer);
+  expect(
+    deliveries.find((item) => item.kind === "completion_direct")?.content,
+  ).toContain(answer);
+});
+
 test("appends the delegate to the card footer", async () => {
   const value = fixture("qca-group-card");
   const service = new CodingTaskService(value.registry, value.workspaces);
