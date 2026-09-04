@@ -61,12 +61,14 @@ function sessionWire(agentVersion = 1): string {
   });
 }
 
-function eventWire(id: string, type: string, payload?: Record<string, unknown>) {
+// The REST API puts content-bearing fields flat beside the envelope; the parser gathers
+// them back into the domain event's `payload`.
+function eventWire(id: string, type: string, fields?: Record<string, unknown>) {
   return {
     id,
     type,
     processed_at: "2026-09-03T10:00:00.000Z",
-    ...(payload === undefined ? {} : { payload }),
+    ...(fields === undefined ? {} : fields),
   };
 }
 

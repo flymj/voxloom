@@ -43,6 +43,64 @@ const wireEvent = (
 
 const textBlocks = (...texts: string[]) => texts.map((text) => ({ type: "text", text }));
 
+// Captured verbatim from GET /sessions/sess_00odxc1ldhaf4c98mrzz/events on 2026-09-04.
+// The SSE stream sends the identical shape. Content-bearing fields sit flat beside the
+// envelope: the nested `payload` object only exists in the desktop MCP connector's
+// reshaped output, which is not the REST contract.
+const restTurn = [
+  {
+    id: "evt_00odxc2kh2mm85dso857",
+    processed_at: "2026-09-04T00:58:26.991777589Z",
+    type: "session.status_running",
+  },
+  {
+    agent_name: "flymj",
+    id: "evt_00odxc2kh2mm9jv34xxo",
+    processed_at: "2026-09-04T00:58:26.991777589Z",
+    session_thread_id: "sthr_00odxc1n8wjr534fd9c5",
+    type: "session.thread_status_running",
+  },
+  {
+    content: [{ text: "请用一句话回答：你是谁，你运行在哪个平台上？", type: "text" }],
+    id: "evt_00odxc2g68x6pvwuuwt8",
+    processed_at: "2026-09-04T00:58:26.991777589Z",
+    type: "user.message",
+  },
+  {
+    id: "evt_00odxc2gdqm83pqqix13",
+    processed_at: "2026-09-04T00:58:27.0531055Z",
+    type: "span.model_request_start",
+  },
+  {
+    content: [{ text: "我是 flymj，运行在 Linux 云端沙箱环境中。", type: "text" }],
+    id: "evt_00odxc2gdqm81eze26yr",
+    processed_at: "2026-09-04T00:58:31.120233Z",
+    type: "agent.message",
+  },
+  {
+    id: "evt_00odxcafwj8xs80j8mrl",
+    is_error: false,
+    model_request_start_id: "evt_00odxc2gdqm83pqqix13",
+    model_usage: { credits: 5.68 },
+    processed_at: "2026-09-04T00:58:31.120233Z",
+    type: "span.model_request_end",
+  },
+  {
+    agent_name: "flymj",
+    id: "evt_00odxcago04qo9hi4s23",
+    processed_at: "2026-09-04T00:58:31.120233Z",
+    session_thread_id: "sthr_00odxc1n8wjr534fd9c5",
+    stop_reason: { type: "end_turn" },
+    type: "session.thread_status_idle",
+  },
+  {
+    id: "evt_00odxcaedlhc0ymewgs1",
+    processed_at: "2026-09-04T00:58:31.120233Z",
+    stop_reason: { type: "end_turn" },
+    type: "session.status_idle",
+  },
+];
+
 describe("QCA identifier schemas", () => {
   const cases: Array<[string, { safeParse: (value: unknown) => { success: boolean } }, string]> = [
     ["agent_00o8tennlspa8gg24bn9", qcaAgentIdSchema, "agent"],
@@ -115,11 +173,11 @@ describe("QCA session event collection", () => {
           processed_at: "2026-09-03T04:05:09Z",
         }),
         wireEvent("evt_2", "user.message", {
-          payload: { content: textBlocks("go") },
+          content: textBlocks("go"),
           processed_at: "2026-09-03T04:05:06Z",
         }),
         wireEvent("evt_3", "agent.message", {
-          payload: { content: textBlocks("done") },
+          content: textBlocks("done"),
           processed_at: "2026-09-03T04:05:07Z",
         }),
         wireEvent("evt_4", "session.status_idle", { processed_at: "2026-09-03T04:05:06Z" }),
@@ -173,11 +231,52 @@ describe("QCA session event collection", () => {
     });
   });
 
-  test("maps the thread identifier to camelCase and keeps the payload", () => {
+  test("gathers the flat fields REST sends beside the envelope into the payload", () => {
+    expect(parseQcaSessionEvent({
+      content: [{ text: "我是 flymj，运行在 Linux 云端沙箱环境中。", type: "text" }],
+      id: "evt_00odxc2gdqm81eze26yr",
+      processed_at: "2026-09-04T00:58:31.120233Z",
+      type: "agent.message",
+    })).toEqual({
+      id: "evt_00odxc2gdqm81eze26yr",
+      type: "agent.message",
+      processedAt: "2026-09-04T00:58:31.120233Z",
+      payload: { content: [{ text: "我是 flymj，运行在 Linux 云端沙箱环境中。", type: "text" }] },
+    });
+  });
+
+  test("keeps the envelope out of the gathered payload and maps the thread id once", () => {
+    expect(parseQcaSessionEvent({
+      agent_name: "flymj",
+      id: "evt_00odxcago04qo9hi4s23",
+      processed_at: "2026-09-04T00:58:31.120233Z",
+      session_thread_id: "sthr_00odxc1n8wjr534fd9c5",
+      stop_reason: { type: "end_turn" },
+      type: "session.thread_status_idle",
+    })).toEqual({
+      id: "evt_00odxcago04qo9hi4s23",
+      type: "session.thread_status_idle",
+      processedAt: "2026-09-04T00:58:31.120233Z",
+      sessionThreadId: "sthr_00odxc1n8wjr534fd9c5",
+      payload: { agent_name: "flymj", stop_reason: { type: "end_turn" } },
+    });
+  });
+
+  test("recovers the remote answer from a recorded REST turn", () => {
+    const events = parseQcaSessionEvents({ data: restTurn });
+    expect(events.map((event) => event.id)).toEqual(restTurn.map((event) => event.id));
+    const answer = events
+      .filter((event) => event.type === QCA_AGENT_MESSAGE_EVENT_TYPE)
+      .map((event) => extractQcaMessageText(event.payload))
+      .join("");
+    expect(answer).toBe("我是 flymj，运行在 Linux 云端沙箱环境中。");
+  });
+
+  test("maps the thread identifier to camelCase and gathers the remaining fields", () => {
     expect(parseQcaSessionEvent(
       wireEvent("evt_5", "agent.tool_use", {
         session_thread_id: "sthr_00oavddqqlxq8xzqrxq1",
-        payload: { tool_name: "Read" },
+        tool_name: "Read",
       }),
     )).toEqual({
       id: "evt_5",
@@ -212,7 +311,7 @@ describe("QCA stream framing", () => {
       "",
       "id: evt_2",
       "event: agent.message",
-      'data: {"id":"evt_2","type":"agent.message","payload":{"content":[{"type":"text","text":"hi"}]}}',
+      'data: {"content":[{"text":"hi","type":"text"}],"id":"evt_2","type":"agent.message"}',
       "",
       "event: session.status_idle",
       'data: {"id":"evt_3","type":"session.status_idle"}',
@@ -252,13 +351,13 @@ describe("QCA stream framing", () => {
 
   test("joins multiple data lines with a newline", () => {
     const frames = parseQcaStreamText(
-      'event: agent.message\ndata: {"id":"evt_7","type":"agent.message",\ndata: "payload":{"content":[]}}\n\n',
+      'event: agent.message\ndata: {"id":"evt_7","type":"agent.message",\ndata: "content":[]}\n\n',
     );
     expect(frames).toHaveLength(1);
     expect(frames[0]?.data).toEqual({
       id: "evt_7",
       type: "agent.message",
-      payload: { content: [] },
+      content: [],
     });
   });
 
@@ -375,8 +474,8 @@ describe("QCA message text extraction", () => {
   test("extraction follows the event the caller picked, not a name match", () => {
     const events = parseQcaSessionEvents({
       data: [
-        wireEvent("evt_1", "assistant.message", { payload: { content: textBlocks("wrong answer") } }),
-        wireEvent("evt_2", "agent.message", { payload: { content: textBlocks("right answer") } }),
+        wireEvent("evt_1", "assistant.message", { content: textBlocks("wrong answer") }),
+        wireEvent("evt_2", "agent.message", { content: textBlocks("right answer") }),
       ],
     });
     const agentMessage = events.find((event) => event.type === QCA_AGENT_MESSAGE_EVENT_TYPE);

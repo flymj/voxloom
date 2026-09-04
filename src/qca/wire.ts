@@ -93,7 +93,6 @@ const sessionEventSchema = z.object({
   id: qcaSessionEventIdSchema,
   type: z.string().min(1),
   processed_at: z.string().min(1),
-  payload: z.record(z.string(), z.unknown()).nullish(),
   session_thread_id: qcaSessionThreadIdSchema.nullish(),
 }).passthrough();
 
@@ -144,14 +143,28 @@ function decode<Schema extends z.ZodTypeAny>(
   });
 }
 
+// The REST API puts every content-bearing field flat beside the envelope — `content`
+// on a message, `stop_reason` on an idle marker, `message` on an error. Only the desktop
+// MCP connector nests them under `payload`, and voxloom speaks REST.
+const SESSION_EVENT_ENVELOPE_KEYS: readonly string[] = [
+  "id",
+  "type",
+  "processed_at",
+  "session_thread_id",
+];
+
 function toSessionEvent(wire: z.infer<typeof sessionEventSchema>): QcaSessionEvent {
-  const payload = wire.payload ?? undefined;
+  const payload: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(wire)) {
+    if (SESSION_EVENT_ENVELOPE_KEYS.includes(key) || value === undefined) continue;
+    payload[key] = value;
+  }
   const threadId = wire.session_thread_id ?? undefined;
   return {
     id: wire.id,
     type: wire.type,
     processedAt: wire.processed_at,
-    ...(payload === undefined ? {} : { payload }),
+    ...(Object.keys(payload).length === 0 ? {} : { payload }),
     ...(threadId === undefined ? {} : { sessionThreadId: threadId }),
   };
 }
