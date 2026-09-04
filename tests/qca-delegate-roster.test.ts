@@ -48,11 +48,13 @@ describe("buildRemoteDelegateRoster", () => {
   test("lists only enabled qca Agents, sorted by agentId", async () => {
     const registry = openRegistry();
     const created: AgentDefinition[] = [];
-    for (const displayName of ["甲", "乙", "丙", "丁"]) {
+    for (const displayName of ["甲", "乙", "丙", "丁", "戊", "己", "庚", "辛"]) {
       created.push(qcaAgent(registry, displayName, `${displayName} 号远端执行者。`));
-      // listAgents orders by created_at first, so a distinct millisecond per
-      // Agent keeps insertion order from accidentally matching agentId order
-      // and hiding whether the roster sorted at all.
+      // listAgents orders by created_at first, so the sleep forces a distinct
+      // millisecond per Agent and makes creation order the order the roster
+      // receives. Without it, same-millisecond ties break by agent_id in SQL
+      // and removing the roster's .sort() becomes undetectable. Eight Agents
+      // leave a 1/8! chance that creation order already matches agentId order.
       await Bun.sleep(2);
     }
     registry.createAgent({
