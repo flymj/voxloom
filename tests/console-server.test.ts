@@ -75,7 +75,7 @@ test("embeds a CSP-compatible localized workbench that remembers its token local
   );
   expect(CONSOLE_JS).not.toContain("只读代码问题仍会当场回答");
   expect(CONSOLE_JS).toContain(
-    'codingExecutionMode: values.get("codingExecutionMode")',
+    'codingExecutionMode: remote ? "background" : values.get("codingExecutionMode")',
   );
   expect(CONSOLE_JS).toContain(
     'agent.capabilityPacks.includes("coding")',
@@ -908,5 +908,54 @@ test("the console bundle can load the QCA catalog and re-render an open dialog",
   expect(CONSOLE_JS).toContain(
     "formShell(kind, fields, revision); if (!dialog.open) dialog.showModal();",
   );
+  expect(() => new Function(CONSOLE_JS)).not.toThrow();
+});
+
+test("the Agent dialog offers a kind selector fed by the platform catalog", () => {
+  expect(CONSOLE_JS).toContain("function agentKindField(item)");
+  expect(CONSOLE_JS).toContain("function qcaIdentityFields(item)");
+  expect(CONSOLE_JS).toContain("function agentLocalFields(item)");
+  // Each renderer must appear exactly twice: once as its definition and once as
+  // its call from openForm. Defining one and forgetting to wire it in would
+  // satisfy every toContain here while the dialog stayed unchanged, which is the
+  // failure a count catches and a substring cannot.
+  expect(CONSOLE_JS.match(/agentKindField\(item\)/gu)?.length).toBe(2);
+  expect(CONSOLE_JS.match(/qcaIdentityFields\(item\)/gu)?.length).toBe(2);
+  expect(CONSOLE_JS.match(/agentLocalFields\(item\)/gu)?.length).toBe(2);
+  // The restructured branch. This is what discriminates: before the change the
+  // agent fields were one unconditional concatenation starting with displayName.
+  expect(CONSOLE_JS).toContain("fields = agentKindField(item)");
+  expect(CONSOLE_JS).toContain('id="agent-kind"');
+  // Both dropdowns are built from the catalog, never from a text input. A
+  // mistyped agent id does not fail loudly — pinRemoteDelegate returns null for
+  // one the platform does not list and the router degrades to the facade
+  // answering inline — so transcription is what this removes.
+  expect(CONSOLE_JS).toContain('field("qcaAgentId", "远端 Agent"');
+  expect(CONSOLE_JS).toContain('field("qcaEnvironmentId", "远端环境"');
+  expect(CONSOLE_JS).toContain("state.qcaCatalog");
+  // The remote option is disabled unless the catalog is ready, and the reason
+  // comes from the report rather than being invented in the bundle, so the
+  // console and doctor cannot tell the operator two different stories.
+  expect(CONSOLE_JS).toContain('catalog.status === "ready"');
+  expect(CONSOLE_JS).toContain("catalog.issues[0]");
+  // A platform agent already registered locally is annotated rather than
+  // blocked: qca_agent_id has no uniqueness constraint, so a duplicate is legal.
+  expect(CONSOLE_JS).toContain("已注册为「");
+  // Loading state, bounded by the probe's 8 second timeout.
+  expect(CONSOLE_JS).toContain("正在读取 QCA 平台…");
+  // Fixed values for the two inert-but-required fields, and a refresh control so
+  // a fixed environment does not mean reopening the dialog.
+  expect(CONSOLE_JS).toContain('"qca:remote"');
+  expect(CONSOLE_JS).toContain('data-action="qca-catalog-refresh"');
+  expect(CONSOLE_JS).toContain("ensureQcaCatalog(true)");
+  expect(CONSOLE_JS).toContain('event.target.id === "agent-kind"');
+  // Switching back to local clears both identifiers, because the domain
+  // refinement rejects a local Agent carrying either and the operator never
+  // typed one. The modelId half of that switch lives in Task 6's
+  // snapshotAgentForm: reading an absent field yields "", not the sentinel, so
+  // the operator must pick a real model rather than submit qca:remote.
+  expect(CONSOLE_JS).toContain('qcaAgentId: remote ? values.get("qcaAgentId") : ""');
+  expect(CONSOLE_JS).toContain('qcaEnvironmentId: remote ? values.get("qcaEnvironmentId") : ""');
+  expect(CONSOLE_JS).toContain('modelId: String(values.get("modelId") || "")');
   expect(() => new Function(CONSOLE_JS)).not.toThrow();
 });

@@ -371,11 +371,54 @@ function knowloomKbField(current) {
 function codingExecutionModeField(current) {
   return field("codingExecutionMode", "编程任务执行方式", current || "background", { type: "select", choices: choices([{ value: "background", label: "后台执行（可继续聊天）" }, { value: "foreground", label: "当前会话执行（等待完成）" }], current || "background"), hint: "由模型判断是否属于编程任务；知识问答当场回答，需要读取或修改代码的任务按此方式执行。" });
 }
+function agentKindField(item) {
+  const catalog = state.qcaCatalog;
+  const ready = Boolean(catalog && catalog.status === "ready");
+  const reason = ready
+    ? "远端 Agent 在 Qoder Cloud Agents 上执行编码任务，不能接待会话。"
+    : (catalog && catalog.issues && catalog.issues.length ? catalog.issues[0] : (state.qcaCatalogError || "正在读取 QCA 平台…"));
+  return '<label class="field is-wide"><span>Agent 类型</span><select name="kind" id="agent-kind">'
+    + '<option value="local"' + (item.kind === "qca" ? "" : " selected") + '>本地</option>'
+    + '<option value="qca"' + (item.kind === "qca" ? " selected" : "") + (ready ? "" : " disabled") + '>远端（QCA）</option>'
+    + '</select><small>' + esc(reason) + '</small></label>'
+    + (ready ? "" : '<div class="form-note is-wide"><button type="button" class="quiet-button small-button" data-action="qca-catalog-refresh">重新拉取</button></div>');
+}
+function qcaIdentityFields(item) {
+  const catalog = state.qcaCatalog || { agents: [], environments: [] };
+  const registered = {};
+  state.agents.forEach(function(agent) { if (agent.qcaAgentId) registered[agent.qcaAgentId] = agent.displayName; });
+  const agentItems = (catalog.agents || []).map(function(remote) {
+    const local = registered[remote.id];
+    return { value: remote.id, label: remote.name + " (" + remote.id + ")" + (local ? " — 已注册为「" + local + "」" : "") };
+  });
+  const environmentItems = (catalog.environments || []).map(function(environment) {
+    return { value: environment.id, label: environment.name + " (" + environment.id + ")" };
+  });
+  return field("qcaAgentId", "远端 Agent", item.qcaAgentId || "", { type: "select", choices: choices(agentItems, item.qcaAgentId || "", "请选择远端 Agent"), hint: "版本在每次委派时按平台当时的值钉住，不保存在这条记录里。" })
+    + field("qcaEnvironmentId", "远端环境", item.qcaEnvironmentId || "", { type: "select", choices: choices(environmentItems, item.qcaEnvironmentId || "", "请选择环境"), hint: "远端会话在这个环境里运行。" });
+}
+function agentLocalFields(item) {
+  return modelIdField(item.modelId || "")
+    + knowloomKbField(agentKbIds(item))
+    + field("dreamTime", "梦境时刻", item.dreamTime || "", { required: false, hint: "每天 HH:mm（本机时区）自省聊天记录并沉淀知识；留空表示不做梦" })
+    + '<div class="field is-wide"><span class="fieldset-label">能力</span><div class="check-row"><label class="check-card"><input type="checkbox" name="assistant" ' + (item.capabilityPacks.includes("assistant") ? "checked" : "") + '><strong>问答助手</strong><small>回答问题、使用会话知识；默认不带编程工具。</small></label><label class="check-card"><input type="checkbox" name="coding" ' + (item.capabilityPacks.includes("coding") ? "checked" : "") + '><strong>编程</strong><small>包含文件、终端、Git 和子代理能力。</small></label></div></div>'
+    + codingExecutionModeField(item.codingExecutionMode || "background")
+    + field("maxConcurrentTasks", "同时任务数", item.limits.maxConcurrentTasks || "", { type: "number", required: false, min: 1 })
+    + field("maxChildAgentsPerTask", "每任务子代理数", item.limits.maxChildAgentsPerTask || "", { type: "number", required: false, min: 1 })
+    + field("maxTaskRuntimeSeconds", "任务最长秒数", item.limits.maxTaskRuntimeSeconds || "", { type: "number", required: false, min: 1 })
+    + field("maxChildRuntimeSeconds", "子任务最长秒数", item.limits.maxChildRuntimeSeconds || "", { type: "number", required: false, min: 1 })
+    + field("maxToolCallsPerTask", "每任务工具调用数", item.limits.maxToolCallsPerTask || "", { type: "number", required: false, min: 1 });
+}
 function openForm(kind, data) {
   let title = "设置", kicker = "EDIT", fields = "", revision = data && data.revision;
   if (kind === "agent") {
-    const item = data || { capabilityPacks: ["assistant"], limits: {}, instructions: builtinAgentInstructions }; title = data ? "编辑可复用 Agent" : "创建可复用 Agent"; kicker = "AGENT DEFINITION";
-    fields = field("displayName", "名称", item.displayName || "", { hint: "例如：研发小助手" }) + modelIdField(item.modelId || "") + knowloomKbField(agentKbIds(item)) + field("dreamTime", "梦境时刻", item.dreamTime || "", { required: false, hint: "每天 HH:mm（本机时区）自省聊天记录并沉淀知识；留空表示不做梦" }) + field("instructions", "行为说明", item.instructions || builtinAgentInstructions, { type: "textarea", wide: true, hint: "新 Agent 默认使用内置模板；你可以直接修改，已有 Agent 不会随模板更新而改变。" }) + '<div class="form-note is-wide"><button type="button" class="quiet-button small-button" data-action="agent-reset-instructions">恢复内置模板</button></div>' + '<div class="field is-wide"><span class="fieldset-label">能力</span><div class="check-row"><label class="check-card"><input type="checkbox" name="assistant" ' + (item.capabilityPacks.includes("assistant") ? "checked" : "") + '><strong>问答助手</strong><small>回答问题、使用会话知识；默认不带编程工具。</small></label><label class="check-card"><input type="checkbox" name="coding" ' + (item.capabilityPacks.includes("coding") ? "checked" : "") + '><strong>编程</strong><small>包含文件、终端、Git 和子代理能力。</small></label></div></div>' + codingExecutionModeField(item.codingExecutionMode || "background") + field("maxConcurrentTasks", "同时任务数", item.limits.maxConcurrentTasks || "", { type: "number", required: false, min: 1 }) + field("maxChildAgentsPerTask", "每任务子代理数", item.limits.maxChildAgentsPerTask || "", { type: "number", required: false, min: 1 }) + field("maxTaskRuntimeSeconds", "任务最长秒数", item.limits.maxTaskRuntimeSeconds || "", { type: "number", required: false, min: 1 }) + field("maxChildRuntimeSeconds", "子代理最长秒数", item.limits.maxChildRuntimeSeconds || "", { type: "number", required: false, min: 1 }) + field("maxToolCallsPerTask", "每任务工具调用数", item.limits.maxToolCallsPerTask || "", { type: "number", required: false, min: 1 });
+    const item = data || { capabilityPacks: ["assistant"], limits: {}, instructions: builtinAgentInstructions, kind: "local", qcaAgentId: "", qcaEnvironmentId: "" }; title = data ? "编辑可复用 Agent" : "创建可复用 Agent"; kicker = "AGENT DEFINITION";
+    const remote = item.kind === "qca";
+    fields = agentKindField(item)
+      + field("displayName", "名称", item.displayName || "", { hint: "例如：研发小助手" })
+      + field("instructions", "行为说明", item.instructions || builtinAgentInstructions, { type: "textarea", wide: true, hint: remote ? "这段会被截到 240 字，作为路由模型判断是否委派时看到的远端执行者摘要。写得越具体，越容易被正确选中。" : "新 Agent 默认使用内置模板；你可以直接修改，已有 Agent 不会随模板更新而改变。" })
+      + '<div class="form-note is-wide"><button type="button" class="quiet-button small-button" data-action="agent-reset-instructions">恢复内置模板</button></div>'
+      + (remote ? qcaIdentityFields(item) : agentLocalFields(item));
   } else if (kind === "channel-create") { title = "接入渠道"; kicker = "CHANNEL CONNECTION"; fields = field("provider", "渠道类型", "dingtalk", { type: "select", choices: choices([{ value: "dingtalk", label: "钉钉" }, { value: "feishu", label: "飞书" }, { value: "workbench", label: "本地工作台" }], "dingtalk") }) + field("displayName", "连接名称", "", { hint: "例如：公司钉钉、团队飞书、本机工作台。本地工作台无需 Client ID / Secret。" }) + field("clientId", "Client ID / App ID", "", { required: false, hint: "钉钉填 Client ID / AppKey；飞书填 App ID；本地工作台留空。" }) + field("robotCode", "Robot Code（钉钉）", "", { required: false, hint: "钉钉企业内部应用通常与 Client ID / AppKey 相同；飞书和本地工作台留空。" }) + field("clientSecret", "Client Secret / App Secret", "", { type: "password", wide: true, required: false, autocomplete: "new-password", hint: "钉钉/飞书必填，只会发送一次。本地工作台留空，由本机签发访问令牌。" });
   } else if (kind === "channel-configure") {
     title = "设置已接入的" + vendorLabel(data.provider); kicker = "CHANNEL SETTINGS";
@@ -436,10 +479,12 @@ function snapshotAgentForm(form) {
 async function submitForm(form) {
   const values = new FormData(form); const kind = form.dataset.kind; const revision = Number(form.dataset.revision || 0); let path = "", method = "POST", body = {};
   if (kind === "agent") {
-    const capabilities = [values.get("assistant") ? "assistant" : null, values.get("coding") ? "coding" : null].filter(Boolean); if (!capabilities.length) throw new Error("请至少选择一种能力。");
+    const agentKind = values.get("kind") === "qca" ? "qca" : "local";
+    const remote = agentKind === "qca";
+    const capabilities = remote ? ["coding"] : [values.get("assistant") ? "assistant" : null, values.get("coding") ? "coding" : null].filter(Boolean); if (!capabilities.length) throw new Error("请至少选择一种能力。");
     const selectedKbs = Array.from(form.querySelectorAll('input[name="knowloomKb"]:checked')).map(function(input) { return input.value; });
     const typedKbs = String(values.get("knowloomKbs") || "").split(",").map(function(item) { return item.trim(); }).filter(Boolean);
-    body = { displayName: values.get("displayName"), modelId: values.get("modelId"), instructions: values.get("instructions"), capabilityPacks: capabilities, codingExecutionMode: values.get("codingExecutionMode"), knowloomKbs: selectedKbs.length ? selectedKbs : typedKbs, dreamTime: String(values.get("dreamTime") || "").trim() || null, limits: { maxConcurrentTasks: numberOrNull(values.get("maxConcurrentTasks")), maxChildAgentsPerTask: numberOrNull(values.get("maxChildAgentsPerTask")), maxTaskRuntimeSeconds: numberOrNull(values.get("maxTaskRuntimeSeconds")), maxChildRuntimeSeconds: numberOrNull(values.get("maxChildRuntimeSeconds")), maxToolCallsPerTask: numberOrNull(values.get("maxToolCallsPerTask")) } };
+    body = { displayName: values.get("displayName"), modelId: remote ? "qca:remote" : values.get("modelId"), instructions: values.get("instructions"), capabilityPacks: capabilities, codingExecutionMode: remote ? "background" : values.get("codingExecutionMode"), knowloomKbs: remote ? [] : (selectedKbs.length ? selectedKbs : typedKbs), dreamTime: remote ? null : (String(values.get("dreamTime") || "").trim() || null), limits: remote ? { maxConcurrentTasks: null, maxChildAgentsPerTask: null, maxTaskRuntimeSeconds: null, maxChildRuntimeSeconds: null, maxToolCallsPerTask: null } : { maxConcurrentTasks: numberOrNull(values.get("maxConcurrentTasks")), maxChildAgentsPerTask: numberOrNull(values.get("maxChildAgentsPerTask")), maxTaskRuntimeSeconds: numberOrNull(values.get("maxTaskRuntimeSeconds")), maxChildRuntimeSeconds: numberOrNull(values.get("maxChildRuntimeSeconds")), maxToolCallsPerTask: numberOrNull(values.get("maxToolCallsPerTask")) }, kind: agentKind, qcaAgentId: remote ? values.get("qcaAgentId") : "", qcaEnvironmentId: remote ? values.get("qcaEnvironmentId") : "" };
     if (form.dataset.objectId) { path = "/agents/" + encodeURIComponent(form.dataset.objectId); method = "PATCH"; body.expectedRevision = revision; } else path = "/agents";
   } else if (kind === "channel-create") { path = "/channels"; body = { provider: values.get("provider") || "dingtalk", displayName: values.get("displayName"), clientId: values.get("clientId"), robotCode: values.get("robotCode") || "", clientSecret: values.get("clientSecret") };
   } else if (kind === "channel-configure") {
@@ -511,6 +556,7 @@ document.addEventListener("click", async function(event) {
   if (action === "agent-create") { await ensureModels(); await ensureQcaCatalog(); if (state.knowloomKbs === null) await loadKnowloomKbs(); return openForm("agent", null); }
   if (action === "agent-edit") { await ensureModels(); await ensureQcaCatalog(); if (state.knowloomKbs === null) await loadKnowloomKbs(); const item = state.agents.find(function(a) { return a.agentId === element.dataset.id; }); openForm("agent", item); document.querySelector("#editor-form").dataset.objectId = item.agentId; return; }
   if (action === "agent-toggle") { const item = state.agents.find(function(a) { return a.agentId === element.dataset.id; }); return mutate("/agents/" + encodeURIComponent(item.agentId) + "/" + (item.enabled ? "disable" : "enable"), "POST", { expectedRevision: item.revision }, item.enabled ? "Agent 已停用" : "Agent 已启用"); }
+  if (action === "qca-catalog-refresh") { const form = element.closest("form"); if (!form) return; const objectId = form.dataset.objectId || ""; const revision = form.dataset.revision || ""; const snapshot = snapshotAgentForm(form); setBusy(true); try { await ensureQcaCatalog(true); } finally { setBusy(false); } openForm("agent", snapshot); const rebuilt = document.querySelector("#editor-form"); if (objectId) rebuilt.dataset.objectId = objectId; rebuilt.dataset.revision = revision; return; }
   if (action === "channel-create") return openForm("channel-create", null);
   if (action === "channel-configure") return openForm("channel-configure", state.channels.find(function(c) { return c.connectionId === element.dataset.id; }));
   if (action === "channel-default-agent") return openForm("channel-default-agent", state.channels.find(function(c) { return c.connectionId === element.dataset.id; }));
@@ -551,7 +597,7 @@ document.addEventListener("click", async function(event) {
   if (action === "task-detail") { try { state.taskDetail = await api("/tasks/" + encodeURIComponent(element.dataset.id)); openTaskDetail(); } catch (error) { notify(error.message, true); } return; }
   if ((action === "task-cancel" || action === "task-retry") && requireConfirm(element)) { const task = state.taskDetail.task; const attempts = state.taskDetail.attempts || []; const latest = attempts[attempts.length - 1] && attempts[attempts.length - 1].attempt; if (!latest) throw new Error("任务缺少可操作的尝试记录"); return mutate("/tasks/" + encodeURIComponent(task.taskId) + "/" + (action === "task-cancel" ? "cancel" : "retry"), "POST", { expectedRevision: task.revision, expectedAttemptId: latest.attemptId, expectedAttemptRevision: latest.revision }, action === "task-cancel" ? "已请求取消任务" : "已创建重试尝试"); }
 });
-document.addEventListener("change", async function(event) { if (event.target.dataset && event.target.dataset.action === "installation-reply-mode") { const item = byInstallation(event.target.dataset.id); const mode = event.target.checked ? "adaptive" : "mention_only"; await mutate("/installations/" + encodeURIComponent(item.installationId) + "/reply-mode", "POST", { replyMode: mode, expectedRevision: item.revision }, mode === "adaptive" ? "已切换为自适应回复" : "已切换为仅 @ 回复"); return; } if (event.target.id === "knowledge-installation") { state.selectedKnowledgeInstallation = event.target.value; await loadKnowledge(); render(); } if (event.target.id === "task-installation") { state.selectedTaskInstallation = event.target.value; await loadTasks(); render(); } if (event.target.id === "announcement-agent") { state.selectedAnnouncementAgent = event.target.value; await loadAnnouncementTargets(); render(); } });
+document.addEventListener("change", async function(event) { if (event.target.dataset && event.target.dataset.action === "installation-reply-mode") { const item = byInstallation(event.target.dataset.id); const mode = event.target.checked ? "adaptive" : "mention_only"; await mutate("/installations/" + encodeURIComponent(item.installationId) + "/reply-mode", "POST", { replyMode: mode, expectedRevision: item.revision }, mode === "adaptive" ? "已切换为自适应回复" : "已切换为仅 @ 回复"); return; } if (event.target.id === "agent-kind") { const form = event.target.closest("form"); if (!form) return; const objectId = form.dataset.objectId || ""; const revision = form.dataset.revision || ""; const snapshot = snapshotAgentForm(form); snapshot.kind = event.target.value; openForm("agent", snapshot); const rebuilt = document.querySelector("#editor-form"); if (objectId) rebuilt.dataset.objectId = objectId; rebuilt.dataset.revision = revision; return; } if (event.target.id === "knowledge-installation") { state.selectedKnowledgeInstallation = event.target.value; await loadKnowledge(); render(); } if (event.target.id === "task-installation") { state.selectedTaskInstallation = event.target.value; await loadTasks(); render(); } if (event.target.id === "announcement-agent") { state.selectedAnnouncementAgent = event.target.value; await loadAnnouncementTargets(); render(); } });
 dialogBody.addEventListener("submit", async function(event) { event.preventDefault(); if (!event.target.reportValidity()) return; try { await submitForm(event.target); } catch (error) { notify(error.message || "请检查输入", true); } });
 dialog.addEventListener("click", function(event) { if (event.target === dialog) closeDialog(); });
 document.addEventListener("visibilitychange", function() { if (document.hidden) clearTimeout(state.pollTimer); else { refresh(false); schedulePoll(); } });
