@@ -98,6 +98,32 @@ test("embeds a CSP-compatible localized workbench that remembers its token local
   expect(() => new Function(CONSOLE_JS)).not.toThrow();
 });
 
+test("console pickers that bind a conversation exclude remote Agents", () => {
+  // A kind:"qca" Agent has no channel of its own, so the Registry rejects it as
+  // a connection's default Agent and as an installation binding, and it can never
+  // own an announcement target. A picker that offers one can only produce a 400
+  // or a dead end. The Agents list itself must keep them: that view is how an
+  // operator edits or disables a remote Agent.
+  //
+  // One helper carries the predicate so the browser bundle states it once. The
+  // call count is the load-bearing assertion — dropping a single picker back to
+  // an enabled-only filter reintroduces the 400 without tripping anything else
+  // here, because the remaining sites still contain the helper.
+  expect(CONSOLE_JS).toContain("function facadeAgents()");
+  expect(CONSOLE_JS).toContain('agent.enabled && agent.kind !== "qca"');
+  expect(CONSOLE_JS.match(/facadeAgents\(\)/gu)?.length).toBe(5);
+  expect(CONSOLE_JS).not.toContain(
+    "state.agents.filter(function(a) { return a.enabled; })",
+  );
+  expect(CONSOLE_JS).not.toContain(
+    "state.agents.filter(function(agent) { return agent.enabled; })",
+  );
+  expect(CONSOLE_JS).not.toContain(
+    "state.agents.find(function(agent) { return agent.enabled; })",
+  );
+  expect(() => new Function(CONSOLE_JS)).not.toThrow();
+});
+
 test("creates an Agent with built-in behavior through the admin API", async () => {
   const value = fixture();
   const console = await startAdminConsole({
