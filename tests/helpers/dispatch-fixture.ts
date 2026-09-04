@@ -36,6 +36,7 @@ import type {
 } from "../../src/coding/task-model.ts";
 import { Registry } from "../../src/storage/registry.ts";
 import { WorkspaceManager } from "../../src/workspaces/workspace-manager.ts";
+import type { QcaDelegateProbe } from "../../src/qca/delegate-roster.ts";
 
 const fixtures: Array<{
   root: string;
@@ -343,7 +344,11 @@ export class FakeCodingExecutor implements CodingTaskExecutor {
 }
 
 export function makeDispatchFixture(
-  options: { failFirstSend?: boolean; runtimeFailures?: number } = {},
+  options: {
+    failFirstSend?: boolean;
+    runtimeFailures?: number;
+    qcaDelegateProbe?: QcaDelegateProbe;
+  } = {},
 ) {
   const root = mkdtempSync(join(tmpdir(), "voxloom-dispatch-"));
   const registry = Registry.open(join(root, "registry.sqlite"));
@@ -409,6 +414,9 @@ export function makeDispatchFixture(
       maxAttempts: 3,
       workspaces: workspaceManager,
       codingExecutor,
+      ...(options.qcaDelegateProbe === undefined
+        ? {}
+        : { qcaDelegateProbe: options.qcaDelegateProbe }),
     },
     bind(
       conversationId: string,
@@ -462,6 +470,17 @@ export function makeDispatchFixture(
             : { dreamTimeOverride: options.dreamTimeOverride }),
         },
       );
+    },
+    createQcaDelegateAgent(displayName = "远端专家") {
+      return registry.createAgent({
+        displayName,
+        instructions: "在云端沙箱里执行独立的调研与验证任务。",
+        modelId: "fixture:model",
+        capabilityPacks: ["assistant", "coding"],
+        kind: "qca",
+        qcaAgentId: "agent_00o8tennlspa8gg24bn9",
+        qcaEnvironmentId: "env_00o8t90v62cxtaibrvv3",
+      });
     },
     accept(conversationId: string, transportEventId: string, mentioned: boolean) {
       return registry.acceptEvent(

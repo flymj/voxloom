@@ -8,9 +8,14 @@ import type {
   InboxRecord,
   Registry,
 } from "../storage/registry.ts";
-import type { CodingTaskRecord } from "../coding/task-model.ts";
+import type { CodingTaskDelegate, CodingTaskRecord } from "../coding/task-model.ts";
 import type { CodingTaskService } from "../coding/task-service.ts";
 import type { WorkspaceStore } from "../workspaces/workspace-store.ts";
+import {
+  buildRemoteDelegateRoster,
+  pinRemoteDelegate,
+  type QcaDelegateProbe,
+} from "../qca/delegate-roster.ts";
 import { IntakeDecisionCommandService } from "../intake/intake-events.ts";
 import { DurableIntakeService } from "../intake/intake-service.ts";
 import type { UnifiedIntakePort } from "../intake/intake-model.ts";
@@ -26,6 +31,8 @@ const CODING_ONLY_CLARIFICATION =
   "这个 Agent 当前只启用了编程能力。请把需求描述成明确的编程任务，例如在已绑定代码仓中完成修改、检查或测试。";
 const CODING_WORKSPACE_UNAVAILABLE =
   "我判断这是一个编程任务，但当前会话还没有绑定可用的代码工作区。请管理员完成绑定后再试。";
+const DELEGATE_UNAVAILABLE_CLARIFICATION =
+  "我判断这件事需要交给远端执行者，但现在无法确认它可用，因此还没有执行你的请求。请稍后重试；如果你更希望我在本地处理，请告诉我可以接受本地只读检查。";
 const INTAKE_SERVICE_FAILURE_MESSAGE =
   "这次不是你的问题描述不清，而是我在判断应直接回答还是进入代码任务时失败了，尚未执行你的请求。请稍后直接重试，原问题无需重新表述。";
 const LEGACY_LOW_CONFIDENCE_QUESTION =
@@ -158,6 +165,8 @@ export type IntakeRoute =
   | { kind: "refusal"; message: string };
 
 export class IntakeRouter {
+  private readonly delegateProbe: QcaDelegateProbe | undefined;
+
   constructor(
     private readonly registry: Registry,
     private readonly runtime: UnifiedIntakePort,
@@ -168,7 +177,10 @@ export class IntakeRouter {
       settlementMarginMs?: number;
       maxInboxAttempts?: number;
     } = {},
-  ) {}
+    delegateProbe?: QcaDelegateProbe,
+  ) {
+    this.delegateProbe = delegateProbe;
+  }
 
   async route(input: {
     installation: ConversationInstallation;
@@ -236,6 +248,7 @@ export class IntakeRouter {
           : renderCodingTaskAcknowledgement(
               existing.taskBrief,
               existing.conversationKind,
+              existing.delegate,
             ),
       };
     }
@@ -260,6 +273,7 @@ export class IntakeRouter {
       actorDisplayName: Array.from(pathPolicy.sanitize(message.actorDisplayName)).slice(0, 120).join(""),
       text: Array.from(pathPolicy.sanitize(message.text)).slice(0, 1_000).join(""),
     }));
+    const remoteDelegates = buildRemoteDelegateRoster(this.registry, pathPolicy);
     const record = await new DurableIntakeService(this.runtime, commands, {
       pathPolicy,
       ...(this.briefBudget.timeoutMs === undefined
@@ -284,6 +298,7 @@ export class IntakeRouter {
         displayName: codingWorkspace?.displayName ?? "未绑定编程空间",
       },
       ...(conversationContext.length === 0 ? {} : { conversationContext }),
+      ...(remoteDelegates.length === 0 ? {} : { remoteDelegates }),
     }, {
       codingExecutionMode: agent.codingExecutionMode,
       inboxAttemptNumber: Math.max(1, inbox.attemptCount),
@@ -315,6 +330,56 @@ export class IntakeRouter {
         "Runtime selected a capability the Agent does not grant",
         false,
       );
+    }
+    if (decision.route === "remote_delegate") {
+      const delegateAgent = this.registry.getAgent(decision.delegateAgentId);
+      const probe = this.delegateProbe;
+      const delegate: CodingTaskDelegate | null =
+        delegateAgent === null ||
+        !delegateAgent.enabled ||
+        delegateAgent.kind !== "qca" ||
+        probe === undefined
+          ? null
+          : await pinRemoteDelegate({ probe, agent: delegateAgent }).catch(() => null);
+      if (delegate === null) {
+        // A hallucinated, disabled, or unreachable delegate must never fail the
+        // request. It falls back to the route this decision would otherwise
+        // have taken, exactly as an unavailable coding workspace does not.
+        return assistant
+          ? { kind: "assistant" }
+          : { kind: "clarification", message: DELEGATE_UNAVAILABLE_CLARIFICATION };
+      }
+      if (
+        inbox.event.conversationKind !== "group" &&
+        inbox.event.conversationKind !== "direct"
+      ) {
+        throw new Error("coding task source conversation is unsupported");
+      }
+      const acknowledgement = renderCodingTaskAcknowledgement(
+        decision.brief,
+        inbox.event.conversationKind,
+        delegate,
+      );
+      const task = this.codingTasks.admitDelegated({
+        installation,
+        inbox,
+        agent,
+        delegate,
+        brief: decision.brief,
+        acknowledgement,
+        admittedAt: now,
+      });
+      const schedule = this.registry.getCodingTaskSchedule(task.taskId);
+      if (schedule === null) {
+        throw new Error("delegated coding task has no schedule");
+      }
+      return {
+        kind: "coding",
+        task,
+        schedule,
+        ownership: "background_queued",
+        message: acknowledgement,
+      };
     }
     if (codingWorkspace === null || !codingWorkspace.enabled) {
       return { kind: "refusal", message: CODING_WORKSPACE_UNAVAILABLE };

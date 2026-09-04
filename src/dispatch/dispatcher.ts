@@ -43,6 +43,7 @@ import { CodingDeliveryCommandService } from "../coding/delivery-command-service
 import type { CodingTaskExecutor } from "../coding/task-scheduler.ts";
 import type { CodingTaskRecord } from "../coding/task-model.ts";
 import { IntakeRouter } from "./intake-router.ts";
+import type { QcaDelegateProbe } from "../qca/delegate-roster.ts";
 import { renderCodingTaskStreamingUnavailableAcknowledgement } from "./task-admission-service.ts";
 import { PublicPathPolicy } from "../presentation/public-path-policy.ts";
 import {
@@ -131,6 +132,7 @@ export interface DispatcherDependencies {
   codingExecutorIdentity?: string;
   codingBriefTimeoutMs?: number;
   codingBriefSettlementMarginMs?: number;
+  qcaDelegateProbe?: QcaDelegateProbe;
   knownSecrets?: () => readonly string[];
   workbench?: WorkbenchCollaboration;
   maxConcurrentInbox?: number | (() => number);
@@ -253,6 +255,7 @@ export class Dispatcher {
                       dependencies.codingBriefSettlementMarginMs,
                   }),
             },
+            dependencies.qcaDelegateProbe,
           );
   }
 

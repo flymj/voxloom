@@ -2,8 +2,9 @@ import type {
   CodingTaskReference,
   CodingTaskResult,
 } from "../coding/task-attempt-model.ts";
-import type { CodingTaskBrief } from "../coding/task-model.ts";
+import type { CodingTaskBrief, CodingTaskDelegate } from "../coding/task-model.ts";
 import type { PublicPathPolicy } from "../presentation/public-path-policy.ts";
+import { delegateAttributionName } from "../presentation/delegate-attribution.ts";
 
 export function projectCodingTaskReference(input: {
   taskId: string;
@@ -48,8 +49,16 @@ export function spokenCodingTaskBrief(brief: CodingTaskBrief): string {
 export function renderCodingTaskAcknowledgement(
   brief: CodingTaskBrief,
   _conversationKind: "group" | "direct",
+  delegate?: CodingTaskDelegate | null,
 ): string {
-  return `好，我去处理：${spokenCodingTaskBrief(brief)}\n\n完成后我会回复你最初的这条消息。`;
+  const spoken = spokenCodingTaskBrief(brief);
+  // "我去处理" is false once the work runs on a remote delegate, so the
+  // delegated wording names who was asked. The closing sentence is unchanged:
+  // the facade still owns the channel the reply arrives on.
+  const opening = delegate === undefined || delegate === null
+    ? "好，我去处理："
+    : `好，我交给${delegateAttributionName(delegate)}处理：`;
+  return `${opening}${spoken}\n\n完成后我会回复你最初的这条消息。`;
 }
 
 export function renderCodingTaskForegroundPreamble(
