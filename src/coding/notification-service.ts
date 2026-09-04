@@ -20,6 +20,7 @@ import type {
 import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import type { WorkspaceStore } from "../workspaces/workspace-store.ts";
 import type {
+  CodingTaskDelegate,
   CodingTaskMessageEffect,
   CodingTaskMessageKind,
   CodingTaskNotificationRecord,
@@ -39,6 +40,10 @@ import {
 } from "../presentation/public-path-policy.ts";
 import { CodingDeliveryCommandService } from "./delivery-command-service.ts";
 import { formatGenerationMetadata } from "../presentation/generation-metadata.ts";
+import {
+  delegateAttributionName,
+  delegateSignature,
+} from "../presentation/delegate-attribution.ts";
 
 const DEFAULT_POLL_MS = 250;
 
@@ -51,6 +56,7 @@ export function buildCodingAttemptCompletionDeliveries(input: {
   fallbackSummary?: string;
   now: number;
   pathPolicy?: PublicPathPolicy;
+  delegate?: CodingTaskDelegate | null;
 }): CodingTaskDelivery[] {
   const policy = input.pathPolicy ?? DEFAULT_PUBLIC_PATH_POLICY;
   const kinds = input.task.conversationKind === "group"
@@ -1266,14 +1272,19 @@ function codingTaskCardTitle(task: CodingTaskRecord): string {
   return clipped === normalized ? clipped : `${clipped}…`;
 }
 
-function codingTaskGenerationMeta(task: CodingTaskRecord, content: string): string {
+export function codingTaskGenerationMeta(task: CodingTaskRecord, content: string): string {
   if (task.status !== "completed" || task.completedAt === null) return "";
-  return formatGenerationMetadata({
+  const generation = formatGenerationMetadata({
     modelId: task.agentSnapshot.modelId,
     startedAt: task.startedAt ?? task.admittedAt,
     completedAt: task.completedAt,
     content,
   });
+  // The footer already answers "where did this content come from", which is the
+  // question attribution answers.
+  return task.delegate === null
+    ? generation
+    : `${generation} · 由 ${delegateAttributionName(task.delegate)} 执行`;
 }
 
 function isTerminal(task: CodingTaskRecord): boolean {
@@ -1318,7 +1329,7 @@ function messageEffectTarget(
   };
 }
 
-function groupCompletionContent(task: CodingTaskRecord): string {
+function groupCompletionBody(task: CodingTaskRecord): string {
   const name = task.actorDisplayName
     .replace(/[\u0000-\u001f\u007f@]/g, " ")
     .replace(/\s+/g, " ")
@@ -1339,7 +1350,7 @@ function groupCompletionContent(task: CodingTaskRecord): string {
   return `${name} 发起的编程任务${status}。\n\n${summary}${resumable}`;
 }
 
-function directCompletionContent(task: CodingTaskRecord): string {
+function directCompletionBody(task: CodingTaskRecord): string {
   const integration = {
     pending: "尚未集成",
     integrating: "正在集成",
@@ -1366,11 +1377,20 @@ function directCompletionContent(task: CodingTaskRecord): string {
     : `你发起的编程任务没有顺利完成。\n\n${summary}\n\n集成状态：${integration}`;
 }
 
+function groupCompletionContent(task: CodingTaskRecord): string {
+  return `${groupCompletionBody(task)}${delegateSignature(task.delegate)}`;
+}
+
+function directCompletionContent(task: CodingTaskRecord): string {
+  return `${directCompletionBody(task)}${delegateSignature(task.delegate)}`;
+}
+
 function durableGroupCompletionContent(input: {
   task: LogicalCodingTask;
   result: CodingTaskResult | null;
   terminalStatus: "completed" | "failed" | "cancelled";
   fallbackSummary?: string;
+  delegate?: CodingTaskDelegate | null;
 }): string {
   const name = input.task.actorDisplayName
     .replace(/[\u0000-\u001f\u007f@]/g, " ")
@@ -1383,10 +1403,12 @@ function durableGroupCompletionContent(input: {
     : "未顺利完成";
   const summary = input.result?.summary.trim() || input.fallbackSummary?.trim() ||
     "请查看单聊中的详细结果。";
-  return `${name} 发起的编程任务${status}。\n\n${summary.slice(0, 500)}`;
+  return `${name} 发起的编程任务${status}。\n\n${summary.slice(0, 500)}${
+    delegateSignature(input.delegate ?? null)
+  }`;
 }
 
-function durableDirectCompletionContent(input: {
+function durableDirectCompletionBody(input: {
   permission: CodingPermissionSnapshot;
   result: CodingTaskResult | null;
   terminalStatus: "completed" | "failed" | "cancelled";
@@ -1439,6 +1461,18 @@ function durableDirectCompletionContent(input: {
     ...artifacts,
     ...gaps,
   ].join("\n");
+}
+
+function durableDirectCompletionContent(input: {
+  permission: CodingPermissionSnapshot;
+  result: CodingTaskResult | null;
+  terminalStatus: "completed" | "failed" | "cancelled";
+  fallbackSummary?: string;
+  delegate?: CodingTaskDelegate | null;
+}): string {
+  return `${durableDirectCompletionBody(input)}${
+    delegateSignature(input.delegate ?? null)
+  }`;
 }
 
 function updateNotificationRollup(

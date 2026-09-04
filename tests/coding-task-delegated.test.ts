@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { CodingTaskService } from "../src/coding/task-service.ts";
+import { codingTaskGenerationMeta } from "../src/coding/notification-service.ts";
 import type { AgentDefinition, ConversationInstallation } from "../src/domain.ts";
 import type { CodingTaskDelegate } from "../src/coding/task-model.ts";
 import { CodingTaskScheduler } from "../src/coding/task-scheduler.ts";
@@ -261,17 +262,10 @@ async function waitUntil(predicate: () => boolean): Promise<void> {
   throw new Error("timed out waiting for the delegated task to finish");
 }
 
-test("runs a delegated task end to end through the scheduler", async () => {
-  const value = fixture("qca-group-c");
-  const service = new CodingTaskService(value.registry, value.workspaces);
-  const record = service.admitDelegated({
-    installation: value.installation,
-    inbox: value.inbox,
-    agent: value.facade,
-    delegate: value.delegate,
-    admittedAt: Date.now(),
-  });
-
+async function runDelegatedTurn(input: {
+  value: ReturnType<typeof fixture>;
+  taskId: string;
+}): Promise<void> {
   let released: (() => void) | null = null;
   const turnGate = new Promise<void>((resolve) => {
     released = resolve;
@@ -281,10 +275,10 @@ test("runs a delegated task end to end through the scheduler", async () => {
       return {
         id: "sess_00oavddqqlxq8xzqrxqx",
         status: "running",
-        environmentId: value.delegate.qcaEnvironmentId,
+        environmentId: input.value.delegate.qcaEnvironmentId,
         agent: {
-          id: value.delegate.qcaAgentId,
-          version: value.delegate.qcaAgentVersion,
+          id: input.value.delegate.qcaAgentId,
+          version: input.value.delegate.qcaAgentVersion,
         },
       };
     },
@@ -326,32 +320,106 @@ test("runs a delegated task end to end through the scheduler", async () => {
     qca: {
       identity: "qca",
       executor: new QcaTaskExecutor({
-        workspaces: value.workspaces,
+        workspaces: input.value.workspaces,
         client,
         pollMs: 5,
       }),
     },
   });
   const scheduler = new CodingTaskScheduler({
-    registry: value.registry,
-    workspaces: value.workspaces,
+    registry: input.value.registry,
+    workspaces: input.value.workspaces,
     executor: router,
     workerId: "test-worker",
     leaseMs: 10_000,
     pollMs: 5,
   });
-
-  const store = value.workspaces.open(value.installation);
+  const store = input.value.workspaces.open(input.value.installation);
   await scheduler.tick();
   await waitUntil(() => {
-    const current = store.getCodingTask(record.taskId);
+    const current = store.getCodingTask(input.taskId);
     return current !== null &&
       ["completed", "failed", "cancelled"].includes(current.status);
   });
   await scheduler.stop();
+}
 
+test("runs a delegated task end to end through the scheduler", async () => {
+  const value = fixture("qca-group-c");
+  const service = new CodingTaskService(value.registry, value.workspaces);
+  const record = service.admitDelegated({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.facade,
+    delegate: value.delegate,
+    admittedAt: Date.now(),
+  });
+
+  await runDelegatedTurn({ value, taskId: record.taskId });
+
+  const store = value.workspaces.open(value.installation);
   const finished = store.getCodingTask(record.taskId)!;
   expect(finished.status).toBe("completed");
   expect(finished.resultText).toBe("远端答案：链路贯通。");
   expect(finished.delegate!.qcaSessionId).toBe("sess_00oavddqqlxq8xzqrxqx");
+});
+
+test("signs both completion families with the delegate", async () => {
+  const value = fixture("qca-group-attribution");
+  const service = new CodingTaskService(value.registry, value.workspaces);
+  const record = service.admitDelegated({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.facade,
+    delegate: value.delegate,
+    acknowledgement: "好，我交给远端专家处理：核对许可证。",
+    admittedAt: Date.now(),
+  });
+  expect(record.messageProtocolVersion).toBe(2);
+
+  await runDelegatedTurn({ value, taskId: record.taskId });
+
+  const store = value.workspaces.open(value.installation);
+
+  // Legacy family: materializeCodingTaskCompletionEffects.
+  const effects = store.listCodingTaskMessageEffects(record.taskId);
+  const legacyGroup = effects.find((effect) => effect.kind === "completion_group");
+  expect(legacyGroup?.content).toContain("由 远端专家 执行并回复。");
+  // Appending a signature must not move the first line, which
+  // tests/coding-task.test.ts:859 pins for the local case.
+  expect(legacyGroup?.content.split("\n")[0]).toBe(
+    "User qca-group-attribution 发起的编程任务已完成。",
+  );
+
+  // Durable family: persistDurableAttemptOutcome. Whichever of the two lands
+  // first wins, so the signature has to be identical in both.
+  const attemptId = store.getLogicalCodingTask(record.taskId)!.latestAttemptId;
+  const deliveries = store.listCodingTaskDeliveries(attemptId);
+  expect(
+    deliveries.find((item) => item.kind === "completion_group")?.content,
+  ).toContain("由 远端专家 执行并回复。");
+  expect(
+    deliveries.find((item) => item.kind === "completion_direct")?.content,
+  ).toContain("由 远端专家 执行并回复。");
+});
+
+test("appends the delegate to the card footer", async () => {
+  const value = fixture("qca-group-card");
+  const service = new CodingTaskService(value.registry, value.workspaces);
+  const record = service.admitDelegated({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.facade,
+    delegate: value.delegate,
+    acknowledgement: "好，我交给远端专家处理：核对许可证。",
+    admittedAt: Date.now(),
+  });
+
+  await runDelegatedTurn({ value, taskId: record.taskId });
+
+  const store = value.workspaces.open(value.installation);
+  const finished = store.getCodingTask(record.taskId)!;
+  expect(finished.status).toBe("completed");
+  const generationMeta = codingTaskGenerationMeta(finished, "远端答案：链路贯通。");
+  expect(generationMeta).toContain("由 远端专家 执行");
 });

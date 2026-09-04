@@ -928,6 +928,7 @@ function persistDurableAttemptOutcome(input: {
         terminalStatus: "completed",
         now: input.outcome.completedAt,
         pathPolicy: policy,
+        delegate: input.legacyTask.delegate,
       }),
       endedAt: input.outcome.completedAt,
     });
@@ -977,6 +978,7 @@ function persistDurableAttemptOutcome(input: {
       fallbackSummary: errorText || resultText,
       now: input.outcome.completedAt,
       pathPolicy: policy,
+      delegate: input.legacyTask.delegate,
     }),
   });
   input.registry.completeCodingAttemptSchedule(
