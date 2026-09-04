@@ -889,3 +889,24 @@ test("the QCA catalog falls back to the real probe and reports an unconfigured i
     agents: [],
   });
 });
+
+test("the console bundle can load the QCA catalog and re-render an open dialog", () => {
+  // Both halves are invisible to an operator but load-bearing for the dialog.
+  // The loader is what makes the dropdowns reflect the platform rather than a
+  // guess, and the showModal guard is what lets a kind change re-render the form
+  // instead of throwing InvalidStateError on an already-open dialog — three
+  // other renderers in this bundle already guard that way and openForm did not.
+  expect(CONSOLE_JS).toContain("async function ensureQcaCatalog(force)");
+  expect(CONSOLE_JS).toContain('api("/qca/catalog")');
+  expect(CONSOLE_JS).toContain("qcaCatalog: null");
+  expect(CONSOLE_JS).toContain("function snapshotAgentForm(form)");
+  // Asserted both ways: the negative alone would also pass if the call were
+  // deleted entirely, which would leave the dialog unable to open at all.
+  expect(CONSOLE_JS).not.toContain(
+    "formShell(kind, fields, revision); dialog.showModal();",
+  );
+  expect(CONSOLE_JS).toContain(
+    "formShell(kind, fields, revision); if (!dialog.open) dialog.showModal();",
+  );
+  expect(() => new Function(CONSOLE_JS)).not.toThrow();
+});

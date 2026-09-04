@@ -197,7 +197,7 @@ const nextActions = {
   bind_installation: ["绑定一个会话实例", "为发现的会话选择 Agent 和可选的编程空间。", "channels"],
   review_health: ["检查当前运行状态", "配置已经具备，继续关注渠道健康、任务和通知。", "tasks"]
 };
-const state = { view: "overview", stale: false, busy: false, overview: null, agents: [], channels: [], discovered: [], installations: [], workspaces: [], announcements: [], announcementTargets: [], selectedAnnouncementAgent: "", aggregateTasks: { total: 0, states: {} }, scopedTasks: null, taskDetail: null, selectedKnowledgeInstallation: "", selectedTaskInstallation: "", knowledge: null, pollDelay: 5000, pollTimer: null, settings: null, models: null, modelsError: "", knowloomStatus: null, knowloomKbs: null, knowloomError: "" };
+const state = { view: "overview", stale: false, busy: false, overview: null, agents: [], channels: [], discovered: [], installations: [], workspaces: [], announcements: [], announcementTargets: [], selectedAnnouncementAgent: "", aggregateTasks: { total: 0, states: {} }, scopedTasks: null, taskDetail: null, selectedKnowledgeInstallation: "", selectedTaskInstallation: "", knowledge: null, pollDelay: 5000, pollTimer: null, settings: null, models: null, modelsError: "", knowloomStatus: null, knowloomKbs: null, knowloomError: "", qcaCatalog: null, qcaCatalogError: "" };
 function esc(value) { return String(value == null ? "" : value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;"); }
 function shortId(value) { const text = String(value || ""); return text.length > 16 ? text.slice(0, 8) + "…" + text.slice(-5) : text; }
 function newCommandId() { if (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function") return globalThis.crypto.randomUUID(); return "console:" + Date.now() + ":" + Math.random().toString(16).slice(2); }
@@ -239,6 +239,7 @@ async function loadBase() {
 }
 async function loadKnowledge() { if (!state.selectedKnowledgeInstallation) { state.knowledge = null; return; } state.knowledge = await api("/installations/" + encodeURIComponent(state.selectedKnowledgeInstallation) + "/knowledge"); }
 async function ensureModels(force) { if (state.models !== null && !force) return; try { state.models = await api("/models"); state.modelsError = ""; } catch (error) { if (state.models === null) state.models = null; state.modelsError = error.message || "无法读取模型配置"; } }
+async function ensureQcaCatalog(force) { if (state.qcaCatalog !== null && !force) return; try { state.qcaCatalog = await api("/qca/catalog"); state.qcaCatalogError = ""; } catch (error) { if (state.qcaCatalog === null) state.qcaCatalog = null; state.qcaCatalogError = error.message || "无法读取 QCA 平台目录"; } }
 async function loadConfig() { await ensureModels(true); try { state.settings = await api("/settings"); } catch (error) { state.settings = null; } try { state.knowloomStatus = await api("/knowloom/status"); } catch (error) { state.knowloomStatus = { reachable: false, detail: error.message || "无法访问 KnowLoom MCP", endpoint: state.settings ? state.settings.knowloomMcpUrl : "", tools: [] }; } }
 async function loadKnowloomKbs() { try { const result = await api("/knowloom/kbs"); state.knowloomKbs = result.kbs || []; state.knowloomError = ""; } catch (error) { state.knowloomKbs = null; state.knowloomError = error.message || "无法读取 KnowLoom 知识库目录"; } }
 async function loadTasks() { if (!state.selectedTaskInstallation) { state.scopedTasks = null; return; } state.scopedTasks = await api("/tasks?installationId=" + encodeURIComponent(state.selectedTaskInstallation)); }
@@ -406,9 +407,32 @@ function openForm(kind, data) {
   } else if (kind === "workspace") { title = "授权编程空间"; kicker = "LOCAL REPOSITORY"; fields = field("displayName", "显示名称", "") + field("rootPath", "本机代码根目录", "", { wide: true, hint: "必须是已经存在的绝对目录。群成员无法修改这个路径。" });
   } else if (kind === "knowledge-import") { const item = data || {}; title = "导入静态知识"; kicker = "KNOWLOOM RELEASE"; const releases = item.releases || []; fields = field("label", "知识名称", item.label || "") + (releases.length ? field("releaseDir", "KnowLoom 发布", releases[0].releaseDir, { type: "select", wide: true, choices: choices(releases.map(function(release) { return { value: release.releaseDir, label: release.buildId + (release.createdAt ? " · " + release.createdAt : "") }; }), releases[0].releaseDir), hint: "来自该知识库 builds/ 目录的不可变发布，导入前会逐文件校验。" }) : field("releaseDir", "KnowLoom 发布目录", item.releaseDir || "", { wide: true, hint: "导入经过校验的只读发布；不会修改来源目录。" }));
   } else if (kind === "candidate-edit") { title = "修改动态积累"; kicker = "KNOWLEDGE CANDIDATE"; fields = '<input type="hidden" name="candidateId" value="' + esc(data.candidateId) + '">' + field("title", "标题", data.title, { wide: true }) + field("content", "内容", data.content, { type: "textarea", wide: true }); }
-  dialogTitle.textContent = title; dialogKicker.textContent = kicker; dialogBody.innerHTML = formShell(kind, fields, revision); dialog.showModal(); setConnection(!state.stale, state.stale ? "连接中断 · 保留上次数据" : "本地连接正常");
+  dialogTitle.textContent = title; dialogKicker.textContent = kicker; dialogBody.innerHTML = formShell(kind, fields, revision); if (!dialog.open) dialog.showModal(); setConnection(!state.stale, state.stale ? "连接中断 · 保留上次数据" : "本地连接正常");
 }
 function numberOrNull(value) { const text = String(value || "").trim(); return text ? Number(text) : null; }
+function snapshotAgentForm(form) {
+  const values = new FormData(form);
+  const limits = {};
+  ["maxConcurrentTasks", "maxChildAgentsPerTask", "maxTaskRuntimeSeconds", "maxChildRuntimeSeconds", "maxToolCallsPerTask"].forEach(function(name) { limits[name] = numberOrNull(String(values.get(name) || "")); });
+  const hasCapabilityInputs = form.querySelector('input[name="assistant"]') !== null;
+  const capabilityPacks = hasCapabilityInputs
+    ? [values.get("assistant") ? "assistant" : null, values.get("coding") ? "coding" : null].filter(Boolean)
+    : ["coding"];
+  return {
+    displayName: String(values.get("displayName") || ""),
+    modelId: String(values.get("modelId") || ""),
+    instructions: String(values.get("instructions") || ""),
+    capabilityPacks: capabilityPacks,
+    codingExecutionMode: String(values.get("codingExecutionMode") || "background"),
+    knowloomKbs: Array.from(form.querySelectorAll('input[name="knowloomKb"]:checked')).map(function(input) { return input.value; }),
+    dreamTime: String(values.get("dreamTime") || "").trim() || null,
+    limits: limits,
+    kind: String(values.get("kind") || "local"),
+    qcaAgentId: String(values.get("qcaAgentId") || ""),
+    qcaEnvironmentId: String(values.get("qcaEnvironmentId") || ""),
+    revision: Number(form.dataset.revision || 0)
+  };
+}
 async function submitForm(form) {
   const values = new FormData(form); const kind = form.dataset.kind; const revision = Number(form.dataset.revision || 0); let path = "", method = "POST", body = {};
   if (kind === "agent") {
@@ -484,8 +508,8 @@ document.addEventListener("click", async function(event) {
   if (action === "accept-conflict-revision") { const form = element.closest("form"); if (!form) return; form.dataset.revision = element.dataset.revision; element.closest(".conflict-review").remove(); notify("已采用最新修订；再次保存将提交当前表单内容。", false); return; }
   if (action === "accept-task-conflict") { openTaskDetail(false); notify("已采用任务的最新修订；现在可以重新选择操作。", false); return; }
   if (action === "refresh") { await refresh(true); notify("状态已刷新", false); return; }
-  if (action === "agent-create") { await ensureModels(); if (state.knowloomKbs === null) await loadKnowloomKbs(); return openForm("agent", null); }
-  if (action === "agent-edit") { await ensureModels(); if (state.knowloomKbs === null) await loadKnowloomKbs(); const item = state.agents.find(function(a) { return a.agentId === element.dataset.id; }); openForm("agent", item); document.querySelector("#editor-form").dataset.objectId = item.agentId; return; }
+  if (action === "agent-create") { await ensureModels(); await ensureQcaCatalog(); if (state.knowloomKbs === null) await loadKnowloomKbs(); return openForm("agent", null); }
+  if (action === "agent-edit") { await ensureModels(); await ensureQcaCatalog(); if (state.knowloomKbs === null) await loadKnowloomKbs(); const item = state.agents.find(function(a) { return a.agentId === element.dataset.id; }); openForm("agent", item); document.querySelector("#editor-form").dataset.objectId = item.agentId; return; }
   if (action === "agent-toggle") { const item = state.agents.find(function(a) { return a.agentId === element.dataset.id; }); return mutate("/agents/" + encodeURIComponent(item.agentId) + "/" + (item.enabled ? "disable" : "enable"), "POST", { expectedRevision: item.revision }, item.enabled ? "Agent 已停用" : "Agent 已启用"); }
   if (action === "channel-create") return openForm("channel-create", null);
   if (action === "channel-configure") return openForm("channel-configure", state.channels.find(function(c) { return c.connectionId === element.dataset.id; }));
