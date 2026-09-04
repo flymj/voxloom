@@ -1,0 +1,451 @@
+# VoxLoom console QCA Agent authoring
+
+**Author:** VoxLoom engineering
+
+**Date:** 2026-09-04
+
+**Status:** Proposed design
+
+**Scope:** An operator surface in the administration console for creating and
+editing a `kind:"qca"` Agent, with the platform's own agent and environment
+lists as the source of the two remote identifiers
+
+This specification completes the operator surface for the Agent kind introduced
+by `2026-09-03-voxloom-qca-remote-delegate-design.md` §6.1. It does not change
+the delegation route, the remote delegate roster filter, attribution, the
+durable delegation trace, or the unified intake decision contract.
+
+It does change two things established elsewhere:
+
+- `QcaReadinessReport`, from the Plan 2 transport-and-readiness work, gains the
+  environment list it already fetches and currently discards (§3).
+- One startup predicate in `src/app.ts`, which today decides whether the local
+  Aerie coding executor is mandatory by scanning every enabled Agent for the
+  `coding` capability pack, including remote Agents whose coding runs on the
+  platform and never touches a local executor (§7).
+
+---
+
+## 1. Summary
+
+The backend has accepted `kind:"qca"`, `qcaAgentId` and `qcaEnvironmentId` since
+Plan 2.1: `agentCreateSchema` in `src/domain.ts` validates them, the registry
+persists them, and `POST`/`PATCH /api/admin/v1/agents` carry them. No operator
+surface can set them. Measured on 2026-09-04 at `9491378`:
+
+- `src/admin/console-assets.ts` contains `qcaAgentId` **zero** times and
+  `qcaEnvironmentId` **zero** times. Its Agent dialog offers displayName,
+  modelId, instructions, the two capability checkboxes, codingExecutionMode,
+  knowloomKbs, dreamTime and five limits — and `submitForm` builds a body with
+  exactly those fields.
+- `src/cli.ts` contains `qca` **zero** times.
+- `renderAgents` in `console-assets.ts` never reads `agent.kind`, so a remote
+  Agent is visually indistinguishable from a local one. The only occurrence of
+  `agent.kind` in the whole file is inside `facadeAgents()`, added the same day
+  to keep remote Agents out of the conversation-binding pickers.
+
+The only way to create one is a hand-written authenticated `POST`. That is how
+the local installation's single remote Agent was created, and it is not an
+operator surface.
+
+This spec adds the console surface. Its defining property is that **the two
+remote identifiers are never transcribed by a human**: both come from dropdowns
+populated by the QCA platform itself. A mistyped `qcaAgentId` does not fail
+loudly — `pinRemoteDelegate` returns `null` for an agent the platform does not
+list, and `IntakeRouter`'s `remote_delegate` branch then degrades to the facade
+answering inline. The observable symptom is "it stopped delegating", with no
+error anywhere. Removing transcription is the entire justification for pulling
+from the platform rather than accepting text.
+
+Section 7 is a **prerequisite** for D7, not a companion fix. D7 has the dialog
+submit `capabilityPacks: ["coding"]` for every remote Agent, since the field is
+hidden and the schema requires one or two entries. `src/app.ts` today decides
+whether the local Aerie executor is mandatory by scanning every enabled Agent
+for that pack, including remote ones whose coding runs on the platform. So
+without §7, every remote Agent created through the new dialog would make `serve`
+refuse to start under `VOXLOOM_CODING_EXECUTOR=aerie` — automatically, with
+nothing in the dialog to hint at the consequence. That failure mode is not
+hypothetical — it put the local installation into a 24-attempt crash loop on
+2026-09-04, though §7's scope note records why that incident had a second
+trigger this change would not have removed.
+
+## 2. Decisions
+
+**D1 — Console only; the CLI is not extended.**
+Rejected: adding `--kind qca --qca-agent-id … --qca-environment-id` to
+`voxloom agent add`. A one-shot command cannot offer a choice from the
+platform, so the CLI variant would necessarily take hand-typed IDs — preserving
+exactly the failure mode this feature exists to remove. If a scripted path is
+wanted later it should resolve the IDs from the platform first, which is a
+different design.
+
+**D2 — Reuse `inspectQcaReadiness`; do not build a second platform client.**
+`src/qca/readiness.ts` already calls both `client.listAgents()` and
+`client.listEnvironments()`, and its report already carries `status`
+(`ready`/`unused`/`failed`), `endpointConfigured`, `tokenConfigured` and
+`issues[]`. Those are precisely the four states the UI must distinguish in order
+to explain *why* remote authoring is unavailable (D3).
+
+Rejected: `QcaDelegateProbe` from `src/qca/delegate-roster.ts`. It returns both
+lists, but its factory `qcaDelegateProbe()` in `src/app.ts` returns `undefined`
+when the endpoint or token is empty, collapsing "not configured", "unreachable"
+and "nothing visible to this token" into one indistinguishable value. Recovering
+the distinction would mean reimplementing readiness's classification in the
+admin layer — a second copy of logic that would drift.
+
+Rejected: proxying through `serve`. `serve` is not guaranteed to be running (it
+crash-looped 24 times on 2026-09-04 for an unrelated reason), it exposes no
+internal API for this, and it would couple two independently supervised
+processes.
+
+Note: `docs/superpowers/plans/2026-09-04-qca-remote-delegate-intake.md` at line
+39 recorded that `inspectQcaReadiness` "reports only `environmentCount`, so it
+cannot verify a specific `qcaEnvironmentId` and is not reusable here". That was
+correct then and is the reason `pinRemoteDelegate` has its own probe. This spec
+removes that obstacle by adding the list; it does **not** follow by refactoring
+`pinRemoteDelegate`, which needs a specific agent's version and is correctly
+served by its own port. The historical plan document is left as written.
+
+**D3 — When the platform is unavailable, block remote authoring and offer a
+retry. Never fall back to hand-typed IDs.**
+The 远端（QCA）option is disabled, the reason is taken verbatim from the report's
+`issues[]`, and a 重新拉取 control re-fetches without closing the dialog.
+Rejected: degrading to two free-text inputs. That reintroduces the silent
+delegation failure described in §1, and the schema's only defence would be the
+`agent_*` / `env_*` regular expressions in `src/domain.ts`, which cannot tell a
+well-formed non-existent ID from a real one.
+
+**D4 — `kind` is switchable when editing an existing Agent.**
+Rejected: making it create-only. **An Agent cannot be deleted at all** — there is
+no `deleteAgent` in `src/storage/registry.ts`, no `DELETE` route in
+`src/admin/console-server.ts`, and no remove command in `src/cli.ts`; the only
+lifecycle actions are edit and enable/disable. A create-only `kind` would make a
+wrong choice permanent, with disabling as the only recourse and the row retained
+forever.
+
+Two consequences the UI must handle:
+
+- Switching to 本地 must send `qcaAgentId: ""` and `qcaEnvironmentId: ""`
+  alongside `kind: "local"`. `validateAgentKindIdentity` in `src/domain.ts`
+  rejects a local Agent carrying either, so sending `kind` alone produces
+  "a local Agent must not carry a qcaAgentId" — true, and unactionable for an
+  operator who never typed one. `nextKnowloomKbs`-style merge logic in the
+  registry uses `patch.X ?? current.X`, so an explicit empty string does clear.
+- Switching to 远端 on an Agent that fronts a conversation is rejected by
+  `#assertAgentFrontsNoConversation` in `src/storage/registry.ts`. That is
+  correct and is surfaced as-is (§8).
+
+**D5 — `environmentCount` is replaced by `environments`, not supplemented.**
+The count is derivable from the list and keeping both invites divergence.
+`environmentCount` has no consumer anywhere in `src/`; the change costs four
+assertions in `tests/qca-readiness.test.ts` and renames one key in `doctor
+--json`'s `qca` section. There is no external script depending on that output.
+
+**D6 — Two predicates, with deliberately different shapes.**
+`canFrontConversation` (existing) and `runsCodingLocally` (new) have the same
+extension today — both are true only for `kind === "local"` — so no test can
+distinguish them and a mutation swapping one for the other would survive. They
+are still separate, because **their safe defaults for an unrecognised kind are
+opposite**:
+
+| predicate | unknown kind → `false` means | direction |
+|---|---|---|
+| `canFrontConversation` | the Registry refuses to bind it, loudly, at the write | fail-closed |
+| `runsCodingLocally` | `aerieRequired` is false, `serve` starts, and the failure moves to task time (`src/coding/executor-router.ts` rejects an executor identity it cannot match) | fail-open |
+
+So `canFrontConversation` stays a one-expression `=== "local"`, which is
+fail-closed by construction, while `runsCodingLocally` is an exhaustive `switch`
+whose `default` throws. The throw shape is not new: `executor-router.ts` already
+writes `task.executorKind satisfies never as string` for the same reason.
+
+This revises a decision taken earlier the same day, when an exhaustive switch was
+declined for `canFrontConversation` as ceremony. That reasoning holds for a
+predicate whose plain form is already fail-closed. It does not hold for one
+whose plain form is not.
+
+**D7 — The dialog hides the fields that are inert for a remote Agent.**
+Established by reading every consumer, not assumed:
+
+| field | status for a remote Agent | evidence |
+|---|---|---|
+| `displayName` | **live** | it is the attribution name and the roster entry's name |
+| `instructions` | **live, and the most consequential** | `buildRemoteDelegateRoster` uses it as the delegate `summary`, clipped to 240 characters, and that summary is what the routing model reads to decide whether to delegate |
+| `capabilityPacks` | **not inert — see §7** | the delegation path does not read it (`admitDelegated`'s `coding` check applies to the facade, proven by its `installation.agentId !== agent.agentId` comparison), but `src/app.ts` scans it at startup |
+| `modelId` | inert | the remote session uses the platform agent's own model |
+| `codingExecutionMode` | inert | `IntakeRouter` reads the facade's |
+| `knowloomKbs` | inert | retrieval is per conversation, and a remote Agent can never own one |
+| `dreamTime` | inert | the dream scheduler runs per installation |
+| `limits` | inert | `admitDelegated` reads only `enabled` and `capabilityPacks` |
+
+Showing editable inputs whose values are discarded is the same defect class as
+the roster bug fixed the same day: the surface offers something that cannot
+work. The hidden fields still get schema-valid values on submit, because
+`modelId` requires a non-empty string and `agentCapabilitiesSchema` requires one
+or two unique entries.
+
+**D8 — The agent dropdown does not show the platform version.**
+`pinRemoteDelegate` resolves `qcaAgentVersion` from the platform at each
+delegation and the registry never stores it. Rendering `flymj · v1` in the
+picker implies a pin that does not exist. A form note states instead that the
+version is pinned per delegation from whatever the platform reports at that
+moment.
+
+## 3. Contract change: `QcaReadinessReport`
+
+```ts
+export interface QcaReadinessEnvironment {
+  id: string;
+  name: string;
+}
+
+export interface QcaReadinessReport {
+  kind: "qca";
+  status: "ready" | "unused" | "failed";
+  endpointConfigured: boolean;
+  tokenConfigured: boolean;
+  environments: QcaReadinessEnvironment[];   // was: environmentCount: number
+  agents: QcaReadinessAgent[];
+  issues: string[];
+}
+```
+
+`inspectQcaReadiness` already awaits `client.listEnvironments()`; the change maps
+the result instead of taking its length. The existing `issues[]` entry for an
+empty environment list keeps working off `environments.length === 0`. The
+`unused` and `failed` branches return `environments: []`.
+
+`QcaReadinessAgent` is unchanged: `{ id, name, version }`. It carries `version`
+even though D8 keeps it out of the picker, because doctor's readiness section
+reports it.
+
+## 4. Components
+
+**`src/qca/remote-agent.ts`** — gains `runsCodingLocally` (D6) beside the
+existing `canFrontConversation` and `assertConversationFacadeAgent`. The file
+remains the single home of "what a `kind` may and may not do".
+
+**`src/qca/readiness.ts`** — the report change in §3.
+
+**`src/app.ts`** — gains `requiresLocalCodingExecutor(agents)`, an exported pure
+function, and uses it where the inline `codingConfigured` scan is today (§7).
+Exported because `serveApp` is too heavy an entry point to test this through,
+and `tests/app-qca-composition.test.ts` already establishes the pattern of
+testing such decisions as pure functions.
+
+**`src/admin/admin-service.ts`** — `AdminServiceOptions` gains one optional
+port, following the file's existing convention that its comment states as
+"Optional faces wired by hosts that can reach them":
+
+```ts
+qcaReadiness?: () => Promise<QcaReadinessReport>;
+```
+
+`qcaCatalog(): Promise<QcaReadinessReport>` returns the port's report, or throws
+the same "unavailable in this host" style as `#requireRuntimeConfig()` when the
+port is absent. **No unconfigured state is synthesised here**: calling
+`inspectQcaReadiness` with an empty endpoint and token already returns
+`status: "unused"` with `endpointConfigured: false`, so the classification has
+one owner.
+
+**`src/admin/console-server.ts`** — wires the port where it constructs
+`AdminService`, from `options.paths.qcaEndpoint` and `readInjectedQcaPat()`.
+These are the same two inputs `src/app.ts` feeds `qcaDelegateProbe`, so the
+console and `serve` cannot disagree about which platform they are looking at.
+Adds the route in §5.
+
+**`src/admin/console-assets.ts`** — the dialog and list changes in §6.
+
+## 5. Admin API
+
+```
+GET /api/admin/v1/qca/catalog
+  → 200 QcaReadinessReport
+```
+
+Named for the `/knowloom/status` and `/knowloom/kbs` precedent. A GET, so the
+same-origin mutation guard does not apply; the bearer token check does, as for
+every `/api/admin/v1` path.
+
+Fetched live on every request, never cached. The dialog opens rarely, and a
+cache would offer identifiers the platform no longer lists — the exact silent
+delegation failure §1 exists to prevent. `inspectQcaReadiness` constructs its own
+client per call, so there is nothing to cache; the 重新拉取 control is another
+GET. The inherited `PROBE_TIMEOUT_MS` of 8 seconds bounds the wait, which the
+dialog renders as a loading state.
+
+**The response cannot carry the credential.** `QcaReadinessReport` has no
+endpoint field and no token field, so this is a property of the type rather than
+of a filter that could be forgotten. The error path is likewise already covered:
+`probeIssue` in `src/qca/readiness.ts` runs the message through
+`redactSensitiveText(…, [token])` before it can reach `issues[]`.
+
+## 6. Console UI
+
+**Agent dialog.** A 「Agent 类型」selector is the first field, because it changes
+the meaning of everything below it. Options: 本地 / 远端（QCA）.
+
+With 远端（QCA）selected:
+
+- Two dropdowns appear, `qcaAgentId` from `catalog.agents` and
+  `qcaEnvironmentId` from `catalog.environments`. Both label their options
+  `name (id)` so the operator sees the human name and the value being stored.
+- An agent the platform lists that is already registered locally is annotated
+  with the local display name. This does not block: `qca_agent_id` has no
+  uniqueness constraint or index in the registry schema, so a second local Agent
+  pointing at the same remote one is legal. It is only made visible.
+- The inert fields from D7 are hidden, and the dialog submits fixed values for
+  the two the schema requires: `modelId: "qca:remote"` and
+  `capabilityPacks: ["coding"]`. The sentinel is safe because nothing validates
+  an Agent's `modelId` against the runtime model catalog —
+  `inspectModelCatalog` in `src/doctor.ts` reads only the catalog file and never
+  iterates Agents — and `src/dispatch/dispatcher.ts` already uses the
+  non-catalog value `"unknown"` where no model applies. `"qca:remote"` is
+  preferred over `"unknown"` because here the absence is a positive fact rather
+  than a failure to determine one. The Agents list change below replaces the
+  card's monospace line, so the sentinel is never displayed.
+  `capabilityPacks: ["coding"]` is what makes §7 a prerequisite rather than a
+  companion fix.
+- `instructions` stays, with a hint that it is clipped to 240 characters and is
+  what the routing model reads when deciding whether to delegate.
+- A form note states that the remote version is pinned per delegation (D8).
+
+When `catalog.status !== "ready"` the 远端（QCA）option is disabled, the reason is
+`catalog.issues[0]`, and a 重新拉取 control re-fetches. While fetching, the
+selector shows a loading state bounded by the 8 second probe timeout.
+
+Switching back to 本地 clears both identifiers in the submitted body (D4) and
+makes the hidden fields reappear. `modelId` comes back **empty rather than
+showing the `qca:remote` sentinel**, because the sentinel is not a runnable model
+and pre-filling it would invite submitting an Agent that cannot answer anything;
+the operator must pick a real one. `capabilityPacks` comes back with `coding`
+checked and is editable. The remaining hidden fields return with their stored
+values, which are the schema defaults for an Agent that was created remote.
+
+`submitForm`'s `kind === "agent"` branch gains `kind`, `qcaAgentId` and
+`qcaEnvironmentId`. The existing PATCH path already adds `expectedRevision`, and
+`console-server.ts` filters only `undefined` values out of a patch, so explicit
+empty strings survive to clear the fields.
+
+**Agents list.** `renderAgents` gains a badge distinguishing a remote Agent, and
+the card's monospace line shows `qcaAgentId` instead of `modelId` for one —
+`modelId` is inert for a remote Agent (D7), so printing it there is printing a
+value that means nothing.
+
+## 7. Startup predicate fix
+
+`src/app.ts` today computes, at startup:
+
+```ts
+const codingConfigured = registry.listAgents().some(
+  (agent) => agent.enabled && agent.capabilityPacks.includes("coding"),
+);
+const aerieRequired =
+  unfinishedAerieTasks || (paths.codingExecutor === "aerie" && codingConfigured);
+```
+
+and throws if `aerieRequired` and the strict Aerie readiness probe is not
+`ready`. The scan includes remote Agents. A remote Agent's coding runs on the
+QCA platform through `QcaTaskExecutor`, selected by `CodingTaskExecutorRouter`
+on the task's own `executorKind`; it never touches a local executor. So a remote
+Agent should not make one mandatory.
+
+This is not hypothetical. On 2026-09-04 the local installation's `serve`
+crash-looped 24 times, exiting 2 each time with "Aerie coding executor version
+probe failed", because the installed CLI answers `version --json` with plain
+text rather than the `aerie.cli.output.v1` envelope the probe parses. The
+trigger was registering Agents carrying the `coding` pack. Because both launchd
+agents are `KeepAlive`-supervised, the result was not one error line but a
+permanent outage with no listener on either port.
+
+Replaced by:
+
+```ts
+export function requiresLocalCodingExecutor(
+  agents: readonly AgentDefinition[],
+): boolean {
+  return agents.some(
+    (agent) =>
+      agent.enabled &&
+      runsCodingLocally(agent) &&
+      agent.capabilityPacks.includes("coding"),
+  );
+}
+```
+
+Scope note, stated so the fix is not over-credited: on that date **two** Agents
+carried `coding` — the remote delegate and the local facade, which was granted
+the pack so that `IntakeRouter` would not short-circuit to an inline answer
+before consulting the model. Either alone would have triggered the outage, so
+this change would not by itself have prevented it. What it does is stop a
+remote-only installation from requiring a local executor it will never use.
+
+## 8. Failure handling
+
+| situation | behaviour |
+|---|---|
+| port not wired (a CLI host) | `qcaCatalog()` throws "unavailable in this host", mapped to a 400 carrying the message by the console's existing error mapping. The console host always has `paths`, so it always wires the port; only a CLI host reaches this, and no CLI command calls the route. |
+| platform unreachable, or credential rejected | does not reach the route as an error. `inspectQcaReadiness` catches and returns `status: "failed"` with one redacted issue. |
+| endpoint or token not configured | `status: "unused"` from `inspectQcaReadiness`; nothing synthesised in the admin layer. |
+| catalog fetch fails in the browser | the existing `api()` helper throws `ApiError`, surfaced by the existing `notify(message, true)`. |
+| submit rejected by the Registry — switching to 远端 on an Agent that fronts a conversation | 400 carrying `assertConversationFacadeAgent`'s message. The dialog keeps its input and shows the error; the existing mutation path already behaves this way. |
+| submit rejected by `validateAgentKindIdentity` — switching to 本地 without clearing the identifiers | prevented by the UI (D4). If it happens anyway, the 400 carries the schema message. |
+
+## 9. Testing
+
+Strict TDD: each test is written and observed to fail for the intended reason
+before the code that satisfies it exists.
+
+**`tests/qca-readiness.test.ts`** — the four existing `environmentCount`
+assertions become assertions on `environments`; a new case asserts the list
+carries both `id` and `name`, and that the `unused` and `failed` branches return
+an empty list rather than omitting the field.
+
+**`tests/app-qca-composition.test.ts`** — `requiresLocalCodingExecutor`: true for
+an enabled local Agent with `coding`; false for an enabled remote Agent with
+`coding` and no local one; false for a disabled local Agent with `coding`. Plus
+`runsCodingLocally`: true for `local`, false for `qca`, and throws for a kind
+outside the enum, cast in the test with a comment saying why the cast is
+necessary. That last case is what makes D6's asymmetry real rather than
+documentary — without it the `default` branch is untested and its polarity could
+be flipped unnoticed.
+
+**`tests/admin-service.test.ts`** — `qcaCatalog()` returns the report the port
+produces, unchanged; throws the "unavailable in this host" error when the port
+is absent.
+
+**`tests/console-server.test.ts`** — the route requires the bearer token; the
+response carries `agents` and `environments` and contains neither the endpoint
+string nor the token; and, following that file's established idiom for
+browser-side JavaScript, source-level assertions on `CONSOLE_JS` covering the
+type selector, both dropdowns being built from the catalog, the disabled state
+when the catalog is not ready, both identifiers being cleared when switching to
+本地, the fixed `qca:remote` / `["coding"]` values submitted for the hidden
+fields, `modelId` coming back empty rather than as the sentinel on that same
+switch, and the list badge. Those assertions include a call-site count, the
+technique that made the same day's picker test non-vacuous: reverting one site
+to an unfiltered expression leaves every other assertion holding.
+
+**Mutation testing after implementation**, per the standing rule that a new test
+must be shown to fail when the behaviour it pins is removed. Each mutation is
+applied to production code, run against the full suite, and restored with the
+tree verified clean afterwards.
+
+## 10. Out of scope
+
+- Any CLI support (D1).
+- Deleting an Agent. The absence of deletion is what makes D4 necessary, and
+  adding it is a separate design with its own questions about installations,
+  workspaces and retained history that reference the row.
+- Refactoring `pinRemoteDelegate` onto the widened readiness report (D2).
+- Any uniqueness constraint on `qcaAgentId`. Two local Agents may point at the
+  same platform agent; §6 keeps that legal and merely annotates it in the
+  picker. Forbidding it is a separate decision with a migration attached.
+- The installed Aerie CLI's contract mismatch described in §7. That is an
+  environment problem in `~/.local/bin/aerie-tui`, not a VoxLoom code problem;
+  `deploy/launchd/install.sh` already gained a `VOXLOOM_CODING_EXECUTOR`
+  override the same day so an installation can choose the in-process Runtime
+  instead.
+- The separate observation that a local intake decision currently takes about as
+  long as the budget that bounds it (`codingBriefTimeoutMs` plus
+  `codingBriefSettlementMarginMs`), so a message may need several defer-and-replay
+  cycles before it lands. Real, measured, and unrelated to authoring.
