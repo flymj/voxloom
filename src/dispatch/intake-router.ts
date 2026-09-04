@@ -343,8 +343,10 @@ export class IntakeRouter {
           : await pinRemoteDelegate({ probe, agent: delegateAgent }).catch(() => null);
       if (delegate === null) {
         // A hallucinated, disabled, or unreachable delegate must never fail the
-        // request. It falls back to the route this decision would otherwise
-        // have taken, exactly as an unavailable coding workspace does not.
+        // request. This deliberately does not do what the unavailable coding
+        // workspace below does and refuse: the question is still answerable by
+        // the facade, so it falls back to the route this decision would
+        // otherwise have taken.
         return assistant
           ? { kind: "assistant" }
           : { kind: "clarification", message: DELEGATE_UNAVAILABLE_CLARIFICATION };

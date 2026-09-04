@@ -33,10 +33,16 @@ describe("delegate attribution", () => {
   });
 
   test("signs a completion with the delegate name", () => {
-    expect(delegateSignature(delegate("远端专家"))).toBe("\n\n由 远端专家 执行并回复。");
+    expect(delegateSignature(delegate("远端专家"), true)).toBe("\n\n由 远端专家 执行并回复。");
   });
 
   test("adds nothing to a completion that has no delegate", () => {
-    expect(delegateSignature(null)).toBe("");
+    expect(delegateSignature(null, true)).toBe("");
+  });
+
+  test("adds nothing when the delegate produced no answer", () => {
+    // The wording claims the delegate executed and replied, so a failed or
+    // cancelled task must not carry it.
+    expect(delegateSignature(delegate("远端专家"), false)).toBe("");
   });
 });

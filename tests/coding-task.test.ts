@@ -2362,6 +2362,7 @@ test("a usable executor partial completes the immutable attempt with gaps", asyn
     },
     terminalStatus: "completed",
     now: 45,
+    delegate: null,
   }).find((delivery) => delivery.kind === "completion_direct")!;
   expect(writeClosure.content).toContain("闭环：Commit 或 PR");
   expect(writeClosure.content).toContain("全量测试（test）：test-suite");

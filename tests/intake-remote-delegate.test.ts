@@ -61,8 +61,8 @@ function harness(
   const fixture = makeDispatchFixture(
     probe === undefined ? {} : { qcaDelegateProbe: probe },
   );
-  // bind() deliberately attaches no coding workspace. That is the local refusal
-  // condition at intake-router.ts:319, which a delegation must never reach.
+  // bind() deliberately attaches no coding workspace. That is the condition for
+  // the CODING_WORKSPACE_UNAVAILABLE refusal, which a delegation must never reach.
   const installation = fixture.bind("group-a", "门面", "你是团队门面。", {
     capabilityPacks: options.capabilityPacks ?? ["assistant", "coding"],
   });

@@ -146,6 +146,7 @@ test("coding result feedback links delivery, attempt, and immutable result", asy
     result,
     terminalStatus: "completed",
     now: 30,
+    delegate: null,
   });
   const completed = store.publishCodingAttemptResult({
     attemptId: running.attemptId,
@@ -294,6 +295,7 @@ test("failure-card feedback links null result and creates no knowledge hint", as
     terminalStatus: "failed",
     fallbackSummary: "执行器没有产生可用结果。",
     now: 30,
+    delegate: null,
   });
   store.finishCodingTaskAttempt({
     attemptId: running.attemptId,

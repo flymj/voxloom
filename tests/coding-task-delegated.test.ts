@@ -263,23 +263,22 @@ async function waitUntil(predicate: () => boolean): Promise<void> {
   throw new Error("timed out waiting for the delegated task to finish");
 }
 
-async function runDelegatedTurn(input: {
-  value: ReturnType<typeof fixture>;
-  taskId: string;
-}): Promise<void> {
+function completedTurnClient(
+  value: ReturnType<typeof fixture>,
+): QcaSessionClientPort {
   let released: (() => void) | null = null;
   const turnGate = new Promise<void>((resolve) => {
     released = resolve;
   });
-  const client: QcaSessionClientPort = {
+  return {
     async createSession() {
       return {
         id: "sess_00oavddqqlxq8xzqrxqx",
         status: "running",
-        environmentId: input.value.delegate.qcaEnvironmentId,
+        environmentId: value.delegate.qcaEnvironmentId,
         agent: {
-          id: input.value.delegate.qcaAgentId,
-          version: input.value.delegate.qcaAgentVersion,
+          id: value.delegate.qcaAgentId,
+          version: value.delegate.qcaAgentVersion,
         },
       };
     },
@@ -309,6 +308,36 @@ async function runDelegatedTurn(input: {
       return "session.status_idle";
     },
   };
+}
+
+// A turn that ends in session.error makes QcaTaskExecutor report status
+// "failed", which is the path where a completion message has no answer in it.
+function failingTurnClient(
+  value: ReturnType<typeof fixture>,
+): QcaSessionClientPort {
+  return {
+    ...completedTurnClient(value),
+    async *streamTurnEvents(): AsyncGenerator<
+      QcaSessionEvent,
+      QcaTurnEndEventType | undefined
+    > {
+      yield {
+        id: "evt_0001",
+        type: "session.error",
+        processedAt: "2026-09-04T10:00:00.000Z",
+        payload: { message: "远端沙箱超时" },
+      };
+      return "session.error";
+    },
+  };
+}
+
+async function runDelegatedTurn(input: {
+  value: ReturnType<typeof fixture>;
+  taskId: string;
+  client?: QcaSessionClientPort;
+}): Promise<void> {
+  const client = input.client ?? completedTurnClient(input.value);
   const router = new CodingTaskExecutorRouter({
     runtime: {
       identity: "runtime",
@@ -391,6 +420,10 @@ test("signs both completion families with the delegate", async () => {
   expect(legacyGroup?.content.split("\n")[0]).toBe(
     "User qca-group-attribution 发起的编程任务已完成。",
   );
+  // A group conversation also gets a legacy direct effect; without this the
+  // signature could be dropped from directCompletionContent unnoticed.
+  const legacyDirect = effects.find((effect) => effect.kind === "completion_direct");
+  expect(legacyDirect?.content).toContain("由 远端专家 执行并回复。");
 
   // Durable family: persistDurableAttemptOutcome. Whichever of the two lands
   // first wins, so the signature has to be identical in both.
@@ -402,6 +435,47 @@ test("signs both completion families with the delegate", async () => {
   expect(
     deliveries.find((item) => item.kind === "completion_direct")?.content,
   ).toContain("由 远端专家 执行并回复。");
+});
+
+test("does not claim the delegate replied when the delegated turn fails", async () => {
+  const value = fixture("qca-group-failed");
+  const service = new CodingTaskService(value.registry, value.workspaces);
+  const record = service.admitDelegated({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.facade,
+    delegate: value.delegate,
+    acknowledgement: "好，我交给远端专家处理：核对许可证。",
+    admittedAt: Date.now(),
+  });
+
+  await runDelegatedTurn({
+    value,
+    taskId: record.taskId,
+    client: failingTurnClient(value),
+  });
+
+  const store = value.workspaces.open(value.installation);
+  const finished = store.getCodingTask(record.taskId)!;
+  expect(finished.status).toBe("failed");
+
+  // "由 X 执行并回复。" states that an answer arrived. A failed turn produced
+  // none, so appending it would tell the requester the remote agent replied
+  // when it did not. Both families have to agree, because whichever lands
+  // first is what the channel sends. The emptiness guards keep the loops below
+  // from passing by asserting nothing.
+  const attemptId = store.getLogicalCodingTask(record.taskId)!.latestAttemptId;
+  const deliveries = store.listCodingTaskDeliveries(attemptId);
+  expect(deliveries.length).toBeGreaterThan(0);
+  for (const delivery of deliveries) {
+    expect(delivery.content).not.toContain("执行并回复");
+  }
+
+  const effects = store.listCodingTaskMessageEffects(record.taskId);
+  expect(effects.length).toBeGreaterThan(0);
+  for (const effect of effects) {
+    expect(effect.content).not.toContain("执行并回复");
+  }
 });
 
 test("appends the delegate to the card footer", async () => {

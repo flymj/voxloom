@@ -56,7 +56,7 @@ export function buildCodingAttemptCompletionDeliveries(input: {
   fallbackSummary?: string;
   now: number;
   pathPolicy?: PublicPathPolicy;
-  delegate?: CodingTaskDelegate | null;
+  delegate: CodingTaskDelegate | null;
 }): CodingTaskDelivery[] {
   const policy = input.pathPolicy ?? DEFAULT_PUBLIC_PATH_POLICY;
   const kinds = input.task.conversationKind === "group"
@@ -1378,11 +1378,15 @@ function directCompletionBody(task: CodingTaskRecord): string {
 }
 
 function groupCompletionContent(task: CodingTaskRecord): string {
-  return `${groupCompletionBody(task)}${delegateSignature(task.delegate)}`;
+  return `${groupCompletionBody(task)}${
+    delegateSignature(task.delegate, task.status === "completed")
+  }`;
 }
 
 function directCompletionContent(task: CodingTaskRecord): string {
-  return `${directCompletionBody(task)}${delegateSignature(task.delegate)}`;
+  return `${directCompletionBody(task)}${
+    delegateSignature(task.delegate, task.status === "completed")
+  }`;
 }
 
 function durableGroupCompletionContent(input: {
@@ -1390,7 +1394,7 @@ function durableGroupCompletionContent(input: {
   result: CodingTaskResult | null;
   terminalStatus: "completed" | "failed" | "cancelled";
   fallbackSummary?: string;
-  delegate?: CodingTaskDelegate | null;
+  delegate: CodingTaskDelegate | null;
 }): string {
   const name = input.task.actorDisplayName
     .replace(/[\u0000-\u001f\u007f@]/g, " ")
@@ -1404,7 +1408,7 @@ function durableGroupCompletionContent(input: {
   const summary = input.result?.summary.trim() || input.fallbackSummary?.trim() ||
     "请查看单聊中的详细结果。";
   return `${name} 发起的编程任务${status}。\n\n${summary.slice(0, 500)}${
-    delegateSignature(input.delegate ?? null)
+    delegateSignature(input.delegate, input.terminalStatus === "completed")
   }`;
 }
 
@@ -1468,10 +1472,10 @@ function durableDirectCompletionContent(input: {
   result: CodingTaskResult | null;
   terminalStatus: "completed" | "failed" | "cancelled";
   fallbackSummary?: string;
-  delegate?: CodingTaskDelegate | null;
+  delegate: CodingTaskDelegate | null;
 }): string {
   return `${durableDirectCompletionBody(input)}${
-    delegateSignature(input.delegate ?? null)
+    delegateSignature(input.delegate, input.terminalStatus === "completed")
   }`;
 }
 

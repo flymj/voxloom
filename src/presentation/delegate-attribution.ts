@@ -14,8 +14,14 @@ export function delegateAttributionName(delegate: CodingTaskDelegate): string {
   return normalized === "" ? FALLBACK_DELEGATE_NAME : normalized;
 }
 
-export function delegateSignature(delegate: CodingTaskDelegate | null): string {
-  return delegate === null
+// `answered` is required rather than defaulted: the signature claims the
+// delegate executed and replied, which is false for a failed or cancelled task,
+// so every call site has to state whether an answer actually arrived.
+export function delegateSignature(
+  delegate: CodingTaskDelegate | null,
+  answered: boolean,
+): string {
+  return delegate === null || !answered
     ? ""
     : `\n\n由 ${delegateAttributionName(delegate)} 执行并回复。`;
 }
