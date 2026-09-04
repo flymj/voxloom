@@ -131,6 +131,12 @@ export type IntakeFailureClass =
   | "invalid_contract"
   | "low_confidence";
 
+export interface RemoteDelegateRosterEntry {
+  agentId: string;
+  displayName: string;
+  summary: string;
+}
+
 export interface UnifiedIntakeInput {
   correlationId: string;
   sessionScopeId: string;
@@ -146,6 +152,7 @@ export interface UnifiedIntakeInput {
     actorDisplayName: string;
     text: string;
   }>;
+  remoteDelegates?: readonly RemoteDelegateRosterEntry[];
 }
 
 export interface UnifiedIntakePort {

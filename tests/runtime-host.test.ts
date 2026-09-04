@@ -274,6 +274,105 @@ test("unified intake accepts the first valid public output without expanding ano
   }]);
 });
 
+const intakeInput = {
+  correlationId: "intake:inbox-1",
+  sessionScopeId: "intake:inbox-1",
+  workspaceId: "workspace-1",
+  instructionRevision: 2,
+  modelId: "fixture:model",
+  message: "帮我确认这个开源库的许可证是否允许商用",
+  capabilityPacks: ["assistant", "coding"] as Array<"assistant" | "coding">,
+  codingWorkspace: { available: true, displayName: "VoxLoom" },
+};
+
+function intakeHostWith(calls: GenericRunInput[]): RuntimeHost {
+  const host = Object.create(RuntimeHost.prototype) as RuntimeHost;
+  Object.defineProperty(host, "run", {
+    value: async (input: GenericRunInput) => {
+      calls.push(input);
+      return {
+        correlationId: input.correlationId,
+        runtimeSessionId: "session-intake",
+        runtimeRunId: "run-intake",
+        status: "completed" as const,
+        resultText: JSON.stringify({
+          schemaVersion: "voxloom.intake-decision.v2",
+          status: "ready",
+          route: "sync_answer",
+          confidence: 0.95,
+          source: "model",
+        }),
+        errorText: "",
+      };
+    },
+  });
+  return host;
+}
+
+test("the intake prompt says nothing about delegation when no remote delegate exists", async () => {
+  const calls: GenericRunInput[] = [];
+  await intakeHostWith(calls).resolveIntake(intakeInput);
+  const instructions = calls[0]!.instructions.join("\n");
+  expect(instructions).toContain("三种结构之一");
+  expect(instructions).toContain("不得输出绝对路径");
+  expect(instructions).not.toContain("remote_delegate");
+  expect(instructions).not.toContain("remote_delegates");
+  expect(instructions).not.toContain("远程委派");
+  expect(JSON.parse(calls[0]!.message)).not.toHaveProperty("remote_delegates");
+});
+
+test("the intake prompt offers remote_delegate and warns it has no team knowledge when a roster exists", async () => {
+  const calls: GenericRunInput[] = [];
+  await intakeHostWith(calls).resolveIntake({
+    ...intakeInput,
+    remoteDelegates: [
+      {
+        agentId: "3f2b1c9d-6a4e-4b7f-9c1a-8d5e2f0b7a63",
+        displayName: "远端专家",
+        summary: "在云端沙箱里执行独立的调研与验证任务。",
+      },
+      {
+        agentId: "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
+        displayName: "许可证审查",
+        summary: "核对开源许可证条款。",
+      },
+    ],
+  });
+  const instructions = calls[0]!.instructions.join("\n");
+  expect(instructions).toContain("四种结构之一");
+  expect(instructions).toContain('"route":"remote_delegate"');
+  expect(instructions).toContain('"delegateAgentId"');
+  expect(instructions).toContain("不得输出绝对路径");
+  // Section 7.1: a delegate is a different venue, not a better assistant.
+  expect(instructions).toContain("读不到本会话绑定的任何团队知识库");
+  expect(instructions).toContain("不是更强的助手");
+  expect(instructions).toContain("正确选择是本地路由");
+  expect(instructions).toContain("逐字取自");
+  expect(JSON.parse(calls[0]!.message)).toMatchObject({
+    remote_delegates: [
+      {
+        agent_id: "3f2b1c9d-6a4e-4b7f-9c1a-8d5e2f0b7a63",
+        display_name: "远端专家",
+        summary: "在云端沙箱里执行独立的调研与验证任务。",
+      },
+      {
+        agent_id: "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
+        display_name: "许可证审查",
+        summary: "核对开源许可证条款。",
+      },
+    ],
+  });
+});
+
+test("an empty delegate roster is indistinguishable from no roster at all", async () => {
+  const calls: GenericRunInput[] = [];
+  await intakeHostWith(calls).resolveIntake({ ...intakeInput, remoteDelegates: [] });
+  const instructions = calls[0]!.instructions.join("\n");
+  expect(instructions).toContain("三种结构之一");
+  expect(instructions).not.toContain("remote_delegate");
+  expect(JSON.parse(calls[0]!.message)).not.toHaveProperty("remote_delegates");
+});
+
 const processLifetimeRoots: string[] = [];
 process.once("exit", () => {
   for (const root of processLifetimeRoots) {

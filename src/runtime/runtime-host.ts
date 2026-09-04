@@ -40,7 +40,8 @@ import type {
 } from "./coding-task-runtime.ts";
 
 const PACK_ROOTS_ENV = "FLYCLAW_AGENT_PACK_ROOTS";
-const UNIFIED_INTAKE_INSTRUCTIONS = `你是 VoxLoom 的入站任务判断器。你只负责理解意图、采用安全的默认假设并选择处理方式；不回答用户问题，不读取代码，不调用工具，不改变或继承权限。
+
+const UNIFIED_INTAKE_INSTRUCTIONS_HEAD = `你是 VoxLoom 的入站任务判断器。你只负责理解意图、采用安全的默认假设并选择处理方式；不回答用户问题，不读取代码，不调用工具，不改变或继承权限。
 
 核心原则是“少问、多做、把假设说清楚”：
 - 对低风险、可撤销、只读任务中的歧义，采用合理默认值继续执行，并把假设写入 brief.assumptions。
@@ -66,14 +67,49 @@ brief 约束：
 - spoken 可选，更口语，不超过 240 字；有则用于对用户说话，没有则用 intention。
 - steps、assumptions、deliverables 只给后台执行用，用户默认看不到，不要写成“定位/沿链路检查/输出结论”这种 SOP。
 - userVisibleScope 是内部执行边界，不用于向用户暴露路径、权限细节或系统标识。
-- 不得输出绝对路径、内部 task id、模型路由名、工具名或机器主机名。
+- 不得输出绝对路径、内部 task id、模型路由名、工具名或机器主机名。`;
 
-只返回一个 JSON 对象，严格选择以下三种结构之一：
-1. {"schemaVersion":"voxloom.intake-decision.v2","status":"ready","route":"sync_answer","confidence":0.0,"source":"model"}
-2. {"schemaVersion":"voxloom.intake-decision.v2","status":"ready","route":"coding_task","confidence":0.0,"requiresWrite":false,"brief":{"schemaVersion":"voxloom.coding-task-brief.v2","intention":"...","steps":["...","..."],"deliverables":[],"assumptions":[],"userVisibleScope":"...","source":"model"},"source":"model"}
-3. {"schemaVersion":"voxloom.intake-decision.v2","status":"clarification_required","question":"...","source":"model"}
+// Section 7.1 of the design: delegation trades the team knowledge base for a
+// cloud sandbox. Presenting a delegate as a more capable assistant would make
+// the model delegate questions the bound knowledge bases answer better.
+const UNIFIED_INTAKE_DELEGATION_RULES = `
+远程委派规则：
+- remote_delegates 列出可以委派的远端执行者。远端执行者跑在云端沙箱里，能访问公网、能执行命令，但读不到本会话绑定的任何团队知识库，也读不到本地代码仓。
+- 它不是更强的助手，只是换一个没有团队知识的执行场地。
+- 只有当请求需要一段独立的远端执行，并且结论不依赖已绑定的知识库或本地代码仓时，才选择 remote_delegate。
+- 当请求同时需要绑定知识和远端执行时，正确选择是本地路由（sync_answer 或 coding_task）；不要把一件事拆给两边。
+- delegateAgentId 必须逐字取自 remote_delegates 中的 agent_id，不得改写、缩写或编造。`;
 
-confidence 必须在 0 到 1；intention 和 userVisibleScope 不超过 500 字；steps、assumptions 每项不超过 240 字；deliverables 每项不超过 200 字；question 不超过 500 字。不要输出额外字段、Markdown 或 JSON 以外的文字。`;
+const UNIFIED_INTAKE_SHAPE_SYNC_ANSWER =
+  `1. {"schemaVersion":"voxloom.intake-decision.v2","status":"ready","route":"sync_answer","confidence":0.0,"source":"model"}`;
+
+const UNIFIED_INTAKE_SHAPE_CODING_TASK =
+  `2. {"schemaVersion":"voxloom.intake-decision.v2","status":"ready","route":"coding_task","confidence":0.0,"requiresWrite":false,"brief":{"schemaVersion":"voxloom.coding-task-brief.v2","intention":"...","steps":["...","..."],"deliverables":[],"assumptions":[],"userVisibleScope":"...","source":"model"},"source":"model"}`;
+
+const UNIFIED_INTAKE_SHAPE_CLARIFICATION =
+  `3. {"schemaVersion":"voxloom.intake-decision.v2","status":"clarification_required","question":"...","source":"model"}`;
+
+const UNIFIED_INTAKE_SHAPE_REMOTE_DELEGATE =
+  `4. {"schemaVersion":"voxloom.intake-decision.v2","status":"ready","route":"remote_delegate","confidence":0.0,"requiresWrite":false,"delegateAgentId":"...","brief":{"schemaVersion":"voxloom.coding-task-brief.v2","intention":"...","steps":["...","..."],"deliverables":[],"assumptions":[],"userVisibleScope":"...","source":"model"},"source":"model"}`;
+
+const UNIFIED_INTAKE_INSTRUCTIONS_TAIL =
+  `confidence 必须在 0 到 1；intention 和 userVisibleScope 不超过 500 字；steps、assumptions 每项不超过 240 字；deliverables 每项不超过 200 字；question 不超过 500 字。不要输出额外字段、Markdown 或 JSON 以外的文字。`;
+
+export function unifiedIntakeInstructions(remoteDelegateCount: number): string {
+  const delegated = remoteDelegateCount > 0;
+  return [
+    UNIFIED_INTAKE_INSTRUCTIONS_HEAD,
+    ...(delegated ? [UNIFIED_INTAKE_DELEGATION_RULES] : []),
+    "",
+    `只返回一个 JSON 对象，严格选择以下${delegated ? "四" : "三"}种结构之一：`,
+    UNIFIED_INTAKE_SHAPE_SYNC_ANSWER,
+    UNIFIED_INTAKE_SHAPE_CODING_TASK,
+    UNIFIED_INTAKE_SHAPE_CLARIFICATION,
+    ...(delegated ? [UNIFIED_INTAKE_SHAPE_REMOTE_DELEGATE] : []),
+    "",
+    UNIFIED_INTAKE_INSTRUCTIONS_TAIL,
+  ].join("\n");
+}
 
 let activeHost = false;
 
@@ -525,7 +561,7 @@ export class RuntimeHost implements CodingRuntimePort {
         workspaceId: input.workspaceId,
         instructionRevision: input.instructionRevision,
         requestedCapabilities: ["read"],
-        instructions: [UNIFIED_INTAKE_INSTRUCTIONS],
+        instructions: [unifiedIntakeInstructions(input.remoteDelegates?.length ?? 0)],
         modelId: input.modelId,
         message: JSON.stringify({
           request: input.message,
@@ -542,6 +578,15 @@ export class RuntimeHost implements CodingRuntimePort {
             available: input.codingWorkspace.available,
             display_name: input.codingWorkspace.displayName,
           },
+          ...(input.remoteDelegates === undefined || input.remoteDelegates.length === 0
+            ? {}
+            : {
+                remote_delegates: input.remoteDelegates.map((delegate) => ({
+                  agent_id: delegate.agentId,
+                  display_name: delegate.displayName,
+                  summary: delegate.summary,
+                })),
+              }),
         }),
         intentMode: "fast",
       }, {
