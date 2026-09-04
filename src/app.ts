@@ -28,6 +28,7 @@ import { AerieCodingRuntime } from "./aerie/aerie-coding-runtime.ts";
 import { AerieExecutionLease } from "./aerie/execution-lease.ts";
 import { BunAerieProcessPort } from "./aerie/process-port.ts";
 import { inspectAerieReadiness } from "./aerie/readiness.ts";
+import type { QcaDelegateProbe } from "./qca/delegate-roster.ts";
 import { FetchQcaHttpPort } from "./qca/http-port.ts";
 import { QcaClient } from "./qca/qca-client.ts";
 import { QcaTaskExecutor } from "./qca/qca-task-executor.ts";
@@ -302,6 +303,22 @@ export function qcaExecutorBinding(options: {
   };
 }
 
+// Kept separate from qcaExecutorBinding rather than folded into its return
+// value: that object is spread directly into the CodingTaskExecutorRouter
+// constructor, and an extra key there is an excess property.
+export function qcaDelegateProbe(options: {
+  endpoint: string;
+  token: string;
+}): QcaDelegateProbe | undefined {
+  if (options.endpoint === "" || options.token.trim() === "") return undefined;
+  return new QcaClient({
+    port: new FetchQcaHttpPort({
+      endpoint: options.endpoint,
+      token: options.token,
+    }),
+  });
+}
+
 export interface AppReadiness {
   storage: "ready";
   runtime: "ready";
@@ -530,6 +547,10 @@ export class AppHost {
         }),
       });
       const settings = readSettings(paths);
+      const delegateProbe = qcaDelegateProbe({
+        endpoint: paths.qcaEndpoint,
+        token: readInjectedQcaPat() ?? "",
+      });
       dispatcher = new Dispatcher({
         registry,
         runtime,
@@ -543,6 +564,7 @@ export class AppHost {
         codingExecutor,
         codingExecutorKind: paths.codingExecutor,
         codingExecutorIdentity: executorIdentity,
+        ...(delegateProbe === undefined ? {} : { qcaDelegateProbe: delegateProbe }),
         codingBriefTimeoutMs: settings.codingBriefTimeoutMs,
         codingBriefSettlementMarginMs: settings.codingBriefSettlementMarginMs,
         knownSecrets,
