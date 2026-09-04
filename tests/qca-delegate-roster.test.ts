@@ -1,0 +1,148 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import {
+  buildRemoteDelegateRoster,
+  pinRemoteDelegate,
+  type QcaDelegateProbe,
+} from "../src/qca/delegate-roster.ts";
+import { DEFAULT_PUBLIC_PATH_POLICY } from "../src/presentation/public-path-policy.ts";
+import type { AgentDefinition } from "../src/domain.ts";
+import { Registry } from "../src/storage/registry.ts";
+
+const roots: string[] = [];
+const registries: Registry[] = [];
+
+function openRegistry(): Registry {
+  const root = mkdtempSync(join(tmpdir(), "voxloom-roster-"));
+  roots.push(root);
+  const registry = Registry.open(join(root, "registry.sqlite"));
+  registries.push(registry);
+  return registry;
+}
+
+afterEach(() => {
+  while (registries.length > 0) registries.pop()?.close();
+  while (roots.length > 0) rmSync(roots.pop()!, { recursive: true, force: true });
+});
+
+function qcaAgent(
+  registry: Registry,
+  displayName: string,
+  instructions: string,
+): AgentDefinition {
+  return registry.createAgent({
+    displayName,
+    instructions,
+    modelId: "fixture:model",
+    capabilityPacks: ["assistant", "coding"],
+    kind: "qca",
+    qcaAgentId: "agent_00o8tennlspa8gg24bn9",
+    qcaEnvironmentId: "env_00o8t90v62cxtaibrvv3",
+  });
+}
+
+describe("buildRemoteDelegateRoster", () => {
+  test("lists only enabled qca Agents, sorted by agentId", async () => {
+    const registry = openRegistry();
+    const created: AgentDefinition[] = [];
+    for (const displayName of ["甲", "乙", "丙", "丁"]) {
+      created.push(qcaAgent(registry, displayName, `${displayName} 号远端执行者。`));
+      // listAgents orders by created_at first, so a distinct millisecond per
+      // Agent keeps insertion order from accidentally matching agentId order
+      // and hiding whether the roster sorted at all.
+      await Bun.sleep(2);
+    }
+    registry.createAgent({
+      displayName: "本地",
+      instructions: "本地 Agent。",
+      modelId: "fixture:model",
+      capabilityPacks: ["assistant"],
+    });
+    const disabled = qcaAgent(registry, "停用", "已停用的远端执行者。");
+    registry.setAgentEnabled(disabled.agentId, false, disabled.revision);
+
+    const roster = buildRemoteDelegateRoster(registry, DEFAULT_PUBLIC_PATH_POLICY);
+    const ids = roster.map((entry) => entry.agentId);
+
+    expect(ids).toEqual([...ids].sort((left, right) => left.localeCompare(right)));
+    expect([...ids].sort()).toEqual(created.map((agent) => agent.agentId).sort());
+    expect(roster.map((entry) => entry.displayName)).toEqual(
+      ids.map((id) => created.find((agent) => agent.agentId === id)!.displayName),
+    );
+  });
+
+  test("truncates a long instruction set into a bounded summary", () => {
+    const registry = openRegistry();
+    qcaAgent(registry, "远端专家", "审".repeat(900));
+    const roster = buildRemoteDelegateRoster(registry, DEFAULT_PUBLIC_PATH_POLICY);
+    expect(Array.from(roster[0]!.summary)).toHaveLength(240);
+  });
+
+  test("returns nothing when no qca Agent exists", () => {
+    const registry = openRegistry();
+    registry.createAgent({
+      displayName: "本地",
+      instructions: "本地 Agent。",
+      modelId: "fixture:model",
+      capabilityPacks: ["assistant"],
+    });
+    expect(buildRemoteDelegateRoster(registry, DEFAULT_PUBLIC_PATH_POLICY)).toEqual([]);
+  });
+});
+
+describe("pinRemoteDelegate", () => {
+  const probeWith = (
+    agents: Array<{ id: string; version: number }>,
+    environments: string[],
+  ): QcaDelegateProbe => ({
+    listAgents: async () => agents.map((agent) => ({
+      id: agent.id,
+      name: "remote",
+      description: "",
+      version: agent.version,
+    })),
+    listEnvironments: async () => environments.map((id) => ({ id, name: "env" })),
+  });
+
+  test("freezes a delegate at the version the platform reports", async () => {
+    const registry = openRegistry();
+    const agent = qcaAgent(registry, "远端专家", "远端执行者。");
+    const delegate = await pinRemoteDelegate({
+      probe: probeWith(
+        [{ id: "agent_00o8tennlspa8gg24bn9", version: 7 }],
+        ["env_00o8t90v62cxtaibrvv3"],
+      ),
+      agent,
+    });
+    expect(delegate).toEqual({
+      agentId: agent.agentId,
+      displayName: "远端专家",
+      agentRevision: agent.revision,
+      qcaAgentId: "agent_00o8tennlspa8gg24bn9",
+      qcaAgentVersion: 7,
+      qcaEnvironmentId: "env_00o8t90v62cxtaibrvv3",
+      qcaSessionId: "",
+    });
+  });
+
+  test("returns null when the platform does not list the referenced agent", async () => {
+    const registry = openRegistry();
+    const agent = qcaAgent(registry, "远端专家", "远端执行者。");
+    expect(await pinRemoteDelegate({
+      probe: probeWith([], ["env_00o8t90v62cxtaibrvv3"]),
+      agent,
+    })).toBeNull();
+  });
+
+  test("returns null when the platform does not list the referenced environment", async () => {
+    const registry = openRegistry();
+    const agent = qcaAgent(registry, "远端专家", "远端执行者。");
+    expect(await pinRemoteDelegate({
+      probe: probeWith([{ id: "agent_00o8tennlspa8gg24bn9", version: 7 }], []),
+      agent,
+    })).toBeNull();
+  });
+});
