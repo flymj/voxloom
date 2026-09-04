@@ -385,12 +385,24 @@ remoteDelegates?: ReadonlyArray<{
 ```
 
 The roster is built from enabled `kind: "qca"` Agents. When it is empty the field
-is omitted, the prompt says nothing about delegation, and the decision schema
-rejects `remote_delegate`. A deployment with no remote agents therefore sees no
-behavioral change beyond a schema widening.
+is omitted, the prompt says nothing about delegation, and the router degrades a
+`remote_delegate` decision exactly as it degrades one naming an unknown Agent.
+The rejection is not in the zod schema: `parseUnifiedIntakeDecision` has no
+roster to consult, and a rejection inside `DurableIntakeService.resolve` would
+classify as `invalid_contract` and record a terminal `IntakeDecisionFailed`
+event, punishing a user for a deployment configuration. A deployment with no
+remote agents therefore sees no behavioral change beyond a schema widening.
 
-`IntakeRoute` in `src/dispatch/intake-router.ts` gains a matching variant. Two
-guards apply:
+`IntakeRoute` in `src/dispatch/intake-router.ts` does **not** gain a variant. A
+delegated route returns the existing `coding` variant, whose `task` is a
+`CodingTaskRecord` and therefore already carries `delegate`. Three reasons:
+`route.kind` is read at five dispatcher sites (`dispatcher.ts:672`, `:674`,
+`:679`, `:682`, `:826`), all inside the inverted `!== "assistant"` guard opened
+at `:672`, so a new variant falls through to the clarification/refusal streaming
+path at `:826` unless every one of them is widened; `route.kind` is persisted
+verbatim as `conversation_messages.message_type` at `:679`, so a new variant also
+invents a stored value; and the dispatcher needs no new plumbing to know a route
+was delegated, because it can read `route.task.delegate`. Two guards apply:
 
 - A `remote_delegate` decision naming an unknown, disabled, or non-`qca` Agent
   degrades to the route the decision would otherwise have taken — `assistant`
@@ -451,13 +463,39 @@ identity hash — and neither is fit to show a user.
    `actorDisplayName`, and `retainAnnouncementMessage` already uses them to
    record an Agent identity. The acknowledgement is retained under the facade
    Agent's identity; the result is retained under the delegate's identity. The
-   conversation history therefore contains a complete facade → delegate → facade
-   attribution chain, readable by `conversationContext` and by the dream
-   distillation pass without any new query.
+   conversation history therefore carries both identities for one task, readable
+   by `conversationContext` and by the dream distillation pass without any new
+   query.
+
+   Two corrections to the shape of that chain, established by observing a real
+   delegated run during implementation. The retained rows are three
+   `coding_context` entries — accepted under the facade, terminal under the
+   facade, result under the delegate — not a facade → delegate → facade
+   alternation. And the terminal and result rows share a `recordedAt`, so they
+   tie-break on a random `message_id` and their relative order is not stable
+   across two runs of the same healthy task. The one ordering that does hold, and
+   that `gate:qca:live` asserts, is that the facade's accepted context is
+   strictly earliest. A reader of the chain must scope it to one task's rows:
+   `listConversationMessages` is workspace-wide, so on any installation that has
+   run a coding task before, unrelated rows alone would otherwise show both
+   identities in a plausible order.
 2. The domain event ledger. `CodingTaskDelegated` records the remote session
    identifier, so a task can be correlated back to the platform side. The
    platform side is correlated forward through session `metadata`, which carries
    the VoxLoom `taskId`, `installationId`, and `attemptId`.
+
+   **Open gap, not closed by this design's implementation.** The shipped executor
+   writes one of the three:
+
+   ```ts
+   metadata: { voxloom_task_id: task.taskId },
+   ```
+
+   at `src/qca/qca-task-executor.ts:141`. Widening it is a change to the executor
+   surface that an earlier phase built and reviewed, not to the conversational
+   entry point, so it is recorded here rather than fixed in passing. Until it
+   lands, a platform-side session can be correlated to a VoxLoom task but not to
+   a specific attempt or installation.
 
 Intermediate remote progress is not broadcast. The group sees the
 acknowledgement and the signed result. Relaying remote tool activity would add a
@@ -475,14 +513,20 @@ this design does not add one.
 3. `CodingTaskService` admits a task with `executorKind: "qca"`, a fully frozen
    `delegate` except `qcaSessionId`, empty workspace fields, and
    `requiresWrite: false`. Admission rejects the task if the referenced remote
-   agent or environment failed its readiness probe.
+   agent or environment failed its readiness probe. The version pin comes from
+   one `listAgents` + `listEnvironments` probe the router runs only when the
+   model actually delegates, so no probe latency lands on the intake path of
+   every inbound message. A probe that fails, or that does not list the
+   referenced agent or environment, degrades per section 7's first guard rather
+   than reaching admission at all.
 4. The acknowledgement is delivered and retained under the facade Agent's
    identity.
 5. `CodingTaskScheduler` claims the task and `CodingTaskExecutorRouter` selects
    the `qca` binding.
 6. `QcaTaskExecutor` creates a session pinned to `qcaAgentVersion` in
    `qcaEnvironmentId`, with `metadata` carrying `taskId`, `installationId`, and
-   `attemptId`. It patches `delegate.qcaSessionId` and appends
+   `attemptId` — see the open gap in section 8: only `taskId` ships today. It
+   patches `delegate.qcaSessionId` and appends
    `CodingTaskDelegated` before submitting any input, so a crash between session
    creation and input submission is recoverable rather than orphaning a sandbox.
 7. It submits one `user.message` whose content is a single text block built from
@@ -596,20 +640,31 @@ Unit, against recorded platform payloads:
   today anything that is not `"runtime"` falls through to the Aerie binding.
 - Intake: `remote_delegate` parses from clean, fenced, and conversational output;
   an unknown delegate degrades rather than failing; `requiresWrite` is forced
-  false; an empty roster rejects the route.
+  false; an empty roster is indistinguishable from no roster at all and degrades
+  at the router rather than being rejected in the schema.
 - Presentation: acknowledgement and both completion renderers, with and without
   a delegate, asserting the delegate name is present when it should be and the
   existing local wording is byte-identical when it should not.
 
 End to end, as a new `gate:qca:live` following the pattern in
 `scripts/live-coding-protocol-gate.ts`. Against a real token and a real remote
-agent it must observe: two conversation-visible messages; the delegate named in
-the acknowledgement and signing the completion; a facade → delegate → facade
-`actorId` chain in `conversation_messages`; a `CodingTaskDelegated` event
-carrying a real `sess_*`; and a persisted `delegate.qcaSessionId`.
+agent it must observe: two conversation-visible messages, both actually
+delivered rather than merely queued; the delegate named in the acknowledgement
+and signing the completion; both identities present in the task's own retained
+`coding_context` rows, scoped by `taskId` so unrelated history cannot satisfy the
+check, with the facade's accepted context strictly earliest; a
+`CodingTaskDelegated` event whose session identifier agrees with the persisted
+record and carries a real `sess_*`; and a persisted `delegate.qcaSessionId`.
 
-`bun run verify` must pass. The live gate is not part of `verify` because it
-consumes real platform quota.
+`bun run verify` must pass. The live gate is not part of `verify`, but not
+because running it consumes platform quota — it makes no network call and reads
+no credential, so running it is free. The quota is consumed in producing the
+state it inspects: one delegated task has to have run to completion against a
+real remote agent, and no test environment has a pre-provisioned agent to point
+at. Operator instructions, including which receipt fields are informational
+rather than independent evidence, are in
+`docs/verification/live-qca-delegate-gate.md`. Running the gate against a real
+token is a manual step and remains outstanding.
 
 ## 13. Out of scope
 
