@@ -473,9 +473,14 @@ identity hash — and neither is fit to show a user.
    facade, result under the delegate — not a facade → delegate → facade
    alternation. And the terminal and result rows share a `recordedAt`, so they
    tie-break on a random `message_id` and their relative order is not stable
-   across two runs of the same healthy task. The one ordering that does hold, and
-   that `gate:qca:live` asserts, is that the facade's accepted context is
-   strictly earliest. A reader of the chain must scope it to one task's rows:
+   across two runs of the same healthy task. The accepted row is written at
+   admission and so is genuinely first, but `gate:qca:live` proves less than
+   that: it compares first-occurrence actor ids, `indexOf(facade) <
+   indexOf(delegate)`. Both the accepted and the terminal row carry the facade's
+   actor id, so the check also passes on a chain ordered terminal → accepted →
+   delegate. It establishes that the facade appears before the delegate, not
+   that any particular facade row is earliest. A reader of the chain must scope
+   it to one task's rows:
    `listConversationMessages` is workspace-wide, so on any installation that has
    run a coding task before, unrelated rows alone would otherwise show both
    identities in a plausible order.
@@ -512,8 +517,7 @@ this design does not add one.
    delegate roster and receives `remote_delegate` with a target and a brief.
 3. `CodingTaskService` admits a task with `executorKind: "qca"`, a fully frozen
    `delegate` except `qcaSessionId`, empty workspace fields, and
-   `requiresWrite: false`. Admission rejects the task if the referenced remote
-   agent or environment failed its readiness probe. The version pin comes from
+   `requiresWrite: false`. The version pin comes from
    one `listAgents` + `listEnvironments` probe the router runs only when the
    model actually delegates, so no probe latency lands on the intake path of
    every inbound message. A probe that fails, or that does not list the
@@ -536,8 +540,10 @@ this design does not add one.
 9. It returns an outcome. `integrationState` is `"completed"`: there is no local
    repository, so there is nothing to integrate. Evidence and artifacts come only
    from what the remote agent stated in its answer; nothing is synthesized.
-10. The completion message is delivered with the delegate's signature and
-    retained under the delegate's identity.
+10. The completion message is delivered with the delegate's signature. Retained
+    history is a separate artefact: the result context row that
+    `retainCodingTaskResultContext` writes, which `codingTaskResultActor`
+    attributes to the delegate rather than to the facade.
 
 ## 10. Failure handling
 
@@ -652,7 +658,7 @@ agent it must observe: two conversation-visible messages, both actually
 delivered rather than merely queued; the delegate named in the acknowledgement
 and signing the completion; both identities present in the task's own retained
 `coding_context` rows, scoped by `taskId` so unrelated history cannot satisfy the
-check, with the facade's accepted context strictly earliest; a
+check, with the facade's actor id appearing before the delegate's; a
 `CodingTaskDelegated` event whose session identifier agrees with the persisted
 record and carries a real `sess_*`; and a persisted `delegate.qcaSessionId`.
 
