@@ -18,6 +18,7 @@
     "coding:projection:verify": "bun scripts/coding-projection-verify.ts",
     "coding:projection:repair": "bun scripts/coding-projection-repair.ts",
     "gate:coding:live": "bun scripts/live-coding-protocol-gate.ts",
+    "gate:qca:live": "bun scripts/live-qca-delegate-gate.ts",
     "gate:dingtalk:legacy": "bun scripts/live-dingtalk-gate.ts",
     "gate:live": "bun run gate:coding:live",
     "verify": "bun test && bun run typecheck && bun run compile && bun run smoke:compiled"

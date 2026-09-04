@@ -8,6 +8,6 @@ dist/
 *.sqlite-shm
 *.sqlite-wal
 credentials.json
-receipts/live-*.json
+receipts/
 .omo/
 .qoder/
