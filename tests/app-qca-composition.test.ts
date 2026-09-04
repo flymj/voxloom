@@ -4,7 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { qcaDelegateProbe, qcaExecutorBinding } from "../src/app.ts";
+import type { AgentKind } from "../src/domain.ts";
 import { QcaClient } from "../src/qca/qca-client.ts";
+import { runsCodingLocally } from "../src/qca/remote-agent.ts";
 import { QcaTaskExecutor } from "../src/qca/qca-task-executor.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
 
@@ -80,3 +82,18 @@ test.each(PARITY_CASES)(
     expect(probe === undefined).toBe(bound.qca === undefined);
   },
 );
+
+test("runsCodingLocally refuses to guess about an unrecognised kind", () => {
+  expect(runsCodingLocally({ kind: "local" })).toBe(true);
+  expect(runsCodingLocally({ kind: "qca" })).toBe(false);
+  // The enum is closed, so the third case needs a cast. It is why this predicate
+  // is a switch rather than an equality: returning false for an unknown kind
+  // would leave aerieRequired false, serve would start without a ready executor,
+  // and the failure would surface at task time instead of at startup.
+  // canFrontConversation has the opposite safe default — refusing to bind is
+  // loud — which is why the two stay separate despite identical extensions
+  // today.
+  expect(() => runsCodingLocally({ kind: "hosted" as AgentKind })).toThrow(
+    /unrecognized Agent kind hosted/u,
+  );
+});

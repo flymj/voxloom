@@ -36,3 +36,30 @@ export function assertConversationFacadeAgent(
     `a remote Agent cannot be ${role}: ${agent.agentId} delegates to ${agent.qcaAgentId} and has no channel of its own`,
   );
 }
+
+/**
+ * Whether an Agent's coding work runs on this machine.
+ *
+ * Same extension as canFrontConversation today, and deliberately a separate
+ * function: their safe defaults for an unrecognised kind are opposite. Refusing
+ * to let an unknown kind front a conversation is fail-closed, because the
+ * Registry rejects the binding loudly at the write. Assuming an unknown kind
+ * runs its coding remotely is fail-open — aerieRequired stays false, serve
+ * starts without a ready executor, and the failure moves to task time, where
+ * executor-router.ts rejects an identity it cannot match. So this one refuses to
+ * guess. The throw shape follows executor-router.ts's own `satisfies never`.
+ */
+export function runsCodingLocally(
+  agent: Pick<AgentDefinition, "kind">,
+): boolean {
+  switch (agent.kind) {
+    case "local":
+      return true;
+    case "qca":
+      return false;
+    default:
+      throw new Error(
+        `unrecognized Agent kind ${agent.kind satisfies never as string}`,
+      );
+  }
+}
