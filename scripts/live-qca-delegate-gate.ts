@@ -74,14 +74,27 @@ try {
     ...effects.map((effect) => effect.content),
   ].join("\n");
   const signature = `由 ${attribution} 执行并回复。`;
-  // Coding contexts only. listConversationMessages returns every retained
-  // message, and retainAnnouncementMessage also writes direction "assistant"
-  // under whatever agent the announcement happens to name — so without this
-  // filter an unrelated announcement satisfies both the facade-retention check
-  // and the ordering check below with no acknowledgement present at all.
+  // This task's retained coding contexts, and nothing else. The facade is the
+  // installation's own agent, and listConversationMessages is workspace-wide, so
+  // on any installation that has run a coding task before, unrelated rows alone
+  // satisfy both actor checks and the ordering below: the gate would pass
+  // without this delegation having retained anything. The messageType filter
+  // also excludes announcements, which retainAnnouncementMessage writes with
+  // direction "assistant" under whatever agent the announcement happens to name.
+  //
+  // Matching on the taskId as a substring covers every key form without
+  // enumerating them. task-context.ts derives "coding-task:<taskId>:accepted",
+  // "coding-ack:<attemptId>", "coding-terminal:<attemptId>" and
+  // "coding-result:<resultId>", and both attemptId and resultId embed the
+  // taskId, so all four contain it. Enumerating instead would silently
+  // false-fail the one paid run if delegated admission ever becomes
+  // event-sourced, which is the migration the first three keys exist for.
   const facadeChain = store.listConversationMessages()
     .filter((message) =>
-      message.direction === "assistant" && message.messageType === "coding_context")
+      message.direction === "assistant" &&
+      message.messageType === "coding_context" &&
+      message.retentionKey !== null &&
+      message.retentionKey.includes(task.taskId))
     .map((message) => message.actorId);
   const delegatedEvent = store.domainEvents()
     .readAggregate("coding_task", task.taskId)
@@ -92,7 +105,10 @@ try {
   const eventPayload = delegatedEvent?.payload as
     | Partial<CodingTaskDelegatedV1>
     | undefined;
-  const conversationVisible = (acceptance === null ? 0 : 1) +
+  // Both sides count only delivered effects. getCodingTaskMessageEffect returns
+  // the acceptance row in any state, so counting its mere existence reported two
+  // conversation-visible messages for an acknowledgement the group never saw.
+  const conversationVisible = (acceptance?.state === "delivered" ? 1 : 0) +
     (completionText.trim() === "" ? 0 : 1);
   const receipt: QcaDelegateLiveReceipt = {
     schemaVersion: "voxloom.qca-delegate-live.v1",
