@@ -54,6 +54,8 @@ import type {
 const EXPLICIT_PRIOR_RESULT_REFERENCE =
   /(?:刚才|前面|前序|之前(?:的)?(?:结果|分析|任务|代码)|上一个(?:结果|任务)|上述(?:结果|分析)|基于(?:刚才|前面|前序|之前|上述)|\b(?:previous|prior|earlier|above|last)\s+(?:result|analysis|task|answer)\b)/iu;
 
+const DEFAULT_ACKNOWLEDGEMENT = "收到，任务已受理。";
+
 export interface CodingTaskSchedulePort {
   getCodingWorkspace?(codingWorkspaceId: string): CodingWorkspaceDefinition | null;
   ensureCodingTaskSchedule(input: {
@@ -410,7 +412,7 @@ export class CodingTaskService {
       record,
       codingWorkspace,
       publicPolicy,
-      acknowledgement: input.acknowledgement ?? "收到，任务已受理。",
+      acknowledgement: input.acknowledgement ?? DEFAULT_ACKNOWLEDGEMENT,
       referenceResultIds: input.referenceResultIds ?? [],
       admittedAt,
     });
@@ -614,12 +616,16 @@ export class CodingTaskService {
           updatedAt: admittedAt,
         };
     const record = store.createCodingTask(pending, acceptanceEffect);
+    // A delegated task has no local coding workspace: the work runs on the
+    // remote agent and no repository is materialized here, so the one field
+    // the admission builder reads from this — the workspace display name it
+    // carries into the spec — is genuinely empty rather than missing.
     const attemptAdmission = this.#buildInitialAttemptAdmission({
       store,
       record,
       codingWorkspace: { displayName: "" },
       publicPolicy,
-      acknowledgement: input.acknowledgement ?? "收到，任务已受理。",
+      acknowledgement: input.acknowledgement ?? DEFAULT_ACKNOWLEDGEMENT,
       referenceResultIds: [],
       admittedAt,
     });

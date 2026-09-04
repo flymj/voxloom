@@ -146,12 +146,8 @@ function decode<Schema extends z.ZodTypeAny>(
 // The REST API puts every content-bearing field flat beside the envelope — `content`
 // on a message, `stop_reason` on an idle marker, `message` on an error. Only the desktop
 // MCP connector nests them under `payload`, and voxloom speaks REST.
-const SESSION_EVENT_ENVELOPE_KEYS: readonly string[] = [
-  "id",
-  "type",
-  "processed_at",
-  "session_thread_id",
-];
+const SESSION_EVENT_ENVELOPE_KEYS: readonly string[] =
+  Object.keys(sessionEventSchema.shape);
 
 function toSessionEvent(wire: z.infer<typeof sessionEventSchema>): QcaSessionEvent {
   const payload: Record<string, unknown> = {};
