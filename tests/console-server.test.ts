@@ -890,6 +890,53 @@ test("the QCA catalog falls back to the real probe and reports an unconfigured i
   });
 });
 
+test("the console reads the injected QCA PAT instead of reporting a tokenless install", async () => {
+  const value = fixture();
+  // The test above resolves paths against an explicitly empty environment, so
+  // the probe returns at its endpoint check and never reads the token — it
+  // passes identically with the PAT read deleted. Replacing that read with ""
+  // survived the whole suite, which is the worst shape this feature can fail in:
+  // serve keeps delegating because it reads the PAT through its own path, while
+  // every console operator sees tokenConfigured false and a permanently disabled
+  // 远端（QCA）option, with a green suite and a redacted error saying nothing
+  // about credentials.
+  //
+  // A synthetic token, asserted only through booleans. The value is never
+  // compared and never printed: a test guarding credential handling must not
+  // itself be able to put a token into a failure diff, so absence from the
+  // report is checked as a boolean rather than with not.toContain on the body.
+  const injected = "pat_console-fixture-not-a-real-credential";
+  const previous = process.env.VOXLOOM_QCA_PAT;
+  process.env.VOXLOOM_QCA_PAT = injected;
+  try {
+    const console = await startAdminConsole({
+      // A non-empty endpoint is what lets the probe reach the token check. The
+      // host is under the reserved .invalid TLD, so the probe fails on its own
+      // instead of spending its 8 second timeout, and the failure branch reports
+      // tokenConfigured from the same fields the ready branch does.
+      paths: resolvePaths(value.root, {
+        VOXLOOM_QCA_ENDPOINT: "https://qca.invalid",
+      }),
+      hostname: "127.0.0.1",
+      port: 0,
+      token: "test-console-token",
+    });
+    stops.push(console.stop);
+
+    const response = await fetch(`${console.origin}/api/admin/v1/qca/catalog`, {
+      headers: headers(console.origin),
+    });
+    expect(response.status).toBe(200);
+    const report = JSON.stringify(await response.json());
+    expect(report).toContain('"endpointConfigured":true');
+    expect(report).toContain('"tokenConfigured":true');
+    expect(report.includes(injected)).toBe(false);
+  } finally {
+    if (previous === undefined) delete process.env.VOXLOOM_QCA_PAT;
+    else process.env.VOXLOOM_QCA_PAT = previous;
+  }
+});
+
 test("the console bundle can load the QCA catalog and re-render an open dialog", () => {
   // Both halves are invisible to an operator but load-bearing for the dialog.
   // The loader is what makes the dropdowns reflect the platform rather than a
@@ -900,6 +947,30 @@ test("the console bundle can load the QCA catalog and re-render an open dialog",
   expect(CONSOLE_JS).toContain('api("/qca/catalog")');
   expect(CONSOLE_JS).toContain("qcaCatalog: null");
   expect(CONSOLE_JS).toContain("function snapshotAgentForm(form)");
+  // The remote capability set has two doors, and this is the one that actually
+  // applies when editing a remote Agent: that mode renders no capability
+  // checkboxes, so hasCapabilityInputs is false and this fallback is the value.
+  // Flipping it to ["assistant"] survived the whole suite when only submitForm's
+  // expression was pinned, and an assistant-only Agent never codes again,
+  // because intake-router answers inline without the coding pack.
+  expect(CONSOLE_JS).toContain(
+    `    ? [values.get("assistant") ? "assistant" : null, values.get("coding") ? "coding" : null].filter(Boolean)
+    : ["coding"];`,
+  );
+  // Both re-render sites must put the object identity back. openForm replaces
+  // dialogBody.innerHTML, so the rebuilt form carries no objectId unless the
+  // handler restores it, and submitForm then takes path = "/agents" and POSTs:
+  // switching kind on an existing Agent and saving would create a duplicate and
+  // drop expectedRevision, with no error anywhere. Deleting this line from one
+  // handler survived the whole suite, so the count is what does the work — a
+  // plain toContain cannot tell that one of the two was removed.
+  expect(CONSOLE_JS).toContain(
+    "if (objectId) rebuilt.dataset.objectId = objectId;",
+  );
+  expect(
+    CONSOLE_JS.match(/if \(objectId\) rebuilt\.dataset\.objectId = objectId;/gu)
+      ?.length,
+  ).toBe(2);
   // Asserted both ways: the negative alone would also pass if the call were
   // deleted entirely, which would leave the dialog unable to open at all.
   expect(CONSOLE_JS).not.toContain(
