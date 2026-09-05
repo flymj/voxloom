@@ -353,7 +353,6 @@ export interface AerieReadinessReport {
   kind: "runtime";
   status: "ready" | "unused";
   identity: string;
-  resumableTaskCount: number;
   pathFirewall: "passed" | "failed";
   issues: string[];
 }
@@ -367,18 +366,40 @@ export interface AerieReadinessReport {
 - `issues` is kept as an always-empty array for the same reason. The runtime
   branch already hardcodes `issues: []`, so `doctor.ts:2105`'s
   `issues.push(...codingExecutor.issues)` becomes a no-op and is deleted.
-- `pathFirewall` and `resumableTaskCount` stay: both are computed independently
-  of the executor and both are real diagnostics.
+- `pathFirewall` stays. Verified genuinely executor-independent:
+  `readiness.ts:438-443` builds a canary path under `paths.root` and asks
+  `PublicPathPolicy` to sanitize it, touching nothing this design deletes.
+- `resumableTaskCount` goes, and this is a correction to an earlier draft of this
+  section which claimed it was executor-independent. It is not:
+  `inspectAerieTaskRequirements:458` continues unless
+  `task.executorKind === "aerie"`, so the field counts only unfinished **Aerie**
+  tasks. Once no task can be recorded against that executor, it is permanently
+  zero — the same dead weight as the nine empty fields above, and keeping it
+  would leave doctor reporting a number that can never move.
+
+  The rejected alternative was redefining it as an upgrade diagnostic — "how many
+  historical Aerie rows are still mid-flight and will now fail". Three reasons it
+  loses: its present definition counts only `status === "waiting"`, so it would
+  undercount rows in `queued` or `running` and would have to be redefined anyway;
+  a standing field whose only possible content describes a pre-upgrade database
+  is a compatibility shim in a report that otherwise describes the present; and
+  §10's failure path already names the specific task and says the executor was
+  removed, which is more actionable than a count. The live registry holds zero
+  `aerie` rows (§9), so this is a hypothetical. **If a real installation turns
+  out to have such rows, the right response is a one-time migration written
+  against that data, not a permanent report field guessing at it.**
 
 `inspectAerieReadiness` collapses accordingly. The `paths.codingExecutor ===
 "runtime" && options.requireAerie !== true` early return becomes unconditional,
 everything below it — `resolveAerieExecutable`, the three probes,
 `aerieExecutionCompatibilityIdentity`, the `AerieExecutionLease` construction —
 is deleted, and the `options` parameter disappears with `requireAerie`.
-`inspectAerieTaskRequirements` survives but simplifies: it still produces
-`resumableTaskCount`, and it already filters `executorKind !== "aerie"`, but its
-`modelIds` set existed only to feed `configuredModelIds` for the Aerie model
-probe and goes with it.
+`inspectAerieTaskRequirements` is deleted outright, not simplified. Both of its
+outputs are gone: `resumableTaskCount` counted only unfinished Aerie tasks
+(`:458`), and `modelIds` existed only to feed `configuredModelIds` for the Aerie
+model probe. With no caller and no surviving product it is dead code, and leaving
+it would keep a `WorkspaceManager` open-and-close cycle in the readiness path for
+a number nothing reads.
 
 **Doctor.** `aerieContractCompatible` (`src/doctor.ts:116`, `:473`,
 `:2106-2113`, `:2276`) is deleted: it compares
@@ -541,8 +562,11 @@ comments and strings about the keeper package.
    and it is the only thing standing between a historical row and a silent hang.
 2. `resolvePaths` ignores `VOXLOOM_CODING_EXECUTOR=aerie` without throwing (§8
    rule 1).
-3. Doctor's report has no `aerieContractCompatible` key and no
-   `codingResultContractDigest` in `codingExecutor`.
+3. Doctor's report has no `aerieContractCompatible` key, and `codingExecutor`
+   carries neither `codingResultContractDigest` nor `resumableTaskCount`. The
+   second half is what stops the permanently-zero field from being left behind:
+   it is a number that can never move again, and nothing else in the suite would
+   notice it surviving.
 4. `codingInstructions` produces the limit-aware instruction set for a `runtime`
    task, asserted on the constraints it emits, so deleting the aerie branch
    cannot silently flatten them.
