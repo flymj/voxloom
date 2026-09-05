@@ -28,20 +28,28 @@ Three reasons it is now cost rather than optionality:
    `AERIE_CODING_RESULT_V1_DIGEST`, so doctor's `aerieContractCompatible` gate
    (`src/doctor.ts:2106-2113`) already reports the executor unusable. There is
    nothing to roll forward to.
-2. **Its startup probe is a crash-loop generator.** `src/app.ts:481-493` makes
-   the strict Aerie probe mandatory whenever any enabled Agent carries the
-   `coding` pack, and throws at startup when the probe is not ready. On
-   2026-09-04 that restarted the local serve 24 times. The predicate was fixed
-   to exclude remote Agents (`394a7e3`, `22baa2d`), which removed the trigger
-   that fired — but the mechanism, a hard startup throw gated on an external
-   binary answering three probes, is still there and still fires for any
-   installation with a local coding Agent and no working `aerie`.
+2. **Its startup probe is a crash-loop generator, conditionally.** The strict
+   probe at `src/app.ts:487` and the throw at `:489-493` are gated on
+   `aerieRequired`, which `:484-485` computes as
+   `unfinishedAerieTasks || (paths.codingExecutor === "aerie" && codingConfigured)`.
+   So it does **not** fire for every installation with a coding Agent — only when
+   the aerie executor is actually selected, or when an aerie task is unfinished.
+   That condition is still a live hazard rather than a historical one, because
+   `deploy/launchd/install.sh` defaults `VOXLOOM_CODING_EXECUTOR` to `aerie`: a
+   fresh install with a local coding Agent and no working aerie binary starts
+   with the executor selected, the probe fails, and `AppHost.start` throws. That
+   is what restarted the local serve 24 times on 2026-09-04. The predicate was
+   since fixed to exclude remote Agents (`394a7e3`, `22baa2d`), which removed the
+   trigger that fired that day; the mechanism is untouched, and both local
+   installations only avoid it because their plists explicitly override the
+   default to `runtime`.
 3. **Both local deployments already run `"runtime"`.** The launchd plists set
    `VOXLOOM_CODING_EXECUTOR=runtime`, so the aerie arm is dead code in
    production and only alive in tests.
 
-Deleting it removes roughly 2,000 lines of source, 1,300 lines of tests, a
-startup failure mode, and a second answer to "how does a coding task run".
+Deleting it removes roughly 2,000 lines of source, 1,347 lines of tests and
+fixtures, a startup failure mode, and a second answer to "how does a coding task
+run".
 
 ---
 
@@ -54,12 +62,21 @@ builds it. But `"aerie"` stays a legal value of
 `case "aerie":` that throws. Rationale in §6: this is forced by the type, not a
 choice, once D8 is settled.
 
-**D2 — No schema migration.** `WORKSPACE_SCHEMA_VERSION` stays 17. The five
+**D2 — No schema migration.** `WORKSPACE_SCHEMA_VERSION` stays 17. The six
 `executor_kind` CHECK constraints keep admitting `'aerie'`. Rationale in §9.
 
-**D3 — Delete `AerieCodingResultV1` and everything typed by it.** No surviving
-path populates `CodingTaskExecutionOutcome.codingResult`, so the field, the
-mapper, the contract module, the JSON schema and doctor's digest gate all go.
+**D3 — Delete `AerieCodingResultV1` and everything typed by it, but relocate
+`CodingTerminalDecision` first.** No surviving path populates
+`CodingTaskExecutionOutcome.codingResult`, so the field, the contract module, the
+JSON schema and doctor's digest gate all go. The mapper module cannot simply be
+deleted with them: `src/coding/aerie-result-mapper.ts:8` also defines
+`CodingTerminalDecision`, which is executor-independent and is imported by two
+keepers — `src/coding/task-execution-coordinator.ts:32` (used at `:748`, `:784`)
+and `src/coding/coding-command-service.ts:29` (used at `:54`, `:792`) — because
+the runtime and QCA terminal paths still construct that decision type through
+their own `canonicalDigest` fallbacks. So `CodingTerminalDecision` moves to a
+keeper module (`src/coding/task-scheduler.ts`, which already owns the outcome
+type it describes) and only then does `mapAerieCodingResult` and its module go.
 Rationale in §7.
 
 **D4 — Shrink `AerieReadinessReport` to the fields that can vary.** Nothing
@@ -93,7 +110,10 @@ created unconditionally, there is nothing to probe and nothing to fail. The
 survives with a narrower job (§6).
 
 **D8 — A historical `aerie` row fails, it does not resume.** There is no
-rewrite and no compatibility shim. Rationale and the exact path in §10.
+rewrite and no compatibility shim. It fails on the first attempt when the task is
+not cancelling, and after five bounded attempts when it is; a row left in
+`waiting` is untouched until an operator claims it. Rationale and the exact paths
+in §10.
 
 **D9 — Delete the KnowLoom disk-injection shim.** `aerieRepositoryId`,
 `canonicalAerieDataDir` and `persistAerieKnowloomMcp` exist only to write MCP
@@ -153,7 +173,7 @@ are typed into shared interfaces and their removal is surgery, not a file drop:
 | `src/aerie/coding-result-contract.ts` | 123 |
 | `src/coding/aerie-result-mapper.ts` | 87 |
 
-**Tests (1,267 lines):**
+**Tests and fixtures (1,347 lines):**
 
 | file | lines |
 |---|---|
@@ -162,7 +182,12 @@ are typed into shared interfaces and their removal is surgery, not a file drop:
 | `tests/aerie-process-port.test.ts` | 161 |
 | `tests/aerie-coding-result-contract.test.ts` | 66 — deleted under D3 |
 | `tests/aerie-result-mapper.test.ts` | 65 |
+| `tests/fixtures/aerie-readiness-blocking.ts` | 24 — its only consumer is `tests/doctor.test.ts:188` |
 | `tests/fixtures/aerie-lease-worker.ts` | 15 |
+| `tests/fixtures/aerie/coding-result-v1/completed.json` | 14 |
+| `tests/fixtures/aerie/coding-result-v1/failed.json` | 14 |
+| `tests/fixtures/aerie/coding-result-v1/waiting-user.json` | 14 |
+| `tests/fixtures/aerie/coding-result-v1/with-gaps.json` | 14 — the four JSON files' sole loader is `tests/aerie-coding-result-contract.test.ts:8-16` |
 
 `tests/aerie-readiness.test.ts` (157) is **edited**, not deleted: two of its
 three cases already assert the `runtime` branch and survive.
@@ -176,6 +201,9 @@ Line numbers verified at `56ec200`. Each entry is a site that a mechanical
 and never fires.
 
 **`src/app.ts`** (794 lines, 44 `erie` hits)
+- `:28-31` four imports from `src/aerie/`. Three die with it
+  (`AerieCodingRuntime`, `AerieExecutionLease`, `BunAerieProcessPort`);
+  `inspectAerieReadiness` survives.
 - `:326-333` the `AppReadiness` interface types `codingExecutor.kind` as
   `"aerie" | "runtime"`. Narrow it to the literal `"runtime"`. This is a second,
   separate report shape from `AerieReadinessReport` — `AppReadiness` is what
@@ -186,13 +214,87 @@ and never fires.
 - `:69-85` `createAerieRuntime` — delete.
 - `:103-121` `hasUnfinishedAerieTasks` — delete. Its only callers are the two
   lines below.
+- `:444-447` the early `readiness.codingExecutor` initialisation reads
+  `kind: paths.codingExecutor`. Becomes the literal `"runtime"`; it already sets
+  `status: "unused"` and `identity: ""`, which is the shape §7 keeps.
 - `:481-493` the startup block: `codingConfigured` stays (D7 narrows its use),
   `unfinishedAerieTasks` / `aerieRequired` / `shouldCreateAerie` /
   `inspectAerieReadiness(…, {requireAerie: true})` / the `throw` all go.
-- `:494-503` `aerieRuntime` / `aerieIdentity` / `executorIdentity` — collapse to
-  the runtime identity.
+- `:504-506` `executorIdentity` is currently
+  `paths.codingExecutor === "runtime" ? "runtime" : aerieIdentity`. **Do not
+  collapse this to the literal `"runtime"`.** It must become
+  `codingConfigured ? "runtime" : ""`, because `tests/cli.test.ts`'s remote-only
+  startup test asserts `readiness.codingExecutor.identity === ""` and that
+  assertion is correct: reporting an identity for an executor nothing will use is
+  a claim about a configuration that is not there, and it would sit next to
+  `status: "unused"` contradicting it.
 - `:507-511` `readiness.codingExecutor` — keep, simplified per §7.
 - `:543-553` the router construction loses its `aerie` binding.
+- `:570` `codingExecutorKind: paths.codingExecutor` passed to `Dispatcher`.
+  **Omit the property rather than hardcoding `"runtime"`**: `dispatcher.ts:228`
+  already reads `dependencies.codingExecutorKind ?? "runtime"`, so the default
+  applies and the literal exists in one place instead of two.
+- `:588` `executorKind: paths.codingExecutor` passed to `new CodingTaskService`.
+  Same treatment, and this is the more consequential of the two because it is a
+  **write** site — it decides the `executor_kind` recorded on every newly created
+  coding task. `task-service.ts:195-198` already defaults the option to
+  `{ executorKind: "runtime", executorIdentity: "" }`, so omitting it is the fix.
+  Missing this site would not fail loudly: the property would simply be absent
+  and the default would cover it, which is exactly why it has to be named here
+  rather than left to the compiler.
+
+**`src/coding/task-runner.ts`** — a keeper file with three orphans, all of the
+same shape: live code whose only producer is deleted.
+- `:19` imports `ACTIVATION_RESEND_REQUIRED`. This is the second consumer, and
+  the one that makes deleting the constant non-mechanical: `:396-400` computes
+  `activationAttention` from `result.errorText === ACTIVATION_RESEND_REQUIRED`
+  and uses it to suppress receipt recording, and `:491` emits
+  `attention: "activation_resend_required"`. With aerie gone nothing ever sets
+  that `errorText`, so `activationAttention` is permanently false and the
+  suppression branch at `:400` never fires. Delete the import, the binding, the
+  branch and the emitted field together — deleting only `task-service.ts`'s
+  consumer, as an earlier draft of this section said, leaves a broken import and
+  dead behaviour behind.
+- `:441-443` `...(result.terminalDigest === undefined ? {} : { terminalDigest: … })`.
+  `CodingRuntimeTaskResult.terminalDigest`'s only producer is
+  `aerie-coding-runtime.ts:446`, so this spread is permanently `{}`.
+- `:502-507` `executorTerminal` reads `result.codingResult` and builds
+  `{codingResult, terminalDigest}`, with `canonicalDigest(result.codingResult)`
+  as the digest fallback. It is then spread at **six** sites — `:517`, `:529`,
+  `:542`, `:555`, `:586` and the final success return at `:605` — every one of
+  which becomes a spread of `{}`. Delete the binding and all six spreads; D3 does
+  not typecheck otherwise, because `result.codingResult` stops existing.
+- `:301` passes `{ allowActivationResend: true }`, and `:265-267` computes it.
+  See the next block.
+- `:206-227` emit durable `commandId` strings of the form
+  `` `aerie-terminal:${attempt.attemptId}:${durableRecord.runId}:${terminalDigest}` ``.
+  These are **not** kind-gated and the runtime path emits them today. They stay,
+  and §13 records why they can never be renamed.
+
+**`src/runtime/coding-task-runtime.ts`** — a keeper file whose interface carries
+fields only the deleted executor ever read or wrote.
+- `:45` `allowActivationResend?: boolean` is read only by
+  `aerie-coding-runtime.ts:309` and written only by `task-runner.ts:301`. With
+  the reader gone the field is inert and both ends delete.
+- `:68` `codingResult?: AerieCodingResultV1` and `:69` `terminalDigest?: string`
+  are deleted under D3. **`terminalDigest` the concept survives** — it is
+  required in the event payload at `coding-events.ts:81`, projected at
+  `coding-projection.ts:656`, and consumed by `coding-command-service.ts:600-601`
+  — and every consumer already has a `?? canonicalDigest({…})` fallback
+  (`task-execution-coordinator.ts:339`, `:828`) that runtime tasks have always
+  taken. What dies is only the executor-supplied route to it.
+- `:32`, `:36-44`, `:46` declare `taskBrief`, the attempt/spec/digest/input
+  metadata, the existing session/run/child ids, and `onSessionPrepared`.
+  `TaskRunner` supplies all of them (`:282`, `:285-299` and its callback) and
+  `RuntimeHost.runCodingTask` (`:670-722`) ignores every one; their only real
+  consumers are in the deleted `aerie-coding-runtime.ts:43-108`, `:195-222`,
+  `:261-270`. This is pre-existing behaviour, not a loss this design causes —
+  the runtime path never read them. **Decision required at implementation time,
+  and recorded here so it is not made silently:** either delete them and the
+  `TaskRunner` code that builds them, or keep them as declared-but-unused
+  interface surface. Deleting is the better answer and is what this spec assumes,
+  but it is a larger diff in two keeper files and it must not be done as a
+  side-effect of removing the aerie executor.
 
 **`src/coding/executor-router.ts`** — the `#aerie` field, the constructor
 parameter, and the `case "aerie":` body are replaced by a single throw (§6). The
@@ -208,12 +310,15 @@ constraints from `authoritySnapshot.limits`. Delete the aerie branch and the
 binding and its use.
 
 **`src/runtime/coding-task-runtime.ts:10`** — `ACTIVATION_RESEND_REQUIRED` is
-defined in this keeper file and imported by `task-service.ts:39`, but its only
-*producers* are `aerie-coding-runtime.ts:319` and `:333`, which set it as an
-`errorText`. With both deleted and the consumer gone, the constant has no
-producer and no consumer: delete it. **This is the sharpest orphan in the
-inventory** — it lives in a keeper file, is imported by a keeper file, and a
-mechanical deletion of `src/aerie/` leaves it looking used.
+defined in this keeper file and imported by **two** keepers, `task-service.ts:39`
+and `task-runner.ts:19`, while its only *producers* are
+`aerie-coding-runtime.ts:319` and `:333`, which set it as an `errorText`. With
+both producers deleted the constant has no source, so it deletes — but only after
+both consumers are handled, and they are not symmetric: `task-service.ts:1736-1739`
+merely compares it, while `task-runner.ts:396-400` and `:491` build behaviour on
+it. **This is the sharpest orphan in the inventory** — it lives in a keeper file,
+is imported by two keeper files, and a mechanical deletion of `src/aerie/` leaves
+it looking used.
 
 **`src/coding/task-execution-coordinator.ts`**
 - `:736-740` `isRetryableExecutionError` returns true for
@@ -252,13 +357,34 @@ survives as a much smaller runtime-executor report.
 `aerieBinary`/`aerieDataDir` keys, `:43-47` their env parsing and validation.
 Deleted per D6, with the "ignore, do not throw" rule.
 
-**`deploy/launchd/install.sh`** — `CODING_EXECUTOR="${VOXLOOM_CODING_EXECUTOR:-aerie}"`
-and its `aerie`/`runtime` validation, the `VOXLOOM_AERIE_BINARY` plist key, and
-the `$(xml_escape "$CODING_EXECUTOR")` interpolation. **Note the default is still
-`aerie`**, so a fresh install today selects the executor this design deletes.
+**`deploy/launchd/install.sh`** — four sites, not just the plist interpolation:
+the `:21` usage comment documenting `VOXLOOM_AERIE_BINARY`, the `:47`
+`AERIE_BIN="${VOXLOOM_AERIE_BINARY:-}"` initialisation, the `:59-60` PATH
+auto-discovery (`command -v aerie`), and the `:115` conditional plist key. Plus
+`CODING_EXECUTOR="${VOXLOOM_CODING_EXECUTOR:-aerie}"`, its `aerie`/`runtime`
+validation and the `$(xml_escape "$CODING_EXECUTOR")` interpolation. **Note the
+default is still `aerie`**, so a fresh install today selects the executor this
+design deletes.
 
-**`scripts/deploy-remote.sh`** — the aerie build, stage, rollback and doctor
-gates, and the assertions in `tests/deploy-script.test.ts:12-36` that pin them.
+**`scripts/deploy-remote.sh`** — `:36-38` builds the aerie CLI
+(`cd "${REMOTE_AERIE_DIR}/cli"`, `install --frozen-lockfile`,
+`install-local.ts --bin`) and goes, along with the stage, rollback and doctor
+gates and the assertions in `tests/deploy-script.test.ts:12-36` that pin them.
+**But `:29` stays.** That loop requires each of `REMOTE_RUNTIME_DIR`,
+`REMOTE_AERIE_DIR` and `REMOTE_DIR` to be clean and pulls it, and
+`REMOTE_AERIE_DIR` is still needed at build time because §13 defers the
+coding-pack dependency — `bun run compile` reads those eight files out of that
+checkout. Removing `:29`'s aerie entry here would let a remote build compile
+against a dirty or stale pack. **This is a real coupling between this spec and
+the next one, and it is the reason (A) landing does not end the `../aerie`
+relationship**; the entry goes when the pack spec lands, not before.
+
+**`docs/operators/dingtalk.md`** — edited, not deleted. It describes external
+Aerie execution at `:43` (repository-aware work "delegated to Aerie"), `:69` and
+`:73` (what Aerie receives and what must not be copied out of its transcripts),
+`:222` (terminal and attention notifications relative to Aerie execution) and
+`:261` (doctor reporting the Aerie executable digest and CLI/Runtime contract).
+All five passages describe a path that no longer exists.
 
 **`README.md:16-17,125`** and **`CHANGELOG.md`** — the two-executor description.
 
@@ -289,6 +415,19 @@ default:
   `executorKind` is `"aerie"`. TypeScript would then assert that value is
   impossible, and the `default` branch that actually catches it would be typed
   as unreachable.
+
+Both halves were **verified empirically**, not reasoned about, because this is
+the load-bearing argument in the document. A standalone `tsc --strict` probe
+reproducing the switch shape gave:
+
+- wide union, `case "aerie":` removed → `error TS1360: Type '"aerie"' does not
+  satisfy the expected type 'never'`, at the `satisfies never` in the `default`
+  branch;
+- narrowed union, `case "aerie":` removed → **zero errors**.
+
+That second result is the point. The unsound shape is not merely permitted, it
+is silent, so nothing in the toolchain objects to it and §12 pins it with a test
+on the thrown message instead.
 
 The same asymmetry that shaped `runsCodingLocally` in `src/qca/remote-agent.ts`
 applies: a fail-closed exhaustive switch is only honest if the compiler agrees
@@ -439,7 +578,9 @@ build step — and it is inert. `paths.aerieDataDir` goes, so nothing looks ther
 
 ## 9. Persisted state: why there is no migration
 
-`executor_kind` carries a CHECK constraint in five places:
+`executor_kind` carries a CHECK constraint in six places — four in
+`workspace-store.ts` and two in `coding-task-v2-schema.ts`, verified by counting
+`executor_kind TEXT` occurrences:
 
 | location | constraint |
 |---|---|
@@ -469,13 +610,22 @@ So D2: leave the constraints, leave the rows, leave the version at 17. A value
 nothing can produce any more is harmless in a CHECK constraint, and rewriting
 history to make the schema tidier would turn a truthful record into a false one.
 
+One enumeration risk was checked and is absent: nothing in `src/` validates
+`executor_kind` through a zod enum or a lookup table, so there is no schema
+validator, picker, or projection map that would reject or silently mishandle a
+value the code no longer produces. The only enumerations are the TypeScript
+unions, which §6 handles explicitly, and the SQL constraints above.
+
 ---
 
 ## 10. Failure handling
 
 | situation | behaviour |
 |---|---|
-| a historical `aerie` row is claimed for execution | `executor-router.ts` throws `coding task <id> recorded the removed Aerie executor and cannot run`. `task-execution-coordinator.ts:472` catches it, `isRetryableExecutionError` returns false for a plain `Error` with no `code` and no `retryable` flag, and the task settles terminally as `failed`. **A failure path, not a resume path** — this is D8 and it is deliberate: the work was mid-flight on a binary that no longer exists, and inventing a continuation would attribute its result to an executor that did not produce it. |
+| a historical `aerie` row is claimed for execution, task **not** cancelling | `executor-router.ts` throws `coding task <id> recorded the removed Aerie executor and cannot run`. `task-execution-coordinator.ts:472` catches it; `isRetryableExecutionError` returns false for a plain `Error` with no `code` and no `retryable` flag, so `(!cancelling && !retryable)` at `:502` holds and the task settles terminally as `failed` on the first attempt. **A failure path, not a resume path** — this is D8 and it is deliberate: the work was mid-flight on a binary that no longer exists, and inventing a continuation would attribute its result to an executor that did not produce it. |
+| the same row, but the task **is** cancelling | It does not settle on the first attempt. `router.cancel` throws too, because `executor-router.ts:33` routes through the same `#binding`, and `observeCancellation` swallows it with a bare `catch { return false; }` at `:245-254`. The `execute` throw then reaches `:501` with `cancelling` true, so `(!cancelling && !retryable)` is false and the only remaining exit is `owned.attemptCount >= MAX_EXECUTION_ATTEMPTS`, which is 5 (`:36`). The task requeues at `:520` with backoff and fails on the fifth attempt. **Accepted as-is, with no special-case removal-error policy:** the bound is real and small, the terminal state is `failed` either way, the live registry holds zero such rows (§9), and a branch that recognises "this error means the executor was removed" would put a permanent special case in the coordinator's retry logic for a database state that can only predate the upgrade. The cost — four wasted attempts with backoff if anyone ever hits it — is recorded here rather than hidden. |
+| a historical `aerie` row sitting in `waiting` | Nothing fails it. Registry `waiting` schedules are not runnable and the coordinator returns early for `waiting_user` attempts (`:191-194`), so old waiting work is neither resumed nor failed by this change; it stays where it is until an operator cancels or retries it, at which point one of the two rows above applies. **D8 is therefore conditional on execution actually being claimed**, and §12's test must claim it rather than assume it. |
+| persisted `operator.activation_resend` events from before the upgrade | Replay and projection semantics are preserved. `src/coding/coding-event-repair.ts:291` filters those events and `:355` carries a legacy-audit recovery path. Neither is a producer, so deleting the aerie runtime removes the ability to *create* such events without touching the ability to *read* historical ones. That file is deliberately absent from the deletion inventory and must stay absent. |
 | `VOXLOOM_CODING_EXECUTOR` is still set in a plist or profile | ignored, no throw (§8 rule 1) |
 | `VOXLOOM_AERIE_BINARY` / `VOXLOOM_AERIE_DATA_DIR` still set | ignored, no throw |
 | an operator runs `doctor` on an upgraded install | `codingExecutor.kind` is `"runtime"`, `status` is `"ready"` or `"unused"` per `requiresLocalCodingExecutor`, `aerieContractCompatible` is absent from the report, and no Aerie issue is pushed. An install that previously reported an Aerie contract incompatibility now reports clean, because the thing it was incompatible with is gone. |
@@ -528,14 +678,23 @@ Deletions are verified by the suite staying green plus the four gates.
 - `tests/aerie-readiness.test.ts` — keep the two `runtime`-branch cases, delete
   the identity case, and add assertions for the shrunken report shape.
 
-**Deleted with their subjects:** the six test files in §4, plus the
-`aerieRepositoryId` / `canonicalAerieDataDir` / `persistAerieKnowloomMcp` cases
-in `tests/knowloom-runtime.test.ts`.
+**Deleted with their subjects:** the eleven test and fixture files in §4, plus
+the `aerieRepositoryId` / `canonicalAerieDataDir` / `persistAerieKnowloomMcp`
+cases in `tests/knowloom-runtime.test.ts`, and `tests/doctor.test.ts:188` which
+loads `tests/fixtures/aerie-readiness-blocking.ts`.
 
 **Edited:** `tests/coding-task.test.ts` (roughly ten `executorKind: "aerie"`
 fixtures, and `:4469` which uses `code: "aerie_retryable"` as a retryable-error
 fixture — that fixture must switch to `retryable: true`, which is the clause
-that survives), `tests/doctor.test.ts`, `tests/cli.test.ts`,
+that survives). Two of its cases need more than a kind swap: `:1514` and `:5030`
+inject a structured `codingResult` object, which D3 deletes, so they cannot be
+repaired by changing the executor kind. They need deliberate replacement
+coverage that drives the same terminal outcome through the runtime path's
+`canonicalDigest` fallback — the one at `task-execution-coordinator.ts:339` and
+`:828` — and asserts the persisted terminal digest and content id survive the
+change. Substituting the kind and deleting the assertions would leave the
+terminal-publication path uncovered exactly where this design touches it.
+`tests/doctor.test.ts`, `tests/cli.test.ts`,
 `tests/coding-command-service.test.ts`, `tests/dispatcher.test.ts`,
 `tests/coding-protocol-recovery.test.ts`, `tests/coding-task-v2-store.test.ts`,
 `tests/deploy-script.test.ts`, `tests/coding-event-projection.test.ts`,
@@ -570,6 +729,28 @@ comments and strings about the keeper package.
 4. `codingInstructions` produces the limit-aware instruction set for a `runtime`
    task, asserted on the constraints it emits, so deleting the aerie branch
    cannot silently flatten them.
+5. **The cancelling case from §10.** A historical `aerie` row whose task is
+   cancelling does not settle on the first attempt: it requeues and fails on the
+   fifth. This is the row an earlier draft of §10 got wrong by claiming an
+   unconditional immediate failure, and without a test the corrected claim is
+   just prose. Assert the attempt count reaches `MAX_EXECUTION_ATTEMPTS` and the
+   terminal status is `failed`.
+6. **`CodingTerminalDecision` survives relocation.** Both keepers —
+   `task-execution-coordinator.ts` and `coding-command-service.ts` — still
+   compile and still construct a terminal decision through their
+   `canonicalDigest` fallbacks for a runtime task. `bun run typecheck` carries
+   most of this, but a runtime assertion that a completed runtime task still
+   produces a terminal command with a digest is what stops the relocation from
+   silently dropping the fallback.
+7. **Receipt recording is unchanged for a runtime task.** Deleting
+   `activationAttention` removes a suppression branch at `task-runner.ts:400`
+   that could never fire; the test pins that a runtime task's receipt is still
+   recorded, so the deletion cannot be "fixed" by removing the recording too.
+8. **Identity follows status.** A remote-only installation reports
+   `codingExecutor.status === "unused"` **and** `identity === ""`, per §5's
+   `:504-506` entry. The committed `tests/cli.test.ts` assertion already covers
+   this; it is listed here because §5 explicitly forbids the shortcut that would
+   break it.
 
 There is deliberately **no test** for the compiler half of §6's decision, and
 writing one would be this spec's own version of a vacuous assertion. Narrowing
@@ -609,7 +790,28 @@ nor `../aerie`.
   `bun run compile` and `bun test` do. **This design does not remove that
   dependency, and after it lands VoxLoom still cannot build without `../aerie`
   present.** That is a separate spec.
-- **Renaming anything** (D5).
+- **Renaming anything** (D5). One case is a hard constraint rather than a
+  preference: the `aerie-terminal:` prefix in the durable `commandId` strings at
+  `src/coding/task-runner.ts:206-227` is a **persisted idempotency key**. The
+  runtime path emits those ids today, they are stored against attempts, and
+  renaming the prefix would break replay matching for every in-flight and
+  historical attempt. It stays `aerie-terminal:` permanently, or it changes only
+  as part of a migration that rewrites the stored ids — which is a different and
+  much larger proposal than a rename.
+- **Rewriting historical documents.** The specs, plans and verification receipts
+  under `docs/superpowers/` and `docs/verification/` that describe the aerie
+  executor — including
+  `docs/superpowers/specs/2026-09-04-console-qca-agent-authoring-design.md:373`
+  and its plan at `:424`, `:434`, `:439` — are evidence of what was true when
+  they were written. They get marked superseded where a reader might mistake
+  them for current implementation instructions; they are not edited to describe
+  a present that never existed. The `docs/verification/` receipts in particular
+  record agent-core inventory digests and executable hashes, not the coding-result
+  contract digest, so nothing in them is invalidated by D3.
+- **`src/coding/coding-event-repair.ts`.** It filters persisted
+  `operator.activation_resend` events at `:291` and carries a legacy-audit
+  recovery path at `:355`. It is a reader of history, not a producer, and §10
+  depends on it staying.
 - **Deleting `~/.voxloom/aerie/`** from any user's data directory.
 - **Narrowing the CHECK constraints** (§9).
 - **`src/knowledge/knowloom-runtime.ts`'s surviving helpers**, the four
