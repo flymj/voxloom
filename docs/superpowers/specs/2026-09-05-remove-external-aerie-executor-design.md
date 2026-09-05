@@ -51,6 +51,19 @@ Deleting it removes roughly 2,000 lines of source, 1,347 lines of tests and
 fixtures, a startup failure mode, and a second answer to "how does a coding task
 run".
 
+**Provenance of the operational claims above.** Four facts in this section are
+dated observations of one machine, not conclusions from source inspection, and
+they are not re-derivable from the repository: the installed binary being
+`aerie-tui 0.3.1` with a contract-digest mismatch (observed 2026-09-04), the
+24-restart crash loop (observed 2026-09-04 in the launchd log), both deployed
+plists setting `VOXLOOM_CODING_EXECUTOR=runtime` (observed 2026-09-05), and the
+live registry holding two coding tasks, both `executor_kind = 'qca'`, and zero
+`'aerie'` rows (queried read-only 2026-09-05). They motivate the change and they
+were true when written. They can drift, and an implementer must not treat them as
+standing facts: re-check the plist values and the row counts before relying on
+either, since D2's safety argument and §10's "this is a hypothetical" both rest
+on the row count.
+
 ---
 
 ## 2. Decisions
@@ -111,9 +124,10 @@ survives with a narrower job (§6).
 
 **D8 — A historical `aerie` row fails, it does not resume.** There is no
 rewrite and no compatibility shim. It fails on the first attempt when the task is
-not cancelling, and after five bounded attempts when it is; a row left in
-`waiting` is untouched until an operator claims it. Rationale and the exact paths
-in §10.
+not cancelling. A cancelling task either settles as `cancelled` before the router
+is reached, when it has no parent run id, or requeues until the attempt threshold
+— which is a lifetime total, not five fresh attempts. A row left in `waiting` is
+untouched until an operator claims it. Rationale and the exact paths in §10.
 
 **D9 — Delete the KnowLoom disk-injection shim.** `aerieRepositoryId`,
 `canonicalAerieDataDir` and `persistAerieKnowloomMcp` exist only to write MCP
@@ -201,9 +215,12 @@ Line numbers verified at `56ec200`. Each entry is a site that a mechanical
 and never fires.
 
 **`src/app.ts`** (794 lines, 44 `erie` hits)
-- `:28-31` four imports from `src/aerie/`. Three die with it
-  (`AerieCodingRuntime`, `AerieExecutionLease`, `BunAerieProcessPort`);
-  `inspectAerieReadiness` survives.
+- `:28-31` four imports from `src/aerie/`. **All four die in this file**, not
+  three: `AerieCodingRuntime`, `AerieExecutionLease` and `BunAerieProcessPort` go
+  with the executor, and `inspectAerieReadiness` loses its only `app.ts` call
+  site when `:487` is deleted. The exported function itself survives — `doctor.ts`
+  imports it at `:55`, calls it at `:2104` and re-exports it at `:19` — so this
+  is an `app.ts` import deletion, not a module deletion.
 - `:326-333` the `AppReadiness` interface types `codingExecutor.kind` as
   `"aerie" | "runtime"`. Narrow it to the literal `"runtime"`. This is a second,
   separate report shape from `AerieReadinessReport` — `AppReadiness` is what
@@ -220,6 +237,17 @@ and never fires.
 - `:481-493` the startup block: `codingConfigured` stays (D7 narrows its use),
   `unfinishedAerieTasks` / `aerieRequired` / `shouldCreateAerie` /
   `inspectAerieReadiness(…, {requireAerie: true})` / the `throw` all go.
+- `:494-503` `aerieRuntime` and `aerieIdentity` — delete both. `:498`'s
+  `dataIdentity` fallback interpolates `paths.aerieDataDir`, which D6 deletes, so
+  this block cannot be left dangling: it references a `paths` key that stops
+  existing, and `tsc` will say so.
+- `:525-538` `aerieExecutor` — a **second** `TaskRunner` and a **second**
+  `IntegrationCoordinator`, both built around `aerieRuntime`, with
+  ``workerId: `voxloom-integration:aerie:${process.pid}` ``. This is the source
+  of the router's `aerie` binding and the largest single deletion in the file.
+  The keeper twins at `:512` (`runtimeIntegration`) and `:518`
+  (`runtimeExecutor`) are separate constructions and stay untouched, which is
+  why this cannot be folded into the router entry below.
 - `:504-506` `executorIdentity` is currently
   `paths.codingExecutor === "runtime" ? "runtime" : aerieIdentity`. **Do not
   collapse this to the literal `"runtime"`.** It must become
@@ -231,17 +259,24 @@ and never fires.
 - `:507-511` `readiness.codingExecutor` — keep, simplified per §7.
 - `:543-553` the router construction loses its `aerie` binding.
 - `:570` `codingExecutorKind: paths.codingExecutor` passed to `Dispatcher`.
-  **Omit the property rather than hardcoding `"runtime"`**: `dispatcher.ts:228`
-  already reads `dependencies.codingExecutorKind ?? "runtime"`, so the default
-  applies and the literal exists in one place instead of two.
+  **Omit the property**: `dispatcher.ts:228` reads
+  `dependencies.codingExecutorKind ?? "runtime"`, a property-level nullish
+  default inside the consumer, so the default genuinely applies and the literal
+  exists in one place instead of two.
 - `:588` `executorKind: paths.codingExecutor` passed to `new CodingTaskService`.
-  Same treatment, and this is the more consequential of the two because it is a
-  **write** site — it decides the `executor_kind` recorded on every newly created
-  coding task. `task-service.ts:195-198` already defaults the option to
-  `{ executorKind: "runtime", executorIdentity: "" }`, so omitting it is the fix.
-  Missing this site would not fail loudly: the property would simply be absent
-  and the default would cover it, which is exactly why it has to be named here
-  rather than left to the compiler.
+  **Do not omit this one — pass the literal `"runtime"` explicitly.** The two
+  sites look alike and are not. `task-service.ts:191-199` puts its default on the
+  *entire* third constructor parameter
+  (`= { executorKind: "runtime", executorIdentity: "" }`), and `app.ts:587-591`
+  passes an object literal, so that default never runs; within the parameter's
+  type, `executorKind` is required, with no `?`. Omitting it is therefore a
+  typecheck error, and if it were bypassed `task-service.ts:375` would read
+  `undefined` and write it into `executor_kind` on every new coding task. This is
+  the most consequential site in the inventory precisely because it is a **write**
+  site and because the shape of the bug — a missing property silently covered by
+  what looks like a default — is the kind that survives review. Restructuring the
+  constructor to normalise per-property is a deliberate alternative and is out of
+  scope here.
 
 **`src/coding/task-runner.ts`** — a keeper file with three orphans, all of the
 same shape: live code whose only producer is deleted.
@@ -288,13 +323,27 @@ fields only the deleted executor ever read or wrote.
   `TaskRunner` supplies all of them (`:282`, `:285-299` and its callback) and
   `RuntimeHost.runCodingTask` (`:670-722`) ignores every one; their only real
   consumers are in the deleted `aerie-coding-runtime.ts:43-108`, `:195-222`,
-  `:261-270`. This is pre-existing behaviour, not a loss this design causes —
-  the runtime path never read them. **Decision required at implementation time,
-  and recorded here so it is not made silently:** either delete them and the
-  `TaskRunner` code that builds them, or keep them as declared-but-unused
-  interface surface. Deleting is the better answer and is what this spec assumes,
-  but it is a larger diff in two keeper files and it must not be done as a
-  side-effect of removing the aerie executor.
+  `:261-270`. This is pre-existing behaviour, not a loss this design causes.
+  **Settled decision: delete the unused call properties and the
+  `onSessionPrepared` callback, and the `TaskRunner` code that builds them — but
+  not everything in that neighbourhood.** Two things nearby are load-bearing and
+  must survive: `task-runner.ts:110-118` computes `effectiveInputDigest`, which
+  is still persisted into `CodingExecutionRun` at `:181`, and `:82-108` is the
+  authority and spec validation that guards every task regardless of executor.
+  "Delete the TaskRunner code that builds them" is too broad a instruction on its
+  own and would take both with it. `tests/coding-task.test.ts:2071-2080`
+  explicitly asserts the removed interface surface and must be updated
+  deliberately rather than deleted.
+- **Replacement lineage, which an earlier draft of this section did not address
+  at all.** `coding-task-runtime.ts:50-53` and `:70-73`, with
+  `task-runner.ts:319-361` and `:411-439`, describe an executor-produced
+  replacement lineage whose only producer is the deleted runtime. Separately,
+  removing the `terminalDigest` forwarding strands `recordDurableRun`'s optional
+  `terminalDigest` parameter (`task-runner.ts:127`), the `replayedTerminal`
+  branch (`:142-152`) and the override halves at `:206` and `:219`. These
+  simplify rather than vanish: canonical receipt digests, persisted lineage and
+  replay support, and the `aerie-terminal:` command ids all stay, and what goes
+  is only the route by which an external executor supplied values for them.
 
 **`src/coding/executor-router.ts`** — the `#aerie` field, the constructor
 parameter, and the `case "aerie":` body are replaced by a single throw (§6). The
@@ -502,6 +551,16 @@ export interface AerieReadinessReport {
 - `kind` is kept as the literal `"runtime"` rather than dropped, because
   `DoctorReport.codingExecutor` is embedded in doctor's JSON and a consumer
   reading `kind` should keep getting one.
+- `identity` must follow `status`, and this unifies two report shapes that the
+  revision had left disagreeing. `readiness.ts:66-67` currently returns
+  `identity: "runtime"` unconditionally in the runtime branch, including when
+  `status` is `"unused"`, while §5 requires `AppHost`'s separate
+  `AppReadiness.codingExecutor` to report `""` in exactly that case. Two shapes
+  describing the same installation must not mean different things by the same
+  field name, so `readiness.ts` becomes `identity: configured ? "runtime" : ""`
+  to match. `tests/aerie-readiness.test.ts`'s two runtime-branch cases assert on
+  this branch and one of them may need its expected identity updated; that is a
+  deliberate consequence of unifying, not a test being bent to fit.
 - `issues` is kept as an always-empty array for the same reason. The runtime
   branch already hardcodes `issues: []`, so `doctor.ts:2105`'s
   `issues.push(...codingExecutor.issues)` becomes a no-op and is deleted.
@@ -512,9 +571,18 @@ export interface AerieReadinessReport {
   section which claimed it was executor-independent. It is not:
   `inspectAerieTaskRequirements:458` continues unless
   `task.executorKind === "aerie"`, so the field counts only unfinished **Aerie**
-  tasks. Once no task can be recorded against that executor, it is permanently
-  zero — the same dead weight as the nine empty fields above, and keeping it
-  would leave doctor reporting a number that can never move.
+  tasks.
+
+  A second draft then claimed the field becomes "permanently zero", and that is
+  also false: `:456-465` counts any historical row still in `waiting`, and §10
+  explicitly leaves waiting rows untouched rather than failing them. The honest
+  statement is that this is **an intentionally removed historical diagnostic**.
+  No new row can ever be recorded against the deleted executor, so the only value
+  the field could still report describes a database that predates the upgrade —
+  which is a migration concern, not a standing readiness signal, and §10's
+  per-task failure message names the specific task when one is eventually
+  claimed. The live registry holds zero `aerie` rows (§9), so this is a
+  hypothetical either way.
 
   The rejected alternative was redefining it as an upgrade diagnostic — "how many
   historical Aerie rows are still mid-flight and will now fail". Three reasons it
@@ -545,8 +613,12 @@ a number nothing reads.
 `codingExecutor.codingResultContractDigest` against
 `AERIE_CODING_RESULT_V1_DIGEST`, and D3 deletes both sides. Since
 `codingExecutor.kind` can no longer be `"aerie"`, the expression is constantly
-true and the gate can never fire. `AERIE_CODING_RESULT_V1_DIGEST`'s import
-(`:18`) and re-export (`:19`) go with it.
+true and the gate can never fire. **Only the import at `:18` goes.** An earlier
+draft of this section said the re-export at `:19` went with it, and that would
+have been a breaking edit: `:19` is
+`export { inspectAerieReadiness } from "./aerie/readiness.ts"`, not a digest
+re-export, and `tests/doctor.test.ts:18` imports `inspectAerieReadiness` through
+it. It is preserved.
 
 ---
 
@@ -623,7 +695,7 @@ unions, which §6 handles explicitly, and the SQL constraints above.
 | situation | behaviour |
 |---|---|
 | a historical `aerie` row is claimed for execution, task **not** cancelling | `executor-router.ts` throws `coding task <id> recorded the removed Aerie executor and cannot run`. `task-execution-coordinator.ts:472` catches it; `isRetryableExecutionError` returns false for a plain `Error` with no `code` and no `retryable` flag, so `(!cancelling && !retryable)` at `:502` holds and the task settles terminally as `failed` on the first attempt. **A failure path, not a resume path** — this is D8 and it is deliberate: the work was mid-flight on a binary that no longer exists, and inventing a continuation would attribute its result to an executor that did not produce it. |
-| the same row, but the task **is** cancelling | It does not settle on the first attempt. `router.cancel` throws too, because `executor-router.ts:33` routes through the same `#binding`, and `observeCancellation` swallows it with a bare `catch { return false; }` at `:245-254`. The `execute` throw then reaches `:501` with `cancelling` true, so `(!cancelling && !retryable)` is false and the only remaining exit is `owned.attemptCount >= MAX_EXECUTION_ATTEMPTS`, which is 5 (`:36`). The task requeues at `:520` with backoff and fails on the fifth attempt. **Accepted as-is, with no special-case removal-error policy:** the bound is real and small, the terminal state is `failed` either way, the live registry holds zero such rows (§9), and a branch that recognises "this error means the executor was removed" would put a permanent special case in the coordinator's retry logic for a database state that can only predate the upgrade. The cost — four wasted attempts with backoff if anyone ever hits it — is recorded here rather than hidden. |
+| the same row, but the task **is** cancelling | It does not settle on the first attempt — **provided it reaches the router at all**, which three earlier exits may prevent: a `cancel_requested` task with no `parentRuntimeRunId` settles as `cancelled` before execution is attempted (`task-execution-coordinator.ts:110-126`), the catch block carries the same exception at `:481-499`, and recovery of an already failed or cancelled run can exit earlier still at `:86-108`. When it does reach the router: `router.cancel` throws too, because `executor-router.ts:33` routes through the same `#binding`, and `observeCancellation` swallows it with a bare `catch { return false; }` at `:245-254`. The `execute` throw then reaches `:501` with `cancelling` true, so `(!cancelling && !retryable)` is false and the only remaining exit is `owned.attemptCount >= MAX_EXECUTION_ATTEMPTS`, which is 5 (`:36`). **That 5 is a total across the task's whole life, not five fresh post-upgrade attempts**: `registry.ts:4142` increments an already-persisted durable counter, so a task that had consumed attempts before the upgrade needs correspondingly fewer afterwards, and one already at the threshold fails immediately. The task requeues at `:520` with backoff until the threshold. **Accepted as-is, with no special-case removal-error policy:** the router rejects before invoking any executor, so a retry cannot repeat external work or create a remote session; the bound is real and small; the terminal state is `failed` either way; the live registry holds zero such rows (§9); and a branch recognising "this error means the executor was removed" would put a permanent special case in the coordinator's retry logic for a database state that can only predate the upgrade. The cost — up to four wasted attempts with backoff — is recorded here rather than hidden. |
 | a historical `aerie` row sitting in `waiting` | Nothing fails it. Registry `waiting` schedules are not runnable and the coordinator returns early for `waiting_user` attempts (`:191-194`), so old waiting work is neither resumed nor failed by this change; it stays where it is until an operator cancels or retries it, at which point one of the two rows above applies. **D8 is therefore conditional on execution actually being claimed**, and §12's test must claim it rather than assume it. |
 | persisted `operator.activation_resend` events from before the upgrade | Replay and projection semantics are preserved. `src/coding/coding-event-repair.ts:291` filters those events and `:355` carries a legacy-audit recovery path. Neither is a producer, so deleting the aerie runtime removes the ability to *create* such events without touching the ability to *read* historical ones. That file is deliberately absent from the deletion inventory and must stay absent. |
 | `VOXLOOM_CODING_EXECUTOR` is still set in a plist or profile | ignored, no throw (§8 rule 1) |
@@ -730,27 +802,41 @@ comments and strings about the keeper package.
    task, asserted on the constraints it emits, so deleting the aerie branch
    cannot silently flatten them.
 5. **The cancelling case from §10.** A historical `aerie` row whose task is
-   cancelling does not settle on the first attempt: it requeues and fails on the
-   fifth. This is the row an earlier draft of §10 got wrong by claiming an
+   cancelling does not settle on the first attempt: it requeues until the attempt
+   threshold. This is the row an earlier draft of §10 got wrong by claiming an
    unconditional immediate failure, and without a test the corrected claim is
-   just prose. Assert the attempt count reaches `MAX_EXECUTION_ATTEMPTS` and the
-   terminal status is `failed`.
-6. **`CodingTerminalDecision` survives relocation.** Both keepers —
+   just prose. The fixture must be built carefully or it tests the wrong path:
+   it needs an existing `parentRuntimeRunId`, because without one the task
+   settles as `cancelled` at `task-execution-coordinator.ts:110-126` before the
+   router is ever reached, and it needs a stated starting attempt counter,
+   because `MAX_EXECUTION_ATTEMPTS` is a lifetime total that `registry.ts:4142`
+   increments rather than five fresh attempts. Assert the counter reaches the
+   threshold and the terminal status is `failed`.
+6. **The immediate-cancel case, as its own test.** The same historical row with
+   no `parentRuntimeRunId` settles as `cancelled` without reaching the router.
+   This is the path test 5's fixture deliberately avoids, and pinning it
+   separately is what stops the two from being conflated — a fixture missing the
+   parent run id passes test 6's assertion while silently never exercising
+   test 5's.
+7. **`CodingTerminalDecision` survives relocation.** Both keepers —
    `task-execution-coordinator.ts` and `coding-command-service.ts` — still
    compile and still construct a terminal decision through their
    `canonicalDigest` fallbacks for a runtime task. `bun run typecheck` carries
    most of this, but a runtime assertion that a completed runtime task still
    produces a terminal command with a digest is what stops the relocation from
    silently dropping the fallback.
-7. **Receipt recording is unchanged for a runtime task.** Deleting
+8. **Receipt recording is unchanged for a runtime task.** Deleting
    `activationAttention` removes a suppression branch at `task-runner.ts:400`
    that could never fire; the test pins that a runtime task's receipt is still
    recorded, so the deletion cannot be "fixed" by removing the recording too.
-8. **Identity follows status.** A remote-only installation reports
-   `codingExecutor.status === "unused"` **and** `identity === ""`, per §5's
-   `:504-506` entry. The committed `tests/cli.test.ts` assertion already covers
-   this; it is listed here because §5 explicitly forbids the shortcut that would
-   break it.
+9. **Identity follows status, in both report shapes.** A remote-only
+   installation reports `codingExecutor.status === "unused"` **and**
+   `identity === ""` — through `AppHost.readiness`, which the committed
+   `tests/cli.test.ts` assertion already covers, and through
+   `inspectAerieReadiness`, which §7 now unifies on the same rule instead of
+   returning `"runtime"` unconditionally. It is listed here because §5
+   explicitly forbids the shortcut that would break the first and §7 changes the
+   second.
 
 There is deliberately **no test** for the compiler half of §6's decision, and
 writing one would be this spec's own version of a vacuous assertion. Narrowing
