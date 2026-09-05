@@ -1100,3 +1100,39 @@ test("the remote identity selects still offer an id the platform no longer lists
   expect(CONSOLE_JS).toContain('item.qcaEnvironmentId + "（不在目录中）"');
   expect(() => new Function(CONSOLE_JS)).not.toThrow();
 });
+
+test("a reachable plane with nothing to pick does not enable the remote option", () => {
+  // The probe deliberately reports status "ready" when the credential works but
+  // the plane lists no agent or no environment, and spec §6 ties the disabled
+  // option to `status !== "ready"`. Taken literally that enables 远端（QCA）
+  // while both identity selects are required and hold only their placeholder,
+  // so reportValidity() refuses the form and the operator cannot save anything
+  // at all -- the same dead end class as the stale id above, reached by a
+  // different door. "The report says ready" and "there is something to choose"
+  // are different questions and the dialog has to ask both.
+  //
+  // The reason still comes from the report rather than being invented here: the
+  // ready branch already populates an issue naming exactly this gap.
+  expect(CONSOLE_JS).toContain("agents.length > 0 && environments.length > 0");
+  expect(() => new Function(CONSOLE_JS)).not.toThrow();
+});
+
+test("an unconfigured install says so instead of loading forever", () => {
+  // The "unused" report is what an install without VOXLOOM_QCA_ENDPOINT gets,
+  // and it carries no issues -- there is nothing wrong, the integration is
+  // simply not configured. The reason chain fell straight through to the
+  // loading string, so the most common install there is showed "正在读取 QCA
+  // 平台…" permanently, next to an enabled-looking 重新拉取 button that could
+  // only ever return the same unused report. Loading is a claim about a request
+  // in flight, and it must stay one.
+  //
+  // Not fixed by giving the unused branch an issue string: doctor pushes
+  // qca.issues into its own list and reports ok only when that list is empty,
+  // so an optional integration being unconfigured would turn every such
+  // install's doctor red.
+  expect(CONSOLE_JS).toContain("QCA 未配置");
+  // The loading string survives, but only for a request genuinely in flight,
+  // which is when no report has arrived at all.
+  expect(CONSOLE_JS).toContain("正在读取 QCA 平台…");
+  expect(() => new Function(CONSOLE_JS)).not.toThrow();
+});

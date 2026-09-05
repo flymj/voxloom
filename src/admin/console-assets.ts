@@ -373,10 +373,25 @@ function codingExecutionModeField(current) {
 }
 function agentKindField(item) {
   const catalog = state.qcaCatalog;
-  const ready = Boolean(catalog && catalog.status === "ready");
+  const agents = (catalog && catalog.agents) || [];
+  const environments = (catalog && catalog.environments) || [];
+  // A ready report only means the credential works; the plane may still list no
+  // agent or no environment. Both identity selects are required, so enabling the
+  // option on an empty catalog leaves only the placeholder and reportValidity
+  // refuses the whole form. The report already names the gap in issues[0].
+  const ready = Boolean(catalog && catalog.status === "ready") && agents.length > 0 && environments.length > 0;
+  // A loaded report with no issues means the integration is not configured,
+  // which is not a loading state. This process reads VOXLOOM_QCA_ENDPOINT from
+  // its own environment, so the fix is restarting the console, not 重新拉取.
   const reason = ready
     ? "远端 Agent 在 Qoder Cloud Agents 上执行编码任务，不能接待会话。"
-    : (catalog && catalog.issues && catalog.issues.length ? catalog.issues[0] : (state.qcaCatalogError || "正在读取 QCA 平台…"));
+    : (catalog && catalog.issues && catalog.issues.length
+      ? catalog.issues[0]
+      : (state.qcaCatalogError
+        ? state.qcaCatalogError
+        : (catalog
+          ? "QCA 未配置：这个 console 进程没有读到 VOXLOOM_QCA_ENDPOINT，配置后需要重启 console。"
+          : "正在读取 QCA 平台…")));
   return '<label class="field is-wide"><span>Agent 类型</span><select name="kind" id="agent-kind">'
     + '<option value="local"' + (item.kind === "qca" ? "" : " selected") + '>本地</option>'
     + '<option value="qca"' + (item.kind === "qca" ? " selected" : "") + (ready ? "" : " disabled") + '>远端（QCA）</option>'

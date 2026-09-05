@@ -325,9 +325,23 @@ With 远端（QCA）selected:
   what the routing model reads when deciding whether to delegate.
 - A form note states that the remote version is pinned per delegation (D8).
 
-When `catalog.status !== "ready"` the 远端（QCA）option is disabled, the reason is
-`catalog.issues[0]`, and a 重新拉取 control re-fetches. While fetching, the
-selector shows a loading state bounded by the 8 second probe timeout.
+The 远端（QCA）option is disabled unless the catalog is **usable**, the reason is
+`catalog.issues[0]`, and a 重新拉取 control re-fetches. Usable is stricter than
+`catalog.status === "ready"`: the probe reports `ready` whenever the credential
+works, including for a plane that lists no agent or no environment, and both
+identity selects are required — so enabling the option on an empty catalog would
+leave only the placeholder and `reportValidity()` would refuse the whole form.
+The ready branch already populates an issue naming that gap, so the reason still
+comes from the report rather than being invented in the bundle.
+
+An `unused` report carries no issues, because nothing is wrong — the integration
+is simply not configured. That is not a loading state, and showing the loading
+string for it would leave the most common install there is reading "正在读取 QCA
+平台…" permanently, next to a 重新拉取 button that could only return the same
+report. The dialog says it is unconfigured instead, and names the restart the
+fix actually requires, since the console process reads `VOXLOOM_QCA_ENDPOINT`
+from its own environment. The loading state stays reserved for the one case it
+describes: no report has arrived yet, bounded by the 8 second probe timeout.
 
 Switching back to 本地 clears both identifiers in the submitted body (D4) and
 makes the hidden fields reappear. `modelId` comes back **empty rather than
@@ -441,7 +455,7 @@ stop a remote Agent from poisoning the Aerie model requirements.
 | port not wired (a CLI host) | `qcaCatalog()` throws "unavailable in this host", mapped to a 400 carrying the message by the console's existing error mapping. The console host always has `paths`, so it always wires the port; only a CLI host reaches this, and no CLI command calls the route. |
 | platform unreachable, or credential rejected | does not reach the route as an error. `inspectQcaReadiness` catches and returns `status: "failed"` with one redacted issue. |
 | endpoint or token not configured | `status: "unused"` from `inspectQcaReadiness`; nothing synthesised in the admin layer. |
-| catalog fetch fails in the browser | the existing `api()` helper throws `ApiError`, surfaced by the existing `notify(message, true)`. |
+| catalog fetch fails in the browser | `ensureQcaCatalog` catches, leaves `state.qcaCatalog` null and stores the message in `state.qcaCatalogError`, which the dialog shows as the disabled option's reason alongside the 重新拉取 control. It deliberately does not call `notify(message, true)`: the failure belongs to one field of one dialog, and a toast would announce it globally and then vanish while the dialog stays open. This mirrors `ensureModels`. |
 | submit rejected by the Registry — switching to 远端 on an Agent that fronts a conversation | 400 carrying `assertConversationFacadeAgent`'s message. The dialog keeps its input and shows the error; the existing mutation path already behaves this way. |
 | submit rejected by `validateAgentKindIdentity` — switching to 本地 without clearing the identifiers | prevented by the UI (D4). If it happens anyway, the 400 carries the schema message. |
 | stored `qcaAgentId` or `qcaEnvironmentId` is no longer listed by the platform | both selects unshift the stored id labelled `（不在目录中）`, the fallback `modelIdField` and `knowloomKbField` already use. Without it a required `<select>` whose value matches no `<option>` cannot be submitted at all, so archiving a platform agent would make every Agent pointing at it uneditable through the console — the operator could not even rename it or turn it off. Added after review found the shipped dialog had this dead end; before the dialog existed the console sent no `qcaAgentId` on PATCH and the registry preserved the stored value, so a stale id was inert rather than blocking. |
