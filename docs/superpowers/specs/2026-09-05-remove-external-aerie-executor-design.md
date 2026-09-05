@@ -558,9 +558,12 @@ export interface AerieReadinessReport {
   `AppReadiness.codingExecutor` to report `""` in exactly that case. Two shapes
   describing the same installation must not mean different things by the same
   field name, so `readiness.ts` becomes `identity: configured ? "runtime" : ""`
-  to match. `tests/aerie-readiness.test.ts`'s two runtime-branch cases assert on
-  this branch and one of them may need its expected identity updated; that is a
-  deliberate consequence of unifying, not a test being bent to fit.
+  to match. Verified against the tests rather than assumed: both runtime-branch
+  cases in `tests/aerie-readiness.test.ts` assert only `report.kind` and
+  `report.status`, never `identity`, so unifying the rule breaks neither. The
+  coverage is **added** — an identity assertion on each branch — not repaired,
+  which also closes the gap that let the two shapes drift apart unnoticed in the
+  first place.
 - `issues` is kept as an always-empty array for the same reason. The runtime
   branch already hardcodes `issues: []`, so `doctor.ts:2105`'s
   `issues.push(...codingExecutor.issues)` becomes a no-op and is deleted.
@@ -795,9 +798,11 @@ comments and strings about the keeper package.
    rule 1).
 3. Doctor's report has no `aerieContractCompatible` key, and `codingExecutor`
    carries neither `codingResultContractDigest` nor `resumableTaskCount`. The
-   second half is what stops the permanently-zero field from being left behind:
-   it is a number that can never move again, and nothing else in the suite would
-   notice it surviving.
+   second half pins the retirement of a historical diagnostic: per §7 the field
+   could still count a pre-upgrade row left in `waiting`, so it is not a number
+   that can never move — it is one whose only possible movement describes a
+   database that predates the change. Without the assertion nothing else in the
+   suite would notice it surviving.
 4. `codingInstructions` produces the limit-aware instruction set for a `runtime`
    task, asserted on the constraints it emits, so deleting the aerie branch
    cannot silently flatten them.
