@@ -394,6 +394,13 @@ function qcaIdentityFields(item) {
   const environmentItems = (catalog.environments || []).map(function(environment) {
     return { value: environment.id, label: environment.name + " (" + environment.id + ")" };
   });
+  // A required <select> whose stored value matches no <option> cannot be
+  // submitted at all, so without these two an agent or environment the platform
+  // has since archived would make every Agent pointing at it uneditable: the
+  // operator could not even rename it or turn it off. modelIdField and
+  // knowloomKbField carry the same fallback for the same reason.
+  if (item.qcaAgentId && !agentItems.some(function(choice) { return choice.value === item.qcaAgentId; })) agentItems.unshift({ value: item.qcaAgentId, label: item.qcaAgentId + "（不在目录中）" });
+  if (item.qcaEnvironmentId && !environmentItems.some(function(choice) { return choice.value === item.qcaEnvironmentId; })) environmentItems.unshift({ value: item.qcaEnvironmentId, label: item.qcaEnvironmentId + "（不在目录中）" });
   return field("qcaAgentId", "远端 Agent", item.qcaAgentId || "", { type: "select", choices: choices(agentItems, item.qcaAgentId || "", "请选择远端 Agent"), hint: "版本在每次委派时按平台当时的值钉住，不保存在这条记录里。" })
     + field("qcaEnvironmentId", "远端环境", item.qcaEnvironmentId || "", { type: "select", choices: choices(environmentItems, item.qcaEnvironmentId || "", "请选择环境"), hint: "远端会话在这个环境里运行。" });
 }

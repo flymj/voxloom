@@ -1443,6 +1443,50 @@ fi
   await runtimeHost.close();
 });
 
+test("a remote-only installation does not make the Aerie executor mandatory", async () => {
+  // The mirror of the test above, and the only thing that observes src/app.ts's
+  // own codingConfigured site rather than the shared leaf it calls. Reverting
+  // that site to the pre-fix inline scan -- some(agent => agent.enabled &&
+  // agent.capabilityPacks.includes("coding")) -- makes a kind:"qca" Agent count
+  // as needing an executor on this machine, so aerieRequired becomes true, the
+  // strict probe runs against a binary that is not there, and AppHost.start
+  // throws. That is the crash loop that restarted the local serve 24 times on
+  // 2026-09-04. Mutating the shared leaf cannot reproduce it, because the leaf
+  // is still correct in that scenario: only this site decides whether the probe
+  // is mandatory, and typecheck does not catch the revert either, since
+  // noUnusedLocals is off and the orphaned import stays silent.
+  const dataDir = mkdtempSync(join(tmpdir(), "voxloom-remote-only-startup-"));
+  roots.push(dataDir);
+  const paths = resolvePaths(dataDir, {
+    VOXLOOM_CODING_EXECUTOR: "aerie",
+    VOXLOOM_AERIE_BINARY: join(dataDir, "missing-aerie"),
+  });
+  const registry = Registry.open(paths.registryDb);
+  registry.createAgent({
+    displayName: "Remote delegate",
+    instructions: "Delegates coding work to the platform.",
+    modelId: "qca:remote",
+    capabilityPacks: ["coding"],
+    kind: "qca",
+    qcaAgentId: "agent_00o8tennlspa8gg24bn9",
+    qcaEnvironmentId: "env_00o8t90v62cxtaibrvv3",
+  });
+  registry.close();
+
+  const host = await AppHost.start(paths);
+  try {
+    // Nothing on this machine codes, so the executor is configured but unused,
+    // and the identity stays empty because no probe was allowed to demand one.
+    expect(host.readiness.codingExecutor).toMatchObject({
+      kind: "aerie",
+      status: "unused",
+    });
+    expect(host.readiness.codingExecutor.identity).toBe("");
+  } finally {
+    await host.close();
+  }
+});
+
 test("serve closes cleanly when its shutdown waiter resolves", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "voxloom-serve-"));
   roots.push(dataDir);

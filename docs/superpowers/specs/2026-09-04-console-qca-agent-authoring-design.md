@@ -444,6 +444,7 @@ stop a remote Agent from poisoning the Aerie model requirements.
 | catalog fetch fails in the browser | the existing `api()` helper throws `ApiError`, surfaced by the existing `notify(message, true)`. |
 | submit rejected by the Registry — switching to 远端 on an Agent that fronts a conversation | 400 carrying `assertConversationFacadeAgent`'s message. The dialog keeps its input and shows the error; the existing mutation path already behaves this way. |
 | submit rejected by `validateAgentKindIdentity` — switching to 本地 without clearing the identifiers | prevented by the UI (D4). If it happens anyway, the 400 carries the schema message. |
+| stored `qcaAgentId` or `qcaEnvironmentId` is no longer listed by the platform | both selects unshift the stored id labelled `（不在目录中）`, the fallback `modelIdField` and `knowloomKbField` already use. Without it a required `<select>` whose value matches no `<option>` cannot be submitted at all, so archiving a platform agent would make every Agent pointing at it uneditable through the console — the operator could not even rename it or turn it off. Added after review found the shipped dialog had this dead end; before the dialog existed the console sent no `qcaAgentId` on PATCH and the registry preserved the stored value, so a stale id was inert rather than blocking. |
 
 ## 9. Testing
 

@@ -926,13 +926,33 @@ test("the Agent dialog offers a kind selector fed by the platform catalog", () =
   // agent fields were one unconditional concatenation starting with displayName.
   expect(CONSOLE_JS).toContain("fields = agentKindField(item)");
   expect(CONSOLE_JS).toContain('id="agent-kind"');
-  // Both dropdowns are built from the catalog, never from a text input. A
+  // Both identifiers are selects fed by the catalog, never text inputs. A
   // mistyped agent id does not fail loudly — pinRemoteDelegate returns null for
   // one the platform does not list and the router degrades to the facade
-  // answering inline — so transcription is what this removes.
-  expect(CONSOLE_JS).toContain('field("qcaAgentId", "远端 Agent"');
-  expect(CONSOLE_JS).toContain('field("qcaEnvironmentId", "远端环境"');
-  expect(CONSOLE_JS).toContain("state.qcaCatalog");
+  // answering inline — so removing transcription is the reason this feature
+  // exists. Pinned as whole field() calls, not as the name/label prefix:
+  // dropping { type: "select", choices: … } turns the field back into a text
+  // input while leaving any shorter prefix intact, which is how review mutation
+  // A survived all 815 tests.
+  expect(CONSOLE_JS).toContain(
+    'field("qcaAgentId", "远端 Agent", item.qcaAgentId || "", { type: "select", choices: choices(agentItems, item.qcaAgentId || "", "请选择远端 Agent")',
+  );
+  expect(CONSOLE_JS).toContain(
+    'field("qcaEnvironmentId", "远端环境", item.qcaEnvironmentId || "", { type: "select", choices: choices(environmentItems, item.qcaEnvironmentId || "", "请选择环境")',
+  );
+  // And the option lists come from the platform report, not from state.agents.
+  // Without these two, both selects above could be fed the ids already
+  // registered locally and still satisfy every other assertion here, which
+  // would offer an operator nothing they did not already have.
+  expect(CONSOLE_JS).toContain(
+    'const catalog = state.qcaCatalog || { agents: [], environments: [] };',
+  );
+  expect(CONSOLE_JS).toContain(
+    "const agentItems = (catalog.agents || []).map(function(remote)",
+  );
+  expect(CONSOLE_JS).toContain(
+    "const environmentItems = (catalog.environments || []).map(function(environment)",
+  );
   // The remote option is disabled unless the catalog is ready, and the reason
   // comes from the report rather than being invented in the bundle, so the
   // console and doctor cannot tell the operator two different stories.
@@ -954,6 +974,13 @@ test("the Agent dialog offers a kind selector fed by the platform catalog", () =
   // Fixed values for the two inert-but-required fields, and a refresh control so
   // a fixed environment does not mean reopening the dialog.
   expect(CONSOLE_JS).toContain('"qca:remote"');
+  // The capability set is fixed too, and it is the one that decides whether the
+  // facade delegates at all: with only "assistant", intake-router short-circuits
+  // to an inline answer and the remote Agent is never consulted, so it silently
+  // stops delegating while still looking configured. Review mutation B flipped
+  // this to ["assistant"] and the whole suite stayed green, because the spec's
+  // "fixed values" requirement had been asserted only for the sentinel above.
+  expect(CONSOLE_JS).toContain('const capabilities = remote ? ["coding"] :');
   expect(CONSOLE_JS).toContain('data-action="qca-catalog-refresh"');
   expect(CONSOLE_JS).toContain("ensureQcaCatalog(true)");
   expect(CONSOLE_JS).toContain('event.target.id === "agent-kind"');
@@ -982,5 +1009,23 @@ test("the Agents list distinguishes a remote Agent and shows what it points at",
   // label anywhere in the bundle -- a hint, an option, an error string -- would
   // keep the assertion above green after the chip itself was deleted.
   expect(CONSOLE_JS.match(/远端 QCA/gu)?.length).toBe(1);
+  expect(() => new Function(CONSOLE_JS)).not.toThrow();
+});
+
+test("the remote identity selects still offer an id the platform no longer lists", () => {
+  // field() marks every field required unless it is explicitly told otherwise,
+  // and a required <select> whose stored value matches no <option> cannot be
+  // submitted at all. So once the platform archives an agent or an environment,
+  // every remote Agent pointing at it becomes uneditable through the console:
+  // the browser blocks the form and offers only a native tooltip, and the
+  // operator cannot even fix the display name or disable it.
+  //
+  // This dead end is new. Before the dialog existed the console sent no
+  // qcaAgentId on PATCH and the registry preserved whatever was stored, so a
+  // stale id was inert rather than blocking. modelIdField and knowloomKbField
+  // both already carry this fallback for exactly this reason; the two remote
+  // selects were the only catalog-fed fields that did not.
+  expect(CONSOLE_JS).toContain('item.qcaAgentId + "（不在目录中）"');
+  expect(CONSOLE_JS).toContain('item.qcaEnvironmentId + "（不在目录中）"');
   expect(() => new Function(CONSOLE_JS)).not.toThrow();
 });
