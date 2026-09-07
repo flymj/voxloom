@@ -97,3 +97,61 @@ test("C4 write-eligible hosted turns request Build; read-only cannot exceed Aeri
   expect(runtimeRequestedMode(["read"])).toBe("plan");
   expect(runtimeRequestedMode(["read", "write"])).toBe("build");
 });
+
+test("C5 the first follow-up can see an earlier request that was never answered", async () => {
+  const fixture = makeDispatchFixture();
+  fixture.bind("group-a", "天才小强", "Answer from evidence");
+  fixture.runtime.runStatus = "failed";
+  fixture.runtime.emptyFailedResult = true;
+  fixture.acceptMention(
+    "group-a",
+    "event-frozen",
+    "review.step: failed to freeze review patch，这个该从哪里查？",
+    "hejianan",
+  );
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  fixture.runtime.runStatus = "completed";
+  fixture.runtime.emptyFailedResult = false;
+  const followupId = fixture.acceptMention("group-a", "event-alive", "你现在活过来了吗？", "flymj");
+  await new Dispatcher(fixture.dependencies).tick(1_500);
+
+  const followup = fixture.runtime.calls.find((call) => call.correlationId === followupId);
+  const instructions = followup?.instructions.join("\n") ?? "";
+  expect(instructions).toContain("UNANSWERED_CONVERSATION_REQUESTS");
+  expect(instructions).toContain("hejianan");
+  expect(instructions).toContain("这个该从哪里查？");
+  expect(instructions).not.toContain("你现在活过来了吗？");
+});
+
+test("C6 a question that was already answered is not replayed as an open request", async () => {
+  const fixture = makeDispatchFixture();
+  fixture.bind("group-a", "天才小强", "Answer from evidence");
+  fixture.acceptMention("group-a", "event-asked", "你有哪些知识库？", "hejianan");
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  const followupId = fixture.acceptMention("group-a", "event-next", "再说说第二个", "flymj");
+  await new Dispatcher(fixture.dependencies).tick(1_500);
+
+  const followup = fixture.runtime.calls.find((call) => call.correlationId === followupId);
+  expect(followup?.instructions.join("\n")).not.toContain("UNANSWERED_CONVERSATION_REQUESTS");
+});
+
+test("C7 an unanswered request from the same sender is shown once the reply failed", async () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind("group-a", "天才小强", "Answer from evidence");
+  fixture.runtime.runStatus = "failed";
+  fixture.runtime.emptyFailedResult = true;
+  fixture.acceptMention("group-a", "event-first", "第一条问题", "flymj");
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+  fixture.runtime.runStatus = "completed";
+  fixture.runtime.emptyFailedResult = false;
+  const followupId = fixture.acceptMention("group-a", "event-second", "怎么不说话了？", "flymj");
+  await new Dispatcher(fixture.dependencies).tick(1_500);
+
+  const followup = fixture.runtime.calls.find((call) => call.correlationId === followupId);
+  expect(followup?.instructions.join("\n")).toContain("第一条问题");
+  expect(
+    fixture.workspaceManager.open(installation).listUnansweredRequestMessages({}),
+  ).toHaveLength(1);
+});

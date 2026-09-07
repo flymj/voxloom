@@ -59,8 +59,8 @@ test("two installations open physically separate owner-only workspace stores", (
 
   expect(firstStore.paths.root).not.toBe(secondStore.paths.root);
   expect(firstStore.paths.database).not.toBe(secondStore.paths.database);
-  expect(firstStore.identity()).toEqual({ ...first, schemaVersion: 17 });
-  expect(secondStore.identity()).toEqual({ ...second, schemaVersion: 17 });
+  expect(firstStore.identity()).toEqual({ ...first, schemaVersion: 18 });
+  expect(secondStore.identity()).toEqual({ ...second, schemaVersion: 18 });
   expect(firstStore.count("coding_task_message_effects")).toBe(0);
   expect(firstStore.count("coding_task_attempts")).toBe(0);
   expect(firstStore.count("coding_task_results")).toBe(0);
@@ -233,7 +233,7 @@ test("upgrades a version 14 event store to accept the intake aggregate without r
     result: { inboxId: "inbox-1" },
   });
 
-  expect(reopened.identity().schemaVersion).toBe(17);
+  expect(reopened.identity().schemaVersion).toBe(18);
   expect(reopened.domainEvents().readAfter(0, 10).map((event) => ({
     eventId: event.eventId,
     position: event.globalPosition,
@@ -250,7 +250,7 @@ test("upgrades a version 14 event store to accept the intake aggregate without r
 
   const database = new Database(databasePath, { strict: true });
   expect(database.query("SELECT schema_version FROM workspace_meta").get())
-    .toEqual({ schema_version: 17 });
+    .toEqual({ schema_version: 18 });
   database.close();
 });
 
@@ -293,6 +293,61 @@ test("incremental message cursor is exclusive and tie-breaks on message id", () 
     expect(
       store.listConversationMessagesSince({ recordedAt: 6, messageId: "\uffff" }),
     ).toEqual([]);
+  } finally {
+    store.close();
+  }
+});
+
+test("an inbound request stays unanswered until a reply is recorded", () => {
+  const root = fixtureRoot();
+  const store = WorkspaceStore.open({
+    workspacesDir: join(root, "workspaces"),
+    workspaceId: crypto.randomUUID(),
+    installationId: crypto.randomUUID(),
+  });
+  try {
+    store.retainInboundMessage({
+      inboxId: "inbox-pending",
+      messageType: "text",
+      actorId: "u1",
+      actorDisplayName: "何坚安",
+      text: "这个 patch 冻结失败该从哪里查？",
+      occurredAt: 100,
+      recordedAt: 100,
+      expectsReply: true,
+    });
+    store.retainInboundMessage({
+      inboxId: "inbox-quiet",
+      messageType: "text",
+      actorId: "u2",
+      actorDisplayName: "路人",
+      text: "今天下雨了",
+      occurredAt: 110,
+      recordedAt: 110,
+    });
+
+    expect(store.listUnansweredRequestMessages({})).toEqual([
+      {
+        messageId: expect.any(String),
+        inboxId: "inbox-pending",
+        actorDisplayName: "何坚安",
+        text: "这个 patch 冻结失败该从哪里查？",
+        occurredAt: 100,
+        recordedAt: 100,
+        replyState: "awaiting",
+      },
+    ]);
+    expect(store.listUnansweredRequestMessages({ notBefore: 101 })).toEqual([]);
+    expect(
+      store.listUnansweredRequestMessages({ excludeInboxId: "inbox-pending" }),
+    ).toEqual([]);
+
+    store.markInboundMessageReplyFailed("inbox-pending");
+    expect(store.listUnansweredRequestMessages({})[0]?.replyState).toBe("failed");
+
+    store.markInboundMessageReplied("inbox-pending");
+    expect(store.listUnansweredRequestMessages({})).toEqual([]);
+    expect(store.listRecentConversationMessages(10)).toHaveLength(2);
   } finally {
     store.close();
   }

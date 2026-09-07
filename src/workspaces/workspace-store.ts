@@ -44,7 +44,7 @@ import type { DomainEventEnvelope, EventProjector } from "../events/domain-event
 import { ensureIntakeProjectionSchema } from "../intake/intake-events.ts";
 import { ensureCodingTaskV2Schema } from "./coding-task-v2-schema.ts";
 
-export const WORKSPACE_SCHEMA_VERSION = 17;
+export const WORKSPACE_SCHEMA_VERSION = 18;
 export const MESSAGE_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
 const COUNTABLE_TABLES = new Set([
   "workspace_meta",
@@ -317,6 +317,8 @@ export interface StaticBundleRecord {
   active: boolean;
 }
 
+export type ConversationReplyState = "none" | "awaiting" | "answered" | "failed";
+
 export interface ConversationMessageRecord {
   messageId: string;
   retentionKey: string | null;
@@ -330,6 +332,16 @@ export interface ConversationMessageRecord {
   occurredAt: number;
   recordedAt: number;
   expiresAt: number;
+}
+
+export interface UnansweredRequestRecord {
+  messageId: string;
+  inboxId: string | null;
+  actorDisplayName: string;
+  text: string;
+  occurredAt: number;
+  recordedAt: number;
+  replyState: "awaiting" | "failed";
 }
 
 export interface DynamicKnowledgeCandidate {
@@ -439,6 +451,7 @@ interface ConversationMessageRow {
   occurred_at: number;
   recorded_at: number;
   expires_at: number;
+  reply_state?: ConversationReplyState;
 }
 
 interface CodingTaskRow {
@@ -693,7 +706,9 @@ export class WorkspaceStore {
             text TEXT NOT NULL,
             occurred_at INTEGER NOT NULL,
             recorded_at INTEGER NOT NULL,
-            expires_at INTEGER NOT NULL
+            expires_at INTEGER NOT NULL,
+            reply_state TEXT NOT NULL DEFAULT 'none'
+              CHECK(reply_state IN ('none','awaiting','answered','failed'))
           );
           CREATE UNIQUE INDEX IF NOT EXISTS idx_workspace_message_inbox
             ON conversation_messages(inbox_id) WHERE inbox_id IS NOT NULL;
@@ -952,7 +967,7 @@ export class WorkspaceStore {
           return;
         }
         if (
-          ![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
+          ![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
           existing.workspace_id !== workspaceId ||
           existing.installation_id !== installationId
         ) {
@@ -1233,6 +1248,23 @@ export class WorkspaceStore {
           if (existing.schema_version < 14) {
             upgradeCodingDeliveryTerminalStatus(database);
           }
+          if (existing.schema_version < 18) {
+            const messageColumns = database
+              .query("PRAGMA table_info(conversation_messages)")
+              .all() as Array<{ name: string }>;
+            if (!messageColumns.some((item) => item.name === "reply_state")) {
+              database.exec(`
+                ALTER TABLE conversation_messages
+                  ADD COLUMN reply_state TEXT NOT NULL DEFAULT 'none'
+                  CHECK(reply_state IN ('none','awaiting','answered','failed'))
+              `);
+            }
+            database.exec(`
+              CREATE INDEX IF NOT EXISTS idx_workspace_message_unanswered
+                ON conversation_messages(recorded_at)
+                WHERE direction='inbound' AND reply_state IN ('awaiting','failed');
+            `);
+          }
           if (existing.schema_version < 17) {
             const codingTasksSql = (database
               .query(
@@ -1427,6 +1459,13 @@ export class WorkspaceStore {
             .run(WORKSPACE_SCHEMA_VERSION, now);
         }
         ensureCodingTaskV2Schema(database, installationId, now);
+        // Created here because both a fresh database and a migrated one have
+        // reply_state by now; the base schema block runs before the ALTER.
+        database.exec(`
+          CREATE INDEX IF NOT EXISTS idx_workspace_message_unanswered
+            ON conversation_messages(recorded_at)
+            WHERE direction='inbound' AND reply_state IN ('awaiting','failed');
+        `);
         clearLegacyMigrationQuality(database);
       }).immediate();
       chmodSync(paths.database, 0o600);
@@ -1702,6 +1741,7 @@ export class WorkspaceStore {
     text: string;
     occurredAt: number;
     recordedAt: number;
+    expectsReply?: boolean;
   }): void {
     this.#retainMessage({
       ...input,
@@ -1709,6 +1749,7 @@ export class WorkspaceStore {
       retentionKey: `inbound:${input.inboxId}`,
       runtimeRunId: null,
       direction: "inbound",
+      replyState: input.expectsReply === true ? "awaiting" : "none",
     });
   }
 
@@ -1858,6 +1899,53 @@ export class WorkspaceStore {
       recordedAt: row.recorded_at,
       expiresAt: row.expires_at,
     }));
+  }
+
+  listUnansweredRequestMessages(input: {
+    limit?: number;
+    notBefore?: number;
+    excludeInboxId?: string;
+  } = {}): UnansweredRequestRecord[] {
+    this.#assertOpen();
+    const limit = input.limit ?? 8;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50) {
+      throw new Error("unanswered request limit must be between 1 and 50");
+    }
+    const notBefore = input.notBefore ?? 0;
+    if (!Number.isSafeInteger(notBefore) || notBefore < 0) {
+      throw new Error("unanswered request window is invalid");
+    }
+    return (
+      this.#database
+        .query(
+          `SELECT * FROM (
+             SELECT * FROM conversation_messages
+             WHERE direction='inbound'
+               AND reply_state IN ('awaiting','failed')
+               AND recorded_at>=?1
+               AND (?2='' OR inbox_id IS NULL OR inbox_id<>?2)
+             ORDER BY recorded_at DESC,message_id DESC
+             LIMIT ?3
+           ) ORDER BY recorded_at,message_id`,
+        )
+        .all(notBefore, input.excludeInboxId ?? "", limit) as ConversationMessageRow[]
+    ).map((row) => ({
+      messageId: row.message_id,
+      inboxId: row.inbox_id,
+      actorDisplayName: row.actor_display_name,
+      text: row.text,
+      occurredAt: row.occurred_at,
+      recordedAt: row.recorded_at,
+      replyState: row.reply_state === "failed" ? "failed" : "awaiting",
+    }));
+  }
+
+  markInboundMessageReplied(inboxId: string): void {
+    this.#setInboundReplyState(inboxId, "answered");
+  }
+
+  markInboundMessageReplyFailed(inboxId: string): void {
+    this.#setInboundReplyState(inboxId, "failed");
   }
 
   listRecentCodingContexts(limit = 8): ConversationMessageRecord[] {
@@ -4162,6 +4250,17 @@ export class WorkspaceStore {
     if (this.#closed) throw new Error("workspace store is closed");
   }
 
+  #setInboundReplyState(inboxId: string, state: ConversationReplyState): void {
+    this.#assertOpen();
+    if (inboxId.trim() === "") throw new Error("inbox id is required");
+    this.#database
+      .query(
+        `UPDATE conversation_messages SET reply_state=?
+         WHERE inbox_id=? AND direction='inbound'`,
+      )
+      .run(state, inboxId);
+  }
+
   #retainMessage(input: {
     messageId: string;
     retentionKey: string | null;
@@ -4174,6 +4273,7 @@ export class WorkspaceStore {
     text: string;
     occurredAt: number;
     recordedAt: number;
+    replyState?: ConversationReplyState;
   }): boolean {
     this.#assertOpen();
     if (
@@ -4193,8 +4293,8 @@ export class WorkspaceStore {
       .query(
         `INSERT INTO conversation_messages(
            message_id,retention_key,inbox_id,runtime_run_id,direction,message_type,
-           actor_id,actor_display_name,text,occurred_at,recorded_at,expires_at
-         ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+           actor_id,actor_display_name,text,occurred_at,recorded_at,expires_at,reply_state
+         ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
          ON CONFLICT DO NOTHING`,
       )
       .run(
@@ -4210,6 +4310,7 @@ export class WorkspaceStore {
         input.occurredAt,
         input.recordedAt,
         expiresAt,
+        input.replyState ?? "none",
       );
     return Number(changed.changes) === 1;
   }
