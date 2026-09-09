@@ -121,6 +121,7 @@ test("bridges model configuration to the runtime.config RPC face", async () => {
       provider_id: "demo",
       upstream_model: "one",
       api_format: "openai-responses",
+      capabilities: ["text_generation"],
     });
     expect(value.dispatches[4]!.params).toEqual({ provider_id: "demo", refresh: true });
   } finally {

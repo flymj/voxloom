@@ -82,6 +82,7 @@ test("routes model configuration reads and writes through the runtime dispatch",
         upstreamModel: "one",
         label: "Demo One",
         apiFormat: "openai-responses",
+        capabilities: ["text_generation", "tool_use"],
       }),
     },
   );
@@ -117,6 +118,7 @@ test("routes model configuration reads and writes through the runtime dispatch",
   expect(value.dispatches[2]!.params).toMatchObject({
     model_id: "demo:one",
     api_format: "openai-responses",
+    capabilities: ["text_generation", "tool_use"],
   });
 });
 

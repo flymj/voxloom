@@ -105,6 +105,7 @@ const modelUpsertSchema = z.object({
   upstreamModel: z.string().trim().min(1).max(500),
   label: z.string().trim().max(200).default(""),
   apiFormat: z.enum(["openai", "openai-responses", "anthropic"]).optional(),
+  capabilities: z.array(z.string().trim().min(1).max(64)).min(1).max(32).optional(),
 }).strict();
 const providerImportSchema = z.object({
   refresh: z.boolean().default(false),
@@ -576,6 +577,7 @@ async function routeRequest(
       upstreamModel: body.upstreamModel,
       label: body.label,
       ...(body.apiFormat ? { apiFormat: body.apiFormat } : {}),
+      ...(body.capabilities ? { capabilities: body.capabilities } : {}),
     }));
   }
   if (request.method === "GET" && path === "/api/admin/v1/qca/catalog") {
