@@ -21,6 +21,33 @@ const DEFAULT_TIMEOUT_MS = 30 * 60 * 1_000;
 const TERMINAL_GRACE_MS = 10_000;
 const MAX_PROMPT_BYTES = 256 * 1024;
 
+// Three-tier auto-escalation lanes. build writes; plan_read_only reads with
+// repository tools; unattended_read_only answers with no tools at all. The
+// Aerie CLI derives a session's access ceiling from its approval mode, so the
+// two read lanes use request_approval (no write checkpoints can fire on a
+// read-only coding run) while build keeps full_access.
+interface AerieLanePosture {
+  approvalMode: "full_access" | "request_approval";
+  accessMode: "read_only" | "controlled_write";
+  executionContract?: "unattended_read_only";
+}
+
+function lanePosture(input: CodingRuntimeTaskInput): AerieLanePosture {
+  const tier = input.executionTier ??
+    (input.requiresWrite === true ? "build" : "plan_read_only");
+  if (tier === "build") {
+    return { approvalMode: "full_access", accessMode: "controlled_write" };
+  }
+  if (tier === "unattended_read_only") {
+    return {
+      approvalMode: "request_approval",
+      accessMode: "read_only",
+      executionContract: "unattended_read_only",
+    };
+  }
+  return { approvalMode: "request_approval", accessMode: "read_only" };
+}
+
 export class AerieRetryableError extends Error {
   readonly code = "aerie_retryable";
 
@@ -50,6 +77,13 @@ function taskPrompt(input: CodingRuntimeTaskInput): string {
   const waitingReplies = input.attemptInputs?.filter((item) =>
     item.kind === "waiting_reply"
   ) ?? [];
+  const tier = input.executionTier ??
+    (input.requiresWrite === true ? "build" : "plan_read_only");
+  const authority = tier === "build"
+    ? "controlled write directly in the bound repository"
+    : tier === "unattended_read_only"
+      ? "no repository tools. Answer from general knowledge and the conversation only. If you cannot answer correctly without reading, searching, or verifying the bound repository, set needsRepository=true in your coding result instead of guessing"
+      : "repository read and analysis only. Do not wait for Plan approval; execute with the available read tools";
   const text = [
     "You are the coding executor for one VoxLoom task.",
     "Use only the repository provided as the process working directory.",
@@ -59,7 +93,7 @@ function taskPrompt(input: CodingRuntimeTaskInput): string {
     `Intention: ${intention}`,
     ...(briefSteps.length === 0 ? [] : ["Plan:", ...briefSteps.map((step, index) => `${index + 1}. ${step}`)]),
     `Deliverable: ${deliverables.length === 0 ? "a verified coding result and concise public summary" : deliverables.join("; ")}.`,
-    `Authority: ${input.requiresWrite === true ? "controlled write directly in the bound repository" : "repository read and analysis only. Do not wait for Plan approval; execute with the available tools"}.`,
+    `Authority: ${authority}.`,
     ...(references.length === 0
       ? []
       : [
@@ -180,10 +214,12 @@ export class AerieCodingRuntime implements CodingRuntimePort {
   async runCodingTask(input: CodingRuntimeTaskInput): Promise<CodingRuntimeTaskResult> {
     assertFrozenAttemptInput(input);
     return await this.#lease.run(this.#dataIdentity, async () => {
-      // VoxLoom has no Plan-approval host. Aerie CLI maps full_access to a
-      // write-eligible Build session (bash/git/write). Read-only stays a
-      // prompt/TaskSpec fence, not a missing checkpoint coordinator.
-      const approvalMode = "full_access";
+      // VoxLoom has no Plan-approval host. The build lane maps full_access to a
+      // write-eligible Build session; the two read lanes use request_approval so
+      // the Aerie CLI derives a read_only access ceiling (no write checkpoint can
+      // fire on a read-only coding run). The lane is decided at intake.
+      const posture = lanePosture(input);
+      const approvalMode = posture.approvalMode;
       const environment = { VIBE_CODING_RUNTIME_DATA_DIR: this.#dataDir };
       await this.#ensureKnowloomMcp(input.repositoryRoot);
       const timeoutMs = input.limits.max_wall_seconds === undefined
@@ -281,6 +317,10 @@ export class AerieCodingRuntime implements CodingRuntimePort {
           args: [
             "run", "--session", sessionId,
             "--approval-mode", approvalMode,
+            "--access-mode", posture.accessMode,
+            ...(posture.executionContract === undefined
+              ? []
+              : ["--execution-contract", posture.executionContract]),
             "--client-request-id", `voxloom:${input.correlationId}`,
             ...limitArgs,
             "--jsonl",

@@ -309,7 +309,7 @@ describe("Aerie coding Runtime adapter", () => {
 
   test("persists an isolated read session before submitting with the same authority", async () => {
     const process = new ScriptedProcess([
-      [sessionRecord()],
+      [sessionRecord("request_approval")],
       [acceptedRecord(), terminalRecord()],
     ]);
     let persistedSession = "";
@@ -334,11 +334,12 @@ describe("Aerie coding Runtime adapter", () => {
     expect(process.calls).toHaveLength(2);
     expect(process.calls[0]?.args).toEqual([
       "session", "create", "--model", "fixture:model",
-      "--approval-mode", "full_access", "--json",
+      "--approval-mode", "request_approval", "--json",
     ]);
     expect(process.calls[1]?.args).toEqual([
       "run", "--session", "session-1",
-      "--approval-mode", "full_access",
+      "--approval-mode", "request_approval",
+      "--access-mode", "read_only",
       "--client-request-id", "voxloom:task-1", "--jsonl",
     ]);
     expect(persistedSession).toBe("session-1");
@@ -362,7 +363,7 @@ describe("Aerie coding Runtime adapter", () => {
     const dataDir = join(root, "aerie-data");
     mkdirSync(repositoryRoot, { recursive: true });
     const process = new ScriptedProcess([
-      [sessionRecord()],
+      [sessionRecord("request_approval")],
       [acceptedRecord(), terminalRecord()],
     ]);
     const runtime = new AerieCodingRuntime({
@@ -412,7 +413,7 @@ describe("Aerie coding Runtime adapter", () => {
     const completedWithoutDelivery = terminalRecord();
     completedWithoutDelivery.data = {};
     const process = new ScriptedProcess([
-      [sessionRecord()],
+      [sessionRecord("request_approval")],
       [acceptedRecord(), completedWithoutDelivery],
     ]);
     const runtime = new AerieCodingRuntime({ process, dataIdentity: "identity-1", dataDir: "/aerie-data" });
@@ -427,7 +428,7 @@ describe("Aerie coding Runtime adapter", () => {
     const missingResult = terminalRecord();
     delete missingResult.codingResult;
     const process = new ScriptedProcess([
-      [sessionRecord()],
+      [sessionRecord("request_approval")],
       [acceptedRecord(), missingResult],
     ]);
     const runtime = new AerieCodingRuntime({ process, dataIdentity: "identity-1", dataDir: "/aerie-data" });
@@ -639,7 +640,7 @@ describe("Aerie coding Runtime adapter", () => {
   test("rejects replacement lineage on a normal fresh admission", async () => {
     const foreign = acceptedRecord();
     foreign.replacesRunId = "run-other";
-    const process = new ScriptedProcess([[sessionRecord()], [foreign]]);
+    const process = new ScriptedProcess([[sessionRecord("request_approval")], [foreign]]);
     let started = false;
     const runtime = new AerieCodingRuntime({ process, dataIdentity: "identity-1", dataDir: "/aerie-data" });
 

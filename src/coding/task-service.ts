@@ -13,6 +13,7 @@ import type {
 } from "../storage/registry.ts";
 import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import type {
+  CodingExecutionTier,
   CodingTaskBrief,
   CodingTaskDelegate,
   CodingTaskRecord,
@@ -55,6 +56,19 @@ const EXPLICIT_PRIOR_RESULT_REFERENCE =
   /(?:刚才|前面|前序|之前(?:的)?(?:结果|分析|任务|代码)|上一个(?:结果|任务)|上述(?:结果|分析)|基于(?:刚才|前面|前序|之前|上述)|\b(?:previous|prior|earlier|above|last)\s+(?:result|analysis|task|answer)\b)/iu;
 
 const DEFAULT_ACKNOWLEDGEMENT = "收到，任务已受理。";
+
+// Three-tier auto-escalation lane. requiresWrite decides build; when the task
+// is read-only, needsRepository separates the tool-bearing plan tier from the
+// tool-less unattended tier. needsRepository is undefined for legacy callers,
+// which conservatively keeps repository tools available.
+function resolveExecutionTier(input: {
+  requiresWrite: boolean;
+  needsRepository?: boolean | undefined;
+}): CodingExecutionTier {
+  if (input.requiresWrite) return "build";
+  if (input.needsRepository === false) return "unattended_read_only";
+  return "plan_read_only";
+}
 
 export interface CodingTaskSchedulePort {
   getCodingWorkspace?(codingWorkspaceId: string): CodingWorkspaceDefinition | null;
@@ -239,6 +253,7 @@ export class CodingTaskService {
     eventSourced?: boolean;
     completionDelivery?: CodingTaskRecord["completionDelivery"];
     requiresWrite?: boolean;
+    needsRepository?: boolean;
     referenceResultIds?: string[];
     scheduleClaim?: {
       owner: string;
@@ -308,6 +323,10 @@ export class CodingTaskService {
     const authoritySnapshot = {
       capabilities: ["coding"] as ["coding"],
       requiresWrite: input.requiresWrite ?? true,
+      executionTier: resolveExecutionTier({
+        requiresWrite: input.requiresWrite ?? true,
+        needsRepository: input.needsRepository,
+      }),
       limits: { ...agent.limits },
       toolCatalogDigest: sha256Text(
         canonicalJson([
@@ -526,6 +545,7 @@ export class CodingTaskService {
       // A remote delegate carries no repository, so nothing local is writable
       // and no local knowledge bundle reaches the remote environment.
       requiresWrite: false,
+      executionTier: "unattended_read_only" as CodingExecutionTier,
       limits: { ...agent.limits },
       // VoxLoom cannot enumerate a remote agent's tools, so the pin that
       // decides them is what the durable authority snapshot can honestly record.
@@ -660,6 +680,7 @@ export class CodingTaskService {
     workerId: string;
     leaseMs: number;
     requiresWrite?: boolean;
+    needsRepository?: boolean;
     referenceResultIds?: string[];
     admittedAt: number;
   }): CodingTaskAdmissionResult {
@@ -682,6 +703,9 @@ export class CodingTaskService {
         ? "source_stream_pending"
         : "proactive_required",
       requiresWrite: input.requiresWrite ?? true,
+      ...(input.needsRepository === undefined
+        ? {}
+        : { needsRepository: input.needsRepository }),
       ...(input.referenceResultIds === undefined
         ? {}
         : { referenceResultIds: input.referenceResultIds }),

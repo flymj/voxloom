@@ -73,6 +73,10 @@ const codingTaskDecisionV2Schema = z
     route: z.literal("coding_task"),
     confidence: z.number().min(0).max(1),
     requiresWrite: z.boolean(),
+    // True when answering needs the bound repository (read/grep/lsp). False
+    // selects the tool-less unattended_read_only tier. Omitted is treated as
+    // true so an old prompt never silently loses repository access.
+    needsRepository: z.boolean().optional(),
     brief: codingTaskBriefV2Schema,
     source: z.literal("model"),
   })

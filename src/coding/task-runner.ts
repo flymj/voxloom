@@ -282,6 +282,7 @@ export class TaskRunner implements CodingTaskExecutor {
       taskBrief: task.taskBrief,
       limits: runtimeLimits(task),
       requiresWrite: task.authoritySnapshot.requiresWrite,
+      executionTier: task.authoritySnapshot.executionTier,
       attemptId: attempt.attemptId,
       taskSpec: spec,
       taskSpecDigest: spec.specDigest,

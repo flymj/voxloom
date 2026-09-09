@@ -55,9 +55,18 @@ export interface CodingPublicProjection {
   resumable: boolean;
 }
 
+export type CodingExecutionTier =
+  | "unattended_read_only"
+  | "plan_read_only"
+  | "build";
+
 export interface CodingTaskAuthoritySnapshot {
   capabilities: ["coding"];
   requiresWrite: boolean;
+  // Three-tier auto-escalation lane decided at intake. build writes; the two
+  // read tiers differ only in whether the Run gets repository tools. Optional
+  // because persisted records predate it; consumers fall back to requiresWrite.
+  executionTier?: CodingExecutionTier;
   limits: AgentLimits;
   toolCatalogDigest: string;
   knowledgeRevisions: Array<{

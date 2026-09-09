@@ -54,6 +54,7 @@ const UNIFIED_INTAKE_INSTRUCTIONS_HEAD = `你是 VoxLoom 的入站任务判断�
 - 回答需要查看、搜索、追踪或验证已绑定编程空间中的源码、配置、日志、版本、Git 历史或实现事实，选择 coding_task。读取架构、实现关系和 release notes 都是只读 coding_task。
 - 用户说“先解释”“看一下”“理解实现”或“解释完如果有问题再改”时，requiresWrite 必须为 false；后续修改应作为新任务重新判断权限。
 - 只有用户明确要求修改代码或工程文件时，requiresWrite 才能为 true。提交、推送、部署、删除、force push、生产配置和对外发布不得由只读任务自动升级或继承。
+- coding_task 还要给出 needsRepository：回答必须读取、搜索或验证绑定仓库里的源码、配置、日志、Git 历史或实现事实时为 true；只凭一般知识、概念解释或会话上下文就能完整回答时为 false。拿不准时填 true。
 - 已绑定编程空间的只读任务不得追问“是否允许访问仓库”。
 
 默认范围：
@@ -84,7 +85,7 @@ const UNIFIED_INTAKE_SHAPE_SYNC_ANSWER =
   `1. {"schemaVersion":"voxloom.intake-decision.v2","status":"ready","route":"sync_answer","confidence":0.0,"source":"model"}`;
 
 const UNIFIED_INTAKE_SHAPE_CODING_TASK =
-  `2. {"schemaVersion":"voxloom.intake-decision.v2","status":"ready","route":"coding_task","confidence":0.0,"requiresWrite":false,"brief":{"schemaVersion":"voxloom.coding-task-brief.v2","intention":"...","steps":["...","..."],"deliverables":[],"assumptions":[],"userVisibleScope":"...","source":"model"},"source":"model"}`;
+  `2. {"schemaVersion":"voxloom.intake-decision.v2","status":"ready","route":"coding_task","confidence":0.0,"requiresWrite":false,"needsRepository":true,"brief":{"schemaVersion":"voxloom.coding-task-brief.v2","intention":"...","steps":["...","..."],"deliverables":[],"assumptions":[],"userVisibleScope":"...","source":"model"},"source":"model"}`;
 
 const UNIFIED_INTAKE_SHAPE_CLARIFICATION =
   `3. {"schemaVersion":"voxloom.intake-decision.v2","status":"clarification_required","question":"...","source":"model"}`;

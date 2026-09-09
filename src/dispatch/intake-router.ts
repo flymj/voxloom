@@ -415,6 +415,10 @@ export class IntakeRouter {
       workerId: this.worker.workerId,
       leaseMs: this.worker.leaseMs,
       requiresWrite,
+      ...(decision.schemaVersion === "voxloom.intake-decision.v2" &&
+        decision.needsRepository !== undefined
+        ? { needsRepository: decision.needsRepository }
+        : {}),
       ...(referenceResultIds.length === 0 ? {} : { referenceResultIds }),
       admittedAt: now,
     });

@@ -1,5 +1,5 @@
 import type { IntegrableCodingChild } from "../coding/integration-coordinator.ts";
-import type { CodingTaskBrief } from "../coding/task-model.ts";
+import type { CodingExecutionTier, CodingTaskBrief } from "../coding/task-model.ts";
 import type {
   CodingAttemptInput,
   CodingTaskSpec,
@@ -32,6 +32,9 @@ export interface CodingRuntimeTaskInput {
   taskBrief?: CodingTaskBrief;
   limits: CodingRuntimeLimits;
   requiresWrite?: boolean;
+  // Three-tier lane decided at intake. Drives the Aerie access-mode and
+  // execution-contract flags. Undefined keeps the legacy requiresWrite mapping.
+  executionTier?: CodingExecutionTier | undefined;
   knowloomKbs?: readonly string[];
   attemptId?: string;
   taskSpec?: CodingTaskSpec;
