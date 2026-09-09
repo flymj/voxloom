@@ -1,5 +1,13 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
 import { AERIE_CODING_PACK_ASSETS } from "./coding-pack-assets.ts";
@@ -96,4 +104,18 @@ export function materializeRuntimePack(root: string): void {
   } catch {
     // Older data dirs may already be a pack parent without a root manifest.
   }
+}
+
+let processPackRoot: string | null = null;
+
+export function processRuntimePackRoot(): string {
+  if (processPackRoot === null) {
+    const root = mkdtempSync(join(tmpdir(), "voxloom-runtime-pack-"));
+    materializeRuntimePack(root);
+    processPackRoot = root;
+    process.once("exit", () => {
+      rmSync(root, { recursive: true, force: true });
+    });
+  }
+  return processPackRoot;
 }

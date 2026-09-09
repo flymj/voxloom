@@ -30,7 +30,11 @@ import {
   type KnowledgeObservation,
 } from "../knowledge/conversation-observer.ts";
 import type { RuntimeSessionRecord } from "../storage/registry.ts";
-import { ASSISTANT_PACK_DIR, materializeRuntimePack } from "./pack.ts";
+import {
+  ASSISTANT_PACK_DIR,
+  materializeRuntimePack,
+  processRuntimePackRoot,
+} from "./pack.ts";
 import type {
   CodingRuntimeChild,
   CodingRuntimeLimits,
@@ -451,8 +455,11 @@ export class RuntimeHost implements CodingRuntimePort {
     // Coding requires exactly one trusted Task Pack. Conversation keeps the
     // VoxLoom assistant pack; the compiled binary still materializes the
     // embedded Aerie coding pack beside it for in-process coding delivery.
+    // The upgraded Runtime caches activation resolution per process, so the
+    // published pack root must outlive every host in the process; a per-data
+    // dir root deleted by a later test would poison the shared cache.
     process.env[PACK_ROOTS_ENV] = join(
-      options.paths.runtimePackDir,
+      processRuntimePackRoot(),
       ASSISTANT_PACK_DIR,
     );
     activeHost = true;
