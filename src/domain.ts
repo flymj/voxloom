@@ -227,6 +227,42 @@ export interface ChannelConnection {
   reactionEmoji: string | null;
 }
 
+export function normalizePzoneBaseUrl(value: string): string {
+  const trimmed = value.trim();
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    throw new Error("PZone base URL must be an HTTP(S) URL without userinfo, query, or fragment");
+  }
+  if (
+    (url.protocol !== "http:" && url.protocol !== "https:") ||
+    url.username !== "" || url.password !== "" ||
+    /^https?:\/\/[^/?#]*@/i.test(trimmed) ||
+    trimmed.includes("?") || trimmed.includes("#")
+  ) {
+    throw new Error("PZone base URL must be an HTTP(S) URL without userinfo, query, or fragment");
+  }
+  return url.href.replace(/\/+$/, "");
+}
+
+export function channelConnectionIdentity(
+  input: Pick<ChannelConnection, "provider" | "clientId" | "robotCode">,
+): string {
+  return input.provider === "pzone"
+    ? JSON.stringify(["pzone", normalizePzoneBaseUrl(input.clientId), input.robotCode.trim()])
+    : JSON.stringify(["clientId", input.clientId]);
+}
+
+export function pzoneCursorScope(
+  baseUrl: string,
+  botHandle: string,
+  scope: "events" | "feed",
+): string {
+  // Credentials may rotate without changing the logical event stream.
+  return JSON.stringify(["pzone", normalizePzoneBaseUrl(baseUrl), botHandle.trim(), scope]);
+}
+
 export interface DiscoveredConversation {
   provider: Provider;
   connectionId: string;

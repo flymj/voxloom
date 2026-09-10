@@ -13,7 +13,13 @@ import type {
   StreamUpdate,
 } from "../contracts.ts";
 import { ChannelReactionError, ChannelSendError } from "../contracts.ts";
-import type { ChannelConnection, OutboundMessage } from "../../domain.ts";
+import {
+  channelConnectionIdentity,
+  normalizePzoneBaseUrl,
+  pzoneCursorScope,
+  type ChannelConnection,
+  type OutboundMessage,
+} from "../../domain.ts";
 import type { CredentialStore } from "../../secrets/credential-store.ts";
 import {
   PzoneApiError,
@@ -68,6 +74,8 @@ interface ConnectionState {
   connection: ChannelConnection;
   client: PzoneBotClientPort;
   botHandle: string;
+  eventCursorScope: string;
+  feedCursorScope: string;
   eventCursor: number;
   feedCursor: number;
   stopped: boolean;
@@ -105,6 +113,14 @@ function presentationText(input: FinalizedSend): string {
   const presentation = input.presentation;
   if (presentation.kind === "text") return presentation.text;
   return `${presentation.title}\n\n${presentation.body}`;
+}
+
+function replyParentId(target: MessageTarget): string {
+  // Proactive messages have no inbound provider post. Reply to the existing
+  // thread root, retaining the local delivery identity only for idempotency.
+  return target.replyToMessageId === null
+    ? target.conversationId
+    : target.replyToMessageId ?? target.inboundTransportEventId;
 }
 
 // Polls the PZone bot gateway: directed events drive invitations while the
@@ -148,18 +164,13 @@ export class PzoneAdapter implements ChannelAdapter {
         `PZone connection ${connection.connectionId} is already connected`,
       );
     }
+    const baseUrl = normalizePzoneBaseUrl(connection.clientId);
     for (const state of this.#connections.values()) {
-      if (state.connection.clientId === connection.clientId) {
+      if (channelConnectionIdentity(state.connection) === channelConnectionIdentity(connection)) {
         throw new Error(
-          `PZone base URL ${connection.clientId} already has a live client`,
+          `PZone bot ${connection.robotCode} already has a live client at ${baseUrl}`,
         );
       }
-    }
-    const baseUrl = connection.clientId.trim();
-    if (!/^https?:\/\//.test(baseUrl)) {
-      throw new Error(
-        `PZone connection ${connection.connectionId} needs an http(s) base URL in clientId`,
-      );
     }
     const credential = this.#credentials.getDingTalkSecret(connection.secretRef);
     if (credential.generation !== connection.secretGeneration) {
@@ -173,18 +184,22 @@ export class PzoneAdapter implements ChannelAdapter {
         `PZone connection ${connection.connectionId} needs the bot handle in robotCode`,
       );
     }
+    const eventCursorScope = pzoneCursorScope(baseUrl, botHandle, EVENT_CURSOR_SCOPE);
+    const feedCursorScope = pzoneCursorScope(baseUrl, botHandle, FEED_CURSOR_SCOPE);
     this.#setHealth(connection.connectionId, "connecting", "");
     const state: ConnectionState = {
       connection,
       client: this.#clientFactory({ baseUrl, token: credential.value }),
       botHandle,
+      eventCursorScope,
+      feedCursorScope,
       eventCursor: this.#cursors.getChannelCursor(
         connection.connectionId,
-        EVENT_CURSOR_SCOPE,
+        eventCursorScope,
       ) ?? 0,
       feedCursor: this.#cursors.getChannelCursor(
         connection.connectionId,
-        FEED_CURSOR_SCOPE,
+        feedCursorScope,
       ) ?? 0,
       stopped: false,
       waitTimer: null,
@@ -254,7 +269,7 @@ export class PzoneAdapter implements ChannelAdapter {
         state.eventCursor = event.sequence;
         this.#cursors.setChannelCursor(
           connectionId,
-          EVENT_CURSOR_SCOPE,
+          state.eventCursorScope,
           event.sequence,
         );
       }
@@ -274,7 +289,7 @@ export class PzoneAdapter implements ChannelAdapter {
       }
       if (page.nextCursor !== state.feedCursor) {
         state.feedCursor = page.nextCursor;
-        this.#cursors.setChannelCursor(connectionId, FEED_CURSOR_SCOPE, page.nextCursor);
+        this.#cursors.setChannelCursor(connectionId, state.feedCursorScope, page.nextCursor);
       }
       if (!page.hasMore) return;
     }
@@ -327,7 +342,7 @@ export class PzoneAdapter implements ChannelAdapter {
     try {
       result = await state.client.reply({
         rootId: input.target.conversationId,
-        parentId: input.target.inboundTransportEventId,
+        parentId: replyParentId(input.target),
         body: input.content,
         streaming: true,
         idempotencyKey: input.streamId,
@@ -384,7 +399,7 @@ export class PzoneAdapter implements ChannelAdapter {
 
   async sendFinalized(input: FinalizedSend): Promise<SendReceipt> {
     return await this.#reply(
-      input.target,
+      { ...input.target, replyToMessageId: input.replyToMessageId },
       presentationText(input),
       input.idempotencyKey,
     );
@@ -399,7 +414,7 @@ export class PzoneAdapter implements ChannelAdapter {
     try {
       const result = await state.client.reply({
         rootId: target.conversationId,
-        parentId: target.inboundTransportEventId,
+        parentId: replyParentId(target),
         body,
         streaming: false,
         idempotencyKey,

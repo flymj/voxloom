@@ -513,7 +513,10 @@ export class Dispatcher {
           event.conversationKind === "direct"
             ? DIRECT_UNAVAILABLE_HINT
             : SETUP_HINT;
+        // PZone observes the whole plaza, not just conversations inviting the
+        // bot. Discover quiet threads without publishing setup hints to them.
         if (
+          !(event.provider === "pzone" && !event.mentioned) &&
           this.#registry.claimSetupHint(
             event.provider,
             event.connectionId,

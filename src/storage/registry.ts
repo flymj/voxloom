@@ -5,8 +5,11 @@ import { dirname, isAbsolute, join } from "node:path";
 
 import {
   agentCreateSchema,
+  channelConnectionIdentity,
   channelEventSchema,
   dreamTimeOverrideSchema,
+  normalizePzoneBaseUrl,
+  pzoneCursorScope,
   type AgentCreateInput,
   type AgentDefinition,
   type CardState,
@@ -42,7 +45,7 @@ import {
   type WorkspacePoolCreate,
 } from "../automation/model.ts";
 
-export const REGISTRY_SCHEMA_VERSION = 30;
+export const REGISTRY_SCHEMA_VERSION = 31;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS schema_meta(
@@ -186,7 +189,7 @@ CREATE TABLE IF NOT EXISTS connections(
   connection_id TEXT PRIMARY KEY,
   provider TEXT NOT NULL CHECK(provider IN ('dingtalk','feishu','workbench','pzone')),
   display_name TEXT NOT NULL,
-  client_id TEXT NOT NULL UNIQUE,
+  client_id TEXT NOT NULL,
   robot_code TEXT NOT NULL,
   secret_ref TEXT NOT NULL,
   secret_generation INTEGER NOT NULL,
@@ -1918,10 +1921,92 @@ export class Registry {
           `);
           current = 30;
         }
+        if (current === 30) {
+          // A gateway hosts multiple PZone bots. Rebuild without the global
+          // client_id constraint before canonicalizing existing bot identities.
+          db.exec(`
+            ALTER TABLE connections RENAME TO connections_v30;
+            CREATE TABLE connections(
+              connection_id TEXT PRIMARY KEY,
+              provider TEXT NOT NULL CHECK(provider IN ('dingtalk','feishu','workbench','pzone')),
+              display_name TEXT NOT NULL,
+              client_id TEXT NOT NULL,
+              robot_code TEXT NOT NULL,
+              secret_ref TEXT NOT NULL,
+              secret_generation INTEGER NOT NULL,
+              enabled INTEGER NOT NULL,
+              revision INTEGER NOT NULL,
+              health TEXT NOT NULL DEFAULT 'stopped',
+              health_detail TEXT NOT NULL DEFAULT '',
+              default_agent_id TEXT,
+              streaming_card_template_id TEXT,
+              coding_card_template_id TEXT,
+              streaming_card_content_key TEXT NOT NULL DEFAULT 'content',
+              reaction_emotion_id TEXT,
+              reaction_background_id TEXT,
+              reaction_emoji TEXT,
+              updated_at INTEGER NOT NULL
+            );
+            INSERT INTO connections(
+              connection_id,provider,display_name,client_id,robot_code,
+              secret_ref,secret_generation,enabled,revision,health,
+              health_detail,default_agent_id,streaming_card_template_id,
+              coding_card_template_id,streaming_card_content_key,
+              reaction_emotion_id,reaction_background_id,reaction_emoji,updated_at
+            )
+            SELECT connection_id,provider,display_name,client_id,robot_code,
+                   secret_ref,secret_generation,enabled,revision,health,
+                   health_detail,default_agent_id,streaming_card_template_id,
+                   coding_card_template_id,streaming_card_content_key,
+                   reaction_emotion_id,reaction_background_id,reaction_emoji,updated_at
+            FROM connections_v30;
+            DROP TABLE connections_v30;
+          `);
+          const pzoneConnections = db.query(
+            "SELECT connection_id,client_id,robot_code FROM connections WHERE provider='pzone'",
+          ).all() as Array<{ connection_id: string; client_id: string; robot_code: string }>;
+          const identities = new Set<string>();
+          for (const connection of pzoneConnections) {
+            const clientId = normalizePzoneBaseUrl(connection.client_id);
+            const robotCode = connection.robot_code.trim();
+            const identity = channelConnectionIdentity({ provider: "pzone", clientId, robotCode });
+            if (identities.has(identity)) {
+              throw new Error("Duplicate PZone bot identity prevents registry migration; resolve gateway URL aliases first");
+            }
+            identities.add(identity);
+            db.query(`
+              UPDATE connections SET client_id=?,robot_code=?,
+                streaming_card_template_id=CASE
+                  WHEN streaming_card_template_id IS NULL OR trim(streaming_card_template_id)=''
+                  THEN 'pzone-stream' ELSE streaming_card_template_id END
+              WHERE connection_id=?
+            `).run(clientId, robotCode, connection.connection_id);
+            for (const scope of ["events", "feed"] as const) {
+              db.query(`
+                INSERT INTO channel_cursors(connection_id,scope,value,updated_at)
+                SELECT connection_id,?,value,updated_at FROM channel_cursors
+                WHERE connection_id=? AND scope=?
+                ON CONFLICT(connection_id,scope) DO UPDATE SET
+                  value=MAX(channel_cursors.value,excluded.value),
+                  updated_at=MAX(channel_cursors.updated_at,excluded.updated_at)
+              `).run(pzoneCursorScope(clientId, robotCode, scope), connection.connection_id, scope);
+              db.query("DELETE FROM channel_cursors WHERE connection_id=? AND scope=?")
+                .run(connection.connection_id, scope);
+            }
+          }
+          current = 31;
+        }
         if (current !== version.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
         }
       }
+      // Install only after old connections have been rebuilt and normalized.
+      db.exec(`
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_connections_client_id
+          ON connections(client_id) WHERE provider!='pzone';
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_connections_pzone_identity
+          ON connections(client_id,robot_code) WHERE provider='pzone';
+      `);
     }).exclusive();
     return new Registry(db);
   }
@@ -2967,6 +3052,24 @@ export class Registry {
       .filter((lease) => input.jobId == null || lease.jobId === input.jobId);
   }
 
+  private assertConnectionIdentityAvailable(
+    input: Pick<ChannelConnection, "provider" | "clientId" | "robotCode">,
+    exceptConnectionId?: string,
+  ): void {
+    const identity = channelConnectionIdentity(input);
+    if (this.listConnections().some((item) =>
+      item.connectionId !== exceptConnectionId && channelConnectionIdentity(item) === identity
+    )) {
+      throw new Error(input.provider === "pzone"
+        ? "PZone bot handle already exists for this gateway"
+        : input.provider === "feishu"
+        ? "Feishu App ID already exists"
+        : input.provider === "workbench"
+        ? "Workbench client ID already exists"
+        : "DingTalk ClientID already exists");
+    }
+  }
+
   createConnection(input: {
     connectionId?: string;
     provider?: Provider;
@@ -2982,6 +3085,8 @@ export class Registry {
         typeof value === "string" ? value.trim() : value,
       ]),
     ) as typeof input;
+    const provider: Provider = values.provider ?? "dingtalk";
+    if (provider === "pzone") values.clientId = normalizePzoneBaseUrl(values.clientId);
     if (
       !values.displayName ||
       !values.clientId ||
@@ -2990,16 +3095,17 @@ export class Registry {
       !Number.isInteger(values.secretGeneration) ||
       values.secretGeneration < 1
     ) {
-      throw new Error("invalid DingTalk connection");
+      throw new Error(provider === "pzone" ? "invalid PZone connection (bot handle and credentials are required)" : "invalid DingTalk connection");
     }
-    const provider: Provider = values.provider ?? "dingtalk";
-    // Feishu connections stream through CardKit out of the box (the template
-    // is server-side JSON, not a tenant-configured id) and mark "thinking"
-    // with the Typing emoji_type; DingTalk keeps its explicit template setup.
+    this.assertConnectionIdentityAvailable({ ...values, provider });
+    // Only DingTalk needs a tenant-configured streaming template; the other
+    // providers use their built-in presentation implementations.
     const streamingCardTemplateId = provider === "feishu"
       ? "cardkit"
       : provider === "workbench"
       ? "workbench-stream"
+      : provider === "pzone"
+      ? "pzone-stream"
       : null;
     const reactionEmoji = provider === "feishu"
       ? "Typing"
@@ -3072,10 +3178,11 @@ export class Registry {
   ): ChannelConnection {
     return this.db.transaction(() => {
       const defaultAgentId = configuration.defaultAgentId?.trim() || null;
-      const templateId = configuration.streamingCardTemplateId?.trim() || null;
       const contentKey = configuration.streamingCardContentKey.trim();
       const current = this.getConnection(connectionId);
       if (current === null) throw new Error(`connection ${connectionId} not found`);
+      const templateId = configuration.streamingCardTemplateId?.trim() ||
+        (current.provider === "pzone" ? "pzone-stream" : null);
       const codingTemplateId = configuration.codingCardTemplateId === undefined
         ? current.codingCardTemplateId
         : configuration.codingCardTemplateId?.trim() || null;
@@ -3083,10 +3190,10 @@ export class Registry {
         configuration.displayName === undefined
           ? current.displayName
           : configuration.displayName.trim();
-      const clientId =
-        configuration.clientId === undefined
-          ? current.clientId
-          : configuration.clientId.trim();
+      const rawClientId = configuration.clientId ?? current.clientId;
+      const clientId = current.provider === "pzone"
+        ? normalizePzoneBaseUrl(rawClientId)
+        : rawClientId.trim();
       const reactionEmoji =
         configuration.reactionEmoji === undefined
           ? current.reactionEmoji
@@ -3103,18 +3210,12 @@ export class Registry {
         throw new Error("invalid DingTalk connection name");
       }
       if (clientId === "" || clientId.length > 500) {
-        throw new Error("invalid DingTalk ClientID");
-      }
-      if (
-        this.listConnections().some((item) =>
-          item.clientId === clientId && item.connectionId !== connectionId
-        )
-      ) {
-        throw new Error("DingTalk ClientID already exists");
+        throw new Error(current.provider === "pzone" ? "invalid PZone base URL" : "invalid DingTalk ClientID");
       }
       if (robotCode === "" || robotCode.length > 500) {
-        throw new Error("invalid DingTalk robot code");
+        throw new Error(current.provider === "pzone" ? "invalid PZone bot handle" : "invalid DingTalk robot code");
       }
+      this.assertConnectionIdentityAvailable({ ...current, clientId, robotCode }, connectionId);
       if (
         !Number.isInteger(secretGeneration) ||
         secretGeneration < 1

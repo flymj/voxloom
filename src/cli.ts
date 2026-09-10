@@ -76,7 +76,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] config show|set [--knowloom-mcp-url URL] [--max-concurrent-inbox N] [--json]
   voxloom [--data-dir PATH] provider list|upsert|delete|discover|import [options] [--json]
   voxloom [--data-dir PATH] model list|upsert|delete|test [options] [--json]
-  voxloom [--data-dir PATH] channel add --name NAME [--provider dingtalk|feishu|workbench] [--client-id ID] [--robot-code CODE] [--json]
+  voxloom [--data-dir PATH] channel add --name NAME [--provider dingtalk|feishu|workbench|pzone] [--client-id ID] [--robot-code CODE] [--json]
   voxloom [--data-dir PATH] channel list|show|enable|disable|status [options] [--json]
   voxloom [--data-dir PATH] channel configure --connection ID [--name NAME] [--client-id ID] [--robot-code CODE] [--streaming-card-template-id ID] [--coding-card-template-id ID] [--streaming-card-content-key KEY] [--reaction-emoji EMOJI] --expected-revision N [--json]
   voxloom [--data-dir PATH] channel rotate-secret --connection ID --expected-revision N [--json]

@@ -107,6 +107,7 @@ export class AnnouncementScheduler {
         senderId: target.senderId,
         inboundTransportEventId:
           `announcement:${announcement.announcementId}:${target.targetId}`,
+        replyToMessageId: null,
       }, {
         format: "markdown",
         text: announcement.body,

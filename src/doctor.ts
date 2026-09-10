@@ -29,7 +29,7 @@ import type {
 } from "./channels/contracts.ts";
 import { resolvePaths, type VoxLoomPaths } from "./config/paths.ts";
 import { Dispatcher, conversationSessionScopeId } from "./dispatch/dispatcher.ts";
-import type { OutboundMessage } from "./domain.ts";
+import { channelConnectionIdentity, type OutboundMessage } from "./domain.ts";
 import type { DomainEventEnvelope } from "./events/domain-event.ts";
 import { CodingTaskService } from "./coding/task-service.ts";
 import { canonicalDigest } from "./coding/canonical-digest.ts";
@@ -776,15 +776,22 @@ function collectConnectionReadiness(
   const issues: string[] = [];
   const connections = registry.listConnections();
   const enabledConnections = connections.filter((item) => item.enabled);
-  const seenClientIds = new Set<string>();
-  const duplicateClientIds = [...new Set(
+  const seenIdentities = new Set<string>();
+  const duplicateIdentities = [...new Set(
     connections.flatMap((connection) => {
-      if (seenClientIds.has(connection.clientId)) return [connection.clientId];
-      seenClientIds.add(connection.clientId);
+      let identity: string;
+      try {
+        identity = channelConnectionIdentity(connection);
+      } catch {
+        issues.push(`invalid PZone base URL for connection ${connection.connectionId}`);
+        return [];
+      }
+      if (seenIdentities.has(identity)) return [identity];
+      seenIdentities.add(identity);
       return [];
     }),
   )];
-  if (duplicateClientIds.length > 0) issues.push("duplicate DingTalk ClientIDs");
+  if (duplicateIdentities.length > 0) issues.push("duplicate channel connection identities");
   const redactionValues = connections.flatMap((connection) => [
     connection.clientId,
     connection.robotCode,
@@ -808,7 +815,7 @@ function collectConnectionReadiness(
         );
       }
     }
-    if (connection.streamingCardTemplateId === null) {
+    if (connection.provider !== "pzone" && connection.streamingCardTemplateId === null) {
       issues.push(
         `streaming card template is not configured for connection ${connection.connectionId}`,
       );
@@ -816,7 +823,7 @@ function collectConnectionReadiness(
   }
   return {
     ok: issues.length === 0,
-    duplicateClientIdCount: duplicateClientIds.length,
+    duplicateClientIdCount: duplicateIdentities.length,
     enabledConnections: enabledConnections.length,
     issues,
     redactionValues,

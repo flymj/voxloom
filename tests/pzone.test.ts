@@ -25,8 +25,12 @@ import {
   normalizePzoneFeedEntry,
   pzoneMentionsHandle,
 } from "../src/channels/pzone/payload.ts";
-import type { ChannelConnection, ChannelEvent } from "../src/domain.ts";
+import { pzoneCursorScope, type ChannelConnection, type ChannelEvent } from "../src/domain.ts";
 import { Registry } from "../src/storage/registry.ts";
+import { Dispatcher } from "../src/dispatch/dispatcher.ts";
+import { AnnouncementScheduler } from "../src/announcements/scheduler.ts";
+import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
+import { FakeRuntime } from "./helpers/dispatch-fixture.ts";
 
 const RECEIVED_AT = 1_789_100_000_000;
 
@@ -404,7 +408,7 @@ test("adapter accepts directed mentions and persists the event cursor", async ()
   expect(accepted).toHaveLength(1);
   expect(accepted[0]!.mentioned).toBe(true);
   expect(state.backlogCursors).toEqual([0]);
-  expect(cursors.getChannelCursor("conn-pzone-1", "events")).toBe(12);
+  expect(cursors.getChannelCursor("conn-pzone-1", pzoneCursorScope(connection().clientId, "scout", "events"))).toBe(12);
   await adapter.pollOnce("conn-pzone-1");
   expect(state.backlogCursors).toEqual([0, 12]);
   await adapter.disconnect("conn-pzone-1");
@@ -421,8 +425,8 @@ test("adapter resumes both cursors from durable storage", async () => {
     seen: [],
   };
   const cursors = new MemoryCursors();
-  cursors.seed("conn-pzone-1", "events", 7);
-  cursors.seed("conn-pzone-1", "feed", 3);
+  cursors.seed("conn-pzone-1", pzoneCursorScope(connection().clientId, "scout", "events"), 7);
+  cursors.seed("conn-pzone-1", pzoneCursorScope(connection().clientId, "scout", "feed"), 3);
   const { adapter } = adapterWith(state, { cursors });
   await adapter.connect(connection());
   await adapter.pollOnce("conn-pzone-1");
@@ -498,7 +502,7 @@ test("the bot's own feed posts are observation noise", async () => {
   await adapter.connect(connection());
   await adapter.pollOnce("conn-pzone-1");
   expect(accepted).toHaveLength(0);
-  expect(cursors.getChannelCursor("conn-pzone-1", "feed")).toBe(5);
+  expect(cursors.getChannelCursor("conn-pzone-1", pzoneCursorScope(connection().clientId, "scout", "feed"))).toBe(5);
   await adapter.disconnect("conn-pzone-1");
 });
 
@@ -804,7 +808,7 @@ test("schema v29 databases upgrade with their connections intact", () => {
     `);
     legacy.close();
     const registry = Registry.open(dbPath);
-    expect(registry.schemaVersion()).toBe(30);
+    expect(registry.schemaVersion()).toBe(31);
     expect(registry.getConnection("conn-old")?.provider).toBe("dingtalk");
     registry.createConnection({
       connectionId: "conn-new",
@@ -877,4 +881,237 @@ test("the router fans pzone connections out to the pzone adapter", async () => {
   expect(accepted).toHaveLength(1);
   expect(router.health("conn-pzone-1").state).toBe("ready");
   await router.disconnect("conn-pzone-1");
+});
+
+function emptyClientState(): FakeClientState {
+  return {
+    backlogPages: [], feedPages: [], backlogCursors: [], feedCursors: [],
+    replies: [], streams: [], seen: [],
+  };
+}
+
+async function dispatchFixture() {
+  const dir = mkdtempSync(join(tmpdir(), "voxloom-pzone-dispatch-"));
+  const registry = Registry.open(join(dir, "registry.db"));
+  const workspaces = new WorkspaceManager(join(dir, "workspaces"));
+  const registered = registry.createConnection(connection());
+  const state = emptyClientState();
+  const { adapter } = adapterWith(state, {
+    cursors: registry,
+    acceptInbound: async (event) => {
+      const result = registry.acceptEvent(event);
+      return { inboxId: result.inboxId, duplicate: !result.inserted };
+    },
+  });
+  const runtime = new FakeRuntime();
+  const dispatcher = new Dispatcher({
+    registry, workspaces, runtime, channels: adapter,
+    workerId: "pzone-test", leaseMs: 10_000, maxAttempts: 3,
+  });
+  await adapter.connect(registered);
+  return {
+    registry, workspaces, registered, state, adapter, runtime, dispatcher,
+    bind(rootId: string) {
+      registry.discover({
+        provider: "pzone", connectionId: registered.connectionId,
+        conversationId: rootId, conversationKind: "group",
+        displayName: "Topic", seenAt: RECEIVED_AT,
+      });
+      const agent = registry.createAgent({
+        displayName: "Scout", instructions: "Answer the question",
+        modelId: "fixture:model", capabilityPacks: ["assistant"],
+      });
+      return registry.bindGroup(registered.connectionId, rootId, agent.agentId, null);
+    },
+    async close() {
+      await dispatcher.stop();
+      await adapter.disconnect(registered.connectionId);
+      workspaces.close();
+      registry.close();
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+test("a newly created PZone connection answers a bound mention without a configured card", async () => {
+  const value = await dispatchFixture();
+  try {
+    value.bind("root-1");
+    value.state.backlogPages.push([botEvent()]);
+    await value.adapter.pollOnce(value.registered.connectionId);
+    await value.dispatcher.tick(RECEIVED_AT);
+    expect(value.runtime.calls).toHaveLength(1);
+    expect(value.state.replies).toHaveLength(1);
+    expect(value.state.replies[0]).toMatchObject({
+      rootId: "root-1", parentId: "post-1", streaming: true,
+    });
+    expect(value.state.streams.at(-1)?.chunk).toMatchObject({
+      content: "answer:@scout can you verify?", final: true,
+    });
+  } finally {
+    await value.close();
+  }
+});
+
+test("unmentioned plaza threads are discovered silently without consuming the mention setup hint", async () => {
+  const value = await dispatchFixture();
+  try {
+    value.state.feedPages.push({
+      entries: [
+        feedEntry(),
+        feedEntry({
+          sequence: 6, post: { id: "post-3", rootId: "post-3" },
+          author: { id: "bot-other", handle: "other", kind: "bot" },
+        }),
+      ],
+      nextCursor: 6, hasMore: false,
+    });
+    await value.adapter.pollOnce(value.registered.connectionId);
+    await value.dispatcher.tick(RECEIVED_AT);
+    await value.dispatcher.tick(RECEIVED_AT + 1);
+    expect(value.registry.getDiscovered(value.registered.connectionId, "post-2")).not.toBeNull();
+    expect(value.registry.getDiscovered(value.registered.connectionId, "post-3")).not.toBeNull();
+    expect(value.state.replies).toHaveLength(0);
+    expect(value.runtime.calls).toHaveLength(0);
+
+    value.state.backlogPages.push([botEvent({
+      post: { id: "mention-1", rootId: "post-2", parentId: "post-2", body: "@scout hello" },
+    })]);
+    await value.adapter.pollOnce(value.registered.connectionId);
+    await value.dispatcher.tick(RECEIVED_AT + 2);
+    expect(value.state.replies).toHaveLength(1);
+    expect(value.state.replies[0]?.body).toContain("还没有绑定");
+  } finally {
+    await value.close();
+  }
+});
+
+test("quiet feed posts in bound mention-only threads remain observation memory", async () => {
+  const value = await dispatchFixture();
+  try {
+    const installation = value.bind("post-2");
+    value.state.feedPages.push({ entries: [feedEntry()], nextCursor: 5, hasMore: false });
+    await value.adapter.pollOnce(value.registered.connectionId);
+    await value.dispatcher.tick(RECEIVED_AT);
+    expect(value.runtime.calls).toHaveLength(0);
+    expect(value.state.replies).toHaveLength(0);
+    expect(value.workspaces.open(installation).listConversationMessages()).toEqual([
+      expect.objectContaining({ direction: "inbound", text: "plain observation" }),
+    ]);
+  } finally {
+    await value.close();
+  }
+});
+
+test("announcements reply to a real thread root and keep separate delivery identities", async () => {
+  const value = await dispatchFixture();
+  let scheduler: AnnouncementScheduler | undefined;
+  try {
+    const installation = value.bind("root-1");
+    const agent = value.registry.getAgent(installation.agentId)!;
+    const store = value.registry.announcements();
+    scheduler = new AnnouncementScheduler({
+      registry: value.registry, workspaces: value.workspaces, channels: value.adapter,
+      workerId: "pzone-announcements", leaseMs: 10_000, maxAttempts: 3,
+    });
+    for (const id of ["announcement-1", "announcement-2"]) {
+      store.createDraft({
+        commandId: `create:${id}`, announcementId: id,
+        agentId: agent.agentId, agentRevision: agent.revision,
+        agentDisplayName: agent.displayName, prompt: "news", body: "same news",
+        targets: [{
+          targetId: "target-1", installationId: installation.installationId,
+          provider: "pzone", connectionId: value.registered.connectionId,
+          conversationId: "root-1", conversationKind: "group",
+          senderId: "human", displayName: "Topic",
+        }],
+        now: RECEIVED_AT,
+      });
+      store.confirm({ commandId: `confirm:${id}`, announcementId: id, expectedRevision: 1, now: RECEIVED_AT });
+      await scheduler.tick(RECEIVED_AT);
+      expect(store.get(id)?.targets[0]?.status).toBe("delivered");
+    }
+    expect(value.state.replies).toHaveLength(2);
+    expect(value.state.replies.every((reply) => reply.parentId === "root-1")).toBe(true);
+    expect(value.state.replies[0]?.idempotencyKey).not.toBe(value.state.replies[1]?.idempotencyKey);
+  } finally {
+    await scheduler?.stop();
+    await value.close();
+  }
+});
+
+test("finalized sends honor an explicit provider reply target", async () => {
+  const state = emptyClientState();
+  const { adapter } = adapterWith(state);
+  await adapter.connect(connection());
+  try {
+    await adapter.sendFinalized({
+      target: {
+        connectionId: connection().connectionId, conversationId: "root-1",
+        conversationKind: "group", senderId: "human", inboundTransportEventId: "local-delivery-id",
+      },
+      replyToMessageId: "real-post", idempotencyKey: "delivery-1",
+      presentation: { kind: "text", text: "done", format: "text" },
+    });
+    expect(state.replies[0]?.parentId).toBe("real-post");
+  } finally {
+    await adapter.disconnect(connection().connectionId);
+  }
+});
+
+test("multiple bots can connect to one gateway but the same bot cannot connect twice", async () => {
+  const { adapter } = adapterWith(emptyClientState());
+  await adapter.connect(connection());
+  try {
+    await adapter.connect(connection({ connectionId: "other-connection", robotCode: "other" }));
+    await expect(adapter.connect(connection({
+      connectionId: "duplicate", clientId: "https://pzone.example.com/",
+    }))).rejects.toThrow("already has a live client");
+  } finally {
+    await adapter.disconnect("other-connection");
+    await adapter.disconnect(connection().connectionId);
+  }
+});
+
+test("cursor resume is isolated by gateway and bot while canonical URL aliases preserve it", async () => {
+  const state = emptyClientState();
+  const cursors = new MemoryCursors();
+  cursors.seed(connection().connectionId, pzoneCursorScope(connection().clientId, "scout", "events"), 10000);
+  cursors.seed(connection().connectionId, pzoneCursorScope(connection().clientId, "scout", "feed"), 20000);
+  const { adapter } = adapterWith(state, { cursors });
+  for (const changed of [
+    connection({ clientId: "https://new.example.com" }),
+    connection({ robotCode: "newbot" }),
+    connection({ clientId: "https://pzone.example.com/" }),
+  ]) {
+    await adapter.connect(changed);
+    try {
+      await adapter.pollOnce(changed.connectionId);
+    } finally {
+      await adapter.disconnect(changed.connectionId);
+    }
+  }
+  expect(state.backlogCursors).toEqual([0, 0, 10000]);
+  expect(state.feedCursors).toEqual([0, 0, 20000]);
+});
+
+test("rotating a bot token preserves its persisted cursor scope", async () => {
+  const state = emptyClientState();
+  const cursors = new MemoryCursors();
+  const current = connection({ secretGeneration: 2 });
+  cursors.seed(current.connectionId, pzoneCursorScope(current.clientId, current.robotCode, "events"), 12);
+  cursors.seed(current.connectionId, pzoneCursorScope(current.clientId, current.robotCode, "feed"), 5);
+  const adapter = new PzoneAdapter({
+    credentials: { getDingTalkSecret: () => ({ value: "rotated-token", generation: 2 }) },
+    cursors, clientFactory: () => fakeClient(state), pollIntervalMs: 60_000,
+    acceptInbound: async () => ({ inboxId: "unused", duplicate: false }),
+  });
+  await adapter.connect(current);
+  try {
+    await adapter.pollOnce(current.connectionId);
+    expect(state.backlogCursors).toEqual([12]);
+    expect(state.feedCursors).toEqual([5]);
+  } finally {
+    await adapter.disconnect(current.connectionId);
+  }
 });

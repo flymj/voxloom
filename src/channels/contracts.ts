@@ -20,6 +20,9 @@ export interface MessageTarget extends SendTarget {
   conversationKind: "group" | "direct";
   senderId: string;
   addressing?: "conversation" | "originator";
+  // null denotes a proactive send: inboundTransportEventId may be a local
+  // delivery identity rather than a provider message that can be replied to.
+  replyToMessageId?: string | null;
 }
 
 export interface ChannelCapabilities {

@@ -1,10 +1,12 @@
-import type {
-  AgentCreateInput,
-  AgentDefinition,
-  ChannelConnection,
-  CodingWorkspaceDefinition,
-  ConversationInstallation,
-  Provider,
+import {
+  channelConnectionIdentity,
+  normalizePzoneBaseUrl,
+  type AgentCreateInput,
+  type AgentDefinition,
+  type ChannelConnection,
+  type CodingWorkspaceDefinition,
+  type ConversationInstallation,
+  type Provider,
 } from "../domain.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
 import type { QcaReadinessReport } from "../qca/readiness.ts";
@@ -318,6 +320,24 @@ export class AdminService {
     );
   }
 
+  #assertChannelIdentityAvailable(
+    input: Pick<ChannelConnection, "provider" | "clientId" | "robotCode">,
+    exceptConnectionId?: string,
+  ): void {
+    const identity = channelConnectionIdentity(input);
+    if (this.#registry.listConnections().some((item) =>
+      item.connectionId !== exceptConnectionId && channelConnectionIdentity(item) === identity
+    )) {
+      throw new Error(input.provider === "pzone"
+        ? "PZone bot handle already exists for this gateway"
+        : input.provider === "feishu"
+        ? "Feishu App ID already exists"
+        : input.provider === "workbench"
+        ? "Workbench client ID already exists"
+        : "DingTalk ClientID already exists");
+    }
+  }
+
   createChannel(input: {
     provider?: Provider;
     displayName: string;
@@ -332,11 +352,7 @@ export class AdminService {
       }
       const connectionId = crypto.randomUUID();
       const clientId = input.clientId.trim() || WORKBENCH_CLIENT_ID;
-      if (
-        this.#registry.listConnections().some((item) => item.clientId === clientId)
-      ) {
-        throw new Error("Workbench client ID already exists");
-      }
+      this.#assertChannelIdentityAvailable({ provider, clientId, robotCode: WORKBENCH_ROBOT_CODE });
       const displayName = input.displayName.trim() || "本地工作台";
       const secret = input.clientSecret.trim() || mintWorkbenchToken();
       const secretRef = `workbench/${connectionId}`;
@@ -354,19 +370,9 @@ export class AdminService {
         secretGeneration,
       }));
     }
-    if (
-      this.#registry.listConnections().some((item) =>
-        item.clientId === input.clientId.trim()
-      )
-    ) {
-      throw new Error(
-        provider === "feishu"
-          ? "Feishu App ID already exists"
-          : provider === "pzone"
-          ? "PZone base URL already exists"
-          : "DingTalk ClientID already exists",
-      );
-    }
+    const clientId = provider === "pzone"
+      ? normalizePzoneBaseUrl(input.clientId)
+      : input.clientId.trim();
     const secret = input.clientSecret.trim();
     if (secret === "") {
       throw new Error(
@@ -388,6 +394,7 @@ export class AdminService {
           : "DingTalk RobotCode is required",
       );
     }
+    this.#assertChannelIdentityAvailable({ provider, clientId, robotCode });
     const connectionId = crypto.randomUUID();
     const secretRef = `${provider}/${connectionId}`;
     const secretGeneration = this.#credentials.putDingTalkSecret(
@@ -398,7 +405,7 @@ export class AdminService {
       connectionId,
       provider,
       displayName: input.displayName,
-      clientId: input.clientId,
+      clientId,
       robotCode,
       secretRef,
       secretGeneration,
@@ -420,6 +427,17 @@ export class AdminService {
     const currentConnection = this.#registry.getConnection(input.connectionId) ??
       notFound("Channel connection");
     const current = presentChannel(currentConnection);
+    if (current.revision !== input.expectedRevision) {
+      throw new AdminRevisionConflictError(current.revision);
+    }
+    const clientId = current.provider === "pzone"
+      ? normalizePzoneBaseUrl(input.clientId ?? current.clientId)
+      : (input.clientId ?? current.clientId).trim();
+    const robotCode = (input.robotCode ?? current.robotCode).trim();
+    if (current.provider === "pzone" && robotCode === "") {
+      throw new Error("PZone bot handle is required");
+    }
+    this.#assertChannelIdentityAvailable({ ...current, clientId, robotCode }, input.connectionId);
     const clientSecret = input.clientSecret?.trim() ?? "";
     const secretGeneration = clientSecret === ""
       ? current.secretGeneration
@@ -435,8 +453,8 @@ export class AdminService {
           // the stored default Agent is preserved verbatim here.
           defaultAgentId: current.defaultAgentId,
           displayName: input.displayName ?? current.displayName,
-          clientId: input.clientId ?? current.clientId,
-          robotCode: input.robotCode ?? current.robotCode,
+          clientId,
+          robotCode,
           secretGeneration,
           streamingCardTemplateId: input.streamingCardTemplateId,
           codingCardTemplateId: input.codingCardTemplateId === undefined
