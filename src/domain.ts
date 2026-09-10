@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 export const idSchema = z.string().uuid();
-export const providerSchema = z.enum(["dingtalk", "feishu", "workbench"]);
+export const providerSchema = z.enum(["dingtalk", "feishu", "workbench", "pzone"]);
 
 export const BUILTIN_AGENT_INSTRUCTIONS = `你是一个面向团队协作的专业助手。
 
@@ -165,6 +165,8 @@ export const channelEventSchema = z
     conversationTitle: z.string().max(500).default(""),
     senderId: z.string().min(1).max(512),
     senderDisplayName: z.string().max(500).default(""),
+    // PZone actors carry their kind; IM providers omit it and stay human.
+    senderKind: z.enum(["human", "bot", "unknown"]).optional(),
     mentioned: z.boolean(),
     messageType: z.enum(["text", "rich_text", "unsupported"]),
     text: z.string().max(64_000),

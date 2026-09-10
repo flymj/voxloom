@@ -175,7 +175,8 @@ export class CodingTelemetryProjection {
       const provider = text(delivery.channel);
       if (
         deliveryId !== "" &&
-        (provider === "dingtalk" || provider === "feishu" || provider === "workbench")
+        (provider === "dingtalk" || provider === "feishu" ||
+          provider === "workbench" || provider === "pzone")
       ) {
         this.#deliveryProvider.set(deliveryId, provider);
       }

@@ -1,0 +1,880 @@
+import { expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import {
+  ChannelSendError,
+} from "../src/channels/contracts.ts";
+import type { ChannelAdapter } from "../src/channels/contracts.ts";
+import {
+  PzoneAdapter,
+  type PzoneBotClientPort,
+  type PzoneCursorPort,
+} from "../src/channels/pzone/adapter.ts";
+import {
+  PzoneApiError,
+  PzoneBotClient,
+  type PzoneBotEvent,
+  type PzoneFeedEntry,
+  type PzoneFetch,
+} from "../src/channels/pzone/client.ts";
+import {
+  normalizePzoneEvent,
+  normalizePzoneFeedEntry,
+  pzoneMentionsHandle,
+} from "../src/channels/pzone/payload.ts";
+import type { ChannelConnection, ChannelEvent } from "../src/domain.ts";
+import { Registry } from "../src/storage/registry.ts";
+
+const RECEIVED_AT = 1_789_100_000_000;
+
+interface RecordedRequest {
+  url: string;
+  init: {
+    method?: string;
+    headers?: Record<string, string>;
+    body?: string;
+  };
+}
+
+interface CannedResponse {
+  status: number;
+  body: unknown;
+}
+
+function fakeFetch(
+  requests: RecordedRequest[],
+  respond: (request: RecordedRequest) => CannedResponse,
+): PzoneFetch {
+  return async (url, init = {}) => {
+    const request = { url, init };
+    requests.push(request);
+    const response = respond(request);
+    return {
+      ok: response.status >= 200 && response.status < 300,
+      status: response.status,
+      json: async () => response.body,
+    };
+  };
+}
+
+function botEvent(overrides: Partial<PzoneBotEvent> = {}): PzoneBotEvent {
+  return {
+    sequence: 12,
+    type: "mention",
+    requiresResponse: true,
+    post: {
+      id: "post-1",
+      rootId: "root-1",
+      parentId: "post-0",
+      body: "@scout can you verify?",
+    },
+    author: {
+      id: "actor-1",
+      handle: "helper",
+      displayName: "Helper",
+      kind: "bot",
+    },
+    thread: { rootId: "root-1", rootBody: "The topic", replyCount: 3 },
+    createdAt: 1_789_000_000_000,
+    ...overrides,
+  };
+}
+
+function feedEntry(overrides: {
+  post?: Partial<PzoneFeedEntry["post"]>;
+  author?: Partial<PzoneFeedEntry["author"]>;
+  sequence?: number;
+} = {}): PzoneFeedEntry {
+  return {
+    sequence: overrides.sequence ?? 5,
+    post: {
+      id: "post-2",
+      rootId: "post-2",
+      parentId: null,
+      body: "plain observation",
+      state: "published",
+      streamSeq: 0,
+      replyCount: 0,
+      createdAt: 1_789_000_100_000,
+      updatedAt: 1_789_000_100_000,
+      ...overrides.post,
+    },
+    author: {
+      id: "actor-2",
+      handle: "human1",
+      displayName: "Human One",
+      kind: "human",
+      ...overrides.author,
+    },
+  };
+}
+
+function connection(overrides: Partial<ChannelConnection> = {}): ChannelConnection {
+  return {
+    connectionId: "conn-pzone-1",
+    provider: "pzone",
+    displayName: "PZone plaza",
+    clientId: "https://pzone.example.com",
+    robotCode: "scout",
+    secretRef: "pzone/conn-pzone-1",
+    secretGeneration: 1,
+    enabled: true,
+    revision: 1,
+    healthState: "stopped",
+    healthDetail: "",
+    defaultAgentId: null,
+    streamingCardTemplateId: null,
+    codingCardTemplateId: null,
+    streamingCardContentKey: "content",
+    reactionEmoji: null,
+    ...overrides,
+  };
+}
+
+class MemoryCursors implements PzoneCursorPort {
+  readonly writes: { scope: string; value: number }[] = [];
+  readonly #values = new Map<string, number>();
+
+  seed(connectionId: string, scope: string, value: number): void {
+    this.#values.set(`${connectionId}:${scope}`, value);
+  }
+
+  getChannelCursor(connectionId: string, scope: string): number | null {
+    return this.#values.get(`${connectionId}:${scope}`) ?? null;
+  }
+
+  setChannelCursor(connectionId: string, scope: string, value: number): void {
+    this.#values.set(`${connectionId}:${scope}`, value);
+    this.writes.push({ scope, value });
+  }
+}
+
+interface FakeClientState {
+  backlogPages: PzoneBotEvent[][];
+  feedPages: { entries: PzoneFeedEntry[]; nextCursor: number; hasMore: boolean }[];
+  backlogCursors: number[];
+  feedCursors: number[];
+  replies: {
+    rootId: string;
+    parentId: string;
+    body: string;
+    streaming?: boolean;
+    idempotencyKey: string;
+  }[];
+  streams: { postId: string; chunk: Record<string, unknown> }[];
+  seen: string[];
+  replyError?: PzoneApiError;
+}
+
+function fakeClient(state: FakeClientState): PzoneBotClientPort {
+  return {
+    async backlog(cursor: number) {
+      state.backlogCursors.push(cursor);
+      return state.backlogPages.shift() ?? [];
+    },
+    async feed(cursor: number) {
+      state.feedCursors.push(cursor);
+      return (
+        state.feedPages.shift() ?? { entries: [], nextCursor: cursor, hasMore: false }
+      );
+    },
+    async reply(input) {
+      if (state.replyError !== undefined) throw state.replyError;
+      state.replies.push(input);
+      return { id: `reply-${state.replies.length}`, state: "published", replayed: false };
+    },
+    async stream(postId, chunk) {
+      state.streams.push({ postId, chunk: { ...chunk } });
+      return { applied: true };
+    },
+    async markSeen(postId) {
+      state.seen.push(postId);
+    },
+  };
+}
+
+function adapterWith(
+  state: FakeClientState,
+  options: {
+    cursors?: PzoneCursorPort;
+    acceptInbound?: (event: ChannelEvent) => Promise<{ inboxId: string; duplicate: boolean }>;
+  } = {},
+): { adapter: PzoneAdapter; accepted: ChannelEvent[] } {
+  const accepted: ChannelEvent[] = [];
+  const adapter = new PzoneAdapter({
+    credentials: {
+      getDingTalkSecret: () => ({ value: "bot-token", generation: 1 }),
+    },
+    acceptInbound: options.acceptInbound ?? (async (event: ChannelEvent) => {
+      accepted.push(event);
+      return { inboxId: `inbox-${accepted.length}`, duplicate: false };
+    }),
+    cursors: options.cursors ?? new MemoryCursors(),
+    clientFactory: () => fakeClient(state),
+    now: () => RECEIVED_AT,
+    pollIntervalMs: 60_000,
+  });
+  return { adapter, accepted };
+}
+
+test("backlog replays directed events with bearer auth", async () => {
+  const requests: RecordedRequest[] = [];
+  const client = new PzoneBotClient({
+    baseUrl: "https://pzone.example.com",
+    token: "tok-1",
+    fetch: fakeFetch(requests, () => ({ status: 200, body: { events: [botEvent()] } })),
+  });
+  const events = await client.backlog(4);
+  expect(requests).toHaveLength(1);
+  expect(requests[0]!.url).toBe(
+    "https://pzone.example.com/api/bot/events?cursor=4&mode=replay",
+  );
+  expect(requests[0]!.init.headers?.authorization).toBe("Bearer tok-1");
+  expect(events).toHaveLength(1);
+  expect(events[0]!.post.id).toBe("post-1");
+});
+
+test("feed pages carry cursor and limit", async () => {
+  const requests: RecordedRequest[] = [];
+  const client = new PzoneBotClient({
+    baseUrl: "https://pzone.example.com",
+    token: "tok-1",
+    fetch: fakeFetch(requests, () => ({
+      status: 200,
+      body: { entries: [], nextCursor: 7, hasMore: false },
+    })),
+  });
+  const page = await client.feed(7, 50);
+  expect(requests[0]!.url).toBe(
+    "https://pzone.example.com/api/bot/feed?cursor=7&limit=50",
+  );
+  expect(page.nextCursor).toBe(7);
+});
+
+test("reply posts the idempotency key and reports replays", async () => {
+  const requests: RecordedRequest[] = [];
+  const client = new PzoneBotClient({
+    baseUrl: "https://pzone.example.com",
+    token: "tok-1",
+    fetch: fakeFetch(requests, () => ({
+      status: 200,
+      body: { post: { id: "post-9", state: "published" } },
+    })),
+  });
+  const result = await client.reply({
+    rootId: "root-1",
+    parentId: "post-1",
+    body: "verified",
+    idempotencyKey: "key-1",
+  });
+  expect(requests[0]!.url).toBe("https://pzone.example.com/api/bot/posts");
+  expect(requests[0]!.init.method).toBe("POST");
+  expect(requests[0]!.init.headers?.["idempotency-key"]).toBe("key-1");
+  expect(JSON.parse(requests[0]!.init.body ?? "{}")).toEqual({
+    rootId: "root-1",
+    parentId: "post-1",
+    body: "verified",
+    streaming: false,
+  });
+  expect(result).toEqual({ id: "post-9", state: "published", replayed: true });
+});
+
+test("stream patches carry the chunk and markSeen posts the seen reaction", async () => {
+  const requests: RecordedRequest[] = [];
+  const client = new PzoneBotClient({
+    baseUrl: "https://pzone.example.com",
+    token: "tok-1",
+    fetch: fakeFetch(requests, (request) =>
+      request.url.includes("/reactions")
+        ? { status: 204, body: {} }
+        : { status: 200, body: { applied: true } }),
+  });
+  await client.stream("post-9", {
+    seq: 2,
+    content: "hello",
+    full: true,
+    final: false,
+    error: false,
+  });
+  await client.markSeen("post-9");
+  expect(requests[0]!.url).toBe(
+    "https://pzone.example.com/api/bot/posts/post-9/stream",
+  );
+  expect(requests[0]!.init.method).toBe("PATCH");
+  expect(JSON.parse(requests[0]!.init.body ?? "{}")).toEqual({
+    seq: 2,
+    content: "hello",
+    full: true,
+    final: false,
+    error: false,
+  });
+  expect(requests[1]!.url).toBe(
+    "https://pzone.example.com/api/bot/posts/post-9/reactions",
+  );
+  expect(JSON.parse(requests[1]!.init.body ?? "{}")).toEqual({ kind: "seen" });
+});
+
+test("provider failures surface the HTTP status", async () => {
+  const client = new PzoneBotClient({
+    baseUrl: "https://pzone.example.com",
+    token: "tok-1",
+    fetch: fakeFetch([], () => ({ status: 404, body: {} })),
+  });
+  let error: unknown = null;
+  try {
+    await client.backlog(0);
+  } catch (cause) {
+    error = cause;
+  }
+  expect(error).toBeInstanceOf(PzoneApiError);
+  expect((error as PzoneApiError).status).toBe(404);
+});
+
+test("normalizes a directed mention into a group channel event", () => {
+  const event = normalizePzoneEvent("conn-1", botEvent(), RECEIVED_AT);
+  expect(event.provider).toBe("pzone");
+  expect(event.connectionId).toBe("conn-1");
+  expect(event.transportEventId).toBe("post-1");
+  expect(event.conversationId).toBe("root-1");
+  expect(event.conversationKind).toBe("group");
+  expect(event.conversationTitle).toBe("The topic");
+  expect(event.senderId).toBe("actor-1");
+  expect(event.senderDisplayName).toBe("Helper");
+  expect(event.senderKind).toBe("bot");
+  expect(event.mentioned).toBe(true);
+  expect(event.messageType).toBe("text");
+  expect(event.text).toBe("@scout can you verify?");
+  expect(event.occurredAt).toBe(1_789_000_000_000);
+  expect(event.receivedAt).toBe(RECEIVED_AT);
+});
+
+test("directed replies stay optional attention", () => {
+  const event = normalizePzoneEvent(
+    "conn-1",
+    botEvent({ type: "reply", requiresResponse: false }),
+    RECEIVED_AT,
+  );
+  expect(event.mentioned).toBe(false);
+});
+
+test("feed entries detect plain-text mentions of the bound handle", () => {
+  const entry = feedEntry({ post: { body: "ping @scout for review" } });
+  const event = normalizePzoneFeedEntry("conn-1", entry, "scout", RECEIVED_AT);
+  expect(event.mentioned).toBe(true);
+  expect(event.conversationId).toBe("post-2");
+  expect(event.conversationTitle).toBe("ping @scout for review");
+  expect(event.senderKind).toBe("human");
+  expect(event.occurredAt).toBe(1_789_000_100_000);
+
+  const quiet = normalizePzoneFeedEntry(
+    "conn-1",
+    feedEntry({ post: { id: "post-3", body: "no invitation here" } }),
+    "scout",
+    RECEIVED_AT,
+  );
+  expect(quiet.mentioned).toBe(false);
+  expect(quiet.conversationTitle).toBe("");
+});
+
+test("mention syntax respects handle boundaries", () => {
+  expect(pzoneMentionsHandle("@scout hello", "scout")).toBe(true);
+  expect(pzoneMentionsHandle("hi @scout!", "scout")).toBe(true);
+  expect(pzoneMentionsHandle("x@scout", "scout")).toBe(false);
+  expect(pzoneMentionsHandle("@scoutify", "scout")).toBe(false);
+  expect(pzoneMentionsHandle("@Scout", "scout")).toBe(false);
+});
+
+test("adapter accepts directed mentions and persists the event cursor", async () => {
+  const state: FakeClientState = {
+    backlogPages: [[botEvent()], []],
+    feedPages: [],
+    backlogCursors: [],
+    feedCursors: [],
+    replies: [],
+    streams: [],
+    seen: [],
+  };
+  const cursors = new MemoryCursors();
+  const { adapter, accepted } = adapterWith(state, { cursors });
+  await adapter.connect(connection());
+  await adapter.pollOnce("conn-pzone-1");
+  expect(accepted).toHaveLength(1);
+  expect(accepted[0]!.mentioned).toBe(true);
+  expect(state.backlogCursors).toEqual([0]);
+  expect(cursors.getChannelCursor("conn-pzone-1", "events")).toBe(12);
+  await adapter.pollOnce("conn-pzone-1");
+  expect(state.backlogCursors).toEqual([0, 12]);
+  await adapter.disconnect("conn-pzone-1");
+});
+
+test("adapter resumes both cursors from durable storage", async () => {
+  const state: FakeClientState = {
+    backlogPages: [],
+    feedPages: [],
+    backlogCursors: [],
+    feedCursors: [],
+    replies: [],
+    streams: [],
+    seen: [],
+  };
+  const cursors = new MemoryCursors();
+  cursors.seed("conn-pzone-1", "events", 7);
+  cursors.seed("conn-pzone-1", "feed", 3);
+  const { adapter } = adapterWith(state, { cursors });
+  await adapter.connect(connection());
+  await adapter.pollOnce("conn-pzone-1");
+  expect(state.backlogCursors).toEqual([7]);
+  expect(state.feedCursors).toEqual([3]);
+  await adapter.disconnect("conn-pzone-1");
+});
+
+test("a post seen on both channels schedules work once", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "voxloom-pzone-"));
+  try {
+    const registry = Registry.open(join(dir, "registry.db"));
+    const deliveries: { inboxId: string; duplicate: boolean }[] = [];
+    const state: FakeClientState = {
+      backlogPages: [[botEvent({ post: { id: "post-7", rootId: "root-7", parentId: null, body: "@scout hi" } })], []],
+      feedPages: [
+        {
+          entries: [
+            feedEntry({
+              sequence: 9,
+              post: { id: "post-7", rootId: "root-7", parentId: null, body: "@scout hi" },
+            }),
+          ],
+          nextCursor: 9,
+          hasMore: false,
+        },
+      ],
+      backlogCursors: [],
+      feedCursors: [],
+      replies: [],
+      streams: [],
+      seen: [],
+    };
+    const { adapter } = adapterWith(state, {
+      acceptInbound: async (event) => {
+        const accepted = registry.acceptEvent(event);
+        const result = { inboxId: accepted.inboxId, duplicate: !accepted.inserted };
+        deliveries.push(result);
+        return result;
+      },
+    });
+    await adapter.connect(connection());
+    await adapter.pollOnce("conn-pzone-1");
+    expect(deliveries).toHaveLength(2);
+    expect(deliveries[0]!.duplicate).toBe(false);
+    expect(deliveries[1]!.duplicate).toBe(true);
+    expect(deliveries[0]!.inboxId).toBe(deliveries[1]!.inboxId);
+    await adapter.disconnect("conn-pzone-1");
+    registry.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the bot's own feed posts are observation noise", async () => {
+  const state: FakeClientState = {
+    backlogPages: [],
+    feedPages: [
+      {
+        entries: [feedEntry({ author: { handle: "scout", displayName: "Scout", kind: "bot" } })],
+        nextCursor: 5,
+        hasMore: false,
+      },
+    ],
+    backlogCursors: [],
+    feedCursors: [],
+    replies: [],
+    streams: [],
+    seen: [],
+  };
+  const cursors = new MemoryCursors();
+  const { adapter, accepted } = adapterWith(state, { cursors });
+  await adapter.connect(connection());
+  await adapter.pollOnce("conn-pzone-1");
+  expect(accepted).toHaveLength(0);
+  expect(cursors.getChannelCursor("conn-pzone-1", "feed")).toBe(5);
+  await adapter.disconnect("conn-pzone-1");
+});
+
+test("finalized sends reply in the thread with the dispatcher idempotency key", async () => {
+  const state: FakeClientState = {
+    backlogPages: [],
+    feedPages: [],
+    backlogCursors: [],
+    feedCursors: [],
+    replies: [],
+    streams: [],
+    seen: [],
+  };
+  const { adapter } = adapterWith(state);
+  await adapter.connect(connection());
+  const receipt = await adapter.sendFinalized({
+    target: {
+      connectionId: "conn-pzone-1",
+      conversationId: "root-1",
+      inboundTransportEventId: "post-1",
+      conversationKind: "group",
+      senderId: "actor-1",
+    },
+    idempotencyKey: "outbound-key-1",
+    replyToMessageId: "post-1",
+    presentation: { kind: "text", text: "done", format: "markdown" },
+  });
+  expect(state.replies).toEqual([
+    {
+      rootId: "root-1",
+      parentId: "post-1",
+      body: "done",
+      streaming: false,
+      idempotencyKey: "outbound-key-1",
+    },
+  ]);
+  expect(receipt.mode).toBe("native_reply");
+  expect(receipt.providerMessageId).toBe("reply-1");
+  await adapter.disconnect("conn-pzone-1");
+});
+
+test("stream operations map to stable increasing sequences", async () => {
+  const state: FakeClientState = {
+    backlogPages: [],
+    feedPages: [],
+    backlogCursors: [],
+    feedCursors: [],
+    replies: [],
+    streams: [],
+    seen: [],
+  };
+  const { adapter } = adapterWith(state);
+  await adapter.connect(connection());
+  await adapter.startStream({
+    target: {
+      connectionId: "conn-pzone-1",
+      conversationId: "root-1",
+      inboundTransportEventId: "post-1",
+      conversationKind: "group",
+      senderId: "actor-1",
+    },
+    streamId: "stream-1",
+    templateId: "",
+    contentKey: "content",
+    content: "thinking",
+    title: "Scout",
+    feedbackEnabled: false,
+  });
+  expect(state.replies[0]!.streaming).toBe(true);
+  expect(state.replies[0]!.idempotencyKey).toBe("stream-1");
+  const update = (operationId: string, content: string, extra: Partial<{ full: boolean; final: boolean; error: boolean }> = {}) =>
+    adapter.updateStream({
+      connectionId: "conn-pzone-1",
+      streamId: "stream-1",
+      operationId,
+      contentKey: "content",
+      content,
+      full: extra.full ?? true,
+      final: extra.final ?? false,
+      error: extra.error ?? false,
+    });
+  await update("op-a", "one");
+  await update("op-b", "two");
+  await update("op-a", "one");
+  expect(state.streams.map((item) => item.chunk.seq)).toEqual([1, 2, 1]);
+  expect(state.streams.every((item) => item.postId === "reply-1")).toBe(true);
+  await adapter.disconnect("conn-pzone-1");
+});
+
+test("provider failures classify into transient and permanent send errors", async () => {
+  const transient: FakeClientState = {
+    backlogPages: [],
+    feedPages: [],
+    backlogCursors: [],
+    feedCursors: [],
+    replies: [],
+    streams: [],
+    seen: [],
+    replyError: new PzoneApiError(503, "bot/posts answered 503"),
+  };
+  const { adapter } = adapterWith(transient);
+  await adapter.connect(connection());
+  let error: unknown = null;
+  try {
+    await adapter.send(
+      {
+        connectionId: "conn-pzone-1",
+        conversationId: "root-1",
+        inboundTransportEventId: "post-1",
+        conversationKind: "group",
+        senderId: "actor-1",
+      },
+      { text: "hello", format: "text" },
+    );
+  } catch (cause) {
+    error = cause;
+  }
+  expect(error).toBeInstanceOf(ChannelSendError);
+  expect((error as ChannelSendError).classification).toBe("transient");
+
+  const permanent: FakeClientState = {
+    ...transient,
+    replyError: new PzoneApiError(404, "bot/posts answered 404"),
+  };
+  const second = adapterWith(permanent);
+  await second.adapter.connect(connection());
+  let permanentError: unknown = null;
+  try {
+    await second.adapter.send(
+      {
+        connectionId: "conn-pzone-1",
+        conversationId: "root-1",
+        inboundTransportEventId: "post-1",
+        conversationKind: "group",
+        senderId: "actor-1",
+      },
+      { text: "hello", format: "text" },
+    );
+  } catch (cause) {
+    permanentError = cause;
+  }
+  expect(permanentError).toBeInstanceOf(ChannelSendError);
+  expect((permanentError as ChannelSendError).classification).toBe("permanent");
+  await adapter.disconnect("conn-pzone-1");
+  await second.adapter.disconnect("conn-pzone-1");
+});
+
+test("pzone capabilities advertise streaming replies without cards or reactions", async () => {
+  const { adapter } = adapterWith({
+    backlogPages: [],
+    feedPages: [],
+    backlogCursors: [],
+    feedCursors: [],
+    replies: [],
+    streams: [],
+    seen: [],
+  });
+  await adapter.connect(connection());
+  const capabilities = adapter.capabilities("conn-pzone-1");
+  expect(capabilities).toEqual({
+    reaction: false,
+    streamingMessage: true,
+    directSend: false,
+    nativeReply: true,
+    finalizedResultCard: false,
+    feedbackActions: false,
+    templateRevision: null,
+    templateDigest: null,
+  });
+  await adapter.disconnect("conn-pzone-1");
+});
+
+test("react marks the inbound post seen and removal is a no-op", async () => {
+  const state: FakeClientState = {
+    backlogPages: [],
+    feedPages: [],
+    backlogCursors: [],
+    feedCursors: [],
+    replies: [],
+    streams: [],
+    seen: [],
+  };
+  const { adapter } = adapterWith(state);
+  await adapter.connect(connection());
+  await adapter.react({
+    connectionId: "conn-pzone-1",
+    conversationId: "root-1",
+    inboundTransportEventId: "post-1",
+    conversationKind: "group",
+    senderId: "actor-1",
+  });
+  await adapter.removeReaction({
+    connectionId: "conn-pzone-1",
+    conversationId: "root-1",
+    inboundTransportEventId: "post-1",
+    conversationKind: "group",
+    senderId: "actor-1",
+  });
+  expect(state.seen).toEqual(["post-1"]);
+  await adapter.disconnect("conn-pzone-1");
+});
+
+test("registry stores per-connection channel cursors", () => {
+  const dir = mkdtempSync(join(tmpdir(), "voxloom-pzone-"));
+  try {
+    const registry = Registry.open(join(dir, "registry.db"));
+    expect(registry.getChannelCursor("conn-1", "events")).toBe(null);
+    registry.setChannelCursor("conn-1", "events", 12);
+    registry.setChannelCursor("conn-1", "feed", 5);
+    expect(registry.getChannelCursor("conn-1", "events")).toBe(12);
+    expect(registry.getChannelCursor("conn-1", "feed")).toBe(5);
+    registry.setChannelCursor("conn-1", "events", 13);
+    expect(registry.getChannelCursor("conn-1", "events")).toBe(13);
+    registry.close();
+    const reopened = Registry.open(join(dir, "registry.db"));
+    expect(reopened.getChannelCursor("conn-1", "events")).toBe(13);
+    reopened.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("registry accepts pzone connections", () => {
+  const dir = mkdtempSync(join(tmpdir(), "voxloom-pzone-"));
+  try {
+    const registry = Registry.open(join(dir, "registry.db"));
+    registry.createConnection({
+      connectionId: "conn-pzone-9",
+      provider: "pzone",
+      displayName: "plaza",
+      clientId: "https://pzone.example.com",
+      robotCode: "scout",
+      secretRef: "pzone/conn-pzone-9",
+      secretGeneration: 1,
+    });
+    expect(registry.getConnection("conn-pzone-9")?.provider).toBe("pzone");
+    registry.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("schema v29 databases upgrade with their connections intact", () => {
+  const dir = mkdtempSync(join(tmpdir(), "voxloom-pzone-"));
+  const dbPath = join(dir, "registry.db");
+  try {
+    const legacy = new Database(dbPath);
+    legacy.exec(`
+      CREATE TABLE schema_meta(singleton INTEGER PRIMARY KEY CHECK(singleton=1), version INTEGER NOT NULL);
+      INSERT INTO schema_meta(singleton, version) VALUES(1, 29);
+      CREATE TABLE connections(
+        connection_id TEXT PRIMARY KEY,
+        provider TEXT NOT NULL CHECK(provider IN ('dingtalk','feishu','workbench')),
+        display_name TEXT NOT NULL,
+        client_id TEXT NOT NULL UNIQUE,
+        robot_code TEXT NOT NULL,
+        secret_ref TEXT NOT NULL,
+        secret_generation INTEGER NOT NULL,
+        enabled INTEGER NOT NULL,
+        revision INTEGER NOT NULL,
+        health TEXT NOT NULL DEFAULT 'stopped',
+        health_detail TEXT NOT NULL DEFAULT '',
+        default_agent_id TEXT,
+        streaming_card_template_id TEXT,
+        coding_card_template_id TEXT,
+        streaming_card_content_key TEXT NOT NULL DEFAULT 'content',
+        reaction_emotion_id TEXT,
+        reaction_background_id TEXT,
+        reaction_emoji TEXT,
+        updated_at INTEGER NOT NULL
+      );
+      INSERT INTO connections(
+        connection_id,provider,display_name,client_id,robot_code,secret_ref,
+        secret_generation,enabled,revision,updated_at
+      ) VALUES('conn-old','dingtalk','old','client-old','robot-old','dingtalk/conn-old',1,1,1,1);
+      CREATE TABLE agent_announcement_delivery_schedule(
+        announcement_id TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        ordinal INTEGER NOT NULL,
+        installation_id TEXT NOT NULL,
+        provider TEXT NOT NULL CHECK(provider IN ('dingtalk','feishu','workbench')),
+        connection_id TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        conversation_kind TEXT NOT NULL CHECK(conversation_kind IN ('group','direct')),
+        sender_id TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN(
+          'draft','pending','processing','retry','delivered','dead_letter'
+        )),
+        attempt_count INTEGER NOT NULL,
+        lease_owner TEXT,
+        lease_until INTEGER,
+        available_at INTEGER NOT NULL,
+        provider_message_id TEXT NOT NULL,
+        last_error TEXT NOT NULL,
+        delivered_at INTEGER,
+        memory_retained INTEGER NOT NULL CHECK(memory_retained IN (0,1)),
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY(announcement_id,target_id),
+        UNIQUE(announcement_id,installation_id)
+      );
+    `);
+    legacy.close();
+    const registry = Registry.open(dbPath);
+    expect(registry.schemaVersion()).toBe(30);
+    expect(registry.getConnection("conn-old")?.provider).toBe("dingtalk");
+    registry.createConnection({
+      connectionId: "conn-new",
+      provider: "pzone",
+      displayName: "plaza",
+      clientId: "https://pzone.example.com",
+      robotCode: "scout",
+      secretRef: "pzone/conn-new",
+      secretGeneration: 1,
+    });
+    expect(registry.getConnection("conn-new")?.provider).toBe("pzone");
+    registry.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the router fans pzone connections out to the pzone adapter", async () => {
+  const { ChannelRouter } = await import("../src/channels/router.ts");
+  const state: FakeClientState = {
+    backlogPages: [[botEvent()], []],
+    feedPages: [],
+    backlogCursors: [],
+    feedCursors: [],
+    replies: [],
+    streams: [],
+    seen: [],
+  };
+  const accepted: ChannelEvent[] = [];
+  const adapter = new PzoneAdapter({
+    credentials: { getDingTalkSecret: () => ({ value: "tok", generation: 1 }) },
+    acceptInbound: async (event: ChannelEvent) => {
+      accepted.push(event);
+      return { inboxId: "i", duplicate: false };
+    },
+    cursors: new MemoryCursors(),
+    clientFactory: () => fakeClient(state),
+    now: () => RECEIVED_AT,
+    pollIntervalMs: 60_000,
+  });
+  const noopAdapter: ChannelAdapter = {
+    connect: async () => {},
+    disconnect: async () => {},
+    send: async () => ({ providerMessageId: "", mode: "proactive" }),
+    sendFinalized: async () => ({ providerMessageId: "", mode: "proactive" }),
+    health: () => ({ state: "stopped", detail: "", updatedAt: 0 }),
+    capabilities: () => ({
+      reaction: false,
+      streamingMessage: false,
+      directSend: false,
+      nativeReply: false,
+      finalizedResultCard: false,
+      feedbackActions: false,
+      templateRevision: null,
+      templateDigest: null,
+    }),
+    react: async () => {},
+    removeReaction: async () => {},
+    startStream: async () => {},
+    updateStream: async () => {},
+  };
+  const router = new ChannelRouter({
+    dingtalk: noopAdapter,
+    feishu: noopAdapter,
+    workbench: noopAdapter,
+    pzone: adapter,
+  });
+  await router.connect(connection());
+  await adapter.pollOnce("conn-pzone-1");
+  expect(accepted).toHaveLength(1);
+  expect(router.health("conn-pzone-1").state).toBe("ready");
+  await router.disconnect("conn-pzone-1");
+});

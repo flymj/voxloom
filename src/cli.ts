@@ -16,6 +16,7 @@ import {
   CredentialStore,
   readInjectedDingTalkSecret,
   readInjectedFeishuSecret,
+  readInjectedPzoneToken,
   redact,
 } from "./secrets/credential-store.ts";
 import { Registry } from "./storage/registry.ts";
@@ -432,8 +433,11 @@ async function readMaskedSecret(prompt: string): Promise<string | null> {
 
 function channelProviderOption(options: ParsedOptions): Provider {
   const value = options.values.get("--provider") ?? "dingtalk";
-  if (value !== "dingtalk" && value !== "feishu" && value !== "workbench") {
-    throw new Error("--provider must be dingtalk, feishu, or workbench");
+  if (
+    value !== "dingtalk" && value !== "feishu" &&
+    value !== "workbench" && value !== "pzone"
+  ) {
+    throw new Error("--provider must be dingtalk, feishu, workbench, or pzone");
   }
   return value;
 }
@@ -446,17 +450,24 @@ async function channelSecretInput(
 ): Promise<string> {
   const injected = provider === "feishu"
     ? readInjectedFeishuSecret()
+    : provider === "pzone"
+    ? readInjectedPzoneToken()
     : readInjectedDingTalkSecret();
   delete process.env.VOXLOOM_DINGTALK_CLIENT_SECRET;
   delete process.env.VOXLOOM_FEISHU_CLIENT_SECRET;
-  const secret = injected ??
-    (await readMaskedSecret(
-      provider === "feishu" ? "Feishu App Secret: " : "DingTalk ClientSecret: ",
-    ));
+  delete process.env.VOXLOOM_PZONE_BOT_TOKEN;
+  const prompt = provider === "feishu"
+    ? "Feishu App Secret: "
+    : provider === "pzone"
+    ? "PZone Bot Token: "
+    : "DingTalk ClientSecret: ";
+  const secret = injected ?? (await readMaskedSecret(prompt));
   if (secret === null || secret.trim() === "") {
     throw new Error(
       provider === "feishu"
         ? "Feishu App Secret is required through VOXLOOM_FEISHU_CLIENT_SECRET or masked TTY input"
+        : provider === "pzone"
+        ? "PZone bot token is required through VOXLOOM_PZONE_BOT_TOKEN or masked TTY input"
         : "DingTalk ClientSecret is required through VOXLOOM_DINGTALK_CLIENT_SECRET or masked TTY input",
     );
   }
@@ -589,7 +600,8 @@ async function channelCommand(
         displayName: required(options, "--name"),
         clientId,
         // Feishu connections default the robot code to the App ID inside
-        // AdminService; DingTalk keeps it mandatory.
+        // AdminService; DingTalk keeps it mandatory and PZone stores the
+        // bot handle there.
         robotCode: provider === "feishu"
           ? options.values.get("--robot-code") ?? ""
           : required(options, "--robot-code"),

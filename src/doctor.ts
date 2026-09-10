@@ -486,6 +486,7 @@ export function inspectCodingProtocolRelease(
         const connection = registry.getConnection(installation.connectionId);
         const presentationReady = connection !== null && connection.enabled &&
           (installation.provider === "feishu" ||
+            installation.provider === "pzone" ||
             (connection.streamingCardTemplateId?.trim() ?? "") !== "");
         if (!presentationReady) providerPresentationViolationCount += 1;
       }

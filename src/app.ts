@@ -3,6 +3,7 @@ import { accessSync, constants, mkdirSync, realpathSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { DingTalkAdapter } from "./channels/dingtalk/adapter.ts";
 import { FeishuAdapter } from "./channels/feishu/adapter.ts";
+import { PzoneAdapter } from "./channels/pzone/adapter.ts";
 import { WorkbenchAdapter } from "./channels/workbench/adapter.ts";
 import { ensureWorkbenchConnection } from "./channels/workbench/ensure.ts";
 import { ChannelRouter } from "./channels/router.ts";
@@ -476,6 +477,7 @@ export class AppHost {
       channels = new ChannelRouter({
         dingtalk: new DingTalkAdapter(adapterOptions),
         feishu: new FeishuAdapter(adapterOptions),
+        pzone: new PzoneAdapter({ ...adapterOptions, cursors: registry }),
         workbench: workbenchAdapter,
       });
       const codingConfigured = requiresLocalCodingExecutor(registry.listAgents());

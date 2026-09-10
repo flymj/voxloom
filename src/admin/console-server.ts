@@ -55,7 +55,7 @@ const agentPatchSchema = agentCreateObjectSchema.partial().extend({
   expectedRevision: z.number().int().positive(),
 }).strict();
 const channelCreateSchema = z.object({
-  provider: z.enum(["dingtalk", "feishu", "workbench"]).default("dingtalk"),
+  provider: z.enum(["dingtalk", "feishu", "workbench", "pzone"]).default("dingtalk"),
   displayName: z.string().trim().min(1).max(200),
   clientId: z.string().trim().max(500).default(""),
   // Feishu apps carry no robot code; AdminService defaults it to the App ID.

@@ -362,6 +362,8 @@ export class AdminService {
       throw new Error(
         provider === "feishu"
           ? "Feishu App ID already exists"
+          : provider === "pzone"
+          ? "PZone base URL already exists"
           : "DingTalk ClientID already exists",
       );
     }
@@ -370,6 +372,8 @@ export class AdminService {
       throw new Error(
         provider === "feishu"
           ? "Feishu App Secret is required"
+          : provider === "pzone"
+          ? "PZone bot token is required"
           : "DingTalk ClientSecret is required",
       );
     }
@@ -377,7 +381,13 @@ export class AdminService {
     // so the NOT NULL column keeps one meaningful identifier per provider.
     const robotCode = input.robotCode?.trim() ||
       (provider === "feishu" ? input.clientId.trim() : "");
-    if (robotCode === "") throw new Error("DingTalk RobotCode is required");
+    if (robotCode === "") {
+      throw new Error(
+        provider === "pzone"
+          ? "PZone bot handle is required"
+          : "DingTalk RobotCode is required",
+      );
+    }
     const connectionId = crypto.randomUUID();
     const secretRef = `${provider}/${connectionId}`;
     const secretGeneration = this.#credentials.putDingTalkSecret(
@@ -473,6 +483,11 @@ export class AdminService {
     if (connection.provider === "workbench") {
       throw new Error(
         "Local workbench does not use a provider smoke test; open the URL printed by voxloom serve",
+      );
+    }
+    if (connection.provider === "pzone") {
+      throw new Error(
+        "PZone has no provider smoke test; mention the bot handle in a thread to verify delivery",
       );
     }
     const conversationId = input.conversationId?.trim() || null;

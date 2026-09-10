@@ -12,7 +12,7 @@ import type {
 } from "./task-attempt-model.ts";
 import type { FinalizedPresentation } from "../channels/contracts.ts";
 
-export type CodingChannel = "dingtalk" | "feishu" | "workbench";
+export type CodingChannel = "dingtalk" | "feishu" | "workbench" | "pzone";
 
 export type FinalizedCodingPresentation = FinalizedPresentation;
 

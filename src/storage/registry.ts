@@ -42,7 +42,7 @@ import {
   type WorkspacePoolCreate,
 } from "../automation/model.ts";
 
-export const REGISTRY_SCHEMA_VERSION = 29;
+export const REGISTRY_SCHEMA_VERSION = 30;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS schema_meta(
@@ -184,7 +184,7 @@ CREATE INDEX IF NOT EXISTS idx_resource_leases_active
   ON resource_leases(node_id,workspace_pool_id,state,lease_until);
 CREATE TABLE IF NOT EXISTS connections(
   connection_id TEXT PRIMARY KEY,
-  provider TEXT NOT NULL CHECK(provider IN ('dingtalk','feishu','workbench')),
+  provider TEXT NOT NULL CHECK(provider IN ('dingtalk','feishu','workbench','pzone')),
   display_name TEXT NOT NULL,
   client_id TEXT NOT NULL UNIQUE,
   robot_code TEXT NOT NULL,
@@ -202,6 +202,13 @@ CREATE TABLE IF NOT EXISTS connections(
   reaction_background_id TEXT,
   reaction_emoji TEXT,
   updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS channel_cursors(
+  connection_id TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  value INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY(connection_id,scope)
 );
 CREATE TABLE IF NOT EXISTS discovered_conversations(
   provider TEXT NOT NULL,
@@ -440,7 +447,7 @@ CREATE TABLE IF NOT EXISTS agent_announcement_delivery_schedule(
   target_id TEXT NOT NULL,
   ordinal INTEGER NOT NULL,
   installation_id TEXT NOT NULL,
-  provider TEXT NOT NULL CHECK(provider IN ('dingtalk','feishu','workbench')),
+  provider TEXT NOT NULL CHECK(provider IN ('dingtalk','feishu','workbench','pzone')),
   connection_id TEXT NOT NULL,
   conversation_id TEXT NOT NULL,
   conversation_kind TEXT NOT NULL CHECK(conversation_kind IN ('group','direct')),
@@ -1831,6 +1838,86 @@ export class Registry {
           }
           current = 29;
         }
+        if (current === 29) {
+          // PZone joins the channel fleet. SQLite cannot relax a CHECK in
+          // place, so the constrained tables are rebuilt.
+          db.exec(`
+            ALTER TABLE connections RENAME TO connections_v29;
+            CREATE TABLE connections(
+              connection_id TEXT PRIMARY KEY,
+              provider TEXT NOT NULL CHECK(provider IN ('dingtalk','feishu','workbench','pzone')),
+              display_name TEXT NOT NULL,
+              client_id TEXT NOT NULL UNIQUE,
+              robot_code TEXT NOT NULL,
+              secret_ref TEXT NOT NULL,
+              secret_generation INTEGER NOT NULL,
+              enabled INTEGER NOT NULL,
+              revision INTEGER NOT NULL,
+              health TEXT NOT NULL DEFAULT 'stopped',
+              health_detail TEXT NOT NULL DEFAULT '',
+              default_agent_id TEXT,
+              streaming_card_template_id TEXT,
+              coding_card_template_id TEXT,
+              streaming_card_content_key TEXT NOT NULL DEFAULT 'content',
+              reaction_emotion_id TEXT,
+              reaction_background_id TEXT,
+              reaction_emoji TEXT,
+              updated_at INTEGER NOT NULL
+            );
+            INSERT INTO connections(
+              connection_id,provider,display_name,client_id,robot_code,
+              secret_ref,secret_generation,enabled,revision,health,
+              health_detail,default_agent_id,streaming_card_template_id,
+              coding_card_template_id,streaming_card_content_key,
+              reaction_emotion_id,reaction_background_id,reaction_emoji,updated_at
+            )
+            SELECT connection_id,provider,display_name,client_id,robot_code,
+                   secret_ref,secret_generation,enabled,revision,health,
+                   health_detail,default_agent_id,streaming_card_template_id,
+                   coding_card_template_id,streaming_card_content_key,
+                   reaction_emotion_id,reaction_background_id,reaction_emoji,updated_at
+            FROM connections_v29;
+            DROP TABLE connections_v29;
+            DROP INDEX IF EXISTS idx_agent_announcement_delivery_claim;
+            ALTER TABLE agent_announcement_delivery_schedule
+              RENAME TO agent_announcement_delivery_schedule_v29;
+            CREATE TABLE agent_announcement_delivery_schedule(
+              announcement_id TEXT NOT NULL,
+              target_id TEXT NOT NULL,
+              ordinal INTEGER NOT NULL,
+              installation_id TEXT NOT NULL,
+              provider TEXT NOT NULL CHECK(provider IN ('dingtalk','feishu','workbench','pzone')),
+              connection_id TEXT NOT NULL,
+              conversation_id TEXT NOT NULL,
+              conversation_kind TEXT NOT NULL CHECK(conversation_kind IN ('group','direct')),
+              sender_id TEXT NOT NULL,
+              display_name TEXT NOT NULL,
+              status TEXT NOT NULL CHECK(status IN(
+                'draft','pending','processing','retry','delivered','dead_letter'
+              )),
+              attempt_count INTEGER NOT NULL,
+              lease_owner TEXT,
+              lease_until INTEGER,
+              available_at INTEGER NOT NULL,
+              provider_message_id TEXT NOT NULL,
+              last_error TEXT NOT NULL,
+              delivered_at INTEGER,
+              memory_retained INTEGER NOT NULL CHECK(memory_retained IN (0,1)),
+              created_at INTEGER NOT NULL,
+              updated_at INTEGER NOT NULL,
+              PRIMARY KEY(announcement_id,target_id),
+              UNIQUE(announcement_id,installation_id)
+            );
+            INSERT INTO agent_announcement_delivery_schedule
+            SELECT * FROM agent_announcement_delivery_schedule_v29;
+            DROP TABLE agent_announcement_delivery_schedule_v29;
+            CREATE INDEX idx_agent_announcement_delivery_claim
+              ON agent_announcement_delivery_schedule(
+                status,available_at,lease_until,created_at,announcement_id,ordinal
+              );
+          `);
+          current = 30;
+        }
         if (current !== version.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
         }
@@ -1848,6 +1935,26 @@ export class Registry {
       .query("SELECT version FROM schema_meta WHERE singleton=1")
       .get() as { version: number };
     return row.version;
+  }
+
+  getChannelCursor(connectionId: string, scope: string): number | null {
+    const row = this.db
+      .query(
+        "SELECT value FROM channel_cursors WHERE connection_id=? AND scope=?",
+      )
+      .get(connectionId, scope) as { value: number } | null;
+    return row === null ? null : row.value;
+  }
+
+  setChannelCursor(connectionId: string, scope: string, value: number): void {
+    this.db
+      .query(
+        `INSERT INTO channel_cursors(connection_id,scope,value,updated_at)
+         VALUES(?,?,?,?)
+         ON CONFLICT(connection_id,scope) DO UPDATE SET
+           value=excluded.value, updated_at=excluded.updated_at`,
+      )
+      .run(connectionId, scope, value, Date.now());
   }
 
   announcements(): AnnouncementStore {
