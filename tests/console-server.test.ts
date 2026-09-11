@@ -98,6 +98,101 @@ test("embeds a CSP-compatible localized workbench that remembers its token local
   expect(() => new Function(CONSOLE_JS)).not.toThrow();
 });
 
+function channelFormHelpers() {
+  // Execute the shipped browser functions, without starting its DOM boot code.
+  const escaping = CONSOLE_JS.slice(CONSOLE_JS.indexOf("function esc("), CONSOLE_JS.indexOf("function shortId("));
+  const fields = CONSOLE_JS.slice(CONSOLE_JS.indexOf("function field("), CONSOLE_JS.indexOf("function choices("));
+  const channels = CONSOLE_JS.slice(CONSOLE_JS.indexOf("function channelConnectionFields("), CONSOLE_JS.indexOf("function openForm("));
+  return new Function(`${escaping}\n${fields}\n${channels}\nreturn { channelConnectionFields, channelPresentationFields, channelConfigurationBody, validatePzoneConnection };`)() as {
+    channelConnectionFields(provider: string, item: Record<string, unknown>, editing: boolean): string;
+    channelPresentationFields(item: Record<string, unknown>): string;
+    channelConfigurationBody(values: FormData, current: Record<string, unknown>, revision: number): Record<string, unknown>;
+    validatePzoneConnection(values: FormData): void;
+  };
+}
+
+test("PZone channel forms label gateway, handle and token without requesting tenant cards", () => {
+  const ui = channelFormHelpers();
+  const create = ui.channelConnectionFields("pzone", {}, false);
+  expect(create).toContain("PZone 网关地址");
+  expect(create).toContain("Bot Handle");
+  expect(create).toContain("Bot Token");
+  expect(create).toContain('type="url" name="clientId" value="" required');
+  expect(create).toContain('pattern="[a-z0-9_]{2,20}"');
+  expect(create).toContain('type="password" name="clientSecret" value="" required');
+  expect(create).toContain("VoxLoom 能访问");
+  expect(create).toContain("不会自动填入");
+  expect(create).toContain("已发现会话");
+  expect(create).not.toContain("AppKey");
+  expect(create).not.toContain("Robot Code");
+  expect(ui.channelPresentationFields({ provider: "pzone" })).toBe("");
+  const edit = ui.channelConnectionFields("pzone", {
+    clientId: "https://plaza.example", robotCode: "scout", clientSecret: "must-not-prefill",
+  }, true);
+  expect(edit).toContain('value="https://plaza.example"');
+  expect(edit).toContain("留空保持现有凭据");
+  expect(edit).not.toContain('name="clientSecret" value="" required');
+  expect(edit).not.toContain("must-not-prefill");
+});
+
+test("other channel forms retain their own credentials and safely escape draft values", () => {
+  const ui = channelFormHelpers();
+  const ding = ui.channelConnectionFields("dingtalk", {}, false);
+  expect(ding).toContain("钉钉 Client ID / AppKey");
+  expect(ding).toContain('name="robotCode"');
+  const feishu = ui.channelConnectionFields("feishu", {}, false);
+  expect(feishu).toContain("飞书 App ID");
+  expect(feishu).toContain("飞书 App Secret");
+  expect(feishu).not.toContain('name="robotCode"');
+  const workbench = ui.channelConnectionFields("workbench", {}, false);
+  expect(workbench).toContain("无需外部账号或凭据");
+  expect(workbench).not.toContain("<input");
+  const escaped = ui.channelConnectionFields("pzone", { clientId: '\"><script>alert(1)</script>' }, false);
+  expect(escaped).not.toContain("<script>");
+  expect(escaped).toContain("&lt;script&gt;");
+});
+
+test("PZone editing preserves hidden presentation settings and leaves token unchanged when blank", () => {
+  const ui = channelFormHelpers();
+  const values = new FormData();
+  values.set("displayName", "Renamed");
+  values.set("clientId", "https://plaza.example");
+  values.set("robotCode", "scout");
+  const current = { provider: "pzone", streamingCardTemplateId: "custom-stream", codingCardTemplateId: "custom-code", streamingCardContentKey: "body", reactionEmoji: "custom" };
+  expect(ui.channelConfigurationBody(values, current, 7)).toEqual({
+    expectedRevision: 7, displayName: "Renamed", clientId: "https://plaza.example", robotCode: "scout", clientSecret: "",
+    streamingCardTemplateId: "custom-stream", codingCardTemplateId: "custom-code", streamingCardContentKey: "body", reactionEmoji: "custom",
+  });
+  values.set("clientSecret", "new-test-token");
+  expect(ui.channelConfigurationBody(values, current, 7).clientSecret).toBe("new-test-token");
+  values.delete("robotCode");
+  values.set("streamingCardTemplateId", "cardkit");
+  values.set("streamingCardContentKey", "content");
+  const feishu = ui.channelConfigurationBody(values, { provider: "feishu" }, 3);
+  expect(feishu).not.toHaveProperty("robotCode");
+  expect(feishu.streamingCardTemplateId).toBe("cardkit");
+});
+
+test("PZone form validates a gateway URL and handle without echoing secrets", () => {
+  const ui = channelFormHelpers();
+  const values = new FormData();
+  values.set("robotCode", "scout_2");
+  for (const address of ["https://plaza.example:8443", "https://plaza.example/@pzone"]) {
+    values.set("clientId", address);
+    expect(() => ui.validatePzoneConnection(values)).not.toThrow();
+  }
+  for (const address of ["not a URL", "ftp://plaza.example", "https://@plaza.example", "https://user:private-token@plaza.example", "https://plaza.example?token=private-token", "https://plaza.example#private-token"]) {
+    values.set("clientId", address);
+    expect(() => ui.validatePzoneConnection(values)).toThrow();
+    try { ui.validatePzoneConnection(values); } catch (error) { expect(String(error)).not.toContain("private-token"); }
+  }
+  values.set("clientId", "http://127.0.0.1:8140");
+  for (const handle of ["@scout", "SCOUT", "a", "contains space", "a".repeat(21)]) {
+    values.set("robotCode", handle);
+    expect(() => ui.validatePzoneConnection(values)).toThrow("Bot Handle");
+  }
+});
+
 test("console pickers that bind a conversation exclude remote Agents", () => {
   // A kind:"qca" Agent has no channel of its own, so the Registry rejects it as
   // a connection's default Agent and as an installation binding, and it can never
