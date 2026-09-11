@@ -262,18 +262,19 @@ test("v30 migration preserves configuration and moves PZone cursors to canonical
   before.close();
   const registry = Registry.open(paths.registryDb);
   closables.push(registry);
-  expect(registry.schemaVersion()).toBe(31);
+  expect(registry.schemaVersion()).toBe(32);
   const raw = new Database(paths.registryDb, { strict: true });
   try {
     for (const row of original) {
       const actual = raw.query("SELECT * FROM connections WHERE connection_id=?").get(String(row.connection_id));
       expect(actual).toEqual(row.provider === "pzone" ? {
         ...row,
+        health_checked_at: 0,
         client_id: normalizePzoneBaseUrl(String(row.client_id)),
         robot_code: String(row.robot_code).trim(),
         streaming_card_template_id: typeof row.streaming_card_template_id === "string" && row.streaming_card_template_id.trim()
           ? row.streaming_card_template_id : "pzone-stream",
-      } : row);
+      } : { ...row, health_checked_at: 0 });
     }
     const cursors = raw.query("SELECT * FROM channel_cursors ORDER BY connection_id,scope").all();
     expect(cursors).toHaveLength(5);

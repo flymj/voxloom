@@ -213,6 +213,7 @@ const connection: ChannelConnection = {
   revision: 1,
   healthState: "stopped",
   healthDetail: "",
+  healthCheckedAt: 0,
   defaultAgentId: null,
   streamingCardTemplateId: null,
   codingCardTemplateId: null,

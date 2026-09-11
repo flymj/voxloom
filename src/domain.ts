@@ -217,6 +217,7 @@ export interface ChannelConnection {
   revision: number;
   healthState: "stopped" | "connecting" | "ready" | "degraded";
   healthDetail: string;
+  healthCheckedAt: number;
   defaultAgentId: string | null;
   streamingCardTemplateId: string | null;
   codingCardTemplateId: string | null;

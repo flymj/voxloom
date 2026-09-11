@@ -211,6 +211,16 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     this.#setHealth(connectionId, "stopped", "");
   }
 
+  stopListening(): void {
+    this.#connections.clear();
+    this.#openUrl = null;
+    this.#origin = "";
+    if (this.#server !== null) {
+      this.#server.stop(true);
+      this.#server = null;
+    }
+  }
+
   health(connectionId: string): ChannelHealth {
     return this.#health.get(connectionId) ?? {
       state: "stopped",

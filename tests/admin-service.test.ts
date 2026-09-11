@@ -584,3 +584,40 @@ test("qcaCatalog rejects when the host cannot reach QCA", async () => {
     value.registry.close();
   }
 });
+
+test("channel health reads stale once the sampler stops refreshing", () => {
+  const value = fixture();
+  const admin = new AdminService({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    credentials: value.credentials,
+  });
+  const staleAdmin = new AdminService({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    credentials: value.credentials,
+    now: () => Date.now() + 60_000,
+  });
+  try {
+    const channel = value.registry.createConnection({
+      connectionId: "stale-channel",
+      displayName: "Stale",
+      clientId: "stale-client",
+      robotCode: "stale-robot",
+      secretRef: "dingtalk/stale-channel",
+      secretGeneration: 1,
+    });
+    value.registry.updateConnectionHealth(channel.connectionId, "ready", "ok");
+    expect(admin.listChannels()[0]).toMatchObject({
+      healthState: "ready",
+      healthStale: false,
+    });
+    expect(staleAdmin.overview()).toMatchObject({
+      channels: { total: 1, enabled: 1, ready: 0, stale: 1, needsAttention: 1 },
+    });
+    expect(staleAdmin.listChannels()[0]).toMatchObject({ healthStale: true });
+  } finally {
+    value.workspaces.close();
+    value.registry.close();
+  }
+});

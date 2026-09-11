@@ -77,6 +77,8 @@ const TASK_STATES = new Set<CodingTaskStatus>([
   "cancelled",
 ]);
 
+const HEALTH_STALE_AFTER_MS = 15_000;
+
 export type AdminChannelConnection = Pick<
   ChannelConnection,
   | "connectionId"
@@ -88,31 +90,13 @@ export type AdminChannelConnection = Pick<
   | "enabled"
   | "revision"
   | "healthState"
+  | "healthCheckedAt"
   | "defaultAgentId"
   | "streamingCardTemplateId"
   | "codingCardTemplateId"
   | "streamingCardContentKey"
   | "reactionEmoji"
->;
-
-function presentChannel(channel: ChannelConnection): AdminChannelConnection {
-  return {
-    connectionId: channel.connectionId,
-    provider: channel.provider,
-    displayName: channel.displayName,
-    clientId: channel.clientId,
-    robotCode: channel.robotCode,
-    secretGeneration: channel.secretGeneration,
-    enabled: channel.enabled,
-    revision: channel.revision,
-    healthState: channel.healthState,
-    defaultAgentId: channel.defaultAgentId,
-    streamingCardTemplateId: channel.streamingCardTemplateId,
-    codingCardTemplateId: channel.codingCardTemplateId,
-    streamingCardContentKey: channel.streamingCardContentKey,
-    reactionEmoji: channel.reactionEmoji,
-  };
-}
+> & { healthStale: boolean };
 
 function notFound(label: string): never {
   throw new Error(`${label} not found`);
@@ -167,6 +151,7 @@ export interface AdminServiceOptions {
   dingTalkSmoke?: (input: DingTalkSmokeInput) => Promise<DingTalkSmokeResult>;
   feishuSmoke?: (input: FeishuSmokeInput) => Promise<FeishuSmokeResult>;
   announcementDraft?: AnnouncementDraftPort;
+  now?: () => number;
 }
 
 export interface AnnouncementTargetOption extends AnnouncementTargetSnapshot {}
@@ -197,6 +182,7 @@ export class AdminService {
   readonly #dingTalkSmoke: (input: DingTalkSmokeInput) => Promise<DingTalkSmokeResult>;
   readonly #feishuSmoke: (input: FeishuSmokeInput) => Promise<FeishuSmokeResult>;
   readonly #announcementDraft: AnnouncementDraftPort | null;
+  readonly #now: () => number;
   #knowloomBridge: KnowLoomBridgePort | null = null;
 
   constructor(options: AdminServiceOptions) {
@@ -212,14 +198,23 @@ export class AdminService {
     this.#dingTalkSmoke = options.dingTalkSmoke ?? runDingTalkSmoke;
     this.#feishuSmoke = options.feishuSmoke ?? runFeishuSmoke;
     this.#announcementDraft = options.announcementDraft ?? null;
+    this.#now = options.now ?? (() => Date.now());
   }
 
   overview() {
     const agents = this.#registry.listAgents();
     const channels = this.#registry.listConnections();
     const enabledChannels = channels.filter((channel) => channel.enabled);
-    const readyChannels = enabledChannels.filter((channel) =>
-      channel.healthState === "ready"
+    const now = this.#now();
+    const staleChannels = enabledChannels.filter(
+      (channel) =>
+        channel.healthState === "ready" &&
+        now - channel.healthCheckedAt > HEALTH_STALE_AFTER_MS,
+    );
+    const staleIds = new Set(staleChannels.map((channel) => channel.connectionId));
+    const readyChannels = enabledChannels.filter(
+      (channel) =>
+        channel.healthState === "ready" && !staleIds.has(channel.connectionId),
     );
     const installations = this.#registry.listInstallations();
     const schedules = this.#registry.listCodingTaskSchedules();
@@ -252,6 +247,7 @@ export class AdminService {
         total: channels.length,
         enabled: enabledChannels.length,
         ready: readyChannels.length,
+        stale: staleChannels.length,
         stopped: enabledChannels.filter((channel) =>
           channel.healthState === "stopped"
         ).length,
@@ -309,12 +305,38 @@ export class AdminService {
     );
   }
 
+  #presentChannel(channel: ChannelConnection): AdminChannelConnection {
+    const now = this.#now();
+    return {
+      connectionId: channel.connectionId,
+      provider: channel.provider,
+      displayName: channel.displayName,
+      clientId: channel.clientId,
+      robotCode: channel.robotCode,
+      secretGeneration: channel.secretGeneration,
+      enabled: channel.enabled,
+      revision: channel.revision,
+      healthState: channel.healthState,
+      healthCheckedAt: channel.healthCheckedAt,
+      healthStale:
+        channel.healthState === "ready" &&
+        now - channel.healthCheckedAt > HEALTH_STALE_AFTER_MS,
+      defaultAgentId: channel.defaultAgentId,
+      streamingCardTemplateId: channel.streamingCardTemplateId,
+      codingCardTemplateId: channel.codingCardTemplateId,
+      streamingCardContentKey: channel.streamingCardContentKey,
+      reactionEmoji: channel.reactionEmoji,
+    };
+  }
+
   listChannels(): AdminChannelConnection[] {
-    return this.#registry.listConnections().map(presentChannel);
+    return this.#registry
+      .listConnections()
+      .map((channel) => this.#presentChannel(channel));
   }
 
   channel(connectionId: string): AdminChannelConnection {
-    return presentChannel(
+    return this.#presentChannel(
       this.#registry.getConnection(connectionId) ??
         notFound("Channel connection"),
     );
@@ -360,7 +382,7 @@ export class AdminService {
         secretRef,
         secret,
       );
-      return presentChannel(this.#registry.createConnection({
+      return this.#presentChannel(this.#registry.createConnection({
         connectionId,
         provider,
         displayName,
@@ -401,7 +423,7 @@ export class AdminService {
       secretRef,
       secret,
     );
-    return presentChannel(this.#registry.createConnection({
+    return this.#presentChannel(this.#registry.createConnection({
       connectionId,
       provider,
       displayName: input.displayName,
@@ -426,7 +448,7 @@ export class AdminService {
   }): AdminChannelConnection {
     const currentConnection = this.#registry.getConnection(input.connectionId) ??
       notFound("Channel connection");
-    const current = presentChannel(currentConnection);
+    const current = this.#presentChannel(currentConnection);
     if (current.revision !== input.expectedRevision) {
       throw new AdminRevisionConflictError(current.revision);
     }
@@ -446,7 +468,7 @@ export class AdminService {
           clientSecret,
         );
     return revisionChecked(
-      () => presentChannel(this.#registry.configureConnection(
+      () => this.#presentChannel(this.#registry.configureConnection(
         input.connectionId,
         {
           // Delivery configuration stays independent from Agent binding:
@@ -476,7 +498,7 @@ export class AdminService {
   }): AdminChannelConnection {
     const current = this.channel(input.connectionId);
     return revisionChecked(
-      () => presentChannel(this.#registry.configureConnection(
+      () => this.#presentChannel(this.#registry.configureConnection(
         input.connectionId,
         {
           defaultAgentId: input.defaultAgentId,
@@ -563,7 +585,7 @@ export class AdminService {
     expectedRevision: number,
   ): AdminChannelConnection {
     return revisionChecked(
-      () => presentChannel(this.#registry.setConnectionEnabled(
+      () => this.#presentChannel(this.#registry.setConnectionEnabled(
         connectionId,
         enabled,
         expectedRevision,

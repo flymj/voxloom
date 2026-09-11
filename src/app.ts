@@ -353,6 +353,21 @@ export function waitForShutdownSignal(): Promise<void> {
   });
 }
 
+const SHUTDOWN_STEP_MS = 8_000;
+
+function boundedShutdownStep(step: () => Promise<void>): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const timeout = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, SHUTDOWN_STEP_MS);
+    timer.unref?.();
+  });
+  const pending = step();
+  pending.catch(() => {});
+  return Promise.race([pending, timeout]).finally(() => {
+    if (timer !== null) clearTimeout(timer);
+  });
+}
+
 export interface AppHostOptions {
   workbench?: {
     hostname?: string;
@@ -376,6 +391,7 @@ export class AppHost {
   readonly #dreamScheduler: DreamScheduler;
   readonly #channels: ChannelRouter;
   readonly #supervisor: ChannelSupervisor;
+  readonly #workbench: WorkbenchAdapter;
   readonly #healthTimer: ReturnType<typeof setInterval> | null;
   readonly #reconcileTimer: ReturnType<typeof setInterval> | null;
   readonly #maintenanceTimer: ReturnType<typeof setInterval> | null;
@@ -393,6 +409,7 @@ export class AppHost {
     dreamScheduler: DreamScheduler;
     channels: ChannelRouter;
     supervisor: ChannelSupervisor;
+    workbench: WorkbenchAdapter;
     readiness: AppReadiness;
     healthTimer?: ReturnType<typeof setInterval> | null;
     reconcileTimer?: ReturnType<typeof setInterval> | null;
@@ -410,6 +427,7 @@ export class AppHost {
     this.#dreamScheduler = options.dreamScheduler;
     this.#channels = options.channels;
     this.#supervisor = options.supervisor;
+    this.#workbench = options.workbench;
     this.#healthTimer = options.healthTimer ?? null;
     this.#reconcileTimer = options.reconcileTimer ?? null;
     this.#maintenanceTimer = options.maintenanceTimer ?? null;
@@ -432,6 +450,7 @@ export class AppHost {
     let dreamScheduler: DreamScheduler | null = null;
     let channels: ChannelRouter | null = null;
     let channelSupervisor: ChannelSupervisor | null = null;
+    let workbenchAdapter: WorkbenchAdapter | null = null;
     let healthTimer: ReturnType<typeof setInterval> | null = null;
     let reconcileTimer: ReturnType<typeof setInterval> | null = null;
     let maintenanceTimer: ReturnType<typeof setInterval> | null = null;
@@ -474,7 +493,7 @@ export class AppHost {
       if (options.workbench?.autoCreate !== false) {
         ensureWorkbenchConnection(registry, credentials);
       }
-      const workbenchAdapter = new WorkbenchAdapter({
+      workbenchAdapter = new WorkbenchAdapter({
         ...adapterOptions,
         registry,
         workspaces,
@@ -681,6 +700,7 @@ export class AppHost {
         dreamScheduler,
         channels: adapter,
         supervisor,
+        workbench: workbenchAdapter,
         readiness,
         healthTimer,
         reconcileTimer,
@@ -689,6 +709,7 @@ export class AppHost {
         workbenchOpenUrl: workbenchAdapter.openUrl(),
       });
     } catch (error) {
+      workbenchAdapter?.stopListening();
       if (healthTimer !== null) clearInterval(healthTimer);
       if (reconcileTimer !== null) clearInterval(reconcileTimer);
       if (maintenanceTimer !== null) clearInterval(maintenanceTimer);
@@ -712,16 +733,28 @@ export class AppHost {
     if (this.#healthTimer !== null) clearInterval(this.#healthTimer);
     if (this.#reconcileTimer !== null) clearInterval(this.#reconcileTimer);
     if (this.#maintenanceTimer !== null) clearInterval(this.#maintenanceTimer);
-    await this.#dispatcher.stop();
-    await this.#taskScheduler.stop();
-    await this.#notificationScheduler.stop();
-    await this.#automationScheduler.stop();
-    await this.#announcementScheduler.stop();
-    await this.#dreamScheduler.stop();
-    await this.#supervisor.stop();
-    await this.#runtime.close();
+    this.#workbench.stopListening();
+    const steps: Array<() => Promise<void>> = [
+      () => this.#dispatcher.stop(),
+      () => this.#taskScheduler.stop(),
+      () => this.#notificationScheduler.stop(),
+      () => this.#automationScheduler.stop(),
+      () => this.#announcementScheduler.stop(),
+      () => this.#dreamScheduler.stop(),
+      () => this.#supervisor.stop(),
+      () => this.#runtime.close(),
+    ];
+    let failure: unknown = null;
+    for (const step of steps) {
+      try {
+        await boundedShutdownStep(step);
+      } catch (error) {
+        failure ??= error;
+      }
+    }
     this.#workspaces.close();
     this.#registry.close();
+    if (failure !== null) throw failure;
   }
 
 }

@@ -45,7 +45,7 @@ import {
   type WorkspacePoolCreate,
 } from "../automation/model.ts";
 
-export const REGISTRY_SCHEMA_VERSION = 31;
+export const REGISTRY_SCHEMA_VERSION = 32;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS schema_meta(
@@ -204,6 +204,7 @@ CREATE TABLE IF NOT EXISTS connections(
   reaction_emotion_id TEXT,
   reaction_background_id TEXT,
   reaction_emoji TEXT,
+  health_checked_at INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS channel_cursors(
@@ -772,6 +773,7 @@ interface ConnectionRow {
   health: string;
   health_detail: string;
   default_agent_id: string | null;
+  health_checked_at: number;
   streaming_card_template_id: string | null;
   coding_card_template_id: string | null;
   streaming_card_content_key: string;
@@ -1099,6 +1101,7 @@ function connectionFromRow(row: ConnectionRow): ChannelConnection {
     revision: row.revision,
     healthState: health as ChannelConnection["healthState"],
     healthDetail: row.health_detail,
+    healthCheckedAt: row.health_checked_at,
     defaultAgentId: row.default_agent_id,
     streamingCardTemplateId: row.streaming_card_template_id,
     codingCardTemplateId: row.coding_card_template_id,
@@ -1995,6 +1998,15 @@ export class Registry {
             }
           }
           current = 31;
+        }
+        if (current === 31) {
+          addColumnIfMissing(
+            db,
+            "connections",
+            "health_checked_at",
+            "INTEGER NOT NULL DEFAULT 0",
+          );
+          current = 32;
         }
         if (current !== version.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
@@ -3285,9 +3297,10 @@ export class Registry {
   }
 
   updateConnectionHealth(connectionId: string, health: ChannelConnection["healthState"], detail: string): void {
+    const now = Date.now();
     const changed = this.db
-      .query("UPDATE connections SET health=?,health_detail=?,updated_at=? WHERE connection_id=?")
-      .run(health, detail.slice(0, 2_000), Date.now(), connectionId);
+      .query("UPDATE connections SET health=?,health_detail=?,health_checked_at=?,updated_at=? WHERE connection_id=?")
+      .run(health, detail.slice(0, 2_000), now, now, connectionId);
     if (Number(changed.changes) !== 1) throw new Error(`connection ${connectionId} not found`);
   }
 

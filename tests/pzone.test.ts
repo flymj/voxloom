@@ -129,6 +129,7 @@ function connection(overrides: Partial<ChannelConnection> = {}): ChannelConnecti
     revision: 1,
     healthState: "stopped",
     healthDetail: "",
+    healthCheckedAt: 0,
     defaultAgentId: null,
     streamingCardTemplateId: null,
     codingCardTemplateId: null,
@@ -808,7 +809,7 @@ test("schema v29 databases upgrade with their connections intact", () => {
     `);
     legacy.close();
     const registry = Registry.open(dbPath);
-    expect(registry.schemaVersion()).toBe(31);
+    expect(registry.schemaVersion()).toBe(32);
     expect(registry.getConnection("conn-old")?.provider).toBe("dingtalk");
     registry.createConnection({
       connectionId: "conn-new",
