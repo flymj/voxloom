@@ -842,6 +842,22 @@ export class AdminService {
     );
   }
 
+  setInstallationWebAccess(
+    installationId: string,
+    webAccessEnabled: boolean,
+    expectedRevision: number,
+  ): ConversationInstallation {
+    return revisionChecked(
+      () =>
+        this.#registry.setInstallationWebAccess(
+          installationId,
+          webAccessEnabled,
+          expectedRevision,
+        ),
+      () => this.installation(installationId).revision,
+    );
+  }
+
   rebindInstallation(input: {
     installationId: string;
     agentId: string;

@@ -37,8 +37,18 @@ import { QcaClient } from "./qca/qca-client.ts";
 import { QcaTaskExecutor } from "./qca/qca-task-executor.ts";
 import {
   CredentialStore,
+  readInjectedBraveApiKey,
+  readInjectedExaApiKey,
   readInjectedQcaPat,
 } from "./secrets/credential-store.ts";
+import {
+  resolveWebAccessConfig,
+  type WebAccessConfig,
+} from "./web/access-config.ts";
+import {
+  startWebAccessServer,
+  type WebAccessServerHandle,
+} from "./web/access-server.ts";
 import { Registry } from "./storage/registry.ts";
 import { WorkspaceManager } from "./workspaces/workspace-manager.ts";
 import { DynamicKnowledgeService } from "./knowledge/dynamic-service.ts";
@@ -396,6 +406,7 @@ export class AppHost {
   readonly #reconcileTimer: ReturnType<typeof setInterval> | null;
   readonly #maintenanceTimer: ReturnType<typeof setInterval> | null;
   readonly #workspaces: WorkspaceManager;
+  readonly #webAccessServer: WebAccessServerHandle | null;
   #closed = false;
 
   private constructor(options: {
@@ -415,6 +426,7 @@ export class AppHost {
     reconcileTimer?: ReturnType<typeof setInterval> | null;
     maintenanceTimer?: ReturnType<typeof setInterval> | null;
     workspaces: WorkspaceManager;
+    webAccessServer?: WebAccessServerHandle | null;
     workbenchOpenUrl?: string | null;
   }) {
     this.#registry = options.registry;
@@ -432,6 +444,7 @@ export class AppHost {
     this.#reconcileTimer = options.reconcileTimer ?? null;
     this.#maintenanceTimer = options.maintenanceTimer ?? null;
     this.#workspaces = options.workspaces;
+    this.#webAccessServer = options.webAccessServer ?? null;
     this.readiness = options.readiness;
     this.workbenchOpenUrl = options.workbenchOpenUrl ?? null;
   }
@@ -454,14 +467,27 @@ export class AppHost {
     let healthTimer: ReturnType<typeof setInterval> | null = null;
     let reconcileTimer: ReturnType<typeof setInterval> | null = null;
     let maintenanceTimer: ReturnType<typeof setInterval> | null = null;
+    let webAccessServer: WebAccessServerHandle | null = null;
     const workspaces = new WorkspaceManager(paths.workspacesDir);
     try {
       const credentials = CredentialStore.open(paths.credentialsFile);
       const knownSecrets = () => credentials.redactionSecrets();
+      const webAccessConfig = (): WebAccessConfig =>
+        resolveWebAccessConfig({
+          enabled: readSettings(paths).webAccessEnabled,
+          exaApiKey: readInjectedExaApiKey(),
+          braveApiKey: readInjectedBraveApiKey(),
+        });
+      webAccessServer = await startWebAccessServer({ config: webAccessConfig });
       runtime = await RuntimeHost.start({
         paths,
         sessionStore: registry,
         knowloomMcpUrl: () => readSettings(paths).knowloomMcpUrl,
+        webAccess: () => ({
+          url: webAccessServer!.url,
+          token: webAccessServer!.token,
+          config: webAccessConfig(),
+        }),
       });
       const automationResources = ensureLocalAutomationResources(
         registry,
@@ -706,10 +732,12 @@ export class AppHost {
         reconcileTimer,
         maintenanceTimer,
         workspaces,
+        webAccessServer,
         workbenchOpenUrl: workbenchAdapter.openUrl(),
       });
     } catch (error) {
       workbenchAdapter?.stopListening();
+      if (webAccessServer !== null) await webAccessServer.close();
       if (healthTimer !== null) clearInterval(healthTimer);
       if (reconcileTimer !== null) clearInterval(reconcileTimer);
       if (maintenanceTimer !== null) clearInterval(maintenanceTimer);
@@ -721,6 +749,7 @@ export class AppHost {
       if (dreamScheduler !== null) await dreamScheduler.stop();
       if (channelSupervisor !== null) await channelSupervisor.stop();
       if (runtime !== null) await runtime.close();
+      if (webAccessServer !== null) await webAccessServer.close();
       workspaces.close();
       registry.close();
       throw error;
@@ -743,6 +772,9 @@ export class AppHost {
       () => this.#dreamScheduler.stop(),
       () => this.#supervisor.stop(),
       () => this.#runtime.close(),
+      async () => {
+        if (this.#webAccessServer !== null) await this.#webAccessServer.close();
+      },
     ];
     let failure: unknown = null;
     for (const step of steps) {

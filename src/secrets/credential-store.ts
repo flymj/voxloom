@@ -240,6 +240,8 @@ export class CredentialStore {
       readInjectedFeishuSecret() ?? "",
       readInjectedPzoneToken() ?? "",
       readInjectedQcaPat() ?? "",
+      readInjectedBraveApiKey() ?? "",
+      readInjectedExaApiKey() ?? "",
     ].filter(Boolean))];
   }
 }
@@ -263,6 +265,20 @@ export function readInjectedQcaPat(
   environment: Readonly<Record<string, string | undefined>> = process.env,
 ): string | null {
   const value = environment.VOXLOOM_QCA_PAT?.trim();
+  return value ? value : null;
+}
+
+export function readInjectedBraveApiKey(
+  environment: Readonly<Record<string, string | undefined>> = process.env,
+): string | null {
+  const value = environment.VOXLOOM_BRAVE_API_KEY?.trim();
+  return value ? value : null;
+}
+
+export function readInjectedExaApiKey(
+  environment: Readonly<Record<string, string | undefined>> = process.env,
+): string | null {
+  const value = environment.VOXLOOM_EXA_API_KEY?.trim();
   return value ? value : null;
 }
 

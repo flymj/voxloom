@@ -19,6 +19,13 @@ import {
   warnKnowloomMcp,
 } from "../knowledge/knowloom-runtime.ts";
 import {
+  appendWebAccessInstruction,
+  warnWebAccessMcp,
+  WEB_ACCESS_SERVER_NAME,
+  webAccessMcpServerConfig,
+  type WebAccessConfig,
+} from "../web/access-config.ts";
+import {
   IntakeContractError,
   parseUnifiedIntakeDecision,
   type UnifiedIntakeDecision,
@@ -134,6 +141,7 @@ export interface GenericRunInput {
   limits?: CodingRuntimeLimits;
   intentMode?: "auto" | "fast";
   knowloomKbs?: readonly string[];
+  webAccessEnabled?: boolean;
 }
 
 export type RuntimeCapability = "read" | "write";
@@ -231,6 +239,13 @@ export interface RuntimeHostOptions {
   sessionStore: RuntimeSessionStore;
   modelGateway?: llmGateway.ModelGateway;
   knowloomMcpUrl?: () => string;
+  webAccess?: () => WebAccessBinding | null;
+}
+
+export interface WebAccessBinding {
+  url: string;
+  token: string;
+  config: WebAccessConfig;
 }
 
 interface RpcResponse {
@@ -429,6 +444,11 @@ export class RuntimeHost implements CodingRuntimePort {
   readonly #sessionStore: RuntimeSessionStore;
   readonly #knowloomMcpUrl: (() => string) | undefined;
   readonly #knowloomMcpState = new Map<string, Record<string, unknown>>();
+  readonly #webAccess: (() => WebAccessBinding | null) | undefined;
+  readonly #webAccessMcpState = new Map<
+    string,
+    { url: string; enabled: boolean; probedAt: number }
+  >();
   readonly #previousPackRoots: string | undefined;
   #closed = false;
 
@@ -441,6 +461,7 @@ export class RuntimeHost implements CodingRuntimePort {
     this.#paths = options.paths;
     this.#sessionStore = options.sessionStore;
     this.#knowloomMcpUrl = options.knowloomMcpUrl;
+    this.#webAccess = options.webAccess;
     this.#previousPackRoots = previousPackRoots;
   }
 
@@ -817,6 +838,10 @@ export class RuntimeHost implements CodingRuntimePort {
         existing.repositoryRootDigest === rootDigest
       ) {
         await this.#ensureKnowloomMcp(existing.repositoryId);
+        await this.#ensureWebAccessMcp(
+          existing.repositoryId,
+          input.webAccessEnabled === true,
+        );
         return existing;
       }
     }
@@ -834,6 +859,7 @@ export class RuntimeHost implements CodingRuntimePort {
       });
     }
     await this.#ensureKnowloomMcp(repositoryId);
+    await this.#ensureWebAccessMcp(repositoryId, input.webAccessEnabled === true);
     const created = await this.#dispatchResult("runtime.coding.create_session", {
       repository_id: repositoryId,
       contract_version: sessionManager.AGENT_RUN_CODING_CONTRACT_VERSION,
@@ -906,7 +932,10 @@ export class RuntimeHost implements CodingRuntimePort {
       access_mode: input.requestedCapabilities.includes("write")
         ? "controlled_write"
         : "read_only",
-      instructions: appendKnowloomInstruction(input.instructions, input.knowloomKbs),
+      instructions: appendWebAccessInstruction(
+        appendKnowloomInstruction(input.instructions, input.knowloomKbs),
+        input.webAccessEnabled === true ? this.#webAccessConfig() : null,
+      ),
       negotiated_protocol_capabilities: [
         ...contracts.RUNTIME_INTENT_CAPABILITIES,
         ...intentResolution.RUNTIME_GOAL_CONTRACT_CAPABILITIES,
@@ -954,6 +983,50 @@ export class RuntimeHost implements CodingRuntimePort {
         url,
         status: "failed",
         probed_at: Date.now(),
+      });
+    }
+  }
+
+  #webAccessConfig(): WebAccessConfig | null {
+    const binding = this.#webAccess?.() ?? null;
+    return binding === null || !binding.config.enabled ? null : binding.config;
+  }
+
+  async #ensureWebAccessMcp(
+    repositoryId: string,
+    enabled: boolean,
+  ): Promise<void> {
+    const binding = this.#webAccess?.() ?? null;
+    if (binding === null || !binding.config.enabled) return;
+    const previous = this.#webAccessMcpState.get(repositoryId);
+    if (
+      previous !== undefined &&
+      previous.url === binding.url &&
+      previous.enabled === enabled
+    ) {
+      return;
+    }
+    try {
+      await this.#dispatchResult("runtime.coding.upsert_mcp", {
+        repository_id: repositoryId,
+        name: WEB_ACCESS_SERVER_NAME,
+        config: {
+          ...webAccessMcpServerConfig(binding.url, binding.token),
+          enabled,
+        },
+      });
+      this.#webAccessMcpState.set(repositoryId, {
+        url: binding.url,
+        enabled,
+        probedAt: Date.now(),
+      });
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      warnWebAccessMcp("runtime.coding.upsert_mcp failed", detail);
+      this.#webAccessMcpState.set(repositoryId, {
+        url: binding.url,
+        enabled: false,
+        probedAt: Date.now(),
       });
     }
   }

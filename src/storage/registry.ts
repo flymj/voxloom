@@ -45,7 +45,7 @@ import {
   type WorkspacePoolCreate,
 } from "../automation/model.ts";
 
-export const REGISTRY_SCHEMA_VERSION = 32;
+export const REGISTRY_SCHEMA_VERSION = 33;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS schema_meta(
@@ -238,6 +238,7 @@ CREATE TABLE IF NOT EXISTS installations(
   coding_workspace_id TEXT,
   knowloom_kb TEXT,
   reply_mode TEXT NOT NULL DEFAULT 'mention_only',
+  web_access_enabled INTEGER NOT NULL DEFAULT 0,
   dream_time_override TEXT,
   enabled INTEGER NOT NULL,
   revision INTEGER NOT NULL,
@@ -806,6 +807,7 @@ interface InstallationRow {
   coding_workspace_id: string | null;
   knowloom_kb: string | null;
   reply_mode: string;
+  web_access_enabled: number;
   dream_time_override: string | null;
   enabled: number;
   revision: number;
@@ -1145,6 +1147,7 @@ function installationFromRow(row: InstallationRow): ConversationInstallation {
     codingWorkspaceId: row.coding_workspace_id,
     knowloomKb: row.knowloom_kb,
     replyMode: row.reply_mode === "adaptive" ? "adaptive" : "mention_only",
+    webAccessEnabled: row.web_access_enabled === 1,
     dreamTimeOverride: row.dream_time_override,
     enabled: row.state === "active" && row.enabled === 1,
     revision: row.revision,
@@ -2007,6 +2010,15 @@ export class Registry {
             "INTEGER NOT NULL DEFAULT 0",
           );
           current = 32;
+        }
+        if (current === 32) {
+          addColumnIfMissing(
+            db,
+            "installations",
+            "web_access_enabled",
+            "INTEGER NOT NULL DEFAULT 0",
+          );
+          current = 33;
         }
         if (current !== version.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
@@ -3586,6 +3598,35 @@ export class Registry {
       const installation = this.getInstallation(installationId)!;
       this.audit("installation.reply_mode", "installation", installationId, {
         replyMode,
+        revision: installation.revision,
+      });
+      return installation;
+    }).immediate();
+  }
+
+  setInstallationWebAccess(
+    installationId: string,
+    webAccessEnabled: boolean,
+    expectedRevision: number,
+  ): ConversationInstallation {
+    return this.db.transaction(() => {
+      const current = this.getInstallation(installationId);
+      if (current === null || current.revision !== expectedRevision) {
+        throw new RevisionConflictError("binding revision conflict");
+      }
+      const changed = this.db
+        .query(
+          `UPDATE installations
+           SET web_access_enabled=?,revision=revision+1,updated_at=?
+           WHERE installation_id=? AND revision=?`,
+        )
+        .run(webAccessEnabled ? 1 : 0, Date.now(), installationId, expectedRevision);
+      if (Number(changed.changes) !== 1) {
+        throw new RevisionConflictError("binding revision conflict");
+      }
+      const installation = this.getInstallation(installationId)!;
+      this.audit("installation.web_access", "installation", installationId, {
+        webAccessEnabled,
         revision: installation.revision,
       });
       return installation;

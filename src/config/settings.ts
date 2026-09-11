@@ -44,6 +44,7 @@ const settingsSchema = z
       .min(1)
       .max(MAX_CONCURRENT_INBOX)
       .default(DEFAULT_MAX_CONCURRENT_INBOX),
+    webAccessEnabled: z.boolean().default(false),
   })
   .strict();
 
@@ -88,6 +89,7 @@ export function writeSettings(
     codingBriefTimeoutMs?: number | undefined;
     codingBriefSettlementMarginMs?: number | undefined;
     maxConcurrentInbox?: number | undefined;
+    webAccessEnabled?: boolean | undefined;
   },
 ): VoxLoomSettings {
   const current = readSettings(paths);
@@ -103,6 +105,9 @@ export function writeSettings(
   }
   if (patch.maxConcurrentInbox !== undefined) {
     next.maxConcurrentInbox = patch.maxConcurrentInbox;
+  }
+  if (patch.webAccessEnabled !== undefined) {
+    next.webAccessEnabled = patch.webAccessEnabled;
   }
   const validated = settingsSchema.parse(next);
   const path = settingsPath(paths);

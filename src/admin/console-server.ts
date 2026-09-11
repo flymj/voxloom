@@ -694,6 +694,20 @@ async function routeRequest(
       body.expectedRevision,
     ));
   }
+  const installationWebAccess = path.match(
+    /^\/api\/admin\/v1\/installations\/([^/]+)\/web-access$/u,
+  );
+  if (installationWebAccess !== null && request.method === "POST") {
+    const body = z.object({
+      enabled: z.boolean(),
+      expectedRevision: z.number(),
+    }).parse(await requestBody(request));
+    return jsonResponse(200, admin.setInstallationWebAccess(
+      decodeURIComponent(installationWebAccess[1]!),
+      body.enabled,
+      body.expectedRevision,
+    ));
+  }
   const knowledgeMatch = path.match(
     /^\/api\/admin\/v1\/installations\/([^/]+)\/knowledge$/u,
   );

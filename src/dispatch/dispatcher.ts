@@ -951,6 +951,7 @@ export class Dispatcher {
             modelId: agent.modelId,
             message: event.text,
             knowloomKbs: agent.knowloomKbs,
+            webAccessEnabled: installation.webAccessEnabled,
           },
           {
             afterSequence: delivery.afterSequence,

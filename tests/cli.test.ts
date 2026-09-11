@@ -19,6 +19,9 @@ import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
 
 const roots: string[] = [];
 
+delete process.env.VOXLOOM_QCA_ENDPOINT;
+delete process.env.VOXLOOM_QCA_PAT;
+
 test("resolves an Aerie coding executor with an explicit Runtime rollback", () => {
   const dataDir = mkdtempSync(join(tmpdir(), "voxloom-executor-paths-"));
   roots.push(dataDir);
@@ -1267,7 +1270,7 @@ test("doctor deep proves two isolated groups without live credentials", async ()
   expect(report.codingForegroundRecovery).toBe("passed");
   expect(report.codingProtocolCompatibility).toBe("passed");
   expect(report.codingTaskDiagnostics).toMatchObject({
-    registrySchemaVersion: 32,
+    registrySchemaVersion: 33,
     workspaceSchemaVersions: [],
     schedulesWithoutTasks: { count: 0, ids: [] },
     tasksWithoutSchedules: { count: 0, ids: [] },

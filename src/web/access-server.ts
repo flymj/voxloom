@@ -1,0 +1,205 @@
+import { randomUUID } from "node:crypto";
+
+import { searchWeb, WebSearchError, type WebSearchResult } from "./brave-search.ts";
+import { searchWebExa } from "./exa-search.ts";
+import { searchWebKeyless } from "./keyless-search.ts";
+import { fetchPage, PageFetchError } from "./page-fetch.ts";
+
+import type { WebAccessConfig } from "./access-config.ts";
+
+export interface WebAccessServerHandle {
+  url: string;
+  token: string;
+  close(): Promise<void>;
+}
+
+const PROTOCOL_VERSION = "2024-11-05";
+
+const TOOL_DESCRIPTORS = [
+  {
+    name: "web_search",
+    description:
+      "Search the public web and return titles, URLs, and snippets. Uses Exa when an Exa key is configured, Brave Search when a Brave key is configured, otherwise a keyless HTML search fallback.",
+    input_schema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Search query" },
+        count: { type: "number", description: "Result count between 1 and 10" },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "web_fetch",
+    description:
+      "Fetch one public http(s) page and return its readable text. Loopback and private-network addresses are refused.",
+    input_schema: {
+      type: "object",
+      properties: {
+        url: { type: "string", description: "Public http(s) URL to fetch" },
+      },
+      required: ["url"],
+    },
+  },
+] as const;
+
+interface JsonRpcRequest {
+  jsonrpc?: unknown;
+  id?: unknown;
+  method?: unknown;
+  params?: unknown;
+}
+
+function jsonBody(payload: unknown, status = 200): Response {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+function rpcError(id: unknown, code: number, message: string): Response {
+  return jsonBody({ jsonrpc: "2.0", id: id ?? null, error: { code, message } });
+}
+
+function toolFailure(id: unknown, message: string): Response {
+  return jsonBody({
+    jsonrpc: "2.0",
+    id,
+    result: { content: [{ type: "text", text: message }], isError: true },
+  });
+}
+
+function toolText(id: unknown, text: string): Response {
+  return jsonBody({
+    jsonrpc: "2.0",
+    id,
+    result: { content: [{ type: "text", text }], isError: false },
+  });
+}
+
+function record(value: unknown): Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+export async function startWebAccessServer(options: {
+  config: WebAccessConfig | (() => WebAccessConfig);
+  fetchImpl?: typeof fetch;
+  port?: number;
+}): Promise<WebAccessServerHandle> {
+  const token = randomUUID().replaceAll("-", "");
+  const configSource = options.config;
+  const currentConfig = (): WebAccessConfig =>
+    typeof configSource === "function" ? configSource() : configSource;
+  const fetchImpl = options.fetchImpl;
+
+  const server = Bun.serve({
+    port: options.port ?? 0,
+    hostname: "127.0.0.1",
+    fetch: async (request: Request): Promise<Response> => {
+      if (request.method !== "POST") {
+        return new Response(JSON.stringify({ error: "method not allowed" }), {
+          status: 405,
+          headers: { allow: "POST", "content-type": "application/json" },
+        });
+      }
+      const authorization = request.headers.get("authorization") ?? "";
+      if (authorization !== `Bearer ${token}`) {
+        return jsonBody({ error: "unauthorized" }, 401);
+      }
+      let parsed: JsonRpcRequest;
+      try {
+        parsed = (await request.json()) as JsonRpcRequest;
+      } catch {
+        return rpcError(null, -32700, "body is not valid JSON");
+      }
+      const id = parsed.id;
+      const method = String(parsed.method ?? "");
+      if (id === undefined) {
+        return new Response(null, { status: 202 });
+      }
+      const params = record(parsed.params);
+      switch (method) {
+        case "initialize":
+          return jsonBody({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              protocolVersion:
+                typeof params.protocolVersion === "string"
+                  ? params.protocolVersion
+                  : PROTOCOL_VERSION,
+              capabilities: { tools: {} },
+              serverInfo: { name: "voxloom-web", version: "1.0.0" },
+            },
+          });
+        case "ping":
+          return jsonBody({ jsonrpc: "2.0", id, result: {} });
+        case "tools/list":
+          return jsonBody({ jsonrpc: "2.0", id, result: { tools: TOOL_DESCRIPTORS } });
+        case "tools/call": {
+          const name = String(params.name ?? "");
+          const args = record(params.arguments);
+          if (name === "web_search") {
+            const query = String(args.query ?? "").trim();
+            if (query === "") return rpcError(id, -32602, "web_search requires a query");
+            try {
+              const config = currentConfig();
+              const shared = {
+                query,
+                ...(typeof args.count === "number" ? { count: args.count } : {}),
+                ...(fetchImpl === undefined ? {} : { fetchImpl }),
+              };
+              const results: WebSearchResult[] = config.mode === "exa"
+                ? await searchWebExa({ ...shared, apiKey: config.exaApiKey ?? "" })
+                : config.mode === "brave"
+                  ? await searchWeb({ ...shared, apiKey: config.braveApiKey ?? "" })
+                  : await searchWebKeyless(shared);
+              const text = results.length === 0
+                ? "No web results."
+                : results
+                    .map((item) => `- ${item.title} (${item.url})\n  ${item.description}`)
+                    .join("\n");
+              return toolText(id, text);
+            } catch (error) {
+              const code = error instanceof WebSearchError ? error.code : "network";
+              return toolFailure(
+                id,
+                `web_search failed (${code}): ${error instanceof Error ? error.message : String(error)}`,
+              );
+            }
+          }
+          if (name === "web_fetch") {
+            const url = String(args.url ?? "").trim();
+            if (url === "") return rpcError(id, -32602, "web_fetch requires a url");
+            try {
+              const page = await fetchPage({
+                url,
+                ...(fetchImpl === undefined ? {} : { fetchImpl }),
+              });
+              return toolText(id, `URL: ${page.url}\n\n${page.text}`);
+            } catch (error) {
+              const code = error instanceof PageFetchError ? error.code : "network";
+              return toolFailure(
+                id,
+                `web_fetch failed (${code}): ${error instanceof Error ? error.message : String(error)}`,
+              );
+            }
+          }
+          return rpcError(id, -32602, `unknown tool ${name}`);
+        }
+        default:
+          return rpcError(id, -32601, `unsupported method ${method}`);
+      }
+    },
+  });
+
+  return {
+    url: `http://127.0.0.1:${server.port}/mcp`,
+    token,
+    close: async () => {
+      await server.stop(true);
+    },
+  };
+}

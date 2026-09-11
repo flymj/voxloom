@@ -289,6 +289,7 @@ export interface ConversationInstallation {
   // definition; the column stays for migration provenance only.
   knowloomKb: string | null;
   replyMode: "mention_only" | "adaptive";
+  webAccessEnabled: boolean;
   dreamTimeOverride: string | null;
   enabled: boolean;
   revision: number;

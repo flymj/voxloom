@@ -41,6 +41,7 @@ function installation(): ConversationInstallation {
     codingWorkspaceId: null,
     knowloomKb: null,
     replyMode: "mention_only",
+    webAccessEnabled: false,
     dreamTimeOverride: null,
     enabled: true,
     revision: 1,
