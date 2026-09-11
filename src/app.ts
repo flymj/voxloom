@@ -7,6 +7,7 @@ import { PzoneAdapter } from "./channels/pzone/adapter.ts";
 import { WorkbenchAdapter } from "./channels/workbench/adapter.ts";
 import { ensureWorkbenchConnection } from "./channels/workbench/ensure.ts";
 import { ChannelRouter } from "./channels/router.ts";
+import { ChannelSupervisor } from "./channels/supervisor.ts";
 import type { VoxLoomPaths } from "./config/paths.ts";
 import { readSettings } from "./config/settings.ts";
 import { Dispatcher } from "./dispatch/dispatcher.ts";
@@ -49,6 +50,10 @@ import {
 import { AnnouncementScheduler } from "./announcements/scheduler.ts";
 
 const WORKSPACE_MAINTENANCE_MS = 60 * 60 * 1_000;
+// The console edits connections in its own process, so serve re-reads the
+// registry on this cadence. Slower than health sampling to keep a refused
+// connection from being retried every second.
+const CHANNEL_RECONCILE_MS = 5_000;
 
 function resolveAerieBinary(paths: VoxLoomPaths, required: boolean): string | null {
   const candidate = isAbsolute(paths.aerieBinary)
@@ -370,8 +375,9 @@ export class AppHost {
   readonly #announcementScheduler: AnnouncementScheduler;
   readonly #dreamScheduler: DreamScheduler;
   readonly #channels: ChannelRouter;
-  readonly #connectionIds: string[];
+  readonly #supervisor: ChannelSupervisor;
   readonly #healthTimer: ReturnType<typeof setInterval> | null;
+  readonly #reconcileTimer: ReturnType<typeof setInterval> | null;
   readonly #maintenanceTimer: ReturnType<typeof setInterval> | null;
   readonly #workspaces: WorkspaceManager;
   #closed = false;
@@ -386,9 +392,10 @@ export class AppHost {
     announcementScheduler: AnnouncementScheduler;
     dreamScheduler: DreamScheduler;
     channels: ChannelRouter;
-    connectionIds: string[];
+    supervisor: ChannelSupervisor;
     readiness: AppReadiness;
     healthTimer?: ReturnType<typeof setInterval> | null;
+    reconcileTimer?: ReturnType<typeof setInterval> | null;
     maintenanceTimer?: ReturnType<typeof setInterval> | null;
     workspaces: WorkspaceManager;
     workbenchOpenUrl?: string | null;
@@ -402,8 +409,9 @@ export class AppHost {
     this.#announcementScheduler = options.announcementScheduler;
     this.#dreamScheduler = options.dreamScheduler;
     this.#channels = options.channels;
-    this.#connectionIds = options.connectionIds;
+    this.#supervisor = options.supervisor;
     this.#healthTimer = options.healthTimer ?? null;
+    this.#reconcileTimer = options.reconcileTimer ?? null;
     this.#maintenanceTimer = options.maintenanceTimer ?? null;
     this.#workspaces = options.workspaces;
     this.readiness = options.readiness;
@@ -423,8 +431,9 @@ export class AppHost {
     let announcementScheduler: AnnouncementScheduler | null = null;
     let dreamScheduler: DreamScheduler | null = null;
     let channels: ChannelRouter | null = null;
-    let connectionIds: string[] = [];
+    let channelSupervisor: ChannelSupervisor | null = null;
     let healthTimer: ReturnType<typeof setInterval> | null = null;
+    let reconcileTimer: ReturnType<typeof setInterval> | null = null;
     let maintenanceTimer: ReturnType<typeof setInterval> | null = null;
     const workspaces = new WorkspaceManager(paths.workspacesDir);
     try {
@@ -634,65 +643,27 @@ export class AppHost {
         workspaces,
         service: new DreamService({ registry, workspaces, runtime }),
       });
-      const connections = registry.listConnections().filter((item) => item.enabled);
-      connectionIds = connections.map((item) => item.connectionId);
       const adapter = channels;
+      const supervisor = new ChannelSupervisor({
+        registry,
+        channels: adapter,
+        readiness: readiness.channels,
+      });
+      channelSupervisor = supervisor;
       purgeEnabledWorkspaces(registry, workspaces, Date.now());
       maintenanceTimer = setInterval(() => {
         purgeEnabledWorkspaces(registry, workspaces, Date.now());
       }, WORKSPACE_MAINTENANCE_MS);
       maintenanceTimer.unref?.();
-      const settled = await Promise.allSettled(
-        connections.map((connection) => adapter.connect(connection)),
-      );
-      for (let index = 0; index < connections.length; index += 1) {
-        const connection = connections[index]!;
-        const result = settled[index]!;
-        if (result.status === "rejected") {
-          const detail =
-            result.reason instanceof Error ? result.reason.message : "connection failed";
-          registry.updateConnectionHealth(connection.connectionId, "degraded", detail);
-          readiness.channels[connection.connectionId] = {
-            state: "degraded",
-            detail,
-            updatedAt: Date.now(),
-          };
-        } else {
-          readiness.channels[connection.connectionId] = adapter.health(
-            connection.connectionId,
-          );
-        }
-      }
-      const monitoredConnectionIds = connections
-        .map((connection, index) => ({
-          connectionId: connection.connectionId,
-          settled: settled[index]!,
-        }))
-        .filter(
-          ({ connectionId, settled: result }) =>
-            result.status === "fulfilled" ||
-            adapter.health(connectionId).state !== "stopped",
-        )
-        .map(({ connectionId }) => connectionId);
-      if (monitoredConnectionIds.length > 0) {
-        healthTimer = setInterval(() => {
-          for (const connectionId of monitoredConnectionIds) {
-            const health = adapter.health(connectionId);
-            readiness.channels[connectionId] = health;
-            try {
-              registry.updateConnectionHealth(
-                connectionId,
-                health.state,
-                health.detail,
-              );
-            } catch {
-              // A later storage health check reports registry failures. The
-              // monitor must not crash an otherwise reconnecting SDK client.
-            }
-          }
-        }, 1_000);
-        healthTimer.unref?.();
-      }
+      await supervisor.reconcile();
+      healthTimer = setInterval(() => {
+        supervisor.sampleHealth();
+      }, 1_000);
+      healthTimer.unref?.();
+      reconcileTimer = setInterval(() => {
+        void supervisor.reconcile();
+      }, CHANNEL_RECONCILE_MS);
+      reconcileTimer.unref?.();
       dispatcher.start();
       taskScheduler.start();
       notificationScheduler.start();
@@ -709,15 +680,17 @@ export class AppHost {
         announcementScheduler,
         dreamScheduler,
         channels: adapter,
-        connectionIds,
+        supervisor,
         readiness,
         healthTimer,
+        reconcileTimer,
         maintenanceTimer,
         workspaces,
         workbenchOpenUrl: workbenchAdapter.openUrl(),
       });
     } catch (error) {
       if (healthTimer !== null) clearInterval(healthTimer);
+      if (reconcileTimer !== null) clearInterval(reconcileTimer);
       if (maintenanceTimer !== null) clearInterval(maintenanceTimer);
       if (dispatcher !== null) await dispatcher.stop();
       if (taskScheduler !== null) await taskScheduler.stop();
@@ -725,11 +698,7 @@ export class AppHost {
       if (automationScheduler !== null) await automationScheduler.stop();
       if (announcementScheduler !== null) await announcementScheduler.stop();
       if (dreamScheduler !== null) await dreamScheduler.stop();
-      if (channels !== null) {
-        await Promise.allSettled(
-          connectionIds.map((connectionId) => channels!.disconnect(connectionId)),
-        );
-      }
+      if (channelSupervisor !== null) await channelSupervisor.stop();
       if (runtime !== null) await runtime.close();
       workspaces.close();
       registry.close();
@@ -741,6 +710,7 @@ export class AppHost {
     if (this.#closed) return;
     this.#closed = true;
     if (this.#healthTimer !== null) clearInterval(this.#healthTimer);
+    if (this.#reconcileTimer !== null) clearInterval(this.#reconcileTimer);
     if (this.#maintenanceTimer !== null) clearInterval(this.#maintenanceTimer);
     await this.#dispatcher.stop();
     await this.#taskScheduler.stop();
@@ -748,11 +718,7 @@ export class AppHost {
     await this.#automationScheduler.stop();
     await this.#announcementScheduler.stop();
     await this.#dreamScheduler.stop();
-    await Promise.allSettled(
-      this.#connectionIds.map((connectionId) =>
-        this.#channels.disconnect(connectionId),
-      ),
-    );
+    await this.#supervisor.stop();
     await this.#runtime.close();
     this.#workspaces.close();
     this.#registry.close();

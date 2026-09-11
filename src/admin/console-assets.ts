@@ -439,7 +439,7 @@ function channelConnectionFields(provider, item, editing) {
       + field("clientId", "PZone 网关地址", item.clientId || "", { type: "url", wide: true, maxLength: 500, placeholder: "http://127.0.0.1:8140", hint: "从 PZone 创建 bot 页面复制。输入框留空时显示的本机地址只是示例，不会自动填入；异机部署请用 VoxLoom 能访问的域名或服务器地址。不要填 /api/bot、帖子链接或带 token 的链接。" })
       + field("robotCode", "Bot Handle", item.robotCode || "", { pattern: "[a-z0-9_]{2,20}", maxLength: 20, placeholder: "scout", hint: "PZone 创建 bot 时指定的账号名，不带 @，不是显示名；2–20 位小写字母、数字或下划线。" })
       + field("clientSecret", "Bot Token", editing ? "" : item.clientSecret || "", { type: "password", wide: true, required: !editing, autocomplete: "new-password", hint: editing ? "留空保持现有凭据。若在 PZone 轮换了 token，请把新 token 填在这里；旧 token 已失效。" : "PZone 创建 bot 后生成的专属凭据；不是 PZone 网页登录凭据，也不是 VoxLoom 控制台或工作台的访问令牌。" })
-      + '<div class="form-note"><strong>保存后的操作</strong><br>启动或重启 <span class="mono">voxloom serve</span>，在 PZone 发帖 @你的handle，再到本页“已发现会话”绑定 Agent。若尚无 Agent，请先到“Agents”创建。PZone 内置流式回复，无需配置卡片模板。</div>';
+      + '<div class="form-note"><strong>保存后的操作</strong><br>保存即生效，几秒内 <span class="mono">voxloom serve</span> 会自己接上，不用重启。在 PZone 发帖 @你的handle，再到本页“已发现会话”绑定 Agent。若尚无 Agent，请先到“Agents”创建。PZone 内置流式回复，无需配置卡片模板。</div>';
   }
   if (provider === "workbench") {
     if (!editing) return '<div class="form-note">本地工作台无需外部账号或凭据。保存时由本机签发访问令牌；启动或重启 <span class="mono">voxloom serve</span> 后，用终端输出的工作台链接访问。</div>';
@@ -460,7 +460,7 @@ function channelPresentationFields(item) {
     + field("codingCardTemplateId", "代码卡片模板 ID", item.codingCardTemplateId || "", { required: false, hint: "可选；留空时沿用问答卡片，旧连接行为不变。" })
     + field("streamingCardContentKey", "卡片内容字段", item.streamingCardContentKey || "content", {})
     + field("reactionEmoji", "收到消息时的表情", item.reactionEmoji || "", { required: false, hint: "思考期间点在你发的那条消息上，开始输出后拿掉；留空则不使用。" })
-    + '<div class="form-note">单聊默认 Agent 请用渠道卡片上的“默认 Agent”单独设置。更改连接身份或凭据后需要重启 serve 才会接到新连接。</div>';
+    + '<div class="form-note">单聊默认 Agent 请用渠道卡片上的“默认 Agent”单独设置。更改连接身份或凭据后，运行中的 serve 会在几秒内自动断开旧连接并用新凭据接回。</div>';
 }
 function changeChannelProvider(form, provider) {
   const group = form.querySelector("[data-channel-provider]");
