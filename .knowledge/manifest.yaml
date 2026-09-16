@@ -1,0 +1,31 @@
+schema: knowloom-from-code.manifest.v1
+repo: voxloom
+generated_from_commit: 2aedf256898c41e7cb382c23008a543735dc29bb
+last_verified_commit: 2aedf256898c41e7cb382c23008a543735dc29bb
+language: zh-CN
+corpus:
+  - 00-overview.md
+  - 01-features.md
+  - 02-usage.md
+  - 03-channels-conversations.md
+  - 04-coding-tasks.md
+  - 05-knowledge-dream.md
+  - 06-automation-announcements.md
+  - 07-storage-workspaces.md
+  - 08-release-verification.md
+  - 09-troubleshooting.md
+  - 10-cli-reference.md
+models:
+  - repo.json
+  - concepts.json
+  - symbols.json
+  - docs.json
+  - changelog.jsonl
+refresh_policy: incremental-on-git-change
+grounding:
+  - README.md
+  - package.json
+  - src/cli.ts
+  - src/doctor.ts
+  - docs/operators/*.md
+  - skills/voxloom/SKILL.md

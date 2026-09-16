@@ -1,0 +1,43 @@
+{
+  "schema": "knowloom-from-code.repo.v1",
+  "name": "voxloom",
+  "generated_from_commit": "2aedf256898c41e7cb382c23008a543735dc29bb",
+  "last_verified_commit": "2aedf256898c41e7cb382c23008a543735dc29bb",
+  "language": "typescript",
+  "runtime": "bun",
+  "entrypoint": "src/main.ts",
+  "bin": { "voxloom": "src/main.ts" },
+  "version": "0.1.1",
+  "remotes": {
+    "alibaba": "git@gitlab.alibaba-inc.com:luoti.mj/voxloom.git",
+    "origin": "https://origin.cursor.com/flymj/voxloom.git"
+  },
+  "default_branches": { "alibaba": "master", "origin": "main" },
+  "local_lines": { "master": "alibaba/master", "origin-publish": "origin/main" },
+  "dependencies": {
+    "@aerie/agent-core": "file:../flyclaw-runtime/agent-core",
+    "@larksuiteoapi/node-sdk": "^1.73.0",
+    "dingtalk-stream": "2.1.7-beta.1",
+    "zod": "3.25.76"
+  },
+  "subsystems": [
+    { "id": "channels", "path": "src/channels", "role": "provider adapters (dingtalk/feishu/pzone/workbench), router, supervisor" },
+    { "id": "dispatch-intake", "path": "src/dispatch,src/intake", "role": "message dispatch, intake routing, stream delivery, task admission" },
+    { "id": "runtime", "path": "src/runtime", "role": "in-process Flyclaw Runtime host" },
+    { "id": "coding", "path": "src/coding", "role": "durable coding task pipeline, attempts, projection, outbox reconciliation" },
+    { "id": "delegation", "path": "src/aerie,src/qca", "role": "Aerie/QCA executor adapters and readiness" },
+    { "id": "knowledge", "path": "src/knowledge", "role": "static KnowLoom import, dynamic accumulation, observer, bridge, scope server" },
+    { "id": "automation", "path": "src/automation", "role": "nodes, workspace pools, routines, jobs, leases, tick host" },
+    { "id": "announcements", "path": "src/announcements", "role": "proactive broadcast draft/confirm/delivery" },
+    { "id": "admin", "path": "src/admin", "role": "AdminService and embedded console server" },
+    { "id": "storage", "path": "src/storage,src/workspaces,src/events", "role": "global registry, per-installation workspaces, event store and projection" },
+    { "id": "release", "path": "src/release,scripts", "role": "compile, install, family OTA, smoke, live gates" },
+    { "id": "dream", "path": "src/dream", "role": "dream journal" }
+  ],
+  "validation": [
+    "bun install --frozen-lockfile",
+    "bun test",
+    "bun run typecheck",
+    "bun run verify"
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "schema": "knowloom-from-code.docs.v1",
+  "generated_from_commit": "2aedf256898c41e7cb382c23008a543735dc29bb",
+  "docs": [
+    { "path": ".knowledge/00-overview.md", "title": "VoxLoom 总览", "topics": ["定位与边界", "运行形态", "子系统地图", "隔离模型", "验收边界"] },
+    { "path": ".knowledge/01-features.md", "title": "VoxLoom 特性列表", "topics": ["Agent", "会话隔离", "Channel", "coding tasks", "知识", "自动化", "广播", "管理面", "存储", "发布"] },
+    { "path": ".knowledge/02-usage.md", "title": "VoxLoom 使用说明", "topics": ["构建安装", "init/connect", "agent", "workspace", "channel", "serve/tick", "console/app", "任务与知识操作", "operator 流程"] },
+    { "path": ".knowledge/03-channels-conversations.md", "title": "Channel 与会话", "topics": ["适配器契约", "DingTalk 生命周期", "streaming card", "通知归因", "秘密轮换", "live 验收"] },
+    { "path": ".knowledge/04-coding-tasks.md", "title": "Durable Coding Tasks 与委派执行", "topics": ["职责边界", "准入分类", "执行模式", "attempt 模型", "delivery", "Aerie 配置", "运维恢复", "上线回滚"] },
+    { "path": ".knowledge/05-knowledge-dream.md", "title": "知识体系", "topics": ["静态导入", "检索呈现", "动态沉淀", "provider 前提", "dream journal", "保留"] },
+    { "path": ".knowledge/06-automation-announcements.md", "title": "自动化与主动广播", "topics": ["node/pool/routine/job/lease", "serve vs tick", "announcement 流程", "安全契约"] },
+    { "path": ".knowledge/07-storage-workspaces.md", "title": "存储、Workspace 与事件投影", "topics": ["三层持久化", "迁移策略", "保留清理", "并发一致性", "凭据"] },
+    { "path": ".knowledge/08-release-verification.md", "title": "构建、发布与验证", "topics": ["默认验证", "编译", "install/OTA", "smoke", "live gates", "部署 hygiene"] },
+    { "path": ".knowledge/09-troubleshooting.md", "title": "Issue Debug 与排障手册", "topics": ["第一响应命令", "DoctorReport 字段", "症状-动作表", "恢复语义", "升级回滚检查单", "issue 报告附件"] },
+    { "path": ".knowledge/10-cli-reference.md", "title": "CLI 参考", "topics": ["全量命令面", "解析与安全规则", "脚本入口"] }
+  ],
+  "repo_docs": [
+    { "path": "README.md", "role": "项目入口说明" },
+    { "path": "docs/operators/dingtalk.md", "role": "DingTalk operator 指南" },
+    { "path": "docs/operators/console.md", "role": "本地 console 指南" },
+    { "path": "docs/operators/aerie-coding-agent.md", "role": "Aerie 编码执行器运维" },
+    { "path": "docs/operators/static-knowledge.md", "role": "静态知识操作" },
+    { "path": "docs/operators/dingtalk-streaming-card.md", "role": "streaming card 配置" },
+    { "path": "docs/handoffs/2026-08-24-voxloom-phase-1-foundation-handoff.md", "role": "Phase 1 交接" },
+    { "path": "docs/superpowers/specs/2026-08-24-voxloom-phase-1-foundation-design.md", "role": "Phase 1 设计" },
+    { "path": "docs/verification/", "role": "自动化/live receipts" },
+    { "path": "skills/voxloom/SKILL.md", "role": "operator skill 契约" }
+  ]
+}

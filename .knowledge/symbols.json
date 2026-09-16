@@ -1,0 +1,24 @@
+{
+  "schema": "knowloom-from-code.symbols.v1",
+  "generated_from_commit": "2aedf256898c41e7cb382c23008a543735dc29bb",
+  "symbols": [
+    { "name": "runCli", "kind": "function", "file": "src/cli.ts", "note": "CLI 分发入口（HELP 定义于 src/cli.ts:65-110）" },
+    { "name": "CLI_HELP", "kind": "export", "file": "src/cli.ts:2150", "note": "help 文本导出" },
+    { "name": "CONNECT_HELP", "kind": "export", "file": "src/connect-cli.ts:21", "note": "connect 命令帮助" },
+    { "name": "serveApp", "kind": "function", "file": "src/app.ts", "note": "serve 宿主（Channel + scheduler 循环）" },
+    { "name": "runDoctor", "kind": "function", "file": "src/doctor.ts", "note": "doctor / --deep 报告生成" },
+    { "name": "DoctorReport", "kind": "interface", "file": "src/doctor.ts:131", "note": "诊断报告字段地图见 09-troubleshooting.md" },
+    { "name": "Registry", "kind": "class", "file": "src/storage/registry.ts", "note": "全局 SQLite registry" },
+    { "name": "WorkspaceManager", "kind": "class", "file": "src/workspaces/workspace-manager.ts", "note": "installation workspace 管理" },
+    { "name": "AdminService", "kind": "class", "file": "src/admin/admin-service.ts", "note": "revision-checked 管理操作" },
+    { "name": "startAdminConsole", "kind": "function", "file": "src/admin/console-server.ts", "note": "内嵌 console server（loopback + token）" },
+    { "name": "RuntimeHost", "kind": "class", "file": "src/runtime/runtime-host.ts", "note": "进程内 Flyclaw Runtime 宿主" },
+    { "name": "runAutomationTick", "kind": "function", "file": "src/automation/tick-host.ts", "note": "tick --until-idle 宿主" },
+    { "name": "ensureLocalAutomationResources", "kind": "function", "file": "src/automation/scheduler.ts", "note": "init 时创建 local node 与 default pool" },
+    { "name": "verifyCodingProjection", "kind": "function", "file": "src/coding/coding-projection-verifier.ts", "note": "live vs zero-position replay 投影校验" },
+    { "name": "CredentialStore", "kind": "class", "file": "src/secrets/credential-store.ts", "note": "凭据存储与 redact" },
+    { "name": "RuntimeAnnouncementDraftPort", "kind": "class", "file": "src/announcements/draft-service.ts", "note": "announcement 隔离 draft port" },
+    { "name": "ChannelAdapter", "kind": "contract", "file": "src/channels/contracts.ts", "note": "provider 无关适配器契约" },
+    { "name": "fetchManifest/downloadArtifact/replaceBinary", "kind": "functions", "file": "src/release/update.ts", "note": "客户端自更新链路" }
+  ]
+}

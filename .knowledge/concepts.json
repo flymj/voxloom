@@ -1,0 +1,84 @@
+{
+  "schema": "knowloom-from-code.concepts.v1",
+  "generated_from_commit": "2aedf256898c41e7cb382c23008a543735dc29bb",
+  "concepts": [
+    {
+      "id": "agent-definition",
+      "name": "Agent 定义",
+      "summary": "可复用 Agent 配置（name/model/instructions/capabilities/coding execution mode/knowloom-kb/dream-time/limits/revision）；instructions 缺省时快照内置模板，既有 revision 不被后续模板变化改写。",
+      "refs": ["src/cli.ts", "docs/operators/dingtalk.md", ".knowledge/01-features.md"]
+    },
+    {
+      "id": "installation",
+      "name": "Conversation installation",
+      "summary": "一个 discovered conversation 的隔离运行实例：独立 workspace、知识、消息历史、coding-task ledger、Runtime scope。",
+      "refs": ["docs/operators/console.md", ".knowledge/00-overview.md"]
+    },
+    {
+      "id": "coding-execution-mode",
+      "name": "coding execution mode",
+      "summary": "Agent 属性：background（确认+拆解后释放会话、完成主动通知）与 foreground（源会话流式等待）；容量满或无法流式时显式降级 background。",
+      "refs": ["docs/operators/dingtalk.md", ".knowledge/04-coding-tasks.md"]
+    },
+    {
+      "id": "coding-task-attempt",
+      "name": "CodingTask / Attempt",
+      "summary": "逻辑任务与不可变 attempt：新鲜权限快照+冻结 TaskSpec；retry 新建 attempt；waiting_user 唯一可恢复（签名 anchor，7 天过期）；结果质量 completed/with_gaps 或 failed，无 partial。",
+      "refs": ["docs/operators/aerie-coding-agent.md", ".knowledge/04-coding-tasks.md"]
+    },
+    {
+      "id": "public-projection",
+      "name": "bounded public projection",
+      "summary": "主 Agent 与 Channel 只读的任务公共投影；raw Aerie 输出、worktree receipts、绝对路径保持私有。",
+      "refs": ["docs/operators/dingtalk.md", "src/coding/coding-projection.ts"]
+    },
+    {
+      "id": "static-knowledge",
+      "name": "静态知识（KnowLoom release-v2）",
+      "summary": "不可变 release 目录按 installation 导入：manifest/inventory/SHA-256/build identity/segment bounds 校验，拒绝符号链接，staging 后原子发布，重导幂等。",
+      "refs": ["docs/operators/static-knowledge.md", ".knowledge/05-knowledge-dream.md"]
+    },
+    {
+      "id": "dynamic-accumulation",
+      "name": "动态沉淀候选",
+      "summary": "强信号立即 pending；普通非 @ 群消息每 5 条有界语义只读 pass；确认控制为群内「确认沉淀/先不要沉淀」或 CLI candidate 子命令；confirmed 仅本 installation 可检索。",
+      "refs": ["docs/operators/dingtalk.md", "src/knowledge/conversation-observer.ts"]
+    },
+    {
+      "id": "streaming-card",
+      "name": "DingTalk streaming AI card",
+      "summary": "一答一卡、原地更新到终态；title/content/generationMeta/flowStatus 变量与 Feedback 组件；生命周期 reaction→建卡→去 reaction→终态内容。",
+      "refs": ["docs/operators/dingtalk-streaming-card.md", ".knowledge/03-channels-conversations.md"]
+    },
+    {
+      "id": "routine-job-lease",
+      "name": "Routine / Job / Lease",
+      "summary": "周期只读 assistant job 的调度三件套；serve 与 tick --until-idle 消费同一 durable 状态；terminal job 后 lease 释放属正常。",
+      "refs": ["skills/voxloom/SKILL.md", ".knowledge/06-automation-announcements.md"]
+    },
+    {
+      "id": "announcement",
+      "name": "主动广播",
+      "summary": "隔离 draft → 显式 confirm 才排队；per-target receipt；仅 dead_letter target 可定向 retry；成功广播在本 installation 记忆保留一次。",
+      "refs": ["docs/operators/console.md", ".knowledge/06-automation-announcements.md"]
+    },
+    {
+      "id": "forward-only-migration",
+      "name": "forward-only 迁移",
+      "summary": "Registry/workspace 迁移不可回退；旧二进制无法打开新 schema；升级前备份数据目录。",
+      "refs": ["README.md", ".knowledge/07-storage-workspaces.md"]
+    },
+    {
+      "id": "live-gate",
+      "name": "live acceptance gate",
+      "summary": "真实 provider 验收独立于源码/编译测试；需脱敏 receipt；当前 DingTalk live acceptance 为 NOT RUN。",
+      "refs": ["README.md", "docs/verification/", ".knowledge/08-release-verification.md"]
+    },
+    {
+      "id": "doctor",
+      "name": "doctor / doctor --deep",
+      "summary": "本地 readiness 与深度垂直回路诊断；输出红化凭据与路径；deep 全 passed 字段见 09-troubleshooting.md。",
+      "refs": ["src/doctor.ts", ".knowledge/09-troubleshooting.md"]
+    }
+  ]
+}

@@ -1,0 +1,65 @@
+---
+title: Channel 与会话（DingTalk/Feishu/pzone/workbench）
+generated_from_commit: 2aedf256898c41e7cb382c23008a543735dc29bb
+last_verified_commit: 2aedf256898c41e7cb382c23008a543735dc29bb
+sources:
+  - docs/operators/dingtalk.md
+  - docs/operators/dingtalk-streaming-card.md
+  - src/channels/contracts.ts
+  - src/cli.ts
+---
+
+# Channel 与会话
+
+## 适配器契约
+
+`src/channels/contracts.ts` 定义 provider 无关的 `ChannelAdapter`：连接生命周期、
+health、消息 normalize、reaction、streaming presentation、proactive send。
+现有实现：`dingtalk/`、`feishu/`、`pzone/`、`workbench/`；`router.ts` 做会话路由，
+`supervisor.ts` 管理连接 supervisory 循环。Agent 定义、Runtime 路由、任务存储、
+知识隔离不得对 DingTalk 分支或向 Flyclaw Runtime 暴露 provider 身份
+（docs/operators/dingtalk.md:266-270）。
+
+## DingTalk 生命周期
+
+1. `channel add`（secret 经环境变量/交互输入）→ 连接入库，revision=初始值。
+2. `voxloom serve` 后群内 @ 机器人 → `conversation discovered` 可见。
+3. `conversation bind` 建立 installation：独立 workspace、知识、消息历史、task ledger、
+   Runtime scope。
+4. 群消息仅 @ 时触发前台回答；非 @ 消息仍被保留用于被动沉淀（见 05-knowledge-dream.md）。
+5. 单聊：channel 配置 default agent 后自动安装；改 default 只影响新单聊。
+
+## Streaming card 契约
+
+- 每个回答一个 AI card 实例；受理即建卡，原地更新到终态。
+- 模板变量：public `title`(string)、public `content`(markdown)、
+  public `generationMeta`(markdown)、hidden `flowStatus`(string)、completed 态
+  Feedback 组件（like/dislike）、pending/writing/completed/failed 状态。
+- 通用卡与 coding 卡可分模板；未配 coding 卡时回落到通用卡。
+- 生命周期顺序（deep doctor 证明）：reaction → 建卡 → 移除 reaction → 终态内容。
+- 终态失败：移除 reaction + 简短不敏感失败文案。
+- feedback 点击在 Stream callback ACK 前持久化；同用户再点更新当前 reaction、
+  保留审计事件；正向反馈可产生 pending 知识 hint。
+
+## 通知与归因
+
+- protocol-v3 background 任务：先一条「理解意图+拆解」回复，settlement 后一条终态结果；
+  每次 delivery 有稳定 provider 幂等键，重启不产生第二条可见消息。
+- 群任务：群摘要 + 发起人单聊详情（acceptance 终态后）；单聊任务：该单聊内详情。
+- 组织群 API 无文档化原生 at-user 字段：文本 `@DisplayName` 归因不得宣称保证 mention
+  通知；单聊是受支持的个人提醒路径。
+- legacy protocol-v1 行保留旧 direct-first 通知与群回退行为；迁移不重写既有行。
+
+## 秘密与轮换
+
+- ClientSecret 写一次进本地 credential store，console/CLI 永不回读。
+- `channel rotate-secret --connection ID --expected-revision N` 轮换。
+- 诊断输出默认红化 provider 凭据、actor 身份、请求与仓库路径。
+
+## 诊断与 live 验收
+
+- `voxloom doctor --deep --json`：`deepVerticalLoop`、`runtimeOutputProjection`、
+  `messageLifecycle` 全 `passed` 才视为本地就绪（不接触 DingTalk）。
+- 真实回调/卡片/reaction/主动消息证据属独立 live gate：
+  `bun run gate:coding:live -- --provider dingtalk --data-dir DATA --installation ID`，
+  核对原回复关系、有意义标题/正文、无 loading 卡残留。
