@@ -1,5 +1,6 @@
 import type { OutboundMessage } from "../../domain.ts";
 import type { FinalizedPresentation } from "../contracts.ts";
+import { InboundMediaError } from "../../media/inbound-media-error.ts";
 import {
   createDingTalkFetch,
   type DingTalkFetch,
@@ -149,15 +150,22 @@ function aiCardLayoutParams(contentKey: string): Record<string, string> {
 
 export class DingTalkOpenApi implements DingTalkOpenApiPort {
   readonly #transport: DingTalkFetch;
+  readonly #waitForDownloadRetry: (delayMs: number) => Promise<void>;
 
-  constructor(transport: DingTalkFetch = createDingTalkFetch()) {
+  constructor(
+    transport: DingTalkFetch = createDingTalkFetch(),
+    options: { waitForDownloadRetry?: (delayMs: number) => Promise<void> } = {},
+  ) {
     this.#transport = transport;
+    this.#waitForDownloadRetry = options.waitForDownloadRetry ??
+      (async (delayMs) => { await new Promise(resolve => setTimeout(resolve, delayMs)); });
   }
 
   async #post(
     path: string,
     accessToken: string,
     body: Record<string, unknown>,
+    options: { allowNonJsonError?: boolean } = {},
   ): Promise<{ status: number; payload: Record<string, unknown> }> {
     const response = await this.#transport(`${OPENAPI_BASE}${path}`, {
       method: "POST",
@@ -173,7 +181,9 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
       try {
         payload = JSON.parse(text);
       } catch {
-        throw new Error("DingTalk returned a non-JSON response");
+        if (!options.allowNonJsonError || response.status === 200) {
+          throw new Error("DingTalk returned a non-JSON response");
+        }
       }
     }
     return { status: response.status, payload: isRecord(payload) ? payload : {} };
@@ -501,26 +511,45 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
     robotCode: string;
     downloadCode: string;
   }): Promise<string> {
-    const response = await this.#post(
-      "/v1.0/robot/messageFiles/download",
-      input.accessToken,
-      {
-        robotCode: input.robotCode,
-        downloadCode: input.downloadCode,
-      },
-    );
-    const raw = String(response.payload.downloadUrl ?? "").trim();
-    if (response.status !== 200 || raw === "") {
-      throw new Error(describeFailure("DingTalk message file download", response));
+    let response: { status: number; payload: Record<string, unknown> };
+    for (let attempt = 0; ; attempt++) {
+      try {
+        response = await this.#post(
+          "/v1.0/robot/messageFiles/download",
+          input.accessToken,
+          { robotCode: input.robotCode, downloadCode: input.downloadCode },
+          { allowNonJsonError: true },
+        );
+      } catch (error) {
+        throw new InboundMediaError({
+          stage: "download_url",
+          reason: error instanceof Error && error.name === "AbortError" ? "timeout"
+            : error instanceof Error && error.message === "DingTalk returned a non-JSON response"
+            ? "invalid_response" : "network",
+        });
+      }
+      // Only retry explicit server failures; invalid credentials and download
+      // codes need intervention, and network timeouts must not triple latency.
+      if (![500, 502, 503, 504].includes(response.status) || attempt >= 2) break;
+      await this.#waitForDownloadRetry(attempt === 0 ? 250 : 750);
     }
+    const raw = String(response.payload.downloadUrl ?? "").trim();
+    if (response.status !== 200) {
+      throw new InboundMediaError({
+        stage: "download_url", reason: "http_error", status: response.status,
+        providerCode: typeof response.payload.code === "string" ? response.payload.code : null,
+        requestId: typeof response.payload.requestid === "string" ? response.payload.requestid : null,
+      });
+    }
+    if (raw === "") throw new InboundMediaError({ stage: "download_url", reason: "invalid_response" });
     let url: URL;
     try {
       url = new URL(raw);
     } catch {
-      throw new Error("DingTalk message file download returned an invalid URL");
+      throw new InboundMediaError({ stage: "download_url", reason: "invalid_response" });
     }
     if (url.protocol !== "https:") {
-      throw new Error("DingTalk message file download must be an HTTPS URL");
+      throw new InboundMediaError({ stage: "download_url", reason: "invalid_response" });
     }
     return url.toString();
   }

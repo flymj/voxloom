@@ -4073,8 +4073,8 @@ export class Registry {
     this.updateInboxStatus(inboxId, "retry", error, availableAt);
   }
 
-  completeInbox(inboxId: string): void {
-    this.updateInboxStatus(inboxId, "completed", "", Date.now());
+  completeInbox(inboxId: string, options: { diagnostic?: string } = {}): void {
+    this.updateInboxStatus(inboxId, "completed", options.diagnostic ?? "", Date.now());
   }
 
   deadLetterInbox(inboxId: string, error: string): void {

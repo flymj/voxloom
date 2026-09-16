@@ -24,22 +24,23 @@ export async function fetchDingTalkMessageFile(
       signal: controller.signal,
     });
     if (!response.ok) {
-      throw new Error(
-        `DingTalk message file download failed with status ${response.status}`,
-      );
+      throw new InboundMediaError({ stage: "download_bytes", reason: "http_error", status: response.status });
     }
     const buffer = Buffer.from(await response.arrayBuffer());
     if (buffer.byteLength === 0) {
-      throw new Error("DingTalk message file is empty");
+      throw new InboundMediaError({ stage: "download_bytes", reason: "empty" });
     }
     if (buffer.byteLength > MAX_BYTES) {
-      throw new Error("DingTalk message file exceeds 8 MiB");
+      throw new InboundMediaError({ stage: "download_bytes", reason: "too_large" });
     }
     const mime = detectImageMime(buffer, response.headers.get("content-type"));
     if (mime === null) {
-      throw new Error("DingTalk message file is not a supported image type");
+      throw new InboundMediaError({ stage: "download_bytes", reason: "unsupported_format" });
     }
     return { mime, bytes: new Uint8Array(buffer) };
+  } catch (error) {
+    if (error instanceof InboundMediaError) throw error;
+    throw new InboundMediaError({ stage: "download_bytes", reason: controller.signal.aborted ? "timeout" : "network" });
   } finally {
     clearTimeout(timer);
   }
@@ -65,3 +66,4 @@ function detectImageMime(bytes: Uint8Array, contentType: string | null): string 
   const header = (contentType ?? "").split(";")[0]!.trim().toLowerCase();
   return ALLOWED_MIME.has(header) ? header : null;
 }
+import { InboundMediaError } from "../../media/inbound-media-error.ts";

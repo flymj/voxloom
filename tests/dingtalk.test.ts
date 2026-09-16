@@ -1408,13 +1408,13 @@ test("fetchDingTalkMessageFile validates status, size, and image magic bytes", a
     fetchDingTalkMessageFile("https://dl.example/bad", {
       fetch: stub(new Uint8Array([1, 2, 3])),
     }),
-  ).rejects.toThrow("not a supported image type");
+  ).rejects.toMatchObject({ stage: "download_bytes", reason: "unsupported_format" });
   await expect(
     fetchDingTalkMessageFile("https://dl.example/empty", { fetch: stub(new Uint8Array([])) }),
-  ).rejects.toThrow("empty");
+  ).rejects.toMatchObject({ stage: "download_bytes", reason: "empty" });
   await expect(
     fetchDingTalkMessageFile("https://dl.example/404", { fetch: stub(png, { status: 404 }) }),
-  ).rejects.toThrow("status 404");
+  ).rejects.toMatchObject({ stage: "download_bytes", reason: "http_error", status: 404 });
 });
 
 test("fetchInboundMedia uses the real OpenAPI client to exchange and fetch the signed URL", async () => {
@@ -1478,5 +1478,5 @@ test("fetchInboundMedia fails when the OpenAPI port lacks downloads", async () =
 
   await expect(
     adapter.fetchInboundMedia({ connectionId: "c1", downloadCode: "code-1" }),
-  ).rejects.toThrow("downloadMessageFile is unavailable");
+  ).rejects.toMatchObject({ stage: "adapter", reason: "unavailable" });
 });

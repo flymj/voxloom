@@ -5,6 +5,7 @@ import {
   type DWClientDownStream,
 } from "dingtalk-stream";
 import { createHash } from "node:crypto";
+import { InboundMediaError } from "../../media/inbound-media-error.ts";
 
 import type {
   AcceptInbound,
@@ -256,7 +257,7 @@ export class DingTalkAdapter implements ChannelAdapter {
   }): Promise<InboundMedia> {
     const download = this.#openApi.downloadMessageFile;
     if (download === undefined) {
-      throw new Error("dingtalk openapi downloadMessageFile is unavailable");
+      throw new InboundMediaError({ stage: "adapter", reason: "unavailable" });
     }
     const state = this.#activeState(input.connectionId);
     const accessToken = await this.#accessToken(input.connectionId, state);
@@ -268,6 +269,7 @@ export class DingTalkAdapter implements ChannelAdapter {
         downloadCode: input.downloadCode,
       });
     } catch (error) {
+      if (error instanceof InboundMediaError) throw error;
       throw new Error(this.#redactError(error, state, [accessToken]));
     }
     return this.#messageFileFetcher(url);

@@ -49,6 +49,7 @@ import type { CodingTaskExecutor } from "../coding/task-scheduler.ts";
 import type { CodingTaskRecord } from "../coding/task-model.ts";
 import { IntakeRouter } from "./intake-router.ts";
 import { conversationIdentityInstruction, serializeUntrustedConversationData } from "./conversation-identity.ts";
+import { InboundMediaError, inboundMediaDiagnostic, inboundMediaFailureHint, type InboundMediaDiagnostic, type InboundMediaStage } from "../media/inbound-media-error.ts";
 import type { QcaDelegateProbe } from "../qca/delegate-roster.ts";
 import { canFrontConversation } from "../qca/remote-agent.ts";
 import { renderCodingTaskStreamingUnavailableAcknowledgement } from "./task-admission-service.ts";
@@ -81,8 +82,6 @@ const DIRECT_UNAVAILABLE_HINT =
   "暂时还没有为这个会话安排助手，请稍后再试，或请管理员先配置默认 Agent。";
 const STREAMING_SETUP_HINT =
   "流式回复暂时还没有配置好，请管理员检查此通道的 AI 卡片模板设置。";
-const MEDIA_UNAVAILABLE_HINT =
-  "图片暂时无法读取（下载凭证可能已过期），请稍后重发，或补充文字描述。";
 const SETUP_HINT_WINDOW_MS = 24 * 60 * 60 * 1_000;
 const DEFAULT_POLL_MS = 250;
 const DEFAULT_DISPATCH_CONCURRENCY = 1;
@@ -1491,9 +1490,12 @@ export class Dispatcher {
     }
     const fetchMedia = this.#channels.fetchInboundMedia;
     const resolved: RuntimeImageAttachment[] = [];
-    let unavailable = fetchMedia === undefined;
+    let failure: InboundMediaDiagnostic | null = fetchMedia === undefined
+      ? inboundMediaDiagnostic(new InboundMediaError({ stage: "adapter", reason: "unavailable" }))
+      : null;
     if (fetchMedia !== undefined) {
       for (const attachment of attachments) {
+        let stage: InboundMediaStage = "unknown";
         try {
           const media = await fetchMedia.call(this.#channels, {
             connectionId: event.connectionId,
@@ -1506,23 +1508,24 @@ export class Dispatcher {
               : attachment.filename,
             dataBase64: Buffer.from(media.bytes).toString("base64"),
           });
+          stage = "validation";
           validateInboundImages(resolved);
-        } catch {
-          unavailable = true;
+        } catch (error) {
+          failure = inboundMediaDiagnostic(error, stage);
           break;
         }
       }
     }
-    if (!unavailable) {
+    if (failure === null) {
       return input.workspace === undefined
         ? resolved
         : storeInboundImages(input.workspace.paths.root, input.inbox.inboxId, resolved);
     }
     // Never silently downgrade a question about an unavailable image to text.
     // Keep the failure visible even when the callback also contains user text.
-    this.#enqueuePlain(input.inbox, MEDIA_UNAVAILABLE_HINT, input.now);
+    this.#enqueuePlain(input.inbox, inboundMediaFailureHint(failure), input.now);
     input.workspace?.markInboundMessageReplied(input.inbox.inboxId);
-    this.#registry.completeInbox(input.inbox.inboxId);
+    this.#registry.completeInbox(input.inbox.inboxId, { diagnostic: JSON.stringify(failure) });
     return null;
   }
 
