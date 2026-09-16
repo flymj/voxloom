@@ -13,6 +13,7 @@ import type { AccountWorkerPool, AccountWorkerSpawnOptions, AccountWorkerProcess
 const TOKEN = "a".repeat(32);
 const READY = { type: "ready", origin: "http://127.0.0.1:43123", token: TOKEN };
 const cleanups: Array<() => void | Promise<void>> = [];
+const darwinTest = process.platform === "darwin" ? test : test.skip;
 
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
@@ -47,7 +48,7 @@ class FakeChild implements AccountWorkerProcess {
   }
 }
 
-async function fixture(kind: "console" | "serve" = "console", automatic: boolean | ((child: FakeChild) => void) = true) {
+function accountFixture() {
   const root = mkdtempSync(join(realpathSync(tmpdir()), "voxloom-worker-test-"));
   const db = new Database(":memory:");
   db.exec(ACCOUNT_SCHEMA);
@@ -57,10 +58,19 @@ async function fixture(kind: "console" | "serve" = "console", automatic: boolean
     "INSERT INTO app_users(user_id,username,display_name,password_hash,enabled,created_at) VALUES(?,?,?,?,1,0)",
   ).run(id, `worker${index}`, `Worker ${index}`, "not-used"));
   cleanups.push(() => { db.close(); rmSync(root, { recursive: true, force: true }); });
+  return { accounts, ids, paths: resolvePaths(root, {}) };
+}
+
+async function fixture(kind: "console" | "serve" = "console", automatic: boolean | ((child: FakeChild) => void) = true) {
+  const { accounts, ids, paths } = accountFixture();
+  // Fake children exercise lifecycle behavior without launching a platform sandbox.
+  const command = spyOn(tenantLayout, "accountWorkerCommand").mockImplementation((layout, workerKind) => [
+    "fake-account-worker", "--data-dir", layout.root, "account-worker", "--kind", workerKind,
+  ]);
+  cleanups.push(() => command.mockRestore());
   const children: FakeChild[] = [];
   const module = await import("../src/accounts/worker-manager.ts").catch(() => null);
   expect(module?.AccountWorkerManager).toBeFunction();
-  const paths = resolvePaths(root, {});
   const manager = new module!.AccountWorkerManager({ paths, accounts, kind, spawn(options) {
     const child = new FakeChild(options);
     children.push(child);
@@ -382,8 +392,8 @@ describe("internal account worker CLI", () => {
     await expect(entry!.runAccountWorker(resolvePaths("/unused-account-worker", {}), "console")).rejects.toThrow("IPC");
   });
 
-  test("actual source console worker reports private readiness and serves a leaf console", async () => {
-    const { paths, accounts, ids } = await fixture();
+  darwinTest("actual source console worker reports private readiness and serves a leaf console", async () => {
+    const { paths, accounts, ids } = accountFixture();
     const { AccountWorkerManager } = await import("../src/accounts/worker-manager.ts");
     const manager: AccountWorkerPool = new AccountWorkerManager({ paths, accounts, kind: "console" });
     cleanups.push(() => manager.close());
@@ -398,8 +408,8 @@ describe("internal account worker CLI", () => {
     await expect(fetch(handle.origin)).rejects.toThrow();
   }, 25_000);
 
-  test("actual source console and serve workers share only their account registry", async () => {
-    const { paths, accounts, ids } = await fixture();
+  darwinTest("actual source console and serve workers share only their account registry", async () => {
+    const { paths, accounts, ids } = accountFixture();
     const { AccountWorkerManager } = await import("../src/accounts/worker-manager.ts");
     const consolePool = new AccountWorkerManager({ paths, accounts, kind: "console" });
     const servePool = new AccountWorkerManager({ paths, accounts, kind: "serve" });
@@ -416,8 +426,8 @@ describe("internal account worker CLI", () => {
     expect(existsSync(paths.registryDb)).toBe(false);
   }, 25_000);
 
-  test.each(["disconnect", "SIGTERM", "SIGINT"] as const)("actual source console exits silently on %s", async (signal) => {
-    const { paths, ids } = await fixture();
+  darwinTest.each(["disconnect", "SIGTERM", "SIGINT"] as const)("actual source console exits silently on %s", async (signal) => {
+    const { paths, ids } = accountFixture();
     const { prepareAccountTenant, accountWorkerCommand, accountWorkerEnvironment } = await import("../src/accounts/tenant-layout.ts");
     const layout = prepareAccountTenant(paths, ids[0]!);
     const ready = Promise.withResolvers<unknown>();

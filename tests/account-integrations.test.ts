@@ -143,7 +143,7 @@ test("atomic replacement creates a private file before writing credentials and l
   } finally { hook.mockRestore(); fs.closeSync(old); }
 });
 
-test("sandboxed personal worker can read and atomically update only its own integration file", async () => {
+test.skipIf(process.platform !== "darwin")("sandboxed personal worker can read and atomically update only its own integration file", async () => {
   const mod = await integrationModule(); const platform = fixture();
   const layout = prepareAccountTenant(platform, crypto.randomUUID());
   mod.writeAccountIntegrationSettings(layout.paths, { qcaToken: "personal" });

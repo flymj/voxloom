@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -120,6 +121,8 @@ test.each(["platform", "ancestor", "users", "account", "home", "tmp", "projects"
     const { outside, paths, platformRoot } = fixture();
     const target = join(outside, "target");
     mkdirSync(target, { mode: 0o755 });
+    // Keep the sentinel mode distinct from a tenant directory even under umask 077.
+    chmodSync(target, 0o755);
     writeFileSync(join(target, "marker"), "unchanged");
     const account = join(platformRoot, "users", FIRST);
     let input = paths;
