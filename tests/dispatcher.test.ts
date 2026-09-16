@@ -2368,7 +2368,7 @@ test("injects provenance-free facts from only the current installation workspace
   expect(firstCall.instructions[1]).toContain("琥珀色");
   expect(firstCall.instructions[1]).not.toContain("[K1]");
   expect(firstCall.instructions[1]).not.toContain("private.md");
-  expect(secondCall.instructions).toHaveLength(1);
+  expect(secondCall.instructions.join("\n")).not.toContain("内部背景事实");
   expect(secondCall.instructions.join("\n")).not.toContain("琥珀色");
 });
 
@@ -2445,7 +2445,7 @@ test("skips knowledge search for greetings even when the workspace has a bundle"
 
   expect(searched).toBe(false);
   expect(fixture.runtime.calls).toHaveLength(1);
-  expect(fixture.runtime.calls[0]?.instructions).toHaveLength(1);
+  expect(fixture.runtime.calls[0]?.instructions.join("\n")).not.toContain("内部背景事实");
   expect(fixture.runtime.calls[0]?.instructions.join("\n")).not.toContain("琥珀色");
 });
 

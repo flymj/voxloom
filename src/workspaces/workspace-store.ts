@@ -1865,6 +1865,31 @@ export class WorkspaceStore {
     }));
   }
 
+  /** Recent original inboxes in retention order, bounded by the current turn. */
+  listRecentInboundMessageIdsBefore(input: {
+    inboxId: string;
+    actorId: string;
+    limit?: number;
+  }): string[] {
+    this.#assertOpen();
+    const limit = input.limit ?? 12;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
+      throw new Error("recent message limit must be between 1 and 100");
+    }
+    // A dispatcher tick gives multiple turns the same recorded_at. rowid keeps
+    // their actual insertion order instead of ordering random message UUIDs.
+    const rows = this.#database.query(
+      `SELECT inbox_id FROM (
+         SELECT rowid AS retained_order, inbox_id, actor_id, direction
+         FROM conversation_messages
+         WHERE rowid < (SELECT rowid FROM conversation_messages WHERE inbox_id = ?)
+         ORDER BY rowid DESC LIMIT ?
+       ) WHERE direction = 'inbound' AND actor_id = ? AND inbox_id IS NOT NULL
+       ORDER BY retained_order DESC`,
+    ).all(input.inboxId, limit, input.actorId) as Array<{ inbox_id: string }>;
+    return rows.map(row => row.inbox_id);
+  }
+
   listRecentConversationMessages(limit = 12): ConversationMessageRecord[] {
     this.#assertOpen();
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {

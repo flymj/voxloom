@@ -51,7 +51,7 @@ test("answers with a retry hint when the image cannot be downloaded", async () =
   expect(hints).toHaveLength(1);
 });
 
-test("keeps the text flow when an image beside text fails to download", async () => {
+test("reports missing image bytes instead of silently answering the text beside them", async () => {
   const fixture = makeDispatchFixture();
   fixture.bind("group-a", "Agent A", "Instruction A");
   fixture.channel.fetchInboundMedia = async () => {
@@ -61,9 +61,56 @@ test("keeps the text flow when an image beside text fails to download", async ()
   const dispatcher = new Dispatcher(fixture.dependencies);
 
   await dispatcher.tick(1_000);
+  await dispatcher.tick(1_001);
 
-  expect(fixture.runtime.calls).toHaveLength(1);
-  const [textCall] = fixture.runtime.calls;
-  expect(textCall?.attachments).toBeUndefined();
-  expect(fixture.channel.sent).toHaveLength(0);
+  expect(fixture.runtime.calls).toHaveLength(0);
+  expect(fixture.channel.sent.filter(entry => entry.message.text.includes("图片暂时无法读取"))).toHaveLength(1);
+});
+
+test("a later question keeps the same sender's recent image across workspace reopen", async () => {
+  const fixture = makeDispatchFixture();
+  fixture.bind("group-a", "Assistant", "Read images");
+  let downloads = 0;
+  fixture.channel.fetchInboundMedia = async () => { downloads++; return { mime: "image/png", bytes: PNG_BYTES }; };
+  fixture.acceptImage("group-a", "first-image", ["one-use-code"]);
+  const dispatcher = new Dispatcher(fixture.dependencies);
+  await dispatcher.tick(1_000);
+  fixture.workspaceManager.close();
+  fixture.acceptText("group-a", "follow-up", true, "刚才这张图里有什么？");
+  await dispatcher.tick(1_001);
+  expect(fixture.runtime.calls[1]?.attachments).toEqual(fixture.runtime.calls[0]?.attachments);
+  expect(fixture.runtime.calls[1]?.instructions.join("\n")).toContain("历史图片");
+  expect(fixture.runtime.calls[1]?.message).toBe("刚才这张图里有什么？");
+  expect(downloads).toBe(1);
+});
+
+test("historical images never cross conversation or sender session boundaries", async () => {
+  const fixture = makeDispatchFixture();
+  fixture.bind("group-a", "Assistant", "Read images");
+  fixture.bind("group-b", "Assistant B", "Read images");
+  fixture.channel.fetchInboundMedia = async () => ({ mime: "image/png", bytes: PNG_BYTES });
+  fixture.acceptImage("group-a", "first-image", ["code"]);
+  const dispatcher = new Dispatcher(fixture.dependencies);
+  await dispatcher.tick(1_000);
+  fixture.acceptMention("group-a", "other-sender", "这张图是什么？", "other-user");
+  await dispatcher.tick(1_001);
+  fixture.acceptText("group-b", "other-conversation", true, "这张图是什么？");
+  await dispatcher.tick(1_002);
+  expect(fixture.runtime.calls.slice(1).every(call => call.attachments === undefined)).toBe(true);
+});
+
+test("an unavailable newer image does not fall back to an unrelated older picture", async () => {
+  const fixture = makeDispatchFixture();
+  fixture.bind("group-a", "Assistant", "Read images");
+  fixture.channel.fetchInboundMedia = async () => ({ mime: "image/png", bytes: PNG_BYTES });
+  fixture.acceptImage("group-a", "first-image", ["code"]);
+  const dispatcher = new Dispatcher(fixture.dependencies);
+  await dispatcher.tick(1_000);
+  fixture.channel.fetchInboundMedia = async () => { throw new Error("expired"); };
+  fixture.acceptImage("group-a", "missing-image", ["new-code"], "新图片");
+  await dispatcher.tick(1_001);
+  fixture.acceptText("group-a", "follow-up", true, "这张新图是什么？");
+  await dispatcher.tick(1_002);
+  expect(fixture.runtime.calls).toHaveLength(2);
+  expect(fixture.runtime.calls[1]?.attachments).toBeUndefined();
 });
