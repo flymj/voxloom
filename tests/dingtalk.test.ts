@@ -1419,6 +1419,7 @@ test("fetchDingTalkMessageFile validates status, size, and image magic bytes", a
 
 test("fetchInboundMedia uses the real OpenAPI client to exchange and fetch the signed URL", async () => {
   const client = new FakeStreamClient();
+  let receivedImage: { connectionId: string; downloadCode: string } | undefined;
   const server = fakeTransport({
     "/v1.0/robot/messageFiles/download": {
       payload: { downloadUrl: "https://dl.example/signed" },
@@ -1429,7 +1430,10 @@ test("fetchInboundMedia uses the real OpenAPI client to exchange and fetch the s
     credentials: {
       getDingTalkSecret: () => ({ value: "client-secret", generation: 1 }),
     },
-    acceptInbound: async () => ({ inboxId: "inbox-1", duplicate: false }),
+    acceptInbound: async (event) => {
+      receivedImage = { connectionId: event.connectionId, downloadCode: event.attachments![0]!.downloadCode };
+      return { inboxId: "inbox-1", duplicate: false };
+    },
     openApi: new DingTalkOpenApi(server.transport),
     clientFactory: () => client,
     accessTokenFetcher: defaultTokenFetcher,
@@ -1440,11 +1444,14 @@ test("fetchInboundMedia uses the real OpenAPI client to exchange and fetch the s
     now: () => 1_787_155_201_000,
   });
   await adapter.connect(connection);
-
-  const media = await adapter.fetchInboundMedia({
-    connectionId: "c1",
-    downloadCode: "code-1",
+  await client.callback?.({
+    headers: { messageId: "image-frame" },
+    data: JSON.stringify({ ...rich, content: { richText: [
+      { type: "picture", downloadCode: "code-1", pictureDownloadCode: "wrong-legacy-code" },
+    ] } }),
   });
+  expect(receivedImage).toBeDefined();
+  const media = await adapter.fetchInboundMedia(receivedImage!);
 
   expect(server.requests).toEqual([{
     url: "https://api.dingtalk.com/v1.0/robot/messageFiles/download",
@@ -1460,6 +1467,27 @@ test("fetchInboundMedia uses the real OpenAPI client to exchange and fetch the s
     mime: "image/png",
     bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47]),
   });
+});
+
+test("picture messages prefer the documented downloadCode when both credentials differ", () => {
+  const result = normalizeDingTalkCallback("c1", JSON.stringify({
+    ...mentioned, msgtype: "picture",
+    content: { downloadCode: "canonical-code", pictureDownloadCode: "legacy-code" },
+  }), 1, { robotCode: "robot-1", clientId: "client-1" });
+  expect(result.event.attachments?.[0]?.downloadCode).toBe("canonical-code");
+  expect(result.mediaDiagnostic?.images[0]).toMatchObject({
+    selectedField: "downloadCode", bothFieldsPresent: true, fieldsEqual: false,
+  });
+});
+
+test("legacy image credentials remain a fallback when downloadCode is absent or blank", () => {
+  for (const downloadCode of [undefined, null, "", "  ", 42]) {
+    const result = normalizeDingTalkCallback("c1", JSON.stringify({
+      ...mentioned, msgtype: "picture", content: { downloadCode, pictureDownloadCode: "legacy-code" },
+    }), 1, { robotCode: "robot-1", clientId: "client-1" });
+    expect(result.event.attachments?.[0]?.downloadCode).toBe("legacy-code");
+    expect(result.mediaDiagnostic?.images[0]?.selectedField).toBe("pictureDownloadCode");
+  }
 });
 
 test("fetchInboundMedia fails when the OpenAPI port lacks downloads", async () => {
@@ -1489,7 +1517,7 @@ test("media normalization exposes only bounded safe selection and identity diagn
     senderNick: "private-nickname",
     content: { richText: [
       { text: "private-body" },
-      { type: "picture", pictureDownloadCode: code, downloadCode: "different-private-code" },
+      { type: "picture", pictureDownloadCode: "different-private-code", downloadCode: code },
       { type: "private-type", downloadCode: "other-private-code" },
       { type: "text", pictureDownloadCode: "same-private-code", downloadCode: "same-private-code" },
       ...Array.from({ length: 10 }, () => ({ type: "picture", downloadCode: "x".repeat(2050) })),
@@ -1503,9 +1531,9 @@ test("media normalization exposes only bounded safe selection and identity diagn
     callbackRobotCodeEqualsConfigured: true,
     callbackRobotCodeEqualsClient: false,
     images: [
-      { selectedField: "pictureDownloadCode", itemType: "picture", bothFieldsPresent: true, fieldsEqual: false, rawCodeLength: code.length, normalizedCodeLength: code.trim().length, codeUnchanged: false },
+      { selectedField: "downloadCode", itemType: "picture", bothFieldsPresent: true, fieldsEqual: false, rawCodeLength: code.length, normalizedCodeLength: code.trim().length, codeUnchanged: false },
       { selectedField: "downloadCode", itemType: "unknown", bothFieldsPresent: false, fieldsEqual: false, rawCodeLength: 18, normalizedCodeLength: 18, codeUnchanged: true },
-      { selectedField: "pictureDownloadCode", itemType: "text", bothFieldsPresent: true, fieldsEqual: true, rawCodeLength: 17, normalizedCodeLength: 17, codeUnchanged: true },
+      { selectedField: "downloadCode", itemType: "text", bothFieldsPresent: true, fieldsEqual: true, rawCodeLength: 17, normalizedCodeLength: 17, codeUnchanged: true },
       ...Array.from({ length: 5 }, () => ({ selectedField: "downloadCode", itemType: "picture", bothFieldsPresent: false, fieldsEqual: false, rawCodeLength: 2050, normalizedCodeLength: 2048, codeUnchanged: false } as const)),
     ],
   });

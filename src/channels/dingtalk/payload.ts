@@ -74,8 +74,11 @@ function imageAttachment(
 ): ChannelAttachment | null {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
   const record = value as Record<string, unknown>;
-  const selectedField = record.pictureDownloadCode !== null && record.pictureDownloadCode !== undefined
-    ? "pictureDownloadCode" : "downloadCode";
+  // The robot messageFiles/download API and official Stream SDK use
+  // downloadCode for both rich-text and standalone images. Callbacks can
+  // contain a different pictureDownloadCode; keep that only as a fallback.
+  const selectedField = typeof record.downloadCode === "string" && record.downloadCode.trim() !== ""
+    ? "downloadCode" : "pictureDownloadCode";
   const rawCode = record[selectedField];
   const downloadCode = optionalString(rawCode, 2048);
   if (downloadCode === "") return null;
