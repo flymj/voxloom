@@ -17,6 +17,26 @@ export interface ReplyCapability {
 export interface NormalizedDingTalkCallback {
   event: ChannelEvent;
   replyCapability: ReplyCapability | null;
+  mediaDiagnostic?: DingTalkMediaDiagnostic;
+}
+
+interface ImageCandidateDiagnostic {
+  selectedField: "pictureDownloadCode" | "downloadCode";
+  itemType: "picture" | "text" | "unknown";
+  bothFieldsPresent: boolean;
+  fieldsEqual: boolean;
+  rawCodeLength: number;
+  normalizedCodeLength: number;
+  codeUnchanged: boolean;
+}
+
+/** Safe metadata only: never retain callback identities or download credentials. */
+export interface DingTalkMediaDiagnostic {
+  sourceKind: "picture" | "richText";
+  callbackRobotCodePresent: boolean;
+  callbackRobotCodeEqualsConfigured: boolean;
+  callbackRobotCodeEqualsClient: boolean;
+  images: readonly ImageCandidateDiagnostic[];
 }
 
 function object(value: unknown, label: string): Record<string, unknown> {
@@ -48,18 +68,34 @@ function nonnegativeTimestamp(value: unknown, fallback: number): number {
   return Number.isSafeInteger(numeric) && numeric >= 0 ? numeric : fallback;
 }
 
-function imageAttachment(value: unknown): ChannelAttachment | null {
+function imageAttachment(
+  value: unknown,
+  diagnostics?: ImageCandidateDiagnostic[],
+): ChannelAttachment | null {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
   const record = value as Record<string, unknown>;
-  const downloadCode = optionalString(
-    record.pictureDownloadCode ?? record.downloadCode,
-    2048,
-  );
+  const selectedField = record.pictureDownloadCode !== null && record.pictureDownloadCode !== undefined
+    ? "pictureDownloadCode" : "downloadCode";
+  const rawCode = record[selectedField];
+  const downloadCode = optionalString(rawCode, 2048);
   if (downloadCode === "") return null;
+  if (diagnostics !== undefined && diagnostics.length < 8) {
+    const bothFieldsPresent = record.pictureDownloadCode !== null && record.pictureDownloadCode !== undefined &&
+      record.downloadCode !== null && record.downloadCode !== undefined;
+    diagnostics.push({
+      selectedField,
+      itemType: record.type === "picture" || record.type === "text" ? record.type : "unknown",
+      bothFieldsPresent,
+      fieldsEqual: bothFieldsPresent && record.pictureDownloadCode === record.downloadCode,
+      rawCodeLength: typeof rawCode === "string" ? rawCode.length : 0,
+      normalizedCodeLength: downloadCode.length,
+      codeUnchanged: rawCode === downloadCode,
+    });
+  }
   return { kind: "image", downloadCode, filename: "" };
 }
 
-function normalizedMessage(payload: Record<string, unknown>): {
+function normalizedMessage(payload: Record<string, unknown>, diagnostics?: ImageCandidateDiagnostic[]): {
   messageType: ChannelEvent["messageType"];
   text: string;
   attachments: ChannelAttachment[];
@@ -84,7 +120,7 @@ function normalizedMessage(payload: Record<string, unknown>): {
       })
       .join("\n");
     const attachments = items
-      .map(imageAttachment)
+      .map(item => imageAttachment(item, diagnostics))
       .filter((item): item is ChannelAttachment => item !== null)
       .slice(0, 8);
     return {
@@ -95,7 +131,7 @@ function normalizedMessage(payload: Record<string, unknown>): {
   }
   if (msgtype === "picture") {
     const content = object(payload.content, "content");
-    const attachment = imageAttachment(content);
+    const attachment = imageAttachment(content, diagnostics);
     return attachment === null
       ? { messageType: "unsupported", text: "", attachments: [] }
       : { messageType: "image", text: "", attachments: [attachment] };
@@ -128,6 +164,7 @@ export function normalizeDingTalkCallback(
   connectionId: string,
   data: string,
   receivedAt: number,
+  identity?: { robotCode: string; clientId: string },
 ): NormalizedDingTalkCallback {
   requiredString(connectionId, "connectionId");
   if (!Number.isSafeInteger(receivedAt) || receivedAt < 0) {
@@ -141,7 +178,8 @@ export function normalizeDingTalkCallback(
     throw new Error("DingTalk callback is not valid JSON");
   }
   const payload = object(decoded, "DingTalk callback");
-  const message = normalizedMessage(payload);
+  const images: ImageCandidateDiagnostic[] | undefined = identity === undefined ? undefined : [];
+  const message = normalizedMessage(payload, images);
   const markers = inboundAttachmentMarkers(message.attachments.length);
   const text = markers === ""
     ? message.text
@@ -177,7 +215,21 @@ export function normalizeDingTalkCallback(
     occurredAt: nonnegativeTimestamp(payload.createAt, receivedAt),
     receivedAt,
   });
-  return { event, replyCapability: parseReplyCapability(payload) };
+  const callbackRobotCode = typeof payload.robotCode === "string" ? payload.robotCode.trim() : "";
+  const mediaDiagnostic: DingTalkMediaDiagnostic | undefined = identity !== undefined && images !== undefined && images.length > 0
+    ? {
+      sourceKind: typeof payload.msgtype === "string" && payload.msgtype.trim() === "picture" ? "picture" : "richText",
+      callbackRobotCodePresent: callbackRobotCode !== "",
+      callbackRobotCodeEqualsConfigured: callbackRobotCode !== "" && callbackRobotCode === identity.robotCode.trim(),
+      callbackRobotCodeEqualsClient: callbackRobotCode !== "" && callbackRobotCode === identity.clientId.trim(),
+      images,
+    }
+    : undefined;
+  return {
+    event,
+    replyCapability: parseReplyCapability(payload),
+    ...(mediaDiagnostic === undefined ? {} : { mediaDiagnostic }),
+  };
 }
 
 export function normalizeDingTalkFeedback(

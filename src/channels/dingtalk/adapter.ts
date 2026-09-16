@@ -191,8 +191,21 @@ export class DingTalkAdapter implements ChannelAdapter {
           connection.connectionId,
           frame.data,
           this.#now(),
+          { robotCode: connection.robotCode, clientId: connection.clientId },
         );
         const accepted = await this.#acceptInbound(normalized.event);
+        if (!accepted.duplicate && normalized.mediaDiagnostic !== undefined) {
+          try {
+            console.info(JSON.stringify({
+              kind: "dingtalk_inbound_media",
+              inboxId: accepted.inboxId,
+              connectionId: connection.connectionId,
+              ...normalized.mediaDiagnostic,
+            }));
+          } catch {
+            // Diagnostics must never interfere with acknowledging durable intake.
+          }
+        }
         client.socketCallBackResponse(frame.headers.messageId, {
           accepted: true,
           duplicate: accepted.duplicate,

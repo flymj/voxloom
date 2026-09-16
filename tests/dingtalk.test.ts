@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1479,4 +1479,102 @@ test("fetchInboundMedia fails when the OpenAPI port lacks downloads", async () =
   await expect(
     adapter.fetchInboundMedia({ connectionId: "c1", downloadCode: "code-1" }),
   ).rejects.toMatchObject({ stage: "adapter", reason: "unavailable" });
+});
+
+test("media normalization exposes only bounded safe selection and identity diagnostics", () => {
+  const code = " private-download-code ";
+  const result = normalizeDingTalkCallback("c1", JSON.stringify({
+    ...rich,
+    robotCode: " robot-1 ",
+    senderNick: "private-nickname",
+    content: { richText: [
+      { text: "private-body" },
+      { type: "picture", pictureDownloadCode: code, downloadCode: "different-private-code" },
+      { type: "private-type", downloadCode: "other-private-code" },
+      { type: "text", pictureDownloadCode: "same-private-code", downloadCode: "same-private-code" },
+      ...Array.from({ length: 10 }, () => ({ type: "picture", downloadCode: "x".repeat(2050) })),
+    ] },
+  }), 1, { robotCode: "robot-1", clientId: " client-id " });
+
+  expect(result.event.attachments).toHaveLength(8);
+  expect(result.mediaDiagnostic).toEqual({
+    sourceKind: "richText",
+    callbackRobotCodePresent: true,
+    callbackRobotCodeEqualsConfigured: true,
+    callbackRobotCodeEqualsClient: false,
+    images: [
+      { selectedField: "pictureDownloadCode", itemType: "picture", bothFieldsPresent: true, fieldsEqual: false, rawCodeLength: code.length, normalizedCodeLength: code.trim().length, codeUnchanged: false },
+      { selectedField: "downloadCode", itemType: "unknown", bothFieldsPresent: false, fieldsEqual: false, rawCodeLength: 18, normalizedCodeLength: 18, codeUnchanged: true },
+      { selectedField: "pictureDownloadCode", itemType: "text", bothFieldsPresent: true, fieldsEqual: true, rawCodeLength: 17, normalizedCodeLength: 17, codeUnchanged: true },
+      ...Array.from({ length: 5 }, () => ({ selectedField: "downloadCode", itemType: "picture", bothFieldsPresent: false, fieldsEqual: false, rawCodeLength: 2050, normalizedCodeLength: 2048, codeUnchanged: false } as const)),
+    ],
+  });
+  expect(JSON.stringify(result.mediaDiagnostic)).not.toContain("private");
+  expect(result.event).not.toHaveProperty("mediaDiagnostic");
+  expect(normalizeDingTalkCallback("c1", JSON.stringify(rich), 1)).not.toHaveProperty("mediaDiagnostic");
+});
+
+test("picture diagnostics compare trimmed identities and report missing callback identity", () => {
+  const callback = { ...mentioned, msgtype: " picture ", content: { downloadCode: "picture-code" } };
+  const identity = { robotCode: " configured-robot ", clientId: " callback-robot " };
+  expect(normalizeDingTalkCallback("c1", JSON.stringify({ ...callback, robotCode: " callback-robot " }), 1, identity).mediaDiagnostic).toMatchObject({
+    sourceKind: "picture", callbackRobotCodePresent: true,
+    callbackRobotCodeEqualsConfigured: false, callbackRobotCodeEqualsClient: true,
+    images: [{ selectedField: "downloadCode", itemType: "unknown", rawCodeLength: 12, normalizedCodeLength: 12, codeUnchanged: true }],
+  });
+  const { robotCode: _robotCode, ...withoutRobotCode } = callback;
+  expect(normalizeDingTalkCallback("c1", JSON.stringify(withoutRobotCode), 1, identity).mediaDiagnostic).toMatchObject({
+    callbackRobotCodePresent: false, callbackRobotCodeEqualsConfigured: false, callbackRobotCodeEqualsClient: false,
+  });
+  expect(normalizeDingTalkCallback("c1", JSON.stringify(mentioned), 1, identity).mediaDiagnostic).toBeUndefined();
+});
+
+test("accepted media callbacks log one safe inbox-correlated diagnostic and text callbacks stay silent", async () => {
+  const client = new FakeStreamClient();
+  const order: string[] = [];
+  const entries: unknown[][] = [];
+  let duplicate = false;
+  const info = spyOn(console, "info").mockImplementation((...args: unknown[]) => { order.push("diagnostic"); entries.push(args); });
+  const adapter = new DingTalkAdapter({
+    credentials: { getDingTalkSecret: () => ({ value: "private-client-secret", generation: 1 }) },
+    acceptInbound: async () => { order.push("accepted"); return { inboxId: "inbox-media", duplicate }; },
+    openApi: fakeOpenApi(), clientFactory: () => client,
+  });
+  try {
+    await adapter.connect(connection);
+    await client.callback?.({ headers: { messageId: "frame-text" }, data: JSON.stringify(mentioned) });
+    expect(entries).toHaveLength(0);
+    order.length = 0;
+    await client.callback?.({ headers: { messageId: "frame-media" }, data: JSON.stringify({ ...rich, robotCode: "robot-1", content: { richText: [{ type: "picture", downloadCode: "private-image-code" }] } }) });
+    expect(order).toEqual(["accepted", "diagnostic"]);
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toHaveLength(1);
+    const diagnostic = JSON.parse(String(entries[0]![0]));
+    expect(diagnostic).toMatchObject({ kind: "dingtalk_inbound_media", inboxId: "inbox-media", connectionId: "c1", sourceKind: "richText", callbackRobotCodePresent: true, callbackRobotCodeEqualsConfigured: true, callbackRobotCodeEqualsClient: false });
+    for (const privateValue of ["private", "robot-1", "client-id", "sender-2", "frame-media"]) expect(JSON.stringify(diagnostic)).not.toContain(privateValue);
+    duplicate = true;
+    await client.callback?.({ headers: { messageId: "frame-media-duplicate" }, data: JSON.stringify(rich) });
+    expect(entries).toHaveLength(1);
+    expect(client.callbackResponses).toHaveLength(3);
+  } finally {
+    info.mockRestore(); await adapter.disconnect("c1");
+  }
+});
+
+test("a failed media diagnostic log never prevents the accepted callback ACK", async () => {
+  const client = new FakeStreamClient();
+  const info = spyOn(console, "info").mockImplementation(() => { throw new Error("diagnostic sink unavailable"); });
+  const adapter = new DingTalkAdapter({
+    credentials: { getDingTalkSecret: () => ({ value: "secret", generation: 1 }) },
+    acceptInbound: async () => ({ inboxId: "accepted-inbox", duplicate: false }),
+    openApi: fakeOpenApi(), clientFactory: () => client,
+  });
+  try {
+    await adapter.connect(connection);
+    await client.callback?.({ headers: { messageId: "frame-media" }, data: JSON.stringify(rich) });
+    expect(info).toHaveBeenCalledTimes(1);
+    expect(client.callbackResponses).toEqual([{ messageId: "frame-media", body: { accepted: true, duplicate: false } }]);
+  } finally {
+    info.mockRestore(); await adapter.disconnect("c1");
+  }
 });
