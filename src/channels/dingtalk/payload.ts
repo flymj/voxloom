@@ -1,5 +1,7 @@
 import {
   channelEventSchema,
+  inboundAttachmentMarkers,
+  type ChannelAttachment,
   type ChannelEvent,
   type FeedbackEvent,
 } from "../../domain.ts";
@@ -46,9 +48,21 @@ function nonnegativeTimestamp(value: unknown, fallback: number): number {
   return Number.isSafeInteger(numeric) && numeric >= 0 ? numeric : fallback;
 }
 
+function imageAttachment(value: unknown): ChannelAttachment | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const downloadCode = optionalString(
+    record.pictureDownloadCode ?? record.downloadCode,
+    2048,
+  );
+  if (downloadCode === "") return null;
+  return { kind: "image", downloadCode, filename: "" };
+}
+
 function normalizedMessage(payload: Record<string, unknown>): {
   messageType: ChannelEvent["messageType"];
   text: string;
+  attachments: ChannelAttachment[];
 } {
   const msgtype = requiredString(payload.msgtype, "msgtype", 100);
   if (msgtype === "text") {
@@ -56,6 +70,7 @@ function normalizedMessage(payload: Record<string, unknown>): {
     return {
       messageType: "text",
       text: optionalString(text.content, 64_000),
+      attachments: [],
     };
   }
   if (msgtype === "richText") {
@@ -68,9 +83,24 @@ function normalizedMessage(payload: Record<string, unknown>): {
         return typeof value === "string" && value.trim() !== "" ? [value.trim()] : [];
       })
       .join("\n");
-    return { messageType: "rich_text", text: optionalString(text, 64_000) };
+    const attachments = items
+      .map(imageAttachment)
+      .filter((item): item is ChannelAttachment => item !== null)
+      .slice(0, 8);
+    return {
+      messageType: attachments.length > 0 && text === "" ? "image" : "rich_text",
+      text: optionalString(text, 64_000),
+      attachments,
+    };
   }
-  return { messageType: "unsupported", text: "" };
+  if (msgtype === "picture") {
+    const content = object(payload.content, "content");
+    const attachment = imageAttachment(content);
+    return attachment === null
+      ? { messageType: "unsupported", text: "", attachments: [] }
+      : { messageType: "image", text: "", attachments: [attachment] };
+  }
+  return { messageType: "unsupported", text: "", attachments: [] };
 }
 
 function parseReplyCapability(payload: Record<string, unknown>): ReplyCapability | null {
@@ -112,6 +142,12 @@ export function normalizeDingTalkCallback(
   }
   const payload = object(decoded, "DingTalk callback");
   const message = normalizedMessage(payload);
+  const markers = inboundAttachmentMarkers(message.attachments.length);
+  const text = markers === ""
+    ? message.text
+    : message.text === ""
+      ? markers
+      : `${message.text}\n${markers}`;
   const conversationType = requiredString(
     payload.conversationType,
     "conversationType",
@@ -136,7 +172,8 @@ export function normalizeDingTalkCallback(
     senderDisplayName: optionalString(payload.senderNick),
     mentioned: payload.isInAtList === true,
     messageType: message.messageType,
-    text: message.text,
+    text,
+    attachments: message.attachments,
     occurredAt: nonnegativeTimestamp(payload.createAt, receivedAt),
     receivedAt,
   });

@@ -65,6 +65,7 @@ export type WorkbenchPushEvent =
   | {
     type: "inbound";
     conversationId: string;
+    inboxId: string;
     text: string;
     senderId: string;
     senderDisplayName: string;

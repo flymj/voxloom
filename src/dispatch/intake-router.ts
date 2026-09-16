@@ -18,7 +18,7 @@ import {
 } from "../qca/delegate-roster.ts";
 import { IntakeDecisionCommandService } from "../intake/intake-events.ts";
 import { DurableIntakeService } from "../intake/intake-service.ts";
-import type { UnifiedIntakePort } from "../intake/intake-model.ts";
+import type { UnifiedIntakePort, RuntimeImageAttachment } from "../intake/intake-model.ts";
 import {
   renderCodingTaskAcknowledgement,
   renderCodingTaskDeferredAcknowledgement,
@@ -188,6 +188,7 @@ export class IntakeRouter {
     agent: AgentDefinition;
     workspace: WorkspaceStore;
     now: number;
+    attachments?: ReadonlyArray<RuntimeImageAttachment>;
     conversationContext?: ReadonlyArray<{
       direction: "inbound" | "assistant";
       actorDisplayName: string;
@@ -299,6 +300,9 @@ export class IntakeRouter {
       },
       ...(conversationContext.length === 0 ? {} : { conversationContext }),
       ...(remoteDelegates.length === 0 ? {} : { remoteDelegates }),
+      ...(input.attachments === undefined || input.attachments.length === 0
+        ? {}
+        : { attachments: input.attachments }),
     }, {
       codingExecutionMode: agent.codingExecutionMode,
       inboxAttemptNumber: Math.max(1, inbox.attemptCount),

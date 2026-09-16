@@ -1,0 +1,194 @@
+import { afterEach, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { startAdminConsole } from "../src/admin/console-server.ts";
+import { CONSOLE_JS } from "../src/admin/console-assets.ts";
+import { resolvePaths } from "../src/config/paths.ts";
+import { Registry } from "../src/storage/registry.ts";
+
+const cleanups: Array<() => void | Promise<void>> = [];
+afterEach(async () => { for (const stop of cleanups.splice(0).reverse()) await stop(); });
+
+async function fixture() {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "voxloom-account-console-"));
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const paths = resolvePaths(join(root, "platform"));
+  const registry = Registry.open(paths.registryDb);
+  cleanups.push(() => registry.close());
+  const accounts = registry.accounts();
+  const invitation = accounts.createInvitation({ maxUses: 2 });
+  const leaves = new Map<string, { origin: string; token: string }>();
+  const stores = new Map<string, Registry>();
+  const dispatches: Array<{ owner: string; method: string; params?: Record<string, unknown> }> = [];
+  const sessions = [];
+  for (const username of ["alice", "bobby"]) {
+    const session = await accounts.register({ invitationCode: invitation.code, username, password: "Account-password-123" });
+    sessions.push(session);
+    const leafPaths = resolvePaths(join(root, username));
+    mkdirSync(leafPaths.root, { recursive: true });
+    writeFileSync(join(leafPaths.root, "settings.json"), JSON.stringify({ schemaVersion: 1, knowloomMcpUrl: "" }));
+    const store = Registry.open(leafPaths.registryDb);
+    stores.set(session.user.userId, store);
+    cleanups.push(() => store.close());
+    const leaf = await startAdminConsole({
+      paths: leafPaths, port: 0, accountWorker: true, token: `private-${username}-console-token`,
+      runtimeConfig: async (method, params) => {
+        dispatches.push({ owner: session.user.userId, method, ...(params === undefined ? {} : { params }) });
+        if (method === "runtime.config.get") return { config: { providers: { self: { label: username } }, catalog: { "self:model": { provider: "self" } } } };
+        return { ok: true };
+      },
+    });
+    cleanups.push(() => leaf.stop());
+    leaves.set(session.user.userId, { origin: leaf.origin, token: leaf.token });
+  }
+  const pool = { ensure: async (id: string) => leaves.get(id)!, reconcile: async () => {}, close: async () => {} };
+  const parent = await startAdminConsole({ paths, port: 0, accountWorkers: pool, token: "platform-console-token" });
+  cleanups.push(() => parent.stop());
+  const [alice, bob] = sessions;
+  const call = (session: NonNullable<typeof alice>, path: string, method = "GET", body?: unknown) => fetch(parent.origin + "/api/admin/v1" + path, {
+    method, headers: { cookie: `voxloom_session=${session.sessionToken}`, "x-voxloom-account-id": session.user.userId, origin: parent.origin, "content-type": "application/json" },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  return { parent, registry, accounts, alice: alice!, bob: bob!, stores, dispatches, call };
+}
+
+test("private leaf console transport token is ephemeral rather than tool-readable", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-private-console-")));
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const host = await startAdminConsole({ paths: resolvePaths(root), port: 0, accountWorker: true });
+  cleanups.push(() => host.stop());
+  expect(host.token.length).toBeGreaterThanOrEqual(32);
+  expect(existsSync(join(root, "console-token"))).toBe(false);
+});
+
+test("47821 supports account login and full console sessions instead of requiring the platform token", async () => {
+  const f = await fixture();
+  const login = await fetch(f.parent.origin + "/api/auth/v1/login", {
+    method: "POST", headers: { origin: f.parent.origin, "content-type": "application/json" },
+    body: JSON.stringify({ username: "alice", password: "Account-password-123" }),
+  });
+  expect(login.status).toBe(200);
+  expect(login.headers.get("set-cookie")).toContain("HttpOnly");
+  const session = await f.call(f.alice, "/session");
+  expect(session.status).toBe(200);
+  expect(await session.json()).toMatchObject({ user: f.alice.user, operator: false });
+  expect((await f.call(f.alice, "/users")).status).toBe(403);
+});
+
+test("a provider form opened as Alice never submits its key into a later Bob login", async () => {
+  const f = await fixture();
+  let cookie = `voxloom_session=${f.alice.sessionToken}`;
+  const nodes = new Map<string, any>();
+  const node = (id: string): any => {
+    if (!nodes.has(id)) nodes.set(id, {
+      value: "", innerHTML: "", textContent: "", hidden: false, disabled: false, dataset: {}, style: {}, open: false,
+      classList: { toggle() {}, add() {}, remove() {} }, listeners: new Map(),
+      addEventListener(name: string, callback: Function) { this.listeners.set(name, callback); },
+      focus() {}, select() {}, setAttribute() {}, removeAttribute() {}, querySelector: node, querySelectorAll: () => [],
+      replaceChildren() { this.innerHTML = ""; }, reportValidity: () => true, reset() {},
+      close() { this.open = false; this.listeners.get("close")?.(); }, showModal() { this.open = true; },
+    });
+    return nodes.get(id);
+  };
+  const document = { querySelector: node, querySelectorAll: () => [], body: node("body"), addEventListener() {} };
+  const location = { hash: "", pathname: "/", search: "" };
+  const window = { location, localStorage: { getItem: () => null, setItem() {}, removeItem() {} }, confirm: () => true };
+  const browserFetch = async (path: string, init: RequestInit = {}) => {
+    const headers = new Headers(init.headers);
+    headers.set("cookie", cookie); headers.set("origin", f.parent.origin);
+    return fetch(f.parent.origin + path, { ...init, headers, signal: AbortSignal.timeout(5000) });
+  };
+  const source = CONSOLE_JS.replace(/restoreSession\(\);\s*$/, "");
+  const ui = new Function("document", "window", "location", "fetch", "history", "FormData", "setTimeout", source + "\nreturn {state,boot,openForm,submitForm};")(
+    document, window, location, browserFetch, { replaceState() {} }, function(form: { values: FormData }) { return form.values; }, () => 0,
+  );
+  await ui.boot();
+  expect(ui.state.user.userId).toBe(f.alice.user.userId);
+  ui.openForm("provider", null);
+  const form = { dataset: { kind: "provider", generation: String(ui.state.generation) }, values: new FormData() };
+  for (const [name, value] of Object.entries({ providerId: "self", apiKey: "alice-unsaved-key", baseUrl: "https://model.invalid/v1", apiFormat: "openai" })) form.values.set(name, value);
+  const switched = await fetch(f.parent.origin + "/api/auth/v1/login", {
+    method: "POST", headers: { cookie, origin: f.parent.origin, "content-type": "application/json" },
+    body: JSON.stringify({ username: "bobby", password: "Account-password-123" }),
+  });
+  expect(switched.status).toBe(200);
+  cookie = switched.headers.get("set-cookie")!.split(";")[0]!;
+  await expect(ui.submitForm(form)).rejects.toHaveProperty("name", "AbortError");
+  expect(f.dispatches.filter((entry) => entry.method === "runtime.config.upsert_provider")).toEqual([]);
+  expect(ui.state.user).toBeNull();
+  expect((await f.call(f.bob, "/models")).status).toBe(200);
+}, 15_000);
+
+test("accounts manage their own provider credentials using unchanged model configuration routes", async () => {
+  const f = await fixture();
+  for (const session of [f.alice, f.bob]) {
+    const models = await f.call(session, "/models");
+    expect(models.status).toBe(200);
+    expect(await models.json()).toMatchObject({ providers: { self: { label: session.user.username } } });
+    expect((await f.call(session, "/models/providers/self", "PUT", { label: session.user.username, baseUrl: "https://model.invalid/v1", apiKey: `test-key-${session.user.username}`, apiFormat: "openai" })).status).toBe(200);
+  }
+  const writes = f.dispatches.filter((call) => call.method === "runtime.config.upsert_provider");
+  expect(writes.map((call) => [call.owner, call.params?.api_key])).toEqual([
+    [f.alice.user.userId, "test-key-alice"], [f.bob.user.userId, "test-key-bobby"],
+  ]);
+});
+
+test("account integration credentials are self-managed and never shared or returned", async () => {
+  const f = await fixture();
+  const saved = await f.call(f.alice, "/integrations", "PATCH", {
+    qcaEndpoint: "https://alice-qca.invalid", qcaToken: "alice-qca-key", exaApiKey: "alice-search-key",
+  });
+  expect(saved.status).toBe(200);
+  const payload = await saved.text();
+  expect(payload).not.toContain("alice-qca-key");
+  expect(payload).not.toContain("alice-search-key");
+  expect(JSON.parse(payload)).toMatchObject({ qcaEndpoint: "https://alice-qca.invalid", qcaTokenConfigured: true, exaApiKeyConfigured: true });
+  const other = await f.call(f.bob, "/integrations");
+  expect(other.status).toBe(200);
+  expect(await other.json()).toMatchObject({ qcaEndpoint: "", qcaTokenConfigured: false, exaApiKeyConfigured: false });
+});
+
+test("each account can locate its own writable project root without seeing another account", async () => {
+  const f = await fixture();
+  const alice = await f.call(f.alice, "/workspace-root");
+  const bob = await f.call(f.bob, "/workspace-root");
+  expect(alice.status).toBe(200);
+  expect(bob.status).toBe(200);
+  const first = await alice.json() as { rootPath: string };
+  const second = await bob.json() as { rootPath: string };
+  expect(first.rootPath.endsWith("/alice/projects")).toBe(true);
+  expect(second.rootPath.endsWith("/bobby/projects")).toBe(true);
+  expect(first.rootPath).not.toBe(second.rootPath);
+});
+
+test("fresh account knowledge stays disconnected instead of exposing the machine catalog", async () => {
+  const f = await fixture();
+  const catalog = await f.call(f.alice, "/knowloom/kbs");
+  expect(catalog.status).toBe(200);
+  expect(await catalog.json()).toEqual({ kbs: [], markdown: "" });
+  const status = await f.call(f.alice, "/knowloom/status");
+  expect(status.status).toBe(200);
+  expect(await status.json()).toMatchObject({ endpoint: "", reachable: false, tools: [] });
+  expect((await f.call(f.alice, "/settings", "PATCH", { knowloomMcpUrl: "https://alice-knowledge.invalid/mcp" })).status).toBe(200);
+  expect(await (await f.call(f.bob, "/settings")).json()).toMatchObject({ knowloomMcpUrl: "" });
+});
+
+test("full-capability agents and channels are independent and foreign IDs cannot be modified", async () => {
+  const f = await fixture();
+  const created = await f.call(f.alice, "/agents", "POST", {
+    displayName: "Coding assistant", modelId: "self:model", capabilityPacks: ["assistant", "coding"], dreamTime: "03:00",
+  });
+  expect(created.status).toBe(201);
+  const agent = await created.json() as { agentId: string; capabilityPacks: string[] };
+  expect(agent.capabilityPacks).toContain("coding");
+  expect(await (await f.call(f.bob, "/agents")).json()).toEqual([]);
+  expect((await f.call(f.bob, `/agents/${agent.agentId}`, "PATCH", { expectedRevision: 1, displayName: "stolen" })).status).toBe(404);
+  expect(f.registry.listAgents()).toHaveLength(0);
+  expect(f.stores.get(f.alice.user.userId)!.listAgents()).toHaveLength(1);
+  expect((await f.call(f.alice, "/channels", "POST", { provider: "workbench", displayName: "My workbench" })).status).toBe(201);
+  expect(await (await f.call(f.bob, "/channels")).json()).toEqual([]);
+  for (const path of ["/overview", "/installations", "/coding-workspaces", "/tasks", "/announcements", "/settings"]) {
+    expect((await f.call(f.alice, path)).status).toBe(200);
+  }
+});

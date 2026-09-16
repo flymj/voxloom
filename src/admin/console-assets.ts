@@ -19,13 +19,26 @@ export const CONSOLE_HTML = `<!doctype html>
         <span><strong>Vox</strong><em>Loom</em></span>
       </div>
       <p class="eyebrow">LOCAL CONSOLE</p>
-      <h1 class="login-title">进入本地操作台</h1>
-      <p class="login-hint" id="login-hint">粘贴启动链接中的访问令牌。它会保存在这台浏览器上，下次打开无需再输入。</p>
-      <label class="login-field"><span>访问令牌</span><input id="login-token" name="token" type="password" autocomplete="off" spellcheck="false" placeholder="voxloom_…"></label>
-      <button type="submit" class="primary-button login-submit">进入操作台</button>
+      <h1 class="login-title" id="login-title">登录管理控制台</h1>
+      <p class="login-hint" id="login-hint" role="status">每个帐号拥有完整的独立控制台，自行管理模型凭据、Agents、渠道、知识库与任务。</p>
+      <fieldset id="account-fields">
+        <label class="login-field"><span>用户名</span><input id="login-username" name="username" required autocomplete="username" autocapitalize="none" spellcheck="false"></label>
+        <label class="login-field"><span>密码</span><input id="login-password" name="password" type="password" required minlength="10" autocomplete="current-password"></label>
+        <fieldset id="registration-fields" hidden disabled>
+          <label class="login-field"><span>邀请码</span><input name="invitationCode" required autocomplete="off" spellcheck="false"></label>
+          <label class="login-field"><span>显示名称（可选）</span><input name="displayName" autocomplete="nickname"></label>
+          <p class="login-hint">密码至少 10 个字符。邀请码由管理员提供；注册后也可使用同一帐号登录聊天工作台。</p>
+        </fieldset>
+      </fieldset>
+      <fieldset id="operator-fields" hidden disabled>
+        <label class="login-field"><span>操作者访问令牌</span><input id="login-token" name="token" type="password" required autocomplete="off" spellcheck="false" placeholder="voxloom_…"></label>
+      </fieldset>
+      <button type="submit" class="primary-button login-submit" id="login-submit">登录</button>
+      <button type="button" class="quiet-button" id="register-toggle">有邀请码？注册帐号</button>
+      <button type="button" class="quiet-button" id="operator-toggle">使用操作者令牌</button>
     </form>
   </div>
-  <div class="app-shell">
+  <div class="app-shell" id="shell" inert>
     <aside class="thread-rail" aria-label="主要导航">
       <div class="brand-lockup" aria-label="VoxLoom">
         <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
@@ -41,6 +54,7 @@ export const CONSOLE_HTML = `<!doctype html>
         <button type="button" class="nav-item" data-view="announcements"><span>07</span>主动广播</button>
         <button type="button" class="nav-item" data-view="tasks"><span>08</span>任务</button>
         <button type="button" class="nav-item" data-view="config"><span>09</span>配置</button>
+        <button type="button" class="nav-item" data-view="accounts" hidden><span>10</span>帐号与邀请</button>
       </nav>
       <div class="rail-foot"><span class="rail-rule" aria-hidden="true"></span><p>LOCAL / SINGLE BINARY</p></div>
     </aside>
@@ -49,6 +63,8 @@ export const CONSOLE_HTML = `<!doctype html>
         <button type="button" class="menu-button" data-action="toggle-menu" aria-label="打开导航" aria-expanded="false">菜单</button>
         <div class="crumb"><span>VOXLOOM</span><b aria-hidden="true">/</b><strong id="crumb-label">概览</strong></div>
         <div class="connection-state" id="connection-state"><i aria-hidden="true"></i><span>正在连接</span></div>
+        <span id="current-user"></span>
+        <button type="button" class="quiet-button small-button" id="logout">退出登录</button>
         <button type="button" class="icon-button" data-action="refresh" aria-label="刷新当前页面">↻</button>
       </header>
       <main id="content" tabindex="-1" aria-busy="true">
@@ -164,6 +180,11 @@ dialog { width: min(47rem, calc(100vw - 2rem)); max-height: calc(100vh - 2rem); 
 .login-veil[hidden] { display: none; }
 .login-card { width: min(26rem, 100%); display: grid; gap: 1.1rem; padding: 2.6rem 2.4rem; background: var(--panel); border: 1px solid var(--line); border-radius: 1.1rem; box-shadow: .5rem .5rem 0 rgba(25, 29, 26, .12); }
 .login-card .brand-lockup { margin-bottom: 0; }
+.login-card fieldset { border: 0; padding: 0; margin: 0; display: grid; gap: 1rem; min-width: 0; }
+[hidden], .login-card fieldset[hidden], .nav-item[hidden] { display: none !important; }
+.login-veil { overflow-y: auto; }
+.login-card { max-height: calc(100dvh - 3rem); overflow-y: auto; }
+#current-user { max-width: 12rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .8rem; }
 .login-title { margin: 0; font: 500 clamp(1.8rem, 4vw, 2.4rem)/1.1 var(--display); letter-spacing: -.03em; color: var(--ink); }
 .login-hint { margin: 0; color: var(--ink-soft); font-size: .9rem; line-height: 1.6; }
 .login-hint.is-error { color: var(--rust); }
@@ -171,6 +192,9 @@ dialog { width: min(47rem, calc(100vw - 2rem)); max-height: calc(100vh - 2rem); 
 .login-field input { width: 100%; padding: .8rem .9rem; color: var(--ink); font: .95rem/1.4 var(--mono); background: rgba(255, 253, 246, .92); border: 1px solid var(--line); border-radius: .6rem; }
 .login-field input:focus { outline: 2px solid var(--cobalt); outline-offset: 2px; border-color: var(--cobalt); }
 .login-submit { width: 100%; justify-content: center; }
+.account-head { margin-bottom: 2rem; }
+.account-head h1 { font: 600 clamp(2rem, 4vw, 3rem)/1.15 var(--sans); letter-spacing: -.04em; }
+#invitation-code { font-family: var(--mono); }
 `;
 
 export const CONSOLE_JS = `
@@ -178,8 +202,6 @@ const TOKEN_STORAGE_KEY = "voxloom.console.token";
 const builtinAgentInstructions = ${JSON.stringify(BUILTIN_AGENT_INSTRUCTIONS)};
 function readStoredToken() { try { return window.localStorage.getItem(TOKEN_STORAGE_KEY) || ""; } catch (error) { return ""; } }
 function storeToken(value) { try { if (value) window.localStorage.setItem(TOKEN_STORAGE_KEY, value); else window.localStorage.removeItem(TOKEN_STORAGE_KEY); } catch (error) {} }
-let token = new URLSearchParams(location.hash.slice(1)).get("token") || "";
-if (token) { history.replaceState(null, "", location.pathname + location.search); storeToken(token); } else { token = readStoredToken(); }
 const content = document.querySelector("#content");
 const dialog = document.querySelector("#editor");
 const dialogBody = document.querySelector("#editor-body");
@@ -189,7 +211,7 @@ const toast = document.querySelector("#toast");
 const connectionState = document.querySelector("#connection-state");
 const crumbLabel = document.querySelector("#crumb-label");
 const liveRegion = document.querySelector("#live-region");
-const labels = { overview: "概览", agents: "Agents", channels: "渠道与会话", installations: "会话实例", knowledge: "知识", workspaces: "编程空间", announcements: "主动广播", tasks: "任务", config: "配置" };
+const labels = { overview: "概览", agents: "Agents", channels: "渠道与会话", installations: "会话实例", knowledge: "知识", workspaces: "编程空间", announcements: "主动广播", tasks: "任务", config: "配置", accounts: "帐号与邀请" };
 const nextActions = {
   create_agent: ["先创建一个可复用 Agent", "Agent 是能力和行为模板，之后可以绑定到多个独立会话。", "agents"],
   connect_channel: ["接入第一个渠道", "钉钉、飞书或本地工作台都可以接入；每个会话仍然独立。", "channels"],
@@ -197,7 +219,7 @@ const nextActions = {
   bind_installation: ["绑定一个会话实例", "为发现的会话选择 Agent 和可选的编程空间。", "channels"],
   review_health: ["检查当前运行状态", "配置已经具备，继续关注渠道健康、任务和通知。", "tasks"]
 };
-const state = { view: "overview", stale: false, busy: false, overview: null, agents: [], channels: [], discovered: [], installations: [], workspaces: [], announcements: [], announcementTargets: [], selectedAnnouncementAgent: "", aggregateTasks: { total: 0, states: {} }, scopedTasks: null, taskDetail: null, selectedKnowledgeInstallation: "", selectedTaskInstallation: "", knowledge: null, pollDelay: 5000, pollTimer: null, settings: null, models: null, modelsError: "", knowloomStatus: null, knowloomKbs: null, knowloomError: "", qcaCatalog: null, qcaCatalogError: "" };
+const state = { generation: 0, token: "", operator: false, user: null, authMode: "login", view: "overview", stale: false, busy: false, overview: null, agents: [], channels: [], discovered: [], installations: [], workspaces: [], announcements: [], announcementTargets: [], selectedAnnouncementAgent: "", aggregateTasks: { total: 0, states: {} }, scopedTasks: null, taskDetail: null, selectedKnowledgeInstallation: "", selectedTaskInstallation: "", knowledge: null, pollDelay: 5000, pollTimer: null, settings: null, integrations: null, integrationsError: "", models: null, modelsError: "", knowloomStatus: null, knowloomKbs: null, knowloomError: "", qcaCatalog: null, qcaCatalogError: "" };
 function esc(value) { return String(value == null ? "" : value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;"); }
 function shortId(value) { const text = String(value || ""); return text.length > 16 ? text.slice(0, 8) + "…" + text.slice(-5) : text; }
 function newCommandId() { if (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function") return globalThis.crypto.randomUUID(); return "console:" + Date.now() + ":" + Math.random().toString(16).slice(2); }
@@ -219,39 +241,93 @@ function byInstallation(id) { return state.installations.find(function(item) { r
 function conversation(connectionId, conversationId) { return state.discovered.find(function(item) { return item.connectionId === connectionId && item.conversationId === conversationId; }); }
 function installationFor(item) { return state.installations.find(function(value) { return value.connectionId === item.connectionId && value.conversationId === item.conversationId; }); }
 class ApiError extends Error { constructor(status, code, message) { super(message); this.status = status; this.code = code; } }
+function guard(generation) { if (generation !== state.generation) throw new DOMException("会话已切换", "AbortError"); }
 async function api(path, options) {
-  options = options || {}; if (!token) throw new ApiError(401, "missing_token", "启动链接已失效，请重新运行 voxloom console 并使用新链接。");
-  const headers = { Authorization: "Bearer " + token }; if (options.body !== undefined) headers["Content-Type"] = "application/json";
-  const response = await fetch("/api/admin/v1" + path, { method: options.method || "GET", headers: headers, body: options.body === undefined ? undefined : JSON.stringify(options.body) });
-  const payload = await response.json().catch(function() { return {}; }); if (!response.ok) throw new ApiError(response.status, payload.code || "request_failed", payload.message || "操作没有完成。"); return payload;
+  const generation = state.generation;
+  options = options || {};
+  const headers = {};
+  const expectedAccount = options.accountId || (state.user && state.user.userId);
+  if (!state.operator && expectedAccount) headers["x-voxloom-account-id"] = expectedAccount;
+  if (state.operator && state.token && !path.startsWith("/api/auth/")) headers.Authorization = "Bearer " + state.token;
+  if (options.body !== undefined) headers["Content-Type"] = "application/json";
+  let response;
+  try {
+    response = await fetch(path.startsWith("/api/auth/v1/") ? path : "/api/admin/v1" + path, { method: options.method || "GET", credentials: "same-origin", cache: "no-store", headers: headers, body: options.body === undefined ? undefined : JSON.stringify(options.body) });
+  } catch (error) { guard(generation); throw error; }
+  guard(generation);
+  if (response.status === 401) {
+    const message = state.operator ? "访问令牌无效或已失效" : "登录已失效，或帐号密码不正确，请重新登录";
+    abandonSession(message);
+    throw new ApiError(401, "unauthorized", message);
+  }
+  const payload = await response.json().catch(function() { return {}; });
+  guard(generation);
+  if (response.status === 409 && payload.code === "account_changed") {
+    const message = "帐号已在其他窗口切换，请刷新或重新登录后继续。";
+    abandonSession(message);
+    throw new ApiError(409, "account_changed", message);
+  }
+  if (!response.ok) {
+    const message = ({ USERNAME_TAKEN: "用户名已被使用，请换一个", INVALID_INVITATION: "邀请码无效、已到期或已用尽，请联系管理员", INVALID_CREDENTIALS: "用户名或密码不正确", INVALID_INPUT: "请检查用户名、密码及其他输入" })[payload.code];
+    throw new ApiError(response.status, payload.code || "request_failed", message || payload.message || "操作没有完成。");
+  }
+  return payload;
 }
 function setConnection(live, message) { state.stale = !live; connectionState.className = "connection-state " + (live ? "is-live" : "is-stale"); connectionState.querySelector("span").textContent = message; document.querySelectorAll("button[data-mutation]").forEach(function(button) { button.disabled = !live || state.busy; }); }
 let toastTimer = null;
 function notify(message, error) { clearTimeout(toastTimer); toast.hidden = false; toast.className = "toast" + (error ? " is-error" : ""); toast.textContent = message; liveRegion.textContent = message; toastTimer = setTimeout(function() { toast.hidden = true; }, 4200); }
-function closeDialog() { if (dialog.open) dialog.close(); dialogBody.replaceChildren(); }
+function clearEditor() { dialogBody.querySelectorAll("input, textarea").forEach(function(input) { input.value = ""; input.defaultValue = ""; }); dialogBody.replaceChildren(); }
+function closeDialog() { clearEditor(); if (dialog.open) dialog.close(); }
 function setBusy(value) { state.busy = value; document.querySelectorAll("button[data-mutation]").forEach(function(button) { button.disabled = value || state.stale; }); }
 async function loadBase() {
+  const generation = state.generation;
   const values = await Promise.all([api("/overview"), api("/agents"), api("/channels"), api("/conversations/discovered"), api("/installations"), api("/coding-workspaces"), api("/tasks"), api("/announcements")]);
+  guard(generation);
   state.overview = values[0]; state.agents = values[1]; state.channels = values[2]; state.discovered = values[3]; state.installations = values[4]; state.workspaces = values[5]; state.aggregateTasks = values[6]; state.announcements = values[7];
   if (!state.selectedKnowledgeInstallation && state.installations[0]) state.selectedKnowledgeInstallation = state.installations[0].installationId;
   if (!state.selectedTaskInstallation && state.installations[0]) state.selectedTaskInstallation = state.installations[0].installationId;
   if (!state.selectedAnnouncementAgent) { const first = facadeAgents()[0]; if (first) state.selectedAnnouncementAgent = first.agentId; }
 }
-async function loadKnowledge() { if (!state.selectedKnowledgeInstallation) { state.knowledge = null; return; } state.knowledge = await api("/installations/" + encodeURIComponent(state.selectedKnowledgeInstallation) + "/knowledge"); }
-async function ensureModels(force) { if (state.models !== null && !force) return; try { state.models = await api("/models"); state.modelsError = ""; } catch (error) { if (state.models === null) state.models = null; state.modelsError = error.message || "无法读取模型配置"; } }
-async function ensureQcaCatalog(force) { if (state.qcaCatalog !== null && !force) return; try { state.qcaCatalog = await api("/qca/catalog"); state.qcaCatalogError = ""; } catch (error) { if (state.qcaCatalog === null) state.qcaCatalog = null; state.qcaCatalogError = error.message || "无法读取 QCA 平台目录"; } }
-async function loadConfig() { await ensureModels(true); try { state.settings = await api("/settings"); } catch (error) { state.settings = null; } try { state.knowloomStatus = await api("/knowloom/status"); } catch (error) { state.knowloomStatus = { reachable: false, detail: error.message || "无法访问 KnowLoom MCP", endpoint: state.settings ? state.settings.knowloomMcpUrl : "", tools: [] }; } }
-async function loadKnowloomKbs() { try { const result = await api("/knowloom/kbs"); state.knowloomKbs = result.kbs || []; state.knowloomError = ""; } catch (error) { state.knowloomKbs = null; state.knowloomError = error.message || "无法读取 KnowLoom 知识库目录"; } }
-async function loadTasks() { if (!state.selectedTaskInstallation) { state.scopedTasks = null; return; } state.scopedTasks = await api("/tasks?installationId=" + encodeURIComponent(state.selectedTaskInstallation)); }
-async function loadAnnouncementTargets() { if (!state.selectedAnnouncementAgent) { state.announcementTargets = []; return; } state.announcementTargets = await api("/announcements/targets?agentId=" + encodeURIComponent(state.selectedAnnouncementAgent)); }
+async function loadKnowledge() { const generation = state.generation; if (!state.selectedKnowledgeInstallation) { state.knowledge = null; return; } const value = await api("/installations/" + encodeURIComponent(state.selectedKnowledgeInstallation) + "/knowledge"); guard(generation); state.knowledge = value; }
+async function ensureModels(force) { const generation = state.generation; if (state.models !== null && !force) return; try { const value = await api("/models"); guard(generation); state.models = value; state.modelsError = ""; } catch (error) { guard(generation); state.modelsError = error.message || "无法读取模型配置"; } }
+async function ensureQcaCatalog(force) { const generation = state.generation; if (state.qcaCatalog !== null && !force) return; try { const value = await api("/qca/catalog"); guard(generation); state.qcaCatalog = value; state.qcaCatalogError = ""; } catch (error) { guard(generation); state.qcaCatalogError = error.message || "无法读取 QCA 平台目录"; } }
+async function loadConfig() {
+  const generation = state.generation;
+  await ensureModels(true); guard(generation);
+  if (!state.operator) {
+    try { const value = await api("/integrations"); guard(generation); state.integrations = value; state.integrationsError = ""; }
+    catch (error) { guard(generation); state.integrations = null; state.integrationsError = "无法读取集成凭据配置"; }
+  }
+  try { const value = await api("/settings"); guard(generation); state.settings = value; } catch (error) { guard(generation); state.settings = null; }
+  try { const value = await api("/knowloom/status"); guard(generation); state.knowloomStatus = value; } catch (error) { guard(generation); state.knowloomStatus = { reachable: false, detail: error.message || "无法访问 KnowLoom MCP", endpoint: state.settings ? state.settings.knowloomMcpUrl : "", tools: [] }; }
+}
+async function loadKnowloomKbs() { const generation = state.generation; try { const result = await api("/knowloom/kbs"); guard(generation); state.knowloomKbs = result.kbs || []; state.knowloomError = ""; } catch (error) { guard(generation); state.knowloomKbs = null; state.knowloomError = error.message || "无法读取 KnowLoom 知识库目录"; } }
+async function loadTasks() { const generation = state.generation; if (!state.selectedTaskInstallation) { state.scopedTasks = null; return; } const value = await api("/tasks?installationId=" + encodeURIComponent(state.selectedTaskInstallation)); guard(generation); state.scopedTasks = value; }
+async function loadAnnouncementTargets() { const generation = state.generation; if (!state.selectedAnnouncementAgent) { state.announcementTargets = []; return; } const value = await api("/announcements/targets?agentId=" + encodeURIComponent(state.selectedAnnouncementAgent)); guard(generation); state.announcementTargets = value; }
 async function refresh(includeDetail) {
-  try { await loadBase(); if (state.view === "knowledge") await loadKnowledge(); if (state.view === "tasks") await loadTasks(); if (state.view === "announcements") await loadAnnouncementTargets(); if (includeDetail && state.taskDetail && state.taskDetail.task) state.taskDetail = await api("/tasks/" + encodeURIComponent(state.taskDetail.task.taskId)); setConnection(true, "本地连接正常"); state.pollDelay = 5000; render(); }
-  catch (error) { if (authRejected(error)) { abandonSession(error.message); return; } setConnection(false, "连接中断 · 保留上次数据"); state.pollDelay = Math.min(state.pollDelay * 2, 30000); if (!state.overview) renderFatal(error); else { render(); notify(error.message || "本地连接中断", true); } }
+  const generation = state.generation;
+  if (!state.user && !state.operator) return;
+  if (state.view === "accounts") { await refreshAccounts(); guard(generation); return; }
+  try {
+    await loadBase(); guard(generation);
+    if (state.view === "knowledge") { await loadKnowledge(); guard(generation); }
+    if (state.view === "tasks") { await loadTasks(); guard(generation); }
+    if (state.view === "announcements") { await loadAnnouncementTargets(); guard(generation); }
+    if (includeDetail && state.taskDetail && state.taskDetail.task) { const detail = await api("/tasks/" + encodeURIComponent(state.taskDetail.task.taskId)); guard(generation); state.taskDetail = detail; }
+    setConnection(true, "本地连接正常"); state.pollDelay = 5000; render();
+  } catch (error) {
+    guard(generation);
+    setConnection(false, "连接中断 · 保留上次数据"); state.pollDelay = Math.min(state.pollDelay * 2, 30000);
+    if (!state.overview) renderFatal(error); else { render(); notify(error.message || "本地连接中断", true); }
+  }
 }
 function schedulePoll() {}
 function render() {
+  if (!state.user && !state.operator) return;
+  if (state.view === "accounts" && !state.operator) state.view = "overview";
+  renderIdentity();
   crumbLabel.textContent = labels[state.view]; document.querySelectorAll(".nav-item").forEach(function(item) { item.classList.toggle("is-active", item.dataset.view === state.view); });
-  const renderer = ({ overview: renderOverview, agents: renderAgents, channels: renderChannels, installations: renderInstallations, knowledge: renderKnowledge, workspaces: renderWorkspaces, announcements: renderAnnouncements, tasks: renderTasks, config: renderConfig })[state.view];
+  const renderer = ({ overview: renderOverview, agents: renderAgents, channels: renderChannels, installations: renderInstallations, knowledge: renderKnowledge, workspaces: renderWorkspaces, announcements: renderAnnouncements, tasks: renderTasks, config: renderConfig, accounts: renderAccounts })[state.view];
   content.innerHTML = (state.stale ? '<div class="error-banner" role="alert">当前显示的是上次成功读取的状态。连接恢复前，修改操作已停用。</div>' : "") + renderer(); content.setAttribute("aria-busy", "false"); setConnection(!state.stale, state.stale ? "连接中断 · 保留上次数据" : "本地连接正常");
 }
 function renderFatal(error) { content.setAttribute("aria-busy", "false"); content.innerHTML = head("LOCAL CONSOLE", "无法连接", "本地服务", "请使用 voxloom console 启动时显示的完整链接重新打开。", "") + '<div class="error-banner" role="alert">' + esc(error.message || error) + '</div>'; }
@@ -259,11 +335,171 @@ const loginVeil = document.querySelector("#login-veil");
 const loginForm = document.querySelector("#login-form");
 const loginInput = document.querySelector("#login-token");
 const loginHint = document.querySelector("#login-hint");
-const LOGIN_HINT_DEFAULT = "粘贴启动链接中的访问令牌。它会保存在这台浏览器上，下次打开无需再输入。";
+const shell = document.querySelector("#shell");
+const LOGIN_HINT_DEFAULT = "每个帐号拥有完整的独立控制台，自行管理模型凭据、Agents、渠道、知识库与任务。";
 function authRejected(error) { return Boolean(error && error.status === 401); }
-function showLogin(message) { clearTimeout(state.pollTimer); loginHint.textContent = message || LOGIN_HINT_DEFAULT; loginHint.classList.toggle("is-error", Boolean(message)); loginVeil.hidden = false; loginInput.value = ""; loginInput.focus(); }
-function hideLogin() { loginVeil.hidden = true; }
-function abandonSession(message) { token = ""; storeToken(""); state.overview = null; closeDialog(); showLogin(message || "访问令牌无效或已失效，请重新输入。"); }
+function showLogin(message) {
+  clearTimeout(state.pollTimer);
+  loginHint.textContent = message || (state.authMode === "operator" ? "仅供平台操作者使用。令牌只在此模式保存在这台浏览器。" : LOGIN_HINT_DEFAULT);
+  loginHint.classList.toggle("is-error", Boolean(message)); loginVeil.hidden = false; shell.inert = true;
+  document.querySelector("#login-password").value = ""; loginInput.value = "";
+  (state.authMode === "operator" ? loginInput : document.querySelector("#login-username")).focus();
+}
+function hideLogin() { loginVeil.hidden = true; shell.inert = false; }
+function authBusy(busy) { ["#login-submit", "#register-toggle", "#operator-toggle"].forEach(function(id) { document.querySelector(id).disabled = busy; }); }
+function setAuthMode(mode) {
+  state.authMode = mode;
+  const operator = mode === "operator", register = mode === "register";
+  const accountFields = document.querySelector("#account-fields"), operatorFields = document.querySelector("#operator-fields"), registrationFields = document.querySelector("#registration-fields");
+  accountFields.hidden = operator; accountFields.disabled = operator;
+  operatorFields.hidden = !operator; operatorFields.disabled = !operator;
+  registrationFields.hidden = !register; registrationFields.disabled = !register;
+  document.querySelector("#login-title").textContent = operator ? "平台操作者控制台" : register ? "注册独立帐号" : "登录管理控制台";
+  document.querySelector("#login-submit").textContent = operator ? "进入控制台" : register ? "注册并进入" : "登录";
+  document.querySelector("#register-toggle").hidden = operator;
+  document.querySelector("#register-toggle").textContent = register ? "已有帐号？登录" : "有邀请码？注册帐号";
+  document.querySelector("#operator-toggle").textContent = operator ? "返回帐号登录" : "使用操作者令牌";
+  const password = document.querySelector("#login-password"); password.minLength = register ? 10 : 1; password.autocomplete = register ? "new-password" : "current-password";
+  showLogin(); if (operator) loginInput.value = readStoredToken();
+}
+function renderIdentity() {
+  document.querySelector("#current-user").textContent = state.operator ? "平台操作者" : state.user ? state.user.displayName || state.user.username : "";
+  document.querySelector('[data-view="accounts"]').hidden = !state.operator;
+}
+function clearSession() {
+  state.generation += 1;
+  clearTimeout(state.pollTimer); clearTimeout(toastTimer);
+  state.token = ""; state.operator = false; state.user = null; state.view = "overview";
+  state.stale = false; state.busy = false; state.pollDelay = 5000; state.pollTimer = null;
+  ["agents", "channels", "discovered", "installations", "workspaces", "announcements", "announcementTargets"].forEach(function(key) { state[key] = []; });
+  ["overview", "scopedTasks", "taskDetail", "knowledge", "settings", "integrations", "models", "knowloomStatus", "knowloomKbs", "qcaCatalog"].forEach(function(key) { state[key] = null; });
+  ["selectedAnnouncementAgent", "selectedKnowledgeInstallation", "selectedTaskInstallation", "modelsError", "integrationsError", "knowloomError", "qcaCatalogError"].forEach(function(key) { state[key] = ""; });
+  state.aggregateTasks = { total: 0, states: {} };
+  accountState.users = null; accountState.invitations = []; accountState.error = "";
+  closeDialog(); dialogTitle.textContent = ""; dialogKicker.textContent = "";
+  content.replaceChildren(); toast.textContent = ""; toast.hidden = true; liveRegion.textContent = "";
+  crumbLabel.textContent = labels.overview; connectionState.querySelector("span").textContent = "未登录";
+  loginForm.reset(); document.querySelector("#login-password").value = ""; loginInput.value = "";
+  document.body.classList.remove("menu-open"); document.querySelector(".menu-button").setAttribute("aria-expanded", "false");
+  shell.inert = true; authBusy(false); renderIdentity();
+}
+function abandonSession(message) { storeToken(""); clearSession(); showLogin(message); }
+const accountState = { users: null, invitations: [], error: "" };
+function accountApi(path, options) {
+  if (!state.operator) throw new ApiError(403, "operator_required", "此操作仅供平台操作者使用");
+  return api(path, options);
+}
+function authenticationBody(values, mode) {
+  const body = { username: String(values.get("username") || "").trim(), password: String(values.get("password") || "") };
+  if (mode === "register") {
+    body.invitationCode = String(values.get("invitationCode") || "").trim();
+    const displayName = String(values.get("displayName") || "").trim(); if (displayName) body.displayName = displayName;
+  }
+  return body;
+}
+async function refreshAccounts() {
+  const generation = state.generation;
+  if (!state.operator) return;
+  try {
+    const values = await Promise.all([accountApi("/users"), accountApi("/invitations")]);
+    guard(generation);
+    accountState.users = values[0]; accountState.invitations = values[1]; accountState.error = "";
+    if (state.view === "accounts") { setConnection(true, "本地连接正常"); render(); }
+  } catch (error) {
+    guard(generation);
+    if (error.name === "AbortError" || authRejected(error)) throw error;
+    accountState.error = error.message || "帐号列表读取失败";
+    if (state.view === "accounts") { setConnection(false, "帐号数据未更新"); render(); }
+  }
+}
+function renderAccounts() {
+  const intro = '<header class="page-head account-head"><div><p class="eyebrow">ACCESS / 10</p><h1>帐号与邀请</h1><p class="page-intro">管理个人空间的访问权限。每个帐号拥有完整的独立控制台，自行管理模型凭据与全部资源。</p></div><div class="head-actions"><button type="button" class="quiet-button" data-action="refresh">刷新列表</button><button type="button" class="primary-button" data-action="invitation-create" data-mutation>创建邀请码</button></div></header>';
+  if (accountState.users === null) return intro + (accountState.error ? '<div class="error-banner" role="alert">' + esc(accountState.error) + '</div>' : '<p role="status">正在读取帐号与邀请…</p>');
+  const users = accountState.users.map(function(user) {
+    return '<article class="object-card ' + (user.enabled ? 'is-active' : 'is-disabled') + '"><div class="object-title"><h3>' + esc(user.displayName || user.username) + '</h3><p>' + esc(user.username) + '</p><p class="mono">' + esc(user.userId) + '</p></div><div class="object-meta">' + pill(user.enabled ? "active" : "disabled") + '</div><div class="card-actions"><button type="button" class="quiet-button small-button" data-action="account-reset" data-id="' + esc(user.userId) + '" data-mutation>重置密码</button><button type="button" class="' + (user.enabled ? 'danger-button' : 'quiet-button') + ' small-button" data-action="account-toggle" data-id="' + esc(user.userId) + '" data-mutation>' + (user.enabled ? '停用' : '启用') + '</button></div></article>';
+  }).join("");
+  const invitations = accountState.invitations.map(function(invitation) {
+    const expired = invitation.expiresAt <= Date.now(), full = invitation.uses >= invitation.maxUses;
+    const label = invitation.revoked ? "已撤销" : expired ? "已过期" : full ? "已用尽" : "可使用";
+    return '<article class="object-card"><div class="object-title"><h3>' + esc(label) + '</h3><p class="mono">' + esc(invitation.invitationId) + '</p></div><div class="object-meta"><p>已使用 ' + esc(invitation.uses) + ' / ' + esc(invitation.maxUses) + '</p><p>到期：' + esc(when(invitation.expiresAt)) + '</p></div><div class="card-actions">' + (!invitation.revoked ? '<button type="button" class="danger-button small-button" data-action="invitation-revoke" data-id="' + esc(invitation.invitationId) + '" data-mutation>撤销</button>' : '') + '</div></article>';
+  }).join("");
+  return intro + (accountState.error ? '<div class="error-banner" role="alert">' + esc(accountState.error) + '</div>' : '') + '<div class="section-label"><h2>帐号</h2><span>' + accountState.users.length + ' 个</span></div><div class="object-list">' + (users || '<p>尚无帐号。创建邀请码，让用户在管理控制台注册。</p>') + '</div><div class="section-label"><h2>邀请记录</h2><span>不保存可读取的邀请码</span></div><div class="object-list">' + (invitations || '<p>尚无邀请记录。</p>') + '</div>';
+}
+async function openAccountForm(kind, userId) {
+  if (!state.operator) return;
+  let title = "创建邀请码", fields = "";
+  if (kind === "invitation-create") {
+    const expiry = new Date(Date.now() + 7 * 86400000);
+    const localExpiry = new Date(expiry.getTime() - expiry.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+    fields = field("maxUses", "可使用次数", 1, { type: "number", min: 1 }) + field("expiresAt", "到期时间（本地时间）", localExpiry, { type: "datetime-local" }) + '<p class="form-note">邀请码仅显示一次。创建后请复制，通过可信渠道交给受邀用户。</p>';
+  } else {
+    const user = (accountState.users || []).find(function(item) { return item.userId === userId; });
+    if (!user) throw new Error("帐号已不存在，请刷新列表");
+    fields = '<input type="hidden" name="userId" value="' + esc(userId) + '"><p class="form-note">帐号：' + esc(user.username) + '</p>';
+    if (kind === "account-reset") {
+      title = "重置帐号密码";
+      fields += '<label class="field is-wide"><span>新密码（至少 10 个字符）</span><input type="password" name="password" required minlength="10" autocomplete="new-password"></label><p class="form-note">保存后原登录会话将失效。请通过可信渠道告知用户新密码。</p>';
+    }
+  }
+  dialogKicker.textContent = "帐号与邀请"; dialogTitle.textContent = title;
+  dialogBody.innerHTML = formShell(kind, fields, null);
+  if (!dialog.open) dialog.showModal();
+}
+async function submitAccountForm(form) {
+  guard(Number(form.dataset.generation));
+  const generation = state.generation;
+  if (!state.operator || state.busy || state.stale) return;
+  const values = new FormData(form), kind = form.dataset.kind;
+  let path = "", body = {};
+  if (kind === "invitation-create") {
+    body = { maxUses: Number(values.get("maxUses")), expiresAt: new Date(String(values.get("expiresAt"))).getTime() };
+    if (!Number.isSafeInteger(body.maxUses) || body.maxUses < 1 || !Number.isFinite(body.expiresAt) || body.expiresAt <= Date.now()) throw new Error("请填写正整数使用次数和未来的到期时间");
+    path = "/invitations";
+  } else if (kind === "account-reset") {
+    body = { password: String(values.get("password") || "") };
+    if (body.password.length < 10) throw new Error("密码至少需要 10 个字符");
+    if (!window.confirm("确认重置此帐号密码并使其现有会话失效？")) return;
+    path = "/users/" + encodeURIComponent(values.get("userId")) + "/reset-password";
+  }
+  setBusy(true);
+  try {
+    const result = await accountApi(path, { method: "POST", body: body });
+    guard(generation);
+    if (kind === "invitation-create") {
+      openResultDialog("帐号与邀请", "邀请码仅显示一次", '<p>请现在复制并妥善交给受邀用户。关闭后无法再次查看。</p><label class="field"><span>邀请码</span><input id="invitation-code" readonly value="' + esc(result.code) + '" autocomplete="off" spellcheck="false"></label><div><button type="button" class="primary-button" data-action="copy-invitation">复制邀请码</button></div>');
+    } else { closeDialog(); notify("密码已重置，原会话已失效", false); }
+    await refreshAccounts();
+  } finally {
+    const password = form.querySelector('input[name="password"]'); if (password) password.value = "";
+    if (generation === state.generation) setBusy(false);
+  }
+}
+async function accountAction(action, element) {
+  const generation = state.generation;
+  if (!state.operator) return;
+  if (action === "copy-invitation") {
+    const input = document.querySelector("#invitation-code");
+    if (!input) return;
+    try { await navigator.clipboard.writeText(input.value); guard(generation); notify("邀请码已复制", false); }
+    catch (error) { guard(generation); input.focus(); input.select(); notify("请手动复制选中的邀请码", false); }
+    return;
+  }
+  if (state.busy || state.stale) return;
+  if (["invitation-create", "account-reset"].includes(action)) return openAccountForm(action, element.dataset.id);
+  let path = "";
+  if (action === "account-toggle") {
+    const user = (accountState.users || []).find(function(item) { return item.userId === element.dataset.id; });
+    if (!user || !window.confirm((user.enabled ? "停用帐号并使其会话失效：" : "启用帐号：") + user.username + "？")) return;
+    path = "/users/" + encodeURIComponent(user.userId) + (user.enabled ? "/disable" : "/enable");
+  } else if (action === "invitation-revoke") {
+    if (!window.confirm("撤销此邀请码？此操作不会删除已注册帐号。")) return;
+    path = "/invitations/" + encodeURIComponent(element.dataset.id) + "/revoke";
+  }
+  if (!path) return;
+  setBusy(true);
+  try { await accountApi(path, { method: "POST", body: {} }); guard(generation); await refreshAccounts(); guard(generation); notify("访问权限已更新", false); }
+  finally { if (generation === state.generation) setBusy(false); }
+}
 function renderOverview() {
   const value = state.overview; const next = nextActions[value.nextAction] || nextActions.review_health; const openTasks = Object.keys(value.tasks.states).filter(function(key) { return key !== "completed" && key !== "cancelled"; }).reduce(function(total, key) { return total + value.tasks.states[key]; }, 0);
   return head("OPERATIONS LOOM / 01", "今天的", "运行脉络", "从 Agent 到会话实例，再到独立知识和编程任务。所有数据留在这台机器。", '<button type="button" class="quiet-button" data-action="refresh">刷新状态</button>') +
@@ -339,7 +575,11 @@ function renderConfig() {
   const knowloomCard = '<div class="object-list"><article class="object-card ' + (knowloom && knowloom.reachable ? "is-active" : "is-degraded") + '"><div class="object-title"><h3>KnowLoom MCP</h3><p class="mono">' + esc(settings.knowloomMcpUrl || "") + '</p><div class="chip-row">' + pill(knowloom && knowloom.reachable ? "ready" : "degraded") + (knowloom && knowloom.reachable ? '<span class="chip">' + esc(knowloom.serverName + " " + knowloom.serverVersion) + '</span>' : "") + '</div></div><div class="object-meta"><p>' + (knowloom && knowloom.reachable ? "可用工具：" + esc((knowloom.tools || []).join("、")) : esc((knowloom && knowloom.detail) || "尚未检测")) + '</p><p>启动方式：knowloom mcp serve（默认 http://127.0.0.1:8100/mcp/）</p></div><div class="card-actions"><button type="button" class="quiet-button small-button" data-action="knowloom-endpoint" data-mutation>修改地址</button><button type="button" class="secondary-button small-button" data-action="config-refresh">测试连接</button></div></article></div>';
   const dispatchCard = '<div class="object-list"><article class="object-card is-active"><div class="object-title"><h3>群聊并发</h3><p>同时处理 ' + esc(settings.maxConcurrentInbox || 4) + ' 条消息</p></div><div class="object-meta"><p>多人同时 @ 时，已读表情和回复按这个上限并行；同一人的连续提问仍按顺序回答。修改后立即生效，不用重启。</p></div><div class="card-actions"><button type="button" class="quiet-button small-button" data-action="dispatch-concurrency" data-mutation>修改并发数</button></div></article></div>';
   body += '<div class="section-label"><h2>模型 Provider</h2><span>' + providerIds.length + ' 个</span></div>' + providerList + '<div class="section-label"><h2>模型目录</h2><span>' + modelIds.length + ' 个 · Agent 下拉框的来源</span></div>' + modelList + '<div class="section-label"><h2>KnowLoom 知识源</h2><span>MCP</span></div>' + knowloomCard + '<div class="section-label"><h2>调度</h2><span>Inbox</span></div>' + dispatchCard;
-  return head("RUNTIME CONFIGURATION / 08", "运行时", "配置", "Provider、模型目录和知识源都在这里集中维护；Agent 和渠道只做引用，不再各自保存配置。", actions) + body;
+  if (!state.operator) {
+    const integration = state.integrations || {};
+    body += '<div class="section-label"><h2>集成凭据</h2><span>仅当前帐号</span></div>' + (state.integrationsError ? '<div class="error-banner" role="alert">' + esc(state.integrationsError) + '</div>' : '') + '<article class="object-card"><div class="object-title"><h3>QCA 与联网搜索</h3><p class="mono">' + esc(integration.qcaEndpoint || "尚未配置 QCA 地址") + '</p></div><div class="object-meta"><p>QCA Token：' + (integration.qcaTokenConfigured ? "已配置" : "未配置") + ' · Exa：' + (integration.exaApiKeyConfigured ? "已配置" : "未配置") + ' · Brave：' + (integration.braveApiKeyConfigured ? "已配置" : "未配置") + '</p><p>自行管理凭据，不继承平台密钥。保存后会重新连接个人后台服务，可能中断正在执行的任务。</p></div><div class="card-actions"><button type="button" class="quiet-button small-button" data-action="integrations" data-mutation>配置集成凭据</button></div></article>';
+  }
+  return head("RUNTIME CONFIGURATION / 08", "运行时", "配置", "在当前帐号内自行管理 Provider 凭据、模型目录和知识源；Agent 和渠道引用这些配置，不与其他帐号共享。", actions) + body;
 }
 function openResultDialog(kicker, title, html) { dialogKicker.textContent = kicker; dialogTitle.textContent = title; dialogBody.innerHTML = '<div class="detail-sheet">' + html + '<div class="form-actions"><button type="button" class="quiet-button" data-action="close-dialog">关闭</button></div></div>'; if (!dialog.open) dialog.showModal(); }
 function field(name, label, value, options) {
@@ -349,7 +589,7 @@ function field(name, label, value, options) {
   return '<label class="field' + wide + '"><span>' + esc(label) + '</span><input type="' + esc(options.type || "text") + '" name="' + esc(name) + '" value="' + esc(value || "") + '"' + required + (options.min ? ' min="' + options.min + '"' : "") + (options.max ? ' max="' + options.max + '"' : "") + (options.autocomplete ? ' autocomplete="' + esc(options.autocomplete) + '"' : "") + (options.placeholder ? ' placeholder="' + esc(options.placeholder) + '"' : "") + (options.pattern ? ' pattern="' + esc(options.pattern) + '"' : "") + (options.maxLength ? ' maxlength="' + options.maxLength + '"' : "") + '>' + hint + '</label>';
 }
 function choices(items, selected, placeholder) { return (placeholder ? '<option value="">' + esc(placeholder) + '</option>' : "") + items.map(function(item) { return '<option value="' + esc(item.value) + '" ' + (String(item.value) === String(selected == null ? "" : selected) ? "selected" : "") + '>' + esc(item.label) + '</option>'; }).join(""); }
-function formShell(kind, fields, revision) { return '<form id="editor-form" data-kind="' + esc(kind) + '" data-revision="' + esc(revision || "") + '"><div class="form-grid">' + fields + '<div class="form-actions"><button type="button" class="quiet-button" data-action="close-dialog">取消</button><button type="submit" class="primary-button" data-mutation>保存设置</button></div></div></form>'; }
+function formShell(kind, fields, revision) { return '<form id="editor-form" data-kind="' + esc(kind) + '" data-generation="' + state.generation + '" data-revision="' + esc(revision || "") + '"><div class="form-grid">' + fields + '<div class="form-actions"><button type="button" class="quiet-button" data-action="close-dialog">取消</button><button type="submit" class="primary-button" data-mutation>保存设置</button></div></div></form>'; }
 function modelIdField(current) {
   const catalog = (state.models && state.models.catalog) || {}; const ids = Object.keys(catalog).sort();
   if (!ids.length) return field("modelId", "模型 ID", current || "", { hint: "模型目录为空：先在“配置”页添加 Provider 并导入模型，或直接填写 Runtime 可识别的模型标识" });
@@ -380,11 +620,11 @@ function agentKindField(item) {
   // option on an empty catalog leaves only the placeholder and reportValidity
   // refuses the whole form. The report already names the gap in issues[0].
   const ready = Boolean(catalog && catalog.status === "ready") && agents.length > 0 && environments.length > 0;
-  // A loaded report with no issues means the integration is not configured,
-  // which is not a loading state. This process reads VOXLOOM_QCA_ENDPOINT from
-  // its own environment, so the fix is restarting the console, not 重新拉取.
+  const accountSetupMissing = !state.operator && catalog && (catalog.endpointConfigured === false || catalog.tokenConfigured === false);
   const reason = ready
     ? "远端 Agent 在 Qoder Cloud Agents 上执行编码任务，不能接待会话。"
+    : accountSetupMissing
+      ? "请到“配置 → 集成凭据”设置此帐号的 QCA 地址与 Token，保存后个人后台会自动重连。"
     : (catalog && catalog.issues && catalog.issues.length
       ? catalog.issues[0]
       : (state.qcaCatalogError
@@ -526,7 +766,7 @@ function openForm(kind, data) {
     fields = '<input type="hidden" name="announcementId" value="' + esc(data.announcementId) + '">' + field("body", "将要发送的 Markdown 正文", data.body, { type: "textarea", wide: true }) + '<div class="form-note is-wide">保存只更新草稿；回到列表点击“确认发送”才会进入后台投递。</div>';
   } else if (kind === "provider") {
     const item = data || {}; const isEdit = Boolean(data && data.providerId); title = isEdit ? "编辑 Provider" : "添加 Provider"; kicker = "MODEL PROVIDER";
-    fields = (isEdit ? '<input type="hidden" name="providerId" value="' + esc(item.providerId) + '">' + '<div class="field"><span>Provider ID</span><input type="text" value="' + esc(item.providerId) + '" disabled></div>' : field("providerId", "Provider ID", "", { hint: "小写标识，例如 dashscope、openai" })) + field("label", "显示名称", item.label || "", { required: false }) + field("baseUrl", "Base URL", item.base_url || "", { wide: true, hint: "OpenAI 兼容地址填到 /v1；留空使用官方默认", required: false }) + field("apiFormat", "API 格式", item.api_format || "openai", { type: "select", choices: choices([{ value: "openai", label: "OpenAI 兼容" }, { value: "openai-responses", label: "OpenAI Responses" }, { value: "anthropic", label: "Anthropic" }], item.api_format || "openai") }) + field("apiKey", "API Key", "", { type: "password", wide: true, required: !isEdit, autocomplete: "new-password", hint: isEdit ? "留空保持现有凭据不变" : "写入 Runtime 本地凭据库，页面不会再次显示" });
+    fields = (isEdit ? '<input type="hidden" name="providerId" value="' + esc(item.providerId) + '">' + '<div class="field"><span>Provider ID</span><input type="text" value="' + esc(item.providerId) + '" disabled></div>' : field("providerId", "Provider ID", "", { hint: "小写标识，例如 dashscope、openai" })) + field("label", "显示名称", item.label || "", { required: false }) + field("baseUrl", "Base URL", item.base_url || "", { wide: true, hint: "OpenAI 兼容地址填到 /v1；留空使用官方默认", required: false }) + field("apiFormat", "API 格式", item.api_format || "openai", { type: "select", choices: choices([{ value: "openai", label: "OpenAI 兼容" }, { value: "openai-responses", label: "OpenAI Responses" }, { value: "anthropic", label: "Anthropic" }], item.api_format || "openai") }) + field("apiKey", "API Key", "", { type: "password", wide: true, required: !isEdit, autocomplete: "new-password", hint: isEdit ? "留空保持现有凭据不变" : "写入当前帐号的 Runtime 凭据库，页面不会再次显示" });
   } else if (kind === "model-create" || kind === "model-edit") {
     const item = data || {}; const editing = kind === "model-edit";
     title = editing ? "编辑模型" : "手动添加模型"; kicker = "MODEL CATALOG";
@@ -542,6 +782,14 @@ function openForm(kind, data) {
       + field("upstreamModel", "上游模型名", editing ? (item.model || "") : "", { hint: "Provider 接口里的真实模型名；base url 不提供 /models 时手动填写" })
       + field("label", "显示名称", editing ? (item.label || "") : "", { required: false, hint: "Agent 下拉框和卡片里展示的短名字；留空则显示上游模型名" })
       + field("apiFormat", "模型 API 格式", editing ? (item.api_format || "") : "", { type: "select", required: false, choices: choices(apiFormats, editing ? (item.api_format || "") : "", "自动探测 / 保留已学习值") });
+  } else if (kind === "integrations") {
+    if (state.operator) return;
+    const integration = state.integrations || {}; title = "集成凭据"; kicker = "ACCOUNT INTEGRATIONS";
+    fields = field("qcaEndpoint", "QCA HTTPS 地址", integration.qcaEndpoint || "", { type: "url", required: false, wide: true, maxLength: 8192, hint: "仅 HTTPS；不能含用户名、密码、查询参数或片段。留空清除地址。" });
+    [["qcaToken", "QCA Token"], ["exaApiKey", "Exa API Key"], ["braveApiKey", "Brave API Key"]].forEach(function(entry) {
+      fields += field(entry[0], entry[1], "", { type: "password", required: false, autocomplete: "new-password", maxLength: 8192, hint: (integration[entry[0] + "Configured"] ? "已配置" : "未配置") + " · 留空保留原凭据；填入新值替换。" });
+    });
+    fields += '<div class="form-note">仅供当前帐号的 QCA 委派和联网搜索使用，不继承平台密钥。保存后会重新连接个人后台服务，可能中断正在执行的任务。</div>';
   } else if (kind === "knowloom-endpoint") { title = "KnowLoom MCP 地址"; kicker = "KNOWLEDGE SOURCE"; fields = field("knowloomMcpUrl", "MCP 地址", (state.settings && state.settings.knowloomMcpUrl) || "", { wide: true, hint: "knowloom mcp serve 的 streamable HTTP 地址，默认 http://127.0.0.1:8100/mcp/" });
   } else if (kind === "dispatch-concurrency") { title = "群聊并发数"; kicker = "DISPATCH"; fields = field("maxConcurrentInbox", "同时处理的消息数", (state.settings && state.settings.maxConcurrentInbox) || 4, { type: "number", min: 1, max: 32, hint: "1–32。同一群里不同人的提问可以并行；同一个人的连续提问仍排队。默认 4。" });
   } else if (kind === "knowloom-query") {
@@ -550,7 +798,7 @@ function openForm(kind, data) {
   } else if (kind === "bind" || kind === "rebind") {
     const isRebind = kind === "rebind"; const item = data || {}; title = isRebind ? "更换实例绑定" : "绑定会话实例"; kicker = "ISOLATED INSTALLATION";
     fields = '<input type="hidden" name="connectionId" value="' + esc(item.connectionId) + '"><input type="hidden" name="conversationId" value="' + esc(item.conversationId) + '"><input type="hidden" name="installationId" value="' + esc(item.installationId || "") + '">' + field("agentId", "可复用 Agent", item.agentId || "", { type: "select", choices: choices(facadeAgents().map(function(a) { return { value: a.agentId, label: a.displayName }; }), item.agentId, "请选择 Agent") }) + field("agentRevisionPolicy", "Agent 修订策略", item.agentRevisionPolicy || "follow_latest", { type: "select", choices: choices([{ value: "follow_latest", label: "跟随 Agent 最新修订" }, { value: "pinned", label: "固定当前修订" }], item.agentRevisionPolicy || "follow_latest") }) + field("codingWorkspaceId", "编程空间（可选）", item.codingWorkspaceId || "", { type: "select", required: false, choices: choices(state.workspaces.filter(function(w) { return w.enabled; }).map(function(w) { return { value: w.codingWorkspaceId, label: w.displayName }; }), item.codingWorkspaceId, "不授权编程目录") }) + field("dreamTimeOverride", "梦境时刻覆盖", item.dreamTimeOverride || "", { required: false, hint: "留空继承 Agent 设置；填 none 关闭本会话的梦境；或填 HH:mm 覆盖时刻" }) + '<div class="form-note"><strong>隔离确认：</strong>这个会话会获得独立的知识、动态积累和任务记录，不会看到其他群或单聊的内容。</div>';
-  } else if (kind === "workspace") { title = "授权编程空间"; kicker = "LOCAL REPOSITORY"; fields = field("displayName", "显示名称", "") + field("rootPath", "本机代码根目录", "", { wide: true, hint: "必须是已经存在的绝对目录。群成员无法修改这个路径。" });
+  } else if (kind === "workspace") { title = "授权编程空间"; kicker = "LOCAL REPOSITORY"; fields = field("displayName", "显示名称", "") + field("rootPath", state.operator ? "本机代码根目录" : "本帐号代码根目录", data && data.rootPath || "", { wide: true, hint: state.operator ? "必须是已经存在的绝对目录。群成员无法修改这个路径。" : "请在本帐号目录内选择已经存在的项目目录；项目文件可放入此目录。" });
   } else if (kind === "knowledge-import") { const item = data || {}; title = "导入静态知识"; kicker = "KNOWLOOM RELEASE"; const releases = item.releases || []; fields = field("label", "知识名称", item.label || "") + (releases.length ? field("releaseDir", "KnowLoom 发布", releases[0].releaseDir, { type: "select", wide: true, choices: choices(releases.map(function(release) { return { value: release.releaseDir, label: release.buildId + (release.createdAt ? " · " + release.createdAt : "") }; }), releases[0].releaseDir), hint: "来自该知识库 builds/ 目录的不可变发布，导入前会逐文件校验。" }) : field("releaseDir", "KnowLoom 发布目录", item.releaseDir || "", { wide: true, hint: "导入经过校验的只读发布；不会修改来源目录。" }));
   } else if (kind === "candidate-edit") { title = "修改动态积累"; kicker = "KNOWLEDGE CANDIDATE"; fields = '<input type="hidden" name="candidateId" value="' + esc(data.candidateId) + '">' + field("title", "标题", data.title, { wide: true }) + field("content", "内容", data.content, { type: "textarea", wide: true }); }
   dialogTitle.textContent = title; dialogKicker.textContent = kicker; dialogBody.innerHTML = formShell(kind, fields, revision); if (!dialog.open) dialog.showModal(); setConnection(!state.stale, state.stale ? "连接中断 · 保留上次数据" : "本地连接正常");
@@ -580,6 +828,9 @@ function snapshotAgentForm(form) {
   };
 }
 async function submitForm(form) {
+  guard(Number(form.dataset.generation));
+  const generation = state.generation;
+  if (["invitation-create", "account-reset"].includes(form.dataset.kind)) return submitAccountForm(form);
   const values = new FormData(form); const kind = form.dataset.kind; const revision = Number(form.dataset.revision || 0); let path = "", method = "POST", body = {};
   if (kind === "agent") {
     const agentKind = values.get("kind") === "qca" ? "qca" : "local";
@@ -602,7 +853,7 @@ async function submitForm(form) {
     const conversationId = values.get("conversationId") || ""; const smokeUserId = values.get("userId") || "";
     if (!conversationId && !smokeUserId) throw new Error("请选择一个群或填写员工 UserId。");
     if (conversationId && smokeUserId) throw new Error("群和 UserId 只能二选一。");
-    try { setBusy(true); const result = await api("/channels/" + encodeURIComponent(values.get("connectionId")) + "/smoke", { method: "POST", body: { conversationId: conversationId || null, userId: smokeUserId || null } }); openResultDialog("SMOKE TEST", "固定表情已发送", '<p class="page-intro">已发送 ' + esc(result.message ? result.message.text : "🤖👌✨") + '，回执 <span class="mono">' + esc(result.providerMessageId) + '</span>。请到钉钉或飞书里确认收到。</p>'); notify("冒烟消息已发送", false); } catch (error) { notify(error.message || "冒烟测试失败", true); } finally { setBusy(false); }
+    try { setBusy(true); const result = await api("/channels/" + encodeURIComponent(values.get("connectionId")) + "/smoke", { method: "POST", body: { conversationId: conversationId || null, userId: smokeUserId || null } }); guard(generation); openResultDialog("SMOKE TEST", "固定表情已发送", '<p class="page-intro">已发送 ' + esc(result.message ? result.message.text : "🤖👌✨") + '，回执 <span class="mono">' + esc(result.providerMessageId) + '</span>。请到钉钉或飞书里确认收到。</p>'); notify("冒烟消息已发送", false); } catch (error) { guard(generation); notify(error.message || "冒烟测试失败", true); } finally { if (generation === state.generation) setBusy(false); }
     return;
   } else if (kind === "announcement-draft") {
     const installationIds = Array.from(form.querySelectorAll('input[name="announcementTarget"]:checked')).map(function(input) { return input.value; });
@@ -610,6 +861,18 @@ async function submitForm(form) {
     path = "/announcements/drafts"; body = { commandId: newCommandId(), agentId: values.get("agentId"), installationIds: installationIds, prompt: values.get("prompt") };
   } else if (kind === "announcement-edit") {
     path = "/announcements/" + encodeURIComponent(values.get("announcementId")); method = "PATCH"; body = { commandId: newCommandId(), expectedRevision: revision, body: values.get("body") };
+  } else if (kind === "integrations") {
+    if (state.operator) return;
+    const patch = { qcaEndpoint: String(values.get("qcaEndpoint") || "").trim() };
+    ["qcaToken", "exaApiKey", "braveApiKey"].forEach(function(key) { const value = String(values.get(key) || "").trim(); if (value) patch[key] = value; });
+    try {
+      setBusy(true);
+      const result = await api("/integrations", { method: "PATCH", body: patch });
+      guard(generation); state.integrations = result; state.integrationsError = ""; state.qcaCatalog = null; state.qcaCatalogError = "";
+      closeDialog(); render(); notify("集成凭据已保存；个人后台服务将重新连接，正在执行的任务可能中断。", false);
+    } catch (error) { guard(generation); notify(error.message || "集成凭据没有保存", true); }
+    finally { if (generation === state.generation) setBusy(false); }
+    return;
   } else if (kind === "provider" || kind === "model-create" || kind === "model-edit" || kind === "knowloom-endpoint" || kind === "dispatch-concurrency") {
     try {
       setBusy(true);
@@ -617,11 +880,11 @@ async function submitForm(form) {
       else if (kind === "model-create" || kind === "model-edit") { const capabilities = String(values.get("capabilities") || "").split(",").map(function(cap) { return cap.trim(); }).filter(Boolean); await api("/models/" + encodeURIComponent(values.get("modelId")), { method: "PUT", body: { providerId: values.get("providerId"), upstreamModel: values.get("upstreamModel"), label: values.get("label") || "", apiFormat: values.get("apiFormat") || undefined, ...(capabilities.length ? { capabilities } : {}) } }); }
       else if (kind === "dispatch-concurrency") await api("/settings", { method: "PATCH", body: { maxConcurrentInbox: Number(values.get("maxConcurrentInbox")) } });
       else await api("/settings", { method: "PATCH", body: { knowloomMcpUrl: values.get("knowloomMcpUrl") } });
-      closeDialog(); await loadConfig(); render(); notify("配置已保存", false);
-    } catch (error) { notify(error.message || "配置没有保存", true); } finally { setBusy(false); }
+      guard(generation); closeDialog(); await loadConfig(); guard(generation); render(); notify("配置已保存", false);
+    } catch (error) { guard(generation); notify(error.message || "配置没有保存", true); } finally { if (generation === state.generation) setBusy(false); }
     return;
   } else if (kind === "knowloom-query") {
-    try { setBusy(true); const query = { question: values.get("question"), kb: values.get("kb") }; const mode = values.get("mode"); if (mode) query.mode = mode; const result = await api("/knowloom/query", { method: "POST", body: query }); openResultDialog("MCP QUERY", "KnowLoom 回答", '<pre class="code-block">' + esc(result.markdown) + '</pre>'); } catch (error) { notify(error.message || "查询失败", true); } finally { setBusy(false); }
+    try { setBusy(true); const query = { question: values.get("question"), kb: values.get("kb") }; const mode = values.get("mode"); if (mode) query.mode = mode; const result = await api("/knowloom/query", { method: "POST", body: query }); guard(generation); openResultDialog("MCP QUERY", "KnowLoom 回答", '<pre class="code-block">' + esc(result.markdown) + '</pre>'); } catch (error) { guard(generation); notify(error.message || "查询失败", true); } finally { if (generation === state.generation) setBusy(false); }
     return;
   } else if (kind === "bind" || kind === "rebind") {
     const selectedAgent = byAgent(values.get("agentId")); const policy = values.get("agentRevisionPolicy"); body = { agentId: values.get("agentId"), agentRevisionPolicy: policy, pinnedAgentRevision: policy === "pinned" ? selectedAgent.revision : null, codingWorkspaceId: values.get("codingWorkspaceId") || null, dreamTimeOverride: String(values.get("dreamTimeOverride") || "").trim() || null };
@@ -649,67 +912,77 @@ function showConflictReview() {
   const accept = document.createElement("button"); accept.type = "button"; accept.className = "danger-button small-button"; accept.dataset.action = "accept-conflict-revision"; accept.dataset.revision = String(snapshot.revision); accept.textContent = "使用最新修订继续";
   note.append(title, detail, accept); form.querySelector(".form-grid").prepend(note);
 }
-async function mutate(path, method, body, message) { try { setBusy(true); await api(path, { method: method, body: body }); closeDialog(); await refresh(false); notify(message || "操作已完成", false); } catch (error) { if (authRejected(error)) { abandonSession(error.message); return; } if (error.status === 409) { const taskConflict = Boolean(state.taskDetail && state.taskDetail.task && dialog.open && !document.querySelector("#editor-form")); await refresh(taskConflict); if (taskConflict) openTaskDetail(true); else showConflictReview(); notify("这个对象刚刚发生了变化。请对照最新修订后明确选择是否继续。", true); } else notify(error.message || "操作没有完成", true); } finally { setBusy(false); } }
+async function mutate(path, method, body, message) { const generation = state.generation; try { setBusy(true); await api(path, { method: method, body: body }); guard(generation); closeDialog(); await refresh(false); guard(generation); notify(message || "操作已完成", false); } catch (error) { guard(generation); if (error.status === 409) { const taskConflict = Boolean(state.taskDetail && state.taskDetail.task && dialog.open && !document.querySelector("#editor-form")); await refresh(taskConflict); guard(generation); if (taskConflict) openTaskDetail(true); else showConflictReview(); notify("这个对象刚刚发生了变化。请对照最新修订后明确选择是否继续。", true); } else notify(error.message || "操作没有完成", true); } finally { if (generation === state.generation) setBusy(false); } }
 function requireConfirm(element) { return !element.dataset.confirm || window.confirm(element.dataset.confirm); }
 document.addEventListener("click", async function(event) {
+  const generation = state.generation;
+  if (!state.user && !state.operator) return;
+  try {
   const element = event.target.closest("button"); if (!element) return;
-  if (element.dataset.view) { state.view = element.dataset.view; document.body.classList.remove("menu-open"); const menu = document.querySelector(".menu-button"); if (menu) menu.setAttribute("aria-expanded", "false"); render(); window.scrollTo(0, 0); content.focus({ preventScroll: true }); if (state.view === "knowledge") { await loadKnowledge(); if (state.knowloomKbs === null && !state.knowloomError) await loadKnowloomKbs(); render(); } if (state.view === "tasks") { await loadTasks(); render(); } if (state.view === "announcements") { await loadAnnouncementTargets(); render(); } if (state.view === "config") { await loadConfig(); render(); } return; }
+  if (element.dataset.view) { if (element.dataset.view === "accounts" && !state.operator) return; state.view = element.dataset.view; document.body.classList.remove("menu-open"); const menu = document.querySelector(".menu-button"); if (menu) menu.setAttribute("aria-expanded", "false"); render(); window.scrollTo(0, 0); content.focus({ preventScroll: true }); if (state.view === "knowledge") { await loadKnowledge(); guard(generation); if (state.knowloomKbs === null && !state.knowloomError) await loadKnowloomKbs(); guard(generation); render(); } if (state.view === "tasks") { await loadTasks(); guard(generation); render(); } if (state.view === "announcements") { await loadAnnouncementTargets(); guard(generation); render(); } if (state.view === "config") { await loadConfig(); guard(generation); render(); } if (state.view === "accounts") await refreshAccounts(); return; }
   const action = element.dataset.action; if (!action) return;
   if (action === "toggle-menu") { const open = document.body.classList.toggle("menu-open"); element.setAttribute("aria-expanded", String(open)); return; }
   if (action === "close-dialog") { closeDialog(); return; }
+  if (action.startsWith("account-") || action.startsWith("invitation-") || action === "copy-invitation") {
+    try { await accountAction(action, element); } catch (error) { guard(generation); if (error.name !== "AbortError" && !authRejected(error)) notify(error.message || "操作未完成", true); }
+    return;
+  }
   if (action === "agent-reset-instructions") { const form = element.closest("form"); const instructions = form && form.elements.namedItem("instructions"); if (instructions) { instructions.value = builtinAgentInstructions; instructions.focus(); } return; }
   if (action === "accept-conflict-revision") { const form = element.closest("form"); if (!form) return; form.dataset.revision = element.dataset.revision; element.closest(".conflict-review").remove(); notify("已采用最新修订；再次保存将提交当前表单内容。", false); return; }
   if (action === "accept-task-conflict") { openTaskDetail(false); notify("已采用任务的最新修订；现在可以重新选择操作。", false); return; }
-  if (action === "refresh") { await refresh(true); notify("状态已刷新", false); return; }
-  if (action === "agent-create") { await ensureModels(); await ensureQcaCatalog(); if (state.knowloomKbs === null) await loadKnowloomKbs(); return openForm("agent", null); }
-  if (action === "agent-edit") { await ensureModels(); await ensureQcaCatalog(); if (state.knowloomKbs === null) await loadKnowloomKbs(); const item = state.agents.find(function(a) { return a.agentId === element.dataset.id; }); openForm("agent", item); document.querySelector("#editor-form").dataset.objectId = item.agentId; return; }
-  if (action === "agent-toggle") { const item = state.agents.find(function(a) { return a.agentId === element.dataset.id; }); return mutate("/agents/" + encodeURIComponent(item.agentId) + "/" + (item.enabled ? "disable" : "enable"), "POST", { expectedRevision: item.revision }, item.enabled ? "Agent 已停用" : "Agent 已启用"); }
-  if (action === "qca-catalog-refresh") { const form = element.closest("form"); if (!form) return; const objectId = form.dataset.objectId || ""; const revision = form.dataset.revision || ""; const snapshot = snapshotAgentForm(form); setBusy(true); try { await ensureQcaCatalog(true); } finally { setBusy(false); } openForm("agent", snapshot); const rebuilt = document.querySelector("#editor-form"); if (objectId) rebuilt.dataset.objectId = objectId; rebuilt.dataset.revision = revision; return; }
+  if (action === "refresh") { await refresh(true); guard(generation); notify("状态已刷新", false); return; }
+  if (action === "agent-create") { await ensureModels(); guard(generation); await ensureQcaCatalog(); guard(generation); if (state.knowloomKbs === null) await loadKnowloomKbs(); guard(generation); return openForm("agent", null); }
+  if (action === "agent-edit") { await ensureModels(); guard(generation); await ensureQcaCatalog(); guard(generation); if (state.knowloomKbs === null) await loadKnowloomKbs(); guard(generation); const item = state.agents.find(function(a) { return a.agentId === element.dataset.id; }); openForm("agent", item); document.querySelector("#editor-form").dataset.objectId = item.agentId; return; }
+  if (action === "agent-toggle") { const item = state.agents.find(function(a) { return a.agentId === element.dataset.id; }); return await mutate("/agents/" + encodeURIComponent(item.agentId) + "/" + (item.enabled ? "disable" : "enable"), "POST", { expectedRevision: item.revision }, item.enabled ? "Agent 已停用" : "Agent 已启用"); }
+  if (action === "qca-catalog-refresh") { const form = element.closest("form"); if (!form) return; const objectId = form.dataset.objectId || ""; const revision = form.dataset.revision || ""; const snapshot = snapshotAgentForm(form); setBusy(true); try { await ensureQcaCatalog(true); guard(generation); } finally { if (generation === state.generation) setBusy(false); } openForm("agent", snapshot); const rebuilt = document.querySelector("#editor-form"); if (objectId) rebuilt.dataset.objectId = objectId; rebuilt.dataset.revision = revision; return; }
   if (action === "channel-create") return openForm("channel-create", null);
   if (action === "channel-configure") return openForm("channel-configure", state.channels.find(function(c) { return c.connectionId === element.dataset.id; }));
   if (action === "channel-default-agent") return openForm("channel-default-agent", state.channels.find(function(c) { return c.connectionId === element.dataset.id; }));
   if (action === "channel-smoke") return openForm("channel-smoke", state.channels.find(function(c) { return c.connectionId === element.dataset.id; }));
-  if (action === "channel-toggle") { const item = state.channels.find(function(c) { return c.connectionId === element.dataset.id; }); return mutate("/channels/" + encodeURIComponent(item.connectionId) + "/" + (item.enabled ? "disable" : "enable"), "POST", { expectedRevision: item.revision }, item.enabled ? "渠道已停用" : "渠道已启用"); }
+  if (action === "channel-toggle") { const item = state.channels.find(function(c) { return c.connectionId === element.dataset.id; }); return await mutate("/channels/" + encodeURIComponent(item.connectionId) + "/" + (item.enabled ? "disable" : "enable"), "POST", { expectedRevision: item.revision }, item.enabled ? "渠道已停用" : "渠道已启用"); }
   if (action === "bind-open") return openForm("bind", { connectionId: element.dataset.connection, conversationId: element.dataset.conversation });
   if (action === "installation-rebind") return openForm("rebind", byInstallation(element.dataset.id));
-  if (action === "dream-journal") { try { const detail = await api("/installations/" + encodeURIComponent(element.dataset.id) + "/dream-journal"); openDreamJournal(detail); } catch (error) { notify(error.message, true); } return; }
-  if (action === "installation-command" && requireConfirm(element)) { const item = byInstallation(element.dataset.id); return mutate("/installations/" + encodeURIComponent(item.installationId) + "/" + element.dataset.command, "POST", { expectedRevision: item.revision }, "会话实例状态已更新"); }
-  if (action === "workspace-create") return openForm("workspace", null);
-  if (action === "workspace-toggle") { const item = state.workspaces.find(function(w) { return w.codingWorkspaceId === element.dataset.id; }); return mutate("/coding-workspaces/" + encodeURIComponent(item.codingWorkspaceId) + "/" + (item.enabled ? "disable" : "enable"), "POST", { expectedRevision: item.revision }, item.enabled ? "编程空间已停用" : "编程空间已启用"); }
+  if (action === "dream-journal") { try { const detail = await api("/installations/" + encodeURIComponent(element.dataset.id) + "/dream-journal"); guard(generation); openDreamJournal(detail); } catch (error) { guard(generation); notify(error.message, true); } return; }
+  if (action === "installation-command" && requireConfirm(element)) { const item = byInstallation(element.dataset.id); return await mutate("/installations/" + encodeURIComponent(item.installationId) + "/" + element.dataset.command, "POST", { expectedRevision: item.revision }, "会话实例状态已更新"); }
+  if (action === "workspace-create") { const workspace = state.operator ? null : await api("/workspace-root"); guard(generation); return openForm("workspace", workspace); }
+  if (action === "workspace-toggle") { const item = state.workspaces.find(function(w) { return w.codingWorkspaceId === element.dataset.id; }); return await mutate("/coding-workspaces/" + encodeURIComponent(item.codingWorkspaceId) + "/" + (item.enabled ? "disable" : "enable"), "POST", { expectedRevision: item.revision }, item.enabled ? "编程空间已停用" : "编程空间已启用"); }
   if (action === "announcement-create") { if (!state.announcementTargets.length) { notify("这个 Agent 还没有可发送的活跃会话。", true); return; } return openForm("announcement-draft", null); }
   if (action === "announcement-edit") { const item = state.announcements.find(function(value) { return value.announcementId === element.dataset.id; }); return openForm("announcement-edit", item); }
-  if (action === "announcement-confirm" && requireConfirm(element)) { return mutate("/announcements/" + encodeURIComponent(element.dataset.id) + "/confirm", "POST", { commandId: newCommandId(), expectedRevision: Number(element.dataset.revision) }, "广播已进入后台投递"); }
-  if (action === "announcement-retry" && requireConfirm(element)) { return mutate("/announcements/" + encodeURIComponent(element.dataset.id) + "/targets/" + encodeURIComponent(element.dataset.target) + "/retry", "POST", { commandId: newCommandId() }, "失败目标已重新排队"); }
+  if (action === "announcement-confirm" && requireConfirm(element)) { return await mutate("/announcements/" + encodeURIComponent(element.dataset.id) + "/confirm", "POST", { commandId: newCommandId(), expectedRevision: Number(element.dataset.revision) }, "广播已进入后台投递"); }
+  if (action === "announcement-retry" && requireConfirm(element)) { return await mutate("/announcements/" + encodeURIComponent(element.dataset.id) + "/targets/" + encodeURIComponent(element.dataset.target) + "/retry", "POST", { commandId: newCommandId() }, "失败目标已重新排队"); }
   if (action === "knowledge-import") return openForm("knowledge-import", null);
-  if (action === "knowloom-refresh") { await loadKnowloomKbs(); render(); return; }
-  if (action === "knowloom-query-open") { if (state.knowloomKbs === null) await loadKnowloomKbs(); return openForm("knowloom-query", { kb: element.dataset.kb || "" }); }
+  if (action === "knowloom-refresh") { await loadKnowloomKbs(); guard(generation); render(); return; }
+  if (action === "knowloom-query-open") { if (state.knowloomKbs === null) await loadKnowloomKbs(); guard(generation); return openForm("knowloom-query", { kb: element.dataset.kb || "" }); }
   if (action === "kb-import") {
     if (!state.selectedKnowledgeInstallation) { notify("先在上方选择一个会话实例，再导入知识。", true); return; }
-    try { setBusy(true); const releases = await api("/knowloom/releases?kbPath=" + encodeURIComponent(element.dataset.path)); if (!releases.length) { notify("这个知识库还没有可导入的发布；先用 knowloom buildup 构建。", true); return; } openForm("knowledge-import", { label: element.dataset.name, releases: releases }); } catch (error) { notify(error.message || "无法读取发布列表", true); } finally { setBusy(false); }
+    try { setBusy(true); const releases = await api("/knowloom/releases?kbPath=" + encodeURIComponent(element.dataset.path)); guard(generation); if (!releases.length) { notify("这个知识库还没有可导入的发布；先用 knowloom buildup 构建。", true); return; } openForm("knowledge-import", { label: element.dataset.name, releases: releases }); } catch (error) { guard(generation); notify(error.message || "无法读取发布列表", true); } finally { if (generation === state.generation) setBusy(false); }
     return;
   }
-  if (action === "config-refresh") { await loadConfig(); render(); notify("配置已重新读取", false); return; }
+  if (action === "config-refresh") { await loadConfig(); guard(generation); render(); notify("配置已重新读取", false); return; }
   if (action === "provider-create") return openForm("provider", null);
   if (action === "provider-edit") { const provider = (state.models && state.models.providers || {})[element.dataset.id] || {}; return openForm("provider", Object.assign({ providerId: element.dataset.id }, provider)); }
-  if (action === "provider-delete" && requireConfirm(element)) { try { setBusy(true); await api("/models/providers/" + encodeURIComponent(element.dataset.id) + "/delete", { method: "POST", body: {} }); await loadConfig(); render(); notify("Provider 已删除", false); } catch (error) { notify(error.message || "删除失败", true); } finally { setBusy(false); } return; }
-  if (action === "provider-discover") { try { setBusy(true); notify("正在请求 Provider 的模型列表…", false); const result = await api("/models/providers/" + encodeURIComponent(element.dataset.id) + "/discover", { method: "POST", body: {} }); const models = result.models || []; openResultDialog("MODEL DISCOVERY", "发现 " + models.length + " 个模型", (models.length ? '<div class="object-list">' + models.map(function(item) { return '<article class="object-card"><div class="object-title"><h3>' + esc(item.label || item.upstream_model) + '</h3><p class="mono">' + esc(item.upstream_model) + '</p></div></article>'; }).join("") + '</div>' : '<p class="page-intro">Provider 没有返回模型。</p>') + (models.length ? '<div class="form-actions"><button type="button" class="primary-button" data-action="provider-import" data-id="' + esc(element.dataset.id) + '" data-mutation>导入全部到目录</button></div>' : "")); } catch (error) { notify(error.message || "模型发现失败", true); } finally { setBusy(false); } return; }
-  if (action === "provider-import") { try { setBusy(true); const result = await api("/models/providers/" + encodeURIComponent(element.dataset.id) + "/import", { method: "POST", body: { refresh: false } }); const imported = (result.models || []).filter(function(item) { return item.imported; }).length; closeDialog(); await loadConfig(); render(); notify("导入完成：新增 " + imported + " 个模型", false); } catch (error) { notify(error.message || "导入失败", true); } finally { setBusy(false); } return; }
-  if (action === "model-create") { await ensureModels(); return openForm("model-create", element.dataset.provider ? { providerId: element.dataset.provider } : null); }
-  if (action === "model-edit") { await ensureModels(); const model = ((state.models && state.models.catalog) || {})[element.dataset.id] || {}; return openForm("model-edit", Object.assign({ modelId: element.dataset.id }, model)); }
-  if (action === "model-test") { try { setBusy(true); notify("正在对模型发起能力探测…", false); const result = await api("/models/" + encodeURIComponent(element.dataset.id) + "/test", { method: "POST", body: {} }); openResultDialog("MODEL TEST", "测试结果 · " + element.dataset.id, '<pre class="code-block">' + esc(JSON.stringify(result, null, 2)) + '</pre>'); await ensureModels(true); } catch (error) { notify(error.message || "模型测试失败", true); } finally { setBusy(false); } return; }
-  if (action === "model-delete" && requireConfirm(element)) { try { setBusy(true); await api("/models/" + encodeURIComponent(element.dataset.id) + "/delete", { method: "POST", body: {} }); await loadConfig(); render(); notify("模型已删除", false); } catch (error) { notify(error.message || "删除失败", true); } finally { setBusy(false); } return; }
+  if (action === "provider-delete" && requireConfirm(element)) { try { setBusy(true); await api("/models/providers/" + encodeURIComponent(element.dataset.id) + "/delete", { method: "POST", body: {} }); guard(generation); await loadConfig(); guard(generation); render(); notify("Provider 已删除", false); } catch (error) { guard(generation); notify(error.message || "删除失败", true); } finally { if (generation === state.generation) setBusy(false); } return; }
+  if (action === "provider-discover") { try { setBusy(true); notify("正在请求 Provider 的模型列表…", false); const result = await api("/models/providers/" + encodeURIComponent(element.dataset.id) + "/discover", { method: "POST", body: {} }); guard(generation); const models = result.models || []; openResultDialog("MODEL DISCOVERY", "发现 " + models.length + " 个模型", (models.length ? '<div class="object-list">' + models.map(function(item) { return '<article class="object-card"><div class="object-title"><h3>' + esc(item.label || item.upstream_model) + '</h3><p class="mono">' + esc(item.upstream_model) + '</p></div></article>'; }).join("") + '</div>' : '<p class="page-intro">Provider 没有返回模型。</p>') + (models.length ? '<div class="form-actions"><button type="button" class="primary-button" data-action="provider-import" data-id="' + esc(element.dataset.id) + '" data-mutation>导入全部到目录</button></div>' : "")); } catch (error) { guard(generation); notify(error.message || "模型发现失败", true); } finally { if (generation === state.generation) setBusy(false); } return; }
+  if (action === "provider-import") { try { setBusy(true); const result = await api("/models/providers/" + encodeURIComponent(element.dataset.id) + "/import", { method: "POST", body: { refresh: false } }); guard(generation); const imported = (result.models || []).filter(function(item) { return item.imported; }).length; closeDialog(); await loadConfig(); guard(generation); render(); notify("导入完成：新增 " + imported + " 个模型", false); } catch (error) { guard(generation); notify(error.message || "导入失败", true); } finally { if (generation === state.generation) setBusy(false); } return; }
+  if (action === "model-create") { await ensureModels(); guard(generation); return openForm("model-create", element.dataset.provider ? { providerId: element.dataset.provider } : null); }
+  if (action === "model-edit") { await ensureModels(); guard(generation); const model = ((state.models && state.models.catalog) || {})[element.dataset.id] || {}; return openForm("model-edit", Object.assign({ modelId: element.dataset.id }, model)); }
+  if (action === "model-test") { try { setBusy(true); notify("正在对模型发起能力探测…", false); const result = await api("/models/" + encodeURIComponent(element.dataset.id) + "/test", { method: "POST", body: {} }); guard(generation); openResultDialog("MODEL TEST", "测试结果 · " + element.dataset.id, '<pre class="code-block">' + esc(JSON.stringify(result, null, 2)) + '</pre>'); await ensureModels(true); } catch (error) { guard(generation); notify(error.message || "模型测试失败", true); } finally { if (generation === state.generation) setBusy(false); } return; }
+  if (action === "model-delete" && requireConfirm(element)) { try { setBusy(true); await api("/models/" + encodeURIComponent(element.dataset.id) + "/delete", { method: "POST", body: {} }); guard(generation); await loadConfig(); guard(generation); render(); notify("模型已删除", false); } catch (error) { guard(generation); notify(error.message || "删除失败", true); } finally { if (generation === state.generation) setBusy(false); } return; }
+  if (action === "integrations" && !state.operator) return openForm("integrations", null);
   if (action === "knowloom-endpoint") return openForm("knowloom-endpoint", null);
   if (action === "dispatch-concurrency") return openForm("dispatch-concurrency", null);
-  if (action === "bundle-disable" && requireConfirm(element)) return mutate("/installations/" + encodeURIComponent(state.selectedKnowledgeInstallation) + "/knowledge/bundles/" + encodeURIComponent(element.dataset.id) + "/disable", "POST", { expectedRevision: Number(element.dataset.revision) }, "静态知识已停用");
+  if (action === "bundle-disable" && requireConfirm(element)) return await mutate("/installations/" + encodeURIComponent(state.selectedKnowledgeInstallation) + "/knowledge/bundles/" + encodeURIComponent(element.dataset.id) + "/disable", "POST", { expectedRevision: Number(element.dataset.revision) }, "静态知识已停用");
   if (action === "candidate-edit") return openForm("candidate-edit", state.knowledge.dynamicCandidates.find(function(item) { return item.candidateId === element.dataset.id; }));
-  if (action === "candidate-command" && requireConfirm(element)) return mutate("/installations/" + encodeURIComponent(state.selectedKnowledgeInstallation) + "/knowledge/candidates/" + encodeURIComponent(element.dataset.id) + "/" + element.dataset.command, "POST", { expectedRevision: Number(element.dataset.revision) }, element.dataset.command === "confirm" ? "知识已确认并立即生效" : "这条积累已暂不采用");
-  if (action === "task-detail") { try { state.taskDetail = await api("/tasks/" + encodeURIComponent(element.dataset.id)); openTaskDetail(); } catch (error) { notify(error.message, true); } return; }
-  if ((action === "task-cancel" || action === "task-retry") && requireConfirm(element)) { const task = state.taskDetail.task; const attempts = state.taskDetail.attempts || []; const latest = attempts[attempts.length - 1] && attempts[attempts.length - 1].attempt; if (!latest) throw new Error("任务缺少可操作的尝试记录"); return mutate("/tasks/" + encodeURIComponent(task.taskId) + "/" + (action === "task-cancel" ? "cancel" : "retry"), "POST", { expectedRevision: task.revision, expectedAttemptId: latest.attemptId, expectedAttemptRevision: latest.revision }, action === "task-cancel" ? "已请求取消任务" : "已创建重试尝试"); }
+  if (action === "candidate-command" && requireConfirm(element)) return await mutate("/installations/" + encodeURIComponent(state.selectedKnowledgeInstallation) + "/knowledge/candidates/" + encodeURIComponent(element.dataset.id) + "/" + element.dataset.command, "POST", { expectedRevision: Number(element.dataset.revision) }, element.dataset.command === "confirm" ? "知识已确认并立即生效" : "这条积累已暂不采用");
+  if (action === "task-detail") { try { const detail = await api("/tasks/" + encodeURIComponent(element.dataset.id)); guard(generation); state.taskDetail = detail; openTaskDetail(); } catch (error) { guard(generation); notify(error.message, true); } return; }
+  if ((action === "task-cancel" || action === "task-retry") && requireConfirm(element)) { const task = state.taskDetail.task; const attempts = state.taskDetail.attempts || []; const latest = attempts[attempts.length - 1] && attempts[attempts.length - 1].attempt; if (!latest) throw new Error("任务缺少可操作的尝试记录"); return await mutate("/tasks/" + encodeURIComponent(task.taskId) + "/" + (action === "task-cancel" ? "cancel" : "retry"), "POST", { expectedRevision: task.revision, expectedAttemptId: latest.attemptId, expectedAttemptRevision: latest.revision }, action === "task-cancel" ? "已请求取消任务" : "已创建重试尝试"); }
+  } catch (error) { if (generation === state.generation && error.name !== "AbortError" && !authRejected(error)) notify(error.message || "操作未完成", true); }
 });
-document.addEventListener("change", async function(event) { if (event.target.name === "provider" && event.target.closest('form[data-kind="channel-create"]')) { changeChannelProvider(event.target.closest("form"), event.target.value); return; } if (event.target.dataset && event.target.dataset.action === "installation-reply-mode") { const item = byInstallation(event.target.dataset.id); const mode = event.target.checked ? "adaptive" : "mention_only"; await mutate("/installations/" + encodeURIComponent(item.installationId) + "/reply-mode", "POST", { replyMode: mode, expectedRevision: item.revision }, mode === "adaptive" ? "已切换为自适应回复" : "已切换为仅 @ 回复"); return; } if (event.target.dataset && event.target.dataset.action === "installation-web-access") { const item = byInstallation(event.target.dataset.id); await mutate("/installations/" + encodeURIComponent(item.installationId) + "/web-access", "POST", { enabled: event.target.checked, expectedRevision: item.revision }, event.target.checked ? "已开启网页搜索" : "已关闭网页搜索"); return; } if (event.target.id === "agent-kind") { const form = event.target.closest("form"); if (!form) return; const objectId = form.dataset.objectId || ""; const revision = form.dataset.revision || ""; const snapshot = snapshotAgentForm(form); snapshot.kind = event.target.value; openForm("agent", snapshot); const rebuilt = document.querySelector("#editor-form"); if (objectId) rebuilt.dataset.objectId = objectId; rebuilt.dataset.revision = revision; return; } if (event.target.id === "knowledge-installation") { state.selectedKnowledgeInstallation = event.target.value; await loadKnowledge(); render(); } if (event.target.id === "task-installation") { state.selectedTaskInstallation = event.target.value; await loadTasks(); render(); } if (event.target.id === "announcement-agent") { state.selectedAnnouncementAgent = event.target.value; await loadAnnouncementTargets(); render(); } });
-dialogBody.addEventListener("submit", async function(event) { event.preventDefault(); if (!event.target.reportValidity()) return; try { await submitForm(event.target); } catch (error) { notify(error.message || "请检查输入", true); } });
+document.addEventListener("change", async function(event) { const generation = state.generation; if (!state.user && !state.operator) return; try { if (event.target.name === "provider" && event.target.closest('form[data-kind="channel-create"]')) { changeChannelProvider(event.target.closest("form"), event.target.value); return; } if (event.target.dataset && event.target.dataset.action === "installation-reply-mode") { const item = byInstallation(event.target.dataset.id); const mode = event.target.checked ? "adaptive" : "mention_only"; await mutate("/installations/" + encodeURIComponent(item.installationId) + "/reply-mode", "POST", { replyMode: mode, expectedRevision: item.revision }, mode === "adaptive" ? "已切换为自适应回复" : "已切换为仅 @ 回复"); return; } if (event.target.dataset && event.target.dataset.action === "installation-web-access") { const item = byInstallation(event.target.dataset.id); await mutate("/installations/" + encodeURIComponent(item.installationId) + "/web-access", "POST", { enabled: event.target.checked, expectedRevision: item.revision }, event.target.checked ? "已开启网页搜索" : "已关闭网页搜索"); return; } if (event.target.id === "agent-kind") { const form = event.target.closest("form"); if (!form) return; const objectId = form.dataset.objectId || ""; const revision = form.dataset.revision || ""; const snapshot = snapshotAgentForm(form); snapshot.kind = event.target.value; openForm("agent", snapshot); const rebuilt = document.querySelector("#editor-form"); if (objectId) rebuilt.dataset.objectId = objectId; rebuilt.dataset.revision = revision; return; } if (event.target.id === "knowledge-installation") { state.selectedKnowledgeInstallation = event.target.value; await loadKnowledge(); guard(generation); render(); } if (event.target.id === "task-installation") { state.selectedTaskInstallation = event.target.value; await loadTasks(); guard(generation); render(); } if (event.target.id === "announcement-agent") { state.selectedAnnouncementAgent = event.target.value; await loadAnnouncementTargets(); guard(generation); render(); } } catch (error) { if (generation === state.generation && error.name !== "AbortError" && !authRejected(error)) notify(error.message || "操作未完成", true); } });
+dialogBody.addEventListener("submit", async function(event) { const generation = state.generation; event.preventDefault(); if ((!state.user && !state.operator) || !event.target.reportValidity()) return; try { await submitForm(event.target); } catch (error) { if (generation === state.generation && error.name !== "AbortError" && !authRejected(error)) notify(error.message || "请检查输入", true); } });
 dialog.addEventListener("click", function(event) { if (event.target === dialog) closeDialog(); });
-document.addEventListener("visibilitychange", function() { if (document.hidden) clearTimeout(state.pollTimer); else { refresh(false); schedulePoll(); } });
+dialog.addEventListener("close", function() { if (!dialog.open) clearEditor(); });
+document.addEventListener("visibilitychange", function() { if (document.hidden) clearTimeout(state.pollTimer); else if (state.user || state.operator) { const generation = state.generation; refresh(false).catch(function(error) { if (generation === state.generation && error.name !== "AbortError" && !authRejected(error)) notify(error.message, true); }); schedulePoll(); } });
 function openDreamJournal(detail) {
   dialogKicker.textContent = "DREAM JOURNAL"; dialogTitle.textContent = "自省日志 " + shortId(detail.installationId);
   const stateLine = detail.dreamState && detail.dreamState.lastDreamDay ? '<div class="chip-row"><span class="chip">最近梦境日 ' + esc(detail.dreamState.lastDreamDay) + '</span></div>' : "";
@@ -724,11 +997,55 @@ function openTaskDetail(conflict) {
   const conflictReview = conflict ? '<div class="conflict-review" role="alert"><strong>任务已变化，请先核对最新状态</strong><span>已重新读取修订 ' + task.revision + '。取消或重试不会自动执行；确认采用这份最新状态后才会重新开放操作。</span><button type="button" class="danger-button small-button" data-action="accept-task-conflict">使用最新修订继续</button></div>' : "";
   dialogBody.innerHTML = '<div class="detail-sheet">' + conflictReview + '<div class="chip-row">' + pill(task.status) + '<span class="chip">' + esc(lifecycleSummary) + '</span><span class="chip">尝试 ' + task.attemptCount + '</span></div><section class="detail-block"><h3>发起人与要求</h3><div class="detail-grid"><div class="datum"><label>发起人</label><p>' + esc(task.actorDisplayName || task.actorId) + '</p></div><div class="datum"><label>发起会话</label><p>' + esc(shortId(task.installationId)) + '</p></div><div class="datum is-wide"><label>原始要求</label><p>' + esc(task.request) + '</p></div></div></section><section class="detail-block"><h3>执行与投递</h3><div class="detail-grid"><div class="datum"><label>执行终态</label><p>' + esc(lifecycleSummary) + '</p></div><div class="datum"><label>接单回应</label><p>' + esc(statusLabel(delivery.acceptance)) + '</p></div><div class="datum"><label>完成交付方式 / 结果回应</label><p>' + esc(statusLabel(delivery.terminal)) + '</p></div><div class="datum"><label>消息协议</label><p>v' + esc(task.messageProtocolVersion) + '</p></div><div class="datum"><label>事件投影</label><p>' + (projection.divergent ? "需要重建" : "一致") + ' · lag ' + esc(projection.lag || 0) + '</p></div><div class="datum"><label>开始时间</label><p>' + esc(when(task.startedAt)) + '</p></div><div class="datum"><label>完成时间</label><p>' + esc(when(task.completedAt)) + '</p></div></div></section>' + outcome + '<section class="detail-block"><h3>交付效果状态 · 不可变尝试与交付</h3><pre class="code-block">' + esc(JSON.stringify(detail.attempts || [], null, 2)) + '</pre></section><section class="detail-block"><h3>因果事件脉络</h3><pre class="code-block">' + esc(JSON.stringify(timeline, null, 2)) + '</pre></section><div class="form-actions">' + (!conflict && canCancel ? '<button type="button" class="danger-button" data-action="task-cancel" data-confirm="确定请求取消这个任务吗？" data-mutation>取消任务</button>' : "") + (!conflict && canRetry ? '<button type="button" class="secondary-button" data-action="task-retry" data-confirm="确定为这个任务创建一次新尝试吗？" data-mutation>重试任务</button>' : "") + '<button type="button" class="quiet-button" data-action="close-dialog">关闭</button></div></div>'; if (!dialog.open) dialog.showModal();
 }
-loginForm.addEventListener("submit", function(event) { event.preventDefault(); const value = loginInput.value.trim(); if (!value) { loginInput.focus(); return; } token = value; storeToken(token); boot(); });
 async function boot() {
-  if (!token) { showLogin(); return; }
-  try { await loadBase(); hideLogin(); setConnection(true, "本地连接正常"); render(); schedulePoll(); }
-  catch (error) { if (authRejected(error)) { abandonSession(error.message); return; } setConnection(false, "无法连接"); renderFatal(error); }
+  const generation = state.generation;
+  const session = await api("/session"); guard(generation);
+  state.user = session.user || null; state.operator = Boolean(session.operator);
+  if (!state.operator) state.token = "";
+  renderIdentity();
+  await loadBase(); guard(generation);
+  hideLogin(); setConnection(true, "本地连接正常"); render(); schedulePoll();
 }
-boot();
+async function restoreSession() {
+  const fromHash = new URLSearchParams(location.hash.slice(1)).get("token") || "";
+  if (fromHash) history.replaceState(null, "", location.pathname + location.search);
+  clearSession(); setAuthMode(fromHash ? "operator" : "login");
+  state.operator = Boolean(fromHash); state.token = fromHash;
+  const generation = state.generation; authBusy(true);
+  try { await boot(); guard(generation); if (fromHash) storeToken(fromHash); }
+  catch (error) {
+    if (authRejected(error) && !fromHash && state.generation === generation + 1 && !state.user) showLogin();
+    else if (generation === state.generation && error.name !== "AbortError" && !authRejected(error)) showLogin(error.message || "无法进入控制台");
+  } finally { if (generation === state.generation) authBusy(false); }
+}
+async function logout() {
+  const accountId = state.user && state.user.userId;
+  storeToken(""); clearSession(); setAuthMode("login");
+  const generation = state.generation; authBusy(true);
+  try { await api("/api/auth/v1/logout", { method: "POST", body: {}, accountId: accountId }); guard(generation); }
+  catch (error) { if (generation === state.generation && error.name !== "AbortError") showLogin("退出请求未确认，请检查网络后再次退出。"); }
+  finally { if (generation === state.generation) authBusy(false); }
+}
+document.querySelector("#logout").addEventListener("click", logout);
+document.querySelector("#register-toggle").addEventListener("click", function() { setAuthMode(state.authMode === "register" ? "login" : "register"); });
+document.querySelector("#operator-toggle").addEventListener("click", function() { setAuthMode(state.authMode === "operator" ? "login" : "operator"); });
+loginForm.addEventListener("submit", async function(event) {
+  event.preventDefault();
+  if (document.querySelector("#login-submit").disabled || !loginForm.reportValidity()) return;
+  const mode = state.authMode, candidate = loginInput.value.trim(), body = authenticationBody(new FormData(loginForm), mode);
+  if (mode === "register" && body.password.length < 10) { showLogin("密码至少需要 10 个字符"); return; }
+  clearSession(); const generation = state.generation; authBusy(true);
+  try {
+    if (mode === "operator") { state.operator = true; state.token = candidate; }
+    else { await api("/api/auth/v1/" + (mode === "register" ? "register" : "login"), { method: "POST", body: body }); guard(generation); }
+    await boot(); guard(generation);
+    if (mode === "operator") storeToken(candidate);
+    loginForm.reset();
+  } catch (error) {
+    if (generation === state.generation && error.name !== "AbortError" && !authRejected(error)) showLogin(error.message || "无法进入控制台");
+  } finally {
+    if (generation === state.generation) { document.querySelector("#login-password").value = ""; loginInput.value = ""; authBusy(false); }
+  }
+});
+restoreSession();
 `;

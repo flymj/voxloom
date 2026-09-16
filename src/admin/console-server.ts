@@ -26,6 +26,10 @@ import {
   type QcaReadinessReport,
 } from "../qca/readiness.ts";
 import { Registry } from "../storage/registry.ts";
+import { handleAccountAdminRequest } from "../accounts/admin-api.ts";
+import { AccountHttp } from "../accounts/http.ts";
+import { proxyAccountRequest } from "../accounts/gateway.ts";
+import type { AccountWorkerPool } from "../accounts/worker-manager.ts";
 import { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import {
   AdminRevisionConflictError,
@@ -86,6 +90,12 @@ const settingsPatchSchema = z.object({
   codingBriefTimeoutMs: z.number().int().min(1_000).max(300_000).optional(),
   codingBriefSettlementMarginMs: z.number().int().min(0).max(60_000).optional(),
   maxConcurrentInbox: z.number().int().min(1).max(32).optional(),
+}).strict();
+const integrationsPatchSchema = z.object({
+  qcaEndpoint: z.string().trim().max(2_000).optional(),
+  qcaToken: z.string().max(8192).optional(),
+  exaApiKey: z.string().max(8192).optional(),
+  braveApiKey: z.string().max(8192).optional(),
 }).strict();
 const knowloomQuerySchema = z.object({
   question: z.string().trim().min(1).max(4_000),
@@ -199,6 +209,9 @@ export async function startAdminConsole(options: {
   hostname?: string;
   port?: number;
   token?: string;
+  publicOrigin?: string;
+  accountWorker?: boolean;
+  accountWorkers?: AccountWorkerPool;
   // Test seam: replaces the lazy in-process Runtime used for the
   // runtime.config.* model configuration face.
   runtimeConfig?: RuntimeConfigDispatch;
@@ -208,10 +221,20 @@ export async function startAdminConsole(options: {
 }): Promise<AdminConsoleHost> {
   const hostname = options.hostname ?? "127.0.0.1";
   const loopback = LOOPBACK_HOSTS.has(hostname);
+  let publicOrigin: string | null = null;
+  if (options.publicOrigin !== undefined) {
+    const parsed = new URL(options.publicOrigin);
+    if (!['http:', 'https:'].includes(parsed.protocol) ||
+        (options.publicOrigin !== parsed.origin && options.publicOrigin !== `${parsed.origin}/`) ||
+        parsed.hostname.includes('*') || ['0.0.0.0', '[::]'].includes(parsed.hostname)) {
+      throw new Error("Console public origin must be a canonical HTTP(S) origin.");
+    }
+    publicOrigin = parsed.origin;
+  }
   if (!loopback) {
     console.error(
       `warning: administration console is binding to non-loopback host ${hostname}; ` +
-        "anyone who can reach this port still needs the console token",
+        "account sign-in requires an explicit public origin",
     );
   }
   const port = options.port ?? 47_821;
@@ -219,7 +242,9 @@ export async function startAdminConsole(options: {
     throw new Error("administration console port is invalid");
   }
   mkdirSync(options.paths.root, { recursive: true, mode: 0o700 });
-  const token = options.token ?? persistentConsoleToken(options.paths.root);
+  const token = options.token ?? (options.accountWorker === true
+    ? crypto.randomUUID().replaceAll("-", "")
+    : persistentConsoleToken(options.paths.root));
   if (token.length < 16) throw new Error("administration console token is invalid");
   const registry = Registry.open(options.paths.registryDb);
   const workspaces = new WorkspaceManager(options.paths.workspacesDir);
@@ -273,14 +298,29 @@ export async function startAdminConsole(options: {
   });
   let closed = false;
   let origin = "";
+  let reconcileTimer: ReturnType<typeof setInterval> | null = null;
+  const accountContext: ConsoleAccountContext = { auth: null, workers: null, worker: options.accountWorker === true };
   try {
+    if (!accountContext.worker) {
+      accountContext.workers = options.accountWorkers ?? new (await import("../accounts/worker-manager.ts")).AccountWorkerManager({
+        paths: options.paths, accounts: registry.accounts(), kind: "console",
+      });
+    }
     const server = Bun.serve({
       hostname,
       port,
+      maxRequestBodySize: MAX_BODY_BYTES,
       fetch: async (request) =>
-        await handleRequest(request, admin, token, origin, loopback),
+        await handleRequest(request, admin, registry, token, origin, loopback, accountContext),
     });
-    origin = `http://${hostname.includes(":") ? `[${hostname}]` : hostname}:${server.port}`;
+    origin = publicOrigin ?? `http://${hostname.includes(":") ? `[${hostname}]` : hostname}:${server.port}`;
+    if (!accountContext.worker) {
+      accountContext.auth = new AccountHttp(registry.accounts(), origin);
+      const reconcile = () => { if (!closed) void accountContext.workers!.reconcile().catch(() => {}); };
+      reconcile();
+      reconcileTimer = setInterval(reconcile, 5000);
+      reconcileTimer.unref?.();
+    }
     return {
       origin,
       openUrl: `${origin}/#token=${encodeURIComponent(token)}`,
@@ -288,17 +328,28 @@ export async function startAdminConsole(options: {
       async stop() {
         if (closed) return;
         closed = true;
+        if (reconcileTimer !== null) clearInterval(reconcileTimer);
         await server.stop(true);
+        await accountContext.workers?.close();
         if (runtimeHost !== null) await runtimeHost.close();
         workspaces.close();
         registry.close();
       },
     };
   } catch (error) {
+    closed = true;
+    if (reconcileTimer !== null) clearInterval(reconcileTimer);
+    await accountContext.workers?.close();
     workspaces.close();
     registry.close();
     throw error;
   }
+}
+
+interface ConsoleAccountContext {
+  auth: AccountHttp | null;
+  workers: AccountWorkerPool | null;
+  worker: boolean;
 }
 
 function publicErrorMessage(error: unknown): string {
@@ -313,9 +364,11 @@ function publicErrorMessage(error: unknown): string {
 async function handleRequest(
   request: Request,
   admin: AdminService,
+  registry: Registry,
   token: string,
   origin: string,
   loopback: boolean,
+  accounts: ConsoleAccountContext,
 ): Promise<Response> {
   const url = new URL(request.url);
   if (request.method === "GET" && url.pathname === "/") {
@@ -327,10 +380,15 @@ async function handleRequest(
   if (request.method === "GET" && url.pathname === "/assets/console.js") {
     return textResponse(CONSOLE_JS, "text/javascript; charset=utf-8");
   }
-  if (!url.pathname.startsWith("/api/admin/v1")) {
+  const authentication = await accounts.auth?.handle(request);
+  if (authentication != null) return authentication;
+  if (!/^\/api\/admin\/v1(?:\/|$)/u.test(url.pathname)) {
     return jsonResponse(404, { code: "not_found", message: "Not found." });
   }
   if (!authorized(request, token)) {
+    if (accounts.auth !== null && accounts.workers !== null) {
+      return await proxyAccountRequest(request, { auth: accounts.auth, workers: accounts.workers, origin, kind: "console" });
+    }
     return jsonResponse(401, {
       code: "unauthorized",
       message: "Console authorization is required.",
@@ -352,6 +410,14 @@ async function handleRequest(
     }
   }
   try {
+    if (request.method === "GET" && url.pathname === "/api/admin/v1/session") {
+      return jsonResponse(200, { operator: true, user: null });
+    }
+    if (accounts.worker && /^\/api\/admin\/v1\/(users|invitations)(?:\/|$)/u.test(url.pathname)) {
+      return jsonResponse(403, { code: "operator_required", message: "Platform administration is unavailable in account workers." });
+    }
+    const accountResponse = accounts.worker ? null : await handleAccountAdminRequest(request, registry);
+    if (accountResponse !== null) return accountResponse;
     return await routeRequest(request, url, admin);
   } catch (error) {
     if (error instanceof AdminRevisionConflictError) {
@@ -498,6 +564,18 @@ async function routeRequest(
       connectionId: decodeURIComponent(channelSmoke[1]!),
       ...body,
     }));
+  }
+  if (request.method === "GET" && path === "/api/admin/v1/workspace-root") {
+    return jsonResponse(200, admin.accountWorkspaceRoot());
+  }
+  if (request.method === "GET" && path === "/api/admin/v1/integrations") {
+    return jsonResponse(200, admin.integrations());
+  }
+  if (request.method === "PATCH" && path === "/api/admin/v1/integrations") {
+    const parsed = integrationsPatchSchema.parse(await requestBody(request));
+    return jsonResponse(200, admin.updateIntegrations(Object.fromEntries(
+      Object.entries(parsed).filter(([, value]) => value !== undefined),
+    )));
   }
   if (request.method === "GET" && path === "/api/admin/v1/settings") {
     return jsonResponse(200, admin.settings());

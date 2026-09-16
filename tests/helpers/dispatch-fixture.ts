@@ -9,6 +9,7 @@ import {
   type ChannelCapabilities,
   type ChannelHealth,
   type FinalizedSend,
+  type InboundMedia,
   type MessageTarget,
   type SendReceipt,
   type StreamStart,
@@ -227,6 +228,10 @@ export class FakeChannel implements ChannelAdapter {
   reactionFailuresRemaining = 0;
   reactionUnknownFailuresRemaining = 0;
   removalFailuresRemaining = 0;
+  fetchInboundMedia?: (input: {
+    connectionId: string;
+    downloadCode: string;
+  }) => Promise<InboundMedia>;
 
   constructor(private failuresRemaining: number) {}
 
@@ -511,6 +516,29 @@ export function makeDispatchFixture(
       return registry.acceptEvent(
         event(conversationId, transportEventId, false, text, "direct"),
       ).inboxId;
+    },
+    acceptImage(
+      conversationId: string,
+      transportEventId: string,
+      downloadCodes: readonly string[],
+      text = "",
+    ) {
+      const base = event(
+        conversationId,
+        transportEventId,
+        true,
+        text,
+        "group",
+      );
+      return registry.acceptEvent({
+        ...base,
+        messageType: text === "" ? "image" : "rich_text",
+        attachments: downloadCodes.map((downloadCode) => ({
+          kind: "image" as const,
+          downloadCode,
+          filename: "",
+        })),
+      }).inboxId;
     },
     createDefaultAgent(
       displayName = "Default Agent",

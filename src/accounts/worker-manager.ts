@@ -1,0 +1,330 @@
+import { createHash } from "node:crypto";
+import { join } from "node:path";
+import { ACCOUNT_INTEGRATION_ENVIRONMENT, accountIntegrationDigest } from "../config/account-integrations.ts";
+import type { VoxLoomPaths } from "../config/paths.ts";
+import type { AccountStore } from "./store.ts";
+import {
+  accountWorkerCommand,
+  accountWorkerEnvironment,
+  prepareAccountTenant,
+  type AccountWorkerKind,
+} from "./tenant-layout.ts";
+
+export interface AccountWorkerHandle {
+  origin: string;
+  token: string;
+}
+
+export interface AccountWorkerPool {
+  ensure(userId: string): Promise<AccountWorkerHandle>;
+  reconcile(): Promise<void>;
+  close(): Promise<void>;
+}
+
+export interface AccountWorkerProcess {
+  readonly pid: number;
+  readonly exited: Promise<number>;
+  readonly stderr: ReadableStream<Uint8Array> | null;
+  kill(signal: "SIGTERM" | "SIGKILL"): void;
+  disconnect(): void;
+}
+
+export interface AccountWorkerSpawnOptions {
+  cmd: string[];
+  cwd: string;
+  env: Record<string, string>;
+  stdin: "ignore";
+  stdout: "ignore";
+  stderr: "pipe";
+  detached: boolean;
+  ipc(message: unknown): void;
+  onDisconnect(): void;
+}
+
+export type AccountWorkerSpawn = (options: AccountWorkerSpawnOptions) => AccountWorkerProcess;
+
+const STARTUP_MS = 15_000;
+const SHUTDOWN_MS = 2_000;
+const STABLE_MS = 60_000;
+
+interface Relay {
+  message: ((message: unknown) => void) | null;
+  disconnect: (() => void) | null;
+  exit: (() => void) | null;
+}
+
+interface Worker {
+  userId: string;
+  ready: PromiseWithResolvers<AccountWorkerHandle>;
+  handle: AccountWorkerHandle | null;
+  child: AccountWorkerProcess | null;
+  relay: Relay;
+  timer: ReturnType<typeof setTimeout> | null;
+  drain: (() => void) | null;
+  stopped: boolean;
+  stop: Promise<void> | null;
+  readyAt: number | null;
+  integrationDigest: string | null;
+  reconfiguring: boolean;
+}
+
+function spawnWorker(options: AccountWorkerSpawnOptions): AccountWorkerProcess {
+  const child = Bun.spawn(options);
+  return {
+    pid: child.pid,
+    exited: child.exited,
+    stderr: child.stderr,
+    disconnect: () => child.disconnect(),
+    kill(signal) {
+      // Only signal the new group created by this spawn, never the parent's group.
+      if (options.detached && process.platform !== "win32") {
+        try { process.kill(-child.pid, signal); } catch {}
+      } else {
+        child.kill(signal);
+      }
+    },
+  };
+}
+
+function drainSensitive(stream: ReadableStream<Uint8Array> | null): () => void {
+  if (stream === null) return () => {};
+  const reader = stream.getReader();
+  // Discard incrementally; worker diagnostics can contain credentials and are never logged.
+  void (async () => {
+    try { while (!(await reader.read()).done) {} } catch {}
+    finally { reader.releaseLock(); }
+  })();
+  return () => { void reader.cancel().catch(() => {}); };
+}
+
+async function bounded(pending: Promise<unknown>, milliseconds: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      pending.catch(() => {}),
+      new Promise<void>((resolve) => { timer = setTimeout(resolve, milliseconds); }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+function readiness(message: unknown): AccountWorkerHandle {
+  if (message === null || typeof message !== "object" || Array.isArray(message)) {
+    throw new Error("Invalid account worker readiness");
+  }
+  const { type, origin, token } = message as Record<string, unknown>;
+  const match = typeof origin === "string" ? /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})$/.exec(origin) : null;
+  if (type !== "ready" || match === null || Number(match[1]) > 65_535
+    || typeof token !== "string" || token.length < 32 || token.length > 256 || /[^A-Za-z0-9_-]/.test(token)) {
+    throw new Error("Invalid account worker readiness");
+  }
+  return Object.freeze({ origin: origin as string, token });
+}
+
+export class AccountWorkerManager implements AccountWorkerPool {
+  readonly #paths: VoxLoomPaths;
+  readonly #accounts: AccountStore;
+  readonly #kind: AccountWorkerKind;
+  readonly #spawn: AccountWorkerSpawn;
+  readonly #workers = new Map<string, Worker>();
+  readonly #failures = new Map<string, { count: number; retryAt: number; integrationDigest: string | null }>();
+  #closed = false;
+  #closing: Promise<void> | null = null;
+  #reconciling: Promise<void> | null = null;
+
+  constructor(options: { paths: VoxLoomPaths; accounts: AccountStore; kind: AccountWorkerKind; spawn?: AccountWorkerSpawn }) {
+    this.#paths = options.paths;
+    this.#accounts = options.accounts;
+    this.#kind = options.kind;
+    this.#spawn = options.spawn ?? spawnWorker;
+  }
+
+  async ensure(userId: string): Promise<AccountWorkerHandle> {
+    if (this.#closed) throw new Error("Account worker manager is closed");
+    if (!this.#enabled(userId)) {
+      const existing = this.#workers.get(userId);
+      if (existing) await this.#stop(existing, "Account unavailable");
+      this.#failures.delete(userId);
+      throw new Error("Account unavailable");
+    }
+    let worker = this.#workers.get(userId);
+    if (worker?.stopped) {
+      await worker.stop;
+      return this.ensure(userId);
+    }
+    if (worker && await this.#reloadIntegrations(worker)) return this.ensure(userId);
+    if (!worker) {
+      const failure = this.#failures.get(userId);
+      if (failure?.integrationDigest !== null && failure?.integrationDigest !== undefined &&
+          failure.integrationDigest !== this.#integrationDigest(userId)) this.#failures.delete(userId);
+      if ((this.#failures.get(userId)?.retryAt ?? 0) > Date.now()) {
+        throw new Error("Account worker unavailable; retry later");
+      }
+      if (this.#closed) throw new Error("Account worker manager is closed");
+      worker = {
+        userId, ready: Promise.withResolvers<AccountWorkerHandle>(), handle: null, child: null,
+        relay: { message: null, disconnect: null, exit: null }, timer: null, drain: null,
+        stopped: false, stop: null, readyAt: null, integrationDigest: null, reconfiguring: false,
+      };
+      this.#workers.set(userId, worker);
+      void worker.ready.promise.catch(() => {});
+      this.#launch(worker);
+    }
+    let result: AccountWorkerHandle;
+    try { result = await worker.ready.promise; }
+    catch (error) {
+      if (worker.reconfiguring) return this.ensure(userId);
+      throw error;
+    }
+    if (this.#closed) throw new Error("Account worker manager is closed");
+    if (!this.#enabled(userId)) {
+      await this.#stop(worker, "Account unavailable");
+      throw new Error("Account unavailable");
+    }
+    if (worker.reconfiguring) return this.ensure(userId);
+    if (worker.stopped) throw new Error("Account worker unavailable; retry later");
+    if (await this.#reloadIntegrations(worker)) return this.ensure(userId);
+    if (!this.#enabled(userId) || this.#closed || worker.stopped) return this.ensure(userId);
+    return result;
+  }
+
+  #integrationDigest(userId: string): string {
+    return accountIntegrationDigest(join(this.#paths.root, "users", userId));
+  }
+
+  async #reloadIntegrations(worker: Worker): Promise<boolean> {
+    let digest: string;
+    try { digest = this.#integrationDigest(worker.userId); }
+    catch {
+      this.#failures.delete(worker.userId);
+      await this.#stop(worker, "Invalid account integration settings");
+      throw new Error("Invalid account integration settings");
+    }
+    if (digest === worker.integrationDigest) return worker.reconfiguring;
+    await this.#reconfigure(worker);
+    return true;
+  }
+
+  #reconfigure(worker: Worker): Promise<void> {
+    worker.reconfiguring = true;
+    this.#failures.delete(worker.userId);
+    return this.#stop(worker, "Account integration settings changed");
+  }
+
+  reconcile(): Promise<void> {
+    if (this.#closed) return Promise.resolve();
+    if (this.#reconciling) return this.#reconciling;
+    this.#reconciling = this.#reconcile().finally(() => { this.#reconciling = null; });
+    return this.#reconciling;
+  }
+
+  async #reconcile(): Promise<void> {
+    const enabled = new Set(this.#accounts.listUsers().filter((user) => user.enabled).map((user) => user.userId));
+    for (const userId of this.#failures.keys()) if (!enabled.has(userId)) this.#failures.delete(userId);
+    await Promise.all([...this.#workers.values()].filter((worker) => !enabled.has(worker.userId))
+      .map((worker) => this.#stop(worker, "Account unavailable")));
+    // The parent owns the reconciliation timer; individual failures must not starve other accounts.
+    await Promise.allSettled([...enabled].map((userId) => this.ensure(userId)));
+  }
+
+  close(): Promise<void> {
+    if (this.#closing) return this.#closing;
+    this.#closed = true;
+    this.#failures.clear();
+    this.#closing = Promise.all([...this.#workers.values()].map((worker) => this.#stop(worker, "Account worker manager is closed")))
+      .then(() => {});
+    return this.#closing;
+  }
+
+  #enabled(userId: string): boolean {
+    try { return this.#accounts.getUser(userId)?.enabled === true; } catch { return false; }
+  }
+
+  #launch(worker: Worker): void {
+    const relay = worker.relay;
+    relay.message = (message) => {
+      if (worker.stopped || worker.handle !== null) return;
+      try {
+        const handle = readiness(message);
+        if (!this.#enabled(worker.userId)) {
+          void this.#stop(worker, "Account unavailable");
+          return;
+        }
+        worker.handle = handle;
+        worker.readyAt = Date.now();
+        if (worker.timer !== null) clearTimeout(worker.timer);
+        worker.timer = null;
+        relay.message = null;
+        worker.ready.resolve(handle);
+      } catch {
+        this.#fail(worker, "Invalid account worker readiness");
+      }
+    };
+    relay.disconnect = () => this.#fail(worker, "Account worker IPC disconnected");
+    relay.exit = () => this.#fail(worker, "Account worker exited");
+    worker.timer = setTimeout(() => this.#fail(worker, "Account worker startup timed out"), STARTUP_MS);
+    try {
+      const layout = prepareAccountTenant(this.#paths, worker.userId);
+      const environment = accountWorkerEnvironment(layout);
+      // Hash the exact validated values handed to spawn, not a separate file
+      // read that could observe A -> B -> A while the environment captured B.
+      const integrations = Object.fromEntries(Object.entries(ACCOUNT_INTEGRATION_ENVIRONMENT)
+        .flatMap(([key, name]) => environment[name] ? [[key, environment[name]]] : []));
+      worker.integrationDigest = createHash("sha256").update(JSON.stringify(integrations)).digest("hex");
+      if (worker.integrationDigest !== accountIntegrationDigest(layout.root)) {
+        void this.#reconfigure(worker);
+        return;
+      }
+      worker.child = this.#spawn({
+        cmd: accountWorkerCommand(layout, this.#kind), cwd: layout.root, env: environment,
+        stdin: "ignore", stdout: "ignore", stderr: "pipe", detached: process.platform !== "win32",
+        // Bun can invoke callbacks before returning the child handle; cleanup must await that handle.
+        ipc: (message) => queueMicrotask(() => relay.message?.(message)),
+        onDisconnect: () => queueMicrotask(() => relay.disconnect?.()),
+      });
+      worker.drain = drainSensitive(worker.child.stderr);
+      void worker.child.exited.then(() => relay.exit?.(), () => relay.exit?.());
+    } catch (error) {
+      if (error instanceof Error && error.message === "Invalid account integration settings") {
+        this.#failures.delete(worker.userId);
+        void this.#stop(worker, "Invalid account integration settings");
+      } else this.#fail(worker, "Account worker startup failed");
+    }
+  }
+
+  #fail(worker: Worker, message: string): void {
+    if (worker.stopped) return;
+    const stable = worker.readyAt !== null && Date.now() - worker.readyAt >= STABLE_MS;
+    const count = Math.min(stable ? 1 : (this.#failures.get(worker.userId)?.count ?? 0) + 1, 8);
+    this.#failures.set(worker.userId, { count, retryAt: Date.now() + Math.min(250 * 2 ** (count - 1), 30_000), integrationDigest: worker.integrationDigest });
+    void this.#stop(worker, message);
+  }
+
+  #stop(worker: Worker, message: string): Promise<void> {
+    if (worker.stop) return worker.stop;
+    worker.stopped = true;
+    worker.handle = null;
+    worker.relay.message = worker.relay.disconnect = worker.relay.exit = null;
+    if (worker.timer !== null) clearTimeout(worker.timer);
+    worker.timer = null;
+    worker.stop = (async () => {
+      if (worker.child) await this.#terminate(worker.child, worker.drain);
+      if (this.#workers.get(worker.userId) === worker) this.#workers.delete(worker.userId);
+      worker.child = null;
+      worker.drain = null;
+      worker.ready.reject(new Error(message));
+    })();
+    return worker.stop;
+  }
+
+  async #terminate(child: AccountWorkerProcess, drain: (() => void) | null): Promise<void> {
+    try { child.kill("SIGTERM"); } catch {}
+    await bounded(child.exited, SHUTDOWN_MS);
+    // Always clean descendants in the owned group, even if its leader already exited.
+    try { child.kill("SIGKILL"); } catch {}
+    await bounded(child.exited, 250);
+    try { child.disconnect(); } catch {}
+    drain?.();
+  }
+}

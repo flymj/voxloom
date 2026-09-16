@@ -116,12 +116,23 @@ export interface ChannelHealth {
   updatedAt: number;
 }
 
+export interface InboundMedia {
+  mime: string;
+  bytes: Uint8Array;
+}
+
 export interface ChannelAdapter extends StreamedMessagePort {
   connect(connection: ChannelConnection): Promise<void>;
   disconnect(connectionId: string): Promise<void>;
   send(target: MessageTarget, message: OutboundMessage): Promise<SendReceipt>;
   sendFinalized(input: FinalizedSend): Promise<SendReceipt>;
   health(connectionId: string): ChannelHealth;
+  // Resolves an inbound attachment reference (for example a DingTalk
+  // downloadCode) into raw bytes. Absent on channels without media support.
+  fetchInboundMedia?(input: {
+    connectionId: string;
+    downloadCode: string;
+  }): Promise<InboundMedia>;
 }
 
 export type AcceptInbound = (event: ChannelEvent) => Promise<InboundAcceptance>;

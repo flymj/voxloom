@@ -28,6 +28,7 @@ import {
 import {
   IntakeContractError,
   parseUnifiedIntakeDecision,
+  type RuntimeImageAttachment,
   type UnifiedIntakeDecision,
   type UnifiedIntakeInput,
 } from "../intake/intake-model.ts";
@@ -138,6 +139,7 @@ export interface GenericRunInput {
   instructions: string[];
   modelId: string;
   message: string;
+  attachments?: ReadonlyArray<RuntimeImageAttachment>;
   limits?: CodingRuntimeLimits;
   intentMode?: "auto" | "fast";
   knowloomKbs?: readonly string[];
@@ -617,6 +619,9 @@ export class RuntimeHost implements CodingRuntimePort {
                 })),
               }),
         }),
+        ...(input.attachments === undefined || input.attachments.length === 0
+          ? {}
+          : { attachments: input.attachments }),
         intentMode: "fast",
       }, {
         onStarted: async (started) => {
@@ -710,6 +715,9 @@ export class RuntimeHost implements CodingRuntimePort {
       instructions: [...input.instructions],
       modelId: input.modelId,
       message: input.message,
+      ...(input.attachments === undefined || input.attachments.length === 0
+        ? {}
+        : { attachments: input.attachments }),
       limits: { ...input.limits },
       intentMode: "fast",
       ...(input.knowloomKbs === undefined ? {} : { knowloomKbs: [...input.knowloomKbs] }),
@@ -943,6 +951,14 @@ export class RuntimeHost implements CodingRuntimePort {
     };
     const limits = normalizedRuntimeLimits(input.limits);
     if (Object.keys(limits).length > 0) submitParams.limits = limits;
+    if ((input.attachments ?? []).length > 0) {
+      submitParams.attachments = (input.attachments ?? []).map((item) => ({
+        kind: "image",
+        mime: item.mime,
+        filename: item.filename,
+        data: item.dataBase64,
+      }));
+    }
     const submitted = await this.#dispatchResult(
       "runtime.coding.submit_run",
       submitParams,

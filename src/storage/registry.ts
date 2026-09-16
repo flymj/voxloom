@@ -28,6 +28,7 @@ import {
 } from "../domain.ts";
 import type { CodingTaskMessageKind } from "../coding/task-model.ts";
 import { AnnouncementStore } from "../announcements/store.ts";
+import { ACCOUNT_SCHEMA, AccountStore } from "../accounts/store.ts";
 import { assertConversationFacadeAgent } from "../qca/remote-agent.ts";
 import {
   executionNodeCreateSchema,
@@ -45,9 +46,10 @@ import {
   type WorkspacePoolCreate,
 } from "../automation/model.ts";
 
-export const REGISTRY_SCHEMA_VERSION = 33;
+export const REGISTRY_SCHEMA_VERSION = 34;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const SCHEMA = `
+${ACCOUNT_SCHEMA}
 CREATE TABLE IF NOT EXISTS schema_meta(
   singleton INTEGER PRIMARY KEY CHECK(singleton=1),
   version INTEGER NOT NULL
@@ -1354,6 +1356,7 @@ export class Registry {
   static open(path: string): Registry {
     mkdirSync(dirname(path), { recursive: true });
     const db = new Database(path, { create: true, strict: true });
+    db.exec("PRAGMA busy_timeout=5000");
     db.exec("PRAGMA journal_mode=WAL");
     db.exec("PRAGMA foreign_keys=ON");
     db.transaction(() => {
@@ -2020,6 +2023,11 @@ export class Registry {
           );
           current = 33;
         }
+        if (current === 33) {
+          // SCHEMA adds shared account identity tables. Agent data is isolated
+          // by each worker's data root, not by resource ownership rows.
+          current = 34;
+        }
         if (current !== version.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
         }
@@ -2068,6 +2076,10 @@ export class Registry {
 
   announcements(): AnnouncementStore {
     return new AnnouncementStore(this.db);
+  }
+
+  accounts(): AccountStore {
+    return new AccountStore(this.db);
   }
 
   count(table: CountableTable): number {

@@ -1,0 +1,338 @@
+import { Database } from "bun:sqlite";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+
+export const ACCOUNT_SCHEMA = `
+CREATE TABLE IF NOT EXISTS app_users (
+  user_id TEXT PRIMARY KEY NOT NULL,
+  username TEXT NOT NULL UNIQUE COLLATE NOCASE
+    CHECK (username = lower(username) COLLATE BINARY AND length(username) BETWEEN 3 AND 64
+      AND username NOT GLOB '*[^a-z0-9_.-]*' AND substr(username,1,1) GLOB '[a-z0-9]'),
+  display_name TEXT NOT NULL CHECK (length(display_name) BETWEEN 1 AND 120),
+  password_hash TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
+  created_at INTEGER NOT NULL CHECK (typeof(created_at) = 'integer' AND created_at BETWEEN 0 AND 9007199254740991)
+);
+CREATE TABLE IF NOT EXISTS account_invitations (
+  invitation_id TEXT PRIMARY KEY NOT NULL,
+  code_digest TEXT NOT NULL UNIQUE CHECK (length(code_digest) = 64 AND code_digest NOT GLOB '*[^0-9a-f]*'),
+  max_uses INTEGER NOT NULL CHECK (typeof(max_uses) = 'integer' AND max_uses BETWEEN 1 AND 9007199254740991),
+  uses INTEGER NOT NULL DEFAULT 0 CHECK (typeof(uses) = 'integer' AND uses BETWEEN 0 AND max_uses),
+  expires_at INTEGER NOT NULL CHECK (typeof(expires_at) = 'integer' AND expires_at BETWEEN 0 AND 9007199254740991),
+  revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0,1))
+);
+CREATE TABLE IF NOT EXISTS account_sessions (
+  token_digest TEXT PRIMARY KEY NOT NULL CHECK (length(token_digest) = 64 AND token_digest NOT GLOB '*[^0-9a-f]*'),
+  user_id TEXT NOT NULL REFERENCES app_users(user_id) ON DELETE CASCADE,
+  expires_at INTEGER NOT NULL CHECK (typeof(expires_at) = 'integer' AND expires_at BETWEEN 0 AND 9007199254740991)
+);
+CREATE INDEX IF NOT EXISTS account_sessions_user ON account_sessions(user_id);
+CREATE INDEX IF NOT EXISTS account_sessions_expiry ON account_sessions(expires_at);
+`;
+
+export interface AccountUser {
+  userId: string;
+  username: string;
+  displayName: string;
+  enabled: boolean;
+}
+
+export interface AccountSession {
+  user: AccountUser;
+  sessionToken: string;
+  expiresAt: number;
+}
+
+interface InvitationMetadata {
+  invitationId: string;
+  maxUses: number;
+  uses: number;
+  expiresAt: number;
+  revoked: boolean;
+}
+
+const ERRORS = {
+  INVALID_INPUT: { status: 400, message: "Invalid account input." },
+  INVALID_INVITATION: { status: 400, message: "Invitation is invalid or unavailable." },
+  USERNAME_TAKEN: { status: 409, message: "Username is unavailable." },
+  INVALID_CREDENTIALS: { status: 401, message: "Invalid username or password." },
+  USER_NOT_FOUND: { status: 404, message: "Account not found." },
+  ACCOUNT_OPERATION_FAILED: { status: 500, message: "Account operation failed." },
+} as const;
+
+export class AccountError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(code: keyof typeof ERRORS) {
+    super(ERRORS[code].message);
+    this.name = "AccountError";
+    this.status = ERRORS[code].status;
+    this.code = code;
+  }
+}
+
+interface UserRow {
+  user_id: string;
+  username: string;
+  display_name: string;
+  enabled: number;
+}
+
+interface LoginRow extends UserRow {
+  password_hash: string;
+}
+
+interface InvitationRow {
+  invitation_id: string;
+  max_uses: number;
+  uses: number;
+  expires_at: number;
+  revoked: number;
+}
+
+const DAY = 86_400_000;
+const SESSION_LIFETIME = 14 * DAY;
+const PASSWORD_OPTIONS = { algorithm: "argon2id", memoryCost: 19456, timeCost: 2 } as const;
+// Precomputed with the same work factor as real passwords; never hash per failed login.
+const DUMMY_PASSWORD_HASH = "$argon2id$v=19$m=19456,t=2,p=1$G1cCEl4vupN7vAxQfiHUBU5F7KBqNm6Op1O9EWOn6/E$aMhtg4SlPPkZYV32uMW5NXRvdz3THib3317AyClu8Ck";
+const USER_COLUMNS = "user_id,username,display_name,enabled";
+const INVITATION_COLUMNS = "invitation_id,max_uses,uses,expires_at,revoked";
+
+function safeError(error: unknown): AccountError {
+  return error instanceof AccountError ? error : new AccountError("ACCOUNT_OPERATION_FAILED");
+}
+
+function guarded<T>(operation: () => T): T {
+  try {
+    return operation();
+  } catch (error) {
+    throw safeError(error);
+  }
+}
+
+function timestamp(value: number): number {
+  if (!Number.isSafeInteger(value) || value < 0) throw new AccountError("INVALID_INPUT");
+  return value;
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function validUsername(value: unknown): value is string {
+  return typeof value === "string" && value.length >= 3 && value.length <= 64
+    && value === value.trim() && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{2,63}$/.test(value);
+}
+
+function validPassword(value: unknown): value is string {
+  return typeof value === "string" && value.length >= 10 && value.length <= 256;
+}
+
+function validToken(value: unknown): value is string {
+  return typeof value === "string" && value.length === 43 && /^[A-Za-z0-9_-]{43}$/.test(value);
+}
+
+function identifier(value: string): string {
+  if (typeof value !== "string" || value.length === 0 || value.length > 128) {
+    throw new AccountError("INVALID_INPUT");
+  }
+  return value;
+}
+
+function digest(raw: string): string {
+  return createHash("sha256").update(raw).digest("hex");
+}
+
+function userFromRow(row: UserRow): AccountUser {
+  return { userId: row.user_id, username: row.username, displayName: row.display_name, enabled: row.enabled === 1 };
+}
+
+function invitationFromRow(row: InvitationRow): InvitationMetadata {
+  return {
+    invitationId: row.invitation_id, maxUses: row.max_uses, uses: row.uses,
+    expiresAt: row.expires_at, revoked: row.revoked === 1,
+  };
+}
+
+// The owner of this Database installs ACCOUNT_SCHEMA and enables foreign_keys.
+// Authentication/registration rate limiting belongs to the HTTP caller, not this store.
+export class AccountStore {
+  constructor(private readonly db: Database) {}
+
+  createInvitation(
+    input: { maxUses?: number; expiresAt?: number } = {},
+    now = Date.now(),
+  ): InvitationMetadata & { code: string } {
+    return guarded(() => {
+      timestamp(now);
+      if (!isObject(input)) throw new AccountError("INVALID_INPUT");
+      const maxUses = input.maxUses === undefined ? 1 : input.maxUses;
+      const expiresAt = timestamp(input.expiresAt === undefined ? now + 7 * DAY : input.expiresAt);
+      if (!Number.isSafeInteger(maxUses) || maxUses < 1 || expiresAt <= now) {
+        throw new AccountError("INVALID_INPUT");
+      }
+      const invitationId = randomUUID();
+      const code = randomBytes(32).toString("base64url");
+      this.db.query(
+        "INSERT INTO account_invitations(invitation_id,code_digest,max_uses,uses,expires_at,revoked) VALUES(?,?,?,0,?,0)",
+      ).run(invitationId, digest(code), maxUses, expiresAt);
+      return { invitationId, code, maxUses, uses: 0, expiresAt, revoked: false };
+    });
+  }
+
+  listInvitations(): InvitationMetadata[] {
+    return guarded(() => (this.db.query(
+      `SELECT ${INVITATION_COLUMNS} FROM account_invitations ORDER BY invitation_id`,
+    ).all() as InvitationRow[]).map(invitationFromRow));
+  }
+
+  revokeInvitation(invitationId: string): void {
+    guarded(() => {
+      this.db.query("UPDATE account_invitations SET revoked=1 WHERE invitation_id=?").run(identifier(invitationId));
+    });
+  }
+
+  async register(input: {
+    invitationCode: string;
+    username: string;
+    password: string;
+    displayName?: string;
+  }, now?: number): Promise<AccountSession> {
+    try {
+      const startedAt = timestamp(now === undefined ? Date.now() : now);
+      timestamp(startedAt + SESSION_LIFETIME);
+      if (!isObject(input) || !validUsername(input.username) || !validPassword(input.password)) {
+        throw new AccountError("INVALID_INPUT");
+      }
+      if (!validToken(input.invitationCode)) throw new AccountError("INVALID_INVITATION");
+      const username = input.username.toLowerCase();
+      const displayName = input.displayName === undefined ? username : input.displayName;
+      if (typeof displayName !== "string" || displayName.length > 120 || displayName.trim().length === 0) {
+        throw new AccountError("INVALID_INPUT");
+      }
+      const codeDigest = digest(input.invitationCode);
+      const passwordHash = await Bun.password.hash(input.password, PASSWORD_OPTIONS);
+      // No await inside the transaction: all authorization checks and writes are atomic.
+      return this.db.transaction(() => {
+        // Explicit times are fixed test clocks; production must re-read time after hashing.
+        const committedAt = timestamp(now === undefined ? Date.now() : now);
+        const invitation = this.db.query(
+          `SELECT ${INVITATION_COLUMNS} FROM account_invitations WHERE code_digest=?`,
+        ).get(codeDigest) as InvitationRow | null;
+        if (invitation === null || invitation.revoked !== 0 || invitation.expires_at <= committedAt || invitation.uses >= invitation.max_uses) {
+          throw new AccountError("INVALID_INVITATION");
+        }
+        if (this.db.query("SELECT user_id FROM app_users WHERE username=?").get(username) !== null) {
+          throw new AccountError("USERNAME_TAKEN");
+        }
+        const user: AccountUser = { userId: randomUUID(), username, displayName: displayName.trim(), enabled: true };
+        this.db.query(
+          "INSERT INTO app_users(user_id,username,display_name,password_hash,enabled,created_at) VALUES(?,?,?,?,1,?)",
+        ).run(user.userId, user.username, user.displayName, passwordHash, committedAt);
+        this.db.query("UPDATE account_invitations SET uses=uses+1 WHERE invitation_id=?").run(invitation.invitation_id);
+        return this.#createSession(user, committedAt);
+      }).immediate();
+    } catch (error) {
+      throw safeError(error);
+    }
+  }
+
+  async login(input: { username: string; password: string }, now = Date.now()): Promise<AccountSession> {
+    try {
+      timestamp(now);
+      timestamp(now + SESSION_LIFETIME);
+      const valid = isObject(input) && validUsername(input.username) && validPassword(input.password);
+      const row = valid ? this.db.query(
+        `SELECT ${USER_COLUMNS},password_hash FROM app_users WHERE username=?`,
+      ).get(input.username.toLowerCase()) as LoginRow | null : null;
+      const verified = await Bun.password.verify(
+        valid ? input.password : "invalid-password",
+        row?.password_hash ?? DUMMY_PASSWORD_HASH,
+      ).catch(() => false);
+      if (!valid || !verified || row === null || row.enabled !== 1) {
+        throw new AccountError("INVALID_CREDENTIALS");
+      }
+      return this.db.transaction(() => {
+        // A password reset or disable during verification must not create a new session.
+        const current = this.db.query(
+          `SELECT ${USER_COLUMNS} FROM app_users WHERE user_id=? AND enabled=1 AND password_hash=?`,
+        ).get(row.user_id, row.password_hash) as UserRow | null;
+        if (current === null) throw new AccountError("INVALID_CREDENTIALS");
+        return this.#createSession(userFromRow(current), now);
+      }).immediate();
+    } catch (error) {
+      throw safeError(error);
+    }
+  }
+
+  getSession(rawToken: string, now = Date.now()): AccountUser | null {
+    return guarded(() => {
+      timestamp(now);
+      if (!validToken(rawToken)) return null;
+      const row = this.db.query(
+        `SELECT u.user_id,u.username,u.display_name,u.enabled
+         FROM account_sessions s JOIN app_users u ON u.user_id=s.user_id
+         WHERE s.token_digest=? AND s.expires_at>? AND u.enabled=1`,
+      ).get(digest(rawToken), now) as UserRow | null;
+      return row === null ? null : userFromRow(row);
+    });
+  }
+
+  logout(rawToken: string): void {
+    guarded(() => {
+      if (validToken(rawToken)) this.db.query("DELETE FROM account_sessions WHERE token_digest=?").run(digest(rawToken));
+    });
+  }
+
+  listUsers(): AccountUser[] {
+    return guarded(() => (this.db.query(
+      `SELECT ${USER_COLUMNS} FROM app_users ORDER BY username`,
+    ).all() as UserRow[]).map(userFromRow));
+  }
+
+  getUser(userId: string): AccountUser | null {
+    return guarded(() => {
+      const row = this.db.query(`SELECT ${USER_COLUMNS} FROM app_users WHERE user_id=?`).get(identifier(userId)) as UserRow | null;
+      return row === null ? null : userFromRow(row);
+    });
+  }
+
+  async resetPassword(userId: string, password: string): Promise<void> {
+    try {
+      identifier(userId);
+      if (!validPassword(password)) throw new AccountError("INVALID_INPUT");
+      if (this.getUser(userId) === null) throw new AccountError("USER_NOT_FOUND");
+      const passwordHash = await Bun.password.hash(password, PASSWORD_OPTIONS);
+      this.db.transaction(() => {
+        const result = this.db.query("UPDATE app_users SET password_hash=? WHERE user_id=?").run(passwordHash, userId);
+        if (result.changes !== 1) throw new AccountError("USER_NOT_FOUND");
+        this.db.query("DELETE FROM account_sessions WHERE user_id=?").run(userId);
+      }).immediate();
+    } catch (error) {
+      throw safeError(error);
+    }
+  }
+
+  setUserEnabled(userId: string, enabled: boolean): void {
+    guarded(() => {
+      identifier(userId);
+      if (typeof enabled !== "boolean") throw new AccountError("INVALID_INPUT");
+      this.db.transaction(() => {
+        const result = this.db.query("UPDATE app_users SET enabled=? WHERE user_id=?").run(enabled ? 1 : 0, userId);
+        if (result.changes !== 1) throw new AccountError("USER_NOT_FOUND");
+        if (!enabled) this.db.query("DELETE FROM account_sessions WHERE user_id=?").run(userId);
+      }).immediate();
+    });
+  }
+
+  #createSession(user: AccountUser, now: number): AccountSession {
+    const sessionToken = randomBytes(32).toString("base64url");
+    const expiresAt = timestamp(now + SESSION_LIFETIME);
+    this.db.query(`DELETE FROM account_sessions WHERE token_digest IN (
+      SELECT token_digest FROM account_sessions WHERE expires_at<=? ORDER BY expires_at LIMIT 1000
+    )`).run(now);
+    this.db.query("INSERT INTO account_sessions(token_digest,user_id,expires_at) VALUES(?,?,?)")
+      .run(digest(sessionToken), user.userId, expiresAt);
+    return { user, sessionToken, expiresAt };
+  }
+}

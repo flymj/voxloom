@@ -141,6 +141,12 @@ export interface RemoteDelegateRosterEntry {
   summary: string;
 }
 
+export interface RuntimeImageAttachment {
+  mime: string;
+  filename: string;
+  dataBase64: string;
+}
+
 export interface UnifiedIntakeInput {
   correlationId: string;
   sessionScopeId: string;
@@ -151,6 +157,7 @@ export interface UnifiedIntakeInput {
   currentTime?: number;
   capabilityPacks: readonly ("assistant" | "coding")[];
   codingWorkspace: { available: boolean; displayName: string };
+  attachments?: ReadonlyArray<RuntimeImageAttachment>;
   conversationContext?: ReadonlyArray<{
     direction: "inbound" | "assistant";
     actorDisplayName: string;

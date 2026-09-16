@@ -18,6 +18,7 @@ import type {
 } from "../runtime/coding-task-runtime.ts";
 import { ACTIVATION_RESEND_REQUIRED } from "../runtime/coding-task-runtime.ts";
 import { canonicalDigest } from "./canonical-digest.ts";
+import { readInboundImages } from "../media/inbound-image-store.ts";
 import { CodingCommandService } from "./coding-command-service.ts";
 import type {
   CodingArtifact,
@@ -108,14 +109,35 @@ export class TaskRunner implements CodingTaskExecutor {
       throw new Error("coding attempt frozen authority changed after admission");
     }
     const attemptInputs = store.listCodingAttemptInputs(attempt.attemptId);
+    const attachments = readInboundImages(store.paths.root, task.sourceInboxId);
+    if (
+      attachments === null &&
+      (this.#registry.getInbox(task.sourceInboxId)?.event.attachments?.length ?? 0) > 0
+    ) {
+      throw new Error("Coding task image snapshot is missing; resend the original images");
+    }
     const eventSourced = store.domainEvents().readAggregate("coding_task", task.taskId)
       .some((event) => event.eventType === "CodingTaskAdmitted");
-    const effectiveInputDigest = canonicalDigest(attemptInputs.map((item) => ({
+    const inputDigests = attemptInputs.map((item) => ({
       ordinal: item.ordinal,
       kind: item.kind,
       waitingPromptId: item.waitingPromptId,
       contentDigest: item.contentDigest,
-    })));
+    }));
+    const effectiveInputDigest = canonicalDigest(
+      attachments === null || attachments.length === 0
+        ? inputDigests
+        : {
+            inputs: inputDigests,
+            images: attachments.map((image) => ({
+              mime: image.mime,
+              filename: image.filename,
+              sha256: createHash("sha256")
+                .update(Buffer.from(image.dataBase64, "base64"))
+                .digest("hex"),
+            })),
+          },
+    );
     const recordDurableRun = (record: {
       runtimeRunId: string;
       runtimeSessionId: string;
@@ -279,6 +301,7 @@ export class TaskRunner implements CodingTaskExecutor {
       modelId: task.agentSnapshot.modelId,
       knowloomKbs: this.#registry.getAgent(task.agentId)?.knowloomKbs ?? [],
       message: task.request,
+      ...(attachments === null || attachments.length === 0 ? {} : { attachments }),
       taskBrief: task.taskBrief,
       limits: runtimeLimits(task),
       requiresWrite: task.authoritySnapshot.requiresWrite,

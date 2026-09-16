@@ -1,0 +1,170 @@
+import { z } from "zod";
+import { AccountError, type AccountStore, type AccountUser } from "./store.ts";
+
+const COOKIE_NAME = "voxloom_session";
+const loginSchema = z.object({
+  username: z.string().min(1).max(64),
+  password: z.string().min(1).max(256),
+}).strict();
+const registerSchema = loginSchema.extend({
+  invitationCode: z.string().min(1).max(128),
+  displayName: z.string().trim().min(1).max(120).optional(),
+}).strict();
+
+export class AccountHttpError extends Error {
+  constructor(readonly status: number, readonly code: string, message: string) {
+    super(message);
+  }
+}
+
+export function accountJson(status: number, body: unknown, headers: Record<string, string> = {}): Response {
+  const result = new Headers(headers);
+  result.set("cache-control", "no-store");
+  result.set("x-content-type-options", "nosniff");
+  result.set("referrer-policy", "no-referrer");
+  return Response.json(body, { status, headers: result });
+}
+
+export function accountFailure(error: unknown): Response {
+  if (error instanceof AccountError || error instanceof AccountHttpError) {
+    return accountJson(error.status, { code: error.code, message: error.message });
+  }
+  return accountJson(400, { code: "invalid_request", message: "One or more fields are invalid." });
+}
+
+export async function readAccountJson(request: Request, maximum = 128 * 1024): Promise<unknown> {
+  if (!/^application\/json(?:;|$)/iu.test(request.headers.get("content-type") ?? "")) {
+    throw new AccountHttpError(415, "json_required", "JSON content type is required.");
+  }
+  const tooLarge = () => new AccountHttpError(413, "body_too_large", "Request body is too large.");
+  const declared = Number(request.headers.get("content-length") ?? "0");
+  if (declared > maximum) throw tooLarge();
+  if (request.body === null) throw new AccountHttpError(400, "invalid_request", "A JSON body is required.");
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    while (true) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      size += chunk.value.byteLength;
+      if (size > maximum) {
+        await reader.cancel();
+        throw tooLarge();
+      }
+      chunks.push(chunk.value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+}
+
+export class AccountHttp {
+  readonly #attempts = new Map<string, { count: number; expiresAt: number }>();
+  #active = 0;
+  #windowStart = 0;
+  #windowCount = 0;
+
+  constructor(private readonly store: AccountStore, private readonly origin: string) {}
+
+  sessionToken(request: Request): string | null {
+    const matches = (request.headers.get("cookie") ?? "").split(";")
+      .map((part) => part.trim()).filter((part) => part.startsWith(`${COOKIE_NAME}=`));
+    if (matches.length !== 1) return null;
+    const value = matches[0]!.slice(COOKIE_NAME.length + 1);
+    return /^[A-Za-z0-9_-]{43}$/u.test(value) ? value : null;
+  }
+
+  user(request: Request): AccountUser | null {
+    const token = this.sessionToken(request);
+    return token === null ? null : this.store.getSession(token);
+  }
+
+  async handle(request: Request): Promise<Response | null> {
+    const path = new URL(request.url).pathname;
+    if (!path.startsWith("/api/auth/v1/")) return null;
+    try {
+      if (request.method === "GET" && path === "/api/auth/v1/me") {
+        const user = this.user(request);
+        return user === null
+          ? accountJson(401, { code: "unauthorized", message: "Sign in to continue." })
+          : accountJson(200, { user });
+      }
+      if (request.method !== "POST" || !["/api/auth/v1/login", "/api/auth/v1/register", "/api/auth/v1/logout"].includes(path)) {
+        return accountJson(404, { code: "not_found", message: "Not found." });
+      }
+      if (request.headers.get("origin") !== this.origin) {
+        throw new AccountHttpError(403, "origin_rejected", "Request origin was rejected.");
+      }
+      const body = await readAccountJson(request, 8 * 1024);
+      if (path === "/api/auth/v1/logout") {
+        z.object({}).strict().parse(body);
+        const expectedAccount = request.headers.get("x-voxloom-account-id");
+        const current = this.user(request);
+        if (expectedAccount !== null && current !== null && expectedAccount !== current.userId) {
+          throw new AccountHttpError(409, "account_changed", "The active account changed. Reload before continuing.");
+        }
+        const token = this.sessionToken(request);
+        if (token !== null) this.store.logout(token);
+        return new Response(null, { status: 204, headers: { "cache-control": "no-store", "set-cookie": this.#cookie("", 0) } });
+      }
+      const registering = path === "/api/auth/v1/register";
+      const parsed = registering ? registerSchema.parse(body) : loginSchema.parse(body);
+      const key = `${registering ? "register" : "login"}:${parsed.username.toLowerCase()}`;
+      if (!this.#admit(key)) {
+        return accountJson(429, { code: "rate_limited", message: "Too many attempts. Try again later." }, { "retry-after": "900" });
+      }
+      this.#active += 1;
+      try {
+        const registration = registering ? registerSchema.parse(parsed) : null;
+        const session = registration !== null
+          ? await this.store.register({
+            username: registration.username,
+            password: registration.password,
+            invitationCode: registration.invitationCode,
+            ...(registration.displayName === undefined ? {} : { displayName: registration.displayName }),
+          })
+          : await this.store.login(parsed);
+        const previousToken = this.sessionToken(request);
+        if (previousToken !== null && previousToken !== session.sessionToken) this.store.logout(previousToken);
+        this.#attempts.delete(key);
+        return accountJson(registering ? 201 : 200, { user: session.user }, {
+          "set-cookie": this.#cookie(session.sessionToken, Math.max(0, Math.floor((session.expiresAt - Date.now()) / 1000))),
+        });
+      } finally {
+        this.#active -= 1;
+      }
+    } catch (error) {
+      return accountFailure(error);
+    }
+  }
+
+  #cookie(value: string, maxAge: number): string {
+    return `${COOKIE_NAME}=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${this.origin.startsWith("https:") ? "; Secure" : ""}`;
+  }
+
+  #admit(key: string): boolean {
+    const now = Date.now();
+    if (now - this.#windowStart >= 60_000) {
+      this.#windowStart = now;
+      this.#windowCount = 0;
+    }
+    if (this.#active >= 4 || this.#windowCount >= 60) return false;
+    for (const [entry, value] of this.#attempts) {
+      if (value.expiresAt <= now) this.#attempts.delete(entry);
+    }
+    const previous = this.#attempts.get(key);
+    if (previous !== undefined && previous.count >= 10) return false;
+    if (previous === undefined && this.#attempts.size >= 512) return false;
+    this.#attempts.set(key, { count: (previous?.count ?? 0) + 1, expiresAt: previous?.expiresAt ?? now + 15 * 60_000 });
+    this.#windowCount += 1;
+    return true;
+  }
+}

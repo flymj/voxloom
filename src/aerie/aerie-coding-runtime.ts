@@ -322,12 +322,23 @@ export class AerieCodingRuntime implements CodingRuntimePort {
               ? []
               : ["--execution-contract", posture.executionContract]),
             "--client-request-id", `voxloom:${input.correlationId}`,
+            ...(input.attachments?.length ? ["--input-format", "json"] : []),
             ...limitArgs,
             "--jsonl",
           ],
           cwd: input.repositoryRoot,
           environment,
-          stdin: taskPrompt(input),
+          stdin: input.attachments?.length
+            ? JSON.stringify({
+                message: taskPrompt(input),
+                attachments: input.attachments.map((attachment) => ({
+                  kind: "image",
+                  mime: attachment.mime,
+                  filename: attachment.filename,
+                  data: attachment.dataBase64,
+                })),
+              })
+            : taskPrompt(input),
           timeoutMs,
           signal: activeController.signal,
           onRecord,

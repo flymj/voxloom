@@ -17,25 +17,46 @@ export const WORKBENCH_HTML = `<!doctype html>
   <link rel="stylesheet" href="/assets/workbench.css">
 </head>
 <body>
-  <div class="login-veil" id="login-veil" hidden>
+  <div class="login-veil" id="login-veil" role="dialog" aria-modal="true" aria-labelledby="login-title">
     <form class="login-card" id="login-form">
-      <p class="eyebrow">LOCAL APP</p>
-      <h1>进入 VoxLoom</h1>
-      <p class="hint" id="login-hint">粘贴启动链接中的访问令牌。输入一次后会保存在这台浏览器上。</p>
-      <label><span>访问令牌</span><input id="login-token" name="token" type="password" autocomplete="off" spellcheck="false" placeholder="voxloom…"></label>
-      <button type="submit">进入工作台</button>
+      <p class="eyebrow">VOXLOOM / LOCAL APP</p>
+      <h1 id="login-title">登录个人空间</h1>
+      <p class="hint" id="login-hint" role="status">与管理控制台（47821）共用帐号。可在控制台注册并管理全部资源，也可在这里直接登录或注册。</p>
+      <fieldset id="account-fields">
+        <label><span>用户名</span><input id="login-username" name="username" required autocomplete="username" autocapitalize="none" spellcheck="false"></label>
+        <label><span>密码</span><input id="login-password" name="password" type="password" required minlength="10" autocomplete="current-password"></label>
+        <fieldset id="registration-fields" hidden disabled>
+          <label><span>邀请码</span><input name="invitationCode" required autocomplete="off" spellcheck="false"></label>
+          <label><span>显示名称（可选）</span><input name="displayName" autocomplete="nickname"></label>
+          <p class="hint">密码至少 10 个字符。邀请码由管理员提供。</p>
+        </fieldset>
+      </fieldset>
+      <fieldset id="operator-fields" hidden disabled>
+        <label><span>操作者访问令牌</span><input id="login-token" name="token" type="password" required autocomplete="off" spellcheck="false" placeholder="voxloom…"></label>
+      </fieldset>
+      <button type="submit" id="login-submit">登录</button>
+      <button type="button" class="quiet-btn" id="register-toggle">有邀请码？注册帐号</button>
+      <button type="button" class="quiet-btn" id="operator-toggle">使用操作者令牌</button>
     </form>
   </div>
-  <div class="shell">
+  <div class="shell" id="shell" inert>
     <aside class="rail" aria-label="会话列表">
       <label class="search"><span class="sr">搜索</span><input id="search" type="search" placeholder="搜索" autocomplete="off"></label>
       <div class="thread-list" id="thread-list"></div>
       <div class="rail-foot">
         <div class="plugin-row" id="plugin-row"><span class="plug" aria-hidden="true">⌁</span><span>插件</span></div>
-        <div class="who"><span class="avatar local" aria-hidden="true">本</span><span>本地操作者</span></div>
+        <div class="who"><span class="avatar local" aria-hidden="true">我</span><span id="who-name">个人空间</span></div>
       </div>
     </aside>
     <main class="stage">
+      <div class="space-bar">
+        <div><p class="eyebrow">VOXLOOM</p><strong id="space-identity">个人空间</strong></div>
+        <div class="space-actions">
+          <button type="button" class="quiet-btn mobile-threads" id="toggle-threads" aria-expanded="false" aria-controls="thread-list">会话</button>
+          <a class="quiet-btn" id="console-link" href="/">管理控制台</a>
+          <button type="button" class="quiet-btn" id="logout">退出登录</button>
+        </div>
+      </div>
       <header class="stage-head" id="stage-head">
         <div class="stage-identity" id="stage-identity">
           <span class="avatar" id="stage-avatar" aria-hidden="true">·</span>
@@ -44,7 +65,7 @@ export const WORKBENCH_HTML = `<!doctype html>
             <small id="stage-status"></small>
           </div>
         </div>
-        <div class="team-chips" id="team-chips"></div>
+        <div class="stage-actions"><div class="team-chips" id="team-chips"></div></div>
         <div class="busy-bar" aria-hidden="true"></div>
       </header>
       <section class="transcript" id="transcript" aria-live="polite"></section>
@@ -55,6 +76,7 @@ export const WORKBENCH_HTML = `<!doctype html>
       </form>
     </main>
   </div>
+  <div id="feedback" class="feedback" role="status" hidden></div>
   <script type="module" src="/assets/workbench.js"></script>
 </body>
 </html>`;
@@ -209,11 +231,41 @@ body { background: var(--bg); }
 }
 .icon-btn:disabled { opacity: .35; cursor: not-allowed; }
 .icon-btn.send { background: var(--ink); color: #111; font-weight: 700; }
+[hidden] { display: none !important; }
+button, input, textarea, select { font: inherit; }
+button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+button:disabled { opacity: .45; cursor: not-allowed; }
+.login-veil { overflow-y: auto; padding: 1rem 0; background: var(--bg); }
+.login-card { border-top: 2px solid var(--accent); max-height: calc(100dvh - 2rem); overflow-y: auto; }
+.login-card fieldset { border: 0; padding: 0; margin: 0; display: grid; gap: .85rem; min-width: 0; }
+.login-card .hint { line-height: 1.6; }
+.login-card #login-submit, .primary-btn { background: var(--accent); color: #111; border: 0; border-radius: .7rem; padding: .7rem 1rem; font-weight: 650; cursor: pointer; }
+.quiet-btn, .login-card .quiet-btn { color: var(--ink); background: transparent; border: 1px solid var(--line); border-radius: .6rem; padding: .55rem .75rem; font-size: .8rem; cursor: pointer; }
+.quiet-btn:hover { border-color: var(--muted); background: var(--panel); }
+.login-card #operator-toggle { border-color: transparent; color: var(--muted); }
+.stage { grid-template-rows: auto auto 1fr auto; }
+.space-bar { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .75rem; padding: .9rem 1.1rem; border-bottom: 1px solid var(--line); }
+.space-bar .eyebrow { margin-bottom: .3rem; color: var(--accent); }
+.space-actions, .stage-actions { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; }
+.space-actions { margin-left: auto; }
+.mobile-threads { display: none; }
+.avatar.tone-0 { background: #d99e7e; } .avatar.tone-1 { background: #8abfa3; }
+.avatar.tone-2 { background: #87b9d5; } .avatar.tone-3 { background: #b5a1d0; }
+.avatar.tone-4 { background: #d3a1bb; } .avatar.tone-5 { background: #c9bc80; }
+#console-link { text-decoration: none; }
+.feedback { position: fixed; bottom: 1rem; left: 50%; transform: translateX(-50%); z-index: 30; max-width: calc(100vw - 2rem); padding: .75rem 1rem; background: var(--panel); border: 1px solid var(--accent); border-radius: .6rem; }
 @media (max-width: 720px) {
   .shell { grid-template-columns: 1fr; }
   .rail { display: none; }
+  .shell.threads-open .rail { display: grid; position: fixed; inset: 7rem 0 0; z-index: 5; }
+  .mobile-threads { display: block; }
+  .space-bar, .stage-head { padding: .75rem; }
+  .space-bar strong { font-size: .9rem; }
+  .space-actions { gap: .3rem; } .space-actions .quiet-btn { padding: .5rem; }
+  .stage-actions { justify-content: flex-end; }
   .composer, .transcript { padding-left: 1rem; padding-right: 1rem; margin-left: .6rem; margin-right: .6rem; }
 }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; scroll-behavior: auto !important; } }
 `;
 
 const WORKBENCH_JS_TEMPLATE = `
@@ -234,9 +286,16 @@ const stageHead = document.querySelector("#stage-head");
 const stageStatus = document.querySelector("#stage-status");
 const pluginRow = document.querySelector("#plugin-row");
 const teamChips = document.querySelector("#team-chips");
+const shell = document.querySelector("#shell");
 
 const state = {
   token: "",
+  operator: false,
+  user: null,
+  authMode: "login",
+  generation: 0,
+  selection: 0,
+  consoleOrigin: "",
   agents: [],
   connectionId: "",
   selectedAgentId: "",
@@ -257,41 +316,141 @@ function hue(id) {
   for (let i = 0; i < id.length; i += 1) hash = (hash * 31 + id.charCodeAt(i)) >>> 0;
   return hash % 360;
 }
-function avatarStyle(id) { return "background: hsl(" + hue(id) + " 62% 62%)"; }
+function avatarClass(id) { return "tone-" + (hue(id) % 6); }
 function mark(name) { return esc(String(name || "·").slice(0, 1)); }
 /*WORKBENCH_MARKDOWN*/
 function storeToken(value) {
-  if (value) window.localStorage.setItem(TOKEN_KEY, value);
-  else window.localStorage.removeItem(TOKEN_KEY);
+  try {
+    if (value && state.operator) window.localStorage.setItem(TOKEN_KEY, value);
+    else if (!value) window.localStorage.removeItem(TOKEN_KEY);
+  } catch (error) {}
 }
-function readStoredToken() { return window.localStorage.getItem(TOKEN_KEY) || ""; }
+function readStoredToken() { try { return window.localStorage.getItem(TOKEN_KEY) || ""; } catch (error) { return ""; } }
+function authBusy(busy) {
+  ["#login-submit", "#register-toggle", "#operator-toggle"].forEach(function(id) { document.querySelector(id).disabled = busy; });
+}
+function setAuthMode(mode) {
+  state.authMode = mode;
+  const operator = mode === "operator", register = mode === "register";
+  const accountFields = document.querySelector("#account-fields");
+  const operatorFields = document.querySelector("#operator-fields");
+  const registrationFields = document.querySelector("#registration-fields");
+  accountFields.hidden = operator; accountFields.disabled = operator;
+  operatorFields.hidden = !operator; operatorFields.disabled = !operator;
+  registrationFields.hidden = !register; registrationFields.disabled = !register;
+  document.querySelector("#login-title").textContent = operator ? "操作者工作台" : register ? "注册个人空间" : "登录个人空间";
+  document.querySelector("#login-submit").textContent = operator ? "进入工作台" : register ? "注册并进入" : "登录";
+  document.querySelector("#register-toggle").hidden = operator;
+  document.querySelector("#register-toggle").textContent = register ? "已有帐号？登录" : "有邀请码？注册帐号";
+  document.querySelector("#operator-toggle").textContent = operator ? "返回帐号登录" : "使用操作者令牌";
+  const password = document.querySelector("#login-password");
+  password.minLength = register ? 10 : 1;
+  password.autocomplete = register ? "new-password" : "current-password";
+  password.value = "";
+  showLogin();
+  if (operator) loginInput.value = readStoredToken();
+}
 function showLogin(message) {
-  loginHint.textContent = message || "粘贴启动链接中的访问令牌。输入一次后会保存在这台浏览器上。";
+  loginHint.textContent = message || (state.authMode === "operator" ? "仅供本地操作者使用。令牌只会在此模式保存在这台浏览器。" : "与管理控制台（47821）共用帐号。可在控制台注册并管理全部资源，也可在这里直接登录或注册。");
   loginHint.classList.toggle("is-error", Boolean(message));
   loginVeil.hidden = false;
+  shell.inert = true;
+  document.querySelector("#login-password").value = "";
   loginInput.value = "";
-  loginInput.focus();
+  (state.authMode === "operator" ? loginInput : document.querySelector("#login-username")).focus();
 }
-function hideLogin() { loginVeil.hidden = true; }
-
+function hideLogin() { loginVeil.hidden = true; shell.inert = false; }
+function clearConversation() {
+  state.selection += 1;
+  if (state.abort) state.abort.abort();
+  state.abort = null; state.selectedAgentId = ""; state.messages = []; state.stream = null; state.activity = null;
+  draft.value = ""; draft.style.height = "auto";
+}
+function clearSession() {
+  state.generation += 1;
+  clearConversation();
+  state.token = ""; state.operator = false; state.user = null; state.connectionId = "";
+  state.agents = []; state.consoleOrigin = "";
+  state.filter = ""; search.value = "";
+  document.querySelector("#feedback").hidden = true;
+  document.querySelector("#feedback").textContent = "";
+  loginForm.reset(); document.querySelector("#login-password").value = ""; loginInput.value = ""; authBusy(false);
+  shell.classList.remove("threads-open");
+  document.querySelector("#toggle-threads").setAttribute("aria-expanded", "false");
+  renderIdentity(); renderThreads(); renderTranscript();
+}
+function guard(generation) {
+  if (generation !== state.generation) throw new DOMException("会话已切换", "AbortError");
+}
+function reportError(error) {
+  if (error.name === "AbortError" || error.status === 401) return;
+  const target = document.querySelector("#feedback");
+  target.textContent = error.message || "请求失败，请重试"; target.hidden = false;
+}
+function renderIdentity() {
+  const name = state.user && (state.user.displayName || state.user.username);
+  document.querySelector("#space-identity").textContent = state.operator ? "操作者工作台" : "个人空间";
+  document.querySelector("#who-name").textContent = state.operator ? "本地操作者" : name || "个人空间";
+  const url = new URL(window.location.href);
+  url.port = "47821"; url.pathname = "/"; url.search = ""; url.hash = "";
+  if (state.consoleOrigin) {
+    try {
+      const configured = new URL(state.consoleOrigin);
+      if (["http:", "https:"].includes(configured.protocol)) url.href = configured.origin + "/";
+    } catch (error) {}
+  }
+  url.username = ""; url.password = "";
+  document.querySelector("#console-link").href = url.href;
+}
 class ApiError extends Error {
   constructor(status, message) { super(message); this.status = status; }
 }
 async function api(path, options) {
   options = options || {};
-  const headers = { Authorization: "Bearer " + state.token };
+  const generation = state.generation;
+  const headers = {};
+  const expectedAccount = options.accountId || (state.user && state.user.userId);
+  if (!state.operator && expectedAccount) headers["x-voxloom-account-id"] = expectedAccount;
+  if (state.operator && state.token) headers.Authorization = "Bearer " + state.token;
   if (options.body !== undefined) headers["Content-Type"] = "application/json";
-  const response = await fetch("/api/workbench/v1" + path, {
-    method: options.method || "GET",
-    headers: headers,
-    body: options.body === undefined ? undefined : JSON.stringify(options.body),
-    signal: options.signal,
-  });
-  if (response.status === 401) throw new ApiError(401, "访问令牌无效");
-  if (options.stream) return response;
+  let response;
+  try {
+    response = await fetch(path.startsWith("/api/") ? path : "/api/workbench/v1" + path, {
+      method: options.method || "GET", credentials: "same-origin", cache: "no-store",
+      headers: headers,
+      body: options.body === undefined ? undefined : JSON.stringify(options.body),
+      signal: options.signal,
+    });
+  } catch (error) { guard(generation); throw error; }
+  guard(generation);
+  if (response.status === 401) {
+    const message = state.operator ? "访问令牌无效或已失效" : "登录已失效，或帐号密码不正确，请重新登录";
+    if (state.operator) storeToken("");
+    clearSession(); showLogin(message);
+    throw new ApiError(401, message);
+  }
+  if (options.stream && response.ok) return response;
   const payload = await response.json().catch(function() { return {}; });
-  if (!response.ok) throw new ApiError(response.status, payload.message || "请求失败");
+  guard(generation);
+  if (response.status === 409 && payload.code === "account_changed") {
+    const message = "帐号已在其他窗口切换，请刷新或重新登录后继续。";
+    clearSession(); showLogin(message);
+    throw new ApiError(409, message);
+  }
+  if (!response.ok) {
+    const message = ({ USERNAME_TAKEN: "用户名已被使用，请换一个", INVALID_INVITATION: "邀请码无效、已到期或已用尽，请联系管理员", INVALID_CREDENTIALS: "用户名或密码不正确", INVALID_INPUT: "请检查输入：用户名需为 3–64 位字母、数字、下划线、点或连字符，密码需为 10–256 个字符" })[payload.code];
+    throw new ApiError(response.status, message || payload.message || "请求失败");
+  }
   return payload;
+}
+function authenticationBody(values, mode) {
+  const body = { username: String(values.get("username") || "").trim(), password: String(values.get("password") || "") };
+  if (mode === "register") {
+    body.invitationCode = String(values.get("invitationCode") || "").trim();
+    const displayName = String(values.get("displayName") || "").trim();
+    if (displayName) body.displayName = displayName;
+  }
+  return body;
 }
 
 function selectedAgent() {
@@ -324,7 +483,7 @@ function renderThreads() {
     return !query || item.displayName.toLowerCase().includes(query);
   });
   if (!items.length) {
-    threadList.innerHTML = '<p class="empty-copy">还没有可对话的 Agent。先在本地操作台创建一个。</p>';
+    threadList.innerHTML = query ? '<p class="empty-copy">没有匹配的 Agent</p>' : '<p class="empty-copy">还没有可对话的 Agent。请在管理控制台创建。</p>';
     return;
   }
   threadList.innerHTML = items.map(function(item) {
@@ -334,28 +493,29 @@ function renderThreads() {
       ? "正在思考…"
       : (item.lastMessage && item.lastMessage.text ? item.lastMessage.text : "还没有消息");
     return '<button type="button" class="thread' + active + '" data-agent="' + esc(item.agentId) + '">' +
-      '<span class="avatar' + (busy ? " is-busy" : "") + '" style="' + avatarStyle(item.agentId) + '">' + mark(item.displayName) + '</span>' +
+      '<span class="avatar ' + avatarClass(item.agentId) + (busy ? " is-busy" : "") + '">' + mark(item.displayName) + '</span>' +
       '<span><strong>' + esc(item.displayName) + '</strong><small>' + esc(snippet) + '</small></span></button>';
   }).join("");
 }
 function renderTranscript() {
   const agent = selectedAgent();
+  renderIdentity();
   if (!agent) {
     stageTitle.textContent = "选择一个 Agent";
     stageAvatar.textContent = "·";
-    stageAvatar.removeAttribute("style");
+    stageAvatar.className = "avatar";
     setBusyChrome(null, false);
     draft.placeholder = "先选择一个 Agent";
     draft.disabled = true;
     send.disabled = true;
-    transcript.innerHTML = '<p class="empty-copy">从左侧选择一个 Agent，开始本机对话。同事之间可以 @转交。钉钉和飞书渠道不受影响。</p>';
+    transcript.innerHTML = '<p class="empty-copy">从左侧选择一个 Agent，开始对话。同事之间可以 @转交。通过管理控制台管理模型、Agents、渠道与知识库。</p>';
     pluginRow.innerHTML = '<span class="plug" aria-hidden="true">⌁</span><span>插件</span>';
     if (teamChips) teamChips.innerHTML = "";
     return;
   }
   stageTitle.textContent = agent.displayName;
-  stageAvatar.textContent = mark(agent.displayName);
-  stageAvatar.setAttribute("style", avatarStyle(agent.agentId));
+  stageAvatar.textContent = String(agent.displayName || "·").slice(0, 1);
+  stageAvatar.className = "avatar " + avatarClass(agent.agentId);
   const mates = state.agents.filter(function(item) { return item.agentId !== agent.agentId; });
   draft.placeholder = mates.length
     ? "给 " + agent.displayName + " 发消息，或 @同事 转交"
@@ -438,8 +598,9 @@ function applyWorkbenchEvent(event) {
       state.activity = event.label || "正在思考";
     }
   } else if (event.type === "inbound") {
-    if (event.senderId === "local-operator") return;
+    if (state.messages.some(function(message) { return message.messageId === event.inboxId; })) return;
     state.messages.push({
+      messageId: event.inboxId,
       direction: "inbound",
       text: event.text || "",
       messageType: "text",
@@ -474,8 +635,10 @@ function applyWorkbenchEvent(event) {
   }
 }
 
-async function syncConversation(conversationId) {
-  const payload = await api("/conversations/" + encodeURIComponent(conversationId) + "/messages");
+async function syncConversation(conversationId, abort, generation) {
+  const payload = await api("/conversations/" + encodeURIComponent(conversationId) + "/messages", { signal: abort.signal });
+  guard(generation);
+  if (abort.signal.aborted) return;
   applySnapshot(payload.messages || []);
   renderThreads();
   renderTranscript();
@@ -483,10 +646,13 @@ async function syncConversation(conversationId) {
 async function listen(conversationId) {
   if (state.abort) state.abort.abort();
   const abort = new AbortController();
+  const generation = state.generation;
   state.abort = abort;
   while (!abort.signal.aborted) {
     try {
-      await syncConversation(conversationId);
+      await syncConversation(conversationId, abort, generation);
+      guard(generation);
+      if (abort.signal.aborted) return;
       const response = await api("/conversations/" + encodeURIComponent(conversationId) + "/events", {
         stream: true,
         signal: abort.signal,
@@ -498,6 +664,8 @@ async function listen(conversationId) {
       let buffer = "";
       while (!abort.signal.aborted) {
         const chunk = await reader.read();
+        guard(generation);
+        if (abort.signal.aborted) { await reader.cancel(); return; }
         if (chunk.done) break;
         buffer += decoder.decode(chunk.value, { stream: true });
         const parts = buffer.split("\\n\\n");
@@ -520,29 +688,39 @@ async function listen(conversationId) {
 }
 
 async function openAgent(agentId) {
+  const generation = state.generation;
+  clearConversation();
+  const selection = state.selection;
+  renderThreads(); renderTranscript();
   const opened = await api("/threads", { method: "POST", body: { agentId: agentId } });
+  guard(generation);
+  if (selection !== state.selection) return;
   state.selectedAgentId = agentId;
   state.messages = opened.messages || [];
-  state.stream = null;
-  state.activity = null;
   const agent = selectedAgent();
   if (agent) agent.conversationId = opened.conversationId;
+  shell.classList.remove("threads-open");
+  document.querySelector("#toggle-threads").setAttribute("aria-expanded", "false");
   renderThreads();
   renderTranscript();
   draft.focus();
-  listen(opened.conversationId).catch(function(error) {
-    if (error && error.status === 401) { state.token = ""; storeToken(""); showLogin(error.message); }
-  });
+  listen(opened.conversationId).catch(reportError);
 }
 
-async function boot() {
+async function boot(autoOpen = true) {
+  const generation = state.generation;
   const session = await api("/session");
+  guard(generation);
   state.connectionId = session.connectionId;
+  state.consoleOrigin = session.consoleOrigin || "";
+  state.user = session.user || null;
+  state.operator = Boolean(session.operator);
+  if (!state.operator) state.token = "";
   state.agents = session.agents || [];
+  if (!selectedAgent()) clearConversation();
   hideLogin();
-  renderThreads();
-  renderTranscript();
-  if (state.agents.length === 1) await openAgent(state.agents[0].agentId);
+  renderIdentity(); renderThreads(); renderTranscript();
+  if (autoOpen && state.agents.length === 1) await openAgent(state.agents[0].agentId);
 }
 
 function captureTokenFromUrl() {
@@ -554,42 +732,31 @@ function captureTokenFromUrl() {
   }
   return "";
 }
-async function enterWithToken(candidate) {
-  state.token = candidate;
-  await boot();
-  storeToken(candidate);
-}
 async function restoreSession() {
   const fromHash = captureTokenFromUrl();
-  const stored = readStoredToken();
-  const candidates = [];
-  if (fromHash) candidates.push(fromHash);
-  if (stored && stored !== fromHash) candidates.push(stored);
-  if (!candidates.length) { showLogin(); return; }
-  let lastError = null;
-  for (const candidate of candidates) {
-    try {
-      await enterWithToken(candidate);
-      return;
-    } catch (error) {
-      lastError = error;
-      if (!(error && error.status === 401)) {
-        showLogin(error && error.message ? error.message : "无法进入工作台");
-        return;
-      }
-    }
-  }
-  state.token = "";
-  storeToken("");
-  showLogin(lastError && lastError.message ? lastError.message : "访问令牌无效或已失效，请重新输入。");
+  clearSession(); setAuthMode(fromHash ? "operator" : "login");
+  state.operator = Boolean(fromHash); state.token = fromHash;
+  const generation = state.generation; authBusy(true);
+  try { await boot(); guard(generation); if (fromHash) storeToken(fromHash); }
+  catch (error) {
+    if (error.status === 401 && !fromHash && state.generation === generation + 1 && !state.user) showLogin();
+    else if (generation === state.generation && error.name !== "AbortError" && error.status !== 401) showLogin(error.message || "无法进入工作台");
+  } finally { if (generation === state.generation) authBusy(false); }
 }
-
+async function logout() {
+  const accountId = state.user && state.user.userId;
+  storeToken(""); clearSession(); setAuthMode("login");
+  const generation = state.generation; authBusy(true);
+  try { await api("/api/auth/v1/logout", { method: "POST", body: {}, accountId: accountId }); guard(generation); }
+  catch (error) { if (generation === state.generation && error.name !== "AbortError") showLogin("退出请求未确认。请检查网络，刷新页面后再次退出。" ); }
+  finally { if (generation === state.generation) authBusy(false); }
+}
 threadList.addEventListener("click", function(event) {
   const button = event.target.closest("button[data-agent]");
-  if (button) openAgent(button.dataset.agent).catch(function(error) {
-    if (error.status === 401) { state.token = ""; storeToken(""); showLogin(error.message); }
-  });
+  if (button) openAgent(button.dataset.agent).catch(reportError);
 });
+document.querySelector("#logout").addEventListener("click", logout);
+document.querySelector("#toggle-threads").addEventListener("click", function(event) { const open = shell.classList.toggle("threads-open"); event.currentTarget.setAttribute("aria-expanded", String(open)); });
 teamChips?.addEventListener("click", function(event) {
   const button = event.target.closest("button[data-mention]");
   if (!button) return;
@@ -618,29 +785,33 @@ composer.addEventListener("submit", async function(event) {
   const agent = selectedAgent();
   const text = draft.value.trim();
   if (!agent || !agent.conversationId || !text) return;
+  const generation = state.generation;
+  const selection = state.selection;
   draft.value = "";
   draft.style.height = "auto";
-  state.messages.push({
-    direction: "inbound",
-    text: text,
-    messageType: "text",
-    actorId: "local-operator",
-    actorDisplayName: "我",
-  });
-  state.activity = "正在思考";
+  state.activity = "正在发送";
   renderThreads();
   renderTranscript();
   try {
-    await api("/conversations/" + encodeURIComponent(agent.conversationId) + "/messages", {
+    const accepted = await api("/conversations/" + encodeURIComponent(agent.conversationId) + "/messages", {
       method: "POST",
       body: { text: text },
     });
+    if (generation !== state.generation || selection !== state.selection) return;
+    applyWorkbenchEvent({
+      type: "inbound", inboxId: accepted.inboxId, text: text,
+      senderId: "local-operator",
+      senderDisplayName: "我",
+    });
+    renderThreads();
+    renderTranscript();
   } catch (error) {
+    if (generation !== state.generation || selection !== state.selection || error.name === "AbortError" || error.status === 401) return;
+    if (draft.value === "") draft.value = text;
     state.activity = null;
-    if (error.status === 401) { state.token = ""; storeToken(""); showLogin(error.message); return; }
     state.messages.push({
       direction: "assistant",
-      text: error.message || "发送失败",
+      text: (error.message || "发送未完成") + "\\n\\n待重试消息：\\n" + text,
       messageType: "text",
       actorId: agent.agentId,
       actorDisplayName: agent.displayName,
@@ -649,16 +820,29 @@ composer.addEventListener("submit", async function(event) {
     renderTranscript();
   }
 });
+document.querySelector("#register-toggle").addEventListener("click", function() { setAuthMode(state.authMode === "register" ? "login" : "register"); });
+document.querySelector("#operator-toggle").addEventListener("click", function() { setAuthMode(state.authMode === "operator" ? "login" : "operator"); });
 loginForm.addEventListener("submit", async function(event) {
   event.preventDefault();
-  const value = loginInput.value.trim();
-  if (!value) return;
-  try { await enterWithToken(value); } catch (error) {
-    if (error && error.status === 401) {
-      state.token = ""; storeToken(""); showLogin(error.message || "访问令牌无效或已失效，请重新输入。");
-      return;
+  if (document.querySelector("#login-submit").disabled || !loginForm.reportValidity()) return;
+  const mode = state.authMode;
+  const token = loginInput.value.trim();
+  const body = authenticationBody(new FormData(loginForm), mode);
+  if (mode === "register" && body.password.length < 10) { showLogin("密码至少需要 10 个字符"); return; }
+  clearSession(); const generation = state.generation; authBusy(true);
+  try {
+    if (mode === "operator") { state.operator = true; state.token = token; }
+    else {
+      await api("/api/auth/v1/" + (mode === "register" ? "register" : "login"), { method: "POST", body: body });
+      guard(generation);
     }
-    showLogin(error && error.message ? error.message : "无法进入工作台");
+    await boot(); guard(generation);
+    if (mode === "operator") storeToken(token);
+    loginForm.reset();
+  } catch (error) {
+    if (generation === state.generation && error.name !== "AbortError" && error.status !== 401) showLogin(error.message || "无法进入工作台");
+  } finally {
+    if (generation === state.generation) { document.querySelector("#login-password").value = ""; loginInput.value = ""; authBusy(false); }
   }
 });
 

@@ -379,9 +379,11 @@ function boundedShutdownStep(step: () => Promise<void>): Promise<void> {
 }
 
 export interface AppHostOptions {
+  accountWorker?: boolean;
   workbench?: {
     hostname?: string;
     port?: number;
+    publicOrigin?: string;
     autoCreate?: boolean;
     application?: boolean;
     open?: boolean;
@@ -523,9 +525,14 @@ export class AppHost {
         ...adapterOptions,
         registry,
         workspaces,
+        paths,
+        accountWorker: options.accountWorker === true,
         listen: {
           hostname: options.workbench?.hostname ?? "127.0.0.1",
           port: options.workbench?.port ?? 0,
+          ...(options.workbench?.publicOrigin === undefined
+            ? {}
+            : { publicOrigin: options.workbench.publicOrigin }),
         },
       });
       channels = new ChannelRouter({
@@ -736,7 +743,7 @@ export class AppHost {
         workbenchOpenUrl: workbenchAdapter.openUrl(),
       });
     } catch (error) {
-      workbenchAdapter?.stopListening();
+      await workbenchAdapter?.stopListening();
       if (webAccessServer !== null) await webAccessServer.close();
       if (healthTimer !== null) clearInterval(healthTimer);
       if (reconcileTimer !== null) clearInterval(reconcileTimer);
@@ -762,7 +769,7 @@ export class AppHost {
     if (this.#healthTimer !== null) clearInterval(this.#healthTimer);
     if (this.#reconcileTimer !== null) clearInterval(this.#reconcileTimer);
     if (this.#maintenanceTimer !== null) clearInterval(this.#maintenanceTimer);
-    this.#workbench.stopListening();
+    await this.#workbench.stopListening();
     const steps: Array<() => Promise<void>> = [
       () => this.#dispatcher.stop(),
       () => this.#taskScheduler.stop(),

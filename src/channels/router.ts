@@ -5,6 +5,7 @@ import type {
   ChannelCapabilities,
   ChannelHealth,
   FinalizedSend,
+  InboundMedia,
   MessageTarget,
   SendReceipt,
   StreamStart,
@@ -58,6 +59,17 @@ export class ChannelRouter implements ChannelAdapter {
       };
     }
     return this.#adapters[provider].capabilities(connectionId);
+  }
+
+  async fetchInboundMedia(input: {
+    connectionId: string;
+    downloadCode: string;
+  }): Promise<InboundMedia> {
+    const adapter = this.#adapter(input.connectionId);
+    if (adapter.fetchInboundMedia === undefined) {
+      throw new Error(`channel connection ${input.connectionId} does not support inbound media`);
+    }
+    return await adapter.fetchInboundMedia(input);
   }
 
   async react(target: MessageTarget): Promise<string | void> {

@@ -15,6 +15,7 @@ import {
   type DingTalkOpenApiPort,
 } from "../src/channels/dingtalk/openapi.ts";
 import type { DingTalkFetch } from "../src/channels/dingtalk/ipv4-transport.ts";
+import { fetchDingTalkMessageFile } from "../src/channels/dingtalk/media.ts";
 import { ChannelSendError } from "../src/channels/contracts.ts";
 import {
   normalizeDingTalkCallback,
@@ -39,15 +40,18 @@ test("normalizes a verified group mention without retaining reply capability", (
   expect(result.replyCapability?.url).toStartWith("https://api.dingtalk.com/");
 });
 
-test("collects rich-text text and ignores attachments", () => {
+test("collects rich-text text and records image attachments", () => {
   const result = normalizeDingTalkCallback(
     "c1",
     JSON.stringify(rich),
     1_787_155_201_000,
   );
 
-  expect(result.event.text).toBe("第一段\n第二段");
+  expect(result.event.text).toBe("第一段\n第二段\n[图片 1]");
   expect(result.event.messageType).toBe("rich_text");
+  expect(result.event.attachments).toEqual([
+    { kind: "image", downloadCode: "ignored", filename: "" },
+  ]);
   expect(result.replyCapability).toBeNull();
 });
 
@@ -1371,4 +1375,108 @@ test("redacts ClientSecret when Stream client construction fails", async () => {
   }
   expect(`${message}\n${health.join("\n")}`).not.toContain("client-secret");
   expect(message).toContain("[REDACTED]");
+});
+
+test("fetchDingTalkMessageFile validates status, size, and image magic bytes", async () => {
+  const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]);
+  const stub =
+    (body: Uint8Array, init: { status?: number; contentType?: string } = {}) =>
+    (async () =>
+      new Response(body, {
+        status: init.status ?? 200,
+        headers:
+          init.contentType === undefined ? {} : { "content-type": init.contentType },
+      })) as unknown as typeof fetch;
+
+  const image = await fetchDingTalkMessageFile("https://dl.example/png", {
+    fetch: stub(png),
+  });
+  expect(image.mime).toBe("image/png");
+  expect(Array.from(image.bytes)).toEqual(Array.from(png));
+
+  const jpeg = await fetchDingTalkMessageFile("https://dl.example/jpeg", {
+    fetch: stub(new Uint8Array([0xff, 0xd8, 0xff, 0x01])),
+  });
+  expect(jpeg.mime).toBe("image/jpeg");
+
+  const byHeader = await fetchDingTalkMessageFile("https://dl.example/gif", {
+    fetch: stub(new Uint8Array([1, 2, 3]), { contentType: "image/gif; charset=binary" }),
+  });
+  expect(byHeader.mime).toBe("image/gif");
+
+  await expect(
+    fetchDingTalkMessageFile("https://dl.example/bad", {
+      fetch: stub(new Uint8Array([1, 2, 3])),
+    }),
+  ).rejects.toThrow("not a supported image type");
+  await expect(
+    fetchDingTalkMessageFile("https://dl.example/empty", { fetch: stub(new Uint8Array([])) }),
+  ).rejects.toThrow("empty");
+  await expect(
+    fetchDingTalkMessageFile("https://dl.example/404", { fetch: stub(png, { status: 404 }) }),
+  ).rejects.toThrow("status 404");
+});
+
+test("fetchInboundMedia uses the real OpenAPI client to exchange and fetch the signed URL", async () => {
+  const client = new FakeStreamClient();
+  const server = fakeTransport({
+    "/v1.0/robot/messageFiles/download": {
+      payload: { downloadUrl: "https://dl.example/signed" },
+    },
+  });
+  const fetched: string[] = [];
+  const adapter = new DingTalkAdapter({
+    credentials: {
+      getDingTalkSecret: () => ({ value: "client-secret", generation: 1 }),
+    },
+    acceptInbound: async () => ({ inboxId: "inbox-1", duplicate: false }),
+    openApi: new DingTalkOpenApi(server.transport),
+    clientFactory: () => client,
+    accessTokenFetcher: defaultTokenFetcher,
+    messageFileFetcher: async (url) => {
+      fetched.push(url);
+      return { mime: "image/png", bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47]) };
+    },
+    now: () => 1_787_155_201_000,
+  });
+  await adapter.connect(connection);
+
+  const media = await adapter.fetchInboundMedia({
+    connectionId: "c1",
+    downloadCode: "code-1",
+  });
+
+  expect(server.requests).toEqual([{
+    url: "https://api.dingtalk.com/v1.0/robot/messageFiles/download",
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-acs-dingtalk-access-token": "access-token",
+    },
+    body: { robotCode: "robot-1", downloadCode: "code-1" },
+  }]);
+  expect(fetched).toEqual(["https://dl.example/signed"]);
+  expect(media).toEqual({
+    mime: "image/png",
+    bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47]),
+  });
+});
+
+test("fetchInboundMedia fails when the OpenAPI port lacks downloads", async () => {
+  const client = new FakeStreamClient();
+  const adapter = new DingTalkAdapter({
+    credentials: {
+      getDingTalkSecret: () => ({ value: "client-secret", generation: 1 }),
+    },
+    acceptInbound: async () => ({ inboxId: "inbox-1", duplicate: false }),
+    openApi: fakeOpenApi(),
+    clientFactory: () => client,
+    accessTokenFetcher: defaultTokenFetcher,
+    now: () => 1_787_155_201_000,
+  });
+  await adapter.connect(connection);
+
+  await expect(
+    adapter.fetchInboundMedia({ connectionId: "c1", downloadCode: "code-1" }),
+  ).rejects.toThrow("downloadMessageFile is unavailable");
 });

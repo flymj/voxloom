@@ -101,9 +101,9 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] announcement draft --agent ID --installations ID,ID --prompt TEXT [--command-id ID] [--json]
   voxloom [--data-dir PATH] announcement list|show|edit|confirm|retry-target [options] [--json]
   voxloom [--data-dir PATH] coding projection verify --installation ID [--json]
-  voxloom [--data-dir PATH] console [--port N] [--host ADDR]
-  voxloom [--data-dir PATH] app [--port N] [--host ADDR] [--no-open]
-  voxloom [--data-dir PATH] serve [--workbench-port N] [--workbench-host ADDR]
+  voxloom [--data-dir PATH] console [--port N] [--host ADDR] [--public-origin ORIGIN]
+  voxloom [--data-dir PATH] app [--port N] [--host ADDR] [--public-origin ORIGIN] [--no-open]
+  voxloom [--data-dir PATH] serve [--workbench-port N] [--workbench-host ADDR] [--public-origin ORIGIN]
   voxloom [--data-dir PATH] tick [--until-idle] [--max-jobs N] [--json]
   voxloom [--data-dir PATH] doctor [--deep] [--json]
   voxloom version [--json]
@@ -1922,14 +1922,25 @@ export async function runCli(
     if (command === "update") {
       return await updateCommand(args, invocation.json);
     }
+    if (command === "account-worker") {
+      const options = parseOptions(args, ["--kind"]);
+      const kind = required(options, "--kind");
+      if (kind !== "console" && kind !== "serve") throw new Error("--kind must be console or serve");
+      if (typeof process.send !== "function" || !process.connected) {
+        throw new Error("account-worker requires parent IPC");
+      }
+      const { runAccountWorker } = await import("./accounts/worker-entry.ts");
+      await runAccountWorker(invocation.paths, kind);
+      return { code: 0, stdout: "", stderr: "" };
+    }
     mkdirSync(invocation.paths.root, { recursive: true });
     if (command === "serve" || command === "app") {
       const application = command === "app";
       const options = parseOptions(
         args,
         application
-          ? ["--port", "--host"]
-          : ["--workbench-port", "--workbench-host"],
+          ? ["--port", "--host", "--public-origin"]
+          : ["--workbench-port", "--workbench-host", "--public-origin"],
         application ? ["--no-open"] : [],
       );
       const workbenchPort = integer(
@@ -1938,23 +1949,27 @@ export async function runCli(
         false,
       ) ?? 47_823;
       const hostname = options.values.get(application ? "--host" : "--workbench-host");
+      const publicOrigin = options.values.get("--public-origin");
       await serveApp(invocation.paths, waitForShutdownSignal, {
         workbench: {
           port: workbenchPort,
           application,
           open: application && !options.flags.has("--no-open"),
           ...(hostname === undefined ? {} : { hostname }),
+          ...(publicOrigin === undefined ? {} : { publicOrigin }),
         },
       });
       return success(application ? "VoxLoom app stopped" : "VoxLoom stopped", false);
     }
     if (command === "console") {
-      const options = parseOptions(args, ["--port", "--host"]);
+      const options = parseOptions(args, ["--port", "--host", "--public-origin"]);
       const hostname = options.values.get("--host");
+      const publicOrigin = options.values.get("--public-origin");
       const console = await startAdminConsole({
         paths: invocation.paths,
         port: integer(options, "--port", false) ?? 47_821,
         ...(hostname === undefined ? {} : { hostname }),
+        ...(publicOrigin === undefined ? {} : { publicOrigin }),
       });
       process.stdout.write(`VoxLoom console: ${console.openUrl}\n`);
       try {

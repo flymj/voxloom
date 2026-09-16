@@ -1,6 +1,11 @@
 import { timingSafeEqual } from "node:crypto";
 import { createHash } from "node:crypto";
 
+import { AccountHttp, AccountHttpError, readAccountJson } from "../../accounts/http.ts";
+import { AccountError } from "../../accounts/store.ts";
+import { proxyAccountRequest } from "../../accounts/gateway.ts";
+import { AccountWorkerManager, type AccountWorkerPool } from "../../accounts/worker-manager.ts";
+import type { VoxLoomPaths } from "../../config/paths.ts";
 import type {
   AcceptFeedback,
   AcceptInbound,
@@ -58,6 +63,7 @@ const SECURITY_HEADERS = {
 export interface WorkbenchListenOptions {
   hostname?: string;
   port?: number;
+  publicOrigin?: string;
   enabled?: boolean;
 }
 
@@ -70,6 +76,9 @@ export interface WorkbenchAdapterOptions {
   listen?: WorkbenchListenOptions;
   registry?: Registry;
   workspaces?: WorkspaceManager;
+  paths?: VoxLoomPaths;
+  accountWorker?: boolean;
+  accountWorkers?: AccountWorkerPool;
 }
 
 interface ConnectionState {
@@ -95,6 +104,29 @@ function authorized(request: Request, token: string): boolean {
   const left = new TextEncoder().encode(provided);
   const right = new TextEncoder().encode(expected);
   return left.byteLength === right.byteLength && timingSafeEqual(left, right);
+}
+
+function validatePublicOrigin(value: string): string {
+  const invalid = () => new Error(
+    "Workbench public origin (--public-origin) must be a canonical absolute http/https origin without credentials, path, query, fragment, or wildcard/unspecified host.",
+  );
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw invalid();
+  }
+  // Comparing the serialized origin also rejects URL-parser repairs such as
+  // whitespace, empty userinfo, dot paths, and empty query/fragment markers.
+  if (
+    (url.protocol !== "http:" && url.protocol !== "https:") ||
+    (value !== url.origin && value !== `${url.origin}/`) ||
+    url.hostname.includes("*") ||
+    url.hostname === "0.0.0.0" || url.hostname === "[::]"
+  ) {
+    throw invalid();
+  }
+  return url.origin;
 }
 
 function originAllowed(request: Request, origin: string, loopback: boolean): boolean {
@@ -128,13 +160,14 @@ function jsonResponse(status: number, body: unknown): Response {
   });
 }
 
-function publicError(error: unknown): string {
-  if (!(error instanceof Error)) return "The request could not be completed.";
-  const message = error.message.replace(/\s+/gu, " ").trim();
-  if (message === "" || message.length > 400) {
-    return "The request could not be completed.";
+function requestError(error: unknown): Response {
+  if (error instanceof AccountError || error instanceof AccountHttpError) {
+    return jsonResponse(error.status, { code: error.code, message: error.message });
   }
-  return message;
+  return jsonResponse(400, {
+    code: "invalid_request",
+    message: "The request could not be completed.",
+  });
 }
 
 export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration {
@@ -145,11 +178,21 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
   readonly #listen: WorkbenchListenOptions;
   readonly #registry: Registry | undefined;
   readonly #workspaces: WorkspaceManager | undefined;
+  readonly #paths: VoxLoomPaths | undefined;
+  readonly #accountWorker: boolean;
+  readonly #workerApiToken = crypto.randomUUID().replaceAll("-", "");
+  #workerPort: number | null = null;
+  readonly #providedAccountWorkers: AccountWorkerPool | undefined;
+  #accountWorkers: AccountWorkerPool | null = null;
+  #accountReconcile: Promise<void> | null = null;
+  #accountTimer: ReturnType<typeof setInterval> | null = null;
+  #closingWorkers: Promise<void> | null = null;
   readonly hub = new WorkbenchHub();
   readonly #connections = new Map<string, ConnectionState>();
   readonly #health = new Map<string, ChannelHealth>();
   readonly #streams = new Map<string, StreamState>();
   #server: ReturnType<typeof Bun.serve> | null = null;
+  #accountHttp: AccountHttp | null = null;
   #origin = "";
   #openUrl: string | null = null;
 
@@ -161,6 +204,9 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     this.#listen = options.listen ?? { enabled: false };
     this.#registry = options.registry;
     this.#workspaces = options.workspaces;
+    this.#paths = options.paths;
+    this.#accountWorker = options.accountWorker === true;
+    this.#providedAccountWorkers = options.accountWorkers;
   }
 
   openUrl(): string | null {
@@ -191,7 +237,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
       }
       this.#setHealth(connection.connectionId, "ready", "");
     } catch (error) {
-      this.#connections.delete(connection.connectionId);
+      await this.stopListening();
       const detail = error instanceof Error ? error.message : String(error);
       this.#setHealth(connection.connectionId, "degraded", detail);
       throw new Error(detail);
@@ -200,25 +246,58 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
 
   async disconnect(connectionId: string): Promise<void> {
     this.#connections.delete(connectionId);
-    if (this.#connections.size === 0) {
-      this.#openUrl = null;
-      this.#origin = "";
-      if (this.#server !== null) {
-        this.#server.stop(true);
-        this.#server = null;
-      }
-    }
+    if (this.#connections.size === 0) await this.stopListening();
     this.#setHealth(connectionId, "stopped", "");
   }
 
-  stopListening(): void {
+  stopListening(): Promise<void> {
     this.#connections.clear();
     this.#openUrl = null;
     this.#origin = "";
+    this.#accountHttp = null;
     if (this.#server !== null) {
       this.#server.stop(true);
       this.#server = null;
     }
+    if (this.#accountTimer !== null) clearInterval(this.#accountTimer);
+    this.#accountTimer = null;
+    const workers = this.#accountWorkers;
+    this.#accountWorkers = null;
+    if (workers === null) return this.#closingWorkers ?? Promise.resolve();
+    // Close immediately, even if reconcile is still awaiting worker readiness.
+    // The manager cancels its own children; a broken pool cannot block shutdown.
+    const reconciling = this.#accountReconcile;
+    this.#accountReconcile = null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const pending = Promise.all([
+      reconciling,
+      Promise.resolve().then(() => workers.close()),
+    ]).then(() => {}, () => {});
+    const closing = Promise.race([
+      pending,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, 8_000);
+        timer.unref?.();
+      }),
+    ]).finally(() => {
+      clearTimeout(timer);
+      if (this.#closingWorkers === closing) this.#closingWorkers = null;
+    });
+    this.#closingWorkers = closing;
+    return closing;
+  }
+
+  #reconcileAccounts(workers: AccountWorkerPool): Promise<void> {
+    if (this.#accountWorkers !== workers) return Promise.resolve();
+    if (this.#accountReconcile !== null) return this.#accountReconcile;
+    const pending = Promise.resolve().then(() => workers.reconcile()).catch(() => {
+      // A failed account resumes on the next cadence; no private diagnostics
+      // or credentials belong in the root workbench health response.
+    }).finally(() => {
+      if (this.#accountReconcile === pending) this.#accountReconcile = null;
+    });
+    this.#accountReconcile = pending;
+    return pending;
   }
 
   health(connectionId: string): ChannelHealth {
@@ -371,6 +450,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     this.hub.publish({
       type: "inbound",
       conversationId: input.conversationId,
+      inboxId: accepted.inboxId,
       text,
       senderId,
       senderDisplayName,
@@ -407,20 +487,46 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
   }
 
   async #listenHttp(connectionId: string, token: string): Promise<void> {
+    const publicOrigin = this.#listen.publicOrigin === undefined
+      ? undefined
+      : validatePublicOrigin(this.#listen.publicOrigin);
     const hostname = this.#listen.hostname ?? "127.0.0.1";
-    const port = this.#listen.port ?? 0;
+    const port = (this.#accountWorker ? this.#workerPort : null) ?? this.#listen.port ?? 0;
+    const apiToken = this.#accountWorker ? this.#workerApiToken : token;
     const loopback = LOOPBACK_HOSTS.has(hostname);
     const server = Bun.serve({
       hostname,
       port,
       idleTimeout: 0,
-      fetch: async (request) =>
-        await this.#handleRequest(request, connectionId, token, loopback),
+      maxRequestBodySize: 128 * 1024,
+      fetch: async (request) => {
+        try {
+          return await this.#handleRequest(request, connectionId, apiToken, loopback);
+        } catch (error) {
+          return requestError(error);
+        }
+      },
     });
     this.#server = server;
-    this.#origin =
+    if (this.#accountWorker) this.#workerPort = server.port!;
+    this.#origin = publicOrigin ??
       `http://${hostname.includes(":") ? `[${hostname}]` : hostname}:${server.port}`;
-    this.#openUrl = `${this.#origin}/#token=${encodeURIComponent(token)}`;
+    this.#accountHttp = this.#accountWorker || this.#registry === undefined
+      ? null
+      : new AccountHttp(this.#registry.accounts(), this.#origin);
+    this.#openUrl = `${this.#origin}/#token=${encodeURIComponent(apiToken)}`;
+    if (!this.#accountWorker) {
+      const workers = this.#providedAccountWorkers ??
+        (this.#paths === undefined || this.#registry === undefined ? null : new AccountWorkerManager({
+          paths: this.#paths, accounts: this.#registry.accounts(), kind: "serve",
+        }));
+      this.#accountWorkers = workers;
+      if (workers !== null) {
+        this.#accountTimer = setInterval(() => { void this.#reconcileAccounts(workers); }, 5_000);
+        this.#accountTimer.unref?.();
+        await this.#reconcileAccounts(workers);
+      }
+    }
   }
 
   async #handleRequest(
@@ -445,13 +551,26 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     if (request.method === "GET" && url.pathname === "/assets/workbench.js") {
       return textResponse(WORKBENCH_JS, "text/javascript; charset=utf-8");
     }
-    if (!url.pathname.startsWith("/api/workbench/v1")) {
+    const authResponse = await this.#accountHttp?.handle(request);
+    if (authResponse != null) return authResponse;
+    if (!/^\/api\/workbench\/v1(?:\/|$)/u.test(url.pathname)) {
       return jsonResponse(404, { code: "not_found", message: "Not found." });
     }
+    // Only the explicit root bearer selects the root Registry. A cookie,
+    // including one belonging to an administrator, always selects a leaf.
     if (!authorized(request, token)) {
-      return jsonResponse(401, {
-        code: "unauthorized",
-        message: "Workbench authorization is required.",
+      const auth = this.#accountHttp;
+      if (auth === null || auth.user(request) === null) {
+        return jsonResponse(401, {
+          code: "unauthorized",
+          message: "Workbench authorization is required.",
+        });
+      }
+      if (this.#accountWorkers === null) {
+        return jsonResponse(503, { code: "worker_unavailable", message: "Account worker is unavailable." });
+      }
+      return await proxyAccountRequest(request, {
+        auth, workers: this.#accountWorkers, origin: this.#origin, kind: "serve",
       });
     }
     const mutation = request.method !== "GET" && request.method !== "HEAD";
@@ -470,14 +589,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
         message: "JSON content type is required.",
       });
     }
-    try {
-      return await this.#route(request, url, connectionId);
-    } catch (error) {
-      return jsonResponse(400, {
-        code: "invalid_request",
-        message: publicError(error),
-      });
-    }
+    return await this.#route(request, url, connectionId);
   }
 
   async #route(
@@ -490,7 +602,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
       return jsonResponse(200, this.#session(connectionId));
     }
     if (request.method === "POST" && path === "/api/workbench/v1/threads") {
-      const body = await request.json() as { agentId?: unknown };
+      const body = await readAccountJson(request) as { agentId?: unknown };
       const agentId = typeof body.agentId === "string" ? body.agentId.trim() : "";
       if (agentId === "") throw new Error("agentId is required");
       return jsonResponse(200, this.#openThread(connectionId, agentId));
@@ -499,14 +611,19 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
       /^\/api\/workbench\/v1\/conversations\/([^/]+)\/messages$/u,
     );
     if (messages !== null && request.method === "GET") {
+      const conversationId = decodeURIComponent(messages[1]!);
+      this.#requireConversation(connectionId, conversationId);
       return jsonResponse(200, {
-        messages: this.#messages(connectionId, decodeURIComponent(messages[1]!)),
+        messages: this.#messages(connectionId, conversationId),
       });
     }
     if (messages !== null && request.method === "POST") {
-      const body = await request.json() as { text?: unknown };
-      const text = typeof body.text === "string" ? body.text : "";
       const conversationId = decodeURIComponent(messages[1]!);
+      this.#requireConversation(connectionId, conversationId);
+      const body = await readAccountJson(request) as { text?: unknown };
+      const text = typeof body.text === "string" ? body.text : "";
+      // Body delivery may await while an Agent or installation is disabled.
+      this.#requireConversation(connectionId, conversationId);
       const result = await this.ingest({
         connectionId,
         conversationId,
@@ -519,13 +636,29 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
       /^\/api\/workbench\/v1\/conversations\/([^/]+)\/events$/u,
     );
     if (events !== null && request.method === "GET") {
-      return this.#sse(connectionId, decodeURIComponent(events[1]!));
+      const conversationId = decodeURIComponent(events[1]!);
+      this.#requireConversation(connectionId, conversationId);
+      return this.#sse(connectionId, conversationId, request.signal);
     }
     return jsonResponse(404, { code: "not_found", message: "Not found." });
   }
 
+  #requireConversation(connectionId: string, conversationId: string): void {
+    const registry = this.#registry;
+    const installation = registry?.findInstallation("workbench", connectionId, conversationId);
+    if (installation == null || !installation.enabled || installation.state !== "active") {
+      throw new AccountHttpError(404, "not_found", "Not found.");
+    }
+    const agent = registry!.resolveInstallationAgent(installation);
+    if (agent === null || !agent.enabled || !canFrontConversation(agent)) {
+      throw new AccountHttpError(404, "not_found", "Not found.");
+    }
+  }
+
   #session(connectionId: string): {
     connectionId: string;
+    user: null;
+    operator: true;
     agents: Array<{
       agentId: string;
       displayName: string;
@@ -537,22 +670,30 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
   } {
     const registry = this.#registry;
     if (registry === undefined) {
-      return { connectionId, agents: [] };
+      return { connectionId, user: null, operator: true, agents: [] };
     }
-    // Every Agent listed here is rendered as a thread the operator can open, and
-    // opening one binds it as a facade — see canFrontConversation.
     const agents = registry.listAgents().filter(
       (agent) => agent.enabled && canFrontConversation(agent),
     );
     return {
       connectionId,
+      user: null,
+      operator: true,
       agents: agents.map((agent) => {
         const conversationId = workbenchConversationId(agent.agentId);
-        const installation = registry.findInstallation(
+        let installation = registry.findInstallation(
           "workbench",
           connectionId,
           conversationId,
         );
+        // Disabled or detached installations must not expose stale previews.
+        if (installation !== null) {
+          try {
+            this.#requireConversation(connectionId, conversationId);
+          } catch {
+            installation = null;
+          }
+        }
         const lastMessage = installation === null
           ? null
           : this.#messages(connectionId, conversationId).at(-1) ?? null;
@@ -582,7 +723,9 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     const registry = this.#registry;
     if (registry === undefined) throw new Error("workbench registry is unavailable");
     const agent = registry.getAgent(agentId);
-    if (agent === null || !agent.enabled) throw new Error("active Agent not found");
+    if (agent === null || !agent.enabled || !canFrontConversation(agent)) {
+      throw new AccountHttpError(404, "not_found", "Not found.");
+    }
     const conversationId = workbenchConversationId(agentId);
     registry.discover({
       provider: "workbench",
@@ -634,7 +777,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
           message.direction === "assistant"
         )
         .map((message) => ({
-          messageId: message.messageId,
+          messageId: message.inboxId ?? message.messageId,
           direction: message.direction,
           actorId: message.actorId,
           actorDisplayName: message.actorDisplayName,
@@ -653,33 +796,88 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     return this.#registry.getAgent(agentId)?.displayName ?? "";
   }
 
-  #sse(connectionId: string, conversationId: string): Response {
+  #sse(
+    connectionId: string,
+    conversationId: string,
+    signal: AbortSignal,
+  ): Response {
     const encoder = new TextEncoder();
+    const encodeEvent = (event: WorkbenchPushEvent) =>
+      encoder.encode(`event: workbench\ndata: ${JSON.stringify(event)}\n\n`);
+    const snapshot = encodeEvent({
+      type: "snapshot",
+      conversationId,
+      messages: this.#messages(connectionId, conversationId),
+    });
+    const connected = encoder.encode(": connected\n\n");
+    // Preserve complete startup history, but match the gateway's 16 MiB cap.
+    const startupBytes = snapshot.byteLength + connected.byteLength;
+    const maxQueueBytes = 16 * 1024 * 1024;
+    if (startupBytes > maxQueueBytes) {
+      return jsonResponse(413, {
+        code: "snapshot_too_large",
+        message: "Workbench history exceeds the 16 MiB stream limit.",
+      });
+    }
+    const queueBudget = Math.max(256 * 1024, startupBytes);
     let unsubscribe: (() => void) | null = null;
     let heartbeat: ReturnType<typeof setInterval> | null = null;
+    let closed = false;
+    let close = () => {};
+    const abort = () => close();
+    const cleanup = () => {
+      closed = true;
+      unsubscribe?.();
+      unsubscribe = null;
+      if (heartbeat !== null) clearInterval(heartbeat);
+      heartbeat = null;
+      signal.removeEventListener("abort", abort);
+    };
     const stream = new ReadableStream<Uint8Array>({
       start: (controller) => {
-        const send = (event: WorkbenchPushEvent) => {
-          controller.enqueue(
-            encoder.encode(`event: workbench\ndata: ${JSON.stringify(event)}\n\n`),
-          );
+        close = () => {
+          if (closed) return;
+          cleanup();
+          try { controller.close(); } catch { /* Already cancelled by the client. */ }
         };
+        const allowed = () => {
+          if (closed) return false;
+          try {
+            this.#active(connectionId);
+            this.#requireConversation(connectionId, conversationId);
+            return true;
+          } catch {
+            close();
+            return false;
+          }
+        };
+        const enqueue = (frame: Uint8Array) => {
+          if (!allowed()) return;
+          // A stalled leaf must stop retaining cumulative updates. Drain the
+          // admitted frames, then let the client's history/reconnect path recover.
+          if (frame.byteLength > (controller.desiredSize ?? 0)) {
+            close();
+            return;
+          }
+          try { controller.enqueue(frame); } catch { close(); }
+        };
+        const send = (event: WorkbenchPushEvent) => {
+          enqueue(encodeEvent(event));
+        };
+        signal.addEventListener("abort", abort, { once: true });
+        if (signal.aborted) close();
+        if (!allowed()) return;
         unsubscribe = this.hub.subscribe(conversationId, send);
-        send({
-          type: "snapshot",
-          conversationId,
-          messages: this.#messages(connectionId, conversationId),
-        });
-        heartbeat = setInterval(() => {
-          controller.enqueue(encoder.encode(`: ping\n\n`));
-        }, 5_000);
+        enqueue(snapshot);
+        if (closed) return;
+        heartbeat = setInterval(() => enqueue(encoder.encode(": ping\n\n")), 5_000);
         heartbeat.unref?.();
-        controller.enqueue(encoder.encode(`: connected\n\n`));
+        enqueue(connected);
       },
-      cancel: () => {
-        unsubscribe?.();
-        if (heartbeat !== null) clearInterval(heartbeat);
-      },
+      cancel: cleanup,
+    }, {
+      highWaterMark: queueBudget,
+      size: (chunk) => chunk!.byteLength,
     });
     return new Response(stream, {
       headers: {

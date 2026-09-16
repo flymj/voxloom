@@ -14,7 +14,10 @@ import {
   type RuntimeRunOptions,
   type RuntimeRunResult,
 } from "../runtime/runtime-host.ts";
-import type { UnifiedIntakePort } from "../intake/intake-model.ts";
+import type {
+  RuntimeImageAttachment,
+  UnifiedIntakePort,
+} from "../intake/intake-model.ts";
 import {
   type CodingTaskScheduleRecord,
   type InboxRecord,
@@ -22,6 +25,8 @@ import {
   type Registry,
 } from "../storage/registry.ts";
 import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
+import type { WorkspaceStore } from "../workspaces/workspace-store.ts";
+import { readInboundImages, storeInboundImages, validateInboundImages } from "../media/inbound-image-store.ts";
 import {
   WorkspaceKnowledgeContext,
   type KnowledgeContextPort,
@@ -75,6 +80,8 @@ const DIRECT_UNAVAILABLE_HINT =
   "暂时还没有为这个会话安排助手，请稍后再试，或请管理员先配置默认 Agent。";
 const STREAMING_SETUP_HINT =
   "流式回复暂时还没有配置好，请管理员检查此通道的 AI 卡片模板设置。";
+const MEDIA_UNAVAILABLE_HINT =
+  "图片暂时无法读取（下载凭证可能已过期），请稍后重发，或补充文字描述。";
 const SETUP_HINT_WINDOW_MS = 24 * 60 * 60 * 1_000;
 const DEFAULT_POLL_MS = 250;
 const DEFAULT_DISPATCH_CONCURRENCY = 1;
@@ -482,7 +489,10 @@ export class Dispatcher {
           seenAt: event.receivedAt,
         });
       } else if (event.conversationKind === "direct") {
-        if (event.messageType === "unsupported" || event.text.trim() === "") {
+        if (
+          event.messageType === "unsupported" ||
+          (event.text.trim() === "" && (event.attachments ?? []).length === 0)
+        ) {
           this.#registry.discover({
             provider: event.provider,
             connectionId: event.connectionId,
@@ -547,7 +557,7 @@ export class Dispatcher {
         recordedAt: now,
         expectsReply:
           event.messageType !== "unsupported" &&
-          event.text.trim() !== "" &&
+          (event.text.trim() !== "" || (event.attachments ?? []).length > 0) &&
           (event.conversationKind === "direct" ||
             event.mentioned ||
             installation.replyMode !== "mention_only"),
@@ -647,11 +657,18 @@ export class Dispatcher {
       if (
         blockedNonMention ||
         event.messageType === "unsupported" ||
-        event.text.trim() === ""
+        (event.text.trim() === "" && (event.attachments ?? []).length === 0)
       ) {
         this.#registry.completeInbox(inbox.inboxId);
         return;
       }
+
+      const inboundAttachments = await this.#resolveInboundAttachments({
+        inbox,
+        workspace,
+        now,
+      });
+      if (inboundAttachments === null) return;
 
       const connection = this.#registry.getConnection(event.connectionId);
       if (connection === null || !connection.enabled) {
@@ -692,6 +709,9 @@ export class Dispatcher {
           agent,
           workspace,
           now,
+          ...(inboundAttachments.length === 0
+            ? {}
+            : { attachments: inboundAttachments }),
           ...(workspace === undefined
             ? {}
             : {
@@ -950,6 +970,9 @@ export class Dispatcher {
               ],
             modelId: agent.modelId,
             message: event.text,
+            ...(inboundAttachments.length === 0
+              ? {}
+              : { attachments: inboundAttachments }),
             knowloomKbs: agent.knowloomKbs,
             webAccessEnabled: installation.webAccessEnabled,
           },
@@ -1431,6 +1454,59 @@ export class Dispatcher {
       displayName: agent.displayName,
       text: publicText,
     });
+  }
+
+  async #resolveInboundAttachments(input: {
+    inbox: InboxRecord;
+    workspace: WorkspaceStore | undefined;
+    now: number;
+  }): Promise<readonly RuntimeImageAttachment[] | null> {
+    const event = input.inbox.event;
+    const attachments = event.attachments ?? [];
+    if (attachments.length === 0) return [];
+    const saved = input.workspace === undefined
+      ? null
+      : readInboundImages(input.workspace.paths.root, input.inbox.inboxId);
+    if (saved !== null) return saved;
+    const fetchMedia = this.#channels.fetchInboundMedia;
+    const resolved: RuntimeImageAttachment[] = [];
+    let unavailable = fetchMedia === undefined;
+    if (fetchMedia !== undefined) {
+      for (const attachment of attachments) {
+        try {
+          const media = await fetchMedia.call(this.#channels, {
+            connectionId: event.connectionId,
+            downloadCode: attachment.downloadCode,
+          });
+          resolved.push({
+            mime: media.mime,
+            filename: attachment.filename === ""
+              ? `image-${resolved.length + 1}`
+              : attachment.filename,
+            dataBase64: Buffer.from(media.bytes).toString("base64"),
+          });
+          validateInboundImages(resolved);
+        } catch {
+          unavailable = true;
+          break;
+        }
+      }
+    }
+    if (!unavailable) {
+      return input.workspace === undefined
+        ? resolved
+        : storeInboundImages(input.workspace.paths.root, input.inbox.inboxId, resolved);
+    }
+    // Pure-image events contain display markers, not user-authored text.
+    if (event.messageType !== "image" && event.text.trim() !== "") {
+      return input.workspace === undefined
+        ? []
+        : storeInboundImages(input.workspace.paths.root, input.inbox.inboxId, []);
+    }
+    this.#enqueuePlain(input.inbox, MEDIA_UNAVAILABLE_HINT, input.now);
+    input.workspace?.markInboundMessageReplied(input.inbox.inboxId);
+    this.#registry.completeInbox(input.inbox.inboxId);
+    return null;
   }
 
   #enqueuePlain(inbox: InboxRecord, text: string, now: number): void {

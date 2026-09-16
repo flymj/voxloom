@@ -13,6 +13,7 @@ import type {
   ChannelCapabilities,
   ChannelHealth,
   FinalizedSend,
+  InboundMedia,
   MessageTarget,
   SendReceipt,
   StreamStart,
@@ -34,6 +35,10 @@ import {
   fetchDingTalkAccessToken,
   type DingTalkAccessTokenInput,
 } from "./ipv4-transport.ts";
+import {
+  fetchDingTalkMessageFile,
+  type MessageFileFetcher,
+} from "./media.ts";
 import { normalizeDingTalkCallback } from "./payload.ts";
 import { normalizeDingTalkFeedback } from "./payload.ts";
 
@@ -86,6 +91,7 @@ export interface DingTalkAdapterOptions {
   // (see ipv4-transport.ts); the stream SDK token endpoint is legacy and
   // cannot be pinned.
   accessTokenFetcher?: AccessTokenFetcher;
+  messageFileFetcher?: MessageFileFetcher;
   now?: () => number;
   onHealth?: HealthSink;
   /** Enable only after the configured template has been published and verified. */
@@ -129,6 +135,7 @@ export class DingTalkAdapter implements ChannelAdapter {
   readonly #openApi: DingTalkOpenApiPort;
   readonly #clientFactory: DingTalkClientFactory;
   readonly #accessTokenFetcher: AccessTokenFetcher;
+  readonly #messageFileFetcher: MessageFileFetcher;
   readonly #now: () => number;
   readonly #onHealth: HealthSink | undefined;
   readonly #finalizedCardsEnabled: boolean;
@@ -146,6 +153,7 @@ export class DingTalkAdapter implements ChannelAdapter {
     this.#openApi = options.openApi ?? new DingTalkOpenApi();
     this.#clientFactory = options.clientFactory ?? defaultClientFactory;
     this.#accessTokenFetcher = options.accessTokenFetcher ?? fetchDingTalkAccessToken;
+    this.#messageFileFetcher = options.messageFileFetcher ?? fetchDingTalkMessageFile;
     this.#now = options.now ?? Date.now;
     this.#onHealth = options.onHealth;
     this.#finalizedCardsEnabled = options.finalizedCardsEnabled ?? false;
@@ -240,6 +248,29 @@ export class DingTalkAdapter implements ChannelAdapter {
         updatedAt: this.#now(),
       }
     );
+  }
+
+  async fetchInboundMedia(input: {
+    connectionId: string;
+    downloadCode: string;
+  }): Promise<InboundMedia> {
+    const download = this.#openApi.downloadMessageFile;
+    if (download === undefined) {
+      throw new Error("dingtalk openapi downloadMessageFile is unavailable");
+    }
+    const state = this.#activeState(input.connectionId);
+    const accessToken = await this.#accessToken(input.connectionId, state);
+    let url: string;
+    try {
+      url = await download.call(this.#openApi, {
+        accessToken,
+        robotCode: state.connection.robotCode,
+        downloadCode: input.downloadCode,
+      });
+    } catch (error) {
+      throw new Error(this.#redactError(error, state, [accessToken]));
+    }
+    return this.#messageFileFetcher(url);
   }
 
   capabilities(connectionId: string): ChannelCapabilities {

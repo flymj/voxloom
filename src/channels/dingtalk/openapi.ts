@@ -86,6 +86,11 @@ export interface DingTalkOpenApiPort {
   createStream(input: DingTalkStreamCreate): Promise<void>;
   updateStream(input: DingTalkStreamUpdate): Promise<void>;
   sendFinalizedCard(input: DingTalkFinalizedCardSend): Promise<string>;
+  downloadMessageFile?(input: {
+    accessToken: string;
+    robotCode: string;
+    downloadCode: string;
+  }): Promise<string>;
 }
 
 export class DingTalkDeliveryError extends Error {
@@ -489,6 +494,35 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
       );
     }
     return input.responseId;
+  }
+
+  async downloadMessageFile(input: {
+    accessToken: string;
+    robotCode: string;
+    downloadCode: string;
+  }): Promise<string> {
+    const response = await this.#post(
+      "/v1.0/robot/messageFiles/download",
+      input.accessToken,
+      {
+        robotCode: input.robotCode,
+        downloadCode: input.downloadCode,
+      },
+    );
+    const raw = String(response.payload.downloadUrl ?? "").trim();
+    if (response.status !== 200 || raw === "") {
+      throw new Error(describeFailure("DingTalk message file download", response));
+    }
+    let url: URL;
+    try {
+      url = new URL(raw);
+    } catch {
+      throw new Error("DingTalk message file download returned an invalid URL");
+    }
+    if (url.protocol !== "https:") {
+      throw new Error("DingTalk message file download must be an HTTPS URL");
+    }
+    return url.toString();
   }
 }
 

@@ -249,6 +249,43 @@ describe("Aerie execution lease", () => {
 });
 
 describe("Aerie coding Runtime adapter", () => {
+  test("transfers image bytes as structured stdin without putting them in the prompt or argv", async () => {
+    const process = new ScriptedProcess([
+      [sessionRecord("request_approval")],
+      [acceptedRecord(), terminalRecord()],
+    ]);
+    const runtime = new AerieCodingRuntime({ process, dataIdentity: "identity-1", dataDir: "/aerie-data" });
+    let startedRun = "";
+    await runtime.runCodingTask(input({
+      message: "inspect this screenshot",
+      attachments: [{ mime: "image/png", filename: "screen.png", dataBase64: "cGl4ZWxz" }],
+      onStarted: async (started: { runtimeRunId: string }) => { startedRun = started.runtimeRunId; },
+    }) as never);
+
+    const command = process.calls[1]!;
+    expect(command.args).toContain("--input-format");
+    expect(command.args[command.args.indexOf("--input-format") + 1]).toBe("json");
+    const payload = JSON.parse(command.stdin);
+    expect(payload.attachments).toEqual([
+      { kind: "image", mime: "image/png", filename: "screen.png", data: "cGl4ZWxz" },
+    ]);
+    expect(payload.message).toContain("inspect this screenshot");
+    expect(payload.message).not.toContain("cGl4ZWxz");
+    expect(command.args.join(" ")).not.toContain("cGl4ZWxz");
+    expect(startedRun).toBe("run-1");
+  });
+
+  test("resumes an accepted image run without submitting its attachments again", async () => {
+    const process = new ScriptedProcess([[{ ...terminalRecord(), command: "resume" }]]);
+    const runtime = new AerieCodingRuntime({ process, dataIdentity: "identity-1", dataDir: "/aerie-data" });
+    await runtime.runCodingTask(input({
+      existingSessionId: "session-1", existingRunId: "run-1",
+      attachments: [{ mime: "image/png", filename: "screen.png", dataBase64: "cGl4ZWxz" }],
+    }) as never);
+    expect(process.calls[0]?.args).toEqual(["resume", "run-1", "--jsonl", "--no-tui"]);
+    expect(process.calls[0]?.stdin).toBe("");
+  });
+
   test("rejects a frozen TaskSpec whose authority digest changed", async () => {
     const process = new ScriptedProcess([]);
     const runtime = new AerieCodingRuntime({

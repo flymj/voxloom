@@ -8,7 +8,10 @@ import {
   type ConversationInstallation,
   type Provider,
 } from "../domain.ts";
+import { join } from "node:path";
 import type { VoxLoomPaths } from "../config/paths.ts";
+import { assertAccountResourcePath } from "../accounts/tenant-layout.ts";
+import { readAccountIntegrationSettings, writeAccountIntegrationSettings, type AccountIntegrationSettingsDTO, type AccountIntegrationSettingsPatch } from "../config/account-integrations.ts";
 import type { QcaReadinessReport } from "../qca/readiness.ts";
 import {
   readSettings,
@@ -891,6 +894,10 @@ export class AdminService {
     );
   }
 
+  accountWorkspaceRoot(): { rootPath: string } {
+    return { rootPath: join(this.#requirePaths().root, "projects") };
+  }
+
   listCodingWorkspaces(): CodingWorkspaceDefinition[] {
     return this.#registry.listCodingWorkspaces();
   }
@@ -904,7 +911,7 @@ export class AdminService {
     displayName: string;
     rootPath: string;
   }): CodingWorkspaceDefinition {
-    return this.#registry.createCodingWorkspace(input);
+    return this.#registry.createCodingWorkspace({ ...input, rootPath: this.#resourcePath(input.rootPath) });
   }
 
   setCodingWorkspaceEnabled(
@@ -1126,7 +1133,7 @@ export class AdminService {
     const installation = this.#activeInstallation(input.installationId);
     const imported = new KnowledgeImportService(
       this.#workspaces.open(installation),
-    ).import({ releaseDir: input.releaseDir, label: input.label });
+    ).import({ releaseDir: this.#resourcePath(input.releaseDir), label: input.label });
     const { bundlePath: _bundlePath, releasePath: _releasePath, ...record } =
       imported;
     return record;
@@ -1453,6 +1460,14 @@ export class AdminService {
   // -------------------------------------------------------------------
   // KnowLoom knowledge source (system catalog + MCP query capability).
 
+  integrations(): AccountIntegrationSettingsDTO {
+    return readAccountIntegrationSettings(this.#requirePaths());
+  }
+
+  updateIntegrations(patch: AccountIntegrationSettingsPatch): AccountIntegrationSettingsDTO {
+    return writeAccountIntegrationSettings(this.#requirePaths(), patch);
+  }
+
   settings(): VoxLoomSettings {
     return readSettings(this.#requirePaths());
   }
@@ -1469,10 +1484,14 @@ export class AdminService {
   }
 
   async knowloomStatus(): Promise<KnowLoomStatus> {
+    if (this.settings().knowloomMcpUrl === "") {
+      return { endpoint: "", reachable: false, serverName: "", serverVersion: "", tools: [], detail: "尚未配置此帐号的知识库服务" };
+    }
     return await this.#knowloom().status();
   }
 
   async knowloomKbs(): Promise<KnowLoomKbList> {
+    if (this.settings().knowloomMcpUrl === "") return { markdown: "", kbs: [] };
     return await this.#knowloom().listKbs();
   }
 
@@ -1495,7 +1514,7 @@ export class AdminService {
     if (path === "" || !path.startsWith("/")) {
       throw new Error("KnowLoom KB path must be an absolute directory");
     }
-    return listKnowLoomKbReleases(path);
+    return listKnowLoomKbReleases(this.#resourcePath(path));
   }
 
   // -------------------------------------------------------------------
@@ -1593,6 +1612,11 @@ export class AdminService {
       this.#knowloomBridge = this.#knowloomBridgeFactory(endpoint);
     }
     return this.#knowloomBridge;
+  }
+
+  #resourcePath(candidate: string): string {
+    if (process.env.VOXLOOM_ACCOUNT_WORKER !== "1") return candidate;
+    return assertAccountResourcePath(this.#requirePaths(), candidate);
   }
 
   #requirePaths(): VoxLoomPaths {
