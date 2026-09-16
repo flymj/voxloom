@@ -5,6 +5,34 @@ import { InboundMediaError } from "../src/media/inbound-media-error.ts";
 
 const input = { accessToken: "secret-token", robotCode: "robot", downloadCode: "secret-code" };
 
+test("DingTalk HTTP OSS media links upgrade to HTTPS without changing signed path or query", async () => {
+  const raw = "http://wukong-file-im-zjk.oss-cn-zhangjiakou.aliyuncs.com/image%2Fname.jpg?Signature=a%2Fb%2Bc%3D&Expires=123&x=first&x=second";
+  const api = new DingTalkOpenApi(async () => ({ status: 200, text: async () => JSON.stringify({ downloadUrl: raw }) }));
+  expect(await api.downloadMessageFile(input)).toBe(raw.replace("http:", "https:"));
+});
+
+test("a default HTTP port on an OSS media link upgrades to the default HTTPS port", async () => {
+  const api = new DingTalkOpenApi(async () => ({ status: 200, text: async () => JSON.stringify({
+    downloadUrl: "http://wukong-file-im-zjk.oss-cn-zhangjiakou.aliyuncs.com:80/image.jpg?Signature=a%2Bb%3D",
+  }) }));
+  expect(await api.downloadMessageFile(input)).toBe("https://wukong-file-im-zjk.oss-cn-zhangjiakou.aliyuncs.com/image.jpg?Signature=a%2Bb%3D");
+});
+
+test("HTTP media upgrade rejects non-public-OSS hosts, credentials, nondefault ports and other schemes", async () => {
+  for (const raw of [
+    "http://files.example/image.jpg",
+    "http://bucket.oss-cn-hangzhou-internal.aliyuncs.com/image.jpg",
+    "http://bucket.oss-cn-hangzhou.aliyuncs.com.evil.example/image.jpg",
+    "http://user:secret@bucket.oss-cn-hangzhou.aliyuncs.com/image.jpg",
+    "http://bucket.oss-cn-hangzhou.aliyuncs.com:8080/image.jpg",
+    "ftp://bucket.oss-cn-hangzhou.aliyuncs.com/image.jpg",
+    "file:///tmp/image.jpg",
+  ]) {
+    const api = new DingTalkOpenApi(async () => ({ status: 200, text: async () => JSON.stringify({ downloadUrl: raw }) }));
+    await expect(api.downloadMessageFile(input)).rejects.toMatchObject({ stage: "download_url", reason: "invalid_response" });
+  }
+});
+
 test("message file URL exchange retries transient server errors with bounded backoff", async () => {
   let requests = 0;
   const delays: number[] = [];

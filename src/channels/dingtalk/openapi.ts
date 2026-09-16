@@ -12,6 +12,14 @@ import {
 // six calls are plain JSON-over-HTTPS, so we call them directly and keep the
 // same request/response shapes the SDK uses.
 const OPENAPI_BASE = "https://api.dingtalk.com";
+const OSS_REGIONAL_BUCKET_HOST = /^([a-z0-9][a-z0-9-]{1,61}[a-z0-9])\.oss-([a-z0-9]+(?:-[a-z0-9]+)+)\.aliyuncs\.com$/iu;
+
+function canUpgradeOssMediaUrl(url: URL): boolean {
+  const endpoint = OSS_REGIONAL_BUCKET_HOST.exec(url.hostname);
+  return url.protocol === "http:" && endpoint !== null &&
+    !endpoint[2]!.endsWith("-internal") &&
+    url.port === "" && url.username === "" && url.password === "";
+}
 
 export interface ProactiveGroupSend {
   accessToken: string;
@@ -548,6 +556,10 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
     } catch {
       throw new InboundMediaError({ stage: "download_url", reason: "invalid_response" });
     }
+    // DingTalk returns HTTP signed OSS URLs even when HTTPS is available.
+    // OSS signatures do not include the scheme. Preserve path/query and never
+    // fall back to plaintext if the HTTPS request fails.
+    if (canUpgradeOssMediaUrl(url)) url.protocol = "https:";
     if (url.protocol !== "https:") {
       throw new InboundMediaError({ stage: "download_url", reason: "invalid_response" });
     }
