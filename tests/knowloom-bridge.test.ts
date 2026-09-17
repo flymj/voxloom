@@ -223,3 +223,14 @@ test("lists importable releases under a kb workspace builds directory", () => {
   expect(releases[0]!.releaseDir).toBe(newer);
   expect(listKnowLoomKbReleases(join(root, "missing"))).toEqual([]);
 });
+
+test("sends a bearer token when authorization is configured", async () => {
+  const server = fakeMcpServer();
+  const bridge = new KnowLoomBridge({
+    endpoint: "http://127.0.0.1:8100/mcp/",
+    authorization: "tenant-secret-token-value-32chars!",
+    fetchFn: server.fetchFn,
+  });
+  await bridge.listKbs();
+  expect(server.calls[0]!.headers.authorization).toBe("Bearer tenant-secret-token-value-32chars!");
+});

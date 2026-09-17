@@ -221,6 +221,21 @@ test("skips a second probe when the same connected or recently failed record exi
   })).toBe("unchanged");
 });
 
+test("redacts credentials before truncating a failed discovery error", async () => {
+  const root = mkdtempSync(join(tmpdir(), "voxloom-knowloom-redaction-"));
+  roots.push(root);
+  const token = "secret_bearer_value_".repeat(3);
+  await persistAerieKnowloomMcp({
+    dataDir: root, repositoryId: "repo_a", url: "http://127.0.0.1:1/mcp/",
+    authorization: token,
+    listTools: async () => { throw new Error("x".repeat(1_990) + token); },
+  });
+  const payload = JSON.parse(readFileSync(join(root, "coding", "mcp-integrations.json"), "utf8"));
+  const error = payload.repositories.repo_a.servers.knowloom.error;
+  expect(error).not.toContain("secret_");
+  expect(error).toContain("[redacted]");
+});
+
 test("reuses a failed probe only inside the reuse window", () => {
   expect(shouldReuseKnowloomProbe({
     previous: { url: "http://127.0.0.1:8100/mcp/", status: "failed", probed_at: 100 },

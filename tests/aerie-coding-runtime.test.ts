@@ -14,6 +14,7 @@ import type {
   AerieProcessResult,
 } from "../src/aerie/process-port.ts";
 import type { AerieCliRecord, AerieRunTerminal } from "../src/aerie/cli-protocol.ts";
+import { authenticatedKnowLoom } from "./fixtures/knowloom-mcp.ts";
 
 function sessionRecord(
   approvalMode: "request_approval" | "full_access" = "full_access",
@@ -395,6 +396,7 @@ describe("Aerie coding Runtime adapter", () => {
   });
 
   test("injects KnowLoom instructions and persists MCP for a bound repository", async () => {
+    const mcp = authenticatedKnowLoom();
     const root = mkdtempSync(join(tmpdir(), "voxloom-aerie-knowloom-"));
     const repositoryRoot = join(root, "repo");
     const dataDir = join(root, "aerie-data");
@@ -407,7 +409,7 @@ describe("Aerie coding Runtime adapter", () => {
       process,
       dataIdentity: "identity-1",
       dataDir,
-      knowloomMcpUrl: () => "http://127.0.0.1:1/mcp/",
+      knowloomConnection: () => ({ url: mcp.url, token: mcp.token() }),
     });
     try {
       await runtime.runCodingTask(input({
@@ -417,6 +419,7 @@ describe("Aerie coding Runtime adapter", () => {
       expect(process.calls[1]?.stdin).toContain("KNOWLOOM");
       expect(process.calls[1]?.stdin).toContain("kb_9b2a4a05629b4261a31eafce396d7af5");
       expect(process.calls[1]?.stdin).toContain("Do not wait for Plan approval");
+      expect(process.calls[1]?.stdin).not.toContain(mcp.token());
       expect(existsSync(join(dataDir, "coding", "mcp-integrations.json"))).toBe(true);
       const payload = JSON.parse(
         readFileSync(join(dataDir, "coding", "mcp-integrations.json"), "utf8"),
@@ -424,9 +427,12 @@ describe("Aerie coding Runtime adapter", () => {
       const servers = Object.values(payload.repositories)[0]?.servers;
       expect(servers?.knowloom).toMatchObject({
         id: "knowloom",
-        url: "http://127.0.0.1:1/mcp/",
+        url: mcp.url,
+        headers: { Authorization: `Bearer ${mcp.token()}` },
+        status: "connected",
       });
     } finally {
+      await mcp.close();
       rmSync(root, { recursive: true, force: true });
     }
   });

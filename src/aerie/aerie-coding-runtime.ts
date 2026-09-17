@@ -16,6 +16,7 @@ import type { AerieCliRecord, AerieRunTerminal } from "./cli-protocol.ts";
 import { AerieExecutionLease } from "./execution-lease.ts";
 import type { AerieProcessInput, AerieProcessPort, AerieProcessResult } from "./process-port.ts";
 import { canonicalDigest } from "../coding/canonical-digest.ts";
+import type { KnowLoomResolvedEndpoint } from "../knowledge/endpoint.ts";
 
 const DEFAULT_TIMEOUT_MS = 30 * 60 * 1_000;
 const TERMINAL_GRACE_MS = 10_000;
@@ -64,6 +65,7 @@ export interface AerieCodingRuntimeOptions {
   lease?: AerieExecutionLease;
   timeoutMs?: number;
   knowloomMcpUrl?: () => string;
+  knowloomConnection?: () => KnowLoomResolvedEndpoint;
 }
 
 function taskPrompt(input: CodingRuntimeTaskInput): string {
@@ -200,6 +202,7 @@ export class AerieCodingRuntime implements CodingRuntimePort {
   readonly #lease: AerieExecutionLease;
   readonly #timeoutMs: number;
   readonly #knowloomMcpUrl: (() => string) | undefined;
+  readonly #knowloomConnection: (() => KnowLoomResolvedEndpoint) | undefined;
   readonly #activeRuns = new Map<string, AbortController>();
 
   constructor(options: AerieCodingRuntimeOptions) {
@@ -209,6 +212,7 @@ export class AerieCodingRuntime implements CodingRuntimePort {
     this.#lease = options.lease ?? new AerieExecutionLease();
     this.#timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.#knowloomMcpUrl = options.knowloomMcpUrl;
+    this.#knowloomConnection = options.knowloomConnection;
   }
 
   async runCodingTask(input: CodingRuntimeTaskInput): Promise<CodingRuntimeTaskResult> {
@@ -567,13 +571,14 @@ export class AerieCodingRuntime implements CodingRuntimePort {
   }
 
   async #ensureKnowloomMcp(repositoryRoot: string): Promise<void> {
-    const url = this.#knowloomMcpUrl?.().trim() ?? "";
-    if (url === "") return;
+    if (this.#knowloomConnection === undefined && this.#knowloomMcpUrl === undefined) return;
+    const { url, token } = this.#knowloomConnection?.() ?? { url: this.#knowloomMcpUrl?.().trim() ?? "", token: null };
     try {
       const outcome = await persistAerieKnowloomMcp({
         dataDir: this.#dataDir,
         repositoryId: aerieRepositoryId(realpathSync(repositoryRoot)),
         url,
+        authorization: token,
       });
       if (outcome === "failed") {
         warnKnowloomMcp("Aerie MCP persist recorded a failed probe");
@@ -581,7 +586,7 @@ export class AerieCodingRuntime implements CodingRuntimePort {
     } catch (error) {
       warnKnowloomMcp(
         "Aerie MCP persist failed",
-        error instanceof Error ? error.message : String(error),
+        "Transport configuration unavailable",
       );
     }
   }

@@ -18,6 +18,7 @@ import {
   shouldReuseKnowloomProbe,
   warnKnowloomMcp,
 } from "../knowledge/knowloom-runtime.ts";
+import type { KnowLoomResolvedEndpoint } from "../knowledge/endpoint.ts";
 import {
   appendWebAccessInstruction,
   warnWebAccessMcp,
@@ -241,6 +242,7 @@ export interface RuntimeHostOptions {
   sessionStore: RuntimeSessionStore;
   modelGateway?: llmGateway.ModelGateway;
   knowloomMcpUrl?: () => string;
+  knowloomConnection?: () => KnowLoomResolvedEndpoint;
   webAccess?: () => WebAccessBinding | null;
 }
 
@@ -445,6 +447,7 @@ export class RuntimeHost implements CodingRuntimePort {
   readonly #paths: VoxLoomPaths;
   readonly #sessionStore: RuntimeSessionStore;
   readonly #knowloomMcpUrl: (() => string) | undefined;
+  readonly #knowloomConnection: (() => KnowLoomResolvedEndpoint) | undefined;
   readonly #knowloomMcpState = new Map<string, Record<string, unknown>>();
   readonly #webAccess: (() => WebAccessBinding | null) | undefined;
   readonly #webAccessMcpState = new Map<
@@ -463,6 +466,7 @@ export class RuntimeHost implements CodingRuntimePort {
     this.#paths = options.paths;
     this.#sessionStore = options.sessionStore;
     this.#knowloomMcpUrl = options.knowloomMcpUrl;
+    this.#knowloomConnection = options.knowloomConnection;
     this.#webAccess = options.webAccess;
     this.#previousPackRoots = previousPackRoots;
   }
@@ -972,32 +976,40 @@ export class RuntimeHost implements CodingRuntimePort {
   }
 
   async #ensureKnowloomMcp(repositoryId: string): Promise<void> {
-    const url = this.#knowloomMcpUrl?.().trim() ?? "";
-    if (url === "") return;
+    if (this.#knowloomConnection === undefined && this.#knowloomMcpUrl === undefined) return;
+    const { url, token } = this.#knowloomConnection?.() ?? { url: this.#knowloomMcpUrl?.().trim() ?? "", token: null };
+    const previous = this.#knowloomMcpState.get(repositoryId);
+    if (url === "" && previous?.status === "disabled") return;
     if (shouldReuseKnowloomProbe({
-      previous: this.#knowloomMcpState.get(repositoryId),
+      previous,
       url,
+      authorization: token,
     })) {
       return;
     }
     try {
-      await this.#dispatchResult("runtime.coding.upsert_mcp", {
+      const result = await this.#dispatchResult("runtime.coding.upsert_mcp", {
         repository_id: repositoryId,
         name: "knowloom",
-        config: knowloomMcpServerConfig(url),
+        config: url === ""
+          ? { ...knowloomMcpServerConfig("http://127.0.0.1:1/mcp/"), enabled: false }
+          : knowloomMcpServerConfig(url, token),
       });
+      const statuses = record(result.status, "MCP status");
+      const status = record(statuses.knowloom, "KnowLoom status").status;
       this.#knowloomMcpState.set(repositoryId, {
         url,
-        status: "connected",
-        tools: [{ name: "knowloom" }],
+        status,
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        tools: status === "connected" ? [{ name: "knowloom" }] : [],
         probed_at: Date.now(),
       });
     } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
-      warnKnowloomMcp("runtime.coding.upsert_mcp failed", detail);
+      warnKnowloomMcp("runtime.coding.upsert_mcp failed");
       this.#knowloomMcpState.set(repositoryId, {
         url,
         status: "failed",
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
         probed_at: Date.now(),
       });
     }

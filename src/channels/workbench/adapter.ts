@@ -5,6 +5,8 @@ import { AccountHttp, AccountHttpError, readAccountJson } from "../../accounts/h
 import { AccountError } from "../../accounts/store.ts";
 import { proxyAccountRequest } from "../../accounts/gateway.ts";
 import { AccountWorkerManager, type AccountWorkerPool } from "../../accounts/worker-manager.ts";
+import { prepareAccountTenant } from "../../accounts/tenant-layout.ts";
+import { KnowLoomTenantReconciler } from "../../knowledge/tenant-reconciler.ts";
 import type { VoxLoomPaths } from "../../config/paths.ts";
 import type {
   AcceptFeedback,
@@ -185,6 +187,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
   readonly #providedAccountWorkers: AccountWorkerPool | undefined;
   #accountWorkers: AccountWorkerPool | null = null;
   #accountReconcile: Promise<void> | null = null;
+  #knowledgeReconciler: KnowLoomTenantReconciler | null = null;
   #accountTimer: ReturnType<typeof setInterval> | null = null;
   #closingWorkers: Promise<void> | null = null;
   readonly hub = new WorkbenchHub();
@@ -261,9 +264,11 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     }
     if (this.#accountTimer !== null) clearInterval(this.#accountTimer);
     this.#accountTimer = null;
+    const closingKnowledge = this.#knowledgeReconciler?.close();
+    this.#knowledgeReconciler = null;
     const workers = this.#accountWorkers;
     this.#accountWorkers = null;
-    if (workers === null) return this.#closingWorkers ?? Promise.resolve();
+    if (workers === null) return Promise.all([this.#closingWorkers, closingKnowledge]).then(() => {});
     // Close immediately, even if reconcile is still awaiting worker readiness.
     // The manager cancels its own children; a broken pool cannot block shutdown.
     const reconciling = this.#accountReconcile;
@@ -271,6 +276,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     let timer: ReturnType<typeof setTimeout> | undefined;
     const pending = Promise.all([
       reconciling,
+      closingKnowledge,
       Promise.resolve().then(() => workers.close()),
     ]).then(() => {}, () => {});
     const closing = Promise.race([
@@ -289,8 +295,11 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
 
   #reconcileAccounts(workers: AccountWorkerPool): Promise<void> {
     if (this.#accountWorkers !== workers) return Promise.resolve();
+    void this.#knowledgeReconciler?.reconcile();
     if (this.#accountReconcile !== null) return this.#accountReconcile;
-    const pending = Promise.resolve().then(() => workers.reconcile()).catch(() => {
+    const pending = Promise.resolve().then(async () => {
+      if (this.#accountWorkers === workers) await workers.reconcile();
+    }).catch(() => {
       // A failed account resumes on the next cadence; no private diagnostics
       // or credentials belong in the root workbench health response.
     }).finally(() => {
@@ -511,9 +520,18 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     if (this.#accountWorker) this.#workerPort = server.port!;
     this.#origin = publicOrigin ??
       `http://${hostname.includes(":") ? `[${hostname}]` : hostname}:${server.port}`;
+    const knowledge = this.#accountWorker || this.#paths === undefined || this.#registry === undefined
+      ? null : new KnowLoomTenantReconciler(this.#paths, this.#registry.accounts());
+    this.#knowledgeReconciler = knowledge;
     this.#accountHttp = this.#accountWorker || this.#registry === undefined
       ? null
-      : new AccountHttp(this.#registry.accounts(), this.#origin);
+      : new AccountHttp(this.#registry.accounts(), this.#origin, {
+        afterRegister: (userId) => {
+          if (this.#paths === undefined || this.#knowledgeReconciler !== knowledge) return;
+          prepareAccountTenant(this.#paths, userId);
+          return knowledge?.reconcile();
+        },
+      });
     this.#openUrl = `${this.#origin}/#token=${encodeURIComponent(apiToken)}`;
     if (!this.#accountWorker) {
       const workers = this.#providedAccountWorkers ??

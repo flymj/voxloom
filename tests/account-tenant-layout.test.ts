@@ -164,6 +164,7 @@ test("whitelists the worker environment and ignores inherited path and secret ov
     "VOXLOOM_DATA_DIR", "VOXLOOM_CODING_EXECUTOR", "VOXLOOM_AERIE_DATA_DIR", "VOXLOOM_AERIE_BINARY",
     "VOXLOOM_QCA_ENDPOINT", "AERIE_DATA_DIR", "AERIE_RECORDING_DIR", "VOXLOOM_RECORDING_DIR",
     "VOXLOOM_ACCOUNT_TOKEN", "VOXLOOM_PLATFORM_ROOT", "VOXLOOM_ACCOUNT_WORKER", "VOXLOOM_ACCOUNT_ID",
+    "VOXLOOM_KNOWLOOM_SUPERVISE_URL", "VOXLOOM_KNOWLOOM_SUPERVISE_TOKEN", "KNOWLOOM_SUPERVISE_TOKEN",
     "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "TMPDIR", "TMP", "TEMP",
   ].map((key) => [key, `sentinel-secret-${key}`]));
   const safe = { PATH: "/usr/bin:/bin", LANG: "en_US.UTF-8", LC_ALL: "C", TZ: "UTC", SSL_CERT_FILE: "/certs/ssl.pem", NODE_EXTRA_CA_CERTS: "/certs/node.pem" };

@@ -56,6 +56,7 @@ function settingsPath(paths: VoxLoomPaths): string {
 
 function requireLoopbackHttpUrl(value: string): string {
   const normalized = value.trim();
+  if (normalized === "") return "";
   let url: URL;
   try {
     url = new URL(normalized);

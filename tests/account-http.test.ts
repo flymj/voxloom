@@ -155,3 +155,52 @@ test("session cookie parsing ignores unrelated and rejects ambiguous cookies", (
   expect(http.sessionToken(request("me", undefined, "voxloom_session=a; voxloom_session=b"))).toBeNull();
   expect(http.sessionToken(request("me", undefined, "voxloom_session=%ZZ"))).toBeNull();
 });
+
+test("successful registration notifies afterRegister with the new user id", async () => {
+  const db = new Database(":memory:");
+  db.exec("PRAGMA foreign_keys=ON");
+  db.exec(ACCOUNT_SCHEMA);
+  databases.push(db);
+  const store = new AccountStore(db);
+  const seen: string[] = [];
+  const http = new AccountHttp(store, origin, {
+    afterRegister: (userId) => { seen.push(userId); },
+  });
+  const invitation = store.createInvitation();
+  const response = await http.handle(request("register", {
+    invitationCode: invitation.code, username: "alice", password: "Alice-password-123",
+  }));
+  expect(response!.status).toBe(201);
+  expect(seen).toEqual([store.listUsers()[0]!.userId]);
+});
+
+test("registration returns its session while optional knowledge provisioning is unavailable", async () => {
+  const { store } = fixture();
+  const entered = Promise.withResolvers<void>();
+  const unavailable = Promise.withResolvers<void>();
+  const http = new AccountHttp(store, origin, {
+    afterRegister: async () => { entered.resolve(); await unavailable.promise; },
+  });
+  const response = http.handle(request("register", {
+    invitationCode: store.createInvitation().code, username: "alice", password: "Alice-password-123",
+  }));
+  await entered.promise;
+  try {
+    const result = await Promise.race([response, Bun.sleep(100).then(() => null)]);
+    expect(result?.status).toBe(201);
+    expect(result?.headers.get("set-cookie")).toContain("HttpOnly");
+  } finally {
+    unavailable.reject(new Error("supervisor unavailable"));
+    await response;
+  }
+});
+
+test("registration survives a synchronously failing knowledge hook", async () => {
+  const { store } = fixture();
+  const http = new AccountHttp(store, origin, { afterRegister: () => { throw new Error("supervisor unavailable"); } });
+  const response = await http.handle(request("register", {
+    invitationCode: store.createInvitation().code, username: "alice", password: "Alice-password-123",
+  }));
+  expect(response?.status).toBe(201);
+  expect(await response!.text()).not.toContain("supervisor unavailable");
+});

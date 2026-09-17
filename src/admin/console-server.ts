@@ -28,6 +28,8 @@ import {
 import { Registry } from "../storage/registry.ts";
 import { handleAccountAdminRequest } from "../accounts/admin-api.ts";
 import { AccountHttp } from "../accounts/http.ts";
+import { prepareAccountTenant } from "../accounts/tenant-layout.ts";
+import { KnowLoomTenantReconciler } from "../knowledge/tenant-reconciler.ts";
 import { proxyAccountRequest } from "../accounts/gateway.ts";
 import type { AccountWorkerPool } from "../accounts/worker-manager.ts";
 import { WorkspaceManager } from "../workspaces/workspace-manager.ts";
@@ -86,7 +88,7 @@ const channelSmokeSchema = z.object({
   userId: z.string().trim().min(1).max(512).nullable().default(null),
 }).strict();
 const settingsPatchSchema = z.object({
-  knowloomMcpUrl: z.string().trim().min(1).max(2_000).optional(),
+  knowloomMcpUrl: z.string().trim().max(2_000).optional(),
   codingBriefTimeoutMs: z.number().int().min(1_000).max(300_000).optional(),
   codingBriefSettlementMarginMs: z.number().int().min(0).max(60_000).optional(),
   maxConcurrentInbox: z.number().int().min(1).max(32).optional(),
@@ -299,6 +301,8 @@ export async function startAdminConsole(options: {
   let closed = false;
   let origin = "";
   let reconcileTimer: ReturnType<typeof setInterval> | null = null;
+  let workerReconcile: Promise<void> | null = null;
+  const knowledge = options.accountWorker === true ? null : new KnowLoomTenantReconciler(options.paths, registry.accounts());
   const accountContext: ConsoleAccountContext = { auth: null, workers: null, worker: options.accountWorker === true };
   try {
     if (!accountContext.worker) {
@@ -315,8 +319,24 @@ export async function startAdminConsole(options: {
     });
     origin = publicOrigin ?? `http://${hostname.includes(":") ? `[${hostname}]` : hostname}:${server.port}`;
     if (!accountContext.worker) {
-      accountContext.auth = new AccountHttp(registry.accounts(), origin);
-      const reconcile = () => { if (!closed) void accountContext.workers!.reconcile().catch(() => {}); };
+      accountContext.auth = new AccountHttp(registry.accounts(), origin, {
+        afterRegister: (userId) => {
+          if (closed) return;
+          prepareAccountTenant(options.paths, userId);
+          return knowledge?.reconcile();
+        },
+      });
+      const reconcile = () => {
+        if (closed) return;
+        void knowledge?.reconcile();
+        if (workerReconcile !== null) return;
+        const pending = Promise.resolve().then(async () => {
+          if (!closed) await accountContext.workers!.reconcile();
+        }).catch(() => {}).finally(() => {
+          if (workerReconcile === pending) workerReconcile = null;
+        });
+        workerReconcile = pending;
+      };
       reconcile();
       reconcileTimer = setInterval(reconcile, 5000);
       reconcileTimer.unref?.();
@@ -329,8 +349,9 @@ export async function startAdminConsole(options: {
         if (closed) return;
         closed = true;
         if (reconcileTimer !== null) clearInterval(reconcileTimer);
+        const closingKnowledge = knowledge?.close();
         await server.stop(true);
-        await accountContext.workers?.close();
+        await Promise.all([closingKnowledge, accountContext.workers?.close()]);
         if (runtimeHost !== null) await runtimeHost.close();
         workspaces.close();
         registry.close();
@@ -339,7 +360,7 @@ export async function startAdminConsole(options: {
   } catch (error) {
     closed = true;
     if (reconcileTimer !== null) clearInterval(reconcileTimer);
-    await accountContext.workers?.close();
+    await Promise.all([knowledge?.close(), accountContext.workers?.close()]);
     workspaces.close();
     registry.close();
     throw error;

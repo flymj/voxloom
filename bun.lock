@@ -17,7 +17,7 @@
     },
   },
   "packages": {
-    "@aerie/agent-core": ["@aerie/agent-core@file:../flyclaw-runtime/agent-core", { "dependencies": { "ajv": "^8.17.1", "openai": "^4.104.0", "semver": "^7.7.2", "tar": "7.5.20", "yaml": "^2.8.0", "zod": "^3.25.0" }, "devDependencies": { "@types/bun": "^1.3.14", "@types/semver": "^7.7.1", "typescript": "^5.8.0" } }],
+    "@aerie/agent-core": ["@aerie/agent-core@file:../flyclaw-runtime/agent-core", { "dependencies": { "ajv": "^8.17.1", "openai": "^4.104.0", "semver": "^7.7.2", "tar": "7.5.20", "undici": "7.29.1", "yaml": "^2.8.0", "zod": "^3.25.0" }, "devDependencies": { "@types/bun": "^1.3.14", "@types/semver": "^7.7.1", "typescript": "^5.8.0" } }],
 
     "@isaacs/fs-minipass": ["@isaacs/fs-minipass@4.0.1", "", { "dependencies": { "minipass": "^7.0.4" } }, "sha512-wgm9Ehl2jpeqP3zw/7mo3kRHFp5MEDhqAdwy1fTGkHAwnkGOVsgpvQhL8B5n1qlb01jV3n/bI0ZfZp5lWA1k4w=="],
 
@@ -172,6 +172,8 @@
     "tr46": ["tr46@0.0.3", "", {}, "sha512-N3WMsuqV66lT30CrXNbEjx4GEwlow3v6rr4mCcv6prnfwhS01rkgyFdjPNBYd9br7LpXV1+Emh01fHnq2Gdgrw=="],
 
     "typescript": ["typescript@5.8.3", "", { "bin": { "tsc": "bin/tsc", "tsserver": "bin/tsserver" } }, "sha512-p1diW6TqL9L07nNxvRMM7hMMw4c5XOo/1ibL4aAIGmSAt9slTE1Xgw5KWuof2uTOvCg9BY7ZRi+GaF+7sfgPeQ=="],
+
+    "undici": ["undici@7.29.1", "", {}, "sha512-RYONW2MeafgYlkVOKYKkA/Ag7BmXqgIWCa8t1m0JcxrQg9pI9lEqRhAOruOBCbAohOa/gkCF+iPi9hrgvTzu6Q=="],
 
     "undici-types": ["undici-types@5.26.5", "", {}, "sha512-JlCMO+ehdEIKqlFxk6IfVoAUVmgz7cU7zD/h9XZ0qzeosSHmUJVOzSQvvYSYWXkFXC+IfLKSIffhv0sVZup6pA=="],
 

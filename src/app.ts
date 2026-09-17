@@ -13,6 +13,7 @@ import { readSettings } from "./config/settings.ts";
 import { Dispatcher } from "./dispatch/dispatcher.ts";
 import { WorkspaceKnowledgeContext } from "./knowledge/context.ts";
 import { KnowLoomBridge } from "./knowledge/knowloom-bridge.ts";
+import { resolveKnowLoomEndpoint } from "./knowledge/endpoint.ts";
 import {
   CodingTaskService,
   codingTaskIdForInbox,
@@ -96,7 +97,7 @@ function createAerieRuntime(
     lease: new AerieExecutionLease({
       lockFile: join(paths.aerieDataDir, ".voxloom-executor-lease.sqlite"),
     }),
-    knowloomMcpUrl: () => readSettings(paths).knowloomMcpUrl,
+    knowloomConnection: () => resolveKnowLoomEndpoint(paths),
   });
 }
 
@@ -484,7 +485,7 @@ export class AppHost {
       runtime = await RuntimeHost.start({
         paths,
         sessionStore: registry,
-        knowloomMcpUrl: () => readSettings(paths).knowloomMcpUrl,
+        knowloomConnection: () => resolveKnowLoomEndpoint(paths),
         webAccess: () => ({
           url: webAccessServer!.url,
           token: webAccessServer!.token,
@@ -640,11 +641,15 @@ export class AppHost {
           // The bridge is created per search so a settings change to the
           // MCP endpoint applies without restarting serve; retrieval is
           // fail-soft with a bounded inline budget.
-          search: async (kb, query) =>
-            await new KnowLoomBridge({
-              endpoint: readSettings(paths).knowloomMcpUrl,
+          search: async (kb, query) => {
+            const resolved = resolveKnowLoomEndpoint(paths);
+            if (resolved.url === "") return "";
+            return await new KnowLoomBridge({
+              endpoint: resolved.url,
               timeoutMs: 12_000,
-            }).search({ question: query, kb, topK: 6 }),
+              ...(resolved.token === null ? {} : { authorization: resolved.token }),
+            }).search({ question: query, kb, topK: 6 });
+          },
         }),
       });
       const taskService = new CodingTaskService(registry, workspaces, {

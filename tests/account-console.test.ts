@@ -172,6 +172,8 @@ test("fresh account knowledge stays disconnected instead of exposing the machine
   expect(await status.json()).toMatchObject({ endpoint: "", reachable: false, tools: [] });
   expect((await f.call(f.alice, "/settings", "PATCH", { knowloomMcpUrl: "https://alice-knowledge.invalid/mcp" })).status).toBe(200);
   expect(await (await f.call(f.bob, "/settings")).json()).toMatchObject({ knowloomMcpUrl: "" });
+  expect((await f.call(f.alice, "/settings", "PATCH", { knowloomMcpUrl: "" })).status).toBe(200);
+  expect(await (await f.call(f.alice, "/settings")).json()).toMatchObject({ knowloomMcpUrl: "" });
 });
 
 test("full-capability agents and channels are independent and foreign IDs cannot be modified", async () => {

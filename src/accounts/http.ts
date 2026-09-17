@@ -71,8 +71,15 @@ export class AccountHttp {
   #active = 0;
   #windowStart = 0;
   #windowCount = 0;
+  readonly #afterRegister: ((userId: string) => Promise<void> | void) | undefined;
 
-  constructor(private readonly store: AccountStore, private readonly origin: string) {}
+  constructor(
+    private readonly store: AccountStore,
+    private readonly origin: string,
+    options: { afterRegister?: (userId: string) => Promise<void> | void } = {},
+  ) {
+    this.#afterRegister = options.afterRegister;
+  }
 
   sessionToken(request: Request): string | null {
     const matches = (request.headers.get("cookie") ?? "").split(";")
@@ -135,6 +142,10 @@ export class AccountHttp {
         const previousToken = this.sessionToken(request);
         if (previousToken !== null && previousToken !== session.sessionToken) this.store.logout(previousToken);
         this.#attempts.delete(key);
+        if (registration !== null && this.#afterRegister !== undefined) {
+          // Optional provisioning must not hold a successful account/session open.
+          try { void Promise.resolve(this.#afterRegister(session.user.userId)).catch(() => {}); } catch {}
+        }
         return accountJson(registering ? 201 : 200, { user: session.user }, {
           "set-cookie": this.#cookie(session.sessionToken, Math.max(0, Math.floor((session.expiresAt - Date.now()) / 1000))),
         });

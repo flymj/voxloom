@@ -58,6 +58,7 @@ import {
   type KnowLoomRelease,
   type KnowLoomStatus,
 } from "../knowledge/knowloom-bridge.ts";
+import { resolveKnowLoomEndpoint } from "../knowledge/endpoint.ts";
 import { KnowledgeRetriever } from "../knowledge/retriever.ts";
 import { CodingTelemetryProjection } from "../coding/coding-telemetry.ts";
 import { codingEventProjector } from "../coding/coding-projection.ts";
@@ -172,7 +173,7 @@ export interface KnowLoomBridgePort {
   search(input: KnowLoomQueryInput): Promise<string>;
 }
 
-export type KnowLoomBridgeFactory = (endpoint: string) => KnowLoomBridgePort;
+export type KnowLoomBridgeFactory = (endpoint: string, authorization?: string) => KnowLoomBridgePort;
 
 export class AdminService {
   readonly #registry: Registry;
@@ -187,6 +188,7 @@ export class AdminService {
   readonly #announcementDraft: AnnouncementDraftPort | null;
   readonly #now: () => number;
   #knowloomBridge: KnowLoomBridgePort | null = null;
+  #knowloomAuthorization = "";
 
   constructor(options: AdminServiceOptions) {
     this.#registry = options.registry;
@@ -197,7 +199,10 @@ export class AdminService {
     this.#qcaReadiness = options.qcaReadiness ?? null;
     this.#knowloomBridgeFactory =
       options.knowloomBridgeFactory ??
-      ((endpoint) => new KnowLoomBridge({ endpoint }));
+      ((endpoint, authorization) => new KnowLoomBridge({
+        endpoint,
+        ...(authorization === undefined || authorization === "" ? {} : { authorization }),
+      }));
     this.#dingTalkSmoke = options.dingTalkSmoke ?? runDingTalkSmoke;
     this.#feishuSmoke = options.feishuSmoke ?? runFeishuSmoke;
     this.#announcementDraft = options.announcementDraft ?? null;
@@ -1484,14 +1489,15 @@ export class AdminService {
   }
 
   async knowloomStatus(): Promise<KnowLoomStatus> {
-    if (this.settings().knowloomMcpUrl === "") {
+    const resolved = this.#resolvedKnowLoom();
+    if (resolved.url === "") {
       return { endpoint: "", reachable: false, serverName: "", serverVersion: "", tools: [], detail: "尚未配置此帐号的知识库服务" };
     }
     return await this.#knowloom().status();
   }
 
   async knowloomKbs(): Promise<KnowLoomKbList> {
-    if (this.settings().knowloomMcpUrl === "") return { markdown: "", kbs: [] };
+    if (this.#resolvedKnowLoom().url === "") return { markdown: "", kbs: [] };
     return await this.#knowloom().listKbs();
   }
 
@@ -1606,10 +1612,25 @@ export class AdminService {
     return await this.#requireQcaReadiness()();
   }
 
+  #resolvedKnowLoom(): { url: string; token: string | null } {
+    if (this.#paths !== null) return resolveKnowLoomEndpoint(this.#paths);
+    const url = this.settings().knowloomMcpUrl.trim();
+    return { url, token: null };
+  }
+
   #knowloom(): KnowLoomBridgePort {
-    const endpoint = this.settings().knowloomMcpUrl;
-    if (this.#knowloomBridge === null || this.#knowloomBridge.endpoint !== endpoint) {
-      this.#knowloomBridge = this.#knowloomBridgeFactory(endpoint);
+    const resolved = this.#resolvedKnowLoom();
+    const authorization = resolved.token ?? "";
+    if (
+      this.#knowloomBridge === null
+      || this.#knowloomBridge.endpoint !== resolved.url
+      || this.#knowloomAuthorization !== authorization
+    ) {
+      this.#knowloomAuthorization = authorization;
+      this.#knowloomBridge = this.#knowloomBridgeFactory(
+        resolved.url,
+        authorization === "" ? undefined : authorization,
+      );
     }
     return this.#knowloomBridge;
   }
