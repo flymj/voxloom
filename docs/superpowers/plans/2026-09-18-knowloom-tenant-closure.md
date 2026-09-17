@@ -50,12 +50,16 @@ Files: `src/knowledge/supervise-client.ts`, `src/accounts/http.ts`, `src/admin/c
 ## Task 4: Review, validation, and publication
 
 - [x] Independently review the complete cross-repository diff and fix actionable findings.
-- [ ] Run frozen Bun install, full tests, typecheck, compile, and compiled smoke from clean committed sources. Isolate unrelated proxy settings in the general suite, and separately prove zero proxy traffic under hostile proxy settings.
+- [x] Run frozen Bun install, full tests, typecheck, compile, and compiled smoke from clean committed sources. Isolate unrelated proxy settings in the general suite, and separately prove zero proxy traffic under hostile proxy settings.
 - [x] Run a real local two-tenant supervisor/MCP integration against temporary data, with deterministic knowledge fixtures and no external model calls.
-- [ ] Update design/verification documentation with actual evidence and limitations.
-- [ ] Commit only task-owned paths, merge task branches into master, and perform non-force pushes with explicit refspecs.
-- [ ] Prove local/tracking/remote SHA parity for KnowLoom and both VoxLoom/Runtime publication lines.
+- [x] Update design/verification documentation with actual evidence and limitations.
+- [x] Commit only task-owned paths, merge task branches into master, and perform non-force pushes with explicit refspecs.
+- [x] Prove local/tracking/remote SHA parity for KnowLoom and both VoxLoom/Runtime/Aerie publication lines.
 
 ## Shared Runtime transport follow-up
 
 Independent review reproduced credential forwarding through inherited proxies on Bun 1.3.14, including native fetch and node:http. The closure therefore also updates the canonical TypeScript Runtime: a direct loopback HTTP helper using pinned npm Undici (the explicit package subpath), no redirects, bounded cancellation, and consumer regression coverage. VoxLoom shares that helper for bridge and supervisor requests. Runtime remote provider transport is unchanged. The Runtime task branch incorporates current upstream MCP sessionless/fallback work before applying this fix; its unrelated task-board files remain outside the change.
+
+## Completion evidence
+
+See [the closure receipt](../../verification/2026-09-18-knowloom-tenant-closure-receipt.md) for source identities, actual test counts, clean compiled smoke, seven-target publication parity, and baseline limitations. The required Aerie consumer follow-up changes only `cli/bun.lock`; its installed consumer, source CLI, and related tests pass. Runtime full-suite failures and Aerie compiled startup SIGKILL were separately reproduced on untouched baselines and were not represented as passing gates.
