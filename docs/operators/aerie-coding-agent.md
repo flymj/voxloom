@@ -80,8 +80,30 @@ controlled-write workflow.
 
 Intake classification uses a tool-free model completion, so it cannot submit
 plans, request a Plan-to-Build approval, or start repository work. Authorized
-coding work chooses its implementation and verification methods autonomously;
-when requested, it delivers an MR/PR for human review without merging it.
+coding work proceeds autonomously using the shared VoxLoom delivery policy:
+
+- Behavioral changes use TDD: run a test that fails for the intended missing
+  behavior, implement the smallest passing change, then refactor while keeping
+  tests green. Environment failures are not Red evidence. Changes without
+  executable behavior explain why TDD does not apply and record their actual
+  alternative verification.
+- Before creating or updating an MR/PR, the Agent reviews the final diff for
+  requirement coverage, correctness, edge cases, regressions, permissions,
+  sensitive data, and test coverage. It fixes necessary findings, reruns the
+  relevant tests and repository-required checks, and reviews the final diff
+  again. Necessary fixes and required verification must be complete before
+  MR/PR submission; external review does not replace this self-review.
+- Delegated tasks inherit the same requirements. The parent verifies their
+  evidence and still reviews the combined result before delivery.
+- The requested MR/PR records Red/Green evidence, self-review findings and
+  fixes, and final verification commands and results. These steps require no
+  extra process approval, and the Agent never merges the MR/PR automatically.
+  Blockers are reported honestly instead of being presented as completion.
+
+This policy is injected by VoxLoom into authorized foreground repository runs
+and both Runtime and Aerie task instructions; it does not alter agent-core or
+grant write authority to read-only work.
+
 Conversation runs receive bounded recent messages from the same installation
 to resolve references across group members. If essential information is still
 missing, a Runtime question is shown in the conversation and releases the
