@@ -4372,6 +4372,16 @@ export class WorkspaceStore {
   }
 
   #codingTaskFromRow(row: CodingTaskRow): CodingTaskRecord {
+    // Rows written before these two fields existed carry neither, while the
+    // record type promises both. Every consumer fails closed, so the defaults
+    // are the restrictive ones rather than a lie about the stored value.
+    const snapshot = JSON.parse(row.agent_snapshot_json) as Omit<
+      CodingTaskRecord["agentSnapshot"],
+      "codingExecutionMode" | "discloseCodePaths"
+    > & Partial<Pick<
+      CodingTaskRecord["agentSnapshot"],
+      "codingExecutionMode" | "discloseCodePaths"
+    >>;
     return {
       taskId: row.task_id,
       installationId: row.installation_id,
@@ -4386,14 +4396,9 @@ export class WorkspaceStore {
       agentId: row.agent_id,
       agentRevision: row.agent_revision,
       agentSnapshot: {
-        ...(JSON.parse(row.agent_snapshot_json) as Omit<
-          CodingTaskRecord["agentSnapshot"],
-          "codingExecutionMode"
-        >),
-        codingExecutionMode:
-          (JSON.parse(row.agent_snapshot_json) as Partial<
-            CodingTaskRecord["agentSnapshot"]
-          >).codingExecutionMode ?? "background",
+        ...snapshot,
+        codingExecutionMode: snapshot.codingExecutionMode ?? "background",
+        discloseCodePaths: snapshot.discloseCodePaths ?? false,
       },
       agentSnapshotDigest: row.agent_snapshot_digest,
       codingWorkspaceId: row.coding_workspace_id,

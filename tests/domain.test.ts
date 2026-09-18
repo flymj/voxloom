@@ -57,6 +57,33 @@ describe("domain boundary", () => {
     ).toThrow();
   });
 
+  test("defaults per-Agent path disclosure to closed and rejects a non-boolean", () => {
+    expect(
+      agentCreateSchema.parse({
+        displayName: "Helper",
+        modelId: "openai:gpt-5",
+      }),
+    ).toMatchObject({ discloseKnowledgeSources: false, discloseCodePaths: false });
+
+    expect(
+      agentCreateSchema.parse({
+        displayName: "Open book",
+        modelId: "openai:gpt-5",
+        capabilityPacks: ["assistant", "coding"],
+        discloseKnowledgeSources: true,
+        discloseCodePaths: true,
+      }),
+    ).toMatchObject({ discloseKnowledgeSources: true, discloseCodePaths: true });
+
+    expect(() =>
+      agentCreateSchema.parse({
+        displayName: "Helper",
+        modelId: "openai:gpt-5",
+        discloseCodePaths: "yes",
+      }),
+    ).toThrow();
+  });
+
   test("defaults new Agent behavior while preserving an explicit override", () => {
     const defaulted = agentCreateSchema.parse({
       displayName: "Helper",

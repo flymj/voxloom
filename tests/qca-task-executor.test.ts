@@ -76,6 +76,7 @@ function qcaTask(taskId: string, sessionId = ""): CodingTaskRecord {
         maxChildRuntimeSeconds: null,
         maxToolCallsPerTask: null,
       },
+      discloseCodePaths: false,
     },
     agentSnapshotDigest: `sha256:${taskId}:agent`,
     codingWorkspaceId: "",
@@ -414,7 +415,7 @@ test("sanitizes an absolute local path out of the delegated public summary", asy
     task: value.task,
   });
 
-  expect(outcome.publicSummary).toContain("[本地路径已隐藏]");
+  expect(outcome.publicSummary).toContain("本地文件");
   expect(outcome.publicSummary).not.toContain("/etc/voxloom");
 });
 

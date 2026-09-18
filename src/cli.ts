@@ -1,7 +1,7 @@
 import { mkdirSync } from "node:fs";
 
 import { serveApp, waitForShutdownSignal } from "./app.ts";
-import { resolvePaths, type VoxLoomPaths } from "./config/paths.ts";
+import { resolvePaths, setActiveDataDir, type VoxLoomPaths } from "./config/paths.ts";
 import type {
   AgentCapability,
   AgentCreateInput,
@@ -64,7 +64,7 @@ interface ParsedOptions {
 
 const HELP = `Usage:
   voxloom [--data-dir PATH] init [--json]
-  voxloom [--data-dir PATH] agent add --name NAME --model MODEL [--instructions TEXT] [--capabilities assistant,coding] [--coding-execution-mode background|foreground] [--knowloom-kb KB[,KB...]] [--dream-time HH:mm|none] [limits] [--json]
+  voxloom [--data-dir PATH] agent add --name NAME --model MODEL [--instructions TEXT] [--capabilities assistant,coding] [--coding-execution-mode background|foreground] [--knowloom-kb KB[,KB...]] [--dream-time HH:mm|none] [--disclose-knowledge-sources true|false] [--disclose-code-paths true|false] [limits] [--json]
   voxloom [--data-dir PATH] agent list|show|update|enable|disable [options] [--json]
   voxloom [--data-dir PATH] coding-workspace add|list|show|enable|disable [options] [--json]
   voxloom [--data-dir PATH] node list|show|configure|enable|disable [options] [--json]
@@ -147,7 +147,9 @@ function parseInvocation(argv: readonly string[]): ParsedInvocation {
   }
   const json = args.includes("--json");
   const command = args.filter((item) => item !== "--json");
-  return { paths: resolvePaths(dataDir), command, json };
+  const paths = resolvePaths(dataDir);
+  if (dataDir !== undefined) setActiveDataDir(paths.root);
+  return { paths, command, json };
 }
 
 function parseOptions(
@@ -203,12 +205,28 @@ const AGENT_CONFIG_OPTIONS = [
   "--coding-execution-mode",
   "--knowloom-kb",
   "--dream-time",
+  "--disclose-knowledge-sources",
+  "--disclose-code-paths",
   "--max-concurrent-tasks",
   "--max-child-agents",
   "--max-task-runtime-seconds",
   "--max-child-runtime-seconds",
   "--max-tool-calls",
 ] as const;
+
+// A value rather than a bare flag, so `agent update` can tell "leave it alone"
+// from "turn it off".
+function agentDisclosure(
+  options: ParsedOptions,
+  name: string,
+): boolean | undefined {
+  const value = options.values.get(name);
+  if (value === undefined) return undefined;
+  if (value !== "true" && value !== "false") {
+    throw new Error(`${name} must be true or false`);
+  }
+  return value === "true";
+}
 
 // "none" clears the binding on update; comma-separated selectors set many.
 function agentKnowloomKbs(options: ParsedOptions): string[] | undefined {
@@ -488,6 +506,8 @@ async function agentCommand(
     const limits = agentLimits(options);
     const knowloomKbs = agentKnowloomKbs(options);
     const dreamTime = agentDreamTime(options);
+    const discloseKnowledgeSources = agentDisclosure(options, "--disclose-knowledge-sources");
+    const discloseCodePaths = agentDisclosure(options, "--disclose-code-paths");
     const input: AgentCreateInput = {
       displayName: required(options, "--name"),
       modelId: required(options, "--model"),
@@ -501,6 +521,8 @@ async function agentCommand(
     if (limits !== undefined) input.limits = limits;
     if (knowloomKbs !== undefined) input.knowloomKbs = knowloomKbs;
     if (dreamTime !== undefined) input.dreamTime = dreamTime;
+    if (discloseKnowledgeSources !== undefined) input.discloseKnowledgeSources = discloseKnowledgeSources;
+    if (discloseCodePaths !== undefined) input.discloseCodePaths = discloseCodePaths;
     return success(
       admin.createAgent(input),
       json,
@@ -532,6 +554,8 @@ async function agentCommand(
     const limits = agentLimits(options);
     const knowloomKbs = agentKnowloomKbs(options);
     const dreamTime = agentDreamTime(options);
+    const discloseKnowledgeSources = agentDisclosure(options, "--disclose-knowledge-sources");
+    const discloseCodePaths = agentDisclosure(options, "--disclose-code-paths");
     if (displayName !== undefined) patch.displayName = displayName;
     if (modelId !== undefined) patch.modelId = modelId;
     if (instructions !== undefined) patch.instructions = instructions;
@@ -542,6 +566,8 @@ async function agentCommand(
     if (limits !== undefined) patch.limits = limits;
     if (knowloomKbs !== undefined) patch.knowloomKbs = knowloomKbs;
     if (dreamTime !== undefined) patch.dreamTime = dreamTime;
+    if (discloseKnowledgeSources !== undefined) patch.discloseKnowledgeSources = discloseKnowledgeSources;
+    if (discloseCodePaths !== undefined) patch.discloseCodePaths = discloseCodePaths;
     return success(
       admin.updateAgent(
         required(options, "--agent"),

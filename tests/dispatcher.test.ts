@@ -1385,7 +1385,7 @@ test("capability routing lets a dual-capability Agent follow Runtime preview", a
     {
       direction: "inbound",
       actorDisplayName: "User",
-      text: "先检查 [本地路径已隐藏] 上的路径配置",
+      text: "先检查 本地文件 上的路径配置",
     },
     {
       direction: "assistant",

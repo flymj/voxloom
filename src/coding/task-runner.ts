@@ -5,6 +5,7 @@ import type { ConversationInstallation } from "../domain.ts";
 import type { CodingTaskScheduleRecord, Registry } from "../storage/registry.ts";
 import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import { PublicPathPolicy } from "../presentation/public-path-policy.ts";
+import { machinePathRoots } from "../config/paths.ts";
 import type {
   CodingTaskExecutionOutcome,
   CodingTaskExecutor,
@@ -407,7 +408,9 @@ export class TaskRunner implements CodingTaskExecutor {
     });
     const publicPolicy = new PublicPathPolicy({
       roots: [{ path: workspace.rootPath, displayName: workspace.displayName }],
+      systemRoots: machinePathRoots(this.#registry),
       knownSecrets: this.#knownSecrets(),
+      discloseCodePaths: task.agentSnapshot.discloseCodePaths,
     });
     const publicSummary = publicPolicy.sanitize(
       (result.status === "cancelled"

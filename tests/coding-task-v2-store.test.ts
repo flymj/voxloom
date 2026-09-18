@@ -693,6 +693,44 @@ test("migrates a v16 workspace to admit qca executors and the delegate column", 
   reopened.close();
 });
 
+test("a snapshot stored before disclosure existed reads back closed", () => {
+  const value = openStore();
+  const taskId = "task-pre-disclosure";
+  value.store.createCodingTask(legacyTask(
+    value.identity.installationId,
+    taskId,
+    "queued",
+    "",
+    "",
+  ));
+  const databasePath = value.store.paths.database;
+  value.store.close();
+
+  // The row is what an older build wrote: no disclosure key, no execution mode.
+  // Nothing migrates the JSON itself, so the reader is the only place the record
+  // type's promise can be kept.
+  const raw = new Database(databasePath, { strict: true });
+  const snapshot = JSON.parse((raw.query(
+    "SELECT agent_snapshot_json FROM coding_tasks WHERE task_id=?",
+  ).get(taskId) as { agent_snapshot_json: string }).agent_snapshot_json) as
+    Record<string, unknown>;
+  delete snapshot.discloseCodePaths;
+  delete snapshot.codingExecutionMode;
+  raw.query("UPDATE coding_tasks SET agent_snapshot_json=? WHERE task_id=?")
+    .run(JSON.stringify(snapshot), taskId);
+  raw.close();
+
+  const reopened = WorkspaceStore.open({
+    workspacesDir: join(value.root, "workspaces"),
+    ...value.identity,
+    now: () => 200,
+  });
+  const restored = reopened.getCodingTask(taskId)!.agentSnapshot;
+  expect(restored.discloseCodePaths).toBe(false);
+  expect(restored.codingExecutionMode).toBe("background");
+  reopened.close();
+});
+
 const V16_CODING_TASK_COLUMNS = [
   "task_id", "installation_id", "source_inbox_id", "connection_id",
   "conversation_id", "conversation_kind", "actor_id", "actor_display_name",
@@ -778,6 +816,7 @@ function legacyTask(
         maxChildRuntimeSeconds: null,
         maxToolCallsPerTask: null,
       },
+      discloseCodePaths: false,
     },
     agentSnapshotDigest: `sha256:${taskId}:agent`,
     codingWorkspaceId: "workspace-code",

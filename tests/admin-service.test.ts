@@ -121,6 +121,63 @@ test("shares revision-checked Agent and Channel administration without secret re
   }
 });
 
+test("keeps per-Agent path disclosure closed unless an operator opens it", () => {
+  const value = fixture();
+  try {
+    const agent = value.service.createAgent({
+      displayName: "默认助手",
+      instructions: "Answer questions.",
+      modelId: "fixture:model",
+      capabilityPacks: ["assistant"],
+    });
+    expect(agent).toMatchObject({
+      discloseKnowledgeSources: false,
+      discloseCodePaths: false,
+    });
+
+    const opened = value.service.updateAgent(agent.agentId, agent.revision, {
+      discloseKnowledgeSources: true,
+      discloseCodePaths: true,
+    });
+    expect(opened).toMatchObject({
+      discloseKnowledgeSources: true,
+      discloseCodePaths: true,
+      revision: agent.revision + 1,
+    });
+
+    // A patch that names one toggle must not silently close the other.
+    const partial = value.service.updateAgent(opened.agentId, opened.revision, {
+      discloseCodePaths: false,
+    });
+    expect(partial).toMatchObject({
+      discloseKnowledgeSources: true,
+      discloseCodePaths: false,
+      revision: opened.revision + 1,
+    });
+
+    expect(value.service.agent(agent.agentId)).toMatchObject({
+      discloseKnowledgeSources: true,
+      discloseCodePaths: false,
+    });
+    expect(value.service.listAgents()[0]).toMatchObject({
+      discloseKnowledgeSources: true,
+      discloseCodePaths: false,
+    });
+  } finally {
+    value.workspaces.close();
+    value.registry.close();
+  }
+});
+
+test("renders the disclosure toggles with the machine-path floor stated", () => {
+  expect(CONSOLE_JS).toContain('name="discloseKnowledgeSources"');
+  expect(CONSOLE_JS).toContain('name="discloseCodePaths"');
+  // The form must say the floor holds, so an operator never reads the toggle as
+  // "reveal where the checkout lives".
+  expect(CONSOLE_JS).toContain("始终隐藏");
+  expect(CONSOLE_JS).toContain("discloseKnowledgeSources: Boolean(values.get(\"discloseKnowledgeSources\"))");
+});
+
 test("counts readiness only for enabled Channels and flags every non-ready state", () => {
   const value = fixture();
   try {

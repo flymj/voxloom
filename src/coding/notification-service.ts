@@ -38,6 +38,7 @@ import {
   DEFAULT_PUBLIC_PATH_POLICY,
   PublicPathPolicy,
 } from "../presentation/public-path-policy.ts";
+import { machinePathRoots, type MachineRootSource } from "../config/paths.ts";
 import { CodingDeliveryCommandService } from "./delivery-command-service.ts";
 import { formatGenerationMetadata } from "../presentation/generation-metadata.ts";
 import {
@@ -111,6 +112,11 @@ export interface CodingTaskMessageMaterializationPort {
     availableAt: number;
   }): unknown;
   releaseCodingTaskCompletionSchedules(taskId: string, now: number): number;
+  /** Optional so fakes stay minimal; without it the workspace root cannot be relativized. */
+  getCodingWorkspace?(codingWorkspaceId: string):
+    | { rootPath: string; displayName: string }
+    | null;
+  listWorkspacePools?(): readonly { rootPath: string }[];
 }
 
 export function ensureCodingTaskNotification(
@@ -142,6 +148,13 @@ export function materializeCodingTaskCompletionEffects(
   const kinds: CodingTaskMessageKind[] = task.conversationKind === "group"
     ? ["completion_group", "completion_direct"]
     : ["completion_direct"];
+  // The summary inside publicProjection was already projected under this task's
+  // disclosure setting; re-running a closed policy here would silently undo it.
+  const policy = pathPolicyFor(
+    registry,
+    registry.getCodingWorkspace?.(task.codingWorkspaceId) ?? null,
+    task,
+  );
   const effects = kinds.map((kind) => {
     const effect = store.getCodingTaskMessageEffect(task.taskId, kind) ??
       store.createCodingTaskMessageEffect({
@@ -149,7 +162,7 @@ export function materializeCodingTaskCompletionEffects(
         kind,
         state: "pending",
         attemptCount: 0,
-        content: DEFAULT_PUBLIC_PATH_POLICY.sanitize(
+        content: policy.sanitize(
           kind === "completion_group"
             ? groupCompletionContent(task)
             : directCompletionContent(task),
@@ -1266,7 +1279,7 @@ async function removeSourceReaction(
 }
 
 function codingTaskCardTitle(task: CodingTaskRecord): string {
-  const normalized = task.taskBrief.intention.replace(/\s+/gu, " ").trim();
+  const normalized = task.publicProjection.intention.replace(/\s+/gu, " ").trim();
   if (normalized === "") return "编程任务";
   const clipped = Array.from(normalized).slice(0, 32).join("");
   return clipped === normalized ? clipped : `${clipped}…`;
@@ -1598,16 +1611,31 @@ function notificationOperationId(taskId: string, sequence: number): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
+function pathPolicyFor(
+  registry: MachineRootSource,
+  workspace: { rootPath: string; displayName: string } | null,
+  task: CodingTaskRecord,
+  knownSecrets: readonly string[] = [],
+): PublicPathPolicy {
+  return new PublicPathPolicy({
+    roots: workspace === null
+      ? []
+      : [{ path: workspace.rootPath, displayName: workspace.displayName }],
+    systemRoots: machinePathRoots(registry),
+    knownSecrets,
+    discloseCodePaths: task.agentSnapshot.discloseCodePaths,
+  });
+}
+
 function pathPolicyForTask(
   registry: Registry,
   task: CodingTaskRecord,
   knownSecrets: readonly string[] = [],
 ): PublicPathPolicy {
-  const workspace = registry.getCodingWorkspace(task.codingWorkspaceId);
-  return workspace === null
-    ? new PublicPathPolicy({ knownSecrets })
-    : new PublicPathPolicy({
-        roots: [{ path: workspace.rootPath, displayName: workspace.displayName }],
-        knownSecrets,
-      });
+  return pathPolicyFor(
+    registry,
+    registry.getCodingWorkspace(task.codingWorkspaceId),
+    task,
+    knownSecrets,
+  );
 }

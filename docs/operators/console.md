@@ -138,6 +138,40 @@ and later sends the finalized result. A bound workspace is not a knowledge
 base: a question that requires reading it is never treated as an immediate
 knowledge answer.
 
+## Path disclosure
+
+VoxLoom never prints the absolute machine path of a checkout, a tenant
+directory, the home directory, its own data directory, or a workspace-pool
+scratch checkout. Where such a path would have appeared, the reply says
+**本地文件** instead — a phrase that reads as part of the sentence rather than
+as a redaction marker. The floor follows the `--data-dir` the process was
+launched with, so it holds for every account worker too.
+
+Two independent per-Agent options decide how much *around* that floor may be
+shown. Both default to off, so an existing Agent behaves exactly as before
+until an operator changes it.
+
+- **允许引用知识出处** (`discloseKnowledgeSources`) lets an answer cite the
+  document name and line range it relied on, for example
+  `guides/deploy.md:12`. The ceiling is that document name: KB identifiers,
+  snapshot and build numbers, `normalized/` and `release/` layout, account and
+  tenant directories, and every absolute prefix stay hidden. Facts whose source
+  is only a machine directory are dropped rather than cited.
+- **允许显示代码路径** (`discloseCodePaths`) keeps paths inside fenced code
+  blocks — project-relative paths and third-party paths such as
+  `/etc/nginx/nginx.conf` — instead of flattening them. Prose outside a code
+  block is still hidden as before, and the machine roots listed above are
+  hidden inside code blocks too. Disclosure also applies to what a follow-up
+  coding attempt is fed back, so a retry can see where the previous attempt
+  actually wrote.
+
+A task delegated to a remote QCA Agent always runs with code-path disclosure
+closed: VoxLoom cannot enumerate that machine, so there is no project root to
+relativize against and nothing to show but the remote's own layout.
+
+Secret redaction is unconditional. It applies in every branch and under every
+combination of these options.
+
 ## Knowledge
 
 Choose an installation before viewing or changing knowledge.
@@ -162,9 +196,12 @@ Knowledge from one group or direct chat is never shown as an option for another
 installation.
 
 Knowledge provenance remains available to internal query records and operator
-search tools, but foreground answers receive fact text without KB IDs, build
-paths, document locators, line numbers, or citation markers. The Agent presents
-those facts naturally instead of describing the retrieval process.
+search tools. By default foreground answers receive fact text without KB IDs,
+build paths, document locators, line numbers, or citation markers, and the
+Agent presents those facts naturally instead of describing the retrieval
+process. An Agent with **允许引用知识出处** on additionally receives document
+names and line ranges; see [Path disclosure](#path-disclosure) for the ceiling
+that still applies.
 
 ## Tasks and completion reminders
 

@@ -51,6 +51,8 @@ function agent(name: string, id = crypto.randomUUID()): AgentDefinition {
       maxToolCallsPerTask: null,
     },
     knowloomKbs: [],
+    discloseKnowledgeSources: false,
+    discloseCodePaths: false,
     dreamTime: null,
     kind: "local" as const,
     qcaAgentId: "",

@@ -123,6 +123,8 @@ function agent(overriding: {
       maxToolCallsPerTask: null,
     },
     knowloomKbs: [],
+    discloseKnowledgeSources: false,
+    discloseCodePaths: false,
     dreamTime: null,
     kind: overriding.kind ?? "local",
     qcaAgentId: overriding.kind === "qca" ? "agent_00o8tennlspa8gg24bn9" : "",

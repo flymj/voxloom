@@ -25,6 +25,7 @@ import {
 } from "./task-attempt-model.ts";
 import { reduceCodingExecutorObservation } from "./task-result-reducer.ts";
 import { PublicPathPolicy } from "../presentation/public-path-policy.ts";
+import { machinePathRoots } from "../config/paths.ts";
 import { DEFAULT_WAITING_PROMPT_TTL_MS } from "./task-lineage.ts";
 import { CodingTaskOutboxReconciler } from "./task-outbox-reconciler.ts";
 import {
@@ -575,6 +576,8 @@ function settleTerminalExecution(input: {
     roots: workspace === null
       ? []
       : [{ path: workspace.rootPath, displayName: workspace.displayName }],
+    systemRoots: machinePathRoots(input.registry),
+    discloseCodePaths: latest.agentSnapshot.discloseCodePaths,
   });
   const safeDetail = policy.sanitize(input.detail).trim().slice(0, 2_000);
   const summary = input.status === "cancelled"
@@ -862,6 +865,8 @@ function persistDurableAttemptOutcome(input: {
     roots: workspace === null
       ? []
       : [{ path: workspace.rootPath, displayName: workspace.displayName }],
+    systemRoots: machinePathRoots(input.registry),
+    discloseCodePaths: input.legacyTask.agentSnapshot.discloseCodePaths,
   });
   const resultText = policy.sanitize(
     input.outcome.publicSummary?.trim() || input.outcome.resultText,

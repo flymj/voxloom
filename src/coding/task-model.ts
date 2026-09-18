@@ -106,6 +106,12 @@ export interface CodingTaskRecord {
     capabilityPacks: Array<"assistant" | "coding">;
     codingExecutionMode: CodingExecutionMode;
     limits: AgentLimits;
+    /**
+     * Frozen at admission so a long-running task keeps the disclosure it was
+     * authorized with even if the Agent is edited mid-flight. Part of
+     * agentSnapshotDigest, so flipping it starts a fresh snapshot identity.
+     */
+    discloseCodePaths: boolean;
   };
   agentSnapshotDigest: string;
   codingWorkspaceId: string;

@@ -68,6 +68,7 @@ function legacyTask(
         maxChildRuntimeSeconds: null,
         maxToolCallsPerTask: null,
       },
+      discloseCodePaths: false,
     },
     agentSnapshotDigest: sha256Text(`${taskId}:agent`),
     codingWorkspaceId: "workspace-code",
@@ -233,8 +234,8 @@ describe("legacy coding event import", () => {
       sourceTransportMessageId: "message-private-path",
     });
     const result = value.store.getCodingTaskResult(imported.resultId!)!;
-    expect(result.summary).toContain("[本地路径已隐藏]");
-    expect(result.gaps.join(" ")).toContain("[本地路径已隐藏]");
+    expect(result.summary).toContain("本地文件");
+    expect(result.gaps.join(" ")).toContain("本地文件");
     expect(JSON.stringify(result)).not.toContain("/Users/example");
     expect(JSON.stringify(result)).not.toContain("/home/runner");
   });

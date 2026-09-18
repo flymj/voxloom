@@ -160,7 +160,7 @@ describe("registry", () => {
       reactionEmoji: "👀",
     });
     expect(registry.count("message_effects")).toBe(0);
-    expect(registry.schemaVersion()).toBe(34);
+    expect(registry.schemaVersion()).toBe(35);
   });
 
   test("migrates a v22 message effect without losing its reaction state", () => {
@@ -197,7 +197,7 @@ describe("registry", () => {
 
     const registry = Registry.open(path);
     registries.push(registry);
-    expect(registry.schemaVersion()).toBe(34);
+    expect(registry.schemaVersion()).toBe(35);
     expect(registry.getMessageEffect("inbox-v22")).toMatchObject({
       reactionState: "applied",
       reactionReceipt: "",
@@ -220,7 +220,7 @@ describe("registry", () => {
       modelId: "fixture:model",
       capabilityPacks: ["coding"],
     });
-    expect(registry.schemaVersion()).toBe(34);
+    expect(registry.schemaVersion()).toBe(35);
     expect(created.codingExecutionMode).toBe("background");
     expect(registry.count("coding_task_message_schedule")).toBe(0);
     expect(
@@ -246,6 +246,79 @@ describe("registry", () => {
     expect(
       registry.getAgentRevision(created.agentId, 1)?.codingExecutionMode,
     ).toBe("foreground");
+  });
+
+  test("persists per-Agent path disclosure and keeps it in the revision snapshot", () => {
+    const registry = createRegistry();
+
+    const quiet = registry.createAgent({
+      displayName: "Quiet",
+      instructions: "Answer.",
+      modelId: "fixture:model",
+      capabilityPacks: ["assistant"],
+    });
+    expect(quiet.discloseKnowledgeSources).toBe(false);
+    expect(quiet.discloseCodePaths).toBe(false);
+
+    // Set one at a time: a create that always writes both, or that swaps the two
+    // columns, passes an all-or-nothing fixture and fails this one.
+    const knowledgeOnly = registry.createAgent({
+      displayName: "Cites",
+      instructions: "Answer.",
+      modelId: "fixture:model",
+      capabilityPacks: ["assistant"],
+      discloseKnowledgeSources: true,
+    });
+    expect(knowledgeOnly).toMatchObject({
+      discloseKnowledgeSources: true,
+      discloseCodePaths: false,
+    });
+
+    const codeOnly = registry.createAgent({
+      displayName: "Shows code",
+      instructions: "Answer.",
+      modelId: "fixture:model",
+      capabilityPacks: ["coding"],
+      discloseCodePaths: true,
+    });
+    expect(codeOnly).toMatchObject({
+      discloseKnowledgeSources: false,
+      discloseCodePaths: true,
+    });
+    expect(registry.getAgentRevision(codeOnly.agentId, 1)).toMatchObject({
+      discloseKnowledgeSources: false,
+      discloseCodePaths: true,
+    });
+
+    const disclosed = registry.createAgent({
+      displayName: "Open",
+      instructions: "Answer.",
+      modelId: "fixture:model",
+      capabilityPacks: ["coding"],
+      discloseKnowledgeSources: true,
+      discloseCodePaths: true,
+    });
+    expect(registry.getAgent(disclosed.agentId)).toMatchObject({
+      discloseKnowledgeSources: true,
+      discloseCodePaths: true,
+    });
+    expect(registry.getAgentRevision(disclosed.agentId, 1)).toMatchObject({
+      discloseKnowledgeSources: true,
+      discloseCodePaths: true,
+    });
+
+    const updated = registry.updateAgent(disclosed.agentId, 1, { discloseCodePaths: false });
+    expect(updated).toMatchObject({
+      discloseKnowledgeSources: true,
+      discloseCodePaths: false,
+      revision: 2,
+    });
+    expect(registry.getAgentRevision(disclosed.agentId, 1)).toMatchObject({
+      discloseCodePaths: true,
+    });
+    expect(registry.getAgentRevision(disclosed.agentId, 2)).toMatchObject({
+      discloseCodePaths: false,
+    });
   });
 
   test("migrates revision-keyed Runtime sessions to the latest durable scope mapping", () => {
@@ -278,7 +351,7 @@ describe("registry", () => {
 
     const registry = Registry.open(path);
     registries.push(registry);
-    expect(registry.schemaVersion()).toBe(34);
+    expect(registry.schemaVersion()).toBe(35);
     expect(registry.count("runtime_sessions")).toBe(2);
     expect(registry.getRuntimeSession("scope-1")).toMatchObject({
       createdInstructionRevision: 2,
@@ -322,7 +395,7 @@ describe("registry", () => {
 
     const registry = Registry.open(path);
     registries.push(registry);
-    expect(registry.schemaVersion()).toBe(34);
+    expect(registry.schemaVersion()).toBe(35);
     expect(registry.getCodingTaskSchedule("legacy-task")?.status).toBe("completed");
     const raw = new Database(path, { strict: true });
     const scheduleSql = raw.query(
@@ -509,13 +582,89 @@ describe("registry", () => {
 
     const registry = Registry.open(path);
     registries.push(registry);
-    expect(registry.schemaVersion()).toBe(34);
+    expect(registry.schemaVersion()).toBe(35);
     expect(registry.getAgent("00000000-0000-4000-8000-000000000027")).toMatchObject({
       knowloomKbs: ["kb_cuda"],
     });
     expect(
       registry.getAgentRevision("00000000-0000-4000-8000-000000000027", 1),
     ).toMatchObject({ knowloomKbs: ["kb_cuda"] });
+  });
+
+  test("migrates a v34 Agent registry with path disclosure left closed", () => {
+    const root = mkdtempSync(join(tmpdir(), "voxloom-registry-v34-disclosure-"));
+    roots.push(root);
+    const path = join(root, "registry.sqlite");
+    const legacy = new Database(path, { create: true, strict: true });
+    legacy.exec(`
+      CREATE TABLE schema_meta(
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+        version INTEGER NOT NULL
+      );
+      INSERT INTO schema_meta(singleton,version) VALUES(1,34);
+      CREATE TABLE agents(
+        agent_id TEXT PRIMARY KEY,
+        display_name TEXT NOT NULL,
+        instructions TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        capability_packs TEXT NOT NULL,
+        coding_execution_mode TEXT NOT NULL DEFAULT 'background',
+        limits_json TEXT NOT NULL,
+        knowloom_kb TEXT,
+        knowloom_kbs TEXT NOT NULL DEFAULT '[]',
+        dream_time TEXT,
+        kind TEXT NOT NULL DEFAULT 'local',
+        qca_agent_id TEXT NOT NULL DEFAULT '',
+        qca_environment_id TEXT NOT NULL DEFAULT '',
+        enabled INTEGER NOT NULL,
+        revision INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      INSERT INTO agents VALUES(
+        '00000000-0000-4000-8000-000000000034',
+        'Legacy v34','Answer.','fixture:model','["assistant"]','background',
+        '{"maxConcurrentTasks":null,"maxChildAgentsPerTask":null,"maxTaskRuntimeSeconds":null,"maxChildRuntimeSeconds":null,"maxToolCallsPerTask":null}',
+        NULL,'[]',NULL,'local','','',1,1,1,1
+      );
+      CREATE TABLE agent_revisions(
+        agent_id TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        display_name TEXT NOT NULL,
+        instructions TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        capability_packs TEXT NOT NULL,
+        coding_execution_mode TEXT NOT NULL DEFAULT 'background',
+        limits_json TEXT NOT NULL,
+        knowloom_kb TEXT,
+        knowloom_kbs TEXT NOT NULL DEFAULT '[]',
+        dream_time TEXT,
+        kind TEXT NOT NULL DEFAULT 'local',
+        qca_agent_id TEXT NOT NULL DEFAULT '',
+        qca_environment_id TEXT NOT NULL DEFAULT '',
+        enabled INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY(agent_id, revision)
+      );
+      INSERT INTO agent_revisions VALUES(
+        '00000000-0000-4000-8000-000000000034',1,
+        'Legacy v34','Answer.','fixture:model','["assistant"]','background',
+        '{"maxConcurrentTasks":null,"maxChildAgentsPerTask":null,"maxTaskRuntimeSeconds":null,"maxChildRuntimeSeconds":null,"maxToolCallsPerTask":null}',
+        NULL,'[]',NULL,'local','','',1,1
+      );
+    `);
+    legacy.close();
+
+    const registry = Registry.open(path);
+    registries.push(registry);
+    expect(registry.schemaVersion()).toBe(35);
+    expect(registry.getAgent("00000000-0000-4000-8000-000000000034")).toMatchObject({
+      discloseKnowledgeSources: false,
+      discloseCodePaths: false,
+    });
+    expect(
+      registry.getAgentRevision("00000000-0000-4000-8000-000000000034", 1),
+    ).toMatchObject({ discloseKnowledgeSources: false, discloseCodePaths: false });
   });
 
   test("deduplicates one transport event transactionally", () => {

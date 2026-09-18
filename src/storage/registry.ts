@@ -46,7 +46,7 @@ import {
   type WorkspacePoolCreate,
 } from "../automation/model.ts";
 
-export const REGISTRY_SCHEMA_VERSION = 34;
+export const REGISTRY_SCHEMA_VERSION = 35;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const SCHEMA = `
 ${ACCOUNT_SCHEMA}
@@ -68,6 +68,8 @@ CREATE TABLE IF NOT EXISTS agents(
   kind TEXT NOT NULL DEFAULT 'local',
   qca_agent_id TEXT NOT NULL DEFAULT '',
   qca_environment_id TEXT NOT NULL DEFAULT '',
+  disclose_knowledge_sources INTEGER NOT NULL DEFAULT 0,
+  disclose_code_paths INTEGER NOT NULL DEFAULT 0,
   enabled INTEGER NOT NULL,
   revision INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
@@ -88,6 +90,8 @@ CREATE TABLE IF NOT EXISTS agent_revisions(
   kind TEXT NOT NULL DEFAULT 'local',
   qca_agent_id TEXT NOT NULL DEFAULT '',
   qca_environment_id TEXT NOT NULL DEFAULT '',
+  disclose_knowledge_sources INTEGER NOT NULL DEFAULT 0,
+  disclose_code_paths INTEGER NOT NULL DEFAULT 0,
   enabled INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
   PRIMARY KEY(agent_id, revision)
@@ -679,6 +683,8 @@ interface AgentRow {
   kind: string;
   qca_agent_id: string;
   qca_environment_id: string;
+  disclose_knowledge_sources: number;
+  disclose_code_paths: number;
   enabled: number;
   revision: number;
 }
@@ -987,6 +993,8 @@ function agentFromRow(row: AgentRow): AgentDefinition {
     kind: row.kind,
     qcaAgentId: row.qca_agent_id,
     qcaEnvironmentId: row.qca_environment_id,
+    discloseKnowledgeSources: row.disclose_knowledge_sources === 1,
+    discloseCodePaths: row.disclose_code_paths === 1,
   });
   return {
     agentId: row.agent_id,
@@ -2028,6 +2036,20 @@ export class Registry {
           // by each worker's data root, not by resource ownership rows.
           current = 34;
         }
+        if (current === 34) {
+          // Per-Agent path disclosure. DEFAULT 0 keeps every existing Agent on
+          // the pre-v35 behavior: nothing new becomes visible on upgrade.
+          for (const table of ["agents", "agent_revisions"] as const) {
+            addColumnIfMissing(
+              db,
+              table,
+              "disclose_knowledge_sources",
+              "INTEGER NOT NULL DEFAULT 0",
+            );
+            addColumnIfMissing(db, table, "disclose_code_paths", "INTEGER NOT NULL DEFAULT 0");
+          }
+          current = 35;
+        }
         if (current !== version.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
         }
@@ -2097,7 +2119,7 @@ export class Registry {
     this.db.transaction(() => {
       this.db
         .query(
-          "INSERT INTO agents(agent_id,display_name,instructions,model_id,capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,kind,qca_agent_id,qca_environment_id,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,1,1,?,?)",
+          "INSERT INTO agents(agent_id,display_name,instructions,model_id,capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,kind,qca_agent_id,qca_environment_id,disclose_knowledge_sources,disclose_code_paths,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,1,?,?)",
         )
         .run(
           agentId,
@@ -2113,6 +2135,8 @@ export class Registry {
           parsed.kind,
           parsed.qcaAgentId,
           parsed.qcaEnvironmentId,
+          parsed.discloseKnowledgeSources ? 1 : 0,
+          parsed.discloseCodePaths ? 1 : 0,
           now,
           now,
         );
@@ -2171,6 +2195,9 @@ export class Registry {
         kind: patch.kind ?? current.kind,
         qcaAgentId: patch.qcaAgentId ?? current.qcaAgentId,
         qcaEnvironmentId: patch.qcaEnvironmentId ?? current.qcaEnvironmentId,
+        discloseKnowledgeSources:
+          patch.discloseKnowledgeSources ?? current.discloseKnowledgeSources,
+        discloseCodePaths: patch.discloseCodePaths ?? current.discloseCodePaths,
       });
       if (parsed.kind === "qca" && current.kind !== "qca") {
         this.#assertAgentFrontsNoConversation(agentId);
@@ -2181,6 +2208,7 @@ export class Registry {
           `UPDATE agents
            SET display_name=?,instructions=?,model_id=?,capability_packs=?,coding_execution_mode=?,limits_json=?,
                knowloom_kb=?,knowloom_kbs=?,dream_time=?,kind=?,qca_agent_id=?,qca_environment_id=?,
+               disclose_knowledge_sources=?,disclose_code_paths=?,
                revision=revision+1,updated_at=?
            WHERE agent_id=? AND revision=?`,
         )
@@ -2197,6 +2225,8 @@ export class Registry {
           parsed.kind,
           parsed.qcaAgentId,
           parsed.qcaEnvironmentId,
+          parsed.discloseKnowledgeSources ? 1 : 0,
+          parsed.discloseCodePaths ? 1 : 0,
           now,
           agentId,
           expectedRevision,
@@ -2256,11 +2286,13 @@ export class Registry {
         `INSERT INTO agent_revisions(
            agent_id,revision,display_name,instructions,model_id,
            capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,
-           kind,qca_agent_id,qca_environment_id,enabled,created_at
+           kind,qca_agent_id,qca_environment_id,disclose_knowledge_sources,disclose_code_paths,
+           enabled,created_at
          )
          SELECT agent_id,revision,display_name,instructions,model_id,
                 capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,
-                kind,qca_agent_id,qca_environment_id,enabled,?
+                kind,qca_agent_id,qca_environment_id,disclose_knowledge_sources,disclose_code_paths,
+                enabled,?
          FROM agents WHERE agent_id=?`,
       )
       .run(createdAt, agentId);

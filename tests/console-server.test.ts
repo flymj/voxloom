@@ -295,6 +295,71 @@ test("persists the Agent coding execution mode through the admin API", async () 
   });
 });
 
+test("persists per-Agent path disclosure through the admin API", async () => {
+  const value = fixture();
+  const console = await startAdminConsole({
+    paths: value.paths,
+    hostname: "127.0.0.1",
+    port: 0,
+    token: "test-console-token",
+  });
+  stops.push(console.stop);
+
+  const createdResponse = await fetch(`${console.origin}/api/admin/v1/agents`, {
+    method: "POST",
+    headers: headers(console.origin),
+    body: JSON.stringify({
+      displayName: "Open Books",
+      modelId: "fixture:model",
+      capabilityPacks: ["assistant", "coding"],
+      discloseKnowledgeSources: true,
+      discloseCodePaths: true,
+    }),
+  });
+  const created = await createdResponse.json() as {
+    agentId: string;
+    revision: number;
+  };
+  expect(createdResponse.status).toBe(201);
+  expect(created).toMatchObject({
+    discloseKnowledgeSources: true,
+    discloseCodePaths: true,
+  });
+
+  // Naming one toggle must leave the other alone, so the console cannot close
+  // knowledge citation as a side effect of turning code paths off.
+  const updatedResponse = await fetch(
+    `${console.origin}/api/admin/v1/agents/${created.agentId}`,
+    {
+      method: "PATCH",
+      headers: headers(console.origin),
+      body: JSON.stringify({
+        expectedRevision: created.revision,
+        discloseCodePaths: false,
+      }),
+    },
+  );
+  expect(updatedResponse.status).toBe(200);
+  expect(await updatedResponse.json()).toMatchObject({
+    discloseKnowledgeSources: true,
+    discloseCodePaths: false,
+    revision: created.revision + 1,
+  });
+
+  const misspelled = await fetch(
+    `${console.origin}/api/admin/v1/agents/${created.agentId}`,
+    {
+      method: "PATCH",
+      headers: headers(console.origin),
+      body: JSON.stringify({
+        expectedRevision: created.revision + 1,
+        discloseCodePath: true,
+      }),
+    },
+  );
+  expect(misspelled.status).toBe(400);
+});
+
 test("binds non-loopback listeners explicitly and enforces same-origin mutations", async () => {
   const value = fixture();
   const console = await startAdminConsole({

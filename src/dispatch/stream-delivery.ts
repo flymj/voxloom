@@ -375,7 +375,7 @@ export class StreamDelivery {
         templateId: this.#templateId,
         contentKey: this.#contentKey,
         content,
-        title: cardTitle(this.#inbox.event.text),
+        title: cardTitle(this.#pathPolicy.sanitize(this.#inbox.event.text)),
         feedbackEnabled: true,
         generationMeta: "",
       });

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { AnnouncementScheduler } from "../src/announcements/scheduler.ts";
@@ -16,7 +16,10 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-function fixture() {
+function fixture(options: {
+  body?: string;
+  discloseCodePaths?: boolean;
+} = {}) {
   const root = mkdtempSync(join(tmpdir(), "voxloom-announcement-scheduler-"));
   roots.push(root);
   const paths = resolvePaths(root);
@@ -26,6 +29,7 @@ function fixture() {
     displayName: "版本助手",
     instructions: "发布版本消息。",
     modelId: "fixture:model",
+    discloseCodePaths: options.discloseCodePaths ?? false,
   });
   registry.createConnection({
     connectionId: "connection-1",
@@ -77,7 +81,7 @@ function fixture() {
     agentRevision: agent.revision,
     agentDisplayName: agent.displayName,
     prompt: "发布 2.0",
-    body: "## 2.0 已发布\n\n欢迎更新。",
+    body: options.body ?? "## 2.0 已发布\n\n欢迎更新。",
     targets: [first, second].map((installation, index) => ({
       targetId: `target-${index + 1}`,
       installationId: installation.installationId,
@@ -163,6 +167,52 @@ describe("announcement scheduler", () => {
         ]);
       }
       expect(await scheduler.tick(2_000)).toBe(false);
+    } finally {
+      value.workspaces.close();
+      value.registry.close();
+    }
+  });
+
+  test("sanitizes delivery with the frozen Agent disclosure policy", async () => {
+    const machinePath = `${homedir()}/private/announcement.txt`;
+    const value = fixture({
+      discloseCodePaths: true,
+      body: [
+        "```",
+        "include /etc/nginx/nginx.conf;",
+        `state = ${machinePath}`,
+        "token=announcement-secret",
+        "```",
+      ].join("\n"),
+    });
+    value.registry.updateAgent(value.agent.agentId, value.agent.revision, {
+      discloseCodePaths: false,
+    });
+    const sent: OutboundMessage[] = [];
+    const scheduler = new AnnouncementScheduler({
+      registry: value.registry,
+      workspaces: value.workspaces,
+      channels: {
+        async send(_target, message) {
+          sent.push(message);
+          return { providerMessageId: "provider-safe", mode: "proactive" };
+        },
+      },
+      workerId: "announcement-worker",
+      leaseMs: 1_000,
+      maxAttempts: 3,
+      knownSecrets: () => ["announcement-secret"],
+    });
+    try {
+      expect(await scheduler.tick(100)).toBe(true);
+      expect(sent).toHaveLength(1);
+      expect(sent[0]?.text).toContain("/etc/nginx/nginx.conf");
+      expect(sent[0]?.text).toContain("本地文件");
+      expect(sent[0]?.text).not.toContain(machinePath);
+      expect(sent[0]?.text).not.toContain("announcement-secret");
+      const retained = value.workspaces.open(value.first).listConversationMessages()
+        .filter((message) => message.messageType === "announcement");
+      expect(retained[0]?.text).toBe(sent[0]?.text);
     } finally {
       value.workspaces.close();
       value.registry.close();

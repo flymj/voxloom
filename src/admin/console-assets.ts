@@ -611,6 +611,12 @@ function knowloomKbField(current) {
 function codingExecutionModeField(current) {
   return field("codingExecutionMode", "编程任务执行方式", current || "background", { type: "select", choices: choices([{ value: "background", label: "后台执行（可继续聊天）" }, { value: "foreground", label: "当前会话执行（等待完成）" }], current || "background"), hint: "由模型判断是否属于编程任务；知识问答当场回答，需要读取或修改代码的任务按此方式执行。" });
 }
+function disclosureFields(item) {
+  return '<div class="field is-wide"><span class="fieldset-label">路径披露</span><div class="check-row">'
+    + '<label class="check-card"><input type="checkbox" name="discloseKnowledgeSources" ' + (item.discloseKnowledgeSources ? "checked" : "") + '><strong>允许引用知识出处</strong><small>回答里可以给出文档名与行号（如 guides/deploy.md:12）；机器路径、帐号目录、知识库标识与快照编号始终隐藏。</small></label>'
+    + '<label class="check-card"><input type="checkbox" name="discloseCodePaths" ' + (item.discloseCodePaths ? "checked" : "") + '><strong>允许显示代码路径</strong><small>代码块里保留项目内的相对路径与第三方绝对路径；本机目录（家目录、数据目录、租户目录）始终隐藏。</small></label>'
+    + '</div><small>两项默认关闭：所有本机绝对路径都用“本地文件”这个说法代替，不出现在正文里。</small></div>';
+}
 function agentKindField(item) {
   const catalog = state.qcaCatalog;
   const agents = (catalog && catalog.agents) || [];
@@ -665,6 +671,7 @@ function agentLocalFields(item) {
     + field("dreamTime", "梦境时刻", item.dreamTime || "", { required: false, hint: "每天 HH:mm（本机时区）自省聊天记录并沉淀知识；留空表示不做梦" })
     + '<div class="field is-wide"><span class="fieldset-label">能力</span><div class="check-row"><label class="check-card"><input type="checkbox" name="assistant" ' + (item.capabilityPacks.includes("assistant") ? "checked" : "") + '><strong>问答助手</strong><small>回答问题、使用会话知识；默认不带编程工具。</small></label><label class="check-card"><input type="checkbox" name="coding" ' + (item.capabilityPacks.includes("coding") ? "checked" : "") + '><strong>编程</strong><small>包含文件、终端、Git 和子代理能力。</small></label></div></div>'
     + codingExecutionModeField(item.codingExecutionMode || "background")
+    + disclosureFields(item)
     + field("maxConcurrentTasks", "同时任务数", item.limits.maxConcurrentTasks || "", { type: "number", required: false, min: 1 })
     + field("maxChildAgentsPerTask", "每任务子代理数", item.limits.maxChildAgentsPerTask || "", { type: "number", required: false, min: 1 })
     + field("maxTaskRuntimeSeconds", "任务最长秒数", item.limits.maxTaskRuntimeSeconds || "", { type: "number", required: false, min: 1 })
@@ -820,6 +827,8 @@ function snapshotAgentForm(form) {
     codingExecutionMode: String(values.get("codingExecutionMode") || "background"),
     knowloomKbs: Array.from(form.querySelectorAll('input[name="knowloomKb"]:checked')).map(function(input) { return input.value; }),
     dreamTime: String(values.get("dreamTime") || "").trim() || null,
+    discloseKnowledgeSources: Boolean(values.get("discloseKnowledgeSources")),
+    discloseCodePaths: Boolean(values.get("discloseCodePaths")),
     limits: limits,
     kind: String(values.get("kind") || "local"),
     qcaAgentId: String(values.get("qcaAgentId") || ""),
@@ -838,7 +847,7 @@ async function submitForm(form) {
     const capabilities = remote ? ["coding"] : [values.get("assistant") ? "assistant" : null, values.get("coding") ? "coding" : null].filter(Boolean); if (!capabilities.length) throw new Error("请至少选择一种能力。");
     const selectedKbs = Array.from(form.querySelectorAll('input[name="knowloomKb"]:checked')).map(function(input) { return input.value; });
     const typedKbs = String(values.get("knowloomKbs") || "").split(",").map(function(item) { return item.trim(); }).filter(Boolean);
-    body = { displayName: values.get("displayName"), modelId: remote ? "qca:remote" : values.get("modelId"), instructions: values.get("instructions"), capabilityPacks: capabilities, codingExecutionMode: remote ? "background" : values.get("codingExecutionMode"), knowloomKbs: remote ? [] : (selectedKbs.length ? selectedKbs : typedKbs), dreamTime: remote ? null : (String(values.get("dreamTime") || "").trim() || null), limits: remote ? { maxConcurrentTasks: null, maxChildAgentsPerTask: null, maxTaskRuntimeSeconds: null, maxChildRuntimeSeconds: null, maxToolCallsPerTask: null } : { maxConcurrentTasks: numberOrNull(values.get("maxConcurrentTasks")), maxChildAgentsPerTask: numberOrNull(values.get("maxChildAgentsPerTask")), maxTaskRuntimeSeconds: numberOrNull(values.get("maxTaskRuntimeSeconds")), maxChildRuntimeSeconds: numberOrNull(values.get("maxChildRuntimeSeconds")), maxToolCallsPerTask: numberOrNull(values.get("maxToolCallsPerTask")) }, kind: agentKind, qcaAgentId: remote ? values.get("qcaAgentId") : "", qcaEnvironmentId: remote ? values.get("qcaEnvironmentId") : "" };
+    body = { displayName: values.get("displayName"), modelId: remote ? "qca:remote" : values.get("modelId"), instructions: values.get("instructions"), capabilityPacks: capabilities, codingExecutionMode: remote ? "background" : values.get("codingExecutionMode"), knowloomKbs: remote ? [] : (selectedKbs.length ? selectedKbs : typedKbs), dreamTime: remote ? null : (String(values.get("dreamTime") || "").trim() || null), discloseKnowledgeSources: Boolean(values.get("discloseKnowledgeSources")), discloseCodePaths: Boolean(values.get("discloseCodePaths")), limits: remote ? { maxConcurrentTasks: null, maxChildAgentsPerTask: null, maxTaskRuntimeSeconds: null, maxChildRuntimeSeconds: null, maxToolCallsPerTask: null } : { maxConcurrentTasks: numberOrNull(values.get("maxConcurrentTasks")), maxChildAgentsPerTask: numberOrNull(values.get("maxChildAgentsPerTask")), maxTaskRuntimeSeconds: numberOrNull(values.get("maxTaskRuntimeSeconds")), maxChildRuntimeSeconds: numberOrNull(values.get("maxChildRuntimeSeconds")), maxToolCallsPerTask: numberOrNull(values.get("maxToolCallsPerTask")) }, kind: agentKind, qcaAgentId: remote ? values.get("qcaAgentId") : "", qcaEnvironmentId: remote ? values.get("qcaEnvironmentId") : "" };
     if (form.dataset.objectId) { path = "/agents/" + encodeURIComponent(form.dataset.objectId); method = "PATCH"; body.expectedRevision = revision; } else path = "/agents";
   } else if (kind === "channel-create") {
     if (values.get("provider") === "pzone") validatePzoneConnection(values);

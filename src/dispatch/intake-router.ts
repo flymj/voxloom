@@ -26,6 +26,7 @@ import {
   renderCodingTaskRecoveryAcknowledgement,
 } from "./task-admission-service.ts";
 import { PublicPathPolicy } from "../presentation/public-path-policy.ts";
+import { machinePathRoots } from "../config/paths.ts";
 
 const CODING_ONLY_CLARIFICATION =
   "这个 Agent 当前只启用了编程能力。请把需求描述成明确的编程任务，例如在已绑定代码仓中完成修改、检查或测试。";
@@ -267,7 +268,9 @@ export class IntakeRouter {
       roots: codingWorkspace === null
         ? []
         : [{ path: codingWorkspace.rootPath, displayName: codingWorkspace.displayName }],
+      systemRoots: machinePathRoots(this.registry),
       knownSecrets: [agent.modelId],
+      discloseCodePaths: agent.discloseCodePaths,
     });
     const conversationContext = (input.conversationContext ?? []).slice(-8).map((message) => ({
       direction: message.direction,

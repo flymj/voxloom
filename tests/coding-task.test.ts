@@ -743,6 +743,64 @@ test("protocol-v2 direct completion uses a titled feedback card", async () => {
   });
 });
 
+test("protocol-v2 source card title uses the public task intention", async () => {
+  const value = fixture("direct-title", "direct");
+  const connection = value.registry.getConnection("c1")!;
+  value.registry.configureConnection(
+    "c1",
+    {
+      defaultAgentId: connection.defaultAgentId,
+      streamingCardTemplateId: "template-v1",
+      codingCardTemplateId: "coding-template-v1",
+      streamingCardContentKey: "content",
+    },
+    connection.revision,
+  );
+  new CodingTaskService(value.registry, value.workspaces).admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    brief: {
+      schemaVersion: "voxloom.coding-task-brief.v1",
+      intention: `检查 ${value.codingWorkspace.rootPath}/private/key.txt`,
+      steps: [],
+      deliverables: [],
+      source: "model",
+    },
+    acknowledgement: "收到，任务已进入后台。",
+    requiresWrite: false,
+    admittedAt: 20,
+  });
+  const starts: StreamStart[] = [];
+  const scheduler = new CodingNotificationScheduler({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    channels: {
+      health: () => ({ state: "ready", detail: "", updatedAt: 0 }),
+      capabilities: () => ({
+        reaction: false,
+        streamingMessage: true,
+        directSend: true,
+      }),
+      send: async () => ({ providerMessageId: "plain", mode: "proactive" }),
+      startStream: async (input) => {
+        starts.push(input);
+      },
+      updateStream: async () => {},
+    },
+    workerId: "notification-title",
+    leaseMs: 1_000,
+    maxAttempts: 3,
+  });
+
+  await scheduler.tick(21);
+
+  expect(starts).toHaveLength(1);
+  expect(starts[0]?.title).toBe("检查 private/key.txt");
+  expect(starts[0]?.title).not.toContain(value.codingWorkspace.rootPath);
+});
+
 test("protocol-v2 completion effects fail independently without changing task result", async () => {
   const value = fixture("group-a");
   const task = new CodingTaskService(value.registry, value.workspaces).admit({
@@ -856,7 +914,7 @@ test("protocol-v2 group completion sanitizes textual attribution and local paths
   const firstLine = store
     .getCodingTaskMessageEffect(task.taskId, "completion_group")!
     .content.split("\n")[0]!;
-  expect(firstLine).toBe("Bad Name [本地路径已隐藏] 发起的编程任务已完成。");
+  expect(firstLine).toBe("Bad Name 本地文件 发起的编程任务已完成。");
   expect(firstLine).not.toContain("@");
   expect(firstLine).not.toContain("\r");
   expect(firstLine).not.toContain("/Users/operator");
@@ -903,6 +961,60 @@ test("protocol-v2 completion messages render only the public projection", () => 
   expect(content).toContain("公开摘要：实现与验证均已完成。");
   expect(content).not.toContain("/Users/operator/secret-repository");
   expect(content).not.toContain("do-not-publish");
+});
+
+test("protocol-v2 completion floors workspace pool paths under disclosure", () => {
+  const value = fixture("group-pool-floor");
+  const poolRoot = mkdtempSync(join(tmpdir(), "voxloom-external-pool-"));
+  roots.push(poolRoot);
+  const node = value.registry.ensureLocalExecutionNode();
+  value.registry.createWorkspacePool({
+    nodeId: node.nodeId,
+    displayName: "External pool",
+    rootPath: poolRoot,
+    labels: [],
+    maxConcurrentLeases: 1,
+  });
+  const agent = value.registry.updateAgent(value.agent.agentId, value.agent.revision, {
+    discloseCodePaths: true,
+  });
+  const service = new CodingTaskService(value.registry, value.workspaces);
+  const task = service.admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent,
+    codingWorkspace: value.codingWorkspace,
+    acknowledgement: "收到。",
+    admittedAt: 20,
+  });
+  const store = value.workspaces.open(value.installation);
+  const completed = store.transitionCodingTask({
+    taskId: task.taskId,
+    expectedRevision: task.revision,
+    expectedStatus: "queued",
+    nextStatus: "completed",
+    updatedAt: 30,
+    eventType: "test.completed",
+    detail: {},
+    patch: {
+      publicProjection: {
+        ...task.publicProjection,
+        status: "completed",
+        summary: `\`\`\`\n${poolRoot}/run-1/result.txt\n\`\`\``,
+        resumable: false,
+      },
+      completedAt: 30,
+    },
+  });
+
+  service.reconcileInstallation(value.installation, 31);
+
+  const content = store.listCodingTaskMessageEffects(task.taskId)
+    .filter((effect) => effect.kind !== "acceptance")
+    .map((effect) => effect.content)
+    .join("\n");
+  expect(content).toContain("本地文件");
+  expect(content).not.toContain(poolRoot);
 });
 
 test("protocol-v2 direct-origin completion creates no group effect", () => {

@@ -35,6 +35,7 @@ import {
 } from "./task-attempt-model.ts";
 import { materializeCodingTaskCompletionEffects } from "./notification-service.ts";
 import { PublicPathPolicy } from "../presentation/public-path-policy.ts";
+import { machinePathRoots } from "../config/paths.ts";
 import { retainCodingTaskContext } from "./task-context.ts";
 import { canonicalDigest, canonicalJson, sha256Text } from "./canonical-digest.ts";
 import { ACTIVATION_RESEND_REQUIRED } from "../runtime/coding-task-runtime.ts";
@@ -72,6 +73,7 @@ function resolveExecutionTier(input: {
 
 export interface CodingTaskSchedulePort {
   getCodingWorkspace?(codingWorkspaceId: string): CodingWorkspaceDefinition | null;
+  listWorkspacePools?(): readonly { rootPath: string }[];
   ensureCodingTaskSchedule(input: {
     taskId: string;
     installationId: string;
@@ -212,6 +214,25 @@ export class CodingTaskService {
     } = { executorKind: "runtime", executorIdentity: "" },
   ) {}
 
+  /**
+   * The one place this service builds a policy. systemRoots is always supplied
+   * because PublicPathPolicy refuses code-path disclosure without it, so the
+   * machine prefix stays hidden whichever way the Agent is configured.
+   */
+  #pathPolicy(
+    workspace: { rootPath: string; displayName: string } | null,
+    discloseCodePaths: boolean,
+  ): PublicPathPolicy {
+    return new PublicPathPolicy({
+      roots: workspace === null
+        ? []
+        : [{ path: workspace.rootPath, displayName: workspace.displayName }],
+      systemRoots: machinePathRoots(this.schedule),
+      knownSecrets: this.executor.knownSecrets?.() ?? [],
+      discloseCodePaths,
+    });
+  }
+
   referenceResultIdsForMessage(
     installation: ConversationInstallation,
     message: string,
@@ -319,6 +340,7 @@ export class CodingTaskService {
       capabilityPacks: [...agent.capabilityPacks],
       codingExecutionMode: agent.codingExecutionMode,
       limits: { ...agent.limits },
+      discloseCodePaths: agent.discloseCodePaths,
     };
     const authoritySnapshot = {
       capabilities: ["coding"] as ["coding"],
@@ -345,13 +367,7 @@ export class CodingTaskService {
       deliverables: [],
       source: "fallback" as const,
     };
-    const publicPolicy = new PublicPathPolicy({
-      roots: [{
-        path: codingWorkspace.rootPath,
-        displayName: codingWorkspace.displayName,
-      }],
-      knownSecrets: this.executor.knownSecrets?.() ?? [],
-    });
+    const publicPolicy = this.#pathPolicy(codingWorkspace, agent.discloseCodePaths);
     const publicProjection = {
       schemaVersion: "voxloom.coding-public-projection.v1" as const,
       intention: publicPolicy.sanitize(taskBrief.intention).slice(0, 2_000),
@@ -539,6 +555,10 @@ export class CodingTaskService {
       capabilityPacks: [...agent.capabilityPacks],
       codingExecutionMode: agent.codingExecutionMode,
       limits: { ...agent.limits },
+      // A delegate runs on a machine VoxLoom cannot enumerate, so there is no
+      // root to relativize against. Disclosure stays closed: printing the
+      // remote's absolute paths verbatim is what the hidden-path floor forbids.
+      discloseCodePaths: false,
     };
     const authoritySnapshot = {
       capabilities: ["coding"] as ["coding"],
@@ -564,10 +584,7 @@ export class CodingTaskService {
       deliverables: [],
       source: "fallback" as const,
     };
-    const publicPolicy = new PublicPathPolicy({
-      roots: [],
-      knownSecrets: this.executor.knownSecrets?.() ?? [],
-    });
+    const publicPolicy = this.#pathPolicy(null, false);
     const publicProjection = {
       schemaVersion: "voxloom.coding-public-projection.v1" as const,
       intention: publicPolicy.sanitize(taskBrief.intention).slice(0, 2_000),
@@ -1437,10 +1454,10 @@ export class CodingTaskService {
     if (codingWorkspace === null || codingWorkspace === undefined) {
       throw new Error("coding task workspace is unavailable for public repair");
     }
-    const summary = new PublicPathPolicy({
-      roots: [{ path: codingWorkspace.rootPath, displayName: codingWorkspace.displayName }],
-      knownSecrets: this.executor.knownSecrets?.() ?? [],
-    }).sanitize(input.summary).trim().slice(0, 6_000);
+    const summary = this.#pathPolicy(
+      codingWorkspace,
+      current.agentSnapshot.discloseCodePaths,
+    ).sanitize(input.summary).trim().slice(0, 6_000);
     if (summary === "") throw new Error("coding task public repair summary is required");
     const publicProjection = {
       ...current.publicProjection,
@@ -1540,10 +1557,9 @@ export class CodingTaskService {
           : "coding attempt authority changed; create a new attempt",
       );
     }
-    const policy = new PublicPathPolicy({
-      roots: [{ path: workspace.rootPath, displayName: workspace.displayName }],
-      knownSecrets: this.executor.knownSecrets?.() ?? [],
-    });
+    const discloseCodePaths =
+      store.getCodingTask(task.taskId)?.agentSnapshot.discloseCodePaths ?? false;
+    const policy = this.#pathPolicy(workspace, discloseCodePaths);
     const content = policy.sanitize(input.content).slice(0, 64_000);
     const reply: CodingAttemptInput = {
       attemptId: attempt.attemptId,
@@ -2006,10 +2022,10 @@ export class CodingTaskService {
       ...permissionBase,
       snapshotDigest: canonicalDigest(permissionBase),
     };
-    const pathPolicy = new PublicPathPolicy({
-      roots: [{ path: workspace.rootPath, displayName: workspace.displayName }],
-      knownSecrets: this.executor.knownSecrets?.() ?? [],
-    });
+    const pathPolicy = this.#pathPolicy(
+      workspace,
+      input.legacyTask.agentSnapshot.discloseCodePaths,
+    );
     const references = [...previousSpec.references];
     if (input.predecessor.resultId !== null) {
       const priorResult = input.store.getCodingTaskResult(input.predecessor.resultId);
@@ -2177,6 +2193,9 @@ export class CodingTaskService {
           ensure.call(this.schedule, input),
         releaseCodingTaskCompletionSchedules: (taskId, releasedAt) =>
           release.call(this.schedule, taskId, releasedAt),
+        getCodingWorkspace: (codingWorkspaceId) =>
+          this.schedule.getCodingWorkspace?.(codingWorkspaceId) ?? null,
+        listWorkspacePools: () => this.schedule.listWorkspacePools?.() ?? [],
       },
       store,
       task,

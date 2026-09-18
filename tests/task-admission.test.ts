@@ -77,8 +77,8 @@ test("projects an immutable result reference without authority or private paths"
     summary: "实现位于 src/dispatch.ts",
     facts: ["入口会读取 src/config.ts"],
     evidence: [{ locator: "src/dispatch.ts:20" }],
-    artifacts: [{ reference: "[本地路径已隐藏]" }],
-    gaps: ["尚未检查 [本地路径已隐藏]"],
+    artifacts: [{ reference: "本地文件" }],
+    gaps: ["尚未检查 本地文件"],
   });
   expect(JSON.stringify(reference)).not.toMatch(/authority|permission|capabilit/iu);
   expect(JSON.stringify(reference)).not.toContain("/Users/name");

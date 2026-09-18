@@ -469,6 +469,70 @@ test("configures and validates the Agent coding execution mode", async () => {
   });
 });
 
+test("configures and validates per-Agent path disclosure", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "voxloom-cli-agent-disclosure-"));
+  roots.push(dataDir);
+  const createdResult = await runCli([
+    "--data-dir", dataDir,
+    "agent", "add",
+    "--name", "Open Books",
+    "--model", "fixture:model",
+    "--capabilities", "coding",
+    "--disclose-knowledge-sources", "true",
+    "--disclose-code-paths", "true",
+    "--json",
+  ]);
+  expect(createdResult.code).toBe(0);
+  const created = JSON.parse(createdResult.stdout) as {
+    agentId: string;
+    revision: number;
+  };
+  expect(JSON.parse(createdResult.stdout)).toMatchObject({
+    discloseKnowledgeSources: true,
+    discloseCodePaths: true,
+  });
+
+  const closedResult = await runCli([
+    "--data-dir", dataDir,
+    "agent", "add",
+    "--name", "Closed Books",
+    "--model", "fixture:model",
+    "--json",
+  ]);
+  expect(closedResult.code).toBe(0);
+  expect(JSON.parse(closedResult.stdout)).toMatchObject({
+    discloseKnowledgeSources: false,
+    discloseCodePaths: false,
+  });
+
+  const invalid = await runCli([
+    "--data-dir", dataDir,
+    "agent", "update",
+    "--agent", created.agentId,
+    "--expected-revision", String(created.revision),
+    "--disclose-code-paths", "yes",
+    "--json",
+  ]);
+  expect(invalid.code).toBe(2);
+  expect(invalid.stderr).toContain("--disclose-code-paths must be true or false");
+
+  // Omitting a toggle preserves it; naming one turns it off.
+  const partial = await runCli([
+    "--data-dir", dataDir,
+    "agent", "update",
+    "--agent", created.agentId,
+    "--expected-revision", String(created.revision),
+    "--disclose-code-paths", "false",
+    "--json",
+  ]);
+  expect(partial.code).toBe(0);
+  expect(JSON.parse(partial.stdout)).toMatchObject({
+    discloseKnowledgeSources: true,
+    discloseCodePaths: false,
+    revision: created.revision + 1,
+  });
+});
+
 test("never accepts a ClientSecret command-line flag", async () => {
   const result = await runCli([
     "channel",
@@ -1270,7 +1334,7 @@ test("doctor deep proves two isolated groups without live credentials", async ()
   expect(report.codingForegroundRecovery).toBe("passed");
   expect(report.codingProtocolCompatibility).toBe("passed");
   expect(report.codingTaskDiagnostics).toMatchObject({
-    registrySchemaVersion: 34,
+    registrySchemaVersion: 35,
     workspaceSchemaVersions: [],
     schedulesWithoutTasks: { count: 0, ids: [] },
     tasksWithoutSchedules: { count: 0, ids: [] },

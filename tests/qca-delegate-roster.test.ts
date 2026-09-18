@@ -88,7 +88,7 @@ describe("buildRemoteDelegateRoster", () => {
     // agentCreateSchema caps displayName at 120 (domain.ts:100), the same bound
     // DISPLAY_NAME_MAXIMUM clips to, so the clip looks unreachable. Sanitization
     // can expand instead of shrink: #sanitizePath swaps a matched absolute path
-    // for "[本地路径已隐藏]", eight characters for as few as two. The clip is what
+    // for "本地文件", four characters for as few as two. The clip is what
     // keeps the entry inside the bound the prompt budget was sized against.
     qcaAgent(registry, `${"A".repeat(117)} /a`, "远端执行者。");
     const roster = buildRemoteDelegateRoster(registry, DEFAULT_PUBLIC_PATH_POLICY);

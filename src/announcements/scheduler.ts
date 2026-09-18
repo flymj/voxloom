@@ -1,9 +1,11 @@
 import type { ChannelAdapter } from "../channels/contracts.ts";
 import { ChannelSendError } from "../channels/contracts.ts";
+import { machinePathRoots } from "../config/paths.ts";
+import { PublicPathPolicy } from "../presentation/public-path-policy.ts";
 import { redactSensitiveText } from "../secrets/credential-store.ts";
 import type { Registry } from "../storage/registry.ts";
 import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
-import type { ClaimedAnnouncementDelivery } from "./model.ts";
+import type { AgentAnnouncement, ClaimedAnnouncementDelivery } from "./model.ts";
 
 const DEFAULT_POLL_MS = 500;
 
@@ -110,7 +112,7 @@ export class AnnouncementScheduler {
         replyToMessageId: null,
       }, {
         format: "markdown",
-        text: announcement.body,
+        text: this.#publicBody(announcement),
       });
       store.settleDelivery({
         announcementId: announcement.announcementId,
@@ -143,6 +145,18 @@ export class AnnouncementScheduler {
     return true;
   }
 
+  #publicBody(announcement: AgentAnnouncement): string {
+    const agent = this.#registry.getAgentRevision(
+      announcement.agentId,
+      announcement.agentRevision,
+    );
+    return new PublicPathPolicy({
+      systemRoots: machinePathRoots(this.#registry),
+      knownSecrets: this.#knownSecrets(),
+      discloseCodePaths: agent?.discloseCodePaths ?? false,
+    }).sanitize(announcement.body);
+  }
+
   #retainMemory(
     delivery: ClaimedAnnouncementDelivery,
     now: number,
@@ -157,7 +171,7 @@ export class AnnouncementScheduler {
         targetId: delivery.target.targetId,
         agentId: delivery.announcement.agentId,
         agentDisplayName: delivery.announcement.agentDisplayName,
-        text: delivery.announcement.body,
+        text: this.#publicBody(delivery.announcement),
         recordedAt: now,
       });
       this.#registry.announcements().markMemoryRetained({

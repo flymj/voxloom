@@ -54,6 +54,7 @@ import type { QcaDelegateProbe } from "../qca/delegate-roster.ts";
 import { canFrontConversation } from "../qca/remote-agent.ts";
 import { renderCodingTaskStreamingUnavailableAcknowledgement } from "./task-admission-service.ts";
 import { PublicPathPolicy } from "../presentation/public-path-policy.ts";
+import { machinePathRoots } from "../config/paths.ts";
 import {
   publicReplyText,
   StreamDelivery,
@@ -922,7 +923,9 @@ export class Dispatcher {
         try {
           knowledgeInstruction = workspace === undefined
             ? null
-            : await this.#knowledge.build(workspace, event.text, agent.knowloomKbs);
+            : await this.#knowledge.build(workspace, event.text, agent.knowloomKbs, {
+                discloseSources: agent.discloseKnowledgeSources,
+              });
         } catch {
           knowledgeInstruction = null;
         }
@@ -1113,7 +1116,14 @@ export class Dispatcher {
       contentKey: input.contentKey,
       modelId: input.task.agentSnapshot.modelId,
       reactionEnabled: input.reactionEnabled,
-      pathPolicy: this.#pathPolicy(input.installation),
+      // The frozen snapshot, not the live Agent: foregroundCodingResult embeds
+      // task.publicProjection.summary, which was projected under the snapshot's
+      // own setting. Reading the live Agent here would let an operator flipping
+      // the toggle mid-task either widen or re-hide text that is already frozen.
+      pathPolicy: this.#pathPolicy(
+        input.installation,
+        input.task.agentSnapshot.discloseCodePaths,
+      ),
     });
     await delivery.start(input.preamble);
     await this.#codingCoordinator!.executeClaimed({
@@ -1541,7 +1551,10 @@ export class Dispatcher {
     });
   }
 
-  #pathPolicy(installation: ConversationInstallation): PublicPathPolicy {
+  #pathPolicy(
+    installation: ConversationInstallation,
+    discloseCodePaths?: boolean,
+  ): PublicPathPolicy {
     const workspace = installation.codingWorkspaceId === null
       ? null
       : this.#registry.getCodingWorkspace(installation.codingWorkspaceId);
@@ -1549,7 +1562,10 @@ export class Dispatcher {
       roots: workspace === null
         ? []
         : [{ path: workspace.rootPath, displayName: workspace.displayName }],
+      systemRoots: this.#systemRoots(),
       knownSecrets: this.#knownSecrets(),
+      discloseCodePaths: discloseCodePaths ??
+        (this.#disclosureAgent(installation)?.discloseCodePaths ?? false),
     });
   }
 
@@ -1560,8 +1576,33 @@ export class Dispatcher {
       inbox.event.conversationId,
     );
     return installation === null
-      ? new PublicPathPolicy({ knownSecrets: this.#knownSecrets() })
+      ? new PublicPathPolicy({
+          systemRoots: this.#systemRoots(),
+          knownSecrets: this.#knownSecrets(),
+        })
       : this.#pathPolicy(installation);
+  }
+
+  #systemRoots(): string[] {
+    return machinePathRoots(this.#registry);
+  }
+
+  /**
+   * Presentation must stay alive on failure paths, so this mirrors the pinning
+   * rule of Registry.resolveInstallationAgent without its integrity throw.
+   * Where that method throws — a pinned installation with no revision recorded
+   * — this returns null so the restrictive default applies: falling through to
+   * the latest revision would disclose paths under an Agent nobody pinned.
+   */
+  #disclosureAgent(installation: ConversationInstallation): AgentDefinition | null {
+    if (installation.agentRevisionPolicy === "pinned") {
+      if (installation.pinnedAgentRevision === null) return null;
+      return this.#registry.getAgentRevision(
+        installation.agentId,
+        installation.pinnedAgentRevision,
+      );
+    }
+    return this.#registry.getAgent(installation.agentId);
   }
 }
 

@@ -121,7 +121,7 @@ class RecordingChannel implements ChannelAdapter {
   }
 }
 
-function setup(pathPolicy?: PublicPathPolicy) {
+function setup(pathPolicy?: PublicPathPolicy, question = "你好") {
   const root = mkdtempSync(join(tmpdir(), "voxloom-stream-delivery-"));
   const registry = Registry.open(join(root, "registry.sqlite"));
   fixtures.push({ root, registry });
@@ -144,7 +144,7 @@ function setup(pathPolicy?: PublicPathPolicy) {
     senderDisplayName: "Fly",
     mentioned: false,
     messageType: "text",
-    text: "你好",
+    text: question,
     occurredAt: 1,
     receivedAt: 1,
   }).inboxId;
@@ -176,6 +176,17 @@ function setup(pathPolicy?: PublicPathPolicy) {
   });
   return { registry, inboxId, channel, scheduler, clock, delivery, run };
 }
+
+test("sanitizes the source message used as the stream card title", async () => {
+  const fixture = setup(
+    new PublicPathPolicy({ systemRoots: ["/Users/name"], discloseCodePaths: true }),
+    "检查 /Users/name/private/key.txt",
+  );
+
+  await fixture.delivery().start();
+
+  expect(fixture.channel.starts[0]?.title).toBe("检查 本地文件");
+});
 
 test("adds generation metadata only when a streamed answer completes", async () => {
   const fixture = setup();
