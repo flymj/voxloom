@@ -2190,6 +2190,8 @@ test("fans coding work through one Runtime parent and persists isolated children
   expect(runtime.runCalls[0]?.taskSpecDigest).toMatch(/^sha256:/);
   expect(runtime.runCalls[0]?.authorityDigest).toMatch(/^sha256:/);
   expect(runtime.runCalls[0]?.effectiveInputDigest).toMatch(/^sha256:/);
+  expect(runtime.runCalls[0]?.instructions.some((instruction) =>
+    instruction.startsWith("AUTHORIZED_CODING_AUTONOMY\n"))).toBe(true);
   expect(JSON.stringify(runtime.runCalls[0])).toContain("agent_task.spawn");
   expect(JSON.stringify(runtime.runCalls[0])).toContain("5");
   expect(JSON.stringify(runtime.runCalls[0])).toContain("180");
@@ -2866,6 +2868,8 @@ test("Aerie executor identity and waiting task remain durable until explicit res
     knowloomKbs: ["kb_9b2a4a05629b4261a31eafce396d7af5"],
   });
   expect(calls[0]?.instructions.join("\n")).toContain("source-grounded comments");
+  expect(calls[0]?.instructions.some((instruction) =>
+    instruction.startsWith("AUTHORIZED_CODING_AUTONOMY\n"))).toBe(true);
   expect(calls[0]?.instructions.join("\n")).not.toContain("Runtime-governed tools");
   expect(calls[0]?.existingSessionId).toBeUndefined();
   expect(calls[0]?.existingRunId).toBeUndefined();

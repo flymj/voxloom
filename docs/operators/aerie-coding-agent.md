@@ -78,6 +78,19 @@ Ordinary knowledge questions remain immediate main-Agent answers. Read-only
 coding work receives no write authority; implementation work uses Aerie's
 controlled-write workflow.
 
+Intake classification uses a tool-free model completion, so it cannot submit
+plans, request a Plan-to-Build approval, or start repository work. Authorized
+coding work chooses its implementation and verification methods autonomously;
+when requested, it delivers an MR/PR for human review without merging it.
+Conversation runs receive bounded recent messages from the same installation
+to resolve references across group members. If essential information is still
+missing, a Runtime question is shown in the conversation and releases the
+message lane; the same sender's next reply resumes that question. Unexpected
+approval waits are surfaced as blockers rather than silently approved.
+Question replies currently accept text only. The suspended Run retains its
+original images; a new image reply is rejected with a visible text-reply hint
+without consuming the question.
+
 The main Agent owns a logical task and its conversation lineage. Every run is
 an immutable attempt with a fresh permission snapshot and frozen TaskSpec.
 Aerie receives that TaskSpec plus bounded result references, never the raw

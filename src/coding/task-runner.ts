@@ -21,6 +21,7 @@ import { ACTIVATION_RESEND_REQUIRED } from "../runtime/coding-task-runtime.ts";
 import { canonicalDigest } from "./canonical-digest.ts";
 import { readInboundImages } from "../media/inbound-image-store.ts";
 import { CodingCommandService } from "./coding-command-service.ts";
+import { AUTHORIZED_CODING_AUTONOMY } from "./autonomy-policy.ts";
 import type {
   CodingArtifact,
   CodingEvidence,
@@ -744,6 +745,7 @@ function codingInstructions(task: CodingTaskRecord): string[] {
   if (task.executorKind === "aerie") {
     return [
       task.agentSnapshot.instructions,
+      AUTHORIZED_CODING_AUTONOMY,
       [
         "Execute this durable coding task in the bound repository context and verify the result before completion.",
         task.authoritySnapshot.requiresWrite
@@ -772,6 +774,7 @@ function codingInstructions(task: CodingTaskRecord): string[] {
   }
   return [
     task.agentSnapshot.instructions,
+    AUTHORIZED_CODING_AUTONOMY,
     [
       "Execute this durable coding task and verify the result before completion.",
       "Do not wait for Plan approval; execute with the available tools.",

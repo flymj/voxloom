@@ -64,18 +64,13 @@ test("run status mapping keeps partial distinct instead of flattening to failed"
   expect(mapRuntimeRunStatus("")).toBe("failed");
 });
 
-test("unified intake resolves route and coding brief in one read-only Runtime call", async () => {
-  const calls: GenericRunInput[] = [];
+test("unified intake resolves route and coding brief in one tool-free model completion", async () => {
+  const calls: Parameters<RuntimeHost["completePrompt"]>[0][] = [];
   const host = Object.create(RuntimeHost.prototype) as RuntimeHost;
-  Object.defineProperty(host, "run", {
-    value: async (input: GenericRunInput) => {
+  Object.defineProperty(host, "completePrompt", {
+    value: async (input: Parameters<RuntimeHost["completePrompt"]>[0]) => {
       calls.push(input);
-      return {
-        correlationId: input.correlationId,
-        runtimeSessionId: "session-intake",
-        runtimeRunId: "run-intake",
-        status: "completed" as const,
-        resultText: JSON.stringify({
+      return JSON.stringify({
           schemaVersion: "voxloom.intake-decision.v1",
           status: "ready",
           route: "coding_task",
@@ -89,9 +84,7 @@ test("unified intake resolves route and coding brief in one read-only Runtime ca
             source: "model",
           },
           source: "model",
-        }),
-        errorText: "",
-      };
+        });
     },
   });
 
@@ -114,11 +107,9 @@ test("unified intake resolves route and coding brief in one read-only Runtime ca
   });
   expect(calls).toHaveLength(1);
   expect(calls[0]).toMatchObject({
-    requestedCapabilities: ["read"],
-    intentMode: "fast",
+    requestId: "voxloom:intake:inbox-1",
+    modelId: "fixture:model",
   });
-  expect(calls[0]?.repositoryRoot).toBeUndefined();
-  expect(calls[0]?.workspaceRoot).toBeUndefined();
   expect(calls[0]?.message).not.toContain("repositoryRoot");
   expect(JSON.parse(calls[0]!.message)).toMatchObject({
     current_time: "2026-08-30T00:00:00.000Z",
@@ -127,22 +118,15 @@ test("unified intake resolves route and coding brief in one read-only Runtime ca
       silent_repository_days: 90,
     },
   });
-  expect(calls[0]?.instructions.join("\n")).toContain("低风险");
-  expect(calls[0]?.instructions.join("\n")).toContain("最近 7 天");
-  expect(calls[0]?.instructions.join("\n")).toContain("中等置信度");
+  expect(calls[0]?.systemPrompt).toContain("低风险");
+  expect(calls[0]?.systemPrompt).toContain("最近 7 天");
+  expect(calls[0]?.systemPrompt).toContain("中等置信度");
 });
 
 test("invalid unified intake projections carry a deterministic contract error", async () => {
   const host = Object.create(RuntimeHost.prototype) as RuntimeHost;
-  Object.defineProperty(host, "run", {
-    value: async () => ({
-      correlationId: "prepare:invalid",
-      runtimeSessionId: "session-invalid",
-      runtimeRunId: "run-invalid",
-      status: "completed" as const,
-      resultText: "[]",
-      errorText: "",
-    }),
+  Object.defineProperty(host, "completePrompt", {
+    value: async () => "[]",
   });
 
   let caught: unknown = null;
@@ -166,13 +150,8 @@ test("invalid unified intake projections carry a deterministic contract error", 
 
 test("unified intake recovers a fenced final decision instead of failing the inbox", async () => {
   const host = Object.create(RuntimeHost.prototype) as RuntimeHost;
-  Object.defineProperty(host, "run", {
-    value: async () => ({
-      correlationId: "prepare:fenced",
-      runtimeSessionId: "session-fenced",
-      runtimeRunId: "run-fenced",
-      status: "completed" as const,
-      resultText: [
+  Object.defineProperty(host, "completePrompt", {
+    value: async () => [
         "判断结果：",
         "```json",
         JSON.stringify({
@@ -185,8 +164,6 @@ test("unified intake recovers a fenced final decision instead of failing the inb
         }),
         "```",
       ].join("\n"),
-      errorText: "",
-    }),
   });
 
   await expect(host.resolveIntake({
@@ -201,77 +178,21 @@ test("unified intake recovers a fenced final decision instead of failing the inb
   })).resolves.toMatchObject({ route: "sync_answer", confidence: 0.9 });
 });
 
-test("unified intake accepts the first valid public output without expanding another model turn", async () => {
-  const decision = JSON.stringify({
-    schemaVersion: "voxloom.intake-decision.v2",
-    status: "ready",
-    route: "sync_answer",
-    confidence: 0.8,
-    source: "model",
-  });
-  const cancelled: Array<{ runtimeRunId: string; operationId: string }> = [];
-  let expanded = false;
-  const host = Object.create(RuntimeHost.prototype) as RuntimeHost;
+test("unified intake never submits or cancels a coding run to classify a message", async () => {
+  const calls: Parameters<RuntimeHost["completePrompt"]>[0][] = [];
+  const host = intakeHostWith(calls);
   Object.defineProperty(host, "run", {
-    value: async (
-      input: GenericRunInput,
-      options: RuntimeRunOptions = {},
-    ) => {
-      await options.onStarted?.({
-        runtimeSessionId: "session-intake",
-        runtimeRunId: "run-intake",
-      });
-      await options.onOutput?.({
-        kind: "started",
-        sequence: 1,
-        outputId: "model-turn-1",
-        occurredAt: 1,
-      });
-      await options.onOutput?.({
-        kind: "delta",
-        sequence: 2,
-        outputId: "model-turn-1",
-        occurredAt: 2,
-        delta: decision,
-      });
-      expanded = true;
-      return {
-        correlationId: input.correlationId,
-        runtimeSessionId: "session-intake",
-        runtimeRunId: "run-intake",
-        status: "partial" as const,
-        resultText: "This should never become the intake result.",
-        errorText: "completion gate rejected the route and expanded the run",
-      };
-    },
+    value: async () => { throw new Error("intake must not enter an agent run"); },
   });
   Object.defineProperty(host, "cancelCodingTask", {
-    value: async (input: { runtimeRunId: string; operationId: string }) => {
-      cancelled.push(input);
-    },
+    value: async () => { throw new Error("intake must not need a run cancellation"); },
   });
 
-  const result = await host.resolveIntake({
-    correlationId: "intake:early-route",
-    sessionScopeId: "intake:early-route",
-    workspaceId: "workspace-1",
-    instructionRevision: 1,
-    modelId: "fixture:model",
-    message: "怎么让 reviewing 停下来？",
-    capabilityPacks: ["assistant", "coding"],
-    codingWorkspace: { available: true, displayName: "VoxLoom" },
-  });
-
-  expect(result).toMatchObject({
+  await expect(host.resolveIntake(intakeInput)).resolves.toMatchObject({
     status: "ready",
     route: "sync_answer",
-    confidence: 0.8,
   });
-  expect(expanded).toBe(false);
-  expect(cancelled).toEqual([{
-    runtimeRunId: "run-intake",
-    operationId: "voxloom:intake-accepted:intake:early-route",
-  }]);
+  expect(calls).toHaveLength(1);
 });
 
 const intakeInput = {
@@ -285,34 +206,27 @@ const intakeInput = {
   codingWorkspace: { available: true, displayName: "VoxLoom" },
 };
 
-function intakeHostWith(calls: GenericRunInput[]): RuntimeHost {
+function intakeHostWith(calls: Parameters<RuntimeHost["completePrompt"]>[0][]): RuntimeHost {
   const host = Object.create(RuntimeHost.prototype) as RuntimeHost;
-  Object.defineProperty(host, "run", {
-    value: async (input: GenericRunInput) => {
+  Object.defineProperty(host, "completePrompt", {
+    value: async (input: Parameters<RuntimeHost["completePrompt"]>[0]) => {
       calls.push(input);
-      return {
-        correlationId: input.correlationId,
-        runtimeSessionId: "session-intake",
-        runtimeRunId: "run-intake",
-        status: "completed" as const,
-        resultText: JSON.stringify({
+      return JSON.stringify({
           schemaVersion: "voxloom.intake-decision.v2",
           status: "ready",
           route: "sync_answer",
           confidence: 0.95,
           source: "model",
-        }),
-        errorText: "",
-      };
+        });
     },
   });
   return host;
 }
 
 test("the intake prompt says nothing about delegation when no remote delegate exists", async () => {
-  const calls: GenericRunInput[] = [];
+  const calls: Parameters<RuntimeHost["completePrompt"]>[0][] = [];
   await intakeHostWith(calls).resolveIntake(intakeInput);
-  const instructions = calls[0]!.instructions.join("\n");
+  const instructions = calls[0]!.systemPrompt;
   expect(instructions).toContain("三种结构之一");
   expect(instructions).toContain("不得输出绝对路径");
   expect(instructions).not.toContain("remote_delegate");
@@ -322,7 +236,7 @@ test("the intake prompt says nothing about delegation when no remote delegate ex
 });
 
 test("the intake prompt offers remote_delegate and warns it has no team knowledge when a roster exists", async () => {
-  const calls: GenericRunInput[] = [];
+  const calls: Parameters<RuntimeHost["completePrompt"]>[0][] = [];
   await intakeHostWith(calls).resolveIntake({
     ...intakeInput,
     remoteDelegates: [
@@ -338,7 +252,7 @@ test("the intake prompt offers remote_delegate and warns it has no team knowledg
       },
     ],
   });
-  const instructions = calls[0]!.instructions.join("\n");
+  const instructions = calls[0]!.systemPrompt;
   expect(instructions).toContain("四种结构之一");
   expect(instructions).toContain('"route":"remote_delegate"');
   expect(instructions).toContain('"delegateAgentId"');
@@ -365,9 +279,9 @@ test("the intake prompt offers remote_delegate and warns it has no team knowledg
 });
 
 test("an empty delegate roster is indistinguishable from no roster at all", async () => {
-  const calls: GenericRunInput[] = [];
+  const calls: Parameters<RuntimeHost["completePrompt"]>[0][] = [];
   await intakeHostWith(calls).resolveIntake({ ...intakeInput, remoteDelegates: [] });
-  const instructions = calls[0]!.instructions.join("\n");
+  const instructions = calls[0]!.systemPrompt;
   expect(instructions).toContain("三种结构之一");
   expect(instructions).not.toContain("remote_delegate");
   expect(JSON.parse(calls[0]!.message)).not.toHaveProperty("remote_delegates");
@@ -390,6 +304,316 @@ class RecordingGateway implements llmGateway.ModelGateway {
     for await (const event of this.delegate.astream(request)) yield event;
   }
 }
+
+function suspendedRuntimeHost(input: {
+  initialStatus: string;
+  suspendedStatus: string;
+  wait: Record<string, unknown>;
+  questions?: Record<string, unknown>[];
+  settledResult?: string;
+  projectionDelayReads?: number;
+}) {
+  const root = mkdtempSync(join(tmpdir(), "voxloom-runtime-suspension-"));
+  const paths = resolvePaths(root);
+  const registry = Registry.open(paths.registryDb);
+  let projectionReads = 0;
+  const handle = {
+    async dispatch(method: string) {
+      const result = (() => {
+        switch (method) {
+          case "runtime.coding.register_repository":
+            return { repository: { repository_id: "repo-wait" } };
+          case "runtime.coding.create_session":
+            return { session: { session_id: "session-wait", capability_defaults: ["read"] } };
+          case "runtime.coding.lookup_submission":
+            return { receipt: { run_id: "run-wait" } };
+          case "runtime.coding.get_run":
+            return { task: { task_id: "task-wait", status: input.initialStatus, message: input.settledResult ?? "", error: "" } };
+          case "runtime.coding.delivery_state":
+            if (projectionReads++ < (input.projectionDelayReads ?? 0)) {
+              return { delivery_state: { status: "running", wait: {}, questions: [] } };
+            }
+            return { delivery_state: { status: input.settledResult === undefined ? input.suspendedStatus : "completed", wait: input.wait, questions: input.questions ?? [] } };
+          default:
+            throw new Error(`Unexpected Runtime dispatch: ${method}`);
+        }
+      })();
+      return { status: 200, payload: { ok: true, result } };
+    },
+    async *followRunEvents(_runId: string, afterSequence: number) {
+      if (afterSequence < 7) {
+        yield {
+          type: "run.suspended", sequence: 7, occurred_at: 1,
+          data: { status: input.suspendedStatus, wait: input.wait },
+        };
+      }
+      if (input.settledResult !== undefined) return;
+      // The actual Runtime tail stays open until the question is answered.
+      // Throwing here catches a consumer that would park indefinitely.
+      throw new Error("RuntimeHost kept following a suspended Run");
+    },
+  };
+  const host = Reflect.construct(RuntimeHost, [handle, { paths, sessionStore: registry }, undefined]) as RuntimeHost;
+  return {
+    host,
+    input: {
+      correlationId: "inbox-wait", sessionScopeId: "scope-wait",
+      workspaceId: "workspace-wait", instructionRevision: 1,
+      requestedCapabilities: ["read"], instructions: [],
+      modelId: "fixture:model", message: "继续处理",
+    } satisfies GenericRunInput,
+    close() {
+      registry.close();
+      rmSync(root, { recursive: true, force: true });
+    },
+  };
+}
+
+test("returns the actual clarification when a live Runtime Run suspends", async () => {
+  const fixture = suspendedRuntimeHost({
+    initialStatus: "running",
+    suspendedStatus: "waiting_user",
+    wait: {
+      kind: "user", question_id: "question-private-id",
+      questions: [{
+        question: "应兼容哪个插件格式？",
+        options: [{ label: "当前会话提供的格式", description: "按已有示例处理" }],
+      }],
+    },
+  });
+  try {
+    const result = await fixture.host.run(fixture.input);
+    expect(result.status).toBe("partial");
+    expect(result.resultText).toContain("应兼容哪个插件格式？");
+    expect(result.resultText).toContain("当前会话提供的格式");
+    expect(result.resultText).not.toContain("question-private-id");
+  } finally {
+    fixture.close();
+  }
+});
+
+test("recovers an unanswered question when replay starts after its suspension event", async () => {
+  const fixture = suspendedRuntimeHost({
+    initialStatus: "waiting_user",
+    suspendedStatus: "waiting_user",
+    wait: { kind: "user", question_id: "question-current" },
+    questions: [
+      { question_id: "question-old", status: "answered", prompt: "过期的问题" },
+      { question_id: "question-current", status: "open", prompt: "目标分支是哪一个？", choices: [{ label: "main" }] },
+    ],
+  });
+  try {
+    const result = await fixture.host.run(fixture.input, { afterSequence: 7 });
+    expect(result.status).toBe("partial");
+    expect(result.resultText).toContain("目标分支是哪一个？");
+    expect(result.resultText).toContain("main");
+    expect(result.resultText).not.toContain("过期的问题");
+  } finally {
+    fixture.close();
+  }
+});
+
+test("loads the durable question when a live suspension carries only its identity", async () => {
+  const fixture = suspendedRuntimeHost({
+    initialStatus: "running",
+    suspendedStatus: "waiting_user",
+    wait: { kind: "user", question_id: "question-current" },
+    questions: [{ question_id: "question-current", status: "open", prompt: "请提供缺失的插件示例。" }],
+  });
+  try {
+    const result = await fixture.host.run(fixture.input);
+    expect(result.status).toBe("partial");
+    expect(result.resultText).toContain("请提供缺失的插件示例。");
+  } finally {
+    fixture.close();
+  }
+});
+
+test("surfaces an unexpected plan approval without approving or following forever", async () => {
+  const fixture = suspendedRuntimeHost({
+    initialStatus: "waiting_approval",
+    suspendedStatus: "waiting_approval",
+    wait: { kind: "waiting_plan_approval", plan_digest: "private-plan-digest" },
+  });
+  try {
+    const result = await fixture.host.run(fixture.input, { afterSequence: 7 });
+    expect(result.status).toBe("partial");
+    expect(result.resultText).toContain("审批");
+    expect(result.resultText).not.toContain("private-plan-digest");
+  } finally {
+    fixture.close();
+  }
+});
+
+test("recognizes the live waiting_plan_approval status before the Run row is projected", async () => {
+  const fixture = suspendedRuntimeHost({
+    initialStatus: "running",
+    suspendedStatus: "waiting_plan_approval",
+    wait: { kind: "waiting_plan_approval", plan_digest: "private-plan-digest" },
+    projectionDelayReads: 2,
+  });
+  try {
+    const result = await fixture.host.run(fixture.input);
+    expect(result.status).toBe("partial");
+    expect(result.resultText).toContain("审批");
+  } finally {
+    fixture.close();
+  }
+});
+
+test("does not re-ask a historical suspension after its Run has completed", async () => {
+  const fixture = suspendedRuntimeHost({
+    initialStatus: "completed",
+    suspendedStatus: "waiting_user",
+    wait: { kind: "user", prompt: "旧的问题" },
+    settledResult: "已经按提供的插件格式完成修改。",
+  });
+  try {
+    const result = await fixture.host.run(fixture.input);
+    expect(result.status).toBe("completed");
+    expect(result.resultText).toBe("已经按提供的插件格式完成修改。");
+  } finally {
+    fixture.close();
+  }
+});
+
+test("answers a real Runtime question and replays the reply without another model call", async () => {
+  const root = mkdtempSync(join(tmpdir(), "voxloom-runtime-question-reply-"));
+  processLifetimeRoots.push(root);
+  const paths = resolvePaths(root);
+  mkdirSync(paths.runtimeDataDir, { recursive: true });
+  writeFileSync(join(paths.runtimeDataDir, "runtime-models.json"), JSON.stringify({
+    schema_version: "flyclaw.runtime.models.v1",
+    providers: { fixture: { label: "Fixture" } },
+    catalog: { "fixture:model": { id: "fixture:model", provider: "fixture", label: "Fixture", capabilities: ["text_generation"] } },
+  }));
+  const argumentsText = JSON.stringify({ prompt: "应解释哪个插件格式？" });
+  const gateway = new RecordingGateway(new llmGateway.ScriptedCorpusGateway([
+    [
+      { kind: "model.request.started", payload: { request_id: "ask-format" } },
+      { kind: "model.tool.request.started", payload: { index: 0, call_id: "ask-format-call", name: "ask_user_question" } },
+      { kind: "model.tool.arguments.delta", payload: { index: 0, call_id: "ask-format-call", delta: argumentsText } },
+      { kind: "model.tool.request.completed", payload: { index: 0, call_id: "ask-format-call", name: "ask_user_question", arguments: argumentsText } },
+      { kind: "model.stop", payload: { reason: "tool_calls" } },
+    ],
+    [
+      { kind: "model.request.started", payload: { request_id: "other-sender" } },
+      { kind: "model.content.delta", payload: { delta: "这是另一位用户的独立会话。" } },
+      { kind: "model.stop", payload: { reason: "stop" } },
+    ],
+    [
+      { kind: "model.request.started", payload: { request_id: "answer-format" } },
+      { kind: "model.content.delta", payload: { delta: "已按本地插件格式继续说明。" } },
+      { kind: "model.stop", payload: { reason: "stop" } },
+    ],
+  ]));
+  const registry = Registry.open(paths.registryDb);
+  const host = await RuntimeHost.start({ paths, sessionStore: registry, modelGateway: gateway });
+  const input: GenericRunInput = {
+    correlationId: "question-inbox", sessionScopeId: "question-sender-scope",
+    workspaceId: "question-workspace", instructionRevision: 1,
+    requestedCapabilities: ["read"], instructions: ["回答当前问题。"],
+    modelId: "fixture:model", message: "请解释插件格式。", allowQuestionReply: true,
+  };
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const waiting = await Promise.race([
+      host.run(input),
+      new Promise<never>((_, reject) => {
+        deadline = setTimeout(() => reject(new Error("question did not reach the conversation")), 3_000);
+      }),
+    ]);
+    clearTimeout(deadline);
+    expect(waiting.status).toBe("partial");
+    expect(waiting.resultText).toContain("应解释哪个插件格式？");
+    expect(await host.hasPendingQuestion(input.sessionScopeId)).toBe(true);
+    expect(await host.hasPendingQuestion("other-sender-scope")).toBe(false);
+    const other = await host.run({ ...input, correlationId: "other-inbox", sessionScopeId: "other-sender-scope", message: "你好" });
+    expect(other.runtimeSessionId).not.toBe(waiting.runtimeSessionId);
+    expect(other.status).toBe("completed");
+    expect(await host.hasPendingQuestion(input.sessionScopeId)).toBe(true);
+    await expect(host.run({
+      ...input, correlationId: "generated-input", allowQuestionReply: false,
+    })).rejects.toMatchObject({ code: "session_has_pending_work" });
+    await expect(host.run({
+      ...input, correlationId: "too-long-reply", message: "字".repeat(4_001),
+    })).rejects.toMatchObject({ code: "runtime_question_reply_invalid" });
+    await expect(host.run({
+      ...input, correlationId: "image-reply", message: "使用图中的格式。",
+      attachments: [{ mime: "image/png", filename: "format.png", dataBase64: "aW1hZ2U=" }],
+    })).rejects.toMatchObject({ code: "runtime_question_attachments_unsupported" });
+    expect(await host.hasPendingQuestion(input.sessionScopeId)).toBe(true);
+    const replyInput = { ...input, correlationId: "question-reply-inbox", message: "当前会话里的本地插件格式。" };
+    const resumed = await host.run(replyInput);
+    expect(resumed.runtimeRunId).toBe(waiting.runtimeRunId);
+    expect(resumed.status).toBe("completed");
+    expect(resumed.resultText).toContain("已按本地插件格式继续说明。");
+    const modelCalls = gateway.requests.length;
+    expect(await host.hasPendingQuestion(input.sessionScopeId)).toBe(false);
+    expect(await host.hasPendingQuestion(input.sessionScopeId, replyInput.correlationId)).toBe(true);
+    const replay = await host.run(replyInput);
+    expect(replay.runtimeRunId).toBe(resumed.runtimeRunId);
+    expect(replay.resultText).toBe(resumed.resultText);
+    expect(gateway.requests).toHaveLength(modelCalls);
+  } finally {
+    if (deadline !== undefined) clearTimeout(deadline);
+    await host.close();
+    registry.close();
+  }
+}, 10_000);
+
+test("surfaces a real Plan transition approval without approving the transition", async () => {
+  const root = mkdtempSync(join(tmpdir(), "voxloom-runtime-plan-wait-"));
+  processLifetimeRoots.push(root);
+  const paths = resolvePaths(root);
+  mkdirSync(paths.runtimeDataDir, { recursive: true });
+  writeFileSync(join(paths.runtimeDataDir, "runtime-models.json"), JSON.stringify({
+    schema_version: "flyclaw.runtime.models.v1",
+    providers: { fixture: { label: "Fixture" } },
+    catalog: { "fixture:model": { id: "fixture:model", provider: "fixture", label: "Fixture", capabilities: ["text_generation"] } },
+  }));
+  const gateway = new RecordingGateway(new llmGateway.ScriptedCorpusGateway([
+    [
+      { kind: "model.request.started", payload: { request_id: "plan" } },
+      { kind: "model.tool.request.completed", payload: {
+        index: 0, call_id: "plan-call", name: "control.submit_plan",
+        arguments: JSON.stringify({ items: [{ id: "plugin", title: "兼容插件格式", status: "pending" }] }),
+      } },
+      { kind: "model.stop", payload: { reason: "tool_calls" } },
+    ],
+    [
+      { kind: "model.request.started", payload: { request_id: "transition" } },
+      { kind: "model.tool.request.completed", payload: {
+        index: 0, call_id: "transition-call", name: "control.request_transition",
+        arguments: JSON.stringify({ target: "build" }),
+      } },
+      { kind: "model.stop", payload: { reason: "tool_calls" } },
+    ],
+  ]));
+  const registry = Registry.open(paths.registryDb);
+  const host = await RuntimeHost.start({ paths, sessionStore: registry, modelGateway: gateway });
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const result = await Promise.race([
+      host.run({
+        correlationId: "plan-inbox", sessionScopeId: "plan-scope", workspaceId: "plan-workspace",
+        instructionRevision: 1, requestedCapabilities: ["read"], instructions: [],
+        modelId: "fixture:model", message: "规划插件兼容修改。",
+      }),
+      new Promise<never>((_, reject) => {
+        deadline = setTimeout(() => reject(new Error("Plan approval did not reach the conversation")), 3_000);
+      }),
+    ]);
+    expect(result.status).toBe("partial");
+    expect(result.resultText).toContain("审批");
+    expect(await host.hasPendingQuestion("plan-scope")).toBe(false);
+    expect(gateway.requests).toHaveLength(2);
+  } finally {
+    if (deadline !== undefined) clearTimeout(deadline);
+    await host.close();
+    registry.close();
+  }
+}, 10_000);
 
 test("binds an authorized repository to a read-only Runtime session", async () => {
   const root = mkdtempSync(join(tmpdir(), "voxloom-runtime-read-repo-"));

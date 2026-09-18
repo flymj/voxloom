@@ -145,6 +145,8 @@ export interface GenericRunInput {
   intentMode?: "auto" | "fast";
   knowloomKbs?: readonly string[];
   webAccessEnabled?: boolean;
+  // Only a fresh human conversation message may settle a durable question.
+  allowQuestionReply?: boolean;
 }
 
 export type RuntimeCapability = "read" | "write";
@@ -339,6 +341,55 @@ function projectOutputEvent(event: Record<string, unknown>): RuntimeOutputEvent 
   }
 }
 
+function optionalRecord(value: unknown): Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : {};
+}
+
+function isHostInputWait(status: unknown): boolean {
+  return status === "waiting_user" || status === "waiting_approval" ||
+    status === "waiting_plan_approval" || status === "waiting_workspace" ||
+    status === "waiting_workspace_binding";
+}
+
+function runtimeSuspensionText(status: string, state: Record<string, unknown>): string {
+  const wait = optionalRecord(state.wait);
+  const questionId = typeof wait.question_id === "string" ? wait.question_id : "";
+  const questions = Array.isArray(state.questions)
+    ? state.questions.map(optionalRecord).filter((question) =>
+        question.status === "open" &&
+        (questionId === "" || question.question_id === questionId)
+      )
+    : [];
+  const text = (value: unknown): string => typeof value === "string"
+    ? value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/gu, "").trim().slice(0, 1_000)
+    : "";
+  const renderQuestion = (question: Record<string, unknown>): string => {
+    const prompt = text(question.question) || text(question.prompt);
+    if (prompt === "") return "";
+    const choices = question.options ?? question.choices;
+    const labels = Array.isArray(choices)
+      ? choices.slice(0, 10).map((choice) => text(optionalRecord(choice).label)).filter(Boolean)
+      : [];
+    return [prompt, ...labels.map((label) => `- ${label}`)].join("\n");
+  };
+  const source = questions.length > 0 ? questions : [wait];
+  const rendered = source.slice(0, 10).flatMap((question) => {
+    const nested = Array.isArray(question.questions)
+      ? question.questions.slice(0, 10).map(optionalRecord).map(renderQuestion)
+      : [];
+    return [renderQuestion(question), ...nested];
+  }).filter(Boolean).join("\n\n").slice(0, 6_000);
+  if (rendered !== "") return rendered;
+  if (status === "waiting_workspace" || status === "waiting_workspace_binding") {
+    return "执行已暂停，当前代码工作区尚未就绪，需要完成工作区绑定后继续。";
+  }
+  return status === "waiting_approval" || status === "waiting_plan_approval"
+    ? "执行已暂停，等待审批。当前会话尚未收到审批结果。"
+    : "执行已暂停，需要补充任务继续执行所需的信息。";
+}
+
 function safeSegment(value: string, label: string): string {
   const normalized = value.trim();
   if (
@@ -529,6 +580,22 @@ export class RuntimeHost implements CodingRuntimePort {
     return await this.#dispatchResult(method, params);
   }
 
+  async hasPendingQuestion(sessionScopeId: string, correlationId?: string): Promise<boolean> {
+    const session = this.#sessionStore.getRuntimeSession(sessionScopeId);
+    if (session === null) return false;
+    const questions = await this.#sessionQuestions(session.runtimeSessionId);
+    if (correlationId !== undefined) {
+      const answered = questions.filter((question) =>
+        question.status === "answered" && question.reply_id === `voxloom:${correlationId}`
+      );
+      if (answered.length === 1) {
+        await this.#questionRunStatus(session.runtimeSessionId, answered[0]!);
+        return true;
+      }
+    }
+    return (await this.#pendingQuestions(session.runtimeSessionId, questions)).length === 1;
+  }
+
   async run(
     input: GenericRunInput,
     options: RuntimeRunOptions = {},
@@ -550,6 +617,33 @@ export class RuntimeHost implements CodingRuntimePort {
     if (!Number.isInteger(afterSequence) || afterSequence < 0) {
       throw new Error("afterSequence must be a non-negative integer");
     }
+    const suspendedResult = (
+      status: string,
+      state: Record<string, unknown>,
+    ): RuntimeRunResult => ({
+      correlationId: input.correlationId,
+      runtimeSessionId: session.runtimeSessionId,
+      runtimeRunId,
+      status: "partial",
+      resultText: runtimeSuspensionText(status, state),
+      errorText: "",
+    });
+    // A resumed delivery may have already consumed the suspension event.
+    // Runtime's event tail remains open for user/approval waits, so inspect
+    // the durable state before following from any saved cursor.
+    const initial = await this.#dispatchResult("runtime.coding.get_run", {
+      run_id: runtimeRunId,
+    });
+    const initialTask = record(initial.task, "get_run task");
+    if (isHostInputWait(initialTask.status)) {
+      const snapshot = await this.#dispatchResult("runtime.coding.delivery_state", {
+        run_id: runtimeRunId,
+      });
+      const state = record(snapshot.delivery_state, "delivery state");
+      if (isHostInputWait(state.status)) {
+        return suspendedResult(String(state.status), state);
+      }
+    }
     let lastSequence = afterSequence;
     for await (const event of this.#handle.followRunEvents(runtimeRunId, afterSequence)) {
       const envelope = record(event, "run event");
@@ -560,6 +654,39 @@ export class RuntimeHost implements CodingRuntimePort {
         );
       }
       lastSequence = sequence;
+      if (envelope.type === "run.suspended") {
+        const data = record(envelope.data, "suspension data");
+        if (isHostInputWait(data.status)) {
+          // The stream append precedes syncTerminal's durable projection.
+          // Recheck that condition briefly; never park the chat indefinitely
+          // when the suspension already exists but its projection is delayed.
+          let obsolete = false;
+          for (let attempt = 0; attempt < 50; attempt += 1) {
+            const snapshot = await this.#dispatchResult("runtime.coding.delivery_state", {
+              run_id: runtimeRunId,
+            });
+            const state = record(snapshot.delivery_state, "delivery state");
+            if (isHostInputWait(state.status)) {
+              return suspendedResult(String(state.status), {
+                ...state,
+                wait: { ...optionalRecord(data.wait), ...optionalRecord(state.wait) },
+              });
+            }
+            const questionId = optionalRecord(data.wait).question_id;
+            const answered = questionId !== undefined && Array.isArray(state.questions) &&
+              state.questions.some((item) => {
+                const question = optionalRecord(item);
+                return question.question_id === questionId &&
+                  (question.status === "answered" || question.status === "rejected");
+              });
+            obsolete = answered || ["completed", "partial", "failed", "cancelled"].includes(String(state.status)) ||
+              ["approval_decided", "plan_approval_decided"].includes(String(optionalRecord(state.wait).kind));
+            if (obsolete) break;
+            await new Promise<void>((resolve) => setTimeout(resolve, 10));
+          }
+          if (!obsolete) return suspendedResult(String(data.status), data);
+        }
+      }
       const output = projectOutputEvent(envelope);
       if (output !== null && options.onOutput !== undefined) {
         await options.onOutput(output);
@@ -583,85 +710,77 @@ export class RuntimeHost implements CodingRuntimePort {
     };
   }
 
+  // Host-side classification has no agent lifecycle: the Runtime completion
+  // RPC forces an empty tool surface and never opens a coding session or Run.
+  async completePrompt(input: {
+    requestId: string;
+    modelId: string;
+    systemPrompt: string;
+    message: string;
+    attachments?: ReadonlyArray<RuntimeImageAttachment>;
+  }): Promise<string> {
+    if (this.#closed) throw new Error("VoxLoom RuntimeHost is closed");
+    const attachments = input.attachments ?? [];
+    const content = attachments.length === 0
+      ? input.message
+      : [
+          { type: "text", text: input.message },
+          ...attachments.map((attachment) => ({
+            type: "image_url",
+            image_url: { url: `data:${attachment.mime};base64,${attachment.dataBase64}` },
+          })),
+        ];
+    const result = await this.#dispatchResult("runtime.model.complete_prompt", {
+      request_id: input.requestId,
+      model_id: input.modelId,
+      messages: [
+        { role: "system", content: input.systemPrompt },
+        { role: "user", content },
+      ],
+      options: { enable_thinking: false },
+    });
+    if (typeof result.content !== "string") {
+      throw runtimeContractError("Runtime returned invalid model completion content");
+    }
+    return result.content;
+  }
+
   async resolveIntake(input: UnifiedIntakeInput): Promise<UnifiedIntakeDecision> {
-    let runtimeRunId = "";
-    let acceptedDecision: UnifiedIntakeDecision | null = null;
-    const outputById = new Map<string, string>();
-    const acceptedSignal = new Error("unified intake decision accepted");
-    let result: RuntimeRunResult;
-    try {
-      result = await this.run({
-        correlationId: input.correlationId,
-        sessionScopeId: input.sessionScopeId,
-        workspaceId: input.workspaceId,
-        instructionRevision: input.instructionRevision,
-        requestedCapabilities: ["read"],
-        instructions: [unifiedIntakeInstructions(input.remoteDelegates?.length ?? 0)],
-        modelId: input.modelId,
-        message: JSON.stringify({
-          request: input.message,
-          ...(input.currentTime === undefined
-            ? {}
-            : { current_time: new Date(input.currentTime).toISOString() }),
-          routing_defaults: {
-            recent_window_days: 7,
-            silent_repository_days: 90,
-          },
-          recent_conversation: input.conversationContext ?? [],
-          capabilities: input.capabilityPacks,
-          coding_workspace: {
-            available: input.codingWorkspace.available,
-            display_name: input.codingWorkspace.displayName,
-          },
-          ...(input.remoteDelegates === undefined || input.remoteDelegates.length === 0
-            ? {}
-            : {
-                remote_delegates: input.remoteDelegates.map((delegate) => ({
-                  agent_id: delegate.agentId,
-                  display_name: delegate.displayName,
-                  summary: delegate.summary,
-                })),
-              }),
-        }),
-        ...(input.attachments === undefined || input.attachments.length === 0
+    const content = await this.completePrompt({
+      requestId: `voxloom:${input.correlationId}`,
+      modelId: input.modelId,
+      systemPrompt: unifiedIntakeInstructions(input.remoteDelegates?.length ?? 0),
+      message: JSON.stringify({
+        request: input.message,
+        ...(input.currentTime === undefined
           ? {}
-          : { attachments: input.attachments }),
-        intentMode: "fast",
-      }, {
-        onStarted: async (started) => {
-          runtimeRunId = started.runtimeRunId;
+          : { current_time: new Date(input.currentTime).toISOString() }),
+        routing_defaults: {
+          recent_window_days: 7,
+          silent_repository_days: 90,
         },
-        onOutput: async (event) => {
-          if (event.kind === "started") {
-            outputById.set(event.outputId, "");
-            return;
-          }
-          if (event.kind !== "delta") return;
-          const candidateText = `${outputById.get(event.outputId) ?? ""}${event.delta}`;
-          outputById.set(event.outputId, candidateText);
-          try {
-            acceptedDecision = parseUnifiedIntakeDecision(candidateText);
-          } catch {
-            return;
-          }
-          await this.cancelCodingTask({
-            runtimeRunId,
-            operationId: `voxloom:intake-accepted:${input.correlationId}`,
-          });
-          throw acceptedSignal;
+        recent_conversation: input.conversationContext ?? [],
+        capabilities: input.capabilityPacks,
+        coding_workspace: {
+          available: input.codingWorkspace.available,
+          display_name: input.codingWorkspace.displayName,
         },
-      });
-    } catch (error) {
-      if (error === acceptedSignal && acceptedDecision !== null) {
-        return acceptedDecision;
-      }
-      throw error;
-    }
-    if (result.status !== "completed" || result.resultText.trim() === "") {
-      throw new Error("Runtime did not complete unified intake");
-    }
+        ...(input.remoteDelegates === undefined || input.remoteDelegates.length === 0
+          ? {}
+          : {
+              remote_delegates: input.remoteDelegates.map((delegate) => ({
+                agent_id: delegate.agentId,
+                display_name: delegate.displayName,
+                summary: delegate.summary,
+              })),
+            }),
+      }),
+      ...(input.attachments === undefined || input.attachments.length === 0
+        ? {}
+        : { attachments: input.attachments }),
+    });
     try {
-      return parseUnifiedIntakeDecision(result.resultText);
+      return parseUnifiedIntakeDecision(content);
     } catch (error) {
       throw new IntakeContractError(
         error instanceof Error
@@ -932,6 +1051,58 @@ export class RuntimeHost implements CodingRuntimePort {
     const error = record(lookup.payload.error ?? {}, "lookup_submission error");
     if (String(error.code ?? "") !== "not_found") throw rpcError(lookup, "runtime.coding.lookup_submission");
 
+    const questions = input.allowQuestionReply === true
+      ? await this.#sessionQuestions(runtimeSessionId)
+      : [];
+    const answered = questions.filter((question) =>
+      question.status === "answered" && question.reply_id === clientRequestId
+    );
+    if (answered.length > 1) {
+      throw runtimeContractError("Runtime question reply identifies more than one Run");
+    }
+    if (answered.length === 1) {
+      const question = answered[0]!;
+      await this.#questionRunStatus(runtimeSessionId, question);
+      if ((input.attachments?.length ?? 0) > 0) {
+        throw new RuntimeHostError("runtime_question_attachments_unsupported", "当前待回答问题只支持文字回复；图片尚未提交，请用文字补充必要信息。", false);
+      }
+      if (JSON.stringify(question.answer) !== JSON.stringify([[input.message.trim()]])) {
+        throw runtimeContractError("Runtime question reply differs from its recorded content");
+      }
+      return requiredText(question.run_id, "question run_id");
+    }
+    const pendingQuestions = await this.#pendingQuestions(runtimeSessionId, questions);
+    if (pendingQuestions.length > 1) {
+      throw new RuntimeHostError("runtime_question_ambiguous", "The conversation has multiple unanswered Runtime questions", false);
+    }
+    if (pendingQuestions.length === 1) {
+      const question = pendingQuestions[0]!;
+      const answer = input.message.trim();
+      if ((input.attachments?.length ?? 0) > 0) {
+        throw new RuntimeHostError("runtime_question_attachments_unsupported", "当前待回答问题只支持文字回复；图片尚未提交，请用文字补充必要信息。", false);
+      }
+      if (answer === "" || Array.from(answer).length > 4_000) {
+        throw new RuntimeHostError("runtime_question_reply_invalid", "A Runtime question needs a text answer of at most 4000 characters", false);
+      }
+      const replied = await this.#dispatchResult("runtime.coding.reply_question", {
+        session_id: runtimeSessionId,
+        question_id: requiredText(question.question_id, "question_id"),
+        answers: [[answer]],
+        reply_id: clientRequestId,
+      });
+      const settled = record(replied.question, "answered question");
+      if (
+        settled.session_id !== runtimeSessionId ||
+        settled.question_id !== question.question_id ||
+        settled.run_id !== question.run_id ||
+        settled.task_id !== question.task_id ||
+        settled.reply_id !== clientRequestId ||
+        settled.status !== "answered" ||
+        JSON.stringify(settled.answer) !== JSON.stringify([[answer]])
+      ) throw runtimeContractError("Runtime answered a question outside the expected conversation");
+      return requiredText(question.run_id, "question run_id");
+    }
+
     const submitParams: Record<string, unknown> = {
       session_id: runtimeSessionId,
       contract_version: sessionManager.AGENT_RUN_CODING_CONTRACT_VERSION,
@@ -968,6 +1139,42 @@ export class RuntimeHost implements CodingRuntimePort {
       submitParams,
     );
     return this.#runIdFromResult(submitted);
+  }
+
+  async #sessionQuestions(runtimeSessionId: string): Promise<Record<string, unknown>[]> {
+    const result = await this.#dispatchResult("runtime.coding.questions", {
+      session_id: runtimeSessionId,
+      include_closed: true,
+    });
+    if (!Array.isArray(result.questions)) throw runtimeContractError("Runtime questions must be an array");
+    return result.questions.map((item) => record(item, "question"))
+      .filter((question) => question.session_id === runtimeSessionId);
+  }
+
+  async #questionRunStatus(runtimeSessionId: string, question: Record<string, unknown>): Promise<string> {
+    const runId = requiredText(question.run_id, "question run_id");
+    const result = await this.#dispatchResult("runtime.coding.get_run", { run_id: runId });
+    const run = record(result.run, "question Run");
+    const task = record(result.task, "question task");
+    if (
+      run.run_id !== runId || run.session_id !== runtimeSessionId ||
+      run.task_id !== question.task_id || task.task_id !== question.task_id
+    ) throw runtimeContractError("Runtime question belongs to a different Run or session");
+    return requiredText(task.status, "question Run status");
+  }
+
+  async #pendingQuestions(
+    runtimeSessionId: string,
+    questions: Record<string, unknown>[],
+  ): Promise<Record<string, unknown>[]> {
+    const pending: Record<string, unknown>[] = [];
+    for (const question of questions) {
+      if (question.status !== "open") continue;
+      if (await this.#questionRunStatus(runtimeSessionId, question) === "waiting_user") {
+        pending.push(question);
+      }
+    }
+    return pending;
   }
 
   #runIdFromResult(result: Record<string, unknown>): string {

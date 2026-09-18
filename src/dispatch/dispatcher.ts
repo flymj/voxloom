@@ -39,6 +39,7 @@ import {
   type KnowledgeObservation,
 } from "../knowledge/conversation-observer.ts";
 import { CodingTaskService } from "../coding/task-service.ts";
+import { AUTHORIZED_CODING_AUTONOMY } from "../coding/autonomy-policy.ts";
 import {
   deliverCodingTaskMessageNow,
   materializeCodingTaskCompletionEffects,
@@ -49,6 +50,7 @@ import type { CodingTaskExecutor } from "../coding/task-scheduler.ts";
 import type { CodingTaskRecord } from "../coding/task-model.ts";
 import { IntakeRouter } from "./intake-router.ts";
 import { conversationIdentityInstruction, serializeUntrustedConversationData } from "./conversation-identity.ts";
+import { recentConversationContext } from "./conversation-context.ts";
 import { InboundMediaError, inboundMediaDiagnostic, inboundMediaFailureHint, type InboundMediaDiagnostic, type InboundMediaStage } from "../media/inbound-media-error.ts";
 import type { QcaDelegateProbe } from "../qca/delegate-roster.ts";
 import { canFrontConversation } from "../qca/remote-agent.ts";
@@ -110,6 +112,7 @@ function resolveMaxConcurrentInbox(
 }
 
 export interface RuntimePort extends UnifiedIntakePort {
+  hasPendingQuestion?(sessionScopeId: string, correlationId?: string): Promise<boolean>;
   run(
     input: GenericRunInput,
     options?: RuntimeRunOptions,
@@ -684,7 +687,19 @@ export class Dispatcher {
         return;
       }
 
-      if (agent.capabilityPacks.includes("coding")) {
+      // A clarification reply belongs to the suspended foreground Run. A new
+      // intake can mistake the short answer for a different coding task.
+      const hasPendingForegroundQuestion = await this.#runtime.hasPendingQuestion?.(
+        conversationSessionScopeId(installation.installationId, event.senderId),
+        inbox.inboxId,
+      ) ?? false;
+      // The suspended Run already owns its original images. A text answer must
+      // not look like a fresh upload to the text-only question reply RPC.
+      const foregroundAttachments = hasPendingForegroundQuestion &&
+          (event.attachments ?? []).length === 0
+        ? []
+        : inboundAttachments;
+      if (agent.capabilityPacks.includes("coding") && !hasPendingForegroundQuestion) {
         if (this.#intake === null) {
           throw new Error("coding-capable intake requires installation workspaces");
         }
@@ -966,6 +981,11 @@ export class Dispatcher {
       await delivery.start();
 
       if (run === null || run.status === "running") {
+        const recentConversationInstruction = recentConversationContext(
+          workspace,
+          this.#pathPolicy(installation),
+          inbox.inboxId,
+        );
         const codingContextInstruction = mainAgentCodingContext(
           workspace,
           this.#pathPolicy(installation),
@@ -1002,18 +1022,21 @@ export class Dispatcher {
                 agent.instructions,
                 ...this.#workbenchInstructions(event, agent),
                 ...(knowledgeInstruction === null ? [] : [knowledgeInstruction]),
+                ...(recentConversationInstruction === null ? [] : [recentConversationInstruction]),
                 ...(codingContextInstruction === null ? [] : [codingContextInstruction]),
                 ...(unansweredInstruction === null ? [] : [unansweredInstruction]),
-                ...(inboundAttachments.length > 0 && (event.attachments ?? []).length === 0
+                ...(authority.repositoryRoot === undefined ? [] : [AUTHORIZED_CODING_AUTONOMY]),
+                ...(foregroundAttachments.length > 0 && (event.attachments ?? []).length === 0
                   ? ["本次附带的图像是同一发送者在本会话最近发送的历史图片，用于支持追问；不是本条消息新上传的图片。结合当前问题和文字历史阅读原图，不要声称用户本轮重新发送了图片。"]
                   : []),
                 conversationIdentityInstruction(event, agent),
               ],
             modelId: agent.modelId,
             message: event.text,
-            ...(inboundAttachments.length === 0
+            allowQuestionReply: true,
+            ...(foregroundAttachments.length === 0
               ? {}
-              : { attachments: inboundAttachments }),
+              : { attachments: foregroundAttachments }),
             knowloomKbs: agent.knowloomKbs,
             webAccessEnabled: installation.webAccessEnabled,
           },
@@ -1312,13 +1335,17 @@ export class Dispatcher {
     const diagnostic = this.#pathPolicyForInbox(inbox)
       .sanitize(errorText(error))
       .slice(0, 2_000);
+    const resultText = error instanceof RuntimeHostError &&
+        error.code === "runtime_question_attachments_unsupported"
+      ? "当前待回答问题只支持文字回复；图片尚未提交，请用文字补充必要信息。"
+      : "";
     return this.#registry.recordRun({
       inboxId: inbox.inboxId,
       installationId: installation.installationId,
       runtimeSessionId: "unavailable",
       runtimeRunId: `unavailable:${inbox.inboxId}`,
       status: "failed",
-      resultText: "",
+      resultText,
       errorText: diagnostic || "Runtime execution failed after retries",
     });
   }
