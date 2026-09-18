@@ -924,6 +924,19 @@ async function dispatchFixture() {
       });
       return registry.bindGroup(registered.connectionId, rootId, agent.agentId, null);
     },
+    bindDefault() {
+      const agent = registry.createAgent({
+        displayName: "Scout", instructions: "Answer the question",
+        modelId: "fixture:model", capabilityPacks: ["assistant"],
+      });
+      const current = registry.getConnection(registered.connectionId)!;
+      registry.configureConnection(registered.connectionId, {
+        defaultAgentId: agent.agentId,
+        streamingCardTemplateId: current.streamingCardTemplateId,
+        streamingCardContentKey: current.streamingCardContentKey,
+      }, current.revision);
+      return agent;
+    },
     async close() {
       await dispatcher.stop();
       await adapter.disconnect(registered.connectionId);
@@ -981,7 +994,52 @@ test("unmentioned plaza threads are discovered silently without consuming the me
     await value.adapter.pollOnce(value.registered.connectionId);
     await value.dispatcher.tick(RECEIVED_AT + 2);
     expect(value.state.replies).toHaveLength(1);
-    expect(value.state.replies[0]?.body).toContain("还没有绑定");
+    expect(value.state.replies[0]?.body).toContain("还没有设置默认 Agent");
+  } finally {
+    await value.close();
+  }
+});
+
+test("a PZone mention auto-binds the channel default Agent without a per-thread bind", async () => {
+  const value = await dispatchFixture();
+  try {
+    value.bindDefault();
+    value.state.backlogPages.push([botEvent()]);
+    await value.adapter.pollOnce(value.registered.connectionId);
+    await value.dispatcher.tick(RECEIVED_AT);
+    expect(value.runtime.calls).toHaveLength(1);
+    expect(value.registry.findInstallation(
+      "pzone",
+      value.registered.connectionId,
+      "root-1",
+    )).toMatchObject({ state: "active" });
+    expect(value.state.replies).toHaveLength(1);
+    expect(value.state.replies[0]).toMatchObject({
+      rootId: "root-1", parentId: "post-1", streaming: true,
+    });
+  } finally {
+    await value.close();
+  }
+});
+
+test("unmentioned plaza posts do not auto-bind even when a default Agent is set", async () => {
+  const value = await dispatchFixture();
+  try {
+    value.bindDefault();
+    value.state.feedPages.push({
+      entries: [feedEntry()],
+      nextCursor: 5, hasMore: false,
+    });
+    await value.adapter.pollOnce(value.registered.connectionId);
+    await value.dispatcher.tick(RECEIVED_AT);
+    expect(value.registry.getDiscovered(value.registered.connectionId, "post-2")).not.toBeNull();
+    expect(value.registry.findInstallation(
+      "pzone",
+      value.registered.connectionId,
+      "post-2",
+    )).toBeNull();
+    expect(value.runtime.calls).toHaveLength(0);
+    expect(value.state.replies).toHaveLength(0);
   } finally {
     await value.close();
   }

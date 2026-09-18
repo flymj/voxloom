@@ -86,6 +86,8 @@ const SETUP_HINT =
   "这个群还没有绑定 VoxLoom Agent。管理员可以先运行 voxloom group discovered，再用 voxloom group bind 完成绑定。";
 const DIRECT_UNAVAILABLE_HINT =
   "暂时还没有为这个会话安排助手，请稍后再试，或请管理员先配置默认 Agent。";
+const PZONE_UNAVAILABLE_HINT =
+  "这个 PZone 频道还没有设置默认 Agent。管理员可以在控制台渠道卡片上设置默认 Agent，之后 @bot 会自动回答，不必每个帖子单独绑定。";
 const STREAMING_SETUP_HINT =
   "流式回复暂时还没有配置好，请管理员检查此通道的 AI 卡片模板设置。";
 const SETUP_HINT_WINDOW_MS = 24 * 60 * 60 * 1_000;
@@ -484,14 +486,18 @@ export class Dispatcher {
     const event = inbox.event;
     try {
       if (event.conversationKind === "group") {
-        this.#registry.discover({
-          provider: event.provider,
-          connectionId: event.connectionId,
-          conversationId: event.conversationId,
-          conversationKind: event.conversationKind,
-          displayName: event.conversationTitle || event.conversationId,
-          seenAt: event.receivedAt,
-        });
+        if (event.provider === "pzone") {
+          this.#registry.discoverAndInstallPzone(event);
+        } else {
+          this.#registry.discover({
+            provider: event.provider,
+            connectionId: event.connectionId,
+            conversationId: event.conversationId,
+            conversationKind: event.conversationKind,
+            displayName: event.conversationTitle || event.conversationId,
+            seenAt: event.receivedAt,
+          });
+        }
       } else if (event.conversationKind === "direct") {
         if (
           event.messageType === "unsupported" ||
@@ -526,7 +532,9 @@ export class Dispatcher {
         const hint =
           event.conversationKind === "direct"
             ? DIRECT_UNAVAILABLE_HINT
-            : SETUP_HINT;
+            : event.provider === "pzone"
+              ? PZONE_UNAVAILABLE_HINT
+              : SETUP_HINT;
         // PZone observes the whole plaza, not just conversations inviting the
         // bot. Discover quiet threads without publishing setup hints to them.
         if (

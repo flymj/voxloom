@@ -56,6 +56,28 @@ function directEvent(conversationId: string, transportEventId: string) {
   };
 }
 
+function pzoneEvent(overrides: {
+  conversationId: string;
+  transportEventId: string;
+  mentioned?: boolean;
+}) {
+  return {
+    provider: "pzone" as const,
+    connectionId: "p1",
+    transportEventId: overrides.transportEventId,
+    conversationId: overrides.conversationId,
+    conversationKind: "group" as const,
+    conversationTitle: "Plaza topic",
+    senderId: "u1",
+    senderDisplayName: "U",
+    mentioned: overrides.mentioned ?? true,
+    messageType: "text" as const,
+    text: overrides.mentioned === false ? "plain observation" : "@scout hi",
+    occurredAt: 1,
+    receivedAt: 2,
+  };
+}
+
 function createAgentAndConnection(registry: Registry) {
   const agent = registry.createAgent({
     displayName: "Default",
@@ -953,6 +975,89 @@ describe("registry", () => {
     expect(registry.discoverAndInstallDirect(directEvent("d4", "dm-5")).installation)
       .toBeNull();
     expect(reconfigured.defaultAgentId).toBe(secondAgent.agentId);
+  });
+
+  test("auto-installs mentioned PZone threads from the channel default Agent", () => {
+    const registry = createRegistry();
+    const firstAgent = registry.createAgent({
+      displayName: "Plaza",
+      instructions: "Answer plaza questions.",
+      modelId: "fixture:model",
+      capabilityPacks: ["assistant"],
+    });
+    const secondAgent = registry.createAgent({
+      displayName: "Plaza v2",
+      instructions: "Answer differently.",
+      modelId: "fixture:model",
+      capabilityPacks: ["assistant"],
+    });
+    const connection = registry.createConnection({
+      connectionId: "p1",
+      provider: "pzone",
+      displayName: "Plaza",
+      clientId: "https://gateway.example",
+      robotCode: "scout",
+      secretRef: "pzone/p1",
+      secretGeneration: 1,
+    });
+    const configured = registry.configureConnection(
+      connection.connectionId,
+      {
+        defaultAgentId: firstAgent.agentId,
+        streamingCardTemplateId: connection.streamingCardTemplateId,
+        streamingCardContentKey: connection.streamingCardContentKey,
+      },
+      connection.revision,
+    );
+
+    expect(registry.discoverAndInstallPzone(
+      pzoneEvent({ conversationId: "root-quiet", transportEventId: "q1", mentioned: false }),
+    ).installation).toBeNull();
+
+    const first = registry.discoverAndInstallPzone(
+      pzoneEvent({ conversationId: "root-1", transportEventId: "m1" }),
+    );
+    expect(first.installation).toMatchObject({
+      agentId: firstAgent.agentId,
+      state: "active",
+      agentRevisionPolicy: "follow_latest",
+      pinnedAgentRevision: null,
+      codingWorkspaceId: null,
+    });
+    expect(registry.discoverAndInstallPzone(
+      pzoneEvent({ conversationId: "root-1", transportEventId: "m2" }),
+    ).installation).toEqual(first.installation);
+
+    const other = registry.discoverAndInstallPzone(
+      pzoneEvent({ conversationId: "root-2", transportEventId: "m3" }),
+    );
+    expect(other.installation?.installationId).not.toBe(first.installation?.installationId);
+    expect(other.installation?.workspaceId).not.toBe(first.installation?.workspaceId);
+
+    registry.configureConnection(
+      connection.connectionId,
+      {
+        defaultAgentId: secondAgent.agentId,
+        streamingCardTemplateId: connection.streamingCardTemplateId,
+        streamingCardContentKey: connection.streamingCardContentKey,
+      },
+      configured.revision,
+    );
+    expect(registry.discoverAndInstallPzone(
+      pzoneEvent({ conversationId: "root-1", transportEventId: "m4" }),
+    ).installation?.agentId).toBe(firstAgent.agentId);
+    expect(registry.discoverAndInstallPzone(
+      pzoneEvent({ conversationId: "root-3", transportEventId: "m5" }),
+    ).installation?.agentId).toBe(secondAgent.agentId);
+
+    expect(() => registry.discoverAndInstallPzone(mentionedEvent())).toThrow(
+      "pzone group event required",
+    );
+    expect(() =>
+      registry.discoverAndInstallDirect(
+        pzoneEvent({ conversationId: "root-1", transportEventId: "m6" }),
+      ),
+    ).toThrow("direct conversation event required");
   });
 
   test("persists a remote Agent identity across revisions", () => {

@@ -3443,13 +3443,40 @@ export class Registry {
     if (parsed.conversationKind !== "direct") {
       throw new Error("direct conversation event required");
     }
+    return this.#discoverAndAutoBind(parsed, {
+      displayName: parsed.conversationTitle || parsed.senderDisplayName,
+      autoBind: true,
+    });
+  }
+
+  discoverAndInstallPzone(event: ChannelEvent): {
+    conversation: DiscoveredConversation;
+    installation: ConversationInstallation | null;
+  } {
+    const parsed = channelEventSchema.parse(event);
+    if (parsed.provider !== "pzone" || parsed.conversationKind !== "group") {
+      throw new Error("pzone group event required");
+    }
+    return this.#discoverAndAutoBind(parsed, {
+      displayName: parsed.conversationTitle || parsed.conversationId,
+      autoBind: parsed.mentioned,
+    });
+  }
+
+  #discoverAndAutoBind(
+    parsed: ChannelEvent,
+    options: { displayName: string; autoBind: boolean },
+  ): {
+    conversation: DiscoveredConversation;
+    installation: ConversationInstallation | null;
+  } {
     return this.db.transaction(() => {
       const conversation = this.discover({
         provider: parsed.provider,
         connectionId: parsed.connectionId,
         conversationId: parsed.conversationId,
         conversationKind: parsed.conversationKind,
-        displayName: parsed.conversationTitle || parsed.senderDisplayName,
+        displayName: options.displayName,
         seenAt: parsed.receivedAt,
       });
       const existing = this.findInstallation(
@@ -3457,7 +3484,7 @@ export class Registry {
         parsed.connectionId,
         parsed.conversationId,
       );
-      if (existing !== null) {
+      if (existing !== null || !options.autoBind) {
         return { conversation, installation: existing };
       }
       const connection = this.getConnection(parsed.connectionId);
@@ -3469,7 +3496,6 @@ export class Registry {
         return { conversation, installation: null };
       }
       const installationId = crypto.randomUUID();
-      const workspaceId = crypto.randomUUID();
       const now = Date.now();
       this.db
         .query(
@@ -3482,7 +3508,7 @@ export class Registry {
         )
         .run(
           installationId,
-          workspaceId,
+          crypto.randomUUID(),
           parsed.provider,
           parsed.connectionId,
           parsed.conversationId,
@@ -3493,7 +3519,8 @@ export class Registry {
       const installation = this.getInstallation(installationId)!;
       this.audit("conversation.auto_bind", "installation", installationId, {
         connectionId: parsed.connectionId,
-        conversationKind: "direct",
+        conversationKind: parsed.conversationKind,
+        provider: parsed.provider,
         agentId: agent.agentId,
         revision: installation.revision,
       });

@@ -89,6 +89,12 @@ A direct chat can be installed automatically when the Channel has a default
 Agent. Changing that default later does not silently rebind an existing direct
 installation.
 
+A PZone Channel uses that same default Agent for the whole plaza. Set it once
+on the Channel; later `@handle` mentions auto-install that thread. Quiet feed
+posts are discovered but not bound. Changing the default does not rebind an
+existing PZone thread. DingTalk and Feishu groups still require an explicit
+bind.
+
 ## Proactive announcements
 
 Open **主动广播** when an Agent should publish one message to selected active

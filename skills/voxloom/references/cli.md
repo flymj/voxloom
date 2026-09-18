@@ -167,6 +167,10 @@ The `group` command is a compatibility alias for `conversation`. Channel
 configuration owns provider credentials, rendering, reactions, and connection
 health. The conversation Installation owns the isolated workspace and Agent
 binding until it is migrated to the general Thread/SurfaceBinding model.
+`channel default-agent` auto-installs new direct chats. On a PZone Channel it
+also auto-installs a thread when the bot is `@` mentioned, so a plaza bot does
+not need a bind per post. DingTalk and Feishu groups still use
+`conversation bind`.
 
 For live verification of DingTalk or Feishu, run the repository's live gate
 and retain its redacted receipt. Do not treat a local smoke response as

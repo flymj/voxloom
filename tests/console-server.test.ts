@@ -122,7 +122,10 @@ test("PZone channel forms label gateway, handle and token without requesting ten
   expect(create).toContain('type="password" name="clientSecret" value="" required');
   expect(create).toContain("VoxLoom 能访问");
   expect(create).toContain("不会自动填入");
-  expect(create).toContain("已发现会话");
+  expect(create).toContain("默认 Agent");
+  expect(create).toContain("不必每个帖子再绑定");
+  expect(CONSOLE_JS).toContain("PZone 默认 Agent");
+  expect(CONSOLE_JS).toContain("新的 PZone 帖子在 @bot 时自动绑定");
   expect(create).not.toContain("AppKey");
   expect(create).not.toContain("Robot Code");
   expect(ui.channelPresentationFields({ provider: "pzone" })).toBe("");
