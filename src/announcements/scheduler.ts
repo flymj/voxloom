@@ -154,6 +154,7 @@ export class AnnouncementScheduler {
       systemRoots: machinePathRoots(this.#registry),
       knownSecrets: this.#knownSecrets(),
       discloseCodePaths: agent?.discloseCodePaths ?? false,
+      allowedPathLiterals: [],
     }).sanitize(announcement.body);
   }
 

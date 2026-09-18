@@ -8,7 +8,10 @@ import {
   setActiveDataDir,
   systemPathRoots,
 } from "../src/config/paths.ts";
-import { PublicPathPolicy } from "../src/presentation/public-path-policy.ts";
+import {
+  extractFilePathLiterals,
+  PublicPathPolicy,
+} from "../src/presentation/public-path-policy.ts";
 import { PublicStreamProjector } from "../src/presentation/public-stream-projector.ts";
 
 describe("public path policy", () => {
@@ -17,9 +20,10 @@ describe("public path policy", () => {
       { path: "/Users/fly/work/project", displayName: "Project" },
       { path: "C:\\work\\project", displayName: "Project" },
     ],
+    allowedPathLiterals: [],
   });
 
-  test("normalizes known repository descendants and hides every other absolute path", () => {
+  test("hides filesystem paths while preserving web URLs", () => {
     const input = [
       "修改 /Users/fly/work/project/src/app.ts",
       "日志 /private/var/tmp/secret.log:12:4",
@@ -31,8 +35,8 @@ describe("public path policy", () => {
     ].join("\n");
     const output = policy.sanitize(input);
 
-    expect(output).toContain("src/app.ts");
-    expect(output).toContain("src/main.ts");
+    expect(output).not.toContain("src/app.ts");
+    expect(output).not.toContain("src/main.ts");
     expect(output).toContain("https://example.com/docs/path?q=1");
     expect(output).not.toContain("/Users/fly");
     expect(output).not.toContain("/private/var");
@@ -49,14 +53,14 @@ describe("public path policy", () => {
       "/private/key/path": "value",
       nested: ["at /opt/service/index.js\u001b[31m", "relative/file.ts"],
     } as Record<string, unknown>)).toEqual({
-      path: "test/a.ts",
+      path: "本地文件",
       "本地文件": "value",
-      nested: ["at 本地文件", "relative/file.ts"],
+      nested: ["at 本地文件", "本地文件"],
     });
     expect(() => policy.assertSafe("/home/user/private.txt")).toThrow(
       "unsafe local path",
     );
-    expect(() => policy.assertSafe("relative/file.ts")).not.toThrow();
+    expect(() => policy.assertSafe("relative/file.ts")).toThrow("unsafe local path");
   });
 
   test("hides multi-slash POSIX paths without damaging web URLs", () => {
@@ -110,10 +114,11 @@ describe("public path policy with discloseCodePaths", () => {
     systemRoots: ["/Users/name", "/opt/voxloom"],
     knownSecrets: ["channel-secret-value"],
     discloseCodePaths: true,
+    allowedPathLiterals: [],
   };
   const policy = new PublicPathPolicy(options);
 
-  test("keeps foreign absolute paths inside a fence but never the machine roots", () => {
+  test("does not trust paths merely because they are inside a fence", () => {
     const output = policy.sanitize([
       "配置片段：",
       "```",
@@ -125,12 +130,12 @@ describe("public path policy with discloseCodePaths", () => {
       "```",
     ].join("\n"));
 
-    expect(output).toContain("/etc/nginx/nginx.conf");
-    expect(output).toContain("source = src/a.ts");
+    expect(output).not.toContain("/etc/nginx/nginx.conf");
+    expect(output).not.toContain("src/a.ts");
     expect(output).not.toContain("/Users/name");
     expect(output).not.toContain("/opt/voxloom");
     expect(output).not.toContain("channel-secret-value");
-    expect(output.match(/本地文件/g)?.length).toBe(2);
+    expect(output.match(/本地文件/g)?.length).toBe(4);
   });
 
   test("prose outside the fence is still hidden exactly as before", () => {
@@ -138,6 +143,7 @@ describe("public path policy with discloseCodePaths", () => {
       roots: options.roots,
       systemRoots: options.systemRoots,
       knownSecrets: options.knownSecrets,
+      allowedPathLiterals: [],
     });
     const prose = "日志 /etc/nginx/error.log 与 /Users/name/project/src/a.ts";
     expect(policy.sanitize(prose)).toBe(strict.sanitize(prose));
@@ -145,11 +151,10 @@ describe("public path policy with discloseCodePaths", () => {
     expect(policy.sanitize(prose)).not.toContain("/etc/nginx");
   });
 
-  test("an explicitly prose or code context skips fence splitting", () => {
+  test("an explicit code context does not grant path disclosure", () => {
     const line = "include /etc/nginx/nginx.conf;";
-    expect(policy.sanitize(line, { insideCodeBlock: true })).toBe(line);
-    // The prose rule absorbs the trailing ";" — long-standing behavior.
-    expect(policy.sanitize(line, { insideCodeBlock: false })).toBe("include 本地文件");
+    expect(policy.sanitize(line, { insideCodeBlock: true })).toBe("include 本地文件;");
+    expect(policy.sanitize(line, { insideCodeBlock: false })).toBe("include 本地文件;");
   });
 
   test("disclosure stays idempotent so assertSafe keeps passing", () => {
@@ -207,7 +212,7 @@ describe("public path policy with discloseCodePaths", () => {
     }
   });
 
-  test("the stream projector preserves inline code around hidden paths", () => {
+  test("the stream projector preserves inline markup while hiding untrusted paths", () => {
     const text = "运行 `/Users/name/.ssh/id_rsa`，再查看 `/Users/name/project/src/a.ts`";
     const expected = policy.sanitize(text);
     for (let split = 1; split < text.length; split += 1) {
@@ -220,8 +225,8 @@ describe("public path policy with discloseCodePaths", () => {
       .map((character) => projector.push(character))
       .join("") + projector.finish();
     expect(streamed).toBe(expected);
-    expect(streamed).toContain("`本地文件`");
-    expect(streamed).toContain("`src/a.ts`");
+    expect(streamed.match(/`本地文件`/gu)).toHaveLength(2);
+    expect(streamed).not.toContain("src/a.ts");
   });
 
   test("a machine root split across chunks inside a fence never leaks", () => {
@@ -287,16 +292,17 @@ describe("public path policy with discloseCodePaths", () => {
       roots: [{ path: "/srv/project", displayName: "Project" }],
       systemRoots: ["/home/dev"],
       discloseCodePaths: true,
+      allowedPathLiterals: [],
     });
 
     expect(closed.sanitize("/home/developer/x")).toBe("本地文件");
     expect(closed.sanitize("/srv/project-other/key.pem")).toBe("本地文件");
     expect(disclosed.sanitize("```\n/home/developer/x\n```"))
-      .toContain("/home/developer/x");
+      .not.toContain("/home/developer/x");
     expect(disclosed.sanitize("```\n/srv/project-other/key.pem\n```"))
-      .toContain("/srv/project-other/key.pem");
+      .not.toContain("/srv/project-other/key.pem");
     expect(disclosed.sanitize("```\n/srv/project/src/a.ts\n```"))
-      .toContain("src/a.ts");
+      .not.toContain("src/a.ts");
   });
 
   test("hides a UNC share inside a fence even when code paths are disclosed", () => {
@@ -307,7 +313,84 @@ describe("public path policy with discloseCodePaths", () => {
       "```",
     ].join("\n"));
     expect(output).not.toContain("srv01");
-    expect(output).toContain("/etc/nginx/nginx.conf");
+    expect(output).not.toContain("/etc/nginx/nginx.conf");
+  });
+});
+
+describe("public path policy with trusted knowledge paths", () => {
+  const allowed = [
+    "/docs/red-zone/install.sh",
+    "scripts/setup-claudia-tui.sh",
+    "scripts/install-offline.sh",
+  ];
+  const policy = new PublicPathPolicy({
+    roots: [{ path: "/workspace/project", displayName: "Project" }],
+    systemRoots: ["/Users/name"],
+    knownSecrets: ["secret-value"],
+    discloseCodePaths: true,
+    allowedPathLiterals: allowed,
+  });
+
+  test("preserves exact document paths in prose, tables, inline code, and fences", () => {
+    const text = [
+      "| 场景 | 脚本/命令 |",
+      "| --- | --- |",
+      "| 配置 | `source /docs/red-zone/install.sh scripts/setup-claudia-tui.sh` |",
+      "```sh",
+      "bash scripts/install-offline.sh",
+      "```",
+    ].join("\n");
+    expect(policy.sanitize(text)).toBe(text);
+  });
+
+  test("hides untrusted absolute and relative paths regardless of Markdown context", () => {
+    const output = policy.sanitize([
+      "运行 src/private.ts 和 ../secrets/key.pem",
+      "`/workspace/project/internal/config.json`",
+      "```",
+      "/etc/hosts",
+      "```",
+    ].join("\n"));
+    expect(output).not.toContain("src/private.ts");
+    expect(output).not.toContain("../secrets/key.pem");
+    expect(output).not.toContain("/workspace/project");
+    expect(output).not.toContain("/etc/hosts");
+  });
+
+  test("does not authorize descendants and secrets override an allowed literal", () => {
+    const secretPolicy = new PublicPathPolicy({
+      systemRoots: ["/Users/name"],
+      knownSecrets: ["secret-value"],
+      discloseCodePaths: true,
+      allowedPathLiterals: ["/Users/name/documented.sh", "/docs/secret-value.txt"],
+    });
+    const output = secretPolicy.sanitize(
+      "/Users/name/documented.sh /Users/name/documented.sh/private /docs/secret-value.txt",
+    );
+    expect(output).toContain("/Users/name/documented.sh");
+    expect(output).not.toContain("documented.sh/private");
+    expect(output).not.toContain("secret-value");
+  });
+
+  test("recognizes document path literals without treating separators or URLs as paths", () => {
+    expect(extractFilePathLiterals(
+      "source scripts/setup-claudia-tui.sh / scripts/install-offline.sh https://example.com/a/b 1/2 and/or",
+    )).toEqual([
+      "scripts/setup-claudia-tui.sh",
+      "scripts/install-offline.sh",
+    ]);
+    expect(policy.sanitize("服务启停 / 升级")).toBe("服务启停 / 升级");
+  });
+
+  test("streaming and whole-text projection agree for trusted and untrusted paths", () => {
+    const text = "运行 `scripts/setup-claudia-tui.sh`，不要显示 `src/private.ts`。";
+    const expected = policy.sanitize(text);
+    expect(expected).toBe("运行 `scripts/setup-claudia-tui.sh`，不要显示 `本地文件`。");
+    for (let split = 1; split < text.length; split += 1) {
+      const projector = new PublicStreamProjector(policy);
+      expect(`${projector.push(text.slice(0, split))}${projector.push(text.slice(split))}${projector.finish()}`)
+        .toBe(expected);
+    }
   });
 });
 
@@ -333,11 +416,12 @@ test("a workspace root equal in length to a machine root does not expose it", ()
 test("public stream projector does not leak an absolute path split across chunks", () => {
   const projector = new PublicStreamProjector(new PublicPathPolicy({
     roots: [{ path: "/Users/name/project", displayName: "Project" }],
+    allowedPathLiterals: [],
   }));
 
   expect(projector.push("查看 /Us")).toBe("查看 ");
   expect(projector.push("ers/name/project/src/a.ts")).toBe("");
-  expect(projector.push("\n下一行")).toBe("src/a.ts\n下一行");
+  expect(projector.push("\n下一行")).toBe("本地文件\n下一行");
   expect(projector.finish()).toBe("");
 });
 
@@ -423,8 +507,12 @@ describe("system path roots", () => {
     withPlatformRoot("/", () => {
       const roots = systemPathRoots(resolvePaths("/srv/voxloom-platform", {}));
       expect(roots).not.toContain("/");
-      // A disclosed third-party path has to survive, or the option is meaningless.
-      const policy = new PublicPathPolicy({ roots: [], systemRoots: roots, discloseCodePaths: true });
+      const policy = new PublicPathPolicy({
+        roots: [],
+        systemRoots: roots,
+        discloseCodePaths: true,
+        allowedPathLiterals: ["/etc/nginx/nginx.conf"],
+      });
       expect(policy.sanitize("```\nlisten /etc/nginx/nginx.conf;\n```"))
         .toContain("/etc/nginx/nginx.conf");
       expect(policy.sanitize("```\n/srv/voxloom-platform/users/acct-1/projects/app.ts\n```"))
@@ -440,7 +528,11 @@ describe("system path roots", () => {
         { rootPath: "relative-pool" },
       ],
     }, resolvePaths("/srv/voxloom-platform", {}));
-    const policy = new PublicPathPolicy({ systemRoots: roots, discloseCodePaths: true });
+    const policy = new PublicPathPolicy({
+      systemRoots: roots,
+      discloseCodePaths: true,
+      allowedPathLiterals: ["/mnt/third-party/result.txt"],
+    });
 
     expect(roots).toContain("/mnt/automation-pool");
     expect(roots).not.toContain("/");
@@ -462,6 +554,7 @@ describe("system path roots", () => {
         roots: [],
         systemRoots: ["/opt/voxloom/bin/voxloom"],
         discloseCodePaths: true,
+        allowedPathLiterals: ["/opt/voxloom/bin/node"],
       });
       expect(policy.sanitize("```\nwhich voxloom -> /opt/voxloom/bin/voxloom\n```"))
         .not.toContain("/opt/voxloom");

@@ -1624,6 +1624,7 @@ function pathPolicyFor(
     systemRoots: machinePathRoots(registry),
     knownSecrets,
     discloseCodePaths: task.agentSnapshot.discloseCodePaths,
+    allowedPathLiterals: [],
   });
 }
 

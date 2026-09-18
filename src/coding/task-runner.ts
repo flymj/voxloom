@@ -411,6 +411,7 @@ export class TaskRunner implements CodingTaskExecutor {
       systemRoots: machinePathRoots(this.#registry),
       knownSecrets: this.#knownSecrets(),
       discloseCodePaths: task.agentSnapshot.discloseCodePaths,
+      allowedPathLiterals: [],
     });
     const publicSummary = publicPolicy.sanitize(
       (result.status === "cancelled"

@@ -106,8 +106,8 @@ export const agentCreateObjectSchema = z
     // Query-time KnowLoom retrieval: every conversation bound to this Agent
     // searches the same set of KBs.
     knowloomKbs: knowloomKbsSchema.default([]),
-    // Disclosure is per-Agent and never lifts the floor: the absolute machine
-    // prefix of a checkout or tenant directory stays hidden either way.
+    // Disclosure is per-Agent. Source citations and exact path literals from
+    // authorized knowledge are independent capabilities.
     discloseKnowledgeSources: z.boolean().default(false),
     discloseCodePaths: z.boolean().default(false),
     dreamTime: dreamTimeSchema.nullable().default(null),
@@ -373,6 +373,7 @@ export interface MessageEffectRecord {
   providerSequence: number;
   content: string;
   contentDigest: string;
+  allowedPathLiterals: string[] | null;
   lastError: string;
 }
 

@@ -614,8 +614,8 @@ function codingExecutionModeField(current) {
 function disclosureFields(item) {
   return '<div class="field is-wide"><span class="fieldset-label">路径披露</span><div class="check-row">'
     + '<label class="check-card"><input type="checkbox" name="discloseKnowledgeSources" ' + (item.discloseKnowledgeSources ? "checked" : "") + '><strong>允许引用知识出处</strong><small>回答里可以给出文档名与行号（如 guides/deploy.md:12）；机器路径、帐号目录、知识库标识与快照编号始终隐藏。</small></label>'
-    + '<label class="check-card"><input type="checkbox" name="discloseCodePaths" ' + (item.discloseCodePaths ? "checked" : "") + '><strong>允许显示代码路径</strong><small>代码块里保留项目内的相对路径与第三方绝对路径；本机目录（家目录、数据目录、租户目录）始终隐藏。</small></label>'
-    + '</div><small>两项默认关闭：所有本机绝对路径都用“本地文件”这个说法代替，不出现在正文里。</small></div>';
+    + '<label class="check-card"><input type="checkbox" name="discloseCodePaths" ' + (item.discloseCodePaths ? "checked" : "") + '><strong>允许显示文档路径</strong><small>原样显示本轮引用的静态或联邦知识正文中的路径；Runtime、工具、工作区和动态记忆产生的路径仍隐藏。</small></label>'
+    + '</div><small>两项默认关闭；路径是否显示由可信来源决定，不由代码块或行内代码格式决定。</small></div>';
 }
 function agentKindField(item) {
   const catalog = state.qcaCatalog;

@@ -41,8 +41,8 @@ voxloom knowledge import --installation ID \
   结果绝不回落到其他会话、全局库或在线 KnowLoom。
 - `knowledge search --installation ID --query "..."` 是显式本地 operator 动作，可打印摘录；
   receipt/doctor 只含计数、revision、digest。
-- 前台答案只接收事实文本：无 KB ID、build 路径、文档定位、行号、引用标记；
-  provenance 仅存于内部 query record 与 operator 搜索工具。
+- 前台答案只接收事实文本，不携带 KB ID、build 路径或内部引用标记；开启来源披露时可引用文档名和行号。
+- 开启代码路径披露时，仅本轮静态或联邦知识正文中的精确路径可原样显示；Runtime、工具、工作区和动态沉淀中的路径仍隐藏。
 
 ## 动态沉淀（conversation observer）
 

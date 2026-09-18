@@ -578,6 +578,7 @@ function settleTerminalExecution(input: {
       : [{ path: workspace.rootPath, displayName: workspace.displayName }],
     systemRoots: machinePathRoots(input.registry),
     discloseCodePaths: latest.agentSnapshot.discloseCodePaths,
+    allowedPathLiterals: [],
   });
   const safeDetail = policy.sanitize(input.detail).trim().slice(0, 2_000);
   const summary = input.status === "cancelled"
@@ -867,6 +868,7 @@ function persistDurableAttemptOutcome(input: {
       : [{ path: workspace.rootPath, displayName: workspace.displayName }],
     systemRoots: machinePathRoots(input.registry),
     discloseCodePaths: input.legacyTask.agentSnapshot.discloseCodePaths,
+    allowedPathLiterals: [],
   });
   const resultText = policy.sanitize(
     input.outcome.publicSummary?.trim() || input.outcome.resultText,

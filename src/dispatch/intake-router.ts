@@ -271,6 +271,7 @@ export class IntakeRouter {
       systemRoots: machinePathRoots(this.registry),
       knownSecrets: [agent.modelId],
       discloseCodePaths: agent.discloseCodePaths,
+      allowedPathLiterals: [],
     });
     const conversationContext = (input.conversationContext ?? []).slice(-8).map((message) => ({
       direction: message.direction,

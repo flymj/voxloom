@@ -140,12 +140,11 @@ knowledge answer.
 
 ## Path disclosure
 
-VoxLoom never prints the absolute machine path of a checkout, a tenant
-directory, the home directory, its own data directory, or a workspace-pool
-scratch checkout. Where such a path would have appeared, the reply says
+VoxLoom hides filesystem paths learned from the Runtime, tools, workspaces, or
+generated output. Where such a path would have appeared, the reply says
 **本地文件** instead — a phrase that reads as part of the sentence rather than
-as a redaction marker. The floor follows the `--data-dir` the process was
-launched with, so it holds for every account worker too.
+as a redaction marker. An exact path literal from authorized knowledge can be
+shown only when the Agent explicitly enables code-path disclosure.
 
 Two independent per-Agent options decide how much *around* that floor may be
 shown. Both default to off, so an existing Agent behaves exactly as before
@@ -157,13 +156,12 @@ until an operator changes it.
   snapshot and build numbers, `normalized/` and `release/` layout, account and
   tenant directories, and every absolute prefix stay hidden. Facts whose source
   is only a machine directory are dropped rather than cited.
-- **允许显示代码路径** (`discloseCodePaths`) keeps paths inside fenced code
-  blocks — project-relative paths and third-party paths such as
-  `/etc/nginx/nginx.conf` — instead of flattening them. Prose outside a code
-  block is still hidden as before, and the machine roots listed above are
-  hidden inside code blocks too. Disclosure also applies to what a follow-up
-  coding attempt is fed back, so a retry can see where the previous attempt
-  actually wrote.
+- **允许显示代码路径** (`discloseCodePaths`) lets an answer reproduce exact
+  absolute or relative paths found in the authorized static or federated
+  knowledge used for that run. Markdown tables, inline code, and fenced code
+  behave identically. Paths learned from the Runtime, tools, workspaces,
+  dynamic conversation memory, or generated text remain hidden. The exact
+  per-run allowance is frozen before generation and reused during recovery.
 
 A task delegated to a remote QCA Agent always runs with code-path disclosure
 closed: VoxLoom cannot enumerate that machine, so there is no project root to

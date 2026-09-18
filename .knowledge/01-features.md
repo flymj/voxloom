@@ -79,7 +79,8 @@ sources:
   inventory、全部 SHA-256、Runtime build identity、segment bounds、复制字节；拒绝符号链接；
   私有 staging 后原子发布；同 label+digest 重导幂等。
 - 检索：内置 TypeScript 词法索引；绝不回落到其他会话、全局库或在线 KnowLoom。
-- 前台答案只拿事实文本，不带 KB ID、路径、行号或引用标记。
+- 前台答案不带 KB ID、build 路径或内部引用标记；可按 Agent 配置引用文档名和行号。
+- 代码路径披露只放行本轮静态或联邦知识正文中的精确路径；系统和动态记忆路径仍隐藏。
 - 动态沉淀：强信号立即产生 pending 候选；普通非 @ 群消息每 5 条做一次有界语义窗口
   只读观察；模型失败回退为可读 transcript 候选。
 - 确认控制：群内回复 `确认沉淀` / `先不要沉淀`（无需 @，不触发前台 Agent）；

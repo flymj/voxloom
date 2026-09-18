@@ -55,13 +55,13 @@ Any Agent also accepts two independent disclosure toggles:
 Both take an explicit value so `agent update` can tell "leave it alone" from
 "turn it off"; omission preserves the current value, and a new Agent defaults
 to `false`. `--disclose-knowledge-sources` lets an answer cite the document
-name and line range behind a fact. `--disclose-code-paths` keeps paths inside
-fenced code blocks instead of flattening them, and also applies to what a
-follow-up coding attempt is fed back. Neither ever lifts the floor: the
-absolute machine path of a checkout, a tenant directory, the home directory,
-or the VoxLoom data directory is always replaced by the phrase 本地文件, and
-secret redaction is unconditional. A task delegated to a remote QCA Agent runs
-with code-path disclosure closed regardless of the setting.
+name and line range behind a fact. `--disclose-code-paths` allows exact paths
+found in the authorized static or federated knowledge used for that answer;
+Markdown tables, inline code, and fenced code behave identically. Paths learned
+from Runtime, tools, workspaces, dynamic conversation memory, or generated text
+remain hidden, and secret redaction is unconditional. A task delegated to a
+remote QCA Agent runs with code-path disclosure closed regardless of the
+setting.
 
 ## Background work and resources
 

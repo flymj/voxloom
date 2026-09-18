@@ -230,6 +230,7 @@ export class CodingTaskService {
       systemRoots: machinePathRoots(this.schedule),
       knownSecrets: this.executor.knownSecrets?.() ?? [],
       discloseCodePaths,
+      allowedPathLiterals: [],
     });
   }
 

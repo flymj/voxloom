@@ -56,6 +56,7 @@ test("workspace context skips retrieval until a question meets active knowledge"
         hits: [
           {
             citation: "[K1]",
+            sourceKind: "static",
             bundleId: "bundle",
             bundleLabel: "手册",
             buildId: "build",

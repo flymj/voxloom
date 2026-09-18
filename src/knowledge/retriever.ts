@@ -15,6 +15,7 @@ export interface KnowledgeRetrieverOptions {
 
 export interface KnowledgeHit {
   citation: string;
+  sourceKind: "static" | "dynamic";
   bundleId: string;
   bundleLabel: string;
   buildId: string;
@@ -98,6 +99,7 @@ export class KnowledgeRetriever {
       perDocument.set(documentKey, used + 1);
       hits.push({
         citation: `[K${hits.length + 1}]`,
+        sourceKind: item.candidate.segmentSet === "dynamic" ? "dynamic" : "static",
         bundleId: item.candidate.bundleId,
         bundleLabel: item.candidate.bundleLabel,
         buildId: item.candidate.buildId,

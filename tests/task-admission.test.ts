@@ -67,6 +67,7 @@ test("projects an immutable result reference without authority or private paths"
     result,
     pathPolicy: new PublicPathPolicy({
       roots: [{ path: "/Users/name/project", displayName: "Project" }],
+      allowedPathLiterals: [],
     }),
   });
 
@@ -74,9 +75,9 @@ test("projects an immutable result reference without authority or private paths"
     taskId: "task-prior",
     resultId: result.resultId,
     resultDigest: result.resultDigest,
-    summary: "实现位于 src/dispatch.ts",
-    facts: ["入口会读取 src/config.ts"],
-    evidence: [{ locator: "src/dispatch.ts:20" }],
+    summary: "实现位于 本地文件",
+    facts: ["入口会读取 本地文件"],
+    evidence: [{ locator: "本地文件:20" }],
     artifacts: [{ reference: "本地文件" }],
     gaps: ["尚未检查 本地文件"],
   });

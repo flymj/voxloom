@@ -2372,6 +2372,44 @@ test("injects provenance-free facts from only the current installation workspace
   expect(secondCall.instructions.join("\n")).not.toContain("琥珀色");
 });
 
+test("preserves document paths while hiding untrusted Runtime paths", async () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind(
+    "direct-paths",
+    "Docs Agent",
+    "Answer from evidence",
+    { conversationKind: "direct", discloseCodePaths: true },
+  );
+  const documentPath = "/opt/red-zone/env.sh";
+  const relativeDocumentPath = "scripts/setup.sh";
+  seedKnowledge(
+    fixture.workspaceManager.open(installation),
+    `redzone 配置使用 ${documentPath} 和 ${relativeDocumentPath}`,
+  );
+  fixture.runtime.runResultText = [
+    "| 场景 | 命令 |",
+    "| --- | --- |",
+    `| 文档 | \`source ${documentPath} ${relativeDocumentPath}\` |`,
+    "| 系统 | `src/private.ts` |",
+  ].join("\n");
+  const inboxId = fixture.acceptDirect("direct-paths", "event-paths", "redzone 怎么配置");
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  const output = fixture.channel.updates.at(-1)?.content ?? "";
+  expect(output).toContain(documentPath);
+  expect(output).toContain(relativeDocumentPath);
+  expect(output).not.toContain("src/private.ts");
+  expect(output).toContain("本地文件");
+  expect(fixture.registry.getMessageEffect(inboxId)?.allowedPathLiterals).toEqual([
+    documentPath,
+    relativeDocumentPath,
+  ]);
+  expect(
+    fixture.workspaceManager.open(installation).listConversationMessages().at(-1)?.text,
+  ).toBe(output);
+});
+
 test("poisoned knowledge cannot mutate the selected Agent or Runtime envelope", async () => {
   const fixture = makeDispatchFixture();
   const agent = fixture.createDefaultAgent("Selected Agent", "AUTHORITATIVE AGENT RULE");

@@ -797,7 +797,7 @@ test("protocol-v2 source card title uses the public task intention", async () =>
   await scheduler.tick(21);
 
   expect(starts).toHaveLength(1);
-  expect(starts[0]?.title).toBe("检查 private/key.txt");
+  expect(starts[0]?.title).toBe("检查 本地文件");
   expect(starts[0]?.title).not.toContain(value.codingWorkspace.rootPath);
 });
 
@@ -4768,9 +4768,9 @@ test("historical private results require explicit safe repair and never rewrite 
       summary: `根因在 ${value.codingWorkspace.rootPath}/src/server.ts，new-secret 已隐藏。`,
       now: 50,
     });
-    expect(repaired.publicProjection.summary).toBe("根因在 src/server.ts，[REDACTED] 已隐藏。");
+    expect(repaired.publicProjection.summary).toBe("根因在 本地文件，[REDACTED] 已隐藏。");
     expect(repaired.publicProjectionDigest).toMatch(/^sha256:[0-9a-f]{64}$/u);
-    expect(store.listRecentCodingContexts(8).at(-1)?.text).toContain("根因在 src/server.ts");
+    expect(store.listRecentCodingContexts(8).at(-1)?.text).toContain("根因在 本地文件");
     expect(() => service.reconcileInstallation(value.installation, 60)).not.toThrow();
     expect(store.listCodingTaskMessageEffects(task.taskId)).toEqual(immutableEffects);
     expect(store.listCodingTaskEvents(task.taskId).at(-1)?.eventType)

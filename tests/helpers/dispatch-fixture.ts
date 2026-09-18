@@ -88,6 +88,7 @@ export class FakeRuntime {
     },
   };
   runStatus: RuntimeRunResult["status"] = "completed";
+  runResultText: string | null = null;
   emptyFailedResult = false;
   intakeDecision: UnifiedIntakeDecision | null = null;
   intentPreview: {
@@ -178,6 +179,7 @@ export class FakeRuntime {
       throw this.runError;
     }
     await this.runGates.get(input.message);
+    const resultText = this.runResultText ?? `answer:${input.message}`;
     const events = [
       {
         sequence: 1,
@@ -190,7 +192,7 @@ export class FakeRuntime {
         outputId: `output:${input.correlationId}`,
         occurredAt: 2,
         kind: "delta" as const,
-        delta: `answer:${input.message}`,
+        delta: resultText,
       },
       {
         sequence: 3,
@@ -210,7 +212,7 @@ export class FakeRuntime {
       runtimeSessionId: `session:${input.sessionScopeId}`,
       runtimeRunId: `run:${input.correlationId}`,
       status: this.runStatus,
-      resultText: failedEmpty ? "" : `answer:${input.message}`,
+      resultText: failedEmpty ? "" : resultText,
       errorText: failedEmpty
         ? "checkpoint admission is outside the migration slice"
         : "",
@@ -435,6 +437,7 @@ export function makeDispatchFixture(
         dreamTime?: string | null;
         dreamTimeOverride?: string | null;
         knowloomKbs?: readonly string[];
+        discloseCodePaths?: boolean;
       } = {},
     ) {
       registry.discover({
@@ -453,6 +456,9 @@ export function makeDispatchFixture(
         codingExecutionMode: options.codingExecutionMode ?? "background",
         ...(options.dreamTime === undefined ? {} : { dreamTime: options.dreamTime }),
         ...(options.knowloomKbs === undefined ? {} : { knowloomKbs: [...options.knowloomKbs] }),
+        ...(options.discloseCodePaths === undefined
+          ? {}
+          : { discloseCodePaths: options.discloseCodePaths }),
       });
       let codingWorkspaceId: string | undefined;
       if (options.codingWorkspace === true) {

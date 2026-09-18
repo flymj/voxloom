@@ -46,7 +46,7 @@ import {
   type WorkspacePoolCreate,
 } from "../automation/model.ts";
 
-export const REGISTRY_SCHEMA_VERSION = 35;
+export const REGISTRY_SCHEMA_VERSION = 36;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const SCHEMA = `
 ${ACCOUNT_SCHEMA}
@@ -321,6 +321,7 @@ CREATE TABLE IF NOT EXISTS message_effects(
   provider_sequence INTEGER NOT NULL DEFAULT 0,
   content TEXT NOT NULL DEFAULT '',
   content_digest TEXT NOT NULL,
+  allowed_path_literals_json TEXT,
   last_error TEXT NOT NULL DEFAULT '',
   updated_at INTEGER NOT NULL,
   FOREIGN KEY(inbox_id) REFERENCES inbox(inbox_id)
@@ -945,6 +946,7 @@ interface MessageEffectRow {
   provider_sequence: number;
   content: string;
   content_digest: string;
+  allowed_path_literals_json: string | null;
   last_error: string;
 }
 
@@ -1164,6 +1166,27 @@ function installationFromRow(row: InstallationRow): ConversationInstallation {
   };
 }
 
+function parseAllowedPathLiterals(raw: string | null): string[] | null {
+  if (raw === null) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const values: string[] = [];
+    let bytes = 0;
+    for (const item of parsed) {
+      if (typeof item !== "string" || item === "" || Buffer.byteLength(item, "utf8") > 2_048) {
+        return [];
+      }
+      bytes += Buffer.byteLength(item, "utf8");
+      if (values.length >= 256 || bytes > 64 * 1_024) return [];
+      values.push(item);
+    }
+    return [...new Set(values)];
+  } catch {
+    return [];
+  }
+}
+
 function messageEffectFromRow(row: MessageEffectRow): MessageEffectRecord {
   return {
     inboxId: row.inbox_id,
@@ -1177,6 +1200,7 @@ function messageEffectFromRow(row: MessageEffectRow): MessageEffectRecord {
     providerSequence: row.provider_sequence,
     content: row.content,
     contentDigest: row.content_digest,
+    allowedPathLiterals: parseAllowedPathLiterals(row.allowed_path_literals_json),
     lastError: row.last_error,
   };
 }
@@ -2049,6 +2073,13 @@ export class Registry {
             addColumnIfMissing(db, table, "disclose_code_paths", "INTEGER NOT NULL DEFAULT 0");
           }
           current = 35;
+        }
+        if (current === 35) {
+          addColumnIfMissing(db, "message_effects", "allowed_path_literals_json", "TEXT");
+          db.query(
+            "UPDATE message_effects SET allowed_path_literals_json='[]' WHERE allowed_path_literals_json IS NULL",
+          ).run();
+          current = 36;
         }
         if (current !== version.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
@@ -3902,6 +3933,30 @@ export class Registry {
       .query("SELECT * FROM message_effects WHERE inbox_id=?")
       .get(inboxId) as MessageEffectRow | null;
     return row === null ? null : messageEffectFromRow(row);
+  }
+
+  captureMessageAllowedPathLiterals(
+    inboxId: string,
+    allowedPathLiterals: readonly string[],
+  ): MessageEffectRecord {
+    const unique = [...new Set(allowedPathLiterals)];
+    if (
+      unique.length > 256 || unique.some((path) =>
+        path === "" || path !== path.trim() || Buffer.byteLength(path, "utf8") > 2_048
+      ) || Buffer.byteLength(JSON.stringify(unique), "utf8") > 64 * 1_024
+    ) {
+      throw new Error("message path allowance is invalid");
+    }
+    return this.db.transaction(() => {
+      const current = this.ensureMessageEffect(inboxId);
+      if (current.allowedPathLiterals !== null) return current;
+      this.db.query(
+        `UPDATE message_effects
+         SET allowed_path_literals_json=?,updated_at=?
+         WHERE inbox_id=? AND allowed_path_literals_json IS NULL`,
+      ).run(JSON.stringify(unique), Date.now(), inboxId);
+      return this.getMessageEffect(inboxId)!;
+    }).immediate();
   }
 
   recordReactionState(

@@ -53,7 +53,10 @@ import { InboundMediaError, inboundMediaDiagnostic, inboundMediaFailureHint, typ
 import type { QcaDelegateProbe } from "../qca/delegate-roster.ts";
 import { canFrontConversation } from "../qca/remote-agent.ts";
 import { renderCodingTaskStreamingUnavailableAcknowledgement } from "./task-admission-service.ts";
-import { PublicPathPolicy } from "../presentation/public-path-policy.ts";
+import {
+  PublicPathPolicy,
+  safeAllowedPathLiterals,
+} from "../presentation/public-path-policy.ts";
 import { machinePathRoots } from "../config/paths.ts";
 import {
   publicReplyText,
@@ -905,6 +908,50 @@ export class Dispatcher {
         return;
       }
 
+      let run = this.#registry.getRun(inbox.inboxId);
+      let knowledgeInstruction: string | null = null;
+      let allowedPathLiterals = this.#registry.ensureMessageEffect(inbox.inboxId)
+        .allowedPathLiterals;
+      if (run === null || run.status === "running") {
+        try {
+          if (workspace !== undefined) {
+            const options = {
+              discloseSources: agent.discloseKnowledgeSources,
+              discloseCodePaths: agent.discloseCodePaths,
+            };
+            if (this.#knowledge.buildForRun === undefined) {
+              knowledgeInstruction = await this.#knowledge.build(
+                workspace,
+                event.text,
+                agent.knowloomKbs,
+                options,
+              );
+            } else {
+              const context = await this.#knowledge.buildForRun(
+                workspace,
+                event.text,
+                agent.knowloomKbs,
+                options,
+              );
+              knowledgeInstruction = context.instruction;
+              if (allowedPathLiterals === null) {
+                allowedPathLiterals = context.allowedPathLiterals;
+              }
+            }
+          }
+        } catch {
+          knowledgeInstruction = null;
+        }
+      }
+      const effect = this.#registry.captureMessageAllowedPathLiterals(
+        inbox.inboxId,
+        safeAllowedPathLiterals(allowedPathLiterals ?? [], this.#knownSecrets()),
+      );
+      const answerPolicy = this.#pathPolicy(
+        installation,
+        agent.discloseCodePaths,
+        effect.allowedPathLiterals ?? [],
+      );
       const delivery = new StreamDelivery({
         registry: this.#registry,
         channels: this.#channels,
@@ -913,22 +960,12 @@ export class Dispatcher {
         contentKey: connection.streamingCardContentKey,
         modelId: agent.modelId,
         reactionEnabled: capabilities.reaction,
-        pathPolicy: this.#pathPolicy(installation),
+        pathPolicy: answerPolicy,
+        titlePathPolicy: this.#pathPolicy(installation),
       });
       await delivery.start();
 
-      let run = this.#registry.getRun(inbox.inboxId);
       if (run === null || run.status === "running") {
-        let knowledgeInstruction: string | null = null;
-        try {
-          knowledgeInstruction = workspace === undefined
-            ? null
-            : await this.#knowledge.build(workspace, event.text, agent.knowloomKbs, {
-                discloseSources: agent.discloseKnowledgeSources,
-              });
-        } catch {
-          knowledgeInstruction = null;
-        }
         const codingContextInstruction = mainAgentCodingContext(
           workspace,
           this.#pathPolicy(installation),
@@ -999,7 +1036,7 @@ export class Dispatcher {
         runtimeRunId: run.runtimeRunId,
         actorId: agent.agentId,
         actorDisplayName: agent.displayName,
-        text: this.#pathPolicy(installation).sanitize(outboundBody(run).text),
+        text: answerPolicy.sanitize(outboundBody(run).text),
         recordedAt: now,
       });
       if (workspace !== undefined) {
@@ -1009,7 +1046,7 @@ export class Dispatcher {
           workspace.markInboundMessageReplied(inbox.inboxId);
         }
       }
-      this.#echoWorkbenchPeer(event, agent, outboundBody(run).text, now);
+      this.#echoWorkbenchPeer(event, agent, outboundBody(run).text, now, answerPolicy);
       let candidate = null;
       if (workspace !== undefined && dynamic !== null && run.status === "completed") {
         const signalKind = knowledgeSignalKind(event.text);
@@ -1031,8 +1068,9 @@ export class Dispatcher {
             resultText: `${run.resultText.trim()}\n\n${candidateConfirmationMessage(candidate.kind, candidate.title)}`,
           };
       const presentation = await delivery.finish(deliveredRun);
-      if (!presentation.presented) this.#enqueueRunResult(inbox, deliveredRun, now);
-      else this.#registry.completeInbox(inbox.inboxId);
+      if (!presentation.presented) {
+        this.#enqueueRunResult(inbox, deliveredRun, now, answerPolicy);
+      } else this.#registry.completeInbox(inbox.inboxId);
     } catch (error) {
       const effect = this.#registry.getMessageEffect(inbox.inboxId);
       if (
@@ -1064,7 +1102,7 @@ export class Dispatcher {
               contentKey: connection.streamingCardContentKey,
               modelId: "unknown",
               reactionEnabled: capabilities.reaction,
-              pathPolicy: this.#pathPolicyForInbox(inbox),
+              pathPolicy: this.#answerPathPolicyForInbox(inbox),
             });
             presented = (await recovery.finish(terminal)).presented;
           } catch (recoveryError) {
@@ -1086,7 +1124,14 @@ export class Dispatcher {
           }
         }
         if (presented) this.#registry.completeInbox(inbox.inboxId);
-        else this.#enqueueRunResult(inbox, terminal, now);
+        else {
+          this.#enqueueRunResult(
+            inbox,
+            terminal,
+            now,
+            this.#answerPathPolicyForInbox(inbox),
+          );
+        }
       } else {
         this.#registry.retryInbox(
           inbox.inboxId,
@@ -1292,8 +1337,13 @@ export class Dispatcher {
     }
   }
 
-  #enqueueRunResult(inbox: InboxRecord, run: RunReceipt, now: number): void {
-    this.#enqueuePlain(inbox, outboundBody(run).text, now);
+  #enqueueRunResult(
+    inbox: InboxRecord,
+    run: RunReceipt,
+    now: number,
+    pathPolicy?: PublicPathPolicy,
+  ): void {
+    this.#enqueuePlain(inbox, outboundBody(run).text, now, pathPolicy);
     this.#registry.completeInbox(inbox.inboxId);
   }
 
@@ -1437,6 +1487,7 @@ export class Dispatcher {
     agent: AgentDefinition,
     text: string,
     now: number,
+    pathPolicy?: PublicPathPolicy,
   ): void {
     if (event.provider !== "workbench" || this.#workbench === undefined) return;
     const replyTo = workbenchReplyConversationId(event);
@@ -1447,7 +1498,7 @@ export class Dispatcher {
       replyTo,
     );
     if (installation === null || this.#workspaces === undefined) return;
-    const publicText = this.#pathPolicy(installation).sanitize(text).trim();
+    const publicText = (pathPolicy ?? this.#pathPolicy(installation)).sanitize(text).trim();
     if (publicText === "") return;
     try {
       this.#workspaces.open(installation).retainAssistantMessage({
@@ -1539,8 +1590,13 @@ export class Dispatcher {
     return null;
   }
 
-  #enqueuePlain(inbox: InboxRecord, text: string, now: number): void {
-    const publicText = this.#pathPolicyForInbox(inbox).sanitize(text);
+  #enqueuePlain(
+    inbox: InboxRecord,
+    text: string,
+    now: number,
+    pathPolicy?: PublicPathPolicy,
+  ): void {
+    const publicText = (pathPolicy ?? this.#pathPolicyForInbox(inbox)).sanitize(text);
     this.#registry.enqueueOutbound({
       inboxId: inbox.inboxId,
       connectionId: inbox.event.connectionId,
@@ -1554,6 +1610,7 @@ export class Dispatcher {
   #pathPolicy(
     installation: ConversationInstallation,
     discloseCodePaths?: boolean,
+    allowedPathLiterals: readonly string[] = [],
   ): PublicPathPolicy {
     const workspace = installation.codingWorkspaceId === null
       ? null
@@ -1566,6 +1623,7 @@ export class Dispatcher {
       knownSecrets: this.#knownSecrets(),
       discloseCodePaths: discloseCodePaths ??
         (this.#disclosureAgent(installation)?.discloseCodePaths ?? false),
+      allowedPathLiterals,
     });
   }
 
@@ -1581,6 +1639,23 @@ export class Dispatcher {
           knownSecrets: this.#knownSecrets(),
         })
       : this.#pathPolicy(installation);
+  }
+
+  #answerPathPolicyForInbox(inbox: InboxRecord): PublicPathPolicy {
+    const installation = this.#registry.findInstallation(
+      inbox.event.provider,
+      inbox.event.connectionId,
+      inbox.event.conversationId,
+    );
+    const allowedPathLiterals = this.#registry.ensureMessageEffect(inbox.inboxId)
+      .allowedPathLiterals ?? [];
+    return installation === null
+      ? new PublicPathPolicy({
+          systemRoots: this.#systemRoots(),
+          knownSecrets: this.#knownSecrets(),
+          allowedPathLiterals,
+        })
+      : this.#pathPolicy(installation, undefined, allowedPathLiterals);
   }
 
   #systemRoots(): string[] {

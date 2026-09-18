@@ -56,6 +56,7 @@ export interface StreamDeliveryOptions {
   flushCharacters?: number;
   reactionEnabled?: boolean;
   pathPolicy?: PublicPathPolicy;
+  titlePathPolicy?: PublicPathPolicy;
 }
 
 export interface StreamFinishResult {
@@ -123,6 +124,7 @@ export class StreamDelivery {
   readonly #flushCharacters: number;
   readonly #reactionEnabled: boolean;
   readonly #pathPolicy: PublicPathPolicy;
+  readonly #titlePathPolicy: PublicPathPolicy;
   readonly #projector: PublicStreamProjector;
   #pendingCharacters = 0;
   #timer: unknown = null;
@@ -157,6 +159,7 @@ export class StreamDelivery {
       options.flushCharacters ?? DEFAULT_FLUSH_CHARACTERS;
     this.#reactionEnabled = options.reactionEnabled ?? true;
     this.#pathPolicy = options.pathPolicy ?? DEFAULT_PUBLIC_PATH_POLICY;
+    this.#titlePathPolicy = options.titlePathPolicy ?? this.#pathPolicy;
     this.#projector = new PublicStreamProjector(this.#pathPolicy);
     if (!Number.isSafeInteger(this.#flushMs) || this.#flushMs < 1) {
       throw new Error("flushMs must be a positive integer");
@@ -375,7 +378,7 @@ export class StreamDelivery {
         templateId: this.#templateId,
         contentKey: this.#contentKey,
         content,
-        title: cardTitle(this.#pathPolicy.sanitize(this.#inbox.event.text)),
+        title: cardTitle(this.#titlePathPolicy.sanitize(this.#inbox.event.text)),
         feedbackEnabled: true,
         generationMeta: "",
       });

@@ -5,11 +5,22 @@ import {
 
 const HIDDEN_PATH = "本地文件";
 const MAX_PUBLIC_TEXT_BYTES = 512 * 1024;
+const MAX_ALLOWED_PATHS = 256;
+const MAX_ALLOWED_PATH_BYTES = 2 * 1024;
+const MAX_ALLOWED_PATH_TOTAL_BYTES = 64 * 1024;
 const CODE_FENCE = /^\s*(?:`{3,}|~{3,})/u;
 const CODE_FENCE_PREFIX = /^\s*(?:`{1,3}|~{1,3})$/u;
 const UNC_PATH = /\\\\(?:[A-Za-z0-9._$-]|\p{Cf})+\\(?:[^\\\s"'\x60<>()[\]{}]|\x60(?=[\p{L}\p{N}_.\/\\-])|\p{Cf})+(?:\\(?:[^\\\s"'\x60<>()[\]{}]|\x60(?=[\p{L}\p{N}_.\/\\-])|\p{Cf})+)*/gu;
-const WINDOWS_DRIVE_PATH = /\b[A-Za-z]:\\(?:(?:[^\\\s"'\x60<>()[\]{}]|\x60(?=[\p{L}\p{N}_.\/\\-])|\p{Cf})+\\)*(?:[^\\\s"'\x60<>()[\]{}]|\x60(?=[\p{L}\p{N}_.\/\\-])|\p{Cf})*/gu;
-const POSIX_PATH = /(^|[\s("'`=\[>]|:(?!\/\/))(\/+(?:(?:[^/\s"'\x60<>()[\]{}:]|\x60(?=[\p{L}\p{N}_.\/\\-])|\p{Cf})+\/)*(?:[^/\s"'\x60<>()[\]{}:,]|\x60(?=[\p{L}\p{N}_.\/\\-])|\p{Cf})*)/gmu;
+const WINDOWS_DRIVE_PATH = /\b[A-Za-z]:\\(?:(?:[^\\\s"'\x60<>()[\]{}]|\x60(?=[\p{L}\p{N}_.\/\\-])|\p{Cf})+\\)*(?:[^\\\s"'\x60<>()[\]{}]|\x60(?=[\p{L}\p{N}_.\/\\-])|\p{Cf})+/gu;
+const POSIX_PATH = /(^|[\s("'`=\[>]|:(?!\/\/))(\/+(?:(?:[^/\s"'\x60<>()[\]{}:]|\x60(?=[\p{L}\p{N}_.\/\\-])|\p{Cf})+\/)*(?:[^/\s"'\x60<>()[\]{}:,]|\x60(?=[\p{L}\p{N}_.\/\\-])|\p{Cf})+)/gmu;
+const STRICT_POSIX_PATH = /\/+(?:(?:[^/\s"'\x60<>()[\]{}:]|\x60(?=[\p{L}\p{N}_.\/\\-])|\p{Cf})+\/)*(?:[^/\s"'\x60<>()[\]{}:,;!?，。、；：！？]|\x60(?=[\p{L}\p{N}_.\/\\-])|\p{Cf})+/gu;
+const RELATIVE_PATH = /(?:^|(?<=[\s("'`=\[>{]))(?:[A-Za-z0-9._~@%+\-]+[\/\\])+[A-Za-z0-9._~@%+\-]+/gmu;
+const QUOTED_VALUE = /(["'`])([^\n]*?)\1/gu;
+const URL_PREFIX = /[A-Za-z][A-Za-z0-9+.-]*:$/u;
+const COMMON_PATH_ROOTS = new Set([
+  "app", "bin", "build", "config", "dist", "docs", "examples", "lib",
+  "packages", "scripts", "src", "test", "tests", "tools",
+]);
 
 export interface PublicPathRoot {
   path: string;
@@ -26,6 +37,7 @@ export interface PublicPathPolicyOptions {
   systemRoots?: readonly string[];
   knownSecrets?: readonly string[];
   discloseCodePaths?: boolean;
+  allowedPathLiterals?: readonly string[];
 }
 
 interface NormalizedRoot {
@@ -77,9 +89,94 @@ function normalizeRoot(root: PublicPathRoot, alwaysHidden: boolean): NormalizedR
 }
 
 function isAbsolutePath(value: string): boolean {
-  return value.startsWith("/") ||
-    /^[A-Za-z]:\\/u.test(value) ||
+  return /^\/+[^/]/u.test(value) ||
+    /^[A-Za-z]:\\[^\\]/u.test(value) ||
     /^\\\\(?:[A-Za-z0-9._$-]|\p{Cf})+\\[^\s\\]/u.test(value);
+}
+
+function isLikelyRelativePath(value: string): boolean {
+  const normalized = value.replace(/\p{Cf}/gu, "");
+  if (/^(?:\.\.?[\/\\]|~\/)[^\/\\]/u.test(normalized)) return true;
+  const segments = normalized.split(/[\/\\]+/u);
+  if (segments.length < 2 || segments.some((segment) => segment === "")) return false;
+  const first = segments[0]!.toLowerCase();
+  const last = segments.at(-1)!.replace(/:\d+(?:-\d+)?$/u, "");
+  return segments.length > 2 || COMMON_PATH_ROOTS.has(first) ||
+    /^\.[A-Za-z0-9_-]+$/u.test(last) || /\.[A-Za-z0-9]{1,16}$/u.test(last);
+}
+
+function isFilesystemPathLiteral(value: string): boolean {
+  const normalized = value.replace(/\p{Cf}/gu, "");
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//u.test(normalized)) return false;
+  if (/\s/u.test(normalized)) {
+    return isAbsolutePath(normalized) || /^(?:\.\.?[\/\\]|~\/)/u.test(normalized);
+  }
+  return isAbsolutePath(normalized) || isLikelyRelativePath(normalized);
+}
+
+interface PathLiteralSpan {
+  start: number;
+  end: number;
+  value: string;
+}
+
+function pathLiteralSpans(value: string): PathLiteralSpan[] {
+  const candidates: PathLiteralSpan[] = [];
+  const add = (start: number, candidate: string) => {
+    if (!isFilesystemPathLiteral(candidate)) return;
+    candidates.push({ start, end: start + candidate.length, value: candidate });
+  };
+  for (const match of value.matchAll(QUOTED_VALUE)) {
+    const candidate = match[2] ?? "";
+    add((match.index ?? 0) + 1, candidate);
+  }
+  for (const pattern of [UNC_PATH, WINDOWS_DRIVE_PATH, RELATIVE_PATH, STRICT_POSIX_PATH]) {
+    for (const match of value.matchAll(pattern)) {
+      const candidate = match[0];
+      const start = match.index ?? 0;
+      if (pattern === STRICT_POSIX_PATH) {
+        const previous = start === 0 ? "" : value.slice(0, start).at(-1)!;
+        if (previous === "<" || /[\p{L}\p{N}_.~\/\\-]/u.test(previous)) continue;
+        if (URL_PREFIX.test(value.slice(0, start))) continue;
+      }
+      add(start, candidate);
+    }
+  }
+  const spans: PathLiteralSpan[] = [];
+  for (const candidate of candidates.sort((left, right) =>
+    left.start - right.start || right.end - left.end)) {
+    if (!spans.some((span) => candidate.start < span.end && candidate.end > span.start)) {
+      spans.push(candidate);
+    }
+  }
+  return spans;
+}
+
+export function extractFilePathLiterals(value: string): string[] {
+  return safeAllowedPathLiterals(pathLiteralSpans(value).map((span) => span.value));
+}
+
+export function safeAllowedPathLiterals(
+  values: readonly string[],
+  knownSecrets: readonly string[] = [],
+): string[] {
+  const result: string[] = [];
+  const seen = new Set<string>();
+  let bytes = 0;
+  for (const value of values) {
+    const path = value.trim();
+    const size = Buffer.byteLength(path, "utf8");
+    if (
+      path === "" || seen.has(path) || !isFilesystemPathLiteral(path) ||
+      redactSecrets(path, knownSecrets) !== path ||
+      size > MAX_ALLOWED_PATH_BYTES || bytes + size > MAX_ALLOWED_PATH_TOTAL_BYTES
+    ) continue;
+    seen.add(path);
+    result.push(path);
+    bytes += size;
+    if (result.length >= MAX_ALLOWED_PATHS) break;
+  }
+  return result;
 }
 
 /**
@@ -158,6 +255,8 @@ export class PublicPathPolicy {
   readonly #roots: NormalizedRoot[];
   readonly #knownSecrets: readonly string[];
   readonly #discloseCodePaths: boolean;
+  readonly #allowedPathLiterals: ReadonlySet<string> | null;
+  readonly #placeholderPrefix: string;
 
   constructor(options: PublicPathPolicyOptions = {}) {
     const systemRoots = options.systemRoots ?? [];
@@ -179,11 +278,22 @@ export class PublicPathPolicy {
       Number(right.alwaysHidden) - Number(left.alwaysHidden));
     this.#knownSecrets = options.knownSecrets ?? [];
     this.#discloseCodePaths = options.discloseCodePaths ?? false;
+    this.#allowedPathLiterals = options.allowedPathLiterals === undefined
+      ? null
+      : new Set(this.#discloseCodePaths
+        ? safeAllowedPathLiterals(options.allowedPathLiterals, this.#knownSecrets)
+        : []);
+    this.#placeholderPrefix = `VOXLOOMPATH${crypto.randomUUID().replaceAll("-", "")}X`;
   }
 
   sanitize(value: string, context: { insideCodeBlock?: boolean } = {}): string {
-    const text = redactSecrets(this.#projectPaths(value, context), this.#knownSecrets);
-    return truncateUtf8(text, MAX_PUBLIC_TEXT_BYTES);
+    const protectedPaths = this.#protectAllowedPaths(value);
+    const projected = this.#projectPaths(protectedPaths.text, context);
+    const restored = protectedPaths.values.reduce(
+      (text, path, index) => text.replaceAll(`${this.#placeholderPrefix}${index}X`, path),
+      projected,
+    );
+    return truncateUtf8(redactSecrets(restored, this.#knownSecrets), MAX_PUBLIC_TEXT_BYTES);
   }
 
   sanitizeValue<T>(value: T): T {
@@ -205,6 +315,23 @@ export class PublicPathPolicy {
     if (this.sanitize(value) !== value) throw new Error("unsafe local path in public content");
   }
 
+  #protectAllowedPaths(value: string): { text: string; values: string[] } {
+    if (this.#allowedPathLiterals === null || this.#allowedPathLiterals.size === 0) {
+      return { text: value, values: [] };
+    }
+    const allowed = pathLiteralSpans(value).filter((span) =>
+      this.#allowedPathLiterals!.has(span.value)
+    );
+    const values: string[] = [];
+    let text = value;
+    for (const span of allowed.sort((left, right) => right.start - left.start)) {
+      const index = values.length;
+      values.push(span.value);
+      text = `${text.slice(0, span.start)}${this.#placeholderPrefix}${index}X${text.slice(span.end)}`;
+    }
+    return { text, values };
+  }
+
   /**
    * Return the earliest trailing fragment that is unsafe to publish before a
    * later stream chunk arrives. This closes split-boundary leaks without
@@ -224,6 +351,15 @@ export class PublicPathPolicy {
       )),
       value.search(new RegExp(String.raw`\\(?:\\${trailing})?$`, "u")),
     ].filter((index) => index >= 0);
+    if (this.#allowedPathLiterals !== null) {
+      const token = /(^|[\s("'`=\[>{])([A-Za-z0-9._~@%+\-]{1,255}(?:[\/\\][A-Za-z0-9._~@%+\-]{0,255})*)$/u.exec(value);
+      if (token !== null) candidates.push((token.index ?? 0) + token[1]!.length);
+      for (const span of pathLiteralSpans(value)) {
+        if (candidates.some((candidate) => candidate > span.start && candidate < span.end)) {
+          candidates.push(span.start);
+        }
+      }
+    }
     for (const secret of this.#knownSecrets) {
       if (secret === "") continue;
       const maximum = Math.min(secret.length - 1, value.length);
@@ -238,6 +374,7 @@ export class PublicPathPolicy {
   }
 
   #projectPaths(value: string, context: { insideCodeBlock?: boolean }): string {
+    if (this.#allowedPathLiterals !== null) return this.#hideAllPaths(value);
     if (!this.#discloseCodePaths || context.insideCodeBlock === false) {
       return this.#hidePaths(value);
     }
@@ -254,6 +391,16 @@ export class PublicPathPolicy {
       .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/gu, "")
       .replace(/file:\/\/(?=\/)/giu, "")
       .replace(/file:\/\/(?=[A-Za-z]:)/giu, "");
+  }
+
+  #hideAllPaths(value: string): string {
+    const text = this.#prepare(value);
+    const spans = pathLiteralSpans(text);
+    let result = text;
+    for (const span of spans.sort((left, right) => right.start - left.start)) {
+      result = `${result.slice(0, span.start)}${HIDDEN_PATH}${result.slice(span.end)}`;
+    }
+    return result;
   }
 
   #hidePaths(value: string): string {
@@ -315,4 +462,6 @@ export class PublicPathPolicy {
   }
 }
 
-export const DEFAULT_PUBLIC_PATH_POLICY = new PublicPathPolicy();
+export const DEFAULT_PUBLIC_PATH_POLICY = new PublicPathPolicy({
+  allowedPathLiterals: [],
+});

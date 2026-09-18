@@ -173,7 +173,7 @@ describe("announcement scheduler", () => {
     }
   });
 
-  test("sanitizes delivery with the frozen Agent disclosure policy", async () => {
+  test("sanitizes generated paths and secrets before delivery", async () => {
     const machinePath = `${homedir()}/private/announcement.txt`;
     const value = fixture({
       discloseCodePaths: true,
@@ -184,9 +184,6 @@ describe("announcement scheduler", () => {
         "token=announcement-secret",
         "```",
       ].join("\n"),
-    });
-    value.registry.updateAgent(value.agent.agentId, value.agent.revision, {
-      discloseCodePaths: false,
     });
     const sent: OutboundMessage[] = [];
     const scheduler = new AnnouncementScheduler({
@@ -206,7 +203,7 @@ describe("announcement scheduler", () => {
     try {
       expect(await scheduler.tick(100)).toBe(true);
       expect(sent).toHaveLength(1);
-      expect(sent[0]?.text).toContain("/etc/nginx/nginx.conf");
+      expect(sent[0]?.text).not.toContain("/etc/nginx/nginx.conf");
       expect(sent[0]?.text).toContain("本地文件");
       expect(sent[0]?.text).not.toContain(machinePath);
       expect(sent[0]?.text).not.toContain("announcement-secret");

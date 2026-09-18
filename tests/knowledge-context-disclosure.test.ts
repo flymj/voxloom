@@ -121,7 +121,33 @@ test("a disclosing Agent cites document names and line ranges only", async () =>
   }
 });
 
-test("disclosure never lets a machine prefix reach the prompt", async () => {
+test("federated document paths become exact per-run allowances", async () => {
+  const value = fixture();
+  try {
+    const markdown = [
+      "- 安装命令：`source /opt/red-zone/env.sh scripts/setup.sh`",
+      `- 来源: ${SNAPSHOT}/guides/deploy.md:12`,
+    ].join("\n");
+    const store = value.workspaces.open(value.installation);
+    const context = new WorkspaceKnowledgeContext(undefined, knowloom(markdown));
+    const result = await context.buildForRun(store, QUERY, "kb_rivet", {
+      discloseSources: true,
+      discloseCodePaths: true,
+    });
+
+    expect(result.instruction).toContain("/opt/red-zone/env.sh");
+    expect(result.instruction).toContain("scripts/setup.sh");
+    expect(result.instruction).not.toContain(SNAPSHOT);
+    expect(result.allowedPathLiterals).toContain("/opt/red-zone/env.sh");
+    expect(result.allowedPathLiterals).toContain("scripts/setup.sh");
+    expect(result.allowedPathLiterals).not.toContain(`${SNAPSHOT}/guides/deploy.md:12`);
+  } finally {
+    value.workspaces.close();
+    value.registry.close();
+  }
+});
+
+test("disclosure shortens source storage paths but preserves document content paths", async () => {
   const value = fixture();
   try {
     const markdown = [
@@ -137,12 +163,8 @@ test("disclosure never lets a machine prefix reach the prompt", async () => {
 
     expect(text).toContain("a.md:3");
     expect(text).not.toContain("/etc/voxloom-tenant");
-    expect(text).not.toContain("acct-1");
-    // Only the file name survives; the directory that located it does not.
-    expect(text).toContain("run.log:88");
-    expect(text).not.toContain("/var/log");
-    expect(text).not.toContain("tenants");
-    expect(text).not.toContain("/var/lib");
+    expect(text).toContain("/var/log/rivet/run.log:88");
+    expect(text).toContain("/var/lib/voxloom/tenants/acct-1");
     expect(text).not.toContain("本地文件");
   } finally {
     value.workspaces.close();
@@ -231,7 +253,7 @@ test("an encoded separator cannot smuggle a path past the ceiling", async () => 
   }
 });
 
-test("runtime stores are not citable and relative citations keep their slash", async () => {
+test("document paths stay verbatim while storage locators remain shortened", async () => {
   const value = fixture();
   try {
     const markdown = [
@@ -245,16 +267,13 @@ test("runtime stores are not citable and relative citations keep their slash", a
       discloseSources: true,
     }))!;
 
-    expect(text).not.toContain("registry.sqlite");
-    expect(text).not.toContain("server.pem");
-    // A slash inside a word is part of the reference, not a path separator.
+    expect(text).toContain(`${KB_ROOT}/state/registry.sqlite:9`);
+    expect(text).toContain("/x/y/server.pem:2");
     expect(text).toContain("release/faq.md:3");
     expect(text).toContain("guides/setup.md:1");
     expect(text).not.toContain("releasefaq.md");
-    // A path glued to CJK text is still shortened, and with no layout marker to
-    // interpret its directories only the file name is citable.
     expect(text).toContain("详见deploy.md:12");
-    expect(text).not.toContain("knowledge-center");
+    expect(text).not.toContain("build_20260826");
   } finally {
     value.workspaces.close();
     value.registry.close();
@@ -289,22 +308,48 @@ test("shortening leaves a URL and its host intact", async () => {
   }
 });
 
-test("a disclosing Agent floors absolute paths quoted by local knowledge", async () => {
+test("a disclosing Agent authorizes exact paths quoted by static knowledge", async () => {
   const quoted = "配置见 /home/someone/knowledge-center/rivet/guides/deploy.md";
   const context = () => new WorkspaceKnowledgeContext(
-    () => ({ search: () => ({ hits: [{ text: quoted }] }) }) as never,
+    () => ({
+      search: () => ({
+        hits: [{ text: quoted, sourceKind: "static" }],
+      }),
+    }) as never,
     null,
   );
   const store = { activeStaticDocumentCount: () => 1 } as never;
 
-  const disclosed = (await context().build(store, QUERY, null, {
+  const disclosed = await context().buildForRun(store, QUERY, null, {
     discloseSources: true,
-  }))!;
-  expect(disclosed).not.toContain("/home/someone");
-  expect(disclosed).toContain("本地文件");
+    discloseCodePaths: true,
+  });
+  expect(disclosed.instruction).toContain(quoted);
+  expect(disclosed.allowedPathLiterals).toEqual([
+    "/home/someone/knowledge-center/rivet/guides/deploy.md",
+  ]);
 
-  // The closed projection is unchanged: the outbound policy already hides it,
-  // and disclosing is the only mode where a fence could carry it through.
-  const closed = (await context().build(store, QUERY, null))!;
-  expect(closed).toContain(quoted);
+  const closed = await context().buildForRun(store, QUERY, null, {
+    discloseCodePaths: false,
+  });
+  expect(closed.instruction).toContain(quoted);
+  expect(closed.allowedPathLiterals).toEqual([]);
+});
+
+test("dynamic knowledge never authorizes a path literal", async () => {
+  const context = new WorkspaceKnowledgeContext(
+    () => ({
+      search: () => ({
+        hits: [{ text: "运行 scripts/private-tool.sh", sourceKind: "dynamic" }],
+      }),
+    }) as never,
+    null,
+  );
+  const store = { activeStaticDocumentCount: () => 1 } as never;
+
+  const result = await context.buildForRun(store, QUERY, null, {
+    discloseCodePaths: true,
+  });
+  expect(result.instruction).toContain("scripts/private-tool.sh");
+  expect(result.allowedPathLiterals).toEqual([]);
 });

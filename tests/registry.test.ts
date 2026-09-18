@@ -160,7 +160,7 @@ describe("registry", () => {
       reactionEmoji: "👀",
     });
     expect(registry.count("message_effects")).toBe(0);
-    expect(registry.schemaVersion()).toBe(35);
+    expect(registry.schemaVersion()).toBe(36);
   });
 
   test("migrates a v22 message effect without losing its reaction state", () => {
@@ -197,13 +197,14 @@ describe("registry", () => {
 
     const registry = Registry.open(path);
     registries.push(registry);
-    expect(registry.schemaVersion()).toBe(35);
+    expect(registry.schemaVersion()).toBe(36);
     expect(registry.getMessageEffect("inbox-v22")).toMatchObject({
       reactionState: "applied",
       reactionReceipt: "",
       runtimeCursor: 7,
       outputId: "output-v22",
       cardState: "delivered",
+      allowedPathLiterals: [],
     });
   });
 
@@ -220,7 +221,7 @@ describe("registry", () => {
       modelId: "fixture:model",
       capabilityPacks: ["coding"],
     });
-    expect(registry.schemaVersion()).toBe(35);
+    expect(registry.schemaVersion()).toBe(36);
     expect(created.codingExecutionMode).toBe("background");
     expect(registry.count("coding_task_message_schedule")).toBe(0);
     expect(
@@ -351,7 +352,7 @@ describe("registry", () => {
 
     const registry = Registry.open(path);
     registries.push(registry);
-    expect(registry.schemaVersion()).toBe(35);
+    expect(registry.schemaVersion()).toBe(36);
     expect(registry.count("runtime_sessions")).toBe(2);
     expect(registry.getRuntimeSession("scope-1")).toMatchObject({
       createdInstructionRevision: 2,
@@ -395,7 +396,7 @@ describe("registry", () => {
 
     const registry = Registry.open(path);
     registries.push(registry);
-    expect(registry.schemaVersion()).toBe(35);
+    expect(registry.schemaVersion()).toBe(36);
     expect(registry.getCodingTaskSchedule("legacy-task")?.status).toBe("completed");
     const raw = new Database(path, { strict: true });
     const scheduleSql = raw.query(
@@ -582,7 +583,7 @@ describe("registry", () => {
 
     const registry = Registry.open(path);
     registries.push(registry);
-    expect(registry.schemaVersion()).toBe(35);
+    expect(registry.schemaVersion()).toBe(36);
     expect(registry.getAgent("00000000-0000-4000-8000-000000000027")).toMatchObject({
       knowloomKbs: ["kb_cuda"],
     });
@@ -657,7 +658,7 @@ describe("registry", () => {
 
     const registry = Registry.open(path);
     registries.push(registry);
-    expect(registry.schemaVersion()).toBe(35);
+    expect(registry.schemaVersion()).toBe(36);
     expect(registry.getAgent("00000000-0000-4000-8000-000000000034")).toMatchObject({
       discloseKnowledgeSources: false,
       discloseCodePaths: false,
@@ -1111,6 +1112,18 @@ describe("registry", () => {
     const replay = registry.ensureMessageEffect(accepted.inboxId);
     expect(replay.outTrackId).toBe(first.outTrackId);
     expect(replay.runtimeCursor).toBe(0);
+    expect(replay.allowedPathLiterals).toBeNull();
+    expect(
+      registry.captureMessageAllowedPathLiterals(accepted.inboxId, [
+        "/docs/install.sh",
+        "scripts/setup.sh",
+        "/docs/install.sh",
+      ]).allowedPathLiterals,
+    ).toEqual(["/docs/install.sh", "scripts/setup.sh"]);
+    expect(
+      registry.captureMessageAllowedPathLiterals(accepted.inboxId, ["/later/path"])
+        .allowedPathLiterals,
+    ).toEqual(["/docs/install.sh", "scripts/setup.sh"]);
 
     expect(
       registry.recordReactionState(

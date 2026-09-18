@@ -216,6 +216,7 @@ test("adds generation metadata only when a streamed answer completes", async () 
 test("buffers split output lines so an absolute repository path is never streamed", async () => {
   const fixture = setup(new PublicPathPolicy({
     roots: [{ path: "/Users/name/project", displayName: "Project" }],
+    allowedPathLiterals: [],
   }));
   const delivery = fixture.delivery();
   await delivery.start();
@@ -245,7 +246,7 @@ test("buffers split output lines so an absolute repository path is never streame
   });
   await fixture.scheduler.flush();
   await delivery.idle();
-  expect(fixture.channel.updates[1]?.content).toBe("查看 src/a.ts\n完成");
+  expect(fixture.channel.updates[1]?.content).toBe("查看 本地文件\n完成");
   expect(JSON.stringify(fixture.channel.updates)).not.toContain("/Users/name");
   await delivery.onOutput({
     sequence: 5,
@@ -257,7 +258,7 @@ test("buffers split output lines so an absolute repository path is never streame
     "completed",
     "查看 /Users/name/project/src/a.ts\n完成",
   ));
-  expect(fixture.channel.updates.at(-1)?.content).toBe("查看 src/a.ts\n完成");
+  expect(fixture.channel.updates.at(-1)?.content).toBe("查看 本地文件\n完成");
   expect(fixture.registry.getMessageEffect(fixture.inboxId)?.content)
     .not.toContain("/Users/name");
 });
@@ -347,16 +348,16 @@ test("flushes at the character threshold with one provider operation in flight",
     outputId: "answer-1",
     occurredAt: 2,
     kind: "delta",
-    // A single ASCII letter is intentionally held for one chunk because it
-    // may be the prefix of a split Windows drive path (for example `C:`).
-    delta: "aa",
+    // A trailing word is held until a delimiter because it may become the
+    // first component of a relative path in the next chunk.
+    delta: "a ".repeat(128),
   });
   await delivery.onOutput({
     sequence: 3,
     outputId: "answer-1",
     occurredAt: 3,
     kind: "delta",
-    delta: "b".repeat(256),
+    delta: "b ".repeat(128),
   });
 
   expect(fixture.channel.updates).toHaveLength(2);
