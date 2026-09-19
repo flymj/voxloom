@@ -278,7 +278,7 @@ export function channelConnectionIdentity(
 export function pzoneCursorScope(
   baseUrl: string,
   botHandle: string,
-  scope: "events" | "feed",
+  scope: "events" | "feed" | "rooms",
 ): string {
   // Credentials may rotate without changing the logical event stream.
   return JSON.stringify(["pzone", normalizePzoneBaseUrl(baseUrl), botHandle.trim(), scope]);

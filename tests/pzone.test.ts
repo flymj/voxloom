@@ -19,11 +19,15 @@ import {
   type PzoneBotEvent,
   type PzoneFeedEntry,
   type PzoneFetch,
+  type PzoneRoomMessageEvent,
 } from "../src/channels/pzone/client.ts";
 import {
   normalizePzoneEvent,
   normalizePzoneFeedEntry,
+  normalizePzoneRoomMessage,
   pzoneMentionsHandle,
+  ROOM_CONVERSATION_PREFIX,
+  roomIdOf,
 } from "../src/channels/pzone/payload.ts";
 import { pzoneCursorScope, type ChannelConnection, type ChannelEvent } from "../src/domain.ts";
 import { Registry } from "../src/storage/registry.ts";
@@ -113,6 +117,21 @@ function feedEntry(overrides: {
       kind: "human",
       ...overrides.author,
     },
+  };
+}
+
+function roomEvent(
+  overrides: Partial<PzoneRoomMessageEvent> = {},
+): PzoneRoomMessageEvent {
+  return {
+    sequence: 7,
+    type: "room_message",
+    requiresResponse: true,
+    room: { id: "ROOM1", kind: "direct", title: null, memberCount: 2 },
+    message: { id: "msg-1", body: "hello scout", createdAt: 1_789_000_000_000 },
+    author: { id: "human-1", handle: "flymj", displayName: "flymj", kind: "human" },
+    createdAt: 1_789_000_000_500,
+    ...overrides,
   };
 }
 
@@ -336,6 +355,98 @@ test("provider failures surface the HTTP status", async () => {
   }
   expect(error).toBeInstanceOf(PzoneApiError);
   expect((error as PzoneApiError).status).toBe(404);
+});
+
+test("room backlog, sends and stream patches speak the room contract", async () => {
+  const requests: RecordedRequest[] = [];
+  const client = new PzoneBotClient({
+    baseUrl: "https://pzone.example.com/",
+    token: "bot-token",
+    fetch: fakeFetch(requests, (request) => {
+      if (request.url.includes("/rooms/events")) {
+        return { status: 200, body: { events: [roomEvent()] } };
+      }
+      if (request.url.endsWith("/messages")) {
+        return { status: 200, body: { message: { id: "msg-9", state: "published" } } };
+      }
+      return { status: 200, body: { applied: true, message: { id: "msg-9" } } };
+    }),
+  });
+  const events = await client.roomBacklog(4);
+  expect(events).toHaveLength(1);
+  expect(requests[0]!.url).toBe(
+    "https://pzone.example.com/api/bot/rooms/events?cursor=4&mode=replay",
+  );
+  expect(requests[0]!.init.headers?.authorization).toBe("Bearer bot-token");
+
+  const sent = await client.sendRoomMessage({
+    roomId: "ROOM1",
+    body: "hi",
+    streaming: true,
+    idempotencyKey: "k1",
+  });
+  expect(sent).toEqual({ id: "msg-9", state: "published", replayed: true });
+  expect(requests[1]!.url).toBe("https://pzone.example.com/api/bot/rooms/ROOM1/messages");
+  expect(requests[1]!.init.method).toBe("POST");
+  expect(requests[1]!.init.headers?.["idempotency-key"]).toBe("k1");
+  expect(JSON.parse(requests[1]!.init.body ?? "{}")).toEqual({ body: "hi", streaming: true });
+
+  const patched = await client.streamRoomMessage("msg-9", {
+    seq: 2,
+    content: "more",
+    full: false,
+    final: true,
+    error: false,
+  });
+  expect(patched).toEqual({ applied: true });
+  expect(requests[2]!.url).toBe(
+    "https://pzone.example.com/api/bot/rooms/messages/msg-9/stream",
+  );
+  expect(requests[2]!.init.method).toBe("PATCH");
+  expect(JSON.parse(requests[2]!.init.body ?? "{}")).toEqual({
+    seq: 2,
+    content: "more",
+    full: false,
+    final: true,
+    error: false,
+  });
+});
+
+test("room messages normalize to direct or group conversations under the room prefix", () => {
+  const direct = normalizePzoneRoomMessage("conn-pzone-1", roomEvent(), RECEIVED_AT);
+  expect(direct).toMatchObject({
+    provider: "pzone",
+    connectionId: "conn-pzone-1",
+    transportEventId: "msg-1",
+    conversationId: "room:ROOM1",
+    conversationKind: "direct",
+    conversationTitle: "",
+    senderId: "human-1",
+    senderDisplayName: "flymj",
+    senderKind: "human",
+    mentioned: true,
+    messageType: "text",
+    text: "hello scout",
+    occurredAt: 1_789_000_000_000,
+    receivedAt: RECEIVED_AT,
+  });
+  const group = normalizePzoneRoomMessage(
+    "conn-pzone-1",
+    roomEvent({
+      requiresResponse: false,
+      room: { id: "ROOM2", kind: "group", title: "infra", memberCount: 3 },
+    }),
+    RECEIVED_AT,
+  );
+  expect(group).toMatchObject({
+    conversationId: "room:ROOM2",
+    conversationKind: "group",
+    conversationTitle: "infra",
+    mentioned: false,
+  });
+  expect(roomIdOf("room:ROOM2")).toBe("ROOM2");
+  expect(roomIdOf("01ARZ3NDEKTSV4RRFFQ69G5FAV")).toBeNull();
+  expect(ROOM_CONVERSATION_PREFIX).toBe("room:");
 });
 
 test("normalizes a directed mention into a group channel event", () => {

@@ -1,5 +1,18 @@
 import type { ChannelEvent } from "../../domain.ts";
-import type { PzoneActor, PzoneBotEvent, PzoneFeedEntry } from "./client.ts";
+import type {
+  PzoneActor,
+  PzoneBotEvent,
+  PzoneFeedEntry,
+  PzoneRoomMessageEvent,
+} from "./client.ts";
+
+export const ROOM_CONVERSATION_PREFIX = "room:";
+
+export function roomIdOf(conversationId: string): string | null {
+  return conversationId.startsWith(ROOM_CONVERSATION_PREFIX)
+    ? conversationId.slice(ROOM_CONVERSATION_PREFIX.length)
+    : null;
+}
 
 function senderKind(actor: PzoneActor): ChannelEvent["senderKind"] {
   if (actor.kind === "bot") return "bot";
@@ -65,6 +78,31 @@ export function normalizePzoneFeedEntry(
     messageType: "text",
     text: entry.post.body.slice(0, 64_000),
     occurredAt: entry.post.createdAt ?? receivedAt,
+    receivedAt,
+  };
+}
+
+// Room kind becomes the conversation kind so the dispatcher's direct path
+// (auto-bind, always reply) and pzone group path (reply when mentioned) apply.
+export function normalizePzoneRoomMessage(
+  connectionId: string,
+  event: PzoneRoomMessageEvent,
+  receivedAt: number,
+): ChannelEvent {
+  return {
+    provider: "pzone",
+    connectionId,
+    transportEventId: event.message.id,
+    conversationId: `${ROOM_CONVERSATION_PREFIX}${event.room.id}`,
+    conversationKind: event.room.kind,
+    conversationTitle: title(event.room.title ?? ""),
+    senderId: event.author.id,
+    senderDisplayName: event.author.displayName,
+    senderKind: senderKind(event.author),
+    mentioned: event.requiresResponse,
+    messageType: "text",
+    text: event.message.body.slice(0, 64_000),
+    occurredAt: event.message.createdAt,
     receivedAt,
   };
 }

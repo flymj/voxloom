@@ -87,6 +87,42 @@ export interface PzoneReplyResult {
   replayed: boolean;
 }
 
+export interface PzoneRoomRef {
+  id: string;
+  kind: "direct" | "group";
+  title: string | null;
+  memberCount: number;
+}
+
+export interface PzoneRoomMessageEvent {
+  sequence: number;
+  type: "room_message";
+  requiresResponse: boolean;
+  room: PzoneRoomRef;
+  message: { id: string; body: string; createdAt: number };
+  author: PzoneActor;
+  createdAt: number;
+}
+
+export interface PzoneRoomJoinedEvent {
+  sequence: number;
+  type: "room_joined";
+  room: PzoneRoomRef;
+  by: PzoneActor;
+  createdAt: number;
+}
+
+export type PzoneRoomEvent = PzoneRoomMessageEvent | PzoneRoomJoinedEvent;
+
+export interface PzoneRoomMessageInput {
+  roomId: string;
+  body: string;
+  streaming?: boolean;
+  idempotencyKey: string;
+}
+
+export type PzoneRoomMessageResult = PzoneReplyResult;
+
 export class PzoneApiError extends Error {
   constructor(
     readonly status: number,
@@ -104,7 +140,7 @@ export interface PzoneBotClientOptions {
 }
 
 // Speaks the PZone bot gateway contract: bearer-auth observation pages,
-// replay-paged directed events, and idempotency-keyed writes.
+// replay-paged directed and room events, and idempotency-keyed writes.
 export class PzoneBotClient {
   readonly #baseUrl: string;
   readonly #token: string;
@@ -214,5 +250,53 @@ export class PzoneBotClient {
         `reactions answered ${response.status}`,
       );
     }
+  }
+
+  async roomBacklog(cursor: number): Promise<PzoneRoomEvent[]> {
+    const body = await this.#read<{ events: PzoneRoomEvent[] }>(
+      `/api/bot/rooms/events?cursor=${cursor}&mode=replay`,
+    );
+    return body.events;
+  }
+
+  async sendRoomMessage(input: PzoneRoomMessageInput): Promise<PzoneRoomMessageResult> {
+    const response = await this.#fetch(
+      `${this.#baseUrl}/api/bot/rooms/${encodeURIComponent(input.roomId)}/messages`,
+      {
+        method: "POST",
+        headers: this.#headers({
+          "content-type": "application/json",
+          "idempotency-key": input.idempotencyKey,
+        }),
+        body: JSON.stringify({ body: input.body, streaming: input.streaming ?? false }),
+      },
+    );
+    if (!response.ok) {
+      throw new PzoneApiError(
+        response.status,
+        `bot/rooms/messages answered ${response.status}`,
+      );
+    }
+    const body = (await response.json()) as { message: { id: string; state: string } };
+    return { ...body.message, replayed: response.status === 200 };
+  }
+
+  async streamRoomMessage(
+    messageId: string,
+    chunk: PzoneStreamChunk,
+  ): Promise<{ applied: boolean }> {
+    const response = await this.#fetch(
+      `${this.#baseUrl}/api/bot/rooms/messages/${encodeURIComponent(messageId)}/stream`,
+      {
+        method: "PATCH",
+        headers: this.#headers({ "content-type": "application/json" }),
+        body: JSON.stringify(chunk),
+      },
+    );
+    if (!response.ok) {
+      throw new PzoneApiError(response.status, `rooms stream answered ${response.status}`);
+    }
+    const body = (await response.json()) as { applied: boolean };
+    return { applied: body.applied };
   }
 }
