@@ -53,6 +53,13 @@ DingTalk recovery, and the current command groups.
 - Keep model API keys and DingTalk secrets out of output, files, and chat.
   Supply them only through supported credential inputs. Never echo or export
   stored credentials.
+- Treat `provisions` as the only registry for platform-level provider and
+  DingTalk channel credentials. It is managed on the platform root only;
+  account workers reject it. Every mutation bumps one revision, and listings
+  report whether each secret is configured, never its value. Account tenants
+  receive the provider model catalog under the same provider ID without the
+  API key, and channel credentials under the same key. The console
+  "分发 Provisioning" page manages the same registry for operators.
 - Use `doctor --deep` after configuration changes. A real DingTalk receipt is a
   separate acceptance gate from local tests and SDK request-shape checks.
 - Treat Registry and workspace migrations as forward-only. Back up the data

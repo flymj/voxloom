@@ -55,6 +55,7 @@ export const CONSOLE_HTML = `<!doctype html>
         <button type="button" class="nav-item" data-view="tasks"><span>08</span>任务</button>
         <button type="button" class="nav-item" data-view="config"><span>09</span>配置</button>
         <button type="button" class="nav-item" data-view="accounts" hidden><span>10</span>帐号与邀请</button>
+        <button type="button" class="nav-item" data-view="provisions" hidden><span>11</span>分发 Provisioning</button>
       </nav>
       <div class="rail-foot"><span class="rail-rule" aria-hidden="true"></span><p>LOCAL / SINGLE BINARY</p></div>
     </aside>
@@ -211,7 +212,7 @@ const toast = document.querySelector("#toast");
 const connectionState = document.querySelector("#connection-state");
 const crumbLabel = document.querySelector("#crumb-label");
 const liveRegion = document.querySelector("#live-region");
-const labels = { overview: "概览", agents: "Agents", channels: "渠道与会话", installations: "会话实例", knowledge: "知识", workspaces: "编程空间", announcements: "主动广播", tasks: "任务", config: "配置", accounts: "帐号与邀请" };
+const labels = { overview: "概览", agents: "Agents", channels: "渠道与会话", installations: "会话实例", knowledge: "知识", workspaces: "编程空间", announcements: "主动广播", tasks: "任务", config: "配置", accounts: "帐号与邀请", provisions: "分发 Provisioning" };
 const nextActions = {
   create_agent: ["先创建一个可复用 Agent", "Agent 是能力和行为模板，之后可以绑定到多个独立会话。", "agents"],
   connect_channel: ["接入第一个渠道", "钉钉、飞书或本地工作台都可以接入；每个会话仍然独立。", "channels"],
@@ -219,7 +220,7 @@ const nextActions = {
   bind_installation: ["绑定一个会话实例", "为发现的会话选择 Agent 和可选的编程空间。", "channels"],
   review_health: ["检查当前运行状态", "配置已经具备，继续关注渠道健康、任务和通知。", "tasks"]
 };
-const state = { generation: 0, token: "", operator: false, user: null, authMode: "login", view: "overview", stale: false, busy: false, overview: null, agents: [], channels: [], discovered: [], installations: [], workspaces: [], announcements: [], announcementTargets: [], selectedAnnouncementAgent: "", aggregateTasks: { total: 0, states: {} }, scopedTasks: null, taskDetail: null, selectedKnowledgeInstallation: "", selectedTaskInstallation: "", knowledge: null, pollDelay: 5000, pollTimer: null, settings: null, integrations: null, integrationsError: "", models: null, modelsError: "", knowloomStatus: null, knowloomKbs: null, knowloomError: "", qcaCatalog: null, qcaCatalogError: "" };
+const state = { generation: 0, token: "", operator: false, user: null, authMode: "login", view: "overview", stale: false, busy: false, overview: null, agents: [], channels: [], discovered: [], installations: [], workspaces: [], announcements: [], announcementTargets: [], selectedAnnouncementAgent: "", aggregateTasks: { total: 0, states: {} }, scopedTasks: null, taskDetail: null, selectedKnowledgeInstallation: "", selectedTaskInstallation: "", knowledge: null, pollDelay: 5000, pollTimer: null, settings: null, integrations: null, integrationsError: "", models: null, modelsError: "", knowloomStatus: null, knowloomKbs: null, knowloomError: "", qcaCatalog: null, qcaCatalogError: "", provisions: null, provisionsError: "" };
 function esc(value) { return String(value == null ? "" : value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;"); }
 function shortId(value) { const text = String(value || ""); return text.length > 16 ? text.slice(0, 8) + "…" + text.slice(-5) : text; }
 function newCommandId() { if (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function") return globalThis.crypto.randomUUID(); return "console:" + Date.now() + ":" + Math.random().toString(16).slice(2); }
@@ -291,6 +292,7 @@ async function loadBase() {
 async function loadKnowledge() { const generation = state.generation; if (!state.selectedKnowledgeInstallation) { state.knowledge = null; return; } const value = await api("/installations/" + encodeURIComponent(state.selectedKnowledgeInstallation) + "/knowledge"); guard(generation); state.knowledge = value; }
 async function ensureModels(force) { const generation = state.generation; if (state.models !== null && !force) return; try { const value = await api("/models"); guard(generation); state.models = value; state.modelsError = ""; } catch (error) { guard(generation); state.modelsError = error.message || "无法读取模型配置"; } }
 async function ensureQcaCatalog(force) { const generation = state.generation; if (state.qcaCatalog !== null && !force) return; try { const value = await api("/qca/catalog"); guard(generation); state.qcaCatalog = value; state.qcaCatalogError = ""; } catch (error) { guard(generation); state.qcaCatalogError = error.message || "无法读取 QCA 平台目录"; } }
+async function ensureProvisions(force) { const generation = state.generation; if (state.provisions !== null && !force) return; try { const value = await api("/provisions"); guard(generation); state.provisions = value; state.provisionsError = ""; } catch (error) { guard(generation); state.provisions = null; state.provisionsError = error.message || "无法读取 provisions"; } }
 async function loadConfig() {
   const generation = state.generation;
   await ensureModels(true); guard(generation);
@@ -313,6 +315,7 @@ async function refresh(includeDetail) {
     if (state.view === "knowledge") { await loadKnowledge(); guard(generation); }
     if (state.view === "tasks") { await loadTasks(); guard(generation); }
     if (state.view === "announcements") { await loadAnnouncementTargets(); guard(generation); }
+    if (state.view === "provisions") { await ensureProvisions(true); guard(generation); }
     if (includeDetail && state.taskDetail && state.taskDetail.task) { const detail = await api("/tasks/" + encodeURIComponent(state.taskDetail.task.taskId)); guard(generation); state.taskDetail = detail; }
     setConnection(true, "本地连接正常"); state.pollDelay = 5000; render();
   } catch (error) {
@@ -324,10 +327,10 @@ async function refresh(includeDetail) {
 function schedulePoll() {}
 function render() {
   if (!state.user && !state.operator) return;
-  if (state.view === "accounts" && !state.operator) state.view = "overview";
+  if ((state.view === "accounts" || state.view === "provisions") && !state.operator) state.view = "overview";
   renderIdentity();
   crumbLabel.textContent = labels[state.view]; document.querySelectorAll(".nav-item").forEach(function(item) { item.classList.toggle("is-active", item.dataset.view === state.view); });
-  const renderer = ({ overview: renderOverview, agents: renderAgents, channels: renderChannels, installations: renderInstallations, knowledge: renderKnowledge, workspaces: renderWorkspaces, announcements: renderAnnouncements, tasks: renderTasks, config: renderConfig, accounts: renderAccounts })[state.view];
+  const renderer = ({ overview: renderOverview, agents: renderAgents, channels: renderChannels, installations: renderInstallations, knowledge: renderKnowledge, workspaces: renderWorkspaces, announcements: renderAnnouncements, tasks: renderTasks, config: renderConfig, accounts: renderAccounts, provisions: renderProvisions })[state.view];
   content.innerHTML = (state.stale ? '<div class="error-banner" role="alert">当前显示的是上次成功读取的状态。连接恢复前，修改操作已停用。</div>' : "") + renderer(); content.setAttribute("aria-busy", "false"); setConnection(!state.stale, state.stale ? "连接中断 · 保留上次数据" : "本地连接正常");
 }
 function renderFatal(error) { content.setAttribute("aria-busy", "false"); content.innerHTML = head("LOCAL CONSOLE", "无法连接", "本地服务", "请使用 voxloom console 启动时显示的完整链接重新打开。", "") + '<div class="error-banner" role="alert">' + esc(error.message || error) + '</div>'; }
@@ -365,6 +368,7 @@ function setAuthMode(mode) {
 function renderIdentity() {
   document.querySelector("#current-user").textContent = state.operator ? "平台操作者" : state.user ? state.user.displayName || state.user.username : "";
   document.querySelector('[data-view="accounts"]').hidden = !state.operator;
+  document.querySelector('[data-view="provisions"]').hidden = !state.operator;
 }
 function clearSession() {
   state.generation += 1;
@@ -372,8 +376,8 @@ function clearSession() {
   state.token = ""; state.operator = false; state.user = null; state.view = "overview";
   state.stale = false; state.busy = false; state.pollDelay = 5000; state.pollTimer = null;
   ["agents", "channels", "discovered", "installations", "workspaces", "announcements", "announcementTargets"].forEach(function(key) { state[key] = []; });
-  ["overview", "scopedTasks", "taskDetail", "knowledge", "settings", "integrations", "models", "knowloomStatus", "knowloomKbs", "qcaCatalog"].forEach(function(key) { state[key] = null; });
-  ["selectedAnnouncementAgent", "selectedKnowledgeInstallation", "selectedTaskInstallation", "modelsError", "integrationsError", "knowloomError", "qcaCatalogError"].forEach(function(key) { state[key] = ""; });
+  ["overview", "scopedTasks", "taskDetail", "knowledge", "settings", "integrations", "models", "knowloomStatus", "knowloomKbs", "qcaCatalog", "provisions"].forEach(function(key) { state[key] = null; });
+  ["selectedAnnouncementAgent", "selectedKnowledgeInstallation", "selectedTaskInstallation", "modelsError", "integrationsError", "knowloomError", "qcaCatalogError", "provisionsError"].forEach(function(key) { state[key] = ""; });
   state.aggregateTasks = { total: 0, states: {} };
   accountState.users = null; accountState.invitations = []; accountState.error = "";
   closeDialog(); dialogTitle.textContent = ""; dialogKicker.textContent = "";
@@ -581,6 +585,16 @@ function renderConfig() {
   }
   return head("RUNTIME CONFIGURATION / 08", "运行时", "配置", "在当前帐号内自行管理 Provider 凭据、模型目录和知识源；Agent 和渠道引用这些配置，不与其他帐号共享。", actions) + body;
 }
+function renderProvisions() {
+  const actions = '<button type="button" class="quiet-button" data-action="provisions-refresh">重新读取</button><button type="button" class="secondary-button" data-action="provision-channel-create" data-mutation>添加渠道</button><button type="button" class="primary-button" data-action="provision-provider-create" data-mutation>添加 Provider</button>';
+  const intro = "平台级 Provider 与钉钉渠道凭据；账户租户只拿到模型目录与同 key 渠道凭据，拿不到 API Key。";
+  if (state.provisionsError) return head("PLATFORM PROVISIONS / 11", "分发", "Provisioning", intro, actions) + '<div class="error-banner" role="alert">' + esc(state.provisionsError) + '</div>';
+  if (!state.provisions) return head("PLATFORM PROVISIONS / 11", "分发", "Provisioning", intro, actions) + empty("正在读取 provisions", "稍等…", "", "");
+  const provisions = state.provisions;
+  const providerList = provisions.providers.length ? '<div class="object-list">' + provisions.providers.map(function(provider) { return '<article class="object-card ' + (provider.apiKeyConfigured ? "is-active" : "is-degraded") + '"><div class="object-title"><h3>' + esc(provider.label) + '</h3><p class="mono">' + esc(provider.providerId) + '</p><div class="chip-row"><span class="chip">' + esc(provider.apiFormat) + '</span><span class="chip">' + (provider.apiKeyConfigured ? "API Key 已配置" : "API Key 缺失") + '</span></div></div><div class="object-meta"><p class="mono">' + esc(provider.baseUrl) + '</p><p>模型：' + esc(provider.models.join("、") || "空") + '</p><p>账户租户收到该 Provider 的模型目录，不收 API Key。</p></div><div class="card-actions"><button type="button" class="danger-button small-button" data-action="provision-provider-delete" data-id="' + esc(provider.providerId) + '" data-confirm="删除后账户侧同名 Provider 凭据也会移除。确定继续吗？" data-mutation>删除</button></div></article>'; }).join("") + '</div>' : empty("还没有 Provider provision", "添加 Provider（地址 + API Key）后，账户租户会把它作为共享模型来源。", "provision-provider-create", "添加 Provider");
+  const channelList = provisions.channels.length ? '<div class="object-list">' + provisions.channels.map(function(channel) { return '<article class="object-card ' + (channel.clientSecretConfigured ? "is-active" : "is-degraded") + '"><div class="object-title"><h3>' + esc(channel.displayName) + '</h3><p class="mono">' + esc(channel.key) + '</p><div class="chip-row"><span class="chip">' + (channel.clientSecretConfigured ? "Secret 已配置" : "Secret 缺失") + '</span></div></div><div class="object-meta"><p>Client ID <span class="mono">' + esc(channel.clientId) + '</span> · Robot Code <span class="mono">' + esc(channel.robotCode) + '</span></p></div><div class="card-actions"><button type="button" class="danger-button small-button" data-action="provision-channel-delete" data-id="' + esc(channel.key) + '" data-confirm="删除后账户侧同 key 渠道凭据也会移除。确定继续吗？" data-mutation>删除</button></div></article>'; }).join("") + '</div>' : empty("还没有渠道 provision", "在这里登记的钉钉渠道凭据会按同 key 分发到账户租户。", "provision-channel-create", "添加渠道");
+  return head("PLATFORM PROVISIONS / 11", "分发", "Provisioning", intro + "修订 " + provisions.revision + "；列表只显示是否配置，不回显密钥。", actions) + '<div class="section-label"><h2>Provider provisions</h2><span>' + provisions.providers.length + ' 个</span></div>' + providerList + '<div class="section-label"><h2>渠道 provisions</h2><span>' + provisions.channels.length + ' 个</span></div>' + channelList;
+}
 function openResultDialog(kicker, title, html) { dialogKicker.textContent = kicker; dialogTitle.textContent = title; dialogBody.innerHTML = '<div class="detail-sheet">' + html + '<div class="form-actions"><button type="button" class="quiet-button" data-action="close-dialog">关闭</button></div></div>'; if (!dialog.open) dialog.showModal(); }
 function field(name, label, value, options) {
   options = options || {}; const wide = options.wide ? " is-wide" : ""; const required = options.required === false ? "" : " required"; const hint = options.hint ? '<small>' + esc(options.hint) + '</small>' : "";
@@ -740,6 +754,8 @@ function validatePzoneConnection(values) {
 }
 function openForm(kind, data) {
   let title = "设置", kicker = "EDIT", fields = "", revision = data && data.revision;
+  if (kind === "provision-provider") { const item = data || {}; title = "Provider provision"; kicker = "PLATFORM PROVISION"; fields = field("providerId", "Provider ID", item.providerId || "", { maxLength: 128 }) + field("label", "名称", item.label || "", { maxLength: 200 }) + field("baseUrl", "Base URL", item.baseUrl || "", { wide: true, maxLength: 2000 }) + field("apiKey", "API Key", "", { type: "password", maxLength: 4096, autocomplete: "new-password", hint: "写入平台根 provisions；列表不回显。" }) + field("apiFormat", "格式", item.apiFormat || "openai", { type: "select", choices: choices([{ value: "openai", label: "openai" }, { value: "openai-responses", label: "openai-responses" }, { value: "anthropic", label: "anthropic" }], item.apiFormat || "openai") }) + field("models", "模型列表（逗号分隔）", (item.models || []).join(","), { wide: true, required: false }); }
+  else if (kind === "provision-channel") { const item = data || {}; title = "渠道 provision"; kicker = "PLATFORM PROVISION"; fields = field("key", "Key", item.key || "", { maxLength: 128 }) + field("displayName", "名称", item.displayName || "", { maxLength: 200 }) + field("clientId", "Client ID", item.clientId || "", { maxLength: 500 }) + field("robotCode", "Robot Code", item.robotCode || "", { maxLength: 500 }) + field("clientSecret", "Client Secret", "", { type: "password", maxLength: 4096, autocomplete: "new-password", hint: "写入平台根 provisions；列表不回显。" }); }
   if (kind === "agent") {
     const item = data || { capabilityPacks: ["assistant"], limits: {}, instructions: builtinAgentInstructions, kind: "local", qcaAgentId: "", qcaEnvironmentId: "" }; title = data ? "编辑可复用 Agent" : "创建可复用 Agent"; kicker = "AGENT DEFINITION";
     const remote = item.kind === "qca";
@@ -844,6 +860,15 @@ async function submitForm(form) {
   const generation = state.generation;
   if (["invitation-create", "account-reset"].includes(form.dataset.kind)) return submitAccountForm(form);
   const values = new FormData(form); const kind = form.dataset.kind; const revision = Number(form.dataset.revision || 0); let path = "", method = "POST", body = {};
+  if (kind === "provision-provider" || kind === "provision-channel") {
+    try {
+      setBusy(true);
+      if (kind === "provision-provider") await api("/provisions/providers", { method: "POST", body: { providerId: values.get("providerId"), label: values.get("label"), baseUrl: values.get("baseUrl"), apiKey: values.get("apiKey"), apiFormat: values.get("apiFormat") || "openai", models: String(values.get("models") || "").split(",").map(function(item) { return item.trim(); }).filter(Boolean) } });
+      else await api("/provisions/channels", { method: "POST", body: { key: values.get("key"), displayName: values.get("displayName"), clientId: values.get("clientId"), robotCode: values.get("robotCode"), clientSecret: values.get("clientSecret") } });
+      guard(generation); closeDialog(); await ensureProvisions(true); guard(generation); render(); notify("Provision 已保存", false);
+    } catch (error) { guard(generation); notify(error.message || "Provision 没有保存", true); } finally { if (generation === state.generation) setBusy(false); }
+    return;
+  }
   if (kind === "agent") {
     const agentKind = values.get("kind") === "qca" ? "qca" : "local";
     const remote = agentKind === "qca";
@@ -931,7 +956,7 @@ document.addEventListener("click", async function(event) {
   if (!state.user && !state.operator) return;
   try {
   const element = event.target.closest("button"); if (!element) return;
-  if (element.dataset.view) { if (element.dataset.view === "accounts" && !state.operator) return; state.view = element.dataset.view; document.body.classList.remove("menu-open"); const menu = document.querySelector(".menu-button"); if (menu) menu.setAttribute("aria-expanded", "false"); render(); window.scrollTo(0, 0); content.focus({ preventScroll: true }); if (state.view === "knowledge") { await loadKnowledge(); guard(generation); if (state.knowloomKbs === null && !state.knowloomError) await loadKnowloomKbs(); guard(generation); render(); } if (state.view === "tasks") { await loadTasks(); guard(generation); render(); } if (state.view === "announcements") { await loadAnnouncementTargets(); guard(generation); render(); } if (state.view === "config") { await loadConfig(); guard(generation); render(); } if (state.view === "accounts") await refreshAccounts(); return; }
+  if (element.dataset.view) { if ((element.dataset.view === "accounts" || element.dataset.view === "provisions") && !state.operator) return; state.view = element.dataset.view; document.body.classList.remove("menu-open"); const menu = document.querySelector(".menu-button"); if (menu) menu.setAttribute("aria-expanded", "false"); render(); window.scrollTo(0, 0); content.focus({ preventScroll: true }); if (state.view === "knowledge") { await loadKnowledge(); guard(generation); if (state.knowloomKbs === null && !state.knowloomError) await loadKnowloomKbs(); guard(generation); render(); } if (state.view === "tasks") { await loadTasks(); guard(generation); render(); } if (state.view === "announcements") { await loadAnnouncementTargets(); guard(generation); render(); } if (state.view === "config") { await loadConfig(); guard(generation); render(); } if (state.view === "accounts") await refreshAccounts(); if (state.view === "provisions") { await ensureProvisions(true); guard(generation); render(); } return; }
   const action = element.dataset.action; if (!action) return;
   if (action === "toggle-menu") { const open = document.body.classList.toggle("menu-open"); element.setAttribute("aria-expanded", String(open)); return; }
   if (action === "close-dialog") { closeDialog(); return; }
@@ -943,6 +968,11 @@ document.addEventListener("click", async function(event) {
   if (action === "accept-conflict-revision") { const form = element.closest("form"); if (!form) return; form.dataset.revision = element.dataset.revision; element.closest(".conflict-review").remove(); notify("已采用最新修订；再次保存将提交当前表单内容。", false); return; }
   if (action === "accept-task-conflict") { openTaskDetail(false); notify("已采用任务的最新修订；现在可以重新选择操作。", false); return; }
   if (action === "refresh") { await refresh(true); guard(generation); notify("状态已刷新", false); return; }
+  if (action === "provisions-refresh") { await ensureProvisions(true); guard(generation); render(); return; }
+  if (action === "provision-provider-create") { return openForm("provision-provider", null); }
+  if (action === "provision-channel-create") { return openForm("provision-channel", null); }
+  if (action === "provision-provider-delete") { return await mutate("/provisions/providers/" + encodeURIComponent(element.dataset.id) + "/delete", "POST", {}, "Provider provision 已删除"); }
+  if (action === "provision-channel-delete") { return await mutate("/provisions/channels/" + encodeURIComponent(element.dataset.id) + "/delete", "POST", {}, "渠道 provision 已删除"); }
   if (action === "agent-create") { await ensureModels(); guard(generation); await ensureQcaCatalog(); guard(generation); if (state.knowloomKbs === null) await loadKnowloomKbs(); guard(generation); return openForm("agent", null); }
   if (action === "agent-edit") { await ensureModels(); guard(generation); await ensureQcaCatalog(); guard(generation); if (state.knowloomKbs === null) await loadKnowloomKbs(); guard(generation); const item = state.agents.find(function(a) { return a.agentId === element.dataset.id; }); openForm("agent", item); document.querySelector("#editor-form").dataset.objectId = item.agentId; return; }
   if (action === "agent-toggle") { const item = state.agents.find(function(a) { return a.agentId === element.dataset.id; }); return await mutate("/agents/" + encodeURIComponent(item.agentId) + "/" + (item.enabled ? "disable" : "enable"), "POST", { expectedRevision: item.revision }, item.enabled ? "Agent 已停用" : "Agent 已启用"); }

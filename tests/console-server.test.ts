@@ -1299,3 +1299,74 @@ test("an unconfigured install says so instead of loading forever", () => {
   expect(CONSOLE_JS).toContain("正在读取 QCA 平台…");
   expect(() => new Function(CONSOLE_JS)).not.toThrow();
 });
+
+test("operator provisions round-trip through the console without exposing stored secrets", async () => {
+  const value = fixture();
+  const console = await startAdminConsole({
+    paths: value.paths,
+    hostname: "127.0.0.1",
+    port: 0,
+    token: "test-console-token",
+  });
+  stops.push(console.stop);
+
+  const created = await fetch(`${console.origin}/api/admin/v1/provisions/providers`, {
+    method: "POST",
+    headers: headers(console.origin),
+    body: JSON.stringify({
+      providerId: "shared",
+      label: "Shared",
+      baseUrl: "https://model.invalid/v1",
+      apiKey: "platform-provider-key",
+      apiFormat: "openai",
+      models: ["self:model"],
+    }),
+  });
+  expect(created.status).toBe(200);
+  const createdPayload = await created.text();
+  expect(createdPayload).not.toContain("platform-provider-key");
+  expect(JSON.parse(createdPayload)).toMatchObject({
+    revision: 2,
+    providers: [{ providerId: "shared", apiKeyConfigured: true, models: ["self:model"] }],
+  });
+
+  const channel = await fetch(`${console.origin}/api/admin/v1/provisions/channels`, {
+    method: "POST",
+    headers: headers(console.origin),
+    body: JSON.stringify({
+      key: "team",
+      displayName: "Team",
+      clientId: "client-1",
+      robotCode: "robot-1",
+      clientSecret: "platform-channel-secret",
+    }),
+  });
+  expect(channel.status).toBe(200);
+  expect(await channel.text()).not.toContain("platform-channel-secret");
+
+  const missingKey = await fetch(`${console.origin}/api/admin/v1/provisions/providers`, {
+    method: "POST",
+    headers: headers(console.origin),
+    body: JSON.stringify({ providerId: "fresh", label: "Fresh" }),
+  });
+  expect(missingKey.status).toBe(400);
+
+  const listed = await fetch(`${console.origin}/api/admin/v1/provisions`, {
+    headers: headers(console.origin),
+  });
+  expect(listed.status).toBe(200);
+  expect(await listed.json()).toMatchObject({
+    revision: 3,
+    providers: [{ providerId: "shared" }],
+    channels: [{ key: "team", clientSecretConfigured: true }],
+  });
+
+  const removed = await fetch(`${console.origin}/api/admin/v1/provisions/channels/team/delete`, {
+    method: "POST",
+    headers: headers(console.origin),
+    body: "{}",
+  });
+  expect(removed.status).toBe(200);
+  expect(await removed.json()).toMatchObject({ revision: 4, channels: [] });
+  expect(readFileSync(join(value.root, "provisions.json"), "utf8")).not.toContain("platform-channel-secret");
+});

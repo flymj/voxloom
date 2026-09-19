@@ -31,6 +31,15 @@ import { AccountHttp } from "../accounts/http.ts";
 import { prepareAccountTenant } from "../accounts/tenant-layout.ts";
 import { KnowLoomTenantReconciler } from "../knowledge/tenant-reconciler.ts";
 import { proxyAccountRequest } from "../accounts/gateway.ts";
+import {
+  presentProvisions,
+  readProvisionsRoot,
+  withChannelProvision,
+  withProviderProvision,
+  withoutChannelProvision,
+  withoutProviderProvision,
+  writeProvisionsRoot,
+} from "../config/provisions.ts";
 import type { AccountWorkerPool } from "../accounts/worker-manager.ts";
 import { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import {
@@ -98,6 +107,21 @@ const integrationsPatchSchema = z.object({
   qcaToken: z.string().max(8192).optional(),
   exaApiKey: z.string().max(8192).optional(),
   braveApiKey: z.string().max(8192).optional(),
+}).strict();
+const provisionProviderSchema = z.object({
+  providerId: z.string().trim().min(1).max(200),
+  label: z.string().trim().min(1).max(200),
+  baseUrl: z.string().trim().max(2_000).default(""),
+  apiKey: z.string().max(8192).optional(),
+  apiFormat: z.enum(["openai", "openai-responses", "anthropic"]).default("openai"),
+  models: z.array(z.string().trim().min(1).max(200)).max(128).default([]),
+}).strict();
+const provisionChannelSchema = z.object({
+  key: z.string().trim().min(1).max(200),
+  displayName: z.string().trim().min(1).max(200),
+  clientId: z.string().trim().min(1).max(500),
+  robotCode: z.string().trim().min(1).max(500),
+  clientSecret: z.string().max(4_096).optional(),
 }).strict();
 const knowloomQuerySchema = z.object({
   question: z.string().trim().min(1).max(4_000),
@@ -315,7 +339,7 @@ export async function startAdminConsole(options: {
       port,
       maxRequestBodySize: MAX_BODY_BYTES,
       fetch: async (request) =>
-        await handleRequest(request, admin, registry, token, origin, loopback, accountContext),
+        await handleRequest(request, admin, registry, token, origin, loopback, accountContext, options.paths.root),
     });
     origin = publicOrigin ?? `http://${hostname.includes(":") ? `[${hostname}]` : hostname}:${server.port}`;
     if (!accountContext.worker) {
@@ -390,6 +414,7 @@ async function handleRequest(
   origin: string,
   loopback: boolean,
   accounts: ConsoleAccountContext,
+  provisionsRoot: string,
 ): Promise<Response> {
   const url = new URL(request.url);
   if (request.method === "GET" && url.pathname === "/") {
@@ -437,9 +462,12 @@ async function handleRequest(
     if (accounts.worker && /^\/api\/admin\/v1\/(users|invitations)(?:\/|$)/u.test(url.pathname)) {
       return jsonResponse(403, { code: "operator_required", message: "Platform administration is unavailable in account workers." });
     }
+    if (accounts.worker && /^\/api\/admin\/v1\/provisions(?:\/|$)/u.test(url.pathname)) {
+      return jsonResponse(403, { code: "operator_required", message: "Platform provisions are unavailable in account workers." });
+    }
     const accountResponse = accounts.worker ? null : await handleAccountAdminRequest(request, registry);
     if (accountResponse !== null) return accountResponse;
-    return await routeRequest(request, url, admin);
+    return await routeRequest(request, url, admin, provisionsRoot);
   } catch (error) {
     if (error instanceof AdminRevisionConflictError) {
       return jsonResponse(409, {
@@ -499,6 +527,7 @@ async function routeRequest(
   request: Request,
   url: URL,
   admin: AdminService,
+  provisionsRoot: string,
 ): Promise<Response> {
   const path = url.pathname;
   if (request.method === "GET" && path === "/api/admin/v1/overview") {
@@ -605,6 +634,56 @@ async function routeRequest(
     return jsonResponse(200, admin.updateSettings(
       settingsPatchSchema.parse(await requestBody(request)),
     ));
+  }
+  if (request.method === "GET" && path === "/api/admin/v1/provisions") {
+    return jsonResponse(200, presentProvisions(readProvisionsRoot(provisionsRoot)));
+  }
+  if (request.method === "POST" && path === "/api/admin/v1/provisions/providers") {
+    const body = provisionProviderSchema.parse(await requestBody(request));
+    const current = readProvisionsRoot(provisionsRoot);
+    const existing = current.providers.find((provider) => provider.providerId === body.providerId);
+    const apiKey = body.apiKey ?? "";
+    if (apiKey === "" && existing === undefined) {
+      return jsonResponse(400, {
+        code: "missing_api_key",
+        message: "A new provider provision requires an API key.",
+      });
+    }
+    return jsonResponse(200, presentProvisions(writeProvisionsRoot(provisionsRoot, withProviderProvision(current, {
+      providerId: body.providerId,
+      label: body.label,
+      baseUrl: body.baseUrl,
+      apiKey: apiKey === "" ? existing!.apiKey : apiKey,
+      apiFormat: body.apiFormat,
+      models: body.models,
+    }))));
+  }
+  if (request.method === "POST" && path === "/api/admin/v1/provisions/channels") {
+    const body = provisionChannelSchema.parse(await requestBody(request));
+    const current = readProvisionsRoot(provisionsRoot);
+    const existing = current.channels.find((channel) => channel.key === body.key);
+    const clientSecret = body.clientSecret ?? "";
+    if (clientSecret === "" && existing === undefined) {
+      return jsonResponse(400, {
+        code: "missing_client_secret",
+        message: "A new channel provision requires a client secret.",
+      });
+    }
+    return jsonResponse(200, presentProvisions(writeProvisionsRoot(provisionsRoot, withChannelProvision(current, {
+      key: body.key,
+      displayName: body.displayName,
+      clientId: body.clientId,
+      robotCode: body.robotCode,
+      clientSecret: clientSecret === "" ? existing!.clientSecret : clientSecret,
+    }))));
+  }
+  const provisionProviderDelete = path.match(/^\/api\/admin\/v1\/provisions\/providers\/([^/]+)\/delete$/u);
+  if (provisionProviderDelete !== null && request.method === "POST") {
+    return jsonResponse(200, presentProvisions(writeProvisionsRoot(provisionsRoot, withoutProviderProvision(readProvisionsRoot(provisionsRoot), decodeURIComponent(provisionProviderDelete[1]!)))));
+  }
+  const provisionChannelDelete = path.match(/^\/api\/admin\/v1\/provisions\/channels\/([^/]+)\/delete$/u);
+  if (provisionChannelDelete !== null && request.method === "POST") {
+    return jsonResponse(200, presentProvisions(writeProvisionsRoot(provisionsRoot, withoutChannelProvision(readProvisionsRoot(provisionsRoot), decodeURIComponent(provisionChannelDelete[1]!)))));
   }
   if (request.method === "GET" && path === "/api/admin/v1/knowloom/status") {
     return jsonResponse(200, await admin.knowloomStatus());
