@@ -7,7 +7,7 @@ import { join } from "node:path";
 import {
   ChannelSendError,
 } from "../src/channels/contracts.ts";
-import type { ChannelAdapter } from "../src/channels/contracts.ts";
+import type { ChannelAdapter, MessageTarget } from "../src/channels/contracts.ts";
 import {
   PzoneAdapter,
   type PzoneBotClientPort,
@@ -526,19 +526,7 @@ test("mention syntax respects handle boundaries", () => {
 });
 
 test("adapter accepts directed mentions and persists the event cursor", async () => {
-  const state: FakeClientState = {
-    backlogPages: [[botEvent()], []],
-    feedPages: [],
-    backlogCursors: [],
-    feedCursors: [],
-    replies: [],
-    streams: [],
-    seen: [],
-    roomPages: [],
-    roomCursors: [],
-    roomMessages: [],
-    roomStreams: [],
-  };
+  const state = { ...emptyClientState(), backlogPages: [[botEvent()], []] };
   const cursors = new MemoryCursors();
   const { adapter, accepted } = adapterWith(state, { cursors });
   await adapter.connect(connection());
@@ -553,19 +541,7 @@ test("adapter accepts directed mentions and persists the event cursor", async ()
 });
 
 test("adapter resumes both cursors from durable storage", async () => {
-  const state: FakeClientState = {
-    backlogPages: [],
-    feedPages: [],
-    backlogCursors: [],
-    feedCursors: [],
-    replies: [],
-    streams: [],
-    seen: [],
-    roomPages: [],
-    roomCursors: [],
-    roomMessages: [],
-    roomStreams: [],
-  };
+  const state = emptyClientState();
   const cursors = new MemoryCursors();
   cursors.seed("conn-pzone-1", pzoneCursorScope(connection().clientId, "scout", "events"), 7);
   cursors.seed("conn-pzone-1", pzoneCursorScope(connection().clientId, "scout", "feed"), 3);
@@ -582,7 +558,8 @@ test("a post seen on both channels schedules work once", async () => {
   try {
     const registry = Registry.open(join(dir, "registry.db"));
     const deliveries: { inboxId: string; duplicate: boolean }[] = [];
-    const state: FakeClientState = {
+    const state = {
+      ...emptyClientState(),
       backlogPages: [[botEvent({ post: { id: "post-7", rootId: "root-7", parentId: null, body: "@scout hi" } })], []],
       feedPages: [
         {
@@ -596,15 +573,6 @@ test("a post seen on both channels schedules work once", async () => {
           hasMore: false,
         },
       ],
-      backlogCursors: [],
-      feedCursors: [],
-      replies: [],
-      streams: [],
-      seen: [],
-      roomPages: [],
-      roomCursors: [],
-      roomMessages: [],
-      roomStreams: [],
     };
     const { adapter } = adapterWith(state, {
       acceptInbound: async (event) => {
@@ -628,8 +596,8 @@ test("a post seen on both channels schedules work once", async () => {
 });
 
 test("the bot's own feed posts are observation noise", async () => {
-  const state: FakeClientState = {
-    backlogPages: [],
+  const state = {
+    ...emptyClientState(),
     feedPages: [
       {
         entries: [feedEntry({ author: { handle: "scout", displayName: "Scout", kind: "bot" } })],
@@ -637,15 +605,6 @@ test("the bot's own feed posts are observation noise", async () => {
         hasMore: false,
       },
     ],
-    backlogCursors: [],
-    feedCursors: [],
-    replies: [],
-    streams: [],
-    seen: [],
-    roomPages: [],
-    roomCursors: [],
-    roomMessages: [],
-    roomStreams: [],
   };
   const cursors = new MemoryCursors();
   const { adapter, accepted } = adapterWith(state, { cursors });
@@ -657,19 +616,7 @@ test("the bot's own feed posts are observation noise", async () => {
 });
 
 test("finalized sends reply in the thread with the dispatcher idempotency key", async () => {
-  const state: FakeClientState = {
-    backlogPages: [],
-    feedPages: [],
-    backlogCursors: [],
-    feedCursors: [],
-    replies: [],
-    streams: [],
-    seen: [],
-    roomPages: [],
-    roomCursors: [],
-    roomMessages: [],
-    roomStreams: [],
-  };
+  const state = emptyClientState();
   const { adapter } = adapterWith(state);
   await adapter.connect(connection());
   const receipt = await adapter.sendFinalized({
@@ -699,19 +646,7 @@ test("finalized sends reply in the thread with the dispatcher idempotency key", 
 });
 
 test("stream operations map to stable increasing sequences", async () => {
-  const state: FakeClientState = {
-    backlogPages: [],
-    feedPages: [],
-    backlogCursors: [],
-    feedCursors: [],
-    replies: [],
-    streams: [],
-    seen: [],
-    roomPages: [],
-    roomCursors: [],
-    roomMessages: [],
-    roomStreams: [],
-  };
+  const state = emptyClientState();
   const { adapter } = adapterWith(state);
   await adapter.connect(connection());
   await adapter.startStream({
@@ -752,17 +687,7 @@ test("stream operations map to stable increasing sequences", async () => {
 
 test("provider failures classify into transient and permanent send errors", async () => {
   const transient: FakeClientState = {
-    backlogPages: [],
-    feedPages: [],
-    backlogCursors: [],
-    feedCursors: [],
-    replies: [],
-    streams: [],
-    seen: [],
-    roomPages: [],
-    roomCursors: [],
-    roomMessages: [],
-    roomStreams: [],
+    ...emptyClientState(),
     replyError: new PzoneApiError(503, "bot/posts answered 503"),
   };
   const { adapter } = adapterWith(transient);
@@ -813,19 +738,7 @@ test("provider failures classify into transient and permanent send errors", asyn
 });
 
 test("pzone capabilities advertise streaming and direct-room replies without cards or reactions", async () => {
-  const { adapter } = adapterWith({
-    backlogPages: [],
-    feedPages: [],
-    backlogCursors: [],
-    feedCursors: [],
-    replies: [],
-    streams: [],
-    seen: [],
-    roomPages: [],
-    roomCursors: [],
-    roomMessages: [],
-    roomStreams: [],
-  });
+  const { adapter } = adapterWith(emptyClientState());
   await adapter.connect(connection());
   const capabilities = adapter.capabilities("conn-pzone-1");
   expect(capabilities).toEqual({
@@ -842,19 +755,7 @@ test("pzone capabilities advertise streaming and direct-room replies without car
 });
 
 test("react marks the inbound post seen and removal is a no-op", async () => {
-  const state: FakeClientState = {
-    backlogPages: [],
-    feedPages: [],
-    backlogCursors: [],
-    feedCursors: [],
-    replies: [],
-    streams: [],
-    seen: [],
-    roomPages: [],
-    roomCursors: [],
-    roomMessages: [],
-    roomStreams: [],
-  };
+  const state = emptyClientState();
   const { adapter } = adapterWith(state);
   await adapter.connect(connection());
   await adapter.react({
@@ -986,6 +887,82 @@ test("room targets write through the room APIs while plaza targets keep the post
   await adapter.disconnect("conn-pzone-1");
 });
 
+// With directSend advertised, a background coding task's completion_direct for
+// a group-origin task reaches startStream/updateStream with the notification
+// service's originator-addressed target (conversationKind "direct", the group's
+// conversationId, a local inbox id). The adapter ignores addressing, so the
+// result lands in the source room or plaza thread rather than a DM.
+test("originator-addressed streams land in the source conversation", async () => {
+  const state = emptyClientState();
+  const { adapter } = adapterWith(state);
+  await adapter.connect(connection());
+  try {
+    const stream = async (streamId: string, target: MessageTarget) => {
+      await adapter.startStream({
+        target,
+        streamId,
+        templateId: "pzone-stream",
+        contentKey: "content",
+        content: "task result",
+        title: "编程任务结果",
+        feedbackEnabled: true,
+      });
+      await adapter.updateStream({
+        connectionId: "conn-pzone-1",
+        streamId,
+        operationId: `${streamId}:1`,
+        contentKey: "content",
+        content: "task result",
+        full: true,
+        final: true,
+        error: false,
+      });
+    };
+
+    await stream("resp-room", {
+      connectionId: "conn-pzone-1",
+      conversationId: "room:ROOM2",
+      conversationKind: "direct",
+      senderId: "human-1",
+      inboundTransportEventId: "inbox-room-task",
+      addressing: "originator",
+    });
+    expect(state.roomMessages).toEqual([
+      { roomId: "ROOM2", body: "task result", streaming: true, idempotencyKey: "resp-room" },
+    ]);
+    expect(state.roomStreams).toEqual([
+      {
+        messageId: "room-msg-1",
+        chunk: { seq: 1, content: "task result", full: true, final: true, error: false },
+      },
+    ]);
+    expect(state.replies).toHaveLength(0);
+    expect(state.streams).toHaveLength(0);
+
+    await stream("resp-plaza", {
+      connectionId: "conn-pzone-1",
+      conversationId: "root-1",
+      conversationKind: "direct",
+      senderId: "actor-1",
+      inboundTransportEventId: "inbox-plaza-task",
+      addressing: "originator",
+    });
+    expect(state.replies).toHaveLength(1);
+    expect(state.replies[0]).toMatchObject({
+      rootId: "root-1", body: "task result", streaming: true, idempotencyKey: "resp-plaza",
+    });
+    expect(state.streams).toEqual([
+      {
+        postId: "reply-1",
+        chunk: { seq: 1, content: "task result", full: true, final: true, error: false },
+      },
+    ]);
+    expect(state.roomMessages).toHaveLength(1);
+  } finally {
+    await adapter.disconnect("conn-pzone-1");
+  }
+});
+
 test("registry stores per-connection channel cursors", () => {
   const dir = mkdtempSync(join(tmpdir(), "voxloom-pzone-"));
   try {
@@ -1109,19 +1086,7 @@ test("schema v29 databases upgrade with their connections intact", () => {
 
 test("the router fans pzone connections out to the pzone adapter", async () => {
   const { ChannelRouter } = await import("../src/channels/router.ts");
-  const state: FakeClientState = {
-    backlogPages: [[botEvent()], []],
-    feedPages: [],
-    backlogCursors: [],
-    feedCursors: [],
-    replies: [],
-    streams: [],
-    seen: [],
-    roomPages: [],
-    roomCursors: [],
-    roomMessages: [],
-    roomStreams: [],
-  };
+  const state = { ...emptyClientState(), backlogPages: [[botEvent()], []] };
   const accepted: ChannelEvent[] = [];
   const adapter = new PzoneAdapter({
     credentials: { getDingTalkSecret: () => ({ value: "tok", generation: 1 }) },

@@ -89,6 +89,9 @@ without changing behaviour.
   targets are unchanged.
 - `react` is a no-op for room targets (rooms have no `seen` reaction).
 - Error classification reuses `sendError`.
+- `capabilities().directSend` becomes `true`: the dispatcher gates direct
+  conversations on it. PZone still cannot DM a person; `addressing: "originator"`
+  sends are delivered into the source conversation, unchanged from before.
 
 ## Out of scope
 

@@ -356,7 +356,7 @@ export class PzoneAdapter implements ChannelAdapter {
     return {
       reaction: false,
       streamingMessage: true,
-      // Direct rooms are the channel's 1:1 conversations.
+      // Direct rooms are answerable. Originator-addressed proactive sends still land in the source conversation; PZone has no DM channel.
       directSend: true,
       nativeReply: true,
       finalizedResultCard: false,
