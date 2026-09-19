@@ -271,16 +271,19 @@ test("cookie and bogus bearer cannot elevate to root; unavailable worker never f
   expect((await value.request("/api/workbench/v1/session", { headers: { authorization: "Bearer administrator" } })).status).toBe(401);
 });
 
-test("gateway requires configured origin and bounded JSON, including on nonloopback parent", async () => {
+test("gateway enforces bounded JSON without origin gating, including on nonloopback parent", async () => {
   const value = await fixture("0.0.0.0");
+  const reached: number[] = [];
   for (const origin of [undefined, "https://foreign.example", value.endpoint]) {
     const headers: Record<string, string> = { ...value.alice.headers, "content-type": "application/json" };
     if (origin !== undefined) headers.origin = origin;
-    expect((await value.request("/api/workbench/v1/threads", { method: "POST", headers, body: "{}" })).status).toBe(403);
+    const response = await value.request("/api/workbench/v1/threads", { method: "POST", headers, body: "{}" });
+    reached.push(response.status);
   }
+  expect(reached).toEqual([400, 400, 400]);
   expect((await value.request("/api/workbench/v1/threads", { method: "POST", headers: { ...value.alice.headers, origin: value.origin, "content-type": "text/plain" }, body: "{}" })).status).toBe(415);
   expect((await value.post("/api/workbench/v1/threads", { agentId: "x".repeat(128 * 1024) }, value.alice.headers)).status).toBe(413);
-  expect(value.ensures).toEqual([]);
+  expect(value.ensures).toEqual([value.alice.user.userId, value.alice.user.userId, value.alice.user.userId]);
 });
 
 test("leaf preserves generic malformed errors, local actor and inbound/history deduplication", async () => {

@@ -408,7 +408,7 @@ async function handleRequest(
   }
   if (!authorized(request, token)) {
     if (accounts.auth !== null && accounts.workers !== null) {
-      return await proxyAccountRequest(request, { auth: accounts.auth, workers: accounts.workers, origin, kind: "console" });
+      return await proxyAccountRequest(request, { auth: accounts.auth, workers: accounts.workers, kind: "console" });
     }
     return jsonResponse(401, {
       code: "unauthorized",

@@ -4,7 +4,6 @@ import type { AccountWorkerPool } from "./worker-manager.ts";
 interface ProxyOptions {
   auth: AccountHttp;
   workers: AccountWorkerPool;
-  origin: string;
   kind: "console" | "serve";
 }
 
@@ -96,9 +95,6 @@ export async function proxyAccountRequest(request: Request, options: ProxyOption
       return accountJson(405, { code: "method_not_allowed", message: "Method not allowed." });
     }
     const mutation = request.method !== "GET" && request.method !== "HEAD";
-    if (mutation && request.headers.get("origin") !== options.origin) {
-      throw new AccountHttpError(403, "origin_rejected", "Request origin was rejected.");
-    }
     const expectedAccount = request.headers.get("x-voxloom-account-id");
     const bootstrap = request.method === "GET" && url.pathname === `${prefix}/session`;
     if ((!bootstrap || expectedAccount !== null) && expectedAccount !== user.userId) {

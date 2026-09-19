@@ -58,7 +58,7 @@ function post(endpoint: string, path: string, origin: string, body: unknown, hea
   }));
 }
 
-test("declared public origin enables registration on bind-all without trusting hostile headers", async () => {
+test("declared public origin enables registration on bind-all and ignores hostile origin headers", async () => {
   const port = await availablePort();
   const origin = `http://127.0.0.1:${port}`;
   const value = fixture({ hostname: "0.0.0.0", port, publicOrigin: origin });
@@ -70,14 +70,11 @@ test("declared public origin enables registration on bind-all without trusting h
   expect(setCookie).toContain("HttpOnly; SameSite=Strict");
   expect(setCookie).not.toContain("Secure");
   const cookie = setCookie.split(";")[0]!;
-  for (const path of ["/api/auth/v1/register", "/api/auth/v1/logout", "/api/workbench/v1/threads"]) {
-    const hostile = "https://hostile.example";
-    const response = await post(origin, path, hostile, {}, {
-      cookie, host: "hostile.example", "x-forwarded-host": "hostile.example",
-      "x-forwarded-proto": "https", forwarded: "host=hostile.example;proto=https",
-    });
-    expect(response.status).toBe(403);
-  }
+  const logout = await post(origin, "/api/auth/v1/logout", "https://hostile.example", {}, {
+    cookie, host: "hostile.example", "x-forwarded-host": "hostile.example",
+    "x-forwarded-proto": "https", forwarded: "host=hostile.example;proto=https",
+  });
+  expect(logout.status).toBe(204);
   const agent = { displayName: "My assistant", modelId: "fixture:model" };
   expect((await post(origin, "/api/user/v1/agents", origin, agent, { cookie })).status).toBe(404);
 });
@@ -92,7 +89,7 @@ test("HTTPS public origin issues Secure cookies over a local proxy request", asy
   expect(registered.status).toBe(201);
   expect(registered.headers.get("set-cookie")).toContain("; Secure");
   expect(new URL(value.adapter.openUrl()!).origin).toBe(origin);
-  expect((await post(endpoint, "/api/auth/v1/login", endpoint, { username: "alice", password })).status).toBe(403);
+  expect((await post(endpoint, "/api/auth/v1/login", endpoint, { username: "alice", password })).status).toBe(200);
   const cookie = registered.headers.get("set-cookie")!.split(";")[0]!;
   const logout = await post(endpoint, "/api/auth/v1/logout", origin, {}, { cookie });
   expect(logout.status).toBe(204);

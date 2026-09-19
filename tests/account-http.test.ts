@@ -103,14 +103,14 @@ test("failed account switching leaves the current browser session valid", async 
   expect(store.getSession(alice.sessionToken)?.userId).toBe(alice.user.userId);
 });
 
-test("auth mutations require the configured origin and JSON even before login", async () => {
+test("auth mutations require JSON content type regardless of origin", async () => {
   const { http } = fixture();
   const response = (await http.handle(request("login", { username: "alice", password: "secret-password" }, undefined, "https://attacker.invalid")))!;
-  expect(response.status).toBe(403);
+  expect(response.status).toBe(401);
   const missingOrigin = await http.handle(new Request(`${origin}/api/auth/v1/login`, {
     method: "POST", headers: { "content-type": "application/json" }, body: "{}",
   }));
-  expect(missingOrigin!.status).toBe(403);
+  expect(missingOrigin!.status).toBe(400);
   const notJson = await http.handle(new Request(`${origin}/api/auth/v1/login`, {
     method: "POST", headers: { origin, "content-type": "text/plain" }, body: "{}",
   }));

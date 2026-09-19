@@ -588,7 +588,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
         return jsonResponse(503, { code: "worker_unavailable", message: "Account worker is unavailable." });
       }
       return await proxyAccountRequest(request, {
-        auth, workers: this.#accountWorkers, origin: this.#origin, kind: "serve",
+        auth, workers: this.#accountWorkers, kind: "serve",
       });
     }
     const mutation = request.method !== "GET" && request.method !== "HEAD";

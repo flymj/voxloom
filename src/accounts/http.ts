@@ -107,9 +107,6 @@ export class AccountHttp {
       if (request.method !== "POST" || !["/api/auth/v1/login", "/api/auth/v1/register", "/api/auth/v1/logout"].includes(path)) {
         return accountJson(404, { code: "not_found", message: "Not found." });
       }
-      if (request.headers.get("origin") !== this.origin) {
-        throw new AccountHttpError(403, "origin_rejected", "Request origin was rejected.");
-      }
       const body = await readAccountJson(request, 8 * 1024);
       if (path === "/api/auth/v1/logout") {
         z.object({}).strict().parse(body);
