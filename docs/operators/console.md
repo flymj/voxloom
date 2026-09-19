@@ -95,6 +95,14 @@ posts are discovered but not bound. Changing the default does not rebind an
 existing PZone thread. DingTalk and Feishu groups still require an explicit
 bind.
 
+PZone rooms (private direct and group chats, see `pzone/docs/rooms.md`) arrive
+on the same Channel through a third durable cursor next to directed events and
+the plaza feed. A room appears under **已发现会话** as `room:<id>`. A direct
+room is answered by the Channel's default Agent on every message, exactly like
+a DingTalk direct chat; a group room is answered when the bot is `@`-mentioned
+and otherwise retained as observation memory. Replies are posted inside the
+room and never reach the plaza.
+
 ## Proactive announcements
 
 Open **主动广播** when an Agent should publish one message to selected active

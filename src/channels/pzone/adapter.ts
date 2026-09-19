@@ -356,7 +356,8 @@ export class PzoneAdapter implements ChannelAdapter {
     return {
       reaction: false,
       streamingMessage: true,
-      directSend: false,
+      // Direct rooms are the channel's 1:1 conversations.
+      directSend: true,
       nativeReply: true,
       finalizedResultCard: false,
       feedbackActions: false,

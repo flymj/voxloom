@@ -812,7 +812,7 @@ test("provider failures classify into transient and permanent send errors", asyn
   await second.adapter.disconnect("conn-pzone-1");
 });
 
-test("pzone capabilities advertise streaming replies without cards or reactions", async () => {
+test("pzone capabilities advertise streaming and direct-room replies without cards or reactions", async () => {
   const { adapter } = adapterWith({
     backlogPages: [],
     feedPages: [],
@@ -831,7 +831,7 @@ test("pzone capabilities advertise streaming replies without cards or reactions"
   expect(capabilities).toEqual({
     reaction: false,
     streamingMessage: true,
-    directSend: false,
+    directSend: true,
     nativeReply: true,
     finalizedResultCard: false,
     feedbackActions: false,
@@ -1324,6 +1324,51 @@ test("unmentioned plaza posts do not auto-bind even when a default Agent is set"
       "post-2",
     )).toBeNull();
     expect(value.runtime.calls).toHaveLength(0);
+    expect(value.state.replies).toHaveLength(0);
+  } finally {
+    await value.close();
+  }
+});
+
+test("a direct room message with a default Agent is answered inside the room", async () => {
+  const value = await dispatchFixture();
+  try {
+    value.bindDefault();
+    value.state.roomPages.push([roomEvent()]);
+    await value.adapter.pollOnce(value.registered.connectionId);
+    await value.dispatcher.tick(RECEIVED_AT);
+    expect(value.runtime.calls).toHaveLength(1);
+    expect(value.state.replies).toHaveLength(0);
+    expect(value.state.roomMessages).toHaveLength(1);
+    expect(value.state.roomMessages[0]).toMatchObject({ roomId: "ROOM1", streaming: true });
+    expect(value.state.roomStreams.at(-1)?.chunk).toMatchObject({
+      content: "answer:hello scout", final: true,
+    });
+    expect(value.registry.getDiscovered(
+      value.registered.connectionId,
+      "room:ROOM1",
+    )?.conversationKind).toBe("direct");
+    expect(value.registry.findInstallation(
+      "pzone",
+      value.registered.connectionId,
+      "room:ROOM1",
+    )).toMatchObject({ state: "active" });
+  } finally {
+    await value.close();
+  }
+});
+
+test("a direct room message without a default Agent gets the direct-unavailable hint in the room", async () => {
+  const value = await dispatchFixture();
+  try {
+    value.state.roomPages.push([roomEvent()]);
+    await value.adapter.pollOnce(value.registered.connectionId);
+    await value.dispatcher.tick(RECEIVED_AT);
+    await value.dispatcher.tick(RECEIVED_AT + 1);
+    expect(value.runtime.calls).toHaveLength(0);
+    expect(value.state.roomMessages).toHaveLength(1);
+    expect(value.state.roomMessages[0]).toMatchObject({ roomId: "ROOM1", streaming: false });
+    expect(value.state.roomMessages[0]?.body).toContain("还没有为这个会话安排助手");
     expect(value.state.replies).toHaveLength(0);
   } finally {
     await value.close();
