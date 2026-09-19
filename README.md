@@ -33,6 +33,11 @@ bun run compile                 # writes dist/voxloom for this host
 VOXLOOM_BUILD_TARGET=bun-linux-x64 bun run compile   # dist/voxloom-linux-x64
 ```
 
+Linux account workers require executable `/usr/bin/bwrap` and enabled
+unprivileged user, mount, and PID namespaces. VoxLoom supports systemd
+`NoNewPrivileges=true` and refuses to start an account worker without the
+sandbox; non-account commands do not require Bubblewrap.
+
 Install locally and publish the family channel, the same way Aerie and Rivet do:
 
 ```bash

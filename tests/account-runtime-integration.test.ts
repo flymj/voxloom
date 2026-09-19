@@ -60,8 +60,8 @@ function ownedWorkers(root: string) {
 }
 
 function supportsRealWorkers(): boolean {
-  if (process.platform !== "darwin") return false;
-  try { accessSync("/usr/bin/sandbox-exec", constants.X_OK); return true; } catch { return false; }
+  const executable = process.platform === "darwin" ? "/usr/bin/sandbox-exec" : process.platform === "linux" ? "/usr/bin/bwrap" : "";
+  try { accessSync(executable, constants.X_OK); return executable !== ""; } catch { return false; }
 }
 
 async function fixture() {
@@ -254,7 +254,7 @@ test.skipIf(!supportsRealWorkers())("real account workers: full console models a
   expect(f.registry.listAgents()).toEqual([]);
 
   const workbench = await f.startWorkbench();
-  const workers = ownedWorkers(f.root);
+  const workers = ownedWorkers(f.root).filter((child) => child.parent === process.pid);
   expect(workers).toHaveLength(4);
   expect(new Set(workers.map((child) => child.pid)).size).toBe(4);
   for (const account of f.accounts) {

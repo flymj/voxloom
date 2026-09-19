@@ -197,8 +197,18 @@ test("rejects ambiguous backslash paths before creating directories", () => {
   expect(readdirSync(platformRoot)).toEqual([]);
 });
 
+function workerInvocation(command: string[]): string[] {
+  const separator = command.indexOf("--");
+  return separator === -1 ? command.slice(3) : command.slice(separator + 1);
+}
+
+function sandboxPrefix(command: string[]): string[] {
+  const separator = command.indexOf("--");
+  return separator === -1 ? command.slice(0, 3) : command.slice(0, separator + 1);
+}
+
 function sandboxRun(layout: AccountTenantLayout, executable: string, args: string[]) {
-  const prefix = accountWorkerCommand(layout, "console").slice(0, 3);
+  const prefix = sandboxPrefix(accountWorkerCommand(layout, "console"));
   return spawnSync(prefix[0]!, [...prefix.slice(1), executable, ...args], {
     cwd: layout.home,
     env: accountWorkerEnvironment(layout),
@@ -208,27 +218,38 @@ function sandboxRun(layout: AccountTenantLayout, executable: string, args: strin
   });
 }
 
-const darwinTest = process.platform === "darwin" ? test : test.skip;
+const sandboxTest = process.platform === "darwin" || process.platform === "linux" ? test : test.skip;
 
-darwinTest("wraps both source worker kinds in a sandbox without depending on cwd", () => {
+sandboxTest("wraps both source worker kinds in a sandbox without depending on cwd", () => {
   const { paths } = fixture();
   const layout = prepareAccountTenant(paths, FIRST);
   expect(BUILD_INFO.binaryMode).toBe("source");
   for (const kind of ["console", "serve"] as const) {
     const command = accountWorkerCommand(layout, kind);
-    expect(command.slice(0, 2)).toEqual(["/usr/bin/sandbox-exec", "-p"]);
-    expect(command.slice(3)).toEqual([
+    if (process.platform === "darwin") {
+      expect(command.slice(0, 2)).toEqual(["/usr/bin/sandbox-exec", "-p"]);
+    } else {
+      expect(command[0]).toBe("/usr/bin/bwrap");
+      for (const option of ["--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--die-with-parent"]) {
+        expect(command).toContain(option);
+      }
+      expect(command).not.toContain("--unshare-net");
+      expect(command).not.toContain("--new-session");
+      expect(command.some((value, index) => value === "--ro-bind" && command[index + 1] === "/" && command[index + 2] === "/")).toBe(false);
+    }
+    const invocation = workerInvocation(command);
+    expect(invocation).toEqual([
       process.execPath, join(import.meta.dir, "../src/main.ts"),
       "--data-dir", layout.root, "account-worker", "--kind", kind,
     ]);
-    const result = sandboxRun(layout, process.execPath, ["-e", "process.stdout.write(require('node:fs').readFileSync(process.argv[1], 'utf8'))", command[4]!]);
+    const result = sandboxRun(layout, process.execPath, ["-e", "process.stdout.write(require('node:fs').readFileSync(process.argv[1], 'utf8'))", invocation[1]!]);
     expect(result.error).toBeUndefined();
     expect(result.status).toBe(0);
-    expect(result.stdout).toBe(readFileSync(command[4]!, "utf8"));
+    expect(result.stdout).toBe(readFileSync(invocation[1]!, "utf8"));
   }
 });
 
-darwinTest("allows own data but denies arbitrary outside coding paths and other tenants", () => {
+sandboxTest("allows own data but denies arbitrary outside coding paths and other tenants", () => {
   const { paths, outside, platformRoot } = fixture();
   const layout = prepareAccountTenant(paths, FIRST);
   const other = prepareAccountTenant(paths, SECOND);
@@ -253,11 +274,11 @@ darwinTest("allows own data but denies arbitrary outside coding paths and other 
     const denied = [];
     for (const file of ${JSON.stringify([...protectedFiles, alias, prefixFile])}) {
       for (const action of [() => fs.readFileSync(file), () => fs.writeFileSync(file, 'clobbered')]) {
-        try { action(); denied.push(false); } catch (error) { denied.push(['EPERM', 'EACCES'].includes(error.code)); }
+        try { action(); denied.push(false); } catch (error) { denied.push(['ENOENT', 'EPERM', 'EACCES', 'EROFS'].includes(error.code)); }
       }
     }
     for (const file of ${JSON.stringify([join(platformRoot, "new.txt"), join(other.root, "new.txt")])}) {
-      try { fs.writeFileSync(file, 'new'); denied.push(false); } catch (error) { denied.push(['EPERM', 'EACCES'].includes(error.code)); }
+      try { fs.writeFileSync(file, 'new'); denied.push(false); } catch (error) { denied.push(['ENOENT', 'EPERM', 'EACCES', 'EROFS'].includes(error.code)); }
     }
     console.log(JSON.stringify({own: fs.readFileSync(own, 'utf8'), denied}));
   `]);
@@ -270,7 +291,7 @@ darwinTest("allows own data but denies arbitrary outside coding paths and other 
   expect(existsSync(join(other.root, "new.txt"))).toBe(false);
 });
 
-darwinTest("blocks outside-process environment inspection and signaling while allowing child control", async () => {
+sandboxTest("blocks outside-process environment inspection and signaling while allowing child control", async () => {
   const { paths } = fixture();
   const layout = prepareAccountTenant(paths, FIRST);
   const sentinel = "tenant-private-parent-environment-928af";
@@ -289,7 +310,7 @@ darwinTest("blocks outside-process environment inspection and signaling while al
     const signaled = sandboxRun(layout, process.execPath, ["-e", `
       const { spawn } = require('node:child_process');
       let denied = false;
-      try { process.kill(${target.pid}, 0); } catch (error) { denied = error.code === 'EPERM'; }
+      try { process.kill(${target.pid}, 0); } catch (error) { denied = ['EPERM', 'ESRCH'].includes(error.code); }
       const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)']);
       const killed = child.kill('SIGTERM');
       child.on('exit', () => console.log(JSON.stringify({denied, killed})));
@@ -308,14 +329,14 @@ test("fails closed on unsupported platforms", () => {
   const layout = prepareAccountTenant(paths, FIRST);
   const original = Object.getOwnPropertyDescriptor(process, "platform")!;
   try {
-    Object.defineProperty(process, "platform", { value: "linux", configurable: true });
-    expect(() => accountWorkerCommand(layout, "console")).toThrow(/macOS|Darwin|unsupported/i);
+    Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+    expect(() => accountWorkerCommand(layout, "console")).toThrow(/unsupported/i);
   } finally {
     Object.defineProperty(process, "platform", original);
   }
 });
 
-darwinTest("rejects a tampered layout rather than broadening sandbox access", () => {
+sandboxTest("rejects a tampered layout rather than broadening sandbox access", () => {
   const { paths, outside } = fixture();
   const layout = prepareAccountTenant(paths, FIRST);
   expect(() => accountWorkerCommand({ ...layout, root: outside }, "serve")).toThrow(/canonical|account root/i);
@@ -324,7 +345,7 @@ darwinTest("rejects a tampered layout rather than broadening sandbox access", ()
   expect(() => accountWorkerCommand(layout, "serve")).toThrow(/symlink/i);
 });
 
-darwinTest("compiled build metadata omits the entrypoint even when the executable is Bun", () => {
+sandboxTest("compiled build metadata omits the entrypoint even when the executable is Bun", () => {
   const { paths, outside } = fixture();
   const layout = prepareAccountTenant(paths, FIRST);
   const entry = join(outside, "probe.ts");
@@ -340,6 +361,6 @@ darwinTest("compiled build metadata omits the entrypoint even when the executabl
   expect(result.error).toBeUndefined();
   expect(result.status).toBe(0);
   const command: string[] = JSON.parse(result.stdout);
-  expect(command.slice(0, 2)).toEqual(["/usr/bin/sandbox-exec", "-p"]);
-  expect(command.slice(3)).toEqual([process.execPath, "--data-dir", layout.root, "account-worker", "--kind", "serve"]);
+  expect(command[0]).toBe(process.platform === "darwin" ? "/usr/bin/sandbox-exec" : "/usr/bin/bwrap");
+  expect(workerInvocation(command)).toEqual([process.execPath, "--data-dir", layout.root, "account-worker", "--kind", "serve"]);
 }, 20_000);

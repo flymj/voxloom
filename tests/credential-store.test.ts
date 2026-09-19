@@ -5,11 +5,9 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
-  rmdirSync,
+  realpathSync,
   rmSync,
   statSync,
-  unlinkSync,
-  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -22,6 +20,8 @@ import {
   readInjectedDingTalkSecret,
   redact,
 } from "../src/secrets/credential-store.ts";
+import { accountWorkerCommand, accountWorkerEnvironment, prepareAccountTenant } from "../src/accounts/tenant-layout.ts";
+import { resolvePaths } from "../src/config/paths.ts";
 
 const roots: string[] = [];
 
@@ -200,42 +200,76 @@ test("serializes credential updates across concurrent CLI processes", async () =
   }
 });
 
-test("never reaps an old lock while its recorded owner is alive", async () => {
+test("waits for the SQLite mutex and recovers when its holder exits", async () => {
   const root = mkdtempSync(join(tmpdir(), "voxloom-secret-"));
   roots.push(root);
   const storePath = join(root, "credentials.json");
-  const lockPath = `${storePath}.lock`;
-  const ownerPath = join(lockPath, "owner.json");
-  const readyPath = join(root, "child-ready");
-  const owner = { pid: process.pid, nonce: "live-owner" };
-  mkdirSync(lockPath);
-  writeFileSync(ownerPath, JSON.stringify(owner));
-  const old = new Date(Date.now() - 60_000);
-  utimesSync(lockPath, old, old);
-  const moduleUrl = pathToFileURL(
-    resolve(import.meta.dir, "../src/secrets/credential-store.ts"),
-  ).href;
-  const child = Bun.spawn([
+  const mutexPath = `${storePath}.mutex.sqlite`;
+  const readyPath = join(root, "holder-ready");
+  CredentialStore.open(storePath).putDingTalkSecret("base", "base-secret");
+  const holder = Bun.spawn([
     process.execPath,
     "--eval",
-    `import { writeFileSync } from "node:fs"; import { CredentialStore } from ${JSON.stringify(moduleUrl)}; writeFileSync(${JSON.stringify(readyPath)}, "ready"); CredentialStore.open(${JSON.stringify(storePath)}).putDingTalkSecret("worker/live", "secret");`,
+    `import { Database } from "bun:sqlite"; import { writeFileSync } from "node:fs"; const db = new Database(${JSON.stringify(mutexPath)}, { create: true }); db.exec("BEGIN EXCLUSIVE"); writeFileSync(${JSON.stringify(readyPath)}, "ready"); setInterval(() => {}, 1000);`,
   ]);
-
+  const moduleUrl = pathToFileURL(resolve(import.meta.dir, "../src/secrets/credential-store.ts")).href;
+  let writer: ReturnType<typeof Bun.spawn> | undefined;
   try {
     const readyDeadline = Date.now() + 10_000;
     while (!existsSync(readyPath)) {
-      if (Date.now() >= readyDeadline) throw new Error("lock worker did not start");
+      if (Date.now() >= readyDeadline) throw new Error("mutex holder did not start");
       await Bun.sleep(5);
     }
+    writer = Bun.spawn([
+      process.execPath,
+      "--eval",
+      `import { CredentialStore } from ${JSON.stringify(moduleUrl)}; CredentialStore.open(${JSON.stringify(storePath)}).putDingTalkSecret("worker/live", "secret");`,
+    ]);
     await Bun.sleep(100);
-    expect(child.exitCode).toBeNull();
-    expect(JSON.parse(readFileSync(ownerPath, "utf8"))).toEqual(owner);
+    expect(writer.exitCode).toBeNull();
   } finally {
-    unlinkSync(ownerPath);
-    rmdirSync(lockPath);
+    holder.kill("SIGKILL");
+    await holder.exited;
   }
-  expect(await child.exited).toBe(0);
-  expect(CredentialStore.open(storePath).getDingTalkSecret("worker/live").value).toBe(
-    "secret",
-  );
+  expect(await writer!.exited).toBe(0);
+  expect(CredentialStore.open(storePath).getDingTalkSecret("worker/live").value).toBe("secret");
 });
+
+test.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/bwrap"))("recovers a shared credential mutex across separate PID namespaces", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-secret-pidns-")));
+  roots.push(root);
+  const layout = prepareAccountTenant(resolvePaths(join(root, "platform"), {}), crypto.randomUUID());
+  const storePath = layout.paths.credentialsFile;
+  const mutexPath = `${storePath}.mutex.sqlite`;
+  const readyPath = join(layout.root, "holder-ready");
+  CredentialStore.open(storePath).putDingTalkSecret("base", "base-secret");
+  const command = accountWorkerCommand(layout, "console");
+  const separator = command.indexOf("--");
+  const prefix = command.slice(0, separator + 1);
+  const wrap = (source: string) => [...prefix, process.execPath, "--eval", source];
+  const holder = Bun.spawn({
+    cmd: wrap(`import { Database } from "bun:sqlite"; import { writeFileSync } from "node:fs"; const db = new Database(${JSON.stringify(mutexPath)}, { create: true }); db.exec("BEGIN EXCLUSIVE"); writeFileSync(${JSON.stringify(readyPath)}, String(process.pid)); setInterval(() => {}, 1000);`),
+    cwd: layout.root, env: accountWorkerEnvironment(layout), stderr: "pipe",
+  });
+  const moduleUrl = pathToFileURL(resolve(import.meta.dir, "../src/secrets/credential-store.ts")).href;
+  let writer: ReturnType<typeof Bun.spawn> | undefined;
+  try {
+    const deadline = Date.now() + 10_000;
+    while (!existsSync(readyPath)) {
+      if (Date.now() >= deadline) throw new Error("PID namespace mutex holder did not start");
+      await Bun.sleep(5);
+    }
+    expect(Number(readFileSync(readyPath, "utf8"))).toBeGreaterThan(0);
+    writer = Bun.spawn({
+      cmd: wrap(`import { CredentialStore } from ${JSON.stringify(moduleUrl)}; CredentialStore.open(${JSON.stringify(storePath)}).putDingTalkSecret("worker/pidns", "secret");`),
+      cwd: layout.root, env: accountWorkerEnvironment(layout), stderr: "ignore",
+    });
+    await Bun.sleep(100);
+    expect(writer.exitCode).toBeNull();
+  } finally {
+    holder.kill("SIGKILL");
+    await holder.exited;
+  }
+  expect(await writer!.exited).toBe(0);
+  expect(CredentialStore.open(storePath).getDingTalkSecret("worker/pidns").value).toBe("secret");
+}, 15_000);

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import * as tenantLayout from "../src/accounts/tenant-layout.ts";
 import { Database } from "bun:sqlite";
-import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync, symlinkSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -13,7 +13,13 @@ import type { AccountWorkerPool, AccountWorkerSpawnOptions, AccountWorkerProcess
 const TOKEN = "a".repeat(32);
 const READY = { type: "ready", origin: "http://127.0.0.1:43123", token: TOKEN };
 const cleanups: Array<() => void | Promise<void>> = [];
-const darwinTest = process.platform === "darwin" ? test : test.skip;
+const sandboxExecutable = process.platform === "darwin" ? "/usr/bin/sandbox-exec" : process.platform === "linux" ? "/usr/bin/bwrap" : "";
+let supportsSandbox = false;
+try { accessSync(sandboxExecutable, constants.X_OK); supportsSandbox = sandboxExecutable !== ""; } catch {}
+const sandboxTest = supportsSandbox ? test : test.skip;
+const workerStopSignals: ("disconnect" | "SIGTERM" | "SIGINT")[] = process.platform === "linux"
+  ? ["disconnect"]
+  : ["disconnect", "SIGTERM", "SIGINT"];
 
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
@@ -27,6 +33,7 @@ class FakeChild implements AccountWorkerProcess {
   disconnected = false;
   cancelled = false;
   ignoreTerm = false;
+  exitOnDisconnect = true;
   private finish!: (code: number) => void;
   private controller!: ReadableStreamDefaultController<Uint8Array>;
 
@@ -41,7 +48,7 @@ class FakeChild implements AccountWorkerProcess {
   message(value: unknown = READY) { this.options.ipc(value); }
   crash() { this.finish(1); }
   writeSensitiveError() { this.controller.enqueue(new TextEncoder().encode(TOKEN)); }
-  disconnect() { this.disconnected = true; this.options.onDisconnect(); }
+  disconnect() { this.disconnected = true; this.options.onDisconnect(); if (this.exitOnDisconnect) this.finish(0); }
   kill(signal: "SIGTERM" | "SIGKILL") {
     this.signals.push(signal);
     if (signal === "SIGKILL" || !this.ignoreTerm) this.finish(0);
@@ -127,7 +134,7 @@ describe("account worker manager", () => {
     accounts.setUserEnabled(ids[0]!, false);
     children[0]!.message();
     expect(await rejection).toMatchObject({ message: "Account unavailable" });
-    expect(children[0]!.signals).toContain("SIGTERM");
+    expect(children[0]!.disconnected).toBe(true);
     accounts.setUserEnabled(ids[0]!, true);
     const retry = manager.ensure(ids[0]!);
     await until(() => children.length === 2);
@@ -135,7 +142,7 @@ describe("account worker manager", () => {
     await retry;
     accounts.setUserEnabled(ids[0]!, false);
     await expect(manager.ensure(ids[0]!)).rejects.toThrow("unavailable");
-    expect(children[1]!.signals).toContain("SIGTERM");
+    expect(children[1]!.disconnected).toBe(true);
   });
 
   test.each([
@@ -151,7 +158,6 @@ describe("account worker manager", () => {
     await until(() => children.length === 1);
     children[0]!.message({ ...READY, origin });
     expect(await rejection).toMatchObject({ message: "Invalid account worker readiness" });
-    expect(children[0]!.signals).toContain("SIGTERM");
     expect(children[0]!.disconnected).toBe(true);
     expect(children[0]!.cancelled).toBe(true);
   });
@@ -176,7 +182,7 @@ describe("account worker manager", () => {
     expect(children.every((child) => child.options.cmd.at(-1) === "serve")).toBe(true);
     accounts.setUserEnabled(ids[0]!, false);
     await manager.reconcile();
-    expect(children[0]!.signals).toContain("SIGTERM");
+    expect(children[0]!.disconnected).toBe(true);
     expect(children[1]!.signals).toHaveLength(0);
     accounts.setUserEnabled(ids[0]!, true);
     await manager.reconcile();
@@ -202,7 +208,7 @@ describe("account worker manager", () => {
     const { manager, children, ids } = await fixture();
     await manager.ensure(ids[0]!);
     children[0]!.options.onDisconnect();
-    await until(() => children[0]!.signals.includes("SIGTERM"));
+    await until(() => children[0]!.disconnected);
     await expect(manager.ensure(ids[0]!)).rejects.toThrow();
   });
 
@@ -222,6 +228,7 @@ describe("account worker manager", () => {
   test("synchronous spawn disconnect waits for failed child cleanup before rejecting", async () => {
     const { manager, children, ids } = await fixture("console", (child) => {
       child.ignoreTerm = true;
+      child.exitOnDisconnect = false;
       child.options.onDisconnect();
     });
     await expect(manager.ensure(ids[0]!)).rejects.toThrow("disconnected");
@@ -235,8 +242,9 @@ describe("account worker manager", () => {
     const { manager, children, ids } = await fixture();
     await manager.ensure(ids[0]!);
     children[0]!.ignoreTerm = true;
+    children[0]!.exitOnDisconnect = false;
     children[0]!.options.onDisconnect();
-    await until(() => children[0]!.signals.includes("SIGTERM"));
+    await until(() => children[0]!.disconnected);
     const handles = await Promise.all([manager.ensure(ids[0]!), manager.ensure(ids[0]!)]);
     expect(children).toHaveLength(2);
     expect(handles[0]).toEqual(handles[1]);
@@ -255,16 +263,25 @@ describe("account worker manager", () => {
     cleanups.push(() => serve.close());
     await Promise.all([manager.ensure(ids[0]!), serve.ensure(ids[0]!)]);
     await manager.close();
-    expect(children[0]!.signals).toContain("SIGTERM");
+    expect(children[0]!.disconnected).toBe(true);
     expect(serveChildren[0]!.signals).toHaveLength(0);
     await serve.ensure(ids[0]!);
     expect(serveChildren).toHaveLength(1);
+  });
+
+  test("close disconnects IPC first so a cooperative wrapped worker exits gracefully", async () => {
+    const { manager, children, ids } = await fixture();
+    await manager.ensure(ids[0]!);
+    await manager.close();
+    expect(children[0]!.disconnected).toBe(true);
+    expect(children[0]!.signals).toEqual([]);
   });
 
   test("close force-stops an uncooperative child within a bounded deadline", async () => {
     const { manager, children, ids } = await fixture();
     await manager.ensure(ids[0]!);
     children[0]!.ignoreTerm = true;
+    children[0]!.exitOnDisconnect = false;
     const started = Date.now();
     await manager.close();
     expect(children[0]!.signals).toEqual(["SIGTERM", "SIGKILL"]);
@@ -277,7 +294,6 @@ describe("account worker manager", () => {
     await expect(manager.ensure(ids[0]!)).rejects.toThrow("timed out");
     expect(Date.now() - started).toBeGreaterThanOrEqual(14_900);
     expect(Date.now() - started).toBeLessThan(19_000);
-    expect(children[0]!.signals).toContain("SIGTERM");
     expect(children[0]!.disconnected).toBe(true);
   }, 20_000);
 });
@@ -292,7 +308,8 @@ describe("account integration worker restarts", () => {
     configure(old.options.cwd, { qcaToken: "new-own-pat", exaApiKey: "new-own-exa" });
     await Promise.all([manager.ensure(ids[0]!), manager.ensure(ids[0]!), manager.reconcile()]);
     expect(children).toHaveLength(3);
-    expect(old.signals).toEqual(["SIGTERM", "SIGKILL"]);
+    expect(old.disconnected).toBe(true);
+    expect(old.signals).toEqual([]);
     expect(children[1]!.signals).toHaveLength(0);
     expect(children[2]!.options.env).toMatchObject({ VOXLOOM_QCA_PAT: "new-own-pat", VOXLOOM_EXA_API_KEY: "new-own-exa" });
     expect(children[2]!.options.cmd.at(-1)).toBe(kind);
@@ -318,7 +335,7 @@ describe("account integration worker restarts", () => {
       await manager.ensure(ids[0]!);
       expect(changed).toBe(true);
       expect(children.at(-1)!.options.env).not.toHaveProperty("VOXLOOM_QCA_PAT");
-      expect(children.slice(0, -1).every(child => child.signals.includes("SIGTERM"))).toBe(true);
+      expect(children.slice(0, -1).every(child => child.disconnected)).toBe(true);
     } finally { hook.mockRestore(); }
   });
 
@@ -329,16 +346,16 @@ describe("account integration worker restarts", () => {
     children[0]!.message();
     await until(() => children.length === 2);
     children[1]!.message(); await pending;
-    expect(children[0]!.signals).toContain("SIGTERM");
+    expect(children[0]!.disconnected).toBe(true);
     expect(children[1]!.options.env.VOXLOOM_BRAVE_API_KEY).toBe("fresh");
   });
 
   test("disable wins over an integration restart while bounded shutdown is pending", async () => {
     const { manager, children, ids, accounts } = await fixture();
-    await manager.ensure(ids[0]!); children[0]!.ignoreTerm = true;
+    await manager.ensure(ids[0]!); children[0]!.ignoreTerm = true; children[0]!.exitOnDisconnect = false;
     configure(children[0]!.options.cwd, { qcaToken: "new" });
     const pending = manager.ensure(ids[0]!).catch(error => error);
-    await until(() => children[0]!.signals.includes("SIGTERM"));
+    await until(() => children[0]!.disconnected);
     accounts.setUserEnabled(ids[0]!, false);
     expect(await pending).toMatchObject({ message: "Account unavailable" });
     await manager.reconcile();
@@ -351,12 +368,12 @@ describe("account integration worker restarts", () => {
     const root = children[0]!.options.cwd;
     configure(root, { qcaToken: "private-secret", HOME: "/root" });
     await expect(manager.ensure(ids[0]!)).rejects.toThrow("Invalid account integration settings");
-    expect(children[0]!.signals).toContain("SIGTERM");
+    expect(children[0]!.disconnected).toBe(true);
     configure(root, { qcaToken: "recovered" });
     await manager.ensure(ids[0]!); expect(children).toHaveLength(2);
     rmSync(join(root, "integrations.json")); symlinkSync(join(root, "settings.json"), join(root, "integrations.json"));
     await expect(manager.ensure(ids[0]!)).rejects.toThrow("Invalid account integration settings");
-    expect(children[1]!.signals).toContain("SIGTERM");
+    expect(children[1]!.disconnected).toBe(true);
   });
 
   test("deliberate credential repair bypasses the old configuration crash backoff", async () => {
@@ -392,7 +409,7 @@ describe("internal account worker CLI", () => {
     await expect(entry!.runAccountWorker(resolvePaths("/unused-account-worker", {}), "console")).rejects.toThrow("IPC");
   });
 
-  darwinTest("actual source console worker reports private readiness and serves a leaf console", async () => {
+  sandboxTest("actual source console worker reports private readiness and serves a leaf console", async () => {
     const { paths, accounts, ids } = accountFixture();
     const { AccountWorkerManager } = await import("../src/accounts/worker-manager.ts");
     const manager: AccountWorkerPool = new AccountWorkerManager({ paths, accounts, kind: "console" });
@@ -408,7 +425,7 @@ describe("internal account worker CLI", () => {
     await expect(fetch(handle.origin)).rejects.toThrow();
   }, 25_000);
 
-  darwinTest("actual source console and serve workers share only their account registry", async () => {
+  sandboxTest("actual source console and serve workers share only their account registry", async () => {
     const { paths, accounts, ids } = accountFixture();
     const { AccountWorkerManager } = await import("../src/accounts/worker-manager.ts");
     const consolePool = new AccountWorkerManager({ paths, accounts, kind: "console" });
@@ -426,7 +443,7 @@ describe("internal account worker CLI", () => {
     expect(existsSync(paths.registryDb)).toBe(false);
   }, 25_000);
 
-  darwinTest.each(["disconnect", "SIGTERM", "SIGINT"] as const)("actual source console exits silently on %s", async (signal) => {
+  sandboxTest.each(workerStopSignals)("actual source console exits silently on %s", async (signal) => {
     const { paths, ids } = accountFixture();
     const { prepareAccountTenant, accountWorkerCommand, accountWorkerEnvironment } = await import("../src/accounts/tenant-layout.ts");
     const layout = prepareAccountTenant(paths, ids[0]!);

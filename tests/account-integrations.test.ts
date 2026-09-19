@@ -20,6 +20,9 @@ async function integrationModule() {
   return module!;
 }
 const EMPTY = { qcaEndpoint: "", qcaTokenConfigured: false, exaApiKeyConfigured: false, braveApiKeyConfigured: false };
+const sandboxExecutable = process.platform === "darwin" ? "/usr/bin/sandbox-exec" : process.platform === "linux" ? "/usr/bin/bwrap" : "";
+let supportsSandbox = false;
+try { fs.accessSync(sandboxExecutable, fs.constants.X_OK); supportsSandbox = sandboxExecutable !== ""; } catch {}
 
 test("missing integration file returns empty public settings, environment and stable empty fingerprint", async () => {
   const mod = await integrationModule(); const paths = fixture();
@@ -143,14 +146,16 @@ test("atomic replacement creates a private file before writing credentials and l
   } finally { hook.mockRestore(); fs.closeSync(old); }
 });
 
-test.skipIf(process.platform !== "darwin")("sandboxed personal worker can read and atomically update only its own integration file", async () => {
+test.skipIf(!supportsSandbox)("sandboxed personal worker can read and atomically update only its own integration file", async () => {
   const mod = await integrationModule(); const platform = fixture();
   const layout = prepareAccountTenant(platform, crypto.randomUUID());
   mod.writeAccountIntegrationSettings(layout.paths, { qcaToken: "personal" });
   const { accountWorkerCommand } = await import("../src/accounts/tenant-layout.ts");
   const command = accountWorkerCommand(layout, "console");
+  const separator = command.indexOf("--");
+  const prefix = separator === -1 ? command.slice(0, 3) : command.slice(0, separator + 1);
   const child = Bun.spawn({
-    cmd: [...command.slice(0, 3), process.execPath, "-e", `import {readAccountIntegrationSettings,writeAccountIntegrationSettings} from ${JSON.stringify(new URL("../src/config/account-integrations.ts", import.meta.url).pathname)}; const paths = {root:${JSON.stringify(layout.root)}}; if (!readAccountIntegrationSettings(paths).qcaTokenConfigured) process.exit(2); if (!writeAccountIntegrationSettings(paths,{exaApiKey:"personal-exa"}).exaApiKeyConfigured) process.exit(3);`],
+    cmd: [...prefix, process.execPath, "-e", `import {readAccountIntegrationSettings,writeAccountIntegrationSettings} from ${JSON.stringify(new URL("../src/config/account-integrations.ts", import.meta.url).pathname)}; const paths = {root:${JSON.stringify(layout.root)}}; if (!readAccountIntegrationSettings(paths).qcaTokenConfigured) process.exit(2); if (!writeAccountIntegrationSettings(paths,{exaApiKey:"personal-exa"}).exaApiKeyConfigured) process.exit(3);`],
     cwd: layout.root, env: accountWorkerEnvironment(layout), stdout: "pipe", stderr: "pipe",
   });
   const code = await child.exited;

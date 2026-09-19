@@ -97,12 +97,12 @@ function drainSensitive(stream: ReadableStream<Uint8Array> | null): () => void {
   return () => { void reader.cancel().catch(() => {}); };
 }
 
-async function bounded(pending: Promise<unknown>, milliseconds: number): Promise<void> {
+async function bounded(pending: Promise<unknown>, milliseconds: number): Promise<boolean> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    await Promise.race([
-      pending.catch(() => {}),
-      new Promise<void>((resolve) => { timer = setTimeout(resolve, milliseconds); }),
+    return await Promise.race([
+      pending.then(() => true, () => true),
+      new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), milliseconds); }),
     ]);
   } finally {
     if (timer !== undefined) clearTimeout(timer);
@@ -319,12 +319,14 @@ export class AccountWorkerManager implements AccountWorkerPool {
   }
 
   async #terminate(child: AccountWorkerProcess, drain: (() => void) | null): Promise<void> {
-    try { child.kill("SIGTERM"); } catch {}
-    await bounded(child.exited, SHUTDOWN_MS);
-    // Always clean descendants in the owned group, even if its leader already exited.
-    try { child.kill("SIGKILL"); } catch {}
-    await bounded(child.exited, 250);
     try { child.disconnect(); } catch {}
+    if (!await bounded(child.exited, SHUTDOWN_MS)) {
+      try { child.kill("SIGTERM"); } catch {}
+      if (!await bounded(child.exited, 250)) {
+        try { child.kill("SIGKILL"); } catch {}
+        await bounded(child.exited, 250);
+      }
+    }
     drain?.();
   }
 }

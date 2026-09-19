@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { accessSync, chmodSync, constants, lstatSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, parse, resolve } from "node:path";
 
@@ -117,6 +118,30 @@ export function assertAccountResourcePath(paths: VoxLoomPaths, candidate: string
   return canonical;
 }
 
+function addApplicationReadPaths(allowRead: (path: string, directory?: boolean) => void): void {
+  allowRead(process.execPath, false);
+  if (BUILD_INFO.binaryMode === "compiled") return;
+  const application = resolve(import.meta.dir, "../..");
+  const packageCode = (root: string) => {
+    allowRead(root, false);
+    for (const part of ["src", "assets", "contracts", "skills", "node_modules"]) allowRead(join(root, part));
+    for (const part of ["package.json", "tsconfig.json"]) allowRead(join(root, part), false);
+  };
+  packageCode(application);
+  const core = join(application, "node_modules/@aerie/agent-core");
+  packageCode(core);
+  try {
+    const actualCore = resolve(realpathSync(join(core, "src/index.ts")), "../..");
+    packageCode(actualCore);
+    const fixtures = resolve(actualCore, "../migration_fixtures/data/intent_prospective");
+    allowRead(fixtures, false);
+    for (const file of ["effects_view.json", "readonly_view.json"]) allowRead(join(fixtures, file), false);
+  } catch (error) {
+    if (!isMissing(error)) throw error;
+  }
+  allowRead(resolve(application, "../aerie/agent-packs/aerie.coding"));
+}
+
 function accountFilePolicy(layout: AccountTenantLayout): string[] {
   const readable = new Set<string>();
   const metadata = new Set<string>(["/etc", "/var", "/tmp"]);
@@ -147,30 +172,7 @@ function accountFilePolicy(layout: AccountTenantLayout): string[] {
     readable.add(`(literal ${JSON.stringify(path)})`);
     ancestors(path);
   }
-  allowRead(process.execPath, false);
-  if (BUILD_INFO.binaryMode !== "compiled") {
-    const application = resolve(import.meta.dir, "../..");
-    const packageCode = (root: string) => {
-      // Bun enumerates package directories, but their unlisted files remain unreadable.
-      allowRead(root, false);
-      for (const part of ["src", "assets", "contracts", "skills", "node_modules"]) allowRead(join(root, part));
-      for (const part of ["package.json", "tsconfig.json"]) allowRead(join(root, part), false);
-    };
-    packageCode(application);
-    const core = join(application, "node_modules/@aerie/agent-core");
-    packageCode(core);
-    try {
-      // Local file installs can symlink individual files rather than the package directory.
-      const actualCore = resolve(realpathSync(join(core, "src/index.ts")), "../..");
-      packageCode(actualCore);
-      const fixtures = resolve(actualCore, "../migration_fixtures/data/intent_prospective");
-      allowRead(fixtures, false);
-      for (const file of ["effects_view.json", "readonly_view.json"]) allowRead(join(fixtures, file), false);
-    } catch (error) {
-      if (!isMissing(error)) throw error;
-    }
-    allowRead(resolve(application, "../aerie/agent-packs/aerie.coding"));
-  }
+  addApplicationReadPaths(allowRead);
   ancestors(layout.root);
   return [
     "(deny file-read* file-write*)",
@@ -181,16 +183,106 @@ function accountFilePolicy(layout: AccountTenantLayout): string[] {
   ];
 }
 
-export function accountWorkerCommand(layout: AccountTenantLayout, kind: AccountWorkerKind): string[] {
-  if (process.platform !== "darwin") {
-    throw new Error("Account workers require macOS sandbox-exec; this platform is unsupported");
-  }
-  const sandbox = "/usr/bin/sandbox-exec";
+const BUBBLEWRAP = "/usr/bin/bwrap";
+const BUBBLEWRAP_ISOLATION = [
+  "--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts",
+  "--die-with-parent", "--cap-drop", "ALL",
+] as const;
+let bubblewrapProbed = false;
+
+function assertBubblewrapAvailable(): void {
+  if (bubblewrapProbed) return;
   try {
-    accessSync(sandbox, constants.X_OK);
+    accessSync(BUBBLEWRAP, constants.X_OK);
   } catch {
-    throw new Error("Account workers require executable /usr/bin/sandbox-exec; refusing unsandboxed startup");
+    throw new Error("Linux account workers require executable /usr/bin/bwrap; refusing unsandboxed startup");
   }
+  const libraries = ["/lib", "/lib64"].flatMap((path) => {
+    try {
+      realpathSync(path);
+      return ["--ro-bind", path, path];
+    } catch (error) {
+      if (isMissing(error)) return [];
+      throw error;
+    }
+  });
+  const probe = spawnSync(BUBBLEWRAP, [
+    ...BUBBLEWRAP_ISOLATION,
+    "--ro-bind", "/usr", "/usr",
+    ...libraries, "--proc", "/proc", "--dev", "/dev", "--", "/usr/bin/true",
+  ], { stdio: "ignore", timeout: 5_000, killSignal: "SIGKILL" });
+  if (probe.error !== undefined || probe.status !== 0) {
+    throw new Error("Linux account workers require Bubblewrap user and PID namespaces; refusing unsandboxed startup");
+  }
+  bubblewrapProbed = true;
+}
+
+function bubblewrapCommand(layout: AccountTenantLayout, invocation: string[]): string[] {
+  assertBubblewrapAvailable();
+  const bindings = new Map<string, string>();
+  const skeletons = new Set<string>();
+  const resolveReadable = (path: string): { source: string; directory: boolean } | null => {
+    if (!isAbsolute(path) || resolve(path) !== path || /[\\\u0000-\u001f\u007f]/u.test(path)) {
+      throw new Error("Account sandbox paths must be canonical absolute paths");
+    }
+    try {
+      const source = realpathSync(path);
+      const info = lstatSync(source);
+      if (!info.isFile() && !info.isDirectory()) {
+        throw new Error(`Account sandbox path has an unexpected file type: ${path}`);
+      }
+      return { source, directory: info.isDirectory() };
+    } catch (error) {
+      if (isMissing(error)) return null;
+      throw error;
+    }
+  };
+  const bindSystemPath = (path: string) => {
+    const resolved = resolveReadable(path);
+    if (resolved !== null) bindings.set(path, resolved.source);
+  };
+  const allowApplicationRead = (path: string, directory = true) => {
+    const resolved = resolveReadable(path);
+    if (resolved === null) return;
+    if (resolved.directory && !directory) skeletons.add(resolved.source);
+    else bindings.set(resolved.source, resolved.source);
+    if (path === process.execPath) bindings.set(path, resolved.source);
+  };
+  for (const path of [
+    "/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc/alternatives", "/etc/ssl", "/etc/pki",
+    "/etc/hosts", "/etc/resolv.conf", "/etc/nsswitch.conf", "/etc/host.conf", "/etc/gai.conf", "/etc/passwd", "/etc/group",
+    "/etc/protocols", "/etc/services", "/etc/localtime", "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d",
+    "/sys/devices/system/cpu", "/sys/devices/system/node",
+  ]) bindSystemPath(path);
+  for (const name of ["SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"]) {
+    const path = process.env[name];
+    if (path !== undefined && path !== "") bindSystemPath(path);
+  }
+  addApplicationReadPaths(allowApplicationRead);
+  const directories = new Set<string>(skeletons);
+  for (const path of [...bindings.keys(), layout.root, "/dev", "/proc"]) {
+    for (let parent = dirname(path); parent !== "/"; parent = dirname(parent)) directories.add(parent);
+  }
+  const command = [BUBBLEWRAP, ...BUBBLEWRAP_ISOLATION];
+  for (const path of [...directories].sort((left, right) => left.split("/").length - right.split("/").length || left.localeCompare(right))) {
+    command.push("--dir", path);
+  }
+  for (const [destination, source] of [...bindings].sort(([left], [right]) => left.localeCompare(right))) {
+    command.push("--ro-bind", source, destination);
+  }
+  command.push(
+    "--dev", "/dev",
+    "--proc", "/proc",
+    "--bind", layout.root, layout.root,
+    "--remount-ro", "/",
+    "--chdir", layout.root,
+    "--",
+    ...invocation,
+  );
+  return command;
+}
+
+function validateWorkerLayout(layout: AccountTenantLayout, kind: AccountWorkerKind): void {
   if (kind !== "console" && kind !== "serve") throw new Error("Unknown account worker kind");
   validateAccountId(layout.accountId);
   if (layout.root !== join(layout.platformRoot, "users", layout.accountId) ||
@@ -201,16 +293,27 @@ export function accountWorkerCommand(layout: AccountTenantLayout, kind: AccountW
   validatePath(layout.home);
   validatePath(layout.temporary);
   if (realpathSync(layout.root) !== layout.root) throw new Error("Account root is not canonical");
-  // File access is default-deny; process/network capabilities remain, not a complete hostile-code container.
+}
+
+export function accountWorkerCommand(layout: AccountTenantLayout, kind: AccountWorkerKind): string[] {
+  validateWorkerLayout(layout, kind);
+  const args = ["--data-dir", layout.root, "account-worker", "--kind", kind];
+  const invocation = BUILD_INFO.binaryMode === "compiled"
+    ? [process.execPath, ...args]
+    : [process.execPath, resolve(import.meta.dir, "../main.ts"), ...args];
+  if (process.platform === "linux") return bubblewrapCommand(layout, invocation);
+  if (process.platform !== "darwin") throw new Error("Account workers are unsupported on this platform");
+  const sandbox = "/usr/bin/sandbox-exec";
+  try {
+    accessSync(sandbox, constants.X_OK);
+  } catch {
+    throw new Error("Account workers require executable /usr/bin/sandbox-exec; refusing unsandboxed startup");
+  }
   const profile = [
     "(version 1)",
     "(allow default)",
     ...accountFilePolicy(layout),
     "(deny process-info* signal (require-not (target same-sandbox)))",
   ].join("\n");
-  const args = ["--data-dir", layout.root, "account-worker", "--kind", kind];
-  const invocation = BUILD_INFO.binaryMode === "compiled"
-    ? [process.execPath, ...args]
-    : [process.execPath, resolve(import.meta.dir, "../main.ts"), ...args];
   return [sandbox, "-p", profile, ...invocation];
 }

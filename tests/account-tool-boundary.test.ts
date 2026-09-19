@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -10,7 +10,11 @@ import { resolvePaths } from "../src/config/paths.ts";
 const ALICE = "11111111-1111-4111-8111-111111111111";
 const BOB = "22222222-2222-4222-8222-222222222222";
 const roots: string[] = [];
-const darwinTest = process.platform === "darwin" ? test : test.skip;
+function supportsSandbox(): boolean {
+  const executable = process.platform === "darwin" ? "/usr/bin/sandbox-exec" : process.platform === "linux" ? "/usr/bin/bwrap" : "";
+  try { accessSync(executable, constants.X_OK); return executable !== ""; } catch { return false; }
+}
+const sandboxTest = supportsSandbox() ? test : test.skip;
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 
 function fixture() {
@@ -91,28 +95,40 @@ function copiedCommand(program: ReturnType<typeof copiedProgram>, layout: tenant
   return JSON.parse(result.stdout) as string[];
 }
 
-darwinTest("independent shared program, executable, dependencies and parents cannot be poisoned for Bob", () => {
+function workerInvocation(command: string[]): string[] {
+  const separator = command.indexOf("--");
+  return separator === -1 ? command.slice(3) : command.slice(separator + 1);
+}
+
+function replaceWorkerInvocation(command: string[], invocation: string[]): string[] {
+  const separator = command.indexOf("--");
+  return separator === -1 ? [...command.slice(0, 3), ...invocation] : [...command.slice(0, separator + 1), ...invocation];
+}
+
+sandboxTest("independent shared program, executable, dependencies and parents cannot be poisoned for Bob", () => {
   const { root, alice, bob } = fixture();
   const program = copiedProgram(root);
   const command = copiedCommand(program, alice);
   const bobData = join(bob.root, "private.txt");
   const credential = join(root, "dummy-host-home", ".credential");
+  const hostAlias = process.platform === "darwin" ? `/System/Volumes/Data${credential}` : `/proc/self/root${credential}`;
   mkdirSync(dirname(credential));
   writeFileSync(credential, "dummy-0600-credential", { mode: 0o600 });
-  expect(readFileSync(`/System/Volumes/Data${credential}`, "utf8")).toBe("dummy-0600-credential");
+  expect(readFileSync(hostAlias, "utf8")).toBe("dummy-0600-credential");
   writeFileSync(bobData, "bob-private-data", { mode: 0o600 });
   symlinkSync(credential, join(alice.home, "credential-link"));
   const protectedFiles = [program.entrypoint, program.dependency, program.executable];
-  const result = spawnSync(command[0]!, [...command.slice(1, 3), program.executable, "-e", `
+  const replaced = replaceWorkerInvocation(command, [program.executable, "-e", `
     const fs = require('node:fs');
-    const denied = action => { try { action(); return false; } catch (e) { return ['EPERM','EACCES'].includes(e.code); } };
-    const reads = ${JSON.stringify([bobData, credential, `/System/Volumes/Data${credential}`, join(alice.home, "credential-link"), join(program.app, ".env")])}.map(p => denied(() => fs.readFileSync(p)));
+    const denied = action => { try { action(); return false; } catch (e) { return ['ENOENT','EPERM','EACCES','EROFS','ETXTBSY'].includes(e.code); } };
+    const reads = ${JSON.stringify([bobData, credential, hostAlias, join(alice.home, "credential-link"), join(program.app, ".env")])}.map(p => denied(() => fs.readFileSync(p)));
     const code = ${JSON.stringify([program.entrypoint, program.dependency])}.map(p => fs.readFileSync(p, 'utf8').length > 0);
     const writes = ${JSON.stringify(protectedFiles)}.map(p => denied(() => { const fd = fs.openSync(p, 'r+'); fs.closeSync(fd); }));
     const replacements = ${JSON.stringify([program.entrypoint, program.dependency, program.executable, dirname(program.entrypoint), dirname(program.dependency), program.app, dirname(program.executable)])}.map(p => denied(() => fs.renameSync(p, p + '.poisoned')));
     const own = ${JSON.stringify(join(alice.home, "own.txt"))}; fs.writeFileSync(own, 'alice');
     console.log(JSON.stringify({reads, code, writes, replacements, own: fs.readFileSync(own, 'utf8')}));
-  `], { cwd: alice.home, env: tenants.accountWorkerEnvironment(alice), encoding: "utf8", timeout: 10_000 });
+  `]);
+  const result = spawnSync(replaced[0]!, replaced.slice(1), { cwd: alice.home, env: tenants.accountWorkerEnvironment(alice), encoding: "utf8", timeout: 10_000 });
   expect(result.status, result.stderr).toBe(0);
   expect(JSON.parse(result.stdout)).toEqual({ reads: Array(5).fill(true), code: [true, true], writes: Array(3).fill(true), replacements: Array(7).fill(true), own: "alice" });
   const bobCommand = copiedCommand(program, bob);
@@ -122,10 +138,9 @@ darwinTest("independent shared program, executable, dependencies and parents can
   expect(readFileSync(credential, "utf8")).toBe("dummy-0600-credential");
 }, 30_000);
 
-darwinTest("own coding shell, git, temporary files and child processes still work", () => {
+sandboxTest("own coding shell, git, temporary files and child processes still work", () => {
   const { alice } = fixture();
-  const command = tenants.accountWorkerCommand(alice, "console");
-  const result = spawnSync(command[0]!, [...command.slice(1, 3), "/bin/sh", "-c", `
+  const command = replaceWorkerInvocation(tenants.accountWorkerCommand(alice, "console"), ["/bin/sh", "-c", `
     set -eu
     mkdir -p "$HOME/.config" "$TMPDIR/build" "${alice.root}/projects/repo"
     cd "${alice.root}/projects/repo"
@@ -136,12 +151,13 @@ darwinTest("own coding shell, git, temporary files and child processes still wor
     git show :source.txt
     cp source.txt "$TMPDIR/build/output"
     test -s "$TMPDIR/build/output"
-  `], { cwd: alice.home, env: tenants.accountWorkerEnvironment(alice), encoding: "utf8", timeout: 10_000 });
+  `]);
+  const result = spawnSync(command[0]!, command.slice(1), { cwd: alice.home, env: tenants.accountWorkerEnvironment(alice), encoding: "utf8", timeout: 10_000 });
   expect(result.status, result.stderr).toBe(0);
   expect(result.stdout.trim()).toBe("own repository");
 });
 
-darwinTest("compiled-mode bundle starts both real account worker kinds without source reads", async () => {
+sandboxTest("compiled-mode bundle starts both real account worker kinds without source reads", async () => {
   const { root, alice } = fixture();
   const entry = join(root, "compiled-probe.ts");
   const bundle = join(alice.root, "compiled-probe.js");
@@ -161,12 +177,13 @@ darwinTest("compiled-mode bundle starts both real account worker kinds without s
     });
     expect(generated.status, `${generated.error ?? ""} ${generated.signal ?? ""} ${generated.stderr}`).toBe(0);
     const command = JSON.parse(generated.stdout) as string[];
-    expect(command.slice(3)).toEqual([process.execPath, "--data-dir", alice.root, "account-worker", "--kind", kind]);
-    expect(command[2]).not.toContain(join(import.meta.dir, "../src"));
+    const invocation = workerInvocation(command);
+    expect(invocation).toEqual([process.execPath, "--data-dir", alice.root, "account-worker", "--kind", kind]);
+    expect(command.join("\n")).not.toContain(join(import.meta.dir, "../src"));
     const ready = Promise.withResolvers<{ origin: string; token: string }>();
     // Exercise real bundled workers, not a fresh Mach-O whose dyld bootstrap is host-gated.
     const child = Bun.spawn({
-      cmd: [...command.slice(0, 4), bundle, ...command.slice(4)], cwd: alice.root, env: tenants.accountWorkerEnvironment(alice),
+      cmd: replaceWorkerInvocation(command, [process.execPath, bundle, ...invocation.slice(1)]), cwd: alice.root, env: tenants.accountWorkerEnvironment(alice),
       stdout: "ignore", stderr: "pipe", timeout: 15_000,
       ipc(message) {
         const value = message as { type: string; origin: string; token: string };
