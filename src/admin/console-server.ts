@@ -27,18 +27,20 @@ import {
 } from "../qca/readiness.ts";
 import { Registry } from "../storage/registry.ts";
 import { handleAccountAdminRequest } from "../accounts/admin-api.ts";
+import { revokeLlmProxyToken } from "./llm-proxy.ts";
 import { AccountHttp } from "../accounts/http.ts";
 import { prepareAccountTenant } from "../accounts/tenant-layout.ts";
 import { KnowLoomTenantReconciler } from "../knowledge/tenant-reconciler.ts";
 import { proxyAccountRequest } from "../accounts/gateway.ts";
 import {
+  mutateProvisionsRoot,
   presentProvisions,
   readProvisionsRoot,
+  readSharedProvisionsRoot,
   withChannelProvision,
   withProviderProvision,
   withoutChannelProvision,
   withoutProviderProvision,
-  writeProvisionsRoot,
 } from "../config/provisions.ts";
 import type { AccountWorkerPool } from "../accounts/worker-manager.ts";
 import { WorkspaceManager } from "../workspaces/workspace-manager.ts";
@@ -114,6 +116,11 @@ const provisionProviderSchema = z.object({
   baseUrl: z.string().trim().max(2_000).default(""),
   apiKey: z.string().max(8192).optional(),
   apiFormat: z.enum(["openai", "openai-responses", "anthropic"]).default("openai"),
+  models: z.array(z.string().trim().min(1).max(200)).max(128).default([]),
+  sharedModels: z.array(z.string().trim().min(1).max(200)).max(128).optional(),
+}).strict();
+
+const provisionShareSchema = z.object({
   models: z.array(z.string().trim().min(1).max(200)).max(128).default([]),
 }).strict();
 const provisionChannelSchema = z.object({
@@ -465,9 +472,11 @@ async function handleRequest(
     if (accounts.worker && /^\/api\/admin\/v1\/provisions(?:\/|$)/u.test(url.pathname)) {
       return jsonResponse(403, { code: "operator_required", message: "Platform provisions are unavailable in account workers." });
     }
-    const accountResponse = accounts.worker ? null : await handleAccountAdminRequest(request, registry);
+    const accountResponse = accounts.worker ? null : await handleAccountAdminRequest(request, registry, {
+      onAccountDisabled: (userId) => revokeLlmProxyToken(provisionsRoot, userId),
+    });
     if (accountResponse !== null) return accountResponse;
-    return await routeRequest(request, url, admin, provisionsRoot);
+    return await routeRequest(request, url, admin, provisionsRoot, accounts.worker);
   } catch (error) {
     if (error instanceof AdminRevisionConflictError) {
       return jsonResponse(409, {
@@ -528,6 +537,7 @@ async function routeRequest(
   url: URL,
   admin: AdminService,
   provisionsRoot: string,
+  accountWorker: boolean,
 ): Promise<Response> {
   const path = url.pathname;
   if (request.method === "GET" && path === "/api/admin/v1/overview") {
@@ -640,50 +650,159 @@ async function routeRequest(
   }
   if (request.method === "POST" && path === "/api/admin/v1/provisions/providers") {
     const body = provisionProviderSchema.parse(await requestBody(request));
-    const current = readProvisionsRoot(provisionsRoot);
-    const existing = current.providers.find((provider) => provider.providerId === body.providerId);
-    const apiKey = body.apiKey ?? "";
-    if (apiKey === "" && existing === undefined) {
-      return jsonResponse(400, {
-        code: "missing_api_key",
-        message: "A new provider provision requires an API key.",
-      });
-    }
-    return jsonResponse(200, presentProvisions(writeProvisionsRoot(provisionsRoot, withProviderProvision(current, {
-      providerId: body.providerId,
-      label: body.label,
-      baseUrl: body.baseUrl,
-      apiKey: apiKey === "" ? existing!.apiKey : apiKey,
-      apiFormat: body.apiFormat,
-      models: body.models,
-    }))));
+    const result = await mutateProvisionsRoot(provisionsRoot, (current) => {
+      const existing = current.providers.find((provider) => provider.providerId === body.providerId);
+      const apiKey = body.apiKey ?? "";
+      if (apiKey === "" && existing === undefined) {
+        return {
+          status: 400 as const,
+          failure: {
+            code: "missing_api_key",
+            message: "A new provider provision requires an API key.",
+          },
+        };
+      }
+      const sharedModels = body.sharedModels ?? existing?.sharedModels ?? [];
+      const models = body.models;
+      const unknownShared = sharedModels.find((model) => !models.includes(model));
+      if (unknownShared !== undefined) {
+        return {
+          status: 400 as const,
+          failure: {
+            code: "shared_model_not_registered",
+            message: `Shared model ${unknownShared} is not registered on this provider.`,
+          },
+        };
+      }
+      try {
+        return {
+          status: 200 as const,
+          payload: withProviderProvision(current, {
+            providerId: body.providerId,
+            label: body.label,
+            baseUrl: body.baseUrl,
+            apiKey: apiKey === "" ? existing!.apiKey : apiKey,
+            apiFormat: body.apiFormat,
+            models,
+            sharedModels,
+          }),
+        };
+      } catch (error) {
+        return {
+          status: 400 as const,
+          failure: {
+            code: "invalid_provider",
+            message: error instanceof Error ? error.message : String(error),
+          },
+        };
+      }
+    });
+    if (!("payload" in result)) return jsonResponse(result.status, result.failure);
+    return jsonResponse(200, presentProvisions(result.payload));
+  }
+  const provisionShare = path.match(/^\/api\/admin\/v1\/provisions\/providers\/([^/]+)\/share$/u);
+  if (provisionShare !== null && request.method === "POST") {
+    const body = provisionShareSchema.parse(await requestBody(request));
+    const providerId = decodeURIComponent(provisionShare[1]!);
+    const result = await mutateProvisionsRoot(provisionsRoot, (current) => {
+      const existing = current.providers.find((provider) => provider.providerId === providerId);
+      if (existing === undefined) {
+        return {
+          status: 404 as const,
+          failure: {
+            code: "provider_not_found",
+            message: `Provider provision ${providerId} not found.`,
+          },
+        };
+      }
+      const unknownShared = body.models.find((model) => !existing.models.includes(model));
+      if (unknownShared !== undefined) {
+        return {
+          status: 400 as const,
+          failure: {
+            code: "shared_model_not_registered",
+            message: `Shared model ${unknownShared} is not registered on this provider.`,
+          },
+        };
+      }
+      try {
+        return {
+          status: 200 as const,
+          payload: withProviderProvision(current, {
+            ...existing,
+            sharedModels: body.models,
+          }),
+        };
+      } catch (error) {
+        return {
+          status: 400 as const,
+          failure: {
+            code: "invalid_provider",
+            message: error instanceof Error ? error.message : String(error),
+          },
+        };
+      }
+    });
+    if (!("payload" in result)) return jsonResponse(result.status, result.failure);
+    return jsonResponse(200, presentProvisions(result.payload));
   }
   if (request.method === "POST" && path === "/api/admin/v1/provisions/channels") {
     const body = provisionChannelSchema.parse(await requestBody(request));
-    const current = readProvisionsRoot(provisionsRoot);
-    const existing = current.channels.find((channel) => channel.key === body.key);
-    const clientSecret = body.clientSecret ?? "";
-    if (clientSecret === "" && existing === undefined) {
-      return jsonResponse(400, {
-        code: "missing_client_secret",
-        message: "A new channel provision requires a client secret.",
-      });
-    }
-    return jsonResponse(200, presentProvisions(writeProvisionsRoot(provisionsRoot, withChannelProvision(current, {
-      key: body.key,
-      displayName: body.displayName,
-      clientId: body.clientId,
-      robotCode: body.robotCode,
-      clientSecret: clientSecret === "" ? existing!.clientSecret : clientSecret,
-    }))));
+    const result = await mutateProvisionsRoot(provisionsRoot, (current) => {
+      const existing = current.channels.find((channel) => channel.key === body.key);
+      const clientSecret = body.clientSecret ?? "";
+      if (clientSecret === "" && existing === undefined) {
+        return {
+          status: 400 as const,
+          failure: {
+            code: "missing_client_secret",
+            message: "A new channel provision requires a client secret.",
+          },
+        };
+      }
+      try {
+        return {
+          status: 200 as const,
+          payload: withChannelProvision(current, {
+            key: body.key,
+            displayName: body.displayName,
+            clientId: body.clientId,
+            robotCode: body.robotCode,
+            clientSecret: clientSecret === "" ? existing!.clientSecret : clientSecret,
+          }),
+        };
+      } catch (error) {
+        return {
+          status: 400 as const,
+          failure: {
+            code: "invalid_channel",
+            message: error instanceof Error ? error.message : String(error),
+          },
+        };
+      }
+    });
+    if (!("payload" in result)) return jsonResponse(result.status, result.failure);
+    return jsonResponse(200, presentProvisions(result.payload));
   }
   const provisionProviderDelete = path.match(/^\/api\/admin\/v1\/provisions\/providers\/([^/]+)\/delete$/u);
   if (provisionProviderDelete !== null && request.method === "POST") {
-    return jsonResponse(200, presentProvisions(writeProvisionsRoot(provisionsRoot, withoutProviderProvision(readProvisionsRoot(provisionsRoot), decodeURIComponent(provisionProviderDelete[1]!)))));
+    const providerId = decodeURIComponent(provisionProviderDelete[1]!);
+    const result = await mutateProvisionsRoot(provisionsRoot, (current) => ({
+      status: 200 as const,
+      payload: withoutProviderProvision(current, providerId),
+    }));
+    if (!("payload" in result)) return jsonResponse(result.status, result.failure);
+    return jsonResponse(200, presentProvisions(result.payload));
   }
   const provisionChannelDelete = path.match(/^\/api\/admin\/v1\/provisions\/channels\/([^/]+)\/delete$/u);
   if (provisionChannelDelete !== null && request.method === "POST") {
-    return jsonResponse(200, presentProvisions(writeProvisionsRoot(provisionsRoot, withoutChannelProvision(readProvisionsRoot(provisionsRoot), decodeURIComponent(provisionChannelDelete[1]!)))));
+    const key = decodeURIComponent(provisionChannelDelete[1]!);
+    const result = await mutateProvisionsRoot(provisionsRoot, (current) => ({
+      status: 200 as const,
+      payload: withoutChannelProvision(current, key),
+    }));
+    if (!("payload" in result)) return jsonResponse(result.status, result.failure);
+    return jsonResponse(200, presentProvisions(result.payload));
   }
   if (request.method === "GET" && path === "/api/admin/v1/knowloom/status") {
     return jsonResponse(200, await admin.knowloomStatus());
@@ -700,16 +819,68 @@ async function routeRequest(
     const kbPath = url.searchParams.get("kbPath") ?? "";
     return jsonResponse(200, admin.knowloomKbReleases(kbPath));
   }
+  const sharedProviderIds = (): Set<string> | null => {
+    if (accountWorker !== true) return new Set();
+    try {
+      return new Set(readSharedProvisionsRoot(provisionsRoot).providers.map((provider) => provider.providerId));
+    } catch {
+      // Fail closed: an unreadable tenant provisions file must not unmask
+      // platform endpoints, so every provider is treated as shared.
+      return null;
+    }
+  };
+  const sharedModelProvider = async (modelId: string): Promise<string | null> => {
+    const shared = sharedProviderIds();
+    if (shared !== null && shared.size === 0) return null;
+    const config = await admin.modelConfig();
+    const catalog = config.catalog;
+    if (typeof catalog !== "object" || catalog === null) return null;
+    const entry = (catalog as Record<string, unknown>)[modelId];
+    if (typeof entry !== "object" || entry === null) return null;
+    const provider = (entry as Record<string, unknown>).provider;
+    if (typeof provider !== "string") return null;
+    return shared === null || shared.has(provider) ? provider : null;
+  };
+  const sharedManaged = (id: string): { code: string; message: string } | null => {
+    const shared = sharedProviderIds();
+    if (shared !== null && !shared.has(id)) return null;
+    return {
+      code: "shared_provider_managed_by_platform",
+      message: "This provider is shared from the platform; its endpoint and credentials are managed there.",
+    };
+  };
   if (request.method === "GET" && path === "/api/admin/v1/models") {
-    return jsonResponse(200, await admin.modelConfig());
+    const config = structuredClone(await admin.modelConfig());
+    const shared = sharedProviderIds();
+    const isShared = (id: string): boolean => shared === null || shared.has(id);
+    const providers = config.providers;
+    if (typeof providers === "object" && providers !== null) {
+      const records = providers as Record<string, unknown>;
+      for (const [id, entry] of Object.entries(records)) {
+        if (!isShared(id) || typeof entry !== "object" || entry === null) continue;
+        records[id] = maskSharedProviderEntry(entry as Record<string, unknown>);
+      }
+    }
+    const catalog = config.catalog;
+    if (typeof catalog === "object" && catalog !== null) {
+      for (const entry of Object.values(catalog as Record<string, unknown>)) {
+        if (typeof entry !== "object" || entry === null) continue;
+        const record = entry as Record<string, unknown>;
+        if (typeof record.provider === "string" && isShared(record.provider)) record.shared = true;
+      }
+    }
+    return jsonResponse(200, config);
   }
   const providerRoute = path.match(
     /^\/api\/admin\/v1\/models\/providers\/([^/]+)$/u,
   );
   if (providerRoute !== null && request.method === "PUT") {
+    const providerId = decodeURIComponent(providerRoute[1]!);
+    const managed = sharedManaged(providerId);
+    if (managed !== null) return jsonResponse(403, managed);
     const body = providerUpsertSchema.parse(await requestBody(request));
     return jsonResponse(200, await admin.upsertModelProvider({
-      providerId: decodeURIComponent(providerRoute[1]!),
+      providerId,
       ...body,
     }));
   }
@@ -718,6 +889,8 @@ async function routeRequest(
   );
   if (providerAction !== null && request.method === "POST") {
     const providerId = decodeURIComponent(providerAction[1]!);
+    const managed = sharedManaged(providerId);
+    if (managed !== null) return jsonResponse(403, managed);
     if (providerAction[2] === "delete") {
       z.object({}).strict().parse(await requestBody(request));
       return jsonResponse(200, await admin.deleteModelProvider(providerId));
@@ -735,12 +908,17 @@ async function routeRequest(
   if (modelAction !== null && request.method === "POST") {
     z.object({}).strict().parse(await requestBody(request));
     const modelId = decodeURIComponent(modelAction[1]!);
-    return jsonResponse(
-      200,
-      modelAction[2] === "delete"
-        ? await admin.deleteModel(modelId)
-        : await admin.testModel(modelId),
-    );
+    if (modelAction[2] === "delete") {
+      const provider = await sharedModelProvider(modelId);
+      if (provider !== null) {
+        return jsonResponse(403, {
+          code: "shared_provider_managed_by_platform",
+          message: "This model comes from a platform-shared provider and cannot be removed here.",
+        });
+      }
+      return jsonResponse(200, await admin.deleteModel(modelId));
+    }
+    return jsonResponse(200, await admin.testModel(modelId));
   }
   const modelRoute = path.match(/^\/api\/admin\/v1\/models\/([^/]+)$/u);
   if (
@@ -749,8 +927,18 @@ async function routeRequest(
     request.method === "PUT"
   ) {
     const body = modelUpsertSchema.parse(await requestBody(request));
+    const managed = sharedManaged(body.providerId);
+    if (managed !== null) return jsonResponse(403, managed);
+    const modelId = decodeURIComponent(modelRoute[1]!);
+    const provider = await sharedModelProvider(modelId);
+    if (provider !== null) {
+      return jsonResponse(403, {
+        code: "shared_provider_managed_by_platform",
+        message: "This model comes from a platform-shared provider and cannot be edited here.",
+      });
+    }
     return jsonResponse(200, await admin.upsertModel({
-      modelId: decodeURIComponent(modelRoute[1]!),
+      modelId,
       providerId: body.providerId,
       upstreamModel: body.upstreamModel,
       label: body.label,
@@ -1033,6 +1221,17 @@ function textResponse(body: string, contentType: string): Response {
     status: 200,
     headers: { ...SECURITY_HEADERS, "content-type": contentType },
   });
+}
+
+const SHARED_PROVIDER_ENTRY_ALLOWLIST = /^(label|api_format|credential_status|models|capabilities)$/u;
+
+function maskSharedProviderEntry(entry: Record<string, unknown>): Record<string, unknown> {
+  const masked: Record<string, unknown> = { shared: true, base_url: "" };
+  for (const [name, value] of Object.entries(entry)) {
+    if (!SHARED_PROVIDER_ENTRY_ALLOWLIST.test(name)) continue;
+    masked[name] = value;
+  }
+  return masked;
 }
 
 function jsonResponse(status: number, body: unknown): Response {

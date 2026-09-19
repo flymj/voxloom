@@ -3,7 +3,7 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { startLlmProxy } from "../src/admin/llm-proxy.ts";
+import { startLlmProxy, revokeLlmProxyToken } from "../src/admin/llm-proxy.ts";
 import { readProvisionsRoot, withProviderProvision, writeProvisionsRoot } from "../src/config/provisions.ts";
 
 const roots: string[] = [];
@@ -43,6 +43,7 @@ test("proxy swaps account tokens for the platform key and hides upstream details
     apiKey: "sk-platform",
     apiFormat: "openai",
     models: ["gpt-4o"],
+    sharedModels: ["gpt-4o"],
   }));
   const proxy = await startLlmProxy(root);
   servers.push(proxy);
@@ -97,7 +98,8 @@ test("anthropic providers receive x-api-key instead of a bearer header", async (
     baseUrl: `http://${upstream.hostname}:${upstream.port}`,
     apiKey: "sk-ant",
     apiFormat: "anthropic",
-    models: [],
+    models: ["claude-sonnet"],
+    sharedModels: ["claude-sonnet"],
   }));
   const proxy = await startLlmProxy(root);
   servers.push(proxy);
@@ -105,9 +107,66 @@ test("anthropic providers receive x-api-key instead of a bearer header", async (
   const response = await fetch(`${proxy.url}/p/claude/messages`, {
     method: "POST",
     headers: { "x-api-key": token, "content-type": "application/json" },
-    body: "{}",
+    body: JSON.stringify({ model: "claude-sonnet" }),
   });
   expect(response.status).toBe(200);
   expect(seen).toEqual([null]);
   expect(keys).toEqual(["sk-ant"]);
+});
+
+test("revoking a token invalidates the live proxy immediately", async () => {
+  const root = fixture();
+  const proxy = await startLlmProxy(root);
+  servers.push(proxy);
+  const token = proxy.issueToken("tenant");
+  revokeLlmProxyToken(root, "tenant");
+  const denied = await fetch(`${proxy.url}/p/shared/chat/completions`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({ model: "gpt-4o", messages: [] }),
+  });
+  expect(denied.status).toBe(401);
+});
+
+test("re-issued tokens after revocation are fresh instead of resurrected", async () => {
+  const root = fixture();
+  const proxy = await startLlmProxy(root);
+  servers.push(proxy);
+  const first = proxy.issueToken("tenant");
+  proxy.revokeToken("tenant");
+  const second = proxy.issueToken("tenant");
+  expect(second).not.toBe(first);
+});
+
+test("proxy refuses models the platform did not share", async () => {
+  const root = fixture();
+  const seen: string[] = [];
+  const upstream = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      seen.push(new URL(request.url).pathname);
+      return Response.json({ ok: true });
+    },
+  });
+  servers.push(upstream);
+  writeProvisionsRoot(root, withProviderProvision(readProvisionsRoot(root), {
+    providerId: "shared",
+    label: "Shared",
+    baseUrl: `http://${upstream.hostname}:${upstream.port}/v1`,
+    apiKey: "sk-platform",
+    apiFormat: "openai",
+    models: ["gpt-4o", "gpt-4o-mini"],
+    sharedModels: ["gpt-4o"],
+  }));
+  const proxy = await startLlmProxy(root);
+  servers.push(proxy);
+  const token = proxy.issueToken("alice");
+  const response = await fetch(`${proxy.url}/p/shared/chat/completions`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({ model: "gpt-4o-mini", messages: [] }),
+  });
+  expect(response.status).toBe(403);
+  expect(seen).toEqual([]);
 });

@@ -3,13 +3,14 @@ import { mkdirSync } from "node:fs";
 import { serveApp, waitForShutdownSignal } from "./app.ts";
 import { resolvePaths, setActiveDataDir, type VoxLoomPaths } from "./config/paths.ts";
 import {
+  mutateProvisionsRoot,
   presentProvisions,
   readProvisionsRoot,
   withChannelProvision,
   withProviderProvision,
   withoutChannelProvision,
   withoutProviderProvision,
-  writeProvisionsRoot,
+  type VoxLoomProvisions,
 } from "./config/provisions.ts";
 import type {
   AgentCapability,
@@ -87,6 +88,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] model list|upsert|delete|test [options] [--json]
   voxloom [--data-dir PATH] provisions list [--json]
   voxloom [--data-dir PATH] provisions add-provider --provider ID --label TEXT --base-url URL --api-key KEY [--format openai|openai-responses|anthropic] [--models ID,ID] [--json]
+  voxloom [--data-dir PATH] provisions share --provider ID [--models ID,ID] [--json]
   voxloom [--data-dir PATH] provisions remove-provider --provider ID [--json]
   voxloom [--data-dir PATH] provisions add-channel --key KEY --name NAME --client-id ID --robot-code CODE [--json]
   voxloom [--data-dir PATH] provisions remove-channel --key KEY [--json]
@@ -1371,26 +1373,41 @@ async function provisionsCommand(
     if (format !== "openai" && format !== "openai-responses" && format !== "anthropic") {
       throw new Error("--format must be openai, openai-responses, or anthropic");
     }
-    const payload = withProviderProvision(readProvisionsRoot(paths.root), {
+    const models = (options.values.get("--models") ?? "")
+      .split(",")
+      .map((model) => model.trim())
+      .filter((model) => model !== "");
+    const payload = await mutateProvisions(paths, (current) => withProviderProvision(current, {
       providerId: required(options, "--provider"),
       label: required(options, "--label"),
       baseUrl: required(options, "--base-url"),
       apiKey: required(options, "--api-key"),
       apiFormat: format,
-      models: (options.values.get("--models") ?? "")
-        .split(",")
-        .map((model) => model.trim())
-        .filter((model) => model !== ""),
-    });
-    return success(presentProvisions(writeProvisionsRoot(paths.root, payload)), json);
+      models,
+    }));
+    return success(presentProvisions(payload), json);
   }
   if (action === "remove-provider") {
     const options = parseOptions(args.slice(1), ["--provider"]);
-    const payload = withoutProviderProvision(
-      readProvisionsRoot(paths.root),
+    const payload = await mutateProvisions(paths, (current) => withoutProviderProvision(
+      current,
       required(options, "--provider"),
-    );
-    return success(presentProvisions(writeProvisionsRoot(paths.root, payload)), json);
+    ));
+    return success(presentProvisions(payload), json);
+  }
+  if (action === "share") {
+    const options = parseOptions(args.slice(1), ["--provider", "--models"]);
+    const providerId = required(options, "--provider");
+    const sharedModels = (options.values.get("--models") ?? "")
+      .split(",")
+      .map((model) => model.trim())
+      .filter((model) => model !== "");
+    const payload = await mutateProvisions(paths, (current) => {
+      const existing = current.providers.find((provider) => provider.providerId === providerId);
+      if (existing === undefined) throw new Error(`provider provision ${providerId} not found`);
+      return withProviderProvision(current, { ...existing, sharedModels });
+    });
+    return success(presentProvisions(payload), json);
   }
   if (action === "add-channel") {
     const options = parseOptions(args.slice(1), [
@@ -1400,24 +1417,36 @@ async function provisionsCommand(
       "--robot-code",
     ]);
     const secret = await channelSecretInput("dingtalk", knownSecrets);
-    const payload = withChannelProvision(readProvisionsRoot(paths.root), {
+    const payload = await mutateProvisions(paths, (current) => withChannelProvision(current, {
       key: required(options, "--key"),
       displayName: required(options, "--name"),
       clientId: required(options, "--client-id"),
       robotCode: required(options, "--robot-code"),
       clientSecret: secret,
-    });
-    return success(presentProvisions(writeProvisionsRoot(paths.root, payload)), json);
+    }));
+    return success(presentProvisions(payload), json);
   }
   if (action === "remove-channel") {
     const options = parseOptions(args.slice(1), ["--key"]);
-    const payload = withoutChannelProvision(
-      readProvisionsRoot(paths.root),
+    const payload = await mutateProvisions(paths, (current) => withoutChannelProvision(
+      current,
       required(options, "--key"),
-    );
-    return success(presentProvisions(writeProvisionsRoot(paths.root, payload)), json);
+    ));
+    return success(presentProvisions(payload), json);
   }
   throw new Error("unknown provisions command");
+}
+
+async function mutateProvisions(
+  paths: VoxLoomPaths,
+  mutate: (current: VoxLoomProvisions) => VoxLoomProvisions,
+): Promise<VoxLoomProvisions> {
+  const result = await mutateProvisionsRoot(paths.root, (current) => ({
+    status: 200 as const,
+    payload: mutate(current),
+  }));
+  if (!("payload" in result)) throw new Error("provisions mutation failed");
+  return result.payload;
 }
 
 async function providerCommand(

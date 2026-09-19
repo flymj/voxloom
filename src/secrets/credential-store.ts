@@ -107,22 +107,38 @@ export class CredentialStore {
       const document = this.read();
       const generation = (document.values[normalizedRef]?.generation ?? 0) + 1;
       document.values[normalizedRef] = { value: normalizedSecret, generation };
-
-      const temporaryPath = `${this.path}.${process.pid}.${crypto.randomUUID()}.tmp`;
-      try {
-        writeFileSync(temporaryPath, JSON.stringify(document), {
-          encoding: "utf8",
-          mode: 0o600,
-        });
-        chmodSync(temporaryPath, 0o600);
-        renameSync(temporaryPath, this.path);
-        chmodSync(this.path, 0o600);
-      } catch (error) {
-        if (existsSync(temporaryPath)) unlinkSync(temporaryPath);
-        throw error;
-      }
+      this.writeDocument(document);
       return generation;
     });
+  }
+
+  deleteDingTalkSecret(ref: string): void {
+    const normalizedRef = ref.trim();
+    if (!normalizedRef || normalizedRef.length > 512) {
+      throw new Error("credential reference is invalid");
+    }
+    withCredentialLock(this.path, () => {
+      const document = this.read();
+      if (!(normalizedRef in document.values)) return;
+      delete document.values[normalizedRef];
+      this.writeDocument(document);
+    });
+  }
+
+  private writeDocument(document: CredentialDocument): void {
+    const temporaryPath = `${this.path}.${process.pid}.${crypto.randomUUID()}.tmp`;
+    try {
+      writeFileSync(temporaryPath, JSON.stringify(document), {
+        encoding: "utf8",
+        mode: 0o600,
+      });
+      chmodSync(temporaryPath, 0o600);
+      renameSync(temporaryPath, this.path);
+      chmodSync(this.path, 0o600);
+    } catch (error) {
+      if (existsSync(temporaryPath)) unlinkSync(temporaryPath);
+      throw error;
+    }
   }
 
   getDingTalkSecret(ref: string): CredentialValue {

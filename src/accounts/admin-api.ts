@@ -8,7 +8,11 @@ const invitationSchema = z.object({
 }).strict();
 const emptySchema = z.object({}).strict();
 
-export async function handleAccountAdminRequest(request: Request, registry: Registry): Promise<Response | null> {
+export async function handleAccountAdminRequest(
+  request: Request,
+  registry: Registry,
+  options: { onAccountDisabled?: (userId: string) => void } = {},
+): Promise<Response | null> {
   const path = new URL(request.url).pathname;
   if (!/^\/api\/admin\/v1\/(users|invitations)(?:\/|$)/u.test(path)) return null;
   try {
@@ -44,6 +48,7 @@ export async function handleAccountAdminRequest(request: Request, registry: Regi
         return accountJson(200, { reset: true });
       }
       emptySchema.parse(body);
+      if (action === "disable") options.onAccountDisabled?.(userId);
       accounts.setUserEnabled(userId, action === "enable");
       return accountJson(200, accounts.getUser(userId));
     }

@@ -194,3 +194,67 @@ test("full-capability agents and channels are independent and foreign IDs cannot
     expect((await f.call(f.alice, path)).status).toBe(200);
   }
 });
+
+test("platform-shared providers are visible and usable in account consoles but read-only and endpoint-masked", async () => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "voxloom-shared-console-"));
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const paths = resolvePaths(root);
+  writeFileSync(join(root, "provisions.json"), JSON.stringify({
+    schemaVersion: 1,
+    revision: 1,
+    channels: [],
+    providers: [{
+      providerId: "platform",
+      label: "Platform",
+      apiFormat: "openai",
+      models: ["gpt-4o"],
+    }],
+  }));
+  const leaf = await startAdminConsole({
+    paths,
+    port: 0,
+    accountWorker: true,
+    token: "leaf-console-token",
+    runtimeConfig: async (method) => method === "runtime.config.get"
+      ? {
+        config: {
+          providers: {
+            platform: { label: "Platform", base_url: "http://127.0.0.1:9/p/platform" },
+            own: { label: "Own", base_url: "https://own.invalid/v1" },
+          },
+          catalog: {
+            "platform.gpt-4o": { provider: "platform", model: "gpt-4o" },
+            "own:model": { provider: "own", model: "model" },
+          },
+        },
+      }
+      : { ok: true },
+  });
+  cleanups.push(() => leaf.stop());
+  const call = (path: string, method = "GET", body?: unknown) => fetch(`${leaf.origin}/api/admin/v1${path}`, {
+    method,
+    headers: { authorization: "Bearer leaf-console-token", origin: leaf.origin, "content-type": "application/json" },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  const models = await (await call("/models")).json() as {
+    providers: Record<string, { base_url?: string; shared?: boolean }>;
+    catalog: Record<string, { shared?: boolean }>;
+  };
+  expect(models.providers.platform).toMatchObject({ base_url: "", shared: true });
+  expect(models.providers.own!).toMatchObject({ base_url: "https://own.invalid/v1" });
+  expect(models.providers.own!.shared).toBeUndefined();
+  expect(models.catalog["platform.gpt-4o"]).toMatchObject({ shared: true });
+  expect(models.catalog["own:model"]!.shared).toBeUndefined();
+  expect(JSON.stringify(models)).not.toContain("127.0.0.1:9");
+  const providerWrite = await call("/models/providers/platform", "PUT", {
+    label: "Hijack", baseUrl: "https://evil.invalid/v1", apiKey: "stolen", apiFormat: "openai",
+  });
+  expect(providerWrite.status).toBe(403);
+  expect(await providerWrite.json()).toMatchObject({ code: "shared_provider_managed_by_platform" });
+  const modelWrite = await call("/models/platform.gpt-4o", "PUT", { providerId: "platform", upstreamModel: "gpt-4o", label: "Hijack" });
+  expect(modelWrite.status).toBe(403);
+  const modelDelete = await call("/models/platform.gpt-4o/delete", "POST", {});
+  expect(modelDelete.status).toBe(403);
+  expect((await call("/models/providers/platform/delete", "POST", {})).status).toBe(403);
+  expect((await call("/models/own:model/delete", "POST", {})).status).toBe(200);
+});

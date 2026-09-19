@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 import {
   entryDigest,
@@ -30,6 +30,11 @@ export interface ProvisionApplyReport {
 
 type Connection = ReturnType<Registry["listConnections"]>[number];
 
+interface RuntimeSnapshot {
+  providers: Record<string, unknown>;
+  catalog: Record<string, unknown>;
+}
+
 function emptyState(digest: string): ProvisionsState {
   return { digest, appliedAt: "", errors: [], providers: {}, channels: {} };
 }
@@ -54,12 +59,23 @@ export async function applyTenantProvisions(options: {
   const errors: string[] = [];
   const providers: ProvisionsState["providers"] = {};
   const channels: ProvisionsState["channels"] = {};
+  let snapshot: RuntimeSnapshot | null | undefined;
+  const runtimeSnapshot = async (): Promise<RuntimeSnapshot | null> => {
+    if (snapshot !== undefined) return snapshot;
+    snapshot = await readRuntimeSnapshot(options.runtimeConfig);
+    return snapshot;
+  };
 
   for (const provision of payload.providers) {
     const entry = entryDigest(provision);
     const known = state.providers[provision.providerId];
     if (known?.digest === entry) {
       providers[provision.providerId] = known;
+      for (const modelId of known.models) {
+        for (const legacy of legacySharedModelIds(provision.providerId, modelId)) {
+          await deleteModelBestEffort(options, legacy);
+        }
+      }
       continue;
     }
     if (proxy === null) {
@@ -67,15 +83,37 @@ export async function applyTenantProvisions(options: {
       errors.push(`provider ${provision.providerId}: platform LLM proxy endpoint missing`);
       continue;
     }
+    const current = await runtimeSnapshot();
+    if (current === null) {
+      if (known !== undefined) providers[provision.providerId] = known;
+      errors.push(`provider ${provision.providerId}: account model config unavailable; skipped to avoid clobbering account-owned entries`);
+      continue;
+    }
+    const managed = known !== undefined;
+    const proxyBase = `${proxy.url.replace(/\/+$/u, "")}/p/${provision.providerId}`;
+    const existingProvider = Object.prototype.hasOwnProperty.call(current.providers, provision.providerId)
+      ? current.providers[provision.providerId]
+      : undefined;
+    const proxyOwned = typeof existingProvider === "object" && existingProvider !== null &&
+      (existingProvider as Record<string, unknown>).base_url === proxyBase;
+    if (!managed && existingProvider !== undefined && !proxyOwned) {
+      errors.push(`provider ${provision.providerId}: collides with an account-owned provider; skipped`);
+      continue;
+    }
     try {
       await options.runtimeConfig("runtime.config.upsert_provider", {
         provider_id: provision.providerId,
         label: provision.label,
-        base_url: `${proxy.url.replace(/\/+$/u, "")}/p/${provision.providerId}`,
+        base_url: proxyBase,
         api_key: proxy.token,
         api_format: provision.apiFormat,
       });
-      await syncProvisionModels(options, provision, known?.models ?? []);
+      const modelErrors = await syncProvisionModels(options, provision, known?.models ?? [], managed, current);
+      if (modelErrors.length > 0) {
+        errors.push(...modelErrors);
+        if (known !== undefined) providers[provision.providerId] = known;
+        continue;
+      }
       providers[provision.providerId] = { digest: entry, models: [...provision.models] };
       applied.push(`provider:${provision.providerId}`);
     } catch (error) {
@@ -87,9 +125,10 @@ export async function applyTenantProvisions(options: {
     if (payload.providers.some((item) => item.providerId === providerId)) continue;
     try {
       for (const modelId of state.providers[providerId]?.models ?? []) {
-        await options.runtimeConfig("runtime.config.delete_model", {
-          model_id: sharedModelId(providerId, modelId),
-        });
+        await deleteModelBestEffort(options, sharedModelId(providerId, modelId));
+        for (const legacy of legacySharedModelIds(providerId, modelId)) {
+          await deleteModelBestEffort(options, legacy);
+        }
       }
       await options.runtimeConfig("runtime.config.delete_provider", {
         provider_id: providerId,
@@ -105,23 +144,49 @@ export async function applyTenantProvisions(options: {
   for (const provision of payload.channels) {
     const entry = entryDigest(provision);
     const known = state.channels[provision.key];
-    const current = connections.find((connection) =>
-      connection.connectionId === known?.connectionId ||
-      (connection.provider === "dingtalk" && connection.clientId === provision.clientId)
-    ) ?? null;
-    if (current !== null && known?.digest === entry) {
-      channels[provision.key] = { digest: entry, connectionId: current.connectionId };
+    const current = connections.find((connection) => connection.connectionId === known?.connectionId) ?? null;
+    if (current !== null && known?.digest === entry && !known.retired) {
+      channels[provision.key] = { digest: entry, connectionId: current.connectionId, retired: false };
       continue;
     }
+    if (current !== null && provision.clientId !== current.clientId) {
+      const clash = connections.find((connection) =>
+        connection.connectionId !== current.connectionId &&
+        connection.provider === "dingtalk" &&
+        connection.clientId === provision.clientId) ?? null;
+      if (clash !== null) {
+        if (known !== undefined) channels[provision.key] = known;
+        errors.push(`channel ${provision.key}: client ID ${provision.clientId} is already used by connection ${clash.connectionId}; skipped`);
+        continue;
+      }
+    }
+    let target = current;
+    if (target === null) {
+      const clash = connections.find((connection) =>
+        connection.provider === "dingtalk" && connection.clientId === provision.clientId) ?? null;
+      if (clash !== null && !clash.enabled) {
+        target = clash;
+      } else if (clash !== null) {
+        if (known !== undefined) channels[provision.key] = known;
+        errors.push(`channel ${provision.key}: client ID ${provision.clientId} is already used by account connection ${clash.connectionId}; skipped`);
+        continue;
+      }
+    }
     try {
-      const connection = current === null
+      let connection = target === null
         ? createProvisionedConnection(options, provision)
-        : updateProvisionedConnection(options, current, provision);
-      channels[provision.key] = { digest: entry, connectionId: connection.connectionId };
+        : updateProvisionedConnection(options, target, provision);
+      if (!connection.enabled) {
+        connection = options.registry.setConnectionEnabled(connection.connectionId, true, connection.revision);
+      }
+      if (known !== undefined && known.connectionId !== connection.connectionId) {
+        try { options.credentials.deleteDingTalkSecret(`dingtalk/${known.connectionId}`); } catch { /* best effort */ }
+      }
+      channels[provision.key] = { digest: entry, connectionId: connection.connectionId, retired: false };
       applied.push(`channel:${provision.key}`);
     } catch (error) {
       errors.push(`channel ${provision.key}: ${message(error)}`);
-      if (current !== null && known !== undefined) {
+      if (target !== null && known !== undefined) {
         channels[provision.key] = known;
       }
     }
@@ -130,15 +195,28 @@ export async function applyTenantProvisions(options: {
     if (payload.channels.some((item) => item.key === key)) continue;
     const connection = connections.find((item) => item.connectionId === known.connectionId);
     if (connection === undefined) {
+      try {
+        options.credentials.deleteDingTalkSecret(`dingtalk/${known.connectionId}`);
+      } catch {
+        // Orphan secret pruning must not fail the sync.
+      }
       applied.push(`channel:${key} removed`);
       continue;
     }
-    if (!connection.enabled) {
-      applied.push(`channel:${key} removed`);
+    if (!connection.enabled && known.retired) {
+      channels[key] = known;
       continue;
     }
     try {
-      options.registry.setConnectionEnabled(connection.connectionId, false, connection.revision);
+      if (connection.enabled) {
+        options.registry.setConnectionEnabled(connection.connectionId, false, connection.revision);
+      }
+      try {
+        options.credentials.deleteDingTalkSecret(`dingtalk/${known.connectionId}`);
+      } catch {
+        // Retired secrets are re-minted on re-add; pruning must not fail sync.
+      }
+      channels[key] = { digest: known.digest, connectionId: known.connectionId, retired: true };
       applied.push(`channel:${key} disabled`);
     } catch (error) {
       channels[key] = known;
@@ -149,37 +227,105 @@ export async function applyTenantProvisions(options: {
   writeProvisionsStateRoot(options.root, {
     digest,
     appliedAt: new Date().toISOString(),
-    errors,
+    errors: errors.slice(0, 256),
     providers,
     channels,
   });
   return { digest, applied, errors };
 }
 
+const RUNTIME_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/;
+
+function sanitizeModelSegment(modelId: string): string {
+  return modelId
+    .replace(/[^a-zA-Z0-9_.:-]+/gu, "-")
+    .replace(/^[^a-zA-Z0-9]+/u, "");
+}
+
 function sharedModelId(providerId: string, modelId: string): string {
-  return `${providerId}/${modelId}`;
+  const sanitized = sanitizeModelSegment(modelId);
+  const direct = `${providerId}.${sanitized}`;
+  if (sanitized !== "" && direct.length <= 128 && RUNTIME_ID_RE.test(direct)) return direct;
+  const digest = createHash("sha256").update(modelId).digest("hex").slice(0, 32);
+  const safeProvider = sanitizeModelSegment(providerId) || "provider";
+  return `${safeProvider.slice(0, 95)}.${digest}`.slice(0, 128);
+}
+
+// Pre-rename applies registered `provider/model`; those rows orphaned by the
+// rename are best-effort pruned whenever a shared provider is re-synced.
+function legacySharedModelIds(providerId: string, modelId: string): string[] {
+  const current = sharedModelId(providerId, modelId);
+  const candidates = [`${providerId}/${modelId}`, `${providerId}/${sanitizeModelSegment(modelId)}`];
+  return [...new Set(candidates.filter((candidate) => candidate !== current && candidate.length <= 128))];
+}
+
+async function deleteModelBestEffort(
+  options: { runtimeConfig: ProvisionRuntimeConfig },
+  modelId: string,
+): Promise<void> {
+  try {
+    await options.runtimeConfig("runtime.config.delete_model", { model_id: modelId });
+  } catch {
+    // Legacy rows may already be gone; pruning must not fail the sync.
+  }
+}
+
+async function readRuntimeSnapshot(
+  runtimeConfig: ProvisionRuntimeConfig,
+): Promise<RuntimeSnapshot | null> {
+  try {
+    const result = await runtimeConfig("runtime.config.get");
+    const config = (result as { config?: unknown }).config;
+    if (typeof config !== "object" || config === null) return null;
+    const record = config as { providers?: unknown; catalog?: unknown };
+    const asRecord = (value: unknown): Record<string, unknown> =>
+      typeof value === "object" && value !== null ? value as Record<string, unknown> : {};
+    return { providers: asRecord(record.providers), catalog: asRecord(record.catalog) };
+  } catch {
+    return null;
+  }
 }
 
 async function syncProvisionModels(
   options: { runtimeConfig: ProvisionRuntimeConfig },
   provision: SharedProviderProvision,
   previous: readonly string[],
-): Promise<void> {
+  managed: boolean,
+  snapshot: RuntimeSnapshot,
+): Promise<string[]> {
+  const errors: string[] = [];
   for (const modelId of previous) {
     if (provision.models.includes(modelId)) continue;
-    await options.runtimeConfig("runtime.config.delete_model", {
-      model_id: sharedModelId(provision.providerId, modelId),
-    });
+    await deleteModelBestEffort(options, sharedModelId(provision.providerId, modelId));
+    for (const legacy of legacySharedModelIds(provision.providerId, modelId)) {
+      await deleteModelBestEffort(options, legacy);
+    }
   }
   for (const modelId of provision.models) {
+    const runtimeId = sharedModelId(provision.providerId, modelId);
+    const catalogEntry = Object.prototype.hasOwnProperty.call(snapshot.catalog, runtimeId)
+      ? snapshot.catalog[runtimeId]
+      : undefined;
+    const selfOwned = typeof catalogEntry === "object" && catalogEntry !== null &&
+      (catalogEntry as Record<string, unknown>).provider === provision.providerId;
+    if (!managed && catalogEntry !== undefined && !selfOwned) {
+      errors.push(`model ${runtimeId}: collides with an account-owned model; skipped`);
+      continue;
+    }
+    if (managed) {
+      for (const legacy of legacySharedModelIds(provision.providerId, modelId)) {
+        await deleteModelBestEffort(options, legacy);
+      }
+    }
     await options.runtimeConfig("runtime.config.upsert_model", {
-      model_id: sharedModelId(provision.providerId, modelId),
+      model_id: runtimeId,
       provider_id: provision.providerId,
       upstream_model: modelId,
       label: `${provision.label} ${modelId}`,
       capabilities: ["text_generation"],
     });
   }
+  return errors;
 }
 
 function proxyFromEnvironment(): ProvisionProxyEndpoint | null {
@@ -199,15 +345,20 @@ function createProvisionedConnection(
     secretRef,
     provision.clientSecret,
   );
-  return options.registry.createConnection({
-    connectionId,
-    provider: "dingtalk",
-    displayName: provision.displayName,
-    clientId: provision.clientId,
-    robotCode: provision.robotCode,
-    secretRef,
-    secretGeneration,
-  });
+  try {
+    return options.registry.createConnection({
+      connectionId,
+      provider: "dingtalk",
+      displayName: provision.displayName,
+      clientId: provision.clientId,
+      robotCode: provision.robotCode,
+      secretRef,
+      secretGeneration,
+    });
+  } catch (error) {
+    try { options.credentials.deleteDingTalkSecret(secretRef); } catch { /* best effort */ }
+    throw error;
+  }
 }
 
 function updateProvisionedConnection(
@@ -215,21 +366,35 @@ function updateProvisionedConnection(
   current: Connection,
   provision: { key: string; displayName: string; clientId: string; robotCode: string; clientSecret: string },
 ): Connection {
+  const previous = (() => {
+    try {
+      return options.credentials.getDingTalkSecret(current.secretRef);
+    } catch {
+      return null;
+    }
+  })();
   const secretGeneration = options.credentials.putDingTalkSecret(
     current.secretRef,
     provision.clientSecret,
   );
-  return options.registry.configureConnection(current.connectionId, {
-    defaultAgentId: current.defaultAgentId,
-    displayName: provision.displayName,
-    clientId: provision.clientId,
-    robotCode: provision.robotCode,
-    secretGeneration,
-    streamingCardTemplateId: current.streamingCardTemplateId,
-    codingCardTemplateId: current.codingCardTemplateId,
-    streamingCardContentKey: current.streamingCardContentKey,
-    reactionEmoji: current.reactionEmoji,
-  }, current.revision);
+  try {
+    return options.registry.configureConnection(current.connectionId, {
+      defaultAgentId: current.defaultAgentId,
+      displayName: provision.displayName,
+      clientId: provision.clientId,
+      robotCode: provision.robotCode,
+      secretGeneration,
+      streamingCardTemplateId: current.streamingCardTemplateId,
+      codingCardTemplateId: current.codingCardTemplateId,
+      streamingCardContentKey: current.streamingCardContentKey,
+      reactionEmoji: current.reactionEmoji,
+    }, current.revision);
+  } catch (error) {
+    if (previous !== null) {
+      try { options.credentials.putDingTalkSecret(current.secretRef, previous.value); } catch { /* best effort */ }
+    }
+    throw error;
+  }
 }
 
 function message(error: unknown): string {

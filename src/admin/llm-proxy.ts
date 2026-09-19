@@ -12,6 +12,7 @@ export const LLM_PROXY_ENVIRONMENT = Object.freeze({
 export interface LlmProxyHandle {
   readonly url: string;
   issueToken(userId: string): string;
+  revokeToken(userId: string): void;
   stop(): Promise<void>;
 }
 
@@ -69,27 +70,36 @@ function writeTokens(root: string, tokens: Record<string, string>): void {
   chmodSync(path, 0o600);
 }
 
-const HOP_BY_HOP = new Set([
-  "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
-  "te", "trailer", "transfer-encoding", "upgrade", "host", "content-length",
+// Tenants only ever need the completion entrypoints of their shared providers;
+// every other upstream route (files, fine-tunes, admin, ...) stays unreachable.
+const ALLOWED_ROUTES: Record<ProviderProvision["apiFormat"], string> = {
+  openai: "/chat/completions",
+  "openai-responses": "/responses",
+  anthropic: "/messages",
+};
+
+const FORWARDED_REQUEST_HEADERS = new Set(["content-type", "accept"]);
+const FORWARDED_RESPONSE_HEADERS = new Set([
+  "content-type", "retry-after", "x-request-id", "request-id",
 ]);
 
-function forwardHeaders(headers: Headers, upstreamKey: string | null, upstreamValue: string | null): Headers {
+function forwardHeaders(headers: Headers, upstreamKey: string, upstreamValue: string): Headers {
   const result = new Headers();
   for (const [name, value] of headers.entries()) {
-    if (HOP_BY_HOP.has(name)) continue;
-    if (name === "authorization" || name === "x-api-key" || name === "api-key") continue;
+    if (!FORWARDED_REQUEST_HEADERS.has(name)) continue;
     result.set(name, value);
   }
-  if (upstreamKey !== null && upstreamValue !== null) result.set(upstreamKey, upstreamValue);
+  result.set(upstreamKey, upstreamValue);
   return result;
 }
 
 export function startLlmProxy(root: string): LlmProxyHandle {
+  const previous = liveProxies.get(root);
+  if (previous !== undefined) void previous.stop();
   const secret = readSecret(root);
   const tokens = readTokens(root);
-  const derive = (userId: string) =>
-    createHmac("sha256", secret).update(`${PURPOSE}:${userId}`).digest("hex");
+  const mint = (userId: string) =>
+    createHmac("sha256", secret).update(`${PURPOSE}:${userId}:${randomBytes(16).toString("hex")}`).digest("hex");
 
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -113,6 +123,20 @@ export function startLlmProxy(root: string): LlmProxyHandle {
         return jsonError(500, "Platform provisions unavailable");
       }
       if (provider === undefined) return jsonError(404, `Unknown shared provider ${providerId}`);
+      const route = ALLOWED_ROUTES[provider.apiFormat];
+      if (request.method !== "POST" || suffix !== route) {
+        return jsonError(404, "Unknown proxy route");
+      }
+      const buffer = await request.arrayBuffer();
+      let requestedModel: unknown;
+      try {
+        requestedModel = (JSON.parse(Buffer.from(buffer).toString("utf8")) as { model?: unknown }).model;
+      } catch {
+        return jsonError(400, "Proxy request body must be JSON");
+      }
+      if (typeof requestedModel !== "string" || !provider.sharedModels.includes(requestedModel)) {
+        return jsonError(403, "Model is not shared through the platform proxy");
+      }
       const upstream = new URL(`${provider.baseUrl.replace(/\/+$/u, "")}${suffix}${url.search}`);
       if (upstream.protocol !== "https:" && upstream.protocol !== "http:") {
         return jsonError(502, "Unsupported upstream protocol");
@@ -123,21 +147,23 @@ export function startLlmProxy(root: string): LlmProxyHandle {
         anthropic ? "x-api-key" : "authorization",
         anthropic ? provider.apiKey : `Bearer ${provider.apiKey}`,
       );
-      const body = request.method === "GET" || request.method === "HEAD" ? undefined : await request.arrayBuffer();
       let response: Response;
       try {
         response = await fetch(upstream, {
           method: request.method,
           headers,
-          body,
+          body: buffer,
           redirect: "manual",
         });
       } catch {
         return jsonError(502, `Upstream ${providerId} unreachable`);
       }
+      if (response.status >= 300 && response.status < 400) {
+        return jsonError(502, `Upstream ${providerId} redirected`);
+      }
       const headersOut = new Headers();
       for (const [name, value] of response.headers.entries()) {
-        if (HOP_BY_HOP.has(name)) continue;
+        if (!FORWARDED_RESPONSE_HEADERS.has(name)) continue;
         headersOut.set(name, value);
       }
       return new Response(response.body, { status: response.status, statusText: response.statusText, headers: headersOut });
@@ -151,21 +177,60 @@ export function startLlmProxy(root: string): LlmProxyHandle {
   const handle: LlmProxyHandle = {
     url: `http://${server.hostname}:${server.port}`,
     issueToken(userId: string): string {
-      const token = tokens[userId] ?? derive(userId);
+      const token = tokens[userId] ?? mint(userId);
       if (tokens[userId] !== token) {
         tokens[userId] = token;
         writeTokens(root, tokens);
       }
       return token;
     },
-    stop: () => server.stop(true),
+    revokeToken(userId: string): void {
+      if (!(userId in tokens)) return;
+      delete tokens[userId];
+      writeTokens(root, tokens);
+    },
+    stop: async () => {
+      if (liveProxies.get(root) === handle) liveProxies.delete(root);
+      if (singleton === handle) {
+        singleton = null;
+        singletonRoot = null;
+      }
+      await server.stop(true);
+    },
   };
+  liveProxies.set(root, handle);
   return handle;
 }
 
 let singleton: LlmProxyHandle | null = null;
+let singletonRoot: string | null = null;
+const liveProxies = new Map<string, LlmProxyHandle>();
 
 export function ensureLlmProxy(root: string): LlmProxyHandle {
-  singleton ??= startLlmProxy(root);
+  if (singleton === null) {
+    singleton = startLlmProxy(root);
+    singletonRoot = root;
+  }
   return singleton;
+}
+
+/**
+ * Invalidate an account's proxy token, e.g. when the account is disabled.
+ * Reaches a proxy live in this process; otherwise the token file is the
+ * source of truth for the next start.
+ */
+export function revokeLlmProxyToken(root: string, userId: string): void {
+  const live = liveProxies.get(root);
+  if (live !== undefined) {
+    live.revokeToken(userId);
+    return;
+  }
+  if (singleton !== null && singletonRoot === root) {
+    singleton.revokeToken(userId);
+    return;
+  }
+  const tokens = readTokens(root);
+  if (!(userId in tokens)) return;
+  delete tokens[userId];
+  writeTokens(root, tokens);
 }

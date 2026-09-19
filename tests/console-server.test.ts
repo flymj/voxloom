@@ -9,6 +9,7 @@ import {
   CONSOLE_JS,
 } from "../src/admin/console-assets.ts";
 import { startAdminConsole } from "../src/admin/console-server.ts";
+import { startLlmProxy } from "../src/admin/llm-proxy.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { DynamicKnowledgeService } from "../src/knowledge/dynamic-service.ts";
 import { CredentialStore } from "../src/secrets/credential-store.ts";
@@ -1330,6 +1331,24 @@ test("operator provisions round-trip through the console without exposing stored
     providers: [{ providerId: "shared", apiKeyConfigured: true, models: ["self:model"] }],
   });
 
+  const shared = await fetch(`${console.origin}/api/admin/v1/provisions/providers/shared/share`, {
+    method: "POST",
+    headers: headers(console.origin),
+    body: JSON.stringify({ models: ["self:model"] }),
+  });
+  expect(shared.status).toBe(200);
+  expect(await shared.json()).toMatchObject({
+    revision: 3,
+    providers: [{ providerId: "shared", sharedModels: ["self:model"] }],
+  });
+  const unregistered = await fetch(`${console.origin}/api/admin/v1/provisions/providers/shared/share`, {
+    method: "POST",
+    headers: headers(console.origin),
+    body: JSON.stringify({ models: ["unknown:model"] }),
+  });
+  expect(unregistered.status).toBe(400);
+  expect(await unregistered.json()).toMatchObject({ code: "shared_model_not_registered" });
+
   const channel = await fetch(`${console.origin}/api/admin/v1/provisions/channels`, {
     method: "POST",
     headers: headers(console.origin),
@@ -1356,8 +1375,8 @@ test("operator provisions round-trip through the console without exposing stored
   });
   expect(listed.status).toBe(200);
   expect(await listed.json()).toMatchObject({
-    revision: 3,
-    providers: [{ providerId: "shared" }],
+    revision: 4,
+    providers: [{ providerId: "shared", sharedModels: ["self:model"] }],
     channels: [{ key: "team", clientSecretConfigured: true }],
   });
 
@@ -1367,6 +1386,60 @@ test("operator provisions round-trip through the console without exposing stored
     body: "{}",
   });
   expect(removed.status).toBe(200);
-  expect(await removed.json()).toMatchObject({ revision: 4, channels: [] });
+  expect(await removed.json()).toMatchObject({ revision: 5, channels: [] });
   expect(readFileSync(join(value.root, "provisions.json"), "utf8")).not.toContain("platform-channel-secret");
+});
+
+test("disabling an account revokes its live LLM proxy token", async () => {
+  const value = fixture();
+  const console = await startAdminConsole({
+    paths: value.paths,
+    hostname: "127.0.0.1",
+    port: 0,
+    token: "test-console-token",
+  });
+  stops.push(console.stop);
+  const proxy = startLlmProxy(value.paths.root);
+  stops.push(proxy.stop);
+
+  const invitation = await fetch(`${console.origin}/api/admin/v1/invitations`, {
+    method: "POST",
+    headers: headers(console.origin),
+    body: "{}",
+  });
+  expect(invitation.status).toBe(201);
+  const { code } = await invitation.json() as { code: string };
+  const registered = await fetch(`${console.origin}/api/auth/v1/register`, {
+    method: "POST",
+    headers: { origin: console.origin, "content-type": "application/json" },
+    body: JSON.stringify({
+      username: "alice",
+      password: "Alice-password-123",
+      invitationCode: code,
+    }),
+  });
+  expect(registered.status).toBe(201);
+  const { user } = await registered.json() as { user: { userId: string } };
+
+  const token = proxy.issueToken(user.userId);
+  const before = await fetch(`${proxy.url}/p/shared/chat/completions`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({ model: "gpt-4o", messages: [] }),
+  });
+  expect(before.status).not.toBe(401);
+
+  const disabled = await fetch(`${console.origin}/api/admin/v1/users/${user.userId}/disable`, {
+    method: "POST",
+    headers: headers(console.origin),
+    body: "{}",
+  });
+  expect(disabled.status).toBe(200);
+
+  const after = await fetch(`${proxy.url}/p/shared/chat/completions`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({ model: "gpt-4o", messages: [] }),
+  });
+  expect(after.status).toBe(401);
 });
