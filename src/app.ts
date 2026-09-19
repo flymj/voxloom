@@ -1,6 +1,7 @@
 import type { AcceptFeedback, ChannelHealth } from "./channels/contracts.ts";
 import { accessSync, constants, mkdirSync, realpathSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
+import { applyTenantProvisions } from "./accounts/provision-applier.ts";
 import { DingTalkAdapter } from "./channels/dingtalk/adapter.ts";
 import { FeishuAdapter } from "./channels/feishu/adapter.ts";
 import { PzoneAdapter } from "./channels/pzone/adapter.ts";
@@ -521,6 +522,14 @@ export class AppHost {
       };
       if (options.workbench?.autoCreate !== false) {
         ensureWorkbenchConnection(registry, credentials);
+      }
+      if (options.accountWorker === true) {
+        await applyTenantProvisions({
+          root: paths.root,
+          registry,
+          credentials,
+          runtimeConfig: (method, params) => runtime!.config(method, params ?? {}),
+        });
       }
       workbenchAdapter = new WorkbenchAdapter({
         ...adapterOptions,

@@ -2,6 +2,15 @@ import { mkdirSync } from "node:fs";
 
 import { serveApp, waitForShutdownSignal } from "./app.ts";
 import { resolvePaths, setActiveDataDir, type VoxLoomPaths } from "./config/paths.ts";
+import {
+  presentProvisions,
+  readProvisionsRoot,
+  withChannelProvision,
+  withProviderProvision,
+  withoutChannelProvision,
+  withoutProviderProvision,
+  writeProvisionsRoot,
+} from "./config/provisions.ts";
 import type {
   AgentCapability,
   AgentCreateInput,
@@ -76,6 +85,11 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] config show|set [--knowloom-mcp-url URL] [--max-concurrent-inbox N] [--json]
   voxloom [--data-dir PATH] provider list|upsert|delete|discover|import [options] [--json]
   voxloom [--data-dir PATH] model list|upsert|delete|test [options] [--json]
+  voxloom [--data-dir PATH] provisions list [--json]
+  voxloom [--data-dir PATH] provisions add-provider --provider ID --label TEXT --base-url URL --api-key KEY [--format openai|openai-responses|anthropic] [--models ID,ID] [--json]
+  voxloom [--data-dir PATH] provisions remove-provider --provider ID [--json]
+  voxloom [--data-dir PATH] provisions add-channel --key KEY --name NAME --client-id ID --robot-code CODE [--json]
+  voxloom [--data-dir PATH] provisions remove-channel --key KEY [--json]
   voxloom [--data-dir PATH] channel add --name NAME [--provider dingtalk|feishu|workbench|pzone] [--client-id ID] [--robot-code CODE] [--json]
   voxloom [--data-dir PATH] channel list|show|enable|disable|status [options] [--json]
   voxloom [--data-dir PATH] channel configure --connection ID [--name NAME] [--client-id ID] [--robot-code CODE] [--streaming-card-template-id ID] [--coding-card-template-id ID] [--streaming-card-content-key KEY] [--reaction-emoji EMOJI] --expected-revision N [--json]
@@ -1330,6 +1344,82 @@ async function configCommand(
   throw new Error("unknown config command");
 }
 
+async function provisionsCommand(
+  paths: VoxLoomPaths,
+  args: readonly string[],
+  json: boolean,
+  knownSecrets: string[],
+): Promise<CliResult> {
+  if (process.env.VOXLOOM_ACCOUNT_WORKER === "1") {
+    throw new Error("provisions are managed on the platform root, not inside account workers");
+  }
+  const action = args[0] ?? "";
+  if (action === "list") {
+    parseOptions(args.slice(1), []);
+    return success(presentProvisions(readProvisionsRoot(paths.root)), json);
+  }
+  if (action === "add-provider") {
+    const options = parseOptions(args.slice(1), [
+      "--provider",
+      "--label",
+      "--base-url",
+      "--api-key",
+      "--format",
+      "--models",
+    ]);
+    const format = options.values.get("--format") ?? "openai";
+    if (format !== "openai" && format !== "openai-responses" && format !== "anthropic") {
+      throw new Error("--format must be openai, openai-responses, or anthropic");
+    }
+    const payload = withProviderProvision(readProvisionsRoot(paths.root), {
+      providerId: required(options, "--provider"),
+      label: required(options, "--label"),
+      baseUrl: required(options, "--base-url"),
+      apiKey: required(options, "--api-key"),
+      apiFormat: format,
+      models: (options.values.get("--models") ?? "")
+        .split(",")
+        .map((model) => model.trim())
+        .filter((model) => model !== ""),
+    });
+    return success(presentProvisions(writeProvisionsRoot(paths.root, payload)), json);
+  }
+  if (action === "remove-provider") {
+    const options = parseOptions(args.slice(1), ["--provider"]);
+    const payload = withoutProviderProvision(
+      readProvisionsRoot(paths.root),
+      required(options, "--provider"),
+    );
+    return success(presentProvisions(writeProvisionsRoot(paths.root, payload)), json);
+  }
+  if (action === "add-channel") {
+    const options = parseOptions(args.slice(1), [
+      "--key",
+      "--name",
+      "--client-id",
+      "--robot-code",
+    ]);
+    const secret = await channelSecretInput("dingtalk", knownSecrets);
+    const payload = withChannelProvision(readProvisionsRoot(paths.root), {
+      key: required(options, "--key"),
+      displayName: required(options, "--name"),
+      clientId: required(options, "--client-id"),
+      robotCode: required(options, "--robot-code"),
+      clientSecret: secret,
+    });
+    return success(presentProvisions(writeProvisionsRoot(paths.root, payload)), json);
+  }
+  if (action === "remove-channel") {
+    const options = parseOptions(args.slice(1), ["--key"]);
+    const payload = withoutChannelProvision(
+      readProvisionsRoot(paths.root),
+      required(options, "--key"),
+    );
+    return success(presentProvisions(writeProvisionsRoot(paths.root, payload)), json);
+  }
+  throw new Error("unknown provisions command");
+}
+
 async function providerCommand(
   admin: AdminService,
   args: readonly string[],
@@ -2092,6 +2182,14 @@ export async function runCli(
         } finally {
           await runtime.close();
         }
+      }
+      if (command === "provisions") {
+        return await provisionsCommand(
+          invocation.paths,
+          args,
+          invocation.json,
+          knownSecrets,
+        );
       }
       if (command === "config") {
         return await configCommand(admin, args, invocation.json);

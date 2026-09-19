@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { ACCOUNT_INTEGRATION_ENVIRONMENT, accountIntegrationDigest } from "../config/account-integrations.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
+import { distributeProvisions, provisionsDigest, readProvisionsRoot } from "../config/provisions.ts";
+import { ensureLlmProxy, LLM_PROXY_ENVIRONMENT } from "../admin/llm-proxy.ts";
 import type { AccountStore } from "./store.ts";
 import {
   accountWorkerCommand,
@@ -65,6 +67,7 @@ interface Worker {
   stop: Promise<void> | null;
   readyAt: number | null;
   integrationDigest: string | null;
+  provisionsDigest: string | null;
   reconfiguring: boolean;
 }
 
@@ -154,6 +157,7 @@ export class AccountWorkerManager implements AccountWorkerPool {
       return this.ensure(userId);
     }
     if (worker && await this.#reloadIntegrations(worker)) return this.ensure(userId);
+    if (worker && await this.#reloadProvisions(worker)) return this.ensure(userId);
     if (!worker) {
       const failure = this.#failures.get(userId);
       if (failure?.integrationDigest !== null && failure?.integrationDigest !== undefined &&
@@ -165,11 +169,12 @@ export class AccountWorkerManager implements AccountWorkerPool {
       worker = {
         userId, ready: Promise.withResolvers<AccountWorkerHandle>(), handle: null, child: null,
         relay: { message: null, disconnect: null, exit: null }, timer: null, drain: null,
-        stopped: false, stop: null, readyAt: null, integrationDigest: null, reconfiguring: false,
+        stopped: false, stop: null, readyAt: null, integrationDigest: null,
+        provisionsDigest: null, reconfiguring: false,
       };
       this.#workers.set(userId, worker);
       void worker.ready.promise.catch(() => {});
-      this.#launch(worker);
+      void this.#launch(worker);
     }
     let result: AccountWorkerHandle;
     try { result = await worker.ready.promise; }
@@ -185,6 +190,7 @@ export class AccountWorkerManager implements AccountWorkerPool {
     if (worker.reconfiguring) return this.ensure(userId);
     if (worker.stopped) throw new Error("Account worker unavailable; retry later");
     if (await this.#reloadIntegrations(worker)) return this.ensure(userId);
+    if (await this.#reloadProvisions(worker)) return this.ensure(userId);
     if (!this.#enabled(userId) || this.#closed || worker.stopped) return this.ensure(userId);
     return result;
   }
@@ -201,7 +207,18 @@ export class AccountWorkerManager implements AccountWorkerPool {
       await this.#stop(worker, "Invalid account integration settings");
       throw new Error("Invalid account integration settings");
     }
+    if (worker.integrationDigest === null) return false;
     if (digest === worker.integrationDigest) return worker.reconfiguring;
+    await this.#reconfigure(worker);
+    return true;
+  }
+
+  async #reloadProvisions(worker: Worker): Promise<boolean> {
+    if (worker.provisionsDigest === null) return false;
+    let digest: string;
+    try { digest = provisionsDigest(readProvisionsRoot(this.#paths.root)); }
+    catch { return false; }
+    if (digest === worker.provisionsDigest) return false;
     await this.#reconfigure(worker);
     return true;
   }
@@ -241,7 +258,7 @@ export class AccountWorkerManager implements AccountWorkerPool {
     try { return this.#accounts.getUser(userId)?.enabled === true; } catch { return false; }
   }
 
-  #launch(worker: Worker): void {
+  async #launch(worker: Worker): Promise<void> {
     const relay = worker.relay;
     relay.message = (message) => {
       if (worker.stopped || worker.handle !== null) return;
@@ -267,6 +284,9 @@ export class AccountWorkerManager implements AccountWorkerPool {
     try {
       const layout = prepareAccountTenant(this.#paths, worker.userId);
       const environment = accountWorkerEnvironment(layout);
+      const proxy = ensureLlmProxy(this.#paths.root);
+      environment[LLM_PROXY_ENVIRONMENT.url] = proxy.url;
+      environment[LLM_PROXY_ENVIRONMENT.token] = proxy.issueToken(worker.userId);
       // Hash the exact validated values handed to spawn, not a separate file
       // read that could observe A -> B -> A while the environment captured B.
       const integrations = Object.fromEntries(Object.entries(ACCOUNT_INTEGRATION_ENVIRONMENT)
@@ -274,6 +294,14 @@ export class AccountWorkerManager implements AccountWorkerPool {
       worker.integrationDigest = createHash("sha256").update(JSON.stringify(integrations)).digest("hex");
       if (worker.integrationDigest !== accountIntegrationDigest(layout.root)) {
         void this.#reconfigure(worker);
+        return;
+      }
+      try {
+        worker.provisionsDigest = provisionsDigest(
+          distributeProvisions(this.#paths.root, layout.root),
+        );
+      } catch {
+        this.#fail(worker, "Invalid platform provisions");
         return;
       }
       worker.child = this.#spawn({
