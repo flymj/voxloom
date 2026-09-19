@@ -7,7 +7,7 @@
     { "path": ".knowledge/02-usage.md", "title": "VoxLoom 使用说明", "topics": ["构建安装", "init/connect", "agent", "workspace", "channel", "serve/tick", "console/app", "任务与知识操作", "operator 流程"] },
     { "path": ".knowledge/03-channels-conversations.md", "title": "Channel 与会话", "topics": ["适配器契约", "DingTalk 生命周期", "streaming card", "通知归因", "秘密轮换", "live 验收"] },
     { "path": ".knowledge/04-coding-tasks.md", "title": "Durable Coding Tasks 与委派执行", "topics": ["职责边界", "准入分类", "执行模式", "attempt 模型", "delivery", "Aerie 配置", "运维恢复", "上线回滚"] },
-    { "path": ".knowledge/05-knowledge-dream.md", "title": "知识体系", "topics": ["静态导入", "检索呈现", "动态沉淀", "provider 前提", "dream journal", "保留"] },
+    { "path": ".knowledge/05-knowledge-dream.md", "title": "知识体系", "topics": ["静态导入", "检索呈现", "联邦契约", "动态沉淀", "provider 前提", "dream journal", "保留"] },
     { "path": ".knowledge/06-automation-announcements.md", "title": "自动化与主动广播", "topics": ["node/pool/routine/job/lease", "serve vs tick", "announcement 流程", "安全契约"] },
     { "path": ".knowledge/07-storage-workspaces.md", "title": "存储、Workspace 与事件投影", "topics": ["三层持久化", "迁移策略", "保留清理", "并发一致性", "凭据"] },
     { "path": ".knowledge/08-release-verification.md", "title": "构建、发布与验证", "topics": ["默认验证", "编译", "install/OTA", "smoke", "live gates", "部署 hygiene"] },

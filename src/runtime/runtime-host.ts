@@ -313,7 +313,11 @@ function projectOutputEvent(event: Record<string, unknown>): RuntimeOutputEvent 
   const type = String(event.type ?? "");
   if (!type.startsWith("run.output.")) return null;
   const sequence = requiredInteger(event.sequence, "output sequence");
-  const occurredAt = requiredNumber(event.occurred_at, "output occurred_at");
+  // The Runtime journal stamps run-stream events with unix-epoch seconds
+  // (float); VoxLoom domain timestamps are integer milliseconds.
+  const occurredAt = Math.round(
+    requiredNumber(event.occurred_at, "output occurred_at") * 1_000,
+  );
   const data = record(event.data, "output data");
   const outputId = requiredText(data.output_id, "output_id");
   const base = { sequence, outputId, occurredAt };
