@@ -19,6 +19,7 @@ import {
   type PzoneBotEvent,
   type PzoneFeedEntry,
   type PzoneFetch,
+  type PzoneRoomEvent,
   type PzoneRoomMessageEvent,
 } from "../src/channels/pzone/client.ts";
 import {
@@ -190,6 +191,10 @@ interface FakeClientState {
   }[];
   streams: { postId: string; chunk: Record<string, unknown> }[];
   seen: string[];
+  roomPages: PzoneRoomEvent[][];
+  roomCursors: number[];
+  roomMessages: { roomId: string; body: string; streaming?: boolean; idempotencyKey: string }[];
+  roomStreams: { messageId: string; chunk: Record<string, unknown> }[];
   replyError?: PzoneApiError;
 }
 
@@ -216,6 +221,23 @@ function fakeClient(state: FakeClientState): PzoneBotClientPort {
     },
     async markSeen(postId) {
       state.seen.push(postId);
+    },
+    async roomBacklog(cursor: number) {
+      state.roomCursors.push(cursor);
+      return state.roomPages.shift() ?? [];
+    },
+    async sendRoomMessage(input) {
+      if (state.replyError !== undefined) throw state.replyError;
+      state.roomMessages.push(input);
+      return {
+        id: `room-msg-${state.roomMessages.length}`,
+        state: input.streaming ? "streaming" : "published",
+        replayed: false,
+      };
+    },
+    async streamRoomMessage(messageId, chunk) {
+      state.roomStreams.push({ messageId, chunk: { ...chunk } });
+      return { applied: true };
     },
   };
 }
@@ -512,6 +534,10 @@ test("adapter accepts directed mentions and persists the event cursor", async ()
     replies: [],
     streams: [],
     seen: [],
+    roomPages: [],
+    roomCursors: [],
+    roomMessages: [],
+    roomStreams: [],
   };
   const cursors = new MemoryCursors();
   const { adapter, accepted } = adapterWith(state, { cursors });
@@ -535,6 +561,10 @@ test("adapter resumes both cursors from durable storage", async () => {
     replies: [],
     streams: [],
     seen: [],
+    roomPages: [],
+    roomCursors: [],
+    roomMessages: [],
+    roomStreams: [],
   };
   const cursors = new MemoryCursors();
   cursors.seed("conn-pzone-1", pzoneCursorScope(connection().clientId, "scout", "events"), 7);
@@ -571,6 +601,10 @@ test("a post seen on both channels schedules work once", async () => {
       replies: [],
       streams: [],
       seen: [],
+      roomPages: [],
+      roomCursors: [],
+      roomMessages: [],
+      roomStreams: [],
     };
     const { adapter } = adapterWith(state, {
       acceptInbound: async (event) => {
@@ -608,6 +642,10 @@ test("the bot's own feed posts are observation noise", async () => {
     replies: [],
     streams: [],
     seen: [],
+    roomPages: [],
+    roomCursors: [],
+    roomMessages: [],
+    roomStreams: [],
   };
   const cursors = new MemoryCursors();
   const { adapter, accepted } = adapterWith(state, { cursors });
@@ -627,6 +665,10 @@ test("finalized sends reply in the thread with the dispatcher idempotency key", 
     replies: [],
     streams: [],
     seen: [],
+    roomPages: [],
+    roomCursors: [],
+    roomMessages: [],
+    roomStreams: [],
   };
   const { adapter } = adapterWith(state);
   await adapter.connect(connection());
@@ -665,6 +707,10 @@ test("stream operations map to stable increasing sequences", async () => {
     replies: [],
     streams: [],
     seen: [],
+    roomPages: [],
+    roomCursors: [],
+    roomMessages: [],
+    roomStreams: [],
   };
   const { adapter } = adapterWith(state);
   await adapter.connect(connection());
@@ -713,6 +759,10 @@ test("provider failures classify into transient and permanent send errors", asyn
     replies: [],
     streams: [],
     seen: [],
+    roomPages: [],
+    roomCursors: [],
+    roomMessages: [],
+    roomStreams: [],
     replyError: new PzoneApiError(503, "bot/posts answered 503"),
   };
   const { adapter } = adapterWith(transient);
@@ -771,6 +821,10 @@ test("pzone capabilities advertise streaming replies without cards or reactions"
     replies: [],
     streams: [],
     seen: [],
+    roomPages: [],
+    roomCursors: [],
+    roomMessages: [],
+    roomStreams: [],
   });
   await adapter.connect(connection());
   const capabilities = adapter.capabilities("conn-pzone-1");
@@ -796,6 +850,10 @@ test("react marks the inbound post seen and removal is a no-op", async () => {
     replies: [],
     streams: [],
     seen: [],
+    roomPages: [],
+    roomCursors: [],
+    roomMessages: [],
+    roomStreams: [],
   };
   const { adapter } = adapterWith(state);
   await adapter.connect(connection());
@@ -814,6 +872,117 @@ test("react marks the inbound post seen and removal is a no-op", async () => {
     senderId: "actor-1",
   });
   expect(state.seen).toEqual(["post-1"]);
+  await adapter.disconnect("conn-pzone-1");
+});
+
+test("adapter polls room events on their own cursor and skips room_joined", async () => {
+  const cursors = new MemoryCursors();
+  const state = emptyClientState();
+  state.roomPages.push([
+    {
+      sequence: 1,
+      type: "room_joined",
+      room: { id: "ROOM1", kind: "direct", title: null, memberCount: 2 },
+      by: { id: "human-1", handle: "flymj", displayName: "flymj", kind: "human" },
+      createdAt: 1,
+    },
+    roomEvent({ sequence: 2 }),
+  ]);
+  const { adapter, accepted } = adapterWith(state, { cursors });
+  await adapter.connect(connection());
+  await adapter.pollOnce("conn-pzone-1");
+  expect(accepted.map((event) => event.conversationId)).toEqual(["room:ROOM1"]);
+  expect(state.roomCursors).toEqual([0]);
+  const roomsScope = pzoneCursorScope("https://pzone.example.com", "scout", "rooms");
+  expect(cursors.getChannelCursor("conn-pzone-1", roomsScope)).toBe(2);
+  expect(cursors.getChannelCursor(
+    "conn-pzone-1",
+    pzoneCursorScope("https://pzone.example.com", "scout", "events"),
+  )).toBeNull();
+  await adapter.disconnect("conn-pzone-1");
+
+  const resumed = adapterWith(emptyClientState(), { cursors });
+  await resumed.adapter.connect(connection());
+  await resumed.adapter.pollOnce("conn-pzone-1");
+  await resumed.adapter.disconnect("conn-pzone-1");
+});
+
+test("room targets write through the room APIs while plaza targets keep the post APIs", async () => {
+  const state = emptyClientState();
+  const { adapter } = adapterWith(state);
+  await adapter.connect(connection());
+  const roomTarget = {
+    connectionId: "conn-pzone-1",
+    conversationId: "room:ROOM1",
+    inboundTransportEventId: "msg-1",
+    conversationKind: "direct" as const,
+    senderId: "human-1",
+  };
+  const plazaTarget = {
+    connectionId: "conn-pzone-1",
+    conversationId: "root-1",
+    inboundTransportEventId: "post-1",
+    conversationKind: "group" as const,
+    senderId: "actor-1",
+  };
+
+  await adapter.startStream({
+    target: roomTarget,
+    streamId: "s1",
+    templateId: "",
+    contentKey: "content",
+    content: "",
+    title: "Scout",
+    feedbackEnabled: false,
+  });
+  const update = (operationId: string, content: string, extra: Partial<{ full: boolean; final: boolean }> = {}) =>
+    adapter.updateStream({
+      connectionId: "conn-pzone-1",
+      streamId: "s1",
+      operationId,
+      contentKey: "content",
+      content,
+      full: extra.full ?? true,
+      final: extra.final ?? false,
+      error: false,
+    });
+  await update("op1", "a");
+  await update("op2", "b", { full: false, final: true });
+  expect(state.roomMessages).toEqual([
+    { roomId: "ROOM1", body: "", streaming: true, idempotencyKey: "s1" },
+  ]);
+  expect(state.roomStreams.map((entry) => [entry.messageId, entry.chunk.seq])).toEqual([
+    ["room-msg-1", 1],
+    ["room-msg-1", 2],
+  ]);
+  expect(state.replies).toHaveLength(0);
+  expect(state.streams).toHaveLength(0);
+
+  const receipt = await adapter.sendFinalized({
+    target: roomTarget,
+    replyToMessageId: "msg-1",
+    idempotencyKey: "f1",
+    presentation: { kind: "text", text: "done", format: "text" },
+  });
+  expect(receipt).toEqual({ providerMessageId: "room-msg-2", mode: "native_reply" });
+  expect(state.roomMessages.at(-1)).toEqual({
+    roomId: "ROOM1", body: "done", streaming: false, idempotencyKey: "f1",
+  });
+
+  await adapter.react(roomTarget);
+  expect(state.seen).toEqual([]);
+
+  await adapter.startStream({
+    target: plazaTarget,
+    streamId: "s2",
+    templateId: "",
+    contentKey: "content",
+    content: "",
+    title: "Scout",
+    feedbackEnabled: false,
+  });
+  expect(state.replies).toHaveLength(1);
+  expect(state.replies[0]).toMatchObject({ rootId: "root-1", parentId: "post-1", streaming: true });
   await adapter.disconnect("conn-pzone-1");
 });
 
@@ -948,6 +1117,10 @@ test("the router fans pzone connections out to the pzone adapter", async () => {
     replies: [],
     streams: [],
     seen: [],
+    roomPages: [],
+    roomCursors: [],
+    roomMessages: [],
+    roomStreams: [],
   };
   const accepted: ChannelEvent[] = [];
   const adapter = new PzoneAdapter({
@@ -999,6 +1172,7 @@ function emptyClientState(): FakeClientState {
   return {
     backlogPages: [], feedPages: [], backlogCursors: [], feedCursors: [],
     replies: [], streams: [], seen: [],
+    roomPages: [], roomCursors: [], roomMessages: [], roomStreams: [],
   };
 }
 

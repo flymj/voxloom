@@ -28,14 +28,23 @@ import {
   type PzoneFeedPage,
   type PzoneReplyInput,
   type PzoneReplyResult,
+  type PzoneRoomEvent,
+  type PzoneRoomMessageInput,
+  type PzoneRoomMessageResult,
   type PzoneStreamChunk,
 } from "./client.ts";
-import { normalizePzoneEvent, normalizePzoneFeedEntry } from "./payload.ts";
+import {
+  normalizePzoneEvent,
+  normalizePzoneFeedEntry,
+  normalizePzoneRoomMessage,
+  roomIdOf,
+} from "./payload.ts";
 
 const EVENT_PAGE_SIZE = 200;
 const FEED_PAGE_SIZE = 100;
 const EVENT_CURSOR_SCOPE = "events";
 const FEED_CURSOR_SCOPE = "feed";
+const ROOM_CURSOR_SCOPE = "rooms";
 
 export interface PzoneCursorPort {
   getChannelCursor(connectionId: string, scope: string): number | null;
@@ -48,6 +57,9 @@ export interface PzoneBotClientPort {
   reply(input: PzoneReplyInput): Promise<PzoneReplyResult>;
   stream(postId: string, chunk: PzoneStreamChunk): Promise<{ applied: boolean }>;
   markSeen(postId: string): Promise<void>;
+  roomBacklog(cursor: number): Promise<PzoneRoomEvent[]>;
+  sendRoomMessage(input: PzoneRoomMessageInput): Promise<PzoneRoomMessageResult>;
+  streamRoomMessage(messageId: string, chunk: PzoneStreamChunk): Promise<{ applied: boolean }>;
 }
 
 export type PzoneClientFactory = (input: {
@@ -76,8 +88,10 @@ interface ConnectionState {
   botHandle: string;
   eventCursorScope: string;
   feedCursorScope: string;
+  roomCursorScope: string;
   eventCursor: number;
   feedCursor: number;
+  roomCursor: number;
   stopped: boolean;
   waitTimer: ReturnType<typeof setTimeout> | null;
   waitResolve: (() => void) | null;
@@ -85,7 +99,8 @@ interface ConnectionState {
 }
 
 interface StreamState {
-  postId: string;
+  kind: "post" | "room";
+  id: string;
   sequences: Map<string, number>;
   next: number;
 }
@@ -123,10 +138,10 @@ function replyParentId(target: MessageTarget): string {
     : target.replyToMessageId ?? target.inboundTransportEventId;
 }
 
-// Polls the PZone bot gateway: directed events drive invitations while the
-// plaza feed observes published posts; both cursors advance only after the
-// inbox accepted the mapped event, and inbox deduplicates a post that both
-// channels deliver.
+// Polls the PZone bot gateway: directed events drive invitations, the plaza
+// feed observes published posts, and room events carry private direct and
+// group chats; every cursor advances only after the inbox accepted the mapped
+// event, and inbox deduplicates a post that both plaza channels deliver.
 export class PzoneAdapter implements ChannelAdapter {
   readonly #credentials: Pick<CredentialStore, "getDingTalkSecret">;
   readonly #acceptInbound: AcceptInbound;
@@ -186,6 +201,7 @@ export class PzoneAdapter implements ChannelAdapter {
     }
     const eventCursorScope = pzoneCursorScope(baseUrl, botHandle, EVENT_CURSOR_SCOPE);
     const feedCursorScope = pzoneCursorScope(baseUrl, botHandle, FEED_CURSOR_SCOPE);
+    const roomCursorScope = pzoneCursorScope(baseUrl, botHandle, ROOM_CURSOR_SCOPE);
     this.#setHealth(connection.connectionId, "connecting", "");
     const state: ConnectionState = {
       connection,
@@ -193,6 +209,7 @@ export class PzoneAdapter implements ChannelAdapter {
       botHandle,
       eventCursorScope,
       feedCursorScope,
+      roomCursorScope,
       eventCursor: this.#cursors.getChannelCursor(
         connection.connectionId,
         eventCursorScope,
@@ -200,6 +217,10 @@ export class PzoneAdapter implements ChannelAdapter {
       feedCursor: this.#cursors.getChannelCursor(
         connection.connectionId,
         feedCursorScope,
+      ) ?? 0,
+      roomCursor: this.#cursors.getChannelCursor(
+        connection.connectionId,
+        roomCursorScope,
       ) ?? 0,
       stopped: false,
       waitTimer: null,
@@ -221,8 +242,8 @@ export class PzoneAdapter implements ChannelAdapter {
     this.#setHealth(connectionId, "stopped", "");
   }
 
-  // One directed-event page plus one feed page; the poll loop calls this on
-  // every interval and recovery paths can call it directly.
+  // One directed-event page, one feed page and one room-event page; the poll
+  // loop calls this on every interval and recovery paths can call it directly.
   async pollOnce(connectionId: string): Promise<void> {
     const state = this.#connections.get(connectionId);
     if (state === undefined) {
@@ -230,6 +251,7 @@ export class PzoneAdapter implements ChannelAdapter {
     }
     await this.#pollEvents(state);
     await this.#pollFeed(state);
+    await this.#pollRooms(state);
     this.#setHealth(connectionId, "ready", "");
   }
 
@@ -295,6 +317,29 @@ export class PzoneAdapter implements ChannelAdapter {
     }
   }
 
+  // room_joined only advances the cursor; the first room_message discovers
+  // and installs the conversation.
+  async #pollRooms(state: ConnectionState): Promise<void> {
+    const connectionId = state.connection.connectionId;
+    for (;;) {
+      const events = await state.client.roomBacklog(state.roomCursor);
+      for (const event of events) {
+        if (event.type === "room_message") {
+          await this.#acceptInbound(
+            normalizePzoneRoomMessage(connectionId, event, this.#now()),
+          );
+        }
+        state.roomCursor = event.sequence;
+        this.#cursors.setChannelCursor(
+          connectionId,
+          state.roomCursorScope,
+          event.sequence,
+        );
+      }
+      if (events.length < EVENT_PAGE_SIZE) return;
+    }
+  }
+
   capabilities(connectionId: string): ChannelCapabilities {
     if (!this.#connections.has(connectionId)) {
       return {
@@ -322,6 +367,8 @@ export class PzoneAdapter implements ChannelAdapter {
 
   async react(target: MessageTarget): Promise<string | void> {
     const state = this.#state(target.connectionId);
+    // Rooms have no seen reaction.
+    if (roomIdOf(target.conversationId) !== null) return;
     try {
       await state.client.markSeen(target.inboundTransportEventId);
     } catch (error) {
@@ -338,23 +385,31 @@ export class PzoneAdapter implements ChannelAdapter {
 
   async startStream(input: StreamStart): Promise<void> {
     const state = this.#state(input.target.connectionId);
-    let result: PzoneReplyResult;
+    const roomId = roomIdOf(input.target.conversationId);
+    let stream: StreamState;
     try {
-      result = await state.client.reply({
-        rootId: input.target.conversationId,
-        parentId: replyParentId(input.target),
-        body: input.content,
-        streaming: true,
-        idempotencyKey: input.streamId,
-      });
+      if (roomId !== null) {
+        const result = await state.client.sendRoomMessage({
+          roomId,
+          body: input.content,
+          streaming: true,
+          idempotencyKey: input.streamId,
+        });
+        stream = { kind: "room", id: result.id, sequences: new Map(), next: 0 };
+      } else {
+        const result = await state.client.reply({
+          rootId: input.target.conversationId,
+          parentId: replyParentId(input.target),
+          body: input.content,
+          streaming: true,
+          idempotencyKey: input.streamId,
+        });
+        stream = { kind: "post", id: result.id, sequences: new Map(), next: 0 };
+      }
     } catch (error) {
       throw sendError(error);
     }
-    this.#streams.set(input.streamId, {
-      postId: result.id,
-      sequences: new Map(),
-      next: 0,
-    });
+    this.#streams.set(input.streamId, stream);
   }
 
   async updateStream(input: StreamUpdate): Promise<void> {
@@ -373,13 +428,16 @@ export class PzoneAdapter implements ChannelAdapter {
       stream.sequences.set(input.operationId, sequence);
     }
     try {
-      await state.client.stream(stream.postId, {
+      const chunk: PzoneStreamChunk = {
         seq: sequence,
         content: input.content,
         full: input.full,
         final: input.final,
         error: input.error,
-      });
+      };
+      await (stream.kind === "room"
+        ? state.client.streamRoomMessage(stream.id, chunk)
+        : state.client.stream(stream.id, chunk));
     } catch (error) {
       throw sendError(error);
     }
@@ -411,14 +469,22 @@ export class PzoneAdapter implements ChannelAdapter {
     idempotencyKey: string,
   ): Promise<SendReceipt> {
     const state = this.#state(target.connectionId);
+    const roomId = roomIdOf(target.conversationId);
     try {
-      const result = await state.client.reply({
-        rootId: target.conversationId,
-        parentId: replyParentId(target),
-        body,
-        streaming: false,
-        idempotencyKey,
-      });
+      const result = roomId !== null
+        ? await state.client.sendRoomMessage({
+          roomId,
+          body,
+          streaming: false,
+          idempotencyKey,
+        })
+        : await state.client.reply({
+          rootId: target.conversationId,
+          parentId: replyParentId(target),
+          body,
+          streaming: false,
+          idempotencyKey,
+        });
       return { providerMessageId: result.id, mode: "native_reply" };
     } catch (error) {
       throw sendError(error);
