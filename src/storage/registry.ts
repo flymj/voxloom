@@ -1,4 +1,4 @@
-import { Database } from "bun:sqlite";
+import { Database, SQLiteError } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
@@ -1386,6 +1386,28 @@ function addColumnIfMissing(
   db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
 }
 
+function enableRegistryWal(db: Database): void {
+  const deadline = performance.now() + 5_000;
+  try {
+    for (;;) {
+      try {
+        db.exec("PRAGMA journal_mode=WAL");
+        return;
+      } catch (error) {
+        // Competing journal-mode upgrades can return BUSY without invoking
+        // SQLite's busy handler. Retry outside the schema transaction.
+        const remaining = deadline - performance.now();
+        if (!(error instanceof SQLiteError) || error.code !== "SQLITE_BUSY" || remaining <= 0) throw error;
+        Bun.sleepSync(Math.min(10, remaining));
+        // Preserve one total startup budget even if the next attempt waits.
+        db.exec(`PRAGMA busy_timeout=${Math.max(0, Math.floor(deadline - performance.now()))}`);
+      }
+    }
+  } finally {
+    db.exec("PRAGMA busy_timeout=5000");
+  }
+}
+
 export class Registry {
   private constructor(private readonly db: Database) {}
 
@@ -1393,7 +1415,12 @@ export class Registry {
     mkdirSync(dirname(path), { recursive: true });
     const db = new Database(path, { create: true, strict: true });
     db.exec("PRAGMA busy_timeout=5000");
-    db.exec("PRAGMA journal_mode=WAL");
+    try {
+      enableRegistryWal(db);
+    } catch (error) {
+      db.close();
+      throw error;
+    }
     db.exec("PRAGMA foreign_keys=ON");
     db.transaction(() => {
       db.exec(SCHEMA);
