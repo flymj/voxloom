@@ -5,7 +5,9 @@ import {
   accountJson,
   readAccountJson,
 } from "../accounts/http.ts";
-import { ChatError, humanActor, type ChatDirectory } from "./model.ts";
+import { ChatError, humanActor, type ChatDirectory, type PublishedAgent } from "./model.ts";
+import type { AccountStore, AccountUser } from "../accounts/store.ts";
+import { mentionedAgents } from "./mentions.ts";
 import type { ChatStore } from "./store.ts";
 
 const directSchema = z
@@ -18,9 +20,13 @@ const directSchema = z
       .strict(),
   })
   .strict();
+const titleSchema = z.string().trim().min(1).max(120);
+const memberSchema = z.string().trim().min(1).max(300);
+const groupSchema = z.object({ title: titleSchema, members: z.array(memberSchema).max(64) }).strict();
 const sendSchema = z.object({ body: z.string().min(1).max(64_000) }).strict();
 export interface ChatHttpOptions {
   auth: AccountHttp;
+  accounts: AccountStore;
   store: ChatStore;
   directory: ChatDirectory;
   origin: string;
@@ -70,7 +76,7 @@ export class ChatHttp {
             streaming: true,
             tokenStreaming: false,
             toolExecution: false,
-            groupRooms: false,
+            groupRooms: true,
           },
         });
       if (path === "/agents" && request.method === "GET")
@@ -87,6 +93,39 @@ export class ChatHttp {
         const agent = directory.get(user.userId, agentRef);
         if (agent === null) throw new ChatError(403, "agent_unavailable");
         return accountJson(200, { room: store.openDirect(user, agent) });
+      }
+      if (path === "/rooms/group" && request.method === "POST") {
+        const input = groupSchema.parse(await readAccountJson(request));
+        requireUser();
+        const members = this.#resolveMembers(user.userId, input.members);
+        return accountJson(201, { room: store.createGroup(user, { title: input.title, ...members }) });
+      }
+      const edit = path.match(/^\/rooms\/([^/]+)\/(members(?:\/remove)?|rename|stop)$/u);
+      if (edit !== null && request.method === "POST") {
+        const roomId = decodeURIComponent(edit[1]!);
+        store.requireMember(user.userId, roomId);
+        const body = await readAccountJson(request);
+        requireUser();
+        if (edit[2] === "stop") {
+          z.object({}).strict().parse(body);
+          const cancelled = store.stop(user.userId, roomId);
+          this.options.wake?.();
+          return accountJson(200, { cancelled });
+        }
+        if (edit[2] === "rename") {
+          const { title } = z.object({ title: titleSchema }).strict().parse(body);
+          return accountJson(200, { room: store.renameRoom(user.userId, roomId, title) });
+        }
+        const { member } = z.object({ member: memberSchema }).strict().parse(body);
+        if (edit[2] === "members") {
+          store.addMembers(user.userId, roomId, this.#resolveMembers(user.userId, [member]));
+        } else {
+          const target = store.room(user.userId, roomId).members.find(actor => actor.id === member || actor.handle === member);
+          if (target === undefined) throw new ChatError(404, "member_not_found");
+          store.removeMember(user.userId, roomId, target.id);
+          this.options.wake?.();
+        }
+        return accountJson(200, { members: store.room(user.userId, roomId).members });
       }
       if (path === "/live" && request.method === "GET")
         return this.#live(request, user.userId);
@@ -107,22 +146,26 @@ export class ChatHttp {
           );
         }
         if (match[2] === "messages" && request.method === "POST") {
-          if (this.options.canExecute?.() === false)
-            throw new ChatError(503, "chat_isolation_required");
           const { body } = sendSchema.parse(await readAccountJson(request));
           requireUser();
-          const agent = directory.get(
-            user.userId,
-            store.roomAgent(user.userId, roomId),
-          );
-          if (agent === null) throw new ChatError(403, "agent_unavailable");
-          const result = store.admit(
-            user,
-            roomId,
-            body,
-            request.headers.get("idempotency-key") ?? "",
-            agent,
-          );
+          const key = request.headers.get("idempotency-key") ?? "";
+          const replay = store.replayMessage(user.userId, roomId, body, key);
+          if (replay !== null) return accountJson(200, { message: replay.message });
+          const room = store.room(user.userId, roomId);
+          const references = room.kind === "direct"
+            ? [store.roomAgent(user.userId, roomId)]
+            : mentionedAgents(body, room.members);
+          const targets = references.map(ref => {
+            if (ref.ownerAccountId === undefined || ref.agentId === undefined)
+              throw new ChatError(403, "agent_unavailable");
+            const target = directory.get(user.userId, { ownerAccountId: ref.ownerAccountId, agentId: ref.agentId });
+            if (target === null || (room.kind === "group" && target.pzoneAccess !== "public"))
+              throw new ChatError(403, "agent_unavailable");
+            return target;
+          });
+          if (targets.length > 0 && this.options.canExecute?.() === false)
+            throw new ChatError(503, "chat_isolation_required");
+          const result = store.admitMessage(user, roomId, body, key, targets);
           this.options.wake?.();
           return accountJson(result.replayed ? 200 : 201, {
             message: result.message,
@@ -150,6 +193,26 @@ export class ChatHttp {
         message: "Chat service is unavailable. Try again shortly.",
       });
     }
+  }
+  #resolveMembers(userId: string, identifiers: string[]): { humans: AccountUser[]; agents: PublishedAgent[] } {
+    const humans: AccountUser[] = [], agents: PublishedAgent[] = [];
+    const { accounts, directory } = this.options;
+    // Exact account lookup only: the API does not expose the account directory.
+    const users = accounts.listUsers();
+    const published = directory.list(userId);
+    for (const identifier of new Set(identifiers)) {
+      if (identifier.startsWith("agent:")) {
+        const agent = published.find(value => value.id === identifier);
+        if (agent === undefined || agent.pzoneAccess !== "public")
+          throw new ChatError(403, "agent_unavailable");
+        agents.push(agent);
+      } else {
+        const human = users.find(value => value.enabled && (`human:${value.userId}` === identifier || value.username === identifier.toLowerCase()));
+        if (human === undefined) throw new ChatError(404, "member_not_found");
+        humans.push(human);
+      }
+    }
+    return { humans, agents };
   }
   #live(request: Request, userId: string): Response {
     const { store, auth } = this.options;
@@ -195,7 +258,7 @@ export class ChatHttp {
           try {
             const events = store.events(userId, cursor);
             for (const item of events) {
-              if (!store.isMember(userId, item.event.roomId)) continue;
+              if (item.event.type !== "room_removed" && !store.isMember(userId, item.event.roomId)) continue;
               controller.enqueue(
                 encoder.encode(
                   `id: ${item.sequence}\ndata: ${JSON.stringify(item.event)}\n\n`,

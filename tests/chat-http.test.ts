@@ -4,7 +4,7 @@ import { ACCOUNT_SCHEMA, AccountStore } from "../src/accounts/store.ts";
 import { AccountHttp } from "../src/accounts/http.ts";
 import { ChatStore } from "../src/chat/store.ts";
 import { ChatHttp } from "../src/chat/http.ts";
-import type { PublishedAgent } from "../src/chat/model.ts";
+import type { ChatRoom, PublishedAgent } from "../src/chat/model.ts";
 
 const dbs: Database[] = [];
 const closes: (() => void)[] = [];
@@ -52,6 +52,7 @@ async function fixture() {
   const store = new ChatStore(db);
   const server = new ChatHttp({
     auth,
+    accounts,
     store,
     directory,
     origin: "http://chat.test",
@@ -96,7 +97,7 @@ test("Chat HTTP requires human authentication and returns room-scoped Agent sele
     capabilities: { groupRooms: boolean };
   };
   expect(session.actor.id).toBe(`human:${f.b.user.userId}`);
-  expect(session.capabilities.groupRooms).toBe(false);
+  expect(session.capabilities.groupRooms).toBe(true);
   const opened = await f.request("/rooms/direct", {
     agentRef: {
       ownerAccountId: f.agent.ownerAccountId,
@@ -141,7 +142,7 @@ test("Chat HTTP requires human authentication and returns room-scoped Agent sele
   ).toBe(403);
   expect((await f.request(`/rooms/${room.id}/messages`)).status).toBe(200);
 });
-test("Chat HTTP forbids author injection and group creation, and refuses other-origin cookie writes", async () => {
+test("Chat HTTP forbids author injection, unknown creation routes and other-origin writes", async () => {
   const f = await fixture();
   expect(
     (
@@ -210,4 +211,78 @@ test("session event cursor resumes only new events while history remains paginat
   expect(frame).toContain('"body":"after cursor"');
   expect(frame).not.toContain("old history");
   await reader.cancel();
+});
+
+
+test("group HTTP creates shared human rooms and wakes only mentioned Agents", async () => {
+  const f = await fixture();
+  const response = await f.request("/rooms/group", { title: "Design", members: ["alice", f.agent.id] });
+  expect(response.status).toBe(201);
+  const { room } = await response.json() as { room: ChatRoom };
+  expect(room.ownerActorId).toBe(`human:${f.b.user.userId}`);
+  expect(room.members).toHaveLength(3);
+  const handle = room.members.find(m => m.kind === "agent")!.handle;
+  expect((await f.request(`/rooms/${room.id}`, undefined, f.a.sessionToken)).status).toBe(200);
+  const send = (body: string, key: string) => f.request(`/rooms/${room.id}/messages`, { body }, f.b.sessionToken, { "idempotency-key": key });
+  expect((await send("Human discussion everyone must see", "plain")).status).toBe(201);
+  expect(f.store.activeRuns()).toHaveLength(0);
+  expect((await send(`@${handle} please review`, "mention")).status).toBe(201);
+  expect(f.store.activeRuns()).toHaveLength(1);
+  expect(f.store.activeRuns()[0]!.context!.messages.map(m => m.body)).toEqual(["Human discussion everyone must see", `@${handle} please review`]);
+  expect((await f.request(`/rooms/${room.id}/rename`, { title: "Denied" }, f.a.sessionToken)).status).toBe(403);
+  expect((await f.request(`/rooms/${room.id}/rename`, { title: "Updated" })).status).toBe(200);
+  expect((await f.request(`/rooms/${room.id}/stop`, {}, f.a.sessionToken)).status).toBe(200);
+  expect(f.store.activeRuns()).toHaveLength(0);
+  expect((await f.request(`/rooms/${room.id}/members/remove`, { member: "alice" })).status).toBe(200);
+  expect((await f.request(`/rooms/${room.id}/messages`, undefined, f.a.sessionToken)).status).toBe(404);
+  expect((await f.request(`/rooms/${room.id}/members`, { member: "alice" })).status).toBe(200);
+  const history = await (await f.request(`/rooms/${room.id}/messages`, undefined, f.a.sessionToken)).json() as { messages: unknown[] };
+  expect(history.messages).toHaveLength(2);
+});
+
+test("groups reject private or unknown Agents and missing humans without changing membership", async () => {
+  const f = await fixture();
+  f.agent.pzoneAccess = "private";
+  expect((await f.request("/rooms/group", { title: "Private", members: [f.agent.id] })).status).toBe(403);
+  expect(f.store.rooms(f.b.user.userId)).toHaveLength(0);
+  expect((await f.request("/rooms/group", { title: "Missing", members: ["nobody"] })).status).toBe(404);
+  const response = await f.request("/rooms/group", { title: "Humans", members: [] });
+  expect(response.status).toBe(201);
+  const { room } = await response.json() as { room: ChatRoom };
+  expect((await f.request(`/rooms/${room.id}/members`, { member: f.agent.id })).status).toBe(403);
+  expect((await f.request(`/rooms/${room.id}/members`, { member: "agent:fake:missing" })).status).toBe(403);
+  expect((await f.request(`/rooms/${room.id}/members`, { member: "alice", role: "owner" })).status).toBe(400);
+  expect(f.store.room(f.b.user.userId, room.id).members).toHaveLength(1);
+});
+
+test("removed humans receive only a removal notice and lose history access immediately", async () => {
+  const f = await fixture();
+  const room = f.store.createGroup(f.b.user, { title: "Members", humans: [f.a.user], agents: [] });
+  const cursor = f.store.eventCursor();
+  const response = await f.request("/live", undefined, f.a.sessionToken, { "last-event-id": String(cursor) });
+  const reader = response.body!.getReader();
+  await reader.read();
+  expect((await f.request(`/rooms/${room.id}/members/remove`, { member: "alice" })).status).toBe(200);
+  f.store.admitMessage(f.b.user, room.id, "After removal secret", "secret", []);
+  const frame = new TextDecoder().decode((await reader.read()).value);
+  expect(frame).toContain('"type":"room_removed"');
+  expect(frame).not.toContain("After removal secret");
+  expect((await f.request(`/rooms/${room.id}/messages`, undefined, f.a.sessionToken)).status).toBe(404);
+  await reader.cancel();
+});
+
+test("admission retries keep their original target snapshot after publication is withdrawn", async () => {
+  const f = await fixture();
+  const room = f.store.createGroup(f.b.user, { title: "Retries", humans: [], agents: [f.agent] });
+  const body = `@${room.members.find(m => m.kind === "agent")!.handle} begin`;
+  const send = (text: string) => f.request(`/rooms/${room.id}/messages`, { body: text }, f.b.sessionToken, { "idempotency-key": "stable" });
+  const first = await send(body);
+  expect(first.status).toBe(201);
+  const firstBody = await first.json();
+  f.withdraw();
+  const replay = await send(body);
+  expect(replay.status).toBe(200);
+  expect(await replay.json()).toEqual(firstBody);
+  expect((await send(body + " different")).status).toBe(409);
+  expect(f.store.activeRuns()).toHaveLength(1);
 });

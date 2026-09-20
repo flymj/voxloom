@@ -2,7 +2,8 @@ import type { Database } from "bun:sqlite";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { AccountHttpError, accountFailure, accountJson, readAccountJson } from "../../accounts/http.ts";
-import { runtimeConversationId, type ChatRun, type WorkerChatOutput } from "../../chat/model.ts";
+import { runtimeConversationId, type WorkerChatOutput } from "../../chat/model.ts";
+import { chatRunSchema, chatTransportEventId, type AdmittedChatRun } from "./run-context.ts";
 import { CodingTaskService } from "../../coding/task-service.ts";
 import type { ChannelConnection, ChannelEvent, OutboundMessage } from "../../domain.ts";
 import { canFrontConversation } from "../../qca/remote-agent.ts";
@@ -16,20 +17,7 @@ import {
 } from "../contracts.ts";
 
 const TEMPLATE = "chat-stream";
-const identifier = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/u);
-const runSchema = z.object({
-  runId: identifier, roomId: identifier, messageId: identifier, ownerAccountId: identifier, agentId: identifier,
-  agentRevision: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
-  author: z.object({
-    id: z.string().regex(/^human:[A-Za-z0-9_-]{1,128}$/u), kind: z.literal("human"),
-    handle: z.string().min(1).max(128), displayName: z.string().min(1).max(120),
-  }).strict(),
-  body: z.string().min(1).max(64_000).refine((body) => body.trim() !== ""),
-  createdAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
-  status: z.enum(["queued", "running", "completed", "cancelled", "failed"]).optional(),
-  cursor: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
-}).strict();
-type AdmittedRun = Omit<ChatRun, "status" | "cursor">;
+type AdmittedRun = AdmittedChatRun;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS worker_chat_runs (
@@ -150,8 +138,9 @@ export class ChatAdapter implements ChannelAdapter {
     if (!url.pathname.startsWith("/internal/chat/")) return null;
     try {
       if (url.pathname === "/internal/chat/runs" && request.method === "POST") {
-        const { status: _status, cursor: _cursor, ...run } = runSchema.parse(await readAccountJson(request, 300_000));
-        const admitted = this.#admit(run);
+        const { status: _status, cursor: _cursor, ...run } = chatRunSchema.parse(await readAccountJson(request, 1024 * 1024));
+        // JSON cannot carry explicit undefined values in the optional schema fields.
+        const admitted = this.#admit(run as AdmittedRun);
         if (!admitted.duplicate) await this.options.acceptInbound(admitted.event);
         return accountJson(202, { runId: run.runId, inboxId: admitted.row.inbox_id, duplicate: admitted.duplicate });
       }
@@ -270,18 +259,24 @@ export class ChatAdapter implements ChannelAdapter {
     this.#assertOwner(run);
     const connection = this.#active();
     const serialized = JSON.stringify(run);
+    const transportEventId = chatTransportEventId(run);
     return this.#db.transaction(() => {
       const existing = this.#run(run.runId);
       if (existing !== null) {
         if (existing.request_json !== serialized) conflict();
         return { row: existing, event: this.options.registry.getInbox(existing.inbox_id)!.event, duplicate: true };
       }
-      if (this.#db.query("SELECT run_id FROM worker_chat_runs WHERE connection_id=? AND message_id=?")
-        .get(connection.connectionId, run.messageId) !== null) conflict();
       this.#authorize(run);
+      if (this.#db.query("SELECT run_id FROM worker_chat_runs WHERE connection_id=? AND message_id=?")
+        .get(connection.connectionId, transportEventId) !== null) conflict();
+      // Legacy admitted rows keep their original transport IDs and replay bytes.
+      const legacy = this.#db.query("SELECT request_json FROM worker_chat_runs WHERE connection_id=? AND message_id=?")
+        .get(connection.connectionId, run.messageId) as { request_json: string } | null;
+      if (legacy !== null && (JSON.parse(legacy.request_json) as AdmittedRun).agentId === run.agentId) conflict();
       const conversationId = runtimeConversationId(run.roomId, run.agentId);
+      const conversationKind = run.roomKind ?? "direct";
       this.options.registry.discover({ provider: "chat", connectionId: connection.connectionId, conversationId,
-        conversationKind: "direct", displayName: "Chat", seenAt: Date.now() });
+        conversationKind, displayName: run.context?.title ?? "Chat", seenAt: Date.now() });
       const previous = this.options.registry.findInstallation("chat", connection.connectionId, conversationId);
       if (previous !== null && (previous.agentId !== run.agentId || previous.state !== "active" || !previous.enabled)) {
         throw new AccountHttpError(409, "chat_binding_unavailable", "Chat binding is unavailable.");
@@ -289,15 +284,15 @@ export class ChatAdapter implements ChannelAdapter {
       const installation = previous ?? this.options.registry.bindGroup(connection.connectionId, conversationId, run.agentId, null);
       this.options.workspaces?.open(installation);
       const event: ChannelEvent = {
-        provider: "chat", connectionId: connection.connectionId, conversationId, transportEventId: run.messageId,
-        conversationKind: "direct", conversationTitle: "Chat", senderId: run.author.id, senderDisplayName: run.author.displayName,
-        senderKind: "human", mentioned: true, messageType: "text", text: run.body, occurredAt: run.createdAt, receivedAt: Date.now(),
+        provider: "chat", connectionId: connection.connectionId, conversationId, transportEventId,
+        conversationKind, conversationTitle: run.context?.title ?? "Chat", senderId: run.author.id, senderDisplayName: run.author.displayName,
+        senderKind: run.author.kind === "agent" ? "bot" : "human", mentioned: true, messageType: "text", text: run.body, occurredAt: run.createdAt, receivedAt: Date.now(),
       };
       // Admission and its stable inbox are one transaction; the existing port can safely receive a replay afterward.
       const accepted = this.options.registry.acceptEvent(event);
       this.#db.query(`INSERT INTO worker_chat_runs
         (run_id,connection_id,conversation_id,message_id,inbox_id,installation_id,request_json) VALUES(?,?,?,?,?,?,?)`)
-        .run(run.runId, connection.connectionId, conversationId, run.messageId, accepted.inboxId, installation.installationId, serialized);
+        .run(run.runId, connection.connectionId, conversationId, transportEventId, accepted.inboxId, installation.installationId, serialized);
       return { row: this.#run(run.runId)!, event, duplicate: false };
     }).immediate();
   }
@@ -310,8 +305,10 @@ export class ChatAdapter implements ChannelAdapter {
   #authorize(run: AdmittedRun): void {
     this.#assertOwner(run);
     const agent = this.options.registry.getAgent(run.agentId);
+    const initiatorUserId = run.initiatorUserId ?? run.author.id.slice("human:".length);
     if (agent === null || !agent.enabled || !canFrontConversation(agent) || agent.pzoneAccess === "off" ||
-      agent.revision !== run.agentRevision || (agent.pzoneAccess === "private" && run.author.id !== `human:${run.ownerAccountId}`)) {
+      agent.revision !== run.agentRevision || (run.roomKind === "group" && agent.pzoneAccess !== "public") ||
+      (agent.pzoneAccess === "private" && initiatorUserId !== run.ownerAccountId)) {
       throw new AccountHttpError(403, "chat_agent_unavailable", "The Agent is no longer available for this chat.");
     }
   }

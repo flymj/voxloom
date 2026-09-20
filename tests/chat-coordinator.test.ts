@@ -164,3 +164,57 @@ test("a permanent malformed worker response stops the run with a safe visible fa
   expect(cancellations).toBe(1);
   coordinator.close();
 });
+
+test("published Agent mentions relay with the human sponsor and all shared history", async () => {
+  const f = fixture();
+  f.store.cancel(f.run.runId);
+  const second: PublishedAgent = { ...f.agent, id: "agent:alice:second", agentId: "second", handle: "second" };
+  const room = f.store.createGroup(f.user, { title: "Shared", humans: [], agents: [f.agent, second] });
+  const handles = room.members.filter(m => m.kind === "agent");
+  f.store.admitMessage(f.user, room.id, "Unmentioned human context", "plain", []);
+  const admitted = f.store.admitMessage(f.user, room.id, `@${handles[0]!.handle} begin`, "start", [f.agent]);
+  const dispatched: import("../src/chat/model.ts").ChatRun[] = [];
+  const reply = `My reasoning. @${handles[1]!.handle} please continue`;
+  const port: ChatExecutionPort = {
+    dispatch: async run => { dispatched.push(run); },
+    cancel: async () => {},
+    poll: async run => ({ events: [{ sequence: 1, output: { messageKey: "reply", body: run.agentId === f.agent.agentId ? reply : "Finished", state: "published", streamId: "reply", streamSeq: 1 } }], complete: true }),
+  };
+  const directory = { list: () => [f.agent, second], get: (_user: string, ref: { agentId: string }) => [f.agent, second].find(a => a.agentId === ref.agentId) ?? null };
+  const coordinator = new ChatCoordinator(f.store, directory, port);
+  await coordinator.tick();
+  await coordinator.tick();
+  await coordinator.tick();
+  const target = dispatched.find(run => run.agentId === second.agentId)!;
+  expect(target).toBeDefined();
+  expect(target.author.id).toBe(f.agent.id);
+  expect(target.initiatorUserId).toBe(f.user.userId);
+  expect(target.chainId).toBe(admitted.runs[0]!.chainId);
+  expect(target.context!.messages.map(m => m.body)).toEqual(["Unmentioned human context", `@${handles[0]!.handle} begin`, reply]);
+  expect(dispatched).toHaveLength(2);
+  expect(f.store.messages(f.user.userId, room.id).messages.map(m => m.body)).toEqual(["Unmentioned human context", `@${handles[0]!.handle} begin`, reply, "Finished"]);
+  coordinator.close();
+});
+
+test("removing a target during polling prevents late output and any automatic relay", async () => {
+  const f = fixture();
+  f.store.cancel(f.run.runId);
+  const room = f.store.createGroup(f.user, { title: "Revocation", humans: [], agents: [f.agent] });
+  const admitted = f.store.admitMessage(f.user, room.id, "go", "start", [f.agent]);
+  const polling = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const port: ChatExecutionPort = {
+    dispatch: async () => {}, cancel: async () => {},
+    poll: async () => { polling.resolve(); await release.promise; return { events: [{ sequence: 1, output: { messageKey: "reply", body: "must not appear @a1", state: "published" as const, streamId: "reply", streamSeq: 1 } }], complete: true }; },
+  };
+  const coordinator = new ChatCoordinator(f.store, { list: () => [f.agent], get: () => f.agent }, port);
+  const pending = coordinator.tick();
+  await polling.promise;
+  f.store.removeMember(f.user.userId, room.id, f.agent.id);
+  release.resolve();
+  await pending;
+  await coordinator.tick();
+  expect(f.store.getRun(admitted.runs[0]!.runId)!.status).toBe("cancelled");
+  expect(f.store.messages(f.user.userId, room.id).messages.map(m => m.body)).toEqual(["go"]);
+  expect(f.store.activeRuns()).toHaveLength(0);
+  coordinator.close();
+});

@@ -5,6 +5,7 @@ import {
   type WorkerChatOutput,
 } from "./model.ts";
 import type { ChatStore } from "./store.ts";
+import { mentionedAgents } from "./mentions.ts";
 
 export interface ChatExecutionPort {
   dispatch(run: ChatRun): Promise<void>;
@@ -41,12 +42,25 @@ export class ChatCoordinator {
     clearInterval(this.#timer);
   }
   #allowed(run: ChatRun): boolean {
-    if (!run.author.id.startsWith("human:")) return false;
-    const userId = run.author.id.slice("human:".length);
-    return (
-      this.store.isMember(userId, run.roomId) &&
-      this.directory.get(userId, run)?.revision === run.agentRevision
-    );
+    const userId = run.initiatorUserId ?? (run.author.kind === "human" ? run.author.id.slice("human:".length) : null);
+    if (userId === null || !this.store.runAllowed(run)) return false;
+    const agent = this.directory.get(userId, run);
+    return agent !== null && agent.revision === run.agentRevision &&
+      (run.roomKind !== "group" || agent.pzoneAccess === "public");
+  }
+  #routeRelays(): void {
+    for (const { message, run } of this.store.pendingRelays()) {
+      if (this.#closed) return;
+      const targets = this.#allowed(run)
+        ? mentionedAgents(message.body, this.store.roomMembers(run.roomId)).flatMap(actor => {
+          if (actor.ownerAccountId === undefined || actor.agentId === undefined) return [];
+          const agent = this.directory.get(run.initiatorUserId!, { ownerAccountId: actor.ownerAccountId, agentId: actor.agentId });
+          return agent !== null && agent.pzoneAccess === "public" ? [agent] : [];
+        })
+        : [];
+      // Routing and its idempotency marker commit together, including empty/revoked targets.
+      this.store.relay(message.id, targets);
+    }
   }
   async #cancel(run: ChatRun): Promise<void> {
     if (this.#closed) return;
@@ -114,6 +128,7 @@ export class ChatCoordinator {
     if (this.#closed) return Promise.resolve();
     if (this.#pending !== null) return this.#pending;
     const pending = (async () => {
+      this.#routeRelays();
       const queue = [
         ...this.store.pendingCancellations(),
         ...this.store.activeRuns(),
@@ -130,6 +145,7 @@ export class ChatCoordinator {
           }
         }),
       );
+      this.#routeRelays();
     })().finally(() => {
       if (this.#pending === pending) this.#pending = null;
     });

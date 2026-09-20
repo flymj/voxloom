@@ -224,6 +224,7 @@ test("standalone Chat HTTP routes to an explicit owner worker and streams isolat
   );
   expect(retry.status).toBe(200);
   const runtime = new FakeRuntime();
+  runtime.runResultText = "answer:Hello standalone";
   const dispatcher = new Dispatcher({
     registry: worker.registry,
     workspaces: worker.workspaces,
@@ -264,6 +265,9 @@ test("standalone Chat HTTP routes to an explicit owner worker and streams isolat
     chatIsolation: true,
     requestedCapabilities: ["read"],
   });
+  expect(runtime.calls[0]!.message).toContain("Hello standalone");
+  expect(runtime.calls[0]!.message.split("Hello standalone")).toHaveLength(2);
+  expect(runtime.calls[0]!.instructions.join("\n")).not.toContain("Hello standalone");
   expect(new Set(selected)).toEqual(new Set([alice.user.userId]));
   const updated = worker.registry.updateAgent(
     published.agentId,

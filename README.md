@@ -95,7 +95,7 @@ installable web app (`display: standalone`). After the first sign-in, the
 browser keeps the token; reconnecting the live transcript reloads history
 instead of staying on “正在思考”.
 
-## Direct terminal chat
+## Terminal chat and shared rooms
 
 `pzone-chat` can use VoxLoom accounts and published Agents without a PZone server
 or webpage. In the VoxLoom Agent form, choose **off**, **private** (your account),
@@ -108,10 +108,12 @@ pzone-chat --backend voxloom --server http://127.0.0.1:8141
 
 Register with an invitation code inside the terminal, sign in with your account
 password, or paste a 14-day chat-only user token. Agent owners do not automatically
-become members of their visitors' Rooms. The first version provides isolated,
-tool-free direct conversation; replies arrive through SSE once model completion
-finishes. Group membership and tool execution await Room authorization support.
-See the [direct chat guide](docs/operators/chat.md) for deployment and boundaries.
+become members of their visitors' Rooms. Create group Rooms with humans and public
+Agents, and mention Agents to speak. Agents can mention each other; every invocation
+receives the same complete published Room history through its trigger. Automatic
+reply chains are bounded and can be stopped by any member. Execution remains
+tool-free; replies arrive through SSE once model completion finishes.
+See the [chat guide](docs/operators/chat.md) for deployment and boundaries.
 
 ## Operator flow
 

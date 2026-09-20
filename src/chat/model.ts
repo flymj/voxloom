@@ -36,9 +36,16 @@ export interface ChatRoom {
   id: string;
   kind: "direct" | "group";
   title: string | null;
+  ownerActorId?: string | null;
   members: ChatActor[];
   lastMessage: ChatMessage | null;
   lastActivityAt: number;
+}
+export interface ChatRoomContext {
+  kind: ChatRoom["kind"];
+  title: string | null;
+  members: ChatActor[];
+  messages: (ChatMessage & { author: ChatActor })[];
 }
 export interface ChatRun extends AgentRef {
   runId: string;
@@ -50,6 +57,11 @@ export interface ChatRun extends AgentRef {
   createdAt: number;
   status: "queued" | "running" | "completed" | "cancelled" | "failed";
   cursor: number;
+  /** Optional only for pre-group worker requests and existing integrations. */
+  chainId?: string;
+  initiatorUserId?: string;
+  roomKind?: ChatRoom["kind"];
+  context?: ChatRoomContext;
 }
 export interface WorkerChatOutput {
   messageKey: string;
@@ -60,6 +72,7 @@ export interface WorkerChatOutput {
 }
 export type ChatEvent =
   | { type: "room"; roomId: string }
+  | { type: "room_removed"; roomId: string }
   | { type: "message"; roomId: string; message: ChatMessage; author: ChatActor }
   | {
       type: "stream";

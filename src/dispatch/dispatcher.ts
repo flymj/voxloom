@@ -1,4 +1,5 @@
 import type { ChannelAdapter } from "../channels/contracts.ts";
+import { chatRoomPrompt } from "../channels/chat/run-context.ts";
 import {
   externalConversationKey,
   type AgentDefinition,
@@ -492,6 +493,7 @@ export class Dispatcher {
     const event = inbox.event;
     try {
       if (this.#admitInbox?.(inbox.inboxId) === false) return;
+      const roomPrompt = event.provider === "chat" ? chatRoomPrompt(this.#registry, inbox.inboxId) : null;
       if (event.conversationKind === "group") {
         if (event.provider === "pzone") {
           this.#registry.discoverAndInstallPzone(event);
@@ -581,7 +583,7 @@ export class Dispatcher {
             event.mentioned ||
             installation.replyMode !== "mention_only"),
       });
-      const dynamic = workspace === undefined ? null : new DynamicKnowledgeService(workspace);
+      const dynamic = workspace === undefined || roomPrompt !== null ? null : new DynamicKnowledgeService(workspace);
       if (dynamic !== null && workspace !== undefined) {
         const control = dynamic.handleControl(event.text, now);
         if (control.handled) {
@@ -682,11 +684,11 @@ export class Dispatcher {
         return;
       }
 
-      const inboundAttachments = await this.#resolveInboundAttachments({
+      const inboundAttachments = roomPrompt === null ? await this.#resolveInboundAttachments({
         inbox,
         workspace,
         now,
-      });
+      }) : [];
       if (inboundAttachments === null) return;
 
       const connection = this.#registry.getConnection(event.connectionId);
@@ -704,10 +706,10 @@ export class Dispatcher {
 
       // A clarification reply belongs to the suspended foreground Run. A new
       // intake can mistake the short answer for a different coding task.
-      const hasPendingForegroundQuestion = await this.#runtime.hasPendingQuestion?.(
+      const hasPendingForegroundQuestion = roomPrompt === null && (await this.#runtime.hasPendingQuestion?.(
         conversationSessionScopeId(installation.installationId, event.senderId),
         inbox.inboxId,
-      ) ?? false;
+      ) ?? false);
       // The suspended Run already owns its original images. A text answer must
       // not look like a fresh upload to the text-only question reply RPC.
       const foregroundAttachments = hasPendingForegroundQuestion &&
@@ -945,7 +947,7 @@ export class Dispatcher {
         .allowedPathLiterals;
       if (run === null || run.status === "running") {
         try {
-          if (workspace !== undefined) {
+          if (workspace !== undefined && roomPrompt === null) {
             const options = {
               discloseSources: agent.discloseKnowledgeSources,
               discloseCodePaths: agent.discloseCodePaths,
@@ -997,20 +999,20 @@ export class Dispatcher {
       await delivery.start();
 
       if (run === null || run.status === "running") {
-        const recentConversationInstruction = recentConversationContext(
+        const recentConversationInstruction = roomPrompt === null ? recentConversationContext(
           workspace,
           this.#pathPolicy(installation),
           inbox.inboxId,
-        );
-        const codingContextInstruction = mainAgentCodingContext(
+        ) : null;
+        const codingContextInstruction = roomPrompt === null ? mainAgentCodingContext(
           workspace,
           this.#pathPolicy(installation),
-        );
-        const unansweredInstruction = unansweredRequestContext(
+        ) : null;
+        const unansweredInstruction = roomPrompt === null ? unansweredRequestContext(
           workspace,
           this.#pathPolicy(installation),
           { excludeInboxId: inbox.inboxId, now },
-        );
+        ) : null;
         const codingWorkspace = installation.codingWorkspaceId === null
           ? null
           : this.#registry.getCodingWorkspace(installation.codingWorkspaceId);
@@ -1047,10 +1049,10 @@ export class Dispatcher {
                 ...(foregroundAttachments.length > 0 && (event.attachments ?? []).length === 0
                   ? ["本次附带的图像是同一发送者在本会话最近发送的历史图片，用于支持追问；不是本条消息新上传的图片。结合当前问题和文字历史阅读原图，不要声称用户本轮重新发送了图片。"]
                   : []),
-                conversationIdentityInstruction(event, agent),
+                roomPrompt?.instruction ?? conversationIdentityInstruction(event, agent),
               ],
             modelId: agent.modelId,
-            message: event.text,
+            message: roomPrompt?.message ?? event.text,
             allowQuestionReply: true,
             ...(foregroundAttachments.length === 0
               ? {}

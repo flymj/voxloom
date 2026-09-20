@@ -532,7 +532,9 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
       hostname,
       port,
       idleTimeout: 0,
-      maxRequestBodySize: 128 * 1024,
+      // Chat snapshots include the complete room plus the trigger. Other routes
+      // retain their own 128 KiB readAccountJson limit, including on this leaf.
+      maxRequestBodySize: this.#accountWorker && this.#chat !== undefined ? 1024 * 1024 : 128 * 1024,
       fetch: async (request) => {
         try {
           return await this.#handleRequest(request, connectionId, apiToken, loopback);
@@ -571,7 +573,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
         this.#chatWorkers = chatWorkers;
         const coordinator = new ChatCoordinator(store, directory, new ChatWorkerClient(chatWorkers));
         this.#chatCoordinator = coordinator;
-        this.#chatHttp = new ChatHttp({ auth: this.#accountHttp, store, directory, origin: this.#origin,
+        this.#chatHttp = new ChatHttp({ auth: this.#accountHttp, accounts: this.#registry.accounts(), store, directory, origin: this.#origin,
           wake: () => coordinator.wake(), canExecute: () => accountSandboxEnabled() });
         coordinator.start();
       }

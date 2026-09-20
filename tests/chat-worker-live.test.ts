@@ -8,7 +8,7 @@ import { prepareAccountTenant } from "../src/accounts/tenant-layout.ts";
 import { ensureLlmProxy } from "../src/admin/llm-proxy.ts";
 import { ChatWorkerClient } from "../src/chat/worker-client.ts";
 import { ChatWorkerPool } from "../src/chat/worker-pool.ts";
-import type { ChatRun, WorkerChatOutput } from "../src/chat/model.ts";
+import { agentActorId, type ChatActor, type ChatMessage, type ChatRun, type WorkerChatOutput } from "../src/chat/model.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { RuntimeHost } from "../src/runtime/runtime-host.ts";
 import { Registry } from "../src/storage/registry.ts";
@@ -76,6 +76,32 @@ sandboxTest("real sandboxed chat workers project model configuration and isolate
     expect(JSON.stringify(requests[2]!.messages)).toContain("ROOM_ONE_PRIVATE_MARKER");
     expect(JSON.stringify(requests[2]!.messages)).toContain("Fixture response 1");
     expect(JSON.stringify(requests[2]!.messages)).not.toContain("ROOM_TWO_PRIVATE_MARKER");
+    const self: ChatActor = { id: agentActorId({ ownerAccountId, agentId: agent.agentId }), kind: "agent", handle: "a1",
+      displayName: agent.displayName, ownerAccountId, agentId: agent.agentId };
+    const peer: ChatActor = { id: "agent:peer-owner:peer-agent", kind: "agent", handle: "a2", displayName: "Peer",
+      ownerAccountId: "peer-owner", agentId: "peer-agent" };
+    const canonical = run(firstRoom, "CANONICAL_TRIGGER @a1");
+    const snapshotMessage = (actor: ChatActor, body: string): ChatMessage & { author: ChatActor } => ({
+      id: crypto.randomUUID(), roomId: firstRoom, actorId: actor.id, author: actor, body, state: "published",
+      streamSeq: 1, createdAt: 100, updatedAt: 100,
+    });
+    Object.assign(canonical, { chainId: canonical.messageId, initiatorUserId: author.id.slice(6), roomKind: "group",
+      context: { kind: "group", title: "Full room", members: [author, self, peer], messages: [
+        snapshotMessage(author, "QUIET_SNAPSHOT_MESSAGE"), snapshotMessage(peer, "OTHER_AGENT_SNAPSHOT_REPLY"),
+        { ...snapshotMessage(author, canonical.body), id: canonical.messageId },
+      ] } });
+    expect((await execute(canonical)).some(output => output.state === "published" && output.body.includes("Fixture response 4"))).toBe(true);
+    expect(requests).toHaveLength(4);
+    const prompt = requests[3]!.messages as Array<{ role: string; content: string }>;
+    expect(prompt.map(message => message.role)).toEqual(["system", "user"]);
+    expect(requests[3]!.tools ?? []).toEqual([]);
+    for (const marker of ["QUIET_SNAPSHOT_MESSAGE", "OTHER_AGENT_SNAPSHOT_REPLY", "CANONICAL_TRIGGER"]) {
+      expect(prompt[0]!.content).not.toContain(marker);
+      expect(prompt[1]!.content.split(marker)).toHaveLength(2);
+    }
+    expect(JSON.stringify(prompt)).not.toContain("ROOM_ONE_PRIVATE_MARKER");
+    expect(JSON.stringify(prompt)).not.toContain("ROOM_TWO_PRIVATE_MARKER");
+    expect(JSON.stringify(prompt)).not.toContain("Fixture response 1");
     expect(source.count("inbox")).toBe(0); expect(source.listInstallations()).toEqual([]);
   } finally {
     await pool.close(); await host?.close(); await ensureLlmProxy(root).stop(); await provider.stop(true);

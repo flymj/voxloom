@@ -10,6 +10,7 @@ import {
   type ChatEvent,
   type ChatMessage,
   type ChatRoom,
+  type ChatRoomContext,
   type ChatRun,
   type PublishedAgent,
   type WorkerChatOutput,
@@ -18,18 +19,25 @@ import {
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS chat_actors(id TEXT PRIMARY KEY, payload TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS chat_rooms(id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('direct','group')),
- direct_key TEXT UNIQUE, title TEXT, created_at INTEGER NOT NULL);
+ direct_key TEXT UNIQUE, title TEXT, created_at INTEGER NOT NULL, owner_actor_id TEXT, next_agent_alias INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS chat_members(room_id TEXT NOT NULL, actor_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
  PRIMARY KEY(room_id,actor_id));
 CREATE TABLE IF NOT EXISTS chat_messages(sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL,
  room_id TEXT NOT NULL, actor_id TEXT NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL,
  stream_seq INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
- requester_id TEXT, client_key TEXT, run_id TEXT, UNIQUE(room_id,requester_id,client_key));
+ requester_id TEXT, client_key TEXT, run_id TEXT, relay_routed INTEGER NOT NULL DEFAULT 0, UNIQUE(room_id,requester_id,client_key));
 CREATE INDEX IF NOT EXISTS chat_messages_room ON chat_messages(room_id,sequence);
-CREATE TABLE IF NOT EXISTS chat_runs(id TEXT PRIMARY KEY, room_id TEXT NOT NULL, message_id TEXT UNIQUE NOT NULL,
+CREATE TABLE IF NOT EXISTS chat_publications(sequence INTEGER PRIMARY KEY AUTOINCREMENT, message_id TEXT UNIQUE NOT NULL);
+CREATE TABLE IF NOT EXISTS chat_runs(id TEXT PRIMARY KEY, room_id TEXT NOT NULL, message_id TEXT NOT NULL,
  owner_id TEXT NOT NULL, agent_id TEXT NOT NULL, agent_revision INTEGER NOT NULL,
- author TEXT NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL, status TEXT NOT NULL, cursor INTEGER NOT NULL DEFAULT 0, cancel_delivered INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS chat_events(sequence INTEGER PRIMARY KEY AUTOINCREMENT, room_id TEXT NOT NULL, payload TEXT NOT NULL);
+ author TEXT NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL, status TEXT NOT NULL, cursor INTEGER NOT NULL DEFAULT 0, cancel_delivered INTEGER NOT NULL DEFAULT 0,
+ chain_id TEXT, initiator_user_id TEXT, room_kind TEXT, context_json TEXT,
+ UNIQUE(message_id,owner_id,agent_id));
+CREATE TABLE IF NOT EXISTS chat_chains(id TEXT PRIMARY KEY, room_id TEXT NOT NULL, initiator_user_id TEXT NOT NULL,
+ stopped INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS chat_member_handles(room_id TEXT NOT NULL, actor_id TEXT NOT NULL, handle TEXT NOT NULL,
+ PRIMARY KEY(room_id,actor_id), UNIQUE(room_id,handle));
+CREATE TABLE IF NOT EXISTS chat_events(sequence INTEGER PRIMARY KEY AUTOINCREMENT, room_id TEXT NOT NULL, payload TEXT NOT NULL, recipient_user_id TEXT);
 CREATE INDEX IF NOT EXISTS chat_events_room ON chat_events(room_id,sequence);
 `;
 interface MessageRow {
@@ -55,6 +63,10 @@ interface RunRow {
   created_at: number;
   status: ChatRun["status"];
   cursor: number;
+  chain_id: string | null;
+  initiator_user_id: string | null;
+  room_kind: ChatRoom["kind"] | null;
+  context_json: string | null;
 }
 function message(row: MessageRow): ChatMessage {
   return {
@@ -81,12 +93,278 @@ function run(row: RunRow): ChatRun {
     createdAt: row.created_at,
     status: row.status,
     cursor: row.cursor,
+    ...(row.chain_id == null ? {} : { chainId: row.chain_id }),
+    ...(row.initiator_user_id == null ? {} : { initiatorUserId: row.initiator_user_id }),
+    ...(row.room_kind == null ? {} : { roomKind: row.room_kind }),
+    ...(row.context_json == null ? {} : { context: JSON.parse(row.context_json) as ChatRoomContext }),
   };
 }
 
 export class ChatStore {
   constructor(readonly db: Database) {
     db.exec(SCHEMA);
+    this.#migrate();
+  }
+  #migrate(): void {
+    this.db.transaction(() => {
+      const columns = (table: string) => (this.db.query(`PRAGMA table_info(${table})`).all() as { name: string }[]).map(row => row.name);
+      const rooms = columns("chat_rooms");
+      if (!columns("chat_events").includes("recipient_user_id")) this.db.exec("ALTER TABLE chat_events ADD COLUMN recipient_user_id TEXT");
+      if (!rooms.includes("owner_actor_id")) this.db.exec("ALTER TABLE chat_rooms ADD COLUMN owner_actor_id TEXT");
+      if (!rooms.includes("next_agent_alias")) this.db.exec("ALTER TABLE chat_rooms ADD COLUMN next_agent_alias INTEGER NOT NULL DEFAULT 1");
+      if (!columns("chat_messages").includes("relay_routed")) this.db.exec("ALTER TABLE chat_messages ADD COLUMN relay_routed INTEGER NOT NULL DEFAULT 0");
+      if (!columns("chat_runs").includes("chain_id")) {
+        this.db.exec(`ALTER TABLE chat_runs RENAME TO chat_runs_before_groups;
+          CREATE TABLE chat_runs(id TEXT PRIMARY KEY, room_id TEXT NOT NULL, message_id TEXT NOT NULL,
+            owner_id TEXT NOT NULL, agent_id TEXT NOT NULL, agent_revision INTEGER NOT NULL,
+            author TEXT NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL, status TEXT NOT NULL,
+            cursor INTEGER NOT NULL DEFAULT 0, cancel_delivered INTEGER NOT NULL DEFAULT 0,
+            chain_id TEXT, initiator_user_id TEXT, room_kind TEXT, context_json TEXT,
+            UNIQUE(message_id,owner_id,agent_id));
+          INSERT INTO chat_runs(id,room_id,message_id,owner_id,agent_id,agent_revision,author,body,created_at,status,cursor,cancel_delivered)
+            SELECT id,room_id,message_id,owner_id,agent_id,agent_revision,author,body,created_at,status,cursor,cancel_delivered FROM chat_runs_before_groups;
+          DROP TABLE chat_runs_before_groups;`);
+      }
+      this.db.exec(`UPDATE chat_rooms SET owner_actor_id=(SELECT actor_id FROM chat_members WHERE room_id=chat_rooms.id AND actor_id LIKE 'human:%' ORDER BY ordinal LIMIT 1)
+        WHERE owner_actor_id IS NULL;
+        CREATE INDEX IF NOT EXISTS chat_runs_chain ON chat_runs(chain_id);
+        CREATE INDEX IF NOT EXISTS chat_chains_room ON chat_chains(room_id);
+        INSERT OR IGNORE INTO chat_publications(message_id)
+          SELECT m.id FROM chat_messages m WHERE m.state='published'
+            AND NOT EXISTS(SELECT 1 FROM chat_publications p WHERE p.message_id=m.id) ORDER BY m.sequence;`);
+      // Existing direct worker requests remain byte-for-byte compatible on replay.
+      // Their optional chain metadata is resolved by the coordinator's legacy path.
+    }).immediate();
+  }
+  roomMembers(roomId: string): ChatActor[] {
+    return (this.db.query("SELECT actor_id FROM chat_members WHERE room_id=? ORDER BY ordinal").all(roomId) as { actor_id: string }[])
+      .map(row => this.#getActor(row.actor_id, roomId));
+  }
+  isActorMember(actorId: string, roomId: string): boolean {
+    return this.db.query("SELECT 1 FROM chat_members WHERE room_id=? AND actor_id=?").get(roomId, actorId) !== null;
+  }
+  #groupOwner(userId: string, roomId: string): ChatRoom {
+    const room = this.room(userId, roomId);
+    if (room.kind !== "group") throw new ChatError(409, "group_room_required");
+    if (room.ownerActorId !== `human:${userId}`) throw new ChatError(403, "room_owner_required");
+    return room;
+  }
+  #title(title: string): string {
+    const value = title.trim();
+    if (!value || value.length > 120) throw new ChatError(400, "invalid_request");
+    return value;
+  }
+  #agentActor(agent: PublishedAgent): ChatActor {
+    if (agent.id !== agentActorId(agent) || !agent.online) throw new ChatError(403, "agent_unavailable");
+    return { id: agent.id, kind: "agent", handle: agent.handle, displayName: agent.displayName,
+      ownerAccountId: agent.ownerAccountId, agentId: agent.agentId };
+  }
+  #addMembers(roomId: string, input: { humans?: AccountUser[]; agents?: PublishedAgent[] }): void {
+    const actors: ChatActor[] = [];
+    for (const user of input.humans ?? []) {
+      if (!user.enabled) throw new ChatError(403, "member_unavailable");
+      actors.push(humanActor(user));
+    }
+    for (const agent of input.agents ?? []) {
+      if (agent.pzoneAccess !== "public") throw new ChatError(403, "public_agent_required");
+      actors.push(this.#agentActor(agent));
+    }
+    const unique = [...new Map(actors.map(actor => [actor.id, actor])).values()];
+    const current = this.roomMembers(roomId);
+    if (new Set([...current, ...unique].map(actor => actor.id)).size > 100) throw new ChatError(400, "room_member_limit");
+    let ordinal = (this.db.query("SELECT COALESCE(MAX(ordinal),-1)+1 AS ordinal FROM chat_members WHERE room_id=?").get(roomId) as { ordinal: number }).ordinal;
+    let alias = (this.db.query("SELECT next_agent_alias FROM chat_rooms WHERE id=?").get(roomId) as { next_agent_alias: number }).next_agent_alias;
+    for (const actor of unique) {
+      this.#actor(actor);
+      if (this.isActorMember(actor.id, roomId)) continue;
+      const saved = this.db.query("SELECT handle FROM chat_member_handles WHERE room_id=? AND actor_id=?").get(roomId, actor.id) as { handle: string } | null;
+      let handle = saved?.handle ?? actor.handle;
+      if (saved === null && actor.kind === "agent") {
+        do { handle = `a${alias++}`; }
+        while (this.db.query("SELECT 1 FROM chat_member_handles WHERE room_id=? AND handle=?").get(roomId, handle) !== null);
+      }
+      const conflict = this.db.query("SELECT actor_id FROM chat_member_handles WHERE room_id=? AND handle=?").get(roomId, handle) as { actor_id: string } | null;
+      if (conflict !== null && conflict.actor_id !== actor.id) throw new ChatError(409, "mention_handle_conflict");
+      this.db.query("INSERT OR IGNORE INTO chat_member_handles(room_id,actor_id,handle) VALUES(?,?,?)").run(roomId, actor.id, handle);
+      this.db.query("INSERT INTO chat_members(room_id,actor_id,ordinal) VALUES(?,?,?)").run(roomId, actor.id, ordinal++);
+    }
+    this.db.query("UPDATE chat_rooms SET next_agent_alias=? WHERE id=?").run(alias, roomId);
+  }
+  createGroup(user: AccountUser, input: { title: string; humans: AccountUser[]; agents: PublishedAgent[] }): ChatRoom {
+    return this.db.transaction(() => {
+      const id = crypto.randomUUID();
+      this.db.query("INSERT INTO chat_rooms(id,kind,title,created_at,owner_actor_id) VALUES(?,'group',?,?,?)")
+        .run(id, this.#title(input.title), Date.now(), humanActor(user).id);
+      this.#addMembers(id, { humans: [user, ...input.humans], agents: input.agents });
+      this.#event({ type: "room", roomId: id });
+      return this.room(user.userId, id);
+    }).immediate();
+  }
+  renameRoom(userId: string, roomId: string, title: string): ChatRoom {
+    return this.db.transaction(() => {
+      this.#groupOwner(userId, roomId);
+      this.db.query("UPDATE chat_rooms SET title=? WHERE id=?").run(this.#title(title), roomId);
+      this.#event({ type: "room", roomId });
+      return this.room(userId, roomId);
+    }).immediate();
+  }
+  addMembers(userId: string, roomId: string, input: { humans?: AccountUser[]; agents?: PublishedAgent[] }): ChatRoom {
+    return this.db.transaction(() => {
+      this.#groupOwner(userId, roomId);
+      this.#addMembers(roomId, input);
+      this.#event({ type: "room", roomId });
+      return this.room(userId, roomId);
+    }).immediate();
+  }
+  removeMember(userId: string, roomId: string, actorId: string): ChatRoom {
+    return this.db.transaction(() => {
+      const room = this.#groupOwner(userId, roomId);
+      if (actorId === room.ownerActorId) throw new ChatError(409, "room_owner_required");
+      if (!this.isActorMember(actorId, roomId)) throw new ChatError(404, "not_found");
+      this.db.query("DELETE FROM chat_members WHERE room_id=? AND actor_id=?").run(roomId, actorId);
+      if (actorId.startsWith("human:")) {
+        this.db.query("UPDATE chat_chains SET stopped=1 WHERE room_id=? AND initiator_user_id=?").run(roomId, actorId.slice(6));
+        this.#event({ type: "room_removed", roomId }, actorId.slice(6));
+      }
+      for (const run of this.activeRuns().filter(run => run.roomId === roomId)) {
+        if (agentActorId(run) === actorId || run.author.id === actorId || !this.runAllowed(run)) this.cancel(run.runId);
+      }
+      // Relay permission is revoked permanently, including outputs completed just before removal.
+      this.db.query(`UPDATE chat_messages SET relay_routed=1 WHERE room_id=? AND actor_id=?`).run(roomId, actorId);
+      this.#event({ type: "room", roomId });
+      return this.room(userId, roomId);
+    }).immediate();
+  }
+  stop(userId: string, roomId: string): number {
+    return this.db.transaction(() => {
+      this.requireMember(userId, roomId);
+      this.db.query("UPDATE chat_chains SET stopped=1 WHERE room_id=?").run(roomId);
+      const active = this.activeRuns().filter(run => run.roomId === roomId);
+      for (const run of active) this.cancel(run.runId);
+      this.db.query("UPDATE chat_messages SET relay_routed=1 WHERE room_id=? AND run_id IS NOT NULL").run(roomId);
+      this.#event({ type: "room", roomId });
+      return active.length;
+    }).immediate();
+  }
+  #validMessage(body: string, clientKey: string): void {
+    if (!body.trim() || body.length > 64_000 || !clientKey || clientKey.length > 200) throw new ChatError(400, "invalid_request");
+  }
+  replayMessage(userId: string, roomId: string, body: string, clientKey: string): { message: ChatMessage; runs: ChatRun[]; replayed: true } | null {
+    this.#validMessage(body, clientKey);
+    this.requireMember(userId, roomId);
+    const old = this.db.query("SELECT * FROM chat_messages WHERE room_id=? AND requester_id=? AND client_key=?").get(roomId, userId, clientKey) as MessageRow | null;
+    if (old === null) return null;
+    if (old.body !== body) throw new ChatError(409, "idempotency_conflict");
+    return { message: message(old), runs: (this.db.query("SELECT * FROM chat_runs WHERE message_id=? ORDER BY rowid").all(old.id) as RunRow[]).map(run), replayed: true };
+  }
+  #context(roomId: string, triggerId: string): ChatRoomContext {
+    const room = this.db.query("SELECT kind,title FROM chat_rooms WHERE id=?").get(roomId) as { kind: ChatRoom["kind"]; title: string | null };
+    // A streaming message occupies its transcript position before it becomes
+    // context. Publication order includes messages sent while it was streaming
+    // and still keeps the actual triggering message last in the snapshot.
+    const rows = this.db.query(`SELECT m.* FROM chat_messages m JOIN chat_publications p ON p.message_id=m.id
+      WHERE m.room_id=? AND m.state='published'
+      AND p.sequence <= (SELECT sequence FROM chat_publications WHERE message_id=?) ORDER BY p.sequence`).all(roomId, triggerId) as MessageRow[];
+    const context = { ...room, members: this.roomMembers(roomId), messages: rows.map(row => ({ ...message(row), author: this.#getActor(row.actor_id, roomId) })) };
+    if (Buffer.byteLength(JSON.stringify(context)) > 256 * 1024) throw new ChatError(413, "room_context_too_large");
+    return context;
+  }
+  #createRun(input: { roomId: string; trigger: ChatMessage; author: ChatActor; agent: PublishedAgent; chainId: string; initiatorUserId: string; kind: ChatRoom["kind"]; context?: ChatRoomContext }): ChatRun {
+    const id = crypto.randomUUID(), now = Date.now();
+    this.db.query(`INSERT INTO chat_runs(id,room_id,message_id,owner_id,agent_id,agent_revision,author,body,created_at,status,chain_id,initiator_user_id,room_kind,context_json)
+      VALUES(?,?,?,?,?,?,?,?,?,'queued',?,?,?,?)`).run(id, input.roomId, input.trigger.id, input.agent.ownerAccountId, input.agent.agentId,
+      input.agent.revision, JSON.stringify(input.author), input.trigger.body, now, input.chainId, input.initiatorUserId, input.kind,
+      input.context === undefined ? null : JSON.stringify(input.context));
+    return this.getRun(id)!;
+  }
+  admitMessage(user: AccountUser, roomId: string, body: string, clientKey: string, targets: PublishedAgent[]): { message: ChatMessage; runs: ChatRun[]; replayed: boolean } {
+    return this.db.transaction(() => {
+      const previous = this.replayMessage(user.userId, roomId, body, clientKey);
+      if (previous !== null) return previous;
+      if (!user.enabled) throw new ChatError(403, "member_unavailable");
+      const room = this.room(user.userId, roomId);
+      const agents = [...new Map(targets.map(agent => [agent.id, agent])).values()];
+      if (room.kind === "direct" && (agents.length !== 1 || agents[0]!.id !== room.members.find(actor => actor.kind === "agent")?.id)) throw new ChatError(403, "agent_unavailable");
+      if (agents.length > 12) throw new ChatError(400, "chain_run_limit");
+      for (const agent of agents) {
+        this.#agentActor(agent);
+        if (!this.isActorMember(agent.id, roomId)) throw new ChatError(403, "agent_unavailable");
+        if (room.kind === "group" && agent.pzoneAccess !== "public") throw new ChatError(403, "public_agent_required");
+        if (agent.pzoneAccess === "private" && agent.ownerAccountId !== user.userId) throw new ChatError(403, "agent_unavailable");
+      }
+      const author = humanActor(user), id = crypto.randomUUID(), now = Date.now();
+      this.#actor(author);
+      this.db.query(`INSERT INTO chat_messages(id,room_id,actor_id,body,state,created_at,updated_at,requester_id,client_key)
+        VALUES(?,?,?,?,'published',?,?,?,?)`).run(id, roomId, author.id, body, now, now, user.userId, clientKey);
+      this.db.query("INSERT INTO chat_publications(message_id) VALUES(?)").run(id);
+      const created = this.getMessage(id)!;
+      const context = agents.length > 0 ? this.#context(roomId, id) : undefined;
+      const runs: ChatRun[] = [];
+      if (agents.length > 0) {
+        this.db.query("INSERT INTO chat_chains(id,room_id,initiator_user_id,created_at) VALUES(?,?,?,?)").run(id, roomId, user.userId, now);
+        for (const agent of agents) runs.push(this.#createRun({ roomId, trigger: created, author, agent, chainId: id,
+          initiatorUserId: user.userId, kind: room.kind, ...(context === undefined ? {} : { context }) }));
+      }
+      this.#event({ type: "message", roomId, message: created, author });
+      return { message: created, runs, replayed: false };
+    }).immediate();
+  }
+  runAllowed(input: ChatRun): boolean {
+    const current = this.getRun(input.runId);
+    if (current === null || current.status === "cancelled" || current.status === "failed") return false;
+    const userId = current.initiatorUserId ?? (current.author.kind === "human" ? current.author.id.slice(6) : "");
+    if (!userId || !this.isMember(userId, current.roomId) || !this.isActorMember(agentActorId(current), current.roomId) || !this.isActorMember(current.author.id, current.roomId)) return false;
+    if (current.chainId !== undefined) {
+      const chain = this.db.query("SELECT stopped FROM chat_chains WHERE id=?").get(current.chainId) as { stopped: number } | null;
+      if (chain === null || chain.stopped !== 0) return false;
+    }
+    return true;
+  }
+  pendingRelays(): { message: ChatMessage; run: ChatRun }[] {
+    const rows = this.db.query(`SELECT m.* FROM chat_messages m JOIN chat_rooms r ON r.id=m.room_id
+      JOIN chat_runs run ON run.id=m.run_id JOIN chat_publications p ON p.message_id=m.id
+      WHERE r.kind='group' AND run.status='completed' AND m.state='published' AND m.relay_routed=0 ORDER BY p.sequence LIMIT 200`).all() as (MessageRow & { run_id: string })[];
+    return rows.map(row => ({ message: message(row), run: this.getRun(row.run_id)! }));
+  }
+  #chainNotice(source: ChatMessage, sourceRun: ChatRun, code: string, body: string): void {
+    const id = createHash("sha256").update(JSON.stringify([sourceRun.chainId, code])).digest("hex");
+    if (this.getMessage(id) !== null) return;
+    const now = Date.now();
+    this.db.query("INSERT INTO chat_messages(id,room_id,actor_id,body,state,created_at,updated_at,relay_routed) VALUES(?,?,?,?,'failed',?,?,1)")
+      .run(id, source.roomId, source.actorId, body, now, now);
+    this.#event({ type: "message", roomId: source.roomId, message: this.getMessage(id)!, author: this.#getActor(source.actorId, source.roomId) });
+  }
+  relay(messageId: string, targets: PublishedAgent[]): ChatRun[] {
+    return this.db.transaction(() => {
+      const row = this.db.query("SELECT * FROM chat_messages WHERE id=? AND state='published' AND relay_routed=0 AND run_id IS NOT NULL").get(messageId) as (MessageRow & { run_id: string }) | null;
+      if (row === null) return [];
+      const sourceRun = this.getRun(row.run_id), source = message(row);
+      if (sourceRun !== null && (sourceRun.status === "queued" || sourceRun.status === "running")) return [];
+      this.db.query("UPDATE chat_messages SET relay_routed=1 WHERE id=?").run(messageId);
+      if (sourceRun?.roomKind !== "group" || sourceRun.chainId === undefined || sourceRun.initiatorUserId === undefined || !this.runAllowed(sourceRun)) return [];
+      const agents = [...new Map(targets.map(agent => [agent.id, agent])).values()].filter(agent =>
+        agent.id !== row.actor_id && agent.id === agentActorId(agent) && agent.online && agent.pzoneAccess === "public" && this.isActorMember(agent.id, row.room_id));
+      const counts = this.db.query("SELECT owner_id,agent_id,count(*) AS count FROM chat_runs WHERE chain_id=? GROUP BY owner_id,agent_id").all(sourceRun.chainId) as { owner_id: string; agent_id: string; count: number }[];
+      let remaining = 12 - counts.reduce((total, count) => total + count.count, 0);
+      const selected = agents.filter(agent => {
+        if (remaining <= 0 || (counts.find(count => count.owner_id === agent.ownerAccountId && count.agent_id === agent.agentId)?.count ?? 0) >= 3) return false;
+        remaining--; return true;
+      });
+      if (selected.length < agents.length) this.#chainNotice(source, sourceRun, "chain_run_limit", "本轮 Agent 对话已达到接话次数上限。发送新消息可开启新一轮。");
+      if (selected.length === 0) return [];
+      let context: ChatRoomContext;
+      try { context = this.#context(row.room_id, row.id); }
+      catch (error) {
+        if (!(error instanceof ChatError) || error.code !== "room_context_too_large") throw error;
+        this.db.query("UPDATE chat_chains SET stopped=1 WHERE id=?").run(sourceRun.chainId);
+        for (const active of this.activeRuns().filter(active => active.chainId === sourceRun.chainId)) this.cancel(active.runId);
+        this.#chainNotice(source, sourceRun, error.code, "Room 完整历史已超过上下文容量，本轮 Agent 接话已停止。请新建 Room 继续；历史没有被静默截断。");
+        return [];
+      }
+      const author = this.#getActor(row.actor_id, row.room_id);
+      return selected.map(agent => this.#createRun({ roomId: row.room_id, trigger: source, author, agent,
+        chainId: sourceRun.chainId!, initiatorUserId: sourceRun.initiatorUserId!, kind: "group", context }));
+    }).immediate();
   }
   #actor(actor: ChatActor): void {
     this.db
@@ -95,17 +373,20 @@ export class ChatStore {
       )
       .run(actor.id, JSON.stringify(actor));
   }
-  #getActor(id: string): ChatActor {
+  #getActor(id: string, roomId?: string): ChatActor {
     const row = this.db
       .query("SELECT payload FROM chat_actors WHERE id=?")
       .get(id) as { payload: string } | null;
     if (row === null) throw new ChatError(404, "not_found");
-    return JSON.parse(row.payload) as ChatActor;
+    const actor = JSON.parse(row.payload) as ChatActor;
+    if (roomId === undefined) return actor;
+    const alias = this.db.query("SELECT handle FROM chat_member_handles WHERE room_id=? AND actor_id=?").get(roomId, id) as { handle: string } | null;
+    return alias === null ? actor : { ...actor, handle: alias.handle };
   }
-  #event(event: ChatEvent): void {
+  #event(event: ChatEvent, recipientUserId?: string): void {
     this.db
-      .query("INSERT INTO chat_events(room_id,payload) VALUES(?,?)")
-      .run(event.roomId, JSON.stringify(event));
+      .query("INSERT INTO chat_events(room_id,payload,recipient_user_id) VALUES(?,?,?)")
+      .run(event.roomId, JSON.stringify(event), recipientUserId ?? null);
   }
   isMember(userId: string, roomId: string): boolean {
     return (
@@ -142,9 +423,9 @@ export class ChatStore {
         const id = crypto.randomUUID();
         this.db
           .query(
-            "INSERT INTO chat_rooms(id,kind,direct_key,created_at) VALUES(?,'direct',?,?)",
+            "INSERT INTO chat_rooms(id,kind,direct_key,created_at,owner_actor_id) VALUES(?,'direct',?,?,?)",
           )
-          .run(id, key, Date.now());
+          .run(id, key, Date.now(), actor.id);
         this.db
           .query(
             "INSERT INTO chat_members(room_id,actor_id,ordinal) VALUES(?,?,0),(?,?,1)",
@@ -164,14 +445,9 @@ export class ChatStore {
       kind: ChatRoom["kind"];
       title: string | null;
       created_at: number;
+      owner_actor_id: string | null;
     };
-    const members = (
-      this.db
-        .query(
-          "SELECT a.payload FROM chat_members m JOIN chat_actors a ON a.id=m.actor_id WHERE m.room_id=? ORDER BY m.ordinal",
-        )
-        .all(id) as { payload: string }[]
-    ).map((a) => JSON.parse(a.payload) as ChatActor);
+    const members = this.roomMembers(id);
     const last = this.db
       .query(
         "SELECT * FROM chat_messages WHERE room_id=? ORDER BY sequence DESC LIMIT 1",
@@ -181,6 +457,7 @@ export class ChatStore {
       id,
       kind: row.kind,
       title: row.title,
+      ownerActorId: row.owner_actor_id,
       members,
       lastMessage: last === null ? null : message(last),
       lastActivityAt: last?.updated_at ?? row.created_at,
@@ -205,75 +482,11 @@ export class ChatStore {
     return { ownerAccountId: actor.ownerAccountId, agentId: actor.agentId };
   }
   admit(
-    user: AccountUser,
-    roomId: string,
-    body: string,
-    clientKey: string,
-    agent: PublishedAgent,
+    user: AccountUser, roomId: string, body: string, clientKey: string, agent: PublishedAgent,
   ): { message: ChatMessage; run: ChatRun; replayed: boolean } {
-    if (
-      !body.trim() ||
-      body.length > 64_000 ||
-      !clientKey ||
-      clientKey.length > 200
-    )
-      throw new ChatError(400, "invalid_request");
-    return this.db
-      .transaction(() => {
-        const ref = this.roomAgent(user.userId, roomId);
-        if (
-          ref.agentId !== agent.agentId ||
-          ref.ownerAccountId !== agent.ownerAccountId
-        )
-          throw new ChatError(403, "agent_unavailable");
-        const old = this.db
-          .query(
-            "SELECT * FROM chat_messages WHERE room_id=? AND requester_id=? AND client_key=?",
-          )
-          .get(roomId, user.userId, clientKey) as MessageRow | null;
-        if (old !== null) {
-          if (old.body !== body)
-            throw new ChatError(409, "idempotency_conflict");
-          return {
-            message: message(old),
-            run: run(
-              this.db
-                .query("SELECT * FROM chat_runs WHERE message_id=?")
-                .get(old.id) as RunRow,
-            ),
-            replayed: true,
-          };
-        }
-        const author = humanActor(user);
-        this.#actor(author);
-        const id = crypto.randomUUID(),
-          runId = crypto.randomUUID(),
-          now = Date.now();
-        this.db
-          .query(
-            "INSERT INTO chat_messages(id,room_id,actor_id,body,state,created_at,updated_at,requester_id,client_key) VALUES(?,?,?,?,'published',?,?,?,?)",
-          )
-          .run(id, roomId, author.id, body, now, now, user.userId, clientKey);
-        this.db
-          .query(
-            "INSERT INTO chat_runs(id,room_id,message_id,owner_id,agent_id,agent_revision,author,body,created_at,status) VALUES(?,?,?,?,?,?,?,?,?,'queued')",
-          )
-          .run(
-            runId,
-            roomId,
-            id,
-            agent.ownerAccountId,
-            agent.agentId,
-            agent.revision,
-            JSON.stringify(author),
-            body,
-            now,
-          );
-        const created = this.getMessage(id)!;
-        this.#event({ type: "message", roomId, message: created, author });
-        return { message: created, run: this.getRun(runId)!, replayed: false };
-      })
-      .immediate();
+    const result = this.admitMessage(user, roomId, body, clientKey, [agent]);
+    if (result.runs[0] === undefined) throw new ChatError(409, "agent_unavailable");
+    return { message: result.message, run: result.runs[0], replayed: result.replayed };
   }
   getMessage(id: string): ChatMessage | null {
     const row = this.db
@@ -340,7 +553,7 @@ export class ChatStore {
             type: "message",
             roomId: item.room_id,
             message: this.getMessage(item.id)!,
-            author: this.#getActor(item.actor_id),
+            author: this.#getActor(item.actor_id, item.room_id),
           });
         }
         this.db
@@ -393,7 +606,7 @@ export class ChatStore {
             type: "message",
             roomId: item.room_id,
             message: this.getMessage(item.id)!,
-            author: this.#getActor(item.actor_id),
+            author: this.#getActor(item.actor_id, item.room_id),
           });
         }
       })
@@ -441,7 +654,7 @@ export class ChatStore {
             type: "message",
             roomId: current.roomId,
             message: this.getMessage(id)!,
-            author: this.#getActor(actorId),
+            author: this.#getActor(actorId, current.roomId),
           });
         } else if (
           output.streamSeq > old.streamSeq &&
@@ -457,6 +670,9 @@ export class ChatStore {
           old === null ||
           (old.state === "streaming" && output.streamSeq > old.streamSeq)
         ) {
+          if (output.state === "published") {
+            this.db.query("INSERT OR IGNORE INTO chat_publications(message_id) VALUES(?)").run(id);
+          }
           this.#event({
             type: "stream",
             roomId: current.roomId,
@@ -505,7 +721,7 @@ export class ChatStore {
     return {
       messages: selected.map((r) => ({
         ...message(r),
-        author: this.#getActor(r.actor_id),
+        author: this.#getActor(r.actor_id, r.room_id),
       })),
       nextBefore: hasMore ? selected[0]!.id : null,
     };
@@ -525,9 +741,11 @@ export class ChatStore {
     return (
       this.db
         .query(
-          "SELECT e.sequence,e.payload FROM chat_events e JOIN chat_members m ON m.room_id=e.room_id WHERE m.actor_id=? AND e.sequence>? ORDER BY e.sequence LIMIT ?",
+          `SELECT e.sequence,e.payload FROM chat_events e WHERE e.sequence>? AND
+          (e.recipient_user_id=? OR (e.recipient_user_id IS NULL AND EXISTS(SELECT 1 FROM chat_members m WHERE m.room_id=e.room_id AND m.actor_id=?)))
+          ORDER BY e.sequence LIMIT ?`,
         )
-        .all(`human:${userId}`, after, limit) as {
+        .all(after, userId, `human:${userId}`, limit) as {
         sequence: number;
         payload: string;
       }[]
