@@ -31,6 +31,7 @@ import {
   type PzoneRoomEvent,
   type PzoneRoomMessageInput,
   type PzoneRoomMessageResult,
+  type PzoneStreamApplyResult,
   type PzoneStreamChunk,
 } from "./client.ts";
 import {
@@ -45,6 +46,7 @@ const FEED_PAGE_SIZE = 100;
 const EVENT_CURSOR_SCOPE = "events";
 const FEED_CURSOR_SCOPE = "feed";
 const ROOM_CURSOR_SCOPE = "rooms";
+const DEFAULT_KEEPALIVE_MS = 30_000;
 
 export interface PzoneCursorPort {
   getChannelCursor(connectionId: string, scope: string): number | null;
@@ -55,11 +57,11 @@ export interface PzoneBotClientPort {
   backlog(cursor: number): Promise<PzoneBotEvent[]>;
   feed(cursor: number, limit?: number): Promise<PzoneFeedPage>;
   reply(input: PzoneReplyInput): Promise<PzoneReplyResult>;
-  stream(postId: string, chunk: PzoneStreamChunk): Promise<{ applied: boolean }>;
+  stream(postId: string, chunk: PzoneStreamChunk): Promise<PzoneStreamApplyResult>;
   markSeen(postId: string): Promise<void>;
   roomBacklog(cursor: number): Promise<PzoneRoomEvent[]>;
   sendRoomMessage(input: PzoneRoomMessageInput): Promise<PzoneRoomMessageResult>;
-  streamRoomMessage(messageId: string, chunk: PzoneStreamChunk): Promise<{ applied: boolean }>;
+  streamRoomMessage(messageId: string, chunk: PzoneStreamChunk): Promise<PzoneStreamApplyResult>;
 }
 
 export type PzoneClientFactory = (input: {
@@ -80,6 +82,7 @@ export interface PzoneAdapterOptions {
   now?: () => number;
   onHealth?: HealthSink;
   pollIntervalMs?: number;
+  keepaliveMs?: number;
 }
 
 interface ConnectionState {
@@ -101,8 +104,15 @@ interface ConnectionState {
 interface StreamState {
   kind: "post" | "room";
   id: string;
+  connectionId: string;
+  target: MessageTarget;
   sequences: Map<string, number>;
   next: number;
+  body: string;
+  dead: boolean;
+  remoteFinalized: boolean;
+  keepaliveFailures: number;
+  lastActivityAt: number;
 }
 
 function errorText(error: unknown): string {
@@ -151,6 +161,7 @@ export class PzoneAdapter implements ChannelAdapter {
   readonly #now: () => number;
   readonly #onHealth: HealthSink | undefined;
   readonly #pollIntervalMs: number;
+  readonly #keepaliveMs: number;
   readonly #connections = new Map<string, ConnectionState>();
   readonly #health = new Map<string, ChannelHealth>();
   readonly #streams = new Map<string, StreamState>();
@@ -168,6 +179,7 @@ export class PzoneAdapter implements ChannelAdapter {
     this.#now = options.now ?? Date.now;
     this.#onHealth = options.onHealth;
     this.#pollIntervalMs = options.pollIntervalMs ?? 5_000;
+    this.#keepaliveMs = options.keepaliveMs ?? DEFAULT_KEEPALIVE_MS;
   }
 
   async connect(connection: ChannelConnection): Promise<void> {
@@ -239,6 +251,9 @@ export class PzoneAdapter implements ChannelAdapter {
     state.waitResolve?.();
     await state.loop;
     this.#connections.delete(connectionId);
+    for (const [streamId, stream] of [...this.#streams]) {
+      if (stream.connectionId === connectionId) this.#streams.delete(streamId);
+    }
     this.#setHealth(connectionId, "stopped", "");
   }
 
@@ -249,9 +264,16 @@ export class PzoneAdapter implements ChannelAdapter {
     if (state === undefined) {
       throw new Error(`PZone connection ${connectionId} is not active`);
     }
-    await this.#pollEvents(state);
-    await this.#pollFeed(state);
-    await this.#pollRooms(state);
+    let pollError: unknown = null;
+    try {
+      await this.#pollEvents(state);
+      await this.#pollFeed(state);
+      await this.#pollRooms(state);
+    } catch (error) {
+      pollError = error;
+    }
+    await this.#keepaliveIdleStreams(state);
+    if (pollError !== null) throw pollError;
     this.#setHealth(connectionId, "ready", "");
   }
 
@@ -340,6 +362,46 @@ export class PzoneAdapter implements ChannelAdapter {
     }
   }
 
+  async #keepaliveIdleStreams(state: ConnectionState): Promise<void> {
+    const connectionId = state.connection.connectionId;
+    for (const stream of [...this.#streams.values()]) {
+      if (stream.connectionId !== connectionId || stream.dead) continue;
+      if (this.#now() - stream.lastActivityAt < this.#keepaliveMs) continue;
+      stream.next += 1;
+      const chunk: PzoneStreamChunk = {
+        seq: stream.next,
+        content: "",
+        full: false,
+        final: false,
+        error: false,
+      };
+      try {
+        const result = await (stream.kind === "room"
+          ? state.client.streamRoomMessage(stream.id, chunk)
+          : state.client.stream(stream.id, chunk));
+        if (result.applied) {
+          stream.lastActivityAt = this.#now();
+          stream.keepaliveFailures = 0;
+          continue;
+        }
+        if (result.remoteState === "streaming") {
+          if (result.remoteSeq !== undefined) {
+            stream.next = Math.max(stream.next, result.remoteSeq);
+          }
+          stream.lastActivityAt = this.#now();
+          stream.keepaliveFailures = 0;
+          continue;
+        }
+        stream.dead = true;
+        stream.remoteFinalized = result.remoteState === "published";
+      } catch {
+        stream.keepaliveFailures += 1;
+        if (stream.keepaliveFailures >= 3) stream.dead = true;
+        continue;
+      }
+    }
+  }
+
   capabilities(connectionId: string): ChannelCapabilities {
     if (!this.#connections.has(connectionId)) {
       return {
@@ -396,7 +458,19 @@ export class PzoneAdapter implements ChannelAdapter {
           streaming: true,
           idempotencyKey: input.streamId,
         });
-        stream = { kind: "room", id: result.id, sequences: new Map(), next: 0 };
+        stream = {
+          kind: "room",
+          id: result.id,
+          connectionId: input.target.connectionId,
+          target: input.target,
+          sequences: new Map(),
+          next: 0,
+          body: input.content,
+          dead: false,
+          remoteFinalized: false,
+          keepaliveFailures: 0,
+          lastActivityAt: this.#now(),
+        };
       } else {
         const result = await state.client.reply({
           rootId: input.target.conversationId,
@@ -405,7 +479,19 @@ export class PzoneAdapter implements ChannelAdapter {
           streaming: true,
           idempotencyKey: input.streamId,
         });
-        stream = { kind: "post", id: result.id, sequences: new Map(), next: 0 };
+        stream = {
+          kind: "post",
+          id: result.id,
+          connectionId: input.target.connectionId,
+          target: input.target,
+          sequences: new Map(),
+          next: 0,
+          body: input.content,
+          dead: false,
+          remoteFinalized: false,
+          keepaliveFailures: 0,
+          lastActivityAt: this.#now(),
+        };
       }
     } catch (error) {
       throw sendError(error);
@@ -422,26 +508,81 @@ export class PzoneAdapter implements ChannelAdapter {
       );
     }
     const state = this.#state(input.connectionId);
+    const retry = stream.sequences.has(input.operationId);
     let sequence = stream.sequences.get(input.operationId);
     if (sequence === undefined) {
       stream.next += 1;
       sequence = stream.next;
       stream.sequences.set(input.operationId, sequence);
     }
-    try {
-      const chunk: PzoneStreamChunk = {
-        seq: sequence,
-        content: input.content,
-        full: input.full,
-        final: input.final,
-        error: input.error,
-      };
-      await (stream.kind === "room"
-        ? state.client.streamRoomMessage(stream.id, chunk)
-        : state.client.stream(stream.id, chunk));
-    } catch (error) {
-      throw sendError(error);
+    if (!retry) {
+      stream.body = input.full ? input.content : stream.body + input.content;
     }
+    const terminal = input.final || input.error;
+    if (!stream.dead) {
+      try {
+        const sendChunk = (chunk: PzoneStreamChunk) =>
+          stream.kind === "room"
+            ? state.client.streamRoomMessage(stream.id, chunk)
+            : state.client.stream(stream.id, chunk);
+        let chunk: PzoneStreamChunk = {
+          seq: sequence,
+          content: input.content,
+          full: input.full,
+          final: input.final,
+          error: input.error,
+        };
+        let result = await sendChunk(chunk);
+        let sends = 1;
+        while (
+          !result.applied &&
+          result.remoteState === "streaming" &&
+          result.remoteSeq !== chunk.seq &&
+          sends < 3
+        ) {
+          // Stale seq (a keepalive chunk advanced the server): resync and
+          // re-emit this operation with a fresh seq.
+          if (result.remoteSeq !== undefined) {
+            stream.next = Math.max(stream.next, result.remoteSeq);
+          }
+          stream.next += 1;
+          sequence = stream.next;
+          stream.sequences.set(input.operationId, sequence);
+          chunk = { ...chunk, seq: sequence };
+          result = await sendChunk(chunk);
+          sends += 1;
+        }
+        // A stale refusal echoing our own seq means the chunk already
+        // applied remotely and only the response was lost: never re-emit.
+        if (result.applied || result.remoteSeq === chunk.seq) {
+          stream.lastActivityAt = this.#now();
+          stream.keepaliveFailures = 0;
+          if (terminal) this.#streams.delete(input.streamId);
+          return;
+        }
+        stream.dead = true;
+        stream.remoteFinalized = result.remoteState === "published";
+      } catch (error) {
+        throw sendError(error);
+      }
+    }
+    if (terminal) {
+      stream.dead = true;
+      if (!stream.remoteFinalized) {
+        try {
+          await this.#fallbackSend(stream);
+        } catch (error) {
+          // Keep the dead stream so a retry replays the idempotent fallback.
+          throw sendError(error);
+        }
+      }
+      this.#streams.delete(input.streamId);
+    }
+  }
+
+  async #fallbackSend(stream: StreamState): Promise<void> {
+    if (stream.body.trim() === "") return;
+    await this.#reply(stream.target, stream.body, `${stream.id}:stream-fallback`);
   }
 
   async send(

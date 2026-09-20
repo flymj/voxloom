@@ -21,6 +21,8 @@ import {
   type PzoneFetch,
   type PzoneRoomEvent,
   type PzoneRoomMessageEvent,
+  type PzoneStreamApplyResult,
+  type PzoneStreamChunk,
 } from "../src/channels/pzone/client.ts";
 import {
   normalizePzoneEvent,
@@ -196,11 +198,57 @@ interface FakeClientState {
   roomMessages: { roomId: string; body: string; streaming?: boolean; idempotencyKey: string }[];
   roomStreams: { messageId: string; chunk: Record<string, unknown> }[];
   replyError?: PzoneApiError;
+  streamApplied?: boolean;
+  roomStreamApplied?: boolean;
+  streamError?: PzoneApiError;
+  roomStreamError?: PzoneApiError;
+  streamRemoteState?: "published" | "failed";
+  roomStreamRemoteState?: "published" | "failed";
+  backlogError?: Error;
+  remote: Map<string, { seq: number; state: string; body: string }>;
+}
+
+// Mirrors pzone resolveStreamUpdate so refusal semantics (stale_seq vs
+// not_streaming) reach the adapter the same way the real server sends them.
+function applyStreamMirror(
+  remote: Map<string, { seq: number; state: string; body: string }>,
+  id: string,
+  chunk: PzoneStreamChunk,
+): PzoneStreamApplyResult {
+  const current = remote.get(id);
+  if (current === undefined) return { applied: false };
+  if (current.state !== "streaming") {
+    return {
+      applied: false,
+      remoteState: current.state,
+      remoteSeq: current.seq,
+      remoteBody: current.body,
+    };
+  }
+  if (chunk.seq <= current.seq) {
+    return {
+      applied: false,
+      remoteState: "streaming",
+      remoteSeq: current.seq,
+      remoteBody: current.body,
+    };
+  }
+  current.seq = chunk.seq;
+  current.body = chunk.full ? chunk.content : current.body + chunk.content;
+  current.state = chunk.error ? "failed" : chunk.final ? "published" : "streaming";
+  return {
+    applied: true,
+    remoteState: current.state,
+    remoteSeq: current.seq,
+    remoteBody: current.body,
+  };
 }
 
 function fakeClient(state: FakeClientState): PzoneBotClientPort {
+  const remote = state.remote;
   return {
     async backlog(cursor: number) {
+      if (state.backlogError !== undefined) throw state.backlogError;
       state.backlogCursors.push(cursor);
       return state.backlogPages.shift() ?? [];
     },
@@ -213,11 +261,19 @@ function fakeClient(state: FakeClientState): PzoneBotClientPort {
     async reply(input) {
       if (state.replyError !== undefined) throw state.replyError;
       state.replies.push(input);
-      return { id: `reply-${state.replies.length}`, state: "published", replayed: false };
+      const id = `reply-${state.replies.length}`;
+      if (input.streaming) remote.set(id, { seq: 0, state: "streaming", body: input.body });
+      return { id, state: "published", replayed: false };
     },
     async stream(postId, chunk) {
       state.streams.push({ postId, chunk: { ...chunk } });
-      return { applied: true };
+      if (state.streamError !== undefined) throw state.streamError;
+      if (state.streamApplied !== undefined) {
+        const refused: PzoneStreamApplyResult = { applied: state.streamApplied };
+        if (state.streamRemoteState !== undefined) refused.remoteState = state.streamRemoteState;
+        return refused;
+      }
+      return applyStreamMirror(remote, postId, chunk);
     },
     async markSeen(postId) {
       state.seen.push(postId);
@@ -229,15 +285,19 @@ function fakeClient(state: FakeClientState): PzoneBotClientPort {
     async sendRoomMessage(input) {
       if (state.replyError !== undefined) throw state.replyError;
       state.roomMessages.push(input);
-      return {
-        id: `room-msg-${state.roomMessages.length}`,
-        state: input.streaming ? "streaming" : "published",
-        replayed: false,
-      };
+      const id = `room-msg-${state.roomMessages.length}`;
+      if (input.streaming) remote.set(id, { seq: 0, state: "streaming", body: input.body });
+      return { id, state: input.streaming ? "streaming" : "published", replayed: false };
     },
     async streamRoomMessage(messageId, chunk) {
       state.roomStreams.push({ messageId, chunk: { ...chunk } });
-      return { applied: true };
+      if (state.roomStreamError !== undefined) throw state.roomStreamError;
+      if (state.roomStreamApplied !== undefined) {
+        const refused: PzoneStreamApplyResult = { applied: state.roomStreamApplied };
+        if (state.roomStreamRemoteState !== undefined) refused.remoteState = state.roomStreamRemoteState;
+        return refused;
+      }
+      return applyStreamMirror(remote, messageId, chunk);
     },
   };
 }
@@ -247,6 +307,8 @@ function adapterWith(
   options: {
     cursors?: PzoneCursorPort;
     acceptInbound?: (event: ChannelEvent) => Promise<{ inboxId: string; duplicate: boolean }>;
+    now?: () => number;
+    keepaliveMs?: number;
   } = {},
 ): { adapter: PzoneAdapter; accepted: ChannelEvent[] } {
   const accepted: ChannelEvent[] = [];
@@ -260,8 +322,9 @@ function adapterWith(
     }),
     cursors: options.cursors ?? new MemoryCursors(),
     clientFactory: () => fakeClient(state),
-    now: () => RECEIVED_AT,
+    now: options.now ?? (() => RECEIVED_AT),
     pollIntervalMs: 60_000,
+    ...(options.keepaliveMs === undefined ? {} : { keepaliveMs: options.keepaliveMs }),
   });
   return { adapter, accepted };
 }
@@ -680,8 +743,518 @@ test("stream operations map to stable increasing sequences", async () => {
   await update("op-a", "one");
   await update("op-b", "two");
   await update("op-a", "one");
-  expect(state.streams.map((item) => item.chunk.seq)).toEqual([1, 2, 1]);
+  expect(state.streams.map((item) => item.chunk.seq)).toEqual([1, 2, 1, 3]);
   expect(state.streams.every((item) => item.postId === "reply-1")).toBe(true);
+  await adapter.disconnect("conn-pzone-1");
+});
+
+test("idle streams get empty keepalive chunks during polls", async () => {
+  const state = emptyClientState();
+  let now = RECEIVED_AT;
+  const { adapter } = adapterWith(state, { now: () => now, keepaliveMs: 30_000 });
+  await adapter.connect(connection());
+  await adapter.startStream({
+    target: {
+      connectionId: "conn-pzone-1",
+      conversationId: "root-1",
+      inboundTransportEventId: "post-1",
+      conversationKind: "group",
+      senderId: "actor-1",
+    },
+    streamId: "s-live",
+    templateId: "",
+    contentKey: "content",
+    content: "thinking",
+    title: "Scout",
+    feedbackEnabled: false,
+  });
+  await adapter.pollOnce("conn-pzone-1");
+  expect(state.streams).toHaveLength(0);
+  now += 31_000;
+  await adapter.pollOnce("conn-pzone-1");
+  expect(state.streams).toEqual([
+    { postId: "reply-1", chunk: { seq: 1, content: "", full: false, final: false, error: false } },
+  ]);
+  await adapter.updateStream({
+    connectionId: "conn-pzone-1",
+    streamId: "s-live",
+    operationId: "op1",
+    contentKey: "content",
+    content: "answer",
+    full: true,
+    final: true,
+    error: false,
+  });
+  expect(state.streams[1]!.chunk.seq).toBe(2);
+  now += 31_000;
+  await adapter.pollOnce("conn-pzone-1");
+  expect(state.streams).toHaveLength(2);
+  await adapter.disconnect("conn-pzone-1");
+});
+
+test("a reaped stream falls back to a plain full-text reply", async () => {
+  const state = { ...emptyClientState(), roomStreamApplied: false };
+  let now = RECEIVED_AT;
+  const { adapter } = adapterWith(state, { now: () => now });
+  await adapter.connect(connection());
+  await adapter.startStream({
+    target: {
+      connectionId: "conn-pzone-1",
+      conversationId: "room:ROOM1",
+      inboundTransportEventId: "msg-1",
+      conversationKind: "direct",
+      senderId: "human-1",
+    },
+    streamId: "s-reaped",
+    templateId: "",
+    contentKey: "content",
+    content: "thinking",
+    title: "Scout",
+    feedbackEnabled: false,
+  });
+  const update = (operationId: string, content: string, extra: Partial<{ full: boolean; final: boolean }> = {}) =>
+    adapter.updateStream({
+      connectionId: "conn-pzone-1",
+      streamId: "s-reaped",
+      operationId,
+      contentKey: "content",
+      content,
+      full: extra.full ?? true,
+      final: extra.final ?? false,
+      error: false,
+    });
+  await update("op1", "partial");
+  expect(state.roomMessages).toHaveLength(1);
+  now += 31_000;
+  await adapter.pollOnce("conn-pzone-1");
+  expect(state.roomStreams).toHaveLength(1);
+  await update("op2", "final answer", { final: true });
+  expect(state.roomMessages).toHaveLength(2);
+  expect(state.roomMessages[1]).toEqual({
+    roomId: "ROOM1",
+    body: "final answer",
+    streaming: false,
+    idempotencyKey: "room-msg-1:stream-fallback",
+  });
+  let error: unknown = null;
+  try {
+    await update("op3", "late");
+  } catch (cause) {
+    error = cause;
+  }
+  expect(error).toBeInstanceOf(ChannelSendError);
+  await adapter.disconnect("conn-pzone-1");
+});
+
+test("a retry after a keepalive chunk resyncs the stale seq instead of killing the stream", async () => {
+  const state = emptyClientState();
+  let now = RECEIVED_AT;
+  const { adapter } = adapterWith(state, { now: () => now, keepaliveMs: 30_000 });
+  await adapter.connect(connection());
+  await adapter.startStream({
+    target: {
+      connectionId: "conn-pzone-1",
+      conversationId: "root-1",
+      inboundTransportEventId: "post-1",
+      conversationKind: "group",
+      senderId: "actor-1",
+    },
+    streamId: "s-stale",
+    templateId: "",
+    contentKey: "content",
+    content: "thinking",
+    title: "Scout",
+    feedbackEnabled: false,
+  });
+  const update = (operationId: string, extra: Partial<{ full: boolean; final: boolean }> = {}) =>
+    adapter.updateStream({
+      connectionId: "conn-pzone-1",
+      streamId: "s-stale",
+      operationId,
+      contentKey: "content",
+      content: "part",
+      full: extra.full ?? false,
+      final: extra.final ?? false,
+      error: false,
+    });
+  await update("op1");
+  expect(state.streams).toHaveLength(1);
+  now += 31_000;
+  await adapter.pollOnce("conn-pzone-1");
+  expect(state.streams).toHaveLength(2);
+  await update("op1");
+  expect(state.streams).toHaveLength(4);
+  expect(state.streams[2]!.chunk.seq).toBe(1);
+  expect(state.streams[3]!.chunk.seq).toBe(3);
+  await update("op2", { final: true });
+  expect(state.streams[4]!.chunk.seq).toBe(4);
+  expect(state.replies).toHaveLength(1);
+  await adapter.disconnect("conn-pzone-1");
+});
+
+test("a remote-finalized stream is dropped without a duplicate fallback reply", async () => {
+  const state = emptyClientState();
+  const { adapter } = adapterWith(state, { now: () => RECEIVED_AT });
+  await adapter.connect(connection());
+  await adapter.startStream({
+    target: {
+      connectionId: "conn-pzone-1",
+      conversationId: "room:ROOM1",
+      inboundTransportEventId: "msg-1",
+      conversationKind: "direct",
+      senderId: "human-1",
+    },
+    streamId: "s-final",
+    templateId: "",
+    contentKey: "content",
+    content: "thinking",
+    title: "Scout",
+    feedbackEnabled: false,
+  });
+  state.roomStreamApplied = false;
+  state.roomStreamRemoteState = "published";
+  await adapter.updateStream({
+    connectionId: "conn-pzone-1",
+    streamId: "s-final",
+    operationId: "op1",
+    contentKey: "content",
+    content: "answer",
+    full: true,
+    final: true,
+    error: false,
+  });
+  expect(state.roomMessages).toHaveLength(1);
+  let error: unknown = null;
+  try {
+    await adapter.updateStream({
+      connectionId: "conn-pzone-1",
+      streamId: "s-final",
+      operationId: "op2",
+      contentKey: "content",
+      content: "late",
+      full: true,
+      final: true,
+      error: false,
+    });
+  } catch (cause) {
+    error = cause;
+  }
+  expect(error).toBeInstanceOf(ChannelSendError);
+  await adapter.disconnect("conn-pzone-1");
+});
+
+test("a reaped post stream falls back to a plain reply", async () => {
+  const state = { ...emptyClientState(), streamApplied: false };
+  const { adapter } = adapterWith(state, { now: () => RECEIVED_AT });
+  await adapter.connect(connection());
+  await adapter.startStream({
+    target: {
+      connectionId: "conn-pzone-1",
+      conversationId: "root-1",
+      inboundTransportEventId: "post-1",
+      conversationKind: "group",
+      senderId: "actor-1",
+    },
+    streamId: "s-post-reaped",
+    templateId: "",
+    contentKey: "content",
+    content: "thinking",
+    title: "Scout",
+    feedbackEnabled: false,
+  });
+  await adapter.updateStream({
+    connectionId: "conn-pzone-1",
+    streamId: "s-post-reaped",
+    operationId: "op1",
+    contentKey: "content",
+    content: "final answer",
+    full: true,
+    final: true,
+    error: false,
+  });
+  expect(state.replies).toHaveLength(2);
+  expect(state.replies[1]).toEqual({
+    rootId: "root-1",
+    parentId: "post-1",
+    body: "final answer",
+    streaming: false,
+    idempotencyKey: "reply-1:stream-fallback",
+  });
+  await adapter.disconnect("conn-pzone-1");
+});
+
+test("a failed fallback keeps the stream so a retry can replay it", async () => {
+  const state = { ...emptyClientState(), roomStreamApplied: false };
+  const { adapter } = adapterWith(state, { now: () => RECEIVED_AT });
+  await adapter.connect(connection());
+  await adapter.startStream({
+    target: {
+      connectionId: "conn-pzone-1",
+      conversationId: "room:ROOM1",
+      inboundTransportEventId: "msg-1",
+      conversationKind: "direct",
+      senderId: "human-1",
+    },
+    streamId: "s-fallback-retry",
+    templateId: "",
+    contentKey: "content",
+    content: "thinking",
+    title: "Scout",
+    feedbackEnabled: false,
+  });
+  state.replyError = new PzoneApiError(503, "rooms messages answered 503");
+  const terminal = () =>
+    adapter.updateStream({
+      connectionId: "conn-pzone-1",
+      streamId: "s-fallback-retry",
+      operationId: "op1",
+      contentKey: "content",
+      content: "answer",
+      full: true,
+      final: true,
+      error: false,
+    });
+  let error: unknown = null;
+  try {
+    await terminal();
+  } catch (cause) {
+    error = cause;
+  }
+  expect(error).toBeInstanceOf(ChannelSendError);
+  expect(state.roomMessages).toHaveLength(1);
+  delete state.replyError;
+  await terminal();
+  expect(state.roomMessages).toHaveLength(2);
+  expect(state.roomMessages[1]!.idempotencyKey).toBe("room-msg-1:stream-fallback");
+  let late: unknown = null;
+  try {
+    await terminal();
+  } catch (cause) {
+    late = cause;
+  }
+  expect(late).toBeInstanceOf(ChannelSendError);
+  await adapter.disconnect("conn-pzone-1");
+});
+
+test("repeated keepalive transport failures mark the stream dead", async () => {
+  const state = {
+    ...emptyClientState(),
+    streamError: new PzoneApiError(503, "stream answered 503"),
+  };
+  let now = RECEIVED_AT;
+  const { adapter } = adapterWith(state, { now: () => now, keepaliveMs: 30_000 });
+  await adapter.connect(connection());
+  await adapter.startStream({
+    target: {
+      connectionId: "conn-pzone-1",
+      conversationId: "root-1",
+      inboundTransportEventId: "post-1",
+      conversationKind: "group",
+      senderId: "actor-1",
+    },
+    streamId: "s-keepalive-fail",
+    templateId: "",
+    contentKey: "content",
+    content: "thinking",
+    title: "Scout",
+    feedbackEnabled: false,
+  });
+  for (let strike = 0; strike < 3; strike += 1) {
+    now += 31_000;
+    await adapter.pollOnce("conn-pzone-1");
+  }
+  expect(state.streams).toHaveLength(3);
+  now += 31_000;
+  await adapter.pollOnce("conn-pzone-1");
+  expect(state.streams).toHaveLength(3);
+  await adapter.updateStream({
+    connectionId: "conn-pzone-1",
+    streamId: "s-keepalive-fail",
+    operationId: "op1",
+    contentKey: "content",
+    content: "answer",
+    full: true,
+    final: true,
+    error: false,
+  });
+  expect(state.replies).toHaveLength(2);
+  expect(state.replies[1]!.idempotencyKey).toBe("reply-1:stream-fallback");
+  await adapter.disconnect("conn-pzone-1");
+});
+
+test("keepalive still runs when event polling fails", async () => {
+  const state = {
+    ...emptyClientState(),
+    backlogError: new PzoneApiError(503, "events answered 503"),
+  };
+  let now = RECEIVED_AT;
+  const { adapter } = adapterWith(state, { now: () => now, keepaliveMs: 30_000 });
+  await adapter.connect(connection());
+  await adapter.startStream({
+    target: {
+      connectionId: "conn-pzone-1",
+      conversationId: "root-1",
+      inboundTransportEventId: "post-1",
+      conversationKind: "group",
+      senderId: "actor-1",
+    },
+    streamId: "s-poll-fail",
+    templateId: "",
+    contentKey: "content",
+    content: "thinking",
+    title: "Scout",
+    feedbackEnabled: false,
+  });
+  now += 31_000;
+  let error: unknown = null;
+  try {
+    await adapter.pollOnce("conn-pzone-1");
+  } catch (cause) {
+    error = cause;
+  }
+  expect(error).toBeInstanceOf(PzoneApiError);
+  expect(state.streams).toHaveLength(1);
+  await adapter.disconnect("conn-pzone-1");
+});
+
+test("a server-reaped stream falls back with the initial content included", async () => {
+  const state = emptyClientState();
+  const { adapter } = adapterWith(state, { now: () => RECEIVED_AT });
+  await adapter.connect(connection());
+  await adapter.startStream({
+    target: {
+      connectionId: "conn-pzone-1",
+      conversationId: "root-1",
+      inboundTransportEventId: "post-1",
+      conversationKind: "group",
+      senderId: "actor-1",
+    },
+    streamId: "s-reaped-body",
+    templateId: "",
+    contentKey: "content",
+    content: "thinking",
+    title: "Scout",
+    feedbackEnabled: false,
+  });
+  await adapter.updateStream({
+    connectionId: "conn-pzone-1",
+    streamId: "s-reaped-body",
+    operationId: "op1",
+    contentKey: "content",
+    content: " part1",
+    full: false,
+    final: false,
+    error: false,
+  });
+  const reaped = state.remote.get("reply-1");
+  expect(reaped?.body).toBe("thinking part1");
+  reaped!.state = "failed";
+  await adapter.updateStream({
+    connectionId: "conn-pzone-1",
+    streamId: "s-reaped-body",
+    operationId: "op2",
+    contentKey: "content",
+    content: " part2",
+    full: false,
+    final: true,
+    error: false,
+  });
+  expect(state.replies).toHaveLength(2);
+  expect(state.replies[1]!.body).toBe("thinking part1 part2");
+  await adapter.disconnect("conn-pzone-1");
+});
+
+test("an operationId retry whose chunk already applied does not re-emit", async () => {
+  const state = emptyClientState();
+  const { adapter } = adapterWith(state, { now: () => RECEIVED_AT });
+  await adapter.connect(connection());
+  await adapter.startStream({
+    target: {
+      connectionId: "conn-pzone-1",
+      conversationId: "root-1",
+      inboundTransportEventId: "post-1",
+      conversationKind: "group",
+      senderId: "actor-1",
+    },
+    streamId: "s-lost-ack",
+    templateId: "",
+    contentKey: "content",
+    content: "thinking",
+    title: "Scout",
+    feedbackEnabled: false,
+  });
+  const chunk = {
+    connectionId: "conn-pzone-1",
+    streamId: "s-lost-ack",
+    operationId: "op1",
+    contentKey: "content",
+    content: "answer",
+    full: false,
+    final: false,
+    error: false,
+  };
+  await adapter.updateStream(chunk);
+  await adapter.updateStream(chunk);
+  expect(state.streams.map((entry) => entry.chunk.seq)).toEqual([1, 1]);
+  await adapter.updateStream({ ...chunk, operationId: "op2", content: " more", final: true });
+  expect(state.streams.map((entry) => entry.chunk.seq)).toEqual([1, 1, 2]);
+  expect(state.replies).toHaveLength(1);
+  await adapter.disconnect("conn-pzone-1");
+});
+
+test("a successful stream update resets keepalive failure strikes", async () => {
+  const state: FakeClientState = {
+    ...emptyClientState(),
+    streamError: new PzoneApiError(503, "stream answered 503"),
+  };
+  let now = RECEIVED_AT;
+  const { adapter } = adapterWith(state, { now: () => now, keepaliveMs: 30_000 });
+  await adapter.connect(connection());
+  await adapter.startStream({
+    target: {
+      connectionId: "conn-pzone-1",
+      conversationId: "root-1",
+      inboundTransportEventId: "post-1",
+      conversationKind: "group",
+      senderId: "actor-1",
+    },
+    streamId: "s-strike-reset",
+    templateId: "",
+    contentKey: "content",
+    content: "thinking",
+    title: "Scout",
+    feedbackEnabled: false,
+  });
+  now += 31_000;
+  await adapter.pollOnce("conn-pzone-1");
+  now += 31_000;
+  await adapter.pollOnce("conn-pzone-1");
+  delete state.streamError;
+  await adapter.updateStream({
+    connectionId: "conn-pzone-1",
+    streamId: "s-strike-reset",
+    operationId: "op1",
+    contentKey: "content",
+    content: "answer",
+    full: false,
+    final: false,
+    error: false,
+  });
+  state.streamError = new PzoneApiError(503, "stream answered 503");
+  now += 31_000;
+  await adapter.pollOnce("conn-pzone-1");
+  delete state.streamError;
+  await adapter.updateStream({
+    connectionId: "conn-pzone-1",
+    streamId: "s-strike-reset",
+    operationId: "op2",
+    contentKey: "content",
+    content: " done",
+    full: false,
+    final: true,
+    error: false,
+  });
+  expect(state.replies).toHaveLength(1);
   await adapter.disconnect("conn-pzone-1");
 });
 
@@ -1138,6 +1711,7 @@ function emptyClientState(): FakeClientState {
     backlogPages: [], feedPages: [], backlogCursors: [], feedCursors: [],
     replies: [], streams: [], seen: [],
     roomPages: [], roomCursors: [], roomMessages: [], roomStreams: [],
+    remote: new Map(),
   };
 }
 

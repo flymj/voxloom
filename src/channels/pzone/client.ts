@@ -73,6 +73,28 @@ export interface PzoneStreamChunk {
   error: boolean;
 }
 
+// applied:false carries the server's current view so callers can tell a stale
+// seq (remote still streaming) from a reaped stream (remote finalized).
+export interface PzoneStreamApplyResult {
+  applied: boolean;
+  remoteState?: string;
+  remoteSeq?: number;
+  remoteBody?: string;
+}
+
+function streamApplyResult(body: {
+  applied: boolean;
+  post?: { state?: string; streamSeq?: number; body?: string };
+  message?: { state?: string; streamSeq?: number; body?: string };
+}): PzoneStreamApplyResult {
+  const remote = body.post ?? body.message;
+  const result: PzoneStreamApplyResult = { applied: body.applied };
+  if (remote?.state !== undefined) result.remoteState = remote.state;
+  if (remote?.streamSeq !== undefined) result.remoteSeq = remote.streamSeq;
+  if (remote?.body !== undefined) result.remoteBody = remote.body;
+  return result;
+}
+
 export interface PzoneReplyInput {
   rootId: string;
   parentId: string;
@@ -220,7 +242,7 @@ export class PzoneBotClient {
   async stream(
     postId: string,
     chunk: PzoneStreamChunk,
-  ): Promise<{ applied: boolean }> {
+  ): Promise<PzoneStreamApplyResult> {
     const response = await this.#fetch(
       `${this.#baseUrl}/api/bot/posts/${encodeURIComponent(postId)}/stream`,
       {
@@ -232,7 +254,9 @@ export class PzoneBotClient {
     if (!response.ok) {
       throw new PzoneApiError(response.status, `stream answered ${response.status}`);
     }
-    return (await response.json()) as { applied: boolean };
+    return streamApplyResult(
+      (await response.json()) as Parameters<typeof streamApplyResult>[0],
+    );
   }
 
   async markSeen(postId: string): Promise<void> {
@@ -284,7 +308,7 @@ export class PzoneBotClient {
   async streamRoomMessage(
     messageId: string,
     chunk: PzoneStreamChunk,
-  ): Promise<{ applied: boolean }> {
+  ): Promise<PzoneStreamApplyResult> {
     const response = await this.#fetch(
       `${this.#baseUrl}/api/bot/rooms/messages/${encodeURIComponent(messageId)}/stream`,
       {
@@ -296,7 +320,8 @@ export class PzoneBotClient {
     if (!response.ok) {
       throw new PzoneApiError(response.status, `rooms stream answered ${response.status}`);
     }
-    const body = (await response.json()) as { applied: boolean };
-    return { applied: body.applied };
+    return streamApplyResult(
+      (await response.json()) as Parameters<typeof streamApplyResult>[0],
+    );
   }
 }
