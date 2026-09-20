@@ -295,12 +295,24 @@ function validateWorkerLayout(layout: AccountTenantLayout, kind: AccountWorkerKi
   if (realpathSync(layout.root) !== layout.root) throw new Error("Account root is not canonical");
 }
 
-export function accountWorkerCommand(layout: AccountTenantLayout, kind: AccountWorkerKind): string[] {
+export function accountSandboxEnabled(environment: Readonly<Record<string, string | undefined>> = process.env): boolean {
+  const raw = environment.VOXLOOM_ACCOUNT_SANDBOX?.trim().toLowerCase() ?? "";
+  if (raw === "" || raw === "0" || raw === "false") return false;
+  if (raw === "1" || raw === "true") return true;
+  throw new Error("VOXLOOM_ACCOUNT_SANDBOX must be 1 or 0");
+}
+
+export function accountWorkerCommand(
+  layout: AccountTenantLayout,
+  kind: AccountWorkerKind,
+  options?: { sandbox?: boolean },
+): string[] {
   validateWorkerLayout(layout, kind);
   const args = ["--data-dir", layout.root, "account-worker", "--kind", kind];
   const invocation = BUILD_INFO.binaryMode === "compiled"
     ? [process.execPath, ...args]
     : [process.execPath, resolve(import.meta.dir, "../main.ts"), ...args];
+  if (!(options?.sandbox ?? accountSandboxEnabled())) return invocation;
   if (process.platform === "linux") return bubblewrapCommand(layout, invocation);
   if (process.platform !== "darwin") throw new Error("Account workers are unsupported on this platform");
   const sandbox = "/usr/bin/sandbox-exec";
