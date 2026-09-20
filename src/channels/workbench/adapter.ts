@@ -1,3 +1,11 @@
+import type { ChatAdapter } from "../chat/adapter.ts";
+import { ChatHttp } from "../../chat/http.ts";
+import { ChatStore } from "../../chat/store.ts";
+import { TenantAgentDirectory } from "../../chat/directory.ts";
+import { ChatCoordinator } from "../../chat/coordinator.ts";
+import { ChatWorkerClient } from "../../chat/worker-client.ts";
+import { ChatWorkerPool } from "../../chat/worker-pool.ts";
+import { accountSandboxEnabled } from "../../accounts/tenant-layout.ts";
 import { timingSafeEqual } from "node:crypto";
 import { createHash } from "node:crypto";
 
@@ -81,6 +89,8 @@ export interface WorkbenchAdapterOptions {
   paths?: VoxLoomPaths;
   accountWorker?: boolean;
   accountWorkers?: AccountWorkerPool;
+  chatWorkers?: AccountWorkerPool;
+  chat?: Pick<ChatAdapter, "handle">;
 }
 
 interface ConnectionState {
@@ -182,6 +192,11 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
   readonly #workspaces: WorkspaceManager | undefined;
   readonly #paths: VoxLoomPaths | undefined;
   readonly #accountWorker: boolean;
+  readonly #chat: Pick<ChatAdapter, "handle"> | undefined;
+  #chatHttp: ChatHttp | null = null;
+  #chatCoordinator: ChatCoordinator | null = null;
+  readonly #providedChatWorkers: AccountWorkerPool | undefined;
+  #chatWorkers: AccountWorkerPool | null = null;
   readonly #workerApiToken = crypto.randomUUID().replaceAll("-", "");
   #workerPort: number | null = null;
   readonly #providedAccountWorkers: AccountWorkerPool | undefined;
@@ -200,6 +215,8 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
   #openUrl: string | null = null;
 
   constructor(options: WorkbenchAdapterOptions) {
+    this.#chat = options.chat;
+    this.#providedChatWorkers = options.chatWorkers;
     this.#credentials = options.credentials;
     this.#acceptInbound = options.acceptInbound;
     this.#now = options.now ?? Date.now;
@@ -257,6 +274,12 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     this.#connections.clear();
     this.#openUrl = null;
     this.#origin = "";
+    this.#chatHttp?.close();
+    this.#chatHttp = null;
+    this.#chatCoordinator?.close();
+    this.#chatCoordinator = null;
+    const closingChat = this.#chatWorkers?.close();
+    this.#chatWorkers = null;
     this.#accountHttp = null;
     if (this.#server !== null) {
       this.#server.stop(true);
@@ -268,7 +291,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     this.#knowledgeReconciler = null;
     const workers = this.#accountWorkers;
     this.#accountWorkers = null;
-    if (workers === null) return Promise.all([this.#closingWorkers, closingKnowledge]).then(() => {});
+    if (workers === null) return Promise.all([this.#closingWorkers, closingKnowledge, closingChat]).then(() => {});
     // Close immediately, even if reconcile is still awaiting worker readiness.
     // The manager cancels its own children; a broken pool cannot block shutdown.
     const reconciling = this.#accountReconcile;
@@ -277,6 +300,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     const pending = Promise.all([
       reconciling,
       closingKnowledge,
+      closingChat,
       Promise.resolve().then(() => workers.close()),
     ]).then(() => {}, () => {});
     const closing = Promise.race([
@@ -296,6 +320,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
   #reconcileAccounts(workers: AccountWorkerPool): Promise<void> {
     if (this.#accountWorkers !== workers) return Promise.resolve();
     void this.#knowledgeReconciler?.reconcile();
+    void this.#chatWorkers?.reconcile().catch(() => {});
     if (this.#accountReconcile !== null) return this.#accountReconcile;
     const pending = Promise.resolve().then(async () => {
       if (this.#accountWorkers === workers) await workers.reconcile();
@@ -539,6 +564,17 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
           paths: this.#paths, accounts: this.#registry.accounts(), kind: "serve",
         }));
       this.#accountWorkers = workers;
+      if (workers !== null && this.#paths !== undefined && this.#registry !== undefined && this.#accountHttp !== null) {
+        const store = new ChatStore(this.#registry.chatDatabase());
+        const directory = new TenantAgentDirectory(this.#paths, this.#registry.accounts());
+        const chatWorkers = this.#providedChatWorkers ?? new ChatWorkerPool({ paths: this.#paths, accounts: this.#registry.accounts() });
+        this.#chatWorkers = chatWorkers;
+        const coordinator = new ChatCoordinator(store, directory, new ChatWorkerClient(chatWorkers));
+        this.#chatCoordinator = coordinator;
+        this.#chatHttp = new ChatHttp({ auth: this.#accountHttp, store, directory, origin: this.#origin,
+          wake: () => coordinator.wake(), canExecute: () => accountSandboxEnabled() });
+        coordinator.start();
+      }
       if (workers !== null) {
         this.#accountTimer = setInterval(() => { void this.#reconcileAccounts(workers); }, 5_000);
         this.#accountTimer.unref?.();
@@ -569,6 +605,13 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     if (request.method === "GET" && url.pathname === "/assets/workbench.js") {
       return textResponse(WORKBENCH_JS, "text/javascript; charset=utf-8");
     }
+    if (url.pathname.startsWith("/internal/chat/")) {
+      if (!this.#accountWorker || this.#chat === undefined) return jsonResponse(404, { code: "not_found" });
+      if (!authorized(request, token)) return jsonResponse(401, { code: "unauthorized" });
+      return await this.#chat.handle(request) ?? jsonResponse(404, { code: "not_found" });
+    }
+    const chatResponse = await this.#chatHttp?.handle(request);
+    if (chatResponse != null) return chatResponse;
     const authResponse = await this.#accountHttp?.handle(request);
     if (authResponse != null) return authResponse;
     if (!/^\/api\/workbench\/v1(?:\/|$)/u.test(url.pathname)) {

@@ -1,0 +1,100 @@
+import type { AccountUser } from "../accounts/store.ts";
+
+export interface AgentRef {
+  ownerAccountId: string;
+  agentId: string;
+}
+export interface ChatActor {
+  id: string;
+  kind: "human" | "agent";
+  handle: string;
+  displayName: string;
+  ownerAccountId?: string;
+  agentId?: string;
+}
+export interface PublishedAgent extends ChatActor {
+  ownerAccountId: string;
+  agentId: string;
+  kind: "agent";
+  ownerDisplayName: string;
+  pzoneAccess: "private" | "public";
+  online: boolean;
+  revision: number;
+}
+export type MessageState = "streaming" | "published" | "failed";
+export interface ChatMessage {
+  id: string;
+  roomId: string;
+  actorId: string;
+  body: string;
+  state: MessageState;
+  streamSeq: number;
+  createdAt: number;
+  updatedAt: number;
+}
+export interface ChatRoom {
+  id: string;
+  kind: "direct" | "group";
+  title: string | null;
+  members: ChatActor[];
+  lastMessage: ChatMessage | null;
+  lastActivityAt: number;
+}
+export interface ChatRun extends AgentRef {
+  runId: string;
+  roomId: string;
+  messageId: string;
+  author: ChatActor;
+  agentRevision: number;
+  body: string;
+  createdAt: number;
+  status: "queued" | "running" | "completed" | "cancelled" | "failed";
+  cursor: number;
+}
+export interface WorkerChatOutput {
+  messageKey: string;
+  body: string;
+  state: MessageState;
+  streamId: string;
+  streamSeq: number;
+}
+export type ChatEvent =
+  | { type: "room"; roomId: string }
+  | { type: "message"; roomId: string; message: ChatMessage; author: ChatActor }
+  | {
+      type: "stream";
+      roomId: string;
+      messageId: string;
+      body: string;
+      state: MessageState;
+      authorActorId: string;
+      runId: string;
+      streamId: string;
+      streamSeq: number;
+    };
+export interface ChatDirectory {
+  list(userId: string): PublishedAgent[];
+  get(userId: string, ref: AgentRef): PublishedAgent | null;
+}
+export class ChatError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+  ) {
+    super(code);
+  }
+}
+export function humanActor(user: AccountUser): ChatActor {
+  return {
+    id: `human:${user.userId}`,
+    kind: "human",
+    handle: user.username,
+    displayName: user.displayName,
+  };
+}
+export function agentActorId(ref: AgentRef): string {
+  return `agent:${ref.ownerAccountId}:${ref.agentId}`;
+}
+export function runtimeConversationId(roomId: string, agentId: string): string {
+  return `room:${roomId}:agent:${agentId}`;
+}

@@ -1,0 +1,166 @@
+import { afterEach, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { ChatStore } from "../src/chat/store.ts";
+import {
+  ChatCoordinator,
+  type ChatExecutionPort,
+} from "../src/chat/coordinator.ts";
+import type { PublishedAgent } from "../src/chat/model.ts";
+const dbs: Database[] = [];
+afterEach(() => dbs.splice(0).forEach((db) => db.close()));
+function fixture() {
+  const db = new Database(":memory:");
+  dbs.push(db);
+  const store = new ChatStore(db);
+  const user = {
+    userId: "bob",
+    username: "bob",
+    displayName: "Bob",
+    enabled: true,
+  };
+  const agent: PublishedAgent = {
+    id: "agent:alice:helper",
+    kind: "agent",
+    handle: "helper",
+    displayName: "Helper",
+    ownerAccountId: "alice",
+    agentId: "helper",
+    ownerDisplayName: "Alice",
+    pzoneAccess: "public",
+    online: true,
+    revision: 1,
+  };
+  const room = store.openDirect(user, agent);
+  const { run } = store.admit(user, room.id, "hello", "one", agent);
+  return { store, room, run, user, agent };
+}
+test("coordinator delivers persisted worker outputs and completes a run", async () => {
+  const f = fixture();
+  const port: ChatExecutionPort = {
+    dispatch: async () => {},
+    cancel: async () => {},
+    poll: async () => ({
+      events: [
+        {
+          sequence: 1,
+          output: {
+            messageKey: "reply",
+            body: "Actual worker answer",
+            state: "published",
+            streamId: "reply",
+            streamSeq: 1,
+          },
+        },
+      ],
+      complete: true,
+    }),
+  };
+  const coordinator = new ChatCoordinator(
+    f.store,
+    { list: () => [f.agent], get: () => f.agent },
+    port,
+  );
+  await coordinator.tick();
+  expect(
+    f.store.messages(f.user.userId, f.room.id).messages.map((m) => m.body),
+  ).toEqual(["hello", "Actual worker answer"]);
+  expect(f.store.getRun(f.run.runId)?.status).toBe("completed");
+  coordinator.close();
+});
+test("revocation during in-flight worker polling blocks history and remains cancelled after republication", async () => {
+  const f = fixture();
+  const polling = Promise.withResolvers<void>(),
+    release = Promise.withResolvers<void>();
+  const port: ChatExecutionPort = {
+    dispatch: async () => {},
+    cancel: async () => {},
+    poll: async () => {
+      polling.resolve();
+      await release.promise;
+      return {
+        events: [
+          {
+            sequence: 1,
+            output: {
+              messageKey: "reply",
+              body: "must stay private",
+              state: "published",
+              streamId: "reply",
+              streamSeq: 1,
+            },
+          },
+        ],
+        complete: true,
+      };
+    },
+  };
+  const coordinator = new ChatCoordinator(
+    f.store,
+    { list: () => [f.agent], get: () => f.agent },
+    port,
+  );
+  const pending = coordinator.tick();
+  await polling.promise;
+  f.agent.revision = 2;
+  release.resolve();
+  await pending;
+  expect(f.store.getRun(f.run.runId)?.status).toBe("cancelled");
+  f.agent.revision = 3;
+  await coordinator.tick();
+  expect(
+    f.store.messages(f.user.userId, f.room.id).messages.map((m) => m.body),
+  ).toEqual(["hello"]);
+  coordinator.close();
+});
+
+test("cancellation is retried durably after a worker transport failure", async () => {
+  const f = fixture();
+  let attempts = 0;
+  const port: ChatExecutionPort = {
+    dispatch: async () => {},
+    poll: async () => ({ events: [], complete: false }),
+    cancel: async () => {
+      if (++attempts === 1) throw new Error("temporary outage");
+    },
+  };
+  const coordinator = new ChatCoordinator(
+    f.store,
+    { list: () => [], get: () => null },
+    port,
+  );
+  await coordinator.tick();
+  expect(f.store.pendingCancellations()).toHaveLength(1);
+  await coordinator.tick();
+  expect(f.store.pendingCancellations()).toHaveLength(0);
+  expect(attempts).toBe(2);
+  coordinator.close();
+});
+
+test("a permanent malformed worker response stops the run with a safe visible failure", async () => {
+  const f = fixture();
+  let cancellations = 0;
+  const { ChatError } = await import("../src/chat/model.ts");
+  const port: ChatExecutionPort = {
+    dispatch: async () => {},
+    poll: async () => {
+      throw new ChatError(502, "invalid_worker_response");
+    },
+    cancel: async () => {
+      cancellations++;
+    },
+  };
+  const coordinator = new ChatCoordinator(
+    f.store,
+    { list: () => [f.agent], get: () => f.agent },
+    port,
+  );
+  await coordinator.tick();
+  expect(f.store.getRun(f.run.runId)?.status).toBe("failed");
+  expect(
+    f.store.messages(f.user.userId, f.room.id).messages.at(-1),
+  ).toMatchObject({ state: "failed" });
+  expect(cancellations).toBe(1);
+  await coordinator.tick();
+  expect(cancellations).toBe(1);
+  coordinator.close();
+});

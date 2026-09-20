@@ -33,11 +33,11 @@ bun run compile                 # writes dist/voxloom for this host
 VOXLOOM_BUILD_TARGET=bun-linux-x64 bun run compile   # dist/voxloom-linux-x64
 ```
 
-The account worker OS sandbox is opt-in: `VOXLOOM_ACCOUNT_SANDBOX=1` wraps
-workers in Bubblewrap on Linux or `sandbox-exec` on macOS, and Linux then
-requires executable `/usr/bin/bwrap` with enabled unprivileged user, mount,
-and PID namespaces (systemd `NoNewPrivileges=true` is supported). By default
-workers start unsandboxed; non-account commands never require a sandbox.
+Account workers use the OS sandbox by default: Bubblewrap on Linux or
+`sandbox-exec` on macOS. Linux requires executable `/usr/bin/bwrap` with enabled
+unprivileged user, mount, and PID namespaces (`NoNewPrivileges=true` is supported).
+`VOXLOOM_ACCOUNT_SANDBOX=0` preserves legacy unsandboxed account operation but
+disables direct Chat execution. Non-account commands do not require a sandbox.
 
 Install locally and publish the family channel, the same way Aerie and Rivet do:
 
@@ -94,6 +94,24 @@ The process prints a loopback URL and opens it. The workbench is also an
 installable web app (`display: standalone`). After the first sign-in, the
 browser keeps the token; reconnecting the live transcript reloads history
 instead of staying on “正在思考”.
+
+## Direct terminal chat
+
+`pzone-chat` can use VoxLoom accounts and published Agents without a PZone server
+or webpage. In the VoxLoom Agent form, choose **off**, **private** (your account),
+or **public** (all signed-in accounts). The default is off.
+
+```bash
+voxloom --data-dir /path/to/voxloom-data serve --workbench-port 8141
+pzone-chat --backend voxloom --server http://127.0.0.1:8141
+```
+
+Register with an invitation code inside the terminal, sign in with your account
+password, or paste a 14-day chat-only user token. Agent owners do not automatically
+become members of their visitors' Rooms. The first version provides isolated,
+tool-free direct conversation; replies arrive through SSE once model completion
+finishes. Group membership and tool execution await Room authorization support.
+See the [direct chat guide](docs/operators/chat.md) for deployment and boundaries.
 
 ## Operator flow
 

@@ -1,0 +1,110 @@
+import { Database } from "bun:sqlite";
+import { existsSync, lstatSync, realpathSync } from "node:fs";
+import { join } from "node:path";
+import type { AccountStore } from "../accounts/store.ts";
+import type { VoxLoomPaths } from "../config/paths.ts";
+import {
+  agentActorId,
+  type AgentRef,
+  type ChatDirectory,
+  type PublishedAgent,
+} from "./model.ts";
+
+interface AgentRow {
+  agent_id: string;
+  display_name: string;
+  pzone_access: "off" | "private" | "public";
+  revision: number;
+  enabled: number;
+  kind: string;
+}
+// This is a projection, never an Agent-definition export. Each query reads current committed
+// publication metadata so a revocation cannot linger in a cached directory entry.
+export class TenantAgentDirectory implements ChatDirectory {
+  constructor(
+    readonly paths: VoxLoomPaths,
+    readonly accounts: AccountStore,
+  ) {}
+  #read(ownerId: string): AgentRow[] {
+    if (!/^[a-f0-9-]{36}$/u.test(ownerId)) return [];
+    let db: Database | undefined;
+    try {
+      const users = join(realpathSync(this.paths.root), "users");
+      const tenant = join(users, ownerId),
+        file = join(tenant, "registry.sqlite");
+      if (!existsSync(file)) return [];
+      for (const path of [users, tenant, file, `${file}-wal`, `${file}-shm`]) {
+        try {
+          if (lstatSync(path).isSymbolicLink() || realpathSync(path) !== path)
+            return [];
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+      }
+      db = new Database(file, { readonly: true, create: false });
+      return db
+        .query(
+          "SELECT agent_id,display_name,pzone_access,revision,enabled,kind FROM agents WHERE enabled=1 AND kind='local' AND pzone_access!='off'",
+        )
+        .all() as AgentRow[];
+    } catch {
+      return [];
+    } finally {
+      db?.close();
+    }
+  }
+  list(userId: string): PublishedAgent[] {
+    if (this.accounts.getUser(userId)?.enabled !== true) return [];
+    const result: PublishedAgent[] = [];
+    for (const owner of this.accounts.listUsers()) {
+      if (!owner.enabled) continue;
+      for (const row of this.#read(owner.userId)) {
+        if (
+          row.pzone_access === "off" ||
+          (row.pzone_access === "private" && owner.userId !== userId)
+        )
+          continue;
+        const ref = { ownerAccountId: owner.userId, agentId: row.agent_id },
+          id = agentActorId(ref);
+        result.push({
+          id,
+          kind: "agent",
+          handle: id,
+          displayName: row.display_name,
+          ...ref,
+          ownerDisplayName: owner.displayName,
+          pzoneAccess: row.pzone_access,
+          online: true,
+          revision: row.revision,
+        });
+      }
+    }
+    return result;
+  }
+  get(userId: string, ref: AgentRef): PublishedAgent | null {
+    if (this.accounts.getUser(userId)?.enabled !== true) return null;
+    const owner = this.accounts.getUser(ref.ownerAccountId);
+    if (owner?.enabled !== true) return null;
+    const row = this.#read(ref.ownerAccountId).find(
+      (a) => a.agent_id === ref.agentId,
+    );
+    if (
+      row === undefined ||
+      row.pzone_access === "off" ||
+      (row.pzone_access === "private" && ref.ownerAccountId !== userId)
+    )
+      return null;
+    const id = agentActorId(ref);
+    return {
+      id,
+      kind: "agent",
+      handle: id,
+      displayName: row.display_name,
+      ...ref,
+      ownerDisplayName: owner.displayName,
+      pzoneAccess: row.pzone_access,
+      online: true,
+      revision: row.revision,
+    };
+  }
+}

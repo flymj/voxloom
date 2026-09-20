@@ -33,6 +33,7 @@ export async function runAccountWorker(paths: VoxLoomPaths, kind: AccountWorkerK
       const { AppHost } = await import("../app.ts");
       const host = await AppHost.start(paths, {
         accountWorker: true,
+        chatWorker: process.env.VOXLOOM_CHAT_WORKER === "1",
         workbench: { hostname: "127.0.0.1", port: 0, autoCreate: true },
       });
       close = () => host.close();

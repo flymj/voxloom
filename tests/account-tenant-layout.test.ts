@@ -254,12 +254,13 @@ sandboxTest("allows own data but denies arbitrary outside coding paths and other
   const { paths, outside, platformRoot } = fixture();
   const layout = prepareAccountTenant(paths, FIRST);
   const other = prepareAccountTenant(paths, SECOND);
+  const chat = prepareAccountTenant(resolvePaths(join(platformRoot, "chat-sandboxes"), {}), FIRST);
   const own = join(layout.root, "own.txt");
   const ordinary = join(outside, "coding.txt");
   const protectedFiles = [
     join(platformRoot, "accounts.sqlite"), join(platformRoot, "credentials.json"),
     join(platformRoot, "session.sqlite"), join(platformRoot, "invite.sqlite"),
-    join(other.root, "private.txt"), ordinary,
+    join(other.root, "private.txt"), ordinary, join(chat.root, "visitor-history.txt"),
   ];
   for (const file of protectedFiles) writeFileSync(file, "protected");
   const alias = join(layout.home, "protected-link");
@@ -286,7 +287,7 @@ sandboxTest("allows own data but denies arbitrary outside coding paths and other
   expect(result.error).toBeUndefined();
   expect(result.stderr).toBe("");
   expect(result.status).toBe(0);
-  expect(JSON.parse(result.stdout)).toEqual({ own: "own", denied: Array(18).fill(true) });
+  expect(JSON.parse(result.stdout)).toEqual({ own: "own", denied: Array(20).fill(true) });
   for (const file of [...protectedFiles, prefixFile]) expect(readFileSync(file, "utf8")).toBe("protected");
   expect(existsSync(join(platformRoot, "new.txt"))).toBe(false);
   expect(existsSync(join(other.root, "new.txt"))).toBe(false);
@@ -332,7 +333,7 @@ test("fails closed on unsupported platforms when the sandbox is requested", () =
   try {
     Object.defineProperty(process, "platform", { value: "win32", configurable: true });
     expect(() => accountWorkerCommand(layout, "console", { sandbox: true })).toThrow(/unsupported/i);
-    expect(accountWorkerCommand(layout, "console")).toEqual([
+    expect(accountWorkerCommand(layout, "console", { sandbox: false })).toEqual([
       process.execPath, join(import.meta.dir, "../src/main.ts"),
       "--data-dir", layout.root, "account-worker", "--kind", "console",
     ]);
@@ -341,21 +342,25 @@ test("fails closed on unsupported platforms when the sandbox is requested", () =
   }
 });
 
-test("leaves workers unsandboxed unless VOXLOOM_ACCOUNT_SANDBOX opts in", () => {
+sandboxTest("sandboxes workers by default while retaining the explicit legacy opt-out", () => {
   const { paths } = fixture();
   const layout = prepareAccountTenant(paths, FIRST);
   const previous = process.env.VOXLOOM_ACCOUNT_SANDBOX;
   delete process.env.VOXLOOM_ACCOUNT_SANDBOX;
   try {
-    expect(accountSandboxEnabled({})).toBe(false);
+    expect(accountSandboxEnabled({})).toBe(true);
     expect(accountSandboxEnabled({ VOXLOOM_ACCOUNT_SANDBOX: "0" })).toBe(false);
     expect(accountSandboxEnabled({ VOXLOOM_ACCOUNT_SANDBOX: "true" })).toBe(true);
     expect(() => accountSandboxEnabled({ VOXLOOM_ACCOUNT_SANDBOX: "sometimes" })).toThrow(/VOXLOOM_ACCOUNT_SANDBOX/);
     for (const kind of ["console", "serve"] as const) {
+      const command = accountWorkerCommand(layout, kind);
+      expect(command[0]).toBe(process.platform === "darwin" ? "/usr/bin/sandbox-exec" : "/usr/bin/bwrap");
+      process.env.VOXLOOM_ACCOUNT_SANDBOX = "0";
       expect(accountWorkerCommand(layout, kind)).toEqual([
         process.execPath, join(import.meta.dir, "../src/main.ts"),
         "--data-dir", layout.root, "account-worker", "--kind", kind,
       ]);
+      delete process.env.VOXLOOM_ACCOUNT_SANDBOX;
     }
   } finally {
     if (previous === undefined) delete process.env.VOXLOOM_ACCOUNT_SANDBOX;

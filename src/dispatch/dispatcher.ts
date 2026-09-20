@@ -153,6 +153,8 @@ export interface DispatcherDependencies {
   knownSecrets?: () => readonly string[];
   workbench?: WorkbenchCollaboration;
   maxConcurrentInbox?: number | (() => number);
+  admitInbox?: (inboxId: string) => boolean;
+  onRuntimeStarted?: (inboxId: string, started: { runtimeSessionId: string; runtimeRunId: string }) => Promise<void>;
 }
 
 function errorText(error: unknown): string {
@@ -229,6 +231,8 @@ export class Dispatcher {
   readonly #codingTasks: CodingTaskService | null;
   readonly #codingCoordinator: CodingTaskExecutionCoordinator | null;
   readonly #workbench: WorkbenchCollaboration | undefined;
+  readonly #admitInbox: DispatcherDependencies["admitInbox"];
+  readonly #onRuntimeStarted: DispatcherDependencies["onRuntimeStarted"];
   readonly #maxConcurrentInbox: () => number;
   #timer: ReturnType<typeof setInterval> | null = null;
   readonly #foregroundLanes = new Map<string, Promise<void>>();
@@ -258,6 +262,8 @@ export class Dispatcher {
     this.#knowledge = dependencies.knowledge ?? new WorkspaceKnowledgeContext();
     this.#knownSecrets = dependencies.knownSecrets ?? (() => []);
     this.#workbench = dependencies.workbench;
+    this.#admitInbox = dependencies.admitInbox;
+    this.#onRuntimeStarted = dependencies.onRuntimeStarted;
     const maxConcurrentInbox = dependencies.maxConcurrentInbox;
     this.#maxConcurrentInbox = typeof maxConcurrentInbox === "function"
       ? maxConcurrentInbox
@@ -485,6 +491,7 @@ export class Dispatcher {
   async #processInbox(inbox: InboxRecord, now: number): Promise<void> {
     const event = inbox.event;
     try {
+      if (this.#admitInbox?.(inbox.inboxId) === false) return;
       if (event.conversationKind === "group") {
         if (event.provider === "pzone") {
           this.#registry.discoverAndInstallPzone(event);
@@ -707,7 +714,7 @@ export class Dispatcher {
           (event.attachments ?? []).length === 0
         ? []
         : inboundAttachments;
-      if (agent.capabilityPacks.includes("coding") && !hasPendingForegroundQuestion) {
+      if (event.provider !== "chat" && agent.capabilityPacks.includes("coding") && !hasPendingForegroundQuestion) {
         if (this.#intake === null) {
           throw new Error("coding-capable intake requires installation workspaces");
         }
@@ -727,6 +734,7 @@ export class Dispatcher {
           inboxId: inbox.inboxId,
           target: processingTarget,
         });
+        if (this.#admitInbox?.(inbox.inboxId) === false) return;
         const route = await this.#intake.route({
           installation,
           inbox,
@@ -1007,14 +1015,16 @@ export class Dispatcher {
           ? null
           : this.#registry.getCodingWorkspace(installation.codingWorkspaceId);
         const authority = conversationRunAuthority({
-          hasCoding: agent.capabilityPacks.includes("coding"),
+          hasCoding: event.provider !== "chat" && agent.capabilityPacks.includes("coding"),
           codingWorkspaceRoot: codingWorkspace !== null && codingWorkspace.enabled
             ? codingWorkspace.rootPath
             : null,
         });
+        if (this.#admitInbox?.(inbox.inboxId) === false) return;
         const result = await this.#runtime.run(
           {
             correlationId: inbox.inboxId,
+            ...(event.provider === "chat" ? { chatIsolation: true } : {}),
             sessionScopeId: conversationSessionScopeId(
               installation.installationId,
               event.senderId,
@@ -1050,6 +1060,9 @@ export class Dispatcher {
           },
           {
             afterSequence: delivery.afterSequence,
+            ...(this.#onRuntimeStarted === undefined ? {} : {
+              onStarted: (started: { runtimeSessionId: string; runtimeRunId: string }) => this.#onRuntimeStarted!(inbox.inboxId, started),
+            }),
             onOutput: async (output) => await delivery.onOutput(output),
           },
         );

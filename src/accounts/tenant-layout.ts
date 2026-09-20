@@ -110,9 +110,12 @@ export function accountWorkerEnvironment(layout: AccountTenantLayout): Record<st
 export function assertAccountResourcePath(paths: VoxLoomPaths, candidate: string): string {
   const canonical = realpathSync(candidate);
   if (process.env.VOXLOOM_ACCOUNT_WORKER === "1") {
-    const root = realpathSync(paths.root);
-    if (canonical !== root && !canonical.startsWith(`${root}/`)) {
-      throw new Error("Resource path must be inside the account tenant root");
+    // Service state and credentials share the tenant sandbox, but are never
+    // user repository/knowledge roots. Compare against the literal projects
+    // child so symlinking that child to private state cannot grant authority.
+    const projects = join(realpathSync(paths.root), "projects");
+    if (canonical !== projects && !canonical.startsWith(`${projects}/`)) {
+      throw new Error("Resource path must be inside the account projects directory");
     }
   }
   return canonical;
@@ -297,8 +300,8 @@ function validateWorkerLayout(layout: AccountTenantLayout, kind: AccountWorkerKi
 
 export function accountSandboxEnabled(environment: Readonly<Record<string, string | undefined>> = process.env): boolean {
   const raw = environment.VOXLOOM_ACCOUNT_SANDBOX?.trim().toLowerCase() ?? "";
-  if (raw === "" || raw === "0" || raw === "false") return false;
-  if (raw === "1" || raw === "true") return true;
+  if (raw === "0" || raw === "false") return false;
+  if (raw === "" || raw === "1" || raw === "true") return true;
   throw new Error("VOXLOOM_ACCOUNT_SANDBOX must be 1 or 0");
 }
 

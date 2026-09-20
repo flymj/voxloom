@@ -1639,7 +1639,7 @@ test("schema v29 databases upgrade with their connections intact", () => {
     `);
     legacy.close();
     const registry = Registry.open(dbPath);
-    expect(registry.schemaVersion()).toBe(36);
+    expect(registry.schemaVersion()).toBe(37);
     expect(registry.getConnection("conn-old")?.provider).toBe("dingtalk");
     registry.createConnection({
       connectionId: "conn-new",
@@ -1697,6 +1697,7 @@ test("the router fans pzone connections out to the pzone adapter", async () => {
     dingtalk: noopAdapter,
     feishu: noopAdapter,
     workbench: noopAdapter,
+    chat: noopAdapter,
     pzone: adapter,
   });
   await router.connect(connection());

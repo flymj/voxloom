@@ -1,6 +1,6 @@
 ---
 title: VoxLoom Agent pool 与 pzone-chat 直连
-status: draft-for-review
+status: implemented-with-v1-boundaries
 date: 2026-09-20
 scope: 第一版独立注册与单聊；为下一步多人、多 Agent Room 保留模型与协议边界
 ---
@@ -21,6 +21,19 @@ Agent 的创建、配置和发布继续在 VoxLoom 管理入口完成。
 验收主路径：新用户启动 pzone-chat → 在终端注册 → 自动登录 → 左侧看到可用
 Agent → 选择并聊天 → 重启客户端后恢复自己的会话。新账户没有自建 Agent 时，
 可以使用平台上已有的公开 Agent；没有可用 Agent 时显示明确的空列表状态。
+
+# 实现时确认的 V1 边界
+
+实现审查发现普通账户 Runtime 的原生文件工具可访问账户内部目录，因此直连使用
+额外的聊天 worker 沙盒，数据根在平台 `chat-sandboxes` 下，普通作者账户沙盒不可读。
+该 worker 只投影已发布 Agent 与模型配置/凭据；不复制作者 workspace、会话或知识。
+Room × Agent 的独立 installation/workspace 与发布撤销检查保持不变。
+
+本版直连调用 Runtime 的硬无工具 completion 路径，提供 Agent 指令和模型对话，
+暂不开放文件/命令、项目执行、知识库/MCP 或后台任务。回复在模型完成后经 SSE
+整条送达，尚非逐 token 流式。消息/stream 身份和顺序协议继续保留以支持后续扩展。
+取消拦截晚到结果，但底层模型请求可能继续完成。这些限制替代下文关于复用完整
+工具执行与逐 token 生成的设想；操作说明见 `docs/operators/chat.md`。
 
 # 当前实现与复用边界
 

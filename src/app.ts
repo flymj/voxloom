@@ -1,3 +1,4 @@
+import { ChatAdapter, ensureChatConnection } from "./channels/chat/adapter.ts";
 import type { AcceptFeedback, ChannelHealth } from "./channels/contracts.ts";
 import { accessSync, constants, mkdirSync, realpathSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
@@ -382,6 +383,7 @@ function boundedShutdownStep(step: () => Promise<void>): Promise<void> {
 
 export interface AppHostOptions {
   accountWorker?: boolean;
+  chatWorker?: boolean;
   workbench?: {
     hostname?: string;
     port?: number;
@@ -523,7 +525,7 @@ export class AppHost {
       if (options.workbench?.autoCreate !== false) {
         ensureWorkbenchConnection(registry, credentials);
       }
-      if (options.accountWorker === true) {
+      if (options.accountWorker === true && options.chatWorker !== true) {
         await applyTenantProvisions({
           root: paths.root,
           registry,
@@ -531,12 +533,16 @@ export class AppHost {
           runtimeConfig: (method, params) => runtime!.config(method, params ?? {}),
         });
       }
+      if (options.accountWorker === true) ensureChatConnection(registry, credentials);
+      const chatAdapter = new ChatAdapter({ ...adapterOptions, registry, workspaces,
+        cancelRuntime: (runtimeRunId, operationId) => runtime!.cancelCodingTask({ runtimeRunId, operationId }) });
       workbenchAdapter = new WorkbenchAdapter({
         ...adapterOptions,
         registry,
         workspaces,
         paths,
         accountWorker: options.accountWorker === true,
+        chat: chatAdapter,
         listen: {
           hostname: options.workbench?.hostname ?? "127.0.0.1",
           port: options.workbench?.port ?? 0,
@@ -549,9 +555,10 @@ export class AppHost {
         dingtalk: new DingTalkAdapter(adapterOptions),
         feishu: new FeishuAdapter(adapterOptions),
         pzone: new PzoneAdapter({ ...adapterOptions, cursors: registry }),
+        chat: chatAdapter,
         workbench: workbenchAdapter,
       });
-      const codingConfigured = requiresLocalCodingExecutor(registry.listAgents());
+      const codingConfigured = options.chatWorker !== true && requiresLocalCodingExecutor(registry.listAgents());
       const unfinishedAerieTasks = hasUnfinishedAerieTasks(registry, workspaces);
       const aerieRequired =
         unfinishedAerieTasks || (paths.codingExecutor === "aerie" && codingConfigured);
@@ -634,6 +641,8 @@ export class AppHost {
         runtime,
         channels,
         workbench: workbenchAdapter,
+        admitInbox: (inboxId) => chatAdapter.admitInbox(inboxId),
+        onRuntimeStarted: (inboxId, started) => chatAdapter.onRuntimeStarted(inboxId, started),
         workerId: `voxloom:${process.pid}`,
         leaseMs: 30_000,
         maxAttempts: 5,
@@ -731,11 +740,13 @@ export class AppHost {
       }, CHANNEL_RECONCILE_MS);
       reconcileTimer.unref?.();
       dispatcher.start();
-      taskScheduler.start();
-      notificationScheduler.start();
-      automationScheduler.start();
-      announcementScheduler.start();
-      dreamScheduler.start();
+      if (options.chatWorker !== true) {
+        taskScheduler.start();
+        notificationScheduler.start();
+        automationScheduler.start();
+        announcementScheduler.start();
+        dreamScheduler.start();
+      }
       return new AppHost({
         registry,
         runtime,

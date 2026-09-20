@@ -37,8 +37,8 @@ function workerMode(run: () => void) {
 
 test("account resource authorization rejects outside, prefix-sibling and escaping symlink paths", () => {
   const { root, alice, bob } = fixture();
-  const own = join(alice.home, "repo");
-  mkdirSync(own);
+  const own = join(alice.root, "projects", "repo");
+  mkdirSync(own, { recursive: true });
   const prefix = `${alice.root}-extra`;
   mkdirSync(prefix);
   symlinkSync(bob.root, join(own, "escape"));

@@ -487,6 +487,7 @@ export function inspectCodingProtocolRelease(
         const presentationReady = connection !== null && connection.enabled &&
           (installation.provider === "feishu" ||
             installation.provider === "pzone" ||
+            installation.provider === "chat" ||
             (connection.streamingCardTemplateId?.trim() ?? "") !== "");
         if (!presentationReady) providerPresentationViolationCount += 1;
       }
@@ -798,6 +799,9 @@ function collectConnectionReadiness(
     connection.secretRef,
   ]);
   for (const connection of enabledConnections) {
+    // The platform authenticates internal chat dispatch; no provider secret
+    // or tenant card template belongs to this system-managed connection.
+    if (connection.provider === "chat") continue;
     try {
       const credential = credentials.getDingTalkSecret(connection.secretRef);
       redactionValues.push(credential.value);

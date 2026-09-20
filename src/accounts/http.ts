@@ -94,15 +94,40 @@ export class AccountHttp {
     return token === null ? null : this.store.getSession(token);
   }
 
+  chatUser(request: Request): AccountUser | null {
+    const authorization = request.headers.get("authorization");
+    if (authorization === null) return this.user(request);
+    // Never choose between two credentials or fall back after an invalid bearer.
+    const hasSession = (request.headers.get("cookie") ?? "").split(";")
+      .some((part) => part.trim().startsWith(`${COOKIE_NAME}=`));
+    if (hasSession) return null;
+    const bearer = /^Bearer (vlu_[A-Za-z0-9_-]{43})$/iu.exec(authorization);
+    return bearer === null ? null : this.store.getAccessToken(bearer[1]!, this.origin);
+  }
+
   async handle(request: Request): Promise<Response | null> {
     const path = new URL(request.url).pathname;
     if (!path.startsWith("/api/auth/v1/")) return null;
     try {
       if (request.method === "GET" && path === "/api/auth/v1/me") {
-        const user = this.user(request);
+        const user = this.chatUser(request);
         return user === null
           ? accountJson(401, { code: "unauthorized", message: "Sign in to continue." })
           : accountJson(200, { user });
+      }
+      if (path === "/api/auth/v1/tokens" && (request.method === "GET" || request.method === "POST")) {
+        if (request.method === "POST") z.object({}).strict().parse(await readAccountJson(request, 8 * 1024));
+        // Authenticate after streaming the body, so reset/logout cannot race issuance.
+        const user = this.#tokenManager(request);
+        if (request.method === "GET") return accountJson(200, { tokens: this.store.listAccessTokens(user.userId) });
+        const { token, tokenId, expiresAt } = this.store.issueAccessToken(user.userId, this.origin);
+        return accountJson(201, { token, tokenId, expiresAt });
+      }
+      const tokenPath = /^\/api\/auth\/v1\/tokens\/([^/]+)$/u.exec(path);
+      if (tokenPath !== null && request.method === "DELETE") {
+        const user = this.#tokenManager(request);
+        this.store.revokeAccessToken(user.userId, decodeURIComponent(tokenPath[1]!));
+        return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
       }
       if (request.method !== "POST" || !["/api/auth/v1/login", "/api/auth/v1/register", "/api/auth/v1/logout"].includes(path)) {
         return accountJson(404, { code: "not_found", message: "Not found." });
@@ -152,6 +177,21 @@ export class AccountHttp {
     } catch (error) {
       return accountFailure(error);
     }
+  }
+
+  #tokenManager(request: Request): AccountUser {
+    // A chat credential never gains authority to mint, list or revoke credentials.
+    const user = request.headers.has("authorization") ? null : this.user(request);
+    if (user === null) throw new AccountHttpError(401, "unauthorized", "Sign in with your password to manage access tokens.");
+    const expectedAccount = request.headers.get("x-voxloom-account-id");
+    if (expectedAccount !== null && expectedAccount !== user.userId) {
+      throw new AccountHttpError(409, "account_changed", "The active account changed. Reload before continuing.");
+    }
+    const requestOrigin = request.headers.get("origin");
+    if (request.method !== "GET" && requestOrigin !== null && requestOrigin !== this.origin) {
+      throw new AccountHttpError(403, "origin_rejected", "Request origin was rejected.");
+    }
+    return user;
   }
 
   #cookie(value: string, maxAge: number): string {

@@ -130,17 +130,24 @@ export class AccountWorkerManager implements AccountWorkerPool {
   readonly #accounts: AccountStore;
   readonly #kind: AccountWorkerKind;
   readonly #spawn: AccountWorkerSpawn;
+  readonly #provisions: boolean;
+  readonly #proxyRoot: string;
+  readonly #chatOnly: boolean;
   readonly #workers = new Map<string, Worker>();
   readonly #failures = new Map<string, { count: number; retryAt: number; integrationDigest: string | null }>();
   #closed = false;
   #closing: Promise<void> | null = null;
   #reconciling: Promise<void> | null = null;
 
-  constructor(options: { paths: VoxLoomPaths; accounts: AccountStore; kind: AccountWorkerKind; spawn?: AccountWorkerSpawn }) {
+  constructor(options: { paths: VoxLoomPaths; accounts: AccountStore; kind: AccountWorkerKind; spawn?: AccountWorkerSpawn;
+    provisions?: boolean; proxyRoot?: string; chatOnly?: boolean }) {
     this.#paths = options.paths;
     this.#accounts = options.accounts;
     this.#kind = options.kind;
     this.#spawn = options.spawn ?? spawnWorker;
+    this.#provisions = options.provisions ?? true;
+    this.#proxyRoot = options.proxyRoot ?? options.paths.root;
+    this.#chatOnly = options.chatOnly ?? false;
   }
 
   async ensure(userId: string): Promise<AccountWorkerHandle> {
@@ -284,7 +291,8 @@ export class AccountWorkerManager implements AccountWorkerPool {
     try {
       const layout = prepareAccountTenant(this.#paths, worker.userId);
       const environment = accountWorkerEnvironment(layout);
-      const proxy = ensureLlmProxy(this.#paths.root);
+      if (this.#chatOnly) environment.VOXLOOM_CHAT_WORKER = "1";
+      const proxy = ensureLlmProxy(this.#proxyRoot);
       environment[LLM_PROXY_ENVIRONMENT.url] = proxy.url;
       environment[LLM_PROXY_ENVIRONMENT.token] = proxy.issueToken(worker.userId);
       // Hash the exact validated values handed to spawn, not a separate file
@@ -297,9 +305,9 @@ export class AccountWorkerManager implements AccountWorkerPool {
         return;
       }
       try {
-        worker.provisionsDigest = provisionsDigest(
-          distributeProvisions(this.#paths.root, layout.root),
-        );
+        if (this.#provisions) {
+          worker.provisionsDigest = provisionsDigest(distributeProvisions(this.#paths.root, layout.root));
+        }
       } catch {
         this.#fail(worker, "Invalid platform provisions");
         return;

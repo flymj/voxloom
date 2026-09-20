@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 export const idSchema = z.string().uuid();
-export const providerSchema = z.enum(["dingtalk", "feishu", "workbench", "pzone"]);
+export const providerSchema = z.enum(["dingtalk", "feishu", "workbench", "pzone", "chat"]);
 
 export const BUILTIN_AGENT_INSTRUCTIONS = `你是一个面向团队协作的专业助手。
 
@@ -91,6 +91,9 @@ function foldKnowloomInput(value: unknown): unknown {
   return record;
 }
 
+export const pzoneAccessSchema = z.enum(["off", "private", "public"]);
+export type PzoneAccess = z.infer<typeof pzoneAccessSchema>;
+
 export const agentKindSchema = z.enum(["local", "qca"]);
 const QCA_AGENT_ID_PATTERN = /^agent_[A-Za-z0-9_-]{1,120}$/;
 const QCA_ENVIRONMENT_ID_PATTERN = /^env_[A-Za-z0-9_-]{1,120}$/;
@@ -98,6 +101,7 @@ const QCA_ENVIRONMENT_ID_PATTERN = /^env_[A-Za-z0-9_-]{1,120}$/;
 export const agentCreateObjectSchema = z
   .object({
     displayName: z.string().trim().min(1).max(120),
+    pzoneAccess: pzoneAccessSchema.default("off"),
     instructions: z.string().trim().min(1).max(64_000).default(BUILTIN_AGENT_INSTRUCTIONS),
     modelId: z.string().trim().min(1).max(200),
     capabilityPacks: agentCapabilitiesSchema,

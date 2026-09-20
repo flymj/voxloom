@@ -27,6 +27,17 @@ CREATE TABLE IF NOT EXISTS account_sessions (
 );
 CREATE INDEX IF NOT EXISTS account_sessions_user ON account_sessions(user_id);
 CREATE INDEX IF NOT EXISTS account_sessions_expiry ON account_sessions(expires_at);
+CREATE TABLE IF NOT EXISTS account_access_tokens (
+  token_id TEXT PRIMARY KEY NOT NULL,
+  user_id TEXT NOT NULL REFERENCES app_users(user_id) ON DELETE CASCADE,
+  token_digest TEXT NOT NULL UNIQUE CHECK (length(token_digest) = 64 AND token_digest NOT GLOB '*[^0-9a-f]*'),
+  audience TEXT NOT NULL,
+  scope TEXT NOT NULL CHECK (scope = 'chat'),
+  created_at INTEGER NOT NULL CHECK (typeof(created_at) = 'integer' AND created_at BETWEEN 0 AND 9007199254740991),
+  expires_at INTEGER NOT NULL CHECK (typeof(expires_at) = 'integer' AND expires_at BETWEEN 0 AND 9007199254740991 AND expires_at > created_at),
+  revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0,1))
+);
+CREATE INDEX IF NOT EXISTS account_access_tokens_user ON account_access_tokens(user_id);
 `;
 
 export interface AccountUser {
@@ -40,6 +51,16 @@ export interface AccountSession {
   user: AccountUser;
   sessionToken: string;
   expiresAt: number;
+}
+
+export interface AccountAccessTokenMetadata {
+  tokenId: string;
+  accountId: string;
+  audience: string;
+  scope: "chat";
+  createdAt: number;
+  expiresAt: number;
+  revoked: boolean;
 }
 
 interface InvitationMetadata {
@@ -56,6 +77,7 @@ const ERRORS = {
   USERNAME_TAKEN: { status: 409, message: "Username is unavailable." },
   INVALID_CREDENTIALS: { status: 401, message: "Invalid username or password." },
   USER_NOT_FOUND: { status: 404, message: "Account not found." },
+  TOKEN_NOT_FOUND: { status: 404, message: "Access token not found." },
   ACCOUNT_OPERATION_FAILED: { status: 500, message: "Account operation failed." },
 } as const;
 
@@ -86,6 +108,16 @@ interface InvitationRow {
   invitation_id: string;
   max_uses: number;
   uses: number;
+  expires_at: number;
+  revoked: number;
+}
+
+interface AccessTokenRow {
+  token_id: string;
+  user_id: string;
+  audience: string;
+  scope: "chat";
+  created_at: number;
   expires_at: number;
   revoked: number;
 }
@@ -130,6 +162,18 @@ function validPassword(value: unknown): value is string {
 
 function validToken(value: unknown): value is string {
   return typeof value === "string" && value.length === 43 && /^[A-Za-z0-9_-]{43}$/.test(value);
+}
+
+function validAccessToken(value: unknown): value is string {
+  return typeof value === "string" && /^vlu_[A-Za-z0-9_-]{43}$/u.test(value);
+}
+
+function tokenAudience(value: string): string {
+  try {
+    const url = new URL(value);
+    if ((url.protocol === "http:" || url.protocol === "https:") && value === url.origin) return value;
+  } catch {}
+  throw new AccountError("INVALID_INPUT");
 }
 
 function identifier(value: string): string {
@@ -284,6 +328,58 @@ export class AccountStore {
     });
   }
 
+  issueAccessToken(userId: string, audience: string, now = Date.now()): AccountAccessTokenMetadata & { token: string } {
+    return guarded(() => {
+      identifier(userId);
+      tokenAudience(audience);
+      timestamp(now);
+      const expiresAt = timestamp(now + SESSION_LIFETIME);
+      return this.db.transaction(() => {
+        const user = this.getUser(userId);
+        if (user === null || !user.enabled) throw new AccountError("INVALID_CREDENTIALS");
+        // The type prefix prevents accidentally accepting session, root, worker or Bot credentials.
+        const token = `vlu_${randomBytes(32).toString("base64url")}`;
+        const tokenId = randomUUID();
+        this.db.query(`INSERT INTO account_access_tokens
+          (token_id,user_id,token_digest,audience,scope,created_at,expires_at,revoked)
+          VALUES(?,?,?,?,'chat',?,?,0)`)
+          .run(tokenId, userId, digest(token), audience, now, expiresAt);
+        return { token, tokenId, accountId: userId, audience, scope: "chat" as const, createdAt: now, expiresAt, revoked: false };
+      }).immediate();
+    });
+  }
+
+  getAccessToken(rawToken: string, audience: string, now = Date.now()): AccountUser | null {
+    return guarded(() => {
+      timestamp(now);
+      tokenAudience(audience);
+      if (!validAccessToken(rawToken)) return null;
+      const row = this.db.query(`SELECT u.user_id,u.username,u.display_name,u.enabled
+        FROM account_access_tokens t JOIN app_users u ON u.user_id=t.user_id
+        WHERE t.token_digest=? AND t.audience=? AND t.scope='chat'
+          AND t.expires_at>? AND t.revoked=0 AND u.enabled=1`)
+        .get(digest(rawToken), audience, now) as UserRow | null;
+      return row === null ? null : userFromRow(row);
+    });
+  }
+
+  listAccessTokens(userId: string): AccountAccessTokenMetadata[] {
+    return guarded(() => (this.db.query(`SELECT token_id,user_id,audience,scope,created_at,expires_at,revoked
+      FROM account_access_tokens WHERE user_id=? ORDER BY created_at,token_id`)
+      .all(identifier(userId)) as AccessTokenRow[]).map((row) => ({
+      tokenId: row.token_id, accountId: row.user_id, audience: row.audience, scope: row.scope,
+      createdAt: row.created_at, expiresAt: row.expires_at, revoked: row.revoked === 1,
+    })));
+  }
+
+  revokeAccessToken(userId: string, tokenId: string): void {
+    guarded(() => {
+      const result = this.db.query("UPDATE account_access_tokens SET revoked=1 WHERE user_id=? AND token_id=?")
+        .run(identifier(userId), identifier(tokenId));
+      if (result.changes !== 1) throw new AccountError("TOKEN_NOT_FOUND");
+    });
+  }
+
   listUsers(): AccountUser[] {
     return guarded(() => (this.db.query(
       `SELECT ${USER_COLUMNS} FROM app_users ORDER BY username`,
@@ -307,6 +403,7 @@ export class AccountStore {
         const result = this.db.query("UPDATE app_users SET password_hash=? WHERE user_id=?").run(passwordHash, userId);
         if (result.changes !== 1) throw new AccountError("USER_NOT_FOUND");
         this.db.query("DELETE FROM account_sessions WHERE user_id=?").run(userId);
+        this.db.query("UPDATE account_access_tokens SET revoked=1 WHERE user_id=?").run(userId);
       }).immediate();
     } catch (error) {
       throw safeError(error);
@@ -320,7 +417,10 @@ export class AccountStore {
       this.db.transaction(() => {
         const result = this.db.query("UPDATE app_users SET enabled=? WHERE user_id=?").run(enabled ? 1 : 0, userId);
         if (result.changes !== 1) throw new AccountError("USER_NOT_FOUND");
-        if (!enabled) this.db.query("DELETE FROM account_sessions WHERE user_id=?").run(userId);
+        if (!enabled) {
+          this.db.query("DELETE FROM account_sessions WHERE user_id=?").run(userId);
+          this.db.query("UPDATE account_access_tokens SET revoked=1 WHERE user_id=?").run(userId);
+        }
       }).immediate();
     });
   }

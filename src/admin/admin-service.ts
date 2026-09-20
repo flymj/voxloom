@@ -211,7 +211,7 @@ export class AdminService {
 
   overview() {
     const agents = this.#registry.listAgents();
-    const channels = this.#registry.listConnections();
+    const channels = this.listChannels();
     const enabledChannels = channels.filter((channel) => channel.enabled);
     const now = this.#now();
     const staleChannels = enabledChannels.filter(
@@ -224,8 +224,10 @@ export class AdminService {
       (channel) =>
         channel.healthState === "ready" && !staleIds.has(channel.connectionId),
     );
-    const installations = this.#registry.listInstallations();
-    const schedules = this.#registry.listCodingTaskSchedules();
+    const installations = this.listInstallations();
+    const visibleIds = new Set(installations.map((item) => item.installationId));
+    const schedules = this.#registry.listCodingTaskSchedules()
+      .filter((schedule) => visibleIds.has(schedule.installationId));
     const taskStates: Record<string, number> = {};
     for (const schedule of schedules) {
       const state = taskStateFromSchedule(schedule.status);
@@ -241,7 +243,7 @@ export class AdminService {
         ? "connect_channel"
         : readyChannels.length === 0
           ? "review_health"
-        : this.#registry.listDiscovered().length === 0
+        : this.listDiscoveredConversations().length === 0
           ? "discover_conversation"
           : installations.length === 0
             ? "bind_installation"
@@ -314,6 +316,7 @@ export class AdminService {
   }
 
   #presentChannel(channel: ChannelConnection): AdminChannelConnection {
+    if (channel.provider === "chat") return notFound("Channel connection");
     const now = this.#now();
     return {
       connectionId: channel.connectionId,
@@ -340,6 +343,7 @@ export class AdminService {
   listChannels(): AdminChannelConnection[] {
     return this.#registry
       .listConnections()
+      .filter((channel) => channel.provider !== "chat")
       .map((channel) => this.#presentChannel(channel));
   }
 
@@ -376,6 +380,7 @@ export class AdminService {
     clientSecret: string;
   }): AdminChannelConnection {
     const provider: Provider = input.provider ?? "dingtalk";
+    if (provider === "chat") throw new Error("Chat connections are system-managed");
     if (provider === "workbench") {
       if (this.#registry.listConnections().some((item) => item.provider === "workbench")) {
         throw new Error("A local workbench Channel already exists");
@@ -526,6 +531,7 @@ export class AdminService {
     conversationId: string | null;
     userId: string | null;
   }): Promise<DingTalkSmokeResult | FeishuSmokeResult> {
+    this.channel(input.connectionId);
     const connection = this.#registry.getConnection(input.connectionId) ??
       notFound("Channel connection");
     if (connection.provider === "workbench") {
@@ -592,6 +598,7 @@ export class AdminService {
     enabled: boolean,
     expectedRevision: number,
   ): AdminChannelConnection {
+    this.channel(connectionId);
     return revisionChecked(
       () => this.#presentChannel(this.#registry.setConnectionEnabled(
         connectionId,
@@ -603,17 +610,17 @@ export class AdminService {
   }
 
   listDiscoveredConversations() {
-    return this.#registry.listDiscovered();
+    return this.#registry.listDiscovered().filter((item) => item.provider !== "chat");
   }
 
   listInstallations(): ConversationInstallation[] {
-    return this.#registry.listInstallations();
+    return this.#registry.listInstallations().filter((item) => item.provider !== "chat");
   }
 
   listAnnouncementTargets(agentId: string): AnnouncementTargetOption[] {
     const agent = this.agent(agentId);
     if (!agent.enabled) throw new Error("Announcement Agent is disabled");
-    return this.#registry.listInstallations()
+    return this.listInstallations()
       .filter((installation) => installation.enabled && installation.agentId === agentId)
       .flatMap((installation): AnnouncementTargetOption[] => {
         const discovered = this.#registry.getDiscovered(
@@ -681,8 +688,7 @@ export class AdminService {
       ]),
     );
     const selected = input.installationIds.map((installationId) => {
-      const installation = this.#registry.getInstallation(installationId);
-      if (installation === null) throw new Error("Announcement target not found");
+      const installation = this.installation(installationId);
       if (installation.agentId !== agent.agentId) {
         throw new Error("Announcement target is not bound to the selected Agent");
       }
@@ -771,8 +777,13 @@ export class AdminService {
   }
 
   installation(installationId: string): ConversationInstallation {
-    return this.#registry.getInstallation(installationId) ??
-      notFound("Conversation installation");
+    const installation = this.#registry.getInstallation(installationId);
+    // Room membership belongs to the platform. Agent ownership never grants
+    // account administration access to a visitor's conversation workspace.
+    if (installation === null || installation.provider === "chat") {
+      return notFound("Conversation installation");
+    }
+    return installation;
   }
 
   bindInstallation(input: {
@@ -785,6 +796,8 @@ export class AdminService {
     dreamTimeOverride?: string | null;
     expectedRevision: number | null;
   }): ConversationInstallation {
+    this.channel(input.connectionId);
+    this.#authorizeCodingWorkspace(input.codingWorkspaceId);
     return revisionChecked(
       () => this.#registry.bindGroup(
         input.connectionId,
@@ -811,6 +824,8 @@ export class AdminService {
     action: "pause" | "resume" | "unbind",
     expectedRevision: number,
   ): ConversationInstallation {
+    const installation = this.installation(installationId);
+    if (action === "resume") this.#authorizeCodingWorkspace(installation.codingWorkspaceId);
     return revisionChecked(
       () => {
         if (action === "pause") {
@@ -839,6 +854,7 @@ export class AdminService {
     replyMode: "mention_only" | "adaptive",
     expectedRevision: number,
   ): ConversationInstallation {
+    this.installation(installationId);
     return revisionChecked(
       () =>
         this.#registry.setInstallationReplyMode(
@@ -855,6 +871,7 @@ export class AdminService {
     webAccessEnabled: boolean,
     expectedRevision: number,
   ): ConversationInstallation {
+    this.installation(installationId);
     return revisionChecked(
       () =>
         this.#registry.setInstallationWebAccess(
@@ -875,6 +892,9 @@ export class AdminService {
     codingWorkspaceId?: string | null;
     dreamTimeOverride?: string | null | undefined;
   }): ConversationInstallation {
+    const installation = this.installation(input.installationId);
+    this.#authorizeCodingWorkspace(input.codingWorkspaceId === undefined
+      ? installation.codingWorkspaceId : input.codingWorkspaceId);
     return revisionChecked(
       () => this.#registry.rebindInstallation(
         input.installationId,
@@ -924,6 +944,7 @@ export class AdminService {
     enabled: boolean,
     expectedRevision: number,
   ): CodingWorkspaceDefinition {
+    if (enabled) this.#authorizeCodingWorkspace(codingWorkspaceId);
     return revisionChecked(
       () => this.#registry.setCodingWorkspaceEnabled(
         codingWorkspaceId,
@@ -974,7 +995,7 @@ export class AdminService {
   }
 
   createWorkspacePool(input: WorkspacePoolCreate) {
-    return this.#registry.createWorkspacePool(input);
+    return this.#registry.createWorkspacePool({ ...input, rootPath: this.#resourcePath(input.rootPath) });
   }
 
   updateWorkspacePool(
@@ -998,6 +1019,7 @@ export class AdminService {
     enabled: boolean,
     expectedRevision: number,
   ) {
+    if (enabled) this.#resourcePath(this.workspacePool(workspacePoolId).rootPath);
     return revisionChecked(
       () =>
         this.#registry.setWorkspacePoolEnabled(
@@ -1226,8 +1248,10 @@ export class AdminService {
       throw new Error("invalid coding task state");
     }
     if (input.installationId === null) {
+      const visibleIds = new Set(this.listInstallations().map((item) => item.installationId));
       const states = this.#registry
         .listCodingTaskSchedules()
+        .filter((schedule) => visibleIds.has(schedule.installationId))
         .map((schedule) => taskStateFromSchedule(schedule.status))
         .filter((state) => input.state === null || state === input.state);
       const counts: Record<string, number> = {};
@@ -1638,6 +1662,12 @@ export class AdminService {
   #resourcePath(candidate: string): string {
     if (process.env.VOXLOOM_ACCOUNT_WORKER !== "1") return candidate;
     return assertAccountResourcePath(this.#requirePaths(), candidate);
+  }
+
+  #authorizeCodingWorkspace(codingWorkspaceId: string | null): void {
+    if (codingWorkspaceId !== null && process.env.VOXLOOM_ACCOUNT_WORKER === "1") {
+      this.#resourcePath(this.codingWorkspace(codingWorkspaceId).rootPath);
+    }
   }
 
   #requirePaths(): VoxLoomPaths {

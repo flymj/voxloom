@@ -125,6 +125,7 @@ function agent(overriding: {
     knowloomKbs: [],
     discloseKnowledgeSources: false,
     discloseCodePaths: false,
+    pzoneAccess: "off",
     dreamTime: null,
     kind: overriding.kind ?? "local",
     qcaAgentId: overriding.kind === "qca" ? "agent_00o8tennlspa8gg24bn9" : "",

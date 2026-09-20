@@ -19,6 +19,7 @@ test("the dispatcher receives media from the adapter selected by connection", as
     feishu: unsupported,
     pzone: unsupported,
     workbench: unsupported,
+    chat: unsupported,
   });
   const connection = fixture.registry.getConnection("c1")!;
   await router.connect(connection);
@@ -42,6 +43,7 @@ test("media routing reports when a connection's adapter does not support downloa
     feishu: fixture.channel,
     pzone: fixture.channel,
     workbench: fixture.channel,
+    chat: fixture.channel,
   });
   await router.connect(fixture.registry.getConnection("c1")!);
 
@@ -58,6 +60,7 @@ test("media routing rejects an unknown connection", async () => {
     feishu: fixture.channel,
     pzone: fixture.channel,
     workbench: fixture.channel,
+    chat: fixture.channel,
   });
 
   await expect(router.fetchInboundMedia({

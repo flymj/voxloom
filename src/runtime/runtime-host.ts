@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { mkdirSync, realpathSync } from "node:fs";
 import { join } from "node:path";
@@ -11,6 +12,7 @@ import {
 } from "@aerie/agent-core";
 
 import type { VoxLoomPaths } from "../config/paths.ts";
+import { assertAccountResourcePath } from "../accounts/tenant-layout.ts";
 import type { RuntimeOutputEvent } from "../domain.ts";
 import {
   appendKnowloomInstruction,
@@ -128,6 +130,9 @@ export function unifiedIntakeInstructions(remoteDelegateCount: number): string {
 let activeHost = false;
 
 export interface GenericRunInput {
+  // Shared Chat uses completion-only execution: no repository, native tools,
+  // MCP servers, or capability packs may be activated by this request.
+  chatIsolation?: boolean;
   correlationId: string;
   sessionScopeId: string;
   workspaceId: string;
@@ -510,6 +515,8 @@ export class RuntimeHost implements CodingRuntimePort {
     { url: string; enabled: boolean; probedAt: number }
   >();
   readonly #previousPackRoots: string | undefined;
+  readonly #chatCompletions = new Map<string, { cancelled: boolean }>();
+  #chatCompletionDb: Database | null = null;
   #closed = false;
 
   private constructor(
@@ -605,6 +612,7 @@ export class RuntimeHost implements CodingRuntimePort {
     options: RuntimeRunOptions = {},
   ): Promise<RuntimeRunResult> {
     if (this.#closed) throw new Error("VoxLoom RuntimeHost is closed");
+    if (input.chatIsolation === true) return await this.#runIsolatedChat(input, options);
     const session = await this.#ensureSession(input);
     const clientRequestId = `voxloom:${input.correlationId}`;
     const runtimeRunId = await this.#lookupOrSubmit(
@@ -712,6 +720,86 @@ export class RuntimeHost implements CodingRuntimePort {
       resultText,
       errorText,
     };
+  }
+
+  async #runIsolatedChat(input: GenericRunInput, options: RuntimeRunOptions): Promise<RuntimeRunResult> {
+    const afterSequence = options.afterSequence ?? 0;
+    if (!Number.isInteger(afterSequence) || afterSequence < 0) {
+      throw new Error("afterSequence must be a non-negative integer");
+    }
+    const runtimeSessionId = `chat-session:${digest(input.sessionScopeId).slice(7)}`;
+    const runtimeRunId = `chat-run:${digest(JSON.stringify([input.sessionScopeId, input.correlationId])).slice(7)}`;
+    const outputId = `${runtimeRunId}:answer`;
+    if (this.#chatCompletions.has(runtimeRunId)) throw new Error("Chat completion is already active");
+    const db = this.#chatCompletionStore();
+    // Generated context can grow after a retry, but the admitted human input,
+    // Agent revision and model are immutable for this stable run identity.
+    const inputDigest = digest(JSON.stringify([input.modelId, input.instructionRevision, input.message, input.attachments ?? []]));
+    db.query(`INSERT OR IGNORE INTO chat_completions(runtime_run_id,input_digest,started_at)
+      VALUES(?,?,?)`).run(runtimeRunId, inputDigest, Date.now());
+    const load = () => db.query("SELECT * FROM chat_completions WHERE runtime_run_id=?").get(runtimeRunId) as {
+      input_digest: string; started_at: number; completed_at: number | null; answer: string | null;
+    };
+    let completion = load();
+    if (completion.input_digest !== inputDigest) throw new Error("Chat completion received different input for an existing run");
+    const state = { cancelled: false };
+    this.#chatCompletions.set(runtimeRunId, state);
+    const emit = async (event: RuntimeOutputEvent): Promise<void> => {
+      if (event.sequence > afterSequence) await options.onOutput?.(event);
+    };
+    const result = (status: RuntimeRunResult["status"], resultText: string, errorText = ""): RuntimeRunResult => ({
+      correlationId: input.correlationId, runtimeSessionId, runtimeRunId, status, resultText, errorText,
+    });
+    try {
+      await options.onStarted?.({ runtimeSessionId, runtimeRunId });
+      await emit({ kind: "started", sequence: 1, outputId, occurredAt: completion.started_at });
+      // Runtime's public completion RPC forces an empty tool schema and never
+      // dispatches provider tool calls. Its current API returns aggregated
+      // text; emit one delta until Runtime exposes a tool-free streaming API.
+      if (!state.cancelled && completion.answer === null) {
+        const answer = await this.completePrompt({
+          requestId: runtimeRunId,
+          modelId: input.modelId,
+          systemPrompt: input.instructions.join("\n\n"),
+          message: input.message,
+          ...(input.attachments === undefined ? {} : { attachments: input.attachments }),
+        });
+        if (!state.cancelled && !this.#closed) {
+          // Commit before any answer is observable. Reopened hosts replay the
+          // exact text and timestamps even if delivery failed after a delta.
+          db.query(`UPDATE chat_completions SET answer=?,completed_at=?
+            WHERE runtime_run_id=? AND answer IS NULL`).run(answer, Date.now(), runtimeRunId);
+          completion = load();
+        }
+      }
+      if (state.cancelled || this.#closed) {
+        await emit({ kind: "discarded", reasonCode: "cancelled", sequence: 2, outputId, occurredAt: Date.now() });
+        return result("failed", "", "Chat completion cancelled");
+      }
+      const answer = completion.answer!;
+      const occurredAt = completion.completed_at!;
+      await emit({ kind: "delta", delta: answer, sequence: 2, outputId, occurredAt });
+      if (state.cancelled || this.#closed) {
+        await emit({ kind: "discarded", reasonCode: "cancelled", sequence: 3, outputId, occurredAt: Date.now() });
+        return result("failed", "", "Chat completion cancelled");
+      }
+      await emit({ kind: "accepted", sequence: 3, outputId, occurredAt });
+      return result("completed", answer);
+    } finally {
+      this.#chatCompletions.delete(runtimeRunId);
+    }
+  }
+
+  #chatCompletionStore(): Database {
+    if (this.#chatCompletionDb !== null) return this.#chatCompletionDb;
+    const db = new Database(join(this.#paths.runtimeDataDir, "chat-completions.sqlite"), { create: true });
+    db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+      CREATE TABLE IF NOT EXISTS chat_completions (
+        runtime_run_id TEXT PRIMARY KEY, input_digest TEXT NOT NULL, started_at INTEGER NOT NULL,
+        completed_at INTEGER, answer TEXT
+      )`);
+    this.#chatCompletionDb = db;
+    return db;
   }
 
   // Host-side classification has no agent lifecycle: the Runtime completion
@@ -912,6 +1000,13 @@ export class RuntimeHost implements CodingRuntimePort {
     if (input.operationId.trim() === "") {
       throw new Error("coding cancellation operation is required");
     }
+    if (input.runtimeRunId.startsWith("chat-run:")) {
+      // The public completion RPC has no abort signal. Suppress its output
+      // locally; provider computation may finish after cancellation.
+      const state = this.#chatCompletions.get(input.runtimeRunId);
+      if (state !== undefined) state.cancelled = true;
+      return;
+    }
     await this.#dispatchResult("runtime.coding.cancel_run", {
       run_id: input.runtimeRunId,
       _runtime_request_id: input.operationId,
@@ -924,6 +1019,8 @@ export class RuntimeHost implements CodingRuntimePort {
     try {
       await this.#handle.close();
     } finally {
+      this.#chatCompletionDb?.close();
+      this.#chatCompletionDb = null;
       activeHost = false;
       if (this.#previousPackRoots === undefined) delete process.env[PACK_ROOTS_ENV];
       else process.env[PACK_ROOTS_ENV] = this.#previousPackRoots;
@@ -947,7 +1044,7 @@ export class RuntimeHost implements CodingRuntimePort {
       if (requestedRoot === "") {
         throw new Error("write Runtime session requires an authorized repository root");
       }
-      runtimeRoot = realpathSync(requestedRoot);
+      runtimeRoot = assertAccountResourcePath(this.#paths, requestedRoot);
     } else {
       if (input.repositoryRoot !== undefined && input.workspaceRoot !== undefined) {
         throw new Error(
@@ -959,7 +1056,7 @@ export class RuntimeHost implements CodingRuntimePort {
         if (requestedRoot === "") {
           throw new Error("read Runtime session requires a non-empty repository root");
         }
-        runtimeRoot = realpathSync(requestedRoot);
+        runtimeRoot = assertAccountResourcePath(this.#paths, requestedRoot);
       } else {
         mkdirSync(assistantRoot, { recursive: true });
         runtimeRoot = realpathSync(assistantRoot);

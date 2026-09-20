@@ -29,7 +29,7 @@ import {
 import type { CodingTaskMessageKind } from "../coding/task-model.ts";
 import { AnnouncementStore } from "../announcements/store.ts";
 import { ACCOUNT_SCHEMA, AccountStore } from "../accounts/store.ts";
-import { assertConversationFacadeAgent } from "../qca/remote-agent.ts";
+import { assertConversationFacadeAgent, canFrontConversation } from "../qca/remote-agent.ts";
 import {
   executionNodeCreateSchema,
   routineCreateSchema,
@@ -46,7 +46,7 @@ import {
   type WorkspacePoolCreate,
 } from "../automation/model.ts";
 
-export const REGISTRY_SCHEMA_VERSION = 36;
+export const REGISTRY_SCHEMA_VERSION = 37;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const SCHEMA = `
 ${ACCOUNT_SCHEMA}
@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS schema_meta(
 CREATE TABLE IF NOT EXISTS agents(
   agent_id TEXT PRIMARY KEY,
   display_name TEXT NOT NULL,
+  pzone_access TEXT NOT NULL DEFAULT 'off' CHECK(pzone_access IN ('off','private','public')),
   instructions TEXT NOT NULL,
   model_id TEXT NOT NULL,
   capability_packs TEXT NOT NULL,
@@ -79,6 +80,7 @@ CREATE TABLE IF NOT EXISTS agent_revisions(
   agent_id TEXT NOT NULL,
   revision INTEGER NOT NULL,
   display_name TEXT NOT NULL,
+  pzone_access TEXT NOT NULL DEFAULT 'off' CHECK(pzone_access IN ('off','private','public')),
   instructions TEXT NOT NULL,
   model_id TEXT NOT NULL,
   capability_packs TEXT NOT NULL,
@@ -193,7 +195,7 @@ CREATE INDEX IF NOT EXISTS idx_resource_leases_active
   ON resource_leases(node_id,workspace_pool_id,state,lease_until);
 CREATE TABLE IF NOT EXISTS connections(
   connection_id TEXT PRIMARY KEY,
-  provider TEXT NOT NULL CHECK(provider IN ('dingtalk','feishu','workbench','pzone')),
+  provider TEXT NOT NULL CHECK(provider IN ('dingtalk','feishu','workbench','pzone','chat')),
   display_name TEXT NOT NULL,
   client_id TEXT NOT NULL,
   robot_code TEXT NOT NULL,
@@ -459,7 +461,7 @@ CREATE TABLE IF NOT EXISTS agent_announcement_delivery_schedule(
   target_id TEXT NOT NULL,
   ordinal INTEGER NOT NULL,
   installation_id TEXT NOT NULL,
-  provider TEXT NOT NULL CHECK(provider IN ('dingtalk','feishu','workbench','pzone')),
+  provider TEXT NOT NULL CHECK(provider IN ('dingtalk','feishu','workbench','pzone','chat')),
   connection_id TEXT NOT NULL,
   conversation_id TEXT NOT NULL,
   conversation_kind TEXT NOT NULL CHECK(conversation_kind IN ('group','direct')),
@@ -672,6 +674,7 @@ export interface OutboundRecord extends OutboundCreate {
 
 interface AgentRow {
   agent_id: string;
+  pzone_access: AgentDefinition["pzoneAccess"];
   display_name: string;
   instructions: string;
   model_id: string;
@@ -985,6 +988,7 @@ function parsePersistedKnowloomKbs(
 function agentFromRow(row: AgentRow): AgentDefinition {
   const parsed = agentCreateSchema.parse({
     displayName: row.display_name,
+    pzoneAccess: row.pzone_access,
     instructions: row.instructions,
     modelId: row.model_id,
     capabilityPacks: JSON.parse(row.capability_packs),
@@ -2081,6 +2085,77 @@ export class Registry {
           ).run();
           current = 36;
         }
+        if (current === 36) {
+          for (const table of ["agents", "agent_revisions"] as const) {
+            addColumnIfMissing(db, table, "pzone_access", "TEXT NOT NULL DEFAULT 'off' CHECK(pzone_access IN ('off','private','public'))");
+          }
+          // System chat is an internal provider. SQLite CHECK constraints need
+          // rebuilding; preserve existing rows and their stable identities.
+          db.exec(`
+            ALTER TABLE connections RENAME TO connections_v36;
+            CREATE TABLE connections(
+              connection_id TEXT PRIMARY KEY,
+              provider TEXT NOT NULL CHECK(provider IN ('dingtalk','feishu','workbench','pzone','chat')),
+              display_name TEXT NOT NULL,
+              client_id TEXT NOT NULL,
+              robot_code TEXT NOT NULL,
+              secret_ref TEXT NOT NULL,
+              secret_generation INTEGER NOT NULL,
+              enabled INTEGER NOT NULL,
+              revision INTEGER NOT NULL,
+              health TEXT NOT NULL DEFAULT 'stopped',
+              health_detail TEXT NOT NULL DEFAULT '',
+              default_agent_id TEXT,
+              streaming_card_template_id TEXT,
+              coding_card_template_id TEXT,
+              streaming_card_content_key TEXT NOT NULL DEFAULT 'content',
+              reaction_emotion_id TEXT,
+              reaction_background_id TEXT,
+              reaction_emoji TEXT,
+              health_checked_at INTEGER NOT NULL DEFAULT 0,
+              updated_at INTEGER NOT NULL
+            );
+            INSERT INTO connections(connection_id,provider,display_name,client_id,robot_code,secret_ref,secret_generation,enabled,revision,health,health_detail,default_agent_id,streaming_card_template_id,coding_card_template_id,streaming_card_content_key,reaction_emotion_id,reaction_background_id,reaction_emoji,health_checked_at,updated_at)
+              SELECT connection_id,provider,display_name,client_id,robot_code,secret_ref,secret_generation,enabled,revision,health,health_detail,default_agent_id,streaming_card_template_id,coding_card_template_id,streaming_card_content_key,reaction_emotion_id,reaction_background_id,reaction_emoji,health_checked_at,updated_at FROM connections_v36;
+            DROP TABLE connections_v36;
+            ALTER TABLE agent_announcement_delivery_schedule RENAME TO agent_announcement_delivery_schedule_v36;
+            CREATE TABLE agent_announcement_delivery_schedule(
+              announcement_id TEXT NOT NULL,
+              target_id TEXT NOT NULL,
+              ordinal INTEGER NOT NULL,
+              installation_id TEXT NOT NULL,
+              provider TEXT NOT NULL CHECK(provider IN ('dingtalk','feishu','workbench','pzone','chat')),
+              connection_id TEXT NOT NULL,
+              conversation_id TEXT NOT NULL,
+              conversation_kind TEXT NOT NULL CHECK(conversation_kind IN ('group','direct')),
+              sender_id TEXT NOT NULL,
+              display_name TEXT NOT NULL,
+              status TEXT NOT NULL CHECK(status IN(
+                'draft','pending','processing','retry','delivered','dead_letter'
+              )),
+              attempt_count INTEGER NOT NULL,
+              lease_owner TEXT,
+              lease_until INTEGER,
+              available_at INTEGER NOT NULL,
+              provider_message_id TEXT NOT NULL,
+              last_error TEXT NOT NULL,
+              delivered_at INTEGER,
+              memory_retained INTEGER NOT NULL CHECK(memory_retained IN (0,1)),
+              created_at INTEGER NOT NULL,
+              updated_at INTEGER NOT NULL,
+              PRIMARY KEY(announcement_id,target_id),
+              UNIQUE(announcement_id,installation_id)
+            );
+            INSERT INTO agent_announcement_delivery_schedule(announcement_id,target_id,ordinal,installation_id,provider,connection_id,conversation_id,conversation_kind,sender_id,display_name,status,attempt_count,lease_owner,lease_until,available_at,provider_message_id,last_error,delivered_at,memory_retained,created_at,updated_at)
+              SELECT announcement_id,target_id,ordinal,installation_id,provider,connection_id,conversation_id,conversation_kind,sender_id,display_name,status,attempt_count,lease_owner,lease_until,available_at,provider_message_id,last_error,delivered_at,memory_retained,created_at,updated_at FROM agent_announcement_delivery_schedule_v36;
+            DROP TABLE agent_announcement_delivery_schedule_v36;
+            CREATE INDEX idx_agent_announcement_delivery_claim
+              ON agent_announcement_delivery_schedule(
+                status,available_at,lease_until,created_at,announcement_id,ordinal
+              );
+          `);
+          current = 37;
+        }
         if (current !== version.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
         }
@@ -2135,6 +2210,11 @@ export class Registry {
     return new AccountStore(this.db);
   }
 
+  /** Internal persistence port for the additive platform and worker chat tables. */
+  chatDatabase(): Database {
+    return this.db;
+  }
+
   count(table: CountableTable): number {
     if (!COUNTABLE_TABLES.has(table)) throw new Error("unsupported count table");
     const row = this.db.query(`SELECT COUNT(*) AS count FROM ${table}`).get() as {
@@ -2145,12 +2225,15 @@ export class Registry {
 
   createAgent(input: AgentCreateInput): AgentDefinition {
     const parsed = agentCreateSchema.parse(input);
+    if (parsed.pzoneAccess !== "off" && !canFrontConversation(parsed)) {
+      throw new Error("only Agents that can front a conversation may publish chat access");
+    }
     const agentId = crypto.randomUUID();
     const now = Date.now();
     this.db.transaction(() => {
       this.db
         .query(
-          "INSERT INTO agents(agent_id,display_name,instructions,model_id,capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,kind,qca_agent_id,qca_environment_id,disclose_knowledge_sources,disclose_code_paths,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,1,?,?)",
+          "INSERT INTO agents(agent_id,display_name,instructions,model_id,capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,kind,qca_agent_id,qca_environment_id,disclose_knowledge_sources,disclose_code_paths,pzone_access,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,1,?,?)",
         )
         .run(
           agentId,
@@ -2168,6 +2251,7 @@ export class Registry {
           parsed.qcaEnvironmentId,
           parsed.discloseKnowledgeSources ? 1 : 0,
           parsed.discloseCodePaths ? 1 : 0,
+          parsed.pzoneAccess,
           now,
           now,
         );
@@ -2211,6 +2295,7 @@ export class Registry {
       }
       const parsed = agentCreateSchema.parse({
         displayName: patch.displayName ?? current.displayName,
+        pzoneAccess: patch.pzoneAccess ?? current.pzoneAccess,
         instructions: patch.instructions ?? current.instructions,
         modelId: patch.modelId ?? current.modelId,
         capabilityPacks: patch.capabilityPacks ?? current.capabilityPacks,
@@ -2230,6 +2315,9 @@ export class Registry {
           patch.discloseKnowledgeSources ?? current.discloseKnowledgeSources,
         discloseCodePaths: patch.discloseCodePaths ?? current.discloseCodePaths,
       });
+      if (parsed.pzoneAccess !== "off" && !canFrontConversation(parsed)) {
+        throw new Error("only Agents that can front a conversation may publish chat access");
+      }
       if (parsed.kind === "qca" && current.kind !== "qca") {
         this.#assertAgentFrontsNoConversation(agentId);
       }
@@ -2239,7 +2327,7 @@ export class Registry {
           `UPDATE agents
            SET display_name=?,instructions=?,model_id=?,capability_packs=?,coding_execution_mode=?,limits_json=?,
                knowloom_kb=?,knowloom_kbs=?,dream_time=?,kind=?,qca_agent_id=?,qca_environment_id=?,
-               disclose_knowledge_sources=?,disclose_code_paths=?,
+               disclose_knowledge_sources=?,disclose_code_paths=?,pzone_access=?,
                revision=revision+1,updated_at=?
            WHERE agent_id=? AND revision=?`,
         )
@@ -2258,6 +2346,7 @@ export class Registry {
           parsed.qcaEnvironmentId,
           parsed.discloseKnowledgeSources ? 1 : 0,
           parsed.discloseCodePaths ? 1 : 0,
+          parsed.pzoneAccess,
           now,
           agentId,
           expectedRevision,
@@ -2317,12 +2406,12 @@ export class Registry {
         `INSERT INTO agent_revisions(
            agent_id,revision,display_name,instructions,model_id,
            capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,
-           kind,qca_agent_id,qca_environment_id,disclose_knowledge_sources,disclose_code_paths,
+           kind,qca_agent_id,qca_environment_id,disclose_knowledge_sources,disclose_code_paths,pzone_access,
            enabled,created_at
          )
          SELECT agent_id,revision,display_name,instructions,model_id,
                 capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,
-                kind,qca_agent_id,qca_environment_id,disclose_knowledge_sources,disclose_code_paths,
+                kind,qca_agent_id,qca_environment_id,disclose_knowledge_sources,disclose_code_paths,pzone_access,
                 enabled,?
          FROM agents WHERE agent_id=?`,
       )
@@ -3205,10 +3294,12 @@ export class Registry {
       ? "workbench-stream"
       : provider === "pzone"
       ? "pzone-stream"
+      : provider === "chat"
+      ? "chat-stream"
       : null;
     const reactionEmoji = provider === "feishu"
       ? "Typing"
-      : provider === "workbench"
+      : provider === "workbench" || provider === "chat"
       ? null
       : "👀";
     const connectionId = values.connectionId || crypto.randomUUID();
