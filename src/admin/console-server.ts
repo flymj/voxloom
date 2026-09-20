@@ -662,8 +662,8 @@ async function routeRequest(
           },
         };
       }
-      const sharedModels = body.sharedModels ?? existing?.sharedModels ?? [];
       const models = body.models;
+      const sharedModels = body.sharedModels ?? existing?.sharedModels ?? models;
       const unknownShared = sharedModels.find((model) => !models.includes(model));
       if (unknownShared !== undefined) {
         return {

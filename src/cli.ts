@@ -1,4 +1,6 @@
-import { mkdirSync } from "node:fs";
+import {
+  mkdirSync,
+} from "node:fs";
 
 import { serveApp, waitForShutdownSignal } from "./app.ts";
 import { resolvePaths, setActiveDataDir, type VoxLoomPaths } from "./config/paths.ts";
@@ -35,6 +37,15 @@ import { WorkspaceManager } from "./workspaces/workspace-manager.ts";
 import { AdminService } from "./admin/admin-service.ts";
 import { startAdminConsole } from "./admin/console-server.ts";
 import { connectCommand, CONNECT_HELP, parseApiFormat } from "./connect-cli.ts";
+import {
+  optionName,
+  parseOptions,
+  required,
+  success,
+  type CliResult,
+  type ParsedOptions,
+} from "./cli-support.ts";
+import { skillCommand } from "./skills/cli-skill.ts";
 import { runAutomationTick } from "./automation/tick-host.ts";
 import { ensureLocalAutomationResources } from "./automation/scheduler.ts";
 import type { AutomationJobStatus } from "./automation/model.ts";
@@ -55,21 +66,10 @@ import {
   UpdateError,
 } from "./release/update.ts";
 
-export interface CliResult {
-  code: number;
-  stdout: string;
-  stderr: string;
-}
-
 interface ParsedInvocation {
   paths: VoxLoomPaths;
   command: string[];
   json: boolean;
-}
-
-interface ParsedOptions {
-  values: Map<string, string>;
-  flags: Set<string>;
 }
 
 const HELP = `Usage:
@@ -83,11 +83,14 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] job list|show|plan|cancel|retry [options] [--json]
   voxloom [--data-dir PATH] lease list [--job ID] [--json]
   voxloom [--data-dir PATH] skill-root list|add|sync|refresh [options] [--json]
+  voxloom [--data-dir PATH] skill list [--json]
+  voxloom [--data-dir PATH] skill install SOURCE [--root PATH] [--name NAME] [--force] [--json]
+  voxloom [--data-dir PATH] skill remove NAME [--root PATH] [--json]
   voxloom [--data-dir PATH] config show|set [--knowloom-mcp-url URL] [--max-concurrent-inbox N] [--json]
   voxloom [--data-dir PATH] provider list|upsert|delete|discover|import [options] [--json]
   voxloom [--data-dir PATH] model list|upsert|delete|test [options] [--json]
   voxloom [--data-dir PATH] provisions list [--json]
-  voxloom [--data-dir PATH] provisions add-provider --provider ID --label TEXT --base-url URL --api-key KEY [--format openai|openai-responses|anthropic] [--models ID,ID] [--json]
+  voxloom [--data-dir PATH] provisions add-provider --provider ID --label TEXT --base-url URL --api-key KEY [--format openai|openai-responses|anthropic] [--models ID,ID] [--no-share] [--json]
   voxloom [--data-dir PATH] provisions share --provider ID [--models ID,ID] [--json]
   voxloom [--data-dir PATH] provisions remove-provider --provider ID [--json]
   voxloom [--data-dir PATH] provisions add-channel --key KEY --name NAME --client-id ID --robot-code CODE [--json]
@@ -124,10 +127,6 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] doctor [--deep] [--json]
   voxloom version [--json]
   voxloom update [--check] [--yes] [--url URL] [--family-root PATH] [--set-url URL] [--json]`;
-
-function optionName(token: string): string {
-  return token.split("=", 1)[0] ?? token;
-}
 
 function collectCliSecrets(argv: readonly string[], names: readonly string[]): string[] {
   const accepted = new Set(names);
@@ -166,42 +165,6 @@ function parseInvocation(argv: readonly string[]): ParsedInvocation {
   const paths = resolvePaths(dataDir);
   if (dataDir !== undefined) setActiveDataDir(paths.root);
   return { paths, command, json };
-}
-
-function parseOptions(
-  args: readonly string[],
-  valueNames: readonly string[],
-  flagNames: readonly string[] = [],
-): ParsedOptions {
-  const allowedValues = new Set(valueNames);
-  const allowedFlags = new Set(flagNames);
-  const values = new Map<string, string>();
-  const flags = new Set<string>();
-  for (let index = 0; index < args.length; index += 1) {
-    const token = args[index]!;
-    if (!token.startsWith("--")) throw new Error(`unexpected argument ${token}`);
-    const name = optionName(token);
-    if (allowedFlags.has(name)) {
-      if (token.includes("=")) throw new Error(`${name} does not accept a value`);
-      flags.add(name);
-      continue;
-    }
-    if (!allowedValues.has(name)) throw new Error(`unknown option ${name}`);
-    if (values.has(name)) throw new Error(`duplicate option ${name}`);
-    const inline = token.includes("=") ? token.slice(token.indexOf("=") + 1) : null;
-    const value = inline ?? args[++index];
-    if (value === undefined || value.startsWith("--") || value === "") {
-      throw new Error(`${name} requires a value`);
-    }
-    values.set(name, value);
-  }
-  return { values, flags };
-}
-
-function required(options: ParsedOptions, name: string): string {
-  const value = options.values.get(name)?.trim() ?? "";
-  if (value === "") throw new Error(`${name} is required`);
-  return value;
 }
 
 function integer(options: ParsedOptions, name: string, requiredValue = true): number | null {
@@ -413,17 +376,6 @@ async function updateCommand(args: readonly string[], json: boolean): Promise<Cl
       : `Updated ${target} to ${check.latest}. Restart voxloom to use it.`,
     json,
   );
-}
-
-function success(value: unknown, json: boolean): CliResult {
-  return {
-    code: 0,
-    stdout:
-      typeof value === "string" && !json
-        ? value
-        : JSON.stringify(value, null, json ? 0 : 2),
-    stderr: "",
-  };
 }
 
 function notFound(label: string): never {
@@ -1368,7 +1320,7 @@ async function provisionsCommand(
       "--api-key",
       "--format",
       "--models",
-    ]);
+    ], ["--no-share"]);
     const format = options.values.get("--format") ?? "openai";
     if (format !== "openai" && format !== "openai-responses" && format !== "anthropic") {
       throw new Error("--format must be openai, openai-responses, or anthropic");
@@ -1377,15 +1329,39 @@ async function provisionsCommand(
       .split(",")
       .map((model) => model.trim())
       .filter((model) => model !== "");
-    const payload = await mutateProvisions(paths, (current) => withProviderProvision(current, {
-      providerId: required(options, "--provider"),
-      label: required(options, "--label"),
-      baseUrl: required(options, "--base-url"),
-      apiKey: required(options, "--api-key"),
-      apiFormat: format,
-      models,
-    }));
-    return success(presentProvisions(payload), json);
+    const providerId = required(options, "--provider");
+    let sharedModels: string[] = [];
+    let dropped: string[] = [];
+    const payload = await mutateProvisions(paths, (current) => {
+      const existing = current.providers.find(
+        (provider) => provider.providerId === providerId,
+      );
+      sharedModels = options.flags.has("--no-share")
+        ? []
+        : existing === undefined
+          ? models
+          : existing.sharedModels.filter((model) => models.includes(model));
+      dropped =
+        existing?.sharedModels.filter((model) => !models.includes(model)) ?? [];
+      return withProviderProvision(current, {
+        providerId,
+        label: required(options, "--label"),
+        baseUrl: required(options, "--base-url"),
+        apiKey: required(options, "--api-key"),
+        apiFormat: format,
+        models,
+        sharedModels,
+      });
+    });
+    const presented = presentProvisions(payload);
+    let note = "";
+    if (!json && sharedModels.length === 0 && models.length > 0) {
+      note += `note: provider ${providerId} is registered without shared models; account tenants see it only after: voxloom provisions share --provider ${providerId} --models ${models.join(",")}\n`;
+    }
+    if (!json && dropped.length > 0) {
+      note += `note: provider ${providerId} share no longer covers ${dropped.join(", ")}; re-authorize with: voxloom provisions share --provider ${providerId} --models ${dropped.join(",")}\n`;
+    }
+    return success(presented, json, note);
   }
   if (action === "remove-provider") {
     const options = parseOptions(args.slice(1), ["--provider"]);
@@ -1407,7 +1383,12 @@ async function provisionsCommand(
       if (existing === undefined) throw new Error(`provider provision ${providerId} not found`);
       return withProviderProvision(current, { ...existing, sharedModels });
     });
-    return success(presentProvisions(payload), json);
+    const presented = presentProvisions(payload);
+    const note =
+      json || sharedModels.length > 0
+        ? ""
+        : `note: share withdrawn for provider ${providerId}; account tenants lose its models on their next sync\n`;
+    return success(presented, json, note);
   }
   if (action === "add-channel") {
     const options = parseOptions(args.slice(1), [
@@ -2185,6 +2166,7 @@ export async function runCli(
         return await leaseCommand(admin, args, invocation.json);
       }
       if (
+        command === "skill" ||
         command === "skill-root" ||
         command === "provider" ||
         command === "model"
@@ -2194,6 +2176,9 @@ export async function runCli(
           sessionStore: registry,
         });
         try {
+          if (command === "skill") {
+            return await skillCommand(runtime, args, invocation.json);
+          }
           if (command === "skill-root") {
             return await skillRootCommand(runtime, args, invocation.json);
           }

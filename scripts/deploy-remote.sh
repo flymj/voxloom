@@ -19,8 +19,8 @@ info "target: ${REMOTE_USER}@${REMOTE_HOST}:${REMOTE_DIR}"
 info "step 1/6 — local verify"
 bun run verify
 
-info "step 2/6 — push to origin"
-git push origin master
+info "step 2/6 — push to alibaba"
+git push alibaba HEAD:master
 
 info "step 3/6 — update exact VoxLoom and Runtime revisions and build candidate"
 ssh ${SSH_OPTS} "${REMOTE_USER}@${REMOTE_HOST}" bash -s <<EOF

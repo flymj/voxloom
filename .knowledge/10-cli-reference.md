@@ -23,11 +23,15 @@ voxloom [--data-dir PATH] routine add|list|show|update|enable|disable|run-now [o
 voxloom [--data-dir PATH] job list|show|plan|cancel|retry [options] [--json]
 voxloom [--data-dir PATH] lease list [--job ID] [--json]
 voxloom [--data-dir PATH] skill-root list|add|sync|refresh [options] [--json]
+voxloom [--data-dir PATH] skill list [--json]
+voxloom [--data-dir PATH] skill install SOURCE [--root PATH] [--name NAME] [--force] [--json]
+voxloom [--data-dir PATH] skill remove NAME [--root PATH] [--json]
 voxloom [--data-dir PATH] config show|set [--knowloom-mcp-url URL] [--max-concurrent-inbox N] [--json]
 voxloom [--data-dir PATH] provider list|upsert|delete|discover|import [options] [--json]
 voxloom [--data-dir PATH] model list|upsert|delete|test [options] [--json]
 voxloom [--data-dir PATH] provisions list [--json]
-voxloom [--data-dir PATH] provisions add-provider --provider ID --label TEXT --base-url URL --api-key KEY [--format openai|openai-responses|anthropic] [--models ID,ID] [--json]
+voxloom [--data-dir PATH] provisions add-provider --provider ID --label TEXT --base-url URL --api-key KEY [--format openai|openai-responses|anthropic] [--models ID,ID] [--no-share] [--json]
+voxloom [--data-dir PATH] provisions share --provider ID [--models ID,ID] [--json]
 voxloom [--data-dir PATH] provisions remove-provider --provider ID [--json]
 voxloom [--data-dir PATH] provisions add-channel --key KEY --name NAME --client-id ID --robot-code CODE [--json]
 voxloom [--data-dir PATH] provisions remove-channel --key KEY [--json]
@@ -75,9 +79,19 @@ voxloom update [--check] [--yes] [--url URL] [--family-root PATH] [--set-url URL
   `--max-task-runtime-seconds`、`--max-child-runtime-seconds`、`--max-tool-calls`。
 - `--knowloom-kb` 逗号分隔多选；update 时 `none` 清空绑定。
 - routine update 的 `--workspace-pool` 与 `--auto-workspace` 互斥。
+- `skill install` 把含 SKILL.md 的 SOURCE 目录复制进 skill root；未登记的 `--root`
+  会自动登记并在 payload 以 `root_registered` 报告；`--force` 只覆盖已安装的同名
+  skill 目录（必须含 SKILL.md），SOURCE 与目标同目录时拒绝；`skill list` 以
+  `missing_roots` 报告不存在的 root；同名存在于多个 root 时 `skill remove` 需 `--root`。
 - `provisions` 仅在平台根（非 account worker）管理；平台级 provider / DingTalk channel
   经分发写入各账号租户，worker 启动时幂等应用（provider upsert/delete、channel
-  create/rotate/disable）。`provisions add-channel` 的 secret 同样经
+  create/rotate/disable）。`add-provider` 默认把 `--models` 同批模型授权分享给账户租户，
+  `--no-share` 只登记不分享；`provisions share` 调整授权子集，省略 `--models` 即全部收回，未授权
+  的 provider 不会分发。`provisions add-channel` 的 secret 同样经
+  重复 `add-provider` 同一 ID 时保留既有授权与新 `--models` 的交集（不会重置为全量），
+  被移出授权的模型以 stderr note 提示；控制台或
+  `POST /api/admin/v1/provisions/providers` 省略 `sharedModels` 时默认授权当次全量
+  `models`，传 `sharedModels: []` 只登记不分享。`provisions add-channel` 的 secret 同样经
   `VOXLOOM_DINGTALK_CLIENT_SECRET` 或掩码交互输入；list 输出只含 `*Configured`
   布尔，不回显秘密。
 - 错误输出经 `redact()` 红化已知秘密；UpdateError exit 1，其他错误 exit 2，

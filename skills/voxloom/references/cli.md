@@ -8,10 +8,20 @@ voxloom --data-dir DATA config show|set --json
 voxloom --data-dir DATA provider list|upsert|delete|discover|import --json
 voxloom --data-dir DATA model list|upsert|delete|test --json
 voxloom --data-dir DATA skill-root list|add|sync|refresh --json
+voxloom --data-dir DATA skill list --json
+voxloom --data-dir DATA skill install SOURCE [--root PATH] [--name NAME] [--force] --json
+voxloom --data-dir DATA skill remove NAME [--root PATH] --json
 voxloom --data-dir DATA doctor --deep --json
 voxloom version [--json]
 voxloom update [--check] [--yes] [--url URL] [--family-root PATH] [--set-url URL] [--json]
 ```
+
+`skill install` copies a SOURCE directory that contains SKILL.md into a skill
+root; an unregistered `--root` is registered automatically and reported as
+`root_registered`. `--force` replaces only an already installed skill directory
+of the same name and refuses when SOURCE is the destination itself.
+`skill list` reports missing roots under `missing_roots`; `skill remove` needs
+`--root` when the same name exists in more than one root.
 
 `connect` remains the shortest path for adding one provider/model credential
 and can optionally update an existing Agent model binding.
@@ -20,7 +30,8 @@ and can optionally update an existing Agent model binding.
 
 ```text
 voxloom --data-dir DATA provisions list [--json]
-voxloom --data-dir DATA provisions add-provider --provider ID --label TEXT --base-url URL --api-key KEY [--format openai|openai-responses|anthropic] [--models ID,ID] [--json]
+voxloom --data-dir DATA provisions add-provider --provider ID --label TEXT --base-url URL --api-key KEY [--format openai|openai-responses|anthropic] [--models ID,ID] [--no-share] [--json]
+voxloom --data-dir DATA provisions share --provider ID [--models ID,ID] [--json]
 voxloom --data-dir DATA provisions remove-provider --provider ID [--json]
 voxloom --data-dir DATA provisions add-channel --key KEY --name NAME --client-id ID --robot-code CODE [--json]
 voxloom --data-dir DATA provisions remove-channel --key KEY [--json]
@@ -31,12 +42,16 @@ on the platform root; account workers reject every `provisions` command. Each
 mutation bumps one revision and rewrites the root provisions file. Output
 reports only whether each secret is configured, never its value.
 `add-provider` with an existing provider ID replaces that entry; `--models` is
-a comma-separated upstream model list. `add-channel` reads the client secret
+a comma-separated upstream model list and is authorized for account tenants by
+default, unless `--no-share` registers the provider without sharing.
+`share` replaces the authorized model subset for one provider; omitting
+`--models` withdraws the share, and unauthorized providers are never
+distributed. `add-channel` reads the client secret
 through the same protected credential input as `channel add` (prompt or
 environment), never a command-line flag, and replaces the entry with the same
-key. Account tenants receive the provider model catalog under the same
-provider ID without the API key, and channel credentials under the same key;
-the console "分发 Provisioning" page manages the same registry.
+key. Account tenants receive the authorized provider model catalog under the
+same provider ID without the API key, and channel credentials under the same
+key; the console "分发 Provisioning" page manages the same registry.
 
 ## Agents and knowledge
 

@@ -1328,7 +1328,7 @@ test("operator provisions round-trip through the console without exposing stored
   expect(createdPayload).not.toContain("platform-provider-key");
   expect(JSON.parse(createdPayload)).toMatchObject({
     revision: 2,
-    providers: [{ providerId: "shared", apiKeyConfigured: true, models: ["self:model"] }],
+    providers: [{ providerId: "shared", apiKeyConfigured: true, models: ["self:model"], sharedModels: ["self:model"] }],
   });
 
   const shared = await fetch(`${console.origin}/api/admin/v1/provisions/providers/shared/share`, {
@@ -1390,6 +1390,57 @@ test("operator provisions round-trip through the console without exposing stored
   expect(readFileSync(join(value.root, "provisions.json"), "utf8")).not.toContain("platform-channel-secret");
 });
 
+test("console provision edits keep the authorized share set unless replaced", async () => {
+  const value = fixture();
+  const console = await startAdminConsole({
+    paths: value.paths,
+    hostname: "127.0.0.1",
+    port: 0,
+    token: "test-console-token",
+  });
+  stops.push(console.stop);
+  const created = await fetch(`${console.origin}/api/admin/v1/provisions/providers`, {
+    method: "POST",
+    headers: headers(console.origin),
+    body: JSON.stringify({
+      providerId: "shared",
+      label: "Shared",
+      baseUrl: "https://model.invalid/v1",
+      apiKey: "platform-provider-key",
+      apiFormat: "openai",
+      models: ["self:model", "self:other"],
+    }),
+  });
+  expect(created.status).toBe(200);
+  expect(await created.json()).toMatchObject({
+    providers: [{ providerId: "shared", sharedModels: ["self:model", "self:other"] }],
+  });
+  const edited = await fetch(`${console.origin}/api/admin/v1/provisions/providers`, {
+    method: "POST",
+    headers: headers(console.origin),
+    body: JSON.stringify({
+      providerId: "shared",
+      label: "Shared",
+      baseUrl: "https://model.invalid/v1",
+      apiFormat: "openai",
+      models: ["self:model", "self:other", "self:third"],
+    }),
+  });
+  expect(edited.status).toBe(200);
+  expect(await edited.json()).toMatchObject({
+    providers: [{ providerId: "shared", sharedModels: ["self:model", "self:other"] }],
+  });
+  const narrowed = await fetch(`${console.origin}/api/admin/v1/provisions/providers/shared/share`, {
+    method: "POST",
+    headers: headers(console.origin),
+    body: JSON.stringify({ models: ["self:third"] }),
+  });
+  expect(narrowed.status).toBe(200);
+  expect(await narrowed.json()).toMatchObject({
+    providers: [{ providerId: "shared", sharedModels: ["self:third"] }],
+  });
+});
+
 test("disabling an account revokes its live LLM proxy token", async () => {
   const value = fixture();
   const console = await startAdminConsole({
@@ -1442,4 +1493,33 @@ test("disabling an account revokes its live LLM proxy token", async () => {
     body: JSON.stringify({ model: "gpt-4o", messages: [] }),
   });
   expect(after.status).toBe(401);
+});
+
+test("console provision create honors an explicit empty share set", async () => {
+  const value = fixture();
+  const console = await startAdminConsole({
+    paths: value.paths,
+    hostname: "127.0.0.1",
+    port: 0,
+    token: "test-console-token",
+  });
+  stops.push(console.stop);
+
+  const created = await fetch(`${console.origin}/api/admin/v1/provisions/providers`, {
+    method: "POST",
+    headers: headers(console.origin),
+    body: JSON.stringify({
+      providerId: "quiet",
+      label: "Quiet",
+      baseUrl: "https://model.invalid/v1",
+      apiKey: "quiet-key",
+      apiFormat: "openai",
+      models: ["self:model"],
+      sharedModels: [],
+    }),
+  });
+  expect(created.status).toBe(200);
+  expect(await created.json()).toMatchObject({
+    providers: [{ providerId: "quiet", sharedModels: [] }],
+  });
 });

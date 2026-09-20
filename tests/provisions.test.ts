@@ -23,6 +23,7 @@ import {
 import { resolvePaths } from "../src/config/paths.ts";
 import { CredentialStore } from "../src/secrets/credential-store.ts";
 import { Registry } from "../src/storage/registry.ts";
+import { runCli } from "../src/cli.ts";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -116,6 +117,108 @@ test("only authorized models are distributed and withdrawing share removes them"
   writeProvisionsRoot(platform.root, withdrawn);
   distributeProvisions(platform.root, tenant.root);
   expect(readSharedProvisionsRoot(tenant.root).providers).toEqual([]);
+});
+
+test("provisions add-provider authorizes registered models by default and --no-share opts out", async () => {
+  const platform = fixture();
+  const added = await runCli([
+    "--data-dir", platform.root, "provisions", "add-provider",
+    "--provider", "shared-openai", "--label", "Shared OpenAI",
+    "--base-url", "https://api.example/v1", "--api-key", "sk-shared",
+    "--models", "gpt-4o,gpt-4o-mini", "--json",
+  ]);
+  expect(added.code).toBe(0);
+  expect(JSON.parse(added.stdout)).toMatchObject({
+    providers: [{ providerId: "shared-openai", sharedModels: ["gpt-4o", "gpt-4o-mini"] }],
+  });
+  const tenant = fixture();
+  expect(distributeProvisions(platform.root, tenant.root).providers[0]?.models).toEqual(["gpt-4o", "gpt-4o-mini"]);
+  const held = await runCli([
+    "--data-dir", platform.root, "provisions", "add-provider",
+    "--provider", "held-openai", "--label", "Held OpenAI",
+    "--base-url", "https://api.example/v1", "--api-key", "sk-held",
+    "--models", "gpt-4o", "--no-share",
+  ]);
+  expect(held.code).toBe(0);
+  expect(held.stderr).toContain("registered without shared models");
+  const heldPayload = JSON.parse(held.stdout) as { providers: Array<{ providerId: string; sharedModels: string[] }> };
+  expect(heldPayload.providers.find((item) => item.providerId === "held-openai")).toMatchObject({ sharedModels: [] });
+  expect(distributeProvisions(platform.root, tenant.root).providers).toEqual([
+    expect.objectContaining({ providerId: "shared-openai" }),
+  ]);
+  const plain = await runCli([
+    "--data-dir", platform.root, "provisions", "add-provider",
+    "--provider", "plain-openai", "--label", "Plain OpenAI",
+    "--base-url", "https://api.example/v1", "--api-key", "sk-plain",
+    "--models", "gpt-4o",
+  ]);
+  expect(plain.code).toBe(0);
+  expect(plain.stderr).toBe("");
+  const empty = await runCli([
+    "--data-dir", platform.root, "provisions", "add-provider",
+    "--provider", "empty-openai", "--label", "Empty OpenAI",
+    "--base-url", "https://api.example/v1", "--api-key", "sk-empty",
+    "--no-share",
+  ]);
+  expect(empty.code).toBe(0);
+  expect(empty.stderr).toBe("");
+  const shared = await runCli([
+    "--data-dir", platform.root, "provisions", "share",
+    "--provider", "held-openai", "--models", "gpt-4o", "--json",
+  ]);
+  expect(shared.code).toBe(0);
+  const sharedPayload = JSON.parse(shared.stdout) as { providers: Array<{ providerId: string; sharedModels: string[] }> };
+  expect(sharedPayload.providers.find((item) => item.providerId === "held-openai")).toMatchObject({ sharedModels: ["gpt-4o"] });
+  const narrowed = await runCli([
+    "--data-dir", platform.root, "provisions", "share",
+    "--provider", "shared-openai", "--models", "gpt-4o", "--json",
+  ]);
+  expect(narrowed.code).toBe(0);
+  const rotated = await runCli([
+    "--data-dir", platform.root, "provisions", "add-provider",
+    "--provider", "shared-openai", "--label", "Shared OpenAI",
+    "--base-url", "https://api.example/v1", "--api-key", "sk-rotated",
+    "--models", "gpt-4o,gpt-4o-mini",
+  ]);
+  expect(rotated.code).toBe(0);
+  expect(rotated.stderr).toBe("");
+  const rotatedPayload = JSON.parse(rotated.stdout) as { providers: Array<{ providerId: string; sharedModels: string[] }> };
+  expect(rotatedPayload.providers.find((item) => item.providerId === "shared-openai")).toMatchObject({ sharedModels: ["gpt-4o"] });
+  const rotatedAway = await runCli([
+    "--data-dir", platform.root, "provisions", "add-provider",
+    "--provider", "shared-openai", "--label", "Shared OpenAI",
+    "--base-url", "https://api.example/v1", "--api-key", "sk-rotated",
+    "--models", "gpt-4o-mini",
+  ]);
+  expect(rotatedAway.code).toBe(0);
+  expect(rotatedAway.stderr).toContain("share no longer covers gpt-4o");
+  const rotatedAwayPayload = JSON.parse(rotatedAway.stdout) as { providers: Array<{ providerId: string; sharedModels: string[] }> };
+  expect(rotatedAwayPayload.providers.find((item) => item.providerId === "shared-openai")).toMatchObject({ sharedModels: [] });
+  const reauthorized = await runCli([
+    "--data-dir", platform.root, "provisions", "share",
+    "--provider", "shared-openai", "--models", "gpt-4o-mini", "--json",
+  ]);
+  expect(reauthorized.code).toBe(0);
+
+  const badShare = await runCli([
+    "--data-dir", platform.root, "provisions", "share",
+    "--provider", "shared-openai", "--models", "gpt-4o-mini,ghost-model",
+  ]);
+  expect(badShare.code).toBe(2);
+  expect(badShare.stderr).toContain("not registered");
+  const withdrawn = await runCli([
+    "--data-dir", platform.root, "provisions", "share",
+    "--provider", "held-openai",
+  ]);
+  expect(withdrawn.code).toBe(0);
+  expect(withdrawn.stderr).toContain("share withdrawn");
+  const withdrawnPayload = JSON.parse(withdrawn.stdout) as { providers: Array<{ providerId: string; sharedModels: string[] }> };
+  expect(withdrawnPayload.providers.find((item) => item.providerId === "held-openai")).toMatchObject({ sharedModels: [] });
+  const distributed = distributeProvisions(platform.root, tenant.root).providers.map((provider) => provider.providerId);
+  expect(distributed).toContain("shared-openai");
+  expect(distributed).toContain("plain-openai");
+  expect(distributed).not.toContain("held-openai");
+  expect(distributed).not.toContain("empty-openai");
 });
 
 test("apply provisions creates shared provider and channel once, then stays idempotent", async () => {
