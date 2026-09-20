@@ -52,8 +52,10 @@ export class ChatCoordinator {
     for (const { message, run } of this.store.pendingRelays()) {
       if (this.#closed) return;
       const targets = this.#allowed(run)
-        ? mentionedAgents(message.body, this.store.roomMembers(run.roomId)).flatMap(actor => {
-          if (actor.ownerAccountId === undefined || actor.agentId === undefined) return [];
+        ? // A reply addresses the names its author actually saw. This also lets
+        // queued runs finish safely across display-name migrations.
+        mentionedAgents(message.body, run.context?.members ?? this.store.roomMembers(run.roomId)).flatMap(actor => {
+          if (!this.store.isActorMember(actor.id, run.roomId) || actor.ownerAccountId === undefined || actor.agentId === undefined) return [];
           const agent = this.directory.get(run.initiatorUserId!, { ownerAccountId: actor.ownerAccountId, agentId: actor.agentId });
           return agent !== null && agent.pzoneAccess === "public" ? [agent] : [];
         })

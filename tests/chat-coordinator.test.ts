@@ -218,3 +218,32 @@ test("removing a target during polling prevents late output and any automatic re
   expect(f.store.activeRuns()).toHaveLength(0);
   coordinator.close();
 });
+
+test("an already admitted Agent uses names from its immutable snapshot after room names migrate", async () => {
+  const f = fixture();
+  f.store.cancel(f.run.runId);
+  const second: PublishedAgent = { ...f.agent, id: "agent:alice:second", agentId: "second", displayName: "Second" };
+  const room = f.store.createGroup(f.user, { title: "Migration", humans: [], agents: [f.agent, second] });
+  const original = room.members.filter(member => member.kind === "agent");
+  const admitted = f.store.admitMessage(f.user, room.id, `@${original[0]!.handle} begin`, "begin", [f.agent]);
+  f.store.db.query("UPDATE chat_member_handles SET handle=? WHERE room_id=? AND actor_id=?").run("New second name", room.id, second.id);
+  // The old recipient name now belongs to another current member. Routing must
+  // still use the immutable snapshot, rather than whichever name resolves now.
+  f.store.db.query("UPDATE chat_member_handles SET handle=? WHERE room_id=? AND actor_id=?").run(original[1]!.handle, room.id, f.agent.id);
+  const dispatched: import("../src/chat/model.ts").ChatRun[] = [];
+  const coordinator = new ChatCoordinator(f.store, {
+    list: () => [f.agent, second],
+    get: (_user, ref) => [f.agent, second].find(agent => agent.id === `agent:${ref.ownerAccountId}:${ref.agentId}`) ?? null,
+  }, {
+    dispatch: async run => { dispatched.push(run); }, cancel: async () => {},
+    poll: async run => ({ complete: true, events: [{ sequence: 1, output: {
+      messageKey: "reply", streamId: "reply", streamSeq: 1, state: "published",
+      body: run.agentId === f.agent.agentId ? `@${original[1]!.handle} continue` : "Done",
+    } }] }),
+  });
+  await coordinator.tick(); await coordinator.tick();
+  expect(dispatched.map(run => run.agentId)).toEqual([f.agent.agentId, second.agentId]);
+  expect(f.store.getRun(admitted.runs[0]!.runId)!.context!.members).toEqual(room.members);
+  expect(dispatched[1]!.context!.members.find(member => member.id === second.id)!.handle).toBe("New second name");
+  coordinator.close();
+});

@@ -61,7 +61,7 @@ test("shared group handoff crosses the real worker and dispatcher with authored 
   const alice = (await accounts.register({ username: "alice", password: "alice-fixture-password", invitationCode: invitation.code })).user;
   const bob = (await accounts.register({ username: "bob", password: "bob-fixture-password", invitationCode: invitation.code })).user;
   const worker = resources(prepareAccountTenant(platform.paths, alice.userId).root);
-  const definitions = ["Researcher", "Reviewer"].map(displayName => worker.registry.createAgent({
+  const definitions = ["研究助手", "Code Reviewer"].map(displayName => worker.registry.createAgent({
     displayName, instructions: "Discuss the shared Room with its members.", modelId: "fixture:model", pzoneAccess: "public",
   }));
   const directory = new TenantAgentDirectory(platform.paths, accounts);
@@ -99,7 +99,7 @@ test("shared group handoff crosses the real worker and dispatcher with authored 
 
   const room = store.createGroup(alice, { title: "Shared review", humans: [bob], agents });
   const [first, second] = agents.map(agent => room.members.find(member => member.id === agent.id)!);
-  expect([first!.handle, second!.handle]).toEqual(["a1", "a2"]);
+  expect([first!.handle, second!.handle]).toEqual(["研究助手", "Code Reviewer"]);
   const aliceNote = "ALICE_PLAIN_CONTEXT: compare the two designs.";
   const bobNote = "BOB_PLAIN_CONTEXT: keep the migration small.";
   expect(store.admitMessage(alice, room.id, aliceNote, "alice-context", []).runs).toHaveLength(0);
@@ -108,12 +108,12 @@ test("shared group handoff crosses the real worker and dispatcher with authored 
   await dispatcher.tick();
   expect(runtime.calls).toHaveLength(0);
 
-  const question = "@a1 HUMAN_TRIGGER: suggest the first step.";
+  const question = "@研究助手 HUMAN_TRIGGER: suggest the first step.";
   const admitted = store.admitMessage(bob, room.id, question, "human-trigger", [agents[0]!]);
   expect(admitted.runs).toHaveLength(1);
   const repeated = store.admitMessage(bob, room.id, question, "human-trigger", [agents[0]!]);
   expect(repeated.message.id).toBe(admitted.message.id);
-  const firstReply = "AGENT_A_REPLY: stage the migration. @a2 check the plan.";
+  const firstReply = "AGENT_A_REPLY: stage the migration. @Code Reviewer check the plan.";
   const secondReply = "AGENT_B_REPLY: the staged plan fits the shared constraints.";
   runtime.runResultText = firstReply;
 

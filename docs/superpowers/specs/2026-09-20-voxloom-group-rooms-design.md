@@ -8,7 +8,7 @@ pzone-chat must create rooms containing multiple VoxLoom human accounts and Agen
 
 A group has a human creator who manages its title and members. Humans are invited by exact username; Agents are selected by immutable actor ID from the public pool. Version one permits public Agents in groups; private Agents remain available in owner-only direct rooms. Creating a group creates fresh history; it never imports private direct history. New members can read existing group history, removed members lose server access immediately.
 
-Room members have stable mention handles: human usernames and room-local Agent aliases a1, a2, etc. Removed aliases are retained and cannot be reassigned. Displays show names alongside aliases. Actual message author identity is preserved; a separate initiating human sponsors each automatic chain for authorization.
+Room members have stable mention handles: human usernames and original Agent display names (including Chinese, spaces and punctuation). Only name collisions add an owner label or numeric suffix. Removed handles are retained and cannot be reassigned. Existing numeric aliases migrate to original names without rewriting history or immutable run snapshots; queued replies route using names from their original snapshots. Actual message author identity is preserved; a separate initiating human sponsors each automatic chain for authorization.
 
 ## Messages and execution
 

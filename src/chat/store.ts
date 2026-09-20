@@ -36,7 +36,7 @@ CREATE TABLE IF NOT EXISTS chat_runs(id TEXT PRIMARY KEY, room_id TEXT NOT NULL,
 CREATE TABLE IF NOT EXISTS chat_chains(id TEXT PRIMARY KEY, room_id TEXT NOT NULL, initiator_user_id TEXT NOT NULL,
  stopped INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS chat_member_handles(room_id TEXT NOT NULL, actor_id TEXT NOT NULL, handle TEXT NOT NULL,
- PRIMARY KEY(room_id,actor_id), UNIQUE(room_id,handle));
+ name_version INTEGER NOT NULL DEFAULT 1, PRIMARY KEY(room_id,actor_id), UNIQUE(room_id,handle));
 CREATE TABLE IF NOT EXISTS chat_events(sequence INTEGER PRIMARY KEY AUTOINCREMENT, room_id TEXT NOT NULL, payload TEXT NOT NULL, recipient_user_id TEXT);
 CREATE INDEX IF NOT EXISTS chat_events_room ON chat_events(room_id,sequence);
 `;
@@ -109,6 +109,7 @@ export class ChatStore {
     this.db.transaction(() => {
       const columns = (table: string) => (this.db.query(`PRAGMA table_info(${table})`).all() as { name: string }[]).map(row => row.name);
       const rooms = columns("chat_rooms");
+      if (!columns("chat_member_handles").includes("name_version")) this.db.exec("ALTER TABLE chat_member_handles ADD COLUMN name_version INTEGER NOT NULL DEFAULT 0");
       if (!columns("chat_events").includes("recipient_user_id")) this.db.exec("ALTER TABLE chat_events ADD COLUMN recipient_user_id TEXT");
       if (!rooms.includes("owner_actor_id")) this.db.exec("ALTER TABLE chat_rooms ADD COLUMN owner_actor_id TEXT");
       if (!rooms.includes("next_agent_alias")) this.db.exec("ALTER TABLE chat_rooms ADD COLUMN next_agent_alias INTEGER NOT NULL DEFAULT 1");
@@ -134,7 +135,57 @@ export class ChatStore {
             AND NOT EXISTS(SELECT 1 FROM chat_publications p WHERE p.message_id=m.id) ORDER BY m.sequence;`);
       // Existing direct worker requests remain byte-for-byte compatible on replay.
       // Their optional chain metadata is resolved by the coordinator's legacy path.
+      this.#migrateHandles();
     }).immediate();
+  }
+  #ownerDisplayName(actor: ChatActor): string | undefined {
+    if (actor.ownerAccountId === undefined) return undefined;
+    if (this.db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='app_users'").get() !== null) {
+      const account = this.db.query("SELECT display_name FROM app_users WHERE user_id=?").get(actor.ownerAccountId) as { display_name: string } | null;
+      if (account?.display_name.trim()) return account.display_name;
+    }
+    const row = this.db.query("SELECT payload FROM chat_actors WHERE id=?").get(`human:${actor.ownerAccountId}`) as { payload: string } | null;
+    return row === null ? undefined : (JSON.parse(row.payload) as ChatActor).displayName;
+  }
+  #reserveHandle(roomId: string, actor: ChatActor, ownerDisplayName?: string): string {
+    const saved = this.db.query("SELECT handle FROM chat_member_handles WHERE room_id=? AND actor_id=?").get(roomId, actor.id) as { handle: string } | null;
+    if (saved !== null) return saved.handle;
+    const base = actor.kind === "agent" ? actor.displayName.trim() : actor.handle;
+    if (!base || base.length > 264) throw new ChatError(400, "invalid_request");
+    let handle = base, ordinal = 1;
+    while (this.db.query("SELECT 1 FROM chat_member_handles WHERE room_id=? AND handle=?").get(roomId, handle) !== null) {
+      if (actor.kind === "human") throw new ChatError(409, "mention_handle_conflict");
+      const owner = ownerDisplayName?.trim();
+      const suffix = ordinal === 1 ? "" : ` #${ordinal}`;
+      const ownerBudget = 264 - base.length - 3 - suffix.length;
+      handle = owner && ownerBudget > 0
+        ? `${base} (${owner.slice(0, ownerBudget)})${suffix}`
+        : `${base} #${ordinal + 1}`;
+      if (handle.length > 264) throw new ChatError(409, "mention_handle_conflict");
+      ordinal++;
+    }
+    this.db.query("INSERT INTO chat_member_handles(room_id,actor_id,handle,name_version) VALUES(?,?,?,1)").run(roomId, actor.id, handle);
+    return handle;
+  }
+  #migrateHandles(): void {
+    const legacy = (this.db.query(`SELECT h.room_id,h.actor_id,a.payload FROM chat_member_handles h
+      JOIN chat_actors a ON a.id=h.actor_id WHERE h.name_version=0 ORDER BY h.room_id,h.rowid`).all() as { room_id: string; actor_id: string; payload: string }[])
+      .map(row => ({ ...row, actor: JSON.parse(row.payload) as ChatActor }));
+    const missing = (this.db.query(`SELECT m.room_id,m.actor_id,a.payload FROM chat_members m JOIN chat_actors a ON a.id=m.actor_id
+      WHERE NOT EXISTS(SELECT 1 FROM chat_member_handles h WHERE h.room_id=m.room_id AND h.actor_id=m.actor_id)
+      ORDER BY m.room_id,m.ordinal`).all() as { room_id: string; actor_id: string; payload: string }[])
+      .map(row => ({ ...row, actor: JSON.parse(row.payload) as ChatActor }));
+    // All old Agent aliases are released together: an obsolete @a2 must not
+    // force a distinct Agent whose real name is "a2" to acquire a qualifier.
+    for (const row of legacy.filter(row => row.actor.kind === "agent")) {
+      this.db.query("DELETE FROM chat_member_handles WHERE room_id=? AND actor_id=?").run(row.room_id, row.actor_id);
+    }
+    this.db.exec("UPDATE chat_member_handles SET name_version=1 WHERE name_version=0");
+    // Existing usernames reserve their names before missing direct-room Agents.
+    for (const row of missing.filter(row => row.actor.kind === "human")) this.#reserveHandle(row.room_id, row.actor);
+    for (const row of [...legacy, ...missing].filter(row => row.actor.kind === "agent")) {
+      this.#reserveHandle(row.room_id, row.actor, this.#ownerDisplayName(row.actor));
+    }
   }
   roomMembers(roomId: string): ChatActor[] {
     return (this.db.query("SELECT actor_id FROM chat_members WHERE room_id=? ORDER BY ordinal").all(roomId) as { actor_id: string }[])
@@ -173,22 +224,13 @@ export class ChatStore {
     const current = this.roomMembers(roomId);
     if (new Set([...current, ...unique].map(actor => actor.id)).size > 100) throw new ChatError(400, "room_member_limit");
     let ordinal = (this.db.query("SELECT COALESCE(MAX(ordinal),-1)+1 AS ordinal FROM chat_members WHERE room_id=?").get(roomId) as { ordinal: number }).ordinal;
-    let alias = (this.db.query("SELECT next_agent_alias FROM chat_rooms WHERE id=?").get(roomId) as { next_agent_alias: number }).next_agent_alias;
+    const owners = new Map((input.agents ?? []).map(agent => [agent.id, agent.ownerDisplayName]));
     for (const actor of unique) {
       this.#actor(actor);
       if (this.isActorMember(actor.id, roomId)) continue;
-      const saved = this.db.query("SELECT handle FROM chat_member_handles WHERE room_id=? AND actor_id=?").get(roomId, actor.id) as { handle: string } | null;
-      let handle = saved?.handle ?? actor.handle;
-      if (saved === null && actor.kind === "agent") {
-        do { handle = `a${alias++}`; }
-        while (this.db.query("SELECT 1 FROM chat_member_handles WHERE room_id=? AND handle=?").get(roomId, handle) !== null);
-      }
-      const conflict = this.db.query("SELECT actor_id FROM chat_member_handles WHERE room_id=? AND handle=?").get(roomId, handle) as { actor_id: string } | null;
-      if (conflict !== null && conflict.actor_id !== actor.id) throw new ChatError(409, "mention_handle_conflict");
-      this.db.query("INSERT OR IGNORE INTO chat_member_handles(room_id,actor_id,handle) VALUES(?,?,?)").run(roomId, actor.id, handle);
+      this.#reserveHandle(roomId, actor, owners.get(actor.id));
       this.db.query("INSERT INTO chat_members(room_id,actor_id,ordinal) VALUES(?,?,?)").run(roomId, actor.id, ordinal++);
     }
-    this.db.query("UPDATE chat_rooms SET next_agent_alias=? WHERE id=?").run(alias, roomId);
   }
   createGroup(user: AccountUser, input: { title: string; humans: AccountUser[]; agents: PublishedAgent[] }): ChatRoom {
     return this.db.transaction(() => {
@@ -431,6 +473,8 @@ export class ChatStore {
             "INSERT INTO chat_members(room_id,actor_id,ordinal) VALUES(?,?,0),(?,?,1)",
           )
           .run(id, actor.id, id, agent.id);
+        this.#reserveHandle(id, actor);
+        this.#reserveHandle(id, agent, agent.ownerDisplayName);
         this.#event({ type: "room", roomId: id });
         return this.room(user.userId, id);
       })

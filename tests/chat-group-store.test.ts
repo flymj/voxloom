@@ -23,7 +23,7 @@ test("groups share authored history, assign stable mention handles and restrict 
   const store = fixture(), a = agent(), b = agent("second"), c = agent("third", "carol");
   const room = store.createGroup(bob, { title: "Design", humans: [carol], agents: [a, b] });
   expect(room.ownerActorId).toBe("human:bob");
-  expect(room.members.map(m => m.handle)).toEqual(["bob", "carol", "a1", "a2"]);
+  expect(room.members.map(m => m.handle)).toEqual(["bob", "carol", "helper", "second"]);
   expect(store.rooms("alice")).toEqual([]);
   store.admitMessage(carol, room.id, "Human conversation", "one", []);
   expect(store.messages("bob", room.id).messages[0]).toMatchObject({ actorId: "human:carol", body: "Human conversation" });
@@ -32,9 +32,9 @@ test("groups share authored history, assign stable mention handles and restrict 
   expect(store.renameRoom("bob", room.id, "Renamed").title).toBe("Renamed");
   store.removeMember("bob", room.id, a.id);
   store.addMembers("bob", room.id, { agents: [c, a], humans: [alice] });
-  expect(store.room("bob", room.id).members.filter(m => m.kind === "agent").map(m => m.handle)).toEqual(["a2", "a3", "a1"]);
+  expect(store.room("bob", room.id).members.filter(m => m.kind === "agent").map(m => m.handle)).toEqual(["second", "third", "helper"]);
   expect(store.messages("alice", room.id).messages[0]?.body).toBe("Human conversation");
-  expect(() => store.addMembers("bob", room.id, { humans: [{ ...alice, userId: "conflict", username: "a1" }] })).toThrow("mention_handle_conflict");
+  expect(() => store.addMembers("bob", room.id, { humans: [{ ...alice, userId: "conflict", username: "helper" }] })).toThrow("mention_handle_conflict");
   store.removeMember("bob", room.id, "human:carol");
   expect(() => store.messages("carol", room.id)).toThrow("not_found");
   expect(JSON.stringify(store.events("carol", 0))).not.toContain("Human conversation");
@@ -56,15 +56,15 @@ test("one human message fans out across same-owner and foreign agents with immut
   const store = fixture(), a = agent(), b = agent("second"), c = agent("third", "carol");
   const room = store.createGroup(bob, { title: "Discussion", humans: [carol], agents: [a, b, c] });
   store.admitMessage(carol, room.id, "Shared detail", "quiet", []);
-  const sent = store.admitMessage(bob, room.id, "@a1 @a2 @a3 compare", "one", [a, b, c]);
+  const sent = store.admitMessage(bob, room.id, "@helper @second @third compare", "one", [a, b, c]);
   expect(sent.runs).toHaveLength(3);
   expect(new Set(sent.runs.map(r => r.messageId)).size).toBe(1);
   expect(new Set(sent.runs.map(r => r.chainId)).size).toBe(1);
   expect(sent.runs[1]).toMatchObject({ initiatorUserId: "bob", author: { id: "human:bob" }, roomKind: "group" });
-  expect(sent.runs[1]!.context!.messages.map(m => m.body)).toEqual(["Shared detail", "@a1 @a2 @a3 compare"]);
+  expect(sent.runs[1]!.context!.messages.map(m => m.body)).toEqual(["Shared detail", "@helper @second @third compare"]);
   store.admitMessage(carol, room.id, "Future detail", "future", []);
-  expect(store.getRun(sent.runs[1]!.runId)!.context!.messages.map(m => m.body)).toEqual(["Shared detail", "@a1 @a2 @a3 compare"]);
-  const replay = store.admitMessage(bob, room.id, "@a1 @a2 @a3 compare", "one", []);
+  expect(store.getRun(sent.runs[1]!.runId)!.context!.messages.map(m => m.body)).toEqual(["Shared detail", "@helper @second @third compare"]);
+  const replay = store.admitMessage(bob, room.id, "@helper @second @third compare", "one", []);
   expect(replay.replayed).toBe(true);
   expect(replay.runs.map(r => r.runId)).toEqual(sent.runs.map(r => r.runId));
   expect(() => store.admitMessage(bob, room.id, "changed", "one", [a])).toThrow("idempotency_conflict");
@@ -73,17 +73,17 @@ test("one human message fans out across same-owner and foreign agents with immut
 test("published agent mentions relay exactly once with real author and original human authority", () => {
   const store = fixture(), a = agent(), b = agent("second");
   const room = store.createGroup(bob, { title: "Discussion", humans: [], agents: [a, b] });
-  const first = store.admitMessage(bob, room.id, "@a1 discuss", "one", [a]).runs[0]!;
-  store.output(first.runId, 1, { messageKey: "reply", body: "@a2 partial", state: "streaming", streamId: "reply", streamSeq: 1 });
+  const first = store.admitMessage(bob, room.id, "@helper discuss", "one", [a]).runs[0]!;
+  store.output(first.runId, 1, { messageKey: "reply", body: "@second partial", state: "streaming", streamId: "reply", streamSeq: 1 });
   expect(store.pendingRelays()).toEqual([]);
-  store.output(first.runId, 2, { messageKey: "reply", body: "@a2 final", state: "published", streamId: "reply", streamSeq: 2 });
+  store.output(first.runId, 2, { messageKey: "reply", body: "@second final", state: "published", streamId: "reply", streamSeq: 2 });
   store.finish(first.runId);
   const pending = store.pendingRelays();
   expect(pending).toHaveLength(1);
   const runs = store.relay(pending[0]!.message.id, [a, b]);
   expect(runs).toHaveLength(1);
-  expect(runs[0]).toMatchObject({ author: { id: a.id, kind: "agent", handle: "a1" }, initiatorUserId: "bob", chainId: first.chainId, agentId: b.agentId });
-  expect(runs[0]!.context!.messages.map(m => m.body)).toEqual(["@a1 discuss", "@a2 final"]);
+  expect(runs[0]).toMatchObject({ author: { id: a.id, kind: "agent", handle: "helper" }, initiatorUserId: "bob", chainId: first.chainId, agentId: b.agentId });
+  expect(runs[0]!.context!.messages.map(m => m.body)).toEqual(["@helper discuss", "@second final"]);
   expect(store.relay(pending[0]!.message.id, [b])).toEqual([]);
   expect(new ChatStore(store.db).pendingRelays()).toEqual([]);
 });
@@ -91,7 +91,7 @@ test("published agent mentions relay exactly once with real author and original 
 test("removing humans or agents cancels their admitted work before any late publication and survives rejoin", () => {
   const store = fixture(), a = agent(), b = agent("second");
   const room = store.createGroup(bob, { title: "Group", humans: [carol], agents: [a, b] });
-  const sent = store.admitMessage(carol, room.id, "@a1 @a2 go", "one", [a, b]);
+  const sent = store.admitMessage(carol, room.id, "@helper @second go", "one", [a, b]);
   store.removeMember("bob", room.id, a.id);
   expect(store.getRun(sent.runs[0]!.runId)?.status).toBe("cancelled");
   expect(store.runAllowed(sent.runs[0]!)).toBe(false);
@@ -102,17 +102,17 @@ test("removing humans or agents cancels their admitted work before any late publ
   expect(store.getRun(sent.runs[1]!.runId)?.status).toBe("cancelled");
   store.addMembers("bob", room.id, { humans: [carol] });
   store.output(sent.runs[1]!.runId, 1, { messageKey: "late", body: "Must not publish", state: "published", streamId: "late", streamSeq: 1 });
-  expect(store.messages("bob", room.id).messages.map(m => m.body)).toEqual(["@a1 @a2 go"]);
+  expect(store.messages("bob", room.id).messages.map(m => m.body)).toEqual(["@helper @second go"]);
 });
 
 test("any human member can stop chains including completed runs awaiting relay; new human messages start fresh", () => {
   const store = fixture(), a = agent(), b = agent("second");
   const room = store.createGroup(bob, { title: "Group", humans: [carol], agents: [a, b] });
-  const run = store.admitMessage(bob, room.id, "@a1 start", "one", [a]).runs[0]!;
-  const reply = answer(store, run, "@a2 continue");
+  const run = store.admitMessage(bob, room.id, "@helper start", "one", [a]).runs[0]!;
+  const reply = answer(store, run, "@second continue");
   store.stop("carol", room.id);
   expect(new ChatStore(store.db).relay(reply.id, [b])).toEqual([]);
-  const next = store.admitMessage(carol, room.id, "@a1 new question", "two", [a]).runs[0]!;
+  const next = store.admitMessage(carol, room.id, "@helper new question", "two", [a]).runs[0]!;
   expect(next.chainId).not.toBe(run.chainId);
   expect(store.runAllowed(next)).toBe(true);
 });
@@ -140,7 +140,7 @@ test("complete history overflow refuses agent admission without silently droppin
   const store = fixture(), a = agent();
   const room = store.createGroup(bob, { title: "Large", humans: [], agents: [a] });
   for (let i = 0; i < 5; i++) store.admitMessage(bob, room.id, "x".repeat(60_000), `quiet-${i}`, []);
-  expect(() => store.admitMessage(bob, room.id, "@a1 read everything", "trigger", [a])).toThrow("room_context_too_large");
+  expect(() => store.admitMessage(bob, room.id, "@helper read everything", "trigger", [a])).toThrow("room_context_too_large");
   expect(store.activeRuns()).toEqual([]);
   expect(store.messages("bob", room.id).messages).toHaveLength(5);
 });
@@ -160,8 +160,8 @@ test("removed humans receive a durable targeted removal event without old or new
 test("only completed Agent runs can trigger relays and failed runs cannot trigger them", () => {
   const store = fixture(), a = agent(), b = agent("second");
   const room = store.createGroup(bob, { title: "Group", humans: [], agents: [a, b] });
-  const run = store.admitMessage(bob, room.id, "@a1 go", "one", [a]).runs[0]!;
-  store.output(run.runId, 1, { messageKey: "intermediate", body: "@a2 continue", state: "published", streamId: "reply", streamSeq: 1 });
+  const run = store.admitMessage(bob, room.id, "@helper go", "one", [a]).runs[0]!;
+  store.output(run.runId, 1, { messageKey: "intermediate", body: "@second continue", state: "published", streamId: "reply", streamSeq: 1 });
   expect(store.pendingRelays()).toEqual([]);
   const message = store.messages("bob", room.id).messages.at(-1)!;
   expect(store.relay(message.id, [b])).toEqual([]);
@@ -173,7 +173,7 @@ test("only completed Agent runs can trigger relays and failed runs cannot trigge
 test("stop reports cancelled active runs but does not count completed work", () => {
   const store = fixture(), a = agent(), b = agent("second");
   const room = store.createGroup(bob, { title: "Group", humans: [], agents: [a, b] });
-  const sent = store.admitMessage(bob, room.id, "@a1 @a2 go", "one", [a, b]);
+  const sent = store.admitMessage(bob, room.id, "@helper @second go", "one", [a, b]);
   answer(store, sent.runs[0]!, "done");
   expect(store.stop("bob", room.id)).toBe(1);
   expect(store.stop("bob", room.id)).toBe(0);
@@ -219,7 +219,7 @@ test("legacy direct databases migrate without losing cancellation state, history
   const followup = reopened.admit(bob, "legacy-room", "After upgrade", "upgraded", agent()).run;
   expect(followup.context?.messages.map(item => item.body)).toEqual(["Old message", "After upgrade"]);
   const group = reopened.createGroup(bob, { title: "New room", humans: [], agents: [agent(), agent("second")] });
-  expect(reopened.admitMessage(bob, group.id, "@a1 @a2 go", "new-key", [agent(), agent("second")]).runs).toHaveLength(2);
+  expect(reopened.admitMessage(bob, group.id, "@helper @second go", "new-key", [agent(), agent("second")]).runs).toHaveLength(2);
   expect(reopened.messages("bob", "legacy-room").messages.map(item => item.body)).toEqual(["Old message", "After upgrade"]);
 });
 
@@ -227,9 +227,9 @@ test("oversized relay history stops durably with a visible failure and never sil
   const store = fixture(), a = agent(), b = agent("second");
   const room = store.createGroup(bob, { title: "Large", humans: [], agents: [a, b] });
   for (let i = 0; i < 4; i++) store.admitMessage(bob, room.id, "x".repeat(60_000), `quiet-${i}`, []);
-  const run = store.admitMessage(bob, room.id, "@a1 review", "trigger", [a]).runs[0]!;
+  const run = store.admitMessage(bob, room.id, "@helper review", "trigger", [a]).runs[0]!;
   expect(run.context?.messages).toHaveLength(5);
-  const response = answer(store, run, `@a2 ${"y".repeat(60_000)}`);
+  const response = answer(store, run, `@second ${"y".repeat(60_000)}`);
   expect(store.relay(response.id, [b])).toEqual([]);
   expect(store.activeRuns()).toEqual([]);
   expect(store.messages("bob", room.id).messages.at(-1)).toMatchObject({ state: "failed" });
@@ -244,11 +244,11 @@ test("canonical context includes earlier history and departed authors but exclud
   const store = fixture(), a = agent(), b = agent("second");
   const room = store.createGroup(bob, { title: "Shared", humans: [carol], agents: [a, b] });
   store.admitMessage(carol, room.id, "Departed author detail", "quiet", []);
-  const pending = store.admitMessage(bob, room.id, "@a1 work", "one", [a]).runs[0]!;
+  const pending = store.admitMessage(bob, room.id, "@helper work", "one", [a]).runs[0]!;
   store.output(pending.runId, 1, { messageKey: "partial", body: "Unfinished secret", state: "streaming", streamId: "partial", streamSeq: 1 });
   store.removeMember("bob", room.id, "human:carol");
-  const next = store.admitMessage(bob, room.id, "@a2 use full history", "two", [b]).runs[0]!;
-  expect(next.context?.messages.map(item => item.body)).toEqual(["Departed author detail", "@a1 work", "@a2 use full history"]);
+  const next = store.admitMessage(bob, room.id, "@second use full history", "two", [b]).runs[0]!;
+  expect(next.context?.messages.map(item => item.body)).toEqual(["Departed author detail", "@helper work", "@second use full history"]);
   expect(next.context?.messages[0]?.author.id).toBe("human:carol");
   expect(next.context?.members.some(member => member.id === "human:carol")).toBe(false);
 });
@@ -256,19 +256,19 @@ test("canonical context includes earlier history and departed authors but exclud
 test("relay context includes human messages published during the triggering Agent stream", () => {
   const store = fixture(), a = agent(), b = agent("second");
   const room = store.createGroup(bob, { title: "Streaming discussion", humans: [carol], agents: [a, b] });
-  const source = store.admitMessage(bob, room.id, "@a1 review", "one", [a]).runs[0]!;
+  const source = store.admitMessage(bob, room.id, "@helper review", "one", [a]).runs[0]!;
   store.output(source.runId, 1, { messageKey: "reply", body: "Working", state: "streaming", streamId: "reply", streamSeq: 1 });
   store.admitMessage(carol, room.id, "Important detail while A is typing", "during", []);
-  store.output(source.runId, 2, { messageKey: "reply", body: "@a2 use the new detail", state: "published", streamId: "reply", streamSeq: 2 });
+  store.output(source.runId, 2, { messageKey: "reply", body: "@second use the new detail", state: "published", streamId: "reply", streamSeq: 2 });
   store.finish(source.runId);
   const trigger = store.pendingRelays()[0]!.message;
   const next = store.relay(trigger.id, [b])[0]!;
   expect(next.context?.messages.map(message => message.body)).toEqual([
-    "@a1 review", "Important detail while A is typing", "@a2 use the new detail",
+    "@helper review", "Important detail while A is typing", "@second use the new detail",
   ]);
   expect(next.context?.messages.at(-1)?.id).toBe(trigger.id);
   store.admitMessage(carol, room.id, "Published after the trigger", "later", []);
   expect(store.getRun(next.runId)?.context?.messages.map(message => message.body)).toEqual([
-    "@a1 review", "Important detail while A is typing", "@a2 use the new detail",
+    "@helper review", "Important detail while A is typing", "@second use the new detail",
   ]);
 });

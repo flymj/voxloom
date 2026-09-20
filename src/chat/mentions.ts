@@ -1,21 +1,32 @@
 import type { ChatActor } from "./model.ts";
 
-/** Mentions select speakers; arbitrary names, emails, and quoted code grant no turn. */
+/** Mentions use exact participant names. Only Agents receive automatic turns. */
 export function mentionedAgents(body: string, members: ChatActor[]): ChatActor[] {
   const visible = body
     .replace(/```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)/gu, " ")
     .replace(/(`+)[\s\S]*?\1/gu, " ");
-  const byHandle = new Map(members.filter(actor => actor.kind === "agent").map(actor => [actor.handle, actor]));
-  if (byHandle.size === 0) return [];
-  const handles = [...byHandle.keys()].sort((a, b) => b.length - a.length)
-    .map(handle => handle.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"));
-  // Handles are ASCII; adjacent Chinese prose is a delimiter, while identifier
-  // continuations such as @a10, @a1_suffix, and owner-qualified IDs are not.
-  const pattern = new RegExp(`(?<![A-Za-z0-9_:@\\\\.\\-])@(${handles.join("|")})(?![A-Za-z0-9_:\\-])`, "gu");
+  const byHandle = new Map<string, ChatActor | null>();
+  for (const actor of members) {
+    const previous = byHandle.get(actor.handle);
+    // Malformed/ambiguous membership must not choose an arbitrary recipient.
+    byHandle.set(actor.handle, previous !== undefined && previous?.id !== actor.id ? null : actor);
+  }
+  const handles = [...byHandle.keys()].filter(Boolean).sort((a, b) => b.length - a.length);
   const selected = new Map<string, ChatActor>();
-  for (const match of visible.matchAll(pattern)) {
-    const actor = byHandle.get(match[1]!)!;
-    selected.set(actor.id, actor);
+  for (let at = visible.indexOf("@"); at !== -1; at = visible.indexOf("@", at + 1)) {
+    if (at > 0 && /[A-Za-z0-9_:@\\.%+\-]/u.test(visible[at - 1]!)) continue;
+    const handle = handles.find(value => visible.startsWith(value, at + 1));
+    if (handle === undefined) continue;
+    const end = at + 1 + handle.length;
+    const next = String.fromCodePoint(visible.codePointAt(end) ?? 0);
+    // Choose the longest known name once. A longer invalid token may not fall
+    // back to "Code" after failing to match "Code Reviewer" completely.
+    const delimiter = end === visible.length || /[\s.,!?;:，。！？；：、()[\]{}“”‘’（）【】《》「」『』"'…—]/u.test(next);
+    const legacyChineseSuffix = /^a\d+$/u.test(handle) && /\p{Script=Han}/u.test(next);
+    if (!delimiter && !legacyChineseSuffix) { at = end - 1; continue; }
+    const actor = byHandle.get(handle);
+    if (actor?.kind === "agent") selected.set(actor.id, actor);
+    at = end - 1;
   }
   return [...selected.values()];
 }
