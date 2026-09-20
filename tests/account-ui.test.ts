@@ -61,6 +61,66 @@ function harness(kind: "console" | "workbench", fetcher: FetchStub = async path 
 }
 function workbench(fetcher?: FetchStub) { return harness("workbench", fetcher); }
 
+async function renderedAttributes(html: string, selector: string) {
+  const elements: Array<Record<string, string>> = [];
+  await new HTMLRewriter().on(selector, {
+    element(element) { elements.push(Object.fromEntries(element.attributes)); },
+  }).transform(new Response(html)).text();
+  return elements;
+}
+
+for (const kind of ["provider", "provision-provider"] as const) test(`console ${kind} creation allows an empty API key and submits it`, async () => {
+  const requests: Array<{ path: string; options: RequestInit }> = [];
+  const { ui, node, form } = harness("console", async (path, options) => {
+    requests.push({ path, options });
+    return Response.json(baseResponse(path));
+  });
+  ui.state.user = user;
+  ui.state.operator = kind === "provision-provider";
+  ui.openForm(kind, null);
+  const inputs = await renderedAttributes(node("#editor-body").innerHTML, "input[name]");
+  const keyInput = inputs.find(input => input.name === "apiKey");
+  expect(keyInput).toBeDefined();
+  expect(keyInput).not.toHaveProperty("required");
+  expect(inputs.find(input => input.name === "providerId")).toHaveProperty("required");
+
+  await ui.submitForm(form(kind, {
+    providerId: "local", label: "Local", baseUrl: "http://127.0.0.1:8000/v1", apiFormat: "openai", apiKey: "", models: "local-model", shareModels: "on",
+  }));
+  expect(requests[0]?.path).toBe(kind === "provider" ? "/api/admin/v1/models/providers/local" : "/api/admin/v1/provisions/providers");
+  expect(JSON.parse(String(requests[0]?.options.body))).toMatchObject({
+    label: "Local", baseUrl: "http://127.0.0.1:8000/v1", apiFormat: "openai", apiKey: "",
+  });
+  expect(node("#editor").open).toBe(false);
+});
+
+test("console provider edit keeps the API key blank and optional when credentials are already configured", async () => {
+  const { ui, node } = harness("console");
+  ui.state.user = user;
+  ui.openForm("provider", { providerId: "existing", credential_status: "available" });
+  const [keyInput] = await renderedAttributes(node("#editor-body").innerHTML, 'input[name="apiKey"]');
+  expect(keyInput).toMatchObject({ value: "", type: "password" });
+  expect(keyInput).not.toHaveProperty("required");
+});
+
+for (const [credential, degraded] of [["not_configured", false], ["available", false], ["missing", true]] as const) test(`console provider ${credential} has the appropriate credential health`, async () => {
+  const { ui, node } = harness("console");
+  Object.assign(ui.state, { user, view: "config", models: { providers: { local: { label: "Local", credential_status: credential } }, catalog: {} } });
+  ui.render();
+  const [provider] = await renderedAttributes(node("#content").innerHTML, "article.object-card");
+  expect(provider).toBeDefined();
+  expect(provider!.class!.split(" ").includes("is-degraded")).toBe(degraded);
+});
+
+test("console provision without an API key is not degraded", async () => {
+  const { ui, node } = harness("console");
+  Object.assign(ui.state, { user, operator: true, view: "provisions", provisions: { revision: 1, providers: [{ providerId: "local", label: "Local", baseUrl: "http://127.0.0.1:8000/v1", apiFormat: "openai", apiKeyConfigured: false, models: ["local-model"], sharedModels: ["local-model"] }], channels: [] } });
+  ui.render();
+  const [provider] = await renderedAttributes(node("#content").innerHTML, "article.object-card");
+  expect(provider).toBeDefined();
+  expect(provider!.class!.split(" ")).not.toContain("is-degraded");
+});
+
 test("full console and chat entry keep labelled local CSP-safe forms", () => {
   expect(() => new Function(WORKBENCH_JS)).not.toThrow();
   expect(() => new Function(CONSOLE_JS)).not.toThrow();

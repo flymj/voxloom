@@ -14,6 +14,10 @@ pzone-chat 是客户端；这条路径不需要启动 PZone 服务或打开 PZon
 5. 终端登录页按 Ctrl+R 注册（仍需邀请码），或使用帐号密码登录。
    Ctrl+T 可以粘贴已签发的用户 token。
 
+无需鉴权的模型服务可将 Provider 的 API Key 留空，个人 Provider 和平台共享
+Provider 均支持；CLI 可省略 `--api-key` 或传入 `--api-key ''`。请求上游时不会
+发送空的认证头。编辑已有 Provider 时，留空仍表示保留现有密钥。
+
 侧栏显示自己的 Agents、共享 Agents 及作者名称。选择 Agent 后创建独立 direct Room。
 重复打开同一人和同一 Agent 的单聊会回到原 Room；另一位访客得到不同 Room。
 帐号、Agent、Room 分别有稳定身份，为后续多个人和多个 Agent 的群聊保留结构。

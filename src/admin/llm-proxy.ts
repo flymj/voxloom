@@ -83,13 +83,13 @@ const FORWARDED_RESPONSE_HEADERS = new Set([
   "content-type", "retry-after", "x-request-id", "request-id",
 ]);
 
-function forwardHeaders(headers: Headers, upstreamKey: string, upstreamValue: string): Headers {
+function forwardHeaders(headers: Headers, upstreamKey: string, upstreamValue: string | null): Headers {
   const result = new Headers();
   for (const [name, value] of headers.entries()) {
     if (!FORWARDED_REQUEST_HEADERS.has(name)) continue;
     result.set(name, value);
   }
-  result.set(upstreamKey, upstreamValue);
+  if (upstreamValue !== null) result.set(upstreamKey, upstreamValue);
   return result;
 }
 
@@ -145,7 +145,7 @@ export function startLlmProxy(root: string): LlmProxyHandle {
       const headers = forwardHeaders(
         request.headers,
         anthropic ? "x-api-key" : "authorization",
-        anthropic ? provider.apiKey : `Bearer ${provider.apiKey}`,
+        provider.apiKey === "" ? null : anthropic ? provider.apiKey : `Bearer ${provider.apiKey}`,
       );
       let response: Response;
       try {

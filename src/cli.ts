@@ -90,7 +90,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] provider list|upsert|delete|discover|import [options] [--json]
   voxloom [--data-dir PATH] model list|upsert|delete|test [options] [--json]
   voxloom [--data-dir PATH] provisions list [--json]
-  voxloom [--data-dir PATH] provisions add-provider --provider ID --label TEXT --base-url URL --api-key KEY [--format openai|openai-responses|anthropic] [--models ID,ID] [--no-share] [--json]
+  voxloom [--data-dir PATH] provisions add-provider --provider ID --label TEXT --base-url URL [--api-key KEY] [--format openai|openai-responses|anthropic] [--models ID,ID] [--no-share] [--json]
   voxloom [--data-dir PATH] provisions share --provider ID [--models ID,ID] [--json]
   voxloom [--data-dir PATH] provisions remove-provider --provider ID [--json]
   voxloom [--data-dir PATH] provisions add-channel --key KEY --name NAME --client-id ID --robot-code CODE [--json]
@@ -1320,7 +1320,7 @@ async function provisionsCommand(
       "--api-key",
       "--format",
       "--models",
-    ], ["--no-share"]);
+    ], ["--no-share"], ["--api-key"]);
     const format = options.values.get("--format") ?? "openai";
     if (format !== "openai" && format !== "openai-responses" && format !== "anthropic") {
       throw new Error("--format must be openai, openai-responses, or anthropic");
@@ -1347,7 +1347,7 @@ async function provisionsCommand(
         providerId,
         label: required(options, "--label"),
         baseUrl: required(options, "--base-url"),
-        apiKey: required(options, "--api-key"),
+        apiKey: options.values.get("--api-key")?.trim() || existing?.apiKey || "",
         apiFormat: format,
         models,
         sharedModels,
@@ -1447,7 +1447,7 @@ async function providerCommand(
       "--base-url",
       "--api-key",
       "--format",
-    ]);
+    ], [], ["--api-key"]);
     const format = options.values.get("--format") ?? "openai";
     if (format !== "openai" && format !== "openai-responses" && format !== "anthropic") {
       throw new Error("--format must be openai, openai-responses, or anthropic");
@@ -1457,7 +1457,7 @@ async function providerCommand(
         providerId: required(options, "--provider"),
         label: required(options, "--label"),
         baseUrl: required(options, "--base-url"),
-        apiKey: required(options, "--api-key"),
+        apiKey: options.values.get("--api-key")?.trim() ?? "",
         apiFormat: format,
       }),
       json,

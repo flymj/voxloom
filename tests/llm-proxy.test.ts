@@ -19,6 +19,38 @@ function fixture() {
   return root;
 }
 
+for (const [apiFormat, route] of [
+  ["openai", "/chat/completions"], ["openai-responses", "/responses"], ["anthropic", "/messages"],
+] as const) {
+  test(`keyless ${apiFormat} upstream receives no credentials while the proxy still authenticates tenants`, async () => {
+    const root = fixture();
+    const seen: Array<{ authorization: string | null; apiKey: string | null }> = [];
+    const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+      seen.push({ authorization: request.headers.get("authorization"), apiKey: request.headers.get("x-api-key") });
+      return Response.json({ ok: true });
+    } });
+    servers.push(upstream);
+    writeProvisionsRoot(root, withProviderProvision(readProvisionsRoot(root), {
+      providerId: "local", label: "Local", baseUrl: upstream.url.origin,
+      apiKey: "", apiFormat, models: ["local"], sharedModels: ["local"],
+    }));
+    const proxy = startLlmProxy(root);
+    servers.push(proxy);
+    const response = await fetch(`${proxy.url}/p/local${route}`, {
+      method: "POST", headers: { authorization: `Bearer ${proxy.issueToken("alice")}`,
+        "x-api-key": "must-not-leak", "content-type": "application/json" },
+      body: JSON.stringify({ model: "local" }),
+    });
+    expect(response.status).toBe(200);
+    expect(seen).toEqual([{ authorization: null, apiKey: null }]);
+    const anonymous = await fetch(`${proxy.url}/p/local${route}`, {
+      method: "POST", body: JSON.stringify({ model: "local" }),
+    });
+    expect(anonymous.status).toBe(401);
+    expect(seen).toHaveLength(1);
+  });
+}
+
 test("proxy swaps account tokens for the platform key and hides upstream details", async () => {
   const root = fixture();
   const seen: Array<{ authorization: string | null; apiKey: string | null; path: string; body: string }> = [];

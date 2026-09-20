@@ -62,6 +62,39 @@ const channel = {
   clientSecret: "secret-shared",
 };
 
+test("provisions persist and share a provider without an API key", () => {
+  const platform = fixture();
+  const tenant = fixture();
+  writeProvisionsRoot(platform.root, withProviderProvision(readProvisionsRoot(platform.root), {
+    ...provider, apiKey: "   ",
+  }));
+  expect(readProvisionsRoot(platform.root).providers[0]?.apiKey).toBe("");
+  expect(presentProvisions(readProvisionsRoot(platform.root)).providers[0]?.apiKeyConfigured).toBe(false);
+  distributeProvisions(platform.root, tenant.root);
+  expect(readSharedProvisionsRoot(tenant.root).providers[0]?.models).toEqual(["gpt-4o"]);
+});
+
+test("provisions CLI accepts an omitted or explicitly empty API key", async () => {
+  const platform = fixture();
+  for (const keyArgs of [[], ["--api-key", ""], ["--api-key="]]) {
+    const result = await runCli([
+      "--data-dir", platform.root, "provisions", "add-provider", "--provider", "local",
+      "--label", "Local", "--base-url", "http://127.0.0.1:1234/v1", "--models", "local-model",
+      ...keyArgs, "--json",
+    ]);
+    expect(result.code).toBe(0);
+    expect(readProvisionsRoot(platform.root).providers[0]).toMatchObject({
+      providerId: "local", apiKey: "", sharedModels: ["local-model"],
+    });
+  }
+  const missingValue = await runCli([
+    "--data-dir", platform.root, "provisions", "add-provider", "--provider", "local",
+    "--label", "Local", "--base-url", "http://127.0.0.1:1234/v1", "--api-key", "--json",
+  ]);
+  expect(missingValue.code).toBe(2);
+  expect(missingValue.stderr).toContain("--api-key requires a value");
+});
+
 test("provisions store round-trips entries, bumps revisions and redacts secrets in DTOs", () => {
   const platform = fixture();
   let payload: VoxLoomProvisions = readProvisionsRoot(platform.root);

@@ -34,7 +34,7 @@ const providerProvisionSchema = z
     providerId: providerIdSchema,
     label: z.string().trim().min(1).max(200),
     baseUrl: z.string().trim().min(1).max(2_000),
-    apiKey: z.string().trim().min(1).max(4_096),
+    apiKey: z.string().trim().max(4_096).default(""),
     apiFormat: z.enum(["openai", "openai-responses", "anthropic"]),
     models: z.array(modelIdSchema).max(128).default([]),
     sharedModels: z.array(modelIdSchema).max(128).default([]),

@@ -19,6 +19,7 @@ export function parseOptions(
   args: readonly string[],
   valueNames: readonly string[],
   flagNames: readonly string[] = [],
+  emptyValueNames: readonly string[] = [],
 ): ParsedOptions {
   const allowedValues = new Set(valueNames);
   const allowedFlags = new Set(flagNames);
@@ -37,7 +38,7 @@ export function parseOptions(
     if (values.has(name)) throw new Error(`duplicate option ${name}`);
     const inline = token.includes("=") ? token.slice(token.indexOf("=") + 1) : null;
     const value = inline ?? args[++index];
-    if (value === undefined || value.startsWith("--") || value === "") {
+    if (value === undefined || value.startsWith("--") || (value === "" && !emptyValueNames.includes(name))) {
       throw new Error(`${name} requires a value`);
     }
     values.set(name, value);

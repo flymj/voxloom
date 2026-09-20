@@ -1301,6 +1301,30 @@ test("an unconfigured install says so instead of loading forever", () => {
   expect(() => new Function(CONSOLE_JS)).not.toThrow();
 });
 
+test("console creates keyless providers and keeps existing credentials on blank edits", async () => {
+  const value = fixture();
+  const console = await startAdminConsole({ paths: value.paths, hostname: "127.0.0.1", port: 0,
+    token: "test-console-token" });
+  stops.push(console.stop);
+  const save = (providerId: string, apiKey?: string) => fetch(`${console.origin}/api/admin/v1/provisions/providers`, {
+    method: "POST", headers: headers(console.origin), body: JSON.stringify({
+      providerId, label: "Local", baseUrl: "http://127.0.0.1:1234/v1", apiKey, models: ["local"],
+    }),
+  });
+  for (const [id, key] of [["omitted", undefined], ["empty", ""], ["whitespace", "   "]] as const) {
+    const response = await save(id, key);
+    expect(response.status).toBe(200);
+    const payload = await response.json() as { providers: Array<{ providerId: string; apiKeyConfigured: boolean }> };
+    expect(payload.providers.find((provider) => provider.providerId === id)?.apiKeyConfigured).toBe(false);
+  }
+  expect((await save("keyed", "existing-secret")).status).toBe(200);
+  for (const key of [undefined, "", "   "]) {
+    expect((await save("keyed", key)).status).toBe(200);
+    const stored = JSON.parse(readFileSync(join(value.root, "provisions.json"), "utf8"));
+    expect(stored.providers.find((provider: { providerId: string }) => provider.providerId === "keyed").apiKey).toBe("existing-secret");
+  }
+});
+
 test("operator provisions round-trip through the console without exposing stored secrets", async () => {
   const value = fixture();
   const console = await startAdminConsole({

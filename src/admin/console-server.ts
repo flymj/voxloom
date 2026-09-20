@@ -652,16 +652,7 @@ async function routeRequest(
     const body = provisionProviderSchema.parse(await requestBody(request));
     const result = await mutateProvisionsRoot(provisionsRoot, (current) => {
       const existing = current.providers.find((provider) => provider.providerId === body.providerId);
-      const apiKey = body.apiKey ?? "";
-      if (apiKey === "" && existing === undefined) {
-        return {
-          status: 400 as const,
-          failure: {
-            code: "missing_api_key",
-            message: "A new provider provision requires an API key.",
-          },
-        };
-      }
+      const apiKey = body.apiKey?.trim() ?? "";
       const models = body.models;
       const sharedModels = body.sharedModels ?? existing?.sharedModels ?? models;
       const unknownShared = sharedModels.find((model) => !models.includes(model));
@@ -681,7 +672,7 @@ async function routeRequest(
             providerId: body.providerId,
             label: body.label,
             baseUrl: body.baseUrl,
-            apiKey: apiKey === "" ? existing!.apiKey : apiKey,
+            apiKey: apiKey === "" ? existing?.apiKey ?? "" : apiKey,
             apiFormat: body.apiFormat,
             models,
             sharedModels,
