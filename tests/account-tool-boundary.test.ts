@@ -88,7 +88,7 @@ function copiedProgram(root: string) {
 }
 
 function copiedCommand(program: ReturnType<typeof copiedProgram>, layout: tenants.AccountTenantLayout) {
-  const result = spawnSync(program.executable, ["-e", `import {accountWorkerCommand} from ${JSON.stringify(join(program.app, "src/accounts/tenant-layout.ts"))}; console.log(JSON.stringify(accountWorkerCommand(${JSON.stringify(layout)}, 'console')))`], {
+  const result = spawnSync(program.executable, ["-e", `import {accountWorkerCommand} from ${JSON.stringify(join(program.app, "src/accounts/tenant-layout.ts"))}; console.log(JSON.stringify(accountWorkerCommand(${JSON.stringify(layout)}, 'console', { sandbox: true })))`], {
     cwd: layout.home, env: { PATH: `/:${dirname(program.app)}:/usr/bin:/bin`, HOME: dirname(program.app) }, encoding: "utf8", timeout: 10_000,
   });
   expect(result.status, result.stderr).toBe(0);
@@ -140,7 +140,7 @@ sandboxTest("independent shared program, executable, dependencies and parents ca
 
 sandboxTest("own coding shell, git, temporary files and child processes still work", () => {
   const { alice } = fixture();
-  const command = replaceWorkerInvocation(tenants.accountWorkerCommand(alice, "console"), ["/bin/sh", "-c", `
+  const command = replaceWorkerInvocation(tenants.accountWorkerCommand(alice, "console", { sandbox: true }), ["/bin/sh", "-c", `
     set -eu
     mkdir -p "$HOME/.config" "$TMPDIR/build" "${alice.root}/projects/repo"
     cd "${alice.root}/projects/repo"
@@ -164,7 +164,7 @@ sandboxTest("compiled-mode bundle starts both real account worker kinds without 
   writeFileSync(entry, `
     import { accountWorkerCommand } from ${JSON.stringify(join(import.meta.dir, "../src/accounts/tenant-layout.ts"))};
     if (Bun.argv[2] === '--boundary-command') {
-      console.log(JSON.stringify(accountWorkerCommand(JSON.parse(Bun.argv[3]), Bun.argv[4])));
+      console.log(JSON.stringify(accountWorkerCommand(JSON.parse(Bun.argv[3]), Bun.argv[4], { sandbox: true })));
     } else { await import(${JSON.stringify(join(import.meta.dir, "../src/main.ts"))}); }
   `);
   const built = spawnSync(process.execPath, ["build", "--target=bun", '--define=VOXLOOM_BINARY_MODE="compiled"', entry, "--outdir", alice.root], {

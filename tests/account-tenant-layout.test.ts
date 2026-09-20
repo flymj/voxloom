@@ -18,6 +18,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
 import {
+  accountSandboxEnabled,
   accountWorkerCommand,
   accountWorkerEnvironment,
   prepareAccountTenant,
@@ -208,7 +209,7 @@ function sandboxPrefix(command: string[]): string[] {
 }
 
 function sandboxRun(layout: AccountTenantLayout, executable: string, args: string[]) {
-  const prefix = sandboxPrefix(accountWorkerCommand(layout, "console"));
+  const prefix = sandboxPrefix(accountWorkerCommand(layout, "console", { sandbox: true }));
   return spawnSync(prefix[0]!, [...prefix.slice(1), executable, ...args], {
     cwd: layout.home,
     env: accountWorkerEnvironment(layout),
@@ -225,7 +226,7 @@ sandboxTest("wraps both source worker kinds in a sandbox without depending on cw
   const layout = prepareAccountTenant(paths, FIRST);
   expect(BUILD_INFO.binaryMode).toBe("source");
   for (const kind of ["console", "serve"] as const) {
-    const command = accountWorkerCommand(layout, kind);
+    const command = accountWorkerCommand(layout, kind, { sandbox: true });
     if (process.platform === "darwin") {
       expect(command.slice(0, 2)).toEqual(["/usr/bin/sandbox-exec", "-p"]);
     } else {
@@ -324,15 +325,56 @@ sandboxTest("blocks outside-process environment inspection and signaling while a
   }
 });
 
-test("fails closed on unsupported platforms", () => {
+test("fails closed on unsupported platforms when the sandbox is requested", () => {
   const { paths } = fixture();
   const layout = prepareAccountTenant(paths, FIRST);
   const original = Object.getOwnPropertyDescriptor(process, "platform")!;
   try {
     Object.defineProperty(process, "platform", { value: "win32", configurable: true });
-    expect(() => accountWorkerCommand(layout, "console")).toThrow(/unsupported/i);
+    expect(() => accountWorkerCommand(layout, "console", { sandbox: true })).toThrow(/unsupported/i);
+    expect(accountWorkerCommand(layout, "console")).toEqual([
+      process.execPath, join(import.meta.dir, "../src/main.ts"),
+      "--data-dir", layout.root, "account-worker", "--kind", "console",
+    ]);
   } finally {
     Object.defineProperty(process, "platform", original);
+  }
+});
+
+test("leaves workers unsandboxed unless VOXLOOM_ACCOUNT_SANDBOX opts in", () => {
+  const { paths } = fixture();
+  const layout = prepareAccountTenant(paths, FIRST);
+  const previous = process.env.VOXLOOM_ACCOUNT_SANDBOX;
+  delete process.env.VOXLOOM_ACCOUNT_SANDBOX;
+  try {
+    expect(accountSandboxEnabled({})).toBe(false);
+    expect(accountSandboxEnabled({ VOXLOOM_ACCOUNT_SANDBOX: "0" })).toBe(false);
+    expect(accountSandboxEnabled({ VOXLOOM_ACCOUNT_SANDBOX: "true" })).toBe(true);
+    expect(() => accountSandboxEnabled({ VOXLOOM_ACCOUNT_SANDBOX: "sometimes" })).toThrow(/VOXLOOM_ACCOUNT_SANDBOX/);
+    for (const kind of ["console", "serve"] as const) {
+      expect(accountWorkerCommand(layout, kind)).toEqual([
+        process.execPath, join(import.meta.dir, "../src/main.ts"),
+        "--data-dir", layout.root, "account-worker", "--kind", kind,
+      ]);
+    }
+  } finally {
+    if (previous === undefined) delete process.env.VOXLOOM_ACCOUNT_SANDBOX;
+    else process.env.VOXLOOM_ACCOUNT_SANDBOX = previous;
+  }
+});
+
+sandboxTest("VOXLOOM_ACCOUNT_SANDBOX=1 wraps the default command in the platform sandbox", () => {
+  const { paths } = fixture();
+  const layout = prepareAccountTenant(paths, FIRST);
+  const previous = process.env.VOXLOOM_ACCOUNT_SANDBOX;
+  process.env.VOXLOOM_ACCOUNT_SANDBOX = "1";
+  try {
+    const command = accountWorkerCommand(layout, "console");
+    if (process.platform === "darwin") expect(command.slice(0, 2)).toEqual(["/usr/bin/sandbox-exec", "-p"]);
+    else expect(command[0]).toBe("/usr/bin/bwrap");
+  } finally {
+    if (previous === undefined) delete process.env.VOXLOOM_ACCOUNT_SANDBOX;
+    else process.env.VOXLOOM_ACCOUNT_SANDBOX = previous;
   }
 });
 
@@ -350,7 +392,7 @@ sandboxTest("compiled build metadata omits the entrypoint even when the executab
   const layout = prepareAccountTenant(paths, FIRST);
   const entry = join(outside, "probe.ts");
   const bundle = join(outside, "probe.mjs");
-  writeFileSync(entry, `import { accountWorkerCommand } from ${JSON.stringify(join(import.meta.dir, "../src/accounts/tenant-layout.ts"))};\nconsole.log(JSON.stringify(accountWorkerCommand(${JSON.stringify(layout)}, 'serve')));\n`);
+  writeFileSync(entry, `import { accountWorkerCommand } from ${JSON.stringify(join(import.meta.dir, "../src/accounts/tenant-layout.ts"))};\nconsole.log(JSON.stringify(accountWorkerCommand(${JSON.stringify(layout)}, 'serve', { sandbox: true })));\n`);
   // Stamp the same build define without requiring macOS to launch a fresh ad-hoc Mach-O on every test.
   const built = spawnSync(process.execPath, ["build", "--target=bun", '--define=VOXLOOM_BINARY_MODE="compiled"', entry, "--outfile", bundle], {
     encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL",

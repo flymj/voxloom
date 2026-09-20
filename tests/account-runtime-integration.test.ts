@@ -199,6 +199,12 @@ async function fixture() {
 // unsandboxed child or an in-process/mock Runtime. This exercises source workers,
 // not a potentially stale installed/compiled executable.
 test.skipIf(!supportsRealWorkers())("real account workers: full console models and credentials route same-ID workbench conversations privately", async () => {
+  const previousSandbox = process.env.VOXLOOM_ACCOUNT_SANDBOX;
+  process.env.VOXLOOM_ACCOUNT_SANDBOX = "1";
+  cleanups.push(async () => {
+    if (previousSandbox === undefined) delete process.env.VOXLOOM_ACCOUNT_SANDBOX;
+    else process.env.VOXLOOM_ACCOUNT_SANDBOX = previousSandbox;
+  });
   const f = await fixture();
   const [alice, bob] = f.accounts as [Account, Account];
   const configureProvider = (account: Account, label = `${account.username} provider`) => f.admin(account, "/models/providers/same", "PUT", {

@@ -151,7 +151,7 @@ test.skipIf(!supportsSandbox)("sandboxed personal worker can read and atomically
   const layout = prepareAccountTenant(platform, crypto.randomUUID());
   mod.writeAccountIntegrationSettings(layout.paths, { qcaToken: "personal" });
   const { accountWorkerCommand } = await import("../src/accounts/tenant-layout.ts");
-  const command = accountWorkerCommand(layout, "console");
+  const command = accountWorkerCommand(layout, "console", { sandbox: true });
   const separator = command.indexOf("--");
   const prefix = separator === -1 ? command.slice(0, 3) : command.slice(0, separator + 1);
   const child = Bun.spawn({

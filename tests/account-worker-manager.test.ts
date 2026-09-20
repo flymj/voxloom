@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import * as tenantLayout from "../src/accounts/tenant-layout.ts";
 import { Database } from "bun:sqlite";
-import { accessSync, constants, existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync, symlinkSync } from "node:fs";
+import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -13,10 +13,7 @@ import type { AccountWorkerPool, AccountWorkerSpawnOptions, AccountWorkerProcess
 const TOKEN = "a".repeat(32);
 const READY = { type: "ready", origin: "http://127.0.0.1:43123", token: TOKEN };
 const cleanups: Array<() => void | Promise<void>> = [];
-const sandboxExecutable = process.platform === "darwin" ? "/usr/bin/sandbox-exec" : process.platform === "linux" ? "/usr/bin/bwrap" : "";
-let supportsSandbox = false;
-try { accessSync(sandboxExecutable, constants.X_OK); supportsSandbox = sandboxExecutable !== ""; } catch {}
-const sandboxTest = supportsSandbox ? test : test.skip;
+const realWorkerTest = process.platform === "win32" ? test.skip : test;
 const workerStopSignals: ("disconnect" | "SIGTERM" | "SIGINT")[] = process.platform === "linux"
   ? ["disconnect"]
   : ["disconnect", "SIGTERM", "SIGINT"];
@@ -24,6 +21,15 @@ const workerStopSignals: ("disconnect" | "SIGTERM" | "SIGINT")[] = process.platf
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
+
+function pinUnsandboxed(): void {
+  const previous = process.env.VOXLOOM_ACCOUNT_SANDBOX;
+  process.env.VOXLOOM_ACCOUNT_SANDBOX = "0";
+  cleanups.push(() => {
+    if (previous === undefined) delete process.env.VOXLOOM_ACCOUNT_SANDBOX;
+    else process.env.VOXLOOM_ACCOUNT_SANDBOX = previous;
+  });
+}
 
 class FakeChild implements AccountWorkerProcess {
   readonly pid = 123456789;
@@ -409,7 +415,8 @@ describe("internal account worker CLI", () => {
     await expect(entry!.runAccountWorker(resolvePaths("/unused-account-worker", {}), "console")).rejects.toThrow("IPC");
   });
 
-  sandboxTest("actual source console worker reports private readiness and serves a leaf console", async () => {
+  realWorkerTest("actual source console worker reports private readiness and serves a leaf console", async () => {
+    pinUnsandboxed();
     const { paths, accounts, ids } = accountFixture();
     const { AccountWorkerManager } = await import("../src/accounts/worker-manager.ts");
     const manager: AccountWorkerPool = new AccountWorkerManager({ paths, accounts, kind: "console" });
@@ -425,7 +432,8 @@ describe("internal account worker CLI", () => {
     await expect(fetch(handle.origin)).rejects.toThrow();
   }, 25_000);
 
-  sandboxTest("actual source console and serve workers share only their account registry", async () => {
+  realWorkerTest("actual source console and serve workers share only their account registry", async () => {
+    pinUnsandboxed();
     const { paths, accounts, ids } = accountFixture();
     const { AccountWorkerManager } = await import("../src/accounts/worker-manager.ts");
     const consolePool = new AccountWorkerManager({ paths, accounts, kind: "console" });
@@ -443,7 +451,8 @@ describe("internal account worker CLI", () => {
     expect(existsSync(paths.registryDb)).toBe(false);
   }, 25_000);
 
-  sandboxTest.each(workerStopSignals)("actual source console exits silently on %s", async (signal) => {
+  realWorkerTest.each(workerStopSignals)("actual source console exits silently on %s", async (signal) => {
+    pinUnsandboxed();
     const { paths, ids } = accountFixture();
     const { prepareAccountTenant, accountWorkerCommand, accountWorkerEnvironment } = await import("../src/accounts/tenant-layout.ts");
     const layout = prepareAccountTenant(paths, ids[0]!);

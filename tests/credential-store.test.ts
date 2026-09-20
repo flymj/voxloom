@@ -243,7 +243,7 @@ test.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/bwrap"))("reco
   const mutexPath = `${storePath}.mutex.sqlite`;
   const readyPath = join(layout.root, "holder-ready");
   CredentialStore.open(storePath).putDingTalkSecret("base", "base-secret");
-  const command = accountWorkerCommand(layout, "console");
+  const command = accountWorkerCommand(layout, "console", { sandbox: true });
   const separator = command.indexOf("--");
   const prefix = command.slice(0, separator + 1);
   const wrap = (source: string) => [...prefix, process.execPath, "--eval", source];
