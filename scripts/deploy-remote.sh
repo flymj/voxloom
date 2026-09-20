@@ -9,6 +9,7 @@ REMOTE_AERIE_DIR="${VOXLOOM_REMOTE_AERIE_DIR:-/home/flymj/workspace/fly-family/a
 REMOTE_BIN="${VOXLOOM_REMOTE_BIN:-/home/flymj/bin/voxloom}"
 REMOTE_AERIE_BIN="${VOXLOOM_REMOTE_AERIE_BIN:-/home/flymj/bin/aerie}"
 REMOTE_DATA_DIR="${VOXLOOM_REMOTE_DATA_DIR:-/home/flymj/.voxloom/data}"
+REMOTE_TMPDIR="${VOXLOOM_REMOTE_TMPDIR:-/home/flymj/tmp}"
 BUN_VERSION="${VOXLOOM_BUILD_BUN_VERSION:-1.3.14}"
 SSH_OPTS="-o ConnectTimeout=15 -o ControlPath=none -o ServerAliveInterval=10"
 
@@ -26,6 +27,8 @@ info "step 3/6 — update exact VoxLoom and Runtime revisions and build candidat
 ssh ${SSH_OPTS} "${REMOTE_USER}@${REMOTE_HOST}" bash -s <<EOF
 set -euo pipefail
 export PATH="\$HOME/.bun/bin:\$PATH"
+export TMPDIR="${REMOTE_TMPDIR}"
+mkdir -p "\$TMPDIR"
 for source_dir in "${REMOTE_RUNTIME_DIR}" "${REMOTE_AERIE_DIR}" "${REMOTE_DIR}"; do
   test -z "\$(git -C "\$source_dir" status --porcelain --untracked-files=normal)" || {
     echo "remote source checkout is dirty: \$source_dir" >&2
@@ -46,6 +49,8 @@ info "step 4/6 — stop readers, back up state, gate the candidate, and atomical
 ssh ${SSH_OPTS} "${REMOTE_USER}@${REMOTE_HOST}" bash -s <<EOF
 set -euo pipefail
 export PATH="\$HOME/.bun/bin:\$PATH"
+export TMPDIR="${REMOTE_TMPDIR}"
+mkdir -p "\$TMPDIR"
 services_stopped=0
 binary_replaced=0
 aerie_replaced=0
@@ -164,6 +169,8 @@ info "step 5/6 — verify embedded source revisions and registry identity"
 ssh ${SSH_OPTS} "${REMOTE_USER}@${REMOTE_HOST}" bash -s <<EOF
 set -euo pipefail
 export PATH="\$HOME/.bun/bin:\$PATH"
+export TMPDIR="${REMOTE_TMPDIR}"
+mkdir -p "\$TMPDIR"
 expected_voxloom="\$(git -C "${REMOTE_DIR}" rev-parse HEAD)"
 expected_runtime="\$(git -C "${REMOTE_RUNTIME_DIR}" rev-parse HEAD)"
 doctor_status=0
