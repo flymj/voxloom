@@ -69,10 +69,15 @@ completion 接口，不创建可调用文件、命令或 MCP 工具的会话。�
 旧运行继续写入平台历史和事件；重新发布不能恢复旧运行。已经送达的内容保留。
 取消会丢弃晚到结果；底层无工具 completion 请求可能仍完成并产生模型用量。
 
-帐号 worker 默认启用 OS 沙盒：macOS 使用 `sandbox-exec`，Linux 使用 Bubblewrap
-及 user/mount/PID namespaces。直连 Chat 要求开启这个边界；显式设置
-`VOXLOOM_ACCOUNT_SANDBOX=0` 时可继续使用旧工作台，但不能执行直连对话。
-作者帐号的文件工具不能访问独立聊天数据目录。帐号管理界面也不列出或读取
+帐号和 Chat worker 的 OS 沙盒可选，默认关闭；不设置环境变量或设置
+`VOXLOOM_ACCOUNT_SANDBOX=0` 即可使用完整聊天功能，无需安装系统沙盒工具。
+显式设置 `VOXLOOM_ACCOUNT_SANDBOX=1` 才启用沙盒：macOS 使用 `sandbox-exec`，
+Linux 使用 Bubblewrap 及 user/mount/PID namespaces。明确开启后若工具不可用，
+worker 启动会报错，不会自动退回关闭模式。
+
+两种模式都保留帐号/Room 权限检查、独立 worker 数据目录和无工具 Chat 执行。
+关闭模式不提供 OS 级文件和进程访问隔离；开启后，作者帐号的文件工具不能访问
+独立聊天数据目录。帐号管理界面也不列出或读取
 聊天安装；作者只有成为 Room 成员后才能通过 Chat API 查看那间 Room 的历史。
 
 发布的 Agent 沿用作者选择的模型供应商。本次消息及相关 Room 上下文会发送给该

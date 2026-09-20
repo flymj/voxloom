@@ -13,9 +13,9 @@ import { resolvePaths } from "../src/config/paths.ts";
 import { RuntimeHost } from "../src/runtime/runtime-host.ts";
 import { Registry } from "../src/storage/registry.ts";
 
-const sandboxTest = process.platform === "darwin" || process.platform === "linux" ? test : test.skip;
+const sandboxSupported = process.platform === "darwin" || process.platform === "linux";
 
-sandboxTest("real sandboxed chat workers project model configuration and isolate room context", async () => {
+async function runWorkerScenario(sandboxed: boolean): Promise<void> {
   const root = mkdtempSync(join(realpathSync(tmpdir()), "voxloom-chat-live-"));
   const paths = resolvePaths(root, {}), db = new Database(":memory:");
   db.exec(ACCOUNT_SCHEMA);
@@ -24,8 +24,9 @@ sandboxTest("real sandboxed chat workers project model configuration and isolate
   const layout = prepareAccountTenant(paths, ownerAccountId), source = Registry.open(layout.paths.registryDb);
   const agent = source.createAgent({ displayName: "Fixture", modelId: "fixture:chat", pzoneAccess: "public",
     instructions: "Answer from this room only." });
-  const requests: Record<string, unknown>[] = [];
+  const requests: Record<string, unknown>[] = [], authorizations: (string | null)[] = [];
   const provider = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+    authorizations.push(request.headers.get("authorization"));
     requests.push(await request.json() as Record<string, unknown>);
     const content = `Fixture response ${requests.length}`;
     return new Response(`data: ${JSON.stringify({ id: "fixture", object: "chat.completion.chunk", created: 0,
@@ -33,9 +34,20 @@ sandboxTest("real sandboxed chat workers project model configuration and isolate
     { headers: { "content-type": "text/event-stream" } });
   } });
   const previousSandbox = process.env.VOXLOOM_ACCOUNT_SANDBOX;
-  process.env.VOXLOOM_ACCOUNT_SANDBOX = "1";
+  if (sandboxed) process.env.VOXLOOM_ACCOUNT_SANDBOX = "1";
+  else delete process.env.VOXLOOM_ACCOUNT_SANDBOX;
   let host: RuntimeHost | undefined;
-  const pool = new ChatWorkerPool({ paths, accounts }), client = new ChatWorkerClient(pool);
+  const commands: string[][] = [];
+  const pool = new ChatWorkerPool({ paths, accounts, spawn(options) {
+    commands.push([...options.cmd]);
+    const child = Bun.spawn(options);
+    return { pid: child.pid, exited: child.exited, stderr: child.stderr, disconnect: () => child.disconnect(),
+      kill(signal) {
+        if (options.detached && process.platform !== "win32") {
+          try { process.kill(-child.pid, signal); } catch {}
+        } else child.kill(signal);
+      } };
+  } }), client = new ChatWorkerClient(pool);
   const author = { id: `human:${crypto.randomUUID()}`, kind: "human" as const, handle: "visitor", displayName: "Visitor" };
   const run = (roomId: string, body: string): ChatRun => ({
     runId: crypto.randomUUID(), messageId: crypto.randomUUID(), roomId, body,
@@ -51,7 +63,7 @@ sandboxTest("real sandboxed chat workers project model configuration and isolate
       if (page.complete) return outputs;
       await Bun.sleep(25);
     }
-    throw new Error("Sandboxed chat run did not complete before the deadline");
+    throw new Error("Chat run did not complete before the deadline");
   };
   try {
     // Configure through the same Runtime API the owner's console uses, then close
@@ -92,6 +104,11 @@ sandboxTest("real sandboxed chat workers project model configuration and isolate
       ] } });
     expect((await execute(canonical)).some(output => output.state === "published" && output.body.includes("Fixture response 4"))).toBe(true);
     expect(requests).toHaveLength(4);
+    expect(authorizations).toEqual(Array(4).fill("Bearer fixture-only-secret"));
+    expect(commands).toHaveLength(1);
+    expect(commands[0]![0]).toBe(sandboxed
+      ? process.platform === "darwin" ? "/usr/bin/sandbox-exec" : "/usr/bin/bwrap"
+      : process.execPath);
     const prompt = requests[3]!.messages as Array<{ role: string; content: string }>;
     expect(prompt.map(message => message.role)).toEqual(["system", "user"]);
     expect(requests[3]!.tools ?? []).toEqual([]);
@@ -109,4 +126,10 @@ sandboxTest("real sandboxed chat workers project model configuration and isolate
     if (previousSandbox === undefined) delete process.env.VOXLOOM_ACCOUNT_SANDBOX;
     else process.env.VOXLOOM_ACCOUNT_SANDBOX = previousSandbox;
   }
-}, 45_000);
+}
+
+for (const sandboxed of [false, true]) {
+  const workerTest = sandboxed && !sandboxSupported ? test.skip : test;
+  workerTest(`real chat workers with OS sandbox ${sandboxed ? "explicitly enabled" : "unset (default off)"} project model configuration and isolate room context`,
+    () => runWorkerScenario(sandboxed), 45_000);
+}

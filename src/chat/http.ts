@@ -31,7 +31,6 @@ export interface ChatHttpOptions {
   directory: ChatDirectory;
   origin: string;
   wake?: () => void;
-  canExecute?: () => boolean;
 }
 export class ChatHttp {
   readonly #subscriptions = new Set<() => void>();
@@ -163,8 +162,6 @@ export class ChatHttp {
               throw new ChatError(403, "agent_unavailable");
             return target;
           });
-          if (targets.length > 0 && this.options.canExecute?.() === false)
-            throw new ChatError(503, "chat_isolation_required");
           const result = store.admitMessage(user, roomId, body, key, targets);
           this.options.wake?.();
           return accountJson(result.replayed ? 200 : 201, {

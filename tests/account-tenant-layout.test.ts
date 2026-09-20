@@ -342,24 +342,26 @@ test("fails closed on unsupported platforms when the sandbox is requested", () =
   }
 });
 
-sandboxTest("sandboxes workers by default while retaining the explicit legacy opt-out", () => {
+test("starts workers without an OS sandbox by default or when explicitly disabled", () => {
   const { paths } = fixture();
   const layout = prepareAccountTenant(paths, FIRST);
   const previous = process.env.VOXLOOM_ACCOUNT_SANDBOX;
   delete process.env.VOXLOOM_ACCOUNT_SANDBOX;
   try {
-    expect(accountSandboxEnabled({})).toBe(true);
+    expect(accountSandboxEnabled({})).toBe(false);
+    expect(accountSandboxEnabled({ VOXLOOM_ACCOUNT_SANDBOX: " " })).toBe(false);
     expect(accountSandboxEnabled({ VOXLOOM_ACCOUNT_SANDBOX: "0" })).toBe(false);
+    expect(accountSandboxEnabled({ VOXLOOM_ACCOUNT_SANDBOX: "false" })).toBe(false);
     expect(accountSandboxEnabled({ VOXLOOM_ACCOUNT_SANDBOX: "true" })).toBe(true);
     expect(() => accountSandboxEnabled({ VOXLOOM_ACCOUNT_SANDBOX: "sometimes" })).toThrow(/VOXLOOM_ACCOUNT_SANDBOX/);
     for (const kind of ["console", "serve"] as const) {
-      const command = accountWorkerCommand(layout, kind);
-      expect(command[0]).toBe(process.platform === "darwin" ? "/usr/bin/sandbox-exec" : "/usr/bin/bwrap");
-      process.env.VOXLOOM_ACCOUNT_SANDBOX = "0";
-      expect(accountWorkerCommand(layout, kind)).toEqual([
+      const expected = [
         process.execPath, join(import.meta.dir, "../src/main.ts"),
         "--data-dir", layout.root, "account-worker", "--kind", kind,
-      ]);
+      ];
+      expect(accountWorkerCommand(layout, kind)).toEqual(expected);
+      process.env.VOXLOOM_ACCOUNT_SANDBOX = "0";
+      expect(accountWorkerCommand(layout, kind)).toEqual(expected);
       delete process.env.VOXLOOM_ACCOUNT_SANDBOX;
     }
   } finally {
@@ -386,10 +388,10 @@ sandboxTest("VOXLOOM_ACCOUNT_SANDBOX=1 wraps the default command in the platform
 sandboxTest("rejects a tampered layout rather than broadening sandbox access", () => {
   const { paths, outside } = fixture();
   const layout = prepareAccountTenant(paths, FIRST);
-  expect(() => accountWorkerCommand({ ...layout, root: outside }, "serve")).toThrow(/canonical|account root/i);
+  expect(() => accountWorkerCommand({ ...layout, root: outside }, "serve", { sandbox: true })).toThrow(/canonical|account root/i);
   rmSync(layout.home, { recursive: true });
   symlinkSync(outside, layout.home);
-  expect(() => accountWorkerCommand(layout, "serve")).toThrow(/symlink/i);
+  expect(() => accountWorkerCommand(layout, "serve", { sandbox: true })).toThrow(/symlink/i);
 });
 
 sandboxTest("compiled build metadata omits the entrypoint even when the executable is Bun", () => {

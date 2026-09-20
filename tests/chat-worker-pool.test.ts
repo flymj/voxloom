@@ -56,7 +56,7 @@ function fixture(notifyReady = true) {
   process.env.VOXLOOM_ACCOUNT_SANDBOX = "1";
   cleanups.push(() => { if (oldSandbox === undefined) delete process.env.VOXLOOM_ACCOUNT_SANDBOX; else process.env.VOXLOOM_ACCOUNT_SANDBOX = oldSandbox; });
   const destination = resolvePaths(join(root, "chat-sandboxes", "users", userId), {});
-  return { paths, layout, owner, agent, models, accounts, userId, pool, starts, destination };
+  return { paths, layout, owner, agent, models, accounts, userId, pool, starts, destination, command };
 }
 
 test("chat workers use separate sandbox data and project only published agents and selected model credentials", async () => {
@@ -122,10 +122,26 @@ test("unrelated model secrets never restart or enter a chat worker, while missin
   expect(f.starts[0]!.stopped).toBe(true); expect(f.starts).toHaveLength(1);
 });
 
-test("chat refuses the explicit unsandboxed mode without stopping legacy account support", async () => {
+test("chat starts through the ordinary worker command with OS sandboxing explicitly disabled", async () => {
   const f = fixture(); process.env.VOXLOOM_ACCOUNT_SANDBOX = "0";
-  await expect(f.pool.ensure(f.userId)).rejects.toMatchObject({ code: "chat_isolation_unavailable", status: 503 });
-  expect(f.starts).toEqual([]); expect(existsSync(f.destination.root)).toBe(false);
+  // Exercise the actual command selection; only process spawning is replaced.
+  f.command.mockRestore();
+  const worker = await f.pool.ensure(f.userId);
+  expect(worker).toEqual({ origin: "http://127.0.0.1:46001", token: "a".repeat(32) });
+  expect(f.starts).toHaveLength(1);
+  expect(f.starts[0]!.options.cmd[0]).toBe(process.execPath);
+  expect(f.starts[0]!.options.cmd.slice(-5)).toEqual(["--data-dir", f.destination.root, "account-worker", "--kind", "serve"]);
+  expect(f.starts[0]!.options.cwd).toBe(f.destination.root);
+  expect(f.starts[0]!.options.env).toMatchObject({ VOXLOOM_ACCOUNT_ID: f.userId, VOXLOOM_CHAT_WORKER: "1" });
+  const projected = Registry.open(f.destination.registryDb);
+  try {
+    expect(projected.listAgents().filter(agent => agent.enabled)).toEqual([f.agent]);
+    expect(projected.chatDatabase().query("SELECT name FROM sqlite_master WHERE name='owner_private_history'").get()).toBeNull();
+  } finally { projected.close(); }
+  expect(existsSync(join(f.destination.runtimeDataDir, "private-session.json"))).toBe(false);
+  expect(existsSync(join(f.destination.root, "integrations.json"))).toBe(false);
+  expect(await f.pool.ensure(f.userId)).toEqual(worker);
+  expect(f.starts).toHaveLength(1);
 });
 
 test("disabled owners stop their chat worker and cannot be started again", async () => {

@@ -5,7 +5,6 @@ import { TenantAgentDirectory } from "../../chat/directory.ts";
 import { ChatCoordinator } from "../../chat/coordinator.ts";
 import { ChatWorkerClient } from "../../chat/worker-client.ts";
 import { ChatWorkerPool } from "../../chat/worker-pool.ts";
-import { accountSandboxEnabled } from "../../accounts/tenant-layout.ts";
 import { timingSafeEqual } from "node:crypto";
 import { createHash } from "node:crypto";
 
@@ -574,7 +573,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
         const coordinator = new ChatCoordinator(store, directory, new ChatWorkerClient(chatWorkers));
         this.#chatCoordinator = coordinator;
         this.#chatHttp = new ChatHttp({ auth: this.#accountHttp, accounts: this.#registry.accounts(), store, directory, origin: this.#origin,
-          wake: () => coordinator.wake(), canExecute: () => accountSandboxEnabled() });
+          wake: () => coordinator.wake() });
         coordinator.start();
       }
       if (workers !== null) {

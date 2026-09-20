@@ -153,7 +153,7 @@ Implementation is authorized by the user's explicit “开工吧”. Parallel ow
 
 ## Implementation review adjustments
 
-- Shared chat runs in a separate `chat-sandboxes` worker pool; ordinary account workers use OS isolation by default. Explicit sandbox opt-out disables direct Chat execution.
+- Shared chat runs in a separate `chat-sandboxes` worker pool. OS isolation is optional and disabled by default for account and Chat workers; `VOXLOOM_ACCOUNT_SANDBOX=1` enables it. Both modes support Chat and retain Room authorization and separate worker data; only the enabled mode provides OS-level file/process isolation.
 - V1 uses a hard tool-free completion, persisted before delivery for stable replay. It does not expose filesystem/process, project execution, KB/MCP or background tasks, and currently emits an aggregated answer rather than token deltas.
 - Session snapshots include an event cursor. TUI live reconnection resumes from that cursor without replaying historical pages, and temporary connection failures preserve credentials.
 - Review regressions cover remote logout, cancellation before worker admission, oversized output, failed streams and permanent worker protocol errors.

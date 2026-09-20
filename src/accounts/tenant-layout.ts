@@ -300,8 +300,8 @@ function validateWorkerLayout(layout: AccountTenantLayout, kind: AccountWorkerKi
 
 export function accountSandboxEnabled(environment: Readonly<Record<string, string | undefined>> = process.env): boolean {
   const raw = environment.VOXLOOM_ACCOUNT_SANDBOX?.trim().toLowerCase() ?? "";
-  if (raw === "0" || raw === "false") return false;
-  if (raw === "" || raw === "1" || raw === "true") return true;
+  if (raw === "" || raw === "0" || raw === "false") return false;
+  if (raw === "1" || raw === "true") return true;
   throw new Error("VOXLOOM_ACCOUNT_SANDBOX must be 1 or 0");
 }
 

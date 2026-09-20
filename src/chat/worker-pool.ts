@@ -2,7 +2,7 @@ import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { join, parse, resolve } from "node:path";
-import { accountSandboxEnabled, prepareAccountTenant } from "../accounts/tenant-layout.ts";
+import { prepareAccountTenant } from "../accounts/tenant-layout.ts";
 import { AccountWorkerManager, type AccountWorkerHandle, type AccountWorkerPool, type AccountWorkerSpawn } from "../accounts/worker-manager.ts";
 import type { AccountStore } from "../accounts/store.ts";
 import { resolvePaths, type VoxLoomPaths } from "../config/paths.ts";
@@ -114,7 +114,7 @@ function project(paths: VoxLoomPaths, sandboxPaths: VoxLoomPaths, userId: string
   return createHash("sha256").update(JSON.stringify({ models, credentials, settings })).digest("hex");
 }
 
-/** Visitor state is outside the owner's OS sandbox, including Runtime records. */
+/** Visitor state and Runtime records use a separate projected account data root. */
 export class ChatWorkerPool implements AccountWorkerPool {
   readonly #paths: VoxLoomPaths;
   readonly #sandboxes: VoxLoomPaths;
@@ -140,7 +140,6 @@ export class ChatWorkerPool implements AccountWorkerPool {
   async #ensure(userId: string): Promise<AccountWorkerHandle> {
     let current = this.#workers.get(userId);
     try {
-      if (!accountSandboxEnabled()) throw new ChatError(503, "chat_isolation_unavailable");
       if (this.#accounts.getUser(userId)?.enabled !== true) throw new ChatError(403, "account_unavailable");
       const digest = project(this.#paths, this.#sandboxes, userId);
       if (current && current.digest !== digest) { await current.manager.close(); this.#workers.delete(userId); current = undefined; }

@@ -33,11 +33,15 @@ bun run compile                 # writes dist/voxloom for this host
 VOXLOOM_BUILD_TARGET=bun-linux-x64 bun run compile   # dist/voxloom-linux-x64
 ```
 
-Account workers use the OS sandbox by default: Bubblewrap on Linux or
-`sandbox-exec` on macOS. Linux requires executable `/usr/bin/bwrap` with enabled
-unprivileged user, mount, and PID namespaces (`NoNewPrivileges=true` is supported).
-`VOXLOOM_ACCOUNT_SANDBOX=0` preserves legacy unsandboxed account operation but
-disables direct Chat execution. Non-account commands do not require a sandbox.
+OS sandboxing is optional and disabled by default for account and Chat workers.
+Set `VOXLOOM_ACCOUNT_SANDBOX=1` to enable Bubblewrap on Linux or `sandbox-exec`
+on macOS. Only this mode requires executable `/usr/bin/bwrap` and enabled
+unprivileged user, mount, and PID namespaces on Linux (`NoNewPrivileges=true`
+is supported). Unset the variable or set it to `0` for normal operation without
+those tools. Chat works in both modes. Room authorization, separate worker data,
+and tool-free Chat execution apply in both; OS-level file/process isolation is
+provided only when the sandbox is enabled. Explicit enablement fails if the
+required sandbox is unavailable.
 
 Install locally and publish the family channel, the same way Aerie and Rivet do:
 

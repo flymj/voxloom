@@ -69,7 +69,13 @@ async function request(
   });
 }
 
-test("standalone Chat HTTP routes to an explicit owner worker and streams isolated authored messages", async () => {
+test("standalone Chat HTTP with OS sandbox disabled routes to an owner worker and streams room-scoped messages", async () => {
+  const previousSandbox = process.env.VOXLOOM_ACCOUNT_SANDBOX;
+  process.env.VOXLOOM_ACCOUNT_SANDBOX = "0";
+  cleanups.push(() => {
+    if (previousSandbox === undefined) delete process.env.VOXLOOM_ACCOUNT_SANDBOX;
+    else process.env.VOXLOOM_ACCOUNT_SANDBOX = previousSandbox;
+  });
   const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-chat-e2e-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const platform = resources(root),
