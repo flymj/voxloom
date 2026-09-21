@@ -1,6 +1,8 @@
 import type { ChannelAdapter } from "../channels/contracts.ts";
 import { chatRoomPrompt } from "../channels/chat/run-context.ts";
 import {
+  effectiveCodingCardTemplateId,
+  effectiveStreamingCardTemplateId,
   externalConversationKey,
   type AgentDefinition,
   type ChannelEvent,
@@ -791,8 +793,7 @@ export class Dispatcher {
               return;
             }
             if (route.ownership === "foreground_owned") {
-              const codingTemplateId = connection.codingCardTemplateId ??
-                connection.streamingCardTemplateId;
+              const codingTemplateId = effectiveCodingCardTemplateId(connection);
               if (
                 codingTemplateId === null ||
                 !capabilities.streamingMessage ||
@@ -898,16 +899,17 @@ export class Dispatcher {
             }
             return;
           }
+          const directStreamingTemplateId = effectiveStreamingCardTemplateId(connection);
           if (
             event.conversationKind === "direct" &&
-            connection.streamingCardTemplateId !== null &&
+            directStreamingTemplateId !== null &&
             capabilities.streamingMessage
           ) {
             const delivery = new StreamDelivery({
               registry: this.#registry,
               channels: this.#channels,
               inbox,
-              templateId: connection.streamingCardTemplateId,
+              templateId: directStreamingTemplateId,
               contentKey: connection.streamingCardContentKey,
               modelId: agent.modelId,
               reactionEnabled: capabilities.reaction,
@@ -931,8 +933,9 @@ export class Dispatcher {
         }
       }
 
+      const streamingTemplateId = effectiveStreamingCardTemplateId(connection);
       if (
-        connection.streamingCardTemplateId === null ||
+        streamingTemplateId === null ||
         !capabilities.streamingMessage
       ) {
         this.#enqueuePlain(inbox, STREAMING_SETUP_HINT, now);
@@ -989,7 +992,7 @@ export class Dispatcher {
         registry: this.#registry,
         channels: this.#channels,
         inbox,
-        templateId: connection.streamingCardTemplateId,
+        templateId: streamingTemplateId,
         contentKey: connection.streamingCardContentKey,
         modelId: agent.modelId,
         reactionEnabled: capabilities.reaction,
@@ -1137,14 +1140,17 @@ export class Dispatcher {
         this.#markReplyFailed(event, inbox.inboxId);
         let presented = false;
         const connection = this.#registry.getConnection(event.connectionId);
-        if (connection !== null && connection.streamingCardTemplateId !== null) {
+        const recoveryTemplateId = connection === null
+          ? null
+          : effectiveStreamingCardTemplateId(connection);
+        if (connection !== null && recoveryTemplateId !== null) {
           try {
             const capabilities = this.#channels.capabilities(event.connectionId);
             const recovery = new StreamDelivery({
               registry: this.#registry,
               channels: this.#channels,
               inbox,
-              templateId: connection.streamingCardTemplateId,
+              templateId: recoveryTemplateId,
               contentKey: connection.streamingCardContentKey,
               modelId: "unknown",
               reactionEnabled: capabilities.reaction,

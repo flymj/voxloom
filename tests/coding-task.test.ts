@@ -37,6 +37,7 @@ import {
 import { Registry } from "../src/storage/registry.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
 import { ACTIVATION_RESEND_REQUIRED } from "../src/runtime/coding-task-runtime.ts";
+import { DINGTALK_BUILTIN_CODING_CARD_TEMPLATE_ID } from "../src/domain.ts";
 import { createWaitingPromptAnchor } from "../src/coding/task-lineage.ts";
 import { CodingTaskOutboxReconciler } from "../src/coding/task-outbox-reconciler.ts";
 import { CodingCommandService } from "../src/coding/coding-command-service.ts";
@@ -741,6 +742,96 @@ test("protocol-v2 direct completion uses a titled feedback card", async () => {
   expect(value.registry.ensureMessageEffect(value.inbox.inboxId)).toMatchObject({
     cardState: "finalized",
   });
+});
+
+test("protocol-v2 direct completion falls back to the built-in coding card template", async () => {
+  const value = fixture("group-a");
+  const connection = value.registry.getConnection("c1")!;
+  value.registry.configureConnection(
+    "c1",
+    {
+      defaultAgentId: connection.defaultAgentId,
+      streamingCardTemplateId: null,
+      codingCardTemplateId: null,
+      streamingCardContentKey: "content",
+    },
+    connection.revision,
+  );
+  const task = new CodingTaskService(value.registry, value.workspaces).admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    acknowledgement: "收到，任务已进入后台。",
+    requiresWrite: false,
+    admittedAt: 20,
+  });
+  const store = value.workspaces.open(value.installation);
+  const completed = store.transitionCodingTask({
+    taskId: task.taskId,
+    expectedRevision: task.revision,
+    expectedStatus: "queued",
+    nextStatus: "completed",
+    updatedAt: 30,
+    eventType: "test.completed",
+    detail: {},
+    patch: {
+      resultText: "架构分析完成。",
+      publicProjection: {
+        ...task.publicProjection,
+        status: "completed",
+        summary: "架构分析完成。",
+        resumable: false,
+      },
+      integrationState: "completed",
+      completedAt: 30,
+    },
+  });
+  materializeCodingTaskCompletionEffects(value.registry, store, completed, 30);
+
+  const sent: string[] = [];
+  const starts: StreamStart[] = [];
+  const updates: StreamUpdate[] = [];
+  const scheduler = new CodingNotificationScheduler({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    channels: {
+      health: () => ({ state: "ready", detail: "", updatedAt: 0 }),
+      capabilities: () => ({
+        reaction: true,
+        streamingMessage: true,
+        directSend: true,
+      }),
+      send: async (_target, message) => {
+        sent.push(message.text);
+        return { providerMessageId: `receipt-${sent.length}`, mode: "proactive" };
+      },
+      startStream: async (input) => {
+        starts.push(input);
+      },
+      updateStream: async (input) => {
+        updates.push(input);
+      },
+    },
+    workerId: "notification-a",
+    leaseMs: 1_000,
+    maxAttempts: 3,
+  });
+
+  await scheduler.tick(40);
+  await scheduler.tick(41);
+  await scheduler.tick(42);
+
+  expect(sent).toHaveLength(2);
+  expect(starts).toHaveLength(1);
+  expect(starts[0]).toMatchObject({
+    templateId: DINGTALK_BUILTIN_CODING_CARD_TEMPLATE_ID,
+    contentKey: "content",
+    title: "编程任务结果",
+    target: { conversationKind: "direct", addressing: "originator" },
+  });
+  expect(updates).toHaveLength(1);
+  expect(updates[0]).toMatchObject({ final: true, error: false });
 });
 
 test("protocol-v2 source card title uses the public task intention", async () => {

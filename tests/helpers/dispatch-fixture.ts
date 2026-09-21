@@ -227,6 +227,7 @@ export class FakeChannel implements ChannelAdapter {
   readonly starts: StreamStart[] = [];
   readonly updates: StreamUpdate[] = [];
   state: ChannelHealth["state"] = "ready";
+  streamingMessageCapability = true;
   reactionFailuresRemaining = 0;
   reactionUnknownFailuresRemaining = 0;
   removalFailuresRemaining = 0;
@@ -244,7 +245,7 @@ export class FakeChannel implements ChannelAdapter {
   capabilities(): ChannelCapabilities {
     return {
       reaction: true,
-      streamingMessage: true,
+      streamingMessage: this.streamingMessageCapability,
       directSend: true,
       nativeReply: true,
       finalizedResultCard: true,
@@ -353,6 +354,7 @@ export class FakeCodingExecutor implements CodingTaskExecutor {
 export function makeDispatchFixture(
   options: {
     failFirstSend?: boolean;
+    provider?: "dingtalk" | "feishu";
     runtimeFailures?: number;
     qcaDelegateProbe?: QcaDelegateProbe;
   } = {},
@@ -361,7 +363,9 @@ export function makeDispatchFixture(
   const registry = Registry.open(join(root, "registry.sqlite"));
   const workspaceManager = new WorkspaceManager(join(root, "workspaces"));
   fixtures.push({ root, registry, workspaceManager });
+  const provider = options.provider ?? "dingtalk";
   registry.createConnection({
+    provider,
     connectionId: "c1",
     displayName: "DingTalk",
     clientId: `app-${crypto.randomUUID()}`,
@@ -391,7 +395,7 @@ export function makeDispatchFixture(
     conversationKind: "group" | "direct" = "group",
     senderId = "user",
   ) => ({
-    provider: "dingtalk" as const,
+    provider,
     connectionId: "c1",
     transportEventId,
     conversationId,
@@ -441,7 +445,7 @@ export function makeDispatchFixture(
       } = {},
     ) {
       registry.discover({
-        provider: "dingtalk",
+        provider,
         connectionId: "c1",
         conversationId,
         conversationKind: options.conversationKind ?? "group",

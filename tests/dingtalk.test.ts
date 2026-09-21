@@ -23,7 +23,11 @@ import {
   normalizeDingTalkCallback,
   normalizeDingTalkFeedback,
 } from "../src/channels/dingtalk/payload.ts";
-import type { ChannelConnection } from "../src/domain.ts";
+import {
+  DINGTALK_BUILTIN_CODING_CARD_TEMPLATE_ID,
+  DINGTALK_BUILTIN_QA_CARD_TEMPLATE_ID,
+  type ChannelConnection,
+} from "../src/domain.ts";
 import { Registry } from "../src/storage/registry.ts";
 import rich from "./fixtures/dingtalk/rich-text.json";
 import mentioned from "./fixtures/dingtalk/text-mentioned.json";
@@ -994,6 +998,73 @@ test("sends plain finalized notifications as text even when a card template is c
     }),
   ]);
   expect(cardCalls).toBe(0);
+});
+
+test("unconfigured connections fall back to the built-in card templates", async () => {
+  const client = new FakeStreamClient();
+  const streams: string[] = [];
+  const cards: Array<{ templateId: string }> = [];
+  const adapter = new DingTalkAdapter({
+    credentials: {
+      getDingTalkSecret: () => ({ value: "client-secret", generation: 1 }),
+    },
+    acceptInbound: async () => ({ inboxId: "inbox", duplicate: false }),
+    openApi: fakeOpenApi({
+      createStream: async (input) => {
+        streams.push(input.templateId);
+      },
+      sendFinalizedCard: async (input) => {
+        cards.push(input);
+        return "card-1";
+      },
+    }),
+    clientFactory: () => client,
+    accessTokenFetcher: defaultTokenFetcher,
+    finalizedCardsEnabled: true,
+  });
+  await adapter.connect(connection);
+
+  expect(adapter.capabilities("c1")).toMatchObject({
+    finalizedResultCard: true,
+    feedbackActions: true,
+    templateRevision: DINGTALK_BUILTIN_CODING_CARD_TEMPLATE_ID,
+  });
+
+  const target = {
+    connectionId: "c1",
+    conversationId: "cid-direct-1",
+    conversationKind: "direct" as const,
+    senderId: "staff-1",
+    inboundTransportEventId: "msg-direct-1",
+  };
+  await adapter.startStream({
+    target,
+    streamId: "stream-builtin",
+    templateId: DINGTALK_BUILTIN_QA_CARD_TEMPLATE_ID,
+    contentKey: "content",
+    content: "第一段",
+    title: "单聊回答",
+    feedbackEnabled: true,
+  });
+  expect(streams).toEqual([DINGTALK_BUILTIN_QA_CARD_TEMPLATE_ID]);
+
+  await adapter.sendFinalized({
+    target,
+    idempotencyKey: "final-builtin",
+    replyToMessageId: "msg-direct-1",
+    presentation: {
+      kind: "result_card",
+      title: "完成",
+      body: "已完成",
+      responseId: "final-builtin",
+      feedback: ["positive", "negative"],
+    },
+  });
+  expect(cards).toEqual([
+    expect.objectContaining({
+      templateId: DINGTALK_BUILTIN_CODING_CARD_TEMPLATE_ID,
+    }),
+  ]);
 });
 
 test("uses the verified finalized card for plain task acknowledgements", async () => {

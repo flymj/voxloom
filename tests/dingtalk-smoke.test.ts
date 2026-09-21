@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 
 import { runDingTalkSmoke, SMOKE_MESSAGE } from "../src/channels/dingtalk/smoke.ts";
+import { DINGTALK_BUILTIN_QA_CARD_TEMPLATE_ID } from "../src/domain.ts";
 import type {
   DingTalkOpenApiPort,
   ProactiveDirectSend,
@@ -136,18 +137,18 @@ test("sends the fixed emoji message to a group with a fresh access token", async
     },
   });
   expect(tokenRequests).toEqual([{ clientId: "app-key", clientSecret: "app-secret" }]);
-  expect(openApi.groups).toEqual([
-    {
-      accessToken: "token-1",
-      robotCode: "robot-1",
-      conversationId: "cid-1",
-      message: SMOKE_MESSAGE,
-    },
-  ]);
+  expect(openApi.groups).toHaveLength(0);
+  expect(openApi.streams).toHaveLength(1);
+  expect(openApi.streams[0]).toMatchObject({
+    conversationKind: "group",
+    conversationId: "cid-1",
+    templateId: DINGTALK_BUILTIN_QA_CARD_TEMPLATE_ID,
+    content: SMOKE_MESSAGE.text,
+  });
   expect(result).toMatchObject({
     ok: true,
-    via: "text",
-    providerMessageId: "group-receipt",
+    via: "card",
+    providerMessageId: openApi.streams[0]!.streamId,
     message: { format: "text" },
   });
   expect(result.message.text).toContain("🤖");
@@ -167,16 +168,92 @@ test("sends the fixed emoji message directly to one user", async () => {
     openApi: openApi.port,
     accessTokenFetch: async () => "token-2",
   });
-  expect(openApi.directs).toEqual([
-    {
-      accessToken: "token-2",
-      robotCode: "robot-1",
-      senderId: "staff-9",
-      message: SMOKE_MESSAGE,
+  expect(openApi.directs).toHaveLength(0);
+  expect(openApi.streams).toHaveLength(1);
+  expect(openApi.streams[0]).toMatchObject({
+    conversationKind: "direct",
+    senderId: "staff-9",
+    templateId: DINGTALK_BUILTIN_QA_CARD_TEMPLATE_ID,
+  });
+  expect(result.providerMessageId).toBe(openApi.streams[0]!.streamId);
+  expect(result.via).toBe("card");
+});
+
+test("surfaces a streaming card creation failure instead of hiding it", async () => {
+  const openApi = fakeOpenApi();
+  const port: DingTalkOpenApiPort = {
+    ...openApi.port,
+    async createStream() {
+      throw new Error("template not registered for this tenant");
     },
-  ]);
-  expect(result.providerMessageId).toBe("direct-receipt");
-  expect(result.via).toBe("text");
+  };
+  await expect(
+    runDingTalkSmoke({
+      connection: {
+        clientId: "app-key",
+        robotCode: "robot-1",
+        streamingCardTemplateId: null,
+        streamingCardContentKey: "content",
+      },
+      clientSecret: "app-secret",
+      target: { kind: "group", conversationId: "cid-1" },
+      openApi: port,
+      accessTokenFetch: async () => "token-3",
+    }),
+  ).rejects.toThrow("template not registered for this tenant");
+  expect(openApi.groups).toHaveLength(0);
+  expect(openApi.directs).toHaveLength(0);
+});
+
+test("surfaces a streaming card finalize failure after creation", async () => {
+  const openApi = fakeOpenApi();
+  const port: DingTalkOpenApiPort = {
+    ...openApi.port,
+    async updateStream() {
+      throw new Error("card finalize rejected by provider");
+    },
+  };
+  await expect(
+    runDingTalkSmoke({
+      connection: {
+        clientId: "app-key",
+        robotCode: "robot-1",
+        streamingCardTemplateId: null,
+        streamingCardContentKey: "content",
+      },
+      clientSecret: "app-secret",
+      target: { kind: "group", conversationId: "cid-1" },
+      openApi: port,
+      accessTokenFetch: async () => "token-4",
+    }),
+  ).rejects.toThrow("card finalize rejected by provider");
+  expect(openApi.streams).toHaveLength(1);
+});
+
+test("redacts credentials from surfaced provider errors", async () => {
+  const openApi = fakeOpenApi();
+  const port: DingTalkOpenApiPort = {
+    ...openApi.port,
+    async createStream() {
+      throw new Error("provider echo app_secret=app-secret Bearer token-5");
+    },
+  };
+  const error = await runDingTalkSmoke({
+    connection: {
+      clientId: "app-key",
+      robotCode: "robot-1",
+      streamingCardTemplateId: null,
+      streamingCardContentKey: "content",
+    },
+    clientSecret: "app-secret",
+    target: { kind: "group", conversationId: "cid-1" },
+    openApi: port,
+    accessTokenFetch: async () => "token-5",
+  }).catch((value: unknown) => value);
+  expect(error).toBeInstanceOf(Error);
+  expect((error as Error).message).toContain("[REDACTED]");
+  expect((error as Error).message).not.toContain("app-secret");
+  expect((error as Error).message).not.toContain("token-5");
 });
 
 test("refuses to run without a stored credential", async () => {

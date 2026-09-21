@@ -4,6 +4,10 @@ import { join } from "node:path";
 import {
   agentCreateSchema,
   channelEventSchema,
+  DINGTALK_BUILTIN_CODING_CARD_TEMPLATE_ID,
+  DINGTALK_BUILTIN_QA_CARD_TEMPLATE_ID,
+  effectiveCodingCardTemplateId,
+  effectiveStreamingCardTemplateId,
   externalConversationKey,
 } from "../src/domain.ts";
 import { resolvePaths } from "../src/config/paths.ts";
@@ -292,5 +296,81 @@ describe("domain boundary", () => {
     expect(externalConversationKey("dingtalk", "conn-1", "cid-1")).toBe(
       "dingtalk\u0000conn-1\u0000cid-1",
     );
+  });
+});
+
+describe("card template resolution", () => {
+  test("falls back to the built-in DingTalk templates for empty or blank config", () => {
+    expect(
+      effectiveStreamingCardTemplateId({
+        provider: "dingtalk",
+        streamingCardTemplateId: null,
+      }),
+    ).toBe(DINGTALK_BUILTIN_QA_CARD_TEMPLATE_ID);
+    expect(
+      effectiveStreamingCardTemplateId({
+        provider: "dingtalk",
+        streamingCardTemplateId: "   ",
+      }),
+    ).toBe(DINGTALK_BUILTIN_QA_CARD_TEMPLATE_ID);
+    expect(
+      effectiveCodingCardTemplateId({
+        provider: "dingtalk",
+        streamingCardTemplateId: null,
+        codingCardTemplateId: null,
+      }),
+    ).toBe(DINGTALK_BUILTIN_CODING_CARD_TEMPLATE_ID);
+  });
+
+  test("prefers configured templates and trims them", () => {
+    expect(
+      effectiveStreamingCardTemplateId({
+        provider: "dingtalk",
+        streamingCardTemplateId: " qa.schema ",
+      }),
+    ).toBe("qa.schema");
+    expect(
+      effectiveCodingCardTemplateId({
+        provider: "dingtalk",
+        streamingCardTemplateId: "qa.schema",
+        codingCardTemplateId: " coding.schema ",
+      }),
+    ).toBe("coding.schema");
+    expect(
+      effectiveCodingCardTemplateId({
+        provider: "dingtalk",
+        streamingCardTemplateId: "qa.schema",
+        codingCardTemplateId: null,
+      }),
+    ).toBe("qa.schema");
+  });
+
+  test("treats blank templates as missing for other providers", () => {
+    expect(
+      effectiveStreamingCardTemplateId({
+        provider: "feishu",
+        streamingCardTemplateId: "  ",
+      }),
+    ).toBe(null);
+    expect(
+      effectiveCodingCardTemplateId({
+        provider: "feishu",
+        streamingCardTemplateId: "cardkit",
+        codingCardTemplateId: " ",
+      }),
+    ).toBe("cardkit");
+    expect(
+      effectiveStreamingCardTemplateId({
+        provider: "feishu",
+        streamingCardTemplateId: " feishu.tpl ",
+      }),
+    ).toBe("feishu.tpl");
+    expect(
+      effectiveCodingCardTemplateId({
+        provider: "feishu",
+        streamingCardTemplateId: null,
+        codingCardTemplateId: null,
+      }),
+    ).toBe(null);
   });
 });

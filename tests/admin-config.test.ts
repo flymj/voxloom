@@ -54,7 +54,7 @@ function fixture(options: {
       smokeRuns.push(input);
       return {
         ok: true,
-        via: "text",
+        via: "card",
         providerMessageId: "smoke-receipt",
         target: input.target,
         message: SMOKE_MESSAGE,

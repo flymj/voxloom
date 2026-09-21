@@ -252,6 +252,35 @@ export interface ChannelConnection {
   reactionEmoji: string | null;
 }
 
+// Built-in DingTalk card templates used when a connection leaves the
+// tenant-configured template fields empty. Tenants can still override both
+// ids per connection; null or whitespace-only means "use the built-in
+// default" for DingTalk and "no template" for every other provider.
+export const DINGTALK_BUILTIN_QA_CARD_TEMPLATE_ID =
+  "e452bd97-26bb-4392-8dd0-deccdecae5ab.schema";
+export const DINGTALK_BUILTIN_CODING_CARD_TEMPLATE_ID =
+  "9a78ab2b-c50c-4462-a823-058f257dfc18.schema";
+
+export function effectiveStreamingCardTemplateId(
+  connection: Pick<ChannelConnection, "provider" | "streamingCardTemplateId">,
+): string | null {
+  const configured = connection.streamingCardTemplateId?.trim() || null;
+  if (connection.provider !== "dingtalk") return configured;
+  return configured || DINGTALK_BUILTIN_QA_CARD_TEMPLATE_ID;
+}
+
+export function effectiveCodingCardTemplateId(
+  connection: Pick<
+    ChannelConnection,
+    "provider" | "streamingCardTemplateId" | "codingCardTemplateId"
+  >,
+): string | null {
+  const configured = connection.codingCardTemplateId?.trim() || null;
+  const streaming = connection.streamingCardTemplateId?.trim() || null;
+  if (connection.provider !== "dingtalk") return configured ?? streaming;
+  return configured || streaming || DINGTALK_BUILTIN_CODING_CARD_TEMPLATE_ID;
+}
+
 export function normalizePzoneBaseUrl(value: string): string {
   const trimmed = value.trim();
   let url: URL;

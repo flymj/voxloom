@@ -1,9 +1,11 @@
 import type { ChannelConnection, OutboundMessage } from "../../domain.ts";
+import { effectiveStreamingCardTemplateId } from "../../domain.ts";
 import { DingTalkOpenApi, type DingTalkOpenApiPort } from "./openapi.ts";
 import {
   fetchDingTalkAccessToken,
   type DingTalkAccessTokenInput,
 } from "./ipv4-transport.ts";
+import { redactSensitiveText } from "../../secrets/credential-store.ts";
 
 // The smoke reply is deliberately fixed: one emoji-only message proves the
 // credential, robot code, and conversation reachability without exposing any
@@ -21,6 +23,10 @@ export type AccessTokenFetch = (
 const defaultAccessTokenFetch: AccessTokenFetch = (input) =>
   fetchDingTalkAccessToken(input);
 
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 export interface DingTalkSmokeInput {
   connection: Pick<
     ChannelConnection,
@@ -36,7 +42,7 @@ export interface DingTalkSmokeInput {
 
 export interface DingTalkSmokeResult {
   ok: true;
-  via: "card" | "text";
+  via: "card";
   providerMessageId: string;
   target: DingTalkSmokeInput["target"];
   message: OutboundMessage;
@@ -44,10 +50,10 @@ export interface DingTalkSmokeResult {
 
 // One-shot connectivity check used by the console: fetch a fresh access
 // token with the stored credential, then proactively deliver the fixed emoji
-// to the chosen conversation or user. Card delivery is preferred because it
-// exercises the same streaming-card path real replies take; plain text via
-// the robot batch endpoints needs a separate DingTalk permission and is the
-// fallback for channels without a configured card template.
+// to the chosen conversation or user through the streaming-card path real
+// replies take. DingTalk ships a built-in template, so the card path always
+// applies; a template rejection surfaces here instead of hiding behind the
+// robot batch text endpoints and their separate permission.
 export async function runDingTalkSmoke(
   input: DingTalkSmokeInput,
 ): Promise<DingTalkSmokeResult> {
@@ -55,13 +61,26 @@ export async function runDingTalkSmoke(
   if (clientSecret === "") throw new Error("DingTalk ClientSecret is unavailable");
   const openApi = input.openApi ?? new DingTalkOpenApi();
   const fetchToken = input.accessTokenFetch ?? defaultAccessTokenFetch;
-  const accessToken = await fetchToken({
-    clientId: input.connection.clientId,
-    clientSecret,
+  const redactedFailure = (error: unknown, secrets: readonly string[]): Error =>
+    new Error(redactSensitiveText(errorText(error), secrets));
+  let accessToken: string;
+  try {
+    accessToken = await fetchToken({
+      clientId: input.connection.clientId,
+      clientSecret,
+    });
+  } catch (error) {
+    throw redactedFailure(error, [clientSecret]);
+  }
+  const templateId = effectiveStreamingCardTemplateId({
+    provider: "dingtalk",
+    streamingCardTemplateId: input.connection.streamingCardTemplateId,
   });
-  const templateId = input.connection.streamingCardTemplateId;
-  if (templateId !== null && templateId !== undefined && templateId.trim() !== "") {
-    const streamId = `smoke-${crypto.randomUUID()}`;
+  if (templateId === null) {
+    throw new Error("DingTalk smoke has no streaming card template to use");
+  }
+  const streamId = `smoke-${crypto.randomUUID()}`;
+  try {
     await openApi.createStream({
       accessToken,
       robotCode: input.connection.robotCode,
@@ -88,32 +107,13 @@ export async function runDingTalkSmoke(
       error: false,
       generationMeta: "",
     });
-    return {
-      ok: true,
-      via: "card",
-      providerMessageId: streamId,
-      target: input.target,
-      message: SMOKE_MESSAGE,
-    };
+  } catch (error) {
+    throw redactedFailure(error, [clientSecret, accessToken]);
   }
-  const providerMessageId =
-    input.target.kind === "group"
-      ? await openApi.sendGroup({
-          accessToken,
-          robotCode: input.connection.robotCode,
-          conversationId: input.target.conversationId,
-          message: SMOKE_MESSAGE,
-        })
-      : await openApi.sendDirect({
-          accessToken,
-          robotCode: input.connection.robotCode,
-          senderId: input.target.userId,
-          message: SMOKE_MESSAGE,
-        });
   return {
     ok: true,
-    via: "text",
-    providerMessageId,
+    via: "card",
+    providerMessageId: streamId,
     target: input.target,
     message: SMOKE_MESSAGE,
   };

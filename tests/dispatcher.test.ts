@@ -1,6 +1,10 @@
 import { expect, test } from "bun:test";
 
 import { Dispatcher, conversationSessionScopeId } from "../src/dispatch/dispatcher.ts";
+import {
+  DINGTALK_BUILTIN_CODING_CARD_TEMPLATE_ID,
+  DINGTALK_BUILTIN_QA_CARD_TEMPLATE_ID,
+} from "../src/domain.ts";
 import { CodingTaskScheduler } from "../src/coding/task-scheduler.ts";
 import { CodingNotificationScheduler } from "../src/coding/notification-service.ts";
 import { CodingTaskService } from "../src/coding/task-service.ts";
@@ -608,8 +612,7 @@ test("foreground coding degrades to proactive delivery when streaming is unavail
       codingExecutionMode: "foreground",
     },
   );
-  fixture.clearStreamingTemplate();
-  fixture.clearCodingTemplate();
+  fixture.channel.streamingMessageCapability = false;
   fixture.runtime.intentPreview = {
     selectedCapability: "coding",
     intent: "change",
@@ -2157,8 +2160,149 @@ test("duplicate callbacks create one Runtime submission and one logical card", a
   expect(fixture.channel.updates.filter((update) => update.final)).toHaveLength(1);
 });
 
-test("rejects a missing streaming-card configuration before Runtime", async () => {
+test("falls back to the built-in DingTalk card template when none is configured", async () => {
   const fixture = makeDispatchFixture();
+  fixture.bind("group-a", "Agent", "Instruction");
+  fixture.clearStreamingTemplate();
+  fixture.acceptMention("group-a", "event-a", "question");
+  const dispatcher = new Dispatcher(fixture.dependencies);
+
+  await dispatcher.tick(1_000);
+
+  expect(fixture.runtime.calls).toHaveLength(1);
+  expect(fixture.channel.starts).toHaveLength(1);
+  expect(fixture.channel.starts[0]?.templateId).toBe(
+    DINGTALK_BUILTIN_QA_CARD_TEMPLATE_ID,
+  );
+});
+
+test("direct conversations fall back to the built-in DingTalk card template", async () => {
+  const fixture = makeDispatchFixture();
+  fixture.bind("direct-a", "Agent", "Instruction", {
+    conversationKind: "direct",
+  });
+  fixture.clearStreamingTemplate();
+  fixture.acceptDirect("direct-a", "event-a", "直接问问题");
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  expect(fixture.runtime.calls).toHaveLength(1);
+  expect(fixture.channel.starts).toHaveLength(1);
+  expect(fixture.channel.starts[0]?.templateId).toBe(
+    DINGTALK_BUILTIN_QA_CARD_TEMPLATE_ID,
+  );
+});
+
+test("terminal failure recovery streams through the built-in DingTalk template", async () => {
+  const fixture = makeDispatchFixture();
+  fixture.bind("group-a", "Teammate", "Help and build", {
+    capabilityPacks: ["assistant"],
+  });
+  fixture.clearStreamingTemplate();
+  fixture.runtime.intentFailuresRemaining = 1;
+  const inboxId = fixture.acceptMention("group-a", "event-terminal", "继续");
+
+  await new Dispatcher({ ...fixture.dependencies, maxAttempts: 1 }).tick(1_000);
+
+  expect(fixture.channel.starts).toHaveLength(1);
+  expect(fixture.channel.starts[0]?.templateId).toBe(
+    DINGTALK_BUILTIN_QA_CARD_TEMPLATE_ID,
+  );
+  expect(fixture.registry.getInbox(inboxId)).toMatchObject({
+    status: "completed",
+  });
+});
+
+test("terminal failure recovery falls back to plain text for feishu without a template", async () => {
+  const fixture = makeDispatchFixture({ provider: "feishu" });
+  fixture.bind("group-a", "Teammate", "Help and build", {
+    capabilityPacks: ["assistant"],
+  });
+  fixture.clearStreamingTemplate();
+  fixture.runtime.intentFailuresRemaining = 1;
+  const inboxId = fixture.acceptMention(
+    "group-a",
+    "event-terminal-feishu",
+    "继续",
+  );
+
+  await new Dispatcher({ ...fixture.dependencies, maxAttempts: 1 }).tick(1_000);
+
+  expect(fixture.channel.starts).toHaveLength(0);
+  expect(fixture.channel.updates).toHaveLength(0);
+  expect(fixture.registry.getInbox(inboxId)).toMatchObject({
+    status: "completed",
+  });
+});
+
+test("foreground coding falls back to the built-in coding card template", async () => {
+  const fixture = makeDispatchFixture();
+  fixture.bind(
+    "group-a",
+    "Builder",
+    "Build and verify",
+    {
+      capabilityPacks: ["coding"],
+      codingWorkspace: true,
+      codingExecutionMode: "foreground",
+    },
+  );
+  fixture.clearStreamingTemplate();
+  fixture.clearCodingTemplate();
+  fixture.runtime.intentPreview = {
+    selectedCapability: "coding",
+    intent: "change",
+    workflow: "implementation",
+    confidence: 0.99,
+    requiresWrite: true,
+  };
+  fixture.acceptMention("group-a", "event-builtin-coding", "请修复问题");
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  expect(fixture.channel.starts).toHaveLength(1);
+  expect(fixture.channel.starts[0]?.templateId).toBe(
+    DINGTALK_BUILTIN_CODING_CARD_TEMPLATE_ID,
+  );
+});
+
+test("foreground coding degrades for providers without a built-in coding template", async () => {
+  const fixture = makeDispatchFixture({ provider: "feishu" });
+  const installation = fixture.bind(
+    "group-a",
+    "Builder",
+    "Build and verify",
+    {
+      capabilityPacks: ["coding"],
+      codingWorkspace: true,
+      codingExecutionMode: "foreground",
+    },
+  );
+  fixture.clearStreamingTemplate();
+  fixture.clearCodingTemplate();
+  fixture.runtime.intentPreview = {
+    selectedCapability: "coding",
+    intent: "change",
+    workflow: "implementation",
+    confidence: 0.99,
+    requiresWrite: true,
+  };
+  fixture.acceptMention("group-a", "event-feishu-coding", "请修复问题");
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  const task = fixture.workspaceManager.open(installation).listCodingTasks()[0]!;
+  expect(fixture.codingExecutor.calls).toHaveLength(0);
+  expect(fixture.channel.starts).toHaveLength(0);
+  expect(fixture.channel.sent[0]?.message.text).toContain("不支持前台流式执行");
+  expect(task).toMatchObject({
+    completionDelivery: "proactive_required",
+    status: "queued",
+  });
+});
+
+test("keeps the streaming setup hint for providers without a built-in template", async () => {
+  const fixture = makeDispatchFixture({ provider: "feishu" });
   fixture.bind("group-a", "Agent", "Instruction");
   fixture.clearStreamingTemplate();
   fixture.acceptMention("group-a", "event-a", "question");

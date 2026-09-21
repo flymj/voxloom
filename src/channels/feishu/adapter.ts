@@ -209,7 +209,8 @@ export class FeishuAdapter implements ChannelAdapter {
 
   capabilities(connectionId: string): ChannelCapabilities {
     const connection = this.#connections.get(connectionId)?.connection;
-    const templateId = connection?.streamingCardTemplateId ?? "feishu-inline-v1";
+    const templateId =
+      connection?.streamingCardTemplateId?.trim() || "feishu-inline-v1";
     return {
       reaction: (connection?.reactionEmoji?.trim() ?? "") !== "",
       streamingMessage: true,
@@ -321,13 +322,15 @@ export class FeishuAdapter implements ChannelAdapter {
 
   async startStream(input: StreamStart): Promise<void> {
     const state = this.#activeState(input.target.connectionId);
-    if (state.connection.streamingCardTemplateId === null) {
+    const configuredTemplateId =
+      state.connection.streamingCardTemplateId?.trim() || null;
+    if (configuredTemplateId === null) {
       throw new Error(
         `Feishu connection ${input.target.connectionId} has no streaming card template`,
       );
     }
     if (
-      input.templateId !== state.connection.streamingCardTemplateId ||
+      input.templateId !== configuredTemplateId ||
       input.contentKey !== state.connection.streamingCardContentKey
     ) {
       throw new Error(

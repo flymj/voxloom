@@ -12,6 +12,7 @@ import {
   type StreamUpdate,
 } from "../channels/contracts.ts";
 import type { OutboundMessage } from "../domain.ts";
+import { effectiveCodingCardTemplateId } from "../domain.ts";
 import type {
   CodingDeliveryScheduleRecord,
   CodingTaskMessageScheduleRecord,
@@ -921,8 +922,9 @@ async function deliverDurableTaskMessage(input: {
 }): Promise<SendReceipt> {
   const target = messageEffectTarget(input.task, input.delivery.kind);
   const connection = input.registry.getConnection(input.task.connectionId);
-  const codingTemplateId = connection?.codingCardTemplateId ??
-    connection?.streamingCardTemplateId;
+  const codingTemplateId = connection === null
+    ? null
+    : effectiveCodingCardTemplateId(connection);
   const capabilities = input.channels.capabilities?.(input.task.connectionId);
   if (
     input.task.conversationKind === "direct" &&
@@ -1067,8 +1069,9 @@ async function deliverTaskMessage(
 ): Promise<SendReceipt> {
   const target = messageEffectTarget(task, kind);
   const connection = registry.getConnection(task.connectionId);
-  const codingTemplateId = connection?.codingCardTemplateId ??
-    connection?.streamingCardTemplateId;
+  const codingTemplateId = connection === null
+    ? null
+    : effectiveCodingCardTemplateId(connection);
   const capabilities = channels.capabilities?.(task.connectionId);
   if (
     task.conversationKind === "direct" &&

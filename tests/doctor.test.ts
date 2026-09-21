@@ -16,6 +16,7 @@ import { resolvePaths, type VoxLoomPaths } from "../src/config/paths.ts";
 import { AERIE_CODING_RESULT_V1_DIGEST } from "../src/aerie/coding-result-contract.ts";
 import {
   inspectAerieReadiness,
+  inspectCodingProtocolRelease,
   inspectCodingTaskDiagnostics,
   inspectConnectionReadiness,
   inspectIntakeRouting,
@@ -73,6 +74,8 @@ function addConnection(
     connectionId: string;
     clientId?: string;
     robotCode?: string;
+    provider?: "dingtalk" | "feishu";
+    streamingCardTemplateId?: string | null;
   },
 ): void {
   const secretRef = `dingtalk/${input.connectionId}`;
@@ -81,6 +84,7 @@ function addConnection(
     `secret-for-${input.connectionId}`,
   );
   value.registry.createConnection({
+    ...(input.provider === undefined ? {} : { provider: input.provider }),
     connectionId: input.connectionId,
     displayName: input.connectionId,
     clientId: input.clientId ?? `client-${input.connectionId}`,
@@ -88,6 +92,18 @@ function addConnection(
     secretRef,
     secretGeneration: generation,
   });
+  if (input.streamingCardTemplateId === null) {
+    const current = value.registry.getConnection(input.connectionId)!;
+    value.registry.configureConnection(
+      input.connectionId,
+      {
+        defaultAgentId: current.defaultAgentId,
+        streamingCardTemplateId: null,
+        streamingCardContentKey: current.streamingCardContentKey,
+      },
+      current.revision,
+    );
+  }
 }
 
 function processIsAlive(pid: number): boolean {
@@ -244,7 +260,7 @@ test("doctor rejects a configured default Agent that was later disabled", () => 
   }
 });
 
-test("doctor rejects an enabled connection without a streaming card template", () => {
+test("doctor accepts a DingTalk connection that relies on the built-in card template", () => {
   const value = fixture();
   try {
     addConnection(value, { connectionId: "connection-b" });
@@ -254,8 +270,8 @@ test("doctor rejects an enabled connection without a streaming card template", (
       value.credentials,
     );
 
-    expect(report.ok).toBe(false);
-    expect(report.issues).toContain(
+    expect(report.ok).toBe(true);
+    expect(report.issues).not.toContain(
       "streaming card template is not configured for connection connection-b",
     );
     // Reactions now default to the built-in 👀 emoji, so a fresh channel is
@@ -263,6 +279,90 @@ test("doctor rejects an enabled connection without a streaming card template", (
     expect(
       report.issues.some((issue) => issue.includes("reaction")),
     ).toBe(false);
+  } finally {
+    value.registry.close();
+  }
+});
+
+test("coding release readiness treats the built-in DingTalk template as presentation ready", () => {
+  const value = fixture();
+  try {
+    addConnection(value, {
+      connectionId: "connection-d",
+      streamingCardTemplateId: null,
+    });
+    const agent = value.registry.createAgent({
+      displayName: "Coder",
+      modelId: "m",
+    });
+    value.registry.discover({
+      provider: "dingtalk",
+      connectionId: "connection-d",
+      conversationId: "group-d",
+      conversationKind: "group",
+      displayName: "Group D",
+      seenAt: 1,
+    });
+    value.registry.bindGroup("connection-d", "group-d", agent.agentId, null);
+
+    expect(
+      inspectCodingProtocolRelease(value.paths, value.registry)
+        .providerPresentationViolationCount,
+    ).toBe(0);
+  } finally {
+    value.registry.close();
+  }
+});
+
+test("coding release readiness keeps feishu presentation ready without a card template", () => {
+  const value = fixture();
+  try {
+    addConnection(value, {
+      connectionId: "connection-e",
+      provider: "feishu",
+      streamingCardTemplateId: null,
+    });
+    const agent = value.registry.createAgent({
+      displayName: "Coder",
+      modelId: "m",
+    });
+    value.registry.discover({
+      provider: "feishu",
+      connectionId: "connection-e",
+      conversationId: "group-e",
+      conversationKind: "group",
+      displayName: "Group E",
+      seenAt: 1,
+    });
+    value.registry.bindGroup("connection-e", "group-e", agent.agentId, null);
+
+    expect(
+      inspectCodingProtocolRelease(value.paths, value.registry)
+        .providerPresentationViolationCount,
+    ).toBe(0);
+  } finally {
+    value.registry.close();
+  }
+});
+
+test("doctor rejects a non-DingTalk connection without a streaming card template", () => {
+  const value = fixture();
+  try {
+    addConnection(value, {
+      connectionId: "connection-c",
+      provider: "feishu",
+      streamingCardTemplateId: null,
+    });
+
+    const report = inspectConnectionReadiness(
+      value.registry,
+      value.credentials,
+    );
+
+    expect(report.ok).toBe(false);
+    expect(report.issues).toContain(
+      "streaming card template is not configured for connection connection-c",
+    );
   } finally {
     value.registry.close();
   }

@@ -26,6 +26,10 @@ import type {
 import type { FinalizedPresentation } from "../contracts.ts";
 import { ChannelSendError } from "../contracts.ts";
 import type { ChannelConnection, OutboundMessage } from "../../domain.ts";
+import {
+  effectiveCodingCardTemplateId,
+  effectiveStreamingCardTemplateId,
+} from "../../domain.ts";
 import type { CredentialStore } from "../../secrets/credential-store.ts";
 import {
   installRedactingConsole,
@@ -584,8 +588,9 @@ export class DingTalkAdapter implements ChannelAdapter {
 
   capabilities(connectionId: string): ChannelCapabilities {
     const connection = this.#connections.get(connectionId)?.connection;
-    const templateId = connection?.codingCardTemplateId ??
-      connection?.streamingCardTemplateId ?? null;
+    const templateId = connection === undefined
+      ? null
+      : effectiveCodingCardTemplateId(connection);
     return {
       reaction: (connection?.reactionEmoji?.trim() ?? "") !== "",
       streamingMessage: true,
@@ -637,8 +642,8 @@ export class DingTalkAdapter implements ChannelAdapter {
   async startStream(input: StreamStart): Promise<void> {
     const state = this.#activeState(input.target.connectionId);
     const allowedTemplateIds = new Set([
-      state.connection.streamingCardTemplateId,
-      state.connection.codingCardTemplateId,
+      effectiveStreamingCardTemplateId(state.connection),
+      effectiveCodingCardTemplateId(state.connection),
     ].filter((templateId): templateId is string => typeof templateId === "string"));
     if (allowedTemplateIds.size === 0) {
       throw new Error(
@@ -803,9 +808,8 @@ export class DingTalkAdapter implements ChannelAdapter {
   async sendFinalized(input: FinalizedSend): Promise<SendReceipt> {
     const state = this.#activeState(input.target.connectionId);
     const templateId = input.presentation.kind === "result_card"
-      ? state.connection.codingCardTemplateId ??
-        state.connection.streamingCardTemplateId
-      : state.connection.streamingCardTemplateId;
+      ? effectiveCodingCardTemplateId(state.connection)
+      : effectiveStreamingCardTemplateId(state.connection);
     const preferText =
       templateId === null ||
       !this.#finalizedCardsEnabled;

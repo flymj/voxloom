@@ -29,7 +29,11 @@ import type {
 } from "./channels/contracts.ts";
 import { resolvePaths, type VoxLoomPaths } from "./config/paths.ts";
 import { Dispatcher, conversationSessionScopeId } from "./dispatch/dispatcher.ts";
-import { channelConnectionIdentity, type OutboundMessage } from "./domain.ts";
+import {
+  channelConnectionIdentity,
+  effectiveStreamingCardTemplateId,
+  type OutboundMessage,
+} from "./domain.ts";
 import type { DomainEventEnvelope } from "./events/domain-event.ts";
 import { CodingTaskService } from "./coding/task-service.ts";
 import { canonicalDigest } from "./coding/canonical-digest.ts";
@@ -488,7 +492,7 @@ export function inspectCodingProtocolRelease(
           (installation.provider === "feishu" ||
             installation.provider === "pzone" ||
             installation.provider === "chat" ||
-            (connection.streamingCardTemplateId?.trim() ?? "") !== "");
+            effectiveStreamingCardTemplateId(connection) !== null);
         if (!presentationReady) providerPresentationViolationCount += 1;
       }
       const workspacePaths = resolveWorkspacePaths(
@@ -819,7 +823,10 @@ function collectConnectionReadiness(
         );
       }
     }
-    if (connection.provider !== "pzone" && connection.streamingCardTemplateId === null) {
+    if (
+      connection.provider !== "pzone" &&
+      effectiveStreamingCardTemplateId(connection) === null
+    ) {
       issues.push(
         `streaming card template is not configured for connection ${connection.connectionId}`,
       );
