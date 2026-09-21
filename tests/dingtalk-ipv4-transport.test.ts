@@ -55,7 +55,7 @@ test("fetches an access token through the transport", async () => {
   const token = await fetchDingTalkAccessToken(
     { clientId: "app-key", clientSecret: "app-secret" },
     async (url, init) => {
-      seen.push({ url, body: init.body });
+      seen.push({ url, body: init.body.toString() });
       return {
         status: 200,
         text: async () => JSON.stringify({ accessToken: "token-1" }),

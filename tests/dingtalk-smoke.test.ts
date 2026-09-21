@@ -46,6 +46,10 @@ function fakeOpenApi(): {
     async sendFinalizedCard(input) {
       return input.responseId;
     },
+    async uploadMedia() {
+      return "media-id";
+    },
+    async updateCardParams() {},
   };
   return { port, groups, directs, streams, updates };
 }

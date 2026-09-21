@@ -5,6 +5,9 @@ import {
   type DWClientDownStream,
 } from "dingtalk-stream";
 import { createHash } from "node:crypto";
+import { readFile, realpath, stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, delimiter, join, resolve, sep } from "node:path";
 import { InboundMediaError } from "../../media/inbound-media-error.ts";
 
 import type {
@@ -20,6 +23,7 @@ import type {
   StreamStart,
   StreamUpdate,
 } from "../contracts.ts";
+import type { FinalizedPresentation } from "../contracts.ts";
 import { ChannelSendError } from "../contracts.ts";
 import type { ChannelConnection, OutboundMessage } from "../../domain.ts";
 import type { CredentialStore } from "../../secrets/credential-store.ts";
@@ -30,6 +34,7 @@ import {
 import {
   DingTalkOpenApi,
   DingTalkDeliveryError,
+  loopArrayParam,
   type DingTalkOpenApiPort,
 } from "./openapi.ts";
 import {
@@ -40,6 +45,11 @@ import {
   fetchDingTalkMessageFile,
   type MessageFileFetcher,
 } from "./media.ts";
+import {
+  DINGTALK_MEDIA_MAX_BYTES,
+  dingTalkImageContentType,
+  sanitizeMediaFilename,
+} from "./media-upload.ts";
 import { normalizeDingTalkCallback } from "./payload.ts";
 import { normalizeDingTalkFeedback } from "./payload.ts";
 
@@ -97,6 +107,13 @@ export interface DingTalkAdapterOptions {
   onHealth?: HealthSink;
   /** Enable only after the configured template has been published and verified. */
   finalizedCardsEnabled?: boolean;
+  // Local markdown image references are only read and uploaded while their
+  // realpath stays inside one of these roots; every other reference stays
+  // inline so policy rejections and upload failures remain visible to the
+  // reader. Defaults to VOXLOOM_DINGTALK_MEDIA_ROOTS (path-delimiter
+  // separated); without it local uploads are disabled.
+  localMediaRoots?: readonly string[];
+  mediaMaxBytes?: number;
 }
 
 interface ConnectionState {
@@ -108,6 +125,17 @@ interface ConnectionState {
 interface CachedToken {
   value: string;
   expiresAt: number;
+}
+
+interface CachedMediaId {
+  value: string;
+  expiresAt: number;
+}
+
+interface StreamMediaState {
+  attachments: string[];
+  publishedSignature: string;
+  updatedAt: number;
 }
 
 function defaultClientFactory(
@@ -129,6 +157,251 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+const MARKDOWN_FENCE_PATTERN = /^ {0,3}(?:```|~~~)/;
+
+export interface MarkdownImageReference {
+  match: string;
+  url: string;
+}
+
+export interface ExtractedMarkdownImages {
+  text: string;
+  urls: string[];
+  references: readonly MarkdownImageReference[];
+  textWithRestored(failedUrls: readonly string[]): string;
+}
+
+type LineSegment =
+  | { kind: "literal"; text: string }
+  | { kind: "image"; match: string; url: string; local: boolean };
+
+function skipTitle(line: string, start: number): number {
+  const quote = line[start];
+  let i = start + 1;
+  while (i < line.length) {
+    const ch = line[i];
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === quote) {
+      i += 1;
+      while (i < line.length && (line[i] === " " || line[i] === "\t")) i += 1;
+      return i;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function parseImageAt(
+  line: string,
+  start: number,
+): { match: string; url: string; end: number } | null {
+  let i = start + 2;
+  while (i < line.length && line[i] !== "]") {
+    if (line[i] === "\\") i += 1;
+    i += 1;
+  }
+  if (i >= line.length || line[i + 1] !== "(") return null;
+  i += 2;
+  while (i < line.length && (line[i] === " " || line[i] === "\t")) i += 1;
+  let url = "";
+  if (line[i] === "<") {
+    const close = line.indexOf(">", i + 1);
+    if (close === -1) return null;
+    url = line.slice(i + 1, close);
+    i = close + 1;
+    while (i < line.length && (line[i] === " " || line[i] === "\t")) i += 1;
+    if (line[i] === "\"" || line[i] === "'") {
+      const titleEnd = skipTitle(line, i);
+      if (titleEnd === -1) return null;
+      i = titleEnd;
+    }
+  } else {
+    let depth = 0;
+    let dest = "";
+    let closed = false;
+    while (i < line.length) {
+      const ch = line[i];
+      if (ch === undefined) return null;
+      if (ch === "\\") {
+        const escaped = line[i + 1];
+        if (escaped === undefined) return null;
+        dest += escaped;
+        i += 2;
+        continue;
+      }
+      if (ch === "(") {
+        depth += 1;
+        dest += ch;
+        i += 1;
+        continue;
+      }
+      if (ch === ")") {
+        if (depth === 0) {
+          closed = true;
+          break;
+        }
+        depth -= 1;
+        dest += ch;
+        i += 1;
+        continue;
+      }
+      if (
+        (ch === "\"" || ch === "'") &&
+        dest.trim() !== "" &&
+        /\s$/.test(dest)
+      ) {
+        const titleEnd = skipTitle(line, i);
+        if (titleEnd === -1) return null;
+        i = titleEnd;
+        closed = true;
+        break;
+      }
+      dest += ch;
+      i += 1;
+    }
+    if (!closed) return null;
+    url = dest.trim();
+  }
+  if (line[i] !== ")") return null;
+  return { match: line.slice(start, i + 1), url, end: i + 1 };
+}
+
+function isLocalImageReference(url: string): boolean {
+  // Scheme-less and single-slash paths are local. Anything with a scheme
+  // (including Windows drive letters like C:\) counts as remote; VoxLoom
+  // only deploys on macOS/Linux today.
+  if (url === "" || url.startsWith("//")) return false;
+  return /^([a-z][a-z0-9+.-]*):/i.exec(url) === null;
+}
+
+function scanLineImages(line: string): LineSegment[] {
+  const segments: LineSegment[] = [];
+  let literal = "";
+  const flush = () => {
+    if (literal !== "") {
+      segments.push({ kind: "literal", text: literal });
+      literal = "";
+    }
+  };
+  let i = 0;
+  while (i < line.length) {
+    const ch = line[i];
+    if (ch === undefined) break;
+    if (ch === "`") {
+      let run = 0;
+      while (line[i + run] === "`") run += 1;
+      const closer = line.indexOf("`".repeat(run), i + run);
+      if (closer === -1) {
+        literal += line.slice(i);
+        break;
+      }
+      literal += line.slice(i, closer + run);
+      i = closer + run;
+      continue;
+    }
+    if (ch === "\\") {
+      literal += line.slice(i, i + 2);
+      i += 2;
+      continue;
+    }
+    if (ch === "!") {
+      const parsed = parseImageAt(line, i);
+      if (parsed !== null) {
+        flush();
+        const url = parsed.url.trim();
+        segments.push({
+          kind: "image",
+          match: parsed.match,
+          url,
+          local: isLocalImageReference(url),
+        });
+        i = parsed.end;
+        continue;
+      }
+    }
+    literal += ch;
+    i += 1;
+  }
+  flush();
+  return segments;
+}
+
+// DingTalk's markdown component cannot render local or intranet image paths,
+// so those references are lifted out of the text and delivered as uploaded
+// card media instead. Code fences, inline code spans and escaped literals are
+// left untouched: quoted markdown examples must survive verbatim.
+export function extractLocalMarkdownImages(
+  content: string,
+): ExtractedMarkdownImages {
+  const rendered: LineSegment[][] = [];
+  const references: MarkdownImageReference[] = [];
+  let fenced = false;
+  for (const line of content.split("\n")) {
+    if (MARKDOWN_FENCE_PATTERN.test(line)) {
+      fenced = !fenced;
+      rendered.push([{ kind: "literal", text: line }]);
+      continue;
+    }
+    if (fenced) {
+      rendered.push([{ kind: "literal", text: line }]);
+      continue;
+    }
+    const segments = scanLineImages(line);
+    for (const segment of segments) {
+      if (segment.kind === "image" && segment.local) {
+        references.push({ match: segment.match, url: segment.url });
+      }
+    }
+    rendered.push(segments);
+  }
+  const render = (failed: ReadonlySet<string>) => rendered
+    .map((segments) => segments
+      .map((segment) => segment.kind === "literal"
+        ? segment.text
+        : segment.local && !failed.has(segment.url)
+        ? ""
+        : segment.match)
+      .join(""))
+    .join("\n");
+  return {
+    text: render(new Set()),
+    urls: references.map((reference) => reference.url),
+    references,
+    textWithRestored: (failedUrls) => render(new Set(failedUrls)),
+  };
+}
+
+const STREAM_MEDIA_TTL_MS = 6 * 60 * 60 * 1_000;
+const MEDIA_ID_CACHE_MS = STREAM_MEDIA_TTL_MS;
+const MEDIA_ID_CACHE_LIMIT = 256;
+const STREAM_MEDIA_LIMIT = 128;
+const MAX_CARD_IMAGES = 8;
+const UPLOAD_CONCURRENCY = 4;
+
+// Local card image uploads stay disabled until the daemon operator opts in
+// with VOXLOOM_DINGTALK_MEDIA_ROOTS (path-delimiter separated): the default
+// must never expose the whole working tree to card-rendered uploads.
+export function defaultDingTalkLocalMediaRoots(): string[] {
+  const configured = (process.env.VOXLOOM_DINGTALK_MEDIA_ROOTS ?? "").trim();
+  if (configured === "") return [];
+  return configured
+    .split(delimiter)
+    .filter((root) => root.trim() !== "")
+    .map(expandLocalPath);
+}
+
+function expandLocalPath(value: string): string {
+  const expanded = value.startsWith("~/") ? join(homedir(), value.slice(2)) : value;
+  return resolve(expanded);
+}
+
+function streamMediaSignature(attachments: readonly string[]): string {
+  return JSON.stringify(attachments);
+}
+
 export class DingTalkAdapter implements ChannelAdapter {
   readonly #credentials: Pick<CredentialStore, "getDingTalkSecret">;
   readonly #acceptInbound: AcceptInbound;
@@ -138,6 +411,11 @@ export class DingTalkAdapter implements ChannelAdapter {
   readonly #accessTokenFetcher: AccessTokenFetcher;
   readonly #messageFileFetcher: MessageFileFetcher;
   readonly #now: () => number;
+  readonly #mediaIds = new Map<string, CachedMediaId>();
+  readonly #streamMedia = new Map<string, StreamMediaState>();
+  readonly #streamQueues = new Map<string, Promise<unknown>>();
+  readonly #localMediaRoots: readonly string[];
+  readonly #mediaMaxBytes: number;
   readonly #onHealth: HealthSink | undefined;
   readonly #finalizedCardsEnabled: boolean;
   readonly #connections = new Map<string, ConnectionState>();
@@ -158,6 +436,10 @@ export class DingTalkAdapter implements ChannelAdapter {
     this.#now = options.now ?? Date.now;
     this.#onHealth = options.onHealth;
     this.#finalizedCardsEnabled = options.finalizedCardsEnabled ?? false;
+    this.#localMediaRoots = options.localMediaRoots !== undefined
+      ? options.localMediaRoots.map(expandLocalPath)
+      : defaultDingTalkLocalMediaRoots();
+    this.#mediaMaxBytes = options.mediaMaxBytes ?? DINGTALK_MEDIA_MAX_BYTES;
   }
 
   async connect(connection: ChannelConnection): Promise<void> {
@@ -242,6 +524,18 @@ export class DingTalkAdapter implements ChannelAdapter {
     if (state !== undefined) state.client.disconnect();
     this.#connections.delete(connectionId);
     this.#tokens.delete(connectionId);
+    // In-flight stream tasks are not cancelled here; their next generation
+    // check fails them instead of letting them write to a stale connection.
+    const prefix = `${connectionId}\0`;
+    for (const key of this.#mediaIds.keys()) {
+      if (key.startsWith(prefix)) this.#mediaIds.delete(key);
+    }
+    for (const key of this.#streamMedia.keys()) {
+      if (key.startsWith(prefix)) this.#streamMedia.delete(key);
+    }
+    for (const key of this.#streamQueues.keys()) {
+      if (key.startsWith(prefix)) this.#streamQueues.delete(key);
+    }
     this.#setHealth(connectionId, "stopped", "");
   }
 
@@ -360,34 +654,116 @@ export class DingTalkAdapter implements ChannelAdapter {
       );
     }
     const accessToken = await this.#accessToken(input.target.connectionId, state);
-    try {
-      await this.#openApi.createStream({
+    const streamKey = `${input.target.connectionId}\0${input.streamId}`;
+    await this.#withStreamLock(streamKey, async () => {
+      this.#assertSameConnection(input.target.connectionId, state);
+      const prepared = await this.#prepareMediaContent(
+        input.target.connectionId,
+        state,
         accessToken,
-        robotCode: state.connection.robotCode,
-        conversationId: input.target.conversationId,
-        conversationKind: input.target.conversationKind,
-        senderId: input.target.senderId,
-        streamId: input.streamId,
-        templateId: input.templateId,
-        contentKey: input.contentKey,
-        content: input.content,
-        title: input.title,
-        feedbackEnabled: input.feedbackEnabled,
-        generationMeta: input.generationMeta ?? "",
-      });
-    } catch (error) {
-      throw new Error(this.#redactError(error, state, [accessToken]));
-    }
+        input.content,
+        MAX_CARD_IMAGES - (input.attachments?.length ?? 0),
+      );
+      this.#assertSameConnection(input.target.connectionId, state);
+      const attachments = Array.from(new Set([
+        ...(input.attachments ?? []),
+        ...prepared.mediaIds,
+      ]));
+      try {
+        await this.#openApi.createStream({
+          accessToken,
+          robotCode: state.connection.robotCode,
+          conversationId: input.target.conversationId,
+          conversationKind: input.target.conversationKind,
+          senderId: input.target.senderId,
+          streamId: input.streamId,
+          templateId: input.templateId,
+          contentKey: input.contentKey,
+          content: prepared.text,
+          title: input.title,
+          feedbackEnabled: input.feedbackEnabled,
+          generationMeta: input.generationMeta ?? "",
+          attachments,
+        });
+      } catch (error) {
+        throw new Error(this.#redactError(error, state, [accessToken]));
+      }
+      this.#rememberStreamMedia(
+        streamKey,
+        attachments,
+        streamMediaSignature(attachments),
+      );
+    });
   }
 
   async updateStream(input: StreamUpdate): Promise<void> {
     const state = this.#activeState(input.connectionId);
     const accessToken = await this.#accessToken(input.connectionId, state);
-    try {
-      await this.#openApi.updateStream({ accessToken, ...input });
-    } catch (error) {
-      throw new Error(this.#redactError(error, state, [accessToken]));
-    }
+    const streamKey = `${input.connectionId}\0${input.streamId}`;
+    await this.#withStreamLock(streamKey, async () => {
+      this.#assertSameConnection(input.connectionId, state);
+      let previous = this.#streamMedia.get(streamKey);
+      if (
+        previous !== undefined &&
+        this.#now() - previous.updatedAt > STREAM_MEDIA_TTL_MS
+      ) {
+        previous = undefined;
+      }
+      const prepared = await this.#prepareMediaContent(
+        input.connectionId,
+        state,
+        accessToken,
+        input.content,
+        MAX_CARD_IMAGES -
+          (previous?.attachments.length ?? 0) -
+          (input.attachments?.length ?? 0),
+      );
+      this.#assertSameConnection(input.connectionId, state);
+      const attachments = Array.from(new Set([
+        ...(previous?.attachments ?? []),
+        ...(input.attachments ?? []),
+        ...prepared.mediaIds,
+      ]));
+      try {
+        await this.#openApi.updateStream({
+          accessToken,
+          ...input,
+          content: prepared.text,
+          attachments,
+        });
+      } catch (error) {
+        throw new Error(this.#redactError(error, state, [accessToken]));
+      }
+      // The remote update above already landed; failing here is transient
+      // semantics only, and a caller retry may repeat the same update.
+      this.#assertSameConnection(input.connectionId, state);
+      if (input.final) {
+        this.#streamMedia.delete(streamKey);
+        return;
+      }
+      // The streaming endpoint only carries the markdown key; publish the
+      // loop array separately so images appear before finalization, but only
+      // when the attachment set actually changed.
+      const signature = streamMediaSignature(attachments);
+      let published = previous?.publishedSignature ?? "";
+      if (attachments.length > 0 && signature !== published) {
+        try {
+          await this.#openApi.updateCardParams({
+            accessToken,
+            outTrackId: input.streamId,
+            cardParamMap: loopArrayParam(attachments),
+          });
+          published = signature;
+        } catch (error) {
+          console.warn(JSON.stringify({
+            event: "dingtalk_card_image_refresh_skipped",
+            connectionId: input.connectionId,
+            reason: this.#redactError(error, state, [accessToken]),
+          }));
+        }
+      }
+      this.#rememberStreamMedia(streamKey, attachments, published);
+    });
   }
 
   async send(target: MessageTarget, message: OutboundMessage): Promise<SendReceipt> {
@@ -434,6 +810,8 @@ export class DingTalkAdapter implements ChannelAdapter {
       templateId === null ||
       !this.#finalizedCardsEnabled;
     if (preferText) {
+      // The text fallback has no card media surface; keep the original body
+      // (including image references) and skip uploads entirely.
       const message = input.presentation.kind === "text"
         ? { format: input.presentation.format, text: input.presentation.text }
         : {
@@ -454,6 +832,12 @@ export class DingTalkAdapter implements ChannelAdapter {
       throw new ChannelSendError("permanent", "DingTalk card template is not configured");
     }
     const accessToken = await this.#accessToken(input.target.connectionId, state);
+    const presentation = await this.#withUploadedAttachments(
+      input.target.connectionId,
+      state,
+      accessToken,
+      input.presentation,
+    );
     try {
       const providerMessageId = await this.#openApi.sendFinalizedCard({
         accessToken,
@@ -464,7 +848,10 @@ export class DingTalkAdapter implements ChannelAdapter {
         responseId: input.idempotencyKey,
         templateId,
         contentKey: state.connection.streamingCardContentKey,
-        presentation: input.presentation,
+        presentation,
+        attachments: presentation.kind === "result_card"
+          ? presentation.attachments ?? []
+          : [],
       });
       return { providerMessageId, mode: "proactive" };
     } catch (error) {
@@ -514,6 +901,223 @@ export class DingTalkAdapter implements ChannelAdapter {
       expiresAt: this.#now() + TOKEN_CACHE_MS,
     });
     return value;
+  }
+
+  async #withUploadedAttachments(
+    connectionId: string,
+    state: ConnectionState,
+    accessToken: string,
+    presentation: FinalizedPresentation,
+  ): Promise<FinalizedPresentation> {
+    if (presentation.kind !== "result_card") return presentation;
+    const prepared = await this.#prepareMediaContent(
+      connectionId,
+      state,
+      accessToken,
+      presentation.body,
+      MAX_CARD_IMAGES - (presentation.attachments?.length ?? 0),
+    );
+    return {
+      ...presentation,
+      body: prepared.text,
+      attachments: Array.from(new Set([
+        ...(presentation.attachments ?? []),
+        ...prepared.mediaIds,
+      ])),
+    };
+  }
+
+  async #prepareMediaContent(
+    connectionId: string,
+    state: ConnectionState,
+    accessToken: string,
+    content: string,
+    budget: number = MAX_CARD_IMAGES,
+  ): Promise<{ text: string; mediaIds: string[] }> {
+    const extracted = extractLocalMarkdownImages(content);
+    if (extracted.urls.length === 0) {
+      return { text: extracted.text, mediaIds: [] };
+    }
+    const allowed = Math.max(0, Math.min(budget, MAX_CARD_IMAGES));
+    const overflow = extracted.urls.slice(allowed);
+    if (overflow.length > 0) {
+      console.warn(JSON.stringify({
+        event: "dingtalk_card_image_limit_exceeded",
+        connectionId,
+        dropped: overflow.length,
+      }));
+    }
+    const resolved = await this.#resolveAttachments(
+      connectionId,
+      state,
+      accessToken,
+      extracted.urls.slice(0, allowed),
+    );
+    return {
+      text: extracted.textWithRestored([...resolved.failed, ...overflow]),
+      mediaIds: resolved.mediaIds,
+    };
+  }
+
+  // Resolved per upload on purpose: a root that appears later must become
+  // usable without a restart, and an unreadable root must never be cached as
+  // an allow-list entry.
+  async #allowedRoots(): Promise<string[]> {
+    const resolved: string[] = [];
+    for (const root of this.#localMediaRoots) {
+      try {
+        resolved.push(await realpath(root));
+      } catch {
+        continue;
+      }
+    }
+    return resolved;
+  }
+
+  #assertSameConnection(connectionId: string, state: ConnectionState): void {
+    if (this.#connections.get(connectionId) !== state) {
+      throw new ChannelSendError(
+        "transient",
+        `DingTalk connection ${connectionId} changed during a stream operation`,
+      );
+    }
+  }
+
+  #rememberMediaId(key: string, value: string): void {
+    this.#mediaIds.delete(key);
+    this.#mediaIds.set(key, { value, expiresAt: this.#now() + MEDIA_ID_CACHE_MS });
+    while (this.#mediaIds.size > MEDIA_ID_CACHE_LIMIT) {
+      const oldest = this.#mediaIds.keys().next();
+      if (oldest.done === true) break;
+      this.#mediaIds.delete(oldest.value);
+    }
+  }
+
+  #rememberStreamMedia(
+    key: string,
+    attachments: string[],
+    publishedSignature: string,
+  ): void {
+    this.#streamMedia.delete(key);
+    this.#streamMedia.set(key, {
+      attachments,
+      publishedSignature,
+      updatedAt: this.#now(),
+    });
+    while (this.#streamMedia.size > STREAM_MEDIA_LIMIT) {
+      const oldest = this.#streamMedia.keys().next();
+      if (oldest.done === true) break;
+      this.#streamMedia.delete(oldest.value);
+    }
+  }
+
+  async #withStreamLock<T>(key: string, task: () => Promise<T>): Promise<T> {
+    const previous = this.#streamQueues.get(key) ?? Promise.resolve();
+    const gate = previous.then(() => undefined, () => undefined);
+    const run = gate.then(task);
+    const stored = run.then(() => undefined, () => undefined);
+    this.#streamQueues.set(key, stored);
+    stored.then(() => {
+      if (this.#streamQueues.get(key) === stored) this.#streamQueues.delete(key);
+    });
+    return run;
+  }
+
+  async #resolveAttachments(
+    connectionId: string,
+    state: ConnectionState,
+    accessToken: string,
+    urls: readonly string[],
+  ): Promise<{ mediaIds: string[]; failed: string[] }> {
+    const unique = Array.from(new Set(urls));
+    const failed: string[] = [];
+    const bounded = unique.slice(0, MAX_CARD_IMAGES);
+    if (unique.length > bounded.length) {
+      failed.push(...unique.slice(MAX_CARD_IMAGES));
+      console.warn(JSON.stringify({
+        event: "dingtalk_card_image_limit_exceeded",
+        connectionId,
+        dropped: unique.length - bounded.length,
+      }));
+    }
+    const mediaIds: string[] = [];
+    for (let offset = 0; offset < bounded.length; offset += UPLOAD_CONCURRENCY) {
+      const batch = bounded.slice(offset, offset + UPLOAD_CONCURRENCY);
+      const settled = await Promise.all(batch.map(async (url) => {
+        try {
+          const mediaId = await this.#uploadLocalImage(
+            connectionId,
+            state,
+            accessToken,
+            url,
+          );
+          return { url, mediaId } as const;
+        } catch (error) {
+          console.warn(JSON.stringify({
+            event: "dingtalk_media_upload_skipped",
+            connectionId,
+            filename: basename(url),
+            reason: this.#redactError(error, state, [accessToken]),
+          }));
+          return { url, mediaId: null } as const;
+        }
+      }));
+      for (const result of settled) {
+        if (result.mediaId === null) failed.push(result.url);
+        else mediaIds.push(result.mediaId);
+      }
+    }
+    return { mediaIds, failed };
+  }
+
+  async #uploadLocalImage(
+    connectionId: string,
+    state: ConnectionState,
+    accessToken: string,
+    url: string,
+  ): Promise<string> {
+    const absolute = expandLocalPath(url);
+    let real: string;
+    try {
+      real = await realpath(absolute);
+    } catch {
+      throw new Error(`local card image is not readable: ${basename(absolute)}`);
+    }
+    const roots = await this.#allowedRoots();
+    if (!roots.some((root) => real === root || real.startsWith(root + sep))) {
+      throw new Error(
+        `local card image is outside allowed media roots: ${basename(real)}`,
+      );
+    }
+    const filename = sanitizeMediaFilename(basename(real));
+    const contentType = dingTalkImageContentType(filename);
+    if (contentType === null) {
+      throw new Error(`unsupported DingTalk card image type: ${filename}`);
+    }
+    const info = await stat(real);
+    if (!info.isFile()) {
+      throw new Error(`local card image is not a regular file: ${filename}`);
+    }
+    if (info.size > this.#mediaMaxBytes) {
+      throw new Error(`DingTalk card image exceeds ${this.#mediaMaxBytes} bytes`);
+    }
+    const cacheKey = `${connectionId}\0${real}\0${info.size}\0${info.mtimeMs}`;
+    const cached = this.#mediaIds.get(cacheKey);
+    if (cached !== undefined && this.#now() < cached.expiresAt) return cached.value;
+    const data = new Uint8Array(await readFile(real));
+    if (data.byteLength > this.#mediaMaxBytes) {
+      throw new Error(`DingTalk card image exceeds ${this.#mediaMaxBytes} bytes`);
+    }
+    // realpath/stat/readFile is not atomic against symlink rebinding; the
+    // allow-root check bounds the damage to operator-configured roots.
+    const mediaId = await this.#openApi.uploadMedia({
+      accessToken,
+      filename,
+      contentType,
+      data,
+    });
+    this.#rememberMediaId(cacheKey, mediaId);
+    return mediaId;
   }
 
   #setHealth(

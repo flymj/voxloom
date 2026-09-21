@@ -529,9 +529,18 @@ test("shipped AI card assets keep the official import envelope and no credential
     const tree = JSON.stringify(editor.schema.componentsTree);
     expect(tree).toContain('"componentName":"AICardContainer"');
     expect(tree).toContain('"componentName":"MarkdownBlock"');
+    expect(tree).toContain('"componentName":"Loop"');
+    expect(tree).toContain('"componentName":"Image"');
+    expect(tree).toContain('"variable":"loopArray[0].mediaId"');
+    expect(tree).toContain('"enablePreview":true');
     expect(tree).toContain('"isStreaming":true');
     expect(tree).toContain('"variable":"content"');
     expect(tree).toContain('"variable":"generationMeta"');
+    expect(editor.variableList).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: "loopArray", type: "loopArray" }),
+      ]),
+    );
     expect(source).not.toMatch(
       /(?:client[_-]?id|app[_-]?key|client[_-]?secret|app[_-]?secret|access[_-]?token|robot[_-]?code|callback)/i,
     );

@@ -5,6 +5,10 @@ import {
   createDingTalkFetch,
   type DingTalkFetch,
 } from "./ipv4-transport.ts";
+import {
+  uploadDingTalkImageMedia,
+  type DingTalkMediaUploadInput,
+} from "./media-upload.ts";
 
 // The official @alicloud/dingtalk tea SDK would work just as well here, but
 // voxloom must pin outbound traffic to the IPv4 egress (see
@@ -61,6 +65,7 @@ export interface DingTalkStreamCreate {
   title: string;
   feedbackEnabled: boolean;
   generationMeta?: string;
+  attachments?: readonly string[];
 }
 
 export interface DingTalkStreamUpdate {
@@ -73,6 +78,7 @@ export interface DingTalkStreamUpdate {
   final: boolean;
   error: boolean;
   generationMeta?: string;
+  attachments?: readonly string[];
 }
 
 export interface DingTalkFinalizedCardSend {
@@ -85,6 +91,7 @@ export interface DingTalkFinalizedCardSend {
   templateId: string;
   contentKey: string;
   presentation: FinalizedPresentation;
+  attachments?: readonly string[];
 }
 
 export interface DingTalkOpenApiPort {
@@ -95,6 +102,12 @@ export interface DingTalkOpenApiPort {
   createStream(input: DingTalkStreamCreate): Promise<void>;
   updateStream(input: DingTalkStreamUpdate): Promise<void>;
   sendFinalizedCard(input: DingTalkFinalizedCardSend): Promise<string>;
+  uploadMedia(input: DingTalkMediaUploadInput): Promise<string>;
+  updateCardParams(input: {
+    accessToken: string;
+    outTrackId: string;
+    cardParamMap: Record<string, string>;
+  }): Promise<void>;
   downloadMessageFile?(input: {
     accessToken: string;
     robotCode: string;
@@ -153,6 +166,17 @@ function aiCardLayoutParams(contentKey: string): Record<string, string> {
   return {
     config: JSON.stringify({ autoLayout: true }),
     sys_full_json_obj: JSON.stringify({ order: [contentKey] }),
+  };
+}
+
+// The AI card template renders uploaded images through a Loop container bound
+// to the loopArray variable; each entry feeds one Image child component.
+export function loopArrayParam(
+  attachments: readonly string[] | undefined,
+): Record<string, string> {
+  if (attachments === undefined || attachments.length === 0) return {};
+  return {
+    loopArray: JSON.stringify(attachments.map((mediaId) => ({ mediaId }))),
   };
 }
 
@@ -312,6 +336,7 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
           generationMeta: input.generationMeta ?? "",
           flowStatus: "2",
           ...aiCardLayoutParams(input.contentKey),
+          ...loopArrayParam(input.attachments),
         },
       },
       imGroupOpenSpaceModel: { supportForward: true },
@@ -403,6 +428,7 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
           generationMeta: input.error ? "" : input.generationMeta ?? "",
           flowStatus: input.error ? "5" : "3",
           ...aiCardLayoutParams(input.contentKey),
+          ...loopArrayParam(input.attachments),
         },
       },
       cardUpdateOptions: { updateCardDataByKey: true },
@@ -441,6 +467,7 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
           generationMeta,
           flowStatus: "3",
           ...aiCardLayoutParams(input.contentKey),
+          ...loopArrayParam(input.attachments),
         },
       },
       imGroupOpenSpaceModel: { supportForward: true },
@@ -512,6 +539,26 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
       );
     }
     return input.responseId;
+  }
+
+  async uploadMedia(input: DingTalkMediaUploadInput): Promise<string> {
+    const uploaded = await uploadDingTalkImageMedia(input, this.#transport);
+    return uploaded.mediaId;
+  }
+
+  async updateCardParams(input: {
+    accessToken: string;
+    outTrackId: string;
+    cardParamMap: Record<string, string>;
+  }): Promise<void> {
+    const response = await this.#put("/v1.0/card/instances", input.accessToken, {
+      outTrackId: input.outTrackId,
+      cardData: { cardParamMap: input.cardParamMap },
+      cardUpdateOptions: { updateCardDataByKey: true },
+    });
+    if (response.status !== 200 || response.payload.success === false) {
+      throw new Error(describeFailure("DingTalk card parameter update", response));
+    }
   }
 
   async downloadMessageFile(input: {

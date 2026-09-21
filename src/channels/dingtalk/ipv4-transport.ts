@@ -12,7 +12,7 @@ export interface DingTalkFetch {
   (url: string, init: {
     method: string;
     headers: Record<string, string>;
-    body: string;
+    body: string | Uint8Array;
   }): Promise<{ status: number; text(): Promise<string> }>;
 }
 
@@ -91,6 +91,8 @@ export function createDingTalkFetch(
 
 export const DINGTALK_TOKEN_URL =
   "https://api.dingtalk.com/v1.0/oauth2/accessToken";
+
+export const DINGTALK_OAPI_BASE = "https://oapi.dingtalk.com";
 
 export interface DingTalkAccessTokenInput {
   clientId: string;

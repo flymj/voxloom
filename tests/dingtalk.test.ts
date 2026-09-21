@@ -1,11 +1,12 @@
 import { expect, spyOn, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
   DINGTALK_CARD_CALLBACK_TOPIC,
   DingTalkAdapter,
+  extractLocalMarkdownImages,
   type DingTalkStreamClient,
   type DingTalkStreamFrame,
 } from "../src/channels/dingtalk/adapter.ts";
@@ -16,6 +17,7 @@ import {
 } from "../src/channels/dingtalk/openapi.ts";
 import type { DingTalkFetch } from "../src/channels/dingtalk/ipv4-transport.ts";
 import { fetchDingTalkMessageFile } from "../src/channels/dingtalk/media.ts";
+import { sanitizeMediaFilename } from "../src/channels/dingtalk/media-upload.ts";
 import { ChannelSendError } from "../src/channels/contracts.ts";
 import {
   normalizeDingTalkCallback,
@@ -157,7 +159,7 @@ function fakeTransport(
       url,
       method: init.method,
       headers: init.headers,
-      body: JSON.parse(init.body),
+      body: JSON.parse(init.body.toString()),
     });
     const route = routes[path] ?? {};
     return {
@@ -236,6 +238,8 @@ function fakeOpenApi(
     createStream: async () => {},
     updateStream: async () => {},
     sendFinalizedCard: async (input) => input.responseId,
+    uploadMedia: async () => "media-id",
+    updateCardParams: async () => {},
     ...overrides,
   };
 }
@@ -1604,5 +1608,676 @@ test("a failed media diagnostic log never prevents the accepted callback ACK", a
     expect(client.callbackResponses).toEqual([{ messageId: "frame-media", body: { accepted: true, duplicate: false } }]);
   } finally {
     info.mockRestore(); await adapter.disconnect("c1");
+  }
+});
+
+test("extracts local markdown images and keeps remote urls inline", () => {
+  const extracted = extractLocalMarkdownImages(
+    'before ![shot](/tmp/a.png) ![web](https://x.dev/b.png) ![rel](./c.jpeg "t") after',
+  );
+  expect(extracted.urls).toEqual(["/tmp/a.png", "./c.jpeg"]);
+  expect(extracted.text).toContain("![web](https://x.dev/b.png)");
+  expect(extracted.text).not.toContain("/tmp/a.png");
+  expect(extracted.text).not.toContain("./c.jpeg");
+});
+
+test("uploads local card images and publishes the loop array", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "voxloom-card-images-"));
+  const uploads: Array<{ filename: string; contentType: string; size: number }> = [];
+  const cardParams: Array<Record<string, string>> = [];
+  const streams: Array<Record<string, unknown>> = [];
+  const updates: Array<Record<string, unknown>> = [];
+  const templated = { ...connection, streamingCardTemplateId: "template-v1" };
+  try {
+    const first = join(dir, "shot.png");
+    const second = join(dir, "shot2.png");
+    writeFileSync(first, Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]));
+    writeFileSync(second, Buffer.from([0x89, 0x50, 0x4e, 0x47, 4, 5, 6]));
+    const client = new FakeStreamClient();
+    const adapter = new DingTalkAdapter({
+      credentials: { getDingTalkSecret: () => ({ value: "client-secret", generation: 1 }) },
+      acceptInbound: async () => ({ inboxId: "inbox-1", duplicate: false }),
+      localMediaRoots: [dir],
+      openApi: fakeOpenApi({
+        uploadMedia: async (input) => {
+          uploads.push({
+            filename: input.filename,
+            contentType: input.contentType,
+            size: input.data.byteLength,
+          });
+          return uploads.length === 1 ? "media-1" : "media-2";
+        },
+        createStream: async (input) => {
+          streams.push(input as unknown as Record<string, unknown>);
+        },
+        updateStream: async (input) => {
+          updates.push(input as unknown as Record<string, unknown>);
+        },
+        updateCardParams: async (input) => {
+          cardParams.push(input.cardParamMap);
+        },
+      }),
+      clientFactory: () => client,
+      accessTokenFetcher: defaultTokenFetcher,
+    });
+    await adapter.connect(templated);
+    await adapter.startStream({
+      target: {
+        connectionId: "c1",
+        conversationId: "cid-group-1",
+        inboundTransportEventId: "event-1",
+        conversationKind: "group",
+        senderId: "sender-1",
+      },
+      streamId: "stream-1",
+      templateId: "template-v1",
+      contentKey: "content",
+      content: `before\n![shot](${first})\nafter`,
+      title: "VoxLoom",
+      feedbackEnabled: false,
+    });
+    expect(uploads).toEqual([{ filename: "shot.png", contentType: "image/png", size: 7 }]);
+    expect(streams[0]).toMatchObject({
+      content: "before\n\nafter",
+      attachments: ["media-1"],
+    });
+
+    await adapter.updateStream({
+      connectionId: "c1",
+      streamId: "stream-1",
+      operationId: "op-1",
+      contentKey: "content",
+      content: `more ![second](${second})`,
+      full: false,
+      final: false,
+      error: false,
+    });
+    expect(updates[0]).toMatchObject({
+      content: "more ",
+      attachments: ["media-1", "media-2"],
+    });
+    expect(cardParams).toHaveLength(1);
+    expect(cardParams[0]).toEqual({
+      loopArray: JSON.stringify([{ mediaId: "media-1" }, { mediaId: "media-2" }]),
+    });
+
+    await adapter.updateStream({
+      connectionId: "c1",
+      streamId: "stream-1",
+      operationId: "op-2",
+      contentKey: "content",
+      content: "done",
+      full: true,
+      final: true,
+      error: false,
+    });
+    expect(updates[1]).toMatchObject({ attachments: ["media-1", "media-2"] });
+    expect(cardParams).toHaveLength(1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("skips unreadable card images without failing the stream", async () => {
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+  const streams: Array<Record<string, unknown>> = [];
+  try {
+    const client = new FakeStreamClient();
+    const adapter = new DingTalkAdapter({
+      credentials: { getDingTalkSecret: () => ({ value: "client-secret", generation: 1 }) },
+      acceptInbound: async () => ({ inboxId: "inbox-1", duplicate: false }),
+      openApi: fakeOpenApi({
+        createStream: async (input) => {
+          streams.push(input as unknown as Record<string, unknown>);
+        },
+      }),
+      clientFactory: () => client,
+      accessTokenFetcher: defaultTokenFetcher,
+    });
+    await adapter.connect({ ...connection, streamingCardTemplateId: "template-v1" });
+    await adapter.startStream({
+      target: {
+        connectionId: "c1",
+        conversationId: "cid-group-1",
+        inboundTransportEventId: "event-2",
+        conversationKind: "group",
+        senderId: "sender-1",
+      },
+      streamId: "stream-missing",
+      templateId: "template-v1",
+      contentKey: "content",
+      content: "text ![missing](/definitely/missing.png)",
+      title: "VoxLoom",
+      feedbackEnabled: false,
+    });
+    expect(streams[0]).toMatchObject({
+      content: "text ![missing](/definitely/missing.png)",
+      attachments: [],
+    });
+    expect(warn).toHaveBeenCalledTimes(1);
+  } finally {
+    warn.mockRestore();
+  }
+});
+
+test("uploads card media as multipart and updates card params by key", async () => {
+  const requests: Array<{
+    url: string;
+    method: string;
+    headers: Record<string, string>;
+    body: string | Uint8Array;
+  }> = [];
+  const transport: DingTalkFetch = async (url, init) => {
+    requests.push({ url, method: init.method, headers: init.headers, body: init.body });
+    const path = new URL(url).pathname;
+    const payload = path === "/media/upload"
+      ? { errcode: 0, errmsg: "ok", media_id: "@media-9" }
+      : { success: true };
+    return { status: 200, text: async () => JSON.stringify(payload) };
+  };
+  const api = new DingTalkOpenApi(transport);
+  const mediaId = await api.uploadMedia({
+    accessToken: "token-1",
+    filename: "shot.png",
+    contentType: "image/png",
+    data: new Uint8Array([1, 2, 3]),
+  });
+  expect(mediaId).toBe("@media-9");
+  const upload = requests[0]!;
+  expect(new URL(upload.url).pathname).toBe("/media/upload");
+  expect(new URL(upload.url).searchParams.get("type")).toBe("image");
+  expect(new URL(upload.url).searchParams.get("access_token")).toBe("token-1");
+  expect(upload.headers["content-type"]).toStartWith("multipart/form-data; boundary=");
+  const body = new TextDecoder().decode(upload.body as Uint8Array);
+  expect(body).toContain('name="type"');
+  expect(body).toContain('name="media"; filename="shot.png"');
+  expect(body).toContain("Content-Type: image/png");
+  expect(body.endsWith("--\r\n")).toBe(true);
+
+  await api.updateCardParams({
+    accessToken: "token-1",
+    outTrackId: "track-1",
+    cardParamMap: { loopArray: JSON.stringify([{ mediaId: "@media-9" }]) },
+  });
+  const update = requests[1]!;
+  expect(update.method).toBe("PUT");
+  expect(new URL(update.url).pathname).toBe("/v1.0/card/instances");
+  const payload = JSON.parse(String(update.body)) as Record<string, any>;
+  expect(payload.outTrackId).toBe("track-1");
+  expect(payload.cardData.cardParamMap.loopArray).toBe(
+    JSON.stringify([{ mediaId: "@media-9" }]),
+  );
+  expect(payload.cardUpdateOptions).toEqual({ updateCardDataByKey: true });
+});
+
+test("keeps quoted markdown examples verbatim while extracting real local images", () => {
+  const extracted = extractLocalMarkdownImages([
+    "live ![shot](/tmp/a.png)",
+    "```md",
+    "![fenced](/tmp/fenced.png)",
+    "```",
+    "inline `![code](/tmp/code.png)` and escaped \\![esc](/tmp/esc.png)",
+    "remote ![pr](//host/x.png) ![blob](blob:abc-1) tail ![rel](./b.jpeg)",
+  ].join("\n"));
+  expect(extracted.urls).toEqual(["/tmp/a.png", "./b.jpeg"]);
+  expect(extracted.text).toContain("![fenced](/tmp/fenced.png)");
+  expect(extracted.text).toContain("`![code](/tmp/code.png)`");
+  expect(extracted.text).toContain("\\![esc](/tmp/esc.png)");
+  expect(extracted.text).toContain("![pr](//host/x.png)");
+  expect(extracted.text).toContain("![blob](blob:abc-1)");
+  expect(extracted.text).not.toContain("/tmp/a.png");
+});
+
+test("sanitizes media filenames before they reach the multipart header", () => {
+  expect(sanitizeMediaFilename('shot "x".png')).toBe("shot _x_.png");
+  expect(sanitizeMediaFilename("a/b\\c.png")).toBe("a_b_c.png");
+  expect(sanitizeMediaFilename("a\u0001b.png")).toBe("a_b.png");
+  expect(sanitizeMediaFilename("   ")).toBe("image.bin");
+});
+
+test("rejects local card images outside the configured media roots", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "voxloom-card-images-"));
+  const other = mkdtempSync(join(tmpdir(), "voxloom-card-images-other-"));
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+  const streams: Array<Record<string, unknown>> = [];
+  let uploads = 0;
+  try {
+    const inside = join(other, "outside.png");
+    writeFileSync(inside, Buffer.from([0x89, 0x50, 0x4e, 0x47, 9]));
+    const client = new FakeStreamClient();
+    const adapter = new DingTalkAdapter({
+      credentials: { getDingTalkSecret: () => ({ value: "client-secret", generation: 1 }) },
+      acceptInbound: async () => ({ inboxId: "inbox-1", duplicate: false }),
+      localMediaRoots: [dir],
+      openApi: fakeOpenApi({
+        uploadMedia: async () => {
+          uploads += 1;
+          return "media-x";
+        },
+        createStream: async (input) => {
+          streams.push(input as unknown as Record<string, unknown>);
+        },
+      }),
+      clientFactory: () => client,
+      accessTokenFetcher: defaultTokenFetcher,
+    });
+    await adapter.connect({ ...connection, streamingCardTemplateId: "template-v1" });
+    await adapter.startStream({
+      target: {
+        connectionId: "c1",
+        conversationId: "cid-group-1",
+        inboundTransportEventId: "event-root",
+        conversationKind: "group",
+        senderId: "sender-1",
+      },
+      streamId: "stream-root",
+      templateId: "template-v1",
+      contentKey: "content",
+      content: `look ![shot](${inside})`,
+      title: "VoxLoom",
+      feedbackEnabled: false,
+    });
+    expect(uploads).toBe(0);
+    expect(streams[0]).toMatchObject({
+      content: `look ![shot](${inside})`,
+      attachments: [],
+    });
+    expect(warn).toHaveBeenCalledTimes(1);
+  } finally {
+    warn.mockRestore();
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(other, { recursive: true, force: true });
+  }
+});
+
+test("publishes the loop array only when the attachment set changes", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "voxloom-card-images-"));
+  const cardParams: Array<Record<string, string>> = [];
+  let uploadCount = 0;
+  try {
+    const first = join(dir, "one.png");
+    const second = join(dir, "two.png");
+    writeFileSync(first, Buffer.from([0x89, 0x50, 0x4e, 0x47, 1]));
+    writeFileSync(second, Buffer.from([0x89, 0x50, 0x4e, 0x47, 2]));
+    const client = new FakeStreamClient();
+    const adapter = new DingTalkAdapter({
+      credentials: { getDingTalkSecret: () => ({ value: "client-secret", generation: 1 }) },
+      acceptInbound: async () => ({ inboxId: "inbox-1", duplicate: false }),
+      localMediaRoots: [dir],
+      openApi: fakeOpenApi({
+        uploadMedia: async () => {
+          uploadCount += 1;
+          return `media-${uploadCount}`;
+        },
+        updateCardParams: async (input) => {
+          cardParams.push(input.cardParamMap);
+        },
+      }),
+      clientFactory: () => client,
+      accessTokenFetcher: defaultTokenFetcher,
+    });
+    await adapter.connect({ ...connection, streamingCardTemplateId: "template-v1" });
+    const target = {
+      connectionId: "c1",
+      conversationId: "cid-group-1",
+      inboundTransportEventId: "event-dedup",
+      conversationKind: "group" as const,
+      senderId: "sender-1",
+    };
+    await adapter.startStream({
+      target,
+      streamId: "stream-dedup",
+      templateId: "template-v1",
+      contentKey: "content",
+      content: `![one](${first})`,
+      title: "VoxLoom",
+      feedbackEnabled: false,
+    });
+    expect(cardParams).toHaveLength(0);
+    await adapter.updateStream({
+      connectionId: "c1",
+      streamId: "stream-dedup",
+      operationId: "op-1",
+      contentKey: "content",
+      content: `still ![one](${first})`,
+      full: false,
+      final: false,
+      error: false,
+    });
+    expect(cardParams).toEqual([]);
+    await adapter.updateStream({
+      connectionId: "c1",
+      streamId: "stream-dedup",
+      operationId: "op-2",
+      contentKey: "content",
+      content: "no new image",
+      full: false,
+      final: false,
+      error: false,
+    });
+    expect(cardParams).toHaveLength(0);
+    await adapter.updateStream({
+      connectionId: "c1",
+      streamId: "stream-dedup",
+      operationId: "op-3",
+      contentKey: "content",
+      content: `![two](${second})`,
+      full: false,
+      final: false,
+      error: false,
+    });
+    expect(cardParams).toHaveLength(1);
+    expect(cardParams[0]).toEqual({
+      loopArray: JSON.stringify([{ mediaId: "media-1" }, { mediaId: "media-2" }]),
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("serializes concurrent updates for one stream", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "voxloom-card-images-"));
+  const updates: string[] = [];
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  try {
+    const first = join(dir, "slow.png");
+    writeFileSync(first, Buffer.from([0x89, 0x50, 0x4e, 0x47, 7]));
+    const client = new FakeStreamClient();
+    const adapter = new DingTalkAdapter({
+      credentials: { getDingTalkSecret: () => ({ value: "client-secret", generation: 1 }) },
+      acceptInbound: async () => ({ inboxId: "inbox-1", duplicate: false }),
+      localMediaRoots: [dir],
+      openApi: fakeOpenApi({
+        uploadMedia: async () => {
+          if (updates.length === 0) await gate;
+          return "media-id";
+        },
+        updateStream: async (input) => {
+          updates.push(input.content);
+        },
+      }),
+      clientFactory: () => client,
+      accessTokenFetcher: defaultTokenFetcher,
+    });
+    await adapter.connect({ ...connection, streamingCardTemplateId: "template-v1" });
+    await adapter.startStream({
+      target: {
+        connectionId: "c1",
+        conversationId: "cid-group-1",
+        inboundTransportEventId: "event-lock",
+        conversationKind: "group",
+        senderId: "sender-1",
+      },
+      streamId: "stream-lock",
+      templateId: "template-v1",
+      contentKey: "content",
+      content: "start",
+      title: "VoxLoom",
+      feedbackEnabled: false,
+    });
+    const slow = adapter.updateStream({
+      connectionId: "c1",
+      streamId: "stream-lock",
+      operationId: "op-slow",
+      contentKey: "content",
+      content: `slow ![img](${first})`,
+      full: false,
+      final: false,
+      error: false,
+    });
+    const fast = adapter.updateStream({
+      connectionId: "c1",
+      streamId: "stream-lock",
+      operationId: "op-fast",
+      contentKey: "content",
+      content: "fast",
+      full: false,
+      final: false,
+      error: false,
+    });
+    release();
+    await Promise.all([slow, fast]);
+    expect(updates).toEqual(["slow ", "fast"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("clears per-connection media caches on disconnect", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "voxloom-card-images-"));
+  let uploads = 0;
+  try {
+    const image = join(dir, "cached.png");
+    writeFileSync(image, Buffer.from([0x89, 0x50, 0x4e, 0x47, 3]));
+    const client = new FakeStreamClient();
+    const adapter = new DingTalkAdapter({
+      credentials: { getDingTalkSecret: () => ({ value: "client-secret", generation: 1 }) },
+      acceptInbound: async () => ({ inboxId: "inbox-1", duplicate: false }),
+      localMediaRoots: [dir],
+      openApi: fakeOpenApi({
+        uploadMedia: async () => {
+          uploads += 1;
+          return "media-id";
+        },
+      }),
+      clientFactory: () => client,
+      accessTokenFetcher: defaultTokenFetcher,
+    });
+    const templated = { ...connection, streamingCardTemplateId: "template-v1" };
+    const stream = (streamId: string, eventId: string) => adapter.startStream({
+      target: {
+        connectionId: "c1",
+        conversationId: "cid-group-1",
+        inboundTransportEventId: eventId,
+        conversationKind: "group",
+        senderId: "sender-1",
+      },
+      streamId,
+      templateId: "template-v1",
+      contentKey: "content",
+      content: `![cached](${image})`,
+      title: "VoxLoom",
+      feedbackEnabled: false,
+    });
+    await adapter.connect(templated);
+    await stream("stream-a", "event-a");
+    await stream("stream-b", "event-b");
+    expect(uploads).toBe(1);
+    await adapter.disconnect("c1");
+    await adapter.connect(templated);
+    await stream("stream-c", "event-c");
+    expect(uploads).toBe(2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("restores images beyond the per-card upload limit inline", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "voxloom-card-images-"));
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+  const streams: Array<Record<string, unknown>> = [];
+  let uploads = 0;
+  try {
+    const names: string[] = [];
+    for (let i = 1; i <= 9; i += 1) {
+      const name = `img-${i}.png`;
+      names.push(name);
+      writeFileSync(join(dir, name), Buffer.from([0x89, 0x50, 0x4e, 0x47, i]));
+    }
+    const client = new FakeStreamClient();
+    const adapter = new DingTalkAdapter({
+      credentials: { getDingTalkSecret: () => ({ value: "client-secret", generation: 1 }) },
+      acceptInbound: async () => ({ inboxId: "inbox-1", duplicate: false }),
+      localMediaRoots: [dir],
+      openApi: fakeOpenApi({
+        uploadMedia: async () => {
+          uploads += 1;
+          return `media-${uploads}`;
+        },
+        createStream: async (input) => {
+          streams.push(input as unknown as Record<string, unknown>);
+        },
+      }),
+      clientFactory: () => client,
+      accessTokenFetcher: defaultTokenFetcher,
+    });
+    await adapter.connect({ ...connection, streamingCardTemplateId: "template-v1" });
+    const content = names.map((name) => `![${name}](${join(dir, name)})`).join(" ");
+    await adapter.startStream({
+      target: {
+        connectionId: "c1",
+        conversationId: "cid-group-1",
+        inboundTransportEventId: "event-limit",
+        conversationKind: "group",
+        senderId: "sender-1",
+      },
+      streamId: "stream-limit",
+      templateId: "template-v1",
+      contentKey: "content",
+      content,
+      title: "VoxLoom",
+      feedbackEnabled: false,
+    });
+    expect(uploads).toBe(8);
+    const sent = String((streams[0] as Record<string, unknown>).content);
+    expect(sent).toContain(`![img-9.png](${join(dir, "img-9.png")})`);
+    expect(sent).not.toContain(`![img-1.png](${join(dir, "img-1.png")})`);
+    expect(warn).toHaveBeenCalledTimes(1);
+  } finally {
+    warn.mockRestore();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("fails an in-flight stream update as transient when the connection drops", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const updates: string[] = [];
+  const client = new FakeStreamClient();
+  const adapter = new DingTalkAdapter({
+    credentials: { getDingTalkSecret: () => ({ value: "client-secret", generation: 1 }) },
+    acceptInbound: async () => ({ inboxId: "inbox-1", duplicate: false }),
+    openApi: fakeOpenApi({
+      updateStream: async (input) => {
+        if (updates.length === 0) await gate;
+        updates.push(input.content);
+      },
+    }),
+    clientFactory: () => client,
+    accessTokenFetcher: defaultTokenFetcher,
+  });
+  const templated = { ...connection, streamingCardTemplateId: "template-v1" };
+  await adapter.connect(templated);
+  await adapter.startStream({
+    target: {
+      connectionId: "c1",
+      conversationId: "cid-group-1",
+      inboundTransportEventId: "event-drop",
+      conversationKind: "group",
+      senderId: "sender-1",
+    },
+    streamId: "stream-drop",
+    templateId: "template-v1",
+    contentKey: "content",
+    content: "start",
+    title: "VoxLoom",
+    feedbackEnabled: false,
+  });
+  const inflight = adapter.updateStream({
+    connectionId: "c1",
+    streamId: "stream-drop",
+    operationId: "op-gated",
+    contentKey: "content",
+    content: "gated",
+    full: false,
+    final: false,
+    error: false,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await adapter.disconnect("c1");
+  release();
+  const failure = await inflight.then(
+    () => null,
+    (error: unknown) => error,
+  );
+  expect(failure).toBeInstanceOf(ChannelSendError);
+  expect((failure as ChannelSendError).classification).toBe("transient");
+  await adapter.connect(templated);
+  await adapter.startStream({
+    target: {
+      connectionId: "c1",
+      conversationId: "cid-group-1",
+      inboundTransportEventId: "event-drop-2",
+      conversationKind: "group",
+      senderId: "sender-1",
+    },
+    streamId: "stream-drop",
+    templateId: "template-v1",
+    contentKey: "content",
+    content: "restart",
+    title: "VoxLoom",
+    feedbackEnabled: false,
+  });
+  await adapter.updateStream({
+    connectionId: "c1",
+    streamId: "stream-drop",
+    operationId: "op-next",
+    contentKey: "content",
+    content: "next",
+    full: false,
+    final: false,
+    error: false,
+  });
+  expect(updates).toContain("next");
+});
+
+test("keeps local images inline when no media roots are configured", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "voxloom-card-images-"));
+  const previous = process.env.VOXLOOM_DINGTALK_MEDIA_ROOTS;
+  delete process.env.VOXLOOM_DINGTALK_MEDIA_ROOTS;
+  let uploads = 0;
+  const streams: Array<Record<string, unknown>> = [];
+  try {
+    const image = join(dir, "noroot.png");
+    writeFileSync(image, Buffer.from([0x89, 0x50, 0x4e, 0x47, 9]));
+    const client = new FakeStreamClient();
+    const adapter = new DingTalkAdapter({
+      credentials: { getDingTalkSecret: () => ({ value: "client-secret", generation: 1 }) },
+      acceptInbound: async () => ({ inboxId: "inbox-1", duplicate: false }),
+      openApi: fakeOpenApi({
+        uploadMedia: async () => {
+          uploads += 1;
+          return "media-x";
+        },
+        createStream: async (input) => {
+          streams.push(input as unknown as Record<string, unknown>);
+        },
+      }),
+      clientFactory: () => client,
+      accessTokenFetcher: defaultTokenFetcher,
+    });
+    await adapter.connect({ ...connection, streamingCardTemplateId: "template-v1" });
+    await adapter.startStream({
+      target: {
+        connectionId: "c1",
+        conversationId: "cid-group-1",
+        inboundTransportEventId: "event-noroot",
+        conversationKind: "group",
+        senderId: "sender-1",
+      },
+      streamId: "stream-noroot",
+      templateId: "template-v1",
+      contentKey: "content",
+      content: `look ![local](${image})`,
+      title: "VoxLoom",
+      feedbackEnabled: false,
+    });
+    expect(uploads).toBe(0);
+    expect(String((streams[0] as Record<string, unknown>).content)).toContain(`![local](${image})`);
+  } finally {
+    if (previous === undefined) delete process.env.VOXLOOM_DINGTALK_MEDIA_ROOTS;
+    else process.env.VOXLOOM_DINGTALK_MEDIA_ROOTS = previous;
+    rmSync(dir, { recursive: true, force: true });
   }
 });
