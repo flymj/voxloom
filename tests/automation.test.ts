@@ -88,6 +88,7 @@ describe("automation resources and routines", () => {
     });
   });
 
+  // Several cold CLI processes share this test's wall-clock budget.
   test("CLI covers settings, model providers, models, and Runtime Skill roots", async () => {
     const dataDir = temporaryDirectory("voxloom-config-cli-");
     await runCli(["--data-dir", dataDir, "init", "--json"]);
@@ -154,7 +155,7 @@ describe("automation resources and routines", () => {
     ]);
     expect(added.code).toBe(0);
     expect(added.stdout).toContain(skillRoot);
-  });
+  }, 30_000);
 
   test("CLI initializes and configures the local node, pools, routines, and plans jobs", async () => {
     const dataDir = temporaryDirectory("voxloom-automation-cli-");
@@ -354,6 +355,85 @@ describe("automation resources and routines", () => {
       expect(registry.listResourceLeases({ jobId: jobs[0]!.jobId })).toEqual([
         expect.objectContaining({ state: "released" }),
       ]);
+      await scheduler.stop();
+    } finally {
+      registry.close();
+    }
+  });
+
+  test("a queued routine runs with its pinned Agent revision and Skill references", async () => {
+    const dataDir = temporaryDirectory("voxloom-automation-skill-revision-");
+    const paths = resolvePaths(dataDir);
+    const registry = Registry.open(paths.registryDb);
+    const now = 20_000;
+    try {
+      const resources = ensureLocalAutomationResources(registry, paths, now);
+      const pinnedSkill = { name: "daily-report", digest: "a".repeat(64) };
+      const latestSkill = { name: "daily-report", digest: "b".repeat(64) };
+      const pinned = registry.createAgent({
+        displayName: "Routine Agent",
+        modelId: "fixture:pinned",
+        instructions: "Use the pinned instructions.",
+        capabilityPacks: ["assistant"],
+        skills: [pinnedSkill],
+      });
+      const routine = registry.createRoutine({
+        displayName: "Pinned pulse",
+        agentId: pinned.agentId,
+        message: "Report status",
+        everySeconds: 60,
+        workspacePoolId: resources.workspacePoolId,
+        firstRunAt: now,
+      });
+      const [job] = registry.materializeDueRoutines(now);
+      expect(job).toMatchObject({
+        routineId: routine.routineId,
+        agentId: pinned.agentId,
+        agentRevision: pinned.revision,
+        status: "queued",
+      });
+      const latest = registry.updateAgent(pinned.agentId, pinned.revision, {
+        modelId: "fixture:latest",
+        instructions: "Use the latest instructions.",
+        skills: [latestSkill],
+      });
+      expect(latest.revision).toBe(pinned.revision + 1);
+
+      const inputs: GenericRunInput[] = [];
+      const scheduler = new AutomationScheduler({
+        registry,
+        runtime: {
+          run: async (input) => {
+            inputs.push(input);
+            return {
+              correlationId: input.correlationId,
+              runtimeSessionId: "session-pinned",
+              runtimeRunId: "run-pinned",
+              status: "completed",
+              resultText: "healthy",
+              errorText: "",
+            };
+          },
+        },
+        paths,
+        nodeId: resources.nodeId,
+        workerId: "pinned-worker",
+        leaseMs: 3_000,
+        now: () => now,
+      });
+
+      const result = await scheduler.tick(now);
+      expect(result.completedJobId).toBe(job!.jobId);
+      expect(inputs).toHaveLength(1);
+      expect(inputs[0]).toMatchObject({
+        instructionRevision: pinned.revision,
+        agentId: pinned.agentId,
+        skills: [pinnedSkill],
+        modelId: "fixture:pinned",
+        instructions: expect.arrayContaining(["Use the pinned instructions."]),
+      });
+      expect(JSON.stringify(inputs[0])).not.toContain(latestSkill.digest);
+      expect(JSON.stringify(inputs[0])).not.toContain("fixture:latest");
       await scheduler.stop();
     } finally {
       registry.close();

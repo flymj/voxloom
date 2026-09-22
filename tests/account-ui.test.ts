@@ -522,3 +522,28 @@ test("chat 401 clears drafts, message caches and active SSE", async () => {
   expect(abort.signal.aborted).toBe(true); expect(ui.state.messages).toEqual([]); expect(ui.state.agents).toEqual([]);
   expect(ui.state.selectedAgentId).toBe(""); expect(node("#draft").value).toBe("");
 });
+
+
+test("console preserves the selected Skill version and submits only explicit choices", async () => {
+  const requests: Array<{ path: string; options: RequestInit }> = [];
+  const { ui, node, form } = harness("console", async (path, options) => {
+    requests.push({ path, options }); return Response.json(baseResponse(path));
+  });
+  ui.state.user = user;
+  ui.state.agentSkillCatalog = { agent: [{ name: "research", digest: "new-digest", description: "Read sources" }, { name: "other", digest: "other-digest", description: "Other skill" }] };
+  ui.openForm("agent", { agentId: "agent", displayName: "A", kind: "local", revision: 4, modelId: "m", capabilityPacks: ["assistant"], limits: {}, skills: [{ name: "research", digest: "old-digest" }] });
+  const html = node("#editor-body").innerHTML;
+  const options = await renderedAttributes(html, 'select[name="agentSkill"][data-skill-name="research"] option');
+  expect(options.find(option => Object.hasOwn(option, "selected"))?.value).toBe("old-digest");
+  expect(options.map(option => option.value)).toEqual(["", "new-digest", "old-digest"]);
+  const data = form("agent", { displayName: "A", modelId: "m", assistant: "on", codingExecutionMode: "background", kind: "local" });
+  data.dataset.objectId = "agent"; data.dataset.revision = "4";
+  data.querySelectorAll = (selector: string) => selector === 'select[name="agentSkill"]' ? [
+    { value: "new-digest", dataset: { skillName: "research" } }, { value: "", dataset: { skillName: "other" } },
+  ] : [];
+  await ui.submitForm(data);
+  expect(requests[0]?.path).toBe("/api/admin/v1/agents/agent");
+  expect(JSON.parse(String(requests[0]?.options.body))).toMatchObject({ expectedRevision: 4, skills: [{ name: "research", digest: "new-digest" }] });
+  ui.clearSession();
+  expect(ui.state.agentSkillCatalog).toEqual({});
+});

@@ -16,7 +16,7 @@ export interface AnnouncementDraftInput {
   agent: Pick<
     AgentDefinition,
     "agentId" | "revision" | "displayName" | "instructions" | "modelId"
-  >;
+  > & Partial<Pick<AgentDefinition, "skills">>;
   prompt: string;
   targets: Array<{
     displayName: string;
@@ -37,6 +37,8 @@ export class RuntimeAnnouncementDraftPort implements AnnouncementDraftPort {
       sessionScopeId: `announcement-draft:${input.correlationId}`,
       workspaceId: input.agent.agentId,
       instructionRevision: input.agent.revision,
+      agentId: input.agent.agentId,
+      skills: input.agent.skills ?? [],
       requestedCapabilities: ["read"],
       instructions: [ANNOUNCEMENT_DRAFT_INSTRUCTIONS, input.agent.instructions],
       modelId: input.agent.modelId,

@@ -12,7 +12,7 @@ import { ChatError } from "./model.ts";
 
 const AGENT_COLUMNS = ["agent_id", "display_name", "pzone_access", "instructions", "model_id", "capability_packs",
   "coding_execution_mode", "limits_json", "knowloom_kb", "knowloom_kbs", "dream_time", "kind", "qca_agent_id",
-  "qca_environment_id", "disclose_knowledge_sources", "disclose_code_paths", "enabled", "revision", "created_at", "updated_at"] as const;
+  "qca_environment_id", "disclose_knowledge_sources", "disclose_code_paths", "skills_json", "enabled", "revision", "created_at", "updated_at"] as const;
 type AgentRow = Record<typeof AGENT_COLUMNS[number], SQLQueryBindings>;
 type JsonObject = Record<string, unknown>;
 

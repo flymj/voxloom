@@ -185,7 +185,9 @@ export class AutomationScheduler {
         sessionScopeId: `automation:${job.routineId}:${job.jobId}`,
         workspaceId: allocationId,
         workspaceRoot: allocationPath,
-        instructionRevision: 1,
+        instructionRevision: agent.revision,
+        agentId: agent.agentId,
+        skills: agent.skills,
         requestedCapabilities: ["read"],
         instructions: [
           agent.instructions,

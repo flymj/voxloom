@@ -35,6 +35,7 @@ afterEach(() => {
 });
 
 describe("skill CLI", () => {
+  // Several cold CLI processes share this test's wall-clock budget.
   test("install, list and remove round-trip a skill through a registered root", async () => {
     const dataDir = temporaryDirectory("voxloom-skill-cli-");
     const source = join(dataDir, "source", "demo-skill");
@@ -129,7 +130,7 @@ describe("skill CLI", () => {
     expect(goneList.skills.some((skill) => skill.name === "demo-skill")).toBe(false);
     expect(goneList.missing_roots).toHaveLength(1);
     expect(goneList.missing_roots[0]?.endsWith("operator-skills")).toBe(true);
-  });
+  }, 30_000);
 
   test("install rejects a source without SKILL.md", async () => {
     const dataDir = temporaryDirectory("voxloom-skill-cli-invalid-");

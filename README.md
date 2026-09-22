@@ -124,6 +124,8 @@ See the [chat guide](docs/operators/chat.md) for deployment and boundaries.
 The normal setup order is:
 
 1. Create one or more reusable Agent definitions.
+   Optionally install and enable [Agent-owned Skills](docs/operators/agent-skills.md)
+   in the Agent editor or with `skill install --agent ID` and `agent update --skills`.
    For coding-capable Agents, choose whether repository-aware tasks run in the background
    (the default) or wait and stream in their current conversation.
 2. Register pre-authorized coding workspaces where needed.

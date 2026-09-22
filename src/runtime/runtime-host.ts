@@ -13,7 +13,8 @@ import {
 
 import type { VoxLoomPaths } from "../config/paths.ts";
 import { assertAccountResourcePath } from "../accounts/tenant-layout.ts";
-import type { RuntimeOutputEvent } from "../domain.ts";
+import type { AgentSkillRef, RuntimeOutputEvent } from "../domain.ts";
+import { AgentSkillStore } from "../skills/agent-skill-store.ts";
 import {
   appendKnowloomInstruction,
   knowloomMcpServerConfig,
@@ -130,6 +131,8 @@ export function unifiedIntakeInstructions(remoteDelegateCount: number): string {
 let activeHost = false;
 
 export interface GenericRunInput {
+  agentId?: string;
+  skills?: readonly AgentSkillRef[];
   // Shared Chat uses completion-only execution: no repository, native tools,
   // MCP servers, or capability packs may be activated by this request.
   chatIsolation?: boolean;
@@ -920,6 +923,8 @@ export class RuntimeHost implements CodingRuntimePort {
   ): Promise<CodingRuntimeTaskResult> {
     const result = await this.run({
       correlationId: input.correlationId,
+      ...(input.agentId === undefined ? {} : { agentId: input.agentId }),
+      skills: input.skills ?? [],
       sessionScopeId: input.sessionScopeId,
       workspaceId: input.workspaceId,
       instructionRevision: input.instructionRevision,
@@ -1204,7 +1209,14 @@ export class RuntimeHost implements CodingRuntimePort {
       return requiredText(question.run_id, "question run_id");
     }
 
+    if (input.agentId === undefined && (input.skills?.length ?? 0) > 0) {
+      throw new Error("Agent identity is required for selected skills");
+    }
+    const skillScope = input.agentId === undefined
+      ? { schema_version: "flyclaw.runtime.skill-scope.v1" as const, roots: [] }
+      : new AgentSkillStore(this.#paths.root).scope(input.agentId, input.skills ?? []);
     const submitParams: Record<string, unknown> = {
+      skill_scope: skillScope,
       session_id: runtimeSessionId,
       contract_version: sessionManager.AGENT_RUN_CODING_CONTRACT_VERSION,
       message: input.message,

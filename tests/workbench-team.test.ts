@@ -58,6 +58,7 @@ function agent(name: string, id = crypto.randomUUID()): AgentDefinition {
     kind: "local" as const,
     qcaAgentId: "",
     qcaEnvironmentId: "",
+    skills: [],
     enabled: true,
     revision: 1,
   };

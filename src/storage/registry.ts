@@ -46,7 +46,7 @@ import {
   type WorkspacePoolCreate,
 } from "../automation/model.ts";
 
-export const REGISTRY_SCHEMA_VERSION = 37;
+export const REGISTRY_SCHEMA_VERSION = 38;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const SCHEMA = `
 ${ACCOUNT_SCHEMA}
@@ -71,6 +71,7 @@ CREATE TABLE IF NOT EXISTS agents(
   qca_environment_id TEXT NOT NULL DEFAULT '',
   disclose_knowledge_sources INTEGER NOT NULL DEFAULT 0,
   disclose_code_paths INTEGER NOT NULL DEFAULT 0,
+  skills_json TEXT NOT NULL DEFAULT '[]',
   enabled INTEGER NOT NULL,
   revision INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
@@ -94,6 +95,7 @@ CREATE TABLE IF NOT EXISTS agent_revisions(
   qca_environment_id TEXT NOT NULL DEFAULT '',
   disclose_knowledge_sources INTEGER NOT NULL DEFAULT 0,
   disclose_code_paths INTEGER NOT NULL DEFAULT 0,
+  skills_json TEXT NOT NULL DEFAULT '[]',
   enabled INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
   PRIMARY KEY(agent_id, revision)
@@ -689,6 +691,7 @@ interface AgentRow {
   qca_environment_id: string;
   disclose_knowledge_sources: number;
   disclose_code_paths: number;
+  skills_json: string;
   enabled: number;
   revision: number;
 }
@@ -1001,6 +1004,7 @@ function agentFromRow(row: AgentRow): AgentDefinition {
     qcaEnvironmentId: row.qca_environment_id,
     discloseKnowledgeSources: row.disclose_knowledge_sources === 1,
     discloseCodePaths: row.disclose_code_paths === 1,
+    skills: JSON.parse(row.skills_json),
   });
   return {
     agentId: row.agent_id,
@@ -2183,6 +2187,21 @@ export class Registry {
           `);
           current = 37;
         }
+        if (current === 37) {
+          addColumnIfMissing(
+            db,
+            "agents",
+            "skills_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+          );
+          addColumnIfMissing(
+            db,
+            "agent_revisions",
+            "skills_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+          );
+          current = 38;
+        }
         if (current !== version.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
         }
@@ -2260,7 +2279,7 @@ export class Registry {
     this.db.transaction(() => {
       this.db
         .query(
-          "INSERT INTO agents(agent_id,display_name,instructions,model_id,capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,kind,qca_agent_id,qca_environment_id,disclose_knowledge_sources,disclose_code_paths,pzone_access,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,1,?,?)",
+          "INSERT INTO agents(agent_id,display_name,instructions,model_id,capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,kind,qca_agent_id,qca_environment_id,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,1,?,?)",
         )
         .run(
           agentId,
@@ -2278,6 +2297,7 @@ export class Registry {
           parsed.qcaEnvironmentId,
           parsed.discloseKnowledgeSources ? 1 : 0,
           parsed.discloseCodePaths ? 1 : 0,
+          JSON.stringify(parsed.skills),
           parsed.pzoneAccess,
           now,
           now,
@@ -2341,6 +2361,7 @@ export class Registry {
         discloseKnowledgeSources:
           patch.discloseKnowledgeSources ?? current.discloseKnowledgeSources,
         discloseCodePaths: patch.discloseCodePaths ?? current.discloseCodePaths,
+        skills: patch.skills ?? current.skills,
       });
       if (parsed.pzoneAccess !== "off" && !canFrontConversation(parsed)) {
         throw new Error("only Agents that can front a conversation may publish chat access");
@@ -2354,7 +2375,7 @@ export class Registry {
           `UPDATE agents
            SET display_name=?,instructions=?,model_id=?,capability_packs=?,coding_execution_mode=?,limits_json=?,
                knowloom_kb=?,knowloom_kbs=?,dream_time=?,kind=?,qca_agent_id=?,qca_environment_id=?,
-               disclose_knowledge_sources=?,disclose_code_paths=?,pzone_access=?,
+               disclose_knowledge_sources=?,disclose_code_paths=?,skills_json=?,pzone_access=?,
                revision=revision+1,updated_at=?
            WHERE agent_id=? AND revision=?`,
         )
@@ -2373,6 +2394,7 @@ export class Registry {
           parsed.qcaEnvironmentId,
           parsed.discloseKnowledgeSources ? 1 : 0,
           parsed.discloseCodePaths ? 1 : 0,
+          JSON.stringify(parsed.skills),
           parsed.pzoneAccess,
           now,
           agentId,
@@ -2433,12 +2455,12 @@ export class Registry {
         `INSERT INTO agent_revisions(
            agent_id,revision,display_name,instructions,model_id,
            capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,
-           kind,qca_agent_id,qca_environment_id,disclose_knowledge_sources,disclose_code_paths,pzone_access,
+           kind,qca_agent_id,qca_environment_id,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,
            enabled,created_at
          )
          SELECT agent_id,revision,display_name,instructions,model_id,
                 capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,
-                kind,qca_agent_id,qca_environment_id,disclose_knowledge_sources,disclose_code_paths,pzone_access,
+                kind,qca_agent_id,qca_environment_id,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,
                 enabled,?
          FROM agents WHERE agent_id=?`,
       )

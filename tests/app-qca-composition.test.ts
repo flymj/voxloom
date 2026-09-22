@@ -131,6 +131,7 @@ function agent(overriding: {
     qcaAgentId: overriding.kind === "qca" ? "agent_00o8tennlspa8gg24bn9" : "",
     qcaEnvironmentId:
       overriding.kind === "qca" ? "env_00o8t90v62cxtaibrvv3" : "",
+    skills: [],
     enabled: overriding.enabled ?? true,
     revision: 1,
   };

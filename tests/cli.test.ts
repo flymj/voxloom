@@ -1298,6 +1298,7 @@ test("repairs one historical task public summary through an explicit revision ch
   });
 });
 
+// This exercises multiple complete Runtime runs, including durable recovery.
 test("doctor deep proves two isolated groups without live credentials", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "voxloom-doctor-"));
   roots.push(dataDir);
@@ -1334,7 +1335,7 @@ test("doctor deep proves two isolated groups without live credentials", async ()
   expect(report.codingForegroundRecovery).toBe("passed");
   expect(report.codingProtocolCompatibility).toBe("passed");
   expect(report.codingTaskDiagnostics).toMatchObject({
-    registrySchemaVersion: 37,
+    registrySchemaVersion: 38,
     workspaceSchemaVersions: [],
     schedulesWithoutTasks: { count: 0, ids: [] },
     tasksWithoutSchedules: { count: 0, ids: [] },
@@ -1354,7 +1355,7 @@ test("doctor deep proves two isolated groups without live credentials", async ()
   expect(report.voxloomSourceRevision).toBe("development");
   expect(report.voxloomSourceDirty).toBe(true);
   expect(report.configuredRuntimeModel).toBe("not_configured");
-});
+}, 30_000);
 
 test("doctor persists and resumes the compiled-process restart fixture", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "voxloom-doctor-restart-"));

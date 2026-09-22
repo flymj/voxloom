@@ -133,11 +133,12 @@ describe("Bun Aerie process port", () => {
       cwd: item.project,
       environment: { PID_PATH: pidPath },
       stdin: "",
-      timeoutMs: 1_000,
+      // Allow the fixture interpreter to start before exercising shutdown/streaming.
+      timeoutMs: 5_000,
     })).rejects.toMatchObject({ code: "aerie_process_timeout" });
     const pid = Number(readFileSync(pidPath, "utf8"));
     expect(() => process.kill(pid, 0)).toThrow();
-  });
+  }, 10_000);
 
   test("delivers accepted records before the child emits its terminal result", async () => {
     const item = fixture();
@@ -149,7 +150,8 @@ describe("Bun Aerie process port", () => {
       cwd: item.project,
       environment: { ACK_FILE: acknowledgement },
       stdin: "",
-      timeoutMs: 1_000,
+      // Allow the fixture interpreter to start before exercising shutdown/streaming.
+      timeoutMs: 5_000,
       onRecord: async (record) => {
         observed.push(record.kind);
         if (record.kind === "accepted") writeFileSync(acknowledgement, "persisted");
@@ -157,5 +159,5 @@ describe("Bun Aerie process port", () => {
     });
     expect(observed).toEqual(["accepted", "terminal"]);
     expect(result.records.map((record) => record.kind)).toEqual(observed);
-  });
+  }, 10_000);
 });

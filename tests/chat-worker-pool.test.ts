@@ -22,7 +22,12 @@ function fixture(notifyReady = true) {
   db.query("INSERT INTO app_users VALUES(?,?,?,'unused',1,0)").run(userId, "owner", "Owner");
   const layout = tenant.prepareAccountTenant(paths, userId);
   const owner = Registry.open(layout.paths.registryDb); cleanups.push(() => owner.close());
-  const agent = owner.createAgent({ displayName: "Public", modelId: "visible:model", pzoneAccess: "public" });
+  const agent = owner.createAgent({
+    displayName: "Public",
+    modelId: "visible:model",
+    pzoneAccess: "public",
+    skills: [{ name: "visitor-guide", digest: "a".repeat(64) }],
+  });
   owner.createAgent({ displayName: "Never published", instructions: "Owner private instructions", modelId: "private:model" });
   owner.chatDatabase().exec("CREATE TABLE owner_private_history(secret TEXT)");
   owner.chatDatabase().query("INSERT INTO owner_private_history VALUES(?)").run("private owner history");

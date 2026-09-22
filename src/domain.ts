@@ -98,6 +98,29 @@ export const agentKindSchema = z.enum(["local", "qca"]);
 const QCA_AGENT_ID_PATTERN = /^agent_[A-Za-z0-9_-]{1,120}$/;
 const QCA_ENVIRONMENT_ID_PATTERN = /^env_[A-Za-z0-9_-]{1,120}$/;
 
+export interface AgentSkillRef {
+  name: string;
+  digest: string;
+}
+
+export const agentSkillRefSchema = z
+  .object({
+    name: z.string().regex(
+      /^[a-z0-9]+(?:-[a-z0-9]+)*$/,
+      "Skill name must be canonical lowercase kebab-case",
+    ).max(128),
+    digest: z.string().regex(/^[0-9a-f]{64}$/, "Skill digest must be a lowercase SHA-256 digest"),
+  })
+  .strict();
+
+export const agentSkillsSchema = z
+  .array(agentSkillRefSchema)
+  .max(64)
+  .refine((items) => new Set(items.map((item) => item.name)).size === items.length, {
+    message: "Agent Skill names must be unique",
+  })
+  .default([]);
+
 export const agentCreateObjectSchema = z
   .object({
     displayName: z.string().trim().min(1).max(120),
@@ -118,11 +141,17 @@ export const agentCreateObjectSchema = z
     kind: agentKindSchema.default("local"),
     qcaAgentId: z.string().trim().max(200).default(""),
     qcaEnvironmentId: z.string().trim().max(200).default(""),
+    skills: agentSkillsSchema,
   })
   .strict();
 
 function validateAgentKindIdentity(
-  value: { kind: "local" | "qca"; qcaAgentId: string; qcaEnvironmentId: string },
+  value: {
+    kind: "local" | "qca";
+    qcaAgentId: string;
+    qcaEnvironmentId: string;
+    skills: AgentSkillRef[];
+  },
   ctx: z.RefinementCtx,
 ): void {
   if (value.kind === "qca") {
@@ -138,6 +167,13 @@ function validateAgentKindIdentity(
         code: z.ZodIssueCode.custom,
         path: ["qcaEnvironmentId"],
         message: "a qca Agent requires a qcaEnvironmentId matching env_*",
+      });
+    }
+    if (value.skills.length > 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["skills"],
+        message: "a qca Agent does not support local Skills",
       });
     }
     return;

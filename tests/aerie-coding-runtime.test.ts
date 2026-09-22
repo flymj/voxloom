@@ -250,6 +250,21 @@ describe("Aerie execution lease", () => {
 });
 
 describe("Aerie coding Runtime adapter", () => {
+  test("rejects Agent-owned Skills before spawning the external Aerie CLI", async () => {
+    const process = new ScriptedProcess([]);
+    const runtime = new AerieCodingRuntime({
+      process,
+      dataIdentity: "identity-1",
+      dataDir: "/aerie-data",
+    });
+
+    await expect(runtime.runCodingTask(input({
+      agentId: "00000000-0000-4000-8000-000000000001",
+      skills: [{ name: "repository-workflow", digest: "a".repeat(64) }],
+    }) as never)).rejects.toThrow(/does not support this scope/u);
+    expect(process.calls).toHaveLength(0);
+  });
+
   test("transfers image bytes as structured stdin without putting them in the prompt or argv", async () => {
     const process = new ScriptedProcess([
       [sessionRecord("request_approval")],

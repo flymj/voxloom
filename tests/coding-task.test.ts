@@ -216,6 +216,28 @@ test("persists task content in one installation and only a minimal global schedu
     });
 });
 
+test("rejects selected Agent Skills before admitting an external Aerie coding task", () => {
+  const value = fixture("group-a");
+  const selected = value.registry.updateAgent(value.agent.agentId, value.agent.revision, {
+    skills: [{ name: "repository-workflow", digest: "a".repeat(64) }],
+  });
+  const service = new CodingTaskService(value.registry, value.workspaces, {
+    executorKind: "aerie",
+    executorIdentity: "external-aerie",
+  });
+
+  expect(() => service.admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: selected,
+    codingWorkspace: value.codingWorkspace,
+    admittedAt: 20,
+  })).toThrow(/embedded Runtime executor/u);
+  const taskId = codingTaskIdForInbox(value.inbox.inboxId);
+  expect(value.registry.getCodingTaskSchedule(taskId)).toBeNull();
+  expect(value.workspaces.open(value.installation).getCodingTask(taskId)).toBeNull();
+});
+
 test("migrates existing coding tasks to the runtime executor identity", () => {
   const value = fixture("group-a");
   const task = new CodingTaskService(value.registry, value.workspaces).admit({
@@ -2191,13 +2213,22 @@ test("scheduler reclaims an expired foreground task and switches completion to p
 test("fans coding work through one Runtime parent and persists isolated children", async () => {
   const value = fixture("group-a");
   const service = new CodingTaskService(value.registry, value.workspaces);
+  const pinnedSkill = { name: "repository-workflow", digest: "a".repeat(64) };
+  const latestSkill = { name: "repository-workflow", digest: "b".repeat(64) };
+  const pinnedAgent = value.registry.updateAgent(value.agent.agentId, value.agent.revision, {
+    skills: [pinnedSkill],
+  });
   const task = service.admit({
     installation: value.installation,
     inbox: value.inbox,
-    agent: value.agent,
+    agent: pinnedAgent,
     codingWorkspace: value.codingWorkspace,
     admittedAt: 20,
   });
+  value.registry.updateAgent(pinnedAgent.agentId, pinnedAgent.revision, {
+    skills: [latestSkill],
+  });
+  expect(task.agentSnapshot.skills).toEqual([pinnedSkill]);
   const runtime: CodingRuntimePort & {
     runCalls: CodingRuntimeTaskInput[];
     mergeCalls: Array<Record<string, unknown>>;
@@ -2266,7 +2297,9 @@ test("fans coding work through one Runtime parent and persists isolated children
     correlationId: task.taskId,
     sessionScopeId: `coding-task:${task.taskId}`,
     workspaceId: value.installation.workspaceId,
-    instructionRevision: value.agent.revision,
+    instructionRevision: pinnedAgent.revision,
+    agentId: pinnedAgent.agentId,
+    skills: [pinnedSkill],
     repositoryRoot: value.codingWorkspace.rootPath,
     modelId: value.agent.modelId,
     message: task.request,
@@ -2281,6 +2314,7 @@ test("fans coding work through one Runtime parent and persists isolated children
   expect(runtime.runCalls[0]?.taskSpecDigest).toMatch(/^sha256:/);
   expect(runtime.runCalls[0]?.authorityDigest).toMatch(/^sha256:/);
   expect(runtime.runCalls[0]?.effectiveInputDigest).toMatch(/^sha256:/);
+  expect(JSON.stringify(runtime.runCalls[0])).not.toContain(latestSkill.digest);
   expect(runtime.runCalls[0]?.instructions.some((instruction) =>
     instruction.startsWith("AUTHORIZED_CODING_AUTONOMY\n"))).toBe(true);
   expect(JSON.stringify(runtime.runCalls[0])).toContain("agent_task.spawn");

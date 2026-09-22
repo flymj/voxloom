@@ -551,6 +551,27 @@ async function routeRequest(
       await requestBody(request),
     )));
   }
+  const agentSkills = path.match(/^\/api\/admin\/v1\/agents\/([^/]+)\/skills$/u);
+  if (agentSkills !== null) {
+    const agentId = decodeURIComponent(agentSkills[1]!);
+    if (request.method === "GET") {
+      return jsonResponse(200, { skills: admin.listAgentSkills(agentId), selected: admin.agent(agentId).skills ?? [] });
+    }
+    if (request.method === "POST") {
+      const body = z.object({
+        source: z.string().trim().min(1).max(4096),
+        name: z.string().min(1).max(128).optional(),
+        force: z.boolean().default(false),
+      }).strict().parse(await requestBody(request));
+      const { source, ...options } = body;
+      return jsonResponse(201, { installed: admin.installAgentSkill(agentId, source, options) });
+    }
+  }
+  const agentSkillRemove = path.match(/^\/api\/admin\/v1\/agents\/([^/]+)\/skills\/([^/]+)$/u);
+  if (agentSkillRemove !== null && request.method === "DELETE") {
+    admin.removeAgentSkill(decodeURIComponent(agentSkillRemove[1]!), decodeURIComponent(agentSkillRemove[2]!));
+    return jsonResponse(200, { removed: true });
+  }
   const agentMatch = path.match(/^\/api\/admin\/v1\/agents\/([^/]+)$/u);
   if (agentMatch !== null && request.method === "PATCH") {
     const body = agentPatchSchema.parse(await requestBody(request));

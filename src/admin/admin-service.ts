@@ -24,6 +24,7 @@ import {
   RevisionConflictError,
 } from "../storage/registry.ts";
 import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
+import { AgentSkillStore } from "../skills/agent-skill-store.ts";
 import { CodingTaskService } from "../coding/task-service.ts";
 import { createWaitingPromptAnchor } from "../coding/task-lineage.ts";
 import type { CodingTaskStatus } from "../coding/task-model.ts";
@@ -290,6 +291,9 @@ export class AdminService {
   }
 
   createAgent(input: AgentCreateInput): AgentDefinition {
+    if ((input.skills?.length ?? 0) > 0) {
+      throw new Error("Create the Agent before installing and selecting its skills");
+    }
     return this.#registry.createAgent(input);
   }
 
@@ -298,10 +302,41 @@ export class AdminService {
     expectedRevision: number,
     patch: Partial<AgentCreateInput>,
   ): AgentDefinition {
+    if (patch.skills !== undefined && patch.skills.length > 0) {
+      this.agent(agentId);
+      new AgentSkillStore(this.#requirePaths().root).scope(agentId, patch.skills);
+    }
     return revisionChecked(
       () => this.#registry.updateAgent(agentId, expectedRevision, patch),
       () => this.agent(agentId).revision,
     );
+  }
+
+  listAgentSkills(agentId: string) {
+    this.agent(agentId);
+    return new AgentSkillStore(this.#requirePaths().root).list(agentId);
+  }
+
+  installAgentSkill(agentId: string, source: string, options: { name?: string | undefined; force?: boolean | undefined } = {}) {
+    const agent = this.agent(agentId);
+    if (agent.kind === "qca") throw new Error("Remote Agents do not support local skill installation");
+    const paths = this.#requirePaths();
+    const authorizedSource = assertAccountResourcePath(paths, source);
+    return new AgentSkillStore(paths.root).install(agentId, authorizedSource, options);
+  }
+
+  removeAgentSkill(agentId: string, name: string): void {
+    const agent = this.agent(agentId);
+    new AgentSkillStore(this.#requirePaths().root).remove(agentId, name, agent.skills ?? []);
+  }
+
+  resolveAgentSkills(agentId: string, names: readonly string[]) {
+    this.agent(agentId);
+    return new AgentSkillStore(this.#requirePaths().root).select(agentId, names);
+  }
+
+  selectAgentSkills(agentId: string, expectedRevision: number, names: readonly string[]): AgentDefinition {
+    return this.updateAgent(agentId, expectedRevision, { skills: this.resolveAgentSkills(agentId, names) });
   }
 
   setAgentEnabled(

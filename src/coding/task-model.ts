@@ -1,4 +1,4 @@
-import type { AgentLimits, CodingExecutionMode } from "../domain.ts";
+import type { AgentSkillRef, AgentLimits, CodingExecutionMode } from "../domain.ts";
 
 interface CodingTaskBriefBase {
   intention: string;
@@ -100,6 +100,8 @@ export interface CodingTaskRecord {
   agentId: string;
   agentRevision: number;
   agentSnapshot: {
+    // Optional for persisted tasks admitted before Agent-owned skills.
+    skills?: AgentSkillRef[];
     displayName: string;
     instructions: string;
     modelId: string;

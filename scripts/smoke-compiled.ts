@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -249,6 +249,7 @@ let consoleEvidence: {
   updatedCodingExecutionMode: "background";
   createdRevision: number;
   updatedRevision: number;
+  agentSkills: "passed";
 };
 try {
   const startupTimeout = setTimeout(() => consoleProcess.kill("SIGKILL"), 5_000);
@@ -313,6 +314,17 @@ try {
   ) {
     throw new Error("compiled console Agent creation failed");
   }
+  const skillSource = join(root, "compiled-skill");
+  mkdirSync(skillSource);
+  writeFileSync(join(skillSource, "SKILL.md"), "---\nname: compiled-skill\ndescription: Verify packaged Skill installation\n---\nRead original sources.\n");
+  const skillResponse = await fetch(`${origin}/api/admin/v1/agents/${created.agentId}/skills`, {
+    method: "POST", headers: mutationHeaders, body: JSON.stringify({ source: skillSource }),
+  });
+  const skill = await skillResponse.json() as { installed?: { name: string; digest: string } };
+  if (skillResponse.status !== 201 || skill.installed?.name !== "compiled-skill" || !/^[0-9a-f]{64}$/u.test(skill.installed.digest)) {
+    throw new Error("compiled Agent Skill installation failed");
+  }
+  const skillRef = { name: skill.installed.name, digest: skill.installed.digest };
   const updatedResponse = await fetch(
     `${origin}/api/admin/v1/agents/${created.agentId}`,
     {
@@ -322,6 +334,7 @@ try {
         expectedRevision: created.revision,
         displayName: "Compiled Console Agent Updated",
         codingExecutionMode: "background",
+        skills: [skillRef],
       }),
     },
   );
@@ -337,6 +350,11 @@ try {
     updated.revision !== created.revision + 1
   ) {
     throw new Error("compiled console revision update failed");
+  }
+  const skillsResponse = await fetch(`${origin}/api/admin/v1/agents/${created.agentId}/skills`, { headers: authorization });
+  const listedSkills = await skillsResponse.json() as { selected?: unknown; skills?: Array<{ name: string }> };
+  if (skillsResponse.status !== 200 || JSON.stringify(listedSkills.selected) !== JSON.stringify([skillRef]) || listedSkills.skills?.[0]?.name !== "compiled-skill") {
+    throw new Error("compiled Agent Skill selection readback failed");
   }
   for (let sample = 0; sample < 12; sample += 1) {
     for (const descendant of inspectDescendants(consoleProcess.pid)) {
@@ -357,6 +375,7 @@ try {
     updatedCodingExecutionMode: "background",
     createdRevision: created.revision,
     updatedRevision: updated.revision,
+    agentSkills: "passed",
   };
   consoleProcess.kill("SIGTERM");
   const consoleExit = await consoleProcess.exited;

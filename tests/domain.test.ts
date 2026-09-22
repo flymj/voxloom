@@ -31,6 +31,7 @@ describe("domain boundary", () => {
       }),
     ).toMatchObject({
       capabilityPacks: ["assistant"],
+      skills: [],
       codingExecutionMode: "background",
       limits: {
         maxConcurrentTasks: null,
@@ -40,6 +41,38 @@ describe("domain boundary", () => {
         maxToolCallsPerTask: null,
       },
     });
+  });
+
+  test("accepts canonical immutable Skill references and rejects ambiguous references", () => {
+    const base = {
+      displayName: "Helper",
+      instructions: "Answer briefly.",
+      modelId: "openai:gpt-5",
+    };
+    const digest = "a".repeat(64);
+    expect(agentCreateSchema.parse({
+      ...base,
+      skills: [{ name: "release-notes", digest }],
+    }).skills).toEqual([{ name: "release-notes", digest }]);
+
+    for (const skills of [
+      [{ name: "Release-Notes", digest }],
+      [{ name: "../release-notes", digest }],
+      [{ name: "release-notes", digest: "A".repeat(64) }],
+      [{ name: "release-notes", digest }, { name: "release-notes", digest }],
+    ]) {
+      expect(() => agentCreateSchema.parse({ ...base, skills })).toThrow();
+    }
+
+    const maximumSelection = Array.from({ length: 64 }, (_, index) => ({
+      name: `skill-${index}`,
+      digest,
+    }));
+    expect(agentCreateSchema.parse({ ...base, skills: maximumSelection }).skills).toHaveLength(64);
+    expect(() => agentCreateSchema.parse({
+      ...base,
+      skills: [...maximumSelection, { name: "skill-64", digest }],
+    })).toThrow(/64|too_big/i);
   });
 
   test("accepts foreground as an explicit Agent coding execution mode", () => {
@@ -223,6 +256,18 @@ describe("domain boundary", () => {
       qcaAgentId: "agent_00o8tennlspa8gg24bn9",
       qcaEnvironmentId: "env_00o8t90v62cxtaibrvv3",
     });
+  });
+
+  test("rejects local Skill selection on a remote qca Agent", () => {
+    expect(() => agentCreateSchema.parse({
+      displayName: "Remote specialist",
+      instructions: "Displayed on the roster only.",
+      modelId: "qca:remote",
+      kind: "qca",
+      qcaAgentId: "agent_00o8tennlspa8gg24bn9",
+      qcaEnvironmentId: "env_00o8t90v62cxtaibrvv3",
+      skills: [{ name: "release-notes", digest: "a".repeat(64) }],
+    })).toThrow(/qca.*Skill/i);
   });
 
   test("rejects a qca Agent with missing or malformed platform identifiers", () => {

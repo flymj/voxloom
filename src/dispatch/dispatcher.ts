@@ -1036,6 +1036,8 @@ export class Dispatcher {
             ),
             workspaceId: installation.workspaceId,
             instructionRevision: agent.revision,
+            agentId: agent.agentId,
+            skills: agent.skills,
             requestedCapabilities: authority.requestedCapabilities,
             ...(authority.repositoryRoot === undefined
               ? {}

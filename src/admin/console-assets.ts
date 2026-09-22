@@ -378,6 +378,7 @@ function clearSession() {
   ["agents", "channels", "discovered", "installations", "workspaces", "announcements", "announcementTargets"].forEach(function(key) { state[key] = []; });
   ["overview", "scopedTasks", "taskDetail", "knowledge", "settings", "integrations", "models", "knowloomStatus", "knowloomKbs", "qcaCatalog", "provisions"].forEach(function(key) { state[key] = null; });
   ["selectedAnnouncementAgent", "selectedKnowledgeInstallation", "selectedTaskInstallation", "modelsError", "integrationsError", "knowloomError", "qcaCatalogError", "provisionsError"].forEach(function(key) { state[key] = ""; });
+  state.agentSkillCatalog = {};
   state.aggregateTasks = { total: 0, states: {} };
   accountState.users = null; accountState.invitations = []; accountState.error = "";
   closeDialog(); dialogTitle.textContent = ""; dialogKicker.textContent = "";
@@ -679,9 +680,28 @@ function qcaIdentityFields(item) {
   return field("qcaAgentId", "远端 Agent", item.qcaAgentId || "", { type: "select", choices: choices(agentItems, item.qcaAgentId || "", "请选择远端 Agent"), hint: "版本在每次委派时按平台当时的值钉住，不保存在这条记录里。" })
     + field("qcaEnvironmentId", "远端环境", item.qcaEnvironmentId || "", { type: "select", choices: choices(environmentItems, item.qcaEnvironmentId || "", "请选择环境"), hint: "远端会话在这个环境里运行。" });
 }
+function selectedAgentSkills(form) {
+  return Array.from(form.querySelectorAll('select[name="agentSkill"]')).filter(function(input) { return input.value; }).map(function(input) { return { name: input.dataset.skillName, digest: input.value }; });
+}
+function agentSkillFields(item) {
+  if (!item.agentId) return '<div class="form-note is-wide">创建 Agent 后，可以为它安装并选择专属 Skill。</div>';
+  const installed = ((state.agentSkillCatalog || {})[item.agentId] || []);
+  const selected = item.skills || [];
+  const names = Array.from(new Set(installed.map(function(skill) { return skill.name; }).concat(selected.map(function(skill) { return skill.name; })))).sort();
+  const rows = names.map(function(name) {
+    const current = installed.find(function(skill) { return skill.name === name; });
+    const chosen = selected.find(function(skill) { return skill.name === name; });
+    const versions = [{ value: "", label: "不启用" }];
+    if (current) versions.push({ value: current.digest, label: "启用已安装版本" });
+    if (chosen && (!current || current.digest !== chosen.digest)) versions.push({ value: chosen.digest, label: "保持已选版本" });
+    return '<label class="field"><span>' + esc(name) + '</span><select name="agentSkill" data-skill-name="' + esc(name) + '">' + choices(versions, chosen ? chosen.digest : "") + '</select><small>' + esc(current ? current.description : "已保留的技能版本") + '</small></label>';
+  }).join("");
+  return '<div class="field is-wide"><span class="fieldset-label">专属 Skill</span><div class="form-grid">' + (rows || '<p>还没有安装 Skill。</p>') + '</div><small>只为这个 Agent 启用。固定修订和运行中的任务继续使用原版本；直连聊天暂不执行 Skill 工具。</small><details><summary>安装 Skill</summary>' + field("skillSource", "来源目录", "", { required: false, hint: state.operator ? "目录内需有 SKILL.md。安装完成后选择启用。" : "请选择本帐号项目目录内含 SKILL.md 的目录。" }) + '<label><input type="checkbox" name="skillForce"> 替换同名安装包</label><button type="button" class="quiet-button small-button" data-action="agent-skill-install" data-id="' + esc(item.agentId) + '" data-mutation>安装</button></details></div>';
+}
 function agentLocalFields(item) {
   return modelIdField(item.modelId || "")
     + knowloomKbField(agentKbIds(item))
+    + agentSkillFields(item)
     + field("dreamTime", "梦境时刻", item.dreamTime || "", { required: false, hint: "每天 HH:mm（本机时区）自省聊天记录并沉淀知识；留空表示不做梦" })
     + '<div class="field is-wide"><span class="fieldset-label">能力</span><div class="check-row"><label class="check-card"><input type="checkbox" name="assistant" ' + (item.capabilityPacks.includes("assistant") ? "checked" : "") + '><strong>问答助手</strong><small>回答问题、使用会话知识；默认不带编程工具。</small></label><label class="check-card"><input type="checkbox" name="coding" ' + (item.capabilityPacks.includes("coding") ? "checked" : "") + '><strong>编程</strong><small>包含文件、终端、Git 和子代理能力。</small></label></div></div>'
     + codingExecutionModeField(item.codingExecutionMode || "background")
@@ -849,6 +869,8 @@ function snapshotAgentForm(form) {
     : ["coding"];
   return {
     displayName: String(values.get("displayName") || ""),
+    agentId: form.dataset.objectId || "",
+    skills: selectedAgentSkills(form),
     modelId: String(values.get("modelId") || ""),
     instructions: String(values.get("instructions") || ""),
     capabilityPacks: capabilityPacks,
@@ -895,6 +917,7 @@ async function submitForm(form) {
     const selectedKbs = Array.from(form.querySelectorAll('input[name="knowloomKb"]:checked')).map(function(input) { return input.value; });
     const typedKbs = String(values.get("knowloomKbs") || "").split(",").map(function(item) { return item.trim(); }).filter(Boolean);
     body = { displayName: values.get("displayName"), pzoneAccess: remote ? "off" : String(values.get("pzoneAccess") || "off"), modelId: remote ? "qca:remote" : values.get("modelId"), instructions: values.get("instructions"), capabilityPacks: capabilities, codingExecutionMode: remote ? "background" : values.get("codingExecutionMode"), knowloomKbs: remote ? [] : (selectedKbs.length ? selectedKbs : typedKbs), dreamTime: remote ? null : (String(values.get("dreamTime") || "").trim() || null), discloseKnowledgeSources: Boolean(values.get("discloseKnowledgeSources")), discloseCodePaths: Boolean(values.get("discloseCodePaths")), limits: remote ? { maxConcurrentTasks: null, maxChildAgentsPerTask: null, maxTaskRuntimeSeconds: null, maxChildRuntimeSeconds: null, maxToolCallsPerTask: null } : { maxConcurrentTasks: numberOrNull(values.get("maxConcurrentTasks")), maxChildAgentsPerTask: numberOrNull(values.get("maxChildAgentsPerTask")), maxTaskRuntimeSeconds: numberOrNull(values.get("maxTaskRuntimeSeconds")), maxChildRuntimeSeconds: numberOrNull(values.get("maxChildRuntimeSeconds")), maxToolCallsPerTask: numberOrNull(values.get("maxToolCallsPerTask")) }, kind: agentKind, qcaAgentId: remote ? values.get("qcaAgentId") : "", qcaEnvironmentId: remote ? values.get("qcaEnvironmentId") : "" };
+    body.skills = remote ? [] : selectedAgentSkills(form);
     if (form.dataset.objectId) { path = "/agents/" + encodeURIComponent(form.dataset.objectId); method = "PATCH"; body.expectedRevision = revision; } else path = "/agents";
   } else if (kind === "channel-create") {
     if (values.get("provider") === "pzone") validatePzoneConnection(values);
@@ -994,7 +1017,17 @@ document.addEventListener("click", async function(event) {
   if (action === "provision-provider-delete") { return await mutate("/provisions/providers/" + encodeURIComponent(element.dataset.id) + "/delete", "POST", {}, "Provider provision 已删除"); }
   if (action === "provision-channel-delete") { return await mutate("/provisions/channels/" + encodeURIComponent(element.dataset.id) + "/delete", "POST", {}, "渠道 provision 已删除"); }
   if (action === "agent-create") { await ensureModels(); guard(generation); await ensureQcaCatalog(); guard(generation); if (state.knowloomKbs === null) await loadKnowloomKbs(); guard(generation); return openForm("agent", null); }
-  if (action === "agent-edit") { await ensureModels(); guard(generation); await ensureQcaCatalog(); guard(generation); if (state.knowloomKbs === null) await loadKnowloomKbs(); guard(generation); const item = state.agents.find(function(a) { return a.agentId === element.dataset.id; }); openForm("agent", item); document.querySelector("#editor-form").dataset.objectId = item.agentId; return; }
+  if (action === "agent-edit") { await ensureModels(); guard(generation); await ensureQcaCatalog(); guard(generation); if (state.knowloomKbs === null) await loadKnowloomKbs(); guard(generation); const item = state.agents.find(function(a) { return a.agentId === element.dataset.id; }); const catalog = await api("/agents/" + encodeURIComponent(item.agentId) + "/skills"); guard(generation); state.agentSkillCatalog = state.agentSkillCatalog || {}; state.agentSkillCatalog[item.agentId] = catalog.skills; openForm("agent", item); document.querySelector("#editor-form").dataset.objectId = item.agentId; return; }
+  if (action === "agent-skill-install") {
+    const form = element.closest("form"); const values = new FormData(form); const source = String(values.get("skillSource") || "").trim();
+    if (!source) throw new Error("请填写 Skill 来源目录。");
+    const draft = snapshotAgentForm(form); const revision = Number(form.dataset.revision); const id = element.dataset.id;
+    try { setBusy(true); await api("/agents/" + encodeURIComponent(id) + "/skills", { method: "POST", body: { source: source, force: Boolean(values.get("skillForce")) } }); guard(generation);
+      const catalog = await api("/agents/" + encodeURIComponent(id) + "/skills"); guard(generation); state.agentSkillCatalog = state.agentSkillCatalog || {}; state.agentSkillCatalog[id] = catalog.skills;
+      openForm("agent", Object.assign({}, draft, { revision: revision })); document.querySelector("#editor-form").dataset.objectId = id; notify("Skill 已安装；请选择启用版本并保存 Agent。", false);
+    } finally { if (generation === state.generation) setBusy(false); }
+    return;
+  }
   if (action === "agent-toggle") { const item = state.agents.find(function(a) { return a.agentId === element.dataset.id; }); return await mutate("/agents/" + encodeURIComponent(item.agentId) + "/" + (item.enabled ? "disable" : "enable"), "POST", { expectedRevision: item.revision }, item.enabled ? "Agent 已停用" : "Agent 已启用"); }
   if (action === "qca-catalog-refresh") { const form = element.closest("form"); if (!form) return; const objectId = form.dataset.objectId || ""; const revision = form.dataset.revision || ""; const snapshot = snapshotAgentForm(form); setBusy(true); try { await ensureQcaCatalog(true); guard(generation); } finally { if (generation === state.generation) setBusy(false); } openForm("agent", snapshot); const rebuilt = document.querySelector("#editor-form"); if (objectId) rebuilt.dataset.objectId = objectId; rebuilt.dataset.revision = revision; return; }
   if (action === "channel-create") return openForm("channel-create", null);

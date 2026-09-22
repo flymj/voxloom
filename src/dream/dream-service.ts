@@ -200,6 +200,8 @@ export class DreamService {
           sessionScopeId: `${installation.installationId}:dream:${day}`,
           workspaceId: installation.workspaceId,
           instructionRevision: agent.revision,
+          agentId: agent.agentId,
+          skills: agent.skills,
           requestedCapabilities: ["read"],
           instructions: [agent.instructions, DREAM_INSTRUCTION],
           modelId: agent.modelId,

@@ -334,7 +334,11 @@ export class CodingTaskService {
       this.#reconcileAttemptOutbox(installation, admittedAt);
       return existing;
     }
+    if (this.executor.executorKind === "aerie" && agent.skills.length > 0) {
+      throw new Error("Agent-owned skills require the embedded Runtime executor; Aerie CLI does not support this scope yet");
+    }
     const agentSnapshot = {
+      skills: agent.skills.map((skill) => ({ ...skill })),
       displayName: agent.displayName,
       instructions: agent.instructions,
       modelId: agent.modelId,

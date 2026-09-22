@@ -4,7 +4,7 @@ import type {
   CodingAttemptInput,
   CodingTaskSpec,
 } from "../coding/task-attempt-model.ts";
-import type { RuntimeOutputEvent } from "../domain.ts";
+import type { AgentSkillRef, RuntimeOutputEvent } from "../domain.ts";
 import type { AerieCodingResultV1 } from "../aerie/coding-result-contract.ts";
 import type { RuntimeImageAttachment } from "../intake/intake-model.ts";
 
@@ -21,6 +21,8 @@ export interface CodingRuntimeChild extends IntegrableCodingChild {
 }
 
 export interface CodingRuntimeTaskInput {
+  agentId?: string;
+  skills?: readonly AgentSkillRef[];
   taskId: string;
   correlationId: string;
   sessionScopeId: string;

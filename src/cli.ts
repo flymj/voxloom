@@ -46,6 +46,7 @@ import {
   type ParsedOptions,
 } from "./cli-support.ts";
 import { skillCommand } from "./skills/cli-skill.ts";
+import { agentSkillCommand } from "./skills/agent-skill-cli.ts";
 import { runAutomationTick } from "./automation/tick-host.ts";
 import { ensureLocalAutomationResources } from "./automation/scheduler.ts";
 import type { AutomationJobStatus } from "./automation/model.ts";
@@ -75,7 +76,7 @@ interface ParsedInvocation {
 const HELP = `Usage:
   voxloom [--data-dir PATH] init [--json]
   voxloom [--data-dir PATH] agent add --name NAME --model MODEL [--instructions TEXT] [--capabilities assistant,coding] [--coding-execution-mode background|foreground] [--knowloom-kb KB[,KB...]] [--dream-time HH:mm|none] [--disclose-knowledge-sources true|false] [--disclose-code-paths true|false] [limits] [--json]
-  voxloom [--data-dir PATH] agent list|show|update|enable|disable [options] [--json]
+  voxloom [--data-dir PATH] agent list|show|update|enable|disable [options] [--skills NAME[,NAME...]] [--json]
   voxloom [--data-dir PATH] coding-workspace add|list|show|enable|disable [options] [--json]
   voxloom [--data-dir PATH] node list|show|configure|enable|disable [options] [--json]
   voxloom [--data-dir PATH] workspace-pool add|list|show|configure|enable|disable [options] [--json]
@@ -83,9 +84,9 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] job list|show|plan|cancel|retry [options] [--json]
   voxloom [--data-dir PATH] lease list [--job ID] [--json]
   voxloom [--data-dir PATH] skill-root list|add|sync|refresh [options] [--json]
-  voxloom [--data-dir PATH] skill list [--json]
-  voxloom [--data-dir PATH] skill install SOURCE [--root PATH] [--name NAME] [--force] [--json]
-  voxloom [--data-dir PATH] skill remove NAME [--root PATH] [--json]
+  voxloom [--data-dir PATH] skill list [--agent ID] [--json]
+  voxloom [--data-dir PATH] skill install SOURCE [--agent ID | --root PATH] [--name NAME] [--force] [--json]
+  voxloom [--data-dir PATH] skill remove NAME [--agent ID | --root PATH] [--json]
   voxloom [--data-dir PATH] config show|set [--knowloom-mcp-url URL] [--max-concurrent-inbox N] [--json]
   voxloom [--data-dir PATH] provider list|upsert|delete|discover|import [options] [--json]
   voxloom [--data-dir PATH] model list|upsert|delete|test [options] [--json]
@@ -177,6 +178,7 @@ function integer(options: ParsedOptions, name: string, requiredValue = true): nu
 }
 
 const AGENT_CONFIG_OPTIONS = [
+  "--skills",
   "--name",
   "--model",
   "--instructions",
@@ -469,6 +471,9 @@ async function agentCommand(
   const action = args[0] ?? "";
   if (action === "add") {
     const options = parseOptions(args.slice(1), AGENT_CONFIG_OPTIONS);
+    if ((options.values.get("--skills") ?? "").trim() !== "") {
+      throw new Error("Create the Agent first, then install its skills and select them with agent update --skills");
+    }
     const capabilities = agentCapabilities(options);
     const codingExecutionMode = agentCodingExecutionMode(options);
     const limits = agentLimits(options);
@@ -514,6 +519,10 @@ async function agentCommand(
       ...AGENT_CONFIG_OPTIONS,
     ]);
     const patch: Partial<AgentCreateInput> = {};
+    if (options.values.has("--skills")) {
+      const names = (options.values.get("--skills") ?? "").split(",").map((name) => name.trim()).filter(Boolean);
+      patch.skills = admin.resolveAgentSkills(required(options, "--agent"), names);
+    }
     const displayName = options.values.get("--name");
     const modelId = options.values.get("--model");
     const instructions = options.values.get("--instructions");
@@ -2171,6 +2180,9 @@ export async function runCli(
         command === "provider" ||
         command === "model"
       ) {
+        if (command === "skill" && args.some((arg) => optionName(arg) === "--agent")) {
+          return agentSkillCommand(admin, args, invocation.json);
+        }
         const runtime = await RuntimeHost.start({
           paths: invocation.paths,
           sessionStore: registry,
