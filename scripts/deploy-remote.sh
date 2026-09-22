@@ -54,6 +54,7 @@ mkdir -p "\$TMPDIR"
 services_stopped=0
 binary_replaced=0
 aerie_replaced=0
+backup_complete=0
 rollback_on_failure() {
   status="\$?"
   trap - EXIT
@@ -68,6 +69,22 @@ rollback_on_failure() {
     fi
     if test "\$aerie_replaced" -eq 1 && test -e "${REMOTE_AERIE_BIN}.previous"; then
       cp -a "${REMOTE_AERIE_BIN}.previous" "${REMOTE_AERIE_BIN}"
+    fi
+    if test "\${backup_complete:-0}" -eq 1 && test -d "\${backup_dir:-}"; then
+      rm -f "${REMOTE_DATA_DIR}/registry.sqlite-wal" "${REMOTE_DATA_DIR}/registry.sqlite-shm"
+      find "${REMOTE_DATA_DIR}/workspaces" -type f \( -name 'workspace.sqlite-wal' -o -name 'workspace.sqlite-shm' \) -delete 2>/dev/null || true
+      for path in "\$backup_dir"/registry.sqlite "\$backup_dir"/registry.sqlite-wal "\$backup_dir"/registry.sqlite-shm; do
+        test -e "\$path" || continue
+        cp -a "\$path" "${REMOTE_DATA_DIR}/"
+      done
+      if test -d "\$backup_dir/workspaces"; then
+        while IFS= read -r -d '' workspace_db; do
+          relative="\${workspace_db#\$backup_dir/workspaces/}"
+          target_dir="${REMOTE_DATA_DIR}/workspaces/\$(dirname "\$relative")"
+          mkdir -p "\$target_dir"
+          cp -a "\$workspace_db" "\$target_dir/"
+        done < <(find "\$backup_dir/workspaces" -type f -name 'workspace.sqlite*' -print0)
+      fi
     fi
     if test "\$services_stopped" -eq 1; then
       systemctl --user start voxloom.service voxloom-console.service || true
@@ -107,6 +124,7 @@ if test -d "${REMOTE_DATA_DIR}/workspaces"; then
     cp -a "\$workspace_db" "\$target_dir/"
   done < <(find "${REMOTE_DATA_DIR}/workspaces" -type f -name 'workspace.sqlite*' -print0)
 fi
+backup_complete=1
 repair_report="\$(cd "${REMOTE_DIR}" && bunx bun@${BUN_VERSION} scripts/coding-projection-repair.ts --data-dir "${REMOTE_DATA_DIR}" --json)"
 printf '%s' "\$repair_report" | bunx bun@${BUN_VERSION} -e '
   const report = JSON.parse(await Bun.stdin.text());
@@ -124,13 +142,20 @@ printf '%s' "\$projection_report" | bunx bun@${BUN_VERSION} -e '
   if ((report.reports || []).some((item) => item.intakeProjection?.lag !== 0 || item.intakeProjection?.matches !== true)) throw new Error("intake projection lag or divergence remains");
 '
 expected_runtime="\$(git -C "${REMOTE_RUNTIME_DIR}" rev-parse HEAD)"
-candidate_report="\$(VOXLOOM_CODING_EXECUTOR=aerie VOXLOOM_AERIE_BINARY="${REMOTE_AERIE_BIN}.next" "${REMOTE_BIN}.next" --data-dir "${REMOTE_DATA_DIR}" doctor --json || true)"
-printf '%s' "\$candidate_report" | EXPECTED_RUNTIME="\$expected_runtime" bunx bun@${BUN_VERSION} -e '
+effective_executor="\$(systemctl --user show voxloom.service -p Environment --value | tr ' ' '\n' | sed -n 's/^VOXLOOM_CODING_EXECUTOR=//p' | head -1)"
+effective_executor="\${effective_executor:-runtime}"
+if test "\$effective_executor" = aerie; then
+  candidate_report="\$(VOXLOOM_CODING_EXECUTOR=aerie VOXLOOM_AERIE_BINARY="${REMOTE_AERIE_BIN}.next" "${REMOTE_BIN}.next" --data-dir "${REMOTE_DATA_DIR}" doctor --json || true)"
+else
+  candidate_report="\$(VOXLOOM_CODING_EXECUTOR="\$effective_executor" "${REMOTE_BIN}.next" --data-dir "${REMOTE_DATA_DIR}" doctor --json || true)"
+fi
+printf '%s' "\$candidate_report" | EXPECTED_RUNTIME="\$expected_runtime" EFFECTIVE_EXECUTOR="\$effective_executor" bunx bun@${BUN_VERSION} -e '
   const report = JSON.parse(await Bun.stdin.text());
   const coding = report.codingExecutor;
-  if (coding?.kind !== "aerie" || coding?.status !== "ready") throw new Error("staged Aerie executor is not ready");
-  if (!String(coding.runtimeBuildId || "").startsWith("git:" + process.env.EXPECTED_RUNTIME + ":")) throw new Error("staged Aerie Runtime revision mismatch");
-  if (coding.pathFirewall !== "passed" || (coding.issues?.length ?? 0) !== 0) throw new Error("staged Aerie readiness gate failed");
+  const expected = process.env.EFFECTIVE_EXECUTOR;
+  if (coding?.kind !== expected || coding?.status !== "ready") throw new Error("staged coding executor is not ready for " + expected);
+  if (expected === "aerie" && !String(coding.runtimeBuildId || "").startsWith("git:" + process.env.EXPECTED_RUNTIME + ":")) throw new Error("staged Aerie Runtime revision mismatch");
+  if (coding.pathFirewall !== "passed" || (coding.issues?.length ?? 0) !== 0) throw new Error("staged coding executor readiness gate failed");
   const release = report.codingProtocolRelease;
   if (release?.eventSchemaSupport !== "ready") throw new Error("candidate does not support stored coding events");
   if (release?.projection?.lag !== 0 || release?.projection?.divergenceCount !== 0) throw new Error("candidate projection gate failed");

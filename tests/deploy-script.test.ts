@@ -14,11 +14,29 @@ test("deployment pins the build runtime and stages both unified binaries", () =>
   expect(script).toContain("Aerie Runtime revision mismatch");
 });
 
-test("candidate doctor validates the staged Aerie binary before replacement", () => {
+test("candidate doctor gates the service's effective coding executor", () => {
+  // The gate reads the executor the service actually runs with, defaulting to
+  // runtime, instead of hard-coding aerie.
+  expect(script).toContain(
+    "systemctl --user show voxloom.service -p Environment --value",
+  );
+  expect(script).toContain("s/^VOXLOOM_CODING_EXECUTOR=//p");
+  expect(script).toContain("effective_executor:-runtime");
+  // Aerie is only forced when it is the effective executor.
   expect(script).toContain(
     'VOXLOOM_CODING_EXECUTOR=aerie VOXLOOM_AERIE_BINARY="${REMOTE_AERIE_BIN}.next" "${REMOTE_BIN}.next" --data-dir',
   );
-  expect(script).toContain('coding?.kind !== "aerie" || coding?.status !== "ready"');
+  expect(script).toContain("EFFECTIVE_EXECUTOR=");
+  expect(script).toContain("const expected = process.env.EFFECTIVE_EXECUTOR;");
+  expect(script).toContain(
+    'coding?.kind !== expected || coding?.status !== "ready"',
+  );
+  expect(script).toContain('expected === "aerie" &&');
+  expect(script).toContain("Aerie Runtime revision mismatch");
+  // The old hard-coded aerie-only gate must be gone.
+  expect(script).not.toContain(
+    'coding?.kind !== "aerie" || coding?.status !== "ready"',
+  );
 });
 
 test("post-deploy doctor accepts the default Runtime and keeps explicit Aerie strict", () => {
@@ -34,6 +52,25 @@ test("deployment waits through activation and restores both binaries on failure"
   expect(script).not.toContain("sleep 3");
   expect(script).toContain("cp -a \"${REMOTE_BIN}.previous\" \"${REMOTE_BIN}\"");
   expect(script).toContain("cp -a \"${REMOTE_AERIE_BIN}.previous\" \"${REMOTE_AERIE_BIN}\"");
+});
+
+test("rollback restores the pre-deploy data backup so the previous binary can start", () => {
+  // The backup is marked complete only after registry + workspace snapshots exist.
+  expect(script).toContain("backup_complete=1");
+  // The failure trap clears stale journals and restores the backed-up data.
+  expect(script).toContain(
+    'rm -f "${REMOTE_DATA_DIR}/registry.sqlite-wal" "${REMOTE_DATA_DIR}/registry.sqlite-shm"',
+  );
+  expect(script).toContain("backup_complete:-0");
+
+  const trapStart = script.indexOf("rollback_on_failure()");
+  const trapEnd = script.indexOf("trap rollback_on_failure EXIT");
+  const restore = script.indexOf(
+    'rm -f "${REMOTE_DATA_DIR}/registry.sqlite-wal"',
+  );
+  expect(trapStart).toBeGreaterThan(-1);
+  expect(restore).toBeGreaterThan(trapStart);
+  expect(restore).toBeLessThan(trapEnd);
 });
 
 test("deployment still validates doctor JSON when historical diagnostics exit non-zero", () => {
