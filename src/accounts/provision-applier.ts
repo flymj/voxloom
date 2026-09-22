@@ -131,8 +131,14 @@ export async function applyTenantProvisions(options: {
     const existingProvider = Object.prototype.hasOwnProperty.call(current.providers, provision.providerId)
       ? current.providers[provision.providerId]
       : undefined;
-    const proxyOwned = typeof existingProvider === "object" && existingProvider !== null &&
-      (existingProvider as Record<string, unknown>).base_url === proxyBase;
+    const storedUrl = typeof existingProvider === "object" && existingProvider !== null
+      ? String((existingProvider as Record<string, unknown>).base_url ?? "")
+      : "";
+    // A previous parent listener is still the platform binding. Only a
+    // different host or path is an account-owned endpoint.
+    const previousPlatformBinding = storedUrl.replace(/\/+$/u, "") !== proxyBase
+      && platformProxyBinding(storedUrl, provision.providerId);
+    const proxyOwned = storedUrl.replace(/\/+$/u, "") === proxyBase || previousPlatformBinding;
     if (!managed && existingProvider !== undefined && !proxyOwned) {
       errors.push(`provider ${provision.providerId}: collides with an account-owned provider; skipped`);
       continue;
@@ -147,8 +153,16 @@ export async function applyTenantProvisions(options: {
       });
       // Provider ownership is established even when some catalog rows fail.
       // A pending digest keeps those rows retryable on the next sync/restart.
-      providers[provision.providerId] = { digest: `pending:${entry}`, models: known?.models ?? [] };
-      const synced = await syncProvisionModels(options, provision, known?.models ?? [], managed, current);
+      const adopted = previousPlatformBinding ? selfOwnedProvisionModels(provision, current) : [];
+      providers[provision.providerId] = { digest: `pending:${entry}`, models: known?.models ?? adopted };
+      const synced = await syncProvisionModels(
+        options,
+        provision,
+        known?.models ?? adopted,
+        managed || previousPlatformBinding,
+        current,
+        previousPlatformBinding && known === undefined,
+      );
       providers[provision.providerId] = {
         digest: synced.errors.length > 0 ? `pending:${entry}` : entry,
         models: synced.models,
@@ -380,6 +394,24 @@ async function syncProvisionModels(
     }
   }
   return { errors, models: [...models] };
+}
+
+function platformProxyBinding(baseUrl: string, providerId: string): boolean {
+  try {
+    const url = new URL(baseUrl);
+    const loopback = url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "::1";
+    return loopback && url.pathname.replace(/\/+$/u, "") === `/p/${providerId}`;
+  } catch {
+    return false;
+  }
+}
+
+function selfOwnedProvisionModels(provision: SharedProviderProvision, snapshot: RuntimeSnapshot): string[] {
+  return provision.models.filter(modelId => {
+    const entry = snapshot.catalog[sharedModelId(provision.providerId, modelId)];
+    return typeof entry === "object" && entry !== null
+      && (entry as Record<string, unknown>).provider === provision.providerId;
+  });
 }
 
 function proxyFromEnvironment(): ProvisionProxyEndpoint | null {

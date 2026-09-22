@@ -569,6 +569,41 @@ test("a provider colliding with an account-owned endpoint is skipped and retried
   registry.close();
 });
 
+test("a stale platform proxy port is rebound without resetting probed capabilities", async () => {
+  const platform = fixture();
+  const tenant = fixture();
+  writeProvisionsRoot(platform.root, withProviderProvision(readProvisionsRoot(platform.root), provider));
+  distributeProvisions(platform.root, tenant.root);
+  const registry = Registry.open(tenant.registryDb);
+  const credentials = CredentialStore.open(tenant.credentialsFile);
+  const catalog: Record<string, Record<string, unknown>> = {
+    "shared-openai.gpt-4o": { provider: "shared-openai", capabilities: ["text_generation", "vision", "tool_call"] },
+  };
+  const providers: Record<string, Record<string, unknown>> = {
+    "shared-openai": { base_url: "http://127.0.0.1:38975/p/shared-openai", api_format: "openai" },
+  };
+  const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+  const runtimeConfig: ProvisionRuntimeConfig = async (method, params = {}) => {
+    calls.push({ method, params });
+    if (method === "runtime.config.upsert_provider") providers[String(params.provider_id)] = { ...params };
+    if (method === "runtime.config.upsert_model") catalog[String(params.model_id)] = { ...params, provider: params.provider_id };
+    return { config: { providers, catalog } };
+  };
+  try {
+    const report = await applyTenantProvisions({
+      root: tenant.root, registry, credentials, runtimeConfig,
+      proxy: { url: "http://127.0.0.1:43615", token: "live-parent-token" },
+    });
+    expect(report.errors).toEqual([]);
+    expect(providers["shared-openai"]).toMatchObject({
+      base_url: "http://127.0.0.1:43615/p/shared-openai", api_key: "live-parent-token",
+    });
+    expect(catalog["shared-openai.gpt-4o"]!.capabilities).toEqual(["text_generation", "vision", "tool_call"]);
+    expect(calls.filter(call => call.method === "runtime.config.upsert_model")).toEqual([]);
+    expect(readProvisionsStateRoot(tenant.root)?.providers["shared-openai"]?.models).toEqual(["gpt-4o"]);
+  } finally { registry.close(); }
+});
+
 test("models already registered through the proxy are re-synced, not treated as collisions", async () => {
   const platform = fixture();
   const tenant = fixture();
