@@ -149,7 +149,7 @@ describe("conversation repository bindings", () => {
     const db = new Database(path); db.exec("DROP TABLE IF EXISTS installation_repository_bindings; UPDATE schema_meta SET version=38"); db.close();
     const before = registryContinuityDigest(path);
     const reopened = Registry.open(path); handles.push(reopened);
-    expect(reopened.schemaVersion()).toBe(39);
+    expect(reopened.schemaVersion()).toBe(40);
     expect(reopened.getInstallation(bound.installationId)?.repositoryBindings).toEqual([{
       bindingId: expect.any(String), codingWorkspaceId: a.codingWorkspaceId, ordinal: 0, revision: 1, accessMode: "controlled_write", isDefault: true,
     }]);

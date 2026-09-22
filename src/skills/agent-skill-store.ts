@@ -41,6 +41,17 @@ export type AgentSkillPackage = AgentSkillRef & {
   source: string;
 };
 
+export interface AgentSkillStoreLocations {
+  skillsDir: string;
+  snapshotsDir: string;
+  sourcesDir: string;
+}
+
+export interface AgentSkillPreparedInstall extends AgentSkillRef {
+  description: string;
+  source: string;
+}
+
 interface PackageFile {
   absolute: string;
   relative: string;
@@ -308,6 +319,16 @@ export class AgentSkillStore {
     this.#dataDir = canonicalDataDirectory(dataDir);
   }
 
+  locations(agentId: string): AgentSkillStoreLocations {
+    const id = idSchema.parse(agentId).toLowerCase();
+    const agentRoot = join(this.#dataDir, "agents", id);
+    return {
+      skillsDir: join(agentRoot, "skills"),
+      snapshotsDir: join(agentRoot, "skill-snapshots"),
+      sourcesDir: join(agentRoot, "skill-sources"),
+    };
+  }
+
   list(agentId: string): AgentSkillPackage[] {
     const id = idSchema.parse(agentId).toLowerCase();
     const agentRoot = join(this.#dataDir, "agents", id);
@@ -345,6 +366,15 @@ export class AgentSkillStore {
     source: string,
     options: { name?: string | undefined; force?: boolean | undefined } = {},
   ): AgentSkillPackage {
+    const prepared = this.stage(agentId, source, { name: options.name });
+    return this.installPrepared(agentId, prepared, { force: options.force });
+  }
+
+  stage(
+    agentId: string,
+    source: string,
+    options: { name?: string | undefined } = {},
+  ): AgentSkillPreparedInstall {
     const id = idSchema.parse(agentId).toLowerCase();
     const canonicalSource = sourceDirectory(source);
     const sourceInspection = inspectPackage(canonicalSource);
@@ -363,30 +393,10 @@ export class AgentSkillStore {
       ensureDirectory(this.#dataDir, path);
     }
 
-    const current = join(skillsRoot, name);
-    const currentStat = optionalLstat(current);
-    if (currentStat !== null) {
-      assertSafeExisting(current, "directory");
-      if (options.force !== true) {
-        throw new Error(`Agent Skill ${name} is already installed; pass force to replace it`);
-      }
-    }
-    const metadata = join(metadataRoot, `${name}.json`);
-    if (optionalLstat(metadata) !== null) assertSafeExisting(metadata, "file");
-
     const staging = join(stagingRoot, randomUUID());
     ensureDirectory(this.#dataDir, staging);
     const stagedCatalog = join(staging, "catalog");
     const stagedSource = join(stagedCatalog, name);
-    const stagedCurrent = join(staging, "current");
-    const stagedMetadata = join(staging, "metadata.json");
-    const backupCurrent = join(staging, "previous-current");
-    const backupMetadata = join(staging, "previous-metadata.json");
-
-    let publishedCurrent = false;
-    let backedUpCurrent = false;
-    let publishedMetadata = false;
-    let backedUpMetadata = false;
     try {
       ensureDirectory(this.#dataDir, stagedCatalog);
       copyPackage(sourceInspection, stagedSource);
@@ -411,21 +421,82 @@ export class AgentSkillStore {
       if (snapshotInspection.digest !== stagedInspection.digest) {
         throw new Error(`Agent Skill snapshot digest mismatch for ${name}`);
       }
-      copyPackage(snapshotInspection, stagedCurrent);
-      const currentInspection = inspectPackage(stagedCurrent);
-      if (currentInspection.digest !== stagedInspection.digest) {
-        throw new Error(`Agent Skill staged digest mismatch for ${name}`);
-      }
-      const metadataValue: PackageMetadata = {
-        schemaVersion: 1,
+      return {
+        name,
         digest: stagedInspection.digest,
+        description: stagedInspection.description,
         source: canonicalSource,
       };
+    } finally {
+      rmSync(staging, { recursive: true, force: true });
+    }
+  }
+
+  installPrepared(
+    agentId: string,
+    prepared: AgentSkillPreparedInstall,
+    options: {
+      force?: boolean | undefined;
+      replay?: boolean | undefined;
+      source?: string | undefined;
+    } = {},
+  ): AgentSkillPackage {
+    const id = idSchema.parse(agentId).toLowerCase();
+    const name = assertCanonicalName(prepared.name);
+    const digest = agentSkillRefSchema.shape.digest.parse(prepared.digest);
+    const source = options.source ?? prepared.source;
+    if (typeof source !== "string" || source.trim() === "" || source.includes("\0")) {
+      throw new Error("Agent Skill source description is required");
+    }
+    const agentRoot = join(this.#dataDir, "agents", id);
+    const skillsRoot = join(agentRoot, "skills");
+    const metadataRoot = join(agentRoot, "skill-metadata");
+    const snapshotsRoot = join(agentRoot, "skill-snapshots");
+    const stagingRoot = join(agentRoot, ".skill-staging");
+    for (const path of [agentRoot, skillsRoot, metadataRoot, snapshotsRoot, stagingRoot]) {
+      ensureDirectory(this.#dataDir, path);
+    }
+    const snapshot = join(snapshotsRoot, digest, name);
+    const snapshotInspection = inspectPackage(snapshot);
+    if (snapshotInspection.name !== name || snapshotInspection.digest !== digest ||
+      snapshotInspection.description !== prepared.description) {
+      throw new Error(`Agent Skill prepared snapshot mismatch for ${name}`);
+    }
+    validateRuntimeCatalog(join(snapshotsRoot, digest), name, snapshot);
+
+    const current = join(skillsRoot, name);
+    const currentStat = optionalLstat(current);
+    if (currentStat !== null) {
+      const currentInspection = inspectPackage(current);
+      const replayOfPublishedDigest = options.replay === true && currentInspection.digest === digest;
+      if (options.force !== true && !replayOfPublishedDigest) {
+        throw new Error(`Agent Skill ${name} is already installed; pass force to replace it`);
+      }
+    }
+    const metadata = join(metadataRoot, `${name}.json`);
+    if (optionalLstat(metadata) !== null) assertSafeExisting(metadata, "file");
+
+    const staging = join(stagingRoot, randomUUID());
+    ensureDirectory(this.#dataDir, staging);
+    const stagedCurrent = join(staging, "current");
+    const stagedMetadata = join(staging, "metadata.json");
+    const backupCurrent = join(staging, "previous-current");
+    const backupMetadata = join(staging, "previous-metadata.json");
+    let publishedCurrent = false;
+    let backedUpCurrent = false;
+    let publishedMetadata = false;
+    let backedUpMetadata = false;
+    try {
+      copyPackage(snapshotInspection, stagedCurrent);
+      const currentInspection = inspectPackage(stagedCurrent);
+      if (currentInspection.digest !== digest) {
+        throw new Error(`Agent Skill staged digest mismatch for ${name}`);
+      }
+      const metadataValue: PackageMetadata = { schemaVersion: 1, digest, source };
       writeFileSync(stagedMetadata, `${JSON.stringify(metadataValue)}\n`, {
         flag: "wx",
         mode: 0o600,
       });
-
       if (currentStat !== null) {
         renameSync(current, backupCurrent);
         backedUpCurrent = true;
@@ -438,25 +509,14 @@ export class AgentSkillStore {
       }
       renameSync(stagedMetadata, metadata);
       publishedMetadata = true;
-
       if (backedUpCurrent) rmSync(backupCurrent, { recursive: true, force: true });
       if (backedUpMetadata) rmSync(backupMetadata, { force: true });
-      return {
-        name,
-        digest: stagedInspection.digest,
-        description: stagedInspection.description,
-        path: current,
-        source: canonicalSource,
-      };
+      return { name, digest, description: prepared.description, path: current, source };
     } catch (error) {
       if (publishedMetadata) rmSync(metadata, { force: true });
-      if (backedUpMetadata && optionalLstat(backupMetadata) !== null) {
-        renameSync(backupMetadata, metadata);
-      }
+      if (backedUpMetadata && optionalLstat(backupMetadata) !== null) renameSync(backupMetadata, metadata);
       if (publishedCurrent) rmSync(current, { recursive: true, force: true });
-      if (backedUpCurrent && optionalLstat(backupCurrent) !== null) {
-        renameSync(backupCurrent, current);
-      }
+      if (backedUpCurrent && optionalLstat(backupCurrent) !== null) renameSync(backupCurrent, current);
       throw error;
     } finally {
       rmSync(staging, { recursive: true, force: true });

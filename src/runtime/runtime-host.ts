@@ -15,6 +15,8 @@ import type { VoxLoomPaths } from "../config/paths.ts";
 import { assertAccountResourcePath } from "../accounts/tenant-layout.ts";
 import type { AgentSkillRef, RuntimeOutputEvent } from "../domain.ts";
 import { AgentSkillStore } from "../skills/agent-skill-store.ts";
+import { AgentSkillManagerService } from "../skills/agent-skill-manager.ts";
+import { createAgentSkillSourceResolver } from "../skills/agent-skill-source.ts";
 import {
   appendKnowloomInstruction,
   knowloomMcpServerConfig,
@@ -41,7 +43,7 @@ import {
   parseKnowledgeObservation,
   type KnowledgeObservation,
 } from "../knowledge/conversation-observer.ts";
-import type { RuntimeSessionRecord } from "../storage/registry.ts";
+import { Registry, type RuntimeSessionRecord } from "../storage/registry.ts";
 import {
   ASSISTANT_PACK_DIR,
   materializeRuntimePack,
@@ -518,6 +520,7 @@ export class RuntimeHost implements CodingRuntimePort {
   readonly #handle: inProcess.InProcessRuntimeHandle;
   readonly #paths: VoxLoomPaths;
   readonly #sessionStore: RuntimeSessionStore;
+  readonly #agentSkillManager: AgentSkillManagerService | null;
   readonly #knowloomMcpUrl: (() => string) | undefined;
   readonly #knowloomConnection: (() => KnowLoomResolvedEndpoint) | undefined;
   readonly #knowloomMcpState = new Map<string, Record<string, unknown>>();
@@ -535,10 +538,12 @@ export class RuntimeHost implements CodingRuntimePort {
     handle: inProcess.InProcessRuntimeHandle,
     options: RuntimeHostOptions,
     previousPackRoots: string | undefined,
+    agentSkillManager: AgentSkillManagerService | null,
   ) {
     this.#handle = handle;
     this.#paths = options.paths;
     this.#sessionStore = options.sessionStore;
+    this.#agentSkillManager = agentSkillManager;
     this.#knowloomMcpUrl = options.knowloomMcpUrl;
     this.#knowloomConnection = options.knowloomConnection;
     this.#webAccess = options.webAccess;
@@ -568,11 +573,20 @@ export class RuntimeHost implements CodingRuntimePort {
       const runtimeOptions: inProcess.InProcessRuntimeOptions = {
         dataDir: options.paths.runtimeDataDir,
       };
+      const agentSkillManager = options.sessionStore instanceof Registry
+        ? new AgentSkillManagerService({ paths: options.paths, registry: options.sessionStore,
+          sourceResolver: createAgentSkillSourceResolver(options.paths) })
+        : null;
+      if (agentSkillManager !== null) runtimeOptions.hostSkillManagement = {
+        provider_id: "voxloom.agent-skills",
+        revision: "1",
+        invoke: (context, operation, args) => agentSkillManager.invoke(context, operation, args),
+      };
       if (options.modelGateway !== undefined) {
         runtimeOptions.modelGateway = options.modelGateway;
       }
       const handle = inProcess.startInProcessRuntime(runtimeOptions);
-      const host = new RuntimeHost(handle, options, previousPackRoots);
+      const host = new RuntimeHost(handle, options, previousPackRoots, agentSkillManager);
       try {
         const advertised = await host.#dispatchResult("runtime.coding.capabilities", {
           contract_version: sessionManager.AGENT_RUN_CODING_CONTRACT_VERSION,
@@ -1129,6 +1143,7 @@ export class RuntimeHost implements CodingRuntimePort {
         });
         if (prior.status === 200) {
           const run = record(record(prior.payload.result, "lookup result").run, "lookup run");
+          this.#assertHostSkillIdentity(run, input);
           if (input.repositories !== undefined || run.repository_scope != null) {
             this.#assertRepositoryScope(run, input);
             if (existing.requestedCapabilitiesDigest !== capabilitiesDigest) throw runtimeContractError("Existing repository Run has different capabilities");
@@ -1153,6 +1168,7 @@ export class RuntimeHost implements CodingRuntimePort {
                 run_id: requiredText(question.run_id, "question run_id"),
               });
               const run = record(parent.run, "question run");
+              this.#assertHostSkillIdentity(run, input);
               if (input.repositories !== undefined || run.repository_scope != null) {
                 this.#assertRepositoryScope(run, input);
                 if (existing.requestedCapabilitiesDigest !== capabilitiesDigest) throw runtimeContractError("Existing repository Run has different capabilities");
@@ -1244,6 +1260,7 @@ export class RuntimeHost implements CodingRuntimePort {
     });
     if (lookup.status === 200) {
       const result = record(lookup.payload.result, "lookup_submission result");
+      this.#assertHostSkillIdentity(record(result.run, "lookup run"), input);
       this.#assertRepositoryScope(record(result.run, "lookup run"), input);
       return this.#runIdFromResult(result);
     }
@@ -1266,6 +1283,7 @@ export class RuntimeHost implements CodingRuntimePort {
         run_id: requiredText(question.run_id, "question run_id"),
       });
       this.#assertRepositoryScope(record(parent.run, "question run"), input);
+      this.#assertHostSkillIdentity(record(parent.run, "question run"), input);
       if ((input.attachments?.length ?? 0) > 0) {
         throw new RuntimeHostError("runtime_question_attachments_unsupported", "当前待回答问题只支持文字回复；图片尚未提交，请用文字补充必要信息。", false);
       }
@@ -1280,8 +1298,9 @@ export class RuntimeHost implements CodingRuntimePort {
     }
     if (pendingQuestions.length === 1) {
       const question = pendingQuestions[0]!;
+      const parent = await this.#dispatchResult("runtime.coding.get_run", { run_id: requiredText(question.run_id, "question run_id") });
+      this.#assertHostSkillIdentity(record(parent.run, "question run"), input);
       if (input.repositories !== undefined) {
-        const parent = await this.#dispatchResult("runtime.coding.get_run", { run_id: requiredText(question.run_id, "question run_id") });
         this.#assertRepositoryScope(record(parent.run, "question run"), input);
       }
       const answer = input.message.trim();
@@ -1317,6 +1336,7 @@ export class RuntimeHost implements CodingRuntimePort {
       ? { schema_version: "flyclaw.runtime.skill-scope.v1" as const, roots: [] }
       : new AgentSkillStore(this.#paths.root).scope(input.agentId, input.skills ?? []);
     const repositoryScope = await this.#prepareRepositoryScope(input);
+    const hostSkillBinding = this.#hostSkillBinding(input);
     const submitParams: Record<string, unknown> = {
       skill_scope: skillScope,
       ...(repositoryScope === undefined ? {} : { repository_scope: repositoryScope }),
@@ -1332,7 +1352,7 @@ export class RuntimeHost implements CodingRuntimePort {
         ? "controlled_write"
         : "read_only",
       instructions: appendWebAccessInstruction(
-        appendKnowloomInstruction(input.instructions, input.knowloomKbs),
+        appendKnowloomInstruction(this.#agentSkillInstructions(input, hostSkillBinding), input.knowloomKbs),
         input.webAccessEnabled === true ? this.#webAccessConfig() : null,
       ),
       negotiated_protocol_capabilities: [
@@ -1354,8 +1374,43 @@ export class RuntimeHost implements CodingRuntimePort {
     const submitted = await this.#dispatchResult(
       "runtime.coding.submit_run",
       submitParams,
+      hostSkillBinding === undefined ? undefined : { hostSkillBinding },
     );
     return this.#runIdFromResult(submitted);
+  }
+
+  #hostSkillBinding(input: GenericRunInput): inProcess.HostSkillBinding | undefined {
+    if (input.agentId === undefined || this.#agentSkillManager === null || !(this.#sessionStore instanceof Registry)) return undefined;
+    const agent = this.#sessionStore.getAgentRevision(input.agentId, input.instructionRevision);
+    if (agent === null || agent.kind !== "local") throw runtimeContractError("Agent Skill management requires an existing local Agent revision");
+    return { schema_version: "flyclaw.runtime.host-skill-binding.v1", subject_id: agent.agentId, subject_revision: agent.revision };
+  }
+
+  #agentSkillInstructions(input: GenericRunInput, binding: inProcess.HostSkillBinding | undefined): string[] {
+    if (binding === undefined) return [...input.instructions];
+    const locations = new AgentSkillStore(this.#paths.root).locations(binding.subject_id);
+    return [...input.instructions, [
+      "你的专属 Skill 管理：",
+      `安装目录：${JSON.stringify(locations.skillsDir)}；源码准备目录：${JSON.stringify(locations.sourcesDir)}。`,
+      "host_skills.info 查看目录、安装说明与当前 Agent 修订号；host_skills.list 查看已安装和已启用的 Skill。",
+      "host_skills.install 使用 source（本地绝对路径或 HTTPS/SSH Git 仓库），可选 subdirectory、ref；默认只安装，enable=true 同时为后续运行启用，force=true 替换已有安装。",
+      "host_skills.enable 使用完整的 names 列表与 info/list 返回的 current_revision 作为 expected_revision；空列表停用全部 Skill。",
+      "这些工具已绑定你自己的身份，不接受其他 Agent ID。使用这些工具管理 Skill，不直接改安装目录、快照或注册表。",
+      "当前运行的 Skill 内容和选择固定不变；安装/启用后需要下一次采用新 Agent 修订的运行，固定旧修订的会话仍保留旧选择。",
+      "安装不会执行 Skill 脚本或增加 shell、代码库、网络和知识库写入权限。真实路径用于执行工具，普通答复不主动披露内部路径。",
+    ].join("\n")];
+  }
+
+  #assertHostSkillIdentity(run: Record<string, unknown>, input: GenericRunInput): void {
+    // Lookup returns the frozen Run; it never grants tools or rebinds it.
+    // Keep legacy unbound readback and same-Agent retries after self-enablement
+    // advancing the profile revision, while rejecting a different identity.
+    const catalog = run.catalog;
+    const binding = run.host_skill_binding ?? (typeof catalog === "object" && catalog !== null && !Array.isArray(catalog)
+      ? (catalog as Record<string, unknown>).host_skill_binding : undefined);
+    if (binding === undefined || binding === null) return;
+    const retained = record(binding, "Host Skill binding");
+    if (retained.subject_id !== input.agentId) throw runtimeContractError("Existing Run belongs to a different Agent Skill identity");
   }
 
   #validateRepositoryInput(input: GenericRunInput): NonNullable<CodingRuntimeTaskInput["repositories"]> | undefined {
@@ -1571,15 +1626,17 @@ export class RuntimeHost implements CodingRuntimePort {
   async #dispatch(
     method: string,
     params: Record<string, unknown>,
+    options?: inProcess.InProcessDispatchOptions,
   ): Promise<RpcResponse> {
-    return await this.#handle.dispatch(method, params);
+    return await this.#handle.dispatch(method, params, options);
   }
 
   async #dispatchResult(
     method: string,
     params: Record<string, unknown>,
+    options?: inProcess.InProcessDispatchOptions,
   ): Promise<Record<string, unknown>> {
-    const response = await this.#dispatch(method, params);
+    const response = await this.#dispatch(method, params, options);
     if (response.status !== 200) throw rpcError(response, method);
     return record(response.payload.result, `${method} result`);
   }

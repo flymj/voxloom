@@ -48,7 +48,7 @@ import {
   type WorkspacePoolCreate,
 } from "../automation/model.ts";
 
-export const REGISTRY_SCHEMA_VERSION = 39;
+export const REGISTRY_SCHEMA_VERSION = 40;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const SCHEMA = `
 ${ACCOUNT_SCHEMA}
@@ -305,6 +305,22 @@ CREATE TABLE IF NOT EXISTS runtime_sessions(
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS agent_skill_operations(
+  subject_id TEXT NOT NULL,
+  subject_revision INTEGER NOT NULL,
+  session_id TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  call_id TEXT NOT NULL,
+  operation TEXT NOT NULL CHECK(operation IN ('info','list','install','enable')),
+  request_digest TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('prepared','completed','failed')),
+  prepared_json TEXT NOT NULL,
+  result_json TEXT NOT NULL DEFAULT '',
+  error_text TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY(subject_id,run_id,call_id)
+);
 CREATE TABLE IF NOT EXISTS runs(
   inbox_id TEXT PRIMARY KEY,
   installation_id TEXT NOT NULL,
@@ -536,6 +552,7 @@ const COUNTABLE_TABLES = new Set([
   "installations",
   "inbox",
   "runtime_sessions",
+  "agent_skill_operations",
   "runs",
   "outbound",
   "message_effects",
@@ -587,6 +604,22 @@ export interface RuntimeSessionRecord {
   requestedCapabilitiesDigest: string;
   repositoryRootDigest: string;
   generation: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AgentSkillOperationRecord {
+  subjectId: string;
+  subjectRevision: number;
+  sessionId: string;
+  runId: string;
+  callId: string;
+  operation: "info" | "list" | "install" | "enable";
+  requestDigest: string;
+  status: "prepared" | "completed" | "failed";
+  prepared: Record<string, unknown>;
+  result: Record<string, unknown> | null;
+  error: string;
   createdAt: number;
   updatedAt: number;
 }
@@ -889,6 +922,22 @@ interface RuntimeSessionRow {
   requested_capabilities_digest: string;
   repository_root_digest: string;
   generation: number;
+  created_at: number;
+  updated_at: number;
+}
+
+interface AgentSkillOperationRow {
+  subject_id: string;
+  subject_revision: number;
+  session_id: string;
+  run_id: string;
+  call_id: string;
+  operation: AgentSkillOperationRecord["operation"];
+  request_digest: string;
+  status: AgentSkillOperationRecord["status"];
+  prepared_json: string;
+  result_json: string;
+  error_text: string;
   created_at: number;
   updated_at: number;
 }
@@ -1281,6 +1330,24 @@ function runtimeSessionFromRow(row: RuntimeSessionRow): RuntimeSessionRecord {
     requestedCapabilitiesDigest: row.requested_capabilities_digest,
     repositoryRootDigest: row.repository_root_digest,
     generation: row.generation,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function agentSkillOperationFromRow(row: AgentSkillOperationRow): AgentSkillOperationRecord {
+  return {
+    subjectId: row.subject_id,
+    subjectRevision: row.subject_revision,
+    sessionId: row.session_id,
+    runId: row.run_id,
+    callId: row.call_id,
+    operation: row.operation,
+    requestDigest: row.request_digest,
+    status: row.status,
+    prepared: JSON.parse(row.prepared_json) as Record<string, unknown>,
+    result: row.result_json === "" ? null : JSON.parse(row.result_json) as Record<string, unknown>,
+    error: row.error_text,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -2276,6 +2343,11 @@ export class Registry {
             VALUES(?,?,?,0,1,'controlled_write',1)`);
           for (const row of legacy) insert.run(crypto.randomUUID(), row.installation_id, row.coding_workspace_id);
           current = 39;
+        }
+        if (current === 39) {
+          // The schema declaration above creates the additive durable host-Skill
+          // operation journal before migrations are evaluated.
+          current = 40;
         }
         if (current !== version.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
@@ -4494,6 +4566,126 @@ export class Registry {
         throw new PersistenceConflictError("Runtime session replacement conflict");
       }
       return this.getRuntimeSession(record.sessionScopeId)!;
+    }).immediate();
+  }
+
+  getAgentSkillOperation(
+    subjectId: string,
+    runId: string,
+    callId: string,
+  ): AgentSkillOperationRecord | null {
+    const row = this.db.query(
+      `SELECT * FROM agent_skill_operations
+       WHERE subject_id=? AND run_id=? AND call_id=?`,
+    ).get(subjectId, runId, callId) as AgentSkillOperationRow | null;
+    return row === null ? null : agentSkillOperationFromRow(row);
+  }
+
+  beginAgentSkillOperation(input: {
+    subjectId: string;
+    subjectRevision: number;
+    sessionId: string;
+    runId: string;
+    callId: string;
+    operation: AgentSkillOperationRecord["operation"];
+    requestDigest: string;
+    prepared: Record<string, unknown>;
+  }): AgentSkillOperationRecord {
+    if (!Number.isSafeInteger(input.subjectRevision) || input.subjectRevision < 1 ||
+      !/^[0-9a-f]{64}$/u.test(input.requestDigest) ||
+      [input.subjectId, input.sessionId, input.runId, input.callId].some(value => value.trim() === "")) {
+      throw new Error("Invalid Agent Skill operation identity");
+    }
+    return this.db.transaction(() => {
+      const existing = this.getAgentSkillOperation(input.subjectId, input.runId, input.callId);
+      if (existing !== null) {
+        if (existing.subjectRevision !== input.subjectRevision || existing.sessionId !== input.sessionId ||
+          existing.operation !== input.operation || existing.requestDigest !== input.requestDigest) {
+          throw new PersistenceConflictError("Agent Skill operation idempotency conflict: request differs");
+        }
+        return existing;
+      }
+      const now = Date.now();
+      this.db.query(
+        `INSERT INTO agent_skill_operations(
+           subject_id,subject_revision,session_id,run_id,call_id,operation,
+           request_digest,status,prepared_json,result_json,error_text,created_at,updated_at
+         ) VALUES(?,?,?,?,?,?,?,'prepared',?,'','',?,?)`,
+      ).run(
+        input.subjectId,
+        input.subjectRevision,
+        input.sessionId,
+        input.runId,
+        input.callId,
+        input.operation,
+        input.requestDigest,
+        JSON.stringify(input.prepared),
+        now,
+        now,
+      );
+      return this.getAgentSkillOperation(input.subjectId, input.runId, input.callId)!;
+    }).immediate();
+  }
+
+  completeAgentSkillOperation(input: {
+    subjectId: string;
+    runId: string;
+    callId: string;
+    requestDigest: string;
+    result: Record<string, unknown>;
+  }): AgentSkillOperationRecord {
+    return this.#settleAgentSkillOperation({ ...input, status: "completed", error: "" });
+  }
+
+  failAgentSkillOperation(input: {
+    subjectId: string;
+    runId: string;
+    callId: string;
+    requestDigest: string;
+    error: string;
+  }): AgentSkillOperationRecord {
+    return this.#settleAgentSkillOperation({ ...input, status: "failed", result: null });
+  }
+
+  #settleAgentSkillOperation(input: {
+    subjectId: string;
+    runId: string;
+    callId: string;
+    requestDigest: string;
+    status: "completed" | "failed";
+    result: Record<string, unknown> | null;
+    error: string;
+  }): AgentSkillOperationRecord {
+    return this.db.transaction(() => {
+      const current = this.getAgentSkillOperation(input.subjectId, input.runId, input.callId);
+      if (current === null || current.requestDigest !== input.requestDigest) {
+        throw new PersistenceConflictError("Agent Skill operation idempotency conflict: receipt differs");
+      }
+      if (current.status !== "prepared") {
+        const sameResult = JSON.stringify(current.result) === JSON.stringify(input.result);
+        if (current.status !== input.status || current.error !== input.error || !sameResult) {
+          throw new PersistenceConflictError("Agent Skill operation settlement conflict");
+        }
+        return current;
+      }
+      const resultJson = input.result === null ? "" : JSON.stringify(input.result);
+      const changed = this.db.query(
+        `UPDATE agent_skill_operations SET status=?,result_json=?,error_text=?,updated_at=?
+         WHERE subject_id=? AND run_id=? AND call_id=? AND request_digest=? AND status='prepared'`,
+      ).run(
+        input.status,
+        resultJson,
+        input.error.slice(0, 2_000),
+        Date.now(),
+        input.subjectId,
+        input.runId,
+        input.callId,
+        input.requestDigest,
+      );
+      if (Number(changed.changes) !== 1) {
+        throw new PersistenceConflictError("Agent Skill operation settlement conflict");
+      }
+      return this.getAgentSkillOperation(input.subjectId, input.runId, input.callId)!;
     }).immediate();
   }
 

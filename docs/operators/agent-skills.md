@@ -66,11 +66,67 @@ Chat remains completion-only. Remote QCA Agents reject local Skills; the Aerie
 CLI coding executor currently rejects nonempty Skill selections. Use the
 embedded Runtime executor for this capability.
 
-## Following slices
+## Agent self-management
 
-Agent self-installation will use this same package service with Host-bound Agent
-identity and configured per-Agent source policy. Periodic curl/DWS collection
-needs a separately authorized Routine execution profile and KnowLoom publication
-receipts. Neither self-installation nor knowledge-refresh scheduling is enabled
-by installing a Skill. Multi-repository work has a separate design in
-`docs/superpowers/specs/2026-09-22-multi-repository-tasks-design.md`.
+Every local Agent Run receives its own Skill directory locations and instructions
+for these native tools:
+
+- `host_skills.info`: installed/snapshot/source directories, current profile
+  revision, and the selections for this Run and the latest Agent revision.
+- `host_skills.list`: installed packages and selection state.
+- `host_skills.install`: install from `source`; optional `subdirectory`, `ref`,
+  `force`, and `enable`. Installation alone is the default. `enable: true` adds
+  that package to the latest selection for future Runs.
+- `host_skills.enable`: replace the complete enabled `names` list, with
+  `expected_revision` from info/list. An empty list disables all Skills.
+
+These tools work in ordinary assistant conversations without repository write
+or shell access. Their identity is bound by the Host; model arguments cannot
+choose another Agent. Anonymous execution, completion-only Chat and remote QCA
+execution do not gain management tools. A Skill does not need to be preinstalled
+for its Agent to discover or use these management tools.
+
+For example, an Agent can call:
+
+```json
+{"source":"https://github.com/your-team/skills.git","subdirectory":"skills/research","ref":"v1.0.0","enable":true}
+```
+
+Use a repository URL with HTTPS or SSH (including `git@host:path`), not a browser
+`tree/` URL. Inline HTTP credentials and file/ext transports are rejected. Git
+uses existing host credentials noninteractively; SSH requires an existing trusted
+host key. The resolved commit is recorded. Git exports regular package files
+without a worktree checkout, hooks, working-tree clean/smudge filters, or
+submodules; temporary downloads are removed.
+The Git operation has a 75-second deadline and respects Run cancellation. Its
+temporary bare repository is checked during transfer and after each Git command
+against 128 MiB / 16,384 entries; exceeding either aborts and removes the download.
+This periodic check is not a kernel disk quota. Exported package limits still apply.
+
+Local sources use absolute paths. Account workers accept account project sources
+and their own `agents/<agentId>/skill-sources` directory. Private service state
+and other Agents' directories are excluded. A local package must already exist
+with a valid `SKILL.md`, staged by an operator or an already-authorized write
+workflow. Reporting `sources_dir` neither creates a source package nor grants
+filesystem write access. Git installation needs no local source preparation.
+The operator CLI above remains a local-directory installer; Git resolution is
+provided by the Agent tool.
+
+Installing updates the private installed catalog. Enabling creates a new Agent
+revision and leaves this Run's frozen Skill scope unchanged. Follow-latest
+conversations pick up the newly enabled selection on their next Run;
+pinned conversations retain their selected revision. Concurrent revision changes
+cause a visible conflict. If a package was installed but enablement conflicts,
+the result explicitly reports that the package remains installed but not enabled.
+Repeated operation IDs preserve the original request/result and staged contents.
+A retry cannot replace a later package installation. Replaying an existing Run
+keeps its original binding even if the same Agent has since advanced revisions;
+it does not activate new tools or Skills in that Run. Legacy unbound Runs remain
+readable, while replay under a different Agent identity is rejected.
+
+## Following slice
+
+Periodic curl/DWS collection still needs a Routine execution profile and KnowLoom
+publication receipts; installing a Skill does not enable scheduled knowledge
+refresh. See [multi-repository tasks](multi-repository-tasks.md) for repository
+bindings and their separate permissions.

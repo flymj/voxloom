@@ -89,6 +89,7 @@ test("VoxLoom consumer reads two actual Runtime repositories and replays the one
 
 test("one selected Agent Skill and two repositories execute in the same parent Run", async () => {
   const f = await fixture(false, (a, b) => [
+    tool("host_skills.info", {}, "skill-own-info"),
     tool("skill.load", { skill_id: "private-repository-check" }, "skill-load"),
     tool("skill.read_resource", {
       resource_ref: "private-repository-check:guide.md",
@@ -108,12 +109,15 @@ test("one selected Agent Skill and two repositories execute in the same parent R
   );
   writeFileSync(join(source, "guide.md"), "PRIVATE_MULTI_REPO resource\n");
   const installed = new AgentSkillStore(f.paths.root).install(agent.agentId, source);
+  const selectedAgent = f.registry.updateAgent(agent.agentId, agent.revision, {
+    skills: [{ name: installed.name, digest: installed.digest }],
+  });
   try {
     const result = await f.host.runCodingTask({
       ...f.input,
       agentId: agent.agentId,
       skills: [{ name: installed.name, digest: installed.digest }],
-      instructionRevision: agent.revision,
+      instructionRevision: selectedAgent.revision,
       message: "Use the private repository check skill, then inspect both repositories.",
     });
 
@@ -131,9 +135,12 @@ test("one selected Agent Skill and two repositories execute in the same parent R
       "completed",
       "completed",
       "completed",
+      "completed",
     ]);
-    expect(JSON.stringify(toolResults[2]!.output)).toContain("alpha");
-    expect(JSON.stringify(toolResults[3]!.output)).toContain("bravo");
+    expect(JSON.stringify(toolResults[0]!.output)).toContain(join(f.paths.root, "agents", agent.agentId, "skills"));
+    expect(toolResults[0]!.output.run_selected).toEqual(selectedAgent.skills);
+    expect(JSON.stringify(toolResults[3]!.output)).toContain("alpha");
+    expect(JSON.stringify(toolResults[4]!.output)).toContain("bravo");
     expect(result.repositoryResults?.map(item => ({
       repositoryId: item.repositoryId,
       status: item.status,

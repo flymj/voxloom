@@ -60,10 +60,12 @@ stops the parent Run and its owned processes. Git operations across repositories
 remain independent; success in one repository is never rolled back to mimic
 an atomic transaction.
 
-The embedded Runtime advertises `runtime.repository-scope.v1`. Older external
+Use the default embedded executor (`VOXLOOM_CODING_EXECUTOR=runtime`) when an
+existing service explicitly overrides the executor setting. The embedded
+Runtime advertises `runtime.repository-scope.v1`. Older external
 Aerie CLI executors reject explicit scopes before task acceptance. Existing
 V1 single-repository snapshots and their digests remain readable and replayable.
 
 Agent-owned Skills are configured separately; see [Agent Skills](agent-skills.md).
-Agent-driven installation and scheduled curl/DWS ingestion into KnowLoom are
-future extensions, not enabled by binding repositories or selecting a Skill.
+Agent-driven Skill installation uses the separate Host-bound management tools.
+Scheduled curl/DWS ingestion into KnowLoom remains a future extension.

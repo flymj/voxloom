@@ -126,12 +126,15 @@ The normal setup order is:
 1. Create one or more reusable Agent definitions.
    Optionally install and enable [Agent-owned Skills](docs/operators/agent-skills.md)
    in the Agent editor or with `skill install --agent ID` and `agent update --skills`.
+   On embedded Runtime Runs, local Agents also know their own Skill directories
+   and can install packages with `host_skills.install` and enable them with
+   `host_skills.enable` for future Runs. Completion-only Chat is excluded.
    For coding-capable Agents, choose whether repository-aware tasks run in the background
    (the default) or wait and stream in their current conversation.
 2. Register pre-authorized coding workspaces where needed.
 3. Add a Channel connection and configure its card/reaction settings.
 4. Start VoxLoom so incoming conversations are discovered.
-5. Bind each group to one Agent definition, an Agent revision policy, and an
+5. Bind each group to one Agent definition, an Agent revision policy, and
    optional [repository bindings](docs/operators/multi-repository-tasks.md), with
    one default and a read/write ceiling for each repository.
 6. Inspect, cancel, or retry durable coding tasks by revision.
