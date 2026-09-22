@@ -1,7 +1,7 @@
 import { Database, SQLiteError } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, realpathSync } from "node:fs";
-import { dirname, isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 
 import {
   agentCreateSchema,
@@ -9,6 +9,7 @@ import {
   channelEventSchema,
   dreamTimeOverrideSchema,
   normalizePzoneBaseUrl,
+  MAX_INSTALLATION_REPOSITORY_BINDINGS,
   pzoneCursorScope,
   type AgentCreateInput,
   type AgentDefinition,
@@ -17,6 +18,7 @@ import {
   type ChannelEvent,
   type CodingWorkspaceDefinition,
   type ConversationInstallation,
+  type InstallationRepositoryBinding,
   type DiscoveredConversation,
   type MessageEffectRecord,
   type OutputDisposition,
@@ -46,7 +48,7 @@ import {
   type WorkspacePoolCreate,
 } from "../automation/model.ts";
 
-export const REGISTRY_SCHEMA_VERSION = 38;
+export const REGISTRY_SCHEMA_VERSION = 39;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const SCHEMA = `
 ${ACCOUNT_SCHEMA}
@@ -255,6 +257,25 @@ CREATE TABLE IF NOT EXISTS installations(
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   UNIQUE(provider, connection_id, conversation_id)
+);
+CREATE TABLE IF NOT EXISTS installation_repository_bindings(
+  binding_id TEXT PRIMARY KEY,
+  installation_id TEXT NOT NULL REFERENCES installations(installation_id),
+  coding_workspace_id TEXT NOT NULL REFERENCES coding_workspaces(coding_workspace_id),
+  ordinal INTEGER NOT NULL CHECK(ordinal >= 0),
+  revision INTEGER NOT NULL CHECK(revision > 0),
+  access_mode TEXT NOT NULL CHECK(access_mode IN ('read_only','controlled_write')),
+  is_default INTEGER NOT NULL CHECK(is_default IN (0,1)),
+  UNIQUE(installation_id,coding_workspace_id),
+  UNIQUE(installation_id,ordinal)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_installation_repository_default
+  ON installation_repository_bindings(installation_id) WHERE is_default=1;
+CREATE TABLE IF NOT EXISTS coding_repository_integration_leases(
+  repository_identity TEXT PRIMARY KEY,
+  lease_owner TEXT NOT NULL,
+  lease_until INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS inbox(
   inbox_id TEXT PRIMARY KEY,
@@ -503,6 +524,8 @@ const COUNTABLE_TABLES = new Set([
   "agents",
   "agent_revisions",
   "coding_workspaces",
+  "installation_repository_bindings",
+  "coding_repository_integration_leases",
   "execution_nodes",
   "workspace_pools",
   "routines",
@@ -537,6 +560,11 @@ export interface InstallationBindingOptions {
   agentRevisionPolicy?: ConversationInstallation["agentRevisionPolicy"];
   pinnedAgentRevision?: number | null;
   codingWorkspaceId?: string | null;
+  repositoryBindings?: Array<{
+    codingWorkspaceId: string;
+    accessMode?: InstallationRepositoryBinding["accessMode"] | undefined;
+    isDefault?: boolean | undefined;
+  }> | undefined;
   dreamTimeOverride?: string | null;
 }
 
@@ -603,6 +631,20 @@ export interface CodingIntegrationLeaseRecord {
   leaseOwner: string;
   leaseUntil: number;
   updatedAt: number;
+}
+
+export interface CodingRepositoryLeaseRecord {
+  repositoryIdentity: string;
+  leaseOwner: string;
+  leaseUntil: number;
+  updatedAt: number;
+}
+
+export interface CodingRepositoryLeaseRequest {
+  repositoryIdentities: readonly string[];
+  owner: string;
+  now: number;
+  leaseMs: number;
 }
 
 export interface CodingNotificationScheduleRecord {
@@ -1144,7 +1186,10 @@ function discoveryFromRow(row: DiscoveryRow): DiscoveredConversation {
   };
 }
 
-function installationFromRow(row: InstallationRow): ConversationInstallation {
+function installationFromRow(
+  row: InstallationRow,
+  repositoryBindings: InstallationRepositoryBinding[],
+): ConversationInstallation {
   if (!['active', 'paused', 'unbound_retained'].includes(row.state)) {
     throw new Error(`invalid persisted installation state ${row.state}`);
   }
@@ -1165,6 +1210,7 @@ function installationFromRow(row: InstallationRow): ConversationInstallation {
       row.agent_revision_policy as ConversationInstallation["agentRevisionPolicy"],
     pinnedAgentRevision: row.pinned_agent_revision,
     codingWorkspaceId: row.coding_workspace_id,
+    repositoryBindings,
     knowloomKb: row.knowloom_kb,
     replyMode: row.reply_mode === "adaptive" ? "adaptive" : "mention_only",
     webAccessEnabled: row.web_access_enabled === 1,
@@ -1410,6 +1456,21 @@ function enableRegistryWal(db: Database): void {
   } finally {
     db.exec("PRAGMA busy_timeout=5000");
   }
+}
+
+function canonicalRepositoryIdentities(values: readonly string[], allowMissing = false): string[] {
+  if (!Array.isArray(values) || values.length === 0) throw new Error("repository lease identities are required");
+  const canonical = values.map((value) => {
+    if (typeof value !== "string" || !isAbsolute(value) || value.includes("\0")) {
+      throw new Error("repository lease identity must be an absolute directory path");
+    }
+    const info = lstatSync(value, { throwIfNoEntry: false });
+    if (info === undefined && allowMissing) return resolve(value);
+    const identity = realpathSync(value);
+    if (!lstatSync(identity).isDirectory()) throw new Error("repository lease identity must be a directory");
+    return identity;
+  });
+  return [...new Set(canonical)].sort();
 }
 
 export class Registry {
@@ -2201,6 +2262,20 @@ export class Registry {
             "TEXT NOT NULL DEFAULT '[]'",
           );
           current = 38;
+        }
+        if (current === 38) {
+          // Preserve historical/disabled bindings without consulting current paths.
+          const legacy = db.query(`SELECT installation_id,coding_workspace_id
+            FROM installations WHERE coding_workspace_id IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM installation_repository_bindings b
+              WHERE b.installation_id=installations.installation_id)`).all() as Array<{
+            installation_id: string; coding_workspace_id: string;
+          }>;
+          const insert = db.query(`INSERT INTO installation_repository_bindings
+            (binding_id,installation_id,coding_workspace_id,ordinal,revision,access_mode,is_default)
+            VALUES(?,?,?,0,1,'controlled_write',1)`);
+          for (const row of legacy) insert.run(crypto.randomUUID(), row.installation_id, row.coding_workspace_id);
+          current = 39;
         }
         if (current !== version.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
@@ -3707,8 +3782,8 @@ export class Registry {
       if (agent === null || !agent.enabled) throw new Error("active Agent not found");
       assertConversationFacadeAgent(agent, "a conversation binding");
       if (discovery === null) throw new Error("discovered conversation not found");
-      const binding = this.#validateBinding(agentId, options);
       const existing = this.findInstallation(connection.provider, connectionId, conversationId);
+      const binding = this.#validateBinding(agentId, options, existing);
       const now = Date.now();
       let installationId: string;
       if (existing === null) {
@@ -3760,6 +3835,7 @@ export class Registry {
             expectedRevision,
           );
       }
+      this.#saveRepositoryBindings(installationId, binding.repositoryBindings);
       const installation = this.getInstallation(installationId)!;
       this.audit("group.bind", "installation", installationId, {
         connectionId,
@@ -3890,12 +3966,9 @@ export class Registry {
       if (agent === null || !agent.enabled) throw new Error("active Agent not found");
       assertConversationFacadeAgent(agent, "a conversation binding");
       const bindingInput: InstallationBindingOptions = {
+        ...options,
         agentRevisionPolicy:
           options.agentRevisionPolicy ?? current.agentRevisionPolicy,
-        codingWorkspaceId:
-          options.codingWorkspaceId === undefined
-            ? current.codingWorkspaceId
-            : options.codingWorkspaceId,
         dreamTimeOverride:
           options.dreamTimeOverride === undefined
             ? current.dreamTimeOverride
@@ -3909,7 +3982,7 @@ export class Registry {
       } else if (options.pinnedAgentRevision !== undefined) {
         bindingInput.pinnedAgentRevision = options.pinnedAgentRevision;
       }
-      const binding = this.#validateBinding(agentId, bindingInput);
+      const binding = this.#validateBinding(agentId, bindingInput, current);
       const changed = this.db
         .query(
           `UPDATE installations
@@ -3931,6 +4004,7 @@ export class Registry {
       if (Number(changed.changes) !== 1) {
         throw new RevisionConflictError("binding revision conflict");
       }
+      this.#saveRepositoryBindings(installationId, binding.repositoryBindings);
       const installation = this.getInstallation(installationId)!;
       this.audit("installation.rebind", "installation", installationId, {
         agentId,
@@ -3962,13 +4036,13 @@ export class Registry {
     const row = this.db
       .query("SELECT * FROM installations WHERE installation_id=?")
       .get(installationId) as InstallationRow | null;
-    return row === null ? null : installationFromRow(row);
+    return row === null ? null : installationFromRow(row, this.#repositoryBindings(row.installation_id));
   }
 
   listInstallations(): ConversationInstallation[] {
     return (this.db
       .query("SELECT * FROM installations ORDER BY created_at,installation_id")
-      .all() as InstallationRow[]).map(installationFromRow);
+      .all() as InstallationRow[]).map((row) => installationFromRow(row, this.#repositoryBindings(row.installation_id)));
   }
 
   findInstallation(
@@ -3981,7 +4055,7 @@ export class Registry {
         "SELECT * FROM installations WHERE provider=? AND connection_id=? AND conversation_id=?",
       )
       .get(provider, connectionId, conversationId) as InstallationRow | null;
-    return row === null ? null : installationFromRow(row);
+    return row === null ? null : installationFromRow(row, this.#repositoryBindings(row.installation_id));
   }
 
   acceptEvent(event: ChannelEvent): { inboxId: string; inserted: boolean } {
@@ -5312,6 +5386,59 @@ export class Registry {
       .run(installationId, owner);
   }
 
+  acquireCodingRepositoryLeases(input: CodingRepositoryLeaseRequest): CodingRepositoryLeaseRecord[] | null {
+    return this.#changeCodingRepositoryLeases(input, false);
+  }
+
+  renewCodingRepositoryLeases(input: CodingRepositoryLeaseRequest): CodingRepositoryLeaseRecord[] | null {
+    return this.#changeCodingRepositoryLeases(input, true);
+  }
+
+  releaseCodingRepositoryLeases(input: { repositoryIdentities: readonly string[]; owner: string }): void {
+    if (typeof input.owner !== "string" || input.owner.trim() === "") throw new Error("repository lease owner is required");
+    // Owners retain the canonical IDs returned by acquire. Missing repositories
+    // can still release their existing lock after removal or failed preparation.
+    const identities = canonicalRepositoryIdentities(input.repositoryIdentities, true);
+    this.db.transaction(() => {
+      const release = this.db.query(`DELETE FROM coding_repository_integration_leases
+        WHERE repository_identity=? AND lease_owner=?`);
+      for (const identity of identities) release.run(identity, input.owner);
+    }).immediate();
+  }
+
+  #changeCodingRepositoryLeases(
+    input: CodingRepositoryLeaseRequest,
+    renew: boolean,
+  ): CodingRepositoryLeaseRecord[] | null {
+    if (typeof input.owner !== "string" || input.owner.trim() === "" ||
+      !Number.isSafeInteger(input.now) || input.now < 0 ||
+      !Number.isSafeInteger(input.leaseMs) || input.leaseMs < 1 ||
+      !Number.isSafeInteger(input.now + input.leaseMs)) {
+      throw new Error("repository lease request is invalid");
+    }
+    const identities = canonicalRepositoryIdentities(input.repositoryIdentities);
+    return this.db.transaction(() => {
+      const get = this.db.query(`SELECT lease_owner,lease_until FROM coding_repository_integration_leases
+        WHERE repository_identity=?`);
+      // Validate the whole sorted set before changing any lease: a failed set
+      // cannot strand an unrelated lock or partly renew an expired operation.
+      for (const identity of identities) {
+        const row = get.get(identity) as { lease_owner: string; lease_until: number } | null;
+        if (renew
+          ? row === null || row.lease_owner !== input.owner || row.lease_until <= input.now
+          : row !== null && row.lease_owner !== input.owner && row.lease_until > input.now) return null;
+      }
+      const leaseUntil = input.now + input.leaseMs;
+      const put = this.db.query(`INSERT INTO coding_repository_integration_leases
+        (repository_identity,lease_owner,lease_until,updated_at) VALUES(?,?,?,?)
+        ON CONFLICT(repository_identity) DO UPDATE SET
+          lease_owner=excluded.lease_owner,lease_until=excluded.lease_until,updated_at=excluded.updated_at`);
+      for (const identity of identities) put.run(identity, input.owner, leaseUntil, input.now);
+      return identities.map((repositoryIdentity) => ({ repositoryIdentity,
+        leaseOwner: input.owner, leaseUntil, updatedAt: input.now }));
+    }).immediate();
+  }
+
   ensureCodingTaskMessageSchedule(input: {
     taskId: string;
     kind: CodingTaskMessageKind;
@@ -5740,7 +5867,14 @@ export class Registry {
   #validateBinding(
     agentId: string,
     options: InstallationBindingOptions,
-  ): Required<InstallationBindingOptions> {
+    current: ConversationInstallation | null = null,
+  ): {
+    agentRevisionPolicy: ConversationInstallation["agentRevisionPolicy"];
+    pinnedAgentRevision: number | null;
+    codingWorkspaceId: string | null;
+    repositoryBindings: InstallationRepositoryBinding[];
+    dreamTimeOverride: string | null;
+  } {
     const agentRevisionPolicy = options.agentRevisionPolicy ?? "follow_latest";
     let pinnedAgentRevision: number | null = null;
     if (agentRevisionPolicy === "pinned") {
@@ -5755,13 +5889,58 @@ export class Registry {
     } else if (options.pinnedAgentRevision !== undefined && options.pinnedAgentRevision !== null) {
       throw new Error("latest Agent policy cannot pin a revision");
     }
-    const codingWorkspaceId = options.codingWorkspaceId ?? null;
-    if (codingWorkspaceId !== null) {
-      const workspace = this.getCodingWorkspace(codingWorkspaceId);
-      if (workspace === null || !workspace.enabled) {
-        throw new Error("active coding workspace not found");
-      }
+    if (options.repositoryBindings !== undefined && options.codingWorkspaceId !== undefined) {
+      throw new Error("repositoryBindings conflicts with codingWorkspaceId");
     }
+    const previous = current?.repositoryBindings ?? [];
+    const requested = options.repositoryBindings !== undefined
+      ? options.repositoryBindings
+      : options.codingWorkspaceId === undefined ||
+          (current !== null && options.codingWorkspaceId === current.codingWorkspaceId)
+        ? previous
+        : options.codingWorkspaceId === null
+          ? []
+          : [{ codingWorkspaceId: options.codingWorkspaceId, isDefault: true }];
+    if (!Array.isArray(requested)) throw new Error("repository bindings must be an array");
+    if (requested.length > MAX_INSTALLATION_REPOSITORY_BINDINGS) {
+      throw new Error(`repository bindings cannot exceed ${MAX_INSTALLATION_REPOSITORY_BINDINGS}`);
+    }
+    const ids = new Set<string>();
+    const roots = new Set<string>();
+    const repositoryBindings: InstallationRepositoryBinding[] = requested.map((item, ordinal) => {
+      if (item === null || typeof item !== "object" || typeof item.codingWorkspaceId !== "string") {
+        throw new Error("repository binding workspace identity is invalid");
+      }
+      if (ids.has(item.codingWorkspaceId)) throw new Error("duplicate repository binding workspace");
+      ids.add(item.codingWorkspaceId);
+      const workspace = this.getCodingWorkspace(item.codingWorkspaceId);
+      if (workspace === null || !workspace.enabled) throw new Error("active coding workspace not found");
+      const root = realpathSync(workspace.rootPath);
+      if (!lstatSync(root).isDirectory()) throw new Error("coding workspace root must be a directory");
+      if (roots.has(root)) throw new Error("duplicate canonical repository root");
+      roots.add(root);
+      const accessMode = item.accessMode === undefined ? "controlled_write" : item.accessMode;
+      if (accessMode !== "read_only" && accessMode !== "controlled_write") {
+        throw new Error("repository binding access mode is invalid");
+      }
+      if (item.isDefault !== undefined && typeof item.isDefault !== "boolean") {
+        throw new Error("repository binding default is invalid");
+      }
+      const prior = previous.find((entry) => entry.codingWorkspaceId === item.codingWorkspaceId);
+      return {
+        bindingId: prior?.bindingId ?? crypto.randomUUID(),
+        codingWorkspaceId: item.codingWorkspaceId,
+        ordinal,
+        revision: prior === undefined ? 1 : prior.revision + (prior.accessMode === accessMode ? 0 : 1),
+        accessMode,
+        isDefault: item.isDefault ?? (requested.length === 1),
+      };
+    });
+    const defaults = repositoryBindings.filter((item) => item.isDefault);
+    if (defaults.length !== (repositoryBindings.length === 0 ? 0 : 1)) {
+      throw new Error("repository bindings require exactly one default repository");
+    }
+    const codingWorkspaceId = defaults[0]?.codingWorkspaceId ?? null;
     const dreamTimeOverride = dreamTimeOverrideSchema.parse(
       options.dreamTimeOverride ?? null,
     );
@@ -5769,8 +5948,30 @@ export class Registry {
       agentRevisionPolicy,
       pinnedAgentRevision,
       codingWorkspaceId,
+      repositoryBindings,
       dreamTimeOverride,
     };
+  }
+
+  #repositoryBindings(installationId: string): InstallationRepositoryBinding[] {
+    const rows = this.db.query(`SELECT binding_id,coding_workspace_id,ordinal,revision,access_mode,is_default
+      FROM installation_repository_bindings WHERE installation_id=? ORDER BY ordinal`).all(installationId) as Array<{
+      binding_id: string; coding_workspace_id: string; ordinal: number; revision: number;
+      access_mode: InstallationRepositoryBinding["accessMode"]; is_default: number;
+    }>;
+    return rows.map((row) => ({ bindingId: row.binding_id, codingWorkspaceId: row.coding_workspace_id,
+      ordinal: row.ordinal, revision: row.revision, accessMode: row.access_mode, isDefault: row.is_default === 1 }));
+  }
+
+  #saveRepositoryBindings(installationId: string, bindings: readonly InstallationRepositoryBinding[]): void {
+    // Called inside the installation's CAS transaction. Reinsert handles order/default
+    // swaps without transient UNIQUE conflicts while preserving retained binding IDs.
+    this.db.query("DELETE FROM installation_repository_bindings WHERE installation_id=?").run(installationId);
+    const insert = this.db.query(`INSERT INTO installation_repository_bindings
+      (binding_id,installation_id,coding_workspace_id,ordinal,revision,access_mode,is_default)
+      VALUES(?,?,?,?,?,?,?)`);
+    for (const item of bindings) insert.run(item.bindingId, installationId, item.codingWorkspaceId,
+      item.ordinal, item.revision, item.accessMode, item.isDefault ? 1 : 0);
   }
 
   #transitionInstallationState(

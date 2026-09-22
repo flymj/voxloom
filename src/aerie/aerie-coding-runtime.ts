@@ -219,6 +219,13 @@ export class AerieCodingRuntime implements CodingRuntimePort {
     if ((input.skills?.length ?? 0) > 0) {
       throw new Error("Agent-owned skills require the embedded Runtime executor; Aerie CLI does not support this scope yet");
     }
+    if (
+      input.repositories !== undefined ||
+      input.defaultRepositoryId !== undefined ||
+      input.taskSpec?.permissionSnapshot.repositoryScope !== undefined
+    ) {
+      throw new Error("Aerie CLI does not support repository scope; use the embedded Runtime executor");
+    }
     assertFrozenAttemptInput(input);
     return await this.#lease.run(this.#dataIdentity, async () => {
       // VoxLoom has no Plan-approval host. The build lane maps full_access to a

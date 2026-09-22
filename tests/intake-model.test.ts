@@ -26,6 +26,23 @@ const codingDecision = {
 } as const;
 
 describe("unified intake model", () => {
+  test("v3 selects explicit repositories without accepting arbitrary roots or ambiguous defaults", () => {
+    const scope = {
+      ...codingDecision,
+      schemaVersion: "voxloom.intake-decision.v3",
+      defaultRepositoryId: "11111111-1111-4111-8111-111111111111",
+      repositories: [
+        { codingWorkspaceId: "11111111-1111-4111-8111-111111111111", accessMode: "read_only" },
+        { codingWorkspaceId: "22222222-2222-4222-8222-222222222222", accessMode: "read_only" },
+      ],
+    };
+    expect(parseUnifiedIntakeDecision(scope)).toMatchObject({ repositories: scope.repositories });
+    expect(() => parseUnifiedIntakeDecision({ ...scope, repositories: [] })).toThrow();
+    expect(() => parseUnifiedIntakeDecision({ ...scope, repositories: [scope.repositories[0], scope.repositories[0]] })).toThrow();
+    expect(() => parseUnifiedIntakeDecision({ ...scope, defaultRepositoryId: "33333333-3333-4333-8333-333333333333" })).toThrow();
+    expect(() => parseUnifiedIntakeDecision({ ...scope, repositories: [{ ...scope.repositories[0], rootPath: "/anywhere" }] })).toThrow();
+    expect(() => parseUnifiedIntakeDecision({ ...scope, repositories: [{ ...scope.repositories[0], accessMode: "controlled_write" }] })).toThrow();
+  });
   test("parses every supported branch", () => {
     expect(parseUnifiedIntakeDecision(codingDecision)).toMatchObject({
       route: "coding_task",

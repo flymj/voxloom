@@ -103,6 +103,9 @@ const UNIFIED_INTAKE_SHAPE_SYNC_ANSWER =
 const UNIFIED_INTAKE_SHAPE_CODING_TASK =
   `2. {"schemaVersion":"voxloom.intake-decision.v2","status":"ready","route":"coding_task","confidence":0.0,"requiresWrite":false,"needsRepository":true,"brief":{"schemaVersion":"voxloom.coding-task-brief.v2","intention":"...","steps":["...","..."],"deliverables":[],"assumptions":[],"userVisibleScope":"...","source":"model"},"source":"model"}`;
 
+const UNIFIED_INTAKE_SHAPE_REPOSITORY_TASK =
+  `2. {"schemaVersion":"voxloom.intake-decision.v3","status":"ready","route":"coding_task","confidence":0.0,"requiresWrite":false,"needsRepository":true,"defaultRepositoryId":"选中仓库的 coding_workspace_id","repositories":[{"codingWorkspaceId":"coding_workspace_id","accessMode":"read_only"}],"brief":{"schemaVersion":"voxloom.coding-task-brief.v2","intention":"...","steps":["...","..."],"deliverables":[],"assumptions":[],"userVisibleScope":"...","source":"model"},"source":"model"}`;
+
 const UNIFIED_INTAKE_SHAPE_CLARIFICATION =
   `3. {"schemaVersion":"voxloom.intake-decision.v2","status":"clarification_required","question":"...","source":"model"}`;
 
@@ -112,15 +115,16 @@ const UNIFIED_INTAKE_SHAPE_REMOTE_DELEGATE =
 const UNIFIED_INTAKE_INSTRUCTIONS_TAIL =
   `confidence 必须在 0 到 1；intention 和 userVisibleScope 不超过 500 字；steps、assumptions 每项不超过 240 字；deliverables 每项不超过 200 字；question 不超过 500 字。不要输出额外字段、Markdown 或 JSON 以外的文字。`;
 
-export function unifiedIntakeInstructions(remoteDelegateCount: number): string {
+export function unifiedIntakeInstructions(remoteDelegateCount: number, explicitRepositoryScope = false): string {
   const delegated = remoteDelegateCount > 0;
   return [
     UNIFIED_INTAKE_INSTRUCTIONS_HEAD,
     ...(delegated ? [UNIFIED_INTAKE_DELEGATION_RULES] : []),
+    ...(explicitRepositoryScope ? ["仓库选择：coding_repositories 是本会话已授权的仓库集合。按请求选择必要子集，ID 必须逐字复制；defaultRepositoryId 必须属于所选集合，仅决定初始上下文。accessMode 不得超过各仓库上限。只有用户明确要求修改时才选择 controlled_write，此时 requiresWrite=true；否则各仓库均为 read_only。若请求无法确定涉及哪些仓库，选择 clarification_required，使用仓库名称提问，不得猜测所有仓库或只用默认仓库。"] : []),
     "",
     `只返回一个 JSON 对象，严格选择以下${delegated ? "四" : "三"}种结构之一：`,
     UNIFIED_INTAKE_SHAPE_SYNC_ANSWER,
-    UNIFIED_INTAKE_SHAPE_CODING_TASK,
+    explicitRepositoryScope ? UNIFIED_INTAKE_SHAPE_REPOSITORY_TASK : UNIFIED_INTAKE_SHAPE_CODING_TASK,
     UNIFIED_INTAKE_SHAPE_CLARIFICATION,
     ...(delegated ? [UNIFIED_INTAKE_SHAPE_REMOTE_DELEGATE] : []),
     "",
@@ -145,6 +149,8 @@ export interface GenericRunInput {
   instructionRevision: number;
   requestedCapabilities: readonly RuntimeCapability[];
   repositoryRoot?: string;
+  repositories?: CodingRuntimeTaskInput["repositories"];
+  defaultRepositoryId?: string;
   instructions: string[];
   modelId: string;
   message: string;
@@ -202,6 +208,8 @@ export interface RuntimeRunResult {
   status: "completed" | "partial" | "failed";
   resultText: string;
   errorText: string;
+  // Delivery suspension can precede the public Run row's state projection.
+  waitingForInput?: true;
 }
 
 export interface KnowledgeAnalysisInput {
@@ -506,6 +514,7 @@ function normalizedRuntimeLimits(
 }
 
 export class RuntimeHost implements CodingRuntimePort {
+  readonly capabilities: NonNullable<CodingRuntimePort["capabilities"]> = {};
   readonly #handle: inProcess.InProcessRuntimeHandle;
   readonly #paths: VoxLoomPaths;
   readonly #sessionStore: RuntimeSessionStore;
@@ -563,7 +572,22 @@ export class RuntimeHost implements CodingRuntimePort {
         runtimeOptions.modelGateway = options.modelGateway;
       }
       const handle = inProcess.startInProcessRuntime(runtimeOptions);
-      return new RuntimeHost(handle, options, previousPackRoots);
+      const host = new RuntimeHost(handle, options, previousPackRoots);
+      try {
+        const advertised = await host.#dispatchResult("runtime.coding.capabilities", {
+          contract_version: sessionManager.AGENT_RUN_CODING_CONTRACT_VERSION,
+        });
+        const scope = advertised.repository_scope_capability;
+        if (typeof scope === "object" && scope !== null &&
+          (scope as Record<string, unknown>).schema_version === "flyclaw.runtime.repository-scope.v1" &&
+          Array.isArray(advertised.runtime_protocol_capabilities) && advertised.runtime_protocol_capabilities.includes("runtime.repository-scope.v1")) {
+          host.capabilities.repositoryScopeV1 = { maxRepositories: 16 };
+        }
+        return host;
+      } catch (error) {
+        await host.close();
+        throw error;
+      }
     } catch (error) {
       activeHost = false;
       if (previousPackRoots === undefined) delete process.env[PACK_ROOTS_ENV];
@@ -640,6 +664,7 @@ export class RuntimeHost implements CodingRuntimePort {
       runtimeSessionId: session.runtimeSessionId,
       runtimeRunId,
       status: "partial",
+      waitingForInput: true,
       resultText: runtimeSuspensionText(status, state),
       errorText: "",
     });
@@ -844,7 +869,8 @@ export class RuntimeHost implements CodingRuntimePort {
     const content = await this.completePrompt({
       requestId: `voxloom:${input.correlationId}`,
       modelId: input.modelId,
-      systemPrompt: unifiedIntakeInstructions(input.remoteDelegates?.length ?? 0),
+      systemPrompt: unifiedIntakeInstructions(input.remoteDelegates?.length ?? 0,
+        (input.repositories?.length ?? 0) > 1 || input.repositories?.some(item => item.accessMode === "read_only") === true),
       message: JSON.stringify({
         request: input.message,
         ...(input.currentTime === undefined
@@ -860,6 +886,14 @@ export class RuntimeHost implements CodingRuntimePort {
           available: input.codingWorkspace.available,
           display_name: input.codingWorkspace.displayName,
         },
+        ...(input.repositories === undefined ? {} : {
+          coding_repositories: input.repositories.map(item => ({
+            coding_workspace_id: item.codingWorkspaceId,
+            display_name: item.displayName,
+            access_mode: item.accessMode,
+            is_default: item.isDefault,
+          })),
+        }),
         ...(input.remoteDelegates === undefined || input.remoteDelegates.length === 0
           ? {}
           : {
@@ -921,8 +955,11 @@ export class RuntimeHost implements CodingRuntimePort {
   async runCodingTask(
     input: CodingRuntimeTaskInput,
   ): Promise<CodingRuntimeTaskResult> {
+    const latestInput = input.attemptInputs?.at(-1);
+    const waitingReply = latestInput?.kind === "waiting_reply" ? latestInput : undefined;
     const result = await this.run({
-      correlationId: input.correlationId,
+      correlationId: waitingReply === undefined ? input.correlationId
+        : `${input.correlationId}:reply:${waitingReply.sourceInboxId}`,
       ...(input.agentId === undefined ? {} : { agentId: input.agentId }),
       skills: input.skills ?? [],
       sessionScopeId: input.sessionScopeId,
@@ -932,9 +969,12 @@ export class RuntimeHost implements CodingRuntimePort {
         input.requiresWrite !== false,
       ),
       repositoryRoot: input.repositoryRoot,
+      ...(input.repositories === undefined ? {} : { repositories: input.repositories }),
+      ...(input.defaultRepositoryId === undefined ? {} : { defaultRepositoryId: input.defaultRepositoryId }),
       instructions: [...input.instructions],
       modelId: input.modelId,
-      message: input.message,
+      message: waitingReply?.content ?? input.message,
+      ...(waitingReply === undefined ? {} : { allowQuestionReply: true }),
       ...(input.attachments === undefined || input.attachments.length === 0
         ? {}
         : { attachments: input.attachments }),
@@ -968,14 +1008,22 @@ export class RuntimeHost implements CodingRuntimePort {
         receipt: { ...child },
       };
     });
+    const repositoryResults = input.repositories === undefined ? undefined
+      : this.#repositoryResults(runResult, input);
+    const runtimeStatus = String(task.status ?? "failed");
     return {
       ...result,
+      correlationId: input.correlationId,
       // A completion-gate rejection with a usable result is resumable partial
       // work, not an execution failure. Preserve that distinction so the main
       // Agent remembers the result and an operator can explicitly resume it.
-      status: mapRuntimeRunStatus(result.status),
+      status: runtimeStatus === "cancelled" ? "cancelled" : result.waitingForInput === true || isHostInputWait(runtimeStatus) ? "waiting"
+        : result.status === "completed" && repositoryResults?.some(item => item.status !== "completed")
+        ? repositoryResults.some(item => item.status === "failed") ? "failed" : "partial"
+        : mapRuntimeRunStatus(result.status),
       runtimeTaskId,
       childRuns,
+      ...(repositoryResults === undefined ? {} : { repositoryResults }),
     };
   }
 
@@ -1033,6 +1081,7 @@ export class RuntimeHost implements CodingRuntimePort {
   }
 
   async #ensureSession(input: GenericRunInput): Promise<RuntimeSessionRecord> {
+    const repositoryMembers = this.#validateRepositoryInput(input);
     const capabilities = requestedCapabilities(input.requestedCapabilities);
     const capabilitiesDigest = digest(JSON.stringify(capabilities));
     const workspaceId = safeSegment(input.workspaceId, "workspaceId");
@@ -1067,9 +1116,52 @@ export class RuntimeHost implements CodingRuntimePort {
         runtimeRoot = realpathSync(assistantRoot);
       }
     }
-    const rootDigest = digest(runtimeRoot);
+    const rootDigest = input.repositories === undefined ? digest(runtimeRoot) : digest(JSON.stringify({
+      root: runtimeRoot, default: input.defaultRepositoryId,
+      repositories: [...repositoryMembers!].sort((a, b) => a.repositoryId.localeCompare(b.repositoryId)),
+    }));
     const existing = this.#sessionStore.getRuntimeSession(input.sessionScopeId);
     if (existing !== null) {
+      if (existing.repositoryRootDigest !== rootDigest || existing.requestedCapabilitiesDigest !== capabilitiesDigest) {
+        const prior = await this.#dispatch("runtime.coding.lookup_submission", {
+          session_id: existing.runtimeSessionId,
+          client_request_id: `voxloom:${input.correlationId}`,
+        });
+        if (prior.status === 200) {
+          const run = record(record(prior.payload.result, "lookup result").run, "lookup run");
+          if (input.repositories !== undefined || run.repository_scope != null) {
+            this.#assertRepositoryScope(run, input);
+            if (existing.requestedCapabilitiesDigest !== capabilitiesDigest) throw runtimeContractError("Existing repository Run has different capabilities");
+            if (existing.repositoryRootDigest !== rootDigest) throw runtimeContractError("Existing repository scope differs from the task");
+            return existing;
+          }
+        } else {
+          const error = record(prior.payload.error ?? {}, "lookup error");
+          if (error.code !== "not_found") throw rpcError(prior, "runtime.coding.lookup_submission");
+          if (input.allowQuestionReply === true) {
+            // Reply IDs live on durable questions, not submission receipts.
+            // Check that parent before a scope change can rotate the session.
+            const questions = await this.#sessionQuestions(existing.runtimeSessionId);
+            const related = [
+              ...questions.filter(question => question.status === "answered" &&
+                question.reply_id === `voxloom:${input.correlationId}`),
+              ...await this.#pendingQuestions(existing.runtimeSessionId, questions),
+            ];
+            for (const question of related) {
+              await this.#questionRunStatus(existing.runtimeSessionId, question);
+              const parent = await this.#dispatchResult("runtime.coding.get_run", {
+                run_id: requiredText(question.run_id, "question run_id"),
+              });
+              const run = record(parent.run, "question run");
+              if (input.repositories !== undefined || run.repository_scope != null) {
+                this.#assertRepositoryScope(run, input);
+                if (existing.requestedCapabilitiesDigest !== capabilitiesDigest) throw runtimeContractError("Existing repository Run has different capabilities");
+                if (existing.repositoryRootDigest !== rootDigest) throw runtimeContractError("Existing repository scope differs from the task");
+              }
+            }
+          }
+        }
+      }
       if (
         existing.requestedCapabilitiesDigest === capabilitiesDigest &&
         existing.repositoryRootDigest === rootDigest
@@ -1152,6 +1244,7 @@ export class RuntimeHost implements CodingRuntimePort {
     });
     if (lookup.status === 200) {
       const result = record(lookup.payload.result, "lookup_submission result");
+      this.#assertRepositoryScope(record(result.run, "lookup run"), input);
       return this.#runIdFromResult(result);
     }
     const error = record(lookup.payload.error ?? {}, "lookup_submission error");
@@ -1169,6 +1262,10 @@ export class RuntimeHost implements CodingRuntimePort {
     if (answered.length === 1) {
       const question = answered[0]!;
       await this.#questionRunStatus(runtimeSessionId, question);
+      const parent = await this.#dispatchResult("runtime.coding.get_run", {
+        run_id: requiredText(question.run_id, "question run_id"),
+      });
+      this.#assertRepositoryScope(record(parent.run, "question run"), input);
       if ((input.attachments?.length ?? 0) > 0) {
         throw new RuntimeHostError("runtime_question_attachments_unsupported", "当前待回答问题只支持文字回复；图片尚未提交，请用文字补充必要信息。", false);
       }
@@ -1183,6 +1280,10 @@ export class RuntimeHost implements CodingRuntimePort {
     }
     if (pendingQuestions.length === 1) {
       const question = pendingQuestions[0]!;
+      if (input.repositories !== undefined) {
+        const parent = await this.#dispatchResult("runtime.coding.get_run", { run_id: requiredText(question.run_id, "question run_id") });
+        this.#assertRepositoryScope(record(parent.run, "question run"), input);
+      }
       const answer = input.message.trim();
       if ((input.attachments?.length ?? 0) > 0) {
         throw new RuntimeHostError("runtime_question_attachments_unsupported", "当前待回答问题只支持文字回复；图片尚未提交，请用文字补充必要信息。", false);
@@ -1215,8 +1316,10 @@ export class RuntimeHost implements CodingRuntimePort {
     const skillScope = input.agentId === undefined
       ? { schema_version: "flyclaw.runtime.skill-scope.v1" as const, roots: [] }
       : new AgentSkillStore(this.#paths.root).scope(input.agentId, input.skills ?? []);
+    const repositoryScope = await this.#prepareRepositoryScope(input);
     const submitParams: Record<string, unknown> = {
       skill_scope: skillScope,
+      ...(repositoryScope === undefined ? {} : { repository_scope: repositoryScope }),
       session_id: runtimeSessionId,
       contract_version: sessionManager.AGENT_RUN_CODING_CONTRACT_VERSION,
       message: input.message,
@@ -1235,6 +1338,7 @@ export class RuntimeHost implements CodingRuntimePort {
       negotiated_protocol_capabilities: [
         ...contracts.RUNTIME_INTENT_CAPABILITIES,
         ...intentResolution.RUNTIME_GOAL_CONTRACT_CAPABILITIES,
+        ...(repositoryScope === undefined ? [] : ["runtime.repository-scope.v1"]),
       ],
     };
     const limits = normalizedRuntimeLimits(input.limits);
@@ -1252,6 +1356,91 @@ export class RuntimeHost implements CodingRuntimePort {
       submitParams,
     );
     return this.#runIdFromResult(submitted);
+  }
+
+  #validateRepositoryInput(input: GenericRunInput): NonNullable<CodingRuntimeTaskInput["repositories"]> | undefined {
+    if (input.repositories === undefined) {
+      if (input.defaultRepositoryId !== undefined) throw runtimeContractError("Repository default requires an explicit scope");
+      return undefined;
+    }
+    const members = input.repositories.map(item => ({ ...item, rootPath: assertAccountResourcePath(this.#paths, item.rootPath) }));
+    if (members.length < 1 || members.length > 16 ||
+      new Set(members.map(item => item.repositoryId)).size !== members.length) {
+      throw runtimeContractError("Invalid repository selection");
+    }
+    const selectedDefault = members.find(item => item.repositoryId === input.defaultRepositoryId);
+    if (!selectedDefault || input.repositoryRoot === undefined ||
+      realpathSync(selectedDefault.rootPath) !== realpathSync(input.repositoryRoot)) {
+      throw runtimeContractError("Repository scope default does not match the session workspace");
+    }
+    if (new Set(members.map(item => item.rootPath)).size !== members.length ||
+      members.some(item => !item.repositoryId.trim() || !["read_only", "controlled_write"].includes(item.accessMode))) {
+      throw runtimeContractError("Invalid or duplicate repository scope members");
+    }
+    return members;
+  }
+
+  async #prepareRepositoryScope(input: GenericRunInput): Promise<Record<string, unknown> | undefined> {
+    const members = this.#validateRepositoryInput(input);
+    if (members === undefined) return undefined;
+    if (!this.capabilities.repositoryScopeV1) throw runtimeContractError("Runtime does not support explicit repository scopes");
+    let defaultId = "";
+    const repositories: Array<{ repository_id: string; access_mode: string }> = [];
+    for (const member of members) {
+      if (member.accessMode !== "read_only" && member.accessMode !== "controlled_write") throw runtimeContractError("Invalid repository access mode");
+      const root = assertAccountResourcePath(this.#paths, member.rootPath);
+      const registered = await this.#dispatchResult("runtime.coding.register_repository", { path: root });
+      const repositoryId = requiredText(record(registered.repository, "registered repository").repository_id, "repository_id");
+      if (member.accessMode === "controlled_write") await this.#dispatchResult("runtime.coding.set_repository_write_eligibility", {
+        repository_id: repositoryId, enabled: true,
+      });
+      if (member.repositoryId === input.defaultRepositoryId) defaultId = repositoryId;
+      repositories.push({ repository_id: repositoryId, access_mode: member.accessMode });
+    }
+    return { schema_version: "flyclaw.runtime.repository-scope.v1", default_repository_id: defaultId, repositories };
+  }
+
+  #assertRepositoryScope(run: Record<string, unknown>, input: GenericRunInput): Record<string, unknown> | undefined {
+    this.#validateRepositoryInput(input);
+    if (input.repositories === undefined) {
+      if (run.repository_scope != null) throw runtimeContractError("Existing Run has a different repository scope");
+      return undefined;
+    }
+    const scope = record(run.repository_scope, "Run repository scope");
+    if (scope.schema_version !== "flyclaw.runtime.repository-scope.v1" || !Array.isArray(scope.repositories) ||
+      scope.repositories.length !== input.repositories.length) throw runtimeContractError("Runtime repository scope differs from the task");
+    const actual = scope.repositories.map(value => record(value, "repository member"));
+    for (const selected of input.repositories) {
+      const root = assertAccountResourcePath(this.#paths, selected.rootPath);
+      const matches = actual.filter(member => member.canonical_root === root && member.access_mode === selected.accessMode);
+      if (matches.length !== 1 || (selected.repositoryId === input.defaultRepositoryId && matches[0]!.repository_id !== scope.default_repository_id)) {
+        throw runtimeContractError("Runtime repository scope differs from the task");
+      }
+    }
+    return scope;
+  }
+
+  #repositoryResults(result: Record<string, unknown>, input: CodingRuntimeTaskInput): NonNullable<CodingRuntimeTaskResult["repositoryResults"]> {
+    const run = record(result.run, "coding run");
+    const scope = this.#assertRepositoryScope(run, {
+      ...input, requestedCapabilities: codingTaskRequestedCapabilities(input.requiresWrite !== false),
+    })!;
+    if (!Array.isArray(run.repository_results)) throw runtimeContractError("Runtime omitted per-repository results");
+    const members = (scope.repositories as unknown[]).map(value => record(value, "repository member"));
+    const results = run.repository_results.map(value => record(value, "repository result"));
+    if (results.length !== members.length || new Set(results.map(item => item.repository_id)).size !== members.length) {
+      throw runtimeContractError("Runtime returned an incomplete repository result set");
+    }
+    return input.repositories!.map(selected => {
+      const member = members.find(item => item.canonical_root === realpathSync(selected.rootPath))!;
+      const value = results.find(item => item.repository_id === member.repository_id);
+      if (!value || !["completed", "partial", "failed"].includes(String(value.status))) {
+        throw runtimeContractError("Runtime returned an invalid repository result");
+      }
+      const receipt = record(value.receipt, "repository receipt");
+      if (receipt.scope_digest !== scope.scope_digest) throw runtimeContractError("Runtime repository receipt scope changed");
+      return { repositoryId: selected.repositoryId, status: value.status as "completed" | "partial" | "failed", summary: String(value.summary ?? ""), receipt };
+    });
   }
 
   async #sessionQuestions(runtimeSessionId: string): Promise<Record<string, unknown>[]> {

@@ -138,6 +138,33 @@ test("full console and chat entry keep labelled local CSP-safe forms", () => {
   expect(WORKBENCH_JS).not.toMatch(/\/api\/user\/v1|personalAgentBody|renderPersonalEditor|data-personal|管理员配置|仅提供问答/);
 });
 
+test("console repository selection saves explicit permissions and a selected default", async () => {
+  const requests: Array<{ path: string; options: RequestInit }> = [];
+  const { ui, node, form } = harness("console", async (path, options) => {
+    requests.push({ path, options });
+    return Response.json(baseResponse(path));
+  });
+  const agent = { agentId: "agent", displayName: "Builder", kind: "local", revision: 2, capabilityPacks: ["coding"] };
+  Object.assign(ui.state, { user, agents: [agent], workspaces: [
+    { codingWorkspaceId: "a", displayName: "Alpha", enabled: true },
+    { codingWorkspaceId: "b", displayName: "Bravo", enabled: true },
+  ] });
+  ui.openForm("rebind", { installationId: "installation", revision: 3, agentId: "agent", codingWorkspaceId: "b", repositoryBindings: [
+    { codingWorkspaceId: "a", accessMode: "read_only", isDefault: false },
+    { codingWorkspaceId: "b", accessMode: "controlled_write", isDefault: true },
+  ] });
+  const selected = await renderedAttributes(node("#editor-body").innerHTML, "select[name^='repository:'] option[selected]");
+  expect(selected.map(item => item.value)).toEqual(["read_only", "controlled_write"]);
+  await ui.submitForm(form("rebind", { installationId: "installation", revision: "3", agentId: "agent", agentRevisionPolicy: "follow_latest",
+    "repository:a": "read_only", "repository:b": "controlled_write", defaultRepositoryId: "b", dreamTimeOverride: "" }));
+  expect(requests[0]?.path).toBe("/api/admin/v1/installations/installation/rebind");
+  expect(JSON.parse(String(requests[0]?.options.body))).toMatchObject({ repositoryBindings: [
+    { codingWorkspaceId: "a", accessMode: "read_only", isDefault: false },
+    { codingWorkspaceId: "b", accessMode: "controlled_write", isDefault: true },
+  ] });
+  expect(JSON.parse(String(requests[0]?.options.body))).not.toHaveProperty("codingWorkspaceId");
+});
+
 for (const kind of ["console", "workbench"] as const) {
   test(`${kind} cookie bootstrap ignores stored operator and exposes current identity`, async () => {
     const calls: Array<{ path: string; options: RequestInit }> = [];
@@ -308,11 +335,12 @@ test("console normal user retains every navigation and original editor", async (
     expect(node("#content").innerHTML).not.toBe(""); expect(node("#toast").textContent).toBe("");
   }
   await click({ view: "accounts" }); expect(ui.state.view).not.toBe("accounts");
+  ui.state.workspaces = [{ codingWorkspaceId: "repo", displayName: "Repository", enabled: true }];
   const fields: Record<string, string[]> = {
     agent: ["kind", "instructions", "modelId", "assistant", "coding", "codingExecutionMode", "maxToolCallsPerTask", "dreamTime"],
     "channel-create": ["provider", "clientId", "clientSecret"], "channel-configure": ["clientSecret", "streamingCardTemplateId"],
     "channel-default-agent": ["defaultAgentId"], "channel-smoke": ["conversationId", "userId"],
-    bind: ["agentId", "codingWorkspaceId", "dreamTimeOverride"], rebind: ["agentRevisionPolicy"],
+    bind: ["agentId", "repository:repo", "defaultRepositoryId", "dreamTimeOverride"], rebind: ["agentRevisionPolicy"],
     workspace: ["rootPath"], "announcement-draft": ["prompt"], "announcement-edit": ["body"],
     provider: ["providerId", "apiKey", "apiFormat", "baseUrl"], "model-create": ["modelId", "providerId", "upstreamModel"],
     "model-edit": ["modelId", "capabilities"], "knowloom-endpoint": ["knowloomMcpUrl"], "dispatch-concurrency": ["maxConcurrentInbox"],

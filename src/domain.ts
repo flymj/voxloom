@@ -363,6 +363,17 @@ export interface DiscoveredConversation {
   lastSeenAt: number;
 }
 
+export const MAX_INSTALLATION_REPOSITORY_BINDINGS = 16;
+
+export interface InstallationRepositoryBinding {
+  bindingId: string;
+  codingWorkspaceId: string;
+  ordinal: number;
+  revision: number;
+  accessMode: "read_only" | "controlled_write";
+  isDefault: boolean;
+}
+
 export interface ConversationInstallation {
   installationId: string;
   workspaceId: string;
@@ -374,6 +385,7 @@ export interface ConversationInstallation {
   agentRevisionPolicy: "follow_latest" | "pinned";
   pinnedAgentRevision: number | null;
   codingWorkspaceId: string | null;
+  repositoryBindings: InstallationRepositoryBinding[];
   // Dormant since schema v13: the KnowLoom binding moved onto the Agent
   // definition; the column stays for migration provenance only.
   knowloomKb: string | null;

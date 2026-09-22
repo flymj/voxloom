@@ -21,6 +21,7 @@ import type {
   RuntimeImageAttachment,
   UnifiedIntakePort,
 } from "../intake/intake-model.ts";
+import type { CodingRuntimePort } from "../runtime/coding-task-runtime.ts";
 import {
   type CodingTaskScheduleRecord,
   type InboxRecord,
@@ -150,6 +151,7 @@ export interface DispatcherDependencies {
   codingExecutor?: CodingTaskExecutor;
   codingExecutorKind?: CodingTaskRecord["executorKind"];
   codingExecutorIdentity?: string;
+  codingExecutorCapabilities?: CodingRuntimePort["capabilities"];
   codingBriefTimeoutMs?: number;
   codingBriefSettlementMarginMs?: number;
   qcaDelegateProbe?: QcaDelegateProbe;
@@ -276,6 +278,7 @@ export class Dispatcher {
       : new CodingTaskService(dependencies.registry, dependencies.workspaces, {
           executorKind: dependencies.codingExecutorKind ?? "runtime",
           executorIdentity: dependencies.codingExecutorIdentity ?? "",
+          ...(dependencies.codingExecutorCapabilities === undefined ? {} : { capabilities: dependencies.codingExecutorCapabilities }),
           knownSecrets: this.#knownSecrets,
         });
     this.#codingCoordinator =
@@ -1020,7 +1023,7 @@ export class Dispatcher {
           ? null
           : this.#registry.getCodingWorkspace(installation.codingWorkspaceId);
         const authority = conversationRunAuthority({
-          hasCoding: event.provider !== "chat" && agent.capabilityPacks.includes("coding"),
+          hasCoding: event.provider !== "chat" && agent.capabilityPacks.includes("coding") && installation.repositoryBindings.length <= 1,
           codingWorkspaceRoot: codingWorkspace !== null && codingWorkspace.enabled
             ? codingWorkspace.rootPath
             : null,
@@ -1042,6 +1045,11 @@ export class Dispatcher {
             ...(authority.repositoryRoot === undefined
               ? {}
               : { repositoryRoot: authority.repositoryRoot }),
+            ...(authority.repositoryRoot !== undefined && codingWorkspace !== null &&
+              installation.repositoryBindings[0]?.accessMode === "read_only" ? {
+                defaultRepositoryId: codingWorkspace.codingWorkspaceId,
+                repositories: [{ repositoryId: codingWorkspace.codingWorkspaceId, rootPath: codingWorkspace.rootPath, accessMode: "read_only" as const }],
+              } : {}),
             instructions:
               [
                 agent.instructions,
@@ -1670,13 +1678,11 @@ export class Dispatcher {
     discloseCodePaths?: boolean,
     allowedPathLiterals: readonly string[] = [],
   ): PublicPathPolicy {
-    const workspace = installation.codingWorkspaceId === null
-      ? null
-      : this.#registry.getCodingWorkspace(installation.codingWorkspaceId);
     return new PublicPathPolicy({
-      roots: workspace === null
-        ? []
-        : [{ path: workspace.rootPath, displayName: workspace.displayName }],
+      roots: installation.repositoryBindings.flatMap(binding => {
+        const workspace = this.#registry.getCodingWorkspace(binding.codingWorkspaceId);
+        return workspace === null ? [] : [{ path: workspace.rootPath, displayName: workspace.displayName }];
+      }),
       systemRoots: this.#systemRoots(),
       knownSecrets: this.#knownSecrets(),
       discloseCodePaths: discloseCodePaths ??

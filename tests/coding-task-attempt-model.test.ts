@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import {
   assertCodingTaskResult,
   attemptId,
+  createCodingTaskResult,
   initialAttemptId,
   permissionSnapshotId,
   resultId,
@@ -86,6 +87,66 @@ describe("coding task attempt result reduction", () => {
     });
   });
 
+  test("does not complete a multi-repository result with an unfinished member", () => {
+    expect(reduceCodingExecutorObservation({
+      executorStatus: "partial",
+      resultText: "仓库 A 已完成，仓库 B 只完成了一部分",
+      errorText: "repository B incomplete",
+      missingEvidence: [],
+      facts: [],
+      evidence: [],
+      artifacts: [],
+      repositoryResults: [
+        { repositoryId: "repo-a", status: "completed" },
+        { repositoryId: "repo-b", status: "partial" },
+      ],
+    } as never)).toEqual({
+      status: "failed",
+      failure: "repository B incomplete",
+    });
+  });
+
+  test("preserves waiting and cancellation before applying repository completeness", () => {
+    const incompleteRepositories = [{
+      repositoryId: "repo-a",
+      status: "partial" as const,
+      summary: "repository work is paused",
+      receipt: {},
+    }];
+    expect(reduceCodingExecutorObservation({
+      executorStatus: "waiting",
+      resultText: "请选择目标分支",
+      errorText: "",
+      missingEvidence: [],
+      facts: [],
+      evidence: [],
+      artifacts: [],
+      repositoryResults: incompleteRepositories,
+    })).toEqual({ status: "waiting_user", prompt: "请选择目标分支" });
+
+    expect(reduceCodingExecutorObservation({
+      executorStatus: "cancelled",
+      resultText: "",
+      errorText: "cancelled by user",
+      missingEvidence: [],
+      facts: [],
+      evidence: [],
+      artifacts: [],
+      repositoryResults: incompleteRepositories,
+    })).toEqual({ status: "cancelled", failure: "cancelled by user" });
+
+    expect(reduceCodingExecutorObservation({
+      executorStatus: "completed",
+      resultText: "repository summary",
+      errorText: "repository A incomplete",
+      missingEvidence: [],
+      facts: [],
+      evidence: [],
+      artifacts: [],
+      repositoryResults: incompleteRepositories,
+    })).toEqual({ status: "failed", failure: "repository A incomplete" });
+  });
+
   test("rejects result quality gaps and content digest contradictions", () => {
     const withoutGaps: CodingTaskResult = {
       resultId: "task-1:attempt:1:result",
@@ -111,6 +172,34 @@ describe("coding task attempt result reduction", () => {
     expect(() => assertCodingTaskResult(badDigest)).toThrow(
       "coding task result digest mismatch",
     );
+
+    expect(() => createCodingTaskResult({
+      resultId: "task-1:attempt:1:result",
+      attemptId: "task-1:attempt:1",
+      draft: {
+        quality: "complete",
+        summary: "两个仓库都已完成",
+        facts: [],
+        evidence: [],
+        artifacts: [],
+        gaps: [],
+        repositoryResults: [
+          {
+            repositoryId: "repo-a",
+            status: "completed",
+            summary: "done",
+            receipt: { repository_scope_digest: "scope-1" },
+          },
+          {
+            repositoryId: "repo-a",
+            status: "completed",
+            summary: "duplicate",
+            receipt: { repository_scope_digest: "scope-1" },
+          },
+        ],
+      },
+      createdAt: 1,
+    } as never)).toThrow(/duplicate repository results/u);
   });
 });
 

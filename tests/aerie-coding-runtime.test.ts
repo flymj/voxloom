@@ -265,6 +265,24 @@ describe("Aerie coding Runtime adapter", () => {
     expect(process.calls).toHaveLength(0);
   });
 
+  test("rejects an explicit repository scope before spawning the legacy Aerie CLI", async () => {
+    const process = new ScriptedProcess([]);
+    const runtime = new AerieCodingRuntime({
+      process,
+      dataIdentity: "identity-1",
+      dataDir: "/aerie-data",
+    });
+
+    await expect(runtime.runCodingTask(input({
+      repositories: [
+        { repositoryId: "repo-a", rootPath: "/repo-a", accessMode: "read_only" },
+        { repositoryId: "repo-b", rootPath: "/repo-b", accessMode: "controlled_write" },
+      ],
+      defaultRepositoryId: "repo-a",
+    }) as never)).rejects.toThrow(/does not support repository scope/u);
+    expect(process.calls).toHaveLength(0);
+  });
+
   test("transfers image bytes as structured stdin without putting them in the prompt or argv", async () => {
     const process = new ScriptedProcess([
       [sessionRecord("request_approval")],

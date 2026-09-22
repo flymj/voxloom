@@ -2,6 +2,7 @@ import type { IntegrableCodingChild } from "../coding/integration-coordinator.ts
 import type { CodingExecutionTier, CodingTaskBrief } from "../coding/task-model.ts";
 import type {
   CodingAttemptInput,
+  CodingRepositoryResult,
   CodingTaskSpec,
 } from "../coding/task-attempt-model.ts";
 import type { AgentSkillRef, RuntimeOutputEvent } from "../domain.ts";
@@ -16,6 +17,22 @@ export interface CodingRuntimeLimits {
   max_wall_seconds?: number;
 }
 
+export type CodingRuntimeRepositoryAccessMode = "read_only" | "controlled_write";
+
+export interface CodingRuntimeRepository {
+  repositoryId: string;
+  rootPath: string;
+  accessMode: CodingRuntimeRepositoryAccessMode;
+}
+
+export interface CodingRuntimeCapabilities {
+  repositoryScopeV1?: {
+    maxRepositories: number;
+  };
+}
+
+export type CodingRuntimeRepositoryResult = CodingRepositoryResult;
+
 export interface CodingRuntimeChild extends IntegrableCodingChild {
   summary: string;
 }
@@ -29,6 +46,10 @@ export interface CodingRuntimeTaskInput {
   workspaceId: string;
   instructionRevision: number;
   repositoryRoot: string;
+  // Present for an explicitly selected repository scope, including a
+  // singleton read-only ceiling. repositoryRoot remains the default alias.
+  repositories?: readonly CodingRuntimeRepository[];
+  defaultRepositoryId?: string;
   instructions: string[];
   modelId: string;
   message: string;
@@ -72,6 +93,7 @@ export interface CodingRuntimeTaskResult {
   resultText: string;
   errorText: string;
   childRuns: CodingRuntimeChild[];
+  repositoryResults?: readonly CodingRuntimeRepositoryResult[];
   codingResult?: AerieCodingResultV1;
   terminalDigest?: string;
   replacement?: {
@@ -81,6 +103,7 @@ export interface CodingRuntimeTaskResult {
 }
 
 export interface CodingRuntimePort {
+  readonly capabilities?: CodingRuntimeCapabilities;
   runCodingTask(input: CodingRuntimeTaskInput): Promise<CodingRuntimeTaskResult>;
   mergeCodingChild(input: {
     installationId: string;

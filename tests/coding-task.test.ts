@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -236,6 +236,684 @@ test("rejects selected Agent Skills before admitting an external Aerie coding ta
   const taskId = codingTaskIdForInbox(value.inbox.inboxId);
   expect(value.registry.getCodingTaskSchedule(taskId)).toBeNull();
   expect(value.workspaces.open(value.installation).getCodingTask(taskId)).toBeNull();
+});
+
+test("rejects explicit repository scope before persistence when the executor lacks support", () => {
+  const value = fixture("group-multi-unsupported");
+  const secondaryRoot = mkdtempSync(join(tmpdir(), "voxloom-coding-repo-secondary-"));
+  roots.push(secondaryRoot);
+  const secondary = value.registry.createCodingWorkspace({
+    displayName: "Secondary",
+    rootPath: secondaryRoot,
+  });
+  const installation = {
+    ...value.installation,
+    repositoryBindings: [
+      {
+        bindingId: "binding-default",
+        codingWorkspaceId: value.codingWorkspace.codingWorkspaceId,
+        ordinal: 0,
+        revision: 1,
+        accessMode: "controlled_write" as const,
+        isDefault: true,
+      },
+      {
+        bindingId: "binding-secondary",
+        codingWorkspaceId: secondary.codingWorkspaceId,
+        ordinal: 1,
+        revision: 1,
+        accessMode: "read_only" as const,
+        isDefault: false,
+      },
+    ],
+  };
+  const service = new CodingTaskService(value.registry, value.workspaces, {
+    executorKind: "aerie",
+    executorIdentity: "legacy-aerie",
+  });
+
+  expect(() => service.admit({
+    installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    repositories: [
+      {
+        codingWorkspaceId: value.codingWorkspace.codingWorkspaceId,
+        accessMode: "controlled_write",
+      },
+      { codingWorkspaceId: secondary.codingWorkspaceId, accessMode: "read_only" },
+    ],
+    defaultRepositoryId: value.codingWorkspace.codingWorkspaceId,
+    admittedAt: 20,
+  } as never)).toThrow(/repository scope/u);
+  expect(value.workspaces.open(installation).count("coding_tasks")).toBe(0);
+});
+
+test("does not let an omitted scope regain write access from a read-only binding", () => {
+  const value = fixture("group-read-only-binding");
+  const installation = {
+    ...value.installation,
+    repositoryBindings: value.installation.repositoryBindings.map((binding) => ({
+      ...binding,
+      accessMode: "read_only" as const,
+    })),
+  };
+  const service = new CodingTaskService(value.registry, value.workspaces, {
+    executorKind: "runtime",
+    executorIdentity: "embedded-runtime",
+    capabilities: { repositoryScopeV1: { maxRepositories: 16 } },
+  });
+
+  expect(() => service.admit({
+    installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    admittedAt: 20,
+  })).toThrow(/explicit repository selection/u);
+  expect(value.workspaces.open(installation).count("coding_tasks")).toBe(0);
+});
+
+test("freezes an explicit selected repository set in a V2 attempt", () => {
+  const value = fixture("group-multi-freeze");
+  const secondaryRoot = mkdtempSync(join(tmpdir(), "voxloom-coding-repo-secondary-"));
+  roots.push(secondaryRoot);
+  const secondary = value.registry.createCodingWorkspace({
+    displayName: "Secondary",
+    rootPath: secondaryRoot,
+  });
+  const installation = {
+    ...value.installation,
+    repositoryBindings: [
+      {
+        bindingId: "binding-default",
+        codingWorkspaceId: value.codingWorkspace.codingWorkspaceId,
+        ordinal: 0,
+        revision: 2,
+        accessMode: "controlled_write" as const,
+        isDefault: true,
+      },
+      {
+        bindingId: "binding-secondary",
+        codingWorkspaceId: secondary.codingWorkspaceId,
+        ordinal: 1,
+        revision: 3,
+        accessMode: "read_only" as const,
+        isDefault: false,
+      },
+    ],
+  };
+  const service = new CodingTaskService(value.registry, value.workspaces, {
+    executorKind: "runtime",
+    executorIdentity: "embedded-runtime",
+    capabilities: { repositoryScopeV1: { maxRepositories: 16 } },
+  } as never);
+
+  const task = service.admit({
+    installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    repositories: [
+      {
+        codingWorkspaceId: value.codingWorkspace.codingWorkspaceId,
+        accessMode: "controlled_write",
+      },
+      { codingWorkspaceId: secondary.codingWorkspaceId, accessMode: "read_only" },
+    ],
+    defaultRepositoryId: value.codingWorkspace.codingWorkspaceId,
+    admittedAt: 20,
+  } as never);
+  const store = value.workspaces.open(installation);
+  const logical = store.getLogicalCodingTask(task.taskId)!;
+  const attempt = store.getCodingTaskAttempt(logical.latestAttemptId)!;
+  const permission = store.getCodingPermissionSnapshot(attempt.permissionSnapshotId)!;
+  const spec = store.getCodingTaskSpec(attempt.taskSpecId)!;
+
+  expect(permission).toMatchObject({
+    schemaVersion: "voxloom.coding-permission-snapshot.v2",
+    repositoryScope: {
+      defaultRepositoryId: value.codingWorkspace.codingWorkspaceId,
+      repositories: [
+        {
+          bindingId: "binding-default",
+          bindingRevision: 2,
+          codingWorkspaceId: value.codingWorkspace.codingWorkspaceId,
+          codingWorkspaceRevision: value.codingWorkspace.revision,
+          accessMode: "controlled_write",
+          displayName: value.codingWorkspace.displayName,
+        },
+        {
+          bindingId: "binding-secondary",
+          bindingRevision: 3,
+          codingWorkspaceId: secondary.codingWorkspaceId,
+          codingWorkspaceRevision: secondary.revision,
+          accessMode: "read_only",
+          displayName: secondary.displayName,
+        },
+      ],
+    },
+  });
+  expect(spec.schemaVersion).toBe("voxloom.coding-task-spec.v2");
+  expect(spec.workspace.workspaceId).toBe(value.codingWorkspace.codingWorkspaceId);
+  expect(permission.snapshotDigest).toBe(canonicalDigest(
+    (({ snapshotDigest: _digest, ...content }) => content)(permission),
+  ));
+  expect(spec.specDigest).toBe(canonicalDigest(
+    (({ specDigest: _digest, ...content }) => content)(spec),
+  ));
+});
+
+test("allows a selected task default that differs from the installation default", () => {
+  const value = fixture("group-multi-selected-default");
+  const secondaryRoot = mkdtempSync(join(tmpdir(), "voxloom-coding-repo-secondary-"));
+  roots.push(secondaryRoot);
+  const secondary = value.registry.createCodingWorkspace({
+    displayName: "Secondary",
+    rootPath: secondaryRoot,
+  });
+  const installation = {
+    ...value.installation,
+    repositoryBindings: [
+      ...value.installation.repositoryBindings,
+      {
+        bindingId: "binding-secondary-default",
+        codingWorkspaceId: secondary.codingWorkspaceId,
+        ordinal: 1,
+        revision: 1,
+        accessMode: "controlled_write" as const,
+        isDefault: false,
+      },
+    ],
+  };
+  const task = new CodingTaskService(value.registry, value.workspaces, {
+    executorKind: "runtime",
+    executorIdentity: "embedded-runtime",
+    capabilities: { repositoryScopeV1: { maxRepositories: 16 } },
+  }).admit({
+    installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: secondary,
+    repositories: [{
+      codingWorkspaceId: secondary.codingWorkspaceId,
+      accessMode: "controlled_write",
+    }],
+    defaultRepositoryId: secondary.codingWorkspaceId,
+    admittedAt: 20,
+  });
+  const store = value.workspaces.open(installation);
+  const attempt = store.getCodingTaskAttempt(
+    store.getLogicalCodingTask(task.taskId)!.latestAttemptId,
+  )!;
+
+  expect(task.codingWorkspaceId).toBe(secondary.codingWorkspaceId);
+  expect(store.getCodingPermissionSnapshot(attempt.permissionSnapshotId))
+    .toMatchObject({
+      codingWorkspaceId: secondary.codingWorkspaceId,
+      repositoryScope: { defaultRepositoryId: secondary.codingWorkspaceId },
+    });
+});
+
+test("executes one Runtime parent with the exact frozen repository scope", async () => {
+  const value = fixture("group-multi-execute");
+  const secondaryRoot = mkdtempSync(join(tmpdir(), "voxloom-coding-repo-secondary-"));
+  roots.push(secondaryRoot);
+  const secondary = value.registry.createCodingWorkspace({
+    displayName: "Secondary",
+    rootPath: secondaryRoot,
+  });
+  const installation = {
+    ...value.installation,
+    repositoryBindings: [
+      {
+        bindingId: "binding-default",
+        codingWorkspaceId: value.codingWorkspace.codingWorkspaceId,
+        ordinal: 0,
+        revision: 1,
+        accessMode: "controlled_write" as const,
+        isDefault: true,
+      },
+      {
+        bindingId: "binding-secondary",
+        codingWorkspaceId: secondary.codingWorkspaceId,
+        ordinal: 1,
+        revision: 1,
+        accessMode: "read_only" as const,
+        isDefault: false,
+      },
+    ],
+  };
+  const capabilities = { repositoryScopeV1: { maxRepositories: 16 } };
+  const task = new CodingTaskService(value.registry, value.workspaces, {
+    executorKind: "runtime",
+    executorIdentity: "embedded-runtime",
+    capabilities,
+  }).admit({
+    installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: secondary,
+    repositories: [
+      {
+        codingWorkspaceId: value.codingWorkspace.codingWorkspaceId,
+        accessMode: "controlled_write",
+      },
+      { codingWorkspaceId: secondary.codingWorkspaceId, accessMode: "read_only" },
+    ],
+    defaultRepositoryId: secondary.codingWorkspaceId,
+    admittedAt: 20,
+  } as never);
+  const calls: CodingRuntimeTaskInput[] = [];
+  const leaseCounts: number[] = [];
+  const runtime: CodingRuntimePort = {
+    capabilities,
+    async runCodingTask(input) {
+      calls.push(input);
+      leaseCounts.push(value.registry.count("coding_repository_integration_leases"));
+      await input.onStarted?.({
+        runtimeSessionId: "multi-session",
+        runtimeRunId: "multi-parent-run",
+      });
+      return {
+        correlationId: input.correlationId,
+        runtimeSessionId: "multi-session",
+        runtimeRunId: "multi-parent-run",
+        runtimeTaskId: "multi-parent-run",
+        status: "completed",
+        resultText: "both repositories verified",
+        errorText: "",
+        childRuns: [],
+        repositoryResults: [
+          {
+            repositoryId: value.codingWorkspace.codingWorkspaceId,
+            status: "completed",
+            summary: "default changed",
+            receipt: { repository_scope_digest: "scope-1", toolCalls: 2 },
+          },
+          {
+            repositoryId: secondary.codingWorkspaceId,
+            status: "completed",
+            summary: "secondary inspected",
+            receipt: { repository_scope_digest: "scope-1", toolCalls: 1 },
+          },
+        ],
+      };
+    },
+    async mergeCodingChild() {
+      throw new Error("multi-repository direct execution has no integration children");
+    },
+    async cancelCodingTask() {},
+  };
+  const runner = new TaskRunner({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    runtime,
+    integration: new IntegrationCoordinator({
+      registry: value.registry,
+      runtime,
+      workerId: "multi-integration",
+      leaseMs: 1_000,
+      now: () => 30,
+    }),
+    now: () => 30,
+  });
+
+  const outcome = await runner.execute({
+    schedule: value.registry.getCodingTaskSchedule(task.taskId)!,
+    installation,
+    task,
+  });
+
+  expect(outcome.status).toBe("completed");
+  expect(leaseCounts).toEqual([2]);
+  expect(value.registry.count("coding_repository_integration_leases")).toBe(0);
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toMatchObject({
+    repositoryRoot: secondary.rootPath,
+    defaultRepositoryId: secondary.codingWorkspaceId,
+    repositories: [
+      {
+        repositoryId: value.codingWorkspace.codingWorkspaceId,
+        rootPath: value.codingWorkspace.rootPath,
+        accessMode: "controlled_write",
+      },
+      {
+        repositoryId: secondary.codingWorkspaceId,
+        rootPath: secondary.rootPath,
+        accessMode: "read_only",
+      },
+    ],
+  });
+  expect(calls[0]?.instructions.join("\n")).toContain(
+    "Apply controlled writes directly in the selected repositories",
+  );
+  expect(calls[0]?.instructions.join("\n")).not.toContain(
+    "Delegate repository writes to build.isolated children",
+  );
+  expect(value.workspaces.open(installation)
+    .getCodingTaskRun(task.taskId, "multi-parent-run")?.receipt)
+    .toMatchObject({
+      repositoryResults: [
+        { repositoryId: value.codingWorkspace.codingWorkspaceId, status: "completed" },
+        { repositoryId: secondary.codingWorkspaceId, status: "completed" },
+      ],
+    });
+});
+
+test("repository completeness never erases waiting or cancelled lifecycle", async () => {
+  for (const scenario of [
+    { status: "waiting" as const, expected: "waiting" as const },
+    { status: "cancelled" as const, expected: "cancelled" as const },
+    { status: "completed" as const, expected: "partial" as const },
+  ]) {
+    const value = fixture(`group-repository-${scenario.status}`);
+    const capabilities = { repositoryScopeV1: { maxRepositories: 16 } };
+    const task = new CodingTaskService(value.registry, value.workspaces, {
+      executorKind: "runtime",
+      executorIdentity: "embedded-runtime",
+      capabilities,
+    }).admit({
+      installation: value.installation,
+      inbox: value.inbox,
+      agent: value.agent,
+      codingWorkspace: value.codingWorkspace,
+      repositories: [{
+        codingWorkspaceId: value.codingWorkspace.codingWorkspaceId,
+        accessMode: "read_only",
+      }],
+      defaultRepositoryId: value.codingWorkspace.codingWorkspaceId,
+      requiresWrite: false,
+      admittedAt: 20,
+    });
+    const runtime: CodingRuntimePort = {
+      capabilities,
+      async runCodingTask(input) {
+        return {
+          correlationId: input.correlationId,
+          runtimeSessionId: `session-${scenario.status}`,
+          runtimeRunId: `run-${scenario.status}`,
+          runtimeTaskId: `run-${scenario.status}`,
+          status: scenario.status,
+          resultText: scenario.status === "waiting" ? "请选择目标分支" : "result",
+          errorText: scenario.status === "cancelled" ? "cancelled by user" : "",
+          childRuns: [],
+          repositoryResults: [{
+            repositoryId: value.codingWorkspace.codingWorkspaceId,
+            status: "partial",
+            summary: "repository is incomplete",
+            receipt: {},
+          }],
+        };
+      },
+      async mergeCodingChild() {
+        throw new Error("scoped execution has no child Runs");
+      },
+      async cancelCodingTask() {},
+    };
+    const outcome = await new TaskRunner({
+      registry: value.registry,
+      workspaces: value.workspaces,
+      runtime,
+      integration: new IntegrationCoordinator({
+        registry: value.registry,
+        runtime,
+        workerId: `status-${scenario.status}`,
+        leaseMs: 1_000,
+        now: () => 30,
+      }),
+      now: () => 30,
+    }).execute({
+      schedule: value.registry.getCodingTaskSchedule(task.taskId)!,
+      installation: value.installation,
+      task,
+    });
+
+    expect(outcome.status).toBe(scenario.expected);
+  }
+});
+
+test("a legacy writer contends on the Git common identity used by scoped writers", async () => {
+  const value = fixture("group-legacy-repository-lease");
+  const gitMetadataRoot = mkdtempSync(join(tmpdir(), "voxloom-git-common-"));
+  roots.push(gitMetadataRoot);
+  const gitDir = join(gitMetadataRoot, "worktrees", "legacy");
+  const gitCommonDir = join(gitMetadataRoot, "common");
+  mkdirSync(gitDir, { recursive: true });
+  mkdirSync(gitCommonDir, { recursive: true });
+  writeFileSync(join(gitDir, "commondir"), "../../common\n", "utf8");
+  writeFileSync(
+    join(value.codingWorkspace.rootPath, ".git"),
+    `gitdir: ${gitDir}\n`,
+    "utf8",
+  );
+  const task = new CodingTaskService(value.registry, value.workspaces, {
+    executorKind: "runtime",
+    executorIdentity: "embedded-runtime",
+  }).admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    admittedAt: 20,
+  });
+  expect(value.registry.acquireCodingRepositoryLeases({
+    repositoryIdentities: [gitCommonDir],
+    owner: "scoped-writer",
+    now: 25,
+    leaseMs: 1_000,
+  })).not.toBeNull();
+  let runtimeCalls = 0;
+  const runtime: CodingRuntimePort = {
+    async runCodingTask(input) {
+      runtimeCalls += 1;
+      return {
+        correlationId: input.correlationId,
+        runtimeSessionId: "legacy-session",
+        runtimeRunId: "legacy-run",
+        runtimeTaskId: "legacy-run",
+        status: "completed",
+        resultText: "unexpected execution",
+        errorText: "",
+        childRuns: [],
+      };
+    },
+    async mergeCodingChild() {
+      throw new Error("no child Runs expected");
+    },
+    async cancelCodingTask() {},
+  };
+  const runner = new TaskRunner({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    runtime,
+    integration: new IntegrationCoordinator({
+      registry: value.registry,
+      runtime,
+      workerId: "legacy-lease-integration",
+      leaseMs: 1_000,
+      now: () => 30,
+    }),
+    now: () => 30,
+  });
+
+  try {
+    await expect(runner.execute({
+      schedule: value.registry.getCodingTaskSchedule(task.taskId)!,
+      installation: value.installation,
+      task,
+    })).rejects.toThrow(/repository scope is busy/u);
+    expect(runtimeCalls).toBe(0);
+  } finally {
+    value.registry.releaseCodingRepositoryLeases({
+      repositoryIdentities: [gitCommonDir],
+      owner: "scoped-writer",
+    });
+  }
+});
+
+test("losing a repository lease cancels the active parent Run", async () => {
+  const value = fixture("group-repository-lease-loss");
+  const task = new CodingTaskService(value.registry, value.workspaces, {
+    executorKind: "runtime",
+    executorIdentity: "embedded-runtime",
+  }).admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    admittedAt: 20,
+  });
+  let currentNow = 30;
+  let settleRuntime!: () => void;
+  const cancellations: Array<{ runtimeRunId: string; operationId: string }> = [];
+  const runtime: CodingRuntimePort = {
+    async runCodingTask(input) {
+      await input.onStarted?.({
+        runtimeSessionId: "lease-loss-session",
+        runtimeRunId: "lease-loss-run",
+      });
+      currentNow = 100;
+      expect(value.registry.acquireCodingRepositoryLeases({
+        repositoryIdentities: [value.codingWorkspace.rootPath],
+        owner: "replacement-owner",
+        now: currentNow,
+        leaseMs: 1_000,
+      })).not.toBeNull();
+      await new Promise<void>((resolve) => {
+        settleRuntime = resolve;
+      });
+      return {
+        correlationId: input.correlationId,
+        runtimeSessionId: "lease-loss-session",
+        runtimeRunId: "lease-loss-run",
+        runtimeTaskId: "lease-loss-run",
+        status: "cancelled",
+        resultText: "",
+        errorText: "repository lease lost",
+        childRuns: [],
+      };
+    },
+    async mergeCodingChild() {
+      throw new Error("no child Runs expected");
+    },
+    async cancelCodingTask(input) {
+      cancellations.push(input);
+      settleRuntime();
+    },
+  };
+  const runner = new TaskRunner({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    runtime,
+    integration: new IntegrationCoordinator({
+      registry: value.registry,
+      runtime,
+      workerId: "lease-loss-integration",
+      leaseMs: 1_000,
+      now: () => currentNow,
+    }),
+    repositoryLeaseMs: 30,
+    now: () => currentNow,
+  });
+
+  await expect(runner.execute({
+    schedule: value.registry.getCodingTaskSchedule(task.taskId)!,
+    installation: value.installation,
+    task,
+  })).rejects.toThrow(/repository lease was lost/u);
+  expect(cancellations).toEqual([{
+    runtimeRunId: "lease-loss-run",
+    operationId: `voxloom:${task.taskId}:attempt:1:repository-lease-lost`,
+  }]);
+  expect(value.registry.acquireCodingRepositoryLeases({
+    repositoryIdentities: [value.codingWorkspace.rootPath],
+    owner: "third-owner",
+    now: 101,
+    leaseMs: 1_000,
+  })).toBeNull();
+  value.registry.releaseCodingRepositoryLeases({
+    repositoryIdentities: [value.codingWorkspace.rootPath],
+    owner: "replacement-owner",
+  });
+});
+
+test("rejects a continuation when one frozen repository binding revision changed", () => {
+  const value = fixture("group-multi-retry-revoked");
+  const secondaryRoot = mkdtempSync(join(tmpdir(), "voxloom-coding-repo-secondary-"));
+  roots.push(secondaryRoot);
+  const secondary = value.registry.createCodingWorkspace({
+    displayName: "Secondary",
+    rootPath: secondaryRoot,
+  });
+  const repositoryBindings = [
+    {
+      bindingId: "binding-default",
+      codingWorkspaceId: value.codingWorkspace.codingWorkspaceId,
+      ordinal: 0,
+      revision: 1,
+      accessMode: "controlled_write" as const,
+      isDefault: true,
+    },
+    {
+      bindingId: "binding-secondary",
+      codingWorkspaceId: secondary.codingWorkspaceId,
+      ordinal: 1,
+      revision: 1,
+      accessMode: "read_only" as const,
+      isDefault: false,
+    },
+  ];
+  const installation = { ...value.installation, repositoryBindings };
+  const service = new CodingTaskService(value.registry, value.workspaces, {
+    executorKind: "runtime",
+    executorIdentity: "embedded-runtime",
+    capabilities: { repositoryScopeV1: { maxRepositories: 16 } },
+  });
+  const task = service.admit({
+    installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    repositories: [
+      {
+        codingWorkspaceId: value.codingWorkspace.codingWorkspaceId,
+        accessMode: "controlled_write",
+      },
+      { codingWorkspaceId: secondary.codingWorkspaceId, accessMode: "read_only" },
+    ],
+    defaultRepositoryId: value.codingWorkspace.codingWorkspaceId,
+    admittedAt: 20,
+  });
+  value.registry.claimCodingTask("old-worker", 25, 1_000);
+  const store = value.workspaces.open(installation);
+  const failed = store.transitionCodingTask({
+    taskId: task.taskId,
+    expectedRevision: task.revision,
+    expectedStatus: "queued",
+    nextStatus: "failed",
+    updatedAt: 30,
+    eventType: "execution.failed",
+    detail: {},
+    patch: { errorText: "retry", completedAt: 30 },
+  });
+  value.registry.completeCodingTaskSchedule(task.taskId, "failed", 30);
+
+  expect(() => service.requestRetry({
+    installation: {
+      ...installation,
+      repositoryBindings: repositoryBindings.map((binding) =>
+        binding.bindingId === "binding-secondary"
+          ? { ...binding, revision: binding.revision + 1 }
+          : binding
+      ),
+    },
+    taskId: task.taskId,
+    expectedRevision: failed.revision,
+    now: 40,
+  })).toThrow(/repository scope authority changed/u);
+  expect(store.listCodingTaskAttempts(task.taskId)).toHaveLength(1);
 });
 
 test("migrates existing coding tasks to the runtime executor identity", () => {
@@ -2232,9 +2910,11 @@ test("fans coding work through one Runtime parent and persists isolated children
   const runtime: CodingRuntimePort & {
     runCalls: CodingRuntimeTaskInput[];
     mergeCalls: Array<Record<string, unknown>>;
+    mergeLeaseCounts: number[];
   } = {
     runCalls: [],
     mergeCalls: [],
+    mergeLeaseCounts: [],
     async runCodingTask(input) {
       this.runCalls.push(input);
       return {
@@ -2263,6 +2943,9 @@ test("fans coding work through one Runtime parent and persists isolated children
     },
     async mergeCodingChild(input) {
       this.mergeCalls.push(input);
+      this.mergeLeaseCounts.push(
+        value.registry.count("coding_repository_integration_leases"),
+      );
       return { status: "merged", mergedHead: "abc1234" };
     },
     async cancelCodingTask() {},
@@ -2327,6 +3010,7 @@ test("fans coding work through one Runtime parent and persists isolated children
       childRunId: "runtime-child-1",
     },
   ]);
+  expect(runtime.mergeLeaseCounts).toEqual([1]);
   const durableAttempt = value.workspaces.open(value.installation)
     .getCodingTaskAttempt(`${task.taskId}:attempt:1`)!;
   const durableResult = value.workspaces.open(value.installation)

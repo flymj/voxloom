@@ -22,6 +22,10 @@ import type {
   LogicalCodingTask,
 } from "../coding/task-attempt-model.ts";
 import {
+  assertCodingPermissionSnapshot,
+  assertCodingTaskSpec,
+} from "../coding/task-attempt-model.ts";
+import {
   assertCodingTaskResult,
 } from "../coding/task-attempt-model.ts";
 import type {
@@ -2613,6 +2617,8 @@ export class WorkspaceStore {
     scheduleAvailableAt: number;
   }): { task: LogicalCodingTask; attempt: CodingTaskAttempt } {
     this.#assertOpen();
+    assertCodingPermissionSnapshot(input.permission);
+    assertCodingTaskSpec(input.spec);
     const { snapshotDigest: _permissionDigest, ...permissionContent } = input.permission;
     if (input.permission.snapshotDigest !== canonicalDigest(permissionContent)) {
       throw new Error("coding permission snapshot digest mismatch");
@@ -2636,6 +2642,7 @@ export class WorkspaceStore {
       input.task.latestAttemptId !== input.attempt.attemptId ||
       input.permission.attemptId !== input.attempt.attemptId ||
       input.permission.permissionSnapshotId !== input.attempt.permissionSnapshotId ||
+      input.spec.permissionSnapshot.snapshotDigest !== input.permission.snapshotDigest ||
       input.spec.attemptId !== input.attempt.attemptId ||
       input.spec.taskId !== input.task.taskId ||
       input.spec.taskSpecId !== input.attempt.taskSpecId ||
@@ -4121,6 +4128,8 @@ export class WorkspaceStore {
     acceptanceDelivery: Extract<CodingTaskDelivery, { kind: "acceptance" }>;
     scheduleAvailableAt: number;
   }): void {
+    assertCodingPermissionSnapshot(input.permission);
+    assertCodingTaskSpec(input.spec);
     const { snapshotDigest: _permissionDigest, ...permissionContent } = input.permission;
     const { specDigest: _specDigest, ...specContent } = input.spec;
     if (
@@ -4130,6 +4139,7 @@ export class WorkspaceStore {
       input.acceptanceDelivery.contentDigest !== sha256Text(input.acceptanceDelivery.content) ||
       input.permission.attemptId !== input.attempt.attemptId ||
       input.permission.permissionSnapshotId !== input.attempt.permissionSnapshotId ||
+      input.spec.permissionSnapshot.snapshotDigest !== input.permission.snapshotDigest ||
       input.spec.attemptId !== input.attempt.attemptId ||
       input.spec.taskId !== input.attempt.taskId ||
       input.spec.taskSpecId !== input.attempt.taskSpecId ||

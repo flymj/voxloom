@@ -261,6 +261,61 @@ test("rejects a task specification whose frozen content no longer matches its di
   value.store.close();
 });
 
+test("rejects a V2 permission snapshot with duplicate repository members", () => {
+  const value = openStore();
+  const bundle = admission(value.identity);
+  const { snapshotDigest: _oldPermissionDigest, ...legacyPermission } = bundle.permission;
+  const permissionBase: Omit<CodingPermissionSnapshot, "snapshotDigest"> = {
+    ...legacyPermission,
+    schemaVersion: "voxloom.coding-permission-snapshot.v2",
+    repositoryScope: {
+      defaultRepositoryId: "workspace-code",
+      repositories: [
+        {
+          bindingId: "binding-a",
+          bindingRevision: 1,
+          codingWorkspaceId: "workspace-code",
+          codingWorkspaceRevision: 2,
+          rootDigest: "sha256:root",
+          accessMode: "read_only",
+        },
+        {
+          bindingId: "binding-b",
+          bindingRevision: 1,
+          codingWorkspaceId: "workspace-code",
+          codingWorkspaceRevision: 2,
+          rootDigest: "sha256:root",
+          accessMode: "read_only",
+        },
+      ],
+    },
+  };
+  const permission: CodingPermissionSnapshot = {
+    ...permissionBase,
+    snapshotDigest: canonicalDigest(permissionBase),
+  };
+  const { specDigest: _oldSpecDigest, ...legacySpec } = bundle.spec;
+  const specBase: Omit<CodingTaskSpec, "specDigest"> = {
+    ...legacySpec,
+    schemaVersion: "voxloom.coding-task-spec.v2",
+    permissionSnapshot: permission,
+  };
+  const spec: CodingTaskSpec = {
+    ...specBase,
+    specDigest: canonicalDigest(specBase),
+  };
+
+  expect(() => value.store.admitCodingTaskAttempt({
+    ...bundle,
+    permission,
+    spec,
+    references: [],
+    scheduleAvailableAt: 100,
+  })).toThrow(/duplicate repositories/u);
+  expect(value.store.count("coding_tasks_v2")).toBe(0);
+  value.store.close();
+});
+
 test("backfills legacy partial rows without preserving partial as lifecycle", () => {
   const value = openStore();
   const store = value.store;

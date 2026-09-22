@@ -363,12 +363,16 @@ export class CodingTaskExecutionCoordinator {
       const terminalDecision = eventSourced
         ? terminalDecisionFromOutcome(outcome)
         : null;
+      const repositoryIncomplete = outcome.repositoryResults?.some((item) =>
+        item.status !== "completed"
+      ) ?? false;
       const persistedStatus = terminalDecision === null
         ? outcome.status === "partial"
-          ? (outcome.resultText.trim() === "" &&
-              (outcome.publicSummary?.trim() ?? "") === ""
+          ? repositoryIncomplete ||
+              (outcome.resultText.trim() === "" &&
+                (outcome.publicSummary?.trim() ?? "") === "")
             ? "failed"
-            : "completed")
+            : "completed"
           : outcome.status
         : terminalDecision.lifecycle === "waiting_user"
         ? "waiting"
@@ -572,10 +576,11 @@ function settleTerminalExecution(input: {
   const latest = input.store.getCodingTask(input.task.taskId);
   if (latest === null) throw new Error(`coding task ${input.task.taskId} disappeared`);
   const workspace = input.registry.getCodingWorkspace(latest.codingWorkspaceId);
+  const permission = input.store.getCodingPermissionSnapshot(
+    input.attempt.permissionSnapshotId,
+  );
   const policy = new PublicPathPolicy({
-    roots: workspace === null
-      ? []
-      : [{ path: workspace.rootPath, displayName: workspace.displayName }],
+    roots: codingPublicRoots(input.registry, permission, workspace),
     systemRoots: machinePathRoots(input.registry),
     discloseCodePaths: latest.agentSnapshot.discloseCodePaths,
     allowedPathLiterals: [],
@@ -751,7 +756,29 @@ function terminalDecisionFromOutcome(
   outcome: Awaited<ReturnType<CodingTaskExecutor["execute"]>>,
 ): CodingTerminalDecision {
   if (outcome.codingResult !== undefined) {
-    return mapAerieCodingResult(outcome.codingResult);
+    const decision = mapAerieCodingResult(outcome.codingResult);
+    if (decision.lifecycle !== "completed") return decision;
+    if (outcome.repositoryResults?.some((item) => item.status !== "completed")) {
+      return {
+        lifecycle: "failed",
+        code: "coding_repository_incomplete",
+        message: outcome.errorText.trim() ||
+          "one or more repository outcomes are incomplete",
+        retryable: false,
+      };
+    }
+    return outcome.repositoryResults === undefined
+      ? decision
+      : {
+          ...decision,
+          result: {
+            ...decision.result,
+            repositoryResults: outcome.repositoryResults.map((item) => ({
+              ...item,
+              receipt: { ...item.receipt },
+            })),
+          },
+        };
   }
   const reduction = reduceCodingExecutorObservation({
     executorStatus: outcome.status,
@@ -761,6 +788,9 @@ function terminalDecisionFromOutcome(
     facts: [],
     evidence: outcome.evidence ?? [],
     artifacts: outcome.artifacts ?? [],
+    ...(outcome.repositoryResults === undefined
+      ? {}
+      : { repositoryResults: outcome.repositoryResults }),
   });
   if (reduction.status === "completed") {
     return { lifecycle: "completed", result: reduction.result };
@@ -862,10 +892,14 @@ function persistDurableAttemptOutcome(input: {
   outcome: Awaited<ReturnType<CodingTaskExecutor["execute"]>>;
 }): CodingTaskAttempt {
   const workspace = input.registry.getCodingWorkspace(input.legacyTask.codingWorkspaceId);
+  const current = input.store.getCodingTaskAttempt(input.attempt.attemptId);
+  if (current === null) throw new Error("coding task attempt disappeared");
+  const permission = input.store.getCodingPermissionSnapshot(
+    current.permissionSnapshotId,
+  );
+  if (permission === null) throw new Error("coding task attempt authority disappeared");
   const policy = new PublicPathPolicy({
-    roots: workspace === null
-      ? []
-      : [{ path: workspace.rootPath, displayName: workspace.displayName }],
+    roots: codingPublicRoots(input.registry, permission, workspace),
     systemRoots: machinePathRoots(input.registry),
     discloseCodePaths: input.legacyTask.agentSnapshot.discloseCodePaths,
     allowedPathLiterals: [],
@@ -882,13 +916,10 @@ function persistDurableAttemptOutcome(input: {
     facts: [],
     evidence: input.outcome.evidence ?? [],
     artifacts: input.outcome.artifacts ?? [],
+    ...(input.outcome.repositoryResults === undefined
+      ? {}
+      : { repositoryResults: input.outcome.repositoryResults }),
   });
-  const current = input.store.getCodingTaskAttempt(input.attempt.attemptId);
-  if (current === null) throw new Error("coding task attempt disappeared");
-  const permission = input.store.getCodingPermissionSnapshot(
-    current.permissionSnapshotId,
-  );
-  if (permission === null) throw new Error("coding task attempt authority disappeared");
   if (reduction.status === "completed") {
     const requestedWrite = permission.accessMode === "controlled_write";
     const closureArtifacts = [...reduction.result.artifacts];
@@ -1016,6 +1047,27 @@ function stillOwnsAttempt(
   return schedule !== null &&
     schedule.leaseOwner === workerId &&
     (schedule.status === "running" || schedule.status === "cancel_requested");
+}
+
+function codingPublicRoots(
+  registry: Registry,
+  permission: ReturnType<ReturnType<WorkspaceManager["open"]>["getCodingPermissionSnapshot"]>,
+  fallback: ReturnType<Registry["getCodingWorkspace"]>,
+): Array<{ path: string; displayName: string }> {
+  if (permission?.repositoryScope !== undefined) {
+    return permission.repositoryScope.repositories.flatMap((repository) => {
+      const workspace = registry.getCodingWorkspace(repository.codingWorkspaceId);
+      return workspace === null
+        ? []
+        : [{
+            path: workspace.rootPath,
+            displayName: repository.displayName ?? workspace.displayName,
+          }];
+    });
+  }
+  return fallback === null
+    ? []
+    : [{ path: fallback.rootPath, displayName: fallback.displayName }];
 }
 
 function isTerminal(status: CodingTaskStatus): boolean {

@@ -18,6 +18,7 @@ import type {
   CodingEvidence,
 } from "./task-attempt-model.ts";
 import type { AerieCodingResultV1 } from "../aerie/coding-result-contract.ts";
+import type { CodingRuntimeRepositoryResult } from "../runtime/coding-task-runtime.ts";
 
 const DEFAULT_POLL_MS = 250;
 
@@ -36,6 +37,7 @@ export interface CodingTaskExecutionOutcome {
   childRuntimeRunIds?: string[];
   codingResult?: AerieCodingResultV1;
   terminalDigest?: string;
+  repositoryResults?: readonly CodingRuntimeRepositoryResult[];
 }
 
 export interface CodingTaskExecutor {

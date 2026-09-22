@@ -132,7 +132,8 @@ The normal setup order is:
 3. Add a Channel connection and configure its card/reaction settings.
 4. Start VoxLoom so incoming conversations are discovered.
 5. Bind each group to one Agent definition, an Agent revision policy, and an
-   optional coding workspace.
+   optional [repository bindings](docs/operators/multi-repository-tasks.md), with
+   one default and a read/write ceiling for each repository.
 6. Inspect, cancel, or retry durable coding tasks by revision.
 
 The execution-mode setting applies to every repository-aware request, including

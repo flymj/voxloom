@@ -39,6 +39,7 @@ function installation(): ConversationInstallation {
     agentRevisionPolicy: "follow_latest",
     pinnedAgentRevision: null,
     codingWorkspaceId: null,
+    repositoryBindings: [],
     knowloomKb: null,
     replyMode: "mention_only",
     webAccessEnabled: false,

@@ -105,6 +105,13 @@ export interface CodingArtifact {
   digest: string;
 }
 
+export interface CodingRepositoryResult {
+  repositoryId: string;
+  status: "completed" | "partial" | "failed";
+  summary: string;
+  receipt: Record<string, unknown>;
+}
+
 export interface CodingTaskResultDraft {
   quality: CodingResultQuality;
   summary: string;
@@ -112,6 +119,7 @@ export interface CodingTaskResultDraft {
   evidence: CodingEvidence[];
   artifacts: CodingArtifact[];
   gaps: string[];
+  repositoryResults?: CodingRepositoryResult[];
 }
 
 export interface CodingTaskResult extends CodingTaskResultDraft {
@@ -132,7 +140,28 @@ export interface CodingTaskReference {
   gaps: string[];
 }
 
+export type CodingRepositoryAccessMode = "read_only" | "controlled_write";
+
+export interface FrozenCodingRepositoryPermission {
+  bindingId: string;
+  bindingRevision: number;
+  codingWorkspaceId: string;
+  codingWorkspaceRevision: number;
+  rootDigest: string;
+  accessMode: CodingRepositoryAccessMode;
+  displayName?: string;
+}
+
+export interface CodingRepositoryScope {
+  defaultRepositoryId: string;
+  repositories: FrozenCodingRepositoryPermission[];
+}
+
 export interface CodingPermissionSnapshot {
+  // Absent on legacy singleton controlled-write snapshots so their persisted
+  // JSON and digest remain byte-for-byte compatible.
+  schemaVersion?: "voxloom.coding-permission-snapshot.v2";
+  repositoryScope?: CodingRepositoryScope;
   permissionSnapshotId: string;
   attemptId: string;
   accessMode: "read_only" | "controlled_write";
@@ -154,7 +183,9 @@ export interface CodingPermissionSnapshot {
 }
 
 export interface CodingTaskSpec {
-  schemaVersion: "voxloom.coding-task-spec.v1";
+  schemaVersion:
+    | "voxloom.coding-task-spec.v1"
+    | "voxloom.coding-task-spec.v2";
   taskSpecId: string;
   taskId: string;
   attemptId: string;
@@ -171,6 +202,88 @@ export interface CodingTaskSpec {
   };
   requestedOutputs: Array<"answer" | "comments" | "patch" | "commit" | "pr">;
   specDigest: string;
+}
+
+export function assertCodingPermissionSnapshot(
+  permission: CodingPermissionSnapshot,
+): void {
+  const scope = permission.repositoryScope;
+  if (permission.schemaVersion === undefined && scope === undefined) return;
+  if (
+    permission.schemaVersion !== "voxloom.coding-permission-snapshot.v2" ||
+    scope === undefined
+  ) {
+    throw new Error("coding repository scope requires a V2 permission snapshot");
+  }
+  if (scope.repositories.length < 1 || scope.repositories.length > 16) {
+    throw new Error("coding repository scope size is invalid");
+  }
+  const workspaceIds = new Set<string>();
+  const bindingIds = new Set<string>();
+  for (const repository of scope.repositories) {
+    requireIdentity(repository.bindingId, "coding repository binding id");
+    requireIdentity(repository.codingWorkspaceId, "coding repository workspace id");
+    requireIdentity(repository.rootDigest, "coding repository root digest");
+    if (
+      !Number.isSafeInteger(repository.bindingRevision) ||
+      repository.bindingRevision < 1 ||
+      !Number.isSafeInteger(repository.codingWorkspaceRevision) ||
+      repository.codingWorkspaceRevision < 1
+    ) {
+      throw new Error("coding repository scope revision is invalid");
+    }
+    if (
+      workspaceIds.has(repository.codingWorkspaceId) ||
+      bindingIds.has(repository.bindingId)
+    ) {
+      throw new Error("coding repository scope contains duplicate repositories");
+    }
+    workspaceIds.add(repository.codingWorkspaceId);
+    bindingIds.add(repository.bindingId);
+  }
+  const defaultRepository = scope.repositories.find((repository) =>
+    repository.codingWorkspaceId === scope.defaultRepositoryId
+  );
+  if (defaultRepository === undefined) {
+    throw new Error("coding repository scope default is not selected");
+  }
+  if (
+    defaultRepository.codingWorkspaceId !== permission.codingWorkspaceId ||
+    defaultRepository.codingWorkspaceRevision !== permission.codingWorkspaceRevision ||
+    defaultRepository.rootDigest !== permission.codingWorkspaceRootDigest
+  ) {
+    throw new Error("coding repository scope default differs from compatibility authority");
+  }
+  const effectiveAccess = scope.repositories.some((repository) =>
+      repository.accessMode === "controlled_write"
+    )
+    ? "controlled_write"
+    : "read_only";
+  if (permission.accessMode !== effectiveAccess) {
+    throw new Error("coding repository scope access differs from compatibility authority");
+  }
+}
+
+export function assertCodingTaskSpec(spec: CodingTaskSpec): void {
+  assertCodingPermissionSnapshot(spec.permissionSnapshot);
+  const { snapshotDigest: _snapshotDigest, ...permissionContent } =
+    spec.permissionSnapshot;
+  if (canonicalDigest(permissionContent) !== spec.permissionSnapshot.snapshotDigest) {
+    throw new Error("coding task specification permission digest mismatch");
+  }
+  const v2 = spec.permissionSnapshot.repositoryScope !== undefined;
+  if (
+    (v2 && spec.schemaVersion !== "voxloom.coding-task-spec.v2") ||
+    (!v2 && spec.schemaVersion !== "voxloom.coding-task-spec.v1")
+  ) {
+    throw new Error("coding task specification version differs from permission scope");
+  }
+  if (
+    spec.workspace.workspaceId !== spec.permissionSnapshot.codingWorkspaceId ||
+    spec.workspace.rootDigest !== spec.permissionSnapshot.codingWorkspaceRootDigest
+  ) {
+    throw new Error("coding task specification workspace authority mismatch");
+  }
 }
 
 export type CodingDeliveryState =
@@ -284,6 +397,33 @@ export function assertCodingTaskResult(result: CodingTaskResult): void {
   requireBoundedArray(result.evidence, "coding task result evidence");
   requireBoundedArray(result.artifacts, "coding task result artifacts");
   requireBoundedArray(result.gaps, "coding task result gaps");
+  if (result.repositoryResults !== undefined) {
+    requireBoundedArray(result.repositoryResults, "coding repository results");
+    if (result.repositoryResults.length < 1 || result.repositoryResults.length > 16) {
+      throw new Error("coding repository results size is invalid");
+    }
+    const repositoryIds = new Set<string>();
+    for (const repository of result.repositoryResults) {
+      requireIdentity(repository.repositoryId, "coding repository result id");
+      if (repository.summary.length > 2_000) {
+        throw new Error("coding repository result summary is invalid");
+      }
+      if (repositoryIds.has(repository.repositoryId)) {
+        throw new Error("coding task result contains duplicate repository results");
+      }
+      repositoryIds.add(repository.repositoryId);
+      if (repository.status !== "completed") {
+        throw new Error("completed coding task result contains an incomplete repository");
+      }
+      if (
+        typeof repository.receipt !== "object" ||
+        repository.receipt === null ||
+        Array.isArray(repository.receipt)
+      ) {
+        throw new Error("coding repository result receipt is invalid");
+      }
+    }
+  }
   if (result.quality === "with_gaps" && result.gaps.length === 0) {
     throw new Error("with_gaps result requires at least one gap");
   }

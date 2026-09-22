@@ -2,6 +2,7 @@ import type {
   CodingArtifact,
   CodingAttemptStatus,
   CodingEvidence,
+  CodingRepositoryResult,
   CodingTaskResultDraft,
 } from "./task-attempt-model.ts";
 
@@ -13,6 +14,7 @@ export interface CodingExecutorObservation {
   facts: string[];
   evidence: CodingEvidence[];
   artifacts: CodingArtifact[];
+  repositoryResults?: readonly CodingRepositoryResult[];
 }
 
 export type CodingAttemptReduction =
@@ -41,6 +43,13 @@ export function reduceCodingExecutorObservation(
       : { status: "waiting_user", prompt };
   }
 
+  if (observation.repositoryResults?.some((item) => item.status !== "completed")) {
+    return {
+      status: "failed",
+      failure: errorText || "one or more repository outcomes are incomplete",
+    };
+  }
+
   if (resultText === "") {
     return {
       status: "failed",
@@ -67,6 +76,14 @@ export function reduceCodingExecutorObservation(
       evidence: [...observation.evidence],
       artifacts: [...observation.artifacts],
       gaps,
+      ...(observation.repositoryResults === undefined
+        ? {}
+        : {
+            repositoryResults: observation.repositoryResults.map((item) => ({
+              ...item,
+              receipt: { ...item.receipt },
+            })),
+          }),
     },
   };
 }

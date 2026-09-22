@@ -39,6 +39,7 @@ import { machinePathRoots } from "../config/paths.ts";
 import { retainCodingTaskContext } from "./task-context.ts";
 import { canonicalDigest, canonicalJson, sha256Text } from "./canonical-digest.ts";
 import { ACTIVATION_RESEND_REQUIRED } from "../runtime/coding-task-runtime.ts";
+import type { CodingRuntimeCapabilities } from "../runtime/coding-task-runtime.ts";
 import { CodingTaskOutboxReconciler } from "./task-outbox-reconciler.ts";
 import { projectCodingTaskReference } from "../dispatch/task-admission-service.ts";
 import {
@@ -187,6 +188,26 @@ interface InitialAttemptAdmission {
   acceptanceDelivery: CodingAcceptanceDelivery;
 }
 
+interface SelectedCodingRepository {
+  bindingId: string;
+  bindingRevision: number;
+  workspace: CodingWorkspaceDefinition;
+  rootDigest: string;
+  accessMode: "read_only" | "controlled_write";
+}
+
+interface RequestedCodingRepository {
+  codingWorkspaceId: string;
+  accessMode: "read_only" | "controlled_write";
+}
+
+interface ResolvedFrozenCodingRepository {
+  frozen: NonNullable<
+    CodingPermissionSnapshot["repositoryScope"]
+  >["repositories"][number];
+  workspace: CodingWorkspaceDefinition;
+}
+
 export function codingTaskIdForInbox(inboxId: string): string {
   if (inboxId.trim() === "") throw new Error("source inbox id is required");
   return `coding-task:${inboxId}`;
@@ -210,6 +231,7 @@ export class CodingTaskService {
     private readonly executor: {
       executorKind: CodingTaskRecord["executorKind"];
       executorIdentity: string;
+      capabilities?: CodingRuntimeCapabilities;
       knownSecrets?: () => readonly string[];
     } = { executorKind: "runtime", executorIdentity: "" },
   ) {}
@@ -220,13 +242,22 @@ export class CodingTaskService {
    * machine prefix stays hidden whichever way the Agent is configured.
    */
   #pathPolicy(
-    workspace: { rootPath: string; displayName: string } | null,
+    workspace:
+      | { rootPath: string; displayName: string }
+      | readonly { rootPath: string; displayName: string }[]
+      | null,
     discloseCodePaths: boolean,
   ): PublicPathPolicy {
+    const workspaces = workspace === null
+      ? []
+      : Array.isArray(workspace)
+      ? workspace
+      : [workspace];
     return new PublicPathPolicy({
-      roots: workspace === null
-        ? []
-        : [{ path: workspace.rootPath, displayName: workspace.displayName }],
+      roots: workspaces.map((item) => ({
+        path: item.rootPath,
+        displayName: item.displayName,
+      })),
       systemRoots: machinePathRoots(this.schedule),
       knownSecrets: this.executor.knownSecrets?.() ?? [],
       discloseCodePaths,
@@ -269,6 +300,8 @@ export class CodingTaskService {
     inbox: InboxRecord;
     agent: AgentDefinition;
     codingWorkspace: CodingWorkspaceDefinition;
+    repositories?: readonly RequestedCodingRepository[];
+    defaultRepositoryId?: string;
     brief?: CodingTaskBrief;
     acknowledgement?: string;
     messageProtocolVersion?: 1 | 2;
@@ -305,7 +338,8 @@ export class CodingTaskService {
     }
     if (
       !codingWorkspace.enabled ||
-      installation.codingWorkspaceId !== codingWorkspace.codingWorkspaceId
+      (input.repositories === undefined &&
+        installation.codingWorkspaceId !== codingWorkspace.codingWorkspaceId)
     ) {
       throw new Error("installation has no active coding workspace");
     }
@@ -337,6 +371,19 @@ export class CodingTaskService {
     if (this.executor.executorKind === "aerie" && agent.skills.length > 0) {
       throw new Error("Agent-owned skills require the embedded Runtime executor; Aerie CLI does not support this scope yet");
     }
+    const selectedRepositories = this.#resolveAdmissionRepositories({
+      installation,
+      codingWorkspace,
+      ...(input.repositories === undefined ? {} : { repositories: input.repositories }),
+      ...(input.defaultRepositoryId === undefined
+        ? {}
+        : { defaultRepositoryId: input.defaultRepositoryId }),
+      ...(input.requiresWrite === undefined ? {} : { requiresWrite: input.requiresWrite }),
+    });
+    const explicitRepositoryScope = input.repositories !== undefined;
+    const taskRequiresWrite = explicitRepositoryScope
+      ? selectedRepositories.some((item) => item.accessMode === "controlled_write")
+      : input.requiresWrite ?? true;
     const agentSnapshot = {
       skills: agent.skills.map((skill) => ({ ...skill })),
       displayName: agent.displayName,
@@ -349,9 +396,9 @@ export class CodingTaskService {
     };
     const authoritySnapshot = {
       capabilities: ["coding"] as ["coding"],
-      requiresWrite: input.requiresWrite ?? true,
+      requiresWrite: taskRequiresWrite,
       executionTier: resolveExecutionTier({
-        requiresWrite: input.requiresWrite ?? true,
+        requiresWrite: taskRequiresWrite,
         needsRepository: input.needsRepository,
       }),
       limits: { ...agent.limits },
@@ -372,7 +419,10 @@ export class CodingTaskService {
       deliverables: [],
       source: "fallback" as const,
     };
-    const publicPolicy = this.#pathPolicy(codingWorkspace, agent.discloseCodePaths);
+    const publicPolicy = this.#pathPolicy(
+      selectedRepositories.map((item) => item.workspace),
+      agent.discloseCodePaths,
+    );
     const publicProjection = {
       schemaVersion: "voxloom.coding-public-projection.v1" as const,
       intention: publicPolicy.sanitize(taskBrief.intention).slice(0, 2_000),
@@ -451,6 +501,13 @@ export class CodingTaskService {
       store,
       record,
       codingWorkspace,
+      ...(explicitRepositoryScope
+        ? {
+            selectedRepositories,
+            defaultRepositoryId:
+              input.defaultRepositoryId ?? codingWorkspace.codingWorkspaceId,
+          }
+        : {}),
       publicPolicy,
       acknowledgement: input.acknowledgement ?? DEFAULT_ACKNOWLEDGEMENT,
       referenceResultIds: input.referenceResultIds ?? [],
@@ -697,6 +754,8 @@ export class CodingTaskService {
     inbox: InboxRecord;
     agent: AgentDefinition;
     codingWorkspace: CodingWorkspaceDefinition;
+    repositories?: readonly RequestedCodingRepository[];
+    defaultRepositoryId?: string;
     brief: CodingTaskBrief;
     backgroundAcknowledgement: string;
     workerId: string;
@@ -715,6 +774,10 @@ export class CodingTaskService {
       inbox: input.inbox,
       agent: input.agent,
       codingWorkspace: input.codingWorkspace,
+      ...(input.repositories === undefined ? {} : { repositories: input.repositories }),
+      ...(input.defaultRepositoryId === undefined
+        ? {}
+        : { defaultRepositoryId: input.defaultRepositoryId }),
       brief: input.brief,
       ...(foreground
         ? {}
@@ -809,6 +872,8 @@ export class CodingTaskService {
     store: ReturnType<WorkspaceManager["open"]>;
     record: CodingTaskRecord;
     codingWorkspace: Pick<CodingWorkspaceDefinition, "displayName">;
+    selectedRepositories?: readonly SelectedCodingRepository[];
+    defaultRepositoryId?: string;
     publicPolicy: PublicPathPolicy;
     acknowledgement: string;
     referenceResultIds: string[];
@@ -841,6 +906,23 @@ export class CodingTaskService {
       });
     });
     const permissionBase: Omit<CodingPermissionSnapshot, "snapshotDigest"> = {
+      ...(input.selectedRepositories === undefined
+        ? {}
+        : {
+            schemaVersion: "voxloom.coding-permission-snapshot.v2" as const,
+            repositoryScope: {
+              defaultRepositoryId: input.defaultRepositoryId!,
+              repositories: input.selectedRepositories.map((item) => ({
+                bindingId: item.bindingId,
+                bindingRevision: item.bindingRevision,
+                codingWorkspaceId: item.workspace.codingWorkspaceId,
+                codingWorkspaceRevision: item.workspace.revision,
+                rootDigest: item.rootDigest,
+                accessMode: item.accessMode,
+                displayName: item.workspace.displayName,
+              })),
+            },
+          }),
       permissionSnapshotId: permissionSnapshotId(firstAttemptId),
       attemptId: firstAttemptId,
       accessMode: record.authoritySnapshot.requiresWrite
@@ -923,7 +1005,9 @@ export class CodingTaskService {
         ]
       : [];
     const specBase: Omit<CodingTaskSpec, "specDigest"> = {
-      schemaVersion: "voxloom.coding-task-spec.v1",
+      schemaVersion: input.selectedRepositories === undefined
+        ? "voxloom.coding-task-spec.v1"
+        : "voxloom.coding-task-spec.v2",
       taskSpecId: attempt.taskSpecId,
       taskId: record.taskId,
       attemptId: firstAttemptId,
@@ -988,6 +1072,108 @@ export class CodingTaskService {
       initialInput,
       acceptanceDelivery,
     };
+  }
+
+  #resolveAdmissionRepositories(input: {
+    installation: ConversationInstallation;
+    codingWorkspace: CodingWorkspaceDefinition;
+    repositories?: readonly RequestedCodingRepository[];
+    defaultRepositoryId?: string;
+    requiresWrite?: boolean;
+  }): SelectedCodingRepository[] {
+    if (input.repositories === undefined) {
+      const bindings = input.installation.repositoryBindings;
+      if (
+        bindings.length !== 1 ||
+        bindings[0]?.codingWorkspaceId !== input.codingWorkspace.codingWorkspaceId ||
+        bindings[0]?.accessMode !== "controlled_write"
+      ) {
+        throw new Error(
+          "an explicit repository selection is required for multiple or read-only bindings",
+        );
+      }
+      return [{
+        bindingId: bindings[0].bindingId,
+        bindingRevision: bindings[0].revision,
+        workspace: input.codingWorkspace,
+        rootDigest: sha256Text(realpathSync(input.codingWorkspace.rootPath)),
+        accessMode: input.requiresWrite === false ? "read_only" : "controlled_write",
+      }];
+    }
+    const capability = this.executor.capabilities?.repositoryScopeV1;
+    if (capability === undefined) {
+      throw new Error("coding executor does not support repository scope");
+    }
+    if (
+      input.repositories.length < 1 ||
+      input.repositories.length > Math.min(16, capability.maxRepositories)
+    ) {
+      throw new Error("coding repository scope size is invalid");
+    }
+    const defaultRepositoryId = input.defaultRepositoryId ??
+      input.codingWorkspace.codingWorkspaceId;
+    if (!input.repositories.some((item) => item.codingWorkspaceId === defaultRepositoryId)) {
+      throw new Error("coding repository scope default is not selected");
+    }
+    if (input.codingWorkspace.codingWorkspaceId !== defaultRepositoryId) {
+      throw new Error("coding repository scope default differs from the compatibility workspace");
+    }
+    const repositoryBindings = (
+      input.installation as ConversationInstallation & {
+        repositoryBindings?: readonly {
+          bindingId: string;
+          codingWorkspaceId: string;
+          ordinal: number;
+          revision: number;
+          accessMode: "read_only" | "controlled_write";
+          isDefault: boolean;
+        }[];
+      }
+    ).repositoryBindings ?? [];
+    const seenIds = new Set<string>();
+    const seenRoots = new Set<string>();
+    const selected = input.repositories.map((requested) => {
+      if (seenIds.has(requested.codingWorkspaceId)) {
+        throw new Error("coding repository scope contains duplicate repositories");
+      }
+      seenIds.add(requested.codingWorkspaceId);
+      const binding = repositoryBindings.find((item) =>
+        item.codingWorkspaceId === requested.codingWorkspaceId
+      );
+      if (binding === undefined) {
+        throw new Error("coding repository scope is not bound to this installation");
+      }
+      if (
+        requested.accessMode === "controlled_write" &&
+        binding.accessMode !== "controlled_write"
+      ) {
+        throw new Error("coding repository scope exceeds its binding access ceiling");
+      }
+      const workspace = this.schedule.getCodingWorkspace?.(requested.codingWorkspaceId);
+      if (workspace === null || workspace === undefined || !workspace.enabled) {
+        throw new Error("coding repository scope contains an unavailable workspace");
+      }
+      const canonicalRoot = realpathSync(workspace.rootPath);
+      if (seenRoots.has(canonicalRoot)) {
+        throw new Error("coding repository scope contains aliased roots");
+      }
+      seenRoots.add(canonicalRoot);
+      return {
+        bindingId: binding.bindingId,
+        bindingRevision: binding.revision,
+        workspace,
+        rootDigest: sha256Text(canonicalRoot),
+        accessMode: requested.accessMode,
+      };
+    });
+    const hasWrite = selected.some((item) => item.accessMode === "controlled_write");
+    if (input.requiresWrite === false && hasWrite) {
+      throw new Error("read-only coding task cannot request repository write access");
+    }
+    if (input.requiresWrite === true && !hasWrite) {
+      throw new Error("coding task requires write access outside the selected repository scope");
+    }
+    return selected;
   }
 
   #admitEventSourcedAttempt(input: {
@@ -1532,7 +1718,21 @@ export class CodingTaskService {
       throw new Error("waiting prompt anchor does not match an active prompt");
     }
     const workspace = this.schedule.getCodingWorkspace?.(permission.codingWorkspaceId);
+    let scopedWorkspaces: ResolvedFrozenCodingRepository[] | null = null;
+    let scopedAuthorityValid = true;
+    if (permission.repositoryScope !== undefined) {
+      try {
+        scopedWorkspaces = this.#resolveFrozenRepositoryScope(
+          input.installation,
+          permission,
+          false,
+        );
+      } catch {
+        scopedAuthorityValid = false;
+      }
+    }
     const authorityValid =
+      scopedAuthorityValid &&
       workspace !== null &&
       workspace !== undefined &&
       workspace.enabled &&
@@ -1564,7 +1764,10 @@ export class CodingTaskService {
     }
     const discloseCodePaths =
       store.getCodingTask(task.taskId)?.agentSnapshot.discloseCodePaths ?? false;
-    const policy = this.#pathPolicy(workspace, discloseCodePaths);
+    const policy = this.#pathPolicy(
+      scopedWorkspaces?.map((item) => item.workspace) ?? workspace,
+      discloseCodePaths,
+    );
     const content = policy.sanitize(input.content).slice(0, 64_000);
     const reply: CodingAttemptInput = {
       attemptId: attempt.attemptId,
@@ -1811,6 +2014,9 @@ export class CodingTaskService {
       if (permission === null || prompt === null) {
         throw new Error("activation resend has no frozen waiting authority");
       }
+      if (permission.repositoryScope !== undefined) {
+        this.#resolveFrozenRepositoryScope(input.installation, permission, false);
+      }
       new CodingCommandService(store).approveActivationResend({
         commandId:
           `coding-activation-resend:${durableAttempt.attemptId}:${durableAttempt.revision}:${sha256Text(current.resumeId || current.parentRuntimeRunId)}`,
@@ -2007,6 +2213,13 @@ export class CodingTaskService {
     if (previousSpec === null || previousPermission === null) {
       throw new Error("coding task predecessor has no frozen specification");
     }
+    const refreshedScope = previousPermission.repositoryScope === undefined
+      ? null
+      : this.#resolveFrozenRepositoryScope(
+          input.installation,
+          previousPermission,
+          true,
+        );
     const nextAttemptId = attemptId(
       input.legacyTask.taskId,
       input.predecessor.attemptNumber + 1,
@@ -2019,6 +2232,20 @@ export class CodingTaskService {
       attemptId: nextAttemptId,
       codingWorkspaceRevision: workspace.revision,
       codingWorkspaceRootDigest: workspaceRootDigest,
+      ...(refreshedScope === null
+        ? {}
+        : {
+            repositoryScope: {
+              defaultRepositoryId:
+                previousPermission.repositoryScope!.defaultRepositoryId,
+              repositories: refreshedScope.map((item) => ({
+                ...item.frozen,
+                codingWorkspaceRevision: item.workspace.revision,
+                rootDigest: sha256Text(realpathSync(item.workspace.rootPath)),
+                displayName: item.workspace.displayName,
+              })),
+            },
+          }),
       knowledgeRevisions: input.store.activeStaticBundleRevisions(),
       authorizedBy: input.legacyTask.actorId,
       authorizedAt: input.now,
@@ -2028,7 +2255,7 @@ export class CodingTaskService {
       snapshotDigest: canonicalDigest(permissionBase),
     };
     const pathPolicy = this.#pathPolicy(
-      workspace,
+      refreshedScope?.map((item) => item.workspace) ?? workspace,
       input.legacyTask.agentSnapshot.discloseCodePaths,
     );
     const references = [...previousSpec.references];
@@ -2180,6 +2407,36 @@ export class CodingTaskService {
       throw new Error("coding task continuation projection is unavailable");
     }
     return created;
+  }
+
+  #resolveFrozenRepositoryScope(
+    installation: ConversationInstallation,
+    permission: CodingPermissionSnapshot,
+    allowWorkspaceRefresh: boolean,
+  ): ResolvedFrozenCodingRepository[] {
+    const scope = permission.repositoryScope;
+    if (scope === undefined) return [];
+    const bindings = installation.repositoryBindings;
+    return scope.repositories.map((frozen) => {
+      const binding = bindings.find((item) => item.bindingId === frozen.bindingId);
+      const workspace = this.schedule.getCodingWorkspace?.(frozen.codingWorkspaceId);
+      if (
+        binding === undefined ||
+        binding.codingWorkspaceId !== frozen.codingWorkspaceId ||
+        binding.revision !== frozen.bindingRevision ||
+        (frozen.accessMode === "controlled_write" &&
+          binding.accessMode !== "controlled_write") ||
+        workspace === null ||
+        workspace === undefined ||
+        !workspace.enabled ||
+        (!allowWorkspaceRefresh &&
+          (workspace.revision !== frozen.codingWorkspaceRevision ||
+            sha256Text(realpathSync(workspace.rootPath)) !== frozen.rootDigest))
+      ) {
+        throw new Error("coding repository scope authority changed");
+      }
+      return { frozen, workspace };
+    });
   }
 
   #materializeCompletion(

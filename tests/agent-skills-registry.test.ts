@@ -106,7 +106,7 @@ describe("Agent Skill revision persistence", () => {
 
     const registry = Registry.open(path);
     registries.push(registry);
-    expect(registry.schemaVersion()).toBe(38);
+    expect(registry.schemaVersion()).toBe(39);
     expect(registry.getAgent("00000000-0000-4000-8000-000000000037")?.skills).toEqual([]);
     expect(registry.getAgentRevision("00000000-0000-4000-8000-000000000037", 1)?.skills).toEqual([]);
   });

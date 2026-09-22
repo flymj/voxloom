@@ -82,6 +82,23 @@ const codingTaskDecisionV2Schema = z
   })
   .strict();
 
+const codingTaskDecisionV3Schema = codingTaskDecisionV2Schema.extend({
+  schemaVersion: z.literal("voxloom.intake-decision.v3"),
+  defaultRepositoryId: z.string().uuid(),
+  repositories: z.array(z.object({
+    codingWorkspaceId: z.string().uuid(),
+    accessMode: z.enum(["read_only", "controlled_write"]),
+  }).strict()).min(1).max(16),
+}).strict().superRefine((value, context) => {
+  const ids = value.repositories.map(item => item.codingWorkspaceId);
+  if (new Set(ids).size !== ids.length || !ids.includes(value.defaultRepositoryId)) {
+    context.addIssue({ code: z.ZodIssueCode.custom, message: "repository selection must be unique and contain its default" });
+  }
+  if (value.needsRepository === false || value.requiresWrite !== value.repositories.some(item => item.accessMode === "controlled_write")) {
+    context.addIssue({ code: z.ZodIssueCode.custom, message: "repository access must agree with the task authority" });
+  }
+});
+
 const remoteDelegateDecisionV2Schema = z
   .object({
     schemaVersion: z.literal("voxloom.intake-decision.v2"),
@@ -117,6 +134,7 @@ const unifiedIntakeDecisionSchema = z.union([
   clarificationDecisionV1Schema,
   syncAnswerDecisionV2Schema,
   codingTaskDecisionV2Schema,
+  codingTaskDecisionV3Schema,
   remoteDelegateDecisionV2Schema,
   clarificationDecisionV2Schema,
 ]);
@@ -157,6 +175,12 @@ export interface UnifiedIntakeInput {
   currentTime?: number;
   capabilityPacks: readonly ("assistant" | "coding")[];
   codingWorkspace: { available: boolean; displayName: string };
+  repositories?: readonly {
+    codingWorkspaceId: string;
+    displayName: string;
+    accessMode: "read_only" | "controlled_write";
+    isDefault: boolean;
+  }[];
   attachments?: ReadonlyArray<RuntimeImageAttachment>;
   conversationContext?: ReadonlyArray<{
     direction: "inbound" | "assistant";

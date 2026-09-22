@@ -651,6 +651,7 @@ export class AppHost {
         codingExecutor,
         codingExecutorKind: paths.codingExecutor,
         codingExecutorIdentity: executorIdentity,
+        ...(paths.codingExecutor === "runtime" ? { codingExecutorCapabilities: runtime.capabilities } : {}),
         ...(delegateProbe === undefined ? {} : { qcaDelegateProbe: delegateProbe }),
         codingBriefTimeoutMs: settings.codingBriefTimeoutMs,
         codingBriefSettlementMarginMs: settings.codingBriefSettlementMarginMs,
@@ -673,6 +674,7 @@ export class AppHost {
       const taskService = new CodingTaskService(registry, workspaces, {
         executorKind: paths.codingExecutor,
         executorIdentity,
+        ...(paths.codingExecutor === "runtime" ? { capabilities: runtime.capabilities } : {}),
         knownSecrets,
       });
       for (const installation of registry.listInstallations()) {

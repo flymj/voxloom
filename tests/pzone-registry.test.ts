@@ -262,7 +262,7 @@ test("v30 migration preserves configuration and moves PZone cursors to canonical
   before.close();
   const registry = Registry.open(paths.registryDb);
   closables.push(registry);
-  expect(registry.schemaVersion()).toBe(38);
+  expect(registry.schemaVersion()).toBe(39);
   const raw = new Database(paths.registryDb, { strict: true });
   try {
     for (const row of original) {

@@ -24,6 +24,13 @@ interface CodingWorkspaceContinuityRow {
   revision: number;
 }
 
+interface RepositoryBindingContinuity {
+  codingWorkspaceId: string;
+  ordinal: number;
+  accessMode: "read_only" | "controlled_write";
+  isDefault: boolean;
+}
+
 interface InstallationContinuityRow {
   installation_id: string;
   workspace_id: string;
@@ -105,6 +112,7 @@ export interface RegistryContinuitySnapshot {
     agentRevisionPolicy: string;
     pinnedAgentRevision: number | null;
     codingWorkspaceId: string | null;
+    repositoryBindings: RepositoryBindingContinuity[];
     knowloomKb: string | null;
     replyMode: string;
     webAccessEnabled: boolean;
@@ -140,6 +148,26 @@ export function registryContinuitySnapshot(
              coding_workspace_id,knowloom_kb,reply_mode,${webAccessProjection},enabled,revision
       FROM installations ORDER BY installation_id
     `).all() as InstallationContinuityRow[];
+    // Continuity measures effective configuration, not generated binding IDs.
+    // A pre-v39 singleton normalizes to the same semantic binding after migration.
+    const repositoryBindings = new Map<string, RepositoryBindingContinuity[]>();
+    if (tableHasColumn(db, "installation_repository_bindings", "binding_id")) {
+      const rows = db.query(`SELECT installation_id,coding_workspace_id,ordinal,access_mode,is_default
+        FROM installation_repository_bindings ORDER BY installation_id,ordinal`).all() as Array<{
+        installation_id: string; coding_workspace_id: string; ordinal: number;
+        access_mode: RepositoryBindingContinuity["accessMode"]; is_default: number;
+      }>;
+      for (const row of rows) {
+        const entries = repositoryBindings.get(row.installation_id) ?? [];
+        entries.push({ codingWorkspaceId: row.coding_workspace_id, ordinal: row.ordinal,
+          accessMode: row.access_mode, isDefault: row.is_default === 1 });
+        repositoryBindings.set(row.installation_id, entries);
+      }
+    } else {
+      for (const row of installations) repositoryBindings.set(row.installation_id,
+        row.coding_workspace_id === null ? [] : [{ codingWorkspaceId: row.coding_workspace_id,
+          ordinal: 0, accessMode: "controlled_write", isDefault: true }]);
+    }
     return {
       agents: agents.map((row) => ({
         agentId: row.agent_id,
@@ -172,6 +200,7 @@ export function registryContinuitySnapshot(
         agentRevisionPolicy: row.agent_revision_policy,
         pinnedAgentRevision: row.pinned_agent_revision,
         codingWorkspaceId: row.coding_workspace_id,
+        repositoryBindings: repositoryBindings.get(row.installation_id) ?? [],
         knowloomKb: row.knowloom_kb,
         replyMode: row.reply_mode,
         webAccessEnabled: row.web_access_enabled === 1,

@@ -1,5 +1,6 @@
-import { createHash } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { readFileSync, realpathSync, statSync } from "node:fs";
+import { isAbsolute, join, resolve } from "node:path";
 
 import type { ConversationInstallation } from "../domain.ts";
 import type { CodingTaskScheduleRecord, Registry } from "../storage/registry.ts";
@@ -15,6 +16,7 @@ import type { IntegrationCoordinator } from "./integration-coordinator.ts";
 import type {
   CodingRuntimeLimits,
   CodingRuntimePort,
+  CodingRuntimeRepositoryResult,
   CodingRuntimeTaskInput,
 } from "../runtime/coding-task-runtime.ts";
 import { ACTIVATION_RESEND_REQUIRED } from "../runtime/coding-task-runtime.ts";
@@ -27,7 +29,21 @@ import type {
   CodingEvidence,
   CodingExecutionRun,
   CodingExecutionStatus,
+  CodingPermissionSnapshot,
 } from "./task-attempt-model.ts";
+
+interface ResolvedTaskRepository {
+  repositoryId: string;
+  rootPath: string;
+  displayName: string;
+  accessMode: "read_only" | "controlled_write";
+}
+
+interface RepositoryLeaseGuard {
+  readonly lost: boolean;
+  assertOwned(): void;
+  release(): void;
+}
 
 export type {
   CodingRuntimePort,
@@ -41,6 +57,7 @@ export class TaskRunner implements CodingTaskExecutor {
   readonly #integration: IntegrationCoordinator;
   readonly #now: () => number;
   readonly #knownSecrets: () => readonly string[];
+  readonly #repositoryLeaseMs: number;
 
   constructor(options: {
     registry: Registry;
@@ -49,6 +66,7 @@ export class TaskRunner implements CodingTaskExecutor {
     integration: IntegrationCoordinator;
     now?: () => number;
     knownSecrets?: () => readonly string[];
+    repositoryLeaseMs?: number;
   }) {
     this.#registry = options.registry;
     this.#workspaces = options.workspaces;
@@ -56,6 +74,10 @@ export class TaskRunner implements CodingTaskExecutor {
     this.#integration = options.integration;
     this.#now = options.now ?? Date.now;
     this.#knownSecrets = options.knownSecrets ?? (() => []);
+    this.#repositoryLeaseMs = options.repositoryLeaseMs ?? 30_000;
+    if (!Number.isSafeInteger(this.#repositoryLeaseMs) || this.#repositoryLeaseMs < 1) {
+      throw new Error("repositoryLeaseMs must be a positive integer");
+    }
   }
 
   async execute(input: {
@@ -110,6 +132,13 @@ export class TaskRunner implements CodingTaskExecutor {
     ) {
       throw new Error("coding attempt frozen authority changed after admission");
     }
+    const taskRepositories = resolveTaskRepositories({
+      registry: this.#registry,
+      runtime: this.#runtime,
+      installation,
+      permission,
+      defaultWorkspace: workspace,
+    });
     const attemptInputs = store.listCodingAttemptInputs(attempt.attemptId);
     const attachments = readInboundImages(store.paths.root, task.sourceInboxId);
     if (
@@ -292,7 +321,21 @@ export class TaskRunner implements CodingTaskExecutor {
     const runtimeCorrelationId = retryGeneration === 0
       ? task.taskId
       : `${task.taskId}:retry:${retryGeneration}`;
-    const result = await this.#runtime.runCodingTask({
+    let activeRuntimeTarget: {
+      runtimeRunId: string;
+      runtimeSessionId: string;
+    } | null = null;
+    let leaseCancellationRequested = false;
+    let repositoryLease: RepositoryLeaseGuard | null = null;
+    const cancelForLeaseLoss = (): void => {
+      if (activeRuntimeTarget === null || leaseCancellationRequested) return;
+      leaseCancellationRequested = true;
+      void this.#runtime.cancelCodingTask({
+        runtimeRunId: activeRuntimeTarget.runtimeRunId,
+        operationId: `voxloom:${attempt.attemptId}:repository-lease-lost`,
+      }).catch(() => {});
+    };
+    const runtimeInput: CodingRuntimeTaskInput = {
       taskId: task.taskId,
       correlationId: runtimeCorrelationId,
       sessionScopeId: `coding-task:${task.taskId}`,
@@ -301,7 +344,20 @@ export class TaskRunner implements CodingTaskExecutor {
       agentId: task.agentId,
       skills: task.agentSnapshot.skills ?? [],
       repositoryRoot: workspace.rootPath,
-      instructions: codingInstructions(task),
+      ...(permission.repositoryScope === undefined
+        ? {}
+        : {
+            defaultRepositoryId: permission.repositoryScope.defaultRepositoryId,
+            repositories: taskRepositories.map((item) => ({
+              repositoryId: item.repositoryId,
+              rootPath: item.rootPath,
+              accessMode: item.accessMode,
+            })),
+          }),
+      instructions: codingInstructions(
+        task,
+        permission.repositoryScope !== undefined,
+      ),
       modelId: task.agentSnapshot.modelId,
       knowloomKbs: this.#registry.getAgent(task.agentId)?.knowloomKbs ?? [],
       message: task.request,
@@ -332,6 +388,11 @@ export class TaskRunner implements CodingTaskExecutor {
         ? {}
         : { onOutput: input.onPublicOutput }),
       onStarted: async (started) => {
+        activeRuntimeTarget = {
+          runtimeRunId: started.runtimeRunId,
+          runtimeSessionId: started.runtimeSessionId,
+        };
+        if (repositoryLease?.lost) cancelForLeaseLoss();
         const current = store.getCodingTask(task.taskId);
         if (
           current !== null &&
@@ -408,16 +469,36 @@ export class TaskRunner implements CodingTaskExecutor {
           });
         }
       },
+    };
+    repositoryLease = this.#acquireRepositoryLeases({
+      attemptId: attempt.attemptId,
+      repositories: taskRepositories,
+      onLeaseLost: cancelForLeaseLoss,
     });
+    let executionFailed = false;
+    try {
+    const result = await this.#runtime.runCodingTask(runtimeInput);
+    repositoryLease?.assertOwned();
+    const repositoryStatus = validateRepositoryResults(
+      permission,
+      result.repositoryResults,
+      result.childRuns.length,
+    );
+    const resultStatus = result.status === "completed" && repositoryStatus !== null
+      ? repositoryStatus
+      : result.status;
     const publicPolicy = new PublicPathPolicy({
-      roots: [{ path: workspace.rootPath, displayName: workspace.displayName }],
+      roots: taskRepositories.map((item) => ({
+        path: item.rootPath,
+        displayName: item.displayName,
+      })),
       systemRoots: machinePathRoots(this.#registry),
       knownSecrets: this.#knownSecrets(),
       discloseCodePaths: task.agentSnapshot.discloseCodePaths,
       allowedPathLiterals: [],
     });
     const publicSummary = publicPolicy.sanitize(
-      (result.status === "cancelled"
+      (resultStatus === "cancelled"
         ? result.errorText || result.resultText
         : result.resultText || result.errorText),
     ).trim().slice(0, 6_000);
@@ -425,7 +506,7 @@ export class TaskRunner implements CodingTaskExecutor {
       throw new Error("Runtime returned a foreign coding task correlation");
     }
     const activationAttention =
-      result.status === "waiting" &&
+      resultStatus === "waiting" &&
       result.errorText === ACTIVATION_RESEND_REQUIRED &&
       result.runtimeRunId === (task.resumeId || task.parentRuntimeRunId);
     if (!activationAttention) {
@@ -434,11 +515,14 @@ export class TaskRunner implements CodingTaskExecutor {
         runtimeRunId: result.runtimeRunId,
         runtimeSessionId: result.runtimeSessionId,
         role: "parent",
-        status: result.status,
+        status: resultStatus,
         receipt: {
           runtimeTaskId: result.runtimeTaskId,
           resultDigest: digest(result.resultText),
           errorDigest: digest(result.errorText),
+          ...(result.repositoryResults === undefined
+            ? {}
+            : { repositoryResults: result.repositoryResults.map((item) => ({ ...item })) }),
           ...(result.replacement === undefined
             ? {}
             : {
@@ -453,11 +537,14 @@ export class TaskRunner implements CodingTaskExecutor {
         runtimeRunId: result.runtimeRunId,
         runtimeSessionId: result.runtimeSessionId,
         role: "parent",
-        status: executionStatus(result.status),
+        status: executionStatus(resultStatus),
         receipt: {
           runtimeTaskId: result.runtimeTaskId,
           resultDigest: digest(result.resultText),
           errorDigest: digest(result.errorText),
+          ...(result.repositoryResults === undefined
+            ? {}
+            : { repositoryResults: result.repositoryResults.map((item) => ({ ...item })) }),
           ...(result.replacement === undefined
             ? {}
             : {
@@ -517,7 +604,7 @@ export class TaskRunner implements CodingTaskExecutor {
         updatedAt: this.#now(),
         eventType: "runtime.settled",
         detail: {
-          status: result.status,
+          status: resultStatus,
           childCount: result.childRuns.length,
           ...(activationAttention ? { attention: "activation_resend_required" } : {}),
         },
@@ -530,12 +617,17 @@ export class TaskRunner implements CodingTaskExecutor {
       });
     }
     const runtimeSettledTask = store.getCodingTask(task.taskId);
-    const executorTerminal = result.codingResult === undefined
-      ? {}
-      : {
+    const executorTerminal = {
+      ...(result.codingResult === undefined
+        ? {}
+        : {
           codingResult: result.codingResult,
           terminalDigest: result.terminalDigest ?? canonicalDigest(result.codingResult),
-        };
+        }),
+      ...(result.repositoryResults === undefined
+        ? {}
+        : { repositoryResults: result.repositoryResults.map((item) => ({ ...item })) }),
+    };
     if (runtimeSettledTask?.status === "cancelling") {
       return {
         status: "cancelled",
@@ -548,7 +640,7 @@ export class TaskRunner implements CodingTaskExecutor {
         ...executorTerminal,
       };
     }
-    if (result.status === "failed") {
+    if (resultStatus === "failed") {
       return {
         status: "failed",
         resultText: result.resultText,
@@ -560,7 +652,7 @@ export class TaskRunner implements CodingTaskExecutor {
         ...executorTerminal,
       };
     }
-    if (result.status === "cancelled") {
+    if (resultStatus === "cancelled") {
       return {
         status: "cancelled",
         resultText: result.resultText,
@@ -573,9 +665,9 @@ export class TaskRunner implements CodingTaskExecutor {
         ...executorTerminal,
       };
     }
-    if (result.status === "waiting" || result.status === "partial") {
+    if (resultStatus === "waiting" || resultStatus === "partial") {
       return {
-        status: result.status,
+        status: resultStatus,
         resultText: result.resultText,
         errorText: result.errorText,
         publicSummary,
@@ -591,6 +683,7 @@ export class TaskRunner implements CodingTaskExecutor {
       runtimeTaskId: result.runtimeTaskId,
       children: durableChildren,
     });
+    repositoryLease?.assertOwned();
     for (const child of integration.children) {
       const prior = store.getCodingTaskRun(task.taskId, child.runtimeRunId);
       if (prior === null) continue;
@@ -635,6 +728,16 @@ export class TaskRunner implements CodingTaskExecutor {
       childRuntimeRunIds: result.childRuns.map((child) => child.runtimeRunId),
       ...executorTerminal,
     };
+    } catch (error) {
+      executionFailed = true;
+      throw error;
+    } finally {
+      const leaseLost = repositoryLease?.lost ?? false;
+      repositoryLease?.release();
+      if (leaseLost && !executionFailed) {
+        throw new Error("coding repository lease was lost during execution");
+      }
+    }
   }
 
   async cancel(input: { task: CodingTaskRecord }): Promise<void> {
@@ -644,6 +747,234 @@ export class TaskRunner implements CodingTaskExecutor {
       operationId: `voxloom:${input.task.taskId}:cancel`,
     });
   }
+
+  #acquireRepositoryLeases(input: {
+    attemptId: string;
+    repositories: readonly ResolvedTaskRepository[];
+    onLeaseLost: () => void;
+  }): RepositoryLeaseGuard | null {
+    if (
+      !input.repositories.some((item) => item.accessMode === "controlled_write")
+    ) {
+      return null;
+    }
+    const repositoryIdentities = input.repositories.map((item) =>
+      codingRepositoryIdentity(item.rootPath)
+    );
+    const owner = `coding:${input.attemptId}:${randomUUID()}`;
+    const acquired = this.#registry.acquireCodingRepositoryLeases({
+      repositoryIdentities,
+      owner,
+      now: this.#now(),
+      leaseMs: this.#repositoryLeaseMs,
+    });
+    if (acquired === null) {
+      throw new CodingRepositoryBusyError();
+    }
+    let leaseLost = false;
+    let released = false;
+    const markLeaseLost = (): void => {
+      if (leaseLost || released) return;
+      leaseLost = true;
+      try {
+        input.onLeaseLost();
+      } catch {
+        // The ownership check below remains authoritative even if cancellation
+        // notification itself fails.
+      }
+    };
+    const heartbeat = setInterval(() => {
+      try {
+        if (this.#registry.renewCodingRepositoryLeases({
+          repositoryIdentities,
+          owner,
+          now: this.#now(),
+          leaseMs: this.#repositoryLeaseMs,
+        }) === null) {
+          markLeaseLost();
+        }
+      } catch {
+        markLeaseLost();
+      }
+    }, Math.max(25, Math.floor(this.#repositoryLeaseMs / 3)));
+    heartbeat.unref?.();
+    return {
+      get lost() {
+        return leaseLost;
+      },
+      assertOwned() {
+        if (leaseLost) {
+          throw new Error("coding repository lease was lost during execution");
+        }
+      },
+      release: () => {
+        if (released) return;
+        released = true;
+        clearInterval(heartbeat);
+        this.#registry.releaseCodingRepositoryLeases({ repositoryIdentities, owner });
+      },
+    };
+  }
+}
+
+export class CodingRepositoryBusyError extends Error {
+  readonly code = "coding_repository_busy";
+  readonly retryable = true;
+
+  constructor() {
+    super("coding repository scope is busy; retry the same durable attempt");
+    this.name = "CodingRepositoryBusyError";
+  }
+}
+
+function resolveTaskRepositories(input: {
+  registry: Registry;
+  runtime: CodingRuntimePort;
+  installation: ConversationInstallation;
+  permission: CodingPermissionSnapshot;
+  defaultWorkspace: {
+    codingWorkspaceId: string;
+    rootPath: string;
+    displayName: string;
+  };
+}): ResolvedTaskRepository[] {
+  const scope = input.permission.repositoryScope;
+  if (scope === undefined) {
+    return [{
+      repositoryId: input.defaultWorkspace.codingWorkspaceId,
+      rootPath: input.defaultWorkspace.rootPath,
+      displayName: input.defaultWorkspace.displayName,
+      accessMode: input.permission.accessMode,
+    }];
+  }
+  if (input.permission.schemaVersion !== "voxloom.coding-permission-snapshot.v2") {
+    throw new Error("coding repository scope has no V2 permission identity");
+  }
+  const capability = input.runtime.capabilities?.repositoryScopeV1;
+  if (
+    capability === undefined ||
+    scope.repositories.length < 1 ||
+    scope.repositories.length > Math.min(16, capability.maxRepositories)
+  ) {
+    throw new Error("coding executor does not support the frozen repository scope");
+  }
+  if (
+    scope.defaultRepositoryId !== input.defaultWorkspace.codingWorkspaceId ||
+    !scope.repositories.some((item) =>
+      item.codingWorkspaceId === scope.defaultRepositoryId
+    )
+  ) {
+    throw new Error("coding repository scope default changed after admission");
+  }
+  const bindings = (
+    input.installation as ConversationInstallation & {
+      repositoryBindings?: readonly {
+        bindingId: string;
+        codingWorkspaceId: string;
+        revision: number;
+        accessMode: "read_only" | "controlled_write";
+      }[];
+    }
+  ).repositoryBindings ?? [];
+  const seen = new Set<string>();
+  return scope.repositories.map((frozen) => {
+    if (seen.has(frozen.codingWorkspaceId)) {
+      throw new Error("coding repository scope contains duplicate repositories");
+    }
+    seen.add(frozen.codingWorkspaceId);
+    const binding = bindings.find((item) => item.bindingId === frozen.bindingId);
+    const workspace = input.registry.getCodingWorkspace(frozen.codingWorkspaceId);
+    if (
+      binding === undefined ||
+      binding.codingWorkspaceId !== frozen.codingWorkspaceId ||
+      binding.revision !== frozen.bindingRevision ||
+      (frozen.accessMode === "controlled_write" &&
+        binding.accessMode !== "controlled_write") ||
+      workspace === null ||
+      !workspace.enabled ||
+      workspace.revision !== frozen.codingWorkspaceRevision ||
+      digest(realpathSync(workspace.rootPath)) !== frozen.rootDigest
+    ) {
+      throw new Error("coding repository scope authority changed after admission");
+    }
+    return {
+      repositoryId: frozen.codingWorkspaceId,
+      rootPath: workspace.rootPath,
+      displayName: frozen.displayName ?? workspace.displayName,
+      accessMode: frozen.accessMode,
+    };
+  });
+}
+
+function codingRepositoryIdentity(rootPath: string): string {
+  const canonicalRoot = realpathSync(rootPath);
+  const dotGit = join(canonicalRoot, ".git");
+  let gitMetadata: ReturnType<typeof statSync>;
+  try {
+    gitMetadata = statSync(dotGit);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return canonicalRoot;
+    throw error;
+  }
+  let gitDir: string;
+  if (gitMetadata.isDirectory()) {
+    gitDir = realpathSync(dotGit);
+  } else if (gitMetadata.isFile()) {
+    const match = /^gitdir:\s*(.+?)\s*$/u.exec(readFileSync(dotGit, "utf8").trim());
+    if (match?.[1] === undefined || match[1].trim() === "") {
+      throw new Error("coding repository has invalid Git directory metadata");
+    }
+    const referenced = match[1].trim();
+    gitDir = realpathSync(
+      isAbsolute(referenced) ? referenced : resolve(canonicalRoot, referenced),
+    );
+  } else {
+    throw new Error("coding repository has unsupported Git directory metadata");
+  }
+  const commonDirFile = join(gitDir, "commondir");
+  try {
+    const commonDir = readFileSync(commonDirFile, "utf8").trim();
+    if (commonDir === "") {
+      throw new Error("coding repository has invalid Git common directory metadata");
+    }
+    return realpathSync(
+      isAbsolute(commonDir) ? commonDir : resolve(gitDir, commonDir),
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return gitDir;
+    throw error;
+  }
+}
+
+function validateRepositoryResults(
+  permission: CodingPermissionSnapshot,
+  results: readonly CodingRuntimeRepositoryResult[] | undefined,
+  childCount: number,
+): "partial" | "failed" | null {
+  const scope = permission.repositoryScope;
+  if (scope === undefined) {
+    if (results !== undefined) {
+      throw new Error("Runtime returned repository results for a legacy task");
+    }
+    return null;
+  }
+  if (scope.repositories.length > 1 && childCount > 0) {
+    throw new Error("multi-repository Runtime execution returned unsupported child Runs");
+  }
+  if (results === undefined || results.length !== scope.repositories.length) {
+    throw new Error("Runtime repository results do not cover the frozen scope");
+  }
+  const expected = new Set(scope.repositories.map((item) => item.codingWorkspaceId));
+  const seen = new Set<string>();
+  for (const result of results) {
+    if (!expected.has(result.repositoryId) || seen.has(result.repositoryId)) {
+      throw new Error("Runtime repository results differ from the frozen scope");
+    }
+    seen.add(result.repositoryId);
+  }
+  if (results.some((item) => item.status === "failed")) return "failed";
+  if (results.some((item) => item.status === "partial")) return "partial";
+  return null;
 }
 
 function integrationClosure(
@@ -743,7 +1074,10 @@ function runtimeLimits(task: CodingTaskRecord): CodingRuntimeLimits {
   return limits;
 }
 
-function codingInstructions(task: CodingTaskRecord): string[] {
+function codingInstructions(
+  task: CodingTaskRecord,
+  explicitRepositoryScope = false,
+): string[] {
   if (task.executorKind === "aerie") {
     return [
       task.agentSnapshot.instructions,
@@ -759,12 +1093,12 @@ function codingInstructions(task: CodingTaskRecord): string[] {
   }
   const limits = task.authoritySnapshot.limits;
   const constraints: string[] = [];
-  if (limits.maxChildAgentsPerTask !== null) {
+  if (!explicitRepositoryScope && limits.maxChildAgentsPerTask !== null) {
     constraints.push(
       `Spawn at most ${limits.maxChildAgentsPerTask} child AgentRuns for this task.`,
     );
   }
-  if (limits.maxChildRuntimeSeconds !== null) {
+  if (!explicitRepositoryScope && limits.maxChildRuntimeSeconds !== null) {
     constraints.push(
       `Pass max_wall_seconds=${limits.maxChildRuntimeSeconds} in every agent_task.spawn limits object.`,
     );
@@ -780,9 +1114,18 @@ function codingInstructions(task: CodingTaskRecord): string[] {
     [
       "Execute this durable coding task and verify the result before completion.",
       "Do not wait for Plan approval; execute with the available tools.",
-      "Use only Runtime-governed tools. Use agent_task.spawn/list/wait/cancel for fan-out.",
-      "Delegate repository writes to build.isolated children; do not edit the parent repository directly.",
-      "Wait for every spawned child and report partial or failed children explicitly.",
+      ...(explicitRepositoryScope
+        ? [
+            "Use only Runtime-governed tools and select the intended repository on every repository tool call.",
+            "Apply controlled writes directly in the selected repositories; never write to a read-only repository.",
+            "Do not spawn child AgentRuns for this repository scope.",
+            "Verify every selected repository and report incomplete or failed repository work explicitly.",
+          ]
+        : [
+            "Use only Runtime-governed tools. Use agent_task.spawn/list/wait/cancel for fan-out.",
+            "Delegate repository writes to build.isolated children; do not edit the parent repository directly.",
+            "Wait for every spawned child and report partial or failed children explicitly.",
+          ]),
       ...constraints,
     ].join("\n"),
   ];

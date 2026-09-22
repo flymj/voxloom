@@ -35,6 +35,7 @@ import { Registry } from "./storage/registry.ts";
 import type { InstallationBindingOptions } from "./storage/registry.ts";
 import { WorkspaceManager } from "./workspaces/workspace-manager.ts";
 import { AdminService } from "./admin/admin-service.ts";
+import { parseRepositoryBindings } from "./admin/repository-bindings.ts";
 import { startAdminConsole } from "./admin/console-server.ts";
 import { connectCommand, CONNECT_HELP, parseApiFormat } from "./connect-cli.ts";
 import {
@@ -104,9 +105,9 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] channel smoke --connection ID (--conversation ID | --user ID) [--json]
   ${CONNECT_HELP}
   voxloom [--data-dir PATH] conversation discovered|list|show [options] [--json]
-  voxloom [--data-dir PATH] conversation bind --connection ID --conversation ID --agent ID [--revision-policy latest|pinned] [--agent-revision N] [--coding-workspace ID] [--dream-time HH:mm|none|inherit] [--expected-revision N] [--json]
+  voxloom [--data-dir PATH] conversation bind --connection ID --conversation ID --agent ID [--revision-policy latest|pinned] [--agent-revision N] [--coding-workspace ID | --repositories JSON] [--dream-time HH:mm|none|inherit] [--expected-revision N] [--json]
   voxloom [--data-dir PATH] conversation unbind --installation ID --expected-revision N [--json]
-  voxloom [--data-dir PATH] installation pause|resume|rebind|unbind [options] [--json]
+  voxloom [--data-dir PATH] installation pause|resume|rebind|unbind [options] [--repositories JSON] [--json]
   voxloom [--data-dir PATH] group ...  # compatibility alias for conversation
   voxloom [--data-dir PATH] knowledge import|list|show|disable|search [options] [--json]
   voxloom [--data-dir PATH] knowledge candidate list|show|edit|confirm|reject [options] [--json]
@@ -1600,10 +1601,16 @@ async function conversationCommand(
       "--agent-revision",
       "--coding-workspace",
       "--dream-time",
+      "--repositories",
       "--expected-revision",
     ]);
     const binding = bindingOptions(options, true);
-    binding.codingWorkspaceId = options.values.get("--coding-workspace") ?? null;
+    if (options.values.has("--repositories")) {
+      if (options.values.has("--coding-workspace")) throw new Error("--repositories conflicts with --coding-workspace");
+      binding.repositoryBindings = parseRepositoryBindings(required(options, "--repositories"));
+    } else if (options.values.has("--coding-workspace")) {
+      binding.codingWorkspaceId = required(options, "--coding-workspace");
+    }
     return success(
       admin.bindInstallation({
         connectionId: required(options, "--connection"),
@@ -1612,7 +1619,8 @@ async function conversationCommand(
         agentRevisionPolicy:
           binding.agentRevisionPolicy ?? "follow_latest",
         pinnedAgentRevision: binding.pinnedAgentRevision ?? null,
-        codingWorkspaceId: binding.codingWorkspaceId ?? null,
+        ...(binding.codingWorkspaceId === undefined ? {} : { codingWorkspaceId: binding.codingWorkspaceId }),
+        ...(binding.repositoryBindings === undefined ? {} : { repositoryBindings: binding.repositoryBindings }),
         dreamTimeOverride: dreamTimeOverrideOption(options) ?? null,
         expectedRevision: integer(options, "--expected-revision", false),
       }),
@@ -1666,6 +1674,7 @@ async function installationCommand(
         "--agent-revision",
         "--coding-workspace",
         "--dream-time",
+        "--repositories",
         "--expected-revision",
       ],
       ["--clear-coding-workspace"],
@@ -1677,6 +1686,12 @@ async function installationCommand(
       throw new Error("--coding-workspace conflicts with --clear-coding-workspace");
     }
     const binding = bindingOptions(options, false);
+    if (options.values.has("--repositories")) {
+      if (options.values.has("--coding-workspace") || options.flags.has("--clear-coding-workspace")) {
+        throw new Error("--repositories conflicts with --coding-workspace and --clear-coding-workspace");
+      }
+      binding.repositoryBindings = parseRepositoryBindings(required(options, "--repositories"));
+    }
     if (options.flags.has("--clear-coding-workspace")) {
       binding.codingWorkspaceId = null;
     } else if (options.values.has("--coding-workspace")) {

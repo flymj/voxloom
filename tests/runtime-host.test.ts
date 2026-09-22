@@ -326,7 +326,10 @@ function suspendedRuntimeHost(input: {
           case "runtime.coding.create_session":
             return { session: { session_id: "session-wait", capability_defaults: ["read"] } };
           case "runtime.coding.lookup_submission":
-            return { receipt: { run_id: "run-wait" } };
+            return {
+              receipt: { run_id: "run-wait" },
+              run: { run_id: "run-wait", session_id: "session-wait" },
+            };
           case "runtime.coding.get_run":
             return { task: { task_id: "task-wait", status: input.initialStatus, message: input.settledResult ?? "", error: "" } };
           case "runtime.coding.delivery_state":
@@ -972,7 +975,10 @@ test("projects Runtime run-stream occurred_at seconds into domain milliseconds",
               session: { session_id: "session-units", capability_defaults: ["read"] },
             };
           case "runtime.coding.lookup_submission":
-            return { receipt: { run_id: "run-units" } };
+            return {
+              receipt: { run_id: "run-units" },
+              run: { run_id: "run-units", session_id: "session-units" },
+            };
           case "runtime.coding.get_run":
             return {
               task: { task_id: "task-units", status: "completed", message: "完成", error: "" },

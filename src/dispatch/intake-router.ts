@@ -260,14 +260,16 @@ export class IntakeRouter {
       return { kind: "assistant" };
     }
 
-    const codingWorkspace =
+    let codingWorkspace =
       installation.codingWorkspaceId === null
         ? null
         : this.registry.getCodingWorkspace(installation.codingWorkspaceId);
+    const repositories = installation.repositoryBindings.flatMap(binding => {
+      const workspace = this.registry.getCodingWorkspace(binding.codingWorkspaceId);
+      return workspace === null || !workspace.enabled ? [] : [{ ...binding, workspace }];
+    });
     const pathPolicy = new PublicPathPolicy({
-      roots: codingWorkspace === null
-        ? []
-        : [{ path: codingWorkspace.rootPath, displayName: codingWorkspace.displayName }],
+      roots: repositories.map(item => ({ path: item.workspace.rootPath, displayName: item.workspace.displayName })),
       systemRoots: machinePathRoots(this.registry),
       knownSecrets: [agent.modelId],
       discloseCodePaths: agent.discloseCodePaths,
@@ -302,6 +304,12 @@ export class IntakeRouter {
         available: codingWorkspace !== null && codingWorkspace.enabled,
         displayName: codingWorkspace?.displayName ?? "未绑定编程空间",
       },
+      repositories: repositories.map(item => ({
+        codingWorkspaceId: item.codingWorkspaceId,
+        displayName: item.workspace.displayName,
+        accessMode: item.accessMode,
+        isDefault: item.isDefault,
+      })),
       ...(conversationContext.length === 0 ? {} : { conversationContext }),
       ...(remoteDelegates.length === 0 ? {} : { remoteDelegates }),
       ...(input.attachments === undefined || input.attachments.length === 0
@@ -393,6 +401,16 @@ export class IntakeRouter {
         message: acknowledgement,
       };
     }
+    if (decision.schemaVersion === "voxloom.intake-decision.v3") {
+      const selected = decision.repositories;
+      if (selected.some(item => !repositories.some(binding =>
+        binding.codingWorkspaceId === item.codingWorkspaceId &&
+        (item.accessMode === "read_only" || binding.accessMode === "controlled_write")
+      ))) return { kind: "refusal", message: "所选仓库未授权或不允许修改，请检查会话的仓库绑定。" };
+      codingWorkspace = repositories.find(item => item.codingWorkspaceId === decision.defaultRepositoryId)?.workspace ?? null;
+    } else if (installation.repositoryBindings.length > 1) {
+      return { kind: "clarification", message: "这个会话绑定了多个仓库。请说明本次任务涉及哪些仓库：" + repositories.map(item => item.workspace.displayName).join("、") + "。" };
+    }
     if (codingWorkspace === null || !codingWorkspace.enabled) {
       return { kind: "refusal", message: CODING_WORKSPACE_UNAVAILABLE };
     }
@@ -423,7 +441,17 @@ export class IntakeRouter {
       workerId: this.worker.workerId,
       leaseMs: this.worker.leaseMs,
       requiresWrite,
-      ...(decision.schemaVersion === "voxloom.intake-decision.v2" &&
+      ...(decision.schemaVersion === "voxloom.intake-decision.v3" ? {
+        repositories: decision.repositories.map(item => ({
+          ...item,
+          accessMode: requiresWrite ? item.accessMode : "read_only" as const,
+        })),
+        defaultRepositoryId: decision.defaultRepositoryId,
+      } : installation.repositoryBindings[0]?.accessMode === "read_only" ? {
+        repositories: [{ codingWorkspaceId: codingWorkspace.codingWorkspaceId, accessMode: "read_only" as const }],
+        defaultRepositoryId: codingWorkspace.codingWorkspaceId,
+      } : {}),
+      ...((decision.schemaVersion === "voxloom.intake-decision.v2" || decision.schemaVersion === "voxloom.intake-decision.v3") &&
         decision.needsRepository !== undefined
         ? { needsRepository: decision.needsRepository }
         : {}),

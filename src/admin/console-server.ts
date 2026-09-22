@@ -8,6 +8,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
+import { repositoryBindingsInputSchema } from "./repository-bindings.ts";
 
 import type { VoxLoomPaths } from "../config/paths.ts";
 import {
@@ -167,7 +168,8 @@ const bindSchema = z.object({
   agentId: z.string().uuid(),
   agentRevisionPolicy: z.enum(["follow_latest", "pinned"]),
   pinnedAgentRevision: z.number().int().positive().nullable(),
-  codingWorkspaceId: z.string().uuid().nullable(),
+  codingWorkspaceId: z.string().uuid().nullable().optional(),
+  repositoryBindings: repositoryBindingsInputSchema.optional(),
   dreamTimeOverride: dreamTimeOverrideFieldSchema.default(null),
   expectedRevision: z.number().int().positive().nullable(),
 }).strict();
@@ -176,7 +178,8 @@ const rebindSchema = z.object({
   agentId: z.string().uuid(),
   agentRevisionPolicy: z.enum(["follow_latest", "pinned"]),
   pinnedAgentRevision: z.number().int().positive().nullable(),
-  codingWorkspaceId: z.string().uuid().nullable(),
+  codingWorkspaceId: z.string().uuid().nullable().optional(),
+  repositoryBindings: repositoryBindingsInputSchema.optional(),
   dreamTimeOverride: dreamTimeOverrideFieldSchema.optional(),
 }).strict();
 const revisionSchema = z.object({

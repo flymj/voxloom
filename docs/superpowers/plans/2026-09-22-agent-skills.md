@@ -77,9 +77,11 @@ recovery. Existing account data directories determine ownership.
 
 - [x] Independently review cross-Agent isolation, disabled/missing package
   behavior, recovery, tenant ownership, and unsupported executor reporting.
-- [ ] Run `bun test`, `bun run typecheck`, compile and compiled smoke in VoxLoom;
+- [x] Run `bun test`, `bun run typecheck`, compile and compiled smoke in VoxLoom;
   run Runtime TypeScript tests/typecheck appropriate to the public contract.
 - [x] Update operator docs with exact supported commands, effect on future Runs,
   and the remaining self-installation/knowledge-refresh/multi-repository work.
-- [ ] Keep any landing submission consistent on both unrelated remotes. No
+- [x] Keep any landing submission consistent on both unrelated remotes. No
   deployment or live scheduled task is created as part of this change.
+
+Verification completed; see `docs/verification/2026-09-22-agent-skills-receipt.md`. No landing submission was requested or performed.
