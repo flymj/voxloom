@@ -7,6 +7,7 @@ import { ACCOUNT_SCHEMA, AccountStore } from "../src/accounts/store.ts";
 import type { AccountWorkerSpawnOptions } from "../src/accounts/worker-manager.ts";
 import * as tenant from "../src/accounts/tenant-layout.ts";
 import { resolvePaths } from "../src/config/paths.ts";
+import { readProvisionsStateRoot, readSharedProvisionsRoot, writeProvisionsStateRoot, writeSharedProvisionsRoot } from "../src/config/provisions.ts";
 import { Registry } from "../src/storage/registry.ts";
 import { ChatWorkerPool } from "../src/chat/worker-pool.ts";
 
@@ -104,6 +105,39 @@ test("publication refresh updates exact revisions without deleting worker histor
     expect(projected.chatDatabase().query("SELECT * FROM visitor_history").all()).toEqual([{ body: "visitor private message" }]);
     expect(f.owner.chatDatabase().query("SELECT name FROM sqlite_master WHERE name='visitor_history'").get()).toBeNull();
   } finally { projected.close(); }
+});
+
+test("chat projects only selected managed provider ownership and refreshes withdrawn membership", async () => {
+  const f = fixture();
+  const provision = (providerId: string) => ({ providerId, label: providerId, apiFormat: "openai" as const, models: ["selected"] });
+  writeSharedProvisionsRoot(f.layout.root, { schemaVersion: 1, revision: 5,
+    providers: [provision("visible"), provision("private"), provision("collision")],
+    channels: [{ key: "bot", displayName: "Bot", clientId: "bot-id", robotCode: "bot", clientSecret: "never-project-this" }],
+  });
+  writeProvisionsStateRoot(f.layout.root, { digest: "source", appliedAt: "now", errors: ["private diagnostic"],
+    providers: { visible: { digest: "visible", models: ["selected"] }, private: { digest: "private", models: ["selected"] } },
+    channels: { bot: { digest: "bot", connectionId: "private-connection", retired: false } },
+  });
+  await f.pool.ensure(f.userId);
+  expect(readSharedProvisionsRoot(f.destination.root).providers.map(provider => provider.providerId)).toEqual(["visible"]);
+  expect(readSharedProvisionsRoot(f.destination.root).channels).toEqual([]);
+  expect(Object.keys(readProvisionsStateRoot(f.destination.root)!.providers)).toEqual(["visible"]);
+  expect(readProvisionsStateRoot(f.destination.root)!.channels).toEqual({});
+  expect(readProvisionsStateRoot(f.destination.root)!.errors).toEqual([]);
+  const projectedText = readFileSync(join(f.destination.root, "provisions.json"), "utf8") + readFileSync(join(f.destination.root, "provisions-state.json"), "utf8");
+  for (const excluded of ["never-project-this", "private", "collision", "bot-id"]) expect(projectedText).not.toContain(excluded);
+  writeProvisionsStateRoot(f.layout.root, { digest: "source", appliedAt: "now", errors: [], providers: {}, channels: {} });
+  await f.pool.ensure(f.userId);
+  expect(f.starts).toHaveLength(2); expect(f.starts[0]!.stopped).toBe(true);
+  expect(readSharedProvisionsRoot(f.destination.root).providers).toEqual([]);
+  expect(readProvisionsStateRoot(f.destination.root)).toBeNull();
+});
+
+test("chat refuses symlinked managed ownership metadata", async () => {
+  const f = fixture();
+  symlinkSync(f.layout.paths.credentialsFile, join(f.layout.root, "provisions.json"));
+  await expect(f.pool.ensure(f.userId)).rejects.toThrow("Unsafe chat projection path");
+  expect(f.starts).toHaveLength(0);
 });
 
 test("model credential rotation restarts only the separate chat worker and preserves its durable data", async () => {

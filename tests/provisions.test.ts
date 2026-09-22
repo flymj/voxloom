@@ -317,10 +317,99 @@ test("apply provisions creates shared provider and channel once, then stays idem
   });
   expect(replay.applied).toEqual([]);
   expect(second.calls).toEqual([
+    { method: "runtime.config.upsert_provider", params: {
+      provider_id: "shared-openai", label: "Shared OpenAI", base_url: "http://127.0.0.1:9/p/shared-openai",
+      api_key: "proxy-token", api_format: "openai",
+    } },
     { method: "runtime.config.delete_model", params: { model_id: "shared-openai/gpt-4o" } },
   ]);
   expect(registry.listConnections().length).toBe(1);
   registry.close();
+});
+
+test("unchanged provisions refresh a restarted proxy without resetting model capabilities", async () => {
+  const platform = fixture();
+  const tenant = fixture();
+  writeProvisionsRoot(platform.root, withProviderProvision(readProvisionsRoot(platform.root), provider));
+  distributeProvisions(platform.root, tenant.root);
+  const registry = Registry.open(tenant.registryDb);
+  const credentials = CredentialStore.open(tenant.credentialsFile);
+  const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+  const catalog: Record<string, Record<string, unknown>> = {};
+  let connection: Record<string, unknown> = {};
+  const runtimeConfig: ProvisionRuntimeConfig = async (method, params = {}) => {
+    calls.push({ method, params });
+    if (method === "runtime.config.upsert_provider") connection = { ...params };
+    if (method === "runtime.config.upsert_model") catalog[String(params.model_id)] = { ...params };
+    return { config: { providers: {}, catalog } };
+  };
+  try {
+    await applyTenantProvisions({ root: tenant.root, registry, credentials, runtimeConfig, proxy });
+    catalog["shared-openai.gpt-4o"]!.capabilities = ["text_generation", "vision", "tool_call"];
+    calls.length = 0;
+    const report = await applyTenantProvisions({ root: tenant.root, registry, credentials, runtimeConfig,
+      proxy: { url: "http://127.0.0.1:43210/", token: "new-parent-token" } });
+    expect(report.errors).toEqual([]);
+    expect(connection).toMatchObject({ base_url: "http://127.0.0.1:43210/p/shared-openai", api_key: "new-parent-token" });
+    expect(calls.filter(call => call.method === "runtime.config.upsert_model")).toEqual([]);
+    expect(catalog["shared-openai.gpt-4o"]!.capabilities).toEqual(["text_generation", "vision", "tool_call"]);
+  } finally { registry.close(); }
+});
+
+test("unchanged provision refresh failures retain management state and report errors", async () => {
+  const platform = fixture();
+  const tenant = fixture();
+  writeProvisionsRoot(platform.root, withProviderProvision(readProvisionsRoot(platform.root), provider));
+  distributeProvisions(platform.root, tenant.root);
+  const registry = Registry.open(tenant.registryDb);
+  const credentials = CredentialStore.open(tenant.credentialsFile);
+  try {
+    await applyTenantProvisions({ root: tenant.root, registry, credentials, runtimeConfig: recorder().runtimeConfig, proxy });
+    const managed = readProvisionsStateRoot(tenant.root)!.providers;
+    const missing = await applyTenantProvisions({ root: tenant.root, registry, credentials, runtimeConfig: recorder().runtimeConfig, proxy: null });
+    expect(missing.errors).toEqual(["provider shared-openai: platform LLM proxy endpoint missing"]);
+    expect(readProvisionsStateRoot(tenant.root)!.providers).toEqual(managed);
+    const failed = await applyTenantProvisions({ root: tenant.root, registry, credentials, proxy,
+      runtimeConfig: async (method) => { if (method === "runtime.config.upsert_provider") throw new Error("refresh failed"); return {}; } });
+    expect(failed.errors).toEqual(["provider shared-openai: refresh failed"]);
+    expect(readProvisionsStateRoot(tenant.root)!.providers).toEqual(managed);
+  } finally { registry.close(); }
+});
+
+test("partial provisioning retains proxy ownership across restart without taking over colliding models", async () => {
+  const platform = fixture();
+  const tenant = fixture();
+  writeProvisionsRoot(platform.root, withProviderProvision(readProvisionsRoot(platform.root), {
+    ...provider, models: ["good", "collision", "failing"], sharedModels: ["good", "collision", "failing"],
+  }));
+  distributeProvisions(platform.root, tenant.root);
+  const registry = Registry.open(tenant.registryDb);
+  const credentials = CredentialStore.open(tenant.credentialsFile);
+  const foreignModel = { provider: "tenant-private", model: "private", capabilities: ["vision"] };
+  const catalog: Record<string, Record<string, unknown>> = { "shared-openai.collision": foreignModel };
+  const providers: Record<string, Record<string, unknown>> = {};
+  const runtimeConfig: ProvisionRuntimeConfig = async (method, params = {}) => {
+    if (method === "runtime.config.upsert_provider") providers[String(params.provider_id)] = { ...params };
+    if (method === "runtime.config.upsert_model" && params.model_id === "shared-openai.failing") throw new Error("catalog unavailable");
+    if (method === "runtime.config.upsert_model") catalog[String(params.model_id)] = { ...params, provider: params.provider_id };
+    return { config: { providers, catalog } };
+  };
+  try {
+    const first = await applyTenantProvisions({ root: tenant.root, registry, credentials, runtimeConfig, proxy });
+    expect(first.errors).toEqual([
+      "model shared-openai.collision: collides with an account-owned model; skipped",
+      "model shared-openai.failing: catalog unavailable",
+    ]);
+    expect(readProvisionsStateRoot(tenant.root)!.providers["shared-openai"]?.models).toEqual(["good"]);
+    catalog["shared-openai.good"]!.capabilities = ["text_generation", "vision", "tool_call"];
+    const second = await applyTenantProvisions({ root: tenant.root, registry, credentials, runtimeConfig,
+      proxy: { url: "http://127.0.0.1:43210", token: "new-parent-token" } });
+    expect(second.errors).toEqual(first.errors);
+    expect(providers["shared-openai"]).toMatchObject({ base_url: "http://127.0.0.1:43210/p/shared-openai", api_key: "new-parent-token" });
+    expect(catalog["shared-openai.good"]).toMatchObject({ provider: "shared-openai", capabilities: ["text_generation", "vision", "tool_call"] });
+    expect(catalog["shared-openai.collision"]).toEqual(foreignModel);
+    expect(readProvisionsStateRoot(tenant.root)!.providers["shared-openai"]?.models).toEqual(["good"]);
+  } finally { registry.close(); }
 });
 
 test("apply provisions rotates changed channel secrets and removes withdrawn entries", async () => {

@@ -12,6 +12,7 @@ import {
 } from "@aerie/agent-core";
 
 import type { VoxLoomPaths } from "../config/paths.ts";
+import { provisionModelProviderConnection } from "../accounts/provision-connection.ts";
 import { assertAccountResourcePath } from "../accounts/tenant-layout.ts";
 import type { AgentSkillRef, RuntimeOutputEvent } from "../domain.ts";
 import { AgentSkillStore } from "../skills/agent-skill-store.ts";
@@ -572,6 +573,7 @@ export class RuntimeHost implements CodingRuntimePort {
     try {
       const runtimeOptions: inProcess.InProcessRuntimeOptions = {
         dataDir: options.paths.runtimeDataDir,
+        modelProviderConnection: provisionModelProviderConnection(options.paths.root),
       };
       const agentSkillManager = options.sessionStore instanceof Registry
         ? new AgentSkillManagerService({ paths: options.paths, registry: options.sessionStore,

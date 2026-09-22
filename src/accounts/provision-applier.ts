@@ -69,13 +69,50 @@ export async function applyTenantProvisions(options: {
   for (const provision of payload.providers) {
     const entry = entryDigest(provision);
     const known = state.providers[provision.providerId];
-    if (known?.digest === entry) {
+    const pendingEntry = `pending:${entry}`;
+    // Same catalog as last time, including a partial apply. Refresh this
+    // parent's proxy without rewriting models that already landed.
+    if (known?.digest === entry || known?.digest === pendingEntry) {
       providers[provision.providerId] = known;
-      for (const modelId of known.models) {
-        for (const legacy of legacySharedModelIds(provision.providerId, modelId)) {
-          await deleteModelBestEffort(options, legacy);
-        }
+      if (proxy === null) {
+        errors.push(`provider ${provision.providerId}: platform LLM proxy endpoint missing`);
+        continue;
       }
+      try {
+        await options.runtimeConfig("runtime.config.upsert_provider", {
+          provider_id: provision.providerId,
+          label: provision.label,
+          base_url: `${proxy.url.replace(/\/+$/u, "")}/p/${provision.providerId}`,
+          api_key: proxy.token,
+          api_format: provision.apiFormat,
+        });
+      } catch (error) {
+        errors.push(`provider ${provision.providerId}: ${message(error)}`);
+        continue;
+      }
+      if (known.digest === entry) {
+        for (const modelId of known.models) {
+          for (const legacy of legacySharedModelIds(provision.providerId, modelId)) {
+            await deleteModelBestEffort(options, legacy);
+          }
+        }
+        continue;
+      }
+      const current = await runtimeSnapshot();
+      if (current === null) {
+        errors.push(`provider ${provision.providerId}: account model config unavailable; skipped to avoid clobbering account-owned entries`);
+        continue;
+      }
+      const synced = await syncProvisionModels(options, provision, known.models, true, current, true);
+      providers[provision.providerId] = {
+        digest: synced.errors.length > 0 ? pendingEntry : entry,
+        models: synced.models,
+      };
+      if (synced.errors.length > 0) {
+        errors.push(...synced.errors);
+        continue;
+      }
+      applied.push(`provider:${provision.providerId}`);
       continue;
     }
     if (proxy === null) {
@@ -108,16 +145,21 @@ export async function applyTenantProvisions(options: {
         api_key: proxy.token,
         api_format: provision.apiFormat,
       });
-      const modelErrors = await syncProvisionModels(options, provision, known?.models ?? [], managed, current);
-      if (modelErrors.length > 0) {
-        errors.push(...modelErrors);
-        if (known !== undefined) providers[provision.providerId] = known;
+      // Provider ownership is established even when some catalog rows fail.
+      // A pending digest keeps those rows retryable on the next sync/restart.
+      providers[provision.providerId] = { digest: `pending:${entry}`, models: known?.models ?? [] };
+      const synced = await syncProvisionModels(options, provision, known?.models ?? [], managed, current);
+      providers[provision.providerId] = {
+        digest: synced.errors.length > 0 ? `pending:${entry}` : entry,
+        models: synced.models,
+      };
+      if (synced.errors.length > 0) {
+        errors.push(...synced.errors);
         continue;
       }
-      providers[provision.providerId] = { digest: entry, models: [...provision.models] };
       applied.push(`provider:${provision.providerId}`);
     } catch (error) {
-      if (known !== undefined) providers[provision.providerId] = known;
+      if (known !== undefined && providers[provision.providerId] === undefined) providers[provision.providerId] = known;
       errors.push(`provider ${provision.providerId}: ${message(error)}`);
     }
   }
@@ -292,8 +334,10 @@ async function syncProvisionModels(
   previous: readonly string[],
   managed: boolean,
   snapshot: RuntimeSnapshot,
-): Promise<string[]> {
+  preserveOwnedModels = false,
+): Promise<{ errors: string[]; models: string[] }> {
   const errors: string[] = [];
+  const models = new Set<string>();
   for (const modelId of previous) {
     if (provision.models.includes(modelId)) continue;
     await deleteModelBestEffort(options, sharedModelId(provision.providerId, modelId));
@@ -308,24 +352,34 @@ async function syncProvisionModels(
       : undefined;
     const selfOwned = typeof catalogEntry === "object" && catalogEntry !== null &&
       (catalogEntry as Record<string, unknown>).provider === provision.providerId;
-    if (!managed && catalogEntry !== undefined && !selfOwned) {
+    // Owning a provider never grants ownership of a colliding catalog row.
+    if (catalogEntry !== undefined && !selfOwned) {
       errors.push(`model ${runtimeId}: collides with an account-owned model; skipped`);
       continue;
     }
+    if (selfOwned && previous.includes(modelId)) models.add(modelId);
     if (managed) {
       for (const legacy of legacySharedModelIds(provision.providerId, modelId)) {
         await deleteModelBestEffort(options, legacy);
       }
     }
-    await options.runtimeConfig("runtime.config.upsert_model", {
-      model_id: runtimeId,
-      provider_id: provision.providerId,
-      upstream_model: modelId,
-      label: `${provision.label} ${modelId}`,
-      capabilities: ["text_generation"],
-    });
+    // A later retry of the same catalog must not wipe capabilities probed
+    // after the row first landed.
+    if (preserveOwnedModels && selfOwned && previous.includes(modelId)) continue;
+    try {
+      await options.runtimeConfig("runtime.config.upsert_model", {
+        model_id: runtimeId,
+        provider_id: provision.providerId,
+        upstream_model: modelId,
+        label: `${provision.label} ${modelId}`,
+        capabilities: ["text_generation"],
+      });
+      models.add(modelId);
+    } catch (error) {
+      errors.push(`model ${runtimeId}: ${message(error)}`);
+    }
   }
-  return errors;
+  return { errors, models: [...models] };
 }
 
 function proxyFromEnvironment(): ProvisionProxyEndpoint | null {

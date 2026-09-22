@@ -1,11 +1,13 @@
 import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, parse, resolve } from "node:path";
 import { prepareAccountTenant } from "../accounts/tenant-layout.ts";
+import { readManagedProviderProvisions } from "../accounts/provision-connection.ts";
 import { AccountWorkerManager, type AccountWorkerHandle, type AccountWorkerPool, type AccountWorkerSpawn } from "../accounts/worker-manager.ts";
 import type { AccountStore } from "../accounts/store.ts";
 import { resolvePaths, type VoxLoomPaths } from "../config/paths.ts";
+import { PROVISIONS_FILE, PROVISIONS_STATE_FILE, provisionsDigest, type ProvisionsState, type SharedVoxLoomProvisions } from "../config/provisions.ts";
 import { DEFAULT_MAX_CONCURRENT_INBOX, MAX_CONCURRENT_INBOX } from "../config/settings.ts";
 import { Registry } from "../storage/registry.ts";
 import { ChatError } from "./model.ts";
@@ -83,6 +85,18 @@ function project(paths: VoxLoomPaths, sandboxPaths: VoxLoomPaths, userId: string
   try { agents = sourceDb.query<AgentRow, []>(`SELECT ${AGENT_COLUMNS.join(",")} FROM agents WHERE enabled=1 AND kind='local' AND pzone_access IN ('private','public') ORDER BY agent_id`).all(); }
   finally { sourceDb.close(); }
   const { models, credentials } = modelsFor(source, agents);
+  // Chat skips provisioning, but needs proof of which selected providers use
+  // the platform proxy. Never project channel credentials or other providers.
+  for (const file of [PROVISIONS_FILE, PROVISIONS_STATE_FILE]) readJson(join(source.root, file), true);
+  const managed = readManagedProviderProvisions(source.root)
+    .filter(item => Object.hasOwn(models.providers, item.provision.providerId));
+  const provisions: SharedVoxLoomProvisions = {
+    schemaVersion: 1, revision: 1, providers: managed.map(item => item.provision), channels: [],
+  };
+  const provisionsState: ProvisionsState = {
+    digest: provisionsDigest(provisions), appliedAt: "projected", errors: [], channels: {},
+    providers: Object.fromEntries(managed.map(item => [item.provision.providerId, item.state])),
+  };
   const sourceSettings = readJson(join(source.root, "settings.json"), true);
   const concurrency = sourceSettings.maxConcurrentInbox;
   const settings = { schemaVersion: 1, knowloomMcpUrl: "", webAccessEnabled: false,
@@ -91,7 +105,8 @@ function project(paths: VoxLoomPaths, sandboxPaths: VoxLoomPaths, userId: string
   const target = resolvePaths(targetRoot, {});
   safePath(target.runtimeDataDir);
   for (const file of [target.registryDb, `${target.registryDb}-wal`, `${target.registryDb}-shm`,
-    join(target.runtimeDataDir, "runtime-models.json"), join(target.runtimeDataDir, "runtime-credentials.json")]) safePath(file, true);
+    join(target.runtimeDataDir, "runtime-models.json"), join(target.runtimeDataDir, "runtime-credentials.json"),
+    join(target.root, PROVISIONS_FILE), join(target.root, PROVISIONS_STATE_FILE)]) safePath(file, true);
   prepareAccountTenant(sandboxPaths, userId);
   mkdirSync(target.runtimeDataDir, { recursive: true, mode: 0o700 }); chmodSync(target.runtimeDataDir, 0o700);
   const registry = Registry.open(target.registryDb);
@@ -111,7 +126,16 @@ function project(paths: VoxLoomPaths, sandboxPaths: VoxLoomPaths, userId: string
   writeJson(join(target.runtimeDataDir, "runtime-models.json"), models);
   writeJson(join(target.runtimeDataDir, "runtime-credentials.json"), credentials);
   writeJson(join(target.root, "settings.json"), settings);
-  return createHash("sha256").update(JSON.stringify({ models, credentials, settings })).digest("hex");
+  if (managed.length > 0) {
+    writeJson(join(target.root, PROVISIONS_FILE), provisions);
+    writeJson(join(target.root, PROVISIONS_STATE_FILE), provisionsState);
+  } else {
+    for (const file of [PROVISIONS_FILE, PROVISIONS_STATE_FILE]) {
+      const path = join(target.root, file);
+      if (safePath(path, true)) unlinkSync(path);
+    }
+  }
+  return createHash("sha256").update(JSON.stringify({ models, credentials, settings, provisions, provisionsState })).digest("hex");
 }
 
 /** Visitor state and Runtime records use a separate projected account data root. */
