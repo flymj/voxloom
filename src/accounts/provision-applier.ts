@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
+import { join } from "node:path";
 
+import { AerieExecutionLease } from "../aerie/execution-lease.ts";
 import {
   entryDigest,
   provisionsDigest,
@@ -39,13 +41,26 @@ function emptyState(digest: string): ProvisionsState {
   return { digest, appliedAt: "", errors: [], providers: {}, channels: {} };
 }
 
-export async function applyTenantProvisions(options: {
+interface ProvisionApplyOptions {
   root: string;
   registry: Registry;
   credentials: CredentialStore;
   runtimeConfig: ProvisionRuntimeConfig;
   proxy?: ProvisionProxyEndpoint | null;
-}): Promise<ProvisionApplyReport> {
+}
+
+export async function applyTenantProvisions(options: ProvisionApplyOptions): Promise<ProvisionApplyReport> {
+  // Console and serve workers have separate processes but share the tenant
+  // registry and state file. Hold this dedicated SQLite lease through the
+  // state read, Runtime updates, and final state write.
+  const lease = new AerieExecutionLease({
+    lockFile: join(options.root, "provisions-apply.lock.sqlite"),
+    acquireTimeoutMs: 10_000,
+  });
+  return lease.run(options.root, () => applyTenantProvisionsLocked(options));
+}
+
+async function applyTenantProvisionsLocked(options: ProvisionApplyOptions): Promise<ProvisionApplyReport> {
   let payload;
   try {
     payload = readSharedProvisionsRoot(options.root);

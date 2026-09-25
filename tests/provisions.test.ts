@@ -327,6 +327,48 @@ test("apply provisions creates shared provider and channel once, then stays idem
   registry.close();
 });
 
+test("concurrent tenant provision applies retain channel ownership for the next restart", async () => {
+  const platform = fixture();
+  const tenant = fixture();
+  writeProvisionsRoot(platform.root, withChannelProvision(
+    withProviderProvision(readProvisionsRoot(platform.root), provider), channel,
+  ));
+  distributeProvisions(platform.root, tenant.root);
+  const firstRegistry = Registry.open(tenant.registryDb);
+  const secondRegistry = Registry.open(tenant.registryDb);
+  const firstEntered = Promise.withResolvers<void>();
+  const secondEntered = Promise.withResolvers<void>();
+  const releaseFirst = Promise.withResolvers<void>();
+  const config = (pause: boolean): ProvisionRuntimeConfig => async (method) => {
+    if (method === "runtime.config.get") {
+      if (pause) { firstEntered.resolve(); await releaseFirst.promise; }
+      else secondEntered.resolve();
+    }
+    return { config: { providers: {}, catalog: {} } };
+  };
+  try {
+    const first = applyTenantProvisions({ root: tenant.root, registry: firstRegistry,
+      credentials: CredentialStore.open(tenant.credentialsFile), runtimeConfig: config(true), proxy });
+    await firstEntered.promise;
+    const second = applyTenantProvisions({ root: tenant.root, registry: secondRegistry,
+      credentials: CredentialStore.open(tenant.credentialsFile), runtimeConfig: config(false), proxy });
+    const reachedBeforeRelease = await Promise.race([
+      secondEntered.promise.then(() => true), Bun.sleep(100).then(() => false),
+    ]);
+    if (reachedBeforeRelease) await second;
+    releaseFirst.resolve();
+    const reports = await Promise.all([first, second]);
+    expect(reports.flatMap(report => report.errors)).toEqual([]);
+    const connections = firstRegistry.listConnections();
+    expect(connections).toHaveLength(1);
+    expect(readProvisionsStateRoot(tenant.root)?.channels["shared-bot"]?.connectionId).toBe(connections[0]!.connectionId);
+  } finally {
+    releaseFirst.resolve();
+    firstRegistry.close();
+    secondRegistry.close();
+  }
+});
+
 test("unchanged provisions refresh a restarted proxy without resetting model capabilities", async () => {
   const platform = fixture();
   const tenant = fixture();

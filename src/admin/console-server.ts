@@ -30,6 +30,7 @@ import { Registry } from "../storage/registry.ts";
 import { handleAccountAdminRequest } from "../accounts/admin-api.ts";
 import { revokeLlmProxyToken } from "./llm-proxy.ts";
 import { AccountHttp } from "../accounts/http.ts";
+import { applyTenantProvisions } from "../accounts/provision-applier.ts";
 import { prepareAccountTenant } from "../accounts/tenant-layout.ts";
 import { KnowLoomTenantReconciler } from "../knowledge/tenant-reconciler.ts";
 import { proxyAccountRequest } from "../accounts/gateway.ts";
@@ -298,6 +299,9 @@ export async function startAdminConsole(options: {
     }
     return runtimeHost;
   };
+  const closeRuntime = async (): Promise<void> => {
+    if (runtimeHost !== null) await runtimeHost.close();
+  };
   const runtimeConfig: RuntimeConfigDispatch =
     options.runtimeConfig ??
     ((method, params) => {
@@ -339,6 +343,14 @@ export async function startAdminConsole(options: {
   const knowledge = options.accountWorker === true ? null : new KnowLoomTenantReconciler(options.paths, registry.accounts());
   const accountContext: ConsoleAccountContext = { auth: null, workers: null, worker: options.accountWorker === true };
   try {
+    if (accountContext.worker) {
+      await applyTenantProvisions({
+        root: options.paths.root,
+        registry,
+        credentials,
+        runtimeConfig,
+      });
+    }
     if (!accountContext.worker) {
       accountContext.workers = options.accountWorkers ?? new (await import("../accounts/worker-manager.ts")).AccountWorkerManager({
         paths: options.paths, accounts: registry.accounts(), kind: "console",
@@ -386,7 +398,7 @@ export async function startAdminConsole(options: {
         const closingKnowledge = knowledge?.close();
         await server.stop(true);
         await Promise.all([closingKnowledge, accountContext.workers?.close()]);
-        if (runtimeHost !== null) await runtimeHost.close();
+        await closeRuntime();
         workspaces.close();
         registry.close();
       },
@@ -395,6 +407,7 @@ export async function startAdminConsole(options: {
     closed = true;
     if (reconcileTimer !== null) clearInterval(reconcileTimer);
     await Promise.all([knowledge?.close(), accountContext.workers?.close()]);
+    await closeRuntime();
     workspaces.close();
     registry.close();
     throw error;
