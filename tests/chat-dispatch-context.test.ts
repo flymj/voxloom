@@ -136,7 +136,7 @@ test("Agent-authored triggers remain bots and direct private authorization follo
   expect(prompt.current_sender).toEqual(agentAuthor);
   expect(prompt.assistant).toEqual(f.members[0]);
   expect(prompt.trigger_message_id).toBe(group.messageId);
-  const privateAgent = f.registry.updateAgent(f.agents[0]!.agentId, f.agents[0]!.revision, { pzoneAccess: "private" });
+  const privateAgent = f.registry.updateAgent(f.agents[0]!.agentId, f.agents[0]!.revision, { pzoneAccess: "off" });
   const privateRun = f.run({ author: agentAuthor, agentRevision: privateAgent.revision, initiatorUserId: "owner", roomKind: "direct" });
   privateRun.context!.kind = "direct";
   expect((await post(f.adapter, privateRun)).status).toBe(202);

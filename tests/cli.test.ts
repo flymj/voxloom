@@ -14,7 +14,7 @@ import { codingEventProjector } from "../src/coding/coding-projection.ts";
 import { ChannelSendError } from "../src/channels/contracts.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { DynamicKnowledgeService } from "../src/knowledge/dynamic-service.ts";
-import { Registry } from "../src/storage/registry.ts";
+import { Registry, REGISTRY_SCHEMA_VERSION } from "../src/storage/registry.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
 
 const roots: string[] = [];
@@ -1335,7 +1335,7 @@ test("doctor deep proves two isolated groups without live credentials", async ()
   expect(report.codingForegroundRecovery).toBe("passed");
   expect(report.codingProtocolCompatibility).toBe("passed");
   expect(report.codingTaskDiagnostics).toMatchObject({
-    registrySchemaVersion: 40,
+    registrySchemaVersion: REGISTRY_SCHEMA_VERSION,
     workspaceSchemaVersions: [],
     schedulesWithoutTasks: { count: 0, ids: [] },
     tasksWithoutSchedules: { count: 0, ids: [] },

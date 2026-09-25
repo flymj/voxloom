@@ -1,5 +1,8 @@
 import type { AccountUser } from "../accounts/store.ts";
 
+/** Registry v41 distinguishes owner-only, registered, and anonymous chat access. */
+export const CHAT_ACCESS_SCHEMA_VERSION = 41;
+
 export interface AgentRef {
   ownerAccountId: string;
   agentId: string;
@@ -18,7 +21,7 @@ export interface PublishedAgent extends ChatActor {
   kind: "agent";
   ownerDisplayName: string;
   ownerUsername?: string;
-  pzoneAccess: "private" | "public";
+  pzoneAccess: "off" | "registered" | "public";
   online: boolean;
   revision: number;
 }
@@ -110,6 +113,9 @@ export function humanActor(user: AccountUser): ChatActor {
     handle: user.username,
     displayName: user.displayName,
   };
+}
+export function isGuestUserId(userId: string): boolean {
+  return /^guest_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(userId);
 }
 export function agentActorId(ref: AgentRef): string {
   return `agent:${ref.ownerAccountId}:${ref.agentId}`;

@@ -55,8 +55,16 @@ test("deployment waits through activation and restores both binaries on failure"
 });
 
 test("rollback restores the pre-deploy data backup so the previous binary can start", () => {
-  // The backup is marked complete only after registry + workspace snapshots exist.
+  // A schema rollback also needs tenant and chat-worker registries, not just
+  // the platform registry: the previous binary rejects a newer schema.
   expect(script).toContain("backup_complete=1");
+  expect(script).toContain('find "${REMOTE_DATA_DIR}/users" -type f -name \'registry.sqlite*\' -print0');
+  expect(script).toContain('find "${REMOTE_DATA_DIR}/chat-sandboxes/users" -type f -name \'registry.sqlite*\' -print0');
+  expect(script).toContain('find "\\$backup_dir/users" -type f -name \'registry.sqlite*\' -print0');
+  expect(script).toContain('if test ! -e "\\$backup_dir/users/\\$relative"; then');
+  expect(script).toContain('find "\\$backup_dir/chat-sandboxes/users" -type f -name \'registry.sqlite*\' -print0');
+  expect(script).toContain('if test ! -e "\\$backup_dir/chat-sandboxes/users/\\$relative"; then');
+  expect(script).toContain('candidate-only-chat-sandboxes/users/');
   // The failure trap clears stale journals and restores the backed-up data.
   expect(script).toContain(
     'rm -f "${REMOTE_DATA_DIR}/registry.sqlite-wal" "${REMOTE_DATA_DIR}/registry.sqlite-shm"',

@@ -43,6 +43,25 @@ function fixture() {
   return new ChatStore(db);
 }
 
+test("guest credentials persist only as digests and expire without exposing another room", () => {
+  const store = fixture();
+  const first = store.issueGuest(), second = store.issueGuest();
+  expect(first.expiresAt - Date.now()).toBeGreaterThan(59 * 60_000);
+  expect(first.expiresAt - Date.now()).toBeLessThanOrEqual(60 * 60_000);
+  expect(first.user.userId).not.toBe(second.user.userId);
+  expect(first.token).toMatch(/^vlg_[A-Za-z0-9_-]{43}$/u);
+  const saved = store.db.query("SELECT token_digest FROM chat_guest_sessions WHERE guest_id=?")
+    .get(first.user.userId) as { token_digest: string };
+  expect(saved.token_digest).toHaveLength(64);
+  expect(saved.token_digest).not.toContain(first.token);
+  const reopened = new ChatStore(store.db);
+  expect(reopened.guestUser(first.token)?.userId).toBe(first.user.userId);
+  const room = reopened.openDirect(first.user, agent);
+  expect(() => reopened.messages(second.user.userId, room.id)).toThrow("not_found");
+  reopened.db.query("UPDATE chat_guest_sessions SET expires_at=0 WHERE guest_id=?").run(first.user.userId);
+  expect(reopened.guestUser(first.token)).toBeNull();
+});
+
 test("direct rooms have stable independent identities and Agent ownership grants no room membership", () => {
   const store = fixture();
   const b = store.openDirect(bob, agent);

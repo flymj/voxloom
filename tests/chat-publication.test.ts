@@ -43,27 +43,27 @@ function chatFixture() {
 
 test("publication defaults off and each scope survives edits, disablement, revisions and reopening", () => {
   const { registry, paths } = fixture();
-  const agent = registry.createAgent({ displayName: "Private by default", modelId: "m" });
+  const agent = registry.createAgent({ displayName: "Unpublished by default", modelId: "m" });
   expect(agent.pzoneAccess).toBe("off");
-  const privateAgent = registry.updateAgent(agent.agentId, agent.revision, { pzoneAccess: "private" });
-  const publicAgent = registry.updateAgent(agent.agentId, privateAgent.revision, { pzoneAccess: "public" });
+  const registeredAgent = registry.updateAgent(agent.agentId, agent.revision, { pzoneAccess: "registered" });
+  const publicAgent = registry.updateAgent(agent.agentId, registeredAgent.revision, { pzoneAccess: "public" });
   const renamed = registry.updateAgent(agent.agentId, publicAgent.revision, { displayName: "Renamed" });
   const disabled = registry.setAgentEnabled(agent.agentId, false, renamed.revision);
   expect(disabled.pzoneAccess).toBe("public");
   expect(registry.getAgentRevision(agent.agentId, 1)?.pzoneAccess).toBe("off");
-  expect(registry.getAgentRevision(agent.agentId, 2)?.pzoneAccess).toBe("private");
+  expect(registry.getAgentRevision(agent.agentId, 2)?.pzoneAccess).toBe("registered");
   expect(registry.getAgentRevision(agent.agentId, 3)?.pzoneAccess).toBe("public");
   const reopened = Registry.open(paths.registryDb);
   closables.push(reopened);
   expect(reopened.getAgent(agent.agentId)).toEqual(disabled);
-  expect(() => registry.updateAgent(agent.agentId, disabled.revision, { pzoneAccess: "anyone" as "public" })).toThrow();
+  expect(() => registry.updateAgent(agent.agentId, disabled.revision, { pzoneAccess: "private" as "registered" })).toThrow();
 });
 
 test("remote Agents cannot publish or remain published after conversion", () => {
   const { registry } = fixture();
   const remote = { displayName: "Remote", modelId: "m", kind: "qca" as const, qcaAgentId: "agent_remote", qcaEnvironmentId: "env_remote" };
   expect(() => registry.createAgent({ ...remote, pzoneAccess: "public" })).toThrow("front");
-  const agent = registry.createAgent({ displayName: "Local", modelId: "m", pzoneAccess: "private" });
+  const agent = registry.createAgent({ displayName: "Local", modelId: "m", pzoneAccess: "registered" });
   expect(() => registry.updateAgent(agent.agentId, agent.revision, remote)).toThrow("front");
   expect(registry.getAgent(agent.agentId)).toEqual(agent);
   expect(registry.updateAgent(agent.agentId, agent.revision, { ...remote, pzoneAccess: "off" }).pzoneAccess).toBe("off");
@@ -97,6 +97,38 @@ test("v36 migration closes old publication and preserves provider records while 
   expect(migrated.acceptEvent(event).inserted).toBe(false);
   const constraints = legacy.query("SELECT sql FROM sqlite_master WHERE name='agent_announcement_delivery_schedule'").get() as { sql: string };
   expect(constraints.sql).toContain("'chat'");
+});
+
+test("v40 migration keeps owner-only and signed-in agents from becoming anonymous-public", () => {
+  const { registry, paths } = fixture();
+  const ownerOnly = registry.createAgent({ displayName: "Owner only", modelId: "m" });
+  const signedIn = registry.createAgent({ displayName: "Signed in", modelId: "m" });
+  registry.close();
+  closables.splice(closables.indexOf(registry), 1);
+  const legacy = new Database(paths.registryDb, { strict: true });
+  closables.push(legacy);
+  for (const table of ["agents", "agent_revisions"] as const) {
+    const row = legacy.query("SELECT sql FROM sqlite_master WHERE type='table' AND name=?").get(table) as { sql: string };
+    const oldSql = row.sql.replace("('off','registered','public')", "('off','private','public')");
+    legacy.exec(`ALTER TABLE ${table} RENAME TO ${table}_current; ${oldSql}; INSERT INTO ${table} SELECT * FROM ${table}_current; DROP TABLE ${table}_current;`);
+    legacy.query(`UPDATE ${table} SET pzone_access='private' WHERE agent_id=?`).run(ownerOnly.agentId);
+    legacy.query(`UPDATE ${table} SET pzone_access='public' WHERE agent_id=?`).run(signedIn.agentId);
+  }
+  legacy.query("UPDATE schema_meta SET version=40 WHERE singleton=1").run();
+  legacy.close();
+  closables.splice(closables.indexOf(legacy), 1);
+
+  const migrated = Registry.open(paths.registryDb);
+  closables.push(migrated);
+  expect(migrated.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
+  expect(migrated.getAgent(ownerOnly.agentId)).toMatchObject({ agentId: ownerOnly.agentId, revision: ownerOnly.revision, pzoneAccess: "off" });
+  expect(migrated.getAgent(signedIn.agentId)).toMatchObject({ agentId: signedIn.agentId, revision: signedIn.revision, pzoneAccess: "registered" });
+  expect(migrated.getAgentRevision(ownerOnly.agentId, 1)?.pzoneAccess).toBe("off");
+  expect(migrated.getAgentRevision(signedIn.agentId, 1)?.pzoneAccess).toBe("registered");
+  const schema = migrated.chatDatabase().query("SELECT sql FROM sqlite_master WHERE name='agents'").get() as { sql: string };
+  expect(schema.sql).toContain("'registered'");
+  expect(schema.sql).not.toContain("'private'");
+  expect(migrated.createAgent({ displayName: "Explicit public", modelId: "m", pzoneAccess: "public" }).pzoneAccess).toBe("public");
 });
 
 test("account admin hides chat connections, discoveries, installations and task counts", () => {
@@ -140,7 +172,7 @@ test("guessed chat IDs cannot expose content or mutate installations or system c
 test("Agent editor exposes publication scope alongside bound capabilities and knowledge", () => {
   expect(CONSOLE_JS).toContain('field("pzoneAccess"');
   expect(CONSOLE_JS).toContain('value: "off"');
-  expect(CONSOLE_JS).toContain('value: "private"');
+  expect(CONSOLE_JS).toContain('value: "registered"');
   expect(CONSOLE_JS).toContain('value: "public"');
   expect(CONSOLE_JS).toContain("对外服务范围");
 });
@@ -187,10 +219,10 @@ test("worker admin HTTP rejects guessed chat IDs and accepts publication edits",
     });
     expect(forgedChannel.status).toBe(400);
     const edited = await fetch(`${console.origin}/api/admin/v1/agents/${agent.agentId}`, {
-      method: "PATCH", headers, body: JSON.stringify({ pzoneAccess: "private", expectedRevision: agent.revision }),
+      method: "PATCH", headers, body: JSON.stringify({ pzoneAccess: "registered", expectedRevision: agent.revision }),
     });
     expect(edited.status).toBe(200);
-    expect(await edited.json()).toMatchObject({ pzoneAccess: "private", revision: agent.revision + 1 });
+    expect(await edited.json()).toMatchObject({ pzoneAccess: "registered", revision: agent.revision + 1 });
   } finally {
     await console.stop();
   }

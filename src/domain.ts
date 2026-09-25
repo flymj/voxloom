@@ -91,7 +91,7 @@ function foldKnowloomInput(value: unknown): unknown {
   return record;
 }
 
-export const pzoneAccessSchema = z.enum(["off", "private", "public"]);
+export const pzoneAccessSchema = z.enum(["off", "registered", "public"]);
 export type PzoneAccess = z.infer<typeof pzoneAccessSchema>;
 
 export const agentKindSchema = z.enum(["local", "qca"]);

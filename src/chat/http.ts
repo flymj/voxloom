@@ -5,7 +5,7 @@ import {
   accountJson,
   readAccountJson,
 } from "../accounts/http.ts";
-import { ChatError, humanActor, type ChatDirectory, type PublishedAgent } from "./model.ts";
+import { ChatError, humanActor, isGuestUserId, type ChatDirectory, type PublishedAgent } from "./model.ts";
 import type { AccountStore, AccountUser } from "../accounts/store.ts";
 import { mentionedAgents } from "./mentions.ts";
 import type { ChatStore } from "./store.ts";
@@ -42,8 +42,37 @@ export interface ChatTaskCard {
 }
 export class ChatHttp {
   readonly #subscriptions = new Set<() => void>();
+  readonly #guestIssues: number[] = [];
   #closed = false;
   constructor(readonly options: ChatHttpOptions) {}
+  #hasCredential(request: Request): boolean {
+    return request.headers.has("authorization") ||
+      (request.headers.get("cookie") ?? "").split(";")
+        .some(part => part.trim().startsWith("voxloom_session="));
+  }
+  #chatUser(request: Request): AccountUser | null {
+    const authorization = request.headers.get("authorization");
+    const guest = authorization === null ? null : /^Bearer (vlg_[A-Za-z0-9_-]{43})$/iu.exec(authorization);
+    if (guest !== null) {
+      if ((request.headers.get("cookie") ?? "").split(";")
+        .some(part => part.trim().startsWith("voxloom_session="))) return null;
+      return this.options.store.guestUser(guest[1]!);
+    }
+    return this.options.auth.chatUser(request);
+  }
+  #issueGuest(request: Request): { token: string; user: AccountUser } {
+    const origin = request.headers.get("origin");
+    const site = request.headers.get("sec-fetch-site");
+    if ((origin !== null && origin !== this.options.origin) ||
+      (site !== null && site !== "same-origin" && site !== "none"))
+      throw new ChatError(403, "origin_rejected");
+    const now = Date.now();
+    while (this.#guestIssues.length > 0 && this.#guestIssues[0]! <= now - 60_000) this.#guestIssues.shift();
+    if (this.#guestIssues.length >= 120) throw new ChatError(429, "guest_rate_limited");
+    const guest = this.options.store.issueGuest();
+    this.#guestIssues.push(now);
+    return guest;
+  }
   close(): void {
     this.#closed = true;
     for (const stop of [...this.#subscriptions]) stop();
@@ -55,24 +84,29 @@ export class ChatHttp {
       return null;
     try {
       if (this.#closed) throw new ChatError(503, "chat_unavailable");
-      const { auth, store, directory } = this.options;
+      const { store, directory } = this.options;
       const path = url.pathname.slice(prefix.length);
-      const user = auth.chatUser(request);
+      let user = this.#chatUser(request);
       if (path === "/agents" && request.method === "GET") {
         // An absent credential can browse public Agents. An explicit but invalid
         // credential must not silently fall back to anonymous visibility.
-        const hasCredential = request.headers.has("authorization") ||
-          (request.headers.get("cookie") ?? "").split(";")
-            .some((part) => part.trim().startsWith("voxloom_session="));
-        if (user === null && hasCredential) throw new ChatError(401, "unauthorized");
+        if (user === null && this.#hasCredential(request)) throw new ChatError(401, "unauthorized");
         return accountJson(200, {
           agents: directory.list(user?.userId ?? null)
             .map(({ revision, ...agent }) => agent),
         });
       }
+      let guestToken: string | undefined;
+      if (path === "/session" && request.method === "GET" && user === null && !this.#hasCredential(request)) {
+        const guest = this.#issueGuest(request);
+        user = guest.user;
+        guestToken = guest.token;
+      }
       if (user === null) throw new ChatError(401, "unauthorized");
+      const guest = isGuestUserId(user.userId);
+      if (guest && guestToken === undefined) guestToken = /^Bearer (vlg_[A-Za-z0-9_-]{43})$/iu.exec(request.headers.get("authorization") ?? "")?.[1];
       const requireUser = () => {
-        if (auth.chatUser(request)?.userId !== user.userId)
+        if (this.#chatUser(request)?.userId !== user.userId)
           throw new ChatError(401, "unauthorized");
       };
       if (!["GET", "POST"].includes(request.method))
@@ -87,16 +121,17 @@ export class ChatHttp {
           user,
           actor: humanActor(user),
           eventCursor: store.eventCursor(),
+          ...(guestToken === undefined ? {} : { guestToken }),
           capabilities: {
-            registration: true,
-            userTokenLogin: true,
+            registration: !guest,
+            userTokenLogin: !guest,
             agentDirectory: true,
             directRooms: true,
             streaming: true,
             replyCorrelation: true,
             tokenStreaming: false,
             toolExecution: false,
-            groupRooms: true,
+            groupRooms: !guest,
           },
         });
       if (path === "/rooms" && request.method === "GET")
@@ -105,10 +140,11 @@ export class ChatHttp {
         const { agentRef } = directSchema.parse(await readAccountJson(request));
         requireUser();
         const agent = directory.get(user.userId, agentRef);
-        if (agent === null) throw new ChatError(403, "agent_unavailable");
+        if (agent === null || (guest && agent.pzoneAccess !== "public")) throw new ChatError(403, "agent_unavailable");
         return accountJson(200, { room: store.openDirect(user, agent) });
       }
       if (path === "/rooms/group" && request.method === "POST") {
+        if (guest) throw new ChatError(403, "account_required");
         const input = groupSchema.parse(await readAccountJson(request));
         requireUser();
         const members = this.#resolveMembers(user.userId, input.members);
@@ -116,6 +152,7 @@ export class ChatHttp {
       }
       const edit = path.match(/^\/rooms\/([^/]+)\/(members(?:\/remove)?|rename|stop)$/u);
       if (edit !== null && request.method === "POST") {
+        if (guest) throw new ChatError(403, "account_required");
         const roomId = decodeURIComponent(edit[1]!);
         store.requireMember(user.userId, roomId);
         const body = await readAccountJson(request);
@@ -142,7 +179,8 @@ export class ChatHttp {
         return accountJson(200, { members: store.room(user.userId, roomId).members });
       }
       if (path === "/tasks" && request.method === "GET")
-        return accountJson(200, { tasks: this.options.listTasks?.(user.userId) ?? [] });
+        return guest ? accountJson(403, { code: "account_required", message: "account_required" })
+          : accountJson(200, { tasks: this.options.listTasks?.(user.userId) ?? [] });
       if (path === "/live" && request.method === "GET")
         return this.#live(request, user.userId);
       const cancelMessage = path.match(/^\/rooms\/([^/]+)\/messages\/([^/]+)\/cancel$/u);
@@ -186,7 +224,8 @@ export class ChatHttp {
             if (ref.ownerAccountId === undefined || ref.agentId === undefined)
               throw new ChatError(403, "agent_unavailable");
             const target = directory.get(user.userId, { ownerAccountId: ref.ownerAccountId, agentId: ref.agentId });
-            if (target === null || (room.kind === "group" && target.pzoneAccess !== "public"))
+            if (target === null || (room.kind === "group" && target.pzoneAccess === "off") ||
+              (guest && target.pzoneAccess !== "public"))
               throw new ChatError(403, "agent_unavailable");
             return target;
           });
@@ -228,7 +267,7 @@ export class ChatHttp {
     for (const identifier of new Set(identifiers)) {
       if (identifier.startsWith("agent:")) {
         const agent = published.find(value => value.id === identifier);
-        if (agent === undefined || agent.pzoneAccess !== "public")
+        if (agent === undefined || agent.pzoneAccess === "off")
           throw new ChatError(403, "agent_unavailable");
         agents.push(agent);
       } else {
@@ -270,7 +309,7 @@ export class ChatHttp {
           if (
             request.signal.aborted ||
             this.#closed ||
-            auth.chatUser(request)?.userId !== userId
+            this.#chatUser(request)?.userId !== userId
           ) {
             finish();
             return;

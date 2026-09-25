@@ -87,6 +87,58 @@ rollback_on_failure() {
           cp -a "\$workspace_db" "\$target_dir/"
         done < <(find "\$backup_dir/workspaces" -type f -name 'workspace.sqlite*' -print0)
       fi
+      if test -d "\$backup_dir/users"; then
+        if test -d "${REMOTE_DATA_DIR}/users"; then
+          while IFS= read -r -d '' user_db; do
+            relative="\${user_db#${REMOTE_DATA_DIR}/users/}"
+            if test ! -e "\$backup_dir/users/\$relative"; then
+              candidate_dir="\$backup_dir/candidate-only-users/\$(dirname "\$relative")"
+              mkdir -p "\$candidate_dir"
+              for suffix in '' '-wal' '-shm'; do
+                test ! -e "\$user_db\$suffix" || mv "\$user_db\$suffix" "\$candidate_dir/"
+              done
+            fi
+          done < <(find "${REMOTE_DATA_DIR}/users" -type f -name 'registry.sqlite' -print0)
+        fi
+        while IFS= read -r -d '' user_db; do
+          relative="\${user_db#\$backup_dir/users/}"
+          target_dir="${REMOTE_DATA_DIR}/users/\$(dirname "\$relative")"
+          mkdir -p "\$target_dir"
+          rm -f "\$target_dir/registry.sqlite-wal" "\$target_dir/registry.sqlite-shm"
+        done < <(find "\$backup_dir/users" -type f -name 'registry.sqlite' -print0)
+        while IFS= read -r -d '' user_db; do
+          relative="\${user_db#\$backup_dir/users/}"
+          target_dir="${REMOTE_DATA_DIR}/users/\$(dirname "\$relative")"
+          cp -a "\$user_db" "\$target_dir/"
+        done < <(find "\$backup_dir/users" -type f -name 'registry.sqlite*' -print0)
+      fi
+      if test -d "\$backup_dir/chat-sandboxes/users"; then
+        # A candidate can create a new projected registry after the snapshot.
+        # Keep it for inspection, but never let the older binary open v41 data.
+        if test -d "${REMOTE_DATA_DIR}/chat-sandboxes/users"; then
+          while IFS= read -r -d '' sandbox_db; do
+            relative="\${sandbox_db#${REMOTE_DATA_DIR}/chat-sandboxes/users/}"
+            if test ! -e "\$backup_dir/chat-sandboxes/users/\$relative"; then
+              candidate_dir="\$backup_dir/candidate-only-chat-sandboxes/users/\$(dirname "\$relative")"
+              mkdir -p "\$candidate_dir"
+              for suffix in '' '-wal' '-shm'; do
+                test ! -e "\$sandbox_db\$suffix" || mv "\$sandbox_db\$suffix" "\$candidate_dir/"
+              done
+            fi
+          done < <(find "${REMOTE_DATA_DIR}/chat-sandboxes/users" -type f -name 'registry.sqlite' -print0)
+        fi
+        while IFS= read -r -d '' sandbox_db; do
+          relative="\${sandbox_db#\$backup_dir/chat-sandboxes/users/}"
+          target_dir="${REMOTE_DATA_DIR}/chat-sandboxes/users/\$(dirname "\$relative")"
+          mkdir -p "\$target_dir"
+          rm -f "\$target_dir/registry.sqlite-wal" "\$target_dir/registry.sqlite-shm"
+        done < <(find "\$backup_dir/chat-sandboxes/users" -type f -name 'registry.sqlite' -print0)
+        while IFS= read -r -d '' sandbox_db; do
+          relative="\${sandbox_db#\$backup_dir/chat-sandboxes/users/}"
+          target_dir="${REMOTE_DATA_DIR}/chat-sandboxes/users/\$(dirname "\$relative")"
+          cp -a "\$sandbox_db" "\$target_dir/"
+        done < <(find "\$backup_dir/chat-sandboxes/users" -type f -name 'registry.sqlite*' -print0)
+      fi
     fi
     if test "\$services_stopped" -eq 1; then
       systemctl --user start voxloom.service voxloom-console.service || true
@@ -125,6 +177,24 @@ if test -d "${REMOTE_DATA_DIR}/workspaces"; then
     mkdir -p "\$target_dir"
     cp -a "\$workspace_db" "\$target_dir/"
   done < <(find "${REMOTE_DATA_DIR}/workspaces" -type f -name 'workspace.sqlite*' -print0)
+fi
+mkdir -p "\$backup_dir/users"
+if test -d "${REMOTE_DATA_DIR}/users"; then
+  while IFS= read -r -d '' user_db; do
+    relative="\${user_db#${REMOTE_DATA_DIR}/users/}"
+    target_dir="\$backup_dir/users/\$(dirname "\$relative")"
+    mkdir -p "\$target_dir"
+    cp -a "\$user_db" "\$target_dir/"
+  done < <(find "${REMOTE_DATA_DIR}/users" -type f -name 'registry.sqlite*' -print0)
+fi
+mkdir -p "\$backup_dir/chat-sandboxes/users"
+if test -d "${REMOTE_DATA_DIR}/chat-sandboxes/users"; then
+  while IFS= read -r -d '' sandbox_db; do
+    relative="\${sandbox_db#${REMOTE_DATA_DIR}/chat-sandboxes/users/}"
+    target_dir="\$backup_dir/chat-sandboxes/users/\$(dirname "\$relative")"
+    mkdir -p "\$target_dir"
+    cp -a "\$sandbox_db" "\$target_dir/"
+  done < <(find "${REMOTE_DATA_DIR}/chat-sandboxes/users" -type f -name 'registry.sqlite*' -print0)
 fi
 backup_complete=1
 repair_report="\$(cd "${REMOTE_DIR}" && bunx bun@${BUN_VERSION} scripts/coding-projection-repair.ts --data-dir "${REMOTE_DATA_DIR}" --json)"

@@ -7,8 +7,14 @@ pzone-chat 是客户端；这条路径不需要启动 PZone 服务或打开 PZon
 ## 开始使用
 
 1. 启动现有 VoxLoom 管理入口，配置帐号邀请码及帐号自己的模型与 Agent。
-2. 在 Agent 表单选择 pzone-chat 可见性：`off`（默认）、`private`（仅自己）、
-   `public`（所有登录用户可使用，匿名访客可浏览其目录条目）。每个帐号可以没有自建 Agent，直接使用共享 Agent。
+2. 在 Agent 表单选择聊天访问范围：`off`（默认，不公开；仅所有者登录或使用自己的
+   用户 token 可用）、`registered`（任意已登录的 VoxLoom 帐号或有效用户 token
+   可用）、`public`（任何人均可浏览和调用，无需提供用户 token）。提供用户 token
+   时，目录返回该帐号自己的 `off` Agent、所有 `registered` Agent 和 `public`
+   Agent；不提供 token 时，只返回 `public` Agent。每个帐号可以没有自建 Agent，
+   直接使用共享 Agent。
+   升级时，旧 `private` 自动映射为 `off`，旧 `public` 映射为 `registered`；
+   管理员明确改为新 `public` 后才开放匿名调用。
 3. 启动 `voxloom --data-dir /path/to/data serve --workbench-port 8141`。
 4. 启动 `pzone-chat --backend voxloom --server http://127.0.0.1:8141`。
 5. 终端登录页按 Ctrl+R 注册（仍需邀请码），或使用帐号密码登录。
@@ -19,13 +25,14 @@ Provider 均支持；CLI 可省略 `--api-key` 或传入 `--api-key ''`。请求
 发送空的认证头。编辑已有 Provider 时，留空仍表示保留现有密钥。
 
 侧栏显示自己的 Agents、共享 Agents 及作者名称。选择 Agent 后创建独立 direct Room。
+`pzone-chat` 仍需登录才能创建 Room；免用户 token 的公开访问供支持匿名连接的客户端使用。
 重复打开同一人和同一 Agent 的单聊会回到原 Room；另一位访客得到不同 Room。
 
 ## 多人和多个 Agent 的 Room
 
-在侧栏创建群聊，选择公开分享的 Agents，也可以按 VoxLoom 用户名邀请其他人。
+在侧栏创建群聊，选择 `registered` 或 `public` Agents，也可以按 VoxLoom 用户名邀请其他人。
 创建者可改名、邀请或移除成员；新成员可读取该 Room 的已有历史。建群不会复制
-任何单聊记录。私人 Agent 如需入群，先由作者在 VoxLoom 中改为 public。
+任何单聊记录。`off` Agent 如需入群，先由作者在 VoxLoom 中改为 `registered` 或 `public`。
 
 Agent 使用自己的原始名称，例如 `@研究助手`、`@Code Reviewer`，支持中文、空格和标点。
 输入 `@` 可补全群内成员；补全会自动加空格分隔名字和正文。重名时才给后加入者加上
@@ -48,6 +55,10 @@ Room 开始到触发消息为止的全部已发布消息，包括普通人类对
 绑定签发服务的 origin。它不能用于管理接口，也不能签发其他 token。
 签发原文只显示一次；服务端只保存摘要。撤销、帐号停用和密码重置均使其失效。
 Root、worker 和 PZone Bot token 不能作为人类用户登录直连聊天。
+
+匿名客户端无需提供用户 token；首次请求 Chat session 时，服务端签发只供该访客
+使用的短期 guest token。之后客户端用它访问自己创建的公开 Agent 单聊和消息，
+不能访问 `off` / `registered` Agent、群聊、其他用户的 Room 或管理接口。
 
 浏览器 cookie 与用户 token 是不同的登录会话；带两种凭据的混合请求会被拒绝。
 客户端按 backend 和服务 URL 绑定保存凭据，退出或切换帐号时清理聊天缓存和旧连接。
@@ -92,6 +103,7 @@ worker 启动会报错，不会自动退回关闭模式。
 不要把启动时管理入口 URL 中的 root token 当成用户 token 分享。
 
 直连 API 位于 `/api/chat/v1`，注册/登录位于 `/api/auth/v1`。
-匿名 `GET /api/chat/v1/agents` 只返回公开 Agent；查看私人 Agent、创建 Room
-和发送消息仍需要用户登录。显式无效的认证凭据不会降级为匿名访问。
+匿名 `GET /api/chat/v1/agents` 只返回 `public` Agent。访问 `off` / `registered`
+Agent 和创建群聊仍需用户登录；访客可以用短期 guest token 创建公开 Agent 的
+独立单聊并发送消息。显式无效的认证凭据不会降级为匿名访问。
 `/internal/chat/*` 仅接受平台到聊天 worker 的内部凭据，公网入口不会转发这组路径。

@@ -10,7 +10,7 @@ import { resolvePaths, type VoxLoomPaths } from "../config/paths.ts";
 import { PROVISIONS_FILE, PROVISIONS_STATE_FILE, provisionsDigest, type ProvisionsState, type SharedVoxLoomProvisions } from "../config/provisions.ts";
 import { DEFAULT_MAX_CONCURRENT_INBOX, MAX_CONCURRENT_INBOX } from "../config/settings.ts";
 import { Registry } from "../storage/registry.ts";
-import { ChatError } from "./model.ts";
+import { CHAT_ACCESS_SCHEMA_VERSION, ChatError } from "./model.ts";
 
 const AGENT_COLUMNS = ["agent_id", "display_name", "pzone_access", "instructions", "model_id", "capability_packs",
   "coding_execution_mode", "limits_json", "knowloom_kb", "knowloom_kbs", "dream_time", "kind", "qca_agent_id",
@@ -54,26 +54,36 @@ function writeJson(path: string, value: unknown): void {
 }
 
 function modelsFor(source: VoxLoomPaths, agents: AgentRow[]) {
-  const sourceModels = readJson(join(source.runtimeDataDir, "runtime-models.json"), agents.length === 0);
+  const sourceModels = readJson(join(source.runtimeDataDir, "runtime-models.json"), agents.every(agent => agent.pzone_access === "off"));
   const sourceCredentials = readJson(join(source.runtimeDataDir, "runtime-credentials.json"), true);
   const allModels = record(sourceModels.catalog ?? {}), allProviders = record(sourceModels.providers ?? {});
   const catalog: JsonObject = Object.create(null), providers: JsonObject = Object.create(null), credentials: JsonObject = Object.create(null);
-  for (const id of [...new Set(agents.map(agent => String(agent.model_id)))].sort()) {
-    if (!Object.hasOwn(allModels, id)) throw new Error("Published chat agent model is unavailable");
-    const model = record(allModels[id]);
-    const providerId = model.provider;
-    if (typeof providerId !== "string" || !Object.hasOwn(allProviders, providerId)) throw new Error("Published chat model provider is unavailable");
-    const provider = record(allProviders[providerId]);
-    const reference = provider.credential_ref;
-    if (reference !== undefined && reference !== "") {
-      if (typeof reference !== "string" || !reference.startsWith("file:") || reference.length <= 5) throw new Error("Chat model credential reference is unsupported");
-      const key = reference.slice(5);
-      if (!Object.hasOwn(sourceCredentials, key) || typeof sourceCredentials[key] !== "string") throw new Error("Chat model credential is unavailable");
-      credentials[key] = sourceCredentials[key];
+  const selected: AgentRow[] = [];
+  for (const agent of agents) {
+    const id = String(agent.model_id);
+    try {
+      if (!Object.hasOwn(allModels, id)) throw new Error("Published chat agent model is unavailable");
+      const model = record(allModels[id]);
+      const providerId = model.provider;
+      if (typeof providerId !== "string" || !Object.hasOwn(allProviders, providerId)) throw new Error("Published chat model provider is unavailable");
+      const provider = record(allProviders[providerId]);
+      const reference = provider.credential_ref;
+      let key: string | undefined;
+      if (reference !== undefined && reference !== "") {
+        if (typeof reference !== "string" || !reference.startsWith("file:") || reference.length <= 5) throw new Error("Chat model credential reference is unsupported");
+        key = reference.slice(5);
+        if (!Object.hasOwn(sourceCredentials, key) || typeof sourceCredentials[key] !== "string") throw new Error("Chat model credential is unavailable");
+      }
+      selected.push(agent);
+      catalog[id] = model; providers[providerId] = provider;
+      if (key !== undefined) credentials[key] = sourceCredentials[key];
+    } catch (error) {
+      // Owner-only drafts are callable only after their model is ready. One
+      // incomplete draft must not make other published Agents unavailable.
+      if (agent.pzone_access !== "off") throw error;
     }
-    catalog[id] = model; providers[providerId] = provider;
   }
-  return { models: { schema_version: "flyclaw.runtime.models.v1", providers, catalog, purposes: {} }, credentials };
+  return { agents: selected, models: { schema_version: "flyclaw.runtime.models.v1", providers, catalog, purposes: {} }, credentials };
 }
 
 function project(paths: VoxLoomPaths, sandboxPaths: VoxLoomPaths, userId: string): string {
@@ -82,9 +92,18 @@ function project(paths: VoxLoomPaths, sandboxPaths: VoxLoomPaths, userId: string
   for (const suffix of ["", "-wal", "-shm"]) safePath(`${source.registryDb}${suffix}`, true);
   const sourceDb = new Database(source.registryDb, { readonly: true, create: false });
   let agents: AgentRow[];
-  try { agents = sourceDb.query<AgentRow, []>(`SELECT ${AGENT_COLUMNS.join(",")} FROM agents WHERE enabled=1 AND kind='local' AND pzone_access IN ('private','public') ORDER BY agent_id`).all(); }
+  try {
+    const version = sourceDb.query("SELECT version FROM schema_meta WHERE singleton=1").get() as { version: number } | null;
+    if (version === null) throw new Error("Chat owner registry schema is unavailable");
+    agents = sourceDb.query<AgentRow, []>(`SELECT ${AGENT_COLUMNS.join(",")} FROM agents WHERE enabled=1 AND kind='local' ORDER BY agent_id`).all()
+      .map(agent => version.version < CHAT_ACCESS_SCHEMA_VERSION
+        ? { ...agent, pzone_access: agent.pzone_access === "public" ? "registered" : "off" }
+        : agent);
+  }
   finally { sourceDb.close(); }
-  const { models, credentials } = modelsFor(source, agents);
+  const selected = modelsFor(source, agents);
+  agents = selected.agents;
+  const { models, credentials } = selected;
   // Chat skips provisioning, but needs proof of which selected providers use
   // the platform proxy. Never project channel credentials or other providers.
   for (const file of [PROVISIONS_FILE, PROVISIONS_STATE_FILE]) readJson(join(source.root, file), true);

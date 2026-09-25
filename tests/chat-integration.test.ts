@@ -107,7 +107,12 @@ test("standalone Chat HTTP with OS sandbox disabled routes to an owner worker an
   const privateAgent = worker.registry.createAgent({
     displayName: "Private",
     modelId: "fixture:model",
-    pzoneAccess: "private",
+    pzoneAccess: "off",
+  });
+  const registeredAgent = worker.registry.createAgent({
+    displayName: "Registered",
+    modelId: "fixture:model",
+    pzoneAccess: "registered",
   });
   const hidden = worker.registry.createAgent({
     displayName: "Hidden",
@@ -170,7 +175,10 @@ test("standalone Chat HTTP with OS sandbox disabled routes to an owner worker an
       })
     ).status,
   ).toBe(401);
-  expect((await api("/session", "")).status).toBe(401);
+  const guestSession = await api("/session", "");
+  expect(guestSession.status).toBe(200);
+  const { guestToken } = await guestSession.json() as { guestToken: string };
+  expect(guestToken).toMatch(/^vlg_[A-Za-z0-9_-]{43}$/u);
   expect((await api("/rooms", "")).status).toBe(401);
   const anonymousDirectoryResponse = await api("/agents", "");
   expect(anonymousDirectoryResponse.status).toBe(200);
@@ -180,6 +188,8 @@ test("standalone Chat HTTP with OS sandbox disabled routes to an owner worker an
   expect(anonymousDirectory.agents.map((agent) => agent.agentId)).toEqual([
     published.agentId,
   ]);
+  const guestDirectory = await (await api("/agents", "", undefined, { authorization: `Bearer ${guestToken}` })).json() as { agents: PublishedAgent[] };
+  expect(guestDirectory.agents.map(agent => agent.agentId)).toEqual([published.agentId]);
   expect(
     (
       await api("/agents", "", undefined, {
@@ -191,14 +201,13 @@ test("standalone Chat HTTP with OS sandbox disabled routes to an owner worker an
   const directory = (await (await api("/agents")).json()) as {
     agents: PublishedAgent[];
   };
-  expect(directory.agents.map((a) => a.agentId)).toEqual([published.agentId]);
+  expect(directory.agents.map((a) => a.agentId)).toEqual([published.agentId, registeredAgent.agentId]);
   const ownDirectory = (await (await api("/agents", aliceCookie)).json()) as {
     agents: PublishedAgent[];
   };
   expect(ownDirectory.agents.map((a) => a.agentId).sort()).toEqual(
-    [published.agentId, privateAgent.agentId].sort(),
+    [published.agentId, privateAgent.agentId, registeredAgent.agentId, hidden.agentId].sort(),
   );
-  expect(JSON.stringify(ownDirectory)).not.toContain(hidden.agentId);
   const tokenResponse = await request(
     origin,
     "/api/auth/v1/tokens",
@@ -216,6 +225,21 @@ test("standalone Chat HTTP with OS sandbox disabled routes to an owner worker an
       })
     ).status,
   ).toBe(200);
+  const tokenDirectory = await (await api("/agents", "", undefined, { authorization: `Bearer ${token.token}` })).json() as { agents: PublishedAgent[] };
+  expect(tokenDirectory.agents.map(agent => agent.agentId)).toEqual([published.agentId, registeredAgent.agentId]);
+  const aliceTokenResponse = await request(origin, "/api/auth/v1/tokens", aliceCookie, {});
+  expect(aliceTokenResponse.status).toBe(201);
+  const aliceToken = await aliceTokenResponse.json() as { token: string };
+  const ownerTokenDirectory = await (await api("/agents", "", undefined, { authorization: `Bearer ${aliceToken.token}` })).json() as { agents: PublishedAgent[] };
+  expect(ownerTokenDirectory.agents.map(agent => agent.agentId).sort()).toEqual(
+    [published.agentId, privateAgent.agentId, registeredAgent.agentId, hidden.agentId].sort(),
+  );
+  const directRef = (agentId: string) => ({ agentRef: { ownerAccountId: alice.user.userId, agentId } });
+  expect((await api("/rooms/direct", bobCookie, directRef(registeredAgent.agentId))).status).toBe(200);
+  expect((await api("/rooms/direct", "", directRef(registeredAgent.agentId), { authorization: `Bearer ${guestToken}` })).status).toBe(403);
+  expect((await api("/rooms/direct", bobCookie, directRef(privateAgent.agentId))).status).toBe(403);
+  expect((await api("/rooms/direct", aliceCookie, directRef(privateAgent.agentId))).status).toBe(200);
+  expect((await api("/rooms/group", bobCookie, { title: "Registered group", members: [`agent:${alice.user.userId}:${registeredAgent.agentId}`] })).status).toBe(201);
   const open = async (cookie: string) =>
     (
       (await (
@@ -293,6 +317,24 @@ test("standalone Chat HTTP with OS sandbox disabled routes to an owner worker an
   expect(runtime.calls[0]!.message.split("Hello standalone")).toHaveLength(2);
   expect(runtime.calls[0]!.instructions.join("\n")).not.toContain("Hello standalone");
   expect(new Set(selected)).toEqual(new Set([alice.user.userId]));
+  const guestHeaders = { authorization: `Bearer ${guestToken}` };
+  const guestOpen = await api("/rooms/direct", "", directRef(published.agentId), guestHeaders);
+  expect(guestOpen.status).toBe(200);
+  const guestRoom = (await guestOpen.json() as { room: ChatRoom }).room;
+  runtime.runResultText = "answer:Hello guest";
+  const guestSend = await api(`/rooms/${guestRoom.id}/messages`, "", { body: "Hello guest" },
+    { ...guestHeaders, "idempotency-key": "guest-message" });
+  expect(guestSend.status).toBe(201);
+  let guestHistory: ChatMessage[] = [];
+  for (let i = 0; i < 40; i++) {
+    await dispatcher.tick();
+    guestHistory = (await (await api(`/rooms/${guestRoom.id}/messages`, "", undefined, guestHeaders)).json() as { messages: ChatMessage[] }).messages;
+    if (guestHistory.some(message => message.body === "answer:Hello guest" && message.state === "published")) break;
+    await Bun.sleep(50);
+  }
+  expect(guestHistory.some(message => message.body === "answer:Hello guest" && message.state === "published")).toBe(true);
+  expect(runtime.calls).toHaveLength(2);
+  expect((await api(`/rooms/${guestRoom.id}/messages`, bobCookie)).status).toBe(404);
   const updated = worker.registry.updateAgent(
     published.agentId,
     published.revision,

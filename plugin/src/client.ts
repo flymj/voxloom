@@ -47,7 +47,7 @@ export interface ChatAgent {
   ownerDisplayName: string;
   ownerUsername?: string;
   online: boolean;
-  pzoneAccess: "private" | "public";
+  pzoneAccess: "off" | "registered" | "public";
 }
 
 export interface ChatRoom {

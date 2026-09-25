@@ -112,7 +112,7 @@ test("new admission rejects private foreign callers, stale revisions, disabled a
     { ...run, author: { ...run.author, kind: "agent" } }, { ...run, body: " " },
     { ...run, agentRevision: run.agentRevision + 1 }, { ...run, arbitrary: true },
   ]) expect((await f.adapter.handle(request("", invalid)))?.status).toBeGreaterThanOrEqual(400);
-  const privateAgent = f.registry.updateAgent(f.agent.agentId, f.agent.revision, { pzoneAccess: "private" });
+  const privateAgent = f.registry.updateAgent(f.agent.agentId, f.agent.revision, { pzoneAccess: "off" });
   expect((await f.adapter.handle(request("", { ...run, agentRevision: privateAgent.revision })))?.status).toBe(403);
   await submit(f.adapter, { ...run, agentRevision: privateAgent.revision, author: { ...run.author, id: "human:owner-account" } });
   const disabled = f.registry.setAgentEnabled(privateAgent.agentId, false, privateAgent.revision);

@@ -48,7 +48,7 @@ import {
   type WorkspacePoolCreate,
 } from "../automation/model.ts";
 
-export const REGISTRY_SCHEMA_VERSION = 40;
+export const REGISTRY_SCHEMA_VERSION = 41;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const SCHEMA = `
 ${ACCOUNT_SCHEMA}
@@ -59,7 +59,7 @@ CREATE TABLE IF NOT EXISTS schema_meta(
 CREATE TABLE IF NOT EXISTS agents(
   agent_id TEXT PRIMARY KEY,
   display_name TEXT NOT NULL,
-  pzone_access TEXT NOT NULL DEFAULT 'off' CHECK(pzone_access IN ('off','private','public')),
+  pzone_access TEXT NOT NULL DEFAULT 'off' CHECK(pzone_access IN ('off','registered','public')),
   instructions TEXT NOT NULL,
   model_id TEXT NOT NULL,
   capability_packs TEXT NOT NULL,
@@ -83,7 +83,7 @@ CREATE TABLE IF NOT EXISTS agent_revisions(
   agent_id TEXT NOT NULL,
   revision INTEGER NOT NULL,
   display_name TEXT NOT NULL,
-  pzone_access TEXT NOT NULL DEFAULT 'off' CHECK(pzone_access IN ('off','private','public')),
+  pzone_access TEXT NOT NULL DEFAULT 'off' CHECK(pzone_access IN ('off','registered','public')),
   instructions TEXT NOT NULL,
   model_id TEXT NOT NULL,
   capability_packs TEXT NOT NULL,
@@ -2348,6 +2348,90 @@ export class Registry {
           // The schema declaration above creates the additive durable host-Skill
           // operation journal before migrations are evaluated.
           current = 40;
+        }
+        if (current === 40) {
+          // Old "private" was owner-only and old "public" still required a
+          // signed-in account. Preserve those grants when introducing an
+          // explicitly anonymous "public" option. Rebuild CHECK constraints
+          // and both current/historical rows within this migration transaction.
+          db.exec(`
+            CREATE TABLE agents_v41(
+              agent_id TEXT PRIMARY KEY,
+              display_name TEXT NOT NULL,
+              pzone_access TEXT NOT NULL DEFAULT 'off' CHECK(pzone_access IN ('off','registered','public')),
+              instructions TEXT NOT NULL,
+              model_id TEXT NOT NULL,
+              capability_packs TEXT NOT NULL,
+              coding_execution_mode TEXT NOT NULL DEFAULT 'background',
+              limits_json TEXT NOT NULL DEFAULT '{"maxConcurrentTasks":null,"maxChildAgentsPerTask":null,"maxTaskRuntimeSeconds":null,"maxChildRuntimeSeconds":null,"maxToolCallsPerTask":null}',
+              knowloom_kb TEXT,
+              knowloom_kbs TEXT NOT NULL DEFAULT '[]',
+              dream_time TEXT,
+              kind TEXT NOT NULL DEFAULT 'local',
+              qca_agent_id TEXT NOT NULL DEFAULT '',
+              qca_environment_id TEXT NOT NULL DEFAULT '',
+              disclose_knowledge_sources INTEGER NOT NULL DEFAULT 0,
+              disclose_code_paths INTEGER NOT NULL DEFAULT 0,
+              skills_json TEXT NOT NULL DEFAULT '[]',
+              enabled INTEGER NOT NULL,
+              revision INTEGER NOT NULL,
+              created_at INTEGER NOT NULL,
+              updated_at INTEGER NOT NULL
+            );
+            INSERT INTO agents_v41(
+              agent_id,display_name,pzone_access,instructions,model_id,capability_packs,
+              coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,
+              kind,qca_agent_id,qca_environment_id,disclose_knowledge_sources,
+              disclose_code_paths,skills_json,enabled,revision,created_at,updated_at
+            )
+            SELECT agent_id,display_name,
+              CASE pzone_access WHEN 'private' THEN 'off' WHEN 'public' THEN 'registered' ELSE pzone_access END,
+              instructions,model_id,capability_packs,coding_execution_mode,limits_json,
+              knowloom_kb,knowloom_kbs,dream_time,kind,qca_agent_id,qca_environment_id,
+              disclose_knowledge_sources,disclose_code_paths,skills_json,enabled,revision,
+              created_at,updated_at FROM agents;
+            DROP TABLE agents;
+            ALTER TABLE agents_v41 RENAME TO agents;
+
+            CREATE TABLE agent_revisions_v41(
+              agent_id TEXT NOT NULL,
+              revision INTEGER NOT NULL,
+              display_name TEXT NOT NULL,
+              pzone_access TEXT NOT NULL DEFAULT 'off' CHECK(pzone_access IN ('off','registered','public')),
+              instructions TEXT NOT NULL,
+              model_id TEXT NOT NULL,
+              capability_packs TEXT NOT NULL,
+              coding_execution_mode TEXT NOT NULL DEFAULT 'background',
+              limits_json TEXT NOT NULL,
+              knowloom_kb TEXT,
+              knowloom_kbs TEXT NOT NULL DEFAULT '[]',
+              dream_time TEXT,
+              kind TEXT NOT NULL DEFAULT 'local',
+              qca_agent_id TEXT NOT NULL DEFAULT '',
+              qca_environment_id TEXT NOT NULL DEFAULT '',
+              disclose_knowledge_sources INTEGER NOT NULL DEFAULT 0,
+              disclose_code_paths INTEGER NOT NULL DEFAULT 0,
+              skills_json TEXT NOT NULL DEFAULT '[]',
+              enabled INTEGER NOT NULL,
+              created_at INTEGER NOT NULL,
+              PRIMARY KEY(agent_id, revision)
+            );
+            INSERT INTO agent_revisions_v41(
+              agent_id,revision,display_name,pzone_access,instructions,model_id,
+              capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,
+              dream_time,kind,qca_agent_id,qca_environment_id,disclose_knowledge_sources,
+              disclose_code_paths,skills_json,enabled,created_at
+            )
+            SELECT agent_id,revision,display_name,
+              CASE pzone_access WHEN 'private' THEN 'off' WHEN 'public' THEN 'registered' ELSE pzone_access END,
+              instructions,model_id,capability_packs,coding_execution_mode,limits_json,
+              knowloom_kb,knowloom_kbs,dream_time,kind,qca_agent_id,qca_environment_id,
+              disclose_knowledge_sources,disclose_code_paths,skills_json,enabled,created_at
+            FROM agent_revisions;
+            DROP TABLE agent_revisions;
+            ALTER TABLE agent_revisions_v41 RENAME TO agent_revisions;
+          `);
+          current = 41;
         }
         if (current !== version.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);

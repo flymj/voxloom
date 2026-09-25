@@ -4,7 +4,9 @@ import { join } from "node:path";
 import type { AccountStore } from "../accounts/store.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
 import {
+  CHAT_ACCESS_SCHEMA_VERSION,
   agentActorId,
+  isGuestUserId,
   type AgentRef,
   type ChatDirectory,
   type PublishedAgent,
@@ -13,7 +15,7 @@ import {
 interface AgentRow {
   agent_id: string;
   display_name: string;
-  pzone_access: "off" | "private" | "public";
+  pzone_access: "off" | "registered" | "public";
   revision: number;
   enabled: number;
   kind: string;
@@ -42,11 +44,18 @@ export class TenantAgentDirectory implements ChatDirectory {
         }
       }
       db = new Database(file, { readonly: true, create: false });
-      return db
+      const version = db.query("SELECT version FROM schema_meta WHERE singleton=1").get() as { version: number } | null;
+      if (version === null) return [];
+      return (db
         .query(
-          "SELECT agent_id,display_name,pzone_access,revision,enabled,kind FROM agents WHERE enabled=1 AND kind='local' AND pzone_access!='off'",
+          "SELECT agent_id,display_name,pzone_access,revision,enabled,kind FROM agents WHERE enabled=1 AND kind='local'",
         )
-        .all() as AgentRow[];
+        .all() as AgentRow[]).flatMap(row => {
+          const access = version.version < CHAT_ACCESS_SCHEMA_VERSION
+            ? row.pzone_access === "public" ? "registered" : "off"
+            : row.pzone_access;
+          return ["off", "registered", "public"].includes(access) ? [{ ...row, pzone_access: access as AgentRow["pzone_access"] }] : [];
+        });
     } catch {
       return [];
     } finally {
@@ -54,14 +63,15 @@ export class TenantAgentDirectory implements ChatDirectory {
     }
   }
   list(userId: string | null): PublishedAgent[] {
-    if (userId !== null && this.accounts.getUser(userId)?.enabled !== true) return [];
+    const guest = userId === null || isGuestUserId(userId);
+    if (!guest && this.accounts.getUser(userId)?.enabled !== true) return [];
     const result: PublishedAgent[] = [];
     for (const owner of this.accounts.listUsers()) {
       if (!owner.enabled) continue;
       for (const row of this.#read(owner.userId)) {
         if (
-          row.pzone_access === "off" ||
-          (row.pzone_access === "private" && owner.userId !== userId)
+          (row.pzone_access === "off" && owner.userId !== userId) ||
+          (row.pzone_access === "registered" && guest)
         )
           continue;
         const ref = { ownerAccountId: owner.userId, agentId: row.agent_id },
@@ -83,7 +93,8 @@ export class TenantAgentDirectory implements ChatDirectory {
     return result;
   }
   get(userId: string, ref: AgentRef): PublishedAgent | null {
-    if (this.accounts.getUser(userId)?.enabled !== true) return null;
+    const guest = isGuestUserId(userId);
+    if (!guest && this.accounts.getUser(userId)?.enabled !== true) return null;
     const owner = this.accounts.getUser(ref.ownerAccountId);
     if (owner?.enabled !== true) return null;
     const row = this.#read(ref.ownerAccountId).find(
@@ -91,8 +102,8 @@ export class TenantAgentDirectory implements ChatDirectory {
     );
     if (
       row === undefined ||
-      row.pzone_access === "off" ||
-      (row.pzone_access === "private" && ref.ownerAccountId !== userId)
+      (row.pzone_access === "off" && ref.ownerAccountId !== userId) ||
+      (row.pzone_access === "registered" && guest)
     )
       return null;
     const id = agentActorId(ref);

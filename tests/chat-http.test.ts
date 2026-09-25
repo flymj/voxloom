@@ -143,6 +143,65 @@ test("Chat HTTP requires human authentication and returns room-scoped Agent sele
   ).toBe(403);
   expect((await f.request(`/rooms/${room.id}/messages`)).status).toBe(200);
 });
+
+test("anonymous public chat issues isolated guest credentials and enforces room scope", async () => {
+  const f = await fixture();
+  const anonymous = (path: string, body?: unknown, token?: string, extra: Record<string, string> = {}) =>
+    f.server.handle(new Request(`http://chat.test/api/chat/v1${path}`, {
+      method: body === undefined ? "GET" : "POST",
+      headers: {
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+        ...(body === undefined ? {} : { "content-type": "application/json" }),
+        ...extra,
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    })).then(response => response!);
+  const firstSessionResponse = await anonymous("/session");
+  expect(firstSessionResponse.status).toBe(200);
+  const firstSession = await firstSessionResponse.json() as {
+    guestToken: string;
+    user: { userId: string };
+    capabilities: { replyCorrelation: boolean; groupRooms: boolean };
+  };
+  expect(firstSession.guestToken).toMatch(/^vlg_[A-Za-z0-9_-]{43}$/u);
+  expect(firstSession.user.userId).toStartWith("guest_");
+  expect(firstSession.capabilities.replyCorrelation).toBe(true);
+  expect(firstSession.capabilities.groupRooms).toBe(false);
+  const resumedSession = await (await anonymous("/session", undefined, firstSession.guestToken)).json() as typeof firstSession;
+  expect(resumedSession.user.userId).toBe(firstSession.user.userId);
+  expect(resumedSession.guestToken).toBe(firstSession.guestToken);
+  expect((await anonymous("/session", undefined, "vlg_invalid")).status).toBe(401);
+  expect((await anonymous("/session", undefined, undefined, { "sec-fetch-site": "cross-site" })).status).toBe(403);
+  const secondSession = await (await anonymous("/session")).json() as typeof firstSession;
+  expect(secondSession.guestToken).not.toBe(firstSession.guestToken);
+  expect(secondSession.user.userId).not.toBe(firstSession.user.userId);
+  const direct = { agentRef: { ownerAccountId: f.agent.ownerAccountId, agentId: f.agent.agentId } };
+  const open = await anonymous("/rooms/direct", direct, firstSession.guestToken);
+  expect(open.status).toBe(200);
+  const { room } = await open.json() as { room: { id: string } };
+  expect((await anonymous(`/rooms/${room.id}/messages`, undefined, secondSession.guestToken)).status).toBe(404);
+  expect((await anonymous(`/rooms/${room.id}/messages`, undefined, "vlg_invalid")).status).toBe(401);
+  const sent = await anonymous(`/rooms/${room.id}/messages`, { body: "Hello public" }, firstSession.guestToken, { "idempotency-key": "guest-one" });
+  expect(sent.status).toBe(201);
+  expect((await anonymous(`/rooms/${room.id}/messages`, { body: "Hello public" }, firstSession.guestToken, { "idempotency-key": "guest-one" })).status).toBe(200);
+  expect((await anonymous(`/rooms/${room.id}/messages`, undefined, firstSession.guestToken)).status).toBe(200);
+  const sentMessage = await sent.json() as { message: { id: string } };
+  expect((await anonymous(`/rooms/${room.id}/messages`, { body: "Second public" }, firstSession.guestToken, { "idempotency-key": "guest-two" })).status).toBe(201);
+  expect((await anonymous(`/rooms/${room.id}/messages`, { body: "Third public" }, firstSession.guestToken, { "idempotency-key": "guest-three" })).status).toBe(429);
+  expect((await anonymous(`/rooms/${room.id}/messages/${sentMessage.message.id}/cancel`, {}, secondSession.guestToken)).status).toBe(404);
+  expect((await anonymous(`/rooms/${room.id}/messages/${sentMessage.message.id}/cancel`, {}, firstSession.guestToken)).status).toBe(200);
+  expect((await anonymous(`/rooms/${room.id}/messages`, { body: "Third public" }, firstSession.guestToken, { "idempotency-key": "guest-three" })).status).toBe(201);
+  const abort = new AbortController();
+  const live = await f.server.handle(new Request("http://chat.test/api/chat/v1/live", {
+    headers: { authorization: `Bearer ${firstSession.guestToken}` }, signal: abort.signal,
+  }));
+  expect(live?.status).toBe(200);
+  abort.abort();
+  await live?.body?.cancel().catch(() => {});
+  expect((await anonymous("/rooms/group", { title: "No", members: [] }, firstSession.guestToken)).status).toBe(403);
+  f.agent.pzoneAccess = "registered";
+  expect((await anonymous("/rooms/direct", direct, secondSession.guestToken)).status).toBe(403);
+});
 test("Chat HTTP forbids author injection, unknown creation routes and other-origin writes", async () => {
   const f = await fixture();
   expect(
@@ -314,10 +373,10 @@ test("group HTTP creates shared human rooms and wakes only mentioned Agents", as
   expect(history.messages).toHaveLength(2);
 });
 
-test("groups reject private or unknown Agents and missing humans without changing membership", async () => {
+test("groups reject unpublished or unknown Agents and missing humans without changing membership", async () => {
   const f = await fixture();
-  f.agent.pzoneAccess = "private";
-  expect((await f.request("/rooms/group", { title: "Private", members: [f.agent.id] })).status).toBe(403);
+  f.agent.pzoneAccess = "off";
+  expect((await f.request("/rooms/group", { title: "Unpublished", members: [f.agent.id] })).status).toBe(403);
   expect(f.store.rooms(f.b.user.userId)).toHaveLength(0);
   expect((await f.request("/rooms/group", { title: "Missing", members: ["nobody"] })).status).toBe(404);
   const response = await f.request("/rooms/group", { title: "Humans", members: [] });

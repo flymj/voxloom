@@ -41,11 +41,11 @@ test("groups share authored history, assign stable mention handles and restrict 
   expect(() => store.removeMember("bob", room.id, "human:bob")).toThrow("room_owner_required");
 });
 
-test("group publication rejects private agents without changing private direct rooms", () => {
-  const store = fixture(), privateAgent = { ...agent(), pzoneAccess: "private" as const };
-  expect(() => store.createGroup(alice, { title: "Private leak", humans: [bob], agents: [privateAgent] })).toThrow("public_agent_required");
+test("group publication rejects owner-only agents without changing direct rooms", () => {
+  const store = fixture(), privateAgent = { ...agent(), pzoneAccess: "off" as const };
+  expect(() => store.createGroup(alice, { title: "Private leak", humans: [bob], agents: [privateAgent] })).toThrow("published_agent_required");
   const room = store.createGroup(alice, { title: "Group", humans: [], agents: [] });
-  expect(() => store.addMembers("alice", room.id, { agents: [privateAgent] })).toThrow("public_agent_required");
+  expect(() => store.addMembers("alice", room.id, { agents: [privateAgent] })).toThrow("published_agent_required");
   const direct = store.openDirect(alice, privateAgent);
   store.admit(alice, direct.id, "private", "one", privateAgent);
   expect(() => store.addMembers("alice", direct.id, { humans: [bob] })).toThrow("group_room_required");

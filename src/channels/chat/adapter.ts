@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { AccountHttpError, accountFailure, accountJson, readAccountJson } from "../../accounts/http.ts";
-import { runtimeConversationId, type WorkerChatOutput } from "../../chat/model.ts";
+import { isGuestUserId, runtimeConversationId, type WorkerChatOutput } from "../../chat/model.ts";
 import { chatRunSchema, chatTransportEventId, type AdmittedChatRun } from "./run-context.ts";
 import { CodingTaskService } from "../../coding/task-service.ts";
 import type { ChannelConnection, ChannelEvent, OutboundMessage } from "../../domain.ts";
@@ -306,9 +306,10 @@ export class ChatAdapter implements ChannelAdapter {
     this.#assertOwner(run);
     const agent = this.options.registry.getAgent(run.agentId);
     const initiatorUserId = run.initiatorUserId ?? run.author.id.slice("human:".length);
-    if (agent === null || !agent.enabled || !canFrontConversation(agent) || agent.pzoneAccess === "off" ||
-      agent.revision !== run.agentRevision || (run.roomKind === "group" && agent.pzoneAccess !== "public") ||
-      (agent.pzoneAccess === "private" && initiatorUserId !== run.ownerAccountId)) {
+    if (agent === null || !agent.enabled || !canFrontConversation(agent) ||
+      agent.revision !== run.agentRevision || (run.roomKind === "group" && agent.pzoneAccess === "off") ||
+      (agent.pzoneAccess === "off" && initiatorUserId !== run.ownerAccountId) ||
+      (agent.pzoneAccess === "registered" && isGuestUserId(initiatorUserId))) {
       throw new AccountHttpError(403, "chat_agent_unavailable", "The Agent is no longer available for this chat.");
     }
   }

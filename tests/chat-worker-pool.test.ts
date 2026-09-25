@@ -29,7 +29,8 @@ function fixture(notifyReady = true) {
     pzoneAccess: "public",
     skills: [{ name: "visitor-guide", digest: "a".repeat(64) }],
   });
-  owner.createAgent({ displayName: "Never published", instructions: "Owner private instructions", modelId: "private:model" });
+  const disabled = owner.createAgent({ displayName: "Disabled", instructions: "Owner private instructions", modelId: "private:model" });
+  owner.setAgentEnabled(disabled.agentId, false, disabled.revision);
   owner.chatDatabase().exec("CREATE TABLE owner_private_history(secret TEXT)");
   owner.chatDatabase().query("INSERT INTO owner_private_history VALUES(?)").run("private owner history");
   mkdirSync(layout.paths.runtimeDataDir, { recursive: true });
@@ -65,7 +66,7 @@ function fixture(notifyReady = true) {
   return { paths, layout, owner, agent, models, accounts, userId, pool, starts, destination, command };
 }
 
-test("chat workers use separate sandbox data and project only published agents and selected model credentials", async () => {
+test("chat workers use separate sandbox data and project only enabled local agents and selected model credentials", async () => {
   const f = fixture();
   const [first, replay] = await Promise.all([f.pool.ensure(f.userId), f.pool.ensure(f.userId)]);
   expect(first).toEqual(replay); expect(f.starts).toHaveLength(1);
@@ -90,7 +91,7 @@ test("chat workers use separate sandbox data and project only published agents a
   expect(statSync(join(f.destination.runtimeDataDir, "runtime-credentials.json")).mode & 0o777).toBe(0o600);
 });
 
-test("publication refresh updates exact revisions without deleting worker history or copying unpublished agents", async () => {
+test("access refresh keeps owner-only agents callable and does not delete worker history", async () => {
   const f = fixture(); await f.pool.ensure(f.userId);
   const projected = Registry.open(f.destination.registryDb);
   try {
@@ -99,11 +100,35 @@ test("publication refresh updates exact revisions without deleting worker histor
     const revised = f.owner.updateAgent(f.agent.agentId, f.agent.revision, { instructions: "New instructions" });
     await f.pool.ensure(f.userId);
     expect(projected.getAgent(f.agent.agentId)).toEqual(revised);
-    f.owner.updateAgent(revised.agentId, revised.revision, { pzoneAccess: "off" });
+    const ownerOnly = f.owner.updateAgent(revised.agentId, revised.revision, { pzoneAccess: "off" });
+    await f.pool.ensure(f.userId);
+    expect(projected.getAgent(revised.agentId)).toMatchObject({ enabled: true, pzoneAccess: "off" });
+    f.owner.setAgentEnabled(ownerOnly.agentId, false, ownerOnly.revision);
     await f.pool.ensure(f.userId);
     expect(projected.getAgent(revised.agentId)).toMatchObject({ enabled: false, pzoneAccess: "off" });
     expect(projected.chatDatabase().query("SELECT * FROM visitor_history").all()).toEqual([{ body: "visitor private message" }]);
     expect(f.owner.chatDatabase().query("SELECT name FROM sqlite_master WHERE name='visitor_history'").get()).toBeNull();
+  } finally { projected.close(); }
+});
+
+test("worker projection keeps pre-migration v40 public agents registered-only", async () => {
+  const f = fixture();
+  f.owner.chatDatabase().query("UPDATE schema_meta SET version=40 WHERE singleton=1").run();
+  await f.pool.ensure(f.userId);
+  const projected = Registry.open(f.destination.registryDb);
+  try {
+    expect(projected.getAgent(f.agent.agentId)?.pzoneAccess).toBe("registered");
+  } finally { projected.close(); }
+});
+
+test("an incomplete owner-only draft does not block a configured published agent", async () => {
+  const f = fixture();
+  const draft = f.owner.createAgent({ displayName: "Draft", modelId: "missing:model" });
+  await f.pool.ensure(f.userId);
+  const projected = Registry.open(f.destination.registryDb);
+  try {
+    expect(projected.getAgent(f.agent.agentId)?.enabled).toBe(true);
+    expect(projected.getAgent(draft.agentId)).toBeNull();
   } finally { projected.close(); }
 });
 

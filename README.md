@@ -101,9 +101,14 @@ instead of staying on “正在思考”.
 
 ## Terminal chat and shared rooms
 
-`pzone-chat` can use VoxLoom accounts and published Agents without a PZone server
-or webpage. In the VoxLoom Agent form, choose **off**, **private** (your account),
-or **public** (all signed-in accounts). The default is off.
+`pzone-chat` can use VoxLoom accounts and Agents without a PZone server or
+webpage. In the VoxLoom Agent form, choose **off** (unpublished; only the owner
+can chat), **registered** (any signed-in VoxLoom account or valid user token),
+or **public** (anyone, without supplying a user token). The default is off.
+A user token sees that owner's off Agents plus registered and public Agents;
+without one, the directory shows only public Agents. Existing private Agents
+migrate to off and existing public Agents to registered, so anonymous access
+requires an explicit new choice.
 
 ```bash
 voxloom --data-dir /path/to/voxloom-data serve --workbench-port 8141
@@ -112,8 +117,8 @@ pzone-chat --backend voxloom --server http://127.0.0.1:8141
 
 Register with an invitation code inside the terminal, sign in with your account
 password, or paste a 14-day chat-only user token. Agent owners do not automatically
-become members of their visitors' Rooms. Create group Rooms with humans and public
-Agents, and mention Agents to speak. Agents can mention each other; every invocation
+become members of their visitors' Rooms. Create group Rooms with humans and
+registered or public Agents, and mention Agents to speak. Agents can mention each other; every invocation
 receives the same complete published Room history through its trigger. Automatic
 reply chains are bounded and can be stopped by any member. Execution remains
 tool-free; replies arrive through SSE once model completion finishes.

@@ -1,10 +1,11 @@
 import type { Database } from "bun:sqlite";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type { AccountUser } from "../accounts/store.ts";
 import {
   agentActorId,
   ChatError,
   humanActor,
+  isGuestUserId,
   type AgentRef,
   type ChatActor,
   type ChatEvent,
@@ -18,6 +19,9 @@ import {
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS chat_actors(id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS chat_guest_sessions(token_digest TEXT PRIMARY KEY, guest_id TEXT NOT NULL UNIQUE,
+ expires_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS chat_guest_sessions_expiry ON chat_guest_sessions(expires_at);
 CREATE TABLE IF NOT EXISTS chat_rooms(id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('direct','group')),
  direct_key TEXT UNIQUE, title TEXT, created_at INTEGER NOT NULL, owner_actor_id TEXT, next_agent_alias INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS chat_members(room_id TEXT NOT NULL, actor_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
@@ -107,6 +111,28 @@ export class ChatStore {
     db.exec(SCHEMA);
     this.#migrate();
   }
+  static #guestUser(guestId: string): AccountUser {
+    return { userId: guestId, username: "guest", displayName: "Guest", enabled: true };
+  }
+  issueGuest(): { token: string; user: AccountUser; expiresAt: number } {
+    const now = Date.now(), expiresAt = now + 60 * 60_000;
+    const token = `vlg_${randomBytes(32).toString("base64url")}`;
+    const guestId = `guest_${randomUUID()}`;
+    this.db.transaction(() => {
+      this.db.query("DELETE FROM chat_guest_sessions WHERE expires_at<=?").run(now);
+      const count = this.db.query("SELECT COUNT(*) AS count FROM chat_guest_sessions").get() as { count: number };
+      if (count.count >= 10_000) throw new ChatError(429, "guest_capacity_reached");
+      this.db.query("INSERT INTO chat_guest_sessions(token_digest,guest_id,expires_at) VALUES(?,?,?)")
+        .run(createHash("sha256").update(token).digest("hex"), guestId, expiresAt);
+    }).immediate();
+    return { token, user: ChatStore.#guestUser(guestId), expiresAt };
+  }
+  guestUser(token: string): AccountUser | null {
+    if (!/^vlg_[A-Za-z0-9_-]{43}$/u.test(token)) return null;
+    const row = this.db.query("SELECT guest_id FROM chat_guest_sessions WHERE token_digest=? AND expires_at>?")
+      .get(createHash("sha256").update(token).digest("hex"), Date.now()) as { guest_id: string } | null;
+    return row !== null && isGuestUserId(row.guest_id) ? ChatStore.#guestUser(row.guest_id) : null;
+  }
   #migrate(): void {
     this.db.transaction(() => {
       const columns = (table: string) => (this.db.query(`PRAGMA table_info(${table})`).all() as { name: string }[]).map(row => row.name);
@@ -131,6 +157,7 @@ export class ChatStore {
       this.db.exec(`UPDATE chat_rooms SET owner_actor_id=(SELECT actor_id FROM chat_members WHERE room_id=chat_rooms.id AND actor_id LIKE 'human:%' ORDER BY ordinal LIMIT 1)
         WHERE owner_actor_id IS NULL;
         CREATE INDEX IF NOT EXISTS chat_runs_chain ON chat_runs(chain_id);
+        CREATE INDEX IF NOT EXISTS chat_runs_active_initiator ON chat_runs(status,initiator_user_id);
         CREATE INDEX IF NOT EXISTS chat_chains_room ON chat_chains(room_id);
         INSERT OR IGNORE INTO chat_publications(message_id)
           SELECT m.id FROM chat_messages m WHERE m.state='published'
@@ -219,7 +246,7 @@ export class ChatStore {
       actors.push(humanActor(user));
     }
     for (const agent of input.agents ?? []) {
-      if (agent.pzoneAccess !== "public") throw new ChatError(403, "public_agent_required");
+      if (agent.pzoneAccess === "off") throw new ChatError(403, "published_agent_required");
       actors.push(this.#agentActor(agent));
     }
     const unique = [...new Map(actors.map(actor => [actor.id, actor])).values()];
@@ -346,8 +373,16 @@ export class ChatStore {
       for (const agent of agents) {
         this.#agentActor(agent);
         if (!this.isActorMember(agent.id, roomId)) throw new ChatError(403, "agent_unavailable");
-        if (room.kind === "group" && agent.pzoneAccess !== "public") throw new ChatError(403, "public_agent_required");
-        if (agent.pzoneAccess === "private" && agent.ownerAccountId !== user.userId) throw new ChatError(403, "agent_unavailable");
+        if (room.kind === "group" && agent.pzoneAccess === "off") throw new ChatError(403, "published_agent_required");
+        if (agent.pzoneAccess === "off" && agent.ownerAccountId !== user.userId) throw new ChatError(403, "agent_unavailable");
+        if (agent.pzoneAccess === "registered" && isGuestUserId(user.userId)) throw new ChatError(403, "agent_unavailable");
+      }
+      if (isGuestUserId(user.userId) && agents.length > 0) {
+        const active = this.db.query(`SELECT COUNT(*) AS total,
+          COALESCE(SUM(CASE WHEN initiator_user_id=? THEN 1 ELSE 0 END),0) AS own
+          FROM chat_runs WHERE status IN ('queued','running') AND initiator_user_id GLOB 'guest_*'`)
+          .get(user.userId) as { total: number; own: number };
+        if (active.own >= 2 || active.total >= 32) throw new ChatError(429, "guest_busy");
       }
       const author = humanActor(user), id = crypto.randomUUID(), now = Date.now();
       this.#actor(author);
@@ -400,7 +435,7 @@ export class ChatStore {
       this.db.query("UPDATE chat_messages SET relay_routed=1 WHERE id=?").run(messageId);
       if (sourceRun?.roomKind !== "group" || sourceRun.chainId === undefined || sourceRun.initiatorUserId === undefined || !this.runAllowed(sourceRun)) return [];
       const agents = [...new Map(targets.map(agent => [agent.id, agent])).values()].filter(agent =>
-        agent.id !== row.actor_id && agent.id === agentActorId(agent) && agent.online && agent.pzoneAccess === "public" && this.isActorMember(agent.id, row.room_id));
+        agent.id !== row.actor_id && agent.id === agentActorId(agent) && agent.online && agent.pzoneAccess !== "off" && this.isActorMember(agent.id, row.room_id));
       const counts = this.db.query("SELECT owner_id,agent_id,count(*) AS count FROM chat_runs WHERE chain_id=? GROUP BY owner_id,agent_id").all(sourceRun.chainId) as { owner_id: string; agent_id: string; count: number }[];
       let remaining = 12 - counts.reduce((total, count) => total + count.count, 0);
       const selected = agents.filter(agent => {

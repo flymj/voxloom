@@ -46,7 +46,7 @@ export class ChatCoordinator {
     if (userId === null || !this.store.runAllowed(run)) return false;
     const agent = this.directory.get(userId, run);
     return agent !== null && agent.revision === run.agentRevision &&
-      (run.roomKind !== "group" || agent.pzoneAccess === "public");
+      (run.roomKind !== "group" || agent.pzoneAccess !== "off");
   }
   #routeRelays(): void {
     for (const { message, run } of this.store.pendingRelays()) {
@@ -57,7 +57,7 @@ export class ChatCoordinator {
         mentionedAgents(message.body, run.context?.members ?? this.store.roomMembers(run.roomId)).flatMap(actor => {
           if (!this.store.isActorMember(actor.id, run.roomId) || actor.ownerAccountId === undefined || actor.agentId === undefined) return [];
           const agent = this.directory.get(run.initiatorUserId!, { ownerAccountId: actor.ownerAccountId, agentId: actor.agentId });
-          return agent !== null && agent.pzoneAccess === "public" ? [agent] : [];
+          return agent !== null && agent.pzoneAccess !== "off" ? [agent] : [];
         })
         : [];
       // Routing and its idempotency marker commit together, including empty/revoked targets.

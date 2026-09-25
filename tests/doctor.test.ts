@@ -25,7 +25,7 @@ import {
 import { IntakeDecisionCommandService } from "../src/intake/intake-events.ts";
 import { CodingTaskService } from "../src/coding/task-service.ts";
 import { CredentialStore } from "../src/secrets/credential-store.ts";
-import { Registry } from "../src/storage/registry.ts";
+import { Registry, REGISTRY_SCHEMA_VERSION } from "../src/storage/registry.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
 
 const roots: string[] = [];
@@ -883,7 +883,7 @@ test("coding task diagnostics report schema and stranded ids without task conten
 
     const result = inspectCodingTaskDiagnostics(value.paths, value.registry);
     expect(result.diagnostics).toMatchObject({
-      registrySchemaVersion: 40,
+      registrySchemaVersion: REGISTRY_SCHEMA_VERSION,
       workspaceSchemaVersions: [18],
       schedulesWithoutTasks: { count: 1, ids: ["orphan-global-task"] },
       tasksWithoutSchedules: {
