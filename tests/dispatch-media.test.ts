@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 
 import { Dispatcher } from "../src/dispatch/dispatcher.ts";
 import { makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
+import { InboundMediaError } from "../src/media/inbound-media-error.ts";
 
 const PNG_BYTES = new Uint8Array([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02,
@@ -113,4 +114,22 @@ test("an unavailable newer image does not fall back to an unrelated older pictur
   await dispatcher.tick(1_002);
   expect(fixture.runtime.calls).toHaveLength(2);
   expect(fixture.runtime.calls[1]?.attachments).toBeUndefined();
+});
+
+test("surfaces the structured failure category in the retry hint", async () => {
+  const fixture = makeDispatchFixture();
+  fixture.bind("group-a", "Agent A", "Instruction A");
+  fixture.channel.fetchInboundMedia = async () => {
+    throw new InboundMediaError({ stage: "download_bytes", reason: "too_large" });
+  };
+  fixture.acceptImage("group-a", "event-image", ["code-1"]);
+  const dispatcher = new Dispatcher(fixture.dependencies);
+
+  await dispatcher.tick(1_000);
+  await dispatcher.tick(1_001);
+
+  const hints = fixture.channel.sent
+    .map((entry) => entry.message.text)
+    .filter((text) => text.includes("过大"));
+  expect(hints).toHaveLength(1);
 });

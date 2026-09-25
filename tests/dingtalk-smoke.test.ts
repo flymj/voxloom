@@ -32,6 +32,9 @@ function fakeOpenApi(): {
       directs.push(input);
       return "direct-receipt";
     },
+    async sendFileMessage() {
+      throw new Error("smoke must not send file messages");
+    },
     async replyEmotion() {
       throw new Error("smoke must not use inbound reactions");
     },

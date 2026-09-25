@@ -139,6 +139,20 @@ function normalizedMessage(payload: Record<string, unknown>, diagnostics?: Image
       ? { messageType: "unsupported", text: "", attachments: [] }
       : { messageType: "image", text: "", attachments: [attachment] };
   }
+  if (msgtype === "file") {
+    const content = object(payload.content, "content");
+    const downloadCode = typeof content.downloadCode === "string"
+      ? content.downloadCode.trim()
+      : "";
+    if (downloadCode === "" || downloadCode.length > 2048) {
+      return { messageType: "unsupported", text: "", attachments: [] };
+    }
+    return {
+      messageType: "file",
+      text: "",
+      attachments: [{ kind: "file", downloadCode, filename: optionalString(content.fileName, 200) }],
+    };
+  }
   return { messageType: "unsupported", text: "", attachments: [] };
 }
 
@@ -183,7 +197,7 @@ export function normalizeDingTalkCallback(
   const payload = object(decoded, "DingTalk callback");
   const images: ImageCandidateDiagnostic[] | undefined = identity === undefined ? undefined : [];
   const message = normalizedMessage(payload, images);
-  const markers = inboundAttachmentMarkers(message.attachments.length);
+  const markers = inboundAttachmentMarkers(message.attachments);
   const text = markers === ""
     ? message.text
     : message.text === ""

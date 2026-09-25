@@ -18,7 +18,9 @@ import type {
   ChannelHealth,
   FinalizedSend,
   InboundMedia,
+  InboundMediaRequest,
   MessageTarget,
+  OutboundFileSend,
   SendReceipt,
   StreamStart,
   StreamUpdate,
@@ -562,10 +564,7 @@ export class DingTalkAdapter implements ChannelAdapter {
     );
   }
 
-  async fetchInboundMedia(input: {
-    connectionId: string;
-    downloadCode: string;
-  }): Promise<InboundMedia> {
+  async fetchInboundMedia(input: InboundMediaRequest): Promise<InboundMedia> {
     const download = this.#openApi.downloadMessageFile;
     if (download === undefined) {
       throw new InboundMediaError({ stage: "adapter", reason: "unavailable" });
@@ -581,9 +580,33 @@ export class DingTalkAdapter implements ChannelAdapter {
       });
     } catch (error) {
       if (error instanceof InboundMediaError) throw error;
-      throw new Error(this.#redactError(error, state, [accessToken]));
+      throw new InboundMediaError({ stage: "download_url", reason: "network" });
     }
-    return this.#messageFileFetcher(url);
+    return this.#messageFileFetcher(url, { expect: input.kind });
+  }
+
+  async sendFile(input: OutboundFileSend): Promise<SendReceipt> {
+    const state = this.#activeState(input.target.connectionId);
+    const accessToken = await this.#accessToken(input.target.connectionId, state);
+    try {
+      const providerMessageId = await this.#openApi.sendFileMessage({
+        accessToken,
+        robotCode: state.connection.robotCode,
+        conversationId: input.target.conversationId,
+        conversationKind: input.target.conversationKind,
+        senderId: input.target.senderId,
+        filename: input.filename,
+        contentType: input.contentType,
+        data: input.data,
+      });
+      return { providerMessageId, mode: "proactive" };
+    } catch (error) {
+      const detail = this.#redactError(error, state, [accessToken]);
+      throw new ChannelSendError(
+        error instanceof DingTalkDeliveryError ? error.classification : "transient",
+        detail,
+      );
+    }
   }
 
   capabilities(connectionId: string): ChannelCapabilities {

@@ -271,6 +271,11 @@ test("removed humans receive only a removal notice and lose history access immed
   await reader.cancel();
 });
 
+test("task board is empty until a host supplies cards", async () => {
+  const f = await fixture();
+  expect(await (await f.request("/tasks")).json()).toEqual({ tasks: [] });
+});
+
 test("admission retries keep their original target snapshot after publication is withdrawn", async () => {
   const f = await fixture();
   const room = f.store.createGroup(f.b.user, { title: "Retries", humans: [], agents: [f.agent] });

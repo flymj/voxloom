@@ -5,6 +5,11 @@ Family-channel notes for the `voxloom` executable. The shipped version is
 `bun run install:local` copies the latest section into `manifest.json`
 when `--notes` is omitted.
 
+## 0.1.2
+
+- Ship a host-neutral chat plugin so PZone and Aerie can talk to VoxLoom agents.
+- Stream isolated chat tokens as they arrive, and replay the same delta sequence after restart.
+
 ## 0.1.1
 
 - Maintenance patch: align package, source fallback, and MCP client version metadata at `0.1.1`.

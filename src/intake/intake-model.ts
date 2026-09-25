@@ -165,6 +165,14 @@ export interface RuntimeImageAttachment {
   dataBase64: string;
 }
 
+export interface RuntimeFileAttachment {
+  filename: string;
+  mime: string;
+  sizeBytes: number;
+  sha256: string;
+  path: string;
+}
+
 export interface UnifiedIntakeInput {
   correlationId: string;
   sessionScopeId: string;

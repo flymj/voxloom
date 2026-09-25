@@ -1,5 +1,7 @@
 import type { OutboundMessage } from "../../domain.ts";
-import type { FinalizedPresentation } from "../contracts.ts";
+import type { FinalizedPresentation, InboundMedia } from "../contracts.ts";
+import { InboundMediaError } from "../../media/inbound-media-error.ts";
+import { readCappedBytes } from "../../media/read-capped-bytes.ts";
 
 // The official @larksuiteoapi/node-sdk client would work for these calls,
 // but voxloom keeps the data plane on plain JSON-over-HTTPS so tests can
@@ -11,6 +13,13 @@ const OPENAPI_BASE = "https://open.feishu.cn/open-apis";
 // finishCard replaces it with a preview of the final answer.
 const STREAMING_SUMMARY = "生成中…";
 const FINAL_SUMMARY_MAX = 60;
+// Matches the DingTalk inbound file ceiling; the dispatcher re-validates the
+// stored snapshot, so an oversized resource fails fast here instead of after
+// a full download.
+const MAX_RESOURCE_BYTES = 20 * 1024 * 1024;
+// Binary transfers get their own deadline so a hung upload or download cannot
+// block dispatch forever (matches the DingTalk media fetch timeout).
+const BINARY_TIMEOUT_MS = 30_000;
 
 export type FeishuFetch = (
   url: string,
@@ -98,6 +107,27 @@ export interface FeishuFinalizedReply {
   presentation: FinalizedPresentation;
 }
 
+export interface FeishuFileUpload {
+  accessToken: string;
+  filename: string;
+  data: Uint8Array;
+  contentType?: string;
+}
+
+export interface FeishuFileMessageSend {
+  accessToken: string;
+  receiveId: string;
+  receiveIdType: FeishuReceiveIdType;
+  fileKey: string;
+}
+
+export interface FeishuMessageResourceDownload {
+  accessToken: string;
+  messageId: string;
+  fileKey: string;
+  kind: "image" | "file";
+}
+
 export interface FeishuOpenApiPort {
   sendMessage(input: FeishuMessageSend): Promise<string>;
   addReaction(input: FeishuReactionAdd): Promise<string>;
@@ -108,6 +138,9 @@ export interface FeishuOpenApiPort {
   updateCardContent(input: FeishuCardContentUpdate): Promise<void>;
   finishCard(input: FeishuCardFinish): Promise<void>;
   sendFinalizedReply(input: FeishuFinalizedReply): Promise<string>;
+  uploadFile(input: FeishuFileUpload): Promise<string>;
+  sendFileMessage(input: FeishuFileMessageSend): Promise<string>;
+  downloadMessageResource(input: FeishuMessageResourceDownload): Promise<InboundMedia>;
 }
 
 export class FeishuDeliveryError extends Error {
@@ -196,6 +229,11 @@ function ensureOk(label: string, response: FeishuResponse): void {
       describeFailure(label, response),
     );
   }
+}
+
+function declaredMime(contentType: string | null): string {
+  const header = (contentType ?? "").split(";")[0]!.trim().toLowerCase();
+  return header === "" ? "application/octet-stream" : header;
 }
 
 // Fresh tenant_access_token for every cache-miss; the adapter caches it with
@@ -422,6 +460,105 @@ export class FeishuOpenApi implements FeishuOpenApiPort {
       );
     }
     return messageId;
+  }
+
+  async uploadFile(input: FeishuFileUpload): Promise<string> {
+    const form = new FormData();
+    form.append("file_type", "stream");
+    form.append("file_name", input.filename);
+    form.append(
+      "file",
+      new Blob([input.data], { type: input.contentType ?? "application/octet-stream" }),
+      input.filename,
+    );
+    const parsed = await this.#binaryTransport(
+      `${OPENAPI_BASE}/im/v1/files`,
+      {
+        method: "POST",
+        headers: { authorization: `Bearer ${input.accessToken}` },
+        body: form,
+      },
+      () => {
+        throw new FeishuDeliveryError("transient", "Feishu file upload timed out");
+      },
+      (response) => parseResponse(response),
+    );
+    ensureOk("Feishu file upload", parsed);
+    const fileKey = String(parsed.data.file_key ?? "").trim();
+    if (fileKey === "") {
+      throw new Error("Feishu file upload returned no file key");
+    }
+    return fileKey;
+  }
+
+  async sendFileMessage(input: FeishuFileMessageSend): Promise<string> {
+    const response = await this.#request(
+      "POST",
+      `/im/v1/messages?receive_id_type=${input.receiveIdType}`,
+      input.accessToken,
+      {
+        receive_id: input.receiveId,
+        msg_type: "file",
+        content: JSON.stringify({ file_key: input.fileKey }),
+      },
+    );
+    ensureOk("Feishu file send", response);
+    const messageId = String(response.data.message_id ?? "").trim();
+    if (messageId === "") {
+      throw new Error("Feishu file send returned no message id");
+    }
+    return messageId;
+  }
+
+  async downloadMessageResource(
+    input: FeishuMessageResourceDownload,
+  ): Promise<InboundMedia> {
+    const resourceType = input.kind === "image" ? "image" : "file";
+    const path = `/im/v1/messages/${encodeURIComponent(input.messageId)}` +
+      `/resources/${encodeURIComponent(input.fileKey)}?type=${resourceType}`;
+    return await this.#binaryTransport(
+      `${OPENAPI_BASE}${path}`,
+      {
+        method: "GET",
+        headers: { authorization: `Bearer ${input.accessToken}` },
+      },
+      () => {
+        throw new InboundMediaError({ stage: "download_bytes", reason: "timeout" });
+      },
+      async (response) => {
+        if (!response.ok) {
+          throw new InboundMediaError({
+            stage: "download_bytes",
+            reason: "http_error",
+            status: response.status,
+          });
+        }
+        const bytes = await readCappedBytes(response, MAX_RESOURCE_BYTES);
+        return {
+          mime: declaredMime(response.headers.get("content-type")),
+          bytes,
+        };
+      },
+    );
+  }
+
+  async #binaryTransport<T>(
+    url: string,
+    init: RequestInit,
+    onTimeout: () => never,
+    consume: (response: Response) => Promise<T>,
+  ): Promise<T> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), BINARY_TIMEOUT_MS);
+    try {
+      const response = await this.#transport(url, { ...init, signal: controller.signal });
+      return await consume(response);
+    } catch (error) {
+      if (controller.signal.aborted) onTimeout();
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async addReaction(input: FeishuReactionAdd): Promise<string> {

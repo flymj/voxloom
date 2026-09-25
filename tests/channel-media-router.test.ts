@@ -50,7 +50,8 @@ test("media routing reports when a connection's adapter does not support downloa
   await expect(router.fetchInboundMedia({
     connectionId: "c1",
     downloadCode: "code-1",
-  })).rejects.toThrow("channel connection c1 does not support inbound media");
+    kind: "image",
+  })).rejects.toMatchObject({ name: "InboundMediaError", stage: "adapter", reason: "unavailable" });
 });
 
 test("media routing rejects an unknown connection", async () => {
@@ -66,5 +67,6 @@ test("media routing rejects an unknown connection", async () => {
   await expect(router.fetchInboundMedia({
     connectionId: "unknown",
     downloadCode: "code-1",
+    kind: "image",
   })).rejects.toThrow("channel connection unknown is not active");
 });

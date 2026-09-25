@@ -7,12 +7,16 @@ import type {
   ChannelCapabilities,
   ChannelHealth,
   FinalizedSend,
+  InboundMedia,
+  InboundMediaRequest,
   MessageTarget,
+  OutboundFileSend,
   SendReceipt,
   StreamStart,
   StreamUpdate,
 } from "../contracts.ts";
 import { ChannelReactionError, ChannelSendError } from "../contracts.ts";
+import { InboundMediaError } from "../../media/inbound-media-error.ts";
 import type { ChannelConnection, OutboundMessage } from "../../domain.ts";
 import type { CredentialStore } from "../../secrets/credential-store.ts";
 import { redactSensitiveText } from "../../secrets/credential-store.ts";
@@ -435,6 +439,67 @@ export class FeishuAdapter implements ChannelAdapter {
         error instanceof FeishuDeliveryError ? error.classification : "transient",
         this.#redactError(error, state, [accessToken]),
       );
+    }
+  }
+
+  async fetchInboundMedia(input: InboundMediaRequest): Promise<InboundMedia> {
+    const state = this.#activeState(input.connectionId);
+    const messageId = input.messageId?.trim() ?? "";
+    if (messageId === "") {
+      // Feishu resolves message resources relative to the originating
+      // message; a download code alone cannot be exchanged.
+      throw new InboundMediaError({ stage: "adapter", reason: "unavailable" });
+    }
+    const accessToken = await this.#accessToken(input.connectionId, state);
+    try {
+      const media = await this.#openApi.downloadMessageResource({
+        accessToken,
+        messageId,
+        fileKey: input.downloadCode,
+        kind: input.kind,
+      });
+      if (input.kind === "image" && !media.mime.startsWith("image/")) {
+        throw new InboundMediaError({
+          stage: "download_bytes",
+          reason: "unsupported_format",
+        });
+      }
+      return media;
+    } catch (error) {
+      if (error instanceof InboundMediaError) throw error;
+      throw new InboundMediaError({ stage: "download_bytes", reason: "network" });
+    }
+  }
+
+  async sendFile(input: OutboundFileSend): Promise<SendReceipt> {
+    const state = this.#activeState(input.target.connectionId);
+    const accessToken = await this.#accessToken(input.target.connectionId, state);
+    try {
+      const fileKey = await this.#openApi.uploadFile({
+        accessToken,
+        filename: input.filename,
+        data: input.data,
+        contentType: input.contentType,
+      });
+      const providerMessageId = await this.#openApi.sendFileMessage({
+        accessToken,
+        receiveId:
+          input.target.addressing === "originator"
+            ? input.target.senderId
+            : input.target.conversationId,
+        receiveIdType:
+          input.target.addressing === "originator" ? "open_id" : "chat_id",
+        fileKey,
+      });
+      return { providerMessageId, mode: "proactive" };
+    } catch (error) {
+      const detail = this.#redactError(error, state, [accessToken]);
+      const classification = error instanceof FeishuDeliveryError
+        ? error.classification
+        : error instanceof FeishuOpenApiError
+          ? error.classification === "transient" ? "transient" : "permanent"
+          : "transient";
+      throw new ChannelSendError(classification, detail);
     }
   }
 

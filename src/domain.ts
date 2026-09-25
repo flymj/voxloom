@@ -201,16 +201,33 @@ export const agentCreateSchema = z.preprocess(
 
 export const channelAttachmentSchema = z
   .object({
-    kind: z.literal("image"),
+    kind: z.enum(["image", "file"]),
     // Provider-side download credential resolved through the channel's
-    // media port at dispatch time; never the image bytes themselves.
+    // media port at dispatch time; never the attachment bytes themselves.
     downloadCode: z.string().min(1).max(2048),
     filename: z.string().max(200).default(""),
   })
   .strict();
 
-export function inboundAttachmentMarkers(count: number): string {
-  return Array.from({ length: count }, (_, index) => `[图片 ${index + 1}]`).join("\n");
+export function inboundAttachmentMarkers(
+  attachments: readonly { kind: "image" | "file"; filename: string }[],
+): string {
+  let images = 0;
+  let files = 0;
+  return attachments
+    .map((attachment) => {
+      if (attachment.kind === "image") {
+        images += 1;
+        return `[图片 ${images}]`;
+      }
+      files += 1;
+      const name = attachment.filename
+        .replace(/[\u0000-\u001f\u007f]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+      return name === "" ? `[文件 ${files}]` : `[文件 ${files}] ${name}`;
+    })
+    .join("\n");
 }
 
 export const channelEventSchema = z
@@ -226,7 +243,7 @@ export const channelEventSchema = z
     // PZone actors carry their kind; IM providers omit it and stay human.
     senderKind: z.enum(["human", "bot", "unknown"]).optional(),
     mentioned: z.boolean(),
-    messageType: z.enum(["text", "rich_text", "image", "unsupported"]),
+    messageType: z.enum(["text", "rich_text", "image", "file", "unsupported"]),
     text: z.string().max(64_000),
     attachments: z.array(channelAttachmentSchema).max(8).optional(),
     occurredAt: z.number().int().nonnegative(),

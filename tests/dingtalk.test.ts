@@ -237,6 +237,7 @@ function fakeOpenApi(
   return {
     sendGroup: async () => "group-message",
     sendDirect: async () => "direct-message",
+    sendFileMessage: async () => "file-message",
     replyEmotion: async () => {},
     recallEmotion: async () => {},
     createStream: async () => {},
@@ -1526,7 +1527,7 @@ test("fetchInboundMedia uses the real OpenAPI client to exchange and fetch the s
     ] } }),
   });
   expect(receivedImage).toBeDefined();
-  const media = await adapter.fetchInboundMedia(receivedImage!);
+  const media = await adapter.fetchInboundMedia({ ...receivedImage!, kind: "image" });
 
   expect(server.requests).toEqual([{
     url: "https://api.dingtalk.com/v1.0/robot/messageFiles/download",
@@ -1580,7 +1581,7 @@ test("fetchInboundMedia fails when the OpenAPI port lacks downloads", async () =
   await adapter.connect(connection);
 
   await expect(
-    adapter.fetchInboundMedia({ connectionId: "c1", downloadCode: "code-1" }),
+    adapter.fetchInboundMedia({ connectionId: "c1", downloadCode: "code-1", kind: "image" }),
   ).rejects.toMatchObject({ stage: "adapter", reason: "unavailable" });
 });
 
@@ -1861,6 +1862,7 @@ test("uploads card media as multipart and updates card params by key", async () 
   expect(upload.headers["content-type"]).toStartWith("multipart/form-data; boundary=");
   const body = new TextDecoder().decode(upload.body as Uint8Array);
   expect(body).toContain('name="type"');
+  expect(body).toContain('name="type"\r\n\r\nimage\r\n');
   expect(body).toContain('name="media"; filename="shot.png"');
   expect(body).toContain("Content-Type: image/png");
   expect(body.endsWith("--\r\n")).toBe(true);

@@ -32,6 +32,12 @@ import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import type { WorkspaceStore } from "../workspaces/workspace-store.ts";
 import { readInboundImages, storeInboundImages, validateInboundImages } from "../media/inbound-image-store.ts";
 import {
+  readInboundFiles,
+  storeInboundFiles,
+  validateInboundFiles,
+  type InboundFileBytes,
+} from "../media/inbound-file-store.ts";
+import {
   WorkspaceKnowledgeContext,
   type KnowledgeContextPort,
 } from "../knowledge/context.ts";
@@ -1029,6 +1035,7 @@ export class Dispatcher {
             : null,
         });
         if (this.#admitInbox?.(inbox.inboxId) === false) return;
+        const savedFiles = workspace === undefined ? null : readInboundFiles(workspace.paths.root, inbox.inboxId);
         const result = await this.#runtime.run(
           {
             correlationId: inbox.inboxId,
@@ -1070,6 +1077,7 @@ export class Dispatcher {
             ...(foregroundAttachments.length === 0
               ? {}
               : { attachments: foregroundAttachments }),
+            ...(savedFiles !== null && savedFiles.length > 0 ? { files: savedFiles } : {}),
             knowloomKbs: agent.knowloomKbs,
             webAccessEnabled: installation.webAccessEnabled,
           },
@@ -1591,68 +1599,137 @@ export class Dispatcher {
   }): Promise<readonly RuntimeImageAttachment[] | null> {
     const event = input.inbox.event;
     const attachments = event.attachments ?? [];
+    const imageAttachments = attachments.filter((attachment) => attachment.kind === "image");
+    const fileAttachments = attachments.filter((attachment) => attachment.kind === "file");
     const saved = input.workspace === undefined
       ? null
       : readInboundImages(input.workspace.paths.root, input.inbox.inboxId);
-    if (saved !== null) return saved;
-    if (attachments.length === 0) {
-      if (input.workspace === undefined) return [];
-      // Match the conversation's bounded text context and sender-scoped Runtime
-      // session. Only original image messages qualify, so text follow-ups cannot
-      // keep an image alive indefinitely by copying it into newer snapshots.
-      const previous = input.workspace.listRecentInboundMessageIdsBefore({
-        inboxId: input.inbox.inboxId,
-        actorId: event.senderId,
-        limit: 12,
-      });
-      let images: readonly RuntimeImageAttachment[] = [];
-      for (const inboxId of previous) {
-        const source = this.#registry.getInbox(inboxId);
-        if (source === null || (source.event.attachments ?? []).length === 0) continue;
-        // A missing newer image must not be replaced with a different old image.
-        images = readInboundImages(input.workspace.paths.root, inboxId) ?? [];
-        break;
-      }
-      return storeInboundImages(input.workspace.paths.root, input.inbox.inboxId, images);
-    }
-    const fetchMedia = this.#channels.fetchInboundMedia;
-    const resolved: RuntimeImageAttachment[] = [];
-    let failure: InboundMediaDiagnostic | null = fetchMedia === undefined
-      ? inboundMediaDiagnostic(new InboundMediaError({ stage: "adapter", reason: "unavailable" }))
-      : null;
-    if (fetchMedia !== undefined) {
-      for (const attachment of attachments) {
-        let stage: InboundMediaStage = "unknown";
-        try {
-          const media = await fetchMedia.call(this.#channels, {
-            connectionId: event.connectionId,
-            downloadCode: attachment.downloadCode,
-          });
-          resolved.push({
-            mime: media.mime,
-            filename: attachment.filename === ""
-              ? `image-${resolved.length + 1}`
-              : attachment.filename,
-            dataBase64: Buffer.from(media.bytes).toString("base64"),
-          });
-          stage = "validation";
-          validateInboundImages(resolved);
-        } catch (error) {
-          failure = inboundMediaDiagnostic(error, stage);
+    let images: readonly RuntimeImageAttachment[];
+    let failure: InboundMediaDiagnostic | null = null;
+    let failureSubject: "image" | "file" = "image";
+    if (saved !== null) {
+      images = saved;
+    } else if (imageAttachments.length === 0) {
+      if (input.workspace === undefined) {
+        images = [];
+      } else {
+        // Match the conversation's bounded text context and sender-scoped Runtime
+        // session. Only original image messages qualify, so text follow-ups cannot
+        // keep an image alive indefinitely by copying it into newer snapshots.
+        const previous = input.workspace.listRecentInboundMessageIdsBefore({
+          inboxId: input.inbox.inboxId,
+          actorId: event.senderId,
+          limit: 12,
+        });
+        let carried: readonly RuntimeImageAttachment[] = [];
+        for (const inboxId of previous) {
+          const source = this.#registry.getInbox(inboxId);
+          if (source === null || (source.event.attachments ?? []).length === 0) continue;
+          // A missing newer image must not be replaced with a different old image.
+          carried = readInboundImages(input.workspace.paths.root, inboxId) ?? [];
           break;
         }
+        images = storeInboundImages(input.workspace.paths.root, input.inbox.inboxId, carried);
+      }
+    } else {
+      const fetchMedia = this.#channels.fetchInboundMedia;
+      const resolved: RuntimeImageAttachment[] = [];
+      if (fetchMedia === undefined) {
+        failure = inboundMediaDiagnostic(new InboundMediaError({ stage: "adapter", reason: "unavailable" }));
+      } else {
+        for (const attachment of imageAttachments) {
+          let stage: InboundMediaStage = "unknown";
+          try {
+            const media = await fetchMedia.call(this.#channels, {
+              connectionId: event.connectionId,
+              downloadCode: attachment.downloadCode,
+              kind: "image",
+              messageId: event.transportEventId,
+            });
+            resolved.push({
+              mime: media.mime,
+              filename: attachment.filename === ""
+                ? `image-${resolved.length + 1}`
+                : attachment.filename,
+              dataBase64: Buffer.from(media.bytes).toString("base64"),
+            });
+            stage = "validation";
+            validateInboundImages(resolved);
+          } catch (error) {
+            failure = inboundMediaDiagnostic(error, stage);
+            break;
+          }
+        }
+      }
+      images = failure === null
+        ? input.workspace === undefined
+          ? resolved
+          : storeInboundImages(input.workspace.paths.root, input.inbox.inboxId, resolved)
+        : [];
+    }
+    if (failure === null && fileAttachments.length > 0) {
+      failure = await this.#storeInboundFiles(input, fileAttachments);
+      if (failure !== null) failureSubject = "file";
+    }
+    if (failure !== null) {
+      // Never silently downgrade a question about an unavailable attachment to text.
+      // Keep the failure visible even when the callback also contains user text.
+      this.#enqueuePlain(input.inbox, inboundMediaFailureHint(failure, failureSubject), input.now);
+      input.workspace?.markInboundMessageReplied(input.inbox.inboxId);
+      this.#registry.completeInbox(input.inbox.inboxId, { diagnostic: JSON.stringify(failure) });
+      return null;
+    }
+    return images;
+  }
+
+  async #storeInboundFiles(
+    input: {
+      inbox: InboxRecord;
+      workspace: WorkspaceStore | undefined;
+      now: number;
+    },
+    attachments: readonly { downloadCode: string; filename: string }[],
+  ): Promise<InboundMediaDiagnostic | null> {
+    if (input.workspace === undefined) {
+      // Files need a workspace snapshot directory; without one the agent can
+      // never receive them, so fail loudly instead of dropping them silently.
+      return inboundMediaDiagnostic(new InboundMediaError({ stage: "validation", reason: "unavailable" }));
+    }
+    const root = input.workspace.paths.root;
+    if (readInboundFiles(root, input.inbox.inboxId) !== null) return null;
+    const fetchMedia = this.#channels.fetchInboundMedia;
+    if (fetchMedia === undefined) {
+      return inboundMediaDiagnostic(new InboundMediaError({ stage: "adapter", reason: "unavailable" }));
+    }
+    const event = input.inbox.event;
+    const downloads: InboundFileBytes[] = [];
+    for (const attachment of attachments) {
+      let stage: InboundMediaStage = "unknown";
+      try {
+        const media = await fetchMedia.call(this.#channels, {
+          connectionId: event.connectionId,
+          downloadCode: attachment.downloadCode,
+          kind: "file",
+          messageId: event.transportEventId,
+        });
+        downloads.push({
+          filename: attachment.filename === ""
+            ? `file-${downloads.length + 1}.bin`
+            : attachment.filename,
+          mime: media.mime,
+          bytes: media.bytes,
+        });
+        stage = "validation";
+        validateInboundFiles(downloads);
+      } catch (error) {
+        return inboundMediaDiagnostic(error, stage);
       }
     }
-    if (failure === null) {
-      return input.workspace === undefined
-        ? resolved
-        : storeInboundImages(input.workspace.paths.root, input.inbox.inboxId, resolved);
+    try {
+      storeInboundFiles(root, input.inbox.inboxId, downloads);
+    } catch (error) {
+      return inboundMediaDiagnostic(error, "validation");
     }
-    // Never silently downgrade a question about an unavailable image to text.
-    // Keep the failure visible even when the callback also contains user text.
-    this.#enqueuePlain(input.inbox, inboundMediaFailureHint(failure), input.now);
-    input.workspace?.markInboundMessageReplied(input.inbox.inboxId);
-    this.#registry.completeInbox(input.inbox.inboxId, { diagnostic: JSON.stringify(failure) });
     return null;
   }
 

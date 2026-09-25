@@ -1,5 +1,6 @@
 const ALLOWED_MIME = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 const MAX_BYTES = 8 * 1024 * 1024;
+const MAX_FILE_BYTES = 20 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 30_000;
 
 export interface InboundMediaBytes {
@@ -7,15 +8,19 @@ export interface InboundMediaBytes {
   bytes: Uint8Array;
 }
 
-export type MessageFileFetcher = (url: string) => Promise<InboundMediaBytes>;
+export type MessageFileFetcher = (
+  url: string,
+  options?: { expect?: "image" | "file" },
+) => Promise<InboundMediaBytes>;
 
 // The download URL returned by /v1.0/robot/messageFiles/download is a
 // short-lived signed object-store link, so it is fetched directly instead of
 // through the IPv4-pinned OpenAPI transport (which only carries JSON bodies).
 export async function fetchDingTalkMessageFile(
   url: string,
-  options: { fetch?: typeof fetch; timeoutMs?: number } = {},
+  options: { fetch?: typeof fetch; timeoutMs?: number; expect?: "image" | "file" } = {},
 ): Promise<InboundMediaBytes> {
+  const expect = options.expect ?? "image";
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   try {
@@ -26,24 +31,26 @@ export async function fetchDingTalkMessageFile(
     if (!response.ok) {
       throw new InboundMediaError({ stage: "download_bytes", reason: "http_error", status: response.status });
     }
-    const buffer = Buffer.from(await response.arrayBuffer());
-    if (buffer.byteLength === 0) {
-      throw new InboundMediaError({ stage: "download_bytes", reason: "empty" });
+    const bytes = await readCappedBytes(response, expect === "file" ? MAX_FILE_BYTES : MAX_BYTES);
+    if (expect === "file") {
+      return { mime: declaredMime(response.headers.get("content-type")), bytes };
     }
-    if (buffer.byteLength > MAX_BYTES) {
-      throw new InboundMediaError({ stage: "download_bytes", reason: "too_large" });
-    }
-    const mime = detectImageMime(buffer, response.headers.get("content-type"));
+    const mime = detectImageMime(bytes, response.headers.get("content-type"));
     if (mime === null) {
       throw new InboundMediaError({ stage: "download_bytes", reason: "unsupported_format" });
     }
-    return { mime, bytes: new Uint8Array(buffer) };
+    return { mime, bytes };
   } catch (error) {
     if (error instanceof InboundMediaError) throw error;
     throw new InboundMediaError({ stage: "download_bytes", reason: controller.signal.aborted ? "timeout" : "network" });
   } finally {
     clearTimeout(timer);
   }
+}
+
+function declaredMime(contentType: string | null): string {
+  const header = (contentType ?? "").split(";")[0]!.trim().toLowerCase();
+  return header === "" ? "application/octet-stream" : header;
 }
 
 function detectImageMime(bytes: Uint8Array, contentType: string | null): string | null {
@@ -67,3 +74,4 @@ function detectImageMime(bytes: Uint8Array, contentType: string | null): string 
   return ALLOWED_MIME.has(header) ? header : null;
 }
 import { InboundMediaError } from "../../media/inbound-media-error.ts";
+import { readCappedBytes } from "../../media/read-capped-bytes.ts";

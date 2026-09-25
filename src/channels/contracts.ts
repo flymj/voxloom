@@ -124,6 +124,22 @@ export interface InboundMedia {
   bytes: Uint8Array;
 }
 
+export interface InboundMediaRequest {
+  connectionId: string;
+  downloadCode: string;
+  kind: "image" | "file";
+  // Provider message identity some channels need to resolve attachments
+  // (Feishu downloads resources relative to the originating message).
+  messageId?: string;
+}
+
+export interface OutboundFileSend {
+  target: MessageTarget;
+  filename: string;
+  contentType: string;
+  data: Uint8Array;
+}
+
 export interface ChannelAdapter extends StreamedMessagePort {
   connect(connection: ChannelConnection): Promise<void>;
   disconnect(connectionId: string): Promise<void>;
@@ -132,10 +148,10 @@ export interface ChannelAdapter extends StreamedMessagePort {
   health(connectionId: string): ChannelHealth;
   // Resolves an inbound attachment reference (for example a DingTalk
   // downloadCode) into raw bytes. Absent on channels without media support.
-  fetchInboundMedia?(input: {
-    connectionId: string;
-    downloadCode: string;
-  }): Promise<InboundMedia>;
+  fetchInboundMedia?(input: InboundMediaRequest): Promise<InboundMedia>;
+  // Delivers a binary file as a native channel file message. Absent on
+  // channels without upload support.
+  sendFile?(input: OutboundFileSend): Promise<SendReceipt>;
 }
 
 export type AcceptInbound = (event: ChannelEvent) => Promise<InboundAcceptance>;

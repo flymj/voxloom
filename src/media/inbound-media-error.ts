@@ -88,16 +88,23 @@ export function inboundMediaDiagnostic(error: unknown, stage: InboundMediaStage 
   };
 }
 
-export function inboundMediaFailureHint(diagnostic: InboundMediaDiagnostic): string {
-  const prefix = "图片暂时无法读取：";
-  const step = diagnostic.stage === "download_url" ? "获取图片下载地址时" : "下载图片时";
+export function inboundMediaFailureHint(
+  diagnostic: InboundMediaDiagnostic,
+  subject: "image" | "file" = "image",
+): string {
+  const prefix = `${subject === "file" ? "文件" : "图片"}暂时无法读取：`;
+  const step = diagnostic.stage === "download_url" ? `获取${subject}下载地址时` : `下载${subject}时`;
   switch (diagnostic.category) {
     case "permission":
       return `${prefix}${step}被拒绝访问，请管理员检查机器人权限和配置，或补充文字描述。`;
     case "too_large":
-      return `${prefix}图片或图片总量过大，请压缩图片或减少张数后重发。`;
+      return subject === "file"
+        ? `${prefix}文件或文件总量过大，请压缩文件或减少个数后重发。`
+        : `${prefix}图片或图片总量过大，请压缩图片或减少张数后重发。`;
     case "unsupported_format":
-      return `${prefix}图片格式不受支持，请改用 PNG、JPEG、WebP 或 GIF 后重发。`;
+      return subject === "file"
+        ? `${prefix}文件内容异常无法保存，请确认文件完整后重发，或补充文字描述。`
+        : `${prefix}图片格式不受支持，请改用 PNG、JPEG、WebP 或 GIF 后重发。`;
     case "temporary":
       if (diagnostic.reason === "timeout" || diagnostic.status === 408) {
         return `${prefix}${step}请求超时，请稍后重发，或补充文字描述。`;
@@ -106,11 +113,13 @@ export function inboundMediaFailureHint(diagnostic: InboundMediaDiagnostic): str
         return `${prefix}${step}服务端暂时出错（HTTP ${diagnostic.status}），请稍后重发，或补充文字描述。`;
       }
       if (diagnostic.status === 429) {
-        return `${prefix}图片服务请求受限，请稍后重发，或补充文字描述。`;
+        return `${prefix}${subject}服务请求受限，请稍后重发，或补充文字描述。`;
       }
       return `${prefix}${step}网络请求失败，请稍后重发，或补充文字描述。`;
     case "unavailable":
-      return `${prefix}此通道暂不支持读取图片，请管理员检查通道配置，或补充文字描述。`;
+      return subject === "file"
+        ? `${prefix}当前会话无法保存接收到的文件，请检查通道与编码工作区配置，或补充文字描述。`
+        : `${prefix}此通道暂不支持读取图片，请管理员检查通道配置，或补充文字描述。`;
     case "unknown":
       return `${prefix}未能确认失败原因，请稍后重发，或补充文字描述。`;
   }

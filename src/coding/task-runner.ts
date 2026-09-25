@@ -22,6 +22,7 @@ import type {
 import { ACTIVATION_RESEND_REQUIRED } from "../runtime/coding-task-runtime.ts";
 import { canonicalDigest } from "./canonical-digest.ts";
 import { readInboundImages } from "../media/inbound-image-store.ts";
+import { readInboundFiles } from "../media/inbound-file-store.ts";
 import { CodingCommandService } from "./coding-command-service.ts";
 import { AUTHORIZED_CODING_AUTONOMY } from "./autonomy-policy.ts";
 import type {
@@ -141,12 +142,21 @@ export class TaskRunner implements CodingTaskExecutor {
     });
     const attemptInputs = store.listCodingAttemptInputs(attempt.attemptId);
     const attachments = readInboundImages(store.paths.root, task.sourceInboxId);
+    const inboundFiles = readInboundFiles(store.paths.root, task.sourceInboxId);
+    const sourceAttachments = this.#registry.getInbox(task.sourceInboxId)?.event.attachments ?? [];
     if (
       attachments === null &&
-      (this.#registry.getInbox(task.sourceInboxId)?.event.attachments?.length ?? 0) > 0
+      sourceAttachments.some((attachment) => attachment.kind === "image")
     ) {
       throw new Error("Coding task image snapshot is missing; resend the original images");
     }
+    if (
+      inboundFiles === null &&
+      sourceAttachments.some((attachment) => attachment.kind === "file")
+    ) {
+      throw new Error("Coding task file snapshot is missing; resend the original files");
+    }
+    const files = inboundFiles ?? [];
     const eventSourced = store.domainEvents().readAggregate("coding_task", task.taskId)
       .some((event) => event.eventType === "CodingTaskAdmitted");
     const inputDigests = attemptInputs.map((item) => ({
@@ -157,7 +167,17 @@ export class TaskRunner implements CodingTaskExecutor {
     }));
     const effectiveInputDigest = canonicalDigest(
       attachments === null || attachments.length === 0
-        ? inputDigests
+        ? files.length === 0
+          ? inputDigests
+          : {
+              inputs: inputDigests,
+              files: files.map((file) => ({
+                filename: file.filename,
+                mime: file.mime,
+                sizeBytes: file.sizeBytes,
+                sha256: file.sha256,
+              })),
+            }
         : {
             inputs: inputDigests,
             images: attachments.map((image) => ({
@@ -167,6 +187,16 @@ export class TaskRunner implements CodingTaskExecutor {
                 .update(Buffer.from(image.dataBase64, "base64"))
                 .digest("hex"),
             })),
+            ...(files.length === 0
+              ? {}
+              : {
+                  files: files.map((file) => ({
+                    filename: file.filename,
+                    mime: file.mime,
+                    sizeBytes: file.sizeBytes,
+                    sha256: file.sha256,
+                  })),
+                }),
           },
     );
     const recordDurableRun = (record: {
@@ -362,6 +392,7 @@ export class TaskRunner implements CodingTaskExecutor {
       knowloomKbs: this.#registry.getAgent(task.agentId)?.knowloomKbs ?? [],
       message: task.request,
       ...(attachments === null || attachments.length === 0 ? {} : { attachments }),
+      ...(files.length === 0 ? {} : { files }),
       taskBrief: task.taskBrief,
       limits: runtimeLimits(task),
       requiresWrite: task.authoritySnapshot.requiresWrite,

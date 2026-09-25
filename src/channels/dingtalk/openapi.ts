@@ -94,9 +94,21 @@ export interface DingTalkFinalizedCardSend {
   attachments?: readonly string[];
 }
 
+export interface DingTalkFileSend {
+  accessToken: string;
+  robotCode: string;
+  conversationId: string;
+  conversationKind: "group" | "direct";
+  senderId: string;
+  filename: string;
+  contentType: string;
+  data: Uint8Array;
+}
+
 export interface DingTalkOpenApiPort {
   sendGroup(input: ProactiveGroupSend): Promise<string>;
   sendDirect(input: ProactiveDirectSend): Promise<string>;
+  sendFileMessage(input: DingTalkFileSend): Promise<string>;
   replyEmotion(input: DingTalkReaction): Promise<void>;
   recallEmotion(input: DingTalkReaction): Promise<void>;
   createStream(input: DingTalkStreamCreate): Promise<void>;
@@ -114,6 +126,11 @@ export interface DingTalkOpenApiPort {
     downloadCode: string;
   }): Promise<string>;
 }
+
+const SAMPLE_FILE_TYPES = new Set([
+  "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "md",
+  "json", "xml", "log", "zip", "rar", "mp3", "wav", "mp4", "mov", "avi",
+]);
 
 export class DingTalkDeliveryError extends Error {
   constructor(
@@ -259,6 +276,47 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
     const receipt = String(response.payload.processQueryKey ?? "").trim();
     if (response.status !== 200 || receipt === "") {
       throw new Error(describeFailure("DingTalk proactive group send", response));
+    }
+    return receipt;
+  }
+
+  async sendFileMessage(input: DingTalkFileSend): Promise<string> {
+    const mediaId = await this.uploadMedia({
+      accessToken: input.accessToken,
+      filename: input.filename,
+      contentType: input.contentType,
+      data: input.data,
+      mediaType: "file",
+    });
+    const extension = (/\.[A-Za-z0-9]+$/.exec(input.filename)?.[0] ?? "").slice(1).toLowerCase();
+    const fileType = SAMPLE_FILE_TYPES.has(extension) ? extension : "file";
+    const body = {
+      msgKey: "sampleFile",
+      msgParam: JSON.stringify({
+        mediaId,
+        fileName: input.filename,
+        fileType,
+      }),
+    };
+    const response = input.conversationKind === "direct"
+      ? await this.#post("/v1.0/robot/oToMessages/batchSend", input.accessToken, {
+        ...body,
+        robotCode: input.robotCode,
+        userIds: [input.senderId],
+      })
+      : await this.#post("/v1.0/robot/groupMessages/send", input.accessToken, {
+        ...body,
+        openConversationId: input.conversationId,
+        robotCode: input.robotCode,
+      });
+    const receipt = String(response.payload.processQueryKey ?? "").trim();
+    if (response.status !== 200 || receipt === "") {
+      throw new DingTalkDeliveryError(
+        response.status === 200 || response.status === 429 || response.status >= 500
+          ? "transient"
+          : "permanent",
+        describeFailure("DingTalk proactive file send", response),
+      );
     }
     return receipt;
   }

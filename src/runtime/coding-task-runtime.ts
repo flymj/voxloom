@@ -7,7 +7,7 @@ import type {
 } from "../coding/task-attempt-model.ts";
 import type { AgentSkillRef, RuntimeOutputEvent } from "../domain.ts";
 import type { AerieCodingResultV1 } from "../aerie/coding-result-contract.ts";
-import type { RuntimeImageAttachment } from "../intake/intake-model.ts";
+import type { RuntimeFileAttachment, RuntimeImageAttachment } from "../intake/intake-model.ts";
 
 export const ACTIVATION_RESEND_REQUIRED =
   "Aerie Runtime changed; explicit operator approval is required before linked resend";
@@ -54,6 +54,7 @@ export interface CodingRuntimeTaskInput {
   modelId: string;
   message: string;
   attachments?: ReadonlyArray<RuntimeImageAttachment>;
+  files?: ReadonlyArray<RuntimeFileAttachment>;
   taskBrief?: CodingTaskBrief;
   limits: CodingRuntimeLimits;
   requiresWrite?: boolean;

@@ -52,6 +52,15 @@ function fakeOpenApi(): {
     async sendFinalizedReply() {
       return "om-finalized";
     },
+    async uploadFile() {
+      throw new Error("smoke must not upload files");
+    },
+    async sendFileMessage() {
+      throw new Error("smoke must not send file messages");
+    },
+    async downloadMessageResource() {
+      return { mime: "application/octet-stream", bytes: new Uint8Array([1, 2, 3]) };
+    },
   };
   return { port, sends, creates, delivers, finishes };
 }

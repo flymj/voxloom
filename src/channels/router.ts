@@ -1,12 +1,16 @@
 import type { Provider } from "../domain.ts";
 import type { ChannelConnection, OutboundMessage } from "../domain.ts";
+import { ChannelSendError } from "./contracts.ts";
+import { InboundMediaError } from "../media/inbound-media-error.ts";
 import type {
   ChannelAdapter,
   ChannelCapabilities,
   ChannelHealth,
   FinalizedSend,
   InboundMedia,
+  InboundMediaRequest,
   MessageTarget,
+  OutboundFileSend,
   SendReceipt,
   StreamStart,
   StreamUpdate,
@@ -61,15 +65,23 @@ export class ChannelRouter implements ChannelAdapter {
     return this.#adapters[provider].capabilities(connectionId);
   }
 
-  async fetchInboundMedia(input: {
-    connectionId: string;
-    downloadCode: string;
-  }): Promise<InboundMedia> {
+  async fetchInboundMedia(input: InboundMediaRequest): Promise<InboundMedia> {
     const adapter = this.#adapter(input.connectionId);
     if (adapter.fetchInboundMedia === undefined) {
-      throw new Error(`channel connection ${input.connectionId} does not support inbound media`);
+      throw new InboundMediaError({ stage: "adapter", reason: "unavailable" });
     }
     return await adapter.fetchInboundMedia(input);
+  }
+
+  async sendFile(input: OutboundFileSend): Promise<SendReceipt> {
+    const adapter = this.#adapter(input.target.connectionId);
+    if (adapter.sendFile === undefined) {
+      throw new ChannelSendError(
+        "permanent",
+        `channel connection ${input.target.connectionId} does not support file sends`,
+      );
+    }
+    return await adapter.sendFile(input);
   }
 
   async react(target: MessageTarget): Promise<string | void> {

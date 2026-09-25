@@ -9,6 +9,7 @@ import {
   effectiveCodingCardTemplateId,
   effectiveStreamingCardTemplateId,
   externalConversationKey,
+  inboundAttachmentMarkers,
 } from "../src/domain.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 
@@ -418,4 +419,14 @@ describe("card template resolution", () => {
       }),
     ).toBe(null);
   });
+});
+
+test("inbound attachment markers number images and files separately", () => {
+  expect(inboundAttachmentMarkers([
+    { kind: "image", filename: "" },
+    { kind: "file", filename: "report.pdf" },
+    { kind: "image", filename: "" },
+    { kind: "file", filename: "a\nb.pdf" },
+  ])).toBe("[图片 1]\n[文件 1] report.pdf\n[图片 2]\n[文件 2] a b.pdf");
+  expect(inboundAttachmentMarkers([{ kind: "file", filename: "  " }])).toBe("[文件 1]");
 });

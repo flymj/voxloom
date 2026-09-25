@@ -70,6 +70,7 @@ export interface DingTalkMediaUploadInput {
   filename: string;
   contentType: string;
   data: Uint8Array;
+  mediaType?: "image" | "file";
 }
 
 export interface DingTalkMediaUploadResult {
@@ -80,10 +81,11 @@ export async function uploadDingTalkImageMedia(
   input: DingTalkMediaUploadInput,
   transport: DingTalkFetch,
 ): Promise<DingTalkMediaUploadResult> {
+  const mediaType = input.mediaType ?? "image";
   const boundary = `voxloom-${randomUUID()}`;
   const body = buildMultipartBody(
     boundary,
-    { type: "image" },
+    { type: mediaType },
     {
       field: "media",
       filename: input.filename,
@@ -93,7 +95,7 @@ export async function uploadDingTalkImageMedia(
   );
   const url =
     `${DINGTALK_OAPI_BASE}${DINGTALK_MEDIA_UPLOAD_PATH}` +
-    `?access_token=${encodeURIComponent(input.accessToken)}&type=image`;
+    `?access_token=${encodeURIComponent(input.accessToken)}&type=${mediaType}`;
   const response = await transport(url, {
     method: "POST",
     headers: { "content-type": `multipart/form-data; boundary=${boundary}` },

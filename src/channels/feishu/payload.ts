@@ -1,5 +1,6 @@
 import {
   channelEventSchema,
+  inboundAttachmentMarkers,
   type ChannelEvent,
   type FeedbackEvent,
 } from "../../domain.ts";
@@ -88,7 +89,11 @@ function postText(content: Record<string, unknown>): string {
 function normalizedMessage(
   message: Record<string, unknown>,
   keys: string[],
-): { messageType: ChannelEvent["messageType"]; text: string } {
+): {
+  messageType: ChannelEvent["messageType"];
+  text: string;
+  attachments: ChannelEvent["attachments"];
+} {
   const messageType = requiredString(message.message_type, "message_type", 100);
   if (messageType === "text") {
     const content = parseContent(message.content);
@@ -98,6 +103,7 @@ function normalizedMessage(
         stripMentions(optionalString(content.text, 64_000), keys),
         64_000,
       ),
+      attachments: [],
     };
   }
   if (messageType === "post") {
@@ -105,9 +111,24 @@ function normalizedMessage(
     return {
       messageType: "rich_text",
       text: optionalString(stripMentions(postText(content), keys), 64_000),
+      attachments: [],
     };
   }
-  return { messageType: "unsupported", text: "" };
+  if (messageType === "file") {
+    const content = parseContent(message.content);
+    const fileKey = optionalString(content.file_key, 2048);
+    if (fileKey === "") return { messageType: "unsupported", text: "", attachments: [] };
+    return {
+      messageType: "file",
+      text: "",
+      attachments: [{
+        kind: "file",
+        downloadCode: fileKey,
+        filename: optionalString(content.file_name, 200),
+      }],
+    };
+  }
+  return { messageType: "unsupported", text: "", attachments: [] };
 }
 
 export function normalizeFeishuEvent(
@@ -126,6 +147,12 @@ export function normalizeFeishuEvent(
   const chatType = requiredString(message.chat_type, "chat_type", 20);
   const keys = mentionKeys(message);
   const normalized = normalizedMessage(message, keys);
+  const markers = inboundAttachmentMarkers(normalized.attachments ?? []);
+  const text = markers === ""
+    ? normalized.text
+    : normalized.text === ""
+      ? markers
+      : `${normalized.text}\n${markers}`;
   return channelEventSchema.parse({
     provider: "feishu",
     connectionId,
@@ -142,7 +169,8 @@ export function normalizeFeishuEvent(
     senderDisplayName: "",
     mentioned: keys.length > 0,
     messageType: normalized.messageType,
-    text: normalized.text,
+    text,
+    attachments: normalized.attachments,
     occurredAt: nonnegativeTimestamp(message.create_time, receivedAt),
     receivedAt,
   });

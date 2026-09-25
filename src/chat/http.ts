@@ -31,6 +31,14 @@ export interface ChatHttpOptions {
   directory: ChatDirectory;
   origin: string;
   wake?: () => void;
+  listTasks?: (userId: string) => ChatTaskCard[];
+}
+export interface ChatTaskCard {
+  id: string;
+  roomId: string;
+  title: string;
+  status: "queued" | "running" | "waiting" | "cancelling" | "completed" | "failed" | "cancelled";
+  assignee: string | null;
 }
 export class ChatHttp {
   readonly #subscriptions = new Set<() => void>();
@@ -126,6 +134,8 @@ export class ChatHttp {
         }
         return accountJson(200, { members: store.room(user.userId, roomId).members });
       }
+      if (path === "/tasks" && request.method === "GET")
+        return accountJson(200, { tasks: this.options.listTasks?.(user.userId) ?? [] });
       if (path === "/live" && request.method === "GET")
         return this.#live(request, user.userId);
       const match = path.match(/^\/rooms\/([^/]+)(?:\/(messages))?$/u);

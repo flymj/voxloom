@@ -449,6 +449,12 @@ function fakeFeishuOpenApi(
     updateCardContent: async () => {},
     finishCard: async () => {},
     sendFinalizedReply: async () => "om-finalized",
+    uploadFile: async () => "file-key",
+    sendFileMessage: async () => "om-file",
+    downloadMessageResource: async () => ({
+      mime: "application/octet-stream",
+      bytes: new Uint8Array([1, 2, 3]),
+    }),
     ...overrides,
   };
 }
@@ -844,4 +850,105 @@ test("uses the native message reply surface for finalized results", async () => 
     replyToMessageId: "om-source",
     idempotencyKey: "delivery-1",
   })]);
+});
+
+test("sendFile uploads the bytes and delivers a native file message", async () => {
+  const uploads: unknown[] = [];
+  const fileSends: unknown[] = [];
+  const h = harness({
+    uploadFile: async (input) => {
+      uploads.push(input);
+      return "file-key-1";
+    },
+    sendFileMessage: async (input) => {
+      fileSends.push(input);
+      return "om-file";
+    },
+  });
+  await h.adapter.connect(connection);
+  const receipt = await h.adapter.sendFile({
+    target,
+    filename: "report.pdf",
+    contentType: "application/pdf",
+    data: new Uint8Array([9, 9]),
+  });
+  expect(receipt).toEqual({ providerMessageId: "om-file", mode: "proactive" });
+  expect(uploads).toEqual([expect.objectContaining({
+    accessToken: "tenant-token",
+    filename: "report.pdf",
+  })]);
+  expect(fileSends).toEqual([{
+    accessToken: "tenant-token",
+    receiveId: "oc-1",
+    receiveIdType: "chat_id",
+    fileKey: "file-key-1",
+  }]);
+});
+
+test("fetchInboundMedia downloads the message resource relative to its message", async () => {
+  const downloads: unknown[] = [];
+  const h = harness({
+    downloadMessageResource: async (input) => {
+      downloads.push(input);
+      return { mime: "application/pdf", bytes: new Uint8Array([7]) };
+    },
+  });
+  await h.adapter.connect(connection);
+  const media = await h.adapter.fetchInboundMedia({
+    connectionId: "f1",
+    downloadCode: "file-key-9",
+    kind: "file",
+    messageId: "om-42",
+  });
+  expect(media.mime).toBe("application/pdf");
+  expect([...media.bytes]).toEqual([7]);
+  expect(downloads).toEqual([{
+    accessToken: "tenant-token",
+    messageId: "om-42",
+    fileKey: "file-key-9",
+    kind: "file",
+  }]);
+});
+
+test("fetchInboundMedia rejects an image kind whose declared mime is not an image", async () => {
+  const h = harness();
+  await h.adapter.connect(connection);
+  await expect(h.adapter.fetchInboundMedia({
+    connectionId: "f1",
+    downloadCode: "file-key-9",
+    kind: "image",
+    messageId: "om-42",
+  })).rejects.toMatchObject({ stage: "download_bytes", reason: "unsupported_format" });
+});
+
+test("fetchInboundMedia reports unavailable without the originating message id", async () => {
+  const h = harness();
+  await h.adapter.connect(connection);
+  await expect(h.adapter.fetchInboundMedia({
+    connectionId: "f1",
+    downloadCode: "file-key-9",
+    kind: "file",
+  })).rejects.toMatchObject({ stage: "adapter", reason: "unavailable" });
+});
+
+test("downloadMessageResource requests the documented resource type", async () => {
+  const urls: string[] = [];
+  const transport: FeishuFetch = async (url) => {
+    urls.push(url);
+    return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), {
+      status: 200,
+      headers: { "content-type": "image/png" },
+    });
+  };
+  const openApi = new FeishuOpenApi(transport);
+  const media = await openApi.downloadMessageResource({
+    accessToken: "t-1",
+    messageId: "om-1",
+    fileKey: "key-1",
+    kind: "image",
+  });
+  expect(media.mime).toBe("image/png");
+  const url = new URL(urls[0]!);
+  expect(url.pathname).toBe("/open-apis/im/v1/messages/om-1/resources/key-1");
+  expect(url.searchParams.get("type")).toBe("image");
 });
