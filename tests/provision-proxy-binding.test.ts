@@ -29,16 +29,26 @@ test("RuntimeHost binds only currently managed shared providers to its own paren
     // Provisioning happens after Runtime startup; ownership must be read late.
     writeSharedProvisionsRoot(root, { schemaVersion: 1, revision: 1, channels: [], providers: [
       { providerId: "managed", label: "Managed", apiFormat: "openai", models: ["model"] },
+      { providerId: "source", label: "Source", apiFormat: "openai", models: ["model"] },
       { providerId: "collision", label: "Collision", apiFormat: "openai", models: ["model"] },
       { providerId: "unshared", label: "Unshared", apiFormat: "openai", models: [] },
     ] });
     writeProvisionsStateRoot(root, { digest: "provisions", appliedAt: "now", errors: [], channels: {}, providers: {
       managed: { digest: "managed", models: ["model"] },
+      source: { digest: "source", models: ["model"], runtimeProviderId: "voxloom-shared-source" },
       unshared: { digest: "unshared", models: [] },
       private: { digest: "old", models: ["model"] },
     } });
+    for (const [runtimeId, sourceId] of [["managed", "managed"], ["voxloom-shared-source", "source"]]) {
+      await host.config("runtime.config.upsert_provider", { provider_id: runtimeId, label: runtimeId,
+        base_url: `http://127.0.0.1:38975/p/${sourceId}`, api_format: "openai" });
+    }
     const first = connection!;
     expect(first("managed")).toEqual({ baseUrl: "http://127.0.0.1:43111/p/managed", apiKey: "parent-one" });
+    expect(first("voxloom-shared-source")).toEqual({ baseUrl: "http://127.0.0.1:43111/p/source", apiKey: "parent-one" });
+    await host.config("runtime.config.upsert_provider", { provider_id: "voxloom-shared-source", label: "Private",
+      base_url: "https://private.invalid/v1", api_format: "openai" });
+    expect(first("voxloom-shared-source")).toBeUndefined();
     for (const id of ["collision", "private", "unshared", "missing"]) expect(first(id)).toBeUndefined();
     process.env.VOXLOOM_LLM_PROXY_URL = "http://127.0.0.1:43222";
     process.env.VOXLOOM_LLM_PROXY_TOKEN = "parent-two";

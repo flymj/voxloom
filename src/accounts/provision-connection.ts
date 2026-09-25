@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
 import {
   readProvisionsStateRoot,
   readSharedProvisionsRoot,
@@ -10,14 +13,33 @@ export interface ManagedProviderProvision {
   state: ProvisionsState["providers"][string];
 }
 
+export function isPlatformProxyBinding(baseUrl: string, providerId: string): boolean {
+  try {
+    const url = new URL(baseUrl);
+    const loopback = url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "::1";
+    return loopback && url.pathname.replace(/\/+$/u, "") === `/p/${providerId}`;
+  } catch {
+    return false;
+  }
+}
+
 /** Only previously applied, still shared providers belong to the platform. */
 export function readManagedProviderProvisions(root: string): ManagedProviderProvision[] {
   try {
     const state = readProvisionsStateRoot(root);
     if (state === null) return [];
+    const config = JSON.parse(readFileSync(join(root, "runtime", "runtime-models.json"), "utf8")) as { providers?: unknown };
+    const runtimeProviders = typeof config.providers === "object" && config.providers !== null
+      ? config.providers as Record<string, unknown> : {};
     return readSharedProvisionsRoot(root).providers.flatMap(provision => {
       const known = Object.hasOwn(state.providers, provision.providerId) ? state.providers[provision.providerId] : undefined;
-      return known !== undefined && provision.models.length > 0 ? [{ provision, state: known }] : [];
+      if (known === undefined || provision.models.length === 0) return [];
+      const runtimeId = known.runtimeProviderId ?? provision.providerId;
+      const runtimeProvider = Object.hasOwn(runtimeProviders, runtimeId) ? runtimeProviders[runtimeId] : undefined;
+      const baseUrl = typeof runtimeProvider === "object" && runtimeProvider !== null
+        ? (runtimeProvider as Record<string, unknown>).base_url : undefined;
+      return typeof baseUrl === "string" && isPlatformProxyBinding(baseUrl, provision.providerId)
+        ? [{ provision, state: known }] : [];
     });
   } catch {
     // Private providers must remain usable when shared metadata is unavailable.
@@ -34,7 +56,9 @@ export function provisionModelProviderConnection(root: string) {
     if (url === "" || token === "") return undefined;
     // Runtime starts before provisions are applied, so membership is resolved
     // late and revoked providers stop receiving the platform connection.
-    if (!readManagedProviderProvisions(root).some(item => item.provision.providerId === providerId)) return undefined;
-    return { baseUrl: `${url}/p/${providerId}`, apiKey: token };
+    const managed = readManagedProviderProvisions(root).find(item =>
+      (item.state.runtimeProviderId ?? item.provision.providerId) === providerId);
+    if (managed === undefined) return undefined;
+    return { baseUrl: `${url}/p/${managed.provision.providerId}`, apiKey: token };
   };
 }

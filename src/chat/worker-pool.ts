@@ -113,7 +113,7 @@ function project(paths: VoxLoomPaths, sandboxPaths: VoxLoomPaths, userId: string
   // the platform proxy. Never project channel credentials or other providers.
   for (const file of [PROVISIONS_FILE, PROVISIONS_STATE_FILE]) readJson(join(source.root, file), true);
   const managed = readManagedProviderProvisions(source.root)
-    .filter(item => Object.hasOwn(models.providers, item.provision.providerId));
+    .filter(item => Object.hasOwn(models.providers, item.state.runtimeProviderId ?? item.provision.providerId));
   const provisions: SharedVoxLoomProvisions = {
     schemaVersion: 1, revision: 1, providers: managed.map(item => item.provision), channels: [],
   };

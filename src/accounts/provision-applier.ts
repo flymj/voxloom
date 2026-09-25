@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
 
 import { AerieExecutionLease } from "../aerie/execution-lease.ts";
+import { isPlatformProxyBinding } from "./provision-connection.ts";
 import {
   entryDigest,
   provisionsDigest,
@@ -83,53 +84,8 @@ async function applyTenantProvisionsLocked(options: ProvisionApplyOptions): Prom
 
   for (const provision of payload.providers) {
     const entry = entryDigest(provision);
-    const known = state.providers[provision.providerId];
-    const pendingEntry = `pending:${entry}`;
-    // Same catalog as last time, including a partial apply. Refresh this
-    // parent's proxy without rewriting models that already landed.
-    if (known?.digest === entry || known?.digest === pendingEntry) {
-      providers[provision.providerId] = known;
-      if (proxy === null) {
-        errors.push(`provider ${provision.providerId}: platform LLM proxy endpoint missing`);
-        continue;
-      }
-      try {
-        await options.runtimeConfig("runtime.config.upsert_provider", {
-          provider_id: provision.providerId,
-          label: provision.label,
-          base_url: `${proxy.url.replace(/\/+$/u, "")}/p/${provision.providerId}`,
-          api_key: proxy.token,
-          api_format: provision.apiFormat,
-        });
-      } catch (error) {
-        errors.push(`provider ${provision.providerId}: ${message(error)}`);
-        continue;
-      }
-      if (known.digest === entry) {
-        for (const modelId of known.models) {
-          for (const legacy of legacySharedModelIds(provision.providerId, modelId)) {
-            await deleteModelBestEffort(options, legacy);
-          }
-        }
-        continue;
-      }
-      const current = await runtimeSnapshot();
-      if (current === null) {
-        errors.push(`provider ${provision.providerId}: account model config unavailable; skipped to avoid clobbering account-owned entries`);
-        continue;
-      }
-      const synced = await syncProvisionModels(options, provision, known.models, true, current, true);
-      providers[provision.providerId] = {
-        digest: synced.errors.length > 0 ? pendingEntry : entry,
-        models: synced.models,
-      };
-      if (synced.errors.length > 0) {
-        errors.push(...synced.errors);
-        continue;
-      }
-      applied.push(`provider:${provision.providerId}`);
-      continue;
-    }
+    const known = Object.hasOwn(state.providers, provision.providerId)
+      ? state.providers[provision.providerId] : undefined;
     if (proxy === null) {
       if (known !== undefined) providers[provision.providerId] = known;
       errors.push(`provider ${provision.providerId}: platform LLM proxy endpoint missing`);
@@ -141,52 +97,55 @@ async function applyTenantProvisionsLocked(options: ProvisionApplyOptions): Prom
       errors.push(`provider ${provision.providerId}: account model config unavailable; skipped to avoid clobbering account-owned entries`);
       continue;
     }
-    const managed = known !== undefined;
     const proxyBase = `${proxy.url.replace(/\/+$/u, "")}/p/${provision.providerId}`;
-    const existingProvider = Object.prototype.hasOwnProperty.call(current.providers, provision.providerId)
-      ? current.providers[provision.providerId]
-      : undefined;
-    const storedUrl = typeof existingProvider === "object" && existingProvider !== null
-      ? String((existingProvider as Record<string, unknown>).base_url ?? "")
-      : "";
-    // A previous parent listener is still the platform binding. Only a
-    // different host or path is an account-owned endpoint.
-    const previousPlatformBinding = storedUrl.replace(/\/+$/u, "") !== proxyBase
-      && platformProxyBinding(storedUrl, provision.providerId);
-    const proxyOwned = storedUrl.replace(/\/+$/u, "") === proxyBase || previousPlatformBinding;
-    if (!managed && existingProvider !== undefined && !proxyOwned) {
-      errors.push(`provider ${provision.providerId}: collides with an account-owned provider; skipped`);
+    const runtimeProviderId = chooseRuntimeProviderId(current, provision.providerId, known, proxyBase);
+    if (runtimeProviderId === null) {
+      if (known !== undefined) providers[provision.providerId] = known;
+      errors.push(`provider ${provision.providerId}: no available tenant provider ID`);
       continue;
     }
+    const sameBinding = known !== undefined && (known.runtimeProviderId ?? provision.providerId) === runtimeProviderId;
+    const existingProvider = Object.hasOwn(current.providers, runtimeProviderId)
+      ? current.providers[runtimeProviderId] : undefined;
+    const adopted = !sameBinding && existingProvider !== undefined
+      ? selfOwnedProvisionModels(provision, current, runtimeProviderId)
+      : [];
+    const previousModels = sameBinding ? known.models : adopted;
+    const previousModelIds = sameBinding ? known.modelIds ?? {} : {};
     try {
       await options.runtimeConfig("runtime.config.upsert_provider", {
-        provider_id: provision.providerId,
+        provider_id: runtimeProviderId,
         label: provision.label,
         base_url: proxyBase,
         api_key: proxy.token,
         api_format: provision.apiFormat,
       });
+      const storedProvider = Object.hasOwn(current.providers, runtimeProviderId)
+        ? current.providers[runtimeProviderId] : undefined;
+      current.providers[runtimeProviderId] = {
+        ...(typeof storedProvider === "object" && storedProvider !== null ? storedProvider : {}),
+        base_url: proxyBase,
+      };
       // Provider ownership is established even when some catalog rows fail.
       // A pending digest keeps those rows retryable on the next sync/restart.
-      const adopted = previousPlatformBinding ? selfOwnedProvisionModels(provision, current) : [];
-      providers[provision.providerId] = { digest: `pending:${entry}`, models: known?.models ?? adopted };
+      providers[provision.providerId] = {
+        digest: `pending:${entry}`, models: previousModels,
+        runtimeProviderId, modelIds: previousModelIds,
+      };
       const synced = await syncProvisionModels(
-        options,
-        provision,
-        known?.models ?? adopted,
-        managed || previousPlatformBinding,
-        current,
-        previousPlatformBinding && known === undefined,
+        options, provision, previousModels, previousModelIds, runtimeProviderId, current,
       );
       providers[provision.providerId] = {
         digest: synced.errors.length > 0 ? `pending:${entry}` : entry,
         models: synced.models,
+        runtimeProviderId,
+        modelIds: synced.modelIds,
       };
       if (synced.errors.length > 0) {
         errors.push(...synced.errors);
         continue;
       }
-      applied.push(`provider:${provision.providerId}`);
+      if (known?.digest !== entry || !sameBinding) applied.push(`provider:${provision.providerId}`);
     } catch (error) {
       if (known !== undefined && providers[provision.providerId] === undefined) providers[provision.providerId] = known;
       errors.push(`provider ${provision.providerId}: ${message(error)}`);
@@ -194,16 +153,35 @@ async function applyTenantProvisionsLocked(options: ProvisionApplyOptions): Prom
   }
   for (const providerId of Object.keys(state.providers)) {
     if (payload.providers.some((item) => item.providerId === providerId)) continue;
+    const known = state.providers[providerId]!;
+    const runtimeProviderId = known.runtimeProviderId ?? providerId;
+    const current = await runtimeSnapshot();
+    if (current === null) {
+      providers[providerId] = known;
+      errors.push(`provider ${providerId} removal: account model config unavailable`);
+      continue;
+    }
+    const existingProvider = Object.hasOwn(current.providers, runtimeProviderId)
+      ? current.providers[runtimeProviderId] : undefined;
+    if (existingProvider !== undefined && !isPlatformProxyBinding(providerUrl(existingProvider), providerId)) {
+      providers[providerId] = known;
+      errors.push(`provider ${providerId} removal: tenant provider ID is no longer platform-owned`);
+      continue;
+    }
     try {
-      for (const modelId of state.providers[providerId]?.models ?? []) {
-        await deleteModelBestEffort(options, sharedModelId(providerId, modelId));
+      for (const modelId of known.models) {
+        await deleteOwnedModelBestEffort(options, current,
+          previousModelId(known.modelIds ?? {}, modelId) ?? sharedModelId(providerId, modelId), runtimeProviderId);
         for (const legacy of legacySharedModelIds(providerId, modelId)) {
-          await deleteModelBestEffort(options, legacy);
+          await deleteOwnedModelBestEffort(options, current, legacy, runtimeProviderId);
         }
       }
-      await options.runtimeConfig("runtime.config.delete_provider", {
-        provider_id: providerId,
-      });
+      if (Object.values(current.catalog).some((model) => modelProviderId(model) === runtimeProviderId)) {
+        throw new Error("untracked catalog models remain bound to this provider");
+      }
+      if (existingProvider !== undefined) {
+        await options.runtimeConfig("runtime.config.delete_provider", { provider_id: runtimeProviderId });
+      }
       applied.push(`provider:${providerId} removed`);
     } catch (error) {
       providers[providerId] = state.providers[providerId]!;
@@ -322,6 +300,73 @@ function sharedModelId(providerId: string, modelId: string): string {
   return `${safeProvider.slice(0, 95)}.${digest}`.slice(0, 128);
 }
 
+function providerUrl(value: unknown): string {
+  return typeof value === "object" && value !== null
+    ? String((value as Record<string, unknown>).base_url ?? "") : "";
+}
+
+function modelProviderId(value: unknown): string | null {
+  if (typeof value !== "object" || value === null) return null;
+  const record = value as Record<string, unknown>;
+  const id = record.provider ?? record.provider_id;
+  return typeof id === "string" ? id : null;
+}
+
+function modelUpstreamId(value: unknown): string | null {
+  if (typeof value !== "object" || value === null) return null;
+  const id = (value as Record<string, unknown>).model;
+  return typeof id === "string" ? id : null;
+}
+
+function platformProviderAlias(providerId: string, attempt: number): string {
+  const hash = createHash("sha256").update(providerId).digest("hex").slice(0, 24);
+  return `voxloom-shared-${hash}${attempt === 0 ? "" : `-${attempt}`}`;
+}
+
+function chooseRuntimeProviderId(
+  snapshot: RuntimeSnapshot,
+  providerId: string,
+  known: ProvisionsState["providers"][string] | undefined,
+  proxyBase: string,
+): string | null {
+  const candidates = [known?.runtimeProviderId ?? providerId, ...Array.from({ length: 32 }, (_, index) =>
+    platformProviderAlias(providerId, index))];
+  for (const candidate of new Set(candidates)) {
+    const existing = Object.hasOwn(snapshot.providers, candidate) ? snapshot.providers[candidate] : undefined;
+    if (existing === undefined) return candidate;
+    const url = providerUrl(existing).replace(/\/+$/u, "");
+    if (url === proxyBase || isPlatformProxyBinding(url, providerId)) return candidate;
+  }
+  return null;
+}
+
+function fallbackSharedModelId(providerId: string, modelId: string, attempt: number): string {
+  const hash = createHash("sha256").update(`${providerId}\0${modelId}\0${attempt}`).digest("hex").slice(0, 32);
+  return `voxloom-shared-model-${hash}`;
+}
+
+function chooseRuntimeModelId(
+  snapshot: RuntimeSnapshot,
+  providerId: string,
+  runtimeProviderId: string,
+  modelId: string,
+  previousId: string | undefined,
+): string | null {
+  const candidates = [previousId ?? sharedModelId(runtimeProviderId, modelId),
+    ...Array.from({ length: 32 }, (_, index) => fallbackSharedModelId(providerId, modelId, index))];
+  for (const candidate of new Set(candidates)) {
+    const existing = Object.hasOwn(snapshot.catalog, candidate) ? snapshot.catalog[candidate] : undefined;
+    if (existing === undefined) return candidate;
+    if (modelProviderId(existing) === runtimeProviderId &&
+        (modelUpstreamId(existing) === null || modelUpstreamId(existing) === modelId)) return candidate;
+  }
+  return null;
+}
+
+function previousModelId(previousIds: Readonly<Record<string, string>>, modelId: string): string | undefined {
+  return Object.hasOwn(previousIds, modelId) ? previousIds[modelId] : undefined;
+}
+
 // Pre-rename applies registered `provider/model`; those rows orphaned by the
 // rename are best-effort pruned whenever a shared provider is re-synced.
 function legacySharedModelIds(providerId: string, modelId: string): string[] {
@@ -330,12 +375,16 @@ function legacySharedModelIds(providerId: string, modelId: string): string[] {
   return [...new Set(candidates.filter((candidate) => candidate !== current && candidate.length <= 128))];
 }
 
-async function deleteModelBestEffort(
+async function deleteOwnedModelBestEffort(
   options: { runtimeConfig: ProvisionRuntimeConfig },
+  snapshot: RuntimeSnapshot,
   modelId: string,
+  runtimeProviderId: string,
 ): Promise<void> {
+  if (modelProviderId(snapshot.catalog[modelId]) !== runtimeProviderId) return;
   try {
     await options.runtimeConfig("runtime.config.delete_model", { model_id: modelId });
+    delete snapshot.catalog[modelId];
   } catch {
     // Legacy rows may already be gone; pruning must not fail the sync.
   }
@@ -361,71 +410,74 @@ async function syncProvisionModels(
   options: { runtimeConfig: ProvisionRuntimeConfig },
   provision: SharedProviderProvision,
   previous: readonly string[],
-  managed: boolean,
+  previousIds: Readonly<Record<string, string>>,
+  runtimeProviderId: string,
   snapshot: RuntimeSnapshot,
-  preserveOwnedModels = false,
-): Promise<{ errors: string[]; models: string[] }> {
+): Promise<{ errors: string[]; models: string[]; modelIds: Record<string, string> }> {
   const errors: string[] = [];
   const models = new Set<string>();
+  const modelIds: Record<string, string> = Object.create(null);
   for (const modelId of previous) {
     if (provision.models.includes(modelId)) continue;
-    await deleteModelBestEffort(options, sharedModelId(provision.providerId, modelId));
+    await deleteOwnedModelBestEffort(options, snapshot,
+      previousModelId(previousIds, modelId) ?? sharedModelId(provision.providerId, modelId), runtimeProviderId);
     for (const legacy of legacySharedModelIds(provision.providerId, modelId)) {
-      await deleteModelBestEffort(options, legacy);
+      await deleteOwnedModelBestEffort(options, snapshot, legacy, runtimeProviderId);
     }
   }
   for (const modelId of provision.models) {
-    const runtimeId = sharedModelId(provision.providerId, modelId);
+    const runtimeId = chooseRuntimeModelId(snapshot, provision.providerId, runtimeProviderId,
+      modelId, previousModelId(previousIds, modelId));
+    if (runtimeId === null) {
+      errors.push(`model ${modelId}: no available tenant model ID`);
+      continue;
+    }
     const catalogEntry = Object.prototype.hasOwnProperty.call(snapshot.catalog, runtimeId)
       ? snapshot.catalog[runtimeId]
       : undefined;
-    const selfOwned = typeof catalogEntry === "object" && catalogEntry !== null &&
-      (catalogEntry as Record<string, unknown>).provider === provision.providerId;
-    // Owning a provider never grants ownership of a colliding catalog row.
-    if (catalogEntry !== undefined && !selfOwned) {
-      errors.push(`model ${runtimeId}: collides with an account-owned model; skipped`);
-      continue;
-    }
-    if (selfOwned && previous.includes(modelId)) models.add(modelId);
-    if (managed) {
-      for (const legacy of legacySharedModelIds(provision.providerId, modelId)) {
-        await deleteModelBestEffort(options, legacy);
-      }
+    const selfOwned = catalogEntry !== undefined && modelProviderId(catalogEntry) === runtimeProviderId;
+    for (const legacy of legacySharedModelIds(provision.providerId, modelId)) {
+      await deleteOwnedModelBestEffort(options, snapshot, legacy, runtimeProviderId);
     }
     // A later retry of the same catalog must not wipe capabilities probed
     // after the row first landed.
-    if (preserveOwnedModels && selfOwned && previous.includes(modelId)) continue;
+    if (selfOwned && previous.includes(modelId) &&
+      (previousModelId(previousIds, modelId) ?? sharedModelId(runtimeProviderId, modelId)) === runtimeId) {
+      models.add(modelId);
+      modelIds[modelId] = runtimeId;
+      continue;
+    }
     try {
       await options.runtimeConfig("runtime.config.upsert_model", {
         model_id: runtimeId,
-        provider_id: provision.providerId,
+        provider_id: runtimeProviderId,
         upstream_model: modelId,
         label: `${provision.label} ${modelId}`,
         capabilities: ["text_generation"],
       });
       models.add(modelId);
+      modelIds[modelId] = runtimeId;
+      const storedModel = snapshot.catalog[runtimeId];
+      snapshot.catalog[runtimeId] = {
+        ...(typeof storedModel === "object" && storedModel !== null ? storedModel : {}),
+        provider: runtimeProviderId,
+        model: modelId,
+      };
     } catch (error) {
       errors.push(`model ${runtimeId}: ${message(error)}`);
     }
   }
-  return { errors, models: [...models] };
+  return { errors, models: [...models], modelIds };
 }
 
-function platformProxyBinding(baseUrl: string, providerId: string): boolean {
-  try {
-    const url = new URL(baseUrl);
-    const loopback = url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "::1";
-    return loopback && url.pathname.replace(/\/+$/u, "") === `/p/${providerId}`;
-  } catch {
-    return false;
-  }
-}
-
-function selfOwnedProvisionModels(provision: SharedProviderProvision, snapshot: RuntimeSnapshot): string[] {
+function selfOwnedProvisionModels(
+  provision: SharedProviderProvision,
+  snapshot: RuntimeSnapshot,
+  runtimeProviderId: string,
+): string[] {
   return provision.models.filter(modelId => {
-    const entry = snapshot.catalog[sharedModelId(provision.providerId, modelId)];
-    return typeof entry === "object" && entry !== null
-      && (entry as Record<string, unknown>).provider === provision.providerId;
+    const entry = snapshot.catalog[sharedModelId(runtimeProviderId, modelId)];
+    return modelProviderId(entry) === runtimeProviderId;
   });
 }
 

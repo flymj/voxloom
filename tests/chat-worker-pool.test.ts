@@ -310,21 +310,25 @@ test("an incomplete owner-only draft does not block a configured published agent
   } finally { projected.close(); }
 });
 
-test("chat projects only selected managed provider ownership and refreshes withdrawn membership", async () => {
+test("chat projects only selected managed provider ownership, including runtime aliases", async () => {
   const f = fixture();
+  f.models.providers.visible.base_url = "http://127.0.0.1:43111/p/platform-source";
+  writeFileSync(join(f.layout.paths.runtimeDataDir, "runtime-models.json"), JSON.stringify(f.models));
   const provision = (providerId: string) => ({ providerId, label: providerId, apiFormat: "openai" as const, models: ["selected"] });
   writeSharedProvisionsRoot(f.layout.root, { schemaVersion: 1, revision: 5,
-    providers: [provision("visible"), provision("private"), provision("collision")],
+    providers: [provision("platform-source"), provision("private"), provision("collision")],
     channels: [{ key: "bot", displayName: "Bot", clientId: "bot-id", robotCode: "bot", clientSecret: "never-project-this" }],
   });
   writeProvisionsStateRoot(f.layout.root, { digest: "source", appliedAt: "now", errors: ["private diagnostic"],
-    providers: { visible: { digest: "visible", models: ["selected"] }, private: { digest: "private", models: ["selected"] } },
+    providers: { "platform-source": { digest: "source", models: ["selected"], runtimeProviderId: "visible" },
+      private: { digest: "private", models: ["selected"] } },
     channels: { bot: { digest: "bot", connectionId: "private-connection", retired: false } },
   });
   await f.pool.ensure(f.userId);
-  expect(readSharedProvisionsRoot(f.destination.root).providers.map(provider => provider.providerId)).toEqual(["visible"]);
+  expect(readSharedProvisionsRoot(f.destination.root).providers.map(provider => provider.providerId)).toEqual(["platform-source"]);
   expect(readSharedProvisionsRoot(f.destination.root).channels).toEqual([]);
-  expect(Object.keys(readProvisionsStateRoot(f.destination.root)!.providers)).toEqual(["visible"]);
+  expect(Object.keys(readProvisionsStateRoot(f.destination.root)!.providers)).toEqual(["platform-source"]);
+  expect(readProvisionsStateRoot(f.destination.root)!.providers["platform-source"]?.runtimeProviderId).toBe("visible");
   expect(readProvisionsStateRoot(f.destination.root)!.channels).toEqual({});
   expect(readProvisionsStateRoot(f.destination.root)!.errors).toEqual([]);
   const projectedText = readFileSync(join(f.destination.root, "provisions.json"), "utf8") + readFileSync(join(f.destination.root, "provisions-state.json"), "utf8");

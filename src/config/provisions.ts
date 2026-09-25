@@ -100,7 +100,14 @@ export interface ProvisionsState {
   digest: string;
   appliedAt: string;
   errors: string[];
-  providers: Record<string, { digest: string; models: string[] }>;
+  providers: Record<string, {
+    digest: string;
+    models: string[];
+    /** Tenant Runtime ID; absent in state written before provider aliasing. */
+    runtimeProviderId?: string | undefined;
+    /** Upstream model to tenant Runtime catalog ID; absent for old state. */
+    modelIds?: Record<string, string> | undefined;
+  }>;
   channels: Record<string, { digest: string; connectionId: string; retired: boolean }>;
 }
 
@@ -135,7 +142,12 @@ const stateSchema = z
     errors: z.array(z.string()).max(256),
     providers: z.record(
       z.string(),
-      z.object({ digest: z.string().min(1), models: z.array(z.string().min(1).max(200)).max(128).default([]) }).strict(),
+      z.object({
+        digest: z.string().min(1),
+        models: z.array(z.string().min(1).max(200)).max(128).default([]),
+        runtimeProviderId: providerIdSchema.optional(),
+        modelIds: z.record(z.string(), z.string().min(1).max(128)).optional(),
+      }).strict(),
     ),
     channels: z.record(
       z.string(),

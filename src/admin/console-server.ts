@@ -31,13 +31,16 @@ import { handleAccountAdminRequest } from "../accounts/admin-api.ts";
 import { revokeLlmProxyToken } from "./llm-proxy.ts";
 import { AccountHttp } from "../accounts/http.ts";
 import { applyTenantProvisions } from "../accounts/provision-applier.ts";
+import { readManagedProviderProvisions } from "../accounts/provision-connection.ts";
 import { prepareAccountTenant } from "../accounts/tenant-layout.ts";
 import { KnowLoomTenantReconciler } from "../knowledge/tenant-reconciler.ts";
 import { proxyAccountRequest } from "../accounts/gateway.ts";
 import {
+  PROVISIONS_STATE_FILE,
   mutateProvisionsRoot,
   presentProvisions,
   readProvisionsRoot,
+  readProvisionsStateRoot,
   readSharedProvisionsRoot,
   withChannelProvision,
   withProviderProvision,
@@ -850,7 +853,17 @@ async function routeRequest(
   const sharedProviderIds = (): Set<string> | null => {
     if (accountWorker !== true) return new Set();
     try {
-      return new Set(readSharedProvisionsRoot(provisionsRoot).providers.map((provider) => provider.providerId));
+      const shared = readSharedProvisionsRoot(provisionsRoot);
+      const state = readProvisionsStateRoot(provisionsRoot);
+      if (state === null) return existsSync(join(provisionsRoot, PROVISIONS_STATE_FILE)) ? null : new Set();
+      const active = new Set(readManagedProviderProvisions(provisionsRoot).map(item =>
+        item.state.runtimeProviderId ?? item.provision.providerId));
+      return new Set(shared.providers.flatMap((provider) => {
+        const applied = Object.hasOwn(state.providers, provider.providerId)
+          ? state.providers[provider.providerId] : undefined;
+        const runtimeId = applied?.runtimeProviderId ?? provider.providerId;
+        return applied === undefined || !active.has(runtimeId) ? [] : [runtimeId];
+      }));
     } catch {
       // Fail closed: an unreadable tenant provisions file must not unmask
       // platform endpoints, so every provider is treated as shared.

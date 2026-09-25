@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { startAdminConsole } from "../src/admin/console-server.ts";
 import { CONSOLE_JS } from "../src/admin/console-assets.ts";
 import { resolvePaths } from "../src/config/paths.ts";
+import { writeProvisionsStateRoot } from "../src/config/provisions.ts";
 import { Registry } from "../src/storage/registry.ts";
 
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -203,13 +204,22 @@ test("platform-shared providers are visible and usable in account consoles but r
     schemaVersion: 1,
     revision: 1,
     channels: [],
-    providers: [{
-      providerId: "platform",
-      label: "Platform",
-      apiFormat: "openai",
-      models: ["gpt-4o"],
-    }],
+    providers: [
+      { providerId: "platform", label: "Platform", apiFormat: "openai", models: ["gpt-4o"] },
+      { providerId: "collision", label: "Collision", apiFormat: "openai", models: ["gpt-4o"] },
+    ],
   }));
+  writeProvisionsStateRoot(root, { digest: "provisions", appliedAt: "now", errors: [], channels: {}, providers: {
+    platform: { digest: "platform", models: ["gpt-4o"] },
+    collision: { digest: "collision", models: ["gpt-4o"], runtimeProviderId: "voxloom-shared-collision",
+      modelIds: { "gpt-4o": "voxloom-shared-collision.gpt-4o" } },
+  } });
+  mkdirSync(paths.runtimeDataDir, { recursive: true });
+  writeFileSync(join(paths.runtimeDataDir, "runtime-models.json"), JSON.stringify({ providers: {
+    platform: { base_url: "http://127.0.0.1:9/p/platform" },
+    collision: { base_url: "https://private.invalid/v1" },
+    "voxloom-shared-collision": { base_url: "http://127.0.0.1:9/p/collision" },
+  } }));
   const leaf = await startAdminConsole({
     paths,
     port: 0,
@@ -220,10 +230,14 @@ test("platform-shared providers are visible and usable in account consoles but r
         config: {
           providers: {
             platform: { label: "Platform", base_url: "http://127.0.0.1:9/p/platform" },
+            collision: { label: "Private Collision", base_url: "https://private.invalid/v1" },
+            "voxloom-shared-collision": { label: "Shared Collision", base_url: "http://127.0.0.1:9/p/collision" },
             own: { label: "Own", base_url: "https://own.invalid/v1" },
           },
           catalog: {
             "platform.gpt-4o": { provider: "platform", model: "gpt-4o" },
+            "collision.gpt-4o": { provider: "collision", model: "gpt-4o" },
+            "voxloom-shared-collision.gpt-4o": { provider: "voxloom-shared-collision", model: "gpt-4o" },
             "own:model": { provider: "own", model: "model" },
           },
         },
@@ -243,7 +257,12 @@ test("platform-shared providers are visible and usable in account consoles but r
   expect(models.providers.platform).toMatchObject({ base_url: "", shared: true });
   expect(models.providers.own!).toMatchObject({ base_url: "https://own.invalid/v1" });
   expect(models.providers.own!.shared).toBeUndefined();
+  expect(models.providers.collision).toMatchObject({ base_url: "https://private.invalid/v1" });
+  expect(models.providers.collision!.shared).toBeUndefined();
+  expect(models.providers["voxloom-shared-collision"]).toMatchObject({ base_url: "", shared: true });
   expect(models.catalog["platform.gpt-4o"]).toMatchObject({ shared: true });
+  expect(models.catalog["collision.gpt-4o"]!.shared).toBeUndefined();
+  expect(models.catalog["voxloom-shared-collision.gpt-4o"]).toMatchObject({ shared: true });
   expect(models.catalog["own:model"]!.shared).toBeUndefined();
   expect(JSON.stringify(models)).not.toContain("127.0.0.1:9");
   const providerWrite = await call("/models/providers/platform", "PUT", {
@@ -256,5 +275,11 @@ test("platform-shared providers are visible and usable in account consoles but r
   const modelDelete = await call("/models/platform.gpt-4o/delete", "POST", {});
   expect(modelDelete.status).toBe(403);
   expect((await call("/models/providers/platform/delete", "POST", {})).status).toBe(403);
+  expect((await call("/models/providers/collision", "PUT", {
+    label: "Private", baseUrl: "https://private.invalid/v2", apiKey: "own-key", apiFormat: "openai",
+  })).status).toBe(200);
+  expect((await call("/models/providers/voxloom-shared-collision/delete", "POST", {})).status).toBe(403);
+  expect((await call("/models/collision.gpt-4o/delete", "POST", {})).status).toBe(200);
+  expect((await call("/models/voxloom-shared-collision.gpt-4o/delete", "POST", {})).status).toBe(403);
   expect((await call("/models/own:model/delete", "POST", {})).status).toBe(200);
 });
