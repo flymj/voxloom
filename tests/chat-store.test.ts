@@ -100,11 +100,54 @@ test("stream replay updates the same authored message and cannot resurrect a can
     streamSeq: 2,
   });
   const history = store.messages(bob.userId, room.id).messages;
-  expect(history[1]).toMatchObject({ body: "First", state: "failed" });
+  expect(history[1]).toMatchObject({ body: "First", state: "failed", triggerMessageId: run.messageId });
+  expect(store.events(bob.userId, 0).filter(item => item.event.type === "message")
+    .at(-1)?.event).toMatchObject({ message: { state: "failed", triggerMessageId: run.messageId } });
   expect(JSON.stringify(store.events(bob.userId, 0))).not.toContain(
     "Secret after revocation",
   );
   expect(store.activeRuns()).toHaveLength(0);
+});
+
+test("concurrent direct replies identify their own triggering messages across history and live events", () => {
+  const store = fixture();
+  const room = store.openDirect(bob, agent);
+  const first = store.admit(bob, room.id, "First question", "first", agent);
+  const second = store.admit(bob, room.id, "Second question", "second", agent);
+  expect(first.message.id).not.toBe(second.message.id);
+
+  store.output(second.run.runId, 1, {
+    messageKey: "answer", body: "Second partial", state: "streaming", streamId: "second-stream", streamSeq: 1,
+  });
+  store.output(first.run.runId, 1, {
+    messageKey: "answer", body: "First answer", state: "published", streamId: "first-stream", streamSeq: 1,
+  });
+  store.output(second.run.runId, 2, {
+    messageKey: "answer", body: "Second answer", state: "published", streamId: "second-stream", streamSeq: 2,
+  });
+
+  const history = store.messages(bob.userId, room.id).messages;
+  const replies = history.filter(item => item.actorId === agent.id);
+  expect(history.filter(item => item.actorId === `human:${bob.userId}`).every(item => item.triggerMessageId === undefined)).toBe(true);
+  expect(replies.map(item => [item.body, item.triggerMessageId])).toEqual([
+    ["Second answer", second.message.id],
+    ["First answer", first.message.id],
+  ]);
+  expect(store.getMessage(replies[0]!.id)?.triggerMessageId).toBe(second.message.id);
+  expect(store.room(bob.userId, room.id).lastMessage?.triggerMessageId).toBe(first.message.id);
+
+  const events = store.events(bob.userId, 0).map(item => item.event);
+  expect(events.filter(event => event.type === "message" && event.author.id === agent.id)
+    .map(event => event.type === "message" ? [event.message.body, event.message.triggerMessageId] : null)).toEqual([
+      ["Second partial", second.message.id],
+      ["First answer", first.message.id],
+    ]);
+  expect(events.filter(event => event.type === "stream")
+    .map(event => event.type === "stream" ? [event.body, event.triggerMessageId] : null)).toEqual([
+      ["Second partial", second.message.id],
+      ["First answer", first.message.id],
+      ["Second answer", second.message.id],
+    ]);
 });
 
 test("history pagination and live events never cross room membership", () => {

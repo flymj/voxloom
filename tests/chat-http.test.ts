@@ -94,10 +94,11 @@ test("Chat HTTP requires human authentication and returns room-scoped Agent sele
   expect((await f.request("/session", undefined, "")).status).toBe(401);
   const session = (await (await f.request("/session")).json()) as {
     actor: { id: string };
-    capabilities: { groupRooms: boolean };
+    capabilities: { groupRooms: boolean; replyCorrelation: boolean };
   };
   expect(session.actor.id).toBe(`human:${f.b.user.userId}`);
   expect(session.capabilities.groupRooms).toBe(true);
+  expect(session.capabilities.replyCorrelation).toBe(true);
   const opened = await f.request("/rooms/direct", {
     agentRef: {
       ownerAccountId: f.agent.ownerAccountId,
@@ -211,6 +212,79 @@ test("session event cursor resumes only new events while history remains paginat
   expect(frame).toContain('"body":"after cursor"');
   expect(frame).not.toContain("old history");
   await reader.cancel();
+});
+
+test("polled messages and live frames expose the sent message that triggered an Agent reply", async () => {
+  const f = await fixture();
+  const room = f.store.openDirect(f.b.user, f.agent);
+  const sent = await f.request(`/rooms/${room.id}/messages`, { body: "Please answer" }, f.b.sessionToken, { "idempotency-key": "answer" });
+  const { message: trigger } = await sent.json() as { message: { id: string } };
+  const cursor = f.store.eventCursor();
+  const run = f.store.activeRuns().find(item => item.messageId === trigger.id)!;
+  f.store.output(run.runId, 1, { messageKey: "reply", body: "Here is the answer", state: "published", streamId: "reply", streamSeq: 1 });
+
+  const history = await (await f.request(`/rooms/${room.id}/messages`)).json() as {
+    messages: Array<{ body: string; triggerMessageId?: string }>;
+  };
+  expect(history.messages.map(item => [item.body, item.triggerMessageId])).toEqual([
+    ["Please answer", undefined],
+    ["Here is the answer", trigger.id],
+  ]);
+
+  const live = await f.request("/live", undefined, f.b.sessionToken, { "last-event-id": String(cursor) });
+  const reader = live.body!.getReader();
+  await reader.read(); // connection comment
+  const frames = [];
+  for (let i = 0; i < 2; i++) {
+    const frame = new TextDecoder().decode((await reader.read()).value);
+    frames.push(JSON.parse(frame.split("data: ")[1]!.split("\n")[0]!) as Record<string, unknown>);
+  }
+  expect(frames[0]).toMatchObject({ type: "message", message: { body: "Here is the answer", triggerMessageId: trigger.id } });
+  expect(frames[1]).toMatchObject({ type: "stream", body: "Here is the answer", triggerMessageId: trigger.id });
+  await reader.cancel();
+});
+
+test("cancelling one accepted direct message leaves another run in the same room active", async () => {
+  const f = await fixture();
+  const room = f.store.openDirect(f.b.user, f.agent);
+  const send = async (body: string, key: string) => {
+    const response = await f.request(`/rooms/${room.id}/messages`, { body }, f.b.sessionToken, { "idempotency-key": key });
+    return (await response.json() as { message: { id: string } }).message;
+  };
+  const first = await send("First question", "first");
+  const second = await send("Second question", "second");
+  const firstRun = f.store.activeRuns().find(run => run.messageId === first.id)!;
+  const secondRun = f.store.activeRuns().find(run => run.messageId === second.id)!;
+  f.store.markRunning(firstRun.runId);
+  f.store.output(firstRun.runId, 1, { messageKey: "reply", body: "Partial answer", state: "streaming", streamId: "reply", streamSeq: 1 });
+
+  const cancel = () => f.request(`/rooms/${room.id}/messages/${first.id}/cancel`, {});
+  const response = await cancel();
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({ cancelled: 1 });
+  expect(f.store.getRun(firstRun.runId)?.status).toBe("cancelled");
+  expect(f.store.getRun(secondRun.runId)?.status).toBe("queued");
+  expect(f.store.pendingCancellations().map(run => run.runId)).toEqual([firstRun.runId]);
+  expect(f.store.messages(f.b.user.userId, room.id).messages.find(message => message.body === "Partial answer")?.state).toBe("failed");
+
+  f.store.output(firstRun.runId, 2, { messageKey: "reply", body: "Too late", state: "published", streamId: "reply", streamSeq: 2 });
+  expect(f.store.messages(f.b.user.userId, room.id).messages.some(message => message.body === "Too late")).toBe(false);
+  expect(await (await cancel()).json()).toEqual({ cancelled: 0 });
+  expect(f.store.getRun(secondRun.runId)?.status).toBe("queued");
+});
+
+test("a room member cannot cancel another sender's accepted message", async () => {
+  const f = await fixture();
+  const room = f.store.createGroup(f.b.user, { title: "Shared", humans: [f.a.user], agents: [f.agent] });
+  const handle = room.members.find(member => member.kind === "agent")!.handle;
+  const sent = await f.request(`/rooms/${room.id}/messages`, { body: `@${handle} review` }, f.b.sessionToken, { "idempotency-key": "review" });
+  const { message } = await sent.json() as { message: { id: string } };
+  const run = f.store.activeRuns()[0]!;
+  const path = `/rooms/${room.id}/messages/${message.id}/cancel`;
+
+  expect((await f.request(path, {}, f.a.sessionToken)).status).toBe(404);
+  expect(f.store.getRun(run.runId)?.status).toBe("queued");
+  expect(await (await f.request(path, {}, f.b.sessionToken)).json()).toEqual({ cancelled: 1 });
 });
 
 

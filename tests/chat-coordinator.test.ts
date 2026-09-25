@@ -113,6 +113,38 @@ test("revocation during in-flight worker polling blocks history and remains canc
   coordinator.close();
 });
 
+test("per-trigger cancellation reaches the worker during polling without stopping another run", async () => {
+  const f = fixture();
+  const other = f.store.admit(f.user, f.room.id, "another question", "two", f.agent);
+  const polling = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const cancelled: string[] = [];
+  const port: ChatExecutionPort = {
+    dispatch: async () => {},
+    cancel: async run => { cancelled.push(run.runId); },
+    poll: async run => {
+      if (run.runId !== f.run.runId) return { events: [], complete: false };
+      polling.resolve();
+      await release.promise;
+      return { events: [{ sequence: 1, output: {
+        messageKey: "reply", body: "late answer", state: "published", streamId: "reply", streamSeq: 1,
+      } }], complete: true };
+    },
+  };
+  const coordinator = new ChatCoordinator(f.store, { list: () => [f.agent], get: () => f.agent }, port);
+  const pending = coordinator.tick();
+  await polling.promise;
+  expect(f.store.cancelMessageRuns(f.user.userId, f.room.id, f.run.messageId)).toBe(1);
+  release.resolve();
+  await pending;
+
+  expect(cancelled).toEqual([f.run.runId]);
+  expect(f.store.pendingCancellations()).toEqual([]);
+  expect(f.store.getRun(other.run.runId)?.status).toBe("running");
+  expect(f.store.messages(f.user.userId, f.room.id).messages.some(message => message.body === "late answer")).toBe(false);
+  coordinator.close();
+});
+
 test("cancellation is retried durably after a worker transport failure", async () => {
   const f = fixture();
   let attempts = 0;

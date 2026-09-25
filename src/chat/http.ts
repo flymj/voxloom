@@ -81,6 +81,7 @@ export class ChatHttp {
             agentDirectory: true,
             directRooms: true,
             streaming: true,
+            replyCorrelation: true,
             tokenStreaming: false,
             toolExecution: false,
             groupRooms: true,
@@ -138,6 +139,17 @@ export class ChatHttp {
         return accountJson(200, { tasks: this.options.listTasks?.(user.userId) ?? [] });
       if (path === "/live" && request.method === "GET")
         return this.#live(request, user.userId);
+      const cancelMessage = path.match(/^\/rooms\/([^/]+)\/messages\/([^/]+)\/cancel$/u);
+      if (cancelMessage !== null && request.method === "POST") {
+        const roomId = decodeURIComponent(cancelMessage[1]!);
+        const messageId = decodeURIComponent(cancelMessage[2]!);
+        store.requireMember(user.userId, roomId);
+        z.object({}).strict().parse(await readAccountJson(request));
+        requireUser();
+        const cancelled = store.cancelMessageRuns(user.userId, roomId, messageId);
+        this.options.wake?.();
+        return accountJson(200, { cancelled });
+      }
       const match = path.match(/^\/rooms\/([^/]+)(?:\/(messages))?$/u);
       if (match !== null) {
         const roomId = decodeURIComponent(match[1]!);

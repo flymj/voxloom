@@ -50,6 +50,7 @@ interface MessageRow {
   stream_seq: number;
   created_at: number;
   updated_at: number;
+  trigger_message_id?: string | null;
 }
 interface RunRow {
   id: string;
@@ -73,6 +74,7 @@ function message(row: MessageRow): ChatMessage {
     id: row.id,
     roomId: row.room_id,
     actorId: row.actor_id,
+    ...(row.trigger_message_id == null ? {} : { triggerMessageId: row.trigger_message_id }),
     body: row.body,
     state: row.state,
     streamSeq: row.stream_seq,
@@ -288,6 +290,19 @@ export class ChatStore {
       return active.length;
     }).immediate();
   }
+  cancelMessageRuns(userId: string, roomId: string, messageId: string): number {
+    return this.db.transaction(() => {
+      this.requireMember(userId, roomId);
+      const trigger = this.db.query(`SELECT 1 FROM chat_messages
+        WHERE id=? AND room_id=? AND requester_id=? AND actor_id=?
+          AND run_id IS NULL AND state='published'`).get(messageId, roomId, userId, `human:${userId}`);
+      if (trigger === null) throw new ChatError(404, "not_found");
+      const active = this.db.query(`SELECT id FROM chat_runs
+        WHERE room_id=? AND message_id=? AND status IN ('queued','running')`).all(roomId, messageId) as { id: string }[];
+      for (const run of active) this.cancel(run.id);
+      return active.length;
+    }).immediate();
+  }
   #validMessage(body: string, clientKey: string): void {
     if (!body.trim() || body.length > 64_000 || !clientKey || clientKey.length > 200) throw new ChatError(400, "invalid_request");
   }
@@ -494,7 +509,9 @@ export class ChatStore {
     const members = this.roomMembers(id);
     const last = this.db
       .query(
-        "SELECT * FROM chat_messages WHERE room_id=? ORDER BY sequence DESC LIMIT 1",
+        `SELECT m.*,run.message_id AS trigger_message_id FROM chat_messages m
+         LEFT JOIN chat_runs run ON run.id=m.run_id AND run.room_id=m.room_id
+         WHERE m.room_id=? ORDER BY m.sequence DESC LIMIT 1`,
       )
       .get(id) as MessageRow | null;
     return {
@@ -534,7 +551,8 @@ export class ChatStore {
   }
   getMessage(id: string): ChatMessage | null {
     const row = this.db
-      .query("SELECT * FROM chat_messages WHERE id=?")
+      .query(`SELECT m.*,run.message_id AS trigger_message_id FROM chat_messages m
+        LEFT JOIN chat_runs run ON run.id=m.run_id AND run.room_id=m.room_id WHERE m.id=?`)
       .get(id) as MessageRow | null;
     return row === null ? null : message(row);
   }
@@ -725,6 +743,7 @@ export class ChatStore {
             state: output.state,
             authorActorId: actorId,
             runId,
+            triggerMessageId: current.messageId,
             streamId: output.streamId,
             streamSeq: output.streamSeq,
           });
@@ -757,7 +776,9 @@ export class ChatStore {
     }
     const rows = this.db
       .query(
-        "SELECT * FROM chat_messages WHERE room_id=? AND sequence<? ORDER BY sequence DESC LIMIT ?",
+        `SELECT m.*,run.message_id AS trigger_message_id FROM chat_messages m
+         LEFT JOIN chat_runs run ON run.id=m.run_id AND run.room_id=m.room_id
+         WHERE m.room_id=? AND m.sequence<? ORDER BY m.sequence DESC LIMIT ?`,
       )
       .all(roomId, upper, limit + 1) as MessageRow[];
     const hasMore = rows.length > limit,

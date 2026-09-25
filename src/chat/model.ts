@@ -27,6 +27,8 @@ export interface ChatMessage {
   id: string;
   roomId: string;
   actorId: string;
+  /** Present for an Agent output; identifies the message that triggered its run. */
+  triggerMessageId?: string;
   body: string;
   state: MessageState;
   streamSeq: number;
@@ -83,6 +85,8 @@ export type ChatEvent =
       state: MessageState;
       authorActorId: string;
       runId: string;
+      /** Older durable events may omit this field. New Agent streams include it. */
+      triggerMessageId?: string;
       streamId: string;
       streamSeq: number;
     };
