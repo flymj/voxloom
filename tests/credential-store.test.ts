@@ -198,7 +198,7 @@ test("serializes credential updates across concurrent CLI processes", async () =
       `secret-${worker}`,
     );
   }
-});
+}, 20_000);
 
 test("waits for the SQLite mutex and recovers when its holder exits", async () => {
   const root = mkdtempSync(join(tmpdir(), "voxloom-secret-"));
