@@ -819,6 +819,7 @@ export class RuntimeHost implements CodingRuntimePort {
       ).all(runtimeRunId) as { sequence: number; delta: string; occurred_at: number }[];
       let sequence = storedDeltas().at(-1)?.sequence ?? 1;
       const deltaTail = { current: Promise.resolve() };
+      let deliveryError: unknown;
       const remember = (delta: string) => {
         if (!delta || state.cancelled || this.#closed) return;
         sequence += 1;
@@ -828,7 +829,7 @@ export class RuntimeHost implements CodingRuntimePort {
           VALUES(?,?,?,?)`).run(runtimeRunId, next, delta, occurredAt);
         deltaTail.current = deltaTail.current.then(() => emit({
           kind: "delta", delta, sequence: next, outputId, occurredAt,
-        })).catch(() => undefined);
+        })).catch((error) => { deliveryError = error; });
       };
       let generated = false;
       const unsubscribe = rpcServer.subscribeCompletePromptDeltas(runtimeRunId, remember);
@@ -853,12 +854,14 @@ export class RuntimeHost implements CodingRuntimePort {
         unsubscribe();
         await deltaTail.current;
       }
+      if (deliveryError) throw deliveryError;
       if (state.cancelled || this.#closed) {
         await emit({ kind: "discarded", reasonCode: "cancelled", sequence: sequence + 1, outputId, occurredAt: Date.now() });
         return result("failed", "", "Chat completion cancelled");
       }
       const answer = completion.answer ?? storedDeltas().map((row) => row.delta).join("");
       const occurredAt = completion.completed_at ?? Date.now();
+      let acceptedAt = occurredAt;
       if (!generated) {
         const replay = storedDeltas();
         if (replay.length === 0) {
@@ -871,13 +874,14 @@ export class RuntimeHost implements CodingRuntimePort {
             await emit({ kind: "delta", delta: row.delta, sequence: row.sequence, outputId, occurredAt: row.occurred_at });
           }
           sequence = replay.at(-1)!.sequence;
+          acceptedAt = replay.at(-1)!.occurred_at;
         }
       }
       if (state.cancelled || this.#closed) {
         await emit({ kind: "discarded", reasonCode: "cancelled", sequence: sequence + 1, outputId, occurredAt: Date.now() });
         return result("failed", "", "Chat completion cancelled");
       }
-      await emit({ kind: "accepted", sequence: sequence + 1, outputId, occurredAt });
+      await emit({ kind: "accepted", sequence: sequence + 1, outputId, occurredAt: acceptedAt });
       return result("completed", answer);
     } finally {
       this.#chatCompletions.delete(runtimeRunId);
