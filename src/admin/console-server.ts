@@ -879,6 +879,7 @@ async function routeRequest(
   };
   if (request.method === "GET" && path === "/api/admin/v1/models") {
     const config = structuredClone(await admin.modelConfig());
+    const reasoningProfiles = await admin.modelReasoningProfiles();
     const shared = sharedProviderIds();
     const isShared = (id: string): boolean => shared === null || shared.has(id);
     const providers = config.providers;
@@ -897,7 +898,10 @@ async function routeRequest(
         if (typeof record.provider === "string" && isShared(record.provider)) record.shared = true;
       }
     }
-    return jsonResponse(200, config);
+    return jsonResponse(200, {
+      ...config,
+      ...(Object.keys(reasoningProfiles).length > 0 ? { reasoningProfiles } : {}),
+    });
   }
   const providerRoute = path.match(
     /^\/api\/admin\/v1\/models\/providers\/([^/]+)$/u,

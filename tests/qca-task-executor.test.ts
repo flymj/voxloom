@@ -68,6 +68,7 @@ function qcaTask(taskId: string, sessionId = ""): CodingTaskRecord {
       displayName: "Facade",
       instructions: "Delegate remote questions.",
       modelId: "model-1",
+      thinkingEffort: null,
       capabilityPacks: ["coding"],
       codingExecutionMode: "background",
       limits: {

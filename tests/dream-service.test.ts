@@ -137,7 +137,10 @@ test("dreaming distills active knowledge, advances the cursor, and replays idemp
   const installation = fixture.bind("g1", "Dreamer", "你是助手。", {
     dreamTime: "03:00",
   });
-  const agent = fixture.registry.resolveInstallationAgent(installation)!;
+  const originalAgent = fixture.registry.resolveInstallationAgent(installation)!;
+  const agent = fixture.registry.updateAgent(originalAgent.agentId, originalAgent.revision, {
+    thinkingEffort: "medium",
+  });
   const store = fixture.workspaceManager.open(installation);
   say(store, "1", "生产部署端口改成 9443 了", 100);
   say(store, "2", "记住负责人是小明", 200);
@@ -172,6 +175,7 @@ test("dreaming distills active knowledge, advances the cursor, and replays idemp
     sessionScopeId: `${installation.installationId}:dream:2026-09-01`,
     requestedCapabilities: ["read"],
     modelId: "fixture:model",
+    thinkingEffort: "medium",
   });
   expect(runtime.calls[0]!.instructions).toEqual([
     "你是助手。",

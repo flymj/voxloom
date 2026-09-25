@@ -15,7 +15,7 @@ import {
 import type { VoxLoomPaths } from "../config/paths.ts";
 import { provisionModelProviderConnection } from "../accounts/provision-connection.ts";
 import { assertAccountResourcePath } from "../accounts/tenant-layout.ts";
-import type { AgentSkillRef, RuntimeOutputEvent } from "../domain.ts";
+import type { AgentDefinition, AgentSkillRef, RuntimeOutputEvent } from "../domain.ts";
 import { AgentSkillStore } from "../skills/agent-skill-store.ts";
 import { AgentSkillManagerService } from "../skills/agent-skill-manager.ts";
 import { createAgentSkillSourceResolver } from "../skills/agent-skill-source.ts";
@@ -171,6 +171,7 @@ export interface GenericRunInput {
   defaultRepositoryId?: string;
   instructions: string[];
   modelId: string;
+  thinkingEffort?: AgentDefinition["thinkingEffort"];
   message: string;
   attachments?: ReadonlyArray<RuntimeImageAttachment>;
   files?: ReadonlyArray<RuntimeFileAttachment>;
@@ -675,6 +676,36 @@ export class RuntimeHost implements CodingRuntimePort {
     );
   }
 
+  async #assertThinkingEffortSupported(
+    modelId: string,
+    thinkingEffort: AgentDefinition["thinkingEffort"] | undefined,
+  ): Promise<void> {
+    if (thinkingEffort == null) return;
+    const result = await this.#dispatchResult("runtime.config.coding_models", {});
+    const models = Array.isArray(result.models) ? result.models : [];
+    const model = models.find((value) =>
+      typeof value === "object" && value !== null && !Array.isArray(value) &&
+      (value as Record<string, unknown>).model_id === modelId
+    ) as Record<string, unknown> | undefined;
+    const profile = model?.reasoning_profile;
+    const levels = typeof profile === "object" && profile !== null && !Array.isArray(profile)
+      ? (profile as Record<string, unknown>).levels
+      : null;
+    const supported = typeof profile === "object" && profile !== null && !Array.isArray(profile) &&
+      ["openai_reasoning_effort", "moonshot_reasoning_effort"].includes(
+        String((profile as Record<string, unknown>).param_format ?? ""),
+      ) &&
+      (Array.isArray(levels)
+        ? levels.includes(thinkingEffort)
+        : typeof levels === "object" && levels !== null && Object.hasOwn(levels, thinkingEffort));
+    if (supported) return;
+    throw new RuntimeHostError(
+      "runtime_model_thinking_unsupported",
+      `模型 ${modelId} 不支持所选思考等级 ${thinkingEffort}；请为该 Agent 选择受支持的等级或恢复模型默认值。`,
+      false,
+    );
+  }
+
   async hasPendingQuestion(sessionScopeId: string, correlationId?: string): Promise<boolean> {
     const session = this.#sessionStore.getRuntimeSession(sessionScopeId);
     if (session === null) return false;
@@ -818,8 +849,12 @@ export class RuntimeHost implements CodingRuntimePort {
     if (this.#chatCompletions.has(runtimeRunId)) throw new Error("Chat completion is already active");
     const db = this.#chatCompletionStore();
     // Generated context can grow after a retry, but the admitted human input,
-    // Agent revision and model are immutable for this stable run identity.
-    const inputDigest = digest(JSON.stringify([input.modelId, input.instructionRevision, input.message, input.attachments ?? []]));
+    // Agent revision, model, and explicit thinking effort are immutable for
+    // this stable run identity. Null retains the pre-effort digest for replay.
+    const inputDigest = digest(JSON.stringify([
+      input.modelId, input.instructionRevision, input.message, input.attachments ?? [],
+      ...(input.thinkingEffort == null ? [] : [input.thinkingEffort]),
+    ]));
     db.query(`INSERT OR IGNORE INTO chat_completions(runtime_run_id,input_digest,started_at)
       VALUES(?,?,?)`).run(runtimeRunId, inputDigest, Date.now());
     const load = () => db.query("SELECT * FROM chat_completions WHERE runtime_run_id=?").get(runtimeRunId) as {
@@ -864,6 +899,7 @@ export class RuntimeHost implements CodingRuntimePort {
           const answer = await this.completePrompt({
             requestId: runtimeRunId,
             modelId: input.modelId,
+            thinkingEffort: input.thinkingEffort ?? null,
             systemPrompt: input.instructions.join("\n\n"),
             message: input.message,
             ...(input.attachments === undefined ? {} : { attachments: input.attachments }),
@@ -934,11 +970,13 @@ export class RuntimeHost implements CodingRuntimePort {
   async completePrompt(input: {
     requestId: string;
     modelId: string;
+    thinkingEffort?: AgentDefinition["thinkingEffort"];
     systemPrompt: string;
     message: string;
     attachments?: ReadonlyArray<RuntimeImageAttachment>;
   }): Promise<string> {
     if (this.#closed) throw new Error("VoxLoom RuntimeHost is closed");
+    await this.#assertThinkingEffortSupported(input.modelId, input.thinkingEffort);
     await this.#assertImageInputSupported(input.modelId, input.attachments);
     const attachments = input.attachments ?? [];
     const content = attachments.length === 0
@@ -957,7 +995,9 @@ export class RuntimeHost implements CodingRuntimePort {
         { role: "system", content: input.systemPrompt },
         { role: "user", content },
       ],
-      options: { enable_thinking: false },
+      options: input.thinkingEffort == null
+        ? { enable_thinking: false }
+        : { enable_thinking: true, reasoning_effort: input.thinkingEffort },
     });
     if (typeof result.content !== "string") {
       throw runtimeContractError("Runtime returned invalid model completion content");
@@ -1073,6 +1113,7 @@ export class RuntimeHost implements CodingRuntimePort {
       ...(input.defaultRepositoryId === undefined ? {} : { defaultRepositoryId: input.defaultRepositoryId }),
       instructions: [...input.instructions],
       modelId: input.modelId,
+      thinkingEffort: input.thinkingEffort ?? null,
       message: waitingReply?.content ?? input.message,
       ...(waitingReply === undefined ? {} : { allowQuestionReply: true }),
       ...(input.attachments === undefined || input.attachments.length === 0
@@ -1418,6 +1459,7 @@ export class RuntimeHost implements CodingRuntimePort {
       return requiredText(question.run_id, "question run_id");
     }
 
+    await this.#assertThinkingEffortSupported(input.modelId, input.thinkingEffort);
     await this.#assertImageInputSupported(input.modelId, input.attachments);
 
     if (input.agentId === undefined && (input.skills?.length ?? 0) > 0) {
@@ -1435,6 +1477,7 @@ export class RuntimeHost implements CodingRuntimePort {
       contract_version: sessionManager.AGENT_RUN_CODING_CONTRACT_VERSION,
       message: input.message,
       model_id: input.modelId,
+      ...(input.thinkingEffort == null ? {} : { model_options: { reasoning_effort: input.thinkingEffort } }),
       client_request_id: clientRequestId,
       host_id: "voxloom",
       requested_mode: runtimeRequestedMode(input.requestedCapabilities),

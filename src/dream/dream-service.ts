@@ -205,6 +205,7 @@ export class DreamService {
           requestedCapabilities: ["read"],
           instructions: [agent.instructions, DREAM_INSTRUCTION],
           modelId: agent.modelId,
+          thinkingEffort: agent.thinkingEffort,
           message: header + chunks[index]!,
         });
         runtimeRunIds.push(result.runtimeRunId);

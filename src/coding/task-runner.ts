@@ -395,6 +395,7 @@ export class TaskRunner implements CodingTaskExecutor {
         permission.repositoryScope !== undefined,
       ),
       modelId: task.agentSnapshot.modelId,
+      thinkingEffort: task.agentSnapshot.thinkingEffort ?? null,
       knowloomKbs: this.#registry.getAgent(task.agentId)?.knowloomKbs ?? [],
       message: task.request,
       ...(attachments === null || attachments.length === 0 ? {} : { attachments }),

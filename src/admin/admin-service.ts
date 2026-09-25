@@ -84,6 +84,14 @@ const TASK_STATES = new Set<CodingTaskStatus>([
 ]);
 
 const HEALTH_STALE_AFTER_MS = 15_000;
+const THINKING_EFFORT_LEVELS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
+const STRING_EFFORT_FORMATS = new Set(["openai_reasoning_effort", "moonshot_reasoning_effort"]);
+
+export interface ModelReasoningProfile {
+  param_format: "openai_reasoning_effort" | "moonshot_reasoning_effort";
+  levels: string[];
+  default?: string;
+}
 
 export type AdminChannelConnection = Pick<
   ChannelConnection,
@@ -744,6 +752,7 @@ export class AdminService {
         displayName: agent.displayName,
         instructions: agent.instructions,
         modelId: agent.modelId,
+        thinkingEffort: agent.thinkingEffort,
       },
       prompt,
       targets: selected.map((target) => ({
@@ -1619,6 +1628,38 @@ export class AdminService {
       throw new Error("Runtime returned an invalid model configuration");
     }
     return config as Record<string, unknown>;
+  }
+
+  async modelReasoningProfiles(): Promise<Record<string, ModelReasoningProfile>> {
+    const result = await this.#requireRuntimeConfig()("runtime.config.coding_models");
+    if (!Array.isArray(result.models)) return {};
+    const profiles: Record<string, ModelReasoningProfile> = Object.create(null);
+    for (const raw of result.models) {
+      if (typeof raw !== "object" || raw === null || Array.isArray(raw)) continue;
+      const model = raw as Record<string, unknown>;
+      if (typeof model.model_id !== "string" || model.model_id === "") continue;
+      const profile = model.reasoning_profile;
+      if (typeof profile !== "object" || profile === null || Array.isArray(profile)) continue;
+      const surfaced = profile as Record<string, unknown>;
+      if (typeof surfaced.param_format !== "string" || !STRING_EFFORT_FORMATS.has(surfaced.param_format)) continue;
+      const rawLevels = Array.isArray(surfaced.levels)
+        ? surfaced.levels
+        : typeof surfaced.levels === "object" && surfaced.levels !== null
+          ? Object.keys(surfaced.levels)
+          : [];
+      const levels = [...new Set(rawLevels.filter((level): level is string =>
+        typeof level === "string" && THINKING_EFFORT_LEVELS.has(level),
+      ))];
+      if (levels.length === 0) continue;
+      profiles[model.model_id] = {
+        param_format: surfaced.param_format as ModelReasoningProfile["param_format"],
+        levels,
+        ...(typeof surfaced.default === "string" && levels.includes(surfaced.default)
+          ? { default: surfaced.default }
+          : {}),
+      };
+    }
+    return profiles;
   }
 
   async upsertModelProvider(input: {

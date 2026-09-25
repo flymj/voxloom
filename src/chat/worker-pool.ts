@@ -12,7 +12,7 @@ import { DEFAULT_MAX_CONCURRENT_INBOX, MAX_CONCURRENT_INBOX } from "../config/se
 import { Registry } from "../storage/registry.ts";
 import { CHAT_ACCESS_SCHEMA_VERSION, ChatError, PLATFORM_CHAT_OWNER_ID } from "./model.ts";
 
-const AGENT_COLUMNS = ["agent_id", "display_name", "pzone_access", "instructions", "model_id", "capability_packs",
+const AGENT_COLUMNS = ["agent_id", "display_name", "pzone_access", "instructions", "model_id", "thinking_effort", "capability_packs",
   "coding_execution_mode", "limits_json", "knowloom_kb", "knowloom_kbs", "dream_time", "kind", "qca_agent_id",
   "qca_environment_id", "disclose_knowledge_sources", "disclose_code_paths", "skills_json", "enabled", "revision", "created_at", "updated_at"] as const;
 type AgentRow = Record<typeof AGENT_COLUMNS[number], SQLQueryBindings>;
@@ -96,7 +96,10 @@ function project(paths: VoxLoomPaths, sandboxPaths: VoxLoomPaths, userId: string
   try {
     const version = sourceDb.query("SELECT version FROM schema_meta WHERE singleton=1").get() as { version: number } | null;
     if (version === null) throw new Error("Chat owner registry schema is unavailable");
-    agents = sourceDb.query<AgentRow, []>(`SELECT ${AGENT_COLUMNS.join(",")} FROM agents WHERE enabled=1 AND kind='local' ORDER BY agent_id`).all()
+    const hasThinkingEffort = sourceDb.query("SELECT 1 FROM pragma_table_info('agents') WHERE name='thinking_effort'").get() !== null;
+    const sourceColumns = AGENT_COLUMNS.map(column => column === "thinking_effort" && !hasThinkingEffort
+      ? "NULL AS thinking_effort" : column);
+    agents = sourceDb.query<AgentRow, []>(`SELECT ${sourceColumns.join(",")} FROM agents WHERE enabled=1 AND kind='local' ORDER BY agent_id`).all()
       .map(agent => version.version < CHAT_ACCESS_SCHEMA_VERSION
         ? { ...agent, pzone_access: agent.pzone_access === "public" ? "registered" : "off" }
         : agent)

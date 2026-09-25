@@ -1083,6 +1083,7 @@ export class Dispatcher {
                 roomPrompt?.instruction ?? conversationIdentityInstruction(event, agent),
               ],
             modelId: agent.modelId,
+            thinkingEffort: agent.thinkingEffort,
             message: roomPrompt?.message ?? event.text,
             allowQuestionReply: true,
             ...(foregroundAttachments.length === 0

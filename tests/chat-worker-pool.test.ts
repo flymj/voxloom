@@ -92,6 +92,29 @@ test("chat workers use separate sandbox data and project only enabled local agen
   expect(statSync(join(f.destination.runtimeDataDir, "runtime-credentials.json")).mode & 0o777).toBe(0o600);
 });
 
+test("chat workers project an Agent thinking effort into the sandbox revision", async () => {
+  const f = fixture();
+  f.owner.updateAgent(f.agent.agentId, f.agent.revision, { thinkingEffort: "high" });
+  await f.pool.ensure(f.userId);
+  const projected = Registry.open(f.destination.registryDb);
+  try {
+    expect(projected.getAgent(f.agent.agentId)?.thinkingEffort).toBe("high");
+    expect(projected.getAgentRevision(f.agent.agentId, 2)?.thinkingEffort).toBe("high");
+  } finally { projected.close(); }
+});
+
+test("chat workers read an unmigrated v41 Agent with the default effort", async () => {
+  const f = fixture();
+  f.owner.chatDatabase().exec(`ALTER TABLE agents DROP COLUMN thinking_effort;
+    ALTER TABLE agent_revisions DROP COLUMN thinking_effort;
+    UPDATE schema_meta SET version=41 WHERE singleton=1;`);
+  await f.pool.ensure(f.userId);
+  const projected = Registry.open(f.destination.registryDb);
+  try {
+    expect(projected.getAgent(f.agent.agentId)?.thinkingEffort).toBeNull();
+  } finally { projected.close(); }
+});
+
 test("platform Agents run in an isolated chat worker with only published definitions and required model secrets", async () => {
   const root = mkdtempSync(join(realpathSync(tmpdir()), "voxloom-platform-chat-pool-"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));

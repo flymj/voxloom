@@ -69,6 +69,97 @@ async function renderedAttributes(html: string, selector: string) {
   return elements;
 }
 
+test("Agent editor shows the selected model's effort levels and saves the edited choice", async () => {
+  const requests: Array<{ path: string; options: RequestInit }> = [];
+  const { ui, node, form } = harness("console", async (path, options) => {
+    requests.push({ path, options });
+    return Response.json(baseResponse(path));
+  });
+  Object.assign(ui.state, { user, models: {
+    providers: {},
+    catalog: { "bailian:qwen3.8-27b": { model: "qwen3.8-27b" } },
+    reasoningProfiles: { "bailian:qwen3.8-27b": { param_format: "openai_reasoning_effort", levels: ["low", "medium", "xhigh"], default: "xhigh" } },
+  } });
+  ui.openForm("agent", { agentId: "agent-1", revision: 3, kind: "local", displayName: "Qwen", modelId: "bailian:qwen3.8-27b", thinkingEffort: "medium", instructions: "Help", capabilityPacks: ["assistant"], limits: {} });
+  const options = await renderedAttributes(node("#editor-body").innerHTML, 'select[name="thinkingEffort"] option');
+  expect(options.map(option => option.value)).toEqual(["", "low", "medium", "xhigh"]);
+  expect(options.find(option => option.value === "medium")).toHaveProperty("selected");
+  expect(node("#editor-body").innerHTML).toContain("保持当前默认行为");
+  expect(node("#editor-body").innerHTML).toContain("直连聊天保持关闭");
+
+  const edit = form("agent", { kind: "local", displayName: "Qwen", modelId: "bailian:qwen3.8-27b", thinkingEffort: "medium", instructions: "Help", assistant: "on" });
+  edit.dataset.objectId = "agent-1";
+  edit.dataset.revision = "3";
+  await ui.submitForm(edit);
+  expect(requests[0]?.path).toBe("/api/admin/v1/agents/agent-1");
+  expect(JSON.parse(String(requests[0]?.options.body))).toMatchObject({ thinkingEffort: "medium", expectedRevision: 3 });
+});
+
+test("changing Agent model rebuilds effort choices and preserves a compatible selection", async () => {
+  const { ui, node, form, document } = harness("console");
+  Object.assign(ui.state, { user, models: {
+    providers: {},
+    catalog: { "bailian:qwen3.8-27b": {}, "moonshot:kimi-k3": {} },
+    reasoningProfiles: {
+      "bailian:qwen3.8-27b": { param_format: "openai_reasoning_effort", levels: ["low", "medium", "xhigh"] },
+      "moonshot:kimi-k3": { param_format: "moonshot_reasoning_effort", levels: ["low", "high", "max"] },
+    },
+  } });
+  ui.openForm("agent", { agentId: "agent-1", revision: 3, kind: "local", displayName: "Helper", modelId: "bailian:qwen3.8-27b", thinkingEffort: "low", instructions: "Help", capabilityPacks: ["assistant"], limits: {} });
+  const edit = form("agent", { kind: "local", displayName: "Helper", modelId: "moonshot:kimi-k3", thinkingEffort: "low", instructions: "Help", assistant: "on" });
+  edit.dataset.objectId = "agent-1";
+  edit.dataset.revision = "3";
+  await document.listeners.get("change")({ target: { name: "modelId", value: "moonshot:kimi-k3", closest: () => edit } });
+  const options = await renderedAttributes(node("#editor-body").innerHTML, 'select[name="thinkingEffort"] option');
+  expect(options.map(option => option.value)).toEqual(["", "low", "high", "max"]);
+  expect(options.find(option => option.value === "low")).toHaveProperty("selected");
+  expect(node("#editor-form").dataset.objectId).toBe("agent-1");
+  expect(node("#editor-form").dataset.revision).toBe("3");
+});
+
+test("Agent editor omits effort selection for unsupported models and remote QCA", async () => {
+  const requests: Array<{ path: string; options: RequestInit }> = [];
+  const { ui, node, form } = harness("console", async (path, options) => {
+    requests.push({ path, options });
+    return Response.json(baseResponse(path));
+  });
+  Object.assign(ui.state, { user, models: {
+    providers: {}, catalog: { "anthropic:claude": {} },
+    reasoningProfiles: { "anthropic:claude": { param_format: "anthropic_thinking", levels: ["low", "high"] } },
+  } });
+  ui.openForm("agent", { kind: "local", displayName: "Helper", modelId: "anthropic:claude", thinkingEffort: null, instructions: "Help", capabilityPacks: ["assistant"], limits: {} });
+  expect(node("#editor-body").innerHTML).not.toContain('name="thinkingEffort"');
+  ui.openForm("agent", { kind: "qca", displayName: "Remote", modelId: "qca:remote", thinkingEffort: "high", instructions: "Help", capabilityPacks: ["coding"], limits: {} });
+  expect(node("#editor-body").innerHTML).not.toContain('name="thinkingEffort"');
+  await ui.submitForm(form("agent", { kind: "qca", displayName: "Remote", instructions: "Help", qcaAgentId: "a", qcaEnvironmentId: "e" }));
+  expect(JSON.parse(String(requests[0]?.options.body)).thinkingEffort).toBeNull();
+});
+
+test("editing an Agent can retain or clear saved effort when model metadata is unavailable", async () => {
+  const requests: Array<{ path: string; options: RequestInit }> = [];
+  const { ui, node, form } = harness("console", async (path, options) => {
+    requests.push({ path, options });
+    return Response.json(baseResponse(path));
+  });
+  Object.assign(ui.state, { user, models: { providers: {}, catalog: { "custom:reasoner": {} } } });
+  ui.openForm("agent", { agentId: "agent-1", revision: 3, kind: "local", displayName: "Helper", modelId: "custom:reasoner", thinkingEffort: "high", instructions: "Help", capabilityPacks: ["assistant"], limits: {} });
+  const options = await renderedAttributes(node("#editor-body").innerHTML, 'select[name="thinkingEffort"] option');
+  expect(options.map(option => option.value)).toEqual(["", "high"]);
+  expect(options.find(option => option.value === "high")).toHaveProperty("selected");
+  expect(node("#editor-body").innerHTML).toContain("当前模型未提供可选档位");
+  const edit = form("agent", { kind: "local", displayName: "Helper", modelId: "custom:reasoner", thinkingEffort: "high", instructions: "Help", assistant: "on" });
+  edit.dataset.objectId = "agent-1";
+  edit.dataset.revision = "3";
+  await ui.submitForm(edit);
+  expect(JSON.parse(String(requests[0]?.options.body)).thinkingEffort).toBe("high");
+  const cleared = form("agent", { kind: "local", displayName: "Helper", modelId: "custom:reasoner", thinkingEffort: "", instructions: "Help", assistant: "on" });
+  cleared.dataset.objectId = "agent-1";
+  cleared.dataset.revision = "4";
+  await ui.submitForm(cleared);
+  const writes = requests.filter(request => request.path === "/api/admin/v1/agents/agent-1");
+  expect(JSON.parse(String(writes[1]?.options.body)).thinkingEffort).toBeNull();
+});
+
 for (const kind of ["provider", "provision-provider"] as const) test(`console ${kind} creation allows an empty API key and submits it`, async () => {
   const requests: Array<{ path: string; options: RequestInit }> = [];
   const { ui, node, form } = harness("console", async (path, options) => {

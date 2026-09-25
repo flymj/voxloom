@@ -103,19 +103,20 @@ test("routes model configuration reads and writes through the runtime dispatch",
 
   expect(value.dispatches.map((item) => item.method)).toEqual([
     "runtime.config.get",
+    "runtime.config.coding_models",
     "runtime.config.upsert_provider",
     "runtime.config.upsert_model",
     "runtime.config.test_model",
     "runtime.config.discover_provider_models",
   ]);
-  expect(value.dispatches[1]!.params).toEqual({
+  expect(value.dispatches[2]!.params).toEqual({
     provider_id: "demo",
     label: "Demo",
     base_url: "https://api.demo/v1",
     api_key: "sk-demo",
     api_format: "openai-responses",
   });
-  expect(value.dispatches[2]!.params).toMatchObject({
+  expect(value.dispatches[3]!.params).toMatchObject({
     model_id: "demo:one",
     api_format: "openai-responses",
     capabilities: ["text_generation", "tool_use"],

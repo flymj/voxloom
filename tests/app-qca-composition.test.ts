@@ -113,6 +113,7 @@ function agent(overriding: {
     displayName: "fixture",
     instructions: "fixture",
     modelId: overriding.modelId ?? "fixture:model",
+    thinkingEffort: null,
     capabilityPacks: overriding.capabilityPacks ?? ["assistant"],
     codingExecutionMode: "background",
     limits: {

@@ -5,7 +5,7 @@ import type {
   CodingRepositoryResult,
   CodingTaskSpec,
 } from "../coding/task-attempt-model.ts";
-import type { AgentSkillRef, RuntimeOutputEvent } from "../domain.ts";
+import type { AgentDefinition, AgentSkillRef, RuntimeOutputEvent } from "../domain.ts";
 import type { AerieCodingResultV1 } from "../aerie/coding-result-contract.ts";
 import type { RuntimeFileAttachment, RuntimeImageAttachment } from "../intake/intake-model.ts";
 
@@ -52,6 +52,7 @@ export interface CodingRuntimeTaskInput {
   defaultRepositoryId?: string;
   instructions: string[];
   modelId: string;
+  thinkingEffort?: AgentDefinition["thinkingEffort"];
   message: string;
   attachments?: ReadonlyArray<RuntimeImageAttachment>;
   files?: ReadonlyArray<RuntimeFileAttachment>;

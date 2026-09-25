@@ -1,4 +1,4 @@
-import type { AgentSkillRef, AgentLimits, CodingExecutionMode } from "../domain.ts";
+import type { AgentDefinition, AgentSkillRef, AgentLimits, CodingExecutionMode } from "../domain.ts";
 
 interface CodingTaskBriefBase {
   intention: string;
@@ -105,6 +105,8 @@ export interface CodingTaskRecord {
     displayName: string;
     instructions: string;
     modelId: string;
+    // Older durable snapshots omit this key; null is the execution fallback.
+    thinkingEffort?: AgentDefinition["thinkingEffort"];
     capabilityPacks: Array<"assistant" | "coding">;
     codingExecutionMode: CodingExecutionMode;
     limits: AgentLimits;

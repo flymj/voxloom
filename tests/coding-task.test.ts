@@ -216,6 +216,28 @@ test("persists task content in one installation and only a minimal global schedu
     });
 });
 
+test("a pre-effort coding task snapshot replays with the same null-effort identity", () => {
+  const value = fixture("group-legacy-thinking-replay");
+  const service = new CodingTaskService(value.registry, value.workspaces);
+  const task = service.admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    admittedAt: 20,
+  });
+  const legacySnapshot = { ...task.agentSnapshot } as Partial<CodingTaskRecord["agentSnapshot"]>;
+  delete legacySnapshot.thinkingEffort;
+  const database = new Database(value.workspaces.open(value.installation).paths.database, { strict: true });
+  database.query("UPDATE coding_tasks SET agent_snapshot_json=?,agent_snapshot_digest=? WHERE task_id=?")
+    .run(JSON.stringify(legacySnapshot), canonicalDigest(legacySnapshot), task.taskId);
+  database.close();
+
+  const replay = value.workspaces.open(value.installation).createCodingTask(task);
+  expect(replay.taskId).toBe(task.taskId);
+  expect(replay.agentSnapshot.thinkingEffort).toBeNull();
+});
+
 test("rejects selected Agent Skills before admitting an external Aerie coding task", () => {
   const value = fixture("group-a");
   const selected = value.registry.updateAgent(value.agent.agentId, value.agent.revision, {
@@ -6022,10 +6044,11 @@ test("manual retry preserves prior receipts and uses a new Runtime submission ge
   const task = service.admit({
     installation: value.installation,
     inbox: value.inbox,
-    agent: value.agent,
+    agent: { ...value.agent, thinkingEffort: "ultra" },
     codingWorkspace: value.codingWorkspace,
     admittedAt: 20,
   });
+  expect(task.agentSnapshot.thinkingEffort).toBe("ultra");
   value.registry.claimCodingTask("old-worker", 25, 1_000);
   const store = value.workspaces.open(value.installation);
   const failed = store.transitionCodingTask({
@@ -6061,9 +6084,11 @@ test("manual retry preserves prior receipts and uses a new Runtime submission ge
   });
 
   const correlations: string[] = [];
+  const thinkingEfforts: Array<string | null | undefined> = [];
   const runtime: CodingRuntimePort = {
     async runCodingTask(input) {
       correlations.push(input.correlationId);
+      thinkingEfforts.push(input.thinkingEffort);
       await input.onStarted?.({
         runtimeSessionId: "new-session",
         runtimeRunId: "new-run",
@@ -6108,6 +6133,7 @@ test("manual retry preserves prior receipts and uses a new Runtime submission ge
   await scheduler.stop();
 
   expect(correlations).toEqual([`${task.taskId}:retry:1`]);
+  expect(thinkingEfforts).toEqual(["ultra"]);
   expect(store.getCodingTask(task.taskId)).toMatchObject({
     status: "completed",
     resultText: "retry completed",

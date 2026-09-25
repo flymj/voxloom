@@ -353,6 +353,156 @@ test("image completion fails clearly before a text-only model request", async ()
   await expect(host.completePrompt({ ...request, attachments: [] })).resolves.toBe("文字回答");
 });
 
+test("isolated chat submits the selected thinking effort and keeps the legacy default for null", async () => {
+  const root = mkdtempSync(join(tmpdir(), "voxloom-chat-thinking-"));
+  const paths = resolvePaths(root);
+  mkdirSync(paths.runtimeDataDir, { recursive: true });
+  const completions: Record<string, unknown>[] = [];
+  let profileChecks = 0;
+  let profileAvailable = true;
+  const handle = {
+    async dispatch(method: string, params: Record<string, unknown>) {
+      if (method === "runtime.config.coding_models") {
+        profileChecks += 1;
+        return { status: 200, payload: { ok: true, result: { models: [{
+          model_id: "fixture:model",
+          reasoning_profile: { param_format: "openai_reasoning_effort", levels: profileAvailable ? ["high", "none"] : [] },
+        }] } } };
+      }
+      if (method !== "runtime.model.complete_prompt") throw new Error(`Unexpected Runtime dispatch: ${method}`);
+      completions.push(params);
+      return { status: 200, payload: { ok: true, result: { content: "回答" } } };
+    },
+    async close() {},
+  };
+  const host = Reflect.construct(RuntimeHost, [handle, { paths, sessionStore: {} }, undefined, null]) as RuntimeHost;
+  const input = {
+    chatIsolation: true,
+    sessionScopeId: "chat-thinking",
+    workspaceId: "workspace-thinking",
+    instructionRevision: 1,
+    requestedCapabilities: ["read"] as const,
+    instructions: ["回答问题"],
+    modelId: "fixture:model",
+    message: "你好",
+  };
+  try {
+    const first = await host.run({ ...input, correlationId: "explicit", thinkingEffort: "high" });
+    await host.run({ ...input, correlationId: "explicit-none", thinkingEffort: "none" });
+    profileAvailable = false;
+    const replay = await host.run({ ...input, correlationId: "explicit", thinkingEffort: "high" });
+    expect(replay.runtimeRunId).toBe(first.runtimeRunId);
+    await host.run({ ...input, correlationId: "default", thinkingEffort: null });
+    expect(completions.map((request) => request.options)).toEqual([
+      { enable_thinking: true, reasoning_effort: "high" },
+      { enable_thinking: true, reasoning_effort: "none" },
+      { enable_thinking: false },
+    ]);
+    expect(profileChecks).toBe(2);
+  } finally {
+    await host.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("direct completion rejects an unsupported thinking format before model submission", async () => {
+  const methods: string[] = [];
+  const handle = {
+    async dispatch(method: string) {
+      methods.push(method);
+      if (method !== "runtime.config.coding_models") throw new Error(`Unexpected Runtime dispatch: ${method}`);
+      return { status: 200, payload: { ok: true, result: { models: [{
+        model_id: "fixture:model",
+        reasoning_profile: { param_format: "anthropic_thinking", levels: ["high"] },
+      }] } } };
+    },
+  };
+  const host = Reflect.construct(RuntimeHost, [handle, {
+    paths: resolvePaths(join(tmpdir(), "voxloom-unsupported-thinking-fixture")),
+    sessionStore: {},
+  }, undefined, null]) as RuntimeHost;
+
+  await expect(host.completePrompt({
+    requestId: "unsupported-thinking",
+    modelId: "fixture:model",
+    thinkingEffort: "high",
+    systemPrompt: "回答问题",
+    message: "你好",
+  })).rejects.toMatchObject({ code: "runtime_model_thinking_unsupported", retryable: false });
+  expect(methods).toEqual(["runtime.config.coding_models"]);
+});
+
+test("ordinary Runtime submission carries thinking effort in model_options only when selected", async () => {
+  const root = mkdtempSync(join(tmpdir(), "voxloom-run-thinking-"));
+  const paths = resolvePaths(root);
+  const registry = Registry.open(paths.registryDb);
+  const submissions: Record<string, unknown>[] = [];
+  const receipts = new Map<string, string>();
+  let supportsMax = true;
+  let profileChecks = 0;
+  const handle = {
+    async dispatch(method: string, params: Record<string, unknown>) {
+      if (method === "runtime.coding.lookup_submission") {
+        const runId = receipts.get(String(params.client_request_id));
+        if (runId !== undefined) return { status: 200, payload: { ok: true, result: {
+          receipt: { run_id: runId }, run: { run_id: runId, session_id: "session-thinking" },
+        } } };
+        return { status: 404, payload: { ok: false, error: { code: "not_found" } } };
+      }
+      if (method === "runtime.config.coding_models") {
+        profileChecks += 1;
+        return { status: 200, payload: { ok: true, result: { models: [{
+          model_id: "fixture:model",
+          reasoning_profile: { param_format: "moonshot_reasoning_effort", levels: supportsMax ? { max: 16384 } : { low: 1024 } },
+        }] } } };
+      }
+      const result = method === "runtime.coding.register_repository"
+        ? { repository: { repository_id: "repo-thinking" } }
+        : method === "runtime.coding.create_session"
+          ? { session: { session_id: "session-thinking", capability_defaults: ["read"] } }
+          : method === "runtime.coding.submit_run"
+            ? (() => {
+                submissions.push(params);
+                const runId = `run-thinking-${submissions.length}`;
+                receipts.set(String(params.client_request_id), runId);
+                return { receipt: { run_id: runId } };
+              })()
+            : method === "runtime.coding.get_run"
+              ? { task: { status: "completed", message: "回答", error: "" } }
+              : (() => { throw new Error(`Unexpected Runtime dispatch: ${method}`); })();
+      return { status: 200, payload: { ok: true, result } };
+    },
+    async *followRunEvents() {},
+    async close() {},
+  };
+  const host = Reflect.construct(RuntimeHost, [handle, { paths, sessionStore: registry }, undefined, null]) as RuntimeHost;
+  const input = {
+    sessionScopeId: "scope-thinking",
+    workspaceId: "workspace-thinking",
+    instructionRevision: 1,
+    requestedCapabilities: ["read"] as const,
+    instructions: ["回答问题"],
+    modelId: "fixture:model",
+    message: "你好",
+  };
+  try {
+    const first = await host.run({ ...input, correlationId: "explicit", thinkingEffort: "max" });
+    supportsMax = false;
+    const replay = await host.run({ ...input, correlationId: "explicit", thinkingEffort: "max" });
+    expect(replay.runtimeRunId).toBe(first.runtimeRunId);
+    await expect(host.run({ ...input, correlationId: "unsupported", thinkingEffort: "max" }))
+      .rejects.toMatchObject({ code: "runtime_model_thinking_unsupported", retryable: false });
+    await host.run({ ...input, correlationId: "default", thinkingEffort: null });
+    expect(submissions[0]?.model_options).toEqual({ reasoning_effort: "max" });
+    expect(submissions[1]).not.toHaveProperty("model_options");
+    expect(profileChecks).toBe(2);
+  } finally {
+    await host.close();
+    registry.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 class RecordingGateway implements llmGateway.ModelGateway {
   readonly requests: llmGateway.ModelRequest[] = [];
 
@@ -363,6 +513,57 @@ class RecordingGateway implements llmGateway.ModelGateway {
     for await (const event of this.delegate.astream(request)) yield event;
   }
 }
+
+test("selected thinking effort reaches the embedded Runtime model request", async () => {
+  const root = mkdtempSync(join(tmpdir(), "voxloom-runtime-thinking-request-"));
+  const paths = resolvePaths(root);
+  mkdirSync(paths.runtimeDataDir, { recursive: true });
+  writeFileSync(join(paths.runtimeDataDir, "runtime-models.json"), JSON.stringify({
+    schema_version: "flyclaw.runtime.models.v1",
+    providers: { fixture: { label: "Fixture" } },
+    catalog: {
+      "fixture:model": {
+        id: "fixture:model",
+        provider: "fixture",
+        label: "Fixture",
+        capabilities: ["text_generation"],
+        reasoning_profile: {
+          param_format: "openai_reasoning_effort",
+          levels: ["high"],
+          default: "high",
+          source: "user",
+        },
+      },
+    },
+  }));
+  const gateway = new RecordingGateway(new llmGateway.ScriptedCorpusGateway([[
+    { kind: "model.request.started", payload: { request_id: "thinking-request" } },
+    { kind: "model.content.delta", payload: { delta: "已完成。" } },
+    { kind: "model.stop", payload: { reason: "stop" } },
+  ]]));
+  const registry = Registry.open(paths.registryDb);
+  const host = await RuntimeHost.start({ paths, sessionStore: registry, modelGateway: gateway });
+  try {
+    const result = await host.run({
+      correlationId: "thinking-request",
+      sessionScopeId: "thinking-session",
+      workspaceId: "thinking-workspace",
+      instructionRevision: 1,
+      requestedCapabilities: ["read"],
+      instructions: ["简明回答"],
+      modelId: "fixture:model",
+      thinkingEffort: "high",
+      message: "你好",
+    });
+    expect(result.status).toBe("completed");
+    expect(gateway.requests).toHaveLength(1);
+    expect(gateway.requests[0]?.options.reasoning_effort).toBe("high");
+  } finally {
+    await host.close();
+    registry.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 function suspendedRuntimeHost(input: {
   initialStatus: string;

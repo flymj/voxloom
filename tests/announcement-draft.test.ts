@@ -4,16 +4,50 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { AdminService } from "../src/admin/admin-service.ts";
-import type { AnnouncementDraftInput } from "../src/announcements/draft-service.ts";
+import { RuntimeAnnouncementDraftPort, type AnnouncementDraftInput } from "../src/announcements/draft-service.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { CredentialStore } from "../src/secrets/credential-store.ts";
 import { Registry } from "../src/storage/registry.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
+import type { GenericRunInput } from "../src/runtime/runtime-host.ts";
 
 const roots: string[] = [];
 
 afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+test("announcement draft sends the selected Agent thinking effort to Runtime", async () => {
+  const calls: GenericRunInput[] = [];
+  const port = new RuntimeAnnouncementDraftPort({
+    async run(input) {
+      calls.push(input);
+      return {
+        correlationId: input.correlationId,
+        runtimeSessionId: "session-draft",
+        runtimeRunId: "run-draft",
+        status: "completed",
+        resultText: "## 发布内容",
+        errorText: "",
+      };
+    },
+  });
+  const draft = await port.generate({
+    correlationId: "draft-thinking",
+    agent: {
+      agentId: crypto.randomUUID(),
+      revision: 2,
+      displayName: "发布助手",
+      instructions: "简明写作",
+      modelId: "fixture:model",
+      thinkingEffort: "medium",
+    },
+    prompt: "发布更新",
+    targets: [{ displayName: "产品群", conversationKind: "group" }],
+  });
+
+  expect(draft).toBe("## 发布内容");
+  expect(calls[0]?.thinkingEffort).toBe("medium");
 });
 
 function fixture(output = "## VoxLoom 2.0\n\n欢迎升级。") {
@@ -162,6 +196,7 @@ describe("Agent announcement drafts", () => {
           displayName: "发布助手",
           instructions: "表达清晰，突出升级价值。",
           modelId: "fixture:model",
+          thinkingEffort: null,
         },
         prompt: "发布 VoxLoom 2.0，突出异步任务更稳定",
         targets: [

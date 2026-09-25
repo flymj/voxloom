@@ -19,8 +19,10 @@ import type {
   AgentCreateInput,
   AgentLimits,
   CodingExecutionMode,
+  ThinkingEffort,
   Provider,
 } from "./domain.ts";
+import { thinkingEffortSchema } from "./domain.ts";
 import { runDoctor } from "./doctor.ts";
 import type { CodingTaskStatus } from "./coding/task-model.ts";
 import { verifyCodingProjection } from "./coding/coding-projection-verifier.ts";
@@ -76,7 +78,7 @@ interface ParsedInvocation {
 
 const HELP = `Usage:
   voxloom [--data-dir PATH] init [--json]
-  voxloom [--data-dir PATH] agent add --name NAME --model MODEL [--instructions TEXT] [--capabilities assistant,coding] [--coding-execution-mode background|foreground] [--knowloom-kb KB[,KB...]] [--dream-time HH:mm|none] [--disclose-knowledge-sources true|false] [--disclose-code-paths true|false] [limits] [--json]
+  voxloom [--data-dir PATH] agent add --name NAME --model MODEL [--instructions TEXT] [--capabilities assistant,coding] [--coding-execution-mode background|foreground] [--thinking-effort none|minimal|low|medium|high|xhigh|max|ultra|default] [--knowloom-kb KB[,KB...]] [--dream-time HH:mm|none] [--disclose-knowledge-sources true|false] [--disclose-code-paths true|false] [limits] [--json]
   voxloom [--data-dir PATH] agent list|show|update|enable|disable [options] [--skills NAME[,NAME...]] [--json]
   voxloom [--data-dir PATH] coding-workspace add|list|show|enable|disable [options] [--json]
   voxloom [--data-dir PATH] node list|show|configure|enable|disable [options] [--json]
@@ -185,6 +187,7 @@ const AGENT_CONFIG_OPTIONS = [
   "--instructions",
   "--capabilities",
   "--coding-execution-mode",
+  "--thinking-effort",
   "--knowloom-kb",
   "--dream-time",
   "--disclose-knowledge-sources",
@@ -247,6 +250,15 @@ function agentCodingExecutionMode(
     );
   }
   return value;
+}
+
+function agentThinkingEffort(options: ParsedOptions): ThinkingEffort | null | undefined {
+  const value = options.values.get("--thinking-effort");
+  if (value === undefined) return undefined;
+  if (value === "default") return null;
+  const parsed = thinkingEffortSchema.safeParse(value);
+  if (parsed.success) return parsed.data;
+  throw new Error("--thinking-effort must be none, minimal, low, medium, high, xhigh, max, ultra, or default");
 }
 
 const DREAM_TIME_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/;
@@ -477,6 +489,7 @@ async function agentCommand(
     }
     const capabilities = agentCapabilities(options);
     const codingExecutionMode = agentCodingExecutionMode(options);
+    const thinkingEffort = agentThinkingEffort(options);
     const limits = agentLimits(options);
     const knowloomKbs = agentKnowloomKbs(options);
     const dreamTime = agentDreamTime(options);
@@ -492,6 +505,7 @@ async function agentCommand(
     if (codingExecutionMode !== undefined) {
       input.codingExecutionMode = codingExecutionMode;
     }
+    if (thinkingEffort !== undefined) input.thinkingEffort = thinkingEffort;
     if (limits !== undefined) input.limits = limits;
     if (knowloomKbs !== undefined) input.knowloomKbs = knowloomKbs;
     if (dreamTime !== undefined) input.dreamTime = dreamTime;
@@ -529,6 +543,7 @@ async function agentCommand(
     const instructions = options.values.get("--instructions");
     const capabilities = agentCapabilities(options);
     const codingExecutionMode = agentCodingExecutionMode(options);
+    const thinkingEffort = agentThinkingEffort(options);
     const limits = agentLimits(options);
     const knowloomKbs = agentKnowloomKbs(options);
     const dreamTime = agentDreamTime(options);
@@ -541,6 +556,7 @@ async function agentCommand(
     if (codingExecutionMode !== undefined) {
       patch.codingExecutionMode = codingExecutionMode;
     }
+    if (thinkingEffort !== undefined) patch.thinkingEffort = thinkingEffort;
     if (limits !== undefined) patch.limits = limits;
     if (knowloomKbs !== undefined) patch.knowloomKbs = knowloomKbs;
     if (dreamTime !== undefined) patch.dreamTime = dreamTime;

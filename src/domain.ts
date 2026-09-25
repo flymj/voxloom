@@ -15,6 +15,7 @@ export const BUILTIN_AGENT_INSTRUCTIONS = `你是一个面向团队协作的专�
 
 export const agentCapabilitySchema = z.enum(["assistant", "coding"]);
 export const codingExecutionModeSchema = z.enum(["background", "foreground"]);
+export const thinkingEffortSchema = z.enum(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
 const optionalAgentLimitSchema = z.number().int().positive().nullable().default(null);
 export const agentLimitsSchema = z
   .object({
@@ -127,6 +128,7 @@ export const agentCreateObjectSchema = z
     pzoneAccess: pzoneAccessSchema.default("off"),
     instructions: z.string().trim().min(1).max(64_000).default(BUILTIN_AGENT_INSTRUCTIONS),
     modelId: z.string().trim().min(1).max(200),
+    thinkingEffort: thinkingEffortSchema.nullable().default(null),
     capabilityPacks: agentCapabilitiesSchema,
     codingExecutionMode: codingExecutionModeSchema.default("background"),
     limits: agentLimitsSchema,
@@ -151,10 +153,18 @@ function validateAgentKindIdentity(
     qcaAgentId: string;
     qcaEnvironmentId: string;
     skills: AgentSkillRef[];
+    thinkingEffort: z.infer<typeof thinkingEffortSchema> | null;
   },
   ctx: z.RefinementCtx,
 ): void {
   if (value.kind === "qca") {
+    if (value.thinkingEffort !== null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["thinkingEffort"],
+        message: "a qca Agent must not set thinking effort",
+      });
+    }
     if (!QCA_AGENT_ID_PATTERN.test(value.qcaAgentId)) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
@@ -256,6 +266,7 @@ export const channelEventSchema = z
 export type AgentCapability = z.infer<typeof agentCapabilitySchema>;
 export type AgentKind = z.infer<typeof agentKindSchema>;
 export type CodingExecutionMode = z.infer<typeof codingExecutionModeSchema>;
+export type ThinkingEffort = z.infer<typeof thinkingEffortSchema>;
 export type AgentLimits = z.infer<typeof agentLimitsSchema>;
 export type AgentCreate = z.output<typeof agentCreateObjectSchema>;
 export type AgentCreateInput = z.input<typeof agentCreateObjectSchema> & {

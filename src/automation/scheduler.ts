@@ -194,6 +194,7 @@ export class AutomationScheduler {
           "This is a scheduled background routine. Complete one bounded run and return a concise final result.",
         ],
         modelId: agent.modelId,
+        thinkingEffort: agent.thinkingEffort,
         message: job.message,
         ...(agent.limits.maxTaskRuntimeSeconds === null
           ? {}

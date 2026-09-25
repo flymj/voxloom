@@ -75,6 +75,24 @@ test("one connection streams two explicitly bound group mentions", async () => {
   expect(fixture.channel.sent).toHaveLength(0);
 });
 
+test("foreground conversation uses the Agent thinking effort without changing intake", async () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind("group-thinking", "Thinking Agent", "Answer directly", {
+    capabilityPacks: ["assistant", "coding"],
+    codingWorkspace: true,
+  });
+  const agent = fixture.registry.getAgent(installation.agentId)!;
+  fixture.registry.updateAgent(agent.agentId, agent.revision, { thinkingEffort: "xhigh" });
+  fixture.acceptMention("group-thinking", "question-thinking", "解释一下");
+
+  await new Dispatcher(fixture.dependencies).tick();
+
+  expect(fixture.runtime.calls).toHaveLength(1);
+  expect(fixture.runtime.calls[0]?.thinkingEffort).toBe("xhigh");
+  expect(fixture.runtime.intakeCalls).toHaveLength(1);
+  expect(fixture.runtime.intakeCalls[0]).not.toHaveProperty("thinkingEffort");
+});
+
 test("configuration revision keeps the durable foreground Runtime session", async () => {
   const fixture = makeDispatchFixture();
   const installed = fixture.bind("group-a", "Agent", "Instruction");

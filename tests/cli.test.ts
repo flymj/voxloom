@@ -469,6 +469,27 @@ test("configures and validates the Agent coding execution mode", async () => {
   });
 });
 
+test("sets and clears Agent thinking effort through the CLI", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "voxloom-cli-agent-thinking-"));
+  roots.push(dataDir);
+  const created = await runCli(["--data-dir", dataDir, "agent", "add", "--name", "Thinker", "--model", "fixture:model", "--thinking-effort", "high", "--json"]);
+  expect(created.code).toBe(0);
+  const agent = JSON.parse(created.stdout) as { agentId: string; revision: number; thinkingEffort: string | null };
+  expect(agent.thinkingEffort).toBe("high");
+  const changed = await runCli(["--data-dir", dataDir, "agent", "update", "--agent", agent.agentId,
+    "--expected-revision", String(agent.revision), "--thinking-effort", "ultra", "--json"]);
+  expect(changed.code).toBe(0);
+  expect(JSON.parse(changed.stdout).thinkingEffort).toBe("ultra");
+  const cleared = await runCli(["--data-dir", dataDir, "agent", "update", "--agent", agent.agentId,
+    "--expected-revision", String(agent.revision + 1), "--thinking-effort", "default", "--json"]);
+  expect(cleared.code).toBe(0);
+  expect(JSON.parse(cleared.stdout).thinkingEffort).toBeNull();
+  const invalid = await runCli(["--data-dir", dataDir, "agent", "update", "--agent", agent.agentId,
+    "--expected-revision", String(agent.revision + 2), "--thinking-effort", "extreme"]);
+  expect(invalid.code).toBe(2);
+  expect(invalid.stderr).toContain("--thinking-effort");
+});
+
 test("configures and validates per-Agent path disclosure", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "voxloom-cli-agent-disclosure-"));
   roots.push(dataDir);

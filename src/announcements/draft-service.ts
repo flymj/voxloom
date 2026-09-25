@@ -15,7 +15,7 @@ export interface AnnouncementDraftInput {
   correlationId: string;
   agent: Pick<
     AgentDefinition,
-    "agentId" | "revision" | "displayName" | "instructions" | "modelId"
+    "agentId" | "revision" | "displayName" | "instructions" | "modelId" | "thinkingEffort"
   > & Partial<Pick<AgentDefinition, "skills">>;
   prompt: string;
   targets: Array<{
@@ -42,6 +42,7 @@ export class RuntimeAnnouncementDraftPort implements AnnouncementDraftPort {
       requestedCapabilities: ["read"],
       instructions: [ANNOUNCEMENT_DRAFT_INSTRUCTIONS, input.agent.instructions],
       modelId: input.agent.modelId,
+      thinkingEffort: input.agent.thinkingEffort,
       message: JSON.stringify({
         publishing_intent: input.prompt,
         audiences: input.targets.map((target) => ({

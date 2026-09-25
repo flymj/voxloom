@@ -7,6 +7,7 @@ interface AgentContinuityRow {
   display_name: string;
   instructions: string;
   model_id: string;
+  thinking_effort: string | null;
   capability_packs: string;
   coding_execution_mode: "background" | "foreground";
   limits_json: string;
@@ -86,6 +87,7 @@ export interface RegistryContinuitySnapshot {
     displayName: string;
     instructions: string;
     modelId: string;
+    thinkingEffort: string | null;
     capabilityPacks: string[];
     codingExecutionMode: "background" | "foreground";
     limits: unknown;
@@ -129,8 +131,11 @@ export function registryContinuitySnapshot(
     const knowloomKbsProjection = tableHasColumn(db, "agents", "knowloom_kbs")
       ? "knowloom_kbs"
       : "NULL AS knowloom_kbs";
+    const thinkingEffortProjection = tableHasColumn(db, "agents", "thinking_effort")
+      ? "thinking_effort"
+      : "NULL AS thinking_effort";
     const agents = db.query(`
-      SELECT agent_id,display_name,instructions,model_id,capability_packs,
+      SELECT agent_id,display_name,instructions,model_id,${thinkingEffortProjection},capability_packs,
              coding_execution_mode,limits_json,knowloom_kb,${knowloomKbsProjection},
              enabled,revision
       FROM agents ORDER BY agent_id
@@ -174,6 +179,7 @@ export function registryContinuitySnapshot(
         displayName: row.display_name,
         instructions: row.instructions,
         modelId: row.model_id,
+        thinkingEffort: row.thinking_effort,
         capabilityPacks: (JSON.parse(row.capability_packs) as string[]).toSorted(),
         codingExecutionMode: row.coding_execution_mode,
         limits: JSON.parse(row.limits_json) as unknown,

@@ -48,7 +48,7 @@ import {
   type WorkspacePoolCreate,
 } from "../automation/model.ts";
 
-export const REGISTRY_SCHEMA_VERSION = 41;
+export const REGISTRY_SCHEMA_VERSION = 42;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const SCHEMA = `
 ${ACCOUNT_SCHEMA}
@@ -62,6 +62,7 @@ CREATE TABLE IF NOT EXISTS agents(
   pzone_access TEXT NOT NULL DEFAULT 'off' CHECK(pzone_access IN ('off','registered','public')),
   instructions TEXT NOT NULL,
   model_id TEXT NOT NULL,
+  thinking_effort TEXT DEFAULT NULL,
   capability_packs TEXT NOT NULL,
   coding_execution_mode TEXT NOT NULL DEFAULT 'background',
   limits_json TEXT NOT NULL DEFAULT '{"maxConcurrentTasks":null,"maxChildAgentsPerTask":null,"maxTaskRuntimeSeconds":null,"maxChildRuntimeSeconds":null,"maxToolCallsPerTask":null}',
@@ -86,6 +87,7 @@ CREATE TABLE IF NOT EXISTS agent_revisions(
   pzone_access TEXT NOT NULL DEFAULT 'off' CHECK(pzone_access IN ('off','registered','public')),
   instructions TEXT NOT NULL,
   model_id TEXT NOT NULL,
+  thinking_effort TEXT DEFAULT NULL,
   capability_packs TEXT NOT NULL,
   coding_execution_mode TEXT NOT NULL DEFAULT 'background',
   limits_json TEXT NOT NULL,
@@ -755,6 +757,7 @@ interface AgentRow {
   display_name: string;
   instructions: string;
   model_id: string;
+  thinking_effort: AgentDefinition["thinkingEffort"];
   capability_packs: string;
   coding_execution_mode: "background" | "foreground";
   limits_json: string;
@@ -1085,6 +1088,7 @@ function agentFromRow(row: AgentRow): AgentDefinition {
     pzoneAccess: row.pzone_access,
     instructions: row.instructions,
     modelId: row.model_id,
+    thinkingEffort: row.thinking_effort,
     capabilityPacks: JSON.parse(row.capability_packs),
     codingExecutionMode: row.coding_execution_mode,
     limits: JSON.parse(row.limits_json),
@@ -2433,6 +2437,11 @@ export class Registry {
           `);
           current = 41;
         }
+        if (current === 41) {
+          addColumnIfMissing(db, "agents", "thinking_effort", "TEXT DEFAULT NULL");
+          addColumnIfMissing(db, "agent_revisions", "thinking_effort", "TEXT DEFAULT NULL");
+          current = 42;
+        }
         if (current !== version.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
         }
@@ -2510,13 +2519,14 @@ export class Registry {
     this.db.transaction(() => {
       this.db
         .query(
-          "INSERT INTO agents(agent_id,display_name,instructions,model_id,capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,kind,qca_agent_id,qca_environment_id,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,1,?,?)",
+          "INSERT INTO agents(agent_id,display_name,instructions,model_id,thinking_effort,capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,kind,qca_agent_id,qca_environment_id,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,1,?,?)",
         )
         .run(
           agentId,
           parsed.displayName,
           parsed.instructions,
           parsed.modelId,
+          parsed.thinkingEffort,
           JSON.stringify(parsed.capabilityPacks),
           parsed.codingExecutionMode,
           JSON.stringify(parsed.limits),
@@ -2576,6 +2586,7 @@ export class Registry {
         pzoneAccess: patch.pzoneAccess ?? current.pzoneAccess,
         instructions: patch.instructions ?? current.instructions,
         modelId: patch.modelId ?? current.modelId,
+        thinkingEffort: patch.thinkingEffort === undefined ? current.thinkingEffort : patch.thinkingEffort,
         capabilityPacks: patch.capabilityPacks ?? current.capabilityPacks,
         codingExecutionMode:
           patch.codingExecutionMode ?? current.codingExecutionMode,
@@ -2604,7 +2615,7 @@ export class Registry {
       const changed = this.db
         .query(
           `UPDATE agents
-           SET display_name=?,instructions=?,model_id=?,capability_packs=?,coding_execution_mode=?,limits_json=?,
+           SET display_name=?,instructions=?,model_id=?,thinking_effort=?,capability_packs=?,coding_execution_mode=?,limits_json=?,
                knowloom_kb=?,knowloom_kbs=?,dream_time=?,kind=?,qca_agent_id=?,qca_environment_id=?,
                disclose_knowledge_sources=?,disclose_code_paths=?,skills_json=?,pzone_access=?,
                revision=revision+1,updated_at=?
@@ -2614,6 +2625,7 @@ export class Registry {
           parsed.displayName,
           parsed.instructions,
           parsed.modelId,
+          parsed.thinkingEffort,
           JSON.stringify(parsed.capabilityPacks),
           parsed.codingExecutionMode,
           JSON.stringify(parsed.limits),
@@ -2684,12 +2696,12 @@ export class Registry {
     this.db
       .query(
         `INSERT INTO agent_revisions(
-           agent_id,revision,display_name,instructions,model_id,
+           agent_id,revision,display_name,instructions,model_id,thinking_effort,
            capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,
            kind,qca_agent_id,qca_environment_id,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,
            enabled,created_at
          )
-         SELECT agent_id,revision,display_name,instructions,model_id,
+         SELECT agent_id,revision,display_name,instructions,model_id,thinking_effort,
                 capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,
                 kind,qca_agent_id,qca_environment_id,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,
                 enabled,?

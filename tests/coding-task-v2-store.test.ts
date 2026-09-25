@@ -748,7 +748,7 @@ test("migrates a v16 workspace to admit qca executors and the delegate column", 
   reopened.close();
 });
 
-test("a snapshot stored before disclosure existed reads back closed", () => {
+test("an older Agent snapshot reads back with safe defaults", () => {
   const value = openStore();
   const taskId = "task-pre-disclosure";
   value.store.createCodingTask(legacyTask(
@@ -771,6 +771,7 @@ test("a snapshot stored before disclosure existed reads back closed", () => {
     Record<string, unknown>;
   delete snapshot.discloseCodePaths;
   delete snapshot.codingExecutionMode;
+  delete snapshot.thinkingEffort;
   raw.query("UPDATE coding_tasks SET agent_snapshot_json=? WHERE task_id=?")
     .run(JSON.stringify(snapshot), taskId);
   raw.close();
@@ -783,6 +784,7 @@ test("a snapshot stored before disclosure existed reads back closed", () => {
   const restored = reopened.getCodingTask(taskId)!.agentSnapshot;
   expect(restored.discloseCodePaths).toBe(false);
   expect(restored.codingExecutionMode).toBe("background");
+  expect(restored.thinkingEffort).toBeNull();
   reopened.close();
 });
 
@@ -862,6 +864,7 @@ function legacyTask(
       displayName: "Agent",
       instructions: "Help",
       modelId: "model-1",
+      thinkingEffort: null,
       capabilityPacks: ["coding"],
       codingExecutionMode: "background",
       limits: {

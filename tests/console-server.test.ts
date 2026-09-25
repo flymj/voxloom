@@ -38,6 +38,45 @@ function headers(origin: string, token = "test-console-token") {
   };
 }
 
+test("model listing exposes surfaced string effort levels without raw profile metadata", async () => {
+  const value = fixture();
+  const calls: string[] = [];
+  const console = await startAdminConsole({
+    paths: value.paths,
+    hostname: "127.0.0.1",
+    port: 0,
+    token: "test-console-token",
+    runtimeConfig: async (method) => {
+      calls.push(method);
+      if (method === "runtime.config.get") return {
+        config: { providers: {}, catalog: {
+          "bailian:qwen3.8-27b": { provider: "bailian", model: "qwen3.8-27b" },
+          "moonshot:kimi-k3": { provider: "moonshot", model: "kimi-k3" },
+          "anthropic:claude": { provider: "anthropic", model: "claude" },
+        } },
+      };
+      if (method === "runtime.config.coding_models") return { models: [
+        { model_id: "bailian:qwen3.8-27b", reasoning_profile: { param_format: "openai_reasoning_effort", levels: ["low", "medium", "xhigh", "private-ref"], default: "xhigh", source: "heuristic", credential_ref: "private-ref" } },
+        { model_id: "moonshot:kimi-k3", reasoning_profile: { param_format: "moonshot_reasoning_effort", levels: { low: 1024, high: 8192, max: 16384 }, default: "max" } },
+        { model_id: "anthropic:claude", reasoning_profile: { param_format: "anthropic_thinking", levels: ["low", "high"], default: "high" } },
+      ] };
+      throw new Error(`Unexpected runtime method: ${method}`);
+    },
+  });
+  stops.push(console.stop);
+
+  const response = await fetch(`${console.origin}/api/admin/v1/models`, { headers: headers(console.origin) });
+  expect(response.status).toBe(200);
+  const models = await response.json() as Record<string, any>;
+  expect(models.catalog["bailian:qwen3.8-27b"].reasoning_profile).toBeUndefined();
+  expect(models.reasoningProfiles).toEqual({
+    "bailian:qwen3.8-27b": { param_format: "openai_reasoning_effort", levels: ["low", "medium", "xhigh"], default: "xhigh" },
+    "moonshot:kimi-k3": { param_format: "moonshot_reasoning_effort", levels: ["low", "high", "max"], default: "max" },
+  });
+  expect(JSON.stringify(models)).not.toContain("private-ref");
+  expect(calls).toEqual(["runtime.config.get", "runtime.config.coding_models"]);
+});
+
 test("embeds a CSP-compatible localized workbench that remembers its token locally", () => {
   expect(CONSOLE_HTML).toContain("渠道与会话");
   expect(CONSOLE_HTML).toContain('src="/assets/console.js"');
@@ -297,6 +336,41 @@ test("persists the Agent coding execution mode through the admin API", async () 
     codingExecutionMode: "background",
     revision: created.revision + 1,
   });
+});
+
+test("creates and updates an Agent thinking effort through the admin API", async () => {
+  const value = fixture();
+  const console = await startAdminConsole({
+    paths: value.paths,
+    hostname: "127.0.0.1",
+    port: 0,
+    token: "test-console-token",
+  });
+  stops.push(console.stop);
+
+  const createdResponse = await fetch(`${console.origin}/api/admin/v1/agents`, {
+    method: "POST",
+    headers: headers(console.origin),
+    body: JSON.stringify({
+      displayName: "Reasoning Helper",
+      modelId: "fixture:reasoner",
+      capabilityPacks: ["assistant"],
+      thinkingEffort: "medium",
+    }),
+  });
+  expect(createdResponse.status).toBe(201);
+  const created = await createdResponse.json() as { agentId: string; revision: number; thinkingEffort: string | null };
+  expect(created.thinkingEffort).toBe("medium");
+
+  const updatedResponse = await fetch(`${console.origin}/api/admin/v1/agents/${created.agentId}`, {
+    method: "PATCH",
+    headers: headers(console.origin),
+    body: JSON.stringify({ expectedRevision: created.revision, thinkingEffort: null }),
+  });
+  expect(updatedResponse.status).toBe(200);
+  expect(await updatedResponse.json()).toMatchObject({ thinkingEffort: null, revision: created.revision + 1 });
+  const listed = await fetch(`${console.origin}/api/admin/v1/agents`, { headers: headers(console.origin) });
+  expect(await listed.json()).toEqual([expect.objectContaining({ agentId: created.agentId, thinkingEffort: null })]);
 });
 
 test("persists per-Agent path disclosure through the admin API", async () => {

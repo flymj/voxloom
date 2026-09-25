@@ -373,6 +373,7 @@ describe("automation resources and routines", () => {
       const pinned = registry.createAgent({
         displayName: "Routine Agent",
         modelId: "fixture:pinned",
+        thinkingEffort: "low",
         instructions: "Use the pinned instructions.",
         capabilityPacks: ["assistant"],
         skills: [pinnedSkill],
@@ -394,6 +395,7 @@ describe("automation resources and routines", () => {
       });
       const latest = registry.updateAgent(pinned.agentId, pinned.revision, {
         modelId: "fixture:latest",
+        thinkingEffort: "max",
         instructions: "Use the latest instructions.",
         skills: [latestSkill],
       });
@@ -430,6 +432,7 @@ describe("automation resources and routines", () => {
         agentId: pinned.agentId,
         skills: [pinnedSkill],
         modelId: "fixture:pinned",
+        thinkingEffort: "low",
         instructions: expect.arrayContaining(["Use the pinned instructions."]),
       });
       expect(JSON.stringify(inputs[0])).not.toContain(latestSkill.digest);
