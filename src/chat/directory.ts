@@ -5,6 +5,7 @@ import type { AccountStore } from "../accounts/store.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
 import {
   CHAT_ACCESS_SCHEMA_VERSION,
+  PLATFORM_CHAT_OWNER_ID,
   agentActorId,
   isGuestUserId,
   type AgentRef,
@@ -31,11 +32,13 @@ export class TenantAgentDirectory implements ChatDirectory {
     if (!/^[a-f0-9-]{36}$/u.test(ownerId)) return [];
     let db: Database | undefined;
     try {
-      const users = join(realpathSync(this.paths.root), "users");
+      const root = realpathSync(this.paths.root);
+      const users = join(root, "users");
       const tenant = join(users, ownerId),
-        file = join(tenant, "registry.sqlite");
+        platform = ownerId === PLATFORM_CHAT_OWNER_ID,
+        file = platform ? join(root, "registry.sqlite") : join(tenant, "registry.sqlite");
       if (!existsSync(file)) return [];
-      for (const path of [users, tenant, file, `${file}-wal`, `${file}-shm`]) {
+      for (const path of [root, ...(platform ? [] : [users, tenant]), file, `${file}-wal`, `${file}-shm`]) {
         try {
           if (lstatSync(path).isSymbolicLink() || realpathSync(path) !== path)
             return [];
@@ -66,11 +69,14 @@ export class TenantAgentDirectory implements ChatDirectory {
     const guest = userId === null || isGuestUserId(userId);
     if (!guest && this.accounts.getUser(userId)?.enabled !== true) return [];
     const result: PublishedAgent[] = [];
-    for (const owner of this.accounts.listUsers()) {
+    for (const owner of [
+      { userId: PLATFORM_CHAT_OWNER_ID, displayName: "VoxLoom", username: undefined, enabled: true },
+      ...this.accounts.listUsers(),
+    ]) {
       if (!owner.enabled) continue;
       for (const row of this.#read(owner.userId)) {
         if (
-          (row.pzone_access === "off" && owner.userId !== userId) ||
+          (row.pzone_access === "off" && (owner.userId === PLATFORM_CHAT_OWNER_ID || owner.userId !== userId)) ||
           (row.pzone_access === "registered" && guest)
         )
           continue;
@@ -83,7 +89,7 @@ export class TenantAgentDirectory implements ChatDirectory {
           displayName: row.display_name,
           ...ref,
           ownerDisplayName: owner.displayName,
-          ownerUsername: owner.username,
+          ...(owner.username === undefined ? {} : { ownerUsername: owner.username }),
           pzoneAccess: row.pzone_access,
           online: true,
           revision: row.revision,
@@ -95,14 +101,17 @@ export class TenantAgentDirectory implements ChatDirectory {
   get(userId: string, ref: AgentRef): PublishedAgent | null {
     const guest = isGuestUserId(userId);
     if (!guest && this.accounts.getUser(userId)?.enabled !== true) return null;
-    const owner = this.accounts.getUser(ref.ownerAccountId);
+    const platform = ref.ownerAccountId === PLATFORM_CHAT_OWNER_ID;
+    const owner = platform
+      ? { userId: PLATFORM_CHAT_OWNER_ID, displayName: "VoxLoom", username: undefined, enabled: true }
+      : this.accounts.getUser(ref.ownerAccountId);
     if (owner?.enabled !== true) return null;
     const row = this.#read(ref.ownerAccountId).find(
       (a) => a.agent_id === ref.agentId,
     );
     if (
       row === undefined ||
-      (row.pzone_access === "off" && ref.ownerAccountId !== userId) ||
+      (row.pzone_access === "off" && (platform || ref.ownerAccountId !== userId)) ||
       (row.pzone_access === "registered" && guest)
     )
       return null;
@@ -114,7 +123,7 @@ export class TenantAgentDirectory implements ChatDirectory {
       displayName: row.display_name,
       ...ref,
       ownerDisplayName: owner.displayName,
-      ownerUsername: owner.username,
+      ...(owner.username === undefined ? {} : { ownerUsername: owner.username }),
       pzoneAccess: row.pzone_access,
       online: true,
       revision: row.revision,

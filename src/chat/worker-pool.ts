@@ -10,7 +10,7 @@ import { resolvePaths, type VoxLoomPaths } from "../config/paths.ts";
 import { PROVISIONS_FILE, PROVISIONS_STATE_FILE, provisionsDigest, type ProvisionsState, type SharedVoxLoomProvisions } from "../config/provisions.ts";
 import { DEFAULT_MAX_CONCURRENT_INBOX, MAX_CONCURRENT_INBOX } from "../config/settings.ts";
 import { Registry } from "../storage/registry.ts";
-import { CHAT_ACCESS_SCHEMA_VERSION, ChatError } from "./model.ts";
+import { CHAT_ACCESS_SCHEMA_VERSION, ChatError, PLATFORM_CHAT_OWNER_ID } from "./model.ts";
 
 const AGENT_COLUMNS = ["agent_id", "display_name", "pzone_access", "instructions", "model_id", "capability_packs",
   "coding_execution_mode", "limits_json", "knowloom_kb", "knowloom_kbs", "dream_time", "kind", "qca_agent_id",
@@ -88,7 +88,8 @@ function modelsFor(source: VoxLoomPaths, agents: AgentRow[]) {
 
 function project(paths: VoxLoomPaths, sandboxPaths: VoxLoomPaths, userId: string): string {
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(userId)) throw new Error("Invalid chat owner");
-  const source = resolvePaths(join(paths.root, "users", userId), {});
+  const platformOwner = userId === PLATFORM_CHAT_OWNER_ID;
+  const source = platformOwner ? paths : resolvePaths(join(paths.root, "users", userId), {});
   for (const suffix of ["", "-wal", "-shm"]) safePath(`${source.registryDb}${suffix}`, true);
   const sourceDb = new Database(source.registryDb, { readonly: true, create: false });
   let agents: AgentRow[];
@@ -98,7 +99,8 @@ function project(paths: VoxLoomPaths, sandboxPaths: VoxLoomPaths, userId: string
     agents = sourceDb.query<AgentRow, []>(`SELECT ${AGENT_COLUMNS.join(",")} FROM agents WHERE enabled=1 AND kind='local' ORDER BY agent_id`).all()
       .map(agent => version.version < CHAT_ACCESS_SCHEMA_VERSION
         ? { ...agent, pzone_access: agent.pzone_access === "public" ? "registered" : "off" }
-        : agent);
+        : agent)
+      .filter(agent => !platformOwner || agent.pzone_access !== "off");
   }
   finally { sourceDb.close(); }
   const selected = modelsFor(source, agents);
@@ -132,7 +134,24 @@ function project(paths: VoxLoomPaths, sandboxPaths: VoxLoomPaths, userId: string
   try {
     const db = registry.chatDatabase();
     db.transaction(() => {
-      db.query("UPDATE agents SET enabled=0,pzone_access='off'").run();
+      if (platformOwner) {
+        // Root has no chat owner who can call unpublished Agents. Keep only
+        // current published definitions; room and run history live elsewhere.
+        const published = new Map(agents.map(agent => [String(agent.agent_id), Number(agent.revision)]));
+        const known = db.query("SELECT agent_id FROM agents UNION SELECT agent_id FROM agent_revisions")
+          .all() as Array<{ agent_id: string }>;
+        for (const { agent_id: id } of known) {
+          const revision = published.get(id);
+          if (revision === undefined) {
+            db.query("DELETE FROM agent_revisions WHERE agent_id=?").run(id);
+            db.query("DELETE FROM agents WHERE agent_id=?").run(id);
+          } else {
+            db.query("DELETE FROM agent_revisions WHERE agent_id=? AND revision<>?").run(id, revision);
+          }
+        }
+      } else {
+        db.query("UPDATE agents SET enabled=0,pzone_access='off'").run();
+      }
       for (const agent of agents) {
         db.query(`INSERT INTO agents (${AGENT_COLUMNS.join(",")}) VALUES (${AGENT_COLUMNS.map(() => "?").join(",")}) ON CONFLICT(agent_id) DO UPDATE SET ${AGENT_COLUMNS.filter(column => column !== "agent_id").map(column => `${column}=excluded.${column}`).join(",")}`)
           .run(...AGENT_COLUMNS.map(column => agent[column]));
@@ -157,6 +176,36 @@ function project(paths: VoxLoomPaths, sandboxPaths: VoxLoomPaths, userId: string
   return createHash("sha256").update(JSON.stringify({ models, credentials, settings, provisions, provisionsState })).digest("hex");
 }
 
+// Projection can fail before it reaches the registry transaction (for example,
+// when another published Agent refers to a removed model). A previous root
+// projection must not remain callable or retain provider secrets in that case.
+function scrubPlatformProjection(sandboxPaths: VoxLoomPaths): void {
+  const target = resolvePaths(join(sandboxPaths.root, "users", PLATFORM_CHAT_OWNER_ID), {});
+  if (!safePath(target.root)) return;
+  safePath(target.runtimeDataDir);
+  const registryExists = safePath(target.registryDb, true);
+  for (const suffix of ["-wal", "-shm"]) safePath(`${target.registryDb}${suffix}`, true);
+  const modelsPath = join(target.runtimeDataDir, "runtime-models.json");
+  const credentialsPath = join(target.runtimeDataDir, "runtime-credentials.json");
+  const modelsExist = safePath(modelsPath, true);
+  const credentialsExist = safePath(credentialsPath, true);
+  const provisionPaths = [join(target.root, PROVISIONS_FILE), join(target.root, PROVISIONS_STATE_FILE)];
+  for (const path of provisionPaths) safePath(path, true);
+
+  if (credentialsExist) writeJson(credentialsPath, {});
+  if (modelsExist) writeJson(modelsPath, { schema_version: "flyclaw.runtime.models.v1", providers: {}, catalog: {}, purposes: {} });
+  for (const path of provisionPaths) if (safePath(path, true)) unlinkSync(path);
+  if (!registryExists) return;
+  const registry = Registry.open(target.registryDb);
+  try {
+    const db = registry.chatDatabase();
+    db.transaction(() => {
+      db.query("DELETE FROM agent_revisions").run();
+      db.query("DELETE FROM agents").run();
+    })();
+  } finally { registry.close(); }
+}
+
 /** Visitor state and Runtime records use a separate projected account data root. */
 export class ChatWorkerPool implements AccountWorkerPool {
   readonly #paths: VoxLoomPaths;
@@ -168,8 +217,9 @@ export class ChatWorkerPool implements AccountWorkerPool {
   #closed = false;
 
   constructor(options: { paths: VoxLoomPaths; accounts: AccountStore; spawn?: AccountWorkerSpawn }) {
-    this.#paths = options.paths;
-    this.#sandboxes = resolvePaths(join(options.paths.root, "chat-sandboxes"), {});
+    const root = realpathSync(options.paths.root);
+    this.#paths = resolvePaths(root, {});
+    this.#sandboxes = resolvePaths(join(root, "chat-sandboxes"), {});
     this.#accounts = options.accounts; this.#spawn = options.spawn;
   }
 
@@ -183,7 +233,7 @@ export class ChatWorkerPool implements AccountWorkerPool {
   async #ensure(userId: string): Promise<AccountWorkerHandle> {
     let current = this.#workers.get(userId);
     try {
-      if (this.#accounts.getUser(userId)?.enabled !== true) throw new ChatError(403, "account_unavailable");
+      if (userId !== PLATFORM_CHAT_OWNER_ID && this.#accounts.getUser(userId)?.enabled !== true) throw new ChatError(403, "account_unavailable");
       const digest = project(this.#paths, this.#sandboxes, userId);
       if (current && current.digest !== digest) { await current.manager.close(); this.#workers.delete(userId); current = undefined; }
       if (this.#closed) throw new ChatError(503, "worker_unavailable");
@@ -194,6 +244,7 @@ export class ChatWorkerPool implements AccountWorkerPool {
       }
     } catch (error) {
       if (current) { await current.manager.close(); this.#workers.delete(userId); }
+      if (userId === PLATFORM_CHAT_OWNER_ID) scrubPlatformProjection(this.#sandboxes);
       throw error;
     }
     // Keep the manager after a process failure so its bounded retry backoff survives.

@@ -3,6 +3,9 @@ import type { AccountUser } from "../accounts/store.ts";
 /** Registry v41 distinguishes owner-only, registered, and anonymous chat access. */
 export const CHAT_ACCESS_SCHEMA_VERSION = 41;
 
+/** Virtual owner for Agents defined in the platform registry. */
+export const PLATFORM_CHAT_OWNER_ID = "00000000-0000-4000-8000-000000000000";
+
 export interface AgentRef {
   ownerAccountId: string;
   agentId: string;

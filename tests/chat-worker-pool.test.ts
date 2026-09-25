@@ -4,12 +4,13 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { ACCOUNT_SCHEMA, AccountStore } from "../src/accounts/store.ts";
-import type { AccountWorkerSpawnOptions } from "../src/accounts/worker-manager.ts";
+import { AccountWorkerManager, type AccountWorkerSpawnOptions } from "../src/accounts/worker-manager.ts";
 import * as tenant from "../src/accounts/tenant-layout.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { readProvisionsStateRoot, readSharedProvisionsRoot, writeProvisionsStateRoot, writeSharedProvisionsRoot } from "../src/config/provisions.ts";
 import { Registry } from "../src/storage/registry.ts";
 import { ChatWorkerPool } from "../src/chat/worker-pool.ts";
+import { PLATFORM_CHAT_OWNER_ID } from "../src/chat/model.ts";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
@@ -89,6 +90,160 @@ test("chat workers use separate sandbox data and project only enabled local agen
   expect(existsSync(join(f.destination.root, "provisions.json"))).toBe(false);
   expect(JSON.parse(readFileSync(join(f.destination.root, "settings.json"), "utf8"))).toMatchObject({ knowloomMcpUrl: "", webAccessEnabled: false, maxConcurrentInbox: 3 });
   expect(statSync(join(f.destination.runtimeDataDir, "runtime-credentials.json")).mode & 0o777).toBe(0o600);
+});
+
+test("platform Agents run in an isolated chat worker with only published definitions and required model secrets", async () => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "voxloom-platform-chat-pool-"));
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const paths = resolvePaths(root, {});
+  const platform = Registry.open(paths.registryDb);
+  cleanups.push(() => platform.close());
+  const accounts = platform.accounts();
+  const publicAgent = platform.createAgent({ displayName: "Public", modelId: "visible:model", pzoneAccess: "public" });
+  const registeredAgent = platform.createAgent({ displayName: "Registered", modelId: "visible:model", pzoneAccess: "registered" });
+  platform.createAgent({ displayName: "Private", modelId: "private:model", pzoneAccess: "off" });
+  const disabled = platform.createAgent({ displayName: "Disabled", modelId: "private:model", pzoneAccess: "public" });
+  platform.setAgentEnabled(disabled.agentId, false, disabled.revision);
+  platform.chatDatabase().exec("CREATE TABLE platform_private_history(secret TEXT)");
+  mkdirSync(paths.runtimeDataDir, { recursive: true });
+  writeFileSync(join(paths.runtimeDataDir, "runtime-models.json"), JSON.stringify({
+    schema_version: "flyclaw.runtime.models.v1",
+    providers: {
+      visible: { label: "Visible", base_url: "https://model.example.test", credential_ref: "file:visible" },
+      private: { label: "Private", base_url: "https://private.example.test", credential_ref: "file:private" },
+    },
+    catalog: {
+      "visible:model": { id: "visible:model", provider: "visible", model: "selected", capabilities: ["text_generation"] },
+      "private:model": { id: "private:model", provider: "private", model: "private" },
+    },
+  }));
+  writeFileSync(join(paths.runtimeDataDir, "runtime-credentials.json"), JSON.stringify({ visible: "selected-key", private: "must-not-copy" }));
+  writeFileSync(join(paths.runtimeDataDir, "private-session.json"), "must-not-copy");
+  const command = spyOn(tenant, "accountWorkerCommand").mockImplementation((value, kind) => ["fake-worker", value.root, kind]);
+  cleanups.push(() => command.mockRestore());
+  const starts: Array<{ options: AccountWorkerSpawnOptions; stopped: boolean }> = [];
+  const pool = new ChatWorkerPool({ paths, accounts, spawn(options) {
+    const exited = Promise.withResolvers<number>();
+    const child = { options, stopped: false }; starts.push(child);
+    queueMicrotask(() => options.ipc({ type: "ready", origin: "http://127.0.0.1:47001", token: "a".repeat(32) }));
+    return { pid: 123456789, exited: exited.promise, stderr: null,
+      disconnect() { child.stopped = true; exited.resolve(0); }, kill() { child.stopped = true; exited.resolve(0); } };
+  } });
+  cleanups.push(() => pool.close());
+  const destination = resolvePaths(join(root, "chat-sandboxes", "users", PLATFORM_CHAT_OWNER_ID), {});
+
+  expect(accounts.listUsers()).toEqual([]);
+  expect(await pool.ensure(PLATFORM_CHAT_OWNER_ID)).toEqual({ origin: "http://127.0.0.1:47001", token: "a".repeat(32) });
+  expect(starts).toHaveLength(1);
+  expect(starts[0]!.options.cwd).toBe(destination.root);
+  expect(starts[0]!.options.env).toMatchObject({ VOXLOOM_ACCOUNT_ID: PLATFORM_CHAT_OWNER_ID, VOXLOOM_CHAT_WORKER: "1" });
+  const projected = Registry.open(destination.registryDb);
+  try {
+    expect(projected.listAgents().filter(agent => agent.enabled).map(agent => agent.agentId).sort())
+      .toEqual([publicAgent.agentId, registeredAgent.agentId].sort());
+    expect(projected.getAgent(publicAgent.agentId)?.pzoneAccess).toBe("public");
+    expect(projected.chatDatabase().query("SELECT name FROM sqlite_master WHERE name='platform_private_history'").get()).toBeNull();
+  } finally { projected.close(); }
+  const models = JSON.parse(readFileSync(join(destination.runtimeDataDir, "runtime-models.json"), "utf8"));
+  expect(Object.keys(models.providers)).toEqual(["visible"]);
+  expect(Object.keys(models.catalog)).toEqual(["visible:model"]);
+  expect(JSON.parse(readFileSync(join(destination.runtimeDataDir, "runtime-credentials.json"), "utf8"))).toEqual({ visible: "selected-key" });
+  expect(existsSync(join(destination.runtimeDataDir, "private-session.json"))).toBe(false);
+  expect(existsSync(destination.credentialsFile)).toBe(false);
+  expect(accounts.listUsers()).toEqual([]);
+  platform.chatDatabase().query("UPDATE schema_meta SET version=40 WHERE singleton=1").run();
+  expect((platform.chatDatabase().query("SELECT version FROM schema_meta WHERE singleton=1").get() as { version: number }).version).toBe(40);
+  await pool.ensure(PLATFORM_CHAT_OWNER_ID);
+  expect(starts).toHaveLength(1);
+  const refreshed = Registry.open(destination.registryDb);
+  try {
+    expect(refreshed.getAgent(publicAgent.agentId)?.pzoneAccess).toBe("registered");
+    expect(refreshed.getAgent(registeredAgent.agentId)).toBeNull();
+    expect(refreshed.listAgents().some(agent => agent.displayName === "Private")).toBe(false);
+  } finally { refreshed.close(); }
+  await pool.reconcile();
+  expect(starts[0]!.stopped).toBe(false);
+  await expect(pool.ensure(crypto.randomUUID())).rejects.toThrow();
+  platform.updateAgent(publicAgent.agentId, publicAgent.revision, { pzoneAccess: "off" });
+  platform.createAgent({ displayName: "Broken public", modelId: "missing:model", pzoneAccess: "public" });
+  await expect(pool.ensure(PLATFORM_CHAT_OWNER_ID)).rejects.toThrow("Published chat agent model is unavailable");
+  const failed = Registry.open(destination.registryDb);
+  try {
+    expect(failed.getAgent(publicAgent.agentId)).toBeNull();
+    expect(failed.chatDatabase().query("SELECT * FROM agent_revisions WHERE agent_id=?").all(publicAgent.agentId)).toEqual([]);
+  } finally { failed.close(); }
+  expect(JSON.parse(readFileSync(join(destination.runtimeDataDir, "runtime-credentials.json"), "utf8"))).toEqual({});
+  const clearedModels = JSON.parse(readFileSync(join(destination.runtimeDataDir, "runtime-models.json"), "utf8"));
+  expect(clearedModels.providers).toEqual({});
+  expect(clearedModels.catalog).toEqual({});
+});
+
+test("virtual platform owner is accepted only by a chat-only worker manager", async () => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "voxloom-platform-chat-manager-"));
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const db = new Database(":memory:"); db.exec(ACCOUNT_SCHEMA); cleanups.push(() => db.close());
+  const paths = resolvePaths(root, {}), accounts = new AccountStore(db);
+  const ordinary = new AccountWorkerManager({ paths, accounts, kind: "serve", spawn() { throw new Error("must not spawn"); } });
+  cleanups.push(() => ordinary.close());
+  await expect(ordinary.ensure(PLATFORM_CHAT_OWNER_ID)).rejects.toThrow("Account unavailable");
+  const children: Array<{ stopped: boolean }> = [];
+  const chatOnly = new AccountWorkerManager({ paths, accounts, kind: "serve", chatOnly: true, provisions: false, spawn(options) {
+    const exited = Promise.withResolvers<number>();
+    const child = { stopped: false }; children.push(child);
+    queueMicrotask(() => options.ipc({ type: "ready", origin: "http://127.0.0.1:47002", token: "b".repeat(32) }));
+    return { pid: 123456789, exited: exited.promise, stderr: null,
+      disconnect() { child.stopped = true; exited.resolve(0); }, kill() { child.stopped = true; exited.resolve(0); } };
+  } });
+  cleanups.push(() => chatOnly.close());
+  expect(await chatOnly.ensure(PLATFORM_CHAT_OWNER_ID)).toEqual({ origin: "http://127.0.0.1:47002", token: "b".repeat(32) });
+  await chatOnly.reconcile();
+  expect(children).toHaveLength(1);
+  expect(children[0]!.stopped).toBe(false);
+  expect(accounts.listUsers()).toEqual([]);
+});
+
+test("platform chat projection canonicalizes symlinked data and removes withdrawn definitions", async () => {
+  const base = mkdtempSync(join(realpathSync(tmpdir()), "voxloom-platform-chat-alias-"));
+  cleanups.push(() => rmSync(base, { recursive: true, force: true }));
+  const actual = join(base, "data"), alias = join(base, "alias");
+  mkdirSync(actual);
+  symlinkSync(actual, alias);
+  const source = resolvePaths(actual, {});
+  const platform = Registry.open(source.registryDb);
+  cleanups.push(() => platform.close());
+  const agent = platform.createAgent({ displayName: "Public", modelId: "visible:model", pzoneAccess: "public" });
+  mkdirSync(source.runtimeDataDir);
+  writeFileSync(join(source.runtimeDataDir, "runtime-models.json"), JSON.stringify({
+    providers: { visible: { label: "Visible", base_url: "https://model.example.test", credential_ref: "" } },
+    catalog: { "visible:model": { id: "visible:model", provider: "visible", model: "chat" } },
+  }));
+  const starts: AccountWorkerSpawnOptions[] = [];
+  const pool = new ChatWorkerPool({ paths: resolvePaths(alias, {}), accounts: platform.accounts(), spawn(options) {
+    starts.push(options);
+    const exited = Promise.withResolvers<number>();
+    queueMicrotask(() => options.ipc({ type: "ready", origin: "http://127.0.0.1:47003", token: "c".repeat(32) }));
+    return { pid: 123456789, exited: exited.promise, stderr: null,
+      disconnect() { exited.resolve(0); }, kill() { exited.resolve(0); } };
+  } });
+  cleanups.push(() => pool.close());
+
+  expect(await pool.ensure(PLATFORM_CHAT_OWNER_ID)).toEqual({ origin: "http://127.0.0.1:47003", token: "c".repeat(32) });
+  expect(starts).toHaveLength(1);
+  expect(starts[0]!.cwd).toBe(join(actual, "chat-sandboxes", "users", PLATFORM_CHAT_OWNER_ID));
+  const projected = Registry.open(join(starts[0]!.cwd, "registry.sqlite"));
+  try {
+    expect(projected.getAgent(agent.agentId)?.pzoneAccess).toBe("public");
+    projected.chatDatabase().exec("CREATE TABLE visitor_history(body TEXT); INSERT INTO visitor_history VALUES('retained')");
+  }
+  finally { projected.close(); }
+  platform.updateAgent(agent.agentId, agent.revision, { pzoneAccess: "off" });
+  await pool.ensure(PLATFORM_CHAT_OWNER_ID);
+  const withdrawn = Registry.open(join(starts[0]!.cwd, "registry.sqlite"));
+  try {
+    expect(withdrawn.getAgent(agent.agentId)).toBeNull();
+    expect(withdrawn.chatDatabase().query("SELECT * FROM agent_revisions WHERE agent_id=?").all(agent.agentId)).toEqual([]);
+    expect(withdrawn.chatDatabase().query("SELECT body FROM visitor_history").all()).toEqual([{ body: "retained" }]);
+  } finally { withdrawn.close(); }
 });
 
 test("access refresh keeps owner-only agents callable and does not delete worker history", async () => {

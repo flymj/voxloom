@@ -25,9 +25,11 @@ export interface LiveCursor {
 export interface VoxLoomChatClientOptions {
   server: string;
   signal: () => AbortSignal;
-  headers: (path: string) => Record<string, string>;
-  credentials: () => RequestCredentials | undefined;
+  headers: (path: string) => Record<string, string> | Promise<Record<string, string>>;
+  credentials: () => "omit" | "same-origin" | "include" | undefined;
   cursor: LiveCursor;
+  onSession?: (session: ChatSession) => void;
+  onUnauthorized?: (path: string, headers: Record<string, string>) => boolean | Promise<boolean>;
 }
 
 export interface ChatSession {
@@ -35,6 +37,7 @@ export interface ChatSession {
   actor?: { id: string; kind: "human" | "agent"; handle: string; displayName: string };
   capabilities: { registration: boolean; userTokenLogin: boolean; groupRooms: boolean };
   eventCursor?: number;
+  guestToken?: string;
 }
 
 export interface ChatAgent {
@@ -58,6 +61,8 @@ export interface ChatRoom {
 }
 
 export class VoxLoomChatClient {
+  private sessionInFlight: { signal: AbortSignal; promise: Promise<ChatSession> } | null = null;
+
   constructor(private readonly options: VoxLoomChatClientOptions) {}
 
   async request<T>(
@@ -68,35 +73,57 @@ export class VoxLoomChatClient {
     timeoutMs = 10_000,
   ): Promise<{ data: T; response: Response }> {
     const signal = this.options.signal();
-    const response = await fetch(`${this.options.server}${path}`, {
-      credentials: this.options.credentials(),
-      method,
-      signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
-      redirect: "error",
-      headers: {
-        ...this.options.headers(path),
-        ...(body === undefined ? {} : { "content-type": "application/json" }),
-        ...extra,
-      },
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
-    const text = await response.text();
-    signal.throwIfAborted();
-    let data: unknown;
-    try {
-      data = text ? JSON.parse(text) : null;
-    } catch {
-      throw new VoxLoomPluginError(response.status, "invalid_response", "Server returned an invalid response");
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const headers = await this.options.headers(path);
+      signal.throwIfAborted();
+      const credentials = this.options.credentials();
+      const response = await fetch(`${this.options.server}${path}`, {
+        ...(credentials === undefined ? {} : { credentials }),
+        method,
+        signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
+        redirect: "error",
+        headers: {
+          ...headers,
+          ...(body === undefined ? {} : { "content-type": "application/json" }),
+          ...extra,
+        },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+      const text = await response.text();
+      signal.throwIfAborted();
+      let data: unknown;
+      try {
+        data = text ? JSON.parse(text) : null;
+      } catch {
+        throw new VoxLoomPluginError(response.status, "invalid_response", "Server returned an invalid response");
+      }
+      if (!response.ok) {
+        if (response.status === 401 && await this.options.onUnauthorized?.(path, headers)) {
+          signal.throwIfAborted();
+          if (attempt === 0) continue;
+        }
+        const failure = data as { code?: string; message?: string } | null;
+        throw new VoxLoomPluginError(response.status, failure?.code ?? "request_failed", failure?.message);
+      }
+      return { data: data as T, response };
     }
-    if (!response.ok) {
-      const failure = data as { code?: string; message?: string } | null;
-      throw new VoxLoomPluginError(response.status, failure?.code ?? "request_failed", failure?.message);
-    }
-    return { data: data as T, response };
+    throw new Error("unreachable");
   }
 
   async session(): Promise<ChatSession> {
-    return this.request<ChatSession>("GET", "/api/chat/v1/session").then((result) => result.data);
+    const signal = this.options.signal();
+    if (this.sessionInFlight?.signal === signal) return this.sessionInFlight.promise;
+    const promise = this.request<ChatSession>("GET", "/api/chat/v1/session")
+      .then(({ data }) => {
+        signal.throwIfAborted();
+        this.options.onSession?.(data);
+        return data;
+      })
+      .finally(() => {
+        if (this.sessionInFlight?.promise === promise) this.sessionInFlight = null;
+      });
+    this.sessionInFlight = { signal, promise };
+    return promise;
   }
 
   async agents(): Promise<ChatAgent[]> {
@@ -153,21 +180,33 @@ export class VoxLoomChatClient {
     const opening = new AbortController();
     const active = AbortSignal.any([lifetime, opening.signal]);
     const timeout = setTimeout(() => opening.abort(new DOMException("Live connection timed out", "TimeoutError")), 10_000);
-    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    let reader: Pick<ReadableStreamDefaultReader<Uint8Array>, "read" | "cancel" | "releaseLock"> | undefined;
     const cancel = () => {
       void reader?.cancel().catch(() => {});
     };
     try {
-      const cursor = this.options.cursor.get();
-      const response = await fetch(`${this.options.server}/api/chat/v1/live`, {
-        credentials: this.options.credentials(),
-        headers: {
-          ...this.options.headers("/api/chat/v1/live"),
-          ...(cursor === null ? {} : { "last-event-id": String(cursor) }),
-        },
-        signal: active,
-        redirect: "error",
-      });
+      let response: Response;
+      for (let attempt = 0; ; attempt++) {
+        const headers = await this.options.headers("/api/chat/v1/live");
+        if (lifetime.aborted) return;
+        const cursor = this.options.cursor.get();
+        const credentials = this.options.credentials();
+        response = await fetch(`${this.options.server}/api/chat/v1/live`, {
+          ...(credentials === undefined ? {} : { credentials }),
+          headers: {
+            ...headers,
+            ...(cursor === null ? {} : { "last-event-id": String(cursor) }),
+          },
+          signal: active,
+          redirect: "error",
+        });
+        if (lifetime.aborted) {
+          await response.body?.cancel();
+          return;
+        }
+        if (response.status !== 401 || !await this.options.onUnauthorized?.("/api/chat/v1/live", headers) || attempt > 0) break;
+        await response.body?.cancel();
+      }
       if (lifetime.aborted) {
         await response.body?.cancel();
         return;
@@ -183,12 +222,13 @@ export class VoxLoomChatClient {
         return;
       }
       onOpen();
-      reader = response.body.getReader();
+      const streamReader = response.body.getReader();
+      reader = streamReader;
       active.addEventListener("abort", cancel, { once: true });
       const decoder = new TextDecoder();
       let buffer = "";
       while (!active.aborted) {
-        const { done, value } = await reader.read();
+        const { done, value } = await streamReader.read();
         if (done || active.aborted) return;
         buffer += decoder.decode(value, { stream: true });
         let boundary: RegExpExecArray | null;

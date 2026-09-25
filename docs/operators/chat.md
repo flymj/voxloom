@@ -12,7 +12,8 @@ pzone-chat 是客户端；这条路径不需要启动 PZone 服务或打开 PZon
    可用）、`public`（任何人均可浏览和调用，无需提供用户 token）。提供用户 token
    时，目录返回该帐号自己的 `off` Agent、所有 `registered` Agent 和 `public`
    Agent；不提供 token 时，只返回 `public` Agent。每个帐号可以没有自建 Agent，
-   直接使用共享 Agent。
+   直接使用共享 Agent。平台 root registry 中的 Agent 遵循同一规则：`public` 可匿名
+   使用，`registered` 仅登录后可用，`off` 不会发布到聊天目录。
    升级时，旧 `private` 自动映射为 `off`，旧 `public` 映射为 `registered`；
    管理员明确改为新 `public` 后才开放匿名调用。
 3. 启动 `voxloom --data-dir /path/to/data serve --workbench-port 8141`。
@@ -56,8 +57,8 @@ Room 开始到触发消息为止的全部已发布消息，包括普通人类对
 签发原文只显示一次；服务端只保存摘要。撤销、帐号停用和密码重置均使其失效。
 Root、worker 和 PZone Bot token 不能作为人类用户登录直连聊天。
 
-匿名客户端无需提供用户 token；首次请求 Chat session 时，服务端签发只供该访客
-使用的短期 guest token。之后客户端用它访问自己创建的公开 Agent 单聊和消息，
+匿名客户端无需手工提供用户 token；首次请求 Chat session 时，服务端签发只供该访客
+使用的短期 guest token。VoxLoom 插件会自动领取并在后续请求中使用它，以访问自己创建的公开 Agent 单聊和消息，
 不能访问 `off` / `registered` Agent、群聊、其他用户的 Room 或管理接口。
 
 浏览器 cookie 与用户 token 是不同的登录会话；带两种凭据的混合请求会被拒绝。
@@ -67,7 +68,9 @@ Root、worker 和 PZone Bot token 不能作为人类用户登录直连聊天。
 
 平台保存 Room 成员、消息与事件。专用聊天 worker 位于
 `<data>/chat-sandboxes/users/<ownerAccountId>`，与作者管理帐号的
-`<data>/users/<ownerAccountId>` 分开。只有发布的 Agent 定义和所需模型配置/凭据
+`<data>/users/<ownerAccountId>` 分开。平台 root Agent 也使用独立的虚拟 owner
+身份和聊天 worker，从平台 registry 投影已发布的 Agent。只有可在聊天中使用的
+Agent 定义和所需模型配置/凭据
 被投影到聊天 worker；作者私聊、安装、workspace、知识、Runtime 历史均不会复制。
 
 每个 Room × Agent 有独立运行 workspace。直连运行使用 Runtime 的无工具模型

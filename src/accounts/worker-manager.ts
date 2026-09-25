@@ -4,6 +4,7 @@ import { ACCOUNT_INTEGRATION_ENVIRONMENT, accountIntegrationDigest } from "../co
 import type { VoxLoomPaths } from "../config/paths.ts";
 import { distributeProvisions, provisionsDigest, readProvisionsRoot } from "../config/provisions.ts";
 import { ensureLlmProxy, LLM_PROXY_ENVIRONMENT } from "../admin/llm-proxy.ts";
+import { PLATFORM_CHAT_OWNER_ID } from "../chat/model.ts";
 import type { AccountStore } from "./store.ts";
 import {
   accountWorkerCommand,
@@ -245,6 +246,7 @@ export class AccountWorkerManager implements AccountWorkerPool {
 
   async #reconcile(): Promise<void> {
     const enabled = new Set(this.#accounts.listUsers().filter((user) => user.enabled).map((user) => user.userId));
+    if (this.#chatOnly && this.#workers.has(PLATFORM_CHAT_OWNER_ID)) enabled.add(PLATFORM_CHAT_OWNER_ID);
     for (const userId of this.#failures.keys()) if (!enabled.has(userId)) this.#failures.delete(userId);
     await Promise.all([...this.#workers.values()].filter((worker) => !enabled.has(worker.userId))
       .map((worker) => this.#stop(worker, "Account unavailable")));
@@ -262,6 +264,7 @@ export class AccountWorkerManager implements AccountWorkerPool {
   }
 
   #enabled(userId: string): boolean {
+    if (this.#chatOnly && userId === PLATFORM_CHAT_OWNER_ID) return true;
     try { return this.#accounts.getUser(userId)?.enabled === true; } catch { return false; }
   }
 

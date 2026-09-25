@@ -106,7 +106,8 @@ webpage. In the VoxLoom Agent form, choose **off** (unpublished; only the owner
 can chat), **registered** (any signed-in VoxLoom account or valid user token),
 or **public** (anyone, without supplying a user token). The default is off.
 A user token sees that owner's off Agents plus registered and public Agents;
-without one, the directory shows only public Agents. Existing private Agents
+without one, the directory shows only public Agents, including Agents defined
+in the platform root registry. Existing private Agents
 migrate to off and existing public Agents to registered, so anonymous access
 requires an explicit new choice.
 
