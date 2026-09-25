@@ -286,7 +286,7 @@ export class KnowLoomBridge {
     const result = await this.#rpc("initialize", {
       protocolVersion: MCP_PROTOCOL_VERSION,
       capabilities: {},
-      clientInfo: { name: "voxloom", version: "0.1.2" },
+      clientInfo: { name: "voxloom", version: "0.1.3" },
     });
     const serverInfo = isRecord(result) && isRecord(result.serverInfo)
       ? result.serverInfo

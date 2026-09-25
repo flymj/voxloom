@@ -5,6 +5,10 @@ Family-channel notes for the `voxloom` executable. The shipped version is
 `bun run install:local` copies the latest section into `manifest.json`
 when `--notes` is omitted.
 
+## 0.1.3
+
+- Name shared agents as `voxloom:username:agent` so public agents stay distinct.
+
 ## 0.1.2
 
 - Ship a host-neutral chat plugin so PZone and Aerie can talk to VoxLoom agents.

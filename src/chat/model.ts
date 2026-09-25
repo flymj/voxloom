@@ -17,6 +17,7 @@ export interface PublishedAgent extends ChatActor {
   agentId: string;
   kind: "agent";
   ownerDisplayName: string;
+  ownerUsername?: string;
   pzoneAccess: "private" | "public";
   online: boolean;
   revision: number;
