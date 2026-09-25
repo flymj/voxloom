@@ -33,6 +33,45 @@ test("resolves inbound image attachments into the Runtime run", async () => {
   ]);
 });
 
+test("a model without image input explains a fresh image instead of calling the Runtime", async () => {
+  const fixture = makeDispatchFixture();
+  fixture.bind("group-a", "Agent A", "Instruction A");
+  fixture.runtime.imageInputSupported = false;
+  let downloads = 0;
+  fixture.channel.fetchInboundMedia = async () => {
+    downloads++;
+    return { mime: "image/png", bytes: PNG_BYTES };
+  };
+  const inboxId = fixture.acceptImage("group-a", "unsupported-image", ["code-1"], "看看这张图");
+  const dispatcher = new Dispatcher(fixture.dependencies);
+
+  await dispatcher.tick(1_000);
+  await dispatcher.tick(1_001);
+
+  expect(downloads).toBe(0);
+  expect(fixture.runtime.calls).toHaveLength(0);
+  expect(fixture.runtime.intakeCalls).toHaveLength(0);
+  expect(fixture.registry.getInbox(inboxId)?.status).toBe("completed");
+  expect(fixture.channel.sent.filter(entry => entry.message.text.includes("当前模型不支持图片"))).toHaveLength(1);
+});
+
+test("a text-only model does not inherit an older image into a text follow-up", async () => {
+  const fixture = makeDispatchFixture();
+  fixture.bind("group-a", "Agent A", "Instruction A");
+  fixture.channel.fetchInboundMedia = async () => ({ mime: "image/png", bytes: PNG_BYTES });
+  const dispatcher = new Dispatcher(fixture.dependencies);
+  fixture.acceptImage("group-a", "older-image", ["code-1"]);
+  await dispatcher.tick(1_000);
+  fixture.runtime.imageInputSupported = false;
+  fixture.acceptText("group-a", "text-after-image", true, "继续处理刚才的问题");
+
+  await dispatcher.tick(1_001);
+
+  expect(fixture.runtime.calls).toHaveLength(2);
+  expect(fixture.runtime.calls[1]?.attachments).toBeUndefined();
+  expect(fixture.runtime.calls[1]?.message).toBe("继续处理刚才的问题");
+});
+
 test("answers with a retry hint when the image cannot be downloaded", async () => {
   const fixture = makeDispatchFixture();
   fixture.bind("group-a", "Agent A", "Instruction A");

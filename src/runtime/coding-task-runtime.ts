@@ -105,6 +105,7 @@ export interface CodingRuntimeTaskResult {
 
 export interface CodingRuntimePort {
   readonly capabilities?: CodingRuntimeCapabilities;
+  supportsImageInput?(modelId: string): Promise<boolean>;
   runCodingTask(input: CodingRuntimeTaskInput): Promise<CodingRuntimeTaskResult>;
   mergeCodingChild(input: {
     installationId: string;

@@ -5,6 +5,7 @@ import { Dispatcher } from "../src/dispatch/dispatcher.ts";
 import { IntegrationCoordinator } from "../src/coding/integration-coordinator.ts";
 import { CodingTaskScheduler } from "../src/coding/task-scheduler.ts";
 import { TaskRunner, type CodingRuntimePort, type CodingRuntimeTaskInput } from "../src/coding/task-runner.ts";
+import { storeInboundImages } from "../src/media/inbound-image-store.ts";
 import { makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
 import mentioned from "./fixtures/dingtalk/text-mentioned.json";
 
@@ -58,6 +59,48 @@ test("a queued coding task reloads the original image after the workspace reopen
   const store = fixture.workspaceManager.open(installation);
   expect(JSON.stringify(store.listCodingTasks())).not.toContain(PNG.toString("base64"));
   expect(JSON.stringify(store.domainEvents().readAfter(0, 100))).not.toContain(PNG.toString("base64"));
+});
+
+test("a queued text task ignores an older image snapshot when its model lacks image input", async () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind("group-a", "Coder", "Handle text", {
+    capabilityPacks: ["assistant", "coding"], codingWorkspace: true,
+  });
+  fixture.channel.fetchInboundMedia = async () => ({ mime: "image/png", bytes: PNG });
+  fixture.acceptImage("group-a", "earlier-image", ["code"]);
+  const dispatcher = new Dispatcher(fixture.dependencies);
+  await dispatcher.tick(1_000);
+
+  fixture.runtime.imageInputSupported = false;
+  fixture.runtime.intentPreview.selectedCapability = "coding";
+  const textInboxId = fixture.acceptText("group-a", "text-only-task", true, "继续处理代码");
+  await dispatcher.tick(1_001);
+  const store = fixture.workspaceManager.open(installation);
+  // Recreate the immutable carried-image snapshot written by older releases.
+  storeInboundImages(store.paths.root, textInboxId, [{
+    mime: "image/png", filename: "older.png", dataBase64: PNG.toString("base64"),
+  }]);
+
+  const calls: CodingRuntimeTaskInput[] = [];
+  const runtime: CodingRuntimePort = {
+    async supportsImageInput() { return false; },
+    async runCodingTask(input) {
+      calls.push(input);
+      return { correlationId: input.correlationId, runtimeSessionId: "session-text", runtimeRunId: "run-text", runtimeTaskId: "task-text", status: "completed", resultText: "完成", errorText: "", childRuns: [] };
+    },
+    async mergeCodingChild() { return {}; },
+    async cancelCodingTask() {},
+  };
+  const runner = new TaskRunner({ registry: fixture.registry, workspaces: fixture.workspaceManager, runtime,
+    integration: new IntegrationCoordinator({ registry: fixture.registry, runtime, workerId: "text-integration", leaseMs: 1_000 }), now: () => 2_000,
+  });
+  const scheduler = new CodingTaskScheduler({ registry: fixture.registry, workspaces: fixture.workspaceManager, executor: runner, workerId: "text-worker", leaseMs: 1_000 });
+  await scheduler.tick(2_000);
+  await scheduler.stop();
+
+  expect(calls).toHaveLength(1);
+  expect(calls[0]?.message).toContain("继续处理代码");
+  expect(calls[0]?.attachments).toBeUndefined();
 });
 
 test("retrying an inbox reuses downloaded image bytes after the provider credential expires", async () => {

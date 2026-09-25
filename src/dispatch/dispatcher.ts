@@ -100,6 +100,8 @@ const PZONE_UNAVAILABLE_HINT =
   "这个 PZone 频道还没有设置默认 Agent。管理员可以在控制台渠道卡片上设置默认 Agent，之后 @bot 会自动回答，不必每个帖子单独绑定。";
 const STREAMING_SETUP_HINT =
   "流式回复暂时还没有配置好，请管理员检查此通道的 AI 卡片模板设置。";
+const IMAGE_INPUT_UNSUPPORTED_HINT =
+  "当前模型不支持图片，请换支持图片的模型，或把图片内容改发文字。";
 const SETUP_HINT_WINDOW_MS = 24 * 60 * 60 * 1_000;
 const DEFAULT_POLL_MS = 250;
 const DEFAULT_DISPATCH_CONCURRENCY = 1;
@@ -124,6 +126,7 @@ function resolveMaxConcurrentInbox(
 }
 
 export interface RuntimePort extends UnifiedIntakePort {
+  supportsImageInput?(modelId: string): Promise<boolean>;
   hasPendingQuestion?(sessionScopeId: string, correlationId?: string): Promise<boolean>;
   run(
     input: GenericRunInput,
@@ -695,10 +698,18 @@ export class Dispatcher {
         return;
       }
 
+      const imageInputSupported = await this.#runtime.supportsImageInput?.(agent.modelId) ?? true;
+      if (!imageInputSupported && (event.attachments ?? []).some(attachment => attachment.kind === "image")) {
+        this.#enqueuePlain(inbox, IMAGE_INPUT_UNSUPPORTED_HINT, now);
+        workspace?.markInboundMessageReplied(inbox.inboxId);
+        this.#registry.completeInbox(inbox.inboxId);
+        return;
+      }
       const inboundAttachments = roomPrompt === null ? await this.#resolveInboundAttachments({
         inbox,
         workspace,
         now,
+        allowHistoricalImages: imageInputSupported,
       }) : [];
       if (inboundAttachments === null) return;
 
@@ -1596,6 +1607,7 @@ export class Dispatcher {
     inbox: InboxRecord;
     workspace: WorkspaceStore | undefined;
     now: number;
+    allowHistoricalImages: boolean;
   }): Promise<readonly RuntimeImageAttachment[] | null> {
     const event = input.inbox.event;
     const attachments = event.attachments ?? [];
@@ -1607,10 +1619,10 @@ export class Dispatcher {
     let images: readonly RuntimeImageAttachment[];
     let failure: InboundMediaDiagnostic | null = null;
     let failureSubject: "image" | "file" = "image";
-    if (saved !== null) {
+    if (saved !== null && (input.allowHistoricalImages || imageAttachments.length > 0)) {
       images = saved;
     } else if (imageAttachments.length === 0) {
-      if (input.workspace === undefined) {
+      if (input.workspace === undefined || !input.allowHistoricalImages) {
         images = [];
       } else {
         // Match the conversation's bounded text context and sender-scoped Runtime

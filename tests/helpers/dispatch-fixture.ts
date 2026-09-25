@@ -69,6 +69,11 @@ export class FakeRuntime {
   readonly submittedCorrelations = new Set<string>();
   readonly runGates = new Map<string, Promise<void>>();
   runError: Error = new Error("fixture Runtime failure");
+  imageInputSupported = true;
+
+  async supportsImageInput(_modelId: string): Promise<boolean> {
+    return this.imageInputSupported;
+  }
 
   constructor(private failuresRemaining = 0) {}
 

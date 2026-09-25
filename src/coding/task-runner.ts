@@ -141,12 +141,18 @@ export class TaskRunner implements CodingTaskExecutor {
       defaultWorkspace: workspace,
     });
     const attemptInputs = store.listCodingAttemptInputs(attempt.attemptId);
-    const attachments = readInboundImages(store.paths.root, task.sourceInboxId);
-    const inboundFiles = readInboundFiles(store.paths.root, task.sourceInboxId);
     const sourceAttachments = this.#registry.getInbox(task.sourceInboxId)?.event.attachments ?? [];
+    const hasFreshImage = sourceAttachments.some((attachment) => attachment.kind === "image");
+    const imageInputSupported = await this.#runtime.supportsImageInput?.(task.agentSnapshot.modelId) ?? true;
+    // Older releases could snapshot a previous image onto a text-only inbox.
+    // Preserve explicit uploads so the Runtime can reject them visibly.
+    const attachments = !imageInputSupported && !hasFreshImage
+      ? []
+      : readInboundImages(store.paths.root, task.sourceInboxId);
+    const inboundFiles = readInboundFiles(store.paths.root, task.sourceInboxId);
     if (
       attachments === null &&
-      sourceAttachments.some((attachment) => attachment.kind === "image")
+      hasFreshImage
     ) {
       throw new Error("Coding task image snapshot is missing; resend the original images");
     }

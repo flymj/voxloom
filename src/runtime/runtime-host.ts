@@ -650,6 +650,31 @@ export class RuntimeHost implements CodingRuntimePort {
     return await this.#dispatchResult(method, params);
   }
 
+  async supportsImageInput(modelId: string): Promise<boolean> {
+    if (this.#closed) throw new Error("VoxLoom RuntimeHost is closed");
+    const result = await this.#dispatchResult("runtime.config.get", {});
+    const config = result.config;
+    if (typeof config !== "object" || config === null || Array.isArray(config)) return false;
+    const catalog = (config as Record<string, unknown>).catalog;
+    if (typeof catalog !== "object" || catalog === null || Array.isArray(catalog)) return false;
+    const model = (catalog as Record<string, unknown>)[modelId];
+    if (typeof model !== "object" || model === null || Array.isArray(model)) return false;
+    const row = model as Record<string, unknown>;
+    if (typeof row.supports_vision === "boolean") return row.supports_vision;
+    return Array.isArray(row.capabilities) && row.capabilities.some((capability) =>
+      typeof capability === "string" && ["image_input", "vision"].includes(capability.toLowerCase())
+    );
+  }
+
+  async #assertImageInputSupported(modelId: string, attachments: ReadonlyArray<RuntimeImageAttachment> | undefined): Promise<void> {
+    if ((attachments?.length ?? 0) === 0 || await this.supportsImageInput(modelId)) return;
+    throw new RuntimeHostError(
+      "runtime_model_image_unsupported",
+      "当前模型不支持图片输入。请使用支持图片的模型，或改用文字描述后重试。",
+      false,
+    );
+  }
+
   async hasPendingQuestion(sessionScopeId: string, correlationId?: string): Promise<boolean> {
     const session = this.#sessionStore.getRuntimeSession(sessionScopeId);
     if (session === null) return false;
@@ -914,6 +939,7 @@ export class RuntimeHost implements CodingRuntimePort {
     attachments?: ReadonlyArray<RuntimeImageAttachment>;
   }): Promise<string> {
     if (this.#closed) throw new Error("VoxLoom RuntimeHost is closed");
+    await this.#assertImageInputSupported(input.modelId, input.attachments);
     const attachments = input.attachments ?? [];
     const content = attachments.length === 0
       ? input.message
@@ -1391,6 +1417,8 @@ export class RuntimeHost implements CodingRuntimePort {
       ) throw runtimeContractError("Runtime answered a question outside the expected conversation");
       return requiredText(question.run_id, "question run_id");
     }
+
+    await this.#assertImageInputSupported(input.modelId, input.attachments);
 
     if (input.agentId === undefined && (input.skills?.length ?? 0) > 0) {
       throw new Error("Agent identity is required for selected skills");

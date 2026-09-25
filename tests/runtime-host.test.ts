@@ -294,6 +294,65 @@ process.once("exit", () => {
   }
 });
 
+function modelImageHost(catalog: Record<string, Record<string, unknown>>) {
+  const methods: string[] = [];
+  const handle = {
+    async dispatch(method: string) {
+      methods.push(method);
+      const result = method === "runtime.config.get"
+        ? { config: { catalog } }
+        : method === "runtime.model.complete_prompt"
+          ? { content: "文字回答" }
+          : (() => { throw new Error(`Unexpected Runtime dispatch: ${method}`); })();
+      return { status: 200, payload: { ok: true, result } };
+    },
+  };
+  const host = Reflect.construct(RuntimeHost, [handle, {
+    paths: resolvePaths(join(tmpdir(), "voxloom-image-capability-fixture")),
+    sessionStore: {},
+  }, undefined, null]) as RuntimeHost;
+  return { host, methods };
+}
+
+test("image support follows explicit catalog declarations rather than a model name", async () => {
+  const { host } = modelImageHost({
+    "Qwen3.8-Max": {
+      model: "Qwen3.8-Max-DogFooding",
+      capabilities: ["text_generation", "streaming", "tool_use"],
+    },
+    "fixture:vision": { capabilities: ["text_generation", "image_input"] },
+    "fixture:legacy-vision": { capabilities: ["text_generation"], supports_vision: true },
+    "fixture:vision-disabled": { capabilities: ["text_generation", "image_input"], supports_vision: false },
+  });
+  expect(await host.supportsImageInput("Qwen3.8-Max")).toBe(false);
+  expect(await host.supportsImageInput("fixture:vision")).toBe(true);
+  expect(await host.supportsImageInput("fixture:legacy-vision")).toBe(true);
+  expect(await host.supportsImageInput("fixture:vision-disabled")).toBe(false);
+  expect(await host.supportsImageInput("fixture:missing")).toBe(false);
+});
+
+test("image completion fails clearly before a text-only model request", async () => {
+  const { host, methods } = modelImageHost({
+    "Qwen3.8-Max": {
+      model: "Qwen3.8-Max-DogFooding",
+      capabilities: ["text_generation", "streaming", "tool_use"],
+    },
+  });
+  const request = {
+    requestId: "image-intake",
+    modelId: "Qwen3.8-Max",
+    systemPrompt: "判断消息类型",
+    message: "看看图片",
+    attachments: [{ mime: "image/png", filename: "image.png", dataBase64: "aW1hZ2U=" }],
+  };
+  await expect(host.completePrompt(request)).rejects.toMatchObject({
+    code: "runtime_model_image_unsupported",
+    retryable: false,
+  });
+  expect(methods).not.toContain("runtime.model.complete_prompt");
+  await expect(host.completePrompt({ ...request, attachments: [] })).resolves.toBe("文字回答");
+});
+
 class RecordingGateway implements llmGateway.ModelGateway {
   readonly requests: llmGateway.ModelRequest[] = [];
 
