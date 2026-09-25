@@ -8,7 +8,7 @@ pzone-chat 是客户端；这条路径不需要启动 PZone 服务或打开 PZon
 
 1. 启动现有 VoxLoom 管理入口，配置帐号邀请码及帐号自己的模型与 Agent。
 2. 在 Agent 表单选择 pzone-chat 可见性：`off`（默认）、`private`（仅自己）、
-   `public`（所有登录用户）。每个帐号可以没有自建 Agent，直接使用共享 Agent。
+   `public`（所有登录用户可使用，匿名访客可浏览其目录条目）。每个帐号可以没有自建 Agent，直接使用共享 Agent。
 3. 启动 `voxloom --data-dir /path/to/data serve --workbench-port 8141`。
 4. 启动 `pzone-chat --backend voxloom --server http://127.0.0.1:8141`。
 5. 终端登录页按 Ctrl+R 注册（仍需邀请码），或使用帐号密码登录。
@@ -92,4 +92,6 @@ worker 启动会报错，不会自动退回关闭模式。
 不要把启动时管理入口 URL 中的 root token 当成用户 token 分享。
 
 直连 API 位于 `/api/chat/v1`，注册/登录位于 `/api/auth/v1`。
+匿名 `GET /api/chat/v1/agents` 只返回公开 Agent；查看私人 Agent、创建 Room
+和发送消息仍需要用户登录。显式无效的认证凭据不会降级为匿名访问。
 `/internal/chat/*` 仅接受平台到聊天 worker 的内部凭据，公网入口不会转发这组路径。

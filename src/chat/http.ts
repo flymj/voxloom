@@ -56,13 +56,25 @@ export class ChatHttp {
     try {
       if (this.#closed) throw new ChatError(503, "chat_unavailable");
       const { auth, store, directory } = this.options;
+      const path = url.pathname.slice(prefix.length);
       const user = auth.chatUser(request);
+      if (path === "/agents" && request.method === "GET") {
+        // An absent credential can browse public Agents. An explicit but invalid
+        // credential must not silently fall back to anonymous visibility.
+        const hasCredential = request.headers.has("authorization") ||
+          (request.headers.get("cookie") ?? "").split(";")
+            .some((part) => part.trim().startsWith("voxloom_session="));
+        if (user === null && hasCredential) throw new ChatError(401, "unauthorized");
+        return accountJson(200, {
+          agents: directory.list(user?.userId ?? null)
+            .map(({ revision, ...agent }) => agent),
+        });
+      }
       if (user === null) throw new ChatError(401, "unauthorized");
       const requireUser = () => {
         if (auth.chatUser(request)?.userId !== user.userId)
           throw new ChatError(401, "unauthorized");
       };
-      const path = url.pathname.slice(prefix.length);
       if (!["GET", "POST"].includes(request.method))
         throw new ChatError(405, "method_not_allowed");
       if (request.method === "POST") {
@@ -86,12 +98,6 @@ export class ChatHttp {
             toolExecution: false,
             groupRooms: true,
           },
-        });
-      if (path === "/agents" && request.method === "GET")
-        return accountJson(200, {
-          agents: directory
-            .list(user.userId)
-            .map(({ revision, ...agent }) => agent),
         });
       if (path === "/rooms" && request.method === "GET")
         return accountJson(200, { rooms: store.rooms(user.userId) });

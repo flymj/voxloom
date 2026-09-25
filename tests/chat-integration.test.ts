@@ -170,6 +170,24 @@ test("standalone Chat HTTP with OS sandbox disabled routes to an owner worker an
       })
     ).status,
   ).toBe(401);
+  expect((await api("/session", "")).status).toBe(401);
+  expect((await api("/rooms", "")).status).toBe(401);
+  const anonymousDirectoryResponse = await api("/agents", "");
+  expect(anonymousDirectoryResponse.status).toBe(200);
+  const anonymousDirectory = (await anonymousDirectoryResponse.json()) as {
+    agents: PublishedAgent[];
+  };
+  expect(anonymousDirectory.agents.map((agent) => agent.agentId)).toEqual([
+    published.agentId,
+  ]);
+  expect(
+    (
+      await api("/agents", "", undefined, {
+        authorization: `Bearer ${operatorToken}`,
+      })
+    ).status,
+  ).toBe(401);
+  expect((await api("/agents", "voxloom_session=invalid")).status).toBe(401);
   const directory = (await (await api("/agents")).json()) as {
     agents: PublishedAgent[];
   };

@@ -91,7 +91,8 @@ export type ChatEvent =
       streamSeq: number;
     };
 export interface ChatDirectory {
-  list(userId: string): PublishedAgent[];
+  /** Null selects only agents published to everyone, without a chat identity. */
+  list(userId: string | null): PublishedAgent[];
   get(userId: string, ref: AgentRef): PublishedAgent | null;
 }
 export class ChatError extends Error {

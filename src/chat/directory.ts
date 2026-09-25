@@ -53,8 +53,8 @@ export class TenantAgentDirectory implements ChatDirectory {
       db?.close();
     }
   }
-  list(userId: string): PublishedAgent[] {
-    if (this.accounts.getUser(userId)?.enabled !== true) return [];
+  list(userId: string | null): PublishedAgent[] {
+    if (userId !== null && this.accounts.getUser(userId)?.enabled !== true) return [];
     const result: PublishedAgent[] = [];
     for (const owner of this.accounts.listUsers()) {
       if (!owner.enabled) continue;
