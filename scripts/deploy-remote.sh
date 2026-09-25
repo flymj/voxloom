@@ -36,6 +36,8 @@ for source_dir in "${REMOTE_RUNTIME_DIR}" "${REMOTE_AERIE_DIR}" "${REMOTE_DIR}";
   }
   git -C "\$source_dir" pull --ff-only
 done
+cd "${REMOTE_AERIE_DIR}/cli-tui"
+bunx bun@${BUN_VERSION} install --frozen-lockfile
 cd "${REMOTE_AERIE_DIR}/cli"
 bunx bun@${BUN_VERSION} install --frozen-lockfile
 bunx bun@${BUN_VERSION} run install-local.ts --bin "${REMOTE_AERIE_BIN}.next"
