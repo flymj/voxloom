@@ -11,6 +11,16 @@ when `--notes` is omitted.
 - Agents with a bound robot can push to it when a member asks, through the `robot_push` tool. The requester confirms with `确认推送 CODE` unless their own message named the robot or asked for a push. Sends are rate-limited per robot, and DingTalk bans and rejections are handled. Requires `@aerie/agent-core` 0.1.7.
 - Host Skill management and robot pushes are granted only to runs a person triggered. Dream, observer, team and routine runs no longer receive them.
 - Registry schema 43.
+- Robot push hardening:
+  - A robot name or alias that could match more than one robot is refused. Names must be unique across robots, and an exact robot id always wins.
+  - A push-verb request goes out without confirmation only when the Agent has a single robot.
+  - Button titles and URLs, the confirmation preview and the requester's nickname get the same public-content cleaning as the body. A button URL that carries a credential or a local path is refused.
+  - Unusual image and link syntax is stripped.
+  - Non-object webhook answers and unexpected send errors are treated as outcome_unknown and never resent.
+  - A confirmation prompt that failed to send is retried with backoff.
+  - The scheduler rereads the clock before it claims a send.
+  - Lost-lease dead letters notify the requester.
+  - Plan→Build successors keep the requester's push grant. This requires `@aerie/agent-core` with `origin_client_request_id`.
 
 ## 0.1.3
 

@@ -5,6 +5,7 @@ import {
   RobotContentError,
   renderRobotPayload,
   robotSendUrl,
+  sanitizeRobotInline,
   sanitizeRobotMarkdown,
   sendRobotMessage,
   signRobotRequest,
@@ -80,6 +81,9 @@ describe("sendRobotMessage", () => {
     expect((await sendRobotMessage({ credential, payload, transport: refused })).kind).toBe("transient");
     const aborted = async () => { const error = new Error("The operation was aborted."); error.name = "AbortError"; throw error; };
     expect((await sendRobotMessage({ credential, payload, transport: aborted })).kind).toBe("outcome_unknown");
+    // Aborted while resolving the address: provably never sent, so retryable.
+    const notSent = async () => { throw Object.assign(new Error("DingTalk request was not sent: aborted while resolving its address"), { code: "ENOTSENT" }); };
+    expect((await sendRobotMessage({ credential, payload, transport: notSent })).kind).toBe("transient");
   });
 });
 
@@ -165,5 +169,40 @@ describe("presentation", () => {
     expect(() => renderRobotPayload({ title: "t", text: "   ", links: [], footer: "f" })).toThrow(RobotContentError);
     expect(() => renderRobotPayload({ title: "", text: "x", links: [], footer: "f" })).toThrow(RobotContentError);
     expect(() => renderRobotPayload({ title: "t", text: "x", footer: "f", links: [1, 2, 3, 4].map((n) => ({ title: `l${n}`, url: `https://e.com/${n}` })) })).toThrow(RobotContentError);
+  });
+
+  test("every image and link title form is handled; leftovers are defanged", () => {
+    const out = sanitizeRobotMarkdown([
+      "a ![s](https://t.example/single.png 'q') b",
+      "c ![p](https://t.example/paren.png (q)) d",
+      "e ![g](<https://t.example/angle.png>) f",
+      "[单引号内网](http://10.0.0.1/x 'y') [括号内网](http://10.0.0.2/x (y)) [尖括号](<http://10.0.0.3/x>)",
+      "[公网](https://ok.example/a 'title') [嵌套 [x]](https://ok.example/n)",
+      "[![徽章](https://t.example/badge.png)](https://ok.example/b)",
+    ].join("\n"));
+    expect(out).not.toMatch(/t\.example|10\.0\.0\.|!\[/u);
+    expect(out).toContain("单引号内网");
+    expect(out).toContain("括号内网");
+    expect(out).toContain("[公网](https://ok.example/a)");
+    // Nothing shaped like a link survives unless it was checked.
+    expect(out.match(/\]\(([^)]*)\)/gu)?.every((link) => link.includes("https://ok.example/"))).toBe(true);
+    expect(sanitizeRobotInline("标题 ![x](https://t.example/i.png 'q') [链接](https://ok.example/a 'q') ![y]")).toBe("标题 链接 [y]");
+  });
+
+  test("footers are single-line text even when a nickname carries Markdown", () => {
+    const payload = renderRobotPayload({ title: "t", text: "body", links: [], footer: "—— A · 由 ![n](https://t.example/n.png 'x')小王 发起" });
+    expect(payload.msgtype === "markdown" && payload.markdown.text).not.toContain("t.example");
+    expect(payload.msgtype === "markdown" && payload.markdown.text.endsWith("—— A · 由 小王 发起")).toBe(true);
+  });
+});
+
+describe("non-object webhook answers", () => {
+  test.each(["null", "5", "\"ok\"", "[1]", "{}"])("an HTTP 200 answer of %s is outcome_unknown, never an exception", async (body) => {
+    const payload = renderRobotPayload({ title: "t", text: "b", links: [], footer: "f" });
+    const outcome = await sendRobotMessage({
+      credential: { accessToken: "token-abcdef12" }, payload,
+      transport: async () => ({ status: 200, text: async () => body }),
+    });
+    expect(outcome.kind).toBe("outcome_unknown");
   });
 });

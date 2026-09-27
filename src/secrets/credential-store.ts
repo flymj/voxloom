@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { dirname } from "node:path";
 
-interface CredentialValue {
+export interface CredentialValue {
   value: string;
   generation: number;
 }
@@ -109,6 +109,26 @@ export class CredentialStore {
       document.values[normalizedRef] = { value: normalizedSecret, generation };
       this.writeDocument(document);
       return generation;
+    });
+  }
+
+  /**
+   * Undo a put: if the reference still holds `expectedGeneration` (nobody
+   * wrote after us), put back `previous` exactly, generation included, or
+   * remove the value when there was none. Returns whether it rolled back.
+   */
+  restoreDingTalkSecret(ref: string, expectedGeneration: number, previous: CredentialValue | null): boolean {
+    const normalizedRef = ref.trim();
+    if (!normalizedRef || normalizedRef.length > 512) {
+      throw new Error("credential reference is invalid");
+    }
+    return withCredentialLock(this.path, () => {
+      const document = this.read();
+      if (document.values[normalizedRef]?.generation !== expectedGeneration) return false;
+      if (previous === null) delete document.values[normalizedRef];
+      else document.values[normalizedRef] = { value: previous.value, generation: previous.generation };
+      this.writeDocument(document);
+      return true;
     });
   }
 

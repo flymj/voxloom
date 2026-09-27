@@ -490,6 +490,7 @@ export class AppHost {
         paths,
         sessionStore: registry,
         knowloomConnection: () => resolveKnowLoomEndpoint(paths),
+        knownSecrets,
         webAccess: () => ({
           url: webAccessServer!.url,
           token: webAccessServer!.token,

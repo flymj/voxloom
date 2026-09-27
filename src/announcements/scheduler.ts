@@ -1,18 +1,34 @@
 import type { ChannelAdapter } from "../channels/contracts.ts";
 import { ChannelSendError } from "../channels/contracts.ts";
-import { machinePathRoots } from "../config/paths.ts";
-import { PublicPathPolicy } from "../presentation/public-path-policy.ts";
 import { redactSensitiveText } from "../secrets/credential-store.ts";
 import type { Registry } from "../storage/registry.ts";
 import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import type { AgentAnnouncement, AnnouncementTarget, ClaimedAnnouncementDelivery } from "./model.ts";
-import { ROBOT_BAN_MS } from "../notify/dingtalk-robot.ts";
+import { ROBOT_BAN_MS, RobotContentError, sanitizeRobotInline } from "../notify/dingtalk-robot.ts";
+import {
+  robotPreviewMarkdown,
+  robotPublicContent,
+  robotPublicPolicy,
+  type RobotPublicContent,
+  type RobotPublicPolicy,
+} from "../notify/robot-presentation.ts";
 import type { RobotDeliveryOutcome, RobotDeliverySink } from "../notify/robot-sink.ts";
 
 const DEFAULT_POLL_MS = 500;
 const GRANT_PRUNE_INTERVAL_MS = 60 * 60_000;
 /** Longer than any foreground or coding run; shorter than message retention. */
 export const ROBOT_PUSH_GRANT_RETENTION_MS = 14 * 24 * 60 * 60_000;
+/** Backoff between attempts to show a requester the confirmation prompt. */
+export const CONFIRMATION_PROMPT_RETRY_MS: readonly number[] = Object.freeze([5_000, 15_000, 45_000, 120_000, 300_000]);
+/** Lease losses older than this are not announced (for example after an upgrade). */
+const LEASE_LOST_NOTICE_WINDOW_MS = 24 * 60 * 60_000;
+
+/** A host message into the requesting conversation, and whether retrying can help. */
+type OriginSend =
+  | { status: "sent" }
+  | { status: "failed"; permanent: boolean; detail: string };
+
+class PermanentOriginError extends Error {}
 
 export class AnnouncementScheduler {
   readonly #registry: Registry;
@@ -25,6 +41,9 @@ export class AnnouncementScheduler {
   readonly #knownSecrets: () => readonly string[];
   readonly #robots: Pick<RobotDeliverySink, "deliver"> | null;
   readonly #random: () => number;
+  readonly #clock: () => number;
+  /** In-memory backoff for confirmation prompts that could not be shown yet. */
+  readonly #promptRetries = new Map<string, { failures: number; nextAt: number }>();
   #timer: ReturnType<typeof setInterval> | null = null;
   #queue: Promise<boolean> = Promise.resolve(false);
   #pending = 0;
@@ -42,6 +61,8 @@ export class AnnouncementScheduler {
     /** Robot delivery sink; without it robot targets dead-letter as unavailable. */
     robots?: Pick<RobotDeliverySink, "deliver">;
     random?: () => number;
+    /** Wall clock for ticks started without an explicit time. */
+    clock?: () => number;
   }) {
     if (options.workerId.trim() === "") throw new Error("announcement worker is required");
     if (!Number.isSafeInteger(options.leaseMs) || options.leaseMs < 1) {
@@ -64,6 +85,7 @@ export class AnnouncementScheduler {
     this.#knownSecrets = options.knownSecrets ?? (() => []);
     this.#robots = options.robots ?? null;
     this.#random = options.random ?? Math.random;
+    this.#clock = options.clock ?? Date.now;
   }
 
   start(): void {
@@ -86,7 +108,7 @@ export class AnnouncementScheduler {
       throw new Error("announcement scheduler time is invalid");
     }
     this.#pending += 1;
-    const work = this.#queue.then(async () => await this.#tickOnce(now ?? Date.now()))
+    const work = this.#queue.then(async () => await this.#tickOnce(now ?? this.#clock(), now === undefined))
       .finally(() => { this.#pending -= 1; });
     this.#queue = work.catch(() => false);
     return work;
@@ -98,10 +120,18 @@ export class AnnouncementScheduler {
     await this.#queue;
   }
 
-  async #tickOnce(now: number): Promise<boolean> {
+  /**
+   * `live` ticks read the clock again after every step that awaits the
+   * network, so a slow prompt or notice never makes the claim (its lease and
+   * its slot in the robot rate window) start in the past.
+   */
+  async #tickOnce(startedAt: number, live: boolean): Promise<boolean> {
+    const at = (floor: number) => live ? Math.max(floor, this.#clock()) : floor;
     const store = this.#registry.announcements();
-    const expired = store.expireRequests(now);
-    const prompted = await this.#promptConfirmations(now);
+    const expired = store.expireRequests(startedAt);
+    const prompted = await this.#promptConfirmations(startedAt);
+    const noticed = await this.#noticeLostLeases(at(startedAt));
+    const now = at(startedAt);
     if (now - this.#lastGrantPrune >= GRANT_PRUNE_INTERVAL_MS) {
       this.#lastGrantPrune = now;
       this.#registry.notifyRobots().pruneGrants(now - ROBOT_PUSH_GRANT_RETENTION_MS);
@@ -113,12 +143,12 @@ export class AnnouncementScheduler {
     });
     if (claimed === null) {
       const pendingMemory = store.nextUnretainedDelivery();
-      if (pendingMemory === null) return expired > 0 || prompted > 0;
+      if (pendingMemory === null) return expired > 0 || prompted > 0 || noticed > 0;
       this.#retainMemory(pendingMemory, now);
       return true;
     }
     if (claimed.target.kind === "robot") {
-      await this.#deliverRobot(claimed.announcement, claimed.target, now);
+      await this.#deliverRobot(claimed.announcement, claimed.target, now, at);
       return true;
     }
     const { announcement, target } = claimed;
@@ -182,25 +212,41 @@ export class AnnouncementScheduler {
   async #deliverRobot(
     announcement: AgentAnnouncement,
     target: Extract<AnnouncementTarget, { kind: "robot" }>,
-    now: number,
+    claimedAt: number,
+    at: (floor: number) => number,
   ): Promise<void> {
     const store = this.#registry.announcements();
     const robots = this.#registry.notifyRobots();
     let outcome: RobotDeliveryOutcome;
+    let content: RobotPublicContent | null = null;
     try {
-      outcome = this.#robots === null
-        ? { kind: "unavailable", message: "robot delivery is not available in this process" }
-        : await this.#robots.deliver({
-          announcement,
-          bindingId: target.bindingId,
-          robotId: target.robotId,
-          publicBody: this.#publicBody(announcement),
-          publicTitle: this.#publicText(announcement, announcement.title),
-          now,
-        });
+      content = robotPublicContent(announcement, this.#policy(announcement));
     } catch (error) {
-      outcome = { kind: "transient", errcode: -1, message: error instanceof Error ? error.message : "robot delivery failed" };
+      // Nothing was sent: content that can never be public fails the
+      // message; any other preparation error is safe to retry.
+      outcome = error instanceof RobotContentError
+        ? { kind: "message_rejected", errcode: 0, message: error.message }
+        : { kind: "transient", errcode: -1, message: error instanceof Error ? error.message : "robot content preparation failed" };
     }
+    if (content !== null) {
+      try {
+        outcome = this.#robots === null
+          ? { kind: "unavailable", message: "robot delivery is not available in this process" }
+          : await this.#robots.deliver({
+            announcement,
+            bindingId: target.bindingId,
+            robotId: target.robotId,
+            content,
+            now: claimedAt,
+          });
+      } catch (error) {
+        // The sink reports every pre-send failure itself; anything thrown out
+        // of it may have happened after the request left, so it is never
+        // retried automatically.
+        outcome = { kind: "outcome_unknown", message: error instanceof Error ? error.message : "robot delivery failed" };
+      }
+    }
+    const now = at(claimedAt);
     const settle = (
       kind: "delivered" | "transient_failure" | "permanent_failure" | "throttled",
       error: string,
@@ -210,49 +256,50 @@ export class AnnouncementScheduler {
       targetId: target.targetId,
       workerId: this.#workerId,
       outcome: kind,
-      providerMessageId: kind === "delivered" ? `robot:${target.robotId}:${now}` : "",
+      providerMessageId: kind === "delivered" ? `robot:${target.robotId}:${claimedAt}` : "",
       error: kind === "delivered" ? "" : this.#detail(error),
       ...(availableAt === undefined ? {} : { availableAt }),
       now,
     });
-    if (outcome.kind === "delivered") {
+    const result = outcome!;
+    if (result.kind === "delivered") {
       settle("delivered", "");
       robots.markRobotDelivered(target.robotId, now);
       this.#retainMemory({ announcement, target: { ...target, status: "delivered" } }, now);
       return;
     }
-    if (outcome.kind === "throttled") {
+    if (result.kind === "throttled") {
       // DingTalk's ten-minute ban: pause every row for this robot, refund the attempt.
       const until = now + ROBOT_BAN_MS + Math.floor(this.#random() * 60_000);
       robots.blockRobot(target.robotId, until, now);
-      settle("throttled", outcome.message, until);
+      settle("throttled", result.message, until);
       return;
     }
-    if (outcome.kind === "transient") {
+    if (result.kind === "transient") {
       const permanent = target.attemptCount >= this.#maxAttempts;
-      settle(permanent ? "permanent_failure" : "transient_failure", outcome.message);
-      if (permanent) await this.#noticeOrigin(announcement, target, outcome.message, now);
+      settle(permanent ? "permanent_failure" : "transient_failure", result.message);
+      if (permanent) await this.#noticeOrigin(announcement, target, result.message, now);
       return;
     }
-    if (outcome.kind === "robot_rejected") robots.suspendRobot(target.robotId, this.#detail(outcome.message), now, outcome.generation);
-    const reason = outcome.kind === "outcome_unknown"
-      ? `outcome_unknown: ${outcome.message}（可能已送达，未自动重发；如确认未收到可手动重试）`
-      : outcome.message;
+    if (result.kind === "robot_rejected") robots.suspendRobot(target.robotId, this.#detail(result.message), now, result.generation);
+    const reason = result.kind === "outcome_unknown"
+      ? `outcome_unknown: ${result.message}（可能已送达，未自动重发；如确认未收到可手动重试）`
+      : result.message;
     settle("permanent_failure", reason);
     await this.#noticeOrigin(announcement, target, reason, now);
   }
 
   /** Sends a host-authored message into the requesting conversation. */
-  async #sendToOrigin(announcement: AgentAnnouncement, transportId: string, text: string): Promise<string> {
+  async #sendToOrigin(announcement: AgentAnnouncement, transportId: string, text: string): Promise<OriginSend> {
     const request = announcement.request;
-    if (request === null) return "failed: no requester";
+    if (request === null) return { status: "failed", permanent: true, detail: "no requester" };
     try {
       const installation = this.#registry.getInstallation(request.installationId);
-      if (installation === null || !installation.enabled) throw new Error("origin conversation is unavailable");
+      if (installation === null || !installation.enabled) throw new PermanentOriginError("origin conversation is unavailable");
       const inbox = this.#registry.latestConversationInbox(installation.connectionId, installation.conversationId);
-      if (inbox === null) throw new Error("origin conversation has no inbound context");
+      if (inbox === null) throw new PermanentOriginError("origin conversation has no inbound context");
       const kind = inbox.event.conversationKind;
-      if (kind !== "group" && kind !== "direct") throw new Error("origin conversation kind is unknown");
+      if (kind !== "group" && kind !== "direct") throw new PermanentOriginError("origin conversation kind is unknown");
       await this.#channels.send({
         connectionId: installation.connectionId,
         conversationId: installation.conversationId,
@@ -261,45 +308,95 @@ export class AnnouncementScheduler {
         inboundTransportEventId: transportId,
         replyToMessageId: null,
       }, { format: "markdown", text });
-      return "sent";
+      return { status: "sent" };
     } catch (error) {
-      return `failed: ${error instanceof Error ? error.message : String(error)}`;
+      const permanent = error instanceof PermanentOriginError ||
+        (error instanceof ChannelSendError && error.classification === "permanent");
+      return { status: "failed", permanent, detail: error instanceof Error ? error.message : String(error) };
     }
   }
 
   /**
    * The host, not the model, shows the requester the exact queued content and
    * the confirmation code, so a manipulated Agent cannot get a different
-   * message confirmed than the one that will be sent.
+   * message confirmed than the one that will be sent. A prompt counts as
+   * shown only once it was sent: a transient failure is retried with backoff
+   * (the draft stays confirmable meanwhile); a permanent one, or running out
+   * of retries, is recorded so the draft simply expires.
    */
   async #promptConfirmations(now: number): Promise<number> {
     const store = this.#registry.announcements();
-    const pending = store.pendingConfirmationPrompts(now);
+    const waiting = store.pendingConfirmationPrompts(now, 50);
+    const waitingIds = new Set(waiting.map((announcement) => announcement.announcementId));
+    for (const id of this.#promptRetries.keys()) if (!waitingIds.has(id)) this.#promptRetries.delete(id);
+    const pending = waiting
+      .filter((announcement) => (this.#promptRetries.get(announcement.announcementId)?.nextAt ?? 0) <= now)
+      .slice(0, 5);
     for (const announcement of pending) {
       const request = announcement.request!;
       const target = announcement.targets[0];
       const robot = target?.displayName ?? "群机器人";
-      const links = announcement.links.map((link) => `- [${link.title}](${link.url})`).join("\n");
       const minutes = request.expiresAt === null ? 30 : Math.max(1, Math.round((request.expiresAt - now) / 60_000));
+      const policy = this.#policy(announcement);
+      const plain = (value: string) => sanitizeRobotInline(policy.sanitize(value));
+      let preview: string;
+      try {
+        preview = robotPreviewMarkdown(robotPublicContent(announcement, policy));
+      } catch (error) {
+        if (!(error instanceof RobotContentError)) throw error;
+        // Content that can never be sent is not offered for confirmation.
+        const outcome = await this.#sendToOrigin(
+          announcement,
+          `announcement-confirm:${announcement.announcementId}`,
+          `「${plain(announcement.agentDisplayName)}」请求推送到群机器人「${plain(robot)}」的内容不符合外发规则：${this.#detail(error.message)}。本次不会发送，请调整内容后重新请求。`,
+        );
+        this.#recordPrompt(announcement.announcementId, `rejected: ${error.message}; notice ${outcome.status}`, now);
+        continue;
+      }
+      const requester = plain(request.displayName) || plain(request.senderId) || "会话成员";
       const text = [
-        `「${announcement.agentDisplayName}」请求推送到群机器人「${robot}」（由 ${request.displayName || request.senderId} 发起），将发送以下内容：`,
+        `「${plain(announcement.agentDisplayName)}」请求推送到群机器人「${plain(robot)}」（由 ${requester} 发起），群里将收到以下内容：`,
         "",
-        `**${this.#publicText(announcement, announcement.title)}**`,
-        "",
-        this.#publicBody(announcement),
-        ...(links === "" ? [] : ["", links]),
+        preview,
         "",
         `发起人确认发送请回复：确认推送 ${request.confirmCode}`,
         `取消请回复：取消推送 ${request.confirmCode}（${minutes} 分钟内有效）`,
       ].join("\n");
       const outcome = await this.#sendToOrigin(announcement, `announcement-confirm:${announcement.announcementId}`, text);
-      try {
-        store.recordConfirmationPrompt({ announcementId: announcement.announcementId, outcome: this.#detail(outcome), now });
-      } catch {
-        // Recorded on the next tick at the latest; the send itself is idempotent per transport id.
+      if (outcome.status === "sent") {
+        this.#promptRetries.delete(announcement.announcementId);
+        this.#recordPrompt(announcement.announcementId, "sent", now);
+        continue;
       }
+      const failures = (this.#promptRetries.get(announcement.announcementId)?.failures ?? 0) + 1;
+      if (outcome.permanent || failures > CONFIRMATION_PROMPT_RETRY_MS.length) {
+        this.#promptRetries.delete(announcement.announcementId);
+        this.#recordPrompt(announcement.announcementId, `failed: ${outcome.detail}`, now);
+        continue;
+      }
+      this.#promptRetries.set(announcement.announcementId, {
+        failures,
+        nextAt: now + CONFIRMATION_PROMPT_RETRY_MS[failures - 1]!,
+      });
     }
     return pending.length;
+  }
+
+  #recordPrompt(announcementId: string, outcome: string, now: number): void {
+    try {
+      this.#registry.announcements().recordConfirmationPrompt({ announcementId, outcome: this.#detail(outcome), now });
+    } catch {
+      // Recorded on the next tick at the latest; the send itself is idempotent per transport id.
+    }
+  }
+
+  /** Tells requesters about pushes crash recovery could not settle (lease lost mid-send). */
+  async #noticeLostLeases(now: number): Promise<number> {
+    const lost = this.#registry.announcements().pendingLeaseLostNotices(Math.max(0, now - LEASE_LOST_NOTICE_WINDOW_MS));
+    for (const item of lost) {
+      await this.#noticeOrigin(item.announcement, { ...item.target, attemptCount: item.attempt }, item.reason, now);
+    }
+    return lost.length;
   }
 
   /** Best-effort failure notice in the requester's conversation (Agent requests only). */
@@ -320,7 +417,7 @@ export class AnnouncementScheduler {
         announcementId: announcement.announcementId,
         targetId: target.targetId,
         attempt: target.attemptCount,
-        outcome: this.#detail(outcome),
+        outcome: this.#detail(outcome.status === "sent" ? "sent" : `failed: ${outcome.detail}`),
         now,
       });
     } catch {
@@ -328,21 +425,16 @@ export class AnnouncementScheduler {
     }
   }
 
+  #policy(announcement: AgentAnnouncement): RobotPublicPolicy {
+    return robotPublicPolicy(this.#registry, announcement, this.#knownSecrets());
+  }
+
   #publicBody(announcement: AgentAnnouncement): string {
     return this.#publicText(announcement, announcement.body);
   }
 
   #publicText(announcement: AgentAnnouncement, value: string): string {
-    const agent = this.#registry.getAgentRevision(
-      announcement.agentId,
-      announcement.agentRevision,
-    );
-    return new PublicPathPolicy({
-      systemRoots: machinePathRoots(this.#registry),
-      knownSecrets: this.#knownSecrets(),
-      discloseCodePaths: agent?.discloseCodePaths ?? false,
-      allowedPathLiterals: [],
-    }).sanitize(value);
+    return this.#policy(announcement).sanitize(value);
   }
 
   #retainMemory(
@@ -364,7 +456,7 @@ export class AnnouncementScheduler {
             targetId: target.targetId,
             agentId: announcement.agentId,
             agentDisplayName: announcement.agentDisplayName,
-            text: `[已推送到群机器人「${target.displayName}」] ${announcement.title}\n\n${this.#publicBody(announcement)}`,
+            text: `[已推送到群机器人「${target.displayName}」] ${this.#publicText(announcement, announcement.title)}\n\n${this.#publicBody(announcement)}`,
             recordedAt: now,
           });
         }

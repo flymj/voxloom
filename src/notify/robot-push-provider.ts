@@ -56,6 +56,9 @@ export function createRobotPushProvider(broker: RobotPushBroker): inProcess.Host
         subject_id: context.subject_id,
         run_id: context.run_id,
         client_request_id: context.client_request_id,
+        // A Plan→Build successor or resend runs under a Runtime-issued id;
+        // the grant was recorded under the original host submission.
+        origin_client_request_id: context.origin_client_request_id || context.client_request_id,
         call_id: context.call_id,
       };
       try {
