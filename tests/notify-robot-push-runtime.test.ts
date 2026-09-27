@@ -7,6 +7,11 @@ import { resolvePaths } from "../src/config/paths.ts";
 import { robotTokenFingerprint } from "../src/notify/robot-store.ts";
 import { Registry } from "../src/storage/registry.ts";
 import { RuntimeHost, type GenericRunInput } from "../src/runtime/runtime-host.ts";
+import { startAdminConsole } from "../src/admin/console-server.ts";
+import { AnnouncementScheduler } from "../src/announcements/scheduler.ts";
+import { RobotDeliverySink } from "../src/notify/robot-sink.ts";
+import { CredentialStore } from "../src/secrets/credential-store.ts";
+import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
 
 function call(name: string, args: Record<string, unknown>, id: string): llmGateway.ModelStreamEvent[] {
   const argumentsText = JSON.stringify(args);
@@ -74,4 +79,100 @@ test("robot_push is bound only to human-triggered runs of Agents with robot bind
     expect(queued).toEqual([expect.objectContaining({ status: "queued", title: "构建完成", agentId: bound.agentId })]);
     expect(queued[0]!.request).toMatchObject({ senderId: "member", intentAnchor: "robot_name" });
   } finally { await host.close(); registry.close(); rmSync(root, { recursive: true, force: true }); }
+}, 60_000);
+
+test("console registration and binding reach the Agent tool and durable robot delivery", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "vox-robot-console-flow-")));
+  const previousHome = process.env.HOME;
+  process.env.HOME = root;
+  const paths = resolvePaths(join(root, "data"));
+  const registry = Registry.open(paths.registryDb);
+  const credentials = CredentialStore.open(paths.credentialsFile);
+  const workspaces = new WorkspaceManager(paths.workspacesDir);
+  let consoleHost: Awaited<ReturnType<typeof startAdminConsole>> | undefined;
+  let runtime: RuntimeHost | undefined;
+  let scheduler: AnnouncementScheduler | undefined;
+  const token = "fixture-console-auth-not-real";
+  const webhookToken = "fake-webhook-console-flow-0123456789";
+  const secret = "SECfakeconsoleflow0123456789";
+  const posted: Array<Record<string, any>> = [];
+  try {
+    consoleHost = await startAdminConsole({ paths, hostname: "127.0.0.1", port: 0, token });
+    const html = await (await fetch(consoleHost.origin)).text();
+    expect(html).toContain('data-view="robots"');
+    expect(html).toContain("群机器人");
+    const write = async (path: string, body: Record<string, unknown>) => {
+      const response = await fetch(consoleHost!.origin + "/api/admin/v1" + path, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, origin: consoleHost!.origin, "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      expect(response.ok).toBe(true);
+      return await response.json() as Record<string, any>;
+    };
+    const agent = await write("/agents", { displayName: "发布助手", modelId: "fixture:model" });
+    const robot = await write("/robots", {
+      displayName: "发布通知群", securityMode: "sign",
+      accessToken: `https://oapi.dingtalk.com/robot/send?access_token=${webhookToken}`, secret,
+    });
+    expect(JSON.stringify(robot)).not.toContain(webhookToken);
+    expect(JSON.stringify(robot)).not.toContain(secret);
+    const bound = await write("/robot-bindings", {
+      agentId: agent.agentId, robotId: robot.robotId,
+      confirmMode: "intent", requesterHourlyQuota: 10, dailyCap: 100,
+    });
+    expect(bound.binding.agentId).toBe(agent.agentId);
+    expect(bound.impact.message).toContain("都可以请求");
+
+    registry.createConnection({ connectionId: "fixture", displayName: "Fixture", clientId: "fixture", robotCode: "fixture", secretRef: "fixture", secretGeneration: 1 });
+    registry.discover({ provider: "dingtalk", connectionId: "fixture", conversationId: "source-group", conversationKind: "group", displayName: "发起会话", seenAt: Date.now() });
+    const installation = registry.bindGroup("fixture", "source-group", agent.agentId, null);
+    mkdirSync(paths.runtimeDataDir, { recursive: true });
+    writeFileSync(join(paths.runtimeDataDir, "runtime-models.json"), JSON.stringify({
+      schema_version: "flyclaw.runtime.models.v1", providers: { fixture: { label: "Fixture" } },
+      catalog: { "fixture:model": { id: "fixture:model", provider: "fixture", label: "Fixture", capabilities: ["text_generation"] } },
+    }));
+    const requests: llmGateway.ModelRequest[] = [];
+    runtime = await RuntimeHost.start({ paths, sessionStore: registry, modelGateway: { async *astream(request) {
+      requests.push(request);
+      if (!request.messages.some(item => item.role === "tool")) {
+        yield* call("robot_push.send", { robot: "发布通知群", title: "分析完成", text: "这是本地集成测试的分析结论。", links: [{ title: "查看详情", url: "https://example.com/report" }] }, "console-push");
+      } else { yield* done; }
+    } } });
+    const result = await runtime.run({
+      agentId: agent.agentId, skills: [], instructionRevision: agent.revision,
+      correlationId: "console-flow", sessionScopeId: "console-flow", workspaceId: installation.workspaceId,
+      requestedCapabilities: ["read"], modelId: agent.modelId, instructions: ["Push only as requested."],
+      message: "分析完成后把结论推送到发布通知群", limits: { max_wall_seconds: 30, max_effects: 16 },
+      hostGrant: { source: "conversation", sourceId: "fixture-inbox", installationId: installation.installationId, senderId: "requester", senderDisplayName: "测试发起人", requestText: "分析完成后把结论推送到发布通知群" },
+    });
+    expect(result.status).toBe("completed");
+    const toolResults = requests.at(-1)!.messages.filter(item => item.role === "tool").map(item => JSON.parse(String(item.content)));
+    expect(toolResults).toEqual([expect.objectContaining({ status: "completed", output: expect.objectContaining({ status: "queued" }) })]);
+    const queued = registry.announcements().list().find(item => item.origin === "agent_request")!;
+    expect(queued.status).toBe("queued");
+    expect(queued.targets[0]).toMatchObject({ kind: "robot", robotId: robot.robotId });
+    scheduler = new AnnouncementScheduler({
+      registry, workspaces, workerId: "console-flow-delivery", leaseMs: 30_000, maxAttempts: 5,
+      knownSecrets: () => credentials.redactionSecrets(),
+      channels: { async send() { throw new Error("this explicit push must not need a confirmation message"); } },
+      robots: new RobotDeliverySink({ registry, credentials, transport: async (_url, init) => {
+        posted.push(JSON.parse(String(init.body)));
+        return { status: 200, text: async () => '{"errcode":0,"errmsg":"ok"}' };
+      } }),
+    });
+    await scheduler.tick();
+    expect(posted).toHaveLength(1);
+    expect(posted[0]).toMatchObject({ msgtype: "actionCard", actionCard: { singleURL: "https://example.com/report" } });
+    expect(JSON.stringify(posted)).not.toContain(webhookToken);
+    expect(registry.announcements().get(queued.announcementId)?.status).toBe("completed");
+    expect(workspaces.open(installation).listConversationMessages().some(item => item.text.includes("已推送到群机器人"))).toBe(true);
+  } finally {
+    await scheduler?.stop();
+    await runtime?.close();
+    await consoleHost?.stop();
+    workspaces.close(); registry.close(); rmSync(root, { recursive: true, force: true });
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+  }
 }, 60_000);
