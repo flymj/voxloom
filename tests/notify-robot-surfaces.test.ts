@@ -174,4 +174,54 @@ describe("robot connectivity test and doctor", () => {
       registry.close();
     }
   });
+
+  test("a late rejection from a test started before a rotation does not suspend the rotated robot", async () => {
+    const value = fixture();
+    const registry = Registry.open(value.paths.registryDb);
+    const credentials = CredentialStore.open(value.paths.credentialsFile);
+    const admin = new RobotAdmin(registry, credentials, () => 1_000_000);
+    try {
+      const robot = admin.add({ displayName: "运维群", securityMode: "sign", accessToken: TOKEN, secret: SECRET });
+      let answer!: (body: string) => void;
+      const pending = admin.test(robot.robotId, {
+        transport: async () => ({ status: 200, text: () => new Promise<string>((resolve) => { answer = resolve; }) }),
+      });
+      await Bun.sleep(5);
+      const rotated = admin.rotate(robot.robotId, robot.revision, { accessToken: "robottokenrotated0123456789", secret: "SECrotated0123456789" });
+      answer('{"errcode":300001,"errmsg":"token is not exist"}');
+      expect((await pending).outcome).toBe("robot_rejected");
+      expect(admin.get(robot.robotId)).toMatchObject({ health: "unknown", credentialGeneration: rotated.credentialGeneration, credentialStatus: "ok" });
+    } finally {
+      registry.close();
+    }
+  });
+
+  test("a rotation that loses the registry write puts the old credential back", () => {
+    const value = fixture();
+    const registry = Registry.open(value.paths.registryDb);
+    const credentials = CredentialStore.open(value.paths.credentialsFile);
+    try {
+      const robot = new RobotAdmin(registry, credentials).add({ displayName: "运维群", securityMode: "sign", accessToken: TOKEN, secret: SECRET });
+      const before = credentials.getDingTalkSecret(`notify-robot:${robot.robotId}`);
+      // Another writer bumps the robot between the credential put and the registry update.
+      const racing = new Proxy(credentials, {
+        get(target, key, receiver) {
+          if (key !== "putDingTalkSecret") return Reflect.get(target, key, receiver);
+          return (ref: string, secret: string) => {
+            const generation = target.putDingTalkSecret(ref, secret);
+            const current = registry.notifyRobots().getRobot(robot.robotId)!;
+            registry.notifyRobots().updateRobot(current.robotId, current.revision, { ratePerMinute: 10 });
+            return generation;
+          };
+        },
+      });
+      expect(() => new RobotAdmin(registry, racing).rotate(robot.robotId, robot.revision, {
+        accessToken: "robottokenrotated0123456789", secret: "SECrotated0123456789",
+      })).toThrow("revision conflict");
+      expect(credentials.getDingTalkSecret(`notify-robot:${robot.robotId}`)).toEqual(before);
+      expect(new RobotAdmin(registry, credentials).get(robot.robotId).credentialStatus).toBe("ok");
+    } finally {
+      registry.close();
+    }
+  });
 });

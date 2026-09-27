@@ -123,6 +123,37 @@ export function normalizeAliases(values: readonly string[]): string[] {
   return aliases;
 }
 
+/** Case- and whitespace-insensitive key under which names, aliases and ids are compared. */
+export function robotNameKey(value: string): string {
+  return value.trim().replace(/\s+/gu, " ").toLowerCase();
+}
+
+const UUID_SHAPED = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
+
+/**
+ * Names and aliases select a delivery target, so each must identify exactly
+ * one robot: it may not repeat another robot's name or alias, and it may not
+ * look like (or equal) a robot id, which always resolves first.
+ */
+export function assertRobotNamesAvailable(
+  robotId: string,
+  names: readonly string[],
+  others: ReadonlyArray<Pick<NotifyRobot, "robotId" | "displayName" | "aliases">>,
+): void {
+  const keys = new Set(names.map(robotNameKey));
+  for (const key of keys) {
+    if (UUID_SHAPED.test(key)) throw new Error(`robot name or alias "${key}" looks like a robot id`);
+  }
+  for (const other of others) {
+    if (other.robotId === robotId) continue;
+    if (keys.has(robotNameKey(other.robotId))) throw new Error("a robot name or alias may not equal another robot's id");
+    const clash = [other.displayName, ...other.aliases].find((name) => keys.has(robotNameKey(name)));
+    if (clash !== undefined) {
+      throw new Error(`robot name or alias "${clash}" is already used by robot "${other.displayName}"`);
+    }
+  }
+}
+
 /**
  * Registry persistence for robot delivery targets. Robots and Agent bindings
  * are deliberately NOT part of Agent definitions or revisions; nothing here is
@@ -152,14 +183,17 @@ export class NotifyRobotStore {
     if (this.#robotByFingerprint(input.tokenFingerprint) !== null) {
       throw new Error("this webhook is already registered as another robot");
     }
+    const displayName = normalizeRobotName(input.displayName);
+    const aliases = normalizeAliases(input.aliases ?? []);
     return this.db.transaction(() => {
+      assertRobotNamesAvailable(robotId, [displayName, ...aliases], this.listRobots());
       this.db.query(
         `INSERT INTO notify_robots(robot_id,display_name,aliases_json,provider,security_mode,secret_ref,
            secret_generation,token_fingerprint,rate_per_minute,blocked_until,health,last_error,enabled,revision,
            created_at,updated_at)
          VALUES(?,?,?,'dingtalk_robot',?,?,?,?,?,0,'unknown','',1,1,?,?)`,
       ).run(
-        robotId, normalizeRobotName(input.displayName), JSON.stringify(normalizeAliases(input.aliases ?? [])),
+        robotId, displayName, JSON.stringify(aliases),
         input.securityMode, input.secretRef, input.secretGeneration, input.tokenFingerprint, rate, now, now,
       );
       this.#audit("notify_robot.created", "notify_robot", robotId, { displayName: input.displayName, securityMode: input.securityMode });
@@ -203,13 +237,20 @@ export class NotifyRobotStore {
         throw new Error(`rate per minute must be 1-${ROBOT_MAX_RATE_PER_MINUTE}`);
       }
       const rotated = patch.secretGeneration !== undefined && patch.secretGeneration !== current.secretGeneration;
+      const displayName = patch.displayName === undefined ? current.displayName : normalizeRobotName(patch.displayName);
+      const aliases = patch.aliases === undefined ? current.aliases : normalizeAliases(patch.aliases);
+      // Only a rename is checked, so an operator can still disable or rotate a
+      // robot whose legacy names clash; the broker refuses ambiguous names.
+      if (patch.displayName !== undefined || patch.aliases !== undefined) {
+        assertRobotNamesAvailable(robotId, [displayName, ...aliases], this.listRobots());
+      }
       this.db.query(
         `UPDATE notify_robots SET display_name=?,aliases_json=?,enabled=?,rate_per_minute=?,security_mode=?,
            secret_generation=?,token_fingerprint=?,health=?,last_error=?,revision=revision+1,updated_at=?
          WHERE robot_id=? AND revision=?`,
       ).run(
-        patch.displayName === undefined ? current.displayName : normalizeRobotName(patch.displayName),
-        JSON.stringify(patch.aliases === undefined ? current.aliases : normalizeAliases(patch.aliases)),
+        displayName,
+        JSON.stringify(aliases),
         (patch.enabled ?? current.enabled) ? 1 : 0,
         rate,
         patch.securityMode ?? current.securityMode,

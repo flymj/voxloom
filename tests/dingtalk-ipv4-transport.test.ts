@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 
 import {
+  DingTalkNotSentError,
   createDingTalkFetch,
   fetchDingTalkAccessToken,
   DINGTALK_TOKEN_URL,
@@ -77,4 +78,35 @@ test("rejects a failed token response without leaking credentials", async () => 
       async () => ({ status: 403, text: async () => "{\"code\":\"denied\"}" }),
     ),
   ).rejects.toThrow("status 403");
+});
+
+test("an abort while DNS is still resolving means the request is never sent", async () => {
+  let resolveDns!: (address: string) => void;
+  const seen: string[] = [];
+  const transport = createDingTalkFetch(
+    (async (url: string) => { seen.push(url); return new Response("{}", { status: 200 }); }) as typeof fetch,
+    () => new Promise<string>((resolve) => { resolveDns = resolve; }),
+  );
+  const controller = new AbortController();
+  const call = transport("https://oapi.dingtalk.com/robot/send", { method: "POST", headers: {}, body: "{}", signal: controller.signal });
+  controller.abort();
+  await expect(call).rejects.toBeInstanceOf(DingTalkNotSentError);
+  resolveDns("106.11.43.136");
+  await Bun.sleep(5);
+  expect(seen).toEqual([]);
+});
+
+test("the transport deadline covers DNS resolution", async () => {
+  const seen: string[] = [];
+  let resolveDns!: (address: string) => void;
+  const transport = createDingTalkFetch(
+    (async (url: string) => { seen.push(url); return new Response("{}", { status: 200 }); }) as typeof fetch,
+    () => new Promise<string>((resolve) => { resolveDns = resolve; }),
+    20,
+  );
+  await expect(transport("https://oapi.dingtalk.com/robot/send", { method: "POST", headers: {}, body: "{}" }))
+    .rejects.toMatchObject({ code: "ENOTSENT" });
+  resolveDns("106.11.43.136");
+  await Bun.sleep(5);
+  expect(seen).toEqual([]);
 });

@@ -1,4 +1,4 @@
-import type { CredentialStore } from "../secrets/credential-store.ts";
+import type { CredentialStore, CredentialValue } from "../secrets/credential-store.ts";
 import type { Registry } from "../storage/registry.ts";
 import type { DingTalkFetch } from "../channels/dingtalk/ipv4-transport.ts";
 import { ROBOT_BAN_MS, renderRobotPayload, sendRobotMessage, type RobotSecurityMode } from "./dingtalk-robot.ts";
@@ -160,12 +160,26 @@ export class RobotAdmin {
       ...(input.secret === undefined ? {} : { secret: input.secret }),
       ...(input.keyword === undefined ? {} : { keyword: input.keyword }),
     });
+    let previous: CredentialValue | null = null;
+    try {
+      previous = this.credentials.getDingTalkSecret(robot.secretRef);
+    } catch {
+      previous = null;
+    }
     const generation = this.credentials.putDingTalkSecret(robot.secretRef, document);
-    return this.view(this.#store().updateRobot(robotId, expectedRevision, {
-      securityMode: mode,
-      secretGeneration: generation,
-      tokenFingerprint: fingerprint,
-    }, this.now()));
+    try {
+      return this.view(this.#store().updateRobot(robotId, expectedRevision, {
+        securityMode: mode,
+        secretGeneration: generation,
+        tokenFingerprint: fingerprint,
+      }, this.now()));
+    } catch (error) {
+      // The registry kept the old generation (another writer won the
+      // revision, or the write failed): put the old credential back so the
+      // robot is not left pointing at a generation that no longer exists.
+      this.credentials.restoreDingTalkSecret(robot.secretRef, generation, previous);
+      throw error;
+    }
   }
 
   update(robotId: string, expectedRevision: number, patch: {
@@ -225,7 +239,9 @@ export class RobotAdmin {
     });
     if (outcome.kind === "delivered") store.markRobotDelivered(robotId, now);
     else if (outcome.kind === "throttled") store.blockRobot(robotId, now + ROBOT_BAN_MS, now);
-    else if (outcome.kind === "robot_rejected") store.suspendRobot(robotId, outcome.message, now);
+    // A rejection of the credential this test used must not suspend a robot
+    // whose credential was rotated while the test was in flight.
+    else if (outcome.kind === "robot_rejected") store.suspendRobot(robotId, outcome.message, now, stored.generation);
     return {
       robotId,
       outcome: outcome.kind,

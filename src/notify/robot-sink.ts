@@ -4,12 +4,12 @@ import type { CredentialStore } from "../secrets/credential-store.ts";
 import type { Registry } from "../storage/registry.ts";
 import {
   RobotContentError,
-  renderRobotPayload,
+  redactRobotText,
   sendRobotMessage,
-  validateRobotLink,
   type RobotSendOutcome,
 } from "./dingtalk-robot.ts";
 import { parseRobotCredential } from "./robot-credentials.ts";
+import { robotPayloadFor, robotPublicFooter, type RobotPublicContent } from "./robot-presentation.ts";
 
 export type RobotDeliveryOutcome =
   /** `generation` is the credential generation the send used. */
@@ -17,11 +17,9 @@ export type RobotDeliveryOutcome =
   /** The binding, Agent, robot or credential no longer allows this delivery. */
   | { kind: "unavailable"; message: string };
 
+/** The attribution footer with names reduced to plain single-line text. */
 export function robotAttribution(announcement: AgentAnnouncement): string {
-  const requester = announcement.request?.displayName.trim() || announcement.request?.senderId || "";
-  return announcement.origin === "agent_request"
-    ? `—— ${announcement.agentDisplayName} · 由 ${requester || "会话成员"} 发起`
-    : `—— ${announcement.agentDisplayName} · 主动广播`;
+  return robotPublicFooter(announcement, { sanitize: (value) => value });
 }
 
 /**
@@ -48,50 +46,64 @@ export class RobotDeliverySink {
     announcement: AgentAnnouncement;
     bindingId: string;
     robotId: string;
-    /** Body already passed through the public presentation policy. */
-    publicBody: string;
-    /** Title already passed through the public presentation policy. */
-    publicTitle?: string;
+    /**
+     * Title, body, buttons and footer after the public presentation policy
+     * (see robotPublicContent). The sink never reads the raw announcement
+     * fields for anything that is sent.
+     */
+    content: RobotPublicContent;
     now: number;
   }): Promise<RobotDeliveryOutcome> {
-    const robots = this.#registry.notifyRobots();
-    const binding = robots.getBinding(input.bindingId);
-    const robot = robots.getRobot(input.robotId);
-    if (binding === null || robot === null) return { kind: "unavailable", message: "robot target was removed" };
-    if (binding.robotId !== robot.robotId || binding.agentId !== input.announcement.agentId) {
-      return { kind: "unavailable", message: "robot is no longer bound to this Agent" };
-    }
-    if (!binding.enabled) return { kind: "unavailable", message: "robot binding is disabled" };
-    if (!robot.enabled) return { kind: "unavailable", message: "robot is disabled" };
     let credential;
-    try {
-      const stored = this.#credentials.getDingTalkSecret(robot.secretRef);
-      if (stored.generation !== robot.secretGeneration) {
-        return { kind: "unavailable", message: "robot credential generation changed; rotate or re-register the robot" };
-      }
-      credential = parseRobotCredential(stored.value);
-    } catch {
-      return { kind: "unavailable", message: "robot credential is unavailable" };
-    }
+    let generation: number;
     let payload;
     try {
-      payload = renderRobotPayload({
-        title: (input.publicTitle ?? input.announcement.title).trim() || input.announcement.agentDisplayName,
-        text: input.publicBody,
-        links: input.announcement.links.map((link) => validateRobotLink(link)),
-        footer: robotAttribution(input.announcement),
-        ...(robot.securityMode === "keyword" && credential.keyword !== undefined ? { keyword: credential.keyword } : {}),
-      });
+      const robots = this.#registry.notifyRobots();
+      const binding = robots.getBinding(input.bindingId);
+      const robot = robots.getRobot(input.robotId);
+      if (binding === null || robot === null) return { kind: "unavailable", message: "robot target was removed" };
+      if (binding.robotId !== robot.robotId || binding.agentId !== input.announcement.agentId) {
+        return { kind: "unavailable", message: "robot is no longer bound to this Agent" };
+      }
+      if (!binding.enabled) return { kind: "unavailable", message: "robot binding is disabled" };
+      if (!robot.enabled) return { kind: "unavailable", message: "robot is disabled" };
+      try {
+        const stored = this.#credentials.getDingTalkSecret(robot.secretRef);
+        if (stored.generation !== robot.secretGeneration) {
+          return { kind: "unavailable", message: "robot credential generation changed; rotate or re-register the robot" };
+        }
+        credential = parseRobotCredential(stored.value);
+      } catch {
+        return { kind: "unavailable", message: "robot credential is unavailable" };
+      }
+      generation = robot.secretGeneration;
+      try {
+        payload = robotPayloadFor(
+          input.content,
+          robot.securityMode === "keyword" && credential.keyword !== undefined ? credential.keyword : undefined,
+        );
+      } catch (error) {
+        if (error instanceof RobotContentError) return { kind: "message_rejected", errcode: 0, message: error.message };
+        throw error;
+      }
     } catch (error) {
-      if (error instanceof RobotContentError) return { kind: "message_rejected", errcode: 0, message: error.message };
-      throw error;
+      // Nothing has been dispatched yet, so retrying cannot duplicate.
+      const detail = error instanceof Error ? error.message : String(error);
+      return { kind: "transient", errcode: -1, message: `robot delivery failed before sending: ${detail}` };
     }
-    const outcome = await sendRobotMessage({
-      credential,
-      payload,
-      ...(this.#transport === undefined ? {} : { transport: this.#transport }),
-      now: () => input.now,
-    });
-    return { ...outcome, generation: robot.secretGeneration };
+    try {
+      const outcome = await sendRobotMessage({
+        credential,
+        payload,
+        ...(this.#transport === undefined ? {} : { transport: this.#transport }),
+        now: () => input.now,
+      });
+      return { ...outcome, generation };
+    } catch (error) {
+      // A throw after the request may have left is never retried: DingTalk
+      // has no idempotency key, so the result is unknown, not transient.
+      const detail = redactRobotText(error instanceof Error ? error.message : String(error), credential).slice(0, 500);
+      return { kind: "outcome_unknown", message: `robot send failed unexpectedly: ${detail}`, generation };
+    }
   }
 }

@@ -644,6 +644,43 @@ export class AnnouncementStore {
     return Number(row.count);
   }
 
+  /**
+   * Agent-requested robot targets that crash recovery dead-lettered as
+   * outcome_unknown (lease lost mid-send) and whose requester has not yet been
+   * told. The lease-lost and origin-notice command ids share the
+   * `<announcement>:<target>:<attempt>` suffix, which is what pairs them.
+   * Only losses after `since` qualify, so an upgrade does not replay old ones.
+   */
+  pendingLeaseLostNotices(since: number, limit = 5): Array<{
+    announcement: AgentAnnouncement;
+    target: Extract<AnnouncementTarget, { kind: "robot" }>;
+    attempt: number;
+    reason: string;
+  }> {
+    const rows = this.db.query(
+      `SELECT e.announcement_id,e.target_id,e.command_id,e.payload_json FROM agent_announcement_events e
+       JOIN agent_announcements a ON a.announcement_id=e.announcement_id
+       WHERE e.event_type='target_dead_lettered' AND e.command_id LIKE 'lease-lost:%'
+         AND e.occurred_at>? AND a.origin='agent_request'
+         AND NOT EXISTS (SELECT 1 FROM agent_announcement_events n
+           WHERE n.command_id='origin-notice:' || substr(e.command_id, 12))
+       ORDER BY e.sequence LIMIT ?`,
+    ).all(timestamp(since), limit) as Array<{ announcement_id: string; target_id: string; command_id: string; payload_json: string }>;
+    return rows.flatMap((row) => {
+      const target = this.#target(row.announcement_id, row.target_id);
+      if (target === null || target.kind !== "robot") return [];
+      const attempt = Number(row.command_id.slice(row.command_id.lastIndexOf(":") + 1));
+      let reason = "outcome_unknown";
+      try {
+        const payload = JSON.parse(row.payload_json) as { error?: unknown };
+        if (typeof payload.error === "string" && payload.error !== "") reason = payload.error;
+      } catch {
+        // Keep the generic reason.
+      }
+      return [{ announcement: this.#required(row.announcement_id), target, attempt: Number.isSafeInteger(attempt) ? attempt : 0, reason }];
+    });
+  }
+
   recordOriginNotice(input: { announcementId: string; targetId: string; attempt?: number; outcome: string; now: number }): void {
     this.#appendAndApply(this.#makeEvent({
       commandId: `origin-notice:${input.announcementId}:${input.targetId}:${input.attempt ?? 0}`,

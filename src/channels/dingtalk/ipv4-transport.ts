@@ -13,7 +13,21 @@ export interface DingTalkFetch {
     method: string;
     headers: Record<string, string>;
     body: string | Uint8Array;
+    /** Aborting it cancels the call; before dispatch it guarantees nothing is sent. */
+    signal?: AbortSignal;
   }): Promise<{ status: number; text(): Promise<string> }>;
+}
+
+/**
+ * Thrown when a call is aborted before the request was handed to fetch (for
+ * example while DNS is still resolving): nothing reached DingTalk.
+ */
+export class DingTalkNotSentError extends Error {
+  readonly code = "ENOTSENT";
+  constructor(message: string) {
+    super(message);
+    this.name = "DingTalkNotSentError";
+  }
 }
 
 let resolvedIpv4: string | null | undefined;
@@ -28,7 +42,9 @@ async function ipv4Address(
     return resolvedIpv4;
   }
   const address = await resolver(hostname);
-  if (resolver === defaultIpv4Resolver) resolvedIpv4 = address;
+  // Only a real answer is cached: one failed lookup must not pin every later
+  // call of this process to the unpinned (possibly IPv6) route.
+  if (resolver === defaultIpv4Resolver && address !== null) resolvedIpv4 = address;
   return address;
 }
 
@@ -60,19 +76,29 @@ export function createDingTalkFetch(
 ): DingTalkFetch {
   return async (url, init) => {
     const hostname = new URL(url).hostname;
-    const address = await ipv4Address(hostname, resolver);
     // Every DingTalk call is awaited inside a conversation lane; an
     // unbounded network stall would wedge the whole lane, so the transport
-    // always carries a deadline.
+    // always carries a deadline. It starts before DNS: a stalled lookup is
+    // part of the call, and an abort during it means nothing is ever sent.
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    // The caller's signal keeps working after headers arrive (body reads).
+    const signal = init.signal === undefined ? controller.signal : AbortSignal.any([controller.signal, init.signal]);
     try {
+      const address = await new Promise<string | null>((resolve, reject) => {
+        const notSent = () => reject(new DingTalkNotSentError("DingTalk request was not sent: aborted while resolving its address"));
+        if (signal.aborted) return notSent();
+        signal.addEventListener("abort", notSent, { once: true });
+        ipv4Address(hostname, resolver).then(resolve, () => resolve(null))
+          .finally(() => signal.removeEventListener("abort", notSent));
+      });
+      if (signal.aborted) throw new DingTalkNotSentError("DingTalk request was not sent: aborted before dispatch");
       if (address === null) {
         const response = await base(url, {
           method: init.method,
           headers: init.headers,
           body: init.body,
-          signal: controller.signal,
+          signal,
         });
         return { status: response.status, text: () => response.text() };
       }
@@ -80,7 +106,7 @@ export function createDingTalkFetch(
         method: init.method,
         headers: { ...init.headers, host: hostname },
         body: init.body,
-        signal: controller.signal,
+        signal,
       });
       return { status: response.status, text: () => response.text() };
     } finally {

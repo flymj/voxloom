@@ -127,17 +127,27 @@ const ROBOT_REQUEST_TIMEOUT_MS = 15_000;
 
 function preSendFailure(error: unknown): boolean {
   const code = typeof error === "object" && error !== null && "code" in error ? String((error as { code: unknown }).code) : "";
+  // The transport proved the request never reached fetch (aborted during DNS).
+  if (code === "ENOTSENT") return true;
   const message = error instanceof Error ? `${error.name} ${error.message}` : String(error);
   return PRE_SEND_ERROR.test(`${code} ${message}`) && !/abort|timed? ?out/iu.test(message);
 }
 
-async function withDeadline<T>(work: Promise<T>, ms: number): Promise<T> {
+/**
+ * Races `work` against a deadline. On timeout the controller is aborted, so
+ * the underlying request (or a still-pending DNS lookup) is cancelled rather
+ * than left to send after the caller has recorded outcome_unknown.
+ */
+async function withDeadline<T>(work: Promise<T>, ms: number, controller: AbortController): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
       work,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(Object.assign(new Error("robot response timed out"), { name: "TimeoutError" })), ms);
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(Object.assign(new Error("robot response timed out"), { name: "TimeoutError" }));
+        }, ms);
       }),
     ]);
   } finally {
@@ -162,6 +172,7 @@ export async function sendRobotMessage(input: {
   const redact = (value: string) => redactRobotText(value, input.credential).slice(0, 2_000);
   let status: number;
   let raw: string;
+  const controller = new AbortController();
   try {
     // One deadline covers the request and reading the body, so a stalled
     // response can never outlive the delivery lease.
@@ -170,25 +181,31 @@ export async function sendRobotMessage(input: {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(input.payload),
+        signal: controller.signal,
       });
       return { status: response.status, raw: await response.text() };
-    })(), ROBOT_REQUEST_TIMEOUT_MS + 1_000));
+    })(), ROBOT_REQUEST_TIMEOUT_MS + 1_000, controller));
   } catch (error) {
     const detail = redact(error instanceof Error ? error.message : String(error));
     if (preSendFailure(error)) return { kind: "transient", errcode: -1, message: `robot connection failed before sending: ${detail}` };
     return { kind: "outcome_unknown", message: `robot request failed after dispatch: ${detail}` };
   }
-  let parsed: { errcode?: unknown; errmsg?: unknown };
+  let parsed: unknown;
   try {
-    parsed = JSON.parse(raw) as { errcode?: unknown; errmsg?: unknown };
+    parsed = JSON.parse(raw);
   } catch {
     return { kind: "outcome_unknown", message: redact(`robot answered http ${status} without a DingTalk result: ${raw.slice(0, 300)}`) };
   }
-  if (typeof parsed.errcode !== "number") {
+  // A body that is valid JSON but not an object (null, a number, an array)
+  // carries no errcode: the message may have been posted, so it is unknown.
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return { kind: "outcome_unknown", message: redact(`robot answered http ${status} with a non-object body: ${raw.slice(0, 300)}`) };
+  }
+  if (!("errcode" in parsed) || typeof parsed.errcode !== "number") {
     return { kind: "outcome_unknown", message: redact(`robot answered http ${status} without an errcode`) };
   }
   const errcode = parsed.errcode;
-  const errmsg = typeof parsed.errmsg === "string" ? parsed.errmsg : "";
+  const errmsg = "errmsg" in parsed && typeof parsed.errmsg === "string" ? parsed.errmsg : "";
   const kind = classifyRobotErrcode(errcode);
   if (kind === "delivered") return { kind: "delivered" };
   return { kind, errcode, message: redact(`robot rejected the message (http ${status}, errcode ${errcode}): ${errmsg}`) };
@@ -242,14 +259,37 @@ export function validateRobotLink(link: { title?: unknown; url?: unknown }): Rob
   return { title: sanitizeRobotInline(title), url: url.href };
 }
 
+/**
+ * One inline link or image in any title form CommonMark accepts: a bare or
+ * <angle> destination (balanced parentheses allowed) and an optional "…",
+ * '…' or (…) title. Groups: 1 = "!" for an image, 2 = label, 3 = destination.
+ */
+const INLINE_LINK = /(!?)\[([^[\]]*)\]\(\s*(<[^<>\n]*>|(?:[^()\s]|\([^()]*\))*)(?:\s+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?\s*\)/gu;
+const PLACEHOLDER = /\u0000(\d+)\u0000/gu;
+
+function linkTarget(destination: string): string {
+  const value = destination.trim();
+  return value.startsWith("<") && value.endsWith(">") ? value.slice(1, -1).trim() : value;
+}
+
+/**
+ * Anything still shaped like an image or a link after the recognised forms
+ * were handled (unusual titles, nested brackets) is broken apart, so no
+ * renderer can turn it into a fetch or a click the host did not check.
+ */
+function defangLinkSyntax(value: string): string {
+  return value.replace(/!\[/gu, "[").replace(/\]\s*\(/gu, "] (");
+}
+
 /** Single-line text (titles, button labels): no images, HTML or link syntax. */
 export function sanitizeRobotInline(input: string): string {
-  return input
-    .replace(/<!--[\s\S]*?(-->|$)/gu, "")
-    .replace(/!\[[^\]]*\]\((?:[^()\s]|\([^()]*\))*(?:\s+"[^"]*")?\)/gu, "")
-    .replace(/<\/?[a-z!][^>]*>/giu, "")
-    .replace(/!\[/gu, "[")
-    .replace(/\]\(/gu, "] (")
+  let value = input.replace(/\u0000/gu, "").replace(/<!--[\s\S]*?(-->|$)/gu, "");
+  for (let pass = 0; pass < 3; pass += 1) {
+    const next = value.replace(INLINE_LINK, (_match, bang: string, label: string) => bang === "!" ? "" : label);
+    if (next === value) break;
+    value = next;
+  }
+  return defangLinkSyntax(value.replace(/<\/?[a-z!][^>]*>/giu, ""))
     .replace(/\s+/gu, " ")
     .replace(/^[\s#>*+\-]+/u, "")
     .trim();
@@ -295,17 +335,30 @@ export function sanitizeRobotMarkdown(input: string): string {
   }
   if (fence !== null) output.push(...fence.map((code) => `> \`${code.replaceAll("`", "'")}\``));
   flushTable();
-  return output.join("\n")
+  let text = output.join("\n")
+    .replace(/\u0000/gu, "")
     .replace(/<!--[\s\S]*?(-->|$)/gu, "")
-    // Inline images (URLs may contain balanced parentheses and a title) and
-    // reference-style images with their definitions.
-    .replace(/!\[[^\]]*\]\((?:[^()\s]|\([^()]*\))*(?:\s+"[^"]*")?\)/gu, "")
+    // Reference-style images and every link/image definition.
     .replace(/!\[[^\]]*\]\[[^\]]*\]/gu, "")
     .replace(/^ {0,3}\[[^\]]+\]:\s*\S.*$/gmu, "")
-    .replace(/<\/?[a-z!][^>]*>/giu, "")
-    // Body links must meet the same public-HTTPS rule as buttons; others keep their text.
-    .replace(/\[([^\]]*)\]\(((?:[^()\s]|\([^()]*\))*)(?:\s+"[^"]*")?\)/gu,
-      (match, text: string, target: string) => publicHttpsUrl(target) === null ? text : match)
+    .replace(/<\/?[a-z!][^>]*>/giu, "");
+  // Inline images are dropped; body links must meet the same public-HTTPS
+  // rule as buttons (others keep only their text). Accepted links are
+  // re-emitted in one canonical form and parked while leftovers are defanged.
+  const kept: string[] = [];
+  for (let pass = 0; pass < 3; pass += 1) {
+    const next = text.replace(INLINE_LINK, (_match, bang: string, label: string, destination: string) => {
+      if (bang === "!") return "";
+      const url = publicHttpsUrl(linkTarget(destination));
+      if (url === null) return label;
+      kept.push(`[${defangLinkSyntax(label)}](${url.href})`);
+      return `\u0000${kept.length - 1}\u0000`;
+    });
+    if (next === text) break;
+    text = next;
+  }
+  return defangLinkSyntax(text)
+    .replace(PLACEHOLDER, (_match, index: string) => kept[Number(index)] ?? "")
     // The host appends the only attribution line; a body line that imitates it is quoted.
     .replace(/^(\s*)(——|--\s)/gmu, "$1> $2")
     .replace(/\n{3,}/gu, "\n\n")
@@ -337,7 +390,10 @@ export function renderRobotPayload(input: {
   const body = sanitizeRobotMarkdown(input.text);
   if (body === "") throw new RobotContentError("text_invalid", "Message text must not be empty");
   const keyword = input.keyword?.trim() ?? "";
-  const footerLine = [input.footer.trim(), keyword === "" || input.footer.includes(keyword) ? "" : keyword]
+  // The footer carries names (Agent, requester nickname) that are not the
+  // model's text but are still untrusted: they get the single-line rules.
+  const footer = sanitizeRobotInline(input.footer);
+  const footerLine = [footer, keyword === "" || footer.includes(keyword) ? "" : keyword]
     .filter(Boolean).join(" · ");
   const text = input.links.length === 0
     ? `${body}\n\n---\n${footerLine}`

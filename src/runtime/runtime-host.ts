@@ -289,6 +289,8 @@ export interface RuntimeHostOptions {
   knowloomMcpUrl?: () => string;
   knowloomConnection?: () => KnowLoomResolvedEndpoint;
   webAccess?: () => WebAccessBinding | null;
+  /** Credential values that must never leave in a robot push (robot_push dry-run checks). */
+  knownSecrets?: () => readonly string[];
 }
 
 export interface WebAccessBinding {
@@ -610,7 +612,10 @@ export class RuntimeHost implements CodingRuntimePort {
       };
       if (options.sessionStore instanceof Registry) {
         runtimeOptions.hostCapabilities = [
-          createRobotPushProvider(new RobotPushBroker({ registry: options.sessionStore })),
+          createRobotPushProvider(new RobotPushBroker({
+            registry: options.sessionStore,
+            ...(options.knownSecrets === undefined ? {} : { knownSecrets: options.knownSecrets }),
+          })),
         ];
       }
       if (options.modelGateway !== undefined) {
