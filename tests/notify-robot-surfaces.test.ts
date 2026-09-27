@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { Database } from "bun:sqlite";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -196,30 +197,224 @@ describe("robot connectivity test and doctor", () => {
     }
   });
 
+  test("a losing rotation retains the winner committed before its protected credential operation", () => {
+    const value = fixture();
+    const registry = Registry.open(value.paths.registryDb);
+    const otherRegistry = Registry.open(value.paths.registryDb);
+    const credentials = CredentialStore.open(value.paths.credentialsFile);
+    const otherCredentials = CredentialStore.open(value.paths.credentialsFile);
+    const admin = new RobotAdmin(registry, credentials);
+    const winner = new RobotAdmin(otherRegistry, otherCredentials);
+    try {
+      const robot = admin.add({ displayName: "运维群", securityMode: "sign", accessToken: TOKEN, secret: SECRET });
+      credentials.putDingTalkSecret("unrelated", "keep-original");
+      let winningGeneration = 0;
+      const racing = new Proxy(credentials, {
+        get(target, key) {
+          if (key === "putDingTalkSecretAndCommit") return (...args: Parameters<CredentialStore["putDingTalkSecretAndCommit"]>) => {
+            winningGeneration = winner.rotate(robot.robotId, robot.revision, {
+              accessToken: "robottokenwinner0123456789", secret: "SECwinner0123456789",
+            }).credentialGeneration;
+            otherCredentials.putDingTalkSecret("unrelated", "keep-winner-update");
+            return target.putDingTalkSecretAndCommit(...args);
+          };
+          const member = Reflect.get(target, key);
+          return typeof member === "function" ? member.bind(target) : member;
+        },
+      });
+      expect(() => new RobotAdmin(registry, racing).rotate(robot.robotId, robot.revision, {
+        accessToken: "robottokenloser0123456789", secret: "SECloser0123456789",
+      })).toThrow("revision conflict");
+      expect(winningGeneration).toBe(2);
+      expect(admin.get(robot.robotId)).toMatchObject({ credentialGeneration: 2, credentialStatus: "ok" });
+      expect(credentials.getDingTalkSecret(`notify-robot:${robot.robotId}`)).toEqual({
+        generation: winningGeneration,
+        value: JSON.stringify({ schemaVersion: 1, accessToken: "robottokenwinner0123456789", secret: "SECwinner0123456789" }),
+      });
+      expect(credentials.getDingTalkSecret("unrelated")).toEqual({ value: "keep-winner-update", generation: 2 });
+    } finally {
+      registry.close();
+      otherRegistry.close();
+    }
+  });
+
   test("a rotation that loses the registry write puts the old credential back", () => {
     const value = fixture();
     const registry = Registry.open(value.paths.registryDb);
+    const otherRegistry = Registry.open(value.paths.registryDb);
     const credentials = CredentialStore.open(value.paths.credentialsFile);
     try {
       const robot = new RobotAdmin(registry, credentials).add({ displayName: "运维群", securityMode: "sign", accessToken: TOKEN, secret: SECRET });
       const before = credentials.getDingTalkSecret(`notify-robot:${robot.robotId}`);
-      // Another writer bumps the robot between the credential put and the registry update.
-      const racing = new Proxy(credentials, {
-        get(target, key, receiver) {
-          if (key !== "putDingTalkSecret") return Reflect.get(target, key, receiver);
-          return (ref: string, secret: string) => {
-            const generation = target.putDingTalkSecret(ref, secret);
-            const current = registry.notifyRobots().getRobot(robot.robotId)!;
-            registry.notifyRobots().updateRobot(current.robotId, current.revision, { ratePerMinute: 10 });
-            return generation;
-          };
-        },
-      });
-      expect(() => new RobotAdmin(registry, racing).rotate(robot.robotId, robot.revision, {
+      credentials.putDingTalkSecret("unrelated", "keep-me");
+      const store = registry.notifyRobots();
+      const updateRobot = store.updateRobot.bind(store);
+      let conflicts = 0;
+      // Interleave at the actual registry CAS, while the replacement is stored.
+      store.updateRobot = (...args) => {
+        expect(credentials.getDingTalkSecret(`notify-robot:${robot.robotId}`).generation).toBe(2);
+        const other = otherRegistry.notifyRobots();
+        other.updateRobot(robot.robotId, robot.revision, { ratePerMinute: 10 });
+        conflicts += 1;
+        return updateRobot(...args);
+      };
+      registry.notifyRobots = () => store;
+      expect(() => new RobotAdmin(registry, credentials).rotate(robot.robotId, robot.revision, {
         accessToken: "robottokenrotated0123456789", secret: "SECrotated0123456789",
       })).toThrow("revision conflict");
+      expect(conflicts).toBe(1);
       expect(credentials.getDingTalkSecret(`notify-robot:${robot.robotId}`)).toEqual(before);
-      expect(new RobotAdmin(registry, credentials).get(robot.robotId).credentialStatus).toBe("ok");
+      expect(credentials.getDingTalkSecret("unrelated")).toEqual({ value: "keep-me", generation: 1 });
+      expect(new RobotAdmin(registry, credentials).get(robot.robotId)).toMatchObject({ credentialStatus: "ok", ratePerMinute: 10 });
+    } finally {
+      registry.close();
+      otherRegistry.close();
+    }
+  });
+
+  test("competing processes hold the credential mutex through registry commit and rollback", async () => {
+    const value = fixture();
+    const registry = Registry.open(value.paths.registryDb);
+    const credentials = CredentialStore.open(value.paths.credentialsFile);
+    const admin = new RobotAdmin(registry, credentials);
+    const children: ReturnType<typeof Bun.spawn>[] = [];
+    const outputs: Array<Promise<string>> = [];
+    // The parent never waits on the credential mutex: this watchdog can kill
+    // workers even if a regression deadlocks their synchronous callbacks.
+    const watchdog = setTimeout(() => {
+      for (const child of children) if (child.exitCode === null) child.kill("SIGKILL");
+    }, 10_000);
+    const marker = (name: string) => join(value.root, name);
+    const waitFor = async (name: string) => {
+      const deadline = Date.now() + 10_000;
+      while (!existsSync(marker(name))) {
+        const failed = children.findIndex((child) => child.exitCode !== null && child.exitCode !== 0);
+        if (failed >= 0) throw new Error(`rotation worker exited before ${name}: ${await outputs[failed]}`);
+        if (Date.now() >= deadline) throw new Error(`rotation barrier timeout: ${name}`);
+        await Bun.sleep(5);
+      }
+    };
+    const assertMutexHeld = () => {
+      const probe = new Database(`${value.paths.credentialsFile}.mutex.sqlite`);
+      try {
+        probe.exec("PRAGMA busy_timeout=0");
+        expect(() => probe.transaction(() => {}).exclusive()).toThrow("database is locked");
+      } finally {
+        probe.close();
+      }
+    };
+    try {
+      const robot = admin.add({ displayName: "运维群", securityMode: "sign", accessToken: TOKEN, secret: SECRET });
+      credentials.putDingTalkSecret("unrelated", "keep-me");
+      const spawn = (worker: string) => {
+        const source = `
+          import { existsSync, writeFileSync } from "node:fs";
+          import { join } from "node:path";
+          import { RobotAdmin } from ${JSON.stringify(new URL("../src/notify/robot-admin.ts", import.meta.url).href)};
+          import { CredentialStore } from ${JSON.stringify(new URL("../src/secrets/credential-store.ts", import.meta.url).href)};
+          import { Registry } from ${JSON.stringify(new URL("../src/storage/registry.ts", import.meta.url).href)};
+          const root = ${JSON.stringify(value.root)};
+          const worker = ${JSON.stringify(worker)};
+          const signal = (name) => writeFileSync(join(root, name), "ready");
+          const waitFor = (name) => {
+            const deadline = Date.now() + 10_000;
+            while (!existsSync(join(root, name))) {
+              if (Date.now() > deadline) throw new Error("worker barrier timeout: " + name);
+              Bun.sleepSync(5);
+            }
+          };
+          const registry = Registry.open(${JSON.stringify(value.paths.registryDb)});
+          const credentials = CredentialStore.open(${JSON.stringify(value.paths.credentialsFile)});
+          const store = registry.notifyRobots();
+          const listRobots = store.listRobots.bind(store);
+          store.listRobots = () => {
+            const robots = listRobots();
+            signal(worker + "-prepared");
+            if (worker === "loser-b") {
+              waitFor("release-loser-b");
+              signal("loser-b-attempting");
+            }
+            return robots;
+          };
+          const updateRobot = store.updateRobot.bind(store);
+          store.updateRobot = (...args) => {
+            if (worker === "winner") {
+              signal("commit-pending");
+              waitFor("release-winner");
+            }
+            try { return updateRobot(...args); }
+            catch (error) {
+              if (worker === "loser-a") {
+                signal("rollback-pending");
+                waitFor("release-loser-a");
+              }
+              throw error;
+            }
+          };
+          registry.notifyRobots = () => store;
+          try {
+            let outcome = "committed";
+            try {
+              new RobotAdmin(registry, credentials).rotate(${JSON.stringify(robot.robotId)}, ${robot.revision}, {
+                accessToken: "fake-robot-token-0123456789-" + worker, secret: "SECfake0123456789" + worker.replaceAll("-", ""),
+              });
+            } catch (error) {
+              if (worker === "winner" || error.message !== "robot revision conflict") throw error;
+              outcome = "conflict";
+            }
+            if (worker !== "winner" && outcome !== "conflict") throw new Error("loser unexpectedly committed");
+            console.log(outcome);
+          } finally { registry.close(); }
+        `;
+        const child = Bun.spawn([process.execPath, "--eval", source], {
+          env: { HOME: value.root }, stdout: "pipe", stderr: "pipe",
+        });
+        children.push(child);
+        outputs.push(Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]).then(([out, err]) => out + err));
+      };
+      spawn("winner");
+      await waitFor("commit-pending");
+      assertMutexHeld();
+      spawn("loser-a");
+      spawn("loser-b");
+      await Promise.all([waitFor("loser-a-prepared"), waitFor("loser-b-prepared")]);
+      writeFileSync(marker("release-winner"), "go");
+      await waitFor("rollback-pending");
+      assertMutexHeld();
+      writeFileSync(marker("release-loser-b"), "go");
+      await waitFor("loser-b-attempting");
+      writeFileSync(marker("release-loser-a"), "go");
+      expect(await Promise.all(children.map((child) => child.exited))).toEqual([0, 0, 0]);
+      expect(await Promise.all(outputs)).toEqual(["committed\n", "conflict\n", "conflict\n"]);
+      expect(admin.get(robot.robotId)).toMatchObject({ revision: 2, credentialGeneration: 2, credentialStatus: "ok" });
+      expect(credentials.getDingTalkSecret(`notify-robot:${robot.robotId}`)).toEqual({
+        generation: 2,
+        value: JSON.stringify({ schemaVersion: 1, accessToken: "fake-robot-token-0123456789-winner", secret: "SECfake0123456789winner" }),
+      });
+      expect(credentials.getDingTalkSecret("unrelated")).toEqual({ value: "keep-me", generation: 1 });
+    } finally {
+      clearTimeout(watchdog);
+      for (const child of children) if (child.exitCode === null) child.kill("SIGKILL");
+      await Promise.all(children.map((child) => child.exited));
+      registry.close();
+    }
+  }, 15_000);
+
+  test("a presentation failure cannot roll back a committed rotation", () => {
+    const value = fixture();
+    const registry = Registry.open(value.paths.registryDb);
+    const credentials = CredentialStore.open(value.paths.credentialsFile);
+    const admin = new RobotAdmin(registry, credentials);
+    class FailingViewAdmin extends RobotAdmin {
+      override view(): never { throw new Error("presentation failed"); }
+    }
+    try {
+      const robot = admin.add({ displayName: "运维群", securityMode: "sign", accessToken: TOKEN, secret: SECRET });
+      expect(() => new FailingViewAdmin(registry, credentials).rotate(robot.robotId, robot.revision, {
+        accessToken: "robottokenrotated0123456789", secret: "SECrotated0123456789",
+      })).toThrow("presentation failed");
+      expect(admin.get(robot.robotId)).toMatchObject({ revision: 2, credentialGeneration: 2, credentialStatus: "ok" });
+      expect(credentials.getDingTalkSecret(`notify-robot:${robot.robotId}`).value).toContain("robottokenrotated0123456789");
     } finally {
       registry.close();
     }

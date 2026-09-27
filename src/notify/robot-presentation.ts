@@ -51,7 +51,9 @@ function decoded(value: string): string {
   try {
     return decodeURIComponent(value);
   } catch {
-    return value;
+    // Never treat undecodable input as already checked: an unrelated bad
+    // escape must not hide an encoded credential elsewhere in the URL.
+    throw new RobotContentError("link_invalid", "Link URL contains invalid percent encoding");
   }
 }
 
@@ -62,13 +64,20 @@ function decoded(value: string): string {
  */
 export function assertPublicRobotUrl(href: string, policy: RobotPublicPolicy): void {
   const url = new URL(href);
+  const fragment = decoded(url.hash.replace(/^#/u, ""));
   const candidates = [href, decoded(href)];
+  // URLSearchParams also decodes form-style '+' as a space. Check each pair
+  // in URL context: a standalone /api/v1 would be mistaken for a local path
+  // by the shared policy. The original button URL is never rewritten.
+  for (const [name, value] of url.searchParams) {
+    candidates.push(`${url.origin}${url.pathname}?${name}=${value}`);
+  }
   for (const candidate of candidates) {
     if (policy.sanitize(candidate) !== candidate) {
       throw new RobotContentError("link_sensitive", "Link URL contains a credential, token or local path; remove it from the link");
     }
   }
-  const values = [...url.searchParams.values(), decoded(url.hash.replace(/^#/u, ""))];
+  const values = [...url.searchParams.values(), fragment];
   if (values.some((value) => LOCAL_PATH_VALUE.test(value.trim()))) {
     throw new RobotContentError("link_sensitive", "Link URL contains a credential, token or local path; remove it from the link");
   }

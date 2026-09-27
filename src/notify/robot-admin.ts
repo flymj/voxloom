@@ -1,4 +1,4 @@
-import type { CredentialStore, CredentialValue } from "../secrets/credential-store.ts";
+import type { CredentialStore } from "../secrets/credential-store.ts";
 import type { Registry } from "../storage/registry.ts";
 import type { DingTalkFetch } from "../channels/dingtalk/ipv4-transport.ts";
 import { ROBOT_BAN_MS, renderRobotPayload, sendRobotMessage, type RobotSecurityMode } from "./dingtalk-robot.ts";
@@ -160,26 +160,15 @@ export class RobotAdmin {
       ...(input.secret === undefined ? {} : { secret: input.secret }),
       ...(input.keyword === undefined ? {} : { keyword: input.keyword }),
     });
-    let previous: CredentialValue | null = null;
-    try {
-      previous = this.credentials.getDingTalkSecret(robot.secretRef);
-    } catch {
-      previous = null;
-    }
-    const generation = this.credentials.putDingTalkSecret(robot.secretRef, document);
-    try {
-      return this.view(this.#store().updateRobot(robotId, expectedRevision, {
+    const now = this.now();
+    const updated = this.credentials.putDingTalkSecretAndCommit(robot.secretRef, document, (generation) =>
+      this.#store().updateRobot(robotId, expectedRevision, {
         securityMode: mode,
         secretGeneration: generation,
         tokenFingerprint: fingerprint,
-      }, this.now()));
-    } catch (error) {
-      // The registry kept the old generation (another writer won the
-      // revision, or the write failed): put the old credential back so the
-      // robot is not left pointing at a generation that no longer exists.
-      this.credentials.restoreDingTalkSecret(robot.secretRef, generation, previous);
-      throw error;
-    }
+      }, now));
+    // Presentation errors must not undo a successful registry commit.
+    return this.view(updated);
   }
 
   update(robotId: string, expectedRevision: number, patch: {

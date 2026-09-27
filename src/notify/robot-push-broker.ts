@@ -83,15 +83,16 @@ function occurrences(text: string, name: string): Array<readonly [number, number
 }
 
 /**
- * Whether the human's text names this robot. An occurrence that sits inside
- * a longer name of another bound robot ("财务" inside "财务二组") names that
- * other robot, not this one.
+ * Whether the human's text unambiguously names this robot. An occurrence
+ * covered by another robot's name either names that longer destination
+ * ("财务" inside "财务二组") or is a shared legacy name/alias. Neither is
+ * authority to send to this robot, even if the model supplies its exact ID.
  */
 function namesRobot(text: string, robot: RobotNames, others: readonly RobotNames[]): boolean {
-  const longer = others.filter((other) => other !== robot)
+  const competing = others.filter((other) => other !== robot)
     .flatMap((other) => [other.displayName, ...other.aliases].flatMap((name) => occurrences(text, name)));
   return [robot.displayName, ...robot.aliases].some((name) => occurrences(text, name).some(([start, end]) =>
-    !longer.some(([otherStart, otherEnd]) => otherStart <= start && end <= otherEnd && otherEnd - otherStart > end - start)));
+    !competing.some(([otherStart, otherEnd]) => otherStart <= start && end <= otherEnd)));
 }
 
 /**

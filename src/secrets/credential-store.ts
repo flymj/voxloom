@@ -94,6 +94,24 @@ export class CredentialStore {
   }
 
   putDingTalkSecret(ref: string, secret: string): number {
+    return this.putDingTalkSecretAndCommit(ref, secret, (generation) => generation);
+  }
+
+  /**
+   * Hold the cross-process credential mutex from snapshot through replacement
+   * and synchronous commit, restoring the snapshot under the same lock if
+   * commit throws. No other writer can observe a failed put as its predecessor.
+   *
+   * Lock order is credential mutex, then registry transaction. The callback
+   * must not write credentials or run inside an existing registry transaction,
+   * and must contain only the commit (not presentation or other fallible work
+   * after it). This is exception rollback, not cross-file crash atomicity.
+   */
+  putDingTalkSecretAndCommit<T>(
+    ref: string,
+    secret: string,
+    commit: (generation: number) => T & (T extends PromiseLike<unknown> ? never : unknown),
+  ): T {
     const normalizedRef = ref.trim();
     const normalizedSecret = secret.trim();
     if (!normalizedRef || normalizedRef.length > 512) {
@@ -105,30 +123,18 @@ export class CredentialStore {
 
     return withCredentialLock(this.path, () => {
       const document = this.read();
-      const generation = (document.values[normalizedRef]?.generation ?? 0) + 1;
+      const previous = document.values[normalizedRef];
+      const generation = (previous?.generation ?? 0) + 1;
       document.values[normalizedRef] = { value: normalizedSecret, generation };
       this.writeDocument(document);
-      return generation;
-    });
-  }
-
-  /**
-   * Undo a put: if the reference still holds `expectedGeneration` (nobody
-   * wrote after us), put back `previous` exactly, generation included, or
-   * remove the value when there was none. Returns whether it rolled back.
-   */
-  restoreDingTalkSecret(ref: string, expectedGeneration: number, previous: CredentialValue | null): boolean {
-    const normalizedRef = ref.trim();
-    if (!normalizedRef || normalizedRef.length > 512) {
-      throw new Error("credential reference is invalid");
-    }
-    return withCredentialLock(this.path, () => {
-      const document = this.read();
-      if (document.values[normalizedRef]?.generation !== expectedGeneration) return false;
-      if (previous === null) delete document.values[normalizedRef];
-      else document.values[normalizedRef] = { value: previous.value, generation: previous.generation };
-      this.writeDocument(document);
-      return true;
+      try {
+        return commit(generation);
+      } catch (error) {
+        if (previous === undefined) delete document.values[normalizedRef];
+        else document.values[normalizedRef] = previous;
+        this.writeDocument(document);
+        throw error;
+      }
     });
   }
 
