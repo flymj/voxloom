@@ -115,6 +115,7 @@ test("one selected Agent Skill and two repositories execute in the same parent R
   try {
     const result = await f.host.runCodingTask({
       ...f.input,
+      hostGrant: { source: "coding_task", sourceId: "task-1", installationId: "installation-1", senderId: "owner", senderDisplayName: "Owner", requestText: "inspect" },
       agentId: agent.agentId,
       skills: [{ name: installed.name, digest: installed.digest }],
       instructionRevision: selectedAgent.revision,

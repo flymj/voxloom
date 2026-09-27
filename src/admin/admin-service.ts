@@ -71,8 +71,10 @@ import type {
 } from "../announcements/draft-service.ts";
 import type {
   AgentAnnouncement,
-  AnnouncementTargetSnapshot,
+  ConversationTargetSnapshot,
+  RobotTargetSnapshot,
 } from "../announcements/model.ts";
+import { RobotAdmin } from "../notify/robot-admin.ts";
 
 const TASK_STATES = new Set<CodingTaskStatus>([
   "queued",
@@ -168,7 +170,9 @@ export interface AdminServiceOptions {
   now?: () => number;
 }
 
-export interface AnnouncementTargetOption extends AnnouncementTargetSnapshot {}
+export type AnnouncementTargetOption =
+  | (ConversationTargetSnapshot & { kind: "conversation" })
+  | (RobotTargetSnapshot & { health: "unknown" | "ready" | "suspended" });
 
 export type RuntimeConfigDispatch = (
   method: string,
@@ -683,6 +687,7 @@ export class AdminService {
           return [];
         }
         return [{
+          kind: "conversation" as const,
           targetId: installation.installationId,
           installationId: installation.installationId,
           provider: installation.provider,
@@ -697,14 +702,29 @@ export class AdminService {
       })
       .sort((left, right) =>
         left.displayName.localeCompare(right.displayName, "zh-CN") ||
-        left.installationId.localeCompare(right.installationId)
-      );
+        left.targetId.localeCompare(right.targetId)
+      )
+      .concat(this.#registry.notifyRobots().activeRobotsForAgent(agentId).map(({ binding, robot }) => ({
+        kind: "robot" as const,
+        targetId: `robot:${robot.robotId}`,
+        bindingId: binding.bindingId,
+        robotId: robot.robotId,
+        displayName: robot.displayName,
+        health: robot.health,
+      })));
+  }
+
+  robots(): RobotAdmin {
+    return new RobotAdmin(this.#registry, this.#credentials, this.#now);
   }
 
   async createAnnouncementDraft(input: {
     commandId: string;
     agentId: string;
-    installationIds: string[];
+    /** Legacy form: conversation installations only. */
+    installationIds?: string[];
+    /** `installation:<id>` or `robot:<id>` destinations. */
+    targets?: string[];
     prompt: string;
   }): Promise<AgentAnnouncement> {
     const commandId = input.commandId.trim();
@@ -720,25 +740,35 @@ export class AdminService {
     if (replay !== null) return replay;
     const agent = this.agent(input.agentId);
     if (!agent.enabled) throw new Error("Announcement Agent is disabled");
+    const requested = [
+      ...(input.installationIds ?? []).map((id) => `installation:${id}`),
+      ...(input.targets ?? []),
+    ];
     if (
-      input.installationIds.length === 0 ||
-      input.installationIds.length > 100 ||
-      new Set(input.installationIds).size !== input.installationIds.length
+      requested.length === 0 ||
+      requested.length > 100 ||
+      new Set(requested).size !== requested.length
     ) throw new Error("Announcement targets are invalid");
-    const available = new Map(
-      this.listAnnouncementTargets(agent.agentId).map((target) => [
-        target.installationId,
-        target,
-      ]),
-    );
-    const selected = input.installationIds.map((installationId) => {
-      const installation = this.installation(installationId);
-      if (installation.agentId !== agent.agentId) {
-        throw new Error("Announcement target is not bound to the selected Agent");
+    const options = this.listAnnouncementTargets(agent.agentId);
+    const selected = requested.map((destination) => {
+      const separator = destination.indexOf(":");
+      const kind = destination.slice(0, separator);
+      const id = destination.slice(separator + 1);
+      if (kind === "installation") {
+        const installation = this.installation(id);
+        if (installation.agentId !== agent.agentId) {
+          throw new Error("Announcement target is not bound to the selected Agent");
+        }
+        const target = options.find((item) => item.kind === "conversation" && item.installationId === id);
+        if (target === undefined) throw new Error("Announcement target is inactive");
+        return target;
       }
-      const target = available.get(installationId);
-      if (target === undefined) throw new Error("Announcement target is inactive");
-      return target;
+      if (kind === "robot") {
+        const target = options.find((item) => item.kind === "robot" && item.robotId === id);
+        if (target === undefined) throw new Error("Announcement robot is not bound to the selected Agent");
+        return target;
+      }
+      throw new Error("Announcement target must be installation:<id> or robot:<id>");
     });
     if (this.#announcementDraft === null) {
       throw new Error("Announcement drafting is unavailable in this host");
@@ -756,8 +786,8 @@ export class AdminService {
       },
       prompt,
       targets: selected.map((target) => ({
-        displayName: target.displayName,
-        conversationKind: target.conversationKind,
+        displayName: target.kind === "robot" ? `${target.displayName}（群机器人，单向推送）` : target.displayName,
+        conversationKind: target.kind === "robot" ? "group" as const : target.conversationKind,
       })),
     })).trim();
     if (body === "" || body.length > 64_000) {
@@ -771,10 +801,18 @@ export class AdminService {
       agentDisplayName: agent.displayName,
       prompt,
       body,
-      targets: selected.map((target) => ({
-        ...target,
-        targetId: crypto.randomUUID(),
-      })),
+      targets: selected.map((target) => target.kind === "robot"
+        ? {
+          kind: "robot" as const,
+          targetId: crypto.randomUUID(),
+          bindingId: target.bindingId,
+          robotId: target.robotId,
+          displayName: target.displayName,
+        }
+        : { ...target, targetId: crypto.randomUUID() }),
+      ...(selected.some((target) => target.kind === "robot")
+        ? { title: `${agent.displayName}：${prompt.split("\n")[0]!.slice(0, 60)}` }
+        : {}),
       now: Date.now(),
     });
   }
@@ -804,6 +842,14 @@ export class AdminService {
   }): AgentAnnouncement {
     const current = this.announcement(input.announcementId);
     for (const target of current.targets) {
+      if (target.kind === "robot") {
+        const binding = this.#registry.notifyRobots().getBinding(target.bindingId);
+        const robot = this.#registry.notifyRobots().getRobot(target.robotId);
+        if (binding === null || !binding.enabled || binding.agentId !== current.agentId || robot === null || !robot.enabled) {
+          throw new Error("Announcement robot is no longer bound to this Agent");
+        }
+        continue;
+      }
       const installation = this.#registry.getInstallation(target.installationId);
       if (
         installation === null || !installation.enabled ||

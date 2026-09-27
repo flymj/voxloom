@@ -58,6 +58,7 @@ test("readonly Agent knows its Skill directory, installs for its next Run, and p
   } };
   let host = await RuntimeHost.start({ paths, sessionStore: registry, modelGateway: gateway });
   const input = (id: string, agent = a): GenericRunInput => ({
+    hostGrant: { source: "conversation", sourceId: id, installationId: "installation-1", senderId: "owner", senderDisplayName: "Owner", requestText: `case:${id}` },
     agentId: agent.agentId, skills: agent.skills, instructionRevision: agent.revision,
     correlationId: id, sessionScopeId: `${agent.agentId}:session`, workspaceId: agent.agentId,
     requestedCapabilities: ["read"], modelId: agent.modelId, instructions: ["Manage your own Skills when asked."],
@@ -92,5 +93,41 @@ test("readonly Agent knows its Skill directory, installs for its next Run, and p
     host = await RuntimeHost.start({ paths, sessionStore: registry, modelGateway: { async *astream() { throw new Error("replay must not invoke model"); } } });
     expect((await host.run(firstInput)).runtimeRunId).toBe(first.runtimeRunId);
     expect(registry.getAgent(a.agentId)!.revision).toBe(current.revision);
+  } finally { await host.close(); registry.close(); rmSync(root, { recursive: true, force: true }); }
+}, 60_000);
+
+test("host Skill management is granted only to human-triggered runs", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "vox-host-grant-")));
+  const paths = resolvePaths(join(root, "data"));
+  const registry = Registry.open(paths.registryDb);
+  const agent = registry.createAgent({ displayName: "Alpha", modelId: "fixture:model" });
+  mkdirSync(paths.runtimeDataDir, { recursive: true });
+  writeFileSync(join(paths.runtimeDataDir, "runtime-models.json"), JSON.stringify({
+    schema_version: "flyclaw.runtime.models.v1", providers: { fixture: { label: "Fixture" } },
+    catalog: { "fixture:model": { id: "fixture:model", provider: "fixture", label: "Fixture", capabilities: ["text_generation"] } },
+  }));
+  const requests: llmGateway.ModelRequest[] = [];
+  const gateway: llmGateway.ModelGateway = { async *astream(request) {
+    requests.push(request);
+    if (!request.messages.some(message => message.role === "tool")) yield* call("host_skills.info", {}, "probe");
+    else { yield* done; }
+  } };
+  const host = await RuntimeHost.start({ paths, sessionStore: registry, modelGateway: gateway });
+  const input = (id: string, grant: boolean): GenericRunInput => ({
+    ...(grant ? { hostGrant: { source: "conversation" as const, sourceId: id, installationId: "installation-1", senderId: "owner", senderDisplayName: "Owner", requestText: id } } : {}),
+    agentId: agent.agentId, skills: agent.skills, instructionRevision: agent.revision,
+    correlationId: id, sessionScopeId: `${agent.agentId}:${id}`, workspaceId: agent.agentId,
+    requestedCapabilities: ["read"], modelId: agent.modelId, instructions: ["Probe."],
+    message: id, limits: { max_wall_seconds: 30, max_effects: 16 },
+  });
+  try {
+    expect((await host.run(input("dream:installation-1:2026-09-27:1", false))).status).toBe("completed");
+    const dreamTools = requests.at(-1)!.messages.filter(item => item.role === "tool").map(item => JSON.parse(String(item.content)));
+    expect(dreamTools.map(item => item.status)).toEqual(["failed"]);
+    expect(JSON.stringify(requests[0]!.messages)).not.toContain(join(paths.root, "agents", agent.agentId, "skills"));
+    requests.length = 0;
+    expect((await host.run(input("inbox-human", true))).status).toBe("completed");
+    const humanTools = requests.at(-1)!.messages.filter(item => item.role === "tool").map(item => JSON.parse(String(item.content)));
+    expect(humanTools.map(item => item.status)).toEqual(["completed"]);
   } finally { await host.close(); registry.close(); rmSync(root, { recursive: true, force: true }); }
 }, 60_000);

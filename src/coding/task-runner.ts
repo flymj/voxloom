@@ -20,6 +20,7 @@ import type {
   CodingRuntimeTaskInput,
 } from "../runtime/coding-task-runtime.ts";
 import { ACTIVATION_RESEND_REQUIRED } from "../runtime/coding-task-runtime.ts";
+import { humanTriggeredEvent } from "../runtime/host-grant.ts";
 import { canonicalDigest } from "./canonical-digest.ts";
 import { readInboundImages } from "../media/inbound-image-store.ts";
 import { readInboundFiles } from "../media/inbound-file-store.ts";
@@ -371,7 +372,20 @@ export class TaskRunner implements CodingTaskExecutor {
         operationId: `voxloom:${attempt.attemptId}:repository-lease-lost`,
       }).catch(() => {});
     };
+    // A task inherits host control grants only when the turn that started it
+    // was typed by a person; a missing source inbox fails closed.
+    const sourceEvent = this.#registry.getInbox(task.sourceInboxId)?.event ?? null;
     const runtimeInput: CodingRuntimeTaskInput = {
+      ...(sourceEvent === null || !humanTriggeredEvent(sourceEvent) ? {} : {
+        hostGrant: {
+          source: "coding_task" as const,
+          sourceId: task.taskId,
+          installationId: task.installationId,
+          senderId: task.actorId,
+          senderDisplayName: task.actorDisplayName,
+          requestText: task.request,
+        },
+      }),
       taskId: task.taskId,
       correlationId: runtimeCorrelationId,
       sessionScopeId: `coding-task:${task.taskId}`,

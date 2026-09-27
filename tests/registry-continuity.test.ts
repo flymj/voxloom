@@ -119,6 +119,11 @@ test("preserves the continuity digest while upgrading a schema v26 registry", ()
   legacy.exec(`
     ALTER TABLE agents DROP COLUMN knowloom_kbs;
     ALTER TABLE agent_revisions DROP COLUMN knowloom_kbs;
+    -- A real v26 registry has v26-shaped (empty here) announcement tables;
+    -- SCHEMA recreates them at their historical shape before the ladder runs.
+    DROP TABLE agent_announcement_delivery_schedule;
+    DROP TABLE agent_announcements;
+    DROP TABLE agent_announcement_events;
     UPDATE schema_meta SET version=26 WHERE singleton=1;
   `);
   legacy.close();

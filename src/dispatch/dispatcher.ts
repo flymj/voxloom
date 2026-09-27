@@ -56,6 +56,8 @@ import {
 } from "../coding/notification-service.ts";
 import { CodingTaskExecutionCoordinator } from "../coding/task-execution-coordinator.ts";
 import { CodingDeliveryCommandService } from "../coding/delivery-command-service.ts";
+import { handleRobotPushCommand } from "../notify/robot-push-commands.ts";
+import { humanTriggeredEvent } from "../runtime/host-grant.ts";
 import type { CodingTaskExecutor } from "../coding/task-scheduler.ts";
 import type { CodingTaskRecord } from "../coding/task-model.ts";
 import { IntakeRouter } from "./intake-router.ts";
@@ -615,6 +617,30 @@ export class Dispatcher {
           return;
         }
       }
+      if (roomPrompt === null && humanTriggeredEvent(event) && event.messageType === "text") {
+        const pushReply = handleRobotPushCommand({
+          registry: this.#registry,
+          installationId: installation.installationId,
+          senderId: event.senderId,
+          text: event.text,
+          inboxId: inbox.inboxId,
+          now,
+        });
+        if (pushReply !== null) {
+          this.#enqueuePlain(inbox, pushReply, now);
+          workspace?.retainAssistantMessage({
+            runtimeRunId: `control:${inbox.inboxId}`,
+            actorId: agent.agentId,
+            actorDisplayName: agent.displayName,
+            text: pushReply,
+            recordedAt: now,
+            messageType: "control",
+          });
+          workspace?.markInboundMessageReplied(inbox.inboxId);
+          this.#registry.completeInbox(inbox.inboxId);
+          return;
+        }
+      }
       if (
         await this.#handoffWorkbench({
           inbox,
@@ -1050,6 +1076,16 @@ export class Dispatcher {
         const result = await this.#runtime.run(
           {
             correlationId: inbox.inboxId,
+            ...(roomPrompt !== null || !humanTriggeredEvent(event) ? {} : {
+              hostGrant: {
+                source: "conversation" as const,
+                sourceId: inbox.inboxId,
+                installationId: installation.installationId,
+                senderId: event.senderId,
+                senderDisplayName: event.senderDisplayName,
+                requestText: event.text,
+              },
+            }),
             ...(event.provider === "chat" ? { chatIsolation: true } : {}),
             sessionScopeId: conversationSessionScopeId(
               installation.installationId,

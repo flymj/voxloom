@@ -206,8 +206,50 @@ const announcementCommandSchema = z.string().trim().min(1).max(500);
 const announcementDraftSchema = z.object({
   commandId: announcementCommandSchema,
   agentId: z.string().uuid(),
-  installationIds: z.array(z.string().uuid()).min(1).max(100),
+  installationIds: z.array(z.string().uuid()).min(1).max(100).optional(),
+  targets: z.array(z.string().regex(/^(installation|robot):[0-9a-f-]{36}$/u)).min(1).max(100).optional(),
   prompt: z.string().trim().min(1).max(64_000),
+}).strict().refine((value) => value.installationIds !== undefined || value.targets !== undefined, {
+  message: "installationIds or targets is required",
+});
+const robotNameSchema = z.string().trim().min(1).max(100);
+const robotAliasesSchema = z.array(z.string().trim().min(1).max(100)).max(10);
+const robotCreateSchema = z.object({
+  displayName: robotNameSchema,
+  aliases: robotAliasesSchema.optional(),
+  securityMode: z.enum(["sign", "keyword"]),
+  accessToken: z.string().trim().min(1).max(2_000),
+  secret: z.string().trim().min(1).max(500).optional(),
+  keyword: z.string().trim().min(1).max(100).optional(),
+  ratePerMinute: z.number().int().min(1).max(19).optional(),
+}).strict();
+const robotRotateSchema = z.object({
+  expectedRevision: z.number().int().positive(),
+  securityMode: z.enum(["sign", "keyword"]).optional(),
+  accessToken: z.string().trim().min(1).max(2_000),
+  secret: z.string().trim().min(1).max(500).optional(),
+  keyword: z.string().trim().min(1).max(100).optional(),
+}).strict();
+const robotPatchSchema = z.object({
+  expectedRevision: z.number().int().positive(),
+  displayName: robotNameSchema.optional(),
+  aliases: robotAliasesSchema.optional(),
+  enabled: z.boolean().optional(),
+  ratePerMinute: z.number().int().min(1).max(19).optional(),
+}).strict();
+const robotBindSchema = z.object({
+  agentId: z.string().uuid(),
+  robotId: z.string().uuid(),
+  confirmMode: z.enum(["intent", "always"]).optional(),
+  requesterHourlyQuota: z.number().int().min(1).max(1_000).optional(),
+  dailyCap: z.number().int().min(1).max(10_000).optional(),
+}).strict();
+const robotBindingPatchSchema = z.object({
+  expectedRevision: z.number().int().positive(),
+  enabled: z.boolean().optional(),
+  confirmMode: z.enum(["intent", "always"]).optional(),
+  requesterHourlyQuota: z.number().int().min(1).max(1_000).optional(),
+  dailyCap: z.number().int().min(1).max(10_000).optional(),
 }).strict();
 const announcementEditSchema = z.object({
   commandId: announcementCommandSchema,
@@ -221,6 +263,11 @@ const announcementConfirmSchema = z.object({
 const announcementRetrySchema = z.object({
   commandId: announcementCommandSchema,
 }).strict();
+
+/** Drops keys zod left undefined so exactOptionalPropertyTypes callers accept them. */
+function stripUndefined<T extends Record<string, unknown>>(value: T): { [K in keyof T]: Exclude<T[K], undefined> } {
+  return Object.fromEntries(Object.entries(value).filter(([, item]) => item !== undefined)) as { [K in keyof T]: Exclude<T[K], undefined> };
+}
 
 export interface AdminConsoleHost {
   origin: string;
@@ -1023,7 +1070,7 @@ async function routeRequest(
     path === "/api/admin/v1/announcements/drafts"
   ) {
     return jsonResponse(201, await admin.createAnnouncementDraft(
-      announcementDraftSchema.parse(await requestBody(request)),
+      stripUndefined(announcementDraftSchema.parse(await requestBody(request))),
     ));
   }
   const announcementTargetRetry = path.match(
@@ -1061,6 +1108,55 @@ async function routeRequest(
       announcementId: decodeURIComponent(announcementMatch[1]!),
       ...body,
     }));
+  }
+  if (path === "/api/admin/v1/robots" && request.method === "GET") {
+    return jsonResponse(200, admin.robots().list());
+  }
+  if (path === "/api/admin/v1/robots" && request.method === "POST") {
+    return jsonResponse(201, admin.robots().add(stripUndefined(robotCreateSchema.parse(await requestBody(request)))));
+  }
+  if (path === "/api/admin/v1/robot-bindings" && request.method === "GET") {
+    const agentId = url.searchParams.get("agentId");
+    const robotId = url.searchParams.get("robotId");
+    return jsonResponse(200, admin.robots().bindings({
+      ...(agentId === null ? {} : { agentId: z.string().uuid().parse(agentId) }),
+      ...(robotId === null ? {} : { robotId: z.string().uuid().parse(robotId) }),
+    }));
+  }
+  if (path === "/api/admin/v1/robot-bindings" && request.method === "POST") {
+    return jsonResponse(201, admin.robots().bind(stripUndefined(robotBindSchema.parse(await requestBody(request)))));
+  }
+  if (path === "/api/admin/v1/robot-bindings/impact" && request.method === "GET") {
+    return jsonResponse(200, admin.robots().impact(z.string().uuid().parse(url.searchParams.get("agentId"))));
+  }
+  const robotBindingMatch = path.match(/^\/api\/admin\/v1\/robot-bindings\/([^/]+)$/u);
+  if (robotBindingMatch !== null && request.method === "PATCH") {
+    const { expectedRevision, ...patch } = robotBindingPatchSchema.parse(await requestBody(request));
+    return jsonResponse(200, admin.robots().updateBinding(decodeURIComponent(robotBindingMatch[1]!), expectedRevision, stripUndefined(patch)));
+  }
+  const robotUnbind = path.match(/^\/api\/admin\/v1\/robot-bindings\/([^/]+)\/unbind$/u);
+  if (robotUnbind !== null && request.method === "POST") {
+    const { expectedRevision } = revisionSchema.parse(await requestBody(request));
+    return jsonResponse(200, admin.robots().unbind(decodeURIComponent(robotUnbind[1]!), expectedRevision));
+  }
+  const robotAction = path.match(/^\/api\/admin\/v1\/robots\/([^/]+)\/(rotate|test|remove)$/u);
+  if (robotAction !== null && request.method === "POST") {
+    const robotId = decodeURIComponent(robotAction[1]!);
+    if (robotAction[2] === "test") return jsonResponse(200, await admin.robots().test(robotId));
+    if (robotAction[2] === "remove") {
+      return jsonResponse(200, admin.robots().remove(robotId, revisionSchema.parse(await requestBody(request)).expectedRevision));
+    }
+    const { expectedRevision, ...credential } = robotRotateSchema.parse(await requestBody(request));
+    return jsonResponse(200, admin.robots().rotate(robotId, expectedRevision, stripUndefined(credential)));
+  }
+  const robotMatch = path.match(/^\/api\/admin\/v1\/robots\/([^/]+)$/u);
+  if (robotMatch !== null && request.method === "GET") {
+    const robotId = decodeURIComponent(robotMatch[1]!);
+    return jsonResponse(200, { robot: admin.robots().get(robotId), bindings: admin.robots().bindings({ robotId }) });
+  }
+  if (robotMatch !== null && request.method === "PATCH") {
+    const { expectedRevision, ...patch } = robotPatchSchema.parse(await requestBody(request));
+    return jsonResponse(200, admin.robots().update(decodeURIComponent(robotMatch[1]!), expectedRevision, stripUndefined(patch)));
   }
   if (
     request.method === "POST" &&

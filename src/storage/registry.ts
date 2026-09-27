@@ -30,6 +30,8 @@ import {
 } from "../domain.ts";
 import type { CodingTaskMessageKind } from "../coding/task-model.ts";
 import { AnnouncementStore } from "../announcements/store.ts";
+import { ANNOUNCEMENT_INDEXES_DDL, ANNOUNCEMENT_MIGRATION_V43, ROBOT_TABLES_DDL } from "../announcements/schema.ts";
+import { NotifyRobotStore } from "../notify/robot-store.ts";
 import { ACCOUNT_SCHEMA, AccountStore } from "../accounts/store.ts";
 import { assertConversationFacadeAgent, canFrontConversation } from "../qca/remote-agent.ts";
 import {
@@ -48,7 +50,7 @@ import {
   type WorkspacePoolCreate,
 } from "../automation/model.ts";
 
-export const REGISTRY_SCHEMA_VERSION = 42;
+export const REGISTRY_SCHEMA_VERSION = 43;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const SCHEMA = `
 ${ACCOUNT_SCHEMA}
@@ -528,6 +530,7 @@ CREATE INDEX IF NOT EXISTS idx_agent_announcement_delivery_claim
   ON agent_announcement_delivery_schedule(
     status,available_at,lease_until,created_at,announcement_id,ordinal
   );
+${ROBOT_TABLES_DDL}
 CREATE TABLE IF NOT EXISTS audit(
   audit_id TEXT PRIMARY KEY,
   action TEXT NOT NULL,
@@ -1564,11 +1567,13 @@ export class Registry {
         .query("SELECT version FROM schema_meta WHERE singleton=1")
         .get() as { version: number } | null;
       if (version === null) {
-        db.query("INSERT INTO schema_meta(singleton, version) VALUES(1, ?)").run(
-          SCHEMA_VERSION,
-        );
-      } else {
-        let current = version.version;
+        // SCHEMA creates every table at its v42 shape; a fresh registry then
+        // runs the same 42→43 announcement rebuild as an upgraded one.
+        db.query("INSERT INTO schema_meta(singleton, version) VALUES(1, ?)").run(42);
+      }
+      {
+        const stored = version ?? { version: 42 };
+        let current = stored.version;
         if (current < 1 || current > SCHEMA_VERSION) {
           throw new Error(`unsupported registry schema version ${current}`);
         }
@@ -2442,10 +2447,18 @@ export class Registry {
           addColumnIfMissing(db, "agent_revisions", "thinking_effort", "TEXT DEFAULT NULL");
           current = 42;
         }
-        if (current !== version.version) {
+        if (current === 42) {
+          // Robot delivery targets: widen announcement CHECKs and add robot
+          // target columns (spec 2026-09-27). New robot tables come from SCHEMA.
+          db.exec(ANNOUNCEMENT_MIGRATION_V43);
+          current = 43;
+        }
+        if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
         }
       }
+      // Announcement indexes reference v43 columns; install after migration.
+      db.exec(ANNOUNCEMENT_INDEXES_DDL);
       // Install only after old connections have been rebuilt and normalized.
       db.exec(`
         CREATE UNIQUE INDEX IF NOT EXISTS idx_connections_client_id
@@ -2490,6 +2503,10 @@ export class Registry {
 
   announcements(): AnnouncementStore {
     return new AnnouncementStore(this.db);
+  }
+
+  notifyRobots(): NotifyRobotStore {
+    return new NotifyRobotStore(this.db);
   }
 
   accounts(): AccountStore {
