@@ -27,6 +27,7 @@ import {
   type QcaReadinessReport,
 } from "../qca/readiness.ts";
 import { Registry } from "../storage/registry.ts";
+import { RoutineServiceError } from "../automation/routine-service.ts";
 import { handleAccountAdminRequest } from "../accounts/admin-api.ts";
 import { revokeLlmProxyToken } from "./llm-proxy.ts";
 import { AccountHttp } from "../accounts/http.ts";
@@ -188,6 +189,32 @@ const rebindSchema = z.object({
 }).strict();
 const revisionSchema = z.object({
   expectedRevision: z.number().int().positive(),
+}).strict();
+// Calendar normalization (including IANA/DST rules) belongs to RoutineService.
+const routineTimezone = z.string().trim().min(1).max(100).optional();
+const routineScheduleSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("once"), at: z.string().min(1).max(100), timezone: routineTimezone }).strict(),
+  z.object({ kind: z.literal("interval"), everySeconds: z.number().int().min(60).max(365 * 86400), startAt: z.string().min(1).max(100).optional(), timezone: routineTimezone }).strict(),
+  z.object({ kind: z.literal("daily"), time: z.string().regex(/^\d{2}:\d{2}$/u), timezone: routineTimezone }).strict(),
+  z.object({ kind: z.literal("weekly"), time: z.string().regex(/^\d{2}:\d{2}$/u), daysOfWeek: z.array(z.number().int().min(0).max(6)).min(1).max(7), timezone: routineTimezone }).strict(),
+]);
+const routineDeliverySchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("conversation"), installationId: z.string().uuid() }).strict(),
+  z.object({ kind: z.literal("robot"), robotId: z.string().uuid() }).strict(),
+]);
+const scheduledRoutineSchema = z.object({
+  displayName: z.string().trim().min(1).max(120),
+  agentId: z.string().uuid(),
+  message: z.string().trim().min(1).max(4000),
+  schedule: routineScheduleSchema,
+  delivery: routineDeliverySchema,
+}).strict();
+const scheduledRoutineCreateSchema = scheduledRoutineSchema.extend({ expectedNextRunAt: z.number().int().nonnegative() }).strict();
+const scheduledRoutinePatchSchema = scheduledRoutineSchema.partial().extend({ expectedRevision: z.number().int().positive(), expectedNextRunAt: z.number().int().nonnegative().optional() }).strict().refine(value => value.schedule === undefined || value.expectedNextRunAt !== undefined, { message: "Schedule changes require a previewed next occurrence." });
+const routinePreviewSchema = z.object({ schedule: routineScheduleSchema }).strict();
+const routineHistoryQuerySchema = z.object({
+  limit: z.string().regex(/^\d+$/u).transform(Number).pipe(z.number().int().min(1).max(100)).default("25"),
+  offset: z.string().regex(/^\d+$/u).transform(Number).pipe(z.number().int().min(0).max(1_000_000)).default("0"),
 }).strict();
 const taskAttemptActionSchema = revisionSchema.extend({
   expectedAttemptId: z.string().trim().min(1).max(1_024),
@@ -544,6 +571,9 @@ async function handleRequest(
     if (accountResponse !== null) return accountResponse;
     return await routeRequest(request, url, admin, provisionsRoot, accounts.worker);
   } catch (error) {
+    if (error instanceof RoutineServiceError) {
+      return jsonResponse(error.status, { code: error.code, message: error.message });
+    }
     if (error instanceof AdminRevisionConflictError) {
       return jsonResponse(409, {
         code: "revision_conflict",
@@ -1108,6 +1138,52 @@ async function routeRequest(
       announcementId: decodeURIComponent(announcementMatch[1]!),
       ...body,
     }));
+  }
+  // The authenticated gateway already selected this tenant's Registry. Never
+  // derive routine ownership or a different registry from request headers/body.
+  const routineActor = { kind: "operator" } as const;
+  if (path === "/api/admin/v1/routines/preview" && request.method === "POST") {
+    const { schedule } = routinePreviewSchema.parse(await requestBody(request));
+    return jsonResponse(200, admin.scheduledRoutines().preview(schedule));
+  }
+  if (path === "/api/admin/v1/routines/targets" && request.method === "GET") {
+    return jsonResponse(200, admin.scheduledRoutines().targets(routineActor, z.string().uuid().parse(url.searchParams.get("agentId"))));
+  }
+  if (path === "/api/admin/v1/routines" && request.method === "GET") {
+    return jsonResponse(200, admin.scheduledRoutines().list(routineActor));
+  }
+  if (path === "/api/admin/v1/routines" && request.method === "POST") {
+    const { expectedNextRunAt, ...input } = scheduledRoutineCreateSchema.parse(await requestBody(request));
+    return jsonResponse(201, admin.scheduledRoutines().create(routineActor, input, expectedNextRunAt));
+  }
+  const routineAction = path.match(/^\/api\/admin\/v1\/routines\/([^/]+)\/(enable|disable|remove|run-now)$/u);
+  if (routineAction !== null && request.method === "POST") {
+    const id = z.string().uuid().parse(decodeURIComponent(routineAction[1]!));
+    const { expectedRevision } = revisionSchema.parse(await requestBody(request));
+    const service = admin.scheduledRoutines();
+    if (routineAction[2] === "run-now") return jsonResponse(202, service.runNow(routineActor, id, expectedRevision));
+    if (routineAction[2] === "remove") return jsonResponse(200, service.remove(routineActor, id, expectedRevision));
+    return jsonResponse(200, service.setEnabled(routineActor, id, routineAction[2] === "enable", expectedRevision));
+  }
+  const routineJobs = path.match(/^\/api\/admin\/v1\/routines\/([^/]+)\/jobs$/u);
+  if (routineJobs !== null && request.method === "GET") {
+    const pagination = routineHistoryQuerySchema.parse(Object.fromEntries(Array.from(url.searchParams.keys(), key => {
+      const values = url.searchParams.getAll(key);
+      return [key, values.length === 1 ? values[0] : values];
+    })));
+    return jsonResponse(200, admin.scheduledRoutines().jobs(routineActor, z.string().uuid().parse(decodeURIComponent(routineJobs[1]!)), pagination));
+  }
+  const routineJob = path.match(/^\/api\/admin\/v1\/routine-jobs\/([^/]+)$/u);
+  if (routineJob !== null && request.method === "GET") {
+    return jsonResponse(200, admin.scheduledRoutines().job(routineActor, z.string().uuid().parse(decodeURIComponent(routineJob[1]!))));
+  }
+  const routineMatch = path.match(/^\/api\/admin\/v1\/routines\/([^/]+)$/u);
+  if (routineMatch !== null && request.method === "GET") {
+    return jsonResponse(200, admin.scheduledRoutines().get(routineActor, z.string().uuid().parse(decodeURIComponent(routineMatch[1]!))));
+  }
+  if (routineMatch !== null && request.method === "PATCH") {
+    const { expectedRevision, expectedNextRunAt, ...patch } = scheduledRoutinePatchSchema.parse(await requestBody(request));
+    return jsonResponse(200, admin.scheduledRoutines().update(routineActor, z.string().uuid().parse(decodeURIComponent(routineMatch[1]!)), expectedRevision, stripUndefined(patch), expectedNextRunAt));
   }
   if (path === "/api/admin/v1/robots" && request.method === "GET") {
     return jsonResponse(200, admin.robots().list());

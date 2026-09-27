@@ -6,6 +6,7 @@ import { join } from "node:path";
 
 import {
   PersistenceConflictError,
+  REGISTRY_SCHEMA_VERSION,
   Registry,
   RevisionConflictError,
 } from "../src/storage/registry.ts";
@@ -128,7 +129,7 @@ describe("registry", () => {
     const before = registryContinuityDigest(path);
     const upgraded = Registry.open(path);
     registries.push(upgraded);
-    expect(upgraded.schemaVersion()).toBe(43);
+    expect(upgraded.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
     expect(upgraded.listAgents()[0]?.thinkingEffort).toBeNull();
     expect(upgraded.getAgentRevision(upgraded.listAgents()[0]!.agentId, 1)?.thinkingEffort).toBeNull();
     expect(registryContinuityDigest(path)).toBe(before);
@@ -219,7 +220,7 @@ describe("registry", () => {
       reactionEmoji: "👀",
     });
     expect(registry.count("message_effects")).toBe(0);
-    expect(registry.schemaVersion()).toBe(43);
+    expect(registry.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
   });
 
   test("migrates a v22 message effect without losing its reaction state", () => {
@@ -256,7 +257,7 @@ describe("registry", () => {
 
     const registry = Registry.open(path);
     registries.push(registry);
-    expect(registry.schemaVersion()).toBe(43);
+    expect(registry.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
     expect(registry.getMessageEffect("inbox-v22")).toMatchObject({
       reactionState: "applied",
       reactionReceipt: "",
@@ -280,7 +281,7 @@ describe("registry", () => {
       modelId: "fixture:model",
       capabilityPacks: ["coding"],
     });
-    expect(registry.schemaVersion()).toBe(43);
+    expect(registry.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
     expect(created.codingExecutionMode).toBe("background");
     expect(registry.count("coding_task_message_schedule")).toBe(0);
     expect(
@@ -411,7 +412,7 @@ describe("registry", () => {
 
     const registry = Registry.open(path);
     registries.push(registry);
-    expect(registry.schemaVersion()).toBe(43);
+    expect(registry.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
     expect(registry.count("runtime_sessions")).toBe(2);
     expect(registry.getRuntimeSession("scope-1")).toMatchObject({
       createdInstructionRevision: 2,
@@ -455,7 +456,7 @@ describe("registry", () => {
 
     const registry = Registry.open(path);
     registries.push(registry);
-    expect(registry.schemaVersion()).toBe(43);
+    expect(registry.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
     expect(registry.getCodingTaskSchedule("legacy-task")?.status).toBe("completed");
     const raw = new Database(path, { strict: true });
     const scheduleSql = raw.query(
@@ -642,7 +643,7 @@ describe("registry", () => {
 
     const registry = Registry.open(path);
     registries.push(registry);
-    expect(registry.schemaVersion()).toBe(43);
+    expect(registry.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
     expect(registry.getAgent("00000000-0000-4000-8000-000000000027")).toMatchObject({
       knowloomKbs: ["kb_cuda"],
     });
@@ -717,7 +718,7 @@ describe("registry", () => {
 
     const registry = Registry.open(path);
     registries.push(registry);
-    expect(registry.schemaVersion()).toBe(43);
+    expect(registry.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
     expect(registry.getAgent("00000000-0000-4000-8000-000000000034")).toMatchObject({
       discloseKnowledgeSources: false,
       discloseCodePaths: false,

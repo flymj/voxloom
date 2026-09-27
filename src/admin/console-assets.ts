@@ -53,6 +53,7 @@ export const CONSOLE_HTML = `<!doctype html>
         <button type="button" class="nav-item" data-view="workspaces"><span>06</span>编程空间</button>
         <button type="button" class="nav-item" data-view="robots"><span>↗</span>群机器人</button>
         <button type="button" class="nav-item" data-view="announcements"><span>07</span>主动广播</button>
+        <button type="button" class="nav-item" data-view="routines"><span>定</span>定时任务</button>
         <button type="button" class="nav-item" data-view="tasks"><span>08</span>任务</button>
         <button type="button" class="nav-item" data-view="config"><span>09</span>配置</button>
         <button type="button" class="nav-item" data-view="accounts" hidden><span>10</span>帐号与邀请</button>
@@ -213,7 +214,7 @@ const toast = document.querySelector("#toast");
 const connectionState = document.querySelector("#connection-state");
 const crumbLabel = document.querySelector("#crumb-label");
 const liveRegion = document.querySelector("#live-region");
-const labels = { overview: "概览", agents: "Agents", channels: "渠道与会话", installations: "会话实例", knowledge: "知识", workspaces: "编程空间", announcements: "主动广播", robots: "群机器人", tasks: "任务", config: "配置", accounts: "帐号与邀请", provisions: "分发 Provisioning" };
+const labels = { overview: "概览", agents: "Agents", channels: "渠道与会话", installations: "会话实例", knowledge: "知识", workspaces: "编程空间", announcements: "主动广播", robots: "群机器人", routines: "定时任务", tasks: "任务", config: "配置", accounts: "帐号与邀请", provisions: "分发 Provisioning" };
 const nextActions = {
   create_agent: ["先创建一个可复用 Agent", "Agent 是能力和行为模板，之后可以绑定到多个独立会话。", "agents"],
   connect_channel: ["接入第一个渠道", "钉钉、飞书或本地工作台都可以接入；每个会话仍然独立。", "channels"],
@@ -221,7 +222,7 @@ const nextActions = {
   bind_installation: ["绑定一个会话实例", "为发现的会话选择 Agent 和可选的编程空间。", "channels"],
   review_health: ["检查当前运行状态", "配置已经具备，继续关注渠道健康、任务和通知。", "tasks"]
 };
-const state = { generation: 0, token: "", operator: false, user: null, authMode: "login", view: "overview", stale: false, busy: false, overview: null, agents: [], channels: [], discovered: [], installations: [], workspaces: [], announcements: [], announcementTargets: [], robots: [], robotsLoaded: false, robotsError: "", robotBindings: [], robotImpact: null, selectedRobotAgent: "", robotPanelEpoch: -1, selectedAnnouncementAgent: "", aggregateTasks: { total: 0, states: {} }, scopedTasks: null, taskDetail: null, selectedKnowledgeInstallation: "", selectedTaskInstallation: "", knowledge: null, pollDelay: 5000, pollTimer: null, settings: null, integrations: null, integrationsError: "", models: null, modelsError: "", knowloomStatus: null, knowloomKbs: null, knowloomError: "", qcaCatalog: null, qcaCatalogError: "", provisions: null, provisionsError: "" };
+const state = { generation: 0, token: "", operator: false, user: null, authMode: "login", view: "overview", stale: false, busy: false, overview: null, agents: [], channels: [], discovered: [], installations: [], workspaces: [], announcements: [], announcementTargets: [], routines: [], routinesLoaded: false, routinesError: "", routineShowDeleted: false, routineTargets: [], routinePreview: null, routineEditor: null, routineJobs: [], routineHistory: null, routineJobDetail: null, routineLatest: {}, routineDestinations: {}, routineLoadEpoch: 0, robots: [], robotsLoaded: false, robotsError: "", robotBindings: [], robotImpact: null, selectedRobotAgent: "", robotPanelEpoch: -1, selectedAnnouncementAgent: "", aggregateTasks: { total: 0, states: {} }, scopedTasks: null, taskDetail: null, selectedKnowledgeInstallation: "", selectedTaskInstallation: "", knowledge: null, pollDelay: 5000, pollTimer: null, settings: null, integrations: null, integrationsError: "", models: null, modelsError: "", knowloomStatus: null, knowloomKbs: null, knowloomError: "", qcaCatalog: null, qcaCatalogError: "", provisions: null, provisionsError: "" };
 function esc(value) { return String(value == null ? "" : value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;"); }
 function shortId(value) { const text = String(value || ""); return text.length > 16 ? text.slice(0, 8) + "…" + text.slice(-5) : text; }
 function newCommandId() { if (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function") return globalThis.crypto.randomUUID(); return "console:" + Date.now() + ":" + Math.random().toString(16).slice(2); }
@@ -281,7 +282,7 @@ function setConnection(live, message) { state.stale = !live; connectionState.cla
 let toastTimer = null;
 function notify(message, error) { clearTimeout(toastTimer); toast.hidden = false; toast.className = "toast" + (error ? " is-error" : ""); toast.textContent = message; liveRegion.textContent = message; toastTimer = setTimeout(function() { toast.hidden = true; }, 4200); }
 let editorEpoch = 0;
-function clearEditor() { editorEpoch += 1; state.robotPanelEpoch = -1; dialogBody.querySelectorAll("input, textarea").forEach(function(input) { input.value = ""; input.defaultValue = ""; }); dialogBody.replaceChildren(); }
+function clearEditor() { editorEpoch += 1; state.routineEditor = null; state.routinePreview = null; state.routineTargets = []; state.routineJobs = []; state.routineHistory = null; state.routineJobDetail = null; state.robotPanelEpoch = -1; dialogBody.querySelectorAll("input, textarea").forEach(function(input) { input.value = ""; input.defaultValue = ""; }); dialogBody.replaceChildren(); }
 function closeDialog() { clearEditor(); if (dialog.open) dialog.close(); }
 function setBusy(value) { state.busy = value; document.querySelectorAll("button[data-mutation]").forEach(function(button) { button.disabled = value || state.stale; }); }
 async function loadBase() {
@@ -320,6 +321,7 @@ async function refresh(includeDetail) {
     if (state.view === "tasks") { await loadTasks(); guard(generation); }
     if (state.view === "announcements") { await loadAnnouncementTargets(); guard(generation); }
     if (state.view === "robots") { await loadRobots(); guard(generation); }
+    if (state.view === "routines") { await loadRoutines(); guard(generation); }
     if (state.view === "provisions") { await ensureProvisions(true); guard(generation); }
     if (includeDetail && state.taskDetail && state.taskDetail.task) { const detail = await api("/tasks/" + encodeURIComponent(state.taskDetail.task.taskId)); guard(generation); state.taskDetail = detail; }
     setConnection(true, "本地连接正常"); state.pollDelay = 5000; render();
@@ -335,7 +337,7 @@ function render() {
   if ((state.view === "accounts" || state.view === "provisions") && !state.operator) state.view = "overview";
   renderIdentity();
   crumbLabel.textContent = labels[state.view]; document.querySelectorAll(".nav-item").forEach(function(item) { item.classList.toggle("is-active", item.dataset.view === state.view); });
-  const renderer = ({ overview: renderOverview, agents: renderAgents, channels: renderChannels, installations: renderInstallations, knowledge: renderKnowledge, workspaces: renderWorkspaces, announcements: renderAnnouncements, robots: renderRobots, tasks: renderTasks, config: renderConfig, accounts: renderAccounts, provisions: renderProvisions })[state.view];
+  const renderer = ({ overview: renderOverview, agents: renderAgents, channels: renderChannels, installations: renderInstallations, knowledge: renderKnowledge, workspaces: renderWorkspaces, announcements: renderAnnouncements, robots: renderRobots, routines: renderRoutines, tasks: renderTasks, config: renderConfig, accounts: renderAccounts, provisions: renderProvisions })[state.view];
   content.innerHTML = (state.stale ? '<div class="error-banner" role="alert">当前显示的是上次成功读取的状态。连接恢复前，修改操作已停用。</div>' : "") + renderer(); content.setAttribute("aria-busy", "false"); setConnection(!state.stale, state.stale ? "连接中断 · 保留上次数据" : "本地连接正常");
 }
 function renderFatal(error) { content.setAttribute("aria-busy", "false"); content.innerHTML = head("LOCAL CONSOLE", "无法连接", "本地服务", "请使用 voxloom console 启动时显示的完整链接重新打开。", "") + '<div class="error-banner" role="alert">' + esc(error.message || error) + '</div>'; }
@@ -384,6 +386,7 @@ function clearSession() {
   ["overview", "scopedTasks", "taskDetail", "knowledge", "settings", "integrations", "models", "knowloomStatus", "knowloomKbs", "qcaCatalog", "provisions"].forEach(function(key) { state[key] = null; });
   ["selectedAnnouncementAgent", "selectedKnowledgeInstallation", "selectedTaskInstallation", "modelsError", "integrationsError", "knowloomError", "qcaCatalogError", "provisionsError"].forEach(function(key) { state[key] = ""; });
   state.agentSkillCatalog = {};
+  state.routines = []; state.routinesLoaded = false; state.routinesError = ""; state.routineShowDeleted = false; state.routineLatest = {}; state.routineDestinations = {}; state.routineLoadEpoch += 1;
   state.robots = []; state.robotsLoaded = false; state.robotsError = ""; state.robotBindings = []; state.robotImpact = null; state.selectedRobotAgent = ""; state.robotPanelEpoch = -1;
   state.aggregateTasks = { total: 0, states: {} };
   accountState.users = null; accountState.invitations = []; accountState.error = "";
@@ -610,7 +613,7 @@ function field(name, label, value, options) {
   options = options || {}; const wide = options.wide ? " is-wide" : ""; const required = options.required === false ? "" : " required"; const hint = options.hint ? '<small>' + esc(options.hint) + '</small>' : "";
   if (options.type === "textarea") return '<label class="field' + wide + '"><span>' + esc(label) + '</span><textarea name="' + esc(name) + '"' + required + ' maxlength="' + (options.max || 64000) + '">' + esc(value || "") + '</textarea>' + hint + '</label>';
   if (options.type === "select") return '<label class="field' + wide + '"><span>' + esc(label) + '</span><select name="' + esc(name) + '"' + required + '>' + options.choices + '</select>' + hint + '</label>';
-  return '<label class="field' + wide + '"><span>' + esc(label) + '</span><input type="' + esc(options.type || "text") + '" name="' + esc(name) + '" value="' + esc(value || "") + '"' + required + (options.min ? ' min="' + options.min + '"' : "") + (options.max ? ' max="' + options.max + '"' : "") + (options.autocomplete ? ' autocomplete="' + esc(options.autocomplete) + '"' : "") + (options.placeholder ? ' placeholder="' + esc(options.placeholder) + '"' : "") + (options.pattern ? ' pattern="' + esc(options.pattern) + '"' : "") + (options.maxLength ? ' maxlength="' + options.maxLength + '"' : "") + '>' + hint + '</label>';
+  return '<label class="field' + wide + '"><span>' + esc(label) + '</span><input type="' + esc(options.type || "text") + '" name="' + esc(name) + '" value="' + esc(value || "") + '"' + required + (options.min ? ' min="' + options.min + '"' : "") + (options.max ? ' max="' + options.max + '"' : "") + (options.step !== undefined ? ' step="' + esc(options.step) + '"' : "") + (options.autocomplete ? ' autocomplete="' + esc(options.autocomplete) + '"' : "") + (options.placeholder ? ' placeholder="' + esc(options.placeholder) + '"' : "") + (options.pattern ? ' pattern="' + esc(options.pattern) + '"' : "") + (options.maxLength ? ' maxlength="' + options.maxLength + '"' : "") + '>' + hint + '</label>';
 }
 function choices(items, selected, placeholder) { return (placeholder ? '<option value="">' + esc(placeholder) + '</option>' : "") + items.map(function(item) { return '<option value="' + esc(item.value) + '" ' + (String(item.value) === String(selected == null ? "" : selected) ? "selected" : "") + '>' + esc(item.label) + '</option>'; }).join(""); }
 function repositoryBindingFields(item) {
@@ -809,6 +812,204 @@ function validatePzoneConnection(values) {
   try { url = new URL(address); } catch { throw new Error("请填写完整的 PZone 网关地址，例如 http://127.0.0.1:8140。"); }
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || /^https?:\\/\\/[^/?#]*@/i.test(address) || address.includes("?") || address.includes("#")) throw new Error("PZone 网关地址必须使用 HTTP(S)，且不能包含账号、密码、查询参数或 token。");
   if (!/^[a-z0-9_]{2,20}$/.test(String(values.get("robotCode") || "").trim())) throw new Error("Bot Handle 请填写 2–20 位小写字母、数字或下划线，不带 @。");
+}
+// Scheduled runs are read-only Agent executions; preview never schedules a job.
+function routineTime(value, timezone) {
+  if (value == null) return "无后续执行";
+  try { return new Intl.DateTimeFormat("zh-CN", { timeZone: timezone || "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" }).format(new Date(value)) + " · " + (timezone || "Asia/Shanghai"); }
+  catch (error) { return "时间不可用，请重新预览"; }
+}
+function routineLocal(value, timezone) {
+  if (!value) return "";
+  const parts = new Intl.DateTimeFormat("en-CA", { timeZone: timezone || "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(new Date(value));
+  const part = function(type) { return parts.find(function(p) { return p.type === type; }).value; };
+  return part("year") + "-" + part("month") + "-" + part("day") + "T" + part("hour") + ":" + part("minute");
+}
+function routineTargetId(delivery) { return !delivery || delivery.kind === "none" ? "" : delivery.kind === "robot" ? "robot:" + delivery.robotId : "installation:" + delivery.installationId; }
+function routineDeliveryLabel(status) { return ({ queued: "排队中（尚未送达）", pending: "等待投递", delivering: "投递中（尚未确认送达）", delivered: "已送达", dead_letter: "投递失败 / 需核对", failed: "投递失败", none: "不投递（旧任务）", unknown: "尚无投递确认；若曾尝试发送则可能已送达，请核对记录，不会自动重试", outcome_unknown: "结果未知，可能已送达；请核对消息，不会自动重试" })[status] || "投递状态未知，请核对记录"; }
+async function loadRoutines() {
+  const generation = state.generation, load = ++state.routineLoadEpoch;
+  try {
+    const items = await api("/routines"); guard(generation); if (load !== state.routineLoadEpoch) return;
+    const latest = {}, destinations = {};
+    await Promise.all(items.map(async function(item) { try { const jobs = await api("/routines/" + encodeURIComponent(item.routineId) + "/jobs?limit=1&offset=0"); latest[item.routineId] = jobs[0] || null; } catch (error) { guard(generation); latest[item.routineId] = { readError: true }; } }));
+    await Promise.all(Array.from(new Set(items.map(function(item) { return item.agentId; }))).map(async function(id) { try { destinations[id] = await api("/routines/targets?agentId=" + encodeURIComponent(id)); } catch (error) { guard(generation); destinations[id] = []; } }));
+    guard(generation); if (load !== state.routineLoadEpoch) return;
+    state.routines = items; state.routinesLoaded = true; state.routinesError = ""; state.routineLatest = latest; state.routineDestinations = destinations;
+  } catch (error) { guard(generation); if (load === state.routineLoadEpoch) state.routinesError = "定时任务读取失败，请重新读取。"; }
+}
+function renderRoutines() {
+  const intro = head("SCHEDULED AGENT RUNS", "定时", "任务", "按计划只读运行 Agent，生成实际结果后投递。与编程任务独立；同一计划不会重叠执行，错过的时段不会集中补跑。", robotButton("routines-refresh", "重新读取") + '<button type="button" class="quiet-button small-button" data-action="routines-show-deleted" aria-pressed="' + String(state.routineShowDeleted) + '">' + (state.routineShowDeleted ? '隐藏已删除' : '显示已删除 / 历史') + '</button>' + robotButton("routine-create", "创建定时任务", "", true));
+  if (state.routinesError) return intro + '<div class="error-banner" role="alert">' + esc(state.routinesError) + '</div>';
+  if (!state.routinesLoaded) return intro + '<p role="status">正在读取定时任务…</p>';
+  const items = state.routines.filter(function(item) { return state.routineShowDeleted || item.status !== "deleted"; });
+  if (!items.length) return intro + empty("还没有定时任务", "选择一个问答 Agent、执行时间和结果目标，预览后明确保存。", "routine-create", "创建定时任务");
+  return intro + '<div class="object-list">' + items.map(function(item) {
+    const agent = byAgent(item.agentId), targetId = routineTargetId(item.delivery), target = (state.routineDestinations[item.agentId] || []).find(function(t) { return t.targetId === targetId; }), latest = state.routineLatest[item.routineId];
+    const owner = item.owner && item.owner.kind === "conversation" ? (item.owner.senderDisplayName || item.owner.senderId) + " · 原会话" : "本租户控制台";
+    const label = item.status === "deleted" ? "已删除（历史保留）" : item.status === "finished" ? "已结束" : item.status === "paused" ? "已暂停" : "已启用";
+    const actions = robotButton("routine-history", "历史 / 完整结果", item.routineId) + (item.status === "deleted" ? "" : robotButton("routine-edit", "编辑", item.routineId, true) + (item.status === "finished" ? "" : robotButton("routine-toggle", item.enabled ? "暂停" : "恢复", item.routineId, true)) + robotButton("routine-run-now", "立即执行", item.routineId, true) + robotButton("routine-remove", "删除", item.routineId, true));
+    return '<article class="object-card"><div class="object-title"><h3>' + esc(item.displayName) + '</h3><p>Agent：' + esc(agent ? agent.displayName : item.agentId) + '</p><p>创建者：' + esc(owner) + '</p><span class="chip">' + esc(label) + '</span></div><div class="object-meta"><p>' + esc(item.scheduleLabel) + ' · ' + esc(item.schedule.timezone) + '</p><p>下次：' + esc(routineTime(item.nextRunAt, item.schedule.timezone)) + '</p><p>结果目标：' + esc(target ? target.displayName : targetId || "不投递（旧任务）") + '</p><p>最近结果：' + esc(latest ? latest.readError ? "历史读取失败，请重新读取" : statusLabel(latest.status) + " · 投递：" + routineDeliveryLabel(latest.deliveryStatus) : "尚无执行记录") + '</p></div><div class="card-actions">' + actions + '</div></article>';
+  }).join("") + '</div>';
+}
+function routineFormCurrent(form) { return Boolean(form && state.routineEditor && dialog.open && form === document.querySelector("#editor-form") && form.isConnected !== false && Number(form.dataset.generation) === state.generation && Number(form.dataset.editorEpoch) === editorEpoch); }
+function routineDraft(form) {
+  const data = new FormData(form), result = {};
+  ["displayName", "agentId", "message", "scheduleKind", "timezone", "at", "everyMinutes", "startAt", "time", "targetId"].forEach(function(key) { result[key] = String(data.get(key) || ""); });
+  result.daysOfWeek = data.getAll("daysOfWeek").map(Number); return result;
+}
+function routineSchedule(draft) {
+  const result = { kind: draft.scheduleKind, timezone: draft.timezone };
+  if (result.kind === "once") result.at = draft.at;
+  else if (result.kind === "interval") { result.everySeconds = Number(draft.everyMinutes) * 60; if (draft.startAt) result.startAt = draft.startAt; }
+  else { result.time = draft.time; if (result.kind === "weekly") result.daysOfWeek = draft.daysOfWeek; }
+  return result;
+}
+function routineFingerprint(form) { return JSON.stringify(routineSchedule(routineDraft(form))); }
+function routineTimeUnchanged(form) { const ctx = state.routineEditor; return Boolean(ctx && ctx.id && ctx.originalSchedule && ctx.originalFingerprint === routineFingerprint(form)); }
+function routinePreviewValid(form) { return Boolean(state.routinePreview && Number.isFinite(state.routinePreview.nextRunAt) && state.routinePreview.fingerprint === routineFingerprint(form)); }
+function syncRoutineSave() {
+  const form = document.querySelector("#editor-form"); if (!routineFormCurrent(form)) return;
+  const ctx = state.routineEditor, draft = routineDraft(form), selected = state.routineTargets.find(function(t) { return t.targetId === draft.targetId; });
+  document.querySelector("#routine-save").disabled = state.busy || state.stale || !ctx.targetsLoaded || ctx.agentId !== draft.agentId || !selected || (!routineTimeUnchanged(form) && !routinePreviewValid(form));
+  const preview = state.routinePreview;
+  document.querySelector("#routine-preview-result").innerHTML = routineTimeUnchanged(form) ? '<p>时间未修改：仅保存任务内容和目标，无需重新预览；保留原始执行时间精度。</p><p>下次（已读取状态）：' + esc(routineTime(ctx.originalNextRunAt, ctx.originalSchedule.timezone)) + '</p><p>结果目标：' + esc(selected ? selected.displayName : "请选择结果目标") + '</p>' : preview && routinePreviewValid(form) ? '<strong>' + esc(preview.description) + '</strong><p>下次：' + esc(routineTime(preview.nextRunAt, preview.schedule.timezone)) + '</p><p>结果目标：' + esc(selected ? selected.displayName : "请选择结果目标") + '</p>' : '<p>请先预览时间；以服务端时区校验和下次执行时间为准。</p>';
+}
+function routineAgents() { return state.agents.filter(function(agent) { return agent.enabled && agent.kind === "local" && (agent.capabilityPacks || []).includes("assistant"); }); }
+function renderRoutineForm(draft) {
+  const ctx = state.routineEditor; if (!ctx) return;
+  const eligible = routineAgents();
+  let fields = field("displayName", "任务名称", draft.displayName, { maxLength: 120 }) + field("agentId", "执行 Agent", draft.agentId, { type: "select", choices: choices(eligible.map(function(agent) { return { value: agent.agentId, label: agent.displayName }; }), draft.agentId, "请选择本地问答 Agent") }) + field("message", "只读任务要求", draft.message, { type: "textarea", max: 4000, wide: true }) + field("scheduleKind", "执行计划", draft.scheduleKind, { type: "select", choices: choices([{ value: "once", label: "仅一次" }, { value: "interval", label: "固定间隔" }, { value: "daily", label: "每天" }, { value: "weekly", label: "每周 / 工作日" }], draft.scheduleKind) }) + field("timezone", "时区（IANA）", draft.timezone, { maxLength: 100, hint: "默认 Asia/Shanghai；修改后请重新预览。" });
+  if (draft.scheduleKind === "once") fields += field("at", "执行日期和时间", draft.at, { type: "datetime-local" });
+  else if (draft.scheduleKind === "interval") fields += field("everyMinutes", "间隔（分钟）", draft.everyMinutes || 60, { type: "number", min: ctx.originalSchedule && ctx.originalSchedule.kind === "interval" ? Math.min(1, ctx.originalSchedule.everySeconds / 60) : 1, max: 525600, step: "any" }) + field("startAt", "首次执行时间（可选）", draft.startAt, { type: "datetime-local", required: false, hint: "留空：预览时从当前时间加一个间隔开始；保存沿用预览时间。" });
+  else fields += field("time", "执行时间", draft.time || "09:30", { type: "time" });
+  if (draft.scheduleKind === "weekly") fields += '<div class="field is-wide"><span>每周执行日</span><div class="check-row">' + ["周日", "周一", "周二", "周三", "周四", "周五", "周六"].map(function(label, day) { return '<label class="chip-toggle"><input type="checkbox" name="daysOfWeek" value="' + day + '"' + (draft.daysOfWeek.includes(day) ? ' checked' : '') + '>' + label + '</label>'; }).join("") + '</div></div>';
+  fields += field("targetId", "结果投递目标", draft.targetId, { type: "select", wide: true, choices: choices(state.routineTargets.map(function(target) { return { value: target.targetId, label: (target.kind === "robot" ? "群机器人 · " : "绑定会话 · ") + target.displayName }; }), draft.targetId, "请选择结果目标（不默认选择）"), hint: ctx.targetsError || (!draft.agentId ? "先选择 Agent，再读取其原会话 / 已绑定会话或群机器人。" : ctx.targetsLoaded ? state.routineTargets.length ? "仅列出该 Agent 当前可用目标。" : "暂无可用目标，请先绑定会话或群机器人。" : "正在读取目标…") });
+  fields += '<div class="form-note">运行实际 Agent 生成完整结果，不是固定文本提醒。只读执行：不允许无人值守代码写入，不允许递归创建未来任务。同一计划不重叠执行，错过的时段不集中补跑。保存即明确批准此计划；预览不会创建或执行任务。</div><div class="field is-wide">' + robotButton("routine-targets-refresh", "重新读取目标") + robotButton("routine-preview", "预览下次执行") + '<div id="routine-preview-result" role="status"></div></div>';
+  dialogBody.innerHTML = formShell("routine", fields, ctx.revision).replace('<form ', '<form data-editor-epoch="' + editorEpoch + '" data-object-id="' + esc(ctx.id) + '" ').replace('<button type="submit" class="primary-button" data-mutation>', '<button id="routine-save" type="submit" class="primary-button" disabled>');
+  syncRoutineSave();
+}
+function openRoutineForm(item) {
+  if (item && item.status === "deleted") return openResultDialog("RUN HISTORY", "已删除计划", '<p>此计划已删除，不能再编辑；执行历史仍然保留。</p>' + robotButton("routine-history", "查看历史 / 完整结果", item.routineId));
+  clearEditor(); item = item || {}; const schedule = item.schedule || { kind: "daily", time: "09:30", timezone: "Asia/Shanghai" };
+  state.routineEditor = { id: item.routineId || "", revision: item.revision, agentId: item.agentId || "", originalSchedule: item.schedule || null, targetsLoaded: false, targetsError: "", targetsEpoch: 0, previewEpoch: 0 };
+  dialogTitle.textContent = item.routineId ? "编辑定时任务" : "创建定时任务"; dialogKicker.textContent = "SCHEDULED AGENT RUN";
+  if (!dialog.open) dialog.showModal();
+  renderRoutineForm({ displayName: item.displayName || "", agentId: item.agentId || "", message: item.message || "", scheduleKind: schedule.kind, timezone: schedule.timezone, at: routineLocal(schedule.at, schedule.timezone), everyMinutes: schedule.everySeconds ? schedule.everySeconds / 60 : 60, startAt: routineLocal(schedule.startAt, schedule.timezone), time: schedule.time || "09:30", daysOfWeek: schedule.daysOfWeek || [], targetId: routineTargetId(item.delivery) });
+  state.routineEditor.originalNextRunAt = item.nextRunAt;
+  state.routineEditor.originalFingerprint = routineFingerprint(document.querySelector("#editor-form"));
+  if (item.agentId) return loadRoutineTargets(document.querySelector("#editor-form"), routineTargetId(item.delivery));
+}
+async function loadRoutineTargets(form, retainTarget) {
+  if (!routineFormCurrent(form) || state.busy) return;
+  const generation = state.generation, epoch = editorEpoch, ctx = state.routineEditor, request = ++ctx.targetsEpoch, draft = routineDraft(form);
+  ctx.agentId = draft.agentId; ctx.targetsLoaded = false; ctx.targetsError = ""; state.routineTargets = []; if (!retainTarget) draft.targetId = "";
+  const desiredTarget = typeof retainTarget === "string" ? retainTarget : draft.targetId; renderRoutineForm(draft);
+  if (!draft.agentId) return;
+  try {
+    const targets = await api("/routines/targets?agentId=" + encodeURIComponent(draft.agentId)); guard(generation);
+    if (epoch !== editorEpoch || ctx !== state.routineEditor || request !== ctx.targetsEpoch) return;
+    const current = routineDraft(document.querySelector("#editor-form")); state.routineTargets = targets; ctx.targetsLoaded = true;
+    current.targetId = retainTarget && targets.some(function(t) { return t.targetId === desiredTarget; }) ? desiredTarget : ""; renderRoutineForm(current);
+  } catch (error) { guard(generation); if (epoch !== editorEpoch || ctx !== state.routineEditor || request !== ctx.targetsEpoch) return; ctx.targetsError = "目标读取失败，请重新读取。"; renderRoutineForm(routineDraft(document.querySelector("#editor-form"))); }
+}
+async function previewRoutine(form) {
+  if (!routineFormCurrent(form) || state.busy) return;
+  const generation = state.generation, epoch = editorEpoch, ctx = state.routineEditor, request = ++ctx.previewEpoch, fingerprint = routineFingerprint(form);
+  // Retain seconds/milliseconds when only metadata changed in a minute-based editor.
+  const schedule = ctx.originalSchedule && ctx.originalFingerprint === fingerprint ? ctx.originalSchedule : routineSchedule(routineDraft(form));
+  state.routinePreview = null; syncRoutineSave(); document.querySelector("#routine-preview-result").innerHTML = '<p role="status">正在校验时间…</p>';
+  try {
+    const preview = await api("/routines/preview", { method: "POST", body: { schedule: schedule } }); guard(generation);
+    const current = document.querySelector("#editor-form"); if (epoch !== editorEpoch || ctx !== state.routineEditor || request !== ctx.previewEpoch || !routineFormCurrent(current) || fingerprint !== routineFingerprint(current)) return;
+    state.routinePreview = { ...preview, fingerprint: fingerprint }; syncRoutineSave();
+  } catch (error) { guard(generation); if (epoch !== editorEpoch || ctx !== state.routineEditor || request !== ctx.previewEpoch) return; document.querySelector("#routine-preview-result").innerHTML = '<p role="alert">时间预览失败：' + esc(error.status === 400 ? error.message : "服务暂不可用，请重新预览") + '</p>'; }
+}
+function routineChanged(event) {
+  const form = event.target.closest("form"); if (!routineFormCurrent(form) || state.busy) return;
+  if (["scheduleKind", "timezone", "at", "everyMinutes", "startAt", "time", "daysOfWeek"].includes(event.target.name)) { state.routinePreview = null; state.routineEditor.previewEpoch += 1; }
+  if (event.target.name === "agentId") return loadRoutineTargets(form, false);
+  if (event.target.name === "scheduleKind") renderRoutineForm(routineDraft(form)); else syncRoutineSave();
+}
+async function routineWrite(path, method, body, generation, epoch, success) {
+  guard(generation); if (epoch !== editorEpoch || state.busy || state.stale || (!state.user && !state.operator)) return;
+  setBusy(true); syncRoutineSave();
+  try {
+    await api(path, { method: method, body: body }); guard(generation); if (epoch !== editorEpoch) return;
+    closeDialog(); const closed = editorEpoch; await loadRoutines(); guard(generation); if (closed !== editorEpoch) return;
+    render(); notify(success + (state.routinesError ? "；列表读取失败，请重新读取，不要重复提交。" : ""), Boolean(state.routinesError));
+  } catch (error) {
+    guard(generation); if (epoch !== editorEpoch) return;
+    closeDialog(); const closed = editorEpoch; state.routines = []; state.routinesLoaded = false; state.routineLatest = {}; state.routineDestinations = {};
+    await loadRoutines(); guard(generation); if (closed !== editorEpoch) return; render();
+    notify(error.code === "preview_expired" ? "时间预览已过期，未保存计划；请重新打开并重新预览后明确保存，不会自动改到下一次执行。" : error.status === 409 ? "计划或执行状态已变化，请重新打开并核对最新设置；没有自动重试。" : "操作结果未确认，请重新读取历史和计划状态后再操作；不会自动重试。", true);
+  } finally { if (generation === state.generation) { setBusy(false); syncRoutineSave(); } }
+}
+async function submitRoutineForm(form) {
+  if (!routineFormCurrent(form) || state.busy || state.stale || form.dataset.submitted === "yes") return;
+  const generation = state.generation, epoch = editorEpoch, ctx = state.routineEditor, draft = routineDraft(form), target = state.routineTargets.find(function(t) { return t.targetId === draft.targetId; });
+  if (!ctx.targetsLoaded || ctx.agentId !== draft.agentId || !target || (!routineTimeUnchanged(form) && !routinePreviewValid(form)) || !draft.displayName.trim() || !draft.message.trim() || draft.message.length > 4000 || !routineAgents().some(function(agent) { return agent.agentId === draft.agentId; })) { notify("请检查任务内容、结果目标，并重新预览时间后保存。", true); return; }
+  const unchangedTime = routineTimeUnchanged(form);
+  const body = { displayName: draft.displayName.trim(), agentId: draft.agentId, message: draft.message.trim(), delivery: target.kind === "robot" ? { kind: "robot", robotId: target.robotId } : { kind: "conversation", installationId: target.installationId } };
+  if (!unchangedTime) { body.schedule = state.routinePreview.schedule; body.expectedNextRunAt = state.routinePreview.nextRunAt; }
+  if (ctx.id) body.expectedRevision = Number(form.dataset.revision);
+  form.dataset.submitted = "yes";
+  return routineWrite("/routines" + (ctx.id ? "/" + encodeURIComponent(ctx.id) : ""), ctx.id ? "PATCH" : "POST", body, generation, epoch, unchangedTime ? "设置已保存；原计划时间和执行状态保持不变。" : "计划已保存；将在预览时间只读执行，结果生成后投递。");
+}
+function routineRecordLink(id) { return id ? '<p>投递记录：' + robotButton("routine-delivery", "主动广播 / " + id, id) + '</p>' : ""; }
+function routineHistoryNavigation(id, offset, hasOlder) { return '<div class="form-actions"><span>第 ' + (Math.floor(offset / 25) + 1) + ' 页 · 每页最多 25 条</span>' + (offset > 0 ? robotButton("routine-history-newer", "较新记录", id) : "") + (hasOlder && offset < 1000000 ? robotButton("routine-history-older", "较早记录", id) : "") + '</div>'; }
+async function routineRead(action, id, offset) {
+  offset = offset || 0;
+  const generation = state.generation;
+  openResultDialog("SCHEDULED AGENT RUN", "正在读取", '<p role="status">正在读取最新记录…</p>'); const epoch = editorEpoch;
+  try {
+    const result = await api(action === "routine-delivery" ? "/announcements/" + encodeURIComponent(id) : action === "routine-job" ? "/routine-jobs/" + encodeURIComponent(id) : "/routines/" + encodeURIComponent(id) + (action === "routine-history" ? "/jobs?limit=25&offset=" + offset : "")); guard(generation); if (epoch !== editorEpoch) return;
+    if (action === "routine-delivery") {
+      openResultDialog("DELIVERY RECORD", "投递记录 · " + id, '<p>投递：' + esc(routineDeliveryLabel(result.status)) + '</p>' + (result.targets || []).map(function(target) { return '<p>' + esc(target.displayName) + '：' + esc(robotDeliveryUnknown(target) ? routineDeliveryLabel("outcome_unknown") : routineDeliveryLabel(target.status)) + '</p><p>' + esc(robotDetail(target.lastError || "")) + '</p>'; }).join("") + '<pre class="code-block"><code>' + esc(result.body || "") + '</code></pre>'); return;
+    }
+    if (action === "routine-edit") return openRoutineForm(result);
+    if (action === "routine-history") {
+      const plan = state.routines.find(function(item) { return item.routineId === id; });
+      const rows = result.map(function(job) { return '<article class="detail-block"><h3>' + esc(routineTime(job.scheduledFor, plan && plan.schedule.timezone)) + '</h3><p>执行：' + esc(statusLabel(job.status)) + '</p><p>开始：' + esc(when(job.startedAt)) + ' · 完成：' + esc(when(job.completedAt)) + '</p><p>' + esc(job.errorText || "") + (job.errorTextTruncated ? '（错误摘要已截断，请查看完整结果）' : '') + '</p><p>投递：' + esc(routineDeliveryLabel(job.deliveryStatus)) + '</p>' + routineRecordLink(job.deliveryAnnouncementId) + robotButton("routine-job", "查看完整结果", job.jobId) + '</article>'; }).join("");
+      const hasOlder = result.length === 25;
+      openResultDialog("RUN HISTORY", (plan ? plan.displayName + (plan.status === "deleted" ? "（已删除）" : "") : "已删除计划") + " · 执行历史", (rows || (offset ? '<p>本页没有更多执行记录，可返回较新记录。</p>' : '<p>尚无执行记录。</p>')) + routineHistoryNavigation(id, offset, hasOlder) + (plan && plan.status !== "deleted" ? robotButton("routine-run-now", "重新执行（重新生成并投递）", id, true) : "")); state.routineJobs = result;
+      state.routineHistory = { routineId: id, offset: offset, hasOlder: hasOlder, epoch: editorEpoch };
+    } else {
+      const job = result.job, delivery = result.delivery;
+      openResultDialog("FULL RUN RESULT", "执行结果", '<p>执行：' + esc(statusLabel(job.status)) + '</p><p>' + esc(job.errorText || "") + '</p><p>投递：' + esc(delivery ? routineDeliveryLabel(delivery.status) : "尚无投递记录") + '</p><p>' + esc(delivery && delivery.error || "") + '</p>' + routineRecordLink(delivery && delivery.announcementId) + '<pre class="code-block"><code>' + esc(job.resultText || "尚无结果") + '</code></pre>'); state.routineJobDetail = result;
+    }
+  } catch (error) {
+    guard(generation); if (epoch !== editorEpoch) return;
+    const history = action === "routine-history";
+    openResultDialog("SCHEDULED AGENT RUN", "读取失败", '<p role="alert">无法读取记录，请重新读取。</p>' + robotButton(history ? "routine-history-retry" : action, "重新读取", id) + (history ? routineHistoryNavigation(id, offset, false) : ""));
+    if (history) state.routineHistory = { routineId: id, offset: offset, hasOlder: false, epoch: editorEpoch };
+  }
+}
+async function routineAction(action, id) {
+  const generation = state.generation, epoch = editorEpoch;
+  if (action === "routines-refresh") { await loadRoutines(); guard(generation); render(); return; }
+  if (action === "routines-show-deleted") { state.routineShowDeleted = !state.routineShowDeleted; render(); return; }
+  if (["routine-history", "routine-job", "routine-delivery"].includes(action)) return routineRead(action, id);
+  if (["routine-history-older", "routine-history-newer", "routine-history-retry"].includes(action)) {
+    const page = state.routineHistory; if (!page || !dialog.open || page.epoch !== editorEpoch || page.routineId !== id) return;
+    if (action === "routine-history-older" && (!page.hasOlder || page.offset >= 1000000)) return;
+    if (action === "routine-history-newer" && page.offset === 0) return;
+    return routineRead("routine-history", id, page.offset + (action === "routine-history-older" ? 25 : action === "routine-history-newer" ? -25 : 0));
+  }
+  if (state.busy || state.stale) return;
+  if (action === "routine-create") return openRoutineForm(null);
+  if (action === "routine-edit") return routineRead(action, id);
+  if (action === "routine-preview") return previewRoutine(document.querySelector("#editor-form"));
+  if (action === "routine-targets-refresh") return loadRoutineTargets(document.querySelector("#editor-form"), false);
+  const item = state.routines.find(function(item) { return item.routineId === id; }); if (!item || state.routinesError || item.status === "deleted") return;
+  let command, message;
+  if (action === "routine-toggle" && item.status !== "finished") { command = item.enabled ? "disable" : "enable"; message = "确认" + (item.enabled ? "暂停" : "恢复") + "此定时任务？仅影响此计划。"; }
+  if (action === "routine-remove") { command = "remove"; message = "确认删除“" + item.displayName + "”的计划？停止后续调度，执行历史仍然保留。"; }
+  if (action === "routine-run-now") { command = "run-now"; message = "确认立即只读运行“" + item.displayName + "”？将重新生成结果并投递到已选目标；不要用此操作盲目重试未知投递，请先核对历史。同一计划不会重叠运行。"; }
+  const body = { expectedRevision: item.revision }, path = "/routines/" + encodeURIComponent(id) + "/" + command;
+  if (!command || !window.confirm(message)) return;
+  guard(generation); if (epoch !== editorEpoch) return;
+  return routineWrite(path, "POST", body, generation, epoch, command === "run-now" ? "已请求排队执行；结果尚未生成或送达，请查看历史。" : command === "remove" ? "计划已删除，历史保留。" : "计划状态已更新。");
 }
 // Webhook robots are one-way destinations, independent of channel/Agent revisions.
 function robotButton(action, label, id, mutation) { return '<button type="button" class="quiet-button small-button" data-action="' + esc(action) + '" data-id="' + esc(id || "") + '"' + (mutation ? ' data-mutation' : '') + '>' + esc(label) + '</button>'; }
@@ -1084,6 +1285,7 @@ function snapshotAgentForm(form) {
 async function submitForm(form) {
   guard(Number(form.dataset.generation));
   if (form.dataset.kind.startsWith("robot-")) return submitRobotForm(form);
+  if (form.dataset.kind === "routine") return submitRoutineForm(form);
   const generation = state.generation;
   if (["invitation-create", "account-reset"].includes(form.dataset.kind)) return submitAccountForm(form);
   const values = new FormData(form); const kind = form.dataset.kind; const revision = Number(form.dataset.revision || 0); let path = "", method = "POST", body = {};
@@ -1200,11 +1402,12 @@ document.addEventListener("click", async function(event) {
   if (!state.user && !state.operator) return;
   try {
   const element = event.target.closest("button"); if (!element) return;
-  if (element.dataset.view) { if ((element.dataset.view === "accounts" || element.dataset.view === "provisions") && !state.operator) return; closeDialog(); state.view = element.dataset.view; document.body.classList.remove("menu-open"); const menu = document.querySelector(".menu-button"); if (menu) menu.setAttribute("aria-expanded", "false"); render(); window.scrollTo(0, 0); content.focus({ preventScroll: true }); if (state.view === "knowledge") { await loadKnowledge(); guard(generation); if (state.knowloomKbs === null && !state.knowloomError) await loadKnowloomKbs(); guard(generation); render(); } if (state.view === "tasks") { await loadTasks(); guard(generation); render(); } if (state.view === "announcements") { await loadAnnouncementTargets(); guard(generation); render(); } if (state.view === "robots") { await loadRobots(); guard(generation); render(); } if (state.view === "config") { await loadConfig(); guard(generation); render(); } if (state.view === "accounts") await refreshAccounts(); if (state.view === "provisions") { await ensureProvisions(true); guard(generation); render(); } return; }
+  if (element.dataset.view) { if ((element.dataset.view === "accounts" || element.dataset.view === "provisions") && !state.operator) return; closeDialog(); state.view = element.dataset.view; document.body.classList.remove("menu-open"); const menu = document.querySelector(".menu-button"); if (menu) menu.setAttribute("aria-expanded", "false"); render(); window.scrollTo(0, 0); content.focus({ preventScroll: true }); if (state.view === "knowledge") { await loadKnowledge(); guard(generation); if (state.knowloomKbs === null && !state.knowloomError) await loadKnowloomKbs(); guard(generation); render(); } if (state.view === "tasks") { await loadTasks(); guard(generation); render(); } if (state.view === "announcements") { await loadAnnouncementTargets(); guard(generation); render(); } if (state.view === "robots") { await loadRobots(); guard(generation); render(); } if (state.view === "routines") { await loadRoutines(); guard(generation); render(); } if (state.view === "config") { await loadConfig(); guard(generation); render(); } if (state.view === "accounts") await refreshAccounts(); if (state.view === "provisions") { await ensureProvisions(true); guard(generation); render(); } return; }
   const action = element.dataset.action; if (!action) return;
   if (action === "toggle-menu") { const open = document.body.classList.toggle("menu-open"); element.setAttribute("aria-expanded", String(open)); return; }
   if (action === "close-dialog") { closeDialog(); return; }
   if (action.startsWith("robot-") || action === "robots-refresh" || action === "agent-robots") { await robotAction(action, element.dataset.id); return; }
+  if (action.startsWith("routine-") || action.startsWith("routines-")) { await routineAction(action, element.dataset.id); return; }
   if (action.startsWith("account-") || action.startsWith("invitation-") || action === "copy-invitation") {
     try { await accountAction(action, element); } catch (error) { guard(generation); if (error.name !== "AbortError" && !authRejected(error)) notify(error.message || "操作未完成", true); }
     return;
@@ -1283,7 +1486,8 @@ document.addEventListener("click", async function(event) {
   if ((action === "task-cancel" || action === "task-retry") && requireConfirm(element)) { const task = state.taskDetail.task; const attempts = state.taskDetail.attempts || []; const latest = attempts[attempts.length - 1] && attempts[attempts.length - 1].attempt; if (!latest) throw new Error("任务缺少可操作的尝试记录"); return await mutate("/tasks/" + encodeURIComponent(task.taskId) + "/" + (action === "task-cancel" ? "cancel" : "retry"), "POST", { expectedRevision: task.revision, expectedAttemptId: latest.attemptId, expectedAttemptRevision: latest.revision }, action === "task-cancel" ? "已请求取消任务" : "已创建重试尝试"); }
   } catch (error) { if (generation === state.generation && error.name !== "AbortError" && !authRejected(error)) notify(error.message || "操作未完成", true); }
 });
-document.addEventListener("change", async function(event) { const generation = state.generation; if (!state.user && !state.operator) return; try { if (event.target.name === "securityMode") { const form = event.target.closest("form"); if (form && ["robot-create", "robot-rotate"].includes(form.dataset.kind)) { guard(Number(form.dataset.generation)); if (state.busy || Number(form.dataset.editorEpoch) !== editorEpoch) return; const values = new FormData(form); const item = { robotId: form.dataset.objectId, revision: Number(form.dataset.revision), displayName: values.get("displayName"), aliases: String(values.get("aliases") || "").split(/[,，]/).map(function(value) { return value.trim(); }).filter(Boolean), ratePerMinute: Number(values.get("ratePerMinute") || 15), securityMode: event.target.value }; clearRobotSecrets(form); openForm(form.dataset.kind, item); return; } } if (event.target.name === "provider" && event.target.closest('form[data-kind="channel-create"]')) { changeChannelProvider(event.target.closest("form"), event.target.value); return; } if (event.target.dataset && event.target.dataset.action === "installation-reply-mode") { const item = byInstallation(event.target.dataset.id); const mode = event.target.checked ? "adaptive" : "mention_only"; await mutate("/installations/" + encodeURIComponent(item.installationId) + "/reply-mode", "POST", { replyMode: mode, expectedRevision: item.revision }, mode === "adaptive" ? "已切换为自适应回复" : "已切换为仅 @ 回复"); return; } if (event.target.dataset && event.target.dataset.action === "installation-web-access") { const item = byInstallation(event.target.dataset.id); await mutate("/installations/" + encodeURIComponent(item.installationId) + "/web-access", "POST", { enabled: event.target.checked, expectedRevision: item.revision }, event.target.checked ? "已开启网页搜索" : "已关闭网页搜索"); return; } if (event.target.name === "modelId") { const form = event.target.closest("form"); if (form && form.dataset.kind === "agent") { const snapshot = snapshotAgentForm(form); snapshot.modelId = event.target.value; const profiles = (state.models && state.models.reasoningProfiles) || {}; const profile = profiles[snapshot.modelId]; if (!profile || !Array.isArray(profile.levels) || !profile.levels.includes(snapshot.thinkingEffort)) snapshot.thinkingEffort = null; openForm("agent", snapshot); const rebuilt = document.querySelector("#editor-form"); rebuilt.dataset.objectId = form.dataset.objectId || ""; rebuilt.dataset.revision = form.dataset.revision || ""; return; } } if (event.target.id === "agent-kind") { const form = event.target.closest("form"); if (!form) return; const objectId = form.dataset.objectId || ""; const revision = form.dataset.revision || ""; const snapshot = snapshotAgentForm(form); snapshot.kind = event.target.value; openForm("agent", snapshot); const rebuilt = document.querySelector("#editor-form"); if (objectId) rebuilt.dataset.objectId = objectId; rebuilt.dataset.revision = revision; return; } if (event.target.id === "knowledge-installation") { state.selectedKnowledgeInstallation = event.target.value; await loadKnowledge(); guard(generation); render(); } if (event.target.id === "task-installation") { state.selectedTaskInstallation = event.target.value; await loadTasks(); guard(generation); render(); } if (event.target.id === "announcement-agent") { state.selectedAnnouncementAgent = event.target.value; await loadAnnouncementTargets(); guard(generation); render(); } } catch (error) { if (generation === state.generation && error.name !== "AbortError" && !authRejected(error)) notify(error.message || "操作未完成", true); } });
+document.addEventListener("change", async function(event) { const generation = state.generation; if (!state.user && !state.operator) return; try { if (event.target.closest("form") && event.target.closest("form").dataset.kind === "routine") { await routineChanged(event); return; } if (event.target.name === "securityMode") { const form = event.target.closest("form"); if (form && ["robot-create", "robot-rotate"].includes(form.dataset.kind)) { guard(Number(form.dataset.generation)); if (state.busy || Number(form.dataset.editorEpoch) !== editorEpoch) return; const values = new FormData(form); const item = { robotId: form.dataset.objectId, revision: Number(form.dataset.revision), displayName: values.get("displayName"), aliases: String(values.get("aliases") || "").split(/[,，]/).map(function(value) { return value.trim(); }).filter(Boolean), ratePerMinute: Number(values.get("ratePerMinute") || 15), securityMode: event.target.value }; clearRobotSecrets(form); openForm(form.dataset.kind, item); return; } } if (event.target.name === "provider" && event.target.closest('form[data-kind="channel-create"]')) { changeChannelProvider(event.target.closest("form"), event.target.value); return; } if (event.target.dataset && event.target.dataset.action === "installation-reply-mode") { const item = byInstallation(event.target.dataset.id); const mode = event.target.checked ? "adaptive" : "mention_only"; await mutate("/installations/" + encodeURIComponent(item.installationId) + "/reply-mode", "POST", { replyMode: mode, expectedRevision: item.revision }, mode === "adaptive" ? "已切换为自适应回复" : "已切换为仅 @ 回复"); return; } if (event.target.dataset && event.target.dataset.action === "installation-web-access") { const item = byInstallation(event.target.dataset.id); await mutate("/installations/" + encodeURIComponent(item.installationId) + "/web-access", "POST", { enabled: event.target.checked, expectedRevision: item.revision }, event.target.checked ? "已开启网页搜索" : "已关闭网页搜索"); return; } if (event.target.name === "modelId") { const form = event.target.closest("form"); if (form && form.dataset.kind === "agent") { const snapshot = snapshotAgentForm(form); snapshot.modelId = event.target.value; const profiles = (state.models && state.models.reasoningProfiles) || {}; const profile = profiles[snapshot.modelId]; if (!profile || !Array.isArray(profile.levels) || !profile.levels.includes(snapshot.thinkingEffort)) snapshot.thinkingEffort = null; openForm("agent", snapshot); const rebuilt = document.querySelector("#editor-form"); rebuilt.dataset.objectId = form.dataset.objectId || ""; rebuilt.dataset.revision = form.dataset.revision || ""; return; } } if (event.target.id === "agent-kind") { const form = event.target.closest("form"); if (!form) return; const objectId = form.dataset.objectId || ""; const revision = form.dataset.revision || ""; const snapshot = snapshotAgentForm(form); snapshot.kind = event.target.value; openForm("agent", snapshot); const rebuilt = document.querySelector("#editor-form"); if (objectId) rebuilt.dataset.objectId = objectId; rebuilt.dataset.revision = revision; return; } if (event.target.id === "knowledge-installation") { state.selectedKnowledgeInstallation = event.target.value; await loadKnowledge(); guard(generation); render(); } if (event.target.id === "task-installation") { state.selectedTaskInstallation = event.target.value; await loadTasks(); guard(generation); render(); } if (event.target.id === "announcement-agent") { state.selectedAnnouncementAgent = event.target.value; await loadAnnouncementTargets(); guard(generation); render(); } } catch (error) { if (generation === state.generation && error.name !== "AbortError" && !authRejected(error)) notify(error.message || "操作未完成", true); } });
+document.addEventListener("input", function(event) { const form = event.target.closest("form"); if (!routineFormCurrent(form)) return; if (["timezone", "at", "everyMinutes", "startAt", "time"].includes(event.target.name)) { state.routinePreview = null; state.routineEditor.previewEpoch += 1; } syncRoutineSave(); });
 dialogBody.addEventListener("submit", async function(event) { const generation = state.generation; event.preventDefault(); if ((!state.user && !state.operator) || !event.target.reportValidity()) return; try { await submitForm(event.target); } catch (error) { if (generation === state.generation && error.name !== "AbortError" && !authRejected(error)) notify(error.message || "请检查输入", true); } });
 dialog.addEventListener("click", function(event) { if (event.target === dialog) closeDialog(); });
 dialog.addEventListener("close", function() { if (!dialog.open) clearEditor(); });

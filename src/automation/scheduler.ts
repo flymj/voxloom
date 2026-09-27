@@ -1,6 +1,8 @@
 import { mkdirSync } from "node:fs";
 
 import type { VoxLoomPaths } from "../config/paths.ts";
+import { readSettings } from "../config/settings.ts";
+import { redactSensitiveText } from "../secrets/credential-store.ts";
 import type {
   GenericRunInput,
   RuntimeRunResult,
@@ -25,6 +27,7 @@ export interface AutomationSchedulerOptions {
   leaseMs: number;
   pollMs?: number;
   now?: () => number;
+  knownSecrets?: () => readonly string[];
 }
 
 export interface AutomationRuntimePort {
@@ -40,6 +43,7 @@ export class AutomationScheduler {
   readonly #leaseMs: number;
   readonly #pollMs: number;
   readonly #now: () => number;
+  readonly #knownSecrets: () => readonly string[];
   #timer: ReturnType<typeof setInterval> | null = null;
   #active: Promise<void> | null = null;
   #stopping = false;
@@ -61,6 +65,7 @@ export class AutomationScheduler {
     this.#leaseMs = options.leaseMs;
     this.#pollMs = pollMs;
     this.#now = options.now ?? Date.now;
+    this.#knownSecrets = options.knownSecrets ?? (() => []);
   }
 
   start(): void {
@@ -109,7 +114,7 @@ export class AutomationScheduler {
     const work = this.#execute(claimed.job.jobId, claimed.lease.allocationId, claimed.lease.allocationPath)
       .then((completed) => {
         if (completed) completedJobId = claimed.job.jobId;
-        else failedJobId = claimed.job.jobId;
+        else if (this.#registry.getAutomationJob(claimed.job.jobId)?.status === "failed") failedJobId = claimed.job.jobId;
       });
     this.#active = work;
     try {
@@ -152,6 +157,7 @@ export class AutomationScheduler {
   ): Promise<boolean> {
     let job = this.#registry.getAutomationJob(jobId);
     if (job === null) throw new Error("claimed automation job disappeared");
+    let leaseLost = false;
     const heartbeat = setInterval(() => {
       try {
         this.#registry.heartbeatAutomationJob(
@@ -161,17 +167,25 @@ export class AutomationScheduler {
           this.#leaseMs,
         );
       } catch {
-        // Stable Runtime submission and the durable lease resolve recovery.
+        // A superseded worker must never publish a terminal result. The
+        // replacement uses the retained allocation and Runtime request key.
+        leaseLost = true;
       }
     }, Math.max(250, Math.floor(this.#leaseMs / 3)));
     heartbeat.unref?.();
     try {
-      mkdirSync(allocationPath, { recursive: false });
+      mkdirSync(allocationPath, { recursive: true });
       const refreshed = this.#registry.getAutomationJob(jobId);
       if (refreshed === null) throw new Error("claimed automation job disappeared");
       job = refreshed;
+      if (job.status !== "running" || job.leaseOwner !== this.#workerId) return false;
+      const routine = this.#registry.getRoutine(job.routineId);
+      const currentAgent = this.#registry.getAgent(job.agentId);
       const agent = this.#registry.getAgentRevision(job.agentId, job.agentRevision);
-      if (agent === null) {
+      if (routine === null || !routine.enabled || routine.deletedAt !== null || currentAgent?.enabled !== true) {
+        throw new Error("scheduled task or Agent is no longer enabled");
+      }
+      if (agent === null || agent.kind !== "local" || !agent.capabilityPacks.includes("assistant")) {
         this.#registry.failAutomationJob(
           jobId,
           this.#workerId,
@@ -180,9 +194,18 @@ export class AutomationScheduler {
         );
         return false;
       }
+      const source = routine.owner.kind === "conversation"
+        ? this.#registry.getInstallation(routine.owner.installationId)
+        : null;
+      if (routine.owner.kind === "conversation" && (source === null || !source.enabled || source.agentId !== job.agentId)) {
+        throw new Error("the schedule creator's conversation authorization is no longer active");
+      }
       const result = await this.#runtime.run({
-        correlationId: job.jobId,
-        sessionScopeId: `automation:${job.routineId}:${job.jobId}`,
+        // Reclaiming an expired lease retains its allocation: the Runtime
+        // request is replayed, not executed again in a new workspace. An
+        // explicit job retry gets a new allocation and a fresh request.
+        correlationId: `${job.jobId}:${allocationId}`,
+        sessionScopeId: `automation:${job.routineId}:${job.jobId}:${allocationId}`,
         workspaceId: allocationId,
         workspaceRoot: allocationPath,
         instructionRevision: agent.revision,
@@ -191,20 +214,18 @@ export class AutomationScheduler {
         requestedCapabilities: ["read"],
         instructions: [
           agent.instructions,
-          "This is a scheduled background routine. Complete one bounded run and return a concise final result.",
+          "This is a scheduled background routine. Complete one bounded read-only run and return a concise final result. Do not create schedules, change Agent configuration, request interactive approval, or send messages yourself; the host delivers the saved result to the approved destination.",
         ],
         modelId: agent.modelId,
         thinkingEffort: agent.thinkingEffort,
+        knowloomKbs: agent.knowloomKbs,
+        webAccessEnabled: source === null ? readSettings(this.#paths).webAccessEnabled : source.webAccessEnabled,
         message: job.message,
-        ...(agent.limits.maxTaskRuntimeSeconds === null
-          ? {}
-          : {
-              limits: {
-                max_wall_seconds: agent.limits.maxTaskRuntimeSeconds,
-              },
-            }),
+        limits: { max_wall_seconds: agent.limits.maxTaskRuntimeSeconds ?? 300 },
         intentMode: "fast",
       });
+      const latest = this.#registry.getAutomationJob(jobId);
+      if (leaseLost || latest?.status !== "running" || latest.leaseOwner !== this.#workerId) return false;
       if (result.status === "completed") {
         this.#registry.completeAutomationJob(
           jobId,
@@ -217,17 +238,20 @@ export class AutomationScheduler {
       this.#registry.failAutomationJob(
         jobId,
         this.#workerId,
-        result.errorText || "Runtime run failed",
+        redactSensitiveText(result.errorText || "Scheduled Runtime run failed or requires interactive input", this.#knownSecrets()),
         this.#now(),
       );
       return false;
     } catch (error) {
-      this.#registry.failAutomationJob(
-        jobId,
-        this.#workerId,
-        error instanceof Error ? error.message : String(error),
-        this.#now(),
-      );
+      const current = this.#registry.getAutomationJob(jobId);
+      if (!leaseLost && current?.status === "running" && current.leaseOwner === this.#workerId) {
+        this.#registry.failAutomationJob(
+          jobId,
+          this.#workerId,
+          redactSensitiveText(error instanceof Error ? error.message : String(error), this.#knownSecrets()),
+          this.#now(),
+        );
+      }
       return false;
     } finally {
       clearInterval(heartbeat);

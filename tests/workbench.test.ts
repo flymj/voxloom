@@ -14,7 +14,7 @@ import {
 import { resolvePaths } from "../src/config/paths.ts";
 import type { ChannelEvent } from "../src/domain.ts";
 import { CredentialStore } from "../src/secrets/credential-store.ts";
-import { Registry } from "../src/storage/registry.ts";
+import { REGISTRY_SCHEMA_VERSION, Registry } from "../src/storage/registry.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
 
 const roots: string[] = [];
@@ -40,7 +40,7 @@ function fixture() {
 test("registry schema accepts a workbench connection without replacing IM providers", () => {
   const value = fixture();
   try {
-    expect(value.registry.schemaVersion()).toBe(43);
+    expect(value.registry.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
     const dingtalk = value.registry.createConnection({
       displayName: "IM",
       clientId: "ding-app",

@@ -46,14 +46,52 @@ import {
   type ResourcePlan,
   type Routine,
   type RoutineCreate,
+  type RoutineDelivery,
+  type RoutineOwner,
+  type RoutineRunGrant,
+  type RoutineRequest,
+  type RoutineRequestCreate,
   type WorkspacePool,
   type WorkspacePoolCreate,
 } from "../automation/model.ts";
 
-export const REGISTRY_SCHEMA_VERSION = 43;
+import { nextRoutineOccurrence, normalizeRoutineSchedule, type RoutineSchedule } from "../automation/schedule.ts";
+
+export const REGISTRY_SCHEMA_VERSION = 44;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
+const ROUTINE_CONTROL_SCHEMA = `
+CREATE TABLE IF NOT EXISTS routine_run_grants(
+  client_request_id TEXT PRIMARY KEY,
+  grant_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_routine_grants_created ON routine_run_grants(created_at);
+CREATE TABLE IF NOT EXISTS routine_requests(
+  request_id TEXT PRIMARY KEY,
+  command_id TEXT NOT NULL UNIQUE,
+  agent_id TEXT NOT NULL,
+  installation_id TEXT NOT NULL,
+  sender_id TEXT NOT NULL,
+  sender_display_name TEXT NOT NULL,
+  operation TEXT NOT NULL CHECK(operation IN ('create','update','pause','resume','delete','run_now')),
+  payload_json TEXT NOT NULL,
+  confirm_code TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('pending','confirmed','cancelled','expired')),
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  prompted_at INTEGER,
+  prompt_attempts INTEGER NOT NULL DEFAULT 0,
+  next_prompt_at INTEGER NOT NULL,
+  result_json TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_routine_requests_pending_code
+  ON routine_requests(installation_id,sender_id,confirm_code) WHERE status='pending';
+CREATE INDEX IF NOT EXISTS idx_routine_requests_prompt
+  ON routine_requests(status,prompted_at,next_prompt_at,expires_at);
+`;
 const SCHEMA = `
 ${ACCOUNT_SCHEMA}
+${ROUTINE_CONTROL_SCHEMA}
 CREATE TABLE IF NOT EXISTS schema_meta(
   singleton INTEGER PRIMARY KEY CHECK(singleton=1),
   version INTEGER NOT NULL
@@ -154,6 +192,10 @@ CREATE TABLE IF NOT EXISTS routines(
   revision INTEGER NOT NULL,
   next_run_at INTEGER NOT NULL,
   last_enqueued_at INTEGER,
+  schedule_json TEXT,
+  owner_json TEXT NOT NULL DEFAULT '{"kind":"operator"}',
+  delivery_json TEXT NOT NULL DEFAULT '{"kind":"none"}',
+  deleted_at INTEGER,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -167,6 +209,9 @@ CREATE TABLE IF NOT EXISTS automation_jobs(
   agent_revision INTEGER NOT NULL,
   message TEXT NOT NULL,
   requested_workspace_pool_id TEXT,
+  delivery_json TEXT NOT NULL DEFAULT '{"kind":"none"}',
+  delivery_announcement_id TEXT NOT NULL DEFAULT '',
+  delivery_error TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL CHECK(status IN (
     'queued','running','completed','failed','cancelled'
   )),
@@ -818,6 +863,30 @@ interface RoutineRow {
   revision: number;
   next_run_at: number;
   last_enqueued_at: number | null;
+  schedule_json: string | null;
+  owner_json: string;
+  delivery_json: string;
+  deleted_at: number | null;
+  message_truncated?: number;
+}
+
+interface RoutineRequestRow {
+  request_id: string;
+  command_id: string;
+  agent_id: string;
+  installation_id: string;
+  sender_id: string;
+  sender_display_name: string;
+  operation: RoutineRequest["operation"];
+  payload_json: string;
+  confirm_code: string;
+  status: RoutineRequest["status"];
+  created_at: number;
+  expires_at: number;
+  prompted_at: number | null;
+  prompt_attempts: number;
+  next_prompt_at: number;
+  result_json: string | null;
 }
 
 interface AutomationJobRow {
@@ -828,6 +897,11 @@ interface AutomationJobRow {
   agent_revision: number;
   message: string;
   requested_workspace_pool_id: string | null;
+  delivery_json: string;
+  delivery_announcement_id: string;
+  delivery_error: string;
+  message_truncated?: number;
+  error_text_truncated?: number;
   status: AutomationJob["status"];
   revision: number;
   attempt_count: number;
@@ -1148,6 +1222,17 @@ function workspacePoolFromRow(row: WorkspacePoolRow): WorkspacePool {
   };
 }
 
+function automationListPagination(input: { limit?: number; offset?: number }): [number, number] {
+  if (input.limit !== undefined && (!Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > 1_000)) {
+    throw new Error("automation list limit must be an integer between 1 and 1000");
+  }
+  if (input.offset !== undefined && (!Number.isSafeInteger(input.offset) || input.offset < 0 || input.offset > 1_000_000)) {
+    throw new Error("automation list offset must be an integer between 0 and 1000000");
+  }
+  // SQLite's -1 limit preserves the original unlimited behavior when omitted.
+  return [input.limit ?? -1, input.offset ?? 0];
+}
+
 function routineFromRow(row: RoutineRow): Routine {
   return {
     routineId: row.routine_id,
@@ -1160,6 +1245,22 @@ function routineFromRow(row: RoutineRow): Routine {
     revision: row.revision,
     nextRunAt: row.next_run_at,
     lastEnqueuedAt: row.last_enqueued_at,
+    schedule: row.schedule_json === null ? null : JSON.parse(row.schedule_json) as RoutineSchedule,
+    owner: JSON.parse(row.owner_json) as RoutineOwner,
+    delivery: JSON.parse(row.delivery_json) as RoutineDelivery,
+    deletedAt: row.deleted_at,
+    ...(row.message_truncated === undefined ? {} : { messageTruncated: row.message_truncated === 1 }),
+  };
+}
+
+function routineRequestFromRow(row: RoutineRequestRow): RoutineRequest {
+  return {
+    requestId: row.request_id, commandId: row.command_id, agentId: row.agent_id,
+    installationId: row.installation_id, senderId: row.sender_id, senderDisplayName: row.sender_display_name,
+    operation: row.operation, payload: JSON.parse(row.payload_json), confirmCode: row.confirm_code,
+    status: row.status, createdAt: row.created_at, expiresAt: row.expires_at,
+    promptedAt: row.prompted_at, promptAttempts: row.prompt_attempts, nextPromptAt: row.next_prompt_at,
+    result: row.result_json === null ? null : JSON.parse(row.result_json),
   };
 }
 
@@ -1172,6 +1273,11 @@ function automationJobFromRow(row: AutomationJobRow): AutomationJob {
     agentRevision: row.agent_revision,
     message: row.message,
     requestedWorkspacePoolId: row.requested_workspace_pool_id,
+    delivery: JSON.parse(row.delivery_json) as RoutineDelivery,
+    deliveryAnnouncementId: row.delivery_announcement_id,
+    deliveryError: row.delivery_error,
+    ...(row.message_truncated === undefined ? {} : { messageTruncated: row.message_truncated === 1 }),
+    ...(row.error_text_truncated === undefined ? {} : { errorTextTruncated: row.error_text_truncated === 1 }),
     status: row.status,
     revision: row.revision,
     attemptCount: row.attempt_count,
@@ -1499,6 +1605,8 @@ function addColumnIfMissing(
     | "installations"
     | "runtime_sessions"
     | "message_effects"
+    | "routines"
+    | "automation_jobs"
     | "coding_delivery_schedule",
   column: string,
   definition: string,
@@ -2453,6 +2561,17 @@ export class Registry {
           db.exec(ANNOUNCEMENT_MIGRATION_V43);
           current = 43;
         }
+        if (current === 43) {
+          addColumnIfMissing(db, "routines", "schedule_json", "TEXT");
+          addColumnIfMissing(db, "routines", "owner_json", `TEXT NOT NULL DEFAULT '{"kind":"operator"}'`);
+          addColumnIfMissing(db, "routines", "delivery_json", `TEXT NOT NULL DEFAULT '{"kind":"none"}'`);
+          addColumnIfMissing(db, "routines", "deleted_at", "INTEGER");
+          addColumnIfMissing(db, "automation_jobs", "delivery_json", `TEXT NOT NULL DEFAULT '{"kind":"none"}'`);
+          addColumnIfMissing(db, "automation_jobs", "delivery_announcement_id", "TEXT NOT NULL DEFAULT ''");
+          addColumnIfMissing(db, "automation_jobs", "delivery_error", "TEXT NOT NULL DEFAULT ''");
+          db.exec(ROUTINE_CONTROL_SCHEMA);
+          current = 44;
+        }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
         }
@@ -3031,45 +3150,36 @@ export class Registry {
     return this.getWorkspacePool(workspacePoolId)!;
   }
 
-  createRoutine(input: RoutineCreate): Routine {
-    const parsed = routineCreateSchema.parse(input);
-    const agent = this.getAgent(parsed.agentId);
-    if (agent === null || !agent.enabled) throw new Error("active Agent not found");
-    if (!agent.capabilityPacks.includes("assistant")) {
-      throw new Error("background routines currently require assistant capability");
-    }
-    if (
-      parsed.workspacePoolId !== null &&
-      this.getWorkspacePool(parsed.workspacePoolId) === null
-    ) {
-      throw new Error("workspace pool not found");
-    }
-    const routineId = crypto.randomUUID();
-    const now = Date.now();
-    this.db
-      .query(
+  createRoutine(input: RoutineCreate, now = Date.now()): Routine {
+    return this.db.transaction(() => {
+      const parsed = routineCreateSchema.parse({ ...input, schedule: input.schedule === undefined ? undefined : normalizeRoutineSchedule(input.schedule, now) });
+      const agent = this.getAgent(parsed.agentId);
+      if (agent === null || !agent.enabled) throw new Error("active Agent not found");
+      if (!agent.capabilityPacks.includes("assistant")) {
+        throw new Error("background routines currently require assistant capability");
+      }
+      if (parsed.workspacePoolId !== null && this.getWorkspacePool(parsed.workspacePoolId) === null) {
+        throw new Error("workspace pool not found");
+      }
+      const routineId = crypto.randomUUID();
+      const nextRunAt = parsed.schedule ? nextRoutineOccurrence(parsed.schedule, now) : parsed.firstRunAt;
+      if (nextRunAt === null) throw new Error("schedule has no future occurrence");
+      this.db.query(
         `INSERT INTO routines(
            routine_id,display_name,agent_id,message,every_seconds,
            workspace_pool_id,enabled,revision,next_run_at,last_enqueued_at,
-           created_at,updated_at
-         ) VALUES(?,?,?,?,?,?,1,1,?,NULL,?,?)`,
-      )
-      .run(
-        routineId,
-        parsed.displayName,
-        parsed.agentId,
-        parsed.message,
-        parsed.everySeconds,
-        parsed.workspacePoolId,
-        parsed.firstRunAt,
-        now,
-        now,
+           schedule_json,owner_json,delivery_json,created_at,updated_at
+         ) VALUES(?,?,?,?,?,?,1,1,?,NULL,?,?,?,?,?)`,
+      ).run(
+        routineId, parsed.displayName, parsed.agentId, parsed.message,
+        parsed.everySeconds, parsed.workspacePoolId, nextRunAt,
+        parsed.schedule ? JSON.stringify(parsed.schedule) : null,
+        JSON.stringify(parsed.owner ?? { kind: "operator" }),
+        JSON.stringify(parsed.delivery ?? { kind: "none" }), now, now,
       );
-    this.audit("routine.create", "routine", routineId, {
-      agentId: parsed.agentId,
-      everySeconds: parsed.everySeconds,
-    });
-    return this.getRoutine(routineId)!;
+      this.audit("routine.create", "routine", routineId, { agentId: parsed.agentId, everySeconds: parsed.everySeconds });
+      return this.getRoutine(routineId)!;
+    }).immediate();
   }
 
   getRoutine(routineId: string): Routine | null {
@@ -3079,85 +3189,235 @@ export class Registry {
     return row === null ? null : routineFromRow(row);
   }
 
-  listRoutines(): Routine[] {
-    return (this.db
-      .query("SELECT * FROM routines ORDER BY created_at,routine_id")
-      .all() as RoutineRow[]).map(routineFromRow);
+  listRoutines(input: {
+    includeDeleted?: boolean;
+    limit?: number;
+    offset?: number;
+    summary?: boolean;
+    owner?: { agentId: string; installationId: string; senderId: string };
+  } = {}): Routine[] {
+    const [limit, offset] = automationListPagination(input);
+    const conditions: string[] = input.includeDeleted ? [] : ["deleted_at IS NULL"];
+    const parameters: (string | number)[] = [];
+    if (input.owner !== undefined) {
+      conditions.push("agent_id=?", "json_extract(owner_json,'$.kind')='conversation'",
+        "json_extract(owner_json,'$.installationId')=?", "json_extract(owner_json,'$.senderId')=?");
+      parameters.push(input.owner.agentId, input.owner.installationId, input.owner.senderId);
+    }
+    // Do not cut raw text before caller-side redaction: a partial secret could
+    // evade exact matching. Summary lists omit task text instead of previewing it.
+    const projection = input.summary
+      ? `routine_id,display_name,agent_id,'' AS message,every_seconds,workspace_pool_id,
+         enabled,revision,next_run_at,last_enqueued_at,schedule_json,owner_json,delivery_json,
+         deleted_at,created_at,updated_at,message!='' AS message_truncated`
+      : "*";
+    return (this.db.query(
+      `SELECT ${projection} FROM routines ${conditions.length ? `WHERE ${conditions.join(" AND ")}` : ""}
+       ORDER BY created_at,routine_id LIMIT ? OFFSET ?`,
+    ).all(...parameters, limit, offset) as RoutineRow[]).map(routineFromRow);
   }
 
   updateRoutine(
     routineId: string,
     expectedRevision: number,
-    patch: Partial<Omit<RoutineCreate, "firstRunAt">> & { nextRunAt?: number },
+    patch: Partial<Omit<RoutineCreate, "firstRunAt" | "owner">> & { nextRunAt?: number },
+    now = Date.now(),
   ): Routine {
-    const current = this.getRoutine(routineId);
-    if (current === null || current.revision !== expectedRevision) {
-      throw new RevisionConflictError("routine revision conflict");
-    }
-    const parsed = routineCreateSchema.parse({
-      displayName: patch.displayName ?? current.displayName,
-      agentId: patch.agentId ?? current.agentId,
-      message: patch.message ?? current.message,
-      everySeconds: patch.everySeconds ?? current.everySeconds,
-      workspacePoolId:
-        patch.workspacePoolId === undefined
-          ? current.workspacePoolId
-          : patch.workspacePoolId,
-      firstRunAt: patch.nextRunAt ?? current.nextRunAt,
-    });
-    const agent = this.getAgent(parsed.agentId);
-    if (
-      agent === null ||
-      !agent.enabled ||
-      !agent.capabilityPacks.includes("assistant")
-    ) {
-      throw new Error("background routines require an active assistant Agent");
-    }
-    if (
-      parsed.workspacePoolId !== null &&
-      this.getWorkspacePool(parsed.workspacePoolId) === null
-    ) {
-      throw new Error("workspace pool not found");
-    }
-    const changed = this.db
-      .query(
-        `UPDATE routines
-         SET display_name=?,agent_id=?,message=?,every_seconds=?,
-             workspace_pool_id=?,next_run_at=?,revision=revision+1,updated_at=?
-         WHERE routine_id=? AND revision=?`,
-      )
-      .run(
-        parsed.displayName,
-        parsed.agentId,
-        parsed.message,
-        parsed.everySeconds,
-        parsed.workspacePoolId,
-        parsed.firstRunAt,
-        Date.now(),
-        routineId,
-        expectedRevision,
-      );
-    if (Number(changed.changes) !== 1) {
-      throw new RevisionConflictError("routine revision conflict");
-    }
-    return this.getRoutine(routineId)!;
+    return this.db.transaction(() => {
+      const current = this.getRoutine(routineId);
+      if (current === null || current.revision !== expectedRevision) throw new RevisionConflictError("routine revision conflict");
+      if (current.deletedAt !== null) throw new Error("routine is deleted");
+      if (Object.hasOwn(patch, "owner")) throw new Error("routine owner is immutable");
+      const parsed = routineCreateSchema.parse({
+        displayName: patch.displayName ?? current.displayName,
+        agentId: patch.agentId ?? current.agentId,
+        message: patch.message ?? current.message,
+        everySeconds: patch.everySeconds ?? current.everySeconds,
+        workspacePoolId: patch.workspacePoolId === undefined ? current.workspacePoolId : patch.workspacePoolId,
+        firstRunAt: patch.nextRunAt ?? current.nextRunAt,
+        // Do not revalidate a stored once/interval start against today's clock.
+        schedule: patch.schedule === undefined ? undefined : normalizeRoutineSchedule(patch.schedule, now),
+        delivery: patch.delivery ?? current.delivery,
+      });
+      const agent = this.getAgent(parsed.agentId);
+      if (agent === null || !agent.enabled || !agent.capabilityPacks.includes("assistant")) {
+        throw new Error("background routines require an active assistant Agent");
+      }
+      if (parsed.workspacePoolId !== null && this.getWorkspacePool(parsed.workspacePoolId) === null) throw new Error("workspace pool not found");
+      const schedule = parsed.schedule ?? current.schedule;
+      const scheduleChanged = JSON.stringify(schedule) !== JSON.stringify(current.schedule);
+      const nextRunAt = scheduleChanged && schedule ? nextRoutineOccurrence(schedule, now) : parsed.firstRunAt;
+      if (nextRunAt === null) throw new Error("schedule has no future occurrence");
+      const obsolete = scheduleChanged || parsed.agentId !== current.agentId || parsed.message !== current.message ||
+        parsed.everySeconds !== current.everySeconds || parsed.workspacePoolId !== current.workspacePoolId ||
+        nextRunAt !== current.nextRunAt || JSON.stringify(parsed.delivery) !== JSON.stringify(current.delivery);
+      const changed = this.db.query(
+        `UPDATE routines SET display_name=?,agent_id=?,message=?,every_seconds=?,
+          workspace_pool_id=?,next_run_at=?,schedule_json=?,delivery_json=?,last_enqueued_at=?,
+          revision=revision+1,updated_at=? WHERE routine_id=? AND revision=? AND deleted_at IS NULL`,
+      ).run(parsed.displayName, parsed.agentId, parsed.message, parsed.everySeconds,
+        parsed.workspacePoolId, nextRunAt, schedule ? JSON.stringify(schedule) : null,
+        JSON.stringify(parsed.delivery), scheduleChanged ? null : current.lastEnqueuedAt,
+        now, routineId, expectedRevision);
+      if (Number(changed.changes) !== 1) throw new RevisionConflictError("routine revision conflict");
+      if (obsolete) this.#cancelQueuedRoutineJobs(routineId, "routine configuration changed", now);
+      return this.getRoutine(routineId)!;
+    }).immediate();
   }
 
-  setRoutineEnabled(
-    routineId: string,
-    enabled: boolean,
-    expectedRevision: number,
-  ): Routine {
-    const changed = this.db
-      .query(
+  setRoutineEnabled(routineId: string, enabled: boolean, expectedRevision: number): Routine {
+    return this.db.transaction(() => {
+      const now = Date.now();
+      const changed = this.db.query(
         `UPDATE routines SET enabled=?,revision=revision+1,updated_at=?
-         WHERE routine_id=? AND revision=?`,
-      )
-      .run(enabled ? 1 : 0, Date.now(), routineId, expectedRevision);
-    if (Number(changed.changes) !== 1) {
-      throw new RevisionConflictError("routine revision conflict");
-    }
-    return this.getRoutine(routineId)!;
+         WHERE routine_id=? AND revision=? AND deleted_at IS NULL`,
+      ).run(enabled ? 1 : 0, now, routineId, expectedRevision);
+      if (Number(changed.changes) !== 1) throw new RevisionConflictError("routine revision conflict or deleted");
+      if (!enabled) this.#cancelQueuedRoutineJobs(routineId, "routine paused", now);
+      return this.getRoutine(routineId)!;
+    }).immediate();
+  }
+
+  deleteRoutine(routineId: string, expectedRevision: number): Routine {
+    return this.db.transaction(() => {
+      const now = Date.now();
+      const changed = this.db.query(
+        `UPDATE routines SET enabled=0,deleted_at=?,revision=revision+1,updated_at=?
+         WHERE routine_id=? AND revision=? AND deleted_at IS NULL`,
+      ).run(now, now, routineId, expectedRevision);
+      if (Number(changed.changes) !== 1) throw new RevisionConflictError("routine revision conflict or deleted");
+      this.#cancelQueuedRoutineJobs(routineId, "routine deleted", now);
+      return this.getRoutine(routineId)!;
+    }).immediate();
+  }
+
+  #cancelQueuedRoutineJobs(routineId: string, reason: string, now: number): void {
+    this.db.query(
+      `UPDATE automation_jobs SET status='cancelled',error_text=?,revision=revision+1,completed_at=?,updated_at=?
+       WHERE routine_id=? AND status='queued'`,
+    ).run(reason, now, now, routineId);
+  }
+
+  #activeRoutineJob(routineId: string): AutomationJob | null {
+    const row = this.db.query(
+      `SELECT * FROM automation_jobs WHERE routine_id=? AND status IN ('queued','running')
+       ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END,created_at,job_id LIMIT 1`,
+    ).get(routineId) as AutomationJobRow | null;
+    return row ? automationJobFromRow(row) : null;
+  }
+
+  recordRoutineGrant(input: Omit<RoutineRunGrant, "createdAt"> & { createdAt?: number }): RoutineRunGrant {
+    return this.db.transaction(() => {
+      const current = this.getRoutineGrant(input.clientRequestId);
+      if (current !== null) {
+        if (current.agentId !== input.agentId || current.agentRevision !== input.agentRevision ||
+            current.installationId !== input.installationId || current.senderId !== input.senderId ||
+            current.requestText !== input.requestText) throw new Error("routine grant identity conflict");
+        return current;
+      }
+      const grant: RoutineRunGrant = { ...input, createdAt: input.createdAt ?? Date.now() };
+      if ([grant.clientRequestId, grant.agentId, grant.installationId, grant.senderId].some((id) => typeof id !== "string" || id.trim() === "")) throw new Error("routine grant identity is required");
+      if (!Number.isSafeInteger(grant.createdAt) || grant.createdAt < 0 || !Number.isSafeInteger(grant.agentRevision) || grant.agentRevision < 1) throw new Error("invalid routine grant");
+      this.db.query("INSERT INTO routine_run_grants(client_request_id,grant_json,created_at) VALUES(?,?,?)").run(grant.clientRequestId, JSON.stringify(grant), grant.createdAt);
+      return grant;
+    }).immediate();
+  }
+
+  getRoutineGrant(clientRequestId: string): RoutineRunGrant | null {
+    const row = this.db.query("SELECT grant_json FROM routine_run_grants WHERE client_request_id=?").get(clientRequestId) as { grant_json: string } | null;
+    return row ? JSON.parse(row.grant_json) as RoutineRunGrant : null;
+  }
+
+  pruneRoutineGrants(before: number): void {
+    this.db.query("DELETE FROM routine_run_grants WHERE created_at<?").run(before);
+  }
+
+  createRoutineRequest(input: RoutineRequestCreate): RoutineRequest {
+    return this.db.transaction(() => {
+      const existing = this.db.query("SELECT * FROM routine_requests WHERE command_id=?").get(input.commandId) as RoutineRequestRow | null;
+      if (existing !== null) {
+        if (existing.installation_id !== input.installationId || existing.sender_id !== input.senderId || existing.agent_id !== input.agentId) throw new Error("routine request identity conflict");
+        return routineRequestFromRow(existing);
+      }
+      if ([input.commandId, input.agentId, input.installationId, input.senderId, input.confirmCode].some((id) => typeof id !== "string" || id.trim() === "")) throw new Error("routine request identity and code are required");
+      if (!Number.isSafeInteger(input.now) || input.now < 0 || !Number.isSafeInteger(input.expiresAt) || input.expiresAt <= input.now) throw new Error("invalid routine request expiry");
+      if (input.payload === null || typeof input.payload !== "object" || Array.isArray(input.payload)) throw new Error("routine request payload must be an object");
+      const requestId = input.requestId ?? crypto.randomUUID();
+      this.db.query(
+        `INSERT INTO routine_requests(request_id,command_id,agent_id,installation_id,sender_id,sender_display_name,
+           operation,payload_json,confirm_code,status,created_at,expires_at,next_prompt_at)
+         VALUES(?,?,?,?,?,?,?,?,?,'pending',?,?,?)`,
+      ).run(requestId, input.commandId, input.agentId, input.installationId, input.senderId, input.senderDisplayName,
+        input.operation, JSON.stringify(input.payload), input.confirmCode, input.now, input.expiresAt, input.now);
+      return this.getRoutineRequest(requestId)!;
+    }).immediate();
+  }
+
+  getRoutineRequest(requestId: string): RoutineRequest | null {
+    const row = this.db.query("SELECT * FROM routine_requests WHERE request_id=?").get(requestId) as RoutineRequestRow | null;
+    return row ? routineRequestFromRow(row) : null;
+  }
+
+  findRoutineRequestByCode(input: { installationId: string; senderId: string; code: string }): RoutineRequest | null {
+    const row = this.db.query(
+      `SELECT * FROM routine_requests WHERE installation_id=? AND sender_id=? AND confirm_code=?
+       ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END,created_at DESC,request_id DESC LIMIT 1`,
+    ).get(input.installationId, input.senderId, input.code) as RoutineRequestRow | null;
+    return row ? routineRequestFromRow(row) : null;
+  }
+
+  listPendingRoutineRequests(now: number, limit = 5): RoutineRequest[] {
+    return (this.db.query(
+      `SELECT * FROM routine_requests WHERE status='pending' AND expires_at>?
+       AND prompted_at IS NULL AND next_prompt_at<=? ORDER BY next_prompt_at,created_at,request_id LIMIT ?`,
+    ).all(now, now, Math.max(0, Math.floor(limit))) as RoutineRequestRow[]).map(routineRequestFromRow);
+  }
+
+  claimRoutineRequestPrompt(requestId: string, now: number, leaseMs: number): number | null {
+    if (!Number.isSafeInteger(now) || now < 0 || !Number.isSafeInteger(leaseMs) || leaseMs <= 0) throw new Error("invalid prompt lease");
+    const reserved = this.db.query(
+      `UPDATE routine_requests SET next_prompt_at=?,prompt_attempts=prompt_attempts+1
+       WHERE request_id=? AND status='pending' AND expires_at>? AND prompted_at IS NULL AND next_prompt_at<=?
+       RETURNING prompt_attempts`,
+    ).get(now + leaseMs, requestId, now, now) as { prompt_attempts: number } | null;
+    return reserved?.prompt_attempts ?? null;
+  }
+
+  recordRoutineRequestPrompt(input: { requestId: string; expectedAttempt: number; now: number; outcome: "sent" | "retry" | "failed"; nextAt?: number }): void {
+    // Only the current reservation may settle; an expired worker cannot alter
+    // a successor's lease or mark its confirmation prompt as already sent.
+    this.db.query(
+      `UPDATE routine_requests SET prompted_at=?,next_prompt_at=?
+       WHERE request_id=? AND status='pending' AND prompted_at IS NULL AND expires_at>?
+       AND prompt_attempts=?`,
+    ).run(input.outcome === "retry" ? null : input.now, input.nextAt ?? input.now,
+      input.requestId, input.now, input.expectedAttempt);
+  }
+
+  expireRoutineRequests(now: number): void {
+    this.db.query("UPDATE routine_requests SET status='expired' WHERE status='pending' AND expires_at<=?").run(now);
+  }
+
+  resolveRoutineRequest(
+    input: { requestId: string; installationId: string; senderId: string; decision: "confirm" | "cancel"; now: number },
+    apply: (request: RoutineRequest) => { routineId: string; jobId?: string },
+  ): RoutineRequest {
+    return this.db.transaction(() => {
+      const request = this.getRoutineRequest(input.requestId);
+      if (request === null) throw new Error("routine request not found");
+      if (request.installationId !== input.installationId || request.senderId !== input.senderId) throw new Error("routine request identity mismatch");
+      if (request.status !== "pending") return request;
+      if (request.expiresAt <= input.now) {
+        this.db.query("UPDATE routine_requests SET status='expired' WHERE request_id=? AND status='pending'").run(request.requestId);
+      } else if (input.decision === "cancel") {
+        this.db.query("UPDATE routine_requests SET status='cancelled' WHERE request_id=? AND status='pending'").run(request.requestId);
+      } else {
+        const result = apply(request);
+        if (!result || typeof result.routineId !== "string" || !result.routineId || (result.jobId !== undefined && typeof result.jobId !== "string")) throw new Error("invalid routine request result");
+        this.db.query("UPDATE routine_requests SET status='confirmed',result_json=? WHERE request_id=? AND status='pending'").run(JSON.stringify(result), request.requestId);
+      }
+      return this.getRoutineRequest(request.requestId)!;
+    }).immediate();
   }
 
   materializeDueRoutines(now: number): AutomationJob[] {
@@ -3166,13 +3426,25 @@ export class Registry {
       const due = this.db
         .query(
           `SELECT * FROM routines
-           WHERE enabled=1 AND next_run_at<=?
+           WHERE enabled=1 AND deleted_at IS NULL AND next_run_at<=?
            ORDER BY next_run_at,created_at,routine_id`,
         )
         .all(now) as RoutineRow[];
       const jobs: AutomationJob[] = [];
       for (const row of due) {
         const routine = routineFromRow(row);
+        if (routine.schedule?.kind === "once" && routine.lastEnqueuedAt !== null) continue;
+        const active = this.#activeRoutineJob(routine.routineId);
+        // A busy once is deferred, not consumed. Recurring schedules advance
+        // even while busy so a long run cannot build a catch-up queue.
+        if (active !== null && routine.schedule?.kind === "once") continue;
+        const nextRunAt = routine.schedule
+          ? nextRoutineOccurrence(routine.schedule, now) ?? routine.nextRunAt
+          : routine.nextRunAt + (Math.floor(Math.max(0, now - routine.nextRunAt) / (routine.everySeconds * 1_000)) + 1) * routine.everySeconds * 1_000;
+        if (active !== null) {
+          this.db.query("UPDATE routines SET next_run_at=?,updated_at=? WHERE routine_id=?").run(nextRunAt, now, routine.routineId);
+          continue;
+        }
         const agent = this.getAgent(routine.agentId);
         const jobId = crypto.randomUUID();
         const scheduledFor = routine.nextRunAt;
@@ -3185,8 +3457,8 @@ export class Registry {
             `INSERT OR IGNORE INTO automation_jobs(
                job_id,routine_id,routine_revision,agent_id,agent_revision,
                message,requested_workspace_pool_id,status,attempt_count,
-               scheduled_for,available_at,error_text,created_at,completed_at,updated_at
-             ) VALUES(?,?,?,?,?,?,?, ?,0,?,?,?, ?,?,?)`,
+               scheduled_for,available_at,error_text,created_at,completed_at,updated_at,delivery_json
+             ) VALUES(?,?,?,?,?,?,?, ?,0,?,?,?, ?,?,?,?)`,
           )
           .run(
             jobId,
@@ -3203,10 +3475,8 @@ export class Registry {
             now,
             runnable ? null : now,
             now,
+            JSON.stringify(routine.delivery),
           );
-        const elapsed = Math.max(0, now - scheduledFor);
-        const periods = Math.floor(elapsed / (routine.everySeconds * 1_000)) + 1;
-        const nextRunAt = scheduledFor + periods * routine.everySeconds * 1_000;
         this.db
           .query(
             `UPDATE routines SET next_run_at=?,last_enqueued_at=?,updated_at=?
@@ -3220,10 +3490,18 @@ export class Registry {
     }).immediate();
   }
 
-  enqueueRoutineNow(routineId: string, now = Date.now()): AutomationJob {
+  enqueueRoutineNow(routineId: string, now = Date.now(), expectedRevision?: number): AutomationJob {
     return this.db.transaction(() => {
       const routine = this.getRoutine(routineId);
       if (routine === null) throw new Error("routine not found");
+      if (expectedRevision !== undefined && routine.revision !== expectedRevision) throw new RevisionConflictError("routine revision conflict");
+      if (routine.deletedAt !== null || !routine.enabled) throw new Error("routine is deleted or paused");
+      const active = this.#activeRoutineJob(routineId);
+      if (active !== null) return active;
+      if (routine.schedule?.kind === "once" && routine.lastEnqueuedAt !== null) {
+        const latest = this.db.query("SELECT * FROM automation_jobs WHERE routine_id=? ORDER BY created_at DESC,scheduled_for DESC LIMIT 1").get(routineId) as AutomationJobRow | null;
+        if (latest?.status === "completed") return automationJobFromRow(latest);
+      }
       const agent = this.getAgent(routine.agentId);
       if (
         agent === null ||
@@ -3245,8 +3523,8 @@ export class Registry {
           `INSERT INTO automation_jobs(
              job_id,routine_id,routine_revision,agent_id,agent_revision,
              message,requested_workspace_pool_id,status,attempt_count,
-             scheduled_for,available_at,created_at,updated_at
-           ) VALUES(?,?,?,?,?,?,?,'queued',0,?,?,?,?)`,
+             scheduled_for,available_at,created_at,updated_at,delivery_json
+           ) VALUES(?,?,?,?,?,?,?,'queued',0,?,?,?,?,?)`,
         )
         .run(
           jobId,
@@ -3260,7 +3538,11 @@ export class Registry {
           now,
           now,
           now,
+          JSON.stringify(routine.delivery),
         );
+      if (routine.schedule?.kind === "once") {
+        this.db.query("UPDATE routines SET last_enqueued_at=?,updated_at=? WHERE routine_id=?").run(now, now, routineId);
+      }
       return this.getAutomationJob(jobId)!;
     }).immediate();
   }
@@ -3275,14 +3557,55 @@ export class Registry {
   listAutomationJobs(input: {
     routineId?: string | null;
     status?: AutomationJob["status"] | null;
+    limit?: number;
+    offset?: number;
+    summary?: boolean;
   } = {}): AutomationJob[] {
-    const rows = this.db
-      .query("SELECT * FROM automation_jobs ORDER BY created_at DESC,job_id DESC")
-      .all() as AutomationJobRow[];
-    return rows
-      .map(automationJobFromRow)
-      .filter((job) => input.routineId == null || job.routineId === input.routineId)
-      .filter((job) => input.status == null || job.status === input.status);
+    const [limit, offset] = automationListPagination(input);
+    const conditions: string[] = [];
+    const parameters: (string | number)[] = [];
+    if (input.routineId != null) {
+      conditions.push("routine_id=?");
+      parameters.push(input.routineId);
+    }
+    if (input.status != null) {
+      conditions.push("status=?");
+      parameters.push(input.status);
+    }
+    // Large result bodies never cross the SQLite boundary for history summaries.
+    // Keep complete errors so the service can redact before clipping public text.
+    const projection = input.summary
+      ? `job_id,routine_id,routine_revision,agent_id,agent_revision,'' AS message,
+         requested_workspace_pool_id,delivery_json,delivery_announcement_id,delivery_error,
+         status,revision,attempt_count,lease_owner,lease_until,scheduled_for,available_at,
+         '' AS result_text,error_text,created_at,started_at,completed_at,updated_at,
+         message!='' AS message_truncated,0 AS error_text_truncated`
+      : "*";
+    return (this.db.query(
+      `SELECT ${projection} FROM automation_jobs ${conditions.length ? `WHERE ${conditions.join(" AND ")}` : ""}
+       ORDER BY created_at DESC,job_id DESC LIMIT ? OFFSET ?`,
+    ).all(...parameters, limit, offset) as AutomationJobRow[]).map(automationJobFromRow);
+  }
+
+  listUnpublishedAutomationJobs(limit = 10): AutomationJob[] {
+    return (this.db.query(
+      `SELECT * FROM automation_jobs WHERE status IN ('completed','failed')
+       AND json_extract(delivery_json,'$.kind')!='none'
+       AND delivery_announcement_id='' AND delivery_error=''
+       ORDER BY completed_at,created_at,job_id LIMIT ?`,
+    ).all(Math.max(0, Math.floor(limit))) as AutomationJobRow[]).map(automationJobFromRow);
+  }
+
+  recordAutomationDelivery(jobId: string, expectedAttempt: number, announcementId: string, error = ""): boolean {
+    // Manual retry reuses jobId, so both first settlement and identical replay
+    // must be fenced by the attempt the publisher actually observed.
+    const changed = this.db.query(
+      `UPDATE automation_jobs SET delivery_announcement_id=?,delivery_error=?
+       WHERE job_id=? AND attempt_count=? AND status IN ('completed','failed')
+       AND ((delivery_announcement_id='' AND delivery_error='')
+         OR (delivery_announcement_id=? AND delivery_error=?))`,
+    ).run(announcementId, error, jobId, expectedAttempt, announcementId, error);
+    return Number(changed.changes) === 1;
   }
 
   planAutomationJob(jobId: string, nodeId: string, now = Date.now()): ResourcePlan {
@@ -3303,6 +3626,8 @@ export class Registry {
     if (activeNodeLeases >= node.maxConcurrentRuns) {
       return { jobId, runnable: false, reason: "execution node is at capacity", nodeId, workspacePoolId: null };
     }
+    const recoveryLease = job.status === "running" ? this.getActiveResourceLease(jobId) : null;
+    const requestedPoolId = recoveryLease?.workspacePoolId ?? job.requestedWorkspacePoolId;
     const pools = (this.db
       .query(
         `SELECT * FROM workspace_pools
@@ -3311,8 +3636,8 @@ export class Registry {
       .all(nodeId) as WorkspacePoolRow[]).map(workspacePoolFromRow);
     for (const pool of pools) {
       if (
-        job.requestedWorkspacePoolId !== null &&
-        pool.workspacePoolId !== job.requestedWorkspacePoolId
+        requestedPoolId !== null &&
+        pool.workspacePoolId !== requestedPoolId
       ) continue;
       const activePoolLeases = Number(
         (this.db
@@ -3363,18 +3688,28 @@ export class Registry {
         .all(now, now) as AutomationJobRow[];
       for (const row of candidates) {
         const job = automationJobFromRow(row);
+        if (job.status === "queued") {
+          const routine = this.getRoutine(job.routineId);
+          const agent = this.getAgent(job.agentId);
+          const reason = routine === null || routine.deletedAt !== null ? "routine deleted" : !routine.enabled ? "routine paused" :
+            agent === null || !agent.enabled || !agent.capabilityPacks.includes("assistant") ? "routine Agent is unavailable or lacks assistant capability" : null;
+          if (reason !== null) {
+            this.#cancelQueuedRoutineJobs(job.routineId, reason, now);
+            continue;
+          }
+        }
+        if (this.db.query("SELECT 1 FROM automation_jobs WHERE routine_id=? AND job_id!=? AND status='running' LIMIT 1").get(job.routineId, job.jobId)) continue;
+        const previous = this.getActiveResourceLease(job.jobId);
+        // Respect either side of a live lease, even if persisted timestamps
+        // became inconsistent. An expired attempt recovers its same workspace.
+        if (previous !== null && previous.leaseUntil > now) continue;
         const plan = this.planAutomationJob(job.jobId, nodeId, now);
         if (!plan.runnable || plan.workspacePoolId === null) continue;
         const pool = this.getWorkspacePool(plan.workspacePoolId)!;
-        this.db
-          .query(
-            `UPDATE resource_leases SET state='expired',updated_at=?
-             WHERE job_id=? AND state='active'`,
-          )
-          .run(now, job.jobId);
-        const leaseId = crypto.randomUUID();
-        const allocationId = crypto.randomUUID();
-        const allocationPath = join(pool.rootPath, `run-${allocationId}`);
+        const recovery = job.status === "running" ? previous : null;
+        const leaseId = recovery?.leaseId ?? crypto.randomUUID();
+        const allocationId = recovery?.allocationId ?? crypto.randomUUID();
+        const allocationPath = recovery?.allocationPath ?? join(pool.rootPath, `run-${allocationId}`);
         const leaseUntil = now + leaseMs;
         const changed = this.db
           .query(
@@ -3393,7 +3728,10 @@ export class Registry {
             `INSERT INTO resource_leases(
                lease_id,job_id,node_id,workspace_pool_id,allocation_id,
                allocation_path,lease_owner,lease_until,state,created_at,updated_at
-             ) VALUES(?,?,?,?,?,?,?,?, 'active',?,?)`,
+             ) VALUES(?,?,?,?,?,?,?,?, 'active',?,?)
+             ON CONFLICT(lease_id) DO UPDATE SET
+               lease_owner=excluded.lease_owner,lease_until=excluded.lease_until,
+               state='active',updated_at=excluded.updated_at`,
           )
           .run(
             leaseId,
@@ -3506,11 +3844,15 @@ export class Registry {
       if (current.status !== "failed" && current.status !== "cancelled") {
         throw new Error("only a failed or cancelled automation job can be retried");
       }
+      const routine = this.getRoutine(current.routineId);
+      if (routine === null || !routine.enabled || routine.deletedAt !== null) throw new Error("routine is deleted or paused");
+      if (this.#activeRoutineJob(current.routineId) !== null) throw new Error("routine already has an active job");
       const changed = this.db
         .query(
           `UPDATE automation_jobs
            SET status='queued',revision=revision+1,lease_owner=NULL,
                lease_until=NULL,available_at=?,result_text='',error_text='',
+               delivery_announcement_id='',delivery_error='',
                started_at=NULL,completed_at=NULL,updated_at=?
            WHERE job_id=? AND revision=? AND status IN ('failed','cancelled')`,
         )
