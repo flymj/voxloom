@@ -42,6 +42,10 @@ export class AnnouncementScheduler {
   readonly #robots: Pick<RobotDeliverySink, "deliver"> | null;
   readonly #random: () => number;
   readonly #clock: () => number;
+  readonly #scheduledTasks: {
+    tick(now?: number): Promise<void>;
+    validateDelivery(announcement: AgentAnnouncement): string | null;
+  } | undefined;
   /** In-memory backoff for confirmation prompts that could not be shown yet. */
   readonly #promptRetries = new Map<string, { failures: number; nextAt: number }>();
   #timer: ReturnType<typeof setInterval> | null = null;
@@ -63,6 +67,11 @@ export class AnnouncementScheduler {
     random?: () => number;
     /** Wall clock for ticks started without an explicit time. */
     clock?: () => number;
+    /** Standing schedules use the same outbox, without granting tools to timer Runs. */
+    scheduledTasks?: {
+      tick(now?: number): Promise<void>;
+      validateDelivery(announcement: AgentAnnouncement): string | null;
+    };
   }) {
     if (options.workerId.trim() === "") throw new Error("announcement worker is required");
     if (!Number.isSafeInteger(options.leaseMs) || options.leaseMs < 1) {
@@ -86,6 +95,7 @@ export class AnnouncementScheduler {
     this.#robots = options.robots ?? null;
     this.#random = options.random ?? Math.random;
     this.#clock = options.clock ?? Date.now;
+    this.#scheduledTasks = options.scheduledTasks;
   }
 
   start(): void {
@@ -128,8 +138,14 @@ export class AnnouncementScheduler {
   async #tickOnce(startedAt: number, live: boolean): Promise<boolean> {
     const at = (floor: number) => live ? Math.max(floor, this.#clock()) : floor;
     const store = this.#registry.announcements();
-    const expired = store.expireRequests(startedAt);
-    const prompted = await this.#promptConfirmations(startedAt);
+    try {
+      await this.#scheduledTasks?.tick(live ? undefined : startedAt);
+    } catch {
+      // Retry schedule bookkeeping on the next tick; it must not starve
+      // ordinary conversation and robot announcements.
+    }
+    const expired = store.expireRequests(at(startedAt));
+    const prompted = await this.#promptConfirmations(at(startedAt));
     const noticed = await this.#noticeLostLeases(at(startedAt));
     const now = at(startedAt);
     if (now - this.#lastGrantPrune >= GRANT_PRUNE_INTERVAL_MS) {
@@ -145,6 +161,17 @@ export class AnnouncementScheduler {
       const pendingMemory = store.nextUnretainedDelivery();
       if (pendingMemory === null) return expired > 0 || prompted > 0 || noticed > 0;
       this.#retainMemory(pendingMemory, now);
+      return true;
+    }
+    let scheduleRefusal: string | null = null;
+    try { scheduleRefusal = this.#scheduledTasks?.validateDelivery(claimed.announcement) ?? null; }
+    catch { scheduleRefusal = "Unable to validate the standing schedule delivery authority."; }
+    if (scheduleRefusal !== null) {
+      store.settleDelivery({
+        announcementId: claimed.announcement.announcementId, targetId: claimed.target.targetId,
+        workerId: this.#workerId, outcome: "permanent_failure", providerMessageId: "",
+        error: this.#detail(scheduleRefusal), now: at(now),
+      });
       return true;
     }
     if (claimed.target.kind === "robot") {

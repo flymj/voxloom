@@ -7,7 +7,7 @@ import { Dispatcher } from "../src/dispatch/dispatcher.ts";
 import { DreamService } from "../src/dream/dream-service.ts";
 import type { ChannelEvent } from "../src/domain.ts";
 import * as runtimeHost from "../src/runtime/runtime-host.ts";
-import { Registry } from "../src/storage/registry.ts";
+import { REGISTRY_SCHEMA_VERSION, Registry } from "../src/storage/registry.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
 import { FakeChannel, FakeRuntime } from "./helpers/dispatch-fixture.ts";
 
@@ -195,14 +195,14 @@ test("schema 34 keeps shared identity additive without creating or dropping prot
   const invitation = own.registry.accounts().createInvitation({});
   const user = (await own.registry.accounts().register({ invitationCode: invitation.code,
     username: "alice", password: "correct horse battery staple" })).user;
-  expect(own.registry.schemaVersion()).toBe(43);
+  expect(own.registry.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
   expect(own.db.query("SELECT name FROM sqlite_master WHERE name='resource_owners'").all()).toEqual([]);
   own.db.exec("CREATE TABLE resource_owners(resource_kind TEXT,resource_id TEXT,owner_user_id TEXT)");
   own.db.query("INSERT INTO resource_owners VALUES('agent',?,?)").run(own.agent.agentId, user.userId);
   own.db.exec("UPDATE schema_meta SET version=33");
   const reopened = Registry.open(own.path);
   try {
-    expect(reopened.schemaVersion()).toBe(43);
+    expect(reopened.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
     expect(reopened.accounts().getUser(user.userId)).toEqual(user);
     expect(reopened.getAgent(own.agent.agentId)).toEqual(own.agent);
     expect(reopened.resolveInstallationAgent(own.installation)).toEqual(own.agent);

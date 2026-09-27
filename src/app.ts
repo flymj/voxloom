@@ -60,6 +60,7 @@ import {
   AutomationScheduler,
   ensureLocalAutomationResources,
 } from "./automation/scheduler.ts";
+import { RoutineEffects } from "./automation/effects.ts";
 import { AnnouncementScheduler } from "./announcements/scheduler.ts";
 import { RobotDeliverySink } from "./notify/robot-sink.ts";
 
@@ -707,6 +708,7 @@ export class AppHost {
         nodeId: automationResources.nodeId,
         workerId: `voxloom-automation:${process.pid}`,
         leaseMs: 30_000,
+        knownSecrets,
       });
       announcementScheduler = new AnnouncementScheduler({
         registry,
@@ -717,6 +719,7 @@ export class AppHost {
         maxAttempts: 5,
         knownSecrets,
         robots: new RobotDeliverySink({ registry, credentials }),
+        scheduledTasks: new RoutineEffects({ registry, channels, knownSecrets }),
       });
       dreamScheduler = new DreamScheduler({
         registry,

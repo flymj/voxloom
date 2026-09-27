@@ -57,6 +57,7 @@ import {
 import { CodingTaskExecutionCoordinator } from "../coding/task-execution-coordinator.ts";
 import { CodingDeliveryCommandService } from "../coding/delivery-command-service.ts";
 import { handleRobotPushCommand } from "../notify/robot-push-commands.ts";
+import { handleRoutineCommand } from "../automation/routine-commands.ts";
 import { humanTriggeredEvent } from "../runtime/host-grant.ts";
 import type { CodingTaskExecutor } from "../coding/task-scheduler.ts";
 import type { CodingTaskRecord } from "../coding/task-model.ts";
@@ -620,6 +621,14 @@ export class Dispatcher {
       if (roomPrompt === null && humanTriggeredEvent(event) && event.messageType === "text") {
         const pushReply = handleRobotPushCommand({
           registry: this.#registry,
+          installationId: installation.installationId,
+          senderId: event.senderId,
+          text: event.text,
+          inboxId: inbox.inboxId,
+          now,
+        }) ?? handleRoutineCommand({
+          registry: this.#registry,
+          knownSecrets: this.#knownSecrets(),
           installationId: installation.installationId,
           senderId: event.senderId,
           text: event.text,

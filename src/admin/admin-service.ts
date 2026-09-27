@@ -29,6 +29,7 @@ import type { RepositoryBindingsInput } from "./repository-bindings.ts";
 import { CodingTaskService } from "../coding/task-service.ts";
 import { createWaitingPromptAnchor } from "../coding/task-lineage.ts";
 import type { CodingTaskStatus } from "../coding/task-model.ts";
+import { RoutineService } from "../automation/routine-service.ts";
 import type {
   AutomationJob,
   ExecutionNodeCreate,
@@ -716,6 +717,10 @@ export class AdminService {
 
   robots(): RobotAdmin {
     return new RobotAdmin(this.#registry, this.#credentials, this.#now);
+  }
+
+  scheduledRoutines(): RoutineService {
+    return new RoutineService({ registry: this.#registry, now: this.#now, knownSecrets: () => this.#credentials.redactionSecrets() });
   }
 
   async createAnnouncementDraft(input: {

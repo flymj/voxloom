@@ -14,7 +14,7 @@ import {
 } from "../src/domain.ts";
 import { inspectConnectionReadiness } from "../src/doctor.ts";
 import { CredentialStore } from "../src/secrets/credential-store.ts";
-import { Registry } from "../src/storage/registry.ts";
+import { REGISTRY_SCHEMA_VERSION, Registry } from "../src/storage/registry.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
 
 const roots: string[] = [];
@@ -262,7 +262,7 @@ test("v30 migration preserves configuration and moves PZone cursors to canonical
   before.close();
   const registry = Registry.open(paths.registryDb);
   closables.push(registry);
-  expect(registry.schemaVersion()).toBe(43);
+  expect(registry.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
   const raw = new Database(paths.registryDb, { strict: true });
   try {
     for (const row of original) {

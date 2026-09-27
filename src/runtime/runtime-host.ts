@@ -20,7 +20,9 @@ import { AgentSkillStore } from "../skills/agent-skill-store.ts";
 import { AgentSkillManagerService } from "../skills/agent-skill-manager.ts";
 import { createAgentSkillSourceResolver } from "../skills/agent-skill-source.ts";
 import { RobotPushBroker, robotPushInstruction } from "../notify/robot-push-broker.ts";
-import { ownerSurfaceEvent } from "./host-grant.ts";
+import { RoutineBroker, routineInstruction } from "../automation/routine-broker.ts";
+import { createRoutineProvider, ROUTINE_OPERATIONS, ROUTINE_PROVIDER_ID } from "../automation/routine-provider.ts";
+import { humanTriggeredEvent, ownerSurfaceEvent } from "./host-grant.ts";
 import { ROBOT_PUSH_OPERATIONS, ROBOT_PUSH_PROVIDER_ID, createRobotPushProvider } from "../notify/robot-push-provider.ts";
 import {
   appendKnowloomInstruction,
@@ -613,6 +615,10 @@ export class RuntimeHost implements CodingRuntimePort {
       if (options.sessionStore instanceof Registry) {
         runtimeOptions.hostCapabilities = [
           createRobotPushProvider(new RobotPushBroker({
+            registry: options.sessionStore,
+            ...(options.knownSecrets === undefined ? {} : { knownSecrets: options.knownSecrets }),
+          })),
+          createRoutineProvider(new RoutineBroker({
             registry: options.sessionStore,
             ...(options.knownSecrets === undefined ? {} : { knownSecrets: options.knownSecrets }),
           })),
@@ -1489,6 +1495,13 @@ export class RuntimeHost implements CodingRuntimePort {
     const repositoryScope = await this.#prepareRepositoryScope(input);
     const hostSkillBinding = this.#hostSkillBinding(input);
     const robotPush = this.#robotPushGrant(input, clientRequestId);
+    const routine = this.#routineGrant(input, clientRequestId);
+    const capabilityBindings = [robotPush?.binding, routine?.binding].filter((binding): binding is inProcess.HostCapabilityBinding => binding !== undefined);
+    const firstBinding = capabilityBindings[0];
+    if (firstBinding !== undefined && capabilityBindings.some(binding => binding.subject_id !== firstBinding.subject_id || binding.subject_revision !== firstBinding.subject_revision)) {
+      throw runtimeContractError("Host capability subjects must match");
+    }
+    const hostCapabilityBinding = firstBinding === undefined ? undefined : { ...firstBinding, grants: capabilityBindings.flatMap(binding => binding.grants) };
     const submitParams: Record<string, unknown> = {
       skill_scope: skillScope,
       ...(repositoryScope === undefined ? {} : { repository_scope: repositoryScope }),
@@ -1509,6 +1522,7 @@ export class RuntimeHost implements CodingRuntimePort {
           [
             ...this.#agentSkillInstructions(input, hostSkillBinding),
             ...(robotPush === undefined ? [] : [robotPush.instruction]),
+            ...(routine === undefined ? [] : [routine.instruction]),
             ...inboundFileInstructions(input.files),
           ],
           input.knowloomKbs,
@@ -1534,9 +1548,9 @@ export class RuntimeHost implements CodingRuntimePort {
     const submitted = await this.#dispatchResult(
       "runtime.coding.submit_run",
       submitParams,
-      hostSkillBinding === undefined && robotPush === undefined ? undefined : {
+      hostSkillBinding === undefined && hostCapabilityBinding === undefined ? undefined : {
         ...(hostSkillBinding === undefined ? {} : { hostSkillBinding }),
-        ...(robotPush === undefined ? {} : { hostCapabilityBinding: robotPush.binding }),
+        ...(hostCapabilityBinding === undefined ? {} : { hostCapabilityBinding }),
       },
     );
     return this.#runIdFromResult(submitted);
@@ -1581,11 +1595,33 @@ export class RuntimeHost implements CodingRuntimePort {
     };
   }
 
+  /** Only a fresh human conversation submission can mint schedule authority. */
+  #routineGrant(input: GenericRunInput, clientRequestId: string):
+    { binding: inProcess.HostCapabilityBinding; instruction: string } | undefined {
+    if (input.hostGrant?.source !== "conversation" || input.chatIsolation === true || input.agentId === undefined || !(this.#sessionStore instanceof Registry)) return undefined;
+    const registry = this.#sessionStore;
+    const grant = input.hostGrant;
+    const agent = registry.getAgentRevision(input.agentId, input.instructionRevision);
+    const current = registry.getAgent(input.agentId);
+    const installation = registry.getInstallation(grant.installationId);
+    if (agent === null || agent.kind !== "local" || !agent.capabilityPacks.includes("assistant") || current?.enabled !== true || current.kind !== "local" ||
+      installation === null || !installation.enabled || installation.state !== "active" || installation.agentId !== agent.agentId || !grant.senderId ||
+      !humanTriggeredEvent({ provider: installation.provider, senderId: grant.senderId })) return undefined;
+    registry.recordRoutineGrant({ clientRequestId, agentId: agent.agentId, agentRevision: agent.revision, installationId: grant.installationId,
+      senderId: grant.senderId, senderDisplayName: grant.senderDisplayName, requestText: grant.requestText });
+    return {
+      binding: { schema_version: "flyclaw.runtime.host-capability-binding.v1", subject_id: agent.agentId, subject_revision: agent.revision,
+        grants: [{ provider_id: ROUTINE_PROVIDER_ID, operations: [...ROUTINE_OPERATIONS] }] },
+      instruction: routineInstruction,
+    };
+  }
+
   #hostSkillBinding(input: GenericRunInput): inProcess.HostSkillBinding | undefined {
     // Host control grants belong only to human-triggered runs (spec
     // 2026-09-27 V0): dream/observer/team/routine runs read untrusted
     // transcripts and must not mutate the Agent's profile.
-    if (input.hostGrant === undefined) return undefined;
+    if (input.hostGrant === undefined || input.chatIsolation === true ||
+      (input.hostGrant.source !== "conversation" && input.hostGrant.source !== "coding_task")) return undefined;
     if (input.agentId === undefined || this.#agentSkillManager === null || !(this.#sessionStore instanceof Registry)) return undefined;
     const agent = this.#sessionStore.getAgentRevision(input.agentId, input.instructionRevision);
     if (agent === null || agent.kind !== "local") throw runtimeContractError("Agent Skill management requires an existing local Agent revision");

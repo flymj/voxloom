@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { Registry } from "../src/storage/registry.ts";
+import { REGISTRY_SCHEMA_VERSION, Registry } from "../src/storage/registry.ts";
 
 const roots: string[] = [];
 const registries: Registry[] = [];
@@ -106,7 +106,7 @@ describe("Agent Skill revision persistence", () => {
 
     const registry = Registry.open(path);
     registries.push(registry);
-    expect(registry.schemaVersion()).toBe(43);
+    expect(registry.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
     expect(registry.getAgent("00000000-0000-4000-8000-000000000037")?.skills).toEqual([]);
     expect(registry.getAgentRevision("00000000-0000-4000-8000-000000000037", 1)?.skills).toEqual([]);
   });

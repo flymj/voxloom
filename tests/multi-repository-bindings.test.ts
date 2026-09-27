@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Registry, RevisionConflictError } from "../src/storage/registry.ts";
+import { REGISTRY_SCHEMA_VERSION, Registry, RevisionConflictError } from "../src/storage/registry.ts";
 import { registryContinuityDigest, registryContinuitySnapshot } from "../src/deploy/registry-continuity.ts";
 
 const roots: string[] = [];
@@ -149,7 +149,7 @@ describe("conversation repository bindings", () => {
     const db = new Database(path); db.exec("DROP TABLE IF EXISTS installation_repository_bindings; UPDATE schema_meta SET version=38"); db.close();
     const before = registryContinuityDigest(path);
     const reopened = Registry.open(path); handles.push(reopened);
-    expect(reopened.schemaVersion()).toBe(43);
+    expect(reopened.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
     expect(reopened.getInstallation(bound.installationId)?.repositoryBindings).toEqual([{
       bindingId: expect.any(String), codingWorkspaceId: a.codingWorkspaceId, ordinal: 0, revision: 1, accessMode: "controlled_write", isDefault: true,
     }]);

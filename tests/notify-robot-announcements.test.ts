@@ -95,7 +95,6 @@ describe("registry v43", () => {
 
     const upgraded = open(first.path);
     expect(upgraded.registry.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
-    expect(REGISTRY_SCHEMA_VERSION).toBe(43);
     const after = upgraded.store.get("legacy")!;
     expect(after).toMatchObject({ status: before.status, origin: "operator", title: "", links: [], request: null });
     expect(after.targets).toEqual([expect.objectContaining({ kind: "conversation", installationId: "installation-a", status: "pending" })]);

@@ -1,4 +1,54 @@
 import { z } from "zod";
+import { routineScheduleInputSchema, type RoutineSchedule } from "./schedule.ts";
+
+export type RoutineOwner =
+  | { kind: "operator" }
+  | { kind: "conversation"; installationId: string; senderId: string; senderDisplayName: string };
+export type RoutineDelivery =
+  | { kind: "none" }
+  | { kind: "conversation"; installationId: string }
+  | { kind: "robot"; robotId: string };
+
+export const routineOwnerSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("operator") }).strict(),
+  z.object({ kind: z.literal("conversation"), installationId: z.string().min(1), senderId: z.string().min(1), senderDisplayName: z.string() }).strict(),
+]);
+export const routineDeliverySchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("none") }).strict(),
+  z.object({ kind: z.literal("conversation"), installationId: z.string().min(1) }).strict(),
+  z.object({ kind: z.literal("robot"), robotId: z.string().min(1) }).strict(),
+]);
+
+export interface RoutineRunGrant {
+  clientRequestId: string;
+  agentId: string;
+  agentRevision: number;
+  installationId: string;
+  senderId: string;
+  senderDisplayName: string;
+  requestText: string;
+  createdAt: number;
+}
+
+export interface RoutineRequest {
+  requestId: string;
+  commandId: string;
+  agentId: string;
+  installationId: string;
+  senderId: string;
+  senderDisplayName: string;
+  operation: "create" | "update" | "pause" | "resume" | "delete" | "run_now";
+  payload: Record<string, unknown>;
+  confirmCode: string;
+  status: "pending" | "confirmed" | "cancelled" | "expired";
+  createdAt: number;
+  expiresAt: number;
+  promptedAt: number | null;
+  promptAttempts: number;
+  nextPromptAt: number;
+  result: { routineId: string; jobId?: string } | null;
+}
+export type RoutineRequestCreate = Pick<RoutineRequest, "commandId" | "agentId" | "installationId" | "senderId" | "senderDisplayName" | "operation" | "payload" | "confirmCode" | "expiresAt"> & { now: number; requestId?: string };
 
 const labelSchema = z
   .string()
@@ -38,6 +88,9 @@ export const routineCreateSchema = z
     everySeconds: z.number().int().positive().max(365 * 24 * 60 * 60),
     workspacePoolId: z.string().uuid().nullable().default(null),
     firstRunAt: z.number().int().nonnegative(),
+    schedule: routineScheduleInputSchema.optional(),
+    owner: routineOwnerSchema.optional(),
+    delivery: routineDeliverySchema.optional(),
   })
   .strict();
 
@@ -64,12 +117,17 @@ export interface Routine {
   displayName: string;
   agentId: string;
   message: string;
+  messageTruncated?: boolean;
   everySeconds: number;
   workspacePoolId: string | null;
   enabled: boolean;
   revision: number;
   nextRunAt: number;
   lastEnqueuedAt: number | null;
+  schedule: RoutineSchedule | null;
+  owner: RoutineOwner;
+  delivery: RoutineDelivery;
+  deletedAt: number | null;
 }
 
 export type AutomationJobStatus =
@@ -86,7 +144,12 @@ export interface AutomationJob {
   agentId: string;
   agentRevision: number;
   message: string;
+  messageTruncated?: boolean;
+  errorTextTruncated?: boolean;
   requestedWorkspacePoolId: string | null;
+  delivery: RoutineDelivery;
+  deliveryAnnouncementId: string;
+  deliveryError: string;
   status: AutomationJobStatus;
   revision: number;
   attemptCount: number;

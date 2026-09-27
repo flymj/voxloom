@@ -33,7 +33,7 @@ import {
   roomIdOf,
 } from "../src/channels/pzone/payload.ts";
 import { pzoneCursorScope, type ChannelConnection, type ChannelEvent } from "../src/domain.ts";
-import { Registry } from "../src/storage/registry.ts";
+import { REGISTRY_SCHEMA_VERSION, Registry } from "../src/storage/registry.ts";
 import { Dispatcher } from "../src/dispatch/dispatcher.ts";
 import { AnnouncementScheduler } from "../src/announcements/scheduler.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
@@ -1639,7 +1639,7 @@ test("schema v29 databases upgrade with their connections intact", () => {
     `);
     legacy.close();
     const registry = Registry.open(dbPath);
-    expect(registry.schemaVersion()).toBe(43);
+    expect(registry.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
     expect(registry.getConnection("conn-old")?.provider).toBe("dingtalk");
     registry.createConnection({
       connectionId: "conn-new",
