@@ -1,16 +1,24 @@
 import { Database } from "bun:sqlite";
 import crypto from "node:crypto";
 
-import type {
-  AgentAnnouncement,
-  AnnouncementEvent,
-  AnnouncementEventType,
-  AnnouncementStatus,
-  AnnouncementTarget,
-  AnnouncementTargetSnapshot,
-  ClaimedAnnouncementDelivery,
+import {
+  destinationKey,
+  isRobotTarget,
+  type AgentAnnouncement,
+  type AnnouncementEvent,
+  type AnnouncementEventType,
+  type AnnouncementLink,
+  type AnnouncementOrigin,
+  type AnnouncementRequest,
+  type AnnouncementStatus,
+  type AnnouncementTarget,
+  type AnnouncementTargetSnapshot,
+  type ClaimedAnnouncementDelivery,
 } from "./model.ts";
 import type { Provider } from "../domain.ts";
+
+/** Sliding window for robot sends (spec: at most rate_per_minute in any 60 s). */
+export const ROBOT_SEND_WINDOW_MS = 60_000;
 
 interface AnnouncementRow {
   announcement_id: string;
@@ -27,18 +35,34 @@ interface AnnouncementRow {
   created_at: number;
   confirmed_at: number | null;
   updated_at: number;
+  origin: AnnouncementOrigin;
+  title: string;
+  links_json: string;
+  requester_installation_id: string;
+  requester_sender_id: string;
+  requester_display_name: string;
+  source_kind: string;
+  source_id: string;
+  source_run_id: string;
+  intent_anchor: string;
+  confirm_code: string;
+  expires_at: number | null;
 }
 
 interface TargetRow {
   announcement_id: string;
   target_id: string;
   ordinal: number;
-  installation_id: string;
-  provider: Provider;
-  connection_id: string;
-  conversation_id: string;
-  conversation_kind: "group" | "direct";
-  sender_id: string;
+  target_kind: "conversation" | "robot";
+  destination_key: string;
+  installation_id: string | null;
+  provider: Provider | null;
+  connection_id: string | null;
+  conversation_id: string | null;
+  conversation_kind: "group" | "direct" | null;
+  sender_id: string | null;
+  binding_id: string;
+  robot_id: string;
   display_name: string;
   status: AnnouncementTarget["status"];
   attempt_count: number;
@@ -91,15 +115,7 @@ function eventFromRow(row: EventRow): AnnouncementEvent {
 }
 
 function targetFromRow(row: TargetRow): AnnouncementTarget {
-  return {
-    targetId: row.target_id,
-    installationId: row.installation_id,
-    provider: row.provider,
-    connectionId: row.connection_id,
-    conversationId: row.conversation_id,
-    conversationKind: row.conversation_kind,
-    senderId: row.sender_id,
-    displayName: row.display_name,
+  const state = {
     ordinal: Number(row.ordinal),
     status: row.status,
     attemptCount: Number(row.attempt_count),
@@ -112,6 +128,37 @@ function targetFromRow(row: TargetRow): AnnouncementTarget {
     memoryRetained: row.memory_retained === 1,
     updatedAt: Number(row.updated_at),
   };
+  if (row.target_kind === "robot") {
+    return {
+      kind: "robot",
+      targetId: row.target_id,
+      bindingId: row.binding_id,
+      robotId: row.robot_id,
+      displayName: row.display_name,
+      ...state,
+    };
+  }
+  return {
+    kind: "conversation",
+    targetId: row.target_id,
+    installationId: row.installation_id!,
+    provider: row.provider!,
+    connectionId: row.connection_id!,
+    conversationId: row.conversation_id!,
+    conversationKind: row.conversation_kind!,
+    senderId: row.sender_id!,
+    displayName: row.display_name,
+    ...state,
+  };
+}
+
+export class AnnouncementRequestError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "AnnouncementRequestError";
+    this.code = code;
+  }
 }
 
 export class AnnouncementStore {
@@ -127,6 +174,10 @@ export class AnnouncementStore {
     body: string;
     targets: AnnouncementTargetSnapshot[];
     now: number;
+    origin?: AnnouncementOrigin;
+    title?: string;
+    links?: readonly AnnouncementLink[];
+    request?: Omit<AnnouncementRequest, "confirmCode" | "expiresAt"> & { confirmCode?: string; expiresAt?: number | null };
   }): AgentAnnouncement {
     const commandId = text(input.commandId, "announcement command", 500);
     const announcementId = text(input.announcementId, "announcement id", 500);
@@ -143,27 +194,48 @@ export class AnnouncementStore {
     if (input.targets.length === 0 || input.targets.length > 100) {
       throw new Error("announcement targets are invalid");
     }
+    const origin = input.origin ?? "operator";
+    if (origin === "agent_request" && (input.request === undefined || input.targets.some((target) => !isRobotTarget(target)))) {
+      throw new Error("an Agent request targets robots only and carries its requester");
+    }
     const ids = new Set<string>();
-    const installations = new Set<string>();
+    const destinations = new Set<string>();
     const targets = input.targets.map((target, index) => {
       const targetId = text(target.targetId, "announcement target id", 500);
-      const installationId = text(target.installationId, "announcement installation", 500);
-      if (ids.has(targetId) || installations.has(installationId)) {
+      const key = destinationKey(target);
+      if (ids.has(targetId) || destinations.has(key)) {
         throw new Error("announcement targets must be unique");
       }
       ids.add(targetId);
-      installations.add(installationId);
+      destinations.add(key);
+      if (isRobotTarget(target)) {
+        return {
+          kind: "robot" as const,
+          targetId,
+          bindingId: text(target.bindingId, "announcement robot binding", 500),
+          robotId: text(target.robotId, "announcement robot", 500),
+          ordinal: index,
+          displayName: target.displayName.trim().slice(0, 500),
+        };
+      }
+      const installationId = text(target.installationId, "announcement installation", 500);
       if (target.conversationKind !== "group" && target.conversationKind !== "direct") {
         throw new Error("announcement conversation kind is invalid");
       }
       return {
         ...target,
+        kind: "conversation" as const,
         targetId,
         installationId,
         ordinal: index,
         displayName: target.displayName.trim().slice(0, 500),
       };
     });
+    const links = (input.links ?? []).map((link) => ({
+      title: text(link.title, "announcement link title", 40),
+      url: text(link.url, "announcement link url", 2_000),
+    }));
+    if (links.length > 3) throw new Error("announcement links are invalid");
     const event = this.#makeEvent({
       commandId,
       announcementId,
@@ -177,6 +249,22 @@ export class AnnouncementStore {
         prompt: text(input.prompt, "announcement prompt"),
         body: text(input.body, "announcement body"),
         targets,
+        ...(origin === "operator" ? {} : { origin }),
+        ...(input.title === undefined || input.title.trim() === "" ? {} : { title: text(input.title, "announcement title", 120) }),
+        ...(links.length === 0 ? {} : { links }),
+        ...(input.request === undefined ? {} : {
+          request: {
+            installationId: text(input.request.installationId, "announcement requester installation", 500),
+            senderId: text(input.request.senderId, "announcement requester", 500),
+            displayName: input.request.displayName.trim().slice(0, 500),
+            sourceKind: input.request.sourceKind,
+            sourceId: text(input.request.sourceId, "announcement request source", 500),
+            sourceRunId: input.request.sourceRunId.trim().slice(0, 500),
+            intentAnchor: input.request.intentAnchor,
+            confirmCode: (input.request.confirmCode ?? "").trim().slice(0, 16),
+            expiresAt: input.request.expiresAt ?? null,
+          },
+        }),
       },
     });
     this.#appendAndApply(event);
@@ -196,6 +284,10 @@ export class AnnouncementStore {
       expectedType: "draft_edited",
       mutate: () => {
         const current = this.#required(input.announcementId);
+        if (current.origin === "agent_request") {
+          // The requester confirms exactly what they were shown.
+          throw new Error("an Agent request cannot be edited");
+        }
         if (current.status !== "draft" || current.revision !== input.expectedRevision) {
           throw new Error("announcement draft revision conflict");
         }
@@ -223,6 +315,9 @@ export class AnnouncementStore {
       expectedType: "confirmed",
       mutate: () => {
         const current = this.#required(input.announcementId);
+        if (current.origin === "agent_request") {
+          throw new Error("only the requester can confirm an Agent request");
+        }
         if (current.status !== "draft" || current.revision !== input.expectedRevision) {
           throw new Error("announcement confirmation revision conflict");
         }
@@ -275,20 +370,51 @@ export class AnnouncementStore {
     if (!Number.isSafeInteger(input.leaseMs) || input.leaseMs < 1) {
       throw new Error("announcement lease is invalid");
     }
+    // IMMEDIATE: the robot window count and the send reservation must be one
+    // atomic step across processes sharing this registry.
     return this.db.transaction(() => {
+      // A robot row whose lease expired may already have been posted (the
+      // worker died or stalled after sending). DingTalk has no idempotency key,
+      // so it is dead-lettered as outcome_unknown instead of being resent.
+      const stale = this.db.query(
+        `SELECT announcement_id,target_id,attempt_count FROM agent_announcement_delivery_schedule
+         WHERE target_kind='robot' AND status='processing' AND lease_until IS NOT NULL AND lease_until<=?`,
+      ).all(now) as Array<{ announcement_id: string; target_id: string; attempt_count: number }>;
+      for (const lost of stale) {
+        this.#appendAndApply(this.#makeEvent({
+          commandId: `lease-lost:${lost.announcement_id}:${lost.target_id}:${lost.attempt_count}`,
+          announcementId: lost.announcement_id,
+          targetId: lost.target_id,
+          type: "target_dead_lettered",
+          occurredAt: now,
+          payload: { error: "outcome_unknown: 投递在发送过程中中断，可能已送达，未自动重发；如确认未收到可手动重试" },
+        }));
+      }
+      // Robot rows are claimable only while their robot is enabled, not suspended, not
+      // banned, and under its sliding-window rate; a throttled robot never
+      // blocks conversation rows or other robots. A removed robot's rows stay
+      // claimable so delivery can dead-letter them.
       const row = this.db.query(
-        `SELECT * FROM agent_announcement_delivery_schedule
-         WHERE (
-           status IN ('pending','retry') AND available_at<=?
-         ) OR (
-           status='processing' AND lease_until IS NOT NULL AND lease_until<=?
-         )
-         ORDER BY created_at,announcement_id,ordinal LIMIT 1`,
-      ).get(now, now) as TargetRow | null;
+        `SELECT s.* FROM agent_announcement_delivery_schedule s
+         LEFT JOIN notify_robots r ON s.target_kind='robot' AND r.robot_id=s.robot_id
+         WHERE ((s.status IN ('pending','retry') AND s.available_at<=?1)
+             OR (s.status='processing' AND s.lease_until IS NOT NULL AND s.lease_until<=?1))
+           AND (s.target_kind='conversation' OR r.robot_id IS NULL OR (
+             r.enabled=1 AND r.health<>'suspended' AND r.blocked_until<=?1 AND
+             (SELECT COUNT(*) FROM notify_robot_sends w WHERE w.robot_id=r.robot_id AND w.sent_at>?2) < r.rate_per_minute))
+         ORDER BY s.created_at,s.announcement_id,s.ordinal LIMIT 1`,
+      ).get(now, now - ROBOT_SEND_WINDOW_MS) as TargetRow | null;
       if (row === null) return null;
       const attemptCount = Number(row.attempt_count) + 1;
       const leaseUntil = now + input.leaseMs;
       if (!Number.isSafeInteger(leaseUntil)) throw new Error("announcement lease overflows");
+      if (row.target_kind === "robot") {
+        this.db.query(
+          `INSERT INTO notify_robot_sends(robot_id,sent_at,announcement_id,target_id,attempt)
+           VALUES(?,?,?,?,?) ON CONFLICT(announcement_id,target_id,attempt) DO UPDATE SET sent_at=excluded.sent_at`,
+        ).run(row.robot_id, now, row.announcement_id, row.target_id, attemptCount);
+        this.db.query("DELETE FROM notify_robot_sends WHERE sent_at<?").run(now - 24 * 60 * 60_000);
+      }
       this.#appendAndApply(this.#makeEvent({
         commandId: `claim:${row.announcement_id}:${row.target_id}:${attemptCount}:${crypto.randomUUID()}`,
         announcementId: row.announcement_id,
@@ -301,14 +427,29 @@ export class AnnouncementStore {
         announcement: this.#required(row.announcement_id),
         target: this.#target(row.announcement_id, row.target_id)!,
       };
-    })();
+    }).immediate();
+  }
+
+  /** Earliest moment a robot row could become claimable again (for scheduler pacing and tests). */
+  robotNextSlot(robotId: string, now: number): number {
+    const row = this.db.query(
+      `SELECT r.rate_per_minute AS rate, r.blocked_until AS blocked,
+         (SELECT COUNT(*) FROM notify_robot_sends w WHERE w.robot_id=r.robot_id AND w.sent_at>?2) AS used,
+         (SELECT MIN(sent_at) FROM notify_robot_sends w WHERE w.robot_id=r.robot_id AND w.sent_at>?2) AS oldest
+       FROM notify_robots r WHERE r.robot_id=?1`,
+    ).get(robotId, now - ROBOT_SEND_WINDOW_MS) as { rate: number; blocked: number; used: number; oldest: number | null } | null;
+    if (row === null) return now;
+    const windowFree = Number(row.used) < Number(row.rate) || row.oldest === null ? now : Number(row.oldest) + ROBOT_SEND_WINDOW_MS;
+    return Math.max(now, Number(row.blocked), windowFree);
   }
 
   settleDelivery(input: {
     announcementId: string;
     targetId: string;
     workerId: string;
-    outcome: "delivered" | "transient_failure" | "permanent_failure";
+    outcome: "delivered" | "transient_failure" | "permanent_failure" | "throttled";
+    /** For throttled: when the robot's ban ends. */
+    availableAt?: number;
     providerMessageId: string;
     error: string;
     now: number;
@@ -332,6 +473,14 @@ export class AnnouncementStore {
           2_000,
         ),
       };
+    } else if (input.outcome === "throttled") {
+      // The provider ban is not the message's fault: the attempt is refunded.
+      type = "robot_throttled";
+      payload = {
+        error: text(input.error, "announcement delivery error", 4_000),
+        availableAt: timestamp(input.availableAt ?? occurredAt + 10 * 60_000),
+        attemptCount: Math.max(0, current.attemptCount - 1),
+      };
     } else if (input.outcome === "transient_failure") {
       type = "target_retry_scheduled";
       const delay = Math.min(30 * 60_000, 1_000 * 2 ** Math.min(10, current.attemptCount - 1));
@@ -352,6 +501,158 @@ export class AnnouncementStore {
       payload,
     }));
     return this.#required(input.announcementId);
+  }
+
+  /**
+   * An Agent-requested robot push. `direct` queues it immediately (the human's
+   * own message anchored the push); otherwise it waits as a draft until the
+   * same requester confirms its code or it expires.
+   */
+  createAgentRequest(input: Parameters<AnnouncementStore["createDraft"]>[0] & { direct: boolean }): AgentAnnouncement {
+    const { direct, ...draft } = input;
+    return this.db.transaction(() => {
+      const created = this.createDraft({ ...draft, origin: "agent_request" });
+      if (direct && created.status === "draft") {
+        this.#appendAndApply(this.#makeEvent({
+          commandId: `${text(input.commandId, "announcement command", 480)}:direct`,
+          announcementId: created.announcementId,
+          targetId: null,
+          type: "confirmed",
+          occurredAt: timestamp(input.now),
+          payload: { by: "intent_anchor" },
+        }));
+      }
+      return this.#required(created.announcementId);
+    }).immediate();
+  }
+
+  /** The pending Agent request a requester refers to by its code, scoped to them. */
+  findRequestByCode(input: { installationId: string; senderId: string; code: string }): AgentAnnouncement | null {
+    const row = this.db.query(
+      `SELECT announcement_id FROM agent_announcements
+       WHERE origin='agent_request' AND confirm_code=? AND requester_installation_id=? AND requester_sender_id=?
+       ORDER BY created_at DESC LIMIT 1`,
+    ).get(input.code.trim().toUpperCase(), input.installationId, input.senderId) as { announcement_id: string } | null;
+    return row === null ? null : this.get(row.announcement_id);
+  }
+
+  /** Whether any Agent request with this code exists in the installation (for “only the requester” replies). */
+  requestCodeExists(installationId: string, code: string): boolean {
+    return this.db.query(
+      `SELECT 1 FROM agent_announcements WHERE origin='agent_request' AND confirm_code=? AND requester_installation_id=? LIMIT 1`,
+    ).get(code.trim().toUpperCase(), installationId) !== null;
+  }
+
+  respondToRequest(input: {
+    commandId: string;
+    announcementId: string;
+    installationId: string;
+    senderId: string;
+    decision: "confirm" | "cancel";
+    now: number;
+  }): AgentAnnouncement {
+    const type: AnnouncementEventType = input.decision === "confirm" ? "requester_confirmed" : "draft_cancelled";
+    return this.#mutateUserCommand({
+      commandId: input.commandId,
+      announcementId: input.announcementId,
+      expectedType: type,
+      mutate: () => {
+        const current = this.#required(input.announcementId);
+        if (
+          current.origin !== "agent_request" || current.request === null ||
+          current.request.installationId !== input.installationId || current.request.senderId !== input.senderId
+        ) throw new AnnouncementRequestError("not_requester", "only the requester can answer this push request");
+        if (current.status !== "draft") throw new AnnouncementRequestError("not_pending", "this push request is no longer pending");
+        if (current.request.expiresAt !== null && current.request.expiresAt <= input.now) {
+          throw new AnnouncementRequestError("expired", "this push request has expired");
+        }
+        this.#appendAndApply(this.#makeEvent({
+          commandId: input.commandId,
+          announcementId: input.announcementId,
+          targetId: null,
+          type,
+          occurredAt: timestamp(input.now),
+          payload: { senderId: input.senderId },
+        }));
+      },
+    });
+  }
+
+  /** Expire pending Agent requests whose confirmation window has passed. */
+  expireRequests(now: number): number {
+    const rows = this.db.query(
+      `SELECT announcement_id FROM agent_announcements
+       WHERE origin='agent_request' AND status='draft' AND expires_at IS NOT NULL AND expires_at<=?`,
+    ).all(timestamp(now)) as Array<{ announcement_id: string }>;
+    for (const row of rows) {
+      this.#appendAndApply(this.#makeEvent({
+        commandId: `expire:${row.announcement_id}`,
+        announcementId: row.announcement_id,
+        targetId: null,
+        type: "draft_expired",
+        occurredAt: now,
+        payload: {},
+      }));
+    }
+    return rows.length;
+  }
+
+  /**
+   * Pending Agent requests whose exact content and confirmation code have not
+   * yet been shown to the requester by the host.
+   */
+  pendingConfirmationPrompts(now: number, limit = 5): AgentAnnouncement[] {
+    const rows = this.db.query(
+      `SELECT a.announcement_id FROM agent_announcements a
+       WHERE a.origin='agent_request' AND a.status='draft' AND a.confirm_code<>''
+         AND (a.expires_at IS NULL OR a.expires_at>?)
+         AND NOT EXISTS (SELECT 1 FROM agent_announcement_events e
+           WHERE e.announcement_id=a.announcement_id AND e.event_type='confirmation_prompted')
+       ORDER BY a.created_at,a.announcement_id LIMIT ?`,
+    ).all(timestamp(now), limit) as Array<{ announcement_id: string }>;
+    return rows.map((row) => this.#required(row.announcement_id));
+  }
+
+  recordConfirmationPrompt(input: { announcementId: string; outcome: string; now: number }): void {
+    this.#appendAndApply(this.#makeEvent({
+      commandId: `confirmation-prompt:${input.announcementId}`,
+      announcementId: input.announcementId,
+      targetId: null,
+      type: "confirmation_prompted",
+      occurredAt: timestamp(input.now),
+      payload: { outcome: input.outcome.slice(0, 200) },
+    }));
+  }
+
+  /** Agent requests by one requester since a time (drafts included, cancelled/expired excluded). */
+  countRequesterRequests(input: { installationId: string; senderId: string; since: number }): number {
+    const row = this.db.query(
+      `SELECT COUNT(*) AS count FROM agent_announcements
+       WHERE origin='agent_request' AND requester_installation_id=? AND requester_sender_id=? AND created_at>?
+         AND status NOT IN ('expired','cancelled')`,
+    ).get(input.installationId, input.senderId, input.since) as { count: number };
+    return Number(row.count);
+  }
+
+  /** Agent requests through one binding since a time. */
+  countBindingRequests(input: { bindingId: string; since: number }): number {
+    const row = this.db.query(
+      `SELECT COUNT(*) AS count FROM agent_announcement_delivery_schedule s
+       JOIN agent_announcements a ON a.announcement_id=s.announcement_id
+       WHERE s.binding_id=? AND a.origin='agent_request' AND a.created_at>? AND a.status NOT IN ('expired','cancelled')`,
+    ).get(input.bindingId, input.since) as { count: number };
+    return Number(row.count);
+  }
+
+  recordOriginNotice(input: { announcementId: string; targetId: string; attempt?: number; outcome: string; now: number }): void {
+    this.#appendAndApply(this.#makeEvent({
+      commandId: `origin-notice:${input.announcementId}:${input.targetId}:${input.attempt ?? 0}`,
+      announcementId: input.announcementId,
+      targetId: input.targetId,
+      type: "origin_notice_sent",
+      occurredAt: timestamp(input.now),
+      payload: { outcome: input.outcome.slice(0, 200) },
+    }));
   }
 
   nextUnretainedDelivery(): ClaimedAnnouncementDelivery | null {
@@ -412,6 +713,20 @@ export class AnnouncementStore {
       createdAt: Number(row.created_at),
       confirmedAt: row.confirmed_at === null ? null : Number(row.confirmed_at),
       updatedAt: Number(row.updated_at),
+      origin: row.origin,
+      title: row.title,
+      links: JSON.parse(row.links_json) as AnnouncementLink[],
+      request: row.origin !== "agent_request" ? null : {
+        installationId: row.requester_installation_id,
+        senderId: row.requester_sender_id,
+        displayName: row.requester_display_name,
+        sourceKind: row.source_kind as AnnouncementRequest["sourceKind"],
+        sourceId: row.source_id,
+        sourceRunId: row.source_run_id,
+        intentAnchor: row.intent_anchor as AnnouncementRequest["intentAnchor"],
+        confirmCode: row.confirm_code,
+        expiresAt: row.expires_at === null ? null : Number(row.expires_at),
+      },
       targets: targets.map(targetFromRow),
     };
   }
@@ -548,12 +863,15 @@ export class AnnouncementStore {
     const payload = event.payload;
     if (event.type === "draft_created") {
       const targets = payload.targets as Array<AnnouncementTargetSnapshot & { ordinal: number }>;
+      const request = (payload.request ?? null) as (AnnouncementRequest | null);
       this.db.query(
         `INSERT INTO agent_announcements(
            announcement_id,agent_id,agent_revision,agent_display_name,prompt,body,
            status,revision,target_count,delivered_count,failed_count,
-           created_at,confirmed_at,updated_at
-         ) VALUES(?,?,?,?,?,?,'draft',1,?,0,0,?,NULL,?)`,
+           created_at,confirmed_at,updated_at,origin,title,links_json,
+           requester_installation_id,requester_sender_id,requester_display_name,
+           source_kind,source_id,source_run_id,intent_anchor,confirm_code,expires_at
+         ) VALUES(?,?,?,?,?,?,'draft',1,?,0,0,?,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       ).run(
         event.announcementId,
         String(payload.agentId),
@@ -564,26 +882,44 @@ export class AnnouncementStore {
         targets.length,
         event.occurredAt,
         event.occurredAt,
+        String(payload.origin ?? "operator"),
+        String(payload.title ?? ""),
+        JSON.stringify(payload.links ?? []),
+        request?.installationId ?? "",
+        request?.senderId ?? "",
+        request?.displayName ?? "",
+        request?.sourceKind ?? "",
+        request?.sourceId ?? "",
+        request?.sourceRunId ?? "",
+        request?.intentAnchor ?? "",
+        request?.confirmCode ?? "",
+        request?.expiresAt ?? null,
       );
       for (const target of targets) {
+        // Events written before schema 43 carry no kind: they are conversations.
+        const robot = isRobotTarget(target);
         this.db.query(
           `INSERT INTO agent_announcement_delivery_schedule(
-             announcement_id,target_id,ordinal,installation_id,provider,
-             connection_id,conversation_id,conversation_kind,sender_id,display_name,
+             announcement_id,target_id,ordinal,target_kind,destination_key,installation_id,provider,
+             connection_id,conversation_id,conversation_kind,sender_id,binding_id,robot_id,display_name,
              status,attempt_count,lease_owner,lease_until,available_at,
              provider_message_id,last_error,delivered_at,memory_retained,
              created_at,updated_at
-           ) VALUES(?,?,?,?,?,?,?,?,?,?,'draft',0,NULL,NULL,?,'','',NULL,0,?,?)`,
+           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'draft',0,NULL,NULL,?,'','',NULL,0,?,?)`,
         ).run(
           event.announcementId,
           target.targetId,
           target.ordinal,
-          target.installationId,
-          target.provider,
-          target.connectionId,
-          target.conversationId,
-          target.conversationKind,
-          target.senderId,
+          robot ? "robot" : "conversation",
+          destinationKey(target),
+          robot ? null : target.installationId,
+          robot ? null : target.provider,
+          robot ? null : target.connectionId,
+          robot ? null : target.conversationId,
+          robot ? null : target.conversationKind,
+          robot ? null : target.senderId,
+          robot ? target.bindingId : "",
+          robot ? target.robotId : "",
           target.displayName,
           event.occurredAt,
           event.occurredAt,
@@ -599,7 +935,15 @@ export class AnnouncementStore {
       ).run(String(payload.body), event.occurredAt, event.announcementId);
       return;
     }
-    if (event.type === "confirmed") {
+    if (event.type === "draft_expired" || event.type === "draft_cancelled") {
+      this.db.query(
+        `UPDATE agent_announcements SET status=?,revision=revision+1,updated_at=?
+         WHERE announcement_id=? AND status='draft'`,
+      ).run(event.type === "draft_expired" ? "expired" : "cancelled", event.occurredAt, event.announcementId);
+      return;
+    }
+    if (event.type === "origin_notice_sent" || event.type === "confirmation_prompted") return;
+    if (event.type === "confirmed" || event.type === "requester_confirmed") {
       this.db.query(
         `UPDATE agent_announcements
          SET status='queued',revision=revision+1,confirmed_at=?,updated_at=?
@@ -644,6 +988,19 @@ export class AnnouncementStore {
          SET memory_retained=1,updated_at=?
          WHERE announcement_id=? AND target_id=? AND status='delivered'`,
       ).run(event.occurredAt, event.announcementId, event.targetId);
+    } else if (event.type === "robot_throttled") {
+      this.db.query(
+        `UPDATE agent_announcement_delivery_schedule
+         SET status='retry',lease_owner=NULL,lease_until=NULL,available_at=?,attempt_count=?,
+             last_error=?,updated_at=? WHERE announcement_id=? AND target_id=?`,
+      ).run(
+        Number(payload.availableAt),
+        Number(payload.attemptCount),
+        String(payload.error),
+        event.occurredAt,
+        event.announcementId,
+        event.targetId,
+      );
     } else if (event.type === "target_retry_scheduled") {
       this.db.query(
         `UPDATE agent_announcement_delivery_schedule

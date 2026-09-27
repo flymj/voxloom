@@ -154,7 +154,7 @@ export class CredentialStore {
    */
   redactionSecrets(): string[] {
     return [...new Set([
-      ...Object.values(this.read().values).map((item) => item.value.trim()),
+      ...Object.values(this.read().values).flatMap((item) => [item.value.trim(), ...structuredSecretFields(item.value)]),
       readInjectedDingTalkSecret() ?? "",
       readInjectedFeishuSecret() ?? "",
       readInjectedPzoneToken() ?? "",
@@ -162,6 +162,26 @@ export class CredentialStore {
       readInjectedBraveApiKey() ?? "",
       readInjectedExaApiKey() ?? "",
     ].filter(Boolean))];
+  }
+}
+
+/**
+ * Structured credential documents (for example robot webhooks stored as
+ * {"schemaVersion":1,"accessToken":…,"secret":…}) must redact each secret
+ * field individually: the raw token never appears as the whole document.
+ */
+function structuredSecretFields(value: string): string[] {
+  const text = value.trim();
+  if (!text.startsWith("{")) return [];
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return [];
+    return ["accessToken", "secret"]
+      .map((key) => (parsed as Record<string, unknown>)[key])
+      .filter((item): item is string => typeof item === "string" && item.trim().length >= 4)
+      .map((item) => item.trim());
+  } catch {
+    return [];
   }
 }
 

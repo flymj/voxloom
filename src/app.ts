@@ -61,6 +61,7 @@ import {
   ensureLocalAutomationResources,
 } from "./automation/scheduler.ts";
 import { AnnouncementScheduler } from "./announcements/scheduler.ts";
+import { RobotDeliverySink } from "./notify/robot-sink.ts";
 
 const WORKSPACE_MAINTENANCE_MS = 60 * 60 * 1_000;
 // The console edits connections in its own process, so serve re-reads the
@@ -714,6 +715,7 @@ export class AppHost {
         leaseMs: 30_000,
         maxAttempts: 5,
         knownSecrets,
+        robots: new RobotDeliverySink({ registry, credentials }),
       });
       dreamScheduler = new DreamScheduler({
         registry,

@@ -1,6 +1,8 @@
 import {
   mkdirSync,
 } from "node:fs";
+import type { RobotSecurityMode } from "./notify/dingtalk-robot.ts";
+import { parseRobotAccessToken } from "./notify/robot-credentials.ts";
 
 import { serveApp, waitForShutdownSignal } from "./app.ts";
 import { resolvePaths, setActiveDataDir, type VoxLoomPaths } from "./config/paths.ts";
@@ -121,8 +123,15 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] task retry-delivery --task ID --attempt ID --stage acceptance|terminal --expected-delivery-revision N [--json]
   voxloom [--data-dir PATH] task repair-summary --task ID --expected-revision N --summary TEXT [--json]
   voxloom [--data-dir PATH] announcement targets --agent ID [--json]
-  voxloom [--data-dir PATH] announcement draft --agent ID --installations ID,ID --prompt TEXT [--command-id ID] [--json]
+  voxloom [--data-dir PATH] announcement draft --agent ID (--installations ID,ID | --targets installation:ID,robot:ID) --prompt TEXT [--command-id ID] [--json]
   voxloom [--data-dir PATH] announcement list|show|edit|confirm|retry-target [options] [--json]
+  voxloom [--data-dir PATH] robot add --name NAME --security sign|keyword [--keyword WORD] [--aliases A,B] [--rate N] [--json]
+  voxloom [--data-dir PATH] robot list|show|test --robot ID [--yes] [--json]
+  voxloom [--data-dir PATH] robot rotate --robot ID --expected-revision N [--security sign|keyword] [--keyword WORD] [--json]
+  voxloom [--data-dir PATH] robot configure|enable|disable|remove --robot ID --expected-revision N [--name NAME] [--aliases A,B] [--rate N] [--yes] [--json]
+  voxloom [--data-dir PATH] robot bind --agent ID --robot ID [--confirm intent|always] [--hourly N] [--daily N] [--json]
+  voxloom [--data-dir PATH] robot bindings [--agent ID] [--robot ID] [--json]
+  voxloom [--data-dir PATH] robot policy|unbind --binding ID --expected-revision N [--confirm intent|always] [--hourly N] [--daily N] [--enable|--disable] [--json]
   voxloom [--data-dir PATH] coding projection verify --installation ID [--json]
   voxloom [--data-dir PATH] console [--port N] [--host ADDR] [--public-origin ORIGIN]
   voxloom [--data-dir PATH] app [--port N] [--host ADDR] [--public-origin ORIGIN] [--no-open]
@@ -816,6 +825,165 @@ async function codingWorkspaceCommand(
   throw new Error("unknown coding workspace command");
 }
 
+function robotSecurityOption(options: ParsedOptions, fallback?: RobotSecurityMode): RobotSecurityMode {
+  const value = options.values.get("--security") ?? fallback;
+  if (value !== "sign" && value !== "keyword") throw new Error("--security must be sign or keyword");
+  return value;
+}
+
+function robotAliasesOption(options: ParsedOptions): string[] | undefined {
+  const raw = options.values.get("--aliases");
+  return raw === undefined ? undefined : raw.split(",").map((value) => value.trim()).filter(Boolean);
+}
+
+/**
+ * Robot webhook credentials come from VOXLOOM_ROBOT_WEBHOOK / VOXLOOM_ROBOT_SECRET
+ * or masked TTY input, never from argv, and are scrubbed from the environment.
+ */
+async function robotCredentialInput(mode: RobotSecurityMode, knownSecrets: string[]): Promise<{ accessToken: string; secret?: string }> {
+  const injectedWebhook = process.env.VOXLOOM_ROBOT_WEBHOOK?.trim() || null;
+  const injectedSecret = process.env.VOXLOOM_ROBOT_SECRET?.trim() || null;
+  delete process.env.VOXLOOM_ROBOT_WEBHOOK;
+  delete process.env.VOXLOOM_ROBOT_SECRET;
+  const accessToken = injectedWebhook ?? (await readMaskedSecret("DingTalk robot webhook URL or access_token: "));
+  if (accessToken === null || accessToken.trim() === "") {
+    throw new Error("Robot webhook is required through VOXLOOM_ROBOT_WEBHOOK or masked TTY input");
+  }
+  knownSecrets.push(accessToken.trim());
+  try { knownSecrets.push(parseRobotAccessToken(accessToken)); } catch { /* validated by RobotAdmin */ }
+  if (mode !== "sign") return { accessToken: accessToken.trim() };
+  const secret = injectedSecret ?? (await readMaskedSecret("DingTalk robot signing secret (SEC...): "));
+  if (secret === null || secret.trim() === "") {
+    throw new Error("Robot signing secret is required through VOXLOOM_ROBOT_SECRET or masked TTY input");
+  }
+  knownSecrets.push(secret.trim());
+  return { accessToken: accessToken.trim(), secret: secret.trim() };
+}
+
+function robotConfirmOption(options: ParsedOptions): "intent" | "always" | undefined {
+  const value = options.values.get("--confirm");
+  if (value === undefined) return undefined;
+  if (value !== "intent" && value !== "always") throw new Error("--confirm must be intent or always");
+  return value;
+}
+
+async function robotCommand(
+  admin: AdminService,
+  args: readonly string[],
+  json: boolean,
+  knownSecrets: string[],
+): Promise<CliResult> {
+  const robots = admin.robots();
+  const action = args[0] ?? "";
+  if (action === "list") {
+    parseOptions(args.slice(1), []);
+    return success(robots.list(), json);
+  }
+  if (action === "show") {
+    const options = parseOptions(args.slice(1), ["--robot"]);
+    const robotId = required(options, "--robot");
+    return success({ robot: robots.get(robotId), bindings: robots.bindings({ robotId }) }, json);
+  }
+  if (action === "add") {
+    const options = parseOptions(args.slice(1), ["--name", "--security", "--keyword", "--aliases", "--rate"]);
+    const securityMode = robotSecurityOption(options);
+    const keyword = options.values.get("--keyword");
+    const credential = await robotCredentialInput(securityMode, knownSecrets);
+    const aliases = robotAliasesOption(options);
+    const rate = integer(options, "--rate", false);
+    return success(robots.add({
+      displayName: required(options, "--name"),
+      securityMode,
+      ...credential,
+      ...(keyword === undefined ? {} : { keyword }),
+      ...(aliases === undefined ? {} : { aliases }),
+      ...(rate === null ? {} : { ratePerMinute: rate }),
+    }), json);
+  }
+  if (action === "rotate") {
+    const options = parseOptions(args.slice(1), ["--robot", "--expected-revision", "--security", "--keyword"]);
+    const robotId = required(options, "--robot");
+    const current = robots.get(robotId);
+    const securityMode = robotSecurityOption(options, current.securityMode);
+    const keyword = options.values.get("--keyword");
+    const credential = await robotCredentialInput(securityMode, knownSecrets);
+    return success(robots.rotate(robotId, integer(options, "--expected-revision")!, {
+      securityMode,
+      ...credential,
+      ...(keyword === undefined ? {} : { keyword }),
+    }), json);
+  }
+  if (action === "configure" || action === "enable" || action === "disable") {
+    const options = parseOptions(args.slice(1), action === "configure"
+      ? ["--robot", "--expected-revision", "--name", "--aliases", "--rate"]
+      : ["--robot", "--expected-revision"]);
+    const name = options.values.get("--name");
+    const aliases = robotAliasesOption(options);
+    const rate = integer(options, "--rate", false);
+    return success(robots.update(required(options, "--robot"), integer(options, "--expected-revision")!, {
+      ...(action === "configure" ? {} : { enabled: action === "enable" }),
+      ...(name === undefined ? {} : { displayName: name }),
+      ...(aliases === undefined ? {} : { aliases }),
+      ...(rate === null ? {} : { ratePerMinute: rate }),
+    }), json);
+  }
+  if (action === "remove") {
+    const options = parseOptions(args.slice(1), ["--robot", "--expected-revision"], ["--yes"]);
+    if (!options.flags.has("--yes")) {
+      return { code: 1, stdout: "", stderr: "robot remove requires --yes because it deletes the webhook credential and every Agent binding" };
+    }
+    return success(robots.remove(required(options, "--robot"), integer(options, "--expected-revision")!), json);
+  }
+  if (action === "test") {
+    const options = parseOptions(args.slice(1), ["--robot"], ["--yes"]);
+    if (!options.flags.has("--yes")) {
+      return { code: 1, stdout: "", stderr: "robot test requires --yes because it posts a message to the DingTalk group" };
+    }
+    return success(await robots.test(required(options, "--robot")), json);
+  }
+  if (action === "bind") {
+    const options = parseOptions(args.slice(1), ["--agent", "--robot", "--confirm", "--hourly", "--daily"]);
+    const confirmMode = robotConfirmOption(options);
+    const hourly = integer(options, "--hourly", false);
+    const daily = integer(options, "--daily", false);
+    const bound = robots.bind({
+      agentId: required(options, "--agent"),
+      robotId: required(options, "--robot"),
+      ...(confirmMode === undefined ? {} : { confirmMode }),
+      ...(hourly === null ? {} : { requesterHourlyQuota: hourly }),
+      ...(daily === null ? {} : { dailyCap: daily }),
+    });
+    return success(bound, json, json ? "" : `${bound.impact.message}\n`);
+  }
+  if (action === "bindings") {
+    const options = parseOptions(args.slice(1), ["--agent", "--robot"]);
+    const agentId = options.values.get("--agent");
+    const robotId = options.values.get("--robot");
+    return success(robots.bindings({
+      ...(agentId === undefined ? {} : { agentId }),
+      ...(robotId === undefined ? {} : { robotId }),
+    }), json);
+  }
+  if (action === "policy") {
+    const options = parseOptions(args.slice(1), ["--binding", "--expected-revision", "--confirm", "--hourly", "--daily"], ["--enable", "--disable"]);
+    if (options.flags.has("--enable") && options.flags.has("--disable")) throw new Error("choose at most one of --enable or --disable");
+    const confirmMode = robotConfirmOption(options);
+    const hourly = integer(options, "--hourly", false);
+    const daily = integer(options, "--daily", false);
+    return success(robots.updateBinding(required(options, "--binding"), integer(options, "--expected-revision")!, {
+      ...(options.flags.has("--enable") ? { enabled: true } : options.flags.has("--disable") ? { enabled: false } : {}),
+      ...(confirmMode === undefined ? {} : { confirmMode }),
+      ...(hourly === null ? {} : { requesterHourlyQuota: hourly }),
+      ...(daily === null ? {} : { dailyCap: daily }),
+    }), json);
+  }
+  if (action === "unbind") {
+    const options = parseOptions(args.slice(1), ["--binding", "--expected-revision"]);
+    return success(robots.unbind(required(options, "--binding"), integer(options, "--expected-revision")!), json);
+  }
+  throw new Error("unknown robot command");
+}
+
 async function announcementCommand(
   admin: AdminService,
   args: readonly string[],
@@ -833,17 +1001,24 @@ async function announcementCommand(
     const options = parseOptions(args.slice(1), [
       "--agent",
       "--installations",
+      "--targets",
       "--prompt",
       "--command-id",
     ]);
-    const installationIds = required(options, "--installations")
+    const list = (name: string) => (options.values.get(name) ?? "")
       .split(",")
       .map((value) => value.trim())
       .filter(Boolean);
+    const installationIds = list("--installations");
+    const targets = list("--targets");
+    if (installationIds.length === 0 && targets.length === 0) {
+      throw new Error("announcement draft needs --installations or --targets");
+    }
     return success(await admin.createAnnouncementDraft({
       commandId: options.values.get("--command-id") ?? crypto.randomUUID(),
       agentId: required(options, "--agent"),
-      installationIds,
+      ...(installationIds.length === 0 ? {} : { installationIds }),
+      ...(targets.length === 0 ? {} : { targets }),
       prompt: required(options, "--prompt"),
     }), json);
   }
@@ -2261,6 +2436,9 @@ export async function runCli(
       }
       if (command === "conversation" || command === "group") {
         return await conversationCommand(admin, args, invocation.json);
+      }
+      if (command === "robot") {
+        return await robotCommand(admin, args, invocation.json, knownSecrets);
       }
       if (command === "announcement") {
         if (args[0] !== "draft" || seams.announcementDraft !== undefined) {

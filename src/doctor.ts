@@ -68,6 +68,7 @@ import {
 } from "./secrets/credential-store.ts";
 import { Registry, REGISTRY_SCHEMA_VERSION } from "./storage/registry.ts";
 import { WorkspaceManager } from "./workspaces/workspace-manager.ts";
+import { RobotAdmin } from "./notify/robot-admin.ts";
 import {
   MESSAGE_RETENTION_MS,
   resolveWorkspacePaths,
@@ -159,6 +160,7 @@ export interface DoctorReport {
     dingtalkOpenApi: string;
   };
   issues: string[];
+  notifyRobots?: NotifyRobotDiagnostics;
   deepVerticalLoop?: "passed" | "failed";
   runtimeOutputProjection?: "passed" | "failed";
   messageLifecycle?: "passed" | "failed";
@@ -2104,6 +2106,40 @@ async function doctorProcessRestart(
   await resumeDoctorProcessRestart(paths);
 }
 
+export interface NotifyRobotDiagnostics {
+  robots: number;
+  enabled: number;
+  suspended: number;
+  coolingDown: number;
+  credentialProblems: number;
+  bindings: number;
+}
+
+/** Robot delivery readiness. Credentials are parsed to check them but never reported. */
+export function inspectNotifyRobots(registry: Registry, credentials: CredentialStore, now = Date.now()): {
+  diagnostics: NotifyRobotDiagnostics;
+  issues: string[];
+} {
+  const views = new RobotAdmin(registry, credentials, () => now).list();
+  const issues: string[] = [];
+  for (const robot of views) {
+    if (!robot.enabled) continue;
+    if (robot.credentialStatus !== "ok") issues.push(`robot ${robot.robotId} credential is ${robot.credentialStatus}`);
+    if (robot.health === "suspended") issues.push(`robot ${robot.robotId} is suspended; rotate its webhook credential`);
+  }
+  return {
+    diagnostics: {
+      robots: views.length,
+      enabled: views.filter((robot) => robot.enabled).length,
+      suspended: views.filter((robot) => robot.health === "suspended").length,
+      coolingDown: views.filter((robot) => robot.blockedUntil > now).length,
+      credentialProblems: views.filter((robot) => robot.credentialStatus !== "ok").length,
+      bindings: registry.notifyRobots().listBindings({}).length,
+    },
+    issues,
+  };
+}
+
 export async function runDoctor(
   paths: VoxLoomPaths,
   registry: Registry,
@@ -2114,6 +2150,8 @@ export async function runDoctor(
   const issues = [...connectionReadiness.issues];
   const workspaceInspection = inspectWorkspaceSummary(paths, registry);
   issues.push(...workspaceInspection.issues);
+  const robotInspection = inspectNotifyRobots(registry, credentials);
+  issues.push(...robotInspection.issues);
   const codingTaskInspection = inspectCodingTaskDiagnostics(paths, registry);
   issues.push(...codingTaskInspection.issues);
   const codingProtocolInspection = inspectCodingProtocolRelease(paths, registry);
@@ -2313,6 +2351,7 @@ export async function runDoctor(
     },
     issues,
   };
+  if (robotInspection.diagnostics.robots > 0) report.notifyRobots = robotInspection.diagnostics;
   if (deep) {
     if (restartPhase === undefined) {
       report.deepVerticalLoop = deepPassed ? "passed" : "failed";

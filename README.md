@@ -165,8 +165,9 @@ Current verification status, rollout notes, and follow-up work are in the
 
 See [DingTalk operations](docs/operators/dingtalk.md) for exact commands,
 [Aerie coding operations](docs/operators/aerie-coding-agent.md),
-[streaming-card setup](docs/operators/dingtalk-streaming-card.md), and
-[static knowledge operations](docs/operators/static-knowledge.md). See the
+[streaming-card setup](docs/operators/dingtalk-streaming-card.md),
+[static knowledge operations](docs/operators/static-knowledge.md), and
+[DingTalk group robot delivery](docs/operators/robot-delivery.md). See the
 [local console guide](docs/operators/console.md) for the visual setup and
 day-to-day management flow.
 

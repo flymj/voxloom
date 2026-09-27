@@ -1,0 +1,104 @@
+# DingTalk group robot delivery
+
+A DingTalk custom robot (群自定义机器人) is an outbound-only delivery target,
+a peer of a conversation in announcements. It is not a Channel: VoxLoom never
+receives messages through it. Design: `docs/superpowers/specs/2026-09-27-robot-delivery-targets-design.md`.
+
+## Register a robot
+
+In the DingTalk group: 群设置 → 机器人 → 添加机器人 → 自定义. Choose **加签**
+(recommended) or **自定义关键词**, then copy the webhook URL and, for 加签, the
+`SEC…` secret.
+
+```sh
+# Credentials come only from the environment or masked TTY input, never argv.
+VOXLOOM_ROBOT_WEBHOOK='https://oapi.dingtalk.com/robot/send?access_token=…' \
+VOXLOOM_ROBOT_SECRET='SEC…' \
+  voxloom robot add --name 运维群 --security sign --aliases ops
+voxloom robot test --robot ROBOT_ID --yes      # posts one test message
+```
+
+Keyword mode: `--security keyword --keyword 通知` (no secret). The keyword is
+appended to every message footer so DingTalk accepts it.
+
+The webhook token and secret are written only to the 0600 credential store
+(`notify-robot:<robot_id>`). The registry keeps metadata, a credential
+generation and a token fingerprint (to refuse duplicates). Robot views, logs,
+events, API responses and tool results never contain them.
+
+Rotate after the group owner resets the webhook, or when a robot is
+`suspended`: `voxloom robot rotate --robot ID --expected-revision N` (same
+environment variables). Rotation clears the suspension.
+
+## Bind robots to Agents
+
+```sh
+voxloom robot bind --agent AGENT_ID --robot ROBOT_ID [--confirm intent|always] [--hourly 10] [--daily 100]
+voxloom robot bindings --agent AGENT_ID
+voxloom robot policy --binding ID --expected-revision N --confirm always
+voxloom robot unbind --binding ID --expected-revision N
+```
+
+Binding inherits the Agent's openness: **every conversation that can use the
+Agent can ask it to push to the robot.** `robot bind` prints how many
+conversations that is today (and which channels auto-bind new ones).
+
+Binding policy:
+
+- `confirm intent` (default): the push is sent directly when the requester's
+  own message names the robot or an alias (at least 2 characters; ASCII names
+  as whole words), or pairs a push verb (推送/发到/发送到/同步到/转发到) with 群 or
+  机器人, or comes from the owner at the workbench. A verb alone ("通知",
+  "push 到分支") is not enough. Otherwise VoxLoom itself posts the exact title,
+  body, links and a code to the requester's conversation, and the requester
+  replies `确认推送 CODE` within 30 minutes. The Agent never sees the code.
+- `confirm always`: every push needs `确认推送 CODE`.
+- `--hourly`: pushes per requester per hour; `--daily`: pushes per binding per day.
+
+Only the member who triggered the request, in the same conversation, can
+confirm or cancel (`取消推送 CODE`); no @-mention is needed.
+
+## How the Agent pushes
+
+Runs triggered by a human in a conversation or coding task receive the
+`robot_push.list` / `robot_push.send` tools when the Agent has an enabled
+binding. Messages from other bots (PZone/Chat), Workbench team delegations,
+dream, observer, routine, draft and chat runs never do. The
+requester identity is recorded by VoxLoom before the run and resolved from the
+Runtime's run identity, not from anything the model says.
+
+## Operator announcements to robots
+
+```sh
+voxloom announcement targets --agent AGENT_ID          # includes robot:<id> targets
+voxloom announcement draft --agent AGENT_ID --targets installation:ID,robot:ID --prompt '发布 2.0'
+voxloom announcement confirm --announcement ID --expected-revision N --yes
+```
+
+## Delivery behaviour
+
+| DingTalk result | VoxLoom action |
+| --- | --- |
+| errcode 0 | delivered; remembered in the requester's conversation |
+| 410100 (rate ban) | robot paused ~10 minutes; attempt refunded; retried after |
+| 300001/310000/… (token, sign, keyword, IP) | robot `suspended` until rotated; requester notified |
+| timeout, reset, no errcode, or a worker died mid-send | **not retried automatically** (may have been sent); requester notified when possible; `announcement retry-target` resends explicitly |
+| connection/DNS failure before sending, errcode -1 | retried up to 5 attempts |
+| robot disabled | its messages wait until it is enabled again |
+
+Sends are rate-limited per robot (default 15/min, max 19) in the registry, so
+announcements, Agent pushes and tests share one window across processes.
+
+Messages without links are `markdown`; with 1–3 HTTPS links they are an
+`actionCard` with buttons. Every message ends with an attribution line, e.g.
+`—— 发布助手 · 由 小王 发起`.
+
+## Console API
+
+`/api/admin/v1/robots` (GET, POST), `/robots/:id` (GET, PATCH),
+`/robots/:id/rotate|test|remove` (POST), `/robot-bindings` (GET, POST),
+`/robot-bindings/impact?agentId=` (GET), `/robot-bindings/:id` (PATCH),
+`/robot-bindings/:id/unbind` (POST). Console views are not built yet.
+
+`voxloom doctor` reports robot counts and flags suspended robots and missing
+or mismatched credentials.

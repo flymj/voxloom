@@ -37,7 +37,25 @@ export interface CodingRuntimeChild extends IntegrableCodingChild {
   summary: string;
 }
 
+/**
+ * Present only on runs a human directly triggered: a conversation turn or a
+ * coding task admitted from one. Host control grants (Agent Skill management
+ * and robot push) are attached to a Runtime Run only when this is present, so
+ * dream, observer, team, routine and draft runs never receive them.
+ */
+export interface HostRunGrant {
+  source: "conversation" | "coding_task";
+  /** inboxId for a conversation turn, taskId for a coding task. */
+  sourceId: string;
+  installationId: string;
+  senderId: string;
+  senderDisplayName: string;
+  /** The triggering human text; used only for host-side intent checks. */
+  requestText: string;
+}
+
 export interface CodingRuntimeTaskInput {
+  hostGrant?: HostRunGrant;
   agentId?: string;
   skills?: readonly AgentSkillRef[];
   taskId: string;
