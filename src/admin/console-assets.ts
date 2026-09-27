@@ -51,6 +51,7 @@ export const CONSOLE_HTML = `<!doctype html>
         <button type="button" class="nav-item" data-view="installations"><span>04</span>会话实例</button>
         <button type="button" class="nav-item" data-view="knowledge"><span>05</span>知识</button>
         <button type="button" class="nav-item" data-view="workspaces"><span>06</span>编程空间</button>
+        <button type="button" class="nav-item" data-view="robots"><span>↗</span>群机器人</button>
         <button type="button" class="nav-item" data-view="announcements"><span>07</span>主动广播</button>
         <button type="button" class="nav-item" data-view="tasks"><span>08</span>任务</button>
         <button type="button" class="nav-item" data-view="config"><span>09</span>配置</button>
@@ -212,7 +213,7 @@ const toast = document.querySelector("#toast");
 const connectionState = document.querySelector("#connection-state");
 const crumbLabel = document.querySelector("#crumb-label");
 const liveRegion = document.querySelector("#live-region");
-const labels = { overview: "概览", agents: "Agents", channels: "渠道与会话", installations: "会话实例", knowledge: "知识", workspaces: "编程空间", announcements: "主动广播", tasks: "任务", config: "配置", accounts: "帐号与邀请", provisions: "分发 Provisioning" };
+const labels = { overview: "概览", agents: "Agents", channels: "渠道与会话", installations: "会话实例", knowledge: "知识", workspaces: "编程空间", announcements: "主动广播", robots: "群机器人", tasks: "任务", config: "配置", accounts: "帐号与邀请", provisions: "分发 Provisioning" };
 const nextActions = {
   create_agent: ["先创建一个可复用 Agent", "Agent 是能力和行为模板，之后可以绑定到多个独立会话。", "agents"],
   connect_channel: ["接入第一个渠道", "钉钉、飞书或本地工作台都可以接入；每个会话仍然独立。", "channels"],
@@ -220,7 +221,7 @@ const nextActions = {
   bind_installation: ["绑定一个会话实例", "为发现的会话选择 Agent 和可选的编程空间。", "channels"],
   review_health: ["检查当前运行状态", "配置已经具备，继续关注渠道健康、任务和通知。", "tasks"]
 };
-const state = { generation: 0, token: "", operator: false, user: null, authMode: "login", view: "overview", stale: false, busy: false, overview: null, agents: [], channels: [], discovered: [], installations: [], workspaces: [], announcements: [], announcementTargets: [], selectedAnnouncementAgent: "", aggregateTasks: { total: 0, states: {} }, scopedTasks: null, taskDetail: null, selectedKnowledgeInstallation: "", selectedTaskInstallation: "", knowledge: null, pollDelay: 5000, pollTimer: null, settings: null, integrations: null, integrationsError: "", models: null, modelsError: "", knowloomStatus: null, knowloomKbs: null, knowloomError: "", qcaCatalog: null, qcaCatalogError: "", provisions: null, provisionsError: "" };
+const state = { generation: 0, token: "", operator: false, user: null, authMode: "login", view: "overview", stale: false, busy: false, overview: null, agents: [], channels: [], discovered: [], installations: [], workspaces: [], announcements: [], announcementTargets: [], robots: [], robotsLoaded: false, robotsError: "", robotBindings: [], robotImpact: null, selectedRobotAgent: "", robotPanelEpoch: -1, selectedAnnouncementAgent: "", aggregateTasks: { total: 0, states: {} }, scopedTasks: null, taskDetail: null, selectedKnowledgeInstallation: "", selectedTaskInstallation: "", knowledge: null, pollDelay: 5000, pollTimer: null, settings: null, integrations: null, integrationsError: "", models: null, modelsError: "", knowloomStatus: null, knowloomKbs: null, knowloomError: "", qcaCatalog: null, qcaCatalogError: "", provisions: null, provisionsError: "" };
 function esc(value) { return String(value == null ? "" : value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;"); }
 function shortId(value) { const text = String(value || ""); return text.length > 16 ? text.slice(0, 8) + "…" + text.slice(-5) : text; }
 function newCommandId() { if (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function") return globalThis.crypto.randomUUID(); return "console:" + Date.now() + ":" + Math.random().toString(16).slice(2); }
@@ -279,7 +280,8 @@ async function api(path, options) {
 function setConnection(live, message) { state.stale = !live; connectionState.className = "connection-state " + (live ? "is-live" : "is-stale"); connectionState.querySelector("span").textContent = message; document.querySelectorAll("button[data-mutation]").forEach(function(button) { button.disabled = !live || state.busy; }); }
 let toastTimer = null;
 function notify(message, error) { clearTimeout(toastTimer); toast.hidden = false; toast.className = "toast" + (error ? " is-error" : ""); toast.textContent = message; liveRegion.textContent = message; toastTimer = setTimeout(function() { toast.hidden = true; }, 4200); }
-function clearEditor() { dialogBody.querySelectorAll("input, textarea").forEach(function(input) { input.value = ""; input.defaultValue = ""; }); dialogBody.replaceChildren(); }
+let editorEpoch = 0;
+function clearEditor() { editorEpoch += 1; state.robotPanelEpoch = -1; dialogBody.querySelectorAll("input, textarea").forEach(function(input) { input.value = ""; input.defaultValue = ""; }); dialogBody.replaceChildren(); }
 function closeDialog() { clearEditor(); if (dialog.open) dialog.close(); }
 function setBusy(value) { state.busy = value; document.querySelectorAll("button[data-mutation]").forEach(function(button) { button.disabled = value || state.stale; }); }
 async function loadBase() {
@@ -307,7 +309,7 @@ async function loadConfig() {
 }
 async function loadKnowloomKbs() { const generation = state.generation; try { const result = await api("/knowloom/kbs"); guard(generation); state.knowloomKbs = result.kbs || []; state.knowloomError = ""; } catch (error) { guard(generation); state.knowloomKbs = null; state.knowloomError = error.message || "无法读取 KnowLoom 知识库目录"; } }
 async function loadTasks() { const generation = state.generation; if (!state.selectedTaskInstallation) { state.scopedTasks = null; return; } const value = await api("/tasks?installationId=" + encodeURIComponent(state.selectedTaskInstallation)); guard(generation); state.scopedTasks = value; }
-async function loadAnnouncementTargets() { const generation = state.generation; if (!state.selectedAnnouncementAgent) { state.announcementTargets = []; return; } const value = await api("/announcements/targets?agentId=" + encodeURIComponent(state.selectedAnnouncementAgent)); guard(generation); state.announcementTargets = value; }
+async function loadAnnouncementTargets() { const generation = state.generation, agentId = state.selectedAnnouncementAgent; state.announcementTargets = []; if (!agentId) return; const value = await api("/announcements/targets?agentId=" + encodeURIComponent(agentId)); guard(generation); if (agentId === state.selectedAnnouncementAgent) state.announcementTargets = value; }
 async function refresh(includeDetail) {
   const generation = state.generation;
   if (!state.user && !state.operator) return;
@@ -317,6 +319,7 @@ async function refresh(includeDetail) {
     if (state.view === "knowledge") { await loadKnowledge(); guard(generation); }
     if (state.view === "tasks") { await loadTasks(); guard(generation); }
     if (state.view === "announcements") { await loadAnnouncementTargets(); guard(generation); }
+    if (state.view === "robots") { await loadRobots(); guard(generation); }
     if (state.view === "provisions") { await ensureProvisions(true); guard(generation); }
     if (includeDetail && state.taskDetail && state.taskDetail.task) { const detail = await api("/tasks/" + encodeURIComponent(state.taskDetail.task.taskId)); guard(generation); state.taskDetail = detail; }
     setConnection(true, "本地连接正常"); state.pollDelay = 5000; render();
@@ -332,7 +335,7 @@ function render() {
   if ((state.view === "accounts" || state.view === "provisions") && !state.operator) state.view = "overview";
   renderIdentity();
   crumbLabel.textContent = labels[state.view]; document.querySelectorAll(".nav-item").forEach(function(item) { item.classList.toggle("is-active", item.dataset.view === state.view); });
-  const renderer = ({ overview: renderOverview, agents: renderAgents, channels: renderChannels, installations: renderInstallations, knowledge: renderKnowledge, workspaces: renderWorkspaces, announcements: renderAnnouncements, tasks: renderTasks, config: renderConfig, accounts: renderAccounts, provisions: renderProvisions })[state.view];
+  const renderer = ({ overview: renderOverview, agents: renderAgents, channels: renderChannels, installations: renderInstallations, knowledge: renderKnowledge, workspaces: renderWorkspaces, announcements: renderAnnouncements, robots: renderRobots, tasks: renderTasks, config: renderConfig, accounts: renderAccounts, provisions: renderProvisions })[state.view];
   content.innerHTML = (state.stale ? '<div class="error-banner" role="alert">当前显示的是上次成功读取的状态。连接恢复前，修改操作已停用。</div>' : "") + renderer(); content.setAttribute("aria-busy", "false"); setConnection(!state.stale, state.stale ? "连接中断 · 保留上次数据" : "本地连接正常");
 }
 function renderFatal(error) { content.setAttribute("aria-busy", "false"); content.innerHTML = head("LOCAL CONSOLE", "无法连接", "本地服务", "请使用 voxloom console 启动时显示的完整链接重新打开。", "") + '<div class="error-banner" role="alert">' + esc(error.message || error) + '</div>'; }
@@ -381,6 +384,7 @@ function clearSession() {
   ["overview", "scopedTasks", "taskDetail", "knowledge", "settings", "integrations", "models", "knowloomStatus", "knowloomKbs", "qcaCatalog", "provisions"].forEach(function(key) { state[key] = null; });
   ["selectedAnnouncementAgent", "selectedKnowledgeInstallation", "selectedTaskInstallation", "modelsError", "integrationsError", "knowloomError", "qcaCatalogError", "provisionsError"].forEach(function(key) { state[key] = ""; });
   state.agentSkillCatalog = {};
+  state.robots = []; state.robotsLoaded = false; state.robotsError = ""; state.robotBindings = []; state.robotImpact = null; state.selectedRobotAgent = ""; state.robotPanelEpoch = -1;
   state.aggregateTasks = { total: 0, states: {} };
   accountState.users = null; accountState.invitations = []; accountState.error = "";
   closeDialog(); dialogTitle.textContent = ""; dialogKicker.textContent = "";
@@ -515,7 +519,7 @@ function renderOverview() {
 }
 function renderAgents() {
   const actions = '<button type="button" class="primary-button" data-action="agent-create" data-mutation>创建 Agent</button>';
-  const body = state.agents.length ? '<div class="object-list">' + state.agents.map(function(agent) { const limits = Object.entries(agent.limits || {}).filter(function(pair) { return pair[1] != null; }).length; const kbs = agentKbIds(agent); return '<article class="object-card ' + (agent.enabled ? "is-active" : "is-disabled") + '"><div class="object-title"><h3>' + esc(agent.displayName) + '</h3><p class="mono">' + esc(agent.kind === "qca" ? agent.qcaAgentId : agent.modelId) + '</p><div class="chip-row">' + agent.capabilityPacks.map(chip).join("") + (agent.kind === "qca" ? '<span class="chip is-coding">远端 QCA</span>' : "") + (kbs.length ? '<span class="chip is-coding">知识库联查</span>' : "") + '</div></div><div class="object-meta"><p>' + pill(agent.enabled ? "active" : "disabled") + '</p><p>知识库：' + esc(agentKbLabel(agent)) + '</p>' + (agent.capabilityPacks.includes("coding") ? '<p>编程任务：' + (agent.codingExecutionMode === "foreground" ? "当前会话执行" : "后台执行") + '</p>' : "") + '<p>聊天入口：' + esc(({ off: '不公开（仅自己）', registered: '已注册用户（需 Token）', public: '完全公开（无需 Token）' })[agent.pzoneAccess || 'off']) + '</p><p>修订 ' + agent.revision + ' · ' + (limits ? limits + ' 项运行限制' : '使用默认运行限制') + '</p><p>' + esc(agent.instructions.slice(0, 110)) + (agent.instructions.length > 110 ? "…" : "") + '</p></div><div class="card-actions"><button type="button" class="quiet-button small-button" data-action="agent-edit" data-id="' + esc(agent.agentId) + '" data-mutation>编辑</button><button type="button" class="quiet-button small-button" data-action="agent-toggle" data-id="' + esc(agent.agentId) + '" data-mutation>' + (agent.enabled ? "停用" : "启用") + '</button></div></article>'; }).join("") + '</div>' : empty("还没有 Agent", "先创建一个可复用 Agent。它是能力与行为模板，并不是某个群的实例。", "agent-create", "创建第一个 Agent");
+  const body = state.agents.length ? '<div class="object-list">' + state.agents.map(function(agent) { const limits = Object.entries(agent.limits || {}).filter(function(pair) { return pair[1] != null; }).length; const kbs = agentKbIds(agent); return '<article class="object-card ' + (agent.enabled ? "is-active" : "is-disabled") + '"><div class="object-title"><h3>' + esc(agent.displayName) + '</h3><p class="mono">' + esc(agent.kind === "qca" ? agent.qcaAgentId : agent.modelId) + '</p><div class="chip-row">' + agent.capabilityPacks.map(chip).join("") + (agent.kind === "qca" ? '<span class="chip is-coding">远端 QCA</span>' : "") + (kbs.length ? '<span class="chip is-coding">知识库联查</span>' : "") + '</div></div><div class="object-meta"><p>' + pill(agent.enabled ? "active" : "disabled") + '</p><p>知识库：' + esc(agentKbLabel(agent)) + '</p>' + (agent.capabilityPacks.includes("coding") ? '<p>编程任务：' + (agent.codingExecutionMode === "foreground" ? "当前会话执行" : "后台执行") + '</p>' : "") + '<p>聊天入口：' + esc(({ off: '不公开（仅自己）', registered: '已注册用户（需 Token）', public: '完全公开（无需 Token）' })[agent.pzoneAccess || 'off']) + '</p><p>修订 ' + agent.revision + ' · ' + (limits ? limits + ' 项运行限制' : '使用默认运行限制') + '</p><p>' + esc(agent.instructions.slice(0, 110)) + (agent.instructions.length > 110 ? "…" : "") + '</p></div><div class="card-actions">' + (agent.kind === "qca" ? '<button type="button" class="quiet-button small-button" disabled title="QCA 远程 Agent 不支持群机器人推送">推送目标（QCA 不支持）</button>' : '<button type="button" class="quiet-button small-button" data-action="agent-robots" data-id="' + esc(agent.agentId) + '">推送目标</button>') + '<button type="button" class="quiet-button small-button" data-action="agent-edit" data-id="' + esc(agent.agentId) + '" data-mutation>编辑</button><button type="button" class="quiet-button small-button" data-action="agent-toggle" data-id="' + esc(agent.agentId) + '" data-mutation>' + (agent.enabled ? "停用" : "启用") + '</button></div></article>'; }).join("") + '</div>' : empty("还没有 Agent", "先创建一个可复用 Agent。它是能力与行为模板，并不是某个群的实例。", "agent-create", "创建第一个 Agent");
   return head("REUSABLE DEFINITIONS / 02", "可复用", "Agents", "同一个 Agent 定义可以绑定给很多群或单聊；每个会话的知识和任务仍然互不可见。", actions) + body;
 }
 function renderChannels() {
@@ -552,15 +556,18 @@ function renderWorkspaces() {
   const body = state.workspaces.length ? '<div class="split-layout"><div class="object-list">' + state.workspaces.map(function(item) { return '<article class="object-card ' + (item.enabled ? "is-active" : "is-disabled") + '"><div class="object-title"><h3>' + esc(item.displayName) + '</h3><p>本机目录已授权给编程能力</p><div class="chip-row">' + pill(item.enabled ? "active" : "disabled") + '<span class="chip">修订 ' + item.revision + '</span></div></div><div class="object-meta"><p class="mono">' + esc(item.rootPath) + '</p><p>只有显式绑定到此空间的会话实例才能在其中编程。</p></div><div class="card-actions"><button type="button" class="quiet-button small-button" data-action="workspace-toggle" data-id="' + esc(item.codingWorkspaceId) + '" data-mutation>' + (item.enabled ? "停用" : "启用") + '</button></div></article>'; }).join("") + '</div><aside class="context-panel"><p class="eyebrow">CODING AUTHORITY</p><h2>目录由管理员预先授权</h2><p>群成员可以请求编程，但不能在消息里临时指定任意本机路径。工具和子代理能力跟随 Agent 的“编程”能力包。</p><div class="isolation-note">默认问答能力不会获得终端、文件修改或子代理工具。</div></aside></div>' : empty("还没有编程空间", "授权一个本机代码目录后，才能把它绑定给具备编程能力的 Agent 实例。", "workspace-create", "授权第一个空间");
   return head("CODING AUTHORITY / 06", "编程", "空间", "这里管理的是管理员授权的本机代码根目录，不是群成员可以自由填写的路径。", actions) + body;
 }
+function robotDeliveryUnknown(target) { return target.kind === "robot" && target.status === "dead_letter" && String(target.lastError || "").startsWith("outcome_unknown"); }
+function announcementRetryConfirmation(target) { return robotDeliveryUnknown(target) ? "结果待核对：这条消息可能已送达，请先核对群消息；重试可能重复发送。确认仍要重新向“" + target.displayName + "”发送吗？" : "确认重新向“" + target.displayName + "”发送吗？"; }
 function renderAnnouncements() {
   const activeAgents = facadeAgents();
   const selector = '<div class="toolbar"><label>以哪个 Agent 发布<select id="announcement-agent">' + choices(activeAgents.map(function(agent) { return { value: agent.agentId, label: agent.displayName }; }), state.selectedAnnouncementAgent, activeAgents.length ? "选择 Agent" : "没有可用 Agent") + '</select></label><button type="button" class="primary-button" data-action="announcement-create" data-mutation' + (state.selectedAnnouncementAgent && state.announcementTargets.length ? "" : " disabled") + '>创建广播草稿</button></div>';
   const values = state.selectedAnnouncementAgent ? state.announcements.filter(function(item) { return item.agentId === state.selectedAnnouncementAgent; }) : state.announcements;
   const list = values.length ? '<div class="object-list">' + values.map(function(item) {
-    const targets = (item.targets || []).map(function(target) { return '<span class="chip">' + esc(target.displayName) + ' · ' + esc(statusLabel(target.status)) + '</span>'; }).join("");
-    return '<article class="object-card is-' + esc(item.status) + '"><div class="object-title"><h3>' + esc(item.body.split("\\n")[0].replace(/^#+\s*/u, "") || "主动消息") + '</h3><p>' + esc(item.body.slice(0, 180)) + (item.body.length > 180 ? "…" : "") + '</p><div class="chip-row">' + pill(item.status) + '<span class="chip">' + item.deliveredCount + '/' + item.targetCount + ' 已送达</span></div></div><div class="object-meta"><p>Agent：' + esc(item.agentDisplayName) + ' · 修订 ' + item.agentRevision + '</p><p>创建于 ' + esc(when(item.createdAt)) + '</p><div class="chip-row">' + targets + '</div></div><div class="card-actions">' + (item.status === "draft" ? '<button type="button" class="quiet-button small-button" data-action="announcement-edit" data-id="' + esc(item.announcementId) + '" data-mutation>编辑预览</button><button type="button" class="primary-button small-button" data-action="announcement-confirm" data-id="' + esc(item.announcementId) + '" data-revision="' + item.revision + '" data-confirm="确认向所选会话发送这条消息吗？" data-mutation>确认发送</button>' : "") + (item.targets || []).filter(function(target) { return target.status === "dead_letter"; }).map(function(target) { return '<button type="button" class="danger-button small-button" data-action="announcement-retry" data-id="' + esc(item.announcementId) + '" data-target="' + esc(target.targetId) + '" data-confirm="确认重新向“' + esc(target.displayName) + '”发送吗？" data-mutation>重试失败目标</button>'; }).join("") + '</div></article>';
-  }).join("") + '</div>' : empty("还没有广播", "选择 Agent 和目标会话，让 Agent 先生成一份可编辑草稿。", "announcement-create", "创建第一份草稿");
-  return head("PROACTIVE ANNOUNCEMENTS / 07", "主动", "广播", "Agent 先生成统一预览；只有你明确确认后，后台才会逐个会话投递并记录回执。", '<button type="button" class="quiet-button" data-action="refresh">刷新投递状态</button>') + selector + list;
+    const unknownDelivery = (item.targets || []).some(robotDeliveryUnknown);
+    const targets = (item.targets || []).map(function(target) { return '<span class="chip">' + esc(target.displayName) + ' · ' + esc(robotDeliveryUnknown(target) ? "结果待核对 · 可能已送达" : statusLabel(target.status)) + (target.kind === "robot" && target.lastError ? '<br>' + esc(robotDetail(target.lastError)) : '') + '</span>'; }).join("");
+    return '<article class="object-card is-' + esc(item.status) + '"><div class="object-title"><h3>' + esc(item.body.split("\\n")[0].replace(/^#+\s*/u, "") || "主动消息") + '</h3><p>' + esc(item.body.slice(0, 180)) + (item.body.length > 180 ? "…" : "") + '</p><div class="chip-row">' + (unknownDelivery ? '<span class="state-pill">结果待核对</span>' : pill(item.status)) + '<span class="chip">' + item.deliveredCount + '/' + item.targetCount + ' 已送达</span></div></div><div class="object-meta"><p>Agent：' + esc(item.agentDisplayName) + ' · 修订 ' + item.agentRevision + '</p><p>创建于 ' + esc(when(item.createdAt)) + '</p><div class="chip-row">' + targets + '</div></div><div class="card-actions">' + (item.origin === "agent_request" ? '<p class="form-note">由发起人在原会话确认推送；控制台不能编辑或代为确认。</p>' : item.status === "draft" ? '<button type="button" class="quiet-button small-button" data-action="announcement-edit" data-id="' + esc(item.announcementId) + '" data-mutation>编辑预览</button><button type="button" class="primary-button small-button" data-action="announcement-confirm" data-id="' + esc(item.announcementId) + '" data-revision="' + item.revision + '" data-confirm="' + ((item.targets || []).some(function(target) { return target.kind === "robot"; }) ? '确认向所选目标发送这条消息吗？' : '确认向所选会话发送这条消息吗？') + '" data-mutation>确认发送</button>' : "") + (item.targets || []).filter(function(target) { return target.status === "dead_letter"; }).map(function(target) { return '<button type="button" class="danger-button small-button" data-action="announcement-retry" data-id="' + esc(item.announcementId) + '" data-target="' + esc(target.targetId) + '" data-confirm="' + esc(announcementRetryConfirmation(target)) + '" data-mutation>' + (robotDeliveryUnknown(target) ? '核对后重试' : '重试失败目标') + '</button>'; }).join("") + '</div></article>';
+  }).join("") + '</div>' : empty("还没有广播", "选择 Agent 和会话或群机器人目标，让 Agent 先生成一份可编辑草稿。", "announcement-create", "创建第一份草稿");
+  return head("PROACTIVE ANNOUNCEMENTS / 07", "主动", "广播", "Agent 先生成统一预览；只有你明确确认后，后台才会逐个目标投递并记录回执。", '<button type="button" class="quiet-button" data-action="refresh">刷新投递状态</button>') + selector + list;
 }
 function renderTasks() {
   const states = state.aggregateTasks.states || {}; const board = '<div class="status-board">' + ["queued","running","cancelling","completed","failed","cancelled"].map(function(key) { return '<div class="status-count"><strong>' + (states[key] || 0) + '</strong><span>' + esc(statusLabel(key)) + '</span></div>'; }).join("") + '</div>';
@@ -598,7 +605,7 @@ function renderProvisions() {
   const channelList = provisions.channels.length ? '<div class="object-list">' + provisions.channels.map(function(channel) { return '<article class="object-card ' + (channel.clientSecretConfigured ? "is-active" : "is-degraded") + '"><div class="object-title"><h3>' + esc(channel.displayName) + '</h3><p class="mono">' + esc(channel.key) + '</p><div class="chip-row"><span class="chip">' + (channel.clientSecretConfigured ? "Secret 已配置" : "Secret 缺失") + '</span></div></div><div class="object-meta"><p>Client ID <span class="mono">' + esc(channel.clientId) + '</span> · Robot Code <span class="mono">' + esc(channel.robotCode) + '</span></p></div><div class="card-actions"><button type="button" class="danger-button small-button" data-action="provision-channel-delete" data-id="' + esc(channel.key) + '" data-confirm="删除后账户侧同 key 渠道凭据也会移除。确定继续吗？" data-mutation>删除</button></div></article>'; }).join("") + '</div>' : empty("还没有渠道 provision", "在这里登记的钉钉渠道凭据会按同 key 分发到账户租户。", "provision-channel-create", "添加渠道");
   return head("PLATFORM PROVISIONS / 11", "分发", "Provisioning", intro + "修订 " + provisions.revision + "；列表只显示是否配置，不回显密钥。", actions) + '<div class="section-label"><h2>Provider provisions</h2><span>' + provisions.providers.length + ' 个</span></div>' + providerList + '<div class="section-label"><h2>渠道 provisions</h2><span>' + provisions.channels.length + ' 个</span></div>' + channelList;
 }
-function openResultDialog(kicker, title, html) { dialogKicker.textContent = kicker; dialogTitle.textContent = title; dialogBody.innerHTML = '<div class="detail-sheet">' + html + '<div class="form-actions"><button type="button" class="quiet-button" data-action="close-dialog">关闭</button></div></div>'; if (!dialog.open) dialog.showModal(); }
+function openResultDialog(kicker, title, html) { clearEditor(); dialogKicker.textContent = kicker; dialogTitle.textContent = title; dialogBody.innerHTML = '<div class="detail-sheet">' + html + '<div class="form-actions"><button type="button" class="quiet-button" data-action="close-dialog">关闭</button></div></div>'; if (!dialog.open) dialog.showModal(); }
 function field(name, label, value, options) {
   options = options || {}; const wide = options.wide ? " is-wide" : ""; const required = options.required === false ? "" : " required"; const hint = options.hint ? '<small>' + esc(options.hint) + '</small>' : "";
   if (options.type === "textarea") return '<label class="field' + wide + '"><span>' + esc(label) + '</span><textarea name="' + esc(name) + '"' + required + ' maxlength="' + (options.max || 64000) + '">' + esc(value || "") + '</textarea>' + hint + '</label>';
@@ -803,7 +810,169 @@ function validatePzoneConnection(values) {
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || /^https?:\\/\\/[^/?#]*@/i.test(address) || address.includes("?") || address.includes("#")) throw new Error("PZone 网关地址必须使用 HTTP(S)，且不能包含账号、密码、查询参数或 token。");
   if (!/^[a-z0-9_]{2,20}$/.test(String(values.get("robotCode") || "").trim())) throw new Error("Bot Handle 请填写 2–20 位小写字母、数字或下划线，不带 @。");
 }
+// Webhook robots are one-way destinations, independent of channel/Agent revisions.
+function robotButton(action, label, id, mutation) { return '<button type="button" class="quiet-button small-button" data-action="' + esc(action) + '" data-id="' + esc(id || "") + '"' + (mutation ? ' data-mutation' : '') + '>' + esc(label) + '</button>'; }
+function robotLinks() { return '<div class="form-note">配置好后，在 Agents → 推送目标中绑定。可对 Agent 说“把结论推送到运维群”。<br>这是纯 Webhook 单向推送，不接收群消息，不创建双向渠道。<br><button type="button" class="quiet-button small-button" data-view="agents">Agents / 推送目标</button><button type="button" class="quiet-button small-button" data-view="announcements">主动广播 / 投递记录</button></div>'; }
+function robotCredentialLabel(value) { return ({ ok: "已配置", missing: "凭据缺失", generation_mismatch: "凭据版本不一致", invalid: "凭据无效" })[value] || "凭据状态未知"; }
+function robotHealthLabel(value) { return ({ unknown: "未测试（尚未确认送达）", ready: "最近已送达", suspended: "已暂停，需检查并轮换凭据" })[value] || "未测试（尚未确认送达）"; }
+// Backend diagnostics are untrusted text. Never display a credential-looking detail.
+function robotDetail(value) { const text = String(value || ""); return /https?:|access.?token|SEC[a-z0-9]|secret|fingerprint|notify-robot:/i.test(text) ? "详情已隐藏；请核对凭据与安全设置。" : text.slice(0, 1000); }
+async function loadRobots() {
+  const generation = state.generation;
+  try { const robots = await api("/robots"); guard(generation); state.robots = robots; state.robotsLoaded = true; state.robotsError = ""; }
+  catch (error) { guard(generation); state.robotsError = "群机器人读取失败，请重新读取。"; }
+}
+function renderRobots() {
+  const intro = head("ONE-WAY WEBHOOK", "群", "机器人", "登记钉钉群 Webhook，再在 Agent 的“推送目标”中绑定；不需要接入双向渠道。", robotButton("robots-refresh", "重新读取") + robotButton("robot-create", "添加群机器人", "", true)) + robotLinks();
+  if (state.robotsError) return intro + '<div class="error-banner" role="alert">' + esc(state.robotsError) + '</div>';
+  if (!state.robotsLoaded) return intro + '<p role="status">正在读取群机器人…</p>';
+  if (!state.robots.length) return intro + empty("还没有群机器人", "在钉钉群中添加自定义机器人，取得 Webhook 与安全设置后，在此登记。保存不会自动发送测试消息。", "robot-create", "添加群机器人");
+  return intro + '<div class="object-list">' + state.robots.map(function(robot) {
+    return '<article class="object-card ' + (!robot.enabled ? 'is-disabled' : robot.health === 'suspended' || robot.credentialStatus !== 'ok' ? 'is-degraded' : '') + '"><div class="object-title"><h3>' + esc(robot.displayName) + '</h3><p>别名：' + esc((robot.aliases || []).join("、") || "无") + '</p><div class="chip-row">' + pill(robot.enabled ? "active" : "disabled") + '<span class="chip">' + (robot.securityMode === "keyword" ? "关键词" : "加签") + '</span></div></div><div class="object-meta"><p>凭据：' + esc(robotCredentialLabel(robot.credentialStatus)) + '</p><p>健康：' + esc(robotHealthLabel(robot.health)) + '</p><p>每分钟 ' + esc(robot.ratePerMinute) + ' 条 · 最近一分钟 ' + esc(robot.sendsLastMinute) + ' 条</p><p>冷却：' + (robot.blockedUntil > Date.now() ? esc(when(robot.blockedUntil)) + ' 结束' : '无') + '</p><p>绑定 ' + esc(robot.bindingCount) + ' 个 Agent</p>' + (robot.lastError ? '<p>' + esc(robotDetail(robot.lastError)) + '</p>' : '') + '</div><div class="card-actions">' + robotButton("robot-edit", "编辑名称 / 速率", robot.robotId, true) + robotButton("robot-rotate", "轮换凭据", robot.robotId, true) + robotButton("robot-toggle", robot.enabled ? "停用" : "启用", robot.robotId, true) + robotButton("robot-test", "发送测试", robot.robotId, true) + robotButton("robot-remove", "移除", robot.robotId, true) + '</div></article>';
+  }).join("") + '</div>';
+}
+function eligibleRobots() { return state.robots.filter(function(robot) { return robot.enabled && robot.credentialStatus === "ok" && robot.health !== "suspended" && !(robot.blockedUntil > Date.now()) && !state.robotBindings.some(function(binding) { return binding.agentId === state.selectedRobotAgent && binding.robotId === robot.robotId; }); }); }
+function robotImpactNote() {
+  const impact = state.robotImpact;
+  if (!impact) return '<p role="status">正在读取影响范围；读取完成前不能保存。</p>';
+  return '<div class="form-note is-wide"><strong>影响范围：当前 ' + esc(impact.conversationCount) + ' 个会话</strong><br>今后自动绑定的渠道：' + esc(impact.autoBindingChannels.join("、") || "无") + '<br>所有能使用此 Agent 的会话成员都可以请求它推送；绑定不是仅授权某个群。Chat 不提供推送工具，不计入此范围。</div>';
+}
+async function openRobotBindings(agentId) {
+  const agent = byAgent(agentId);
+  if (!agent) { notify("请先保存 Agent，再设置推送目标。", true); return; }
+  if (agent.kind !== "local") { notify("QCA 远程 Agent 不支持群机器人推送目标。", true); return; }
+  const generation = state.generation;
+  state.selectedRobotAgent = agentId; state.robotImpact = null; state.robotBindings = [];
+  openResultDialog("AGENT PUSH TARGETS", agent.displayName + " · 推送目标", '<p role="status">正在读取机器人、绑定及影响范围；完成前不能保存。</p>');
+  const epoch = editorEpoch;
+  try {
+    const values = await Promise.all([api("/robots"), api("/robot-bindings?agentId=" + encodeURIComponent(agentId)), api("/robot-bindings/impact?agentId=" + encodeURIComponent(agentId))]);
+    guard(generation); if (epoch !== editorEpoch || !dialog.open) return;
+    if (values[2].agentId !== agentId || !Number.isInteger(values[2].conversationCount) || !Array.isArray(values[2].autoBindingChannels)) throw new Error("Invalid impact");
+    state.robots = values[0]; state.robotsLoaded = true; state.robotsError = ""; state.robotBindings = values[1]; state.robotImpact = values[2];
+    const list = state.robotBindings.map(function(binding) {
+      const robot = state.robots.find(function(value) { return value.robotId === binding.robotId; });
+      return '<article class="object-card"><div class="object-title"><h3>' + esc(robot ? robot.displayName : "机器人已不可用") + '</h3>' + pill(binding.enabled ? "active" : "disabled") + '</div><div class="object-meta"><p>' + (binding.confirmMode === "always" ? '每次请发起人确认' : '明确推送意图时可直接发送') + '</p><p>每人每小时 ' + esc(binding.requesterHourlyQuota) + ' 条 · 每日 ' + esc(binding.dailyCap) + ' 条</p></div><div class="card-actions">' + robotButton("robot-binding-edit", "修改策略", binding.bindingId, true) + robotButton("robot-binding-toggle", binding.enabled ? "停用绑定" : "启用绑定", binding.bindingId, true) + robotButton("robot-binding-unbind", "解绑", binding.bindingId, true) + '</div></article>';
+    }).join("");
+    openResultDialog("AGENT PUSH TARGETS", agent.displayName + " · 推送目标", robotImpactNote() + '<div class="object-list">' + (list || '<p>尚未绑定群机器人。</p>') + '</div>' + robotButton("robot-binding-add", "添加推送目标", "", true) + robotLinks());
+    state.robotPanelEpoch = editorEpoch;
+  } catch (error) { guard(generation); if (epoch !== editorEpoch) return; openResultDialog("AGENT PUSH TARGETS", "读取失败", '<p role="alert">无法读取推送目标及影响范围；未开放保存，请重新读取。</p>' + robotButton("agent-robots", "重新读取", agentId)); }
+}
+function robotPolicyFields(item) {
+  return field("confirmMode", "确认策略", item.confirmMode || "intent", { type: "select", choices: choices([{ value: "intent", label: "明确推送意图即可发送" }, { value: "always", label: "每次由发起人确认" }], item.confirmMode || "intent") }) + field("requesterHourlyQuota", "每人每小时上限", item.requesterHourlyQuota || 10, { type: "number", min: 1, max: 1000 }) + field("dailyCap", "绑定每日上限", item.dailyCap || 100, { type: "number", min: 1, max: 10000 });
+}
+function openRobotForm(kind, data) {
+  const item = data || {}, bindingForm = kind === "robot-binding" || kind === "robot-binding-edit";
+  if (bindingForm && (!state.robotImpact || state.robotImpact.agentId !== state.selectedRobotAgent)) return;
+  clearEditor();
+  let fields = "", title = "添加群机器人";
+  if (bindingForm) {
+    title = kind === "robot-binding" ? "添加推送目标" : "修改推送策略";
+    fields = robotImpactNote() + (kind === "robot-binding" ? field("robotId", "群机器人", "", { type: "select", choices: choices(eligibleRobots().map(function(robot) { return { value: robot.robotId, label: robot.displayName }; }), "", "请选择机器人（默认不选择）"), hint: "只列出当前可用且未绑定的机器人。没有可选项时，先去群机器人页添加或修复。" }) : '') + robotPolicyFields(item);
+  } else {
+    if (kind === "robot-edit") title = "编辑群机器人名称 / 速率";
+    if (kind === "robot-rotate") title = "轮换群机器人凭据";
+    if (kind !== "robot-rotate") fields = field("displayName", "显示名称", item.displayName || "", { maxLength: 200 }) + field("aliases", "别名（逗号分隔）", (item.aliases || []).join(","), { required: false }) + field("ratePerMinute", "每分钟上限", item.ratePerMinute || 15, { type: "number", min: 1, max: 19 });
+    if (kind !== "robot-edit") {
+      const mode = item.securityMode === "keyword" ? "keyword" : "sign";
+      fields += field("securityMode", "安全模式", mode, { type: "select", choices: choices([{ value: "sign", label: "加签（推荐）" }, { value: "keyword", label: "关键词" }], mode) }) + field("accessToken", kind === "robot-rotate" ? "新的 Webhook / accessToken" : "Webhook / accessToken", "", { type: "password", autocomplete: "new-password", wide: true, hint: "仅输入钉钉自定义机器人的 Webhook 或 accessToken；不会回显。" }) + field(mode === "sign" ? "secret" : "keyword", mode === "sign" ? "SEC 加签密钥" : "安全关键词", "", { type: "password", autocomplete: "new-password", hint: kind === "robot-rotate" ? "必须重新输入新的完整凭据；不能留空沿用。" : "与钉钉机器人的安全设置保持一致。" }) + '<div class="form-note is-wide">保存不会发送消息。切换安全模式、关闭或提交后都会清空凭据；失败后也需要重新输入。</div>';
+    }
+  }
+  dialogTitle.textContent = title; dialogKicker.textContent = "WEBHOOK ROBOT";
+  dialogBody.innerHTML = formShell(kind, fields, item.revision).replace('<form ', '<form data-editor-epoch="' + editorEpoch + '" data-object-id="' + esc(item.robotId || item.bindingId || "") + '" data-agent-id="' + esc(bindingForm ? state.selectedRobotAgent : "") + '" ');
+  if (!dialog.open) dialog.showModal(); setConnection(!state.stale, state.stale ? "连接中断" : "本地连接正常");
+}
+function clearRobotSecrets(form) { form.querySelectorAll('input[type="password"]').forEach(function(input) { input.value = ""; input.defaultValue = ""; }); }
+function robotNumber(values, key, fallback, max) { const n = Number(values.get(key) || fallback); if (!Number.isInteger(n) || n < 1 || n > max) throw new Error("请检查数值范围。"); return n; }
+async function robotWrite(path, method, body, epoch) {
+  if (epoch !== editorEpoch || state.busy || state.stale || (!state.user && !state.operator)) return;
+  const generation = state.generation; setBusy(true);
+  try {
+    await api(path, { method: method, body: body }); guard(generation); if (epoch !== editorEpoch) return;
+    closeDialog(); const closedEpoch = editorEpoch; await loadRobots(); guard(generation); if (closedEpoch !== editorEpoch) return;
+    render(); notify(state.robotsError ? "设置已保存，但列表读取失败；请重新读取，不要重复提交。" : "设置已保存；不会自动发送测试消息。", Boolean(state.robotsError));
+  } catch (error) {
+    guard(generation); if (epoch !== editorEpoch) return;
+    closeDialog(); const closedEpoch = editorEpoch;
+    if (error.status === 409) { await loadRobots(); guard(generation); if (closedEpoch !== editorEpoch) return; render(); }
+    notify(error.status === 409 ? "对象已变化，请重新打开并核对最新设置后再提交；没有自动重试。" : "操作未完成；请重新读取确认状态后再操作，凭据已清空。", true);
+  } finally { if (generation === state.generation) setBusy(false); }
+}
+async function submitRobotForm(form) {
+  guard(Number(form.dataset.generation));
+  if (state.busy || state.stale || !dialog.open || Number(form.dataset.editorEpoch) !== editorEpoch || form.dataset.submitted === "yes") return;
+  const kind = form.dataset.kind, values = new FormData(form), epoch = editorEpoch, revision = Number(form.dataset.revision), id = form.dataset.objectId;
+  let path = "/robots", method = "POST", body;
+  try {
+    if (kind === "robot-binding" || kind === "robot-binding-edit") {
+      const agentId = form.dataset.agentId;
+      if (!state.robotImpact || state.robotImpact.agentId !== agentId || !byAgent(agentId) || byAgent(agentId).kind !== "local") throw new Error("请重新读取影响范围。");
+      body = { confirmMode: values.get("confirmMode"), requesterHourlyQuota: robotNumber(values, "requesterHourlyQuota", 10, 1000), dailyCap: robotNumber(values, "dailyCap", 100, 10000) };
+      if (!["intent", "always"].includes(body.confirmMode)) throw new Error("请选择确认策略。");
+      if (kind === "robot-binding") {
+        const robotId = values.get("robotId"); if (!eligibleRobots().some(function(robot) { return robot.robotId === robotId; })) throw new Error("请选择当前可用的机器人。");
+        body.agentId = agentId; body.robotId = robotId; path = "/robot-bindings";
+      } else { path = "/robot-bindings/" + encodeURIComponent(id); method = "PATCH"; body.expectedRevision = revision; }
+      if (!window.confirm("确认保存推送策略？所有能使用此 Agent 的会话成员都可以请求推送。当前 " + state.robotImpact.conversationCount + " 个会话；自动绑定渠道：" + (state.robotImpact.autoBindingChannels.join("、") || "无"))) return;
+    } else {
+      if (kind === "robot-edit" || kind === "robot-create") body = { displayName: String(values.get("displayName") || "").trim(), aliases: String(values.get("aliases") || "").split(/[,，]/).map(function(value) { return value.trim(); }).filter(Boolean), ratePerMinute: robotNumber(values, "ratePerMinute", 15, 19) };
+      else body = {};
+      if (kind === "robot-edit") { path += "/" + encodeURIComponent(id); method = "PATCH"; body.expectedRevision = revision; }
+      else {
+        body.securityMode = values.get("securityMode"); if (!["sign", "keyword"].includes(body.securityMode)) throw new Error("请选择安全模式。");
+        body.accessToken = String(values.get("accessToken") || "").trim();
+        const key = body.securityMode === "sign" ? "secret" : "keyword"; body[key] = String(values.get(key) || "").trim();
+        if (!body.accessToken || !body[key]) throw new Error("请输入新的完整凭据。");
+        if (kind === "robot-rotate") { path += "/" + encodeURIComponent(id) + "/rotate"; body.expectedRevision = revision; }
+      }
+    }
+  } catch (error) { clearRobotSecrets(form); notify("请检查必填项、数值范围与当前可用目标；凭据已清空。", true); return; }
+  finally { clearRobotSecrets(form); ["accessToken", "secret", "keyword"].forEach(function(key) { values.delete(key); }); }
+  // Freeze the request before confirmation/network work; the live form is never reread.
+  form.dataset.submitted = "yes";
+  await robotWrite(path, method, body, epoch);
+}
+async function robotAction(action, id) {
+  const generation = state.generation, actionEpoch = editorEpoch;
+  if (action === "robots-refresh") { await loadRobots(); guard(generation); render(); return; }
+  if (action === "agent-robots") return openRobotBindings(id);
+  if (state.busy || state.stale) return;
+  if (action === "robot-create") return openForm("robot-create", null);
+  if (action === "robot-edit" || action === "robot-rotate") {
+    openResultDialog("WEBHOOK ROBOT", "读取群机器人", '<p role="status">正在读取最新设置…</p>'); const epoch = editorEpoch;
+    try { const detail = await api("/robots/" + encodeURIComponent(id)); guard(generation); if (epoch !== editorEpoch) return; openForm(action, detail.robot); }
+    catch (error) { guard(generation); if (epoch !== editorEpoch) return; closeDialog(); notify("群机器人读取失败，请重新读取。", true); } return;
+  }
+  if (action.startsWith("robot-binding-")) {
+    if (state.robotPanelEpoch !== editorEpoch || !dialog.open || !state.robotImpact) return;
+    if (action === "robot-binding-add") return openForm("robot-binding", null);
+    const binding = state.robotBindings.find(function(value) { return value.bindingId === id && value.agentId === state.selectedRobotAgent; }); if (!binding) return;
+    if (action === "robot-binding-edit") return openForm("robot-binding-edit", { ...binding, robotId: undefined });
+    const body = { expectedRevision: binding.revision };
+    if (action === "robot-binding-toggle") { body.enabled = !binding.enabled; return robotWrite("/robot-bindings/" + encodeURIComponent(id), "PATCH", body, editorEpoch); }
+    if (action === "robot-binding-unbind" && window.confirm("确认解绑这个推送目标？未发送的请求可能无法继续投递。")) { guard(generation); if (actionEpoch !== editorEpoch) return; return robotWrite("/robot-bindings/" + encodeURIComponent(id) + "/unbind", "POST", body, actionEpoch); }
+    return;
+  }
+  const robot = state.robots.find(function(value) { return value.robotId === id; }); if (!robot || state.robotsError) return;
+  if (action === "robot-toggle") return robotWrite("/robots/" + encodeURIComponent(id), "PATCH", { expectedRevision: robot.revision, enabled: !robot.enabled }, editorEpoch);
+  if (action === "robot-remove") { const body = { expectedRevision: robot.revision }; if (window.confirm("确认移除“" + robot.displayName + "”？凭据和 Agent 绑定将被删除。")) { guard(generation); if (actionEpoch !== editorEpoch) return; return robotWrite("/robots/" + encodeURIComponent(id) + "/remove", "POST", body, actionEpoch); } return; }
+  if (action !== "robot-test" || !robot.enabled || !window.confirm("确认向“" + robot.displayName + "”发送一条真实测试消息？会占用发送额度，不触发 Agent。")) return;
+  guard(generation); if (actionEpoch !== editorEpoch || state.busy || state.stale) return;
+  setBusy(true); openResultDialog("WEBHOOK TEST", "正在发送测试", '<p role="status">请等待回执；不要重复发送。</p>'); const epoch = editorEpoch;
+  try {
+    const result = await api("/robots/" + encodeURIComponent(id) + "/test", { method: "POST", body: {} }); guard(generation); if (epoch !== editorEpoch) return;
+    const delivered = result.outcome === "delivered", unknown = !["delivered", "transient", "throttled", "rate_limited", "blocked", "robot_rejected", "message_rejected"].includes(result.outcome);
+    const reasons = { transient: "暂时失败", throttled: "钉钉限流，进入冷却", rate_limited: "达到每分钟限额", blocked: "机器人仍在冷却", robot_rejected: "机器人被拒绝，请检查或轮换凭据", message_rejected: "消息被拒绝，请检查安全关键词与消息内容" };
+    if (result.robot) state.robots = state.robots.map(function(value) { return value.robotId === id ? result.robot : value; });
+    openResultDialog("WEBHOOK TEST", delivered ? "测试消息已送达" : unknown ? "结果未知 · 可能已经送达" : "测试消息未送达", '<p>' + esc(delivered ? "钉钉已确认送达。" : unknown ? "请求可能已经送达，请先到群里核对；不会自动重试，避免重复发送。" : reasons[result.outcome]) + '</p>' + (result.message ? '<p>' + esc(robotDetail(result.message)) + '</p>' : ''));
+    render();
+  } catch (error) { guard(generation); if (epoch !== editorEpoch) return; closeDialog(); notify("测试结果未知，消息可能已经送达；请先到群里核对，不会自动重试。", true); }
+  finally { if (generation === state.generation) setBusy(false); }
+}
 function openForm(kind, data) {
+  if (kind.startsWith("robot-")) return openRobotForm(kind, data);
+  if (kind === "announcement-edit" && data && data.origin === "agent_request") { notify("请由发起人在原会话确认推送；控制台不能编辑或代为确认。", true); return; }
+  clearEditor();
   let title = "设置", kicker = "EDIT", fields = "", revision = data && data.revision;
   if (kind === "provision-provider") { const item = data || {}; const shareInitial = !Boolean(item.providerId) || (item.sharedModels || []).length > 0; title = "Provider provision"; kicker = "PLATFORM PROVISION"; fields = field("providerId", "Provider ID", item.providerId || "", { maxLength: 128 }) + field("label", "名称", item.label || "", { maxLength: 200 }) + field("baseUrl", "Base URL", item.baseUrl || "", { wide: true, maxLength: 2000 }) + field("apiKey", "API Key", "", { type: "password", required: false, maxLength: 8192, autocomplete: "new-password", hint: "无需鉴权的服务可留空；填写后写入平台根 provisions，列表不回显。" }) + field("apiFormat", "格式", item.apiFormat || "openai", { type: "select", choices: choices([{ value: "openai", label: "openai" }, { value: "openai-responses", label: "openai-responses" }, { value: "anthropic", label: "anthropic" }], item.apiFormat || "openai") }) + field("models", "模型列表（逗号分隔）", (item.models || []).join(","), { wide: true, required: false, hint: "登记的模型默认授权分享给账户租户；之后可用“授权分享”调整或收回。" }) + '<div class="field is-wide"><label class="check-card"><input type="checkbox" name="shareModels" data-share-mode="' + (Boolean(item.providerId) ? "edit" : "create") + '" data-share-initial="' + (shareInitial ? "1" : "0") + '"' + (shareInitial ? " checked" : "") + '><strong>授权分享登记的模型</strong><small>勾选：保存后账户租户可使用这些模型；编辑时保持勾选表示维持现有授权，取消勾选则收回分享。</small></label></div>'; }
   else if (kind === "provision-channel") { const item = data || {}; title = "渠道 provision"; kicker = "PLATFORM PROVISION"; fields = field("key", "Key", item.key || "", { maxLength: 128 }) + field("displayName", "名称", item.displayName || "", { maxLength: 200 }) + field("clientId", "Client ID", item.clientId || "", { maxLength: 500 }) + field("robotCode", "Robot Code", item.robotCode || "", { maxLength: 500 }) + field("clientSecret", "Client Secret", "", { type: "password", maxLength: 4096, autocomplete: "new-password", hint: "写入平台根 provisions；列表不回显。" }); }
@@ -815,7 +984,8 @@ function openForm(kind, data) {
       + field("displayName", "名称", item.displayName || "", { hint: "例如：研发小助手" })
       + field("instructions", "行为说明", item.instructions || builtinAgentInstructions, { type: "textarea", wide: true, hint: remote ? "这段会被截到 240 字，作为路由模型判断是否委派时看到的远端执行者摘要。写得越具体，越容易被正确选中。" : "新 Agent 默认使用内置模板；你可以直接修改，已有 Agent 不会随模板更新而改变。" })
       + '<div class="form-note is-wide"><button type="button" class="quiet-button small-button" data-action="agent-reset-instructions">恢复内置模板</button></div>'
-      + (remote ? qcaIdentityFields(item) : agentLocalFields(item));
+      + (remote ? qcaIdentityFields(item) : agentLocalFields(item))
+      + '<div class="form-note is-wide">推送目标：' + (remote ? 'QCA 远程 Agent 不支持群机器人推送。' : item.agentId ? '关闭编辑器后，在 Agent 列表点击“推送目标”管理独立绑定。' : '保存后，在 Agent 列表点击“推送目标”绑定群机器人。') + '</div>';
   } else if (kind === "channel-create") {
     title = "接入渠道"; kicker = "CHANNEL CONNECTION";
     fields = field("provider", "渠道类型", "dingtalk", { type: "select", choices: choices([{ value: "dingtalk", label: "钉钉" }, { value: "feishu", label: "飞书" }, { value: "workbench", label: "本地工作台" }, { value: "pzone", label: "PZone" }], "dingtalk") })
@@ -837,7 +1007,7 @@ function openForm(kind, data) {
     fields = '<input type="hidden" name="connectionId" value="' + esc(data.connectionId) + '">' + field("conversationId", "发送到已发现的群", "", { type: "select", required: false, choices: choices(conversations.map(function(item) { return { value: item.conversationId, label: item.displayName || shortId(item.conversationId) }; }), "", conversations.length ? "选择一个群" : "还没有已发现的群") }) + field("userId", "或发送给单个用户", "", { required: false, hint: "二选一：钉钉填员工 UserId，飞书填用户 Open ID，填写则直接单聊发送" }) + '<div class="form-note">测试只会发送一条固定表情消息（🤖👌✨），验证凭据与送达链路，不触发任何 Agent。</div>';
   } else if (kind === "announcement-draft") {
     const agent = byAgent(state.selectedAnnouncementAgent); title = "创建主动广播草稿"; kicker = "AGENT ANNOUNCEMENT";
-    const targetFields = state.announcementTargets.map(function(target) { return '<label class="check-card"><input type="checkbox" name="announcementTarget" value="' + esc(target.installationId) + '"><strong>' + esc(target.displayName) + '</strong><small>' + (target.conversationKind === "group" ? "群聊" : "单聊") + ' · ' + vendorLabel(target.provider) + '</small></label>'; }).join("");
+    const targetFields = state.announcementTargets.map(function(target) { return '<label class="check-card"><input type="checkbox" name="announcementTarget" value="' + esc(target.targetId) + '"><strong>' + esc(target.displayName) + '</strong><small>' + (target.kind === "robot" ? "群机器人 · 单向 Webhook" : (target.conversationKind === "group" ? "群聊" : "单聊") + ' · ' + vendorLabel(target.provider)) + '</small></label>'; }).join("");
     fields = '<input type="hidden" name="agentId" value="' + esc(state.selectedAnnouncementAgent) + '"><div class="field is-wide"><span class="fieldset-label">发送目标（默认不选择）</span><div class="check-row">' + targetFields + '</div></div>' + field("prompt", "告诉 Agent 要发布什么", "", { type: "textarea", wide: true, hint: "请提供版本号、主要变化、更新方式和希望采用的语气。" }) + '<div class="form-note is-wide"><strong>' + esc(agent ? agent.displayName : "Agent") + '</strong> 会先生成草稿，不会立即发送；草稿可编辑，确认发送时还会再次提示。</div>';
   } else if (kind === "announcement-edit") {
     title = "编辑广播预览"; kicker = "ANNOUNCEMENT PREVIEW";
@@ -913,6 +1083,7 @@ function snapshotAgentForm(form) {
 }
 async function submitForm(form) {
   guard(Number(form.dataset.generation));
+  if (form.dataset.kind.startsWith("robot-")) return submitRobotForm(form);
   const generation = state.generation;
   if (["invitation-create", "account-reset"].includes(form.dataset.kind)) return submitAccountForm(form);
   const values = new FormData(form); const kind = form.dataset.kind; const revision = Number(form.dataset.revision || 0); let path = "", method = "POST", body = {};
@@ -959,10 +1130,12 @@ async function submitForm(form) {
     try { setBusy(true); const result = await api("/channels/" + encodeURIComponent(values.get("connectionId")) + "/smoke", { method: "POST", body: { conversationId: conversationId || null, userId: smokeUserId || null } }); guard(generation); openResultDialog("SMOKE TEST", "固定表情已发送", '<p class="page-intro">已发送 ' + esc(result.message ? result.message.text : "🤖👌✨") + '，回执 <span class="mono">' + esc(result.providerMessageId) + '</span>。请到钉钉或飞书里确认收到。</p>'); notify("冒烟消息已发送", false); } catch (error) { guard(generation); notify(error.message || "冒烟测试失败", true); } finally { if (generation === state.generation) setBusy(false); }
     return;
   } else if (kind === "announcement-draft") {
-    const installationIds = Array.from(form.querySelectorAll('input[name="announcementTarget"]:checked')).map(function(input) { return input.value; });
-    if (!installationIds.length) throw new Error("请至少选择一个发送目标。");
-    path = "/announcements/drafts"; body = { commandId: newCommandId(), agentId: values.get("agentId"), installationIds: installationIds, prompt: values.get("prompt") };
+    const targets = Array.from(form.querySelectorAll('input[name="announcementTarget"]:checked')).map(function(input) { return input.value; });
+    if (!targets.length) throw new Error("请至少选择一个发送目标。");
+    path = "/announcements/drafts"; body = { commandId: newCommandId(), agentId: values.get("agentId"), targets: targets, prompt: values.get("prompt") };
   } else if (kind === "announcement-edit") {
+    const current = state.announcements.find(function(item) { return item.announcementId === values.get("announcementId"); });
+    if (current && current.origin === "agent_request") { notify("请由发起人在原会话确认推送。", true); return; }
     path = "/announcements/" + encodeURIComponent(values.get("announcementId")); method = "PATCH"; body = { commandId: newCommandId(), expectedRevision: revision, body: values.get("body") };
   } else if (kind === "integrations") {
     if (state.operator) return;
@@ -1027,10 +1200,11 @@ document.addEventListener("click", async function(event) {
   if (!state.user && !state.operator) return;
   try {
   const element = event.target.closest("button"); if (!element) return;
-  if (element.dataset.view) { if ((element.dataset.view === "accounts" || element.dataset.view === "provisions") && !state.operator) return; state.view = element.dataset.view; document.body.classList.remove("menu-open"); const menu = document.querySelector(".menu-button"); if (menu) menu.setAttribute("aria-expanded", "false"); render(); window.scrollTo(0, 0); content.focus({ preventScroll: true }); if (state.view === "knowledge") { await loadKnowledge(); guard(generation); if (state.knowloomKbs === null && !state.knowloomError) await loadKnowloomKbs(); guard(generation); render(); } if (state.view === "tasks") { await loadTasks(); guard(generation); render(); } if (state.view === "announcements") { await loadAnnouncementTargets(); guard(generation); render(); } if (state.view === "config") { await loadConfig(); guard(generation); render(); } if (state.view === "accounts") await refreshAccounts(); if (state.view === "provisions") { await ensureProvisions(true); guard(generation); render(); } return; }
+  if (element.dataset.view) { if ((element.dataset.view === "accounts" || element.dataset.view === "provisions") && !state.operator) return; closeDialog(); state.view = element.dataset.view; document.body.classList.remove("menu-open"); const menu = document.querySelector(".menu-button"); if (menu) menu.setAttribute("aria-expanded", "false"); render(); window.scrollTo(0, 0); content.focus({ preventScroll: true }); if (state.view === "knowledge") { await loadKnowledge(); guard(generation); if (state.knowloomKbs === null && !state.knowloomError) await loadKnowloomKbs(); guard(generation); render(); } if (state.view === "tasks") { await loadTasks(); guard(generation); render(); } if (state.view === "announcements") { await loadAnnouncementTargets(); guard(generation); render(); } if (state.view === "robots") { await loadRobots(); guard(generation); render(); } if (state.view === "config") { await loadConfig(); guard(generation); render(); } if (state.view === "accounts") await refreshAccounts(); if (state.view === "provisions") { await ensureProvisions(true); guard(generation); render(); } return; }
   const action = element.dataset.action; if (!action) return;
   if (action === "toggle-menu") { const open = document.body.classList.toggle("menu-open"); element.setAttribute("aria-expanded", String(open)); return; }
   if (action === "close-dialog") { closeDialog(); return; }
+  if (action.startsWith("robot-") || action === "robots-refresh" || action === "agent-robots") { await robotAction(action, element.dataset.id); return; }
   if (action.startsWith("account-") || action.startsWith("invitation-") || action === "copy-invitation") {
     try { await accountAction(action, element); } catch (error) { guard(generation); if (error.name !== "AbortError" && !authRejected(error)) notify(error.message || "操作未完成", true); }
     return;
@@ -1070,10 +1244,17 @@ document.addEventListener("click", async function(event) {
   if (action === "installation-command" && requireConfirm(element)) { const item = byInstallation(element.dataset.id); return await mutate("/installations/" + encodeURIComponent(item.installationId) + "/" + element.dataset.command, "POST", { expectedRevision: item.revision }, "会话实例状态已更新"); }
   if (action === "workspace-create") { const workspace = state.operator ? null : await api("/workspace-root"); guard(generation); return openForm("workspace", workspace); }
   if (action === "workspace-toggle") { const item = state.workspaces.find(function(w) { return w.codingWorkspaceId === element.dataset.id; }); return await mutate("/coding-workspaces/" + encodeURIComponent(item.codingWorkspaceId) + "/" + (item.enabled ? "disable" : "enable"), "POST", { expectedRevision: item.revision }, item.enabled ? "编程空间已停用" : "编程空间已启用"); }
-  if (action === "announcement-create") { if (!state.announcementTargets.length) { notify("这个 Agent 还没有可发送的活跃会话。", true); return; } return openForm("announcement-draft", null); }
+  if (action === "announcement-create") { if (!state.announcementTargets.length) { notify("这个 Agent 还没有可发送的会话或群机器人目标。", true); return; } return openForm("announcement-draft", null); }
   if (action === "announcement-edit") { const item = state.announcements.find(function(value) { return value.announcementId === element.dataset.id; }); return openForm("announcement-edit", item); }
-  if (action === "announcement-confirm" && requireConfirm(element)) { return await mutate("/announcements/" + encodeURIComponent(element.dataset.id) + "/confirm", "POST", { commandId: newCommandId(), expectedRevision: Number(element.dataset.revision) }, "广播已进入后台投递"); }
-  if (action === "announcement-retry" && requireConfirm(element)) { return await mutate("/announcements/" + encodeURIComponent(element.dataset.id) + "/targets/" + encodeURIComponent(element.dataset.target) + "/retry", "POST", { commandId: newCommandId() }, "失败目标已重新排队"); }
+  if (action === "announcement-confirm" && requireConfirm(element)) { const item = state.announcements.find(function(value) { return value.announcementId === element.dataset.id; }); if (item && item.origin === "agent_request") { notify("请由发起人在原会话确认推送；控制台不能代为确认。", true); return; } return await mutate("/announcements/" + encodeURIComponent(element.dataset.id) + "/confirm", "POST", { commandId: newCommandId(), expectedRevision: Number(element.dataset.revision) }, "广播已进入后台投递"); }
+  if (action === "announcement-retry") {
+    const item = state.announcements.find(function(value) { return value.announcementId === element.dataset.id; });
+    const target = item && (item.targets || []).find(function(value) { return value.targetId === element.dataset.target; });
+    const epoch = editorEpoch, path = "/announcements/" + encodeURIComponent(element.dataset.id) + "/targets/" + encodeURIComponent(element.dataset.target) + "/retry";
+    if (state.busy || state.stale || !(target && target.kind === "robot" ? window.confirm(announcementRetryConfirmation(target)) : requireConfirm(element))) return;
+    guard(generation); if (epoch !== editorEpoch) return;
+    return await mutate(path, "POST", { commandId: newCommandId() }, "目标已重新排队");
+  }
   if (action === "knowledge-import") return openForm("knowledge-import", null);
   if (action === "knowloom-refresh") { await loadKnowloomKbs(); guard(generation); render(); return; }
   if (action === "knowloom-query-open") { if (state.knowloomKbs === null) await loadKnowloomKbs(); guard(generation); return openForm("knowloom-query", { kb: element.dataset.kb || "" }); }
@@ -1102,10 +1283,11 @@ document.addEventListener("click", async function(event) {
   if ((action === "task-cancel" || action === "task-retry") && requireConfirm(element)) { const task = state.taskDetail.task; const attempts = state.taskDetail.attempts || []; const latest = attempts[attempts.length - 1] && attempts[attempts.length - 1].attempt; if (!latest) throw new Error("任务缺少可操作的尝试记录"); return await mutate("/tasks/" + encodeURIComponent(task.taskId) + "/" + (action === "task-cancel" ? "cancel" : "retry"), "POST", { expectedRevision: task.revision, expectedAttemptId: latest.attemptId, expectedAttemptRevision: latest.revision }, action === "task-cancel" ? "已请求取消任务" : "已创建重试尝试"); }
   } catch (error) { if (generation === state.generation && error.name !== "AbortError" && !authRejected(error)) notify(error.message || "操作未完成", true); }
 });
-document.addEventListener("change", async function(event) { const generation = state.generation; if (!state.user && !state.operator) return; try { if (event.target.name === "provider" && event.target.closest('form[data-kind="channel-create"]')) { changeChannelProvider(event.target.closest("form"), event.target.value); return; } if (event.target.dataset && event.target.dataset.action === "installation-reply-mode") { const item = byInstallation(event.target.dataset.id); const mode = event.target.checked ? "adaptive" : "mention_only"; await mutate("/installations/" + encodeURIComponent(item.installationId) + "/reply-mode", "POST", { replyMode: mode, expectedRevision: item.revision }, mode === "adaptive" ? "已切换为自适应回复" : "已切换为仅 @ 回复"); return; } if (event.target.dataset && event.target.dataset.action === "installation-web-access") { const item = byInstallation(event.target.dataset.id); await mutate("/installations/" + encodeURIComponent(item.installationId) + "/web-access", "POST", { enabled: event.target.checked, expectedRevision: item.revision }, event.target.checked ? "已开启网页搜索" : "已关闭网页搜索"); return; } if (event.target.name === "modelId") { const form = event.target.closest("form"); if (form && form.dataset.kind === "agent") { const snapshot = snapshotAgentForm(form); snapshot.modelId = event.target.value; const profiles = (state.models && state.models.reasoningProfiles) || {}; const profile = profiles[snapshot.modelId]; if (!profile || !Array.isArray(profile.levels) || !profile.levels.includes(snapshot.thinkingEffort)) snapshot.thinkingEffort = null; openForm("agent", snapshot); const rebuilt = document.querySelector("#editor-form"); rebuilt.dataset.objectId = form.dataset.objectId || ""; rebuilt.dataset.revision = form.dataset.revision || ""; return; } } if (event.target.id === "agent-kind") { const form = event.target.closest("form"); if (!form) return; const objectId = form.dataset.objectId || ""; const revision = form.dataset.revision || ""; const snapshot = snapshotAgentForm(form); snapshot.kind = event.target.value; openForm("agent", snapshot); const rebuilt = document.querySelector("#editor-form"); if (objectId) rebuilt.dataset.objectId = objectId; rebuilt.dataset.revision = revision; return; } if (event.target.id === "knowledge-installation") { state.selectedKnowledgeInstallation = event.target.value; await loadKnowledge(); guard(generation); render(); } if (event.target.id === "task-installation") { state.selectedTaskInstallation = event.target.value; await loadTasks(); guard(generation); render(); } if (event.target.id === "announcement-agent") { state.selectedAnnouncementAgent = event.target.value; await loadAnnouncementTargets(); guard(generation); render(); } } catch (error) { if (generation === state.generation && error.name !== "AbortError" && !authRejected(error)) notify(error.message || "操作未完成", true); } });
+document.addEventListener("change", async function(event) { const generation = state.generation; if (!state.user && !state.operator) return; try { if (event.target.name === "securityMode") { const form = event.target.closest("form"); if (form && ["robot-create", "robot-rotate"].includes(form.dataset.kind)) { guard(Number(form.dataset.generation)); if (state.busy || Number(form.dataset.editorEpoch) !== editorEpoch) return; const values = new FormData(form); const item = { robotId: form.dataset.objectId, revision: Number(form.dataset.revision), displayName: values.get("displayName"), aliases: String(values.get("aliases") || "").split(/[,，]/).map(function(value) { return value.trim(); }).filter(Boolean), ratePerMinute: Number(values.get("ratePerMinute") || 15), securityMode: event.target.value }; clearRobotSecrets(form); openForm(form.dataset.kind, item); return; } } if (event.target.name === "provider" && event.target.closest('form[data-kind="channel-create"]')) { changeChannelProvider(event.target.closest("form"), event.target.value); return; } if (event.target.dataset && event.target.dataset.action === "installation-reply-mode") { const item = byInstallation(event.target.dataset.id); const mode = event.target.checked ? "adaptive" : "mention_only"; await mutate("/installations/" + encodeURIComponent(item.installationId) + "/reply-mode", "POST", { replyMode: mode, expectedRevision: item.revision }, mode === "adaptive" ? "已切换为自适应回复" : "已切换为仅 @ 回复"); return; } if (event.target.dataset && event.target.dataset.action === "installation-web-access") { const item = byInstallation(event.target.dataset.id); await mutate("/installations/" + encodeURIComponent(item.installationId) + "/web-access", "POST", { enabled: event.target.checked, expectedRevision: item.revision }, event.target.checked ? "已开启网页搜索" : "已关闭网页搜索"); return; } if (event.target.name === "modelId") { const form = event.target.closest("form"); if (form && form.dataset.kind === "agent") { const snapshot = snapshotAgentForm(form); snapshot.modelId = event.target.value; const profiles = (state.models && state.models.reasoningProfiles) || {}; const profile = profiles[snapshot.modelId]; if (!profile || !Array.isArray(profile.levels) || !profile.levels.includes(snapshot.thinkingEffort)) snapshot.thinkingEffort = null; openForm("agent", snapshot); const rebuilt = document.querySelector("#editor-form"); rebuilt.dataset.objectId = form.dataset.objectId || ""; rebuilt.dataset.revision = form.dataset.revision || ""; return; } } if (event.target.id === "agent-kind") { const form = event.target.closest("form"); if (!form) return; const objectId = form.dataset.objectId || ""; const revision = form.dataset.revision || ""; const snapshot = snapshotAgentForm(form); snapshot.kind = event.target.value; openForm("agent", snapshot); const rebuilt = document.querySelector("#editor-form"); if (objectId) rebuilt.dataset.objectId = objectId; rebuilt.dataset.revision = revision; return; } if (event.target.id === "knowledge-installation") { state.selectedKnowledgeInstallation = event.target.value; await loadKnowledge(); guard(generation); render(); } if (event.target.id === "task-installation") { state.selectedTaskInstallation = event.target.value; await loadTasks(); guard(generation); render(); } if (event.target.id === "announcement-agent") { state.selectedAnnouncementAgent = event.target.value; await loadAnnouncementTargets(); guard(generation); render(); } } catch (error) { if (generation === state.generation && error.name !== "AbortError" && !authRejected(error)) notify(error.message || "操作未完成", true); } });
 dialogBody.addEventListener("submit", async function(event) { const generation = state.generation; event.preventDefault(); if ((!state.user && !state.operator) || !event.target.reportValidity()) return; try { await submitForm(event.target); } catch (error) { if (generation === state.generation && error.name !== "AbortError" && !authRejected(error)) notify(error.message || "请检查输入", true); } });
 dialog.addEventListener("click", function(event) { if (event.target === dialog) closeDialog(); });
 dialog.addEventListener("close", function() { if (!dialog.open) clearEditor(); });
+dialog.addEventListener("cancel", function(event) { event.preventDefault(); closeDialog(); });
 document.addEventListener("visibilitychange", function() { if (document.hidden) clearTimeout(state.pollTimer); else if (state.user || state.operator) { const generation = state.generation; refresh(false).catch(function(error) { if (generation === state.generation && error.name !== "AbortError" && !authRejected(error)) notify(error.message, true); }); schedulePoll(); } });
 function openDreamJournal(detail) {
   dialogKicker.textContent = "DREAM JOURNAL"; dialogTitle.textContent = "自省日志 " + shortId(detail.installationId);
