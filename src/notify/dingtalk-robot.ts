@@ -236,6 +236,9 @@ const NON_PUBLIC_SUFFIXES = [".localhost", ".local", ".internal", ".lan", ".home
 export function publicHttpsUrl(raw: string): URL | null {
   let url: URL;
   try {
+    // Check before URL normalization can discard malformed path segments
+    // (for example /%FF/../ok). Never repair an undecodable destination.
+    decodeURIComponent(raw);
     url = new URL(raw);
   } catch {
     return null;

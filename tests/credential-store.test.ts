@@ -62,6 +62,47 @@ test("increments the generation when a secret is rotated", () => {
   });
 });
 
+test("commits a replacement with its generation and preserves unrelated credentials", () => {
+  const root = mkdtempSync(join(tmpdir(), "voxloom-secret-"));
+  roots.push(root);
+  const storePath = join(root, "credentials.json");
+  const store = CredentialStore.open(storePath);
+  store.putDingTalkSecret("rotating", "original");
+  store.putDingTalkSecret("unrelated", "keep-me");
+  let commits = 0;
+  const result = store.putDingTalkSecretAndCommit(" rotating ", " replacement ", (generation) => {
+    commits += 1;
+    expect(CredentialStore.open(storePath).getDingTalkSecret("rotating")).toEqual({ value: "replacement", generation });
+    return { generation, committed: true };
+  });
+  expect(result).toEqual({ generation: 2, committed: true });
+  expect(commits).toBe(1);
+  expect(store.getDingTalkSecret("rotating")).toEqual({ value: "replacement", generation: 2 });
+  expect(store.getDingTalkSecret("unrelated")).toEqual({ value: "keep-me", generation: 1 });
+  expect(statSync(storePath).mode & 0o777).toBe(0o600);
+});
+
+test.each([false, true])("a failed commit restores the exact previous credential (existing: %s)", (existing) => {
+  const root = mkdtempSync(join(tmpdir(), "voxloom-secret-"));
+  roots.push(root);
+  const storePath = join(root, "credentials.json");
+  const store = CredentialStore.open(storePath);
+  if (existing) store.putDingTalkSecret("rotating", "original");
+  store.putDingTalkSecret("unrelated", "keep-me");
+  const before = readFileSync(storePath, "utf8");
+  const failure = new Error("registry commit failed");
+  let commits = 0;
+  expect(() => store.putDingTalkSecretAndCommit("rotating", "replacement", () => {
+    commits += 1;
+    expect(store.getDingTalkSecret("rotating").value).toBe("replacement");
+    throw failure;
+  })).toThrow(failure);
+  expect(commits).toBe(1);
+  expect(readFileSync(storePath, "utf8")).toBe(before);
+  // A subsequent ordinary write must not deadlock on an unreleased mutex.
+  expect(store.putDingTalkSecret("rotating", "retry")).toBe(existing ? 2 : 1);
+});
+
 test("reads non-empty environment injection without persisting it", () => {
   process.env.VOXLOOM_DINGTALK_CLIENT_SECRET = " injected-secret ";
 

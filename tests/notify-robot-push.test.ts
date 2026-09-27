@@ -261,6 +261,35 @@ describe("robot target resolution never picks the wrong group", () => {
     expect(resolveBoundRobot(active, "运维群").robot.robotId).toBe(f.robot.robotId);
   });
 
+  test("a legacy shared alias requires confirmation even when the model chooses an exact id", () => {
+    const f = fixture({ requestText: "把结果发到 ops" });
+    const finance = f.addRobot("财务群", ["finance"]);
+    f.legacyAliases(finance.robotId, ["ops", "finance"]);
+    for (const robot of [f.robot, finance]) {
+      const pending = f.broker.send(f.context(robot.robotId), { ...message, robot: robot.robotId });
+      expect(pending.status).toBe("needs_confirmation");
+      const stored = f.registry.announcements().get(pending.announcement_id)!;
+      expect(stored.targets[0]).toMatchObject({ robotId: robot.robotId, status: "draft" });
+      expect(stored.request?.intentAnchor).not.toBe("robot_name");
+    }
+  });
+
+  test("a unique name still anchors a robot that also has a legacy shared alias", () => {
+    const f = fixture({ requestText: "把结果发到 finance，两个机器人都叫 ops" });
+    const finance = f.addRobot("财务群", ["finance"]);
+    f.legacyAliases(finance.robotId, ["ops", "finance"]);
+    expect(f.broker.send(f.context("finance"), { ...message, robot: finance.robotId }).status).toBe("queued");
+    expect(f.broker.send(f.context("ops"), { ...message, robot: f.robot.robotId }).status).toBe("needs_confirmation");
+  });
+
+  test("a legacy duplicate display name cannot anchor either robot", () => {
+    const first = { displayName: "运维群", aliases: [] };
+    const second = { displayName: "运维群", aliases: [] };
+    for (const robot of [first, second]) {
+      expect(robotPushIntentAnchor("运维群", robot, [first, second])).toBe("none");
+    }
+  });
+
   test("a name inside another robot's longer name does not anchor a direct push", () => {
     const f = fixture({ requestText: "把结果推送到财务二组" });
     f.addRobot("财务");
@@ -496,6 +525,45 @@ describe("every outbound field passes one public presentation policy", () => {
     }
     // Ordinary routes, including path-like query values that are web routes, still pass.
     expect(f.broker.send(f.context("ok"), { ...message, links: [{ title: "查看", url: "https://ci.example.com/run/1?next=/api/v1&tab=log#L20" }] }).status).toBe("queued");
+  });
+
+  test("invalid URL escapes cannot hide an encoded credential in another component", () => {
+    const f = fixture({ knownSecrets: [SECRET] });
+    const encoded = `%73${SECRET.slice(1)}`;
+    const urls = [
+      ...["%FF", "%", "%GG", "%2", "%C0%AF"].map((bad) => `https://ci.example.com/?bad=${bad}&k=${encoded}`),
+      `https://ci.example.com/%FF?k=${encoded}`,
+      `https://ci.example.com/?k=${encoded}#%FF`,
+      "https://ci.example.com/?bad=%FF",
+      ...["%FF", "%GG", "%"].map((bad) => `https://ci.example.com/${bad}/../ok`),
+    ];
+    for (const url of urls) {
+      let refusal: unknown;
+      try { f.broker.send(f.context(url), { ...message, links: [{ title: "查看", url }] }); }
+      catch (error) { refusal = error; }
+      expect(refusal).toBeInstanceOf(RobotPushRefusal);
+      expect((refusal as RobotPushRefusal).code).toBe("link_invalid");
+    }
+    expect(f.registry.announcements().list()).toEqual([]);
+  });
+
+  test("decoded form parameters cannot expose a known credential through plus encoding", () => {
+    const f = fixture({ knownSecrets: ["fixture shared secret"] });
+    expect(() => f.broker.send(f.context(), {
+      ...message,
+      links: [{ title: "查看", url: "https://ci.example.com/?proof=fixture+shared+secret" }],
+    })).toThrow(RobotPushRefusal);
+    expect(f.registry.announcements().list()).toEqual([]);
+  });
+
+  test("ordinary escaped URL components preserve the original button URL", async () => {
+    const f = fixture({ knownSecrets: [SECRET] });
+    const url = "https://ci.example.com/%E6%8A%A5%E5%91%8A?progress=100%25&q=hello+world&next=%2Fapi%2Fv1#r%C3%A9sum%C3%A9";
+    f.broker.send(f.context(), { ...message, links: [{ title: "查看", url }] });
+    const { sink, posted } = realSink(f);
+    await schedulerFor(f, { robots: sink }, []).tick(f.now());
+    expect(posted).toHaveLength(1);
+    expect(posted[0]!.actionCard.singleURL).toBe(url);
   });
 
   test("button titles, body, title and the nickname footer are cleaned before the webhook sees them", async () => {
