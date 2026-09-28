@@ -1,8 +1,8 @@
 # Group memory: lifecycle, forgetting and upgrade
 
 This page covers what an operator can do with an installation's memory entries
-after the M2 and M3 upgrades (plan `docs/superpowers/plans/2026-09-27-installation-experience-group-memory.md`,
-version 2.10.2, sections M2 and M3). Every memory write goes through one lifecycle
+after the M2–M5 upgrades (plan `docs/superpowers/plans/2026-09-27-installation-experience-group-memory.md`,
+version 2.10.2, sections M2–M5). Every memory write goes through one lifecycle
 service. Each write, including a refused one, leaves an audit event without the
 entry text.
 
@@ -74,8 +74,11 @@ person.
 |---|---|---|
 | `确认沉淀 [CODE] [群档案\|仅检索]` / `先不要沉淀 [CODE]` | per "Who confirms what" | Confirms or rejects a pending entry. Expired entries answer "已过期". Transcript-form drafts must be edited by the operator first. On an active observation or `legacy_auto` row, `确认沉淀 CODE` from a steward promotes it to confirmed. |
 | `查看群记忆` | any human | Lists active, unexpired group entries. Member settings are shown only as a count. |
-| `撤销记忆 CODE` | stewards; the proposer or confirmer of an entry an ordinary member confirmed | Retires it. Ordinary members cannot retire entries a steward or the operator confirmed, observations or `legacy_auto` rows. |
-| `恢复记忆 CODE` | rejected: any human; retired/superseded: as for retire | Restores it. Forgotten entries cannot be restored. |
+| `撤销记忆 CODE` | stewards; the proposer or confirmer of an entry an ordinary member confirmed | Retires it. From anyone else it records an operation proposal instead (see "Operation proposals"). |
+| `恢复记忆 CODE` | rejected: any human; retired/superseded: as for retire | Restores it. Forgotten entries cannot be restored. Without authority it records a proposal. |
+| `取代记忆 OLD NEW` | stewards and the operator (the new entry is pending) | The pending entry NEW replaces the active entry OLD and keeps its `use`; OLD becomes superseded. From anyone else it records a proposal. |
+| `查看记忆提议` | any human | Lists pending operation proposals by short code (no entry text). |
+| `确认提议 CODE` / `驳回提议 CODE` | confirm: whoever may act on every target; reject: the same, or the proposer | Confirming executes the proposal; rejecting changes no entry. |
 | `设置我的回复语言 中文/英文`, `记住：我要英文回复` | the member themself | Stores a member setting. Other members can infer it from the reply language. |
 | `记住：<群里的事>` | any human | Stores a group entry, see "Who confirms what". |
 | `清除我的设置` | the member themself | Deletes that member's settings. |
@@ -100,11 +103,84 @@ voxloom knowledge forget --installation ID --cascade-from FORGET_ID --json
 voxloom knowledge forget --installation ID --subject ACTOR --json
 voxloom knowledge forget-report --installation ID [--forget-id FORGET_ID] --json
 voxloom knowledge member-setting --installation ID --actor ACTOR --reply-language zh|en --json
+voxloom knowledge action list --installation ID [--status pending|applied|rejected|stale] --json
+voxloom knowledge action propose --installation ID --action retire|supersede|restore --candidates ID[,ID] [--proposer ACTOR] --json
+voxloom knowledge action confirm|reject --installation ID --id ACTION_ID --json
+voxloom conversation memory-prompts --installation ID [--mode immediate|digest|off] --json
+voxloom knowledge digest list|run --installation ID --json
+voxloom agent update --agent ID --expected-revision N --memory-model MODEL|none --json
 ```
 
 `edit` on an active entry bumps its revision, stamps `content_revised_at` and
 tombstones the old text, so Dream cannot bring it back. `edit` on a pending
 entry keeps the previous behavior.
+
+## Operation proposals (M5)
+
+A proposal names an action (`retire`, `supersede` or `restore`) and its
+targets with the revision each had when it was proposed. Anyone may propose;
+proposing gives no authority. Confirming a proposal executes it:
+
+- the executor must be allowed to perform the action on **every** target
+  (the lifecycle table above, never the confirmation rules); if one target is
+  outside their authority nothing happens and the proposal waits for someone
+  who has it;
+- if any target changed since it was proposed (its revision moved), the
+  proposal becomes `stale` and nothing happens;
+- `supersede` takes an active entry and a pending replacement, so only
+  stewards and the operator can execute it.
+
+Proposals come from ordinary members (`撤销记忆`, `恢复记忆`, `取代记忆` without
+authority), from 👎 feedback, and later from the Agent's own memory tool (M6).
+`memory_actions` stores candidate IDs, revisions and outcome codes, never text.
+Corrections are not a separate entry kind: correct with `取代记忆` or an edit.
+
+### 👎 feedback
+
+A 👎 on an answer looks up the entries that answer was actually submitted with
+and records one `retire` proposal for them. If the person who pressed 👎 may
+retire all of them (a steward, the human of a direct chat, or the proposer of
+member-confirmed entries), they are retired at once. The reply lists group
+short codes only. The same callback delivered twice creates one proposal and
+one reply. Feedback that is not from a person (empty actor, or the app's own
+identity) is ignored; this check uses the callback's actor and the provider
+rules, since feedback is not a chat message.
+
+## Prompt settings, daily digest and cost (M5)
+
+`memoryPrompts` is set per installation by the operator:
+
+| Mode | Proactive prompts |
+|---|---|
+| `immediate` (default for every installation, existing and new) | Confirmation prompts are sent when an entry is proposed (observer prompts and the prompt appended to every fifth answer). |
+| `digest` | No immediate prompts. Once a day the pending group entries created before local midnight are listed in one digest message to the conversation. |
+| `off` | No proactive prompts at all: no confirmation prompts, digest or 👎 replies. Entries are still created and visible in the CLI and console. |
+
+Explicit commands (`沉淀一下`, `记住：`, `查看群记忆`, `设置我的回复语言`,
+confirmations, retire and restore) are always answered.
+
+The digest for a day is planned by the Dream scheduler's tick after local
+midnight (the same day boundary as Dream), once per installation and day.
+Its row (`knowledge digest list`) is created together with a durable outbox
+command; the registry then creates one announcement for that command ID, so a
+restart, a repeated tick or `knowledge digest run` never produces a second
+one. Sending uses the announcement pipeline and its retries. Right before
+sending, VoxLoom checks again:
+
+1. the installation is still in `digest` mode;
+2. its binding epoch is unchanged (a rebind, including A→B→A, cancels it);
+3. it is active and enabled;
+4. every listed entry is still pending, unexpired and unchanged.
+
+A failed check 1–3 cancels the digest for that day. When only check 4 fails
+(an entry was confirmed, rejected, edited or forgotten), that version is
+cancelled and a new one lists the entries that are left, or the day is
+`skipped_empty` when none is left. A day with nothing to list is
+`skipped_empty` and sends nothing.
+
+`--memory-model` sets the model the observer and Dream use; without it they
+use the Agent's model. Foreground answers always use the Agent's model. The
+value is part of the Agent revision.
 
 ## Forgetting
 
@@ -124,7 +200,11 @@ transaction with `secure_delete` on, it:
 
 Afterwards the registry copies of the quoting prompts (queued outbound text and
 finalized cards) are replaced with `[已遗忘的内容已移除]` through a durable outbox
-command. The command runs right away and is retried hourly; commands that keep
+command. So is every daily digest that listed the entry (M5): the text of all
+of its announcement events and of the announcement itself is replaced and a
+text-free `redacted` event is added, so rebuilding the announcement projection
+cannot bring the title back. A digest not yet sent is also caught by the
+pre-delivery check and regenerated without the entry. The command runs right away and is retried hourly; commands that keep
 failing are listed by `voxloom doctor` as dead group memory commands.
 
 The report is how you find independent entries that repeat the same text. They
@@ -185,7 +265,7 @@ A foreground Runtime session is reused only while every entry it was given
 (or read with a memory tool) is still active, unexpired and unchanged, and no
 forget has happened since it was created.
 
-## Upgrading to workspace schema 22 / registry schema 49
+## Upgrading to workspace schema 23 / registry schema 50
 
 1. Stop every VoxLoom process: the service, manual `voxloom` CLI invocations and
    `voxloom tick`. Check that `pgrep -f voxloom` prints nothing.
@@ -211,6 +291,13 @@ forget has happened since it was created.
    missing marker. A message that was in flight during the upgrade finishes
    its accepted run, or is submitted once in a new session. Workspace 22 only
    adds the injection tables.
+   Registry 50 (M5) adds `installations.memory_prompts` (every existing
+   installation stays `immediate`), `memory_model_id` on Agents and their
+   revisions (empty: the Agent's model), and a reply column on the outbound
+   queue, and rebuilds the announcement tables to allow the digest origin and
+   the `digest_cancelled` / `redacted` events; every existing announcement and
+   event is copied unchanged. Workspace 23 adds `memory_actions`,
+   `memory_digests` and `memory_digest_revisions`; no existing row changes.
 
 Older binaries refuse the migrated registry (`unsupported registry schema
 version`). Rolling back means stopping the new binary and restoring the backup

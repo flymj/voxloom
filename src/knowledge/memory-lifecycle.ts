@@ -16,6 +16,7 @@ import {
 } from "./memory-tombstones.ts";
 import { tokenize } from "./tokenizer.ts";
 import { enqueueMemoryCommand } from "./memory-outbox.ts";
+import { MemoryDigestStore } from "./memory-digest-store.ts";
 import {
   authorizeConfirm,
   storedSourceClass,
@@ -753,6 +754,61 @@ export class MemoryLifecycleService {
     }
   }
 
+  /**
+   * M5 operation proposals: the lifecycle matrix for one target, without
+   * mutating or auditing. A rejected entry is restorable by anyone who may
+   * propose (plan "各状态能否恢复"), so it is allowed here.
+   */
+  authorizationFor(action: "retire" | "supersede" | "restore", candidateId: string, actor: MemoryActor): { allowed: boolean; reason: string } {
+    const row = this.#db.query("SELECT * FROM dynamic_candidates WHERE candidate_id=?").get(candidateId) as CandidateRow | null;
+    if (row === null) return { allowed: false, reason: "not_found" };
+    if (action === "restore" && row.status === "rejected") return { allowed: true, reason: "propose_authority" };
+    return authorizeLifecycle(action, {
+      scope: row.scope, use: row.use, tier: row.tier, confirmedVia: row.confirmed_via,
+      proposerActorId: row.proposer_actor_id, confirmedByActorId: row.confirmed_by_actor_id,
+      confirmedBySteward: row.confirmed_by_actor_id !== null && actor.stewards?.has(row.confirmed_by_actor_id) === true,
+    }, actor);
+  }
+
+  /**
+   * M5 `supersede` proposal: an existing pending entry replaces an active
+   * one. The replacement becomes active with the old entry's use, confirmed
+   * by the executor; the old entry becomes superseded with its tombstone.
+   * The executor needs supersede authority over both rows (a pending row is
+   * therefore steward/operator only), and the replacement passes the same
+   * expiry and tombstone checks as a confirmation, in one transaction.
+   */
+  supersedeWith(oldCandidateId: string, replacementId: string, actor: MemoryActor, now = this.#now()): { old: MemoryEntry; entry: MemoryEntry } {
+    return this.#audited(() => this.#db.transaction(() => {
+      const old = this.#row(oldCandidateId);
+      const replacement = this.#row(replacementId);
+      this.#authorize("supersede", old, actor);
+      this.#authorize("supersede", replacement, actor);
+      if (old.status !== "active") throw new MemoryLifecycleError("invalid_state", "only active entries can be superseded");
+      if (replacement.status !== "pending" || replacement.scope !== old.scope) {
+        throw new MemoryLifecycleError("invalid_state", "the replacement must be a pending entry of the same scope");
+      }
+      if (replacement.expires_at !== null && replacement.expires_at <= now) throw new MemoryLifecycleError("expired", "memory entry has expired");
+      if (actor.via === "group" && replacement.content_form === "transcript") {
+        throw new MemoryLifecycleError("transcript_requires_edit", "transcript entries must be edited by an operator first");
+      }
+      const verdict = this.#tombstoneVerdict(tombstoneKey(replacement.title, replacement.content), replacement.origin,
+        replacement.scope, replacement.subject_actor_id, replacement.candidate_id);
+      if (verdict.verdict === "blocked" || (verdict.verdict === "needs_restore" && replacement.restored_from !== verdict.tombstone!.candidate_id)) {
+        throw new MemoryLifecycleError("tombstoned", "this content was withdrawn earlier", { action: "supersede", candidateId: replacementId, actor });
+      }
+      this.#db.query(`UPDATE dynamic_candidates SET status='active',tier='confirmed',use=?,confirmed_by_actor_id=?,confirmed_via=?,
+          supersedes_candidate_id=?,expires_at=NULL,revision=revision+1,updated_at=?,activated_at=? WHERE candidate_id=?`)
+        .run(old.use, actor.actorId, actor.via, oldCandidateId, now, now, replacementId);
+      this.#insertTerms(replacementId, replacement.title, replacement.content);
+      this.#db.query("UPDATE dynamic_candidates SET status='superseded',deactivated_at=?,revision=revision+1,updated_at=? WHERE candidate_id=?")
+        .run(now, now, oldCandidateId);
+      this.#writeTombstone(old, "superseded", actor);
+      this.#audit("supersede", "applied", { candidateId: oldCandidateId, actor, detail: { replacement: replacementId, via: "proposal" } });
+      return { old: this.get(oldCandidateId)!, entry: this.get(replacementId)! };
+    }).immediate());
+  }
+
   /** A refused mutation rolls back; its audit row is written afterwards on its own. */
   #audited<T>(work: () => T): T {
     try {
@@ -964,6 +1020,17 @@ export class MemoryLifecycleService {
         commandId: `prompt-redact:${target.candidate_id}:${forgetId}`,
         kind: "prompt_redact",
         payload: { inboxIds: [...promptInboxes].sort(), forgetId },
+        now,
+      });
+    }
+    // C6 (M5): every digest revision that listed E; the worker rewrites the
+    // text of the announcements they created (events and projection).
+    const digestCommands = new MemoryDigestStore(this.#db, this.#installationId).commandsListing(target.candidate_id);
+    if (digestCommands.length > 0) {
+      enqueueMemoryCommand(this.#db, {
+        commandId: `announcement-redact:${target.candidate_id}:${forgetId}`,
+        kind: "announcement_redact",
+        payload: { commandIds: digestCommands, forgetId },
         now,
       });
     }

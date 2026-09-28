@@ -128,6 +128,9 @@ export const agentCreateObjectSchema = z
     pzoneAccess: pzoneAccessSchema.default("off"),
     instructions: z.string().trim().min(1).max(64_000).default(BUILTIN_AGENT_INSTRUCTIONS),
     modelId: z.string().trim().min(1).max(200),
+    // Group memory M5 cost control: observer and Dream prefer this model and
+    // fall back to modelId when it is null. Carried by agent_revisions.
+    memoryModelId: z.string().trim().min(1).max(200).nullable().default(null),
     thinkingEffort: thinkingEffortSchema.nullable().default(null),
     capabilityPacks: agentCapabilitiesSchema,
     codingExecutionMode: codingExecutionModeSchema.default("background"),

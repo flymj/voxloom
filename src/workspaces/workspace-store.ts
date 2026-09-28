@@ -2,7 +2,9 @@ import { DreamLedger, ensureDreamLedgerSchema } from "./dream-ledger.ts";
 import { ensureMemorySchema } from "./memory-schema.ts";
 import { MemoryInjectionStore } from "../knowledge/memory-profile.ts";
 import { entryFromRow, MemoryLifecycleService, type MemoryEntry } from "../knowledge/memory-lifecycle.ts";
-import { enqueueMemoryCommand, MemoryOutboxWorker, type OutboxHandler, type OutboxRegistryPort } from "../knowledge/memory-outbox.ts";
+import { enqueueMemoryCommand, MemoryOutboxWorker, type OutboxHandler, type OutboxRegistryPort, type OutboxSettler } from "../knowledge/memory-outbox.ts";
+import { MemoryDigestStore, memoryDigestSettler } from "../knowledge/memory-digest-store.ts";
+import { MemoryActionService } from "../knowledge/memory-actions.ts";
 import { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
 import {
@@ -81,7 +83,7 @@ function ensureDynamicCandidateShortCodes(database: Database, generate: () => st
   }
 }
 
-export const WORKSPACE_SCHEMA_VERSION = 22;
+export const WORKSPACE_SCHEMA_VERSION = 23;
 /**
  * M2-c/M2-d read filter for group memory: only active group rows that have
  * not expired. Expiry is checked at read time, not by the hourly cleanup.
@@ -1031,7 +1033,7 @@ export class WorkspaceStore {
           return;
         }
         if (
-          ![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
+          ![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
           existing.workspace_id !== workspaceId ||
           existing.installation_id !== installationId
         ) {
@@ -1860,8 +1862,11 @@ export class WorkspaceStore {
     recordedAt: number;
     /** Operator broadcasts: the current epoch; Agent requests: the requesting Run's epoch. */
     sourceForgetEpoch?: number | null;
+    /** C5 (M5): entries a memory digest listed; a forget deletes this copy. */
+    memoryRefs?: readonly string[];
   }): boolean {
     return this.#retainMessage({
+      ...(input.memoryRefs === undefined ? {} : { memoryRefs: input.memoryRefs }),
       sourceForgetEpoch: input.sourceForgetEpoch ?? null,
       messageId: crypto.randomUUID(),
       retentionKey: `announcement:${input.announcementId}:${input.targetId}`,
@@ -2278,9 +2283,33 @@ export class WorkspaceStore {
   }
 
   /** Mode A outbox worker over this workspace (handlers by command kind). */
-  memoryOutbox(registry: OutboxRegistryPort, handlers: ReadonlyMap<string, OutboxHandler> = new Map()): MemoryOutboxWorker {
+  memoryOutbox(registry: OutboxRegistryPort, handlers: ReadonlyMap<string, OutboxHandler> = new Map(),
+    settlers: ReadonlyMap<string, OutboxSettler> = this.memoryOutboxSettlers()): MemoryOutboxWorker {
     this.#assertOpen();
-    return new MemoryOutboxWorker(this.#database, registry, handlers);
+    return new MemoryOutboxWorker(this.#database, registry, handlers, settlers);
+  }
+
+  /** Mode A step 4 for the kinds whose registry result changes workspace state (M5). */
+  memoryOutboxSettlers(): ReadonlyMap<string, OutboxSettler> {
+    return new Map([["memory_digest", memoryDigestSettler]]);
+  }
+
+  /** M5: the digest body for a `memory_digest` command, rendered from current entry text. */
+  renderMemoryDigest(payload: Record<string, unknown>): string | null {
+    this.#assertOpen();
+    return this.memoryDigests().render(payload);
+  }
+
+  /** M5 daily digest rows of this installation. */
+  memoryDigests(): MemoryDigestStore {
+    this.#assertOpen();
+    return new MemoryDigestStore(this.#database, this.#identity.installationId);
+  }
+
+  /** M5 operation proposals (memory_actions). */
+  memoryActions(): MemoryActionService {
+    this.#assertOpen();
+    return new MemoryActionService(this.#database, this.memory(), this.#now);
   }
 
   deadMemoryCommandIds(): string[] {

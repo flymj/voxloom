@@ -19,7 +19,8 @@ export type AnnouncementTargetStatus =
   | "delivered"
   | "dead_letter";
 
-export type AnnouncementOrigin = "operator" | "agent_request";
+/** `memory_digest` (M5): the daily group-memory digest, created through the memory outbox. */
+export type AnnouncementOrigin = "operator" | "agent_request" | "memory_digest";
 
 /** A conversation installation: the pre-existing announcement target. */
 export interface ConversationTargetSnapshot {

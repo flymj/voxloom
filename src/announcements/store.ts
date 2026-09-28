@@ -16,6 +16,7 @@ import {
   type ClaimedAnnouncementDelivery,
 } from "./model.ts";
 import type { Provider } from "../domain.ts";
+import { ANNOUNCEMENT_REDACTED_TEXT } from "./schema.ts";
 
 /** Sliding window for robot sends (spec: at most rate_per_minute in any 60 s). */
 export const ROBOT_SEND_WINDOW_MS = 60_000;
@@ -198,6 +199,10 @@ export class AnnouncementStore {
     if (origin === "agent_request" && (input.request === undefined || input.targets.some((target) => !isRobotTarget(target)))) {
       throw new Error("an Agent request targets robots only and carries its requester");
     }
+    if (origin === "memory_digest" && (input.request !== undefined || input.targets.length !== 1 || isRobotTarget(input.targets[0]!))) {
+      // M5: a digest goes to the conversation it summarizes, nowhere else.
+      throw new Error("a memory digest targets exactly its own conversation");
+    }
     const ids = new Set<string>();
     const destinations = new Set<string>();
     const targets = input.targets.map((target, index) => {
@@ -288,6 +293,7 @@ export class AnnouncementStore {
           // The requester confirms exactly what they were shown.
           throw new Error("an Agent request cannot be edited");
         }
+        if (current.origin === "memory_digest") throw new Error("a memory digest is host-rendered and cannot be edited");
         if (current.status !== "draft" || current.revision !== input.expectedRevision) {
           throw new Error("announcement draft revision conflict");
         }
@@ -345,7 +351,7 @@ export class AnnouncementStore {
       expectedType: "target_retry_requested",
       mutate: () => {
         const target = this.#target(input.announcementId, input.targetId);
-        if (target === null || target.status !== "dead_letter") {
+        if (target === null || target.status !== "dead_letter" || this.#required(input.announcementId).status === "cancelled") {
           throw new Error("announcement target is not retryable");
         }
         this.#appendAndApply(this.#makeEvent({
@@ -501,6 +507,72 @@ export class AnnouncementStore {
       payload,
     }));
     return this.#required(input.announcementId);
+  }
+
+  /**
+   * M5 pre-delivery refusal of a memory digest: every undelivered target is
+   * closed and the announcement becomes `cancelled`. It can never be retried;
+   * the workspace decides whether a new revision is generated.
+   */
+  cancelDigest(input: { commandId: string; announcementId: string; reason: string; now: number }): AgentAnnouncement {
+    return this.#mutateUserCommand({
+      commandId: input.commandId,
+      announcementId: input.announcementId,
+      expectedType: "digest_cancelled",
+      mutate: () => {
+        const current = this.#required(input.announcementId);
+        if (current.origin !== "memory_digest") throw new Error("only a memory digest can be cancelled this way");
+        if (current.status === "cancelled") return;
+        this.#appendAndApply(this.#makeEvent({
+          commandId: input.commandId,
+          announcementId: input.announcementId,
+          targetId: null,
+          type: "digest_cancelled",
+          occurredAt: timestamp(input.now),
+          payload: { reason: text(input.reason, "digest cancel reason", 200) },
+        }));
+      },
+    });
+  }
+
+  /**
+   * C6 (plan G3 copy list): rewrite the text of every event of this
+   * announcement, append a text-free `redacted` event and update the
+   * projection, in one transaction. A later projection rebuild replays the
+   * rewritten events, so it cannot restore the old text.
+   */
+  redact(input: { commandId: string; announcementId: string; forgetId: string; now: number }): { redacted: boolean; events: number } {
+    const commandId = text(input.commandId, "announcement command", 500);
+    const existing = this.#eventForCommand(commandId);
+    if (existing !== null) return { redacted: false, events: 0 };
+    if (this.get(input.announcementId) === null) return { redacted: false, events: 0 };
+    return this.db.transaction(() => {
+      let events = 0;
+      const rows = this.db.query("SELECT sequence,payload_json FROM agent_announcement_events WHERE announcement_id=?")
+        .all(input.announcementId) as Array<{ sequence: number; payload_json: string }>;
+      for (const row of rows) {
+        const payload = JSON.parse(row.payload_json) as Record<string, unknown>;
+        let changed = false;
+        for (const key of ["body", "prompt", "title"] as const) {
+          if (typeof payload[key] === "string" && payload[key] !== "" && payload[key] !== ANNOUNCEMENT_REDACTED_TEXT) {
+            payload[key] = ANNOUNCEMENT_REDACTED_TEXT;
+            changed = true;
+          }
+        }
+        if (!changed) continue;
+        this.db.query("UPDATE agent_announcement_events SET payload_json=? WHERE sequence=?").run(JSON.stringify(payload), row.sequence);
+        events += 1;
+      }
+      this.#appendAndApply(this.#makeEvent({
+        commandId,
+        announcementId: input.announcementId,
+        targetId: null,
+        type: "redacted",
+        occurredAt: timestamp(input.now),
+        payload: { forgetId: text(input.forgetId, "forget id", 200) },
+      }));
+      return { redacted: true, events };
+    }).immediate();
   }
 
   /**
@@ -980,6 +1052,24 @@ export class AnnouncementStore {
       return;
     }
     if (event.type === "origin_notice_sent" || event.type === "confirmation_prompted") return;
+    if (event.type === "redacted") {
+      this.db.query(
+        `UPDATE agent_announcements SET body=?,prompt=?,title=CASE WHEN title='' THEN '' ELSE ? END,updated_at=?
+         WHERE announcement_id=?`,
+      ).run(ANNOUNCEMENT_REDACTED_TEXT, ANNOUNCEMENT_REDACTED_TEXT, ANNOUNCEMENT_REDACTED_TEXT, event.occurredAt, event.announcementId);
+      return;
+    }
+    if (event.type === "digest_cancelled") {
+      this.db.query(
+        `UPDATE agent_announcement_delivery_schedule
+         SET status='dead_letter',lease_owner=NULL,lease_until=NULL,last_error=?,updated_at=?
+         WHERE announcement_id=? AND status<>'delivered'`,
+      ).run(`cancelled: ${String(payload.reason)}`, event.occurredAt, event.announcementId);
+      this.db.query(
+        `UPDATE agent_announcements SET status='cancelled',revision=revision+1,updated_at=? WHERE announcement_id=?`,
+      ).run(event.occurredAt, event.announcementId);
+      return;
+    }
     if (event.type === "confirmed" || event.type === "requester_confirmed") {
       this.db.query(
         `UPDATE agent_announcements
