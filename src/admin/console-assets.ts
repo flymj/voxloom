@@ -36,6 +36,7 @@ export const CONSOLE_HTML = `<!doctype html>
       <button type="submit" class="primary-button login-submit" id="login-submit">登录</button>
       <button type="button" class="quiet-button" id="register-toggle">有邀请码？注册帐号</button>
       <button type="button" class="quiet-button" id="operator-toggle">使用操作者令牌</button>
+      <button type="button" class="quiet-button" id="logout-retry" hidden>重试退出</button>
     </form>
   </div>
   <div class="app-shell" id="shell" inert>
@@ -202,9 +203,115 @@ dialog { width: min(47rem, calc(100vw - 2rem)); max-height: calc(100vh - 2rem); 
 
 export const CONSOLE_JS = `
 const TOKEN_STORAGE_KEY = "voxloom.console.token";
+const AUTH_MODE_STORAGE_KEY = "voxloom.console.auth-mode";
+const LOGOUT_EPOCH_STORAGE_KEY = "voxloom.console.logout-epoch";
+const SAVED_LOGIN_EPOCH_STORAGE_KEY = "voxloom.console.saved-login-epoch";
 const builtinAgentInstructions = ${JSON.stringify(BUILTIN_AGENT_INSTRUCTIONS)};
+function readStorage(key) { try { return window.localStorage.getItem(key) || ""; } catch (error) { return null; } }
+function writeStorage(key, value) { try { window.localStorage.setItem(key, value); return true; } catch (error) { return false; } }
+function readAuthMode() { const mode = readStorage(AUTH_MODE_STORAGE_KEY); return mode === null ? null : ["account", "operator", "signed_out"].includes(mode) ? mode : ""; }
+function writeAuthMode(mode) { return writeStorage(AUTH_MODE_STORAGE_KEY, mode); }
 function readStoredToken() { try { return window.localStorage.getItem(TOKEN_STORAGE_KEY) || ""; } catch (error) { return ""; } }
-function storeToken(value) { try { if (value) window.localStorage.setItem(TOKEN_STORAGE_KEY, value); else window.localStorage.removeItem(TOKEN_STORAGE_KEY); } catch (error) {} }
+function storeToken(value) { try { if (value) window.localStorage.setItem(TOKEN_STORAGE_KEY, value); else window.localStorage.removeItem(TOKEN_STORAGE_KEY); return true; } catch (error) { return false; } }
+let activeAuthentication = null;
+let observedLogoutEpoch = readStorage(LOGOUT_EPOCH_STORAGE_KEY);
+const STORAGE_WARNING = "无法确认本机保存的登录信息已清理；请手动清理浏览器站点数据。";
+function authenticationStorageMatches(context) {
+  const epoch = readStorage(LOGOUT_EPOCH_STORAGE_KEY), record = readStorage(SAVED_LOGIN_EPOCH_STORAGE_KEY);
+  const mode = context.trackMode ? readAuthMode() : context.savedMode;
+  if (epoch === null || record === null || (context.trackMode && mode === null)) return null;
+  return epoch === context.epoch && record === context.savedRecord && mode === context.savedMode;
+}
+function guardAuthentication(context) {
+  guard(context.generation);
+  const matches = authenticationStorageMatches(context);
+  if (matches === true) return;
+  observedLogoutEpoch = readStorage(LOGOUT_EPOCH_STORAGE_KEY);
+  discardLogoutRetry(); clearSession(); setAuthMode("login");
+  showLogin(matches === null ? "无法读取本机登录偏好；已停止登录，请检查浏览器存储。" : observedLogoutEpoch !== context.epoch ? "其他窗口已退出登录，请重新选择登录方式。" : "其他窗口已切换登录方式，请重新选择登录方式。");
+  throw new DOMException("登录状态已变化", "AbortError");
+}
+function captureAuthentication(allowUnreadableMode) {
+  const epoch = readStorage(LOGOUT_EPOCH_STORAGE_KEY), record = readStorage(SAVED_LOGIN_EPOCH_STORAGE_KEY), mode = readAuthMode();
+  if (epoch === null || record === null || (mode === null && !allowUnreadableMode)) { showLogin("无法读取本机登录偏好；已停止登录，请检查浏览器存储。"); return null; }
+  observedLogoutEpoch = epoch;
+  return activeAuthentication = { generation: state.generation, epoch: epoch, savedRecord: record, savedMode: mode, trackMode: mode !== null };
+}
+async function tokenFingerprint(value) {
+  if (!value) return "";
+  // FIPS 180-4 SHA-256 for storage consistency, also on HTTP origins without SubtleCrypto.
+  const bytes = new TextEncoder().encode(value);
+  const padded = new Uint8Array(Math.ceil((bytes.length + 9) / 64) * 64);
+  padded.set(bytes); padded[bytes.length] = 0x80;
+  const data = new DataView(padded.buffer);
+  data.setUint32(padded.length - 8, Math.floor(bytes.length / 0x20000000));
+  data.setUint32(padded.length - 4, (bytes.length * 8) >>> 0);
+  const hash = new Uint32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
+  const constants = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+  ];
+  const words = new Int32Array(64);
+  function rotate(word, bits) { return (word >>> bits) | (word << (32 - bits)); }
+  for (let offset = 0; offset < padded.length; offset += 64) {
+    for (let i = 0; i < 16; i++) words[i] = data.getUint32(offset + i * 4);
+    for (let i = 16; i < 64; i++) {
+      const x = words[i - 15], y = words[i - 2];
+      const s0 = rotate(x, 7) ^ rotate(x, 18) ^ (x >>> 3);
+      const s1 = rotate(y, 17) ^ rotate(y, 19) ^ (y >>> 10);
+      words[i] = (words[i - 16] + s0 + words[i - 7] + s1) | 0;
+    }
+    let [a, b, c, d, e, f, g, h] = hash;
+    for (let i = 0; i < 64; i++) {
+      const s1 = rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25);
+      const choice = (e & f) ^ (~e & g);
+      const t1 = (h + s1 + choice + constants[i] + words[i]) | 0;
+      const s0 = rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22);
+      const majority = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (s0 + majority) | 0;
+      h = g; g = f; f = e; e = (d + t1) | 0; d = c; c = b; b = a; a = (t1 + t2) | 0;
+    }
+    hash[0] += a; hash[1] += b; hash[2] += c; hash[3] += d;
+    hash[4] += e; hash[5] += f; hash[6] += g; hash[7] += h;
+  }
+  return Array.from(hash, function(word) { return word.toString(16).padStart(8, "0"); }).join("");
+}
+async function rememberAuthenticatedMode(mode, candidate, context) {
+  guardAuthentication(context);
+  let fingerprint;
+  try { fingerprint = await tokenFingerprint(mode === "operator" ? candidate : ""); } catch (error) { fingerprint = null; }
+  guardAuthentication(context);
+  // Bind mode and token fingerprint atomically: torn multi-key writes cannot authenticate under a newer logout epoch.
+  const record = JSON.stringify({ epoch: context.epoch, mode: mode, tokenHash: fingerprint, id: newCommandId() });
+  const disarmed = writeAuthMode("signed_out");
+  if (disarmed) context.savedMode = "signed_out";
+  guardAuthentication(context);
+  const recordStored = disarmed && fingerprint !== null && writeStorage(SAVED_LOGIN_EPOCH_STORAGE_KEY, record);
+  if (recordStored) context.savedRecord = record;
+  guardAuthentication(context);
+  const tokenStored = recordStored && storeToken(mode === "operator" ? candidate : ""); guardAuthentication(context);
+  const modeStored = tokenStored && writeAuthMode(mode);
+  if (modeStored) context.savedMode = mode;
+  guardAuthentication(context);
+  if (!modeStored) {
+    if (readStorage(SAVED_LOGIN_EPOCH_STORAGE_KEY) === context.savedRecord) storeToken("");
+    guardAuthentication(context);
+    notify("当前已登录，但无法确认本机登录方式已保存；下次打开请重新确认，必要时清理浏览器站点数据。", true);
+  }
+}
+async function savedLoginMatches(record, mode, token, context) {
+  if (!record) return context.epoch === "";
+  try {
+    const saved = JSON.parse(record);
+    return saved.epoch === context.epoch && saved.mode === mode && saved.tokenHash === await tokenFingerprint(mode === "operator" ? token : "") && readStorage(SAVED_LOGIN_EPOCH_STORAGE_KEY) === record;
+  } catch (error) { return false; }
+}
 const content = document.querySelector("#content");
 const dialog = document.querySelector("#editor");
 const dialogBody = document.querySelector("#editor-body");
@@ -249,6 +356,9 @@ class ApiError extends Error { constructor(status, code, message) { super(messag
 function guard(generation) { if (generation !== state.generation) throw new DOMException("会话已切换", "AbortError"); }
 async function api(path, options) {
   const generation = state.generation;
+  const authentication = activeAuthentication && activeAuthentication.generation === generation ? activeAuthentication : null;
+  function guardRequest() { guard(generation); if (authentication) guardAuthentication(authentication); }
+  guardRequest();
   options = options || {};
   const headers = {};
   const expectedAccount = options.accountId || (state.user && state.user.userId);
@@ -258,18 +368,18 @@ async function api(path, options) {
   let response;
   try {
     response = await fetch(path.startsWith("/api/auth/v1/") ? path : "/api/admin/v1" + path, { method: options.method || "GET", credentials: "same-origin", cache: "no-store", headers: headers, body: options.body === undefined ? undefined : JSON.stringify(options.body) });
-  } catch (error) { guard(generation); throw error; }
-  guard(generation);
+  } catch (error) { guardRequest(); throw error; }
+  guardRequest();
   if (response.status === 401) {
     const message = state.operator ? "访问令牌无效或已失效" : "登录已失效，或帐号密码不正确，请重新登录";
-    abandonSession(message);
+    if (!options.preserveSession) abandonSession(message);
     throw new ApiError(401, "unauthorized", message);
   }
   const payload = await response.json().catch(function() { return {}; });
-  guard(generation);
+  guardRequest();
   if (response.status === 409 && payload.code === "account_changed") {
     const message = "帐号已在其他窗口切换，请刷新或重新登录后继续。";
-    abandonSession(message);
+    if (!options.preserveSession) abandonSession(message);
     throw new ApiError(409, "account_changed", message);
   }
   if (!response.ok) {
@@ -313,7 +423,7 @@ async function loadTasks() { const generation = state.generation; if (!state.sel
 async function loadAnnouncementTargets() { const generation = state.generation, agentId = state.selectedAnnouncementAgent; state.announcementTargets = []; if (!agentId) return; const value = await api("/announcements/targets?agentId=" + encodeURIComponent(agentId)); guard(generation); if (agentId === state.selectedAnnouncementAgent) state.announcementTargets = value; }
 async function refresh(includeDetail) {
   const generation = state.generation;
-  if (!state.user && !state.operator) return;
+  if (shell.inert || (!state.user && !state.operator)) return;
   if (state.view === "accounts") { await refreshAccounts(); guard(generation); return; }
   try {
     await loadBase(); guard(generation);
@@ -346,6 +456,10 @@ const loginForm = document.querySelector("#login-form");
 const loginInput = document.querySelector("#login-token");
 const loginHint = document.querySelector("#login-hint");
 const shell = document.querySelector("#shell");
+const logoutRetry = document.querySelector("#logout-retry");
+let pendingLogout = null;
+function discardLogoutRetry() { pendingLogout = null; logoutRetry.hidden = true; logoutRetry.disabled = false; }
+discardLogoutRetry();
 const LOGIN_HINT_DEFAULT = "每个帐号拥有完整的独立控制台，自行管理模型凭据、Agents、渠道、知识库与任务。";
 function authRejected(error) { return Boolean(error && error.status === 401); }
 function showLogin(message) {
@@ -356,8 +470,12 @@ function showLogin(message) {
   (state.authMode === "operator" ? loginInput : document.querySelector("#login-username")).focus();
 }
 function hideLogin() { loginVeil.hidden = true; shell.inert = false; }
-function authBusy(busy) { ["#login-submit", "#register-toggle", "#operator-toggle"].forEach(function(id) { document.querySelector(id).disabled = busy; }); }
+function authBusy(busy) {
+  if (pendingLogout && pendingLogout.generation !== state.generation) discardLogoutRetry();
+  ["#login-submit", "#register-toggle", "#operator-toggle"].forEach(function(id) { document.querySelector(id).disabled = busy; });
+}
 function setAuthMode(mode) {
+  discardLogoutRetry();
   state.authMode = mode;
   const operator = mode === "operator", register = mode === "register";
   const accountFields = document.querySelector("#account-fields"), operatorFields = document.querySelector("#operator-fields"), registrationFields = document.querySelector("#registration-fields");
@@ -1515,35 +1633,135 @@ function openTaskDetail(conflict) {
   const conflictReview = conflict ? '<div class="conflict-review" role="alert"><strong>任务已变化，请先核对最新状态</strong><span>已重新读取修订 ' + task.revision + '。取消或重试不会自动执行；确认采用这份最新状态后才会重新开放操作。</span><button type="button" class="danger-button small-button" data-action="accept-task-conflict">使用最新修订继续</button></div>' : "";
   dialogBody.innerHTML = '<div class="detail-sheet">' + conflictReview + '<div class="chip-row">' + pill(task.status) + '<span class="chip">' + esc(lifecycleSummary) + '</span><span class="chip">尝试 ' + task.attemptCount + '</span></div><section class="detail-block"><h3>发起人与要求</h3><div class="detail-grid"><div class="datum"><label>发起人</label><p>' + esc(task.actorDisplayName || task.actorId) + '</p></div><div class="datum"><label>发起会话</label><p>' + esc(shortId(task.installationId)) + '</p></div><div class="datum is-wide"><label>原始要求</label><p>' + esc(task.request) + '</p></div></div></section><section class="detail-block"><h3>执行与投递</h3><div class="detail-grid"><div class="datum"><label>执行终态</label><p>' + esc(lifecycleSummary) + '</p></div><div class="datum"><label>接单回应</label><p>' + esc(statusLabel(delivery.acceptance)) + '</p></div><div class="datum"><label>完成交付方式 / 结果回应</label><p>' + esc(statusLabel(delivery.terminal)) + '</p></div><div class="datum"><label>消息协议</label><p>v' + esc(task.messageProtocolVersion) + '</p></div><div class="datum"><label>事件投影</label><p>' + (projection.divergent ? "需要重建" : "一致") + ' · lag ' + esc(projection.lag || 0) + '</p></div><div class="datum"><label>开始时间</label><p>' + esc(when(task.startedAt)) + '</p></div><div class="datum"><label>完成时间</label><p>' + esc(when(task.completedAt)) + '</p></div></div></section>' + repositorySection + outcome + '<section class="detail-block"><h3>交付效果状态 · 不可变尝试与交付</h3><pre class="code-block">' + esc(JSON.stringify(detail.attempts || [], null, 2)) + '</pre></section><section class="detail-block"><h3>因果事件脉络</h3><pre class="code-block">' + esc(JSON.stringify(timeline, null, 2)) + '</pre></section><div class="form-actions">' + (!conflict && canCancel ? '<button type="button" class="danger-button" data-action="task-cancel" data-confirm="确定请求取消这个任务吗？" data-mutation>取消任务</button>' : "") + (!conflict && canRetry ? '<button type="button" class="secondary-button" data-action="task-retry" data-confirm="确定为这个任务创建一次新尝试吗？" data-mutation>重试任务</button>' : "") + '<button type="button" class="quiet-button" data-action="close-dialog">关闭</button></div></div>'; if (!dialog.open) dialog.showModal();
 }
-async function boot() {
+async function boot(expectedMode) {
   const generation = state.generation;
+  const authentication = activeAuthentication && activeAuthentication.generation === generation ? activeAuthentication : null;
   const session = await api("/session"); guard(generation);
+  if (authentication) guardAuthentication(authentication);
+  if (expectedMode && Boolean(session.operator) !== (expectedMode === "operator")) {
+    abandonSession("登录身份发生变化，请重新选择登录方式。");
+    throw new DOMException("登录身份已变化", "AbortError");
+  }
   state.user = session.user || null; state.operator = Boolean(session.operator);
   if (!state.operator) state.token = "";
   renderIdentity();
   await loadBase(); guard(generation);
+  if (authentication) guardAuthentication(authentication);
   hideLogin(); setConnection(true, "本地连接正常"); render(); schedulePoll();
 }
 async function restoreSession() {
   const fromHash = new URLSearchParams(location.hash.slice(1)).get("token") || "";
   if (fromHash) history.replaceState(null, "", location.pathname + location.search);
   clearSession(); setAuthMode(fromHash ? "operator" : "login");
-  state.operator = Boolean(fromHash); state.token = fromHash;
+  const authentication = captureAuthentication(Boolean(fromHash));
+  if (!authentication) return;
+  const savedMode = fromHash ? "" : authentication.savedMode, savedToken = fromHash ? "" : readStoredToken();
+  const savedRecord = fromHash ? "" : authentication.savedRecord;
+  const legacyToken = savedMode === "" ? savedToken : "";
+  const candidate = fromHash || (savedMode === "operator" ? savedToken : "");
+  const expectedMode = candidate ? "operator" : "account";
+  setAuthMode(expectedMode === "operator" ? "operator" : "login");
+  if (!fromHash && savedMode === "signed_out") { showLogin(); return; }
+  if (!fromHash && savedMode === "operator" && !candidate) { setAuthMode("operator"); showLogin("本机未能读取保存的操作者令牌，请重新提供。"); return; }
   const generation = state.generation; authBusy(true);
-  try { await boot(); guard(generation); if (fromHash) storeToken(fromHash); }
-  catch (error) {
-    if (authRejected(error) && !fromHash && state.generation === generation + 1 && !state.user) showLogin();
-    else if (generation === state.generation && error.name !== "AbortError" && !authRejected(error)) showLogin(error.message || "无法进入控制台");
+  try {
+    if (!fromHash && (savedRecord || authentication.epoch)) {
+      const matches = await savedLoginMatches(savedRecord, savedMode, candidate, authentication);
+      guardAuthentication(authentication);
+      if (!matches) { showLogin("保存的登录已被注销或发生变化，请显式选择登录方式。"); return; }
+    }
+    guardAuthentication(authentication);
+    state.operator = expectedMode === "operator"; state.token = candidate;
+    await boot(expectedMode); guardAuthentication(authentication);
+    if (fromHash || savedMode === "") {
+      await rememberAuthenticatedMode(expectedMode, candidate, authentication); guardAuthentication(authentication);
+    }
+    loginInput.value = "";
+  } catch (error) {
+    if (authRejected(error) && state.generation === generation + 1 && !state.user && authenticationStorageMatches(authentication) === true) {
+      if (!fromHash && savedMode === "" && legacyToken) {
+        if (storeToken(legacyToken)) showLogin("本机有保存的操作者令牌；如需恢复，请显式选择操作者登录，无需重新粘贴。");
+        else showLogin("登录已失效，且无法恢复本机保存的操作者令牌；请显式选择登录方式并重新提供凭据。");
+      } else if (expectedMode === "operator") showLogin("操作者令牌无效或已失效，请重新确认。");
+      else showLogin(savedMode === "account" ? "登录已失效，请重新登录。" : "");
+    } else if (generation === state.generation && error.name !== "AbortError") showLogin(error.message || "无法恢复登录，请稍后重试。");
   } finally { if (generation === state.generation) authBusy(false); }
+}
+function logoutContextCurrent(context) { return pendingLogout === context && context.generation === state.generation; }
+function logoutStorageUnchanged(context) {
+  const epoch = readStorage(LOGOUT_EPOCH_STORAGE_KEY), record = readStorage(SAVED_LOGIN_EPOCH_STORAGE_KEY), mode = readAuthMode();
+  if (epoch === null || record === null || mode === null) return null;
+  return epoch === context.observedEpoch && record === context.savedRecord && mode === context.savedMode;
+}
+function persistLogout(context) {
+  const epochStored = writeStorage(LOGOUT_EPOCH_STORAGE_KEY, context.epoch);
+  observedLogoutEpoch = readStorage(LOGOUT_EPOCH_STORAGE_KEY);
+  const modeStored = writeAuthMode("signed_out"), tokenCleared = storeToken("");
+  let recordCleared = false;
+  try { window.localStorage.removeItem(SAVED_LOGIN_EPOCH_STORAGE_KEY); recordCleared = true; } catch (error) {}
+  context.observedEpoch = readStorage(LOGOUT_EPOCH_STORAGE_KEY);
+  context.savedRecord = readStorage(SAVED_LOGIN_EPOCH_STORAGE_KEY);
+  context.savedMode = readAuthMode();
+  return epochStored && context.observedEpoch === context.epoch && modeStored && tokenCleared && recordCleared;
+}
+async function completeLogout(context, retry) {
+  if (!logoutContextCurrent(context) || context.busy) return;
+  if (retry) {
+    if (!context.accountId || context.serverConfirmed) { discardLogoutRetry(); return; }
+    const unchanged = logoutStorageUnchanged(context);
+    if (unchanged === null) { discardLogoutRetry(); showLogin("无法读取本机注销状态；" + STORAGE_WARNING); return; }
+    if (!unchanged) { discardLogoutRetry(); return; }
+  }
+  context.busy = true; authBusy(true); logoutRetry.disabled = true;
+  const storageWarning = context.storageConfirmed ? "" : STORAGE_WARNING;
+  try {
+    // Retries only send the original account-guarded request; shared storage and its snapshot stay untouched.
+    await api("/api/auth/v1/logout", { method: "POST", body: {}, accountId: context.accountId, preserveSession: true });
+    if (!logoutContextCurrent(context)) return;
+    const unchanged = logoutStorageUnchanged(context);
+    if (unchanged === false) { discardLogoutRetry(); return; }
+    context.serverConfirmed = true;
+    discardLogoutRetry();
+    showLogin(unchanged === null ? "退出请求已完成，但无法读取本机注销状态；" + STORAGE_WARNING : storageWarning ? "退出请求已完成，但" + storageWarning : "已退出登录。");
+  } catch (error) {
+    if (!logoutContextCurrent(context) || error.name === "AbortError") return;
+    const unchanged = logoutStorageUnchanged(context);
+    if (unchanged === false) { discardLogoutRetry(); return; }
+    if (error.code === "account_changed" || error.status === 401) {
+      discardLogoutRetry(); showLogin("帐号已变化或原会话已失效；旧退出重试已停止，不会退出其他帐号。" + storageWarning);
+    } else if (!context.accountId) {
+      discardLogoutRetry(); showLogin("服务器退出未确认；未知原帐号，无法安全重试。请手动清理本站浏览数据。" + storageWarning);
+    } else if (unchanged === null) {
+      discardLogoutRetry(); showLogin("退出请求未确认，且无法读取本机注销状态；" + STORAGE_WARNING);
+    } else showLogin("退出请求未确认，请检查网络后再次退出。" + storageWarning);
+  } finally {
+    if (context.generation === state.generation) {
+      context.busy = false; authBusy(false); logoutRetry.disabled = false;
+      if (pendingLogout === context && context.accountId && !context.serverConfirmed) { logoutRetry.hidden = false; logoutRetry.textContent = "重试退出"; }
+    }
+  }
 }
 async function logout() {
   const accountId = state.user && state.user.userId;
-  storeToken(""); clearSession(); setAuthMode("login");
-  const generation = state.generation; authBusy(true);
-  try { await api("/api/auth/v1/logout", { method: "POST", body: {}, accountId: accountId }); guard(generation); }
-  catch (error) { if (generation === state.generation && error.name !== "AbortError") showLogin("退出请求未确认，请检查网络后再次退出。"); }
-  finally { if (generation === state.generation) authBusy(false); }
+  clearSession(); setAuthMode("login");
+  // No credentials are retained for retry. A retry never derives its target from a later state.user.
+  const context = { accountId: accountId, generation: state.generation, epoch: newCommandId(), serverConfirmed: false, busy: false };
+  pendingLogout = context;
+  context.storageConfirmed = persistLogout(context);
+  await completeLogout(context, false);
 }
+logoutRetry.addEventListener("click", function() { return pendingLogout ? completeLogout(pendingLogout, true) : undefined; });
+if (window.addEventListener) window.addEventListener("storage", function(event) {
+  if (event.storageArea && event.storageArea !== window.localStorage) return;
+  if (event.key === LOGOUT_EPOCH_STORAGE_KEY || event.key === null) {
+    const epoch = readStorage(LOGOUT_EPOCH_STORAGE_KEY);
+    // Storage events may arrive after a new explicit login; compare current storage, never event.newValue.
+    if (epoch !== null && epoch === observedLogoutEpoch) return;
+    observedLogoutEpoch = epoch;
+    discardLogoutRetry(); clearSession(); setAuthMode("login");
+    showLogin(epoch === null ? "无法读取本机注销状态；已停止登录。" : "其他窗口已退出登录，请重新选择登录方式。");
+  } else if (pendingLogout && (event.key === AUTH_MODE_STORAGE_KEY || event.key === SAVED_LOGIN_EPOCH_STORAGE_KEY) && !logoutStorageUnchanged(pendingLogout)) discardLogoutRetry();
+});
 document.querySelector("#logout").addEventListener("click", logout);
 document.querySelector("#register-toggle").addEventListener("click", function() { setAuthMode(state.authMode === "register" ? "login" : "register"); });
 document.querySelector("#operator-toggle").addEventListener("click", function() { setAuthMode(state.authMode === "operator" ? "login" : "operator"); });
@@ -1552,12 +1770,16 @@ loginForm.addEventListener("submit", async function(event) {
   if (document.querySelector("#login-submit").disabled || !loginForm.reportValidity()) return;
   const mode = state.authMode, candidate = loginInput.value.trim(), body = authenticationBody(new FormData(loginForm), mode);
   if (mode === "register" && body.password.length < 10) { showLogin("密码至少需要 10 个字符"); return; }
-  clearSession(); const generation = state.generation; authBusy(true);
+  discardLogoutRetry(); clearSession(); const generation = state.generation;
+  const authentication = captureAuthentication();
+  if (!authentication) return;
+  authBusy(true);
   try {
     if (mode === "operator") { state.operator = true; state.token = candidate; }
-    else { await api("/api/auth/v1/" + (mode === "register" ? "register" : "login"), { method: "POST", body: body }); guard(generation); }
-    await boot(); guard(generation);
-    if (mode === "operator") storeToken(candidate);
+    else { await api("/api/auth/v1/" + (mode === "register" ? "register" : "login"), { method: "POST", body: body }); guardAuthentication(authentication); }
+    const expectedMode = mode === "operator" ? "operator" : "account";
+    await boot(expectedMode); guardAuthentication(authentication);
+    await rememberAuthenticatedMode(expectedMode, candidate, authentication); guardAuthentication(authentication);
     loginForm.reset();
   } catch (error) {
     if (generation === state.generation && error.name !== "AbortError" && !authRejected(error)) showLogin(error.message || "无法进入控制台");

@@ -17,7 +17,7 @@ function baseResponse(path: string) {
 }
 
 // Execute the shipped scripts with a minimal DOM.
-function harness(kind: "console" | "workbench", fetcher: FetchStub = async path => Response.json(baseResponse(path)), hash = "") {
+function harness(kind: "console" | "workbench", fetcher: FetchStub = async path => Response.json(baseResponse(path)), hash = "", runtime: { crypto?: Partial<Crypto> } = globalThis) {
   const nodes = new Map<string, any>();
   function node(selector: string): any {
     if (!nodes.has(selector)) nodes.set(selector, {
@@ -33,7 +33,7 @@ function harness(kind: "console" | "workbench", fetcher: FetchStub = async path 
     return nodes.get(selector);
   }
   const stored = new Map<string, string>();
-  const window = { location: { hash, pathname: "/", search: "", href: `https://vox.example:47823/${hash}`, protocol: "https:", hostname: "vox.example", port: "47823" }, localStorage: {
+  const window = { listeners: new Map<string, Function>(), addEventListener(name: string, callback: Function) { this.listeners.set(name, callback); }, location: { hash, pathname: "/", search: "", href: `https://vox.example:47823/${hash}`, protocol: "https:", hostname: "vox.example", port: "47823" }, localStorage: {
     getItem: (key: string) => stored.get(key) ?? null,
     setItem: (key: string, value: string) => stored.set(key, value),
     removeItem: (key: string) => stored.delete(key),
@@ -43,14 +43,14 @@ function harness(kind: "console" | "workbench", fetcher: FetchStub = async path 
     ? "state, accountState, api, boot, loadBase, loadConfig, ensureModels, ensureQcaCatalog, loadKnowledge, loadKnowloomKbs, loadTasks, loadAnnouncementTargets, refreshAccounts, openForm, submitForm, openAccountForm, submitAccountForm, closeDialog, render"
     : "state, api, boot, openAgent, renderTranscript, applyWorkbenchEvent";
   const source = (kind === "console" ? CONSOLE_JS : WORKBENCH_JS).replace(/(?:restoreSession|boot)\(\);\s*$/, "");
-  const ui = new Function("document", "window", "location", "fetch", "history", "FormData", "setTimeout", source + `
+  const ui = new Function("document", "window", "location", "fetch", "history", "FormData", "setTimeout", "globalThis", source + `
     return { ${exports},
       restoreSession: typeof restoreSession === "function" ? restoreSession : null,
       logout: typeof logout === "function" ? logout : null,
       setAuthMode: typeof setAuthMode === "function" ? setAuthMode : null,
       clearSession: typeof clearSession === "function" ? clearSession : null,
       authenticationBody: typeof authenticationBody === "function" ? authenticationBody : null };
-  `)(document, window, window.location, fetcher, { replaceState() {} }, function(form: { values: FormData }) { return form.values; }, () => 0);
+  `)(document, window, window.location, fetcher, { replaceState() {} }, function(form: { values: FormData }) { return form.values; }, () => 0, runtime);
   const click = (dataset: Record<string, string>) => document.listeners.get("click")({ target: { closest: () => ({ dataset, closest: () => form("agent") }) } });
   function form(kind: string, values: Record<string, string> = {}) {
     const result = node("form:" + kind); result.dataset = { kind, generation: String(ui.state.generation) }; result.values = new FormData();
@@ -60,6 +60,14 @@ function harness(kind: "console" | "workbench", fetcher: FetchStub = async path 
   return { ui, nodes, node, stored, window, document, click, form };
 }
 function workbench(fetcher?: FetchStub) { return harness("workbench", fetcher); }
+
+function savedLoginRecord(stored: Map<string, string>, mode: string, token = "") {
+  const record = stored.get("voxloom.console.saved-login-epoch");
+  expect(record).toBeString();
+  expect(JSON.parse(record!)).toEqual({ epoch: stored.get("voxloom.console.logout-epoch") || "", mode, tokenHash: token ? new Bun.CryptoHasher("sha256").update(token).digest("hex") : "", id: expect.any(String) });
+  if (token) expect(record).not.toContain(token);
+  return record!;
+}
 
 async function renderedAttributes(html: string, selector: string) {
   const elements: Array<Record<string, string>> = [];
@@ -293,7 +301,9 @@ for (const kind of ["console", "workbench"] as const) {
     expect(JSON.parse(String(requests[0]?.options.body))).toEqual({ username: "alice", password: "private-password", invitationCode: "invite" });
     expect(requests.every(request => !(request.options.headers as any).Authorization)).toBe(true);
     expect(ui.state.user).toEqual(user);
-    expect(node("#login-password").value).toBe(""); expect(stored.size).toBe(0);
+    expect(node("#login-password").value).toBe("");
+    if (kind === "console") expect([...stored.entries()]).toEqual([["voxloom.console.auth-mode", "account"], ["voxloom.console.saved-login-epoch", savedLoginRecord(stored, "account")]]);
+    else expect(stored.size).toBe(0);
   });
 
   test(`${kind} logout immediately purges secrets and invalidates cookie even for operator`, async () => {
@@ -307,7 +317,11 @@ for (const kind of ["console", "workbench"] as const) {
     expect(node("#login-password").value).toBe("");
     await pending;
     expect(calls[0]?.path).toBe("/api/auth/v1/logout"); expect(calls[0]?.options.body).toBe("{}");
-    expect(calls[0]?.options.headers).not.toHaveProperty("Authorization"); expect(stored.size).toBe(0);
+    expect(calls[0]?.options.headers).not.toHaveProperty("Authorization");
+    if (kind === "console") {
+      expect([...stored.entries()]).toEqual([["voxloom.console.logout-epoch", expect.any(String)], ["voxloom.console.auth-mode", "signed_out"]]);
+      expect(stored.get("voxloom.console.logout-epoch")).toBeTruthy();
+    } else expect(stored.size).toBe(0);
   });
 
   for (const status of [200, 401]) test(`${kind} late former-account ${status} cannot affect next account`, async () => {
@@ -389,12 +403,1113 @@ for (const kind of ["console", "workbench"] as const) {
   });
 }
 
+test("console restores an explicitly remembered operator without repasting the token", async () => {
+  const calls: Array<{ path: string; options: RequestInit }> = [];
+  const { ui, stored, node } = harness("console", async (path, options) => {
+    calls.push({ path, options });
+    return Response.json(path.endsWith("/session") ? { operator: true, user: null } : baseResponse(path));
+  });
+  stored.set("voxloom.console.auth-mode", "operator");
+  stored.set("voxloom.console.token", "remembered-fixture");
+  await ui.restoreSession();
+  expect(calls[0]?.path).toBe("/api/admin/v1/session");
+  expect(calls[0]?.options.headers).toHaveProperty("Authorization", "Bearer remembered-fixture");
+  expect(ui.state.operator).toBe(true);
+  expect(ui.state.user).toBeNull();
+  expect(ui.state.token).toBe("remembered-fixture");
+  expect(node("#login-token").value).toBe("");
+  expect(node("#login-veil").hidden).toBe(true);
+});
+
+test("console expired personal mode never falls back to a stale operator token", async () => {
+  const calls: Array<{ path: string; options: RequestInit }> = [];
+  const { ui, stored, node } = harness("console", async (path, options) => {
+    calls.push({ path, options }); return Response.json({}, { status: 401 });
+  });
+  stored.set("voxloom.console.auth-mode", "account");
+  stored.set("voxloom.console.token", "stale-fixture");
+  await ui.restoreSession();
+  expect(calls.map(call => call.path)).toEqual(["/api/admin/v1/session"]);
+  expect(calls[0]?.options.headers).not.toHaveProperty("Authorization");
+  expect(calls[0]?.options.credentials).toBe("same-origin");
+  expect(ui.state.user).toBeNull();
+  expect(ui.state.operator).toBe(false);
+  expect(ui.state.token).toBe("");
+  expect(ui.state.authMode).toBe("login");
+  expect(node("#login-veil").hidden).toBe(false);
+});
+
+test("console legacy operator cache remains cookie-first and offers explicit recovery after 401", async () => {
+  const calls: Array<{ path: string; options: RequestInit }> = [];
+  const { ui, stored, node, form } = harness("console", async (path, options) => {
+    calls.push({ path, options });
+    if (!(options.headers as any).Authorization) return Response.json({}, { status: 401 });
+    return Response.json(path.endsWith("/session") ? { operator: true, user: null } : baseResponse(path));
+  });
+  stored.set("voxloom.console.token", "legacy-fixture");
+  await ui.restoreSession();
+  expect(calls.map(call => call.path)).toEqual(["/api/admin/v1/session"]);
+  expect(calls[0]?.options.headers).not.toHaveProperty("Authorization");
+  expect(calls[0]?.options.credentials).toBe("same-origin");
+  expect(stored.get("voxloom.console.token")).toBe("legacy-fixture");
+  expect(stored.has("voxloom.console.auth-mode")).toBe(false);
+  expect(ui.state.authMode).toBe("login");
+  expect(ui.state.user).toBeNull();
+  expect(ui.state.operator).toBe(false);
+  expect(node("#login-hint").textContent).toContain("保存的操作者令牌");
+  expect(node("#login-hint").textContent).toContain("无需重新粘贴");
+  node("#operator-toggle").listeners.get("click")();
+  expect(node("#login-token").value).toBe("legacy-fixture");
+  node("#login-form").values = form("auth").values;
+  calls.length = 0;
+  await node("#login-form").listeners.get("submit")({ preventDefault() {} });
+  expect(calls[0]?.path).toBe("/api/admin/v1/session");
+  expect(calls[0]?.options.headers).toHaveProperty("Authorization", "Bearer legacy-fixture");
+  expect(ui.state.operator).toBe(true);
+  expect(ui.state.token).toBe("legacy-fixture");
+  expect(node("#login-veil").hidden).toBe(true);
+  expect(node("#login-token").value).toBe("");
+  savedLoginRecord(stored, "operator", "legacy-fixture");
+});
+
+test("console saved signed-out mode never probes a cookie or saved token", async () => {
+  const calls: string[] = [];
+  const { ui, stored, node } = harness("console", async path => {
+    calls.push(path); return Response.json(baseResponse(path));
+  });
+  stored.set("voxloom.console.auth-mode", "signed_out");
+  stored.set("voxloom.console.token", "signed-out-fixture");
+  await ui.restoreSession();
+  expect(calls).toEqual([]);
+  expect(ui.state.user).toBeNull();
+  expect(ui.state.operator).toBe(false);
+  expect(ui.state.authMode).toBe("login");
+  expect(node("#login-veil").hidden).toBe(false);
+});
+
+test("console rejects a personal session for remembered operator mode before private reads", async () => {
+  const calls: string[] = [];
+  const { ui, stored, node } = harness("console", async path => {
+    calls.push(path); return Response.json(baseResponse(path));
+  });
+  stored.set("voxloom.console.auth-mode", "operator");
+  stored.set("voxloom.console.token", "mismatched-fixture");
+  await ui.restoreSession();
+  expect(calls).toEqual(["/api/admin/v1/session"]);
+  expect(ui.state.user).toBeNull();
+  expect(ui.state.operator).toBe(false);
+  expect(ui.state.token).toBe("");
+  expect(node("#login-veil").hidden).toBe(false);
+  expect(node("#login-hint").textContent).toContain("登录身份发生变化");
+});
+
+test("console explicit operator login remains usable when saving preferences fails", async () => {
+  const writes: Array<[string, string]> = [];
+  const { ui, stored, node, window } = harness("console", async path =>
+    Response.json(path.endsWith("/session") ? { operator: true, user: null } : baseResponse(path)), "#token=storage-failure-fixture");
+  stored.set("voxloom.console.auth-mode", "operator");
+  stored.set("voxloom.console.token", "storage-failure-fixture");
+  window.localStorage.setItem = (key, value) => { writes.push([key, value]); throw new Error("fixture storage unavailable"); };
+  await ui.restoreSession();
+  expect(ui.state.operator).toBe(true);
+  expect(ui.state.token).toBe("storage-failure-fixture");
+  expect(ui.state.user).toBeNull();
+  expect(node("#login-veil").hidden).toBe(true);
+  expect(node("#toast").textContent).toContain("无法确认");
+  expect(node("#toast").textContent).not.toContain("storage-failure-fixture");
+  expect(writes).toEqual([["voxloom.console.auth-mode", "signed_out"]]);
+  expect(stored.has("voxloom.console.token")).toBe(false);
+});
+
+test("console remembered operator without a token requires input instead of probing a cookie", async () => {
+  const calls: string[] = [];
+  const { ui, stored, node } = harness("console", async path => {
+    calls.push(path); return Response.json(baseResponse(path));
+  });
+  stored.set("voxloom.console.auth-mode", "operator");
+  await ui.restoreSession();
+  expect(calls).toEqual([]);
+  expect(ui.state.authMode).toBe("operator");
+  expect(ui.state.user).toBeNull();
+  expect(ui.state.operator).toBe(false);
+  expect(node("#login-veil").hidden).toBe(false);
+  expect(node("#login-token").value).toBe("");
+});
+
+test("console unreadable saved mode fails closed instead of treating signed-out as absent", async () => {
+  const calls: string[] = [];
+  const { ui, stored, node, window } = harness("console", async path => {
+    calls.push(path); return Response.json(baseResponse(path));
+  });
+  stored.set("voxloom.console.auth-mode", "signed_out");
+  window.localStorage.getItem = key => {
+    if (key === "voxloom.console.auth-mode") throw new Error("fixture preference unavailable");
+    return stored.get(key) ?? null;
+  };
+  await ui.restoreSession();
+  expect(calls).toEqual([]);
+  expect(ui.state.user).toBeNull();
+  expect(ui.state.operator).toBe(false);
+  expect(node("#login-veil").hidden).toBe(false);
+  expect(node("#login-hint").textContent).toContain("无法读取");
+});
+
+test("console failed hash-token persistence disarms legacy credentials before the next restore", async () => {
+  const calls: Array<{ path: string; options: RequestInit }> = [];
+  const { ui, stored, node, window } = harness("console", async (path, options) => {
+    calls.push({ path, options });
+    return Response.json(path.endsWith("/session") ? { operator: true, user: null } : baseResponse(path));
+  }, "#token=new-fixture");
+  stored.set("voxloom.console.token", "old-fixture");
+  window.localStorage.setItem = (key, value) => {
+    if (key === "voxloom.console.token") throw new Error("fixture token write failed");
+    return stored.set(key, value);
+  };
+  await ui.restoreSession();
+  expect(calls[0]?.options.headers).toHaveProperty("Authorization", "Bearer new-fixture");
+  expect(ui.state.operator).toBe(true);
+  expect(ui.state.token).toBe("new-fixture");
+  expect(node("#login-veil").hidden).toBe(true);
+  expect(stored.get("voxloom.console.auth-mode")).toBe("signed_out");
+  expect(stored.has("voxloom.console.token")).toBe(false);
+  expect(node("#toast").textContent).toContain("无法确认");
+  expect(node("#toast").textContent).not.toMatch(/new-fixture|old-fixture/);
+  window.location.hash = "";
+  calls.length = 0;
+  await ui.restoreSession();
+  expect(calls).toEqual([]);
+  expect(ui.state.user).toBeNull();
+  expect(ui.state.operator).toBe(false);
+  expect(node("#login-veil").hidden).toBe(false);
+});
+
+test("console visibility changes cannot refresh private data before operator session validation", async () => {
+  let finish!: (response: Response) => void;
+  const calls: string[] = [];
+  const { ui, node, document } = harness("console", async path => {
+    calls.push(path);
+    if (path.endsWith("/session")) return new Promise(resolve => { finish = resolve; });
+    return Response.json(baseResponse(path));
+  }, "#token=visibility-fixture");
+  const pending = ui.restoreSession();
+  expect(node("#shell").inert).toBe(true);
+  document.listeners.get("visibilitychange")();
+  const beforeSession = [...calls];
+  finish(Response.json({ operator: true, user: null }));
+  await pending;
+  expect(beforeSession).toEqual(["/api/admin/v1/session"]);
+  expect(calls).toContain("/api/admin/v1/agents");
+  expect(ui.state.operator).toBe(true);
+  expect(node("#shell").inert).toBe(false);
+});
+
+test("console failed logout clears UI immediately and warns about both network and local storage", async () => {
+  const calls: Array<{ path: string; options: RequestInit }> = [];
+  const { ui, stored, node, window } = harness("console", async (path, options) => {
+    calls.push({ path, options }); throw new Error("logout-fixture network failure");
+  });
+  Object.assign(ui.state, { user, operator: true, token: "logout-fixture", agents: [{ agentId: "private-fixture" }] });
+  stored.set("voxloom.console.auth-mode", "operator");
+  stored.set("voxloom.console.token", "logout-fixture");
+  node("#login-token").value = "logout-fixture";
+  node("#login-password").value = "password-fixture";
+  node("#content").innerHTML = "private fixture content";
+  window.localStorage.removeItem = () => { throw new Error("logout-fixture removal failure"); };
+  window.localStorage.setItem = () => { throw new Error("logout-fixture write failure"); };
+  const pending = ui.logout();
+  expect(ui.state.user).toBeNull();
+  expect(ui.state.operator).toBe(false);
+  expect(ui.state.token).toBe("");
+  expect(ui.state.agents).toEqual([]);
+  expect(node("#login-token").value).toBe("");
+  expect(node("#login-password").value).toBe("");
+  expect(node("#content").innerHTML).toBe("");
+  expect(node("#login-veil").hidden).toBe(false);
+  expect(node("#shell").inert).toBe(true);
+  await pending;
+  expect(calls.map(call => call.path)).toEqual(["/api/auth/v1/logout"]);
+  expect(calls[0]?.options.headers).toHaveProperty("x-voxloom-account-id", user.userId);
+  expect(calls[0]?.options.headers).not.toHaveProperty("Authorization");
+  expect(node("#login-hint").textContent).toContain("退出请求未确认");
+  expect(node("#login-hint").textContent).toContain("本机");
+  expect(node("#login-hint").textContent).not.toContain("logout-fixture");
+});
+
+test("console failed legacy-token recovery never claims the removed token is still available", async () => {
+  const calls: Array<{ path: string; options: RequestInit }> = [];
+  const { ui, stored, node, window } = harness("console", async (path, options) => {
+    calls.push({ path, options }); return Response.json({}, { status: 401 });
+  });
+  stored.set("voxloom.console.token", "removed-legacy-fixture");
+  window.localStorage.setItem = () => { throw new Error("fixture storage unavailable"); };
+  await ui.restoreSession();
+  expect(calls.map(call => call.path)).toEqual(["/api/admin/v1/session"]);
+  expect(calls[0]?.options.headers).not.toHaveProperty("Authorization");
+  expect(stored.has("voxloom.console.token")).toBe(false);
+  expect(stored.has("voxloom.console.auth-mode")).toBe(false);
+  expect(ui.state.authMode).toBe("login");
+  expect(node("#login-hint").textContent).toContain("无法恢复");
+  expect(node("#login-hint").textContent).not.toMatch(/无需重新粘贴|本机有保存/);
+  expect(node("#login-hint").textContent).not.toContain("removed-legacy-fixture");
+});
+
+test("console unknown saved mode stays cookie-first and remembers the verified personal session", async () => {
+  const calls: Array<{ path: string; options: RequestInit }> = [];
+  const { ui, stored, node } = harness("console", async (path, options) => {
+    calls.push({ path, options }); return Response.json(baseResponse(path));
+  });
+  stored.set("voxloom.console.auth-mode", "unknown-fixture");
+  stored.set("voxloom.console.token", "unknown-mode-fixture");
+  await ui.restoreSession();
+  expect(calls[0]?.path).toBe("/api/admin/v1/session");
+  expect(calls.every(call => call.options.credentials === "same-origin" && !(call.options.headers as any).Authorization)).toBe(true);
+  expect(ui.state.user).toEqual(user);
+  expect(ui.state.operator).toBe(false);
+  expect(node("#login-veil").hidden).toBe(true);
+  expect([...stored.entries()]).toEqual([["voxloom.console.auth-mode", "account"], ["voxloom.console.saved-login-epoch", savedLoginRecord(stored, "account")]]);
+});
+
+for (const mode of ["login", "operator"] as const) test(`console explicit ${mode} disarms storage before replacing credentials and arming the verified mode`, async () => {
+  const calls: Array<{ path: string; options: RequestInit }> = [];
+  const writes: Array<[string, string, string?]> = [];
+  const { ui, stored, node, window, form } = harness("console", async (path, options) => {
+    calls.push({ path, options });
+    return Response.json(path.includes("/auth/") ? { user } : path.endsWith("/session") && mode === "operator" ? { operator: true, user: null } : baseResponse(path));
+  });
+  stored.set("voxloom.console.auth-mode", "operator");
+  stored.set("voxloom.console.token", "former-fixture");
+  window.localStorage.setItem = (key, value) => { writes.push(["set", key, value]); return stored.set(key, value); };
+  window.localStorage.removeItem = key => { writes.push(["remove", key]); return stored.delete(key); };
+  ui.setAuthMode(mode);
+  node("#login-token").value = "manual-fixture";
+  node("#login-form").values = form("auth", { username: "alice", password: "password-fixture" }).values;
+  await node("#login-form").listeners.get("submit")({ preventDefault() {} });
+  expect(writes).toEqual([
+    ["set", "voxloom.console.auth-mode", "signed_out"],
+    ["set", "voxloom.console.saved-login-epoch", savedLoginRecord(stored, mode === "operator" ? "operator" : "account", mode === "operator" ? "manual-fixture" : "")],
+    mode === "operator" ? ["set", "voxloom.console.token", "manual-fixture"] : ["remove", "voxloom.console.token"],
+    ["set", "voxloom.console.auth-mode", mode === "operator" ? "operator" : "account"],
+  ]);
+  expect(calls[0]?.path).toBe(mode === "operator" ? "/api/admin/v1/session" : "/api/auth/v1/login");
+  for (const call of calls) {
+    if (mode === "operator") expect(call.options.headers).toHaveProperty("Authorization", "Bearer manual-fixture");
+    else expect(call.options.headers).not.toHaveProperty("Authorization");
+  }
+  expect(ui.state.operator).toBe(mode === "operator");
+  expect(ui.state.user).toEqual(mode === "operator" ? null : user);
+  expect(node("#login-veil").hidden).toBe(true);
+  expect(node("#login-token").value).toBe("");
+  expect(stored.get("voxloom.console.token")).toBe(mode === "operator" ? "manual-fixture" : undefined);
+});
+
+for (const mode of ["login", "operator"] as const) test(`console explicit ${mode} rejects the opposite session role before loading private data`, async () => {
+  const calls: string[] = [];
+  const { ui, stored, node, form } = harness("console", async path => {
+    calls.push(path);
+    return Response.json(path.endsWith("/session") && mode === "login" ? { operator: true, user: null } : baseResponse(path));
+  });
+  ui.setAuthMode(mode);
+  node("#login-token").value = "mismatched-manual-fixture";
+  node("#login-form").values = form("auth", { username: "alice", password: "password-fixture" }).values;
+  await node("#login-form").listeners.get("submit")({ preventDefault() {} });
+  expect(calls).toEqual(mode === "operator" ? ["/api/admin/v1/session"] : ["/api/auth/v1/login", "/api/admin/v1/session"]);
+  expect(ui.state.user).toBeNull();
+  expect(ui.state.operator).toBe(false);
+  expect(ui.state.token).toBe("");
+  expect(node("#shell").inert).toBe(true);
+  expect(node("#login-veil").hidden).toBe(false);
+  expect(node("#login-hint").textContent).toContain("登录身份发生变化");
+  expect(stored.size).toBe(0);
+});
+
+test("console a failed final mode write removes the new token and leaves auto-restore disarmed", async () => {
+  const { ui, stored, node, window } = harness("console", async path =>
+    Response.json(path.endsWith("/session") ? { operator: true, user: null } : baseResponse(path)), "#token=arm-failure-fixture");
+  const writes: Array<[string, string]> = [];
+  window.localStorage.setItem = (key, value) => {
+    writes.push([key, value]);
+    if (key === "voxloom.console.auth-mode" && value === "operator") throw new Error("fixture final mode write failed");
+    return stored.set(key, value);
+  };
+  await ui.restoreSession();
+  const record = savedLoginRecord(stored, "operator", "arm-failure-fixture");
+  expect(writes).toEqual([
+    ["voxloom.console.auth-mode", "signed_out"],
+    ["voxloom.console.saved-login-epoch", record],
+    ["voxloom.console.token", "arm-failure-fixture"],
+    ["voxloom.console.auth-mode", "operator"],
+  ]);
+  expect([...stored.entries()]).toEqual([["voxloom.console.auth-mode", "signed_out"], ["voxloom.console.saved-login-epoch", record]]);
+  expect(ui.state.operator).toBe(true);
+  expect(ui.state.token).toBe("arm-failure-fixture");
+  expect(node("#login-veil").hidden).toBe(true);
+  expect(node("#toast").textContent).toContain("无法确认");
+  expect(node("#toast").textContent).not.toContain("arm-failure-fixture");
+});
+
+test("console confirmed logout still warns when a local credential could not be removed", async () => {
+  const { ui, stored, node, window } = harness("console", async () => Response.json({}));
+  Object.assign(ui.state, { user, operator: false });
+  stored.set("voxloom.console.token", "retained-logout-fixture");
+  window.localStorage.removeItem = () => { throw new Error("fixture removal unavailable"); };
+  await ui.logout();
+  expect(ui.state.user).toBeNull();
+  expect(ui.state.operator).toBe(false);
+  expect(stored.get("voxloom.console.auth-mode")).toBe("signed_out");
+  expect(node("#login-hint").textContent).toContain("退出请求已完成");
+  expect(node("#login-hint").textContent).toContain("无法确认本机");
+  expect(node("#login-hint").textContent).not.toContain("retained-logout-fixture");
+});
+
+const logoutEpochKey = "voxloom.console.logout-epoch";
+const savedLoginEpochKey = "voxloom.console.saved-login-epoch";
+
+test("console cross-tab logout fences a pending restore before any private reads or rearming", async () => {
+  const calls: string[] = [];
+  let finish!: (response: Response) => void;
+  const a = harness("console", async path => {
+    calls.push(path);
+    return path.endsWith("/session") ? new Promise(resolve => { finish = resolve; }) : Response.json(baseResponse(path));
+  });
+  const b = harness("console", async () => Response.json({}));
+  a.window.localStorage = b.window.localStorage;
+  b.stored.set("voxloom.console.auth-mode", "operator");
+  b.stored.set("voxloom.console.token", "fenced-fixture");
+  Object.assign(b.ui.state, { operator: true, token: "fenced-fixture" });
+  const pending = a.ui.restoreSession();
+  await b.ui.logout();
+  const afterLogout = [...b.stored.entries()];
+  finish(Response.json({ operator: true, user: null }));
+  await pending;
+  expect(calls).toEqual(["/api/admin/v1/session"]);
+  expect([...b.stored.entries()]).toEqual(afterLogout);
+  expect(b.stored.get("voxloom.console.auth-mode")).toBe("signed_out");
+  expect(b.stored.has("voxloom.console.token")).toBe(false);
+  expect(b.stored.get(logoutEpochKey)).toBeTruthy();
+  expect(a.ui.state.user).toBeNull();
+  expect(a.ui.state.operator).toBe(false);
+  expect(a.node("#shell").inert).toBe(true);
+  calls.length = 0;
+  await a.ui.restoreSession();
+  expect(calls).toEqual([]);
+});
+
+test("console old restore cannot overwrite a post-logout login or clear a new form", async () => {
+  let finish!: (response: Response) => void;
+  const a = harness("console", async path => path.endsWith("/session") ? new Promise(resolve => { finish = resolve; }) : Response.json(baseResponse(path)), "#token=old-fence-fixture");
+  const b = harness("console", async path => Response.json(path.endsWith("/session") ? { operator: true, user: null } : baseResponse(path)));
+  a.window.localStorage = b.window.localStorage;
+  const pending = a.ui.restoreSession();
+  await b.ui.logout();
+  const epoch = b.stored.get(logoutEpochKey);
+  expect(a.window.listeners.get("storage")).toBeFunction();
+  a.window.listeners.get("storage")!({ key: logoutEpochKey, newValue: epoch, storageArea: a.window.localStorage });
+  a.ui.setAuthMode("register");
+  a.node("#login-password").value = "next-form-fixture";
+  b.window.location.hash = "#token=new-fence-fixture";
+  await b.ui.restoreSession();
+  const afterLogin = [...b.stored.entries()];
+  finish(Response.json({ operator: true, user: null }));
+  await pending;
+  expect([...b.stored.entries()]).toEqual(afterLogin);
+  expect(b.stored.get("voxloom.console.token")).toBe("new-fence-fixture");
+  expect(b.stored.get("voxloom.console.auth-mode")).toBe("operator");
+  expect(a.node("#login-password").value).toBe("next-form-fixture");
+  expect(a.ui.state.authMode).toBe("register");
+});
+
+test("console manual login also fences a session response after another tab logs out", async () => {
+  let finish!: (response: Response) => void;
+  const calls: string[] = [];
+  const a = harness("console", async path => {
+    calls.push(path);
+    return path.endsWith("/session") ? new Promise(resolve => { finish = resolve; }) : Response.json(baseResponse(path));
+  });
+  const b = harness("console", async () => Response.json({}));
+  a.window.localStorage = b.window.localStorage;
+  a.ui.setAuthMode("operator");
+  a.node("#login-token").value = "manual-fenced-fixture";
+  a.node("#login-form").values = a.form("auth").values;
+  const pending = a.node("#login-form").listeners.get("submit")({ preventDefault() {} });
+  await b.ui.logout();
+  finish(Response.json({ operator: true, user: null }));
+  await pending;
+  expect(calls).toEqual(["/api/admin/v1/session"]);
+  expect(a.ui.state.operator).toBe(false);
+  expect(b.stored.get("voxloom.console.auth-mode")).toBe("signed_out");
+  expect(b.stored.has("voxloom.console.token")).toBe(false);
+});
+
+test("console logout interleaved with credential writes cannot arm an old epoch for the next visit", async () => {
+  const calls: string[] = [];
+  const a = harness("console", async path => {
+    calls.push(path); return Response.json(path.endsWith("/session") ? { operator: true, user: null } : baseResponse(path));
+  }, "#token=interleave-fixture");
+  const b = harness("console", async () => Response.json({}));
+  a.window.localStorage = b.window.localStorage;
+  const write = b.window.localStorage.setItem;
+  let logout: Promise<void> | undefined;
+  b.window.localStorage.setItem = (key, value) => {
+    if (key === "voxloom.console.token" && !logout) logout = b.ui.logout();
+    return write(key, value);
+  };
+  await a.ui.restoreSession();
+  await logout;
+  expect(logout).toBeDefined();
+  expect(a.ui.state.operator).toBe(false);
+  a.window.location.hash = "";
+  calls.length = 0;
+  await a.ui.restoreSession();
+  expect(calls).toEqual([]);
+  expect(a.node("#shell").inert).toBe(true);
+});
+
+test("console a storage logout event clears only this tab, not another tab's newly saved token", async () => {
+  const a = harness("console");
+  const b = harness("console", async path => Response.json(path.endsWith("/session") ? { operator: true, user: null } : baseResponse(path)));
+  a.window.localStorage = b.window.localStorage;
+  await a.ui.restoreSession();
+  await b.ui.logout();
+  b.window.location.hash = "#token=other-tab-fixture";
+  await b.ui.restoreSession();
+  const snapshot = [...b.stored.entries()];
+  expect(a.window.listeners.get("storage")).toBeFunction();
+  a.window.listeners.get("storage")!({ key: logoutEpochKey, newValue: b.stored.get(logoutEpochKey), storageArea: a.window.localStorage });
+  expect(a.ui.state.user).toBeNull();
+  expect(a.node("#content").innerHTML).toBe("");
+  expect(a.node("#shell").inert).toBe(true);
+  expect([...b.stored.entries()]).toEqual(snapshot);
+});
+
+for (const action of ["restore", "hash", "login"] as const) test(`console ${action} fails closed when the logout epoch cannot be read`, async () => {
+  const calls: string[] = [];
+  const h = harness("console", async path => { calls.push(path); return Response.json(baseResponse(path)); }, action === "hash" ? "#token=epoch-read-fixture" : "");
+  h.window.localStorage.getItem = key => { if (key === logoutEpochKey) throw new Error("fixture epoch unavailable"); return h.stored.get(key) ?? null; };
+  h.node("#login-form").values = h.form("auth", { username: "alice", password: "password-fixture" }).values;
+  if (action === "login") await h.node("#login-form").listeners.get("submit")({ preventDefault() {} });
+  else await h.ui.restoreSession();
+  expect(calls).toEqual([]);
+  expect(h.ui.state.user).toBeNull();
+  expect(h.ui.state.operator).toBe(false);
+  expect(h.node("#login-hint").textContent).toContain("无法读取");
+});
+
+for (const failure of ["unreadable", "mismatch"] as const) test(`console saved login epoch ${failure} cannot restore a cookie or operator`, async () => {
+  const calls: string[] = [];
+  const h = harness("console", async path => { calls.push(path); return Response.json(baseResponse(path)); });
+  h.stored.set(logoutEpochKey, "current-epoch-fixture");
+  h.stored.set("voxloom.console.auth-mode", "operator");
+  h.stored.set("voxloom.console.token", "old-epoch-fixture");
+  h.stored.set(savedLoginEpochKey, "old-epoch-fixture");
+  if (failure === "unreadable") h.window.localStorage.getItem = key => { if (key === savedLoginEpochKey) throw new Error("fixture saved epoch unavailable"); return h.stored.get(key) ?? null; };
+  await h.ui.restoreSession();
+  expect(calls).toEqual([]);
+  expect(h.ui.state.operator).toBe(false);
+  expect(h.node("#login-veil").hidden).toBe(false);
+});
+
+for (const key of [logoutEpochKey, "voxloom.console.auth-mode"]) test(`console confirmed server logout with failed ${key} cleanup requires manual cleanup, not retry`, async () => {
+  const h = harness("console", async () => Response.json({}));
+  h.ui.state.user = user;
+  h.window.localStorage.setItem = (name, value) => { if (name === key) throw new Error("fixture write unavailable"); return h.stored.set(name, value); };
+  await h.ui.logout();
+  expect(h.node("#login-hint").textContent).toContain("无法确认本机");
+  expect(h.node("#login-hint").textContent).toContain("手动清理浏览器站点数据");
+  expect(h.node("#logout-retry").hidden).toBe(true);
+});
+
+test("console failed saved epoch write never arms credentials", async () => {
+  const h = harness("console", async path => Response.json(path.endsWith("/session") ? { operator: true, user: null } : baseResponse(path)), "#token=epoch-write-fixture");
+  h.window.localStorage.setItem = (key, value) => { if (key === savedLoginEpochKey) throw new Error("fixture write unavailable"); return h.stored.set(key, value); };
+  await h.ui.restoreSession();
+  expect(h.ui.state.operator).toBe(true);
+  expect(h.stored.get("voxloom.console.auth-mode")).toBe("signed_out");
+  expect(h.stored.has("voxloom.console.token")).toBe(false);
+  expect(h.node("#toast").textContent).toContain("无法确认");
+});
+
+test("console retry logout is a CSP-safe visible veil button bound to the failed account", async () => {
+  const buttons = await renderedAttributes(CONSOLE_HTML, "#login-veil #logout-retry");
+  expect(buttons).toHaveLength(1);
+  expect(buttons[0]).toMatchObject({ type: "button", hidden: "" });
+  expect(await renderedAttributes(CONSOLE_HTML, "#shell #logout-retry")).toEqual([]);
+  const calls: Array<{ path: string; options: RequestInit }> = [];
+  const h = harness("console", async (path, options) => {
+    calls.push({ path, options });
+    if (calls.length === 1) throw new Error("fixture offline");
+    return Response.json({});
+  });
+  h.ui.state.user = user;
+  await h.ui.logout();
+  expect(h.node("#shell").inert).toBe(true);
+  expect(h.node("#login-veil").hidden).toBe(false);
+  expect(h.node("#logout-retry").hidden).toBe(false);
+  expect(h.node("#logout-retry").disabled).toBe(false);
+  const writes: string[] = [];
+  const snapshot = [...h.stored.entries()];
+  h.window.localStorage.setItem = (key, value) => { writes.push(key); return h.stored.set(key, value); };
+  h.window.localStorage.removeItem = key => { writes.push(key); return h.stored.delete(key); };
+  await h.node("#logout-retry").listeners.get("click")();
+  expect(calls.map(call => call.path)).toEqual(["/api/auth/v1/logout", "/api/auth/v1/logout"]);
+  expect(calls[1]?.options.headers).toHaveProperty("x-voxloom-account-id", user.userId);
+  expect(calls[1]?.options.headers).not.toHaveProperty("Authorization");
+  expect(writes).toEqual([]);
+  expect([...h.stored.entries()]).toEqual(snapshot);
+  expect(h.node("#logout-retry").hidden).toBe(true);
+});
+
+test("console a new local login invalidates the old logout retry and its account target", async () => {
+  const calls: string[] = [];
+  const h = harness("console", async path => { calls.push(path); if (path.endsWith("/logout")) throw new Error("fixture offline"); return Response.json(baseResponse(path)); });
+  h.ui.state.user = user;
+  await h.ui.logout();
+  expect(h.node("#logout-retry").listeners.get("click")).toBeFunction();
+  h.node("#login-form").values = h.form("auth", { username: "alice", password: "password-fixture" }).values;
+  await h.node("#login-form").listeners.get("submit")({ preventDefault() {} });
+  const snapshot = [...h.stored.entries()];
+  calls.length = 0;
+  await h.node("#logout-retry").listeners.get("click")();
+  expect(calls).toEqual([]);
+  expect([...h.stored.entries()]).toEqual(snapshot);
+  expect(h.ui.state.user).toEqual(user);
+  expect(h.node("#logout-retry").hidden).toBe(true);
+});
+
+test("console retry carries the original account guard when a different Cookie account has appeared", async () => {
+  let attempts = 0;
+  let cookieUser = "alice";
+  const h = harness("console", async (_path, options) => {
+    if (++attempts === 1) throw new Error("fixture offline");
+    if ((options.headers as any)["x-voxloom-account-id"] !== cookieUser) return Response.json({ code: "account_changed" }, { status: 409 });
+    cookieUser = "";
+    return Response.json({});
+  });
+  h.ui.state.user = user;
+  await h.ui.logout();
+  cookieUser = "bob";
+  expect(h.node("#logout-retry").listeners.get("click")).toBeFunction();
+  await h.node("#logout-retry").listeners.get("click")();
+  expect(cookieUser).toBe("bob");
+  expect(h.node("#logout-retry").hidden).toBe(true);
+  expect(h.node("#login-hint").textContent).toContain("帐号");
+});
+
+test("console unknown operator Cookie identity requires manual cleanup with no automatic retry or storage writes", async () => {
+  const calls: string[] = [];
+  const h = harness("console", async path => { calls.push(path); throw new Error("fixture offline"); });
+  Object.assign(h.ui.state, { operator: true, token: "unknown-account-fixture" });
+  h.stored.set("voxloom.console.token", "unknown-account-fixture");
+  await h.ui.logout();
+  expect(h.ui.state.operator).toBe(false);
+  expect(h.ui.state.token).toBe("");
+  expect(h.stored.has("voxloom.console.token")).toBe(false);
+  expect(h.node("#logout-retry").hidden).toBe(true);
+  expect(h.node("#login-hint").textContent).toContain("服务器退出未确认");
+  expect(h.node("#login-hint").textContent).toContain("手动清理本站浏览数据");
+  const writes: string[] = [];
+  const snapshot = [...h.stored.entries()];
+  h.window.localStorage.setItem = (key, value) => { writes.push(key); return h.stored.set(key, value); };
+  h.window.localStorage.removeItem = key => { writes.push(key); return h.stored.delete(key); };
+  await h.node("#logout-retry").listeners.get("click")();
+  expect(calls).toEqual(["/api/auth/v1/logout"]);
+  expect(writes).toEqual([]);
+  expect([...h.stored.entries()]).toEqual(snapshot);
+});
+
+test("console newer cross-tab logout invalidates a previously visible retry without touching newer storage", async () => {
+  const calls: string[] = [];
+  const a = harness("console", async path => { calls.push(path); throw new Error("fixture offline"); });
+  const b = harness("console", async () => Response.json({}));
+  a.window.localStorage = b.window.localStorage;
+  a.ui.state.user = user;
+  await a.ui.logout();
+  expect(a.node("#logout-retry").listeners.get("click")).toBeFunction();
+  await b.ui.logout();
+  const snapshot = [...b.stored.entries()];
+  a.window.listeners.get("storage")!({ key: logoutEpochKey, newValue: b.stored.get(logoutEpochKey), storageArea: a.window.localStorage });
+  calls.length = 0;
+  await a.node("#logout-retry").listeners.get("click")();
+  expect(calls).toEqual([]);
+  expect([...b.stored.entries()]).toEqual(snapshot);
+  expect(a.node("#logout-retry").hidden).toBe(true);
+});
+
+test("console recorded login restores only with its matching epoch mode and token", async () => {
+  const calls: Array<{ path: string; options: RequestInit }> = [];
+  const h = harness("console", async (path, options) => { calls.push({ path, options }); return Response.json(path.endsWith("/session") ? { operator: true, user: null } : baseResponse(path)); });
+  await h.ui.logout();
+  h.window.location.hash = "#token=bound-fixture";
+  await h.ui.restoreSession();
+  savedLoginRecord(h.stored, "operator", "bound-fixture");
+  h.window.location.hash = "";
+  calls.length = 0;
+  await h.ui.restoreSession();
+  expect(calls[0]?.options.headers).toHaveProperty("Authorization", "Bearer bound-fixture");
+  expect(h.ui.state.operator).toBe(true);
+  h.stored.set("voxloom.console.token", "torn-fixture");
+  calls.length = 0;
+  await h.ui.restoreSession();
+  expect(calls).toEqual([]);
+  expect(h.ui.state.operator).toBe(false);
+});
+
+test("console delayed logout storage event cannot cancel a newer explicit login bound to current epoch", async () => {
+  const h = harness("console", async path => Response.json(path.endsWith("/session") ? { operator: true, user: null } : baseResponse(path)));
+  await h.ui.logout();
+  h.window.location.hash = "#token=newer-event-fixture";
+  await h.ui.restoreSession();
+  const snapshot = [...h.stored.entries()];
+  h.window.listeners.get("storage")!({ key: logoutEpochKey, newValue: "obsolete-event-fixture", storageArea: h.window.localStorage });
+  expect(h.ui.state.operator).toBe(true);
+  expect(h.node("#shell").inert).toBe(false);
+  expect([...h.stored.entries()]).toEqual(snapshot);
+});
+
+test("console explicit hash bypasses unreadable preferences but never bypasses the logout fence", async () => {
+  const h = harness("console", async path => Response.json(path.endsWith("/session") ? { operator: true, user: null } : baseResponse(path)), "#token=hash-priority-fixture");
+  h.window.localStorage.getItem = key => { if (key === "voxloom.console.auth-mode") throw new Error("fixture preference unavailable"); return h.stored.get(key) ?? null; };
+  await h.ui.restoreSession();
+  expect(h.ui.state.operator).toBe(true);
+  expect(h.ui.state.token).toBe("hash-priority-fixture");
+});
+
+for (const status of [200, 401]) test(`console logout while base data is pending blocks ${status} from saving or clearing newer credentials`, async () => {
+  let finish!: (response: Response) => void;
+  let reached!: () => void;
+  const waiting = new Promise<void>(resolve => { reached = resolve; });
+  const a = harness("console", async path => {
+    if (path.endsWith("/agents")) { reached(); return new Promise(resolve => { finish = resolve; }); }
+    return Response.json(path.endsWith("/session") ? { operator: true, user: null } : baseResponse(path));
+  }, "#token=old-base-fixture");
+  const b = harness("console", async path => Response.json(path.endsWith("/session") ? { operator: true, user: null } : baseResponse(path)));
+  a.window.localStorage = b.window.localStorage;
+  const pending = a.ui.restoreSession();
+  await waiting;
+  await b.ui.logout();
+  b.window.location.hash = "#token=new-base-fixture";
+  await b.ui.restoreSession();
+  const snapshot = [...b.stored.entries()];
+  finish(Response.json([], { status }));
+  await pending;
+  expect([...b.stored.entries()]).toEqual(snapshot);
+  expect(a.ui.state.user).toBeNull();
+  expect(a.ui.state.operator).toBe(false);
+  expect(a.node("#shell").inert).toBe(true);
+});
+
+test("console retry becomes invalid when another tab logs in even before storage events arrive", async () => {
+  const calls: string[] = [];
+  const a = harness("console", async path => { calls.push(path); throw new Error("fixture offline"); });
+  const b = harness("console", async path => Response.json(path.endsWith("/session") ? { operator: true, user: null } : baseResponse(path)));
+  a.window.localStorage = b.window.localStorage;
+  a.ui.state.user = user;
+  await a.ui.logout();
+  b.window.location.hash = "#token=retry-new-login-fixture";
+  await b.ui.restoreSession();
+  const snapshot = [...b.stored.entries()];
+  calls.length = 0;
+  await a.node("#logout-retry").listeners.get("click")();
+  expect(calls).toEqual([]);
+  expect([...b.stored.entries()]).toEqual(snapshot);
+  expect(a.node("#logout-retry").hidden).toBe(true);
+});
+
+test("console an in-flight retry cannot reopen the retry entry or wipe the next login form", async () => {
+  let finish!: (response: Response) => void;
+  let attempts = 0;
+  const h = harness("console", async path => {
+    if (!path.endsWith("/logout")) return Response.json(baseResponse(path));
+    if (++attempts === 1) throw new Error("fixture offline");
+    return new Promise(resolve => { finish = resolve; });
+  });
+  h.ui.state.user = user;
+  await h.ui.logout();
+  const pending = h.node("#logout-retry").listeners.get("click")();
+  expect(h.node("#logout-retry").disabled).toBe(true);
+  await h.node("#logout-retry").listeners.get("click")();
+  expect(attempts).toBe(2);
+  h.ui.clearSession();
+  h.ui.setAuthMode("register");
+  h.node("#login-password").value = "new-login-form-fixture";
+  h.node("#login-submit").disabled = true;
+  finish(Response.json({ message: "fixture unavailable" }, { status: 503 }));
+  await pending;
+  expect(h.node("#login-password").value).toBe("new-login-form-fixture");
+  expect(h.node("#login-submit").disabled).toBe(true);
+  expect(h.node("#logout-retry").hidden).toBe(true);
+});
+
+test("console confirmed server logout never repairs a failed epoch write through the retry handler", async () => {
+  const calls: string[] = [];
+  const h = harness("console", async path => { calls.push(path); return Response.json({}); });
+  const write = h.window.localStorage.setItem;
+  h.window.localStorage.setItem = (key, value) => { if (key === logoutEpochKey) throw new Error("fixture unavailable"); return write(key, value); };
+  h.ui.state.user = user;
+  await h.ui.logout();
+  const writes: string[] = [];
+  const snapshot = [...h.stored.entries()];
+  h.window.localStorage.setItem = (key, value) => { writes.push(key); return write(key, value); };
+  h.window.localStorage.removeItem = key => { writes.push(key); return h.stored.delete(key); };
+  await h.node("#logout-retry").listeners.get("click")();
+  expect(calls).toEqual(["/api/auth/v1/logout"]);
+  expect(writes).toEqual([]);
+  expect([...h.stored.entries()]).toEqual(snapshot);
+  expect(h.stored.has(logoutEpochKey)).toBe(false);
+  expect(h.stored.has("voxloom.console.token")).toBe(false);
+  expect(h.node("#login-hint").textContent).toContain("无法确认本机");
+  expect(h.node("#login-hint").textContent).toContain("手动清理浏览器站点数据");
+  expect(h.node("#logout-retry").hidden).toBe(true);
+});
+
+test("console retry fails closed while its local logout context cannot be read", async () => {
+  const calls: string[] = [];
+  const h = harness("console", async path => { calls.push(path); throw new Error("fixture offline"); });
+  h.ui.state.user = user;
+  await h.ui.logout();
+  expect(h.node("#logout-retry").hidden).toBe(false);
+  h.window.localStorage.getItem = () => { throw new Error("fixture storage unreadable"); };
+  h.stored.set(logoutEpochKey, "new-unreadable-epoch-fixture");
+  h.stored.set("voxloom.console.auth-mode", "operator");
+  h.stored.set("voxloom.console.token", "new-unreadable-token-fixture");
+  const snapshot = [...h.stored.entries()];
+  calls.length = 0;
+  await h.node("#logout-retry").listeners.get("click")();
+  expect([...h.stored.entries()]).toEqual(snapshot);
+  expect(calls).toEqual([]);
+  expect(h.node("#login-hint").textContent).toContain("无法读取本机");
+});
+
+test("console clearing the account generation immediately hides the obsolete logout retry", async () => {
+  const h = harness("console", async () => { throw new Error("fixture offline"); });
+  h.ui.state.user = user;
+  await h.ui.logout();
+  expect(h.node("#logout-retry").hidden).toBe(false);
+  h.ui.clearSession();
+  h.ui.state.user = { userId: "bob" };
+  expect(h.node("#logout-retry").hidden).toBe(true);
+});
+
+test("console a logout already observed by the session fence is not replayed onto a newly edited form", async () => {
+  let finish!: (response: Response) => void;
+  const a = harness("console", async path => path.endsWith("/session") ? new Promise(resolve => { finish = resolve; }) : Response.json(baseResponse(path)), "#token=event-fence-fixture");
+  const b = harness("console", async () => Response.json({}));
+  a.window.localStorage = b.window.localStorage;
+  const pending = a.ui.restoreSession();
+  await b.ui.logout();
+  finish(Response.json({ operator: true, user: null }));
+  await pending;
+  a.ui.setAuthMode("register");
+  a.node("#login-password").value = "edited-after-fence-fixture";
+  a.window.listeners.get("storage")!({ key: logoutEpochKey, newValue: b.stored.get(logoutEpochKey), storageArea: a.window.localStorage });
+  expect(a.node("#login-password").value).toBe("edited-after-fence-fixture");
+  expect(a.ui.state.authMode).toBe("register");
+});
+
+test("console a real personal network retry never rewrites its persisted logout epoch", async () => {
+  let epochWrites = 0;
+  const calls: RequestInit[] = [];
+  const h = harness("console", async (_path, options) => { calls.push(options); throw new Error("fixture offline"); });
+  h.ui.state.user = user;
+  const write = h.window.localStorage.setItem;
+  h.window.localStorage.setItem = (key, value) => { if (key === logoutEpochKey) epochWrites++; return write(key, value); };
+  await h.ui.logout();
+  expect(h.node("#logout-retry").hidden).toBe(false);
+  await h.node("#logout-retry").listeners.get("click")();
+  expect(calls).toHaveLength(2);
+  expect(calls[1]?.headers).toHaveProperty("x-voxloom-account-id", user.userId);
+  expect(epochWrites).toBe(1);
+});
+
+for (const change of ["login", "logout"] as const) test(`console retry never mutates shared storage when another tab's ${change} interleaves after its precheck`, async () => {
+  const calls: Array<{ path: string; options: RequestInit }> = [];
+  const h = harness("console", async (path, options) => {
+    calls.push({ path, options });
+    if (calls.length === 1) throw new Error("fixture offline");
+    return Response.json({ code: "account_changed" }, { status: 409 });
+  });
+  h.ui.state.user = user;
+  await h.ui.logout();
+  expect(h.node("#logout-retry").hidden).toBe(false);
+  const writes: string[] = [];
+  h.window.localStorage.setItem = (key, value) => { writes.push(key); return h.stored.set(key, value); };
+  h.window.localStorage.removeItem = key => { writes.push(key); return h.stored.delete(key); };
+  const read = h.window.localStorage.getItem;
+  let switched = false;
+  let newerSnapshot: Array<[string, string]> = [];
+  h.window.localStorage.getItem = key => {
+    const original = read(key);
+    if (!switched && key === "voxloom.console.auth-mode") {
+      switched = true;
+      if (change === "logout") h.stored.set(logoutEpochKey, "new-logout-epoch-fixture");
+      h.stored.set("voxloom.console.auth-mode", "operator");
+      h.stored.set("voxloom.console.token", "new-precheck-token-fixture");
+      h.stored.set(savedLoginEpochKey, JSON.stringify({ epoch: h.stored.get(logoutEpochKey), mode: "operator", tokenHash: new Bun.CryptoHasher("sha256").update("new-precheck-token-fixture").digest("hex"), id: "new-login-record-fixture" }));
+      newerSnapshot = [...h.stored.entries()];
+    }
+    return original;
+  };
+  await h.node("#logout-retry").listeners.get("click")();
+  expect(switched).toBe(true);
+  expect(writes).toEqual([]);
+  expect([...h.stored.entries()]).toEqual(newerSnapshot);
+  expect(calls.length).toBeLessThanOrEqual(2);
+  for (const call of calls.slice(1)) {
+    expect(call.path).toBe("/api/auth/v1/logout");
+    expect(call.options.headers).toHaveProperty("x-voxloom-account-id", user.userId);
+    expect(call.options.headers).not.toHaveProperty("Authorization");
+  }
+  expect(h.node("#logout-retry").hidden).toBe(true);
+  const attempts = calls.length;
+  await h.node("#logout-retry").listeners.get("click")();
+  expect(calls).toHaveLength(attempts);
+  expect(writes).toEqual([]);
+  expect([...h.stored.entries()]).toEqual(newerSnapshot);
+});
+
+test("console successful personal retry preserves the original storage failure warning without repairing storage", async () => {
+  const calls: string[] = [];
+  const h = harness("console", async path => {
+    calls.push(path);
+    if (calls.length === 1) throw new Error("fixture offline");
+    return Response.json({});
+  });
+  h.ui.state.user = user;
+  h.stored.set("voxloom.console.token", "uncleared-retry-fixture");
+  h.window.localStorage.removeItem = () => { throw new Error("fixture remove failed"); };
+  await h.ui.logout();
+  expect(h.node("#logout-retry").hidden).toBe(false);
+  const snapshot = [...h.stored.entries()];
+  const writes: string[] = [];
+  h.window.localStorage.setItem = (key, value) => { writes.push(key); return h.stored.set(key, value); };
+  h.window.localStorage.removeItem = key => { writes.push(key); return h.stored.delete(key); };
+  await h.node("#logout-retry").listeners.get("click")();
+  expect(calls).toEqual(["/api/auth/v1/logout", "/api/auth/v1/logout"]);
+  expect(writes).toEqual([]);
+  expect([...h.stored.entries()]).toEqual(snapshot);
+  expect(h.node("#login-hint").textContent).toContain("退出请求已完成");
+  expect(h.node("#login-hint").textContent).toContain("无法确认本机");
+  expect(h.node("#login-hint").textContent).toContain("手动清理浏览器站点数据");
+  expect(h.node("#login-hint").textContent).not.toContain("uncleared-retry-fixture");
+  expect(h.node("#logout-retry").hidden).toBe(true);
+});
+
+for (const [label, token] of [
+  ["ASCII", "abc"],
+  ["55-byte padding boundary", "a".repeat(55)],
+  ["56-byte standard vector", "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"],
+  ["63-byte boundary", "a".repeat(63)],
+  ["64-byte block", "a".repeat(64)],
+  ["65-byte boundary", "a".repeat(65)],
+  ["multiple blocks", "fixture-".repeat(128)],
+  ["Unicode UTF-8", "操作者-fixture-\u{1d11e}-e\u0301"],
+] as const) test(`console without SubtleCrypto remembers and reopens an operator with a Bun-compatible ${label} fingerprint`, async () => {
+  const response: FetchStub = async path => Response.json(path.endsWith("/session") ? { operator: true, user: null } : baseResponse(path));
+  const h = harness("console", response, "", { crypto: {} });
+  Object.assign(h.window.location, { protocol: "http:", hostname: "192.0.2.1", port: "47821", href: "http://192.0.2.1:47821/" });
+  h.ui.setAuthMode("operator");
+  h.node("#login-token").value = token;
+  h.node("#login-form").values = h.form("auth").values;
+  await h.node("#login-form").listeners.get("submit")({ preventDefault() {} });
+  expect(h.ui.state.operator).toBe(true);
+  expect(h.stored.get("voxloom.console.auth-mode")).toBe("operator");
+  expect(JSON.parse(h.stored.get(savedLoginEpochKey)!)).toEqual({ epoch: "", mode: "operator", tokenHash: new Bun.CryptoHasher("sha256").update(token).digest("hex"), id: expect.any(String) });
+  expect(h.node("#toast").textContent).toBe("");
+  expect(h.node("#login-token").value).toBe("");
+
+  const calls: Array<{ path: string; options: RequestInit }> = [];
+  const reopened = harness("console", async (path, options) => { calls.push({ path, options }); return response(path, options); }, "", { crypto: {} });
+  reopened.window.localStorage = h.window.localStorage;
+  await reopened.ui.restoreSession();
+  expect(calls[0]?.path).toBe("/api/admin/v1/session");
+  expect(calls[0]?.options.headers).toHaveProperty("Authorization", "Bearer " + token);
+  expect(reopened.ui.state.operator).toBe(true);
+  expect(reopened.ui.state.token).toBe(token);
+  expect(reopened.node("#login-veil").hidden).toBe(true);
+  expect(reopened.node("#toast").textContent).toBe("");
+});
+
+test("console fingerprint persistence also works when crypto is entirely absent", async () => {
+  const h = harness("console", async path => Response.json(path.endsWith("/session") ? { operator: true, user: null } : baseResponse(path)), "#token=no-crypto-fixture", {});
+  await h.ui.restoreSession();
+  expect(h.stored.get("voxloom.console.auth-mode")).toBe("operator");
+  savedLoginRecord(h.stored, "operator", "no-crypto-fixture");
+  expect(h.node("#toast").textContent).toBe("");
+});
+
+test("console without SubtleCrypto still rejects a torn saved record before any request", async () => {
+  const h = harness("console", async path => Response.json(path.endsWith("/session") ? { operator: true, user: null } : baseResponse(path)), "#token=intact-hash-fixture");
+  await h.ui.restoreSession();
+  savedLoginRecord(h.stored, "operator", "intact-hash-fixture");
+  h.stored.set("voxloom.console.token", "torn-hash-fixture");
+  const calls: string[] = [];
+  const reopened = harness("console", async path => { calls.push(path); return Response.json(baseResponse(path)); }, "", { crypto: {} });
+  reopened.window.localStorage = h.window.localStorage;
+  await reopened.ui.restoreSession();
+  expect(calls).toEqual([]);
+  expect(reopened.ui.state.operator).toBe(false);
+  expect(reopened.ui.state.user).toBeNull();
+  expect(reopened.node("#login-veil").hidden).toBe(false);
+});
+
+test("console without SubtleCrypto keeps the existing empty fingerprint sentinel for personal mode", async () => {
+  const h = harness("console", undefined, "", { crypto: {} });
+  await h.ui.restoreSession();
+  savedLoginRecord(h.stored, "account");
+  expect(h.stored.has("voxloom.console.token")).toBe(false);
+  expect(h.ui.state.user).toEqual(user);
+  expect(h.node("#toast").textContent).toBe("");
+});
+
+for (const nextMode of ["login", "operator"] as const) for (const status of [200, 401]) test(`console late operator restore ${status} cannot override a same-epoch explicit ${nextMode}`, async () => {
+  let personal = false;
+  const b = harness("console", async path => Response.json(path.endsWith("/session") && !personal ? { operator: true, user: null } : baseResponse(path)), "#token=initial-epoch-fixture");
+  await b.ui.restoreSession();
+  b.window.location.hash = "";
+  const originalEpoch = b.stored.get(logoutEpochKey);
+  const calls: string[] = [];
+  let finish!: (response: Response) => void;
+  let started!: () => void;
+  const requested = new Promise<void>(resolve => { started = resolve; });
+  const a = harness("console", async path => {
+    calls.push(path);
+    if (path.endsWith("/session")) { started(); return new Promise(resolve => { finish = resolve; }); }
+    return Response.json(baseResponse(path));
+  });
+  a.window.localStorage = b.window.localStorage;
+  const pending = a.ui.restoreSession();
+  await requested;
+  personal = nextMode === "login";
+  b.ui.setAuthMode(nextMode);
+  b.node("#login-token").value = "new-same-epoch-fixture";
+  b.node("#login-form").values = b.form("auth", { username: "alice", password: "password-fixture" }).values;
+  await b.node("#login-form").listeners.get("submit")({ preventDefault() {} });
+  expect(b.ui.state.operator).toBe(!personal);
+  expect(b.stored.get(logoutEpochKey)).toBe(originalEpoch);
+  const snapshot = [...b.stored.entries()];
+  finish(Response.json({ operator: true, user: null }, { status }));
+  await pending;
+  expect(calls).toEqual(["/api/admin/v1/session"]);
+  expect([...b.stored.entries()]).toEqual(snapshot);
+  expect(a.ui.state.user).toBeNull();
+  expect(a.ui.state.operator).toBe(false);
+  expect(a.ui.state.token).toBe("");
+  expect(a.node("#shell").inert).toBe(true);
+  expect(b.ui.state.user).toEqual(personal ? user : null);
+  expect(b.stored.get("voxloom.console.auth-mode")).toBe(personal ? "account" : "operator");
+  expect(b.stored.get("voxloom.console.token")).toBe(personal ? undefined : "new-same-epoch-fixture");
+});
+
+for (const mode of ["account", "operator"] as const) test(`console verified ${mode} auto-restore performs zero shared writes and preserves other tabs' records`, async () => {
+  const response: FetchStub = async path => Response.json(path.endsWith("/session") && mode === "operator" ? { operator: true, user: null } : baseResponse(path));
+  const a = harness("console", response, mode === "operator" ? "#token=stable-record-fixture" : "");
+  await a.ui.restoreSession();
+  const snapshot = [...a.stored.entries()];
+  const writes: string[] = [];
+  a.window.localStorage.setItem = (key, value) => { writes.push(key); return a.stored.set(key, value); };
+  a.window.localStorage.removeItem = key => { writes.push(key); return a.stored.delete(key); };
+  const b = harness("console", response);
+  b.window.localStorage = a.window.localStorage;
+  await b.ui.restoreSession();
+  expect(b.ui.state.operator).toBe(mode === "operator");
+  expect(b.ui.state.user).toEqual(mode === "operator" ? null : user);
+  expect(writes).toEqual([]);
+  expect([...a.stored.entries()]).toEqual(snapshot);
+  await expect(a.ui.api("/session")).resolves.toMatchObject({ operator: mode === "operator" });
+  expect(a.node("#login-veil").hidden).toBe(true);
+});
+
+for (const status of [200, 401]) test(`console late private ${status} after a same-epoch login clears only the former tab`, async () => {
+  let deferAgents = false;
+  let finish!: (response: Response) => void;
+  const a = harness("console", async path => {
+    if (deferAgents && path.endsWith("/agents")) return new Promise(resolve => { finish = resolve; });
+    return Response.json(path.endsWith("/session") ? { operator: true, user: null } : baseResponse(path));
+  }, "#token=former-private-fixture");
+  await a.ui.restoreSession();
+  deferAgents = true;
+  const pending = a.ui.api("/agents");
+  const b = harness("console", async path => Response.json(path.endsWith("/session") ? { operator: true, user: null } : baseResponse(path)));
+  b.window.localStorage = a.window.localStorage;
+  b.ui.setAuthMode("operator");
+  b.node("#login-token").value = "next-private-fixture";
+  b.node("#login-form").values = b.form("auth").values;
+  await b.node("#login-form").listeners.get("submit")({ preventDefault() {} });
+  const snapshot = [...a.stored.entries()];
+  finish(Response.json([{ agentId: "former-agent-fixture" }], { status }));
+  await expect(pending).rejects.toHaveProperty("name", "AbortError");
+  expect([...a.stored.entries()]).toEqual(snapshot);
+  expect(a.ui.state.operator).toBe(false);
+  expect(a.ui.state.agents).toEqual([]);
+  expect(a.node("#content").innerHTML).toBe("");
+  expect(b.ui.state.token).toBe("next-private-fixture");
+});
+
+test("console legacy cookie migration cannot overwrite a same-epoch explicit login", async () => {
+  let finish!: (response: Response) => void;
+  const calls: string[] = [];
+  const a = harness("console", async path => {
+    calls.push(path);
+    return path.endsWith("/session") ? new Promise(resolve => { finish = resolve; }) : Response.json(baseResponse(path));
+  });
+  const b = harness("console", async path => Response.json(path.endsWith("/session") ? { operator: true, user: null } : baseResponse(path)));
+  a.window.localStorage = b.window.localStorage;
+  const pending = a.ui.restoreSession();
+  b.ui.setAuthMode("operator");
+  b.node("#login-token").value = "explicit-over-legacy-fixture";
+  b.node("#login-form").values = b.form("auth").values;
+  await b.node("#login-form").listeners.get("submit")({ preventDefault() {} });
+  const snapshot = [...b.stored.entries()];
+  finish(Response.json(baseResponse("/session")));
+  await pending;
+  expect(calls).toEqual(["/api/admin/v1/session"]);
+  expect([...b.stored.entries()]).toEqual(snapshot);
+  expect(a.ui.state.user).toBeNull();
+  expect(a.ui.state.operator).toBe(false);
+});
+
+test("console a failed record write cannot adopt or clear another login's record", async () => {
+  const h = harness("console", async path => Response.json(path.endsWith("/session") ? { operator: true, user: null } : baseResponse(path)), "#token=failed-owner-fixture");
+  const nextRecord = JSON.stringify({ epoch: "", mode: "operator", tokenHash: new Bun.CryptoHasher("sha256").update("other-record-fixture").digest("hex"), id: "other-owner-fixture" });
+  h.window.localStorage.setItem = (key, value) => {
+    if (key === savedLoginEpochKey) {
+      h.stored.set(savedLoginEpochKey, nextRecord);
+      h.stored.set("voxloom.console.auth-mode", "operator");
+      h.stored.set("voxloom.console.token", "other-record-fixture");
+      throw new Error("fixture save failed");
+    }
+    return h.stored.set(key, value);
+  };
+  await h.ui.restoreSession();
+  expect(h.ui.state.operator).toBe(false);
+  expect(h.ui.state.token).toBe("");
+  expect(h.node("#shell").inert).toBe(true);
+  expect(h.stored.get(savedLoginEpochKey)).toBe(nextRecord);
+  expect(h.stored.get("voxloom.console.token")).toBe("other-record-fixture");
+  expect(h.stored.get("voxloom.console.auth-mode")).toBe("operator");
+});
+
 test("console explicit hash bearer enables platform navigation only after session", async () => {
   const calls: Array<{ path: string; options: RequestInit }> = [];
-  const { ui, node } = harness("console", async (path, options) => { calls.push({ path, options }); return Response.json(path.endsWith("/session") ? { operator: true, user: null } : baseResponse(path)); }, "#token=explicit-root");
-  expect(ui.restoreSession).toBeFunction(); await ui.restoreSession();
+  let finish!: (response: Response) => void;
+  const { ui, node, document } = harness("console", async (path, options) => {
+    calls.push({ path, options });
+    return path.endsWith("/session") ? new Promise(resolve => { finish = resolve; }) : Response.json(baseResponse(path));
+  }, "#token=explicit-root");
+  const pending = ui.restoreSession();
+  expect(node("#shell").inert).toBe(true);
+  expect(node("#login-veil").hidden).toBe(false);
+  expect(node('[data-view="accounts"]').hidden).toBe(true);
+  expect(node('[data-view="provisions"]').hidden).toBe(true);
+  expect(node("#content").innerHTML).toBe("");
+  document.listeners.get("visibilitychange")();
+  expect(calls.map(call => call.path)).toEqual(["/api/admin/v1/session"]);
   expect(calls[0]?.options.headers).toHaveProperty("Authorization", "Bearer explicit-root");
+  finish(Response.json({ operator: true, user: null }));
+  await pending;
+  expect(calls.some(call => call.path.endsWith("/agents"))).toBe(true);
+  expect(node("#shell").inert).toBe(false);
   expect(node('[data-view="accounts"]').hidden).toBe(false);
+  expect(node('[data-view="provisions"]').hidden).toBe(false);
 });
 
 test("account QCA setup guidance points to its own integration settings", () => {

@@ -77,6 +77,31 @@ test("47821 supports account login and full console sessions instead of requirin
   expect((await f.call(f.alice, "/users")).status).toBe(403);
 });
 
+test("explicit invalid operator Bearer never falls back to a personal cookie", async () => {
+  const f = await fixture();
+  const invalid = await fetch(f.parent.origin + "/api/admin/v1/session", {
+    headers: {
+      cookie: `voxloom_session=${f.alice.sessionToken}`,
+      authorization: "Bearer invalid-operator-token",
+    },
+  });
+  expect(invalid.status).toBe(401);
+  expect(await invalid.json()).toMatchObject({ code: "unauthorized" });
+
+  const personal = await f.call(f.alice, "/session");
+  expect(personal.status).toBe(200);
+  expect(await personal.json()).toMatchObject({ user: f.alice.user, operator: false });
+
+  const operator = await fetch(f.parent.origin + "/api/admin/v1/session", {
+    headers: {
+      cookie: `voxloom_session=${f.alice.sessionToken}`,
+      authorization: `Bearer ${f.parent.token}`,
+    },
+  });
+  expect(operator.status).toBe(200);
+  expect(await operator.json()).toMatchObject({ operator: true, user: null });
+});
+
 test("a provider form opened as Alice never submits its key into a later Bob login", async () => {
   const f = await fixture();
   let cookie = `voxloom_session=${f.alice.sessionToken}`;

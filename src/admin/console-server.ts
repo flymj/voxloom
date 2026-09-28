@@ -532,6 +532,9 @@ async function handleRequest(
     return jsonResponse(404, { code: "not_found", message: "Not found." });
   }
   if (!authorized(request, token)) {
+    if (request.headers.has("authorization")) {
+      return jsonResponse(401, { code: "unauthorized", message: "Console authorization is required." });
+    }
     if (accounts.auth !== null && accounts.workers !== null) {
       return await proxyAccountRequest(request, { auth: accounts.auth, workers: accounts.workers, kind: "console" });
     }

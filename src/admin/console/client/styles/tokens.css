@@ -1,0 +1,11 @@
+:root {
+  --console-background: #f3f6f8;
+  --console-surface: #fff;
+  --console-ink: #223140;
+  --console-muted: #657788;
+  --console-line: #d9e2e8;
+  --console-accent: #166f75;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color: var(--console-ink);
+  background: var(--console-background);
+}
