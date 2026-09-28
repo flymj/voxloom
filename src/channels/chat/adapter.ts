@@ -4,6 +4,7 @@ import { z } from "zod";
 import { AccountHttpError, accountFailure, accountJson, readAccountJson } from "../../accounts/http.ts";
 import { isGuestUserId, runtimeConversationId, type WorkerChatOutput } from "../../chat/model.ts";
 import { chatRunSchema, chatTransportEventId, type AdmittedChatRun } from "./run-context.ts";
+import { verifiedPushIntent } from "../../chat/push-intent.ts";
 import { CodingTaskService } from "../../coding/task-service.ts";
 import type { ChannelConnection, ChannelEvent, OutboundMessage } from "../../domain.ts";
 import { canFrontConversation } from "../../qca/remote-agent.ts";
@@ -238,7 +239,27 @@ export class ChatAdapter implements ChannelAdapter {
   }
 
   async send(target: MessageTarget, message: OutboundMessage): Promise<SendReceipt> {
+    if (message.audience === "requester_notice") return this.#notice(target, message.text);
     return this.#send(target, `plain:${hash(JSON.stringify([message.text, message.format]))}`, message.text);
+  }
+
+  /**
+   * A robot push confirmation prompt: an output the platform stores as a
+   * host notice for the run's initiator, never as a room message, so neither
+   * the Agent's later snapshots nor a facilitation model see the code.
+   * Only a push-intent run can carry one.
+   */
+  #notice(target: MessageTarget, body: string): SendReceipt {
+    const run = this.#target(target);
+    if ((JSON.parse(run.request_json) as AdmittedRun).pushIntent === undefined) {
+      throw new ChannelSendError("permanent", "Chat host notices belong to push-intent runs only.");
+    }
+    const key = `notice:${hash(body)}`;
+    const receipt = { providerMessageId: `${run.run_id}:${key}`, mode: "native_reply" as const };
+    if (!this.#allowed(run)) return receipt;
+    boundedOutput(body);
+    this.#output(run, key, hash(body), { messageKey: key, body, state: "published", streamId: key, streamSeq: 1, kind: "host_notice" });
+    return receipt;
   }
 
   async sendFinalized(input: FinalizedSend): Promise<SendReceipt> {
@@ -287,6 +308,8 @@ export class ChatAdapter implements ChannelAdapter {
         provider: "chat", connectionId: connection.connectionId, conversationId, transportEventId,
         conversationKind, conversationTitle: run.context?.title ?? "Chat", senderId: run.author.id, senderDisplayName: run.author.displayName,
         senderKind: run.author.kind === "agent" ? "bot" : "human", mentioned: true, messageType: "text", text: run.body, occurredAt: run.createdAt, receivedAt: Date.now(),
+        // Validated twice (platform ingest, chatRunSchema); only this adapter sets it.
+        ...(run.pushIntent === undefined ? {} : { pushIntent: verifiedPushIntent(run.pushIntent) }),
       };
       // Admission and its stable inbox are one transaction; the existing port can safely receive a replay afterward.
       const accepted = this.options.registry.acceptEvent(event);
@@ -395,6 +418,9 @@ export class ChatAdapter implements ChannelAdapter {
     if (inbox === null || !["completed", "dead"].includes(inbox.status)) return false;
     const outbound = registry.getOutboundByInbox(row.inbox_id);
     if (outbound !== null && !["completed", "dead"].includes(outbound.status)) return false;
+    // A push-intent run stays open until its confirmation prompt was handed
+    // over as a host notice (the platform polls a run only while it is open).
+    if (registry.announcements().hasUnpromptedRequest(row.inbox_id, Date.now())) return false;
     if (this.options.workspaces === undefined) return true;
     const installation = registry.getInstallation(row.installation_id);
     if (installation === null) return false;

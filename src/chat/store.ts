@@ -9,6 +9,7 @@ import {
   type AgentRef,
   type ChatActor,
   type ChatEvent,
+  type ChatHostNotice,
   type ChatMessage,
   type ChatRoom,
   type ChatRoomContext,
@@ -16,6 +17,7 @@ import {
   type PublishedAgent,
   type WorkerChatOutput,
 } from "./model.ts";
+import type { PushIntentEnvelope } from "./push-intent.ts";
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS chat_actors(id TEXT PRIMARY KEY, payload TEXT NOT NULL);
@@ -42,6 +44,9 @@ CREATE TABLE IF NOT EXISTS chat_chains(id TEXT PRIMARY KEY, room_id TEXT NOT NUL
 CREATE TABLE IF NOT EXISTS chat_member_handles(room_id TEXT NOT NULL, actor_id TEXT NOT NULL, handle TEXT NOT NULL,
  name_version INTEGER NOT NULL DEFAULT 1, PRIMARY KEY(room_id,actor_id), UNIQUE(room_id,handle));
 CREATE TABLE IF NOT EXISTS chat_events(sequence INTEGER PRIMARY KEY AUTOINCREMENT, room_id TEXT NOT NULL, payload TEXT NOT NULL, recipient_user_id TEXT);
+CREATE TABLE IF NOT EXISTS chat_host_notices(id TEXT PRIMARY KEY, room_id TEXT NOT NULL, run_id TEXT NOT NULL,
+ recipient_user_id TEXT NOT NULL, trigger_message_id TEXT NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS chat_host_notices_room ON chat_host_notices(room_id,recipient_user_id,created_at);
 CREATE INDEX IF NOT EXISTS chat_events_room ON chat_events(room_id,sequence);
 `;
 interface MessageRow {
@@ -72,6 +77,7 @@ interface RunRow {
   initiator_user_id: string | null;
   room_kind: ChatRoom["kind"] | null;
   context_json: string | null;
+  push_intent_json?: string | null;
 }
 function message(row: MessageRow): ChatMessage {
   return {
@@ -103,6 +109,7 @@ function run(row: RunRow): ChatRun {
     ...(row.initiator_user_id == null ? {} : { initiatorUserId: row.initiator_user_id }),
     ...(row.room_kind == null ? {} : { roomKind: row.room_kind }),
     ...(row.context_json == null ? {} : { context: JSON.parse(row.context_json) as ChatRoomContext }),
+    ...(row.push_intent_json == null ? {} : { pushIntent: JSON.parse(row.push_intent_json) as PushIntentEnvelope }),
   };
 }
 
@@ -154,6 +161,7 @@ export class ChatStore {
             SELECT id,room_id,message_id,owner_id,agent_id,agent_revision,author,body,created_at,status,cursor,cancel_delivered FROM chat_runs_before_groups;
           DROP TABLE chat_runs_before_groups;`);
       }
+      if (!columns("chat_runs").includes("push_intent_json")) this.db.exec("ALTER TABLE chat_runs ADD COLUMN push_intent_json TEXT");
       this.db.exec(`UPDATE chat_rooms SET owner_actor_id=(SELECT actor_id FROM chat_members WHERE room_id=chat_rooms.id AND actor_id LIKE 'human:%' ORDER BY ordinal LIMIT 1)
         WHERE owner_actor_id IS NULL;
         CREATE INDEX IF NOT EXISTS chat_runs_chain ON chat_runs(chain_id);
@@ -333,13 +341,18 @@ export class ChatStore {
   #validMessage(body: string, clientKey: string): void {
     if (!body.trim() || body.length > 64_000 || !clientKey || clientKey.length > 200) throw new ChatError(400, "invalid_request");
   }
-  replayMessage(userId: string, roomId: string, body: string, clientKey: string): { message: ChatMessage; runs: ChatRun[]; replayed: true } | null {
+  replayMessage(userId: string, roomId: string, body: string, clientKey: string, pushIntent?: PushIntentEnvelope): { message: ChatMessage; runs: ChatRun[]; replayed: true } | null {
     this.#validMessage(body, clientKey);
     this.requireMember(userId, roomId);
     const old = this.db.query("SELECT * FROM chat_messages WHERE room_id=? AND requester_id=? AND client_key=?").get(roomId, userId, clientKey) as MessageRow | null;
     if (old === null) return null;
     if (old.body !== body) throw new ChatError(409, "idempotency_conflict");
-    return { message: message(old), runs: (this.db.query("SELECT * FROM chat_runs WHERE message_id=? ORDER BY rowid").all(old.id) as RunRow[]).map(run), replayed: true };
+    const runs = (this.db.query("SELECT * FROM chat_runs WHERE message_id=? ORDER BY rowid").all(old.id) as RunRow[]).map(run);
+    // A replay may neither add, drop nor change a push intent.
+    const expected = pushIntent === undefined ? null : JSON.stringify(pushIntent);
+    if (runs.some((item) => (item.pushIntent === undefined ? null : JSON.stringify(item.pushIntent)) !== expected) ||
+      (runs.length === 0 && expected !== null)) throw new ChatError(409, "idempotency_conflict");
+    return { message: message(old), runs, replayed: true };
   }
   #context(roomId: string, triggerId: string): ChatRoomContext {
     const room = this.db.query("SELECT kind,title FROM chat_rooms WHERE id=?").get(roomId) as { kind: ChatRoom["kind"]; title: string | null };
@@ -353,21 +366,25 @@ export class ChatStore {
     if (Buffer.byteLength(JSON.stringify(context)) > 256 * 1024) throw new ChatError(413, "room_context_too_large");
     return context;
   }
-  #createRun(input: { roomId: string; trigger: ChatMessage; author: ChatActor; agent: PublishedAgent; chainId: string; initiatorUserId: string; kind: ChatRoom["kind"]; context?: ChatRoomContext }): ChatRun {
+  #createRun(input: { roomId: string; trigger: ChatMessage; author: ChatActor; agent: PublishedAgent; chainId: string; initiatorUserId: string; kind: ChatRoom["kind"]; context?: ChatRoomContext; pushIntent?: PushIntentEnvelope }): ChatRun {
     const id = crypto.randomUUID(), now = Date.now();
-    this.db.query(`INSERT INTO chat_runs(id,room_id,message_id,owner_id,agent_id,agent_revision,author,body,created_at,status,chain_id,initiator_user_id,room_kind,context_json)
-      VALUES(?,?,?,?,?,?,?,?,?,'queued',?,?,?,?)`).run(id, input.roomId, input.trigger.id, input.agent.ownerAccountId, input.agent.agentId,
+    this.db.query(`INSERT INTO chat_runs(id,room_id,message_id,owner_id,agent_id,agent_revision,author,body,created_at,status,chain_id,initiator_user_id,room_kind,context_json,push_intent_json)
+      VALUES(?,?,?,?,?,?,?,?,?,'queued',?,?,?,?,?)`).run(id, input.roomId, input.trigger.id, input.agent.ownerAccountId, input.agent.agentId,
       input.agent.revision, JSON.stringify(input.author), input.trigger.body, now, input.chainId, input.initiatorUserId, input.kind,
-      input.context === undefined ? null : JSON.stringify(input.context));
+      input.context === undefined ? null : JSON.stringify(input.context), input.pushIntent === undefined ? null : JSON.stringify(input.pushIntent));
     return this.getRun(id)!;
   }
-  admitMessage(user: AccountUser, roomId: string, body: string, clientKey: string, targets: PublishedAgent[]): { message: ChatMessage; runs: ChatRun[]; replayed: boolean } {
+  admitMessage(user: AccountUser, roomId: string, body: string, clientKey: string, targets: PublishedAgent[], pushIntent?: PushIntentEnvelope): { message: ChatMessage; runs: ChatRun[]; replayed: boolean } {
     return this.db.transaction(() => {
-      const previous = this.replayMessage(user.userId, roomId, body, clientKey);
+      const previous = this.replayMessage(user.userId, roomId, body, clientKey, pushIntent);
       if (previous !== null) return previous;
       if (!user.enabled) throw new ChatError(403, "member_unavailable");
       const room = this.room(user.userId, roomId);
       const agents = [...new Map(targets.map(agent => [agent.id, agent])).values()];
+      // The HTTP layer checked the credential; the store re-checks the room facts (D2/D5).
+      if (pushIntent !== undefined && (room.kind !== "direct" || agents.length !== 1 || agents[0]!.ownerAccountId !== user.userId)) {
+        throw new ChatError(403, room.kind !== "direct" ? "push_intent_room_not_direct" : "push_intent_owner_required");
+      }
       if (room.kind === "direct" && (agents.length !== 1 || agents[0]!.id !== room.members.find(actor => actor.kind === "agent")?.id)) throw new ChatError(403, "agent_unavailable");
       if (agents.length > 12) throw new ChatError(400, "chain_run_limit");
       for (const agent of agents) {
@@ -395,7 +412,8 @@ export class ChatStore {
       if (agents.length > 0) {
         this.db.query("INSERT INTO chat_chains(id,room_id,initiator_user_id,created_at) VALUES(?,?,?,?)").run(id, roomId, user.userId, now);
         for (const agent of agents) runs.push(this.#createRun({ roomId, trigger: created, author, agent, chainId: id,
-          initiatorUserId: user.userId, kind: room.kind, ...(context === undefined ? {} : { context }) }));
+          initiatorUserId: user.userId, kind: room.kind, ...(context === undefined ? {} : { context }),
+          ...(pushIntent === undefined ? {} : { pushIntent }) }));
       }
       this.#event({ type: "message", roomId, message: created, author });
       return { message: created, runs, replayed: false };
@@ -725,6 +743,11 @@ export class ChatStore {
           sequence <= current.cursor
         )
           return;
+        if (output.kind === "host_notice") {
+          this.#hostNotice(current, output);
+          this.db.query("UPDATE chat_runs SET cursor=? WHERE id=?").run(sequence, runId);
+          return;
+        }
         const id = createHash("sha256")
           .update(JSON.stringify([runId, output.messageKey]))
           .digest("hex");
@@ -788,6 +811,31 @@ export class ChatStore {
           .run(sequence, runId);
       })
       .immediate();
+  }
+  /**
+   * A worker host notice (robot push confirmation prompt) for the run's
+   * initiator. It is not a room message: it never enters `messages`, room
+   * snapshots or relays. Only push-intent runs may carry one.
+   */
+  #hostNotice(current: ChatRun, output: WorkerChatOutput): void {
+    const recipient = current.initiatorUserId;
+    if (current.pushIntent === undefined || recipient === undefined || current.roomKind !== "direct") return;
+    const id = createHash("sha256").update(JSON.stringify([current.runId, output.messageKey])).digest("hex");
+    if (this.db.query("SELECT 1 FROM chat_host_notices WHERE id=?").get(id) !== null) return;
+    const now = Date.now();
+    this.db.query(`INSERT INTO chat_host_notices(id,room_id,run_id,recipient_user_id,trigger_message_id,body,created_at)
+      VALUES(?,?,?,?,?,?,?)`).run(id, current.roomId, current.runId, recipient, current.messageId, output.body, now);
+    this.#event({ type: "host_notice", roomId: current.roomId, notice: {
+      id, roomId: current.roomId, runId: current.runId, triggerMessageId: current.messageId, body: output.body, createdAt: now,
+    } }, recipient);
+  }
+  /** The member's own host notices in a room, newest last (at most 50). */
+  notices(userId: string, roomId: string): ChatHostNotice[] {
+    this.requireMember(userId, roomId);
+    return (this.db.query(`SELECT * FROM (SELECT id,room_id,run_id,trigger_message_id,body,created_at FROM chat_host_notices
+      WHERE room_id=? AND recipient_user_id=? ORDER BY created_at DESC,id LIMIT 50) ORDER BY created_at,id`)
+      .all(roomId, userId) as Array<{ id: string; room_id: string; run_id: string; trigger_message_id: string; body: string; created_at: number }>)
+      .map((row) => ({ id: row.id, roomId: row.room_id, runId: row.run_id, triggerMessageId: row.trigger_message_id, body: row.body, createdAt: row.created_at }));
   }
   messages(
     userId: string,

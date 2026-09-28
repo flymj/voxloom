@@ -6,6 +6,7 @@ import {
   readAccountJson,
 } from "../accounts/http.ts";
 import { ChatError, humanActor, isGuestUserId, type ChatDirectory, type PublishedAgent } from "./model.ts";
+import { pushIntentEnvelopeSchema, pushIntentMismatch, type PushIntentEnvelope } from "./push-intent.ts";
 import type { AccountStore, AccountUser } from "../accounts/store.ts";
 import { mentionedAgents } from "./mentions.ts";
 import type { ChatStore } from "./store.ts";
@@ -23,7 +24,11 @@ const directSchema = z
 const titleSchema = z.string().trim().min(1).max(120);
 const memberSchema = z.string().trim().min(1).max(300);
 const groupSchema = z.object({ title: titleSchema, members: z.array(memberSchema).max(64) }).strict();
-const sendSchema = z.object({ body: z.string().min(1).max(64_000) }).strict();
+const sendSchema = z.object({
+  body: z.string().min(1).max(64_000),
+  // Validated below against the credential, room and Agent (design 2026-09-28).
+  push_intent: z.unknown().optional(),
+}).strict();
 export interface ChatHttpOptions {
   auth: AccountHttp;
   accounts: AccountStore;
@@ -182,7 +187,7 @@ export class ChatHttp {
         return guest ? accountJson(403, { code: "account_required", message: "account_required" })
           : accountJson(200, { tasks: this.options.listTasks?.(user.userId) ?? [] });
       if (path === "/live" && request.method === "GET")
-        return this.#live(request, user.userId);
+        return this.#live(request, user.userId, !guest && this.options.auth.pushInitiator(request, user.userId));
       const cancelMessage = path.match(/^\/rooms\/([^/]+)\/messages\/([^/]+)\/cancel$/u);
       if (cancelMessage !== null && request.method === "POST") {
         const roomId = decodeURIComponent(cancelMessage[1]!);
@@ -194,7 +199,7 @@ export class ChatHttp {
         this.options.wake?.();
         return accountJson(200, { cancelled });
       }
-      const match = path.match(/^\/rooms\/([^/]+)(?:\/(messages))?$/u);
+      const match = path.match(/^\/rooms\/([^/]+)(?:\/(messages|notices))?$/u);
       if (match !== null) {
         const roomId = decodeURIComponent(match[1]!);
         store.requireMember(user.userId, roomId);
@@ -210,11 +215,33 @@ export class ChatHttp {
             store.messages(user.userId, roomId, before, limit),
           );
         }
+        if (match[2] === "notices" && request.method === "GET") {
+          // Host notices (robot push confirmation prompts) are for a
+          // robot_push:initiate client only (D3/D4): web sessions never read them.
+          if (guest || !this.options.auth.pushInitiator(request, user.userId)) throw new ChatError(403, "push_intent_scope_required");
+          return accountJson(200, { notices: store.notices(user.userId, roomId) });
+        }
         if (match[2] === "messages" && request.method === "POST") {
-          const { body } = sendSchema.parse(await readAccountJson(request));
+          const { body, push_intent: rawIntent } = sendSchema.parse(await readAccountJson(request));
           requireUser();
           const key = request.headers.get("idempotency-key") ?? "";
-          const replay = store.replayMessage(user.userId, roomId, body, key);
+          let pushIntent: PushIntentEnvelope | undefined;
+          if (rawIntent !== undefined) {
+            // D3/D4: only a bearer vlu_ token with robot_push:initiate; never a
+            // web session, a guest or an unscoped token.
+            if (guest || !this.options.auth.pushInitiator(request, user.userId)) throw new ChatError(403, "push_intent_scope_required");
+            const parsed = pushIntentEnvelopeSchema.safeParse(rawIntent);
+            if (!parsed.success) throw new ChatError(400, "push_intent_invalid");
+            pushIntent = parsed.data;
+            const room = store.room(user.userId, roomId);
+            const agentRef = room.kind === "direct" ? store.roomAgent(user.userId, roomId) : null;
+            const problem = pushIntentMismatch(pushIntent, {
+              authorId: humanActor(user).id, body, roomKind: room.kind, initiatorUserId: user.userId,
+              agentOwnerAccountId: agentRef?.ownerAccountId ?? "",
+            });
+            if (problem !== null) throw new ChatError(problem === "push_intent_owner_required" || problem === "push_intent_room_not_direct" ? 403 : 400, problem);
+          }
+          const replay = store.replayMessage(user.userId, roomId, body, key, pushIntent);
           if (replay !== null) return accountJson(200, { message: replay.message });
           const room = store.room(user.userId, roomId);
           const references = room.kind === "direct"
@@ -229,7 +256,7 @@ export class ChatHttp {
               throw new ChatError(403, "agent_unavailable");
             return target;
           });
-          const result = store.admitMessage(user, roomId, body, key, targets);
+          const result = store.admitMessage(user, roomId, body, key, targets, pushIntent);
           this.options.wake?.();
           return accountJson(result.replayed ? 200 : 201, {
             message: result.message,
@@ -278,7 +305,7 @@ export class ChatHttp {
     }
     return { humans, agents };
   }
-  #live(request: Request, userId: string): Response {
+  #live(request: Request, userId: string, pushClient: boolean): Response {
     const { store, auth } = this.options;
     const raw =
       request.headers.get("last-event-id") ?? String(store.eventCursor());
@@ -323,6 +350,8 @@ export class ChatHttp {
             const events = store.events(userId, cursor);
             for (const item of events) {
               if (item.event.type !== "room_removed" && !store.isMember(userId, item.event.roomId)) continue;
+              // Confirmation prompts reach only a robot_push:initiate client (D4).
+              if (item.event.type === "host_notice" && !pushClient) continue;
               controller.enqueue(
                 encoder.encode(
                   `id: ${item.sequence}\ndata: ${JSON.stringify(item.event)}\n\n`,
