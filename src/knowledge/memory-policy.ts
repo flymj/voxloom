@@ -144,7 +144,7 @@ const CHINESE_REPLY = /^(?:我|请)?.{0,6}(?:用|要|希望)?(?:中文|汉语)(?
  * and "请记一下我下周请假" are read like "张三的生日…" / "我下周请假"
  * (Codex review B3).
  */
-const LEADING_FILLER = /^(?:请|麻烦|帮忙|帮我|记一下|记下|记住|注意|提醒一下|大家注意|今天|明天|昨天|后天|前天|今晚|明早|下周[一二三四五六日天]?|上周[一二三四五六日天]?|本周|这周|下个?月|上个?月|本月|最近|刚才|刚刚|现在|以后|之后|其实|另外|还有|就是)[，,:：\s]*/u;
+const LEADING_FILLER = /^(?:请|麻烦|帮忙|帮我|记一下|记下|记住|注意|提醒一下|大家注意|关于|据说|听说|今天|明天|昨天|后天|前天|今晚|明早|下周[一二三四五六日天]?|上周[一二三四五六日天]?|本周|这周|下个?月|上个?月|本月|最近|刚才|刚刚|现在|以后|之后|其实|另外|还有|就是)[，,:：\s]*/u;
 /** About the speaker. */
 const FIRST_PERSON = /^(?:我|我的|本人|俺|咱)(?!们)/u;
 const PREFERENCE = "(?:喜欢|偏好|习惯|讨厌|不喜欢|不爱)";
@@ -165,8 +165,89 @@ const NAME_ANYWHERE = (attribute: string) =>
 const TIME_WORDS = /(?:今天|明天|昨天|后天|前天|今晚|明早|下周[一二三四五六日天]?|上周[一二三四五六日天]?|本周|这周|下个?月|上个?月|本月|最近|刚才|刚刚|以后|之后)/gu;
 /** Subjects that name the group, not a person. */
 const GROUP_SUBJECT = /(?:组|队|群|部|司|项目|大家|我们|全员|所有人|本群|团队|客户|公司|版本|系统|服务|产品)/u;
-const SENSITIVE = /(?:看病|生病|病情|住院|手术|怀孕|体检|身体状况|工资|薪资|薪水|收入|离婚|婚姻|家庭住址|住址|手机号|电话号码|身份证|宗教|信仰|性取向|隐私|私事)/u;
+/**
+ * Sensitive topics anywhere in the text: at least uncertain. Defence in depth
+ * only (Codex re-review X1): the main rule is the person-like subject below,
+ * because no word list can enumerate what may be said about a person.
+ */
+const SENSITIVE = new RegExp([
+  "看病|生病|病情|住院|手术|怀孕|体检|身体状况|工资|薪资|薪水|收入|离婚|婚姻|家庭住址|住址|手机号|电话号码|身份证|宗教|信仰|性取向|隐私|私事",
+  // health and treatment
+  "化疗|放疗|治疗|癌|肿瘤|抑郁|焦虑症|色盲|残疾|残障|疾病|患病|病假|吃药|服药|复诊|确诊|康复|心理咨询|戒烟|戒酒|戒毒|心情|情绪",
+  // residence and contact
+  "住(?:在|址|哪|西|东|南|北)|家在|家住|地址|门牌|邮箱|微信号|联系方式",
+  // employment and money
+  "被裁|裁员|解雇|开除|辞退|失业|跳槽|离职|辞职|欠(?:我|他|她|钱|款|了)|借钱|负债|欠债|贷款",
+  // English
+  "\\b(?:birthday|address|lives? in|phone|e-?mail|sick|illness|hospital|cancer|chemo(?:therapy)?|therapy|depress(?:ed|ion)|pregnan(?:t|cy)|salary|fired|laid off|lay-?off|divorce[ds]?|colou?r-?blind|diagnos(?:ed|is))\\b",
+].join("|"), "iu");
 const ATTRIBUTE_ANYWHERE = new RegExp(PERSONAL_ATTRIBUTE, "u");
+
+/**
+ * Person-like subjects (Codex re-review X1). Group installations never let
+ * a statement about one person become a group rule directly, whatever the
+ * predicate says: the subject decides, not an attribute list. A subject is
+ * person-like when a sentence or clause starts with
+ * - a Chinese name: a common surname (single or compound) and one or two
+ *   more Han characters, unless the first two characters form an ordinary
+ *   word that merely starts with a surname character (周四, 高优, 方案…);
+ * - 小X/老X/阿X with a surname X, or a pronoun (他/她/TA/某人/同事…);
+ * - a Latin handle followed by Chinese text ("alice 在做化疗"), or an English
+ *   name followed by a verb ("Alice is colorblind", "Bob got laid off");
+ * or when the text anywhere holds an @mention or a possessive `X's`.
+ * False positives only cost a steward's confirmation (they wait as pending).
+ */
+const SURNAMES = "王李张刘陈杨黄赵吴周徐孙马朱胡郭何高林罗郑梁谢宋唐许韩冯邓曹彭曾肖田董袁潘于蒋蔡余杜叶程苏魏吕丁任沈姚卢姜崔钟谭陆汪范金石廖贾夏韦付方白邹孟熊秦邱江尹薛闫段雷侯龙史陶黎贺顾毛郝龚邵万钱严覃武戴莫孔向汤";
+const COMPOUND_SURNAMES = "欧阳|司马|上官|诸葛|东方|皇甫|慕容|令狐|尉迟|长孙|宇文|公孙|夏侯|端木|独孤|司徒|西门|南宫";
+/** Ordinary words that start with a surname character (first two characters). */
+const SURNAME_WORDS = new Set((
+  "陈述 陈列 黄色 黄金 周一 周二 周三 周四 周五 周六 周日 周天 周末 周报 周会 周期 周边 周围 周年 周知 周转 周全 周到 周内 周例 周二 " +
+  "徐徐 马上 马虎 胡乱 何时 何地 何必 何况 高优 高峰 高速 高级 高层 高于 高度 高效 高可 高危 高并 高频 高亮 高端 高清 高温 高考 高中 " +
+  "林业 罗列 郑重 谢谢 宋体 许可 许多 韩文 韩语 曾经 于是 于此 余额 余下 余量 杜绝 叶子 程序 程度 程式 任务 任何 任意 任选 钟点 陆续 " +
+  "范围 范例 范本 金额 金融 夏天 夏季 付款 付费 付出 方案 方式 方法 方向 方面 方便 方针 白名单 白天 白板 段落 黎明 顾客 毛利 万一 万能 " +
+  "钱包 严格 严禁 严重 严肃 向上 向下 向前 向后 江湖 熊猫 贺卡 莫名 石头 龙头 雷达 田野 丁点 汤圆 孔子 史上 武器 戴上 苏醒 " +
+  "高可用 白名单"
+).split(/\s+/u).filter(Boolean));
+const HAN_NAME = new RegExp(`(?:^|[，,。；;:：!！?？\\s])((?:${COMPOUND_SURNAMES})[\\p{Script=Han}]{1,2}|[${SURNAMES}][\\p{Script=Han}]{1,2}|[小老阿][${SURNAMES}])`, "gu");
+const PRONOUN_START = /(?:^|[，,。；;:：!！?？\s])(?:他|她|TA(?![A-Za-z])|ta(?![A-Za-z])|某人|有人|某位|那位|这位|同事|同学|那个人|这个人)(?!们)/u;
+const ENGLISH_PERSON_START = /^(?:I|I'm|my|me|he|she|his|her|him)\b/iu;
+const MENTION = /@[^\s，,。：:]{1,32}/u;
+const POSSESSIVE = /\b([A-Za-z][\w.-]{0,31})['’]s\b/u;
+const LATIN_HANDLE_THEN_HAN = /(?:^|[，,。；;:：\s])([A-Za-z][A-Za-z0-9_.-]{1,31})\s*(?:的\s*)?\p{Script=Han}/u;
+const ENGLISH_NAME_VERB = /^([A-Za-z][A-Za-z0-9_.-]{1,31})\s+(?:is|was|has|had|got|gets|lives|lived|moved|will|would|just|recently|quit|left|likes|loves|hates|prefers|wants|needs|works|worked|does|did|doesn't|isn't|wasn't|can't|cannot|won't|and)\b/iu;
+/** Latin words that name the group, a tool or a time, not a person. */
+const LATIN_NON_PERSON = new Set((
+  "we our us everyone everybody nobody team teams group project projects company customer customers client clients all each every the this that " +
+  "today tomorrow yesterday tonight monday tuesday wednesday thursday friday saturday sunday weekend week month release releases deploy deploys " +
+  "deployment build builds ci cd pr prs mr mrs qa api apis sdk app web ios android server servers prod production staging dev test tests main master " +
+  "git github gitlab jira wiki docs doc readme code review reviews sprint standup standups oncall bug bugs k8s docker it product version service " +
+  "hotfix demo branch pipeline jenkins tag commit merge log logs config node bun npm python java go rust sql db database redis mysql postgres " +
+  "nginx cdn dns vpn wifi slack wechat zoom meeting meetings okr kpi ppt excel pdf html css js ts backend frontend ui ux beta alpha rc"
+).split(/\s+/u));
+
+function latinPerson(word: string): boolean {
+  const lower = word.toLowerCase();
+  if (LATIN_NON_PERSON.has(lower) || LATIN_NON_PERSON.has(lower.replace(/s$/u, ""))) return false;
+  // Acronyms and versioned tool names (CI, API, v2, k8s) are not handles of people.
+  if (/^[A-Z0-9]{2,}$/u.test(word) || /^v\d/iu.test(word)) return false;
+  return true;
+}
+
+function personLikeSubject(text: string): boolean {
+  for (const match of text.matchAll(HAN_NAME)) {
+    const token = match[1]!;
+    if (GROUP_SUBJECT.test(token)) continue;
+    if (SURNAME_WORDS.has(token.slice(0, 2)) || SURNAME_WORDS.has(token.slice(0, 3))) continue;
+    return true;
+  }
+  if (PRONOUN_START.test(text) || ENGLISH_PERSON_START.test(text) || MENTION.test(text)) return true;
+  const possessive = POSSESSIVE.exec(text);
+  if (possessive !== null && latinPerson(possessive[1]!)) return true;
+  const handle = LATIN_HANDLE_THEN_HAN.exec(text);
+  if (handle !== null && latinPerson(handle[1]!)) return true;
+  const english = ENGLISH_NAME_VERB.exec(text);
+  return english !== null && latinPerson(english[1]!);
+}
 
 function stripLeadingFiller(text: string): string {
   let current = text;
@@ -185,7 +266,9 @@ function stripLeadingFiller(text: string): string {
  * (plan M3: "判断不了时，按 group 候选处理，进入 pending，由管理人确认").
  * A personal attribute whose subject is not clearly the group is never
  * `group` (never active/profile directly): it is personal when a person is
- * named, otherwise uncertain. A direct installation has one human, so its
+ * named, otherwise uncertain. Any other statement whose subject is a person
+ * (a name, a pronoun, an @mention, a handle) is at least uncertain, whatever
+ * the predicate. A direct installation has one human, so its
  * entries belong to the conversation itself (plan "附加规则").
  */
 export function classifyRemember(body: string, installationKind: InstallationKind): RememberClass {
@@ -207,6 +290,8 @@ export function classifyRemember(body: string, installationKind: InstallationKin
     const subject = personal ?? NAME_ANYWHERE(PERSONAL_ATTRIBUTE).exec(text);
     if (subject === null || !GROUP_SUBJECT.test(subject[1]!)) return { kind: "uncertain" };
   }
+  // A statement about one person, whatever the predicate (Codex re-review X1).
+  if (personLikeSubject(text)) return { kind: "uncertain" };
   return { kind: "group" };
 }
 

@@ -119,6 +119,10 @@ export class MemoryDigestService {
         .find(event => event.type === "draft_created")?.commandId;
       const pending = commandId === undefined ? null : digests.byCommand(commandId);
       if (pending !== null && pending.status === "planned") {
+        // Codex re-review P3: once the command is dead (OUTBOX_MAX_ATTEMPTS)
+        // no settle will ever come; retrying would loop forever. Cancel it
+        // instead (the dead command stays visible in doctor).
+        if (store.deadMemoryCommandIds().includes(commandId!)) return { deliver: false, reason: "settle_dead" };
         try {
           drainMemoryOutbox(store, this.registry, now, { only: commandId! });
         } catch {
