@@ -1,0 +1,43 @@
+{
+  "id": "MEM-02",
+  "title": "同标题修订与旧正文复活",
+  "baseline": "8a6322a",
+  "pending": [
+    {
+      "milestone": "M2",
+      "reason": "需要 lifecycle supersede 操作；当前两个 active 同时留存。后续必须补自动重提旧版本反例"
+    }
+  ],
+  "days": [
+    {
+      "day": "2026-09-27",
+      "steps": [
+        {
+          "op": "seed",
+          "id": "old",
+          "group": "g1",
+          "title": "发布约定",
+          "content": "发布端口是 8443。",
+          "status": "active"
+        },
+        {
+          "op": "seed",
+          "id": "new",
+          "group": "g1",
+          "title": "发布约定",
+          "content": "发布端口是 9443。",
+          "status": "active"
+        },
+        {
+          "op": "message",
+          "id": "revision",
+          "group": "g1",
+          "actor": "alice",
+          "actor_kind": "human",
+          "text": "发布端口是什么",
+          "mentioned": true
+        }
+      ]
+    }
+  ]
+}

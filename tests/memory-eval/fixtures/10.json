@@ -1,0 +1,56 @@
+{
+  "id": "MEM-10",
+  "title": "遗忘副本和会话复用",
+  "baseline": "8a6322a",
+  "pending": [
+    {
+      "milestone": "M2",
+      "reason": "当前无 forget 生命周期；需接入真实操作，并断言 dynamic 正文/词项、G3 副本和旧会话弃用；不能用空 FakeRuntime 证明 Runtime 遗忘"
+    }
+  ],
+  "days": [
+    {
+      "day": "2026-09-27",
+      "steps": [
+        {
+          "op": "seed",
+          "id": "forget",
+          "group": "g1",
+          "title": "发布约定",
+          "content": "遗忘标记 amberfalcon。",
+          "status": "active"
+        },
+        {
+          "op": "message",
+          "id": "reuse1",
+          "group": "g1",
+          "actor": "alice",
+          "actor_kind": "human",
+          "text": "amberfalcon 是什么",
+          "mentioned": true
+        },
+        {
+          "op": "restart"
+        },
+        {
+          "op": "message",
+          "id": "reuse2",
+          "group": "g1",
+          "actor": "alice",
+          "actor_kind": "human",
+          "text": "amberfalcon 是什么",
+          "mentioned": true
+        },
+        {
+          "op": "message",
+          "id": "fresh",
+          "group": "g1",
+          "actor": "bob",
+          "actor_kind": "human",
+          "text": "amberfalcon 是什么",
+          "mentioned": true
+        }
+      ]
+    }
+  ]
+}

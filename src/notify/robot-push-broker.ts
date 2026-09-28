@@ -174,6 +174,8 @@ export class RobotPushBroker {
     if (grant === null || grant.agentId !== context.subject_id) {
       throw new RobotPushRefusal("run_not_eligible", "This run is not allowed to push to robots.");
     }
+    if (!this.#registry.isAdmissionAuthorityCurrent(context.origin_client_request_id || context.client_request_id) ||
+        !this.#registry.isLegacyGrantCurrent(grant.installationId, grant.agentId, grant.createdAt, context.origin_client_request_id || context.client_request_id)) { throw new RobotPushRefusal("stale_binding", "The originating conversation binding is no longer current."); }
     const agent = this.#registry.getAgent(grant.agentId);
     if (agent === null || !agent.enabled || agent.kind !== "local") {
       throw new RobotPushRefusal("agent_unavailable", "The Agent is not available for robot pushes.");

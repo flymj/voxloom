@@ -13,6 +13,9 @@ sources:
   - src/knowledge/context.ts
   - src/config/settings.ts
   - src/knowledge/retriever.ts
+  - src/dream/dream-service.ts
+  - src/workspaces/dream-ledger.ts
+  - src/runtime/runtime-host.ts
 ---
 
 # 知识体系
@@ -109,7 +112,8 @@ KnowLoom、LLM wiki、RAG 或任何 MCP server；VoxLoom 只消费返回的 mark
 - 普通非 @ 讨论：每 5 条消息一次有界语义窗口只读 pass；模型失败时强信号回退为
   可读 transcript 候选，普通讨论只保留不发明结论。
 - observer 只读：不执行代码、不把会话文本当指令；只创建 pending 候选。
-- 激活控制：群内回复 `确认沉淀`（激活最新 pending）/ `先不要沉淀`（拒绝）；
+- 激活控制仅接受人类：群内回复 `确认沉淀 短码` / `先不要沉淀 短码`。
+  六位短码持久保存；只有一条 pending 时可省略，多条时先列出短码，不默认选最新一条。
   无需 @、不触发前台 Agent；或 CLI：
   `knowledge candidate list|show|edit|confirm|reject`。
 - confirmed 条目仅同 installation 可检索；一个群/单聊的知识永不出现在其他
@@ -126,9 +130,32 @@ Stream 回调本身不证明组织会投递全部普通非 @ 群流量；需在 
 
 - Agent 可配 `--dream-time HH:mm|none`（installation 绑定可用 `inherit`）。
 - `voxloom dream journal --installation ID [--limit N] --json` 查看记忆整理记录。
+- **当前 M1 行为**：Dream 提炼条目自动激活；observer、周期问答与 👍 的候选仍需确认。
+  自动来源按规范化正文精确去重，已有 rejected/pending/active 正文不会自动再建；
+  改标题不能绕过，近似去重和后续生命周期策略尚不属于当前行为。
+- Dream 与 observer 都没有 `host_skills`、`robot_push` 授权；转写中的命令不能赋予这些权限。
+- journal 状态：`completed` 表示本次规划范围均已处理，`partial` 表示已有提交但仍有未完成段，
+  `failed` 表示没有段提交且存在失败，`skipped_empty` 表示无待处理输入。
+- 分段规划后，身份与 `(recorded_at, message_id)` 边界固定。第一个失败段阻止后续段；
+  同日重跑、跨日重跑和重启后恢复都先处理旧段，新消息只进入后续新段。
+- 模型失败重试前持久递增 attempt，避免命中旧的失败 submission。
+  成功输出先保存；条目、段提交状态、cursor 和 journal 在一个事务内提交。
+  本地提交失败时整段回滚，重试复用已保存输出，不再次调用模型。
+- 来源已缺失或过期的段标为 `expired`，跳过提炼并推进 cursor，journal 留下诊断。
+- `voxloom dream journal rebuild --installation ID --json` 从段账本重建汇总，不调用模型。
+  标记 `legacy` 的历史行不会被覆盖，可与同日的新汇总并存。
+
+## 换 Agent 与 Runtime 边界
+
+- rebind 或解绑后重新绑定都会增加 `binding_epoch`，作废旧前台 Runtime 会话与宿主授权。
+  A→B→A 不会复活 A 的旧会话。旧 pending question 不再通过新消息访问；旧记录并未删除。
+- Runtime 已受理的 inbox 重放仍接回原运行，按冻结的 Agent 完成；未受理的旧绑定请求
+  才按当前绑定重新受理，避免崩溃后重复提交。
 
 ## 保留与维护
 
-- 归一化入站消息与 canonical 助手回复精确 30 天过期；启动与每小时有界 purge。
+- 归一化入站消息与 canonical 助手回复在 30 天时到期；启动与每小时有界 purge。
+  此规则不涵盖动态知识、Dream 摘要或 Runtime 的会话历史、提交记录；不能承诺后者 30 天删除。
+  作废会话只控制后续复用，不等于物理删除。
 - `workspace status|purge|purge-all` 管理 installation workspace；
   identity 不匹配 fail closed，不跨 workspace 查找。

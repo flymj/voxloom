@@ -219,7 +219,7 @@ describe("coding event projection", () => {
   test("rebuilds a completed task and preserves delivered acknowledgement state", async () => {
     const { codingEventProjector, verifyCodingProjection } = await loadProjection();
     const store = openStore();
-    expect(store.identity().schemaVersion).toBe(18);
+    expect(store.identity().schemaVersion).toBe(21);
     const value = fixture(store.identity().installationId);
     const events = store.domainEvents();
     const acceptance = {
@@ -729,7 +729,7 @@ describe("coding event projection", () => {
   test("coding and intake projectors independently consume one interleaved stream", async () => {
     const { codingEventProjector, verifyCodingProjection } = await loadProjection();
     const store = openStore();
-    new IntakeDecisionCommandService(store, { now: () => 100 }).recordSuccess({
+    new IntakeDecisionCommandService(store, { now: () => 100 }).recordSuccess({ sourceForgetEpoch: 0,
       inboxId: "inbox-intake",
       correlationId: "inbox-intake",
       agentId: "agent-1",

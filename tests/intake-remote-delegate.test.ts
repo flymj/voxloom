@@ -277,7 +277,7 @@ describe("remote delegate routing", () => {
       { workerId: "fixture-worker", leaseMs: 100 },
       { maxInboxAttempts: 3 },
       healthyProbe(),
-    ).route({
+    ).route({ sourceForgetEpoch: 0,
       installation: context.installation,
       inbox,
       agent,

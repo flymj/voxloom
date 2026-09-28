@@ -62,6 +62,10 @@ import {
 import { materializeRuntimePack } from "./runtime/pack.ts";
 import { RuntimeHost, type RuntimeIdentity } from "./runtime/runtime-host.ts";
 import {
+  inspectRuntimeNativeMemory,
+  type RuntimeNativeMemoryInventory,
+} from "./runtime/runtime-memory-inventory.ts";
+import {
   readInjectedQcaPat,
   redact,
   type CredentialStore,
@@ -103,6 +107,8 @@ export interface CodingTaskDiagnostics {
   missingResults: DiagnosticIds;
   pendingOutboxIntents: DiagnosticIds;
   deadLetterDeliveries: DiagnosticIds;
+  /** Group memory mode A commands that exhausted their retries (plan: doctor reports, never silent). */
+  deadMemoryCommands: DiagnosticIds;
 }
 
 export interface CodingProtocolReleaseDiagnostics {
@@ -160,6 +166,8 @@ export interface DoctorReport {
     dingtalkOpenApi: string;
   };
   issues: string[];
+  /** M1R R3: counts of pre-isolation Runtime native memory rows; never content. */
+  runtimeNativeMemory: RuntimeNativeMemoryInventory;
   notifyRobots?: NotifyRobotDiagnostics;
   deepVerticalLoop?: "passed" | "failed";
   runtimeOutputProjection?: "passed" | "failed";
@@ -277,6 +285,7 @@ export function inspectCodingTaskDiagnostics(
   const missingResults: string[] = [];
   const pendingOutboxIntents: string[] = [];
   const deadLetterDeliveries: string[] = [];
+  const deadMemoryCommands: string[] = [];
   try {
     for (const installation of registry.listInstallations()) {
       const workspacePaths = resolveWorkspacePaths(
@@ -286,6 +295,7 @@ export function inspectCodingTaskDiagnostics(
       if (!existsSync(workspacePaths.database)) continue;
       const store = manager.open(installation);
       workspaceSchemaVersions.add(store.identity().schemaVersion);
+      deadMemoryCommands.push(...store.deadMemoryCommandIds());
       for (const task of store.listCodingTasks()) {
         taskStores.set(task.taskId, {
           installationId: installation.installationId,
@@ -439,6 +449,7 @@ export function inspectCodingTaskDiagnostics(
     missingResults: diagnosticIds(missingResults),
     pendingOutboxIntents: diagnosticIds(pendingOutboxIntents),
     deadLetterDeliveries: diagnosticIds(deadLetterDeliveries),
+    deadMemoryCommands: diagnosticIds(deadMemoryCommands),
   };
   const issues: string[] = [];
   if (diagnostics.registrySchemaVersion !== REGISTRY_SCHEMA_VERSION) {
@@ -466,6 +477,7 @@ export function inspectCodingTaskDiagnostics(
     ["completed attempts without results", diagnostics.missingResults],
     ["pending coding outbox intents", diagnostics.pendingOutboxIntents],
     ["dead-letter coding deliveries", diagnostics.deadLetterDeliveries],
+    ["dead group memory commands", diagnostics.deadMemoryCommands],
   ] as const;
   for (const [label, set] of stranded) {
     if (set.count > 0) issues.push(`${label}: ${set.ids.join(",")}`);
@@ -1361,6 +1373,8 @@ async function deepCodingChecks(input: {
     receivedAt: 40_000,
   });
   const foregroundAdmission = taskService.admitForIntake({
+    // Synthetic self-check on a fresh workspace: its input epoch is 0.
+    sourceForgetEpoch: 0,
     installation: installationC,
     inbox: registry.getInbox(foregroundTaskInbox.inboxId)!,
     agent: foregroundCodingAgent,
@@ -1858,6 +1872,8 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
       sourceRuntimeRunId: "doctor-dynamic-run",
       question: "doctor dynamic marker",
       answer: "doctor dynamic marker is cobaltbadger",
+      // The deep check seeds a fresh workspace: its epoch is the current one.
+      sourceForgetEpoch: dynamicStore.memory().forgetEpoch(),
       createdAt: 20,
     });
     dynamicService.confirm(
@@ -2152,6 +2168,8 @@ export async function runDoctor(
   issues.push(...workspaceInspection.issues);
   const robotInspection = inspectNotifyRobots(registry, credentials);
   issues.push(...robotInspection.issues);
+  // Inventory before any Runtime start below, so doctor never creates the store.
+  const runtimeNativeMemory = inspectRuntimeNativeMemory(paths.runtimeDataDir);
   const codingTaskInspection = inspectCodingTaskDiagnostics(paths, registry);
   issues.push(...codingTaskInspection.issues);
   const codingProtocolInspection = inspectCodingProtocolRelease(paths, registry);
@@ -2350,6 +2368,7 @@ export async function runDoctor(
       dingtalkOpenApi: BUILD_INFO.dingtalkOpenApiVersion,
     },
     issues,
+    runtimeNativeMemory,
   };
   if (robotInspection.diagnostics.robots > 0) report.notifyRobots = robotInspection.diagnostics;
   if (deep) {

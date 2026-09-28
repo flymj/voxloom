@@ -288,8 +288,10 @@ function retainCodingContext(database: Database, input: {
   database.query(
     `INSERT INTO conversation_messages(
        message_id,retention_key,inbox_id,runtime_run_id,direction,message_type,
-       actor_id,actor_display_name,text,occurred_at,recorded_at,expires_at
-     ) VALUES(?,?,?,?,?,'coding_context',?,?,?,?,?,?)
+       actor_id,actor_display_name,text,occurred_at,recorded_at,expires_at,source_forget_epoch
+     ) VALUES(?,?,?,?,?,'coding_context',?,?,?,?,?,?,
+       (SELECT task.source_forget_epoch FROM coding_task_attempts attempt
+          JOIN coding_tasks task ON task.task_id=attempt.task_id WHERE attempt.attempt_id=?))
      ON CONFLICT DO NOTHING`,
   ).run(
     input.retentionKey,
@@ -303,6 +305,8 @@ function retainCodingContext(database: Database, input: {
     input.occurredAt,
     input.recordedAt,
     input.recordedAt + CODING_MEMORY_RETENTION_MS,
+    // L8: synthesized coding context inherits the logical task's frozen epoch.
+    input.attemptId,
   );
 }
 

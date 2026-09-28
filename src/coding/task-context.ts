@@ -74,6 +74,8 @@ export function retainCodingTaskResultContext(input: {
     actorDisplayName: input.actorDisplayName,
     text: lines.join("\n"),
     recordedAt: input.recordedAt,
+    // L8: result projections inherit the logical task's frozen epoch.
+    sourceForgetEpoch: input.store.getCodingTaskSourceForgetEpoch(input.task.taskId),
   });
 }
 
@@ -125,5 +127,6 @@ export function retainCodingTaskContext(
     actorDisplayName: task.agentSnapshot.displayName,
     text,
     recordedAt,
+    sourceForgetEpoch: store.getCodingTaskSourceForgetEpoch(task.taskId),
   });
 }

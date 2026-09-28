@@ -1,0 +1,75 @@
+{
+  "id": "MEM-04",
+  "title": "群间隔离与 A B A 接任",
+  "baseline": "8a6322a",
+  "pending": [
+    {
+      "milestone": "M4",
+      "reason": "跨会话群档案与精确注入复用待实现"
+    }
+  ],
+  "days": [
+    {
+      "day": "2026-09-27",
+      "steps": [
+        {
+          "op": "seed",
+          "id": "private",
+          "group": "g1",
+          "title": "发布约定",
+          "content": "部署暗号是 copperfalcon。",
+          "status": "active"
+        },
+        {
+          "op": "message",
+          "id": "other-room",
+          "group": "g2",
+          "actor": "alice",
+          "actor_kind": "human",
+          "text": "部署暗号是什么",
+          "mentioned": true
+        },
+        {
+          "op": "message",
+          "id": "before",
+          "group": "g1",
+          "actor": "alice",
+          "actor_kind": "human",
+          "text": "部署暗号是什么",
+          "mentioned": true
+        },
+        {
+          "op": "rebind",
+          "group": "g1",
+          "agent": "B"
+        },
+        {
+          "op": "message",
+          "id": "during",
+          "group": "g1",
+          "actor": "alice",
+          "actor_kind": "human",
+          "text": "部署暗号是什么",
+          "mentioned": true
+        },
+        {
+          "op": "rebind",
+          "group": "g1",
+          "agent": "g1"
+        },
+        {
+          "op": "restart"
+        },
+        {
+          "op": "message",
+          "id": "after",
+          "group": "g1",
+          "actor": "alice",
+          "actor_kind": "human",
+          "text": "部署暗号是什么",
+          "mentioned": true
+        }
+      ]
+    }
+  ]
+}

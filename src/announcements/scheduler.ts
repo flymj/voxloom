@@ -1,4 +1,5 @@
 import type { ChannelAdapter } from "../channels/contracts.ts";
+import { resolveSourceEpoch, sourceEpochSources } from "../knowledge/source-epoch.ts";
 import { ChannelSendError } from "../channels/contracts.ts";
 import { redactSensitiveText } from "../secrets/credential-store.ts";
 import type { Registry } from "../storage/registry.ts";
@@ -477,7 +478,8 @@ export class AnnouncementScheduler {
         const installation = announcement.origin === "agent_request" && request !== null
           ? this.#registry.getInstallation(request.installationId)
           : null;
-        if (installation !== null) {
+        if (installation !== null && request !== null) {
+          const store = this.#workspaces.open(installation);
           this.#workspaces.open(installation).retainAnnouncementMessage({
             announcementId: announcement.announcementId,
             targetId: target.targetId,
@@ -485,18 +487,23 @@ export class AnnouncementScheduler {
             agentDisplayName: announcement.agentDisplayName,
             text: `[已推送到群机器人「${target.displayName}」] ${this.#publicText(announcement, announcement.title)}\n\n${this.#publicBody(announcement)}`,
             recordedAt: now,
+            // L6: the text came from the requesting Run; use its frozen epoch.
+            sourceForgetEpoch: resolveSourceEpoch(sourceEpochSources(this.#registry, store), installation.installationId, request.sourceRunId),
           });
         }
       } else {
         const installation = this.#registry.getInstallation(target.installationId);
         if (installation === null) return;
-        this.#workspaces.open(installation).retainAnnouncementMessage({
+        const store = this.#workspaces.open(installation);
+        store.retainAnnouncementMessage({
           announcementId: announcement.announcementId,
           targetId: target.targetId,
           agentId: announcement.agentId,
           agentDisplayName: announcement.agentDisplayName,
           text: this.#publicBody(announcement),
           recordedAt: now,
+          // Operator broadcasts are operator-approved text, not a Run output.
+          sourceForgetEpoch: announcement.origin === "operator" ? store.memory().forgetEpoch() : null,
         });
       }
       this.#registry.announcements().markMemoryRetained({

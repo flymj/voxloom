@@ -891,6 +891,10 @@ test("configures dream schedules and reads the dream journal from the CLI", asyn
     journal: [{ dreamDay: "2026-09-01", status: "completed", entryCount: 2 }],
   });
 
+  const rebuild = await runCli(["--data-dir", dataDir, "dream", "journal", "rebuild", "--installation", bound.installationId, "--json"]);
+  expect(rebuild.code).toBe(0);
+  expect(JSON.parse(rebuild.stdout)).toEqual(JSON.parse(journalResult.stdout));
+
   const missingInstallation = await runCli([
     "--data-dir", dataDir,
     "dream", "journal",
@@ -1677,11 +1681,12 @@ test("edits and confirms a dynamic candidate with revision checks", async () => 
   const registry = Registry.open(paths.registryDb);
   const installation = registry.getInstallation(value.installationId)!;
   const manager = new WorkspaceManager(paths.workspacesDir);
-  const candidate = new DynamicKnowledgeService(manager.open(installation)).propose({
+  const candidate = new DynamicKnowledgeService(manager.open(installation)).propose({ sourceForgetEpoch: 0,
     sourceRuntimeRunId: "run-cli-dynamic",
     question: "旧标题",
     answer: "旧内容",
-    createdAt: 1,
+    // M2-d: an unconfirmed entry expires 30 days after its sources/creation.
+    createdAt: Date.now(),
   });
   manager.close();
   registry.close();

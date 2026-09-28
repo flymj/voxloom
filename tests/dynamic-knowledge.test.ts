@@ -30,14 +30,14 @@ test("five completed turns create one pending, idempotent candidate", () => {
   try {
     const service = new DynamicKnowledgeService(workspace);
     for (let index = 1; index <= 5; index += 1) {
-      workspace.retainAssistantMessage({
+      workspace.retainAssistantMessage({ sourceForgetEpoch: 0,
         runtimeRunId: `run-${index}`,
         actorId: "agent",
         actorDisplayName: "Agent",
         text: `答案 ${index}`,
         recordedAt: index,
       });
-      const candidate = service.observeCompletedTurn({
+      const candidate = service.observeCompletedTurn({ sourceForgetEpoch: 0,
         sourceRuntimeRunId: `run-${index}`,
         question: `问题 ${index}`,
         answer: `答案 ${index}`,
@@ -52,7 +52,7 @@ test("five completed turns create one pending, idempotent candidate", () => {
       revision: 1,
     });
     expect(
-      service.propose({
+      service.propose({ sourceForgetEpoch: 0,
         sourceRuntimeRunId: "run-5",
         question: "问题 5",
         answer: "答案 5",
@@ -69,7 +69,7 @@ test("edit then explicit confirmation activates immediately for isolated retriev
   const second = store();
   try {
     const service = new DynamicKnowledgeService(first);
-    const proposed = service.propose({
+    const proposed = service.propose({ sourceForgetEpoch: 0,
       sourceRuntimeRunId: "run-private",
       question: "部署暗号是什么",
       answer: "原答案",
@@ -107,7 +107,7 @@ test("rejection keeps a candidate out of retrieval", () => {
   const workspace = store();
   try {
     const service = new DynamicKnowledgeService(workspace);
-    const proposed = service.propose({
+    const proposed = service.propose({ sourceForgetEpoch: 0,
       sourceRuntimeRunId: "run-reject",
       question: "不要保存",
       answer: "敏感答案 rejectneedle",
@@ -125,19 +125,26 @@ test("rejection keeps a candidate out of retrieval", () => {
 test("typed conversation candidates retain their source message window", () => {
   const workspace = store();
   try {
-    const candidate = new DynamicKnowledgeService(workspace).proposeExtracted({
+    for (const inboxId of ["inbox-a", "inbox-b"]) {
+      workspace.retainInboundMessage({ inboxId, messageType: "text", actorId: "alice", actorDisplayName: "Alice",
+        text: inboxId, occurredAt: 5, recordedAt: 5, actorKind: "human" });
+    }
+    const [a, b] = workspace.listConversationMessages().map((message) => message.messageId);
+    // M2: source_refs are host-verified; an unknown ID is dropped, not stored.
+    const candidate = new DynamicKnowledgeService(workspace).proposeExtracted({ sourceForgetEpoch: 0,
       sourceRuntimeRunId: "observer-run",
       kind: "suggestion",
       title: "让机器人旁听群聊",
       content: "建议在不 @ 机器人的情况下，也能从群聊中整理待确认知识。",
-      sourceMessageIds: ["message-a", "message-b", "message-a"],
+      sourceMessageIds: [a!, b!, a!, "message-unknown"],
       createdAt: 10,
     });
 
+    expect(candidate.sourceRefs.map((ref) => ref.actor_kind)).toEqual(["human", "human"]);
     expect(candidate).toMatchObject({
       sourceRuntimeRunId: "observer-run",
       kind: "suggestion",
-      sourceMessageIds: ["message-a", "message-b"],
+      sourceMessageIds: [a, b],
       title: "让机器人旁听群聊",
       status: "pending",
     });
@@ -185,7 +192,7 @@ test("schema v3 candidates migrate with safe metadata defaults", () => {
 
   const workspace = WorkspaceStore.open({ workspacesDir, workspaceId, installationId });
   try {
-    expect(workspace.identity().schemaVersion).toBe(18);
+    expect(workspace.identity().schemaVersion).toBe(21);
     expect(workspace.getDynamicCandidate("candidate-old")).toMatchObject({
       kind: "solution",
       sourceMessageIds: [],

@@ -1,0 +1,45 @@
+{
+  "id": "MEM-03",
+  "title": "成员设置主体隔离",
+  "baseline": "8a6322a",
+  "pending": [
+    {
+      "milestone": "M2",
+      "reason": "成员设置处理与可见性尚未实现；需断言乙没有甲的设置模板，不能把原始最近聊天误判为自由文本记忆"
+    }
+  ],
+  "days": [
+    {
+      "day": "2026-09-27",
+      "steps": [
+        {
+          "op": "message",
+          "id": "setting",
+          "group": "g1",
+          "actor": "alice",
+          "actor_kind": "human",
+          "text": "设置我的回复语言 英文",
+          "mentioned": true
+        },
+        {
+          "op": "message",
+          "id": "personal",
+          "group": "g1",
+          "actor": "alice",
+          "actor_kind": "human",
+          "text": "记住：我个人喜欢 purplewhale 文风",
+          "mentioned": true
+        },
+        {
+          "op": "message",
+          "id": "other",
+          "group": "g1",
+          "actor": "bob",
+          "actor_kind": "human",
+          "text": "请回答当前问题",
+          "mentioned": true
+        }
+      ]
+    }
+  ]
+}

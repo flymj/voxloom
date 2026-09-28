@@ -57,7 +57,11 @@ import {
 
 import { nextRoutineOccurrence, normalizeRoutineSchedule, type RoutineSchedule } from "../automation/schedule.ts";
 
-export const REGISTRY_SCHEMA_VERSION = 44;
+function foregroundInstallationId(scope: string): string | null {
+  return /^([^:]+):foreground(?::|$)/u.exec(scope)?.[1] ?? null;
+}
+
+export const REGISTRY_SCHEMA_VERSION = 48;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const ROUTINE_CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS routine_run_grants(
@@ -89,7 +93,64 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_routine_requests_pending_code
 CREATE INDEX IF NOT EXISTS idx_routine_requests_prompt
   ON routine_requests(status,prompted_at,next_prompt_at,expires_at);
 `;
+export interface InboxRunAdmission {
+  inboxId: string; installationId: string; bindingEpoch: number;
+  agentId: string; agentRevision: number; sessionScopeId: string;
+  runtimeSessionId: string; clientRequestId: string; frozenAt: number;
+  acceptedRunId: string | null; acceptedAt: number | null;
+  allowQuestionReply: boolean; legacy: boolean;
+  /** L4 step 3: the forget epoch of the frozen input snapshot; null for pre-M2 callers. */
+  sourceForgetEpoch: number | null;
+}
+
+/** L6: immutable per-run source epoch of a foreground Run (append-only). */
+export interface RuntimeRunLineage {
+  runtimeRunId: string; installationId: string; sessionScopeId: string;
+  runtimeSessionId: string; sourceForgetEpoch: number; sourceKind: "foreground";
+  inboxId: string | null; codingTaskId: string | null; createdAt: number;
+}
+
+export const RUN_LINEAGE_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
+export const FORGOTTEN_PLACEHOLDER = "[已遗忘的内容已移除]";
+
+const MEMORY_REGISTRY_SCHEMA_V47 = `
+CREATE TABLE IF NOT EXISTS applied_memory_commands(
+  command_id TEXT PRIMARY KEY, applied_at INTEGER NOT NULL, result_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS runtime_run_lineage(
+  runtime_run_id TEXT PRIMARY KEY, installation_id TEXT NOT NULL, session_scope_id TEXT NOT NULL,
+  runtime_session_id TEXT NOT NULL, source_forget_epoch INTEGER NOT NULL,
+  source_kind TEXT NOT NULL CHECK(source_kind IN ('foreground')),
+  inbox_id TEXT, coding_task_id TEXT, created_at INTEGER NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS runtime_run_lineage_append_only
+  BEFORE UPDATE ON runtime_run_lineage
+  BEGIN SELECT RAISE(ABORT, 'runtime_run_lineage is append-only'); END;
+`;
+/** Group memory M3 (plan 2.10.2 M3, "管理人配置"): per-installation memory stewards. */
+const MEMORY_STEWARDS_SCHEMA_V48 = `
+CREATE TABLE IF NOT EXISTS installation_memory_stewards(
+  installation_id TEXT NOT NULL, actor_id TEXT NOT NULL, added_by TEXT NOT NULL, created_at INTEGER NOT NULL,
+  PRIMARY KEY(installation_id, actor_id)
+);
+`;
+
+export interface MemoryStewardRecord {
+  installationId: string; actorId: string; addedBy: string; createdAt: number;
+}
+
+const ADMISSION_SCHEMA = `
+CREATE TABLE IF NOT EXISTS inbox_run_admissions (
+  inbox_id TEXT PRIMARY KEY, installation_id TEXT NOT NULL, binding_epoch INTEGER NOT NULL,
+  agent_id TEXT NOT NULL, agent_revision INTEGER NOT NULL, session_scope_id TEXT NOT NULL,
+  runtime_session_id TEXT NOT NULL, client_request_id TEXT NOT NULL UNIQUE,
+  frozen_at INTEGER NOT NULL, accepted_run_id TEXT, accepted_at INTEGER,
+  allow_question_reply INTEGER NOT NULL DEFAULT 0, legacy INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS invalidated_runtime_sessions(runtime_session_id TEXT PRIMARY KEY);`;
 const SCHEMA = `
+${ADMISSION_SCHEMA}
+
 ${ACCOUNT_SCHEMA}
 ${ROUTINE_CONTROL_SCHEMA}
 CREATE TABLE IF NOT EXISTS schema_meta(
@@ -647,6 +708,10 @@ export interface InboxRecord {
 }
 
 export interface RuntimeSessionRecord {
+  boundEpoch: number | null;
+  invalidatedAt: number | null;
+  /** L3: forget epoch of the input the session was created for; absent means 0 (history). */
+  createdForgetEpoch?: number | null;
   sessionScopeId: string;
   createdInstructionRevision: number;
   repositoryId: string;
@@ -965,6 +1030,7 @@ interface DiscoveryRow {
 }
 
 interface InstallationRow {
+  binding_epoch: number;
   installation_id: string;
   workspace_id: string;
   provider: string;
@@ -995,6 +1061,9 @@ interface InboxRow {
 }
 
 interface RuntimeSessionRow {
+  created_forget_epoch?: number | null;
+  bound_epoch: number | null;
+  invalidated_at: number | null;
   session_scope_id: string;
   created_instruction_revision: number;
   repository_id: string;
@@ -1362,6 +1431,7 @@ function installationFromRow(
   }
   return {
     installationId: row.installation_id,
+    bindingEpoch: row.binding_epoch,
     workspaceId: row.workspace_id,
     provider: row.provider as Provider,
     connectionId: row.connection_id,
@@ -1437,6 +1507,8 @@ function inboxFromRow(row: InboxRow): InboxRecord {
 function runtimeSessionFromRow(row: RuntimeSessionRow): RuntimeSessionRecord {
   return {
     sessionScopeId: row.session_scope_id,
+    boundEpoch: row.bound_epoch,
+    invalidatedAt: row.invalidated_at,
     createdInstructionRevision: row.created_instruction_revision,
     repositoryId: row.repository_id,
     runtimeSessionId: row.runtime_session_id,
@@ -1445,6 +1517,9 @@ function runtimeSessionFromRow(row: RuntimeSessionRow): RuntimeSessionRecord {
     generation: row.generation,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+    ...(row.created_forget_epoch === null || row.created_forget_epoch === undefined
+      ? {}
+      : { createdForgetEpoch: row.created_forget_epoch }),
   };
 }
 
@@ -1669,6 +1744,8 @@ export class Registry {
       throw error;
     }
     db.exec("PRAGMA foreign_keys=ON");
+    // G3 C9: rewrites zero the freed bytes instead of leaving them in free pages.
+    db.exec("PRAGMA secure_delete=ON");
     db.transaction(() => {
       db.exec(SCHEMA);
       const version = db
@@ -2571,6 +2648,58 @@ export class Registry {
           addColumnIfMissing(db, "automation_jobs", "delivery_error", "TEXT NOT NULL DEFAULT ''");
           db.exec(ROUTINE_CONTROL_SCHEMA);
           current = 44;
+        }
+        if (current === 44) {
+          addColumnIfMissing(db, "installations", "binding_epoch", "INTEGER NOT NULL DEFAULT 1");
+          addColumnIfMissing(db, "runtime_sessions", "bound_epoch", "INTEGER");
+          addColumnIfMissing(db, "runtime_sessions", "invalidated_at", "INTEGER");
+          const sessions = db.query("SELECT session_scope_id,created_at FROM runtime_sessions").all() as { session_scope_id: string; created_at: number }[];
+          for (const session of sessions) {
+            const installationId = foregroundInstallationId(session.session_scope_id);
+            if (installationId === null) continue;
+            const installation = db.query("SELECT 1 FROM installations WHERE installation_id=?").get(installationId);
+            const rebound = db.query("SELECT 1 FROM audit WHERE entity_type='installation' AND entity_id=? AND action='installation.rebind' AND created_at>=? LIMIT 1")
+              .get(installationId, session.created_at);
+            if (installation === null || rebound !== null) {
+              db.query("UPDATE runtime_sessions SET invalidated_at=? WHERE session_scope_id=?").run(Date.now(), session.session_scope_id);
+            } else {
+              db.query("UPDATE runtime_sessions SET bound_epoch=1 WHERE session_scope_id=?").run(session.session_scope_id);
+            }
+          }
+          current = 45;
+        }
+        if (current === 45) {
+          db.exec(ADMISSION_SCHEMA);
+          // v45 only considered installation.rebind. Bind/unbind transitions
+          // must also fence sessions created before the audit entry.
+          const sessions = db.query("SELECT session_scope_id,created_at FROM runtime_sessions").all() as {session_scope_id:string;created_at:number}[];
+          for (const session of sessions) {
+            const installationId=foregroundInstallationId(session.session_scope_id);
+            if (installationId === null) continue;
+            const changed=db.query("SELECT 1 FROM audit WHERE entity_type='installation' AND entity_id=? AND (action IN ('installation.rebind','installation.unbind') OR (action='group.bind' AND json_extract(detail_json,'$.revision')>1)) AND created_at>=? LIMIT 1").get(installationId,session.created_at);
+            if (changed !== null) db.query("UPDATE runtime_sessions SET invalidated_at=COALESCE(invalidated_at,?) WHERE session_scope_id=?").run(Date.now(),session.session_scope_id);
+          }
+          current = 46;
+        }
+        if (current === 46) {
+          // Group memory M2 (plan 2.10.2): applied outbox commands, per-run
+          // lineage and forget-epoch columns. Existing admissions predate
+          // any forget, so their frozen input epoch is exactly 0.
+          db.exec(MEMORY_REGISTRY_SCHEMA_V47);
+          if (!(db.query("PRAGMA table_info(runtime_sessions)").all() as { name: string }[]).some(c => c.name === "created_forget_epoch")) {
+            db.exec("ALTER TABLE runtime_sessions ADD COLUMN created_forget_epoch INTEGER");
+          }
+          if (!(db.query("PRAGMA table_info(inbox_run_admissions)").all() as { name: string }[]).some(c => c.name === "source_forget_epoch")) {
+            db.exec("ALTER TABLE inbox_run_admissions ADD COLUMN source_forget_epoch INTEGER");
+            db.exec("UPDATE inbox_run_admissions SET source_forget_epoch=0");
+          }
+          current = 47;
+        }
+        if (current === 47) {
+          // Group memory M3: stewards. Registry only; no workspace row
+          // (legacy_auto included) is touched by this migration.
+          db.exec(MEMORY_STEWARDS_SCHEMA_V48);
+          current = 48;
         }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
@@ -4346,7 +4475,7 @@ export class Registry {
         this.db
           .query(
             `UPDATE installations
-             SET agent_id=?,state='active',agent_revision_policy=?,
+             SET agent_id=?,binding_epoch=binding_epoch+1,state='active',agent_revision_policy=?,
                  pinned_agent_revision=?,coding_workspace_id=?,dream_time_override=?,enabled=1,
                  revision=revision+1,updated_at=?
              WHERE installation_id=? AND revision=?`,
@@ -4361,6 +4490,7 @@ export class Registry {
             installationId,
             expectedRevision,
           );
+        this.#invalidateForegroundSessions(installationId, now);
       }
       this.#saveRepositoryBindings(installationId, binding.repositoryBindings);
       const installation = this.getInstallation(installationId)!;
@@ -4513,7 +4643,7 @@ export class Registry {
       const changed = this.db
         .query(
           `UPDATE installations
-           SET agent_id=?,state='active',agent_revision_policy=?,
+           SET agent_id=?,binding_epoch=binding_epoch+1,state='active',agent_revision_policy=?,
                pinned_agent_revision=?,coding_workspace_id=?,dream_time_override=?,enabled=1,
                revision=revision+1,updated_at=?
            WHERE installation_id=? AND revision=?`,
@@ -4531,6 +4661,7 @@ export class Registry {
       if (Number(changed.changes) !== 1) {
         throw new RevisionConflictError("binding revision conflict");
       }
+      this.#invalidateForegroundSessions(installationId, Date.now());
       this.#saveRepositoryBindings(installationId, binding.repositoryBindings);
       const installation = this.getInstallation(installationId)!;
       this.audit("installation.rebind", "installation", installationId, {
@@ -4950,6 +5081,270 @@ export class Registry {
     if (Number(changed.changes) !== 1) throw new Error(`inbox ${inboxId} not found`);
   }
 
+  #invalidateForegroundSessions(installationId: string, now: number): void {
+    const prefix = `${installationId}:foreground`;
+    this.db.query(`UPDATE runtime_sessions SET invalidated_at=?
+      WHERE session_scope_id=? OR substr(session_scope_id,1,?)=?`)
+      .run(now, prefix, prefix.length + 1, `${prefix}:`);
+  }
+
+  getInboxRunAdmission(inboxId: string): InboxRunAdmission | null {
+    const row = this.db.query(`SELECT inbox_id AS inboxId, installation_id AS installationId,
+      binding_epoch AS bindingEpoch, agent_id AS agentId, agent_revision AS agentRevision,
+      session_scope_id AS sessionScopeId, runtime_session_id AS runtimeSessionId,
+      client_request_id AS clientRequestId, frozen_at AS frozenAt,
+      accepted_run_id AS acceptedRunId, accepted_at AS acceptedAt,
+      allow_question_reply AS allowQuestionReply, legacy, source_forget_epoch AS sourceForgetEpoch
+      FROM inbox_run_admissions WHERE inbox_id=?`).get(inboxId) as InboxRunAdmission | null;
+    return row === null ? null : { ...row,allowQuestionReply:Boolean(row.allowQuestionReply),legacy:Boolean(row.legacy) };
+  }
+
+  freezeInboxRunAdmission(raw: Omit<InboxRunAdmission, "frozenAt" | "acceptedRunId" | "acceptedAt" | "legacy" | "allowQuestionReply" | "sourceForgetEpoch"> & { allowQuestionReply?: boolean; sourceForgetEpoch?: number | null }): InboxRunAdmission {
+    const input = { ...raw, sourceForgetEpoch: raw.sourceForgetEpoch ?? null };
+    return this.db.transaction(() => {
+      const existing = this.getInboxRunAdmission(input.inboxId);
+      if (existing !== null) {
+        if (Object.entries(input).some(([key, value]) => value !== undefined && existing[key as keyof InboxRunAdmission] !== value)) throw new Error("admission identity conflict");
+        return existing;
+      }
+      const installation = this.getInstallation(input.installationId);
+      const session = this.getRuntimeSession(input.sessionScopeId);
+      if (!installation?.enabled || installation.state !== "active" || installation.agentId !== input.agentId ||
+          installation.bindingEpoch !== input.bindingEpoch || session?.boundEpoch !== input.bindingEpoch ||
+          session.invalidatedAt !== null || session.runtimeSessionId !== input.runtimeSessionId) throw new Error("admission binding changed; retry inbox");
+      this.db.query(`INSERT INTO inbox_run_admissions(inbox_id,installation_id,binding_epoch,agent_id,agent_revision,
+          session_scope_id,runtime_session_id,client_request_id,frozen_at,accepted_run_id,accepted_at,allow_question_reply,legacy,
+          source_forget_epoch) VALUES(?,?,?,?,?,?,?,?,?,NULL,NULL,?,0,?)`)
+        .run(input.inboxId,input.installationId,input.bindingEpoch,input.agentId,input.agentRevision,
+          input.sessionScopeId,input.runtimeSessionId,input.clientRequestId,Date.now(),input.allowQuestionReply ? 1 : 0,
+          input.sourceForgetEpoch);
+      return this.getInboxRunAdmission(input.inboxId)!;
+    }).immediate();
+  }
+
+  recoverRecordedAdmission(inboxId: string, agentId: string, agentRevision: number): InboxRunAdmission {
+    return this.db.transaction(() => {
+      const run = this.getRun(inboxId);
+      if (run === null || this.getAgentRevision(agentId,agentRevision) === null) throw new Error("legacy admission identity unavailable");
+      const session = this.db.query("SELECT session_scope_id,bound_epoch,invalidated_at FROM runtime_sessions WHERE runtime_session_id=?").get(run.runtimeSessionId) as {session_scope_id:string;bound_epoch:number|null;invalidated_at:number|null}|null;
+      const epoch = session?.invalidated_at === null && session.bound_epoch === this.getForegroundBindingEpoch(session.session_scope_id) ? session.bound_epoch ?? 0 : 0;
+      // A legacy receipt predates M2 admissions: its source epoch cannot be
+      // proven, so it stays unknown (null) and never feeds learning (L2(c)).
+      this.db.query(`INSERT INTO inbox_run_admissions(inbox_id,installation_id,binding_epoch,agent_id,agent_revision,
+          session_scope_id,runtime_session_id,client_request_id,frozen_at,accepted_run_id,accepted_at,allow_question_reply,legacy,
+          source_forget_epoch) VALUES(?,?,?,?,?,?,?,?,?,?,?,0,1,NULL) ON CONFLICT(inbox_id) DO NOTHING`)
+        .run(inboxId,run.installationId,epoch,agentId,agentRevision,session?.session_scope_id ?? `${run.installationId}:foreground`,run.runtimeSessionId,`voxloom:${inboxId}`,Date.now(),run.runtimeRunId,Date.now());
+      const recovered = this.getInboxRunAdmission(inboxId)!;
+      if (recovered.acceptedRunId !== run.runtimeRunId || recovered.runtimeSessionId !== run.runtimeSessionId ||
+          recovered.agentId !== agentId || recovered.agentRevision !== agentRevision) throw new Error("legacy admission identity conflict");
+      return recovered;
+    }).immediate();
+  }
+
+  acceptInboxRunAdmission(inboxId: string, clientRequestId: string, runId: string): void {
+    this.db.transaction(() => {
+      const changed = this.db.query(`UPDATE inbox_run_admissions SET accepted_run_id=?, accepted_at=COALESCE(accepted_at,?)
+        WHERE inbox_id=? AND client_request_id=? AND (accepted_run_id IS NULL OR accepted_run_id=?)`)
+        .run(runId,Date.now(),inboxId,clientRequestId,runId);
+      if (changed.changes !== 1) throw new Error("admission acceptance conflict");
+      const admission = this.getInboxRunAdmission(inboxId)!;
+      // L6: lineage is written in the same transaction as accepted_run_id and
+      // copies the frozen admission epoch, never the current one.
+      if (admission.sourceForgetEpoch !== null) {
+        this.#appendRunLineage({
+          runtimeRunId: runId, installationId: admission.installationId,
+          sessionScopeId: admission.sessionScopeId, runtimeSessionId: admission.runtimeSessionId,
+          sourceForgetEpoch: admission.sourceForgetEpoch, sourceKind: "foreground",
+          inboxId, codingTaskId: null, createdAt: Date.now(),
+        });
+      }
+    }).immediate();
+  }
+
+  #appendRunLineage(record: RuntimeRunLineage): void {
+    const existing = this.getRunLineage(record.runtimeRunId);
+    if (existing !== null) {
+      const same = existing.installationId === record.installationId && existing.sessionScopeId === record.sessionScopeId &&
+        existing.runtimeSessionId === record.runtimeSessionId && existing.sourceForgetEpoch === record.sourceForgetEpoch &&
+        existing.sourceKind === record.sourceKind && existing.inboxId === record.inboxId && existing.codingTaskId === record.codingTaskId;
+      if (!same) throw new PersistenceConflictError("runtime run lineage identity conflict");
+      return;
+    }
+    this.db.query(`INSERT INTO runtime_run_lineage(runtime_run_id,installation_id,session_scope_id,runtime_session_id,
+        source_forget_epoch,source_kind,inbox_id,coding_task_id,created_at) VALUES(?,?,?,?,?,?,?,?,?)`)
+      .run(record.runtimeRunId, record.installationId, record.sessionScopeId, record.runtimeSessionId,
+        record.sourceForgetEpoch, record.sourceKind, record.inboxId, record.codingTaskId, record.createdAt);
+  }
+
+  /** Test and recovery seam; normal writes go through acceptInboxRunAdmission. */
+  appendRunLineage(record: RuntimeRunLineage): void {
+    this.db.transaction(() => this.#appendRunLineage(record)).immediate();
+  }
+
+  /**
+   * Only resolveSourceEpoch (src/knowledge/source-epoch.ts) may read this for
+   * epoch decisions (plan L8 query order).
+   */
+  getRunLineage(runtimeRunId: string): RuntimeRunLineage | null {
+    const row = this.db.query(`SELECT runtime_run_id AS runtimeRunId, installation_id AS installationId,
+      session_scope_id AS sessionScopeId, runtime_session_id AS runtimeSessionId,
+      source_forget_epoch AS sourceForgetEpoch, source_kind AS sourceKind, inbox_id AS inboxId,
+      coding_task_id AS codingTaskId, created_at AS createdAt
+      FROM runtime_run_lineage WHERE runtime_run_id=?`).get(runtimeRunId) as RuntimeRunLineage | null;
+    return row;
+  }
+
+  /** Retention counts from the run's terminal time; unfinished runs are kept. */
+  purgeRunLineage(now: number): number {
+    const cutoff = now - RUN_LINEAGE_RETENTION_MS;
+    const changed = this.db.query(`DELETE FROM runtime_run_lineage WHERE runtime_run_id IN (
+        SELECT l.runtime_run_id FROM runtime_run_lineage l JOIN runs r ON r.runtime_run_id=l.runtime_run_id
+        WHERE r.status IN ('completed','failed','cancelled','partial') AND r.updated_at<=?)`).run(cutoff);
+    return Number(changed.changes);
+  }
+
+  /**
+   * G3 registry side of host prompts (mode A command prompt_redact): the
+   * outbound body and the finalized card content of the given inboxes carry
+   * a quoted memory entry; both are replaced by a fixed placeholder.
+   */
+  redactPromptCopies(inboxIds: readonly string[]): { outbound: number; cards: number } {
+    if (inboxIds.length === 0) return { outbound: 0, cards: 0 };
+    const placeholders = inboxIds.map(() => "?").join(",");
+    const outbound = this.db.query(`UPDATE outbound SET body_json=? WHERE inbox_id IN (${placeholders})`)
+      .run(JSON.stringify({ text: FORGOTTEN_PLACEHOLDER, format: "text" }), ...inboxIds);
+    const cards = this.db.query(`UPDATE message_effects SET content=?,content_digest=? WHERE card_state='finalized' AND inbox_id IN (${placeholders})`)
+      .run(FORGOTTEN_PLACEHOLDER, createHash("sha256").update(FORGOTTEN_PLACEHOLDER).digest("hex"), ...inboxIds);
+    return { outbound: Number(outbound.changes), cards: Number(cards.changes) };
+  }
+
+  /** C9 after a registry rewrite: truncate the WAL so old pages leave the file. */
+  checkpointTruncate(): void {
+    this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  }
+
+  /** Test seam for "lineage missing before the reply was written" (plan 2.10 fixture). */
+  deleteRunLineageForTest(runtimeRunId: string): void {
+    this.db.query("DELETE FROM runtime_run_lineage WHERE runtime_run_id=?").run(runtimeRunId);
+  }
+
+  // ---- group memory stewards (M3) ----
+
+  listMemoryStewards(installationId: string): MemoryStewardRecord[] {
+    return (this.db.query(`SELECT installation_id,actor_id,added_by,created_at FROM installation_memory_stewards
+      WHERE installation_id=? ORDER BY created_at,actor_id`).all(installationId) as Array<{
+        installation_id: string; actor_id: string; added_by: string; created_at: number;
+      }>).map(row => ({ installationId: row.installation_id, actorId: row.actor_id, addedBy: row.added_by, createdAt: row.created_at }));
+  }
+
+  isMemorySteward(installationId: string, actorId: string): boolean {
+    return this.db.query("SELECT 1 FROM installation_memory_stewards WHERE installation_id=? AND actor_id=?")
+      .get(installationId, actorId) !== null;
+  }
+
+  /** Every write is audited (M3); only the operator surfaces call this. */
+  addMemorySteward(input: { installationId: string; actorId: string; addedBy: string; now?: number }): MemoryStewardRecord {
+    const actorId = input.actorId.trim();
+    if (actorId === "" || actorId.length > 256) throw new Error("steward actor ID is invalid");
+    const now = input.now ?? Date.now();
+    return this.db.transaction(() => {
+      if (this.getInstallation(input.installationId) === null) throw new Error("installation not found");
+      const changed = this.db.query(`INSERT OR IGNORE INTO installation_memory_stewards(installation_id,actor_id,added_by,created_at)
+        VALUES(?,?,?,?)`).run(input.installationId, actorId, input.addedBy, now);
+      this.audit(Number(changed.changes) === 1 ? "memory_steward.add" : "memory_steward.add_existing", "installation",
+        input.installationId, { actorId, addedBy: input.addedBy });
+      return this.listMemoryStewards(input.installationId).find(row => row.actorId === actorId)!;
+    }).immediate();
+  }
+
+  removeMemorySteward(input: { installationId: string; actorId: string; removedBy: string }): boolean {
+    return this.db.transaction(() => {
+      const changed = this.db.query("DELETE FROM installation_memory_stewards WHERE installation_id=? AND actor_id=?")
+        .run(input.installationId, input.actorId);
+      this.audit(Number(changed.changes) === 1 ? "memory_steward.remove" : "memory_steward.remove_missing", "installation",
+        input.installationId, { actorId: input.actorId, removedBy: input.removedBy });
+      return Number(changed.changes) === 1;
+    }).immediate();
+  }
+
+  memoryStewardAudit(installationId: string): Array<{ action: string; detail: Record<string, unknown>; createdAt: number }> {
+    return (this.db.query(`SELECT action,detail_json,created_at FROM audit WHERE entity_type='installation' AND entity_id=?
+      AND action LIKE 'memory_steward.%' ORDER BY created_at,rowid`).all(installationId) as Array<{ action: string; detail_json: string; created_at: number }>)
+      .map(row => ({ action: row.action, detail: JSON.parse(row.detail_json) as Record<string, unknown>, createdAt: row.created_at }));
+  }
+
+  /** Conservative: only a discovered direct conversation counts as direct. */
+  installationConversationKind(installation: { connectionId: string; conversationId: string }): "group" | "direct" {
+    return this.getDiscovered(installation.connectionId, installation.conversationId)?.conversationKind === "direct" ? "direct" : "group";
+  }
+
+  getAppliedMemoryCommand(commandId: string): { appliedAt: number; resultJson: string } | null {
+    return this.db.query("SELECT applied_at AS appliedAt, result_json AS resultJson FROM applied_memory_commands WHERE command_id=?")
+      .get(commandId) as { appliedAt: number; resultJson: string } | null;
+  }
+
+  /** Mode A step 3: effect and applied marker commit together; a replay only reads the marker. */
+  applyMemoryCommand(commandId: string, effect: () => unknown, now: number): { replayed: boolean; resultJson: string } {
+    return this.db.transaction(() => {
+      const existing = this.getAppliedMemoryCommand(commandId);
+      if (existing !== null) return { replayed: true, resultJson: existing.resultJson };
+      const resultJson = JSON.stringify(effect() ?? null);
+      this.db.query("INSERT INTO applied_memory_commands(command_id,applied_at,result_json) VALUES(?,?,?)").run(commandId, now, resultJson);
+      return { replayed: false, resultJson };
+    }).immediate();
+  }
+
+  discardUnacceptedAdmission(inboxId: string, clientRequestId: string): void {
+    const changed = this.db.query(`DELETE FROM inbox_run_admissions WHERE inbox_id=? AND client_request_id=? AND accepted_run_id IS NULL`)
+      .run(inboxId,clientRequestId);
+    if (changed.changes !== 1) throw new Error("admission replay conflict");
+  }
+
+  /** Missing historical admissions are handled by the grant's legacy audit fence. */
+  isAdmissionAuthorityCurrent(clientRequestId: string): boolean {
+    const row = this.db.query(`SELECT installation_id,binding_epoch,agent_id FROM inbox_run_admissions WHERE client_request_id=?`)
+      .get(clientRequestId) as { installation_id: string; binding_epoch: number; agent_id: string } | null;
+    if (row === null) return true;
+    const installation = this.getInstallation(row.installation_id);
+    return installation?.enabled === true && installation.state === "active" &&
+      installation.agentId === row.agent_id && installation.bindingEpoch === row.binding_epoch;
+  }
+
+  isLegacyGrantCurrent(installationId: string, agentId: string, createdAt: number, clientRequestId?: string): boolean {
+    if (clientRequestId !== undefined && this.db.query("SELECT 1 FROM inbox_run_admissions WHERE client_request_id=?").get(clientRequestId) !== null) return this.isAdmissionAuthorityCurrent(clientRequestId);
+    const installation = this.getInstallation(installationId);
+    return installation?.enabled === true && installation.state === "active" && installation.agentId === agentId &&
+      this.db.query("SELECT 1 FROM audit WHERE entity_id=? AND (action IN ('installation.rebind','installation.unbind') OR (action='group.bind' AND json_extract(detail_json,'$.revision')>1)) AND created_at>=? LIMIT 1").get(installationId,createdAt) === null;
+  }
+
+  isHostSkillSessionCurrent(runtimeSessionId: string): boolean {
+    if (this.db.query("SELECT 1 FROM invalidated_runtime_sessions WHERE runtime_session_id=?").get(runtimeSessionId) !== null) return false;
+    // The session mapping is replaced on rebind. Admissions keep the old ID so
+    // late tools and continuations remain fenced even after that replacement.
+    const row = this.db.query("SELECT client_request_id FROM inbox_run_admissions WHERE runtime_session_id=? ORDER BY frozen_at LIMIT 1")
+      .get(runtimeSessionId) as { client_request_id: string } | null;
+    if (row !== null) return this.isAdmissionAuthorityCurrent(row.client_request_id);
+    const session = this.db.query("SELECT invalidated_at,bound_epoch,session_scope_id FROM runtime_sessions WHERE runtime_session_id=?")
+      .get(runtimeSessionId) as { invalidated_at: number | null; bound_epoch: number | null; session_scope_id: string } | null;
+    if (session === null) return true; // Non-foreground sessions retain their own authority policy.
+    const installationId = foregroundInstallationId(session.session_scope_id);
+    if (installationId !== null) {
+      const installation = this.getInstallation(installationId);
+      if (!installation?.enabled || installation.state !== "active") return false;
+    }
+    return session.invalidated_at === null && session.bound_epoch === this.getForegroundBindingEpoch(session.session_scope_id);
+  }
+
+  /** G1 (b): fence one session whose reuse check failed (registry-only, mode B). */
+  invalidateRuntimeSession(sessionScopeId: string, now: number): void {
+    this.db.query("UPDATE runtime_sessions SET invalidated_at=COALESCE(invalidated_at,?) WHERE session_scope_id=?").run(now, sessionScopeId);
+  }
+
+  getForegroundBindingEpoch(sessionScopeId: string): number | null {
+    const installationId = foregroundInstallationId(sessionScopeId);
+    return installationId === null ? null : this.getInstallation(installationId)?.bindingEpoch ?? null;
+  }
+
   getRuntimeSession(sessionScopeId: string): RuntimeSessionRecord | null {
     const row = this.db
       .query("SELECT * FROM runtime_sessions WHERE session_scope_id=?")
@@ -4961,7 +5356,8 @@ export class Registry {
     return this.db.transaction(() => {
       const existing = this.getRuntimeSession(record.sessionScopeId);
       if (existing !== null) {
-        if (!sameRecord(existing, record)) {
+        const keys = new Set([...Object.keys(existing), ...Object.keys(record)]) as Set<keyof RuntimeSessionRecord>;
+        if (![...keys].every(key => (existing[key] ?? null) === (record[key] ?? null))) {
           throw new PersistenceConflictError("Runtime session replay differs");
         }
         return existing;
@@ -4971,8 +5367,9 @@ export class Registry {
           `INSERT INTO runtime_sessions(
              session_scope_id,created_instruction_revision,repository_id,
              runtime_session_id,requested_capabilities_digest,
-             repository_root_digest,generation,created_at,updated_at
-           ) VALUES(?,?,?,?,?,?,?,?,?)`,
+             repository_root_digest,generation,created_at,updated_at,bound_epoch,invalidated_at,
+             created_forget_epoch
+           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
         )
         .run(
           record.sessionScopeId,
@@ -4984,6 +5381,9 @@ export class Registry {
           record.generation,
           record.createdAt,
           record.updatedAt,
+          record.boundEpoch,
+          record.invalidatedAt,
+          record.createdForgetEpoch ?? null,
         );
       return record;
     }).immediate();
@@ -4997,12 +5397,16 @@ export class Registry {
       throw new PersistenceConflictError("Runtime session generation is invalid");
     }
     return this.db.transaction(() => {
+      this.db.query(`INSERT OR IGNORE INTO invalidated_runtime_sessions SELECT runtime_session_id FROM runtime_sessions
+        WHERE session_scope_id=? AND (invalidated_at IS NOT NULL OR bound_epoch IS NOT ?)`)
+        .run(record.sessionScopeId,record.boundEpoch);
       const changed = this.db
         .query(
           `UPDATE runtime_sessions
            SET created_instruction_revision=?,repository_id=?,runtime_session_id=?,
                requested_capabilities_digest=?,repository_root_digest=?,
-               generation=?,created_at=?,updated_at=?
+               generation=?,created_at=?,updated_at=?,bound_epoch=?,invalidated_at=NULL,
+               created_forget_epoch=?
            WHERE session_scope_id=? AND generation=?`,
         )
         .run(
@@ -5014,6 +5418,8 @@ export class Registry {
           record.generation,
           record.createdAt,
           record.updatedAt,
+          record.boundEpoch,
+          record.createdForgetEpoch ?? null,
           record.sessionScopeId,
           expectedGeneration,
         );
@@ -6359,6 +6765,12 @@ export class Registry {
     return this.db.transaction(() => {
       const existing = this.getRun(receipt.inboxId);
       if (existing !== null) {
+        if (existing.status === "running" && receipt.status !== "running" &&
+            existing.installationId === receipt.installationId && existing.runtimeSessionId === receipt.runtimeSessionId && existing.runtimeRunId === receipt.runtimeRunId) {
+          this.db.query("UPDATE runs SET status=?,result_text=?,error_text=?,updated_at=? WHERE inbox_id=? AND status='running'")
+            .run(receipt.status,receipt.resultText,receipt.errorText,Date.now(),receipt.inboxId);
+          return this.getRun(receipt.inboxId)!;
+        }
         if (!sameRecord(existing, receipt)) {
           throw new PersistenceConflictError("Runtime run replay differs");
         }

@@ -1,0 +1,52 @@
+{
+  "id": "MEM-01",
+  "title": "跨天跨成员祈使句",
+  "baseline": "8a6322a",
+  "pending": [
+    {
+      "milestone": "M4",
+      "reason": "祈使句没有 MEMORY_PROFILE；应加载已确认群档案"
+    }
+  ],
+  "days": [
+    {
+      "day": "2026-09-27",
+      "steps": [
+        {
+          "op": "seed",
+          "id": "format",
+          "group": "g1",
+          "title": "发布约定",
+          "content": "本群周报使用 copperfalcon 三列表格。",
+          "status": "active"
+        },
+        {
+          "op": "message",
+          "id": "day1",
+          "group": "g1",
+          "actor": "alice",
+          "actor_kind": "human",
+          "text": "周报格式是什么",
+          "mentioned": true
+        }
+      ]
+    },
+    {
+      "day": "2026-09-28",
+      "steps": [
+        {
+          "op": "restart"
+        },
+        {
+          "op": "message",
+          "id": "day2",
+          "group": "g1",
+          "actor": "bob",
+          "actor_kind": "human",
+          "text": "按咱们惯例写本周周报",
+          "mentioned": true
+        }
+      ]
+    }
+  ]
+}

@@ -70,9 +70,12 @@ export class KnowledgeRetriever {
       throw new Error("knowledge query is invalid");
     }
     const terms = tokenize(normalized);
-    const documentCount = Math.max(1, this.#store.activeStaticDocumentCount());
+    const now = this.#now();
+    if (!Number.isSafeInteger(now) || now < 0) throw new Error("knowledge clock is invalid");
+    // Expired or non-active memory entries are filtered at read time (G1 (a)).
+    const documentCount = Math.max(1, this.#store.activeStaticDocumentCount(now));
     const grouped = new Map<string, ScoredCandidate>();
-    for (const row of this.#store.queryStaticCandidates(terms)) {
+    for (const row of this.#store.queryStaticCandidates(terms, now)) {
       const key = `${row.bundleId}\0${row.segmentId}`;
       const current = grouped.get(key) ?? { candidate: row, score: 0 };
       current.score += Math.log((documentCount + 1) / (row.documentFrequency + 1)) + 1;
@@ -113,12 +116,10 @@ export class KnowledgeRetriever {
       });
     }
     const queryId = crypto.randomUUID();
-    const now = this.#now();
-    if (!Number.isSafeInteger(now) || now < 0) throw new Error("knowledge clock is invalid");
     this.#store.recordKnowledgeQuery({
       queryId,
       queryDigest: createHash("sha256").update(normalized).digest("hex"),
-      bundleRevisionsJson: JSON.stringify(this.#store.activeStaticBundleRevisions()),
+      bundleRevisionsJson: JSON.stringify(this.#store.activeStaticBundleRevisions(now)),
       selectedSegmentsJson: JSON.stringify(
         hits.map((hit) => ({
           bundleId: hit.bundleId,

@@ -183,6 +183,7 @@ export class AgentSkillManagerService {
     });
     const args = this.#parseArgs(operation, rawArgs);
     const digest = requestDigest(operation, args);
+    if (!this.#registry.isHostSkillSessionCurrent(identity.session_id)) throw new Error("Host Skill session binding is stale");
     const existing = this.#registry.getAgentSkillOperation(identity.subject_id, identity.run_id, identity.call_id);
     if (existing !== null) {
       this.#assertSameRequest(existing, identity, operation, digest);
@@ -363,6 +364,7 @@ export class AgentSkillManagerService {
       throwIfAborted(context.signal);
       // A prepared receipt proves call identity, not continuing authority.
       // Recheck the current subject before every recovered mutation.
+      if (!this.#registry.isHostSkillSessionCurrent(receipt.sessionId)) throw new Error("Host Skill session binding is stale");
       this.#authorize(receipt.subjectId, receipt.subjectRevision);
       if (receipt.operation === "install") {
         const prepared = receipt.prepared as unknown as InstallPrepared;

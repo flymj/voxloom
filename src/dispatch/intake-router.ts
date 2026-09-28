@@ -148,9 +148,13 @@ function hasExplicitWriteAuthorization(message: string): boolean {
       hasChineseWriteAuthorization(clause)
     );
 }
+/**
+ * Non-assistant routes carry the source epoch of their reply text (L6/L8):
+ * the intake input epoch, or the existing task's frozen epoch on replay.
+ */
 export type IntakeRoute =
   | { kind: "assistant" }
-  | {
+  | ({
       kind: "coding";
       task: CodingTaskRecord;
       schedule: CodingTaskScheduleRecord;
@@ -161,9 +165,11 @@ export type IntakeRoute =
         | "foreign_owned"
         | "terminal";
       message: string;
-    }
-  | { kind: "clarification"; message: string }
-  | { kind: "refusal"; message: string };
+    } & { sourceForgetEpoch: number | null })
+  | { kind: "clarification"; message: string; sourceForgetEpoch: number | null }
+  | { kind: "refusal"; message: string; sourceForgetEpoch: number | null };
+
+const STALE_REFERENCE_NOTE = "引用的旧结果因为之后发生过遗忘，已不可用。";
 
 export class IntakeRouter {
   private readonly delegateProbe: QcaDelegateProbe | undefined;
@@ -195,8 +201,14 @@ export class IntakeRouter {
       actorDisplayName: string;
       text: string;
     }>;
+    /**
+     * L8 step 1: the forget epoch the conversation context was assembled
+     * under. Required: the router never reads the current epoch itself.
+     */
+    sourceForgetEpoch: number | null;
   }): Promise<IntakeRoute> {
     const { installation, inbox, agent, now, workspace } = input;
+    const inputEpoch = input.sourceForgetEpoch;
     const commands = new IntakeDecisionCommandService(workspace, { now: () => now });
     const existing = this.codingTasks.existingForInbox(
       installation,
@@ -240,6 +252,7 @@ export class IntakeRouter {
         task: existing,
         schedule,
         ownership,
+        sourceForgetEpoch: workspace.getCodingTaskSourceForgetEpoch(existing.taskId),
         message: ownership === "foreground_owned"
           ? renderCodingTaskForegroundPreamble(existing.taskBrief)
           : ownership === "foreground_deferred"
@@ -293,7 +306,8 @@ export class IntakeRouter {
       inboxId: inbox.inboxId,
       agentId: agent.agentId,
       correlationId: inbox.inboxId,
-      sessionScopeId: `intake:${inbox.inboxId}`,
+      // L8 step 2: intake sessions are split by input epoch.
+      sessionScopeId: `intake:${inbox.inboxId}:fe${inputEpoch ?? "unknown"}`,
       workspaceId: installation.workspaceId,
       instructionRevision: agent.revision,
       modelId: agent.modelId,
@@ -319,7 +333,10 @@ export class IntakeRouter {
       codingExecutionMode: agent.codingExecutionMode,
       inboxAttemptNumber: Math.max(1, inbox.attemptCount),
       maxInboxAttempts: this.briefBudget.maxInboxAttempts ?? 3,
+      sourceForgetEpoch: inputEpoch,
     });
+    // L8 step 3: a recorded (or replayed) decision keeps its own frozen epoch.
+    const decisionEpoch = record.state === "recorded" ? record.sourceForgetEpoch : inputEpoch;
     if (record.state === "failed") {
       if (assistant) {
         return { kind: "assistant" };
@@ -329,16 +346,17 @@ export class IntakeRouter {
         message: record.failureClass === "low_confidence"
           ? LEGACY_LOW_CONFIDENCE_QUESTION
           : INTAKE_SERVICE_FAILURE_MESSAGE,
+        sourceForgetEpoch: decisionEpoch,
       };
     }
     const decision = record.decision;
     if (decision.status === "clarification_required") {
-      return { kind: "clarification", message: decision.question };
+      return { kind: "clarification", message: decision.question, sourceForgetEpoch: decisionEpoch };
     }
     if (decision.route === "sync_answer") {
       return assistant
         ? { kind: "assistant" }
-        : { kind: "refusal", message: CODING_ONLY_CLARIFICATION };
+        : { kind: "refusal", message: CODING_ONLY_CLARIFICATION, sourceForgetEpoch: decisionEpoch };
     }
     if (!coding) {
       throw new RuntimeHostError(
@@ -367,7 +385,7 @@ export class IntakeRouter {
         // grants no assistant capability at all, it clarifies instead.
         return assistant
           ? { kind: "assistant" }
-          : { kind: "clarification", message: DELEGATE_UNAVAILABLE_CLARIFICATION };
+          : { kind: "clarification", message: DELEGATE_UNAVAILABLE_CLARIFICATION, sourceForgetEpoch: decisionEpoch };
       }
       if (
         inbox.event.conversationKind !== "group" &&
@@ -385,6 +403,7 @@ export class IntakeRouter {
         inbox,
         agent,
         delegate,
+        sourceForgetEpoch: decisionEpoch,
         brief: decision.brief,
         acknowledgement,
         admittedAt: now,
@@ -399,6 +418,7 @@ export class IntakeRouter {
         schedule,
         ownership: "background_queued",
         message: acknowledgement,
+        sourceForgetEpoch: decisionEpoch,
       };
     }
     if (decision.schemaVersion === "voxloom.intake-decision.v3") {
@@ -406,13 +426,13 @@ export class IntakeRouter {
       if (selected.some(item => !repositories.some(binding =>
         binding.codingWorkspaceId === item.codingWorkspaceId &&
         (item.accessMode === "read_only" || binding.accessMode === "controlled_write")
-      ))) return { kind: "refusal", message: "所选仓库未授权或不允许修改，请检查会话的仓库绑定。" };
+      ))) return { kind: "refusal", message: "所选仓库未授权或不允许修改，请检查会话的仓库绑定。", sourceForgetEpoch: decisionEpoch };
       codingWorkspace = repositories.find(item => item.codingWorkspaceId === decision.defaultRepositoryId)?.workspace ?? null;
     } else if (installation.repositoryBindings.length > 1) {
-      return { kind: "clarification", message: "这个会话绑定了多个仓库。请说明本次任务涉及哪些仓库：" + repositories.map(item => item.workspace.displayName).join("、") + "。" };
+      return { kind: "clarification", message: "这个会话绑定了多个仓库。请说明本次任务涉及哪些仓库：" + repositories.map(item => item.workspace.displayName).join("、") + "。", sourceForgetEpoch: decisionEpoch };
     }
     if (codingWorkspace === null || !codingWorkspace.enabled) {
-      return { kind: "refusal", message: CODING_WORKSPACE_UNAVAILABLE };
+      return { kind: "refusal", message: CODING_WORKSPACE_UNAVAILABLE, sourceForgetEpoch: decisionEpoch };
     }
     const requiresWrite = decision.requiresWrite &&
       hasExplicitWriteAuthorization(inbox.event.text);
@@ -427,15 +447,18 @@ export class IntakeRouter {
       inbox.event.conversationKind,
     );
     const taskAgent = agent;
-    const referenceResultIds = this.codingTasks.referenceResultIdsForMessage(
+    const references = this.codingTasks.referenceResultsForMessage(
       installation,
       inbox.event.text,
+      decisionEpoch,
     );
+    const referenceResultIds = references.resultIds;
     let admitted = this.codingTasks.admitForIntake({
       installation,
       inbox,
       agent: taskAgent,
       codingWorkspace,
+      sourceForgetEpoch: decisionEpoch,
       brief: decision.brief,
       backgroundAcknowledgement: acknowledgement,
       workerId: this.worker.workerId,
@@ -490,7 +513,8 @@ export class IntakeRouter {
           ? "foreground_deferred"
           : "foreign_owned"
         : admitted.disposition,
-      message,
+      message: references.staleDropped ? `${message}\n\n${STALE_REFERENCE_NOTE}` : message,
+      sourceForgetEpoch: decisionEpoch,
     };
   }
 }
