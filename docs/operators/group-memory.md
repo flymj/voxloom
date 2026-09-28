@@ -89,6 +89,16 @@ member. Leading request words and time words are ignored when deciding who a
 sentence is about. A personal detail (birthday, illness, leave, family and
 similar) whose subject is not clearly the group is never stored as an active
 entry, not even from a steward: it waits as pending for a steward to judge.
+The same holds for any other statement whose subject is a person, whatever it
+says (`记住：张三在做化疗`, `记住：张三住西二旗`, `记住：Alice's birthday is May 1`,
+`记住：张三被裁了`): a sentence or clause that starts with a Chinese name
+(a common surname and one or two characters), `小王`/`老李`, `王总`/`李经理`,
+a pronoun, a Latin handle, an English name followed by a verb, or that holds
+an @mention or `X's`, is held as pending, even from a steward. Health,
+residence, contact, employment and money words anywhere in the text do the
+same. Some group rules that start with a person's name (`张三负责发布`) or with
+a rare word that begins like a surname therefore also wait for a steward; a
+steward confirms them with `确认沉淀 <短码>`.
 Group rooms never store member-scoped or `preference` entries from any source.
 
 Who confirmed an entry is recorded with the confirmer's role at that moment.
@@ -187,6 +197,11 @@ A failed check 1–3 cancels the digest for that day. When only check 4 fails
 cancelled and a new one lists the entries that are left, or the day is
 `skipped_empty` when none is left. A day with nothing to list is
 `skipped_empty` and sends nothing.
+
+If the outbox command that records a digest in the workspace has failed for
+good (`dead`, see `voxloom doctor`), the digest announcement is cancelled
+instead of being retried; that day's row stays `planned` until the operator
+looks at the dead command.
 
 `--memory-model` sets the model the observer and Dream use; without it they
 use the Agent's model. Foreground answers always use the Agent's model. The
