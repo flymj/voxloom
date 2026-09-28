@@ -83,7 +83,8 @@ curl -X POST https://<server>/api/auth/v1/tokens \
 
 The run gets `robot_push` only, and every push needs `确认推送 CODE`. The code
 reaches the owner only as a Chat host notice, which Aerie shows as a
-confirmation card. Web Chat sessions, guests, other users, group rooms and
+confirmation card, and only the scoped token can answer it (a web session
+posting `确认推送 CODE` in the direct room gets `push_confirm_scope_required`). Web Chat sessions, guests, other users, group rooms and
 Agent-authored messages never get a push path. Revoke the token to end the
 capability (`DELETE /api/auth/v1/tokens/<id>`). The owner decisions and the
 design are in

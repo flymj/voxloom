@@ -177,7 +177,7 @@ The Agent calls `robot_push.list` and `robot_push.send`. Refusals use the explic
 | **D1** | Chat-originated pushes **always** require `确认推送 CODE` (M1–M3). | The envelope accepts only `confirm: "always"`. The grant is recorded with `confirm_always=1`. `RobotPushBroker.send` never sends directly for such a grant. |
 | **D2** | **Only the Agent's owner** may initiate. | ChatHttp (`push_intent_owner_required`), `ChatStore.admitMessage`, and the worker's `chatRunSchema` (`initiatorUserId === ownerAccountId`). |
 | **D3** | **Scopes on the existing `vlu_` tokens**, not a separate Aerie operator credential. | `account_access_tokens.push_initiate` (`robot_push:initiate`), issued only from a password session (`POST /api/auth/v1/tokens {"scopes":[...]}`). `AccountHttp.pushInitiator` accepts only a bearer token carrying that scope. |
-| **D4** | **Aerie only first.** The same path is not opened on web Chat. | Cookie sessions, guests and unscoped tokens get `push_intent_scope_required`. Host notices (`/rooms/:id/notices`, `host_notice` live events) are served only to a scoped bearer. |
+| **D4** | **Aerie only first.** The same path is not opened on web Chat. | Cookie sessions, guests and unscoped tokens get `push_intent_scope_required`. Host notices (`/rooms/:id/notices`, `host_notice` live events) are served only to a scoped bearer. Answering a push (`确认推送/取消推送 CODE` in a direct room) also needs that scoped client (`push_confirm_scope_required`). |
 | **D5** | **Group rooms are excluded.** | ChatHttp, `ChatStore` and `chatRunSchema` refuse with `push_intent_room_not_direct`. `ChatStore.#hostNotice` ignores non-direct runs. |
 
 ## 7. M1 implementation notes (VoxLoom)
@@ -206,6 +206,8 @@ The Agent calls `robot_push.list` and `robot_push.send`. Refusals use the explic
   - The scheduler sends a Chat-origin prompt as `audience: "requester_notice"`. `ChatAdapter` emits it as a `host_notice` output on the push run, and the run stays open until the prompt is recorded.
   - The platform stores the notice outside `chat_messages`, so it is never in snapshots, history or relays, and serves it only to the initiator's scoped client.
   - `确认推送 CODE` / `取消推送 CODE` from the requester in the same direct room is handled before any run (routine commands stay unavailable in Chat).
+  - Confirmation therefore needs three things: the scoped client, the code, and being the requester. `ChatHttp` refuses the fixed command text in a direct room from a web session, guest or unscoped token with `push_confirm_scope_required`, before admission. The dispatcher then applies the requester-only rule. Other text, and group rooms (which have no push path), are unaffected.
+  - The live stream re-reads the scope whenever a `host_notice` is due, and a skipped notice still advances the stream cursor. Revoking the token ends the stream at the next tick (≤ 250 ms), because every tick re-authenticates the credential. Scopes cannot change on an existing token.
 - **Known limits.**
   - Delivery-failure notices after the push run has closed have no Chat run to ride on and are dropped. Aerie sees the command reply ("已确认，正在推送…") but not the later delivery result. This is an M3 follow-up.
   - The platform's 10-minute run limit also bounds how long a push run can wait for its prompt; in practice the prompt is written within one scheduler tick.
@@ -214,5 +216,7 @@ The Agent calls `robot_push.list` and `robot_push.send`. Refusals use the explic
 
 - **No parallel delivery channel.** Aerie never calls a DingTalk webhook, never holds robot credentials, and never sends a push itself.
 - **Authority comes only from the human's authenticated turn.** Facilitation output, discussion transcripts, memory, knowledge and skills (including this one) are never push authority.
+- **Only `robot_push` among host capabilities.** A push-intent run gets no other host capability (no `group_memory`, host skills or routines) and no repository, skills, knowledge or web access. It keeps the Runtime-mandatory native `read` of its own per-room Chat workspace (§7), which holds only that room's material. Stripping native capabilities needs a Runtime change and is not planned.
 - **Bot-authored Chat stays excluded.** Unauthenticated, guest, unscoped, cookie and bot- or Agent-authored Chat messages keep granting nothing.
 - **The confirmation code stays hidden.** Aerie's model and the VoxLoom Agent never see a code, and Aerie never answers one without the person's click.
+- **No web confirmation path.** Web sessions, guests and unscoped tokens can neither read a code nor answer one (D4).

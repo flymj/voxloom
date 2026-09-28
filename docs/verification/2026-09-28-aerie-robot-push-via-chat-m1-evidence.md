@@ -3,6 +3,7 @@
 - Design: `docs/superpowers/specs/2026-09-28-aerie-robot-push-via-chat-design.md`. The owner decisions D1–D5 are recorded in §6 and the implementation notes in §7.
 - Starting points: VoxLoom `82cbe35` and Aerie as on disk. flyclaw-runtime `7269a30d` is unchanged.
 - Nothing is committed: this session cannot run git on the box (no shell and no `.git` write). Nothing is pushed.
+- **Status (2026-09-28, after review):** the owner committed M1 locally as VoxLoom `5504f04` (on `82cbe35`). M2b/M3 landed in Aerie `3c71c4b`, so "Not done / next" below is historical. The unified review is `2026-09-28-aerie-robot-push-unified-review.md` (PASS WITH NITS), and nit closure is in `2026-09-28-aerie-robot-push-nit-closure.md`.
 
 ## What landed
 
@@ -46,7 +47,7 @@
 - **Confirmation flow:**
   - the prompt is a host notice and never a room message;
   - the run stays open until the prompt is handed over;
-  - an intruder cannot confirm;
+  - an intruder cannot confirm (the intruder's reply is asserted since the nit closure; before that it was shown only by the owner's later confirm succeeding);
   - the requester's `确认推送 CODE` confirms before any model run.
 - **RuntimeHost (real embedded Runtime):**
   - Chat without the policy gets no tool;

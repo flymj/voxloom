@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { llmGateway } from "@aerie/agent-core";
 
 import { AccountHttp } from "../src/accounts/http.ts";
+import type { AccountWorkerPool } from "../src/accounts/worker-manager.ts";
 import { ACCOUNT_SCHEMA, AccountStore } from "../src/accounts/store.ts";
 import { AnnouncementScheduler } from "../src/announcements/scheduler.ts";
 import { ChatAdapter, ensureChatConnection } from "../src/channels/chat/adapter.ts";
@@ -13,6 +14,7 @@ import { ChatHttp } from "../src/chat/http.ts";
 import { agentActorId, runtimeConversationId, type ChatActor, type ChatRun, type PublishedAgent, type WorkerChatOutput } from "../src/chat/model.ts";
 import { PUSH_INTENT_SCHEMA, type PushIntentEnvelope } from "../src/chat/push-intent.ts";
 import { ChatStore } from "../src/chat/store.ts";
+import { ChatWorkerClient } from "../src/chat/worker-client.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { Dispatcher } from "../src/dispatch/dispatcher.ts";
 import { RobotPushBroker } from "../src/notify/robot-push-broker.ts";
@@ -183,6 +185,158 @@ describe("Chat ingest accepts a push intent only from the owner's scoped client 
     const listed = await p.call(`/rooms/${room}/notices`, { bearer: scoped });
     expect(listed.status).toBe(200);
     expect(((await listed.json()) as { notices: unknown[] }).notices).toHaveLength(1);
+  });
+});
+
+describe("review nits N2–N4: guests, confirm commands, live notices, worker page mapping", () => {
+  test("a guest can neither send an envelope nor read notices", async () => {
+    const p = await platform();
+    const session = await p.call("/session");
+    expect(session.status).toBe(200);
+    const guest = await session.json() as { guestToken: string; user: { userId: string } };
+    expect(guest.guestToken).toMatch(/^vlg_/u);
+    const opened = await p.call("/rooms/direct", { bearer: guest.guestToken, body: { agentRef: { ownerAccountId: p.agent.ownerAccountId, agentId: p.agent.agentId } } });
+    expect(opened.status).toBe(200);
+    const room = (await opened.json() as { room: { id: string } }).room.id;
+    const sent = await p.call(`/rooms/${room}/messages`, { bearer: guest.guestToken, key: "gu1",
+      body: { body: "把周报推送到运维群", push_intent: envelope(guest.user.userId) } });
+    expect(sent.status).toBe(403);
+    expect(await sent.json()).toMatchObject({ code: "push_intent_scope_required" });
+    expect((await p.call(`/rooms/${room}/notices`, { bearer: guest.guestToken })).status).toBe(403);
+    // Guests cannot answer a push either (N2).
+    const answer = await p.call(`/rooms/${room}/messages`, { bearer: guest.guestToken, key: "gu2", body: { body: "确认推送 ABC234" } });
+    expect(answer.status).toBe(403);
+    expect(await answer.json()).toMatchObject({ code: "push_confirm_scope_required" });
+    expect(p.store.activeRuns()).toEqual([]);
+  });
+
+  test("确认推送/取消推送 CODE in a direct room needs the scoped client; other text and group rooms are unaffected", async () => {
+    const p = await platform();
+    const room = await p.direct(p.alice.sessionToken);
+    const scoped = p.token(p.alice.user.userId, ["robot_push:initiate"]);
+    const send = async (auth: { cookie?: string; bearer?: string }, text: string, key: string, roomId = room) =>
+      await p.call(`/rooms/${roomId}/messages`, { ...auth, key, body: { body: text } });
+    for (const [auth, key] of [[{ cookie: p.alice.sessionToken }, "w1"], [{ bearer: p.token(p.alice.user.userId) }, "w2"]] as const) {
+      const refused = await send(auth, "确认推送 ABC234", key);
+      expect(refused.status).toBe(403);
+      expect(await refused.json()).toMatchObject({ code: "push_confirm_scope_required" });
+    }
+    const cancel = await send({ cookie: p.alice.sessionToken }, "取消推送：abc234。", "w3");
+    expect(cancel.status).toBe(403);
+    expect(p.store.activeRuns()).toEqual([]);
+    // Aerie's confirm card posts with the scoped bearer: accepted as a plain message.
+    expect((await send({ bearer: scoped }, "确认推送 ABC234", "a1")).status).toBe(201);
+    // Text that is not the fixed command still reaches the Agent from the web.
+    expect((await send({ cookie: p.alice.sessionToken }, "确认推送的流程是什么？", "w4")).status).toBe(201);
+    // Group rooms have no push path (D5), so the gate does not apply there.
+    const group = await p.call("/rooms/group", { cookie: p.alice.sessionToken, body: { title: "G", members: [p.agent.id] } });
+    const groupId = (await group.json() as { room: { id: string } }).room.id;
+    expect((await send({ cookie: p.alice.sessionToken }, "确认推送 ABC234", "g1", groupId)).status).toBe(201);
+  });
+
+  test("live host_notice frames reach only the scoped stream; revoking the token ends it", async () => {
+    const p = await platform();
+    const room = await p.direct(p.alice.sessionToken);
+    const issued = p.accounts.issueAccessToken(p.alice.user.userId, p.origin, Date.now(), { scopes: ["robot_push:initiate"] });
+    expect((await p.call(`/rooms/${room}/messages`, { bearer: issued.token, key: "s1",
+      body: { body: "推送到运维群", push_intent: envelope(p.alice.user.userId, { source_text: "推送到运维群" }) } })).status).toBe(201);
+    const [run] = p.store.activeRuns();
+    const open = async (headers: Record<string, string>) => {
+      const response = (await p.server.handle(new Request(`${p.origin}/api/chat/v1/live`, { headers })))!;
+      expect(response.status).toBe(200);
+      return response.body!.getReader();
+    };
+    const decoder = new TextDecoder();
+    const readUntil = async (reader: { read: () => Promise<{ done: boolean; value?: Uint8Array }> }, marker: string) => {
+      let text = "";
+      while (!text.includes(marker)) {
+        const part = await reader.read();
+        if (part.done) break;
+        text += decoder.decode(part.value);
+      }
+      return text;
+    };
+    const scopedStream = await open({ authorization: `Bearer ${issued.token}` });
+    const cookieStream = await open({ cookie: `voxloom_session=${p.alice.sessionToken}` });
+    const unscopedStream = await open({ authorization: `Bearer ${p.token(p.alice.user.userId)}` });
+    p.store.output(run!.runId, 1, { messageKey: "notice:x", body: "确认推送 ABC234", state: "published", streamId: "notice:x", streamSeq: 1, kind: "host_notice" });
+    p.store.output(run!.runId, 2, { messageKey: "reply", body: "推送请求已提交", state: "published", streamId: "reply", streamSeq: 1 });
+    const scopedText = await readUntil(scopedStream, "推送请求已提交");
+    expect(scopedText).toContain('"type":"host_notice"');
+    expect(scopedText).toContain("ABC234");
+    for (const reader of [cookieStream, unscopedStream]) {
+      const text = await readUntil(reader, "推送请求已提交");
+      expect(text).toContain("推送请求已提交"); // the stream moved past the skipped notice
+      expect(text).not.toContain("host_notice");
+      expect(text).not.toContain("ABC234");
+      await reader.cancel();
+    }
+    p.accounts.revokeAccessToken(p.alice.user.userId, issued.tokenId);
+    let ended = false;
+    while (!ended) ended = (await scopedStream.read()).done;
+    expect(ended).toBe(true);
+  });
+
+  test("ChatWorkerClient keeps kind:host_notice from the worker page, and the platform stores it as a notice", async () => {
+    const p = await platform();
+    const room = await p.direct(p.alice.sessionToken);
+    const scoped = p.token(p.alice.user.userId, ["robot_push:initiate"]);
+    await p.call(`/rooms/${room}/messages`, { bearer: scoped, key: "m1",
+      body: { body: "推送到运维群", push_intent: envelope(p.alice.user.userId, { source_text: "推送到运维群" }) } });
+    const [run] = p.store.activeRuns();
+    let page: unknown;
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json(page) });
+    cleanups.push(() => server.stop(true));
+    const pool = { ensure: async () => ({ origin: `http://127.0.0.1:${server.port}`, token: "worker-token" }) } as unknown as AccountWorkerPool;
+    const client = new ChatWorkerClient(pool);
+    const notice = { messageKey: "notice:x", body: "确认推送 ABC234", state: "published", streamId: "notice:x", streamSeq: 1, kind: "host_notice" };
+    const reply = { messageKey: "reply", body: "推送请求已提交", state: "published", streamId: "reply", streamSeq: 1 };
+    page = { complete: false, events: [{ sequence: 1, output: notice }, { sequence: 2, output: reply }] };
+    const polled = await client.poll(run!);
+    expect(polled.events.map((item) => item.output)).toEqual([notice as WorkerChatOutput, reply as WorkerChatOutput]);
+    expect("kind" in polled.events[1]!.output).toBe(false);
+    for (const item of polled.events) p.store.output(run!.runId, item.sequence, item.output);
+    expect(p.store.notices(p.alice.user.userId, room).map((item) => item.body)).toEqual(["确认推送 ABC234"]);
+    expect(JSON.stringify(p.store.messages(p.alice.user.userId, room))).not.toContain("ABC234");
+    // Any other kind is an invalid worker page.
+    page = { complete: false, events: [{ sequence: 3, output: { ...notice, kind: "room_message" } }] };
+    await expect(client.poll({ ...run!, cursor: 2 })).rejects.toMatchObject({ status: 502 });
+  });
+});
+
+describe("registry v51 → v52 (N4)", () => {
+  test("existing tokens and grants keep working with the conservative defaults", () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-v52-")));
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+    const file = join(root, "registry.sqlite");
+    Registry.open(file).close();
+    const old = new Database(file);
+    old.exec(`ALTER TABLE account_access_tokens DROP COLUMN push_initiate;
+      ALTER TABLE robot_push_grants DROP COLUMN origin;
+      ALTER TABLE robot_push_grants DROP COLUMN confirm_always;
+      ALTER TABLE robot_push_grants DROP COLUMN destination_robot_id;
+      UPDATE schema_meta SET version=51`);
+    old.query("INSERT INTO app_users(user_id,username,display_name,password_hash,enabled,created_at) VALUES('u1','alice','Alice','x',1,1)").run();
+    old.query(`INSERT INTO account_access_tokens(token_id,user_id,token_digest,audience,scope,created_at,expires_at,revoked)
+      VALUES('t1','u1',?,'http://chat.test','chat',1,9000000000000,0)`).run("a".repeat(64));
+    old.query(`INSERT INTO robot_push_grants(client_request_id,agent_id,agent_revision,source_kind,source_id,installation_id,sender_id,
+      sender_display_name,request_text,owner_surface,created_at) VALUES('c1','agent-1',1,'conversation','inbox-1','inst-1','s1','S','推送到运维群',1,1)`).run();
+    old.close();
+
+    Registry.open(file).close();
+    const db = new Database(file);
+    cleanups.push(() => db.close());
+    expect(db.query("SELECT version FROM schema_meta").get()).toEqual({ version: REGISTRY_SCHEMA_VERSION });
+    expect(REGISTRY_SCHEMA_VERSION).toBe(52);
+    expect(db.query("SELECT token_id,push_initiate FROM account_access_tokens").all()).toEqual([{ token_id: "t1", push_initiate: 0 }]);
+    expect(db.query("SELECT client_request_id,origin,confirm_always,destination_robot_id FROM robot_push_grants").all())
+      .toEqual([{ client_request_id: "c1", origin: "channel", confirm_always: 0, destination_robot_id: null }]);
+    // The CHECKs came with the columns.
+    expect(() => db.query("UPDATE account_access_tokens SET push_initiate=2").run()).toThrow();
+    expect(() => db.query("UPDATE robot_push_grants SET origin='web'").run()).toThrow();
+    // An old token is not a push initiator.
+    const accounts = new AccountStore(db);
+    expect(accounts.listAccessTokens("u1").map((row) => row.scopes)).toEqual([["chat"]]);
   });
 });
 
@@ -373,6 +527,7 @@ describe("confirmation reaches the same person as a host notice and returns as �
     await w.dispatcher.tick();
     await w.dispatcher.tick();
     const replies = async (value: ChatRun) => (await w.events(value)).events.map((item) => item.output.body).join("\n");
+    expect(await replies(forged)).toContain("只有发起这次推送的成员可以确认或取消。");
     expect(await replies(confirm)).toContain("已确认，正在推送到「运维群」");
     expect(w.registry.announcements().get(created.announcement_id)!.status).not.toBe("draft");
     // The confirmation command never reached the model.
