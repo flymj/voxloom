@@ -8,7 +8,7 @@
 
 **Tech Stack:** Existing TypeScript/Bun server, embedded browser JavaScript, Bun tests and the current minimal-DOM/real-account-console fixtures. No new package, database migration or authentication service.
 
-**Status:** Local implementation and specification/quality reviews completed on 2026-09-28; release acceptance is pending. Source tests, type checking, compilation and bounded browser checks passed; official compiled smoke is blocked by uncommitted-source provenance. Task 2 was extended by the execution amendments below; its original snippets are a historical starting point, not a patch to reapply over the current code. Commit, push, deployment and real external-service operations are not authorized.
+**Status:** A0/A1 were committed locally after explicit user authorization. Official clean verification passed on 2026-09-28 at code commit `9c81da6199e0717b3ec6c2818c6226c655b891ad` (branch `console-v2-foundation`), following design commit `9d70362`. Task 2 was extended by the execution amendments below; its original snippets are a historical starting point, not a patch to reapply over the current code. No push, deployment or real external-service operation was authorized.
 
 **Baseline:** VoxLoom `e052ca818d968eadb9b68a788db3c656b430b82a`.
 
@@ -61,7 +61,7 @@ The implementation remains limited to the same four files. Review exposed concur
 - Initial logout attempts local cleanup once. Failed storage cleanup requires manual browser-site-data cleanup; an unknown original cookie identity also has no automatic logout retry. These limitations are stated in the login surface instead of risking another account's credentials.
 - Both previously weak behavioral tests are strengthened: legacy recovery actually submits its saved operator credential, and explicit-fragment restoration checks that navigation/private requests remain unavailable while `/session` is pending.
 
-Execution worktree: `/Users/flymj/workspace/code-base/fly-family/voxloom/.qoder/worktrees/agent-general-purpose-0483b683` (detached at the inspected VoxLoom baseline). Installed Runtime was independently checked at `99c015670ebb9cb528f8840917e57f79d1059f71`, with Aerie at `a9aaa42e1bd13a2b8884c8b8e0daf8df4d559f72`; these are execution-time dependencies, not the earlier design-time snapshots.
+Execution worktree: `/Users/flymj/workspace/code-base/fly-family/voxloom/.qoder/worktrees/agent-general-purpose-0483b683` (now on branch `console-v2-foundation`, with the A0/A1 code committed at `9c81da6`). Installed Runtime was independently checked at `99c015670ebb9cb528f8840917e57f79d1059f71`, with Aerie at `a9aaa42e1bd13a2b8884c8b8e0daf8df4d559f72`; these are execution-time dependencies, not the earlier design-time snapshots.
 
 ## Task 1: Reject invalid explicit operator credentials before cookie fallback
 
@@ -579,7 +579,7 @@ Do not perform temporary mutation testing in the shared working tree or a linked
 ## Task 4: Review, clean verification and explicit handoff
 
 - [x] Review actual changes against the state table and scope. Only the four listed production/test files changed in the isolated worktree; the main checkout's unrelated files were preserved.
-- [ ] Run default repository validation from the approved isolated source set:
+- [x] Run default repository validation from the approved isolated source set (clean commit `9c81da6` passed the complete sequence):
 
 ```bash
 bun install --frozen-lockfile
@@ -607,7 +607,7 @@ bun run verify
 
 Final `src/admin/console-assets.ts` SHA-256: `16571c9e4483bc1ef96c479412d8a976a85e896eff005118accec2da4b1e54f1`.
 
-Remaining release gate: obtain explicit commit authorization, then rerun official verification from the resulting clean revision. This is not authorization to push or deploy. A0 does not deliver the full Console V2 visual migration, telemetry or DWS source management.
+The subsequent user instruction authorized committing A0/A1 before A2. The clean gate is now closed at `9c81da6199e0717b3ec6c2818c6226c655b891ad`: `bun run verify` exited 0 with 2,284 passing tests, one skip, both type checks, compilation and official compiled smoke. The 64 additional tests are the archived prototype suites included by the documentation commit. This proof belongs to that exact committed revision; new A2 changes have not been committed. No push or deployment occurred. A0 does not deliver the full Console V2 visual migration, telemetry or DWS source management.
 
 ## Planning-time validation (not implementation acceptance)
 

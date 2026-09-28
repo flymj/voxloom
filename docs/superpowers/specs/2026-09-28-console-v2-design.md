@@ -1,6 +1,6 @@
 ---
 status: approved
-implementation_status: a0-a1-local-verified-release-gate-pending
+implementation_status: a0-a1-committed-a2-request-core-local-verified
 approved: 2026-09-28
 created: 2026-09-28
 voxloom_baseline: e052ca818d968eadb9b68a788db3c656b430b82a
@@ -336,4 +336,4 @@ On 2026-09-28, the archived 06/07 prototype tests were rerun: 64 passed, zero fa
 
 No production application code was changed by writing this design. No real DWS login, document import, source sync, model call, credential migration or service deployment was performed.
 
-Remaining implementation gates are explicit in [the delivery plan](../plans/2026-09-28-console-v2-delivery-plan.md). The user approved starting on 2026-09-28. A0 persistent login and A1 deterministic browser build/test spine now have locally verified code and two-stage review. The latest full test phase passed 2,220 tests with one skip; official smoke is still blocked by uncommitted-source provenance. A2 onward and the production UI cutover are not implemented. This does not authorize commit, publication, deployment or real external-service operations.
+Remaining implementation gates are explicit in [the delivery plan](../plans/2026-09-28-console-v2-delivery-plan.md). The user authorized committing A0/A1 before A2: local design commit `9d70362` and code commit `9c81da6` were created, and clean verification including official smoke passed at `9c81da6` with 2,284 tests passed and one skip. A2.1 request-scope/API/error modules are now locally implemented and reviewed (latest full regression: 2,364 passed, one skipped); these new changes are uncommitted. Session/editor/router/UI ports and production cutover remain open. No push, deployment or real external-service operation was authorized.

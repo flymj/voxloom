@@ -8,7 +8,7 @@
 
 **Tech Stack:** TypeScript 5.8.3, Bun 1.3.14, native DOM/CSS, bun:sqlite, embedded browser assets, existing Flyclaw Runtime and KnowLoom Python services. No runtime frontend framework or CDN dependency is introduced by this plan.
 
-**Status:** Design/program reviewed; implementation authorized on 2026-09-28. A0 and A1 local implementation, source tests and two-stage reviews are complete in the isolated worktree; official compiled smoke remains blocked by uncommitted-source provenance. A2 onward remain unimplemented. The production asset facade has not switched to V2. Commits, publication, real external authorization/imports and deployment are not authorized by this execution approval.
+**Status:** A0/A1 were committed locally at the user's request: design/prototype commit `9d70362` and code commit `9c81da6` on `console-v2-foundation`. Clean `bun run verify` passed at `9c81da6`, including official compiled smoke (2,284 passed, 1 skipped, zero failures). A2.1 request core is now locally implemented and reviewed but not committed; session/editor/router/UI migration remains open. The production asset facade has not switched to V2. Push, deployment and real external-service operations are not authorized.
 
 **Design:** [Console V2 design](../specs/2026-09-28-console-v2-design.md)
 
@@ -154,11 +154,15 @@ A0's four source/test files are frozen during A1. The production facade continue
 - [x] Independent-copy mutation checks proved that removing stale-byte comparison or the binary-build preflight makes the intended target assertion fail; restored controls pass. Shared source hashes did not change.
 - [x] `bun install --frozen-lockfile`, `bun run console:check`, both type checks and compilation passed. Refreshing the declared file dependency resolved a missing newly added Runtime file; no sibling source or lockfile was changed. Runtime was `9efdbdf24f237ba2d48e47385dbcfb5a46eb3e1e`, Aerie `e2550a70faa1ee23915500d452a5b5c338eb3bee` at final inspection.
 - [x] Final full test phase: **2,220 passed, 1 skipped, 0 failed**, across 177 files. A0's four file hashes exactly match its prior acceptance record.
-- [ ] Official clean-provenance smoke: `bun run verify` still exits 1 at `compiled provenance is dirty` after tests, both type checks and compilation pass. Do not mark the release gate complete or bypass it. No commit, publication, deployment or production UI cutover occurred.
+- [x] Official clean-provenance smoke: after the user explicitly authorized committing A0/A1, `bun run verify` passed at `9c81da6199e0717b3ec6c2818c6226c655b891ad`. The clean run included the archived prototype suites: 2,284 passed, 1 skipped, zero failures across 179 files, both type checks, compilation and official smoke. No gate was bypassed; no remote publication, deployment or production UI cutover occurred.
 
 Run the new tools from the execution worktree `/Users/flymj/workspace/code-base/fly-family/voxloom/.qoder/worktrees/agent-general-purpose-0483b683`: `bun run console:build` explicitly regenerates; `bun run console:check` only verifies; `bun run typecheck` checks server then browser. The main checkout still contains the design documents, not these production/build changes.
 
 ### A2. Core application/session/editor controllers
+
+**Current slice:** [A2.1 request core](2026-09-28-console-v2-a2-request-core.md) is locally implemented in `core/errors.ts`, `core/scope.ts` and `core/api.ts`. These modules capture immutable request context, recheck lifetime across fetch/JSON continuations, retain the original logout account header, and keep unsafe error text out of presentation. They do not yet replace the production script or implement the complete session controller.
+
+**A2.1 verification:** 80 focused tests, two-stage review, real A1 browser-graph execution and two isolated guard mutations passed. The full regression passed 2,364 tests with one skip across 180 files; both type checks, generated parity and compilation passed. A0 files plus `client/entry.ts` and `generated.ts` stayed byte-identical. These subsequent A2 changes are uncommitted; the earlier clean release proof applies specifically to `9c81da6`.
 
 **Create under `src/admin/console/client/`:**
 
