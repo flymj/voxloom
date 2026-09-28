@@ -1,0 +1,59 @@
+{
+  "status": "user-approved-visual-reference-not-production",
+  "archivedAt": "2026-09-28",
+  "voxloomBaseline": "e052ca818d968eadb9b68a788db3c656b430b82a",
+  "contains": "Standalone simulated UI only. No real credentials or backend integration.",
+  "validation": "06/07 state tests are included; other scenarios were checked during design. Native end-to-end verification remains an implementation gate.",
+  "files": [
+    {
+      "file": "01-agents.html",
+      "sha256": "71a53f095f9288aaca188b2bfd95f35b6c2bfcd1ebc5a50480e87a9c3a69a7b6",
+      "bytes": 57820
+    },
+    {
+      "file": "02-agent-config.html",
+      "sha256": "414f45471ebbcf70398fa0ca9a8730047024516a078f49db2496e251dcfc4e69",
+      "bytes": 55054
+    },
+    {
+      "file": "03-telemetry.html",
+      "sha256": "4f92825357626517fa5e6f557d9907fac29337a6974c37fb3f918115c66b9690",
+      "bytes": 64857
+    },
+    {
+      "file": "04-connections.html",
+      "sha256": "721c7876a7d5a3a4d43dd0af0d79c0fd3863943ddd0425f228062888ae4d27ab",
+      "bytes": 71474
+    },
+    {
+      "file": "05-knowledge-resources.html",
+      "sha256": "27ae32f250e1fe41986c28772dd60acccd2476f9c79812989776d6669f2bb3d7",
+      "bytes": 81742
+    },
+    {
+      "file": "05b-knowledge-sources.html",
+      "sha256": "7698f4442eb78c4c216fabd3e2f92ca743cd9c70a100973cedb9cc0d35b60410",
+      "bytes": 83449
+    },
+    {
+      "file": "06-routines.html",
+      "sha256": "0dd937ba40474b9fa69e29cd1861f5d88781504845b96867a94382174a896f29",
+      "bytes": 67363
+    },
+    {
+      "file": "07-account-settings.html",
+      "sha256": "478e56a504c9107a5b681ad05dc531d973c75a5376d74b54e2668880346f8e00",
+      "bytes": 62107
+    },
+    {
+      "file": "06-routines.test.cjs",
+      "sha256": "726c647665bacfbd87eb4c7c22691ec836fe5cdba0b30a6de6b12e826af16aee",
+      "bytes": 13348
+    },
+    {
+      "file": "07-account-settings.test.cjs",
+      "sha256": "789cfa6b17688922fe874f0515d85064e961327d08aca8b9d2551916cd08d45f",
+      "bytes": 22959
+    }
+  ]
+}
