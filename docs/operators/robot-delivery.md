@@ -67,6 +67,16 @@ dream, observer, routine, draft and chat runs never do. The
 requester identity is recorded by VoxLoom before the run and resolved from the
 Runtime's run identity, not from anything the model says.
 
+A refused call fails closed and says why. The tool error carries a stable
+English code and one Chinese sentence naming the gate and the next step, e.g.
+`robot_push 已拒绝（robot_suspended）：群机器人「运维群」已暂停：钉钉拒绝了它的
+webhook 凭据…… 下一步：……voxloom robot rotate --robot ID……`. Codes:
+`run_not_eligible`, `stale_binding`, `agent_unavailable`, `robot_not_bound`,
+`robot_ambiguous`, `robot_suspended`, `requester_quota_exceeded`,
+`daily_cap_reached`, and the content checks `link_invalid`, `link_sensitive`,
+`title_invalid`, `text_invalid`, `text_too_long`. The full table, and the
+contract for hosts such as Aerie, is in `skills/voxloom/references/robot-push.md`.
+
 ## Operator announcements to robots
 
 ```sh

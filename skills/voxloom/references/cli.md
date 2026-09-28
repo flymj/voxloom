@@ -181,6 +181,25 @@ If a target is paused, disabled, unbound, or no longer attached to the frozen
 Agent, confirmation or delivery rejects that target instead of silently
 redirecting the message.
 
+## Group robots
+
+```text
+voxloom --data-dir DATA robot add --name NAME --security sign|keyword [--keyword WORD] [--aliases A,B] [--rate N] --json
+voxloom --data-dir DATA robot list|show|test --robot ID [--yes] --json
+voxloom --data-dir DATA robot rotate --robot ID --expected-revision N [--security sign|keyword] [--keyword WORD] --json
+voxloom --data-dir DATA robot configure|enable|disable|remove --robot ID --expected-revision N [--name NAME] [--aliases A,B] [--rate N] [--yes] --json
+voxloom --data-dir DATA robot bind --agent ID --robot ID [--confirm intent|always] [--hourly N] [--daily N] --json
+voxloom --data-dir DATA robot bindings [--agent ID] [--robot ID] --json
+voxloom --data-dir DATA robot policy|unbind --binding ID --expected-revision N [--confirm intent|always] [--hourly N] [--daily N] [--enable|--disable] --json
+```
+
+`robot add` and `robot rotate` read the webhook URL and secret only from
+`VOXLOOM_ROBOT_WEBHOOK` / `VOXLOOM_ROBOT_SECRET` or masked TTY input, never from
+argv. Robot views and tool results never contain them. A `suspended` robot
+(DingTalk rejected its token, signature, keyword or IP) stays suspended until
+`robot rotate`. The Agent-facing `robot_push` contract and refusal codes are in
+[robot-push.md](robot-push.md).
+
 ## Channels
 
 DingTalk and Feishu remain the team IM Channels. `workbench` is an additional

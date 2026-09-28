@@ -11,6 +11,7 @@ when `--notes` is omitted.
 - Agents with a bound robot can push to it when a member asks, through the `robot_push` tool. The requester confirms with `确认推送 CODE` unless their own message named the robot or asked for a push. Sends are rate-limited per robot, and DingTalk bans and rejections are handled. Requires `@aerie/agent-core` 0.1.7.
 - Host Skill management and robot pushes are granted only to runs a person triggered. Dream, observer, team and routine runs no longer receive them.
 - Registry schema 51 and workspace schema 24 (group memory M1–M6 below). Stop every instance and back up before upgrading; older binaries refuse the migrated registry. Never roll back from a backup after a forget: it would restore forgotten text.
+- `robot_push` refusals are explicit: each keeps its stable code and now says which gate failed (no grant, another Agent's grant, stale binding, Agent unavailable, robot not bound or disabled, ambiguous name, suspended, quota, content check) and what to do next. `robot_push.list` explains why a robot is unavailable. The packaged `voxloom` skill documents the robot push contract for Agents and hosts such as Aerie.
 - Robot push hardening:
   - A robot name or alias that could match more than one robot is refused. Names must be unique across robots, and an exact robot id always wins.
   - A push-verb request goes out without confirmation only when the Agent has a single robot.
