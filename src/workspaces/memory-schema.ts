@@ -1,0 +1,302 @@
+import type { Database } from "bun:sqlite";
+
+import { memoryDigest, termsSignature } from "../knowledge/memory-tombstones.ts";
+
+/**
+ * Group memory M2 (plan 2.10.2, M2-a) workspace schema. Idempotent: every
+ * step detects its own completion, so it runs for fresh and migrated
+ * workspaces alike inside WorkspaceStore.open's IMMEDIATE transaction.
+ *
+ * C8: none of the tables added here stores entry text except
+ * dynamic_candidates itself. Tombstones keep digests and hashed term
+ * signatures only; outbox payloads, reports and audit rows keep IDs,
+ * revisions and digests.
+ */
+
+export const MEMORY_ORIGINS = [
+  "observer", "observer_fallback", "qa_accumulator", "explicit_distill",
+  "explicit_remember", "feedback", "dream", "operator", "agent_tool",
+  "legacy_unknown",
+] as const;
+export type MemoryOrigin = (typeof MEMORY_ORIGINS)[number];
+
+const DYNAMIC_CANDIDATES_V21 = `
+  CREATE TABLE dynamic_candidates(
+    candidate_id TEXT PRIMARY KEY,
+    short_code TEXT,
+    source_runtime_run_id TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL DEFAULT 'solution' CHECK(kind IN (
+      'solution','decision','suggestion','issue','convention','preference'
+    )),
+    source_message_ids_json TEXT NOT NULL DEFAULT '[]',
+    title TEXT NOT NULL,
+    content TEXT NOT NULL,
+    content_digest TEXT NOT NULL,
+    title_digest TEXT NOT NULL DEFAULT '',
+    evidence_excerpt TEXT NOT NULL DEFAULT '',
+    content_form TEXT NOT NULL DEFAULT 'summary' CHECK(content_form IN ('summary','transcript')),
+    status TEXT NOT NULL CHECK(status IN (
+      'pending','active','rejected','retired','superseded','forgotten'
+    )),
+    tier TEXT CHECK(tier IS NULL OR tier IN ('confirmed','observation','legacy_auto')),
+    use TEXT NOT NULL DEFAULT 'retrieval' CHECK(use IN ('profile','retrieval')),
+    scope TEXT NOT NULL DEFAULT 'group' CHECK(scope IN ('group','member')),
+    subject_actor_id TEXT,
+    origin TEXT NOT NULL,
+    proposer_actor_id TEXT,
+    confirmed_by_actor_id TEXT,
+    confirmed_via TEXT CHECK(confirmed_via IS NULL OR confirmed_via IN ('group','cli','console')),
+    created_by_agent_id TEXT,
+    supersedes_candidate_id TEXT,
+    restored_from TEXT,
+    source_refs_json TEXT NOT NULL DEFAULT '[]',
+    expires_at INTEGER,
+    revision INTEGER NOT NULL,
+    content_revised_at INTEGER,
+    deactivated_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    activated_at INTEGER,
+    CHECK(scope='group' OR subject_actor_id IS NOT NULL)
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_dynamic_candidate_short_code ON dynamic_candidates(short_code);
+  CREATE INDEX IF NOT EXISTS idx_dynamic_candidate_status ON dynamic_candidates(status,scope,expires_at);
+`;
+
+const MEMORY_TABLES = `
+  CREATE TABLE IF NOT EXISTS memory_tombstones(
+    tombstone_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL CHECK(scope IN ('group','member')),
+    subject_actor_id TEXT NOT NULL DEFAULT '',
+    content_digest TEXT NOT NULL,
+    title_digest TEXT NOT NULL,
+    terms_signature TEXT NOT NULL,
+    reason TEXT NOT NULL CHECK(reason IN ('rejected','retired','superseded','edited','forgotten')),
+    candidate_id TEXT NOT NULL,
+    candidate_revision INTEGER NOT NULL,
+    actor_id TEXT,
+    created_at INTEGER NOT NULL,
+    revoked_at INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS idx_memory_tombstone_key
+    ON memory_tombstones(scope,subject_actor_id,content_digest) WHERE revoked_at IS NULL;
+  CREATE TABLE IF NOT EXISTS member_settings(
+    actor_id TEXT NOT NULL,
+    key TEXT NOT NULL CHECK(key IN ('reply_language')),
+    value TEXT NOT NULL CHECK(value IN ('zh','en')),
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY(actor_id,key)
+  );
+  CREATE TABLE IF NOT EXISTS memory_outbox(
+    command_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('pending','applied','dead')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    applied_at INTEGER,
+    last_error TEXT NOT NULL DEFAULT ''
+  );
+  CREATE TABLE IF NOT EXISTS forget_source_exclusions(
+    message_id TEXT NOT NULL,
+    forget_id TEXT NOT NULL,
+    forget_epoch INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(message_id,forget_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_forget_exclusion_epoch ON forget_source_exclusions(forget_epoch);
+  CREATE TABLE IF NOT EXISTS memory_forget_reports(
+    forget_id TEXT PRIMARY KEY,
+    candidate_id TEXT NOT NULL,
+    forget_epoch INTEGER NOT NULL,
+    related_json TEXT NOT NULL,
+    scan_status TEXT NOT NULL CHECK(scan_status IN ('scanned','skipped_short_text')),
+    source_status TEXT NOT NULL CHECK(source_status IN ('excluded','no_sources')),
+    actor_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS observer_passes(
+    pass_id TEXT PRIMARY KEY,
+    inbox_id TEXT NOT NULL,
+    start_forget_epoch INTEGER NOT NULL,
+    input_digest TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN (
+      'running','committed','no_candidate','discarded_by_forget','skipped_all_excluded','failed'
+    )),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS memory_prompt_refs(
+    inbox_id TEXT NOT NULL,
+    candidate_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(inbox_id,candidate_id)
+  );
+  CREATE TABLE IF NOT EXISTS memory_audit_events(
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    action TEXT NOT NULL,
+    outcome TEXT NOT NULL CHECK(outcome IN ('applied','rejected')),
+    reason TEXT NOT NULL DEFAULT '',
+    candidate_id TEXT,
+    actor_id TEXT,
+    actor_role TEXT,
+    via TEXT,
+    detail_json TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL
+  );
+`;
+
+function columns(db: Database, table: string): Set<string> {
+  return new Set((db.query(`PRAGMA table_info(${table})`).all() as { name: string }[]).map(c => c.name));
+}
+
+function tableExists(db: Database, table: string): boolean {
+  return db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table) !== null;
+}
+
+function addColumn(db: Database, table: string, column: string, ddl: string, backfill?: string): boolean {
+  if (!tableExists(db, table) || columns(db, table).has(column)) return false;
+  db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddl}`);
+  if (backfill !== undefined) db.exec(backfill);
+  return true;
+}
+
+const DREAM_RUN_ID = /^[^#]+#\d+$/u;
+
+interface LegacyCandidateRow {
+  candidate_id: string;
+  short_code: string | null;
+  source_runtime_run_id: string;
+  kind: string;
+  source_message_ids_json: string;
+  title: string;
+  content: string;
+  content_digest: string;
+  status: "pending" | "active" | "rejected";
+  revision: number;
+  created_at: number;
+  updated_at: number;
+  activated_at: number | null;
+}
+
+export interface MemoryMigrationAudit {
+  migratedRows: number;
+  byOrigin: Record<string, number>;
+  byTier: Record<string, number>;
+  legacyAuto: number;
+  rejectedTombstones: number;
+}
+
+const DAY_MS = 24 * 60 * 60 * 1_000;
+
+function historicalOrigin(row: LegacyCandidateRow): { origin: MemoryOrigin; proposer: string | null } {
+  const runId = row.source_runtime_run_id;
+  if (DREAM_RUN_ID.test(runId)) return { origin: "dream", proposer: null };
+  if (runId.startsWith("feedback:")) {
+    // Written as feedback:<response or result digest>:<actor id>.
+    const rest = runId.slice("feedback:".length);
+    const split = rest.indexOf(":");
+    const actor = split < 0 ? "" : rest.slice(split + 1).trim();
+    return { origin: "feedback", proposer: actor === "" ? null : actor };
+  }
+  if (runId.startsWith("observation:")) return { origin: "observer_fallback", proposer: null };
+  return { origin: "legacy_unknown", proposer: null };
+}
+
+/** Rebuilds a pre-v21 dynamic_candidates table without inventing provenance. */
+function rebuildDynamicCandidates(db: Database, now: number): MemoryMigrationAudit | null {
+  if (columns(db, "dynamic_candidates").has("tier")) return null;
+  const rows = db.query("SELECT * FROM dynamic_candidates ORDER BY created_at,candidate_id").all() as LegacyCandidateRow[];
+  const terms = db.query("SELECT candidate_id,term FROM dynamic_terms").all() as { candidate_id: string; term: string }[];
+  db.exec(`
+    DROP INDEX IF EXISTS idx_dynamic_candidate_short_code;
+    DROP INDEX IF EXISTS idx_dynamic_term;
+    DROP TABLE dynamic_terms;
+    ALTER TABLE dynamic_candidates RENAME TO dynamic_candidates_v20;
+    ${DYNAMIC_CANDIDATES_V21}
+    CREATE TABLE dynamic_terms(
+      candidate_id TEXT NOT NULL REFERENCES dynamic_candidates(candidate_id),
+      term TEXT NOT NULL,
+      PRIMARY KEY(candidate_id,term)
+    );
+    CREATE INDEX IF NOT EXISTS idx_dynamic_term ON dynamic_terms(term);
+  `);
+  const messageExpiry = db.query("SELECT expires_at FROM conversation_messages WHERE message_id=?");
+  const insert = db.query(`INSERT INTO dynamic_candidates(
+      candidate_id,short_code,source_runtime_run_id,kind,source_message_ids_json,title,content,
+      content_digest,title_digest,status,tier,use,scope,origin,proposer_actor_id,source_refs_json,
+      expires_at,revision,created_at,updated_at,activated_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,'retrieval','group',?,?,?,?,?,?,?,?)`);
+  const audit: MemoryMigrationAudit = { migratedRows: 0, byOrigin: {}, byTier: {}, legacyAuto: 0, rejectedTombstones: 0 };
+  for (const row of rows) {
+    const { origin, proposer } = historicalOrigin(row);
+    const tier = row.status !== "active" ? null : origin === "dream" ? "legacy_auto" : "confirmed";
+    const sourceIds = JSON.parse(row.source_message_ids_json) as string[];
+    let expiresAt: number | null = null;
+    if (row.status === "pending") {
+      // Unconfirmed rows need an expiry: the earliest retained source, else created_at + 30 days.
+      const expiries = sourceIds.flatMap(id => {
+        const found = messageExpiry.get(id) as { expires_at: number } | null;
+        return found === null ? [] : [found.expires_at];
+      });
+      expiresAt = expiries.length > 0 ? Math.min(...expiries) : row.created_at + 30 * DAY_MS;
+    }
+    insert.run(row.candidate_id, row.short_code, row.source_runtime_run_id, row.kind,
+      row.source_message_ids_json, row.title, row.content, row.content_digest,
+      memoryDigest(row.title), row.status, tier, origin, proposer, "[]", expiresAt,
+      row.revision, row.created_at, row.updated_at, row.activated_at);
+    audit.migratedRows += 1;
+    audit.byOrigin[origin] = (audit.byOrigin[origin] ?? 0) + 1;
+    const tierKey = tier ?? "unconfirmed";
+    audit.byTier[tierKey] = (audit.byTier[tierKey] ?? 0) + 1;
+    if (tier === "legacy_auto") audit.legacyAuto += 1;
+    if (row.status === "rejected") {
+      db.query(`INSERT INTO memory_tombstones(tombstone_id,scope,subject_actor_id,content_digest,title_digest,
+          terms_signature,reason,candidate_id,candidate_revision,actor_id,created_at,revoked_at)
+        VALUES(?,'group','',?,?,?,'rejected',?,?,NULL,?,NULL)`)
+        .run(crypto.randomUUID(), memoryDigest(row.content), memoryDigest(row.title),
+          termsSignature(`${row.title}\n${row.content}`), row.candidate_id, row.revision, now);
+      audit.rejectedTombstones += 1;
+    }
+  }
+  const insertTerm = db.query("INSERT OR IGNORE INTO dynamic_terms(candidate_id,term) VALUES(?,?)");
+  for (const term of terms) insertTerm.run(term.candidate_id, term.term);
+  db.exec("DROP TABLE dynamic_candidates_v20");
+  db.query(`INSERT INTO memory_audit_events(action,outcome,reason,detail_json,created_at)
+    VALUES('migration.workspace_v21','applied','',?,?)`).run(JSON.stringify(audit), now);
+  return audit;
+}
+
+export function ensureMemorySchema(db: Database, now: number): void {
+  db.exec(MEMORY_TABLES);
+  if (!tableExists(db, "dynamic_candidates")) db.exec(DYNAMIC_CANDIDATES_V21);
+  rebuildDynamicCandidates(db, now);
+  // Messages: actor kind, source epoch (L5/L6) and host prompt references (C5).
+  addColumn(db, "conversation_messages", "actor_kind",
+    "TEXT NOT NULL DEFAULT 'unknown' CHECK(actor_kind IN ('human','bot','unknown'))");
+  // No forget existed before M2, so 0 is the exact source epoch of stored assistant rows.
+  addColumn(db, "conversation_messages", "source_forget_epoch", "INTEGER",
+    "UPDATE conversation_messages SET source_forget_epoch=0 WHERE direction='assistant'");
+  addColumn(db, "conversation_messages", "memory_refs_json", "TEXT NOT NULL DEFAULT '[]'");
+  // Dream (L1, L2').
+  addColumn(db, "dream_chunks", "excluded_count", "INTEGER NOT NULL DEFAULT 0");
+  addColumn(db, "dream_chunks", "input_digest", "TEXT NOT NULL DEFAULT ''");
+  addColumn(db, "dream_journal", "excluded_message_count", "INTEGER NOT NULL DEFAULT 0");
+  // C4: summaries cleared by a forget are marked redacted_by_forget.
+  addColumn(db, "dream_chunks", "summary_redacted", "INTEGER NOT NULL DEFAULT 0");
+  addColumn(db, "dream_journal", "summary_redacted", "INTEGER NOT NULL DEFAULT 0");
+  addColumn(db, "dream_state", "forget_epoch", "INTEGER NOT NULL DEFAULT 0");
+  // Coding lineage (L8). Stored tasks and runs predate any forget: 0.
+  addColumn(db, "coding_tasks", "source_forget_epoch", "INTEGER",
+    "UPDATE coding_tasks SET source_forget_epoch=0");
+  addColumn(db, "coding_task_runs", "source_forget_epoch", "INTEGER",
+    "UPDATE coding_task_runs SET source_forget_epoch=0");
+  addColumn(db, "intake_decisions", "source_forget_epoch", "INTEGER DEFAULT 0");
+}
+
+export function readMigrationAudit(db: Database): MemoryMigrationAudit | null {
+  const row = db.query(`SELECT detail_json FROM memory_audit_events WHERE action='migration.workspace_v21'
+    ORDER BY sequence DESC LIMIT 1`).get() as { detail_json: string } | null;
+  return row === null ? null : JSON.parse(row.detail_json) as MemoryMigrationAudit;
+}

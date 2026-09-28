@@ -57,6 +57,7 @@ describe("intake decision events", () => {
       effectiveHandling: "async_coding" as const,
       modelId: "model-1",
       latencyMs: 900,
+      sourceForgetEpoch: 0,
     };
 
     const first = commands.recordSuccess(input);
@@ -103,7 +104,7 @@ describe("intake decision events", () => {
   test("records each inbox replay attempt once without changing the terminal decision", () => {
     const store = workspace();
     const commands = new IntakeDecisionCommandService(store, { now: () => 190 });
-    commands.recordSuccess({
+    commands.recordSuccess({ sourceForgetEpoch: 0,
       inboxId: "inbox-3",
       correlationId: "correlation-3",
       agentId: "agent-1",

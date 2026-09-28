@@ -54,6 +54,8 @@ export class RoutineBroker {
   #actor(context: RoutineCallContext): Extract<RoutineActor, { kind: "conversation" }> {
     const grant = this.#registry.getRoutineGrant(context.origin_client_request_id || context.client_request_id);
     if (grant === null || grant.agentId !== context.subject_id) throw new RoutineServiceError("run_not_eligible", "This run is not allowed to manage scheduled routines.", 403);
+    if (!this.#registry.isAdmissionAuthorityCurrent(context.origin_client_request_id || context.client_request_id) ||
+        !this.#registry.isLegacyGrantCurrent(grant.installationId, grant.agentId, grant.createdAt, context.origin_client_request_id || context.client_request_id)) { throw new RoutineServiceError("stale_binding", "The originating conversation binding is no longer current.", 403); }
     const agent = this.#registry.getAgent(grant.agentId);
     if (agent === null || !agent.enabled || agent.kind !== "local" || !agent.capabilityPacks.includes("assistant")) throw new RoutineServiceError("agent_unavailable", "Agent is unavailable.", 403);
     const actor = { kind: "conversation" as const, agentId: grant.agentId, installationId: grant.installationId, senderId: grant.senderId, senderDisplayName: grant.senderDisplayName };

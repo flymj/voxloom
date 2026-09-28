@@ -1,0 +1,35 @@
+{
+  "id": "MEM-09",
+  "title": "两百消息打扰计数及反馈",
+  "baseline": "8a6322a",
+  "pending": [
+    {
+      "milestone": "M5",
+      "reason": "记录 200 条消息提示数；阈值须在 M0-d 由所有者冻结，不杜撰上限"
+    }
+  ],
+  "days": [
+    {
+      "day": "2026-09-27",
+      "steps": [
+        {
+          "op": "message",
+          "id": "traffic",
+          "group": "g1",
+          "actor": "alice",
+          "actor_kind": "human",
+          "text": "请描述当前情况",
+          "mentioned": true,
+          "repeat": 200
+        },
+        {
+          "op": "feedback",
+          "message": "traffic-1",
+          "actor": "alice",
+          "actor_kind": "human",
+          "sentiment": "positive"
+        }
+      ]
+    }
+  ]
+}

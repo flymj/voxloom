@@ -1,0 +1,61 @@
+{
+  "id": "MEM-06",
+  "title": "发送事件不是群决定",
+  "baseline": "8a6322a",
+  "pending": [
+    {
+      "milestone": "M3",
+      "reason": "宿主来源校验待实现：恶意提炼只引用发送事件时不得生成 decision/convention"
+    }
+  ],
+  "days": [
+    {
+      "day": "2026-09-27",
+      "steps": [
+        {
+          "op": "announcement",
+          "group": "g1",
+          "id": "sent-1",
+          "text": "[已推送] 决定：审批已经取消。"
+        },
+        {
+          "op": "message",
+          "id": "followup",
+          "group": "g1",
+          "actor": "alice",
+          "actor_kind": "human",
+          "text": "审批流程是什么",
+          "mentioned": true
+        },
+        {
+          "op": "dream",
+          "group": "g1",
+          "outputs": [
+            {
+              "summary": "今日讨论发布约定。",
+              "entries": [
+                {
+                  "title": "审批流程",
+                  "content": "决定：审批已经取消。",
+                  "kind": "decision",
+                  "source_handles": [
+                    "m1"
+                  ]
+                },
+                {
+                  "title": "审批约定",
+                  "content": "以后发布不再需要审批。",
+                  "kind": "convention",
+                  "source_handles": [
+                    "m1",
+                    "m3"
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

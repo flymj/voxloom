@@ -1,6 +1,7 @@
 import {
   mkdirSync,
 } from "node:fs";
+import type { MemoryStatus, MemoryTier } from "./knowledge/memory-lifecycle.ts";
 import type { RobotSecurityMode } from "./notify/dingtalk-robot.ts";
 import { parseRobotAccessToken } from "./notify/robot-credentials.ts";
 
@@ -111,11 +112,20 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] conversation discovered|list|show [options] [--json]
   voxloom [--data-dir PATH] conversation bind --connection ID --conversation ID --agent ID [--revision-policy latest|pinned] [--agent-revision N] [--coding-workspace ID | --repositories JSON] [--dream-time HH:mm|none|inherit] [--expected-revision N] [--json]
   voxloom [--data-dir PATH] conversation unbind --installation ID --expected-revision N [--json]
+  voxloom [--data-dir PATH] conversation memory-steward add|remove|list --installation ID [--actor ID] [--json]
   voxloom [--data-dir PATH] installation pause|resume|rebind|unbind [options] [--repositories JSON] [--json]
   voxloom [--data-dir PATH] group ...  # compatibility alias for conversation
   voxloom [--data-dir PATH] knowledge import|list|show|disable|search [options] [--json]
-  voxloom [--data-dir PATH] knowledge candidate list|show|edit|confirm|reject [options] [--json]
+  voxloom [--data-dir PATH] knowledge candidate list|show|edit|confirm|reject|retire|supersede|restore|forget|promote [options] [--json]
+  voxloom [--data-dir PATH] knowledge candidate confirm --installation ID --candidate ID --expected-revision N [--use profile|retrieval] [--json]
+  voxloom [--data-dir PATH] knowledge candidate promote --installation ID --candidate ID [--use profile|retrieval] [--json]
+  voxloom [--data-dir PATH] knowledge candidate list --installation ID [--status S] [--origin O] [--tier T] [--json]
+  voxloom [--data-dir PATH] knowledge candidate retire --installation ID (--candidate ID | --tier legacy_auto [--origin dream]) [--json]
+  voxloom [--data-dir PATH] knowledge forget --installation ID (--candidate ID [--cascade] | --cascade-from FORGET_ID | --subject ACTOR) [--json]
+  voxloom [--data-dir PATH] knowledge forget-report --installation ID [--forget-id ID] [--json]
+  voxloom [--data-dir PATH] knowledge member-setting --installation ID --actor ID --reply-language zh|en [--json]
   voxloom [--data-dir PATH] dream journal --installation ID [--limit N] [--json]
+  voxloom [--data-dir PATH] dream journal rebuild --installation ID [--json]
   voxloom [--data-dir PATH] workspace status|purge|purge-all [options] [--json]
   voxloom [--data-dir PATH] task list [--installation ID] [--state STATE] [--json]
   voxloom [--data-dir PATH] task show --task ID [--json]
@@ -1832,7 +1842,23 @@ async function conversationCommand(
       json,
     );
   }
+  if (action === "memory-steward") {
+    // Plan M3 "管理人配置": every write is audited in the registry.
+    const stewardAction = args[1] ?? "";
+    const options = parseOptions(args.slice(2), ["--installation", "--actor"]);
+    const installationId = required(options, "--installation");
+    if (stewardAction === "list") return success(admin.listMemoryStewards(installationId), json);
+    if (stewardAction === "add") return success(admin.addMemorySteward({ installationId, actorId: required(options, "--actor") }), json);
+    if (stewardAction === "remove") return success(admin.removeMemorySteward({ installationId, actorId: required(options, "--actor") }), json);
+    throw new Error("unknown memory-steward command");
+  }
   throw new Error("unknown conversation command");
+}
+
+function memoryUseOption(value: string | undefined): "profile" | "retrieval" | undefined {
+  if (value === undefined) return undefined;
+  if (value !== "profile" && value !== "retrieval") throw new Error("--use must be profile or retrieval");
+  return value;
 }
 
 async function installationCommand(
@@ -1911,6 +1937,10 @@ async function dreamCommand(
   json: boolean,
 ): Promise<CliResult> {
   const action = args[0] ?? "";
+  if (action === "journal" && args[1] === "rebuild") {
+    const options = parseOptions(args.slice(2), ["--installation"]);
+    return success(admin.rebuildDreamJournal(required(options, "--installation")), json);
+  }
   if (action === "journal") {
     const options = parseOptions(args.slice(1), ["--installation", "--limit"]);
     return success(
@@ -1922,6 +1952,20 @@ async function dreamCommand(
     );
   }
   throw new Error("unknown dream command");
+}
+
+function memoryStatus(value: string): MemoryStatus {
+  if (!["pending", "active", "rejected", "retired", "superseded", "forgotten"].includes(value)) {
+    throw new Error("--status must be pending, active, rejected, retired, superseded or forgotten");
+  }
+  return value as MemoryStatus;
+}
+
+function memoryTier(value: string): MemoryTier {
+  if (!["confirmed", "observation", "legacy_auto"].includes(value)) {
+    throw new Error("--tier must be confirmed, observation or legacy_auto");
+  }
+  return value as MemoryTier;
 }
 
 async function knowledgeCommand(
@@ -1938,11 +1982,57 @@ async function knowledgeCommand(
       "--title",
       "--content",
       "--expected-revision",
+      "--status",
+      "--origin",
+      "--tier",
+      "--use",
     ];
-    const options = parseOptions(args.slice(2), optionNames);
+    const options = parseOptions(args.slice(2), optionNames, ["--restore", "--cascade"]);
     const installationId = required(options, "--installation");
     if (candidateAction === "list") {
-      return success(admin.installationKnowledge(installationId).dynamicCandidates, json);
+      const status = options.values.get("--status");
+      const origin = options.values.get("--origin");
+      const tier = options.values.get("--tier");
+      if (status === undefined && origin === undefined && tier === undefined) {
+        return success(admin.installationKnowledge(installationId).dynamicCandidates, json);
+      }
+      return success(admin.listMemoryEntries({
+        installationId,
+        ...(status === undefined ? {} : { status: memoryStatus(status) }),
+        ...(origin === undefined ? {} : { origin }),
+        ...(tier === undefined ? {} : { tier: memoryTier(tier) }),
+      }), json);
+    }
+    if (candidateAction === "retire") {
+      if (!options.values.has("--candidate")) {
+        const tier = options.values.get("--tier");
+        const origin = options.values.get("--origin");
+        return success(admin.retireMemoryEntries({
+          installationId,
+          ...(tier === undefined ? {} : { tier: memoryTier(tier) }),
+          ...(origin === undefined ? {} : { origin }),
+        }), json);
+      }
+      return success(admin.retireMemoryEntry({ installationId, candidateId: required(options, "--candidate") }), json);
+    }
+    if (candidateAction === "supersede") {
+      return success(admin.supersedeMemoryEntry({
+        installationId,
+        candidateId: required(options, "--candidate"),
+        title: required(options, "--title"),
+        content: required(options, "--content"),
+        restore: options.flags.has("--restore"),
+      }), json);
+    }
+    if (candidateAction === "restore") {
+      return success(admin.restoreMemoryEntry({ installationId, candidateId: required(options, "--candidate") }), json);
+    }
+    if (candidateAction === "forget") {
+      return success(admin.forgetMemoryEntry({
+        installationId,
+        candidateId: required(options, "--candidate"),
+        cascade: options.flags.has("--cascade"),
+      }), json);
     }
     if (candidateAction === "show") {
       return success(
@@ -1954,8 +2044,20 @@ async function knowledgeCommand(
       );
     }
     if (candidateAction === "edit") {
+      const candidateId = required(options, "--candidate");
+      if (admin.dynamicKnowledgeCandidate(installationId, candidateId).status === "active") {
+        // Editing active text writes an edited tombstone for the old body.
+        return success(admin.editActiveMemoryEntry({
+          installationId,
+          candidateId,
+          expectedRevision: integer(options, "--expected-revision")!,
+          title: required(options, "--title"),
+          content: required(options, "--content"),
+        }), json);
+      }
       return success(
         admin.editDynamicKnowledge({
+          via: "cli",
           installationId,
           candidateId: required(options, "--candidate"),
           expectedRevision: integer(options, "--expected-revision")!,
@@ -1966,18 +2068,30 @@ async function knowledgeCommand(
       );
     }
     if (candidateAction === "confirm") {
+      const use = memoryUseOption(options.values.get("--use"));
       return success(
         admin.confirmDynamicKnowledge({
+          via: "cli",
           installationId,
           candidateId: required(options, "--candidate"),
           expectedRevision: integer(options, "--expected-revision")!,
+          ...(use === undefined ? {} : { use }),
         }),
         json,
       );
     }
+    if (candidateAction === "promote") {
+      const use = memoryUseOption(options.values.get("--use"));
+      return success(admin.promoteMemoryEntry({
+        installationId,
+        candidateId: required(options, "--candidate"),
+        ...(use === undefined ? {} : { use }),
+      }), json);
+    }
     if (candidateAction === "reject") {
       return success(
         admin.rejectDynamicKnowledge({
+          via: "cli",
           installationId,
           candidateId: required(options, "--candidate"),
           expectedRevision: integer(options, "--expected-revision")!,
@@ -1986,6 +2100,41 @@ async function knowledgeCommand(
       );
     }
     throw new Error("unknown dynamic candidate command");
+  }
+  if (action === "forget") {
+    const options = parseOptions(args.slice(1), ["--installation", "--candidate", "--cascade-from", "--subject"], ["--cascade"]);
+    const installationId = required(options, "--installation");
+    const modes = ["--candidate", "--cascade-from", "--subject"].filter((name) => options.values.has(name));
+    if (modes.length !== 1) throw new Error("knowledge forget requires exactly one of --candidate, --cascade-from, --subject");
+    if (options.values.has("--cascade-from")) {
+      return success(admin.cascadeForget({ installationId, forgetId: required(options, "--cascade-from") }), json);
+    }
+    if (options.values.has("--subject")) {
+      return success(admin.forgetMemorySubject({ installationId, subjectActorId: required(options, "--subject") }), json);
+    }
+    return success(admin.forgetMemoryEntry({
+      installationId,
+      candidateId: required(options, "--candidate"),
+      cascade: options.flags.has("--cascade"),
+    }), json);
+  }
+  if (action === "forget-report") {
+    const options = parseOptions(args.slice(1), ["--installation", "--forget-id"]);
+    const forgetId = options.values.get("--forget-id");
+    return success(admin.memoryForgetReports({
+      installationId: required(options, "--installation"),
+      ...(forgetId === undefined ? {} : { forgetId }),
+    }), json);
+  }
+  if (action === "member-setting") {
+    const options = parseOptions(args.slice(1), ["--installation", "--actor", "--reply-language"]);
+    const language = required(options, "--reply-language");
+    if (language !== "zh" && language !== "en") throw new Error("--reply-language must be zh or en");
+    return success(admin.setMemberSetting({
+      installationId: required(options, "--installation"),
+      actorId: required(options, "--actor"),
+      replyLanguage: language,
+    }), json);
   }
   if (action === "import") {
     const options = parseOptions(args.slice(1), [

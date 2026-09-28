@@ -954,7 +954,7 @@ test("migrates existing coding tasks to the runtime executor identity", () => {
   raw.close();
 
   const reopened = value.workspaces.open(value.installation);
-  expect(reopened.identity().schemaVersion).toBe(18);
+  expect(reopened.identity().schemaVersion).toBe(21);
   expect(reopened.getCodingTask(task.taskId)).toMatchObject({
     request: task.request,
     executorKind: "runtime",
@@ -2286,7 +2286,7 @@ test("general scheduler counts a live Dispatcher foreground lease against capaci
     },
   );
   const service = new CodingTaskService(value.registry, value.workspaces);
-  const first = service.admitForIntake({
+  const first = service.admitForIntake({ sourceForgetEpoch: 0,
     installation: value.installation,
     inbox: value.inbox,
     agent: foregroundAgent,
@@ -2375,11 +2375,11 @@ test("foreground admission replay reports the existing live owner", () => {
     leaseMs: 1_000,
     admittedAt: 20,
   };
-  const first = service.admitForIntake({
+  const first = service.admitForIntake({ sourceForgetEpoch: 0,
     ...input,
     workerId: "dispatcher-a",
   });
-  const replay = service.admitForIntake({
+  const replay = service.admitForIntake({ sourceForgetEpoch: 0,
     ...input,
     workerId: "dispatcher-b",
   });
@@ -2401,7 +2401,7 @@ test("background Aerie execution settles through the event stream before request
   const admitted = new CodingTaskService(
     value.registry,
     value.workspaces,
-  ).admitForIntake({
+  ).admitForIntake({ sourceForgetEpoch: 0,
     installation: value.installation,
     inbox: value.inbox,
     agent: value.agent,
@@ -2514,7 +2514,7 @@ test("a terminal Run closes a stranded attempt instead of reclaiming the task fo
   const admitted = new CodingTaskService(
     value.registry,
     value.workspaces,
-  ).admitForIntake({
+  ).admitForIntake({ sourceForgetEpoch: 0,
     installation: value.installation,
     inbox: value.inbox,
     agent: value.agent,
@@ -2642,7 +2642,7 @@ test("bounded recovery closes a failed Run before invoking a hanging executor ag
   const admitted = new CodingTaskService(
     value.registry,
     value.workspaces,
-  ).admitForIntake({
+  ).admitForIntake({ sourceForgetEpoch: 0,
     installation: value.installation,
     inbox: value.inbox,
     agent: value.agent,
@@ -2759,7 +2759,7 @@ test("coordinator suppresses public output and terminal writes after ownership l
   const admitted = new CodingTaskService(
     value.registry,
     value.workspaces,
-  ).admitForIntake({
+  ).admitForIntake({ sourceForgetEpoch: 0,
     installation: value.installation,
     inbox: value.inbox,
     agent: foregroundAgent,
@@ -2852,7 +2852,7 @@ test("scheduler reclaims an expired foreground task and switches completion to p
   const admitted = new CodingTaskService(
     value.registry,
     value.workspaces,
-  ).admitForIntake({
+  ).admitForIntake({ sourceForgetEpoch: 0,
     installation: value.installation,
     inbox: value.inbox,
     agent: foregroundAgent,
@@ -3880,7 +3880,7 @@ test("activation resend keeps its authority and queued state after event project
     executorKind: "aerie",
     executorIdentity: "aerie-lineage-v1",
   });
-  const admission = service.admitForIntake({
+  const admission = service.admitForIntake({ sourceForgetEpoch: 0,
     installation: value.installation,
     inbox: value.inbox,
     agent: value.agent,
@@ -4004,7 +4004,7 @@ test("projection repair recovers a legacy-audited activation approval without wi
     executorKind: "aerie",
     executorIdentity: "aerie-lineage-v1",
   });
-  const admitted = service.admitForIntake({
+  const admitted = service.admitForIntake({ sourceForgetEpoch: 0,
     installation: value.installation,
     inbox: value.inbox,
     agent: value.agent,
@@ -5850,7 +5850,7 @@ test("restart settles a protocol-v3 terminal Run before closing its compatibilit
     value.registry,
     value.workspaces,
   );
-  const admitted = service.admitForIntake({
+  const admitted = service.admitForIntake({ sourceForgetEpoch: 0,
     installation: value.installation,
     inbox: value.inbox,
     agent: value.agent,

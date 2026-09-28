@@ -1507,6 +1507,8 @@ describe("registry", () => {
   test("persists one Runtime session per durable scope across instruction revisions", () => {
     const registry = createRegistry();
     const record = {
+      boundEpoch: null,
+      invalidatedAt: null,
       sessionScopeId: "scope-1",
       createdInstructionRevision: 2,
       repositoryId: "repository-1",

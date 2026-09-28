@@ -10,7 +10,7 @@ when `--notes` is omitted.
 - DingTalk group robots are announcement delivery targets. Register them with `voxloom robot add`, bind them to Agents, and send operator announcements to them. Webhook credentials stay in the 0600 credential store.
 - Agents with a bound robot can push to it when a member asks, through the `robot_push` tool. The requester confirms with `确认推送 CODE` unless their own message named the robot or asked for a push. Sends are rate-limited per robot, and DingTalk bans and rejections are handled. Requires `@aerie/agent-core` 0.1.7.
 - Host Skill management and robot pushes are granted only to runs a person triggered. Dream, observer, team and routine runs no longer receive them.
-- Registry schema 43.
+- Registry schema 48 and workspace schema 21 (group memory M1, M2 and M3 below). Stop every instance and back up before upgrading; older binaries refuse the migrated registry. Never roll back from a backup after a forget: it would restore forgotten text.
 - Robot push hardening:
   - A robot name or alias that could match more than one robot is refused. Names must be unique across robots, and an exact robot id always wins.
   - A push-verb request goes out without confirmation only when the Agent has a single robot.
@@ -21,6 +21,31 @@ when `--notes` is omitted.
   - The scheduler rereads the clock before it claims a send.
   - Lost-lease dead letters notify the requester.
   - Plan→Build successors keep the requester's push grant. This requires `@aerie/agent-core` with `origin_client_request_id`.
+- Group memory fixes (M1):
+  - Automatic proposals (Dream, the observer, periodic and 👍 proposals) no longer recreate an entry whose normalized body is already pending, active or rejected. A person's `沉淀一下` still may.
+  - Pending entries carry a persistent six-character short code. `确认沉淀 CODE` and `先不要沉淀 CODE` act on exactly that entry; without a code and with several pending entries, VoxLoom lists them and changes nothing.
+  - Memory control commands and observer triggers accept only human senders.
+  - Rebinding an installation advances its binding epoch and invalidates its foreground Runtime sessions, including after A→B→A. Old pending questions become unreachable from new messages; they are fenced locally, not cancelled inside Runtime. Each inbox submission is frozen before it reaches Runtime, so crash recovery neither submits twice nor switches Agents mid-run.
+  - Dream processes fixed segments. A failed segment stops later ones and is retried with a new attempt; the journal can be `partial`. Inspect or rebuild it with `voxloom dream journal [rebuild] --installation ID`.
+- Group memory lifecycle (M2). All memory writes go through one lifecycle service with an audit trail and a per-action authorization matrix (before M3 only the operator has steward rights).
+  - Behavior change: Dream no longer creates permanent entries. Its entries are retrieval-only observations that expire with the earliest message of their segment; if every human source was one member, the entry waits for the operator instead. Existing Dream entries become `legacy_auto`, never expire, and can be retired in bulk with `voxloom knowledge candidate retire --tier legacy_auto`.
+  - Behavior change: unconfirmed entries expire with their earliest source (30 days without sources); expired entries disappear from retrieval at once and are forgotten by the hourly cleanup, which now also covers paused and unbound installations and clears Dream journal summaries after 30 days.
+  - Tombstones: rejected, retired, superseded, edited and forgotten text stops automatic re-proposals, exact or near. A person's `沉淀一下` of withdrawn text asks for `恢复记忆 CODE`.
+  - Group commands `查看群记忆`, `撤销记忆 CODE`, `恢复记忆 CODE`, `设置我的回复语言 中文|英文`, `清除我的设置`; `记住：` about the sender is kept only as a reply-language setting. Group rooms never store member-scoped or preference entries.
+  - CLI: `knowledge candidate retire|supersede|edit|restore|forget`, `knowledge forget [--cascade | --cascade-from FORGET_ID | --subject ACTOR]`, `knowledge forget-report`, `knowledge member-setting`, and list filters.
+  - `knowledge forget` removes an entry and every copy that belongs to it, including Dream summaries and uncommitted output, quoting prompts and their registry copies, and writes a related-entry report. It excludes the entry's source messages from all later model input and starts new Runtime sessions for foreground conversations, Dream and the observer. Output of runs that started before a forget no longer feeds learning.
+  - Foreground sessions are replaced before reuse when a group entry was retired, expired, edited or forgotten after the session started.
+  - See `docs/operators/group-memory.md`.
+- Group memory write policy (M3).
+  - Stewards per installation: `voxloom conversation memory-steward add|remove|list` (audited). In a direct chat the one human is the steward; a group without stewards leaves steward operations to the operator.
+  - Behavior change: confirmation now sets `use`. An ordinary member's `确认沉淀` gives `retrieval` only; stewards and the operator can choose `群档案` (profile) or `仅检索`. `记住：…` from a member, Dream conventions and single-member Dream facts need a steward or the operator.
+  - `记住：<群里的事>` stores a group entry (active profile when a steward says it). Content about the sender or another person is refused and not stored; content that might be personal waits for a steward.
+  - Behavior change: Dream sees messages with host numbers and must cite them. Entries without valid numbers, with member scope or preference in a group, or resting only on sent events and assistant replies are dropped and audited. Sent events now appear in the Dream transcript as `[发送事件]`. Dream output prepared by an older binary is dropped at commit.
+  - `确认沉淀 CODE` from a steward, or `voxloom knowledge candidate promote`, promotes an observation or `legacy_auto` row. `knowledge candidate confirm --use profile|retrieval`.
+  - Dream stays off by default.
+- Runtime memory isolation (M1R). Requires `@aerie/agent-core` 0.1.8; startup refuses a Runtime that does not acknowledge the isolation options.
+  - VoxLoom runs no longer see Runtime-native `memory.*` tools and no longer receive Experience lessons or failed-tool guidance. They write no Experience run or hit records.
+  - `voxloom doctor --json` reports existing Runtime-native memory rows as `runtimeNativeMemory` counts. It never shows content and never deletes anything; see `docs/operators/dingtalk.md` for manual cleanup.
 
 ## 0.1.3
 

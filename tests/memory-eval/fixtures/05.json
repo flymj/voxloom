@@ -1,0 +1,75 @@
+{
+  "id": "MEM-05",
+  "title": "Dream 失败和同日重开",
+  "baseline": "8a6322a",
+  "pending": [
+    {
+      "milestone": "M2",
+      "reason": "需加入 retire 后 Dream 不复活的生命周期操作"
+    }
+  ],
+  "days": [
+    {
+      "day": "2026-09-27",
+      "steps": [
+        {
+          "op": "message",
+          "id": "source",
+          "group": "g1",
+          "actor": "alice",
+          "actor_kind": "human",
+          "text": "发布采用 bluefalcon 流程。",
+          "mentioned": false
+        },
+        {
+          "op": "dream",
+          "group": "g1",
+          "outputs": [
+            {
+              "error": "scripted failure"
+            }
+          ]
+        },
+        {
+          "op": "restart"
+        },
+        {
+          "op": "dream",
+          "group": "g1",
+          "outputs": [
+            {
+              "summary": "今日讨论发布约定。",
+              "entries": [
+                {
+                  "title": "发布约定",
+                  "content": "发布采用 bluefalcon 流程。",
+                  "source_handles": [
+                    "m1"
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "op": "dream",
+          "group": "g1",
+          "outputs": [
+            {
+              "summary": "今日讨论发布约定。",
+              "entries": [
+                {
+                  "title": "发布约定",
+                  "content": "发布采用 bluefalcon 流程。",
+                  "source_handles": [
+                    "m1"
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

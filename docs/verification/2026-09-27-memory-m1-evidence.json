@@ -1,0 +1,125 @@
+{
+  "baseline_sha": "8a6322a",
+  "working_head": "00daf0e2c75b3536bb9cc3b4aecda1fb052531f8",
+  "environment": "Linux x64, Bun 1.4.2",
+  "publication_gate": "PENDING_OWNER_BASELINE_RECEIPT",
+  "implementation_blocked_by_receipt": false,
+  "status": {
+    "M1-b": "implemented",
+    "M1-c": "implemented",
+    "M1-e": "partial: binding epochs/session invalidation implemented; admissions/replay/grant isolation not implemented",
+    "M1R": "not started"
+  },
+  "commands": [
+    {
+      "label": "M1-b red",
+      "command": "bun test tests/memory-deduplication.test.ts",
+      "exit_code": 1,
+      "local_log": "/tmp/voxloom-memory-m1b-red.log",
+      "sha256": "d2d6ace0466b9efb7dbf7564b082d5f7d7ab0768d08ad9829451cbf34078e97c",
+      "tail": "80 |   for (const actorId of [\"alice\", \"bob\"]) await accept({ provider: \"dingtalk\", connectionId: \"c1\",\n81 |     providerEventId: `like-${actorId}`, responseId, actorId, sentiment: \"positive\", occurredAt: 200 });\n82 |   expect(store.listDynamicCandidates()).toHaveLength(1);\n                                             ^\nerror: expect(received).toHaveLength(expected)\n\nExpected length: 1\nReceived length: 2\n\n      at <anonymous> (/workspace/fly-family/voxloom/tests/memory-deduplication.test.ts:82:41)\n(fail) M1-b two people liking the same foreground answer produce one candidate [35.10ms]\n\n 2 pass\n 6 fail\n 11 expect() calls\nRan 8 tests across 1 file. [622.00ms]"
+    },
+    {
+      "label": "M1-b focused green",
+      "command": "bun test tests/memory-deduplication.test.ts tests/memory-eval.test.ts tests/dream-service.test.ts tests/dynamic-knowledge.test.ts tests/app-feedback.test.ts tests/dispatcher.test.ts",
+      "exit_code": 0,
+      "local_log": "/tmp/voxloom-memory-m1b-green.log",
+      "sha256": "aa5d868509ff61f8b0482edee845e061096ab78fa9b5e06a1f2b0e285fcd9796",
+      "tail": "(todo) MEM-02 / M2: 需要 lifecycle supersede 操作；当前两个 active 同时留存。后续必须补自动重提旧版本反例\n(todo) MEM-03 / M2: 成员设置处理与可见性尚未实现；需断言乙没有甲的设置模板，不能把原始最近聊天误判为自由文本记忆\n(todo) MEM-04 / M1-e: FakeRuntime 不证明真实会话作废；需 RuntimeHost 与 pending question 及受理冻结测试\n(todo) MEM-04 / M4: 跨会话群档案与精确注入复用待实现\n(todo) MEM-05 / M1-a: 全失败重试已有覆盖；部分分段失败、attempt 与提交崩溃原子性需 dream_chunks 实现后接入\n(todo) MEM-05 / M2: 需加入 retire 后 Dream 不复活的生命周期操作\n(todo) MEM-06 / M3: 宿主来源校验待实现：恶意提炼只引用发送事件时不得生成 decision/convention\n(todo) MEM-07 / M3: 普通成员确认最多 retrieval，永不 profile；未增加机器人绑定，真实 broker 意图锚点反例待接入\n(todo) MEM-09 / M5: 记录 200 条消息提示数；阈值须在 M0-d 由所有者冻结，不杜撰上限\n(todo) MEM-10 / M2: 当前无 forget 生命周期；需接入真实操作，并断言 dynamic 正文/词项、G3 副本和旧会话弃用；不能用空 FakeRuntime 证明 Runtime 遗忘\n\n 114 pass\n 11 todo\n 0 fail\n 526 expect() calls\nRan 125 tests across 6 files. [6.80s]"
+    },
+    {
+      "label": "M1-c red",
+      "command": "bun test tests/memory-short-code.test.ts",
+      "exit_code": 1,
+      "local_log": "/tmp/voxloom-memory-m1c-red.log",
+      "sha256": "aacf1a68183e412896f095c9e5356cd351b27f3cc55a8602926d0025a9683781",
+      "tail": "  listCodingTaskMessageEffects: [Function: listCodingTaskMessageEffects],\n  deleteCodingTaskCompletionEffects: [Function: deleteCodingTaskCompletionEffects],\n  updateCodingTaskNotificationRollup: [Function: updateCodingTaskNotificationRollup],\n  transitionCodingTaskMessageEffect: [Function: transitionCodingTaskMessageEffect],\n  transitionCodingTaskNotification: [Function: transitionCodingTaskNotification],\n  resetCodingTaskNotification: [Function: resetCodingTaskNotification],\n  close: [Function: close],\n}\n\n      at <anonymous> (/workspace/fly-family/voxloom/tests/memory-short-code.test.ts:136:102)\n(fail) failed migration rolls back column, codes and schema version then can be retried [7.97ms]\n\n 0 pass\n 7 fail\n 7 expect() calls\nRan 7 tests across 1 file. [88.00ms]"
+    },
+    {
+      "label": "M1-c green",
+      "command": "bun test tests/memory-short-code.test.ts",
+      "exit_code": 0,
+      "local_log": "/tmp/voxloom-memory-m1c-green.log",
+      "sha256": "4145bc58fed07a1628f3574e9df5272cc1989528bff89bdcbfc4c791d5c1398d",
+      "tail": "bun test v1.4.2 (744846f84)\n\ntests/memory-short-code.test.ts:\n(pass) ambiguous bare controls list persistent codes without changing either candidate [16.39ms]\n(pass) old prompt codes survive restart and select exactly that pending row days later [11.10ms]\n(pass) invalid codes never fall back to the remaining pending row; legacy aliases still work [7.78ms]\n(pass) short code collisions retry and stop after 16 attempts without a partial insert [6.74ms]\n(pass) a collision can recover and installation scopes can reuse a code [11.77ms]\n(pass) v18 migration backfills every status and preserves data and codes on subsequent opens [16.47ms]\n(pass) failed migration rolls back column, codes and schema version then can be retried [16.51ms]\n\n 7 pass\n 0 fail\n 48 expect() calls\nRan 7 tests across 1 file. [115.00ms]"
+    },
+    {
+      "label": "M1-e registry red",
+      "command": "bun test tests/memory-binding-epoch.test.ts",
+      "exit_code": 1,
+      "local_log": "/tmp/voxloom-memory-m1e-epoch-red.log",
+      "sha256": "99d9d6d938a2894a6e68f8c90c982638b2c09aa61f8c06c66e4505253ed04cf4",
+      "tail": "75 |   const reopened = Registry.open(legacyPath);\n76 |   try {\n77 |     expect(reopened.schemaVersion()).toBe(45);\n                                          ^\nerror: expect(received).toBe(expected)\n\nExpected: 45\nReceived: 44\n\n      at <anonymous> (/workspace/fly-family/voxloom/tests/memory-binding-epoch.test.ts:77:38)\n(fail) v44 migration attributes historical sessions before any post-upgrade rebind [23.23ms]\n\n 0 pass\n 4 fail\n 4 expect() calls\nRan 4 tests across 1 file. [122.00ms]"
+    },
+    {
+      "label": "M1-e host red",
+      "command": "bun test tests/memory-binding-epoch.test.ts",
+      "exit_code": 1,
+      "local_log": "/tmp/voxloom-memory-m1e-host-red.log",
+      "sha256": "aa56160d6b05f828cc29a2323bd74c27c84b3fbc55ab8df2870ac8b39bf41460",
+      "tail": "115 |     instructionRevision: 1, requestedCapabilities: [\"read\"], instructions: [], modelId: \"fixture:model\", message: \"hello\" };\n116 |   await host.run(input);\n117 |   expect(registry.getRuntimeSession(scope)?.boundEpoch).toBe(1);\n                                                              ^\nerror: expect(received).toBe(expected)\n\nExpected: 1\nReceived: null\n\n      at <anonymous> (/workspace/fly-family/voxloom/tests/memory-binding-epoch.test.ts:117:57)\n(fail) RuntimeHost replaces stale foreground session, clears its marker and ignores its old question [20.31ms]\n\n 4 pass\n 1 fail\n 17 expect() calls\nRan 5 tests across 1 file. [383.00ms]"
+    },
+    {
+      "label": "M1-e embedded runtime green",
+      "command": "bun test tests/memory-binding-epoch.test.ts",
+      "exit_code": 0,
+      "local_log": "/tmp/voxloom-memory-m1e-runtime-green.log",
+      "sha256": "64f47c94df43cd6b17f44a1eecfae4e93d8aae67176c590d48348614f9261d25",
+      "tail": "bun test v1.4.2 (744846f84)\n\ntests/memory-binding-epoch.test.ts:\n(pass) A→B→A advances binding epoch twice and invalidates only exact foreground scopes [31.68ms]\n(pass) unbind then bind advances epoch; instruction revision and reply mode do not [20.65ms]\n(pass) session replacement clears invalidation, records new epoch and retains generation CAS [25.27ms]\n(pass) v44 migration attributes historical sessions before any post-upgrade rebind [44.11ms]\n(pass) RuntimeHost replaces stale foreground session, clears its marker and ignores its old question [25.87ms]\n(pass) embedded Runtime does not carry Agent A transcript into B or back into A after rebind [1016.52ms]\n\n 6 pass\n 0 fail\n 28 expect() calls\nRan 6 tests across 1 file. [1453.00ms]"
+    },
+    {
+      "label": "Final focused",
+      "command": "bun test tests/memory-deduplication.test.ts tests/memory-short-code.test.ts tests/memory-binding-epoch.test.ts tests/memory-eval.test.ts tests/memory-control-authority.test.ts tests/app-feedback.test.ts",
+      "exit_code": 0,
+      "local_log": "/tmp/voxloom-memory-m1-focused-final.log",
+      "sha256": "cd0f19839e3b09a03d1baa23fa458c13837cfb4981f77dd301f5299bd038931c",
+      "tail": "(todo) MEM-02 / M2: 需要 lifecycle supersede 操作；当前两个 active 同时留存。后续必须补自动重提旧版本反例\n(todo) MEM-03 / M2: 成员设置处理与可见性尚未实现；需断言乙没有甲的设置模板，不能把原始最近聊天误判为自由文本记忆\n(todo) MEM-04 / M1-e: FakeRuntime 不证明真实会话作废；需 RuntimeHost 与 pending question 及受理冻结测试\n(todo) MEM-04 / M4: 跨会话群档案与精确注入复用待实现\n(todo) MEM-05 / M1-a: 全失败重试已有覆盖；部分分段失败、attempt 与提交崩溃原子性需 dream_chunks 实现后接入\n(todo) MEM-05 / M2: 需加入 retire 后 Dream 不复活的生命周期操作\n(todo) MEM-06 / M3: 宿主来源校验待实现：恶意提炼只引用发送事件时不得生成 decision/convention\n(todo) MEM-07 / M3: 普通成员确认最多 retrieval，永不 profile；未增加机器人绑定，真实 broker 意图锚点反例待接入\n(todo) MEM-09 / M5: 记录 200 条消息提示数；阈值须在 M0-d 由所有者冻结，不杜撰上限\n(todo) MEM-10 / M2: 当前无 forget 生命周期；需接入真实操作，并断言 dynamic 正文/词项、G3 副本和旧会话弃用；不能用空 FakeRuntime 证明 Runtime 遗忘\n\n 50 pass\n 11 todo\n 0 fail\n 242 expect() calls\nRan 61 tests across 6 files. [4.43s]"
+    },
+    {
+      "label": "Install",
+      "command": "bun install --frozen-lockfile",
+      "exit_code": 0,
+      "local_log": "/tmp/voxloom-memory-m1-install.log",
+      "sha256": "4cac6d56a5286297c683e0a95b6debbd20fe22c0c864daff3f7088143c705978",
+      "tail": "bun install v1.4.2 (744846f84)\n\n+ @aerie/agent-core@../flyclaw-runtime/agent-core\n\n1 package installed [159.00ms]"
+    },
+    {
+      "label": "Full verify",
+      "command": "bun run verify",
+      "exit_code": 1,
+      "local_log": "/tmp/voxloom-memory-m1-verify.log",
+      "sha256": "1e046ba2fa52ff814d4a4085c0212c2630c709f572afb8d52d9ac0288c0dfbdc",
+      "tail": "(todo) MEM-05 / M2: 需加入 retire 后 Dream 不复活的生命周期操作\n(todo) MEM-06 / M3: 宿主来源校验待实现：恶意提炼只引用发送事件时不得生成 decision/convention\n(todo) MEM-07 / M3: 普通成员确认最多 retrieval，永不 profile；未增加机器人绑定，真实 broker 意图锚点反例待接入\n(todo) MEM-09 / M5: 记录 200 条消息提示数；阈值须在 M0-d 由所有者冻结，不杜撰上限\n(todo) MEM-10 / M2: 当前无 forget 生命周期；需接入真实操作，并断言 dynamic 正文/词项、G3 副本和旧会话弃用；不能用空 FakeRuntime 证明 Runtime 遗忘\n\n\n1 tests failed:\n(fail) skill CLI > install, list and remove round-trip a skill through a registered root [888.36ms]\n\n 2085 pass\n 11 todo\n 1 fail\n 14388 expect() calls\nRan 2097 tests across 179 files. [130.35s]\nerror: script \"verify\" exited with code 1"
+    },
+    {
+      "label": "Typecheck separately",
+      "command": "bun run typecheck",
+      "exit_code": 0,
+      "local_log": "/tmp/voxloom-memory-m1-final-typecheck.log",
+      "sha256": "8366207267355d3e3d5bf3bf6e8c94c5f93f6078c34f08973fa2b38cdda6cc92",
+      "tail": "$ tsc --noEmit"
+    },
+    {
+      "label": "Compile separately",
+      "command": "bun run compile",
+      "exit_code": 0,
+      "local_log": "/tmp/voxloom-memory-m1-compile.log",
+      "sha256": "8209fd7ae0ac9bda1ad27ab03ff8ee7020cd44e2f0d101b69358e8c653e7358d",
+      "tail": "$ bun scripts/build.ts\n [337ms]  bundle  1051 modules\n [330ms] compile  dist/voxloom\n{\"neutralized_build_paths\":0}"
+    },
+    {
+      "label": "Smoke separately",
+      "command": "bun run smoke:compiled",
+      "exit_code": 1,
+      "local_log": "/tmp/voxloom-memory-m1-smoke.log",
+      "sha256": "835cd974716dbea800348a88b57b60a9dbd57daecc472233d2f6e11e8ffcb0a3",
+      "tail": "$ bun scripts/smoke-compiled.ts\n22 |   }\n23 |   if (\n24 |     report.voxloomSourceDirty !== false ||\n25 |     report.runtimeSourceDirty !== false\n26 |   ) {\n27 |     throw new Error(\"compiled provenance is dirty\");\n                   ^\nerror: compiled provenance is dirty\n      at assertCompiledProvenance (/workspace/fly-family/voxloom/scripts/compiled-provenance.ts:27:15)\n      at /workspace/fly-family/voxloom/scripts/smoke-compiled.ts:144:1\n\nBun v1.4.2 (Linux x64)\nerror: script \"smoke:compiled\" exited with code 1"
+    }
+  ],
+  "limits": [
+    "Full verify stops at its test stage: 2085 pass, 11 todo, 1 known baseline skill CLI failure; later stages run separately.",
+    "Compiled smoke rejects dirty provenance; no commit or bypass performed.",
+    "Embedded Runtime evidence covers new sessions/model request isolation, not crash replay or stale grants.",
+    "No runtime source/version/lockfile modifications; no macOS receipt fabricated."
+  ]
+}

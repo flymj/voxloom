@@ -809,11 +809,12 @@ test("edits and confirms installation-scoped knowledge through the API", async (
   });
   const candidate = new DynamicKnowledgeService(
     workspaces.open(installation),
-  ).propose({
+  ).propose({ sourceForgetEpoch: 0,
     sourceRuntimeRunId: "knowledge-run",
     question: "Original question",
     answer: "Original answer",
-    createdAt: 1,
+    // M2-d: an unconfirmed entry expires 30 days after its sources/creation.
+    createdAt: Date.now(),
   });
   workspaces.close();
   registry.close();

@@ -29,6 +29,7 @@ afterEach(() => {
 
 function installation(): ConversationInstallation {
   return {
+    bindingEpoch: 1,
     installationId: INSTALLATION_ID,
     workspaceId: WORKSPACE_ID,
     provider: "dingtalk",

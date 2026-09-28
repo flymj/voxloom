@@ -1,11 +1,24 @@
 import type {
   DynamicKnowledgeKind,
-  DynamicKnowledgeCandidate,
   WorkspaceStore,
 } from "../workspaces/workspace-store.ts";
-import { tokenize } from "./tokenizer.ts";
+import {
+  MemoryLifecycleError,
+  type CreateMemoryResult,
+  type MemoryActor,
+  type MemoryEntry,
+} from "./memory-lifecycle.ts";
+import {
+  decideActivation,
+  type InstallationKind,
+  type MemoryKind,
+  type MemoryRole,
+  type MemoryUse,
+} from "./memory-policy.ts";
 
 const AUTO_TURN_THRESHOLD = 5;
+/** Plan "正文长度上限": the answer part of Q&A candidates. */
+export const QA_ANSWER_LIMIT = 4_000;
 
 export interface DynamicProposalInput {
   sourceRuntimeRunId: string;
@@ -14,6 +27,15 @@ export interface DynamicProposalInput {
   kind?: DynamicKnowledgeKind;
   sourceMessageIds?: readonly string[];
   createdAt: number;
+  /**
+   * L7: the immutable source epoch of the answer (lineage, message or task
+   * epoch). Null means undeterminable and the write is refused.
+   */
+  sourceForgetEpoch: number | null;
+  /** The human question; it must not be excluded by a forget. */
+  questionMessageId?: string;
+  proposerActorId?: string | null;
+  createdByAgentId?: string | null;
 }
 
 export interface ExtractedDynamicProposalInput {
@@ -23,12 +45,17 @@ export interface ExtractedDynamicProposalInput {
   content: string;
   sourceMessageIds: readonly string[];
   createdAt: number;
+  sourceForgetEpoch: number | null;
+  origin?: "observer" | "observer_fallback";
+  contentForm?: "summary" | "transcript";
 }
 
 export interface DynamicControlResult {
   handled: boolean;
   message: string;
-  candidate: DynamicKnowledgeCandidate | null;
+  candidate: MemoryEntry | null;
+  /** C5: entries the reply quotes, stored as memory_refs of the host message. */
+  memoryRefs: string[];
 }
 
 function bounded(value: string, label: string, maximum: number): string {
@@ -50,10 +77,37 @@ function lastMatching<T>(
   return null;
 }
 
+function created(result: CreateMemoryResult): MemoryEntry | null {
+  return result.outcome === "created" || result.outcome === "existing" ? result.entry : null;
+}
+
+const OPERATOR: MemoryActor = { actorId: null, role: "operator", via: "console" };
+
+const USE_NOTE: Record<MemoryUse, string> = {
+  profile: "（已放入群档案）",
+  retrieval: "（只在检索时使用，不进群档案）",
+};
+
+const CONFIRM_ERRORS: Partial<Record<MemoryLifecycleError["code"], string>> = {
+  expired: "该条目已过期，不能再确认。",
+  transcript_requires_edit: "这条内容还是对话摘录，需要先由操作者整理后才能确认。",
+  needs_steward: "这条内容需要由管理人或操作者确认。",
+  needs_operator: "这条内容需要由管理人或操作者确认。",
+  profile_requires_steward: "只有管理人或操作者能把内容放进群档案。",
+  retrieval_only: "这条内容只来自一位成员，只能用于检索，不能放进群档案。",
+  forbidden: "你没有权限处理这条记忆。",
+  tombstoned: "这段内容之前已被撤下或拒绝，不能直接确认。",
+  revision_conflict: "该条目已处理或不存在",
+};
+
+/**
+ * Group-facing and automatic memory writes. Every method routes through the
+ * workspace's MemoryLifecycleService (plan M2-b); none writes SQL itself.
+ */
 export class DynamicKnowledgeService {
   constructor(private readonly store: WorkspaceStore) {}
 
-  observeCompletedTurn(input: DynamicProposalInput): DynamicKnowledgeCandidate | null {
+  observeCompletedTurn(input: DynamicProposalInput): MemoryEntry | null {
     const completedTurns = this.store.completedAssistantCount();
     if (
       input.kind === undefined &&
@@ -61,12 +115,32 @@ export class DynamicKnowledgeService {
     ) {
       return null;
     }
-    return this.propose(input);
+    return this.proposeAutomatic(input);
   }
 
-  propose(input: DynamicProposalInput): DynamicKnowledgeCandidate {
+  /** `沉淀一下`: human-initiated (explicit_distill) but gated by the answer's epoch. */
+  proposeResult(input: DynamicProposalInput, options: { restore?: boolean } = {}): CreateMemoryResult {
+    return this.store.memory().create({ ...this.#proposal(input, "explicit_distill"), ...(options.restore ? { restore: true } : {}) });
+  }
+
+  propose(input: DynamicProposalInput): MemoryEntry {
+    const result = this.proposeResult(input);
+    const entry = created(result);
+    if (entry === null) throw new Error(`dynamic proposal ${result.outcome}`);
+    return entry;
+  }
+
+  proposeAutomatic(input: DynamicProposalInput, origin: "qa_accumulator" | "feedback" = "qa_accumulator"): MemoryEntry | null {
+    return created(this.store.memory().create(this.#proposal(input, origin)));
+  }
+
+  proposeAutomaticResult(input: DynamicProposalInput, origin: "qa_accumulator" | "feedback"): CreateMemoryResult {
+    return this.store.memory().create(this.#proposal(input, origin));
+  }
+
+  #proposal(input: DynamicProposalInput, origin: string) {
     const question = bounded(input.question, "dynamic question", 64_000);
-    const answer = bounded(input.answer, "dynamic answer", 64_000);
+    const answer = bounded(input.answer, "dynamic answer", 64_000).slice(0, QA_ANSWER_LIMIT);
     const kind = input.kind ?? "solution";
     const labels: Record<DynamicKnowledgeKind, string> = {
       solution: "问题",
@@ -74,51 +148,85 @@ export class DynamicKnowledgeService {
       suggestion: "建议",
       issue: "问题线索",
     };
-    return this.store.createDynamicCandidate({
-      candidateId: crypto.randomUUID(),
+    return {
+      origin,
       sourceRuntimeRunId: bounded(input.sourceRuntimeRunId, "source Runtime run", 512),
       kind,
       sourceMessageIds: input.sourceMessageIds ?? [],
       title: question.slice(0, 120),
       content: `${labels[kind]}：${question}\n\n处理结果：${answer}`,
+      proposerActorId: input.proposerActorId ?? null,
+      createdByAgentId: input.createdByAgentId ?? null,
+      learning: {
+        sourceForgetEpoch: input.sourceForgetEpoch,
+        requiredSourceMessageIds: input.questionMessageId === undefined ? [] : [input.questionMessageId],
+      },
       createdAt: input.createdAt,
-    });
+    };
   }
 
-  proposeExtracted(input: ExtractedDynamicProposalInput): DynamicKnowledgeCandidate {
-    return this.store.createDynamicCandidate({
-      candidateId: crypto.randomUUID(),
+  /** Test and seeding helper: a pending observer-style proposal. */
+  proposeExtracted(input: ExtractedDynamicProposalInput): MemoryEntry {
+    const result = this.store.memory().create(this.#extracted(input));
+    const entry = created(result);
+    if (entry === null) throw new Error(`dynamic proposal ${result.outcome}`);
+    return entry;
+  }
+
+  observeExtracted(input: ExtractedDynamicProposalInput): MemoryEntry | null {
+    return created(this.observeExtractedResult(input));
+  }
+
+  observeExtractedResult(input: ExtractedDynamicProposalInput): CreateMemoryResult {
+    return this.store.memory().create(this.#extracted(input));
+  }
+
+  #extracted(input: ExtractedDynamicProposalInput) {
+    return {
+      origin: input.origin ?? "observer",
       sourceRuntimeRunId: bounded(input.sourceRuntimeRunId, "source Runtime run", 512),
       kind: input.kind,
       sourceMessageIds: input.sourceMessageIds,
       title: bounded(input.title, "dynamic title", 120),
       content: bounded(input.content, "dynamic content", 64_000),
+      contentForm: input.contentForm ?? (input.origin === "observer_fallback" ? "transcript" as const : "summary" as const),
+      learning: { sourceForgetEpoch: input.sourceForgetEpoch },
       createdAt: input.createdAt,
-    });
+    };
   }
 
+  /**
+   * Dream output after host validation (M3): a fact with sources from more
+   * than one member becomes an expiring observation; a convention claim or
+   * a fact from a single member waits for a steward. Sources are the
+   * entry's own host handles, so the expiry is the earliest of those.
+   */
   ingestDistilled(input: {
     sourceRuntimeRunId: string;
     title: string;
     content: string;
     createdAt: number;
-  }): DynamicKnowledgeCandidate {
-    const title = bounded(input.title, "dynamic title", 120);
-    const content = bounded(input.content, "dynamic content", 64_000);
-    const candidate = this.store.createDynamicCandidate({
-      candidateId: crypto.randomUUID(),
+    sourceForgetEpoch: number | null;
+    sourceMessageIds: readonly string[];
+    kind: MemoryKind;
+    source: "dream_fact" | "dream_convention" | "dream_single_member";
+    installationKind: InstallationKind;
+  }): MemoryEntry | null {
+    const decision = decideActivation({ source: input.source, scope: "group", proposerRole: null });
+    if (decision.outcome === "reject") return null;
+    const result = this.store.memory().create({
+      origin: "dream",
       sourceRuntimeRunId: bounded(input.sourceRuntimeRunId, "source Runtime run", 512),
-      title,
-      content,
+      kind: input.kind,
+      installationKind: input.installationKind,
+      title: bounded(input.title, "dynamic title", 120),
+      content: bounded(input.content, "dynamic content", 64_000),
+      sourceMessageIds: input.sourceMessageIds,
+      learning: { sourceForgetEpoch: input.sourceForgetEpoch },
+      ...(decision.outcome === "active" ? { activate: { tier: decision.tier, use: decision.use } } : {}),
       createdAt: input.createdAt,
     });
-    if (candidate.status !== "pending") return candidate;
-    return this.store.activateDynamicCandidate({
-      candidateId: candidate.candidateId,
-      expectedRevision: candidate.revision,
-      terms: tokenize(`${candidate.title}\n${candidate.content}`),
-      activatedAt: input.createdAt,
-    });
+    return created(result);
   }
 
   edit(
@@ -127,45 +235,47 @@ export class DynamicKnowledgeService {
     title: string,
     content: string,
     updatedAt: number,
-  ): DynamicKnowledgeCandidate {
-    return this.store.updateDynamicCandidate({
+    actor: MemoryActor = OPERATOR,
+  ): MemoryEntry {
+    return this.store.memory().editPending(
       candidateId,
       expectedRevision,
-      title: bounded(title, "dynamic title", 120),
-      content: bounded(content, "dynamic content", 64_000),
+      bounded(title, "dynamic title", 120),
+      bounded(content, "dynamic content", 64_000),
+      actor,
       updatedAt,
-    });
+    );
   }
 
   confirm(
     candidateId: string,
     expectedRevision: number,
     activatedAt: number,
-  ): DynamicKnowledgeCandidate {
-    const candidate = this.store.getDynamicCandidate(candidateId);
-    if (candidate === null) throw new Error("dynamic candidate not found");
-    return this.store.activateDynamicCandidate({
-      candidateId,
-      expectedRevision,
-      terms: tokenize(`${candidate.title}\n${candidate.content}`),
-      activatedAt,
-    });
+    actor: MemoryActor = OPERATOR,
+    requestedUse?: MemoryUse,
+  ): MemoryEntry {
+    return this.store.memory().confirm(candidateId, expectedRevision, actor, activatedAt, requestedUse);
   }
 
   reject(
     candidateId: string,
     expectedRevision: number,
     updatedAt: number,
-  ): DynamicKnowledgeCandidate {
-    return this.store.rejectDynamicCandidate({
-      candidateId,
-      expectedRevision,
-      updatedAt,
-    });
+    actor: MemoryActor = OPERATOR,
+  ): MemoryEntry {
+    return this.store.memory().reject(candidateId, expectedRevision, actor, updatedAt);
   }
 
-  handleControl(text: string, now: number): DynamicControlResult {
+  /**
+   * `role` is the sender's memory role (M3): a registered steward, the one
+   * human of a direct chat, or an ordinary member. Operators act from the
+   * CLI or console, never from a group message.
+   */
+  handleControl(text: string, now: number, actorId: string | null = null, role: Exclude<MemoryRole, "operator"> = "member",
+    stewards?: ReadonlySet<string>): DynamicControlResult {
     const command = text.normalize("NFKC").trim().replace(/[。！!]+$/u, "");
+    const member: MemoryActor = { actorId, role, via: "group", ...(stewards === undefined ? {} : { stewards }) };
+    const memory = this.store.memory();
     if (/^(请)?沉淀(一下|刚才)?$/u.test(command)) {
       const messages = this.store.listConversationMessages();
       const assistantMatch = lastMatching(
@@ -183,50 +293,105 @@ export class DynamicKnowledgeService {
           handled: true,
           message: "我还没有找到一段完整的问答可以整理。等问题处理完后再告诉我“沉淀一下”就好。",
           candidate: null,
+          memoryRefs: [],
         };
       }
-      const candidate = this.propose({
+      const result = this.proposeResult({
         sourceRuntimeRunId: assistant.runtimeRunId,
         question: inbound.text,
         answer: assistant.text,
+        sourceMessageIds: [inbound.messageId, assistant.messageId],
+        questionMessageId: inbound.messageId,
+        sourceForgetEpoch: memory.messageSourceEpoch(assistant.messageId) ?? null,
+        proposerActorId: actorId,
         createdAt: now,
       });
+      if (result.outcome === "needs_restore") {
+        return {
+          handled: true,
+          candidate: null,
+          memoryRefs: [result.tombstonedCandidateId],
+          message: `这段内容之前被拒绝或撤下过。如果确实要恢复，请回复「恢复记忆 ${result.shortCode ?? ""}」。`,
+        };
+      }
+      if (result.outcome === "suppressed") {
+        return {
+          handled: true,
+          candidate: null,
+          memoryRefs: [],
+          message: "这段对话之后发生过记忆遗忘，或内容已不可用，我没有整理它。",
+        };
+      }
+      const candidate = result.entry;
       return {
         handled: true,
-        message: `我把刚才的处理整理成了“${candidate.title}”。如果内容合适，请回复「确认沉淀」；暂时不需要的话，回复「先不要沉淀」即可。`,
+        message: `我把刚才的处理整理成了“${candidate.title}”。如果内容合适，请回复「确认沉淀 ${candidate.shortCode}」；暂时不需要的话，回复「先不要沉淀 ${candidate.shortCode}」即可。`,
         candidate,
+        memoryRefs: [candidate.candidateId],
       };
     }
-    if (/^(确认沉淀|可以沉淀|就这样沉淀)$/u.test(command)) {
-      const candidate = lastMatching(
-        this.store.listDynamicCandidates(),
-        (item) => item.status === "pending",
-      )?.value;
-      if (candidate === undefined) {
-        return { handled: true, message: "目前没有待确认的知识条目。", candidate: null };
+    const control = /^(确认沉淀|可以沉淀|就这样沉淀|先不要沉淀|不要沉淀|取消沉淀)(?:\s+(.+))?$/u.exec(command);
+    if (control !== null) {
+      const reject = /^(先不要沉淀|不要沉淀|取消沉淀)$/u.test(control[1]!);
+      // Optional trailing use choice (M3): 群档案 / 仅检索.
+      const tail = control[2]?.trim().split(/\s+/u) ?? [];
+      const useWord = tail.length > 0 && /^(?:群档案|档案|仅检索|检索)$/u.test(tail.at(-1)!) ? tail.pop()! : undefined;
+      const requestedUse: MemoryUse | undefined = useWord === undefined ? undefined : useWord.includes("档案") ? "profile" : "retrieval";
+      const code = tail.length === 0 ? undefined : tail.join(" ").toUpperCase();
+      if (!reject && code !== undefined) {
+        const target = memory.getByShortCode(code);
+        if (target !== null && target.scope === "group" && target.status === "active" &&
+            (target.tier === "observation" || target.tier === "legacy_auto")) {
+          return this.#promote(target, member, requestedUse, now);
+        }
       }
-      const active = this.confirm(candidate.candidateId, candidate.revision, now);
-      return {
-        handled: true,
-        message: `好的，已经把“${active.title}”加入这个会话的知识中，后续问题会立即用到。`,
-        candidate: active,
-      };
-    }
-    if (/^(先不要沉淀|不要沉淀|取消沉淀)$/u.test(command)) {
-      const candidate = lastMatching(
-        this.store.listDynamicCandidates(),
-        (item) => item.status === "pending",
-      )?.value;
-      if (candidate === undefined) {
-        return { handled: true, message: "目前没有待处理的知识条目。", candidate: null };
+      // Expired pending rows are invisible (M2-d) until cleanup forgets them.
+      const pending = memory.listVisible(now, ["pending"]);
+      if (code === undefined && pending.length > 1) {
+        return {
+          handled: true,
+          candidate: null,
+          memoryRefs: pending.map(item => item.candidateId),
+          message: `有多条待确认知识，请指定短码：\n${pending.map(item => `${item.shortCode}：${item.title}`).join("\n")}\n请回复「${reject ? "先不要沉淀" : "确认沉淀"} 短码」。`,
+        };
       }
-      const rejected = this.reject(candidate.candidateId, candidate.revision, now);
-      return {
-        handled: true,
-        message: "好的，这条先不沉淀，原来的对话不会受影响。",
-        candidate: rejected,
-      };
+      const candidate = code === undefined ? pending[0] : pending.find(item => item.shortCode === code);
+      if (candidate === undefined) {
+        const expired = code === undefined ? null : memory.getByShortCode(code);
+        if (expired !== null && expired.status === "pending" && expired.expiresAt !== null && expired.expiresAt <= now) {
+          return { handled: true, candidate: null, memoryRefs: [], message: "该条目已过期，不能再确认。" };
+        }
+        return { handled: true, candidate: null, memoryRefs: [], message: code === undefined
+          ? (reject ? "目前没有待处理的知识条目。" : "目前没有待确认的知识条目。")
+          : "该条目已处理或不存在" };
+      }
+      try {
+        const resolved = reject
+          ? this.reject(candidate.candidateId, candidate.revision, now, member)
+          : this.confirm(candidate.candidateId, candidate.revision, now, member, requestedUse);
+        return {
+          handled: true,
+          candidate: resolved,
+          memoryRefs: [resolved.candidateId],
+          message: reject ? "好的，这条先不沉淀，原来的对话不会受影响。"
+            : `好的，已经把“${resolved.title}”加入这个会话的知识中，后续问题会立即用到。${USE_NOTE[resolved.use]}`,
+        };
+      } catch (error) {
+        if (!(error instanceof MemoryLifecycleError)) throw error;
+        return { handled: true, candidate: null, memoryRefs: [candidate.candidateId], message: CONFIRM_ERRORS[error.code] ?? "该条目暂时不能处理。" };
+      }
     }
-    return { handled: false, message: "", candidate: null };
+    return { handled: false, message: "", candidate: null, memoryRefs: [] };
+  }
+
+  #promote(target: MemoryEntry, actor: MemoryActor, requestedUse: MemoryUse | undefined, now: number): DynamicControlResult {
+    try {
+      const promoted = this.store.memory().promote(target.candidateId, actor, requestedUse, now);
+      return { handled: true, candidate: promoted, memoryRefs: [promoted.candidateId],
+        message: `已确认“${promoted.title}”，它不再是未经确认的观察。${USE_NOTE[promoted.use]}` };
+    } catch (error) {
+      if (!(error instanceof MemoryLifecycleError)) throw error;
+      return { handled: true, candidate: null, memoryRefs: [target.candidateId], message: CONFIRM_ERRORS[error.code] ?? "该条目暂时不能处理。" };
+    }
   }
 }

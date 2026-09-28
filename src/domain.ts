@@ -403,6 +403,7 @@ export interface InstallationRepositoryBinding {
 }
 
 export interface ConversationInstallation {
+  bindingEpoch: number;
   installationId: string;
   workspaceId: string;
   provider: Provider;

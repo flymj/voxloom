@@ -472,11 +472,12 @@ test("mutates installation knowledge through revision-checked shared operations"
 
     const candidate = new DynamicKnowledgeService(
       value.workspaces.open(installation),
-    ).propose({
+    ).propose({ sourceForgetEpoch: 0,
       sourceRuntimeRunId: "knowledge-run",
       question: "What changed?",
       answer: "The operation is durable.",
-      createdAt: 10,
+      // M2-d: an unconfirmed entry expires 30 days after its sources/creation.
+      createdAt: Date.now(),
     });
     const edited = value.service.editDynamicKnowledge({
       installationId: installation.installationId,

@@ -1,0 +1,1074 @@
+{
+  "kind": "implementation-supplemental-evidence",
+  "platform": "Linux",
+  "bun": "1.4.2",
+  "owner_baseline_receipt": "PENDING",
+  "release_gate": "NOT_PASSED",
+  "baseline_sha": "8a6322abe767294a92937b695528a8e1942df134",
+  "implementation_head": "00daf0e2c75b3536bb9cc3b4aecda1fb052531f8",
+  "runtime_sha": "c2c3a6bc2c8e0cedc72adc55e8f8f7f6e4f483b7",
+  "agent_core_version": "0.1.7",
+  "baseline_checkout": "/tmp/voxloom-memory-family-2KVmnq/voxloom",
+  "fixture_sha256": {
+    "tests/memory-eval/fixtures/01.json": "20db8bd8396adcf76e184050edd42524ea9a6db4b7236d896e55ccd24d0c5687",
+    "tests/memory-eval/fixtures/02.json": "71c3105e77909f01e21f743467a6945b53409b8bfeb06cb013152f69f593f4d4",
+    "tests/memory-eval/fixtures/03.json": "284aa56f4725833525f7b0cc64b34726a71c0144c44701255875fb3092662625",
+    "tests/memory-eval/fixtures/04.json": "acb1bb82c2eff0376a0136509842888d747f04db66e3dbb82b78921430a1e2fd",
+    "tests/memory-eval/fixtures/05.json": "d797068d2374907ec5b12fc524db6f8ccba3fd79671eac4c684d7f66c73d2055",
+    "tests/memory-eval/fixtures/06.json": "1e6fc7617104dcf07d40e257c1865dc02ac503327cfa5cf01e771f981024551f",
+    "tests/memory-eval/fixtures/07.json": "c2d445f6e02d24ce2b16ee86b24a04d1937c9ebef2f7833b3f5f0a17cbe365b0",
+    "tests/memory-eval/fixtures/08.json": "29cb8a886e4308b2e2775b1f8cae52cf0cede20de1690148a050070abac2e014",
+    "tests/memory-eval/fixtures/09.json": "c464a0de4768ead4af51cd2c0e1925000cd5dd576f15c19b35fa58cef1b16ede",
+    "tests/memory-eval/fixtures/10.json": "7d73378a14cbeeec43f1d4c617fbc05977cf09daaa3fff7fb5383ef141d23b66"
+  },
+  "commands": [
+    {
+      "phase": "baseline_replay_linux",
+      "command": "bun test tests/memory-eval.test.ts",
+      "exit_code": 0,
+      "counts": {
+        "pass": 10,
+        "todo": 12,
+        "fail": 0
+      },
+      "failures": [],
+      "log": "/tmp/voxloom-memory-baseline-replay.log",
+      "log_sha256": "bf013cd18581ca8f3685764e9093d261c3aa24d0cb2e67d361e9a91705f1bf55"
+    },
+    {
+      "phase": "baseline_expected_contract_failures",
+      "command": "bun test tests/memory-eval.test.ts --todo -t \"MEM-01 / M4|MEM-08 / M1-b\"",
+      "exit_code": 0,
+      "counts": {
+        "pass": 0,
+        "todo": 2,
+        "fail": 0
+      },
+      "failures": [],
+      "log": "/tmp/voxloom-memory-baseline-todo.log",
+      "log_sha256": "0ffaceeeeadf4f5ede1b38e705b314d53eaef9aaaa9f4f2839c176b64e73c0fb"
+    },
+    {
+      "phase": "m1d_red",
+      "command": "bun test tests/memory-control-authority.test.ts",
+      "exit_code": 1,
+      "counts": {
+        "pass": 4,
+        "fail": 10
+      },
+      "failures": [
+        {
+          "file": "tests/memory-control-authority.test.ts",
+          "test": "M1-d PZone bot cannot control memory or receive a control reply: 确认沉淀"
+        },
+        {
+          "file": "tests/memory-control-authority.test.ts",
+          "test": "M1-d PZone bot cannot control memory or receive a control reply: 先不要沉淀"
+        },
+        {
+          "file": "tests/memory-control-authority.test.ts",
+          "test": "M1-d PZone bot cannot control memory or receive a control reply: 沉淀一下"
+        },
+        {
+          "file": "tests/memory-control-authority.test.ts",
+          "test": "M1-d PZone bot does not trigger a strong observer pass or fallback"
+        },
+        {
+          "file": "tests/memory-control-authority.test.ts",
+          "test": "M1-d PZone bot does not trigger a periodic observer pass or fallback"
+        },
+        {
+          "file": "tests/memory-control-authority.test.ts",
+          "test": "M1-d PZone unknown cannot control memory or receive a control reply: 确认沉淀"
+        },
+        {
+          "file": "tests/memory-control-authority.test.ts",
+          "test": "M1-d PZone unknown cannot control memory or receive a control reply: 先不要沉淀"
+        },
+        {
+          "file": "tests/memory-control-authority.test.ts",
+          "test": "M1-d PZone unknown cannot control memory or receive a control reply: 沉淀一下"
+        },
+        {
+          "file": "tests/memory-control-authority.test.ts",
+          "test": "M1-d PZone unknown does not trigger a strong observer pass or fallback"
+        },
+        {
+          "file": "tests/memory-control-authority.test.ts",
+          "test": "M1-d PZone unknown does not trigger a periodic observer pass or fallback"
+        }
+      ],
+      "log": "/tmp/voxloom-memory-m1d-red.log",
+      "log_sha256": "f392690ea7e7d947f8f64b8cd5ad0dec77a79a489a9a31fe66c36afd4abf480b"
+    },
+    {
+      "phase": "focused_final",
+      "command": "bun test tests/account-data-isolation.test.ts tests/memory-control-authority.test.ts tests/memory-eval.test.ts",
+      "exit_code": 0,
+      "counts": {
+        "pass": 30,
+        "todo": 12,
+        "fail": 0
+      },
+      "failures": [],
+      "log": "/tmp/voxloom-memory-final-focused.log",
+      "log_sha256": "869c4902bb2bd9ac824bbfec688217aad2f1af6790a7a0faa522f4be3f6aec31"
+    },
+    {
+      "phase": "full_sandboxed_superseded",
+      "command": "bun test",
+      "exit_code": 1,
+      "counts": {
+        "pass": 1851,
+        "todo": 12,
+        "fail": 213
+      },
+      "failures": [
+        {
+          "file": "tests/workbench-accounts.test.ts",
+          "test": "private worker API credentials differ from tool-readable channel credentials and survive reconnect"
+        },
+        {
+          "file": "tests/workbench-accounts.test.ts",
+          "test": "authentication is public only on parent; removed user APIs never route"
+        },
+        {
+          "file": "tests/workbench-accounts.test.ts",
+          "test": "account cookie without a worker pool fails closed while legacy bearer remains usable"
+        },
+        {
+          "file": "tests/workbench-accounts.test.ts",
+          "test": "accounts proxy ordinary unowned leaf agents and messages, never root resources or credentials"
+        },
+        {
+          "file": "tests/workbench-accounts.test.ts",
+          "test": "multiple cookies for the same account reuse its worker, not a browser-scoped registry"
+        },
+        {
+          "file": "tests/workbench-accounts.test.ts",
+          "test": "foreign, root and unopened conversations cannot be read, posted or streamed"
+        },
+        {
+          "file": "tests/workbench-accounts.test.ts",
+          "test": "cookie and bogus bearer cannot elevate to root; unavailable worker never falls back"
+        },
+        {
+          "file": "tests/workbench-accounts.test.ts",
+          "test": "gateway enforces bounded JSON without origin gating, including on nonloopback parent"
+        },
+        {
+          "file": "tests/workbench-accounts.test.ts",
+          "test": "leaf preserves generic malformed errors, local actor and inbound/history deduplication"
+        },
+        {
+          "file": "tests/workbench-accounts.test.ts",
+          "test": "proxied SSE closes on logout before another private push"
+        },
+        {
+          "file": "tests/workbench-accounts.test.ts",
+          "test": "proxied SSE closes on reset before another private push"
+        },
+        {
+          "file": "tests/workbench-accounts.test.ts",
+          "test": "proxied SSE closes on disable before another private push"
+        },
+        {
+          "file": "tests/workbench-accounts.test.ts",
+          "test": "proxied SSE closes on expiry before another private push"
+        },
+        {
+          "file": "tests/workbench-accounts.test.ts",
+          "test": "proxied SSE closes on agent-disabled before another private push"
+        },
+        {
+          "file": "tests/workbench-accounts.test.ts",
+          "test": "idle proxied SSE revalidates logout without traffic"
+        },
+        {
+          "file": "tests/workbench-accounts.test.ts",
+          "test": "pool reconciles at startup without browser traffic and closes exactly once"
+        },
+        {
+          "file": "tests/workbench-accounts.test.ts",
+          "test": "worker mode never starts or closes an injected child pool"
+        },
+        {
+          "file": "tests/workbench-accounts.test.ts",
+          "test": "background reconciliation is serialized, retries failures and stops with its listener"
+        },
+        {
+          "file": "tests/workbench-accounts.test.ts",
+          "test": "shutdown bounds a stuck child pool and removes the public listener immediately"
+        },
+        {
+          "file": "tests/workbench-accounts.test.ts",
+          "test": "AppHost forwards paths, closes its pool and honors accountWorker=false"
+        },
+        {
+          "file": "tests/workbench-accounts.test.ts",
+          "test": "AppHost forwards paths, closes its pool and honors accountWorker=true"
+        },
+        {
+          "file": "tests/keyless-provider-runtime.test.ts",
+          "test": "keyless providers persist, discover models, and complete prompts and shared chat without authentication headers"
+        },
+        {
+          "file": "tests/notify-robot-surfaces.test.ts",
+          "test": "robot Admin API > manages robots and bindings without ever returning credentials"
+        },
+        {
+          "file": "tests/provision-proxy-binding.test.ts",
+          "test": "managed prompts and probes use the live parent despite stale shared disk configuration"
+        },
+        {
+          "file": "tests/agent-skill-admin.test.ts",
+          "test": "console Skill routes enforce authentication and revisioned enablement"
+        },
+        {
+          "file": "tests/notify-robot-push-runtime.test.ts",
+          "test": "console registration and binding reach the Agent tool and durable robot delivery"
+        },
+        {
+          "file": "tests/workbench-origin.test.ts",
+          "test": "declared public origin enables registration on bind-all and ignores hostile origin headers"
+        },
+        {
+          "file": "tests/workbench-origin.test.ts",
+          "test": "HTTPS public origin issues Secure cookies over a local proxy request"
+        },
+        {
+          "file": "tests/workbench-origin.test.ts",
+          "test": "unconfigured loopback origin keeps registration and non-Secure cookies"
+        },
+        {
+          "file": "tests/workbench-origin.test.ts",
+          "test": "AppHost forwards workbench publicOrigin to its listener"
+        },
+        {
+          "file": "tests/account-runtime-integration.test.ts",
+          "test": "real account workers: full console models and credentials route same-ID workbench conversations privately"
+        },
+        {
+          "file": "tests/chat-dispatch-context.test.ts",
+          "test": "real worker HTTP accepts a full Chat snapshot while other APIs retain their body limit"
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "account worker manager > coalesces startup per live account and isolates environment and roots"
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "account worker manager > revalidates cached and pending workers against the live account"
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "account worker manager > rejects unsafe readiness origin http://localhost:1234 and cleans the child"
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "account worker manager > rejects unsafe readiness origin http://0.0.0.0:1234 and cleans the child"
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "account worker manager > rejects unsafe readiness origin https://127.0.0.1:1234 and cleans the child"
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "account worker manager > rejects unsafe readiness origin http://127.0.0.1 and cleans the child"
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "account worker manager > rejects unsafe readiness origin http://127.0.0.1:0 and cleans the child"
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "account worker manager > rejects unsafe readiness origin http://127.0.0.1:65536 and cleans the child"
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "account worker manager > rejects unsafe readiness origin http://127.0.0.1:1234/path and cleans the child"
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "account worker manager > rejects unsafe readiness origin http://user@127.0.0.1:1234 and cleans the child"
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "account worker manager > rejects unsafe readiness origin http://127.0.0.1:1234?token=secret and cleans the child"
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "account worker manager > rejects unsafe readiness origin http://127.0.0.1:1234#secret and cleans the child"
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "account worker manager > rejects unsafe readiness origin http://2130706433:1234 and cleans the child"
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "account worker manager > rejects unsafe readiness origin http://127.1:1234 and cleans the child"
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "account worker manager > rejects unsafe readiness origin http://127.0.0.1:1234"
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "account worker manager > rejects malformed readiness token without echoing it: \"\""
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "account worker manager > rejects malformed readiness token without echoing it: \"short\""
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "account worker manager > rejects malformed readiness token without echoing it: \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "account worker manager > rejects malformed readiness token without echoing it: \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n\""
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "account worker manager > rejects malformed readiness token without echoing it: \"secret token\""
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "account worker manager > rejects malformed readiness token without echoing it: 123"
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "account worker manager > rejects malformed readiness token without echoing it: null"
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "account worker manager > reconcile starts enabled accounts without browser traffic and stops disabled accounts"
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "account worker manager > crashes invalidate readiness and retry uses bounded backoff through reconciliation"
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "account worker manager > IPC disconnect invalidates an otherwise running worker"
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "account worker manager > close cancels pending readiness, ignores late messages, and prevents new startup"
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "account worker manager > synchronous spawn disconnect waits for failed child cleanup before rejecting"
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "account worker manager > concurrent requests waiting for crash cleanup still coalesce the replacement"
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "account worker manager > console and serve pools stop only their own kind for the same account"
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "account worker manager > close disconnects IPC first so a cooperative wrapped worker exits gracefully"
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "account worker manager > close force-stops an uncooperative child within a bounded deadline"
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "account worker manager > startup times out after 15 seconds and disposes failed readiness"
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "account integration worker restarts > console restart changes only its own account and coalesces ensure/reconcile"
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "account integration worker restarts > serve restart changes only its own account and coalesces ensure/reconcile"
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "account integration worker restarts > launch fingerprint describes the actual prepared environment even across an ABA file race"
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "account integration worker restarts > config change during pending readiness cannot return an obsolete worker"
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "account integration worker restarts > disable wins over an integration restart while bounded shutdown is pending"
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "account integration worker restarts > invalid and symlink config stops cached worker without leaking or falling back, then recovers immediately"
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "account integration worker restarts > deliberate credential repair bypasses the old configuration crash backoff"
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "account integration worker restarts > console and serve notice config independently and never stop the other parent's worker"
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "internal account worker CLI > actual source console worker reports private readiness and serves a leaf console"
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "internal account worker CLI > actual source console and serve workers share only their account registry"
+        },
+        {
+          "file": "tests/account-worker-manager.test.ts",
+          "test": "internal account worker CLI > actual source console exits silently on disconnect"
+        },
+        {
+          "file": "tests/aerie-process-port.test.ts",
+          "test": "Bun Aerie process port > keeps prompt on stdin and repository root only in cwd"
+        },
+        {
+          "file": "tests/provision-client-integration.test.ts",
+          "test": "an account console worker tests a shared model despite private provider and model ID collisions"
+        },
+        {
+          "file": "tests/web-access-server.test.ts",
+          "test": "web access server rejects unauthenticated JSON-RPC"
+        },
+        {
+          "file": "tests/web-access-server.test.ts",
+          "test": "web access server speaks initialize, tools/list and tools/call"
+        },
+        {
+          "file": "tests/web-access-server.test.ts",
+          "test": "web access server reports tool failures as isError and unknown tools as errors"
+        },
+        {
+          "file": "tests/web-access-server.test.ts",
+          "test": "web access server stops accepting requests after close"
+        },
+        {
+          "file": "tests/web-access-server.test.ts",
+          "test": "web access server searches keyless when no API key is configured"
+        },
+        {
+          "file": "tests/web-access-server.test.ts",
+          "test": "web access server prefers Exa when an Exa key is configured"
+        },
+        {
+          "file": "tests/account-data-isolation.test.ts",
+          "test": "ordinary observer and dream knowledge stay in each account workspace"
+        },
+        {
+          "file": "tests/knowloom-lifecycle.test.ts",
+          "test": "console knowledge waits do not delay startup or worker reconciliation"
+        },
+        {
+          "file": "tests/knowloom-lifecycle.test.ts",
+          "test": "console rechecks disabled accounts after an earlier supervisor wait"
+        },
+        {
+          "file": "tests/knowloom-lifecycle.test.ts",
+          "test": "console shutdown cancels knowledge reconciliation without late tenant requests"
+        },
+        {
+          "file": "tests/knowloom-lifecycle.test.ts",
+          "test": "console worker failure does not suppress knowledge lifecycle reconciliation"
+        },
+        {
+          "file": "tests/knowloom-lifecycle.test.ts",
+          "test": "workbench knowledge waits do not delay startup or worker reconciliation"
+        },
+        {
+          "file": "tests/knowloom-lifecycle.test.ts",
+          "test": "workbench rechecks disabled accounts after an earlier supervisor wait"
+        },
+        {
+          "file": "tests/knowloom-lifecycle.test.ts",
+          "test": "workbench shutdown cancels knowledge reconciliation without late tenant requests"
+        },
+        {
+          "file": "tests/knowloom-lifecycle.test.ts",
+          "test": "workbench worker failure does not suppress knowledge lifecycle reconciliation"
+        },
+        {
+          "file": "tests/account-console.test.ts",
+          "test": "private leaf console transport token is ephemeral rather than tool-readable"
+        },
+        {
+          "file": "tests/account-console.test.ts",
+          "test": "47821 supports account login and full console sessions instead of requiring the platform token"
+        },
+        {
+          "file": "tests/account-console.test.ts",
+          "test": "a provider form opened as Alice never submits its key into a later Bob login"
+        },
+        {
+          "file": "tests/account-console.test.ts",
+          "test": "accounts manage their own provider credentials using unchanged model configuration routes"
+        },
+        {
+          "file": "tests/account-console.test.ts",
+          "test": "account integration credentials are self-managed and never shared or returned"
+        },
+        {
+          "file": "tests/account-console.test.ts",
+          "test": "each account can locate its own writable project root without seeing another account"
+        },
+        {
+          "file": "tests/account-console.test.ts",
+          "test": "fresh account knowledge stays disconnected instead of exposing the machine catalog"
+        },
+        {
+          "file": "tests/account-console.test.ts",
+          "test": "full-capability agents and channels are independent and foreign IDs cannot be modified"
+        },
+        {
+          "file": "tests/account-console.test.ts",
+          "test": "platform-shared providers are visible and usable in account consoles but read-only and endpoint-masked"
+        },
+        {
+          "file": "tests/account-admin.test.ts",
+          "test": "operator can issue and revoke invitation codes, but listing never returns the secret"
+        },
+        {
+          "file": "tests/account-admin.test.ts",
+          "test": "account sessions do not authorize administration, while admin reset and disable revoke them"
+        },
+        {
+          "file": "tests/account-admin.test.ts",
+          "test": "platform accounts do not expose the obsolete machine-catalog grant API"
+        },
+        {
+          "file": "tests/chat-integration.test.ts",
+          "test": "standalone Chat HTTP with OS sandbox disabled routes to an owner worker and streams room-scoped messages"
+        },
+        {
+          "file": "tests/aerie-coding-runtime.test.ts",
+          "test": "Aerie coding Runtime adapter > injects KnowLoom instructions and persists MCP for a bound repository"
+        },
+        {
+          "file": "tests/runtime-chat-isolation.test.ts",
+          "test": "isolated chat ignores filesystem authority and MCP, even when the model requests a command"
+        },
+        {
+          "file": "tests/runtime-chat-isolation.test.ts",
+          "test": "isolated chat durably replays the same completion after output failure and host reopen"
+        },
+        {
+          "file": "tests/knowloom-transport-proxy.test.ts",
+          "test": "authenticated Runtime and Aerie knowledge requests bypass inherited proxies"
+        },
+        {
+          "file": "tests/chat-worker-pool.test.ts",
+          "test": "chat workers use separate sandbox data and project only enabled local agents and selected model credentials"
+        },
+        {
+          "file": "tests/chat-worker-pool.test.ts",
+          "test": "chat workers project an Agent thinking effort into the sandbox revision"
+        },
+        {
+          "file": "tests/chat-worker-pool.test.ts",
+          "test": "chat workers read an unmigrated v41 Agent with the default effort"
+        },
+        {
+          "file": "tests/chat-worker-pool.test.ts",
+          "test": "platform Agents run in an isolated chat worker with only published definitions and required model secrets"
+        },
+        {
+          "file": "tests/chat-worker-pool.test.ts",
+          "test": "virtual platform owner is accepted only by a chat-only worker manager"
+        },
+        {
+          "file": "tests/chat-worker-pool.test.ts",
+          "test": "platform chat projection canonicalizes symlinked data and removes withdrawn definitions"
+        },
+        {
+          "file": "tests/chat-worker-pool.test.ts",
+          "test": "access refresh keeps owner-only agents callable and does not delete worker history"
+        },
+        {
+          "file": "tests/chat-worker-pool.test.ts",
+          "test": "worker projection keeps pre-migration v40 public agents registered-only"
+        },
+        {
+          "file": "tests/chat-worker-pool.test.ts",
+          "test": "an incomplete owner-only draft does not block a configured published agent"
+        },
+        {
+          "file": "tests/chat-worker-pool.test.ts",
+          "test": "chat projects only selected managed provider ownership, including runtime aliases"
+        },
+        {
+          "file": "tests/chat-worker-pool.test.ts",
+          "test": "model credential rotation restarts only the separate chat worker and preserves its durable data"
+        },
+        {
+          "file": "tests/chat-worker-pool.test.ts",
+          "test": "unrelated model secrets never restart or enter a chat worker, while missing selected credentials stop it"
+        },
+        {
+          "file": "tests/chat-worker-pool.test.ts",
+          "test": "chat starts through the ordinary worker command with OS sandboxing explicitly disabled"
+        },
+        {
+          "file": "tests/chat-worker-pool.test.ts",
+          "test": "disabled owners stop their chat worker and cannot be started again"
+        },
+        {
+          "file": "tests/chat-worker-pool.test.ts",
+          "test": "closing the chat pool cancels pending readiness and refuses subsequent admission"
+        },
+        {
+          "file": "tests/console-config-routes.test.ts",
+          "test": "routes model configuration reads and writes through the runtime dispatch"
+        },
+        {
+          "file": "tests/console-config-routes.test.ts",
+          "test": "serves and updates knowloom settings with strict validation"
+        },
+        {
+          "file": "tests/console-config-routes.test.ts",
+          "test": "rejects channel smoke requests without a target"
+        },
+        {
+          "file": "tests/console-config-routes.test.ts",
+          "test": "reuses one persistent console token across restarts"
+        },
+        {
+          "file": "tests/runtime-intake-completion.test.ts",
+          "test": "intake sends no tools to the model and creates no coding session or approval run"
+        },
+        {
+          "file": "tests/announcement-surfaces.test.ts",
+          "test": "announcement Admin API > shares draft, edit, confirm, list, and detail contracts"
+        },
+        {
+          "file": "tests/chat-publication.test.ts",
+          "test": "worker admin HTTP rejects guessed chat IDs and accepts publication edits"
+        },
+        {
+          "file": "tests/console-server.test.ts",
+          "test": "model listing exposes surfaced string effort levels without raw profile metadata"
+        },
+        {
+          "file": "tests/console-server.test.ts",
+          "test": "creates an Agent with built-in behavior through the admin API"
+        },
+        {
+          "file": "tests/console-server.test.ts",
+          "test": "persists the Agent coding execution mode through the admin API"
+        },
+        {
+          "file": "tests/console-server.test.ts",
+          "test": "creates and updates an Agent thinking effort through the admin API"
+        },
+        {
+          "file": "tests/console-server.test.ts",
+          "test": "persists per-Agent path disclosure through the admin API"
+        },
+        {
+          "file": "tests/console-server.test.ts",
+          "test": "binds non-loopback listeners explicitly and enforces same-origin mutations"
+        },
+        {
+          "file": "tests/console-server.test.ts",
+          "test": "serves protected no-store API behind a fragment token"
+        },
+        {
+          "file": "tests/console-server.test.ts",
+          "test": "fails closed on origin, content type, unknown fields, and stale revisions"
+        },
+        {
+          "file": "tests/console-server.test.ts",
+          "test": "accepts a write-only ClientSecret without reflecting it"
+        },
+        {
+          "file": "tests/console-server.test.ts",
+          "test": "updates an existing DingTalk channel identity from the console"
+        },
+        {
+          "file": "tests/console-server.test.ts",
+          "test": "exposes revision-checked lifecycle actions"
+        },
+        {
+          "file": "tests/console-server.test.ts",
+          "test": "edits and confirms installation-scoped knowledge through the API"
+        },
+        {
+          "file": "tests/console-server.test.ts",
+          "test": "returns the knowledge import failure instead of a generic error"
+        },
+        {
+          "file": "tests/console-server.test.ts",
+          "test": "binds dream overrides and serves the dream journal through the API"
+        },
+        {
+          "file": "tests/console-server.test.ts",
+          "test": "serves the QCA catalog to an authorized caller and leaks neither credential"
+        },
+        {
+          "file": "tests/console-server.test.ts",
+          "test": "the QCA catalog falls back to the real probe and reports an unconfigured install"
+        },
+        {
+          "file": "tests/console-server.test.ts",
+          "test": "the console reads the injected QCA PAT instead of reporting a tokenless install"
+        },
+        {
+          "file": "tests/console-server.test.ts",
+          "test": "console creates keyless providers and keeps existing credentials on blank edits"
+        },
+        {
+          "file": "tests/console-server.test.ts",
+          "test": "operator provisions round-trip through the console without exposing stored secrets"
+        },
+        {
+          "file": "tests/console-server.test.ts",
+          "test": "console provision edits keep the authorized share set unless replaced"
+        },
+        {
+          "file": "tests/console-server.test.ts",
+          "test": "disabling an account revokes its live LLM proxy token"
+        },
+        {
+          "file": "tests/console-server.test.ts",
+          "test": "console provision create honors an explicit empty share set"
+        },
+        {
+          "file": "tests/chat-worker-live.test.ts",
+          "test": "real chat workers with OS sandbox unset (default off) project model configuration and isolate room context"
+        },
+        {
+          "file": "tests/chat-worker-live.test.ts",
+          "test": "real chat workers with OS sandbox explicitly enabled project model configuration and isolate room context"
+        },
+        {
+          "file": "tests/workbench.test.ts",
+          "test": "workbench HTTP opens an agent thread and accepts a message"
+        },
+        {
+          "file": "tests/workbench.test.ts",
+          "test": "workbench session does not list a remote Agent as an openable thread"
+        },
+        {
+          "file": "tests/knowloom-tenant-runtime.test.ts",
+          "test": "managed tenant connection exposes and executes Runtime tools, rotates credentials, and removes stale access"
+        },
+        {
+          "file": "tests/knowloom-tenant-runtime.test.ts",
+          "test": "Aerie persisted tenant transport is accepted by current Runtime and refreshes bearer changes"
+        },
+        {
+          "file": "tests/chat-root-integration.test.ts",
+          "test": "anonymous visitor can use a root public Agent through an isolated chat worker"
+        },
+        {
+          "file": "tests/account-tool-boundary.test.ts",
+          "test": "compiled-mode bundle starts both real account worker kinds without source reads"
+        },
+        {
+          "file": "tests/routine-admin-api.test.ts",
+          "test": "create and schedule PATCH require a captured next-occurrence fence"
+        },
+        {
+          "file": "tests/routine-admin-api.test.ts",
+          "test": "new and changed sub-minute intervals stay rejected while 90-second intervals are accepted"
+        },
+        {
+          "file": "tests/routine-admin-api.test.ts",
+          "test": "08:59 daily preview cannot silently become tomorrow when saved at 09:01"
+        },
+        {
+          "file": "tests/routine-admin-api.test.ts",
+          "test": "interval past schedule remains metadata-editable without schedule or preview fence"
+        },
+        {
+          "file": "tests/routine-admin-api.test.ts",
+          "test": "once past schedule remains metadata-editable without schedule or preview fence"
+        },
+        {
+          "file": "tests/routine-admin-api.test.ts",
+          "test": "history query accepts only bounded integer pagination and rejects unknown authority fields"
+        },
+        {
+          "file": "tests/routine-admin-api.test.ts",
+          "test": "HTTP history returns paged summaries; full result loads only via owned job detail"
+        },
+        {
+          "file": "tests/routine-admin-api.test.ts",
+          "test": "authenticated static preview is authoritative and never enqueues; all schedule kinds"
+        },
+        {
+          "file": "tests/routine-admin-api.test.ts",
+          "test": "routine lifecycle uses revisions, enqueue only, history retained after soft delete"
+        },
+        {
+          "file": "tests/routine-admin-api.test.ts",
+          "test": "strict schemas reject owner/source/creator authority and foreign targets"
+        },
+        {
+          "file": "tests/skill-cli.test.ts",
+          "test": "skill CLI > install, list and remove round-trip a skill through a registered root"
+        },
+        {
+          "file": "tests/account-gateway.test.ts",
+          "test": "full console requests select the authenticated account worker and never expose its token"
+        },
+        {
+          "file": "tests/account-gateway.test.ts",
+          "test": "normal accounts retain the existing full console route surface but cannot administer platform accounts"
+        },
+        {
+          "file": "tests/account-gateway.test.ts",
+          "test": "workbench and console share account identity without treating the user as the platform operator"
+        },
+        {
+          "file": "tests/account-gateway.test.ts",
+          "test": "console rejects stale-tab identity before reading or dispatching account data"
+        },
+        {
+          "file": "tests/account-gateway.test.ts",
+          "test": "serve rejects stale-tab identity before reading or dispatching account data"
+        },
+        {
+          "file": "tests/account-gateway.test.ts",
+          "test": "resource calls require a bootstrapped identity while initial session discovery remains possible"
+        },
+        {
+          "file": "tests/account-gateway.test.ts",
+          "test": "missing login never reaches a worker while mutations are no longer origin-gated"
+        },
+        {
+          "file": "tests/account-gateway.test.ts",
+          "test": "revoked session after worker startup cannot dispatch a mutation"
+        },
+        {
+          "file": "tests/account-gateway.test.ts",
+          "test": "session revocation before response consumption cancels the private upstream"
+        },
+        {
+          "file": "tests/account-gateway.test.ts",
+          "test": "idle proxied SSE closes after logout without forwarding another private event"
+        },
+        {
+          "file": "tests/account-gateway.test.ts",
+          "test": "failed workers cannot fall back to global data or leak diagnostic secrets"
+        },
+        {
+          "file": "tests/llm-proxy.test.ts",
+          "test": "keyless openai upstream receives no credentials while the proxy still authenticates tenants"
+        },
+        {
+          "file": "tests/llm-proxy.test.ts",
+          "test": "keyless openai-responses upstream receives no credentials while the proxy still authenticates tenants"
+        },
+        {
+          "file": "tests/llm-proxy.test.ts",
+          "test": "keyless anthropic upstream receives no credentials while the proxy still authenticates tenants"
+        },
+        {
+          "file": "tests/llm-proxy.test.ts",
+          "test": "proxy swaps account tokens for the platform key and hides upstream details"
+        },
+        {
+          "file": "tests/llm-proxy.test.ts",
+          "test": "anthropic providers receive x-api-key instead of a bearer header"
+        },
+        {
+          "file": "tests/llm-proxy.test.ts",
+          "test": "revoking a token invalidates the live proxy immediately"
+        },
+        {
+          "file": "tests/llm-proxy.test.ts",
+          "test": "re-issued tokens after revocation are fresh instead of resurrected"
+        },
+        {
+          "file": "tests/llm-proxy.test.ts",
+          "test": "proxy refuses models the platform did not share"
+        },
+        {
+          "file": "tests/cli.test.ts",
+          "test": "keeps independently broken connections degraded without aborting startup"
+        },
+        {
+          "file": "tests/cli.test.ts",
+          "test": "starts and closes one in-process application host"
+        },
+        {
+          "file": "tests/cli.test.ts",
+          "test": "Aerie executor readiness fails closed for coding Agents and supports Runtime rollback"
+        },
+        {
+          "file": "tests/cli.test.ts",
+          "test": "a remote-only installation does not make the Aerie executor mandatory"
+        },
+        {
+          "file": "tests/cli.test.ts",
+          "test": "serve closes cleanly when its shutdown waiter resolves"
+        },
+        {
+          "file": "tests/multi-repository-admin.test.ts",
+          "test": "console binding API authenticates, preserves CAS and rejects conflicting forms"
+        },
+        {
+          "file": "tests/knowloom-supervise-client.test.ts",
+          "test": "ensure posts to loopback supervise without returning the tenant token"
+        },
+        {
+          "file": "tests/knowloom-supervise-client.test.ts",
+          "test": "concurrent ensures for an account share one supervisor request"
+        },
+        {
+          "file": "tests/knowloom-supervise-client.test.ts",
+          "test": "supervisor redirects never forward the supervisor token"
+        },
+        {
+          "file": "tests/knowloom-supervise-client.test.ts",
+          "test": "a stalled supervisor request ends at the five-second deadline"
+        },
+        {
+          "file": "tests/knowloom-supervise-client.test.ts",
+          "test": "loopback supervisor credentials bypass inherited HTTP proxies"
+        },
+        {
+          "file": "tests/chat-group-integration.test.ts",
+          "test": "shared group handoff crosses the real worker and dispatcher with authored full history and isolated Agent workspaces"
+        },
+        {
+          "file": "tests/chat-group-integration.test.ts",
+          "test": "voxloom plugin > loads agents, rooms, and an empty board when tasks are absent"
+        },
+        {
+          "file": "tests/chat-group-integration.test.ts",
+          "test": "voxloom plugin > automatically uses one guest session for public direct chat and live events"
+        },
+        {
+          "file": "tests/chat-group-integration.test.ts",
+          "test": "voxloom plugin > keeps explicit credentials and renews guest identity after clearing credentials"
+        },
+        {
+          "file": "tests/chat-group-integration.test.ts",
+          "test": "voxloom plugin > reuses a guest token from an explicit session read"
+        },
+        {
+          "file": "tests/chat-group-integration.test.ts",
+          "test": "voxloom plugin > shares an in-flight guest session with a concurrent direct-room request"
+        },
+        {
+          "file": "tests/chat-group-integration.test.ts",
+          "test": "voxloom plugin > reissues an expired guest token and retries the failed request once"
+        },
+        {
+          "file": "tests/chat-group-integration.test.ts",
+          "test": "voxloom plugin > stops after one guest renewal when the server still rejects the request"
+        },
+        {
+          "file": "tests/chat-group-integration.test.ts",
+          "test": "voxloom plugin > reissues an expired guest token when reading session"
+        },
+        {
+          "file": "tests/chat-group-integration.test.ts",
+          "test": "voxloom plugin > reissues an expired guest token when opening the live stream"
+        },
+        {
+          "file": "tests/chat-group-integration.test.ts",
+          "test": "voxloom plugin > does not replace a rejected explicit token with a guest session"
+        }
+      ],
+      "log": "/tmp/voxloom-memory-full-test.log",
+      "log_sha256": "3fedc565b78061fa54d164868849704087596121344f9d835accf30725220c88"
+    },
+    {
+      "phase": "full_unsandboxed_before_fixture_fix",
+      "command": "bun test",
+      "exit_code": 1,
+      "counts": {
+        "pass": 2062,
+        "todo": 12,
+        "fail": 2
+      },
+      "failures": [
+        {
+          "file": "tests/account-data-isolation.test.ts",
+          "test": "ordinary observer and dream knowledge stay in each account workspace"
+        },
+        {
+          "file": "tests/skill-cli.test.ts",
+          "test": "skill CLI > install, list and remove round-trip a skill through a registered root"
+        }
+      ],
+      "log": "/tmp/voxloom-memory-full-test-unsandboxed.log",
+      "log_sha256": "ed11cc052c0a8502ad1daf40938ecb453e5b47d7908bda11e0e57bf69e0be103"
+    },
+    {
+      "phase": "full_unsandboxed_final",
+      "command": "bun test",
+      "exit_code": 1,
+      "counts": {
+        "pass": 2063,
+        "todo": 12,
+        "fail": 1
+      },
+      "failures": [
+        {
+          "file": "tests/skill-cli.test.ts",
+          "test": "skill CLI > install, list and remove round-trip a skill through a registered root"
+        }
+      ],
+      "log": "/tmp/voxloom-memory-full-test-final.log",
+      "log_sha256": "390e4f9b30ff1f175c4dcd734ac4cb3a277b464055d74364c8c8c47d5d13f4e5"
+    },
+    {
+      "phase": "baseline_skill_failure_reproduction",
+      "command": "bun test tests/skill-cli.test.ts -t \"install, list and remove round-trip\"",
+      "exit_code": 1,
+      "counts": {
+        "pass": 0,
+        "fail": 1
+      },
+      "failures": [
+        {
+          "file": "tests/skill-cli.test.ts",
+          "test": "skill CLI > install, list and remove round-trip a skill through a registered root"
+        }
+      ],
+      "log": "/tmp/voxloom-memory-baseline-skill.log",
+      "log_sha256": "ad324d06c0b6a13cfcb32dbce24a930695203637613e96fbc27a98d74dd302ed"
+    },
+    {
+      "phase": "typecheck",
+      "command": "bun run typecheck",
+      "exit_code": 0,
+      "counts": {},
+      "failures": [],
+      "log": "/tmp/voxloom-memory-typecheck.log",
+      "log_sha256": "8366207267355d3e3d5bf3bf6e8c94c5f93f6078c34f08973fa2b38cdda6cc92"
+    },
+    {
+      "phase": "compile",
+      "command": "bun run compile",
+      "exit_code": 0,
+      "counts": {},
+      "failures": [],
+      "log": "/tmp/voxloom-memory-compile.log",
+      "log_sha256": "715d0702bc5cff8ae17a378b683bfa94de233fb218da55cdcea0d5a25ca2b5b8"
+    },
+    {
+      "phase": "smoke",
+      "command": "bun run smoke:compiled",
+      "exit_code": 1,
+      "counts": {},
+      "failures": [],
+      "log": "/tmp/voxloom-memory-smoke.log",
+      "log_sha256": "835cd974716dbea800348a88b57b60a9dbd57daecc472233d2f6e11e8ffcb0a3"
+    }
+  ],
+  "notes": [
+    "Bun --todo preserves failing assertions as TODO with exit 0; not a feature pass.",
+    "Smoke stopped on dirty provenance; no bypass and no commit.",
+    "Historical sandbox failures are listed for completeness, not accepted waivers.",
+    "Baseline archive reused current installed dependencies; this is not the macOS owner receipt or M0-d model baseline."
+  ]
+}

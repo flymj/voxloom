@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Dispatcher } from "../src/dispatch/dispatcher.ts";
 import { DreamService } from "../src/dream/dream-service.ts";
+import { citeAllHandles } from "./helpers/dream-handles.ts";
+import { WORKBENCH_SENDER_ID } from "../src/channels/workbench/model.ts";
 import type { ChannelEvent } from "../src/domain.ts";
 import * as runtimeHost from "../src/runtime/runtime-host.ts";
 import { REGISTRY_SCHEMA_VERSION, Registry } from "../src/storage/registry.ts";
@@ -54,10 +56,10 @@ function worker(account: string) {
       knowledge.push(kbs); return `${account} private knowledge`;
     } },
   };
-  const accept = (text: string, transportEventId = "shared-event", mentioned = true) => {
+  const accept = (text: string, transportEventId = "shared-event", mentioned = true, senderId = `user:${account}`) => {
     const event: ChannelEvent = { provider: "workbench", connectionId: "wb", conversationId: "chat",
       conversationKind: "group", conversationTitle: "Chat", transportEventId,
-      senderId: `user:${account}`, senderDisplayName: account, mentioned,
+      senderId, senderDisplayName: account, mentioned,
       messageType: "text", text, occurredAt: 1, receivedAt: 1 };
     return registry.acceptEvent(event);
   };
@@ -109,7 +111,8 @@ test("ordinary observer and dream knowledge stay in each account workspace", asy
     own.runtime.knowledgeResult = { sourceRuntimeRunId: "shared-observer", kind: "suggestion",
       title: own.agent.instructions, content: `${own.agent.instructions} knowledge`,
       confidence: 0.95, sourceMessageIds: [] };
-    own.accept(`我建议 ${own.agent.instructions}`, "suggestion", false);
+    // Only the canonical local operator is human-triggered on Workbench.
+    own.accept(`我建议 ${own.agent.instructions}`, "suggestion", false, WORKBENCH_SENDER_ID);
     await new Dispatcher(own.dependencies).tick(1_000);
     expect(own.runtime.knowledgeCalls).toHaveLength(1);
     const store = own.workspaces.open(own.installation);
@@ -121,14 +124,15 @@ test("ordinary observer and dream knowledge stay in each account workspace", asy
         dreamInputs.push(input);
         return { correlationId: input.correlationId, runtimeSessionId: "shared-dream-session",
           runtimeRunId: "shared-dream-run", status: "completed", errorText: "",
-          resultText: JSON.stringify({ summary: own.agent.instructions,
-            entries: [{ title: "Dream", content: `${own.agent.instructions} distilled` }] }) };
+          resultText: citeAllHandles(JSON.stringify({ summary: own.agent.instructions,
+            entries: [{ title: "Dream", content: `${own.agent.instructions} distilled` }] }), input.message) };
       } } });
     expect((await dream.dream(own.installation, own.agent, "2026-09-01")).status).toBe("completed");
     expect(dreamInputs).toHaveLength(1);
     expect(dreamInputs[0]!.message).toContain(own.agent.instructions);
     expect(dreamInputs[0]!.message).not.toContain(other.agent.instructions);
-    expect(store.listDynamicCandidates().some((candidate) => candidate.status === "active")).toBe(true);
+    // One human source (the local operator): the Dream entry waits as pending (M2-c, M3 host validation).
+    expect(store.listDynamicCandidates().some((candidate) => candidate.origin === "dream" && candidate.status === "pending")).toBe(true);
     expect(JSON.stringify(store.listDreamJournal())).not.toContain(other.agent.instructions);
   }
 });

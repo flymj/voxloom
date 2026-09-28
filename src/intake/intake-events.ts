@@ -25,6 +25,11 @@ export interface IntakeDecisionRecordedV1 {
   modelId: string;
   latencyMs: number;
   recordedAt: number;
+  /**
+   * L8: forget epoch of the intake input, frozen at assembly (never re-read
+   * at recording time). Absent in pre-M2 events, which predate any forget.
+   */
+  sourceForgetEpoch?: number | null;
 }
 
 export interface IntakeDecisionFailedV1 {
@@ -62,6 +67,7 @@ export type IntakeDecisionRecord =
       latencyMs: number;
       replayCount: number;
       recordedAt: number;
+      sourceForgetEpoch: number | null;
     }
   | {
       state: "failed";
@@ -135,6 +141,11 @@ function recordedPayload(event: DomainEventEnvelope): IntakeDecisionRecordedV1 {
     modelId: requiredText(payload["modelId"], "intake model id"),
     latencyMs: nonnegativeInteger(payload["latencyMs"], "intake latency"),
     recordedAt: nonnegativeInteger(payload["recordedAt"], "intake recorded time"),
+    sourceForgetEpoch: !("sourceForgetEpoch" in payload)
+      ? 0
+      : payload["sourceForgetEpoch"] === null
+      ? null
+      : nonnegativeInteger(payload["sourceForgetEpoch"], "intake source forget epoch"),
   };
 }
 
@@ -204,9 +215,15 @@ export function ensureIntakeProjectionSchema(database: Database): void {
       latency_ms INTEGER NOT NULL CHECK(latency_ms >= 0),
       replay_count INTEGER NOT NULL DEFAULT 0 CHECK(replay_count >= 0),
       recorded_at INTEGER NOT NULL,
-      last_replayed_at INTEGER
+      last_replayed_at INTEGER,
+      source_forget_epoch INTEGER DEFAULT 0
     );
   `);
+  const columns = database.query("PRAGMA table_info(intake_decisions)").all() as { name: string }[];
+  if (!columns.some((column) => column.name === "source_forget_epoch")) {
+    // Decisions recorded before M2 predate any forget: their input epoch is 0.
+    database.exec("ALTER TABLE intake_decisions ADD COLUMN source_forget_epoch INTEGER DEFAULT 0");
+  }
 }
 
 function resetIntakeProjection(database: Database): void {
@@ -237,8 +254,8 @@ export const intakeEventProjector: EventProjector = {
       database.query(
         `INSERT INTO intake_decisions(
            inbox_id,state,decision_json,decision_digest,effective_handling,
-           failure_class,model_id,latency_ms,replay_count,recorded_at,last_replayed_at
-         ) VALUES(?,'recorded',?,?,?,?,?,?,0,?,NULL)`,
+           failure_class,model_id,latency_ms,replay_count,recorded_at,last_replayed_at,source_forget_epoch
+         ) VALUES(?,'recorded',?,?,?,?,?,?,0,?,NULL,?)`,
       ).run(
         payload.inboxId,
         JSON.stringify(payload.decision),
@@ -248,6 +265,7 @@ export const intakeEventProjector: EventProjector = {
         payload.modelId,
         payload.latencyMs,
         payload.recordedAt,
+        payload.sourceForgetEpoch ?? null,
       );
       return;
     }
@@ -296,7 +314,8 @@ function foldRecord(events: readonly DomainEventEnvelope[]): IntakeDecisionRecor
     event.eventType === "IntakeDecisionReplayed"
   ).length;
   if (terminal.eventType === "IntakeDecisionRecorded") {
-    return { state: "recorded", ...recordedPayload(terminal), replayCount };
+    const payload = recordedPayload(terminal);
+    return { state: "recorded", ...payload, sourceForgetEpoch: payload.sourceForgetEpoch ?? null, replayCount };
   }
   return { state: "failed", ...failedPayload(terminal), replayCount };
 }
@@ -309,6 +328,8 @@ export interface RecordIntakeSuccessInput {
   effectiveHandling: EffectiveIntakeHandling;
   modelId: string;
   latencyMs: number;
+  /** L8: required; the frozen input epoch (null only when undeterminable). */
+  sourceForgetEpoch: number | null;
 }
 
 export interface RecordIntakeFailureInput {
@@ -380,6 +401,7 @@ export class IntakeDecisionCommandService {
       modelId: requiredText(input.modelId, "intake model id"),
       latencyMs: nonnegativeInteger(input.latencyMs, "intake latency"),
       recordedAt,
+      sourceForgetEpoch: input.sourceForgetEpoch,
     };
     if (!HANDLINGS.has(payload.effectiveHandling)) {
       throw new Error("effective intake handling is invalid");

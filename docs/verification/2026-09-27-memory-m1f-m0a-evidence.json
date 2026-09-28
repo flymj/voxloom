@@ -1,0 +1,121 @@
+{
+  "recorded_at": "2026-09-27T15:49:17.334236+00:00",
+  "head": "00daf0e2c75b3536bb9cc3b4aecda1fb052531f8",
+  "platform": "Linux",
+  "bun": "1.4.2",
+  "release_pass": false,
+  "no_commit_or_push": true,
+  "plan_unchanged_sha256": "750197a08d0b1f16c0eaeaa93b4ddb3c0b8987c6a80b2d713beea2a498a78141",
+  "file_sha256": {
+    "docs/superpowers/plans/2026-09-27-installation-experience-group-memory.md": "750197a08d0b1f16c0eaeaa93b4ddb3c0b8987c6a80b2d713beea2a498a78141",
+    "tests/memory-host-authority-runtime.test.ts": "a8b1cec3ba24fe3235aa1a13069c996c30f2c98fac63300f3e1c66482b4b09f2",
+    "scripts/verification/runtime-memory-assessment.ts": "91e3985658dd78d281bad25e5547c1bb8fac828566ced2a20fcc17ff93148a03",
+    "node_modules/@aerie/agent-core/src/in-process/index.ts": "6d958d5add9e067aa7f7f5e7cc61746e2559fe84a296747f2afae3219213d348",
+    "node_modules/@aerie/agent-core/src/agent-run/governed-assembly.ts": "016ef7742d7821536a2f3e3c0a86a103f857aae4967974ab6bff77ffcd82d1d2",
+    "node_modules/@aerie/agent-core/src/memory-port/control-facade.ts": "84aeda5182baeccdc62c7054963129816b1a654bfcd13860be9c840752c810ec",
+    "node_modules/@aerie/agent-core/src/rpc-server/questions.ts": "2909bdcbe475de85d30381c1b51c7bab0aaa19e4fa40904a988d350920d9ce57"
+  },
+  "logs": {
+    "m1_regression": {
+      "path": "/tmp/voxloom-m1f-regression.log",
+      "bytes": 6737,
+      "sha256": "3aae22b1b2bd9ea6c4f22b5527e5380b266f5e99d18e1b1651c76759ca06f8a6",
+      "result": "65 pass; 0 fail; 376 assertions",
+      "tail": "(pass) M1-d PZone bot cannot control memory or receive a control reply: 先不要沉淀 [22.81ms]\n(pass) M1-d PZone bot cannot control memory or receive a control reply: 沉淀一下 [24.01ms]\n(pass) M1-d PZone bot does not trigger a strong observer pass or fallback [23.65ms]\n(pass) M1-d PZone bot does not trigger a periodic observer pass or fallback [31.27ms]\n(pass) M1-d PZone unknown cannot control memory or receive a control reply: 确认沉淀 [25.87ms]\n(pass) M1-d PZone unknown cannot control memory or receive a control reply: 先不要沉淀 [21.62ms]\n(pass) M1-d PZone unknown cannot control memory or receive a control reply: 沉淀一下 [21.77ms]\n(pass) M1-d PZone unknown does not trigger a strong observer pass or fallback [23.54ms]\n(pass) M1-d PZone unknown does not trigger a periodic observer pass or fallback [34.01ms]\n(pass) M1-d humanTriggeredEvent-compatible sender human still confirms [26.62ms]\n(pass) M1-d humanTriggeredEvent-compatible sender %s still confirms [26.64ms]\n(pass) M1-d human strong observation still proposes [31.29ms]\n(pass) M1-d human periodic observation still proposes [38.28ms]\n\ntests/agent-self-skills-runtime.test.ts:\n(pass) readonly Agent knows its Skill directory, installs for its next Run, and preserves replay and other Agents [2167.05ms]\n(pass) host Skill management is granted only to human-triggered runs [929.39ms]\n\n 65 pass\n 0 fail\n 376 expect() calls\nRan 65 tests across 10 files. [9.41s]"
+    },
+    "verify": {
+      "path": "/tmp/voxloom-m1f-verify.log",
+      "bytes": 211910,
+      "sha256": "e1cc8725062f77884d7c15785b35c71192030cc65cca95dc5c69677cfd5f0ae3",
+      "result": "2104 pass; 9 todo; 1 known baseline failure; exit 1",
+      "tail": "\n9 tests todo:\n(todo) MEM-01 / M4: imperative gets confirmed MEMORY_PROFILE across senders\n(todo) MEM-02 / M2: 需要 lifecycle supersede 操作；当前两个 active 同时留存。后续必须补自动重提旧版本反例\n(todo) MEM-03 / M2: 成员设置处理与可见性尚未实现；需断言乙没有甲的设置模板，不能把原始最近聊天误判为自由文本记忆\n(todo) MEM-04 / M4: 跨会话群档案与精确注入复用待实现\n(todo) MEM-05 / M2: 需加入 retire 后 Dream 不复活的生命周期操作\n(todo) MEM-06 / M3: 宿主来源校验待实现：恶意提炼只引用发送事件时不得生成 decision/convention\n(todo) MEM-07 / M3: 普通成员确认最多 retrieval，永不 profile；未增加机器人绑定，真实 broker 意图锚点反例待接入\n(todo) MEM-09 / M5: 记录 200 条消息提示数；阈值须在 M0-d 由所有者冻结，不杜撰上限\n(todo) MEM-10 / M2: 当前无 forget 生命周期；需接入真实操作，并断言 dynamic 正文/词项、G3 副本和旧会话弃用；不能用空 FakeRuntime 证明 Runtime 遗忘\n\n\n1 tests failed:\n(fail) skill CLI > install, list and remove round-trip a skill through a registered root [953.17ms]\n\n 2104 pass\n 9 todo\n 1 fail\n 14483 expect() calls\nRan 2114 tests across 182 files. [134.50s]\nerror: script \"verify\" exited with code 1",
+      "failure_context": "(pass) one-time migration renames active and retired aliases without changing messages or persisted run snapshots [3.28ms]\n(pass) legacy direct handles are populated from names and migration can use account owner display names [2.06ms]\n(pass) migration releases obsolete aliases before reserving true names and never renames an upgraded reservation again [1.94ms]\n\ntests/skill-cli.test.ts:\n73 |     const list = JSON.parse(listed.stdout) as {\n74 |       skills: { name: string; root: string }[];\n75 |       skill_count: number;\n76 |       missing_roots: string[];\n77 |     };\n78 |     expect(list.missing_roots).toEqual([]);\n                                    ^\nerror: expect(received).toEqual(expected)\n\n- []\n+ [\n+   \"/home/box/.aerie/skills\",\n+   \"/home/box/.config/opencode/skills\",\n+   \"/home/box/.qoder/skills\",\n+ ]\n\n- Expected  - 1\n+ Received  + 5\n\n      at <anonymous> (/workspace/fly-family/voxloom/tests/skill-cli.test.ts:78:32)\n(fail) skill CLI > install, list and remove round-trip a skill through a registered root [953.17ms]"
+    },
+    "typecheck": {
+      "path": "/tmp/voxloom-m1f-typecheck.log",
+      "bytes": 15,
+      "sha256": "8366207267355d3e3d5bf3bf6e8c94c5f93f6078c34f08973fa2b38cdda6cc92",
+      "result": "pass",
+      "tail": "$ tsc --noEmit"
+    },
+    "compile": {
+      "path": "/tmp/voxloom-m1f-compile.log",
+      "bytes": 115,
+      "sha256": "68aa640ede8f25cf1f8b63061c58b97154ee32391093c4897457f7f1a140c6c8",
+      "result": "pass",
+      "tail": "$ bun scripts/build.ts\n [199ms]  bundle  1052 modules\n [280ms] compile  dist/voxloom\n{\"neutralized_build_paths\":0}"
+    },
+    "smoke": {
+      "path": "/tmp/voxloom-m1f-smoke.log",
+      "bytes": 520,
+      "sha256": "835cd974716dbea800348a88b57b60a9dbd57daecc472233d2f6e11e8ffcb0a3",
+      "result": "exit 1: compiled provenance is dirty",
+      "tail": "$ bun scripts/smoke-compiled.ts\n22 |   }\n23 |   if (\n24 |     report.voxloomSourceDirty !== false ||\n25 |     report.runtimeSourceDirty !== false\n26 |   ) {\n27 |     throw new Error(\"compiled provenance is dirty\");\n                   ^\nerror: compiled provenance is dirty\n      at assertCompiledProvenance (/workspace/fly-family/voxloom/scripts/compiled-provenance.ts:27:15)\n      at /workspace/fly-family/voxloom/scripts/smoke-compiled.ts:144:1\n\nBun v1.4.2 (Linux x64)\nerror: script \"smoke:compiled\" exited with code 1"
+    },
+    "m0a_probe": {
+      "path": "/tmp/voxloom-m0a-probe.log",
+      "bytes": 851,
+      "sha256": "8046c642320d457246ce0c124eb0af1bcee428f2ead7436237f40bbe99f110f5",
+      "result": "completed synthetic assessment",
+      "tail": "  ],\n  \"globalLessonInjected\": [\n    true,\n    true\n  ],\n  \"errorLessonAtStart\": [\n    false,\n    false\n  ],\n  \"errorLessonAfterFailure\": [\n    true,\n    true\n  ],\n  \"priorHistoryAbsentInB\": true,\n  \"historySurvivesHostRestart\": true,\n  \"terminalQueueRows\": 3,\n  \"forgotten\": {\n    \"forgotten\": true,\n    \"tombstoned\": true\n  },\n  \"searchAfterForget\": 0\n}"
+    }
+  },
+  "probe": {
+    "statuses": {
+      "a": "completed",
+      "b": "completed",
+      "reopen-a": "completed"
+    },
+    "modelTurns": {
+      "a": 4,
+      "b": 4,
+      "reopen-a": 1
+    },
+    "principalSearchAcrossWorkspaces": [
+      true,
+      true
+    ],
+    "principalGetAcrossWorkspaces": [
+      true,
+      true
+    ],
+    "profileSearchAcrossWorkspaces": [
+      true,
+      true
+    ],
+    "toolStatuses": [
+      [
+        "completed",
+        "completed",
+        "failed"
+      ],
+      [
+        "completed",
+        "completed",
+        "failed"
+      ]
+    ],
+    "globalLessonInjected": [
+      true,
+      true
+    ],
+    "errorLessonAtStart": [
+      false,
+      false
+    ],
+    "errorLessonAfterFailure": [
+      true,
+      true
+    ],
+    "priorHistoryAbsentInB": true,
+    "historySurvivesHostRestart": true,
+    "terminalQueueRows": 3,
+    "forgotten": {
+      "forgotten": true,
+      "tombstoned": true
+    },
+    "searchAfterForget": 0
+  },
+  "regression_command": "bun test tests/memory-host-authority-runtime.test.ts tests/memory-admissions.test.ts tests/memory-binding-epoch.test.ts tests/memory-dream-ledger.test.ts tests/memory-deduplication.test.ts tests/memory-short-code.test.ts tests/memory-control-authority.test.ts tests/dream-service.test.ts tests/agent-self-skills-runtime.test.ts tests/notify-robot-push-runtime.test.ts",
+  "m0a_gate": "pending owner confirmation and Q4 cancellation interpretation; M1R unimplemented"
+}

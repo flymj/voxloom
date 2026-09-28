@@ -1,5 +1,5 @@
 import type { PublicPathPolicy } from "../presentation/public-path-policy.ts";
-import type { WorkspaceStore } from "../workspaces/workspace-store.ts";
+import type { ConversationMessageRecord, WorkspaceStore } from "../workspaces/workspace-store.ts";
 import { serializeUntrustedConversationData } from "./conversation-identity.ts";
 
 const RECENT_MESSAGE_LIMIT = 8;
@@ -11,9 +11,11 @@ export function recentConversationContext(
   workspace: WorkspaceStore | undefined,
   policy: PublicPathPolicy,
   excludeInboxId: string,
+  /** L4: a pre-filtered snapshot read at the input's forget epoch. */
+  snapshot?: readonly ConversationMessageRecord[],
 ): string | null {
   if (workspace === undefined) return null;
-  const messages = workspace.listRecentConversationMessages(12)
+  const messages = (snapshot ?? workspace.listRecentConversationMessages(12))
     .filter((message) => message.inboxId !== excludeInboxId)
     .slice(-RECENT_MESSAGE_LIMIT);
   const body: Array<{

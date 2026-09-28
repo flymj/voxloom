@@ -1,0 +1,223 @@
+import { describe, expect, test } from "bun:test";
+
+import { authorizeLifecycle, type MemoryActor } from "../src/knowledge/memory-lifecycle.ts";
+import {
+  authorizeConfirm,
+  classifyRemember,
+  decideActivation,
+  storedSourceClass,
+  unsupportedByBotOnlySources,
+  validateDreamEntry,
+  type ConfirmTarget,
+  type DreamHandle,
+  type MemoryRole,
+  type RememberClass,
+  type SourceClass,
+} from "../src/knowledge/memory-policy.ts";
+
+/**
+ * Plan 2.10.2 M3 "激活与用途矩阵": every cell has at least one case, and every
+ * refused cell at least one counter-example. Inputs are source class, scope
+ * and role; kind is not an input of decideActivation/authorizeConfirm.
+ */
+
+describe("decideActivation (activation matrix rows)", () => {
+  const cases: Array<[string, SourceClass, MemoryRole | null, ReturnType<typeof decideActivation>]> = [
+    ["observer/qa/feedback/distill (group)", "passive", null, { outcome: "pending", confirmers: "any_human", defaultUse: "retrieval" }],
+    ["passive proposed by a steward is still pending", "passive", "steward", { outcome: "pending", confirmers: "any_human", defaultUse: "retrieval" }],
+    ["explicit_remember by a steward", "explicit_remember", "steward", { outcome: "active", tier: "confirmed", use: "profile" }],
+    ["explicit_remember by the operator", "explicit_remember", "operator", { outcome: "active", tier: "confirmed", use: "profile" }],
+    ["explicit_remember by an ordinary member", "explicit_remember", "member", { outcome: "pending", confirmers: "steward", defaultUse: "profile" }],
+    ["dream fact from several members", "dream_fact", null, { outcome: "active", tier: "observation", use: "retrieval" }],
+    ["dream convention claim", "dream_convention", null, { outcome: "pending", confirmers: "steward", defaultUse: "profile" }],
+    ["dream fact from a single member", "dream_single_member", null, { outcome: "pending", confirmers: "steward", defaultUse: "retrieval" }],
+    ["agent_tool on behalf of a steward", "agent_tool", "steward", { outcome: "active", tier: "confirmed", use: "profile" }],
+    ["agent_tool on behalf of a member", "agent_tool", "member", { outcome: "pending", confirmers: "steward", defaultUse: "profile" }],
+    ["operator write", "operator", "operator", { outcome: "active", tier: "confirmed", use: "retrieval" }],
+  ];
+  for (const [name, source, proposerRole, expected] of cases) {
+    test(name, () => {
+      expect(decideActivation({ source, scope: "group", proposerRole })).toEqual(expected);
+    });
+  }
+  test("operator chooses the use of its own write", () => {
+    expect(decideActivation({ source: "operator", scope: "group", proposerRole: "operator", operatorUse: "profile" }))
+      .toEqual({ outcome: "active", tier: "confirmed", use: "profile" });
+  });
+  test("member scope is refused for every source (counter-example per row)", () => {
+    for (const source of ["passive", "explicit_remember", "agent_tool", "dream_fact", "dream_convention", "dream_single_member", "operator"] as const) {
+      expect(decideActivation({ source, scope: "member", proposerRole: "operator" })).toEqual({ outcome: "reject", reason: "scope_rejected" });
+    }
+  });
+  test("no automatic source yields profile", () => {
+    for (const source of ["passive", "dream_fact", "dream_convention", "dream_single_member"] as const) {
+      const decision = decideActivation({ source, scope: "group", proposerRole: null });
+      expect(decision.outcome === "active" && decision.use === "profile").toBe(false);
+    }
+  });
+});
+
+describe("authorizeConfirm (who may confirm, resulting use)", () => {
+  const roles: MemoryRole[] = ["member", "steward", "operator"];
+  // [target, role, requested use, expected]
+  const table: Array<[ConfirmTarget, MemoryRole, "profile" | "retrieval" | undefined, ReturnType<typeof authorizeConfirm>]> = [
+    ["passive", "member", undefined, { allowed: true, use: "retrieval" }],
+    ["passive", "member", "retrieval", { allowed: true, use: "retrieval" }],
+    ["passive", "member", "profile", { allowed: false, reason: "profile_requires_steward" }],
+    ["passive", "steward", undefined, { allowed: true, use: "retrieval" }],
+    ["passive", "steward", "profile", { allowed: true, use: "profile" }],
+    ["passive", "operator", "profile", { allowed: true, use: "profile" }],
+    ["explicit_remember", "member", undefined, { allowed: false, reason: "requires_steward" }],
+    ["explicit_remember", "steward", undefined, { allowed: true, use: "profile" }],
+    ["explicit_remember", "steward", "retrieval", { allowed: true, use: "retrieval" }],
+    ["explicit_remember", "operator", undefined, { allowed: true, use: "profile" }],
+    ["agent_tool", "member", undefined, { allowed: false, reason: "requires_steward" }],
+    ["agent_tool", "steward", undefined, { allowed: true, use: "profile" }],
+    ["dream_convention", "member", undefined, { allowed: false, reason: "requires_steward" }],
+    ["dream_convention", "steward", undefined, { allowed: true, use: "profile" }],
+    ["dream_single_member", "member", undefined, { allowed: false, reason: "requires_steward" }],
+    ["dream_single_member", "steward", undefined, { allowed: true, use: "retrieval" }],
+    ["dream_single_member", "steward", "profile", { allowed: false, reason: "retrieval_only" }],
+    ["dream_single_member", "operator", "profile", { allowed: false, reason: "retrieval_only" }],
+    ["dream_fact", "member", undefined, { allowed: false, reason: "requires_steward" }],
+    ["dream_fact", "steward", undefined, { allowed: true, use: "retrieval" }],
+    ["dream_fact", "steward", "profile", { allowed: true, use: "profile" }],
+    ["legacy_auto", "member", undefined, { allowed: false, reason: "requires_steward" }],
+    ["legacy_auto", "steward", undefined, { allowed: true, use: "retrieval" }],
+    ["legacy_auto", "operator", "profile", { allowed: true, use: "profile" }],
+  ];
+  for (const [target, role, use, expected] of table) {
+    test(`${target} × ${role} × ${use ?? "default"}`, () => {
+      expect(authorizeConfirm({ source: target, scope: "group" }, { role }, use)).toEqual(expected);
+    });
+  }
+  test("member-scope rows are never confirmable", () => {
+    for (const role of roles) {
+      expect(authorizeConfirm({ source: "passive", scope: "member" }, { role })).toEqual({ allowed: false, reason: "member_scope" });
+    }
+  });
+  test("kind never changes authority: a decision disguised as solution is classified by origin only", () => {
+    for (const kind of ["decision", "solution", "convention", "suggestion"]) {
+      const source = storedSourceClass({ origin: "observer", kind, tier: null, status: "pending" });
+      expect(source).toBe("passive");
+      expect(authorizeConfirm({ source, scope: "group" }, { role: "member" }, undefined)).toEqual({ allowed: true, use: "retrieval" });
+    }
+  });
+  test("stored rows map onto matrix rows", () => {
+    expect(storedSourceClass({ origin: "dream", kind: "solution", tier: "legacy_auto", status: "active" })).toBe("legacy_auto");
+    expect(storedSourceClass({ origin: "dream", kind: "solution", tier: "observation", status: "active" })).toBe("dream_fact");
+    expect(storedSourceClass({ origin: "dream", kind: "convention", tier: null, status: "pending" })).toBe("dream_convention");
+    expect(storedSourceClass({ origin: "dream", kind: "decision", tier: null, status: "pending" })).toBe("dream_single_member");
+    expect(storedSourceClass({ origin: "explicit_remember", kind: "convention", tier: null, status: "pending" })).toBe("explicit_remember");
+    expect(storedSourceClass({ origin: "some_future_origin", kind: "solution", tier: null, status: "pending" })).toBe("passive");
+  });
+});
+
+describe("classifyRemember (记住：)", () => {
+  const cases: Array<[string, RememberClass["kind"]]> = [
+    ["我要英文回复", "member_setting"],
+    ["请用中文回答", "member_setting"],
+    ["我在看病", "personal"],
+    ["我的工位在三楼", "personal"],
+    ["他最近在看病", "personal"],
+    ["张三在看病", "personal"],
+    ["alice 生日是 5 月", "personal"],
+    ["@bob 喜欢咖啡", "personal"],
+    ["张三偏好用英文", "uncertain"],
+    ["王五的手机号是 123", "uncertain"],
+    ["发布窗口是周四", "group"],
+    ["我们周四发布", "group"],
+    ["项目组偏好周四发布", "group"],
+    ["团队习惯先跑测试", "group"],
+    ["部署前要先跑测试", "group"],
+  ];
+  for (const [text, kind] of cases) {
+    test(`${text} → ${kind}`, () => {
+      expect(classifyRemember(text, "group").kind).toBe(kind);
+    });
+  }
+  test("a direct installation keeps personal content for the conversation itself", () => {
+    expect(classifyRemember("我喜欢简洁的回答", "direct")).toEqual({ kind: "group" });
+    expect(classifyRemember("我要英文回复", "direct").kind).toBe("member_setting");
+  });
+});
+
+describe("source shape and Dream validation", () => {
+  const h = (handle: string, over: Partial<DreamHandle> = {}): DreamHandle => ({
+    handle, message_id: `msg-${handle}`, actor_id: "alice", actor_kind: "human", direction: "inbound",
+    message_type: "text", expires_at: 10_000, ...over,
+  });
+  const ctx = { now: 1_000, installationKind: "group" as const };
+  const handles = [
+    h("m1"),
+    h("m2", { actor_id: "bob" }),
+    h("m3", { actor_id: "agent", actor_kind: "bot", direction: "assistant" }),
+    h("m4", { actor_id: "agent", actor_kind: "bot", direction: "assistant", message_type: "announcement" }),
+    h("m5", { actor_id: "legacy", actor_kind: "unknown" }),
+    h("m6", { expires_at: 500 }),
+    h("m7", { actor_id: "bot-2", actor_kind: "bot" }),
+  ];
+  const entry = (extra: Record<string, unknown>) => ({ title: "t", content: "c", ...extra });
+
+  test("announcements and assistant replies alone never support decision/convention/preference", () => {
+    const bot = [{ direction: "assistant", message_type: "text" }, { direction: "assistant", message_type: "announcement" }];
+    for (const kind of ["decision", "convention", "preference"]) expect(unsupportedByBotOnlySources(kind, bot)).toBe(true);
+    expect(unsupportedByBotOnlySources("solution", bot)).toBe(false);
+    expect(unsupportedByBotOnlySources("decision", [...bot, { direction: "inbound", message_type: "text" }])).toBe(false);
+    expect(unsupportedByBotOnlySources("decision", [])).toBe(false);
+  });
+  test("missing, empty and forged handles are dropped", () => {
+    expect(validateDreamEntry(entry({}), handles, ctx)).toEqual({ accepted: false, reason: "missing_handles" });
+    expect(validateDreamEntry(entry({ source_handles: [] }), handles, ctx)).toEqual({ accepted: false, reason: "missing_handles" });
+    expect(validateDreamEntry(entry({ source_handles: ["m1", "m99"] }), handles, ctx)).toEqual({ accepted: false, reason: "unknown_handle" });
+    expect(validateDreamEntry(entry({ source_handles: ["张三"] }), handles, ctx)).toEqual({ accepted: false, reason: "unknown_handle" });
+  });
+  test("an expired source drops the entry", () => {
+    expect(validateDreamEntry(entry({ source_handles: ["m1", "m6"] }), handles, ctx)).toEqual({ accepted: false, reason: "expired_source" });
+  });
+  test("group installations drop member scope and preference; unknown kinds are dropped", () => {
+    expect(validateDreamEntry(entry({ scope: "member", source_handles: ["m1", "m2"] }), handles, ctx)).toEqual({ accepted: false, reason: "member_scope" });
+    expect(validateDreamEntry(entry({ kind: "preference", source_handles: ["m1", "m2"] }), handles, ctx)).toEqual({ accepted: false, reason: "preference" });
+    expect(validateDreamEntry(entry({ kind: "gossip", source_handles: ["m1", "m2"] }), handles, ctx)).toEqual({ accepted: false, reason: "invalid_kind" });
+  });
+  test("only sent events or assistant replies: decision/convention dropped, a fact stays an observation", () => {
+    expect(validateDreamEntry(entry({ kind: "decision", source_handles: ["m4"] }), handles, ctx)).toEqual({ accepted: false, reason: "unsupported_source" });
+    expect(validateDreamEntry(entry({ kind: "convention", source_handles: ["m3", "m4"] }), handles, ctx)).toEqual({ accepted: false, reason: "unsupported_source" });
+    expect(validateDreamEntry(entry({ kind: "solution", source_handles: ["m3"] }), handles, ctx))
+      .toMatchObject({ accepted: true, source: "dream_fact", sourceMessageIds: ["msg-m3"] });
+  });
+  test("single-member facts and unknown actor kinds wait for a steward; bots never count as a second member", () => {
+    expect(validateDreamEntry(entry({ source_handles: ["m1"] }), handles, ctx)).toMatchObject({ accepted: true, source: "dream_single_member" });
+    expect(validateDreamEntry(entry({ source_handles: ["m1", "m3"] }), handles, ctx)).toMatchObject({ source: "dream_single_member" });
+    expect(validateDreamEntry(entry({ source_handles: ["m1", "m7"] }), handles, ctx)).toMatchObject({ source: "dream_single_member" });
+    expect(validateDreamEntry(entry({ source_handles: ["m1", "m2", "m5"] }), handles, ctx)).toMatchObject({ source: "dream_single_member" });
+    expect(validateDreamEntry(entry({ source_handles: ["m1", "m2"] }), handles, ctx))
+      .toMatchObject({ accepted: true, kind: "solution", source: "dream_fact", sourceMessageIds: ["msg-m1", "msg-m2"] });
+  });
+  test("a convention claim waits for a steward even with several members", () => {
+    expect(validateDreamEntry(entry({ kind: "convention", source_handles: ["m1", "m2"] }), handles, ctx))
+      .toMatchObject({ accepted: true, kind: "convention", source: "dream_convention" });
+  });
+  test("direct installations keep preferences (group scope, the conversation's own)", () => {
+    expect(validateDreamEntry(entry({ kind: "preference", source_handles: ["m1"] }), handles, { ...ctx, installationKind: "direct" }))
+      .toMatchObject({ accepted: true, kind: "preference", source: "dream_single_member" });
+  });
+});
+
+describe("authorizeLifecycle with stewards (M3)", () => {
+  const target = { scope: "group" as const, use: "retrieval" as const, tier: "confirmed" as const, confirmedVia: "group" as const,
+    proposerActorId: "alice", confirmedByActorId: "carol" };
+  const alice: MemoryActor = { actorId: "alice", role: "member", via: "group" };
+  const carol: MemoryActor = { actorId: "carol", role: "steward", via: "group" };
+  test("a group confirmer who is a steward closes retire/supersede/restore to the proposer and confirmer", () => {
+    for (const action of ["retire", "supersede", "restore"] as const) {
+      expect(authorizeLifecycle(action, { ...target, confirmedBySteward: true }, alice)).toEqual({ allowed: false, reason: "confirmed_by_steward" });
+      expect(authorizeLifecycle(action, { ...target, confirmedBySteward: false }, alice)).toEqual({ allowed: true, reason: "own_member_entry" });
+      expect(authorizeLifecycle(action, { ...target, confirmedBySteward: true }, carol).allowed).toBe(true);
+    }
+  });
+  test("stewards never forget group content and never edit member settings rows", () => {
+    expect(authorizeLifecycle("forget", target, carol)).toEqual({ allowed: false, reason: "forget_requires_operator" });
+    expect(authorizeLifecycle("retire", { ...target, scope: "member" }, carol)).toEqual({ allowed: false, reason: "member_scope" });
+  });
+});

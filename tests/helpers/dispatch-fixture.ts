@@ -16,11 +16,12 @@ import {
   type StreamUpdate,
 } from "../../src/channels/contracts.ts";
 import type { OutboundMessage } from "../../src/domain.ts";
-import type {
-  GenericRunInput,
-  KnowledgeAnalysisInput,
-  RuntimeRunOptions,
-  RuntimeRunResult,
+import {
+  ForgetEpochChangedError,
+  type GenericRunInput,
+  type KnowledgeAnalysisInput,
+  type RuntimeRunOptions,
+  type RuntimeRunResult,
 } from "../../src/runtime/runtime-host.ts";
 import type {
   UnifiedIntakeDecision,
@@ -70,6 +71,18 @@ export class FakeRuntime {
   readonly runGates = new Map<string, Promise<void>>();
   runError: Error = new Error("fixture Runtime failure");
   imageInputSupported = true;
+  /**
+   * Emulates RuntimeHost's L4/L6 admission: when attached, a foreground run
+   * with a forget epoch rechecks the epoch before "submission" and writes the
+   * immutable lineage row the real host writes with accepted_run_id.
+   */
+  registry: Registry | null = null;
+  /** Test hook before the fixture's L4 epoch check (a forget "between assembly and session selection"). */
+  beforeRun: ((input: GenericRunInput) => void) | null = null;
+  /** Test hook between the last epoch check and "Runtime acceptance". */
+  beforeAccept: ((input: GenericRunInput) => void) | null = null;
+  /** Test hook run before the Run completes (after acceptance). */
+  beforeComplete: ((input: GenericRunInput) => void | Promise<void>) | null = null;
 
   async supportsImageInput(_modelId: string): Promise<boolean> {
     return this.imageInputSupported;
@@ -163,8 +176,12 @@ export class FakeRuntime {
         };
   }
 
+  /** Test hook inside the observer model call (after its pass row was written). */
+  beforeAnalyze: ((input: KnowledgeAnalysisInput) => void) | null = null;
+
   async analyzeKnowledge(input: KnowledgeAnalysisInput): Promise<KnowledgeObservation | null> {
     this.knowledgeCalls.push(input);
+    this.beforeAnalyze?.(input);
     if (this.knowledgeFailuresRemaining > 0) {
       this.knowledgeFailuresRemaining -= 1;
       throw new Error("fixture knowledge analysis failure");
@@ -176,6 +193,12 @@ export class FakeRuntime {
     input: GenericRunInput,
     options: RuntimeRunOptions = {},
   ): Promise<RuntimeRunResult> {
+    const foreground = /^([^:]+):foreground(?::|$)/u.exec(input.sessionScopeId);
+    this.beforeRun?.(input);
+    if (foreground !== null && input.forgetEpoch !== undefined &&
+        input.forgetEpoch.current() !== input.forgetEpoch.expected) {
+      throw new ForgetEpochChangedError("select_session");
+    }
     this.calls.push(input);
     this.cursors.push(options.afterSequence ?? 0);
     this.submittedCorrelations.add(input.correlationId);
@@ -183,7 +206,23 @@ export class FakeRuntime {
       this.failuresRemaining -= 1;
       throw this.runError;
     }
+    this.beforeAccept?.(input);
+    if (foreground !== null && input.forgetEpoch !== undefined && this.registry !== null &&
+        this.registry.getRunLineage(`run:${input.correlationId}`) === null) {
+      this.registry.appendRunLineage({
+        runtimeRunId: `run:${input.correlationId}`,
+        installationId: foreground[1]!,
+        sessionScopeId: input.sessionScopeId,
+        runtimeSessionId: `session:${input.sessionScopeId}`,
+        sourceForgetEpoch: input.forgetEpoch.expected,
+        sourceKind: "foreground",
+        inboxId: input.correlationId,
+        codingTaskId: null,
+        createdAt: Date.now(),
+      });
+    }
     await this.runGates.get(input.message);
+    await this.beforeComplete?.(input);
     const resultText = this.runResultText ?? `answer:${input.message}`;
     const events = [
       {
@@ -390,6 +429,7 @@ export function makeDispatchFixture(
     1,
   );
   const runtime = new FakeRuntime(options.runtimeFailures ?? 0);
+  runtime.registry = registry;
   const channel = new FakeChannel(options.failFirstSend === true ? 1 : 0);
   const codingExecutor = new FakeCodingExecutor();
   const event = (
@@ -512,9 +552,10 @@ export function makeDispatchFixture(
       transportEventId: string,
       mentioned: boolean,
       text: string,
+      senderId = "user",
     ) {
       return registry.acceptEvent(
-        event(conversationId, transportEventId, mentioned, text),
+        event(conversationId, transportEventId, mentioned, text, "group", senderId),
       ).inboxId;
     },
     acceptMention(

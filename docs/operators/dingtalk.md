@@ -151,9 +151,14 @@ accepted task records the source message, originating user, request, immutable
 Agent/authority snapshot, Runtime parent and children, integration result, and
 completion-notification status inside that installation only.
 
-Pause and resume affect new admission. Rebinding keeps the existing workspace
-and task history but changes the foreground Runtime scope. Unbinding retains
-the workspace for later inspection:
+Pause and resume affect new admission. Rebinding keeps the installation workspace
+and task history, but increments its binding epoch and invalidates every existing
+foreground Runtime session. The next message gets a new underlying session,
+including after A→B→A or unbind→bind. Old pending questions are no longer reachable
+from new messages; this does not delete their Runtime records. Old foreground
+host-tool authority is fenced as well. An inbox already accepted by Runtime can
+still resume its original run under its frozen Agent identity after a crash,
+without submitting again. Unbinding retains the workspace for later inspection:
 
 ```bash
 voxloom installation pause --installation INSTALLATION_ID \
@@ -174,14 +179,91 @@ For a bound installation, VoxLoom retains every message the provider actually
 delivers, including non-mentioned group messages. Strong solution, decision,
 suggestion, and issue signals create a pending candidate immediately. Ordinary
 non-mentioned discussion is sampled in a bounded semantic window every five
-messages. Candidates never become active silently: reply `确认沉淀` to activate
-the newest pending entry or `先不要沉淀` to reject it. These control messages do
-not require @ and do not invoke the foreground Agent.
+messages. Observer, periodic Q&A and positive-feedback candidates require
+confirmation. Reply `确认沉淀 SHORT_CODE` to activate a specific pending entry or
+`先不要沉淀 SHORT_CODE` to reject it. The persistent six-character code appears in
+the prompt. A bare control works only when exactly one entry is pending; with
+multiple entries, VoxLoom lists their codes without changing any entry. These
+controls only accept human senders, do not require @, and do not invoke the
+foreground Agent.
+
+Dream writes differently (M2, M3): Dream must cite the host's message numbers
+for each entry, and entries without valid numbers are dropped. A fact from
+several members becomes an active *observation* that is only retrievable
+(never profile) and expires with the earliest message it cites. A fact whose
+members are all one person, or a convention, waits as pending for a steward or
+the operator. Decisions and conventions resting only on sent events or
+assistant replies are dropped. Stewards are configured per installation with
+`voxloom conversation memory-steward` (see `docs/operators/group-memory.md`).
+Entries Dream activated before the upgrade are kept as `legacy_auto`, never
+expire, and can be retired in bulk (see `docs/operators/group-memory.md`).
+Automatic sources are dropped when their body matches an existing entry or when
+it matches a tombstone (rejected, retired, superseded, edited or forgotten
+content, exact or near match). A person's `沉淀一下` of a body that was rejected
+or withdrawn earlier asks for `恢复记忆 CODE` instead of silently re-creating it.
 
 The semantic observer is read-only. If it fails, strong signals still produce
 a local transcript candidate; ordinary discussion remains retained without an
 invented conclusion. A confirmed entry is searchable only inside the same
-installation.
+installation. Dream and observer runs have neither `host_skills` nor `robot_push`
+authority, even if transcript text requests it and the Agent has a robot binding.
+
+Dream journal states are `completed`, `partial`, `failed`, and `skipped_empty`.
+A failed segment stops later segments. Retry preserves segment boundaries, uses a
+new attempt for a model failure, and reuses saved successful output after a local
+commit failure. New messages form later segments. Missing or expired source
+segments are recorded as expired and skipped. Entries, committed segment state,
+cursor and derived journal totals commit atomically. Inspect or rebuild with:
+
+```bash
+voxloom dream journal --installation INSTALLATION_ID --json
+voxloom dream journal rebuild --installation INSTALLATION_ID --json
+```
+
+Rebuilding does not rerun the model. Historical journal rows marked `legacy` are
+preserved and may coexist with a new derived row on the same day.
+
+The 30-day retention rule applies to VoxLoom's retained conversation messages.
+Since M2 an unconfirmed entry expires with its earliest source message (or 30
+days after creation without sources), and a Dream observation expires the same
+way. Expiry is checked on every read, before the hourly cleanup runs; the
+cleanup then marks expired unconfirmed entries forgotten and removes their text,
+and clears Dream journal summaries older than 30 days. The cleanup covers paused
+and `unbound_retained` installations too. Confirmed entries do not expire.
+Runtime session/submission history has no VoxLoom lifetime. Rebinding
+invalidates reuse; it is not physical deletion of Runtime history.
+
+VoxLoom requires agent-core 0.1.8's host memory isolation options. It disables
+Runtime-native `memory.*` tools and Experience startup lessons, failed-tool
+guidance, hit records and terminal queue writes. Startup refuses a Runtime that
+does not acknowledge either option. Installation-owned dynamic knowledge and
+ordinary session history continue to work; existing Runtime memory and Experience
+files are not deleted. An old paused run whose pinned tool catalog includes the
+removed memory tools may fail closed when resumed; its catalog is not silently
+rewritten.
+
+`voxloom doctor --json` reports what Runtime's own memory store still holds as
+`runtimeNativeMemory`: `status` (`absent`, `present` or `unreadable`), the total
+`records`, counts `byScopeKind` and `byStatus`, and any legacy JSON file names.
+It never prints record content, record IDs or scope identities, and it never
+deletes anything. VoxLoom no longer reads these rows. Deleting them is an owner
+decision; to do so, stop every VoxLoom instance (service, CLI and `tick`), back
+up the data directory, then remove `<data-dir>/runtime/memory/` (the
+`memory.sqlite3` file with its `-wal`/`-shm` companions and any legacy JSON
+files). This does not touch installation dynamic knowledge, which lives in each
+installation's workspace database. Experience lessons under `$AERIE_HOME` (by
+default `~/.aerie/experience`) belong to that user's Aerie, not to VoxLoom;
+VoxLoom ignores them and does not delete them.
+
+Two Runtime context paths are intentionally left on. Reusing a Runtime session
+replays that session's earlier turns (`conversation_memory`); rebinding
+invalidates the installation's foreground sessions, so a newly bound Agent never
+inherits the previous Agent's history. Since M2, before reusing a foreground
+session VoxLoom also checks memory: if any group entry stopped being active,
+expired, or had its text edited after the session was created, or a forget has
+happened since, the session is fenced and replaced (see
+`docs/operators/group-memory.md`). `transcript.recall` reads only the
+current run's own transcript and is not a cross-session channel.
 
 This behavior applies only to messages DingTalk delivers to the application.
 The robot Stream callback does not by itself prove that an organization sends

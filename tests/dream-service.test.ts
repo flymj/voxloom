@@ -11,6 +11,7 @@ import { KnowledgeRetriever } from "../src/knowledge/retriever.ts";
 import type { GenericRunInput } from "../src/runtime/runtime-host.ts";
 import type { WorkspaceStore } from "../src/workspaces/workspace-store.ts";
 import { makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
+import { citeAllHandles } from "./helpers/dream-handles.ts";
 
 class DreamRuntime {
   readonly calls: GenericRunInput[] = [];
@@ -21,7 +22,7 @@ class DreamRuntime {
 
   async run(input: GenericRunInput) {
     this.calls.push(input);
-    const resultText = this.handler(input, this.calls.length);
+    const resultText = citeAllHandles(this.handler(input, this.calls.length), input.message);
     return {
       correlationId: input.correlationId,
       runtimeSessionId: `session:${input.sessionScopeId}`,
@@ -43,15 +44,18 @@ function say(
   text: string,
   at: number,
   messageType = "text",
+  actor: { id: string; name: string } = { id: "u1", name: "小明" },
 ) {
   store.retainInboundMessage({
     inboxId: `in-${id}`,
     messageType,
-    actorId: "u1",
-    actorDisplayName: "小明",
+    actorId: actor.id,
+    actorDisplayName: actor.name,
     text,
     occurredAt: at,
     recordedAt: at,
+    // Live channel messages carry their sender kind (history is 'unknown').
+    actorKind: "human",
   });
 }
 
@@ -143,7 +147,8 @@ test("dreaming distills active knowledge, advances the cursor, and replays idemp
   });
   const store = fixture.workspaceManager.open(installation);
   say(store, "1", "生产部署端口改成 9443 了", 100);
-  say(store, "2", "记住负责人是小明", 200);
+  // Two members speak, so the entries are observations (M2-c single-member rule not triggered).
+  say(store, "2", "记住负责人是小明", 200, "text", { id: "u2", name: "小红" });
   say(store, "3", "", 250);
   say(store, "4", "[图片]", 260, "picture");
   const runtime = new DreamRuntime(() =>
@@ -171,8 +176,9 @@ test("dreaming distills active knowledge, advances the cursor, and replays idemp
   });
   expect(runtime.calls).toHaveLength(1);
   expect(runtime.calls[0]).toMatchObject({
-    correlationId: `dream:${installation.installationId}:2026-09-01:1`,
-    sessionScopeId: `${installation.installationId}:dream:2026-09-01`,
+    correlationId: `dream:${installation.installationId}:${store.listDreamChunks()[0]!.chunk_key}:1`,
+    // L3: Dream sessions carry the forget epoch of their input.
+    sessionScopeId: `${installation.installationId}:dream:2026-09-01:fe0`,
     requestedCapabilities: ["read"],
     modelId: "fixture:model",
     thinkingEffort: "medium",
@@ -186,9 +192,9 @@ test("dreaming distills active knowledge, advances the cursor, and replays idemp
 
   const candidates = store.listDynamicCandidates();
   expect(candidates).toHaveLength(2);
-  expect(candidates.every((candidate) => candidate.status === "active")).toBe(true);
+  expect(candidates.every((candidate) => candidate.status === "active" && candidate.tier === "observation")).toBe(true);
   expect(
-    new KnowledgeRetriever(store).search("dreamneedle").hits[0],
+    new KnowledgeRetriever(store, { now: () => 5_000 }).search("dreamneedle").hits[0],
   ).toMatchObject({ bundleLabel: "会话积累" });
 
   const messages = store.listConversationMessages();
@@ -241,13 +247,13 @@ test("long transcripts split into ordered chunks that share one dream session", 
   expect(runtime.calls).toHaveLength(journal.chunkCount);
   for (let index = 0; index < runtime.calls.length; index += 1) {
     expect(runtime.calls[index]!.correlationId).toBe(
-      `dream:${installation.installationId}:2026-09-01:${index + 1}`,
+      `dream:${installation.installationId}:${store.listDreamChunks()[index]!.chunk_key}:1`,
     );
     expect(runtime.calls[index]!.sessionScopeId).toBe(
-      `${installation.installationId}:dream:2026-09-01`,
+      `${installation.installationId}:dream:2026-09-01:fe0`,
     );
     expect(runtime.calls[index]!.message).toContain(
-      `第 ${index + 1}/${journal.chunkCount} 段`,
+      `第 ${index + 1} 段`,
     );
   }
   expect(journal.summary).toBe(
@@ -318,27 +324,30 @@ test("a fully failed dream keeps the cursor so the next day retries the same mes
   expect(store.getDreamState().cursorRecordedAt).toBeGreaterThan(0);
 });
 
-test("ingestDistilled activates immediately and replays to the same candidate", () => {
+test("ingestDistilled activates once and suppresses replay without changing the candidate", () => {
   const fixture = makeDispatchFixture();
   const installation = fixture.bind("g1", "Dreamer", "你是助手。");
   const store = fixture.workspaceManager.open(installation);
   const knowledge = new DynamicKnowledgeService(store);
 
-  const first = knowledge.ingestDistilled({
+  const first = knowledge.ingestDistilled({ sourceMessageIds: [], kind: "solution", source: "dream_fact", installationKind: "group", sourceForgetEpoch: 0,
     sourceRuntimeRunId: "run:dream:x:1#1",
     title: "标题",
     content: "自包含的知识 replayneedle。",
     createdAt: 1,
   });
-  expect(first.status).toBe("active");
-  expect(new KnowledgeRetriever(store).search("replayneedle").hits).toHaveLength(1);
+  expect(first?.status).toBe("active");
+  // M2-a2: an observation expires with its earliest source (here created_at + 30 days).
+  expect(first).toMatchObject({ origin: "dream", tier: "observation", expiresAt: 1 + 30 * 24 * 60 * 60 * 1_000 });
+  expect(new KnowledgeRetriever(store, { now: () => 2 }).search("replayneedle").hits).toHaveLength(1);
 
-  const replay = knowledge.ingestDistilled({
+  const replay = knowledge.ingestDistilled({ sourceMessageIds: [], kind: "solution", source: "dream_fact", installationKind: "group", sourceForgetEpoch: 0,
     sourceRuntimeRunId: "run:dream:x:1#1",
     title: "标题",
     content: "自包含的知识 replayneedle。",
     createdAt: 2,
   });
-  expect(replay.candidateId).toBe(first.candidateId);
+  expect(replay).toBeNull();
+  expect(store.listDynamicCandidates()[0]?.candidateId).toBe(first?.candidateId);
   expect(store.listDynamicCandidates()).toHaveLength(1);
 });
