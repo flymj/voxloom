@@ -1555,6 +1555,7 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
     runtime = await RuntimeHost.start({
       paths: deepPaths,
       sessionStore: registry,
+      workspaces,
       modelGateway: new llmGateway.ScriptedCorpusGateway(turns),
     });
     const observeMs = Number(process.env.VOXLOOM_PROCESS_TREE_OBSERVE_MS ?? "0");

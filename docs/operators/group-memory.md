@@ -1,8 +1,8 @@
 # Group memory: lifecycle, forgetting and upgrade
 
 This page covers what an operator can do with an installation's memory entries
-after the M2–M5 upgrades (plan `docs/superpowers/plans/2026-09-27-installation-experience-group-memory.md`,
-version 2.10.2, sections M2–M5). Every memory write goes through one lifecycle
+after the M2–M6 upgrades (plan `docs/superpowers/plans/2026-09-27-installation-experience-group-memory.md`,
+version 2.10.2, sections M2–M6). Every memory write goes through one lifecycle
 service. Each write, including a refused one, leaves an audit event without the
 entry text.
 
@@ -182,6 +182,35 @@ cancelled and a new one lists the entries that are left, or the day is
 use the Agent's model. Foreground answers always use the Agent's model. The
 value is part of the Agent revision.
 
+## The Agent's memory tool (M6)
+
+Every run a person triggered (a group or direct message, or a coding task
+started from one) gets the `group_memory` tool, whether or not the Agent has
+robots:
+
+| Operation | Effect |
+|---|---|
+| `group_memory.recall` | Returns this installation's active group entries (optionally matching a query), never member settings or member text. Each read is recorded (`memory_tool_reads`), so a session that read an entry is replaced before its next run once that entry is retired, edited, expired or forgotten. |
+| `group_memory.propose` | Writes a **pending** entry (origin `agent_tool`) that a person must confirm (`确认沉淀 CODE`). Never active, never profile. |
+| `group_memory.request_retire` | Records a retire proposal (M5) for the listed short codes; nothing is retired until someone with authority confirms it. |
+
+The authority is a row in `host_capability_grants` (registry), written just
+before the run is submitted and separate from robot push grants. It names
+the Agent, the installation, the person who triggered the run, and two
+values frozen at admission: the installation's binding epoch and the forget
+epoch the run's input was assembled under. Continuations and Plan→Build
+successors use the same row. On every call VoxLoom checks that the
+installation is active and enabled, still bound to that Agent, at the same
+binding epoch, and that the grant was not revoked. A rebind revokes all open
+grants of the installation, so a run from before the rebind (even after
+A→B→A) cannot use the tool. The model cannot choose whose name the tool acts
+in.
+
+A forget does not revoke the grant: `recall` and `request_retire` keep
+working, but a run admitted before the forget cannot `propose` anything
+("记忆写入被拒绝：本次运行开始之后发生过遗忘"); the refusal is audited
+without text.
+
 ## Forgetting
 
 `knowledge forget` is the only irreversible operation. In one workspace
@@ -265,7 +294,7 @@ A foreground Runtime session is reused only while every entry it was given
 (or read with a memory tool) is still active, unexpired and unchanged, and no
 forget has happened since it was created.
 
-## Upgrading to workspace schema 23 / registry schema 50
+## Upgrading to workspace schema 23 / registry schema 51
 
 1. Stop every VoxLoom process: the service, manual `voxloom` CLI invocations and
    `voxloom tick`. Check that `pgrep -f voxloom` prints nothing.
@@ -298,6 +327,8 @@ forget has happened since it was created.
    the `digest_cancelled` / `redacted` events; every existing announcement and
    event is copied unchanged. Workspace 23 adds `memory_actions`,
    `memory_digests` and `memory_digest_revisions`; no existing row changes.
+   Registry 51 (M6) only adds `host_capability_grants`. Runs admitted before
+   the upgrade have no grant and never see `group_memory`.
 
 Older binaries refuse the migrated registry (`unsupported registry schema
 version`). Rolling back means stopping the new binary and restoring the backup

@@ -77,7 +77,7 @@ test("v44 migration attributes historical sessions before any post-upgrade rebin
   legacy.close();
   const reopened = Registry.open(legacyPath);
   try {
-    expect(reopened.schemaVersion()).toBe(50); // current registry version (M5)
+    expect(reopened.schemaVersion()).toBe(51); // current registry version (M6)
     expect(reopened.getRuntimeSession(oldScope)?.invalidatedAt).not.toBeNull();
     expect(reopened.getRuntimeSession(untouchedScope)).toMatchObject({ boundEpoch: 1, invalidatedAt: null });
     const current = reopened.getInstallation(other.installationId)!;

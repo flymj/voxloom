@@ -435,6 +435,12 @@ export class MemoryLifecycleService {
     return row === null ? null : entryFromRow(row);
   }
 
+  /** M6 replay: the entry an idempotent writer (run, call) already created. */
+  bySourceRuntimeRunId(sourceRuntimeRunId: string): MemoryEntry | null {
+    const row = this.#db.query("SELECT * FROM dynamic_candidates WHERE source_runtime_run_id=?").get(sourceRuntimeRunId) as CandidateRow | null;
+    return row === null ? null : entryFromRow(row);
+  }
+
   getByShortCode(shortCode: string): MemoryEntry | null {
     const row = this.#db.query("SELECT * FROM dynamic_candidates WHERE short_code=?").get(shortCode.trim().toUpperCase()) as CandidateRow | null;
     return row === null ? null : entryFromRow(row);

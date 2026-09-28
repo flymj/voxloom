@@ -527,6 +527,8 @@ export class AppHost {
       runtime = await RuntimeHost.start({
         paths,
         sessionStore: registry,
+        // M6: group_memory reads and writes the same workspace connections as the dispatcher.
+        workspaces,
         knowloomConnection: () => resolveKnowLoomEndpoint(paths),
         knownSecrets,
         webAccess: () => ({
