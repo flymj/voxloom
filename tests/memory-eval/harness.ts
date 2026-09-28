@@ -23,7 +23,9 @@ const stepSchema = z.discriminatedUnion("op", [
     text: z.string(), mentioned: z.boolean(), repeat: z.number().int().positive().max(200).default(1),
     answer: z.string().default("收到。"), observer: observation.nullable().default(null) }),
   z.object({ op: z.literal("seed"), id: z.string(), group: z.string(), title: z.string(), content: z.string(),
-    status: z.enum(["pending", "active", "rejected"]) }),
+    status: z.enum(["pending", "active", "rejected"]),
+    // M4: an operator confirmation into the group profile (default: retrieval only, as M3 defaults).
+    use: z.enum(["profile", "retrieval"]).optional() }),
   z.object({ op: z.literal("dream"), group: z.string(), outputs: z.array(z.union([
     // kind/scope/source_handles are the model's claims (M3); the host validates them.
     z.object({ summary: z.string(), entries: z.array(z.object({ title: z.string(), content: z.string(),
@@ -117,15 +119,29 @@ export async function replay(scenario: ReplayFixture) {
         return runtime.analyzeKnowledge(input);
       },
       run: async (input: GenericRunInput, options?: RuntimeRunOptions) => {
-        const sections: RunCapture["sections"] = { profile: [], retrieval: [], recent: [], other: [] };
-        for (const instruction of input.instructions) {
-          if (instruction.startsWith("MEMORY_PROFILE")) sections.profile.push(instruction);
-          else if (instruction.startsWith("RECENT_CONVERSATION_CONTEXT")) sections.recent.push(instruction);
-          else if (instruction === localKnowledge) sections.retrieval.push(instruction);
-          else sections.other.push(instruction);
+        const capture: RunCapture = { input, sections: { profile: [], retrieval: [], recent: [], other: [] } };
+        runs.push(capture);
+        const classify = (resolved: GenericRunInput) => {
+          const sections: RunCapture["sections"] = { profile: [], retrieval: [], recent: [], other: [] };
+          for (const instruction of resolved.instructions) {
+            if (instruction.startsWith("MEMORY_PROFILE")) sections.profile.push(instruction);
+            else if (instruction.startsWith("RECENT_CONVERSATION_CONTEXT")) sections.recent.push(instruction);
+            // M4: group entries arrive in MEMORY_RETRIEVAL, static facts in the knowledge section.
+            else if (instruction.startsWith("MEMORY_RETRIEVAL") || instruction === localKnowledge) sections.retrieval.push(instruction);
+            else sections.other.push(instruction);
+          }
+          capture.input = resolved;
+          capture.sections = sections;
+        };
+        classify(input);
+        try {
+          return await runtime.run(input, options);
+        } finally {
+          // The submitted instructions: memory sections are rendered by the
+          // (fake) host from the frozen snapshot, never before.
+          const submitted = runtime.calls.at(-1);
+          if (submitted?.correlationId === input.correlationId) classify(submitted);
         }
-        runs.push({ input, sections });
-        return runtime.run(input, options);
       },
     },
   });
@@ -166,7 +182,7 @@ export async function replay(scenario: ReplayFixture) {
             const service = new DynamicKnowledgeService(store(step.group));
             const candidate = service.proposeExtracted({ sourceForgetEpoch: 0, sourceRuntimeRunId: `seed:${step.id}`,
               kind: "decision", title: step.title, content: step.content, sourceMessageIds: [], createdAt: now });
-            if (step.status === "active") service.confirm(candidate.candidateId, candidate.revision, now);
+            if (step.status === "active") service.confirm(candidate.candidateId, candidate.revision, now, undefined, step.use);
             if (step.status === "rejected") service.reject(candidate.candidateId, candidate.revision, now);
             break;
           }

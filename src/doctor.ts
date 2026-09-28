@@ -70,7 +70,7 @@ import {
   redact,
   type CredentialStore,
 } from "./secrets/credential-store.ts";
-import { Registry, REGISTRY_SCHEMA_VERSION } from "./storage/registry.ts";
+import { M4_PRE_SESSION_INVALIDATION_MARKER, Registry, REGISTRY_SCHEMA_VERSION } from "./storage/registry.ts";
 import { WorkspaceManager } from "./workspaces/workspace-manager.ts";
 import { RobotAdmin } from "./notify/robot-admin.ts";
 import {
@@ -452,6 +452,10 @@ export function inspectCodingTaskDiagnostics(
     deadMemoryCommands: diagnosticIds(deadMemoryCommands),
   };
   const issues: string[] = [];
+  // Plan "M4 升级边界" step 2: doctor reports a missing completion marker.
+  if (!registry.hasMemoryUpgradeMarker(M4_PRE_SESSION_INVALIDATION_MARKER)) {
+    issues.push(`group memory M4 session invalidation not completed (${M4_PRE_SESSION_INVALIDATION_MARKER}); precise session reuse stays off`);
+  }
   if (diagnostics.registrySchemaVersion !== REGISTRY_SCHEMA_VERSION) {
     issues.push(
       `unexpected Registry schema ${diagnostics.registrySchemaVersion}`,

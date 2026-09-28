@@ -1,5 +1,6 @@
 import { DreamLedger, ensureDreamLedgerSchema } from "./dream-ledger.ts";
 import { ensureMemorySchema } from "./memory-schema.ts";
+import { MemoryInjectionStore } from "../knowledge/memory-profile.ts";
 import { entryFromRow, MemoryLifecycleService, type MemoryEntry } from "../knowledge/memory-lifecycle.ts";
 import { enqueueMemoryCommand, MemoryOutboxWorker, type OutboxHandler, type OutboxRegistryPort } from "../knowledge/memory-outbox.ts";
 import { Database } from "bun:sqlite";
@@ -80,7 +81,7 @@ function ensureDynamicCandidateShortCodes(database: Database, generate: () => st
   }
 }
 
-export const WORKSPACE_SCHEMA_VERSION = 21;
+export const WORKSPACE_SCHEMA_VERSION = 22;
 /**
  * M2-c/M2-d read filter for group memory: only active group rows that have
  * not expired. Expiry is checked at read time, not by the hourly cleanup.
@@ -628,6 +629,8 @@ export interface StaticTermRecord {
 }
 
 export interface StaticCandidateRecord extends StaticSegmentRecord {
+  /** Dynamic rows only (M4): observation and legacy_auto are ranked lower. */
+  memoryTier?: string | null;
   bundleId: string;
   bundleLabel: string;
   buildId: string;
@@ -1028,7 +1031,7 @@ export class WorkspaceStore {
           return;
         }
         if (
-          ![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
+          ![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
           existing.workspace_id !== workspaceId ||
           existing.installation_id !== installationId
         ) {
@@ -2293,6 +2296,13 @@ export class WorkspaceStore {
   }
 
   /** M2-b: the only write path for memory entries. */
+  /** M4 injection snapshot and tool reads over this workspace. */
+  memoryInjections(): MemoryInjectionStore {
+    this.#assertOpen();
+    const memory = this.memory();
+    return new MemoryInjectionStore(this.#database, this.#now, (id) => memory.get(id), (actorId) => memory.memberSettings(actorId));
+  }
+
   memory(): MemoryLifecycleService {
     this.#assertOpen();
     return new MemoryLifecycleService(
@@ -2562,6 +2572,7 @@ export class WorkspaceStore {
       .all(now, ...terms) as Array<DynamicCandidateRow & {
       term: string;
       document_frequency: number;
+      tier?: string | null;
     }>;
     return [
       ...staticRows,
@@ -2579,6 +2590,7 @@ export class WorkspaceStore {
         contentDigest: row.content_digest,
         term: row.term,
         documentFrequency: row.document_frequency,
+        memoryTier: row.tier ?? null,
       })),
     ];
   }
@@ -2589,14 +2601,16 @@ export class WorkspaceStore {
     bundleRevisionsJson: string;
     selectedSegmentsJson: string;
     createdAt: number;
+    /** M4: diagnostics only. */
+    inboxId?: string | null;
   }): void {
     this.#assertOpen();
     this.#database
       .query(
         `INSERT INTO knowledge_queries(
            query_id,query_digest,bundle_revisions_json,
-           selected_segments_json,created_at
-         ) VALUES(?,?,?,?,?)`,
+           selected_segments_json,created_at,inbox_id
+         ) VALUES(?,?,?,?,?,?)`,
       )
       .run(
         input.queryId,
@@ -2604,6 +2618,7 @@ export class WorkspaceStore {
         input.bundleRevisionsJson,
         input.selectedSegmentsJson,
         input.createdAt,
+        input.inboxId ?? null,
       );
   }
 

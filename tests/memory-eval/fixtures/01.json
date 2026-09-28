@@ -18,7 +18,8 @@
           "group": "g1",
           "title": "发布约定",
           "content": "本群周报使用 copperfalcon 三列表格。",
-          "status": "active"
+          "status": "active",
+          "use": "profile"
         },
         {
           "op": "message",

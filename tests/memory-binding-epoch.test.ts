@@ -52,7 +52,8 @@ test("session replacement clears invalidation, records new epoch and retains gen
   registry.recordRuntimeSession(original);
   registry.rebindInstallation(installation.installationId, other.agentId, installation.revision);
   const replacement = { ...original, runtimeSessionId: "new-session", boundEpoch: 2, generation: 2 };
-  expect(registry.replaceRuntimeSession(replacement, 1)).toEqual(replacement);
+  // M4: a replaced session is always tracked precisely.
+  expect(registry.replaceRuntimeSession(replacement, 1)).toEqual({ ...replacement, trackingMode: "precise" });
   expect(() => registry.replaceRuntimeSession({ ...replacement, generation: 2 }, 1)).toThrow("conflict");
 });
 
@@ -76,7 +77,7 @@ test("v44 migration attributes historical sessions before any post-upgrade rebin
   legacy.close();
   const reopened = Registry.open(legacyPath);
   try {
-    expect(reopened.schemaVersion()).toBe(48); // current registry version (M3)
+    expect(reopened.schemaVersion()).toBe(49); // current registry version (M4)
     expect(reopened.getRuntimeSession(oldScope)?.invalidatedAt).not.toBeNull();
     expect(reopened.getRuntimeSession(untouchedScope)).toMatchObject({ boundEpoch: 1, invalidatedAt: null });
     const current = reopened.getInstallation(other.installationId)!;

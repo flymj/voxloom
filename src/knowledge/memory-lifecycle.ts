@@ -705,9 +705,10 @@ export class MemoryLifecycleService {
         const code = decision.reason === "member_scope" ? "forbidden" : decision.reason === "requires_steward" ? "needs_steward" : decision.reason;
         throw new MemoryLifecycleError(code, decision.reason, { action: "promote", candidateId, actor });
       }
+      // activated_at doubles as the confirmation time (M4 profile order).
       this.#db.query(`UPDATE dynamic_candidates SET tier='confirmed',use=?,confirmed_by_actor_id=?,confirmed_via=?,
-          expires_at=NULL,revision=revision+1,updated_at=? WHERE candidate_id=?`)
-        .run(decision.use, actor.actorId, actor.via, now, candidateId);
+          expires_at=NULL,revision=revision+1,updated_at=?,activated_at=? WHERE candidate_id=?`)
+        .run(decision.use, actor.actorId, actor.via, now, now, candidateId);
       this.#audit("promote", "applied", { candidateId, actor, detail: { from: row.tier, use: decision.use } });
       return this.get(candidateId)!;
     }).immediate());
