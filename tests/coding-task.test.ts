@@ -954,7 +954,7 @@ test("migrates existing coding tasks to the runtime executor identity", () => {
   raw.close();
 
   const reopened = value.workspaces.open(value.installation);
-  expect(reopened.identity().schemaVersion).toBe(23); // current workspace version (M5)
+  expect(reopened.identity().schemaVersion).toBe(24); // current workspace version (Codex fix D1)
   expect(reopened.getCodingTask(task.taskId)).toMatchObject({
     request: task.request,
     executorKind: "runtime",

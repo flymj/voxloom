@@ -380,6 +380,9 @@ export function ensureMemorySchema(db: Database, now: number): void {
   addColumn(db, "conversation_messages", "source_forget_epoch", "INTEGER",
     "UPDATE conversation_messages SET source_forget_epoch=0 WHERE direction='assistant'");
   addColumn(db, "conversation_messages", "memory_refs_json", "TEXT NOT NULL DEFAULT '[]'");
+  // Codex review D1 (workspace 24): the confirmer's role frozen at confirmation.
+  addColumn(db, "dynamic_candidates", "confirmed_role",
+    "TEXT CHECK(confirmed_role IS NULL OR confirmed_role IN ('operator','steward','member'))");
   // Dream (L1, L2').
   addColumn(db, "dream_chunks", "excluded_count", "INTEGER NOT NULL DEFAULT 0");
   addColumn(db, "dream_chunks", "input_digest", "TEXT NOT NULL DEFAULT ''");
@@ -391,6 +394,8 @@ export function ensureMemorySchema(db: Database, now: number): void {
   // Coding lineage (L8). Stored tasks and runs predate any forget: 0.
   addColumn(db, "coding_tasks", "source_forget_epoch", "INTEGER",
     "UPDATE coding_tasks SET source_forget_epoch=0");
+  // Codex D3 (workspace 24): binding epoch frozen at task admission; existing tasks stay NULL (unknown).
+  addColumn(db, "coding_tasks", "binding_epoch", "INTEGER");
   addColumn(db, "coding_task_runs", "source_forget_epoch", "INTEGER",
     "UPDATE coding_task_runs SET source_forget_epoch=0");
   addColumn(db, "intake_decisions", "source_forget_epoch", "INTEGER DEFAULT 0");

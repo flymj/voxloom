@@ -59,8 +59,8 @@ test("two installations open physically separate owner-only workspace stores", (
 
   expect(firstStore.paths.root).not.toBe(secondStore.paths.root);
   expect(firstStore.paths.database).not.toBe(secondStore.paths.database);
-  expect(firstStore.identity()).toEqual({ ...first, schemaVersion: 23 });
-  expect(secondStore.identity()).toEqual({ ...second, schemaVersion: 23 });
+  expect(firstStore.identity()).toEqual({ ...first, schemaVersion: 24 });
+  expect(secondStore.identity()).toEqual({ ...second, schemaVersion: 24 });
   expect(firstStore.count("coding_task_message_effects")).toBe(0);
   expect(firstStore.count("coding_task_attempts")).toBe(0);
   expect(firstStore.count("coding_task_results")).toBe(0);
@@ -233,7 +233,7 @@ test("upgrades a version 14 event store to accept the intake aggregate without r
     result: { inboxId: "inbox-1" },
   });
 
-  expect(reopened.identity().schemaVersion).toBe(23); // current workspace version (M5)
+  expect(reopened.identity().schemaVersion).toBe(24); // current workspace version (Codex fix D1)
   expect(reopened.domainEvents().readAfter(0, 10).map((event) => ({
     eventId: event.eventId,
     position: event.globalPosition,
@@ -250,7 +250,7 @@ test("upgrades a version 14 event store to accept the intake aggregate without r
 
   const database = new Database(databasePath, { strict: true });
   expect(database.query("SELECT schema_version FROM workspace_meta").get())
-    .toEqual({ schema_version: 23 });
+    .toEqual({ schema_version: 24 });
   database.close();
 });
 

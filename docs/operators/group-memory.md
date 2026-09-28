@@ -83,9 +83,19 @@ person.
 | `记住：<群里的事>` | any human | Stores a group entry, see "Who confirms what". |
 | `清除我的设置` | the member themself | Deletes that member's settings. |
 
-`记住：` followed by something personal (`记住：我……`, `记住：他最近在看病`) is not
-stored; only reply language can be kept per member. Group rooms never store member-scoped or
-`preference` entries from any source.
+`记住：` followed by something personal (`记住：我……`, `记住：他最近在看病`,
+`记住：今天张三的生日是五月`) is not stored; only reply language can be kept per
+member. Leading request words and time words are ignored when deciding who a
+sentence is about. A personal detail (birthday, illness, leave, family and
+similar) whose subject is not clearly the group is never stored as an active
+entry, not even from a steward: it waits as pending for a steward to judge.
+Group rooms never store member-scoped or `preference` entries from any source.
+
+Who confirmed an entry is recorded with the confirmer's role at that moment.
+Adding or removing a steward later does not change what ordinary members may
+do with entries confirmed earlier: an entry a steward confirmed stays closed
+to its proposer even after that steward is removed. Entries confirmed in a
+group before this was recorded are treated as steward-confirmed.
 
 ## CLI
 
@@ -233,7 +243,11 @@ command. So is every daily digest that listed the entry (M5): the text of all
 of its announcement events and of the announcement itself is replaced and a
 text-free `redacted` event is added, so rebuilding the announcement projection
 cannot bring the title back. A digest not yet sent is also caught by the
-pre-delivery check and regenerated without the entry. The command runs right away and is retried hourly; commands that keep
+pre-delivery check and regenerated without the entry. A digest whose send
+was already under way when the forget ran is not kept in the conversation
+history afterwards: the local copy of a digest is written only if none of the
+entries it lists has been forgotten, in the same transaction a forget would
+use, and it is never used as model input. The command runs right away and is retried hourly; commands that keep
 failing are listed by `voxloom doctor` as dead group memory commands.
 
 The report is how you find independent entries that repeat the same text. They
@@ -294,7 +308,7 @@ A foreground Runtime session is reused only while every entry it was given
 (or read with a memory tool) is still active, unexpired and unchanged, and no
 forget has happened since it was created.
 
-## Upgrading to workspace schema 23 / registry schema 51
+## Upgrading to workspace schema 24 / registry schema 51
 
 1. Stop every VoxLoom process: the service, manual `voxloom` CLI invocations and
    `voxloom tick`. Check that `pgrep -f voxloom` prints nothing.
@@ -329,6 +343,11 @@ forget has happened since it was created.
    `memory_digests` and `memory_digest_revisions`; no existing row changes.
    Registry 51 (M6) only adds `host_capability_grants`. Runs admitted before
    the upgrade have no grant and never see `group_memory`.
+   Workspace 24 adds `dynamic_candidates.confirmed_role` (the confirmer's role
+   frozen at confirmation; existing rows stay empty and count as
+   steward-confirmed) and `coding_tasks.binding_epoch` (the binding epoch at
+   task admission; tasks admitted earlier fall back to their source turn's
+   admission, and without one get no `group_memory` tool).
 
 Older binaries refuse the migrated registry (`unsupported registry schema
 version`). Rolling back means stopping the new binary and restoring the backup

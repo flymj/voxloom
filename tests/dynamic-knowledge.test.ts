@@ -193,7 +193,7 @@ test("schema v3 candidates migrate with safe metadata defaults", () => {
 
   const workspace = WorkspaceStore.open({ workspacesDir, workspaceId, installationId });
   try {
-    expect(workspace.identity().schemaVersion).toBe(23); // current workspace version (M5)
+    expect(workspace.identity().schemaVersion).toBe(24); // current workspace version (Codex fix D1)
     expect(workspace.getDynamicCandidate("candidate-old")).toMatchObject({
       kind: "solution",
       sourceMessageIds: [],

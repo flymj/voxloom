@@ -100,6 +100,19 @@ export class MemoryDigestStore {
     return row === null ? null : fromRow(row);
   }
 
+  /** The row whose current revision is this command (planned, awaiting its settle). */
+  byCommand(commandId: string): MemoryDigestRow | null {
+    const row = this.db.query("SELECT * FROM memory_digests WHERE installation_id=? AND command_id=?")
+      .get(this.installationId, commandId) as DigestDbRow | null;
+    return row === null ? null : fromRow(row);
+  }
+
+  /** Queued rows (the tick reconciles them with their announcement's registry state). */
+  queued(): MemoryDigestRow[] {
+    return (this.db.query("SELECT * FROM memory_digests WHERE installation_id=? AND status='queued' ORDER BY digest_day")
+      .all(this.installationId) as DigestDbRow[]).map(fromRow);
+  }
+
   revisions(digestDay: string): Array<{ commandId: string; revisionSeq: number; candidateRefs: DigestRef[] }> {
     return (this.db.query(`SELECT command_id,revision_seq,candidate_refs_json FROM memory_digest_revisions
       WHERE installation_id=? AND digest_day=? ORDER BY revision_seq`).all(this.installationId, digestDay) as Array<{

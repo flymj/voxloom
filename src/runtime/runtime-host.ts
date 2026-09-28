@@ -1876,12 +1876,20 @@ export class RuntimeHost implements CodingRuntimePort {
         sourceForgetEpoch = admission.sourceForgetEpoch;
       }
     } else {
+      // Codex review D3 (safer default, pending the owner): the task's own
+      // binding epoch frozen at admission; a task that has none (admitted
+      // before it was recorded) falls back to its source turn's admission,
+      // and without either gets no grant. Never the epoch at grant time, so a
+      // task first started after A→B→A cannot obtain the new epoch.
       try {
         const store = this.#workspaces.open(installation);
         sourceForgetEpoch = store.getCodingTaskSourceForgetEpoch(grant.sourceId);
+        const frozen = store.getCodingTaskBindingEpoch(grant.sourceId);
         const sourceInboxId = store.getCodingTask(grant.sourceId)?.sourceInboxId ?? store.getLogicalCodingTask(grant.sourceId)?.sourceInboxId;
         const admission = sourceInboxId === undefined ? null : registry.getInboxRunAdmission(sourceInboxId);
-        if (admission !== null) bindingEpoch = admission.bindingEpoch;
+        const taskEpoch = frozen ?? admission?.bindingEpoch ?? null;
+        if (taskEpoch === null) return undefined;
+        bindingEpoch = taskEpoch;
       } catch {
         return undefined;
       }

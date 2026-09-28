@@ -352,7 +352,8 @@ test("M6 coding task: the grant takes source_forget_epoch from the task record, 
       intention: "写个脚本", status: "queued", summary: "", resumable: false }, publicProjectionDigest: "public-digest",
     admittedAt: Date.now(), startedAt: null, completedAt: null, updatedAt: Date.now(),
   };
-  h.store.createCodingTask(record, undefined, { sourceForgetEpoch: h.store.memory().forgetEpoch() });
+  h.store.createCodingTask(record, undefined, { sourceForgetEpoch: h.store.memory().forgetEpoch(),
+    bindingEpoch: h.fixture.registry.getInstallation(h.installation.installationId)!.bindingEpoch });
   const e = h.active("临时", "临时条目 tempfalcon");
   h.store.memory().forget(e.candidateId, operator);
   const epochNow = h.store.memory().forgetEpoch();

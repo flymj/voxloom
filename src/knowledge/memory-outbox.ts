@@ -70,7 +70,7 @@ export function drainMemoryOutbox(
   workspace: OutboxWorkspace,
   registry: MemoryCommandRegistry,
   now: number,
-  hooks: { afterRegistryApply?: (commandId: string) => void } = {},
+  hooks: { afterRegistryApply?: (commandId: string) => void; only?: string } = {},
 ): OutboxRunResult {
   const result = workspace.memoryOutbox(registry, memoryCommandHandlers(registry, workspace), workspace.memoryOutboxSettlers?.())
     .run(now, hooks);
@@ -100,16 +100,21 @@ export class MemoryOutboxWorker {
     private readonly settlers: ReadonlyMap<string, OutboxSettler> = new Map(),
   ) {}
 
-  pending(now: number): Array<{ command_id: string; kind: string; payload_json: string; attempts: number }> {
-    return this.db.query(`SELECT command_id,kind,payload_json,attempts FROM memory_outbox
-      WHERE status='pending' AND next_attempt_at<=? ORDER BY created_at,command_id`).all(now) as Array<{
+  pending(now: number, only?: string): Array<{ command_id: string; kind: string; payload_json: string; attempts: number }> {
+    // `only` reconciles one command now, whatever its backoff (a sender that
+    // found its registry effect applied but not yet settled, Codex B2).
+    return (only === undefined
+      ? this.db.query(`SELECT command_id,kind,payload_json,attempts FROM memory_outbox
+        WHERE status='pending' AND next_attempt_at<=? ORDER BY created_at,command_id`).all(now)
+      : this.db.query(`SELECT command_id,kind,payload_json,attempts FROM memory_outbox
+        WHERE status='pending' AND command_id=?`).all(only)) as Array<{
       command_id: string; kind: string; payload_json: string; attempts: number;
     }>;
   }
 
-  run(now: number, hooks: { afterRegistryApply?: (commandId: string) => void } = {}): OutboxRunResult {
+  run(now: number, hooks: { afterRegistryApply?: (commandId: string) => void; only?: string } = {}): OutboxRunResult {
     const result: OutboxRunResult = { applied: [], replayed: [], failed: [], dead: [] };
-    for (const command of this.pending(now)) {
+    for (const command of this.pending(now, hooks.only)) {
       try {
         const handler = this.handlers.get(command.kind);
         if (handler === undefined) throw new Error(`no handler for memory command ${command.kind}`);

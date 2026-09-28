@@ -219,7 +219,7 @@ describe("coding event projection", () => {
   test("rebuilds a completed task and preserves delivered acknowledgement state", async () => {
     const { codingEventProjector, verifyCodingProjection } = await loadProjection();
     const store = openStore();
-    expect(store.identity().schemaVersion).toBe(23); // current workspace version (M5)
+    expect(store.identity().schemaVersion).toBe(24); // current workspace version (Codex fix D1)
     const value = fixture(store.identity().installationId);
     const events = store.domainEvents();
     const acceptance = {

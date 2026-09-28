@@ -1054,6 +1054,8 @@ async function deepCodingChecks(input: {
       agent: codingAgent,
       codingWorkspace,
       admittedAt: now,
+      // Synthetic diagnostic task: its output must never feed learning (L8 unknown).
+      sourceForgetEpoch: null,
     });
     const claimed = registry.claimInbox("doctor-coding-source", now, 1_000);
     if (claimed?.inboxId !== inbox.inboxId) {

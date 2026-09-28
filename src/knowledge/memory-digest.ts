@@ -21,7 +21,7 @@ import { drainMemoryOutbox } from "./memory-outbox.ts";
 
 export type DigestDeliveryDecision =
   | { deliver: true; candidateIds: string[] }
-  | { deliver: false; reason: string };
+  | { deliver: false; reason: string; retry?: true };
 
 /** Local midnight of the day containing `now` (cutoff_at of yesterday's digest). */
 export function localMidnight(now: number): number {
@@ -53,11 +53,31 @@ export class MemoryDigestService {
     for (const installation of this.registry.listInstallations()) {
       try {
         this.planFor(installation, now);
-        this.#drain(this.workspaces.open(installation), now);
+        const store = this.workspaces.open(installation);
+        this.#drain(store, now);
+        this.#reconcile(store, now);
       } catch {
         // Isolated per installation; the next tick retries.
       }
     }
+  }
+
+  /**
+   * Safety net for the mode A interleaving (Codex B2): a row settled as
+   * queued while its announcement was cancelled in the registry (possible
+   * with rows written before this fix) would never be sent. It is treated
+   * like a failed check 4: the next revision lists what is still valid.
+   */
+  #reconcile(store: WorkspaceStore, now: number): void {
+    const announcements = this.registry.announcements();
+    let regenerated = false;
+    for (const row of store.memoryDigests().queued()) {
+      if (row.announcementId === null) continue;
+      if (announcements.get(row.announcementId)?.status !== "cancelled") continue;
+      store.memoryDigests().regenerate(row.announcementId, now);
+      regenerated = true;
+    }
+    if (regenerated) this.#drain(store, now);
   }
 
   #drain(store: WorkspaceStore, now: number): void {
@@ -88,7 +108,26 @@ export class MemoryDigestService {
     if (context === null) return { deliver: false, reason: "installation_missing" };
     const { installation, store } = context;
     const digests = store.memoryDigests();
-    const row = digests.byAnnouncement(announcement.announcementId);
+    let row = digests.byAnnouncement(announcement.announcementId);
+    if (row === null) {
+      // Codex B2: the registry created this announcement (mode A step 3) but
+      // the workspace has not settled it yet (step 4). That is a recoverable
+      // intermediate state, not an old revision: settle that one command now,
+      // ignoring its backoff, and look again. Only a row that points at a
+      // different command, or none, makes this announcement obsolete.
+      const commandId = this.registry.announcements().listEvents(announcement.announcementId)
+        .find(event => event.type === "draft_created")?.commandId;
+      const pending = commandId === undefined ? null : digests.byCommand(commandId);
+      if (pending !== null && pending.status === "planned") {
+        try {
+          drainMemoryOutbox(store, this.registry, now, { only: commandId! });
+        } catch {
+          // Fall through to the retry below.
+        }
+        row = digests.byAnnouncement(announcement.announcementId);
+        if (row === null) return { deliver: false, reason: "awaiting_settle", retry: true };
+      }
+    }
     if (row === null || row.status !== "queued") return { deliver: false, reason: "not_current_revision" };
     const refusal = this.registry.memoryPrompts(installation.installationId) !== "digest" ? "memory_prompts_changed"
       : installation.bindingEpoch !== row.bindingEpoch ? "binding_epoch_changed"
@@ -110,12 +149,17 @@ export class MemoryDigestService {
     if (context !== null) this.#drain(context.store, now);
   }
 
-  delivered(announcement: AgentAnnouncement, now: number): string[] {
+  /**
+   * Marks the day delivered and returns the listed entry IDs, or null when
+   * the announcement no longer maps to a digest row (then nothing is kept
+   * locally: without refs a forget could not reach the copy).
+   */
+  delivered(announcement: AgentAnnouncement, now: number): string[] | null {
     const context = this.#context(announcement);
-    if (context === null) return [];
+    if (context === null) return null;
     const digests = context.store.memoryDigests();
     const row = digests.byAnnouncement(announcement.announcementId);
     digests.markDelivered(announcement.announcementId, now);
-    return row?.candidateRefs.map(ref => ref.candidate_id) ?? [];
+    return row === null ? null : row.candidateRefs.map(ref => ref.candidate_id);
   }
 }
