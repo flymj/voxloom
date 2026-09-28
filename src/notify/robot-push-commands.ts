@@ -1,19 +1,8 @@
 import { AnnouncementRequestError } from "../announcements/store.ts";
 import type { Registry } from "../storage/registry.ts";
+import { parseRobotPushCommand } from "./robot-push-command-text.ts";
 
-const COMMAND = /^\s*(确认推送|取消推送)\s*[:：]?\s*([A-Za-z0-9]{6})\s*[。.!！]?\s*$/u;
-
-export interface RobotPushCommand {
-  decision: "confirm" | "cancel";
-  code: string;
-}
-
-/** Parses the fixed requester reply 「确认推送 CODE」/「取消推送 CODE」. */
-export function parseRobotPushCommand(text: string): RobotPushCommand | null {
-  const match = COMMAND.exec(text);
-  if (match === null) return null;
-  return { decision: match[1] === "确认推送" ? "confirm" : "cancel", code: match[2]!.toUpperCase() };
-}
+export { parseRobotPushCommand, type RobotPushCommand } from "./robot-push-command-text.ts";
 
 /**
  * Answers a pending robot push request before any Runtime run starts. Only the

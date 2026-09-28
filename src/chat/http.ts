@@ -7,6 +7,7 @@ import {
 } from "../accounts/http.ts";
 import { ChatError, humanActor, isGuestUserId, type ChatDirectory, type PublishedAgent } from "./model.ts";
 import { pushIntentEnvelopeSchema, pushIntentMismatch, type PushIntentEnvelope } from "./push-intent.ts";
+import { parseRobotPushCommand } from "../notify/robot-push-command-text.ts";
 import type { AccountStore, AccountUser } from "../accounts/store.ts";
 import { mentionedAgents } from "./mentions.ts";
 import type { ChatStore } from "./store.ts";
@@ -241,6 +242,12 @@ export class ChatHttp {
             });
             if (problem !== null) throw new ChatError(problem === "push_intent_owner_required" || problem === "push_intent_room_not_direct" ? 403 : 400, problem);
           }
+          // D4: answering a Chat-origin push (确认推送/取消推送 CODE in a direct
+          // room) is part of the push path, so it needs the same scoped client
+          // that received the code. Web sessions, guests and unscoped tokens
+          // cannot answer; the requester-only rule still applies afterwards.
+          if (parseRobotPushCommand(body) !== null && (guest || !this.options.auth.pushInitiator(request, user.userId)) &&
+            store.room(user.userId, roomId).kind === "direct") throw new ChatError(403, "push_confirm_scope_required");
           const replay = store.replayMessage(user.userId, roomId, body, key, pushIntent);
           if (replay !== null) return accountJson(200, { message: replay.message });
           const room = store.room(user.userId, roomId);
@@ -348,10 +355,19 @@ export class ChatHttp {
           }
           try {
             const events = store.events(userId, cursor);
+            let pushNow: boolean | undefined;
             for (const item of events) {
               if (item.event.type !== "room_removed" && !store.isMember(userId, item.event.roomId)) continue;
-              // Confirmation prompts reach only a robot_push:initiate client (D4).
-              if (item.event.type === "host_notice" && !pushClient) continue;
+              if (item.event.type === "host_notice") {
+                // Confirmation prompts reach only a robot_push:initiate client
+                // (D4). The scope is re-read per batch, and a skipped notice
+                // still advances the cursor so it can never stall the stream.
+                pushNow ??= pushClient && auth.pushInitiator(request, userId);
+                if (!pushNow) {
+                  cursor = item.sequence;
+                  continue;
+                }
+              }
               controller.enqueue(
                 encoder.encode(
                   `id: ${item.sequence}\ndata: ${JSON.stringify(item.event)}\n\n`,
