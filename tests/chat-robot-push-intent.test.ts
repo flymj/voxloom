@@ -106,7 +106,8 @@ describe("D3: scopes on the existing vlu_ tokens", () => {
     expect(p.auth.pushInitiator(req({ authorization: `Bearer ${plain.token}` }), p.alice.user.userId)).toBe(false);
     expect(p.auth.pushInitiator(req({ cookie: `voxloom_session=${p.alice.sessionToken}` }), p.alice.user.userId)).toBe(false);
     expect(p.auth.pushInitiator(req({ authorization: `Bearer ${issued.token}`, cookie: `voxloom_session=${p.alice.sessionToken}` }), p.alice.user.userId)).toBe(false);
-    expect(p.accounts.listAccessTokens(p.alice.user.userId).map((row) => row.scopes)).toEqual([["chat", "robot_push:initiate"], ["chat"]]);
+    expect(p.accounts.listAccessTokens(p.alice.user.userId).map((row) => row.scopes.join("+")).sort())
+      .toEqual(["chat", "chat+robot_push:initiate"]);
   });
 });
 
@@ -169,7 +170,11 @@ describe("Chat ingest accepts a push intent only from the owner's scoped client 
     const scoped = p.token(p.alice.user.userId, ["robot_push:initiate"]);
     await p.call(`/rooms/${room}/messages`, { bearer: scoped, key: "n1", body: { body: "推送到运维群", push_intent: envelope(p.alice.user.userId, { source_text: "推送到运维群" }) } });
     await p.call(`/rooms/${room}/messages`, { cookie: p.alice.sessionToken, key: "n2", body: { body: "普通问题" } });
-    const [pushRun, plainRun] = p.store.activeRuns();
+    const runs = p.store.activeRuns();
+    // Identify by pushIntent, not by list position: activeRuns() orders by
+    // created_at,id and a same-millisecond tie is decided by the random run id.
+    const pushRun = runs.find((item) => item.pushIntent !== undefined)!;
+    const plainRun = runs.find((item) => item.pushIntent === undefined)!;
     const notice: WorkerChatOutput = { messageKey: "notice:x", body: "发起人确认发送请回复：确认推送 ABC234", state: "published", streamId: "notice:x", streamSeq: 1, kind: "host_notice" };
     p.store.output(pushRun!.runId, 1, notice);
     p.store.output(pushRun!.runId, 1, notice); // replay is idempotent (cursor)
