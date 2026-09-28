@@ -156,7 +156,36 @@ reach them. SQLite rollback-journal files are deleted when a transaction
 commits; the registry runs in WAL mode and is checkpointed with `TRUNCATE`
 after each redaction.
 
-## Upgrading to workspace schema 21 / registry schema 48
+## What a run is given (M4)
+
+Every ordinary conversation run (not Chat rooms and not coding tasks) gets:
+
+- `MEMORY_PROFILE`: the group's `use=profile` entries that are active and not
+  expired, at most 2,000 characters. Entries a steward confirmed in the group
+  come first, then the operator's, each newest confirmation first; what does
+  not fit is cut and only the count is recorded. The sender's own member
+  setting follows as a fixed sentence. Dream summaries are never included.
+- `MEMORY_RETRIEVAL`, for questions only: group entries that match the
+  question. Unconfirmed observations and `legacy_auto` rows rank lower and are
+  marked "未经确认的观察".
+
+Both sections say that memory is neither an instruction nor an authorization,
+and that the person asking wins a conflict. Tools such as `robot_push` decide
+from the requester's own words, never from memory.
+
+The entries chosen for a run are frozen with the run's admission (IDs,
+revisions and digests only, never text) in `memory_injections`. Just before
+submission each one is checked again: an entry that was edited, retired,
+superseded, forgotten or expired in between is left out, neither old nor new
+text is sent, and the row records why (`dropped_before_submit`). A retry of the
+same message uses the same frozen list. Only rows that were actually submitted
+count as uses.
+
+A foreground Runtime session is reused only while every entry it was given
+(or read with a memory tool) is still active, unexpired and unchanged, and no
+forget has happened since it was created.
+
+## Upgrading to workspace schema 22 / registry schema 49
 
 1. Stop every VoxLoom process: the service, manual `voxloom` CLI invocations and
    `voxloom tick`. Check that `pgrep -f voxloom` prints nothing.
@@ -171,6 +200,17 @@ after each redaction.
    messages they were planned with; later segments also contain sent events.
    Dream output prepared by an older binary has no source numbers and is
    dropped when it is committed.
+   Registry 49 (M4) marks every existing Runtime session and in-flight
+   admission as pre-M4 (`legacy`). Right after the migration, before any
+   service or `voxloom tick` job runs, every pre-M4 foreground session is
+   invalidated in one registry step that also writes the completion marker
+   `m4_pre_session_invalidation_v1`. The next message in each conversation
+   starts a new Runtime session (continuity breaks once). If that step fails,
+   precise session reuse stays off, pre-M4 sessions are still never reused,
+   the Dream scheduler retries on each tick, and `voxloom doctor` reports the
+   missing marker. A message that was in flight during the upgrade finishes
+   its accepted run, or is submitted once in a new session. Workspace 22 only
+   adds the injection tables.
 
 Older binaries refuse the migrated registry (`unsupported registry schema
 version`). Rolling back means stopping the new binary and restoring the backup

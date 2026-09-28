@@ -90,9 +90,10 @@ test("edit then explicit confirmation activates immediately for isolated retriev
       bundleLabel: "会话积累",
       text: "部署暗号是 copperfalcon。",
     });
-    expect(new WorkspaceKnowledgeContext().build(first, "部署暗号是什么")).toContain(
-      "部署暗号是 copperfalcon。",
-    );
+    // M4: group entries reach the model through the frozen MEMORY_RETRIEVAL
+    // section, not the static knowledge section.
+    expect(new KnowledgeRetriever(first, { sources: "dynamic" }).search("部署暗号是什么").hits[0]?.segmentId).toBe(active.candidateId);
+    expect(new WorkspaceKnowledgeContext().build(first, "部署暗号是什么", null, { memoryHitCount: 1 })).toBeNull();
     expect(new KnowledgeRetriever(second).search("copperfalcon").hits).toEqual([]);
     expect(() => service.edit(active.candidateId, 1, "stale", "stale", 4)).toThrow(
       "revision conflict",
@@ -192,7 +193,7 @@ test("schema v3 candidates migrate with safe metadata defaults", () => {
 
   const workspace = WorkspaceStore.open({ workspacesDir, workspaceId, installationId });
   try {
-    expect(workspace.identity().schemaVersion).toBe(21);
+    expect(workspace.identity().schemaVersion).toBe(22); // current workspace version (M4)
     expect(workspace.getDynamicCandidate("candidate-old")).toMatchObject({
       kind: "solution",
       sourceMessageIds: [],

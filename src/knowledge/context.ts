@@ -16,19 +16,32 @@ export interface KnowledgeContextPort {
     store: WorkspaceStore,
     query: string,
     knowloomKbs?: readonly string[] | string | null,
-    options?: { discloseSources?: boolean; discloseCodePaths?: boolean },
+    options?: KnowledgeBuildOptions,
   ): string | null | Promise<string | null>;
   buildForRun?(
     store: WorkspaceStore,
     query: string,
     knowloomKbs?: readonly string[] | string | null,
-    options?: { discloseSources?: boolean; discloseCodePaths?: boolean },
+    options?: KnowledgeBuildOptions,
   ): KnowledgeRunContext | Promise<KnowledgeRunContext>;
 }
 
 export type KnowledgeRetrieverFactory = (
   store: WorkspaceStore,
-) => { search(query: string): KnowledgeSearchResult };
+) => { search(query: string, context?: { inboxId?: string }): KnowledgeSearchResult };
+
+/**
+ * Options of one knowledge build. M4: group-memory entries are searched and
+ * injected separately (MEMORY_RETRIEVAL, frozen per submission); this
+ * section carries static knowledge only. `memoryHitCount` tells the builder
+ * whether the memory section has facts, so it does not claim "no evidence".
+ */
+export interface KnowledgeBuildOptions {
+  discloseSources?: boolean;
+  discloseCodePaths?: boolean;
+  memoryHitCount?: number;
+  inboxId?: string;
+}
 
 // Query-time federation into KnowLoom over MCP: the KB stays in KnowLoom
 // (any size); only rendered search hits enter this conversation.
@@ -257,7 +270,7 @@ export class WorkspaceKnowledgeContext implements KnowledgeContextPort {
   readonly #knowloom: KnowloomSearcher | null;
 
   constructor(
-    factory: KnowledgeRetrieverFactory = (store) => new KnowledgeRetriever(store),
+    factory: KnowledgeRetrieverFactory = (store) => new KnowledgeRetriever(store, { sources: "static" }),
     knowloom: KnowloomSearcher | null = null,
   ) {
     this.#factory = factory;
@@ -268,7 +281,7 @@ export class WorkspaceKnowledgeContext implements KnowledgeContextPort {
     store: WorkspaceStore,
     query: string,
     knowloomKbs: readonly string[] | string | null = null,
-    options: { discloseSources?: boolean; discloseCodePaths?: boolean } = {},
+    options: KnowledgeBuildOptions = {},
   ): string | null | Promise<string | null> {
     const result = this.buildForRun(store, query, knowloomKbs, options);
     return result instanceof Promise
@@ -280,7 +293,7 @@ export class WorkspaceKnowledgeContext implements KnowledgeContextPort {
     store: WorkspaceStore,
     query: string,
     knowloomKbs: readonly string[] | string | null = null,
-    options: { discloseSources?: boolean; discloseCodePaths?: boolean } = {},
+    options: KnowledgeBuildOptions = {},
   ): KnowledgeRunContext | Promise<KnowledgeRunContext> {
     const kbs = this.#knowloom === null ? [] : normalizeKnowloomKbs(knowloomKbs);
     const discloseSources = options.discloseSources === true;
@@ -297,11 +310,12 @@ export class WorkspaceKnowledgeContext implements KnowledgeContextPort {
     ) {
       return { instruction: null, allowedPathLiterals: [] };
     }
-    const local = hasLocalKnowledge ? this.#localSection(store, query) : null;
+    const memoryHits = options.memoryHitCount ?? 0;
+    const local = hasLocalKnowledge ? this.#localSection(store, query, options.inboxId) : null;
     if (kbs.length === 0) {
       if (local === null) return { instruction: UNAVAILABLE, allowedPathLiterals: [] };
       const instruction = local.hits === 0
-        ? NO_EVIDENCE
+        ? (memoryHits > 0 ? null : NO_EVIDENCE)
         : `${guard}\n\n${local.section}`;
       return {
         instruction,
@@ -317,6 +331,7 @@ export class WorkspaceKnowledgeContext implements KnowledgeContextPort {
       discloseSources,
       discloseCodePaths,
       guard,
+      memoryHits,
     );
   }
 
@@ -327,6 +342,7 @@ export class WorkspaceKnowledgeContext implements KnowledgeContextPort {
     discloseSources: boolean,
     discloseCodePaths: boolean,
     guard: string,
+    memoryHits = 0,
   ): Promise<KnowledgeRunContext> {
     const project = discloseSources ? permissiveFacts : internalFacts;
     const searches = await Promise.all(kbs.map(async (kb) => {
@@ -347,7 +363,7 @@ export class WorkspaceKnowledgeContext implements KnowledgeContextPort {
     ];
     if (sections.length === 0) {
       return {
-        instruction: unavailable ? UNAVAILABLE : NO_EVIDENCE,
+        instruction: memoryHits > 0 ? null : unavailable ? UNAVAILABLE : NO_EVIDENCE,
         allowedPathLiterals: [],
       };
     }
@@ -365,9 +381,10 @@ export class WorkspaceKnowledgeContext implements KnowledgeContextPort {
   #localSection(
     store: WorkspaceStore,
     query: string,
+    inboxId?: string,
   ): { section: string; hits: number; trustedText: string[] } | null {
     try {
-      const result = this.#factory(store).search(query);
+      const result = this.#factory(store).search(query, inboxId === undefined ? {} : { inboxId });
       const facts = result.hits
         .map((hit) => hit.text.trim())
         .filter((text) => text !== "");

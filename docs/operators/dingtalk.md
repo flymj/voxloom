@@ -258,11 +258,11 @@ VoxLoom ignores them and does not delete them.
 Two Runtime context paths are intentionally left on. Reusing a Runtime session
 replays that session's earlier turns (`conversation_memory`); rebinding
 invalidates the installation's foreground sessions, so a newly bound Agent never
-inherits the previous Agent's history. Since M2, before reusing a foreground
-session VoxLoom also checks memory: if any group entry stopped being active,
-expired, or had its text edited after the session was created, or a forget has
-happened since, the session is fenced and replaced (see
-`docs/operators/group-memory.md`). `transcript.recall` reads only the
+inherits the previous Agent's history. Before reusing a foreground session
+VoxLoom also checks memory (see `docs/operators/group-memory.md`). Since M4 the
+check is precise: the session is fenced and replaced when an entry it was
+given (or read) stopped being active, expired, or changed, or when a forget
+has happened since. Sessions from before the M4 upgrade are never reused. `transcript.recall` reads only the
 current run's own transcript and is not a cross-session channel.
 
 This behavior applies only to messages DingTalk delivers to the application.

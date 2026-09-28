@@ -61,7 +61,7 @@ function foregroundInstallationId(scope: string): string | null {
   return /^([^:]+):foreground(?::|$)/u.exec(scope)?.[1] ?? null;
 }
 
-export const REGISTRY_SCHEMA_VERSION = 48;
+export const REGISTRY_SCHEMA_VERSION = 49;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const ROUTINE_CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS routine_run_grants(
@@ -101,6 +101,15 @@ export interface InboxRunAdmission {
   allowQuestionReply: boolean; legacy: boolean;
   /** L4 step 3: the forget epoch of the frozen input snapshot; null for pre-M2 callers. */
   sourceForgetEpoch: number | null;
+  /**
+   * M4 (plan 2.10.2 "M4 升级边界" step 4): rows frozen before the upgrade are
+   * `legacy`; M4 writes `m4`. Recovery branches on this column only.
+   */
+  admissionFormat: "legacy" | "m4";
+  /** M4 mode C: the workspace injection batch this admission refers to. */
+  admissionSeq: number | null;
+  /** M4 write-ahead log of the rows actually submitted; null until written. */
+  submitManifest: { admission_seq: number; candidate_ids: string[] } | null;
 }
 
 /** L6: immutable per-run source epoch of a foreground Run (append-only). */
@@ -127,6 +136,16 @@ CREATE TRIGGER IF NOT EXISTS runtime_run_lineage_append_only
   BEFORE UPDATE ON runtime_run_lineage
   BEGIN SELECT RAISE(ABORT, 'runtime_run_lineage is append-only'); END;
 `;
+/** Group memory M4: persistent completion markers of one-off upgrade steps. */
+const MEMORY_UPGRADE_MARKERS_SCHEMA_V49 = `
+CREATE TABLE IF NOT EXISTS memory_upgrade_markers(
+  marker_key TEXT PRIMARY KEY, completed_at INTEGER NOT NULL
+);
+`;
+
+export const M4_PRE_SESSION_INVALIDATION_MARKER = "m4_pre_session_invalidation_v1";
+const FOREGROUND_SESSION_SCOPE = /^[^:]+:foreground(?::|$)/u;
+
 /** Group memory M3 (plan 2.10.2 M3, "管理人配置"): per-installation memory stewards. */
 const MEMORY_STEWARDS_SCHEMA_V48 = `
 CREATE TABLE IF NOT EXISTS installation_memory_stewards(
@@ -710,6 +729,12 @@ export interface InboxRecord {
 export interface RuntimeSessionRecord {
   boundEpoch: number | null;
   invalidatedAt: number | null;
+  /**
+   * M4: `legacy` rows predate injection tracking and are never reusable;
+   * every session M4 code creates or replaces is `precise`. Only meaningful
+   * for foreground scopes. Omitted on write means `precise`.
+   */
+  trackingMode?: "legacy" | "precise";
   /** L3: forget epoch of the input the session was created for; absent means 0 (history). */
   createdForgetEpoch?: number | null;
   sessionScopeId: string;
@@ -1062,6 +1087,7 @@ interface InboxRow {
 
 interface RuntimeSessionRow {
   created_forget_epoch?: number | null;
+  tracking_mode?: "legacy" | "precise";
   bound_epoch: number | null;
   invalidated_at: number | null;
   session_scope_id: string;
@@ -1520,6 +1546,7 @@ function runtimeSessionFromRow(row: RuntimeSessionRow): RuntimeSessionRecord {
     ...(row.created_forget_epoch === null || row.created_forget_epoch === undefined
       ? {}
       : { createdForgetEpoch: row.created_forget_epoch }),
+    trackingMode: row.tracking_mode ?? "legacy",
   };
 }
 
@@ -1732,6 +1759,10 @@ function canonicalRepositoryIdentities(values: readonly string[], allowMissing =
 
 export class Registry {
   private constructor(private readonly db: Database) {}
+  /** Test seam: runs inside the v48 → v49 migration transaction (M4 crash case (a)). */
+  static onMigrationV49: ((db: Database) => void) | undefined;
+  /** Test seam: runs inside invalidatePreM4Sessions' transaction (M4 crash case (c)). */
+  static onPreM4Invalidation: (() => void) | undefined;
 
   static open(path: string): Registry {
     mkdirSync(dirname(path), { recursive: true });
@@ -2701,6 +2732,23 @@ export class Registry {
           db.exec(MEMORY_STEWARDS_SCHEMA_V48);
           current = 48;
         }
+        if (current === 48) {
+          // Group memory M4 (plan 2.10.2 "M4 升级边界" step 0; the plan's v47).
+          // Existing sessions and admissions predate injection tracking.
+          db.exec(MEMORY_UPGRADE_MARKERS_SCHEMA_V49);
+          const sessionColumns = new Set((db.query("PRAGMA table_info(runtime_sessions)").all() as { name: string }[]).map(c => c.name));
+          if (!sessionColumns.has("tracking_mode")) {
+            db.exec("ALTER TABLE runtime_sessions ADD COLUMN tracking_mode TEXT NOT NULL DEFAULT 'legacy' CHECK(tracking_mode IN ('legacy','precise'))");
+          }
+          const admissionColumns = new Set((db.query("PRAGMA table_info(inbox_run_admissions)").all() as { name: string }[]).map(c => c.name));
+          if (!admissionColumns.has("admission_format")) {
+            db.exec("ALTER TABLE inbox_run_admissions ADD COLUMN admission_format TEXT NOT NULL DEFAULT 'legacy' CHECK(admission_format IN ('legacy','m4'))");
+          }
+          if (!admissionColumns.has("admission_seq")) db.exec("ALTER TABLE inbox_run_admissions ADD COLUMN admission_seq INTEGER");
+          if (!admissionColumns.has("submit_manifest_json")) db.exec("ALTER TABLE inbox_run_admissions ADD COLUMN submit_manifest_json TEXT");
+          Registry.onMigrationV49?.(db);
+          current = 49;
+        }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
         }
@@ -2715,7 +2763,16 @@ export class Registry {
           ON connections(client_id,robot_code) WHERE provider='pzone';
       `);
     }).exclusive();
-    return new Registry(db);
+    const registry = new Registry(db);
+    // M4 upgrade boundary step 2: after the migration committed and before
+    // any caller (service, tick, CLI) proceeds. A failure leaves the marker
+    // missing: precise reuse stays off, DreamScheduler retries, doctor reports.
+    try {
+      registry.invalidatePreM4Sessions(Date.now());
+    } catch {
+      // Intentionally non-fatal (plan: "标记不存在时…每次 tick 都重试一次").
+    }
+    return registry;
   }
 
   close(): void {
@@ -5094,13 +5151,20 @@ export class Registry {
       session_scope_id AS sessionScopeId, runtime_session_id AS runtimeSessionId,
       client_request_id AS clientRequestId, frozen_at AS frozenAt,
       accepted_run_id AS acceptedRunId, accepted_at AS acceptedAt,
-      allow_question_reply AS allowQuestionReply, legacy, source_forget_epoch AS sourceForgetEpoch
-      FROM inbox_run_admissions WHERE inbox_id=?`).get(inboxId) as InboxRunAdmission | null;
-    return row === null ? null : { ...row,allowQuestionReply:Boolean(row.allowQuestionReply),legacy:Boolean(row.legacy) };
+      allow_question_reply AS allowQuestionReply, legacy, source_forget_epoch AS sourceForgetEpoch,
+      admission_format AS admissionFormat, admission_seq AS admissionSeq, submit_manifest_json AS submitManifestJson
+      FROM inbox_run_admissions WHERE inbox_id=?`).get(inboxId) as (Omit<InboxRunAdmission, "submitManifest"> & { submitManifestJson: string | null }) | null;
+    if (row === null) return null;
+    const { submitManifestJson, ...rest } = row;
+    return { ...rest, allowQuestionReply: Boolean(row.allowQuestionReply), legacy: Boolean(row.legacy),
+      submitManifest: submitManifestJson === null ? null : JSON.parse(submitManifestJson) as InboxRunAdmission["submitManifest"] };
   }
 
-  freezeInboxRunAdmission(raw: Omit<InboxRunAdmission, "frozenAt" | "acceptedRunId" | "acceptedAt" | "legacy" | "allowQuestionReply" | "sourceForgetEpoch"> & { allowQuestionReply?: boolean; sourceForgetEpoch?: number | null }): InboxRunAdmission {
-    const input = { ...raw, sourceForgetEpoch: raw.sourceForgetEpoch ?? null };
+  freezeInboxRunAdmission(raw: Omit<InboxRunAdmission, "frozenAt" | "acceptedRunId" | "acceptedAt" | "legacy" | "allowQuestionReply" | "sourceForgetEpoch" | "admissionFormat" | "admissionSeq" | "submitManifest"> & {
+    allowQuestionReply?: boolean; sourceForgetEpoch?: number | null; admissionSeq?: number | null;
+  }): InboxRunAdmission {
+    // Every admission M4 code writes is `m4` (plan "M4 升级边界" step 4).
+    const input = { ...raw, sourceForgetEpoch: raw.sourceForgetEpoch ?? null, admissionSeq: raw.admissionSeq ?? null, admissionFormat: "m4" as const };
     return this.db.transaction(() => {
       const existing = this.getInboxRunAdmission(input.inboxId);
       if (existing !== null) {
@@ -5114,10 +5178,10 @@ export class Registry {
           session.invalidatedAt !== null || session.runtimeSessionId !== input.runtimeSessionId) throw new Error("admission binding changed; retry inbox");
       this.db.query(`INSERT INTO inbox_run_admissions(inbox_id,installation_id,binding_epoch,agent_id,agent_revision,
           session_scope_id,runtime_session_id,client_request_id,frozen_at,accepted_run_id,accepted_at,allow_question_reply,legacy,
-          source_forget_epoch) VALUES(?,?,?,?,?,?,?,?,?,NULL,NULL,?,0,?)`)
+          source_forget_epoch,admission_format,admission_seq,submit_manifest_json) VALUES(?,?,?,?,?,?,?,?,?,NULL,NULL,?,0,?,'m4',?,NULL)`)
         .run(input.inboxId,input.installationId,input.bindingEpoch,input.agentId,input.agentRevision,
           input.sessionScopeId,input.runtimeSessionId,input.clientRequestId,Date.now(),input.allowQuestionReply ? 1 : 0,
-          input.sourceForgetEpoch);
+          input.sourceForgetEpoch,input.admissionSeq);
       return this.getInboxRunAdmission(input.inboxId)!;
     }).immediate();
   }
@@ -5138,6 +5202,54 @@ export class Registry {
       if (recovered.acceptedRunId !== run.runtimeRunId || recovered.runtimeSessionId !== run.runtimeSessionId ||
           recovered.agentId !== agentId || recovered.agentRevision !== agentRevision) throw new Error("legacy admission identity conflict");
       return recovered;
+    }).immediate();
+  }
+
+  /**
+   * M4 write-ahead log: the rows actually submitted, persisted before the
+   * submission is sent. Only an unaccepted admission may be (re)written.
+   */
+  writeSubmitManifest(inboxId: string, clientRequestId: string, manifest: { admission_seq: number; candidate_ids: readonly string[] }): void {
+    const changed = this.db.query(`UPDATE inbox_run_admissions SET submit_manifest_json=?
+      WHERE inbox_id=? AND client_request_id=? AND accepted_run_id IS NULL AND admission_seq=?`)
+      .run(JSON.stringify({ admission_seq: manifest.admission_seq, candidate_ids: [...manifest.candidate_ids] }), inboxId, clientRequestId, manifest.admission_seq);
+    if (changed.changes !== 1) throw new Error("submit manifest conflict");
+  }
+
+  // ---- M4 upgrade boundary ----
+
+  hasMemoryUpgradeMarker(markerKey: string): boolean {
+    return this.db.query("SELECT 1 FROM memory_upgrade_markers WHERE marker_key=?").get(markerKey) !== null;
+  }
+
+  memoryUpgradeMarker(markerKey: string): { markerKey: string; completedAt: number } | null {
+    const row = this.db.query("SELECT marker_key,completed_at FROM memory_upgrade_markers WHERE marker_key=?").get(markerKey) as
+      { marker_key: string; completed_at: number } | null;
+    return row === null ? null : { markerKey: row.marker_key, completedAt: row.completed_at };
+  }
+
+  /**
+   * Plan "M4 升级边界" step 2: in ONE registry transaction, invalidate every
+   * `legacy` foreground session (`${inst}:foreground` and
+   * `${inst}:foreground:${sender}` only) and write the completion marker.
+   * Registry only: no workspace is read. Idempotent.
+   */
+  invalidatePreM4Sessions(now: number): { invalidated: number; alreadyComplete: boolean } {
+    return this.db.transaction(() => {
+      const already = this.hasMemoryUpgradeMarker(M4_PRE_SESSION_INVALIDATION_MARKER);
+      const legacy = (this.db.query("SELECT session_scope_id FROM runtime_sessions WHERE tracking_mode='legacy' AND invalidated_at IS NULL")
+        .all() as { session_scope_id: string }[]).map(row => row.session_scope_id).filter(scope => FOREGROUND_SESSION_SCOPE.test(scope));
+      const update = this.db.query("UPDATE runtime_sessions SET invalidated_at=? WHERE session_scope_id=? AND tracking_mode='legacy' AND invalidated_at IS NULL");
+      for (const scope of legacy) update.run(now, scope);
+      Registry.onPreM4Invalidation?.();
+      if (!already) {
+        this.db.query("INSERT INTO memory_upgrade_markers(marker_key,completed_at) VALUES(?,?)").run(M4_PRE_SESSION_INVALIDATION_MARKER, now);
+      }
+      if (legacy.length > 0 || !already) {
+        this.audit("memory.m4_pre_session_invalidation", "registry", M4_PRE_SESSION_INVALIDATION_MARKER,
+          { invalidated: legacy.length, reason: "invalidated_by_m4_migration" });
+      }
+      return { invalidated: legacy.length, alreadyComplete: already };
     }).immediate();
   }
 
@@ -5356,8 +5468,9 @@ export class Registry {
     return this.db.transaction(() => {
       const existing = this.getRuntimeSession(record.sessionScopeId);
       if (existing !== null) {
-        const keys = new Set([...Object.keys(existing), ...Object.keys(record)]) as Set<keyof RuntimeSessionRecord>;
-        if (![...keys].every(key => (existing[key] ?? null) === (record[key] ?? null))) {
+        const normalized: RuntimeSessionRecord = { ...record, trackingMode: record.trackingMode ?? "precise" };
+        const keys = new Set([...Object.keys(existing), ...Object.keys(normalized)]) as Set<keyof RuntimeSessionRecord>;
+        if (![...keys].every(key => (existing[key] ?? null) === (normalized[key] ?? null))) {
           throw new PersistenceConflictError("Runtime session replay differs");
         }
         return existing;
@@ -5368,8 +5481,8 @@ export class Registry {
              session_scope_id,created_instruction_revision,repository_id,
              runtime_session_id,requested_capabilities_digest,
              repository_root_digest,generation,created_at,updated_at,bound_epoch,invalidated_at,
-             created_forget_epoch
-           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+             created_forget_epoch,tracking_mode
+           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         )
         .run(
           record.sessionScopeId,
@@ -5384,6 +5497,7 @@ export class Registry {
           record.boundEpoch,
           record.invalidatedAt,
           record.createdForgetEpoch ?? null,
+          record.trackingMode ?? "precise",
         );
       return record;
     }).immediate();
@@ -5406,7 +5520,7 @@ export class Registry {
            SET created_instruction_revision=?,repository_id=?,runtime_session_id=?,
                requested_capabilities_digest=?,repository_root_digest=?,
                generation=?,created_at=?,updated_at=?,bound_epoch=?,invalidated_at=NULL,
-               created_forget_epoch=?
+               created_forget_epoch=?,tracking_mode=?
            WHERE session_scope_id=? AND generation=?`,
         )
         .run(
@@ -5420,6 +5534,7 @@ export class Registry {
           record.updatedAt,
           record.boundEpoch,
           record.createdForgetEpoch ?? null,
+          record.trackingMode ?? "precise",
           record.sessionScopeId,
           expectedGeneration,
         );

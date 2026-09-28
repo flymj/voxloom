@@ -3,16 +3,15 @@
 ```bash
 bun test tests/memory-eval.test.ts
 bun test tests/memory-control-authority.test.ts
-# 执行尚未实现的真实反例，Bun 将预期失败计为 todo，退出码仍可能为 0：
-bun test tests/memory-eval.test.ts --todo -t 'MEM-01 / M4'
+# 列出尚未接入切片的 TODO（M1-e/M2/M5）：
+bun test tests/memory-eval.test.ts --todo
 # M1-b 与 M1-e 的真实生产边界（后者含嵌入式 Runtime）：
 bun test tests/memory-deduplication.test.ts tests/memory-binding-epoch.test.ts
 ```
 
-十个 JSON fixture 对应计划 M0-c 十个场景。当前提供 **10 个基线观测测试**，
-以及 **1 个已兑现的目标契约（MEM-08/M1-b）和 11 个未来验收 TODO**。
-MEM-08 的夜间 Dream 不复活拒绝内容已从真实失败转为通过。MEM-01/M4 仍有真实失败
-断言；其余 TODO 列出后续要接入的生产边界，不用 fake lifecycle 伪造成功。
+十个 JSON fixture 对应计划 M0-c 十个场景。当前提供基线观测测试，以及已兑现的目标契约
+MEM-08/M1-b、MEM-06/M3、MEM-07/M3、MEM-01/M4、MEM-04/M4；其余 TODO 列出后续要接入的
+生产边界，不用 fake lifecycle 伪造成功。
 
 MEM-04 的会话隔离现在另有 `memory-binding-epoch.test.ts` 使用真实 RuntimeHost、
 Registry 和嵌入式 Runtime（仅替换模型网关）验证 A→B→A 的新会话及模型请求隔离。
@@ -51,7 +50,7 @@ Registry 和嵌入式 Runtime（仅替换模型网关）验证 A→B→A 的新�
 - M3（已接入）：MEM-06 的发送事件来源校验、MEM-07 的确认人权限和 robot broker 意图锚点已是必须通过的断言，
   fixture 里的 `pending` 说明保持不变（它描述的是 `8a6322a` 基线）。M3 给 05、06、08 的 Dream 输出加了
   宿主句柄 `source_handles`，06 另加两条只引用发送事件的条目；时间线和消息未变，哈希见 M0-d 协议附录 A；
-- M4：群档案和冻结注入；
+- M4（已接入）：MEM-01 的跨天跨成员群档案、MEM-04 的注入不出 installation 已是必须通过的断言；01 的种子加了 `use: profile`，哈希见 M0-d 协议附录 A。harness 现在按宿主实际提交的指令分段（记忆段在提交时由冻结清单渲染），`MEMORY_RETRIEVAL` 计入检索段；
 - M5：冻结后的频率阈值及反馈关联。
 
 fixture 内容变更后必须重跑基线，不能把不同 fixture 的观测值混成改进证据。

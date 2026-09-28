@@ -268,8 +268,59 @@ function rebuildDynamicCandidates(db: Database, now: number): MemoryMigrationAud
   return audit;
 }
 
+/**
+ * Group memory M4 (plan 2.10.2 "注入快照"): frozen injection rows (IDs,
+ * revisions and digests only, never text), the batches that allocate
+ * admission_seq, and tool reads (M6 writes them; M4 reads them in the
+ * session reuse check).
+ */
+const MEMORY_INJECTION_TABLES = `
+  CREATE TABLE IF NOT EXISTS memory_injection_batches(
+    inbox_id TEXT NOT NULL,
+    admission_seq INTEGER NOT NULL,
+    runtime_session_id TEXT NOT NULL,
+    source_forget_epoch INTEGER,
+    profile_truncated INTEGER NOT NULL DEFAULT 0,
+    frozen_at INTEGER NOT NULL,
+    PRIMARY KEY(inbox_id, admission_seq)
+  );
+  CREATE TABLE IF NOT EXISTS memory_injections(
+    inbox_id TEXT NOT NULL,
+    admission_seq INTEGER NOT NULL,
+    candidate_id TEXT NOT NULL,
+    candidate_revision INTEGER NOT NULL,
+    content_digest TEXT NOT NULL,
+    channel TEXT NOT NULL CHECK(channel IN ('profile','retrieval')),
+    ordinal INTEGER NOT NULL,
+    runtime_session_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('frozen','submitted','dropped_before_submit')),
+    drop_reason TEXT CHECK(drop_reason IS NULL OR drop_reason IN
+      ('edited','retired','superseded','forgotten','expired','forget_epoch_changed','rebound','not_active')),
+    frozen_at INTEGER NOT NULL,
+    runtime_run_id TEXT,
+    bound_at INTEGER,
+    PRIMARY KEY(inbox_id, admission_seq, candidate_id, channel)
+  );
+  CREATE INDEX IF NOT EXISTS idx_memory_injections_session ON memory_injections(runtime_session_id, state);
+  CREATE INDEX IF NOT EXISTS idx_memory_injections_candidate ON memory_injections(candidate_id, state);
+  CREATE TABLE IF NOT EXISTS memory_tool_reads(
+    client_request_id TEXT NOT NULL,
+    tool_call_id TEXT NOT NULL,
+    runtime_session_id TEXT NOT NULL,
+    candidate_id TEXT NOT NULL,
+    candidate_revision INTEGER NOT NULL,
+    content_digest TEXT NOT NULL,
+    read_at INTEGER NOT NULL,
+    PRIMARY KEY(client_request_id, tool_call_id, candidate_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_memory_tool_reads_session ON memory_tool_reads(runtime_session_id);
+`;
+
 export function ensureMemorySchema(db: Database, now: number): void {
   db.exec(MEMORY_TABLES);
+  db.exec(MEMORY_INJECTION_TABLES);
+  // M4: diagnostics only (plan "knowledge_queries 增加 inbox_id").
+  if (tableExists(db, "knowledge_queries")) addColumn(db, "knowledge_queries", "inbox_id", "TEXT");
   if (!tableExists(db, "dynamic_candidates")) db.exec(DYNAMIC_CANDIDATES_V21);
   rebuildDynamicCandidates(db, now);
   // Messages: actor kind, source epoch (L5/L6) and host prompt references (C5).

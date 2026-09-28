@@ -10,7 +10,7 @@ when `--notes` is omitted.
 - DingTalk group robots are announcement delivery targets. Register them with `voxloom robot add`, bind them to Agents, and send operator announcements to them. Webhook credentials stay in the 0600 credential store.
 - Agents with a bound robot can push to it when a member asks, through the `robot_push` tool. The requester confirms with `确认推送 CODE` unless their own message named the robot or asked for a push. Sends are rate-limited per robot, and DingTalk bans and rejections are handled. Requires `@aerie/agent-core` 0.1.7.
 - Host Skill management and robot pushes are granted only to runs a person triggered. Dream, observer, team and routine runs no longer receive them.
-- Registry schema 48 and workspace schema 21 (group memory M1, M2 and M3 below). Stop every instance and back up before upgrading; older binaries refuse the migrated registry. Never roll back from a backup after a forget: it would restore forgotten text.
+- Registry schema 49 and workspace schema 22 (group memory M1–M4 below). Stop every instance and back up before upgrading; older binaries refuse the migrated registry. Never roll back from a backup after a forget: it would restore forgotten text.
 - Robot push hardening:
   - A robot name or alias that could match more than one robot is refused. Names must be unique across robots, and an exact robot id always wins.
   - A push-verb request goes out without confirmation only when the Agent has a single robot.
@@ -43,6 +43,11 @@ when `--notes` is omitted.
   - Behavior change: Dream sees messages with host numbers and must cite them. Entries without valid numbers, with member scope or preference in a group, or resting only on sent events and assistant replies are dropped and audited. Sent events now appear in the Dream transcript as `[发送事件]`. Dream output prepared by an older binary is dropped at commit.
   - `确认沉淀 CODE` from a steward, or `voxloom knowledge candidate promote`, promotes an observation or `legacy_auto` row. `knowledge candidate confirm --use profile|retrieval`.
   - Dream stays off by default.
+- Group memory use contract (M4).
+  - Behavior change: every ordinary conversation run gets `MEMORY_PROFILE` (the group's profile entries, up to 2,000 characters, stewards' first, plus the sender's own setting), and questions get a separate `MEMORY_RETRIEVAL` section with unconfirmed observations marked and ranked lower. Group entries no longer appear in the static knowledge section.
+  - The entries of each run are frozen with its admission and checked again just before submission; an entry changed or withdrawn in between is left out. Retries reuse the frozen list; crash recovery binds only what was actually submitted.
+  - Behavior change: a foreground Runtime session is reused only while the entries it was given are unchanged. On upgrade every existing foreground session is invalidated once (conversation continuity breaks once); `voxloom doctor` reports if that step has not completed.
+  - Memory never authorizes tools: `robot_push` still anchors only on the requester's own message.
 - Runtime memory isolation (M1R). Requires `@aerie/agent-core` 0.1.8; startup refuses a Runtime that does not acknowledge the isolation options.
   - VoxLoom runs no longer see Runtime-native `memory.*` tools and no longer receive Experience lessons or failed-tool guidance. They write no Experience run or hit records.
   - `voxloom doctor --json` reports existing Runtime-native memory rows as `runtimeNativeMemory` counts. It never shows content and never deletes anything; see `docs/operators/dingtalk.md` for manual cleanup.

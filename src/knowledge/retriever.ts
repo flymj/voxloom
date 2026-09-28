@@ -11,7 +11,12 @@ export interface KnowledgeRetrieverOptions {
   maxPerDocument?: number;
   evidenceCharacters?: number;
   now?: () => number;
+  /** M4: the static knowledge section and the group-memory section search separately. */
+  sources?: "all" | "static" | "dynamic";
 }
+
+/** Plan "注入契约": observation and legacy_auto entries rank below confirmed ones. */
+export const UNCONFIRMED_MEMORY_WEIGHT = 0.5;
 
 export interface KnowledgeHit {
   citation: string;
@@ -49,6 +54,7 @@ export class KnowledgeRetriever {
   readonly #maxPerDocument: number;
   readonly #evidenceCharacters: number;
   readonly #now: () => number;
+  readonly #sources: "all" | "static" | "dynamic";
 
   constructor(store: WorkspaceStore, options: KnowledgeRetrieverOptions = {}) {
     this.#store = store;
@@ -62,9 +68,14 @@ export class KnowledgeRetriever {
       "evidenceCharacters",
     );
     this.#now = options.now ?? Date.now;
+    this.#sources = options.sources ?? "all";
   }
 
-  search(query: string): KnowledgeSearchResult {
+  /**
+   * `trace: false` skips the knowledge_queries row: the group-memory search
+   * of a foreground run is recorded precisely by memory_injections instead.
+   */
+  search(query: string, context: { inboxId?: string; trace?: boolean } = {}): KnowledgeSearchResult {
     const normalized = query.normalize("NFKC").trim();
     if (normalized === "" || normalized.length > 64_000) {
       throw new Error("knowledge query is invalid");
@@ -76,9 +87,12 @@ export class KnowledgeRetriever {
     const documentCount = Math.max(1, this.#store.activeStaticDocumentCount(now));
     const grouped = new Map<string, ScoredCandidate>();
     for (const row of this.#store.queryStaticCandidates(terms, now)) {
+      const dynamic = row.segmentSet === "dynamic";
+      if ((this.#sources === "static" && dynamic) || (this.#sources === "dynamic" && !dynamic)) continue;
       const key = `${row.bundleId}\0${row.segmentId}`;
       const current = grouped.get(key) ?? { candidate: row, score: 0 };
-      current.score += Math.log((documentCount + 1) / (row.documentFrequency + 1)) + 1;
+      const weight = dynamic && (row.memoryTier === "observation" || row.memoryTier === "legacy_auto") ? UNCONFIRMED_MEMORY_WEIGHT : 1;
+      current.score += (Math.log((documentCount + 1) / (row.documentFrequency + 1)) + 1) * weight;
       grouped.set(key, current);
     }
     const ranked = [...grouped.values()].sort(
@@ -116,6 +130,7 @@ export class KnowledgeRetriever {
       });
     }
     const queryId = crypto.randomUUID();
+    if (context.trace === false) return { queryId, hits };
     this.#store.recordKnowledgeQuery({
       queryId,
       queryDigest: createHash("sha256").update(normalized).digest("hex"),
@@ -129,6 +144,7 @@ export class KnowledgeRetriever {
         })),
       ),
       createdAt: now,
+      inboxId: context.inboxId ?? null,
     });
     return { queryId, hits };
   }

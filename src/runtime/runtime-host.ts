@@ -65,6 +65,7 @@ import {
   type KnowledgeObservation,
 } from "../knowledge/conversation-observer.ts";
 import { Registry, type RuntimeSessionRecord } from "../storage/registry.ts";
+import { resolveMemorySlot, type ForegroundMemoryPort } from "../knowledge/memory-profile.ts";
 import {
   ASSISTANT_PACK_DIR,
   materializeRuntimePack,
@@ -197,8 +198,23 @@ export interface GenericRunInput {
    * ForgetEpochChangedError before submission and the caller reassembles.
    */
   forgetEpoch?: { expected: number; current: () => number };
-  /** G1 (b) pre-M4 reuse check for an existing foreground session. */
-  sessionGuard?: (session: { createdAt: number; createdForgetEpoch: number | null }) => { reusable: boolean; reason: string };
+  /** G1 (b) reuse check for an existing foreground session (conservative before the M4 marker, precise after). */
+  sessionGuard?: (session: ForegroundSessionFacts) => { reusable: boolean; reason: string };
+  /**
+   * M4 injection snapshot (plan "注入快照在提交之前冻结，受理之后再绑定 run").
+   * The instructions carry MEMORY_SECTIONS_SLOT; the host freezes the
+   * selection with the admission, rechecks it after a lookup miss, writes
+   * the submit manifest, renders the sections, submits and binds.
+   */
+  memory?: ForegroundMemoryPort;
+}
+
+/** What the reuse check sees of an existing foreground session. */
+export interface ForegroundSessionFacts {
+  runtimeSessionId: string;
+  createdAt: number;
+  createdForgetEpoch: number | null;
+  trackingMode: "legacy" | "precise";
 }
 
 /** Input was assembled under an older forget epoch; reassemble (L4). */
@@ -589,6 +605,9 @@ export class RuntimeHost implements CodingRuntimePort {
   onSelectSession?: ((correlationId: string) => void) | undefined;
   onAfterFreeze?: ((correlationId: string) => void) | undefined;
   onBeforeSubmit?: ((correlationId: string) => void) | undefined;
+  /** M4 test seams: after the submit manifest is written; after acceptance, before binding. */
+  onAfterManifest?: ((correlationId: string) => void) | undefined;
+  onBeforeBind?: ((correlationId: string) => void) | undefined;
 
   private constructor(
     handle: inProcess.InProcessRuntimeHandle,
@@ -783,7 +802,7 @@ export class RuntimeHost implements CodingRuntimePort {
   }
 
   /** Query the immutable submission identity before dispatcher resolves a live Agent. */
-  async prepareForegroundReplay(inboxId: string, currentForgetEpoch?: number) {
+  async prepareForegroundReplay(inboxId: string, currentForgetEpoch?: number, memory?: ForegroundMemoryPort) {
     if (!(this.#sessionStore instanceof Registry)) return null;
     const registry = this.#sessionStore;
     const frozen = registry.getInboxRunAdmission(inboxId);
@@ -811,7 +830,11 @@ export class RuntimeHost implements CodingRuntimePort {
     if (lookup.status === 200) {
       const result = record(lookup.payload.result, "lookup_submission result");
       this.#assertHostSkillIdentity(record(result.run, "lookup run"), { agentId: frozen.agentId } as GenericRunInput);
-      registry.acceptInboxRunAdmission(inboxId, frozen.clientRequestId, this.#runIdFromResult(result));
+      const runId = this.#runIdFromResult(result);
+      registry.acceptInboxRunAdmission(inboxId, frozen.clientRequestId, runId);
+      // M4 step 2: a lookup hit binds exactly the manifest's rows; a legacy
+      // admission has no rows or manifest and none are invented.
+      this.#bindManifest(registry, inboxId, runId, memory);
       return registry.getInboxRunAdmission(inboxId);
     }
     if (record(lookup.payload.error ?? {}, "lookup error").code !== "not_found") throw rpcError(lookup, "runtime.coding.lookup_submission");
@@ -826,17 +849,34 @@ export class RuntimeHost implements CodingRuntimePort {
       }
     }
     if (frozen.acceptedRunId !== null) throw runtimeContractError("Accepted admission disappeared from Runtime; refusing resubmit");
+    // M4 upgrade step 4: a `legacy` admission Runtime never accepted is
+    // deleted and refrozen as `m4` in a new precise session (legacy branch
+    // first, before the "manifest missing" rule).
+    if (frozen.admissionFormat === "legacy") {
+      registry.discardUnacceptedAdmission(inboxId, frozen.clientRequestId);
+      return null;
+    }
     if (registry.getForegroundBindingEpoch(frozen.sessionScopeId) !== frozen.bindingEpoch) {
+      if (frozen.admissionSeq !== null) memory?.dropBatch(inboxId, frozen.admissionSeq, "rebound");
       registry.discardUnacceptedAdmission(inboxId, frozen.clientRequestId);
       return null;
     }
     // M1-e forget branch (M2): never accepted, and a forget happened since the
     // freeze. Drop it and let the caller reassemble under the current epoch.
     if (currentForgetEpoch !== undefined && frozen.sourceForgetEpoch !== null && frozen.sourceForgetEpoch !== currentForgetEpoch) {
+      if (frozen.admissionSeq !== null) memory?.dropBatch(inboxId, frozen.admissionSeq, "forget_epoch_changed");
       registry.discardUnacceptedAdmission(inboxId, frozen.clientRequestId);
       return null;
     }
     return frozen;
+  }
+
+  /** Binds the manifest's still-frozen rows to the accepted run (idempotent). */
+  #bindManifest(registry: Registry, inboxId: string, runId: string, memory: ForegroundMemoryPort | undefined): void {
+    const admission = registry.getInboxRunAdmission(inboxId);
+    if (memory === undefined || admission === null || admission.admissionFormat !== "m4" || admission.submitManifest === null) return;
+    this.onBeforeBind?.(inboxId);
+    memory.bind(inboxId, admission.submitManifest.admission_seq, admission.submitManifest.candidate_ids, runId);
   }
 
   async run(
@@ -847,7 +887,8 @@ export class RuntimeHost implements CodingRuntimePort {
     if (input.chatIsolation === true) return await this.#runIsolatedChat(input, options);
     const registry = this.#sessionStore instanceof Registry ? this.#sessionStore : null;
     const foregroundEpoch = FOREGROUND_SCOPE.test(input.sessionScopeId) ? input.forgetEpoch : undefined;
-    let frozen = await this.prepareForegroundReplay(input.correlationId, foregroundEpoch?.current());
+    const memory = registry !== null && FOREGROUND_SCOPE.test(input.sessionScopeId) ? input.memory : undefined;
+    let frozen = await this.prepareForegroundReplay(input.correlationId, foregroundEpoch?.current(), memory);
     if (frozen !== null && frozen.acceptedRunId === null &&
         (frozen.agentId !== input.agentId || frozen.agentRevision !== input.instructionRevision)) {
       throw runtimeContractError("Replay must rebuild input from the frozen Agent revision");
@@ -862,22 +903,47 @@ export class RuntimeHost implements CodingRuntimePort {
     let clientRequestId = frozen?.clientRequestId ?? `voxloom:${input.correlationId}${epoch !== null && epoch > 1 ? `:epoch:${epoch}` : ""}`;
     if (frozen === null && registry !== null && epoch !== null && input.agentId !== undefined) {
       const installationId = /^([^:]+):foreground(?::|$)/u.exec(input.sessionScopeId)![1]!;
+      // M4 mode C step 1: workspace freeze rows first, then the registry
+      // admission that references their admission_seq.
+      const admissionSeq = memory?.freeze({ inboxId: input.correlationId, runtimeSessionId: session.runtimeSessionId,
+        sourceForgetEpoch: foregroundEpoch?.expected ?? null }) ?? null;
       frozen = registry.freezeInboxRunAdmission({ inboxId: input.correlationId, installationId, bindingEpoch: epoch,
         agentId: input.agentId, agentRevision: input.instructionRevision, sessionScopeId: input.sessionScopeId,
         runtimeSessionId: session.runtimeSessionId, clientRequestId, allowQuestionReply: input.allowQuestionReply === true,
-        sourceForgetEpoch: foregroundEpoch?.expected ?? null });
+        sourceForgetEpoch: foregroundEpoch?.expected ?? null, admissionSeq });
       // L4 step 3: the last epoch check happens after the freeze is written.
       if (foregroundEpoch !== undefined) {
         this.onAfterFreeze?.(input.correlationId);
         if (foregroundEpoch.current() !== foregroundEpoch.expected) {
+          if (admissionSeq !== null) memory?.dropBatch(input.correlationId, admissionSeq, "forget_epoch_changed");
           registry.discardUnacceptedAdmission(input.correlationId, clientRequestId);
           throw new ForgetEpochChangedError("after_freeze");
         }
       }
       this.onBeforeSubmit?.(input.correlationId);
     }
-    const runtimeRunId = frozen?.acceptedRunId ?? await this.#lookupOrSubmit(session.runtimeSessionId, clientRequestId, input);
-    if (frozen !== null) registry!.acceptInboxRunAdmission(input.correlationId, clientRequestId, runtimeRunId);
+    const admitted = frozen;
+    // M4 steps 3–4, run only after lookup_submission missed: recheck the
+    // frozen rows, persist the manifest, then render what is submitted.
+    const prepareSubmission = (): GenericRunInput => {
+      if (memory === undefined || admitted === null || admitted.admissionFormat !== "m4" || admitted.admissionSeq === null) {
+        return { ...input, instructions: resolveMemorySlot(input.instructions, []) };
+      }
+      if (foregroundEpoch !== undefined && admitted.sourceForgetEpoch !== null && foregroundEpoch.current() !== admitted.sourceForgetEpoch) {
+        memory.dropBatch(input.correlationId, admitted.admissionSeq, "forget_epoch_changed");
+        registry!.discardUnacceptedAdmission(input.correlationId, admitted.clientRequestId);
+        throw new ForgetEpochChangedError("replay");
+      }
+      const checked = memory.recheck(input.correlationId, admitted.admissionSeq);
+      registry!.writeSubmitManifest(input.correlationId, admitted.clientRequestId, { admission_seq: admitted.admissionSeq, candidate_ids: checked.candidateIds });
+      this.onAfterManifest?.(input.correlationId);
+      return { ...input, instructions: resolveMemorySlot(input.instructions, checked.sections) };
+    };
+    const runtimeRunId = frozen?.acceptedRunId ?? await this.#lookupOrSubmit(session.runtimeSessionId, clientRequestId, input, prepareSubmission);
+    if (frozen !== null) {
+      registry!.acceptInboxRunAdmission(input.correlationId, clientRequestId, runtimeRunId);
+      this.#bindManifest(registry!, input.correlationId, runtimeRunId, memory);
+    }
     await options.onStarted?.({
       runtimeSessionId: session.runtimeSessionId,
       runtimeRunId,
@@ -1057,7 +1123,7 @@ export class RuntimeHost implements CodingRuntimePort {
             requestId: runtimeRunId,
             modelId: input.modelId,
             thinkingEffort: input.thinkingEffort ?? null,
-            systemPrompt: input.instructions.join("\n\n"),
+            systemPrompt: resolveMemorySlot(input.instructions, []).join("\n\n"),
             message: input.message,
             ...(input.attachments === undefined ? {} : { attachments: input.attachments }),
           });
@@ -1435,7 +1501,8 @@ export class RuntimeHost implements CodingRuntimePort {
         if (created > forgetEpoch.expected) throw new ForgetEpochChangedError("select_session");
         const guard = created < forgetEpoch.expected
           ? { reusable: false, reason: "forget_epoch" }
-          : input.sessionGuard?.({ createdAt: existing.createdAt, createdForgetEpoch: existing.createdForgetEpoch ?? null }) ?? { reusable: true, reason: "" };
+          : input.sessionGuard?.({ runtimeSessionId: existing.runtimeSessionId, createdAt: existing.createdAt,
+            createdForgetEpoch: existing.createdForgetEpoch ?? null, trackingMode: existing.trackingMode ?? "legacy" }) ?? { reusable: true, reason: "" };
         if (!guard.reusable) {
           this.#sessionStore.invalidateRuntimeSession?.(input.sessionScopeId, Date.now());
           existing = this.#sessionStore.getRuntimeSession(input.sessionScopeId);
@@ -1540,6 +1607,8 @@ export class RuntimeHost implements CodingRuntimePort {
     const recordToPersist: RuntimeSessionRecord = {
       boundEpoch,
       invalidatedAt: null,
+      // M4: every session this code creates or replaces is tracked precisely.
+      trackingMode: "precise",
       ...(forgetEpoch === undefined ? {} : { createdForgetEpoch: forgetEpoch.expected }),
       sessionScopeId: input.sessionScopeId,
       createdInstructionRevision: input.instructionRevision,
@@ -1562,8 +1631,10 @@ export class RuntimeHost implements CodingRuntimePort {
   async #lookupOrSubmit(
     runtimeSessionId: string,
     clientRequestId: string,
-    input: GenericRunInput,
+    original: GenericRunInput,
+    prepare?: () => GenericRunInput,
   ): Promise<string> {
+    let input = original;
     const lookup = await this.#dispatch("runtime.coding.lookup_submission", {
       session_id: runtimeSessionId,
       client_request_id: clientRequestId,
@@ -1639,6 +1710,8 @@ export class RuntimeHost implements CodingRuntimePort {
       return requiredText(question.run_id, "question run_id");
     }
 
+    // Lookup missed and no question takes the reply: this is a submission.
+    input = prepare?.() ?? { ...input, instructions: resolveMemorySlot(input.instructions, []) };
     await this.#assertThinkingEffortSupported(input.modelId, input.thinkingEffort);
     await this.#assertImageInputSupported(input.modelId, input.attachments);
 

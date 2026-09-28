@@ -28,6 +28,7 @@ import type {
   UnifiedIntakeInput,
 } from "../../src/intake/intake-model.ts";
 import type { KnowledgeObservation } from "../../src/knowledge/conversation-observer.ts";
+import { resolveMemorySlot } from "../../src/knowledge/memory-profile.ts";
 import type {
   CodingTaskExecutionOutcome,
   CodingTaskExecutor,
@@ -69,6 +70,8 @@ export class FakeRuntime {
   readonly cursors: number[] = [];
   readonly submittedCorrelations = new Set<string>();
   readonly runGates = new Map<string, Promise<void>>();
+  /** M4 emulation: admission_seq frozen per inbox. */
+  readonly memorySeq = new Map<string, number>();
   runError: Error = new Error("fixture Runtime failure");
   imageInputSupported = true;
   /**
@@ -199,7 +202,25 @@ export class FakeRuntime {
         input.forgetEpoch.current() !== input.forgetEpoch.expected) {
       throw new ForgetEpochChangedError("select_session");
     }
-    this.calls.push(input);
+    // M4: emulate RuntimeHost's injection snapshot (freeze once per inbox,
+    // recheck before each "submission", bind after acceptance) so recorded
+    // calls carry the same rendered memory sections the real host submits.
+    let bind: (() => void) | null = null;
+    let resolved: GenericRunInput = { ...input, instructions: resolveMemorySlot(input.instructions, []) };
+    if (foreground !== null && input.memory !== undefined) {
+      const memory = input.memory;
+      let seq = this.memorySeq.get(input.correlationId);
+      if (seq === undefined) {
+        seq = memory.freeze({ inboxId: input.correlationId, runtimeSessionId: `session:${input.sessionScopeId}`,
+          sourceForgetEpoch: input.forgetEpoch?.expected ?? null });
+        this.memorySeq.set(input.correlationId, seq);
+      }
+      const admissionSeq = seq;
+      const checked = memory.recheck(input.correlationId, admissionSeq);
+      resolved = { ...input, instructions: resolveMemorySlot(input.instructions, checked.sections) };
+      bind = () => memory.bind(input.correlationId, admissionSeq, checked.candidateIds, `run:${input.correlationId}`);
+    }
+    this.calls.push(resolved);
     this.cursors.push(options.afterSequence ?? 0);
     this.submittedCorrelations.add(input.correlationId);
     if (this.failuresRemaining > 0) {
@@ -207,6 +228,7 @@ export class FakeRuntime {
       throw this.runError;
     }
     this.beforeAccept?.(input);
+    bind?.();
     if (foreground !== null && input.forgetEpoch !== undefined && this.registry !== null &&
         this.registry.getRunLineage(`run:${input.correlationId}`) === null) {
       this.registry.appendRunLineage({
