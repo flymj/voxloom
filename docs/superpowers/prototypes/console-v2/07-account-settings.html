@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<title>VoxLoom · 账号设置 / 设计样例 07</title>
+<style>
+:root{--canvas:#f3f6f8;--surface:#fff;--ink:#223140;--muted:#657788;--line:#d9e2e8;--accent:#166f75;--tint:#eaf3f3;--good:#23754b;--warn:#98601b;--danger:#ac4147;--sans:"Helvetica Neue","PingFang SC","Microsoft YaHei",Arial,sans-serif;--display:"Optima","Avenir Next","PingFang SC",sans-serif;--mono:"SFMono-Regular",Consolas,"Liberation Mono",monospace;--rail:176px}
+*{box-sizing:border-box}body{margin:0;color:var(--ink);background:var(--canvas);font:13px/1.5 var(--sans)}button,input,select{font:inherit;color:inherit}button{border:0;background:none;cursor:pointer}button:disabled{opacity:.45;cursor:default}a{color:var(--accent);text-decoration:none}button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid var(--accent);outline-offset:3px}svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;display:block;flex-shrink:0}[hidden]{display:none!important}.muted{color:var(--muted)}.mono{font:10px/1.6 var(--mono);overflow-wrap:anywhere}.app{display:grid;grid-template-columns:var(--rail) minmax(0,1fr);min-height:100vh}.sidebar{position:sticky;top:0;height:100vh;padding:22px 12px 14px;background:#edf1f4;border-right:1px solid var(--line);display:flex;flex-direction:column}.brand{display:flex;align-items:center;gap:9px;padding:0 9px 27px;font:600 23px/1 var(--display);letter-spacing:-.8px}.brand-symbol{width:24px;height:25px;display:flex;gap:3px;align-items:center}.brand-symbol i{width:5px;height:22px;background:var(--accent);border-radius:1px}.brand-symbol i:nth-child(2){height:13px;transform:skewY(-28deg)}.workspace-label{padding:0 10px 9px;font-size:10px;letter-spacing:.12em;color:var(--muted)}.primary-nav{display:flex;flex-direction:column;gap:3px}.primary-nav a{display:flex;align-items:center;gap:10px;padding:10px;border-radius:5px;font-size:12px;font-weight:500;color:#526574}.primary-nav a:hover{background:#e4ebef}.primary-nav a.active{color:var(--accent);background:white;font-weight:650;box-shadow:0 1px 3px #22314009}.nav-count{font:9px var(--mono);margin-left:auto;color:var(--muted)}.primary-nav hr{width:calc(100% - 20px);border:0;border-top:1px solid var(--line);margin:16px 10px}.nav-section{padding:0 10px 6px;font-size:10px;color:var(--muted)}.sidebar-foot{margin-top:auto;padding:22px 10px 0;color:var(--muted);font-size:10px;line-height:1.8}.sidebar-foot strong{display:block;color:var(--ink);font-size:11px;font-weight:500}.dot{width:6px;height:6px;border-radius:50%;background:var(--accent);display:inline-block;margin-right:5px}.shell{min-width:0}.topbar{height:54px;display:flex;justify-content:space-between;align-items:center;gap:12px;padding:0 24px;border-bottom:1px solid var(--line);background:white}.breadcrumbs{display:flex;align-items:center;gap:10px;font-size:11px;color:var(--muted)}.breadcrumbs b{font-weight:550;color:var(--ink)}.slash{color:#a0acb5}.top-actions{display:flex;align-items:center;gap:9px;font-size:10px;color:var(--muted)}.avatar{width:27px;height:27px;display:grid;place-items:center;border-radius:50%;background:#e0e8ed;color:var(--ink);font-size:10px;flex-shrink:0}.mobile-menu{display:none;font-size:17px;padding:2px 7px;color:var(--muted)}.page{padding:20px 24px;max-width:1760px;margin:auto}.page-head{display:flex;justify-content:space-between;align-items:center;gap:16px;margin-bottom:18px;min-height:52px}.page-head h1{font-size:21px;line-height:1.4;font-weight:620;letter-spacing:-.5px;margin:0}.page-head p{font-size:11px;color:var(--muted);margin:4px 0 0}.buttons{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.button{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:32px;padding:6px 11px;border:1px solid var(--line);border-radius:5px;background:white;font-size:11px;font-weight:550;white-space:nowrap}.button:hover:not(:disabled){background:#f7fafb;border-color:#b9c8d2}.button.primary{background:var(--accent);border-color:var(--accent);color:white}.button.primary:hover:not(:disabled){background:#125e63}.button.danger{color:var(--danger);border-color:#dfc1c5}.button.text{border:0;background:none;padding:2px 0;min-height:24px;color:var(--accent)}.button.small{font-size:10px;min-height:27px;padding:4px 8px}.button svg{width:13px;height:13px}.save-state{font-size:10px;color:var(--muted);margin-right:3px}.save-state.dirty{color:var(--warn)}.identity-strip{display:flex;align-items:center;gap:12px;padding:12px 15px;border:1px solid var(--line);background:white;border-radius:6px;margin-bottom:20px}.identity-strip .avatar{width:35px;height:35px;border-radius:6px;background:var(--tint);color:var(--accent);font-size:12px}.identity-copy{flex:1;min-width:0}.identity-copy strong{display:block;font-size:12px;font-weight:600}.identity-copy p{font-size:10px;color:var(--muted);margin:3px 0 0}.demo-selector{display:flex;align-items:center;gap:9px;flex-shrink:0;font-size:10px;color:var(--muted)}.demo-selector select{font-size:11px;padding:6px 28px 6px 9px;border:1px solid var(--line);border-radius:4px;background:#fafcfd;max-width:100%}.tag{display:inline-block;padding:2px 6px;border-radius:3px;background:#e9eef2;font-size:9px;color:var(--muted);font-weight:400;vertical-align:middle;margin-left:6px}.tag.teal{background:var(--tint);color:var(--accent)}.tag.plan{background:#f5eedf;color:#866331}.layout{display:grid;grid-template-columns:142px minmax(0,1fr) 214px;gap:22px;align-items:start}.local-nav{position:sticky;top:18px;padding-top:5px}.local-nav-label{padding:0 9px 9px;font-size:10px;color:var(--muted);letter-spacing:.04em}.local-nav button{display:flex;align-items:center;gap:8px;width:100%;padding:10px 9px;border-radius:5px;text-align:left;font-size:11px;color:var(--muted);margin-bottom:3px;white-space:nowrap}.local-nav button svg{width:15px;height:15px}.local-nav button:hover{background:#e8eef1}.local-nav button.active{color:var(--accent);background:#e3efef;font-weight:650}.local-nav hr{border:0;border-top:1px solid var(--line);margin:17px 9px}.local-nav p{padding:0 9px;font-size:10px;line-height:1.9;color:var(--muted)}.content{min-width:0}.panel{border:1px solid var(--line);border-radius:6px;background:white;overflow:hidden;min-width:0}.panel+.panel{margin-top:16px}.panel-head{padding:18px 21px 15px;border-bottom:1px solid var(--line);display:flex;align-items:start;justify-content:space-between;gap:12px}.panel-head h2{font-size:15px;font-weight:600;margin:0;letter-spacing:-.2px}.panel-head p{font-size:10px;line-height:1.8;color:var(--muted);margin:5px 0 0}.panel-body{padding:19px 21px 22px}.panel-foot{padding:11px 21px;border-top:1px solid var(--line);background:#fafcfd;color:var(--muted);font-size:10px;display:flex;justify-content:space-between;gap:12px;line-height:1.7}.state{display:inline-flex;align-items:center;gap:5px;font-size:10px;white-space:nowrap;color:var(--good)}.state:before{content:"";width:5px;height:5px;border-radius:50%;background:currentColor}.state.off{color:var(--muted)}.state.warn{color:var(--warn)}.session-card{display:flex;align-items:center;gap:11px;padding:13px;border:1px solid var(--line);border-radius:5px;background:#f9fbfc}.session-card .square{width:33px;height:33px;border:1px solid #d4e3e6;background:var(--tint);color:var(--accent);border-radius:5px;display:grid;place-items:center;flex-shrink:0}.session-copy{flex:1;min-width:0}.session-copy strong{font-size:11px;display:block;font-weight:550}.session-copy p{font-size:10px;color:var(--muted);margin:4px 0 0}.subheading{font-size:11px;font-weight:600;margin:0 0 12px}.rule{border:0;border-top:1px solid var(--line);margin:21px 0}.field{margin-bottom:18px;min-width:0}.field:last-child{margin-bottom:0}.field>label{font-size:11px;font-weight:550;display:block;margin-bottom:6px}.field input:not([type=checkbox]),.field select{display:block;width:100%;min-height:35px;padding:8px 10px;border:1px solid var(--line);border-radius:4px;background:white;font-size:12px}.field input:disabled,.field select:disabled{background:#f3f6f8;color:var(--muted)}.field input[readonly]{background:#fafcfd;color:#526574}.field input[type=checkbox],input[type=checkbox]{width:14px;height:14px;min-height:14px;padding:0;margin:3px 0 0;flex:0 0 14px;accent-color:var(--accent)}.field-hint{margin:6px 0 0;color:var(--muted);font-size:10px;line-height:1.8}.check-row{display:flex;align-items:start;gap:9px;cursor:pointer}.check-row strong{display:block;font-size:11px;font-weight:550}.check-row small{display:block;font-size:10px;color:var(--muted);line-height:1.8;margin-top:4px}.two-col{display:grid;grid-template-columns:1fr 1fr;gap:17px}.note{background:#f5f8fa;border:1px solid var(--line);border-radius:5px;padding:10px 12px;font-size:10px;color:var(--muted);line-height:1.85;margin-top:16px}.note strong{color:var(--ink);font-weight:550}.note.warn{background:#fcf8f1;border-color:#e8dac3;color:#856335}.note.good{background:#f3f9f7;border-color:#d4e5df;color:#456e62}.row{display:flex;align-items:center;justify-content:space-between;gap:14px}.row strong{font-size:11px;font-weight:550;display:block}.row p{font-size:10px;line-height:1.8;color:var(--muted);margin:4px 0 0}.context{position:sticky;top:24px;padding:4px 0}.context h3{font-size:11px;font-weight:600;margin:0 0 13px}.context p{font-size:10px;color:var(--muted);line-height:1.85;margin:8px 0}.context hr{border:0;border-top:1px solid var(--line);margin:20px 0}.lifecycle{padding:0 0 2px 12px;border-left:2px solid #b9cdd7;margin:13px 0 18px}.lifecycle.external{border-left-color:#8ab8b7}.lifecycle>div{display:flex;justify-content:space-between;gap:8px;align-items:center}.lifecycle b{font-size:10px;font-weight:550}.lifecycle small{font:9px var(--mono);color:var(--muted)}.lifecycle p{font-size:10px;margin:5px 0 0}.key-value{margin:0}.key-value>div{display:grid;grid-template-columns:85px minmax(0,1fr);gap:12px;padding:7px 0;font-size:11px}.key-value dt{color:var(--muted)}.key-value dd{margin:0;overflow-wrap:anywhere}.auth-summary{display:flex;align-items:start;gap:11px;margin-bottom:17px}.auth-mark{width:38px;height:38px;display:grid;place-items:center;background:var(--tint);border:1px solid #c9dedd;border-radius:6px;color:var(--accent);font:600 11px var(--mono);flex-shrink:0}.auth-summary strong{font-size:12px;font-weight:600;display:block;margin-bottom:5px}.auth-summary p{font-size:10px;color:var(--muted);margin:0}.auth-summary>.state{margin-left:auto}.device-box{border:1px solid #c3d9d9;background:#f6fafa;border-radius:5px;padding:16px}.device-box h3{font-size:12px;margin:0 0 6px;font-weight:600}.device-box p{font-size:10px;color:var(--muted);line-height:1.85;margin:5px 0 13px}.steps{display:flex;gap:10px;margin:17px 0}.step{flex:1;border-top:2px solid #d9e3e8;padding-top:7px;font-size:10px;color:var(--muted)}.step.done{border-color:#91b8b6;color:var(--accent)}.device-placeholder{display:flex;align-items:center;gap:12px;background:white;border:1px dashed #c8d6de;border-radius:4px;padding:13px;margin:12px 0}.device-placeholder .square{width:38px;height:38px;background:#eef3f5;border-radius:4px;display:grid;place-items:center;color:#82939f;flex-shrink:0}.device-placeholder strong{display:block;font-size:11px;font-weight:500}.device-placeholder p{margin:3px 0 0;font-size:10px}.scenario-controls{margin-top:14px;padding-top:12px;border-top:1px dashed var(--line);display:flex;align-items:center;gap:10px;flex-wrap:wrap}.scenario-controls>span{font-size:9px;color:var(--muted)}.provider-layout{display:grid;grid-template-columns:136px minmax(0,1fr);gap:17px}.provider-list button{display:block;width:100%;text-align:left;border:1px solid var(--line);border-radius:4px;padding:10px;margin-bottom:8px;font-size:11px;background:#fafcfd}.provider-list button.active{background:var(--tint);border-color:#afcccc;color:var(--accent)}.provider-list small{display:block;font-size:9px;color:var(--muted);margin-top:4px;overflow-wrap:anywhere}.provider-info{min-width:0}.provider-info .key-value>div{font-size:10px;grid-template-columns:64px 1fr}.provider-info .field{margin-top:13px}.table-scroll{overflow:auto}table{width:100%;border-collapse:collapse;text-align:left;font-size:11px}th{font-size:10px;font-weight:500;color:var(--muted);padding:10px 12px;background:#f8fafb;border-bottom:1px solid var(--line)}td{padding:13px 12px;border-bottom:1px solid #e8eef2}td small{display:block;color:var(--muted);font-size:9px;margin-top:4px}.management-table{min-width:415px}.preview-banner,.error-banner{font-size:11px;line-height:1.8;padding:10px 13px;border:1px solid #d3e0e5;background:#edf4f7;border-radius:5px;margin-bottom:14px;color:#526c7c}.error-banner{color:var(--danger);border-color:#ebcbd0;background:#fcf3f3}.preview-banner a{margin-left:8px}.page-foot{margin-top:17px;font-size:10px;color:var(--muted);display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}.reserved{font-size:10px;color:var(--muted);line-height:1.9;margin:10px 0 0}.login-placeholder{padding:6px 0 3px}.login-placeholder h3{font-size:14px;margin:0 0 7px;font-weight:550}.login-placeholder>p{font-size:11px;line-height:1.9;color:var(--muted);margin:0 0 20px}.login-placeholder .button{margin-top:16px}.skip-link{position:fixed;left:12px;top:-70px;background:white;z-index:200;padding:8px}.skip-link:focus{top:8px}.toast{position:fixed;left:50%;bottom:23px;transform:translateX(-50%);z-index:100;background:var(--ink);color:white;box-shadow:0 5px 20px #22314020;border-radius:6px;padding:11px 16px;font-size:12px;max-width:calc(100% - 24px)}dialog{width:min(485px,calc(100% - 28px));max-height:calc(100dvh - 36px);padding:0;border:1px solid var(--line);border-radius:8px;color:var(--ink);background:white;box-shadow:0 20px 70px #22314025}dialog::backdrop{background:#152b3e42}.dialog-content{padding:22px}.dialog-content h2{font-size:17px;margin:0 0 10px;font-weight:600}.dialog-content p{font-size:12px;color:var(--muted);line-height:1.85;margin:0}.dialog-actions{padding:13px 20px;display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;background:#fafcfd;border-top:1px solid var(--line)}
+.field>label.check-row{display:flex;font-weight:400}
+@media(min-width:1650px){.layout{grid-template-columns:155px minmax(0,1fr) 245px;gap:28px}.panel-head{padding:21px 25px 17px}.panel-body{padding:22px 25px 25px}}
+@media(max-width:1250px){:root{--rail:154px}.page{padding:18px}.layout{grid-template-columns:130px minmax(0,1fr);gap:17px}.context{position:static;grid-column:2;display:grid;grid-template-columns:1fr 1fr;gap:20px}.context hr{display:none}.context>section:last-child{display:none}.panel-head{padding:17px 18px}.panel-body{padding:18px}.demo-selector{gap:6px}.top-actions>span:first-child{display:none}}
+@media(max-width:900px){.app{grid-template-columns:1fr}.sidebar{display:none}.sidebar.mobile-open{display:flex;position:fixed;top:49px;left:0;height:calc(100dvh - 49px);width:210px;z-index:30;box-shadow:15px 0 40px #22314025}.mobile-menu{display:block}.topbar{height:49px;padding:0 16px}.page{padding:17px}.layout{grid-template-columns:126px minmax(0,1fr);gap:16px}.top-actions{font-size:10px}.context{gap:18px}}
+@media(max-width:620px){.page{padding:15px 11px}.topbar{padding:0 12px}.breadcrumbs{gap:7px;font-size:10px}.top-actions .account-name{display:none}.page-head{align-items:stretch;flex-direction:column;gap:12px;margin-bottom:14px}.page-head h1{font-size:20px}.page-head p{font-size:10px}.page-head>.buttons{justify-content:flex-end;gap:7px}.save-state{margin-right:auto;font-size:9px}.identity-strip{flex-wrap:wrap;padding:12px;margin-bottom:13px;gap:10px}.identity-copy{min-width:220px}.demo-selector{width:100%;justify-content:space-between;padding-top:9px;border-top:1px solid #e8eef2}.demo-selector select{flex:1;max-width:240px}.layout{display:flex;flex-direction:column;gap:13px}.local-nav{position:static;width:100%;display:flex;gap:4px;overflow-x:auto;padding:0 0 4px}.local-nav button{width:auto;margin:0;padding:8px 9px;font-size:10px}.local-nav svg,.local-nav-label,.local-nav p,.local-nav hr{display:none}.content{width:100%}.context{display:grid;grid-template-columns:1fr 1fr;width:100%;padding:6px 3px;gap:16px}.context h3{font-size:10px}.context p{font-size:9px}.context .lifecycle>div{align-items:start;flex-direction:column;gap:4px}.panel-head{padding:15px}.panel-head h2{font-size:14px}.panel-body{padding:16px}.panel-foot{padding:10px 15px;flex-wrap:wrap;gap:4px;font-size:9px}.two-col{grid-template-columns:1fr;gap:0}.session-card{flex-wrap:wrap;padding:11px;gap:8px}.session-card>.state{margin-left:41px}.row{align-items:start;gap:10px}.row .button{font-size:10px}.auth-summary{flex-wrap:wrap}.auth-summary>.state{margin-left:49px}.key-value>div{font-size:10px;grid-template-columns:76px minmax(0,1fr);gap:9px}.provider-layout{grid-template-columns:1fr;gap:12px}.provider-list{display:flex;gap:8px}.provider-list button{margin:0;flex:1}.device-box{padding:12px}.device-box .buttons{gap:7px}.device-box .button{font-size:10px;padding:6px 8px}.steps{gap:8px}.step{font-size:9px}.page-foot>span:last-child{display:none}.dialog-content{padding:19px}.dialog-actions{padding:12px 16px}.dialog-actions .button{font-size:10px}}
+@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<a class="skip-link" href="#section-content">跳到账号设置</a>
+<div class="app">
+<aside class="sidebar" id="sidebar" aria-label="主要导航"><div class="brand"><span class="brand-symbol" aria-hidden="true"><i></i><i></i><i></i></span>VoxLoom</div><div class="workspace-label">个人工作空间</div><nav class="primary-nav">
+<a href="01-agents.html"><span data-icon="agents"></span>Agents<span class="nav-count">8</span></a>
+<a href="03-telemetry.html"><span data-icon="runs"></span>运行记录</a>
+<a href="06-routines.html"><span data-icon="clock"></span>定时任务</a>
+<a href="03-telemetry.html"><span data-icon="chart"></span>遥测</a><hr><div class="nav-section">共享资源</div>
+<a href="04-connections.html"><span data-icon="link"></span>连接与通知</a>
+<a href="05-knowledge-resources.html"><span data-icon="library"></span>知识与资源</a>
+<a href="04-connections.html?view=extensions"><span data-icon="tool"></span>扩展<span class="nav-count">预留</span></a><hr>
+<a href="07-account-settings.html" class="active" aria-current="page"><span data-icon="settings"></span>设置</a></nav>
+<div class="sidebar-foot"><span class="dot"></span>设计预览 · 无生产连接<strong>账号设置 / 样例 07</strong>登录和授权均为本地模拟</div></aside>
+<div class="shell"><header class="topbar"><div class="breadcrumbs"><button class="mobile-menu" id="menu-button" data-action="menu" aria-label="切换主要导航" aria-expanded="false" aria-controls="sidebar">☰</button><span>工作空间</span><span class="slash">/</span><span>设置</span><span class="slash">/</span><b>账号设置</b></div><div class="top-actions"><span>独立演示空间</span><span class="avatar" id="top-avatar">林</span><span class="account-name" id="top-name">林予 · 示例</span></div></header>
+<main class="page" id="main"><div id="preview-banner" class="preview-banner" hidden></div><div id="storage-error" class="error-banner" role="alert" hidden></div>
+<header class="page-head"><div><h1>账号设置</h1><p>管理登录保持、外部授权与账号级服务，不混入 Agent 配置。</p></div><div class="buttons"><span class="save-state" id="save-state" role="status">没有未保存更改</span><button class="button" data-action="discard" id="discard-button" disabled>放弃更改</button><button class="button primary" data-action="save" id="save-button" disabled>保存样例</button></div></header>
+<div class="identity-strip" id="identity-strip"></div>
+<div class="layout"><nav class="local-nav" id="local-nav" aria-label="账号设置分类"></nav><div class="content" id="section-content" tabindex="-1"></div><aside class="context" id="context" aria-label="账号与授权边界"></aside></div>
+<footer class="page-foot"><span>07 · 账号设置 <span class="slash">/</span> 只保存模拟身份与偏好</span><span>不连接 OAuth、DWS、模型或 KnowLoom</span></footer>
+</main></div></div>
+<dialog id="confirm-dialog" aria-labelledby="confirm-title"></dialog><div class="toast" id="toast" role="status" hidden></div>
+<script id="account-model">
+'use strict';
+// Pure mock model: no credentials, DOM, HTTP or production storage identifiers.
+globalThis.AccountSettingsDemo = (() => {
+  const keys = Object.freeze({ metadata: 'voxloom.design.account-settings.metadata.v1', session: 'voxloom.design.account-settings.session.v1' });
+  const identities = Object.freeze([
+    { userId:'demo-lin', username:'lin.demo', displayName:'林予', enabled:true, operator:false, organization:'示例研发团队', profile:'demo-engineering:demo-lin' },
+    { userId:'demo-chen', username:'chen.demo', displayName:'陈简', enabled:true, operator:false, organization:'示例设计工作室', profile:'demo-studio:demo-chen' },
+    { userId:'demo-operator', username:'operator.demo', displayName:'平台操作者', enabled:true, operator:true, organization:'示例平台团队', profile:'demo-platform:demo-operator' }
+  ]);
+  const providers = {
+    'demo-lin': [{id:'lin-general',label:'团队通用模型',baseUrl:'https://models.example.invalid/v1',apiFormat:'openai-completions',aliases:['general','reasoning']},{id:'lin-code',label:'编程协作模型',baseUrl:'https://code.example.invalid/v1',apiFormat:'openai-responses',aliases:['coding']}],
+    'demo-chen': [{id:'chen-lab',label:'个人写作实验',baseUrl:'https://writing.example.invalid/v1',apiFormat:'openai-completions',aliases:['writing']}],
+    'demo-operator': [{id:'operator-sandbox',label:'平台验证沙盒',baseUrl:'https://sandbox.example.invalid/v1',apiFormat:'openai-responses',aliases:['sandbox']}]
+  };
+  const clone = value => JSON.parse(JSON.stringify(value));
+  const findUser = id => identities.find(u => u.userId === id);
+  const validAliases = id => providers[id].flatMap(p => p.aliases);
+  const lifetime = 14 * 86400000;
+  function create({ durable, tab, now = () => Date.now(), preview = false, previewAccount = 'demo-lin', previewState = '' } = {}) {
+    let storageAvailable = true, session = null, sessionIssue = null, request = null, generation = 0;
+    const storageFailures = new Set(), dwsIssues = {};
+    let metadata = { version:1, initialized:true, accounts:{} };
+    for (const u of identities) metadata.accounts[u.userId] = { remember:true, alias:validAliases(u.userId)[0], dwsStatus:u.userId === 'demo-lin' ? 'connected' : 'disconnected' };
+    function storageResult(store, key, ok) {
+      const id = (store === durable ? 'durable:' : 'tab:') + key;
+      if (ok) storageFailures.delete(id); else storageFailures.add(id);
+      storageAvailable = storageFailures.size === 0;
+    }
+    function read(store, key) { if (preview) return null; try { const value = store.getItem(key); storageResult(store,key,true); return value; } catch { storageResult(store,key,false); return null; } }
+    function write(store, key, value) { if (preview) return true; try { if (value === null) store.removeItem(key); else store.setItem(key, JSON.stringify(value)); storageResult(store,key,true); return true; } catch { storageResult(store,key,false); return false; } }
+    function parse(raw) { try { return JSON.parse(raw); } catch { return null; } }
+    function saveMetadata() { return write(durable, keys.metadata, metadata); }
+    function invalidate() { request = null; generation++; }
+    function saveSession() {
+      // Remove durable login first when opting out; never silently reuse a prior account.
+      if (!session) { const a = write(durable, keys.session, null), b = write(tab, keys.session, null); return a && b; }
+      const target = session.remember ? durable : tab, other = session.remember ? tab : durable;
+      if (!write(other, keys.session, null)) return false;
+      return write(target, keys.session, session);
+    }
+    function validSession(value) {
+      return value && findUser(value.accountId) && typeof value.remember === 'boolean' && Number.isFinite(value.startedAt) && Number.isFinite(value.expiresAt) && value.expiresAt > now() && value.expiresAt > value.startedAt && value.expiresAt - value.startedAt <= lifetime && value.startedAt <= now();
+    }
+    const raw = read(durable, keys.metadata), stored = parse(raw);
+    if (stored?.version === 1) for (const u of identities) {
+      const value = stored.accounts?.[u.userId], target = metadata.accounts[u.userId];
+      if (typeof value?.remember === 'boolean') target.remember = value.remember;
+      if (validAliases(u.userId).includes(value?.alias)) target.alias = value.alias;
+      if (['connected','disconnected','expired','cancelled'].includes(value?.dwsStatus)) target.dwsStatus = value.dwsStatus;
+    }
+    const tabRaw = read(tab, keys.session), durableRaw = read(durable, keys.session);
+    const candidate = parse(tabRaw !== null ? tabRaw : durableRaw);
+    if (validSession(candidate) && candidate.remember === (tabRaw === null)) session = { accountId:candidate.accountId, remember:candidate.remember, startedAt:candidate.startedAt, expiresAt:candidate.expiresAt };
+    else if (candidate || tabRaw !== null || durableRaw !== null) saveSession();
+    function tick() {
+      if (session && session.expiresAt <= now()) logout();
+      if (request && request.expiresAt <= now()) { metadata.accounts[request.accountId].dwsStatus = 'expired'; delete dwsIssues[request.accountId]; invalidate(); saveMetadata(); }
+    }
+    function current() {
+      tick();
+      if (!session) return clone({ session:null, user:null, providers:[], preferences:null, dws:null, dwsIssue:null, sessionIssue, generation, storageAvailable, preview });
+      const user = findUser(session.accountId), prefs = metadata.accounts[user.userId];
+      return clone({ session, sessionIssue, user, providers:providers[user.userId], preferences:{remember:prefs.remember,alias:prefs.alias}, dws:{status:request ? 'waiting' : prefs.dwsStatus, profile:user.profile, account:user.displayName, organization:user.organization}, dwsIssue:dwsIssues[user.userId] || null, request, generation, storageAvailable, preview });
+    }
+    function login(accountId, remember = true, intent = 'login') {
+      const user = findUser(accountId); if (!user || typeof remember !== 'boolean') return false;
+      const previous = clone(metadata.accounts[accountId]);
+      invalidate(); metadata.accounts[accountId].remember = remember;
+      session = { accountId, remember, startedAt:now(), expiresAt:now() + lifetime };
+      if (!saveMetadata() || !saveSession()) {
+        metadata.accounts[accountId] = previous;
+        session = null; sessionIssue = {type:intent,accountId,remember};
+        return false;
+      }
+      sessionIssue = null; return true;
+    }
+    function switchAccount(accountId) { if (!findUser(accountId)) return false; return login(accountId, metadata.accounts[accountId].remember, 'switch'); }
+    function logout() {
+      session = null; invalidate();
+      const ok = saveSession(); sessionIssue = ok ? null : {type:'logout'}; return ok;
+    }
+    function savePreferences(value) {
+      tick(); if (!session || typeof value?.remember !== 'boolean' || !validAliases(session.accountId).includes(value.alias)) return false;
+      const prefs = metadata.accounts[session.accountId], previous = clone(prefs), previousSession = clone(session);
+      prefs.remember = value.remember; prefs.alias = value.alias; session.remember = value.remember;
+      const a = saveMetadata(), b = saveSession();
+      if (!a || !b) { metadata.accounts[session.accountId] = previous; session = previousSession; return false; }
+      return true;
+    }
+    function beginAuth() {
+      tick(); if (!session) return null; invalidate();
+      const user = findUser(session.accountId); metadata.accounts[user.userId].dwsStatus = 'disconnected';
+      request = { accountId:user.userId, profile:user.profile, generation, expiresAt:now() + 300000 };
+      saveMetadata(); return clone(request);
+    }
+    function matches(value) { return Boolean(session && request && value && request.accountId === session.accountId && value.accountId === request.accountId && value.profile === findUser(session.accountId).profile && value.generation === request.generation && value.expiresAt === request.expiresAt && request.generation === generation); }
+    function completeAuth(value) {
+      tick(); if (!matches(value)) return false;
+      const id = session.accountId, previous = metadata.accounts[id].dwsStatus;
+      metadata.accounts[id].dwsStatus = 'connected';
+      if (!saveMetadata()) { metadata.accounts[id].dwsStatus = previous; dwsIssues[id] = 'authorization_save'; return false; }
+      delete dwsIssues[id]; invalidate(); return true;
+    }
+    function cancelAuth() {
+      tick(); if (!session || !request) return false;
+      metadata.accounts[session.accountId].dwsStatus = 'cancelled'; delete dwsIssues[session.accountId]; invalidate(); saveMetadata(); return true;
+    }
+    function expireAuth() {
+      tick(); if (!session) return false;
+      metadata.accounts[session.accountId].dwsStatus = 'expired'; delete dwsIssues[session.accountId]; invalidate(); saveMetadata(); return true;
+    }
+    function disconnect() {
+      tick(); if (!session) return false;
+      const id = session.accountId, previous = metadata.accounts[id].dwsStatus;
+      metadata.accounts[id].dwsStatus = 'disconnected'; invalidate();
+      if (!saveMetadata()) { metadata.accounts[id].dwsStatus = previous; dwsIssues[id] = 'disconnect'; return false; }
+      delete dwsIssues[id]; return true;
+    }
+    if (preview) {
+      login(findUser(previewAccount)?.userId || 'demo-lin', true);
+      if (previewState === 'logged-out') logout();
+      else if (previewState === 'waiting') beginAuth();
+      else if (['connected','expired','cancelled'].includes(previewState)) metadata.accounts[session.accountId].dwsStatus = previewState;
+    } else if (raw === null && tabRaw === null && durableRaw === null) login('demo-lin', true);
+    return { current, login, switchAccount, logout, savePreferences, beginAuth, completeAuth, cancelAuth, expireAuth, disconnect };
+  }
+  return { create, keys, identities:clone(identities) };
+})();
+</script>
+<script id="account-ui">
+'use strict';
+const icons = {agents:'<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',runs:'<path d="M4 6h16M4 12h11M4 18h7"/><path d="m17 15 4 3-4 3z"/>',clock:'<circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/>',chart:'<path d="M3 3v18h18M7 15l4-5 4 2 5-7"/>',link:'<path d="m9 15 6-6M7 14l-2 2a3.5 3.5 0 0 0 5 5l4-4a3.5 3.5 0 0 0 0-5M17 10l2-2a3.5 3.5 0 0 0-5-5l-4 4a3.5 3.5 0 0 0 0 5"/>',library:'<path d="M4 3h4v18H4zM11 3h4v18h-4zM17 4l3-1 4 17-3 1z"/>',settings:'<path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="3" fill="white"/><circle cx="16" cy="17" r="3" fill="white"/>',tool:'<path d="M14 5a5 5 0 0 0-6 6L3 16a3 3 0 0 0 4 4l5-5a5 5 0 0 0 6-6l-4 3-3-3z"/>',shield:'<path d="m12 3 8 3v6c0 5-8 9-8 9s-8-4-8-9V6z"/><path d="m8 12 3 3 5-6"/>',user:'<circle cx="12" cy="8" r="4"/><path d="M4 21v-2a8 8 0 0 1 16 0v2"/>',model:'<path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10"/>',monitor:'<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M12 17v4M8 21h8"/>',lock:'<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3"/>',arrow:'<path d="M4 12h16m-6-6 6 6-6 6"/>'};
+const icon = name => '<svg viewBox="0 0 24 24" aria-hidden="true">' + (icons[name] || icons.shield) + '</svg>';
+const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const clone = value => JSON.parse(JSON.stringify(value));
+const params = new URLSearchParams(location.search);
+const sections = [['security','登录与安全','shield'],['connections','外部授权','link'],['models','模型与服务','model'],['profile','账号信息','user'],['admin','平台管理','settings']];
+const knownView = sections.some(([id]) => id === params.get('view'));
+const knownPreview = ['expired','waiting','connected','cancelled','logged-out'].includes(params.get('preview'));
+const preview = knownView || knownPreview;
+const blockedStorage = {getItem(){throw Error('storage unavailable')},setItem(){throw Error('storage unavailable')},removeItem(){throw Error('storage unavailable')}};
+function browserStore(name) { try { return window[name]; } catch { return blockedStorage; } }
+const model = AccountSettingsDemo.create({durable:preview ? null : browserStore('localStorage'),tab:preview ? null : browserStore('sessionStorage'),preview,previewAccount:params.get('account') || 'demo-lin',previewState:knownPreview ? params.get('preview') : '',now:preview ? () => Date.parse('2026-09-27T06:30:00Z') : () => Date.now()});
+let view = knownView ? params.get('view') : knownPreview ? 'connections' : 'security';
+let draft = clone(model.current().preferences), draftOwner = model.current().user?.userId || null;
+let selectedProvider = null, pendingAction = null, authTicket = model.current().request, staleTicket = null, toastTimer, authTimer;
+let loginChoice = 'demo-lin', loginRemember = true;
+const $ = id => document.getElementById(id);
+const dialog = $('confirm-dialog');
+const dirty = () => Boolean(draft && JSON.stringify(draft) !== JSON.stringify(model.current().preferences));
+const states = {connected:['已连接 · 模拟',''],disconnected:['未连接','off'],expired:['授权已过期 · 模拟','warn'],cancelled:['已取消授权 · 模拟','off'],waiting:['等待授权 · 模拟','warn']};
+const state = (label, type='') => '<span class="state '+type+'">'+label+'</span>';
+const badge = status => state(...(states[status] || states.disconnected));
+const options = (values, selected) => values.map(([value,label]) => '<option value="'+esc(value)+'" '+(value === selected ? 'selected' : '')+'>'+esc(label)+'</option>').join('');
+const panel = (title,subtitle,body,foot='',side='') => '<section class="panel"><header class="panel-head"><div><h2>'+title+'</h2><p>'+subtitle+'</p></div>'+side+'</header><div class="panel-body">'+body+'</div>'+(foot ? '<footer class="panel-foot">'+foot+'</footer>' : '')+'</section>';
+const readonlyField = (id,label,value) => '<div class="field"><label for="'+id+'">'+label+'</label><input id="'+id+'" readonly value="'+esc(value)+'"></div>';
+function toast(message) { $('toast').textContent = message; $('toast').hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => {$('toast').hidden = true}, 4600); }
+function resetTransient() { draft = clone(model.current().preferences); draftOwner = model.current().user?.userId || null; selectedProvider = null; authTicket = null; staleTicket = null; clearTimeout(authTimer); loginChoice = 'demo-lin'; loginRemember = true; }
+function sessionFailureText(issue) {
+  if (issue?.type === 'logout') return '退出未持久化：本页已锁定私有设置，但刷新或重开仍可能恢复旧会话。请恢复浏览器存储后重试清除模拟会话。DWS 与服务端计划未撤销。';
+  return (issue?.type === 'switch' ? '切换未保存' : '登录未保存')+'：未进入目标账号，私有设置已锁定。存储可能保留旧会话或部分写入，刷新后的身份无法保证。所选模拟身份已保留，请恢复存储后重试登录。';
+}
+function finishLogout() {
+  const ok = model.logout(); resetTransient(); view = 'security'; render();
+  toast(ok ? '已退出模拟会话；DWS 授权和服务端计划未撤销。' : sessionFailureText(model.current().sessionIssue));
+}
+function armExpiry() { clearTimeout(authTimer); if (!authTicket || preview) return; authTimer = setTimeout(() => { model.current(); render(); toast('模拟请求已过期，请为当前账号重新发起。'); }, Math.max(0,authTicket.expiresAt - Date.now()) + 10); }
+function chrome(s) {
+  const changed = dirty();
+  $('save-state').textContent = changed ? '有未保存的偏好' : '没有未保存更改'; $('save-state').className = 'save-state'+(changed ? ' dirty' : '');
+  $('save-button').disabled = !changed; $('discard-button').disabled = !changed;
+  $('top-avatar').textContent = s.user ? s.user.displayName.slice(0,1) : '—'; $('top-name').textContent = s.user ? s.user.displayName+' · 示例' : '未登录';
+  $('identity-strip').innerHTML = '<span class="avatar">'+(s.user ? s.user.displayName.slice(0,1) : '—')+'</span><div class="identity-copy"><strong>'+(s.user ? esc(s.user.displayName) : s.sessionIssue ? '私有设置已锁定' : '控制台已退出')+'<span class="tag teal">'+(s.user?.operator ? '操作者视图 · 模拟' : '个人账号 · 模拟')+'</span></strong><p>'+(s.user ? '<span class="mono">'+s.user.username+' / '+s.user.userId+'</span>' : '外部授权与已批准的服务端计划不会随退出撤销。')+'</p></div><label class="demo-selector" for="account-switch">演示身份<select id="account-switch">'+(!s.user ? '<option value="">请选择模拟身份</option>' : '')+options(AccountSettingsDemo.identities.map(u => [u.userId,u.displayName+(u.operator ? ' · 操作者' : ' · 个人')]),s.user?.userId || '')+'</select></label>';
+  $('local-nav').innerHTML = '<div class="local-nav-label">账号设置</div>'+sections.filter(([id]) => id !== 'admin' || s.user?.operator).map(([id,label,ic]) => '<button data-view="'+id+'" class="'+(view === id ? 'active' : '')+'" '+(view === id ? 'aria-current="page"' : '')+'>'+icon(ic)+label+'</button>').join('')+'<hr><p>切换分类保留草稿。<br>切换账号前需处理更改。<br><br>登录 ≠ 外部授权</p>';
+  $('storage-error').hidden = s.storageAvailable;
+  $('storage-error').textContent = s.sessionIssue ? sessionFailureText(s.sessionIssue) : s.dwsIssue === 'disconnect' ? '断开未保存：沿用上次保存的模拟连接状态，不能确认持久授权已撤销。请恢复存储后重试断开；未保存的偏好仍保留。' : '浏览器演示存储不可用，当前更改可能仅在内存中生效；无法保证刷新、重开或退出持久化。请允许本地存储后重试。本页不会改用真实登录态。';
+  $('preview-banner').hidden = !preview;
+  if (preview) $('preview-banner').innerHTML = '<strong>隔离预览</strong> · 固定模拟时钟与账号，不读取或写入普通演示存储；刷新恢复本场景。<a href="07-account-settings.html">返回普通演示</a>';
+  $('context').innerHTML = '<section><h3>两条独立的状态</h3><div class="lifecycle"><div><b>控制台登录</b><small>BROWSER</small></div><p>'+state(s.user ? '已登录 · 模拟' : s.sessionIssue ? '存储待确认 · 已锁定' : '已退出',s.sessionIssue ? 'warn' : s.user ? '' : 'off')+'</p><p>控制进入管理界面的身份。<br>退出仅清除当前模拟会话。</p></div><div class="lifecycle external"><div><b>钉钉 / DWS 授权</b><small>SERVER</small></div><p>'+(s.user ? badge(s.dws.status) : '退出后不展示任何账号连接')+'</p><p>供已授权知识源读取与同步。<br>需要单独断开，不随退出撤销。</p></div></section><section><h3>计划不依赖浏览器存活</h3><p>刷新、关闭页面或普通退出，不停止此前批准的服务端定时任务。</p><p>撤回任务请到定时任务；断开 DWS 只影响依赖该授权的读取与同步。</p><a class="button text small" href="06-routines.html">管理定时任务 '+icon('arrow')+'</a></section><section><h3>只看当前账号</h3><p>切换身份会清空临时表单并使待完成授权失效。不会借用其他用户或服务器操作者的 profile。</p><p>本页与知识源样例 05B 的状态完全独立，所有影响均为模拟说明。</p></section>';
+}
+function security(s) {
+  const session = '<div class="session-card"><span class="square">'+icon('monitor')+'</span><div class="session-copy"><strong>当前浏览器 · '+esc(s.user.displayName)+'</strong><p>刷新自动恢复'+(s.session.remember ? '，重新打开仍使用同一模拟账号' : '；仅此标签页会话，不持久保留登录')+'</p></div>'+state('已登录 · 模拟')+'</div>';
+  return panel('登录与安全','保持这台设备上的登录，不重复输入凭据。',session+'<hr class="rule"><div class="field"><label class="check-row" for="remember"><input id="remember" type="checkbox" data-pref="remember" '+(draft.remember ? 'checked' : '')+'><span><strong>在这台设备保持登录</strong><small>开启后刷新、重新打开自动恢复同一模拟账号；最长 14 天。<br>关闭后改用 sessionStorage，仅标签页会话内恢复。</small></span></label><p class="field-hint">此开关只演示登录保持策略；修改后点击顶部“保存样例”。</p></div><div class="note"><strong>正式账号登录：HttpOnly + SameSite=Strict Cookie，14 天。</strong><br>本页不会读取 Cookie 或接受密码、Token；保存的只是模拟账号 ID、到期时间与偏好，不是实际身份凭证。</div><hr class="rule"><h3 class="subheading">凭据与账号安全</h3><div class="two-col"><div class="field"><label for="password-placeholder">密码</label><input id="password-placeholder" type="password" data-sensitive disabled value="" placeholder="样例不接收密码" autocomplete="off"><p class="field-hint">自助修改密码尚无已确认接口，本轮不提供可提交表单。</p></div><div class="field"><label for="token-placeholder">操作者 Token</label><input id="token-placeholder" type="password" data-sensitive disabled value="" placeholder="样例不读取 / 接收 Token" autocomplete="off"><p class="field-hint">正式操作者凭据恢复待后续接入，不借用本页的模拟会话。</p></div></div>','<span>登录偏好仅作用于本样例</span><span>'+(s.session.remember ? '持久模拟会话 · 14 天上限' : '标签页模拟会话')+'</span>')+panel('退出当前控制台','退出和撤销外部授权是两件事。','<div class="row"><div><strong>退出后不展示当前账号的私有设置</strong><p>钉钉授权保持，已批准的服务端任务继续。<br>不会停止任何真实计划，也不会改动其他样例。</p></div><button class="button danger" data-action="logout">退出登录</button></div>');
+}
+function connection(s) {
+  const waiting = s.dws.status === 'waiting', connected = s.dws.status === 'connected';
+  const summary = '<div class="auth-summary"><span class="auth-mark">DWS</span><div><strong>钉钉工作空间</strong><p>知识源读取与同步 · 账号级外部授权</p></div>'+badge(s.dws.status)+'</div><dl class="key-value"><div><dt>钉钉账号</dt><dd>'+esc(s.dws.account)+'（固定演示身份）</dd></div><div><dt>所属组织</dt><dd>'+esc(s.dws.organization)+'</dd></div><div><dt>绑定 profile</dt><dd class="mono">'+esc(s.dws.profile)+'</dd></div><div><dt>当前控制台</dt><dd>'+esc(s.user.username)+' · 仅允许完成该账号的请求</dd></div></dl>';
+  let workflow = '';
+  if (connected) workflow = (s.dwsIssue === 'disconnect' ? '<div class="note warn"><strong>断开未保存，仍按上次已连接状态展示。</strong><br>不能确认持久授权已撤销。恢复浏览器存储后请重试断开；当前草稿保留。</div>' : '<div class="note good"><strong>此账号的模拟连接已建立。</strong><br>可以评审退出后连接保留、切换账号隔离和单独断开流程；这不表示真实 DWS 已授权。</div>')+'<div class="buttons" style="margin-top:17px"><button class="button danger" data-action="disconnect">'+(s.dwsIssue === 'disconnect' ? '重试断开授权' : '断开钉钉授权')+'</button><a class="button text" href="05-knowledge-resources.html">查看知识与资源 '+icon('arrow')+'</a></div><div class="scenario-controls"><span>演示控制</span><button class="button small" data-action="expire-auth">模拟授权过期</button></div>';
+  else workflow = '<hr class="rule"><div class="device-box"><h3>'+({waiting:'等待在另一台设备确认',expired:'授权已过期，需要重新发起',cancelled:'授权已取消，旧请求不可继续',disconnected:'通过设备授权连接'}[s.dws.status])+'</h3><p>适用于 SSH / 容器中的 VoxLoom。真实流程在可打开浏览器的设备确认；此处只评审状态，不启动 OAuth。</p><div class="steps"><div class="step done">1 · 绑定当前身份</div><div class="step '+(waiting ? 'done' : '')+'">2 · 等待设备确认</div><div class="step">3 · 校验后连接</div></div>'+(waiting ? '<div class="device-placeholder"><span class="square">'+icon('lock')+'</span><div><strong>此处不生成设备码或二维码</strong><p>没有可访问的授权链接，不向任何外部服务发起请求。</p></div></div><div class="field"><label for="device-code">设备码 · 敏感字段预留</label><input id="device-code" data-sensitive disabled value="" placeholder="不生成 / 不接收真实设备码" autocomplete="off"></div><p>仅绑定 '+esc(s.dws.organization)+' / '+esc(s.dws.account)+'。'+(preview ? '隔离预览时间固定；使用下方过期控制。' : '本次模拟请求 5 分钟后失效。')+'</p><div class="buttons"><button class="button primary" data-action="complete-auth">模拟完成授权</button><button class="button" data-action="cancel-auth">取消授权</button></div><div class="scenario-controls"><span>异常流程</span><button class="button small" data-action="expire-auth">模拟请求过期</button></div>' : '<div class="buttons"><button class="button primary" data-action="begin-auth">'+(s.dws.status === 'disconnected' ? '开始模拟设备授权' : '重新发起模拟授权')+'</button></div>')+'</div>';
+  return panel('外部授权','登录 VoxLoom 不等于允许读取钉钉资料。',summary+workflow+'<div class="note"><strong>知识源不会自动改用别人的授权。</strong><br>取消、过期或切换账号后，旧请求的完成回调会被拒绝；重新发起必须再次绑定当前账号与组织。</div>'+(staleTicket ? '<div class="scenario-controls"><span>仅验证旧回调边界</span><button class="button small" data-action="late-auth">模拟迟到的授权结果</button></div>' : ''),'<span>后果均为模拟 · 不修改知识源样例 05B 的状态</span>');
+}
+function models(s) {
+  if (!s.providers.some(p => p.id === selectedProvider)) selectedProvider = s.providers[0]?.id;
+  const p = s.providers.find(p => p.id === selectedProvider);
+  const list = '<div class="provider-layout"><div class="provider-list" aria-label="模拟供应商">'+s.providers.map(x => '<button data-provider="'+x.id+'" class="'+(x.id === p.id ? 'active' : '')+'" aria-pressed="'+(x.id === p.id)+'">'+x.label+'<small>'+x.id+'</small></button>').join('')+'</div><div class="provider-info"><dl class="key-value"><div><dt>供应商 ID</dt><dd class="mono">'+p.id+'</dd></div><div><dt>接口格式</dt><dd class="mono">'+p.apiFormat+'</dd></div><div><dt>Base URL</dt><dd class="mono">'+p.baseUrl+'</dd></div><div><dt>模型别名</dt><dd>'+p.aliases.map(a => '<span class="tag">'+a+'</span>').join('')+'</dd></div></dl><div class="field"><label for="provider-credential">凭据 · 此样例不接收</label><input id="provider-credential" type="password" data-sensitive disabled value="" placeholder="留空且不可编辑" autocomplete="off"></div><div class="buttons"><button class="button small" disabled>测试连接 · 未接入</button><button class="button small" disabled>发现模型 · 未接入</button></div></div></div>';
+  return panel('模型与服务','仅列出当前模拟账号的供应商，不共享他人的连接或凭据。',list+'<hr class="rule"><div class="field"><label for="preferred-alias">演示默认模型别名</label><select id="preferred-alias" data-pref="alias">'+options(s.providers.flatMap(p => p.aliases.map(a => [a,p.label+' / '+a])),draft.alias)+'</select><p class="field-hint">只保存本地选择偏好，不更新真实供应商或 Agent 模型配置。实际模型管理支持供应商与别名；此轮不展开全量配置。</p></div>','<span>example.invalid 仅作说明，不访问、不测试、不计费</span>')+panel('KnowLoom 服务','服务状态与账号授权独立显示。','<div class="row"><div><strong>知识库服务 · 状态占位</strong><p>未检测真实服务，未读取任何知识库。</p></div>'+state('未检测','off')+'</div><div class="note">本页不启动 KnowLoom，不配置跨用户地址，也不将操作者服务权限当作个人授权。账号级服务绑定与验证方式仍待正式接入。</div>');
+}
+function profile(s) {
+  return panel('账号信息','服务端账号字段只读展示，不增加未经确认的资料接口。','<div class="two-col">'+readonlyField('profile-display','显示名称 · displayName',s.user.displayName)+readonlyField('profile-username','用户名 · username',s.user.username)+'</div>'+readonlyField('profile-id','账号 ID · userId',s.user.userId)+'<dl class="key-value"><div><dt>启用状态</dt><dd>'+state(s.user.enabled ? '已启用 · enabled = true' : '已停用','')+'</dd></div><div><dt>演示角色</dt><dd>'+(s.user.operator ? '平台操作者' : '个人账号')+' · 仅用于预览导航权限</dd></div></dl><hr class="rule"><div class="row"><div><strong>自助修改资料</strong><p>名称修改、密码修改尚无已确认的自助接口。</p></div><span class="tag plan">预留</span></div><p class="reserved">不收集邮箱；AccountUser 当前字段为 userId、username、displayName、enabled。停用或密码重置由平台管理入口处理，不伪装成这里的保存功能。</p>','<span>固定虚构身份 · 不读取任何真实账号</span>');
+}
+function admin(s) {
+  if (!s.user.operator) return profile(s);
+  return panel('平台管理','操作者专属的管理预览，不是个人资料编辑。','<div class="row"><div><strong>邀请加入平台</strong><p>真实平台支持邀请创建、列表与撤销。</p></div><button class="button" disabled>创建邀请 · 预览</button></div><div class="note">不生成邀请链接、邀请码或重置密码；以下是管理入口的紧凑占位，不执行管理 API。</div><hr class="rule"><div class="table-scroll"><table class="management-table"><thead><tr><th>邀请记录</th><th>状态</th><th>操作</th></tr></thead><tbody><tr><td>团队协作者 · 示例<small>无真实邀请凭据</small></td><td>'+state('待使用 · 模拟','warn')+'</td><td><button class="button small" disabled>撤销</button></td></tr></tbody></table></div><hr class="rule"><h3 class="subheading">平台用户</h3><div class="table-scroll"><table class="management-table"><thead><tr><th>账号</th><th>状态</th><th>管理操作</th></tr></thead><tbody>'+AccountSettingsDemo.identities.filter(u => !u.operator).map(u => '<tr><td>'+u.displayName+'<small class="mono">'+u.username+'</small></td><td>'+state('已启用 · 模拟')+'</td><td><div class="buttons"><button class="button small" disabled>停用</button><button class="button small" disabled>重置密码</button></div></td></tr>').join('')+'</tbody></table></div>','<span>能力边界：邀请 create / list / revoke；用户 enable / disable / reset-password</span>');
+}
+function loggedOut() {
+  const issue = model.current().sessionIssue;
+  if (issue?.type === 'logout') return panel('登录与安全','私有设置已锁定；尚不能确认浏览器中的模拟会话已清除。','<div class="login-placeholder"><h3>退出存储待重试</h3><p>'+sessionFailureText(issue)+'</p><button class="button danger" data-action="retry-logout">重试清除模拟会话</button></div>');
+  return panel('登录与安全','使用固定模拟身份体验登录保持，不输入真实凭据。','<div class="login-placeholder"><h3>'+(issue ? '私有设置已锁定' : '控制台已退出')+'</h3><p>'+(issue ? sessionFailureText(issue) : '当前模拟会话已清除。外部授权不被撤销，已批准的服务端计划不被停止。重新登录后只显示所选账号的数据。')+'</p><div class="field"><label for="login-account">模拟账号</label><select id="login-account">'+options(AccountSettingsDemo.identities.map(u => [u.userId,u.displayName+' / '+u.username]),loginChoice)+'</select></div><label class="check-row" for="login-remember"><input id="login-remember" type="checkbox" '+(loginRemember ? 'checked' : '')+'><span><strong>在这台设备保持登录</strong><small>关闭时仅本标签页会话内恢复，不创建持久登录。</small></span></label><button class="button primary" data-action="login">'+(issue ? '重试模拟登录' : '以模拟身份登录')+'</button><div class="note">演示不接收密码、Token、Cookie 或设备码；不会尝试恢复任何真实身份。</div></div>');
+}
+function render() {
+  const s = model.current();
+  if (s.user?.userId !== draftOwner && (s.user?.userId || null) !== draftOwner) {
+    // A naturally expired login must not leave the previous account's form onscreen.
+    if (draft) toast('模拟登录已过期，临时草稿已清除；请重新选择身份。');
+    resetTransient();
+  }
+  if (view === 'admin' && !s.user?.operator) view = 'security';
+  chrome(s);
+  $('section-content').innerHTML = s.user ? ({security,connections:connection,models,profile,admin}[view])(s) : loggedOut();
+}
+function save() {
+  if (!dirty()) return true;
+  if (!model.savePreferences(draft)) { chrome(model.current()); toast('无法确认保存：浏览器存储不可用，草稿保留。'); return false; }
+  draft = clone(model.current().preferences); render(); toast('模拟偏好已保存；未修改真实登录或模型配置。'); return true;
+}
+function closeConfirm() { pendingAction = null; dialog.close(); }
+function ask(action) {
+  const s = model.current();
+  pendingAction = {...action,accountId:s.user?.userId || null,generation:s.generation};
+  const changed = dirty();
+  const title = {switch:'切换演示账号？',logout:'退出当前控制台？',disconnect:'断开钉钉授权？',discard:'放弃未保存更改？',leave:'离开账号设置？'}[action.type];
+  const text = {switch:'切换后只显示目标账号的连接与模型。临时表单清空，当前待完成的模拟授权立即失效。',logout:'只清除当前模拟登录会话。钉钉 / DWS 连接不撤销，已批准的服务端定时任务不会停止。',disconnect:'模拟断开当前账号的钉钉 / DWS 授权。依赖它的知识源不能继续读取，新同步与后续同步计划需等待重新授权；库内已有内容不在这里删除。不停止无关的服务端任务，也不退出控制台。此页不会触碰 05B 的独立状态，所有后果均为模拟。',discard:'恢复到当前账号最后保存的模拟偏好，不改动外部授权。',leave:'离开后本页未保存的偏好会丢失；已保存的模拟会话不受影响。'}[action.type];
+  const labels = {switch:'切换账号',logout:'退出登录',disconnect:'模拟断开授权',discard:'放弃更改',leave:'离开页面'};
+  dialog.innerHTML = '<div class="dialog-content"><h2 id="confirm-title">'+title+'</h2><p>'+text+'</p>'+(changed && action.type !== 'disconnect' ? '<div class="note warn">当前有未保存的偏好。请保存后继续，或明确放弃；返回可继续编辑。</div>' : changed ? '<div class="note">未保存的偏好会留在当前表单，不随断开丢弃。</div>' : '')+'</div><div class="dialog-actions"><button class="button" data-action="cancel-confirm">返回</button>'+(changed && ['switch','logout','leave'].includes(action.type) ? '<button class="button" data-action="save-confirm">保存并继续</button>' : '')+'<button class="button '+(['logout','disconnect','discard'].includes(action.type) ? 'danger' : 'primary')+'" data-action="apply-confirm">'+(changed && ['switch','logout','leave'].includes(action.type) ? '放弃并' : '')+labels[action.type]+'</button></div>';
+  if (!dialog.open) dialog.showModal();
+}
+function execute(action) {
+  if (!action) return;
+  const s = model.current();
+  if (s.generation !== action.generation || (s.user?.userId || null) !== action.accountId) { toast('身份或授权状态已变化，此确认已失效。请重新操作。'); render(); return; }
+  switch (action.type) {
+    case 'switch': {
+      const ok = model.switchAccount(action.target), issue = model.current().sessionIssue;
+      resetTransient(); if (view === 'admin' || !ok) view = 'security';
+      if (!ok) { loginChoice = issue.accountId; loginRemember = issue.remember; }
+      render(); toast(ok ? '已切换模拟账号；临时表单与待完成授权已清除。' : sessionFailureText(issue)); break;
+    }
+    case 'logout': finishLogout(); break;
+    case 'disconnect': {
+      staleTicket = authTicket; authTicket = null; clearTimeout(authTimer);
+      const ok = model.disconnect(); render();
+      toast(ok ? '模拟钉钉授权已断开；05B 与真实知识源没有变化。' : '断开未保存：沿用上次保存的模拟连接状态，不能确认持久授权已撤销。请重试断开；草稿保留。'); break;
+    }
+    case 'discard': draft = clone(model.current().preferences); render(); toast('已恢复最后保存的模拟偏好。'); break;
+    case 'leave': draft = clone(model.current().preferences); model.cancelAuth(); location.assign(action.href); break;
+  }
+}
+function switchIdentity(target) {
+  if (!target || !AccountSettingsDemo.identities.some(u => u.userId === target) || target === model.current().user?.userId) return;
+  chrome(model.current()); ask({type:'switch',target});
+}
+document.addEventListener('change', event => {
+  const el = event.target;
+  if (el.id === 'account-switch') return switchIdentity(el.value);
+  if (el.id === 'login-account') loginChoice = el.value;
+  if (el.id === 'login-remember') loginRemember = el.checked;
+  if (el.dataset.pref && draft) { draft[el.dataset.pref] = el.type === 'checkbox' ? el.checked : el.value; chrome(model.current()); }
+});
+document.addEventListener('click', event => {
+  const el = event.target.closest('button,a'); if (!el) return;
+  if (el.tagName === 'A') {
+    if (el.getAttribute('href')?.startsWith('#')) return;
+    if (dirty()) { event.preventDefault(); ask({type:'leave',href:el.getAttribute('href')}); }
+    return;
+  }
+  if (el.dataset.view) { view = el.dataset.view; render(); return; }
+  if (el.dataset.provider) { selectedProvider = el.dataset.provider; render(); return; }
+  switch (el.dataset.action) {
+    case 'menu': { const open = $('sidebar').classList.toggle('mobile-open'); $('menu-button').setAttribute('aria-expanded',String(open)); break; }
+    case 'save': save(); break;
+    case 'discard': if (dirty()) ask({type:'discard'}); break;
+    case 'logout': ask({type:'logout'}); break;
+    case 'retry-logout': if (model.current().sessionIssue?.type === 'logout') finishLogout(); break;
+    case 'disconnect': ask({type:'disconnect'}); break;
+    case 'login': {
+      const choice = loginChoice, remember = loginRemember, ok = model.login(choice,remember);
+      resetTransient(); if (!ok) { loginChoice = choice; loginRemember = remember; }
+      view = 'security'; render(); toast(ok ? '已进入模拟账号，没有提交真实凭据。' : sessionFailureText(model.current().sessionIssue)); break;
+    }
+    case 'begin-auth': staleTicket = authTicket; authTicket = model.beginAuth(); armExpiry(); render(); break;
+    case 'complete-auth': { const result = model.completeAuth(authTicket); if (result) { authTicket = null; staleTicket = null; clearTimeout(authTimer); } render(); toast(result ? '模拟授权已完成；没有建立真实 DWS 连接。' : model.current().dwsIssue === 'authorization_save' ? '授权绑定未保存：浏览器存储不可用，当前未建立持久连接。恢复存储后可重试本次完成，不需输入凭据。' : '旧授权结果已拒绝：账号、代次或有效期不匹配。'); break; }
+    case 'cancel-auth': staleTicket = authTicket; authTicket = null; clearTimeout(authTimer); model.cancelAuth(); render(); toast('已取消模拟授权；迟到结果不会恢复连接。'); break;
+    case 'expire-auth': staleTicket = authTicket; authTicket = null; clearTimeout(authTimer); model.expireAuth(); render(); toast('已模拟过期；重新发起后才能完成授权。'); break;
+    case 'late-auth': { const result = model.completeAuth(staleTicket); render(); toast(result ? '模拟状态已更新。' : '迟到的授权结果已拒绝，未恢复或替换任何连接。'); break; }
+    case 'cancel-confirm': closeConfirm(); break;
+    case 'apply-confirm': { const action = pendingAction; closeConfirm(); execute(action); break; }
+    case 'save-confirm': { const action = pendingAction; if (save()) { closeConfirm(); execute(action); } break; }
+  }
+});
+dialog.addEventListener('close', () => { if (dialog.open) return; pendingAction = null; dialog.replaceChildren(); });
+dialog.addEventListener('cancel', () => { pendingAction = null; });
+window.addEventListener('beforeunload', event => { if (dirty()) { event.preventDefault(); event.returnValue = ''; } });
+window.addEventListener('pageshow', () => { render(); });
+document.addEventListener('keydown', event => { if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') { event.preventDefault(); if (!dialog.open) save(); } });
+document.querySelectorAll('[data-icon]').forEach(el => { el.innerHTML = icon(el.dataset.icon); el.removeAttribute('data-icon'); });
+armExpiry(); render();
+</script>
+</body>
+</html>
