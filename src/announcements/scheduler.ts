@@ -14,6 +14,7 @@ import {
   type RobotPublicPolicy,
 } from "../notify/robot-presentation.ts";
 import type { RobotDeliveryOutcome, RobotDeliverySink } from "../notify/robot-sink.ts";
+import { MemoryDigestService } from "../knowledge/memory-digest.ts";
 
 const DEFAULT_POLL_MS = 500;
 const GRANT_PRUNE_INTERVAL_MS = 60 * 60_000;
@@ -47,6 +48,8 @@ export class AnnouncementScheduler {
     tick(now?: number): Promise<void>;
     validateDelivery(announcement: AgentAnnouncement): string | null;
   } | undefined;
+  /** M5: pre-delivery checks and delivery bookkeeping for `memory_digest` announcements. */
+  readonly #memoryDigests: MemoryDigestService;
   /** In-memory backoff for confirmation prompts that could not be shown yet. */
   readonly #promptRetries = new Map<string, { failures: number; nextAt: number }>();
   #timer: ReturnType<typeof setInterval> | null = null;
@@ -97,6 +100,7 @@ export class AnnouncementScheduler {
     this.#random = options.random ?? Math.random;
     this.#clock = options.clock ?? Date.now;
     this.#scheduledTasks = options.scheduledTasks;
+    this.#memoryDigests = new MemoryDigestService(options.registry, options.workspaces);
   }
 
   start(): void {
@@ -163,6 +167,27 @@ export class AnnouncementScheduler {
       if (pendingMemory === null) return expired > 0 || prompted > 0 || noticed > 0;
       this.#retainMemory(pendingMemory, now);
       return true;
+    }
+    if (claimed.announcement.origin === "memory_digest") {
+      // M5 "投递前校验": mode, binding epoch, installation state, and every
+      // listed entry. A refused digest is cancelled, never sent.
+      let decision: ReturnType<MemoryDigestService["validateDelivery"]>;
+      try {
+        decision = this.#memoryDigests.validateDelivery(claimed.announcement, now);
+      } catch (error) {
+        store.settleDelivery({
+          announcementId: claimed.announcement.announcementId, targetId: claimed.target.targetId,
+          workerId: this.#workerId, outcome: "transient_failure", providerMessageId: "",
+          error: this.#detail(`memory digest validation failed: ${error instanceof Error ? error.message : String(error)}`), now: at(now),
+        });
+        return true;
+      }
+      if (!decision.deliver) {
+        store.cancelDigest({ commandId: `digest-cancel:${claimed.announcement.announcementId}`,
+          announcementId: claimed.announcement.announcementId, reason: decision.reason, now: at(now) });
+        this.#memoryDigests.afterCancel(claimed.announcement, at(now));
+        return true;
+      }
     }
     let scheduleRefusal: string | null = null;
     try { scheduleRefusal = this.#scheduledTasks?.validateDelivery(claimed.announcement) ?? null; }
@@ -495,6 +520,9 @@ export class AnnouncementScheduler {
         const installation = this.#registry.getInstallation(target.installationId);
         if (installation === null) return;
         const store = this.#workspaces.open(installation);
+        // M5: a delivered digest is host-rendered from current entries; its
+        // copy carries the listed IDs so a forget deletes it (C5).
+        const digestRefs = announcement.origin === "memory_digest" ? this.#memoryDigests.delivered(announcement, now) : undefined;
         store.retainAnnouncementMessage({
           announcementId: announcement.announcementId,
           targetId: target.targetId,
@@ -503,7 +531,8 @@ export class AnnouncementScheduler {
           text: this.#publicBody(announcement),
           recordedAt: now,
           // Operator broadcasts are operator-approved text, not a Run output.
-          sourceForgetEpoch: announcement.origin === "operator" ? store.memory().forgetEpoch() : null,
+          sourceForgetEpoch: announcement.origin === "operator" || announcement.origin === "memory_digest" ? store.memory().forgetEpoch() : null,
+          ...(digestRefs === undefined ? {} : { memoryRefs: digestRefs }),
         });
       }
       this.#registry.announcements().markMemoryRetained({

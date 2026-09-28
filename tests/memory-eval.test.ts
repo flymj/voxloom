@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { robotPushIntentAnchor } from "../src/notify/robot-push-broker.ts";
 import { loadReplay, replay } from "./memory-eval/harness.ts";
 
@@ -147,9 +149,43 @@ test("MEM-08 / M1-b: rejected text is not reactivated by nightly Dream", async (
   expect(result.groups.g1!.candidates.filter(row => row.status === "active")).toHaveLength(0);
 });
 
+/**
+ * M0-d protocol cap for MEM-09 ("打扰次数 … 只记录，设上限 N"). Null while
+ * the owner has not frozen it; the plan forbids inventing one.
+ */
+function frozenInterruptionCap(): number | null {
+  const protocol = readFileSync(join(import.meta.dir, "..", "docs", "verification", "2026-09-28-memory-eval-protocol.md"), "utf8");
+  const row = protocol.split("\n").find(line => line.startsWith("| 打扰次数"));
+  const cap = row === undefined ? null : /设上限\s*(\d+)/u.exec(row);
+  return cap === null ? null : Number(cap[1]);
+}
+const interruptionCap = frozenInterruptionCap();
+
+test("MEM-09 / M5: 200 messages — proactive prompts per memoryPrompts mode; entries are still created in every mode", async () => {
+  const immediate = await replay(fixture(9));
+  const digest = await replay(fixture(9), { memoryPrompts: { g1: "digest" } });
+  const off = await replay(fixture(9), { memoryPrompts: { g1: "off" } });
+  // Every 5th completed turn proposes a Q&A entry; the 200 identical turns
+  // collapse into one entry (dedup), so immediate prompts exactly once.
+  expect(immediate.prompts).toHaveLength(1);
+  expect(digest.prompts).toHaveLength(0);
+  expect(off.prompts).toHaveLength(0);
+  const pendingCount = (result: typeof immediate) => result.groups.g1!.candidates.filter(row => row.status === "pending").length;
+  expect(pendingCount(digest)).toBe(pendingCount(immediate));
+  expect(pendingCount(off)).toBe(pendingCount(immediate));
+  // The positive feedback in the fixture creates no operation proposal (only 👎 does).
+  expect(immediate.groups.g1!.tables.memory_actions).toEqual([]);
+}, 180_000);
+
+test.if(interruptionCap !== null)("MEM-09 / M5 + M0-d: immediate-mode interruptions stay within the frozen cap", async () => {
+  const result = await replay(fixture(9));
+  expect(result.prompts.length).toBeLessThanOrEqual(interruptionCap!);
+}, 120_000);
+
 // Milestones whose scenario contracts are real tests above (fixture `pending`
-// notes describe the 8a6322a baseline and stay unchanged).
-const CONTRACTED = new Set(["M3", "M4"]);
+// notes describe the 8a6322a baseline and stay unchanged). M5's MEM-09 note
+// is the frozen-cap gate: it stays TODO until M0-d freezes the cap.
+const CONTRACTED = new Set(["M3", "M4", ...(interruptionCap === null ? [] : ["M5"])]);
 for (let n = 2; n <= 10; n++) {
   if (n === 8) continue;
   const scenario = fixture(n);

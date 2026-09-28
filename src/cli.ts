@@ -81,7 +81,7 @@ interface ParsedInvocation {
 
 const HELP = `Usage:
   voxloom [--data-dir PATH] init [--json]
-  voxloom [--data-dir PATH] agent add --name NAME --model MODEL [--instructions TEXT] [--capabilities assistant,coding] [--coding-execution-mode background|foreground] [--thinking-effort none|minimal|low|medium|high|xhigh|max|ultra|default] [--knowloom-kb KB[,KB...]] [--dream-time HH:mm|none] [--disclose-knowledge-sources true|false] [--disclose-code-paths true|false] [limits] [--json]
+  voxloom [--data-dir PATH] agent add --name NAME --model MODEL [--instructions TEXT] [--capabilities assistant,coding] [--coding-execution-mode background|foreground] [--thinking-effort none|minimal|low|medium|high|xhigh|max|ultra|default] [--knowloom-kb KB[,KB...]] [--dream-time HH:mm|none] [--memory-model MODEL|none] [--disclose-knowledge-sources true|false] [--disclose-code-paths true|false] [limits] [--json]
   voxloom [--data-dir PATH] agent list|show|update|enable|disable [options] [--skills NAME[,NAME...]] [--json]
   voxloom [--data-dir PATH] coding-workspace add|list|show|enable|disable [options] [--json]
   voxloom [--data-dir PATH] node list|show|configure|enable|disable [options] [--json]
@@ -113,6 +113,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] conversation bind --connection ID --conversation ID --agent ID [--revision-policy latest|pinned] [--agent-revision N] [--coding-workspace ID | --repositories JSON] [--dream-time HH:mm|none|inherit] [--expected-revision N] [--json]
   voxloom [--data-dir PATH] conversation unbind --installation ID --expected-revision N [--json]
   voxloom [--data-dir PATH] conversation memory-steward add|remove|list --installation ID [--actor ID] [--json]
+  voxloom [--data-dir PATH] conversation memory-prompts --installation ID [--mode immediate|digest|off] [--json]
   voxloom [--data-dir PATH] installation pause|resume|rebind|unbind [options] [--repositories JSON] [--json]
   voxloom [--data-dir PATH] group ...  # compatibility alias for conversation
   voxloom [--data-dir PATH] knowledge import|list|show|disable|search [options] [--json]
@@ -124,6 +125,8 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] knowledge forget --installation ID (--candidate ID [--cascade] | --cascade-from FORGET_ID | --subject ACTOR) [--json]
   voxloom [--data-dir PATH] knowledge forget-report --installation ID [--forget-id ID] [--json]
   voxloom [--data-dir PATH] knowledge member-setting --installation ID --actor ID --reply-language zh|en [--json]
+  voxloom [--data-dir PATH] knowledge action list|propose|confirm|reject --installation ID [--status S] [--action retire|supersede|restore --candidates ID[,ID]] [--proposer ACTOR] [--id ACTION_ID] [--json]
+  voxloom [--data-dir PATH] knowledge digest list|run --installation ID [--json]
   voxloom [--data-dir PATH] dream journal --installation ID [--limit N] [--json]
   voxloom [--data-dir PATH] dream journal rebuild --installation ID [--json]
   voxloom [--data-dir PATH] workspace status|purge|purge-all [options] [--json]
@@ -203,6 +206,7 @@ const AGENT_CONFIG_OPTIONS = [
   "--skills",
   "--name",
   "--model",
+  "--memory-model",
   "--instructions",
   "--capabilities",
   "--coding-execution-mode",
@@ -281,6 +285,15 @@ function agentThinkingEffort(options: ParsedOptions): ThinkingEffort | null | un
 }
 
 const DREAM_TIME_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+/** M5: observer and Dream model; "none" falls back to --model. */
+function agentMemoryModel(options: ParsedOptions): string | null | undefined {
+  const raw = options.values.get("--memory-model");
+  if (raw === undefined) return undefined;
+  const value = raw.trim();
+  if (value === "") throw new Error("--memory-model must be a model ID or none");
+  return value === "none" ? null : value;
+}
 
 function agentDreamTime(options: ParsedOptions): string | null | undefined {
   const raw = options.values.get("--dream-time");
@@ -520,6 +533,8 @@ async function agentCommand(
     };
     const instructions = options.values.get("--instructions");
     if (instructions !== undefined) input.instructions = instructions;
+    const memoryModelId = agentMemoryModel(options);
+    if (memoryModelId !== undefined) input.memoryModelId = memoryModelId;
     if (capabilities !== undefined) input.capabilityPacks = capabilities;
     if (codingExecutionMode !== undefined) {
       input.codingExecutionMode = codingExecutionMode;
@@ -570,6 +585,8 @@ async function agentCommand(
     const discloseCodePaths = agentDisclosure(options, "--disclose-code-paths");
     if (displayName !== undefined) patch.displayName = displayName;
     if (modelId !== undefined) patch.modelId = modelId;
+    const memoryModelId = agentMemoryModel(options);
+    if (memoryModelId !== undefined) patch.memoryModelId = memoryModelId;
     if (instructions !== undefined) patch.instructions = instructions;
     if (capabilities !== undefined) patch.capabilityPacks = capabilities;
     if (codingExecutionMode !== undefined) {
@@ -1852,6 +1869,15 @@ async function conversationCommand(
     if (stewardAction === "remove") return success(admin.removeMemorySteward({ installationId, actorId: required(options, "--actor") }), json);
     throw new Error("unknown memory-steward command");
   }
+  if (action === "memory-prompts") {
+    // Plan M5: immediate (default) | digest | off, set by the operator per installation.
+    const options = parseOptions(args.slice(1), ["--installation", "--mode"]);
+    const installationId = required(options, "--installation");
+    const mode = options.values.get("--mode");
+    if (mode === undefined) return success(admin.memoryPrompts(installationId), json);
+    if (mode !== "immediate" && mode !== "digest" && mode !== "off") throw new Error("--mode must be immediate, digest or off");
+    return success(admin.setMemoryPrompts({ installationId, mode }), json);
+  }
   throw new Error("unknown conversation command");
 }
 
@@ -1974,6 +2000,34 @@ async function knowledgeCommand(
   json: boolean,
 ): Promise<CliResult> {
   const action = args[0] ?? "";
+  if (action === "action") {
+    // Plan M5 operation proposals; the operator executes with operator authority.
+    const sub = args[1] ?? "";
+    const options = parseOptions(args.slice(2), ["--installation", "--status", "--action", "--candidates", "--proposer", "--id"]);
+    const installationId = required(options, "--installation");
+    if (sub === "list") {
+      const status = options.values.get("--status");
+      if (status !== undefined && !["pending", "applied", "rejected", "stale"].includes(status)) throw new Error("--status must be pending, applied, rejected or stale");
+      return success(admin.listMemoryActions({ installationId, ...(status === undefined ? {} : { status: status as "pending" }) }), json);
+    }
+    if (sub === "propose") {
+      const kind = required(options, "--action");
+      if (kind !== "retire" && kind !== "supersede" && kind !== "restore") throw new Error("--action must be retire, supersede or restore");
+      const candidateIds = required(options, "--candidates").split(",").map(id => id.trim()).filter(Boolean);
+      return success(admin.proposeMemoryAction({ installationId, action: kind, candidateIds, proposerActorId: options.values.get("--proposer") ?? null }), json);
+    }
+    if (sub === "confirm") return success(admin.confirmMemoryAction({ installationId, actionId: required(options, "--id") }), json);
+    if (sub === "reject") return success(admin.rejectMemoryAction({ installationId, actionId: required(options, "--id") }), json);
+    throw new Error("unknown knowledge action command");
+  }
+  if (action === "digest") {
+    const sub = args[1] ?? "";
+    const options = parseOptions(args.slice(2), ["--installation"]);
+    const installationId = required(options, "--installation");
+    if (sub === "list") return success(admin.memoryDigests(installationId), json);
+    if (sub === "run") return success(admin.runMemoryDigest(installationId), json);
+    throw new Error("unknown knowledge digest command");
+  }
   if (action === "candidate") {
     const candidateAction = args[1] ?? "";
     const optionNames = [

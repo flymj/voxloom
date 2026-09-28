@@ -239,7 +239,7 @@ describe("scheduled routine storage", () => {
     raw.exec("DROP TABLE routine_requests; DROP TABLE routine_run_grants; UPDATE schema_meta SET version=43");
     raw.close();
     const upgraded = Registry.open(path); registries.push(upgraded);
-    expect(upgraded.schemaVersion()).toBe(49); // current registry version (M4)
+    expect(upgraded.schemaVersion()).toBe(50); // current registry version (M5)
     expect(upgraded.getRoutine(routine.routineId)).toMatchObject({ schedule: null, owner: { kind: "operator" }, delivery: { kind: "none" }, deletedAt: null });
     expect(upgraded.getAutomationJob(job.jobId)).toMatchObject({ delivery: { kind: "none" }, deliveryAnnouncementId: "", deliveryError: "" });
     expect(upgraded.listPendingRoutineRequests(now)).toEqual([]);

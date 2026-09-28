@@ -506,7 +506,7 @@ export class Dispatcher {
       return;
     }
     try {
-      const inbox = this.#registry.getInbox(outbound.inboxId);
+      const inbox = this.#registry.getInbox(outbound.replyToInboxId ?? outbound.inboxId);
       if (
         inbox === null ||
         (inbox.event.conversationKind !== "group" &&
@@ -1284,6 +1284,9 @@ export class Dispatcher {
           createdAt: now,
         });
       }
+      // M5: the appended confirmation prompt is an immediate-mode prompt; the
+      // pending entry itself is created in every mode.
+      if (candidate !== null && this.#registry.memoryPrompts(installation.installationId) !== "immediate") candidate = null;
       if (candidate !== null && workspace !== undefined) {
         // The appended confirmation prompt quotes the entry in this inbox's
         // registry card; record the reference (IDs only) so a forget can
@@ -1937,7 +1940,8 @@ export class Dispatcher {
         sessionScopeId: `${installation.installationId}:knowledge-observer:fe${pass.startForgetEpoch}`,
         workspaceId: installation.workspaceId,
         instructionRevision: agent.revision,
-        modelId: agent.modelId,
+        // M5 cost control: the memory model when configured.
+        modelId: agent.memoryModelId ?? agent.modelId,
         messages: messages.map((message) => ({
           messageId: message.messageId,
           direction: message.direction,
@@ -1978,6 +1982,9 @@ export class Dispatcher {
     }
     memory.settleObserverPass(pass.passId, "committed");
     const candidate = result.entry;
+    // M5: only `immediate` prompts right away; `digest` lists the pending
+    // entry in tomorrow's digest and `off` shows it in CLI/console only.
+    if (this.#registry.memoryPrompts(installation.installationId) !== "immediate") return;
     const prompt = candidateConfirmationMessage(candidate.kind, candidate.title, candidate.shortCode);
     this.#enqueuePlain(inbox, prompt, now);
     workspace.retainAssistantMessage({

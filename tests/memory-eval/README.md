@@ -51,7 +51,9 @@ Registry 和嵌入式 Runtime（仅替换模型网关）验证 A→B→A 的新�
   fixture 里的 `pending` 说明保持不变（它描述的是 `8a6322a` 基线）。M3 给 05、06、08 的 Dream 输出加了
   宿主句柄 `source_handles`，06 另加两条只引用发送事件的条目；时间线和消息未变，哈希见 M0-d 协议附录 A；
 - M4（已接入）：MEM-01 的跨天跨成员群档案、MEM-04 的注入不出 installation 已是必须通过的断言；01 的种子加了 `use: profile`，哈希见 M0-d 协议附录 A。harness 现在按宿主实际提交的指令分段（记忆段在提交时由冻结清单渲染），`MEMORY_RETRIEVAL` 计入检索段；
-- M5：冻结后的频率阈值及反馈关联。
+- M5（已接入）：MEM-09/M5 按 `memoryPrompts` 三种模式各回放一次 200 条消息，断言 immediate 只提示 1 次（重复问答去重为同一条目）、
+  digest 与 off 为 0，且三种模式生成的待确认条目数相同；`replay(scenario, { memoryPrompts })` 在绑定时设置模式，fixture 未变。
+  打扰次数的上限仍待 M0-d 冻结：协议里「设上限」填入数字前，MEM-09 的 M5 TODO 保留，上限断言跳过（`test.if`）。
 
 fixture 内容变更后必须重跑基线，不能把不同 fixture 的观测值混成改进证据。
 

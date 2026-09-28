@@ -110,8 +110,8 @@ test("M2-e: 撤销记忆 follows the retire column; 恢复记忆 the restore col
   const official = store.memory().create({ origin: "operator", sourceRuntimeRunId: "op-official", title: "官方条目", content: "操作者确认的内容。",
     learning: null, activate: { tier: "confirmed", actor: operator }, createdAt: Date.now() });
   if (official.outcome !== "created") throw new Error("official");
-  expect(await say(fixture, "retire-other", `撤销记忆 ${confirmed.shortCode}`, "carol")).toContain("普通成员不能");
-  expect(await say(fixture, "retire-official", `撤销记忆 ${official.entry.shortCode}`, "alice")).toContain("普通成员不能");
+  expect(await say(fixture, "retire-other", `撤销记忆 ${confirmed.shortCode}`, "carol")).toContain("你没有权限直接") // M5: an operation proposal instead of a bare refusal;
+  expect(await say(fixture, "retire-official", `撤销记忆 ${official.entry.shortCode}`, "alice")).toContain("你没有权限直接") // M5: an operation proposal instead of a bare refusal;
   expect(await say(fixture, "retire-own", `撤销记忆 ${confirmed.shortCode}`, "alice")).toContain("已撤下");
   expect(store.memory().get(confirmed.candidateId)!.status).toBe("retired");
   expect(await say(fixture, "restore-own", `恢复记忆 ${confirmed.shortCode}`, "bob")).toContain("已恢复");

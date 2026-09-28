@@ -30,7 +30,7 @@ import {
 } from "../domain.ts";
 import type { CodingTaskMessageKind } from "../coding/task-model.ts";
 import { AnnouncementStore } from "../announcements/store.ts";
-import { ANNOUNCEMENT_INDEXES_DDL, ANNOUNCEMENT_MIGRATION_V43, ROBOT_TABLES_DDL } from "../announcements/schema.ts";
+import { ANNOUNCEMENT_INDEXES_DDL, ANNOUNCEMENT_MIGRATION_V43, ANNOUNCEMENT_MIGRATION_V50, ROBOT_TABLES_DDL } from "../announcements/schema.ts";
 import { NotifyRobotStore } from "../notify/robot-store.ts";
 import { ACCOUNT_SCHEMA, AccountStore } from "../accounts/store.ts";
 import { assertConversationFacadeAgent, canFrontConversation } from "../qca/remote-agent.ts";
@@ -61,7 +61,7 @@ function foregroundInstallationId(scope: string): string | null {
   return /^([^:]+):foreground(?::|$)/u.exec(scope)?.[1] ?? null;
 }
 
-export const REGISTRY_SCHEMA_VERSION = 49;
+export const REGISTRY_SCHEMA_VERSION = 50;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const ROUTINE_CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS routine_run_grants(
@@ -142,6 +142,10 @@ CREATE TABLE IF NOT EXISTS memory_upgrade_markers(
   marker_key TEXT PRIMARY KEY, completed_at INTEGER NOT NULL
 );
 `;
+
+/** Group memory M5: installation setting `memoryPrompts`. */
+export type MemoryPromptMode = "immediate" | "digest" | "off";
+export const MEMORY_PROMPT_MODES: readonly MemoryPromptMode[] = ["immediate", "digest", "off"];
 
 export const M4_PRE_SESSION_INVALIDATION_MARKER = "m4_pre_session_invalidation_v1";
 const FOREGROUND_SESSION_SCOPE = /^[^:]+:foreground(?::|$)/u;
@@ -765,7 +769,13 @@ export interface AgentSkillOperationRecord {
 }
 
 export interface OutboundCreate {
+  /**
+   * The queue key (UNIQUE). A host message about an earlier inbox (the M5
+   * 👎 reply) uses its own key and names that inbox in replyToInboxId.
+   */
   inboxId: string;
+  /** Conversation facts (kind, sender) come from this inbox instead of inboxId. */
+  replyToInboxId?: string;
   connectionId: string;
   conversationId: string;
   inboundTransportEventId: string;
@@ -891,6 +901,8 @@ export interface OutboundRecord extends OutboundCreate {
 
 interface AgentRow {
   agent_id: string;
+  /** M5; absent on rows read before the v50 step runs. */
+  memory_model_id?: string | null;
   pzone_access: AgentDefinition["pzoneAccess"];
   display_name: string;
   instructions: string;
@@ -1193,6 +1205,7 @@ interface CodingDeliveryScheduleRow {
 interface OutboundRow {
   outbound_id: string;
   inbox_id: string;
+  reply_inbox_id?: string | null;
   connection_id: string;
   conversation_id: string;
   inbound_transport_event_id: string;
@@ -1260,6 +1273,7 @@ function agentFromRow(row: AgentRow): AgentDefinition {
     pzoneAccess: row.pzone_access,
     instructions: row.instructions,
     modelId: row.model_id,
+    memoryModelId: row.memory_model_id ?? null,
     thinkingEffort: row.thinking_effort,
     capabilityPacks: JSON.parse(row.capability_packs),
     codingExecutionMode: row.coding_execution_mode,
@@ -1678,6 +1692,7 @@ function outboundFromRow(row: OutboundRow): OutboundRecord {
     availableAt: row.available_at,
     providerReceipt: row.provider_receipt,
     lastError: row.last_error,
+    ...(row.reply_inbox_id === null || row.reply_inbox_id === undefined ? {} : { replyToInboxId: row.reply_inbox_id }),
   };
 }
 
@@ -1709,7 +1724,8 @@ function addColumnIfMissing(
     | "message_effects"
     | "routines"
     | "automation_jobs"
-    | "coding_delivery_schedule",
+    | "coding_delivery_schedule"
+    | "outbound",
   column: string,
   definition: string,
 ): void {
@@ -2749,6 +2765,19 @@ export class Registry {
           Registry.onMigrationV49?.(db);
           current = 49;
         }
+        if (current === 49) {
+          // Group memory M5 (plan 2.10.2 M5; the plan's v48). Every existing
+          // installation keeps immediate prompts ("已定默认" 2): the column
+          // default is the value, no row is rewritten.
+          addColumnIfMissing(db, "installations", "memory_prompts",
+            "TEXT NOT NULL DEFAULT 'immediate' CHECK(memory_prompts IN ('immediate','digest','off'))");
+          addColumnIfMissing(db, "agents", "memory_model_id", "TEXT DEFAULT NULL");
+          addColumnIfMissing(db, "agent_revisions", "memory_model_id", "TEXT DEFAULT NULL");
+          // 👎 replies are host messages about an earlier inbox (see enqueueOutbound).
+          addColumnIfMissing(db, "outbound", "reply_inbox_id", "TEXT");
+          db.exec(ANNOUNCEMENT_MIGRATION_V50);
+          current = 50;
+        }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
         }
@@ -2841,13 +2870,14 @@ export class Registry {
     this.db.transaction(() => {
       this.db
         .query(
-          "INSERT INTO agents(agent_id,display_name,instructions,model_id,thinking_effort,capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,kind,qca_agent_id,qca_environment_id,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,1,?,?)",
+          "INSERT INTO agents(agent_id,display_name,instructions,model_id,memory_model_id,thinking_effort,capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,kind,qca_agent_id,qca_environment_id,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,1,?,?)",
         )
         .run(
           agentId,
           parsed.displayName,
           parsed.instructions,
           parsed.modelId,
+          parsed.memoryModelId,
           parsed.thinkingEffort,
           JSON.stringify(parsed.capabilityPacks),
           parsed.codingExecutionMode,
@@ -2908,6 +2938,7 @@ export class Registry {
         pzoneAccess: patch.pzoneAccess ?? current.pzoneAccess,
         instructions: patch.instructions ?? current.instructions,
         modelId: patch.modelId ?? current.modelId,
+        memoryModelId: patch.memoryModelId === undefined ? current.memoryModelId : patch.memoryModelId,
         thinkingEffort: patch.thinkingEffort === undefined ? current.thinkingEffort : patch.thinkingEffort,
         capabilityPacks: patch.capabilityPacks ?? current.capabilityPacks,
         codingExecutionMode:
@@ -2937,7 +2968,7 @@ export class Registry {
       const changed = this.db
         .query(
           `UPDATE agents
-           SET display_name=?,instructions=?,model_id=?,thinking_effort=?,capability_packs=?,coding_execution_mode=?,limits_json=?,
+           SET display_name=?,instructions=?,model_id=?,memory_model_id=?,thinking_effort=?,capability_packs=?,coding_execution_mode=?,limits_json=?,
                knowloom_kb=?,knowloom_kbs=?,dream_time=?,kind=?,qca_agent_id=?,qca_environment_id=?,
                disclose_knowledge_sources=?,disclose_code_paths=?,skills_json=?,pzone_access=?,
                revision=revision+1,updated_at=?
@@ -2947,6 +2978,7 @@ export class Registry {
           parsed.displayName,
           parsed.instructions,
           parsed.modelId,
+          parsed.memoryModelId,
           parsed.thinkingEffort,
           JSON.stringify(parsed.capabilityPacks),
           parsed.codingExecutionMode,
@@ -3018,12 +3050,12 @@ export class Registry {
     this.db
       .query(
         `INSERT INTO agent_revisions(
-           agent_id,revision,display_name,instructions,model_id,thinking_effort,
+           agent_id,revision,display_name,instructions,model_id,memory_model_id,thinking_effort,
            capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,
            kind,qca_agent_id,qca_environment_id,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,
            enabled,created_at
          )
-         SELECT agent_id,revision,display_name,instructions,model_id,thinking_effort,
+         SELECT agent_id,revision,display_name,instructions,model_id,memory_model_id,thinking_effort,
                 capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,
                 kind,qca_agent_id,qca_environment_id,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,
                 enabled,?
@@ -5390,6 +5422,100 @@ export class Registry {
     return this.getDiscovered(installation.connectionId, installation.conversationId)?.conversationKind === "direct" ? "direct" : "group";
   }
 
+  // ---- group memory prompts, digest and redaction (M5) ----
+
+  /** M5: how this installation proactively prompts about memory (default immediate, "已定默认" 2). */
+  memoryPrompts(installationId: string): MemoryPromptMode {
+    const row = this.db.query("SELECT memory_prompts FROM installations WHERE installation_id=?")
+      .get(installationId) as { memory_prompts: string } | null;
+    const mode = row?.memory_prompts;
+    return mode === "digest" || mode === "off" ? mode : "immediate";
+  }
+
+  /** Operator only (CLI/console): `digest` is never switched on from a group message. */
+  setMemoryPrompts(input: { installationId: string; mode: MemoryPromptMode; changedBy: string }): MemoryPromptMode {
+    if (!MEMORY_PROMPT_MODES.includes(input.mode)) throw new Error("memory prompts must be immediate, digest or off");
+    return this.db.transaction(() => {
+      const before = this.getInstallation(input.installationId);
+      if (before === null) throw new Error("installation not found");
+      const previous = this.memoryPrompts(input.installationId);
+      this.db.query("UPDATE installations SET memory_prompts=?,updated_at=? WHERE installation_id=?")
+        .run(input.mode, Date.now(), input.installationId);
+      this.audit("memory_prompts.set", "installation", input.installationId, { from: previous, to: input.mode, changedBy: input.changedBy });
+      return input.mode;
+    }).immediate();
+  }
+
+  /**
+   * M5 mode A effect of `memory_digest`: one confirmed memory_digest
+   * announcement to the installation's own conversation, unique by the
+   * command ID (the events table's UNIQUE(command_id)). The body arrives
+   * rendered by the workspace; the registry never reads workspace rows.
+   */
+  createMemoryDigestAnnouncement(input: {
+    commandId: string; installationId: string; bindingEpoch: number; digestDay: string; body: string; now: number;
+  }): { status: "created"; announcementId: string } | { status: "skipped_inactive" | "cancelled"; reason: string } {
+    const store = this.announcements();
+    const existing = store.forCommand(input.commandId, "draft_created");
+    if (existing !== null) return { status: "created", announcementId: existing.announcementId };
+    const installation = this.getInstallation(input.installationId);
+    if (installation === null || installation.state !== "active" || !installation.enabled) {
+      return { status: "skipped_inactive", reason: "installation_inactive" };
+    }
+    if (installation.bindingEpoch !== input.bindingEpoch) return { status: "cancelled", reason: "binding_epoch_changed" };
+    const agent = this.resolveInstallationAgent(installation);
+    if (agent === null || !agent.enabled) return { status: "skipped_inactive", reason: "agent_unavailable" };
+    const inbox = this.latestConversationInbox(installation.connectionId, installation.conversationId);
+    const discovered = this.getDiscovered(installation.connectionId, installation.conversationId);
+    const conversationKind = discovered?.conversationKind ?? inbox?.event.conversationKind;
+    if (inbox === null || (conversationKind !== "group" && conversationKind !== "direct")) {
+      return { status: "skipped_inactive", reason: "no_conversation_context" };
+    }
+    const announcementId = `memory-digest-${createHash("sha256").update(input.commandId).digest("hex").slice(0, 32)}`;
+    const draft = store.createDraft({
+      commandId: input.commandId,
+      announcementId,
+      agentId: agent.agentId,
+      agentRevision: agent.revision,
+      agentDisplayName: agent.displayName,
+      prompt: `群记忆每日汇总 ${input.digestDay}`,
+      body: input.body,
+      origin: "memory_digest",
+      targets: [{
+        kind: "conversation",
+        targetId: installation.installationId,
+        installationId: installation.installationId,
+        provider: installation.provider,
+        connectionId: installation.connectionId,
+        conversationId: installation.conversationId,
+        conversationKind,
+        senderId: inbox.event.senderId,
+        displayName: discovered?.displayName.trim() || (conversationKind === "group" ? "群聊" : "单聊"),
+      }],
+      now: input.now,
+    });
+    if (draft.status === "draft") {
+      store.confirm({ commandId: `${input.commandId}:confirm`, announcementId, expectedRevision: draft.revision, now: input.now });
+    }
+    return { status: "created", announcementId };
+  }
+
+  /** M5, C6: announcements created by these digest commands get their event text rewritten. */
+  redactDigestAnnouncements(input: { commandIds: readonly string[]; forgetId: string; now: number }): { announcements: string[]; events: number } {
+    const store = this.announcements();
+    const announcements: string[] = [];
+    let events = 0;
+    for (const commandId of input.commandIds) {
+      const announcement = store.forCommand(commandId);
+      if (announcement === null) continue;
+      const result = store.redact({ commandId: `redact:${announcement.announcementId}:${input.forgetId}`,
+        announcementId: announcement.announcementId, forgetId: input.forgetId, now: input.now });
+      if (result.redacted) announcements.push(announcement.announcementId);
+      events += result.events;
+    }
+    return { announcements, events };
+  }
+
   getAppliedMemoryCommand(commandId: string): { appliedAt: number; resultJson: string } | null {
     return this.db.query("SELECT applied_at AS appliedAt, result_json AS resultJson FROM applied_memory_commands WHERE command_id=?")
       .get(commandId) as { appliedAt: number; resultJson: string } | null;
@@ -6930,7 +7056,7 @@ export class Registry {
           inboundTransportEventId: input.inboundTransportEventId,
           body: input.body,
         };
-        if (!sameRecord(comparable, replayIdentity)) {
+        if (!sameRecord(comparable, replayIdentity) || (existing.replyToInboxId ?? null) !== (input.replyToInboxId ?? null)) {
           throw new PersistenceConflictError("outbound replay differs");
         }
         return existing;
@@ -6939,11 +7065,12 @@ export class Registry {
       const now = Date.now();
       this.db
         .query(
-          "INSERT INTO outbound(outbound_id,inbox_id,connection_id,conversation_id,inbound_transport_event_id,body_json,status,available_at,created_at,updated_at) VALUES(?,?,?,?,?,?,'pending',?,?,?)",
+          "INSERT INTO outbound(outbound_id,inbox_id,reply_inbox_id,connection_id,conversation_id,inbound_transport_event_id,body_json,status,available_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,'pending',?,?,?)",
         )
         .run(
           outboundId,
           input.inboxId,
+          input.replyToInboxId ?? null,
           input.connectionId,
           input.conversationId,
           input.inboundTransportEventId,

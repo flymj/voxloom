@@ -118,7 +118,7 @@ function legacyWorkspace() {
 test("v18 migration backfills every status and preserves data and codes on subsequent opens", () => {
   const { config, first, second } = legacyWorkspace();
   let store = open(config);
-  expect(store.identity().schemaVersion).toBe(22); // current workspace version (M4)
+  expect(store.identity().schemaVersion).toBe(23); // current workspace version (M5)
   const rows = store.listDynamicCandidates();
   expect(rows).toHaveLength(2);
   for (const row of rows) expect(row.shortCode).toMatch(/^[A-Z2-7]{6}$/u);

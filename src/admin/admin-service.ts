@@ -54,6 +54,9 @@ import {
 import { DynamicKnowledgeService } from "../knowledge/dynamic-service.ts";
 import type { MemoryActor, MemoryStatus, MemoryTier } from "../knowledge/memory-lifecycle.ts";
 import { drainMemoryOutbox } from "../knowledge/memory-outbox.ts";
+import { MemoryDigestService } from "../knowledge/memory-digest.ts";
+import type { MemoryActionKind, MemoryActionStatus } from "../knowledge/memory-actions.ts";
+import type { MemoryPromptMode } from "../storage/registry.ts";
 
 const OPERATOR_CLI: MemoryActor = { actorId: null, role: "operator", via: "cli" };
 import { KnowledgeImportService } from "../knowledge/import-service.ts";
@@ -1421,6 +1424,50 @@ export class AdminService {
     this.installation(input.installationId);
     return { removed: this.#registry.removeMemorySteward({ installationId: input.installationId, actorId: input.actorId,
       removedBy: `operator:${input.via ?? "cli"}` }) };
+  }
+
+  // ---- group memory M5: prompts, operation proposals, digests ----
+
+  memoryPrompts(installationId: string) {
+    this.installation(installationId);
+    return { installationId, memoryPrompts: this.#registry.memoryPrompts(installationId) };
+  }
+
+  /** Operator only; `digest` is enabled per installation by hand ("已定默认" 2). */
+  setMemoryPrompts(input: { installationId: string; mode: MemoryPromptMode; via?: "cli" | "console" }) {
+    this.installation(input.installationId);
+    return { installationId: input.installationId,
+      memoryPrompts: this.#registry.setMemoryPrompts({ installationId: input.installationId, mode: input.mode, changedBy: `operator:${input.via ?? "cli"}` }) };
+  }
+
+  listMemoryActions(input: { installationId: string; status?: MemoryActionStatus }) {
+    return this.#memory(input.installationId).store.memoryActions().list(input.status);
+  }
+
+  proposeMemoryAction(input: { installationId: string; action: MemoryActionKind; candidateIds: string[]; proposerActorId?: string | null }) {
+    return this.#memory(input.installationId).store.memoryActions().propose({ action: input.action, candidateIds: input.candidateIds,
+      proposerActorId: input.proposerActorId ?? null, source: "member" }).action;
+  }
+
+  confirmMemoryAction(input: { installationId: string; actionId: string }) {
+    return this.#memory(input.installationId).store.memoryActions().confirm(input.actionId, OPERATOR_CLI);
+  }
+
+  rejectMemoryAction(input: { installationId: string; actionId: string }) {
+    return this.#memory(input.installationId).store.memoryActions().reject(input.actionId, OPERATOR_CLI);
+  }
+
+  memoryDigests(installationId: string) {
+    return this.#memory(installationId).store.memoryDigests().list();
+  }
+
+  /** Manual trigger: the same (installation, day) row and command as the scheduler's tick. */
+  runMemoryDigest(installationId: string, now = Date.now()) {
+    const installation = this.installation(installationId);
+    if (this.#registry.memoryPrompts(installationId) !== "digest") throw new Error("memory digest requires memoryPrompts=digest");
+    const row = new MemoryDigestService(this.#registry, this.#workspaces).planFor(installation, now);
+    if (row === null) throw new Error("memory digest needs an active, enabled installation");
+    return row;
   }
 
   retireMemoryEntries(input: { installationId: string; tier?: MemoryTier; origin?: string }) {

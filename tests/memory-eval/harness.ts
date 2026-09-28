@@ -54,7 +54,12 @@ export interface RunCapture {
 }
 
 /** No simulated memory policy: production Dispatcher, Dream and SQLite do all writes. */
-export async function replay(scenario: ReplayFixture) {
+export interface ReplayOptions {
+  /** M5: per-group `memoryPrompts`, applied when the group is first bound (operator setting, not fixture content). */
+  memoryPrompts?: Record<string, "immediate" | "digest" | "off">;
+}
+
+export async function replay(scenario: ReplayFixture, options: ReplayOptions = {}) {
   const fixture = makeDispatchFixture();
   const root = dirname(fixture.registry.chatDatabase().filename);
   let registry = fixture.registry;
@@ -86,6 +91,8 @@ export async function replay(scenario: ReplayFixture) {
     }
     installations.set(group, installation.installationId);
     agents.set(group, sharedAgent ?? installation.agentId);
+    const prompts = options.memoryPrompts?.[group];
+    if (prompts !== undefined) registry.setMemoryPrompts({ installationId: installation.installationId, mode: prompts, changedBy: "operator:replay" });
   }
   function snapshot(group: string) {
     const workspace = store(group);

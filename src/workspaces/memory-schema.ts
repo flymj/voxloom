@@ -316,9 +316,59 @@ const MEMORY_INJECTION_TABLES = `
   CREATE INDEX IF NOT EXISTS idx_memory_tool_reads_session ON memory_tool_reads(runtime_session_id);
 `;
 
+/**
+ * Group memory M5 (plan 2.10.2 M5). C8: none of these tables stores entry
+ * text. memory_actions keeps candidate IDs and revisions; digests keep the
+ * listed candidate IDs and revisions of every generated revision, so a
+ * forget can find each announcement that quoted the entry (C6) without
+ * touching digests that only listed other entries.
+ */
+const MEMORY_M5_TABLES = `
+  CREATE TABLE IF NOT EXISTS memory_actions(
+    action_id TEXT PRIMARY KEY,
+    short_code TEXT NOT NULL UNIQUE,
+    action TEXT NOT NULL CHECK(action IN ('retire','supersede','restore')),
+    targets_json TEXT NOT NULL,
+    proposer_actor_id TEXT,
+    source TEXT NOT NULL CHECK(source IN ('feedback','agent_tool','member')),
+    status TEXT NOT NULL CHECK(status IN ('pending','applied','rejected','stale')),
+    result_json TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL,
+    decided_at INTEGER,
+    decided_by_actor_id TEXT,
+    source_event_id TEXT UNIQUE
+  );
+  CREATE INDEX IF NOT EXISTS idx_memory_actions_status ON memory_actions(status, created_at);
+  CREATE TABLE IF NOT EXISTS memory_digests(
+    installation_id TEXT NOT NULL,
+    digest_day TEXT NOT NULL,
+    cutoff_at INTEGER NOT NULL,
+    binding_epoch INTEGER NOT NULL,
+    revision_seq INTEGER NOT NULL DEFAULT 0,
+    candidate_refs_json TEXT NOT NULL DEFAULT '[]',
+    command_id TEXT,
+    announcement_id TEXT,
+    status TEXT NOT NULL CHECK(status IN ('planned','queued','delivered','cancelled','skipped_empty','skipped_inactive')),
+    status_reason TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY(installation_id, digest_day)
+  );
+  CREATE TABLE IF NOT EXISTS memory_digest_revisions(
+    command_id TEXT PRIMARY KEY,
+    installation_id TEXT NOT NULL,
+    digest_day TEXT NOT NULL,
+    revision_seq INTEGER NOT NULL,
+    candidate_refs_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE(installation_id, digest_day, revision_seq)
+  );
+`;
+
 export function ensureMemorySchema(db: Database, now: number): void {
   db.exec(MEMORY_TABLES);
   db.exec(MEMORY_INJECTION_TABLES);
+  db.exec(MEMORY_M5_TABLES);
   // M4: diagnostics only (plan "knowledge_queries 增加 inbox_id").
   if (tableExists(db, "knowledge_queries")) addColumn(db, "knowledge_queries", "inbox_id", "TEXT");
   if (!tableExists(db, "dynamic_candidates")) db.exec(DYNAMIC_CANDIDATES_V21);

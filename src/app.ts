@@ -1,5 +1,6 @@
 import { ChatAdapter, ensureChatConnection } from "./channels/chat/adapter.ts";
 import { drainMemoryOutbox } from "./knowledge/memory-outbox.ts";
+import { handleNegativeFeedback } from "./knowledge/memory-feedback.ts";
 import type { AcceptFeedback, ChannelHealth } from "./channels/contracts.ts";
 import { accessSync, constants, mkdirSync, realpathSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
@@ -282,6 +283,13 @@ export function createFeedbackAcceptance(
         occurredAt: feedback.occurredAt,
         recordedAt,
       });
+    }
+    if (feedback.sentiment === "negative") {
+      // M5 👎: a retire proposal for the entries this answer was submitted
+      // with. Idempotent by the feedback event ID, so a replayed callback
+      // (inserted=false) completes a proposal an interrupted first attempt
+      // did not finish, and never creates a second one.
+      handleNegativeFeedback({ registry, store, installation, inbox, feedback, now: recordedAt });
     }
     if (recorded.inserted && feedback.sentiment === "positive") {
       const messages = store.listConversationMessages();

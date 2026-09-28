@@ -59,7 +59,7 @@ test("M3 stewards: registry v48 table, CLI add/list/remove, every write audited"
     if (result.code !== 0) throw new Error(result.stderr);
     return JSON.parse(result.stdout);
   };
-  expect(fixture.registry.schemaVersion()).toBe(49); // current (M4)
+  expect(fixture.registry.schemaVersion()).toBe(50); // current (M5)
   expect(await cli("add", "--actor", "carol")).toMatchObject({ installationId: installation.installationId, actorId: "carol", addedBy: "operator:cli" });
   expect(await cli("add", "--actor", "carol")).toMatchObject({ actorId: "carol" });
   expect((await cli("list")).map((row: { actorId: string }) => row.actorId)).toEqual(["carol"]);
@@ -88,7 +88,7 @@ test("M3 registry v47 → v48 creates only the steward table; workspace rows (le
   raw.close();
   const upgraded = Registry.open(path);
   try {
-    expect(upgraded.schemaVersion()).toBe(49); // v47 → current (M4)
+    expect(upgraded.schemaVersion()).toBe(50); // v47 → current (M5)
     expect(upgraded.listMemoryStewards(installation.installationId)).toEqual([]);
     const reopened = fixture.workspaceManager.open(installation);
     expect(JSON.stringify(rows())).toBe(before);
@@ -169,11 +169,11 @@ test("M3 authorizeLifecycle with real stewards: members cannot retire or restore
     learning: null, activate: { tier: "confirmed", actor: operator, use: "profile" }, createdAt: Date.now() });
   if (created.outcome !== "created") throw new Error("seed");
   const code = created.entry.shortCode;
-  expect(await say(`撤销记忆 ${code}`, "bob")).toContain("普通成员不能撤下或恢复");
+  expect(await say(`撤销记忆 ${code}`, "bob")).toContain("你没有权限直接") // M5: refused members get an operation proposal, nothing executes;
   expect(store.memory().get(created.entry.candidateId)!.status).toBe("active");
   fixture.registry.addMemorySteward({ installationId: installation.installationId, actorId: "carol", addedBy: "operator:cli" });
   expect(await say(`撤销记忆 ${code}`, "carol")).toContain("已撤下");
-  expect(await say(`恢复记忆 ${code}`, "bob")).toContain("普通成员不能撤下或恢复");
+  expect(await say(`恢复记忆 ${code}`, "bob")).toContain("你没有权限直接") // M5: refused members get an operation proposal, nothing executes;
   expect(await say(`恢复记忆 ${code}`, "carol")).toContain("已恢复");
   expect(store.memory().get(created.entry.candidateId)).toMatchObject({ status: "active", use: "profile" });
   // A steward may not change or clear someone else's member settings.
@@ -193,7 +193,7 @@ test("M3 a retrieval entry a steward confirmed in the group is closed to its pro
   await say(`确认沉淀 ${byMember.shortCode}`, "bob");
   expect(store.memory().get(bySteward.candidateId)).toMatchObject({ status: "active", use: "retrieval", confirmedByActorId: "carol", confirmedVia: "group" });
   // Proposer alice: the steward-confirmed row belongs to the "由管理人或操作者确认" row of the matrix.
-  expect(await say(`撤销记忆 ${bySteward.shortCode}`, "alice")).toContain("普通成员不能撤下或恢复");
+  expect(await say(`撤销记忆 ${bySteward.shortCode}`, "alice")).toContain("你没有权限直接") // M5: refused members get an operation proposal, nothing executes;
   expect(store.memory().get(bySteward.candidateId)!.status).toBe("active");
   expect(await say(`撤销记忆 ${byMember.shortCode}`, "alice")).toContain("已撤下");
 }, 60_000);
@@ -224,7 +224,7 @@ test("M3 legacy_auto: Dream duplicates are treated as existing, members cannot p
   expect(snapshot()).toBe(before);
   const code = legacy.entry.shortCode;
   expect(await say(`确认沉淀 ${code}`, "bob")).toContain("需要由管理人或操作者确认");
-  expect(await say(`撤销记忆 ${code}`, "bob")).toContain("普通成员不能撤下或恢复");
+  expect(await say(`撤销记忆 ${code}`, "bob")).toContain("你没有权限直接") // M5: refused members get an operation proposal, nothing executes;
   expect(snapshot()).toBe(before);
   fixture.registry.addMemorySteward({ installationId: installation.installationId, actorId: "carol", addedBy: "operator:cli" });
   expect(await say(`确认沉淀 ${code}`, "carol")).toContain("只在检索时使用");
