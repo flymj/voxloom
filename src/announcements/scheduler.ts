@@ -182,6 +182,15 @@ export class AnnouncementScheduler {
         });
         return true;
       }
+      if (!decision.deliver && decision.retry === true) {
+        // Not settled in the workspace yet: try again later, never cancel.
+        store.settleDelivery({
+          announcementId: claimed.announcement.announcementId, targetId: claimed.target.targetId,
+          workerId: this.#workerId, outcome: "transient_failure", providerMessageId: "",
+          error: "memory digest awaiting workspace settle", now: at(now),
+        });
+        return true;
+      }
       if (!decision.deliver) {
         store.cancelDigest({ commandId: `digest-cancel:${claimed.announcement.announcementId}`,
           announcementId: claimed.announcement.announcementId, reason: decision.reason, now: at(now) });
@@ -520,20 +529,32 @@ export class AnnouncementScheduler {
         const installation = this.#registry.getInstallation(target.installationId);
         if (installation === null) return;
         const store = this.#workspaces.open(installation);
-        // M5: a delivered digest is host-rendered from current entries; its
-        // copy carries the listed IDs so a forget deletes it (C5).
-        const digestRefs = announcement.origin === "memory_digest" ? this.#memoryDigests.delivered(announcement, now) : undefined;
-        store.retainAnnouncementMessage({
-          announcementId: announcement.announcementId,
-          targetId: target.targetId,
-          agentId: announcement.agentId,
-          agentDisplayName: announcement.agentDisplayName,
-          text: this.#publicBody(announcement),
-          recordedAt: now,
-          // Operator broadcasts are operator-approved text, not a Run output.
-          sourceForgetEpoch: announcement.origin === "operator" || announcement.origin === "memory_digest" ? store.memory().forgetEpoch() : null,
-          ...(digestRefs === undefined ? {} : { memoryRefs: digestRefs }),
-        });
+        if (announcement.origin === "memory_digest") {
+          // M5 (Codex B1): the copy carries the listed IDs (C5) and is kept
+          // only if no listed entry was forgotten meanwhile, checked in the
+          // same workspace transaction that writes it; never an epoch label.
+          const digestRefs = this.#memoryDigests.delivered(announcement, now);
+          if (digestRefs !== null) store.retainDigestAnnouncementMessage({
+            announcementId: announcement.announcementId,
+            targetId: target.targetId,
+            agentId: announcement.agentId,
+            agentDisplayName: announcement.agentDisplayName,
+            text: this.#publicBody(announcement),
+            recordedAt: now,
+            candidateIds: digestRefs,
+          });
+        } else {
+          store.retainAnnouncementMessage({
+            announcementId: announcement.announcementId,
+            targetId: target.targetId,
+            agentId: announcement.agentId,
+            agentDisplayName: announcement.agentDisplayName,
+            text: this.#publicBody(announcement),
+            recordedAt: now,
+            // Operator broadcasts are operator-approved text, not a Run output.
+            sourceForgetEpoch: announcement.origin === "operator" ? store.memory().forgetEpoch() : null,
+          });
+        }
       }
       this.#registry.announcements().markMemoryRetained({
         announcementId: announcement.announcementId,

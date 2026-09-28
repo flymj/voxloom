@@ -138,32 +138,62 @@ export type RememberClass =
 
 const ENGLISH_REPLY = /^(?:我|请)?.{0,6}(?:用|要|希望)?(?:英文|英语)(?:回复|回答|交流)/u;
 const CHINESE_REPLY = /^(?:我|请)?.{0,6}(?:用|要|希望)?(?:中文|汉语)(?:回复|回答|交流)/u;
+/**
+ * Leading request words and time adverbs are not the subject: they are
+ * stripped (repeatedly) before the subject rules run, so "今天张三的生日…"
+ * and "请记一下我下周请假" are read like "张三的生日…" / "我下周请假"
+ * (Codex review B3).
+ */
+const LEADING_FILLER = /^(?:请|麻烦|帮忙|帮我|记一下|记下|记住|注意|提醒一下|大家注意|今天|明天|昨天|后天|前天|今晚|明早|下周[一二三四五六日天]?|上周[一二三四五六日天]?|本周|这周|下个?月|上个?月|本月|最近|刚才|刚刚|现在|以后|之后|其实|另外|还有|就是)[，,:：\s]*/u;
 /** About the speaker. */
 const FIRST_PERSON = /^(?:我|我的|本人|俺|咱)(?!们)/u;
 const PREFERENCE = "(?:喜欢|偏好|习惯|讨厌|不喜欢|不爱)";
-const PERSONAL_ATTRIBUTE = "(?:生日|年龄|住在|家住|在看病|看病|生病|住院|怀孕|请假|过敏|爱吃|不吃|身体)";
+const PERSONAL_ATTRIBUTE = "(?:生日|年龄|岁数|几岁|住在|家住|老家|在看病|看病|生病|病了|住院|出院|怀孕|请假|休假|病假|产假|婚假|过敏|爱吃|不吃|身体|结婚|离婚|订婚|男朋友|女朋友|对象|老婆|老公|孩子|家人|父母|体重|身高|血型|星座|离职|辞职)";
 /** A pronoun, an @mention or a colleague reference as the subject. */
 const PRONOUN_SUBJECT = new RegExp(`(?:^|[，,。；;\\s])(?:他|她|TA|ta|某人|有人|某位|那位|这位|同事|同学|@[^\\s，,。]{1,32}?)\\s*(?:的)?\\s*(?:${PREFERENCE}|${PERSONAL_ATTRIBUTE})`, "u");
-/** A short name as the subject: 2–3 Han characters or a Latin handle. */
+/**
+ * A short name as the subject: 2–3 Han characters or a Latin handle,
+ * optionally followed by 的, then the attribute. Anchored (sentence or
+ * clause start) it names a person; found only mid-sentence it cannot tell a
+ * name from surrounding words, so it is at least uncertain.
+ */
 const NAME_SUBJECT = (attribute: string) =>
-  new RegExp(`(?:^|[，,。；;\\s])([\\p{Script=Han}]{2,3}|[A-Za-z][A-Za-z0-9_.-]{1,31})\\s*(?:的)?\\s*${attribute}`, "u");
+  new RegExp(`(?:^|[，,。；;:：\\s])([\\p{Script=Han}]{2,3}|[A-Za-z][A-Za-z0-9_.-]{1,31})\\s*(?:的)?\\s*${attribute}`, "u");
+const NAME_ANYWHERE = (attribute: string) =>
+  new RegExp(`([\\p{Script=Han}]{2,3}|[A-Za-z][A-Za-z0-9_.-]{1,31})\\s*(?:的)?\\s*${attribute}`, "u");
+/** Time words inside a sentence ("李四下周住院") are not part of the subject. */
+const TIME_WORDS = /(?:今天|明天|昨天|后天|前天|今晚|明早|下周[一二三四五六日天]?|上周[一二三四五六日天]?|本周|这周|下个?月|上个?月|本月|最近|刚才|刚刚|以后|之后)/gu;
 /** Subjects that name the group, not a person. */
-const GROUP_SUBJECT = /(?:组|队|群|部|司|项目|大家|我们|全员|所有人|本群|团队|客户)/u;
+const GROUP_SUBJECT = /(?:组|队|群|部|司|项目|大家|我们|全员|所有人|本群|团队|客户|公司|版本|系统|服务|产品)/u;
 const SENSITIVE = /(?:看病|生病|病情|住院|手术|怀孕|体检|身体状况|工资|薪资|薪水|收入|离婚|婚姻|家庭住址|住址|手机号|电话号码|身份证|宗教|信仰|性取向|隐私|私事)/u;
+const ATTRIBUTE_ANYWHERE = new RegExp(PERSONAL_ATTRIBUTE, "u");
+
+function stripLeadingFiller(text: string): string {
+  let current = text;
+  for (let guard = 0; guard < 8; guard++) {
+    const next = current.replace(LEADING_FILLER, "");
+    if (next === current) return current;
+    current = next;
+  }
+  return current;
+}
 
 /**
  * Host rule for `记住：`. Group installations never keep personal facts:
  * reply language maps to the member setting, content about one person is
  * refused, and content the rule cannot place is held for a steward
  * (plan M3: "判断不了时，按 group 候选处理，进入 pending，由管理人确认").
- * A direct installation has one human, so its entries belong to the
- * conversation itself (plan "附加规则").
+ * A personal attribute whose subject is not clearly the group is never
+ * `group` (never active/profile directly): it is personal when a person is
+ * named, otherwise uncertain. A direct installation has one human, so its
+ * entries belong to the conversation itself (plan "附加规则").
  */
 export function classifyRemember(body: string, installationKind: InstallationKind): RememberClass {
-  const text = body.normalize("NFKC").trim();
-  if (ENGLISH_REPLY.test(text)) return { kind: "member_setting", key: "reply_language", value: "en" };
-  if (CHINESE_REPLY.test(text)) return { kind: "member_setting", key: "reply_language", value: "zh" };
+  const raw = body.normalize("NFKC").trim();
+  if (ENGLISH_REPLY.test(raw)) return { kind: "member_setting", key: "reply_language", value: "en" };
+  if (CHINESE_REPLY.test(raw)) return { kind: "member_setting", key: "reply_language", value: "zh" };
   if (installationKind === "direct") return { kind: "group" };
+  const text = stripLeadingFiller(raw).replace(TIME_WORDS, "");
   if (FIRST_PERSON.test(text)) return { kind: "personal" };
   if (PRONOUN_SUBJECT.test(text)) return { kind: "personal" };
   const personal = NAME_SUBJECT(PERSONAL_ATTRIBUTE).exec(text);
@@ -172,6 +202,11 @@ export function classifyRemember(body: string, installationKind: InstallationKin
   // "张三偏好…" and "项目组偏好…" read alike: a steward decides.
   if (preference !== null && !GROUP_SUBJECT.test(preference[1]!)) return { kind: "uncertain" };
   if (SENSITIVE.test(text)) return { kind: "uncertain" };
+  // A personal attribute whose subject is not clearly the group: never directly group.
+  if (ATTRIBUTE_ANYWHERE.test(text)) {
+    const subject = personal ?? NAME_ANYWHERE(PERSONAL_ATTRIBUTE).exec(text);
+    if (subject === null || !GROUP_SUBJECT.test(subject[1]!)) return { kind: "uncertain" };
+  }
   return { kind: "group" };
 }
 

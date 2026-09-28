@@ -83,7 +83,7 @@ function ensureDynamicCandidateShortCodes(database: Database, generate: () => st
   }
 }
 
-export const WORKSPACE_SCHEMA_VERSION = 23;
+export const WORKSPACE_SCHEMA_VERSION = 24;
 /**
  * M2-c/M2-d read filter for group memory: only active group rows that have
  * not expired. Expiry is checked at read time, not by the hourly cleanup.
@@ -1033,7 +1033,7 @@ export class WorkspaceStore {
           return;
         }
         if (
-          ![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
+          ![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
           existing.workspace_id !== workspaceId ||
           existing.installation_id !== installationId
         ) {
@@ -1882,6 +1882,50 @@ export class WorkspaceStore {
     });
   }
 
+  /**
+   * M5 digest copy after a successful send (Codex review B1). The sent text
+   * was rendered before the send; a forget may have run while the send was
+   * in flight. In one IMMEDIATE transaction (serialized with forget) the
+   * copy is kept only if none of the listed entries is forgotten or gone,
+   * and it never gets an epoch label: host rendering of pending entries is
+   * not a learning input, and text captured before a forget must not be
+   * relabelled with the current epoch. Returns whether a copy was kept.
+   */
+  retainDigestAnnouncementMessage(input: {
+    announcementId: string;
+    targetId: string;
+    agentId: string;
+    agentDisplayName: string;
+    text: string;
+    recordedAt: number;
+    candidateIds: readonly string[];
+  }): { retained: boolean; reason: "retained" | "entry_forgotten" | "duplicate" } {
+    this.#assertOpen();
+    return this.#database.transaction(() => {
+      const read = this.#database.query("SELECT status FROM dynamic_candidates WHERE candidate_id=?");
+      for (const id of input.candidateIds) {
+        const row = read.get(id) as { status: string } | null;
+        if (row === null || row.status === "forgotten") return { retained: false, reason: "entry_forgotten" as const };
+      }
+      const inserted = this.#retainMessage({
+        sourceForgetEpoch: null,
+        memoryRefs: input.candidateIds,
+        messageId: crypto.randomUUID(),
+        retentionKey: `announcement:${input.announcementId}:${input.targetId}`,
+        inboxId: null,
+        runtimeRunId: `announcement:${input.announcementId}`,
+        direction: "assistant",
+        messageType: "announcement",
+        actorId: input.agentId,
+        actorDisplayName: input.agentDisplayName,
+        text: input.text,
+        occurredAt: input.recordedAt,
+        recordedAt: input.recordedAt,
+      });
+      return { retained: inserted, reason: inserted ? "retained" as const : "duplicate" as const };
+    }).immediate();
+  }
+
   retainFeedbackMessage(input: {
     providerEventId: string;
     actorId: string;
@@ -2353,6 +2397,14 @@ export class WorkspaceStore {
   }
 
   /** L8: the source epoch frozen on the logical coding task at admission. */
+  /** Codex D3: the binding epoch frozen at task admission; null for tasks admitted before it existed. */
+  getCodingTaskBindingEpoch(taskId: string): number | null {
+    this.#assertOpen();
+    const row = this.#database.query("SELECT binding_epoch FROM coding_tasks WHERE task_id=?")
+      .get(taskId) as { binding_epoch: number | null } | null;
+    return row?.binding_epoch ?? null;
+  }
+
   getCodingTaskSourceForgetEpoch(taskId: string): number | null {
     this.#assertOpen();
     const row = this.#database.query("SELECT source_forget_epoch FROM coding_tasks WHERE task_id=?")
@@ -3540,8 +3592,13 @@ export class WorkspaceStore {
   createCodingTask(
     record: CodingTaskRecord,
     initialMessageEffect?: Omit<CodingTaskMessageEffect, "contentDigest">,
-    /** L8: written in the admitting transaction; never refreshed afterwards. */
-    lineage: { sourceForgetEpoch: number | null } = { sourceForgetEpoch: null },
+    /**
+     * L8: written in the admitting transaction; never refreshed afterwards.
+     * bindingEpoch (Codex review D3, safer default): the installation's
+     * binding epoch at admission; a memory grant minted later for this task
+     * uses it, never the epoch current at grant time.
+     */
+    lineage: { sourceForgetEpoch: number | null; bindingEpoch?: number | null } = { sourceForgetEpoch: null },
   ): CodingTaskRecord {
     this.#assertOpen();
     if (record.installationId !== this.#identity.installationId) {
@@ -3618,6 +3675,7 @@ export class WorkspaceStore {
       record.completedAt,
       record.updatedAt,
       lineage.sourceForgetEpoch,
+      lineage.bindingEpoch ?? null,
     ];
     return this.#database.transaction(() => {
       const placeholders = values.map(() => "?").join(",");
@@ -3635,7 +3693,7 @@ export class WorkspaceStore {
              parent_runtime_run_id,resume_id,
              child_runtime_run_ids_json,integration_state,result_text,error_text,
              notification_state,public_projection_json,public_projection_digest,
-             admitted_at,started_at,completed_at,updated_at,source_forget_epoch
+             admitted_at,started_at,completed_at,updated_at,source_forget_epoch,binding_epoch
            ) VALUES(${placeholders})`,
         )
         .run(...values);

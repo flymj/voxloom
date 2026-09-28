@@ -142,7 +142,8 @@ function resolveMaxConcurrentInbox(
 }
 
 export interface RuntimePort extends UnifiedIntakePort {
-  prepareForegroundReplay?(inboxId: string, currentForgetEpoch?: number): Promise<import("../storage/registry.ts").InboxRunAdmission | null>;
+  prepareForegroundReplay?(inboxId: string, currentForgetEpoch?: number,
+    memory?: import("../knowledge/memory-profile.ts").ForegroundMemoryPort): Promise<import("../storage/registry.ts").InboxRunAdmission | null>;
   supportsImageInput?(modelId: string): Promise<boolean>;
   hasPendingQuestion?(sessionScopeId: string, correlationId?: string, currentForgetEpoch?: number): Promise<boolean>;
   run(
@@ -616,8 +617,14 @@ export class Dispatcher {
       }
 
       // M1-e forget branch: an unaccepted freeze from an older forget epoch is dropped.
-      const replayEpoch = this.#workspaces?.open(installation).memory().forgetEpoch();
-      const admission = await this.#runtime.prepareForegroundReplay?.(inbox.inboxId, replayEpoch) ?? null;
+      const replayStore = this.#workspaces?.open(installation);
+      const replayEpoch = replayStore?.memory().forgetEpoch();
+      // Codex N1: recovery binds the manifest (mode C step 5) here, with a
+      // port over the frozen rows, so an inbox that ends early below (Agent or
+      // installation disabled, no streaming) still leaves them submitted.
+      const replayPort = replayStore === undefined ? undefined
+        : new ForegroundMemoryInjection(replayStore.memoryInjections(), planForegroundMemory({ entries: [], retrieval: [], senderId: event.senderId, now }));
+      const admission = await this.#runtime.prepareForegroundReplay?.(inbox.inboxId, replayEpoch, replayPort) ?? null;
       const agent = admission === null ? this.#registry.resolveInstallationAgent(installation)
         : this.#registry.getAgentRevision(admission.agentId, admission.agentRevision);
       if (!installation.enabled || agent === null || !agent.enabled) {

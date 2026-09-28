@@ -238,6 +238,8 @@ interface CandidateRow {
   proposer_actor_id: string | null;
   confirmed_by_actor_id: string | null;
   confirmed_via: MemoryVia | null;
+  /** Codex D1 (safer default): the confirmer's role frozen at confirmation; NULL for rows confirmed before it existed. */
+  confirmed_role?: MemoryActorRole | null;
   created_by_agent_id: string | null;
   supersedes_candidate_id: string | null;
   restored_from: string | null;
@@ -337,6 +339,19 @@ export interface MemoryListFilter {
   status?: MemoryStatus;
   origin?: string;
   tier?: MemoryTier;
+}
+
+/**
+ * Codex review D1, safer default pending the owner's written decision: who
+ * confirmed an entry is a historical fact. The confirmer's role is frozen
+ * when the entry is confirmed, and later changes to the steward list neither
+ * widen nor narrow what ordinary members may do with it. Only an entry
+ * frozen as confirmed by an ordinary member in the group is open to its own
+ * proposer or confirmer; an unknown role (rows confirmed before the freeze)
+ * is treated as privileged, i.e. closed.
+ */
+function confirmedByPrivileged(row: { confirmed_via: MemoryVia | null; confirmed_role?: MemoryActorRole | null }): boolean {
+  return row.confirmed_via === "group" && row.confirmed_role !== "member";
 }
 
 export class MemoryLifecycleService {
@@ -478,6 +493,11 @@ export class MemoryLifecycleService {
   /** M3 host validation refused a Dream entry; the audit keeps the reason, never the text. */
   recordDreamRejection(sourceRuntimeRunId: string, reason: string): void {
     this.#audit("dream_validation", "rejected", { reason, detail: { source: sourceRuntimeRunId } });
+  }
+
+  #freezeConfirmerRole(candidateId: string, actor: MemoryActor | null | undefined): void {
+    this.#db.query("UPDATE dynamic_candidates SET confirmed_role=? WHERE candidate_id=?")
+      .run(actor === null || actor === undefined ? null : actor.via === "group" ? actor.role : "operator", candidateId);
   }
 
   #row(candidateId: string): CandidateRow {
@@ -658,6 +678,7 @@ export class MemoryLifecycleService {
           input.createdByAgentId ?? null, restoredFrom, JSON.stringify(refs), expiresAt,
           input.createdAt, input.createdAt, activate === undefined ? null : input.createdAt);
       if (activate !== undefined) this.#insertTerms(candidateId, title, content);
+      if (confirmer !== null) this.#freezeConfirmerRole(candidateId, confirmer);
       this.#audit("create", "applied", { candidateId, actor: confirmer, detail: { origin: input.origin, status, tier: activate?.tier ?? null, restoredFrom } });
       return { outcome: "created", entry: this.get(candidateId)! };
     }).immediate();
@@ -689,6 +710,7 @@ export class MemoryLifecycleService {
       this.#db.query(`UPDATE dynamic_candidates SET status='active',tier='confirmed',use=?,confirmed_by_actor_id=?,confirmed_via=?,
           expires_at=NULL,revision=revision+1,updated_at=?,activated_at=? WHERE candidate_id=?`)
         .run(decision.use, actor.actorId, actor.via, now, now, candidateId);
+      this.#freezeConfirmerRole(candidateId, actor);
       this.#insertTerms(candidateId, row.title, row.content);
       this.#audit("confirm", "applied", { candidateId, actor, detail: { use: decision.use } });
       return this.get(candidateId)!;
@@ -716,6 +738,7 @@ export class MemoryLifecycleService {
       this.#db.query(`UPDATE dynamic_candidates SET tier='confirmed',use=?,confirmed_by_actor_id=?,confirmed_via=?,
           expires_at=NULL,revision=revision+1,updated_at=?,activated_at=? WHERE candidate_id=?`)
         .run(decision.use, actor.actorId, actor.via, now, now, candidateId);
+      this.#freezeConfirmerRole(candidateId, actor);
       this.#audit("promote", "applied", { candidateId, actor, detail: { from: row.tier, use: decision.use } });
       return this.get(candidateId)!;
     }).immediate());
@@ -753,7 +776,7 @@ export class MemoryLifecycleService {
     const decision = authorizeLifecycle(action, {
       scope: row.scope, use: row.use, tier: row.tier, confirmedVia: row.confirmed_via,
       proposerActorId: row.proposer_actor_id, confirmedByActorId: row.confirmed_by_actor_id,
-      confirmedBySteward: row.confirmed_by_actor_id !== null && actor.stewards?.has(row.confirmed_by_actor_id) === true,
+      confirmedBySteward: confirmedByPrivileged(row),
     }, actor);
     if (!decision.allowed) {
       throw new MemoryLifecycleError("forbidden", decision.reason, { action, candidateId: row.candidate_id, actor });
@@ -772,7 +795,7 @@ export class MemoryLifecycleService {
     return authorizeLifecycle(action, {
       scope: row.scope, use: row.use, tier: row.tier, confirmedVia: row.confirmed_via,
       proposerActorId: row.proposer_actor_id, confirmedByActorId: row.confirmed_by_actor_id,
-      confirmedBySteward: row.confirmed_by_actor_id !== null && actor.stewards?.has(row.confirmed_by_actor_id) === true,
+      confirmedBySteward: confirmedByPrivileged(row),
     }, actor);
   }
 
@@ -806,6 +829,7 @@ export class MemoryLifecycleService {
       this.#db.query(`UPDATE dynamic_candidates SET status='active',tier='confirmed',use=?,confirmed_by_actor_id=?,confirmed_via=?,
           supersedes_candidate_id=?,expires_at=NULL,revision=revision+1,updated_at=?,activated_at=? WHERE candidate_id=?`)
         .run(old.use, actor.actorId, actor.via, oldCandidateId, now, now, replacementId);
+      this.#freezeConfirmerRole(replacementId, actor);
       this.#insertTerms(replacementId, replacement.title, replacement.content);
       this.#db.query("UPDATE dynamic_candidates SET status='superseded',deactivated_at=?,revision=revision+1,updated_at=? WHERE candidate_id=?")
         .run(now, now, oldCandidateId);
@@ -877,6 +901,7 @@ export class MemoryLifecycleService {
       if (verdict.verdict === "needs_restore") {
         this.#db.query("UPDATE memory_tombstones SET revoked_at=? WHERE tombstone_id=?").run(now, verdict.tombstone!.tombstone_id);
       }
+      this.#freezeConfirmerRole(candidateId, actor);
       this.#insertTerms(candidateId, title, content);
       this.#db.query("UPDATE dynamic_candidates SET status='superseded',deactivated_at=?,revision=revision+1,updated_at=? WHERE candidate_id=?")
         .run(now, now, oldCandidateId);

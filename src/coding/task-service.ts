@@ -519,7 +519,8 @@ export class CodingTaskService {
           revision: 1,
           updatedAt: admittedAt,
         };
-    const record = store.createCodingTask(pending, acceptanceEffect, { sourceForgetEpoch: input.sourceForgetEpoch ?? null });
+    const record = store.createCodingTask(pending, acceptanceEffect, { sourceForgetEpoch: input.sourceForgetEpoch ?? null,
+      bindingEpoch: installation.bindingEpoch });
     const attemptAdmission = this.#buildInitialAttemptAdmission({
       store,
       record,
@@ -743,7 +744,8 @@ export class CodingTaskService {
           revision: 1,
           updatedAt: admittedAt,
         };
-    const record = store.createCodingTask(pending, acceptanceEffect, { sourceForgetEpoch: input.sourceForgetEpoch });
+    const record = store.createCodingTask(pending, acceptanceEffect, { sourceForgetEpoch: input.sourceForgetEpoch,
+      bindingEpoch: input.installation.bindingEpoch });
     // A delegated task has no local coding workspace: the work runs on the
     // remote agent and no repository is materialized here, so the one field
     // the admission builder reads from this — the workspace display name it

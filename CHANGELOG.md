@@ -10,7 +10,7 @@ when `--notes` is omitted.
 - DingTalk group robots are announcement delivery targets. Register them with `voxloom robot add`, bind them to Agents, and send operator announcements to them. Webhook credentials stay in the 0600 credential store.
 - Agents with a bound robot can push to it when a member asks, through the `robot_push` tool. The requester confirms with `确认推送 CODE` unless their own message named the robot or asked for a push. Sends are rate-limited per robot, and DingTalk bans and rejections are handled. Requires `@aerie/agent-core` 0.1.7.
 - Host Skill management and robot pushes are granted only to runs a person triggered. Dream, observer, team and routine runs no longer receive them.
-- Registry schema 51 and workspace schema 23 (group memory M1–M6 below). Stop every instance and back up before upgrading; older binaries refuse the migrated registry. Never roll back from a backup after a forget: it would restore forgotten text.
+- Registry schema 51 and workspace schema 24 (group memory M1–M6 below). Stop every instance and back up before upgrading; older binaries refuse the migrated registry. Never roll back from a backup after a forget: it would restore forgotten text.
 - Robot push hardening:
   - A robot name or alias that could match more than one robot is refused. Names must be unique across robots, and an exact robot id always wins.
   - A push-verb request goes out without confirmation only when the Agent has a single robot.
@@ -55,6 +55,7 @@ when `--notes` is omitted.
   - A forget also rewrites every digest announcement that listed the entry, events included.
   - `agent add|update --memory-model MODEL|none`: the observer and Dream use it instead of the Agent's model.
 - Agent memory tool (M6). Runs a person triggered get `group_memory.recall`, `group_memory.propose` (pending entries only) and `group_memory.request_retire` (a retire proposal), with or without robots. The authority is its own grant, frozen with the run and revoked by a rebind; every call re-checks the installation, its binding epoch and Agent, and acts in the requester's name only. A run admitted before a forget cannot propose. 👎 now also covers entries the answer read through the tool.
+- Group memory review fixes: a digest whose send overlapped a forget is no longer written back to the conversation history; a digest the sender claimed before the workspace recorded it is delivered instead of cancelled; `记住：` refuses personal details behind time words or mid-sentence names and holds unclear personal details as pending; confirmations keep the confirmer's role at the time; a coding task's memory tool uses the binding epoch from task admission.
 - Runtime memory isolation (M1R). Requires `@aerie/agent-core` 0.1.8; startup refuses a Runtime that does not acknowledge the isolation options.
   - VoxLoom runs no longer see Runtime-native `memory.*` tools and no longer receive Experience lessons or failed-tool guidance. They write no Experience run or hit records.
   - `voxloom doctor --json` reports existing Runtime-native memory rows as `runtimeNativeMemory` counts. It never shows content and never deletes anything; see `docs/operators/dingtalk.md` for manual cleanup.
