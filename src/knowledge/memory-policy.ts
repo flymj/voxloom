@@ -133,7 +133,11 @@ export function authorizeConfirm(
 export type RememberClass =
   | { kind: "member_setting"; key: "reply_language"; value: "zh" | "en" }
   | { kind: "personal" }
-  | { kind: "uncertain" }
+  /**
+   * Held as pending for a steward. `person`: the text may be about a person;
+   * `unrecognized`: not positively recognized as a group rule (Option A).
+   */
+  | { kind: "uncertain"; reason: "person" | "unrecognized" }
   | { kind: "group" };
 
 const ENGLISH_REPLY = /^(?:我|请)?.{0,6}(?:用|要|希望)?(?:英文|英语)(?:回复|回答|交流)/u;
@@ -179,7 +183,7 @@ const SENSITIVE = new RegExp([
   // employment and money
   "被裁|裁员|解雇|开除|辞退|失业|跳槽|离职|辞职|欠(?:我|他|她|钱|款|了)|借钱|负债|欠债|贷款",
   // English
-  "\\b(?:birthday|address|lives? in|phone|e-?mail|sick|illness|hospital|cancer|chemo(?:therapy)?|therapy|depress(?:ed|ion)|pregnan(?:t|cy)|salary|fired|laid off|lay-?off|divorce[ds]?|colou?r-?blind|diagnos(?:ed|is))\\b",
+  "(?<![A-Za-z])(?:birthday|address|lives? in|phone|e-?mail|sick|illness|hospital|cancer|chemo(?:therapy)?|therapy|depress(?:ed|ion)|pregnan(?:t|cy)|salary|fired|laid off|lay-?off|divorce[ds]?|colou?r-?blind|diagnos(?:ed|is))(?![A-Za-z])",
 ].join("|"), "iu");
 const ATTRIBUTE_ANYWHERE = new RegExp(PERSONAL_ATTRIBUTE, "u");
 
@@ -206,7 +210,7 @@ const SURNAME_WORDS = new Set((
   "林业 罗列 郑重 谢谢 宋体 许可 许多 韩文 韩语 曾经 于是 于此 余额 余下 余量 杜绝 叶子 程序 程度 程式 任务 任何 任意 任选 钟点 陆续 " +
   "范围 范例 范本 金额 金融 夏天 夏季 付款 付费 付出 方案 方式 方法 方向 方面 方便 方针 白名单 白天 白板 段落 黎明 顾客 毛利 万一 万能 " +
   "钱包 严格 严禁 严重 严肃 向上 向下 向前 向后 江湖 熊猫 贺卡 莫名 石头 龙头 雷达 田野 丁点 汤圆 孔子 史上 武器 戴上 苏醒 " +
-  "高可用 白名单"
+  "高可用 白名单 张贴 黄灯"
 ).split(/\s+/u).filter(Boolean));
 const HAN_NAME = new RegExp(`(?:^|[，,。；;:：!！?？\\s])((?:${COMPOUND_SURNAMES})[\\p{Script=Han}]{1,2}|[${SURNAMES}][\\p{Script=Han}]{1,2}|[小老阿][${SURNAMES}])`, "gu");
 const PRONOUN_START = /(?:^|[，,。；;:：!！?？\s])(?:他|她|TA(?![A-Za-z])|ta(?![A-Za-z])|某人|有人|某位|那位|这位|同事|同学|那个人|这个人)(?!们)/u;
@@ -249,6 +253,53 @@ function personLikeSubject(text: string): boolean {
   return english !== null && latinPerson(english[1]!);
 }
 
+/**
+ * Owner decision, Option A (Codex re-review of `1b63051`, X1): a steward's
+ * `记住：` becomes active/profile only when the text is positively recognized
+ * as being about the group. A person no longer has to be recognized to be
+ * held back; the group has to be recognized to go through. Recognized means
+ * the subject (after request words, time words, frequency words and a leading
+ * prohibition or obligation) is a group subject or a rule noun, and neither
+ * `personLikeSubject` nor `SENSITIVE` hit (both are checked before). Anything
+ * else is `uncertain` (pending, `确认沉淀 <短码>`).
+ */
+const RULE_PREFIX = /^(?:严禁|禁止|不准|不许|不得|请勿|切勿|必须|务必|一律|统一|默认|原则上|凡是|所有的?|任何|全部|每个|每次|每天|每晚|每早|每周[一二三四五六日天末]?|每个?月|每季度|工作日|节假日|周[一二三四五六日天末]|星期[一二三四五六日天]|今后|以后|从现在起|从今天起|即日起|今年|本季度)[，,\s]*/u;
+const GROUP_START = /^(?:大家|我们|咱们|全员|全体|各位|所有人|每个人|本群|群里|群内|群|全组|本组|小组|组内|组会|团队|项目组?|部门|公司|客户|版本|系统|服务|产品)/u;
+const RULE_NOUNS = [
+  "发布(?!会)", "上线", "下线", "部署", "回滚", "封版", "冻结", "评审", "审批", "审核", "验收", "交付", "排期", "迭代", "里程碑", "复盘",
+  "流程", "窗口", "值班", "值日", "轮值", "规范", "规则", "约定", "制度", "标准", "模板",
+  "代码", "分支", "合并", "提交", "测试", "构建", "编译", "打包", "需求", "任务", "工单", "方案", "文档", "接口", "配置", "环境", "线上", "生产",
+  "数据库", "服务器", "监控", "告警", "报警", "黄灯", "红灯", "故障", "事故", "缺陷", "问题", "高优", "优先级", "紧急",
+  "周报", "日报", "月报", "周会", "例会", "站会", "晨会", "会议", "公告", "通知", "张贴", "报销", "考勤", "打卡", "门禁", "会议室",
+];
+const RULE_NOUN_START = new RegExp(`^(?:${RULE_NOUNS.join("|")})`, "u");
+/**
+ * A group subject alone is not enough ("我们组晓明要搬家" starts with 我们):
+ * the sentence must also name a rule noun or an obligation.
+ */
+const RULE_CONTENT = new RegExp(`(?:${RULE_NOUNS.join("|")}|禁止|严禁|必须|务必|不要|不许|不得|不准|统一|规定|默认|要求|只能|至少|最多|不超过|一律)`, "u");
+const ENGLISH_RULE_CONTENT = /(?<![A-Za-z])(?:deploy\w*|releases?|merg\w*|reviews?|tests?|ci|prs?|builds?|standups?|meetings?|on-?call|branch\w*|tickets?|docs|wiki|must|never|always|only|at least|no later than)(?![A-Za-z])/iu;
+const ENGLISH_PREFIX = /^(?:always|never|please|do not|don't|must|from now on|every (?:day|week|morning|monday|tuesday|wednesday|thursday|friday)|on (?:mondays|tuesdays|wednesdays|thursdays|fridays)|before|after)\b[\s,]*/iu;
+const ENGLISH_GROUP_START = /^(?:we|our|everyone|everybody|all (?:changes|members)|the team|team|teams|the group|project)\b/iu;
+const ENGLISH_RULE_START = /^(?:all (?:prs?|releases|tests)|releases?|release window|deploy(?:s|ments?)?|builds?|ci|cd|prs?|mrs?|merges?|code(?: review)?|reviews?|tests?|branch(?:es)?|main|master|hotfix(?:es)?|incidents?|on-?call|standups?|sprints?|tickets?|docs|wiki|staging|prod(?:uction)?|pipelines?|meetings?)\b/iu;
+
+function recognizedGroupRule(text: string): boolean {
+  // Every further clause must carry rule content too: "我们组周四发布，晓明要搬家"
+  // is not a group rule with an aside, it is two statements.
+  const [first, ...rest] = text.split(/[，,。；;！!？?\n]+/u).map(clause => clause.trim()).filter(Boolean);
+  if (first === undefined) return false;
+  if (!rest.every(clause => RULE_CONTENT.test(clause) || ENGLISH_RULE_CONTENT.test(clause))) return false;
+  let current = first;
+  for (let guard = 0; guard < 4; guard++) {
+    const next = current.replace(RULE_PREFIX, "").replace(ENGLISH_PREFIX, "");
+    if (next === current) break;
+    current = next;
+  }
+  if (RULE_NOUN_START.test(current) || ENGLISH_RULE_START.test(current)) return true;
+  if (GROUP_START.test(current)) return RULE_CONTENT.test(current);
+  return ENGLISH_GROUP_START.test(current) && ENGLISH_RULE_CONTENT.test(current);
+}
+
 function stripLeadingFiller(text: string): string {
   let current = text;
   for (let guard = 0; guard < 8; guard++) {
@@ -268,7 +319,10 @@ function stripLeadingFiller(text: string): string {
  * `group` (never active/profile directly): it is personal when a person is
  * named, otherwise uncertain. Any other statement whose subject is a person
  * (a name, a pronoun, an @mention, a handle) is at least uncertain, whatever
- * the predicate. A direct installation has one human, so its
+ * the predicate. And only text positively recognized as a group rule is
+ * `group` at all (owner Option A); everything else is uncertain, so a person
+ * the rules above do not recognize still waits for a steward. A direct
+ * installation has one human, so its
  * entries belong to the conversation itself (plan "附加规则").
  */
 export function classifyRemember(body: string, installationKind: InstallationKind): RememberClass {
@@ -283,16 +337,17 @@ export function classifyRemember(body: string, installationKind: InstallationKin
   if (personal !== null && !GROUP_SUBJECT.test(personal[1]!)) return { kind: "personal" };
   const preference = NAME_SUBJECT(PREFERENCE).exec(text);
   // "张三偏好…" and "项目组偏好…" read alike: a steward decides.
-  if (preference !== null && !GROUP_SUBJECT.test(preference[1]!)) return { kind: "uncertain" };
-  if (SENSITIVE.test(text)) return { kind: "uncertain" };
+  if (preference !== null && !GROUP_SUBJECT.test(preference[1]!)) return { kind: "uncertain", reason: "person" };
+  if (SENSITIVE.test(text)) return { kind: "uncertain", reason: "person" };
   // A personal attribute whose subject is not clearly the group: never directly group.
   if (ATTRIBUTE_ANYWHERE.test(text)) {
     const subject = personal ?? NAME_ANYWHERE(PERSONAL_ATTRIBUTE).exec(text);
-    if (subject === null || !GROUP_SUBJECT.test(subject[1]!)) return { kind: "uncertain" };
+    if (subject === null || !GROUP_SUBJECT.test(subject[1]!)) return { kind: "uncertain", reason: "person" };
   }
   // A statement about one person, whatever the predicate (Codex re-review X1).
-  if (personLikeSubject(text)) return { kind: "uncertain" };
-  return { kind: "group" };
+  if (personLikeSubject(text)) return { kind: "uncertain", reason: "person" };
+  // Option A: only a positively recognized group rule goes through directly.
+  return recognizedGroupRule(text) ? { kind: "group" } : { kind: "uncertain", reason: "unrecognized" };
 }
 
 // ---- source shape (applies to every entry, not only Dream) ----

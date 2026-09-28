@@ -169,7 +169,7 @@ export function handleMemoryCommand(store: WorkspaceStore, input: {
       };
     }
     if (verdict.kind === "personal") return { handled: true, memoryRefs: [], message: PERSONAL_REPLY };
-    return rememberGroup(store, input, member, body, verdict.kind === "uncertain");
+    return rememberGroup(store, input, member, body, verdict.kind === "uncertain" ? verdict.reason : null);
   }
   return NOT_HANDLED;
 }
@@ -200,13 +200,15 @@ function rememberGroup(
   input: { senderId: string; now: number; inboxId?: string; installationKind?: InstallationKind },
   actor: MemoryActor,
   body: string,
-  uncertain: boolean,
+  /** Why the host rule holds it for a steward; null when it is a recognized group rule. */
+  uncertain: "person" | "unrecognized" | null,
 ): MemoryCommandResult {
   const memory = store.memory();
   const sourceMessageId = input.inboxId === undefined ? null : store.inboundMessageId(input.inboxId);
   // Content the host rule cannot place is held for a steward even when a
-  // steward sent it (plan M3 "判断不了时…进入 pending，由管理人确认").
-  const decision = decideActivation({ source: "explicit_remember", scope: "group", proposerRole: uncertain ? "member" : actor.role });
+  // steward sent it (plan M3 "判断不了时…进入 pending，由管理人确认"; owner
+  // Option A: only a recognized group rule goes through directly).
+  const decision = decideActivation({ source: "explicit_remember", scope: "group", proposerRole: uncertain !== null ? "member" : actor.role });
   if (decision.outcome === "reject") return { handled: true, memoryRefs: [], message: PERSONAL_REPLY };
   const title = Array.from(body.replace(/\s+/gu, " ")).slice(0, 60).join("");
   const result = memory.create({
@@ -238,8 +240,10 @@ function rememberGroup(
   return {
     handled: true,
     memoryRefs: [entry.candidateId],
-    message: uncertain
+    message: uncertain === "person"
       ? `这条内容可能涉及个人信息，已记为待确认（${entry.shortCode}），需要管理人或操作者回复「确认沉淀 ${entry.shortCode}」。`
+      : uncertain === "unrecognized" && actor.role !== "member"
+      ? `无法确认这是群里的规则，已记为待确认（${entry.shortCode}），管理人或操作者回复「确认沉淀 ${entry.shortCode}」后才会进入群档案。`
       : `已记为待确认（${entry.shortCode}），需要管理人或操作者回复「确认沉淀 ${entry.shortCode}」后生效。`,
   };
 }
