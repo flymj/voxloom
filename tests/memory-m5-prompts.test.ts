@@ -68,7 +68,7 @@ test("M5 default: every installation is immediate — new ones, and existing one
   db.close();
   const upgraded = Registry.open(path);
   try {
-    expect(upgraded.schemaVersion()).toBe(50);
+    expect(upgraded.schemaVersion()).toBe(51); // v49 → v50 (M5) → current
     expect(upgraded.memoryPrompts(installation.installationId)).toBe("immediate");
     expect(upgraded.getAgent(installation.agentId)!.memoryModelId).toBeNull();
     const raw = new Database(path, { readonly: true });

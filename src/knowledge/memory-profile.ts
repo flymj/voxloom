@@ -284,6 +284,12 @@ export class MemoryInjectionStore {
     }).immediate();
   }
 
+  /** M5 👎 reverse lookup (with memory_injections): the entries one run read through group_memory.recall. */
+  toolReadsForClientRequest(clientRequestId: string): string[] {
+    return (this.#db.query("SELECT DISTINCT candidate_id FROM memory_tool_reads WHERE client_request_id=? ORDER BY candidate_id")
+      .all(clientRequestId) as Array<{ candidate_id: string }>).map(row => row.candidate_id);
+  }
+
   toolReads(runtimeSessionId: string): Array<{ candidateId: string; candidateRevision: number; contentDigest: string }> {
     return (this.#db.query("SELECT candidate_id,candidate_revision,content_digest FROM memory_tool_reads WHERE runtime_session_id=? ORDER BY read_at")
       .all(runtimeSessionId) as Array<{ candidate_id: string; candidate_revision: number; content_digest: string }>)

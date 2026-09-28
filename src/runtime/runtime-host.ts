@@ -25,6 +25,15 @@ import { createRoutineProvider, ROUTINE_OPERATIONS, ROUTINE_PROVIDER_ID } from "
 import { humanTriggeredEvent, ownerSurfaceEvent } from "./host-grant.ts";
 import { ROBOT_PUSH_OPERATIONS, ROBOT_PUSH_PROVIDER_ID, createRobotPushProvider } from "../notify/robot-push-provider.ts";
 import {
+  GROUP_MEMORY_CAPABILITY,
+  GROUP_MEMORY_OPERATIONS,
+  GROUP_MEMORY_PROVIDER_ID,
+  GroupMemoryBroker,
+  createGroupMemoryProvider,
+  groupMemoryInstruction,
+} from "../knowledge/group-memory-tool.ts";
+import { WorkspaceManager } from "../workspaces/workspace-manager.ts";
+import {
   appendKnowloomInstruction,
   knowloomMcpServerConfig,
   shouldReuseKnowloomProbe,
@@ -332,6 +341,11 @@ export interface RuntimeHostOptions {
   webAccess?: () => WebAccessBinding | null;
   /** Credential values that must never leave in a robot push (robot_push dry-run checks). */
   knownSecrets?: () => readonly string[];
+  /**
+   * M6: the process's workspace manager, for the group_memory tool and its
+   * grants. Absent, the host opens its own manager on paths.workspacesDir.
+   */
+  workspaces?: Pick<WorkspaceManager, "open">;
 }
 
 export interface WebAccessBinding {
@@ -588,6 +602,7 @@ export class RuntimeHost implements CodingRuntimePort {
   readonly #handle: inProcess.InProcessRuntimeHandle;
   readonly #paths: VoxLoomPaths;
   readonly #sessionStore: RuntimeSessionStore;
+  readonly #workspaces: Pick<WorkspaceManager, "open">;
   readonly #agentSkillManager: AgentSkillManagerService | null;
   readonly #knowloomMcpUrl: (() => string) | undefined;
   readonly #knowloomConnection: (() => KnowLoomResolvedEndpoint) | undefined;
@@ -614,10 +629,12 @@ export class RuntimeHost implements CodingRuntimePort {
     options: RuntimeHostOptions,
     previousPackRoots: string | undefined,
     agentSkillManager: AgentSkillManagerService | null,
+    workspaces: Pick<WorkspaceManager, "open">,
   ) {
     this.#handle = handle;
     this.#paths = options.paths;
     this.#sessionStore = options.sessionStore;
+    this.#workspaces = workspaces;
     this.#agentSkillManager = agentSkillManager;
     this.#knowloomMcpUrl = options.knowloomMcpUrl;
     this.#knowloomConnection = options.knowloomConnection;
@@ -660,8 +677,10 @@ export class RuntimeHost implements CodingRuntimePort {
         revision: "1",
         invoke: (context, operation, args) => agentSkillManager.invoke(context, operation, args),
       };
+      const workspaces = options.workspaces ?? new WorkspaceManager(options.paths.workspacesDir);
       if (options.sessionStore instanceof Registry) {
         runtimeOptions.hostCapabilities = [
+          createGroupMemoryProvider(new GroupMemoryBroker({ registry: options.sessionStore, workspaces })),
           createRobotPushProvider(new RobotPushBroker({
             registry: options.sessionStore,
             ...(options.knownSecrets === undefined ? {} : { knownSecrets: options.knownSecrets }),
@@ -676,7 +695,7 @@ export class RuntimeHost implements CodingRuntimePort {
         runtimeOptions.modelGateway = options.modelGateway;
       }
       const handle = inProcess.startInProcessRuntime(runtimeOptions);
-      const host = new RuntimeHost(handle, options, previousPackRoots, agentSkillManager);
+      const host = new RuntimeHost(handle, options, previousPackRoots, agentSkillManager, workspaces);
       try {
         // Local file dependencies do not pin a package version in Bun's lock.
         // Fail closed if an older Runtime silently ignores either host option.
@@ -1723,9 +1742,10 @@ export class RuntimeHost implements CodingRuntimePort {
       : new AgentSkillStore(this.#paths.root).scope(input.agentId, input.skills ?? []);
     const repositoryScope = await this.#prepareRepositoryScope(input);
     const hostSkillBinding = this.#hostSkillBinding(input);
+    const groupMemory = this.#groupMemoryGrant(input, clientRequestId);
     const robotPush = this.#robotPushGrant(input, clientRequestId);
     const routine = this.#routineGrant(input, clientRequestId);
-    const capabilityBindings = [robotPush?.binding, routine?.binding].filter((binding): binding is inProcess.HostCapabilityBinding => binding !== undefined);
+    const capabilityBindings = [groupMemory?.binding, robotPush?.binding, routine?.binding].filter((binding): binding is inProcess.HostCapabilityBinding => binding !== undefined);
     const firstBinding = capabilityBindings[0];
     if (firstBinding !== undefined && capabilityBindings.some(binding => binding.subject_id !== firstBinding.subject_id || binding.subject_revision !== firstBinding.subject_revision)) {
       throw runtimeContractError("Host capability subjects must match");
@@ -1750,6 +1770,7 @@ export class RuntimeHost implements CodingRuntimePort {
         appendKnowloomInstruction(
           [
             ...this.#agentSkillInstructions(input, hostSkillBinding),
+            ...(groupMemory === undefined ? [] : [groupMemory.instruction]),
             ...(robotPush === undefined ? [] : [robotPush.instruction]),
             ...(routine === undefined ? [] : [routine.instruction]),
             ...inboundFileInstructions(input.files),
@@ -1821,6 +1842,58 @@ export class RuntimeHost implements CodingRuntimePort {
         grants: [{ provider_id: ROBOT_PUSH_PROVIDER_ID, operations: [...ROBOT_PUSH_OPERATIONS] }],
       },
       instruction: robotPushInstruction(robots.map(({ robot }) => robot)),
+    };
+  }
+
+  /**
+   * M6: every human-triggered run of a local Agent fronting an active
+   * installation gets group_memory, whether or not it has robots. The grant
+   * is written before submission under the host client_request_id with the
+   * epochs frozen at admission: a foreground run copies binding_epoch and
+   * source_forget_epoch from its admission (L4 step 3); a coding task takes
+   * source_forget_epoch from its task record and the binding epoch of its
+   * source turn's admission when there is one. Continuations and Plan→Build
+   * successors reach the same row through origin_client_request_id.
+   */
+  #groupMemoryGrant(input: GenericRunInput, clientRequestId: string):
+    { binding: inProcess.HostCapabilityBinding; instruction: string } | undefined {
+    if (input.hostGrant === undefined || input.chatIsolation === true || input.agentId === undefined || !(this.#sessionStore instanceof Registry)) return undefined;
+    if (input.hostGrant.source !== "conversation" && input.hostGrant.source !== "coding_task") return undefined;
+    const registry = this.#sessionStore;
+    const grant = input.hostGrant;
+    const agent = registry.getAgentRevision(input.agentId, input.instructionRevision);
+    const current = registry.getAgent(input.agentId);
+    const installation = registry.getInstallation(grant.installationId);
+    if (agent === null || agent.kind !== "local" || current?.enabled !== true || current.kind !== "local" ||
+      installation === null || !installation.enabled || installation.state !== "active" || installation.agentId !== agent.agentId ||
+      grant.senderId.trim() === "") return undefined;
+    let bindingEpoch = installation.bindingEpoch;
+    let sourceForgetEpoch: number | null = null;
+    if (grant.source === "conversation") {
+      const admission = registry.admissionByClientRequest(clientRequestId);
+      if (admission !== null) {
+        bindingEpoch = admission.bindingEpoch;
+        sourceForgetEpoch = admission.sourceForgetEpoch;
+      }
+    } else {
+      try {
+        const store = this.#workspaces.open(installation);
+        sourceForgetEpoch = store.getCodingTaskSourceForgetEpoch(grant.sourceId);
+        const sourceInboxId = store.getCodingTask(grant.sourceId)?.sourceInboxId ?? store.getLogicalCodingTask(grant.sourceId)?.sourceInboxId;
+        const admission = sourceInboxId === undefined ? null : registry.getInboxRunAdmission(sourceInboxId);
+        if (admission !== null) bindingEpoch = admission.bindingEpoch;
+      } catch {
+        return undefined;
+      }
+    }
+    registry.recordHostCapabilityGrant({
+      clientRequestId, capability: GROUP_MEMORY_CAPABILITY, agentId: agent.agentId, installationId: installation.installationId,
+      bindingEpoch, sourceForgetEpoch, senderId: grant.senderId, source: grant.source, sourceId: grant.sourceId,
+    });
+    return {
+      binding: { schema_version: "flyclaw.runtime.host-capability-binding.v1", subject_id: agent.agentId, subject_revision: agent.revision,
+        grants: [{ provider_id: GROUP_MEMORY_PROVIDER_ID, operations: [...GROUP_MEMORY_OPERATIONS] }] },
+      instruction: groupMemoryInstruction,
     };
   }
 

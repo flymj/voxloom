@@ -61,7 +61,7 @@ function foregroundInstallationId(scope: string): string | null {
   return /^([^:]+):foreground(?::|$)/u.exec(scope)?.[1] ?? null;
 }
 
-export const REGISTRY_SCHEMA_VERSION = 50;
+export const REGISTRY_SCHEMA_VERSION = 51;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const ROUTINE_CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS routine_run_grants(
@@ -142,6 +142,46 @@ CREATE TABLE IF NOT EXISTS memory_upgrade_markers(
   marker_key TEXT PRIMARY KEY, completed_at INTEGER NOT NULL
 );
 `;
+
+/**
+ * Group memory M6 (plan 2.10.2 M6; the plan's v49): host capability grants,
+ * independent of robot_push grants. One row per (client_request_id,
+ * capability), written before the run is submitted; binding_epoch and
+ * source_forget_epoch are frozen from the run's admission (or the coding
+ * task record) and never refreshed. A rebind revokes every open grant of
+ * the installation in the same transaction that advances the epoch.
+ */
+const HOST_CAPABILITY_GRANTS_SCHEMA_V51 = `
+CREATE TABLE IF NOT EXISTS host_capability_grants(
+  client_request_id TEXT NOT NULL,
+  capability TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  installation_id TEXT NOT NULL,
+  binding_epoch INTEGER NOT NULL,
+  source_forget_epoch INTEGER,
+  sender_id TEXT NOT NULL,
+  source TEXT NOT NULL CHECK(source IN ('conversation','coding_task')),
+  source_id TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  revoked_at INTEGER,
+  PRIMARY KEY(client_request_id, capability)
+);
+CREATE INDEX IF NOT EXISTS idx_host_capability_grants_installation ON host_capability_grants(installation_id, revoked_at);
+`;
+
+export interface HostCapabilityGrant {
+  clientRequestId: string;
+  capability: string;
+  agentId: string;
+  installationId: string;
+  bindingEpoch: number;
+  sourceForgetEpoch: number | null;
+  senderId: string;
+  source: "conversation" | "coding_task";
+  sourceId: string;
+  createdAt: number;
+  revokedAt: number | null;
+}
 
 /** Group memory M5: installation setting `memoryPrompts`. */
 export type MemoryPromptMode = "immediate" | "digest" | "off";
@@ -2778,6 +2818,12 @@ export class Registry {
           db.exec(ANNOUNCEMENT_MIGRATION_V50);
           current = 50;
         }
+        if (current === 50) {
+          // Group memory M6: independent host capability grants. Runs from
+          // before this step have no grant, so they never see group_memory.
+          db.exec(HOST_CAPABILITY_GRANTS_SCHEMA_V51);
+          current = 51;
+        }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
         }
@@ -4580,6 +4626,7 @@ export class Registry {
             expectedRevision,
           );
         this.#invalidateForegroundSessions(installationId, now);
+        this.#revokeHostCapabilityGrants(installationId, now);
       }
       this.#saveRepositoryBindings(installationId, binding.repositoryBindings);
       const installation = this.getInstallation(installationId)!;
@@ -4751,6 +4798,8 @@ export class Registry {
         throw new RevisionConflictError("binding revision conflict");
       }
       this.#invalidateForegroundSessions(installationId, Date.now());
+      // M6: every open grant of this installation dies with the old epoch.
+      this.#revokeHostCapabilityGrants(installationId, Date.now());
       this.#saveRepositoryBindings(installationId, binding.repositoryBindings);
       const installation = this.getInstallation(installationId)!;
       this.audit("installation.rebind", "installation", installationId, {
@@ -5168,6 +5217,43 @@ export class Registry {
       )
       .run(status, error.slice(0, 2_000), availableAt, Date.now(), inboxId);
     if (Number(changed.changes) !== 1) throw new Error(`inbox ${inboxId} not found`);
+  }
+
+  #revokeHostCapabilityGrants(installationId: string, now: number): void {
+    this.db.query("UPDATE host_capability_grants SET revoked_at=? WHERE installation_id=? AND revoked_at IS NULL").run(now, installationId);
+  }
+
+  // ---- host capability grants (M6) ----
+
+  /** Idempotent per (client_request_id, capability): a resubmission keeps the first grant. */
+  recordHostCapabilityGrant(input: Omit<HostCapabilityGrant, "createdAt" | "revokedAt"> & { createdAt?: number }): HostCapabilityGrant {
+    this.db.query(`INSERT INTO host_capability_grants(client_request_id,capability,agent_id,installation_id,binding_epoch,
+        source_forget_epoch,sender_id,source,source_id,created_at,revoked_at) VALUES(?,?,?,?,?,?,?,?,?,?,NULL)
+      ON CONFLICT(client_request_id,capability) DO NOTHING`)
+      .run(input.clientRequestId, input.capability, input.agentId, input.installationId, input.bindingEpoch,
+        input.sourceForgetEpoch, input.senderId, input.source, input.sourceId, input.createdAt ?? Date.now());
+    return this.getHostCapabilityGrant(input.clientRequestId, input.capability)!;
+  }
+
+  getHostCapabilityGrant(clientRequestId: string, capability: string): HostCapabilityGrant | null {
+    const row = this.db.query(`SELECT client_request_id AS clientRequestId, capability, agent_id AS agentId, installation_id AS installationId,
+        binding_epoch AS bindingEpoch, source_forget_epoch AS sourceForgetEpoch, sender_id AS senderId, source, source_id AS sourceId,
+        created_at AS createdAt, revoked_at AS revokedAt FROM host_capability_grants WHERE client_request_id=? AND capability=?`)
+      .get(clientRequestId, capability) as HostCapabilityGrant | null;
+    return row;
+  }
+
+  listHostCapabilityGrants(installationId: string): HostCapabilityGrant[] {
+    return this.db.query(`SELECT client_request_id AS clientRequestId, capability, agent_id AS agentId, installation_id AS installationId,
+        binding_epoch AS bindingEpoch, source_forget_epoch AS sourceForgetEpoch, sender_id AS senderId, source, source_id AS sourceId,
+        created_at AS createdAt, revoked_at AS revokedAt FROM host_capability_grants WHERE installation_id=? ORDER BY created_at,client_request_id`)
+      .all(installationId) as HostCapabilityGrant[];
+  }
+
+  /** The foreground admission a Runtime client_request_id belongs to (M6: tool-read session, grant epochs). */
+  admissionByClientRequest(clientRequestId: string): InboxRunAdmission | null {
+    const row = this.db.query("SELECT inbox_id FROM inbox_run_admissions WHERE client_request_id=?").get(clientRequestId) as { inbox_id: string } | null;
+    return row === null ? null : this.getInboxRunAdmission(row.inbox_id);
   }
 
   #invalidateForegroundSessions(installationId: string, now: number): void {

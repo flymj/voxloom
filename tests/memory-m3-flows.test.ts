@@ -59,7 +59,7 @@ test("M3 stewards: registry v48 table, CLI add/list/remove, every write audited"
     if (result.code !== 0) throw new Error(result.stderr);
     return JSON.parse(result.stdout);
   };
-  expect(fixture.registry.schemaVersion()).toBe(50); // current (M5)
+  expect(fixture.registry.schemaVersion()).toBe(51); // current (M6)
   expect(await cli("add", "--actor", "carol")).toMatchObject({ installationId: installation.installationId, actorId: "carol", addedBy: "operator:cli" });
   expect(await cli("add", "--actor", "carol")).toMatchObject({ actorId: "carol" });
   expect((await cli("list")).map((row: { actorId: string }) => row.actorId)).toEqual(["carol"]);
@@ -88,7 +88,7 @@ test("M3 registry v47 → v48 creates only the steward table; workspace rows (le
   raw.close();
   const upgraded = Registry.open(path);
   try {
-    expect(upgraded.schemaVersion()).toBe(50); // v47 → current (M5)
+    expect(upgraded.schemaVersion()).toBe(51); // v47 → current (M6)
     expect(upgraded.listMemoryStewards(installation.installationId)).toEqual([]);
     const reopened = fixture.workspaceManager.open(installation);
     expect(JSON.stringify(rows())).toBe(before);

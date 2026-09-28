@@ -372,6 +372,7 @@ export async function startAdminConsole(options: {
       runtimeHost = await RuntimeHost.start({
         paths: options.paths,
         sessionStore: registry,
+        workspaces,
       });
     }
     return runtimeHost;

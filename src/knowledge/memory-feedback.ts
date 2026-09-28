@@ -66,9 +66,12 @@ export function handleNegativeFeedback(input: {
   const actions = store.memoryActions();
   let action = actions.bySourceEvent(sourceEventId);
   if (action === null) {
-    const used = [...new Set(store.memoryInjections().list(inbox.inboxId)
-      .filter(row => row.state === "submitted")
-      .map(row => row.candidateId))]
+    // Submitted injections plus what the run read with group_memory.recall (M6).
+    const admission = registry.getInboxRunAdmission(inbox.inboxId);
+    const used = [...new Set([
+      ...store.memoryInjections().list(inbox.inboxId).filter(row => row.state === "submitted").map(row => row.candidateId),
+      ...(admission === null ? [] : store.memoryInjections().toolReadsForClientRequest(admission.clientRequestId)),
+    ])]
       .filter(id => {
         const entry = store.memory().get(id);
         return entry !== null && entry.scope === "group" && entry.status === "active";
