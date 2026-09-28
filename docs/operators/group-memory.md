@@ -46,9 +46,9 @@ entry was confirmed by a steward is judged against the current steward list.
 | Source | Result | Who may confirm | `use` after confirmation |
 |---|---|---|---|
 | Observer, `沉淀一下`, 5-turn proposal, 👍 | pending | any human → `retrieval`; a steward or the operator may choose `profile` | as chosen, default `retrieval` |
-| `记住：…` from a steward (or the operator) | active at once | — | `profile` |
+| `记住：<recognized group rule>` from a steward (or the operator) | active at once | — | `profile` |
 | `记住：…` from an ordinary member | pending | stewards and the operator only | default `profile` |
-| `记住：…` that might be about a person | pending, even from a steward | stewards and the operator only | default `profile` |
+| `记住：…` not recognized as a group rule, or that might be about a person | pending, even from a steward | stewards and the operator only | default `profile` |
 | `记住：` about the sender (`我…`) or another person (`他在看病`) | not stored | — | — |
 | Dream fact from several members | observation (active, expires) | a steward or the operator may promote it | default `retrieval` |
 | Dream fact whose members are all one person | pending ("可能是个人信息") | stewards and the operator only | `retrieval` only |
@@ -96,9 +96,28 @@ says (`记住：张三在做化疗`, `记住：张三住西二旗`, `记住：Al
 a pronoun, a Latin handle, an English name followed by a verb, or that holds
 an @mention or `X's`, is held as pending, even from a steward. Health,
 residence, contact, employment and money words anywhere in the text do the
-same. Some group rules that start with a person's name (`张三负责发布`) or with
-a rare word that begins like a surname therefore also wait for a steward; a
-steward confirms them with `确认沉淀 <短码>`.
+same.
+
+A steward's `记住：` goes into the group profile at once **only when VoxLoom
+recognizes it as a group rule** (owner decision, option A). Recognized means
+that, after request words, time and frequency words (`每周三`, `周四`) and a
+leading `严禁`/`必须`/`禁止`-style word, the sentence starts with
+
+- a rule noun: 发布 (not 发布会), 上线, 部署, 回滚, 评审, 审批, 流程, 窗口,
+  值班, 规范, 代码, 分支, 测试, 任务, 方案, 文档, 周报, 会议, 告警, 公告 and
+  similar, or `release`, `deploy`, `CI`, `PR`, `tests`, `standup`…; or
+- a group subject (`我们`, `大家`, `团队`, `项目组`, `群里`, `we`, `the team`…)
+  and the sentence also contains a rule noun or an obligation (`必须`,
+  `禁止`, `统一`, `至少`…, `must`, `never`…),
+
+every further clause (after `，`, `。`, `；`…) also contains a rule noun or an
+obligation, and nothing in it points at a person or a sensitive topic (the
+rules above).
+Everything else waits as pending with the reply "无法确认这是群里的规则" and
+reaches no member's run until a steward confirms it with `确认沉淀 <短码>`.
+Some ordinary rules therefore need that one extra confirmation
+(`先跑测试再合并`, `Always run tests before merging`, `张三负责发布`). An ordinary
+member's `记住：` is pending as before.
 Group rooms never store member-scoped or `preference` entries from any source.
 
 Who confirmed an entry is recorded with the confirmer's role at that moment.
