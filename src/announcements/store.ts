@@ -685,6 +685,18 @@ export class AnnouncementStore {
     return rows.map((row) => this.#required(row.announcement_id));
   }
 
+  /** Whether an unexpired Agent request from this source still waits for its confirmation prompt. */
+  hasUnpromptedRequest(sourceId: string, now: number): boolean {
+    return this.db.query(
+      `SELECT 1 FROM agent_announcements a
+       WHERE a.origin='agent_request' AND a.status='draft' AND a.confirm_code<>'' AND a.source_id=?
+         AND (a.expires_at IS NULL OR a.expires_at>?)
+         AND NOT EXISTS (SELECT 1 FROM agent_announcement_events e
+           WHERE e.announcement_id=a.announcement_id AND e.event_type='confirmation_prompted')
+       LIMIT 1`,
+    ).get(sourceId, timestamp(now)) !== null;
+  }
+
   recordConfirmationPrompt(input: { announcementId: string; outcome: string; now: number }): void {
     this.#appendAndApply(this.#makeEvent({
       commandId: `confirmation-prompt:${input.announcementId}`,

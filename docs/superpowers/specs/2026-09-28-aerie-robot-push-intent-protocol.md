@@ -1,5 +1,7 @@
 # Push intent inside the Agent loop: `voxloom.push_intent.v1` (design note)
 
+> **Superseded for the Aerie host path by [`2026-09-28-aerie-robot-push-via-chat-design.md`](2026-09-28-aerie-robot-push-via-chat-design.md)**. That design evolves this envelope into `voxloom.push_intent.v2`, which rides on Chat message POST with a scoped operator token, always confirms, and routes the confirmation through Chat host notices. The invariants below still hold and remain the baseline.
+
 Status: **specified, not implemented.** Owner clarification (2026-09-28): Aerie's native support for group robot pushes lives inside the Agent loop. When Aerie recognizes that a human wants a group push, the turn material it places in the loop carries an explicit protocol. VoxLoom then admits, grants and anchors the push the same way it does for a human-triggered DingTalk turn: host-owned and fail-closed. Memory never authorizes a push.
 
 This note fixes the contract so that the skill (`skills/voxloom/references/robot-push.md`) and a later implementation agree. The explicit-refusal slice that introduced this note does not implement it.

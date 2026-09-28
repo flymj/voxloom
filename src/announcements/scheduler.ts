@@ -362,14 +362,17 @@ export class AnnouncementScheduler {
       if (inbox === null) throw new PermanentOriginError("origin conversation has no inbound context");
       const kind = inbox.event.conversationKind;
       if (kind !== "group" && kind !== "direct") throw new PermanentOriginError("origin conversation kind is unknown");
+      // Chat (Aerie push intent): the text goes to the requester alone as a
+      // host notice on the originating run, never into the room transcript.
+      const chat = installation.provider === "chat";
       await this.#channels.send({
         connectionId: installation.connectionId,
         conversationId: installation.conversationId,
         conversationKind: kind,
-        senderId: inbox.event.senderId,
-        inboundTransportEventId: transportId,
+        senderId: chat ? request.senderId : inbox.event.senderId,
+        inboundTransportEventId: chat ? request.sourceId : transportId,
         replyToMessageId: null,
-      }, { format: "markdown", text });
+      }, { format: "markdown", text, ...(chat ? { audience: "requester_notice" as const } : {}) });
       return { status: "sent" };
     } catch (error) {
       const permanent = error instanceof PermanentOriginError ||

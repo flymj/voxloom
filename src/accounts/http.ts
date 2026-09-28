@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { AccountError, type AccountStore, type AccountUser } from "./store.ts";
+import { ACCESS_TOKEN_EXTRA_SCOPES, AccountError, type AccountStore, type AccountUser } from "./store.ts";
 
 const COOKIE_NAME = "voxloom_session";
 const loginSchema = z.object({
@@ -94,6 +94,21 @@ export class AccountHttp {
     return token === null ? null : this.store.getSession(token);
   }
 
+  /**
+   * Whether this request is authenticated by a bearer vlu_ token carrying
+   * `robot_push:initiate` for `userId`. Sessions (cookies), guests and
+   * unscoped tokens never qualify (owner decisions D3/D4).
+   */
+  pushInitiator(request: Request, userId: string): boolean {
+    const authorization = request.headers.get("authorization");
+    if (authorization === null) return false;
+    if ((request.headers.get("cookie") ?? "").split(";").some((part) => part.trim().startsWith(`${COOKIE_NAME}=`))) return false;
+    const bearer = /^Bearer (vlu_[A-Za-z0-9_-]{43})$/iu.exec(authorization);
+    if (bearer === null) return false;
+    const grant = this.store.getAccessTokenGrant(bearer[1]!, this.origin);
+    return grant !== null && grant.user.userId === userId && grant.scopes.includes("robot_push:initiate");
+  }
+
   chatUser(request: Request): AccountUser | null {
     const authorization = request.headers.get("authorization");
     if (authorization === null) return this.user(request);
@@ -116,12 +131,17 @@ export class AccountHttp {
           : accountJson(200, { user });
       }
       if (path === "/api/auth/v1/tokens" && (request.method === "GET" || request.method === "POST")) {
-        if (request.method === "POST") z.object({}).strict().parse(await readAccountJson(request, 8 * 1024));
+        const body = request.method === "POST"
+          ? z.object({ scopes: z.array(z.enum(ACCESS_TOKEN_EXTRA_SCOPES)).max(ACCESS_TOKEN_EXTRA_SCOPES.length).optional() }).strict()
+            .parse(await readAccountJson(request, 8 * 1024))
+          : {};
         // Authenticate after streaming the body, so reset/logout cannot race issuance.
+        // Only a password session manages tokens, so a scope is never minted by a token.
         const user = this.#tokenManager(request);
         if (request.method === "GET") return accountJson(200, { tokens: this.store.listAccessTokens(user.userId) });
-        const { token, tokenId, expiresAt } = this.store.issueAccessToken(user.userId, this.origin);
-        return accountJson(201, { token, tokenId, expiresAt });
+        const { token, tokenId, expiresAt, scopes } = this.store.issueAccessToken(user.userId, this.origin, Date.now(),
+          { scopes: [...new Set(body.scopes ?? [])] });
+        return accountJson(201, { token, tokenId, expiresAt, scopes });
       }
       const tokenPath = /^\/api\/auth\/v1\/tokens\/([^/]+)$/u.exec(path);
       if (tokenPath !== null && request.method === "DELETE") {

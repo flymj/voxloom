@@ -67,6 +67,28 @@ dream, observer, routine, draft and chat runs never do. The
 requester identity is recorded by VoxLoom before the run and resolved from the
 Runtime's run identity, not from anything the model says.
 
+### From Aerie (Chat push intent)
+
+An Agent's **owner** can ask it to push from Aerie. Aerie posts the owner's
+own message to the Agent's **direct** Chat room with a
+`voxloom.push_intent.v2` envelope, using a `vlu_` token that carries the
+`robot_push:initiate` scope. The owner creates that token while signed in with
+a password:
+
+```sh
+curl -X POST https://<server>/api/auth/v1/tokens \
+  -H 'content-type: application/json' --cookie 'voxloom_session=…' \
+  -d '{"scopes":["robot_push:initiate"]}'
+```
+
+The run gets `robot_push` only, and every push needs `确认推送 CODE`. The code
+reaches the owner only as a Chat host notice, which Aerie shows as a
+confirmation card. Web Chat sessions, guests, other users, group rooms and
+Agent-authored messages never get a push path. Revoke the token to end the
+capability (`DELETE /api/auth/v1/tokens/<id>`). The owner decisions and the
+design are in
+`docs/superpowers/specs/2026-09-28-aerie-robot-push-via-chat-design.md`.
+
 A refused call fails closed and says why. The tool error carries a stable
 English code and one Chinese sentence naming the gate and the next step, e.g.
 `robot_push 已拒绝（robot_suspended）：群机器人「运维群」已暂停：钉钉拒绝了它的
@@ -74,7 +96,8 @@ webhook 凭据…… 下一步：……voxloom robot rotate --robot ID……`. C
 `run_not_eligible`, `stale_binding`, `agent_unavailable`, `robot_not_bound`,
 `robot_ambiguous`, `robot_suspended`, `requester_quota_exceeded`,
 `daily_cap_reached`, and the content checks `link_invalid`, `link_sensitive`,
-`title_invalid`, `text_invalid`, `text_too_long`. The full table, and the
+`title_invalid`, `text_invalid`, `text_too_long`, and `destination_mismatch`
+(a Chat push intent pinned another robot). The full table, and the
 contract for hosts such as Aerie, is in `skills/voxloom/references/robot-push.md`.
 
 ## Operator announcements to robots

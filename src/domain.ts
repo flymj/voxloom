@@ -263,6 +263,19 @@ export const channelEventSchema = z
     receivedAt: z.number().int().nonnegative(),
     // Workbench peer handoff only. DingTalk/Feishu events omit this.
     replyToConversationId: z.string().min(1).max(512).optional(),
+    // Chat only: a push-intent envelope the platform verified against a
+    // robot_push:initiate token (design 2026-09-28-aerie-robot-push-via-chat).
+    // Set by ChatAdapter alone; every other adapter omits it.
+    pushIntent: z.object({
+      schema: z.literal("voxloom.push_intent.v2"),
+      requestedBy: z.string().min(1).max(264),
+      sourceText: z.string().min(2).max(2_000),
+      sourceKind: z.enum(["typed", "ui_action"]),
+      destinationRobotId: z.string().min(1).max(128).nullable(),
+      confirm: z.literal("always"),
+      client: z.object({ name: z.string().min(1).max(64), version: z.string().max(64), deviceLabel: z.string().max(120) }).strict(),
+      verifiedBy: z.literal("chat_scoped_token"),
+    }).strict().optional(),
   })
   .strict();
 
@@ -505,6 +518,12 @@ export interface RunReceipt {
 export interface OutboundMessage {
   text: string;
   format: "text" | "markdown";
+  /**
+   * `requester_notice`: host text for the requester only (a robot push
+   * confirmation prompt). Chat keeps it out of the room transcript; other
+   * channels have no such audience and are never given one.
+   */
+  audience?: "requester_notice";
 }
 
 export function externalConversationKey(

@@ -278,9 +278,11 @@ export class RobotPushBroker {
         name: robot.displayName,
         aliases: robot.aliases,
         available: robot.health !== "suspended",
+        // A Chat push-intent grant can pin the robot the person chose.
+        ...(grant.destinationRobotId === null ? {} : { requested_by_user: grant.destinationRobotId === robot.robotId }),
         // Why a listed robot cannot take a push now (send would refuse with robot_suspended).
         ...(robot.health === "suspended" ? { unavailable_reason: "suspended: 钉钉拒绝了 webhook 凭据，需操作者 voxloom robot rotate 后恢复" } : {}),
-        confirmation: binding.confirmMode === "always" ? "always" : "when_not_explicitly_requested",
+        confirmation: binding.confirmMode === "always" || grant.confirmAlways ? "always" : "when_not_explicitly_requested",
         ...this.#quota(grant, binding, now),
       })),
     };
@@ -296,6 +298,14 @@ export class RobotPushBroker {
 
     const active = this.#active(grant.agentId);
     const { binding, robot } = this.#resolve(active, grant.agentId, args.robot);
+    if (grant.destinationRobotId !== null && robot.robotId !== grant.destinationRobotId) {
+      const pinned = active.find((item) => item.robot.robotId === grant.destinationRobotId)?.robot;
+      throw new RobotPushRefusal("destination_mismatch", refusalText("destination_mismatch",
+        `用户这次指定推送到${pinned === undefined ? `机器人 ${grant.destinationRobotId}（当前不在可用列表里）` : `「${pinned.displayName}」（${pinned.robotId}）`}，不能改发到「${robot.displayName}」。`,
+        pinned === undefined
+          ? "不要改发到别的群；告诉用户指定的机器人现在不可用，需要操作者重新绑定或启用。"
+          : `改用 robot_id ${pinned.robotId} 重试；如果用户其实想发到别的群，请用户重新发起。`));
+    }
     if (robot.health === "suspended") {
       throw new RobotPushRefusal("robot_suspended", refusalText("robot_suspended",
         `群机器人「${robot.displayName}」已暂停：钉钉拒绝了它的 webhook 凭据（令牌、签名、关键词或 IP 不再有效）。`,
@@ -347,7 +357,9 @@ export class RobotPushBroker {
     const anchor = grant.ownerSurface ? "owner" as const : robotPushIntentAnchor(grant.requestText, robot, active.map((item) => item.robot));
     // A push verb without a robot name says "push", not "push there": with
     // more than one bound robot the Agent's choice of group is confirmed.
-    const direct = binding.confirmMode === "intent" &&
+    // A Chat push-intent grant always confirms (owner decision D1): the
+    // platform cannot prove a person typed the words, the click can.
+    const direct = !grant.confirmAlways && binding.confirmMode === "intent" &&
       (anchor === "owner" || anchor === "robot_name" || (anchor === "push_verb" && active.length === 1));
     const confirmCode = direct ? "" : newConfirmCode();
     const created = store.createAgentRequest({

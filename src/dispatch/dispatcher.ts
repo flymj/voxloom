@@ -548,6 +548,13 @@ export class Dispatcher {
     try {
       if (this.#admitInbox?.(inbox.inboxId) === false) return;
       const roomPrompt = event.provider === "chat" ? chatRoomPrompt(this.#registry, inbox.inboxId) : null;
+      // Aerie → VoxLoom push intent (design 2026-09-28, D1–D5): only a Chat
+      // direct-room turn by the human initiator with a platform-verified
+      // envelope. It mints a robot_push-only grant; everything else in Chat
+      // keeps granting nothing.
+      const chatPushIntent = event.provider === "chat" && event.pushIntent !== undefined &&
+        event.conversationKind === "direct" && event.senderKind === "human" && roomPrompt !== null
+        ? event.pushIntent : null;
       if (event.conversationKind === "group") {
         if (event.provider === "pzone") {
           this.#registry.discoverAndInstallPzone(event);
@@ -675,6 +682,26 @@ export class Dispatcher {
             memoryRefs: command.memoryRefs,
           });
           workspace.markInboundMessageReplied(inbox.inboxId);
+          this.#registry.completeInbox(inbox.inboxId);
+          return;
+        }
+      }
+      if (admission === null && roomPrompt !== null && event.provider === "chat" && event.conversationKind === "direct" &&
+        event.senderKind === "human" && event.messageType === "text") {
+        // `确认推送 CODE` / `取消推送 CODE` in a Chat direct room. Only the
+        // requester can answer (store rule); the code reached them only as a
+        // host notice. Routine commands stay unavailable in Chat.
+        const pushReply = handleRobotPushCommand({
+          registry: this.#registry,
+          installationId: installation.installationId,
+          senderId: event.senderId,
+          text: event.text,
+          inboxId: inbox.inboxId,
+          now,
+        });
+        if (pushReply !== null) {
+          this.#enqueuePlain(inbox, pushReply, now);
+          workspace?.markInboundMessageReplied(inbox.inboxId);
           this.#registry.completeInbox(inbox.inboxId);
           return;
         }
@@ -1162,7 +1189,23 @@ export class Dispatcher {
             result = await this.#runtime.run(
               {
                 correlationId: inbox.inboxId,
-                ...(roomPrompt !== null || !humanTriggeredEvent(event) ? {} : {
+                ...(chatPushIntent !== null ? {
+                  hostGrant: {
+                    source: "conversation" as const,
+                    sourceId: inbox.inboxId,
+                    installationId: installation.installationId,
+                    senderId: event.senderId,
+                    senderDisplayName: event.senderDisplayName,
+                    // The anchor is computed from the person's verbatim span.
+                    requestText: chatPushIntent.sourceText,
+                    capabilities: ["robot_push"] as const,
+                    robotPush: {
+                      origin: "chat_push_intent" as const,
+                      confirmAlways: true as const,
+                      destinationRobotId: chatPushIntent.destinationRobotId,
+                    },
+                  },
+                } : roomPrompt !== null || !humanTriggeredEvent(event) ? {} : {
                   hostGrant: {
                     source: "conversation" as const,
                     sourceId: inbox.inboxId,
@@ -1172,7 +1215,9 @@ export class Dispatcher {
                     requestText: event.text,
                   },
                 }),
-                ...(event.provider === "chat" ? { chatIsolation: true } : {}),
+                // A push-intent turn needs a Runtime run for its one tool;
+                // every other Chat turn stays completion-only.
+                ...(event.provider === "chat" && chatPushIntent === null ? { chatIsolation: true } : {}),
                 sessionScopeId: conversationSessionScopeId(
                   installation.installationId,
                   event.senderId,
@@ -1180,7 +1225,8 @@ export class Dispatcher {
                 workspaceId: installation.workspaceId,
                 instructionRevision: agent.revision,
                 agentId: agent.agentId,
-                skills: agent.skills,
+                // A push-intent turn carries no Agent Skills, knowledge bases or web access.
+                skills: chatPushIntent === null ? agent.skills : [],
                 requestedCapabilities: authority.requestedCapabilities,
                 ...(authority.repositoryRoot === undefined
                   ? {}
@@ -1214,8 +1260,8 @@ export class Dispatcher {
                   ? {}
                   : { attachments: foregroundAttachments }),
                 ...(savedFiles !== null && savedFiles.length > 0 ? { files: savedFiles } : {}),
-                knowloomKbs: agent.knowloomKbs,
-                webAccessEnabled: installation.webAccessEnabled,
+                knowloomKbs: chatPushIntent === null ? agent.knowloomKbs : [],
+                webAccessEnabled: chatPushIntent === null ? installation.webAccessEnabled : false,
                 ...(foreground.memory === null ? {} : { memory: foreground.memory }),
                 ...(foreground.epoch === null || workspace === undefined ? {} : {
                   forgetEpoch: { expected: foreground.epoch, current: () => workspace.memory().forgetEpoch() },

@@ -14,6 +14,7 @@ const pageSchema = z.object({
           state: z.enum(["streaming", "published", "failed"]),
           streamId: z.string().max(512),
           streamSeq: z.number().int().nonnegative(),
+          kind: z.literal("host_notice").optional(),
         }),
       }),
     )
@@ -107,6 +108,11 @@ export class ChatWorkerClient implements ChatExecutionPort {
       ),
     );
     if (!page.success) throw new ChatError(502, "invalid_worker_response");
-    return page.data;
+    return {
+      complete: page.data.complete,
+      events: page.data.events.map(({ sequence, output: { kind, ...output } }) => ({
+        sequence, output: kind === undefined ? output : { ...output, kind },
+      })),
+    };
   }
 }

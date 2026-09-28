@@ -49,7 +49,8 @@ test("cookie issuance creates a 14-day chat token and only persists its digest a
   const { db, store, http, alice } = await fixture();
   const startedAt = Date.now();
   const issued = await issue(http, alice);
-  expect(Object.keys(issued).sort()).toEqual(["expiresAt", "token", "tokenId"]);
+  expect(Object.keys(issued).sort()).toEqual(["expiresAt", "scopes", "token", "tokenId"]);
+  expect((issued as unknown as { scopes: string[] }).scopes).toEqual(["chat"]);
   expect(issued.expiresAt).toBeGreaterThanOrEqual(startedAt + 14 * 86_400_000);
   expect(issued.expiresAt).toBeLessThanOrEqual(Date.now() + 14 * 86_400_000);
   expect(issued.token.length).toBeGreaterThanOrEqual(43);
@@ -61,6 +62,7 @@ test("cookie issuance creates a 14-day chat token and only persists its digest a
     token_digest: createHash("sha256").update(issued.token).digest("hex"),
     audience: ORIGIN,
     scope: "chat",
+    push_initiate: 0,
     created_at: issued.expiresAt - 14 * 86_400_000,
     expires_at: issued.expiresAt,
     revoked: 0,
@@ -96,7 +98,7 @@ test("token listing reveals only the current owner's metadata and never usable c
   expect(response.status).toBe(200);
   const body = await response.json() as { tokens: Array<Record<string, unknown>> };
   expect(body.tokens).toEqual([{
-    tokenId: issued.tokenId, accountId: alice.user.userId, audience: ORIGIN, scope: "chat",
+    tokenId: issued.tokenId, accountId: alice.user.userId, audience: ORIGIN, scope: "chat", scopes: ["chat"],
     createdAt: issued.expiresAt - 14 * 86_400_000, expiresAt: issued.expiresAt, revoked: false,
   }]);
   expect(JSON.stringify(body)).not.toContain(issued.token);

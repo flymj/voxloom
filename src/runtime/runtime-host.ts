@@ -1814,7 +1814,7 @@ export class RuntimeHost implements CodingRuntimePort {
    */
   #robotPushGrant(input: GenericRunInput, clientRequestId: string):
     { binding: inProcess.HostCapabilityBinding; instruction: string } | undefined {
-    if (input.hostGrant === undefined || input.agentId === undefined || !(this.#sessionStore instanceof Registry)) return undefined;
+    if (input.hostGrant === undefined || input.chatIsolation === true || input.agentId === undefined || !(this.#sessionStore instanceof Registry)) return undefined;
     const registry = this.#sessionStore;
     const agent = registry.getAgentRevision(input.agentId, input.instructionRevision);
     if (agent === null || agent.kind !== "local" || registry.getAgent(agent.agentId)?.enabled !== true) return undefined;
@@ -1822,6 +1822,9 @@ export class RuntimeHost implements CodingRuntimePort {
     if (robots.length === 0) return undefined;
     const grant = input.hostGrant;
     const installation = registry.getInstallation(grant.installationId);
+    // Chat grants robot_push only through a verified push-intent envelope, and
+    // that policy exists only for Chat (design 2026-09-28, D1–D5).
+    if ((installation?.provider === "chat") !== (grant.robotPush !== undefined)) return undefined;
     registry.notifyRobots().recordGrant({
       clientRequestId,
       agentId: agent.agentId,
@@ -1833,6 +1836,11 @@ export class RuntimeHost implements CodingRuntimePort {
       senderDisplayName: grant.senderDisplayName,
       requestText: grant.requestText,
       ownerSurface: installation !== null && ownerSurfaceEvent({ provider: installation.provider, senderId: grant.senderId }),
+      ...(grant.robotPush === undefined ? {} : {
+        origin: grant.robotPush.origin,
+        confirmAlways: grant.robotPush.confirmAlways,
+        destinationRobotId: grant.robotPush.destinationRobotId,
+      }),
     });
     return {
       binding: {
@@ -1841,7 +1849,15 @@ export class RuntimeHost implements CodingRuntimePort {
         subject_revision: agent.revision,
         grants: [{ provider_id: ROBOT_PUSH_PROVIDER_ID, operations: [...ROBOT_PUSH_OPERATIONS] }],
       },
-      instruction: robotPushInstruction(robots.map(({ robot }) => robot)),
+      instruction: grant.robotPush === undefined
+        ? robotPushInstruction(robots.map(({ robot }) => robot))
+        : [
+          robotPushInstruction(robots.map(({ robot }) => robot)),
+          "这次推送由房间里的用户（Agent 所有者）在 Aerie 中亲自发起。每次 robot_push.send 的结果都是 needs_confirmation：系统会把将要发送的内容和确认码只发给该用户本人，由用户在 Aerie 里点确认后才发送。告诉用户去确认卡片里核对并确认；你看不到确认码，也不要替用户确认。",
+          ...(grant.robotPush.destinationRobotId === null ? [] : [
+            `用户指定的机器人 ID 是 ${grant.robotPush.destinationRobotId}，只能推送到它；robot_push.list 里标记 requested_by_user 的就是它。`,
+          ]),
+        ].join("\n"),
     };
   }
 
@@ -1858,6 +1874,7 @@ export class RuntimeHost implements CodingRuntimePort {
   #groupMemoryGrant(input: GenericRunInput, clientRequestId: string):
     { binding: inProcess.HostCapabilityBinding; instruction: string } | undefined {
     if (input.hostGrant === undefined || input.chatIsolation === true || input.agentId === undefined || !(this.#sessionStore instanceof Registry)) return undefined;
+    if (input.hostGrant.capabilities !== undefined) return undefined; // a Chat push-intent run gets robot_push only
     if (input.hostGrant.source !== "conversation" && input.hostGrant.source !== "coding_task") return undefined;
     const registry = this.#sessionStore;
     const grant = input.hostGrant;
@@ -1909,6 +1926,7 @@ export class RuntimeHost implements CodingRuntimePort {
   #routineGrant(input: GenericRunInput, clientRequestId: string):
     { binding: inProcess.HostCapabilityBinding; instruction: string } | undefined {
     if (input.hostGrant?.source !== "conversation" || input.chatIsolation === true || input.agentId === undefined || !(this.#sessionStore instanceof Registry)) return undefined;
+    if (input.hostGrant.capabilities !== undefined) return undefined; // a Chat push-intent run gets robot_push only
     const registry = this.#sessionStore;
     const grant = input.hostGrant;
     const agent = registry.getAgentRevision(input.agentId, input.instructionRevision);
@@ -1930,7 +1948,7 @@ export class RuntimeHost implements CodingRuntimePort {
     // Host control grants belong only to human-triggered runs (spec
     // 2026-09-27 V0): dream/observer/team/routine runs read untrusted
     // transcripts and must not mutate the Agent's profile.
-    if (input.hostGrant === undefined || input.chatIsolation === true ||
+    if (input.hostGrant === undefined || input.chatIsolation === true || input.hostGrant.capabilities !== undefined ||
       (input.hostGrant.source !== "conversation" && input.hostGrant.source !== "coding_task")) return undefined;
     if (input.agentId === undefined || this.#agentSkillManager === null || !(this.#sessionStore instanceof Registry)) return undefined;
     const agent = this.#sessionStore.getAgentRevision(input.agentId, input.instructionRevision);

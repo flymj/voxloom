@@ -180,7 +180,10 @@ CREATE TABLE IF NOT EXISTS robot_push_grants(
   sender_display_name TEXT NOT NULL,
   request_text TEXT NOT NULL,
   owner_surface INTEGER NOT NULL CHECK(owner_surface IN (0,1)),
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  origin TEXT NOT NULL DEFAULT 'channel' CHECK (origin IN ('channel','chat_push_intent')),
+  confirm_always INTEGER NOT NULL DEFAULT 0 CHECK (confirm_always IN (0,1)),
+  destination_robot_id TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_robot_push_grants_created ON robot_push_grants(created_at);
 `;

@@ -61,7 +61,7 @@ function foregroundInstallationId(scope: string): string | null {
   return /^([^:]+):foreground(?::|$)/u.exec(scope)?.[1] ?? null;
 }
 
-export const REGISTRY_SCHEMA_VERSION = 51;
+export const REGISTRY_SCHEMA_VERSION = 52;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const ROUTINE_CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS routine_run_grants(
@@ -1765,7 +1765,9 @@ function addColumnIfMissing(
     | "routines"
     | "automation_jobs"
     | "coding_delivery_schedule"
-    | "outbound",
+    | "outbound"
+    | "robot_push_grants"
+    | "account_access_tokens",
   column: string,
   definition: string,
 ): void {
@@ -2823,6 +2825,18 @@ export class Registry {
           // before this step have no grant, so they never see group_memory.
           db.exec(HOST_CAPABILITY_GRANTS_SCHEMA_V51);
           current = 51;
+        }
+        if (current === 51) {
+          // Aerie → VoxLoom robot push via Chat (design 2026-09-28, D1–D5):
+          // a token scope for push-intent envelopes, and grant policy that
+          // the broker enforces (forced confirmation, pinned destination).
+          addColumnIfMissing(db, "account_access_tokens", "push_initiate",
+            "INTEGER NOT NULL DEFAULT 0 CHECK (push_initiate IN (0,1))");
+          addColumnIfMissing(db, "robot_push_grants", "origin",
+            "TEXT NOT NULL DEFAULT 'channel' CHECK (origin IN ('channel','chat_push_intent'))");
+          addColumnIfMissing(db, "robot_push_grants", "confirm_always", "INTEGER NOT NULL DEFAULT 0 CHECK (confirm_always IN (0,1))");
+          addColumnIfMissing(db, "robot_push_grants", "destination_robot_id", "TEXT");
+          current = 52;
         }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
