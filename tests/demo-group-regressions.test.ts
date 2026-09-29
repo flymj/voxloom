@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 
 import { Dispatcher } from "../src/dispatch/dispatcher.ts";
 import {
-  RECOVERABLE_FAILURE_CONTENT,
+  SERVICE_FAILURE_CONTENT,
 } from "../src/dispatch/stream-delivery.ts";
 import { renderCodingTaskAcknowledgement } from "../src/dispatch/task-admission-service.ts";
 import { runtimeRequestedMode } from "../src/runtime/runtime-host.ts";
@@ -31,7 +31,7 @@ test("C1 concurrent knowledge questions: a failed Runtime turn is recoverable an
 
   await new Dispatcher(fixture.dependencies).tick(1_000);
 
-  expect(fixture.channel.updates.at(-1)?.content).toBe(RECOVERABLE_FAILURE_CONTENT);
+  expect(fixture.channel.updates.at(-1)?.content).toBe(SERVICE_FAILURE_CONTENT);
   expect(fixture.channel.updates.at(-1)?.content).not.toBe("这次没有顺利完成，请稍后再试。");
 
   fixture.runtime.runStatus = "completed";

@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 
 import { Dispatcher, conversationSessionScopeId } from "../src/dispatch/dispatcher.ts";
+import { SERVICE_FAILURE_CONTENT } from "../src/dispatch/stream-delivery.ts";
 import {
   DINGTALK_BUILTIN_CODING_CARD_TEMPLATE_ID,
   DINGTALK_BUILTIN_QA_CARD_TEMPLATE_ID,
@@ -2422,7 +2423,7 @@ test("keeps pre-output terminal failure retryable until its reaction is removed"
   // The safe failure is presented inside the card, not as a plain message.
   expect(fixture.channel.sent).toHaveLength(0);
   expect(fixture.channel.updates.at(-1)).toMatchObject({
-    content: "这一轮没答完。请再发一次，或把问题说具体一点。",
+    content: SERVICE_FAILURE_CONTENT,
     final: true,
     error: false,
   });
@@ -2491,7 +2492,7 @@ test("turns the final Runtime failure into one safe persisted reply", async () =
   expect(fixture.channel.sent).toHaveLength(0);
   expect(fixture.channel.starts).toHaveLength(1);
   expect(fixture.channel.updates.at(-1)).toMatchObject({
-    content: "这一轮没答完。请再发一次，或把问题说具体一点。",
+    content: SERVICE_FAILURE_CONTENT,
     final: true,
     // The failure text must render as normal card content: DingTalk shows
     // an empty bubble when a final update carries the error flag.
