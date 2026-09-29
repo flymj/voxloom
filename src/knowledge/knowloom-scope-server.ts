@@ -69,9 +69,9 @@ const selectors = {
 const retrieval = { question: text, ...selectors, top_k: { type: "integer", minimum: 1, maximum: 50 } as Property };
 const definitions: Array<{ name: string; description: string; properties: Record<string, Property>; required: string[]; explicitSelector?: boolean }> = [
   { name: "list_kbs", description: "List only knowledge bases currently authorized for this scope.", properties: { response_format: format }, required: [] },
-  { name: "search", description: "Search an explicit canonical KB ID or subset of IDs in this scope.", properties: retrieval, required: ["question"], explicitSelector: true },
-  { name: "query", description: "Answer from an explicit canonical KB ID or subset of IDs in this scope.", properties: {
-    ...retrieval, mode: { type: "string", enum: ["fast", "deep", "research"] }, include_evidence: { type: "boolean" },
+  { name: "search", description: "Search an explicit canonical KB ID or subset of IDs in this scope. Use when the relevant documents or sections are not yet known, or to locate evidence before answering; when the KB scope is already clear and a bounded synthesized answer is wanted, use query instead.", properties: retrieval, required: ["question"], explicitSelector: true },
+  { name: "query", description: "Answer from an explicit canonical KB ID or subset of IDs in this scope. Use when the KB scope is already clear and a direct synthesized answer is wanted. Choose mode by question shape: answer or deep for conceptual and cross-concept questions (lexical fast retrieval misses combined concepts), fast only to locate a known document, research for multi-step comparison; when the relevant documents are not yet known, start with search.", properties: {
+    ...retrieval, mode: { type: "string", enum: ["fast", "answer", "deep", "research"] }, include_evidence: { type: "boolean" },
     answer_language: { type: "string", enum: ["auto", "zh-CN"] }, response_format: format,
   }, required: ["question"], explicitSelector: true },
   { name: "get_document", description: "Read a document or section in one explicitly authorized canonical KB ID.", properties: {
