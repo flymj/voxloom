@@ -138,10 +138,66 @@ export class RuntimeTelemetry {
       if (run.publicRunId !== publicRunId) throw new Error("telemetry_invalid_response");
       const key = { runtimeIdentity: this.options.runtimeIdentity, runtimeSessionId: run.runtimeSessionId, clientRequestId: run.clientRequestId };
       const record = this.#ledger.resolve(key);
-      if (!record) { this.#rememberUnresolved(publicRunId); this.#report("telemetry_attribution_failed"); return null; }
+      if (!record) {
+        const backfilled = this.#backfillPreLedgerSubmission(key, publicRunId);
+        if (backfilled) {
+          this.#unresolved.delete(publicRunId);
+          return attribution(backfilled);
+        }
+        this.#rememberUnresolved(publicRunId); this.#report("telemetry_attribution_failed"); return null;
+      }
       this.#ledger.bind(key, publicRunId);
       return attribution(this.#ledger.forRun(this.options.runtimeIdentity, publicRunId)!);
     } catch { this.#rememberUnresolved(publicRunId); this.#report("telemetry_attribution_failed"); return null; }
+  }
+
+  /**
+   * Runs this host submitted before the telemetry ledger existed are absent
+   * from it forever, yet the registry receipt proves they are ours. Synthesize
+   * a durable ledger submission from that receipt so retained history stays
+   * attributable instead of being reported failed on every observation. The
+   * receipt's session and client request id are matched in the query itself,
+   * and only ids this host mints (`voxloom:`) qualify, so a run another
+   * executor submitted still falls through to the negative cache. Source stays
+   * "unknown": the store upgrades it if a later observation knows better.
+   */
+  #backfillPreLedgerSubmission(key: SubmissionKey, publicRunId: string): SubmissionAttribution | null {
+    if (!key.clientRequestId.startsWith("voxloom:")) return null;
+    let db: Database | undefined;
+    try {
+      db = new Database(join(this.options.root, "registry.sqlite"), { readonly: true });
+      const row = db.query<{ created_at: number; installation_id: string | null; agent_id: string | null; agent_revision: number | null }, [string, string, string]>(
+        `SELECT r.created_at AS created_at, r.installation_id AS installation_id, i.agent_id AS agent_id, a.agent_revision AS agent_revision
+         FROM runs r
+         LEFT JOIN installations i ON i.installation_id = r.installation_id
+         LEFT JOIN inbox_run_admissions a ON a.inbox_id = r.inbox_id
+         WHERE r.runtime_run_id = ? AND r.client_request_id = ? AND r.runtime_session_id = ?`,
+      ).get(publicRunId, key.clientRequestId, key.runtimeSessionId);
+      if (!row || !Number.isSafeInteger(row.created_at) || row.created_at < 0) return null;
+      const submission: SubmissionAttribution = {
+        runtimeIdentity: key.runtimeIdentity,
+        runtimeSessionId: key.runtimeSessionId,
+        clientRequestId: key.clientRequestId,
+        source: "unknown",
+        startedAt: row.created_at,
+        agentId: row.agent_id,
+        agentRevision: row.agent_revision,
+        installationId: row.installation_id,
+        taskId: null,
+        attemptId: null,
+        correlationId: key.clientRequestId.slice("voxloom:".length).replace(/:epoch:\d+$/u, ""),
+        modelId: null,
+      };
+      this.#ledger.prepare(submission);
+      this.#ledger.bind(key, publicRunId);
+      return this.#ledger.forRun(key.runtimeIdentity, publicRunId);
+    } catch {
+      // A missing or drifted registry schema degrades to the previous
+      // behaviour (unattributable), never to a crash inside collection.
+      return null;
+    } finally {
+      try { db?.close(); } catch { /* readonly handle */ }
+    }
   }
 
   /** True while an unresolvable public run ID is negatively cached. */
