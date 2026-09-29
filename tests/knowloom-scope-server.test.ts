@@ -557,3 +557,29 @@ test("upstream body size, deadlines and redirects are bounded without forwarding
   await denied(await redirect.tool("list_kbs"));
   expect(targetHits).toBe(0);
 });
+
+test("the proxy keeps KnowLoom's answer mode and its retrieval guidance", async () => {
+  const seen: Array<Record<string, unknown>> = [];
+  const f = await fixture({
+    handler: body => {
+      if (body.method === "tools/call" && body.params.name === "query") seen.push(body.params.arguments);
+      if (body.method === "tools/call" && body.params.name === "list_kbs") return textResult(JSON.stringify(catalog()));
+      return textResult("answered");
+    },
+  });
+  await f.rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } });
+  const list = await reply(await f.rpc("tools/list"));
+  const tools = list.result.tools as unknown as Array<{ name: string; description: string; inputSchema: { properties: Record<string, { enum?: string[] }> } }>;
+  const query = tools.find(tool => tool.name === "query")!;
+  const search = tools.find(tool => tool.name === "search")!;
+  // Regression lock: KnowLoom 0.2.4 answers conceptual questions through the
+  // answer/deep modes; dropping "answer" here silently forced lexical fast
+  // retrieval and made cross-concept questions miss.
+  expect(query.inputSchema.properties.mode?.enum).toEqual(["fast", "answer", "deep", "research"]);
+  expect(query.description).toContain("cross-concept");
+  expect(search.description).toContain("not yet known");
+  const result = await reply(await f.tool("query", { question: "为什么 fast 检索会漏", kb: "kb_a", mode: "answer" }));
+  expect(result.result.isError).toBeUndefined();
+  expect(result.result.content[0].text).toBe("answered");
+  expect(seen[0]).toMatchObject({ mode: "answer" });
+});

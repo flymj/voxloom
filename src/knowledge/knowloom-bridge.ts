@@ -7,7 +7,7 @@ import { fetchDirectLoopback, isLoopbackHttpUrl } from "@aerie/agent-core";
 // one POST; the session header is still echoed for stateful servers.
 const MCP_PROTOCOL_VERSION = "2025-06-18";
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
-const KNOWN_QUERY_MODES = new Set(["fast", "deep", "research"]);
+const KNOWN_QUERY_MODES = new Set(["fast", "answer", "deep", "research"]);
 
 export type FetchLike = (
   url: string,
@@ -244,7 +244,7 @@ export class KnowLoomBridge {
     const args: Record<string, unknown> = { question, kb };
     if (input.mode !== undefined && input.mode !== "") {
       if (!KNOWN_QUERY_MODES.has(input.mode)) {
-        throw new Error("KnowLoom query mode must be fast, deep, or research");
+        throw new Error("KnowLoom query mode must be fast, answer, deep, or research");
       }
       args.mode = input.mode;
     }
