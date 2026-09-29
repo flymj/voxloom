@@ -909,6 +909,21 @@ function openLocalApplication(url: string): void {
   }
 }
 
+/** Startup lines for the operator log. The login token is a bearer secret that
+ * already lives in a 0600 file; the log is tailed, copied and backed up, so the
+ * lines carry only the origin and a pointer to that file. */
+export function workbenchStartupLines(
+  label: string,
+  openUrl: string,
+  tokenPath: string,
+): string[] {
+  const origin = openUrl.split("#")[0];
+  return [
+    `${label}: ${origin}`,
+    `${label} login token (0600): ${tokenPath} — append its contents as #token= to the URL above`,
+  ];
+}
+
 export async function serveApp(
   paths: VoxLoomPaths,
   waitForShutdown: ShutdownWaiter = waitForShutdownSignal,
@@ -920,7 +935,9 @@ export async function serveApp(
       const label = options.workbench?.application === true
         ? "VoxLoom app"
         : "VoxLoom workbench";
-      process.stdout.write(`${label}: ${host.workbenchOpenUrl}\n`);
+      for (const line of workbenchStartupLines(label, host.workbenchOpenUrl, join(paths.root, "console-token"))) {
+        process.stdout.write(`${line}\n`);
+      }
       if (options.workbench?.open === true) {
         openLocalApplication(host.workbenchOpenUrl);
       }

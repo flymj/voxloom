@@ -166,3 +166,19 @@ test("CLI help documents public origin for app and serve", async () => {
     expect(result.stdout.split("\n").find((line) => line.includes(`] ${command} [`))).toContain("[--public-origin ORIGIN]");
   }
 });
+
+test("workbench startup lines never carry the login token", () => {
+  const token = "70dfc12de1d44286b32ef8b76c6e55dc";
+  const lines = app.workbenchStartupLines(
+    "VoxLoom workbench",
+    `http://30.21.200.104:47823/#token=${token}`,
+    "/home/flymj/.voxloom/data/console-token",
+  );
+  const joined = lines.join("\n");
+  // The log is tailed, copied and backed up; the bearer token must never land
+  // in it. The operator gets the origin plus a pointer to the 0600 token file.
+  expect(joined).not.toContain(token);
+  expect(joined).not.toContain("#token=70df");
+  expect(lines[0]).toBe("VoxLoom workbench: http://30.21.200.104:47823/");
+  expect(joined).toContain("/home/flymj/.voxloom/data/console-token");
+});
