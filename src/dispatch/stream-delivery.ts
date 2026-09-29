@@ -21,17 +21,27 @@ import { formatGenerationMetadata } from "../presentation/generation-metadata.ts
 export const PROCESSING_CONTENT = "正在整理答案…";
 export const SAFE_FAILURE_CONTENT = "这次没有顺利完成，请稍后再试。";
 export const RECOVERABLE_FAILURE_CONTENT =
-  "这一轮没答完。请再发一次，或把问题说具体一点。";
+  "这一轮没有完成。再发一次通常就能恢复；如果反复出现，请把发生时间告诉管理员。";
+// A recorded run error means the service side failed before or during the
+// turn (knowledge service, executor, transport). Asking the person to
+// rephrase their question would misplace the cause, so this copy names the
+// service side and never echoes the internal error text.
+export const SERVICE_FAILURE_CONTENT =
+  "这次没能开始回答：知识服务或执行环境暂时不可用。稍后再试一次；如果一直这样，请把发生时间告诉管理员。";
 
 export function publicReplyText(run: {
   status: string;
   resultText: string;
+  errorText?: string;
 }): string {
   const trimmed = run.resultText.trim();
   if (run.status === "completed" || run.status === "partial") {
     return trimmed === "" ? SAFE_FAILURE_CONTENT : run.resultText;
   }
-  return trimmed === "" ? RECOVERABLE_FAILURE_CONTENT : run.resultText;
+  if (trimmed !== "") return run.resultText;
+  return (run.errorText ?? "").trim() === ""
+    ? RECOVERABLE_FAILURE_CONTENT
+    : SERVICE_FAILURE_CONTENT;
 }
 
 const DEFAULT_FLUSH_MS = 250;

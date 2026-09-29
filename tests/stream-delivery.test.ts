@@ -17,7 +17,9 @@ import {
   PROCESSING_CONTENT,
   RECOVERABLE_FAILURE_CONTENT,
   SAFE_FAILURE_CONTENT,
+  SERVICE_FAILURE_CONTENT,
   StreamDelivery,
+  publicReplyText,
   type DeliveryScheduler,
 } from "../src/dispatch/stream-delivery.ts";
 import type { OutboundMessage, RunReceipt } from "../src/domain.ts";
@@ -165,14 +167,14 @@ function setup(pathPolicy?: PublicPathPolicy, question = "你好") {
       scheduler,
       ...(pathPolicy === undefined ? {} : { pathPolicy }),
     });
-  const run = (status: RunReceipt["status"], resultText: string): RunReceipt => ({
+  const run = (status: RunReceipt["status"], resultText: string, errorText?: string): RunReceipt => ({
     inboxId,
     installationId: "installation-1",
     runtimeSessionId: "session-1",
     runtimeRunId: "run-1",
     status,
     resultText,
-    errorText: status === "failed" ? "internal secret" : "",
+    errorText: errorText ?? (status === "failed" ? "internal secret" : ""),
   });
   return { registry, inboxId, channel, scheduler, clock, delivery, run };
 }
@@ -537,7 +539,7 @@ test("a partial run without any answer falls back to the safe failure text", asy
   });
 });
 
-test("a failed run presents a recoverable failure instead of a crash notice", async () => {
+test("a failed run with a recorded error presents a service-side failure without leaking the error", async () => {
   const fixture = setup();
   const delivery = fixture.delivery();
   await delivery.start();
@@ -545,12 +547,39 @@ test("a failed run presents a recoverable failure instead of a crash notice", as
   expect(await delivery.finish(fixture.run("failed", ""))).toEqual({
     presented: true,
   });
-  expect(fixture.channel.updates.at(-1)).toMatchObject({
-    content: RECOVERABLE_FAILURE_CONTENT,
+  const finalUpdate = fixture.channel.updates.at(-1)!;
+  expect(finalUpdate).toMatchObject({
+    content: SERVICE_FAILURE_CONTENT,
     full: true,
     final: true,
     error: false,
   });
+  // The recorded error is internal diagnostics; the card must not echo it,
+  // and must not ask the person to rephrase a service-side failure.
+  expect(finalUpdate.content).not.toContain("internal secret");
+  expect(finalUpdate.content).not.toContain("说具体");
+});
+
+test("a failed run without a recorded error stays a recoverable retry, without blaming the question", async () => {
+  const fixture = setup();
+  const delivery = fixture.delivery();
+  await delivery.start();
+
+  expect(await delivery.finish(fixture.run("failed", "", ""))).toEqual({
+    presented: true,
+  });
+  const finalUpdate = fixture.channel.updates.at(-1)!;
+  expect(finalUpdate.content).toBe(RECOVERABLE_FAILURE_CONTENT);
+  expect(finalUpdate.content).not.toContain("说具体");
+});
+
+test("publicReplyText classifies terminal runs by recorded error, not by wording", () => {
+  const base = { inboxId: "i", installationId: "n", runtimeSessionId: "s", runtimeRunId: "r" };
+  expect(publicReplyText({ ...base, status: "failed", resultText: "", errorText: "Knowledge scope is invalid or unavailable" })).toBe(SERVICE_FAILURE_CONTENT);
+  expect(publicReplyText({ ...base, status: "failed", resultText: "", errorText: "" })).toBe(RECOVERABLE_FAILURE_CONTENT);
+  expect(publicReplyText({ ...base, status: "failed", resultText: "  ", errorText: "boom" })).toBe(SERVICE_FAILURE_CONTENT);
+  expect(publicReplyText({ ...base, status: "completed", resultText: "", errorText: "" })).toBe(SAFE_FAILURE_CONTENT);
+  expect(publicReplyText({ ...base, status: "completed", resultText: "答案", errorText: "ignored" })).toBe("答案");
 });
 
 test("a completed run with an empty result text falls back to the streamed content", async () => {
