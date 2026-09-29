@@ -74,8 +74,8 @@ function rawSessions(path: string) {
 
 test("M4 migration: registry v49 adds tracking columns; a fresh registry is marked complete at once", () => {
   const { paths, registry } = world();
-  expect(REGISTRY_SCHEMA_VERSION).toBe(52); // v52 (robot push via Chat) is current; the v49 columns stay
-  expect(registry.schemaVersion()).toBe(52);
+  expect(REGISTRY_SCHEMA_VERSION).toBe(53); // v52 (robot push via Chat) is current; the v49 columns stay
+  expect(registry.schemaVersion()).toBe(53);
   expect(registry.memoryUpgradeMarker(M4_PRE_SESSION_INVALIDATION_MARKER)).toMatchObject({ markerKey: M4_PRE_SESSION_INVALIDATION_MARKER });
   registry.close();
   const db = new Database(paths.registryDb, { readonly: true });
@@ -99,7 +99,7 @@ test("M4 invalidation touches only legacy foreground scopes (5 kinds), writes th
   db.close();
   const before = rawSessions(paths.registryDb);
   const upgraded = Registry.open(paths.registryDb);
-  expect(upgraded.schemaVersion()).toBe(52); // through v49 to current (robot push via Chat)
+  expect(upgraded.schemaVersion()).toBe(53); // through v49 to current (robot push via Chat)
   expect(upgraded.hasMemoryUpgradeMarker(M4_PRE_SESSION_INVALIDATION_MARKER)).toBe(true);
   const after = rawSessions(paths.registryDb);
   const invalidated = after.filter(row => row.invalidated_at !== null).map(row => row.session_scope_id).sort();
@@ -151,7 +151,7 @@ test("M4 crash (b): migrated but not invalidated → no marker, precise reuse of
   Registry.onPreM4Invalidation = () => { throw new Error("injected invalidation failure"); };
   const upgraded = Registry.open(paths.registryDb);
   Registry.onPreM4Invalidation = undefined;
-  expect(upgraded.schemaVersion()).toBe(52); // through v49 to current (robot push via Chat)
+  expect(upgraded.schemaVersion()).toBe(53); // through v49 to current (robot push via Chat)
   expect(upgraded.hasMemoryUpgradeMarker(M4_PRE_SESSION_INVALIDATION_MARKER)).toBe(false);
   expect(upgraded.getRuntimeSession(scope)!.invalidatedAt).toBeNull();
   const store = new WorkspaceManager(paths.workspacesDir).open(installation);

@@ -381,10 +381,6 @@ export class ChatStore {
       if (!user.enabled) throw new ChatError(403, "member_unavailable");
       const room = this.room(user.userId, roomId);
       const agents = [...new Map(targets.map(agent => [agent.id, agent])).values()];
-      // The HTTP layer checked the credential; the store re-checks the room facts (D2/D5).
-      if (pushIntent !== undefined && (room.kind !== "direct" || agents.length !== 1 || agents[0]!.ownerAccountId !== user.userId)) {
-        throw new ChatError(403, room.kind !== "direct" ? "push_intent_room_not_direct" : "push_intent_owner_required");
-      }
       if (room.kind === "direct" && (agents.length !== 1 || agents[0]!.id !== room.members.find(actor => actor.kind === "agent")?.id)) throw new ChatError(403, "agent_unavailable");
       if (agents.length > 12) throw new ChatError(400, "chain_run_limit");
       for (const agent of agents) {

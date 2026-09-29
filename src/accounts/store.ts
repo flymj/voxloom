@@ -33,7 +33,6 @@ CREATE TABLE IF NOT EXISTS account_access_tokens (
   token_digest TEXT NOT NULL UNIQUE CHECK (length(token_digest) = 64 AND token_digest NOT GLOB '*[^0-9a-f]*'),
   audience TEXT NOT NULL,
   scope TEXT NOT NULL CHECK (scope = 'chat'),
-  push_initiate INTEGER NOT NULL DEFAULT 0 CHECK (push_initiate IN (0,1)),
   created_at INTEGER NOT NULL CHECK (typeof(created_at) = 'integer' AND created_at BETWEEN 0 AND 9007199254740991),
   expires_at INTEGER NOT NULL CHECK (typeof(expires_at) = 'integer' AND expires_at BETWEEN 0 AND 9007199254740991 AND expires_at > created_at),
   revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0,1))
@@ -54,21 +53,11 @@ export interface AccountSession {
   expiresAt: number;
 }
 
-/**
- * Extra token scopes beyond `chat`. `robot_push:initiate` lets the token
- * attach a push-intent envelope to Chat messages (owner decision D3: scopes
- * on the existing vlu_ tokens). Issued only from a password session.
- */
-export const ACCESS_TOKEN_EXTRA_SCOPES = ["robot_push:initiate"] as const;
-export type AccessTokenExtraScope = (typeof ACCESS_TOKEN_EXTRA_SCOPES)[number];
-
 export interface AccountAccessTokenMetadata {
   tokenId: string;
   accountId: string;
   audience: string;
   scope: "chat";
-  /** Every scope the token carries, `chat` first. */
-  scopes: Array<"chat" | AccessTokenExtraScope>;
   createdAt: number;
   expiresAt: number;
   revoked: boolean;
@@ -128,7 +117,6 @@ interface AccessTokenRow {
   user_id: string;
   audience: string;
   scope: "chat";
-  push_initiate: number;
   created_at: number;
   expires_at: number;
   revoked: number;
@@ -344,17 +332,11 @@ export class AccountStore {
     userId: string,
     audience: string,
     now = Date.now(),
-    options: { scopes?: readonly AccessTokenExtraScope[] } = {},
   ): AccountAccessTokenMetadata & { token: string } {
     return guarded(() => {
       identifier(userId);
       tokenAudience(audience);
       timestamp(now);
-      const extra = options.scopes ?? [];
-      if (!Array.isArray(extra) || extra.some((scope) => !(ACCESS_TOKEN_EXTRA_SCOPES as readonly string[]).includes(scope))) {
-        throw new AccountError("INVALID_INPUT");
-      }
-      const pushInitiate = extra.includes("robot_push:initiate");
       const expiresAt = timestamp(now + SESSION_LIFETIME);
       return this.db.transaction(() => {
         const user = this.getUser(userId);
@@ -363,12 +345,11 @@ export class AccountStore {
         const token = `vlu_${randomBytes(32).toString("base64url")}`;
         const tokenId = randomUUID();
         this.db.query(`INSERT INTO account_access_tokens
-          (token_id,user_id,token_digest,audience,scope,push_initiate,created_at,expires_at,revoked)
-          VALUES(?,?,?,?,'chat',?,?,?,0)`)
-          .run(tokenId, userId, digest(token), audience, pushInitiate ? 1 : 0, now, expiresAt);
+          (token_id,user_id,token_digest,audience,scope,created_at,expires_at,revoked)
+          VALUES(?,?,?,?,'chat',?,?,0)`)
+          .run(tokenId, userId, digest(token), audience, now, expiresAt);
         return {
           token, tokenId, accountId: userId, audience, scope: "chat" as const,
-          scopes: pushInitiate ? ["chat" as const, "robot_push:initiate" as const] : ["chat" as const],
           createdAt: now, expiresAt, revoked: false,
         };
       }).immediate();
@@ -376,30 +357,24 @@ export class AccountStore {
   }
 
   getAccessToken(rawToken: string, audience: string, now = Date.now()): AccountUser | null {
-    return this.getAccessTokenGrant(rawToken, audience, now)?.user ?? null;
-  }
-
-  /** The token's user and extra scopes; null for an unknown, expired or revoked token. */
-  getAccessTokenGrant(rawToken: string, audience: string, now = Date.now()): { user: AccountUser; scopes: AccessTokenExtraScope[] } | null {
     return guarded(() => {
       timestamp(now);
       tokenAudience(audience);
       if (!validAccessToken(rawToken)) return null;
-      const row = this.db.query(`SELECT u.user_id,u.username,u.display_name,u.enabled,t.push_initiate
+      const row = this.db.query(`SELECT u.user_id,u.username,u.display_name,u.enabled
         FROM account_access_tokens t JOIN app_users u ON u.user_id=t.user_id
         WHERE t.token_digest=? AND t.audience=? AND t.scope='chat'
           AND t.expires_at>? AND t.revoked=0 AND u.enabled=1`)
-        .get(digest(rawToken), audience, now) as (UserRow & { push_initiate: number }) | null;
-      return row === null ? null : { user: userFromRow(row), scopes: row.push_initiate === 1 ? ["robot_push:initiate"] : [] };
+        .get(digest(rawToken), audience, now) as UserRow | null;
+      return row === null ? null : userFromRow(row);
     });
   }
 
   listAccessTokens(userId: string): AccountAccessTokenMetadata[] {
-    return guarded(() => (this.db.query(`SELECT token_id,user_id,audience,scope,push_initiate,created_at,expires_at,revoked
+    return guarded(() => (this.db.query(`SELECT token_id,user_id,audience,scope,created_at,expires_at,revoked
       FROM account_access_tokens WHERE user_id=? ORDER BY created_at,token_id`)
       .all(identifier(userId)) as AccessTokenRow[]).map((row) => ({
       tokenId: row.token_id, accountId: row.user_id, audience: row.audience, scope: row.scope,
-      scopes: row.push_initiate === 1 ? ["chat" as const, "robot_push:initiate" as const] : ["chat" as const],
       createdAt: row.created_at, expiresAt: row.expires_at, revoked: row.revoked === 1,
     })));
   }

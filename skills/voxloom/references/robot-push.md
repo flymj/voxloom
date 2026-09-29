@@ -12,10 +12,10 @@ VoxLoom offers the tool to a run only when all of these hold:
 - A person typed the triggering turn:
   - a DingTalk or Feishu member;
   - the Workbench operator;
-  - the owner of the Agent in a Chat direct room, sending with a `voxloom.push_intent.v2` envelope from a `robot_push:initiate` token (see "Hosts in the Agent loop");
+  - a person in a Chat room, sending with a `voxloom.push_intent.v3` envelope (see "Hosts in the Agent loop");
   - or a coding task started from such a turn.
 
-  Other bots (PZone, Agent-authored Chat), unknown sender kinds, Workbench team delegations, Chat without a verified envelope, routines, Dream, observer and draft runs never get it.
+  Other bots (PZone, Agent-authored Chat), unknown sender kinds, Workbench team delegations, Chat without an envelope, routines, Dream, observer and draft runs never get it.
 - The Agent is `local` and enabled.
 - The Agent has at least one enabled binding to an enabled robot.
 
@@ -104,30 +104,27 @@ Delivery after `queued` or confirmation is separate. A rate ban pauses and retri
 
 ## Hosts in the Agent loop (Aerie)
 
-VoxLoom does not accept a side-channel "send to this group" from a host. Push lives inside the Agent loop, under the same grant, intent anchor, confirmation and quota rules as a DingTalk turn. The authoritative design is `docs/superpowers/specs/2026-09-28-aerie-robot-push-via-chat-design.md`. Its owner decisions D1–D5 are locked.
+VoxLoom does not accept a side-channel "send to this group" from a host. Push lives inside the Agent loop, under the same grant, intent anchor and quota rules as a DingTalk turn; a Chat push-intent turn skips the confirmation round-trip. The authoritative design is `docs/superpowers/specs/2026-09-28-aerie-robot-push-via-chat-design.md`.
 
 ### Paths that work
 
 - **A person in a bound DingTalk or Feishu conversation**, or **the owner at the Workbench**. The Workbench is the owner surface: a push is direct when the robot is named, and it is still quota-limited.
-- **Aerie through Chat with `voxloom.push_intent.v2`** (implemented in VoxLoom M1). Aerie posts the person's own turn to the Agent's **direct** Chat room with an envelope:
+- **Aerie through Chat with `voxloom.push_intent.v3`**. Aerie posts the person's own turn to the Agent's Chat room with an envelope:
 
   ```json
   {
-    "schema": "voxloom.push_intent.v2",
+    "schema": "voxloom.push_intent.v3",
     "requested_by": "human:<userId>",
     "source_text": "<verbatim span of the message body that asks for the push>",
     "source_kind": "typed",
     "destination": { "robot_id": "<optional>" },
-    "confirm": "always",
     "client": { "name": "aerie", "version": "<x>", "device_label": "<label>" }
   }
   ```
 
-  - **Credential (D3/D4).** A bearer `vlu_` token with scope `robot_push:initiate`, issued from a password session: `POST /api/auth/v1/tokens {"scopes":["robot_push:initiate"]}`. Web sessions, guests and unscoped tokens are refused with `push_intent_scope_required`.
-  - **Who and where (D2/D5).** Only the Agent's owner, only in a direct room. Otherwise the refusal is `push_intent_owner_required` or `push_intent_room_not_direct`.
-  - **Envelope checks.** `requested_by` must be the caller (`push_intent_requester_mismatch`). `source_text` must occur verbatim in the body (`push_intent_source_mismatch`). A malformed envelope, including any `confirm` other than `always`, is refused with `push_intent_invalid`. A replay under the same idempotency key cannot change the envelope.
+  - **Credential.** Any bearer `vlu_` token of the sender, or their web session. The envelope is a semantic trigger: ingest checks its shape only (`push_intent_invalid`); there is no scope, owner or room-kind gate.
   - **The run.** Its only host capability is `robot_push` (the Runtime still gives it native read of its own per-room Chat workspace): no `group_memory`, Agent Skill management, routines, repository, skills, knowledge or web access. The anchor is computed from `source_text`, and a pinned robot is enforced (`destination_mismatch`).
-  - **Confirmation (D1).** Every push is `needs_confirmation`. The prompt (exact content and code) reaches only the requester, as a Chat **host notice**: a `host_notice` live event or `GET /api/chat/v1/rooms/:id/notices`, both for the scoped token only. It is never a room message and never part of an Agent's snapshot. The person's click makes Aerie post `确认推送 CODE` (or `取消推送 CODE`) as a plain message in the same room. VoxLoom handles it before any run and accepts it only from the requester. Answering also needs the scoped token: in a direct room, the fixed `确认推送/取消推送 CODE` text from a web session, guest or unscoped token is refused with `push_confirm_scope_required`.
+  - **No confirmation.** The push sends straight out. Status lines (queued send, failures) reach the sender only as a Chat **host notice**: a `host_notice` live event or `GET /api/chat/v1/rooms/:id/notices`. It is never a room message and never part of an Agent's snapshot.
 
 ### A host must not
 

@@ -61,8 +61,6 @@ export interface HostRunGrant {
   /** Grant policy recorded with a robot_push grant; enforced by the broker. */
   robotPush?: {
     origin: "chat_push_intent";
-    /** D1: every push from this grant needs `确认推送 CODE`. */
-    confirmAlways: true;
     /** A robot the requester pinned; a send to any other robot is refused. */
     destinationRobotId: string | null;
   };

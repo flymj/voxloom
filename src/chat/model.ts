@@ -82,9 +82,9 @@ export interface WorkerChatOutput {
   streamId: string;
   streamSeq: number;
   /**
-   * `host_notice`: host text for the run's initiator only (a robot push
-   * confirmation prompt). The platform keeps it out of room messages and
-   * snapshots and shows it only to a robot_push:initiate client.
+   * `host_notice`: host text for the run's initiator only (for example a
+   * robot push status line). The platform keeps it out of room messages and
+   * snapshots and shows it only to the initiating client.
    */
   kind?: "host_notice";
 }

@@ -61,7 +61,7 @@ function foregroundInstallationId(scope: string): string | null {
   return /^([^:]+):foreground(?::|$)/u.exec(scope)?.[1] ?? null;
 }
 
-export const REGISTRY_SCHEMA_VERSION = 52;
+export const REGISTRY_SCHEMA_VERSION = 53;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const ROUTINE_CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS routine_run_grants(
@@ -1778,6 +1778,14 @@ function addColumnIfMissing(
   db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
 }
 
+function dropColumnIfPresent(db: Database, table: "account_access_tokens", column: string): void {
+  const columns = db.query(`PRAGMA table_info(${table})`).all() as Array<{
+    name: string;
+  }>;
+  if (!columns.some((item) => item.name === column)) return;
+  db.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`);
+}
+
 function enableRegistryWal(db: Database): void {
   const deadline = performance.now() + 5_000;
   try {
@@ -2837,6 +2845,12 @@ export class Registry {
           addColumnIfMissing(db, "robot_push_grants", "confirm_always", "INTEGER NOT NULL DEFAULT 0 CHECK (confirm_always IN (0,1))");
           addColumnIfMissing(db, "robot_push_grants", "destination_robot_id", "TEXT");
           current = 52;
+        }
+        if (current === 52) {
+          // Push intents carry no token scope any more: the envelope is a
+          // semantic trigger only, so the v52 scope column goes away.
+          dropColumnIfPresent(db, "account_access_tokens", "push_initiate");
+          current = 53;
         }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);

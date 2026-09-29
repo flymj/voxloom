@@ -111,13 +111,14 @@ arguments, results, every refusal code and the host protocol.
   turn that asks for a push reaches VoxLoom as the human's own turn, and
   VoxLoom records the grant and computes the anchor itself. There are two ways:
   - a bound conversation (or the owner at the Workbench);
-  - Aerie posting the owner's own message to the Agent's Chat direct room with
-    a `voxloom.push_intent.v2` envelope and a `robot_push:initiate` token.
+  - Aerie posting the person's own message to the Agent's Chat room with
+    a `voxloom.push_intent.v3` envelope and any of their `vlu_` tokens.
 
-  Chat-origin pushes always need the person's `确认推送 CODE`, which reaches
-  them only as a host notice. A host never invents a parallel delivery
-  channel, calls the webhook, answers codes, attaches envelopes to
-  model-written text, or treats skill or memory text as authority.
+  Chat-origin pushes send straight out: the person's own words are the
+  intent, and push status reaches them only as a host notice. A host never
+  invents a parallel delivery channel, calls the webhook, answers codes,
+  attaches envelopes to model-written text, or treats skill or memory text
+  as authority.
 
 ## Skill maintenance
 
