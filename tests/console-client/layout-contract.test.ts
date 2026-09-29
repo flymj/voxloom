@@ -43,3 +43,14 @@ test("list-level toolbars stay on one row instead of stacking per action", async
   expect(row?.children.map(child => child.textContent)).toEqual(["添加群机器人", "添加推送目标"]);
   h.dispose();
 });
+
+test("the sidebar keeps every destination inside one viewport", () => {
+  // Seventeen nav rows at 39.5px plus a 52px brand overflowed a 781px window and
+  // pushed the sidebar foot offscreen. Rows stay tight and the nav scrolls
+  // internally on short windows instead of clipping its last destinations.
+  expect(layout).toContain(".primary-nav { display: flex; flex-direction: column; gap: 3px; min-height: 0; overflow-y: auto; }");
+  expect(layout).toContain(".primary-nav button { border: 0; border-radius: 5px; padding: 7px 10px; text-align: left; background: none; }");
+  expect(layout).toContain(".brand { font: 600 20px/1.1 var(--display); letter-spacing: -.8px; padding: 0 9px 14px; }");
+  expect(layout).toContain(".sidebar-foot { margin-top: auto; padding: 12px 10px 0; font-size: 10px; }");
+  expect(layout).toContain(".sidebar { position: sticky; top: 0; height: 100vh; padding: 14px 12px 14px;");
+});
