@@ -1,0 +1,37 @@
+:root {
+  color-scheme: light;
+  --canvas: #f3f6f8;
+  --surface: #fff;
+  --ink: #223140;
+  --muted: #657788;
+  --line: #d9e2e8;
+  --accent: #166f75;
+  --tint: #eaf3f3;
+  --danger: #ac4147;
+  --warning: #98601b;
+  --success: #23754b;
+  --body: "PingFang SC", -apple-system, BlinkMacSystemFont, "Helvetica Neue", "Microsoft YaHei", sans-serif;
+  --display: "Optima", "Avenir Next", "PingFang SC", sans-serif;
+  --mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  --rail: 176px;
+}
+* { box-sizing: border-box; }
+body { margin: 0; color: var(--ink); background: var(--canvas); font: 13px/1.5 var(--body); }
+button, input, select, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; }
+button:disabled { cursor: default; opacity: .5; }
+a { color: var(--accent); }
+button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+[hidden] { display: none !important; }
+.muted, .hint { color: var(--muted); }
+.mono { font: 11px/1.6 var(--mono); }
+.warning { color: var(--warning); }
+.error { color: var(--danger); }
+.status-on { color: var(--success); }
+h1, h2, h3, p { overflow-wrap: anywhere; }
+h1 { margin: 0; font-size: 22px; font-weight: 620; line-height: 1.35; letter-spacing: -.5px; }
+h2 { margin: 0; font-size: 16px; font-weight: 600; }
+h3 { font-size: 12px; font-weight: 600; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+}

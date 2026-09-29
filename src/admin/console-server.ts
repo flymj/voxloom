@@ -36,6 +36,8 @@ import { readManagedProviderProvisions } from "../accounts/provision-connection.
 import { prepareAccountTenant } from "../accounts/tenant-layout.ts";
 import { KnowLoomTenantReconciler } from "../knowledge/tenant-reconciler.ts";
 import { proxyAccountRequest } from "../accounts/gateway.ts";
+import { isManagedKnowledgePath, proxyManagedKnowledgeRequest } from "../knowledge/managed-control.ts";
+import { handleTelemetryRequest, versionTelemetryErrorResponse } from "../telemetry/http.ts";
 import {
   PROVISIONS_STATE_FILE,
   mutateProvisionsRoot,
@@ -100,7 +102,11 @@ const channelDefaultAgentSchema = z.object({
   expectedRevision: z.number().int().positive(),
   defaultAgentId: z.string().uuid().nullable(),
 }).strict();
-const channelSmokeSchema = z.object({
+const testSendSchema = z.object({
+  expectedRevision: z.number().int().positive(),
+  expectedSecretGeneration: z.number().int().positive(),
+}).strict();
+const channelSmokeSchema = testSendSchema.extend({
   conversationId: z.string().trim().min(1).max(512).nullable().default(null),
   userId: z.string().trim().min(1).max(512).nullable().default(null),
 }).strict();
@@ -154,11 +160,14 @@ const modelUpsertSchema = z.object({
   upstreamModel: z.string().trim().min(1).max(500),
   label: z.string().trim().max(200).default(""),
   apiFormat: z.enum(["openai", "openai-responses", "anthropic"]).optional(),
-  capabilities: z.array(z.string().trim().min(1).max(64)).min(1).max(32).optional(),
+  capabilities: z.array(z.string().trim().min(1).max(64)).max(32).optional(),
 }).strict();
 const providerImportSchema = z.object({
   refresh: z.boolean().default(false),
-}).strict();
+  syncToken: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
+  deleteModelIds: z.array(z.string().trim().min(1).max(200)).max(4096)
+    .refine(items => new Set(items).size === items.length, "Model IDs must be unique").optional(),
+}).strict().refine(value => (value.syncToken === undefined) === (value.deleteModelIds === undefined), "Sync token and deletion choices must be supplied together");
 const codingWorkspaceCreateSchema = z.object({
   displayName: z.string().trim().min(1).max(200),
   rootPath: z.string().trim().min(1).max(4_096),
@@ -438,8 +447,10 @@ export async function startAdminConsole(options: {
       hostname,
       port,
       maxRequestBodySize: MAX_BODY_BYTES,
-      fetch: async (request) =>
-        await handleRequest(request, admin, registry, token, origin, loopback, accountContext, options.paths.root),
+      fetch: async (request) => {
+        const response = await handleRequest(request, admin, registry, token, origin, loopback, accountContext, options.paths.root, options.paths.root);
+        return await versionTelemetryErrorResponse(request, response);
+      },
     });
     origin = publicOrigin ?? `http://${hostname.includes(":") ? `[${hostname}]` : hostname}:${server.port}`;
     if (!accountContext.worker) {
@@ -516,6 +527,7 @@ async function handleRequest(
   loopback: boolean,
   accounts: ConsoleAccountContext,
   provisionsRoot: string,
+  dataRoot: string,
 ): Promise<Response> {
   const url = new URL(request.url);
   if (request.method === "GET" && url.pathname === "/") {
@@ -533,6 +545,15 @@ async function handleRequest(
     return jsonResponse(404, { code: "not_found", message: "Not found." });
   }
   if (!authorized(request, token)) {
+    if (request.headers.has("authorization")) {
+      return jsonResponse(401, { code: "unauthorized", message: "Console authorization is required." });
+    }
+    // Managed knowledge is root host-to-host traffic, never account-worker traffic.
+    if (isManagedKnowledgePath(url.pathname)) {
+      if (accounts.worker) return jsonResponse(403, { code: "personal_account_required" });
+      if (accounts.auth === null) return jsonResponse(401, { code: "unauthorized" });
+      return await proxyManagedKnowledgeRequest(request, { auth: accounts.auth, origin });
+    }
     if (accounts.auth !== null && accounts.workers !== null) {
       return await proxyAccountRequest(request, { auth: accounts.auth, workers: accounts.workers, kind: "console" });
     }
@@ -540,6 +561,10 @@ async function handleRequest(
       code: "unauthorized",
       message: "Console authorization is required.",
     });
+  }
+  // A valid operator or private worker bearer must not impersonate a cookie user.
+  if (isManagedKnowledgePath(url.pathname)) {
+    return jsonResponse(403, { code: "personal_account_required" });
   }
   const mutation = request.method !== "GET" && request.method !== "HEAD";
   if (mutation) {
@@ -570,7 +595,7 @@ async function handleRequest(
       onAccountDisabled: (userId) => revokeLlmProxyToken(provisionsRoot, userId),
     });
     if (accountResponse !== null) return accountResponse;
-    return await routeRequest(request, url, admin, provisionsRoot, accounts.worker);
+    return await routeRequest(request, url, admin, provisionsRoot, accounts.worker, dataRoot);
   } catch (error) {
     if (error instanceof RoutineServiceError) {
       return jsonResponse(error.status, { code: error.code, message: error.message });
@@ -635,7 +660,10 @@ async function routeRequest(
   admin: AdminService,
   provisionsRoot: string,
   accountWorker: boolean,
+  dataRoot: string,
 ): Promise<Response> {
+  const telemetry = handleTelemetryRequest(request, url, dataRoot);
+  if (telemetry !== null) return jsonResponse(telemetry.status, telemetry.body);
   const path = url.pathname;
   if (request.method === "GET" && path === "/api/admin/v1/overview") {
     return jsonResponse(200, admin.overview());
@@ -1023,7 +1051,8 @@ async function routeRequest(
       return jsonResponse(200, await admin.discoverProviderModels(providerId));
     }
     const body = providerImportSchema.parse(await requestBody(request));
-    return jsonResponse(200, await admin.importProviderModels(providerId, body.refresh));
+    const decision = body.syncToken === undefined ? undefined : { syncToken: body.syncToken, deleteModelIds: body.deleteModelIds! };
+    return jsonResponse(200, await admin.importProviderModels(providerId, body.refresh, decision));
   }
   const modelAction = path.match(
     /^\/api\/admin\/v1\/models\/([^/]+)\/(delete|test)$/u,
@@ -1219,7 +1248,10 @@ async function routeRequest(
   const robotAction = path.match(/^\/api\/admin\/v1\/robots\/([^/]+)\/(rotate|test|remove)$/u);
   if (robotAction !== null && request.method === "POST") {
     const robotId = decodeURIComponent(robotAction[1]!);
-    if (robotAction[2] === "test") return jsonResponse(200, await admin.robots().test(robotId));
+    if (robotAction[2] === "test") {
+      const expectations = testSendSchema.parse(await requestBody(request));
+      return jsonResponse(200, await admin.robots().test(robotId, expectations));
+    }
     if (robotAction[2] === "remove") {
       return jsonResponse(200, admin.robots().remove(robotId, revisionSchema.parse(await requestBody(request)).expectedRevision));
     }

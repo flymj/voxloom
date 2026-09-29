@@ -38,6 +38,7 @@ export class RuntimeAnnouncementDraftPort implements AnnouncementDraftPort {
       workspaceId: input.agent.agentId,
       instructionRevision: input.agent.revision,
       agentId: input.agent.agentId,
+      telemetry: { source: "analysis" },
       skills: input.agent.skills ?? [],
       requestedCapabilities: ["read"],
       instructions: [ANNOUNCEMENT_DRAFT_INSTRUCTIONS, input.agent.instructions],

@@ -12,14 +12,8 @@ import type { QcaReadinessReport } from "../src/qca/readiness.ts";
 import { CredentialStore } from "../src/secrets/credential-store.ts";
 import { Registry } from "../src/storage/registry.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
-import { CONSOLE_JS } from "../src/admin/console-assets.ts";
 
 const roots: string[] = [];
-
-test("provider editor exposes OpenAI Responses without adding host-side protocol logic", () => {
-  expect(CONSOLE_JS).toContain('{ value: "openai-responses", label: "OpenAI Responses" }');
-  expect(CONSOLE_JS).toContain('field("apiFormat", "模型 API 格式"');
-});
 
 afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
@@ -167,15 +161,6 @@ test("keeps per-Agent path disclosure closed unless an operator opens it", () =>
     value.workspaces.close();
     value.registry.close();
   }
-});
-
-test("renders the disclosure toggles with the machine-path floor stated", () => {
-  expect(CONSOLE_JS).toContain('name="discloseKnowledgeSources"');
-  expect(CONSOLE_JS).toContain('name="discloseCodePaths"');
-  // The form must say the floor holds, so an operator never reads the toggle as
-  // "reveal where the checkout lives".
-  expect(CONSOLE_JS).toContain("始终隐藏");
-  expect(CONSOLE_JS).toContain("discloseKnowledgeSources: Boolean(values.get(\"discloseKnowledgeSources\"))");
 });
 
 test("counts readiness only for enabled Channels and flags every non-ready state", () => {

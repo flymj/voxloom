@@ -8,6 +8,7 @@ import { llmGateway, sessionManager } from "@aerie/agent-core";
 import { resolvePaths } from "../src/config/paths.ts";
 import { RuntimeHost } from "../src/runtime/runtime-host.ts";
 import { Registry } from "../src/storage/registry.ts";
+import { TelemetryStore } from "../src/telemetry/store.ts";
 
 test("intake sends no tools to the model and creates no coding session or approval run", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-intake-completion-")));
@@ -30,7 +31,7 @@ test("intake sends no tools to the model and creates no coding session or approv
           model: "intake", choices: [{ index: 0, delta, finish_reason: finishReason }] })}\n\n`;
       return new Response(
         chunk({ role: "assistant", content: JSON.stringify(decision) }, null) +
-          chunk({}, "stop") + "data: [DONE]\n\n",
+          chunk({}, "stop") + `data: ${JSON.stringify({ id: "intake", choices: [], usage: { prompt_tokens: 10, completion_tokens: 4, total_tokens: 14, prompt_tokens_details: { cached_tokens: 2 } } })}\n\n` + "data: [DONE]\n\n",
         { headers: { "content-type": "text/event-stream" } },
       );
     },
@@ -48,6 +49,7 @@ test("intake sends no tools to the model and creates no coding session or approv
       label: "Intake", api_format: "openai", capabilities: ["text_generation", "tool_use", "vision"],
     });
     const result = await host.resolveIntake({
+      agentId: "agent-intake-fixture", installationId: "installation-intake-fixture", inboxId: "inbox-intake-fixture",
       correlationId: "intake:no-plan", sessionScopeId: "intake:no-plan", workspaceId: "workspace",
       instructionRevision: 1, modelId: "fixture:intake", message: "这张图说明了什么？",
       currentTime: Date.UTC(2026, 8, 19), capabilityPacks: ["assistant", "coding"],
@@ -83,6 +85,17 @@ test("intake sends no tools to the model and creates no coding session or approv
     } finally {
       runtimeStore.close();
     }
+    await host.flushTelemetry();
+    const telemetry = new TelemetryStore(join(root, "telemetry.sqlite"), { readonly: true });
+    try {
+      const run = telemetry.runs().find(item => item.source === "intake");
+      expect(run).toMatchObject({ agentId: "agent-intake-fixture", installationId: "installation-intake-fixture", taskId: null, attemptId: null, status: "completed" });
+      const facts = telemetry.events(run!.traceId);
+      expect(facts.some(event => event.kind === "model.usage" && event.data.input_tokens === 10 && event.data.output_tokens === 4)).toBe(true);
+      expect(JSON.stringify(facts)).not.toContain("这张图说明了什么");
+      expect(JSON.stringify(facts)).not.toContain("local-fixture");
+      const count = telemetry.factCount(); await host.flushTelemetry(); expect(telemetry.factCount()).toBe(count);
+    } finally { telemetry.close(); }
   } finally {
     await host?.close();
     registry.close();

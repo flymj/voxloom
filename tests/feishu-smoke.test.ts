@@ -208,3 +208,45 @@ test("refuses to run without a stored credential", async () => {
   expect(openApi.sends.length).toBe(0);
   expect(openApi.creates.length).toBe(0);
 });
+
+for (const stage of ["token", "createCard", "deliverCard", "finishCard", "sendMessage"] as const) {
+  test(`redacts the captured app secret and transient credential from ${stage} errors`, async () => {
+    const appSecret = "fakeCapturedAppCredential0123456789";
+    const accessToken = "fakeTransientTenantCredential0123456789";
+    const detail = `Feishu permission denied (403/99991672): ${appSecret}${stage === "token" ? "" : ` ${accessToken}`}`;
+    const raw = new Error(detail, { cause: new Error(`unsafe cause ${appSecret}`) });
+    raw.stack = `unsafe stack ${appSecret}`;
+    const openApi = fakeOpenApi();
+    if (stage !== "token") openApi.port[stage] = async () => { throw raw; };
+    const result = await runFeishuSmoke({
+      connection: { clientId: "fake-app", streamingCardTemplateId: stage === "sendMessage" ? null : "cardkit", streamingCardContentKey: "content" },
+      clientSecret: ` ${appSecret} `,
+      target: { kind: "direct", userId: "fake-user" },
+      openApi: openApi.port,
+      tokenFetch: async () => {
+        if (stage === "token") throw raw;
+        return { value: accessToken, expiresInSeconds: 7200 };
+      },
+    }).catch(error => error);
+    expect(result).toBeInstanceOf(Error);
+    expect(result.message).toContain("permission denied (403/99991672)");
+    expect(result.message).toContain("[REDACTED]");
+    expect(result.message).not.toContain(appSecret);
+    expect(result.message).not.toContain(accessToken);
+    expect(result.cause).toBeUndefined();
+    expect(result.stack).not.toContain("unsafe stack");
+    expect(result.stack).not.toContain(appSecret);
+    expect(result.stack).not.toContain(accessToken);
+  });
+}
+
+test("redacts non-Error token acquisition failures without discarding useful text", async () => {
+  const secret = "fakeThrownStringCredential0123456789";
+  await expect(runFeishuSmoke({
+    connection: { clientId: "fake-app", streamingCardTemplateId: null, streamingCardContentKey: "content" },
+    clientSecret: secret,
+    target: { kind: "direct", userId: "fake-user" },
+    openApi: fakeOpenApi().port,
+    tokenFetch: async () => { throw `Feishu connection reset: ${secret}`; },
+  })).rejects.toThrow("Feishu connection reset: [REDACTED]");
+});

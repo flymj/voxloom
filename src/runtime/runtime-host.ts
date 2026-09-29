@@ -15,6 +15,9 @@ import {
 import type { VoxLoomPaths } from "../config/paths.ts";
 import { provisionModelProviderConnection } from "../accounts/provision-connection.ts";
 import { assertAccountResourcePath } from "../accounts/tenant-layout.ts";
+import { RuntimeTelemetry } from "../telemetry/runtime-telemetry.ts";
+import { CompletionTelemetry } from "../telemetry/completion-collector.ts";
+import type { TelemetrySource } from "../telemetry/store.ts";
 import type { AgentDefinition, AgentSkillRef, RuntimeOutputEvent } from "../domain.ts";
 import { AgentSkillStore } from "../skills/agent-skill-store.ts";
 import { AgentSkillManagerService } from "../skills/agent-skill-manager.ts";
@@ -24,6 +27,18 @@ import { RoutineBroker, routineInstruction } from "../automation/routine-broker.
 import { createRoutineProvider, ROUTINE_OPERATIONS, ROUTINE_PROVIDER_ID } from "../automation/routine-provider.ts";
 import { humanTriggeredEvent, ownerSurfaceEvent } from "./host-grant.ts";
 import { ROBOT_PUSH_OPERATIONS, ROBOT_PUSH_PROVIDER_ID, createRobotPushProvider } from "../notify/robot-push-provider.ts";
+import { appendKnowloomInstruction, KNOWLOOM_SERVER_NAME, warnKnowloomMcpBounded } from "../knowledge/knowloom-runtime.ts";
+import {
+  startup as startKnowledgeScopes,
+  normalizeReturnedRunScope,
+  retireLegacyPublicKnowloom,
+  LEGACY_KNOWLOOM_INVENTORY_UNUSABLE,
+  type RunKnowledgeScopeAdapter,
+  type RunKnowledgeScopeCoordinator,
+  type RunKnowledgeScopeIdentity,
+  type RunKnowledgeScopeOptions,
+  type PreparedRunKnowledgeScope,
+} from "../knowledge/run-knowledge-scope.ts";
 import {
   GROUP_MEMORY_CAPABILITY,
   GROUP_MEMORY_OPERATIONS,
@@ -33,13 +48,8 @@ import {
   groupMemoryInstruction,
 } from "../knowledge/group-memory-tool.ts";
 import { WorkspaceManager } from "../workspaces/workspace-manager.ts";
-import {
-  appendKnowloomInstruction,
-  knowloomMcpServerConfig,
-  shouldReuseKnowloomProbe,
-  warnKnowloomMcp,
-} from "../knowledge/knowloom-runtime.ts";
-import type { KnowLoomResolvedEndpoint } from "../knowledge/endpoint.ts";
+import { resolveKnowLoomScopeConnection, type KnowLoomResolvedEndpoint } from "../knowledge/endpoint.ts";
+import { isScopeServerId } from "../knowledge/scope-grants.ts";
 import {
   appendWebAccessInstruction,
   warnWebAccessMcp,
@@ -170,8 +180,12 @@ export function unifiedIntakeInstructions(remoteDelegateCount: number, explicitR
 let activeHost = false;
 
 export interface GenericRunInput {
+  // Metadata only: this does not grant tools, repository access or host control.
+  telemetry?: { source: TelemetrySource; installationId?: string; taskId?: string; attemptId?: string };
   // Human-triggered provenance; host control grants are attached only when set.
   hostGrant?: HostRunGrant;
+  // Explicit knowledge authorization context, never inferred from telemetry.
+  knowledgeInstallationId?: string;
   agentId?: string;
   skills?: readonly AgentSkillRef[];
   // Shared Chat uses completion-only execution: no repository, native tools,
@@ -336,8 +350,10 @@ export interface RuntimeHostOptions {
   paths: VoxLoomPaths;
   sessionStore: RuntimeSessionStore;
   modelGateway?: llmGateway.ModelGateway;
+  /** Shared account coordinator; its owner, not RuntimeHost, closes it. */
+  knowledgeScopes?: RunKnowledgeScopeCoordinator;
   knowloomMcpUrl?: () => string;
-  knowloomConnection?: () => KnowLoomResolvedEndpoint;
+  knowloomConnection?: () => KnowLoomResolvedEndpoint & { version?: string };
   webAccess?: () => WebAccessBinding | null;
   /** Credential values that must never leave in a robot push (robot_push dry-run checks). */
   knownSecrets?: () => readonly string[];
@@ -604,9 +620,17 @@ export class RuntimeHost implements CodingRuntimePort {
   readonly #sessionStore: RuntimeSessionStore;
   readonly #workspaces: Pick<WorkspaceManager, "open">;
   readonly #agentSkillManager: AgentSkillManagerService | null;
-  readonly #knowloomMcpUrl: (() => string) | undefined;
-  readonly #knowloomConnection: (() => KnowLoomResolvedEndpoint) | undefined;
-  readonly #knowloomMcpState = new Map<string, Record<string, unknown>>();
+  #knowledgeScopes: RunKnowledgeScopeCoordinator | undefined;
+  #ownsKnowledgeScopes = false;
+  // Standalone hosts (CLI, doctor) own their coordinator, but it must start
+  // lazily: an account runs a console leaf and a serve leaf over the SAME
+  // tenant root, and the scope listener persists one port per root. Binding it
+  // eagerly in the admin-only leaf would keep the serving leaf from starting.
+  #knowledgeScopeFallback: RunKnowledgeScopeOptions | null = null;
+  #knowledgeScopeStarting: Promise<RunKnowledgeScopeCoordinator | undefined> | null = null;
+  #mcpScopeSupported: boolean | null = null;
+  // Standalone hosts can select public tools, but cannot mint knowledge grants.
+  readonly #publicScopes = new Map<string, { identity: string; prepared: PreparedRunKnowledgeScope }>();
   readonly #webAccess: (() => WebAccessBinding | null) | undefined;
   readonly #webAccessMcpState = new Map<
     string,
@@ -615,6 +639,8 @@ export class RuntimeHost implements CodingRuntimePort {
   readonly #previousPackRoots: string | undefined;
   readonly #chatCompletions = new Map<string, { cancelled: boolean }>();
   #chatCompletionDb: Database | null = null;
+  #telemetry: RuntimeTelemetry | null = null;
+  #completionTelemetry: CompletionTelemetry | null = null;
   #closed = false;
   /** Test seams for the L4 race windows (plan 2.9/2.10 B1-a fixtures). */
   onSelectSession?: ((correlationId: string) => void) | undefined;
@@ -636,8 +662,7 @@ export class RuntimeHost implements CodingRuntimePort {
     this.#sessionStore = options.sessionStore;
     this.#workspaces = workspaces;
     this.#agentSkillManager = agentSkillManager;
-    this.#knowloomMcpUrl = options.knowloomMcpUrl;
-    this.#knowloomConnection = options.knowloomConnection;
+    this.#knowledgeScopes = options.knowledgeScopes;
     this.#webAccess = options.webAccess;
     this.#previousPackRoots = previousPackRoots;
   }
@@ -711,6 +736,38 @@ export class RuntimeHost implements CodingRuntimePort {
           Array.isArray(advertised.runtime_protocol_capabilities) && advertised.runtime_protocol_capabilities.includes("runtime.repository-scope.v1")) {
           host.capabilities.repositoryScopeV1 = { maxRepositories: 16 };
         }
+        host.#mcpScopeSupported = host.#supportsMcpScope(advertised);
+        if (host.#knowledgeScopes === undefined && options.sessionStore instanceof Registry) {
+          host.#knowledgeScopeFallback = {
+            root: options.paths.root,
+            registry: options.sessionStore,
+            connection: () => options.knowloomConnection?.() ?? (options.knowloomMcpUrl
+              ? { url: options.knowloomMcpUrl().trim(), token: null }
+              : resolveKnowLoomScopeConnection(options.paths)),
+          };
+        }
+        // Both sources release each fixed diagnostic code at most once per hour,
+        // so a permanent condition (a purged run, a corrupt source page) cannot
+        // turn this unrotated log into a per-tick flood. Only an allowlisted code
+        // shape is ever interpolated; nothing from Runtime or storage is logged.
+        const telemetryCode = (code: string): string => /^telemetry_[a-z_]{1,64}$/u.test(code) ? code : "telemetry_unspecified";
+        // Constructing the collectors is deliberately fatal: a host that cannot
+        // open its telemetry stores at all is a broken installation, and booting
+        // anyway would hide that behind silently missing evidence. Per-request
+        // prepare failures degrade instead (see prepareTelemetry).
+        host.#telemetry = new RuntimeTelemetry({
+          root: options.paths.root,
+          runtimeIdentity: host.identity().dataIdentity,
+          dispatch: (method, params) => host.#dispatchResult(method, params),
+          onError: code => { console.warn(`VoxLoom telemetry collection is incomplete (${telemetryCode(code)}); retained history is retried at a bounded rate.`); },
+        });
+        host.#telemetry.start();
+        host.#completionTelemetry = new CompletionTelemetry({
+          root: options.paths.root, runtimeIdentity: host.identity().dataIdentity,
+          read: cursor => rpcServer.readCompletePromptObservations(options.paths.runtimeDataDir, cursor),
+          onError: code => { console.warn(`VoxLoom completion telemetry is incomplete (${telemetryCode(code)}); retained observations are retried at a bounded rate.`); },
+        });
+        host.#completionTelemetry.start();
         return host;
       } catch (error) {
         await host.close();
@@ -958,16 +1015,52 @@ export class RuntimeHost implements CodingRuntimePort {
       this.onAfterManifest?.(input.correlationId);
       return { ...input, instructions: resolveMemorySlot(input.instructions, checked.sections) };
     };
-    const runtimeRunId = frozen?.acceptedRunId ?? await this.#lookupOrSubmit(session.runtimeSessionId, clientRequestId, input, prepareSubmission);
+    const telemetryKey = { runtimeSessionId: session.runtimeSessionId, clientRequestId };
+    // Best effort at the request boundary. A ledger that cannot be written (a
+    // busy timeout, a full disk) must not bounce the operator's message: the
+    // coordinator already released one bounded `telemetry_prepare_failed`
+    // diagnostic, the run stays discoverable as unattributed, and startup still
+    // fails loudly so a host never runs silently without its stores.
+    const prepareTelemetry = () => {
+      try {
+        return this.#telemetry?.prepare({
+          ...telemetryKey,
+          source: input.telemetry?.source ?? (input.hostGrant?.source === "coding_task" ? "coding" : input.hostGrant?.source === "conversation" ? "conversation" : "unknown"),
+          startedAt: Date.now(), agentId: input.agentId ?? null, agentRevision: input.instructionRevision,
+          installationId: input.telemetry?.installationId ?? input.hostGrant?.installationId ?? null,
+          taskId: input.telemetry?.taskId ?? null, attemptId: input.telemetry?.attemptId ?? null,
+          correlationId: input.correlationId, modelId: input.modelId,
+        });
+      } catch { return undefined; }
+    };
+    // A replay of an already-accepted run reattaches to a Run whose knowledge
+    // scope was asserted when it was first submitted, so there is no fresh
+    // submission to scope-check; the assertion is a no-op on that path. The
+    // ledger `accepted` upsert below is idempotent for the same key and run.
+    let submitted: { runtimeRunId: string; assertScope: (actual: unknown) => void };
+    if (frozen?.acceptedRunId != null) {
+      submitted = { runtimeRunId: frozen.acceptedRunId, assertScope: () => {} };
+    } else {
+      // A submission needs the repository binding to prepare the per-Run
+      // knowledge scope. A fresh session record carries it; a frozen admission
+      // being re-submitted does not, so read the binding from the session record
+      // for its scope (prepareForegroundReplay discards admissions whose epoch
+      // rebound, so the record the admission was frozen from still exists).
+      const sessionRecord = "repositoryId" in session ? session : registry!.getRuntimeSession(session.sessionScopeId);
+      if (sessionRecord === null) throw runtimeContractError("Frozen admission has no recoverable session record");
+      submitted = await this.#lookupOrSubmit(session.runtimeSessionId, sessionRecord.repositoryId, clientRequestId, input, prepareSubmission, prepareTelemetry);
+    }
+    const runtimeRunId = submitted.runtimeRunId;
+    const assertScope = submitted.assertScope;
+    // Replay must preserve the originating ledger entry rather than rewrite it
+    // with today's caller context. Historical runs without a ledger remain
+    // explicitly unattributed and are discovered independently by the collector.
+    try { this.#telemetry?.accepted(telemetryKey, runtimeRunId); }
+    catch { /* The coordinator emitted a safe diagnostic; delivery is independent. */ }
     if (frozen !== null) {
       registry!.acceptInboxRunAdmission(input.correlationId, clientRequestId, runtimeRunId);
       this.#bindManifest(registry!, input.correlationId, runtimeRunId, memory);
     }
-    await options.onStarted?.({
-      runtimeSessionId: session.runtimeSessionId,
-      runtimeRunId,
-    });
-
     const afterSequence = options.afterSequence ?? 0;
     if (!Number.isInteger(afterSequence) || afterSequence < 0) {
       throw new Error("afterSequence must be a non-negative integer");
@@ -991,6 +1084,8 @@ export class RuntimeHost implements CodingRuntimePort {
       run_id: runtimeRunId,
     });
     const initialTask = record(initial.task, "get_run task");
+    assertScope(initial.run ?? {});
+    await options.onStarted?.({ runtimeSessionId: session.runtimeSessionId, runtimeRunId });
     if (isHostInputWait(initialTask.status)) {
       const snapshot = await this.#dispatchResult("runtime.coding.delivery_state", {
         run_id: runtimeRunId,
@@ -1053,6 +1148,7 @@ export class RuntimeHost implements CodingRuntimePort {
       run_id: runtimeRunId,
     });
     const task = record(result.task, "get_run task");
+    assertScope(result.run ?? {});
     const runtimeStatus = String(task.status ?? "failed");
     const resultText = String(task.message ?? "");
     const errorText = String(task.error ?? "");
@@ -1140,6 +1236,9 @@ export class RuntimeHost implements CodingRuntimePort {
           generated = true;
           const answer = await this.completePrompt({
             requestId: runtimeRunId,
+            telemetry: { source: "chat", agentRevision: input.instructionRevision, correlationId: input.correlationId,
+              ...(input.agentId === undefined ? {} : { agentId: input.agentId }),
+              ...(input.telemetry?.installationId === undefined ? {} : { installationId: input.telemetry.installationId }) },
             modelId: input.modelId,
             thinkingEffort: input.thinkingEffort ?? null,
             systemPrompt: resolveMemorySlot(input.instructions, []).join("\n\n"),
@@ -1211,6 +1310,7 @@ export class RuntimeHost implements CodingRuntimePort {
   // RPC forces an empty tool surface and never opens a coding session or Run.
   async completePrompt(input: {
     requestId: string;
+    telemetry?: { source: TelemetrySource; agentId?: string; agentRevision?: number; installationId?: string; correlationId?: string };
     modelId: string;
     thinkingEffort?: AgentDefinition["thinkingEffort"];
     systemPrompt: string;
@@ -1230,8 +1330,20 @@ export class RuntimeHost implements CodingRuntimePort {
             image_url: { url: `data:${attachment.mime};base64,${attachment.dataBase64}` },
           })),
         ];
+    // Same boundary rule as run(): the completion proceeds unattributed rather
+    // than failing the caller's prompt, and the RPC simply omits observation_id.
+    let observationId: string | undefined;
+    try {
+      observationId = this.#completionTelemetry?.prepare({
+        source: input.telemetry?.source ?? "unknown", startedAt: Date.now(),
+        agentId: input.telemetry?.agentId ?? null, agentRevision: input.telemetry?.agentRevision ?? null,
+        installationId: input.telemetry?.installationId ?? null, correlationId: input.telemetry?.correlationId ?? null,
+        modelId: input.modelId,
+      });
+    } catch { observationId = undefined; }
     const result = await this.#dispatchResult("runtime.model.complete_prompt", {
       request_id: input.requestId,
+      ...(observationId === undefined ? {} : { observation_id: observationId }),
       model_id: input.modelId,
       messages: [
         { role: "system", content: input.systemPrompt },
@@ -1250,6 +1362,9 @@ export class RuntimeHost implements CodingRuntimePort {
   async resolveIntake(input: UnifiedIntakeInput): Promise<UnifiedIntakeDecision> {
     const content = await this.completePrompt({
       requestId: `voxloom:${input.correlationId}`,
+      telemetry: { source: "intake", agentRevision: input.instructionRevision, correlationId: input.correlationId,
+        ...(input.agentId === undefined ? {} : { agentId: input.agentId }),
+        ...(input.installationId === undefined ? {} : { installationId: input.installationId }) },
       modelId: input.modelId,
       systemPrompt: unifiedIntakeInstructions(input.remoteDelegates?.length ?? 0,
         (input.repositories?.length ?? 0) > 1 || input.repositories?.some(item => item.accessMode === "read_only") === true),
@@ -1340,7 +1455,11 @@ export class RuntimeHost implements CodingRuntimePort {
     const latestInput = input.attemptInputs?.at(-1);
     const waitingReply = latestInput?.kind === "waiting_reply" ? latestInput : undefined;
     const result = await this.run({
+      telemetry: { source: "coding", taskId: input.taskId,
+        ...(input.attemptId === undefined ? {} : { attemptId: input.attemptId }),
+        ...(input.installationId === undefined ? {} : { installationId: input.installationId }) },
       ...(input.hostGrant === undefined ? {} : { hostGrant: input.hostGrant }),
+      ...(input.installationId === undefined ? {} : { knowledgeInstallationId: input.installationId }),
       correlationId: waitingReply === undefined ? input.correlationId
         : `${input.correlationId}:reply:${waitingReply.sourceInboxId}`,
       ...(input.agentId === undefined ? {} : { agentId: input.agentId }),
@@ -1453,12 +1572,27 @@ export class RuntimeHost implements CodingRuntimePort {
     });
   }
 
+  async flushTelemetry(): Promise<void> {
+    if (this.#closed) return;
+    await this.#telemetry?.flush();
+    await this.#completionTelemetry?.flush();
+  }
+
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
     try {
-      await this.#handle.close();
+      try { await this.#completionTelemetry?.close(); }
+      finally {
+        try { await this.#telemetry?.close(); }
+        finally {
+          try { await this.#handle.close(); }
+          finally { if (this.#ownsKnowledgeScopes) await this.#knowledgeScopes?.close(); }
+        }
+      }
     } finally {
+      this.#completionTelemetry = null;
+      this.#telemetry = null;
       this.#chatCompletionDb?.close();
       this.#chatCompletionDb = null;
       activeHost = false;
@@ -1575,11 +1709,6 @@ export class RuntimeHost implements CodingRuntimePort {
         existing.requestedCapabilitiesDigest === capabilitiesDigest &&
         existing.repositoryRootDigest === rootDigest
       ) {
-        await this.#ensureKnowloomMcp(existing.repositoryId);
-        await this.#ensureWebAccessMcp(
-          existing.repositoryId,
-          input.webAccessEnabled === true,
-        );
         return existing;
       }
     }
@@ -1596,8 +1725,6 @@ export class RuntimeHost implements CodingRuntimePort {
         enabled: true,
       });
     }
-    await this.#ensureKnowloomMcp(repositoryId);
-    await this.#ensureWebAccessMcp(repositoryId, input.webAccessEnabled === true);
     const created = await this.#dispatchResult("runtime.coding.create_session", {
       repository_id: repositoryId,
       contract_version: sessionManager.AGENT_RUN_CODING_CONTRACT_VERSION,
@@ -1649,10 +1776,12 @@ export class RuntimeHost implements CodingRuntimePort {
 
   async #lookupOrSubmit(
     runtimeSessionId: string,
+    repositoryId: string,
     clientRequestId: string,
     original: GenericRunInput,
     prepare?: () => GenericRunInput,
-  ): Promise<string> {
+    beforeSubmission: () => unknown = () => {},
+  ): Promise<{ runtimeRunId: string; assertScope: (actual: unknown) => void }> {
     let input = original;
     const lookup = await this.#dispatch("runtime.coding.lookup_submission", {
       session_id: runtimeSessionId,
@@ -1660,9 +1789,12 @@ export class RuntimeHost implements CodingRuntimePort {
     });
     if (lookup.status === 200) {
       const result = record(lookup.payload.result, "lookup_submission result");
-      this.#assertHostSkillIdentity(record(result.run, "lookup run"), input);
-      this.#assertRepositoryScope(record(result.run, "lookup run"), input);
-      return this.#runIdFromResult(result);
+      const run = record(result.run, "lookup run");
+      this.#assertHostSkillIdentity(run, input);
+      this.#assertRepositoryScope(run, input);
+      const runtimeRunId = this.#runIdFromResult(result);
+      if (run.run_id !== runtimeRunId || run.session_id !== runtimeSessionId) throw runtimeContractError("Runtime returned a different Run");
+      return { runtimeRunId, assertScope: await this.#knowledgeRunCheck(input, run, false, input.correlationId) };
     }
     const error = record(lookup.payload.error ?? {}, "lookup_submission error");
     if (String(error.code ?? "") !== "not_found") throw rpcError(lookup, "runtime.coding.lookup_submission");
@@ -1690,7 +1822,8 @@ export class RuntimeHost implements CodingRuntimePort {
       if (JSON.stringify(question.answer) !== JSON.stringify([[input.message.trim()]])) {
         throw runtimeContractError("Runtime question reply differs from its recorded content");
       }
-      return requiredText(question.run_id, "question run_id");
+      return { runtimeRunId: requiredText(question.run_id, "question run_id"),
+        assertScope: await this.#knowledgeRunCheck(input, record(parent.run, "question run"), false) };
     }
     const pendingQuestions = await this.#pendingQuestions(runtimeSessionId, questions);
     if (pendingQuestions.length > 1) {
@@ -1710,6 +1843,8 @@ export class RuntimeHost implements CodingRuntimePort {
       if (answer === "" || Array.from(answer).length > 4_000) {
         throw new RuntimeHostError("runtime_question_reply_invalid", "A Runtime question needs a text answer of at most 4000 characters", false);
       }
+      const assertScope = await this.#knowledgeRunCheck(input, record(parent.run, "question run"), true);
+      beforeSubmission();
       const replied = await this.#dispatchResult("runtime.coding.reply_question", {
         session_id: runtimeSessionId,
         question_id: requiredText(question.question_id, "question_id"),
@@ -1726,7 +1861,10 @@ export class RuntimeHost implements CodingRuntimePort {
         settled.status !== "answered" ||
         JSON.stringify(settled.answer) !== JSON.stringify([[answer]])
       ) throw runtimeContractError("Runtime answered a question outside the expected conversation");
-      return requiredText(question.run_id, "question run_id");
+      const runtimeRunId = requiredText(question.run_id, "question run_id");
+      const resumed = await this.#dispatchResult("runtime.coding.get_run", { run_id: runtimeRunId });
+      assertScope(resumed.run);
+      return { runtimeRunId, assertScope };
     }
 
     // Lookup missed and no question takes the reply: this is a submission.
@@ -1751,8 +1889,10 @@ export class RuntimeHost implements CodingRuntimePort {
       throw runtimeContractError("Host capability subjects must match");
     }
     const hostCapabilityBinding = firstBinding === undefined ? undefined : { ...firstBinding, grants: capabilityBindings.flatMap(binding => binding.grants) };
+    const knowledge = await this.#prepareKnowledgeScope(input, repositoryId);
     const submitParams: Record<string, unknown> = {
       skill_scope: skillScope,
+      mcp_scope: knowledge.mcp_scope,
       ...(repositoryScope === undefined ? {} : { repository_scope: repositoryScope }),
       session_id: runtimeSessionId,
       contract_version: sessionManager.AGENT_RUN_CODING_CONTRACT_VERSION,
@@ -1775,13 +1915,14 @@ export class RuntimeHost implements CodingRuntimePort {
             ...(routine === undefined ? [] : [routine.instruction]),
             ...inboundFileInstructions(input.files),
           ],
-          input.knowloomKbs,
+          knowledge.kbIds,
         ),
         input.webAccessEnabled === true ? this.#webAccessConfig() : null,
       ),
       negotiated_protocol_capabilities: [
         ...contracts.RUNTIME_INTENT_CAPABILITIES,
         ...intentResolution.RUNTIME_GOAL_CONTRACT_CAPABILITIES,
+        "runtime.mcp-scope.v1",
         ...(repositoryScope === undefined ? [] : ["runtime.repository-scope.v1"]),
       ],
     };
@@ -1795,6 +1936,7 @@ export class RuntimeHost implements CodingRuntimePort {
         data: item.dataBase64,
       }));
     }
+    beforeSubmission();
     const submitted = await this.#dispatchResult(
       "runtime.coding.submit_run",
       submitParams,
@@ -1803,7 +1945,10 @@ export class RuntimeHost implements CodingRuntimePort {
         ...(hostCapabilityBinding === undefined ? {} : { hostCapabilityBinding }),
       },
     );
-    return this.#runIdFromResult(submitted);
+    const runtimeRunId = this.#runIdFromResult(submitted);
+    const run = record(submitted.run, "submitted Run");
+    if (run.run_id !== runtimeRunId || run.session_id !== runtimeSessionId) throw runtimeContractError("Runtime returned a different Run");
+    return { runtimeRunId, assertScope: await this.#knowledgeRunCheck(input, run, true, input.correlationId) };
   }
 
   /**
@@ -2109,44 +2254,185 @@ export class RuntimeHost implements CodingRuntimePort {
     return requiredText(receipt.run_id, "run_id");
   }
 
-  async #ensureKnowloomMcp(repositoryId: string): Promise<void> {
-    if (this.#knowloomConnection === undefined && this.#knowloomMcpUrl === undefined) return;
-    const { url, token } = this.#knowloomConnection?.() ?? { url: this.#knowloomMcpUrl?.().trim() ?? "", token: null };
-    const previous = this.#knowloomMcpState.get(repositoryId);
-    if (url === "" && previous?.status === "disabled") return;
-    if (shouldReuseKnowloomProbe({
-      previous,
-      url,
-      authorization: token,
-    })) {
-      return;
+  #supportsMcpScope(advertised: Record<string, unknown>): boolean {
+    const capability = optionalRecord(advertised.mcp_scope_capability);
+    return Array.isArray(advertised.runtime_protocol_capabilities) &&
+      advertised.runtime_protocol_capabilities.includes("runtime.mcp-scope.v1") &&
+      capability.schema_version === "flyclaw.runtime.mcp-scope.v1" &&
+      capability.max_servers === 64 && capability.max_server_id_length === 128 &&
+      capability.empty_selection === "deny_all" &&
+      capability.unscoped_run_scoped_servers === "hidden" &&
+      capability.child_scope === "inherit_or_narrow";
+  }
+
+  #knowledgeIdentity(input: GenericRunInput, correlationId = input.correlationId): RunKnowledgeScopeIdentity {
+    if (input.knowledgeInstallationId !== undefined && input.hostGrant !== undefined &&
+      input.knowledgeInstallationId !== input.hostGrant.installationId) {
+      throw runtimeContractError("Knowledge scope installation conflicts with human authorization");
     }
+    const installationId = input.knowledgeInstallationId ?? input.hostGrant?.installationId;
+    return { executor: "runtime", correlationId, sessionScopeId: input.sessionScopeId,
+      ...(input.agentId === undefined ? {} : { agentId: input.agentId, revision: input.instructionRevision }),
+      ...(installationId === undefined ? {} : { installationId }) };
+  }
+
+  /** Starts a self-owned coordinator on first knowledge use, never at startup. */
+  async #knowledgeCoordinator(): Promise<RunKnowledgeScopeCoordinator | undefined> {
+    if (this.#knowledgeScopes !== undefined) return this.#knowledgeScopes;
+    if (this.#knowledgeScopeFallback === null) return undefined;
+    if (this.#knowledgeScopeStarting === null) {
+      const fallback = this.#knowledgeScopeFallback;
+      this.#knowledgeScopeStarting = startKnowledgeScopes(fallback).then((coordinator) => {
+        this.#knowledgeScopes = coordinator;
+        this.#ownsKnowledgeScopes = true;
+        return coordinator;
+      }, (error: unknown) => {
+        // Do not cache a failed start: a later Run may retry, and the failure
+        // must stay scoped to knowledge access rather than the whole host.
+        this.#knowledgeScopeStarting = null;
+        throw error;
+      });
+    }
+    return await this.#knowledgeScopeStarting;
+  }
+
+  async #lookupKnowledge(identity: RunKnowledgeScopeIdentity): Promise<PreparedRunKnowledgeScope | null> {
+    const coordinator = await this.#knowledgeCoordinator();
+    if (coordinator) return coordinator.lookup(identity);
+    const saved = this.#publicScopes.get(JSON.stringify([identity.sessionScopeId, identity.correlationId]));
+    if (saved && saved.identity !== JSON.stringify(identity)) throw runtimeContractError("Knowledge scope identity changed");
+    return saved?.prepared ?? null;
+  }
+
+  /**
+   * Repository data dirs whose legacy public knowloom row this host already
+   * retired. Nothing writes that row any more, so one pass per repository is
+   * enough and later Runs skip the extra inventory read entirely. Bounded by
+   * the account's repository count; a deferred retirement is not cached, so the
+   * next Run retries it.
+   */
+  readonly #legacyKnowloomRetired = new Set<string>();
+
+  async #retireLegacyKnowloom(repositoryId: string, adapter: RunKnowledgeScopeAdapter): Promise<void> {
+    if (this.#legacyKnowloomRetired.has(repositoryId)) return;
     try {
-      const result = await this.#dispatchResult("runtime.coding.upsert_mcp", {
-        repository_id: repositoryId,
-        name: "knowloom",
-        config: url === ""
-          ? { ...knowloomMcpServerConfig("http://127.0.0.1:1/mcp/"), enabled: false }
-          : knowloomMcpServerConfig(url, token),
-      });
-      const statuses = record(result.status, "MCP status");
-      const status = record(statuses.knowloom, "KnowLoom status").status;
-      this.#knowloomMcpState.set(repositoryId, {
-        url,
-        status,
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-        tools: status === "connected" ? [{ name: "knowloom" }] : [],
-        probed_at: Date.now(),
-      });
-    } catch (error) {
-      warnKnowloomMcp("runtime.coding.upsert_mcp failed");
-      this.#knowloomMcpState.set(repositoryId, {
-        url,
-        status: "failed",
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-        probed_at: Date.now(),
-      });
+      // Read before any scoped bearer exists, so a failure can never leave the
+      // legacy credential beside a freshly issued private one.
+      if (await retireLegacyPublicKnowloom(adapter, await adapter.inventory([]))) {
+        this.#legacyKnowloomRetired.add(repositoryId);
+      }
+    } catch {
+      // Hygiene, not a precondition: the name is never selectable by a scoped
+      // Run, and the next Run retries. Only a fixed code reaches the log.
+      warnKnowloomMcpBounded("legacy knowloom inventory unusable", LEGACY_KNOWLOOM_INVENTORY_UNUSABLE);
     }
+  }
+
+  async #prepareKnowledgeScope(input: GenericRunInput, repositoryId: string): Promise<PreparedRunKnowledgeScope> {
+    const identity = this.#knowledgeIdentity(input);
+    if (this.#mcpScopeSupported === null) this.#mcpScopeSupported = this.#supportsMcpScope(
+      await this.#dispatchResult("runtime.coding.capabilities", { contract_version: sessionManager.AGENT_RUN_CODING_CONTRACT_VERSION }),
+    );
+    if (!this.#mcpScopeSupported) throw runtimeContractError("Runtime does not support safe explicit MCP scopes");
+    const coordinator = await this.#knowledgeCoordinator();
+    if (!coordinator && (input.knowloomKbs?.length ?? 0) > 0) {
+      throw runtimeContractError("Knowledge scope requires an account coordinator");
+    }
+    // Public web tools remain installed; denial is per Run, never a repository-wide
+    // disable that would invalidate another Agent's frozen selection.
+    if (input.webAccessEnabled === true) await this.#ensureWebAccessMcp(repositoryId, true);
+    const adapter = {
+      upsert: (name: string, config: Record<string, unknown>) => this.#dispatchResult("runtime.coding.upsert_mcp", {
+        repository_id: repositoryId, name, config,
+      }),
+      inventory: async (runScopedIds: readonly string[]) => (await this.#dispatchResult("runtime.coding.mcp_status", {
+        repository_id: repositoryId, include_inventory: true, inventory_run_scoped_ids: [...runScopedIds],
+      })).inventory,
+    };
+    if (coordinator) {
+      // The embedded Runtime keeps its own per-repository MCP store, so the
+      // legacy account-wide knowloom bearer written there before scoping is a
+      // separate at-rest copy from the Aerie one and needs its own pass.
+      await this.#retireLegacyKnowloom(repositoryId, adapter);
+      return coordinator.prepare({
+        ...identity,
+        ...(input.knowloomKbs === undefined ? {} : { requestedKbIds: input.knowloomKbs }),
+        webAccessEnabled: input.webAccessEnabled === true,
+      }, adapter);
+    }
+    const saved = await this.#lookupKnowledge(identity);
+    if (saved) return saved;
+    // Non-Registry standalone hosts still MUST select public inventory explicitly.
+    // Never infer availability from legacy status or include unknown/private rows.
+    const inventory = record(await adapter.inventory([]), "MCP inventory");
+    if (inventory.schema_version !== "flyclaw.runtime.mcp-inventory.v1" || inventory.complete !== true ||
+      !Array.isArray(inventory.servers) || inventory.servers.length > 1000 || inventory.total !== inventory.servers.length) {
+      throw runtimeContractError("Runtime MCP inventory is incomplete");
+    }
+    // The deleted legacy writer needed no Registry, so a standalone host can
+    // hold the same at-rest bearer. The inventory is already in hand, so this
+    // costs no extra control call; a deferred retirement is retried next Run.
+    await retireLegacyPublicKnowloom(adapter, inventory);
+    const ids = new Set<string>();
+    const selected: string[] = [];
+    for (const value of inventory.servers) {
+      const row = record(value, "MCP inventory server");
+      if (typeof row.id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(row.id) || ids.has(row.id) ||
+        typeof row.run_scoped !== "boolean" || typeof row.enabled !== "boolean" || typeof row.available !== "boolean" ||
+        !["connected", "disabled", "failed", "unknown"].includes(String(row.status)) ||
+        (row.available && (!row.enabled || row.status !== "connected"))) throw runtimeContractError("Runtime MCP inventory is invalid");
+      ids.add(row.id);
+      // A standalone host mints no private servers, so a private-shaped id here
+      // is foreign: never select it, and treat a mislabel as a contract fault.
+      if (isScopeServerId(row.id)) {
+        if (!row.run_scoped) throw runtimeContractError("Runtime MCP inventory is invalid");
+        continue;
+      }
+      if (row.available && !row.run_scoped && row.id !== KNOWLOOM_SERVER_NAME &&
+        (input.webAccessEnabled === true || row.id !== WEB_ACCESS_SERVER_NAME)) selected.push(row.id);
+    }
+    const mcp_scope = normalizeReturnedRunScope({ mcp_scope: { schema_version: "flyclaw.runtime.mcp-scope.v1", server_ids: selected } })!;
+    const prepared: PreparedRunKnowledgeScope = { scopeId: digest(JSON.stringify(identity)), kbIds: [], mcp_scope };
+    this.#publicScopes.set(JSON.stringify([identity.sessionScopeId, identity.correlationId]), { identity: JSON.stringify(identity), prepared });
+    return prepared;
+  }
+
+  async #knowledgeRunCheck(input: GenericRunInput, run: Record<string, unknown>, requireSaved: boolean,
+    expectedOrigin?: string): Promise<(actual: unknown) => void> {
+    const retained = normalizeReturnedRunScope(run);
+    const clientRequestId = run.client_request_id;
+    // The Runtime client_request_id may carry master's per-binding-epoch suffix
+    // (`:epoch:N`) so a re-submit after a rebind never collides with the prior
+    // run. The knowledge scope identity is keyed by the *logical* correlationId
+    // (#prepareKnowledgeScope saves it without the epoch suffix), so strip it
+    // here; the run-identity check below still uses the full client_request_id.
+    const origin = typeof clientRequestId === "string" && clientRequestId.startsWith("voxloom:")
+      ? clientRequestId.slice("voxloom:".length).replace(/:epoch:\d+$/, "") : undefined;
+    if ((retained !== null || requireSaved) && (!origin || (expectedOrigin !== undefined && origin !== expectedOrigin))) {
+      throw runtimeContractError("Runtime knowledge scope has a different or missing origin");
+    }
+    const identity = this.#knowledgeIdentity(input, origin ?? expectedOrigin ?? input.correlationId);
+    const prepared = await this.#lookupKnowledge(identity);
+    if (!prepared && (requireSaved || retained !== null)) {
+      throw runtimeContractError("Run has no saved knowledge scope; start a new request instead of replying or resuming");
+    }
+    const coordinator = this.#knowledgeScopes;
+    // Legacy unscoped Runs may only be read back, never replied to or resubmitted.
+    // A scoped Run without its saved selection is not treated as legacy.
+    const check = (actual: unknown): void => {
+      const value = record(actual, "knowledge scoped Run");
+      if (prepared) {
+        if (value.client_request_id !== clientRequestId || value.run_id !== run.run_id || value.session_id !== run.session_id) {
+          throw runtimeContractError("Runtime knowledge scope Run identity changed");
+        }
+        if (coordinator) coordinator.assertReturned(identity, value);
+        else if (JSON.stringify(normalizeReturnedRunScope(value)) !== JSON.stringify(prepared.mcp_scope)) {
+          throw runtimeContractError("Runtime returned a different knowledge scope");
+        }
+      } else if (normalizeReturnedRunScope(value) !== null) throw runtimeContractError("Legacy Run knowledge scope changed");
+    };
+    check(run);
+    return check;
   }
 
   #webAccessConfig(): WebAccessConfig | null {

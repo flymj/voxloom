@@ -71,6 +71,7 @@ export interface HostRunGrant {
 export interface CodingRuntimeTaskInput {
   hostGrant?: HostRunGrant;
   agentId?: string;
+  installationId?: string;
   skills?: readonly AgentSkillRef[];
   taskId: string;
   correlationId: string;

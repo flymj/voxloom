@@ -5,7 +5,6 @@ import { join } from "node:path";
 
 import type { AnnouncementDraftPort } from "../src/announcements/draft-service.ts";
 import { startAdminConsole } from "../src/admin/console-server.ts";
-import { CONSOLE_HTML, CONSOLE_JS } from "../src/admin/console-assets.ts";
 import { runCli } from "../src/cli.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { Registry } from "../src/storage/registry.ts";
@@ -258,18 +257,3 @@ describe("announcement Admin API", () => {
   });
 });
 
-describe("announcement Web Console", () => {
-  test("exposes a preview-first workbench with no preselected targets", () => {
-    expect(CONSOLE_HTML).toContain('data-view="announcements"');
-    expect(CONSOLE_HTML).toContain("主动广播");
-    expect(CONSOLE_JS).toContain("renderAnnouncements");
-    expect(CONSOLE_JS).toContain('name="announcementTarget"');
-    expect(CONSOLE_JS).toContain("先生成草稿，不会立即发送");
-    expect(CONSOLE_JS).toContain("确认向所选会话发送这条消息吗？");
-    expect(CONSOLE_JS).toContain("/announcements/targets?agentId=");
-    expect(CONSOLE_JS).toContain("function newCommandId()");
-    expect(CONSOLE_JS).toContain('return "console:" + Date.now()');
-    expect(CONSOLE_JS).not.toContain('name="announcementTarget" checked');
-    expect(() => new Function(CONSOLE_JS)).not.toThrow();
-  });
-});

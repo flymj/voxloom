@@ -9,7 +9,12 @@
   "scripts": {
     "start": "bun src/main.ts",
     "test": "bun test",
-    "typecheck": "tsc --noEmit",
+    "console:build": "bun scripts/build-console.ts --write",
+    "console:check": "bun scripts/build-console.ts --check",
+    "console:preview": "bun scripts/preview-console.ts",
+    "typecheck:server": "tsc --noEmit",
+    "typecheck:console": "tsc --noEmit -p tsconfig.console.json",
+    "typecheck": "bun run typecheck:server && bun run typecheck:console",
     "build": "bun scripts/build.ts",
     "compile": "bun scripts/build.ts",
     "install:local": "bun scripts/install-local.ts",

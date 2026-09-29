@@ -11,9 +11,10 @@ import type { AgentDefinition } from "../domain.ts";
  * change. tests/registry.test.ts pins it.
  *
  * Rosters that offer Agents as conversation fronts filter on this instead of on
- * `enabled` alone. The browser copy in src/admin/console-assets.ts restates the
- * predicate, because a bundle can interpolate a value but not import a
- * function; tests/console-server.test.ts pins its text, so the two cannot drift
+ * `enabled` alone. The console client under src/admin/console/client restates
+ * the predicate per picker, because the client bundle boundary cannot import
+ * server functions; the picker tests in tests/console-client (announcements,
+ * robots, connections, installations) pin each roster, so the two cannot drift
  * in silence. Remote delegation needs none of this: IntakeRouter's
  * remote_delegate route pins a delegate without binding it to a conversation.
  */

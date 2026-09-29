@@ -10,16 +10,24 @@ function setup() {
   const b = f.bind("g2", "B", "Agent B");
   const installation = f.registry.getInstallation(a.installationId)!;
   const submissions = new Map<string, any>();
+  const runsById = new Map<string, any>();
   let sessions = 0, submitCount = 0;
   let question: Record<string, any> | null = null;
   let replyCount = 0;
   let crash: "before" | "after" | null = null;
+  // Captured from a submission that crashed before storing its run, so a later
+  // question-reply for an externally-known run can still be scope-verified
+  // against the scope the host prepared (and saved) for that correlationId.
+  let capturedScope: unknown = undefined;
+  let capturedClientRequestId: string | undefined = undefined;
   const handle = {
     async dispatch(method: string, p: Record<string, any>) {
       let result: unknown;
       const key = `${p.session_id}/${p.client_request_id}`;
       switch (method) {
         case "runtime.config.get": result = { config:{} }; break;
+        case "runtime.coding.capabilities": result = { runtime_protocol_capabilities: ["runtime.mcp-scope.v1"], mcp_scope_capability: { schema_version: "flyclaw.runtime.mcp-scope.v1", max_servers: 64, max_server_id_length: 128, empty_selection: "deny_all", unscoped_run_scoped_servers: "hidden", child_scope: "inherit_or_narrow" } }; break;
+        case "runtime.coding.mcp_status": result = { inventory: { schema_version: "flyclaw.runtime.mcp-inventory.v1", complete: true, servers: [], total: 0 } }; break;
         case "runtime.coding.questions": result = { questions: question === null ? [] : [question] }; break;
         case "runtime.coding.reply_question":
           replyCount++; question = { ...question, status:"answered", reply_id:p.reply_id, answer:p.answers };
@@ -30,14 +38,28 @@ function setup() {
         case "runtime.coding.lookup_submission":
           if (!submissions.has(key)) return { status: 404, payload: { error: { code: "not_found" } } };
           result = submissions.get(key); break;
-        case "runtime.coding.submit_run":
-          if (crash === "before") { crash = null; throw new Error("crash before acceptance"); }
+        case "runtime.coding.submit_run": {
+          if (crash === "before") { capturedScope = p.mcp_scope; capturedClientRequestId = p.client_request_id; crash = null; throw new Error("crash before acceptance"); }
           submitCount++;
-          result = { receipt: { run_id: `run-${submitCount}` }, run: { run_id: `run-${submitCount}`, session_id: p.session_id } };
+          const runId = `run-${submitCount}`;
+          const run = { run_id: runId, session_id: p.session_id, client_request_id: p.client_request_id, mcp_scope: p.mcp_scope };
+          result = { receipt: { run_id: runId }, run };
           submissions.set(key, result);
+          runsById.set(runId, run);
           if (crash === "after") { crash = null; throw new Error("crash after acceptance"); }
           break;
-        case "runtime.coding.get_run": result = { run:{run_id:p.run_id,session_id:"session-1",task_id:"task",host_skill_binding:{subject_id:a.agentId,subject_revision:1}}, task: { task_id: "task", status: question?.status === "open" ? "waiting_user" : "completed", message: "done", error: "" } }; break;
+        }
+        case "runtime.coding.get_run": {
+          const submitted = runsById.get(p.run_id);
+          // A question whose run was never stored (the submission crashed before
+          // accept) still carries the scope the host prepared for its origin.
+          const base = submitted ?? (p.run_id === "question-run" && capturedScope !== undefined
+            ? { session_id: "session-1", client_request_id: capturedClientRequestId, mcp_scope: capturedScope }
+            : { session_id: "session-1" });
+          const run = { ...base, run_id: p.run_id, task_id: "task", host_skill_binding: { subject_id: a.agentId, subject_revision: 1 } };
+          result = { run, task: { task_id: "task", status: question?.status === "open" ? "waiting_user" : "completed", message: "done", error: "" } };
+          break;
+        }
         case "runtime.coding.delivery_state": result = { delivery_state: { status: "completed", message: "done", questions: [] } }; break;
         default: throw new Error(`unexpected ${method}`);
       }
@@ -48,7 +70,7 @@ function setup() {
   const host = () => Reflect.construct(RuntimeHost, [handle, { paths: resolvePaths(dirname(f.registry.chatDatabase().filename)), sessionStore: f.registry }, undefined]) as RuntimeHost;
   const input: GenericRunInput = { correlationId: "inbox-1", sessionScopeId: `${a.installationId}:foreground:alice`, workspaceId: installation.workspaceId,
     agentId: a.agentId, instructionRevision: 1, instructions: ["A"], modelId: "fixture:model", message: "hi", requestedCapabilities: ["read"] };
-  return { ...f, a, b, installation, host, input, count: () => submitCount, replies: () => replyCount, pending: () => { question={session_id:"session-1",question_id:"q",task_id:"task",run_id:"question-run",status:"open"}; }, crash: (v: typeof crash) => { crash = v; } };
+  return { ...f, a, b, installation, host, input, count: () => submitCount, replies: () => replyCount, pending: (runId = "question-run") => { question={session_id:"session-1",question_id:"q",task_id:"task",run_id:runId,status:"open"}; }, crash: (v: typeof crash) => { crash = v; } };
 }
 
 test("accepted but unrecorded admission survives rebind and host restart without second submit", async () => {
@@ -132,9 +154,21 @@ test("dispatcher recovers original Agent output after acceptance crash and rebin
   expect(f.workspaceManager.open(f.installation).listConversationMessages().filter(m=>m.direction === "assistant").map(m=>m.actorId)).toEqual([f.a.agentId]);
 });
 
-test("accepted question reply without submission receipt survives crash and rebind", async () => {
-  const f = setup(); f.pending(); f.crash("after");
-  await expect(f.host().run({...f.input,allowQuestionReply:true})).rejects.toThrow("crash after reply");
+test("question reply after a crashed submission recovers without duplicate reply or resubmission", async () => {
+  const f = setup();
+  // Establish the knowledge scope first: a submission prepares and saves the
+  // scope for this correlationId, then crashes before the run is stored. This
+  // mirrors production, where a question always originates from a run whose
+  // scope was already prepared. The crash keeps submitCount at 0 and leaves the
+  // admission frozen (unaccepted), so the reply still reaches the question
+  // branch and finds the saved scope. Reuse one host so the in-memory scope
+  // (no coordinator in this fixture) persists across the two calls.
+  const host = f.host();
+  f.crash("before");
+  await expect(host.run({...f.input,allowQuestionReply:true})).rejects.toThrow("crash before acceptance");
+  f.pending("question-run");
+  f.crash("after");
+  await expect(host.run({...f.input,allowQuestionReply:true})).rejects.toThrow("crash after reply");
   f.registry.rebindInstallation(f.a.installationId,f.b.agentId,f.installation.revision);
   expect(await f.host().prepareForegroundReplay(f.input.correlationId)).toMatchObject({agentId:f.a.agentId,acceptedRunId:"question-run"});
   expect((await f.host().run({...f.input,agentId:f.b.agentId,allowQuestionReply:true})).runtimeRunId).toBe("question-run");

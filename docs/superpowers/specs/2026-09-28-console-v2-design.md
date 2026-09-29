@@ -1,6 +1,6 @@
 ---
 status: approved
-implementation_status: a0-a1-local-verified-release-gate-pending
+implementation_status: incomplete-full-console-delivery-in-progress
 approved: 2026-09-28
 created: 2026-09-28
 voxloom_baseline: e052ca818d968eadb9b68a788db3c656b430b82a
@@ -336,4 +336,4 @@ On 2026-09-28, the archived 06/07 prototype tests were rerun: 64 passed, zero fa
 
 No production application code was changed by writing this design. No real DWS login, document import, source sync, model call, credential migration or service deployment was performed.
 
-Remaining implementation gates are explicit in [the delivery plan](../plans/2026-09-28-console-v2-delivery-plan.md). The user approved starting on 2026-09-28. A0 persistent login and A1 deterministic browser build/test spine now have locally verified code and two-stage review. The latest full test phase passed 2,220 tests with one skip; official smoke is still blocked by uncommitted-source provenance. A2 onward and the production UI cutover are not implemented. This does not authorize commit, publication, deployment or real external-service operations.
+Remaining implementation gates are explicit in [the delivery plan](../plans/2026-09-28-console-v2-delivery-plan.md). A0/A1 and A2.1 have local commits (`9d70362`, `9c81da6`, `bb14833`); clean official verification passed at `9c81da6`. Subsequent session/editor/Agent-page work is now usable through a local development preview connected to the existing Console, with real browser CRUD/isolation/history checks and 2,535 passing tests plus one skip. Those later changes are uncommitted. The first Agent workflow is usable, but other management pages, telemetry/source-management features and production cutover are not complete. No push or remote deployment occurred.

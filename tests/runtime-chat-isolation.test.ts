@@ -6,6 +6,7 @@ import { sessionManager } from "@aerie/agent-core";
 import { resolvePaths } from "../src/config/paths.ts";
 import { RuntimeHost, type RuntimeOutputEvent } from "../src/runtime/runtime-host.ts";
 import { Registry } from "../src/storage/registry.ts";
+import { TelemetryStore } from "../src/telemetry/store.ts";
 
 test("isolated chat ignores filesystem authority and MCP, even when the model requests a command", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-isolated-chat-")));
@@ -133,6 +134,16 @@ test("isolated chat durably replays the same completion after output failure and
     expect(tail).toEqual([replay[2]!]);
     expect(requests).toBe(1);
     await expect(host.run({ ...input, message: "Different admission" })).rejects.toThrow("different");
+    await host.flushTelemetry();
+    const telemetry = new TelemetryStore(join(root, "telemetry.sqlite"), { readonly: true });
+    try {
+      const runs = telemetry.runs(); expect(runs).toHaveLength(1);
+      expect(runs[0]).toMatchObject({ source: "chat", correlationId: "replay", taskId: null, attemptId: null, status: "completed" });
+      const usage = telemetry.events(runs[0]!.traceId).filter(event => event.kind === "model.usage");
+      expect(usage).toHaveLength(1); expect(usage[0]!.data.status).toBe("unknown");
+      expect(usage[0]!.data).not.toHaveProperty("input_tokens");
+      const count = telemetry.factCount(); await host.flushTelemetry(); expect(telemetry.factCount()).toBe(count);
+    } finally { telemetry.close(); }
   } finally {
     await host?.close(); registry.close(); await provider.stop(true);
     rmSync(root, { recursive: true, force: true });

@@ -167,7 +167,7 @@ test("serves and updates knowloom settings with strict validation", async () => 
   expect(releases.status).toBe(400);
 });
 
-test("rejects channel smoke requests without a target", async () => {
+test("rejects channel smoke requests without snapshot expectations before looking up the target", async () => {
   const value = await consoleFixture();
   const origin = value.host.origin;
   const response = await fetch(
@@ -178,7 +178,7 @@ test("rejects channel smoke requests without a target", async () => {
       body: JSON.stringify({ conversationId: null, userId: null }),
     },
   );
-  expect(response.status).toBe(404);
+  expect(response.status).toBe(400);
 });
 
 test("reuses one persistent console token across restarts", async () => {

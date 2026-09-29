@@ -1,290 +1,399 @@
 import { randomUUID } from "node:crypto";
+import { fetchDirectLoopback, isLoopbackHttpUrl } from "@aerie/agent-core";
+import { ScopeGrantStore, isScopeKbId, type IssuedScope, type ScopeGrant } from "./scope-grants.ts";
+import { BodyLimitError, isObject, postScopeRpc, readBoundedText, requestFence, type JsonObject, type ScopeFetch } from "./scope-mcp-transport.ts";
 
-import {
-  parseKbTable,
-  type FetchLike,
-  type KnowLoomKb,
-} from "./knowloom-bridge.ts";
-import { normalizeKnowloomKbIds } from "./knowloom-runtime.ts";
+// Tenant knowledge traffic must never traverse an inherited HTTP(S) proxy: the
+// upstream bearer is account-private. Loopback goes direct, exactly like the
+// existing KnowLoom bridge; a configured non-loopback endpoint keeps default
+// resolution rather than silently bypassing an operator's egress policy.
+const directUpstreamFetch: ScopeFetch = (url, init) =>
+  isLoopbackHttpUrl(url) ? fetchDirectLoopback(url, init) : fetch(url, init);
 
-// Token-scoped MCP proxy in front of the global KnowLoom endpoint. Agent
-// bindings are advisory prompt text only; this proxy is the enforcement point
-// so a coding run can never read a knowledge base its agent did not bind.
-const PROTOCOL_VERSION = "2025-06-18";
-const CATALOG_TTL_MS = 60_000;
-const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
-
+export type { ScopeGrant, IssuedScope } from "./scope-grants.ts";
 export interface KnowLoomScopeServerHandle {
   url: string;
-  issueScope(kbIds: readonly string[] | string | null | undefined): string;
+  issueScope(grant: ScopeGrant): IssuedScope;
   close(): Promise<void>;
 }
-
-interface JsonRpcRequest {
-  jsonrpc?: unknown;
-  id?: unknown;
-  method?: unknown;
-  params?: unknown;
+export interface KnowLoomScopeConnection {
+  url: string;
+  token: string | null;
+  /** Host-supplied file/generation identity, not a hash of credentials. Never forwarded. */
+  version?: string;
 }
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function jsonBody(payload: unknown, status = 200): Response {
-  return new Response(JSON.stringify(payload), {
-    status,
-    headers: { "content-type": "application/json" },
-  });
-}
-
-function rpcError(id: unknown, code: number, message: string): Response {
-  return jsonBody({ jsonrpc: "2.0", id: id ?? null, error: { code, message } });
-}
-
-function toolFailure(id: unknown, message: string): Response {
-  return jsonBody({
-    jsonrpc: "2.0",
-    id,
-    result: { content: [{ type: "text", text: message }], isError: true },
-  });
-}
-
-function envelopeResult(payload: unknown): Record<string, unknown> | null {
-  if (!isRecord(payload)) return null;
-  return isRecord(payload.result) ? payload.result : null;
-}
-
-function resultText(result: Record<string, unknown>): string {
-  const content = result.content;
-  if (!Array.isArray(content)) return "";
-  return content
-    .filter((item): item is Record<string, unknown> => isRecord(item))
-    .filter((item) => item.type === "text")
-    .map((item) => String(item.text ?? ""))
-    .join("\n");
-}
-
-function selectorValues(args: Record<string, unknown>): string[] {
-  const values: string[] = [];
-  if (typeof args.kb === "string" && args.kb.trim() !== "") values.push(args.kb.trim());
-  if (Array.isArray(args.kbs)) {
-    for (const item of args.kbs) {
-      if (typeof item === "string" && item.trim() !== "") values.push(item.trim());
-    }
-  }
-  return values;
-}
-
-export async function startKnowloomScopeServer(options: {
-  upstream: string | (() => string);
-  fetchImpl?: FetchLike;
+export interface KnowLoomScopeServerOptions {
+  /** A distinct, trusted storage root for this account, not the global VoxLoom root. */
+  root: string;
+  connection: () => KnowLoomScopeConnection;
+  /** Synchronous authority read: null for stale agent/revision/installation/account. */
+  resolveScope: (grant: ScopeGrant) => readonly string[] | null;
+  /** Current Agent + installation revisions; independent of the grant's pinned revision. */
+  scopeVersion?: (grant: ScopeGrant) => string | null;
+  fetchImpl?: ScopeFetch;
   port?: number;
-}): Promise<KnowLoomScopeServerHandle> {
-  const scopes = new Map<string, Set<string>>();
-  const scopeTokens = new Map<string, string>();
-  const upstreamSource = options.upstream;
-  const fetchImpl = options.fetchImpl ?? (fetch as unknown as FetchLike);
-  let catalog: { at: number; kbs: KnowLoomKb[] } | null = null;
+  /** Bounded wait for a restarting predecessor to release the persisted port. */
+  portRetryAttempts?: number;
+  portRetryDelayMs?: number;
+  /** Entire request deadline, including incoming and upstream bodies. */
+  timeoutMs?: number;
+}
 
-  const upstreamUrl = (): string =>
-    (typeof upstreamSource === "function" ? upstreamSource() : upstreamSource).trim();
+const PROTOCOL_VERSION = "2025-06-18";
+// ~3s covers the worker manager's own shutdown budget (2s) plus socket release.
+const PORT_RETRY_ATTEMPTS = 20;
+const PORT_RETRY_DELAY_MS = 150;
+const MAX_REQUEST_BYTES = 128 * 1024;
+const SUPPORTED_METHODS = new Set(["initialize", "ping", "notifications/initialized", "tools/list", "tools/call"]);
+interface Property {
+  type: "string" | "integer" | "boolean" | "array";
+  enum?: readonly unknown[];
+  minimum?: number;
+  maximum?: number;
+  minLength?: number;
+  maxLength?: number;
+  pattern?: string;
+  minItems?: number;
+  maxItems?: number;
+  uniqueItems?: boolean;
+  items?: Property;
+}
+const text: Property = { type: "string", minLength: 1, maxLength: 32768 };
+const kb: Property = { type: "string", minLength: 1, maxLength: 256, pattern: "^[A-Za-z0-9][A-Za-z0-9_-]*$" };
+const format: Property = { type: "string", enum: ["markdown", "json"] };
+const selectors = {
+  kb,
+  kbs: { type: "array", minItems: 1, maxItems: 1000, uniqueItems: true, items: kb } as Property,
+  all_kbs: { type: "boolean", enum: [false] } as Property,
+};
+const retrieval = { question: text, ...selectors, top_k: { type: "integer", minimum: 1, maximum: 50 } as Property };
+const definitions: Array<{ name: string; description: string; properties: Record<string, Property>; required: string[]; explicitSelector?: boolean }> = [
+  { name: "list_kbs", description: "List only knowledge bases currently authorized for this scope.", properties: { response_format: format }, required: [] },
+  { name: "search", description: "Search an explicit canonical KB ID or subset of IDs in this scope.", properties: retrieval, required: ["question"], explicitSelector: true },
+  { name: "query", description: "Answer from an explicit canonical KB ID or subset of IDs in this scope.", properties: {
+    ...retrieval, mode: { type: "string", enum: ["fast", "deep", "research"] }, include_evidence: { type: "boolean" },
+    answer_language: { type: "string", enum: ["auto", "zh-CN"] }, response_format: format,
+  }, required: ["question"], explicitSelector: true },
+  { name: "get_document", description: "Read a document or section in one explicitly authorized canonical KB ID.", properties: {
+    kb, doc_id: text, section_id: text, max_chars: { type: "integer", minimum: 1000, maximum: 200000 }, snapshot_id: text,
+  }, required: ["kb", "doc_id"] },
+  { name: "list_documents", description: "List documents in one explicitly authorized canonical KB ID.", properties: {
+    kb, limit: { type: "integer", minimum: 1, maximum: 1000 },
+  }, required: ["kb"] },
+];
+const tools = definitions.map((definition) => ({
+  name: definition.name, description: definition.description,
+  inputSchema: {
+    type: "object", properties: definition.properties, required: definition.required, additionalProperties: false,
+    ...(definition.explicitSelector ? { oneOf: [{ required: ["kb"], not: { required: ["kbs"] } }, { required: ["kbs"], not: { required: ["kb"] } }] } : {}),
+  },
+  annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+}));
 
-  async function upstreamPost(payload: Record<string, unknown>): Promise<string> {
-    const url = upstreamUrl();
-    if (url === "") throw new Error("KnowLoom MCP endpoint is not configured");
-    const response = await fetchImpl(url, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        accept: "application/json, text/event-stream",
-        "mcp-protocol-version": PROTOCOL_VERSION,
-      },
-      body: JSON.stringify(payload),
-    });
-    const text = await response.text();
-    if (text.length > MAX_RESPONSE_BYTES) {
-      throw new Error("KnowLoom MCP response exceeds the size limit");
-    }
-    if (!response.ok && text.trim() === "") {
-      throw new Error(`KnowLoom MCP endpoint answered status ${response.status}`);
-    }
-    return text;
+function validProperty(value: unknown, property: Property): boolean {
+  if (property.enum && !property.enum.includes(value)) return false;
+  switch (property.type) {
+    case "string":
+      return typeof value === "string" && value.trim().length > 0
+        && (property.minLength === undefined || value.length >= property.minLength)
+        && (property.maxLength === undefined || value.length <= property.maxLength)
+        && (property.pattern === undefined || new RegExp(property.pattern).test(value));
+    case "integer":
+      return typeof value === "number" && Number.isSafeInteger(value)
+        && (property.minimum === undefined || value >= property.minimum)
+        && (property.maximum === undefined || value <= property.maximum);
+    case "boolean": return typeof value === "boolean";
+    case "array":
+      return Array.isArray(value) && value.length >= (property.minItems ?? 0)
+        && value.length <= (property.maxItems ?? 1000) && (!property.uniqueItems || new Set(value).size === value.length)
+        && value.every((item) => property.items && validProperty(item, property.items));
   }
+}
 
-  async function loadCatalog(force: boolean): Promise<KnowLoomKb[]> {
-    if (!force && catalog !== null && Date.now() - catalog.at < CATALOG_TTL_MS) {
-      return catalog.kbs;
-    }
-    const body = await upstreamPost({
-      jsonrpc: "2.0",
-      id: 0,
-      method: "tools/call",
-      params: { name: "list_kbs", arguments: {} },
-    });
-    let kbs: KnowLoomKb[] = [];
-    try {
-      const result = envelopeResult(JSON.parse(body) as unknown);
-      if (result !== null) kbs = parseKbTable(resultText(result));
-    } catch {
-      kbs = [];
-    }
-    catalog = { at: Date.now(), kbs };
-    return kbs;
+function validateTool(params: JsonObject): { name: string; args: JsonObject; ids: string[] } {
+  if (Object.keys(params).some((key) => key !== "name" && key !== "arguments")) throw new Error("invalid tool parameters");
+  const definition = definitions.find((d) => d.name === params.name);
+  const args = params.arguments === undefined ? {} : params.arguments;
+  if (!definition || !isObject(args)) throw new Error("unsupported tool");
+  for (const required of definition.required) if (!(required in args)) throw new Error("missing argument");
+  for (const [key, value] of Object.entries(args)) {
+    const property = Object.hasOwn(definition.properties, key) ? definition.properties[key] : undefined;
+    if (!property || !validProperty(value, property)) throw new Error("invalid argument");
   }
+  if (definition.explicitSelector && (("kb" in args) === ("kbs" in args))) throw new Error("explicit selector required");
+  if (definition.name === "get_document" && "section_id" in args && Number(args.max_chars ?? 1000) > 100000) throw new Error("invalid section bound");
+  const ids = typeof args.kb === "string" ? [args.kb] : Array.isArray(args.kbs) ? args.kbs as string[] : [];
+  return { name: definition.name, args: { ...args }, ids };
+}
 
-  function resolveSelector(kbs: KnowLoomKb[], selector: string): string | null {
-    for (const kb of kbs) {
-      if (kb.kbId === selector || kb.name === selector || kb.path === selector) {
-        return kb.kbId;
+function textContent(result: JsonObject): Array<{ type: "text"; text: string }> {
+  if (result.isError !== undefined && result.isError !== false) throw new Error("upstream tool failed");
+  if (!Array.isArray(result.content) || result.content.length === 0) throw new Error("invalid tool content");
+  return result.content.map((item: unknown) => {
+    if (!isObject(item) || item.type !== "text" || typeof item.text !== "string") throw new Error("unsupported content");
+    // KnowLoom's _safe wrapper returns ordinary text (not MCP isError) for failures.
+    if (/^\s*#\s+(?:Error:|KB not queryable)/i.test(item.text)) throw new Error("upstream tool failed");
+    // Multi-KB diagnostics include raw child/provider error strings. Deny partial
+    // diagnostic-bearing responses rather than trying to redact secrets from prose.
+    if (/^\s*# Multi-KB (?:query|search) result/.test(item.text)
+      && (/^## Warnings\s*$/m.test(item.text) || /\|\s*`(?:failed|error|partial|cancelled)`\s*\|/.test(item.text))) throw new Error("upstream tool failed");
+    if (item.text.trimStart().startsWith("{")) {
+      let value: unknown;
+      try { value = JSON.parse(item.text); } catch { /* successful Markdown may start with a brace */ }
+      if (isObject(value)) {
+        if (value.status === "failed" || "error" in value) throw new Error("upstream tool failed");
+        if (value.schema === "knowloom.query-tool.v1" && (value.status !== "completed"
+          || (value.warnings !== undefined && (!Array.isArray(value.warnings) || value.warnings.length > 0))
+          || (value.child_runs !== undefined && (!Array.isArray(value.child_runs) || value.child_runs.some((child) =>
+            !isObject(child) || child.status !== "completed" || (child.error !== null && child.error !== undefined && child.error !== "")))))) throw new Error("upstream tool failed");
       }
     }
-    return null;
-  }
-
-  async function scopeViolation(
-    args: Record<string, unknown>,
-    allowed: Set<string>,
-  ): Promise<string | null> {
-    if (args.all_kbs === true) {
-      return "KnowLoom scope violation: all_kbs is not permitted for a bound scope";
-    }
-    const selectors = selectorValues(args);
-    if (selectors.length === 0) return null;
-    let kbs = await loadCatalog(false);
-    const unresolved: string[] = [];
-    for (const selector of selectors) {
-      const resolved = resolveSelector(kbs, selector);
-      if (resolved === null) unresolved.push(selector);
-      else if (!allowed.has(resolved)) {
-        return `KnowLoom scope violation: knowledge base "${selector}" is not bound to this run`;
-      }
-    }
-    if (unresolved.length === 0) return null;
-    kbs = await loadCatalog(true);
-    for (const selector of unresolved) {
-      const resolved = resolveSelector(kbs, selector);
-      if (resolved !== null && !allowed.has(resolved)) {
-        return `KnowLoom scope violation: knowledge base "${selector}" is not bound to this run`;
-      }
-    }
-    return null;
-  }
-
-  function filterListKbsBody(body: string, allowed: Set<string>): string {
-    let payload: unknown;
-    try {
-      payload = JSON.parse(body) as unknown;
-    } catch {
-      return body;
-    }
-    const result = envelopeResult(payload);
-    if (result === null || !Array.isArray(result.content)) return body;
-    const content = result.content.map((item) => {
-      if (!isRecord(item) || item.type !== "text") return item;
-      const markdown = String(item.text ?? "");
-      const kept = markdown
-        .split("\n")
-        .filter((line) => {
-          const rows = parseKbTable(line);
-          return rows.length === 0 || rows.every((row) => allowed.has(row.kbId));
-        })
-        .join("\n");
-      return { ...item, text: kept };
-    });
-    return JSON.stringify({ ...((payload as Record<string, unknown>)), result: { ...result, content } });
-  }
-
-  const server = Bun.serve({
-    port: options.port ?? 0,
-    hostname: "127.0.0.1",
-    fetch: async (request: Request): Promise<Response> => {
-      if (request.method !== "POST") {
-        return new Response(JSON.stringify({ error: "method not allowed" }), {
-          status: 405,
-          headers: { allow: "POST", "content-type": "application/json" },
-        });
-      }
-      const authorization = request.headers.get("authorization") ?? "";
-      const token = authorization.startsWith("Bearer ")
-        ? authorization.slice("Bearer ".length).trim()
-        : "";
-      const allowed = scopes.get(token);
-      if (allowed === undefined) return jsonBody({ error: "unauthorized" }, 401);
-      let parsed: JsonRpcRequest;
-      try {
-        parsed = (await request.json()) as JsonRpcRequest;
-      } catch {
-        return rpcError(null, -32700, "body is not valid JSON");
-      }
-      const id = parsed.id;
-      const method = String(parsed.method ?? "");
-      if (id === undefined) return new Response(null, { status: 202 });
-      const params = isRecord(parsed.params) ? parsed.params : {};
-      if (method === "initialize") {
-        return jsonBody({
-          jsonrpc: "2.0",
-          id,
-          result: {
-            protocolVersion:
-              typeof params.protocolVersion === "string"
-                ? params.protocolVersion
-                : PROTOCOL_VERSION,
-            capabilities: { tools: {} },
-            serverInfo: { name: "voxloom-knowloom-scope", version: "1.0.0" },
-          },
-        });
-      }
-      if (method === "ping") return jsonBody({ jsonrpc: "2.0", id, result: {} });
-      if (method === "tools/call") {
-        const name = String(params.name ?? "");
-        const args = isRecord(params.arguments) ? params.arguments : {};
-        try {
-          const violation = await scopeViolation(args, allowed);
-          if (violation !== null) return toolFailure(id, violation);
-          const body = await upstreamPost({ jsonrpc: "2.0", id, method, params });
-          const filtered = name === "list_kbs" ? filterListKbsBody(body, allowed) : body;
-          return new Response(filtered, {
-            status: 200,
-            headers: { "content-type": "application/json" },
-          });
-        } catch (error) {
-          return toolFailure(
-            id,
-            `KnowLoom scope proxy failed: ${error instanceof Error ? error.message : String(error)}`,
-          );
-        }
-      }
-      try {
-        const body = await upstreamPost({ jsonrpc: "2.0", id, method, params });
-        return new Response(body, {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        });
-      } catch (error) {
-        return rpcError(
-          id,
-          -32603,
-          `KnowLoom scope proxy failed: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-    },
+    return { type: "text", text: item.text };
   });
+}
 
+interface CatalogRecord {
+  kb_id: string; name: string; document_count: number; state: string; queryable: boolean;
+  reason_codes: string[]; active_job_id: string | null;
+}
+function parseCatalog(result: JsonObject): CatalogRecord[] {
+  const content = textContent(result);
+  if (content.length !== 1) throw new Error("structured catalog required");
+  const value: unknown = JSON.parse(content[0]!.text);
+  if (!isObject(value) || value.schema !== "knowloom.kb-list.v1" || value.status !== "completed" || !Array.isArray(value.knowledge_bases)) {
+    throw new Error("structured catalog required");
+  }
+  const seen = new Set<string>();
+  return value.knowledge_bases.map((row: unknown) => {
+    if (!isObject(row) || !isScopeKbId(row.kb_id) || seen.has(row.kb_id)
+      || typeof row.name !== "string" || !Number.isSafeInteger(row.document_count) || Number(row.document_count) < 0
+      || typeof row.state !== "string" || typeof row.queryable !== "boolean"
+      || !Array.isArray(row.reason_codes) || !row.reason_codes.every((code) => typeof code === "string")
+      || !(row.active_job_id === null || typeof row.active_job_id === "string")) throw new Error("invalid catalog record");
+    seen.add(row.kb_id);
+    // Reconstruct the whole payload. No upstream paths, instructions, _meta,
+    // structuredContent, annotations or extra catalog fields survive this boundary.
+    return { kb_id: row.kb_id, name: row.name, document_count: row.document_count as number,
+      state: row.state, queryable: row.queryable, reason_codes: [...row.reason_codes] as string[], active_job_id: row.active_job_id };
+  });
+}
+function catalogText(rows: CatalogRecord[], responseFormat: unknown): string {
+  if (responseFormat === "json") return JSON.stringify({ schema: "knowloom.kb-list.v1", status: "completed", knowledge_bases: rows });
+  const cell = (value: string) => value.replaceAll("|", "\\|").replace(/[\r\n]/g, " ");
+  return ["| KB ID | Name | Documents | State | Queryable |", "| --- | --- | --- | --- | --- |",
+    ...rows.map((row) => `| ${cell(row.kb_id)} | ${cell(row.name)} | ${row.document_count} | ${cell(row.state)} | ${row.queryable} |`)].join("\n");
+}
+function json(value: unknown, status = 200): Response {
+  return new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
+}
+function rpcError(id: unknown, code: number, message: string): Response {
+  return json({ jsonrpc: "2.0", id: id ?? null, error: { code, message } });
+}
+
+export async function startKnowloomScopeServer(options: KnowLoomScopeServerOptions): Promise<KnowLoomScopeServerHandle> {
+  const timeoutMs = options.timeoutMs ?? 30000;
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 300000) throw new Error("invalid scope request timeout");
+  if (options.port !== undefined && (!Number.isSafeInteger(options.port) || options.port < 0 || options.port > 65535)) throw new Error("invalid listener port");
+  const store = ScopeGrantStore.open(options.root);
+  let closed = false;
+  const active = new Set<AbortController>();
+  // These epochs invalidate in-flight requests, not durable tokens or later requests.
+  const grantEpochs = new Map<string, number>();
+  let connectionEpoch = 0;
+  let observedConnection: KnowLoomScopeConnection | null = null;
+  const observeConnection = (): KnowLoomScopeConnection => {
+    let current: KnowLoomScopeConnection;
+    try {
+      const source = options.connection();
+      const version = source.version;
+      current = { url: source.url, token: source.token, ...(version === undefined ? {} : { version }) };
+    } catch {
+      observedConnection = null;
+      connectionEpoch++;
+      throw new Error("upstream connection unavailable");
+    }
+    if (observedConnection && (current.url !== observedConnection.url || current.token !== observedConnection.token
+      || current.version !== observedConnection.version)) connectionEpoch++;
+    observedConnection = current;
+    return current;
+  };
+  // Without a host version this sees only observed changes, never unobserved A→B→A.
+  let server: ReturnType<typeof Bun.serve> | undefined;
+  try {
+    const persistedPort = store.getPort();
+    if (persistedPort !== null && options.port !== undefined && options.port !== 0 && options.port !== persistedPort) {
+      throw new Error("scope listener port conflict");
+    }
+    const requestedPort = persistedPort ?? options.port ?? 0;
+    // A restarting predecessor (the account worker manager replaces a leaf while
+    // the old process is still releasing its listener) can hold the persisted
+    // port for a moment. Failing startup there crash-loops the whole host, and
+    // rebinding to a different port would orphan the private MCP configs that
+    // already embed this URL. So wait for the same port, then fail closed.
+    const retryAttempts = persistedPort === null ? 1 : (options.portRetryAttempts ?? PORT_RETRY_ATTEMPTS);
+    const retryDelayMs = options.portRetryDelayMs ?? PORT_RETRY_DELAY_MS;
+    const idleTimeout = Math.min(255, Math.max(10, Math.ceil(timeoutMs / 1000) + 1));
+    const fetchHandler = async (request: Request): Promise<Response> => {
+        // Authenticate even initialize, ping, notifications, unsupported methods and HTTP verbs.
+        let grant: ScopeGrant | null = null;
+        const authorization = request.headers.get("authorization") ?? "";
+        if (!closed && /^Bearer [A-Za-z0-9_-]{43}$/.test(authorization)) {
+          try { grant = store.findByToken(authorization.slice(7)); } catch { /* fail closed */ }
+        }
+        if (!grant) return json({ error: "unauthorized" }, 401);
+        const host = request.headers.get("host")?.toLowerCase();
+        if (request.headers.has("origin") || !host || ![
+          `127.0.0.1:${server!.port}`, `localhost:${server!.port}`, `[::1]:${server!.port}`,
+        ].includes(host)) return json({ error: "forbidden" }, 403);
+        if (request.method !== "POST") return json({ error: "method not allowed" }, 405);
+        const url = new URL(request.url);
+        if (url.pathname !== "/mcp" || url.search !== "") return json({ error: "not found" }, 404);
+        if (request.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json") return json({ error: "unsupported media type" }, 415);
+        const controller = new AbortController();
+        active.add(controller);
+        const deadline = setTimeout(() => controller.abort(), timeoutMs);
+        const onDisconnect = () => controller.abort();
+        request.signal.addEventListener("abort", onDisconnect, { once: true });
+        let id: string | number | null = null;
+        try {
+          // Copy primitives, including the host's generation identity. Never refresh this snapshot.
+          const connection = observeConnection();
+          const capturedConnectionEpoch = connectionEpoch;
+          const upstreamUrl = new URL(connection.url);
+          if (!["http:", "https:"].includes(upstreamUrl.protocol) || upstreamUrl.username || upstreamUrl.password
+            || upstreamUrl.hash || (connection.token !== null && (typeof connection.token !== "string" || !connection.token || /[\r\n]/.test(connection.token)))
+            || (connection.version !== undefined && (typeof connection.version !== "string" || !connection.version))) throw new Error("invalid upstream connection");
+          const capturedGrantEpoch = grantEpochs.get(grant.scopeId) ?? 0;
+          const denyScope = (): never => {
+            grantEpochs.set(grant!.scopeId, (grantEpochs.get(grant!.scopeId) ?? 0) + 1);
+            throw new Error("scope denied");
+          };
+          const readScopeVersion = (): string | undefined => {
+            if (!options.scopeVersion) return undefined;
+            let version: unknown;
+            try { version = options.scopeVersion(grant!); } catch { return denyScope(); }
+            if (typeof version !== "string" || !version) return denyScope();
+            return version;
+          };
+          const capturedScopeVersion = readScopeVersion();
+          let required: readonly string[] = [];
+          const currentIds = (): Set<string> => {
+            let live: readonly string[] | null;
+            try { live = options.resolveScope(grant!); } catch { return denyScope(); }
+            if (!Array.isArray(live) || ![...live].every(isScopeKbId)) return denyScope();
+            const allowed = new Set(grant!.kbIds.filter((kbId) => live.includes(kbId)));
+            if (allowed.size === 0 || required.some((kbId) => !allowed.has(kbId))) return denyScope();
+            return allowed;
+          };
+          const fence = requestFence(() => {
+            if (closed) throw new Error("scope closed");
+            const current = observeConnection();
+            if (connectionEpoch !== capturedConnectionEpoch || current.url !== connection.url || current.token !== connection.token
+              || current.version !== connection.version) throw new Error("connection changed");
+            // A stale request must not itself increment epochs and invalidate newer valid requests.
+            if ((grantEpochs.get(grant!.scopeId) ?? 0) !== capturedGrantEpoch) throw new Error("scope invalidated");
+            if (readScopeVersion() !== capturedScopeVersion) throw new Error("scope version changed");
+            currentIds();
+          }, controller.signal);
+          fence.check();
+          const body = await readBoundedText(request, MAX_REQUEST_BYTES, fence);
+          fence.check();
+          let parsed: unknown;
+          try { parsed = JSON.parse(body); } catch { return rpcError(null, -32700, "Invalid JSON"); }
+          if (!isObject(parsed) || parsed.jsonrpc !== "2.0" || typeof parsed.method !== "string"
+            || ("id" in parsed && typeof parsed.id !== "string" && !(typeof parsed.id === "number" && Number.isSafeInteger(parsed.id)))) return rpcError(null, -32600, "Invalid request");
+          if (typeof parsed.id === "string" || typeof parsed.id === "number") id = parsed.id;
+          if (!SUPPORTED_METHODS.has(parsed.method)) return rpcError(id, -32601, "Method not supported");
+          if ((parsed.method === "notifications/initialized") !== !("id" in parsed)) return rpcError(id, -32600, "Invalid request");
+          const params = parsed.params === undefined ? {} : parsed.params;
+          if (!isObject(params)) return rpcError(id, -32602, "Invalid parameters");
+          const call = parsed.method === "tools/call" ? validateTool(params) : null;
+          if (call && call.name !== "list_kbs") required = call.ids;
+          fence.check();
+          const post = (name: string, args: JsonObject) => postScopeRpc({
+            url: connection.url, token: connection.token,
+            id: randomUUID(), name, args, fetchImpl: options.fetchImpl ?? directUpstreamFetch,
+            fence, signal: controller.signal,
+          });
+          const catalogResult = await fence.wait(() => post("list_kbs", { response_format: "json" }));
+          fence.check();
+          const allowed = currentIds();
+          const rows = parseCatalog(catalogResult).filter((row) => allowed.has(row.kb_id));
+          // A catalog denial is an observed revocation: it must also retire any
+          // older in-flight request for this grant, so a later catalog
+          // restoration cannot revive that response body.
+          if (rows.length === 0 || required.some((kbId) => !rows.some((row) => row.kb_id === kbId))) return denyScope();
+          // Metadata methods also retain their proven catalog intersection until
+          // emission; another captured-but-absent KB cannot keep them authorized.
+          if (!call || call.name === "list_kbs") required = rows.map((row) => row.kb_id);
+          let result: JsonObject;
+          if (call?.name === "list_kbs") {
+            result = { content: [{ type: "text", text: catalogText(rows, call.args.response_format) }] };
+          } else if (call) {
+            const upstream = await fence.wait(() => post(call.name, call.args));
+            fence.check();
+            // Account catalog removal while a read was in flight must also suppress its body.
+            const latest = await fence.wait(() => post("list_kbs", { response_format: "json" }));
+            fence.check();
+            const latestIds = new Set(parseCatalog(latest).map((row) => row.kb_id));
+            if (required.some((kbId) => !latestIds.has(kbId))) return denyScope();
+            result = { content: textContent(upstream) };
+          } else if (parsed.method === "initialize") {
+            result = {
+              protocolVersion: ["2024-11-05", "2025-03-26", PROTOCOL_VERSION].includes(String(params.protocolVersion)) ? params.protocolVersion : PROTOCOL_VERSION,
+              capabilities: { tools: {} }, serverInfo: { name: "voxloom-knowloom-scope", version: "1.0.0" },
+            };
+          } else if (parsed.method === "tools/list") {
+            result = { tools };
+          } else {
+            result = {};
+          }
+          // Buffered emission is the last authority boundary; no upstream chunk reaches callers.
+          const response = parsed.method === "notifications/initialized" ? new Response(null, { status: 202 }) : json({ jsonrpc: "2.0", id, result });
+          fence.check();
+          return response;
+        } catch (error) {
+          if (error instanceof BodyLimitError) return json({ error: "body limit exceeded" }, 413);
+          return rpcError(id, -32001, "Knowledge scope request denied or unavailable");
+        } finally {
+          clearTimeout(deadline);
+          request.signal.removeEventListener("abort", onDisconnect);
+          controller.abort();
+          active.delete(controller);
+        }
+    };
+    for (let attempt = 1; ; attempt++) {
+      try {
+        server = Bun.serve({ hostname: "127.0.0.1", port: requestedPort, idleTimeout, fetch: fetchHandler });
+        break;
+      } catch (error) {
+        if (attempt >= retryAttempts || (error as NodeJS.ErrnoException).code !== "EADDRINUSE") throw error;
+        await new Promise<void>((resolve) => { setTimeout(resolve, retryDelayMs); });
+      }
+    }
+    store.setPort(server.port!);
+  } catch (error) {
+    closed = true;
+    if (server) await server.stop(true);
+    store.close();
+    throw error;
+  }
+  const listener = server;
   return {
-    url: `http://127.0.0.1:${server.port}/mcp`,
-    issueScope(kbIds): string {
-      const normalized = normalizeKnowloomKbIds(kbIds);
-      const key = normalized.join(",");
-      const existing = scopeTokens.get(key);
-      if (existing !== undefined) return existing;
-      const token = randomUUID().replaceAll("-", "");
-      scopes.set(token, new Set(normalized));
-      scopeTokens.set(key, token);
-      return token;
+    url: `http://127.0.0.1:${listener.port}/mcp`,
+    issueScope: (grant) => {
+      if (closed) throw new Error("scope server is closed");
+      return store.issueScope(grant);
     },
     close: async () => {
-      await server.stop(true);
+      if (closed) return;
+      closed = true;
+      for (const controller of active) controller.abort();
+      active.clear();
+      grantEpochs.clear();
+      observedConnection = null;
+      store.close();
+      await listener.stop(true);
     },
   };
 }

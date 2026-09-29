@@ -392,6 +392,7 @@ export class TaskRunner implements CodingTaskExecutor {
       workspaceId: installation.workspaceId,
       instructionRevision: task.agentRevision,
       agentId: task.agentId,
+      installationId: installation.installationId,
       skills: task.agentSnapshot.skills ?? [],
       repositoryRoot: workspace.rootPath,
       ...(permission.repositoryScope === undefined

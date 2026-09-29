@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -1478,10 +1479,24 @@ test("starts and closes one in-process application host", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "voxloom-app-"));
   roots.push(dataDir);
   const host = await AppHost.start(resolvePaths(dataDir));
-
-  expect(host.readiness.storage).toBe("ready");
-  expect(host.readiness.runtime).toBe("ready");
-  await host.close();
+  let port = 0;
+  try {
+    expect(host.readiness.storage).toBe("ready");
+    expect(host.readiness.runtime).toBe("ready");
+    const grantsPath = join(dataDir, "knowledge-scope-grants.sqlite3");
+    expect(existsSync(grantsPath)).toBe(true);
+    expect(statSync(grantsPath).mode & 0o077).toBe(0);
+    const db = new Database(grantsPath, { readonly: true });
+    try {
+      port = (db.query("SELECT port FROM scope_listener WHERE singleton=1").get() as { port: number }).port;
+    } finally { db.close(); }
+    const response = await fetch(`http://127.0.0.1:${port}/mcp/`);
+    expect(response.ok).toBe(false);
+  } finally { await host.close(); }
+  // The app owns the shared listener; shutdown must release it even though
+  // both the embedded executor and external executor may hold the coordinator.
+  const reused = Bun.serve({ hostname: "127.0.0.1", port, fetch: () => new Response("closed") });
+  try { expect(reused.port).toBe(port); } finally { await reused.stop(true); }
 });
 
 test("Aerie executor readiness fails closed for coding Agents and supports Runtime rollback", async () => {

@@ -1261,6 +1261,12 @@ async function deepCodingChecks(input: {
     sessionScopeId: `coding-task:${taskB.taskId}`,
     workspaceId: installationB.workspaceId,
     instructionRevision: taskB.agentRevision,
+    // Mirror the executor's real attribution: knowledge authority is derived
+    // from this identity, so a pre-crash submission that omits it cannot be
+    // replayed by the recovering TaskRunner.
+    agentId: taskB.agentId,
+    installationId: installationB.installationId,
+    knowloomKbs: registry.getAgent(taskB.agentId)?.knowloomKbs ?? [],
     repositoryRoot: codeRootB,
     instructions: ["Doctor recovery submission."],
     modelId: taskB.agentSnapshot.modelId,

@@ -7,14 +7,17 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { join, relative } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { createHash } from "node:crypto";
+import { checkConsoleBundle } from "./build-console.ts";
 
 import {
   embeddedBinaryPaths,
   isMachOBinary,
   neutralizeBinaryPaths,
 } from "./binary-paths.ts";
+
+await checkConsoleBundle(resolve(import.meta.dir, ".."));
 
 const bunBuildArtifact = /^\..+\.bun-build$/;
 const artifactsBeforeBuild = new Set(

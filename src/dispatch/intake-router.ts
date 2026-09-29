@@ -305,6 +305,7 @@ export class IntakeRouter {
     }).resolve({
       inboxId: inbox.inboxId,
       agentId: agent.agentId,
+      installationId: installation.installationId,
       correlationId: inbox.inboxId,
       // L8 step 2: intake sessions are split by input epoch.
       sessionScopeId: `intake:${inbox.inboxId}:fe${inputEpoch ?? "unknown"}`,

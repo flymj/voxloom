@@ -3,10 +3,10 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startAdminConsole } from "../src/admin/console-server.ts";
-import { CONSOLE_JS } from "../src/admin/console-assets.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { writeProvisionsStateRoot } from "../src/config/provisions.ts";
 import { Registry } from "../src/storage/registry.ts";
+import { harness, tick } from "./console-client/support/app-harness.ts";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const stop of cleanups.splice(0).reverse()) await stop(); });
@@ -34,6 +34,7 @@ async function fixture() {
     cleanups.push(() => store.close());
     const leaf = await startAdminConsole({
       paths: leafPaths, port: 0, accountWorker: true, token: `private-${username}-console-token`,
+      qcaReadiness: async () => ({ kind: "qca", status: "unused", endpointConfigured: false, tokenConfigured: false, agents: [], environments: [], issues: [] }),
       runtimeConfig: async (method, params) => {
         dispatches.push({ owner: session.user.userId, method, ...(params === undefined ? {} : { params }) });
         if (method === "runtime.config.get") return { config: { providers: { self: { label: username } }, catalog: { "self:model": { provider: "self" } } } };
@@ -77,47 +78,108 @@ test("47821 supports account login and full console sessions instead of requirin
   expect((await f.call(f.alice, "/users")).status).toBe(403);
 });
 
+test("explicit invalid operator Bearer never falls back to a personal cookie", async () => {
+  const f = await fixture();
+  const invalid = await fetch(f.parent.origin + "/api/admin/v1/session", {
+    headers: {
+      cookie: `voxloom_session=${f.alice.sessionToken}`,
+      authorization: "Bearer invalid-operator-token",
+    },
+  });
+  expect(invalid.status).toBe(401);
+  expect(await invalid.json()).toMatchObject({ code: "unauthorized" });
+
+  const personal = await f.call(f.alice, "/session");
+  expect(personal.status).toBe(200);
+  expect(await personal.json()).toMatchObject({ user: f.alice.user, operator: false });
+
+  const operator = await fetch(f.parent.origin + "/api/admin/v1/session", {
+    headers: {
+      cookie: `voxloom_session=${f.alice.sessionToken}`,
+      authorization: `Bearer ${f.parent.token}`,
+    },
+  });
+  expect(operator.status).toBe(200);
+  expect(await operator.json()).toMatchObject({ operator: true, user: null });
+});
+
 test("a provider form opened as Alice never submits its key into a later Bob login", async () => {
   const f = await fixture();
   let cookie = `voxloom_session=${f.alice.sessionToken}`;
-  const nodes = new Map<string, any>();
-  const node = (id: string): any => {
-    if (!nodes.has(id)) nodes.set(id, {
-      value: "", innerHTML: "", textContent: "", hidden: false, disabled: false, dataset: {}, style: {}, open: false,
-      classList: { toggle() {}, add() {}, remove() {} }, listeners: new Map(),
-      addEventListener(name: string, callback: Function) { this.listeners.set(name, callback); },
-      focus() {}, select() {}, setAttribute() {}, removeAttribute() {}, querySelector: node, querySelectorAll: () => [],
-      replaceChildren() { this.innerHTML = ""; }, reportValidity: () => true, reset() {},
-      close() { this.open = false; this.listeners.get("close")?.(); }, showModal() { this.open = true; },
-    });
-    return nodes.get(id);
-  };
-  const document = { querySelector: node, querySelectorAll: () => [], body: node("body"), addEventListener() {} };
-  const location = { hash: "", pathname: "/", search: "" };
-  const window = { location, localStorage: { getItem: () => null, setItem() {}, removeItem() {} }, confirm: () => true };
-  const browserFetch = async (path: string, init: RequestInit = {}) => {
+  const requests: Array<Promise<Response>> = [];
+  const responses: Array<{ path: string; headers: Headers; status: number; payload: unknown }> = [];
+  const browserFetch = (path: string, init: RequestInit = {}) => {
+    // Forward every request, preserving the app's captured account/command
+    // headers. Only the browser-managed cookie and Origin come from the fixture.
     const headers = new Headers(init.headers);
     headers.set("cookie", cookie); headers.set("origin", f.parent.origin);
-    return fetch(f.parent.origin + path, { ...init, headers, signal: AbortSignal.timeout(5000) });
+    const pending = fetch(f.parent.origin + path, { ...init, headers }).then(async response => {
+      const nextCookie = response.headers.get("set-cookie");
+      if (nextCookie) cookie = nextCookie.split(";")[0]!;
+      responses.push({ path, headers, status: response.status, payload: await response.clone().json() });
+      return response;
+    });
+    requests.push(pending);
+    return pending;
   };
-  const source = CONSOLE_JS.replace(/restoreSession\(\);\s*$/, "");
-  const ui = new Function("document", "window", "location", "fetch", "history", "FormData", "setTimeout", source + "\nreturn {state,boot,openForm,submitForm};")(
-    document, window, location, browserFetch, { replaceState() {} }, function(form: { values: FormData }) { return form.values; }, () => 0,
-  );
-  await ui.boot();
-  expect(ui.state.user.userId).toBe(f.alice.user.userId);
-  ui.openForm("provider", null);
-  const form = { dataset: { kind: "provider", generation: String(ui.state.generation) }, values: new FormData() };
-  for (const [name, value] of Object.entries({ providerId: "self", apiKey: "alice-unsaved-key", baseUrl: "https://model.invalid/v1", apiFormat: "openai" })) form.values.set(name, value);
+  // Real HTTP needs I/O completion in addition to the shared microtask flush.
+  let settled = 0;
+  const settle = async () => {
+    await tick();
+    while (settled < requests.length) {
+      const batch = requests.slice(settled); settled = requests.length;
+      await Promise.all(batch); await tick();
+    }
+  };
+  const h = await harness({ stored: { "voxloom.console.auth-mode": "" }, transport: browserFetch });
+  await settle();
+  expect(responses.find(response => response.path.endsWith("/session"))).toMatchObject({ status: 200, payload: { user: f.alice.user, operator: false } });
+  expect(responses.find(response => response.path.endsWith("/qca/catalog"))).toMatchObject({ status: 200, payload: { status: "unused" } });
+  h.button("设置").click(); await settle();
+  h.button("编辑供应商 self").click(); await tick();
+  expect(h.byId("provider-label").value).toBe("alice");
+  const key = h.input("provider-apiKey", "alice-unsaved-key");
+  h.input("provider-baseUrl", "https://model.invalid/v1");
+  const form = h.byId("provider"), save = h.button("保存");
+  const draft = form.querySelectorAll("input,select").map(control => [control, control.value] as const);
   const switched = await fetch(f.parent.origin + "/api/auth/v1/login", {
     method: "POST", headers: { cookie, origin: f.parent.origin, "content-type": "application/json" },
     body: JSON.stringify({ username: "bobby", password: "Account-password-123" }),
   });
   expect(switched.status).toBe(200);
+  expect(await switched.json()).toMatchObject({ user: f.bob.user });
   cookie = switched.headers.get("set-cookie")!.split(";")[0]!;
-  await expect(ui.submitForm(form)).rejects.toHaveProperty("name", "AbortError");
-  expect(f.dispatches.filter((entry) => entry.method === "runtime.config.upsert_provider")).toEqual([]);
-  expect(ui.state.user).toBeNull();
+  form.dispatch("submit"); await settle();
+  const writes = h.calls.filter(call => call.init.method === "PUT");
+  expect(writes).toHaveLength(1);
+  expect(writes[0]).toMatchObject({ path: "/api/admin/v1/models/providers/self", body: { apiKey: "alice-unsaved-key" } });
+  expect(new Headers(writes[0]!.init.headers).get("x-voxloom-account-id")).toBe(f.alice.user.userId);
+  const denied = responses.find(response => response.path.endsWith("/models/providers/self"))!;
+  expect(denied).toMatchObject({ status: 409, payload: { code: "account_changed" } });
+  expect(denied.headers.get("cookie")).toBe(cookie);
+  expect(denied.headers.get("origin")).toBe(f.parent.origin);
+  expect(denied.headers.get("x-voxloom-account-id")).toBe(f.alice.user.userId);
+  expect(f.dispatches.filter(entry => entry.method === "runtime.config.upsert_provider")).toEqual([]);
+  expect(key.value).toBe("");
+  expect(form.isConnected).toBe(false);
+  expect(h.document.getElementById("provider")).toBeNull();
+  expect(h.byId("auth-password").value).toBe("");
+  expect(h.root.textContent).toContain("帐号已在其他窗口切换，请重新登录。");
+
+  // Even after a fresh real Bob login, a detached Alice form cannot replay.
+  h.input("auth-username", "bobby"); h.input("auth-password", "Account-password-123");
+  h.byId("auth-form").dispatch("submit"); await settle();
+  expect(responses.filter(response => response.path.endsWith("/session")).at(-1)).toMatchObject({ status: 200, payload: { user: f.bob.user, operator: false } });
+  h.button("设置").click(); await settle();
+  h.button("编辑供应商 self").click(); await tick();
+  expect(h.byId("provider-label").value).toBe("bobby");
+  expect(h.byId("provider-apiKey").value).toBe("");
+  const before = h.calls.length;
+  for (const [control, value] of draft) control.value = value;
+  form.dispatch("submit"); save.dispatch("click"); await settle();
+  expect(h.calls).toHaveLength(before);
+  expect(requests).toHaveLength(h.calls.length);
+  expect(f.dispatches.filter(entry => entry.method === "runtime.config.upsert_provider")).toEqual([]);
   expect((await f.call(f.bob, "/models")).status).toBe(200);
 }, 15_000);
 

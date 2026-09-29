@@ -245,6 +245,7 @@ export class DreamService {
             sessionScopeId: `${installation.installationId}:dream:${day}:fe${chunk.start_forget_epoch}`,
             workspaceId: installation.workspaceId, instructionRevision: agent.revision,
             agentId: agent.agentId, skills: agent.skills, requestedCapabilities: ["read"],
+            telemetry: { source: "analysis", installationId: installation.installationId },
             instructions: [agent.instructions,DREAM_INSTRUCTION], modelId: agent.memoryModelId ?? agent.modelId,
             thinkingEffort: agent.thinkingEffort,
             message: `这是第 ${chunk.seq} 段聊天记录转写。\n\n` + source.map((m, index) => `m${index + 1} ${transcriptLine(m)}`).join("\n"),

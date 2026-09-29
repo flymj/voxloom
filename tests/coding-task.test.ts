@@ -65,6 +65,7 @@ afterEach(() => {
 function fixture(
   conversationId: string,
   conversationKind: "group" | "direct" = "group",
+  senderKind: "human" | "bot" = "human",
 ) {
   const root = mkdtempSync(join(tmpdir(), "voxloom-coding-task-"));
   const codeRoot = mkdtempSync(join(tmpdir(), "voxloom-coding-repo-"));
@@ -122,6 +123,7 @@ function fixture(
     conversationTitle: conversationId,
     senderId: `staff-${conversationId}`,
     senderDisplayName: `User ${conversationId}`,
+    senderKind,
     mentioned: true,
     messageType: "text",
     text: `请修改 ${conversationId} 的 README 并运行测试`,
@@ -2910,8 +2912,8 @@ test("scheduler reclaims an expired foreground task and switches completion to p
   ).toMatchObject({ status: "pending" });
 });
 
-test("fans coding work through one Runtime parent and persists isolated children", async () => {
-  const value = fixture("group-a");
+test.each(["human", "bot"] as const)("fans %s coding work through one Runtime parent and persists isolated children", async (senderKind) => {
+  const value = fixture("group-a", "group", senderKind);
   const service = new CodingTaskService(value.registry, value.workspaces);
   const pinnedSkill = { name: "repository-workflow", digest: "a".repeat(64) };
   const latestSkill = { name: "repository-workflow", digest: "b".repeat(64) };
@@ -3004,6 +3006,7 @@ test("fans coding work through one Runtime parent and persists isolated children
     workspaceId: value.installation.workspaceId,
     instructionRevision: pinnedAgent.revision,
     agentId: pinnedAgent.agentId,
+    installationId: value.installation.installationId,
     skills: [pinnedSkill],
     repositoryRoot: value.codingWorkspace.rootPath,
     modelId: value.agent.modelId,
@@ -3016,6 +3019,13 @@ test("fans coding work through one Runtime parent and persists isolated children
       permissionSnapshot: { accessMode: "controlled_write" },
     },
   });
+  if (senderKind === "human") {
+    expect(runtime.runCalls[0]?.hostGrant).toMatchObject({
+      source: "coding_task", installationId: value.installation.installationId,
+    });
+  } else {
+    expect(runtime.runCalls[0]).not.toHaveProperty("hostGrant");
+  }
   expect(runtime.runCalls[0]?.taskSpecDigest).toMatch(/^sha256:/);
   expect(runtime.runCalls[0]?.authorityDigest).toMatch(/^sha256:/);
   expect(runtime.runCalls[0]?.effectiveInputDigest).toMatch(/^sha256:/);

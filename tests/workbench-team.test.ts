@@ -214,9 +214,11 @@ test("current Agent can delegate to a teammate without an @mention", async () =>
     capabilityPacks: ["assistant"],
   });
   const runtime = new FakeRuntime();
+  const analysisCalls: typeof runtime.calls = [];
   const originalRun = runtime.run.bind(runtime);
   runtime.run = async (input, options) => {
     if (input.sessionScopeId.endsWith("team-route")) {
+      analysisCalls.push(input);
       return {
         correlationId: input.correlationId,
         runtimeSessionId: `session:${input.sessionScopeId}`,
@@ -255,6 +257,17 @@ test("current Agent can delegate to a teammate without an @mention", async () =>
       conversationTitle: "幕僚长",
     });
     await dispatcher.tick();
+    const installation = registry.findInstallation(
+      "workbench", connection.connectionId, workbenchConversationId(lead.agentId),
+    )!;
+    expect(analysisCalls).toHaveLength(1);
+    expect(analysisCalls[0]).toMatchObject({
+      agentId: lead.agentId,
+      telemetry: { source: "analysis", installationId: installation.installationId },
+    });
+    expect(analysisCalls[0]).not.toHaveProperty("hostGrant");
+    expect(analysisCalls[0]).not.toHaveProperty("telemetry.taskId");
+    expect(analysisCalls[0]).not.toHaveProperty("telemetry.attemptId");
     expect(inbound.some((event) =>
       event.conversationId === workbenchConversationId(coder.agentId) &&
       event.text.includes("检查发布流程")
