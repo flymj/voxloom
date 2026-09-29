@@ -146,7 +146,8 @@ test("smoke409 is known not sent and requires reread plus fresh confirmation", a
 test("connections expose discovered conversations read-only with kind, binding and last seen", async () => {
   const h = await featureHarness(modulePath, "createConnectionsPage", async path => path === "/channels" ? [channel()] : path === "/installations" ? [{ provider: "dingtalk", connectionId: "c1", conversationId: "g1", state: "active" }] : path === "/conversations/discovered" ? [{ provider: "dingtalk", connectionId: "c1", conversationId: "g1", displayName: "Bound group", conversationKind: "group", lastSeenAt: 123 }, { provider: "feishu", connectionId: "c2", conversationId: "u1", displayName: "Unbound direct", conversationKind: "direct", lastSeenAt: 456 }, { provider: "chat", connectionId: "chat", conversationId: "chat", displayName: "Excluded chat", conversationKind: "direct", lastSeenAt: 789 }] : []);
   h.context.session = { status: "ready", operator: false, user: null }; await h.page.refresh(); const text = h.page.node.textContent;
-  for (const value of ["已发现会话", "Bound group", "Unbound direct", "群聊", "单聊", "已绑定", "待绑定", "最近发现", "123", "456"]) expect(text).toContain(value); expect(text).not.toContain("Excluded chat"); expect(writes(h)).toHaveLength(0); h.dispose();
+  for (const value of ["已发现会话", "Bound group", "Unbound direct", "群聊", "单聊", "已绑定", "待绑定", "最近发现", new Date(123).toLocaleString("zh-CN", { hour12: false }), new Date(456).toLocaleString("zh-CN", { hour12: false })]) expect(text).toContain(value);
+  expect(text).not.toContain("123"); expect(text).not.toContain("456"); expect(text).not.toContain("Excluded chat"); expect(writes(h)).toHaveLength(0); h.dispose();
 });
 test("post-save delayed GET retains transition ownership through save-and-switch", async () => {
   const wait = deferred<unknown>(); let reads = 0;
@@ -210,4 +211,37 @@ test("service-contract fixture rejects stale smoke CAS before its injected trans
 });
 test("stale write completion clears secrets without publishing", async () => {
   const wait = deferred<unknown>(); const h = await setup("dingtalk", () => wait.promise); await h.page.refresh(); h.button("设置").click(); await flush(); h.input("connection-clientSecret", "private"); h.button("保存连接").click(); await flush(); h.dispose(); wait.resolve(channel()); await flush(); expect(h.byId("connection-clientSecret").value).toBe(""); expect(h.notices).toHaveLength(0); expect(h.calls.filter(c => c.path === "/channels")).toHaveLength(1);
+});
+
+test("connection list does not repeat the page heading inside the feature", async () => {
+  const h = await setup("dingtalk"); await h.page.refresh();
+  // The shell owns the page H1; the feature must not add a second "连接"
+  // heading of its own above the list.
+  const sectionHeadings = [...h.page.node.querySelectorAll("h2,h3")].map(node => (node.textContent ?? "").trim());
+  expect(sectionHeadings.filter(text => text === "连接")).toHaveLength(0);
+  expect(sectionHeadings).toContain("已发现会话");
+  h.dispose();
+});
+
+test("feishu identity line does not print the same identifier twice", async () => {
+  const duplicated = { ...channel("feishu"), clientId: "cli_aab988e240b89cbd", robotCode: "cli_aab988e240b89cbd" };
+  const h = await featureHarness(modulePath, "createConnectionsPage", async (path, options) => options?.method
+    ? connectionResponse("feishu", path, options)
+    : path === "/channels" ? [duplicated] : path === "/agents" ? agents : []);
+  await h.page.refresh();
+  expect(h.page.node.textContent).not.toContain("cli_aab988e240b89cbd · cli_aab988e240b89cbd");
+  expect(h.page.node.textContent).toContain("cli_aab988e240b89cbd");
+  h.dispose();
+});
+
+test("discovered conversation recency is human readable, not raw epoch millis", async () => {
+  const seenAt = 1790658900000;
+  const h = await featureHarness(modulePath, "createConnectionsPage", async (path, options) => options?.method
+    ? connectionResponse("dingtalk", path, options)
+    : path === "/channels" ? [channel("dingtalk")] : path === "/agents" ? agents : [{ connectionId: "c1", conversationId: "g1", displayName: "Group", conversationKind: "group", lastSeenAt: seenAt }]);
+  await h.page.refresh();
+  const text = h.page.node.textContent ?? "";
+  expect(text).not.toContain(String(seenAt));
+  expect(text).toMatch(/\d{4}[\/-]\d{1,2}[\/-]\d{1,2}/);
+  h.dispose();
 });

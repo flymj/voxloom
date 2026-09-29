@@ -3,6 +3,14 @@ import { button, el, field, note, select, status, tableScroll } from "../../ui/d
 import { createFeatureForm, type FeatureFormDefinition } from "../../ui/feature-form.ts";
 import { connectionBody, connectionFields, parseConnectionMutation, providers, validateConnection, type Agent, type Connection, type Conversation, type Installation, type Provider } from "./model.ts";
 
+/** Discovery recency is an operator-facing moment, not an identifier: render the
+ * viewer's local wall clock instead of raw epoch millis. */
+function seenLabel(value: unknown): string {
+  return typeof value === "number" && Number.isFinite(value)
+    ? new Date(value).toLocaleString("zh-CN", { hour12: false })
+    : "未知";
+}
+
 export function createConnectionsPage(ctx: FeatureContext): FeaturePage {
   const node = el("section", "page"), list = el("div", "panel"), editor = el("div"), message = status(); node.dataset.feature = "connections";
   let rows: Connection[] = [], agents: Agent[] = [], discovered: Conversation[] = [], installations: Installation[] = [];
@@ -136,9 +144,10 @@ export function createConnectionsPage(ctx: FeatureContext): FeaturePage {
     catch { /* Safe message is set by write. */ } finally { busy = false; }
   }
   function render() {
-    list.replaceChildren(); list.append(el("h2", "", "连接"), control("接入连接", () => { void choose(() => configure("dingtalk")); }));
+    list.replaceChildren(); list.append(control("接入连接", () => { void choose(() => configure("dingtalk")); }));
     for (const item of rows) {
-      const row = el("article", "panel"); row.append(el("h3", "", item.displayName), note(`${item.provider} · ${item.clientId} · ${item.robotCode}`), note(`修订 ${item.revision} · 凭据版本 ${item.secretGeneration} · ${item.healthStale ? "stale" : item.healthState} · ${item.enabled ? "启用" : "停用"}`), note("默认 Agent：" + (agents.find(a => a.agentId === item.defaultAgentId)?.displayName ?? "未设置")));
+      const identity = [item.provider, item.clientId, ...(item.robotCode && item.robotCode !== item.clientId ? [item.robotCode] : [])].join(" · ");
+      const row = el("article", "panel"); row.append(el("h3", "", item.displayName), note(identity), note(`修订 ${item.revision} · 凭据版本 ${item.secretGeneration} · ${item.healthStale ? "stale" : item.healthState} · ${item.enabled ? "启用" : "停用"}`), note("默认 Agent：" + (agents.find(a => a.agentId === item.defaultAgentId)?.displayName ?? "未设置")));
       row.append(control("设置", () => { void choose(() => configure(item.provider, item)); }), control("默认 Agent", () => { void choose(() => defaultAgent(item)); }), control(item.enabled ? "停用" : "启用", () => { void toggle(item); }));
       if (item.provider === "dingtalk" || item.provider === "feishu") row.append(control("发送测试", () => { void choose(() => smoke(item)); })); list.append(row);
     }
@@ -148,7 +157,7 @@ export function createConnectionsPage(ctx: FeatureContext): FeaturePage {
     for (const label of ["会话", "渠道 / 连接", "类型", "绑定状态", "最近发现"]) head.append(el("th", "", label)); thead.append(head);
     for (const conversation of discovered) {
       const installation = installations.find(i => i.connectionId === conversation.connectionId && i.conversationId === conversation.conversationId), row = el("tr");
-      for (const value of [conversation.displayName + " · " + conversation.conversationId, (conversation.provider ?? rows.find(c => c.connectionId === conversation.connectionId)?.provider ?? "") + " · " + conversation.connectionId, conversation.conversationKind === "group" ? "群聊" : conversation.conversationKind === "direct" ? "单聊" : "会话", installation ? "已绑定 · " + installation.state : "待绑定", String(conversation.lastSeenAt ?? "未知")]) row.append(el("td", "", value));
+      for (const value of [conversation.displayName + " · " + conversation.conversationId, (conversation.provider ?? rows.find(c => c.connectionId === conversation.connectionId)?.provider ?? "") + " · " + conversation.connectionId, conversation.conversationKind === "group" ? "群聊" : conversation.conversationKind === "direct" ? "单聊" : "会话", installation ? "已绑定 · " + installation.state : "待绑定", seenLabel(conversation.lastSeenAt)]) row.append(el("td", "", value));
       body.append(row);
     }
     table.append(thead, body); discovery.append(tableScroll(table)); if (!discovered.length) discovery.append(note("尚未发现会话。")); list.append(discovery);
