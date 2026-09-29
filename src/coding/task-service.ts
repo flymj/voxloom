@@ -265,6 +265,26 @@ export class CodingTaskService {
     });
   }
 
+  /**
+   * L8 step 5: only results whose task shares the intake input epoch may be
+   * attempt inputs; older or unknown ones are dropped and reported.
+   */
+  referenceResultsForMessage(
+    installation: ConversationInstallation,
+    message: string,
+    sourceForgetEpoch: number | null,
+  ): { resultIds: string[]; staleDropped: boolean } {
+    const store = this.workspaces.open(installation);
+    const ids = this.referenceResultIdsForMessage(installation, message);
+    const kept = ids.filter((resultId) => {
+      const result = store.getCodingTaskResult(resultId);
+      const attempt = result === null ? null : store.getCodingTaskAttempt(result.attemptId);
+      const epoch = attempt === null ? null : store.getCodingTaskSourceForgetEpoch(attempt.taskId);
+      return sourceForgetEpoch !== null && epoch === sourceForgetEpoch;
+    });
+    return { resultIds: kept, staleDropped: kept.length !== ids.length };
+  }
+
   referenceResultIdsForMessage(
     installation: ConversationInstallation,
     message: string,
@@ -317,6 +337,8 @@ export class CodingTaskService {
       maxConcurrentTasks: number | null;
     };
     admittedAt: number;
+    /** L8: the intake input epoch; omitted (legacy callers) means unknown. */
+    sourceForgetEpoch?: number | null;
   }): CodingTaskRecord {
     const { installation, inbox, agent, codingWorkspace, admittedAt } = input;
     if (!Number.isSafeInteger(admittedAt) || admittedAt < 0) {
@@ -497,7 +519,8 @@ export class CodingTaskService {
           revision: 1,
           updatedAt: admittedAt,
         };
-    const record = store.createCodingTask(pending, acceptanceEffect);
+    const record = store.createCodingTask(pending, acceptanceEffect, { sourceForgetEpoch: input.sourceForgetEpoch ?? null,
+      bindingEpoch: installation.bindingEpoch });
     const attemptAdmission = this.#buildInitialAttemptAdmission({
       store,
       record,
@@ -550,6 +573,11 @@ export class CodingTaskService {
     inbox: InboxRecord;
     agent: AgentDefinition;
     delegate: CodingTaskDelegate;
+    /**
+     * L8 permanent constraint: required, no default. The caller passes the
+     * intake input epoch; admission never reads the current epoch.
+     */
+    sourceForgetEpoch: number | null;
     brief?: CodingTaskBrief;
     acknowledgement?: string;
     scheduleClaim?: {
@@ -716,7 +744,8 @@ export class CodingTaskService {
           revision: 1,
           updatedAt: admittedAt,
         };
-    const record = store.createCodingTask(pending, acceptanceEffect);
+    const record = store.createCodingTask(pending, acceptanceEffect, { sourceForgetEpoch: input.sourceForgetEpoch,
+      bindingEpoch: input.installation.bindingEpoch });
     // A delegated task has no local coding workspace: the work runs on the
     // remote agent and no repository is materialized here, so the one field
     // the admission builder reads from this — the workspace display name it
@@ -756,6 +785,8 @@ export class CodingTaskService {
     inbox: InboxRecord;
     agent: AgentDefinition;
     codingWorkspace: CodingWorkspaceDefinition;
+    /** L8 permanent constraint: required, no default (see admitDelegated). */
+    sourceForgetEpoch: number | null;
     repositories?: readonly RequestedCodingRepository[];
     defaultRepositoryId?: string;
     brief: CodingTaskBrief;
@@ -780,6 +811,7 @@ export class CodingTaskService {
       ...(input.defaultRepositoryId === undefined
         ? {}
         : { defaultRepositoryId: input.defaultRepositoryId }),
+      sourceForgetEpoch: input.sourceForgetEpoch,
       brief: input.brief,
       ...(foreground
         ? {}

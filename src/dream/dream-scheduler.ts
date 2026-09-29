@@ -1,5 +1,6 @@
-import type { Registry } from "../storage/registry.ts";
+import { M4_PRE_SESSION_INVALIDATION_MARKER, type Registry } from "../storage/registry.ts";
 import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
+import { MemoryDigestService } from "../knowledge/memory-digest.ts";
 import {
   dailyScheduleAt,
   DreamService,
@@ -23,6 +24,7 @@ export class DreamScheduler {
   readonly #service: DreamService;
   readonly #pollMs: number;
   readonly #now: () => number;
+  readonly #digests: MemoryDigestService;
   #timer: ReturnType<typeof setInterval> | null = null;
   #pending: Promise<void> = Promise.resolve();
   #running = false;
@@ -38,6 +40,7 @@ export class DreamScheduler {
     this.#service = options.service;
     this.#pollMs = pollMs;
     this.#now = options.now ?? Date.now;
+    this.#digests = new MemoryDigestService(options.registry, options.workspaces);
   }
 
   start(): void {
@@ -56,6 +59,17 @@ export class DreamScheduler {
     }
     this.#running = true;
     try {
+      // Plan "M4 升级边界" step 2: retried on every tick until the marker exists.
+      if (!this.#registry.hasMemoryUpgradeMarker(M4_PRE_SESSION_INVALIDATION_MARKER)) {
+        try {
+          this.#registry.invalidatePreM4Sessions(now);
+        } catch {
+          // Retried on the next tick; doctor reports the missing marker.
+        }
+      }
+      // M5: yesterday's memory digests (memoryPrompts=digest only) and the
+      // mode A outbox of every workspace, on every tick.
+      this.#digests.tick(now);
       const day = localDayKey(now);
       for (const installation of this.#registry.listInstallations()) {
         if (this.#stopping) return;

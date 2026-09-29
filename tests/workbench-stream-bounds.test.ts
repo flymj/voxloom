@@ -64,7 +64,7 @@ async function fixture() {
   return {
     adapter, conversationId, subscriptions, timers, clear,
     retain(text: string, index: number) {
-      workspaces.open(installation).retainAssistantMessage({
+      workspaces.open(installation).retainAssistantMessage({ sourceForgetEpoch: 0,
         runtimeRunId: `run-${index}`, actorId: agent.agentId, actorDisplayName: agent.displayName,
         text, recordedAt: index,
       });

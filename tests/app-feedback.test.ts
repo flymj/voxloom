@@ -105,6 +105,8 @@ test("coding result feedback links delivery, attempt, and immutable result", asy
     codingWorkspace: workspace,
     requiresWrite: false,
     admittedAt: 20,
+    // L8: an intake at epoch 0; without it the task epoch is unknown and 👍 cannot learn.
+    sourceForgetEpoch: 0,
   });
   const store = fixture.workspaceManager.open(installation);
   store.retainInboundMessage({
@@ -248,6 +250,15 @@ test("coding result feedback links delivery, attempt, and immutable result", asy
       content: expect.stringContaining("主 Agent 管理记忆"),
     }),
   ]);
+  const candidate = store.listDynamicCandidates()[0]!;
+  store.memory().reject(candidate.candidateId, candidate.revision, { actorId: "member", role: "member", via: "group" }, 42);
+  await expect(accept({
+    provider: "dingtalk", connectionId: "c1", providerEventId: "feedback-coding-second-member",
+    responseId: schedule.responseId, actorId: "another-member", sentiment: "positive", occurredAt: 43,
+  })).resolves.toEqual({ inboxId, duplicate: false });
+  expect(store.listDynamicCandidates()).toHaveLength(1);
+  expect(store.getDynamicCandidate(candidate.candidateId)?.status).toBe("rejected");
+  expect(store.getResponseFeedback(schedule.responseId, "another-member")?.sentiment).toBe("positive");
 });
 
 test("failure-card feedback links null result and creates no knowledge hint", async () => {

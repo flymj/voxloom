@@ -39,6 +39,15 @@ import {
   type RunKnowledgeScopeOptions,
   type PreparedRunKnowledgeScope,
 } from "../knowledge/run-knowledge-scope.ts";
+import {
+  GROUP_MEMORY_CAPABILITY,
+  GROUP_MEMORY_OPERATIONS,
+  GROUP_MEMORY_PROVIDER_ID,
+  GroupMemoryBroker,
+  createGroupMemoryProvider,
+  groupMemoryInstruction,
+} from "../knowledge/group-memory-tool.ts";
+import { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import { resolveKnowLoomScopeConnection, type KnowLoomResolvedEndpoint } from "../knowledge/endpoint.ts";
 import { isScopeServerId } from "../knowledge/scope-grants.ts";
 import {
@@ -75,6 +84,7 @@ import {
   type KnowledgeObservation,
 } from "../knowledge/conversation-observer.ts";
 import { Registry, type RuntimeSessionRecord } from "../storage/registry.ts";
+import { resolveMemorySlot, type ForegroundMemoryPort } from "../knowledge/memory-profile.ts";
 import {
   ASSISTANT_PACK_DIR,
   materializeRuntimePack,
@@ -204,7 +214,42 @@ export interface GenericRunInput {
   webAccessEnabled?: boolean;
   // Only a fresh human conversation message may settle a durable question.
   allowQuestionReply?: boolean;
+  /**
+   * Group memory L4 (plan 2.10.2): the forget epoch the input was assembled
+   * under and a reader of the current epoch. Foreground sessions are selected,
+   * frozen and submitted only while both agree; otherwise the run throws
+   * ForgetEpochChangedError before submission and the caller reassembles.
+   */
+  forgetEpoch?: { expected: number; current: () => number };
+  /** G1 (b) reuse check for an existing foreground session (conservative before the M4 marker, precise after). */
+  sessionGuard?: (session: ForegroundSessionFacts) => { reusable: boolean; reason: string };
+  /**
+   * M4 injection snapshot (plan "注入快照在提交之前冻结，受理之后再绑定 run").
+   * The instructions carry MEMORY_SECTIONS_SLOT; the host freezes the
+   * selection with the admission, rechecks it after a lookup miss, writes
+   * the submit manifest, renders the sections, submits and binds.
+   */
+  memory?: ForegroundMemoryPort;
 }
+
+/** What the reuse check sees of an existing foreground session. */
+export interface ForegroundSessionFacts {
+  runtimeSessionId: string;
+  createdAt: number;
+  createdForgetEpoch: number | null;
+  trackingMode: "legacy" | "precise";
+}
+
+/** Input was assembled under an older forget epoch; reassemble (L4). */
+export class ForgetEpochChangedError extends Error {
+  readonly retryable = true;
+  constructor(readonly stage: "select_session" | "after_freeze" | "replay") {
+    super(`forget epoch changed before submission (${stage})`);
+    this.name = "ForgetEpochChangedError";
+  }
+}
+
+const FOREGROUND_SCOPE = /^[^:]+:foreground(?::|$)/u;
 
 export type RuntimeCapability = "read" | "write";
 
@@ -290,6 +335,9 @@ export interface RuntimeRunOptions {
 }
 
 export interface RuntimeSessionStore {
+  /** G1 (b): a failed reuse check fences the session before it is replaced. */
+  invalidateRuntimeSession?(sessionScopeId: string, now: number): void;
+  getForegroundBindingEpoch(sessionScopeId: string): number | null;
   getRuntimeSession(sessionScopeId: string): RuntimeSessionRecord | null;
   recordRuntimeSession(record: RuntimeSessionRecord): RuntimeSessionRecord;
   replaceRuntimeSession(
@@ -309,6 +357,11 @@ export interface RuntimeHostOptions {
   webAccess?: () => WebAccessBinding | null;
   /** Credential values that must never leave in a robot push (robot_push dry-run checks). */
   knownSecrets?: () => readonly string[];
+  /**
+   * M6: the process's workspace manager, for the group_memory tool and its
+   * grants. Absent, the host opens its own manager on paths.workspacesDir.
+   */
+  workspaces?: Pick<WorkspaceManager, "open">;
 }
 
 export interface WebAccessBinding {
@@ -565,6 +618,7 @@ export class RuntimeHost implements CodingRuntimePort {
   readonly #handle: inProcess.InProcessRuntimeHandle;
   readonly #paths: VoxLoomPaths;
   readonly #sessionStore: RuntimeSessionStore;
+  readonly #workspaces: Pick<WorkspaceManager, "open">;
   readonly #agentSkillManager: AgentSkillManagerService | null;
   #knowledgeScopes: RunKnowledgeScopeCoordinator | undefined;
   #ownsKnowledgeScopes = false;
@@ -588,16 +642,25 @@ export class RuntimeHost implements CodingRuntimePort {
   #telemetry: RuntimeTelemetry | null = null;
   #completionTelemetry: CompletionTelemetry | null = null;
   #closed = false;
+  /** Test seams for the L4 race windows (plan 2.9/2.10 B1-a fixtures). */
+  onSelectSession?: ((correlationId: string) => void) | undefined;
+  onAfterFreeze?: ((correlationId: string) => void) | undefined;
+  onBeforeSubmit?: ((correlationId: string) => void) | undefined;
+  /** M4 test seams: after the submit manifest is written; after acceptance, before binding. */
+  onAfterManifest?: ((correlationId: string) => void) | undefined;
+  onBeforeBind?: ((correlationId: string) => void) | undefined;
 
   private constructor(
     handle: inProcess.InProcessRuntimeHandle,
     options: RuntimeHostOptions,
     previousPackRoots: string | undefined,
     agentSkillManager: AgentSkillManagerService | null,
+    workspaces: Pick<WorkspaceManager, "open">,
   ) {
     this.#handle = handle;
     this.#paths = options.paths;
     this.#sessionStore = options.sessionStore;
+    this.#workspaces = workspaces;
     this.#agentSkillManager = agentSkillManager;
     this.#knowledgeScopes = options.knowledgeScopes;
     this.#webAccess = options.webAccess;
@@ -626,6 +689,8 @@ export class RuntimeHost implements CodingRuntimePort {
     try {
       const runtimeOptions: inProcess.InProcessRuntimeOptions = {
         dataDir: options.paths.runtimeDataDir,
+        experience: "none",
+        memoryTools: "disabled",
         modelProviderConnection: provisionModelProviderConnection(options.paths.root),
       };
       const agentSkillManager = options.sessionStore instanceof Registry
@@ -637,8 +702,10 @@ export class RuntimeHost implements CodingRuntimePort {
         revision: "1",
         invoke: (context, operation, args) => agentSkillManager.invoke(context, operation, args),
       };
+      const workspaces = options.workspaces ?? new WorkspaceManager(options.paths.workspacesDir);
       if (options.sessionStore instanceof Registry) {
         runtimeOptions.hostCapabilities = [
+          createGroupMemoryProvider(new GroupMemoryBroker({ registry: options.sessionStore, workspaces })),
           createRobotPushProvider(new RobotPushBroker({
             registry: options.sessionStore,
             ...(options.knownSecrets === undefined ? {} : { knownSecrets: options.knownSecrets }),
@@ -653,8 +720,13 @@ export class RuntimeHost implements CodingRuntimePort {
         runtimeOptions.modelGateway = options.modelGateway;
       }
       const handle = inProcess.startInProcessRuntime(runtimeOptions);
-      const host = new RuntimeHost(handle, options, previousPackRoots, agentSkillManager);
+      const host = new RuntimeHost(handle, options, previousPackRoots, agentSkillManager, workspaces);
       try {
+        // Local file dependencies do not pin a package version in Bun's lock.
+        // Fail closed if an older Runtime silently ignores either host option.
+        if (handle.context.experience !== "none" || handle.context.memoryTools !== "disabled") {
+          throw new Error("Runtime does not enforce host memory isolation; agent-core 0.1.8 or later is required");
+        }
         const advertised = await host.#dispatchResult("runtime.coding.capabilities", {
           contract_version: sessionManager.AGENT_RUN_CODING_CONTRACT_VERSION,
         });
@@ -786,9 +858,12 @@ export class RuntimeHost implements CodingRuntimePort {
     );
   }
 
-  async hasPendingQuestion(sessionScopeId: string, correlationId?: string): Promise<boolean> {
+  async hasPendingQuestion(sessionScopeId: string, correlationId?: string, currentForgetEpoch?: number): Promise<boolean> {
     const session = this.#sessionStore.getRuntimeSession(sessionScopeId);
-    if (session === null) return false;
+    if (session === null || session.invalidatedAt !== null ||
+      session.boundEpoch !== this.#sessionStore.getForegroundBindingEpoch(sessionScopeId)) return false;
+    // L3: a session from before a forget is treated as absent; its questions are abandoned.
+    if (currentForgetEpoch !== undefined && (session.createdForgetEpoch ?? 0) < currentForgetEpoch) return false;
     const questions = await this.#sessionQuestions(session.runtimeSessionId);
     if (correlationId !== undefined) {
       const answered = questions.filter((question) =>
@@ -802,14 +877,144 @@ export class RuntimeHost implements CodingRuntimePort {
     return (await this.#pendingQuestions(session.runtimeSessionId, questions)).length === 1;
   }
 
+  /** Query the immutable submission identity before dispatcher resolves a live Agent. */
+  async prepareForegroundReplay(inboxId: string, currentForgetEpoch?: number, memory?: ForegroundMemoryPort) {
+    if (!(this.#sessionStore instanceof Registry)) return null;
+    const registry = this.#sessionStore;
+    const frozen = registry.getInboxRunAdmission(inboxId);
+    if (frozen === null) {
+      const receipt = registry.getRun(inboxId);
+      if (receipt === null || receipt.runtimeSessionId === "unavailable" || receipt.runtimeRunId.startsWith("chat-run:")) return null;
+      const result = await this.#dispatchResult("runtime.coding.get_run", { run_id:receipt.runtimeRunId });
+      const run = record(result.run,"legacy run");
+      if (run.run_id !== receipt.runtimeRunId || run.session_id !== receipt.runtimeSessionId) throw runtimeContractError("Legacy receipt identity mismatch");
+      const catalog = run.catalog as Record<string,unknown> | undefined;
+      const binding = run.host_skill_binding ?? catalog?.host_skill_binding ?? run.host_capability_binding ?? catalog?.host_capability_binding;
+      const grant = registry.notifyRobots().getGrant(`voxloom:${inboxId}`) ?? registry.getRoutineGrant(`voxloom:${inboxId}`);
+      const identity = binding == null ? null : record(binding,"legacy binding");
+      const agentId = identity?.subject_id ?? grant?.agentId;
+      const revision = identity?.subject_revision ?? grant?.agentRevision;
+      // A missing historical identity is a recovery error, never permission to
+      // submit the same inbox under a new Agent.
+      if (typeof agentId !== "string" || typeof revision !== "number") throw runtimeContractError("Legacy run has no recoverable Agent identity; refusing resubmit");
+      return registry.recoverRecordedAdmission(inboxId,agentId,revision);
+    }
+    if (frozen.legacy) return frozen;
+    const lookup = await this.#dispatch("runtime.coding.lookup_submission", {
+      session_id: frozen.runtimeSessionId, client_request_id: frozen.clientRequestId,
+    });
+    if (lookup.status === 200) {
+      const result = record(lookup.payload.result, "lookup_submission result");
+      this.#assertHostSkillIdentity(record(result.run, "lookup run"), { agentId: frozen.agentId } as GenericRunInput);
+      const runId = this.#runIdFromResult(result);
+      registry.acceptInboxRunAdmission(inboxId, frozen.clientRequestId, runId);
+      // M4 step 2: a lookup hit binds exactly the manifest's rows; a legacy
+      // admission has no rows or manifest and none are invented.
+      this.#bindManifest(registry, inboxId, runId, memory);
+      return registry.getInboxRunAdmission(inboxId);
+    }
+    if (record(lookup.payload.error ?? {}, "lookup error").code !== "not_found") throw rpcError(lookup, "runtime.coding.lookup_submission");
+    if (frozen.allowQuestionReply) {
+      const answered = (await this.#sessionQuestions(frozen.runtimeSessionId)).filter(q => q.status === "answered" && q.reply_id === frozen.clientRequestId);
+      if (answered.length > 1) throw runtimeContractError("Question reply identifies multiple runs");
+      if (answered.length === 1) {
+        await this.#questionRunStatus(frozen.runtimeSessionId,answered[0]!);
+        const runId = requiredText(answered[0]!.run_id,"answered run id");
+        registry.acceptInboxRunAdmission(inboxId,frozen.clientRequestId,runId);
+        return registry.getInboxRunAdmission(inboxId);
+      }
+    }
+    if (frozen.acceptedRunId !== null) throw runtimeContractError("Accepted admission disappeared from Runtime; refusing resubmit");
+    // M4 upgrade step 4: a `legacy` admission Runtime never accepted is
+    // deleted and refrozen as `m4` in a new precise session (legacy branch
+    // first, before the "manifest missing" rule).
+    if (frozen.admissionFormat === "legacy") {
+      registry.discardUnacceptedAdmission(inboxId, frozen.clientRequestId);
+      return null;
+    }
+    if (registry.getForegroundBindingEpoch(frozen.sessionScopeId) !== frozen.bindingEpoch) {
+      if (frozen.admissionSeq !== null) memory?.dropBatch(inboxId, frozen.admissionSeq, "rebound");
+      registry.discardUnacceptedAdmission(inboxId, frozen.clientRequestId);
+      return null;
+    }
+    // M1-e forget branch (M2): never accepted, and a forget happened since the
+    // freeze. Drop it and let the caller reassemble under the current epoch.
+    if (currentForgetEpoch !== undefined && frozen.sourceForgetEpoch !== null && frozen.sourceForgetEpoch !== currentForgetEpoch) {
+      if (frozen.admissionSeq !== null) memory?.dropBatch(inboxId, frozen.admissionSeq, "forget_epoch_changed");
+      registry.discardUnacceptedAdmission(inboxId, frozen.clientRequestId);
+      return null;
+    }
+    return frozen;
+  }
+
+  /** Binds the manifest's still-frozen rows to the accepted run (idempotent). */
+  #bindManifest(registry: Registry, inboxId: string, runId: string, memory: ForegroundMemoryPort | undefined): void {
+    const admission = registry.getInboxRunAdmission(inboxId);
+    if (memory === undefined || admission === null || admission.admissionFormat !== "m4" || admission.submitManifest === null) return;
+    this.onBeforeBind?.(inboxId);
+    memory.bind(inboxId, admission.submitManifest.admission_seq, admission.submitManifest.candidate_ids, runId);
+  }
+
   async run(
     input: GenericRunInput,
     options: RuntimeRunOptions = {},
   ): Promise<RuntimeRunResult> {
     if (this.#closed) throw new Error("VoxLoom RuntimeHost is closed");
     if (input.chatIsolation === true) return await this.#runIsolatedChat(input, options);
-    const session = await this.#ensureSession(input);
-    const clientRequestId = `voxloom:${input.correlationId}`;
+    const registry = this.#sessionStore instanceof Registry ? this.#sessionStore : null;
+    const foregroundEpoch = FOREGROUND_SCOPE.test(input.sessionScopeId) ? input.forgetEpoch : undefined;
+    const memory = registry !== null && FOREGROUND_SCOPE.test(input.sessionScopeId) ? input.memory : undefined;
+    let frozen = await this.prepareForegroundReplay(input.correlationId, foregroundEpoch?.current(), memory);
+    if (frozen !== null && frozen.acceptedRunId === null &&
+        (frozen.agentId !== input.agentId || frozen.agentRevision !== input.instructionRevision)) {
+      throw runtimeContractError("Replay must rebuild input from the frozen Agent revision");
+    }
+    if (frozen !== null && frozen.acceptedRunId === null && foregroundEpoch !== undefined &&
+        frozen.sourceForgetEpoch !== null && frozen.sourceForgetEpoch !== foregroundEpoch.expected) {
+      // The frozen submission belongs to another input epoch: reassemble.
+      throw new ForgetEpochChangedError("replay");
+    }
+    const session = frozen ?? await this.#ensureSession(input);
+    const epoch = registry?.getForegroundBindingEpoch(input.sessionScopeId) ?? null;
+    let clientRequestId = frozen?.clientRequestId ?? `voxloom:${input.correlationId}${epoch !== null && epoch > 1 ? `:epoch:${epoch}` : ""}`;
+    if (frozen === null && registry !== null && epoch !== null && input.agentId !== undefined) {
+      const installationId = /^([^:]+):foreground(?::|$)/u.exec(input.sessionScopeId)![1]!;
+      // M4 mode C step 1: workspace freeze rows first, then the registry
+      // admission that references their admission_seq.
+      const admissionSeq = memory?.freeze({ inboxId: input.correlationId, runtimeSessionId: session.runtimeSessionId,
+        sourceForgetEpoch: foregroundEpoch?.expected ?? null }) ?? null;
+      frozen = registry.freezeInboxRunAdmission({ inboxId: input.correlationId, installationId, bindingEpoch: epoch,
+        agentId: input.agentId, agentRevision: input.instructionRevision, sessionScopeId: input.sessionScopeId,
+        runtimeSessionId: session.runtimeSessionId, clientRequestId, allowQuestionReply: input.allowQuestionReply === true,
+        sourceForgetEpoch: foregroundEpoch?.expected ?? null, admissionSeq });
+      // L4 step 3: the last epoch check happens after the freeze is written.
+      if (foregroundEpoch !== undefined) {
+        this.onAfterFreeze?.(input.correlationId);
+        if (foregroundEpoch.current() !== foregroundEpoch.expected) {
+          if (admissionSeq !== null) memory?.dropBatch(input.correlationId, admissionSeq, "forget_epoch_changed");
+          registry.discardUnacceptedAdmission(input.correlationId, clientRequestId);
+          throw new ForgetEpochChangedError("after_freeze");
+        }
+      }
+      this.onBeforeSubmit?.(input.correlationId);
+    }
+    const admitted = frozen;
+    // M4 steps 3–4, run only after lookup_submission missed: recheck the
+    // frozen rows, persist the manifest, then render what is submitted.
+    const prepareSubmission = (): GenericRunInput => {
+      if (memory === undefined || admitted === null || admitted.admissionFormat !== "m4" || admitted.admissionSeq === null) {
+        return { ...input, instructions: resolveMemorySlot(input.instructions, []) };
+      }
+      if (foregroundEpoch !== undefined && admitted.sourceForgetEpoch !== null && foregroundEpoch.current() !== admitted.sourceForgetEpoch) {
+        memory.dropBatch(input.correlationId, admitted.admissionSeq, "forget_epoch_changed");
+        registry!.discardUnacceptedAdmission(input.correlationId, admitted.clientRequestId);
+        throw new ForgetEpochChangedError("replay");
+      }
+      const checked = memory.recheck(input.correlationId, admitted.admissionSeq);
+      registry!.writeSubmitManifest(input.correlationId, admitted.clientRequestId, { admission_seq: admitted.admissionSeq, candidate_ids: checked.candidateIds });
+      this.onAfterManifest?.(input.correlationId);
+      return { ...input, instructions: resolveMemorySlot(input.instructions, checked.sections) };
+    };
     const telemetryKey = { runtimeSessionId: session.runtimeSessionId, clientRequestId };
     // Best effort at the request boundary. A ledger that cannot be written (a
     // busy timeout, a full disk) must not bounce the operator's message: the
@@ -828,17 +1033,34 @@ export class RuntimeHost implements CodingRuntimePort {
         });
       } catch { return undefined; }
     };
-    const { runtimeRunId, assertScope } = await this.#lookupOrSubmit(
-      session,
-      clientRequestId,
-      input,
-      prepareTelemetry,
-    );
+    // A replay of an already-accepted run reattaches to a Run whose knowledge
+    // scope was asserted when it was first submitted, so there is no fresh
+    // submission to scope-check; the assertion is a no-op on that path. The
+    // ledger `accepted` upsert below is idempotent for the same key and run.
+    let submitted: { runtimeRunId: string; assertScope: (actual: unknown) => void };
+    if (frozen?.acceptedRunId != null) {
+      submitted = { runtimeRunId: frozen.acceptedRunId, assertScope: () => {} };
+    } else {
+      // A submission needs the repository binding to prepare the per-Run
+      // knowledge scope. A fresh session record carries it; a frozen admission
+      // being re-submitted does not, so read the binding from the session record
+      // for its scope (prepareForegroundReplay discards admissions whose epoch
+      // rebound, so the record the admission was frozen from still exists).
+      const sessionRecord = "repositoryId" in session ? session : registry!.getRuntimeSession(session.sessionScopeId);
+      if (sessionRecord === null) throw runtimeContractError("Frozen admission has no recoverable session record");
+      submitted = await this.#lookupOrSubmit(session.runtimeSessionId, sessionRecord.repositoryId, clientRequestId, input, prepareSubmission, prepareTelemetry);
+    }
+    const runtimeRunId = submitted.runtimeRunId;
+    const assertScope = submitted.assertScope;
     // Replay must preserve the originating ledger entry rather than rewrite it
     // with today's caller context. Historical runs without a ledger remain
     // explicitly unattributed and are discovered independently by the collector.
     try { this.#telemetry?.accepted(telemetryKey, runtimeRunId); }
     catch { /* The coordinator emitted a safe diagnostic; delivery is independent. */ }
+    if (frozen !== null) {
+      registry!.acceptInboxRunAdmission(input.correlationId, clientRequestId, runtimeRunId);
+      this.#bindManifest(registry!, input.correlationId, runtimeRunId, memory);
+    }
     const afterSequence = options.afterSequence ?? 0;
     if (!Number.isInteger(afterSequence) || afterSequence < 0) {
       throw new Error("afterSequence must be a non-negative integer");
@@ -949,6 +1171,20 @@ export class RuntimeHost implements CodingRuntimePort {
     const runtimeRunId = `chat-run:${digest(JSON.stringify([input.sessionScopeId, input.correlationId])).slice(7)}`;
     const outputId = `${runtimeRunId}:answer`;
     if (this.#chatCompletions.has(runtimeRunId)) throw new Error("Chat completion is already active");
+    // L4/L6 for completion-only chat: there is no Runtime session history, so
+    // the Run's source epoch is its input epoch. A replay keeps the first one.
+    const chatEpoch = FOREGROUND_SCOPE.test(input.sessionScopeId) ? input.forgetEpoch : undefined;
+    if (chatEpoch !== undefined && this.#sessionStore instanceof Registry) {
+      const registry = this.#sessionStore;
+      if (registry.getRunLineage(runtimeRunId) === null) {
+        if (chatEpoch.current() !== chatEpoch.expected) throw new ForgetEpochChangedError("select_session");
+        registry.appendRunLineage({
+          runtimeRunId, installationId: /^([^:]+):foreground/u.exec(input.sessionScopeId)![1]!,
+          sessionScopeId: input.sessionScopeId, runtimeSessionId, sourceForgetEpoch: chatEpoch.expected,
+          sourceKind: "foreground", inboxId: input.correlationId, codingTaskId: null, createdAt: Date.now(),
+        });
+      }
+    }
     const db = this.#chatCompletionStore();
     // Generated context can grow after a retry, but the admitted human input,
     // Agent revision, model, and explicit thinking effort are immutable for
@@ -1005,7 +1241,7 @@ export class RuntimeHost implements CodingRuntimePort {
               ...(input.telemetry?.installationId === undefined ? {} : { installationId: input.telemetry.installationId }) },
             modelId: input.modelId,
             thinkingEffort: input.thinkingEffort ?? null,
-            systemPrompt: input.instructions.join("\n\n"),
+            systemPrompt: resolveMemorySlot(input.instructions, []).join("\n\n"),
             message: input.message,
             ...(input.attachments === undefined ? {} : { attachments: input.attachments }),
           });
@@ -1405,8 +1641,28 @@ export class RuntimeHost implements CodingRuntimePort {
       root: runtimeRoot, default: input.defaultRepositoryId,
       repositories: [...repositoryMembers!].sort((a, b) => a.repositoryId.localeCompare(b.repositoryId)),
     }));
-    const existing = this.#sessionStore.getRuntimeSession(input.sessionScopeId);
-    if (existing !== null) {
+    const boundEpoch = this.#sessionStore.getForegroundBindingEpoch(input.sessionScopeId);
+    const forgetEpoch = FOREGROUND_SCOPE.test(input.sessionScopeId) ? input.forgetEpoch : undefined;
+    let existing = this.#sessionStore.getRuntimeSession(input.sessionScopeId);
+    if (forgetEpoch !== undefined) {
+      // L4 step 2: the input's epoch must still be current, and must equal
+      // the session's creation epoch before the session may be reused.
+      this.onSelectSession?.(input.correlationId);
+      if (forgetEpoch.current() !== forgetEpoch.expected) throw new ForgetEpochChangedError("select_session");
+      if (existing !== null && existing.invalidatedAt === null && existing.boundEpoch === boundEpoch) {
+        const created = existing.createdForgetEpoch ?? 0;
+        if (created > forgetEpoch.expected) throw new ForgetEpochChangedError("select_session");
+        const guard = created < forgetEpoch.expected
+          ? { reusable: false, reason: "forget_epoch" }
+          : input.sessionGuard?.({ runtimeSessionId: existing.runtimeSessionId, createdAt: existing.createdAt,
+            createdForgetEpoch: existing.createdForgetEpoch ?? null, trackingMode: existing.trackingMode ?? "legacy" }) ?? { reusable: true, reason: "" };
+        if (!guard.reusable) {
+          this.#sessionStore.invalidateRuntimeSession?.(input.sessionScopeId, Date.now());
+          existing = this.#sessionStore.getRuntimeSession(input.sessionScopeId);
+        }
+      }
+    }
+    if (existing !== null && existing.invalidatedAt === null && existing.boundEpoch === boundEpoch) {
       if (existing.repositoryRootDigest !== rootDigest || existing.requestedCapabilitiesDigest !== capabilitiesDigest) {
         const prior = await this.#dispatch("runtime.coding.lookup_submission", {
           session_id: existing.runtimeSessionId,
@@ -1495,6 +1751,11 @@ export class RuntimeHost implements CodingRuntimePort {
     }
     const now = Date.now();
     const recordToPersist: RuntimeSessionRecord = {
+      boundEpoch,
+      invalidatedAt: null,
+      // M4: every session this code creates or replaces is tracked precisely.
+      trackingMode: "precise",
+      ...(forgetEpoch === undefined ? {} : { createdForgetEpoch: forgetEpoch.expected }),
       sessionScopeId: input.sessionScopeId,
       createdInstructionRevision: input.instructionRevision,
       repositoryId,
@@ -1514,12 +1775,14 @@ export class RuntimeHost implements CodingRuntimePort {
   }
 
   async #lookupOrSubmit(
-    session: RuntimeSessionRecord,
+    runtimeSessionId: string,
+    repositoryId: string,
     clientRequestId: string,
-    input: GenericRunInput,
+    original: GenericRunInput,
+    prepare?: () => GenericRunInput,
     beforeSubmission: () => unknown = () => {},
   ): Promise<{ runtimeRunId: string; assertScope: (actual: unknown) => void }> {
-    const runtimeSessionId = session.runtimeSessionId;
+    let input = original;
     const lookup = await this.#dispatch("runtime.coding.lookup_submission", {
       session_id: runtimeSessionId,
       client_request_id: clientRequestId,
@@ -1604,6 +1867,8 @@ export class RuntimeHost implements CodingRuntimePort {
       return { runtimeRunId, assertScope };
     }
 
+    // Lookup missed and no question takes the reply: this is a submission.
+    input = prepare?.() ?? { ...input, instructions: resolveMemorySlot(input.instructions, []) };
     await this.#assertThinkingEffortSupported(input.modelId, input.thinkingEffort);
     await this.#assertImageInputSupported(input.modelId, input.attachments);
 
@@ -1615,15 +1880,16 @@ export class RuntimeHost implements CodingRuntimePort {
       : new AgentSkillStore(this.#paths.root).scope(input.agentId, input.skills ?? []);
     const repositoryScope = await this.#prepareRepositoryScope(input);
     const hostSkillBinding = this.#hostSkillBinding(input);
+    const groupMemory = this.#groupMemoryGrant(input, clientRequestId);
     const robotPush = this.#robotPushGrant(input, clientRequestId);
     const routine = this.#routineGrant(input, clientRequestId);
-    const capabilityBindings = [robotPush?.binding, routine?.binding].filter((binding): binding is inProcess.HostCapabilityBinding => binding !== undefined);
+    const capabilityBindings = [groupMemory?.binding, robotPush?.binding, routine?.binding].filter((binding): binding is inProcess.HostCapabilityBinding => binding !== undefined);
     const firstBinding = capabilityBindings[0];
     if (firstBinding !== undefined && capabilityBindings.some(binding => binding.subject_id !== firstBinding.subject_id || binding.subject_revision !== firstBinding.subject_revision)) {
       throw runtimeContractError("Host capability subjects must match");
     }
     const hostCapabilityBinding = firstBinding === undefined ? undefined : { ...firstBinding, grants: capabilityBindings.flatMap(binding => binding.grants) };
-    const knowledge = await this.#prepareKnowledgeScope(input, session.repositoryId);
+    const knowledge = await this.#prepareKnowledgeScope(input, repositoryId);
     const submitParams: Record<string, unknown> = {
       skill_scope: skillScope,
       mcp_scope: knowledge.mcp_scope,
@@ -1644,6 +1910,7 @@ export class RuntimeHost implements CodingRuntimePort {
         appendKnowloomInstruction(
           [
             ...this.#agentSkillInstructions(input, hostSkillBinding),
+            ...(groupMemory === undefined ? [] : [groupMemory.instruction]),
             ...(robotPush === undefined ? [] : [robotPush.instruction]),
             ...(routine === undefined ? [] : [routine.instruction]),
             ...inboundFileInstructions(input.files),
@@ -1692,7 +1959,7 @@ export class RuntimeHost implements CodingRuntimePort {
    */
   #robotPushGrant(input: GenericRunInput, clientRequestId: string):
     { binding: inProcess.HostCapabilityBinding; instruction: string } | undefined {
-    if (input.hostGrant === undefined || input.agentId === undefined || !(this.#sessionStore instanceof Registry)) return undefined;
+    if (input.hostGrant === undefined || input.chatIsolation === true || input.agentId === undefined || !(this.#sessionStore instanceof Registry)) return undefined;
     const registry = this.#sessionStore;
     const agent = registry.getAgentRevision(input.agentId, input.instructionRevision);
     if (agent === null || agent.kind !== "local" || registry.getAgent(agent.agentId)?.enabled !== true) return undefined;
@@ -1700,6 +1967,9 @@ export class RuntimeHost implements CodingRuntimePort {
     if (robots.length === 0) return undefined;
     const grant = input.hostGrant;
     const installation = registry.getInstallation(grant.installationId);
+    // Chat grants robot_push only through a verified push-intent envelope, and
+    // that policy exists only for Chat (design 2026-09-28).
+    if ((installation?.provider === "chat") !== (grant.robotPush !== undefined)) return undefined;
     registry.notifyRobots().recordGrant({
       clientRequestId,
       agentId: agent.agentId,
@@ -1711,6 +1981,10 @@ export class RuntimeHost implements CodingRuntimePort {
       senderDisplayName: grant.senderDisplayName,
       requestText: grant.requestText,
       ownerSurface: installation !== null && ownerSurfaceEvent({ provider: installation.provider, senderId: grant.senderId }),
+      ...(grant.robotPush === undefined ? {} : {
+        origin: grant.robotPush.origin,
+        destinationRobotId: grant.robotPush.destinationRobotId,
+      }),
     });
     return {
       binding: {
@@ -1719,7 +1993,76 @@ export class RuntimeHost implements CodingRuntimePort {
         subject_revision: agent.revision,
         grants: [{ provider_id: ROBOT_PUSH_PROVIDER_ID, operations: [...ROBOT_PUSH_OPERATIONS] }],
       },
-      instruction: robotPushInstruction(robots.map(({ robot }) => robot)),
+      instruction: grant.robotPush === undefined
+        ? robotPushInstruction(robots.map(({ robot }) => robot))
+        : [
+          robotPushInstruction(robots.map(({ robot }) => robot)),
+          "这次推送由房间里的用户在 Aerie 中亲自发起，语义命中即发送：robot_push.send 会直接推送到群机器人，没有确认码环节。发送后把结果如实告诉用户。",
+          ...(grant.robotPush.destinationRobotId === null ? [] : [
+            `用户指定的机器人 ID 是 ${grant.robotPush.destinationRobotId}，只能推送到它；robot_push.list 里标记 requested_by_user 的就是它。`,
+          ]),
+        ].join("\n"),
+    };
+  }
+
+  /**
+   * M6: every human-triggered run of a local Agent fronting an active
+   * installation gets group_memory, whether or not it has robots. The grant
+   * is written before submission under the host client_request_id with the
+   * epochs frozen at admission: a foreground run copies binding_epoch and
+   * source_forget_epoch from its admission (L4 step 3); a coding task takes
+   * source_forget_epoch from its task record and the binding epoch of its
+   * source turn's admission when there is one. Continuations and Plan→Build
+   * successors reach the same row through origin_client_request_id.
+   */
+  #groupMemoryGrant(input: GenericRunInput, clientRequestId: string):
+    { binding: inProcess.HostCapabilityBinding; instruction: string } | undefined {
+    if (input.hostGrant === undefined || input.chatIsolation === true || input.agentId === undefined || !(this.#sessionStore instanceof Registry)) return undefined;
+    if (input.hostGrant.capabilities !== undefined) return undefined; // a Chat push-intent run gets robot_push only
+    if (input.hostGrant.source !== "conversation" && input.hostGrant.source !== "coding_task") return undefined;
+    const registry = this.#sessionStore;
+    const grant = input.hostGrant;
+    const agent = registry.getAgentRevision(input.agentId, input.instructionRevision);
+    const current = registry.getAgent(input.agentId);
+    const installation = registry.getInstallation(grant.installationId);
+    if (agent === null || agent.kind !== "local" || current?.enabled !== true || current.kind !== "local" ||
+      installation === null || !installation.enabled || installation.state !== "active" || installation.agentId !== agent.agentId ||
+      grant.senderId.trim() === "") return undefined;
+    let bindingEpoch = installation.bindingEpoch;
+    let sourceForgetEpoch: number | null = null;
+    if (grant.source === "conversation") {
+      const admission = registry.admissionByClientRequest(clientRequestId);
+      if (admission !== null) {
+        bindingEpoch = admission.bindingEpoch;
+        sourceForgetEpoch = admission.sourceForgetEpoch;
+      }
+    } else {
+      // Codex review D3 (safer default, pending the owner): the task's own
+      // binding epoch frozen at admission; a task that has none (admitted
+      // before it was recorded) falls back to its source turn's admission,
+      // and without either gets no grant. Never the epoch at grant time, so a
+      // task first started after A→B→A cannot obtain the new epoch.
+      try {
+        const store = this.#workspaces.open(installation);
+        sourceForgetEpoch = store.getCodingTaskSourceForgetEpoch(grant.sourceId);
+        const frozen = store.getCodingTaskBindingEpoch(grant.sourceId);
+        const sourceInboxId = store.getCodingTask(grant.sourceId)?.sourceInboxId ?? store.getLogicalCodingTask(grant.sourceId)?.sourceInboxId;
+        const admission = sourceInboxId === undefined ? null : registry.getInboxRunAdmission(sourceInboxId);
+        const taskEpoch = frozen ?? admission?.bindingEpoch ?? null;
+        if (taskEpoch === null) return undefined;
+        bindingEpoch = taskEpoch;
+      } catch {
+        return undefined;
+      }
+    }
+    registry.recordHostCapabilityGrant({
+      clientRequestId, capability: GROUP_MEMORY_CAPABILITY, agentId: agent.agentId, installationId: installation.installationId,
+      bindingEpoch, sourceForgetEpoch, senderId: grant.senderId, source: grant.source, sourceId: grant.sourceId,
+    });
+    return {
+      binding: { schema_version: "flyclaw.runtime.host-capability-binding.v1", subject_id: agent.agentId, subject_revision: agent.revision,
+        grants: [{ provider_id: GROUP_MEMORY_PROVIDER_ID, operations: [...GROUP_MEMORY_OPERATIONS] }] },
+      instruction: groupMemoryInstruction,
     };
   }
 
@@ -1727,6 +2070,7 @@ export class RuntimeHost implements CodingRuntimePort {
   #routineGrant(input: GenericRunInput, clientRequestId: string):
     { binding: inProcess.HostCapabilityBinding; instruction: string } | undefined {
     if (input.hostGrant?.source !== "conversation" || input.chatIsolation === true || input.agentId === undefined || !(this.#sessionStore instanceof Registry)) return undefined;
+    if (input.hostGrant.capabilities !== undefined) return undefined; // a Chat push-intent run gets robot_push only
     const registry = this.#sessionStore;
     const grant = input.hostGrant;
     const agent = registry.getAgentRevision(input.agentId, input.instructionRevision);
@@ -1748,7 +2092,7 @@ export class RuntimeHost implements CodingRuntimePort {
     // Host control grants belong only to human-triggered runs (spec
     // 2026-09-27 V0): dream/observer/team/routine runs read untrusted
     // transcripts and must not mutate the Agent's profile.
-    if (input.hostGrant === undefined || input.chatIsolation === true ||
+    if (input.hostGrant === undefined || input.chatIsolation === true || input.hostGrant.capabilities !== undefined ||
       (input.hostGrant.source !== "conversation" && input.hostGrant.source !== "coding_task")) return undefined;
     if (input.agentId === undefined || this.#agentSkillManager === null || !(this.#sessionStore instanceof Registry)) return undefined;
     const agent = this.#sessionStore.getAgentRevision(input.agentId, input.instructionRevision);
@@ -2056,8 +2400,13 @@ export class RuntimeHost implements CodingRuntimePort {
     expectedOrigin?: string): Promise<(actual: unknown) => void> {
     const retained = normalizeReturnedRunScope(run);
     const clientRequestId = run.client_request_id;
+    // The Runtime client_request_id may carry master's per-binding-epoch suffix
+    // (`:epoch:N`) so a re-submit after a rebind never collides with the prior
+    // run. The knowledge scope identity is keyed by the *logical* correlationId
+    // (#prepareKnowledgeScope saves it without the epoch suffix), so strip it
+    // here; the run-identity check below still uses the full client_request_id.
     const origin = typeof clientRequestId === "string" && clientRequestId.startsWith("voxloom:")
-      ? clientRequestId.slice("voxloom:".length) : undefined;
+      ? clientRequestId.slice("voxloom:".length).replace(/:epoch:\d+$/, "") : undefined;
     if ((retained !== null || requireSaved) && (!origin || (expectedOrigin !== undefined && origin !== expectedOrigin))) {
       throw runtimeContractError("Runtime knowledge scope has a different or missing origin");
     }

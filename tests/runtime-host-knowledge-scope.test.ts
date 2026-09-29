@@ -111,6 +111,7 @@ async function fixture(options: {
   try {
     host = await RuntimeHost.start({ paths,
       sessionStore: options.standalone ? {
+        getForegroundBindingEpoch: id => registry.getForegroundBindingEpoch(id),
         getRuntimeSession: id => registry.getRuntimeSession(id),
         recordRuntimeSession: row => registry.recordRuntimeSession(row),
         replaceRuntimeSession: (row, generation) => registry.replaceRuntimeSession(row, generation),

@@ -1,0 +1,122 @@
+{
+  "scope": [
+    "M1-e remaining admission/replay/authority",
+    "M1-a chunk ledger"
+  ],
+  "head": "00daf0e2c75b3536bb9cc3b4aecda1fb052531f8",
+  "environment": "Linux x64, Bun 1.4.2",
+  "plan_sha256": "750197a08d0b1f16c0eaeaa93b4ddb3c0b8987c6a80b2d713beea2a498a78141",
+  "plan_modified": false,
+  "committed": false,
+  "pushed": false,
+  "status": {
+    "M1-e": "implemented within M1; future forget-epoch handling remains M2",
+    "M1-a": "implemented within M1; future exclusion/forget handling remains M2",
+    "release_gate": "not green"
+  },
+  "commands": [
+    {
+      "label": "admissions-red",
+      "command": "bun test tests/memory-admissions.test.ts",
+      "exit_code": 1,
+      "local_log": "/tmp/m1e-admissions-red.log",
+      "sha256": "567a748f42166371cf7b6b7270b6a06449ad7baa25330158cc3ff06dca9b7e73",
+      "tail": "(fail) frozen but never accepted rebind selects new Agent/session and submits exactly once [18.74ms]\n73 | test(\"same-epoch replay keeps frozen Agent revision and origin authorization never follows A→B→A\", async () => {\n74 |   const f = setup(); f.crash(\"before\");\n75 |   await expect(f.host().run(f.input)).rejects.toThrow();\n76 |   const agent = f.registry.getAgent(f.a.agentId)!;\n77 |   f.registry.updateAgent(agent.agentId, agent.revision, { instructions: \"changed\" });\n78 |   expect(await f.host().prepareForegroundReplay(\"inbox-1\")).toMatchObject({ agentRevision: 1 });\n                             ^\nTypeError: f.host().prepareForegroundReplay is not a function. (In 'f.host().prepareForegroundReplay(\"inbox-1\")', 'f.host().prepareForegroundReplay' is undefined)\n      at <anonymous> (/workspace/fly-family/voxloom/tests/memory-admissions.test.ts:78:25)\n(fail) same-epoch replay keeps frozen Agent revision and origin authorization never follows A→B→A [22.66ms]\n\n 0 pass\n 3 fail\n 3 expect() calls\nRan 3 tests across 1 file. [351.00ms]"
+    },
+    {
+      "label": "ledger-red",
+      "command": "bun test tests/memory-dream-ledger.test.ts",
+      "exit_code": 1,
+      "local_log": "/tmp/m1a-red.log",
+      "sha256": "2e8e4ea21a445ee96271836db95240854fe5ef7e69713cbc14395186f7743099",
+      "tail": "(fail) prepared output survives Nth candidate failure; candidate/cursor/journal commit atomically and retry does not call model [27.00ms]\n58 | });\n59 | \n60 | test(\"expired failed segment is skipped and cursor advances without another model request\", async () => {\n61 |   const f = fixture(); for (let i=1;i<=30;i++) f.say(i);\n62 |   await f.service().dream(f.installation,f.agent,\"2026-09-27\");\n63 |   const second = f.store.listDreamChunks()[1]!;\n                              ^\nTypeError: f.store.listDreamChunks is not a function. (In 'f.store.listDreamChunks()', 'f.store.listDreamChunks' is undefined)\n      at <anonymous> (/workspace/fly-family/voxloom/tests/memory-dream-ledger.test.ts:63:26)\n(fail) expired failed segment is skipped and cursor advances without another model request [46.90ms]\n\n 0 pass\n 3 fail\n 2 expect() calls\nRan 3 tests across 1 file. [180.00ms]"
+    },
+    {
+      "label": "compatibility-review-red",
+      "command": "bun test tests/memory-admissions.test.ts",
+      "exit_code": 1,
+      "local_log": "/tmp/m1e-review-red.log",
+      "sha256": "83b435ee270aedcb11938d7f3cd9d6088cb1986261abc0658b36c9695eca6742",
+      "tail": "155 |   const unbound=f.registry.unbindInstallation(f.a.installationId,f.installation.revision);\n156 |   f.registry.bindGroup(\"c1\",\"g1\",f.a.agentId,unbound.revision);\n157 |   expect(f.registry.isLegacyGrantCurrent(f.a.installationId,f.a.agentId,grantedAt)).toBe(false);\n                                                                                          ^\nerror: expect(received).toBe(expected)\n\nExpected: false\nReceived: true\n\n      at <anonymous> (/workspace/fly-family/voxloom/tests/memory-admissions.test.ts:157:85)\n(fail) legacy grants without admissions remain revoked after unbind then bind same Agent [18.76ms]\n\n 5 pass\n 3 fail\n 28 expect() calls\nRan 8 tests across 1 file. [514.00ms]"
+    },
+    {
+      "label": "compatibility-review-green",
+      "command": "bun test tests/memory-admissions.test.ts tests/memory-binding-epoch.test.ts tests/notify-robot-push.test.ts tests/routine-control.test.ts",
+      "exit_code": 0,
+      "local_log": "/tmp/m1e-review-green.log",
+      "sha256": "b8f27635a924b80e9a8d23fc72d615e1e01885bd2dced54f0e4a47e9b7ae39ce",
+      "tail": "(pass) host preview quotes every task line so task content cannot impersonate controls [18.03ms]\n(pass) confirmation renders task links images HTML and names as inert literal text [36.17ms]\n(pass) confirmation sanitizes secrets and paths without truncating task [16.77ms]\n\ntests/memory-binding-epoch.test.ts:\n(pass) A→B→A advances binding epoch twice and invalidates only exact foreground scopes [16.90ms]\n(pass) unbind then bind advances epoch; instruction revision and reply mode do not [14.66ms]\n(pass) session replacement clears invalidation, records new epoch and retains generation CAS [15.70ms]\n(pass) v44 migration attributes historical sessions before any post-upgrade rebind [35.75ms]\n(pass) RuntimeHost replaces stale foreground session, clears its marker and ignores its old question [14.85ms]\n(pass) embedded Runtime does not carry Agent A transcript into B or back into A after rebind [967.36ms]\n\n 79 pass\n 0 fail\n 658 expect() calls\nRan 79 tests across 4 files. [3.44s]"
+    },
+    {
+      "label": "skill-resolution-race-red",
+      "command": "bun test tests/agent-skill-manager.test.ts",
+      "exit_code": 1,
+      "local_log": "/tmp/m1ea-skill-race-red.log",
+      "sha256": "f29b2cef60b761dcae1d1d414aa35d1013d529a685a9de4a71ab8c21ec3adf1c",
+      "tail": "420 |     return {path:source,provenance:{kind:\"local\",source}};\n421 |   }}});\n422 |   await expect(manager.invoke(f.context,\"install\",{source})).rejects.toThrow(\"stale\");\n                                                                           ^\nerror: expect(received).rejects.toThrow(expected)\n\nExpected promise that rejects\nReceived promise that resolved: Promise { <resolved> }\n\n      at <anonymous> (/workspace/fly-family/voxloom/tests/agent-skill-manager.test.ts:422:70)\n(fail) rebind while resolving a Skill source cannot install with the old session's authority [22.15ms]\n\n 9 pass\n 1 fail\n 42 expect() calls\nRan 10 tests across 1 file. [492.00ms]"
+    },
+    {
+      "label": "legacy-journal-day-red",
+      "command": "bun test tests/memory-dream-ledger.test.ts",
+      "exit_code": 1,
+      "local_log": "/tmp/m1a-legacy-day-red.log",
+      "sha256": "2b7abd958ddfdbb5a54a0adab8cba8cc393d072e1c1005940b11b6ddce1cf43f",
+      "tail": "126 |   f.say(2);\n127 |   await f.service().dream(f.installation,f.agent,\"2026-09-27\");\n128 |   expect(f.store.getDreamJournal(\"2026-09-27\")!.entryCount).toBe(4);\n                                                                  ^\nerror: expect(received).toBe(expected)\n\nExpected: 4\nReceived: 99\n\n      at <anonymous> (/workspace/fly-family/voxloom/tests/memory-dream-ledger.test.ts:128:61)\n(fail) new commits on a legacy journal's day remain visible without overwriting historical totals [30.75ms]\n\n 6 pass\n 1 fail\n 35 expect() calls\nRan 7 tests across 1 file. [378.00ms]"
+    },
+    {
+      "label": "focused-final",
+      "command": "bun test tests/memory-admissions.test.ts tests/memory-binding-epoch.test.ts tests/memory-dream-ledger.test.ts tests/dream-service.test.ts tests/agent-skill-manager.test.ts",
+      "exit_code": 0,
+      "local_log": "/tmp/voxloom-m1ea-focused-final.log",
+      "sha256": "513bb88c9bec11fda0f88c1f3e1a0437b15a73218145266960c22314791c6419",
+      "tail": "(pass) RuntimeHost replaces stale foreground session, clears its marker and ignores its old question [15.92ms]\n(pass) embedded Runtime does not carry Agent A transcript into B or back into A after rebind [932.41ms]\n\ntests/memory-dream-ledger.test.ts:\n(pass) MEM-05 ledger stops at failed second segment, keeps boundaries through reopen and appended messages [62.56ms]\n(pass) prepared output survives Nth candidate failure; candidate/cursor/journal commit atomically and retry does not call model [28.50ms]\n(pass) expired failed segment is skipped and cursor advances without another model request [43.77ms]\n(pass) same timestamp across directions uses message ID order even at a segment boundary [45.14ms]\n(pass) cursor write failure rolls back candidates, committed state and journal counts; prepared output survives [28.59ms]\n(pass) v19 migration preserves historical journal as legacy and rebuild never overwrites it [30.99ms]\n(pass) new commits on a legacy journal's day remain visible without overwriting historical totals [32.81ms]\n\n 41 pass\n 0 fail\n 203 expect() calls\nRan 41 tests across 5 files. [2.25s]"
+    },
+    {
+      "label": "full-verify-current",
+      "command": "bun run verify",
+      "exit_code": 1,
+      "local_log": "/tmp/voxloom-m1ea-verify-current.log",
+      "sha256": "5ed47c2c2e8fa49043b5601e08dc2b8baac76b2c581783688425517577eaccad",
+      "tail": "(todo) MEM-05 / M2: 需加入 retire 后 Dream 不复活的生命周期操作\n(todo) MEM-06 / M3: 宿主来源校验待实现：恶意提炼只引用发送事件时不得生成 decision/convention\n(todo) MEM-07 / M3: 普通成员确认最多 retrieval，永不 profile；未增加机器人绑定，真实 broker 意图锚点反例待接入\n(todo) MEM-09 / M5: 记录 200 条消息提示数；阈值须在 M0-d 由所有者冻结，不杜撰上限\n(todo) MEM-10 / M2: 当前无 forget 生命周期；需接入真实操作，并断言 dynamic 正文/词项、G3 副本和旧会话弃用；不能用空 FakeRuntime 证明 Runtime 遗忘\n\n\n1 tests failed:\n(fail) skill CLI > install, list and remove round-trip a skill through a registered root [913.32ms]\n\n 2103 pass\n 9 todo\n 1 fail\n 14465 expect() calls\nRan 2113 tests across 181 files. [128.79s]\nerror: script \"verify\" exited with code 1"
+    },
+    {
+      "label": "install",
+      "command": "bun install --frozen-lockfile",
+      "exit_code": 0,
+      "local_log": "/tmp/voxloom-m1ea-install.log",
+      "sha256": "14f24acd8b7142ade16896e3b8c0b4376ab342615e16d159052b43097489ab76",
+      "tail": "bun install v1.4.2 (744846f84)\n\n+ @aerie/agent-core@../flyclaw-runtime/agent-core\n\n1 package installed [150.00ms]"
+    },
+    {
+      "label": "typecheck",
+      "command": "bun run typecheck",
+      "exit_code": 0,
+      "local_log": "/tmp/voxloom-m1ea-typecheck-final.log",
+      "sha256": "8366207267355d3e3d5bf3bf6e8c94c5f93f6078c34f08973fa2b38cdda6cc92",
+      "tail": "$ tsc --noEmit"
+    },
+    {
+      "label": "compile",
+      "command": "bun run compile",
+      "exit_code": 0,
+      "local_log": "/tmp/voxloom-m1ea-compile.log",
+      "sha256": "70e0792b8a1afaaa979b9ab93fad1aea016cd6af4bf2109236496f85bc5e0a18",
+      "tail": "$ bun scripts/build.ts\n [158ms]  bundle  1052 modules\n [278ms] compile  dist/voxloom\n{\"neutralized_build_paths\":0}"
+    },
+    {
+      "label": "compiled-smoke",
+      "command": "bun run smoke:compiled",
+      "exit_code": 1,
+      "local_log": "/tmp/voxloom-m1ea-smoke.log",
+      "sha256": "835cd974716dbea800348a88b57b60a9dbd57daecc472233d2f6e11e8ffcb0a3",
+      "tail": "$ bun scripts/smoke-compiled.ts\n22 |   }\n23 |   if (\n24 |     report.voxloomSourceDirty !== false ||\n25 |     report.runtimeSourceDirty !== false\n26 |   ) {\n27 |     throw new Error(\"compiled provenance is dirty\");\n                   ^\nerror: compiled provenance is dirty\n      at assertCompiledProvenance (/workspace/fly-family/voxloom/scripts/compiled-provenance.ts:27:15)\n      at /workspace/fly-family/voxloom/scripts/smoke-compiled.ts:144:1\n\nBun v1.4.2 (Linux x64)\nerror: script \"smoke:compiled\" exited with code 1"
+    }
+  ],
+  "limits": [
+    "Full verify ran outside the sandbox with local ports: 2103 pass, 9 todo, 1 known skill CLI baseline failure (missing auto-discovered global skill roots).",
+    "Typecheck and compile passed when run separately after verify stopped at tests.",
+    "Compiled smoke fails the existing dirty-provenance gate; no commit or gate bypass was performed.",
+    "No macOS receipt was awaited or fabricated.",
+    "Pre-admission legacy runs whose original Agent identity cannot be recovered fail closed and are never resubmitted as a new Agent."
+  ]
+}

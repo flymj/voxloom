@@ -41,6 +41,7 @@ function agent(name: string, id = crypto.randomUUID()): AgentDefinition {
     displayName: name,
     instructions: `${name} 负责自己的事。`,
     modelId: "fixture:model",
+    memoryModelId: null,
     thinkingEffort: null,
     capabilityPacks: ["assistant"] as AgentDefinition["capabilityPacks"],
     codingExecutionMode: "background" as const,

@@ -5,6 +5,7 @@ import { DreamService } from "../src/dream/dream-service.ts";
 import type { GenericRunInput } from "../src/runtime/runtime-host.ts";
 import type { WorkspaceStore } from "../src/workspaces/workspace-store.ts";
 import { makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
+import { citeAllHandles } from "./helpers/dream-handles.ts";
 
 class DreamRuntime {
   readonly calls: GenericRunInput[] = [];
@@ -24,7 +25,7 @@ class DreamRuntime {
       runtimeSessionId: `session:${input.sessionScopeId}`,
       runtimeRunId: `run:${input.correlationId}`,
       status: "completed" as const,
-      resultText: this.handler(input),
+      resultText: citeAllHandles(this.handler(input), input.message),
       errorText: "",
     };
   }

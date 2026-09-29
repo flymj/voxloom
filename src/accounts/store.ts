@@ -328,7 +328,11 @@ export class AccountStore {
     });
   }
 
-  issueAccessToken(userId: string, audience: string, now = Date.now()): AccountAccessTokenMetadata & { token: string } {
+  issueAccessToken(
+    userId: string,
+    audience: string,
+    now = Date.now(),
+  ): AccountAccessTokenMetadata & { token: string } {
     return guarded(() => {
       identifier(userId);
       tokenAudience(audience);
@@ -344,7 +348,10 @@ export class AccountStore {
           (token_id,user_id,token_digest,audience,scope,created_at,expires_at,revoked)
           VALUES(?,?,?,?,'chat',?,?,0)`)
           .run(tokenId, userId, digest(token), audience, now, expiresAt);
-        return { token, tokenId, accountId: userId, audience, scope: "chat" as const, createdAt: now, expiresAt, revoked: false };
+        return {
+          token, tokenId, accountId: userId, audience, scope: "chat" as const,
+          createdAt: now, expiresAt, revoked: false,
+        };
       }).immediate();
     });
   }

@@ -405,3 +405,20 @@ describe("AgentSkillManagerService", () => {
       .rejects.toThrow(/disabled/i);
   });
 });
+
+test("rebind while resolving a Skill source cannot install with the old session's authority", async () => {
+  const f = fixture();
+  f.registry.createConnection({connectionId:"c",displayName:"C",clientId:"c",robotCode:"c",secretRef:"fixture",secretGeneration:1});
+  f.registry.discover({provider:"dingtalk",connectionId:"c",conversationId:"g",conversationKind:"group",displayName:"G",seenAt:1});
+  const installation=f.registry.bindGroup("c","g",f.agent.agentId,null);
+  f.registry.recordRuntimeSession({sessionScopeId:`${installation.installationId}:foreground:alice`,runtimeSessionId:f.context.session_id,
+    createdInstructionRevision:1,repositoryId:"repo",repositoryRootDigest:"root",requestedCapabilitiesDigest:"read",generation:1,createdAt:1,updatedAt:1,boundEpoch:1,invalidatedAt:null});
+  const source=packageAt(f.sources,"stale-source");
+  const manager=new AgentSkillManagerService({paths:f.paths,registry:f.registry,sourceResolver:{async resolve() {
+    const unbound=f.registry.unbindInstallation(installation.installationId,installation.revision);
+    f.registry.bindGroup("c","g",f.agent.agentId,unbound.revision);
+    return {path:source,provenance:{kind:"local",source}};
+  }}});
+  await expect(manager.invoke(f.context,"install",{source})).rejects.toThrow("stale");
+  expect(new AgentSkillStore(f.root).list(f.agent.agentId)).toHaveLength(0);
+});

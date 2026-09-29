@@ -52,6 +52,18 @@ export interface HostRunGrant {
   senderDisplayName: string;
   /** The triggering human text; used only for host-side intent checks. */
   requestText: string;
+  /**
+   * Chat push-intent turns (Aerie → VoxLoom, design 2026-09-28): the only
+   * host capabilities this run may receive. Absent means the channel default
+   * (group_memory, robot_push, routine, Agent Skill management as eligible).
+   */
+  capabilities?: readonly "robot_push"[];
+  /** Grant policy recorded with a robot_push grant; enforced by the broker. */
+  robotPush?: {
+    origin: "chat_push_intent";
+    /** A robot the requester pinned; a send to any other robot is refused. */
+    destinationRobotId: string | null;
+  };
 }
 
 export interface CodingRuntimeTaskInput {

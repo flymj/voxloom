@@ -125,7 +125,7 @@ test("admits a delegated task with no workspace and a frozen delegate", () => {
   const value = fixture("qca-group-a");
   const service = new CodingTaskService(value.registry, value.workspaces);
 
-  const record = service.admitDelegated({
+  const record = service.admitDelegated({ sourceForgetEpoch: 0,
     installation: value.installation,
     inbox: value.inbox,
     agent: value.facade,
@@ -149,7 +149,7 @@ test("admits a delegated task with no workspace and a frozen delegate", () => {
   expect(attempt?.executorKind).toBe("qca");
   expect(value.registry.getCodingTaskSchedule(record.taskId)).not.toBeNull();
 
-  const replay = service.admitDelegated({
+  const replay = service.admitDelegated({ sourceForgetEpoch: 0,
     installation: value.installation,
     inbox: value.inbox,
     agent: value.facade,
@@ -162,7 +162,7 @@ test("admits a delegated task with no workspace and a frozen delegate", () => {
 
 test("records the pinned remote authority in the delegated tool catalog digest", () => {
   const base = fixture("qca-group-digest-a");
-  const baseRecord = new CodingTaskService(base.registry, base.workspaces).admitDelegated({
+  const baseRecord = new CodingTaskService(base.registry, base.workspaces).admitDelegated({ sourceForgetEpoch: 0,
     installation: base.installation,
     inbox: base.inbox,
     agent: base.facade,
@@ -171,7 +171,7 @@ test("records the pinned remote authority in the delegated tool catalog digest",
   });
 
   const same = fixture("qca-group-digest-b");
-  const sameRecord = new CodingTaskService(same.registry, same.workspaces).admitDelegated({
+  const sameRecord = new CodingTaskService(same.registry, same.workspaces).admitDelegated({ sourceForgetEpoch: 0,
     installation: same.installation,
     inbox: same.inbox,
     agent: same.facade,
@@ -180,7 +180,7 @@ test("records the pinned remote authority in the delegated tool catalog digest",
   });
 
   const bumped = fixture("qca-group-digest-c");
-  const bumpedRecord = new CodingTaskService(bumped.registry, bumped.workspaces).admitDelegated({
+  const bumpedRecord = new CodingTaskService(bumped.registry, bumped.workspaces).admitDelegated({ sourceForgetEpoch: 0,
     installation: bumped.installation,
     inbox: bumped.inbox,
     agent: bumped.facade,
@@ -202,7 +202,7 @@ test("rejects a bound or unversioned delegate at admission", () => {
   const service = new CodingTaskService(value.registry, value.workspaces);
 
   expect(() =>
-    service.admitDelegated({
+    service.admitDelegated({ sourceForgetEpoch: 0,
       installation: value.installation,
       inbox: value.inbox,
       agent: value.facade,
@@ -211,7 +211,7 @@ test("rejects a bound or unversioned delegate at admission", () => {
     })
   ).toThrow(/session/);
   expect(() =>
-    service.admitDelegated({
+    service.admitDelegated({ sourceForgetEpoch: 0,
       installation: value.installation,
       inbox: value.inbox,
       agent: value.facade,
@@ -229,7 +229,7 @@ test("refuses a delegated admission whose time, installation, or capability does
     agent?: AgentDefinition;
     admittedAt?: number;
   }) => () =>
-    service.admitDelegated({
+    service.admitDelegated({ sourceForgetEpoch: 0,
       installation: overrides.installation ?? value.installation,
       inbox: value.inbox,
       agent: overrides.agent ?? value.facade,
@@ -400,7 +400,7 @@ async function runDelegatedTurn(input: {
 test("runs a delegated task end to end through the scheduler", async () => {
   const value = fixture("qca-group-c");
   const service = new CodingTaskService(value.registry, value.workspaces);
-  const record = service.admitDelegated({
+  const record = service.admitDelegated({ sourceForgetEpoch: 0,
     installation: value.installation,
     inbox: value.inbox,
     agent: value.facade,
@@ -420,7 +420,7 @@ test("runs a delegated task end to end through the scheduler", async () => {
 test("signs both completion families with the delegate", async () => {
   const value = fixture("qca-group-attribution");
   const service = new CodingTaskService(value.registry, value.workspaces);
-  const record = service.admitDelegated({
+  const record = service.admitDelegated({ sourceForgetEpoch: 0,
     installation: value.installation,
     inbox: value.inbox,
     agent: value.facade,
@@ -463,7 +463,7 @@ test("signs both completion families with the delegate", async () => {
 test("does not claim the delegate replied when the delegated turn fails", async () => {
   const value = fixture("qca-group-failed");
   const service = new CodingTaskService(value.registry, value.workspaces);
-  const record = service.admitDelegated({
+  const record = service.admitDelegated({ sourceForgetEpoch: 0,
     installation: value.installation,
     inbox: value.inbox,
     agent: value.facade,
@@ -504,7 +504,7 @@ test("does not claim the delegate replied when the delegated turn fails", async 
 test("does not claim the delegate replied when it completed without answering", async () => {
   const value = fixture("qca-group-empty-answer");
   const service = new CodingTaskService(value.registry, value.workspaces);
-  const record = service.admitDelegated({
+  const record = service.admitDelegated({ sourceForgetEpoch: 0,
     installation: value.installation,
     inbox: value.inbox,
     agent: value.facade,
@@ -550,7 +550,7 @@ test("does not claim the delegate replied when it completed without answering", 
 test("puts the remote answer, not the request, in the legacy completion body", async () => {
   const value = fixture("qca-group-answer-body");
   const service = new CodingTaskService(value.registry, value.workspaces);
-  const record = service.admitDelegated({
+  const record = service.admitDelegated({ sourceForgetEpoch: 0,
     installation: value.installation,
     inbox: value.inbox,
     agent: value.facade,
@@ -594,7 +594,7 @@ test("puts the remote answer, not the request, in the legacy completion body", a
 test("appends the delegate to the card footer", async () => {
   const value = fixture("qca-group-card");
   const service = new CodingTaskService(value.registry, value.workspaces);
-  const record = service.admitDelegated({
+  const record = service.admitDelegated({ sourceForgetEpoch: 0,
     installation: value.installation,
     inbox: value.inbox,
     agent: value.facade,
@@ -615,7 +615,7 @@ test("appends the delegate to the card footer", async () => {
 test("does not sign the card footer when the delegate completed without answering", async () => {
   const value = fixture("qca-card-silent-idle");
   const service = new CodingTaskService(value.registry, value.workspaces);
-  const record = service.admitDelegated({
+  const record = service.admitDelegated({ sourceForgetEpoch: 0,
     installation: value.installation,
     inbox: value.inbox,
     agent: value.facade,
@@ -647,7 +647,7 @@ test("does not sign the card footer when the delegate completed without answerin
 test("retains the delegated result between two facade contexts", async () => {
   const value = fixture("qca-group-chain");
   const service = new CodingTaskService(value.registry, value.workspaces);
-  const record = service.admitDelegated({
+  const record = service.admitDelegated({ sourceForgetEpoch: 0,
     installation: value.installation,
     inbox: value.inbox,
     agent: value.facade,

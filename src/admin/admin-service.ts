@@ -52,6 +52,13 @@ import {
   WORKBENCH_ROBOT_CODE,
 } from "../channels/workbench/model.ts";
 import { DynamicKnowledgeService } from "../knowledge/dynamic-service.ts";
+import type { MemoryActor, MemoryStatus, MemoryTier } from "../knowledge/memory-lifecycle.ts";
+import { drainMemoryOutbox } from "../knowledge/memory-outbox.ts";
+import { MemoryDigestService } from "../knowledge/memory-digest.ts";
+import type { MemoryActionKind, MemoryActionStatus } from "../knowledge/memory-actions.ts";
+import type { MemoryPromptMode } from "../storage/registry.ts";
+
+const OPERATOR_CLI: MemoryActor = { actorId: null, role: "operator", via: "cli" };
 import { KnowledgeImportService } from "../knowledge/import-service.ts";
 import {
   KnowLoomBridge,
@@ -1263,6 +1270,12 @@ export class AdminService {
     };
   }
 
+  rebuildDreamJournal(installationId: string) {
+    const installation = this.installation(installationId);
+    this.#workspaces.open(installation).rebuildDreamJournal();
+    return this.dreamJournal(installationId);
+  }
+
   dreamJournal(installationId: string, limit = 30) {
     const installation = this.installation(installationId);
     const store = this.#workspaces.open(installation);
@@ -1323,6 +1336,8 @@ export class AdminService {
     expectedRevision: number;
     title: string;
     content: string;
+    /** Operator surface that issued the call (audit and confirmed_via). */
+    via?: "cli" | "console";
   }) {
     const installation = this.#activeInstallation(input.installationId);
     const store = this.#workspaces.open(installation);
@@ -1333,6 +1348,7 @@ export class AdminService {
         input.title,
         input.content,
         Date.now(),
+        { actorId: null, role: "operator", via: input.via ?? "console" },
       ),
       () =>
         store.getDynamicCandidate(input.candidateId)?.revision ??
@@ -1344,6 +1360,10 @@ export class AdminService {
     installationId: string;
     candidateId: string;
     expectedRevision: number;
+    /** Operator surface that issued the call (audit and confirmed_via). */
+    via?: "cli" | "console";
+    /** M3: the operator chooses profile or retrieval; the matrix supplies the default. */
+    use?: "profile" | "retrieval";
   }) {
     const installation = this.#activeInstallation(input.installationId);
     const store = this.#workspaces.open(installation);
@@ -1352,6 +1372,8 @@ export class AdminService {
         input.candidateId,
         input.expectedRevision,
         Date.now(),
+        { actorId: null, role: "operator", via: input.via ?? "console" },
+        input.use,
       ),
       () =>
         store.getDynamicCandidate(input.candidateId)?.revision ??
@@ -1363,6 +1385,8 @@ export class AdminService {
     installationId: string;
     candidateId: string;
     expectedRevision: number;
+    /** Operator surface that issued the call (audit and confirmed_via). */
+    via?: "cli" | "console";
   }) {
     const installation = this.#activeInstallation(input.installationId);
     const store = this.#workspaces.open(installation);
@@ -1371,11 +1395,179 @@ export class AdminService {
         input.candidateId,
         input.expectedRevision,
         Date.now(),
+        { actorId: null, role: "operator", via: input.via ?? "console" },
       ),
       () =>
         store.getDynamicCandidate(input.candidateId)?.revision ??
         notFound("Dynamic candidate"),
     );
+  }
+
+  /**
+   * Group memory M2-e operator lifecycle. Every call goes through the
+   * installation's MemoryLifecycleService with the operator actor; retained
+   * (paused or unbound) installations are included because forgetting must
+   * reach every workspace that still holds data.
+   */
+  #memory(installationId: string) {
+    const installation = this.installation(installationId);
+    const store = this.#workspaces.open(installation);
+    return { store, memory: store.memory() };
+  }
+
+  listMemoryEntries(input: { installationId: string; status?: MemoryStatus; origin?: string; tier?: MemoryTier }) {
+    return this.#memory(input.installationId).memory.list({
+      ...(input.status === undefined ? {} : { status: input.status }),
+      ...(input.origin === undefined ? {} : { origin: input.origin }),
+      ...(input.tier === undefined ? {} : { tier: input.tier }),
+    });
+  }
+
+  retireMemoryEntry(input: { installationId: string; candidateId: string }) {
+    return this.#memory(input.installationId).memory.retire(input.candidateId, OPERATOR_CLI);
+  }
+
+  /** M3: promote an active observation or legacy_auto row to confirmed. */
+  promoteMemoryEntry(input: { installationId: string; candidateId: string; use?: "profile" | "retrieval" }) {
+    return this.#memory(input.installationId).memory.promote(input.candidateId, OPERATOR_CLI, input.use);
+  }
+
+  // ---- group memory stewards (M3) ----
+
+  listMemoryStewards(installationId: string) {
+    this.installation(installationId);
+    return this.#registry.listMemoryStewards(installationId);
+  }
+
+  addMemorySteward(input: { installationId: string; actorId: string; via?: "cli" | "console" }) {
+    this.installation(input.installationId);
+    return this.#registry.addMemorySteward({ installationId: input.installationId, actorId: input.actorId,
+      addedBy: `operator:${input.via ?? "cli"}` });
+  }
+
+  removeMemorySteward(input: { installationId: string; actorId: string; via?: "cli" | "console" }) {
+    this.installation(input.installationId);
+    return { removed: this.#registry.removeMemorySteward({ installationId: input.installationId, actorId: input.actorId,
+      removedBy: `operator:${input.via ?? "cli"}` }) };
+  }
+
+  // ---- group memory M5: prompts, operation proposals, digests ----
+
+  memoryPrompts(installationId: string) {
+    this.installation(installationId);
+    return { installationId, memoryPrompts: this.#registry.memoryPrompts(installationId) };
+  }
+
+  /** Operator only; `digest` is enabled per installation by hand ("已定默认" 2). */
+  setMemoryPrompts(input: { installationId: string; mode: MemoryPromptMode; via?: "cli" | "console" }) {
+    this.installation(input.installationId);
+    return { installationId: input.installationId,
+      memoryPrompts: this.#registry.setMemoryPrompts({ installationId: input.installationId, mode: input.mode, changedBy: `operator:${input.via ?? "cli"}` }) };
+  }
+
+  listMemoryActions(input: { installationId: string; status?: MemoryActionStatus }) {
+    return this.#memory(input.installationId).store.memoryActions().list(input.status);
+  }
+
+  proposeMemoryAction(input: { installationId: string; action: MemoryActionKind; candidateIds: string[]; proposerActorId?: string | null }) {
+    return this.#memory(input.installationId).store.memoryActions().propose({ action: input.action, candidateIds: input.candidateIds,
+      proposerActorId: input.proposerActorId ?? null, source: "member" }).action;
+  }
+
+  confirmMemoryAction(input: { installationId: string; actionId: string }) {
+    return this.#memory(input.installationId).store.memoryActions().confirm(input.actionId, OPERATOR_CLI);
+  }
+
+  rejectMemoryAction(input: { installationId: string; actionId: string }) {
+    return this.#memory(input.installationId).store.memoryActions().reject(input.actionId, OPERATOR_CLI);
+  }
+
+  memoryDigests(installationId: string) {
+    return this.#memory(installationId).store.memoryDigests().list();
+  }
+
+  /** Manual trigger: the same (installation, day) row and command as the scheduler's tick. */
+  runMemoryDigest(installationId: string, now = Date.now()) {
+    const installation = this.installation(installationId);
+    if (this.#registry.memoryPrompts(installationId) !== "digest") throw new Error("memory digest requires memoryPrompts=digest");
+    const row = new MemoryDigestService(this.#registry, this.#workspaces).planFor(installation, now);
+    if (row === null) throw new Error("memory digest needs an active, enabled installation");
+    return row;
+  }
+
+  retireMemoryEntries(input: { installationId: string; tier?: MemoryTier; origin?: string }) {
+    if (input.tier === undefined && input.origin === undefined) throw new Error("bulk retire requires --tier or --origin");
+    const retired = this.#memory(input.installationId).memory.retireWhere({
+      ...(input.tier === undefined ? {} : { tier: input.tier }),
+      ...(input.origin === undefined ? {} : { origin: input.origin }),
+    }, OPERATOR_CLI);
+    return { retired };
+  }
+
+  supersedeMemoryEntry(input: { installationId: string; candidateId: string; title: string; content: string; restore?: boolean }) {
+    return this.#memory(input.installationId).memory.supersede(input.candidateId, {
+      title: input.title, content: input.content, ...(input.restore === true ? { restore: true } : {}),
+    }, OPERATOR_CLI);
+  }
+
+  editActiveMemoryEntry(input: { installationId: string; candidateId: string; expectedRevision: number; title: string; content: string }) {
+    const { memory } = this.#memory(input.installationId);
+    return revisionChecked(
+      () => memory.editActive(input.candidateId, input.expectedRevision, input.title, input.content, OPERATOR_CLI),
+      () => memory.get(input.candidateId)?.revision ?? notFound("Dynamic candidate"),
+    );
+  }
+
+  restoreMemoryEntry(input: { installationId: string; candidateId: string }) {
+    return this.#memory(input.installationId).memory.restore(input.candidateId, OPERATOR_CLI);
+  }
+
+  forgetMemoryEntry(input: { installationId: string; candidateId: string; cascade?: boolean }) {
+    const { store, memory } = this.#memory(input.installationId);
+    const result = memory.forget(input.candidateId, OPERATOR_CLI, {
+      cascade: input.cascade === true,
+      rebuildJournal: () => store.rebuildDreamJournal(),
+    });
+    // Mode A: best-effort immediate registry redaction; maintenance retries.
+    return { ...result, outbox: drainMemoryOutbox(store, this.#registry, Date.now()) };
+  }
+
+  cascadeForget(input: { installationId: string; forgetId: string }) {
+    const { store, memory } = this.#memory(input.installationId);
+    const result = memory.cascadeFrom(input.forgetId, OPERATOR_CLI, { rebuildJournal: () => store.rebuildDreamJournal() });
+    return { ...result, outbox: drainMemoryOutbox(store, this.#registry, Date.now()) };
+  }
+
+  forgetMemorySubject(input: { installationId: string; subjectActorId: string }) {
+    const { store, memory } = this.#memory(input.installationId);
+    const result = memory.forgetSubject(input.subjectActorId, OPERATOR_CLI);
+    return { ...result, outbox: drainMemoryOutbox(store, this.#registry, Date.now()) };
+  }
+
+  /** C11 reports list IDs, titles and states only; forgotten titles are empty. */
+  memoryForgetReports(input: { installationId: string; forgetId?: string }) {
+    const { memory } = this.#memory(input.installationId);
+    const reports = input.forgetId === undefined
+      ? memory.forgetReports()
+      : [memory.forgetReport(input.forgetId) ?? notFound("Forget report")];
+    return reports.map((report) => ({
+      ...report,
+      related: report.related.map((item) => {
+        const entry = memory.get(item.candidate_id);
+        return {
+          candidateId: item.candidate_id,
+          reportedRevision: item.revision,
+          title: entry?.title ?? "",
+          status: entry?.status ?? "missing",
+          currentRevision: entry?.revision ?? null,
+        };
+      }),
+    }));
+  }
+
+  setMemberSetting(input: { installationId: string; actorId: string; replyLanguage: "zh" | "en" }) {
+    this.#memory(input.installationId).memory.setMemberSetting(input.actorId, "reply_language", input.replyLanguage, OPERATOR_CLI);
+    return { actorId: input.actorId, replyLanguage: input.replyLanguage };
   }
 
   listTasks(input: {

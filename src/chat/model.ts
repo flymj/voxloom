@@ -1,4 +1,5 @@
 import type { AccountUser } from "../accounts/store.ts";
+import type { PushIntentEnvelope } from "./push-intent.ts";
 
 /** Registry v41 distinguishes owner-only, registered, and anonymous chat access. */
 export const CHAT_ACCESS_SCHEMA_VERSION = 41;
@@ -71,6 +72,8 @@ export interface ChatRun extends AgentRef {
   initiatorUserId?: string;
   roomKind?: ChatRoom["kind"];
   context?: ChatRoomContext;
+  /** A push-intent envelope the platform verified at ingest (design 2026-09-28). */
+  pushIntent?: PushIntentEnvelope;
 }
 export interface WorkerChatOutput {
   messageKey: string;
@@ -78,9 +81,25 @@ export interface WorkerChatOutput {
   state: MessageState;
   streamId: string;
   streamSeq: number;
+  /**
+   * `host_notice`: host text for the run's initiator only (for example a
+   * robot push status line). The platform keeps it out of room messages and
+   * snapshots and shows it only to the initiating client.
+   */
+  kind?: "host_notice";
+}
+export interface ChatHostNotice {
+  id: string;
+  roomId: string;
+  runId: string;
+  /** The message whose run produced the notice (the push-intent turn). */
+  triggerMessageId: string;
+  body: string;
+  createdAt: number;
 }
 export type ChatEvent =
   | { type: "room"; roomId: string }
+  | { type: "host_notice"; roomId: string; notice: ChatHostNotice }
   | { type: "room_removed"; roomId: string }
   | { type: "message"; roomId: string; message: ChatMessage; author: ChatActor }
   | {

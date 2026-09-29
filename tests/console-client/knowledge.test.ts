@@ -55,7 +55,7 @@ test("real HTTP nonempty Registry installations support knowledge editing confir
       const conversationId = "fixture-" + state;
       registry!.discover({ provider: "dingtalk", connectionId: "knowledge-fixture-channel", conversationId, conversationKind: "group", displayName: conversationId, seenAt: 1 });
       const installation = admin.bindInstallation({ connectionId: "knowledge-fixture-channel", conversationId, agentId: localAgent.agentId, agentRevisionPolicy: "follow_latest", pinnedAgentRevision: null, codingWorkspaceId: null, expectedRevision: null });
-      new DynamicKnowledgeService(workspaces!.open(installation)).propose({ sourceRuntimeRunId: "fixture-run-" + state, question: "HTTP candidate", answer: "Original fixture body", createdAt: 1 });
+      new DynamicKnowledgeService(workspaces!.open(installation)).propose({ sourceForgetEpoch: 0, sourceRuntimeRunId: "fixture-run-" + state, question: "HTTP candidate", answer: "Original fixture body", createdAt: Date.now() });
       return state === "active" ? installation : admin.setInstallationState(installation.installationId, state === "paused" ? "pause" : "unbind", installation.revision);
     });
     workspaces.close(); workspaces = null; registry.close(); registry = null;

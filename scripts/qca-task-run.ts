@@ -109,11 +109,16 @@ try {
     receivedAt: Date.now(),
   });
 
+  // L8: this probe has no intake step; its input is frozen right here, when
+  // the request above was accepted, so the admission carries that epoch
+  // (never an epoch read after the task produced output).
+  const inputForgetEpoch = workspaces.open(installation).memory().forgetEpoch();
   const service = new CodingTaskService(registry, workspaces);
   const record = service.admitDelegated({
     installation,
     inbox: registry.getInbox(accepted.inboxId)!,
     agent: facade,
+    sourceForgetEpoch: inputForgetEpoch,
     delegate: {
       agentId: facade.agentId,
       displayName: remoteAgent.name,

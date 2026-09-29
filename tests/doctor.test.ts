@@ -148,7 +148,7 @@ test("doctor rebuilds intake routing health and safe telemetry from events", () 
       null,
     );
     const store = workspaces.open(installation);
-    new IntakeDecisionCommandService(store, { now: () => 10 }).recordSuccess({
+    new IntakeDecisionCommandService(store, { now: () => 10 }).recordSuccess({ sourceForgetEpoch: 0,
       inboxId: "intake-inbox",
       correlationId: "intake-inbox",
       agentId: agent.agentId,
@@ -884,7 +884,7 @@ test("coding task diagnostics report schema and stranded ids without task conten
     const result = inspectCodingTaskDiagnostics(value.paths, value.registry);
     expect(result.diagnostics).toMatchObject({
       registrySchemaVersion: REGISTRY_SCHEMA_VERSION,
-      workspaceSchemaVersions: [18],
+      workspaceSchemaVersions: [24], // current workspace version (Codex fix D1)
       schedulesWithoutTasks: { count: 1, ids: ["orphan-global-task"] },
       tasksWithoutSchedules: {
         count: 1,

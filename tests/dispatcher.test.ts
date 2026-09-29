@@ -695,7 +695,7 @@ test("foreground replay never executes a task owned by another worker", async ()
   const task = new CodingTaskService(
     fixture.registry,
     fixture.workspaceManager,
-  ).admitForIntake({
+  ).admitForIntake({ sourceForgetEpoch: 0,
     installation,
     inbox: fixture.registry.getInbox(inboxId)!,
     agent: fixture.registry.getAgent(installation.agentId)!,
@@ -745,7 +745,7 @@ test("expired foreground replay acknowledges background recovery before executio
   const task = new CodingTaskService(
     fixture.registry,
     fixture.workspaceManager,
-  ).admitForIntake({
+  ).admitForIntake({ sourceForgetEpoch: 0,
     installation,
     inbox: fixture.registry.getInbox(inboxId)!,
     agent: fixture.registry.getAgent(installation.agentId)!,
@@ -1409,7 +1409,7 @@ test("capability routing lets a dual-capability Agent follow Runtime preview", a
     occurredAt: 10,
     recordedAt: 10,
   });
-  store.retainAssistantMessage({
+  store.retainAssistantMessage({ sourceForgetEpoch: 0,
     runtimeRunId: "prior-run",
     actorId: installation.agentId,
     actorDisplayName: "Teammate",
@@ -2742,7 +2742,7 @@ test("an unmentioned confirmation activates the newest pending candidate", async
   const fixture = makeDispatchFixture();
   const installation = fixture.bind("group-a", "Agent", "Instruction");
   const workspace = fixture.workspaceManager.open(installation);
-  const pending = new DynamicKnowledgeService(workspace).proposeExtracted({
+  const pending = new DynamicKnowledgeService(workspace).proposeExtracted({ sourceForgetEpoch: 0,
     sourceRuntimeRunId: "observer:pending",
     kind: "decision",
     title: "统一灰度发布",

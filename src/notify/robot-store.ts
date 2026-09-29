@@ -47,12 +47,16 @@ export interface AgentRobotBinding {
   updatedAt: number;
 }
 
-export interface RobotPushGrant extends HostRunGrant {
+export interface RobotPushGrant extends Omit<HostRunGrant, "capabilities" | "robotPush"> {
   clientRequestId: string;
   agentId: string;
   agentRevision: number;
   ownerSurface: boolean;
   createdAt: number;
+  /** `chat_push_intent`: minted from a verified Chat push-intent envelope. */
+  origin: "channel" | "chat_push_intent";
+  /** When set, a send to any other robot is refused (destination_mismatch). */
+  destinationRobotId: string | null;
 }
 
 interface RobotRow {
@@ -69,6 +73,7 @@ interface GrantRow {
   client_request_id: string; agent_id: string; agent_revision: number; source_kind: HostRunGrant["source"];
   source_id: string; installation_id: string; sender_id: string; sender_display_name: string;
   request_text: string; owner_surface: number; created_at: number;
+  origin: RobotPushGrant["origin"]; confirm_always: number; destination_robot_id: string | null;
 }
 
 function robotFromRow(row: RobotRow): NotifyRobot {
@@ -434,18 +439,27 @@ export class NotifyRobotStore {
 
   // ── run grants ──────────────────────────────────────────────────────────
   /** Persisted before submit; the broker resolves tool calls by client_request_id. */
-  recordGrant(grant: Omit<RobotPushGrant, "createdAt"> & { createdAt?: number }): RobotPushGrant {
+  recordGrant(grant: Omit<RobotPushGrant, "createdAt" | "origin" | "destinationRobotId"> & {
+    createdAt?: number;
+    origin?: RobotPushGrant["origin"];
+    destinationRobotId?: string | null;
+  }): RobotPushGrant {
     const createdAt = grant.createdAt ?? Date.now();
     const requestText = grant.requestText.slice(0, 8_000);
     this.db.query(
       `INSERT INTO robot_push_grants(client_request_id,agent_id,agent_revision,source_kind,source_id,
-         installation_id,sender_id,sender_display_name,request_text,owner_surface,created_at)
-       VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(client_request_id) DO NOTHING`,
+         installation_id,sender_id,sender_display_name,request_text,owner_surface,created_at,
+         origin,confirm_always,destination_robot_id)
+       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(client_request_id) DO NOTHING`,
     ).run(grant.clientRequestId, grant.agentId, grant.agentRevision, grant.source, grant.sourceId,
       grant.installationId, grant.senderId, grant.senderDisplayName.slice(0, 500), requestText,
-      grant.ownerSurface ? 1 : 0, createdAt);
+      grant.ownerSurface ? 1 : 0, createdAt, grant.origin ?? "channel", 0,
+      grant.destinationRobotId ?? null);
     const stored = this.getGrant(grant.clientRequestId)!;
-    if (stored.agentId !== grant.agentId || stored.installationId !== grant.installationId || stored.senderId !== grant.senderId) {
+    // A replayed submission may never loosen the recorded policy.
+    if (stored.agentId !== grant.agentId || stored.installationId !== grant.installationId || stored.senderId !== grant.senderId ||
+      stored.origin !== (grant.origin ?? "channel") ||
+      stored.destinationRobotId !== (grant.destinationRobotId ?? null)) {
       throw new Error("robot push grant conflicts with an existing run identity");
     }
     return stored;
@@ -474,6 +488,8 @@ export class NotifyRobotStore {
       requestText: row.request_text,
       ownerSurface: row.owner_surface === 1,
       createdAt: Number(row.created_at),
+      origin: row.origin ?? "channel",
+      destinationRobotId: row.destination_robot_id ?? null,
     };
   }
 

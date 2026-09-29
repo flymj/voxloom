@@ -121,6 +121,9 @@ export const agentCreateObjectSchema = z
     pzoneAccess: pzoneAccessSchema.default("off"),
     instructions: z.string().trim().min(1).max(64_000).default(BUILTIN_AGENT_INSTRUCTIONS),
     modelId: z.string().trim().min(1).max(200),
+    // Group memory M5 cost control: observer and Dream prefer this model and
+    // fall back to modelId when it is null. Carried by agent_revisions.
+    memoryModelId: z.string().trim().min(1).max(200).nullable().default(null),
     thinkingEffort: thinkingEffortSchema.nullable().default(null),
     capabilityPacks: agentCapabilitiesSchema,
     codingExecutionMode: codingExecutionModeSchema.default("background"),
@@ -253,6 +256,18 @@ export const channelEventSchema = z
     receivedAt: z.number().int().nonnegative(),
     // Workbench peer handoff only. DingTalk/Feishu events omit this.
     replyToConversationId: z.string().min(1).max(512).optional(),
+    // Chat only: a push-intent envelope the platform verified at ingest
+    // (design 2026-09-28-aerie-robot-push-via-chat). Set by ChatAdapter alone;
+    // every other adapter omits it.
+    pushIntent: z.object({
+      schema: z.literal("voxloom.push_intent.v3"),
+      requestedBy: z.string().min(1).max(264),
+      sourceText: z.string().min(2).max(2_000),
+      sourceKind: z.enum(["typed", "ui_action"]),
+      destinationRobotId: z.string().min(1).max(128).nullable(),
+      client: z.object({ name: z.string().min(1).max(64), version: z.string().max(64), deviceLabel: z.string().max(120) }).strict(),
+      verifiedBy: z.literal("chat_ingest"),
+    }).strict().optional(),
   })
   .strict();
 
@@ -396,6 +411,7 @@ export interface InstallationRepositoryBinding {
 }
 
 export interface ConversationInstallation {
+  bindingEpoch: number;
   installationId: string;
   workspaceId: string;
   provider: Provider;
@@ -494,6 +510,12 @@ export interface RunReceipt {
 export interface OutboundMessage {
   text: string;
   format: "text" | "markdown";
+  /**
+   * `requester_notice`: host text for the requester only (a robot push
+   * confirmation prompt). Chat keeps it out of the room transcript; other
+   * channels have no such audience and are never given one.
+   */
+  audience?: "requester_notice";
 }
 
 export function externalConversationKey(

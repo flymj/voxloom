@@ -10,7 +10,7 @@ import { AnnouncementScheduler } from "../src/announcements/scheduler.ts";
 import { ChannelSendError, type MessageTarget } from "../src/channels/contracts.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import type { OutboundMessage } from "../src/domain.ts";
-import { RobotPushBroker, RobotPushRefusal, resolveBoundRobot, robotPushIntentAnchor } from "../src/notify/robot-push-broker.ts";
+import { RobotPushBroker, RobotPushRefusal, resolveBoundRobot, robotPushInstruction, robotPushIntentAnchor } from "../src/notify/robot-push-broker.ts";
 import { handleRobotPushCommand, parseRobotPushCommand } from "../src/notify/robot-push-commands.ts";
 import { createRobotPushProvider } from "../src/notify/robot-push-provider.ts";
 import { RobotDeliverySink, type RobotDeliveryOutcome } from "../src/notify/robot-sink.ts";
@@ -92,7 +92,7 @@ describe("robot_push broker", () => {
   test("refuses runs without a persisted grant or with another subject", () => {
     const f = fixture();
     expect(() => f.broker.list({ ...f.context(), client_request_id: "voxloom:other" })).toThrow(RobotPushRefusal);
-    expect(() => f.broker.send({ ...f.context(), subject_id: "another-agent" }, message)).toThrow(/not allowed/);
+    expect(() => f.broker.send({ ...f.context(), subject_id: "another-agent" }, message)).toThrow(/授权属于另一个 Agent/);
   });
 
   test("lists bound robots with quota and never exposes credentials", () => {
@@ -158,11 +158,11 @@ describe("robot_push broker", () => {
 
   test("refuses unknown, suspended, invalid-link and over-quota pushes", () => {
     const f = fixture();
-    expect(() => f.broker.send(f.context("a"), { ...message, robot: "财务群" })).toThrow(/No bound robot/);
+    expect(() => f.broker.send(f.context("a"), { ...message, robot: "财务群" })).toThrow(/没有名为或 ID 为 "财务群"/);
     expect(() => f.broker.send(f.context("b"), { ...message, links: [{ title: "内网", url: "http://10.0.0.1/x" }] })).toThrow(RobotPushRefusal);
     f.registry.notifyRobots().updateBinding(f.binding.bindingId, f.binding.revision, { requesterHourlyQuota: 1 }, f.now());
     f.broker.send(f.context("c"), message);
-    expect(() => f.broker.send(f.context("d"), message)).toThrow(/hourly/);
+    expect(() => f.broker.send(f.context("d"), message)).toThrow(/每人每小时 1 次/);
     f.registry.notifyRobots().suspendRobot(f.robot.robotId, "errcode 300001", f.now());
     try {
       f.broker.send(f.context("e"), message);
@@ -213,7 +213,7 @@ describe("Plan→Build successors keep the requester's grant", () => {
     }
     // An origin never widens identity: another Agent's run is refused.
     expect(() => f.broker.send({ ...f.context("x"), subject_id: "agent-b", client_request_id: "transition:t-2", origin_client_request_id: "voxloom:c1" }, message))
-      .toThrow(/not allowed/);
+      .toThrow(/授权属于另一个 Agent/);
   });
 });
 
@@ -332,6 +332,129 @@ describe("robot_push host capability provider", () => {
       expect(error).toBeInstanceOf(inProcess.HostCapabilityError);
       expect((error as { code: string }).code).toBe("robot_not_bound");
     }
+  });
+});
+
+describe("robot_push refusals are explicit (code + gate + next step)", () => {
+  function refusal(run: () => unknown): RobotPushRefusal {
+    try { run(); } catch (error) { if (error instanceof RobotPushRefusal) return error; throw error; }
+    throw new Error("expected a refusal");
+  }
+  /** Every refusal: stable English code, names it, explains the gate, and is not a bare one-liner. */
+  function explicit(error: RobotPushRefusal, code: string, gate: RegExp, next?: RegExp) {
+    expect(error.code).toBe(code);
+    expect(error.message).toContain(`robot_push 已拒绝（${code}）`);
+    expect(error.message).toMatch(gate);
+    if (next !== undefined) expect(error.message).toMatch(next);
+    expect(error.message).toContain("下一步：");
+    expect(error.message.length).toBeGreaterThan(40);
+    expect(error.message.length).toBeLessThan(1_000); // the Runtime's model-facing cap
+    expect(error.message).not.toMatch(/not allowed to push|no longer current|not available for robot/u);
+  }
+
+  test("run_not_eligible: no grant (unrecorded or pruned) vs another subject's grant", () => {
+    const f = fixture();
+    explicit(refusal(() => f.broker.list({ ...f.context(), client_request_id: "voxloom:other" })), "run_not_eligible",
+      /没有推送授权记录/u, /推送到群|点名机器人/u);
+    f.registry.notifyRobots().pruneGrants(Number.MAX_SAFE_INTEGER);
+    explicit(refusal(() => f.broker.send(f.context(), message)), "run_not_eligible", /14 天也会被清理/u);
+    const g = fixture();
+    explicit(refusal(() => g.broker.send({ ...g.context(), subject_id: "another-agent" }, message)), "run_not_eligible",
+      /授权属于另一个 Agent/u, /不要重试/u);
+  });
+
+  test("stale_binding: the originating conversation was unbound or rebound", () => {
+    const f = fixture();
+    f.registry.unbindInstallation(f.installation.installationId, f.registry.getInstallation(f.installation.installationId)!.revision);
+    explicit(refusal(() => f.broker.send(f.context(), message)), "stale_binding", /会话绑定已经变化/u, /当前绑定的会话里重新发起/u);
+  });
+
+  test("agent_unavailable: disabled Agent", () => {
+    const f = fixture();
+    f.registry.setAgentEnabled(f.agent.agentId, false, f.registry.getAgent(f.agent.agentId)!.revision);
+    explicit(refusal(() => f.broker.list(f.context())), "agent_unavailable", /已被停用/u, /启用该 Agent/u);
+  });
+
+  test("robot_not_bound: unknown name lists what is available; a disabled binding or robot says so; none bound says bind", () => {
+    const f = fixture();
+    explicit(refusal(() => f.broker.send(f.context("a"), { ...message, robot: "财务群" })), "robot_not_bound",
+      new RegExp(`当前可用：运维群（${f.robot.robotId}）`, "u"), /robot_id/u);
+    const binding = f.registry.notifyRobots().listBindings({ agentId: f.agent.agentId })[0]!;
+    f.registry.notifyRobots().updateBinding(binding.bindingId, binding.revision, { enabled: false }, f.now());
+    explicit(refusal(() => f.broker.send(f.context("b"), message)), "robot_not_bound", /到「运维群」的绑定已被停用/u, /robot policy --enable/u);
+    explicit(refusal(() => f.broker.send(f.context("c"), { ...message, robot: "财务群" })), "robot_not_bound",
+      /没有可用的群机器人/u, /voxloom robot bind/u);
+  });
+
+  test("robot_ambiguous: names every candidate with its id", () => {
+    const f = fixture();
+    const finance = f.addRobot("财务群", ["finance"]);
+    f.legacyAliases(f.robot.robotId, ["ops", "finance"]);
+    const error = refusal(() => f.broker.send(f.context("amb"), { ...message, robot: "finance" }));
+    explicit(error, "robot_ambiguous", /同时匹配多个/u, /robot_push\.list 返回的 robot_id/u);
+    expect(error.message).toContain(finance.robotId);
+    expect(error.message).toContain(f.robot.robotId);
+  });
+
+  test("robot_suspended: says the credential was rejected and names the rotate command", () => {
+    const f = fixture();
+    f.registry.notifyRobots().suspendRobot(f.robot.robotId, "errcode 300001", f.now());
+    explicit(refusal(() => f.broker.send(f.context(), message)), "robot_suspended", /钉钉拒绝了它的 webhook 凭据/u,
+      new RegExp(`voxloom robot rotate --robot ${f.robot.robotId}`, "u"));
+    // The raw DingTalk error never reaches the model.
+    expect(refusal(() => f.broker.send(f.context("again"), message)).message).not.toContain("300001");
+    // list shows why it is unavailable.
+    expect(f.broker.list(f.context()).robots).toEqual([expect.objectContaining({ available: false, unavailable_reason: expect.stringContaining("rotate") })]);
+  });
+
+  test("requester_quota_exceeded and daily_cap_reached: name the limit and who can change it", () => {
+    const f = fixture();
+    f.registry.notifyRobots().updateBinding(f.binding.bindingId, f.binding.revision, { requesterHourlyQuota: 1 }, f.now());
+    f.broker.send(f.context("q1"), message);
+    explicit(refusal(() => f.broker.send(f.context("q2"), message)), "requester_quota_exceeded", /请求人「小王」.*每人每小时 1 次/u, /--hourly/u);
+    const g = fixture();
+    g.registry.notifyRobots().updateBinding(g.binding.bindingId, g.binding.revision, { dailyCap: 1 }, g.now());
+    g.broker.send(g.context("d1"), message);
+    explicit(refusal(() => g.broker.send(g.context("d2"), message)), "daily_cap_reached", /「运维群」的次数已达上限（1 次）/u, /--daily/u);
+  });
+
+  test("content policy: link, sensitive link, title and size refusals say what to fix", () => {
+    const f = fixture();
+    explicit(refusal(() => f.broker.send(f.context("l1"), { ...message, links: [{ title: "内网", url: "http://10.0.0.1/x" }] })),
+      "link_invalid", /没有通过公开群消息的检查/u, /公网 HTTPS/u);
+    const four = Array.from({ length: 4 }, (_, i) => ({ title: `b${i}`, url: `https://ci.example.com/${i}` }));
+    explicit(refusal(() => f.broker.send(f.context("l2"), { ...message, links: four })), "link_invalid", /给了 4 个按钮链接/u, /最多 3 个/u);
+    explicit(refusal(() => f.broker.send(f.context("l3"), { ...message, links: [{ title: "看", url: "https://ci.example.com/x?access_token=abcdef123456" }] })),
+      "link_sensitive", /没有通过公开群消息的检查/u, /令牌、密钥或本地路径/u);
+    explicit(refusal(() => f.broker.send(f.context("t1"), { ...message, links: [], text: "长".repeat(20_000) })),
+      "text_too_long", /没有通过公开群消息的检查/u, /精简正文/u);
+    explicit(refusal(() => f.broker.send(f.context("t2"), { ...message, title: "#" })),
+      "title_invalid", /没有通过公开群消息的检查/u, /1–120 个字/u);
+    explicit(refusal(() => f.broker.send(f.context("t3"), { ...message, links: [], text: "   " })),
+      "text_invalid", /没有通过公开群消息的检查/u, /写出要推送的正文/u);
+  });
+
+  test("the provider passes code and the explicit message through unchanged; the tool instruction explains refusals", async () => {
+    const f = fixture();
+    const provider = createRobotPushProvider(f.broker);
+    const context = {
+      ...f.context(), origin_client_request_id: "voxloom:c1", provider_id: provider.provider_id,
+      subject_revision: f.agent.revision, session_id: "s", signal: new AbortController().signal,
+    };
+    for (const [origin, code] of [["voxloom:none", "run_not_eligible"]] as const) {
+      try {
+        await provider.invoke({ ...context, client_request_id: origin, origin_client_request_id: origin }, "list", {});
+        throw new Error("expected refusal");
+      } catch (error) {
+        expect(error).toBeInstanceOf(inProcess.HostCapabilityError);
+        expect((error as { code: string }).code).toBe(code);
+        expect((error as Error).message).toContain(`robot_push 已拒绝（${code}）`);
+        expect((error as Error).message).toContain("下一步：");
+      }
+    }
+    const instruction = robotPushInstruction([{ displayName: "运维群", aliases: ["ops"] }]);
+    expect(instruction).toContain("调用被拒绝时");
+    expect(instruction).toContain("群记忆");
   });
 });
 

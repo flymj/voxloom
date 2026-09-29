@@ -1,4 +1,6 @@
 import { ChatAdapter, ensureChatConnection } from "./channels/chat/adapter.ts";
+import { drainMemoryOutbox } from "./knowledge/memory-outbox.ts";
+import { handleNegativeFeedback } from "./knowledge/memory-feedback.ts";
 import type { AcceptFeedback, ChannelHealth } from "./channels/contracts.ts";
 import { accessSync, constants, mkdirSync, realpathSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
@@ -108,19 +110,34 @@ function createAerieRuntime(
   });
 }
 
-function purgeEnabledWorkspaces(
+/**
+ * Startup and hourly maintenance (plan 2.10.2 M2-d). It covers every
+ * installation that keeps a workspace, including paused and unbound_retained
+ * ones: expired messages, expired unconfirmed memory entries (forgotten, text
+ * removed, no tombstone), journal summaries older than 30 days, and run
+ * lineage 30 days after the run's terminal time.
+ */
+export function maintainWorkspaces(
   registry: Registry,
   workspaces: WorkspaceManager,
   now: number,
 ): void {
   for (const installation of registry.listInstallations()) {
-    if (!installation.enabled) continue;
     try {
-      workspaces.open(installation).purgeExpiredMessages(now);
+      const store = workspaces.open(installation);
+      store.purgeExpiredMessages(now);
+      store.memory().expireUnconfirmed(now);
+      // Mode A retries for registry-side effects of earlier forgets.
+      drainMemoryOutbox(store, registry, now);
     } catch {
       // Workspace identity/path failures stay isolated. Doctor and explicit
       // workspace commands surface the affected installation.
     }
+  }
+  try {
+    registry.purgeRunLineage(now);
+  } catch {
+    // Retried by the next hourly pass.
   }
 }
 
@@ -208,7 +225,7 @@ export function createFeedbackAcceptance(
           message.retentionKey === `coding-result:${result.resultId}`
         );
         if (question !== undefined) {
-          new DynamicKnowledgeService(store).propose({
+          new DynamicKnowledgeService(store).proposeAutomatic({
             sourceRuntimeRunId:
               `feedback:${result.resultDigest}:${feedback.actorId}`,
             question: question.text,
@@ -218,8 +235,13 @@ export function createFeedbackAcceptance(
               question.messageId,
               ...(answerMessage === undefined ? [] : [answerMessage.messageId]),
             ],
+            // L7, coding delivery branch: the task's frozen epoch, independent
+            // of whether any chat message still exists.
+            sourceForgetEpoch: store.getCodingTaskSourceForgetEpoch(task.taskId),
+            questionMessageId: question.messageId,
+            proposerActorId: feedback.actorId,
             createdAt: recordedAt,
-          });
+          }, "feedback");
         }
       }
       return { inboxId: task.sourceInboxId, duplicate: recorded.replayed };
@@ -265,6 +287,13 @@ export function createFeedbackAcceptance(
         recordedAt,
       });
     }
+    if (feedback.sentiment === "negative") {
+      // M5 👎: a retire proposal for the entries this answer was submitted
+      // with. Idempotent by the feedback event ID, so a replayed callback
+      // (inserted=false) completes a proposal an interrupted first attempt
+      // did not finish, and never creates a second one.
+      handleNegativeFeedback({ registry, store, installation, inbox, feedback, now: recordedAt });
+    }
     if (recorded.inserted && feedback.sentiment === "positive") {
       const messages = store.listConversationMessages();
       const question = messages.find(
@@ -279,9 +308,10 @@ export function createFeedbackAcceptance(
           message.runtimeRunId === task?.parentRuntimeRunId ||
           message.runtimeRunId?.startsWith(`coding-context:${taskId}:`) === true)
       );
-      const answer = task?.publicProjection.summary.trim() || answerMessage?.text.trim() || "";
+      const projected = task?.publicProjection.summary.trim() ?? "";
+      const answer = projected || answerMessage?.text.trim() || "";
       if (question !== undefined && answer !== "") {
-        new DynamicKnowledgeService(store).propose({
+        new DynamicKnowledgeService(store).proposeAutomatic({
           sourceRuntimeRunId:
             `feedback:${feedback.responseId}:${feedback.actorId}`,
           question: question.text,
@@ -291,8 +321,15 @@ export function createFeedbackAcceptance(
             question.messageId,
             ...(answerMessage === undefined ? [] : [answerMessage.messageId]),
           ],
+          // L7: a projected task summary carries the task epoch; a chat answer
+          // carries its own message epoch. Unknown stays null.
+          sourceForgetEpoch: projected !== "" && task !== null
+            ? store.getCodingTaskSourceForgetEpoch(task.taskId)
+            : answerMessage === undefined ? null : store.memory().messageSourceEpoch(answerMessage.messageId) ?? null,
+          questionMessageId: question.messageId,
+          proposerActorId: feedback.actorId,
           createdAt: recordedAt,
-        });
+        }, "feedback");
       }
     }
     return { inboxId: inbox.inboxId, duplicate: !recorded.inserted };
@@ -505,6 +542,11 @@ export class AppHost {
         paths,
         sessionStore: registry,
         knowledgeScopes,
+        // M6: group_memory reads and writes the same workspace connections as the dispatcher.
+        // `knowloomConnection` is deliberately not passed: the coordinator above is
+        // built with the scoped connection resolver, and the account-wide endpoint
+        // is no longer handed to the Runtime host.
+        workspaces,
         knownSecrets,
         webAccess: () => ({
           url: webAccessServer!.url,
@@ -753,9 +795,9 @@ export class AppHost {
         readiness: readiness.channels,
       });
       channelSupervisor = supervisor;
-      purgeEnabledWorkspaces(registry, workspaces, Date.now());
+      maintainWorkspaces(registry, workspaces, Date.now());
       maintenanceTimer = setInterval(() => {
-        purgeEnabledWorkspaces(registry, workspaces, Date.now());
+        maintainWorkspaces(registry, workspaces, Date.now());
       }, WORKSPACE_MAINTENANCE_MS);
       maintenanceTimer.unref?.();
       await supervisor.reconcile();

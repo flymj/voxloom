@@ -1,5 +1,12 @@
+import { DreamLedger, ensureDreamLedgerSchema } from "./dream-ledger.ts";
+import { ensureMemorySchema } from "./memory-schema.ts";
+import { MemoryInjectionStore } from "../knowledge/memory-profile.ts";
+import { entryFromRow, MemoryLifecycleService, type MemoryEntry } from "../knowledge/memory-lifecycle.ts";
+import { enqueueMemoryCommand, MemoryOutboxWorker, type OutboxHandler, type OutboxRegistryPort, type OutboxSettler } from "../knowledge/memory-outbox.ts";
+import { MemoryDigestStore, memoryDigestSettler } from "../knowledge/memory-digest-store.ts";
+import { MemoryActionService } from "../knowledge/memory-actions.ts";
 import { Database } from "bun:sqlite";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   chmodSync,
   lstatSync,
@@ -48,7 +55,41 @@ import type { DomainEventEnvelope, EventProjector } from "../events/domain-event
 import { ensureIntakeProjectionSchema } from "../intake/intake-events.ts";
 import { ensureCodingTaskV2Schema } from "./coding-task-v2-schema.ts";
 
-export const WORKSPACE_SCHEMA_VERSION = 18;
+const CANDIDATE_CODE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+function randomCandidateShortCode(): string {
+  return Array.from(randomBytes(6), byte => CANDIDATE_CODE_ALPHABET[byte & 31]).join("");
+}
+
+function allocateCandidateShortCode(database: Database, generate: () => string): string {
+  for (let attempt = 0; attempt < 16; attempt++) {
+    const code = generate();
+    if (!/^[A-Z2-7]{6}$/u.test(code)) throw new Error("invalid candidate short code");
+    if (database.query("SELECT 1 FROM dynamic_candidates WHERE short_code=?").get(code) === null) return code;
+  }
+  throw new Error("candidate short code allocation failed after 16 attempts");
+}
+
+function ensureDynamicCandidateShortCodes(database: Database, generate: () => string): void {
+  const columns = database.query("PRAGMA table_info(dynamic_candidates)").all() as { name: string }[];
+  if (!columns.some(column => column.name === "short_code")) {
+    database.exec("ALTER TABLE dynamic_candidates ADD COLUMN short_code TEXT");
+  }
+  database.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_dynamic_candidate_short_code ON dynamic_candidates(short_code)");
+  const rows = database.query("SELECT candidate_id FROM dynamic_candidates WHERE short_code IS NULL ORDER BY created_at,candidate_id").all() as { candidate_id: string }[];
+  for (const row of rows) {
+    database.query("UPDATE dynamic_candidates SET short_code=? WHERE candidate_id=?")
+      .run(allocateCandidateShortCode(database, generate), row.candidate_id);
+  }
+}
+
+export const WORKSPACE_SCHEMA_VERSION = 24;
+/**
+ * M2-c/M2-d read filter for group memory: only active group rows that have
+ * not expired. Expiry is checked at read time, not by the hourly cleanup.
+ */
+const VISIBLE_DYNAMIC = (alias: string, nowParameter = "?") =>
+  `${alias}.status='active' AND ${alias}.scope='group' AND (${alias}.expires_at IS NULL OR ${alias}.expires_at>${nowParameter})`;
 export const MESSAGE_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
 const COUNTABLE_TABLES = new Set([
   "workspace_meta",
@@ -228,7 +269,7 @@ function retireLegacyPartialCodingTasks(database: Database): void {
       updated_at INTEGER NOT NULL,
       PRIMARY KEY(task_id,runtime_run_id)
     );
-    INSERT INTO coding_task_runs SELECT * FROM coding_task_runs_v10;
+    INSERT INTO coding_task_runs(task_id,runtime_run_id,runtime_session_id,role,status,receipt_json,created_at,updated_at) SELECT task_id,runtime_run_id,runtime_session_id,role,status,receipt_json,created_at,updated_at FROM coding_task_runs_v10;
     CREATE TABLE coding_task_events(
       task_id TEXT NOT NULL REFERENCES coding_tasks(task_id),
       sequence INTEGER NOT NULL,
@@ -303,6 +344,7 @@ export interface WorkspaceIdentity {
 }
 
 export interface WorkspaceOpenOptions {
+  generateCandidateShortCode?: () => string;
   workspacesDir: string;
   workspaceId: string;
   installationId: string;
@@ -349,14 +391,15 @@ export interface UnansweredRequestRecord {
 }
 
 export interface DynamicKnowledgeCandidate {
+  shortCode: string;
   candidateId: string;
   sourceRuntimeRunId: string;
-  kind: DynamicKnowledgeKind;
+  kind: StoredMemoryKind;
   sourceMessageIds: string[];
   title: string;
   content: string;
   contentDigest: string;
-  status: "pending" | "active" | "rejected";
+  status: "pending" | "active" | "rejected" | "retired" | "superseded" | "forgotten";
   revision: number;
   createdAt: number;
   updatedAt: number;
@@ -364,6 +407,8 @@ export interface DynamicKnowledgeCandidate {
 }
 
 export type DynamicKnowledgeKind = "solution" | "decision" | "suggestion" | "issue";
+/** Stored entries (M3): conventions from 记住： or Dream; preferences only in direct installations. */
+export type StoredMemoryKind = DynamicKnowledgeKind | "convention" | "preference";
 
 export interface ResponseFeedbackRecord {
   responseId: string;
@@ -392,9 +437,10 @@ export interface DreamState {
 }
 
 export interface DreamJournalRecord {
+  legacy?: boolean;
   dreamId: string;
   dreamDay: string;
-  status: "completed" | "skipped_empty" | "failed";
+  status: "completed" | "partial" | "skipped_empty" | "failed";
   rangeStartAt: number;
   rangeEndAt: number;
   messageCount: number;
@@ -413,6 +459,7 @@ interface DreamStateRow {
 }
 
 interface DreamJournalRow {
+  legacy: number;
   dream_id: string;
   dream_day: string;
   status: DreamJournalRecord["status"];
@@ -428,14 +475,15 @@ interface DreamJournalRow {
 }
 
 interface DynamicCandidateRow {
+  short_code: string;
   candidate_id: string;
   source_runtime_run_id: string;
-  kind: DynamicKnowledgeKind;
+  kind: StoredMemoryKind;
   source_message_ids_json: string;
   title: string;
   content: string;
   content_digest: string;
-  status: "pending" | "active" | "rejected";
+  status: DynamicKnowledgeCandidate["status"];
   revision: number;
   created_at: number;
   updated_at: number;
@@ -583,6 +631,8 @@ export interface StaticTermRecord {
 }
 
 export interface StaticCandidateRecord extends StaticSegmentRecord {
+  /** Dynamic rows only (M4): observation and legacy_auto are ranked lower. */
+  memoryTier?: string | null;
   bundleId: string;
   bundleLabel: string;
   buildId: string;
@@ -648,6 +698,8 @@ export class WorkspaceStore {
   readonly #database: Database;
   readonly #domainEvents: SqliteDomainEventStore;
   readonly #identity: WorkspaceIdentity;
+  readonly #generateCandidateShortCode: () => string;
+  readonly #now: () => number;
   #closed = false;
 
   private constructor(
@@ -655,7 +707,10 @@ export class WorkspaceStore {
     database: Database,
     identity: WorkspaceIdentity,
     now: () => number,
+    generateCandidateShortCode: () => string,
   ) {
+    this.#generateCandidateShortCode = generateCandidateShortCode;
+    this.#now = now;
     this.paths = paths;
     this.#database = database;
     this.#domainEvents = new SqliteDomainEventStore(database, {
@@ -684,6 +739,10 @@ export class WorkspaceStore {
       chmodSync(paths.database, 0o600);
       database.exec("PRAGMA foreign_keys = ON");
       database.exec("PRAGMA busy_timeout = 5000");
+      // G3 C9: every rewrite zeroes freed bytes, so erased text does not
+      // survive in free pages of the workspace file.
+      database.exec("PRAGMA secure_delete = ON");
+      const generateCode = options.generateCandidateShortCode ?? randomCandidateShortCode;
       const now = (options.now ?? Date.now)();
       if (!Number.isSafeInteger(now) || now < 0) {
         throw new Error("workspace clock must return a nonnegative integer");
@@ -951,7 +1010,10 @@ export class WorkspaceStore {
           )
           .get() as WorkspaceMetaRow | null;
         if (existing === null) {
-          ensureCodingTaskV2Schema(database, installationId, now);
+          ensureDynamicCandidateShortCodes(database, generateCode);
+          ensureDreamLedgerSchema(database);
+        ensureCodingTaskV2Schema(database, installationId, now);
+          ensureMemorySchema(database, now);
           database.exec(`
             CREATE UNIQUE INDEX IF NOT EXISTS idx_workspace_message_retention_key
               ON conversation_messages(retention_key)
@@ -971,7 +1033,7 @@ export class WorkspaceStore {
           return;
         }
         if (
-          ![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
+          ![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
           existing.workspace_id !== workspaceId ||
           existing.installation_id !== installationId
         ) {
@@ -1135,7 +1197,7 @@ export class WorkspaceStore {
                 updated_at INTEGER NOT NULL,
                 PRIMARY KEY(task_id,runtime_run_id)
               );
-              INSERT INTO coding_task_runs SELECT * FROM coding_task_runs_v5;
+              INSERT INTO coding_task_runs(task_id,runtime_run_id,runtime_session_id,role,status,receipt_json,created_at,updated_at) SELECT task_id,runtime_run_id,runtime_session_id,role,status,receipt_json,created_at,updated_at FROM coding_task_runs_v5;
               CREATE TABLE coding_task_events(
                 task_id TEXT NOT NULL REFERENCES coding_tasks(task_id),
                 sequence INTEGER NOT NULL,
@@ -1456,13 +1518,16 @@ export class WorkspaceStore {
               `);
             }
           }
+          ensureDynamicCandidateShortCodes(database, generateCode);
           database
             .query(
               "UPDATE workspace_meta SET schema_version=?,maintained_at=? WHERE singleton=1",
             )
             .run(WORKSPACE_SCHEMA_VERSION, now);
         }
+        ensureDreamLedgerSchema(database);
         ensureCodingTaskV2Schema(database, installationId, now);
+        ensureMemorySchema(database, now);
         // Created here because both a fresh database and a migrated one have
         // reply_state by now; the base schema block runs before the ALTER.
         database.exec(`
@@ -1477,7 +1542,7 @@ export class WorkspaceStore {
         workspaceId,
         installationId,
         schemaVersion: WORKSPACE_SCHEMA_VERSION,
-      }, options.now ?? Date.now);
+      }, options.now ?? Date.now, generateCode);
     } catch (error) {
       database.close();
       throw error;
@@ -1746,6 +1811,8 @@ export class WorkspaceStore {
     occurredAt: number;
     recordedAt: number;
     expectsReply?: boolean;
+    /** From ChannelEvent.senderKind / humanTriggeredEvent; history is 'unknown'. */
+    actorKind?: "human" | "bot" | "unknown";
   }): void {
     this.#retainMessage({
       ...input,
@@ -1764,11 +1831,21 @@ export class WorkspaceStore {
     text: string;
     recordedAt: number;
     messageType?: string;
+    /**
+     * L6: the source epoch of the Run that produced this text (lineage), the
+     * intake input epoch, or the current epoch for host-rendered control
+     * text. Omitted means unknown and the row never feeds learning (L2(c)).
+     */
+    sourceForgetEpoch?: number | null;
+    /** C5: memory entries this host prompt quotes. */
+    memoryRefs?: readonly string[];
+    /** The inbox whose outbound/card carried this prompt (registry-side redaction). */
+    promptInboxId?: string;
   }): void {
     this.#retainMessage({
       ...input,
       messageId: crypto.randomUUID(),
-      retentionKey: null,
+      retentionKey: input.promptInboxId === undefined ? null : `prompt:${input.promptInboxId}`,
       inboxId: null,
       direction: "assistant",
       messageType: input.messageType ?? "text",
@@ -1783,8 +1860,14 @@ export class WorkspaceStore {
     agentDisplayName: string;
     text: string;
     recordedAt: number;
+    /** Operator broadcasts: the current epoch; Agent requests: the requesting Run's epoch. */
+    sourceForgetEpoch?: number | null;
+    /** C5 (M5): entries a memory digest listed; a forget deletes this copy. */
+    memoryRefs?: readonly string[];
   }): boolean {
     return this.#retainMessage({
+      ...(input.memoryRefs === undefined ? {} : { memoryRefs: input.memoryRefs }),
+      sourceForgetEpoch: input.sourceForgetEpoch ?? null,
       messageId: crypto.randomUUID(),
       retentionKey: `announcement:${input.announcementId}:${input.targetId}`,
       inboxId: null,
@@ -1797,6 +1880,50 @@ export class WorkspaceStore {
       occurredAt: input.recordedAt,
       recordedAt: input.recordedAt,
     });
+  }
+
+  /**
+   * M5 digest copy after a successful send (Codex review B1). The sent text
+   * was rendered before the send; a forget may have run while the send was
+   * in flight. In one IMMEDIATE transaction (serialized with forget) the
+   * copy is kept only if none of the listed entries is forgotten or gone,
+   * and it never gets an epoch label: host rendering of pending entries is
+   * not a learning input, and text captured before a forget must not be
+   * relabelled with the current epoch. Returns whether a copy was kept.
+   */
+  retainDigestAnnouncementMessage(input: {
+    announcementId: string;
+    targetId: string;
+    agentId: string;
+    agentDisplayName: string;
+    text: string;
+    recordedAt: number;
+    candidateIds: readonly string[];
+  }): { retained: boolean; reason: "retained" | "entry_forgotten" | "duplicate" } {
+    this.#assertOpen();
+    return this.#database.transaction(() => {
+      const read = this.#database.query("SELECT status FROM dynamic_candidates WHERE candidate_id=?");
+      for (const id of input.candidateIds) {
+        const row = read.get(id) as { status: string } | null;
+        if (row === null || row.status === "forgotten") return { retained: false, reason: "entry_forgotten" as const };
+      }
+      const inserted = this.#retainMessage({
+        sourceForgetEpoch: null,
+        memoryRefs: input.candidateIds,
+        messageId: crypto.randomUUID(),
+        retentionKey: `announcement:${input.announcementId}:${input.targetId}`,
+        inboxId: null,
+        runtimeRunId: `announcement:${input.announcementId}`,
+        direction: "assistant",
+        messageType: "announcement",
+        actorId: input.agentId,
+        actorDisplayName: input.agentDisplayName,
+        text: input.text,
+        occurredAt: input.recordedAt,
+        recordedAt: input.recordedAt,
+      });
+      return { retained: inserted, reason: inserted ? "retained" as const : "duplicate" as const };
+    }).immediate();
   }
 
   retainFeedbackMessage(input: {
@@ -1828,6 +1955,7 @@ export class WorkspaceStore {
     actorDisplayName: string;
     text: string;
     recordedAt: number;
+    sourceForgetEpoch?: number | null;
   }): boolean {
     if (input.retentionKey.trim() === "") {
       throw new Error("retained context key is required");
@@ -2033,9 +2161,7 @@ export class WorkspaceStore {
         .query(
           `SELECT * FROM conversation_messages
            WHERE recorded_at > ?1 OR (recorded_at = ?1 AND message_id > ?2)
-           ORDER BY recorded_at,
-             CASE direction WHEN 'inbound' THEN 0 ELSE 1 END,
-             message_id`,
+           ORDER BY recorded_at, message_id`,
         )
         .all(cursor.recordedAt, cursor.messageId) as ConversationMessageRow[]
     ).map((row) => ({
@@ -2053,6 +2179,10 @@ export class WorkspaceStore {
       expiresAt: row.expires_at,
     }));
   }
+
+  dreamLedger(): DreamLedger { this.#assertOpen(); return new DreamLedger(this.#database, this.#identity.installationId); }
+  listDreamChunks() { return this.dreamLedger().list(); }
+  rebuildDreamJournal(day?: string): void { this.dreamLedger().rebuild(day); }
 
   getDreamState(): DreamState {
     this.#assertOpen();
@@ -2083,7 +2213,7 @@ export class WorkspaceStore {
              message_count,chunk_count,summary,entry_count,
              runtime_run_ids_json,error_text,created_at
            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
-           ON CONFLICT(dream_day) DO NOTHING`,
+           ON CONFLICT(dream_day,legacy) DO NOTHING`,
         )
         .run(
           crypto.randomUUID(),
@@ -2132,7 +2262,7 @@ export class WorkspaceStore {
     }
     return (
       this.#database
-        .query("SELECT * FROM dream_journal ORDER BY dream_day DESC LIMIT ?")
+        .query("SELECT * FROM dream_journal ORDER BY dream_day DESC,legacy LIMIT ?")
         .all(limit) as DreamJournalRow[]
     ).map((row) => this.#dreamJournalFromRow(row));
   }
@@ -2140,13 +2270,14 @@ export class WorkspaceStore {
   getDreamJournal(dreamDay: string): DreamJournalRecord | null {
     this.#assertOpen();
     const row = this.#database
-      .query("SELECT * FROM dream_journal WHERE dream_day=?")
+      .query("SELECT * FROM dream_journal WHERE dream_day=? ORDER BY legacy LIMIT 1")
       .get(dreamDay) as DreamJournalRow | null;
     return row === null ? null : this.#dreamJournalFromRow(row);
   }
 
   #dreamJournalFromRow(row: DreamJournalRow): DreamJournalRecord {
     return {
+      ...(row.legacy === 1 ? {legacy:true} : {}),
       dreamId: row.dream_id,
       dreamDay: row.dream_day,
       status: row.status,
@@ -2182,146 +2313,124 @@ export class WorkspaceStore {
     return Number(row.count);
   }
 
-  createDynamicCandidate(input: {
-    candidateId: string;
-    sourceRuntimeRunId: string;
-    kind?: DynamicKnowledgeKind;
-    sourceMessageIds?: readonly string[];
-    title: string;
-    content: string;
-    createdAt: number;
-  }): DynamicKnowledgeCandidate {
+  /** L1/L4: run several reads against one consistent snapshot. */
+  readConsistent<T>(read: () => T): T {
     this.#assertOpen();
-    const kind = input.kind ?? "solution";
-    const sourceMessageIds = [...new Set(input.sourceMessageIds ?? [])];
-    if (
-      !["solution", "decision", "suggestion", "issue"].includes(kind) ||
-      sourceMessageIds.length > 32 ||
-      sourceMessageIds.some((messageId) => {
-        const normalized = messageId.trim();
-        return normalized === "" || normalized.length > 512;
-      })
-    ) {
-      throw new Error("dynamic candidate metadata is invalid");
-    }
-    const existing = this.#database
-      .query("SELECT * FROM dynamic_candidates WHERE source_runtime_run_id=?")
-      .get(input.sourceRuntimeRunId) as DynamicCandidateRow | null;
-    if (existing !== null) return this.#dynamicFromRow(existing);
-    this.#database
-      .query(
-        `INSERT INTO dynamic_candidates(
-           candidate_id,source_runtime_run_id,kind,source_message_ids_json,
-           title,content,content_digest,status,revision,created_at,updated_at
-         ) VALUES(?,?,?,?,?,?,?,'pending',1,?,?)`,
-      )
-      .run(
-        input.candidateId,
-        input.sourceRuntimeRunId,
-        kind,
-        JSON.stringify(sourceMessageIds),
-        input.title,
-        input.content,
-        contentDigest(input.content),
-        input.createdAt,
-        input.createdAt,
-      );
-    return this.getDynamicCandidate(input.candidateId)!;
+    return this.#database.transaction(read)();
   }
 
-  getDynamicCandidate(candidateId: string): DynamicKnowledgeCandidate | null {
+  inboundMessageId(inboxId: string): string | null {
     this.#assertOpen();
-    const row = this.#database
-      .query("SELECT * FROM dynamic_candidates WHERE candidate_id=?")
-      .get(candidateId) as DynamicCandidateRow | null;
-    return row === null ? null : this.#dynamicFromRow(row);
+    const row = this.#database.query("SELECT message_id FROM conversation_messages WHERE inbox_id=? AND direction='inbound'")
+      .get(inboxId) as { message_id: string } | null;
+    return row?.message_id ?? null;
   }
 
-  listDynamicCandidates(): DynamicKnowledgeCandidate[] {
+  /** Mode A outbox worker over this workspace (handlers by command kind). */
+  memoryOutbox(registry: OutboxRegistryPort, handlers: ReadonlyMap<string, OutboxHandler> = new Map(),
+    settlers: ReadonlyMap<string, OutboxSettler> = this.memoryOutboxSettlers()): MemoryOutboxWorker {
     this.#assertOpen();
-    return (
-      this.#database
-        .query("SELECT * FROM dynamic_candidates ORDER BY created_at,candidate_id")
-        .all() as DynamicCandidateRow[]
-    ).map((row) => this.#dynamicFromRow(row));
+    return new MemoryOutboxWorker(this.#database, registry, handlers, settlers);
   }
 
-  updateDynamicCandidate(input: {
-    candidateId: string;
-    expectedRevision: number;
-    title: string;
-    content: string;
-    updatedAt: number;
-  }): DynamicKnowledgeCandidate {
-    this.#assertOpen();
-    const changed = this.#database
-      .query(
-        `UPDATE dynamic_candidates
-         SET title=?,content=?,content_digest=?,revision=revision+1,updated_at=?
-         WHERE candidate_id=? AND revision=? AND status='pending'`,
-      )
-      .run(
-        input.title,
-        input.content,
-        contentDigest(input.content),
-        input.updatedAt,
-        input.candidateId,
-        input.expectedRevision,
-      );
-    if (Number(changed.changes) !== 1) {
-      throw new Error(`dynamic candidate ${input.candidateId} revision conflict`);
-    }
-    return this.getDynamicCandidate(input.candidateId)!;
+  /** Mode A step 4 for the kinds whose registry result changes workspace state (M5). */
+  memoryOutboxSettlers(): ReadonlyMap<string, OutboxSettler> {
+    return new Map([["memory_digest", memoryDigestSettler]]);
   }
 
-  activateDynamicCandidate(input: {
-    candidateId: string;
-    expectedRevision: number;
-    terms: readonly string[];
-    activatedAt: number;
-  }): DynamicKnowledgeCandidate {
+  /** M5: the digest body for a `memory_digest` command, rendered from current entry text. */
+  renderMemoryDigest(payload: Record<string, unknown>): string | null {
     this.#assertOpen();
-    return this.#database.transaction(() => {
-      const changed = this.#database
-        .query(
-          `UPDATE dynamic_candidates
-           SET status='active',revision=revision+1,updated_at=?,activated_at=?
-           WHERE candidate_id=? AND revision=? AND status='pending'`,
-        )
-        .run(
-          input.activatedAt,
-          input.activatedAt,
-          input.candidateId,
-          input.expectedRevision,
-        );
-      if (Number(changed.changes) !== 1) {
-        throw new Error(`dynamic candidate ${input.candidateId} revision conflict`);
-      }
-      const insert = this.#database.query(
-        "INSERT INTO dynamic_terms(candidate_id,term) VALUES(?,?)",
-      );
-      for (const term of [...new Set(input.terms)]) insert.run(input.candidateId, term);
-      return this.getDynamicCandidate(input.candidateId)!;
-    }).immediate();
+    return this.memoryDigests().render(payload);
   }
 
-  rejectDynamicCandidate(input: {
-    candidateId: string;
-    expectedRevision: number;
-    updatedAt: number;
-  }): DynamicKnowledgeCandidate {
+  /** M5 daily digest rows of this installation. */
+  memoryDigests(): MemoryDigestStore {
     this.#assertOpen();
-    const changed = this.#database
-      .query(
-        `UPDATE dynamic_candidates
-         SET status='rejected',revision=revision+1,updated_at=?
-         WHERE candidate_id=? AND revision=? AND status='pending'`,
-      )
-      .run(input.updatedAt, input.candidateId, input.expectedRevision);
-    if (Number(changed.changes) !== 1) {
-      throw new Error(`dynamic candidate ${input.candidateId} revision conflict`);
-    }
-    return this.getDynamicCandidate(input.candidateId)!;
+    return new MemoryDigestStore(this.#database, this.#identity.installationId);
+  }
+
+  /** M5 operation proposals (memory_actions). */
+  memoryActions(): MemoryActionService {
+    this.#assertOpen();
+    return new MemoryActionService(this.#database, this.memory(), this.#now);
+  }
+
+  deadMemoryCommandIds(): string[] {
+    this.#assertOpen();
+    return (this.#database.query("SELECT command_id FROM memory_outbox WHERE status='dead' ORDER BY command_id")
+      .all() as { command_id: string }[]).map((row) => row.command_id);
+  }
+
+  /** Test seam: enqueue a mode A command in its own workspace transaction. */
+  enqueueMemoryCommandForTest(input: { commandId: string; kind: string; payload: Record<string, unknown>; now: number }): void {
+    this.#assertOpen();
+    this.#database.transaction(() => enqueueMemoryCommand(this.#database, input)).immediate();
+  }
+
+  /** M2-b: the only write path for memory entries. */
+  /** M4 injection snapshot and tool reads over this workspace. */
+  memoryInjections(): MemoryInjectionStore {
+    this.#assertOpen();
+    const memory = this.memory();
+    return new MemoryInjectionStore(this.#database, this.#now, (id) => memory.get(id), (actorId) => memory.memberSettings(actorId));
+  }
+
+  memory(): MemoryLifecycleService {
+    this.#assertOpen();
+    return new MemoryLifecycleService(
+      this.#database,
+      this.#identity.installationId,
+      this.#now,
+      (database) => allocateCandidateShortCode(database, this.#generateCandidateShortCode),
+    );
+  }
+
+  getDynamicCandidate(candidateId: string): MemoryEntry | null {
+    this.#assertOpen();
+    return this.memory().get(candidateId);
+  }
+
+  listDynamicCandidates(): MemoryEntry[] {
+    this.#assertOpen();
+    return this.memory().list();
+  }
+
+  /** L8: the source epoch frozen on the logical coding task at admission. */
+  /** Codex D3: the binding epoch frozen at task admission; null for tasks admitted before it existed. */
+  getCodingTaskBindingEpoch(taskId: string): number | null {
+    this.#assertOpen();
+    const row = this.#database.query("SELECT binding_epoch FROM coding_tasks WHERE task_id=?")
+      .get(taskId) as { binding_epoch: number | null } | null;
+    return row?.binding_epoch ?? null;
+  }
+
+  getCodingTaskSourceForgetEpoch(taskId: string): number | null {
+    this.#assertOpen();
+    const row = this.#database.query("SELECT source_forget_epoch FROM coding_tasks WHERE task_id=?")
+      .get(taskId) as { source_forget_epoch: number | null } | null;
+    return row?.source_forget_epoch ?? null;
+  }
+
+  /**
+   * L8 step 2 of resolveSourceEpoch: the coding run record's copied epoch.
+   * Only src/knowledge/source-epoch.ts may call this for epoch decisions.
+   */
+  codingRunSourceForgetEpoch(runtimeRunId: string): number | null | undefined {
+    this.#assertOpen();
+    const row = this.#database.query(
+      "SELECT source_forget_epoch FROM coding_task_runs WHERE runtime_run_id=? ORDER BY created_at LIMIT 1",
+    ).get(runtimeRunId) as { source_forget_epoch: number | null } | null;
+    if (row !== null) return row.source_forget_epoch;
+    // Event-sourced attempts record runs in the coding_execution_runs
+    // projection; their epoch is the logical task's immutable frozen value.
+    const projected = this.#database.query(
+      `SELECT task.source_forget_epoch FROM coding_execution_runs run
+         JOIN coding_task_attempts attempt ON attempt.attempt_id=run.attempt_id
+         JOIN coding_tasks task ON task.task_id=attempt.task_id
+       WHERE run.runtime_run_id=? ORDER BY run.created_at LIMIT 1`,
+    ).get(runtimeRunId) as { source_forget_epoch: number | null } | null;
+    return projected === null ? undefined : projected.source_forget_epoch;
   }
 
   findStaticBundle(label: string, releaseDigest: string): StaticBundleRecord | null {
@@ -2422,7 +2531,7 @@ export class WorkspaceStore {
     }).immediate();
   }
 
-  activeStaticDocumentCount(): number {
+  activeStaticDocumentCount(now = this.#now()): number {
     this.#assertOpen();
     const row = this.#database
       .query(
@@ -2436,12 +2545,12 @@ export class WorkspaceStore {
       )
       .get() as { count: number };
     const dynamic = this.#database
-      .query("SELECT COUNT(*) AS count FROM dynamic_candidates WHERE status='active'")
-      .get() as { count: number };
+      .query(`SELECT COUNT(*) AS count FROM dynamic_candidates WHERE ${VISIBLE_DYNAMIC("dynamic_candidates")}`)
+      .get(now) as { count: number };
     return Number(row.count) + Number(dynamic.count);
   }
 
-  activeStaticBundleRevisions(): Array<{
+  activeStaticBundleRevisions(now = this.#now()): Array<{
     bundleId: string;
     revision: number;
     releaseDigest: string;
@@ -2467,9 +2576,9 @@ export class WorkspaceStore {
       this.#database
         .query(
           `SELECT candidate_id,revision,content_digest FROM dynamic_candidates
-           WHERE status='active' ORDER BY candidate_id`,
+           WHERE ${VISIBLE_DYNAMIC("dynamic_candidates")} ORDER BY candidate_id`,
         )
-        .all() as Array<{
+        .all(now) as Array<{
         candidate_id: string;
         revision: number;
         content_digest: string;
@@ -2482,7 +2591,7 @@ export class WorkspaceStore {
     return [...staticRevisions, ...dynamicRevisions];
   }
 
-  queryStaticCandidates(terms: readonly string[]): StaticCandidateRecord[] {
+  queryStaticCandidates(terms: readonly string[], now = this.#now()): StaticCandidateRecord[] {
     this.#assertOpen();
     if (terms.length === 0) return [];
     const placeholders = terms.map(() => "?").join(",");
@@ -2535,15 +2644,16 @@ export class WorkspaceStore {
         `SELECT c.*,t.term,
            (SELECT COUNT(*) FROM dynamic_terms t2
             JOIN dynamic_candidates c2 ON c2.candidate_id=t2.candidate_id
-            WHERE t2.term=t.term AND c2.status='active') AS document_frequency
+            WHERE t2.term=t.term AND ${VISIBLE_DYNAMIC("c2", "?1")}) AS document_frequency
          FROM dynamic_terms t
          JOIN dynamic_candidates c ON c.candidate_id=t.candidate_id
-         WHERE c.status='active' AND t.term IN (${placeholders})
+         WHERE ${VISIBLE_DYNAMIC("c", "?1")} AND t.term IN (${terms.map((_, index) => `?${index + 2}`).join(",")})
          ORDER BY c.candidate_id,t.term`,
       )
-      .all(...terms) as Array<DynamicCandidateRow & {
+      .all(now, ...terms) as Array<DynamicCandidateRow & {
       term: string;
       document_frequency: number;
+      tier?: string | null;
     }>;
     return [
       ...staticRows,
@@ -2561,6 +2671,7 @@ export class WorkspaceStore {
         contentDigest: row.content_digest,
         term: row.term,
         documentFrequency: row.document_frequency,
+        memoryTier: row.tier ?? null,
       })),
     ];
   }
@@ -2571,14 +2682,16 @@ export class WorkspaceStore {
     bundleRevisionsJson: string;
     selectedSegmentsJson: string;
     createdAt: number;
+    /** M4: diagnostics only. */
+    inboxId?: string | null;
   }): void {
     this.#assertOpen();
     this.#database
       .query(
         `INSERT INTO knowledge_queries(
            query_id,query_digest,bundle_revisions_json,
-           selected_segments_json,created_at
-         ) VALUES(?,?,?,?,?)`,
+           selected_segments_json,created_at,inbox_id
+         ) VALUES(?,?,?,?,?,?)`,
       )
       .run(
         input.queryId,
@@ -2586,6 +2699,7 @@ export class WorkspaceStore {
         input.bundleRevisionsJson,
         input.selectedSegmentsJson,
         input.createdAt,
+        input.inboxId ?? null,
       );
   }
 
@@ -3478,6 +3592,13 @@ export class WorkspaceStore {
   createCodingTask(
     record: CodingTaskRecord,
     initialMessageEffect?: Omit<CodingTaskMessageEffect, "contentDigest">,
+    /**
+     * L8: written in the admitting transaction; never refreshed afterwards.
+     * bindingEpoch (Codex review D3, safer default): the installation's
+     * binding epoch at admission; a memory grant minted later for this task
+     * uses it, never the epoch current at grant time.
+     */
+    lineage: { sourceForgetEpoch: number | null; bindingEpoch?: number | null } = { sourceForgetEpoch: null },
   ): CodingTaskRecord {
     this.#assertOpen();
     if (record.installationId !== this.#identity.installationId) {
@@ -3553,6 +3674,8 @@ export class WorkspaceStore {
       record.startedAt,
       record.completedAt,
       record.updatedAt,
+      lineage.sourceForgetEpoch,
+      lineage.bindingEpoch ?? null,
     ];
     return this.#database.transaction(() => {
       const placeholders = values.map(() => "?").join(",");
@@ -3570,7 +3693,7 @@ export class WorkspaceStore {
              parent_runtime_run_id,resume_id,
              child_runtime_run_ids_json,integration_state,result_text,error_text,
              notification_state,public_projection_json,public_projection_digest,
-             admitted_at,started_at,completed_at,updated_at
+             admitted_at,started_at,completed_at,updated_at,source_forget_epoch,binding_epoch
            ) VALUES(${placeholders})`,
         )
         .run(...values);
@@ -3781,8 +3904,8 @@ export class WorkspaceStore {
       .query(
         `INSERT INTO coding_task_runs(
            task_id,runtime_run_id,runtime_session_id,role,status,
-           receipt_json,created_at,updated_at
-         ) VALUES(?,?,?,?,?,?,?,?)
+           receipt_json,created_at,updated_at,source_forget_epoch
+         ) VALUES(?,?,?,?,?,?,?,?,(SELECT source_forget_epoch FROM coding_tasks WHERE task_id=?1))
          ON CONFLICT(task_id,runtime_run_id) DO UPDATE SET
            status=excluded.status,receipt_json=excluded.receipt_json,
            updated_at=excluded.updated_at`,
@@ -4309,6 +4432,9 @@ export class WorkspaceStore {
     occurredAt: number;
     recordedAt: number;
     replyState?: ConversationReplyState;
+    actorKind?: "human" | "bot" | "unknown";
+    sourceForgetEpoch?: number | null;
+    memoryRefs?: readonly string[];
   }): boolean {
     this.#assertOpen();
     if (
@@ -4328,8 +4454,9 @@ export class WorkspaceStore {
       .query(
         `INSERT INTO conversation_messages(
            message_id,retention_key,inbox_id,runtime_run_id,direction,message_type,
-           actor_id,actor_display_name,text,occurred_at,recorded_at,expires_at,reply_state
-         ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+           actor_id,actor_display_name,text,occurred_at,recorded_at,expires_at,reply_state,
+           actor_kind,source_forget_epoch,memory_refs_json
+         ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
          ON CONFLICT DO NOTHING`,
       )
       .run(
@@ -4346,6 +4473,9 @@ export class WorkspaceStore {
         input.recordedAt,
         expiresAt,
         input.replyState ?? "none",
+        input.actorKind ?? (input.direction === "assistant" ? "bot" : "unknown"),
+        input.direction === "assistant" ? input.sourceForgetEpoch ?? null : null,
+        JSON.stringify([...new Set(input.memoryRefs ?? [])]),
       );
     return Number(changed.changes) === 1;
   }
@@ -4365,20 +4495,7 @@ export class WorkspaceStore {
   }
 
   #dynamicFromRow(row: DynamicCandidateRow): DynamicKnowledgeCandidate {
-    return {
-      candidateId: row.candidate_id,
-      sourceRuntimeRunId: row.source_runtime_run_id,
-      kind: row.kind,
-      sourceMessageIds: JSON.parse(row.source_message_ids_json) as string[],
-      title: row.title,
-      content: row.content,
-      contentDigest: row.content_digest,
-      status: row.status,
-      revision: row.revision,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-      activatedAt: row.activated_at,
-    };
+    return entryFromRow(row as never);
   }
 
   #codingTaskFromRow(row: CodingTaskRow): CodingTaskRecord {

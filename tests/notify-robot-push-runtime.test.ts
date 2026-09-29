@@ -33,6 +33,14 @@ test("robot_push is bound only to human-triggered runs of Agents with robot bind
   const registry = Registry.open(paths.registryDb);
   const bound = registry.createAgent({ displayName: "Alpha", modelId: "fixture:model" });
   const unbound = registry.createAgent({ displayName: "Bravo", modelId: "fixture:model" });
+  registry.createConnection({ connectionId:"source",displayName:"Source",clientId:"source",robotCode:"source",secretRef:"fixture",secretGeneration:1 });
+  registry.discover({provider:"dingtalk",connectionId:"source",conversationId:"group",conversationKind:"group",displayName:"Group",seenAt:Date.now()});
+  const installation = registry.bindGroup("source","group",bound.agentId,null);
+  // A distinct installation owned by the unbound agent, so a human-triggered run
+  // for it never references an installation owned by a different agent (which the
+  // knowledge-scope authority check treats as a hard identity conflict).
+  registry.discover({provider:"dingtalk",connectionId:"source",conversationId:"group-bravo",conversationKind:"group",displayName:"Bravo Group",seenAt:Date.now()});
+  const unboundInstallation = registry.bindGroup("source","group-bravo",unbound.agentId,null);
   const robot = registry.notifyRobots().createRobot({
     displayName: "运维群", securityMode: "sign", secretRef: "notify-robot:r1", secretGeneration: 1,
     tokenFingerprint: robotTokenFingerprint("token"),
@@ -52,7 +60,7 @@ test("robot_push is bound only to human-triggered runs of Agents with robot bind
   } };
   const host = await RuntimeHost.start({ paths, sessionStore: registry, modelGateway: gateway });
   const input = (agent: typeof bound, id: string, grant: boolean): GenericRunInput => ({
-    ...(grant ? { hostGrant: { source: "conversation" as const, sourceId: id, installationId: "installation-1", senderId: "member", senderDisplayName: "小王", requestText: "把结果推送到运维群" } } : {}),
+    ...(grant ? { hostGrant: { source: "conversation" as const, sourceId: id, installationId: agent.agentId === bound.agentId ? installation.installationId : unboundInstallation.installationId, senderId: "member", senderDisplayName: "小王", requestText: "把结果推送到运维群" } } : {}),
     agentId: agent.agentId, skills: agent.skills, instructionRevision: agent.revision,
     correlationId: id, sessionScopeId: `${agent.agentId}:${id}`, workspaceId: agent.agentId,
     requestedCapabilities: ["read"], modelId: agent.modelId, instructions: ["Probe."],

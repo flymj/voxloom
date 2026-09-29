@@ -1,4 +1,5 @@
 import type { ChannelAdapter } from "../channels/contracts.ts";
+import { resolveSourceEpoch, sourceEpochSources } from "../knowledge/source-epoch.ts";
 import { ChannelSendError } from "../channels/contracts.ts";
 import { redactSensitiveText } from "../secrets/credential-store.ts";
 import type { Registry } from "../storage/registry.ts";
@@ -13,6 +14,7 @@ import {
   type RobotPublicPolicy,
 } from "../notify/robot-presentation.ts";
 import type { RobotDeliveryOutcome, RobotDeliverySink } from "../notify/robot-sink.ts";
+import { MemoryDigestService } from "../knowledge/memory-digest.ts";
 
 const DEFAULT_POLL_MS = 500;
 const GRANT_PRUNE_INTERVAL_MS = 60 * 60_000;
@@ -46,6 +48,8 @@ export class AnnouncementScheduler {
     tick(now?: number): Promise<void>;
     validateDelivery(announcement: AgentAnnouncement): string | null;
   } | undefined;
+  /** M5: pre-delivery checks and delivery bookkeeping for `memory_digest` announcements. */
+  readonly #memoryDigests: MemoryDigestService;
   /** In-memory backoff for confirmation prompts that could not be shown yet. */
   readonly #promptRetries = new Map<string, { failures: number; nextAt: number }>();
   #timer: ReturnType<typeof setInterval> | null = null;
@@ -96,6 +100,7 @@ export class AnnouncementScheduler {
     this.#random = options.random ?? Math.random;
     this.#clock = options.clock ?? Date.now;
     this.#scheduledTasks = options.scheduledTasks;
+    this.#memoryDigests = new MemoryDigestService(options.registry, options.workspaces);
   }
 
   start(): void {
@@ -162,6 +167,36 @@ export class AnnouncementScheduler {
       if (pendingMemory === null) return expired > 0 || prompted > 0 || noticed > 0;
       this.#retainMemory(pendingMemory, now);
       return true;
+    }
+    if (claimed.announcement.origin === "memory_digest") {
+      // M5 "投递前校验": mode, binding epoch, installation state, and every
+      // listed entry. A refused digest is cancelled, never sent.
+      let decision: ReturnType<MemoryDigestService["validateDelivery"]>;
+      try {
+        decision = this.#memoryDigests.validateDelivery(claimed.announcement, now);
+      } catch (error) {
+        store.settleDelivery({
+          announcementId: claimed.announcement.announcementId, targetId: claimed.target.targetId,
+          workerId: this.#workerId, outcome: "transient_failure", providerMessageId: "",
+          error: this.#detail(`memory digest validation failed: ${error instanceof Error ? error.message : String(error)}`), now: at(now),
+        });
+        return true;
+      }
+      if (!decision.deliver && decision.retry === true) {
+        // Not settled in the workspace yet: try again later, never cancel.
+        store.settleDelivery({
+          announcementId: claimed.announcement.announcementId, targetId: claimed.target.targetId,
+          workerId: this.#workerId, outcome: "transient_failure", providerMessageId: "",
+          error: "memory digest awaiting workspace settle", now: at(now),
+        });
+        return true;
+      }
+      if (!decision.deliver) {
+        store.cancelDigest({ commandId: `digest-cancel:${claimed.announcement.announcementId}`,
+          announcementId: claimed.announcement.announcementId, reason: decision.reason, now: at(now) });
+        this.#memoryDigests.afterCancel(claimed.announcement, at(now));
+        return true;
+      }
     }
     let scheduleRefusal: string | null = null;
     try { scheduleRefusal = this.#scheduledTasks?.validateDelivery(claimed.announcement) ?? null; }
@@ -327,14 +362,17 @@ export class AnnouncementScheduler {
       if (inbox === null) throw new PermanentOriginError("origin conversation has no inbound context");
       const kind = inbox.event.conversationKind;
       if (kind !== "group" && kind !== "direct") throw new PermanentOriginError("origin conversation kind is unknown");
+      // Chat (Aerie push intent): the text goes to the requester alone as a
+      // host notice on the originating run, never into the room transcript.
+      const chat = installation.provider === "chat";
       await this.#channels.send({
         connectionId: installation.connectionId,
         conversationId: installation.conversationId,
         conversationKind: kind,
-        senderId: inbox.event.senderId,
-        inboundTransportEventId: transportId,
+        senderId: chat ? request.senderId : inbox.event.senderId,
+        inboundTransportEventId: chat ? request.sourceId : transportId,
         replyToMessageId: null,
-      }, { format: "markdown", text });
+      }, { format: "markdown", text, ...(chat ? { audience: "requester_notice" as const } : {}) });
       return { status: "sent" };
     } catch (error) {
       const permanent = error instanceof PermanentOriginError ||
@@ -477,7 +515,8 @@ export class AnnouncementScheduler {
         const installation = announcement.origin === "agent_request" && request !== null
           ? this.#registry.getInstallation(request.installationId)
           : null;
-        if (installation !== null) {
+        if (installation !== null && request !== null) {
+          const store = this.#workspaces.open(installation);
           this.#workspaces.open(installation).retainAnnouncementMessage({
             announcementId: announcement.announcementId,
             targetId: target.targetId,
@@ -485,19 +524,40 @@ export class AnnouncementScheduler {
             agentDisplayName: announcement.agentDisplayName,
             text: `[已推送到群机器人「${target.displayName}」] ${this.#publicText(announcement, announcement.title)}\n\n${this.#publicBody(announcement)}`,
             recordedAt: now,
+            // L6: the text came from the requesting Run; use its frozen epoch.
+            sourceForgetEpoch: resolveSourceEpoch(sourceEpochSources(this.#registry, store), installation.installationId, request.sourceRunId),
           });
         }
       } else {
         const installation = this.#registry.getInstallation(target.installationId);
         if (installation === null) return;
-        this.#workspaces.open(installation).retainAnnouncementMessage({
-          announcementId: announcement.announcementId,
-          targetId: target.targetId,
-          agentId: announcement.agentId,
-          agentDisplayName: announcement.agentDisplayName,
-          text: this.#publicBody(announcement),
-          recordedAt: now,
-        });
+        const store = this.#workspaces.open(installation);
+        if (announcement.origin === "memory_digest") {
+          // M5 (Codex B1): the copy carries the listed IDs (C5) and is kept
+          // only if no listed entry was forgotten meanwhile, checked in the
+          // same workspace transaction that writes it; never an epoch label.
+          const digestRefs = this.#memoryDigests.delivered(announcement, now);
+          if (digestRefs !== null) store.retainDigestAnnouncementMessage({
+            announcementId: announcement.announcementId,
+            targetId: target.targetId,
+            agentId: announcement.agentId,
+            agentDisplayName: announcement.agentDisplayName,
+            text: this.#publicBody(announcement),
+            recordedAt: now,
+            candidateIds: digestRefs,
+          });
+        } else {
+          store.retainAnnouncementMessage({
+            announcementId: announcement.announcementId,
+            targetId: target.targetId,
+            agentId: announcement.agentId,
+            agentDisplayName: announcement.agentDisplayName,
+            text: this.#publicBody(announcement),
+            recordedAt: now,
+            // Operator broadcasts are operator-approved text, not a Run output.
+            sourceForgetEpoch: announcement.origin === "operator" ? store.memory().forgetEpoch() : null,
+          });
+        }
       }
       this.#registry.announcements().markMemoryRetained({
         announcementId: announcement.announcementId,

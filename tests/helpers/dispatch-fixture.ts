@@ -16,17 +16,19 @@ import {
   type StreamUpdate,
 } from "../../src/channels/contracts.ts";
 import type { OutboundMessage } from "../../src/domain.ts";
-import type {
-  GenericRunInput,
-  KnowledgeAnalysisInput,
-  RuntimeRunOptions,
-  RuntimeRunResult,
+import {
+  ForgetEpochChangedError,
+  type GenericRunInput,
+  type KnowledgeAnalysisInput,
+  type RuntimeRunOptions,
+  type RuntimeRunResult,
 } from "../../src/runtime/runtime-host.ts";
 import type {
   UnifiedIntakeDecision,
   UnifiedIntakeInput,
 } from "../../src/intake/intake-model.ts";
 import type { KnowledgeObservation } from "../../src/knowledge/conversation-observer.ts";
+import { resolveMemorySlot } from "../../src/knowledge/memory-profile.ts";
 import type {
   CodingTaskExecutionOutcome,
   CodingTaskExecutor,
@@ -68,8 +70,22 @@ export class FakeRuntime {
   readonly cursors: number[] = [];
   readonly submittedCorrelations = new Set<string>();
   readonly runGates = new Map<string, Promise<void>>();
+  /** M4 emulation: admission_seq frozen per inbox. */
+  readonly memorySeq = new Map<string, number>();
   runError: Error = new Error("fixture Runtime failure");
   imageInputSupported = true;
+  /**
+   * Emulates RuntimeHost's L4/L6 admission: when attached, a foreground run
+   * with a forget epoch rechecks the epoch before "submission" and writes the
+   * immutable lineage row the real host writes with accepted_run_id.
+   */
+  registry: Registry | null = null;
+  /** Test hook before the fixture's L4 epoch check (a forget "between assembly and session selection"). */
+  beforeRun: ((input: GenericRunInput) => void) | null = null;
+  /** Test hook between the last epoch check and "Runtime acceptance". */
+  beforeAccept: ((input: GenericRunInput) => void) | null = null;
+  /** Test hook run before the Run completes (after acceptance). */
+  beforeComplete: ((input: GenericRunInput) => void | Promise<void>) | null = null;
 
   async supportsImageInput(_modelId: string): Promise<boolean> {
     return this.imageInputSupported;
@@ -163,8 +179,12 @@ export class FakeRuntime {
         };
   }
 
+  /** Test hook inside the observer model call (after its pass row was written). */
+  beforeAnalyze: ((input: KnowledgeAnalysisInput) => void) | null = null;
+
   async analyzeKnowledge(input: KnowledgeAnalysisInput): Promise<KnowledgeObservation | null> {
     this.knowledgeCalls.push(input);
+    this.beforeAnalyze?.(input);
     if (this.knowledgeFailuresRemaining > 0) {
       this.knowledgeFailuresRemaining -= 1;
       throw new Error("fixture knowledge analysis failure");
@@ -176,14 +196,55 @@ export class FakeRuntime {
     input: GenericRunInput,
     options: RuntimeRunOptions = {},
   ): Promise<RuntimeRunResult> {
-    this.calls.push(input);
+    const foreground = /^([^:]+):foreground(?::|$)/u.exec(input.sessionScopeId);
+    this.beforeRun?.(input);
+    if (foreground !== null && input.forgetEpoch !== undefined &&
+        input.forgetEpoch.current() !== input.forgetEpoch.expected) {
+      throw new ForgetEpochChangedError("select_session");
+    }
+    // M4: emulate RuntimeHost's injection snapshot (freeze once per inbox,
+    // recheck before each "submission", bind after acceptance) so recorded
+    // calls carry the same rendered memory sections the real host submits.
+    let bind: (() => void) | null = null;
+    let resolved: GenericRunInput = { ...input, instructions: resolveMemorySlot(input.instructions, []) };
+    if (foreground !== null && input.memory !== undefined) {
+      const memory = input.memory;
+      let seq = this.memorySeq.get(input.correlationId);
+      if (seq === undefined) {
+        seq = memory.freeze({ inboxId: input.correlationId, runtimeSessionId: `session:${input.sessionScopeId}`,
+          sourceForgetEpoch: input.forgetEpoch?.expected ?? null });
+        this.memorySeq.set(input.correlationId, seq);
+      }
+      const admissionSeq = seq;
+      const checked = memory.recheck(input.correlationId, admissionSeq);
+      resolved = { ...input, instructions: resolveMemorySlot(input.instructions, checked.sections) };
+      bind = () => memory.bind(input.correlationId, admissionSeq, checked.candidateIds, `run:${input.correlationId}`);
+    }
+    this.calls.push(resolved);
     this.cursors.push(options.afterSequence ?? 0);
     this.submittedCorrelations.add(input.correlationId);
     if (this.failuresRemaining > 0) {
       this.failuresRemaining -= 1;
       throw this.runError;
     }
+    this.beforeAccept?.(input);
+    bind?.();
+    if (foreground !== null && input.forgetEpoch !== undefined && this.registry !== null &&
+        this.registry.getRunLineage(`run:${input.correlationId}`) === null) {
+      this.registry.appendRunLineage({
+        runtimeRunId: `run:${input.correlationId}`,
+        installationId: foreground[1]!,
+        sessionScopeId: input.sessionScopeId,
+        runtimeSessionId: `session:${input.sessionScopeId}`,
+        sourceForgetEpoch: input.forgetEpoch.expected,
+        sourceKind: "foreground",
+        inboxId: input.correlationId,
+        codingTaskId: null,
+        createdAt: Date.now(),
+      });
+    }
     await this.runGates.get(input.message);
+    await this.beforeComplete?.(input);
     const resultText = this.runResultText ?? `answer:${input.message}`;
     const events = [
       {
@@ -390,6 +451,7 @@ export function makeDispatchFixture(
     1,
   );
   const runtime = new FakeRuntime(options.runtimeFailures ?? 0);
+  runtime.registry = registry;
   const channel = new FakeChannel(options.failFirstSend === true ? 1 : 0);
   const codingExecutor = new FakeCodingExecutor();
   const event = (
@@ -512,9 +574,10 @@ export function makeDispatchFixture(
       transportEventId: string,
       mentioned: boolean,
       text: string,
+      senderId = "user",
     ) {
       return registry.acceptEvent(
-        event(conversationId, transportEventId, mentioned, text),
+        event(conversationId, transportEventId, mentioned, text, "group", senderId),
       ).inboxId;
     },
     acceptMention(

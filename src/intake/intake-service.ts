@@ -38,6 +38,8 @@ export interface DurableIntakePolicy {
   codingExecutionMode: CodingExecutionMode;
   inboxAttemptNumber: number;
   maxInboxAttempts: number;
+  /** L8: the epoch of this input, frozen when the dispatcher assembled it. */
+  sourceForgetEpoch: number | null;
 }
 
 export class DurableIntakeService {
@@ -164,6 +166,7 @@ export class DurableIntakeService {
       ),
       modelId: input.modelId,
       latencyMs,
+      sourceForgetEpoch: policy.sourceForgetEpoch,
     }).record;
   }
 }

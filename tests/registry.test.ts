@@ -1507,6 +1507,8 @@ describe("registry", () => {
   test("persists one Runtime session per durable scope across instruction revisions", () => {
     const registry = createRegistry();
     const record = {
+      boundEpoch: null,
+      invalidatedAt: null,
       sessionScopeId: "scope-1",
       createdInstructionRevision: 2,
       repositoryId: "repository-1",
@@ -1518,9 +1520,11 @@ describe("registry", () => {
       updatedAt: 10,
     };
 
+    // M4: a session written without an explicit mode is tracked precisely.
+    const stored = { ...record, trackingMode: "precise" as const };
     expect(registry.recordRuntimeSession(record)).toEqual(record);
-    expect(registry.recordRuntimeSession(record)).toEqual(record);
-    expect(registry.getRuntimeSession("scope-1")).toEqual(record);
+    expect(registry.recordRuntimeSession(record)).toEqual(stored);
+    expect(registry.getRuntimeSession("scope-1")).toEqual(stored);
     expect(registry.count("runtime_sessions")).toBe(1);
     expect(() =>
       registry.recordRuntimeSession({ ...record, runtimeSessionId: "session-2" }),
@@ -1534,8 +1538,8 @@ describe("registry", () => {
       generation: 2,
       updatedAt: 20,
     };
-    expect(registry.replaceRuntimeSession(replacement, 1)).toEqual(replacement);
-    expect(registry.getRuntimeSession("scope-1")).toEqual(replacement);
+    expect(registry.replaceRuntimeSession(replacement, 1)).toEqual({ ...replacement, trackingMode: "precise" });
+    expect(registry.getRuntimeSession("scope-1")).toEqual({ ...replacement, trackingMode: "precise" });
     expect(() => registry.replaceRuntimeSession({
       ...replacement,
       runtimeSessionId: "session-stale",

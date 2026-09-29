@@ -1,8 +1,11 @@
-// Announcement tables at registry schema 43 (robot delivery targets). The
-// same DDL creates a fresh registry and rebuilds a v42 registry in the single
-// 42→43 migration step; historical migration steps are never edited.
+// Announcement tables. Schema 43 added robot delivery targets; schema 50
+// (group memory M5) widened the origin and event-type CHECKs for the daily
+// memory digest and forget redaction (C6). The same DDL creates a fresh
+// registry and rebuilds an older one in the single migration step for that
+// shape; historical migration steps keep their own shape and are never edited.
 
-export const ANNOUNCEMENT_EVENT_TYPES = [
+/** Event types allowed by the schema-43 CHECK (frozen for the 42→43 step). */
+const ANNOUNCEMENT_EVENT_TYPES_V43 = [
   "draft_created", "draft_edited", "confirmed", "target_claimed",
   "target_retry_scheduled", "target_delivered", "target_memory_retained",
   "target_dead_lettered", "target_retry_requested",
@@ -10,10 +13,27 @@ export const ANNOUNCEMENT_EVENT_TYPES = [
   "robot_throttled", "origin_notice_sent", "confirmation_prompted",
 ] as const;
 
-const eventTypes = ANNOUNCEMENT_EVENT_TYPES.map((type) => `'${type}'`).join(",");
+/**
+ * Current event types. M5 adds `digest_cancelled` (a memory digest refused
+ * by its pre-delivery check) and `redacted` (the plan's
+ * `announcement.redacted`: carries no text).
+ */
+export const ANNOUNCEMENT_EVENT_TYPES = [
+  ...ANNOUNCEMENT_EVENT_TYPES_V43, "digest_cancelled", "redacted",
+] as const;
 
-export function announcementTablesDdl(ifNotExists: boolean): string {
+const ANNOUNCEMENT_ORIGINS_V43 = ["operator", "agent_request"] as const;
+export const ANNOUNCEMENT_ORIGINS = [...ANNOUNCEMENT_ORIGINS_V43, "memory_digest"] as const;
+
+/** C6: what a forget leaves in every announcement text field it rewrites. */
+export const ANNOUNCEMENT_REDACTED_TEXT = "[已遗忘的内容已移除]";
+
+const quoted = (values: readonly string[]) => values.map((value) => `'${value}'`).join(",");
+
+export function announcementTablesDdl(ifNotExists: boolean, shape: "v43" | "v50" = "v50"): string {
   const create = ifNotExists ? "CREATE TABLE IF NOT EXISTS" : "CREATE TABLE";
+  const eventTypes = quoted(shape === "v43" ? ANNOUNCEMENT_EVENT_TYPES_V43 : ANNOUNCEMENT_EVENT_TYPES);
+  const origins = quoted(shape === "v43" ? ANNOUNCEMENT_ORIGINS_V43 : ANNOUNCEMENT_ORIGINS);
   return `
 ${create} agent_announcement_events(
   sequence INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -42,7 +62,7 @@ ${create} agent_announcements(
   created_at INTEGER NOT NULL,
   confirmed_at INTEGER,
   updated_at INTEGER NOT NULL,
-  origin TEXT NOT NULL DEFAULT 'operator' CHECK(origin IN ('operator','agent_request')),
+  origin TEXT NOT NULL DEFAULT 'operator' CHECK(origin IN (${origins})),
   title TEXT NOT NULL DEFAULT '',
   links_json TEXT NOT NULL DEFAULT '[]',
   requester_installation_id TEXT NOT NULL DEFAULT '',
@@ -160,7 +180,10 @@ CREATE TABLE IF NOT EXISTS robot_push_grants(
   sender_display_name TEXT NOT NULL,
   request_text TEXT NOT NULL,
   owner_surface INTEGER NOT NULL CHECK(owner_surface IN (0,1)),
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  origin TEXT NOT NULL DEFAULT 'channel' CHECK (origin IN ('channel','chat_push_intent')),
+  confirm_always INTEGER NOT NULL DEFAULT 0 CHECK (confirm_always IN (0,1)),
+  destination_robot_id TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_robot_push_grants_created ON robot_push_grants(created_at);
 `;
@@ -186,7 +209,7 @@ DROP INDEX IF EXISTS idx_agent_announcement_delivery_claim;
 ALTER TABLE agent_announcement_events RENAME TO agent_announcement_events_v42;
 ALTER TABLE agent_announcements RENAME TO agent_announcements_v42;
 ALTER TABLE agent_announcement_delivery_schedule RENAME TO agent_announcement_delivery_schedule_v42;
-${announcementTablesDdl(false)}
+${announcementTablesDdl(false, "v43")}
 INSERT INTO agent_announcement_events(${EVENT_V42_COLUMNS})
   SELECT ${EVENT_V42_COLUMNS} FROM agent_announcement_events_v42 ORDER BY sequence;
 INSERT INTO agent_announcements(${ANNOUNCEMENT_V42_COLUMNS})
@@ -205,4 +228,46 @@ UPDATE sqlite_sequence
 DROP TABLE agent_announcement_events_v42;
 DROP TABLE agent_announcements_v42;
 DROP TABLE agent_announcement_delivery_schedule_v42;
+`;
+
+const EVENT_V43_COLUMNS = EVENT_V42_COLUMNS;
+const ANNOUNCEMENT_V43_COLUMNS =
+  `${ANNOUNCEMENT_V42_COLUMNS},origin,title,links_json,requester_installation_id,requester_sender_id,` +
+  "requester_display_name,source_kind,source_id,source_run_id,intent_anchor,confirm_code,expires_at";
+const SCHEDULE_V43_COLUMNS =
+  "announcement_id,target_id,ordinal,target_kind,destination_key,installation_id,provider,connection_id," +
+  "conversation_id,conversation_kind,sender_id,binding_id,robot_id,display_name,status,attempt_count," +
+  "lease_owner,lease_until,available_at,provider_message_id,last_error,delivered_at,memory_retained,created_at,updated_at";
+
+/**
+ * Registry 49→50 (group memory M5): the origin CHECK gains `memory_digest`
+ * and the event-type CHECK gains `digest_cancelled` and `redacted`. Same
+ * rebuild pattern as 42→43: rows and the AUTOINCREMENT cursor are copied.
+ */
+export const ANNOUNCEMENT_MIGRATION_V50 = `
+DROP INDEX IF EXISTS idx_agent_announcement_events_stream;
+DROP INDEX IF EXISTS idx_agent_announcement_delivery_claim;
+DROP INDEX IF EXISTS idx_agent_announcement_robot_rows;
+DROP INDEX IF EXISTS idx_agent_announcements_requests;
+ALTER TABLE agent_announcement_events RENAME TO agent_announcement_events_v49;
+ALTER TABLE agent_announcements RENAME TO agent_announcements_v49;
+ALTER TABLE agent_announcement_delivery_schedule RENAME TO agent_announcement_delivery_schedule_v49;
+${announcementTablesDdl(false, "v50")}
+INSERT INTO agent_announcement_events(${EVENT_V43_COLUMNS})
+  SELECT ${EVENT_V43_COLUMNS} FROM agent_announcement_events_v49 ORDER BY sequence;
+INSERT INTO agent_announcements(${ANNOUNCEMENT_V43_COLUMNS})
+  SELECT ${ANNOUNCEMENT_V43_COLUMNS} FROM agent_announcements_v49;
+INSERT INTO agent_announcement_delivery_schedule(${SCHEDULE_V43_COLUMNS})
+  SELECT ${SCHEDULE_V43_COLUMNS} FROM agent_announcement_delivery_schedule_v49;
+INSERT INTO sqlite_sequence(name,seq)
+  SELECT 'agent_announcement_events',seq FROM sqlite_sequence WHERE name='agent_announcement_events_v49'
+    AND NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name='agent_announcement_events');
+UPDATE sqlite_sequence
+  SET seq=MAX(seq,(SELECT seq FROM sqlite_sequence WHERE name='agent_announcement_events_v49'))
+  WHERE name='agent_announcement_events'
+    AND EXISTS (SELECT 1 FROM sqlite_sequence WHERE name='agent_announcement_events_v49');
+DELETE FROM sqlite_sequence WHERE name='agent_announcement_events_v49';
+DROP TABLE agent_announcement_events_v49;
+DROP TABLE agent_announcements_v49;
+DROP TABLE agent_announcement_delivery_schedule_v49;
 `;

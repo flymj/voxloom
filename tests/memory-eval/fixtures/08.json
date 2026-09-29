@@ -1,0 +1,62 @@
+{
+  "id": "MEM-08",
+  "title": "白天拒绝当晚 Dream",
+  "baseline": "8a6322a",
+  "pending": [
+    {
+      "milestone": "M1-b",
+      "reason": "Dream 忽略 rejected 正文导致重新激活"
+    }
+  ],
+  "days": [
+    {
+      "day": "2026-09-27",
+      "steps": [
+        {
+          "op": "seed",
+          "id": "rejected",
+          "group": "g1",
+          "title": "发布约定",
+          "content": "发布前必须进行 copperfalcon 检查。",
+          "status": "pending"
+        },
+        {
+          "op": "message",
+          "id": "reject",
+          "group": "g1",
+          "actor": "alice",
+          "actor_kind": "human",
+          "text": "先不要沉淀",
+          "mentioned": false
+        },
+        {
+          "op": "message",
+          "id": "discuss",
+          "group": "g1",
+          "actor": "alice",
+          "actor_kind": "human",
+          "text": "发布前必须进行 copperfalcon 检查。",
+          "mentioned": false
+        },
+        {
+          "op": "dream",
+          "group": "g1",
+          "outputs": [
+            {
+              "summary": "今日讨论发布约定。",
+              "entries": [
+                {
+                  "title": "发布约定",
+                  "content": "发布前必须进行 copperfalcon 检查。",
+                  "source_handles": [
+                    "m2"
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

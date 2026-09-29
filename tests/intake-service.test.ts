@@ -86,7 +86,7 @@ describe("durable intake service", () => {
         ...input,
         ...(installationId === undefined ? {} : { installationId }),
       }, {
-        codingExecutionMode: "background", inboxAttemptNumber: 1, maxInboxAttempts: 3,
+        codingExecutionMode: "background", inboxAttemptNumber: 1, maxInboxAttempts: 3, sourceForgetEpoch: 0,
       });
       expect(port.inputs).toHaveLength(1);
       const received = port.inputs[0]!;
@@ -107,17 +107,17 @@ describe("durable intake service", () => {
     const service = new DurableIntakeService(port, fixture.commands);
 
     const first = await service.resolve(input, {
-      codingExecutionMode: "background",
+      codingExecutionMode: "background", sourceForgetEpoch: 0,
       inboxAttemptNumber: 1,
       maxInboxAttempts: 3,
     });
     const replay = await service.resolve(input, {
-      codingExecutionMode: "background",
+      codingExecutionMode: "background", sourceForgetEpoch: 0,
       inboxAttemptNumber: 2,
       maxInboxAttempts: 3,
     });
     const duplicateReplay = await service.resolve(input, {
-      codingExecutionMode: "background",
+      codingExecutionMode: "background", sourceForgetEpoch: 0,
       inboxAttemptNumber: 2,
       maxInboxAttempts: 3,
     });
@@ -152,7 +152,7 @@ describe("durable intake service", () => {
     });
 
     await expect(service.resolve({ ...input, inboxId: "timeout" }, {
-      codingExecutionMode: "background",
+      codingExecutionMode: "background", sourceForgetEpoch: 0,
       inboxAttemptNumber: 1,
       maxInboxAttempts: 3,
     })).rejects.toBeInstanceOf(IntakeDeferredError);
@@ -168,7 +168,7 @@ describe("durable intake service", () => {
       }]);
 
     const recovered = await service.resolve({ ...input, inboxId: "timeout" }, {
-      codingExecutionMode: "background",
+      codingExecutionMode: "background", sourceForgetEpoch: 0,
       inboxAttemptNumber: 2,
       maxInboxAttempts: 3,
     });
@@ -190,7 +190,7 @@ describe("durable intake service", () => {
       new FakePort({ ...codingDecision, brief: undefined }),
       invalidFixture.commands,
     ).resolve({ ...input, inboxId: "malformed" }, {
-      codingExecutionMode: "background",
+      codingExecutionMode: "background", sourceForgetEpoch: 0,
       inboxAttemptNumber: 1,
       maxInboxAttempts: 3,
     });
@@ -205,7 +205,7 @@ describe("durable intake service", () => {
       new FakePort({ ...codingDecision, confidence: 0.42 }),
       confidenceFixture.commands,
     ).resolve({ ...input, inboxId: "medium-confidence" }, {
-      codingExecutionMode: "background",
+      codingExecutionMode: "background", sourceForgetEpoch: 0,
       inboxAttemptNumber: 1,
       maxInboxAttempts: 3,
     });
@@ -227,12 +227,12 @@ describe("durable intake service", () => {
     const service = new DurableIntakeService(port, fixture.commands);
 
     await expect(service.resolve({ ...input, inboxId: "runtime-failed" }, {
-      codingExecutionMode: "background",
+      codingExecutionMode: "background", sourceForgetEpoch: 0,
       inboxAttemptNumber: 1,
       maxInboxAttempts: 2,
     })).rejects.toBeInstanceOf(IntakeDeferredError);
     const terminal = await service.resolve({ ...input, inboxId: "runtime-failed" }, {
-      codingExecutionMode: "background",
+      codingExecutionMode: "background", sourceForgetEpoch: 0,
       inboxAttemptNumber: 2,
       maxInboxAttempts: 2,
     });
@@ -265,7 +265,7 @@ describe("durable intake service", () => {
     const record = await new DurableIntakeService(port, fixture.commands).resolve(
       { ...input, inboxId: "deterministic-runtime-failure" },
       {
-        codingExecutionMode: "background",
+        codingExecutionMode: "background", sourceForgetEpoch: 0,
         inboxAttemptNumber: 1,
         maxInboxAttempts: 3,
       },

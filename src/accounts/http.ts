@@ -120,7 +120,7 @@ export class AccountHttp {
         // Authenticate after streaming the body, so reset/logout cannot race issuance.
         const user = this.#tokenManager(request);
         if (request.method === "GET") return accountJson(200, { tokens: this.store.listAccessTokens(user.userId) });
-        const { token, tokenId, expiresAt } = this.store.issueAccessToken(user.userId, this.origin);
+        const { token, tokenId, expiresAt } = this.store.issueAccessToken(user.userId, this.origin, Date.now());
         return accountJson(201, { token, tokenId, expiresAt });
       }
       const tokenPath = /^\/api\/auth\/v1\/tokens\/([^/]+)$/u.exec(path);
