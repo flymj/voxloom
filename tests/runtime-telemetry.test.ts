@@ -637,3 +637,58 @@ test("purged runs are marked once and then cost neither an RPC nor a per-tick wa
   expect(errors).toEqual(["telemetry_collection_failed"]);
   expect(f.runs().map(run => run.gap)).toEqual(["not_found", "not_found", "not_found"]);
 });
+
+interface PreLedgerReceipt {
+  inboxId: string; installationId: string; sessionId: string; runId: string;
+  clientRequestId: string; createdAt: number; agentId: string; agentRevision: number;
+}
+const preLedgerRegistry = (root: string, rows: PreLedgerReceipt[]) => {
+  const registry = new Database(join(root, "registry.sqlite"), { create: true });
+  cleanups.push(() => registry.close());
+  registry.exec(`CREATE TABLE runs (inbox_id TEXT, installation_id TEXT, runtime_session_id TEXT,
+    runtime_run_id TEXT, client_request_id TEXT, status TEXT, result_text TEXT, error_text TEXT,
+    created_at INTEGER, updated_at INTEGER);
+    CREATE TABLE installations (installation_id TEXT PRIMARY KEY, agent_id TEXT);
+    CREATE TABLE inbox_run_admissions (inbox_id TEXT PRIMARY KEY, agent_revision INTEGER);`);
+  for (const row of rows) {
+    registry.prepare("INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?)").run(
+      row.inboxId, row.installationId, row.sessionId, row.runId, row.clientRequestId, "completed", "", "", row.createdAt, row.createdAt);
+    registry.prepare("INSERT OR IGNORE INTO installations VALUES (?,?)").run(row.installationId, row.agentId);
+    registry.prepare("INSERT OR IGNORE INTO inbox_run_admissions VALUES (?,?)").run(row.inboxId, row.agentRevision);
+  }
+  return registry;
+};
+
+test("a run submitted before the telemetry ledger existed is attributed from the registry instead of reported failed", async () => {
+  const f = await fixture();
+  preLedgerRegistry(f.root, [{ inboxId: "inbox-h", installationId: "host-installation", sessionId: "session-a", runId: "run-h", clientRequestId: "voxloom:host-correlation", createdAt: 1_800_000_000_123, agentId: "host-agent", agentRevision: 7 }]);
+  const errors: string[] = [];
+  const telemetry = f.create({
+    onError: code => { errors.push(code); },
+    dispatch: async (method, params) => method === "runtime.coding.get_run"
+      ? { run: { run_id: "run-h", session_id: "session-a", client_request_id: "voxloom:host-correlation" } }
+      : emptyDispatch(method, params),
+  });
+  const attribution = await telemetry.resolveAttribution("run-h");
+  expect(attribution).toMatchObject({
+    installationId: "host-installation", agentId: "host-agent", agentRevision: 7,
+    correlationId: "host-correlation", startedAt: 1_800_000_000_123,
+  });
+  expect(errors).not.toContain("telemetry_attribution_failed");
+  // The backfill is durable: the second resolution reads the ledger, not the registry.
+  expect(await telemetry.resolveAttribution("run-h")).toMatchObject({ correlationId: "host-correlation" });
+});
+
+test("a run this host never submitted stays unattributable and is still reported", async () => {
+  const f = await fixture();
+  preLedgerRegistry(f.root, [{ inboxId: "inbox-f", installationId: "foreign-installation", sessionId: "session-a", runId: "run-f", clientRequestId: "aerie:foreign", createdAt: 1, agentId: "foreign-agent", agentRevision: 1 }]);
+  const errors: string[] = [];
+  const telemetry = f.create({
+    onError: code => { errors.push(code); },
+    dispatch: async (method, params) => method === "runtime.coding.get_run"
+      ? { run: { run_id: "run-f", session_id: "session-a", client_request_id: "aerie:foreign" } }
+      : emptyDispatch(method, params),
+  });
+  expect(await telemetry.resolveAttribution("run-f")).toBeNull();
+  expect(errors).toContain("telemetry_attribution_failed");
+});
