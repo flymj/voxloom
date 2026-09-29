@@ -69,25 +69,21 @@ Runtime's run identity, not from anything the model says.
 
 ### From Aerie (Chat push intent)
 
-An Agent's **owner** can ask it to push from Aerie. Aerie posts the owner's
-own message to the Agent's **direct** Chat room with a
-`voxloom.push_intent.v2` envelope, using a `vlu_` token that carries the
-`robot_push:initiate` scope. The owner creates that token while signed in with
-a password:
+A person can ask an Agent to push from Aerie. Aerie posts that person's
+own message to the Agent's Chat room with a `voxloom.push_intent.v3` envelope, using any of the person's `vlu_` tokens.
+The person creates a token while signed in with a password:
 
 ```sh
 curl -X POST https://<server>/api/auth/v1/tokens \
   -H 'content-type: application/json' --cookie 'voxloom_session=…' \
-  -d '{"scopes":["robot_push:initiate"]}'
+  -d '{}'
 ```
 
-The run gets `robot_push` only, and every push needs `确认推送 CODE`. The code
-reaches the owner only as a Chat host notice, which Aerie shows as a
-confirmation card, and only the scoped token can answer it (a web session
-posting `确认推送 CODE` in the direct room gets `push_confirm_scope_required`). Web Chat sessions, guests, other users, group rooms and
-Agent-authored messages never get a push path. Revoke the token to end the
-capability (`DELETE /api/auth/v1/tokens/<id>`). The owner decisions and the
-design are in
+The envelope is a semantic trigger: the run gets `robot_push` and pushes
+without a further confirmation step. Status lines reach the sender only as
+Chat host notices, which Aerie shows in the stream.
+Revoke the token to end the capability
+(`DELETE /api/auth/v1/tokens/<id>`). The owner decisions and the design are in
 `docs/superpowers/specs/2026-09-28-aerie-robot-push-via-chat-design.md`.
 
 A refused call fails closed and says why. The tool error carries a stable

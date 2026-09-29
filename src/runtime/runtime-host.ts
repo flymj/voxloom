@@ -1823,7 +1823,7 @@ export class RuntimeHost implements CodingRuntimePort {
     const grant = input.hostGrant;
     const installation = registry.getInstallation(grant.installationId);
     // Chat grants robot_push only through a verified push-intent envelope, and
-    // that policy exists only for Chat (design 2026-09-28, D1–D5).
+    // that policy exists only for Chat (design 2026-09-28).
     if ((installation?.provider === "chat") !== (grant.robotPush !== undefined)) return undefined;
     registry.notifyRobots().recordGrant({
       clientRequestId,
@@ -1838,7 +1838,6 @@ export class RuntimeHost implements CodingRuntimePort {
       ownerSurface: installation !== null && ownerSurfaceEvent({ provider: installation.provider, senderId: grant.senderId }),
       ...(grant.robotPush === undefined ? {} : {
         origin: grant.robotPush.origin,
-        confirmAlways: grant.robotPush.confirmAlways,
         destinationRobotId: grant.robotPush.destinationRobotId,
       }),
     });
@@ -1853,7 +1852,7 @@ export class RuntimeHost implements CodingRuntimePort {
         ? robotPushInstruction(robots.map(({ robot }) => robot))
         : [
           robotPushInstruction(robots.map(({ robot }) => robot)),
-          "这次推送由房间里的用户（Agent 所有者）在 Aerie 中亲自发起。每次 robot_push.send 的结果都是 needs_confirmation：系统会把将要发送的内容和确认码只发给该用户本人，由用户在 Aerie 里点确认后才发送。告诉用户去确认卡片里核对并确认；你看不到确认码，也不要替用户确认。",
+          "这次推送由房间里的用户在 Aerie 中亲自发起，语义命中即发送：robot_push.send 会直接推送到群机器人，没有确认码环节。发送后把结果如实告诉用户。",
           ...(grant.robotPush.destinationRobotId === null ? [] : [
             `用户指定的机器人 ID 是 ${grant.robotPush.destinationRobotId}，只能推送到它；robot_push.list 里标记 requested_by_user 的就是它。`,
           ]),

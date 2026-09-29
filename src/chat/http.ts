@@ -6,8 +6,7 @@ import {
   readAccountJson,
 } from "../accounts/http.ts";
 import { ChatError, humanActor, isGuestUserId, type ChatDirectory, type PublishedAgent } from "./model.ts";
-import { pushIntentEnvelopeSchema, pushIntentMismatch, type PushIntentEnvelope } from "./push-intent.ts";
-import { parseRobotPushCommand } from "../notify/robot-push-command-text.ts";
+import { pushIntentEnvelopeSchema, type PushIntentEnvelope } from "./push-intent.ts";
 import type { AccountStore, AccountUser } from "../accounts/store.ts";
 import { mentionedAgents } from "./mentions.ts";
 import type { ChatStore } from "./store.ts";
@@ -188,7 +187,7 @@ export class ChatHttp {
         return guest ? accountJson(403, { code: "account_required", message: "account_required" })
           : accountJson(200, { tasks: this.options.listTasks?.(user.userId) ?? [] });
       if (path === "/live" && request.method === "GET")
-        return this.#live(request, user.userId, !guest && this.options.auth.pushInitiator(request, user.userId));
+        return this.#live(request, user.userId);
       const cancelMessage = path.match(/^\/rooms\/([^/]+)\/messages\/([^/]+)\/cancel$/u);
       if (cancelMessage !== null && request.method === "POST") {
         const roomId = decodeURIComponent(cancelMessage[1]!);
@@ -217,9 +216,6 @@ export class ChatHttp {
           );
         }
         if (match[2] === "notices" && request.method === "GET") {
-          // Host notices (robot push confirmation prompts) are for a
-          // robot_push:initiate client only (D3/D4): web sessions never read them.
-          if (guest || !this.options.auth.pushInitiator(request, user.userId)) throw new ChatError(403, "push_intent_scope_required");
           return accountJson(200, { notices: store.notices(user.userId, roomId) });
         }
         if (match[2] === "messages" && request.method === "POST") {
@@ -228,26 +224,10 @@ export class ChatHttp {
           const key = request.headers.get("idempotency-key") ?? "";
           let pushIntent: PushIntentEnvelope | undefined;
           if (rawIntent !== undefined) {
-            // D3/D4: only a bearer vlu_ token with robot_push:initiate; never a
-            // web session, a guest or an unscoped token.
-            if (guest || !this.options.auth.pushInitiator(request, user.userId)) throw new ChatError(403, "push_intent_scope_required");
             const parsed = pushIntentEnvelopeSchema.safeParse(rawIntent);
             if (!parsed.success) throw new ChatError(400, "push_intent_invalid");
             pushIntent = parsed.data;
-            const room = store.room(user.userId, roomId);
-            const agentRef = room.kind === "direct" ? store.roomAgent(user.userId, roomId) : null;
-            const problem = pushIntentMismatch(pushIntent, {
-              authorId: humanActor(user).id, body, roomKind: room.kind, initiatorUserId: user.userId,
-              agentOwnerAccountId: agentRef?.ownerAccountId ?? "",
-            });
-            if (problem !== null) throw new ChatError(problem === "push_intent_owner_required" || problem === "push_intent_room_not_direct" ? 403 : 400, problem);
           }
-          // D4: answering a Chat-origin push (确认推送/取消推送 CODE in a direct
-          // room) is part of the push path, so it needs the same scoped client
-          // that received the code. Web sessions, guests and unscoped tokens
-          // cannot answer; the requester-only rule still applies afterwards.
-          if (parseRobotPushCommand(body) !== null && (guest || !this.options.auth.pushInitiator(request, user.userId)) &&
-            store.room(user.userId, roomId).kind === "direct") throw new ChatError(403, "push_confirm_scope_required");
           const replay = store.replayMessage(user.userId, roomId, body, key, pushIntent);
           if (replay !== null) return accountJson(200, { message: replay.message });
           const room = store.room(user.userId, roomId);
@@ -312,8 +292,8 @@ export class ChatHttp {
     }
     return { humans, agents };
   }
-  #live(request: Request, userId: string, pushClient: boolean): Response {
-    const { store, auth } = this.options;
+  #live(request: Request, userId: string): Response {
+    const { store } = this.options;
     const raw =
       request.headers.get("last-event-id") ?? String(store.eventCursor());
     if (!/^\d{1,16}$/u.test(raw) || !Number.isSafeInteger(Number(raw)))
@@ -355,19 +335,8 @@ export class ChatHttp {
           }
           try {
             const events = store.events(userId, cursor);
-            let pushNow: boolean | undefined;
             for (const item of events) {
               if (item.event.type !== "room_removed" && !store.isMember(userId, item.event.roomId)) continue;
-              if (item.event.type === "host_notice") {
-                // Confirmation prompts reach only a robot_push:initiate client
-                // (D4). The scope is re-read per batch, and a skipped notice
-                // still advances the cursor so it can never stall the stream.
-                pushNow ??= pushClient && auth.pushInitiator(request, userId);
-                if (!pushNow) {
-                  cursor = item.sequence;
-                  continue;
-                }
-              }
               controller.enqueue(
                 encoder.encode(
                   `id: ${item.sequence}\ndata: ${JSON.stringify(item.event)}\n\n`,

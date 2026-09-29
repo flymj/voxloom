@@ -55,8 +55,6 @@ export interface RobotPushGrant extends Omit<HostRunGrant, "capabilities" | "rob
   createdAt: number;
   /** `chat_push_intent`: minted from a verified Chat push-intent envelope. */
   origin: "channel" | "chat_push_intent";
-  /** Every push from this grant needs confirmation, whatever the anchor. */
-  confirmAlways: boolean;
   /** When set, a send to any other robot is refused (destination_mismatch). */
   destinationRobotId: string | null;
 }
@@ -437,10 +435,9 @@ export class NotifyRobotStore {
 
   // ── run grants ──────────────────────────────────────────────────────────
   /** Persisted before submit; the broker resolves tool calls by client_request_id. */
-  recordGrant(grant: Omit<RobotPushGrant, "createdAt" | "origin" | "confirmAlways" | "destinationRobotId"> & {
+  recordGrant(grant: Omit<RobotPushGrant, "createdAt" | "origin" | "destinationRobotId"> & {
     createdAt?: number;
     origin?: RobotPushGrant["origin"];
-    confirmAlways?: boolean;
     destinationRobotId?: string | null;
   }): RobotPushGrant {
     const createdAt = grant.createdAt ?? Date.now();
@@ -452,12 +449,12 @@ export class NotifyRobotStore {
        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(client_request_id) DO NOTHING`,
     ).run(grant.clientRequestId, grant.agentId, grant.agentRevision, grant.source, grant.sourceId,
       grant.installationId, grant.senderId, grant.senderDisplayName.slice(0, 500), requestText,
-      grant.ownerSurface ? 1 : 0, createdAt, grant.origin ?? "channel", grant.confirmAlways === true ? 1 : 0,
+      grant.ownerSurface ? 1 : 0, createdAt, grant.origin ?? "channel", 0,
       grant.destinationRobotId ?? null);
     const stored = this.getGrant(grant.clientRequestId)!;
     // A replayed submission may never loosen the recorded policy.
     if (stored.agentId !== grant.agentId || stored.installationId !== grant.installationId || stored.senderId !== grant.senderId ||
-      stored.origin !== (grant.origin ?? "channel") || stored.confirmAlways !== (grant.confirmAlways === true) ||
+      stored.origin !== (grant.origin ?? "channel") ||
       stored.destinationRobotId !== (grant.destinationRobotId ?? null)) {
       throw new Error("robot push grant conflicts with an existing run identity");
     }
@@ -488,7 +485,6 @@ export class NotifyRobotStore {
       ownerSurface: row.owner_surface === 1,
       createdAt: Number(row.created_at),
       origin: row.origin ?? "channel",
-      confirmAlways: row.confirm_always === 1,
       destinationRobotId: row.destination_robot_id ?? null,
     };
   }

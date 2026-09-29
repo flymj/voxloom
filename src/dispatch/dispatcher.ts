@@ -548,12 +548,11 @@ export class Dispatcher {
     try {
       if (this.#admitInbox?.(inbox.inboxId) === false) return;
       const roomPrompt = event.provider === "chat" ? chatRoomPrompt(this.#registry, inbox.inboxId) : null;
-      // Aerie → VoxLoom push intent (design 2026-09-28, D1–D5): only a Chat
-      // direct-room turn by the human initiator with a platform-verified
-      // envelope. It mints a robot_push-only grant; everything else in Chat
-      // keeps granting nothing.
-      const chatPushIntent = event.provider === "chat" && event.pushIntent !== undefined &&
-        event.conversationKind === "direct" && event.senderKind === "human" && roomPrompt !== null
+      // Aerie → VoxLoom push intent (design 2026-09-28): a Chat turn carrying
+      // the envelope, in a direct or group room alike. It mints a
+      // robot_push-only grant whose sends go straight out; every other Chat
+      // turn keeps granting nothing.
+      const chatPushIntent = event.provider === "chat" && event.pushIntent !== undefined && roomPrompt !== null
         ? event.pushIntent : null;
       if (event.conversationKind === "group") {
         if (event.provider === "pzone") {
@@ -682,26 +681,6 @@ export class Dispatcher {
             memoryRefs: command.memoryRefs,
           });
           workspace.markInboundMessageReplied(inbox.inboxId);
-          this.#registry.completeInbox(inbox.inboxId);
-          return;
-        }
-      }
-      if (admission === null && roomPrompt !== null && event.provider === "chat" && event.conversationKind === "direct" &&
-        event.senderKind === "human" && event.messageType === "text") {
-        // `确认推送 CODE` / `取消推送 CODE` in a Chat direct room. Only the
-        // requester can answer (store rule); the code reached them only as a
-        // host notice. Routine commands stay unavailable in Chat.
-        const pushReply = handleRobotPushCommand({
-          registry: this.#registry,
-          installationId: installation.installationId,
-          senderId: event.senderId,
-          text: event.text,
-          inboxId: inbox.inboxId,
-          now,
-        });
-        if (pushReply !== null) {
-          this.#enqueuePlain(inbox, pushReply, now);
-          workspace?.markInboundMessageReplied(inbox.inboxId);
           this.#registry.completeInbox(inbox.inboxId);
           return;
         }
@@ -1201,7 +1180,6 @@ export class Dispatcher {
                     capabilities: ["robot_push"] as const,
                     robotPush: {
                       origin: "chat_push_intent" as const,
-                      confirmAlways: true as const,
                       destinationRobotId: chatPushIntent.destinationRobotId,
                     },
                   },
