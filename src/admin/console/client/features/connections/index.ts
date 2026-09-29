@@ -12,7 +12,7 @@ function seenLabel(value: unknown): string {
 }
 
 export function createConnectionsPage(ctx: FeatureContext): FeaturePage {
-  const node = el("section", "page"), list = el("div", "panel"), editor = el("div"), message = status(); node.dataset.feature = "connections";
+  const node = el("section", "page"), list = el("div", "object-list"), editor = el("div"), message = status(); node.dataset.feature = "connections";
   let rows: Connection[] = [], agents: Agent[] = [], discovered: Conversation[] = [], installations: Installation[] = [];
   let form: ReturnType<typeof createFeatureForm> | undefined;
   let disposed = false, busy = false, epoch = 0, readEpoch = 0, navigation = 0, blocked = false, acceptedRead = false;

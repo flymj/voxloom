@@ -9,7 +9,7 @@ type Conflict = { scope: string; kind: "candidate" | "bundle"; id: string; lates
 export function createKnowledgePage(ctx: FeatureContext): FeaturePage {
   const node = el("section", "feature-page"), catalog = el("section", "panel"), privateSection = el("section", "panel");
   const catalogMessage = status(), directory = el("div", "object-list"), releases = el("div"), queryHost = el("div"), answer = el("pre"); answer.id = "knowledge-answer";
-  const selectorHost = el("div"), privateMessage = status(), records = el("div"), editorHost = el("div"), conflictsHost = el("div");
+  const selectorHost = el("div"), privateMessage = status(), records = el("div", "object-list"), editorHost = el("div"), conflictsHost = el("div");
   catalog.append(el("h2", "", "账号可见 KnowLoom 知识资源"), note("目录、查询和发布版本。此处不会自动为 Agent 绑定知识库。"), catalogMessage, directory, releases, queryHost, answer);
   privateSection.append(el("h2", "", "会话实例知识：动态经验与静态副本"), note("请显式选择目标实例；知识不会在实例间共享。"), selectorHost, privateMessage, records, conflictsHost, editorHost);
   node.append(el("h1", "", "知识"), catalog, privateSection);
