@@ -17,13 +17,27 @@ info() { printf '\033[1;34m[deploy]\033[0m %s\n' "$*"; }
 
 info "target: ${REMOTE_USER}@${REMOTE_HOST}:${REMOTE_DIR}"
 
-info "step 1/6 — local verify"
+info "step 1/7 — local verify"
 bun run verify
 
-info "step 2/6 — push to alibaba"
+info "step 2/7 — KnowLoom contract preflight on the target"
+# Per-Run knowledge scopes hard-fail every run whose captured KB set cannot be
+# served, and the user only ever sees a generic "this turn did not finish"
+# card. An upstream KnowLoom that ignores response_format=json (markdown
+# catalog) or a missing endpoint are both deploy prerequisites, so probe them
+# before anything on the target is pushed, pulled or restarted.
+scp ${SSH_OPTS} scripts/knowloom-contract-probe.sh \
+  "${REMOTE_USER}@${REMOTE_HOST}:${REMOTE_TMPDIR}/knowloom-contract-probe.sh"
+ssh ${SSH_OPTS} "${REMOTE_USER}@${REMOTE_HOST}" bash -s <<EOF
+set -euo pipefail
+chmod +x "${REMOTE_TMPDIR}/knowloom-contract-probe.sh"
+"${REMOTE_TMPDIR}/knowloom-contract-probe.sh" "${REMOTE_DATA_DIR}"
+EOF
+
+info "step 3/7 — push to alibaba"
 git push alibaba HEAD:master
 
-info "step 3/6 — update exact VoxLoom and Runtime revisions and build candidate"
+info "step 4/7 — update exact VoxLoom and Runtime revisions and build candidate"
 ssh ${SSH_OPTS} "${REMOTE_USER}@${REMOTE_HOST}" bash -s <<EOF
 set -euo pipefail
 export PATH="\$HOME/.bun/bin:\$PATH"
@@ -47,7 +61,7 @@ bunx bun@${BUN_VERSION} run typecheck
 bunx bun@${BUN_VERSION} run compile
 EOF
 
-info "step 4/6 — stop readers, back up state, gate the candidate, and atomically restart"
+info "step 5/7 — stop readers, back up state, gate the candidate, and atomically restart"
 ssh ${SSH_OPTS} "${REMOTE_USER}@${REMOTE_HOST}" bash -s <<EOF
 set -euo pipefail
 export PATH="\$HOME/.bun/bin:\$PATH"
@@ -262,7 +276,7 @@ services_stopped=0
 trap - EXIT
 EOF
 
-info "step 5/6 — verify embedded source revisions and registry identity"
+info "step 6/7 — verify embedded source revisions and registry identity"
 ssh ${SSH_OPTS} "${REMOTE_USER}@${REMOTE_HOST}" bash -s <<EOF
 set -euo pipefail
 export PATH="\$HOME/.bun/bin:\$PATH"
@@ -323,7 +337,7 @@ disk_identity="\$(stat -Lc '%d:%i' "${REMOTE_DATA_DIR}/registry.sqlite")"
 test "\$disk_identity" = "\$registry_identity"
 EOF
 
-info "step 6/6 — process health"
+info "step 7/7 — process health"
 ssh ${SSH_OPTS} "${REMOTE_USER}@${REMOTE_HOST}" "systemctl --user --no-pager --full status voxloom.service voxloom-console.service | sed -n '1,32p'"
 
 info "done. console: http://${REMOTE_HOST}:47821/"
