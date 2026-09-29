@@ -11,7 +11,7 @@
 .topbar { min-height: 54px; display: flex; align-items: center; gap: 16px; padding: 8px 24px; background: var(--surface); border-bottom: 1px solid var(--line); font-size: 11px; }
 .breadcrumbs { color: var(--muted); margin-right: auto; }
 .identity { overflow-wrap: anywhere; }
-.page { max-width: 1800px; margin: auto; padding: 22px 24px; }
+.page, .feature-page { max-width: 1800px; margin: auto; padding: 22px 24px; }
 .page-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 18px; }
 .page-head .hint { margin: 5px 0 0; font-size: 11px; }
 .workspace-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; align-items: start; }
@@ -43,14 +43,14 @@
   .sidebar .brand { padding: 0; }
   .primary-nav { flex-direction: row; align-items: center; flex-wrap: wrap; margin-top: 10px; }
   .workspace-label, .sidebar-foot { display: none; }
-  .page { padding: 18px 16px; }
+  .page, .feature-page { padding: 18px 16px; }
   .topbar { padding: 8px 16px; }
   .workspace-grid.has-detail .list-panel { display: none; }
   .editor-layout { grid-template-columns: 130px minmax(0, 1fr); gap: 12px; }
   .page-head { align-items: flex-start; flex-wrap: wrap; }
 }
 @media (max-width: 520px) {
-  .page { padding: 16px 11px; }
+  .page, .feature-page { padding: 16px 11px; }
   h1 { font-size: 20px; }
   .editor-layout { display: flex; flex-direction: column; gap: 12px; }
   .settings-nav { position: static; flex-direction: row; overflow-x: auto; width: 100%; padding-bottom: 4px; }

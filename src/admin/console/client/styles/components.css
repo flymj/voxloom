@@ -93,3 +93,12 @@ fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
 .object-list > .panel > button { margin: 12px 8px 0 0; }
 .object-list > h2 { margin: 12px 2px 0; }
 .object-list > button { align-self: flex-start; }
+/* A list-level toolbar stays on one row; the column layout would otherwise
+   stack each action button on its own line. */
+.object-list > .button-row { display: flex; flex-wrap: wrap; gap: 8px; }
+/* Section panels that wrap an object list (knowledge catalog, personal
+   records) need the same internal breathing room as the cards themselves. */
+.feature-page > .panel { padding: 14px 18px 16px; }
+.feature-page > .panel > h2 { margin: 0 0 8px; }
+.feature-page > .panel > .note { margin: 3px 0; }
+.feature-page > .panel > .object-list { margin-top: 12px; }
