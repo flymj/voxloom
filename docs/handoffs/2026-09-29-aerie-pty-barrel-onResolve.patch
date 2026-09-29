@@ -1,0 +1,19 @@
+diff --git a/scripts/build-cli-unified.mjs b/scripts/build-cli-unified.mjs
+index 349e32c7..c36e554c 100644
+--- a/scripts/build-cli-unified.mjs
++++ b/scripts/build-cli-unified.mjs
+@@ -105,10 +105,12 @@ const tuiKitPeerPlugin = createTuiKitPeerPlugin(cliTuiRoot);
+ const runtimeSourcePlugin = {
+   name: "exact-embedded-runtime-source",
+   setup(builder) {
+-    builder.onResolve({ filter: /^@aerie\/agent-core(?:\/hooks)?$/ }, (args) => ({
++    builder.onResolve({ filter: /^@aerie\/agent-core(?:\/(?:hooks|pty))?$/ }, (args) => ({
+       path: args.path.endsWith("/hooks")
+         ? resolve(runtimeRoot, "agent-core/src/tool-execution/hook-engine.ts")
+-        : resolve(runtimeRoot, "agent-core/src/index.ts"),
++        : args.path.endsWith("/pty")
++          ? resolve(runtimeRoot, "agent-core/src/pty/index.ts")
++          : resolve(runtimeRoot, "agent-core/src/index.ts"),
+     }));
+   },
+ };
