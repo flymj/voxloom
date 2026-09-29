@@ -85,6 +85,8 @@ export async function featureHarness(modulePath: string, exportName: string, req
   const document: any = { activeElement: null };
   document.createElement = (tag: string) => new TestNode(tag.toUpperCase(), document);
   document.createTextNode = (text: string) => { const node = new TestNode("#text", document); node.textContent = text; return node; };
+  // Namespaces are a browser concern; the stub models an SVG node like any other.
+  document.createElementNS = (_namespace: string, tag: string) => document.createElement(tag);
   document.body = document.createElement("body");
   document.getElementById = (id: string) => document.body.querySelector("#" + id);
   document.querySelectorAll = (selector: string) => document.body.querySelectorAll(selector);

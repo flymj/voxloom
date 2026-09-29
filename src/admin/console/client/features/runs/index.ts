@@ -5,6 +5,7 @@ import { taskDetails } from "./view.ts";
 
 export function createRunsPage(ctx: FeatureContext): FeaturePage {
   const node = el("section", "page"), heading = el("header", "page-head"), message = status();
+  node.dataset.design = "v2";
   const summary = el("div", "panel"), toolbar = el("div", "table-toolbar"), list = el("div", "panel"), detailHost = el("div", "detail");
   let disposed = false, epoch = 0, detailEpoch = 0, busy = false, conflict = false;
   let installationId = "", state = "", selectedId = "", detail: TaskDetail | null = null;
@@ -38,7 +39,7 @@ export function createRunsPage(ctx: FeatureContext): FeaturePage {
   function renderList() {
     list.replaceChildren(); if (!installationId) { list.append(note("请选择会话实例查看任务。")); return; }
     if (!tasks.length) { list.append(note(listLoaded ? "此范围暂无任务。" : "尚未读取该范围任务，请点击刷新重试。")); return; }
-    const table = el("table", "agents-table"), head = el("tr"), body = el("tbody");
+    const table = el("table", "agents-table fluid"), head = el("tr"), body = el("tbody");
     for (const label of ["任务", "执行状态", "尝试", "请求摘要", "集成", "通知", "已知时间"]) head.append(el("th", "", label));
     const thead = el("thead"); thead.append(head); table.append(thead, body);
     for (const task of tasks) {
@@ -94,7 +95,7 @@ export function createRunsPage(ctx: FeatureContext): FeaturePage {
     try {
       guard(e); const [scopes, aggregate] = await Promise.all([ctx.request("/installations"), ctx.request("/tasks")]); guard(e);
       installations = scopes as typeof installations; const counts = aggregate as { total: number; states: Record<string, number> };
-      summary.replaceChildren(el("h2", "", "任务总览 · " + counts.total)); for (const [key, count] of Object.entries(counts.states)) summary.append(note(`${taskState(key)}：${count}`));
+      const summaryTitle = el("div", "panel-title"); summaryTitle.append(el("h2", "", "任务总览"), el("span", "", "合计 " + counts.total)); summary.replaceChildren(summaryTitle); for (const [key, count] of Object.entries(counts.states)) summary.append(note(`${taskState(key)}：${count}`));
       if (!installations.some(i => i.installationId === installationId)) {
         // Rows belong to the scope that loaded them; a scope that disappeared
         // must not leave its rows behind for the next render.
@@ -103,7 +104,10 @@ export function createRunsPage(ctx: FeatureContext): FeaturePage {
       message.textContent = ""; render(); if (installationId) await loadTasks();
     } catch (error) { if (e === epoch) showError(error); }
   }
-  heading.append(el("h1", "", "运行记录"), note("编程任务的执行、归属、仓库授权与投递分别核对。")); node.append(heading, message, summary, toolbar, list, detailHost); render();
+  const titleWrap = el("div"), titleLine = el("div", "title-line");
+  titleLine.append(el("h1", "", "运行记录"));
+  titleWrap.append(titleLine, note("编程任务的执行、归属、仓库授权与投递分别核对。"));
+  heading.append(titleWrap); node.append(heading, message, summary, toolbar, list, detailHost); render();
   return { node, isDirty: () => false, isBusy: () => busy, beforeLeave: async () => { if (!current()) return true; return !busy; }, refresh,
     dispose() { disposed = true; epoch++; detailEpoch++; if (pendingDialog?.isConnected) ctx.dialogs.reset(); pendingDialog = null; pendingAcceptance.clear(); busy = false; detail = null; tasks = []; installations = []; selectedId = installationId = ""; listLoaded = false; loadedScope = ""; node.replaceChildren(); } };
 }

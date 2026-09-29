@@ -1,5 +1,5 @@
 import type { EditorView } from "../../core/editor.ts";
-import { button, check, el, field, input, note, select, status, tableScroll } from "../../ui/dom.ts";
+import { button, check, el, field, icon, input, note, select, status, tableScroll } from "../../ui/dom.ts";
 import { emptyAgentDraft, limitKeys, qcaReady, validateAgentSelection, type AgentDraft, type AgentRecord, type ModelChoices } from "./model.ts";
 import { BUILTIN_AGENT_INSTRUCTIONS } from "voxloom:agent-instructions";
 
@@ -8,27 +8,38 @@ export function createAgentList(filters: ListFilters, actions: {
   create(): void; reload(): void; select(id: string | null): void;
   edit(id: string): void; toggle(agent: AgentRecord): void;
 }) {
-  const node = el("section", "page");
-  const header = el("header", "page-head"); const title = el("div");
-  title.append(el("h1", "", "Agents"), note("配置能力与行为。保存配置不会运行 Agent 或发送消息。"));
-  header.append(title, button("创建 Agent", actions.create, "button primary"));
+  const node = el("section", "page"); node.dataset.design = "v2";
+  const header = el("header", "page-head");
+  const titleWrap = el("div"); const titleLine = el("div", "title-line");
+  const totalPill = el("span", "total-pill"); totalPill.hidden = true;
+  titleLine.append(el("h1", "", "Agents"), totalPill, el("span", "tag scope", "能力与行为"));
+  titleWrap.append(titleLine, note("配置能力与行为。保存配置不会运行 Agent 或发送消息。"));
+  const headActions = el("div", "buttons");
+  const create = button("创建 Agent", actions.create, "button primary");
+  const reload = button("重新加载", actions.reload);
+  headActions.append(create, reload);
+  header.append(titleWrap, headActions);
   const layout = el("div", "workspace-grid"); const panel = el("section", "panel list-panel");
   panel.setAttribute("aria-label", "Agent 列表");
   const toolbar = el("div", "table-toolbar");
   const search = input("agent-search", filters.search, "search"); search.placeholder = "搜索名称、模型…";
+  search.setAttribute("aria-label", "搜索 Agent");
+  const searchLabel = el("label", "search"); searchLabel.append(icon("search"), search);
   const kind = select("agent-kind-filter", [["all", "全部类型"], ["local", "本地"], ["qca", "QCA"]], filters.kind);
   const enabled = select("agent-status-filter", [["all", "全部状态"], ["enabled", "已启用"], ["disabled", "已停用"]], filters.enabled);
-  const reload = button("重新加载", actions.reload);
-  toolbar.append(field("搜索 Agent", search), field("类型", kind), field("状态", enabled), reload);
-  const message = status(); const table = el("table", "agents-table"); const tableWrap = tableScroll(table);
+  toolbar.append(searchLabel, field("类型", kind), field("状态", enabled));
+  const message = status(); const summary = el("div", "summary-line"); summary.hidden = true;
+  const table = el("table", "agents-table"); const tableWrap = tableScroll(table);
   const thead = el("thead"); const tr = el("tr");
   for (const name of ["Agent / 标识", "类型 / 能力", "模型 / 远端目标", "修订", "状态"]) { const th = el("th", "", name); th.setAttribute("scope", "col"); tr.append(th); }
   thead.append(tr); const body = el("tbody"); table.append(thead, body);
-  const footer = el("div", "table-foot"); panel.append(toolbar, message, tableWrap, footer);
+  const footer = el("div", "table-foot"); const tally = el("span"); const hint = el("span", "", "选择一行查看详情"); hint.hidden = true;
+  footer.append(tally, hint); panel.append(toolbar, message, summary, tableWrap, footer);
   const detail = el("aside", "panel detail"); detail.setAttribute("aria-label", "选中 Agent 详情"); detail.tabIndex = -1;
   layout.append(panel, detail); node.append(header, layout);
   const rowButtons = new Map<string, HTMLButtonElement>();
   let records: AgentRecord[] = [], selected: string | null = null, loading = false, messageText = "", busy = false, loaded = false;
+  const tallySpan = (count: number, label: string) => { const item = el("span"); item.append(el("strong", "", String(count)), document.createTextNode(label)); return item; };
   function rows() {
     const query = filters.search.trim().toLocaleLowerCase();
     const visible = records.filter(agent => (!query || (agent.displayName + " " + agent.modelId).toLocaleLowerCase().includes(query))
@@ -45,22 +56,31 @@ export function createAgentList(filters: ListFilters, actions: {
       const capabilities = el("td"); capabilities.append(el("span", "", agent.kind === "local" ? "本地" : "QCA"), el("span", "agent-sub", agent.capabilityPacks.join(" · ")));
       const target = el("td", "mono", agent.kind === "qca" ? agent.qcaAgentId : agent.modelId);
       if (agent.kind === "qca") target.append(el("span", "agent-sub", "环境 · " + agent.qcaEnvironmentId));
-      row.append(name, capabilities, target, el("td", "mono", "v" + agent.revision), el("td", agent.enabled ? "status-on" : "muted", agent.enabled ? "已启用" : "已停用"));
+      const state = el("td"); state.append(el("span", agent.enabled ? "status" : "status off", agent.enabled ? "已启用" : "已停用"));
+      row.append(name, capabilities, target, el("td", "mono", "v" + agent.revision), state);
       body.append(row);
     }
-    footer.textContent = loading ? "正在读取 Agent…" : !loaded ? "尚未读取完整 Agent 列表" : `显示 ${visible.length} / ${records.length} 个 Agent`;
+    summary.hidden = !loaded; summary.replaceChildren();
+    if (loaded) { const on = records.filter(agent => agent.enabled).length; summary.append(tallySpan(on, "个已启用"), tallySpan(records.length - on, "个已停用")); }
+    tally.textContent = loading ? "正在读取 Agent…" : !loaded ? "尚未读取完整 Agent 列表" : `显示 ${visible.length} / ${records.length} 个 Agent`;
+    hint.hidden = !loaded;
     if (!loading && visible.length === 0) {
       const empty = !loaded ? "尚未读取 Agent 列表，请重新加载。" : records.length ? "没有匹配的 Agent，请调整筛选。" : "还没有 Agent。点击「创建 Agent」开始配置。";
       const row = el("tr"), cell = el("td", "empty", empty); cell.colSpan = 5; row.append(cell); body.append(row);
     }
   }
+  const initials = (name: string) => { const chars = Array.from(name.trim()); return (chars.slice(0, 2).join("") || "A").toUpperCase(); };
   function details() {
     detail.replaceChildren(); const agent = records.find(item => item.agentId === selected);
     detail.hidden = !agent;
     layout.className = "workspace-grid" + (agent ? " has-detail" : "");
     if (!agent) return;
-    const heading = el("header", "detail-head"); heading.append(el("h2", "", agent.displayName), button("关闭详情", () => actions.select(null), "button small"));
-    const content = el("div", "detail-body"); content.append(el("p", "mono", agent.agentId));
+    const heading = el("header", "detail-head");
+    const identity = el("div", "detail-heading"); identity.append(el("span", "agent-icon", initials(agent.displayName)));
+    const titleBox = el("div", "detail-title"); titleBox.append(el("h2", "", agent.displayName), el("p", "mono", agent.agentId));
+    identity.append(titleBox, el("span", agent.enabled ? "status" : "status off", agent.enabled ? "已启用" : "已停用"));
+    heading.append(identity, button("关闭详情", () => actions.select(null), "button small"));
+    const content = el("div", "detail-body");
     const properties = el("dl", "properties");
     const targetProperties = agent.kind === "qca" ? [["远端 Agent", agent.qcaAgentId], ["远端环境", agent.qcaEnvironmentId]] : [["模型", agent.modelId]];
     for (const [key, value] of [["执行位置", agent.kind === "local" ? "本地 Agent" : "QCA Agent"], ...targetProperties, ["修订", "v" + agent.revision], ["状态", agent.enabled ? "已启用" : "已停用"], ["能力", agent.capabilityPacks.join(" · ")], ["知识库", agent.knowloomKbs.join("、") || "未关联"], ["技能", agent.skills.map(skill => skill.name).join("、") || "未绑定"], ["PZone", agent.pzoneAccess]]) { properties.append(el("dt", "", key), el("dd", "", value)); }
@@ -68,7 +88,8 @@ export function createAgentList(filters: ListFilters, actions: {
     // Capture the displayed target; never read selection after confirmation.
     const toggle = button(agent.enabled ? "停用 Agent" : "启用 Agent", () => actions.toggle(structuredClone(agent)));
     edit.disabled = busy; toggle.disabled = busy; buttons.append(edit, toggle);
-    content.append(properties, el("h3", "", "指令"), el("pre", "instruction-summary", agent.instructions), buttons, note("启停为独立操作。修改仅在服务器确认保存后生效。"));
+    const instructionHead = el("div", "section-heading"); instructionHead.append(el("h3", "", "指令"));
+    content.append(properties, instructionHead, el("pre", "instruction-summary", agent.instructions), buttons, note("启停为独立操作。修改仅在服务器确认保存后生效。"));
     detail.append(heading, content);
   }
   search.addEventListener("input", () => { filters.search = search.value; rows(); });
@@ -79,7 +100,8 @@ export function createAgentList(filters: ListFilters, actions: {
     update(next: AgentRecord[], id: string | null, pending: boolean, text: string, actionBusy: boolean, hasLoaded: boolean) {
       const previous = selected;
       records = next; selected = id; loading = pending; messageText = text; busy = actionBusy; loaded = hasLoaded;
-      message.textContent = messageText; message.hidden = !messageText; reload.disabled = loading || busy;
+      message.textContent = messageText; message.hidden = !messageText; reload.disabled = loading || busy; search.disabled = busy;
+      totalPill.textContent = loaded ? String(records.length) : ""; totalPill.hidden = !loaded;
       node.setAttribute("aria-busy", String(loading)); rows(); details();
       if (selected !== previous) {
         if (!detail.hidden) detail.focus();
@@ -95,8 +117,12 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   change(draft: AgentDraft): void; save(): void; back(): void; reload(): void; reloadModels(): void;
   confirmInstructionReset?(): Promise<boolean>;
 }, initialSection = "basic") {
-  const node = el("section", "page editor-page"); const header = el("header", "page-head");
-  const identity = el("div"); const title = el("h1", "", initial.objectId ? "完整配置" : "创建 Agent"); const revision = note("", "mono muted"); identity.append(title, revision);
+  const node = el("section", "page editor-page"); node.dataset.design = "v2";
+  const header = el("header", "page-head");
+  const identity = el("div"); const titleLine = el("div", "title-line");
+  const title = el("h1", "", initial.objectId ? "完整配置" : "创建 Agent"); const revisionPill = el("span", "total-pill", initial.objectId ? "v" + initial.revision : "新建");
+  titleLine.append(title, revisionPill);
+  const revision = note("", "mono muted"); identity.append(titleLine, revision);
   const tools = el("div", "buttons"); const saveState = status();
   const back = button("返回列表", actions.back); const cancel = button("取消", actions.back); const save = button("保存配置", requestSave, "button primary");
   tools.append(saveState, back, cancel, save); header.append(identity, tools);
@@ -289,6 +315,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
       fields.disabled = saving; save.disabled = saving || !!selectionError() || (next.objectId !== null && !next.dirty); back.disabled = saving; cancel.disabled = saving; reload.disabled = saving;
       for (const control of navButtons.values()) control.disabled = saving;
       revision.textContent = next.objectId ? `${next.objectId} · 基于 v${next.revision}` : "新配置 · 尚未创建";
+      revisionPill.textContent = next.objectId ? "v" + next.revision : "新建";
       saveState.textContent = saving ? "正在保存…" : next.dirty ? "有未保存更改" : "配置已同步";
       const message = next.error || selectionError() || ""; error.textContent = message; error.hidden = !message;
       title.textContent = next.objectId ? "完整配置 · " + (next.draft?.displayName || "Agent") : "创建 Agent";

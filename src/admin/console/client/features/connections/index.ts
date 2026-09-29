@@ -12,7 +12,7 @@ function seenLabel(value: unknown): string {
 }
 
 export function createConnectionsPage(ctx: FeatureContext): FeaturePage {
-  const node = el("section", "page"), list = el("div", "object-list"), editor = el("div"), message = status(); node.dataset.feature = "connections";
+  const node = el("section", "page"), header = el("header", "page-head"), headActions = el("div", "buttons"), list = el("div", "object-list"), editor = el("div"), message = status(); node.dataset.feature = "connections"; node.dataset.design = "v2";
   let rows: Connection[] = [], agents: Agent[] = [], discovered: Conversation[] = [], installations: Installation[] = [];
   let form: ReturnType<typeof createFeatureForm> | undefined;
   let disposed = false, busy = false, epoch = 0, readEpoch = 0, navigation = 0, blocked = false, acceptedRead = false;
@@ -52,8 +52,8 @@ export function createConnectionsPage(ctx: FeatureContext): FeaturePage {
     if (form && !(await beforeLeave())) return;
     if (!current() || isBusy() || blocked) return; close(); action();
   }
-  function control(label: string, action: () => void, mutate = true) {
-    const b = button(label, () => { if (!current() || !b.isConnected || isBusy() || (mutate && (!writable() || blocked))) return; action(); });
+  function control(label: string, action: () => void, mutate = true, className = "button") {
+    const b = button(label, () => { if (!current() || !b.isConnected || isBusy() || (mutate && (!writable() || blocked))) return; action(); }, className);
     b.disabled = mutate && (!writable() || blocked); return b;
   }
   function fail() { readEpoch++; blocked = true; acceptedRead = false; message.textContent = "操作未完成；未自动重发。请重新读取并接受最新状态后再操作，草稿已保留，凭据已清空。"; }
@@ -143,8 +143,11 @@ export function createConnectionsPage(ctx: FeatureContext): FeaturePage {
     try { await write("/channels/" + encodeURIComponent(item.connectionId) + (item.enabled ? "/disable" : "/enable"), { expectedRevision: item.revision }, "POST", e, value => parseConnectionMutation(value, { connectionId: item.connectionId, provider: item.provider, revision: item.revision, fields: { enabled: !item.enabled } })); close(); await load(); }
     catch { /* Safe message is set by write. */ } finally { busy = false; }
   }
+  function renderHeadActions() {
+    headActions.replaceChildren(reload, accept, control("接入连接", () => { void choose(() => configure("dingtalk")); }, true, "button primary"));
+  }
   function render() {
-    list.replaceChildren(); list.append(control("接入连接", () => { void choose(() => configure("dingtalk")); }));
+    list.replaceChildren(); renderHeadActions();
     for (const item of rows) {
       const identity = [item.provider, item.clientId, ...(item.robotCode && item.robotCode !== item.clientId ? [item.robotCode] : [])].join(" · ");
       const row = el("article", "panel"); row.append(el("h3", "", item.displayName), note(identity), note(`修订 ${item.revision} · 凭据版本 ${item.secretGeneration} · ${item.healthStale ? "stale" : item.healthState} · ${item.enabled ? "启用" : "停用"}`), note("默认 Agent：" + (agents.find(a => a.agentId === item.defaultAgentId)?.displayName ?? "未设置")));
@@ -152,8 +155,8 @@ export function createConnectionsPage(ctx: FeatureContext): FeaturePage {
       if (item.provider === "dingtalk" || item.provider === "feishu") row.append(control("发送测试", () => { void choose(() => smoke(item)); })); list.append(row);
     }
     if (!rows.length) list.append(note("尚无连接。"));
-    const discovery = el("section", "panel"), table = el("table", "agents-table"), head = el("tr"), thead = el("thead"), body = el("tbody");
-    discovery.append(el("h2", "", "已发现会话"));
+    const discovery = el("section", "panel"), table = el("table", "agents-table fluid"), head = el("tr"), thead = el("thead"), body = el("tbody");
+    const discoveryTitle = el("div", "panel-title"); discoveryTitle.append(el("h2", "", "已发现会话")); discovery.append(discoveryTitle);
     for (const label of ["会话", "渠道 / 连接", "类型", "绑定状态", "最近发现"]) head.append(el("th", "", label)); thead.append(head);
     for (const conversation of discovered) {
       const installation = installations.find(i => i.connectionId === conversation.connectionId && i.conversationId === conversation.conversationId), row = el("tr");
@@ -168,6 +171,13 @@ export function createConnectionsPage(ctx: FeatureContext): FeaturePage {
     const e = epoch; const answer = await ctx.dialogs.ask("接受最新状态", "将放弃草稿并使用刚读取的版本；不会重发失败操作。", [["no", "继续编辑"], ["yes", "放弃草稿并接受"]], "no");
     if (!current() || e !== epoch || answer !== "yes") return; blocked = false; acceptedRead = false; close(); message.textContent = "已接受最新状态。"; render();
   })(); });
-  node.append(el("h1", "", "连接"), reload, accept, message, list, editor);
+  const titleWrap = el("div"), titleLine = el("div", "title-line");
+  titleLine.append(el("h1", "", "连接"));
+  titleWrap.append(titleLine, note("接入入站渠道；发现会话、绑定与授权均在会话绑定页显式进行。"));
+  // Populate once at creation so a failed first read still leaves the reload
+  // and accept controls reachable; render() re-creates them with fresh state.
+  renderHeadActions();
+  header.append(titleWrap, headActions);
+  node.append(header, message, list, editor);
   return { node, isDirty, isBusy, beforeLeave, refresh, dispose() { disposed = true; busy = false; epoch++; readEpoch++; navigation++; completion = null; lastSaved = undefined; form?.dispose(); form = undefined; rows = []; agents = []; discovered = []; installations = []; message.textContent = ""; list.replaceChildren(); } };
 }

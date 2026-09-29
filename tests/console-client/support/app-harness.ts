@@ -19,6 +19,7 @@ export class NodeStub {
   set innerHTML(_value: string) { throw new Error("HTML injection sink used"); }
   append(...nodes: Array<NodeStub | string>) { for (const item of nodes) { const child = typeof item === "string" ? this.ownerDocument.createTextNode(item) : item; child.remove(); child.parentNode = this; this.children.push(child); } }
   appendChild(node: NodeStub) { this.append(node); return node; }
+  prepend(...nodes: Array<NodeStub | string>) { const made = nodes.map(item => typeof item === "string" ? this.ownerDocument.createTextNode(item) : item); for (const child of made) { child.remove(); child.parentNode = this; } this.children.unshift(...made); }
   replaceChildren(...nodes: NodeStub[]) { for (const child of this.children) child.parentNode = null; this.children = []; this.text = ""; this.append(...nodes); }
   remove() { if (this.parentNode) { this.parentNode.children = this.parentNode.children.filter(child => child !== this); this.parentNode = null; } }
   setAttribute(key: string, value: string) { this.attributes.set(key, value); if (["id", "name", "type", "class"].includes(key)) (this as any)[key === "class" ? "className" : key] = value; }
@@ -47,6 +48,8 @@ export async function harness(options: { agents?: ReturnType<typeof fakeAgent>[]
   const document: any = { activeElement: null };
   document.createElement = (tag: string) => new NodeStub(tag.toUpperCase(), document);
   document.createTextNode = (text: string) => { const node = new NodeStub("#text", document); node.textContent = text; return node; };
+  // Namespaces are a browser concern; the stub models an SVG node like any other.
+  document.createElementNS = (_namespace: string, tag: string) => document.createElement(tag);
   const root: NodeStub = document.createElement("main"); root.id = "console-root";
   document.body = document.createElement("body"); document.body.append(root);
   document.getElementById = (id: string) => [root, ...document.body.querySelectorAll("*")].find((node: NodeStub) => node.id === id) ?? null;
@@ -117,7 +120,7 @@ export async function harness(options: { agents?: ReturnType<typeof fakeAgent>[]
   new Function("document", "window", "location", "history", "fetch", (await bundle).js)(document, window, location, history, fetch);
   await tick();
   const byId = (id: string): NodeStub => { const node = document.getElementById(id); expect(node, `missing #${id}`).toBeTruthy(); return node; };
-  const button = (text: string): NodeStub => { const node = document.body.querySelectorAll("button").find((node: NodeStub) => node.textContent === text && !node.ancestors().some(parent => parent.hidden)); expect(node, `missing button ${text}`).toBeTruthy(); return node; };
+  const button = (text: string): NodeStub => { const node = document.body.querySelectorAll("button").find((node: NodeStub) => { if (node.ancestors().some(parent => parent.hidden)) return false; if (node.textContent === text) return true; const badge = node.children.find(child => child.className === "nav-count"); return !!badge && node.textContent === text + badge.textContent; }); expect(node, `missing button ${text}`).toBeTruthy(); return node; };
   const input = (id: string, value: string, event = "input") => { const node = byId(id); node.value = value; node.dispatch(event); return node; };
   const login = async () => { input("auth-username", "fake-user"); input("auth-password", "fake-password-only"); byId("auth-form").dispatch("submit"); await tick(); };
   return { root, document, window, location, history, calls, store, byId, button, input, login };

@@ -1,18 +1,25 @@
 import type { FeatureContext, FeaturePage } from "../types.ts";
 import { ApiError } from "../../core/errors.ts";
-import { button as domButton, el, field, note, select, status } from "../../ui/dom.ts";
+import { button as domButton, el, field, note, sectionHeading, select, status } from "../../ui/dom.ts";
 import { createFeatureForm, type FormValues } from "../../ui/feature-form.ts";
 import { isConflict, parseAnswer, parseBundle, parseCandidate, parseInstallations, parseKbs, parseKnowledge, parseReachable, parseReleases, safeText, validReleasePath, type Bundle, type Candidate, type Installation, type Kb, type Knowledge } from "./model.ts";
 
 type Form = ReturnType<typeof createFeatureForm>;
 type Conflict = { scope: string; kind: "candidate" | "bundle"; id: string; latest: Candidate | Bundle | null };
 export function createKnowledgePage(ctx: FeatureContext): FeaturePage {
-  const node = el("section", "feature-page"), catalog = el("section", "panel"), privateSection = el("section", "panel");
+  const node = el("section", "feature-page"), header = el("header", "page-head"), catalog = el("section", "panel"), privateSection = el("section", "panel");
+  node.dataset.design = "v2";
   const catalogMessage = status(), directory = el("div", "object-list"), releases = el("div"), queryHost = el("div"), answer = el("pre"); answer.id = "knowledge-answer";
   const selectorHost = el("div"), privateMessage = status(), records = el("div", "object-list"), editorHost = el("div"), conflictsHost = el("div");
-  catalog.append(el("h2", "", "账号可见 KnowLoom 知识资源"), note("目录、查询和发布版本。此处不会自动为 Agent 绑定知识库。"), catalogMessage, directory, releases, queryHost, answer);
-  privateSection.append(el("h2", "", "会话实例知识：动态经验与静态副本"), note("请显式选择目标实例；知识不会在实例间共享。"), selectorHost, privateMessage, records, conflictsHost, editorHost);
-  node.append(el("h1", "", "知识"), catalog, privateSection);
+  const catalogTitle = el("div", "panel-title"); catalogTitle.append(el("h2", "", "账号可见 KnowLoom 知识资源"));
+  catalog.append(catalogTitle, note("目录、查询和发布版本。此处不会自动为 Agent 绑定知识库。"), catalogMessage, directory, releases, queryHost, answer);
+  const privateTitle = el("div", "panel-title"); privateTitle.append(el("h2", "", "会话实例知识：动态经验与静态副本"));
+  privateSection.append(privateTitle, note("请显式选择目标实例；知识不会在实例间共享。"), selectorHost, privateMessage, records, conflictsHost, editorHost);
+  const titleWrap = el("div"), titleLine = el("div", "title-line");
+  titleLine.append(el("h1", "", "知识"));
+  titleWrap.append(titleLine, note("账号可见的 KnowLoom 资源目录；查询、发布导入与实例知识均需显式选择目标。"));
+  header.append(titleWrap);
+  node.append(header, catalog, privateSection);
   let disposed = false, catalogEpoch = 0, queryEpoch = 0, scopeEpoch = 0, releaseEpoch = 0, renderEpoch = 0, selecting = 0, busy = false;
   let kbs: Kb[] = [], installations: Installation[] = [], selected = "", data: Knowledge | null = null, releaseDir = "", releaseLabel = "";
   let query: Form | null = null, editor: Form | null = null, editing: Candidate | null = null;
@@ -114,13 +121,13 @@ export function createKnowledgePage(ctx: FeatureContext): FeaturePage {
     const stamp = ++renderEpoch; clear(records); if (!data) return;
     const action = (label: string, run: () => void) => button(label, () => { if (current() && stamp === renderEpoch && active() && !busy && !editor?.isBusy()) run(); });
     if (active()) records.append(action("导入静态副本", () => { void openImport(); }));
-    records.append(el("h3", "", "静态副本"));
+    records.append(sectionHeading("静态副本"));
     if (!data.staticBundles.length) records.append(note("没有静态知识副本。"));
     for (const item of data.staticBundles) {
       const card = el("article", "panel"); card.append(el("h4", "", safeText(item.label)), note(item.status + " · 修订 " + item.revision + " · " + item.segmentCount + " 个片段"), note("Build " + safeText(item.buildId) + " · " + safeText(item.releaseDigest)), note("导入于 " + new Date(item.importedAt).toISOString()));
       if (active() && item.active) card.append(action("停用 " + safeText(item.label), () => { void command("bundle", item, "disable", stamp); })); records.append(card);
     }
-    records.append(el("h3", "", "动态经验")); if (!data.dynamicCandidates.length) records.append(note("没有动态候选。"));
+    records.append(sectionHeading("动态经验")); if (!data.dynamicCandidates.length) records.append(note("没有动态候选。"));
     for (const item of data.dynamicCandidates) {
       const card = el("article", "panel"); card.append(el("h4", "", safeText(item.title)), el("pre", "", safeText(item.content)), note(item.status + " · " + item.kind + " · 修订 " + item.revision), note("来源消息 " + item.sourceMessageIds.length + " 条 · 分析运行 " + safeText(item.sourceRuntimeRunId) + " · " + new Date(item.createdAt).toISOString()));
       if (active() && item.status === "pending") card.append(action("编辑 " + safeText(item.title), () => { void openCandidate(item); }), action("确认生效 " + safeText(item.title), () => { void command("candidate", item, "confirm", stamp); }), action("拒绝 " + safeText(item.title), () => { void command("candidate", item, "reject", stamp); })); records.append(card);

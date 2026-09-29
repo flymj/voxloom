@@ -2,8 +2,8 @@ import { safeDiagnostic } from "../../core/redact.ts";
 import { el, note, tableScroll } from "../../ui/dom.ts";
 import type { Conversation, Installation } from "./model.ts";
 export function discovery(conversations: Conversation[], installations: Installation[]): HTMLElement {
-  const panel = el("section", "panel"); panel.append(el("h2", "", "已发现会话"));
-  const table = el("table", "agents-table"), head = el("tr");
+  const panel = el("section", "panel"), title = el("div", "panel-title"); title.append(el("h2", "", "已发现会话")); panel.append(title);
+  const table = el("table", "agents-table fluid"), head = el("tr");
   for (const label of ["会话", "渠道 / 连接", "类型", "绑定状态", "最近发现"]) head.append(el("th", "", label));
   const thead = el("thead"); thead.append(head); const body = el("tbody");
   for (const conversation of conversations.filter(c => c.provider !== "chat")) {

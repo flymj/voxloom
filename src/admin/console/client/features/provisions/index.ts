@@ -10,8 +10,8 @@ const text = (v: FormValues, key: string) => String(v[key] ?? "").trim();
 const models = (v: FormValues) => [...new Set(text(v, "models").split(/\r?\n/u).map(s => s.trim()).filter(Boolean))];
 
 export function createProvisionsPage(ctx: FeatureContext): FeaturePage {
-  const node = el("section", "page"), toolbar = el("div", "table-toolbar"), list = el("div"), editor = el("div"), message = status();
-  node.append(el("h1", "", "平台分发"));
+  const node = el("section", "page"), header = el("header", "page-head"), list = el("div"), editor = el("div"), message = status();
+  node.dataset.design = "v2";
   let disposed = false, loading = false, acting = false, switching = false, loaded = false, locked = false;
   let loadEpoch = 0, actionEpoch = 0, editorEpoch = 0, revision = 0;
   let providers: Provider[] = [], channels: Channel[] = [], form: ReturnType<typeof createFeatureForm> | undefined;
@@ -132,27 +132,38 @@ export function createProvisionsPage(ctx: FeatureContext): FeaturePage {
     });
   }
   function render() {
-    list.replaceChildren(note("修订 " + revision + "；密钥仅显示配置状态。"), el("h2", "", "平台供应商"));
-    const table = el("table", "agents-table"), head = el("tr"); for (const label of ["供应商", "地址 / 格式", "凭据", "模型 / 分享", "操作"]) head.append(el("th", "", label)); table.append(head);
+    list.replaceChildren();
+    const providersPanel = el("section", "panel"), providersTitle = el("div", "panel-title");
+    providersTitle.append(el("h2", "", "平台供应商"), el("span", "", "修订 " + revision + "；密钥仅显示配置状态。")); providersPanel.append(providersTitle);
+    const table = el("table", "agents-table fluid"), head = el("tr"); for (const label of ["供应商", "地址 / 格式", "凭据", "模型 / 分享", "操作"]) head.append(el("th", "", label)); table.append(head);
     for (const p of providers) {
       const id = p.providerId;
       const row = el("tr"), actions = el("td"); actions.append(button("编辑平台供应商 " + id, () => openExisting("provider", id)), button("授权分享 " + id, () => openExisting("share", id)), button("删除平台供应商 " + id, () => { void remove("providers", id); }));
       row.append(el("td", "", p.label + " · " + p.providerId), el("td", "mono", p.baseUrl + " · " + p.apiFormat), el("td", "", p.apiKeyConfigured ? "API Key 已配置" : "未配置 API Key"), el("td", "", "登记：" + (p.models.join("、") || "无") + "；分享：" + (p.sharedModels.join("、") || "无")), actions); table.append(row);
     }
-    list.append(tableScroll(table)); if (!providers.length) list.append(note("尚无平台供应商。")); list.append(el("h2", "", "平台钉钉渠道"));
-    const channelsTable = el("table", "agents-table"), titles = el("tr"); for (const label of ["渠道", "Client ID / Robot Code", "凭据", "操作"]) titles.append(el("th", "", label)); channelsTable.append(titles);
+    providersPanel.append(tableScroll(table)); if (!providers.length) providersPanel.append(note("尚无平台供应商。"));
+    const channelsPanel = el("section", "panel"), channelsTitle = el("div", "panel-title");
+    channelsTitle.append(el("h2", "", "平台钉钉渠道")); channelsPanel.append(channelsTitle);
+    const channelsTable = el("table", "agents-table fluid"), titles = el("tr"); for (const label of ["渠道", "Client ID / Robot Code", "凭据", "操作"]) titles.append(el("th", "", label)); channelsTable.append(titles);
     for (const c of channels) {
       const key = c.key;
       const row = el("tr"), actions = el("td"); actions.append(button("编辑平台渠道 " + key, () => openExisting("channel", key)), button("删除平台渠道 " + key, () => { void remove("channels", key); }));
       row.append(el("td", "", c.displayName + " · " + c.key), el("td", "mono", c.clientId + " · " + c.robotCode), el("td", "", c.clientSecretConfigured ? "Secret 已配置" : "Secret 未配置"), actions); channelsTable.append(row);
     }
-    list.append(tableScroll(channelsTable)); if (!channels.length) list.append(note("尚无平台渠道。"));
+    channelsPanel.append(tableScroll(channelsTable)); if (!channels.length) channelsPanel.append(note("尚无平台渠道。"));
+    list.append(providersPanel, channelsPanel);
   }
   async function refresh() { if (!current()) return; await transition(async () => { try { await load(); } catch { /* Read failure is shown locally. */ } }); }
+  const titleWrap = el("div"), titleLine = el("div", "title-line");
+  titleLine.append(el("h1", "", "平台分发"));
+  titleWrap.append(titleLine, note("平台级模型与钉钉渠道分发；仅授权分享的模型可供账户租户通过平台代理使用。个人凭据请在个人设置维护。"));
+  header.append(titleWrap);
   if (ctx.session.operator) {
-    toolbar.append(button("重新读取", () => { void refresh(); }), button("添加平台供应商", () => { if (loaded) void transition(() => providerForm()); }, "button primary"), button("添加平台渠道", () => { if (loaded) void transition(() => channelForm()); }));
-    node.append(note("平台级模型与钉钉渠道分发；仅授权分享的模型可供账户租户通过平台代理使用。个人凭据请在个人设置维护。"), toolbar, message, list, editor);
-  } else node.append(note("仅平台操作者可管理平台分发。"));
+    const headActions = el("div", "buttons");
+    headActions.append(button("重新读取", () => { void refresh(); }), button("添加平台供应商", () => { if (loaded) void transition(() => providerForm()); }, "button primary"), button("添加平台渠道", () => { if (loaded) void transition(() => channelForm()); }));
+    header.append(headActions);
+    node.append(header, message, list, editor);
+  } else node.append(header, note("仅平台操作者可管理平台分发。"));
   return { node, isBusy: busy, isDirty: () => !!form?.isDirty(), refresh,
     async beforeLeave() { if (!ctx.isCurrent() || disposed) return true; if (busy()) return false; if (form && !await form.beforeLeave()) return false; actionEpoch++; clearForm(); return true; },
     dispose,

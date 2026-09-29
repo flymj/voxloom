@@ -7,8 +7,8 @@ type User = { userId: string; username: string; displayName?: string; enabled: b
 type Invitation = { invitationId: string; maxUses: number; uses: number; expiresAt: number; revoked: boolean };
 
 export function createAccountsPage(ctx: FeatureContext): FeaturePage {
-  const node = el("section", "page"), toolbar = el("div", "table-toolbar"), list = el("div"), editor = el("div"), result = el("div"), message = status();
-  node.append(el("h1", "", "帐号与邀请"));
+  const node = el("section", "page"), header = el("header", "page-head"), list = el("div"), editor = el("div"), result = el("div"), message = status();
+  node.dataset.design = "v2";
   let disposed = false, loading = false, acting = false, switching = false, locked = false, loaded = false;
   let loadEpoch = 0, actionEpoch = 0, editorEpoch = 0;
   let users: User[] = [], invitations: Invitation[] = [];
@@ -103,29 +103,39 @@ export function createAccountsPage(ctx: FeatureContext): FeaturePage {
     });
   }
   function render() {
-    list.replaceChildren(); list.append(el("h2", "", "帐号"));
-    const table = el("table", "agents-table"), head = el("tr");
+    list.replaceChildren();
+    const accountsPanel = el("section", "panel"), accountsTitle = el("div", "panel-title");
+    accountsTitle.append(el("h2", "", "帐号")); accountsPanel.append(accountsTitle);
+    const table = el("table", "agents-table fluid"), head = el("tr");
     for (const title of ["帐号", "标识", "状态", "操作"]) head.append(el("th", "", title)); table.append(head);
     for (const user of users) {
       const row = el("tr"), actions = el("td");
       actions.append(button("重置密码 " + user.username, () => { void transition(() => resetForm(user)); }), button((user.enabled ? "停用 " : "启用 ") + user.username, () => { void action("/users/" + encodeURIComponent(user.userId) + (user.enabled ? "/disable" : "/enable"), (user.enabled ? "停用帐号并使其会话失效：" : "启用帐号：") + user.username + "？"); }));
       row.append(el("td", "", (user.displayName || user.username) + " · " + user.username), el("td", "mono", user.userId), el("td", "", user.enabled ? "已启用" : "已停用"), actions); table.append(row);
     }
-    list.append(tableScroll(table)); if (!users.length) list.append(note("尚无帐号，请创建邀请码让用户注册。"));
-    list.append(el("h2", "", "邀请记录"));
-    const invites = el("table", "agents-table"), titles = el("tr"); for (const title of ["邀请", "状态", "使用次数", "到期", "操作"]) titles.append(el("th", "", title)); invites.append(titles);
+    accountsPanel.append(tableScroll(table)); if (!users.length) accountsPanel.append(note("尚无帐号，请创建邀请码让用户注册。"));
+    const invitesPanel = el("section", "panel"), invitesTitle = el("div", "panel-title");
+    invitesTitle.append(el("h2", "", "邀请记录")); invitesPanel.append(invitesTitle);
+    const invites = el("table", "agents-table fluid"), titles = el("tr"); for (const title of ["邀请", "状态", "使用次数", "到期", "操作"]) titles.append(el("th", "", title)); invites.append(titles);
     for (const item of invitations) {
       const row = el("tr"), actions = el("td"); if (!item.revoked) actions.append(button("撤销邀请 " + item.invitationId, () => { void action("/invitations/" + encodeURIComponent(item.invitationId) + "/revoke", "撤销邀请 " + item.invitationId + "？不会删除已注册帐号。"); }));
       const state = item.revoked ? "已撤销" : item.expiresAt <= Date.now() ? "已过期" : item.uses >= item.maxUses ? "已用尽" : "可使用";
       row.append(el("td", "mono", item.invitationId), el("td", "", state), el("td", "", `${item.uses} / ${item.maxUses}`), el("td", "", new Date(item.expiresAt).toLocaleString()), actions); invites.append(row);
     }
-    list.append(tableScroll(invites)); if (!invitations.length) list.append(note("尚无邀请记录。"));
+    invitesPanel.append(tableScroll(invites)); if (!invitations.length) invitesPanel.append(note("尚无邀请记录。"));
+    list.append(accountsPanel, invitesPanel);
   }
   async function refresh() { if (!current()) return; await transition(async () => { try { await load(); } catch { /* The local message owns read failures. */ } }); }
+  const titleWrap = el("div"), titleLine = el("div", "title-line");
+  titleLine.append(el("h1", "", "帐号与邀请"));
+  titleWrap.append(titleLine, note("管理独立帐号的访问权限；停用或重置密码会使原会话失效。"));
+  header.append(titleWrap);
   if (ctx.session.operator) {
-    toolbar.append(button("重新读取", () => { void refresh(); }), button("创建邀请码", () => { if (loaded) void transition(invitationForm); }, "button primary"));
-    node.append(note("管理独立帐号的访问权限；停用或重置密码会使原会话失效。"), toolbar, message, list, editor, result);
-  } else node.append(note("仅平台操作者可管理帐号与邀请。"));
+    const headActions = el("div", "buttons");
+    headActions.append(button("重新读取", () => { void refresh(); }), button("创建邀请码", () => { if (loaded) void transition(invitationForm); }, "button primary"));
+    header.append(headActions);
+    node.append(header, message, list, editor, result);
+  } else node.append(header, note("仅平台操作者可管理帐号与邀请。"));
   return { node, isDirty: () => !!form?.isDirty(), isBusy: busy, refresh,
     async beforeLeave() { if (!ctx.isCurrent() || disposed) return true; if (busy()) return false; if (form && !await form.beforeLeave()) return false; actionEpoch++; clearCode(); clearForm(); return true; },
     dispose,

@@ -5,8 +5,14 @@ import { createFeatureForm } from "../../ui/feature-form.ts";
 import { isConflict, parseWorkspace, parseWorkspaces, validPath, type Workspace } from "./model.ts";
 
 export function createWorkspacesPage(ctx: FeatureContext): FeaturePage {
-  const node = el("section", "feature-page"), message = status(), list = el("div", "object-list"), editor = el("div"), conflictPanel = el("div", "panel");
-  node.append(el("h1", "", "编程工作区"), note("登记不授权任何 Agent，也不会授予仓库写访问。绑定和访问上限由会话页面显式设置。"), button("前往会话绑定", () => { if (current()) { ctx.guard(); ctx.navigate("#installations"); } }), message, list, conflictPanel, editor);
+  const node = el("section", "feature-page"), header = el("header", "page-head"), headActions = el("div", "buttons"), message = status(), list = el("div", "object-list"), editor = el("div"), conflictPanel = el("div", "panel");
+  node.dataset.design = "v2"; conflictPanel.hidden = true;
+  const titleWrap = el("div"), titleLine = el("div", "title-line");
+  titleLine.append(el("h1", "", "编程工作区"));
+  titleWrap.append(titleLine, note("登记不授权任何 Agent，也不会授予仓库写访问。绑定和访问上限由会话页面显式设置。"));
+  headActions.append(button("前往会话绑定", () => { if (current()) { ctx.guard(); ctx.navigate("#installations"); } }));
+  header.append(titleWrap, headActions);
+  node.append(header, message, list, conflictPanel, editor);
   let disposed = false, epoch = 0, rendered = 0, busy = false, root: string | undefined;
   let rows: Workspace[] = [], form: ReturnType<typeof createFeatureForm> | null = null;
   const blocked = new Map<string, Workspace | null>();
@@ -33,7 +39,7 @@ export function createWorkspacesPage(ctx: FeatureContext): FeaturePage {
     editor.append(form.node);
   }
   function showConflicts() {
-    clear(conflictPanel);
+    clear(conflictPanel); conflictPanel.hidden = blocked.size === 0;
     for (const [id, latest] of blocked) {
       const token = epoch;
       conflictPanel.append(note("工作区版本冲突；普通刷新不会接受新版本。"), button("读取最新版本", () => { void readLatest(id, token); }));

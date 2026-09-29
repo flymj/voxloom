@@ -3,7 +3,7 @@ import { createEditor, type EditorDocument } from "./core/editor.ts";
 import { ApiError, staleScope } from "./core/errors.ts";
 import { agentDraft, emptyAgentDraft, loadAgents, loadModels, saveAgent, toggleAgent, validateAgentDraft, validateAgentSelection, type AgentDraft, type AgentRecord, type ModelChoices } from "./features/agents/model.ts";
 import { createAgentEditor, createAgentList, type ListFilters } from "./features/agents/view.ts";
-import { button, el, field, input, note, status } from "./ui/dom.ts";
+import { button, el, field, icon, input, note, status } from "./ui/dom.ts";
 import { createDialogs } from "./ui/dialog.ts";
 import type { FeatureContext, FeaturePage } from "./features/types.ts";
 import { createRoutinesPage } from "./features/routines/index.ts";
@@ -40,6 +40,16 @@ const features = {
   provisions: { label: "平台供给", create: createProvisionsPage, operatorOnly: true },
 } satisfies Record<string, { label: string; operatorOnly: boolean; create(context: FeatureContext): FeaturePage }>;
 type FeatureKey = keyof typeof features;
+/* Sidebar order and grouping. Every feature key must appear exactly once;
+   "agents" is the shell-owned list page, not a feature. */
+const navLayout: ReadonlyArray<{ section: string | null; items: ReadonlyArray<{ key: FeatureKey | "agents"; icon: string }> }> = [
+  { section: null, items: [{ key: "agents", icon: "agents" }] },
+  { section: "运行", items: [{ key: "overview", icon: "pulse" }, { key: "installations", icon: "chat" }, { key: "runs", icon: "runs" }, { key: "telemetry", icon: "chart" }] },
+  { section: "自动化", items: [{ key: "routines", icon: "clock" }, { key: "announcements", icon: "megaphone" }, { key: "robots", icon: "send" }] },
+  { section: "资源", items: [{ key: "connections", icon: "link" }, { key: "library", icon: "library" }, { key: "knowledge", icon: "book" }, { key: "workspaces", icon: "folder" }, { key: "extensions", icon: "tool" }] },
+  { section: null, items: [{ key: "settings", icon: "settings" }] },
+  { section: "平台", items: [{ key: "accounts", icon: "user" }, { key: "provisions", icon: "model" }] },
+];
 type Editor = ReturnType<typeof createEditor<AgentDraft>>;
 type Route = { page: "list"; selected: string | null } | { page: "new" } | { page: "edit"; id: string } | { page: "feature"; key: FeatureKey };
 function route(hash: string): Route {
@@ -82,7 +92,8 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
   let listUI: ReturnType<typeof createAgentList> | null = null;
   let pageHost: HTMLElement | null = null, shellMessage: HTMLElement | null = null;
   let activeFeature: FeaturePage | null = null, activeFeatureKey: FeatureKey | null = null, featureEpoch = 0;
-  let breadcrumb: HTMLElement | null = null;
+  let breadcrumb: HTMLElement | null = null, breadcrumbPage: HTMLElement | null = null;
+  let countHook: (() => void) | null = null;
   const navigationButtons = new Map<string, HTMLButtonElement>();
   let editorReloading = false;
   const dialogs = createDialogs(root);
@@ -148,7 +159,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     // A reset anchors to the browser's actual entry, not an abandoned pending
     // destination/source. A queued go is reconciled by its own matching event.
     position = historyPosition(window.history.state) ?? observed.position;
-    ready = false; dialogs.reset(); resetEditor(); resetFeature(); navigationButtons.clear(); breadcrumb = null;
+    ready = false; dialogs.reset(); resetEditor(); resetFeature(); navigationButtons.clear(); breadcrumb = null; breadcrumbPage = null; countHook = null;
     // Clear input values before detaching nodes, including temporary credentials.
     for (const control of root.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("input,textarea")) control.value = "";
     root.replaceChildren(); root.setAttribute("aria-busy", "true");
@@ -230,7 +241,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     } catch (error) { if (current(epoch) && load === loadEpoch) listMessage = errorMessage(error); }
     finally {
       if (current(epoch) && load === loadEpoch) {
-        loading = false; updateList();
+        loading = false; updateList(); countHook?.();
         if (route(currentHash).page === "edit" && !editor) renderRoute();
       }
     }
@@ -416,26 +427,51 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
   function shell(view: SessionView) {
     root.replaceChildren(); root.setAttribute("aria-busy", "false");
     const epoch = generation, app = el("div", "app"), sidebar = el("aside", "sidebar");
-    sidebar.append(el("div", "brand", "VoxLoom"), note("工作空间", "workspace-label"));
-    const nav = el("nav", "primary-nav"); nav.setAttribute("aria-label", "主要导航");
+    const brand = el("div", "brand"), symbol = el("span", "brand-symbol");
+    symbol.setAttribute("aria-hidden", "true");
+    symbol.append(el("i"), el("i"), el("i"));
+    brand.append(symbol, document.createTextNode("VoxLoom"));
+    sidebar.append(brand, note(view.operator ? "平台操作" : "个人工作空间", "workspace-label"));
+    const nav = el("nav", "nav"); nav.setAttribute("aria-label", "主要导航");
     navigationButtons.clear();
-    const agents = button("Agents", () => { if (current(epoch)) void navigate("#agents"); }, "active"); navigationButtons.set("agents", agents);
-    nav.append(agents);
-    for (const [key, feature] of Object.entries(features)) {
-      if (feature.operatorOnly && !view.operator) continue;
-      const control = button(feature.label, () => { if (current(epoch)) void navigate("#" + key); });
-      navigationButtons.set(key, control); nav.append(control);
+    let agentsCount: HTMLElement | null = null;
+    let firstGroup = true;
+    for (const group of navLayout) {
+      const items = group.items.filter(item => item.key === "agents" || !features[item.key].operatorOnly || view.operator);
+      if (!items.length) continue;
+      if (!firstGroup) nav.append(el("hr"));
+      firstGroup = false;
+      if (group.section) nav.append(el("div", "nav-section", group.section));
+      for (const item of items) {
+        const label = item.key === "agents" ? "Agents" : features[item.key].label;
+        const hash = item.key === "agents" ? "#agents" : "#" + item.key;
+        const control = button(label, () => { if (current(epoch)) void navigate(hash); });
+        control.prepend(icon(item.icon));
+        if (item.key === "agents") { agentsCount = el("span", "nav-count"); control.append(agentsCount); }
+        navigationButtons.set(item.key, control); nav.append(control);
+      }
     }
     sidebar.append(nav, note("Agent 定义与会话授权相互独立。", "sidebar-foot"));
     const main = el("div", "shell"), topbar = el("header", "topbar");
     const identity = view.operator ? "平台操作者" : view.user?.displayName || view.user?.username || "";
-    breadcrumb = el("span", "breadcrumbs", "工作空间 / Agents");
-    topbar.append(breadcrumb, el("span", "identity", identity), button("退出登录", () => { if (current(epoch)) void navigate(currentHash, true); }));
+    breadcrumb = el("span", "breadcrumbs");
+    const breadcrumbRoot = el("span", "", "工作空间"), breadcrumbSlash = el("span", "slash", "/");
+    breadcrumbPage = el("b");
+    breadcrumb.append(breadcrumbRoot, breadcrumbSlash, breadcrumbPage);
+    const actions = el("span", "top-actions");
+    const who = el("span", "identity");
+    who.append(el("span", "avatar", (identity || "?").slice(0, 1)), document.createTextNode(identity));
+    actions.append(who, button("退出登录", () => { if (current(epoch)) void navigate(currentHash, true); }));
+    topbar.append(breadcrumb, actions);
     shellMessage = status(); shellMessage.className = "shell-message"; shellMessage.hidden = true;
     pageHost = el("div");
     main.append(topbar);
     if (view.warning) main.append(note(view.warning, "message warning"));
-    main.append(shellMessage, pageHost); app.append(sidebar, main); root.append(app); renderRoute();
+    main.append(shellMessage, pageHost); app.append(sidebar, main); root.append(app);
+    updateAgentsCount();
+    renderRoute();
+    function updateAgentsCount() { if (agentsCount) agentsCount.textContent = loaded ? String(records.length) : ""; }
+    countHook = updateAgentsCount;
   }
   function renderFeature(key: FeatureKey) {
     if (!pageHost) return;
@@ -479,7 +515,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     const value = route(currentHash), epoch = generation;
     const selectedKey = value.page === "feature" ? value.key : "agents";
     for (const [key, control] of navigationButtons) { control.className = key === selectedKey ? "active" : ""; control.setAttribute("aria-current", key === selectedKey ? "page" : "false"); }
-    if (breadcrumb) breadcrumb.textContent = "工作空间 / " + (value.page === "feature" ? features[value.key].label : "Agents");
+    if (breadcrumbPage) breadcrumbPage.textContent = value.page === "feature" ? features[value.key].label : "Agents";
     if (value.page === "feature") { listUI = null; renderFeature(value.key); return; }
     if (activeFeature) resetFeature();
     if (value.page === "list") {

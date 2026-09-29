@@ -14,11 +14,13 @@ type Pin = { revision: number; command: string; stale: boolean; submitted: boole
 type Pending = { label: string; path: string; method: "POST" | "PATCH"; body: Readonly<Record<string, unknown>>; guard: () => void; accept: (raw: unknown) => void; after?: (() => Promise<void> | void) | undefined; conflict?: (() => void) | undefined };
 
 export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext): FeaturePage {
-  const node = el("section", "page feature-page"), message = status(), pendingHost = el("div"), createHost = el("div"), catalogHost = el("section", "panel config-section"), detail = el("div", "workspace-grid config-section");
-  node.dataset.feature = "managed-knowledge";
+  const node = el("section", "page feature-page"), header = el("header", "page-head"), message = status(), pendingHost = el("div"), createHost = el("div"), catalogHost = el("section", "panel config-section"), detail = el("div", "workspace-grid detail");
+  node.dataset.feature = "managed-knowledge"; node.dataset.design = "v2";
   const kbHost = el("section", "panel config-section"), uploadHost = el("section", "panel config-section"), stageListHost = el("div"), stageHost = el("div"), docsHost = el("section", "panel config-section"), historyHost = el("div"), jobsHost = el("section", "panel config-section"), jobHost = el("div"), reviewHost = el("section", "panel config-section"), bindHost = el("section", "panel config-section");
-  node.append(el("h1", "", "个人知识库"), note("创建 → 上传 / ZIP → 检查并导入 → 构建任务 → 审阅 → 激活 → 关联 Agent"), note("每一步都需显式操作。不会自动激活、关联 Agent 或调用模型。"), message, pendingHost, createHost, catalogHost, detail);
-  const legacy = el("a", "", "已有目录与会话实例知识"); legacy.href = "#knowledge"; legacy.addEventListener("click", event => { event.preventDefault(); if (current()) ctx.navigate("#knowledge"); }); node.append(legacy, note("DWS · 预留：需要外部设备与凭据保险库契约，目前不提供连接或同步操作。"));
+  const titleWrap = el("div"), titleLine = el("div", "title-line"); titleLine.append(el("h1", "", "个人知识库")); titleWrap.append(titleLine, note("创建 → 上传 / ZIP → 检查并导入 → 构建任务 → 审阅 → 激活 → 关联 Agent")); header.append(titleWrap);
+  node.append(header, note("每一步都需显式操作。不会自动激活、关联 Agent 或调用模型。"), message, pendingHost, createHost, catalogHost, detail);
+  const legacy = el("a", "", "已有目录与会话实例知识"); legacy.href = "#knowledge"; legacy.addEventListener("click", event => { event.preventDefault(); if (current()) ctx.navigate("#knowledge"); });
+  const foot = el("div", "page-foot"); foot.append(legacy, note("DWS · 预留：需要外部设备与凭据保险库契约，目前不提供连接或同步操作。")); node.append(foot);
   let disposed = false, epoch = 0, catalogEpoch = 0, stageEpoch = 0, inspectEpoch = 0, fileEpoch = 0, jobEpoch = 0, reviewEpoch = 0, docEpoch = 0, bindEpoch = 0, listEpoch = 0;
   let busy = false, uploading = false, available = false, readEpoch = 0, kbReadEpoch = 0, jobsReadEpoch = 0, candidatesReadEpoch = 0, publicationReadEpoch = 0, jobReadEpoch = 0;
   let pending: Pending | null = null, features = new Set<string>(), kbs: KBView[] | null = null, selected = "", kb: KBView | null = null;
@@ -212,7 +214,7 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext): Featur
       stageHost.append(action("上传所选文件", () => { void uploadQueue(false); }, locked() || !queue.some(q => q.file && q.state === "selected"), "uploads.begin"), action("暂停上传", pauseUpload, !uploading), action("检查上传进度", () => { void inspectQueue(); }, busy || uploading || !queue.length, "uploads.inspect"), action("继续上传", () => { void uploadQueue(true); }, locked() || !queue.some(q => q.file && q.state === "inspected"), "uploads.chunk"), action("封存并检查", () => { if (locked()) return; void mutate("封存并检查", stagePath(s.stage_id) + "/seal", {}, raw => { adoptStage(parseStage(raw, selected, s.stage_id)); }, { test: () => stage?.stage_id === s.stage_id, after: () => { renderStage(); } }); }, locked() || queue.some(q => q.state !== "done"), "uploads.seal"));
     }
     if (s.entries.length) {
-      const table = el("table", "agents-table"), head = el("tr"); for (const title of ["文件 / ZIP 路径", "结果", "原因", "字节"]) head.append(el("th", "", title)); table.append(head);
+      const table = el("table", "agents-table fluid"), head = el("tr"); for (const title of ["文件 / ZIP 路径", "结果", "原因", "字节"]) head.append(el("th", "", title)); table.append(head);
       for (const e of s.entries) { const row = el("tr"); for (const value of [e.filename + (e.archive_path ? " · " + e.archive_path : ""), e.outcome, e.reason ?? "—", String(e.size_bytes)]) row.append(el("td", "", value)); table.append(row); } stageHost.append(tableScroll(table));
     }
     if (!receipt && ["sealed", "importing"].includes(s.state)) {

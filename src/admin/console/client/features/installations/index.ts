@@ -5,7 +5,7 @@ import { bindingBody, parseInstallationMutation, pinVersions, repositories, type
 import { discovery, dreamJournal, type DreamJournal } from "./view.ts";
 
 export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
-  const node = el("section", "page"), list = el("div", "object-list"), editor = el("div"), detail = el("div", "panel"), message = status(); node.dataset.feature = "installations";
+  const node = el("section", "page"), header = el("header", "page-head"), headActions = el("div", "buttons"), list = el("div", "object-list"), editor = el("div"), detail = el("div", "panel"), message = status(); node.dataset.feature = "installations"; node.dataset.design = "v2"; detail.hidden = true;
   let rows: Installation[] = [], conversations: Conversation[] = [], agents: Agent[] = [], workspaces: Workspace[] = [];
   let form: ReturnType<typeof createFeatureForm> | undefined;
   let disposed = false, busy = false, epoch = 0, readEpoch = 0, navigation = 0, blocked = false, acceptedRead = false;
@@ -40,8 +40,8 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
       close(); lastSaved = { form: own, epoch };
     } finally { if (completion === token) completion = null; }
   }
-  function control(label: string, action: () => void, mutate = true) {
-    const b = button(label, () => { if (!current() || !b.isConnected || isBusy() || (mutate && (!writable() || blocked))) return; action(); }); b.disabled = mutate && (!writable() || blocked); return b;
+  function control(label: string, action: () => void, mutate = true, className = "button") {
+    const b = button(label, () => { if (!current() || !b.isConnected || isBusy() || (mutate && (!writable() || blocked))) return; action(); }, className); b.disabled = mutate && (!writable() || blocked); return b;
   }
   function fail() { readEpoch++; blocked = true; acceptedRead = false; message.textContent = "操作未完成（登录或修订可能已变化）；没有自动重发。保留草稿，请重新读取并接受最新状态。"; }
   async function write(path: string, body: unknown, e: number, parse: (value: unknown) => unknown) {
@@ -135,11 +135,14 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
   }
   async function journal(item: Installation) {
     const e = epoch; busy = true;
-    try { ctx.guard(); const data = await ctx.request("/installations/" + encodeURIComponent(item.installationId) + "/dream-journal") as DreamJournal; guard(e); detail.replaceChildren(dreamJournal(data)); }
+    try { ctx.guard(); const data = await ctx.request("/installations/" + encodeURIComponent(item.installationId) + "/dream-journal") as DreamJournal; guard(e); detail.hidden = false; detail.replaceChildren(dreamJournal(data)); }
     catch { if (current() && e === epoch) message.textContent = "自省日志读取失败。"; } finally { busy = false; }
   }
+  function renderHeadActions() {
+    headActions.replaceChildren(reload, accept, control("绑定新会话", () => { void edit(); }, true, "button primary"));
+  }
   function render() {
-    list.replaceChildren(); list.append(control("绑定新会话", () => { void edit(); }));
+    list.replaceChildren(); renderHeadActions();
     for (const item of rows) {
       const row = el("article", "panel"); row.append(el("h2", "", conversations.find(c => c.connectionId === item.connectionId && c.conversationId === item.conversationId)?.displayName ?? item.conversationId), note(`${item.connectionId} · ${item.installationId} · ${item.state} · 修订 ${item.revision}`), note(`Agent ${agents.find(a => a.agentId === item.agentId)?.displayName ?? item.agentId} · ${item.agentRevisionPolicy} ${item.pinnedAgentRevision ?? ""}`), note("仓库：" + (repositories(item).map(r => `${workspaces.find(w => w.codingWorkspaceId === r.codingWorkspaceId)?.displayName ?? r.codingWorkspaceId} · ${r.accessMode} ${r.isDefault ? "默认" : ""}`).join("；") || "未授权")), control("更换绑定", () => { void edit(item); }), control("自省日志", () => { void journal(item); }, false));
       if (item.state === "active" || item.state === "paused") row.append(control(item.state === "active" ? "暂停" : "恢复", () => { void action(item, item.state === "active" ? "pause" : "resume"); }));
@@ -149,11 +152,19 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
     if (!rows.length) list.append(note("尚无会话绑定；只列出非 public chat 的安装。"));
     list.append(discovery(conversations, rows));
   }
+  const reload = button("重新读取", () => { void refresh(); });
   const accept = button("接受最新状态", () => { void (async () => {
     if (!current() || isBusy() || !blocked || !acceptedRead) return; const e = epoch;
     const answer = await ctx.dialogs.ask("接受最新状态", "放弃当前草稿并使用刚读取的修订；不会自动重发。", [["no", "继续编辑"], ["yes", "放弃草稿并接受"]], "no");
     if (!current() || e !== epoch || answer !== "yes") return; close(); blocked = false; acceptedRead = false; message.textContent = "已接受最新状态。"; render();
   })(); });
-  node.append(el("h1", "", "会话绑定"), button("重新读取", () => { void refresh(); }), accept, message, list, editor, detail);
+  const titleWrap = el("div"), titleLine = el("div", "title-line");
+  titleLine.append(el("h1", "", "会话绑定"));
+  titleWrap.append(titleLine, note("每个会话独立保存历史、知识与任务；仓库权限默认不授权，仅显式选择后生效。"));
+  // Populate once at creation so a failed first read still leaves the reload
+  // and accept controls reachable; render() re-creates them with fresh state.
+  renderHeadActions();
+  header.append(titleWrap, headActions);
+  node.append(header, message, list, editor, detail);
   return { node, isDirty, isBusy, beforeLeave, refresh, dispose() { disposed = true; busy = false; epoch++; readEpoch++; navigation++; completion = null; lastSaved = undefined; form?.dispose(); form = undefined; rows = []; conversations = []; agents = []; workspaces = []; list.replaceChildren(); detail.replaceChildren(); message.textContent = ""; } };
 }
