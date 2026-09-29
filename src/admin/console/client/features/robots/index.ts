@@ -182,7 +182,7 @@ export function createRobotsPage(ctx: FeatureContext): FeaturePage {
     } catch { if (current() && e === epoch && !blocked) message.textContent = "操作未完成；请重新读取。"; } finally { busy = false; }
   }
   function render() {
-    list.replaceChildren(); list.append(control("添加群机器人", () => { void choose(() => robotForm("create")); }), control("添加推送目标", () => { void choose(() => bindingForm()); }));
+    list.replaceChildren(); const toolbar = el("div", "button-row"); toolbar.append(control("添加群机器人", () => { void choose(() => robotForm("create")); }), control("添加推送目标", () => { void choose(() => bindingForm()); })); list.append(toolbar);
     if (!robots.length) list.append(note("还没有群机器人；添加配置不会自动发送测试消息。"));
     for (const robot of robots) {
       const row = el("article", "panel"); row.append(el("h2", "", robot.displayName), note(`本地别名：${robot.aliases.join("、") || "无"} · ${robot.robotId} · 修订 ${robot.revision}`), note(`${robot.enabled ? "启用" : "停用"} · ${robot.securityMode} · 凭据 ${robot.credentialStatus} / ${robot.credentialGeneration} · 健康 ${robot.health}`), note(`每分钟 ${robot.ratePerMinute} 条 · 最近一分钟 ${robot.sendsLastMinute ?? 0} 条 · 冷却至 ${robot.blockedUntil || "无"} · ${robot.bindingCount} 个绑定`));
