@@ -1,7 +1,10 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
 
+const projectRoot = resolve(import.meta.dir, "..");
 const script = readFileSync(
   join(import.meta.dir, "..", "scripts", "deploy-remote.sh"),
   "utf8",
@@ -120,4 +123,169 @@ test("deployment accepts the event-sourced delivery repair report", () => {
   );
   expect(script).toContain("report.repairedDeliveryCount");
   expect(script).toContain("report.repairedLegacyScheduleCount");
+});
+
+// --- behavioural gate: the deploy may only ship what step 1 verified ---
+
+const scriptPath = join(projectRoot, "scripts", "deploy-remote.sh");
+const gateRoots: string[] = [];
+const sha = (fill: string) => fill.repeat(40).slice(0, 40);
+const LOCAL_VOXLOOM = sha("a1");
+const LOCAL_RUNTIME = sha("b2");
+const REMOTE_AERIE = sha("c3");
+
+const gitStub = [
+  "#!/usr/bin/env bash",
+  'printf \'git %s\\n\' "$*" >> "$CALLS"',
+  'case " $* " in',
+  '  *" rev-parse --show-toplevel "*) printf \'%s\\n\' "$RUNTIME_DIR"; exit 0 ;;',
+  '  *" push "*) exit 0 ;;',
+  "esac",
+  'if [[ "$*" == "-C "* ]]; then',
+  '  n=$(( $(cat "$STATE/runtime" 2>/dev/null || echo 0) + 1 )); printf \'%s\' "$n" > "$STATE/runtime"',
+  '  if [[ -n "${MOVED_RUNTIME:-}" && "$n" -ge 2 ]]; then printf \'%s\\n\' "$MOVED_RUNTIME"; else printf \'%s\\n\' "$LOCAL_RUNTIME"; fi',
+  "else",
+  '  n=$(( $(cat "$STATE/voxloom" 2>/dev/null || echo 0) + 1 )); printf \'%s\' "$n" > "$STATE/voxloom"',
+  '  if [[ -n "${MOVED_VOXLOOM:-}" && "$n" -ge 2 ]]; then printf \'%s\\n\' "$MOVED_VOXLOOM"; else printf \'%s\\n\' "$LOCAL_VOXLOOM"; fi',
+  "fi",
+  "exit 0",
+  "",
+].join("\n");
+
+const sshStub = [
+  "#!/usr/bin/env bash",
+  'printf \'ssh %s\\n\' "$*" >> "$CALLS"',
+  'case "$*" in',
+  '  *"@{upstream}"*)',
+  '    if [[ "$*" == *flyclaw-runtime* ]]; then printf \'%s\\n\' "$REMOTE_RUNTIME"; else printf \'%s\\n\' "$REMOTE_VOXLOOM"; fi',
+  "    exit 0 ;;",
+  '  *"rev-parse HEAD"*) printf \'%s\\n\' "$REMOTE_AERIE"; exit 0 ;;',
+  "esac",
+  "exit 0",
+  "",
+].join("\n");
+
+const bunStub = [
+  "#!/usr/bin/env bash",
+  'printf \'bun %s\\n\' "$*" >> "$CALLS"',
+  'if [[ "$1" == "-e" ]]; then printf \'%s\' "$RUNTIME_DIR/agent-core"; fi',
+  "exit 0",
+  "",
+].join("\n");
+
+const scpStub = ["#!/usr/bin/env bash", 'printf \'scp %s\\n\' "$*" >> "$CALLS"', "exit 0", ""].join("\n");
+
+async function deployGate(options: {
+  remoteVoxloom?: string;
+  remoteRuntime?: string;
+  movedVoxloom?: string;
+  movedRuntime?: string;
+  allowDrift?: boolean;
+}) {
+  // Fixtures live under the project's ignored .qoder root so a freshly created
+  // executable is never judged by the host endpoint agent in a temp directory.
+  const root = await realpath(await mkdtemp(join(projectRoot, ".qoder", "deploy-gate-")));
+  gateRoots.push(root);
+  const bin = join(root, "bin");
+  const state = join(root, "state");
+  const calls = join(root, "calls.log");
+  await mkdir(bin, { recursive: true });
+  await mkdir(state, { recursive: true });
+  await writeFile(calls, "");
+  const stubs: Record<string, string> = { git: gitStub, ssh: sshStub, bun: bunStub, scp: scpStub };
+  for (const [name, body] of Object.entries(stubs)) {
+    await writeFile(join(bin, name), body);
+    await chmod(join(bin, name), 0o755);
+  }
+  const result = spawnSync("bash", [scriptPath], {
+    cwd: root, encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+    env: {
+      ...process.env,
+      PATH: `${bin}:${process.env.PATH}`,
+      CALLS: calls, STATE: state,
+      RUNTIME_DIR: join(root, "runtime"),
+      LOCAL_VOXLOOM, LOCAL_RUNTIME, REMOTE_AERIE,
+      REMOTE_VOXLOOM: options.remoteVoxloom ?? LOCAL_VOXLOOM,
+      REMOTE_RUNTIME: options.remoteRuntime ?? LOCAL_RUNTIME,
+      MOVED_VOXLOOM: options.movedVoxloom ?? "",
+      MOVED_RUNTIME: options.movedRuntime ?? "",
+      VOXLOOM_DEPLOY_ALLOW_DRIFT: options.allowDrift ? "1" : "0",
+      VOXLOOM_RUNTIME_SOURCE_ROOT: "",
+    },
+  });
+  const log = await readFile(calls, "utf8");
+  return {
+    status: result.status,
+    output: result.stdout + result.stderr,
+    pushed: log.includes("git push alibaba HEAD:master"),
+    remoteBuilds: log.split("\n").filter((line) => line.startsWith("ssh ") && line.includes("bash -s")).length,
+  };
+}
+
+afterEach(async () => {
+  await Promise.all(gateRoots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+});
+
+test("a target ahead of the verified revisions stops the deploy before any build", async () => {
+  const drifted = sha("d4");
+  const run = await deployGate({ remoteRuntime: drifted });
+  expect(run.status).not.toBe(0);
+  expect(run.output).toContain("the target is not at the revisions this run verified");
+  expect(run.output).toContain(`runtime: verified ${LOCAL_RUNTIME}, target would build ${drifted}`);
+  expect(run.output).toContain("VOXLOOM_DEPLOY_ALLOW_DRIFT=1");
+  // step 2 probed the target, but the candidate build never started.
+  expect(run.remoteBuilds).toBe(1);
+});
+
+test("a matching target builds and reports the exact triple it deployed", async () => {
+  const run = await deployGate({});
+  expect(run.status).toBe(0);
+  expect(run.output).toContain(`step 4/7 — build the candidate at voxloom ${LOCAL_VOXLOOM} / runtime ${LOCAL_RUNTIME}`);
+  expect(run.output).toContain(`deployed — voxloom ${LOCAL_VOXLOOM} runtime ${LOCAL_RUNTIME} aerie ${REMOTE_AERIE}`);
+  expect(run.pushed).toBe(true);
+  // steps 2, 4, 5 and 6 each run one remote script.
+  expect(run.remoteBuilds).toBe(4);
+});
+
+test("an explicit drift override ships the target revisions with a loud warning", async () => {
+  const drifted = sha("e5");
+  const run = await deployGate({ remoteVoxloom: drifted, allowDrift: true });
+  expect(run.status).toBe(0);
+  expect(run.output).toContain("shipping revisions this run never verified");
+  expect(run.output).toContain(`step 4/7 — build the candidate at voxloom ${drifted} / runtime ${LOCAL_RUNTIME}`);
+});
+
+test("a checkout that moves during verify aborts before publishing anything", async () => {
+  const moved = sha("f6");
+  const run = await deployGate({ movedVoxloom: moved });
+  expect(run.status).not.toBe(0);
+  expect(run.output).toContain(`VoxLoom moved during verify (${LOCAL_VOXLOOM} -> ${moved})`);
+  expect(run.pushed).toBe(false);
+  expect(run.remoteBuilds).toBe(0);
+});
+
+test("the runtime pin is resolved from the declared dependency, not the installed copy", () => {
+  // node_modules/@aerie/agent-core sits inside this repository, so git would
+  // attribute it to VoxLoom; scripts/build.ts resolves the declared file: path.
+  expect(script).toContain('manifest.dependencies["@aerie/agent-core"]');
+  expect(script).toContain('declared.startsWith("file:")');
+  expect(script).toContain('rev-parse --show-toplevel');
+});
+
+test("the remote side rebuilds nothing but the pinned revisions and the gates compare against them", () => {
+  // The stubbed target cannot execute the remote scripts, so the post-pull
+  // fence and the pinned expectations are asserted structurally.
+  expect(script).toContain('if test "\\$actual_voxloom" != "${deploy_voxloom}" || test "\\$actual_runtime" != "${deploy_runtime}"; then');
+  expect(script).toContain("the target advanced while this deploy was running");
+  const pull = script.indexOf('git -C "\\$source_dir" pull --ff-only');
+  const fence = script.indexOf("the target advanced while this deploy was running");
+  const build = script.indexOf('cd "${REMOTE_AERIE_DIR}/cli-tui"');
+  expect(pull).toBeGreaterThan(-1);
+  expect(fence).toBeGreaterThan(pull);
+  expect(build).toBeGreaterThan(fence);
+  // Both doctor gates compare the deployed binary against the local pins rather
+  // than re-reading the target, which could never detect the race.
+  expect(script.match(/^expected_runtime="\$\{deploy_runtime\}"$/gmu)).toHaveLength(2);
+  expect(script.match(/^expected_voxloom="\$\{deploy_voxloom\}"$/gmu)).toHaveLength(1);
+  expect(script).not.toContain('expected_runtime="\\$(git -C "${REMOTE_RUNTIME_DIR}" rev-parse HEAD)"');
 });
