@@ -6,6 +6,7 @@ import { announcementDetails, candidateLabel } from "./view.ts";
 
 export function createAnnouncementsPage(ctx: FeatureContext): FeaturePage {
   const node = el("section", "page"), header = el("header", "page-head"), message = status(), toolbar = el("div", "table-toolbar"), list = el("div", "panel"), detailHost = el("div", "detail");
+  node.dataset.design = "v2";
   let disposed = false, epoch = 0, busy = false, loading = false, conflict = false, uncertain = false, listLoaded = false, loadedAgent: string | null = null;
   let agentId = "", agents: Array<{ agentId: string; displayName: string; enabled: boolean; kind: string }> = [], items: Announcement[] = [], targets: AnnouncementCandidate[] = [];
   let selected: Announcement | null = null, latest: Announcement | null = null, creating = false, prompt = "", body = "", chosen = new Set<string>();
@@ -32,7 +33,7 @@ export function createAnnouncementsPage(ctx: FeatureContext): FeaturePage {
   }
   function renderList() {
     list.replaceChildren(); if (!items.length) { list.append(note(listLoaded ? "暂无广播记录。" : "尚未读取广播记录，请点击刷新重试。")); return; }
-    const table = el("table", "agents-table"), head = el("tr"), thead = el("thead"), tbody = el("tbody");
+    const table = el("table", "agents-table fluid"), head = el("tr"), thead = el("thead"), tbody = el("tbody");
     for (const title of ["广播", "Agent", "投递状态", "已送达 / 目标", "正文摘要"]) head.append(el("th", "", title)); thead.append(head); table.append(thead, tbody);
     for (const item of items) { const row = el("tr"), name = el("td"); name.append(action("查看广播 " + item.announcementId, () => read(item.announcementId))); row.append(name, el("td", "", item.agentDisplayName), el("td", "", item.targets?.some(deliveryUnknown) ? "结果待核对，可能已送达" : announcementStatus(item.status)), el("td", "", `${item.deliveredCount}/${item.targetCount}`), el("td", "", item.body.slice(0, 180))); tbody.append(row); }
     list.append(tableScroll(table));
@@ -151,6 +152,9 @@ export function createAnnouncementsPage(ctx: FeatureContext): FeaturePage {
     try { guard(e); const [a, records, candidates] = await Promise.all([ctx.request("/agents"), ctx.request("/announcements" + (agentId ? "?agentId=" + encodeURIComponent(agentId) : "")), agentId ? ctx.request("/announcements/targets?agentId=" + encodeURIComponent(agentId)) : Promise.resolve([])]); guard(e); agents = a as typeof agents; items = records as Announcement[]; targets = candidates as AnnouncementCandidate[]; listLoaded = true; loadedAgent = agentId; message.textContent = ""; } catch (error) { if (e === epoch) showError(error); } finally { if (current() && e === epoch) { loading = false; render(); } }
   }
   async function refresh() { if (!current() || busy || !await beforeLeave() || !current()) return; resetDraft(); await load(); }
-  header.append(el("h1", "", "主动广播"), note("先生成和编辑草稿，再明确确认发送；逐目标核对投递结果。")); node.append(header, message, toolbar, list, detailHost); render();
+  const titleWrap = el("div"), titleLine = el("div", "title-line");
+  titleLine.append(el("h1", "", "主动广播"));
+  titleWrap.append(titleLine, note("先生成和编辑草稿，再明确确认发送；逐目标核对投递结果。"));
+  header.append(titleWrap); node.append(header, message, toolbar, list, detailHost); render();
   return { node, isDirty: dirty, isBusy: () => busy, beforeLeave, refresh, dispose() { disposed = true; epoch++; if (pendingDialog?.isConnected) ctx.dialogs.reset(); pendingDialog = null; pendingAcceptance.clear(); resetDraft(); busy = loading = false; agents = []; items = []; targets = []; agentId = ""; listLoaded = false; loadedAgent = null; node.replaceChildren(); } };
 }

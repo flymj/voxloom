@@ -1,14 +1,15 @@
-import { button, el, field, input, note, select, status } from "../../ui/dom.ts";
+import { button, el, icon, input, note, select, status } from "../../ui/dom.ts";
 import type { FeatureContext, FeaturePage } from "../types.ts";
 import { compareStages, defaultWindow, readAgentNames, readDetail, readOverview, readRuns, RUN_LIMIT, sameWindow, STAGE_LIMIT, time, utcInput, windowFromInputs, windowQuery,
   type TelemetryDetail, type TelemetryOverview, type TelemetryResponse, type TelemetryRun, type TelemetryRunsPage, type TelemetryWindow } from "./model.ts";
-import { agentName, comparisonView, detailView, overviewView, runsView } from "./view.ts";
+import { agentName, comparisonView, coverageNote, detailView, overviewView, runsView } from "./view.ts";
 
 /** Read-only page. Construction never reads; the shell owns the lazy refresh. */
 export function createTelemetryPage(ctx: FeatureContext): FeaturePage {
-  const node = el("section", "page"); node.dataset.feature = "telemetry";
-  const heading = el("header", "page-head"), title = el("div"), message = status(), toolbar = el("form", "table-toolbar panel");
-  const scopeLabel = note(""), overviewHost = el("section", "panel"), comparisonHost = el("section", "panel"), runsHost = el("section", "panel"), detailHost = el("section", "detail");
+  const node = el("section", "page"); node.dataset.feature = "telemetry"; node.dataset.design = "v2";
+  const heading = el("header", "page-head"), message = status(), toolbar = el("form", "panel filters");
+  const scopeTag = el("span", "scope-tag"), filterWindowText = el("span");
+  const overviewHost = el("section"), comparisonHost = el("section", "panel"), runsHost = el("section", "panel"), detailHost = el("section");
   message.id = "telemetry-message"; overviewHost.id = "telemetry-overview"; comparisonHost.id = "telemetry-comparison"; runsHost.id = "telemetry-runs"; detailHost.id = "telemetry-detail";
   let disposed = false, epoch = 0, listEpoch = 0, detailEpoch = 0;
   let loading = false, listLoading = false, detailLoading = false, namesUnavailable = false;
@@ -32,12 +33,12 @@ export function createTelemetryPage(ctx: FeatureContext): FeaturePage {
     clear(); return false;
   }
   function valid(e: number): boolean { return current() && e === epoch; }
-  function action(label: string, run: () => void, disabled = false): HTMLButtonElement {
-    const e = epoch, control = button(label, () => { if (valid(e) && control.isConnected && !control.disabled) run(); }, "button small");
+  function action(label: string, run: () => void, disabled = false, className = "button small"): HTMLButtonElement {
+    const e = epoch, control = button(label, () => { if (valid(e) && control.isConnected && !control.disabled) run(); }, className);
     control.disabled = disabled; return control;
   }
-  const dataAction = (label: string, run: () => void, disabled = false) => action(label, run, disabled || loading || listLoading);
-  const stageAction = (label: string, run: () => void, disabled = false) => action(label, run, disabled || loading || listLoading || detailLoading);
+  const dataAction = (label: string, run: () => void, disabled = false, className?: string) => action(label, run, disabled || loading || listLoading, className);
+  const stageAction = (label: string, run: () => void, disabled = false, className?: string) => action(label, run, disabled || loading || listLoading || detailLoading, className);
   function error(target: string) { message.textContent = `${target}读取失败。响应格式、范围或服务不可用；保留同范围已验证数据，请显式刷新重试。`; }
   function resetDetail() { ++detailEpoch; detail = null; selected = null; after = undefined; detailLoading = false; }
   function choices() {
@@ -47,28 +48,31 @@ export function createTelemetryPage(ctx: FeatureContext): FeaturePage {
     agent.replaceChildren(...options.map(([id, label]) => { const option = el("option", "", label); option.value = id; return option; }));
     agent.value = options.some(([id]) => id === draft) ? draft : window.agentId ?? "";
   }
+  const emptyPanel = (text: string) => { const panel = el("section", "panel"); panel.append(el("div", "empty", text)); return panel; };
   function render() {
     if (!current()) return;
-    scopeLabel.textContent = `${window.agentId ? "Agent · " + agentName(window.agentId, names) : "账户总览"} · ${time(window.from)} ≤ 时间 < ${time(window.to)} · UTC · 固定窗口`;
+    scopeTag.textContent = window.agentId ? "Agent · " + agentName(window.agentId, names) : "账户总览";
+    filterWindowText.textContent = `${time(window.from)} ≤ 时间 < ${time(window.to)} · UTC · 固定窗口`;
     node.setAttribute("aria-busy", String(loading || listLoading || detailLoading));
     overviewHost.replaceChildren(); comparisonHost.replaceChildren(); runsHost.replaceChildren(); detailHost.replaceChildren();
-    if (overview?.availability === "available") {
-      overviewHost.append(overviewView(overview.data, names));
-      if (!window.agentId) {
-        comparisonHost.append(comparisonView(overview.data, names, dataAction, chooseAgent));
-        const actions = el("div", "detail-body buttons"); actions.append(dataAction("查看全部已登记运行", () => { showAllRuns = true; void loadRuns(0); })); comparisonHost.append(actions);
-      }
-    } else overviewHost.append(note(overview?.availability === "unavailable" ? "遥测尚未采集（not_collected）。数据库不可用，不等于零运行。" : loading ? "正在读取遥测…" : "尚未读取遥测。", "detail-body"));
-    if (namesUnavailable) overviewHost.append(note("Agent 显示名不可用；以遥测 Agent ID 展示，不影响数据归属。", "detail-body"));
+    if (overview?.availability === "available") overviewHost.append(overviewView(overview.data, names));
+    else overviewHost.append(emptyPanel(overview?.availability === "unavailable" ? "遥测尚未采集（not_collected）。数据库不可用，不等于零运行。" : loading ? "正在读取遥测…" : "尚未读取遥测。"));
+    if (namesUnavailable) overviewHost.append(coverageNote("Agent 显示名不可用；以遥测 Agent ID 展示，不影响数据归属。", true));
+    comparisonHost.hidden = true;
+    if (overview?.availability === "available" && !window.agentId) {
+      comparisonHost.hidden = false;
+      comparisonHost.append(comparisonView(overview.data, names, dataAction, chooseAgent));
+      const foot = el("div", "table-foot"); foot.append(dataAction("查看全部已登记运行", () => { showAllRuns = true; void loadRuns(0); })); comparisonHost.append(foot);
+    }
     if (runs?.availability === "available") {
       const page = runs.data;
       runsHost.append(runsView(page, names, dataAction, run => void loadDetail(run), () => void loadRuns(Math.max(0, page.offset - RUN_LIMIT)), () => { if (page.nextOffset !== null) void loadRuns(page.nextOffset); }));
-    } else runsHost.append(note(runs?.availability === "unavailable" ? "已登记运行遥测尚未采集。" : window.agentId || showAllRuns ? "正在等待此范围的已登记运行。" : "选择 Agent 查看已登记运行，或明确选择全部已登记运行。", "detail-body"));
+    } else runsHost.append(el("div", "empty", runs?.availability === "unavailable" ? "已登记运行遥测尚未采集。" : window.agentId || showAllRuns ? "正在等待此范围的已登记运行。" : "选择 Agent 查看已登记运行，或明确选择全部已登记运行。"));
     if (detail?.availability === "available") {
       const value = detail.data;
       detailHost.append(detailView(value, stageAction, () => { if (value.nextCursor && selected) void loadDetail(selected, value.nextCursor); }, () => { if (selected) void loadDetail(selected); }, () => { resetDetail(); render(); }, after));
-    } else if (detail?.availability === "unavailable") detailHost.append(note("该运行遥测尚未采集。"));
-    else if (detailLoading) detailHost.append(note("正在读取阶段与独立投递证据…"));
+    } else if (detail?.availability === "unavailable") detailHost.append(emptyPanel("该运行遥测尚未采集。"));
+    else if (detailLoading) detailHost.append(emptyPanel("正在读取阶段与独立投递证据…"));
   }
   async function requestOverview(e: number, scope: TelemetryWindow) {
     if (!valid(e)) return null;
@@ -140,7 +144,10 @@ export function createTelemetryPage(ctx: FeatureContext): FeaturePage {
     agent.value = id; from.value = utcInput(window.from); to.value = utcInput(window.to);
     apply({ from: window.from, to: window.to, agentId: id });
   }
-  const applyButton = button("应用筛选", () => {}); applyButton.type = "submit";
+  const filterLabel = (text: string, control: HTMLElement) => {
+    const label = el("label", "filter", text); label.setAttribute("for", control.id); label.append(control); return label;
+  };
+  const applyButton = button("应用筛选", () => {}, "button small"); applyButton.type = "submit";
   toolbar.addEventListener("submit", event => {
     event.preventDefault(); if (!current()) return;
     try {
@@ -152,15 +159,29 @@ export function createTelemetryPage(ctx: FeatureContext): FeaturePage {
     if (!current() || !reset.isConnected) return;
     const scope = defaultWindow(); from.value = utcInput(scope.from); to.value = utcInput(scope.to); agent.value = ""; showAllRuns = false;
     overview = runs = null; resetDetail(); apply(scope);
-  });
-  const refreshButton = button("刷新遥测", () => { if (current() && refreshButton.isConnected) void refresh(); });
-  title.append(el("h1", "", "遥测"), note("账户 → Agent → 已登记运行 → 阶段证据。只读诊断，不执行模型或重发消息。")); heading.append(title, refreshButton);
-  toolbar.append(field("开始 · UTC（包含）", from), field("结束 · UTC（不包含）", to), field("Agent", agent), applyButton, reset);
-  const boundary = el("details", "panel detail-body"); boundary.open = true;
-  boundary.append(el("summary", "", "数据口径与能力边界"), note("仅展示已接入的部分模型、工具与运行证据，并非全部 Runtime 指标。缺失用量从不补 0；部分量显示已知下界。"),
+  }, "button text");
+  const filterWindow = el("span", "filter-window"); filterWindow.append(icon("clock"), filterWindowText);
+  toolbar.append(filterLabel("开始 · UTC（包含）", from), filterLabel("结束 · UTC（不包含）", to), filterLabel("Agent", agent), applyButton, reset, filterWindow);
+  // The capability statement moved from an always-on details block into a
+  // dialog so the page opens on data; the copy itself is unchanged.
+  const boundaryDialog = el("dialog"); boundaryDialog.setAttribute("aria-labelledby", "telemetry-boundary-title");
+  const boundaryTitle = el("h2", "", "数据口径与能力边界"); boundaryTitle.id = "telemetry-boundary-title";
+  const closeBoundary = button("×", () => boundaryDialog.close(), ""); closeBoundary.setAttribute("aria-label", "关闭数据口径");
+  const modalHead = el("div", "modal-head"); modalHead.append(boundaryTitle, closeBoundary);
+  const modalBody = el("div", "modal-body");
+  modalBody.append(note("仅展示已接入的部分模型、工具与运行证据，并非全部 Runtime 指标。缺失用量从不补 0；部分量显示已知下界。"),
     note("已登记运行按宿主开始时间筛选，物理流和用量按事件时间筛选。缓存、输出、推理与原始总量分别显示；归一化由服务端按缓存语义计算，不重复相加。"),
     note("microunits 仅为提供方上报值，currency 未知：未计价。无可信币种或价格，不换算金额；不计入上下文压力。汇总投递指标不可用；逐运行详情单独展示保留的投递事实。"));
-  node.append(heading, toolbar, scopeLabel, message, overviewHost, comparisonHost, runsHost, detailHost, boundary); render();
+  boundaryDialog.append(modalHead, modalBody);
+  const boundaryButton = el("button", "button"); boundaryButton.type = "button";
+  boundaryButton.append(icon("info"), "数据口径"); boundaryButton.addEventListener("click", () => boundaryDialog.showModal());
+  const refreshButton = button("刷新遥测", () => { if (current() && refreshButton.isConnected) void refresh(); }, "button primary");
+  const titleWrap = el("div"), titleLine = el("div", "title-line");
+  titleLine.append(el("h1", "", "遥测"), scopeTag);
+  titleWrap.append(titleLine, note("账户 → Agent → 已登记运行 → 阶段证据。只读诊断，不执行模型或重发消息。"));
+  const headActions = el("div", "buttons"); headActions.append(boundaryButton, refreshButton);
+  heading.append(titleWrap, headActions);
+  node.append(heading, toolbar, message, overviewHost, comparisonHost, runsHost, detailHost, boundaryDialog); render();
   // FeaturePage.isBusy protects mutations in the shell, not cancellable reads.
   // Loading is exposed through aria-busy; leaving invalidates every read scope.
   return { node, refresh, isDirty: () => false, isBusy: () => false, beforeLeave: async () => true, dispose: clear };

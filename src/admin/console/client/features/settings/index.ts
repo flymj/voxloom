@@ -1,5 +1,5 @@
 import type { FeatureContext, FeaturePage } from "../types.ts";
-import { button, check, el, note, status, tableScroll } from "../../ui/dom.ts";
+import { button, check, el, note, sectionHeading, status, tableScroll } from "../../ui/dom.ts";
 import { createFeatureForm, type FeatureFormDefinition, type FormValues } from "../../ui/feature-form.ts";
 import { ApiError } from "../../core/errors.ts";
 
@@ -23,8 +23,13 @@ function endpoint(value: unknown) {
 function validQca(raw: string) { if (!raw) return true; try { const u = new URL(raw); return u.protocol === "https:" && !u.username && !u.password && !u.search && !u.hash; } catch { return false; } }
 
 export function createSettingsPage(ctx: FeatureContext): FeaturePage {
-  const node = el("section", "page"), tabs = el("div", "table-toolbar"), content = el("div"), editor = el("div"), report = el("section", "panel"), message = status();
-  node.append(el("h1", "", "设置"), tabs, message, content, editor, report); report.hidden = true;
+  const node = el("section", "page"), header = el("header", "page-head"), tabs = el("div", "table-toolbar"), content = el("div"), editor = el("div"), report = el("section", "panel"), message = status();
+  node.dataset.design = "v2";
+  const titleWrap = el("div"), titleLine = el("div", "title-line");
+  titleLine.append(el("h1", "", "设置"));
+  titleWrap.append(titleLine, note("模型目录、个人集成与运行参数；凭据只写不回显。"));
+  header.append(titleWrap);
+  node.append(header, tabs, message, content, editor, report); report.hidden = true;
   let category: Category = "models", disposed = false, loading = false, acting = false, switching = false, locked = false;
   let loadEpoch = 0, actionEpoch = 0, editorEpoch = 0, reportEpoch = 0;
   let importPlan: ImportPlan | undefined;
@@ -301,18 +306,18 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
     try { await readKnowloom(ticket); if (current() && ticket === loadEpoch) renderStatus(); } finally { acting = false; }
   }
   const connection = el("section", "panel");
-  function renderStatus() { connection.replaceChildren(el("h2", "", "KnowLoom 连接状态"), note("地址：" + (string(knowloom.endpoint) || string(settings.endpoint) || "帐号知识服务")), note(knowloom.reachable ? "可连接" : "不可连接"), note("服务：" + string(knowloom.serverName) + " " + string(knowloom.serverVersion)), note("工具：" + strings(knowloom.tools).join("、")), note("详情：" + string(knowloom.detail)), button("测试连接", () => { void testConnection(); })); }
+  function renderStatus() { const title = el("div", "panel-title"); title.append(el("h2", "", "KnowLoom 连接状态")); connection.replaceChildren(title, note("地址：" + (string(knowloom.endpoint) || string(settings.endpoint) || "帐号知识服务")), note(knowloom.reachable ? "可连接" : "不可连接"), note("服务：" + string(knowloom.serverName) + " " + string(knowloom.serverVersion)), note("工具：" + strings(knowloom.tools).join("、")), note("详情：" + string(knowloom.detail)), button("测试连接", () => { void testConnection(); })); }
   function render() {
     content.replaceChildren();
     if (category === "models") {
-      const toolbar = el("div", "table-toolbar"); toolbar.append(button("添加供应商", () => { void transition(() => providerForm()); }, "button primary"), button("添加模型", () => { void transition(() => modelForm()); })); content.append(toolbar, el("h2", "", "模型供应商"));
-      const table = el("table", "agents-table"), head = el("tr"); for (const label of ["供应商", "地址 / 格式", "凭据", "操作"]) head.append(el("th", "", label)); table.append(head);
+      const toolbar = el("div", "table-toolbar"); toolbar.append(button("添加供应商", () => { void transition(() => providerForm()); }, "button primary"), button("添加模型", () => { void transition(() => modelForm()); })); content.append(toolbar, sectionHeading("模型供应商"));
+      const table = el("table", "agents-table fluid"), head = el("tr"); for (const label of ["供应商", "地址 / 格式", "凭据", "操作"]) head.append(el("th", "", label)); table.append(head);
       for (const [id, p] of Object.entries(providers)) {
         const row = el("tr"), actions = el("td"); if (!p.shared) actions.append(button("编辑供应商 " + id, () => { void transition(() => providerForm(id)); }), button("发现模型 " + id, () => { void modelAction("provider", id, "discover"); }), button("导入模型 " + id, () => { void modelAction("provider", id, "import"); }), button("删除供应商 " + id, () => { void modelAction("provider", id, "delete"); }));
         row.append(el("td", "", (p.label || id) + " · " + id), el("td", "mono", p.shared ? "平台共享 · 地址由平台管理" : (endpoint(p.base_url) || "默认地址") + " · " + (p.api_format || "openai")), el("td", "", p.shared ? "平台共享凭据" : p.credential_status === "available" ? "凭据已配置" : p.credential_status === "missing" ? "凭据缺失" : "未设置 API Key"), actions); table.append(row);
       }
-      content.append(tableScroll(table)); if (!Object.keys(providers).length) content.append(note("尚无供应商，请先添加。")); content.append(el("h2", "", "模型目录"));
-      const modelTable = el("table", "agents-table"), titles = el("tr"); for (const label of ["模型", "供应商 / 上游", "能力", "操作"]) titles.append(el("th", "", label)); modelTable.append(titles);
+      content.append(tableScroll(table)); if (!Object.keys(providers).length) content.append(note("尚无供应商，请先添加。")); content.append(sectionHeading("模型目录"));
+      const modelTable = el("table", "agents-table fluid"), titles = el("tr"); for (const label of ["模型", "供应商 / 上游", "能力", "操作"]) titles.append(el("th", "", label)); modelTable.append(titles);
       for (const [id, m] of Object.entries(catalog)) {
         const row = el("tr"), actions = el("td"); if (!m.shared) actions.append(button("编辑模型 " + id, () => { void transition(() => modelForm(id)); })); actions.append(button("测试模型 " + id, () => { void modelAction("model", id, "test"); })); if (!m.shared) actions.append(button("删除模型 " + id, () => { void modelAction("model", id, "delete"); }));
         row.append(el("td", "", (m.label || m.model || id) + " · " + id), el("td", "mono", m.provider + " / " + m.model + (m.shared ? " · 平台共享（仅可测试）" : "")), el("td", "", (m.coding_ready ? "编程就绪 · " : "") + (m.capabilities ?? []).join("、")), actions); modelTable.append(row);

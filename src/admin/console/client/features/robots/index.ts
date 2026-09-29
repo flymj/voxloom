@@ -1,10 +1,10 @@
 import type { FeatureContext, FeaturePage } from "../types.ts";
-import { button, el, field, note, select, status } from "../../ui/dom.ts";
+import { button, el, field, note, sectionHeading, select, status } from "../../ui/dom.ts";
 import { createFeatureForm, type FeatureFormDefinition, type FormField, type FormValues } from "../../ui/feature-form.ts";
 import { credential, delivery, eligible, impactText, parseBindingMutation, parseRobotMutation, parseRobotRemoval, policy, robotMetadata, type Agent, type Binding, type Robot } from "./model.ts";
 
 export function createRobotsPage(ctx: FeatureContext): FeaturePage {
-  const node = el("section", "page"), list = el("div", "object-list"), editor = el("div"), details = el("div", "panel"), message = status(); node.dataset.feature = "robots";
+  const node = el("section", "page"), header = el("header", "page-head"), headActions = el("div", "buttons"), list = el("div", "object-list"), editor = el("div"), details = el("div", "panel"), message = status(); node.dataset.feature = "robots"; node.dataset.design = "v2"; details.hidden = true;
   let robots: Robot[] = [], bindings: Binding[] = [], agents: Agent[] = [], form: ReturnType<typeof createFeatureForm> | undefined;
   let disposed = false, busy = false, epoch = 0, readEpoch = 0, navigation = 0, blocked = false, acceptedRead = false;
   let completion: symbol | null = null, lastSaved: { form: NonNullable<typeof form>; epoch: number } | undefined;
@@ -38,8 +38,8 @@ export function createRobotsPage(ctx: FeatureContext): FeaturePage {
       close(); lastSaved = { form: own, epoch };
     } finally { if (completion === token) completion = null; }
   }
-  function control(label: string, action: () => void, mutate = true) {
-    const b = button(label, () => { if (!current() || !b.isConnected || isBusy() || (mutate && (!writable() || blocked))) return; action(); }); b.disabled = mutate && (!writable() || blocked); return b;
+  function control(label: string, action: () => void, mutate = true, className = "button") {
+    const b = button(label, () => { if (!current() || !b.isConnected || isBusy() || (mutate && (!writable() || blocked))) return; action(); }, className); b.disabled = mutate && (!writable() || blocked); return b;
   }
   async function choose(action: () => void | Promise<void>) {
     if (!writable() || blocked || isBusy()) return;
@@ -107,7 +107,7 @@ export function createRobotsPage(ctx: FeatureContext): FeaturePage {
   }
   async function confirmImpact(agentId: string, e: number, suffix = "") {
     guard(e); const value = await ctx.request("/robot-bindings/impact?agentId=" + encodeURIComponent(agentId)); guard(e);
-    const text = impactText(value, agentId); details.replaceChildren(el("h2", "", "Agent 影响范围"), note(text));
+    const text = impactText(value, agentId); details.hidden = false; details.replaceChildren(el("h2", "", "Agent 影响范围"), note(text));
     const answer = await ctx.dialogs.ask("推送策略影响", text + suffix, [["no", "取消"], ["yes", "确认 Agent 全部会话影响"]], "no"); guard(e);
     if (!writable()) throw new Error("Readonly"); return answer === "yes";
   }
@@ -181,24 +181,35 @@ export function createRobotsPage(ctx: FeatureContext): FeaturePage {
       await write("/robots/" + encodeURIComponent(item.robotId) + (kind === "remove" ? "/remove" : ""), kind === "remove" ? "POST" : "PATCH", { expectedRevision: item.revision, ...(kind === "toggle" ? { enabled: !item.enabled } : {}) }, e, value => kind === "remove" ? parseRobotRemoval(value, item.robotId) : parseRobotMutation(value, { robotId: item.robotId, revision: item.revision, fields: { enabled: !item.enabled } })); close(); await load();
     } catch { if (current() && e === epoch && !blocked) message.textContent = "操作未完成；请重新读取。"; } finally { busy = false; }
   }
+  function renderHeadActions() {
+    headActions.replaceChildren(reload, accept, control("添加群机器人", () => { void choose(() => robotForm("create")); }, true, "button primary"), control("添加推送目标", () => { void choose(() => bindingForm()); }));
+  }
   function render() {
-    list.replaceChildren(); const toolbar = el("div", "button-row"); toolbar.append(control("添加群机器人", () => { void choose(() => robotForm("create")); }), control("添加推送目标", () => { void choose(() => bindingForm()); })); list.append(toolbar);
+    list.replaceChildren(); renderHeadActions();
     if (!robots.length) list.append(note("还没有群机器人；添加配置不会自动发送测试消息。"));
     for (const robot of robots) {
       const row = el("article", "panel"); row.append(el("h2", "", robot.displayName), note(`本地别名：${robot.aliases.join("、") || "无"} · ${robot.robotId} · 修订 ${robot.revision}`), note(`${robot.enabled ? "启用" : "停用"} · ${robot.securityMode} · 凭据 ${robot.credentialStatus} / ${robot.credentialGeneration} · 健康 ${robot.health}`), note(`每分钟 ${robot.ratePerMinute} 条 · 最近一分钟 ${robot.sendsLastMinute ?? 0} 条 · 冷却至 ${robot.blockedUntil || "无"} · ${robot.bindingCount} 个绑定`));
       if (robot.lastError) row.append(note("存在投递诊断；请核对凭据与安全设置（敏感详情不回显）。"));
       row.append(control("编辑名称 / 速率", () => { void choose(() => openRobot(robot, "edit")); }), control("轮换凭据", () => { void choose(() => openRobot(robot, "rotate")); }), control(robot.enabled ? "停用机器人" : "启用机器人", () => { void robotAction(robot, "toggle"); }), control("发送测试", () => { void robotAction(robot, "test"); }), control("移除机器人", () => { void robotAction(robot, "remove"); })); list.append(row);
     }
-    list.append(el("h2", "", "Agent 推送绑定"));
+    list.append(sectionHeading("Agent 推送绑定"));
     for (const item of bindings) {
       const row = el("article", "panel"); row.append(el("h3", "", (agents.find(a => a.agentId === item.agentId)?.displayName ?? item.agentId) + " → " + (robots.find(r => r.robotId === item.robotId)?.displayName ?? item.robotId)), note(`${item.enabled ? "启用" : "停用"} · ${item.confirmMode === "always" ? "每次二次确认" : "明确推送意图即可发送"} · 每人每小时 ${item.requesterHourlyQuota} · 每日 ${item.dailyCap} · 修订 ${item.revision}`), control("修改策略", () => { void choose(() => bindingForm(item)); }), control(item.enabled ? "停用绑定" : "启用绑定", () => { void bindingAction(item, false); }), control("解绑推送目标", () => { void bindingAction(item, true); })); list.append(row);
     }
   }
+  const reload = button("重新读取", () => { void refresh(); });
   const accept = button("接受最新状态", () => { void (async () => {
     if (!current() || isBusy() || !blocked || !acceptedRead) return; const e = epoch;
     const answer = await ctx.dialogs.ask("接受最新状态", "放弃当前草稿并使用刚读取的修订；不会自动重发。", [["no", "继续编辑"], ["yes", "放弃草稿并接受"]], "no");
     if (!current() || e !== epoch || answer !== "yes") return; close(); blocked = false; acceptedRead = false; message.textContent = "已接受最新状态。"; render();
   })(); });
-  node.append(el("h1", "", "群机器人"), note("本地名称不是可信群名。单向固定群 Webhook，不是入站连接，不支持任意私聊。"), button("重新读取", () => { void refresh(); }), accept, message, list, editor, details);
+  const titleWrap = el("div"), titleLine = el("div", "title-line");
+  titleLine.append(el("h1", "", "群机器人"));
+  titleWrap.append(titleLine, note("本地名称不是可信群名。单向固定群 Webhook，不是入站连接，不支持任意私聊。"));
+  // Populate once at creation so a failed first read still leaves the reload
+  // and accept controls reachable; render() re-creates them with fresh state.
+  renderHeadActions();
+  header.append(titleWrap, headActions);
+  node.append(header, message, list, editor, details);
   return { node, isDirty, isBusy, beforeLeave, refresh, dispose() { disposed = true; busy = false; epoch++; readEpoch++; navigation++; completion = null; lastSaved = undefined; form?.dispose(); form = undefined; robots = []; bindings = []; agents = []; list.replaceChildren(); details.replaceChildren(); message.textContent = ""; } };
 }

@@ -10,21 +10,25 @@
   --danger: #ac4147;
   --warning: #98601b;
   --success: #23754b;
-  --body: "PingFang SC", -apple-system, BlinkMacSystemFont, "Helvetica Neue", "Microsoft YaHei", sans-serif;
+  --blue: #5878a0;
+  --body: "Helvetica Neue", "PingFang SC", "Microsoft YaHei", Arial, sans-serif;
   --display: "Optima", "Avenir Next", "PingFang SC", sans-serif;
   --mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
   --rail: 176px;
+  --radius: 6px;
 }
 * { box-sizing: border-box; }
 body { margin: 0; color: var(--ink); background: var(--canvas); font: 13px/1.5 var(--body); }
 button, input, select, textarea { font: inherit; color: inherit; }
-button { cursor: pointer; }
-button:disabled { cursor: default; opacity: .5; }
-a { color: var(--accent); }
-button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+button { cursor: pointer; background: none; border: 0; }
+button:disabled { cursor: default; opacity: .45; }
+a { color: var(--accent); text-decoration: none; }
+svg { display: block; width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
 [hidden] { display: none !important; }
+button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .muted, .hint { color: var(--muted); }
-.mono { font: 11px/1.6 var(--mono); }
+.mono { font: 10px var(--mono); }
+pre.mono { font-size: 11px; line-height: 1.7; }
 .warning { color: var(--warning); }
 .error { color: var(--danger); }
 .status-on { color: var(--success); }

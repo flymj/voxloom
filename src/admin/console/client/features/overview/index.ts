@@ -37,7 +37,8 @@ function parse(value: unknown): Overview {
 }
 
 export function createOverviewPage(ctx: FeatureContext): FeaturePage {
-  const node = el("section", "page"), message = status(), content = el("div");
+  const node = el("section", "page"), header = el("header", "page-head"), message = status(), content = el("div");
+  node.dataset.design = "v2";
   let disposed = false, epoch = 0, data: Overview | null = null;
   const current = () => !disposed && ctx.isCurrent();
   function navigate(label: string, target: string) {
@@ -64,7 +65,13 @@ export function createOverviewPage(ctx: FeatureContext): FeaturePage {
       data = parse(value); message.textContent = ""; render();
     } catch { if (current() && captured === epoch) { message.textContent = "概览读取失败；保留上次已验证数据。请显式重新读取。"; render(); } }
   }
-  node.append(el("h1", "", "运行概览"), note("连接健康、会话授权与任务投递状态。模型用量和阶段证据请查看遥测。"), button("重新读取概览", () => { if (current()) void refresh(); }), message, content);
+  const titleWrap = el("div"), titleLine = el("div", "title-line");
+  titleLine.append(el("h1", "", "运行概览"));
+  titleWrap.append(titleLine, note("连接健康、会话授权与任务投递状态。模型用量和阶段证据请查看遥测。"));
+  const headActions = el("div", "buttons");
+  headActions.append(button("重新读取概览", () => { if (current()) void refresh(); }));
+  header.append(titleWrap, headActions);
+  node.append(header, message, content);
   render();
   return { node, refresh, isDirty: () => false, isBusy: () => false, beforeLeave: async () => true, dispose() { disposed = true; epoch++; data = null; node.replaceChildren(); } };
 }

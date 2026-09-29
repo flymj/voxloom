@@ -1,13 +1,18 @@
 import type { FeatureContext, FeaturePage } from "../types.ts";
 import { ApiError } from "../../core/errors.ts";
-import { button as domButton, el, field, note, select, status } from "../../ui/dom.ts";
+import { button as domButton, el, field, note, sectionHeading, select, status } from "../../ui/dom.ts";
 import { createFeatureForm, type FormField } from "../../ui/feature-form.ts";
 import { isConflict, parseAgent, parseAgents, parseCatalog, parseInstalled, parseRemoved, sameRefs, validSource, type Catalog, type SkillAgent } from "./model.ts";
 
 type Form = ReturnType<typeof createFeatureForm>;
 export function createExtensionsPage(ctx: FeatureContext): FeaturePage {
-  const node = el("section", "feature-page"), message = status(), selectorHost = el("div"), content = el("div", "object-list"), editorHost = el("div"), installHost = el("div"), conflictHost = el("div");
-  node.append(el("h1", "", "扩展与 Agent Skills"), note("管理当前 Agent 的本地 Skills。安装不自动启用，不授予工作区或其他额外权限；启用版本须单独保存。"), note("插件中心与自主成长尚未接入安装服务，本页不提供虚假安装操作。"), message, selectorHost, content, conflictHost, editorHost, installHost);
+  const node = el("section", "feature-page"), header = el("header", "page-head"), message = status(), selectorHost = el("div"), content = el("div", "object-list"), editorHost = el("div"), installHost = el("div"), conflictHost = el("div");
+  node.dataset.design = "v2";
+  const titleWrap = el("div"), titleLine = el("div", "title-line");
+  titleLine.append(el("h1", "", "扩展与 Agent Skills"));
+  titleWrap.append(titleLine, note("管理当前 Agent 的本地 Skills。安装不自动启用，不授予工作区或其他额外权限；启用版本须单独保存。"));
+  header.append(titleWrap);
+  node.append(header, note("插件中心与自主成长尚未接入安装服务，本页不提供虚假安装操作。"), message, selectorHost, content, conflictHost, editorHost, installHost);
   let disposed = false, epoch = 0, listEpoch = 0, dataEpoch = 0, selecting = 0, rendered = 0, busy = false;
   let agents: SkillAgent[] = [], selected = "", agent: SkillAgent | null = null, catalog: Catalog | null = null;
   let editor: Form | null = null, installer: Form | null = null, editing: SkillAgent | null = null;
@@ -85,7 +90,7 @@ export function createExtensionsPage(ctx: FeatureContext): FeaturePage {
   }
   function renderCatalog() {
     clear(content); const stamp = ++rendered, token = epoch; if (!agent || !catalog) return;
-    content.append(el("h2", "", agent.displayName + " · 修订 " + agent.revision), button("编辑启用版本", () => { if (valid(token) && stamp === rendered) void openEditor(); }));
+    const agentHead = sectionHeading(agent.displayName + " · 修订 " + agent.revision); agentHead.append(button("编辑启用版本", () => { if (valid(token) && stamp === rendered) void openEditor(); })); content.append(agentHead);
     if (!catalog.skills.length) content.append(note("当前没有已安装 Skill。"));
     for (const skill of catalog.skills) {
       const chosen = catalog.selected.find(item => item.name === skill.name);
