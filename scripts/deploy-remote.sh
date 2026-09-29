@@ -18,7 +18,30 @@ info() { printf '\033[1;34m[deploy]\033[0m %s\n' "$*"; }
 info "target: ${REMOTE_USER}@${REMOTE_HOST}:${REMOTE_DIR}"
 
 info "step 1/7 — local verify"
+# The candidate embeds the Runtime revision it was built from, so the revisions
+# in place while verify runs are the only ones this deploy may ship.
+if test -n "${VOXLOOM_RUNTIME_SOURCE_ROOT:-}"; then
+  RUNTIME_SOURCE_DIR="$(cd "${VOXLOOM_RUNTIME_SOURCE_ROOT}" && pwd -P)"
+else
+  # Resolve exactly like scripts/build.ts: the declared file: dependency, not the
+  # installed copy under node_modules (which git attributes to this repository).
+  runtime_package="$(bun -e 'const fs=require("node:fs");const manifest=JSON.parse(fs.readFileSync("package.json","utf8"));const declared=manifest.dependencies["@aerie/agent-core"];if(typeof declared!=="string"||!declared.startsWith("file:"))throw new Error("@aerie/agent-core must be a relative file dependency");process.stdout.write(fs.realpathSync(declared.slice("file:".length)))')"
+  RUNTIME_SOURCE_DIR="$(git -C "${runtime_package}" rev-parse --show-toplevel)"
+fi
+verified_voxloom_before="$(git rev-parse HEAD)"
+verified_runtime_before="$(git -C "${RUNTIME_SOURCE_DIR}" rev-parse HEAD)"
 bun run verify
+PIN_VOXLOOM="$(git rev-parse HEAD)"
+PIN_RUNTIME="$(git -C "${RUNTIME_SOURCE_DIR}" rev-parse HEAD)"
+if test "${PIN_VOXLOOM}" != "${verified_voxloom_before}"; then
+  echo "VoxLoom moved during verify (${verified_voxloom_before} -> ${PIN_VOXLOOM}); re-run the deploy" >&2
+  exit 1
+fi
+if test "${PIN_RUNTIME}" != "${verified_runtime_before}"; then
+  echo "Runtime moved during verify (${verified_runtime_before} -> ${PIN_RUNTIME}); re-run the deploy" >&2
+  exit 1
+fi
+info "verified revisions — voxloom ${PIN_VOXLOOM} runtime ${PIN_RUNTIME}"
 
 info "step 2/7 — KnowLoom contract preflight on the target"
 # Per-Run knowledge scopes hard-fail every run whose captured KB set cannot be
@@ -37,7 +60,29 @@ EOF
 info "step 3/7 — push to alibaba"
 git push alibaba HEAD:master
 
-info "step 4/7 — update exact VoxLoom and Runtime revisions and build candidate"
+# A parallel session can push between the local verify and the remote pull. The
+# target checkouts used to absorb that silently, so the deployed triple was
+# whatever the target happened to fetch rather than what step 1 covered. Resolve
+# both heads first and refuse to build an unverified combination.
+deploy_voxloom="${PIN_VOXLOOM}"
+deploy_runtime="${PIN_RUNTIME}"
+remote_voxloom_head="$(ssh ${SSH_OPTS} "${REMOTE_USER}@${REMOTE_HOST}" "git -C '${REMOTE_DIR}' fetch --quiet origin && git -C '${REMOTE_DIR}' rev-parse '@{upstream}'")"
+remote_runtime_head="$(ssh ${SSH_OPTS} "${REMOTE_USER}@${REMOTE_HOST}" "git -C '${REMOTE_RUNTIME_DIR}' fetch --quiet origin && git -C '${REMOTE_RUNTIME_DIR}' rev-parse '@{upstream}'")"
+drift=""
+test "${remote_voxloom_head}" = "${PIN_VOXLOOM}" || drift="${drift}  voxloom: verified ${PIN_VOXLOOM}, target would build ${remote_voxloom_head}\n"
+test "${remote_runtime_head}" = "${PIN_RUNTIME}" || drift="${drift}  runtime: verified ${PIN_RUNTIME}, target would build ${remote_runtime_head}\n"
+if test -n "${drift}"; then
+  if test "${VOXLOOM_DEPLOY_ALLOW_DRIFT:-0}" != 1; then
+    printf 'the target is not at the revisions this run verified:\n%b' "${drift}" >&2
+    echo "re-run the deploy so step 1 covers what the target will build, or set VOXLOOM_DEPLOY_ALLOW_DRIFT=1 to ship it unverified" >&2
+    exit 1
+  fi
+  deploy_voxloom="${remote_voxloom_head}"
+  deploy_runtime="${remote_runtime_head}"
+  printf '[deploy] WARNING: shipping revisions this run never verified\n%b' "${drift}" >&2
+fi
+
+info "step 4/7 — build the candidate at voxloom ${deploy_voxloom} / runtime ${deploy_runtime}"
 ssh ${SSH_OPTS} "${REMOTE_USER}@${REMOTE_HOST}" bash -s <<EOF
 set -euo pipefail
 export PATH="\$HOME/.bun/bin:\$PATH"
@@ -50,6 +95,16 @@ for source_dir in "${REMOTE_RUNTIME_DIR}" "${REMOTE_AERIE_DIR}" "${REMOTE_DIR}";
   }
   git -C "\$source_dir" pull --ff-only
 done
+actual_voxloom="\$(git -C "${REMOTE_DIR}" rev-parse HEAD)"
+actual_runtime="\$(git -C "${REMOTE_RUNTIME_DIR}" rev-parse HEAD)"
+built_aerie="\$(git -C "${REMOTE_AERIE_DIR}" rev-parse HEAD)"
+if test "\$actual_voxloom" != "${deploy_voxloom}" || test "\$actual_runtime" != "${deploy_runtime}"; then
+  echo "the target advanced while this deploy was running" >&2
+  echo "  intended voxloom ${deploy_voxloom} runtime ${deploy_runtime}" >&2
+  echo "  actual   voxloom \$actual_voxloom runtime \$actual_runtime" >&2
+  exit 1
+fi
+echo "building voxloom \$actual_voxloom runtime \$actual_runtime aerie \$built_aerie"
 cd "${REMOTE_AERIE_DIR}/cli-tui"
 bunx bun@${BUN_VERSION} install --frozen-lockfile
 cd "${REMOTE_AERIE_DIR}/cli"
@@ -227,7 +282,7 @@ printf '%s' "\$projection_report" | bunx bun@${BUN_VERSION} -e '
   if ((report.reports || []).some((item) => item.lag !== 0 || item.matches !== true)) throw new Error("coding projection lag or divergence remains");
   if ((report.reports || []).some((item) => item.intakeProjection?.lag !== 0 || item.intakeProjection?.matches !== true)) throw new Error("intake projection lag or divergence remains");
 '
-expected_runtime="\$(git -C "${REMOTE_RUNTIME_DIR}" rev-parse HEAD)"
+expected_runtime="${deploy_runtime}"
 effective_executor="\$(systemctl --user show voxloom.service -p Environment --value | tr ' ' '\n' | sed -n 's/^VOXLOOM_CODING_EXECUTOR=//p' | head -1)"
 effective_executor="\${effective_executor:-runtime}"
 if test "\$effective_executor" = aerie; then
@@ -282,8 +337,8 @@ set -euo pipefail
 export PATH="\$HOME/.bun/bin:\$PATH"
 export TMPDIR="${REMOTE_TMPDIR}"
 mkdir -p "\$TMPDIR"
-expected_voxloom="\$(git -C "${REMOTE_DIR}" rev-parse HEAD)"
-expected_runtime="\$(git -C "${REMOTE_RUNTIME_DIR}" rev-parse HEAD)"
+expected_voxloom="${deploy_voxloom}"
+expected_runtime="${deploy_runtime}"
 doctor_status=0
 set +e
 report="\$("${REMOTE_BIN}" --data-dir "${REMOTE_DATA_DIR}" doctor --json)"
@@ -294,8 +349,8 @@ if test "\$doctor_status" -ne 0; then
 fi
 printf '%s' "\$report" | EXPECTED_VOXLOOM="\$expected_voxloom" EXPECTED_RUNTIME="\$expected_runtime" bunx bun@${BUN_VERSION} -e '
   const report = JSON.parse(await Bun.stdin.text());
-  if (report.voxloomSourceRevision !== process.env.EXPECTED_VOXLOOM) throw new Error("VoxLoom build revision mismatch");
-  if (report.runtimeSourceRevision !== process.env.EXPECTED_RUNTIME) throw new Error("Runtime build revision mismatch");
+  if (report.voxloomSourceRevision !== process.env.EXPECTED_VOXLOOM) throw new Error("VoxLoom build revision mismatch: deployed " + report.voxloomSourceRevision + ", verified " + process.env.EXPECTED_VOXLOOM);
+  if (report.runtimeSourceRevision !== process.env.EXPECTED_RUNTIME) throw new Error("Runtime build revision mismatch: deployed " + report.runtimeSourceRevision + ", verified " + process.env.EXPECTED_RUNTIME);
   if (report.voxloomSourceDirty || report.runtimeSourceDirty) throw new Error("deployed binary has dirty source provenance");
   const coding = report.codingExecutor;
   if (coding?.status !== "ready" || (coding.kind !== "runtime" && coding.kind !== "aerie")) throw new Error("coding executor is not ready");
@@ -340,4 +395,6 @@ EOF
 info "step 7/7 — process health"
 ssh ${SSH_OPTS} "${REMOTE_USER}@${REMOTE_HOST}" "systemctl --user --no-pager --full status voxloom.service voxloom-console.service | sed -n '1,32p'"
 
+deployed_aerie="$(ssh ${SSH_OPTS} "${REMOTE_USER}@${REMOTE_HOST}" "git -C '${REMOTE_AERIE_DIR}' rev-parse HEAD")"
 info "done. console: http://${REMOTE_HOST}:47821/"
+info "deployed — voxloom ${deploy_voxloom} runtime ${deploy_runtime} aerie ${deployed_aerie}"
