@@ -8,7 +8,7 @@
 
 **Tech Stack:** TypeScript, native Fetch/URL/Headers/DOMException, Bun tests, the existing A1 browser-only dependency graph. No new dependency, runtime service or schema change.
 
-**Status:** A2.1 locally implemented and independently reviewed; changes remain uncommitted. The snippets below describe the implementation contract, not a patch to reapply over completed modules. Base `9c81da6199e0717b3ec6c2818c6226c655b891ad` passed clean `bun run verify`: 2,284 passed, 1 skipped, zero failures, both type checks, compilation and official compiled smoke. The additional 64 tests versus the earlier worktree run are the committed prototype suites. These commits are local only; no push or deployment is authorized.
+**Status:** A2.1 implemented, independently reviewed and committed locally at `bb14833` following the user's explicit request to commit and keep moving toward usability. The snippets below describe the implementation contract, not a patch to reapply over completed modules. Base `9c81da6199e0717b3ec6c2818c6226c655b891ad` passed clean `bun run verify`: 2,284 passed, 1 skipped, zero failures, both type checks, compilation and official compiled smoke. The additional 64 tests versus the earlier worktree run are the committed prototype suites. These commits are local only; no push or deployment is authorized.
 
 ## Scope and source seams
 
