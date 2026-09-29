@@ -1,0 +1,297 @@
+import type { EditorView } from "../../core/editor.ts";
+import { button, check, el, field, input, note, select, status, tableScroll } from "../../ui/dom.ts";
+import { emptyAgentDraft, limitKeys, qcaReady, validateAgentSelection, type AgentDraft, type AgentRecord, type ModelChoices } from "./model.ts";
+import { BUILTIN_AGENT_INSTRUCTIONS } from "voxloom:agent-instructions";
+
+export interface ListFilters { search: string; kind: string; enabled: string }
+export function createAgentList(filters: ListFilters, actions: {
+  create(): void; reload(): void; select(id: string | null): void;
+  edit(id: string): void; toggle(agent: AgentRecord): void;
+}) {
+  const node = el("section", "page");
+  const header = el("header", "page-head"); const title = el("div");
+  title.append(el("h1", "", "Agents"), note("配置能力与行为。保存配置不会运行 Agent 或发送消息。"));
+  header.append(title, button("创建 Agent", actions.create, "button primary"));
+  const layout = el("div", "workspace-grid"); const panel = el("section", "panel list-panel");
+  panel.setAttribute("aria-label", "Agent 列表");
+  const toolbar = el("div", "table-toolbar");
+  const search = input("agent-search", filters.search, "search"); search.placeholder = "搜索名称、模型…";
+  const kind = select("agent-kind-filter", [["all", "全部类型"], ["local", "本地"], ["qca", "QCA"]], filters.kind);
+  const enabled = select("agent-status-filter", [["all", "全部状态"], ["enabled", "已启用"], ["disabled", "已停用"]], filters.enabled);
+  const reload = button("重新加载", actions.reload);
+  toolbar.append(field("搜索 Agent", search), field("类型", kind), field("状态", enabled), reload);
+  const message = status(); const table = el("table", "agents-table"); const tableWrap = tableScroll(table);
+  const thead = el("thead"); const tr = el("tr");
+  for (const name of ["Agent / 标识", "类型 / 能力", "模型 / 远端目标", "修订", "状态"]) { const th = el("th", "", name); th.setAttribute("scope", "col"); tr.append(th); }
+  thead.append(tr); const body = el("tbody"); table.append(thead, body);
+  const footer = el("div", "table-foot"); panel.append(toolbar, message, tableWrap, footer);
+  const detail = el("aside", "panel detail"); detail.setAttribute("aria-label", "选中 Agent 详情"); detail.tabIndex = -1;
+  layout.append(panel, detail); node.append(header, layout);
+  const rowButtons = new Map<string, HTMLButtonElement>();
+  let records: AgentRecord[] = [], selected: string | null = null, loading = false, messageText = "", busy = false, loaded = false;
+  function rows() {
+    const query = filters.search.trim().toLocaleLowerCase();
+    const visible = records.filter(agent => (!query || (agent.displayName + " " + agent.modelId).toLocaleLowerCase().includes(query))
+      && (filters.kind === "all" || agent.kind === filters.kind)
+      && (filters.enabled === "all" || agent.enabled === (filters.enabled === "enabled")));
+    body.replaceChildren(); rowButtons.clear();
+    for (const agent of visible) {
+      const row = el("tr", selected === agent.agentId ? "selected" : "");
+      const name = el("td"); const choose = button(agent.displayName, () => actions.select(agent.agentId), "agent-name");
+      choose.setAttribute("aria-pressed", String(selected === agent.agentId));
+      rowButtons.set(agent.agentId, choose);
+      row.addEventListener("click", event => { if (event.target !== choose) actions.select(agent.agentId); });
+      name.append(choose, el("span", "agent-sub mono", agent.agentId));
+      const capabilities = el("td"); capabilities.append(el("span", "", agent.kind === "local" ? "本地" : "QCA"), el("span", "agent-sub", agent.capabilityPacks.join(" · ")));
+      const target = el("td", "mono", agent.kind === "qca" ? agent.qcaAgentId : agent.modelId);
+      if (agent.kind === "qca") target.append(el("span", "agent-sub", "环境 · " + agent.qcaEnvironmentId));
+      row.append(name, capabilities, target, el("td", "mono", "v" + agent.revision), el("td", agent.enabled ? "status-on" : "muted", agent.enabled ? "已启用" : "已停用"));
+      body.append(row);
+    }
+    footer.textContent = loading ? "正在读取 Agent…" : !loaded ? "尚未读取完整 Agent 列表" : `显示 ${visible.length} / ${records.length} 个 Agent`;
+    if (!loading && visible.length === 0) {
+      const empty = !loaded ? "尚未读取 Agent 列表，请重新加载。" : records.length ? "没有匹配的 Agent，请调整筛选。" : "还没有 Agent。点击「创建 Agent」开始配置。";
+      const row = el("tr"), cell = el("td", "empty", empty); cell.colSpan = 5; row.append(cell); body.append(row);
+    }
+  }
+  function details() {
+    detail.replaceChildren(); const agent = records.find(item => item.agentId === selected);
+    detail.hidden = !agent;
+    layout.className = "workspace-grid" + (agent ? " has-detail" : "");
+    if (!agent) return;
+    const heading = el("header", "detail-head"); heading.append(el("h2", "", agent.displayName), button("关闭详情", () => actions.select(null), "button small"));
+    const content = el("div", "detail-body"); content.append(el("p", "mono", agent.agentId));
+    const properties = el("dl", "properties");
+    const targetProperties = agent.kind === "qca" ? [["远端 Agent", agent.qcaAgentId], ["远端环境", agent.qcaEnvironmentId]] : [["模型", agent.modelId]];
+    for (const [key, value] of [["执行位置", agent.kind === "local" ? "本地 Agent" : "QCA Agent"], ...targetProperties, ["修订", "v" + agent.revision], ["状态", agent.enabled ? "已启用" : "已停用"], ["能力", agent.capabilityPacks.join(" · ")], ["知识库", agent.knowloomKbs.join("、") || "未关联"], ["技能", agent.skills.map(skill => skill.name).join("、") || "未绑定"], ["PZone", agent.pzoneAccess]]) { properties.append(el("dt", "", key), el("dd", "", value)); }
+    const buttons = el("div", "buttons"); const edit = button("完整配置", () => actions.edit(agent.agentId), "button primary");
+    // Capture the displayed target; never read selection after confirmation.
+    const toggle = button(agent.enabled ? "停用 Agent" : "启用 Agent", () => actions.toggle(structuredClone(agent)));
+    edit.disabled = busy; toggle.disabled = busy; buttons.append(edit, toggle);
+    content.append(properties, el("h3", "", "指令"), el("pre", "instruction-summary", agent.instructions), buttons, note("启停为独立操作。修改仅在服务器确认保存后生效。"));
+    detail.append(heading, content);
+  }
+  search.addEventListener("input", () => { filters.search = search.value; rows(); });
+  kind.addEventListener("change", () => { filters.kind = kind.value; rows(); });
+  enabled.addEventListener("change", () => { filters.enabled = enabled.value; rows(); });
+  return {
+    node,
+    update(next: AgentRecord[], id: string | null, pending: boolean, text: string, actionBusy: boolean, hasLoaded: boolean) {
+      const previous = selected;
+      records = next; selected = id; loading = pending; messageText = text; busy = actionBusy; loaded = hasLoaded;
+      message.textContent = messageText; message.hidden = !messageText; reload.disabled = loading || busy;
+      node.setAttribute("aria-busy", String(loading)); rows(); details();
+      if (selected !== previous) {
+        if (!detail.hidden) detail.focus();
+        else if (previous) (rowButtons.get(previous) ?? search).focus();
+      }
+    },
+  };
+}
+
+const sections = [["basic", "基本信息"], ["model", "模型与思考强度"], ["instructions", "指令"], ["resources", "知识与技能"], ["limits", "权限与限制"]] as const;
+const limitLabels: Record<typeof limitKeys[number], string> = { maxConcurrentTasks: "并发任务数", maxChildAgentsPerTask: "每任务子 Agent 数", maxTaskRuntimeSeconds: "单任务执行上限（秒）", maxChildRuntimeSeconds: "子 Agent 执行上限（秒）", maxToolCallsPerTask: "每任务工具调用次数" };
+export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: ModelChoices, modelMessage: string, actions: {
+  change(draft: AgentDraft): void; save(): void; back(): void; reload(): void; reloadModels(): void;
+  confirmInstructionReset?(): Promise<boolean>;
+}, initialSection = "basic") {
+  const node = el("section", "page editor-page"); const header = el("header", "page-head");
+  const identity = el("div"); const title = el("h1", "", initial.objectId ? "完整配置" : "创建 Agent"); const revision = note("", "mono muted"); identity.append(title, revision);
+  const tools = el("div", "buttons"); const saveState = status();
+  const back = button("返回列表", actions.back); const cancel = button("取消", actions.back); const save = button("保存配置", requestSave, "button primary");
+  tools.append(saveState, back, cancel, save); header.append(identity, tools);
+  const layout = el("div", "editor-layout"), nav = el("nav", "settings-nav"), form = el("form", "editor-form");
+  nav.setAttribute("aria-label", "配置分类"); form.id = "agent-form";
+  // Controller validation spans hidden categories; native validation cannot
+  // focus a required control in another category when Enter submits the form.
+  form.noValidate = true;
+  form.addEventListener("submit", event => { event.preventDefault(); requestSave(); });
+  const error = status(); error.className = "message error";
+  const reload = button("重新读取最新配置", actions.reload, "button small"); reload.hidden = !initial.objectId;
+  const notices = el("div", "editor-notices"); notices.append(error, reload);
+  const fields = el("fieldset"); const contents = el("div", "form-panel");
+  const sectionNodes = new Map<string, HTMLElement>(); const navButtons = new Map<string, HTMLButtonElement>();
+  let draft = structuredClone(initial.draft!); let state = initial; let activeSection = initialSection;
+  function selectionError() { return validateAgentSelection(draft, catalog, state.objectId ? state.original : null); }
+  function requestSave() {
+    if (fields.disabled) return;
+    const message = selectionError();
+    if (message) { error.textContent = message; error.hidden = false; return; }
+    actions.save();
+  }
+  function change(patch: Partial<AgentDraft>) { draft = { ...draft, ...patch }; actions.change(draft); save.disabled = fields.disabled || !!selectionError() || (state.objectId !== null && !state.dirty); }
+  function switchSection(id: string) {
+    activeSection = id;
+    for (const [key, section] of sectionNodes) section.hidden = key !== id;
+    for (const [key, control] of navButtons) { control.className = key === id ? "active" : ""; control.setAttribute("aria-current", key === id ? "page" : "false"); }
+  }
+  for (const [id, label] of sections) {
+    const control = button(label, () => switchSection(id), ""); nav.append(control); navButtons.set(id, control);
+    const section = el("section", "config-section"); section.append(el("h2", "", label)); sectionNodes.set(id, section); contents.append(section);
+  }
+  const basic = sectionNodes.get("basic")!, models = sectionNodes.get("model")!, instructions = sectionNodes.get("instructions")!, resources = sectionNodes.get("resources")!, limits = sectionNodes.get("limits")!;
+  const name = input("field-displayName", draft.displayName); name.required = true; name.maxLength = 120;
+  name.addEventListener("input", () => change({ displayName: name.value }));
+  const kind = select("field-kind", [["local", "本地 Agent"], ["qca", "QCA Agent"]], draft.kind);
+  const remote = el("div"), readiness = note("", "hint warning"), conversion = note("", "hint warning");
+  const identityControls = new Map<"qcaAgentId" | "qcaEnvironmentId", HTMLSelectElement>();
+  const savedRemote = () => state.objectId !== null && state.original?.kind === "qca" ? state.original : null;
+  function identities(key: "qcaAgentId" | "qcaEnvironmentId") { return key === "qcaAgentId" ? catalog.qca?.agents ?? [] : catalog.qca?.environments ?? []; }
+  for (const [key, label, hint] of [["qcaAgentId", "远端 Agent", "版本在每次委派时按平台当时的值钉住，不保存在本记录中。"], ["qcaEnvironmentId", "远端环境", "远端会话在这个环境里运行。"]] as const) {
+    const control = select("field-" + key, [], draft[key]); control.required = true;
+    control.addEventListener("change", () => {
+      const value = control.value;
+      if (value === "" || savedRemote()?.[key] === value || (qcaReady(catalog) && identities(key).some(item => item.id === value))) change({ [key]: value });
+      control.value = draft[key];
+    });
+    identityControls.set(key, control); remote.append(field(label, control, hint));
+  }
+  function renderRemote() {
+    remote.hidden = draft.kind !== "qca";
+    const ready = qcaReady(catalog);
+    for (const option of kind.querySelectorAll("option")) if (option.value === "qca") option.disabled = !ready && !savedRemote();
+    readiness.textContent = ready ? "QCA 在远端执行编程任务，不能接待会话；不需要本地模型。" : catalog.qcaMessage || catalog.qca?.issues[0] || (catalog.qca ? "QCA 目录未就绪或缺少 Agent / 环境，请到设置检查集成凭据后重新读取。" : "正在读取 QCA 平台…");
+    for (const [key, control] of identityControls) {
+      control.replaceChildren(); const placeholder = el("option", "", "请选择" + (key === "qcaAgentId" ? "远端 Agent" : "远端环境")); placeholder.value = ""; control.append(placeholder);
+      const values = identities(key);
+      const retained = new Set([draft[key], savedRemote()?.[key]].filter((id): id is string => !!id));
+      for (const id of retained) if (!values.some(item => item.id === id)) { const option = el("option", "", id + "（不在目录中；仅保留现有绑定）"); option.value = id; option.disabled = savedRemote()?.[key] !== id; control.append(option); }
+      for (const item of values) { const option = el("option", "", item.name + " (" + item.id + ")"); option.value = item.id; option.disabled = !ready && savedRemote()?.[key] !== item.id; control.append(option); }
+      control.value = draft[key];
+    }
+  }
+  type ExecutionDraft = Pick<AgentDraft, "modelId" | "thinkingEffort" | "capabilityPacks" | "skills" | "qcaAgentId" | "qcaEnvironmentId">;
+  const executionDraft = (value: AgentDraft): ExecutionDraft => structuredClone({ modelId: value.modelId, thinkingEffort: value.thinkingEffort, capabilityPacks: value.capabilityPacks, skills: value.skills, qcaAgentId: value.qcaAgentId, qcaEnvironmentId: value.qcaEnvironmentId });
+  let localDraft = executionDraft(draft.kind === "local" ? draft : emptyAgentDraft());
+  let remoteDraft: ExecutionDraft = draft.kind === "qca" ? executionDraft(draft) : { modelId: "qca:remote", thinkingEffort: null, capabilityPacks: ["coding"], skills: [], qcaAgentId: "", qcaEnvironmentId: "" };
+  kind.addEventListener("change", () => {
+    const next = kind.value === "qca" ? "qca" : "local";
+    if (next === draft.kind) return;
+    if (next === "qca" && !qcaReady(catalog) && !savedRemote()) { kind.value = draft.kind; return; }
+    if (draft.kind === "local") localDraft = executionDraft(draft); else remoteDraft = executionDraft(draft);
+    change({ kind: next, ...(next === "local" ? localDraft : remoteDraft) });
+    conversion.textContent = "已切换执行模型与能力：QCA 使用远端模型 qca:remote、仅编程能力，不使用本地思考强度或技能；返回本地会恢复本地草稿。不会自动授权或运行；公开范围等其他配置保持不变，QCA 不能接待会话，保存前请明确检查。";
+    renderRemote(); renderCapabilities(); refreshModels(); renderSkills();
+  });
+  basic.append(field("Agent 名称", name, "最多 120 个字符。"), field("执行位置", kind, "支持本地与 QCA 转换。新远端选择必须来自就绪目录；已有归档标识可明确保留。"), readiness, button("重新读取 QCA 目录", actions.reloadModels, "button small"), remote, conversion, el("h3", "", "基础能力"));
+  const capabilities = el("div");
+  for (const [capability, label] of [["assistant", "问答与协作"], ["coding", "编程任务"]] as const) capabilities.append(check("field-capability-" + capability, label, draft.capabilityPacks.includes(capability), checked => {
+    if (draft.kind === "local") change({ capabilityPacks: checked ? [...draft.capabilityPacks.filter(value => value !== capability), capability] : draft.capabilityPacks.filter(value => value !== capability) });
+  }));
+  function renderCapabilities() { for (const control of capabilities.querySelectorAll("input")) { control.disabled = draft.kind === "qca"; control.checked = draft.capabilityPacks.includes(control.id.endsWith("assistant") ? "assistant" : "coding"); } }
+  basic.append(capabilities, note("能力不等于授权；具体仓库、网络和投递权限仍由会话与宿主控制。已有 QCA 记录的模型与能力原值保留，编辑其他字段不会隐式升级。"));
+  function modelChoices(): Array<[string, string]> {
+    const choices: Array<[string, string]> = [["", "请选择模型"]];
+    if (draft.modelId && !catalog.options.some(option => option.id === draft.modelId)) choices.push([draft.modelId, draft.modelId + "（当前模型，目录未返回）"]);
+    choices.push(...catalog.options.map(option => [option.id, option.label] as [string, string]));
+    return choices;
+  }
+  const model = select("field-modelId", modelChoices(), draft.modelId); model.required = true;
+  const manualModel = input("field-modelId-manual", draft.modelId);
+  const manualField = field("手动填写模型标识", manualModel, "目录为空或不可用时，可明确填写 provider:model 标识；不会自动选择或调用模型。");
+  const effortHost = el("div");
+  function renderEffort(message = "") {
+    effortHost.replaceChildren();
+    const supported = draft.kind === "local" ? catalog.efforts[draft.modelId] ?? [] : [];
+    const unsupported = draft.thinkingEffort !== null && !supported.includes(draft.thinkingEffort);
+    const effort = select("field-thinkingEffort", [["", "使用模型默认"], ...supported.map(value => [value, value] as [string, string])], unsupported ? "" : draft.thinkingEffort ?? "");
+    effort.disabled = draft.kind === "qca" || unsupported;
+    effort.addEventListener("change", () => { const value = supported.find(item => item === effort.value) ?? null; change({ thinkingEffort: value }); });
+    effortHost.append(field("思考强度", effort, draft.kind === "qca" ? "QCA 不使用本地思考强度。" : "仅显示模型目录明确支持的强度。默认值交由模型决定。"));
+    if (unsupported) effortHost.append(note(`目录未确认当前强度 ${draft.thinkingEffort}；保存其他字段会保留原值。可显式清除并使用模型默认。`, "hint warning"), button("清除当前思考强度", () => { change({ thinkingEffort: null }); renderEffort("已清除当前思考强度，使用模型默认。"); }, "button small"));
+    if (message) effortHost.append(note(message, "hint warning"));
+  }
+  function selectModel(value: string) {
+    if (draft.kind !== "local") return;
+    const supported = catalog.efforts[value] ?? [];
+    const clear = draft.thinkingEffort !== null && !supported.includes(draft.thinkingEffort);
+    change({ modelId: value, ...(clear ? { thinkingEffort: null } : {}) });
+    refreshModels(); renderEffort(clear ? "新模型未支持原思考强度，已清除并使用模型默认；保存前请确认。" : "");
+  }
+  model.addEventListener("change", () => selectModel(model.value));
+  manualModel.addEventListener("input", () => selectModel(manualModel.value));
+  const catalogNote = note("", "hint warning");
+  function updateCatalogNote() {
+    catalogNote.textContent = modelMessage || catalog.modelMessage || (!catalog.options.length ? "模型目录为空。可手动填写模型标识，或到设置配置模型后重新读取；不会自动选择模型。" : "");
+    catalogNote.hidden = draft.kind === "qca" || !catalogNote.textContent;
+    manualField.hidden = draft.kind === "qca" || (!!catalog.options.length && !modelMessage && !catalog.modelMessage && catalog.options.some(option => option.id === draft.modelId));
+    manualModel.disabled = draft.kind === "qca"; model.disabled = draft.kind === "qca";
+  }
+  function refreshModels() {
+    model.replaceChildren();
+    for (const [value, label] of modelChoices()) { const option = el("option", "", label); option.value = value; model.append(option); }
+    model.value = draft.modelId; manualModel.value = draft.modelId; updateCatalogNote(); renderEffort();
+  }
+  models.append(field("使用的模型", model), manualField, effortHost, catalogNote);
+  models.append(button("重新读取模型目录", actions.reloadModels, "button small"), note("模型凭据在设置中统一管理。QCA 使用远端模型，不需要本地模型。保存不会调用模型。"));
+  const instruction = el("textarea", "instructions-input"); instruction.id = "field-instructions"; instruction.name = "instructions"; instruction.value = draft.instructions; instruction.maxLength = 64000; instruction.required = initial.objectId !== null; instruction.rows = 18;
+  instruction.addEventListener("input", () => change({ instructions: instruction.value }));
+  const resetInstructions = button("恢复内置指令", () => { void resetInstructionDraft(); }, "button small");
+  let resetPending = false;
+  async function resetInstructionDraft() {
+    if (resetPending || fields.disabled) return;
+    const before = draft.instructions, objectId = state.objectId, original = JSON.stringify(state.original);
+    resetPending = true; resetInstructions.disabled = true;
+    try {
+      const confirmed = !before.trim() || before === BUILTIN_AGENT_INSTRUCTIONS || (actions.confirmInstructionReset
+        ? await actions.confirmInstructionReset()
+        : typeof window.confirm === "function" && window.confirm("恢复内置指令会替换当前文本，仅修改草稿，不会保存。确认替换？"));
+      if (!confirmed || !node.isConnected || fields.disabled || state.objectId !== objectId || JSON.stringify(state.original) !== original || draft.instructions !== before) return;
+      instruction.value = BUILTIN_AGENT_INSTRUCTIONS; change({ instructions: BUILTIN_AGENT_INSTRUCTIONS });
+    } finally { resetPending = false; resetInstructions.disabled = false; }
+  }
+  instructions.append(field("Agent 指令", instruction, initial.objectId ? "编辑时指令不能为空。纯文本内容不会作为 HTML 执行。" : "创建时留空使用服务器默认指令。最多 64000 个字符。"), resetInstructions, note("恢复只更新当前草稿；替换已有文本前会请求确认，仍需点击保存配置。"));
+  const knowledge = el("textarea"); knowledge.id = "field-knowloomKbs"; knowledge.value = draft.knowloomKbs.join("\n"); knowledge.rows = 5;
+  knowledge.addEventListener("input", () => change({ knowloomKbs: knowledge.value.split(/\r?\n/).map(value => value.trim()).filter(Boolean) }));
+  resources.append(field("知识库标识", knowledge, "每行一个已授权知识库标识，最多 16 个，不可重复；这里只保存明确填写的绑定。"), el("h3", "", "已绑定技能"));
+  const skills = el("div");
+  function renderSkills() {
+    skills.replaceChildren();
+    if (draft.kind === "qca") { skills.append(note("QCA 不使用本地技能，远端技能由平台管理。")); return; }
+    if (!draft.skills.length) skills.append(note("尚未绑定技能。"));
+    for (const skill of draft.skills) { const row = el("div", "skill-binding"); row.append(el("strong", "", skill.name), el("code", "mono", skill.digest)); skills.append(row); }
+    skills.append(note("现有名称与 digest 固定保留。创建 Agent 后，可在技能页面管理安装与绑定。"));
+  }
+  resources.append(skills, check("field-discloseKnowledgeSources", "展示知识来源", draft.discloseKnowledgeSources, value => change({ discloseKnowledgeSources: value })), note("允许引用文档名与行号；机器路径、帐号目录、知识库标识与快照编号始终隐藏。"), check("field-discloseCodePaths", "展示代码路径", draft.discloseCodePaths, value => change({ discloseCodePaths: value })), note("只允许显示本轮引用的静态或联邦知识正文中的路径，不披露机器、系统或私有根目录；Runtime、工具、工作区和动态记忆产生的路径仍隐藏。"));
+  for (const key of limitKeys) {
+    const control = input("field-" + key, draft.limits[key] === null ? "" : String(draft.limits[key]), "number"); control.min = "1"; control.step = "1";
+    control.addEventListener("input", () => {
+      const parsed = control.value === "" ? null : Number(control.value);
+      // An incomplete native number (e.g. '-') has an empty value but is not
+      // an intentional inherited limit. Keep it invalid and JSON-dirty.
+      const value = control.validity.badInput || (parsed !== null && !Number.isFinite(parsed)) ? -1 : parsed;
+      change({ limits: { ...draft.limits, [key]: value } });
+    });
+    limits.append(field(limitLabels[key], control, "正整数，留空继承默认限制。"));
+  }
+  const execution = select("field-codingExecutionMode", [["background", "后台任务"], ["foreground", "前台执行"]], draft.codingExecutionMode);
+  execution.addEventListener("change", () => change({ codingExecutionMode: execution.value === "foreground" ? "foreground" : "background" }));
+  const access = select("field-pzoneAccess", [["off", "仅自己可调用"], ["registered", "已登录用户可调用"], ["public", "匿名访客也可调用"]], draft.pzoneAccess);
+  access.addEventListener("change", () => change({ pzoneAccess: access.value === "public" ? "public" : access.value === "registered" ? "registered" : "off" }));
+  const dream = input("field-dreamTime", draft.dreamTime ?? "", "time"); dream.addEventListener("input", () => change({ dreamTime: dream.value || null }));
+  limits.append(field("编程执行方式", execution), field("聊天访问范围", access, "仅自己：所有者仍可调用；已登录用户：其他注册用户可创建并调用单聊；匿名访客：无需登录也可创建并调用单聊。均消耗所有者的模型额度。共享单聊不提供文件、命令、项目或仓库、知识库、MCP 和后台任务能力。开放匿名调用须再次确认；QCA 不能接待会话。"), field("经验整理默认时间", dream, "HH:mm，可留空；不是定时运行 Agent。"));
+  renderRemote(); renderCapabilities(); refreshModels(); renderSkills(); switchSection(activeSection);
+  fields.append(contents); form.append(notices, fields); layout.append(nav, form); node.append(header, layout, note("跨分类保留同一份草稿，顶部统一保存。配置修改不会触发运行或测试发送。", "page-foot"));
+  return {
+    node,
+    section: () => activeSection,
+    updateModels(next: ModelChoices, message: string) {
+      catalog = next; modelMessage = message;
+      refreshModels(); renderRemote();
+      save.disabled = fields.disabled || !!selectionError() || (state.objectId !== null && !state.dirty);
+      const text = state.error || selectionError() || ""; error.textContent = text; error.hidden = !text;
+    },
+    update(next: EditorView<AgentDraft>, busy = false) {
+      state = next;
+      // Input events update chrome only: never replace a focused form control.
+      if (next.draft) draft = structuredClone(next.draft);
+      const saving = next.status === "saving" || busy;
+      fields.disabled = saving; save.disabled = saving || !!selectionError() || (next.objectId !== null && !next.dirty); back.disabled = saving; cancel.disabled = saving; reload.disabled = saving;
+      for (const control of navButtons.values()) control.disabled = saving;
+      revision.textContent = next.objectId ? `${next.objectId} · 基于 v${next.revision}` : "新配置 · 尚未创建";
+      saveState.textContent = saving ? "正在保存…" : next.dirty ? "有未保存更改" : "配置已同步";
+      const message = next.error || selectionError() || ""; error.textContent = message; error.hidden = !message;
+      title.textContent = next.objectId ? "完整配置 · " + (next.draft?.displayName || "Agent") : "创建 Agent";
+    },
+  };
+}

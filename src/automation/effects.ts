@@ -6,6 +6,7 @@ import { robotPublicPolicy } from "../notify/robot-presentation.ts";
 import { redactSensitiveText } from "../secrets/credential-store.ts";
 import type { AutomationJob, RoutineRequest } from "./model.ts";
 import { routineConfirmationText } from "./routine-commands.ts";
+import { recordRoutineDelivery, type DeliveryDiagnostic } from "../telemetry/delivery.ts";
 
 const RESULT_PREFIX = "automation-result:";
 const SUMMARY_BYTES = 12_000;
@@ -31,6 +32,8 @@ export class RoutineEffects {
   readonly #channels: Pick<ChannelAdapter, "send">;
   readonly #knownSecrets: () => readonly string[];
   readonly #now: () => number;
+  readonly #dataRoot: string | undefined;
+  readonly #onTelemetryError: DeliveryDiagnostic | undefined;
   #active: Promise<void> | null = null;
   #lastPrunedAt = 0;
 
@@ -39,11 +42,15 @@ export class RoutineEffects {
     channels: Pick<ChannelAdapter, "send">;
     knownSecrets?: () => readonly string[];
     now?: () => number;
+    dataRoot?: string;
+    onTelemetryError?: DeliveryDiagnostic;
   }) {
     this.#registry = options.registry;
     this.#channels = options.channels;
     this.#knownSecrets = options.knownSecrets ?? (() => []);
     this.#now = options.now ?? Date.now;
+    this.#dataRoot = options.dataRoot;
+    this.#onTelemetryError = options.onTelemetryError;
   }
 
   tick(now?: number): Promise<void> {
@@ -168,6 +175,9 @@ export class RoutineEffects {
       title, body, targets: [target], now,
     });
     if (created.status === "draft") store.confirm({ commandId: `${announcementId}:confirm`, announcementId, expectedRevision: created.revision, now });
+    if (this.#dataRoot) recordRoutineDelivery(this.#dataRoot, {
+      jobId: job.jobId, jobAttempt: job.attemptCount, announcementId: created.announcementId, recordedAt: now,
+    }, this.#onTelemetryError);
     registry.recordAutomationDelivery(job.jobId, job.attemptCount, announcementId);
   }
 

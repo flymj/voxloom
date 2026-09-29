@@ -32,10 +32,11 @@ test("announcement draft sends the selected Agent thinking effort to Runtime", a
       };
     },
   });
+  const agentId = crypto.randomUUID();
   const draft = await port.generate({
     correlationId: "draft-thinking",
     agent: {
-      agentId: crypto.randomUUID(),
+      agentId,
       revision: 2,
       displayName: "发布助手",
       instructions: "简明写作",
@@ -43,11 +44,19 @@ test("announcement draft sends the selected Agent thinking effort to Runtime", a
       thinkingEffort: "medium",
     },
     prompt: "发布更新",
-    targets: [{ displayName: "产品群", conversationKind: "group" }],
+    targets: [
+      { displayName: "产品群", conversationKind: "group" },
+      { displayName: "开发群", conversationKind: "group" },
+    ],
   });
 
   expect(draft).toBe("## 发布内容");
   expect(calls[0]?.thinkingEffort).toBe("medium");
+  expect(calls[0]).toMatchObject({ agentId, telemetry: { source: "analysis" } });
+  expect(calls[0]).not.toHaveProperty("telemetry.installationId");
+  expect(calls[0]).not.toHaveProperty("telemetry.taskId");
+  expect(calls[0]).not.toHaveProperty("telemetry.attemptId");
+  expect(calls[0]).not.toHaveProperty("hostGrant");
 });
 
 function fixture(output = "## VoxLoom 2.0\n\n欢迎升级。") {

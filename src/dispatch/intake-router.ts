@@ -292,6 +292,7 @@ export class IntakeRouter {
     }).resolve({
       inboxId: inbox.inboxId,
       agentId: agent.agentId,
+      installationId: installation.installationId,
       correlationId: inbox.inboxId,
       sessionScopeId: `intake:${inbox.inboxId}`,
       workspaceId: installation.workspaceId,

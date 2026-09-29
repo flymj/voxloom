@@ -1,22 +1,24 @@
-import { realpathSync } from "node:fs";
-
 import type {
   CodingRuntimePort,
   CodingRuntimeTaskInput,
   CodingRuntimeTaskResult,
 } from "../runtime/coding-task-runtime.ts";
 import { ACTIVATION_RESEND_REQUIRED } from "../runtime/coding-task-runtime.ts";
+import { appendKnowloomInstruction } from "../knowledge/knowloom-runtime.ts";
 import {
-  aerieRepositoryId,
-  appendKnowloomInstruction,
-  persistAerieKnowloomMcp,
-  warnKnowloomMcp,
-} from "../knowledge/knowloom-runtime.ts";
+  normalizeReturnedRunScope,
+  retireLegacyPublicKnowloom,
+  type RunKnowledgeScopeCoordinator,
+  type RunKnowledgeScopeIdentity,
+  type RunKnowledgeScopeAdapter,
+  type RunMcpScope,
+} from "../knowledge/run-knowledge-scope.ts";
 import type { AerieCliRecord, AerieRunTerminal } from "./cli-protocol.ts";
 import { AerieExecutionLease } from "./execution-lease.ts";
+import { AerieProcessError } from "./process-port.ts";
 import type { AerieProcessInput, AerieProcessPort, AerieProcessResult } from "./process-port.ts";
 import { canonicalDigest } from "../coding/canonical-digest.ts";
-import type { KnowLoomResolvedEndpoint } from "../knowledge/endpoint.ts";
+import { redactSensitiveText } from "../secrets/credential-store.ts";
 
 const DEFAULT_TIMEOUT_MS = 30 * 60 * 1_000;
 const TERMINAL_GRACE_MS = 10_000;
@@ -64,8 +66,8 @@ export interface AerieCodingRuntimeOptions {
   dataDir: string;
   lease?: AerieExecutionLease;
   timeoutMs?: number;
-  knowloomMcpUrl?: () => string;
-  knowloomConnection?: () => KnowLoomResolvedEndpoint;
+  /** Shared lifecycle is owned by the app. Omission permits only explicit denial. */
+  knowledgeScopes?: RunKnowledgeScopeCoordinator;
 }
 
 function taskPrompt(input: CodingRuntimeTaskInput): string {
@@ -201,8 +203,7 @@ export class AerieCodingRuntime implements CodingRuntimePort {
   readonly #dataDir: string;
   readonly #lease: AerieExecutionLease;
   readonly #timeoutMs: number;
-  readonly #knowloomMcpUrl: (() => string) | undefined;
-  readonly #knowloomConnection: (() => KnowLoomResolvedEndpoint) | undefined;
+  readonly #knowledgeScopes: RunKnowledgeScopeCoordinator | undefined;
   readonly #activeRuns = new Map<string, AbortController>();
 
   constructor(options: AerieCodingRuntimeOptions) {
@@ -211,8 +212,7 @@ export class AerieCodingRuntime implements CodingRuntimePort {
     this.#dataDir = options.dataDir;
     this.#lease = options.lease ?? new AerieExecutionLease();
     this.#timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    this.#knowloomMcpUrl = options.knowloomMcpUrl;
-    this.#knowloomConnection = options.knowloomConnection;
+    this.#knowledgeScopes = options.knowledgeScopes;
   }
 
   async runCodingTask(input: CodingRuntimeTaskInput): Promise<CodingRuntimeTaskResult> {
@@ -227,7 +227,22 @@ export class AerieCodingRuntime implements CodingRuntimePort {
       throw new Error("Aerie CLI does not support repository scope; use the embedded Runtime executor");
     }
     assertFrozenAttemptInput(input);
+    if (this.#knowledgeScopes === undefined && (input.knowloomKbs?.length ?? 0) > 0) {
+      throw new Error("Aerie knowledge scope coordinator is required for KB access");
+    }
     return await this.#lease.run(this.#dataIdentity, async () => {
+      // Only explicit CodingTask authority participates in the durable identity.
+      const scopeIdentity: RunKnowledgeScopeIdentity = {
+        executor: "aerie",
+        sessionScopeId: input.sessionScopeId,
+        correlationId: input.correlationId,
+        ...(input.agentId === undefined ? {} : { agentId: input.agentId, revision: input.instructionRevision }),
+        ...(input.installationId === undefined ? {} : { installationId: input.installationId }),
+      };
+      let prepared = this.#knowledgeScopes?.lookup(scopeIdentity) ?? null;
+      if (input.existingRunId && (prepared === null || !input.existingSessionId)) {
+        throw new Error("Aerie cannot resume a Run without its saved knowledge scope and session");
+      }
       // VoxLoom has no Plan-approval host. The build lane maps full_access to a
       // write-eligible Build session; the two read lanes use request_approval so
       // the Aerie CLI derives a read_only access ceiling (no write checkpoint can
@@ -235,7 +250,6 @@ export class AerieCodingRuntime implements CodingRuntimePort {
       const posture = lanePosture(input);
       const approvalMode = posture.approvalMode;
       const environment = { VIBE_CODING_RUNTIME_DATA_DIR: this.#dataDir };
-      await this.#ensureKnowloomMcp(input.repositoryRoot);
       const timeoutMs = input.limits.max_wall_seconds === undefined
         ? this.#timeoutMs
         : Math.min(
@@ -243,6 +257,7 @@ export class AerieCodingRuntime implements CodingRuntimePort {
             Math.max(1, input.limits.max_wall_seconds * 1_000 + TERMINAL_GRACE_MS),
           );
       let sessionId = input.existingSessionId ?? "";
+      let repositoryId = "";
       // New tasks execute directly in the bound repository. Keep an existing
       // child identity only so already-started legacy attempts can still be
       // resumed and integrated after an upgrade.
@@ -269,8 +284,49 @@ export class AerieCodingRuntime implements CodingRuntimePort {
           throw new Error("Aerie session authority differs from the requested task authority");
         }
         sessionId = record.sessionId;
+        repositoryId = record.repositoryId;
         await input.onSessionPrepared?.(sessionId);
+      } else if (!input.existingRunId && prepared === null) {
+        const listed = await this.#process.execute({
+          args: ["session", "list", "--all", "--json"],
+          cwd: input.repositoryRoot, environment, stdin: "", timeoutMs,
+        });
+        const record = listed.records.length === 1 ? listed.records[0] : undefined;
+        if (listed.exitCode !== 0 || record?.kind !== "session_list") {
+          throw new Error("Aerie session repository lookup failed");
+        }
+        const sessions = record.sessions.filter(session => session.sessionId === sessionId);
+        if (sessions.length !== 1) throw new Error("Aerie session repository is not unique");
+        repositoryId = sessions[0]!.repositoryId;
       }
+      if (prepared === null && this.#knowledgeScopes !== undefined) {
+        if (!repositoryId?.trim()) throw new Error("Aerie session has no repository identity");
+        const adapter = this.#scopeAdapter(repositoryId, input.repositoryRoot, environment, timeoutMs);
+        // Secret-free capability check: older CLIs/runtimes must fail BEFORE any
+        // scoped bearer is issued or handed to a subprocess.
+        const capability = await adapter.inventory([]);
+        // Retire the legacy public knowloom credential before a scoped bearer
+        // exists, so a failure here can never leave both entries behind. A
+        // deferred retirement is retried by the next Run in this repository.
+        await retireLegacyPublicKnowloom(adapter, capability);
+        prepared = await this.#knowledgeScopes.prepare({
+          ...scopeIdentity,
+          ...(input.knowloomKbs === undefined ? {} : { requestedKbIds: input.knowloomKbs }),
+          webAccessEnabled: false,
+        }, adapter);
+      }
+      const expectedScope: RunMcpScope = prepared?.mcp_scope ?? {
+        schema_version: "flyclaw.runtime.mcp-scope.v1", server_ids: [],
+      };
+      const scopeArgs = ["--mcp-scope-json", JSON.stringify(expectedScope)];
+      const assertScope = (scope: unknown) => {
+        if (this.#knowledgeScopes !== undefined) {
+          this.#knowledgeScopes.assertReturned(scopeIdentity, { mcp_scope: scope });
+        } else if (JSON.stringify(normalizeReturnedRunScope({ mcp_scope: scope })) !== JSON.stringify(expectedScope)) {
+          throw new Error("Aerie returned an unexpected knowledge scope");
+        }
+      };
+      const promptInput = { ...input, knowloomKbs: prepared?.kbIds ?? [] };
 
       let acceptedRunId = "";
       let expectedRequestId = `voxloom:${input.correlationId}`;
@@ -290,6 +346,7 @@ export class AerieCodingRuntime implements CodingRuntimePort {
         ) {
           throw new Error("Aerie accepted a replacement outside the expected Run lineage");
         }
+        assertScope(record.mcpScope);
         acceptedRunId = record.runId;
         trackedRunIds.add(record.runId);
         this.#activeRuns.set(record.runId, activeController);
@@ -310,7 +367,7 @@ export class AerieCodingRuntime implements CodingRuntimePort {
       let command: AerieProcessInput;
       if (input.existingRunId) {
         command = {
-          args: ["resume", input.existingRunId, "--jsonl", "--no-tui"],
+          args: ["resume", input.existingRunId, ...scopeArgs, "--jsonl", "--no-tui"],
           cwd: input.repositoryRoot,
           environment,
           stdin: "",
@@ -338,13 +395,14 @@ export class AerieCodingRuntime implements CodingRuntimePort {
             "--client-request-id", `voxloom:${input.correlationId}`,
             ...(input.attachments?.length ? ["--input-format", "json"] : []),
             ...limitArgs,
+            ...scopeArgs,
             "--jsonl",
           ],
           cwd: input.repositoryRoot,
           environment,
           stdin: input.attachments?.length
             ? JSON.stringify({
-                message: taskPrompt(input),
+                message: taskPrompt(promptInput),
                 attachments: input.attachments.map((attachment) => ({
                   kind: "image",
                   mime: attachment.mime,
@@ -352,7 +410,7 @@ export class AerieCodingRuntime implements CodingRuntimePort {
                   data: attachment.dataBase64,
                 })),
               })
-            : taskPrompt(input),
+            : taskPrompt(promptInput),
           timeoutMs,
           signal: activeController.signal,
           onRecord,
@@ -360,8 +418,9 @@ export class AerieCodingRuntime implements CodingRuntimePort {
       }
       let execution: AerieProcessResult;
       let result: AerieRunTerminal;
+      let activationApprovalRequired = false;
       try {
-        execution = await this.#process.execute(command);
+        execution = await this.#executeScoped(command);
         result = terminal(execution.records);
         if (execution.exitCode !== result.exitCode) {
           throw new Error("Aerie process exit code differs from its terminal envelope");
@@ -372,6 +431,8 @@ export class AerieCodingRuntime implements CodingRuntimePort {
           String(result.data["code"] ?? "") === "run_activation_incompatible"
         ) {
           if (input.allowActivationResend !== true) {
+            // Host-only waiting projection, NOT new Runtime scope evidence.
+            activationApprovalRequired = true;
             result = {
               kind: "terminal",
               command: "resume",
@@ -411,10 +472,11 @@ export class AerieCodingRuntime implements CodingRuntimePort {
               sourceRunId: input.existingRunId,
               requestId: expectedRequestId,
             };
-            execution = await this.#process.execute({
+            execution = await this.#executeScoped({
               args: [
                 "resend", input.existingRunId,
                 "--client-request-id", expectedRequestId,
+                ...scopeArgs,
                 "--jsonl",
               ],
               cwd: input.repositoryRoot,
@@ -437,7 +499,16 @@ export class AerieCodingRuntime implements CodingRuntimePort {
           }
         }
       }
-      if (result.command === "error") throw new Error(result.errorText || "Aerie command failed");
+      if (result.command === "error") {
+        // The coordinator persists error.message as the durable failure detail,
+        // so keep the CLI's own envelope text after pattern-based redaction
+        // (labels, bearer values and ws URLs) instead of discarding it.
+        const detail = redactSensitiveText(result.errorText, []).trim().slice(0, 500);
+        throw new Error(detail === ""
+          ? "Aerie scoped execution failed"
+          : `Aerie scoped execution failed: ${detail}`);
+      }
+      if (!activationApprovalRequired) assertScope(result.mcpScope);
       if (result.sessionId !== sessionId) throw new Error("Aerie terminal result belongs to an unexpected session");
       if (
         input.existingRunId &&
@@ -580,24 +651,58 @@ export class AerieCodingRuntime implements CodingRuntimePort {
     });
   }
 
-  async #ensureKnowloomMcp(repositoryRoot: string): Promise<void> {
-    if (this.#knowloomConnection === undefined && this.#knowloomMcpUrl === undefined) return;
-    const { url, token } = this.#knowloomConnection?.() ?? { url: this.#knowloomMcpUrl?.().trim() ?? "", token: null };
-    try {
-      const outcome = await persistAerieKnowloomMcp({
-        dataDir: this.#dataDir,
-        repositoryId: aerieRepositoryId(realpathSync(repositoryRoot)),
-        url,
-        authorization: token,
-      });
-      if (outcome === "failed") {
-        warnKnowloomMcp("Aerie MCP persist recorded a failed probe");
+  #scopeAdapter(
+    repositoryId: string,
+    cwd: string,
+    environment: Record<string, string>,
+    timeoutMs: number,
+  ): RunKnowledgeScopeAdapter {
+    const control = async (args: string[], stdin: string): Promise<AerieCliRecord> => {
+      try {
+        const result = await this.#process.execute({ args: ["config", "mcp", ...args, "--repository", repositoryId, "--json"], cwd, environment, stdin, timeoutMs });
+        if (result.exitCode !== 0 || result.records.length !== 1) throw new Error();
+        return result.records[0]!;
+      } catch {
+        // Neither stderr nor upstream exceptions/config may escape this boundary.
+        throw new Error("Aerie MCP control operation failed");
       }
+    };
+    return {
+      upsert: async (id, config) => {
+        try {
+          const record = await control(["upsert", "--id", id, "--config-stdin"], JSON.stringify(config));
+          if (record.kind !== "mcp_upsert" || record.id !== id || record.status !== "upserted") throw new Error();
+        } catch { throw new Error("Aerie MCP control operation failed"); }
+      },
+      inventory: async (ids) => {
+        const record = await control(["inventory", "--run-scoped-ids-json", JSON.stringify(ids)], "");
+        if (record.kind !== "mcp_inventory" || record.inventory.servers.some(row => row.run_scoped && !ids.includes(row.id))) {
+          throw new Error("Aerie MCP control operation failed");
+        }
+        return record.inventory;
+      },
+    };
+  }
+
+  async #executeScoped(command: AerieProcessInput): Promise<AerieProcessResult> {
+    let callbackError: unknown;
+    try {
+      return await this.#process.execute({
+        ...command,
+        ...(command.onRecord === undefined ? {} : { onRecord: async (record: AerieCliRecord) => {
+          try { await command.onRecord!(record); } catch (error) { callbackError = error; throw error; }
+        } }),
+      });
     } catch (error) {
-      warnKnowloomMcp(
-        "Aerie MCP persist failed",
-        "Transport configuration unavailable",
-      );
+      // Scope/acceptance assertions keep their precise callback error.
+      if (callbackError !== undefined) throw callbackError;
+      // Process-lifecycle failures carry fixed, credential-free diagnostics and
+      // a durable code (timeout/abort/overflow) that the coordinator persists
+      // verbatim; they must stay distinguishable from scope violations.
+      if (error instanceof AerieProcessError) throw error;
+      // Arbitrary transport errors are still replaced: their text can bear
+      // private diagnostics, and error.message becomes the durable detail.
+      throw new Error("Aerie scoped execution failed");
     }
   }
 }

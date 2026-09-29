@@ -1,0 +1,374 @@
+import { afterEach, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { cp, writeFile } from "node:fs/promises";
+import { buildConsoleBundle } from "../../scripts/lib/console-bundle.ts";
+import type { AgentDraft, AgentRecord, AgentRequest, ModelChoices } from "../../src/admin/console/client/features/agents/model.ts";
+import { createEditor } from "../../src/admin/console/client/core/editor.ts";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { startAdminConsole } from "../../src/admin/console-server.ts";
+import { resolvePaths } from "../../src/config/paths.ts";
+import { createConsoleApi } from "../../src/admin/console/client/core/api.ts";
+import { createScope } from "../../src/admin/console/client/core/scope.ts";
+import type { QcaReadinessReport } from "../../src/qca/readiness.ts";
+import { BUILTIN_AGENT_INSTRUCTIONS } from "../../src/domain.ts";
+import { TestNode, deferred, flush } from "./support/feature-harness.ts";
+
+const qcaReady: QcaReadinessReport = { kind: "qca", status: "ready", endpointConfigured: true, tokenConfigured: true,
+  agents: [{ id: "agent_remote", name: "Remote coder", version: 7 }], environments: [{ id: "env_remote", name: "Sandbox" }], issues: [] };
+
+async function model() {
+  expect(await Bun.file(resolve(import.meta.dir, "../../src/admin/console/client/features/agents/model.ts")).exists()).toBe(true);
+  return import("../../src/admin/console/client/features/agents/model.ts");
+}
+const cleanups: Array<() => void | Promise<void>> = [];
+afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
+
+async function fixture(noLocalModels = false) {
+  const root = mkdtempSync(join(tmpdir(), "voxloom-agent-ui-")); cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const host = await startAdminConsole({ paths: resolvePaths(root), port: 0, qcaReadiness: async () => qcaReady, runtimeConfig: async method => method === "runtime.config.get"
+    ? { config: { providers: {}, catalog: noLocalModels ? {} : { "fixture:model": { provider: "fixture", model: "model" } } } }
+    : method === "runtime.config.coding_models" ? { models: [] } : { ok: true } });
+  cleanups.push(() => host.stop());
+  const scope = createScope();
+  const api = createConsoleApi({ capture: () => ({ ...scope.capture(), principal: { kind: "operator", token: host.token } }),
+    fetch: (path, init) => { const headers = new Headers(init.headers); headers.set("origin", host.origin); return fetch(host.origin + path, { ...init, headers }); }, onRejected() {} });
+  return { request: api.request, origin: host.origin, token: host.token };
+}
+
+test("Agent data adapter creates, edits and toggles a real temporary Console Agent", async () => {
+  const m = await model(); const f = await fixture();
+  const draft = m.emptyAgentDraft(); draft.displayName = "My Agent"; draft.modelId = "fixture:model";
+  const agent = await m.saveAgent(f.request, null, draft);
+  expect(agent.agentId).toBeString(); expect(agent.enabled).toBe(true); expect(agent.revision).toBe(1);
+  expect(agent.instructions.length).toBeGreaterThan(0);
+  const next = m.agentDraft(agent); next.displayName = "Renamed"; next.instructions = "New instructions";
+  const updated = await m.saveAgent(f.request, agent, next);
+  expect(updated).toMatchObject({ agentId: agent.agentId, revision: 2, displayName: "Renamed", instructions: "New instructions" });
+  expect(await m.loadAgents(f.request)).toEqual([updated]);
+  const disabled = await m.toggleAgent(f.request, updated, false); expect(disabled).toMatchObject({ enabled: false, revision: 3 });
+  await expect(m.saveAgent(f.request, updated, { ...next, displayName: "Stale edit" })).rejects.toMatchObject({ status: 409 });
+  expect(await m.loadAgents(f.request)).toEqual([disabled]);
+  const enabled = await m.toggleAgent(f.request, disabled, true);
+  expect(enabled).toMatchObject({ enabled: true, revision: 4 });
+  expect(await m.loadModels(f.request)).toMatchObject({ options: [{ id: "fixture:model", label: "fixture:model" }], efforts: {}, qca: qcaReady });
+});
+
+test("session, preview proxy and real Agent service complete one authenticated workflow", async () => {
+  const m = await model(); const f = await fixture();
+  const { startConsolePreview } = await import("../../scripts/lib/console-preview.ts");
+  const { createSessionController } = await import("../../src/admin/console/client/core/session.ts");
+  const proxy = await startConsolePreview({ upstream: f.origin, assets: { html: "fixture", css: "", js: "" } });
+  cleanups.push(proxy.stop);
+  const storage = new Map<string, string>();
+  const session = createSessionController({ storage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => { storage.set(key, value); }, removeItem: key => { storage.delete(key); } },
+    fetch: (path, init) => { const headers = new Headers(init.headers); headers.set("origin", proxy.origin); return fetch(proxy.origin + path, { ...init, headers }); }, onReset() {} });
+  cleanups.push(() => session.dispose());
+  await session.login({ mode: "operator", token: f.token });
+  expect(session.view()).toMatchObject({ status: "ready", operator: true });
+  const draft = m.emptyAgentDraft(); draft.displayName = "End-to-end Agent"; draft.modelId = "fixture:model";
+  const created = await m.saveAgent(session.request, null, draft);
+  expect((await m.loadAgents(session.request))[0]?.agentId).toBe(created.agentId);
+  await session.logout();
+  expect(session.view()).toMatchObject({ status: "signed_out", operator: false, canRetryLogout: false });
+  expect(storage.has("voxloom.console.token")).toBe(false);
+  await expect(session.request("/agents")).rejects.toHaveProperty("code", "session_not_ready");
+});
+
+test("Agent edits send only changed fields and preserve old knowledge, skills and fractional metadata", async () => {
+  const m = await model(); const original = m.parseAgent({ ...m.emptyAgentDraft(), agentId: "a", revision: 9, enabled: true, instructions: "Original", displayName: "A", modelId: "fixture:model", skills: [{ name: "existing", digest: "a".repeat(64) }], knowloomKbs: ["kb-existing"], dreamTime: "03:47", limits: { ...m.emptyAgentDraft().limits, maxToolCallsPerTask: 7 } });
+  const draft = m.agentDraft(original); draft.displayName = "New";
+  const calls: Array<{ path: string; options: any }> = [];
+  await m.saveAgent(async (path, options) => { calls.push({ path, options }); return { ...original, displayName: "New", revision: 10 }; }, original, draft);
+  expect(calls).toEqual([{ path: "/agents/a", options: { method: "PATCH", body: { expectedRevision: 9, displayName: "New" } } }]);
+  draft.knowloomKbs.push("other"); expect(original.knowloomKbs).toEqual(["kb-existing"]);
+});
+
+test("Agent draft validation does not invent an implicit model or permit invalid limits", async () => {
+  const m = await model(); const draft = m.emptyAgentDraft();
+  expect(draft.modelId).toBe(""); expect(draft.skills).toEqual([]); expect(draft.knowloomKbs).toEqual([]);
+  expect(m.validateAgentDraft(draft, true)).toBeString();
+  draft.displayName = "A"; draft.modelId = "fixture:model"; expect(m.validateAgentDraft(draft, true)).toBeNull();
+  draft.limits.maxToolCallsPerTask = 0; expect(m.validateAgentDraft(draft, true)).toBeString();
+  let calls = 0;
+  await expect(m.saveAgent(async () => { calls++; return {}; }, null, draft)).rejects.toHaveProperty("code", "invalid_request");
+  expect(calls).toBe(0);
+});
+
+test("Agent remote identity and effort rules match the current server contract", async () => {
+  const m = await model(); const draft = m.emptyAgentDraft(); Object.assign(draft, { displayName: "Remote", modelId: "qca:remote", kind: "qca" });
+  expect(m.validateAgentDraft(draft, true)).toBeString();
+  draft.qcaAgentId = "agent_fixture"; draft.qcaEnvironmentId = "env_fixture";
+  expect(m.validateAgentDraft(draft, true)).toBeString();
+  draft.capabilityPacks = ["coding"];
+  expect(m.validateAgentDraft(draft, true)).toBeNull();
+  draft.thinkingEffort = "high"; expect(m.validateAgentDraft(draft, true)).toBeString();
+});
+
+test("Agent adapters reject malformed or wrong-identity responses instead of showing fake success", async () => {
+  const m = await model();
+  await expect(m.loadAgents(async () => ({ agents: [] }))).rejects.toHaveProperty("code", "invalid_response");
+  expect(() => m.parseAgent({ agentId: "x" })).toThrow();
+  const agent = m.parseAgent({ ...m.emptyAgentDraft(), agentId: "a", enabled: true, revision: 2, displayName: "A", modelId: "fixture:model", instructions: "I" });
+  await expect(m.toggleAgent(async () => ({ ...agent, agentId: "b" }), agent, false)).rejects.toHaveProperty("code", "invalid_response");
+  await expect(m.saveAgent(async () => ({ ...agent, agentId: "b" }), agent, { ...m.agentDraft(agent), displayName: "B" })).rejects.toHaveProperty("code", "invalid_response");
+});
+
+test("Agent responses never invent defaults for omitted configuration fields", async () => {
+  const m = await model();
+  const complete = { ...m.emptyAgentDraft(), agentId: "a", enabled: true, revision: 1, displayName: "A", modelId: "fixture:model", instructions: "I" };
+  for (const key of Object.keys(m.emptyAgentDraft())) {
+    const partial: Record<string, unknown> = { ...complete }; delete partial[key];
+    expect(() => m.parseAgent(partial)).toThrow();
+  }
+  expect(m.parseAgent(complete)).toEqual(complete);
+});
+
+test("model choices expose only catalog labels and supported effort, not provider credentials", async () => {
+  const m = await model();
+  const models = await m.loadModels(async () => ({ providers: { secret: { credential: "must-not-leak" } }, catalog: { "p:m": { provider: "p", model: "m", label: "Model" } }, reasoningProfiles: { "p:m": { param_format: "openai_reasoning_effort", levels: ["low", "high", "private-ref"], default: "high" } } }));
+  expect(models.options).toEqual([{ id: "p:m", label: "Model" }]);
+  expect(models.efforts["p:m"]).toEqual(["low", "high"]);
+  expect(JSON.stringify(models)).not.toContain("must-not-leak"); expect(JSON.stringify(models)).not.toContain("private-ref");
+});
+
+test("QCA catalog uses the actual server report and remote creation needs no local model", async () => {
+  const m = await model(), f = await fixture(true);
+  const choices = await m.loadModels(f.request);
+  expect(choices).toMatchObject({ options: [], qca: qcaReady });
+  const draft = { ...m.emptyAgentDraft(), displayName: "Remote", kind: "qca" as const, modelId: "qca:remote", capabilityPacks: ["coding" as const], qcaAgentId: "agent_remote", qcaEnvironmentId: "env_remote" };
+  const saved = await m.saveAgent(f.request, null, draft);
+  expect(saved).toMatchObject({ kind: "qca", modelId: "qca:remote", capabilityPacks: ["coding"], thinkingEffort: null, skills: [] });
+  const local = { ...m.agentDraft(saved), kind: "local" as const, modelId: "manual:model", capabilityPacks: ["assistant" as const], qcaAgentId: "", qcaEnvironmentId: "" };
+  const converted = await m.saveAgent(f.request, saved, local);
+  expect(converted.kind).toBe("local");
+  expect((await m.saveAgent(f.request, converted, { ...draft, instructions: converted.instructions })).kind).toBe("qca");
+});
+
+test("model failure and pending request do not gate QCA updates; QCA failure does not gate local choices", async () => {
+  const m = await model(); const pending = deferred<unknown>(); const updates: any[] = [];
+  const result = m.loadModels(path => path === "/models" ? pending.promise : Promise.resolve(qcaReady), value => updates.push(value));
+  await flush(); expect(updates.at(-1)?.qca).toEqual(qcaReady);
+  pending.reject(new Error("model unavailable"));
+  expect(await result).toMatchObject({ options: [], qca: qcaReady, modelMessage: expect.any(String) });
+  const local = await m.loadModels(async path => { if (path === "/qca/catalog") throw new Error("offline"); return { catalog: { "manual:model": {} } }; });
+  expect(local).toMatchObject({ options: [{ id: "manual:model", label: "manual:model" }], qca: null, qcaMessage: expect.any(String) });
+});
+
+test("QCA report parser rejects malformed identities instead of inventing ready choices", async () => {
+  const m = await model();
+  for (const report of [{ agents: [], environments: [] }, { ...qcaReady, agents: [{ id: "bad", name: "Bad", version: 1 }] }, { ...qcaReady, environments: [{ id: "env_remote" }] }]) {
+    const choices = await m.loadModels(async path => path === "/models" ? { catalog: {} } : report);
+    expect(choices.qca).toBeNull(); expect(choices.qcaMessage).toBeTruthy();
+  }
+});
+
+let editorBundle: Promise<string> | undefined;
+async function editorHarness(patch: Partial<AgentDraft> = {}, catalog: ModelChoices = { options: [], efforts: {}, qca: qcaReady }, existing = false, confirmInstructionReset?: () => Promise<boolean>, persistence?: { original: AgentRecord; request: AgentRequest }) {
+  editorBundle ??= (async () => {
+    const root = mkdtempSync(join(tmpdir(), "voxloom-agent-editor-"));
+    try {
+      const client = join(root, "src/admin/console/client");
+      await cp(resolve(import.meta.dir, "../../src/admin/console/client"), client, { recursive: true });
+      await writeFile(join(client, "entry.ts"), 'import { createAgentEditor } from "./features/agents/view.ts"; Object.assign(window, { createAgentEditor });');
+      return (await buildConsoleBundle(root)).js;
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  })();
+  const document: any = { activeElement: null };
+  document.createElement = (tag: string) => new TestNode(tag.toUpperCase(), document);
+  document.createTextNode = (text: string) => { const node = new TestNode("#text", document); node.textContent = text; return node; };
+  document.body = document.createElement("body"); const window: any = {};
+  new Function("document", "window", await editorBundle)(document, window);
+  const m = await model(); let draft = { ...m.emptyAgentDraft(), ...patch }; const changes: AgentDraft[] = []; let saves = 0;
+  let original = persistence?.original ?? null, pendingSave = Promise.resolve(false);
+  const controller = createEditor<AgentDraft>({
+    validate: value => m.validateAgentDraft(value, !existing),
+    async save({ value }) {
+      if (!persistence) throw new Error("No persistence fixture configured");
+      original = await m.saveAgent(persistence.request, original, value);
+      return { objectId: original.agentId, revision: original.revision, value: m.agentDraft(original) };
+    },
+  });
+  controller.open({ objectId: original?.agentId ?? (existing ? "existing" : null), revision: original?.revision ?? (existing ? 2 : null), value: draft });
+  const ui = window.createAgentEditor(controller.view(), catalog, catalog.modelMessage ?? "", {
+    change(value: AgentDraft) { draft = structuredClone(value); changes.push(draft); controller.change(draft); },
+    save() { saves++; if (persistence) pendingSave = controller.save(); }, back() {}, reload() {}, reloadModels() {}, confirmInstructionReset,
+  });
+  document.body.append(ui.node); controller.subscribe(state => { if (state.draft) draft = structuredClone(state.draft); ui.update(state); });
+  const byId = (id: string): TestNode => { const node = document.body.querySelector("#" + id); expect(node, id).toBeTruthy(); return node!; };
+  const button = (text: string): TestNode => { const node = document.body.querySelectorAll("button").find((node: TestNode) => node.textContent === text); expect(node, text).toBeTruthy(); return node!; };
+  return { ui, document, byId, button, changes, controller, draft: () => draft, saves: () => saves, saved: () => pendingSave,
+    input(id: string, value: string, event = "input") { const node = byId(id); node.value = value; node.dispatch(event); return node; } };
+}
+
+async function persistedEditor(patch: Partial<AgentDraft>, metadata: unknown) {
+  const m = await model(), f = await fixture();
+  const original = await m.saveAgent(f.request, null, { ...m.emptyAgentDraft(), displayName: "Effort fixture", instructions: "Help", modelId: "fixture:model", ...patch });
+  const catalog = await m.loadModels(async path => path === "/models" ? metadata : qcaReady);
+  const calls: Array<{ path: string; options: unknown }> = [];
+  const h = await editorHarness(m.agentDraft(original), catalog, true, undefined, { original, request: async (path, options) => { calls.push({ path, options }); return f.request(path, options); } });
+  return { ...h, original, calls, persisted: async () => (await m.loadAgents(f.request))[0]! };
+}
+
+// Legacy account-ui:80,106,146. Exercise the current editor/controller/adapter
+// against the temporary real Console service, not serialized script fragments.
+test("local thinking effort selection saves the exact edited PATCH and server value", async () => {
+  const h = await persistedEditor({ modelId: "bailian:qwen3.8-27b", thinkingEffort: "medium" }, {
+    catalog: { "bailian:qwen3.8-27b": { model: "qwen3.8-27b" } },
+    reasoningProfiles: { "bailian:qwen3.8-27b": { param_format: "openai_reasoning_effort", levels: ["low", "medium", "xhigh"], default: "xhigh" } },
+  });
+  const effort = h.byId("field-thinkingEffort"); expect(effort.options.map(option => option.value)).toEqual(["", "low", "medium", "xhigh"]); expect(effort.value).toBe("medium");
+  h.input("field-thinkingEffort", "xhigh", "change"); expect(h.calls).toEqual([]);
+  h.button("保存配置").click(); expect(await h.saved()).toBe(true);
+  expect(h.calls).toEqual([{ path: "/agents/" + h.original.agentId, options: { method: "PATCH", body: { expectedRevision: 1, thinkingEffort: "xhigh" } } }]);
+  expect(await h.persisted()).toMatchObject({ thinkingEffort: "xhigh", revision: 2 }); expect(h.controller.view().dirty).toBe(false);
+});
+
+test("switching compatible models retains saved effort and sends only the model change", async () => {
+  const h = await persistedEditor({ modelId: "bailian:qwen3.8-27b", thinkingEffort: "low" }, {
+    catalog: { "bailian:qwen3.8-27b": {}, "moonshot:kimi-k3": {} }, reasoningProfiles: {
+      "bailian:qwen3.8-27b": { param_format: "openai_reasoning_effort", levels: ["low", "medium", "xhigh"] },
+      "moonshot:kimi-k3": { param_format: "moonshot_reasoning_effort", levels: ["low", "high", "max"] },
+    },
+  });
+  h.input("field-modelId", "moonshot:kimi-k3", "change");
+  expect(h.byId("field-thinkingEffort").options.map(option => option.value)).toEqual(["", "low", "high", "max"]);
+  expect(h.byId("field-thinkingEffort").value).toBe("low"); expect(h.draft().thinkingEffort).toBe("low");
+  h.button("保存配置").click(); expect(await h.saved()).toBe(true);
+  expect(h.calls).toEqual([{ path: "/agents/" + h.original.agentId, options: { method: "PATCH", body: { expectedRevision: 1, modelId: "moonshot:kimi-k3" } } }]);
+  expect(await h.persisted()).toMatchObject({ modelId: "moonshot:kimi-k3", thinkingEffort: "low", revision: 2 });
+});
+
+test("missing model metadata preserves existing effort on rename and explicitly clears it with null PATCH", async () => {
+  const h = await persistedEditor({ modelId: "custom:reasoner", thinkingEffort: "high" }, { catalog: { "custom:reasoner": {} } });
+  expect(h.byId("field-thinkingEffort").disabled).toBe(true); expect(h.ui.node.textContent).toContain("目录未确认当前强度 high");
+  h.input("field-displayName", "Renamed reasoner"); h.button("保存配置").click(); expect(await h.saved()).toBe(true);
+  expect(h.calls[0]).toEqual({ path: "/agents/" + h.original.agentId, options: { method: "PATCH", body: { expectedRevision: 1, displayName: "Renamed reasoner" } } });
+  expect(await h.persisted()).toMatchObject({ thinkingEffort: "high", revision: 2 });
+  h.button("清除当前思考强度").click(); expect(h.draft().thinkingEffort).toBeNull(); expect(h.calls).toHaveLength(1);
+  h.button("保存配置").click(); expect(await h.saved()).toBe(true);
+  expect(h.calls[1]).toEqual({ path: "/agents/" + h.original.agentId, options: { method: "PATCH", body: { expectedRevision: 2, thinkingEffort: null } } });
+  expect(await h.persisted()).toMatchObject({ thinkingEffort: null, revision: 3 });
+});
+
+// Legacy account-ui:128: provider-specific thinking APIs are not an effort enum.
+test("unsupported reasoning parameter formats cannot offer local effort choices", async () => {
+  const h = await persistedEditor({ modelId: "anthropic:claude", thinkingEffort: null }, {
+    catalog: { "anthropic:claude": {} }, reasoningProfiles: { "anthropic:claude": { param_format: "anthropic_thinking", levels: ["low", "high"] } },
+  });
+  expect(h.byId("field-thinkingEffort").options.map(option => option.value)).toEqual([""]);
+  expect(h.draft().thinkingEffort).toBeNull(); expect(h.calls).toEqual([]);
+});
+
+test("QCA ignores local reasoning metadata and cannot select a local effort", async () => {
+  const h = await persistedEditor({ kind: "qca", modelId: "qca:remote", capabilityPacks: ["coding"], qcaAgentId: "agent_remote", qcaEnvironmentId: "env_remote" }, {
+    catalog: { "qca:remote": {} }, reasoningProfiles: { "qca:remote": { param_format: "openai_reasoning_effort", levels: ["low", "high"] } },
+  });
+  expect(h.byId("field-thinkingEffort").disabled).toBe(true); expect(h.byId("field-thinkingEffort").options.map(option => option.value)).toEqual([""]);
+  h.input("field-displayName", "Remote renamed"); h.button("保存配置").click(); expect(await h.saved()).toBe(true);
+  expect(h.calls).toEqual([{ path: "/agents/" + h.original.agentId, options: { method: "PATCH", body: { expectedRevision: 1, displayName: "Remote renamed" } } }]);
+  expect((await h.persisted()).thinkingEffort).toBeNull();
+});
+
+// Legacy admin-service:124,172: both independent switches persist, while the
+// displayed policy never promises access to machine/system/private roots.
+test("both disclosure toggles save independent PATCHes and state the machine-path privacy floor", async () => {
+  const h = await persistedEditor({}, { catalog: { "fixture:model": {} } });
+  h.button("知识与技能").click();
+  const sources = h.byId("field-discloseKnowledgeSources"), paths = h.byId("field-discloseCodePaths");
+  expect(sources.type).toBe("checkbox"); expect(paths.type).toBe("checkbox"); expect(sources.checked).toBe(false); expect(paths.checked).toBe(false);
+  expect(h.ui.node.textContent).toContain("机器路径、帐号目录、知识库标识与快照编号始终隐藏");
+  expect(h.ui.node.textContent).toContain("不披露机器、系统或私有根目录");
+  expect(h.ui.node.textContent).toContain("Runtime、工具、工作区和动态记忆产生的路径仍隐藏");
+  for (const [control, key, value, expected] of [
+    [sources, "discloseKnowledgeSources", true, { discloseKnowledgeSources: true, discloseCodePaths: false }],
+    [paths, "discloseCodePaths", true, { discloseKnowledgeSources: true, discloseCodePaths: true }],
+    [sources, "discloseKnowledgeSources", false, { discloseKnowledgeSources: false, discloseCodePaths: true }],
+    [paths, "discloseCodePaths", false, { discloseKnowledgeSources: false, discloseCodePaths: false }],
+  ] as const) {
+    const revision = h.calls.length + 1; control.checked = value; control.dispatch("change");
+    expect(h.calls).toHaveLength(revision - 1); h.button("保存配置").click(); expect(await h.saved()).toBe(true);
+    expect(h.calls.at(-1)).toEqual({ path: "/agents/" + h.original.agentId, options: { method: "PATCH", body: { expectedRevision: revision, [key]: value } } });
+    expect(await h.persisted()).toMatchObject({ ...expected, revision: revision + 1 });
+  }
+});
+
+test("guided QCA creation selects real remote catalog IDs and canonical execution fields", async () => {
+  const h = await editorHarness({ displayName: "Remote" });
+  h.input("field-kind", "qca", "change");
+  expect(h.byId("field-qcaAgentId").tagName).toBe("SELECT");
+  expect(h.byId("field-qcaEnvironmentId").tagName).toBe("SELECT");
+  expect(h.byId("field-qcaAgentId").textContent).toContain("Remote coder");
+  h.input("field-qcaAgentId", "agent_remote", "change"); h.input("field-qcaEnvironmentId", "env_remote", "change");
+  expect(h.draft()).toMatchObject({ modelId: "qca:remote", capabilityPacks: ["coding"], thinkingEffort: null, skills: [], qcaAgentId: "agent_remote", qcaEnvironmentId: "env_remote" });
+  expect((await model()).validateAgentDraft(h.draft(), true)).toBeNull();
+  expect(h.byId("field-modelId").disabled).toBe(true); expect(h.saves()).toBe(0);
+});
+
+test("unready, empty and failed QCA catalogs block new conversions but keep local manual fallback", async () => {
+  for (const qca of [null, { ...qcaReady, agents: [], issues: ["No remote agent"] }, { ...qcaReady, environments: [] }, { ...qcaReady, status: "failed" as const, issues: ["Offline"] }, { ...qcaReady, status: "unused" as const, endpointConfigured: false }]) {
+    const h = await editorHarness({}, { options: [], efforts: {}, qca, qcaMessage: "QCA catalog unavailable" });
+    expect(h.byId("field-kind").options.find(option => option.value === "qca")?.disabled).toBe(true);
+    h.input("field-kind", "qca", "change"); expect(h.draft().kind).toBe("local");
+    h.input("field-modelId-manual", "manual:custom"); expect(h.draft().modelId).toBe("manual:custom");
+    expect(h.ui.node.textContent).toContain("设置"); expect(h.ui.node.textContent).not.toContain("原控制台");
+  }
+});
+
+test("archived IDs and hidden remote fields survive rename and async catalog changes", async () => {
+  const h = await editorHarness({ kind: "qca", displayName: "Old", modelId: "legacy:remote", instructions: "Original", capabilityPacks: ["assistant"], qcaAgentId: "agent_archived", qcaEnvironmentId: "env_archived" }, { options: [], efforts: {}, qca: null }, true);
+  expect(h.byId("field-qcaAgentId").textContent).toContain("不在目录中");
+  const name = h.input("field-displayName", "Rename"); name.focus();
+  h.ui.updateModels({ options: [{ id: "new:model", label: "New" }], efforts: {}, qca: qcaReady }, "");
+  expect(h.document.activeElement).toBe(name); expect(h.byId("field-displayName")).toBe(name);
+  expect(h.byId("field-qcaAgentId").value).toBe("agent_archived"); expect(h.byId("field-qcaEnvironmentId").value).toBe("env_archived");
+  expect(h.draft()).toMatchObject({ displayName: "Rename", modelId: "legacy:remote", capabilityPacks: ["assistant"] });
+  h.input("field-qcaAgentId", "agent_invented", "change"); expect(h.draft().qcaAgentId).toBe("agent_archived");
+});
+
+test("existing local and QCA definitions can convert with independent per-kind drafts and warnings", async () => {
+  const local = { displayName: "Local", instructions: "Custom", modelId: "local:old", thinkingEffort: "high" as const, skills: [{ name: "bound-skill", digest: "a".repeat(64) }], knowloomKbs: ["keep"], pzoneAccess: "off" as const };
+  const h = await editorHarness(local, { options: [], efforts: {}, qca: qcaReady }, true);
+  expect(h.byId("field-kind").disabled).toBe(false);
+  h.input("field-kind", "qca", "change"); h.input("field-qcaAgentId", "agent_remote", "change"); h.input("field-qcaEnvironmentId", "env_remote", "change");
+  expect(h.draft()).toMatchObject({ kind: "qca", modelId: "qca:remote", capabilityPacks: ["coding"], thinkingEffort: null, skills: [], knowloomKbs: ["keep"] });
+  expect(h.ui.node.textContent).toContain("执行模型"); expect(h.ui.node.textContent).toContain("不会自动授权");
+  h.input("field-kind", "local", "change"); expect(h.draft()).toMatchObject(local); expect(h.draft().qcaAgentId).toBe("");
+  h.input("field-kind", "qca", "change"); expect(h.draft().qcaAgentId).toBe("agent_remote");
+  const remote = await editorHarness({ kind: "qca", modelId: "qca:remote", capabilityPacks: ["coding"], qcaAgentId: "agent_archived", qcaEnvironmentId: "env_archived" }, { options: [], efforts: {}, qca: null }, true);
+  remote.input("field-kind", "local", "change"); expect(remote.draft()).toMatchObject({ kind: "local", modelId: "", qcaAgentId: "", qcaEnvironmentId: "" });
+  remote.input("field-modelId-manual", "manual:local");
+  remote.input("field-kind", "qca", "change"); expect(remote.draft().qcaAgentId).toBe("agent_archived");
+});
+
+test("instruction reset uses the build-time default, confirms replacement, and only changes the draft", async () => {
+  let accept = false, asks = 0;
+  const h = await editorHarness({ instructions: "Changed custom instructions" }, undefined, true, async () => { asks++; return accept; });
+  h.button("恢复内置指令").click(); await flush(); expect(h.draft().instructions).toBe("Changed custom instructions");
+  accept = true; h.button("恢复内置指令").click(); await flush();
+  expect(h.draft().instructions).toBe(BUILTIN_AGENT_INSTRUCTIONS); expect(h.byId("field-instructions").value).toBe(BUILTIN_AGENT_INSTRUCTIONS);
+  expect(asks).toBe(2); expect(h.saves()).toBe(0);
+  expect(h.ui.node.textContent).toContain("系统"); expect(h.ui.node.textContent).toContain("私有"); expect(h.ui.node.textContent).toContain("单聊");
+});
+
+test("catalog loss blocks unsaved QCA choices, including save-and-leave validation, without deleting the draft", async () => {
+  const m = await model(), h = await editorHarness({ displayName: "New" });
+  h.input("field-kind", "qca", "change"); h.input("field-qcaAgentId", "agent_remote", "change"); h.input("field-qcaEnvironmentId", "env_remote", "change");
+  const offline = { options: [], efforts: {}, qca: null, qcaMessage: "Offline" };
+  h.ui.updateModels(offline, "");
+  expect(h.byId("field-qcaAgentId").value).toBe("agent_remote");
+  expect(h.button("保存配置").disabled).toBe(true);
+  h.byId("agent-form").dispatch("submit"); expect(h.saves()).toBe(0);
+  expect(m.validateAgentSelection(h.draft(), offline, null)).toBeString();
+  expect(m.validateAgentSelection(h.draft(), { ...offline, qca: qcaReady }, null)).toBeNull();
+  expect(m.validateAgentSelection(h.draft(), offline, h.draft())).toBeNull();
+});
+
+test("late reset confirmation cannot replace newer instructions or a detached editor", async () => {
+  for (const detach of [false, true]) {
+    const confirmation = deferred<boolean>(); const h = await editorHarness({ instructions: "Before" }, undefined, true, () => confirmation.promise);
+    h.button("恢复内置指令").click(); await flush();
+    if (detach) h.ui.node.remove(); else h.input("field-instructions", "Newer draft");
+    confirmation.resolve(true); await flush(); expect(h.draft().instructions).toBe(detach ? "Before" : "Newer draft");
+  }
+});

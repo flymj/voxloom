@@ -1,5 +1,8 @@
-import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { TelemetryDeliveryReader } from "../src/telemetry/delivery.ts";
+import { TelemetryStore } from "../src/telemetry/store.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Registry } from "../src/storage/registry.ts";
@@ -42,6 +45,50 @@ function fixture() {
 }
 
 const noSend = { async send(): Promise<never> { throw new Error("No external message expected"); } };
+
+test("routine execution metadata precedes completion and links only the actual later enqueue", async () => {
+  const f = fixture(), routine = f.create(); let recordedBeforeComplete = false;
+  const original = f.registry.completeAutomationJob.bind(f.registry);
+  const spy = spyOn(f.registry, "completeAutomationJob").mockImplementation((...args) => {
+    try { const db = new Database(join(f.root, "telemetry-delivery.sqlite"), { readonly: true }); recordedBeforeComplete = !!db.query("SELECT 1 FROM routine_executions WHERE job_id=?").get(args[0]); db.close(); } catch { /* RED: metadata not yet implemented */ }
+    return original(...args);
+  });
+  cleanups.push(() => spy.mockRestore());
+  const scheduler = new AutomationScheduler({ registry: f.registry, paths: f.paths, ...f.resources, workerId: "metadata-runner", leaseMs: 30000, now: () => 10000, runtimeIdentity: () => "runtime-identity",
+    runtime: { async run(input) { return { correlationId: input.correlationId, runtimeSessionId: "s", runtimeRunId: "actual-public-run", status: "completed", resultText: "PRIVATE RESULT", errorText: "" }; } } });
+  await scheduler.tick(10000); await scheduler.stop();
+  expect(recordedBeforeComplete).toBe(true);
+  const job = f.registry.listAutomationJobs({ routineId: routine.routineId })[0]!;
+  const db = new Database(join(f.root, "telemetry-delivery.sqlite"), { readonly: true }); cleanups.push(() => db.close());
+  expect(db.query("SELECT runtime_identity,public_run_id,job_attempt,agent_id,installation_id FROM routine_executions WHERE job_id=?").get(job.jobId)).toMatchObject({ runtime_identity: "runtime-identity", public_run_id: "actual-public-run", job_attempt: job.attemptCount, agent_id: f.agent.agentId, installation_id: f.installation.installationId });
+  expect(db.query("SELECT COUNT(*) AS n FROM routine_deliveries").get()).toEqual({ n: 0 });
+  mkdirSync(f.paths.runtimeDataDir); writeFileSync(join(f.paths.runtimeDataDir, "runtime-state.json"), JSON.stringify({ data_identity: "runtime-identity" }));
+  const telemetry = new TelemetryStore(join(f.root, "telemetry.sqlite")); cleanups.push(() => telemetry.close());
+  const execution = db.query("SELECT correlation_id FROM routine_executions WHERE job_id=?").get(job.jobId) as { correlation_id: string };
+  const trace = telemetry.registerRun({ runtimeIdentity: "runtime-identity", publicRunId: "actual-public-run", correlationId: execution.correlation_id, source: "routine", startedAt: 10000, agentId: f.agent.agentId, installationId: f.installation.installationId });
+  const reader = new TelemetryDeliveryReader(f.root);
+  expect(reader.read(telemetry.run(trace)!, telemetry).records.map(r => r.kind)).toEqual(["source_execution"]);
+  await new RoutineEffects({ registry: f.registry, channels: noSend, dataRoot: f.root }).tick(11000);
+  const announcementId = f.registry.getAutomationJob(job.jobId)!.deliveryAnnouncementId;
+  expect(announcementId).not.toBe("");
+  expect(db.query("SELECT announcement_id FROM routine_deliveries WHERE job_id=? AND job_attempt=?").get(job.jobId, job.attemptCount)).toEqual({ announcement_id: announcementId });
+  expect(f.registry.announcements().get(announcementId)?.status).toBe("queued");
+  expect(reader.read(telemetry.run(trace)!, telemetry).records.map(r => r.kind)).toEqual(["source_execution", "announcement_enqueued", "draft_created", "confirmed", "target_projection"]);
+  expect(reader.read(telemetry.run(trace)!, telemetry).records.some(r => r.state === "delivered")).toBe(false);
+});
+
+test("routine metadata observer failure cannot fail execution or cause enqueue retries", async () => {
+  const f = fixture(), routine = f.create(), errors: string[] = [];
+  const scheduler = new AutomationScheduler({ registry: f.registry, paths: f.paths, ...f.resources, workerId: "observer-failure", leaseMs: 30000, now: () => 10000,
+    runtimeIdentity: () => { throw new Error("PRIVATE ERROR"); }, onTelemetryError: code => { errors.push(code); throw new Error("observer failure"); },
+    runtime: { async run(input) { return { correlationId: input.correlationId, runtimeSessionId: "s", runtimeRunId: "r", status: "completed", resultText: "Done", errorText: "" }; } } });
+  await scheduler.tick(10000); await scheduler.stop();
+  expect(f.registry.listAutomationJobs({ routineId: routine.routineId })[0]!.status).toBe("completed");
+  const effects = new RoutineEffects({ registry: f.registry, channels: noSend, dataRoot: join(f.root, "absent"), onTelemetryError: code => { errors.push(code); throw new Error("observer failure"); } });
+  await effects.tick(11000); await effects.tick(12000);
+  expect(f.registry.announcements().list()).toHaveLength(1);
+  expect(errors).toEqual(["routine_delivery_metadata_failed", "routine_delivery_metadata_failed"]);
+});
 
 test("completed routine results enter the durable announcement queue exactly once across relay restarts", async () => {
   const f = fixture(); const routine = f.create(); const job = f.finish(routine.routineId);
@@ -99,10 +146,47 @@ test("scheduled execution inherits Agent knowledge but receives no host control 
   expect(inputs).toHaveLength(1);
   expect(inputs[0]!.requestedCapabilities).toEqual(["read"]);
   expect(inputs[0]!.knowloomKbs).toEqual(["fixture-kb"]);
+  expect(inputs[0]).toMatchObject({
+    agentId: f.agent.agentId,
+    telemetry: { source: "routine", installationId: f.installation.installationId },
+  });
+  expect(inputs[0]).not.toHaveProperty("telemetry.taskId");
+  expect(inputs[0]).not.toHaveProperty("telemetry.attemptId");
   expect(inputs[0]!.hostGrant).toBeUndefined();
   expect(inputs[0]!.limits!.max_wall_seconds).toBeGreaterThan(0);
   expect(f.registry.listAutomationJobs({ routineId: routine.routineId })[0]!.status).toBe("completed");
   await scheduler.stop();
+});
+
+test("operator routine attribution does not borrow its delivery installation", async () => {
+  const f = fixture();
+  const routine = f.registry.createRoutine({
+    displayName: "Operator report", agentId: f.agent.agentId, message: "Produce a report",
+    everySeconds: 60, firstRunAt: 10_000, workspacePoolId: f.resources.workspacePoolId,
+    delivery: { kind: "conversation", installationId: f.installation.installationId },
+  });
+  const inputs: GenericRunInput[] = [];
+  const scheduler = new AutomationScheduler({
+    registry: f.registry, paths: f.paths, ...f.resources, workerId: "operator-runner",
+    leaseMs: 30_000, now: () => 10_000,
+    runtime: { async run(input) {
+      inputs.push(input);
+      return { correlationId: input.correlationId, runtimeSessionId: "s", runtimeRunId: "r",
+        status: "completed", resultText: "Done", errorText: "" };
+    } },
+  });
+  try {
+    await scheduler.tick(10_000);
+    expect(inputs).toHaveLength(1);
+    expect(inputs[0]).toMatchObject({ agentId: f.agent.agentId, telemetry: { source: "routine" } });
+    expect(inputs[0]).not.toHaveProperty("telemetry.installationId");
+    expect(inputs[0]).not.toHaveProperty("telemetry.taskId");
+    expect(inputs[0]).not.toHaveProperty("telemetry.attemptId");
+    expect(inputs[0]).not.toHaveProperty("hostGrant");
+    expect(f.registry.listAutomationJobs({ routineId: routine.routineId })[0]!.status).toBe("completed");
+  } finally {
+    await scheduler.stop();
+  }
 });
 
 test("confirmation prompts retry transient failures without creating a schedule or exposing the code to a model", async () => {

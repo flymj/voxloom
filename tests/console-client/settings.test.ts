@@ -1,0 +1,373 @@
+import { describe, test, expect } from "bun:test";
+import { featureHarness, flush, deferred } from "./support/feature-harness.ts";
+const path = "./features/settings/index.ts";
+const catalog = () => ({ providers: { private: { label: "私人", base_url: "https://model.test", api_format: "openai", credential_status: "available" }, shared: { label: "共享", shared: true, base_url: "", credential_status: "available" } }, catalog: { "private:m": { provider: "private", model: "upstream", label: "模型", api_format: "openai-responses", api_format_source: "probe", capabilities: ["vision", "tool_use"], coding_ready: true, context_window: 100000 }, "shared:m": { provider: "shared", model: "s", shared: true } } });
+async function harness(extra?: (p: string, o: any) => unknown, operator = false) {
+  return featureHarness(path, "createSettingsPage", async (p, o) => {
+    const result = extra?.(p, o); if (result !== undefined) return result;
+    if (p === "/models") return catalog();
+    if (p === "/integrations") return { qcaEndpoint: "https://qca.test", qcaTokenConfigured: true, exaApiKeyConfigured: true, braveApiKeyConfigured: false };
+    if (p === "/settings") return { schemaVersion: 1, webAccessEnabled: true, knowloomMcpUrl: "https://user:secret@knowledge.test/?token=secret", maxConcurrentInbox: 4, codingBriefTimeoutMs: 60000, codingBriefSettlementMarginMs: 5000 };
+    if (p === "/knowloom/status") return { endpoint: "https://user:secret@knowledge.test/?token=secret", reachable: true, serverName: "KnowLoom", serverVersion: "1.2", tools: ["search"], detail: "就绪" };
+    return {};
+  }, operator);
+}
+async function click(h: any, text: string) { h.button(text).click(); await flush(); }
+async function confirm(h: any) { await click(h, "确认"); }
+const writes = (h: any) => h.calls.filter((c: any) => c.options?.method);
+const syncRows = [
+  { model_id: "private:new", upstream_model: "new", label: "新模型", imported: true },
+  { model_id: "private:existing", upstream_model: "existing", label: "已有模型", imported: false },
+];
+const syncPlan = (token = "a".repeat(64), providerId = "private") => ({ provider_id: providerId, status: "confirmation_required", sync_token: token, models: syncRows,
+  missing_models: [{ model_id: "private:oldA", upstream_model: "old-a", label: "旧模型甲" }, { model_id: "private:oldB", upstream_model: "old-b", label: "旧模型乙" }], removed_model_ids: [] });
+const syncResult = (removed: string[] = [], providerId = "private") => ({ provider_id: providerId, status: "synced", models: syncRows, missing_models: [], removed_model_ids: removed });
+describe("正式设置页", () => {
+  // Legacy admin-service:19 and account-ui:171: select the live form option
+  // and assert its request, rather than searching generated script strings.
+  for (const editing of [false, true]) test(`OpenAI Responses provider ${editing ? "edit" : "creation"} submits the explicitly selected API format`, async () => {
+    const h = await harness(); await h.page.refresh(); await click(h, editing ? "编辑供应商 private" : "添加供应商");
+    const format = h.byId("provider-apiFormat");
+    expect(format.options.find(option => option.value === "openai-responses")?.textContent).toBe("OpenAI Responses");
+    expect(h.byId("provider-apiKey")).toHaveProperty("required", false); expect(h.byId("provider-apiKey").value).toBe("");
+    if (!editing) h.input("provider-providerId", "keyless");
+    h.input("provider-label", "Responses provider"); h.input("provider-baseUrl", "http://127.0.0.1:8000/v1"); h.input("provider-apiFormat", "openai-responses", "change");
+    expect(writes(h)).toHaveLength(0); await click(h, "保存");
+    expect(writes(h)).toEqual([{ path: "/models/providers/" + (editing ? "private" : "keyless"), options: { method: "PUT", body: { label: "Responses provider", baseUrl: "http://127.0.0.1:8000/v1", apiKey: "", apiFormat: "openai-responses" } } }]);
+    expect(h.page.isDirty()).toBe(false); h.dispose();
+  });
+  for (const editing of [false, true]) test(`OpenAI Responses model ${editing ? "edit" : "creation"} sends a format override only after selection`, async () => {
+    const h = await harness(); await h.page.refresh(); await click(h, editing ? "编辑模型 private:m" : "添加模型");
+    expect(h.byId("model-apiFormat").value).toBe("");
+    expect(h.byId("model-apiFormat").options.find(option => option.value === "openai-responses")?.textContent).toBe("OpenAI Responses");
+    if (!editing) { h.input("model-modelId", "private:responses"); h.input("model-providerId", "private", "change"); h.input("model-upstreamModel", "responses-model"); }
+    h.input("model-label", "Responses model"); h.input("model-apiFormat", "openai-responses", "change");
+    expect(writes(h)).toHaveLength(0); await click(h, "保存");
+    expect(writes(h)).toEqual([{ path: editing ? "/models/private%3Am" : "/models/private%3Aresponses", options: { method: "PUT", body: {
+      providerId: "private", upstreamModel: editing ? "upstream" : "responses-model", label: "Responses model", apiFormat: "openai-responses", ...(editing ? { capabilities: ["vision", "tool_use"] } : {}),
+    } } }]);
+    expect(h.page.isDirty()).toBe(false); h.dispose();
+  });
+  for (const [credential, expected] of [["not_configured", "未设置 API Key"], ["available", "凭据已配置"], ["missing", "凭据缺失"]] as const) test(`provider ${credential} has distinct credential health and a blank optional secret editor`, async () => {
+    const h = await harness(p => p === "/models" ? { providers: { local: { label: "Local", base_url: "http://127.0.0.1:8000/v1", api_format: "openai", credential_status: credential } }, catalog: {} } : undefined);
+    await h.page.refresh();
+    const row = h.page.node.querySelector("table").querySelectorAll("tr")[1];
+    expect(row.children[2].textContent).toBe(expected);
+    if (credential !== "missing") { expect(row.textContent).not.toContain("凭据缺失"); expect(row.className).not.toMatch(/degraded|error|warning/); }
+    expect(writes(h)).toHaveLength(0); await click(h, "编辑供应商 local");
+    expect(h.byId("provider-apiKey")).toHaveProperty("required", false); expect(h.byId("provider-apiKey").type).toBe("password"); expect(h.byId("provider-apiKey").value).toBe("");
+    h.input("provider-label", "Local renamed"); await click(h, "保存");
+    expect(writes(h)).toEqual([{ path: "/models/providers/local", options: { method: "PUT", body: { label: "Local renamed", baseUrl: "http://127.0.0.1:8000/v1", apiKey: "", apiFormat: "openai" } } }]);
+    h.dispose();
+  });
+  test("import preview reports proposed additions and missing models without authorizing synchronization", async () => {
+    const plan = syncPlan(); const h = await harness(p => p.endsWith("/import") ? plan : undefined);
+    await h.page.refresh(); await click(h, "导入模型 private");
+    expect(writes(h)).toEqual([{ path: "/models/providers/private/import", options: { method: "POST", body: { refresh: false } } }]);
+    expect(h.page.node.textContent).toContain("待确认"); expect(h.page.node.textContent).toContain("拟新增 1");
+    expect(h.page.node.textContent).toContain("private:oldA"); expect(h.page.node.textContent).toContain("old-b");
+    expect(h.page.node.textContent).not.toContain("已导入"); expect(h.page.node.textContent).not.toContain(plan.sync_token);
+    expect(h.byId("import-missing-0").checked).toBe(false); expect(h.byId("import-missing-1").checked).toBe(false);
+    expect(h.button("删除所选旧模型并同步").disabled).toBe(true);
+    expect(h.calls.filter(c => c.path === "/models")).toHaveLength(1); h.dispose();
+  });
+  test("keeping all missing models sends an explicit empty deletion set and reports only synced counts", async () => {
+    const plan = syncPlan(); const h = await harness((p, o) => p.endsWith("/import") ? o?.body.syncToken ? syncResult() : plan : undefined);
+    await h.page.refresh(); await click(h, "导入模型 private");
+    const selected = h.byId("import-missing-0"); selected.checked = true; selected.dispatch("change");
+    await click(h, "保留全部旧模型并同步"); expect(writes(h)).toHaveLength(1);
+    expect(h.document.body.querySelector("dialog")?.textContent).toContain("保留全部旧模型"); await confirm(h);
+    expect(writes(h)[1]).toEqual({ path: "/models/providers/private/import", options: { method: "POST", body: { refresh: false, syncToken: plan.sync_token, deleteModelIds: [] } } });
+    expect(h.page.node.textContent).toContain("已导入 1"); expect(h.page.node.textContent).toContain("已有 1"); expect(h.page.node.textContent).toContain("已移除 0");
+    expect(h.page.node.textContent).not.toContain(plan.sync_token); h.dispose();
+  });
+  test("deleting a missing subset requires impact confirmation and freezes the reviewed IDs", async () => {
+    const plan = syncPlan(); const h = await harness((p, o) => p.endsWith("/import") ? o?.body.syncToken ? syncResult(o.body.deleteModelIds) : plan : undefined);
+    await h.page.refresh(); await click(h, "导入模型 private");
+    const selected = h.byId("import-missing-1"); selected.checked = true; selected.dispatch("change");
+    await click(h, "删除所选旧模型并同步"); expect(writes(h)).toHaveLength(1);
+    const question = h.document.body.querySelector("dialog")!.textContent;
+    expect(question).toContain("private:oldB"); expect(question).not.toContain("private:oldA"); expect(question).toContain("Agent");
+    selected.checked = false; selected.dispatch("change");
+    await confirm(h); expect(writes(h)[1].options.body).toEqual({ refresh: false, syncToken: plan.sync_token, deleteModelIds: ["private:oldB"] });
+    expect(h.page.node.textContent).toContain("已移除 1"); expect(h.page.node.textContent).toContain("private:oldB"); h.dispose();
+  });
+  test("cancelled import confirmation does not synchronize and can be explicitly confirmed later", async () => {
+    const h = await harness((p, o) => p.endsWith("/import") ? o?.body.syncToken ? syncResult() : syncPlan() : undefined);
+    await h.page.refresh(); await click(h, "导入模型 private"); await click(h, "保留全部旧模型并同步"); await click(h, "取消");
+    expect(writes(h)).toHaveLength(1); expect(h.page.node.textContent).not.toContain("已导入");
+    await click(h, "保留全部旧模型并同步"); await confirm(h); expect(writes(h)).toHaveLength(2); h.dispose();
+  });
+  test("old import controls cannot act after changing target category refreshing closing or leaving", async () => {
+    for (const next of ["编辑供应商 private", "编辑模型 private:m", "运行设置", "重新读取", "关闭结果", "leave", "dispose", "account"]) {
+      const h = await harness(p => p.endsWith("/import") ? syncPlan() : undefined);
+      await h.page.refresh(); await click(h, "导入模型 private"); const stale = h.button("保留全部旧模型并同步");
+      if (next === "leave") expect(await h.page.beforeLeave()).toBe(true);
+      else if (next === "dispose") h.dispose();
+      else if (next === "account") h.context.session.user.userId = "another-account";
+      else await click(h, next);
+      stale.dispatch("click"); await flush();
+      expect(writes(h)).toHaveLength(1); expect(h.document.body.querySelector("dialog") === null).toBe(true); h.dispose();
+    }
+  });
+  test("a replacement import report invalidates the previous digest even for the same provider", async () => {
+    let previews = 0; const h = await harness((p, o) => p.endsWith("/import") ? o?.body.syncToken ? syncResult() : syncPlan((++previews === 1 ? "a" : "b").repeat(64)) : undefined);
+    await h.page.refresh(); await click(h, "导入模型 private"); const stale = h.button("保留全部旧模型并同步");
+    await click(h, "导入模型 private"); stale.dispatch("click"); await flush(); expect(writes(h)).toHaveLength(2);
+    expect(h.document.body.querySelector("dialog") === null).toBe(true);
+    await click(h, "保留全部旧模型并同步"); await confirm(h); expect(writes(h)[2].options.body.syncToken).toBe("b".repeat(64)); h.dispose();
+  });
+  test("switching provider invalidates the old plan and encodes the new captured provider ID", async () => {
+    const id = "other:provider", token = "b".repeat(64);
+    const h = await harness((p, o) => {
+      if (p === "/models") { const value = catalog(); return { ...value, providers: { ...value.providers, [id]: value.providers.private } }; }
+      if (p === "/models/providers/private/import") return syncPlan();
+      if (p === "/models/providers/other%3Aprovider/import") return o?.body.syncToken ? syncResult([], id) : syncPlan(token, id);
+      return undefined;
+    });
+    await h.page.refresh(); await click(h, "导入模型 private"); const stale = h.button("保留全部旧模型并同步");
+    await click(h, "导入模型 " + id); stale.dispatch("click"); await flush(); expect(writes(h)).toHaveLength(2);
+    await click(h, "保留全部旧模型并同步"); expect(h.document.body.querySelector("dialog")!.textContent).toContain(id); await confirm(h);
+    expect(writes(h)[2]).toEqual({ path: "/models/providers/other%3Aprovider/import", options: { method: "POST", body: { refresh: false, syncToken: token, deleteModelIds: [] } } }); h.dispose();
+  });
+  test("a non-synced decision response consumes the plan and never automatically confirms again", async () => {
+    for (const result of [{ ...syncResult(), status: "unknown" }, syncPlan("b".repeat(64)), syncResult([], "other-provider")]) {
+      const h = await harness((p, o) => p.endsWith("/import") ? o?.body.syncToken ? result : syncPlan() : undefined);
+      await h.page.refresh(); await click(h, "导入模型 private"); const stale = h.button("保留全部旧模型并同步");
+      await click(h, "保留全部旧模型并同步"); await confirm(h);
+      expect(h.page.node.textContent).toContain("未明确确认"); expect(h.page.node.textContent).not.toContain("已导入");
+      expect(() => h.button("保留全部旧模型并同步")).toThrow(); stale.dispatch("click"); await flush(); expect(writes(h)).toHaveLength(2); h.dispose();
+    }
+  });
+  test("a late preview cannot restore controls after account disposal", async () => {
+    const gate = deferred<unknown>(); const h = await harness(p => p.endsWith("/import") ? gate.promise : undefined);
+    await h.page.refresh(); await click(h, "导入模型 private"); h.dispose(); gate.resolve(syncPlan()); await flush();
+    expect(h.page.node.textContent).toBe(""); expect(writes(h)).toHaveLength(1); expect(h.calls.filter(c => c.path === "/models")).toHaveLength(1);
+  });
+  test("closing a report during its confirmation invalidates the queued synchronization", async () => {
+    const h = await harness(p => p.endsWith("/import") ? syncPlan() : undefined); await h.page.refresh(); await click(h, "导入模型 private");
+    await click(h, "保留全部旧模型并同步"); const staleConfirm = h.button("确认"); await click(h, "关闭结果"); staleConfirm.click(); await flush();
+    expect(writes(h)).toHaveLength(1); h.dispose();
+  });
+  test("invalid provider digest or missing-model identity cannot authorize an import decision", async () => {
+    const invalid = [
+      { ...syncPlan(), provider_id: "other-provider" }, { ...syncPlan(), sync_token: undefined }, { ...syncPlan(), sync_token: "bad" },
+      { ...syncPlan(), sync_token: "A".repeat(64) }, { ...syncPlan(), missing_models: [{ model_id: "", upstream_model: "bad", label: "坏条目" }] },
+      { ...syncPlan(), missing_models: [syncPlan().missing_models[0], syncPlan().missing_models[0]] },
+    ];
+    for (const result of invalid) {
+      const h = await harness(p => p.endsWith("/import") ? result : undefined); await h.page.refresh(); await click(h, "导入模型 private");
+      expect(writes(h)).toHaveLength(1); expect(h.page.node.textContent).not.toContain("已导入");
+      expect(() => h.button("保留全部旧模型并同步")).toThrow(); expect(() => h.button("删除所选旧模型并同步")).toThrow(); h.dispose();
+    }
+  });
+  test("unknown missing or failed import status is not presented as success", async () => {
+    for (const result of [{ models: syncRows }, { ...syncResult(), status: "unknown" }, { ...syncResult(), status: "failed" }, { ...syncResult(), provider_id: "other-provider" }]) {
+      const h = await harness(p => p.endsWith("/import") ? result : undefined); await h.page.refresh(); await click(h, "导入模型 private");
+      expect(h.page.node.textContent).not.toContain("已导入"); expect(h.page.node.textContent).toContain("未明确确认");
+      expect(() => h.button("保留全部旧模型并同步")).toThrow(); expect(writes(h)).toHaveLength(1); h.dispose();
+    }
+  });
+  test("failed or stale decisions are consumed without automatic replay and require a fresh plan", async () => {
+    let previews = 0, attempts = 0; const h = await harness((p, o) => {
+      if (!p.endsWith("/import")) return undefined;
+      if (!o?.body.syncToken) return syncPlan((++previews === 1 ? "a" : "b").repeat(64));
+      if (++attempts === 1) return Promise.reject(new Error("stale digest " + o.body.syncToken));
+      return syncResult();
+    });
+    await h.page.refresh(); await click(h, "导入模型 private"); const stale = h.button("保留全部旧模型并同步");
+    await click(h, "保留全部旧模型并同步"); await confirm(h); expect(writes(h)).toHaveLength(2);
+    expect(h.page.node.textContent).not.toContain("a".repeat(64)); expect(h.page.node.textContent).toContain("重新导入");
+    stale.dispatch("click"); await flush(); expect(writes(h)).toHaveLength(2);
+    await click(h, "重新生成导入计划"); expect(writes(h)[2].options.body).toEqual({ refresh: false });
+    await click(h, "保留全部旧模型并同步"); await confirm(h); expect(writes(h)[3].options.body.syncToken).toBe("b".repeat(64)); h.dispose();
+  });
+  test("closing an in-flight synchronization report suppresses its late result in the same scope", async () => {
+    const gate = deferred<unknown>(); const h = await harness((p, o) => p.endsWith("/import") ? o?.body.syncToken ? gate.promise : syncPlan() : undefined);
+    await h.page.refresh(); await click(h, "导入模型 private"); await click(h, "保留全部旧模型并同步"); await confirm(h);
+    await click(h, "关闭结果"); gate.resolve(syncResult()); await flush();
+    expect(h.page.node.textContent).not.toContain("同步完成"); expect(h.page.node.textContent).not.toContain("已导入");
+    expect(h.calls.filter(c => c.path === "/models")).toHaveLength(1); expect(writes(h)).toHaveLength(2); h.dispose();
+  });
+  test("late synchronization completion cannot restore a disposed report or reread another scope", async () => {
+    const gate = deferred<unknown>(); const h = await harness((p, o) => p.endsWith("/import") ? o?.body.syncToken ? gate.promise : syncPlan() : undefined);
+    await h.page.refresh(); await click(h, "导入模型 private"); await click(h, "保留全部旧模型并同步"); await confirm(h);
+    expect(h.page.isBusy()).toBe(true); h.dispose(); gate.resolve(syncResult()); await flush();
+    expect(h.page.node.textContent).toBe(""); expect(h.calls.filter(c => c.path === "/models")).toHaveLength(1);
+  });
+  test("save-and-leave refuses a disappeared provider without changing normal edit or explicit creation", async () => {
+    for (const removed of [true, false]) {
+      let saved = false;
+      const h = await harness((path, options) => {
+        if (options?.method) { saved = true; return {}; }
+        if (path !== "/models") return undefined;
+        const value = catalog();
+        return saved && removed ? { ...value, providers: { shared: value.providers.shared } } : value;
+      });
+      await h.page.refresh(); await click(h, "编辑模型 private:m"); h.input("model-label", "保存模型标签");
+      await click(h, "编辑供应商 private"); await click(h, "保存并离开");
+      expect(writes(h)).toHaveLength(1); expect(writes(h)[0].path).toBe("/models/private%3Am");
+      if (removed) {
+        expect(h.page.node.querySelector("form") === null).toBe(true);
+        expect(h.page.node.textContent).toContain("目标已变化");
+        expect(h.page.node.textContent).toContain("重新读取");
+        await click(h, "添加供应商"); expect(h.byId("provider-providerId").value).toBe("");
+      } else {
+        expect(h.byId("provider-providerId").value).toBe("private");
+        expect(h.byId("provider-providerId").disabled).toBe(true);
+        expect(h.byId("provider-label").value).toBe("私人");
+      }
+      expect(writes(h)).toHaveLength(1); h.dispose();
+    }
+  });
+  test("save-and-leave refuses a disappeared model without changing normal edit or explicit creation", async () => {
+    for (const removed of [true, false]) {
+      let saved = false;
+      const h = await harness((path, options) => {
+        if (options?.method) { saved = true; return {}; }
+        if (path !== "/models") return undefined;
+        const value = catalog();
+        return saved && removed ? { ...value, catalog: { "shared:m": value.catalog["shared:m"] } } : value;
+      });
+      await h.page.refresh(); await click(h, "编辑供应商 private"); h.input("provider-label", "保存供应商名称");
+      await click(h, "编辑模型 private:m"); await click(h, "保存并离开");
+      expect(writes(h)).toHaveLength(1); expect(writes(h)[0].path).toBe("/models/providers/private");
+      if (removed) {
+        expect(h.page.node.querySelector("form") === null).toBe(true);
+        expect(h.page.node.textContent).toContain("目标已变化");
+        expect(h.page.node.textContent).toContain("重新读取");
+        await click(h, "添加模型"); expect(h.byId("model-modelId").value).toBe("");
+      } else {
+        expect(h.byId("model-modelId").value).toBe("private:m");
+        expect(h.byId("model-modelId").disabled).toBe(true);
+        expect(h.byId("model-upstreamModel").value).toBe("upstream");
+      }
+      expect(writes(h)).toHaveLength(1); h.dispose();
+    }
+  });
+  test("save-and-leave completes provider save before changing category", async () => {
+    const h = await harness(); await h.page.refresh(); await click(h, "编辑供应商 private"); h.input("provider-label", "已保存名称"); await click(h, "运行设置"); await click(h, "保存并离开"); expect(writes(h)).toHaveLength(1); expect(h.byId("settings-maxConcurrentInbox").value).toBe("4"); h.dispose();
+  });
+  test("forged shared IDs cannot convert platform objects into private entries", async () => {
+    const h = await harness(undefined, true); await h.page.refresh(); await click(h, "添加供应商"); h.input("provider-providerId", "shared"); h.input("provider-apiKey", "do-not-send"); await click(h, "保存"); expect(writes(h)).toHaveLength(0); await click(h, "添加模型"); await click(h, "放弃并离开"); h.input("model-modelId", "shared:m"); h.input("model-providerId", "private", "change"); h.input("model-upstreamModel", "upstream"); await click(h, "保存"); expect(writes(h)).toHaveLength(0); h.dispose();
+  });
+  test("initial read failure is local, stale reads never restore disposed page", async () => {
+    const gate = deferred<unknown>(); const h = await harness(p => p === "/models" ? gate.promise : undefined); const pending = h.page.refresh(); expect(h.page.isBusy()).toBe(true); h.dispose(); gate.resolve(catalog()); await pending; expect(h.page.node.textContent).toBe("");
+    const failed = await harness(p => p === "/models" ? Promise.reject(new Error("secret")) : undefined); await failed.page.refresh(); expect(failed.page.node.textContent).toContain("读取失败"); expect(failed.page.node.textContent).not.toContain("secret"); failed.dispose();
+  });
+  test("account identity change during confirmation clears draft without sending", async () => {
+    const h = await harness(); await h.page.refresh(); await click(h, "个人集成"); const secret = h.input("integrations-qcaToken", "old-account-token"); await click(h, "保存"); h.context.session.user.userId = "other-account"; await confirm(h); expect(writes(h)).toHaveLength(0); expect(secret.value).toBe(""); h.dispose();
+  });
+  test("status details redact authenticated endpoint while retaining the actual failure", async () => {
+    const h = await harness(p => p === "/knowloom/status" ? { endpoint: "https://user:credential@k.test/?token=secret", reachable: false, detail: "连接失败 https://user:credential@k.test/?token=secret" } : undefined); await h.page.refresh(); await click(h, "运行设置"); expect(h.page.node.textContent).toContain("连接失败"); expect(h.page.node.textContent).not.toContain("credential"); expect(h.page.node.textContent).not.toContain("token=secret"); h.dispose();
+  });
+  test("label-only edit explicitly preserves an empty capability array without overwriting learned metadata", async () => {
+    const h = await harness(p => {
+      if (p !== "/models") return undefined;
+      const value = catalog(); value.catalog["private:m"].capabilities = []; return value;
+    });
+    await h.page.refresh(); await click(h, "编辑模型 private:m");
+    expect(h.byId("model-apiFormat").value).toBe("");
+    h.input("model-label", "新标签"); await click(h, "保存");
+    expect(writes(h)).toHaveLength(1);
+    expect(writes(h)[0]).toEqual({ path: "/models/private%3Am", options: { method: "PUT", body: {
+      providerId: "private", upstreamModel: "upstream", label: "新标签", capabilities: [],
+    } } });
+    expect(h.page.isDirty()).toBe(false);
+    h.dispose();
+  });
+  test("label-only edit omits originally missing capabilities instead of creating an explicit empty set", async () => {
+    const h = await harness(p => {
+      if (p !== "/models") return undefined;
+      const value = catalog(); const { capabilities: _capabilities, ...model } = value.catalog["private:m"];
+      return { ...value, catalog: { ...value.catalog, "private:m": model } };
+    });
+    await h.page.refresh(); await click(h, "编辑模型 private:m"); h.input("model-label", "无能力字段的标签更新"); await click(h, "保存");
+    expect(writes(h)).toHaveLength(1);
+    expect(writes(h)[0]).toEqual({ path: "/models/private%3Am", options: { method: "PUT", body: {
+      providerId: "private", upstreamModel: "upstream", label: "无能力字段的标签更新",
+    } } });
+    h.dispose();
+  });
+  test("import report survives a failed post-action reread without implying all imported", async () => {
+    let reads = 0; const h = await harness((p) => p.endsWith("/import") ? syncResult() : p === "/models" && ++reads > 1 ? Promise.reject(new Error("read failure")) : undefined); await h.page.refresh(); await click(h, "导入模型 private"); expect(h.page.node.textContent).toContain("已有 1"); expect(h.page.node.textContent).toContain("重新读取失败"); expect(writes(h)).toHaveLength(1); h.dispose();
+  });
+  test("lazy refresh and shared controls cannot mutate even for operator", async () => {
+    const h = await harness(undefined, true); expect(h.calls).toHaveLength(0); await h.page.refresh();
+    expect(h.page.node.textContent).toContain("平台共享"); expect(h.page.node.textContent).toContain("凭据已配置");
+    expect(() => h.button("编辑供应商 shared")).toThrow(); expect(() => h.button("删除模型 shared:m")).toThrow();
+    expect(() => h.button("导入模型 shared")).toThrow(); expect(() => h.button("发现模型 shared")).toThrow();
+    expect(() => h.button("个人集成")).toThrow(); expect(h.calls.some(c => c.path === "/integrations")).toBe(false); h.dispose();
+  });
+  test("provider create/update/discover/import/delete use exact payloads and real reports", async () => {
+    const h = await harness((p) => p.endsWith("/discover") ? { models: [{ label: "发现模型", upstream_model: "found" }] } : p.endsWith("/import") ? syncResult() : undefined);
+    await h.page.refresh(); await click(h, "添加供应商"); h.input("provider-providerId", "new:provider"); h.input("provider-label", "新增"); await click(h, "保存");
+    expect(writes(h)[0]).toEqual({ path: "/models/providers/new%3Aprovider", options: { method: "PUT", body: { label: "新增", baseUrl: "", apiKey: "", apiFormat: "openai" } } });
+    await click(h, "编辑供应商 private"); expect(h.byId("provider-apiKey").value).toBe(""); h.input("provider-label", "改名"); await click(h, "保存"); expect(writes(h)[1].options.body.apiKey).toBe("");
+    await click(h, "发现模型 private"); expect(h.page.node.textContent).toContain("found");
+    await click(h, "导入模型 private"); expect(h.page.node.textContent).toContain("已导入 1"); expect(h.page.node.textContent).toContain("已有 1"); expect(writes(h).at(-1).options.body).toEqual({ refresh: false });
+    await click(h, "删除供应商 private"); expect(h.document.body.textContent).toContain("名下模型和凭据"); await confirm(h); expect(writes(h).at(-1).path).toBe("/models/providers/private/delete"); h.dispose();
+  });
+  test("model requires explicit provider, preserves capabilities and omits automatic format", async () => {
+    const h = await harness(); await h.page.refresh(); await click(h, "添加模型"); expect(h.byId("model-providerId").value).toBe(""); h.input("model-modelId", "new:m"); h.input("model-upstreamModel", "m"); await click(h, "保存"); expect(writes(h)).toHaveLength(0);
+    h.input("model-providerId", "private", "change"); await click(h, "保存"); expect(writes(h)[0].path).toBe("/models/new%3Am");
+    await click(h, "编辑模型 private:m"); h.input("model-label", "新标签"); await click(h, "保存"); expect(writes(h).at(-1).options.body).toEqual({ providerId: "private", upstreamModel: "upstream", label: "新标签", capabilities: ["vision", "tool_use"] });
+    await click(h, "删除模型 private:m"); await confirm(h); expect(writes(h).at(-1).path).toBe("/models/private%3Am/delete"); h.dispose();
+  });
+  test("probe confirmation and partial/failed/ok reports whitelist known fields", async () => {
+    let status = "partial";
+    const h = await harness(p => p.endsWith("/test") ? { status, coding_ready: status === "ok", checks: { connectivity: "passed", streaming: "failed", tool_call: "not_tested", credential: "DO_NOT_RENDER" }, capabilities: ["text_generation"], sample: "pong", credential: "DO_NOT_RENDER" } : undefined);
+    await h.page.refresh();
+    for (const next of ["partial", "failed", "ok"]) { status = next; await click(h, "测试模型 shared:m"); expect(h.document.body.textContent).toContain("调用模型"); await confirm(h); expect(writes(h).at(-1).options.body).toEqual({}); expect(h.page.node.textContent).toContain(next); expect(h.page.node.textContent).toContain("pong"); expect(h.page.node.textContent).not.toContain("DO_NOT_RENDER"); }
+    h.dispose();
+  });
+  test("integrations preserve blank secrets, endpoint clearing, explicit secret clearing and HTTPS validation", async () => {
+    const h = await harness(); await h.page.refresh(); await click(h, "个人集成"); expect(h.byId("integrations-qcaToken").value).toBe("");
+    h.input("integrations-qcaEndpoint", "http://bad.test"); await click(h, "保存"); expect(writes(h)).toHaveLength(0);
+    h.input("integrations-qcaEndpoint", "https://qca.test?token=no"); await click(h, "保存"); expect(writes(h)).toHaveLength(0);
+    h.input("integrations-qcaEndpoint", ""); await click(h, "保存"); expect(h.document.body.textContent).toContain("重新连接"); await confirm(h);
+    // Legacy account-ui:1571 pinned the write method, not only the body.
+    expect(writes(h).at(-1)).toEqual({ path: "/integrations", options: { method: "PATCH", body: { qcaEndpoint: "" } } });
+    await click(h, "清除 QCA Token"); await confirm(h);
+    expect(writes(h).at(-1)).toEqual({ path: "/integrations", options: { method: "PATCH", body: { qcaToken: "" } } }); h.dispose();
+  });
+  test("Escape on the integrations confirmation clears the typed secret and cannot submit", async () => {
+    const h = await harness(); await h.page.refresh(); await click(h, "个人集成");
+    const secret = h.input("integrations-qcaToken", "private-token");
+    await click(h, "保存");
+    const dialog = h.document.body.querySelector("dialog");
+    expect(dialog).toBeTruthy(); expect(dialog!.textContent).toContain("后台会重新连接");
+    expect(dialog!.dispatch("cancel").defaultPrevented).toBe(true);
+    await flush();
+    expect(h.document.body.querySelector("dialog")).toBeNull();
+    expect(writes(h)).toEqual([]);
+    expect(secret.value).toBe("");
+    expect(h.page.node.textContent).toContain("已取消，输入的密钥已清空。");
+    expect(h.byId("integrations-qcaEndpoint").value).toBe("https://qca.test");
+    h.dispose();
+  });
+  test("runtime settings enforce schema bounds, do not expose authenticated URL and allow explicit clearing", async () => {
+    const h = await harness(); await h.page.refresh(); await click(h, "运行设置"); expect(h.page.node.textContent).not.toContain("secret"); expect(h.byId("settings-knowloomMcpUrl").value).toBe("");
+    for (const [key, value] of [["maxConcurrentInbox", "33"], ["codingBriefTimeoutMs", "300001"], ["codingBriefSettlementMarginMs", "60001"]]) { const old = h.byId("settings-" + key).value; h.input("settings-" + key, value!); await click(h, "保存"); expect(writes(h)).toHaveLength(0); h.input("settings-" + key, old); }
+    h.input("settings-maxConcurrentInbox", "8"); await click(h, "保存");
+    // Legacy account-ui:1571 pinned dispatch-concurrency to PATCH /settings.
+    expect(writes(h).at(-1)).toEqual({ path: "/settings", options: { method: "PATCH", body: { maxConcurrentInbox: 8, codingBriefTimeoutMs: 60000, codingBriefSettlementMarginMs: 5000 } } });
+    h.input("settings-knowloomMcpUrl", "https://new.test/mcp"); await click(h, "保存");
+    // Legacy account-ui:1571 pinned knowloom-endpoint to PATCH /settings. The
+    // concurrency value is the freshly re-read one (the fixture still serves 4).
+    expect(writes(h).at(-1)).toEqual({ path: "/settings", options: { method: "PATCH", body: { maxConcurrentInbox: 4, codingBriefTimeoutMs: 60000, codingBriefSettlementMarginMs: 5000, knowloomMcpUrl: "https://new.test/mcp" } } });
+    await click(h, "清除 MCP 地址"); await confirm(h);
+    expect(writes(h).at(-1)).toEqual({ path: "/settings", options: { method: "PATCH", body: { knowloomMcpUrl: "" } } });
+    const before = h.calls.length; await click(h, "测试连接"); expect(h.calls.slice(before).map(c => c.path)).toEqual(["/knowloom/status"]); expect(h.page.node.textContent).toContain("1.2"); expect(h.page.node.textContent).toContain("search"); h.dispose();
+  });
+  test("dirty stay/discard/save, failed secret and unknown outcome never auto replay", async () => {
+    const h = await harness((_p, o) => o?.method ? Promise.reject(new Error("secret-should-not-leak")) : undefined); await h.page.refresh(); await click(h, "编辑供应商 private"); const secret = h.input("provider-apiKey", "secret-should-not-leak"); h.input("provider-label", "保留的名称草稿");
+    await click(h, "运行设置"); await click(h, "继续编辑"); expect(h.byId("provider-apiKey").value).toBe("secret-should-not-leak");
+    await click(h, "保存"); expect(secret.value).toBe(""); expect(h.page.node.textContent).not.toContain("secret-should-not-leak"); await click(h, "保存"); expect(writes(h)).toHaveLength(1);
+    await click(h, "运行设置"); await click(h, "放弃并离开"); expect(secret.value).toBe(""); h.dispose();
+  });
+  test("saving then reloading blocks target changes and dispose cancels late results", async () => {
+    const gate = deferred<unknown>(); let reads = 0;
+    const h = await harness((p) => p === "/models" && ++reads > 1 ? gate.promise : undefined); await h.page.refresh(); await click(h, "编辑供应商 private"); h.input("provider-apiKey", "new-key"); await click(h, "保存"); expect(h.page.isBusy()).toBe(true); await click(h, "添加供应商"); expect(h.byId("provider-providerId").value).toBe("private"); h.dispose(); gate.resolve(catalog()); await flush(); expect(h.page.node.textContent).not.toContain("new-key");
+  });
+});

@@ -49,3 +49,50 @@ export function resolveKnowLoomEndpoint(paths: VoxLoomPaths): KnowLoomResolvedEn
   if (configured !== "") return { url: configured, token: null };
   return readTenantKnowLoomEndpoint(paths.root);
 }
+
+/** Request-local source identity, not a credential or content-derived hash.
+ * Atomic replacement and in-place rewrites change the filesystem identity even
+ * when URL/token bytes later return to their old values. Directory stamps also
+ * fence creation/deletion of a previously absent source. They may conservatively
+ * invalidate a read after an unrelated directory change; a new read can retry.
+ */
+export function resolveKnowLoomScopeConnection(
+  paths: VoxLoomPaths,
+): KnowLoomResolvedEndpoint & { version: string } {
+  const sources = [
+    { path: paths.root, directory: true, required: true },
+    { path: join(paths.root, "settings.json"), directory: false, required: false },
+    { path: join(paths.root, "knowloom"), directory: true, required: false },
+    { path: join(paths.root, "knowloom", "endpoint.json"), directory: false, required: false },
+  ];
+  const version = () => {
+    const stamps = sources.map(source => {
+      try {
+        const stat = lstatSync(source.path, { bigint: true });
+        if (stat.isSymbolicLink() || (source.directory ? !stat.isDirectory() : !stat.isFile())) {
+          throw new Error("invalid connection source");
+        }
+        return [stat.dev, stat.ino, stat.ctimeNs, stat.mtimeNs, stat.size].map(String);
+      } catch (error) {
+        if (!source.required && (error as NodeJS.ErrnoException).code === "ENOENT") return null;
+        throw error;
+      }
+    });
+    // Existing files carry their own mutation stamps, and the creation or
+    // removal of settings.json / knowloom/ is already visible as their own
+    // null <-> full-stamp transition. Root therefore contributes identity only:
+    // keeping its mtime would fence live reads whenever another Run creates a
+    // sibling SQLite journal in the account root.
+    stamps[0] = stamps[0]!.slice(0, 2);
+    if (stamps[3] !== null) stamps[2] = stamps[2]!.slice(0, 2);
+    return JSON.stringify(stamps);
+  };
+  try {
+    const before = version();
+    const connection = resolveKnowLoomEndpoint(paths);
+    if (version() !== before) throw new Error("connection source changed");
+    return { ...connection, version: before };
+  } catch {
+    throw new Error("Knowledge connection unavailable");
+  }
+}

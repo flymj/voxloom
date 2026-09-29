@@ -201,6 +201,7 @@ export class DreamService {
           workspaceId: installation.workspaceId,
           instructionRevision: agent.revision,
           agentId: agent.agentId,
+          telemetry: { source: "analysis", installationId: installation.installationId },
           skills: agent.skills,
           requestedCapabilities: ["read"],
           instructions: [agent.instructions, DREAM_INSTRUCTION],

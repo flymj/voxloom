@@ -97,7 +97,11 @@ test("canonical Chat dispatch uses the immutable full room snapshot once as user
   await dispatcher.tick();
   expect(runtime.calls).toHaveLength(1);
   const input = runtime.calls[0]!;
-  expect(input).toMatchObject({ correlationId: inboxId, chatIsolation: true, requestedCapabilities: ["read"] });
+  expect(input).toMatchObject({ correlationId: inboxId, chatIsolation: true, requestedCapabilities: ["read"],
+    agentId: run.agentId, telemetry: { source: "chat", installationId: installation.installationId } });
+  expect(input).not.toHaveProperty("hostGrant");
+  expect(input).not.toHaveProperty("telemetry.taskId");
+  expect(input).not.toHaveProperty("telemetry.attemptId");
   expect(knowledgeCalls).toBe(0);
   for (const text of ["QUIET_WITHOUT_MENTION", "OTHER_AGENT_REPLY", "CURRENT_TRIGGER"]) {
     expect(input.message.split(text)).toHaveLength(2);

@@ -65,16 +65,42 @@ const codingDecision: UnifiedIntakeDecision = {
 
 class FakePort implements UnifiedIntakePort {
   calls = 0;
+  readonly inputs: UnifiedIntakeInput[] = [];
   constructor(readonly result: unknown, readonly delay = false) {}
 
-  async resolveIntake(): Promise<UnifiedIntakeDecision> {
+  async resolveIntake(input: UnifiedIntakeInput): Promise<UnifiedIntakeDecision> {
     this.calls += 1;
+    this.inputs.push(input);
     if (this.delay) return await new Promise<UnifiedIntakeDecision>(() => {});
     return this.result as UnifiedIntakeDecision;
   }
 }
 
 describe("durable intake service", () => {
+  test.each(["installation-1", undefined])("forwards known intake attribution without manufacturing coding identity (%s)", async (installationId) => {
+    const fixture = commands();
+    const port = new FakePort(codingDecision);
+    const service = new DurableIntakeService(port, fixture.commands);
+    try {
+      await service.resolve({
+        ...input,
+        ...(installationId === undefined ? {} : { installationId }),
+      }, {
+        codingExecutionMode: "background", inboxAttemptNumber: 1, maxInboxAttempts: 3,
+      });
+      expect(port.inputs).toHaveLength(1);
+      const received = port.inputs[0]!;
+      expect(received.agentId).toBe(input.agentId);
+      expect(received.inboxId).toBe(input.inboxId);
+      expect(received.installationId).toBe(installationId);
+      expect(received).not.toHaveProperty("taskId");
+      expect(received).not.toHaveProperty("attemptId");
+      expect(received).not.toHaveProperty("hostGrant");
+    } finally {
+      fixture.store.close();
+    }
+  });
+
   test("persists a valid decision and replays it without another model call", async () => {
     const fixture = commands();
     const port = new FakePort(codingDecision);

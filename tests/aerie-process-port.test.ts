@@ -23,7 +23,18 @@ function fixture() {
   mkdirSync(dataDir);
   writeFileSync(executable, `#!/usr/bin/env bun
 const args = process.argv.slice(2)
-if (args.includes("stream")) {
+if (args.includes("large-inventory") || args.includes("large-event")) {
+  const inventory = args.includes("large-inventory")
+  const servers = Array.from({ length: 1000 }, (_, i) => ({ id: "s" + i + "x".repeat(120), enabled: true, run_scoped: false, status: "connected", available: true }))
+  const line = JSON.stringify(inventory
+    ? { schema_version: "aerie.cli.output.v1", ok: true, type: "config.mcp.inventory", data: { schema_version: "flyclaw.runtime.mcp-inventory.v1", servers, complete: true, total: servers.length } }
+    : { schema_version: "aerie.cli.event.v1", type: "run.event", data: { text: "x".repeat(70_000) } })
+  for (let offset = 0; offset < line.length; offset += 16000) {
+    process.stdout.write(line.slice(offset, offset + 16000))
+    await Bun.sleep(2)
+  }
+  process.stdout.write("\\n")
+} else if (args.includes("stream")) {
   const { existsSync } = await import("node:fs")
   process.stdout.write(JSON.stringify({
     schema_version: "aerie.cli.event.v1",
@@ -76,7 +87,7 @@ if (args.includes("stream")) {
     schema_version: "aerie.cli.output.v1",
     ok: true,
     type: "session.created",
-    data: { source_repository_id: "repo-1", session: { session_id: "session-1", approval_mode: "request_approval" } },
+    data: { source_repository_id: "repo-1", session: { session_id: "session-1", repository_id: "repo-1", approval_mode: "request_approval" } },
   }) + "\\n")
 }
 `);
@@ -85,6 +96,20 @@ if (args.includes("stream")) {
 }
 
 describe("Bun Aerie process port", () => {
+  test("buffers a fragmented inventory control line above 64KiB", async () => {
+    const item = fixture();
+    const port = new BunAerieProcessPort({ binary: item.executable });
+    const result = await port.execute({ args: ["large-inventory"], cwd: item.project, environment: {}, stdin: "" });
+    expect(result.records).toHaveLength(1);
+    expect(result.records[0]).toMatchObject({ kind: "mcp_inventory", inventory: { complete: true, total: 1000 } });
+  });
+
+  test("still rejects fragmented non-control lines above 64KiB", async () => {
+    const item = fixture();
+    const port = new BunAerieProcessPort({ binary: item.executable });
+    await expect(port.execute({ args: ["large-event"], cwd: item.project, environment: {}, stdin: "" })).rejects.toThrow(/line|64KiB/);
+  });
+
   test("keeps prompt on stdin and repository root only in cwd", async () => {
     const item = fixture();
     process.env.VOXLOOM_PRIVATE_SENTINEL = "must-not-cross-process-boundary";

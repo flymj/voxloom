@@ -438,6 +438,9 @@ test("ordinary Runtime submission carries thinking effort in model_options only 
   const registry = Registry.open(paths.registryDb);
   const submissions: Record<string, unknown>[] = [];
   const receipts = new Map<string, string>();
+  const runFor = (runId: string) => ({ run_id: runId, session_id: "session-thinking",
+    client_request_id: [...receipts].find(([, id]) => id === runId)?.[0],
+    mcp_scope: { schema_version: "flyclaw.runtime.mcp-scope.v1", server_ids: [] } });
   let supportsMax = true;
   let profileChecks = 0;
   const handle = {
@@ -445,7 +448,7 @@ test("ordinary Runtime submission carries thinking effort in model_options only 
       if (method === "runtime.coding.lookup_submission") {
         const runId = receipts.get(String(params.client_request_id));
         if (runId !== undefined) return { status: 200, payload: { ok: true, result: {
-          receipt: { run_id: runId }, run: { run_id: runId, session_id: "session-thinking" },
+          receipt: { run_id: runId }, run: runFor(runId),
         } } };
         return { status: 404, payload: { ok: false, error: { code: "not_found" } } };
       }
@@ -456,7 +459,14 @@ test("ordinary Runtime submission carries thinking effort in model_options only 
           reasoning_profile: { param_format: "moonshot_reasoning_effort", levels: supportsMax ? { max: 16384 } : { low: 1024 } },
         }] } } };
       }
-      const result = method === "runtime.coding.register_repository"
+      const result = method === "runtime.coding.capabilities"
+        ? { runtime_protocol_capabilities: ["runtime.mcp-scope.v1"], mcp_scope_capability: {
+          schema_version: "flyclaw.runtime.mcp-scope.v1", max_servers: 64, max_server_id_length: 128,
+          empty_selection: "deny_all", unscoped_run_scoped_servers: "hidden", child_scope: "inherit_or_narrow",
+        } }
+        : method === "runtime.coding.mcp_status"
+          ? { inventory: { schema_version: "flyclaw.runtime.mcp-inventory.v1", complete: true, total: 0, servers: [] } }
+        : method === "runtime.coding.register_repository"
         ? { repository: { repository_id: "repo-thinking" } }
         : method === "runtime.coding.create_session"
           ? { session: { session_id: "session-thinking", capability_defaults: ["read"] } }
@@ -465,10 +475,10 @@ test("ordinary Runtime submission carries thinking effort in model_options only 
                 submissions.push(params);
                 const runId = `run-thinking-${submissions.length}`;
                 receipts.set(String(params.client_request_id), runId);
-                return { receipt: { run_id: runId } };
+                return { receipt: { run_id: runId }, run: runFor(runId) };
               })()
             : method === "runtime.coding.get_run"
-              ? { task: { status: "completed", message: "回答", error: "" } }
+              ? { run: runFor(String(params.run_id)), task: { status: "completed", message: "回答", error: "" } }
               : (() => { throw new Error(`Unexpected Runtime dispatch: ${method}`); })();
       return { status: 200, payload: { ok: true, result } };
     },

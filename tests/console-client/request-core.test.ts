@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { cp, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import type { ApiContext, ApiDependencies, ConsolePrincipal } from "../../src/admin/console/client/core/api.ts";
+import type { ApiContext, ApiDependencies, ApiOptions, ConsoleBinaryResponse, ConsolePrincipal } from "../../src/admin/console/client/core/api.ts";
 
 const projectRoot = resolve(import.meta.dir, "../..");
 const clientRoot = join(projectRoot, "src/admin/console/client");
@@ -159,7 +159,12 @@ describe("Console A2 scope and safe errors", () => {
       expect(error).toMatchObject({ status: 500, code: "request_failed", message: "操作未完成，请稍后重试。" });
       expect(JSON.stringify(error) + String(error)).not.toContain(secret);
     }
+    // An allowlisted server code wins over the 401 default; the payload's own
+    // message never reaches the user, so a hostile body cannot inject copy.
     expect(responseError(401, { code: "INVALID_CREDENTIALS", message: secret })).toMatchObject({
+      status: 401, code: "INVALID_CREDENTIALS", message: "用户名或密码不正确，请重新登录。",
+    });
+    expect(responseError(401, { code: "not_allowlisted", message: secret })).toMatchObject({
       status: 401, code: "unauthorized", message: "登录已失效，请重新登录。",
     });
   });
@@ -526,6 +531,349 @@ describe("Console A2 rejection and request lifetime", () => {
       expect(h.rejected).toHaveLength(0);
     });
   }
+});
+
+describe("Console bounded binary requests", () => {
+  const limit = 16 * 1024 * 1024;
+  const originalPath = "/knowledge/managed/documents/doc-1/original";
+  const bytesOptions = { responseType: "bytes" } as const;
+
+  function binaryStream(init: ResponseInit = {}, onCancel?: () => void | Promise<void>) {
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    const started = deferred<void>();
+    let pulls = 0;
+    let cancellations = 0;
+    const response = new Response(new ReadableStream<Uint8Array>({
+      start(value) { controller = value; },
+      pull() { pulls++; started.resolve(); },
+      cancel() { cancellations++; return onCancel?.(); },
+    }, { highWaterMark: 0 }), init);
+    return {
+      response, started: started.promise,
+      get pulls() { return pulls; },
+      get cancellations() { return cancellations; },
+      enqueue(bytes: Uint8Array) { controller.enqueue(bytes); },
+      close() { controller.close(); },
+      fail() { controller.error(new Error(secret)); },
+    };
+  }
+
+  for (const size of [7, limit - 1, limit]) {
+    test(`returns exact bytes from real response streams at ${size} bytes`, async () => {
+      const h = await harness();
+      const half = Math.floor(size / 2);
+      let chunk = 0;
+      const response = new Response(new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (chunk === 0) controller.enqueue(new Uint8Array(half).fill(0xff));
+          else if (chunk === 1) controller.enqueue(new Uint8Array(size - half).fill(0x80));
+          else controller.close();
+          chunk++;
+        },
+      }, { highWaterMark: 0 }), { headers: { "content-type": "application/pdf", "content-length": String(size) } });
+      h.setTransport(async () => response);
+      const result = await h.request(originalPath, bytesOptions) as ConsoleBinaryResponse;
+      expect(Object.keys(result).sort()).toEqual(["bytes", "contentType"]);
+      expect(result.bytes).toBeInstanceOf(Uint8Array);
+      expect(result.bytes.byteLength).toBe(size);
+      expect(result.bytes[0]).toBe(0xff);
+      expect(result.bytes[half - 1]).toBe(0xff);
+      expect(result.bytes[half]).toBe(0x80);
+      expect(result.bytes[size - 1]).toBe(0x80);
+      expect(result.contentType).toBe("application/pdf");
+      expect(response.body!.locked).toBe(false);
+      expect(h.calls).toHaveLength(1);
+    });
+  }
+
+  test("returns a zero-length byte array for empty 200, 204 and empty streamed success", async () => {
+    const h = await harness();
+    for (const response of [new Response(null), new Response(null, { status: 204 }),
+      new Response(new ReadableStream({ start(controller) { controller.close(); } }), { headers: { "content-length": "0" } })]) {
+      h.setTransport(async () => response);
+      expect(await h.request(originalPath, bytesOptions)).toEqual({ bytes: new Uint8Array(0), contentType: "application/octet-stream" });
+      expect(response.body?.locked ?? false).toBe(false);
+    }
+  });
+
+  for (const declared of [undefined, "0", String(limit)]) {
+    test(`bounds streamed bytes independently of declared length ${declared}`, async () => {
+      const h = await harness();
+      let chunks = 0;
+      let cancellations = 0;
+      const response = new Response(new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (chunks === 2) { controller.close(); return; }
+          controller.enqueue(new Uint8Array(chunks++ === 0 ? limit : 1));
+        },
+        cancel() { cancellations++; },
+      }, { highWaterMark: 0 }), { headers: declared === undefined ? {} : { "content-length": declared } });
+      h.setTransport(async () => response);
+      expect(await failure(h.request(originalPath, bytesOptions))).toMatchObject({ code: "response_too_large" });
+      expect(chunks).toBe(2);
+      expect(cancellations).toBe(1);
+      expect(response.body!.locked).toBe(false);
+      expect(h.calls).toHaveLength(1);
+      expect(h.rejected).toHaveLength(0);
+    });
+  }
+
+  test("rejects declared overflow before reading, without awaiting cancellation", async () => {
+    const h = await harness();
+    const stream = binaryStream({ headers: { "content-length": String(limit + 1) } }, () => new Promise<void>(() => {}));
+    h.setTransport(async () => stream.response);
+    expect(await failure(h.request(originalPath, bytesOptions))).toMatchObject({ code: "response_too_large" });
+    expect(stream.pulls).toBe(0);
+    expect(stream.cancellations).toBe(1);
+    expect(stream.response.body!.locked).toBe(false);
+  });
+
+  for (const value of ["", "-1", "1.5", "+1", "1e2", "1, 2", "12junk", secret]) {
+    test(`rejects malformed Content-Length safely: ${value}`, async () => {
+      const h = await harness();
+      const stream = binaryStream({ headers: { "content-length": value } });
+      h.setTransport(async () => stream.response);
+      const error = await failure(h.request(originalPath, bytesOptions));
+      expect(error).toMatchObject({ status: 502, code: "invalid_response" });
+      expect(String(error) + JSON.stringify(error)).not.toContain(secret);
+      expect(stream.pulls).toBe(0);
+      expect(stream.cancellations).toBe(1);
+      expect(stream.response.body!.locked).toBe(false);
+    });
+  }
+
+  for (const [header, expected] of [
+    [undefined, "application/octet-stream"], ["application/pdf", "application/pdf"],
+    ['Text/Plain; charset="utf-8"', "text/plain"], ["application/vnd.example+json", "application/vnd.example+json"],
+    ["text", "application/octet-stream"], ["text/html, application/pdf", "application/octet-stream"],
+    ["text/*", "application/octet-stream"], ["text/plain; invalid", "application/octet-stream"],
+    ["text/<script>", "application/octet-stream"], ["text/" + "a".repeat(300), "application/octet-stream"],
+  ] as const) {
+    test(`returns only a bounded MIME essence for ${header?.slice(0, 50)}`, async () => {
+      const h = await harness();
+      h.setTransport(async () => new Response(new Uint8Array([0, 255]), { headers: {
+        ...(header === undefined ? {} : { "content-type": header }),
+        "content-disposition": `attachment; filename="${secret}"`, "x-secret": secret,
+      } }));
+      expect(await h.request(originalPath, bytesOptions)).toEqual({ bytes: new Uint8Array([0, 255]), contentType: expected });
+    });
+  }
+
+  test("retains account fencing, explicit overrides, operator/admin-only bearer and transport policy", async () => {
+    for (const principal of [{ kind: "account", userId: "account-a" }, { kind: "operator", token: secret }, { kind: "anonymous" }] as const) {
+      const h = await harness(principal);
+      const controller = new AbortController();
+      h.setTransport(async () => new Response(null));
+      await h.request(originalPath + "?revision=r1", { ...bytesOptions, signal: controller.signal });
+      await h.request("/api/auth/v1/session", { ...bytesOptions, accountId: "known-account" });
+      expect(h.captures).toBe(2);
+      expect(h.calls[0]!.path).toBe("/api/admin/v1" + originalPath + "?revision=r1");
+      expect(h.calls[0]!.init).toMatchObject({ method: "GET", credentials: "same-origin", cache: "no-store", redirect: "error", signal: controller.signal });
+      expect(h.calls[0]!.init.body).toBeUndefined();
+      const headers = new Headers(h.calls[0]!.init.headers);
+      expect(headers.get("x-voxloom-account-id")).toBe(principal.kind === "account" ? "account-a" : null);
+      expect(headers.get("authorization")).toBe(principal.kind === "operator" ? `Bearer ${secret}` : null);
+      expect(headers.has("content-type")).toBe(false);
+      expect(new Headers(h.calls[1]!.init.headers).get("x-voxloom-account-id")).toBe("known-account");
+      expect(new Headers(h.calls[1]!.init.headers).has("authorization")).toBe(false);
+    }
+  });
+
+  test("does not create new path authority for bytes", async () => {
+    const h = await harness({ kind: "operator", token: secret });
+    for (const path of ["https://evil.invalid/download", "//evil.invalid/file", "/\\evil.invalid/file", "/api/admin/v1/agents",
+      "/api/auth/v1/../../admin/v1/agents", "/%2e%2e/file", "/documents/../../escape", "/file#token"]) {
+      expect(await failure(h.request(path, bytesOptions))).toMatchObject({ code: "invalid_request" });
+    }
+    expect(h.calls).toHaveLength(0);
+  });
+
+  test("rejects invalid responseType or method before fetch, including all non-GET bytes", async () => {
+    const h = await harness();
+    for (const options of [
+      ...[null, "blob", "arrayBuffer", "", 1].map((responseType) => ({ responseType })),
+      ...["HEAD", "POST", "PUT", "PATCH", "DELETE", "get", "TRACE", "", null, 1].map((method) => ({ ...bytesOptions, method })),
+      { method: "TRACE" }, { method: null },
+    ]) {
+      expect(await failure(h.request(originalPath, options as ApiOptions))).toMatchObject({ code: "invalid_request" });
+    }
+    expect(h.calls).toHaveLength(0);
+    expect(h.rejected).toHaveLength(0);
+  });
+
+  test("explicit json preserves default payload, HEAD and 204 semantics", async () => {
+    const h = await harness();
+    for (const responseType of [undefined, "json"] as const) {
+      const options = { ...(responseType === undefined ? {} : { responseType }) };
+      h.setTransport(async () => Response.json({ original: true }));
+      expect(await h.request(originalPath, options)).toEqual({ original: true });
+      h.setTransport(async () => new Response(secret));
+      expect(await h.request(originalPath, { ...options, method: "HEAD" })).toEqual({});
+      h.setTransport(async () => new Response(null, { status: 204 }));
+      expect(await h.request(originalPath, options)).toEqual({});
+    }
+  });
+
+  for (const preserveSession of [false, true]) {
+    test(`401 rejects before any body read; preserveSession=${preserveSession}`, async () => {
+      const h = await harness();
+      const stream = binaryStream({ status: 401 }, () => new Promise<void>(() => {}));
+      h.setTransport(async () => stream.response);
+      expect(await failure(h.request(originalPath, { ...bytesOptions, preserveSession }))).toMatchObject({ status: 401, code: "unauthorized" });
+      expect(stream.pulls).toBe(0);
+      expect(stream.cancellations).toBe(1);
+      expect(stream.response.body!.locked).toBe(false);
+      expect(h.rejected).toHaveLength(preserveSession ? 0 : 1);
+    });
+
+    test(`409 still parses safe JSON with captured principal; preserveSession=${preserveSession}`, async () => {
+      const principal = { kind: "account" as const, userId: "account-a" };
+      const h = await harness(principal);
+      const stream = streamingResponse(409);
+      h.setTransport(async () => stream.response);
+      const pending = failure(h.request(originalPath, { ...bytesOptions, preserveSession }));
+      await stream.started;
+      principal.userId = "changed";
+      stream.finish({ code: "account_changed", message: secret });
+      const error = await pending;
+      expect(error).toMatchObject({ status: 409, code: "account_changed" });
+      expect(String(error)).not.toContain(secret);
+      expect(h.rejected).toHaveLength(preserveSession ? 0 : 1);
+      if (!preserveSession) {
+        expect(h.rejected[0]!.context.principal).toEqual({ kind: "account", userId: "account-a" });
+        expect(Object.isFrozen(h.rejected[0]!.context.principal)).toBe(true);
+      }
+    });
+  }
+
+  test("non-2xx responses never return downloads or reflect error bytes", async () => {
+    const h = await harness({ kind: "operator", token: secret });
+    for (const status of [302, 403, 404, 409, 500]) {
+      h.setTransport(async () => new Response(secret, { status, headers: { "content-type": "application/octet-stream" } }));
+      const error = await failure(h.request(originalPath, bytesOptions));
+      expect(error).toMatchObject({ status, code: "request_failed" });
+      expect(String(error) + JSON.stringify(error)).not.toContain(secret);
+    }
+    expect(h.calls).toHaveLength(5);
+    expect(h.rejected).toHaveLength(0);
+  });
+
+  for (const transition of ["scope", "abort"] as const) {
+    for (const status of [200, 401, 409]) {
+      test(`cancels a late fetch ${status} after ${transition} without reading or callbacks`, async () => {
+        const h = await harness();
+        const controller = new AbortController();
+        const pending = deferred<Response>();
+        const stream = binaryStream({ status });
+        h.setTransport(() => pending.promise);
+        const request = failure(h.request(originalPath, { ...bytesOptions, signal: controller.signal, preserveSession: true }));
+        if (transition === "scope") h.switchScope(); else controller.abort(secret);
+        pending.resolve(stream.response);
+        expectAbort(await request);
+        expect(stream.pulls).toBe(0);
+        expect(stream.cancellations).toBe(1);
+        expect(stream.response.body!.locked).toBe(false);
+        expect(h.rejected).toHaveLength(0);
+        expect(h.calls).toHaveLength(1);
+      });
+    }
+
+    for (const outcome of ["chunk", "close", "error"] as const) {
+      test(`rejects a late ${outcome} after ${transition} and releases the reader`, async () => {
+        const h = await harness();
+        const controller = new AbortController();
+        const stream = binaryStream();
+        h.setTransport(async () => stream.response);
+        const request = failure(h.request(originalPath, { ...bytesOptions, signal: controller.signal }));
+        await stream.started;
+        if (transition === "scope") h.switchScope();
+        if (outcome === "chunk") stream.enqueue(new Uint8Array([255]));
+        else if (outcome === "close") stream.close();
+        else stream.fail();
+        // Even a read already resolved by transport must be fenced before acceptance.
+        if (transition === "abort") controller.abort(secret);
+        expectAbort(await request);
+        expect(stream.response.body!.locked).toBe(false);
+        if (outcome === "chunk") expect(stream.cancellations).toBe(1);
+        expect(h.rejected).toHaveLength(0);
+        expect(h.calls).toHaveLength(1);
+      });
+    }
+
+    test(`late account_changed JSON after ${transition} cannot reject the current session`, async () => {
+      const h = await harness();
+      const controller = new AbortController();
+      const stream = streamingResponse(409);
+      h.setTransport(async () => stream.response);
+      const request = failure(h.request(originalPath, { ...bytesOptions, signal: controller.signal }));
+      await stream.started;
+      if (transition === "scope") h.switchScope(); else controller.abort(secret);
+      stream.finish({ code: "account_changed" });
+      expectAbort(await request);
+      expect(h.rejected).toHaveLength(0);
+    });
+  }
+
+  test("cancels the body if scope expires between response acceptance and the helper await", async () => {
+    const h = await harness();
+    const stream = binaryStream();
+    Object.defineProperty(stream.response, "ok", { get() { h.switchScope(); return true; } });
+    h.setTransport(async () => stream.response);
+    expectAbort(await failure(h.request(originalPath, bytesOptions)));
+    expect(stream.pulls).toBe(0);
+    expect(stream.cancellations).toBe(1);
+    expect(stream.response.body!.locked).toBe(false);
+    expect(h.rejected).toHaveLength(0);
+  });
+
+  test("abort cancels a stalled read even when transport ignores the signal", async () => {
+    const h = await harness();
+    const controller = new AbortController();
+    const stream = binaryStream({}, () => new Promise<void>(() => {}));
+    h.setTransport(async () => stream.response);
+    const request = failure(h.request(originalPath, { ...bytesOptions, signal: controller.signal }));
+    await stream.started;
+    controller.abort(secret);
+    expect(stream.cancellations).toBe(1);
+    expectAbort(await request);
+    expect(stream.response.body!.locked).toBe(false);
+    expect(h.rejected).toHaveLength(0);
+    expect(h.calls).toHaveLength(1);
+  });
+
+  test("checks scope again after a later chunk, without returning a partial download", async () => {
+    const h = await harness();
+    let chunks = 0;
+    let cancellations = 0;
+    const response = new Response(new ReadableStream<Uint8Array>({
+      pull(controller) {
+        chunks++;
+        if (chunks === 2) h.switchScope();
+        controller.enqueue(new Uint8Array([chunks]));
+      },
+      cancel() { cancellations++; },
+    }, { highWaterMark: 0 }));
+    h.setTransport(async () => response);
+    expectAbort(await failure(h.request(originalPath, bytesOptions)));
+    expect(chunks).toBe(2);
+    expect(cancellations).toBe(1);
+    expect(response.body!.locked).toBe(false);
+    expect(h.rejected).toHaveLength(0);
+  });
+
+  test("sanitizes a stream read error and releases its lock without retrying", async () => {
+    const h = await harness();
+    const stream = binaryStream();
+    h.setTransport(async () => stream.response);
+    const request = failure(h.request(originalPath, bytesOptions));
+    await stream.started;
+    stream.fail();
+    const error = await request;
+    expect(error).toMatchObject({ status: 502, code: "invalid_response" });
+    expect(String(error) + JSON.stringify(error)).not.toContain(secret);
+    expect(stream.response.body!.locked).toBe(false);
+    expect(h.calls).toHaveLength(1);
+  });
 });
 
 describe("Console A2 actual browser graph", () => {

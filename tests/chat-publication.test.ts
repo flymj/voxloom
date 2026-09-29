@@ -4,7 +4,6 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AdminService } from "../src/admin/admin-service.ts";
-import { CONSOLE_JS } from "../src/admin/console-assets.ts";
 import { startAdminConsole } from "../src/admin/console-server.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { inspectCodingProtocolRelease, inspectConnectionReadiness } from "../src/doctor.ts";
@@ -167,14 +166,6 @@ test("guessed chat IDs cannot expose content or mutate installations or system c
   expect(registry.getInstallation(id)).toEqual(installation);
   expect(registry.getConnection(channel.connectionId)).toEqual(channel);
   expect(() => admin.createChannel({ provider: "chat", displayName: "Forged", clientId: "forged", robotCode: "chat", clientSecret: "secret" })).toThrow("system-managed");
-});
-
-test("Agent editor exposes publication scope alongside bound capabilities and knowledge", () => {
-  expect(CONSOLE_JS).toContain('field("pzoneAccess"');
-  expect(CONSOLE_JS).toContain('value: "off"');
-  expect(CONSOLE_JS).toContain('value: "registered"');
-  expect(CONSOLE_JS).toContain('value: "public"');
-  expect(CONSOLE_JS).toContain("对外服务范围");
 });
 
 test("system chat needs neither an external credential nor a card template", () => {

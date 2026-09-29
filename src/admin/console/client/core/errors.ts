@@ -23,8 +23,12 @@ const messages = Object.freeze({
 });
 
 export function responseError(status: number, payload: unknown): ApiError {
-  const code = status === 401 ? "unauthorized"
-    : payload !== null && typeof payload === "object" ? (payload as { code?: unknown }).code : undefined;
+  const raw = payload !== null && typeof payload === "object" ? (payload as { code?: unknown }).code : undefined;
+  // An allowlisted server code wins over the 401 default: the auth endpoints
+  // report wrong passwords and bad invitations at status 401, and telling the
+  // user their login expired when the password was wrong misdirects them.
+  const allowlisted = typeof raw === "string" && Object.hasOwn(messages, raw) ? raw : undefined;
+  const code = allowlisted ?? (status === 401 ? "unauthorized" : raw);
   if (typeof code === "string" && Object.hasOwn(messages, code)) {
     return new ApiError(status, code, messages[code as keyof typeof messages]);
   }

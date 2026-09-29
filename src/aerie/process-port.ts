@@ -132,7 +132,9 @@ async function readStdoutRecords(
         buffered = buffered.slice(newline + 1);
         await deliver(line);
       }
-      if (Buffer.byteLength(buffered, "utf8") > 64 * 1024) {
+      // Inventory control envelopes may span 256KiB; the parser still enforces
+      // 64KiB for every other envelope once its type is known.
+      if (Buffer.byteLength(buffered, "utf8") > 256 * 1024) {
         overflow();
         throw new AerieProcessError("aerie_output_overflow", "Aerie process emitted an overlong JSONL line");
       }

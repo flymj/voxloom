@@ -99,8 +99,10 @@ test("console registration and binding reach the Agent tool and durable robot de
   try {
     consoleHost = await startAdminConsole({ paths, hostname: "127.0.0.1", port: 0, token });
     const html = await (await fetch(consoleHost.origin)).text();
-    expect(html).toContain('data-view="robots"');
-    expect(html).toContain("群机器人");
+    // The served shell is the generated V2 client; robot management itself is
+    // exercised through its API below, never through legacy bundle markup.
+    expect(html).toContain("VoxLoom 控制台");
+    expect(html).toContain('src="/assets/console.js"');
     const write = async (path: string, body: Record<string, unknown>) => {
       const response = await fetch(consoleHost!.origin + "/api/admin/v1" + path, {
         method: "POST",

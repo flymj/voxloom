@@ -10,6 +10,8 @@ import {
   readTenantKnowLoomEndpoint,
   resolveKnowLoomEndpoint,
 } from "../src/knowledge/endpoint.ts";
+import * as endpoints from "../src/knowledge/endpoint.ts";
+const resolveKnowLoomScopeConnection = endpoints.resolveKnowLoomScopeConnection;
 
 const roots: string[] = [];
 
@@ -92,4 +94,67 @@ test("does not read another tenant through a symlinked knowledge directory", () 
   rmSync(join(alice, "knowloom"), { recursive: true });
   symlinkSync(join(bob, "knowloom"), join(alice, "knowloom"));
   expect(readTenantKnowLoomEndpoint(alice)).toEqual({ url: "", token: null });
+});
+
+test("scope connection versions detect token ABA without exposing credential-derived fingerprints", () => {
+  expect(typeof resolveKnowLoomScopeConnection).toBe("function");
+  const root = tenant(), paths = resolvePaths(root, {});
+  writeSettings(paths, { knowloomMcpUrl: "" });
+  const path = join(root, "knowloom", "endpoint.json");
+  const write = (token: string) => writeFileSync(path, JSON.stringify({
+    schema: KNOWLOOM_ENDPOINT_SCHEMA, url: "http://127.0.0.1:49152/mcp/", token,
+  }), { mode: 0o600 });
+  write("a".repeat(32));
+  const first = resolveKnowLoomScopeConnection(paths);
+  expect(resolveKnowLoomScopeConnection(paths)).toEqual(first);
+  write("b".repeat(32));
+  // No reader observes the intermediate token. The source file version must
+  // still distinguish this later restoration from the original connection.
+  write("a".repeat(32));
+  const restored = resolveKnowLoomScopeConnection(paths);
+  expect(restored.url).toBe(first.url); expect(restored.token).toBe(first.token);
+  expect(restored.version).not.toBe(first.version);
+  expect(restored.version).not.toContain("a".repeat(32));
+  expect(restored.version).not.toContain(root);
+});
+
+test("scope connection versions detect configured URL ABA and missing-file restoration", () => {
+  const root = tenant(), paths = resolvePaths(root, {});
+  const initial = resolveKnowLoomScopeConnection(paths);
+  writeSettings(paths, { knowloomMcpUrl: "http://127.0.0.1:49153/mcp/" });
+  const configured = resolveKnowLoomScopeConnection(paths);
+  expect(configured.version).not.toBe(initial.version);
+  rmSync(join(root, "settings.json"));
+  const restoredDefault = resolveKnowLoomScopeConnection(paths);
+  expect(restoredDefault.url).toBe(initial.url);
+  expect(restoredDefault.version).not.toBe(configured.version);
+  // Root identity no longer carries mtime (sibling journals must not fence
+  // live reads), so returning to the byte-identical absent-settings source
+  // returns to the same version; every state CHANGE is still distinguished.
+  writeSettings(paths, { knowloomMcpUrl: "http://127.0.0.1:49153/mcp/" });
+  expect(resolveKnowLoomScopeConnection(paths).version).not.toBe(restoredDefault.version);
+  writeSettings(paths, { knowloomMcpUrl: "http://127.0.0.1:49154/mcp/" });
+  const first = resolveKnowLoomScopeConnection(paths);
+  writeSettings(paths, { knowloomMcpUrl: "http://127.0.0.1:49155/mcp/" });
+  writeSettings(paths, { knowloomMcpUrl: first.url });
+  expect(resolveKnowLoomScopeConnection(paths).version).not.toBe(first.version);
+});
+
+test("existing connection sources ignore unrelated sibling journal creation", () => {
+  const root = tenant(), paths = resolvePaths(root, {});
+  writeSettings(paths, { knowloomMcpUrl: "" });
+  writeFileSync(join(root, "knowloom", "endpoint.json"), JSON.stringify({
+    schema: KNOWLOOM_ENDPOINT_SCHEMA, url: "http://127.0.0.1:49152/mcp/", token: "a".repeat(32),
+  }), { mode: 0o600 });
+  const before = resolveKnowLoomScopeConnection(paths);
+  writeFileSync(join(root, "other.sqlite-journal"), "unrelated");
+  writeFileSync(join(root, "knowloom", "other.tmp"), "unrelated");
+  expect(resolveKnowLoomScopeConnection(paths)).toEqual(before);
+});
+
+test("scope connection rejects symlinked authority sources with fixed public errors", () => {
+  const root = tenant(), paths = resolvePaths(root, {}), outside = tenant();
+  writeSettings(resolvePaths(outside, {}), { knowloomMcpUrl: "http://127.0.0.1:49152/mcp/" });
+  symlinkSync(join(outside, "settings.json"), join(root, "settings.json"));
+  expect(() => resolveKnowLoomScopeConnection(paths)).toThrow("Knowledge connection unavailable");
 });

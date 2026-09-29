@@ -190,19 +190,38 @@ export class RobotAdmin {
    * Sends one connectivity test message through the shared rate window and
    * applies the same health transitions as announcement delivery.
    */
-  async test(robotId: string, options: { transport?: DingTalkFetch } = {}): Promise<{
+  async test(robotId: string, options: {
+    transport?: DingTalkFetch;
+    expectedRevision?: number;
+    expectedSecretGeneration?: number;
+  } = {}): Promise<{
     robotId: string;
     outcome: string;
     message: string;
     robot: NotifyRobotView;
   }> {
+    const { expectedRevision, expectedSecretGeneration } = options;
+    if (expectedRevision !== undefined || expectedSecretGeneration !== undefined) {
+      if (expectedRevision === undefined || expectedSecretGeneration === undefined ||
+          !Number.isInteger(expectedRevision) || expectedRevision < 1 ||
+          !Number.isInteger(expectedSecretGeneration) || expectedSecretGeneration < 1) {
+        throw new Error("test requires expectedRevision and expectedSecretGeneration as positive integers");
+      }
+    }
     const store = this.#store();
-    const robot = store.getRobot(robotId);
-    if (robot === null) throw new Error("Robot not found");
+    const current = store.getRobot(robotId);
+    if (current === null) throw new Error("Robot not found");
+    const robot = Object.freeze(current);
+    if (expectedRevision !== undefined &&
+        (robot.revision !== expectedRevision || robot.secretGeneration !== expectedSecretGeneration)) {
+      throw new Error("robot revision conflict");
+    }
     if (!robot.enabled) throw new Error("Robot is disabled");
     const stored = this.credentials.getDingTalkSecret(robot.secretRef);
     if (stored.generation !== robot.secretGeneration) throw new Error("robot credential generation changed; rotate the robot");
-    const credential = parseRobotCredential(stored.value);
+    // Capture once before reserving or awaiting transport; never send with a
+    // later revision's credentials if a rotation occurs while this is in flight.
+    const credential = Object.freeze(parseRobotCredential(stored.value));
     const now = this.now();
     const slot = store.reserveTestSend(robotId, now);
     if (!slot.reserved) {
@@ -226,10 +245,10 @@ export class RobotAdmin {
       ...(options.transport === undefined ? {} : { transport: options.transport }),
       now: () => now,
     });
-    if (outcome.kind === "delivered") store.markRobotDelivered(robotId, now);
-    else if (outcome.kind === "throttled") store.blockRobot(robotId, now + ROBOT_BAN_MS, now);
-    // A rejection of the credential this test used must not suspend a robot
-    // whose credential was rotated while the test was in flight.
+    // No result from this credential may change the health of a replacement
+    // that was rotated while the test was in flight.
+    if (outcome.kind === "delivered") store.markRobotDelivered(robotId, now, stored.generation);
+    else if (outcome.kind === "throttled") store.blockRobot(robotId, now + ROBOT_BAN_MS, now, stored.generation);
     else if (outcome.kind === "robot_rejected") store.suspendRobot(robotId, outcome.message, now, stored.generation);
     return {
       robotId,

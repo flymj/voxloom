@@ -284,9 +284,11 @@ export class NotifyRobotStore {
   }
 
   /** Delivery-side health transitions; never bump the operator revision. */
-  markRobotDelivered(robotId: string, now = Date.now()): void {
-    this.db.query("UPDATE notify_robots SET health='ready',last_error='',updated_at=? WHERE robot_id=? AND health<>'suspended'")
-      .run(now, robotId);
+  markRobotDelivered(robotId: string, now = Date.now(), generation?: number): void {
+    this.db.query(
+      `UPDATE notify_robots SET health='ready',last_error='',updated_at=MAX(updated_at,?)
+       WHERE robot_id=? AND health<>'suspended' AND (? IS NULL OR secret_generation=?)`,
+    ).run(now, robotId, generation ?? null, generation ?? null);
   }
 
   /**
@@ -296,16 +298,18 @@ export class NotifyRobotStore {
    */
   suspendRobot(robotId: string, error: string, now = Date.now(), generation?: number): void {
     const changed = this.db.query(
-      `UPDATE notify_robots SET health='suspended',last_error=?,updated_at=?
+      `UPDATE notify_robots SET health='suspended',last_error=?,updated_at=MAX(updated_at,?)
        WHERE robot_id=? AND (? IS NULL OR secret_generation=?)`,
     ).run(error.slice(0, 2_000), now, robotId, generation ?? null, generation ?? null).changes;
     if (changed === 0) return;
     this.#audit("notify_robot.suspended", "notify_robot", robotId, { error: error.slice(0, 500) });
   }
 
-  blockRobot(robotId: string, until: number, now = Date.now()): void {
-    this.db.query("UPDATE notify_robots SET blocked_until=MAX(blocked_until,?),updated_at=? WHERE robot_id=?")
-      .run(until, now, robotId);
+  blockRobot(robotId: string, until: number, now = Date.now(), generation?: number): void {
+    this.db.query(
+      `UPDATE notify_robots SET blocked_until=MAX(blocked_until,?),updated_at=MAX(updated_at,?)
+       WHERE robot_id=? AND (? IS NULL OR secret_generation=?)`,
+    ).run(until, now, robotId, generation ?? null, generation ?? null);
   }
 
   /**

@@ -1,0 +1,165 @@
+import { ApiError } from "../../core/errors.ts";
+import type { ApiOptions } from "../../core/api.ts";
+
+export const effortValues = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] as const;
+export type Effort = typeof effortValues[number];
+export const limitKeys = ["maxConcurrentTasks", "maxChildAgentsPerTask", "maxTaskRuntimeSeconds", "maxChildRuntimeSeconds", "maxToolCallsPerTask"] as const;
+export type AgentLimits = Record<typeof limitKeys[number], number | null>;
+export interface AgentDraft {
+  displayName: string; instructions: string; modelId: string; thinkingEffort: Effort | null;
+  capabilityPacks: Array<"assistant" | "coding">; codingExecutionMode: "background" | "foreground";
+  limits: AgentLimits; knowloomKbs: string[]; discloseKnowledgeSources: boolean; discloseCodePaths: boolean;
+  dreamTime: string | null; kind: "local" | "qca"; qcaAgentId: string; qcaEnvironmentId: string;
+  pzoneAccess: "off" | "registered" | "public"; skills: Array<{ name: string; digest: string }>;
+}
+export interface AgentRecord extends AgentDraft { agentId: string; enabled: boolean; revision: number }
+export interface QcaCatalog {
+  kind: "qca"; status: "ready" | "unused" | "failed"; endpointConfigured: boolean; tokenConfigured: boolean;
+  agents: Array<{ id: string; name: string; version: number }>; environments: Array<{ id: string; name: string }>; issues: string[];
+}
+export interface ModelChoices {
+  options: Array<{ id: string; label: string }>; efforts: Record<string, Effort[]>;
+  qca?: QcaCatalog | null; qcaMessage?: string; modelMessage?: string;
+}
+export function qcaReady(catalog: ModelChoices): boolean {
+  return catalog.qca?.status === "ready" && catalog.qca.agents.length > 0 && catalog.qca.environments.length > 0;
+}
+export type AgentRequest = (path: string, options?: ApiOptions) => Promise<unknown>;
+
+// Also used by controller validation, including save-and-leave. Only persisted
+// remote IDs are grandfathered; a vanished unsaved choice is not an archive.
+export function validateAgentSelection(draft: AgentDraft, catalog: ModelChoices, original: AgentDraft | null): string | null {
+  if (draft.kind !== "qca") return null;
+  if (original?.kind !== "qca" && (draft.modelId !== "qca:remote" || draft.capabilityPacks.length !== 1 || draft.capabilityPacks[0] !== "coding")) return "转换为 QCA 必须明确使用远端模型 qca:remote 与编程能力。";
+  for (const key of ["qcaAgentId", "qcaEnvironmentId"] as const) {
+    if (original?.kind === "qca" && draft[key] && original[key] === draft[key]) continue;
+    const values = key === "qcaAgentId" ? catalog.qca?.agents : catalog.qca?.environments;
+    if (!qcaReady(catalog) || !values?.some(item => item.id === draft[key])) return "请选择就绪 QCA 目录中的远端 Agent 与环境；已有归档绑定可原样保留。";
+  }
+  if (draft.pzoneAccess !== "off") return "QCA 不能接待会话，请明确将 PZone 可见范围设为不开放。";
+  return null;
+}
+
+export function emptyAgentDraft(): AgentDraft {
+  return { displayName: "", instructions: "", modelId: "", thinkingEffort: null,
+    capabilityPacks: ["assistant"], codingExecutionMode: "background",
+    limits: { maxConcurrentTasks: null, maxChildAgentsPerTask: null, maxTaskRuntimeSeconds: null, maxChildRuntimeSeconds: null, maxToolCallsPerTask: null },
+    knowloomKbs: [], discloseKnowledgeSources: false, discloseCodePaths: false, dreamTime: null,
+    kind: "local", qcaAgentId: "", qcaEnvironmentId: "", pzoneAccess: "off", skills: [] };
+}
+function object(value: unknown): value is Record<string, unknown> { return value !== null && typeof value === "object" && !Array.isArray(value); }
+function invalidResponse(): ApiError { return new ApiError(502, "invalid_response", "Agent 数据格式异常，请重新加载。"); }
+const bounded = (value: unknown, min: number, max: number): value is string => typeof value === "string" && value.trim().length >= min && value.trim().length <= max;
+
+export function validateAgentDraft(value: AgentDraft, isNew: boolean): string | null {
+  if (!bounded(value.displayName, 1, 120)) return "请填写名称（最多 120 个字符）。";
+  if (!bounded(value.modelId, 1, 200)) return "请选择模型。";
+  if (!bounded(value.instructions, isNew ? 0 : 1, 64_000)) return "请检查指令内容（最多 64000 个字符）。";
+  if (!["local", "qca"].includes(value.kind) || !["off", "registered", "public"].includes(value.pzoneAccess)) return "Agent 类型或可见范围无效。";
+  if (value.thinkingEffort !== null && !effortValues.includes(value.thinkingEffort)) return "思考强度无效。";
+  if (!Array.isArray(value.capabilityPacks) || value.capabilityPacks.length < 1 || value.capabilityPacks.length > 2 || new Set(value.capabilityPacks).size !== value.capabilityPacks.length || value.capabilityPacks.some(item => !["assistant", "coding"].includes(item))) return "至少选择一种能力。";
+  if (!["background", "foreground"].includes(value.codingExecutionMode)) return "编程执行方式无效。";
+  if (!object(value.limits) || limitKeys.some(key => value.limits[key] !== null && (!Number.isSafeInteger(value.limits[key]) || value.limits[key]! <= 0))) return "限制必须为空或正整数。";
+  if (!Array.isArray(value.knowloomKbs) || value.knowloomKbs.length > 16 || value.knowloomKbs.some(id => !bounded(id, 1, 512)) || new Set(value.knowloomKbs).size !== value.knowloomKbs.length) return "知识库标识无效或重复（最多 16 个）。";
+  if (typeof value.discloseKnowledgeSources !== "boolean" || typeof value.discloseCodePaths !== "boolean") return "披露选项无效。";
+  if (value.dreamTime !== null && (typeof value.dreamTime !== "string" || !/^([01]\d|2[0-3]):[0-5]\d$/.test(value.dreamTime))) return "自省时间必须为 HH:mm。";
+  if (!Array.isArray(value.skills) || value.skills.length > 64 || value.skills.some(skill => !object(skill) || typeof skill.name !== "string" || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(skill.name) || skill.name.length > 128 || typeof skill.digest !== "string" || !/^[a-f0-9]{64}$/.test(skill.digest))) return "技能绑定格式无效。";
+  if (isNew && value.skills.length > 0) return "请先创建 Agent，再安装或选择技能。";
+  if (value.kind === "qca") {
+    if (!/^agent_[A-Za-z0-9_-]{1,120}$/.test(value.qcaAgentId) || !/^env_[A-Za-z0-9_-]{1,120}$/.test(value.qcaEnvironmentId)) return "请填写远端 Agent 与环境标识。";
+    if (value.thinkingEffort !== null || value.skills.length > 0) return "远端 Agent 不支持本地思考强度或技能绑定。";
+    if (isNew && (value.modelId !== "qca:remote" || value.capabilityPacks.length !== 1 || value.capabilityPacks[0] !== "coding")) return "新建 QCA Agent 使用远端模型 qca:remote 与编程能力。";
+  } else if (value.qcaAgentId !== "" || value.qcaEnvironmentId !== "") return "本地 Agent 不能带远端标识。";
+  return null;
+}
+
+export function parseAgent(payload: unknown): AgentRecord {
+  if (!object(payload) || !bounded(payload.agentId, 1, 200) || !Number.isSafeInteger(payload.revision) || (payload.revision as number) < 1 || typeof payload.enabled !== "boolean") throw invalidResponse();
+  const draft = emptyAgentDraft();
+  for (const key of Object.keys(draft) as Array<keyof AgentDraft>) {
+    if (!Object.hasOwn(payload, key)) throw invalidResponse();
+    (draft as unknown as Record<string, unknown>)[key] = structuredClone(payload[key]);
+  }
+  if (validateAgentDraft(draft, false)) throw invalidResponse();
+  return { ...draft, agentId: payload.agentId, revision: payload.revision as number, enabled: payload.enabled };
+}
+export function agentDraft(agent: AgentRecord): AgentDraft {
+  const { agentId: _id, enabled: _enabled, revision: _revision, ...draft } = agent;
+  return structuredClone(draft);
+}
+export async function loadAgents(request: AgentRequest): Promise<AgentRecord[]> {
+  const payload = await request("/agents");
+  if (!Array.isArray(payload)) throw invalidResponse();
+  const agents = payload.map(parseAgent);
+  if (new Set(agents.map(agent => agent.agentId)).size !== agents.length) throw invalidResponse();
+  return agents;
+}
+export async function saveAgent(request: AgentRequest, original: AgentRecord | null, draft: AgentDraft): Promise<AgentRecord> {
+  const error = validateAgentDraft(draft, original === null);
+  if (error) throw new ApiError(0, "invalid_request", error);
+  const normalized = structuredClone(draft);
+  normalized.displayName = normalized.displayName.trim(); normalized.modelId = normalized.modelId.trim(); normalized.instructions = normalized.instructions.trim();
+  const body: Record<string, unknown> = original === null ? { ...normalized } : { expectedRevision: original.revision };
+  if (original === null && normalized.instructions === "") delete body.instructions;
+  if (original !== null) for (const key of Object.keys(normalized) as Array<keyof AgentDraft>) {
+    if (JSON.stringify(normalized[key]) !== JSON.stringify(original[key])) body[key] = normalized[key];
+  }
+  const payload = await request(original === null ? "/agents" : "/agents/" + encodeURIComponent(original.agentId), { method: original === null ? "POST" : "PATCH", body });
+  const saved = parseAgent(payload);
+  if (original !== null && (saved.agentId !== original.agentId || saved.revision < original.revision)) throw invalidResponse();
+  return saved;
+}
+export async function toggleAgent(request: AgentRequest, agent: AgentRecord, enabled: boolean): Promise<AgentRecord> {
+  const saved = parseAgent(await request("/agents/" + encodeURIComponent(agent.agentId) + (enabled ? "/enable" : "/disable"), { method: "POST", body: { expectedRevision: agent.revision } }));
+  if (saved.agentId !== agent.agentId || saved.enabled !== enabled || saved.revision < agent.revision) throw invalidResponse();
+  return saved;
+}
+async function loadLocalModels(request: AgentRequest): Promise<ModelChoices> {
+  const payload = await request("/models");
+  if (!object(payload) || !object(payload.catalog)) throw new ApiError(502, "invalid_response", "模型目录格式异常，请重新加载。");
+  const options: ModelChoices["options"] = [];
+  const efforts: Record<string, Effort[]> = Object.create(null);
+  for (const [id, value] of Object.entries(payload.catalog)) {
+    if (!object(value)) continue;
+    options.push({ id, label: typeof value.label === "string" && value.label ? value.label : id });
+    const profile = object(payload.reasoningProfiles) ? payload.reasoningProfiles[id] : null;
+    if (object(profile) && ["openai_reasoning_effort", "moonshot_reasoning_effort"].includes(String(profile.param_format)) && Array.isArray(profile.levels)) efforts[id] = [...new Set(profile.levels.filter((level): level is Effort => typeof level === "string" && effortValues.includes(level as Effort)))];
+  }
+  options.sort((a, b) => a.id.localeCompare(b.id));
+  return { options, efforts };
+}
+
+function parseQcaCatalog(value: unknown): QcaCatalog {
+  if (!object(value) || value.kind !== "qca" || !["ready", "unused", "failed"].includes(String(value.status))
+    || typeof value.endpointConfigured !== "boolean" || typeof value.tokenConfigured !== "boolean"
+    || !Array.isArray(value.agents) || !Array.isArray(value.environments) || !Array.isArray(value.issues)
+    || value.issues.some(issue => typeof issue !== "string")
+    || value.agents.some(agent => !object(agent) || typeof agent.id !== "string" || !/^agent_[A-Za-z0-9_-]{1,120}$/.test(agent.id) || typeof agent.name !== "string" || !Number.isSafeInteger(agent.version) || Number(agent.version) < 1)
+    || value.environments.some(env => !object(env) || typeof env.id !== "string" || !/^env_[A-Za-z0-9_-]{1,120}$/.test(env.id) || typeof env.name !== "string")
+    || new Set(value.agents.map(agent => agent.id)).size !== value.agents.length
+    || new Set(value.environments.map(env => env.id)).size !== value.environments.length) {
+    throw new ApiError(502, "invalid_response", "QCA 目录格式异常，请重新读取。");
+  }
+  return { kind: "qca", status: value.status as QcaCatalog["status"], endpointConfigured: value.endpointConfigured, tokenConfigured: value.tokenConfigured,
+    agents: value.agents.map(({ id, name, version }) => ({ id, name, version })), environments: value.environments.map(({ id, name }) => ({ id, name })), issues: [...value.issues] };
+}
+
+// The caller scopes each update to the current account/load epoch. Neither
+// provider request gates the other; partial results never contain credentials.
+export async function loadModels(request: AgentRequest, onUpdate?: (value: ModelChoices) => void): Promise<ModelChoices> {
+  let choices: ModelChoices = { options: [], efforts: {}, qca: null, modelMessage: "正在读取模型目录…", qcaMessage: "正在读取 QCA 平台…" };
+  const publish = () => onUpdate?.(structuredClone(choices));
+  await Promise.all([
+    (async () => {
+      try { const local = await loadLocalModels(request); choices = { ...choices, ...local, modelMessage: "" }; }
+      catch (error) { choices = { ...choices, modelMessage: error instanceof ApiError ? error.message : "模型目录不可用。可手动填写模型标识，或到设置检查模型配置。" }; }
+      publish();
+    })(),
+    (async () => {
+      try { const qca = parseQcaCatalog(await request("/qca/catalog")); choices = { ...choices, qca, qcaMessage: "" }; }
+      catch (error) { choices = { ...choices, qca: null, qcaMessage: error instanceof ApiError ? error.message : "QCA 目录不可用，请到设置检查集成凭据后重新读取。" }; }
+      publish();
+    })(),
+  ]);
+  return choices;
+}

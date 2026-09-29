@@ -1,6 +1,9 @@
 import { readFile, realpath } from "node:fs/promises";
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import ts from "typescript";
+import { BUILTIN_AGENT_INSTRUCTIONS } from "../../src/agent-instructions.ts";
+
+const INSTRUCTIONS_MODULE = "voxloom:agent-instructions";
 
 export interface ConsoleBundle {
   html: string;
@@ -164,6 +167,7 @@ export async function buildConsoleBundle(projectRoot: string): Promise<ConsoleBu
 
   async function resolveImport(specifier: string, importer: string): Promise<string> {
     rejectDemoMarkers(specifier);
+    if (specifier === INSTRUCTIONS_MODULE) return INSTRUCTIONS_MODULE;
     if (!/^(?:\.\/|\.\.\/)/.test(specifier) || specifier.includes("\\")) {
       throw new Error(`Console imports must be relative client TS/JS files: ${specifier}`);
     }
@@ -205,12 +209,17 @@ export async function buildConsoleBundle(projectRoot: string): Promise<ConsoleBu
         setup(build) {
           build.onResolve({ filter: /.*/ }, async (args) => {
             if (args.kind === "dynamic-import") throw new Error("Console dynamic import is forbidden");
+            if (args.path === INSTRUCTIONS_MODULE) return { path: INSTRUCTIONS_MODULE, namespace: "console-constant" };
             const path = !args.importer && args.path === entryPath
               ? await clientFile(entryPath)
               : await resolveImport(args.path, resolve(clientRoot, args.importer));
             // Bun's file-namespace comments are cwd-relative, not root-relative.
             // Stable virtual names avoid leaking temporary absolute source paths.
             return { path: relative(clientRoot, path), namespace: "console-client" };
+          });
+          build.onLoad({ filter: /.*/, namespace: "console-constant" }, (args) => {
+            if (args.path !== INSTRUCTIONS_MODULE) throw new Error("Unknown Console constant");
+            return { contents: `export const BUILTIN_AGENT_INSTRUCTIONS = ${JSON.stringify(BUILTIN_AGENT_INSTRUCTIONS)};`, loader: "js" };
           });
           build.onLoad({ filter: /.*/, namespace: "console-client" }, async (args) => {
             const path = await clientFile(resolve(clientRoot, args.path));

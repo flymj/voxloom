@@ -1103,6 +1103,10 @@ export class Dispatcher {
             workspaceId: installation.workspaceId,
             instructionRevision: agent.revision,
             agentId: agent.agentId,
+            telemetry: {
+              source: event.provider === "chat" ? "chat" : "conversation",
+              installationId: installation.installationId,
+            },
             skills: agent.skills,
             requestedCapabilities: authority.requestedCapabilities,
             ...(authority.repositoryRoot === undefined
@@ -1543,6 +1547,8 @@ export class Dispatcher {
           `${input.installation.installationId}:${WORKBENCH_TEAM_ROUTE_SCOPE}`,
         workspaceId: input.installation.workspaceId,
         instructionRevision: input.agent.revision,
+        agentId: input.agent.agentId,
+        telemetry: { source: "analysis", installationId: input.installation.installationId },
         requestedCapabilities: ["read"],
         instructions: [
           workbenchTeamRouteInstruction(input.agent, teammates),

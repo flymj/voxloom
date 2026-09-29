@@ -236,7 +236,22 @@ export const message = state.Bun() === label && state.require === state.Buffer ?
     });
   }
 
-  for (const specifier of ["node:fs", "bun:sqlite", "fs", "zod", "@scope/package", "https://example.com/code.js", "//example.com/code.js"]) {
+  test("only the exact instruction virtual module exposes the unchanged server default", async () => {
+    const { buildConsoleBundle } = await bundler();
+    const { BUILTIN_AGENT_INSTRUCTIONS } = await import("../../src/domain.ts");
+    const { root, client } = await fixture();
+    await put(client, "message.ts", 'export { BUILTIN_AGENT_INSTRUCTIONS as message } from "voxloom:agent-instructions";');
+    const bundle = await buildConsoleBundle(root);
+    expect(execute(bundle.js).element.textContent).toBe(BUILTIN_AGENT_INSTRUCTIONS);
+    expect(bundle.js).not.toMatch(/node:|zod|Zod|agentCreateSchema/);
+    expect(await Bun.file(join(projectRoot, "src/agent-instructions.ts")).exists()).toBe(true);
+    const pure = await import("../../src/agent-instructions.ts");
+    expect(pure.BUILTIN_AGENT_INSTRUCTIONS).toBe(BUILTIN_AGENT_INSTRUCTIONS);
+    // Frozen pre-extraction bytes from domain.ts, not a second mutable copy.
+    expect(new Bun.CryptoHasher("sha256").update(pure.BUILTIN_AGENT_INSTRUCTIONS).digest("hex")).toBe("92d10708383d83ce83e7f526fa5ac63169e1b5a6059bc49f8c2c754bd9cca454");
+  });
+
+  for (const specifier of ["voxloom:agent-instructions/other", "voxloom:agent-instructions?raw", "voxloom:domain", "node:fs", "bun:sqlite", "fs", "zod", "@scope/package", "https://example.com/code.js", "//example.com/code.js"]) {
     test(`rejects runtime import ${specifier}`, async () => {
       const { buildConsoleBundle } = await bundler();
       const { root, client } = await fixture();
@@ -416,18 +431,16 @@ export const message = state.Bun() === label && state.require === state.Buffer ?
     await expect(buildConsoleBundle(root)).rejects.toThrow(/message\.ts|not found|ENOENT/i);
   });
 
-  test("real client is explicitly a local skeleton and runs in a fake DOM", async () => {
+  test("real client keeps a minimal static bootstrap and the approved palette", async () => {
     const { buildConsoleBundle } = await bundler();
     const bundle = await buildConsoleBundle(projectRoot);
-    const { element, requestedIds } = execute(bundle.js);
-    expect(requestedIds).toEqual(["console-root"]);
-    expect(element.textContent).toBe("控制台模块已就绪");
-    expect(element.attributes.get("aria-busy")).toBe("false");
-    expect(bundle.html).toContain("本地开发骨架");
+    // The real app now has its own event-capable fake DOM integration tests in
+    // app.test.ts. Keep the minimal execute() harness for graph fixtures only.
+    expect(bundle.html).toContain('<main id="console-root"');
     expect(bundle.html).toMatch(/name="viewport" content="width=device-width, initial-scale=1"/);
     expect(bundle.html).toMatch(/<script src="\/assets\/console\.js" defer><\/script>/);
     expect(bundle.html).toContain('aria-busy="true"');
-    expect(bundle.html + bundle.js).not.toMatch(/localStorage|sessionStorage|fetch\s*\(|XMLHttpRequest|<button|identity/i);
+    expect(bundle.html).not.toMatch(/<form|<button|<nav/i);
     for (const color of ["#f3f6f8", "#fff", "#223140", "#657788", "#d9e2e8", "#166f75"]) {
       expect(bundle.css).toContain(color);
     }

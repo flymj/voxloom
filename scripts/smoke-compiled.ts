@@ -243,7 +243,7 @@ const consoleObservedDescendants = new Map<
 let consoleProcessTreeSamples = 0;
 let consoleEvidence: {
   htmlLoaded: boolean;
-  localizedWorkbench: boolean;
+  localizedShellAssets: boolean;
   apiAuthenticated: boolean;
   createdCodingExecutionMode: "foreground";
   updatedCodingExecutionMode: "background";
@@ -274,10 +274,38 @@ try {
     pageResponse.headers.get("content-security-policy")?.includes(
         "default-src 'self'",
       ) !== true ||
-    !html.includes("渠道与会话") ||
+    !html.includes("VoxLoom 控制台") ||
+    !html.includes('src="/assets/console.js"') ||
+    !html.includes('href="/assets/console.css"') ||
+    // Structural markers of the compiled shell (exact bytes from
+    // src/admin/console/client/index.html). The legacy bundle carried the
+    // same asset URLs and no inline script/style, so only these markers
+    // prove a hand-written revert did not slip through.
+    !html.includes('<main id="console-root" aria-busy="true">') ||
+    !/<script src="\/assets\/console\.js" defer><\/script>/.test(html) ||
+    /<script(?![^>]*\bsrc=)/iu.test(html) ||
+    /\sstyle=/iu.test(html) ||
     html.includes(consoleToken)
   ) {
     throw new Error("compiled console HTML gate failed");
+  }
+  // The receipt claims localizedShellAssets, so fetch the assets themselves:
+  // a binary serving 404, empty bodies or wrong content types would ship a
+  // blank console while passing an HTML-only gate.
+  const scriptResponse = await fetch(`${origin}/assets/console.js`);
+  const scriptBody = await scriptResponse.text();
+  const styleResponse = await fetch(`${origin}/assets/console.css`);
+  const styleBody = await styleResponse.text();
+  if (
+    scriptResponse.status !== 200 ||
+    scriptResponse.headers.get("content-type")?.includes("text/javascript") !== true ||
+    scriptBody.trim() === "" ||
+    scriptBody.includes("sourceMappingURL") ||
+    styleResponse.status !== 200 ||
+    styleResponse.headers.get("content-type")?.includes("text/css") !== true ||
+    styleBody.trim() === ""
+  ) {
+    throw new Error("compiled console asset gate failed");
   }
   const authorization = { authorization: `Bearer ${consoleToken}` };
   const overviewResponse = await fetch(`${origin}/api/admin/v1/overview`, {
@@ -399,7 +427,7 @@ try {
   }
   consoleEvidence = {
     htmlLoaded: true,
-    localizedWorkbench: true,
+    localizedShellAssets: true,
     apiAuthenticated: true,
     createdCodingExecutionMode: "foreground",
     updatedCodingExecutionMode: "background",

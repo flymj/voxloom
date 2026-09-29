@@ -38,6 +38,7 @@ async function copyScript(root: string, name: string) {
 
 async function copyCommand(root: string) {
   await copyScript(root, "lib/console-bundle.ts");
+  await cp(join(projectRoot, "src/agent-instructions.ts"), join(root, "src/agent-instructions.ts"));
   await symlink(join(projectRoot, "node_modules"), join(root, "node_modules"));
   // The old binary build must run in RED even before build-console.ts exists.
   if (await Bun.file(commandPath).exists()) await copyScript(root, "build-console.ts");
@@ -73,7 +74,10 @@ function run(cwd: string, args: string[], timeout = 15_000, executable = process
 
 async function changeClient(client: string) {
   const path = join(client, "entry.ts");
-  await writeFile(path, (await readFile(path, "utf8")).replace("控制台模块已就绪", "控制台内容已更新"));
+  const before = await readFile(path, "utf8");
+  const after = before + '\ndocument.documentElement.setAttribute("data-build-check", "changed");\n';
+  expect(after).not.toBe(before);
+  await writeFile(path, after);
 }
 
 afterEach(async () => {
@@ -212,6 +216,25 @@ console.log(JSON.stringify([typeof api.checkConsoleBundle, typeof api.writeConso
     expect(await snapshot(caller.root)).toEqual(callerBefore);
   }, 30_000);
 
+  test("CLI check invalidates generated output when the pure builtin instruction changes", async () => {
+    const { root, generated } = await fixture();
+    await copyCommand(root);
+    const script = join(root, "scripts/build-console.ts");
+    const written = run(root, [script, "--write"]);
+    expect(written.status, written.output).toBe(0);
+    const before = await readFile(generated, "utf8");
+    const purePath = join(root, "src/agent-instructions.ts");
+    const pure = await readFile(purePath, "utf8");
+    await writeFile(purePath, pure.replace("专业助手", "专业助手（更新）"));
+    const stale = await snapshot(root);
+    const checked = run(root, [script, "--check"]);
+    expect(checked.status).not.toBe(0); expect(checked.output).toMatch(/generated.*stale/i);
+    expect(await snapshot(root)).toEqual(stale);
+    expect(run(root, [script, "--write"]).status).toBe(0);
+    expect(await readFile(generated, "utf8")).not.toBe(before);
+    expect(run(root, [script, "--check"]).status).toBe(0);
+  });
+
   test("binary build rejects stale generated before Git provenance or Runtime inspection", async () => {
     const { root, generated } = await fixture();
     await copyCommand(root);
@@ -228,7 +251,13 @@ console.log(JSON.stringify([typeof api.checkConsoleBundle, typeof api.writeConso
   });
 
   test("compiled string exports survive removal of the temporary source tree", async () => {
-    const root = await temporaryRoot();
+    // macOS may stall a newly compiled executable in the system temporary
+    // directory before dyld enters user code. Use an ignored workspace-local
+    // fixture; the copied source is still removed before executing the binary.
+    const fixtures = join(projectRoot, ".qoder");
+    await mkdir(fixtures, { recursive: true });
+    const root = await realpath(await mkdtemp(join(fixtures, "console-embedded-test-")));
+    temporaryRoots.push(root);
     const source = join(root, "source");
     await mkdir(source);
     await cp(join(projectRoot, generatedRelative), join(source, "generated.ts"));

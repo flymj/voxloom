@@ -70,6 +70,16 @@ test("one connection streams two explicitly bound group mentions", async () => {
     [`${conversationSessionScopeId(a.installationId, "user")}`, "Instruction A"],
     [`${conversationSessionScopeId(b.installationId, "user")}`, "Instruction B"],
   ]);
+  for (const [index, installation] of [a, b].entries()) {
+    expect(fixture.runtime.calls[index]).toMatchObject({
+      agentId: installation.agentId,
+      telemetry: { source: "conversation", installationId: installation.installationId },
+      hostGrant: { source: "conversation", installationId: installation.installationId },
+    });
+    expect(fixture.runtime.calls[index]).not.toHaveProperty("telemetry.taskId");
+    expect(fixture.runtime.calls[index]).not.toHaveProperty("telemetry.attemptId");
+  }
+  expect(fixture.runtime.intakeCalls).toHaveLength(0);
   expect(fixture.channel.starts).toHaveLength(2);
   expect(fixture.channel.updates.filter((update) => update.final)).toHaveLength(2);
   expect(fixture.channel.sent).toHaveLength(0);
@@ -90,7 +100,16 @@ test("foreground conversation uses the Agent thinking effort without changing in
   expect(fixture.runtime.calls).toHaveLength(1);
   expect(fixture.runtime.calls[0]?.thinkingEffort).toBe("xhigh");
   expect(fixture.runtime.intakeCalls).toHaveLength(1);
+  expect(fixture.runtime.intakeCalls[0]).toMatchObject({
+    agentId: agent.agentId,
+    installationId: installation.installationId,
+    inboxId: fixture.runtime.calls[0]!.correlationId,
+  });
   expect(fixture.runtime.intakeCalls[0]).not.toHaveProperty("thinkingEffort");
+  expect(fixture.runtime.intakeCalls[0]).not.toHaveProperty("taskId");
+  expect(fixture.runtime.intakeCalls[0]).not.toHaveProperty("attemptId");
+  expect(fixture.runtime.intakeCalls[0]).not.toHaveProperty("hostGrant");
+  expect(fixture.registry.listCodingTaskSchedules()).toHaveLength(0);
 });
 
 test("configuration revision keeps the durable foreground Runtime session", async () => {

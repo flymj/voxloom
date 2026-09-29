@@ -18,7 +18,7 @@ import {
   writeSettings,
   type VoxLoomSettings,
 } from "../config/settings.ts";
-import type { CredentialStore } from "../secrets/credential-store.ts";
+import { redactSensitiveText, type CredentialStore } from "../secrets/credential-store.ts";
 import {
   type Registry,
   RevisionConflictError,
@@ -579,10 +579,24 @@ export class AdminService {
     connectionId: string;
     conversationId: string | null;
     userId: string | null;
+    expectedRevision?: number;
+    expectedSecretGeneration?: number;
   }): Promise<DingTalkSmokeResult | FeishuSmokeResult> {
-    this.channel(input.connectionId);
-    const connection = this.#registry.getConnection(input.connectionId) ??
-      notFound("Channel connection");
+    const { expectedRevision, expectedSecretGeneration } = input;
+    if (expectedRevision !== undefined || expectedSecretGeneration !== undefined) {
+      if (expectedRevision === undefined || expectedSecretGeneration === undefined ||
+          !Number.isInteger(expectedRevision) || expectedRevision < 1 ||
+          !Number.isInteger(expectedSecretGeneration) || expectedSecretGeneration < 1) {
+        throw new Error("smoke test requires expectedRevision and expectedSecretGeneration as positive integers");
+      }
+    }
+    const connection = Object.freeze(this.#registry.getConnection(input.connectionId) ??
+      notFound("Channel connection"));
+    if (connection.provider === "chat") return notFound("Channel connection");
+    if (expectedRevision !== undefined &&
+        (connection.revision !== expectedRevision || connection.secretGeneration !== expectedSecretGeneration)) {
+      throw new AdminRevisionConflictError(connection.revision);
+    }
     if (connection.provider === "workbench") {
       throw new Error(
         "Local workbench does not use a provider smoke test; open the URL printed by voxloom serve",
@@ -611,7 +625,9 @@ export class AdminService {
     } else {
       target = { kind: "direct", userId: userId! };
     }
-    const credential = this.#credentials.getDingTalkSecret(connection.secretRef);
+    // Keep the validated connection and credential snapshot across async token
+    // acquisition and delivery; neither is reloaded after network work starts.
+    const credential = Object.freeze(this.#credentials.getDingTalkSecret(connection.secretRef));
     if (credential.generation !== connection.secretGeneration) {
       throw new Error(
         connection.provider === "feishu"
@@ -620,15 +636,24 @@ export class AdminService {
       );
     }
     if (connection.provider === "feishu") {
-      return await this.#feishuSmoke({
-        connection: {
-          clientId: connection.clientId,
-          streamingCardTemplateId: connection.streamingCardTemplateId,
-          streamingCardContentKey: connection.streamingCardContentKey,
-        },
-        clientSecret: credential.value,
-        target,
-      });
+      try {
+        return await this.#feishuSmoke({
+          connection: {
+            clientId: connection.clientId,
+            streamingCardTemplateId: connection.streamingCardTemplateId,
+            streamingCardContentKey: connection.streamingCardContentKey,
+          },
+          clientSecret: credential.value,
+          target,
+        });
+      } catch (error) {
+        // Retain the captured secret: rotation may have removed it from the
+        // current deny-list. Never expose an injected transport's stack/cause.
+        throw new Error(redactSensitiveText(
+          error instanceof Error ? error.message : String(error),
+          [credential.value, credential.value.trim(), ...this.#credentials.redactionSecrets()],
+        ));
+      }
     }
     return await this.#dingTalkSmoke({
       connection: {
@@ -1745,10 +1770,11 @@ export class AdminService {
   async importProviderModels(
     providerId: string,
     refresh: boolean,
+    decision?: { syncToken: string; deleteModelIds: string[] },
   ): Promise<Record<string, unknown>> {
     return await this.#requireRuntimeConfig()(
       "runtime.config.import_provider_models",
-      { provider_id: providerId, refresh },
+      { provider_id: providerId, refresh, ...(decision === undefined ? {} : { sync_token: decision.syncToken, delete_model_ids: decision.deleteModelIds }) },
     );
   }
 

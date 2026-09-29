@@ -176,7 +176,12 @@ test("dreaming distills active knowledge, advances the cursor, and replays idemp
     requestedCapabilities: ["read"],
     modelId: "fixture:model",
     thinkingEffort: "medium",
+    agentId: agent.agentId,
+    telemetry: { source: "analysis", installationId: installation.installationId },
   });
+  expect(runtime.calls[0]).not.toHaveProperty("hostGrant");
+  expect(runtime.calls[0]).not.toHaveProperty("telemetry.taskId");
+  expect(runtime.calls[0]).not.toHaveProperty("telemetry.attemptId");
   expect(runtime.calls[0]!.instructions).toEqual([
     "你是助手。",
     expect.stringContaining("自省"),

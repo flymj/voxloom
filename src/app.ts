@@ -15,7 +15,8 @@ import { readSettings } from "./config/settings.ts";
 import { Dispatcher } from "./dispatch/dispatcher.ts";
 import { WorkspaceKnowledgeContext } from "./knowledge/context.ts";
 import { KnowLoomBridge } from "./knowledge/knowloom-bridge.ts";
-import { resolveKnowLoomEndpoint } from "./knowledge/endpoint.ts";
+import { resolveKnowLoomEndpoint, resolveKnowLoomScopeConnection } from "./knowledge/endpoint.ts";
+import { startup as startRunKnowledgeScopes, type RunKnowledgeScopeCoordinator } from "./knowledge/run-knowledge-scope.ts";
 import {
   CodingTaskService,
   codingTaskIdForInbox,
@@ -53,6 +54,7 @@ import {
   type WebAccessServerHandle,
 } from "./web/access-server.ts";
 import { Registry } from "./storage/registry.ts";
+import { routineMetadataDiagnostic } from "./telemetry/delivery.ts";
 import { WorkspaceManager } from "./workspaces/workspace-manager.ts";
 import { DynamicKnowledgeService } from "./knowledge/dynamic-service.ts";
 import { CodingFeedbackCommandService } from "./coding/coding-feedback-command-service.ts";
@@ -91,6 +93,7 @@ function createAerieRuntime(
   paths: VoxLoomPaths,
   required: boolean,
   dataIdentity: string,
+  knowledgeScopes: RunKnowledgeScopeCoordinator,
 ): AerieCodingRuntime {
   const binary = resolveAerieBinary(paths, required) ?? paths.aerieBinary;
   mkdirSync(paths.aerieDataDir, { recursive: true, mode: 0o700 });
@@ -101,7 +104,7 @@ function createAerieRuntime(
     lease: new AerieExecutionLease({
       lockFile: join(paths.aerieDataDir, ".voxloom-executor-lease.sqlite"),
     }),
-    knowloomConnection: () => resolveKnowLoomEndpoint(paths),
+    knowledgeScopes,
   });
 }
 
@@ -415,6 +418,7 @@ export class AppHost {
   readonly #maintenanceTimer: ReturnType<typeof setInterval> | null;
   readonly #workspaces: WorkspaceManager;
   readonly #webAccessServer: WebAccessServerHandle | null;
+  readonly #knowledgeScopes: RunKnowledgeScopeCoordinator;
   #closed = false;
 
   private constructor(options: {
@@ -435,6 +439,7 @@ export class AppHost {
     maintenanceTimer?: ReturnType<typeof setInterval> | null;
     workspaces: WorkspaceManager;
     webAccessServer?: WebAccessServerHandle | null;
+    knowledgeScopes: RunKnowledgeScopeCoordinator;
     workbenchOpenUrl?: string | null;
   }) {
     this.#registry = options.registry;
@@ -453,6 +458,7 @@ export class AppHost {
     this.#maintenanceTimer = options.maintenanceTimer ?? null;
     this.#workspaces = options.workspaces;
     this.#webAccessServer = options.webAccessServer ?? null;
+    this.#knowledgeScopes = options.knowledgeScopes;
     this.readiness = options.readiness;
     this.workbenchOpenUrl = options.workbenchOpenUrl ?? null;
   }
@@ -476,6 +482,7 @@ export class AppHost {
     let reconcileTimer: ReturnType<typeof setInterval> | null = null;
     let maintenanceTimer: ReturnType<typeof setInterval> | null = null;
     let webAccessServer: WebAccessServerHandle | null = null;
+    let knowledgeScopes: RunKnowledgeScopeCoordinator | null = null;
     const workspaces = new WorkspaceManager(paths.workspacesDir);
     try {
       const credentials = CredentialStore.open(paths.credentialsFile);
@@ -487,10 +494,17 @@ export class AppHost {
           braveApiKey: readInjectedBraveApiKey(),
         });
       webAccessServer = await startWebAccessServer({ config: webAccessConfig });
+      // Only the account-local proxy is started here, never KnowLoom itself.
+      // Both executors share the same durable grants and listener lifecycle.
+      knowledgeScopes = await startRunKnowledgeScopes({
+        root: paths.root,
+        registry,
+        connection: () => resolveKnowLoomScopeConnection(paths),
+      });
       runtime = await RuntimeHost.start({
         paths,
         sessionStore: registry,
-        knowloomConnection: () => resolveKnowLoomEndpoint(paths),
+        knowledgeScopes,
         knownSecrets,
         webAccess: () => ({
           url: webAccessServer!.url,
@@ -579,6 +593,7 @@ export class AppHost {
             paths,
             aerieRequired,
             aerieReadiness?.dataIdentity || `unused:${paths.aerieDataDir}`,
+            knowledgeScopes,
           )
         : null;
       const aerieIdentity = shouldCreateAerie
@@ -701,6 +716,9 @@ export class AppHost {
         maxAttempts: 5,
         knownSecrets,
       });
+      // Observer diagnostics only: a fixed safe code in the process log, never a path,
+      // message body or credential, and never a reason to skip a send or a retry.
+      const onTelemetryError = routineMetadataDiagnostic(paths.root);
       automationScheduler = new AutomationScheduler({
         registry,
         runtime,
@@ -709,6 +727,8 @@ export class AppHost {
         workerId: `voxloom-automation:${process.pid}`,
         leaseMs: 30_000,
         knownSecrets,
+        runtimeIdentity: () => runtime!.identity().dataIdentity,
+        onTelemetryError,
       });
       announcementScheduler = new AnnouncementScheduler({
         registry,
@@ -719,7 +739,7 @@ export class AppHost {
         maxAttempts: 5,
         knownSecrets,
         robots: new RobotDeliverySink({ registry, credentials }),
-        scheduledTasks: new RoutineEffects({ registry, channels, knownSecrets }),
+        scheduledTasks: new RoutineEffects({ registry, channels, knownSecrets, dataRoot: paths.root, onTelemetryError }),
       });
       dreamScheduler = new DreamScheduler({
         registry,
@@ -773,6 +793,7 @@ export class AppHost {
         maintenanceTimer,
         workspaces,
         webAccessServer,
+        knowledgeScopes,
         workbenchOpenUrl: workbenchAdapter.openUrl(),
       });
     } catch (error) {
@@ -788,7 +809,8 @@ export class AppHost {
       if (announcementScheduler !== null) await announcementScheduler.stop();
       if (dreamScheduler !== null) await dreamScheduler.stop();
       if (channelSupervisor !== null) await channelSupervisor.stop();
-      if (runtime !== null) await runtime.close();
+      try { if (runtime !== null) await runtime.close(); }
+      finally { if (knowledgeScopes !== null) await knowledgeScopes.close(); }
       if (webAccessServer !== null) await webAccessServer.close();
       workspaces.close();
       registry.close();
@@ -812,6 +834,7 @@ export class AppHost {
       () => this.#dreamScheduler.stop(),
       () => this.#supervisor.stop(),
       () => this.#runtime.close(),
+      () => this.#knowledgeScopes.close(),
       async () => {
         if (this.#webAccessServer !== null) await this.#webAccessServer.close();
       },

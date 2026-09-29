@@ -8,6 +8,32 @@ import {
 const CLI_OUTPUT_SCHEMA = "aerie.cli.output.v1";
 const CLI_EVENT_SCHEMA = "aerie.cli.event.v1";
 const MAX_LINE_BYTES = 64 * 1024;
+const MAX_INVENTORY_LINE_BYTES = 256 * 1024;
+
+const serverIdSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/);
+// Repository identities re-enter argv as `--repository <id>` on the credential-
+// bearing `aerie config mcp` control lane, so they must satisfy the same
+// grammar the Runtime store enforces (agent-core mcp-integrations ID_RE):
+// a leading dash would be parsed as a CLI flag, not as a value.
+const repositoryIdSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/);
+const mcpScopeSchema = z.object({
+  schema_version: z.literal("flyclaw.runtime.mcp-scope.v1"),
+  server_ids: z.array(serverIdSchema).max(64).refine(ids => new Set(ids).size === ids.length),
+}).strict();
+const mcpInventorySchema = z.object({
+  schema_version: z.literal("flyclaw.runtime.mcp-inventory.v1"),
+  servers: z.array(z.object({
+    id: serverIdSchema,
+    enabled: z.boolean(),
+    run_scoped: z.boolean(),
+    status: z.enum(["connected", "disabled", "failed", "unknown"]),
+    available: z.boolean(),
+  }).strict().refine(row => !row.available || (row.enabled && row.status === "connected"))).max(1000),
+  complete: z.literal(true),
+  total: z.number().int().min(0).max(1000),
+}).strict().refine(value => value.total === value.servers.length && new Set(value.servers.map(row => row.id)).size === value.total);
+const mcpUpsertSchema = z.object({ id: serverIdSchema, status: z.literal("upserted") }).strict();
+export type AerieMcpScope = z.infer<typeof mcpScopeSchema>;
 
 const recordSchema = z.record(z.unknown());
 const eventEnvelopeSchema = z.object({
@@ -26,6 +52,7 @@ const sessionCreatedDataSchema = z.object({
   source_repository_id: z.string().min(1),
   session: z.object({
     session_id: z.string().min(1),
+    repository_id: repositoryIdSchema,
     approval_mode: z.enum(["request_approval", "full_access", "delegated_approval"]).optional(),
   }).passthrough(),
 }).passthrough();
@@ -33,7 +60,7 @@ const sessionCreatedDataSchema = z.object({
 const sessionListDataSchema = z.object({
   sessions: z.array(z.object({
     session_id: z.string().min(1),
-    repository_id: z.string().min(1),
+    repository_id: repositoryIdSchema,
   }).passthrough()),
 }).passthrough();
 
@@ -43,6 +70,7 @@ const acceptedDataSchema = z.object({
   task_id: z.string().min(1),
   client_request_id: z.string().min(1),
   replaces_run_id: z.string().optional(),
+  mcp_scope: mcpScopeSchema.optional(),
   coding_result: z.unknown(),
 }).strict();
 
@@ -56,6 +84,7 @@ const runResultDataSchema = z.object({
   exit_code: z.number().int(),
   resume_id: z.string().optional(),
   replaces_run_id: z.string().optional(),
+  mcp_scope: mcpScopeSchema.optional(),
 }).passthrough();
 
 const resendResultDataSchema = runResultDataSchema.extend({
@@ -70,6 +99,7 @@ const resumeResultDataSchema = z.object({
     status: z.string().min(1),
     result_message: z.string().optional().default(""),
     result_error: z.string().optional().default(""),
+    mcp_scope: mcpScopeSchema.optional(),
   }).passthrough().nullable().optional(),
   exit_code: z.number().int(),
   resume_id: z.string().optional(),
@@ -112,6 +142,7 @@ export type AerieCliRecord =
   | {
       kind: "session_created";
       sourceRepositoryId: string;
+      repositoryId: string;
       sessionId: string;
       approvalMode: "request_approval" | "full_access" | "delegated_approval" | "";
       data: Record<string, unknown>;
@@ -123,7 +154,10 @@ export type AerieCliRecord =
       taskId: string;
       clientRequestId: string;
       replacesRunId?: string;
+      mcpScope?: AerieMcpScope;
     }
+  | { kind: "mcp_inventory"; inventory: z.infer<typeof mcpInventorySchema> }
+  | { kind: "mcp_upsert"; id: string; status: "upserted" }
   | {
       kind: "session_list";
       sessions: Array<{ sessionId: string; repositoryId: string }>;
@@ -155,6 +189,7 @@ export interface AerieRunTerminal {
   exitCode: number;
   data: Record<string, unknown>;
   replacesRunId?: string;
+  mcpScope?: AerieMcpScope;
   codingResult?: AerieCodingResultV1;
 }
 
@@ -217,16 +252,29 @@ function codingExecutionState(result: AerieCodingResultV1): AerieExecutionState 
 function parseJson(line: string): unknown {
   try {
     return JSON.parse(line);
-  } catch (error) {
-    throw protocolError("line is not valid JSON", error);
+  } catch {
+    throw protocolError("line is not valid JSON");
   }
 }
 
 export function parseAerieJsonLine(line: string): AerieCliRecord {
-  if (Buffer.byteLength(line, "utf8") > MAX_LINE_BYTES) {
-    throw protocolError("line exceeds the 64KiB limit");
+  try {
+    return parseLine(line);
+  } catch (error) {
+    // Validation diagnostics can echo private fields. Never retain their cause.
+    if (error instanceof z.ZodError) throw protocolError("invalid envelope data");
+    throw error;
   }
+}
+
+function parseLine(line: string): AerieCliRecord {
+  const bytes = Buffer.byteLength(line, "utf8");
+  if (bytes > MAX_INVENTORY_LINE_BYTES) throw protocolError("line exceeds the 256KiB limit");
   const parsed = parseJson(line);
+  const isInventory = parsed && typeof parsed === "object" &&
+    (parsed as Record<string, unknown>).schema_version === CLI_OUTPUT_SCHEMA &&
+    (parsed as Record<string, unknown>).type === "config.mcp.inventory";
+  if (bytes > MAX_LINE_BYTES && !isInventory) throw protocolError("line exceeds the 64KiB limit");
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw protocolError("envelope must be an object");
   }
@@ -242,21 +290,31 @@ export function parseAerieJsonLine(line: string): AerieCliRecord {
         taskId: data.task_id,
         clientRequestId: data.client_request_id,
         ...(data.replaces_run_id === undefined ? {} : { replacesRunId: data.replaces_run_id }),
+        ...(data.mcp_scope === undefined ? {} : { mcpScope: data.mcp_scope }),
       };
     }
     if (envelope.type === "run.submitted" || envelope.type === "run.event") {
       return { kind: "event", type: envelope.type, data: envelope.data };
     }
-    throw protocolError(`unsupported event type ${envelope.type}`);
+    throw protocolError("unsupported event type");
   }
-  if (schema !== CLI_OUTPUT_SCHEMA) throw protocolError(`unsupported schema ${schema || "<missing>"}`);
+  if (schema !== CLI_OUTPUT_SCHEMA) throw protocolError("unsupported schema");
   const envelope = outputEnvelopeSchema.parse(parsed);
+  if (envelope.type === "config.mcp.inventory") {
+    if (!envelope.ok) throw protocolError("MCP control operation failed");
+    return { kind: "mcp_inventory", inventory: mcpInventorySchema.parse(envelope.data) };
+  }
+  if (envelope.type === "config.mcp.upsert") {
+    if (!envelope.ok) throw protocolError("MCP control operation failed");
+    return { kind: "mcp_upsert", ...mcpUpsertSchema.parse(envelope.data) };
+  }
   if (envelope.type === "session.created") {
     if (!envelope.ok) throw protocolError("session.created ok flag must be true");
     const data = sessionCreatedDataSchema.parse(envelope.data);
     return {
       kind: "session_created",
       sourceRepositoryId: data.source_repository_id,
+      repositoryId: data.session.repository_id,
       sessionId: data.session.session_id,
       approvalMode: data.session.approval_mode ?? "",
       data: envelope.data,
@@ -280,6 +338,7 @@ export function parseAerieJsonLine(line: string): AerieCliRecord {
       data: envelope.data,
       codingResult,
       ...(data.replaces_run_id === undefined ? {} : { replacesRunId: data.replaces_run_id }),
+      ...(data.mcp_scope === undefined ? {} : { mcpScope: data.mcp_scope }),
     };
   }
   if (envelope.type === "session.list") {
@@ -311,6 +370,7 @@ export function parseAerieJsonLine(line: string): AerieCliRecord {
       data: envelope.data,
       codingResult,
       ...(data.replaces_run_id === undefined ? {} : { replacesRunId: data.replaces_run_id }),
+      ...(data.mcp_scope === undefined ? {} : { mcpScope: data.mcp_scope }),
     };
   }
   if (envelope.type === "resume.result") {
@@ -359,6 +419,7 @@ export function parseAerieJsonLine(line: string): AerieCliRecord {
       exitCode: data.exit_code,
       data: envelope.data,
       ...(codingResult === undefined ? {} : { codingResult }),
+      ...(run?.mcp_scope === undefined ? {} : { mcpScope: run.mcp_scope }),
     };
   }
   if (envelope.type === "cancel.result") {
@@ -406,7 +467,7 @@ export function parseAerieJsonLine(line: string): AerieCliRecord {
       data: envelope.data,
     };
   }
-  throw protocolError(`unsupported output type ${envelope.type}`);
+  throw protocolError("unsupported output type");
 }
 
 export function parseAerieTranscript(stdout: string): AerieCliRecord[] {
@@ -451,6 +512,8 @@ export class AerieTranscriptParser {
     if (
       record.kind === "session_created" ||
       record.kind === "session_list" ||
+      record.kind === "mcp_inventory" ||
+      record.kind === "mcp_upsert" ||
       record.kind === "terminal" ||
       record.kind === "worktree_merged"
     ) {

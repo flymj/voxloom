@@ -8,6 +8,7 @@ import type {
   RuntimeRunResult,
 } from "../runtime/runtime-host.ts";
 import type { Registry } from "../storage/registry.ts";
+import { recordRoutineExecution, reportRoutineMetadataFailure, type DeliveryDiagnostic } from "../telemetry/delivery.ts";
 
 const DEFAULT_POLL_MS = 1_000;
 
@@ -28,6 +29,8 @@ export interface AutomationSchedulerOptions {
   pollMs?: number;
   now?: () => number;
   knownSecrets?: () => readonly string[];
+  runtimeIdentity?: () => string;
+  onTelemetryError?: DeliveryDiagnostic;
 }
 
 export interface AutomationRuntimePort {
@@ -44,6 +47,8 @@ export class AutomationScheduler {
   readonly #pollMs: number;
   readonly #now: () => number;
   readonly #knownSecrets: () => readonly string[];
+  readonly #runtimeIdentity: (() => string) | undefined;
+  readonly #onTelemetryError: DeliveryDiagnostic | undefined;
   #timer: ReturnType<typeof setInterval> | null = null;
   #active: Promise<void> | null = null;
   #stopping = false;
@@ -66,6 +71,8 @@ export class AutomationScheduler {
     this.#pollMs = pollMs;
     this.#now = options.now ?? Date.now;
     this.#knownSecrets = options.knownSecrets ?? (() => []);
+    this.#runtimeIdentity = options.runtimeIdentity;
+    this.#onTelemetryError = options.onTelemetryError;
   }
 
   start(): void {
@@ -210,6 +217,11 @@ export class AutomationScheduler {
         workspaceRoot: allocationPath,
         instructionRevision: agent.revision,
         agentId: agent.agentId,
+        ...(source === null ? {} : { knowledgeInstallationId: source.installationId }),
+        telemetry: {
+          source: "routine",
+          ...(source === null ? {} : { installationId: source.installationId }),
+        },
         skills: agent.skills,
         requestedCapabilities: ["read"],
         instructions: [
@@ -227,6 +239,18 @@ export class AutomationScheduler {
       const latest = this.#registry.getAutomationJob(jobId);
       if (leaseLost || latest?.status !== "running" || latest.leaseOwner !== this.#workerId) return false;
       if (result.status === "completed") {
+        // Observe the actual completed Runtime result before effects can see the job.
+        // A failed observer must not change job state or retry the execution/send.
+        if (this.#runtimeIdentity) {
+          try {
+            recordRoutineExecution(this.#paths.root, {
+              jobId, jobAttempt: job.attemptCount, allocationId, runtimeIdentity: this.#runtimeIdentity(),
+              publicRunId: result.runtimeRunId, correlationId: result.correlationId,
+              agentId: agent.agentId, agentRevision: agent.revision,
+              installationId: source?.installationId ?? null, recordedAt: this.#now(),
+            }, this.#onTelemetryError);
+          } catch { reportRoutineMetadataFailure(this.#onTelemetryError); }
+        }
         this.#registry.completeAutomationJob(
           jobId,
           this.#workerId,

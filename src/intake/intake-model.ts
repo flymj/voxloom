@@ -174,6 +174,9 @@ export interface RuntimeFileAttachment {
 }
 
 export interface UnifiedIntakeInput {
+  agentId?: string;
+  inboxId?: string;
+  installationId?: string;
   correlationId: string;
   sessionScopeId: string;
   workspaceId: string;
