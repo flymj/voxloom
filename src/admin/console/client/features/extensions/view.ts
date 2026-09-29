@@ -6,7 +6,7 @@ import { isConflict, parseAgent, parseAgents, parseCatalog, parseInstalled, pars
 
 type Form = ReturnType<typeof createFeatureForm>;
 export function createExtensionsPage(ctx: FeatureContext): FeaturePage {
-  const node = el("section", "feature-page"), message = status(), selectorHost = el("div"), content = el("div"), editorHost = el("div"), installHost = el("div"), conflictHost = el("div");
+  const node = el("section", "feature-page"), message = status(), selectorHost = el("div"), content = el("div", "object-list"), editorHost = el("div"), installHost = el("div"), conflictHost = el("div");
   node.append(el("h1", "", "扩展与 Agent Skills"), note("管理当前 Agent 的本地 Skills。安装不自动启用，不授予工作区或其他额外权限；启用版本须单独保存。"), note("插件中心与自主成长尚未接入安装服务，本页不提供虚假安装操作。"), message, selectorHost, content, conflictHost, editorHost, installHost);
   let disposed = false, epoch = 0, listEpoch = 0, dataEpoch = 0, selecting = 0, rendered = 0, busy = false;
   let agents: SkillAgent[] = [], selected = "", agent: SkillAgent | null = null, catalog: Catalog | null = null;

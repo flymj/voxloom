@@ -5,7 +5,7 @@ import { bindingBody, parseInstallationMutation, pinVersions, repositories, type
 import { discovery, dreamJournal, type DreamJournal } from "./view.ts";
 
 export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
-  const node = el("section", "page"), list = el("div", "panel"), editor = el("div"), detail = el("div", "panel"), message = status(); node.dataset.feature = "installations";
+  const node = el("section", "page"), list = el("div", "object-list"), editor = el("div"), detail = el("div", "panel"), message = status(); node.dataset.feature = "installations";
   let rows: Installation[] = [], conversations: Conversation[] = [], agents: Agent[] = [], workspaces: Workspace[] = [];
   let form: ReturnType<typeof createFeatureForm> | undefined;
   let disposed = false, busy = false, epoch = 0, readEpoch = 0, navigation = 0, blocked = false, acceptedRead = false;

@@ -81,3 +81,15 @@ fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
   .agents-table th:nth-child(4), .agents-table td:nth-child(4) { display: none; }
   .dialog-actions { padding: 12px; }
 }
+
+/* Stacked record lists (connections, installations, robots, knowledge,
+   workspaces, extensions) read as separated cards with an internal measure:
+   rows keep padding so text never glues to a panel edge, and the column keeps
+   a comfortable width on wide viewports instead of running edge to edge. */
+.object-list { display: flex; flex-direction: column; gap: 12px; max-width: 1240px; margin-top: 16px; }
+.object-list > .panel { padding: 14px 18px 16px; overflow-x: auto; }
+.object-list > .panel > h2, .object-list > .panel > h3 { margin: 0 0 8px; }
+.object-list > .panel > .note { margin: 3px 0; }
+.object-list > .panel > button { margin: 12px 8px 0 0; }
+.object-list > h2 { margin: 12px 2px 0; }
+.object-list > button { align-self: flex-start; }

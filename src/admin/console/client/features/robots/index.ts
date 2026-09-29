@@ -4,7 +4,7 @@ import { createFeatureForm, type FeatureFormDefinition, type FormField, type For
 import { credential, delivery, eligible, impactText, parseBindingMutation, parseRobotMutation, parseRobotRemoval, policy, robotMetadata, type Agent, type Binding, type Robot } from "./model.ts";
 
 export function createRobotsPage(ctx: FeatureContext): FeaturePage {
-  const node = el("section", "page"), list = el("div", "panel"), editor = el("div"), details = el("div", "panel"), message = status(); node.dataset.feature = "robots";
+  const node = el("section", "page"), list = el("div", "object-list"), editor = el("div"), details = el("div", "panel"), message = status(); node.dataset.feature = "robots";
   let robots: Robot[] = [], bindings: Binding[] = [], agents: Agent[] = [], form: ReturnType<typeof createFeatureForm> | undefined;
   let disposed = false, busy = false, epoch = 0, readEpoch = 0, navigation = 0, blocked = false, acceptedRead = false;
   let completion: symbol | null = null, lastSaved: { form: NonNullable<typeof form>; epoch: number } | undefined;
