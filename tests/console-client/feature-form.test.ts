@@ -187,3 +187,102 @@ for (const leaveBehavior of [undefined, "discard_only"] as const) test(`feature 
   expect(await leave).toBe(false); expect(h.byId("settings-form-label").value).toBe("New");
   expect(h.byId("settings-form-apiKey").value).toBe("new-secret"); expect(h.page.isDirty()).toBe(true); expect(h.calls).toHaveLength(0);
 });
+
+// A catalog of dozens of options must not become dozens of stacked fields; the
+// section renderer keeps one shared explanation and one dense row per option.
+async function checksForm() {
+  const definition = { id: "checks-form", title: "知识作用域", fields: [
+    { key: "kb-kb1", label: "CUDA 手册", meta: "kb1", kind: "checkbox", section: "kbs" },
+    { key: "kb-kb2", label: "专利库", meta: "kb2", kind: "checkbox", section: "kbs", tag: "不可查询" },
+    { key: "kb-kb3", label: "周报摘要", meta: "kb3", kind: "checkbox", section: "kbs" },
+  ], sections: { kbs: { title: "知识库", hint: "勾选即写入所选 Agent 的知识作用域。", filterable: true } },
+    initial: { "kb-kb1": true },
+    submit: async (values: unknown, context: any) => context.request("/checks-fixture", { method: "POST", body: values }) };
+  return featureHarness("./ui/feature-form.ts", "createFeatureForm", async () => ({}), false, [definition]);
+}
+type ChecksHarness = Awaited<ReturnType<typeof checksForm>>;
+const cells = (h: ChecksHarness): TestNode[] => h.page.node.querySelectorAll(".check-cell");
+const boxOf = (cell: TestNode): TestNode => cell.querySelectorAll("input")[0]!;
+const selected = (h: ChecksHarness) => cells(h).filter(cell => boxOf(cell).checked).map(cell => boxOf(cell).id);
+const countText = (h: ChecksHarness) => h.page.node.querySelectorAll(".section-count")[0]!.textContent;
+const check = (h: ChecksHarness, key: string, value: boolean) => { const box = h.byId("checks-form-" + key) as TestNode; box.checked = value; box.dispatch("change"); };
+
+test("a check section renders one dense cell per option instead of a stacked field per option", async () => {
+  const h = await checksForm();
+  const list = cells(h);
+  expect(list).toHaveLength(3);
+  // Checkbox, name and identifier share one line; nothing is repeated per option.
+  expect(list[0]!.querySelectorAll("input")).toHaveLength(1);
+  expect(boxOf(list[0]!).checked).toBe(true);
+  expect(list[0]!.textContent).toBe("CUDA 手册kb1");
+  expect(list[1]!.textContent).toBe("专利库kb2不可查询");
+  expect(h.page.node.querySelectorAll(".field")).toHaveLength(0);
+  // Stated once for the group; no option carries its own copy of the explanation.
+  const hints: string[] = h.page.node.querySelectorAll(".hint").map((node: TestNode) => node.textContent);
+  expect(hints.filter(text => text === "勾选即写入所选 Agent 的知识作用域。")).toHaveLength(1);
+  expect(list.flatMap(cell => cell.querySelectorAll(".hint"))).toHaveLength(0);
+  expect(countText(h)).toBe("已选 1 / 3");
+  h.dispose();
+});
+
+test("check section options stay individual values with their own dirty tracking", async () => {
+  const h = await checksForm();
+  expect(h.page.isDirty()).toBe(false);
+  check(h, "kb-kb2", true);
+  expect(h.page.isDirty()).toBe(true);
+  expect(countText(h)).toBe("已选 2 / 3");
+  expect(await h.page.save()).toBe(true);
+  expect(h.calls[0]?.options.body).toEqual({ "kb-kb1": true, "kb-kb2": true, "kb-kb3": false });
+  h.dispose();
+});
+
+test("a section filter narrows the visible options and select-all follows the filter", async () => {
+  const h = await checksForm();
+  h.input("checks-form-kbs-filter", "专利");
+  expect(cells(h).map(cell => cell.hidden)).toEqual([true, false, true]);
+  h.button("全选").click();
+  // Select-all acts on what is visible, so a filtered family can be picked at once.
+  expect(selected(h)).toEqual(["checks-form-kb-kb1", "checks-form-kb-kb2"]);
+  expect(countText(h)).toBe("已选 2 / 3");
+  h.button("清空").click();
+  // Clearing is total: it also drops selections the filter currently hides.
+  expect(selected(h)).toHaveLength(0);
+  expect(h.page.isDirty()).toBe(true);
+  expect(await h.page.save()).toBe(true);
+  expect(h.calls[0]?.options.body).toEqual({ "kb-kb1": false, "kb-kb2": false, "kb-kb3": false });
+  h.dispose();
+});
+
+test("a section filter with no match says so instead of showing an empty grid", async () => {
+  const h = await checksForm();
+  const empty = h.page.node.querySelectorAll(".section-empty")[0]!;
+  expect(empty.hidden).toBe(true);
+  h.input("checks-form-kbs-filter", "zzz");
+  expect(cells(h).every(cell => cell.hidden)).toBe(true);
+  expect(empty.hidden).toBe(false);
+  expect(empty.textContent).toBe("没有匹配项。");
+  expect(countText(h)).toBe("已选 1 / 3");
+  h.input("checks-form-kbs-filter", "");
+  expect(empty.hidden).toBe(true);
+  h.dispose();
+});
+
+test("syncSections refreshes counters after a page reseeds checkboxes directly", async () => {
+  const h = await checksForm();
+  (h.byId("checks-form-kb-kb3") as TestNode).checked = true;
+  expect(countText(h)).toBe("已选 1 / 3");
+  h.page.syncSections();
+  expect(countText(h)).toBe("已选 2 / 3");
+  h.dispose();
+});
+
+test("discarding a draft restores check section options and their counter", async () => {
+  const h = await checksForm();
+  check(h, "kb-kb3", true);
+  const leave = h.page.beforeLeave(); await flush();
+  h.button("放弃并离开").click();
+  expect(await leave).toBe(true);
+  expect((h.byId("checks-form-kb-kb3") as TestNode).checked).toBe(false);
+  expect(countText(h)).toBe("已选 1 / 3");
+  h.dispose();
+});

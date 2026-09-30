@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { featureHarness, flush, deferred } from "./support/feature-harness.ts";
+import { featureHarness, flush, deferred, TestNode } from "./support/feature-harness.ts";
 const modulePath = "./features/installations/index.ts";
 const installation = { installationId: "i1", workspaceId: "workspace-i1", knowloomKb: null, provider: "dingtalk", connectionId: "c1", conversationId: "g1", agentId: "a1", state: "active", enabled: true, revision: 7, agentRevisionPolicy: "follow_latest", pinnedAgentRevision: null, repositoryBindings: [{ bindingId: "repo-binding", ordinal: 0, revision: 1, codingWorkspaceId: "w1", accessMode: "read_only", isDefault: true }], codingWorkspaceId: "w1", dreamTimeOverride: null, replyMode: "mention_only", webAccessEnabled: false };
 function installationResponse(path: string, options: any, current: any = installation) {
@@ -103,6 +103,26 @@ test("binding dialog lists knowloom bases as checkboxes seeded from the chosen a
   expect((h.byId("installation-kb-kb2") as any).checked).toBe(false);
   h.input("installation-agentId", "a2", "change");
   expect((h.byId("installation-kb-kb1") as any).checked).toBe(false);
+  h.dispose();
+});
+
+test("the binding dialog shows knowledge bases as one dense grid with a single explanation", async () => {
+  const h = await setup(); await h.page.refresh();
+  h.button("绑定新会话").click(); await flush();
+  const list = h.page.node.querySelectorAll(".check-cell") as TestNode[];
+  expect(list).toHaveLength(2);
+  // One line per base: checkbox, name, identifier and the queryability tag.
+  expect(list[0]!.textContent).toBe("Onekb1");
+  expect(list[1]!.textContent).toBe("Twokb2不可查询");
+  const hints = (h.page.node.querySelectorAll(".hint") as TestNode[]).map(node => node.textContent);
+  expect(hints.filter(text => text.includes("知识作用域"))).toHaveLength(1);
+  expect(hints).not.toContain("勾选即关联到所选 Agent 的知识作用域。");
+  expect(h.page.node.querySelectorAll(".section-count")[0]!.textContent).toBe("已选 0 / 2");
+  h.input("installation-agentId", "a1", "change");
+  expect(h.page.node.querySelectorAll(".section-count")[0]!.textContent).toBe("已选 1 / 2");
+  h.button("全选").click();
+  expect((h.byId("installation-kb-kb2") as TestNode).checked).toBe(true);
+  expect(h.page.node.querySelectorAll(".section-count")[0]!.textContent).toBe("已选 2 / 2");
   h.dispose();
 });
 

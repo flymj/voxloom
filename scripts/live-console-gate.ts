@@ -111,6 +111,32 @@ async function main() {
     record("rebind form after click", await geometry("#installation-agentId"));
     record("rebind dialog after click", await evaluate(`(() => { const d = document.querySelector("dialog.form-dialog"); return d ? { open: d.open, inViewport: (() => { const r = d.getBoundingClientRect(); return r.top < window.innerHeight && r.bottom > 0; })() } : { exists: false }; })()`));
     record("kb checkboxes in bind dialog", await evaluate(`document.querySelectorAll("dialog.form-dialog input[type=checkbox][id^='installation-kb-']").length`));
+    // A long catalog must stay a scannable block: one line per base, a shared
+    // explanation, a filter and a live count — not one stacked field per base.
+    record("kb multi-select density in bind dialog", await evaluate(`(() => {
+      const dialog = document.querySelector("dialog.form-dialog");
+      const grid = dialog?.querySelector(".check-grid");
+      if (!dialog || !grid) return { grid: false };
+      const cells = [...grid.querySelectorAll(".check-cell")];
+      const picked = cells.find(cell => cell.querySelector("input:checked"));
+      const plain = cells.find(cell => !cell.querySelector("input:checked"));
+      return { grid: true, cells: cells.length,
+        cellHeights: cells.slice(0, 5).map(cell => Math.round(cell.getBoundingClientRect().height)),
+        pickedRowTint: picked ? getComputedStyle(picked).backgroundColor : null,
+        plainRowTint: plain ? getComputedStyle(plain).backgroundColor : null,
+        gridHeight: Math.round(grid.getBoundingClientRect().height),
+        columns: getComputedStyle(grid).gridTemplateColumns.split(" ").filter(Boolean).length,
+        filter: !!dialog.querySelector("input[type=search]"),
+        count: dialog.querySelector(".section-count")?.textContent ?? "",
+        sectionHints: [...dialog.querySelectorAll(".form-section > .hint")].filter(node => !node.hidden).length,
+        dialogHeight: Math.round(dialog.getBoundingClientRect().height) };
+    })()`));
+    // Bring the multi-select into view so the screenshot shows what a human
+    // edits, not just the dialog's first screenful.
+    await evaluate(`(() => { document.querySelector("dialog.form-dialog .check-grid")?.scrollIntoView({ block: "center" }); return true; })()`);
+    await wait(250);
+    const dialogShot = await send("Page.captureScreenshot", { format: "png" });
+    await Bun.write("/tmp/console-bind-dialog.png", Buffer.from(String(dialogShot.data), "base64"));
     await evaluate(`location.hash = "#workspaces"; true`);
     await wait(900);
     record("workspaces page controls", await evaluate(`(() => ({ createForm: !!document.querySelector("#workspace-create-displayName"), toggleButtons: [...document.querySelectorAll("button")].filter(b => /^(启用|停用) /.test(b.textContent.trim())).length }))()`));

@@ -1,11 +1,12 @@
 import type { FeatureContext } from "../features/types.ts";
 import { ApiError } from "../core/errors.ts";
-import { button, el, field, input, select, status } from "./dom.ts";
+import { button, el, field, input, note, select, status } from "./dom.ts";
 
-import type { FormValues, FormField } from "./form-types.ts";
-export type { FormValues, FormField } from "./form-types.ts";
+import type { FormValues, FormField, FormSection } from "./form-types.ts";
+export type { FormValues, FormField, FormSection } from "./form-types.ts";
 export interface FeatureFormDefinition {
   id: string; title: string; fields: FormField[]; initial?: FormValues; saveLabel?: string;
+  sections?: Record<string, FormSection>;
   leaveBehavior?: "save_or_discard" | "discard_only";
   validate?(values: FormValues): string | null;
   submit(values: FormValues, context: FeatureContext): Promise<unknown>;
@@ -21,6 +22,62 @@ export function createFeatureForm(context: FeatureContext, definition: FeatureFo
     const control = controls.get(spec.key)!;
     return [spec.key, spec.kind === "checkbox" ? (control as HTMLInputElement).checked : control.value];
   }));
+  /* A section renders its options as one dense block: a single explanation, one
+     line per option, a filter and a live count. Stacking one labelled field per
+     option would turn a 20-entry catalog into 60 lines of chrome. */
+  interface Section { grid: HTMLElement; count: HTMLElement; empty: HTMLElement; filter: HTMLInputElement | null; keys: string[]; cells: Map<string, HTMLElement> }
+  const sections = new Map<string, Section>();
+  const visibleKeys = (section: Section) => section.keys.filter(key => !section.cells.get(key)!.hidden);
+  function applyFilter(name: string) {
+    const section = sections.get(name);
+    if (!section || !section.filter) return;
+    const query = section.filter.value.trim().toLowerCase();
+    let shown = 0;
+    for (const key of section.keys) {
+      const cell = section.cells.get(key)!;
+      const match = !query || (cell.textContent ?? "").toLowerCase().includes(query);
+      cell.hidden = !match;
+      if (match) shown++;
+    }
+    section.empty.hidden = shown !== 0;
+  }
+  function syncSections() {
+    for (const [name, section] of sections) {
+      const chosen = section.keys.filter(key => (controls.get(key) as HTMLInputElement).checked).length;
+      section.count.textContent = `已选 ${chosen} / ${section.keys.length}`;
+      applyFilter(name);
+    }
+  }
+  // Select-all follows the filter so a matching family can be picked in one
+  // click; clearing is total, so a filtered view can never hide a selection.
+  function setAll(name: string, value: boolean) {
+    const section = sections.get(name);
+    if (!section || disposed || busy || !context.isCurrent()) return;
+    for (const key of value ? visibleKeys(section) : section.keys) (controls.get(key) as HTMLInputElement).checked = value;
+    revision++; message.textContent = ""; syncSections();
+  }
+  function openSection(name: string): Section | null {
+    const spec = definition.sections?.[name];
+    if (!spec) return null;
+    const existing = sections.get(name);
+    if (existing) return existing;
+    const block = el("div", "form-section"); block.dataset.section = name;
+    const head = el("div", "section-heading"); head.append(el("h3", "", spec.title));
+    const tools = el("div", "section-tools");
+    const count = el("span", "section-count"); count.setAttribute("role", "status"); count.setAttribute("aria-live", "polite");
+    const filter = spec.filterable ? input(definition.id + "-" + name + "-filter", "", "search") : null;
+    if (filter) { filter.placeholder = "筛选" + spec.title; filter.setAttribute("aria-label", "筛选" + spec.title); tools.append(filter); }
+    tools.append(count, button("全选", () => setAll(name, true), "button small"), button("清空", () => setAll(name, false), "button small"));
+    head.append(tools); block.append(head);
+    if (spec.hint) block.append(note(spec.hint));
+    const empty = note("没有匹配项。", "hint section-empty"); empty.hidden = true;
+    const grid = el("div", "check-grid");
+    block.append(empty, grid); fields.append(block);
+    const section: Section = { grid, count, empty, filter, keys: [], cells: new Map() };
+    sections.set(name, section);
+    if (filter) filter.addEventListener("input", () => { if (!disposed) applyFilter(name); });
+    return section;
+  }
   for (const spec of definition.fields) {
     const id = definition.id + "-" + spec.key;
     const initial = spec.kind === "password" ? "" : String(definition.initial?.[spec.key] ?? "");
@@ -31,10 +88,22 @@ export function createFeatureForm(context: FeatureContext, definition: FeatureFo
     if (spec.min !== undefined) control.setAttribute("min", spec.min);
     if (spec.max !== undefined) control.setAttribute("max", spec.max);
     if (spec.step !== undefined) control.setAttribute("step", spec.step);
-    const changed = () => { if (disposed || busy || !context.isCurrent()) return; revision++; message.textContent = ""; };
+    const changed = () => { if (disposed || busy || !context.isCurrent()) return; revision++; message.textContent = ""; if (spec.section) syncSections(); };
     control.addEventListener(spec.kind === "checkbox" || spec.kind === "select" ? "change" : "input", changed);
-    controls.set(spec.key, control); fields.append(field(spec.label, control, spec.hint ?? ""));
+    controls.set(spec.key, control);
+    const section = spec.section ? openSection(spec.section) : null;
+    if (!section) { fields.append(field(spec.label, control, spec.hint ?? "")); continue; }
+    // The label wraps its checkbox, so the whole dense line stays clickable.
+    // Names and identifiers ellipsize at narrow widths; the title keeps the
+    // full value one hover away.
+    const cell = el("label", "check-cell");
+    const name = el("span", "check-name", spec.label); name.title = spec.label;
+    cell.append(control, name);
+    if (spec.meta) { const meta = el("span", "check-meta", spec.meta); meta.title = spec.meta; cell.append(meta); }
+    if (spec.tag) cell.append(el("span", "tag", spec.tag));
+    section.keys.push(spec.key); section.cells.set(spec.key, cell); section.grid.append(cell);
   }
+  syncSections();
   let clean = JSON.stringify(values());
   const current = () => !disposed && context.isCurrent();
   const isDirty = () => !disposed && JSON.stringify(values()) !== clean;
@@ -84,7 +153,9 @@ export function createFeatureForm(context: FeatureContext, definition: FeatureFo
     node.scrollIntoView?.({ block: "start", behavior: reduce ? "auto" : "smooth" });
   });
   return {
-    node, isDirty, isBusy: () => busy, save,
+    // Pages that reseed section options programmatically (for example when the
+    // chosen Agent changes) must call syncSections so counts stay truthful.
+    node, isDirty, isBusy: () => busy, save, syncSections,
     async beforeLeave(): Promise<boolean> {
       if (!current()) return true;
       if (busy) return false;
@@ -100,7 +171,7 @@ export function createFeatureForm(context: FeatureContext, definition: FeatureFo
           if (spec.kind === "checkbox") (control as HTMLInputElement).checked = baseline[spec.key] === true;
           else control.value = String(baseline[spec.key] ?? "");
         }
-        clearSecrets(); revision++; return true;
+        clearSecrets(); revision++; syncSections(); return true;
       }
       return !discardOnly && decision === "save" ? save() : false;
     },
