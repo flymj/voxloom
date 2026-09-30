@@ -61,6 +61,15 @@ fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
 .agents-table th:nth-child(3) { width: 25%; }
 .agents-table th:nth-child(4) { width: 10%; }
 .agents-table th:nth-child(5) { width: 14%; }
+/* Dense catalog rows: exactly one line per record. The shared fixed layout
+   plus overflow-wrap anywhere wrapped long ids into three-line rows; let the
+   columns size themselves and ellipsize instead, keeping the full value in
+   the cell title. */
+.agents-table.dense { table-layout: auto; }
+.agents-table.dense th { width: auto; }
+.agents-table.dense td { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 300px; overflow-wrap: normal; }
+.agents-table.dense td { padding: 6px 10px; }
+.agents-table.dense .button { padding: 4px 9px; font-size: 10px; }
 .agents-table tr.selected { background: var(--tint); }
 .agents-table tr.selected td:first-child { box-shadow: inset 3px 0 var(--accent); }
 .agents-table tbody tr:hover { background: #f5f8fa; }
