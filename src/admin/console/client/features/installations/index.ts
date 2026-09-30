@@ -5,9 +5,10 @@ import { bindingBody, parseInstallationMutation, pinVersions, repositories, type
 import { discovery, dreamJournal, type DreamJournal } from "./view.ts";
 
 export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
-  const node = el("section", "page"), header = el("header", "page-head"), headActions = el("div", "buttons"), list = el("div", "object-list"), editor = el("div"), detail = el("div", "panel"), message = status(); node.dataset.feature = "installations"; node.dataset.design = "v2"; detail.hidden = true;
+  const node = el("section", "page"), header = el("header", "page-head"), headActions = el("div", "buttons"), list = el("div", "object-list"), detail = el("div", "panel"), message = status(); node.dataset.feature = "installations"; node.dataset.design = "v2"; detail.hidden = true;
   let rows: Installation[] = [], conversations: Conversation[] = [], agents: Agent[] = [], workspaces: Workspace[] = [];
   let form: ReturnType<typeof createFeatureForm> | undefined;
+  let dialog: HTMLDialogElement | null = null, dialogMessage: ReturnType<typeof status> | null = null, dialogReload: HTMLButtonElement | null = null, dialogAccept: HTMLButtonElement | null = null;
   let disposed = false, busy = false, epoch = 0, readEpoch = 0, navigation = 0, blocked = false, acceptedRead = false;
   let completion: symbol | null = null, lastSaved: { form: NonNullable<typeof form>; epoch: number } | undefined;
   const current = () => !disposed && ctx.isCurrent();
@@ -15,7 +16,20 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
   const isBusy = () => busy || completion !== null || !!form?.isBusy();
   const isDirty = () => blocked || !!form?.isDirty();
   function guard(e: number) { ctx.guard(); if (!current() || e !== epoch) throw new Error("Stale page"); }
-  function close() { epoch++; form?.dispose(); form = undefined; lastSaved = undefined; editor.replaceChildren(); }
+  function syncDialogControls() {
+    if (dialogReload) dialogReload.disabled = isBusy();
+    if (dialogAccept) dialogAccept.disabled = !blocked || !acceptedRead || isBusy();
+  }
+  function closeDialog() {
+    if (!dialog) return;
+    const own = dialog; dialog = null; dialogMessage = null; dialogReload = null; dialogAccept = null;
+    own.close?.(); own.remove();
+  }
+  async function attemptClose() {
+    if (!form) { closeDialog(); return; }
+    if (await form.beforeLeave()) close();
+  }
+  function close() { epoch++; form?.dispose(); form = undefined; lastSaved = undefined; closeDialog(); }
   /** A fenced write may already have completed server-side. Leaving must stay
    * possible, but only as an explicit choice that neither retries nor accepts. */
   async function leaveWithBlocked(): Promise<boolean> {
@@ -43,7 +57,7 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
   function control(label: string, action: () => void, mutate = true, className = "button") {
     const b = button(label, () => { if (!current() || !b.isConnected || isBusy() || (mutate && (!writable() || blocked))) return; action(); }, className); b.disabled = mutate && (!writable() || blocked); return b;
   }
-  function fail() { readEpoch++; blocked = true; acceptedRead = false; message.textContent = "操作未完成（登录或修订可能已变化）；没有自动重发。保留草稿，请重新读取并接受最新状态。"; }
+  function fail() { readEpoch++; blocked = true; acceptedRead = false; const text = "操作未完成（登录或修订可能已变化）；没有自动重发。保留草稿，请重新读取并接受最新状态。"; message.textContent = text; if (dialogMessage) dialogMessage.textContent = text; syncDialogControls(); }
   async function write(path: string, body: unknown, e: number, parse: (value: unknown) => unknown) {
     guard(e); if (!writable() || blocked) throw new Error("Readonly");
     try { const value = await ctx.request(path, { method: "POST", body }); guard(e); return parse(value); }
@@ -54,7 +68,7 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
     try {
       ctx.guard(); const data = await Promise.all([ctx.request("/installations"), ctx.request("/conversations/discovered"), ctx.request("/agents"), ctx.request("/coding-workspaces")]);
       if (!current() || r !== readEpoch) return; ctx.guard(); rows = (data[0] as Installation[]).filter(i => i.provider !== "chat"); conversations = (data[1] as Conversation[]).filter(c => c.provider !== "chat"); agents = data[2] as Agent[]; workspaces = data[3] as Workspace[];
-      if (blocked) acceptedRead = true; render(); return true;
+      if (blocked) acceptedRead = true; render(); syncDialogControls(); return true;
     } catch { if (current() && r === readEpoch) message.textContent = "读取失败；请重新读取。"; }
   }
   async function refresh() {
@@ -99,7 +113,21 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
       },
       onSaved: () => complete(own, e),
     }); form = own;
-    editor.append(note("每个会话独立保存历史、知识与任务。仓库权限默认不授权；仅显式选择后生效。"), form.node);
+    // A modal dialog keeps the binding editor where the user's eyes already
+    // are; an inline editor mounted after a long discovery list opens below
+    // the fold and reads as a dead button.
+    dialog = el("dialog", "form-dialog");
+    const bar = el("div", "dialog-bar");
+    dialogMessage = status();
+    dialogReload = button("重新读取", () => { void refresh(); });
+    dialogAccept = button("接受最新状态", () => { void acceptLatest(); });
+    bar.append(dialogMessage, dialogReload, dialogAccept, button("关闭", () => { void attemptClose(); }));
+    dialog.append(bar, note("每个会话独立保存历史、知识与任务。仓库权限默认不授权；仅显式选择后生效。"), form.node);
+    // Esc must not discard a draft or abandon an in-flight write silently.
+    dialog.addEventListener("cancel", (event) => { event.preventDefault(); void attemptClose(); });
+    node.append(dialog);
+    dialog.showModal();
+    syncDialogControls();
     const get = (key: string) => form!.node.querySelector('[name="' + key + '"]') as HTMLSelectElement;
     const clearRepositories = () => { for (const w of spaces) if (w.enabled) get("repository-" + w.codingWorkspaceId).value = "off"; get("defaultRepositoryId").value = ""; };
     const updatePin = () => {
@@ -154,11 +182,12 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
     list.append(discovery(conversations, rows, conversation => { void edit(undefined, conversation); }));
   }
   const reload = button("重新读取", () => { void refresh(); });
-  const accept = button("接受最新状态", () => { void (async () => {
+  async function acceptLatest() {
     if (!current() || isBusy() || !blocked || !acceptedRead) return; const e = epoch;
     const answer = await ctx.dialogs.ask("接受最新状态", "放弃当前草稿并使用刚读取的修订；不会自动重发。", [["no", "继续编辑"], ["yes", "放弃草稿并接受"]], "no");
     if (!current() || e !== epoch || answer !== "yes") return; close(); blocked = false; acceptedRead = false; message.textContent = "已接受最新状态。"; render();
-  })(); });
+  }
+  const accept = button("接受最新状态", () => { void acceptLatest(); });
   const titleWrap = el("div"), titleLine = el("div", "title-line");
   titleLine.append(el("h1", "", "会话绑定"));
   titleWrap.append(titleLine, note("每个会话独立保存历史、知识与任务；仓库权限默认不授权，仅显式选择后生效。"));
@@ -166,6 +195,6 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
   // and accept controls reachable; render() re-creates them with fresh state.
   renderHeadActions();
   header.append(titleWrap, headActions);
-  node.append(header, message, list, editor, detail);
-  return { node, isDirty, isBusy, beforeLeave, refresh, dispose() { disposed = true; busy = false; epoch++; readEpoch++; navigation++; completion = null; lastSaved = undefined; form?.dispose(); form = undefined; rows = []; conversations = []; agents = []; workspaces = []; list.replaceChildren(); detail.replaceChildren(); message.textContent = ""; } };
+  node.append(header, message, list, detail);
+  return { node, isDirty, isBusy, beforeLeave, refresh, dispose() { disposed = true; busy = false; epoch++; readEpoch++; navigation++; completion = null; lastSaved = undefined; form?.dispose(); form = undefined; closeDialog(); rows = []; conversations = []; agents = []; workspaces = []; list.replaceChildren(); detail.replaceChildren(); message.textContent = ""; } };
 }
