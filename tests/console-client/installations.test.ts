@@ -109,7 +109,8 @@ test("binding dialog lists knowloom bases as checkboxes seeded from the chosen a
 test("the binding dialog shows knowledge bases as one dense grid with a single explanation", async () => {
   const h = await setup(); await h.page.refresh();
   h.button("绑定新会话").click(); await flush();
-  const list = h.page.node.querySelectorAll(".check-cell") as TestNode[];
+  const section = (name: string): TestNode => h.page.node.querySelectorAll(".form-section").find((node: TestNode) => node.getAttribute("data-section") === name)!;
+  const list = section("kbs").querySelectorAll(".check-cell") as TestNode[];
   expect(list).toHaveLength(2);
   // One line per base: checkbox, name, identifier and the queryability tag.
   expect(list[0]!.textContent).toBe("Onekb1");
@@ -117,12 +118,32 @@ test("the binding dialog shows knowledge bases as one dense grid with a single e
   const hints = (h.page.node.querySelectorAll(".hint") as TestNode[]).map(node => node.textContent);
   expect(hints.filter(text => text.includes("知识作用域"))).toHaveLength(1);
   expect(hints).not.toContain("勾选即关联到所选 Agent 的知识作用域。");
-  expect(h.page.node.querySelectorAll(".section-count")[0]!.textContent).toBe("已选 0 / 2");
+  expect(section("kbs").querySelectorAll(".section-count")[0]!.textContent).toBe("已选 0 / 2");
   h.input("installation-agentId", "a1", "change");
-  expect(h.page.node.querySelectorAll(".section-count")[0]!.textContent).toBe("已选 1 / 2");
+  expect(section("kbs").querySelectorAll(".section-count")[0]!.textContent).toBe("已选 1 / 2");
   h.button("全选").click();
   expect((h.byId("installation-kb-kb2") as TestNode).checked).toBe(true);
-  expect(h.page.node.querySelectorAll(".section-count")[0]!.textContent).toBe("已选 2 / 2");
+  expect(section("kbs").querySelectorAll(".section-count")[0]!.textContent).toBe("已选 2 / 2");
+  h.dispose();
+});
+
+test("repository grants share the dense section layout and count granted repositories", async () => {
+  const h = await setup(); await h.page.refresh();
+  h.button("绑定新会话").click(); await flush();
+  const repos = h.page.node.querySelectorAll(".form-section").find((node: TestNode) => node.getAttribute("data-section") === "repos")!;
+  const list = repos.querySelectorAll(".check-cell") as TestNode[];
+  // Each repository is one line with its own grant control, so several can be
+  // granted at once without the dialog growing a stacked field per repository.
+  expect(list).toHaveLength(2);
+  expect(list[0]!.querySelectorAll(".check-name")[0]!.textContent).toBe("Workspace 1");
+  // A fresh binding grants nothing; each repository is then granted on its own
+  // line, so several can be picked without the dialog growing per repository.
+  expect((list[0]!.querySelectorAll("select")[0] as TestNode).value).toBe("off");
+  expect((list[1]!.querySelectorAll("select")[0] as TestNode).value).toBe("off");
+  expect(repos.querySelectorAll(".section-count")[0]!.textContent).toBe("已授权 0 / 2");
+  h.input("installation-repository-w1", "read_only", "change");
+  h.input("installation-repository-w2", "controlled_write", "change");
+  expect(repos.querySelectorAll(".section-count")[0]!.textContent).toBe("已授权 2 / 2");
   h.dispose();
 });
 

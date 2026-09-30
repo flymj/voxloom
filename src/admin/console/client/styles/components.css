@@ -41,11 +41,14 @@ fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
 .form-section > .hint { margin: 6px 0 0; font-size: 10px; line-height: 1.7; }
 .form-section .section-empty { margin-top: 9px; }
 .check-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(214px, 1fr)); gap: 1px 6px; margin-top: 9px; padding: 5px; max-height: 244px; overflow: auto; border: 1px solid var(--line); border-radius: 5px; background: var(--surface); }
-.check-cell { display: flex; align-items: center; gap: 7px; min-width: 0; padding: 3px 5px; border-radius: 4px; font-size: 11px; cursor: pointer; }
+.check-cell { display: flex; align-items: center; gap: 7px; min-width: 0; padding: 3px 5px; border-radius: 4px; font-size: 11px; cursor: default; }
+label.check-cell, .check-cell label.check-name { cursor: pointer; }
 .check-cell:hover { background: var(--tint); }
 /* A picked row reads at a glance across the whole grid, not just by its box. */
 .check-cell:has(input:checked) { background: var(--tint); }
 .check-cell input[type=checkbox] { margin: 0; flex-shrink: 0; accent-color: var(--accent); }
+.check-cell select { flex: 0 0 auto; min-height: 25px; max-width: 112px; padding: 2px 6px; border: 1px solid var(--line); border-radius: 4px; background: var(--surface); font-size: 10px; }
+.check-grid.wide { grid-template-columns: repeat(auto-fill, minmax(268px, 1fr)); }
 .check-cell .check-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 550; }
 .check-cell .check-meta { flex: 0 1 auto; min-width: 0; max-width: 92px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 9px var(--mono); color: var(--muted); }
 .check-cell .tag { flex-shrink: 0; }

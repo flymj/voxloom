@@ -100,7 +100,7 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
       { key: "agentRevisionPolicy", label: "Agent 修订策略", kind: "select", options: [["follow_latest", "跟随最新"], ["pinned", "固定修订"]] },
       { key: "pinnedAgentRevision", label: "固定版本", kind: "select", options: pins, hint: "仅固定修订时生效；保留原版本，升级须显式选择当前修订。" },
       ...kbs.map(kb => ({ key: "kb-" + kb.kbId, label: kb.name, meta: kb.kbId, kind: "checkbox" as const, section: "kbs", ...(kb.queryable ? {} : { tag: "不可查询" }) })),
-      ...spaces.map(w => ({ key: "repository-" + w.codingWorkspaceId, label: w.enabled ? w.displayName : `${w.displayName} · 原授权不可用 · ${prior.find(p => p.codingWorkspaceId === w.codingWorkspaceId)?.accessMode ?? ""}`, kind: "select" as const, options: (w.enabled ? [["off", "不授权"], ["read_only", "只读"], ["controlled_write", "受控写入"]] : [["unavailable", "待处理：必须显式收回原授权"], ["off", "收回不可用仓库授权"]]) as Array<[string, string]> })),
+      ...spaces.map(w => { const priorMode = prior.find(p => p.codingWorkspaceId === w.codingWorkspaceId)?.accessMode; return { key: "repository-" + w.codingWorkspaceId, label: w.displayName, kind: "select" as const, section: "repos", selectedValues: ["read_only", "controlled_write"], ...(w.enabled ? {} : { tag: "原授权不可用" + (priorMode ? " · " + priorMode : "") }), options: (w.enabled ? [["off", "不授权"], ["read_only", "只读"], ["controlled_write", "受控写入"]] : [["unavailable", "待处理：须收回"], ["off", "收回授权"]]) as Array<[string, string]> }; }),
       { key: "defaultRepositoryId", label: "默认仓库", kind: "select", options: [["", "单仓库自动默认；多仓库请显式选择"], ...spaces.map(w => [w.codingWorkspaceId, w.displayName] as [string, string])] },
       { key: "dreamTimeOverride", label: "梦境时刻覆盖", hint: "留空继承；none 关闭；HH:mm 覆盖。回复模式和网页访问另行设置。" },
     ];
@@ -114,7 +114,10 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
       try { bindingBody(v, spaces, agents, item); return null; } catch (error) { return (error as Error).message; }
     };
     const own = createFeatureForm({ ...ctx, isCurrent: () => current() && writable(), guard: () => guard(e) }, { id: "installation", title: item ? "更换绑定" : "绑定新会话", fields, initial, saveLabel: "保存绑定", validate,
-      sections: kbs.length ? { kbs: { title: "知识库", hint: "勾选即写入所选 Agent 的知识作用域；对该 Agent 绑定的每个会话都生效。", filterable: true } } : {},
+      sections: {
+        ...(kbs.length ? { kbs: { title: "知识库", hint: "勾选即写入所选 Agent 的知识作用域；对该 Agent 绑定的每个会话都生效。", filterable: true } } : {}),
+        ...(spaces.length ? { repos: { title: "代码仓库", hint: "每个仓库独立授权，可同时授予多个；未选择的仓库不获得任何访问。", countLabel: "已授权", wide: true } } : {}),
+      },
       submit: async v => {
         const body = bindingBody(v, spaces, agents, item), { expectedRevision: _revision, ...fields } = body;
         // Knowledge association lives on the Agent, so a changed selection is a
@@ -153,7 +156,7 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
     dialog.showModal();
     syncDialogControls();
     const get = (key: string) => form!.node.querySelector('[name="' + key + '"]') as HTMLSelectElement;
-    const clearRepositories = () => { for (const w of spaces) if (w.enabled) get("repository-" + w.codingWorkspaceId).value = "off"; get("defaultRepositoryId").value = ""; };
+    const clearRepositories = () => { for (const w of spaces) if (w.enabled) get("repository-" + w.codingWorkspaceId).value = "off"; get("defaultRepositoryId").value = ""; own.syncSections(); };
     const updatePin = () => {
       const control = get("pinnedAgentRevision"), choices = pinChoices(get("agentId").value); control.replaceChildren();
       for (const [value, label] of choices) { const option = el("option", "", label); option.value = value; control.append(option); } control.value = choices[0]?.[0] ?? "";
