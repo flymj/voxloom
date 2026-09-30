@@ -84,14 +84,15 @@ export function createKnowledgePage(ctx: FeatureContext): FeaturePage {
     const token = catalogEpoch;
     // One dense row per knowledge base: a stacked card per KB spent a screen
     // each and buried the only action in the card.
-    const table = el("table", "agents-table fluid"), head = el("tr");
+    const table = el("table", "agents-table fluid dense"), head = el("tr");
     for (const label of ["名称", "KB ID", "状态", "文档", "配方", "可查询", "操作"]) head.append(el("th", "", label));
     const thead = el("thead"); thead.append(head); const body = el("tbody");
     for (const kb of kbs) {
       const row = el("tr");
       const name = el("td", "", safeText(kb.name)); name.title = safeText(kb.path);
+      const id = el("td", "", safeText(kb.kbId)); id.title = safeText(kb.kbId);
       const action = el("td", ""); action.append(button("发布版本", () => { if (current() && token === catalogEpoch) void loadReleases(kb); }));
-      row.append(name, el("td", "", safeText(kb.kbId)), el("td", "", safeText(kb.state)), el("td", "", String(kb.docs)), el("td", "", safeText(kb.recipe || "默认")), el("td", "", kb.queryable ? "可查询" : "当前不可查询"), action);
+      row.append(name, id, el("td", "", safeText(kb.state)), el("td", "", String(kb.docs)), el("td", "", safeText(kb.recipe || "默认")), el("td", "", kb.queryable ? "可查询" : "当前不可查询"), action);
       body.append(row);
     }
     table.append(thead, body); directory.append(tableScroll(table));
