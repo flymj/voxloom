@@ -272,6 +272,33 @@ test("the runtime pin is resolved from the declared dependency, not the installe
   expect(script).toContain('rev-parse --show-toplevel');
 });
 
+test("the remote Aerie build runs on the Bun version Aerie declares, not VoxLoom's pin", () => {
+  // aerie/cli/package.json declares packageManager bun@1.4.2 and its unified
+  // build throws "Unified builds require Bun 1.4.2" unless the compiling process
+  // matches, so compiling Aerie with VoxLoom's BUN_VERSION produces no candidate
+  // at all. Read the requirement from the pulled manifest rather than
+  // duplicating a number that Aerie can bump at any time.
+  const pull = script.indexOf('git -C "\\$source_dir" pull --ff-only');
+  const resolveAerieBun = script.indexOf("aerie_bun_version=");
+  const aerieBuild = script.indexOf('run install-local.ts --bin "${REMOTE_AERIE_BIN}.next"');
+  expect(pull).toBeGreaterThan(-1);
+  expect(resolveAerieBun).toBeGreaterThan(pull);
+  expect(aerieBuild).toBeGreaterThan(resolveAerieBun);
+  expect(script).toContain("bunx bun@\\$aerie_bun_version run install-local.ts");
+  expect(script).toContain('packageManager');
+  // Aerie's own fallback when the manifest declares nothing.
+  expect(script).toContain('or "bun@1.3.14"');
+  // An unresolvable requirement must stop the deploy, not silently build with
+  // whatever bunx defaults to.
+  expect(script).toContain("cannot resolve the Aerie build Bun version");
+  // VoxLoom's own candidate stays on the toolchain step 1 verified with, and so
+  // do the dependency installs (Aerie's staged install deliberately uses 1.3.14
+  // because Bun 1.4.2's installer rejects its nested file: links).
+  expect(script).toContain("bunx bun@${BUN_VERSION} run typecheck");
+  expect(script).toContain("bunx bun@${BUN_VERSION} run compile");
+  expect(script.match(/bunx bun@\$\{BUN_VERSION\} install --frozen-lockfile/g)).toHaveLength(3);
+});
+
 test("the remote side rebuilds nothing but the pinned revisions and the gates compare against them", () => {
   // The stubbed target cannot execute the remote scripts, so the post-pull
   // fence and the pinned expectations are asserted structurally.
