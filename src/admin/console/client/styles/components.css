@@ -202,6 +202,13 @@ dialog::backdrop { background: #152b3e42; }
 .dialog-content { padding: 23px; }
 .dialog-content h2 { font-size: 17px; margin: 0 0 10px; }
 .dialog-content p { line-height: 1.8; }
+/* Modal binding editor: the dialog is the surface, the form panel loses its
+   own border, and a long form scrolls inside the dialog instead of the page. */
+.form-dialog { border: 0; padding: 0; width: min(880px, calc(100% - 28px)); max-height: calc(100dvh - 40px); background: var(--surface); border-radius: 10px; }
+.form-dialog .dialog-bar { display: flex; align-items: center; gap: 8px; padding: 12px 18px; border-bottom: 1px solid var(--line); }
+.form-dialog .dialog-bar .status { flex: 1; min-width: 0; }
+.form-dialog > .hint { padding: 12px 18px 0; }
+.form-dialog .form-panel { border: 0; border-radius: 0; max-height: calc(100dvh - 118px); overflow: auto; }
 .dialog-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 9px; padding: 12px 20px; background: #fafcfd; border-top: 1px solid var(--line); }
 .toast { position: fixed; left: 50%; bottom: 23px; z-index: 100; transform: translateX(-50%); max-width: calc(100% - 26px); padding: 11px 16px; border-radius: 6px; background: var(--ink); color: white; font-size: 12px; box-shadow: 0 5px 20px #22314020; }
 

@@ -97,14 +97,19 @@ async function main() {
     record("head 绑定新会话 button", head);
     await evaluate(`(() => { [...document.querySelectorAll("[data-feature=installations] button")].find(b => b.textContent.trim() === "绑定新会话")?.click(); return true; })()`);
     await wait(700);
+    record("binding dialog after click", await evaluate(`(() => {
+      const d = document.querySelector("dialog.form-dialog");
+      if (!d) return { exists: false };
+      const r = d.getBoundingClientRect();
+      return { exists: true, open: d.open, top: Math.round(r.top), height: Math.round(r.height),
+        inViewport: r.top < window.innerHeight && r.bottom > 0 && r.height > 0 };
+    })()`));
     const form = await geometry("#installation-connectionId");
     record("new-binding form after click", form);
-    const editor = await geometry("[data-feature=installations] > div:nth-last-child(2)");
-    record("editor container", editor);
     await evaluate(`(() => { [...document.querySelectorAll("[data-feature=installations] button")].find(b => b.textContent.trim() === "更换绑定")?.click(); return true; })()`);
     await wait(700);
     record("rebind form after click", await geometry("#installation-agentId"));
-    record("editor container after rebind", await geometry("[data-feature=installations] > div:nth-last-child(2)"));
+    record("rebind dialog after click", await evaluate(`(() => { const d = document.querySelector("dialog.form-dialog"); return d ? { open: d.open, inViewport: (() => { const r = d.getBoundingClientRect(); return r.top < window.innerHeight && r.bottom > 0; })() } : { exists: false }; })()`));
 
     await evaluate(`location.hash = "#library"; true`);
     await until("library page", `document.querySelector("[data-feature=library]") !== null`);

@@ -57,9 +57,27 @@ for (const state of ["disabled", "missing"]) test(state + " existing grant must 
 test("opening a binding form reveals it so a long discovery list cannot hide it", async () => {
   const h = await setup(); await h.page.refresh();
   h.button("绑定新会话").click(); await flush();
-  const calls = (h.byId("installation") as any).scrollIntoViewCalls;
-  expect(calls).toHaveLength(1);
-  expect(calls[0]?.connected).toBe(true);
+  const dialog: any = h.byId("installation").closest("dialog");
+  // A modal dialog is the reveal: it cannot land below the fold the way an
+  // inline editor after a long list did.
+  expect(dialog).not.toBeNull();
+  expect(dialog.tagName).toBe("DIALOG");
+  expect(dialog.open).toBe(true);
+  h.dispose();
+});
+
+test("escape on a dirty binding dialog asks before discarding and keeps the draft", async () => {
+  const h = await setup(); await h.page.refresh();
+  h.button("绑定新会话").click(); await flush();
+  h.input("installation-dreamTimeOverride", "09:00");
+  const dialog: any = h.byId("installation").closest("dialog");
+  dialog.dispatch("cancel");
+  await flush();
+  expect(dialog.open).toBe(true);
+  expect(h.document.body.textContent).toContain("有未保存的更改");
+  h.button("放弃并离开").click(); await flush();
+  expect(h.document.getElementById("installation")).toBeNull();
+  expect(dialog.open).toBe(false);
   h.dispose();
 });
 
@@ -71,7 +89,6 @@ test("an unbound discovered conversation offers a direct bind action preselected
   expect(h.byId("installation-connectionId").value).toBe("c2");
   expect(h.byId("installation-conversationId").value).toBe("g2");
   expect(h.byId("installation-conversationId").options.map(option => option.value)).toContain("g2");
-  expect((h.byId("installation") as any).scrollIntoViewCalls).toHaveLength(1);
   h.dispose();
 });
 
