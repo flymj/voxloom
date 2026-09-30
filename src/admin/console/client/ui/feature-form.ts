@@ -23,18 +23,25 @@ export function createFeatureForm(context: FeatureContext, definition: FeatureFo
     return [spec.key, spec.kind === "checkbox" ? (control as HTMLInputElement).checked : control.value];
   }));
   /* A section renders its options as one dense block: a single explanation, one
-     line per option, a filter and a live count. Stacking one labelled field per
-     option would turn a 20-entry catalog into 60 lines of chrome. */
-  interface Section { grid: HTMLElement; count: HTMLElement; empty: HTMLElement; filter: HTMLInputElement | null; keys: string[]; cells: Map<string, HTMLElement> }
+     line per option and a live count. Stacking one labelled field per option
+     would turn a 20-entry catalog into 60 lines of chrome. Checkbox sections
+     additionally get a filter and select-all/clear; tri-state selects such as
+     repository grants only get the count, because "select all" has no honest
+     meaning for a choice between three access modes. */
+  interface Section { head: HTMLElement; grid: HTMLElement; count: HTMLElement | null; empty: HTMLElement; filter: HTMLInputElement | null; specs: FormField[]; cells: Map<string, HTMLElement>; countLabel: string }
   const sections = new Map<string, Section>();
-  const visibleKeys = (section: Section) => section.keys.filter(key => !section.cells.get(key)!.hidden);
+  const isSelected = (spec: FormField) => {
+    const control = controls.get(spec.key)!;
+    return spec.kind === "checkbox" ? (control as HTMLInputElement).checked : (spec.selectedValues ?? []).includes(control.value);
+  };
+  const visibleSpecs = (section: Section) => section.specs.filter(spec => spec.kind === "checkbox" && !section.cells.get(spec.key)!.hidden);
   function applyFilter(name: string) {
     const section = sections.get(name);
     if (!section || !section.filter) return;
     const query = section.filter.value.trim().toLowerCase();
     let shown = 0;
-    for (const key of section.keys) {
-      const cell = section.cells.get(key)!;
+    for (const spec of section.specs) {
+      const cell = section.cells.get(spec.key)!;
       const match = !query || (cell.textContent ?? "").toLowerCase().includes(query);
       cell.hidden = !match;
       if (match) shown++;
@@ -43,8 +50,7 @@ export function createFeatureForm(context: FeatureContext, definition: FeatureFo
   }
   function syncSections() {
     for (const [name, section] of sections) {
-      const chosen = section.keys.filter(key => (controls.get(key) as HTMLInputElement).checked).length;
-      section.count.textContent = `已选 ${chosen} / ${section.keys.length}`;
+      if (section.count) section.count.textContent = `${section.countLabel} ${section.specs.filter(isSelected).length} / ${section.specs.length}`;
       applyFilter(name);
     }
   }
@@ -53,7 +59,7 @@ export function createFeatureForm(context: FeatureContext, definition: FeatureFo
   function setAll(name: string, value: boolean) {
     const section = sections.get(name);
     if (!section || disposed || busy || !context.isCurrent()) return;
-    for (const key of value ? visibleKeys(section) : section.keys) (controls.get(key) as HTMLInputElement).checked = value;
+    for (const spec of value ? visibleSpecs(section) : section.specs) (controls.get(spec.key) as HTMLInputElement).checked = value;
     revision++; message.textContent = ""; syncSections();
   }
   function openSection(name: string): Section | null {
@@ -61,22 +67,37 @@ export function createFeatureForm(context: FeatureContext, definition: FeatureFo
     if (!spec) return null;
     const existing = sections.get(name);
     if (existing) return existing;
-    const block = el("div", "form-section"); block.dataset.section = name;
+    const block = el("div", "form-section"); block.setAttribute("data-section", name);
     const head = el("div", "section-heading"); head.append(el("h3", "", spec.title));
-    const tools = el("div", "section-tools");
-    const count = el("span", "section-count"); count.setAttribute("role", "status"); count.setAttribute("aria-live", "polite");
-    const filter = spec.filterable ? input(definition.id + "-" + name + "-filter", "", "search") : null;
-    if (filter) { filter.placeholder = "筛选" + spec.title; filter.setAttribute("aria-label", "筛选" + spec.title); tools.append(filter); }
-    tools.append(count, button("全选", () => setAll(name, true), "button small"), button("清空", () => setAll(name, false), "button small"));
-    head.append(tools); block.append(head);
+    block.append(head);
     if (spec.hint) block.append(note(spec.hint));
     const empty = note("没有匹配项。", "hint section-empty"); empty.hidden = true;
-    const grid = el("div", "check-grid");
+    const grid = el("div", spec.wide ? "check-grid wide" : "check-grid");
     block.append(empty, grid); fields.append(block);
-    const section: Section = { grid, count, empty, filter, keys: [], cells: new Map() };
+    const section: Section = { head, grid, count: null, empty, filter: null, specs: [], cells: new Map(), countLabel: spec.countLabel ?? "已选" };
     sections.set(name, section);
-    if (filter) filter.addEventListener("input", () => { if (!disposed) applyFilter(name); });
     return section;
+  }
+  // The toolbar depends on what the section holds — yes/no boxes or tri-state
+  // choices — so it is built once every field has been placed.
+  function finishSections() {
+    for (const [name, section] of sections) {
+      const spec = definition.sections?.[name];
+      const checks = section.specs.filter(item => item.kind === "checkbox");
+      if (!checks.length && !section.specs.some(item => item.selectedValues?.length)) continue;
+      const tools = el("div", "section-tools");
+      if (checks.length && spec?.filterable) {
+        const filter = input(definition.id + "-" + name + "-filter", "", "search");
+        filter.placeholder = "筛选" + spec.title; filter.setAttribute("aria-label", "筛选" + spec.title);
+        filter.addEventListener("input", () => { if (!disposed) applyFilter(name); });
+        section.filter = filter; tools.append(filter);
+      }
+      const count = el("span", "section-count"); count.setAttribute("role", "status"); count.setAttribute("aria-live", "polite");
+      section.count = count; tools.append(count);
+      if (checks.length) tools.append(button("全选", () => setAll(name, true), "button small"), button("清空", () => setAll(name, false), "button small"));
+      section.head.append(tools);
+    }
+    syncSections();
   }
   for (const spec of definition.fields) {
     const id = definition.id + "-" + spec.key;
@@ -93,17 +114,19 @@ export function createFeatureForm(context: FeatureContext, definition: FeatureFo
     controls.set(spec.key, control);
     const section = spec.section ? openSection(spec.section) : null;
     if (!section) { fields.append(field(spec.label, control, spec.hint ?? "")); continue; }
-    // The label wraps its checkbox, so the whole dense line stays clickable.
-    // Names and identifiers ellipsize at narrow widths; the title keeps the
-    // full value one hover away.
-    const cell = el("label", "check-cell");
-    const name = el("span", "check-name", spec.label); name.title = spec.label;
-    cell.append(control, name);
+    // Checkbox cells are labels so the whole dense line stays clickable; other
+    // controls keep an explicit label on the same line. Names and identifiers
+    // ellipsize at narrow widths; the title keeps the full value one hover away.
+    const checkbox = spec.kind === "checkbox";
+    const cell = el(checkbox ? "label" : "div", "check-cell");
+    const name = el(checkbox ? "span" : "label", "check-name", spec.label); name.title = spec.label;
+    if (!checkbox) name.setAttribute("for", control.id);
+    if (checkbox) cell.append(control, name); else cell.append(name, control);
     if (spec.meta) { const meta = el("span", "check-meta", spec.meta); meta.title = spec.meta; cell.append(meta); }
     if (spec.tag) cell.append(el("span", "tag", spec.tag));
-    section.keys.push(spec.key); section.cells.set(spec.key, cell); section.grid.append(cell);
+    section.specs.push(spec); section.cells.set(spec.key, cell); section.grid.append(cell);
   }
-  syncSections();
+  finishSections();
   let clean = JSON.stringify(values());
   const current = () => !disposed && context.isCurrent();
   const isDirty = () => !disposed && JSON.stringify(values()) !== clean;

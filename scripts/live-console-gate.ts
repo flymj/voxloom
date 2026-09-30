@@ -19,7 +19,9 @@ import { spawn, type ChildProcess } from "node:child_process";
 
 const CONSOLE_URL = process.argv[2] ?? "http://127.0.0.1:47821/";
 const CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-const TOKEN_PATH = join(process.env.HOME ?? "", ".voxloom", "console-token");
+// An override lets the gate drive a throwaway seeded console instead of the
+// operator's real data dir; the token still never leaves this process.
+const TOKEN_PATH = process.env.VOXLOOM_CONSOLE_TOKEN_FILE ?? join(process.env.HOME ?? "", ".voxloom", "console-token");
 
 type Finding = Record<string, unknown>;
 const findings: Finding[] = [];
@@ -115,11 +117,13 @@ async function main() {
     // explanation, a filter and a live count — not one stacked field per base.
     record("kb multi-select density in bind dialog", await evaluate(`(() => {
       const dialog = document.querySelector("dialog.form-dialog");
-      const grid = dialog?.querySelector(".check-grid");
+      const grid = dialog?.querySelector("[data-section=kbs] .check-grid");
       if (!dialog || !grid) return { grid: false };
       const cells = [...grid.querySelectorAll(".check-cell")];
       const picked = cells.find(cell => cell.querySelector("input:checked"));
       const plain = cells.find(cell => !cell.querySelector("input:checked"));
+      const repos = dialog.querySelector("[data-section=repos]");
+      const repoCells = repos ? [...repos.querySelectorAll(".check-cell")] : [];
       return { grid: true, cells: cells.length,
         cellHeights: cells.slice(0, 5).map(cell => Math.round(cell.getBoundingClientRect().height)),
         pickedRowTint: picked ? getComputedStyle(picked).backgroundColor : null,
@@ -127,16 +131,24 @@ async function main() {
         gridHeight: Math.round(grid.getBoundingClientRect().height),
         columns: getComputedStyle(grid).gridTemplateColumns.split(" ").filter(Boolean).length,
         filter: !!dialog.querySelector("input[type=search]"),
-        count: dialog.querySelector(".section-count")?.textContent ?? "",
+        count: dialog.querySelector("[data-section=kbs] .section-count")?.textContent ?? "",
         sectionHints: [...dialog.querySelectorAll(".form-section > .hint")].filter(node => !node.hidden).length,
+        repos: repos ? { cells: repoCells.length,
+          cellHeights: repoCells.slice(0, 4).map(cell => Math.round(cell.getBoundingClientRect().height)),
+          sectionHeight: Math.round(repos.getBoundingClientRect().height),
+          count: repos.querySelector(".section-count")?.textContent ?? "" } : null,
         dialogHeight: Math.round(dialog.getBoundingClientRect().height) };
     })()`));
     // Bring the multi-select into view so the screenshot shows what a human
     // edits, not just the dialog's first screenful.
-    await evaluate(`(() => { document.querySelector("dialog.form-dialog .check-grid")?.scrollIntoView({ block: "center" }); return true; })()`);
+    await evaluate(`(() => { document.querySelector("dialog.form-dialog [data-section=kbs] .check-grid")?.scrollIntoView({ block: "center" }); return true; })()`);
     await wait(250);
     const dialogShot = await send("Page.captureScreenshot", { format: "png" });
     await Bun.write("/tmp/console-bind-dialog.png", Buffer.from(String(dialogShot.data), "base64"));
+    await evaluate(`(() => { document.querySelector("dialog.form-dialog [data-section=repos] .check-grid")?.scrollIntoView({ block: "center" }); return true; })()`);
+    await wait(250);
+    const reposShot = await send("Page.captureScreenshot", { format: "png" });
+    await Bun.write("/tmp/console-bind-repos.png", Buffer.from(String(reposShot.data), "base64"));
     await evaluate(`location.hash = "#workspaces"; true`);
     await wait(900);
     record("workspaces page controls", await evaluate(`(() => ({ createForm: !!document.querySelector("#workspace-create-displayName"), toggleButtons: [...document.querySelectorAll("button")].filter(b => /^(启用|停用) /.test(b.textContent.trim())).length }))()`));

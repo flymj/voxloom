@@ -8,5 +8,8 @@ export interface FormField {
   /* Fields sharing a section render as one dense block instead of one stacked
      row each, which keeps a long catalog scannable. */
   section?: string; meta?: string; tag?: string;
+  /* For non-checkbox section fields: the values that count as "selected" in
+     the section counter (for example an access mode other than "off"). */
+  selectedValues?: string[];
 }
-export interface FormSection { title: string; hint?: string; filterable?: boolean; }
+export interface FormSection { title: string; hint?: string; filterable?: boolean; countLabel?: string; wide?: boolean; }

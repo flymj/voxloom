@@ -286,3 +286,51 @@ test("discarding a draft restores check section options and their counter", asyn
   expect(countText(h)).toBe("已选 1 / 3");
   h.dispose();
 });
+
+// Repository grants are per-repo choices, not yes/no boxes, but they deserve the
+// same dense treatment: one line per repository instead of a stacked field each.
+async function repoForm() {
+  const modes: Array<[string, string]> = [["off", "不授权"], ["read_only", "只读"], ["controlled_write", "受控写入"]];
+  const definition = { id: "repo-form", title: "仓库授权", fields: [
+    { key: "repository-w1", label: "voxloom", kind: "select", section: "repos", options: modes, selectedValues: ["read_only", "controlled_write"] },
+    { key: "repository-w2", label: "aerie", kind: "select", section: "repos", options: modes, selectedValues: ["read_only", "controlled_write"], tag: "原授权不可用" },
+  ], sections: { repos: { title: "代码仓库", hint: "每个仓库独立授权。", countLabel: "已授权" } },
+    initial: { "repository-w1": "read_only", "repository-w2": "off" },
+    submit: async (values: unknown, context: any) => context.request("/repo-fixture", { method: "POST", body: values }) };
+  return featureHarness("./ui/feature-form.ts", "createFeatureForm", async () => ({}), false, [definition]);
+}
+const repoCells = (h: Awaited<ReturnType<typeof repoForm>>): TestNode[] => h.page.node.querySelectorAll(".check-cell");
+const repoCount = (h: Awaited<ReturnType<typeof repoForm>>) => h.page.node.querySelectorAll(".section-count")[0]!.textContent;
+
+test("a select section renders one dense line per option with a granted counter", async () => {
+  const h = await repoForm();
+  const list = repoCells(h);
+  expect(list).toHaveLength(2);
+  // The control sits on the same line as its name; nothing stacks vertically.
+  expect(list[0]!.querySelectorAll("select")).toHaveLength(1);
+  expect(list[0]!.querySelectorAll(".check-name")[0]!.textContent).toBe("voxloom");
+  expect((list[0]!.querySelectorAll("select")[0] as TestNode).value).toBe("read_only");
+  expect(list[1]!.textContent).toContain("原授权不可用");
+  expect(h.page.node.querySelectorAll(".field")).toHaveLength(0);
+  expect(repoCount(h)).toBe("已授权 1 / 2");
+  h.dispose();
+});
+
+test("a select section counter follows grants and submits every choice", async () => {
+  const h = await repoForm();
+  h.input("repo-form-repository-w2", "controlled_write", "change");
+  expect(repoCount(h)).toBe("已授权 2 / 2");
+  expect(h.page.isDirty()).toBe(true);
+  expect(await h.page.save()).toBe(true);
+  expect(h.calls[0]?.options.body).toEqual({ "repository-w1": "read_only", "repository-w2": "controlled_write" });
+  h.dispose();
+});
+
+test("a section without checkboxes offers no bulk actions and no filter", async () => {
+  const h = await repoForm();
+  // Select-all has no honest meaning for tri-state grants; the counter still does.
+  expect(h.page.node.querySelectorAll("button").filter((b: TestNode) => b.textContent === "全选" || b.textContent === "清空")).toHaveLength(0);
+  expect(h.page.node.querySelectorAll("input[type=search]")).toHaveLength(0);
+  expect(repoCount(h)).toBe("已授权 1 / 2");
+  h.dispose();
+});
