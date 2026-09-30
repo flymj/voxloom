@@ -7,7 +7,27 @@ export interface Installation {
   repositoryBindings?: RepositoryBinding[]; codingWorkspaceId: string | null; dreamTimeOverride: string | null;
   replyMode: "mention_only" | "adaptive"; webAccessEnabled: boolean;
 }
-export interface Agent { agentId: string; kind: string; enabled: boolean; displayName: string; revision: number }
+export interface Agent { agentId: string; kind: string; enabled: boolean; displayName: string; revision: number; knowloomKbs: string[] }
+export interface KbCatalogEntry { kbId: string; name: string; queryable: boolean }
+export function parseKbCatalog(value: unknown): KbCatalogEntry[] {
+  const root = value as { kbs?: unknown } | null;
+  if (!root || typeof root !== "object" || !Array.isArray(root.kbs)) return [];
+  const out: KbCatalogEntry[] = [];
+  for (const raw of root.kbs) {
+    const item = raw as Record<string, unknown>;
+    if (!item || typeof item !== "object" || typeof item.kbId !== "string" || !item.kbId) continue;
+    out.push({ kbId: item.kbId, name: typeof item.name === "string" && item.name ? item.name : item.kbId, queryable: item.queryable === true });
+  }
+  return out;
+}
+export function parseAgentKnowledgePatch(value: unknown, agent: { agentId: string; revision: number }, wanted: string[]): unknown {
+  const v = value as Record<string, unknown>;
+  const kbs = v && typeof v === "object" && Array.isArray(v.knowloomKbs) ? v.knowloomKbs : null;
+  if (!v || typeof v !== "object" || v.agentId !== agent.agentId || typeof v.revision !== "number" || v.revision <= agent.revision ||
+    !kbs || kbs.length > 16 || kbs.some(entry => typeof entry !== "string") ||
+    JSON.stringify([...(kbs as string[])].sort()) !== JSON.stringify([...wanted].sort())) throw new Error("Agent 知识库关联回执不匹配；请重新读取核对。");
+  return value;
+}
 export interface Conversation { provider: string; connectionId: string; conversationId: string; displayName: string; conversationKind?: string; firstSeenAt?: number; lastSeenAt?: number }
 export interface Workspace { codingWorkspaceId: string; displayName: string; enabled: boolean }
 export interface InstallationMutationExpectation { installationId?: string; revision?: number; connectionId: string; conversationId: string; fields: Record<string, unknown> }

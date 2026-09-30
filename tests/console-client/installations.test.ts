@@ -14,8 +14,9 @@ async function setup(write?: (path: string, options: any) => Promise<unknown>) {
     if (options?.method) return write ? write(path, options) : installationResponse(path, options);
     if (path === "/installations") return [installation, { ...installation, installationId: "chat", provider: "chat" }];
     if (path === "/conversations/discovered") return [{ provider: "dingtalk", connectionId: "c1", conversationId: "g1", displayName: "Existing" }, { provider: "feishu", connectionId: "c2", conversationId: "g2", displayName: "New" }];
-    if (path === "/agents") return [{ agentId: "a1", displayName: "Agent", enabled: true, kind: "local", revision: 9 }, { agentId: "a2", displayName: "Other", enabled: true, kind: "local", revision: 3 }];
+    if (path === "/agents") return [{ agentId: "a1", displayName: "Agent", enabled: true, kind: "local", revision: 9, knowloomKbs: ["kb1"] }, { agentId: "a2", displayName: "Other", enabled: true, kind: "local", revision: 3, knowloomKbs: [] }];
     if (path === "/coding-workspaces") return [1, 2].map(n => ({ codingWorkspaceId: "w" + n, displayName: "Workspace " + n, enabled: true }));
+    if (path === "/knowloom/kbs") return { markdown: "", kbs: [{ kbId: "kb1", name: "One", queryable: true }, { kbId: "kb2", name: "Two", queryable: false }] };
     return { installationId: "i1", dreamState: { lastDreamDay: "2026-09-28", cursorRecordedAt: 123, cursorMessageId: "cursor-message" }, journal: [{ dreamId: "d1", dreamDay: "2026-09-28", rangeStartAt: 1, rangeEndAt: 2, status: "completed", summary: "Summary", errorText: "", entryCount: 3, messageCount: 4, chunkCount: 2, runtimeRunIds: ["all-fields"], createdAt: 3 }] };
   });
 }
@@ -89,6 +90,50 @@ test("an unbound discovered conversation offers a direct bind action preselected
   expect(h.byId("installation-connectionId").value).toBe("c2");
   expect(h.byId("installation-conversationId").value).toBe("g2");
   expect(h.byId("installation-conversationId").options.map(option => option.value)).toContain("g2");
+  h.dispose();
+});
+
+test("binding dialog lists knowloom bases as checkboxes seeded from the chosen agent", async () => {
+  const h = await setup(); await h.page.refresh();
+  h.button("绑定新会话").click(); await flush();
+  expect(h.byId("installation-kb-kb1").tagName).toBe("INPUT");
+  expect((h.byId("installation-kb-kb1") as any).checked).toBe(false);
+  h.input("installation-agentId", "a1", "change");
+  expect((h.byId("installation-kb-kb1") as any).checked).toBe(true);
+  expect((h.byId("installation-kb-kb2") as any).checked).toBe(false);
+  h.input("installation-agentId", "a2", "change");
+  expect((h.byId("installation-kb-kb1") as any).checked).toBe(false);
+  h.dispose();
+});
+
+test("saving a binding with changed knowledge bases patches the agent first with CAS", async () => {
+  const h = await setup(async (path, options) => path === "/agents/a1" ? { agentId: "a1", revision: 10, knowloomKbs: options.body.knowloomKbs } : installationResponse(path, options));
+  await h.page.refresh(); await newBinding(h);
+  const kb2 = h.byId("installation-kb-kb2") as any; kb2.checked = true; kb2.dispatch("change");
+  h.button("保存绑定").click(); await flush();
+  expect(writes(h)).toHaveLength(2);
+  expect(writes(h)[0]).toEqual({ path: "/agents/a1", options: { method: "PATCH", body: { expectedRevision: 9, knowloomKbs: ["kb1", "kb2"] } } });
+  expect(writes(h)[1]?.path).toBe("/installations/bind");
+  h.dispose();
+});
+
+test("an agent knowledge patch conflict aborts before the bind write and keeps the draft", async () => {
+  const h = await setup(async (path, options) => { if (path === "/agents/a1") throw { status: 409 }; return installationResponse(path, options); });
+  await h.page.refresh(); await newBinding(h);
+  const kb2 = h.byId("installation-kb-kb2") as any; kb2.checked = true; kb2.dispatch("change");
+  h.button("保存绑定").click(); await flush();
+  expect(writes(h)).toHaveLength(1);
+  expect(writes(h)[0]?.path).toBe("/agents/a1");
+  expect(h.page.isDirty()).toBe(true);
+  h.dispose();
+});
+
+test("an empty workspace catalog names the registration page inside the dialog", async () => {
+  const h = await featureHarness(modulePath, "createInstallationsPage", async (path, options) => options?.method ? installationResponse(path, options) : path === "/installations" ? [installation] : path === "/coding-workspaces" ? [] : path === "/knowloom/kbs" ? { markdown: "", kbs: [] } : path === "/agents" ? [{ agentId: "a1", kind: "local", enabled: true, displayName: "Agent", revision: 9, knowloomKbs: [] }] : []);
+  await h.page.refresh(); h.button("绑定新会话").click(); await flush();
+  expect(h.page.node.textContent).toContain("编程工作区");
+  h.button("前往编程工作区").click(); await flush();
+  expect(h.navigations).toEqual(["#workspaces"]);
   h.dispose();
 });
 

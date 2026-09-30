@@ -110,6 +110,10 @@ async function main() {
     await wait(700);
     record("rebind form after click", await geometry("#installation-agentId"));
     record("rebind dialog after click", await evaluate(`(() => { const d = document.querySelector("dialog.form-dialog"); return d ? { open: d.open, inViewport: (() => { const r = d.getBoundingClientRect(); return r.top < window.innerHeight && r.bottom > 0; })() } : { exists: false }; })()`));
+    record("kb checkboxes in bind dialog", await evaluate(`document.querySelectorAll("dialog.form-dialog input[type=checkbox][id^='installation-kb-']").length`));
+    await evaluate(`location.hash = "#workspaces"; true`);
+    await wait(900);
+    record("workspaces page controls", await evaluate(`(() => ({ createForm: !!document.querySelector("#workspace-create-displayName"), toggleButtons: [...document.querySelectorAll("button")].filter(b => /^(启用|停用) /.test(b.textContent.trim())).length }))()`));
 
     await evaluate(`location.hash = "#library"; true`);
     await until("library page", `document.querySelector("[data-feature=library]") !== null`);
