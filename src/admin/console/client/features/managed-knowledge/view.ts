@@ -458,7 +458,7 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext): Featur
       // No personal gateway for this session: hide the work panels entirely
       // instead of leaving empty bordered boxes on the page.
       for (const host of [createHost, catalogHost, detail]) host.hidden = true;
-      clear(createHost); clear(catalogHost); clear(detail); message.textContent = "个人知识库需要个人账号登录。平台操作者不能访问个人管理网关。"; return;
+      clear(createHost); clear(catalogHost); clear(detail); message.textContent = "个人知识库需要个人账号登录。平台操作者不能访问个人管理网关；请退出操作者会话，在登录页选择「帐号登录」以个人帐号进入本控制台后再管理。"; return;
     }
     for (const host of [createHost, catalogHost, detail]) host.hidden = false;
     if (busy || uploading || form?.isBusy()) return;

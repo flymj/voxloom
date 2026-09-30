@@ -60,6 +60,8 @@
 .settings-nav button.active { background: #e3efef; color: var(--accent); font-weight: 600; }
 .editor-form { min-width: 0; max-width: 1000px; }
 .form-panel { border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
+/* A revealed form must clear the sticky page head instead of tucking under it. */
+.form-panel { scroll-margin-top: 84px; }
 .config-section { padding: 20px 22px 24px; }
 .config-section > h2 { padding-bottom: 17px; border-bottom: 1px solid var(--line); margin-bottom: 20px; }
 .page-foot { display: flex; justify-content: space-between; gap: 12px; margin-top: 16px; color: var(--muted); font-size: 10px; }

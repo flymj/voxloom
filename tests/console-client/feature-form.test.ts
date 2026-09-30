@@ -13,6 +13,19 @@ async function form(request: (path: string, options?: any) => Promise<unknown> =
   return featureHarness("./ui/feature-form.ts", "createFeatureForm", request, false, [definition]);
 }
 
+test("a created form reveals itself after attachment so long pages cannot hide it", async () => {
+  // Real browsers place the editor after the page's list; on a long page an
+  // un-revealed form opens entirely below the fold and reads as "the button
+  // does nothing". The reveal must happen once the node is connected, because
+  // scrolling a detached node is a silent no-op.
+  const h = await form();
+  await flush();
+  const calls = (h.page.node as TestNode).scrollIntoViewCalls;
+  expect(calls).toHaveLength(1);
+  expect(calls[0]?.connected).toBe(true);
+  h.dispose();
+});
+
 test("feature form keeps credentials write-only and submits one captured draft", async () => {
   const h = await form();
   expect(h.byId("settings-form-apiKey").value).toBe(""); expect(h.page.node.textContent).not.toContain("must-not-appear");

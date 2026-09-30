@@ -62,7 +62,7 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
     if (!blocked && form?.isDirty()) { if (!(await beforeLeave()) || !current()) return; close(); }
     await load();
   }
-  async function edit(item?: Installation) {
+  async function edit(item?: Installation, preselect?: Conversation) {
     if (!writable() || blocked || isBusy()) return;
     if (form && !(await beforeLeave())) return;
     if (!current() || blocked || isBusy()) return;
@@ -75,8 +75,9 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
     const pinChoices = (agentId: string): Array<[string, string]> => pinVersions(candidates.find(a => a.agentId === agentId), item).map(revision => [String(revision), `${revision}${revision === candidates.find(a => a.agentId === agentId)?.revision ? "（当前修订）" : "（原固定修订）"}`]);
     const pins = pinChoices(item?.agentId ?? "");
     const connectionIds = [...new Set(conversations.map(c => c.connectionId))];
+    const unboundIn = (connectionId: string) => conversations.filter(c => c.connectionId === connectionId && !rows.some(i => i.connectionId === c.connectionId && i.conversationId === c.conversationId));
     const fields: FormField[] = [
-      ...(!item ? [{ key: "connectionId", label: "连接", kind: "select" as const, required: true, options: [["", "请选择连接"], ...connectionIds.map(id => [id, id])] as Array<[string, string]> }, { key: "conversationId", label: "会话", kind: "select" as const, required: true, options: [["", "请先选择连接"]] as Array<[string, string]> }] : []),
+      ...(!item ? [{ key: "connectionId", label: "连接", kind: "select" as const, required: true, options: [["", "请选择连接"], ...connectionIds.map(id => [id, id])] as Array<[string, string]> }, { key: "conversationId", label: "会话", kind: "select" as const, required: true, options: (preselect ? [["", "请选择会话"], ...unboundIn(preselect.connectionId).map(c => [c.conversationId, c.displayName] as [string, string])] : [["", "请先选择连接"]]) as Array<[string, string]> }] : []),
       { key: "agentId", label: "Agent", required: true, kind: "select", options: [["", "请选择 Agent"], ...candidates.map(a => [a.agentId, a.displayName] as [string, string])] },
       { key: "agentRevisionPolicy", label: "Agent 修订策略", kind: "select", options: [["follow_latest", "跟随最新"], ["pinned", "固定修订"]] },
       { key: "pinnedAgentRevision", label: "固定版本", kind: "select", options: pins, hint: "仅固定修订时生效；保留原版本，升级须显式选择当前修订。" },
@@ -84,7 +85,7 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
       { key: "defaultRepositoryId", label: "默认仓库", kind: "select", options: [["", "单仓库自动默认；多仓库请显式选择"], ...spaces.map(w => [w.codingWorkspaceId, w.displayName] as [string, string])] },
       { key: "dreamTimeOverride", label: "梦境时刻覆盖", hint: "留空继承；none 关闭；HH:mm 覆盖。回复模式和网页访问另行设置。" },
     ];
-    const initial: FormValues = { agentId: item?.agentId ?? "", agentRevisionPolicy: item?.agentRevisionPolicy ?? "follow_latest", pinnedAgentRevision: pins[0]?.[0] ?? "", dreamTimeOverride: item?.dreamTimeOverride ?? "", defaultRepositoryId: prior.find(p => p.isDefault)?.codingWorkspaceId ?? "" };
+    const initial: FormValues = { connectionId: preselect?.connectionId ?? "", conversationId: preselect?.conversationId ?? "", agentId: item?.agentId ?? "", agentRevisionPolicy: item?.agentRevisionPolicy ?? "follow_latest", pinnedAgentRevision: pins[0]?.[0] ?? "", dreamTimeOverride: item?.dreamTimeOverride ?? "", defaultRepositoryId: prior.find(p => p.isDefault)?.codingWorkspaceId ?? "" };
     for (const w of spaces) initial["repository-" + w.codingWorkspaceId] = w.enabled ? prior.find(p => p.codingWorkspaceId === w.codingWorkspaceId)?.accessMode ?? "off" : "unavailable";
     const validate = (v: FormValues) => {
       if (blocked) return "请先重新读取并接受最新状态。";
@@ -111,7 +112,7 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
       get("connectionId").addEventListener("change", () => {
         if (!validEvent()) return;
         const select = get("conversationId"); select.replaceChildren();
-        const choices = [["", "请选择会话"], ...conversations.filter(c => c.connectionId === get("connectionId").value && !rows.some(i => i.connectionId === c.connectionId && i.conversationId === c.conversationId)).map(c => [c.conversationId, c.displayName])];
+        const choices = [["", "请选择会话"], ...unboundIn(get("connectionId").value).map(c => [c.conversationId, c.displayName] as [string, string])];
         for (const [id, label] of choices) { const option = el("option", "", label); option.value = id!; select.append(option); }
         select.value = ""; get("agentId").value = ""; clearRepositories(); updatePin();
       });
@@ -150,7 +151,7 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
       row.append(control(item.replyMode === "adaptive" ? "仅提及时回复" : "启用自适应回复", () => { void action(item, "reply-mode"); }), control(item.webAccessEnabled ? "关闭网页访问" : "启用网页访问", () => { void action(item, "web-access"); })); list.append(row);
     }
     if (!rows.length) list.append(note("尚无会话绑定；只列出非 public chat 的安装。"));
-    list.append(discovery(conversations, rows));
+    list.append(discovery(conversations, rows, conversation => { void edit(undefined, conversation); }));
   }
   const reload = button("重新读取", () => { void refresh(); });
   const accept = button("接受最新状态", () => { void (async () => {

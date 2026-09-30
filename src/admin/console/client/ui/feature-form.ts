@@ -74,6 +74,15 @@ export function createFeatureForm(context: FeatureContext, definition: FeatureFo
       return false;
     } finally { busy = false; if (current()) fields.disabled = false; }
   }
+  // Pages mount the editor after their list, so on a long page a freshly
+  // opened form lands entirely below the fold and reads as a dead button.
+  // Reveal it once attached: the microtask runs after the caller appends the
+  // node, and scrolling a detached node would be a silent no-op.
+  queueMicrotask(() => {
+    if (disposed || !node.isConnected) return;
+    const reduce = typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    node.scrollIntoView?.({ block: "start", behavior: reduce ? "auto" : "smooth" });
+  });
   return {
     node, isDirty, isBusy: () => busy, save,
     async beforeLeave(): Promise<boolean> {
