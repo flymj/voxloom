@@ -160,8 +160,21 @@ test("knowledge query sends exact explicit options and safely renders complete m
   expect(h.calls.find(c => c.options?.method)).toEqual({ path: "/knowloom/query", options: { method: "POST", body: { question: "Why?", kb: kb.kbId, mode: "deep", topK: 50, retrievalOnly: false } } });
   expect(h.byId("knowledge-answer").textContent).toBe(markdown); expect(h.byId("knowledge-answer").querySelector("script")).toBeNull();
 });
+test("the account catalog renders one dense row per knowledge base", async () => {
+  // One stacked card per KB wasted a screen each; the catalog is a table with
+  // one row per KB and the release action inside the row.
+  const h = await setup(); await h.page.refresh();
+  const tbody = h.page.node.querySelectorAll("tbody")[0];
+  expect(tbody?.children).toHaveLength(1);
+  const cells = tbody!.children[0]!.children;
+  expect(cells.map(td => td.textContent)).toEqual(["Handbook", "kb/a", "ready", "12", "docs", "可查询", "发布版本"]);
+  expect(cells[6]!.querySelectorAll("button").map(b => b.textContent)).toEqual(["发布版本"]);
+  expect(h.page.node.textContent).not.toContain("篇文档");
+  h.dispose();
+});
+
 test("real release selection and manual import post only label and releaseDir to explicit active instance", async () => {
-  const h = await setup(); await h.page.refresh(); h.button("发布版本 Handbook").click(); await flush();
+  const h = await setup(); await h.page.refresh(); h.button("发布版本").click(); await flush();
   expect(h.calls.at(-1)?.path).toBe("/knowloom/releases?kbPath=%2Faccount%2Fprojects%2Fkb");
   h.input("knowledge-release", "/account/projects/kb/builds/one", "change"); await choose(h); h.button("导入静态副本").click(); await flush();
   h.input("knowledge-import-label", "Manual"); h.input("knowledge-import-releaseDir", "relative.zip"); h.button("确认导入").click(); await flush(); expect(h.calls.filter(c => c.options?.method)).toHaveLength(0);
@@ -226,5 +239,5 @@ test("detached whole knowledge page cannot query or mutate without host disposal
 });
 test("late query and release results are discarded on account disposal", async () => {
   const pending = deferred<unknown>(); const h = await setup(async (path, options) => path === "/knowloom/query" || path.startsWith("/knowloom/releases") ? pending.promise : base(path, options)); await h.page.refresh();
-  h.button("发布版本 Handbook").click(); h.input("knowledge-query-kb", kb.kbId, "change"); h.input("knowledge-query-question", "Q"); h.button("执行查询").click(); await flush(); h.dispose(); pending.resolve({ kb: kb.kbId, question: "Q", markdown: "private result" }); await flush(); expect(h.page.node.textContent).toBe(""); expect(h.notices).toHaveLength(0);
+  h.button("发布版本").click(); h.input("knowledge-query-kb", kb.kbId, "change"); h.input("knowledge-query-question", "Q"); h.button("执行查询").click(); await flush(); h.dispose(); pending.resolve({ kb: kb.kbId, question: "Q", markdown: "private result" }); await flush(); expect(h.page.node.textContent).toBe(""); expect(h.notices).toHaveLength(0);
 });

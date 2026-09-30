@@ -1,6 +1,6 @@
 import type { FeatureContext, FeaturePage } from "../types.ts";
 import { ApiError } from "../../core/errors.ts";
-import { button as domButton, el, field, note, sectionHeading, select, status } from "../../ui/dom.ts";
+import { button as domButton, el, field, note, sectionHeading, select, status, tableScroll } from "../../ui/dom.ts";
 import { createFeatureForm, type FormValues } from "../../ui/feature-form.ts";
 import { isConflict, parseAnswer, parseBundle, parseCandidate, parseInstallations, parseKbs, parseKnowledge, parseReachable, parseReleases, safeText, validReleasePath, type Bundle, type Candidate, type Installation, type Kb, type Knowledge } from "./model.ts";
 
@@ -80,11 +80,21 @@ export function createKnowledgePage(ctx: FeatureContext): FeaturePage {
   }
   function renderCatalog() {
     clear(directory);
-    if (!kbs.length) directory.append(note("账号可见目录为空。"));
+    if (!kbs.length) { directory.append(note("账号可见目录为空。")); return; }
     const token = catalogEpoch;
+    // One dense row per knowledge base: a stacked card per KB spent a screen
+    // each and buried the only action in the card.
+    const table = el("table", "agents-table fluid"), head = el("tr");
+    for (const label of ["名称", "KB ID", "状态", "文档", "配方", "可查询", "操作"]) head.append(el("th", "", label));
+    const thead = el("thead"); thead.append(head); const body = el("tbody");
     for (const kb of kbs) {
-      const card = el("article", "panel"); card.append(el("h3", "", safeText(kb.name)), note(safeText(kb.kbId) + " · " + safeText(kb.state) + " · " + kb.docs + " 篇文档"), note("配方：" + safeText(kb.recipe || "默认")), note(safeText(kb.path)), note(kb.queryable ? "可查询" : "当前不可查询"), button("发布版本 " + safeText(kb.name), () => { if (current() && token === catalogEpoch) void loadReleases(kb); })); directory.append(card);
+      const row = el("tr");
+      const name = el("td", "", safeText(kb.name)); name.title = safeText(kb.path);
+      const action = el("td", ""); action.append(button("发布版本", () => { if (current() && token === catalogEpoch) void loadReleases(kb); }));
+      row.append(name, el("td", "", safeText(kb.kbId)), el("td", "", safeText(kb.state)), el("td", "", String(kb.docs)), el("td", "", safeText(kb.recipe || "默认")), el("td", "", kb.queryable ? "可查询" : "当前不可查询"), action);
+      body.append(row);
     }
+    table.append(thead, body); directory.append(tableScroll(table));
   }
   async function loadReleases(kb: Kb) {
     const token = ++releaseEpoch; clear(releases); releaseDir = ""; releaseLabel = "";
