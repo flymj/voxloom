@@ -1,12 +1,12 @@
 import type { FeatureContext, FeaturePage } from "../types.ts";
 import { button, el, note, status } from "../../ui/dom.ts";
 import { createFeatureForm, type FormField, type FormValues } from "../../ui/feature-form.ts";
-import { bindingBody, parseInstallationMutation, pinVersions, repositories, type Agent, type Conversation, type Installation, type Workspace } from "./model.ts";
+import { bindingBody, parseAgentKnowledgePatch, parseInstallationMutation, parseKbCatalog, pinVersions, repositories, type Agent, type Conversation, type Installation, type KbCatalogEntry, type Workspace } from "./model.ts";
 import { discovery, dreamJournal, type DreamJournal } from "./view.ts";
 
 export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
   const node = el("section", "page"), header = el("header", "page-head"), headActions = el("div", "buttons"), list = el("div", "object-list"), detail = el("div", "panel"), message = status(); node.dataset.feature = "installations"; node.dataset.design = "v2"; detail.hidden = true;
-  let rows: Installation[] = [], conversations: Conversation[] = [], agents: Agent[] = [], workspaces: Workspace[] = [];
+  let rows: Installation[] = [], conversations: Conversation[] = [], agents: Agent[] = [], workspaces: Workspace[] = [], kbs: KbCatalogEntry[] = [];
   let form: ReturnType<typeof createFeatureForm> | undefined;
   let dialog: HTMLDialogElement | null = null, dialogMessage: ReturnType<typeof status> | null = null, dialogReload: HTMLButtonElement | null = null, dialogAccept: HTMLButtonElement | null = null;
   let disposed = false, busy = false, epoch = 0, readEpoch = 0, navigation = 0, blocked = false, acceptedRead = false;
@@ -58,16 +58,20 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
     const b = button(label, () => { if (!current() || !b.isConnected || isBusy() || (mutate && (!writable() || blocked))) return; action(); }, className); b.disabled = mutate && (!writable() || blocked); return b;
   }
   function fail() { readEpoch++; blocked = true; acceptedRead = false; const text = "操作未完成（登录或修订可能已变化）；没有自动重发。保留草稿，请重新读取并接受最新状态。"; message.textContent = text; if (dialogMessage) dialogMessage.textContent = text; syncDialogControls(); }
-  async function write(path: string, body: unknown, e: number, parse: (value: unknown) => unknown) {
+  async function write(path: string, body: unknown, e: number, parse: (value: unknown) => unknown, method: "POST" | "PATCH" = "POST") {
     guard(e); if (!writable() || blocked) throw new Error("Readonly");
-    try { const value = await ctx.request(path, { method: "POST", body }); guard(e); return parse(value); }
+    try { const value = await ctx.request(path, { method, body }); guard(e); return parse(value); }
     catch { if (current() && e === epoch) fail(); throw new Error("请重新读取并接受最新状态。"); }
   }
   async function load() {
     if (!current()) return; const r = ++readEpoch;
     try {
       ctx.guard(); const data = await Promise.all([ctx.request("/installations"), ctx.request("/conversations/discovered"), ctx.request("/agents"), ctx.request("/coding-workspaces")]);
-      if (!current() || r !== readEpoch) return; ctx.guard(); rows = (data[0] as Installation[]).filter(i => i.provider !== "chat"); conversations = (data[1] as Conversation[]).filter(c => c.provider !== "chat"); agents = data[2] as Agent[]; workspaces = data[3] as Workspace[];
+      if (!current() || r !== readEpoch) return; ctx.guard(); rows = (data[0] as Installation[]).filter(i => i.provider !== "chat"); conversations = (data[1] as Conversation[]).filter(c => c.provider !== "chat"); agents = (data[2] as Agent[]).map(a => ({ ...a, knowloomKbs: Array.isArray(a.knowloomKbs) ? a.knowloomKbs.filter((kb): kb is string => typeof kb === "string") : [] })); workspaces = data[3] as Workspace[];
+      // A unreachable KnowLoom catalog must not blank the whole page: the KB
+      // checkboxes are optional enrichment over the binding itself.
+      kbs = parseKbCatalog(await ctx.request("/knowloom/kbs").catch(() => null));
+      if (!current() || r !== readEpoch) return;
       if (blocked) acceptedRead = true; render(); syncDialogControls(); return true;
     } catch { if (current() && r === readEpoch) message.textContent = "读取失败；请重新读取。"; }
   }
@@ -95,21 +99,38 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
       { key: "agentId", label: "Agent", required: true, kind: "select", options: [["", "请选择 Agent"], ...candidates.map(a => [a.agentId, a.displayName] as [string, string])] },
       { key: "agentRevisionPolicy", label: "Agent 修订策略", kind: "select", options: [["follow_latest", "跟随最新"], ["pinned", "固定修订"]] },
       { key: "pinnedAgentRevision", label: "固定版本", kind: "select", options: pins, hint: "仅固定修订时生效；保留原版本，升级须显式选择当前修订。" },
+      ...kbs.map(kb => ({ key: "kb-" + kb.kbId, label: `${kb.name} · ${kb.kbId}${kb.queryable ? "" : " · 当前不可查询"}`, kind: "checkbox" as const, hint: "勾选即关联到所选 Agent 的知识作用域。" })),
       ...spaces.map(w => ({ key: "repository-" + w.codingWorkspaceId, label: w.enabled ? w.displayName : `${w.displayName} · 原授权不可用 · ${prior.find(p => p.codingWorkspaceId === w.codingWorkspaceId)?.accessMode ?? ""}`, kind: "select" as const, options: (w.enabled ? [["off", "不授权"], ["read_only", "只读"], ["controlled_write", "受控写入"]] : [["unavailable", "待处理：必须显式收回原授权"], ["off", "收回不可用仓库授权"]]) as Array<[string, string]> })),
       { key: "defaultRepositoryId", label: "默认仓库", kind: "select", options: [["", "单仓库自动默认；多仓库请显式选择"], ...spaces.map(w => [w.codingWorkspaceId, w.displayName] as [string, string])] },
       { key: "dreamTimeOverride", label: "梦境时刻覆盖", hint: "留空继承；none 关闭；HH:mm 覆盖。回复模式和网页访问另行设置。" },
     ];
     const initial: FormValues = { connectionId: preselect?.connectionId ?? "", conversationId: preselect?.conversationId ?? "", agentId: item?.agentId ?? "", agentRevisionPolicy: item?.agentRevisionPolicy ?? "follow_latest", pinnedAgentRevision: pins[0]?.[0] ?? "", dreamTimeOverride: item?.dreamTimeOverride ?? "", defaultRepositoryId: prior.find(p => p.isDefault)?.codingWorkspaceId ?? "" };
     for (const w of spaces) initial["repository-" + w.codingWorkspaceId] = w.enabled ? prior.find(p => p.codingWorkspaceId === w.codingWorkspaceId)?.accessMode ?? "off" : "unavailable";
+    const seed = agents.find(a => a.agentId === (item?.agentId ?? ""));
+    for (const kb of kbs) initial["kb-" + kb.kbId] = seed?.knowloomKbs.includes(kb.kbId) ?? false;
     const validate = (v: FormValues) => {
       if (blocked) return "请先重新读取并接受最新状态。";
       if (!item && (!conversations.some(c => c.connectionId === v.connectionId && c.conversationId === v.conversationId) || rows.some(i => i.connectionId === v.connectionId && i.conversationId === v.conversationId))) return "请选择尚未绑定的已发现会话；已有绑定请更换绑定。";
       try { bindingBody(v, spaces, agents, item); return null; } catch (error) { return (error as Error).message; }
     };
     const own = createFeatureForm({ ...ctx, isCurrent: () => current() && writable(), guard: () => guard(e) }, { id: "installation", title: item ? "更换绑定" : "绑定新会话", fields, initial, saveLabel: "保存绑定", validate,
-      submit: v => {
+      submit: async v => {
         const body = bindingBody(v, spaces, agents, item), { expectedRevision: _revision, ...fields } = body;
-        return write(item ? "/installations/" + encodeURIComponent(item.installationId) + "/rebind" : "/installations/bind", body, e, value => parseInstallationMutation(value, { ...(item ? { installationId: item.installationId, revision: item.revision } : {}), connectionId: item?.connectionId ?? String(v.connectionId), conversationId: item?.conversationId ?? String(v.conversationId), fields }));
+        // Knowledge association lives on the Agent, so a changed selection is a
+        // separate CAS write that must land before the binding claims it.
+        const agent = agents.find(a => a.agentId === String(v.agentId));
+        const wanted = kbs.filter(kb => v["kb-" + kb.kbId] === true).map(kb => kb.kbId);
+        let knowledgePatched = false;
+        if (agent && JSON.stringify([...agent.knowloomKbs].sort()) !== JSON.stringify([...wanted].sort())) {
+          await write("/agents/" + encodeURIComponent(agent.agentId), { expectedRevision: agent.revision, knowloomKbs: wanted }, e, value => parseAgentKnowledgePatch(value, agent, wanted), "PATCH");
+          knowledgePatched = true;
+        }
+        try {
+          return await write(item ? "/installations/" + encodeURIComponent(item.installationId) + "/rebind" : "/installations/bind", body, e, value => parseInstallationMutation(value, { ...(item ? { installationId: item.installationId, revision: item.revision } : {}), connectionId: item?.connectionId ?? String(v.connectionId), conversationId: item?.conversationId ?? String(v.conversationId), fields }));
+        } catch (error) {
+          if (knowledgePatched && current() && e === epoch) { const text = "知识库关联已保存，但会话绑定未完成；请重新读取核对两者状态，勿重复保存。"; message.textContent = text; if (dialogMessage) dialogMessage.textContent = text; }
+          throw error;
+        }
       },
       onSaved: () => complete(own, e),
     }); form = own;
@@ -122,7 +143,9 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
     dialogReload = button("重新读取", () => { void refresh(); });
     dialogAccept = button("接受最新状态", () => { void acceptLatest(); });
     bar.append(dialogMessage, dialogReload, dialogAccept, button("关闭", () => { void attemptClose(); }));
-    dialog.append(bar, note("每个会话独立保存历史、知识与任务。仓库权限默认不授权；仅显式选择后生效。"), form.node);
+    dialog.append(bar, note("每个会话独立保存历史、知识与任务。仓库权限默认不授权；仅显式选择后生效。"));
+    if (!spaces.length) dialog.append(note("尚未登记代码仓库：本次绑定不含仓库授权。"), button("前往编程工作区", () => { close(); ctx.navigate("#workspaces"); }));
+    dialog.append(form.node);
     // Esc must not discard a draft or abandon an in-flight write silently.
     dialog.addEventListener("cancel", (event) => { event.preventDefault(); void attemptClose(); });
     node.append(dialog);
@@ -135,7 +158,8 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
       for (const [value, label] of choices) { const option = el("option", "", label); option.value = value; control.append(option); } control.value = choices[0]?.[0] ?? "";
     };
     const validEvent = () => current() && e === epoch && !isBusy() && !blocked;
-    get("agentId").addEventListener("change", () => { if (validEvent()) { clearRepositories(); updatePin(); } });
+    const reseedKnowledge = () => { const next = agents.find(a => a.agentId === get("agentId").value); for (const kb of kbs) (get("kb-" + kb.kbId) as unknown as HTMLInputElement).checked = next?.knowloomKbs.includes(kb.kbId) ?? false; };
+    get("agentId").addEventListener("change", () => { if (validEvent()) { clearRepositories(); updatePin(); reseedKnowledge(); } });
     if (!item) {
       get("connectionId").addEventListener("change", () => {
         if (!validEvent()) return;
