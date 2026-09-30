@@ -1,15 +1,20 @@
 import { safeDiagnostic } from "../../core/redact.ts";
-import { el, note, tableScroll } from "../../ui/dom.ts";
+import { button, el, note, tableScroll } from "../../ui/dom.ts";
 import type { Conversation, Installation } from "./model.ts";
-export function discovery(conversations: Conversation[], installations: Installation[]): HTMLElement {
+export function discovery(conversations: Conversation[], installations: Installation[], bind?: (conversation: Conversation) => void): HTMLElement {
   const panel = el("section", "panel"), title = el("div", "panel-title"); title.append(el("h2", "", "已发现会话")); panel.append(title);
   const table = el("table", "agents-table fluid"), head = el("tr");
-  for (const label of ["会话", "渠道 / 连接", "类型", "绑定状态", "最近发现"]) head.append(el("th", "", label));
+  for (const label of ["会话", "渠道 / 连接", "类型", "绑定状态", "最近发现", "操作"]) head.append(el("th", "", label));
   const thead = el("thead"); thead.append(head); const body = el("tbody");
   for (const conversation of conversations.filter(c => c.provider !== "chat")) {
     const installation = installations.find(i => i.connectionId === conversation.connectionId && i.conversationId === conversation.conversationId);
     const row = el("tr");
     for (const value of [conversation.displayName + " · " + conversation.conversationId, conversation.provider + " · " + conversation.connectionId, conversation.conversationKind === "group" ? "群聊" : conversation.conversationKind === "direct" ? "单聊" : "会话", installation ? "已绑定 · " + installation.state : "待绑定", String(conversation.lastSeenAt ?? "未知")]) row.append(el("td", "", value));
+    // The pending row is itself the way in: the head button is easy to miss and
+    // its form opens far below a long table.
+    const action = el("td", "");
+    if (!installation && bind) action.append(button("绑定", () => bind(conversation)));
+    row.append(action);
     body.append(row);
   }
   table.append(thead, body); panel.append(tableScroll(table)); if (!conversations.length) panel.append(note("尚未发现会话。")); return panel;

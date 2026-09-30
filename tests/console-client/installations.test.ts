@@ -54,6 +54,27 @@ for (const state of ["disabled", "missing"]) test(state + " existing grant must 
   const options = h.byId("installation-repository-w1").options.map(o => o.value); expect(options).toEqual(["unavailable", "off"]);
   h.input("installation-repository-w1", "off", "change"); h.button("保存绑定").click(); await flush(); expect(writes(h)[0]?.options.body.repositoryBindings).toEqual([]); h.dispose();
 });
+test("opening a binding form reveals it so a long discovery list cannot hide it", async () => {
+  const h = await setup(); await h.page.refresh();
+  h.button("绑定新会话").click(); await flush();
+  const calls = (h.byId("installation") as any).scrollIntoViewCalls;
+  expect(calls).toHaveLength(1);
+  expect(calls[0]?.connected).toBe(true);
+  h.dispose();
+});
+
+test("an unbound discovered conversation offers a direct bind action preselected to it", async () => {
+  const h = await setup(); await h.page.refresh();
+  // The pending row itself is the affordance; the head button is not the only
+  // way in, and the form must arrive already aimed at that conversation.
+  h.button("绑定").click(); await flush();
+  expect(h.byId("installation-connectionId").value).toBe("c2");
+  expect(h.byId("installation-conversationId").value).toBe("g2");
+  expect(h.byId("installation-conversationId").options.map(option => option.value)).toContain("g2");
+  expect((h.byId("installation") as any).scrollIntoViewCalls).toHaveLength(1);
+  h.dispose();
+});
+
 test("installation discovery is readable without opening a binding form", async () => {
   const h = await featureHarness(modulePath, "createInstallationsPage", async path => path === "/installations" ? [installation] : path === "/conversations/discovered" ? [{ provider: "dingtalk", connectionId: "c1", conversationId: "g1", conversationKind: "group", displayName: "Bound group", lastSeenAt: 123 }, { provider: "feishu", connectionId: "c2", conversationId: "u1", conversationKind: "direct", displayName: "Unbound direct", lastSeenAt: 456 }, { provider: "chat", connectionId: "chat", conversationId: "chat", displayName: "Excluded chat", lastSeenAt: 789 }] : []);
   h.context.session = { status: "ready", operator: false, user: null }; await h.page.refresh(); const text = h.page.node.textContent; for (const value of ["已发现会话", "Bound group", "Unbound direct", "群聊", "单聊", "已绑定", "待绑定", "最近发现", "123", "456"]) expect(text).toContain(value); expect(text).not.toContain("Excluded chat"); expect(writes(h)).toHaveLength(0); h.dispose();

@@ -1,0 +1,124 @@
+/**
+ * Headless real-DOM gate for console interactive flows.
+ *
+ * The stub-DOM console tests cannot see layout: a form that opens below the
+ * fold, or a panel a stylesheet collapses, passes every one of them while a
+ * human sees "the button does nothing". This gate drives the real console in
+ * a headless Chrome and measures what a human would see.
+ *
+ * The operator token is read from disk inside this process and typed into the
+ * page through CDP; it is never printed, logged or interpolated into a URL.
+ * Only geometry, visibility flags and page error text leave the browser.
+ *
+ * usage: bun scripts/live-console-gate.ts [console-url]
+ */
+import { mkdtemp, rm, readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { spawn, type ChildProcess } from "node:child_process";
+
+const CONSOLE_URL = process.argv[2] ?? "http://127.0.0.1:47821/";
+const CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const TOKEN_PATH = join(process.env.HOME ?? "", ".voxloom", "console-token");
+
+type Finding = Record<string, unknown>;
+const findings: Finding[] = [];
+const record = (name: string, value: unknown) => findings.push({ name, value });
+
+async function main() {
+  const token = (await readFile(TOKEN_PATH, "utf8")).trim();
+  const profile = await mkdtemp(join(tmpdir(), "vox-console-gate-"));
+  const proc: ChildProcess = spawn(CHROME, [
+    "--headless=new", `--user-data-dir=${profile}`, "--remote-debugging-port=0",
+    "--no-first-run", "--no-default-browser-check", "--disable-sync", "about:blank",
+  ], { stdio: ["ignore", "pipe", "pipe"] });
+  let port = "";
+  const deadline = Date.now() + 20_000;
+  while (!port && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 250));
+    port = await readFile(join(profile, "DevToolsActivePort"), "utf8").then((v) => v.split("\n")[0] ?? "").catch(() => "");
+  }
+  if (!port) throw new Error("headless chrome did not publish a debugging port");
+  const list = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json() as Array<{ webSocketDebuggerUrl?: string; type: string }>;
+  const page = list.find((t) => t.type === "page" && t.webSocketDebuggerUrl);
+  if (!page?.webSocketDebuggerUrl) throw new Error("no debuggable page target");
+  const ws = new WebSocket(page.webSocketDebuggerUrl);
+  await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = () => reject(new Error("cdp socket failed")); });
+  let nextId = 1;
+  const pending = new Map<number, (value: any) => void>();
+  const pageErrors: string[] = [];
+  ws.onmessage = (event) => {
+    const message = JSON.parse(String(event.data));
+    if (message.id && pending.has(message.id)) { pending.get(message.id)!(message.result); pending.delete(message.id); return; }
+    if (message.method === "Runtime.exceptionThrown") pageErrors.push(String(message.params?.exceptionDetails?.exception?.description ?? message.params?.exceptionDetails?.text ?? "exception").split("\n")[0] ?? "");
+    if (message.method === "Runtime.consoleAPICalled" && message.params?.type === "error") pageErrors.push(String(message.params.args?.[0]?.value ?? message.params.args?.[0]?.description ?? "console.error").split("\n")[0] ?? "");
+  };
+  const send = (method: string, params: Record<string, unknown> = {}) => new Promise<any>((resolve) => { const id = nextId++; pending.set(id, resolve); ws.send(JSON.stringify({ id, method, params })); });
+  const evaluate = async (expression: string) => (await send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true })).result?.value;
+  await send("Runtime.enable"); await send("Page.enable"); await send("Log.enable");
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const until = async (label: string, expression: string, ms = 15_000) => {
+    const end = Date.now() + ms;
+    while (Date.now() < end) { if (await evaluate(expression)) return true; await wait(200); }
+    throw new Error(`timed out: ${label}`);
+  };
+  /** Measure an element the way a human experiences it: is any of it inside the viewport? */
+  const geometry = (selector: string) => evaluate(`(() => {
+    const node = document.querySelector(${JSON.stringify(selector)});
+    if (!node) return { exists: false };
+    const rect = node.getBoundingClientRect();
+    return { exists: true, top: Math.round(rect.top), bottom: Math.round(rect.bottom), height: Math.round(rect.height),
+      scrollY: Math.round(window.scrollY), innerHeight: window.innerHeight,
+      inViewport: rect.top < window.innerHeight && rect.bottom > 0 && rect.height > 0,
+      display: getComputedStyle(node).display, visibility: getComputedStyle(node).visibility,
+      opacity: getComputedStyle(node).opacity };
+  })()`);
+
+  try {
+    await send("Page.navigate", { url: CONSOLE_URL });
+    await until("auth screen", `!!document.querySelector("#auth-token, .auth-modes")`);
+    await evaluate(`(() => { [...document.querySelectorAll(".auth-modes button")].find(b => b.textContent.trim() === "操作者令牌")?.click(); return true; })()`);
+    await until("operator token field", `!!document.querySelector("#auth-token")`);
+    await evaluate(`(() => { const input = document.querySelector("#auth-token"); input.value = ${JSON.stringify(token)}; input.dispatchEvent(new Event("input", { bubbles: true })); document.querySelector("#auth-form button[type=submit]")?.click(); return true; })()`);
+    await until("authenticated shell", `!!document.querySelector("[data-feature], .primary-nav, .nav")`, 20_000);
+    record("login", "operator session established");
+
+    for (const route of ["installations", "knowledge", "library"]) {
+      await evaluate(`location.hash = ${JSON.stringify("#" + route)}; true`);
+      await wait(900);
+      const feature = await evaluate(`document.querySelector("[data-feature]")?.dataset.feature ?? null`);
+      record(`route #${route}`, { renderedFeature: feature, pageErrorsSoFar: pageErrors.length });
+    }
+
+    await evaluate(`location.hash = "#installations"; true`);
+    await until("installations page", `document.querySelector("[data-feature=installations]") !== null`);
+    await until("discovery table", `document.querySelector("[data-feature=installations]")?.textContent.includes("已发现会话") ?? false`);
+    const head = await geometry("[data-feature=installations] .page-head .buttons .button.primary");
+    record("head 绑定新会话 button", head);
+    await evaluate(`(() => { [...document.querySelectorAll("[data-feature=installations] button")].find(b => b.textContent.trim() === "绑定新会话")?.click(); return true; })()`);
+    await wait(700);
+    const form = await geometry("#installation-connectionId");
+    record("new-binding form after click", form);
+    const editor = await geometry("[data-feature=installations] > div:nth-last-child(2)");
+    record("editor container", editor);
+    await evaluate(`(() => { [...document.querySelectorAll("[data-feature=installations] button")].find(b => b.textContent.trim() === "更换绑定")?.click(); return true; })()`);
+    await wait(700);
+    record("rebind form after click", await geometry("#installation-agentId"));
+    record("editor container after rebind", await geometry("[data-feature=installations] > div:nth-last-child(2)"));
+
+    await evaluate(`location.hash = "#library"; true`);
+    await until("library page", `document.querySelector("[data-feature=library]") !== null`);
+    await wait(900);
+    const libraryText = await evaluate(`document.querySelector("[data-feature=library]")?.textContent.slice(0, 400) ?? ""`);
+    record("library page text head", libraryText);
+    record("library buttons", await evaluate(`[...document.querySelectorAll("[data-feature=library] button")].map(b => ({ label: b.textContent.trim(), disabled: b.disabled })).slice(0, 12)`));
+    record("library editor geometry", await geometry("[data-feature=library] .editor, [data-feature=library] > div:nth-last-child(2)"));
+    record("page errors", pageErrors.slice(0, 8));
+  } finally {
+    ws.close(); proc.kill("SIGKILL");
+    await rm(profile, { recursive: true, force: true });
+  }
+  console.log(JSON.stringify(findings, null, 1));
+}
+
+main().catch((error) => { console.error("gate failed:", (error as Error).message); console.log(JSON.stringify(findings, null, 1)); process.exit(1); });

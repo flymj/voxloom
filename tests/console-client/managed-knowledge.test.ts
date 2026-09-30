@@ -335,3 +335,14 @@ test("capability omission never authorizes hidden reads or writes and unavailabl
   const f = fixture(); let down = false;
   const h = await setup(async (path, options) => { if (down) throw { status: 503 }; if (path === P + "/capabilities") return { schema_version: "knowloom.managed-capabilities.v1", features: ["kb.list", "kb.get"] }; return f.handler(path, options); }); await h.page.refresh(); await choose(h); h.button("读取可关联 Agent").click(); await flush(); expect(h.calls.some(c => c.path === "/agents")).toBe(false); down = true; await h.page.refresh(); expect(h.button("创建知识库").disabled || h.page.node.textContent.includes("不可用")).toBe(true); h.dispose();
 });
+
+test("operator library page names the concrete path to personal knowledge", async () => {
+  // An operator sees no controls here by design; the notice must say what to
+  // do instead of leaving a dead end that reads as a broken page.
+  const h = await setup(fixture().handler, true);
+  await h.page.refresh(); await flush();
+  const text = h.page.node.textContent;
+  expect(text).toContain("个人知识库需要个人账号登录");
+  expect(text).toContain("帐号登录");
+  h.dispose();
+});

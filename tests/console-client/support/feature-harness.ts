@@ -42,6 +42,10 @@ export class TestNode {
   ancestors(): TestNode[] { return this.parentNode ? [this.parentNode, ...this.parentNode.ancestors()] : []; }
   focus() { this.ownerDocument.activeElement = this; }
   select() {}
+  /** Records reveal requests; `connected` catches reveals fired before the
+   *  node was inserted, which are silent no-ops in a real browser. */
+  scrollIntoViewCalls: Array<{ options: Record<string, unknown> | undefined; connected: boolean }> = [];
+  scrollIntoView(options?: Record<string, unknown>) { this.scrollIntoViewCalls.push({ options, connected: this.isConnected }); }
   showModal() { this.open = true; }
   close(value = "") { this.open = false; this.returnValue = value; queueMicrotask(() => this.dispatch("close")); }
   reportValidity() { return true; }
