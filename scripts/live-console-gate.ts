@@ -118,6 +118,19 @@ async function main() {
     record("library page text head", libraryText);
     record("library buttons", await evaluate(`[...document.querySelectorAll("[data-feature=library] button")].map(b => ({ label: b.textContent.trim(), disabled: b.disabled })).slice(0, 12)`));
     record("library editor geometry", await geometry("[data-feature=library] .editor, [data-feature=library] > div:nth-last-child(2)"));
+
+    await evaluate(`location.hash = "#knowledge"; true`);
+    await wait(900);
+    record("knowledge catalog density", await evaluate(`(() => {
+      const table = document.querySelector("[data-feature=knowledge] table");
+      if (!table) return { table: false };
+      const rows = table.querySelectorAll("tbody tr");
+      const rect = table.getBoundingClientRect();
+      return { table: true, rows: rows.length, tableHeight: Math.round(rect.height),
+        rowHeight: rows[0] ? Math.round(rows[0].getBoundingClientRect().height) : 0 };
+    })()`));
+    const shot = await send("Page.captureScreenshot", { format: "png" });
+    await Bun.write("/tmp/console-knowledge-after.png", Buffer.from(String(shot.data), "base64"));
     record("page errors", pageErrors.slice(0, 8));
   } finally {
     ws.close(); proc.kill("SIGKILL");
