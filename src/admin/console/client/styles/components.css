@@ -30,6 +30,26 @@ fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
 .check-row small { display: block; margin-top: 4px; color: var(--muted); font-size: 10px; line-height: 1.7; }
 .check-row.flat { margin-top: 0; padding: 12px 0; border: 0; border-radius: 0; font-size: 12px; align-items: center; }
 .check-row.flat input { margin: 0; }
+/* Dense multi-select sections: one explanation for the whole group and one line
+   per option, so a 20-entry catalog stays a scannable block instead of 60 lines. */
+.form-section { margin: 0 0 18px; min-width: 0; }
+.form-section:last-child { margin-bottom: 0; }
+.form-section .section-heading { margin-bottom: 0; flex-wrap: wrap; }
+.section-tools { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.section-tools input[type=search] { min-width: 128px; min-height: 27px; padding: 3px 8px; border: 1px solid var(--line); border-radius: 5px; background: var(--surface); font-size: 11px; }
+.section-count { color: var(--muted); font-size: 10px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.form-section > .hint { margin: 6px 0 0; font-size: 10px; line-height: 1.7; }
+.form-section .section-empty { margin-top: 9px; }
+.check-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(214px, 1fr)); gap: 1px 6px; margin-top: 9px; padding: 5px; max-height: 244px; overflow: auto; border: 1px solid var(--line); border-radius: 5px; background: var(--surface); }
+.check-cell { display: flex; align-items: center; gap: 7px; min-width: 0; padding: 3px 5px; border-radius: 4px; font-size: 11px; cursor: pointer; }
+.check-cell:hover { background: var(--tint); }
+/* A picked row reads at a glance across the whole grid, not just by its box. */
+.check-cell:has(input:checked) { background: var(--tint); }
+.check-cell input[type=checkbox] { margin: 0; flex-shrink: 0; accent-color: var(--accent); }
+.check-cell .check-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 550; }
+.check-cell .check-meta { flex: 0 1 auto; min-width: 0; max-width: 92px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 9px var(--mono); color: var(--muted); }
+.check-cell .tag { flex-shrink: 0; }
+@media (max-width: 620px) { .check-grid { grid-template-columns: 1fr; } }
 .hint-row { display: flex; align-items: flex-start; gap: 7px; margin: 14px 3px; color: var(--muted); font-size: 10px; line-height: 1.8; }
 
 /* Toolbar fused into the panel top, with an icon search field. */
