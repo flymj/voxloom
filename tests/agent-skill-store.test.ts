@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
 import {
   chmodSync,
   existsSync,
@@ -51,6 +52,207 @@ function skillSource(
 
 const AGENT_A = "00000000-0000-4000-8000-000000000001";
 const AGENT_B = "00000000-0000-4000-8000-000000000002";
+
+async function inspector() {
+  const module = await import("../src/skills/agent-skill-store.ts");
+  expect(module.inspectAgentSkillPackage).toBeFunction();
+  return module.inspectAgentSkillPackage;
+}
+
+describe("read-only Agent Skill inspection", () => {
+  test("rejects Runtime-invalid permissions without scanning unselected siblings", async () => {
+    const inspect = await inspector();
+    const root = temporary("voxloom-inspect-runtime-parity-");
+    const source = skillSource(root, "research", "Read only");
+    writeFileSync(join(source, "SKILL.md"),
+      "---\nname: research\ndescription: Research\npermissions:\n  filesystem:\n    read: 123\n---\nBody\n");
+    const sibling = skillSource(root, "unselected", "Must not be read");
+    const store = new AgentSkillStore(join(root, "data"));
+    expect(() => store.install(AGENT_A, source)).toThrow(/permissions\.filesystem\.read/i);
+    const original = fs.openSync;
+    const reads: string[] = [];
+    const opens = spyOn(fs, "openSync").mockImplementation(((...args: Parameters<typeof fs.openSync>) => {
+      reads.push(String(args[0]));
+      return Reflect.apply(original, fs, args);
+    }) as typeof fs.openSync);
+    try {
+      const result = await inspect(source).catch(error => error);
+      expect(reads.some(path => path.startsWith(sibling))).toBe(false);
+      // Runtime validation consumes already-read input, not sibling discovery
+      // or a second filesystem preflight outside the request's read budget.
+      expect(result).toMatchObject({ code: "invalid" });
+    } finally { opens.mockRestore(); }
+  });
+
+  test("rejects an explicit Runtime ID that differs from the canonical Agent Skill identity", async () => {
+    const inspect = await inspector();
+    const root = temporary("voxloom-inspect-runtime-id-");
+    const source = skillSource(root, "release-notes", "Read only");
+    expect((await inspect(source)).name).toBe("release-notes");
+    writeFileSync(join(source, "SKILL.md"),
+      "---\nname: release-notes\nid: release.notes\ndescription: Release notes\n---\nBody\n");
+    expect((await inspect(source)).name).toBe("release-notes");
+    writeFileSync(join(source, "SKILL.md"),
+      "---\nname: release-notes\nid: another-skill\ndescription: Release notes\n---\nBody\n");
+    const result = await inspect(source).catch(error => error);
+    expect(result).toMatchObject({ code: "invalid", inspectedBytes: statSync(join(source, "SKILL.md")).size });
+    expect(String(result)).not.toContain(root);
+  });
+
+  test.each(["metadata", "resource-path"])("rejects invalid %s in read-only inspection", async (invalid) => {
+    const inspect = await inspector();
+    const root = temporary("voxloom-inspect-runtime-resources-");
+    const source = skillSource(root, "research", "Read only");
+    if (invalid === "metadata") writeFileSync(join(source, "SKILL.md"),
+      `---\nname: research\ndisplay_name: ${"x".repeat(2049)}\ndescription: Research\n---\nBody\n`);
+    else writeFileSync(join(source, "bad\\resource.txt"), "Invalid Runtime resource path");
+    const result = await inspect(source).catch(error => error);
+    expect({ ...result }).toMatchObject({ code: "invalid" });
+    expect(String(result)).not.toContain(root);
+  });
+
+  test("matches independent golden digests when only executable mode changes", async () => {
+    const inspect = await inspector();
+    const source = temporary("voxloom-inspect-mode-");
+    const manifest = join(source, "SKILL.md");
+    writeFileSync(manifest, "---\nname: research\ndescription: Research guidance\n---\nUse synthetic fixtures only.\n");
+    chmodSync(manifest, 0o600);
+    expect((await inspect(source)).digest).toBe("fc12ed825b6904b70e0781fb19382f9e4bfe38b7e9ac2e796dd2c5c4502f9bff");
+    chmodSync(manifest, 0o700);
+    expect((await inspect(source)).digest).toBe("b8b44c68ebf31e966b87acd8e85fa472f3ed9cd94ea89f71e6fde58138e40890");
+  });
+
+  test("observes cancellation during resource byte reads, accounting for the bytes already read", async () => {
+    const inspect = await inspector();
+    const root = temporary("voxloom-inspect-reading-abort-");
+    const source = skillSource(root, "research", "Read only");
+    const resource = join(source, "resource.bin");
+    writeFileSync(resource, Buffer.alloc(1024 * 1024));
+    const controller = new AbortController();
+    const originalOpen = fs.openSync;
+    const originalRead = fs.readSync;
+    let resourceFd = -1;
+    let readBytes = 0;
+    let resourceReads = 0;
+    const opens = spyOn(fs, "openSync").mockImplementation(((...args: Parameters<typeof fs.openSync>) => {
+      const fd = Reflect.apply(originalOpen, fs, args);
+      if (String(args[0]) === resource) resourceFd = fd;
+      return fd;
+    }) as typeof fs.openSync);
+    const reads = spyOn(fs, "readSync").mockImplementation(((...args: Parameters<typeof fs.readSync>) => {
+      const count = Reflect.apply(originalRead, fs, args);
+      readBytes += count;
+      if (args[0] === resourceFd) {
+        resourceReads++;
+        setImmediate(() => controller.abort(new Error(`private ${root}`)));
+      }
+      return count;
+    }) as typeof fs.readSync);
+    try {
+      const error = await inspect(source, { signal: controller.signal }).catch(error => error);
+      expect(resourceReads).toBe(1);
+      expect(readBytes).toBeGreaterThan(statSync(join(source, "SKILL.md")).size);
+      expect(error).toMatchObject({ code: "cancelled", inspectedBytes: readBytes });
+      expect(String(error)).not.toContain(root);
+    } finally { reads.mockRestore(); opens.mockRestore(); }
+  });
+
+  test("binds an opened resource to its current identity before reading any bytes", async () => {
+    const inspect = await inspector();
+    const root = temporary("voxloom-inspect-open-swap-");
+    const source = skillSource(root, "research", "Read only");
+    const resource = join(source, "resource.bin");
+    writeFileSync(resource, "original");
+    const originalOpen = fs.openSync;
+    const originalRead = fs.readSync;
+    let resourceFd = -1;
+    let resourceReads = 0;
+    const opens = spyOn(fs, "openSync").mockImplementation(((...args: Parameters<typeof fs.openSync>) => {
+      const fd = Reflect.apply(originalOpen, fs, args);
+      if (String(args[0]) === resource) {
+        resourceFd = fd;
+        fs.renameSync(resource, join(root, "old-resource"));
+        writeFileSync(resource, "replacement");
+      }
+      return fd;
+    }) as typeof fs.openSync);
+    const reads = spyOn(fs, "readSync").mockImplementation(((...args: Parameters<typeof fs.readSync>) => {
+      if (args[0] === resourceFd) resourceReads++;
+      return Reflect.apply(originalRead, fs, args);
+    }) as typeof fs.readSync);
+    try {
+      const error = await inspect(source).catch(error => error);
+      expect(error).toMatchObject({ code: "changed" });
+      expect(resourceReads).toBe(0);
+      expect(String(error)).not.toContain(root);
+    } finally { reads.mockRestore(); opens.mockRestore(); }
+  });
+
+  test("preserves safe callback failure categories and consumption", async () => {
+    const inspect = await inspector();
+    const source = skillSource(temporary("voxloom-inspect-callback-"), "research", "Read only");
+    for (const code of ["denied", "unreadable"] as const) {
+      const error = await inspect(source, {
+        validatePath() { throw Object.assign(new Error(`private ${source}`), { code }); },
+      }).catch(error => error);
+      expect(error).toMatchObject({ code, inspectedBytes: 0 });
+      expect(String(error)).not.toContain(source);
+    }
+  });
+
+  test("returns canonical metadata and the installed full-package digest without creating state", async () => {
+    const inspect = await inspector();
+    const root = temporary("voxloom-skill-inspection-");
+    const source = skillSource(root, "research", "Read only", {
+      "scripts/run.sh": { body: "#!/bin/sh\nexit 1\n", mode: 0o700 },
+    });
+    const expectedBytes = statSync(join(source, "SKILL.md")).size + statSync(join(source, "scripts/run.sh")).size;
+    const result = await inspect(join(source, "SKILL.md"), { maxTotalBytes: expectedBytes });
+    expect(result).toEqual({
+      name: "research", description: "research description", source,
+      totalBytes: expectedBytes, digest: expect.stringMatching(/^[a-f0-9]{64}$/),
+    });
+    const data = join(root, "absent-data");
+    expect(existsSync(data)).toBe(false);
+    expect(new AgentSkillStore(data).install(AGENT_A, source).digest).toBe(result.digest);
+  });
+
+  test("bounds reads and reports consumption even when manifest validation fails", async () => {
+    const inspect = await inspector();
+    const root = temporary("voxloom-skill-inspection-budget-");
+    const source = skillSource(root, "research", "Read only");
+    const size = statSync(join(source, "SKILL.md")).size;
+    const limited = await inspect(source, { maxTotalBytes: size - 1 }).catch(error => error);
+    expect(limited).toMatchObject({ code: "byte-limit", inspectedBytes: 0 });
+    writeFileSync(join(source, "SKILL.md"), "not YAML frontmatter");
+    const invalid = await inspect(source).catch(error => error);
+    expect(invalid).toMatchObject({ code: "invalid", inspectedBytes: 20 });
+    expect(String(invalid)).not.toContain(root);
+  });
+
+  test("observes cancellation inside a single package and never exposes the abort cause", async () => {
+    const inspect = await inspector();
+    const root = temporary("voxloom-skill-inspection-abort-");
+    const source = skillSource(root, "research", "Read only");
+    for (let index = 0; index < 100; index++) writeFileSync(join(source, `resource-${index}`), "resource");
+    const controller = new AbortController();
+    const pending = inspect(source, { signal: controller.signal });
+    setImmediate(() => controller.abort(new Error(`private ${root}`)));
+    const error = await pending.catch(error => error);
+    expect(error).toMatchObject({ code: "cancelled", inspectedBytes: expect.any(Number) });
+    expect(String(error)).not.toContain(root);
+  });
+
+  test("rejects symlink ancestors instead of canonicalizing them into authority", async () => {
+    const inspect = await inspector();
+    const root = temporary("voxloom-skill-inspection-links-");
+    const source = skillSource(root, "research", "Read only");
+    symlinkSync(root, join(root, "alias"));
+    const alias = join(root, "alias", source.slice(root.length + 1));
+    await expect(inspect(alias)).rejects.toThrow();
+    await expect(inspect(join(alias, "SKILL.md"))).rejects.toThrow();
+  });
+});
 
 describe("AgentSkillStore", () => {
   test("installs, lists, selects and scopes a package inside the supplied tenant data directory", () => {

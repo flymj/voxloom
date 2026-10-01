@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { cp, writeFile } from "node:fs/promises";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { cp, mkdir, writeFile } from "node:fs/promises";
 import { buildConsoleBundle } from "../../scripts/lib/console-bundle.ts";
 import type { AgentDraft, AgentRecord, AgentRequest, ModelChoices } from "../../src/admin/console/client/features/agents/model.ts";
 import { createEditor } from "../../src/admin/console/client/core/editor.ts";
@@ -25,7 +25,7 @@ const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
 async function fixture(noLocalModels = false) {
-  const root = mkdtempSync(join(tmpdir(), "voxloom-agent-ui-")); cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-agent-ui-"))); cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const host = await startAdminConsole({ paths: resolvePaths(root), port: 0, qcaReadiness: async () => qcaReady, runtimeConfig: async method => method === "runtime.config.get"
     ? { config: { providers: {}, catalog: noLocalModels ? {} : { "fixture:model": { provider: "fixture", model: "model" } } } }
     : method === "runtime.config.coding_models" ? { models: [] } : { ok: true } });
@@ -33,7 +33,7 @@ async function fixture(noLocalModels = false) {
   const scope = createScope();
   const api = createConsoleApi({ capture: () => ({ ...scope.capture(), principal: { kind: "operator", token: host.token } }),
     fetch: (path, init) => { const headers = new Headers(init.headers); headers.set("origin", host.origin); return fetch(host.origin + path, { ...init, headers }); }, onRejected() {} });
-  return { request: api.request, origin: host.origin, token: host.token };
+  return { request: api.request, origin: host.origin, token: host.token, root };
 }
 
 test("Agent data adapter creates, edits and toggles a real temporary Console Agent", async () => {
@@ -52,6 +52,23 @@ test("Agent data adapter creates, edits and toggles a real temporary Console Age
   const enabled = await m.toggleAgent(f.request, disabled, true);
   expect(enabled).toMatchObject({ enabled: true, revision: 4 });
   expect(await m.loadModels(f.request)).toMatchObject({ options: [{ id: "fixture:model", label: "fixture:model" }], efforts: {}, qca: qcaReady });
+});
+
+test("Agent adapter applies source skills and metadata in one real loopback registry revision", async () => {
+  const m = await model(), f = await fixture();
+  const original = await m.saveAgent(f.request, null, { ...m.emptyAgentDraft(), displayName: "Combined", modelId: "fixture:model" });
+  const path = join(f.root, "projects", "synthetic-skill"); await mkdir(path, { recursive: true });
+  await writeFile(join(path, "SKILL.md"), "---\nname: synthetic-skill\ndescription: Synthetic loopback guidance\n---\nOnly a test fixture.\n");
+  const { parseScan } = await import("../../src/admin/console/client/features/extensions/picker-model.ts");
+  const scan = parseScan(await f.request(`/agents/${original.agentId}/skill-sources/scan?rootId=projects&path=synthetic-skill`));
+  const source = scan.entries.find(entry => entry.status === "valid"); if (!source || source.status !== "valid") throw new Error("Expected synthetic source");
+  const ref = { name: source.name, digest: source.digest };
+  const pendingSkills = { retained: [], sources: [{ ...source, kind: "source" as const, sourceState: "current" as const }] };
+  const calls: Array<{ path: string; options: any }> = [];
+  const saved = await m.saveAgent(async (path, options) => { calls.push({ path, options }); return f.request(path, options); }, original, { ...m.agentDraft(original), displayName: "Atomic rename", skills: [ref], pendingSkills });
+  expect(saved).toMatchObject({ agentId: original.agentId, revision: 2, displayName: "Atomic rename", skills: [ref] });
+  expect(await m.loadAgents(f.request)).toEqual([saved]); expect(saved).not.toHaveProperty("pendingSkills");
+  expect(calls.filter(call => call.options?.method)).toEqual([{ path: `/agents/${original.agentId}/skills/apply`, options: { method: "POST", body: { expectedRevision: 1, sources: [{ rootId: source.rootId, relativePath: source.relativePath, digest: source.digest }], retained: [], agentPatch: { displayName: "Atomic rename" } } } }]);
 });
 
 test("session, preview proxy and real Agent service complete one authenticated workflow", async () => {
@@ -291,6 +308,16 @@ test("both disclosure toggles save independent PATCHes and state the machine-pat
     expect(h.calls.at(-1)).toEqual({ path: "/agents/" + h.original.agentId, options: { method: "PATCH", body: { expectedRevision: revision, [key]: value } } });
     expect(await h.persisted()).toMatchObject({ ...expected, revision: revision + 1 });
   }
+});
+
+test("exec checkbox roundtrips alongside assistant and coding through the real Agent service", async () => {
+  const h = await persistedEditor({ capabilityPacks: ["assistant", "coding"] }, { catalog: { "fixture:model": {} } });
+  const exec = h.byId("field-capability-exec"); expect(exec.checked).toBe(false);
+  exec.checked = true; exec.dispatch("change"); h.button("保存配置").click(); expect(await h.saved()).toBe(true);
+  expect((await h.persisted()).capabilityPacks).toEqual(["assistant", "coding", "exec"]);
+  expect(h.draft().capabilityPacks).toEqual(["assistant", "coding", "exec"]);
+  exec.checked = false; exec.dispatch("change"); h.button("保存配置").click(); expect(await h.saved()).toBe(true);
+  expect((await h.persisted()).capabilityPacks).toEqual(["assistant", "coding"]);
 });
 
 test("guided QCA creation selects real remote catalog IDs and canonical execution fields", async () => {

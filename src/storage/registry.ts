@@ -32,6 +32,14 @@ import type { CodingTaskMessageKind } from "../coding/task-model.ts";
 import { AnnouncementStore } from "../announcements/store.ts";
 import { ANNOUNCEMENT_INDEXES_DDL, ANNOUNCEMENT_MIGRATION_V43, ANNOUNCEMENT_MIGRATION_V50, ROBOT_TABLES_DDL } from "../announcements/schema.ts";
 import { NotifyRobotStore } from "../notify/robot-store.ts";
+import { TargetRegistry } from "../ops/target-registry.ts";
+import { EXECUTION_TARGET_TABLES_DDL } from "../ops/target-schema.ts";
+import { OpsTaskStore } from "../ops/ops-task-store.ts";
+import { OPS_TASK_TABLES_DDL } from "../ops/ops-task-schema.ts";
+import { TaskGrantStore, type TaskGrantAuthority } from "../ops/task-grant.ts";
+import { TASK_GRANT_TABLES_DDL } from "../ops/task-grant-schema.ts";
+import { RobotSubscriptionStore, ROBOT_SUBSCRIPTION_TABLES_DDL } from "../ops/robot-subscription.ts";
+import { RobotOutboxStore, ROBOT_OUTBOX_TABLES_DDL } from "../ops/robot-outbox.ts";
 import { ACCOUNT_SCHEMA, AccountStore } from "../accounts/store.ts";
 import { assertConversationFacadeAgent, canFrontConversation } from "../qca/remote-agent.ts";
 import {
@@ -61,7 +69,7 @@ function foregroundInstallationId(scope: string): string | null {
   return /^([^:]+):foreground(?::|$)/u.exec(scope)?.[1] ?? null;
 }
 
-export const REGISTRY_SCHEMA_VERSION = 53;
+export const REGISTRY_SCHEMA_VERSION = 55;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const ROUTINE_CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS routine_run_grants(
@@ -700,6 +708,11 @@ CREATE INDEX IF NOT EXISTS idx_agent_announcement_delivery_claim
     status,available_at,lease_until,created_at,announcement_id,ordinal
   );
 ${ROBOT_TABLES_DDL}
+${EXECUTION_TARGET_TABLES_DDL}
+${OPS_TASK_TABLES_DDL}
+${TASK_GRANT_TABLES_DDL}
+${ROBOT_SUBSCRIPTION_TABLES_DDL}
+${ROBOT_OUTBOX_TABLES_DDL}
 CREATE TABLE IF NOT EXISTS audit(
   audit_id TEXT PRIMARY KEY,
   action TEXT NOT NULL,
@@ -1823,6 +1836,14 @@ function canonicalRepositoryIdentities(values: readonly string[], allowMissing =
   return [...new Set(canonical)].sort();
 }
 
+function assertInstallationAgent(agent: AgentDefinition, provider: Provider): void {
+  if (provider === "board") {
+    if (agent.kind !== "local") throw new Error("Board bindings require a local Agent");
+    return;
+  }
+  assertConversationFacadeAgent(agent, "a conversation binding");
+}
+
 export class Registry {
   private constructor(private readonly db: Database) {}
   /** Test seam: runs inside the v48 → v49 migration transaction (M4 crash case (a)). */
@@ -2852,6 +2873,44 @@ export class Registry {
           dropColumnIfPresent(db, "account_access_tokens", "push_initiate");
           current = 53;
         }
+        if (current === 53) {
+          // Board is a distinct internal channel. Keep historical migrations
+          // unchanged and preserve every existing connection identity/value.
+          db.exec(`
+            ALTER TABLE connections RENAME TO connections_v53;
+            CREATE TABLE connections(
+              connection_id TEXT PRIMARY KEY,
+              provider TEXT NOT NULL CHECK(provider IN ('dingtalk','feishu','workbench','pzone','chat','board')),
+              display_name TEXT NOT NULL,
+              client_id TEXT NOT NULL,
+              robot_code TEXT NOT NULL,
+              secret_ref TEXT NOT NULL,
+              secret_generation INTEGER NOT NULL,
+              enabled INTEGER NOT NULL,
+              revision INTEGER NOT NULL,
+              health TEXT NOT NULL DEFAULT 'stopped',
+              health_detail TEXT NOT NULL DEFAULT '',
+              default_agent_id TEXT,
+              streaming_card_template_id TEXT,
+              coding_card_template_id TEXT,
+              streaming_card_content_key TEXT NOT NULL DEFAULT 'content',
+              reaction_emotion_id TEXT,
+              reaction_background_id TEXT,
+              reaction_emoji TEXT,
+              health_checked_at INTEGER NOT NULL DEFAULT 0,
+              updated_at INTEGER NOT NULL
+            );
+            INSERT INTO connections(connection_id,provider,display_name,client_id,robot_code,secret_ref,secret_generation,enabled,revision,health,health_detail,default_agent_id,streaming_card_template_id,coding_card_template_id,streaming_card_content_key,reaction_emotion_id,reaction_background_id,reaction_emoji,health_checked_at,updated_at)
+              SELECT connection_id,provider,display_name,client_id,robot_code,secret_ref,secret_generation,enabled,revision,health,health_detail,default_agent_id,streaming_card_template_id,coding_card_template_id,streaming_card_content_key,reaction_emotion_id,reaction_background_id,reaction_emoji,health_checked_at,updated_at FROM connections_v53;
+            DROP TABLE connections_v53;
+          `);
+          current = 54;
+        }
+        if (current === 54) {
+          db.exec(ROBOT_SUBSCRIPTION_TABLES_DDL);
+          db.exec(ROBOT_OUTBOX_TABLES_DDL);
+          current = 55;
+        }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
         }
@@ -2915,6 +2974,31 @@ export class Registry {
 
   notifyRobots(): NotifyRobotStore {
     return new NotifyRobotStore(this.db);
+  }
+
+  executionTargets(): TargetRegistry {
+    return new TargetRegistry(this.db);
+  }
+
+  opsTasks(now: () => number = Date.now): OpsTaskStore {
+    return new OpsTaskStore(this.db, { now });
+  }
+
+  taskGrants(authority: TaskGrantAuthority, now: () => number = Date.now): TaskGrantStore {
+    return new TaskGrantStore(this.db, { now, authority });
+  }
+
+  robotSubscriptions(): RobotSubscriptionStore {
+    return new RobotSubscriptionStore(this.db);
+  }
+
+  robotOutbox(): RobotOutboxStore {
+    return new RobotOutboxStore(this.db);
+  }
+
+  /** Compose synchronous domain-store writes; never perform external I/O here. */
+  atomic<T>(operation: () => T & (T extends PromiseLike<unknown> ? never : unknown)): T {
+    return this.db.transaction(operation).immediate();
   }
 
   accounts(): AccountStore {
@@ -4599,7 +4683,7 @@ export class Registry {
       const discovery = this.getDiscovered(connectionId, conversationId);
       if (connection === null || !connection.enabled) throw new Error("active connection not found");
       if (agent === null || !agent.enabled) throw new Error("active Agent not found");
-      assertConversationFacadeAgent(agent, "a conversation binding");
+      assertInstallationAgent(agent, connection.provider);
       if (discovery === null) throw new Error("discovered conversation not found");
       const existing = this.findInstallation(connection.provider, connectionId, conversationId);
       const binding = this.#validateBinding(agentId, options, existing);
@@ -4785,7 +4869,7 @@ export class Registry {
         throw new RevisionConflictError("binding revision conflict");
       }
       if (agent === null || !agent.enabled) throw new Error("active Agent not found");
-      assertConversationFacadeAgent(agent, "a conversation binding");
+      assertInstallationAgent(agent, current.provider);
       const bindingInput: InstallationBindingOptions = {
         ...options,
         agentRevisionPolicy:

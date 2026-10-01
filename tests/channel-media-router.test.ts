@@ -70,3 +70,17 @@ test("media routing rejects an unknown connection", async () => {
     kind: "image",
   })).rejects.toThrow("channel connection unknown is not active");
 });
+
+test("an unregistered board transport is refused without becoming an active connection", async () => {
+  const fixture = makeDispatchFixture();
+  const router = new ChannelRouter({
+    dingtalk: fixture.channel, feishu: fixture.channel, pzone: fixture.channel,
+    workbench: fixture.channel, chat: fixture.channel,
+  });
+  const board = { ...fixture.registry.getConnection("c1")!, connectionId: "board-only", provider: "board" as const };
+  await expect(router.connect(board)).rejects.toThrow("channel provider board is not registered");
+  expect(router.health(board.connectionId).state).toBe("stopped");
+  expect(router.capabilities(board.connectionId)).toMatchObject({ directSend: false, streamingMessage: false });
+  await expect(router.fetchInboundMedia({ connectionId: board.connectionId, downloadCode: "private", kind: "file" }))
+    .rejects.toThrow("channel connection board-only is not active");
+});

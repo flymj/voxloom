@@ -17,6 +17,8 @@ import { createKnowledgePage } from "./features/knowledge/index.ts";
 import { createManagedKnowledgePage } from "./features/managed-knowledge/index.ts";
 import { createWorkspacesPage } from "./features/workspaces/index.ts";
 import { createExtensionsPage } from "./features/extensions/index.ts";
+import { createOpsPage } from "./features/ops/index.ts";
+import { createExecutionTargetsPage } from "./features/execution-targets/index.ts";
 import { createSettingsPage } from "./features/settings/index.ts";
 import { createAccountsPage } from "./features/accounts/index.ts";
 import { createProvisionsPage } from "./features/provisions/index.ts";
@@ -35,6 +37,8 @@ const features = {
   knowledge: { label: "知识与经验", create: createKnowledgePage, operatorOnly: false },
   workspaces: { label: "工作区", create: createWorkspacesPage, operatorOnly: false },
   extensions: { label: "技能", create: createExtensionsPage, operatorOnly: false },
+  ops: { label: "任务看板", create: createOpsPage, operatorOnly: false },
+  targets: { label: "执行机器", create: createExecutionTargetsPage, operatorOnly: false },
   settings: { label: "设置", create: createSettingsPage, operatorOnly: false },
   accounts: { label: "帐号管理", create: createAccountsPage, operatorOnly: true },
   provisions: { label: "平台供给", create: createProvisionsPage, operatorOnly: true },
@@ -44,9 +48,9 @@ type FeatureKey = keyof typeof features;
    "agents" is the shell-owned list page, not a feature. */
 const navLayout: ReadonlyArray<{ section: string | null; items: ReadonlyArray<{ key: FeatureKey | "agents"; icon: string }> }> = [
   { section: null, items: [{ key: "agents", icon: "agents" }] },
-  { section: "运行", items: [{ key: "overview", icon: "pulse" }, { key: "installations", icon: "chat" }, { key: "runs", icon: "runs" }, { key: "telemetry", icon: "chart" }] },
+  { section: "运行", items: [{ key: "overview", icon: "pulse" }, { key: "ops", icon: "board" }, { key: "installations", icon: "chat" }, { key: "runs", icon: "runs" }, { key: "telemetry", icon: "chart" }] },
   { section: "自动化", items: [{ key: "routines", icon: "clock" }, { key: "announcements", icon: "megaphone" }, { key: "robots", icon: "send" }] },
-  { section: "资源", items: [{ key: "connections", icon: "link" }, { key: "library", icon: "library" }, { key: "knowledge", icon: "book" }, { key: "workspaces", icon: "folder" }, { key: "extensions", icon: "tool" }] },
+  { section: "资源", items: [{ key: "connections", icon: "link" }, { key: "library", icon: "library" }, { key: "knowledge", icon: "book" }, { key: "targets", icon: "server" }, { key: "workspaces", icon: "folder" }, { key: "extensions", icon: "tool" }] },
   { section: null, items: [{ key: "settings", icon: "settings" }] },
   { section: "平台", items: [{ key: "accounts", icon: "user" }, { key: "provisions", icon: "model" }] },
 ];
@@ -152,7 +156,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     return settled && valid();
   }
   function current(epoch: number) { return !disposed && epoch === generation && session.view().status === "ready"; }
-  function resetEditor() { offEditor?.(); offEditor = null; editor?.reset(); editor = null; editorUI = null; editorReloading = false; }
+  function resetEditor() { offEditor?.(); offEditor = null; editorUI?.dispose(); editor?.reset(); editor = null; editorUI = null; editorReloading = false; }
   function reset() {
     generation++; loadEpoch++; modelEpoch++; navEpoch++; actionEpoch++;
     historyNavigation = null;
@@ -519,7 +523,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     if (value.page === "feature") { listUI = null; renderFeature(value.key); return; }
     if (activeFeature) resetFeature();
     if (value.page === "list") {
-      editorUI = null;
+      editorUI?.dispose(); editorUI = null;
       const activeList = () => current(epoch) && listUI === list && route(currentHash).page === "list";
       const list = createAgentList(filters, {
         create: () => { if (activeList()) void navigate("#agents/new"); },
@@ -556,7 +560,14 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
           if (decision !== "confirm") throw new ApiError(0, "cancelled", "已取消公开保存，草稿已保留。");
         }
         assert(); loadEpoch++; loading = false;
-        const saved = await saveAgent(request, original, input.value);
+        const saved = await saveAgent(request, original, input.value, {
+          guard: assert,
+          async confirmReplacement(names) {
+            assert();
+            const decision = await dialogs.ask("替换已安装技能？", `以下同名技能的已安装内容将被替换：${names.join("、")}。已有固定快照仍保留；仅本次顶部保存会安装并应用新选择，不会运行 Agent。`, [["cancel", "保留草稿"], ["confirm", "确认替换并保存"]], "cancel");
+            assert(); return decision === "confirm";
+          },
+        });
         assert();
         // A blocked Back may already be at the list while its restoring go()
         // is still queued. Wait for the actual source entry, not just our
@@ -584,9 +595,15 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     if (!pageHost || editor !== instance || !instance.view().draft) return;
     const epoch = generation, viewEpoch = ++editorViewEpoch, snapshot = instance.view();
     const section = editorUI?.section() ?? "basic";
-    const valid = () => current(epoch) && editor === instance && !editorReloading && viewEpoch === editorViewEpoch
+    editorUI?.dispose();
+    const live = () => current(epoch) && editor === instance && viewEpoch === editorViewEpoch
       && instance.view().objectId === snapshot.objectId && instance.view().revision === snapshot.revision;
+    const valid = () => live() && !editorReloading;
+    const guard = () => { if (!live()) throw staleScope(); };
     editorUI = createAgentEditor(snapshot, models, modelMessage, {
+      skills: { isCurrent: live, guard, request: async (path, options) => {
+        guard(); const result = await request(path, options); guard(); return result;
+      } },
       change: draft => { if (valid()) { instance.change(draft); notice(""); } },
       save: () => { if (valid()) void instance.save(); },
       back: () => { if (valid()) void navigate(returnHash); },
@@ -599,6 +616,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       },
     }, section);
     pageHost.replaceChildren(editorUI.node); editorUI.update(instance.view(), editorReloading);
+    void editorUI.load();
   }
   async function reloadEditor(instance: Editor) {
     const epoch = generation, initial = instance.view(), navigation = ++navEpoch;

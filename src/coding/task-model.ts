@@ -107,7 +107,7 @@ export interface CodingTaskRecord {
     modelId: string;
     // Older durable snapshots omit this key; null is the execution fallback.
     thinkingEffort?: AgentDefinition["thinkingEffort"];
-    capabilityPacks: Array<"assistant" | "coding">;
+    capabilityPacks: AgentDefinition["capabilityPacks"];
     codingExecutionMode: CodingExecutionMode;
     limits: AgentLimits;
     /**

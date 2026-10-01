@@ -1,5 +1,7 @@
 import { ApiError } from "../../core/errors.ts";
 import type { ApiOptions } from "../../core/api.ts";
+import { parseCatalog, sameRefs } from "../extensions/model.ts";
+import { parseApply, selectionIssues, selectionValue, type SkillSelectionDraft } from "../extensions/picker-model.ts";
 
 export const effortValues = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] as const;
 export type Effort = typeof effortValues[number];
@@ -7,10 +9,12 @@ export const limitKeys = ["maxConcurrentTasks", "maxChildAgentsPerTask", "maxTas
 export type AgentLimits = Record<typeof limitKeys[number], number | null>;
 export interface AgentDraft {
   displayName: string; instructions: string; modelId: string; thinkingEffort: Effort | null;
-  capabilityPacks: Array<"assistant" | "coding">; codingExecutionMode: "background" | "foreground";
+  capabilityPacks: Array<"assistant" | "coding" | "exec">; codingExecutionMode: "background" | "foreground";
   limits: AgentLimits; knowloomKbs: string[]; discloseKnowledgeSources: boolean; discloseCodePaths: boolean;
   dreamTime: string | null; kind: "local" | "qca"; qcaAgentId: string; qcaEnvironmentId: string;
   pzoneAccess: "off" | "registered" | "public"; skills: Array<{ name: string; digest: string }>;
+  /** Editor-only provenance. Never part of an Agent create/PATCH payload. */
+  pendingSkills?: SkillSelectionDraft | undefined;
 }
 export interface AgentRecord extends AgentDraft { agentId: string; enabled: boolean; revision: number }
 export interface QcaCatalog {
@@ -51,13 +55,21 @@ function object(value: unknown): value is Record<string, unknown> { return value
 function invalidResponse(): ApiError { return new ApiError(502, "invalid_response", "Agent 数据格式异常，请重新加载。"); }
 const bounded = (value: unknown, min: number, max: number): value is string => typeof value === "string" && value.trim().length >= min && value.trim().length <= max;
 
+export function validateAgentSkills(value: AgentDraft, isNew: boolean): string | null {
+  if (!value.pendingSkills) return null;
+  if (isNew) return "请先创建 Agent，再选择技能。";
+  if (value.kind === "qca") return "仍有本地技能草稿；请切回本地保存或取消选择后，再转换为 QCA。";
+  return selectionIssues(value.pendingSkills)[0] ?? (!sameRefs(value.skills, selectionValue(value.pendingSkills).skills) ? "技能预览与选择草稿不一致，请重新检查。" : null);
+}
 export function validateAgentDraft(value: AgentDraft, isNew: boolean): string | null {
+  const skillError = validateAgentSkills(value, isNew);
+  if (skillError) return skillError;
   if (!bounded(value.displayName, 1, 120)) return "请填写名称（最多 120 个字符）。";
   if (!bounded(value.modelId, 1, 200)) return "请选择模型。";
   if (!bounded(value.instructions, isNew ? 0 : 1, 64_000)) return "请检查指令内容（最多 64000 个字符）。";
   if (!["local", "qca"].includes(value.kind) || !["off", "registered", "public"].includes(value.pzoneAccess)) return "Agent 类型或可见范围无效。";
   if (value.thinkingEffort !== null && !effortValues.includes(value.thinkingEffort)) return "思考强度无效。";
-  if (!Array.isArray(value.capabilityPacks) || value.capabilityPacks.length < 1 || value.capabilityPacks.length > 2 || new Set(value.capabilityPacks).size !== value.capabilityPacks.length || value.capabilityPacks.some(item => !["assistant", "coding"].includes(item))) return "至少选择一种能力。";
+  if (!Array.isArray(value.capabilityPacks) || value.capabilityPacks.length < 1 || value.capabilityPacks.length > 3 || new Set(value.capabilityPacks).size !== value.capabilityPacks.length || value.capabilityPacks.some(item => !["assistant", "coding", "exec"].includes(item))) return "至少选择一种能力。";
   if (!["background", "foreground"].includes(value.codingExecutionMode)) return "编程执行方式无效。";
   if (!object(value.limits) || limitKeys.some(key => value.limits[key] !== null && (!Number.isSafeInteger(value.limits[key]) || value.limits[key]! <= 0))) return "限制必须为空或正整数。";
   if (!Array.isArray(value.knowloomKbs) || value.knowloomKbs.length > 16 || value.knowloomKbs.some(id => !bounded(id, 1, 512)) || new Set(value.knowloomKbs).size !== value.knowloomKbs.length) return "知识库标识无效或重复（最多 16 个）。";
@@ -83,9 +95,13 @@ export function parseAgent(payload: unknown): AgentRecord {
   if (validateAgentDraft(draft, false)) throw invalidResponse();
   return { ...draft, agentId: payload.agentId, revision: payload.revision as number, enabled: payload.enabled };
 }
-export function agentDraft(agent: AgentRecord): AgentDraft {
-  const { agentId: _id, enabled: _enabled, revision: _revision, ...draft } = agent;
-  return structuredClone(draft);
+export function agentDraft(agent: AgentRecord | AgentDraft): AgentDraft {
+  // A persisted-field allowlist also excludes editor state from untyped callers.
+  const draft = emptyAgentDraft();
+  for (const key of Object.keys(draft) as Array<keyof AgentDraft>) {
+    (draft as unknown as Record<string, unknown>)[key] = structuredClone(agent[key]);
+  }
+  return draft;
 }
 export async function loadAgents(request: AgentRequest): Promise<AgentRecord[]> {
   const payload = await request("/agents");
@@ -94,15 +110,58 @@ export async function loadAgents(request: AgentRequest): Promise<AgentRecord[]> 
   if (new Set(agents.map(agent => agent.agentId)).size !== agents.length) throw invalidResponse();
   return agents;
 }
-export async function saveAgent(request: AgentRequest, original: AgentRecord | null, draft: AgentDraft): Promise<AgentRecord> {
+export interface AgentSaveOptions {
+  guard?(): void;
+  confirmReplacement?(names: string[]): Promise<boolean>;
+}
+export async function saveAgent(request: AgentRequest, original: AgentRecord | null, draft: AgentDraft, options: AgentSaveOptions = {}): Promise<AgentRecord> {
   const error = validateAgentDraft(draft, original === null);
   if (error) throw new ApiError(0, "invalid_request", error);
-  const normalized = structuredClone(draft);
+  const normalized = agentDraft(draft);
   normalized.displayName = normalized.displayName.trim(); normalized.modelId = normalized.modelId.trim(); normalized.instructions = normalized.instructions.trim();
   const body: Record<string, unknown> = original === null ? { ...normalized } : { expectedRevision: original.revision };
   if (original === null && normalized.instructions === "") delete body.instructions;
   if (original !== null) for (const key of Object.keys(normalized) as Array<keyof AgentDraft>) {
     if (JSON.stringify(normalized[key]) !== JSON.stringify(original[key])) body[key] = normalized[key];
+  }
+  if (original && draft.pendingSkills) {
+    const base = "/agents/" + encodeURIComponent(original.agentId), selection = selectionValue(draft.pendingSkills);
+    const { expectedRevision: _revision, skills: _skills, ...agentPatch } = body;
+    try {
+      options.guard?.();
+      let replaceNames: string[] = [];
+      if (selection.sources.length) {
+        // Read installed packages, not selected frozen snapshots. The server
+        // still authoritatively checks revision, sources and overwrite races.
+        const installed = parseCatalog(await request(base + "/skills")).skills;
+        options.guard?.();
+        replaceNames = [...new Set(draft.pendingSkills.sources.filter(source => installed.some(skill => skill.name === source.name && skill.digest !== source.digest)).map(source => source.name))];
+        if (replaceNames.length) {
+          const confirmed = await options.confirmReplacement?.([...replaceNames]);
+          options.guard?.();
+          if (!confirmed) throw new ApiError(0, "cancelled", "未确认替换已安装技能，草稿已保留。");
+        }
+      }
+      options.guard?.();
+      const payload = await request(base + "/skills/apply", { method: "POST", body: { expectedRevision: original.revision, sources: selection.sources, retained: selection.retained, agentPatch, ...(replaceNames.length ? { replaceNames } : {}) } });
+      options.guard?.();
+      if (!object(payload)) throw invalidResponse();
+      let applied: ReturnType<typeof parseApply>;
+      try { applied = parseApply(payload); } catch { throw invalidResponse(); }
+      const saved = parseAgent(payload.agent);
+      if (saved.agentId !== original.agentId || applied.agentId !== saved.agentId || applied.revision !== saved.revision || saved.revision <= original.revision || !sameRefs(applied.skills, saved.skills)) throw invalidResponse();
+      return saved;
+    } catch (error) {
+      if (error instanceof ApiError) {
+        // Transport details contain only bounded, validated refs. Keep this
+        // evidence even when a later status read is unavailable; Editor renders
+        // the message as text and does not expose structured error details.
+        const installed = error.details?.installedUnselected ?? [];
+        const summary = installed.length ? " 已安装但未选中：" + installed.slice(0, 64).map(ref => ref.name + " · " + ref.digest.slice(0, 12)).join("；") + "。安装不代表技能选择已保存。" : "";
+        throw new ApiError(error.status, error.code, "Agent 已存在；" + (error.code === "invalid_response" ? "技能应用尚未确认，请重新读取。" : "技能选择尚未应用，元数据与选择草稿已保留。") + error.message + summary, error.details);
+      }
+      throw new ApiError(0, "request_failed", "Agent 已存在；技能应用尚未确认，元数据与选择草稿已保留。请检查后重试。");
+    }
   }
   const payload = await request(original === null ? "/agents" : "/agents/" + encodeURIComponent(original.agentId), { method: original === null ? "POST" : "PATCH", body });
   const saved = parseAgent(payload);

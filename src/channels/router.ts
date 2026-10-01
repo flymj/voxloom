@@ -20,22 +20,25 @@ import type {
 // each connection's provider; every later call routes by connectionId, so
 // the dispatcher and schedulers keep talking to one ChannelAdapter surface.
 export class ChannelRouter implements ChannelAdapter {
-  readonly #adapters: Record<Provider, ChannelAdapter>;
+  // Board delivery is installed by the task host, never borrowed from a chat
+  // adapter. Existing transport fleets remain valid until that host is wired.
+  readonly #adapters: Record<Exclude<Provider, "board">, ChannelAdapter> & { board?: ChannelAdapter };
   readonly #providers = new Map<string, Provider>();
 
-  constructor(adapters: Record<Provider, ChannelAdapter>) {
-    this.#adapters = adapters;
+  constructor(adapters: Record<Exclude<Provider, "board">, ChannelAdapter> & { board?: ChannelAdapter }) {
+    this.#adapters = { ...adapters };
   }
 
   async connect(connection: ChannelConnection): Promise<void> {
+    const adapter = this.#forProvider(connection.provider);
+    await adapter.connect(connection);
     this.#providers.set(connection.connectionId, connection.provider);
-    await this.#adapters[connection.provider].connect(connection);
   }
 
   async disconnect(connectionId: string): Promise<void> {
     const provider = this.#providers.get(connectionId);
     if (provider === undefined) return;
-    await this.#adapters[provider].disconnect(connectionId);
+    await this.#forProvider(provider).disconnect(connectionId);
   }
 
   health(connectionId: string): ChannelHealth {
@@ -43,7 +46,7 @@ export class ChannelRouter implements ChannelAdapter {
     if (provider === undefined) {
       return { state: "stopped", detail: "", updatedAt: Date.now() };
     }
-    return this.#adapters[provider].health(connectionId);
+    return this.#forProvider(provider).health(connectionId);
   }
 
   capabilities(connectionId: string): ChannelCapabilities {
@@ -62,7 +65,7 @@ export class ChannelRouter implements ChannelAdapter {
         templateDigest: null,
       };
     }
-    return this.#adapters[provider].capabilities(connectionId);
+    return this.#forProvider(provider).capabilities(connectionId);
   }
 
   async fetchInboundMedia(input: InboundMediaRequest): Promise<InboundMedia> {
@@ -122,6 +125,12 @@ export class ChannelRouter implements ChannelAdapter {
     if (provider === undefined) {
       throw new Error(`channel connection ${connectionId} is not active`);
     }
-    return this.#adapters[provider];
+    return this.#forProvider(provider);
+  }
+
+  #forProvider(provider: Provider): ChannelAdapter {
+    const adapter = this.#adapters[provider];
+    if (adapter === undefined) throw new Error(`channel provider ${provider} is not registered`);
+    return adapter;
   }
 }

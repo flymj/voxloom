@@ -31,6 +31,8 @@ const ICON_PATHS: Record<string, ReadonlyArray<IconNode>> = {
   user: [["circle", { cx: "12", cy: "8", r: "4" }], ["path", { d: "M4 21c0-4 3.6-6 8-6s8 2 8 6" }]],
   search: [["circle", { cx: "10.5", cy: "10.5", r: "6.5" }], ["path", { d: "m16 16 5 5" }]],
   check: [["path", { d: "m5 12 4 4L19 6" }]],
+  board: [["path", { d: "M4 4h4v9H4zM10 4h4v14h-4zM16 4h4v6h-4z" }]],
+  server: [["rect", { x: "3", y: "4", width: "18", height: "6", rx: "1.5" }], ["rect", { x: "3", y: "14", width: "18", height: "6", rx: "1.5" }], ["path", { d: "M7 7h.01M7 17h.01" }]],
 };
 export function icon(name: string): SVGSVGElement {
   const svg = document.createElementNS(SVG_NS, "svg");

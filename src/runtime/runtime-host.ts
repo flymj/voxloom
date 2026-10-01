@@ -256,9 +256,17 @@ export type RuntimeCapability = "read" | "write";
 export function codingTaskRequestedCapabilities(
   _requiresWrite: boolean,
 ): readonly RuntimeCapability[] {
-  // Builtin Runtime must match Aerie CLI full_access. VoxLoom has no
-  // Plan-approval host, and Aerie caps read_only at Plan. requiresWrite stays
-  // a prompt/TaskSpec fence, not a missing checkpoint coordinator.
+  // KNOWN ACCEPTED LIMITATION (audit 2026-10-01): the session ceiling is
+  // write-eligible Build even for requiresWrite=false coding tasks, because the
+  // embedded Runtime has no Plan-approval host and a plan/read-only coding run
+  // only completes unattended via execution_contract=unattended_read_only, which
+  // additionally requires a BOUND workspace (run-submission gate) — wiring it is a
+  // Runtime-admission redesign validated separately. The over-grant is bounded:
+  // repository scope for read-only tasks is fenced to read_only (intake v3 +
+  // repositories accessMode), and requiresWrite remains the fence that keeps
+  // commit/push/deploy/delete/force/prod/public out of read-only tasks.
+  // Follow-up: send execution_contract=unattended_read_only for bound read-only
+  // coding tasks, then honor requiresWrite here.
   return ["read", "write"];
 }
 
@@ -357,6 +365,18 @@ export interface RuntimeHostOptions {
   webAccess?: () => WebAccessBinding | null;
   /** Credential values that must never leave in a robot push (robot_push dry-run checks). */
   knownSecrets?: () => readonly string[];
+  /**
+   * Ops task remote execution: host-only readers of current task/target
+   * authority. Registered as Runtime's `remoteExecution` host option; the
+   * per-call identity still arrives only through a dispatch binding.
+   */
+  remoteExecution?: inProcess.RemoteExecutionHostServices;
+  /**
+   * Ops task remote execution: host-owned credential resolution, protected
+   * run-log sink and global redaction. Registered as Runtime's
+   * `remoteExecutionBackend` host option.
+   */
+  remoteExecutionBackend?: inProcess.RemoteExecutionBackendServices;
   /**
    * M6: the process's workspace manager, for the group_memory tool and its
    * grants. Absent, the host opens its own manager on paths.workspacesDir.
@@ -613,6 +633,15 @@ function normalizedRuntimeLimits(
   return limits;
 }
 
+const OPS_DISPATCH_METHODS = new Set([
+  "runtime.coding.create_unbound_session",
+  "runtime.coding.submit_run",
+  "runtime.coding.cancel_run",
+  "runtime.coding.run_events",
+  "runtime.coding.get_run",
+  "runtime.coding.lookup_submission",
+]);
+
 export class RuntimeHost implements CodingRuntimePort {
   readonly capabilities: NonNullable<CodingRuntimePort["capabilities"]> = {};
   readonly #handle: inProcess.InProcessRuntimeHandle;
@@ -719,6 +748,15 @@ export class RuntimeHost implements CodingRuntimePort {
       if (options.modelGateway !== undefined) {
         runtimeOptions.modelGateway = options.modelGateway;
       }
+      // Ops task remote execution ports are host-level singletons: one facade
+      // routes each Runtime call to the ports registered for the task identity
+      // Runtime presented. Runtime validates both shapes eagerly at startup.
+      if (options.remoteExecution !== undefined) {
+        runtimeOptions.remoteExecution = options.remoteExecution;
+      }
+      if (options.remoteExecutionBackend !== undefined) {
+        runtimeOptions.remoteExecutionBackend = options.remoteExecutionBackend;
+      }
       const handle = inProcess.startInProcessRuntime(runtimeOptions);
       const host = new RuntimeHost(handle, options, previousPackRoots, agentSkillManager, workspaces);
       try {
@@ -801,6 +839,21 @@ export class RuntimeHost implements CodingRuntimePort {
       throw new Error("Runtime configuration dispatch only accepts runtime.config methods");
     }
     return await this.#dispatchResult(method, params);
+  }
+
+  /** Trusted in-process dispatch for the board task worker. The allowlist is the
+   * worker's whole surface; per-call host identity (the remote execution binding)
+   * travels only through the dispatch options, never through public parameters. */
+  async dispatchOps(
+    method: string,
+    params: Record<string, unknown> = {},
+    options?: inProcess.InProcessDispatchOptions,
+  ): Promise<RpcResponse> {
+    if (this.#closed) throw new Error("VoxLoom RuntimeHost is closed");
+    if (!OPS_DISPATCH_METHODS.has(method)) {
+      throw new Error(`Ops dispatch only accepts ${[...OPS_DISPATCH_METHODS].join(", ")}`);
+    }
+    return await this.#dispatch(method, params, options);
   }
 
   async supportsImageInput(modelId: string): Promise<boolean> {

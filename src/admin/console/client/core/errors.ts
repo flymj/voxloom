@@ -1,5 +1,12 @@
+export interface ApiMutationDetails {
+  readonly draftPreserved: true;
+  readonly selectionChanged: false;
+  readonly installedUnselected: readonly { readonly name: string; readonly digest: string }[];
+  readonly currentRevision?: number;
+}
+
 export class ApiError extends Error {
-  constructor(readonly status: number, readonly code: string, message: string) {
+  constructor(readonly status: number, readonly code: string, message: string, readonly details?: ApiMutationDetails) {
     super(message);
     this.name = "ApiError";
   }
@@ -22,7 +29,51 @@ const messages = Object.freeze({
   INVALID_INPUT: "请检查输入内容。",
 });
 
+const skillMessages = Object.freeze({
+  invalid_request: "技能配置参数无效，请检查后重试。",
+  agent_not_found: "Agent 已不存在，请重新读取。",
+  local_skills_unsupported: "该 Agent 不支持本地 Skill。",
+  source_denied: "来源不在当前账号的授权范围内。",
+  source_unavailable: "来源目录不可用，请重新浏览。",
+  source_changed: "来源内容已变化，请重新扫描并确认版本。",
+  skill_conflict: "存在同名不同版本的 Skill，请明确选择。",
+  skill_limit: "已选 Skill 超过上限，请减少选择。",
+  overwrite_required: "覆盖同名 Skill 需要明确确认。",
+  retained_invalid: "保留的 Skill 快照不可用，请重新读取。",
+  inspection_limit: "来源扫描超过上限，请缩小范围。",
+  request_cancelled: "技能应用已中止，草稿已保留。",
+  prepare_failed: "技能准备失败，选择未保存。",
+  install_failed: "技能安装未全部完成，请核对已安装但未启用的项目。",
+  scope_invalid: "技能选择未通过校验，请重新读取。",
+  revision_conflict: "内容已变化，请核对最新版本。",
+  apply_failed: "技能配置未保存，草稿已保留。",
+});
+
+function skillMutationError(status: number, value: unknown): ApiError | null {
+  if (status < 400 || status > 599 || status === 401 || !value || typeof value !== "object" || Array.isArray(value)) return null;
+  const row = value as Record<string, unknown>;
+  if (typeof row.code !== "string" || !Object.hasOwn(skillMessages, row.code) || row.draftPreserved !== true ||
+    row.selectionChanged !== false || !Array.isArray(row.installedUnselected) || row.installedUnselected.length > 64) return null;
+  const refs: Array<{ name: string; digest: string }> = [];
+  const seen = new Set<string>();
+  for (const item of row.installedUnselected) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+    const ref = item as Record<string, unknown>;
+    if (typeof ref.name !== "string" || ref.name.length > 128 || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/u.test(ref.name) ||
+      typeof ref.digest !== "string" || !/^[0-9a-f]{64}$/u.test(ref.digest) || seen.has(ref.name)) return null;
+    seen.add(ref.name); refs.push(Object.freeze({ name: ref.name, digest: ref.digest }));
+  }
+  if (row.currentRevision !== undefined && (typeof row.currentRevision !== "number" || !Number.isSafeInteger(row.currentRevision) || row.currentRevision < 1)) return null;
+  const details: ApiMutationDetails = Object.freeze({
+    draftPreserved: true, selectionChanged: false, installedUnselected: Object.freeze(refs),
+    ...(row.currentRevision === undefined ? {} : { currentRevision: row.currentRevision as number }),
+  });
+  return new ApiError(status, row.code, skillMessages[row.code as keyof typeof skillMessages], details);
+}
+
 export function responseError(status: number, payload: unknown): ApiError {
+  const skillError = skillMutationError(status, payload);
+  if (skillError !== null) return skillError;
   const raw = payload !== null && typeof payload === "object" ? (payload as { code?: unknown }).code : undefined;
   // An allowlisted server code wins over the 401 default: the auth endpoints
   // report wrong passwords and bad invitations at status 401, and telling the
