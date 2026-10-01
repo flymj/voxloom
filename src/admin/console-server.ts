@@ -384,15 +384,16 @@ export async function startAdminConsole(options: {
   const credentials = CredentialStore.open(options.paths.credentialsFile);
   // Board task archives live under the account data root and are written only by
   // the execution worker; the Console read path gets the same store as a reader.
-  // The redaction set is sampled at boot: a credential rotated afterwards is still
-  // redacted on the robot push path, which reads values at send time.
+  // The redaction set is read live — at run start and on every appended event —
+  // so a credential created or rotated after boot is still masked in bytes that
+  // are retained and exportable.
   const opsRunLogRoot = join(realpathSync(options.paths.root), "run-logs");
   mkdirSync(opsRunLogRoot, { recursive: true, mode: 0o700 });
   const opsRunLogs = new RunLogStore({
     // The store refuses symlinked path components; resolve the account root the
     // same way the archive tests do so temp-dir hosts stay usable.
     accountDataRoot: opsRunLogRoot,
-    knownSecrets: opsKnownSecretValues(registry, credentials),
+    knownSecrets: (): readonly string[] => opsKnownSecretValues(registry, credentials),
   });
   // ONE host-level facade routes Runtime's per-call authority/credential/log
   // requests to the ports registered for the presented task identity.

@@ -21,7 +21,10 @@ export interface CaptureEvent {
 export interface RunLogRecoveryRequest { identity: RunLogIdentity; ownerId: string }
 export interface RunLogStoreOptions {
   accountDataRoot: string;
-  knownSecrets: readonly string[];
+  /** Secret literals that must never survive into retained bytes. Either a fixed
+   * list or a live reader: the archive outlives the process that wrote it, so a
+   * credential created or rotated after construction must still be masked. */
+  knownSecrets: readonly string[] | (() => readonly string[]);
   maxRunBytes?: number;
   maxAccountBytes?: number;
   /**
@@ -106,7 +109,7 @@ export interface RunLogExport {
 }
 type Loaded = { directory: string; manifest: RunLogManifest; unpublished: boolean };
 type Initialization = { directoryStamp: string; files: Map<string, string> };
-type Owner = { revision: number; charge: number; redactor: RunLogRedactor<RedactorEvent> };
+type Owner = { revision: number; charge: number; redactor: RunLogRedactor<RedactorEvent>; secrets: readonly string[] };
 function text(value: unknown): asserts value is string {
   if (typeof value !== "string" || !value.length || value.length > 1024 || /[\u0000-\u001f]/.test(value)) fail("INVALID_ARGUMENT");
 }
@@ -165,7 +168,7 @@ export class RunLogStore {
   private readonly root: string;
   private readonly archive: string;
   private readonly rootStamp: string;
-  private readonly secrets: readonly string[];
+  private readonly readSecrets: () => readonly string[];
   private readonly maxRunBytes: number;
   private readonly maxAccountBytes: number;
   private readonly authorizeRecovery: RunLogStoreOptions["authorizeRecovery"];
@@ -184,10 +187,11 @@ export class RunLogStore {
     this.root = resolve(root);
     this.archive = join(this.root, "run-logs");
     // Caps are generous enough for PEM private keys and a full robot+target set:
-    // refusing a long secret at construction would leave it unredacted in logs.
-    if (!Array.isArray(options.knownSecrets) || options.knownSecrets.length > 256) fail("INVALID_ARGUMENT");
-    for (const secret of options.knownSecrets) if (typeof secret !== "string" || !secret.length || secret.length > 65_536) fail("INVALID_ARGUMENT");
-    this.secrets = [...new Set(options.knownSecrets)];
+    // refusing a long secret would leave it unredacted in retained logs. The set
+    // is read live, so it is validated on every read, not only at construction.
+    const configured = options.knownSecrets;
+    this.readSecrets = typeof configured === "function" ? configured : (): readonly string[] => configured;
+    this.currentSecrets();
     this.maxRunBytes = positive(options.maxRunBytes ?? RUN_LOG_DEFAULT_LIMITS.maxRunBytes);
     this.maxAccountBytes = positive(options.maxAccountBytes ?? RUN_LOG_DEFAULT_LIMITS.maxAccountBytes);
     this.authorizeRecovery = options.authorizeRecovery;
@@ -225,7 +229,8 @@ export class RunLogStore {
       this.syncDirectory(this.archive);
       this.writeManifest(directory, manifest, initialization.files);
       this.accountUsage += charge;
-      this.owners.set(key, { revision: 0, charge, redactor: new RunLogRedactor(this.secrets) });
+      const secrets = this.currentSecrets();
+      this.owners.set(key, { revision: 0, charge, redactor: new RunLogRedactor(secrets), secrets });
     } catch (error) {
       // Even with another active run holding the account lock, no surviving
       // initialization bytes may be omitted from the next quota calculation.
@@ -253,7 +258,15 @@ export class RunLogStore {
     const inputBytes = bytes(event.content);
     if (loaded.manifest.inputBytes + inputBytes > Math.min(this.maxRunBytes, loaded.manifest.maxRunBytes)) this.captureFailure(loaded, "RUN_LIMIT", "run_limit", inputBytes);
     owner.redactor.push({ sourceRef, callRef, stream: event.stream, content: event.content });
-    const content = owner.redactor.drain()[0]!.content;
+    // The streaming lane covers exactly the set this run was opened with, and it
+    // cannot be extended without losing its partial-prefix state. Credentials
+    // added while the run is recording are therefore masked by a stateless pass
+    // over the drained chunk. Residual, documented: a NEW secret split across
+    // this exact boundary can leak its earlier bytes, which were already written
+    // before that credential existed in this process.
+    const added = this.currentSecrets().filter((secret) => !owner.secrets.includes(secret));
+    const drained = owner.redactor.drain()[0]!.content;
+    const content = added.length > 0 ? redactRunLogText(drained, added) : drained;
     const parts = Array.from(fragments(content));
     const chunk: Chunk = {
       sequence: loaded.manifest.chunks.length, sourceRef, callRef, eventRef, fingerprint,
@@ -401,7 +414,16 @@ export class RunLogStore {
     return manifest;
   }
 
-  private redact(text: string): string { return redactRunLogText(text, this.secrets); }
+  /** The live secret set, validated on every read: an unreadable or oversized
+   * credential fails the capture loudly instead of being silently unmasked. */
+  private currentSecrets(): readonly string[] {
+    const secrets = this.readSecrets();
+    if (!Array.isArray(secrets) || secrets.length > 256) fail("INVALID_ARGUMENT");
+    for (const secret of secrets) if (typeof secret !== "string" || !secret.length || secret.length > 65_536) fail("INVALID_ARGUMENT");
+    return [...new Set(secrets)];
+  }
+
+  private redact(text: string): string { return redactRunLogText(text, this.currentSecrets()); }
   private validateEvent(event: CaptureEvent): void {
     if (!event) fail("INVALID_ARGUMENT");
     text(event.source); text(event.eventId);
