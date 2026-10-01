@@ -369,3 +369,171 @@ dialog::backdrop { background: #152b3e42; }
   .scope-bar select { max-width: 205px; }
   .summary-line { font-size: 9px; gap: 10px; }
 }
+
+/* Authorized Skill browser: directory / candidates / exact future-run pins. */
+.skill-picker { min-width: 0; margin-top: 14px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--ink); font: 11px/1.6 var(--body); overflow: hidden; }
+.skill-picker-toolbar { display: flex; align-items: flex-end; gap: 12px; padding: 12px 14px; border-bottom: 1px solid var(--line); }
+.skill-picker-toolbar .field { flex: 1; margin: 0; }
+.skill-picker-toolbar .field input { min-height: 31px; font-size: 11px; padding: 5px 8px; }
+.skill-picker-message { margin: 0; padding: 8px 14px; color: var(--muted); background: var(--canvas); overflow-wrap: anywhere; }
+.skill-picker-message:empty { display: none; }
+.skill-picker-layout { display: grid; grid-template-columns: minmax(155px, 23%) minmax(0, 1fr); min-height: 245px; }
+.skill-picker-browser { min-width: 0; max-height: 455px; overflow: auto; padding: 12px; border-right: 1px solid var(--line); background: var(--canvas); }
+.skill-picker-browser > button { display: block; width: 100%; margin-top: 5px; text-align: left; justify-content: flex-start; white-space: normal; overflow-wrap: anywhere; }
+.skill-picker-root { min-height: 31px; padding: 6px 8px; border: 1px solid transparent; border-radius: 4px; background: transparent; color: var(--ink); font: 550 11px/1.5 var(--body); }
+.skill-picker-root[aria-current=true] { border-color: var(--line); box-shadow: inset 3px 0 var(--accent); background: var(--surface); color: var(--accent); }
+.skill-picker-root:hover:not(:disabled) { background: var(--surface); }
+.skill-picker-root:disabled { color: var(--muted); cursor: not-allowed; }
+.skill-picker-browser > .skill-picker-meta { margin: 2px 8px 8px; }
+.skill-picker-path { margin: 0 0 8px; overflow-wrap: anywhere; font: 10px/1.6 var(--mono); color: var(--muted); }
+.skill-picker-results { min-width: 0; max-height: 455px; overflow: auto; padding: 12px; }
+.skill-picker-group-title { margin: 0 0 8px; font: 600 11px/1.6 var(--display); color: var(--ink); }
+.skill-picker-browser .skill-picker-group-title:not(:first-child), .skill-picker-results > .skill-picker-group-title:not(:first-child) { margin-top: 16px; }
+.skill-picker-group { margin: 7px 0; padding: 0 8px 7px; border: 1px solid var(--line); border-radius: 4px; }
+.skill-picker-plugin { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 9px 0 5px; cursor: pointer; }
+.skill-picker-plugin strong { min-width: 0; flex: 1; overflow-wrap: anywhere; font-weight: 600; }
+.skill-picker-plugin .skill-picker-meta { flex-shrink: 0; }
+.skill-picker-row { display: flex; align-items: flex-start; gap: 9px; min-width: 0; padding: 8px 6px; border-bottom: 1px solid var(--line); cursor: pointer; }
+.skill-picker-row:last-child { border-bottom: 0; }
+.skill-picker-row:hover, .skill-picker-row:has(input:checked) { background: var(--canvas); }
+.skill-picker-row:has(input:checked) { box-shadow: inset 2px 0 var(--accent); }
+.skill-picker input[type=checkbox] { flex-shrink: 0; width: 13px; height: 13px; margin: 3px 0 0; accent-color: var(--accent); }
+.skill-picker input:disabled { cursor: not-allowed; }
+.skill-picker-copy { min-width: 0; flex: 1; }
+.skill-picker-row-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px 10px; min-width: 0; }
+.skill-picker-row-title strong { font-size: 11px; font-weight: 600; overflow-wrap: anywhere; }
+.skill-picker-digest { flex: 0 0 auto; color: var(--muted); font: 10px/1.6 var(--mono); font-variant-numeric: tabular-nums; cursor: help; }
+.skill-picker-description { display: block; margin: 2px 0; color: var(--muted); font-size: 10px; line-height: 1.6; overflow-wrap: anywhere; white-space: pre-wrap; }
+.skill-picker-meta { display: block; margin: 3px 0; color: var(--muted); font-size: 10px; line-height: 1.6; overflow-wrap: anywhere; }
+.skill-picker-invalid-title { margin: 8px 0 3px; color: var(--muted); font-size: 10px; font-weight: 600; }
+.skill-picker-invalid { margin: 5px 0; padding: 5px 8px; border-left: 2px solid var(--accent); background: var(--canvas); color: var(--ink); font-size: 10px; line-height: 1.7; overflow-wrap: anywhere; white-space: pre-wrap; }
+.skill-picker-empty { margin: 8px 0; padding: 18px 8px; color: var(--muted); font-size: 11px; }
+.skill-picker-preview { padding: 12px 14px; border-top: 1px solid var(--line); background: var(--surface); }
+.skill-picker-preview > .skill-picker-group-title { color: var(--accent); }
+.skill-picker-selection { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 12px; min-width: 0; padding: 9px 0; border-bottom: 1px solid var(--line); }
+.skill-picker-selection:last-child { border-bottom: 0; }
+.skill-picker-selection .skill-picker-copy { flex-basis: 160px; }
+.skill-picker-selection > button { flex-shrink: 0; }
+.skill-picker-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 12px 0 18px; }
+.skill-picker-actions[hidden] { display: none; }
+.skill-picker-actions > p { margin: 0; color: var(--muted); font-size: 10px; }
+.skill-picker-installed { min-width: 0; margin: 16px 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: 5px; background: var(--surface); }
+.skill-picker-installed:empty, .skill-picker-conflict:empty { display: none; }
+.skill-picker-conflict { margin-top: 10px; }
+.skill-picker-conflict > button { margin: 4px 8px 8px 0; }
+.skill-picker :is(button,input,code):focus-visible, .skill-picker-actions button:focus-visible, .skill-picker-installed :is(button,code):focus-visible, .skill-picker-conflict :is(button,code):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (max-width: 620px) {
+  .skill-picker-layout { grid-template-columns: minmax(0, 1fr); }
+  .skill-picker-browser { border-right: 0; border-bottom: 1px solid var(--line); max-height: 230px; overflow: auto; }
+  .skill-picker-results { max-height: 390px; }
+  .skill-picker-toolbar { align-items: center; gap: 8px; padding: 10px; }
+  .skill-picker-plugin { flex-wrap: wrap; }
+  .skill-picker-preview { padding: 10px; }
+}
+
+/* Ops: a factual four-lane ledger; colour never substitutes for lifecycle text. */
+.ops-page { min-width: 0; display: grid; gap: 18px; font-family: var(--body); }
+.ops-heading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 10px; }
+.ops-toolbar, .ops-actions { display: flex; align-items: end; flex-wrap: wrap; gap: 10px; }
+.ops-toolbar > .field { flex: 1 1 180px; margin: 0; }
+.ops-composer { background: var(--surface); border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: var(--radius); padding: 16px; display: grid; gap: 12px; }
+.ops-composer textarea { min-height: 110px; resize: vertical; width: 100%; }
+.ops-composer .field { margin: 0; }
+.ops-targets { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 7px; padding: 0; border: 0; margin: 0; min-width: 0; }
+.ops-targets legend { font-size: 11px; font-weight: 600; margin-bottom: 7px; }
+.ops-targets label { display: flex; align-items: flex-start; gap: 8px; padding: 9px; border: 1px solid var(--line); border-radius: 4px; overflow-wrap: anywhere; }
+.ops-targets input { accent-color: var(--accent); width: auto; flex-shrink: 0; margin-top: 3px; }
+.ops-snapshot { padding: 10px 12px; background: var(--canvas); border-radius: 4px; overflow-wrap: anywhere; }
+.ops-meta { font-size: 10px; line-height: 1.65; color: var(--muted); margin: 5px 0; overflow-wrap: anywhere; }
+.ops-warning { color: var(--warning); background: var(--canvas); border-left: 2px solid var(--warning); padding: 9px 12px; margin: 0; font-size: 11px; white-space: pre-wrap; }
+.ops-board-wrap { min-width: 0; }
+.ops-board { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; align-items: start; margin-top: 10px; }
+.ops-column { min-width: 0; padding: 0 0 10px; border-top: 2px solid var(--line); }
+.ops-executing { border-top-color: var(--accent); }
+.ops-attention { border-top-color: var(--warning); }
+.ops-column-heading { display: flex; justify-content: space-between; align-items: center; padding: 10px 2px; }
+.ops-column-heading h3 { margin: 0; font-size: 11px; }
+.ops-count { color: var(--muted); font: 11px var(--mono); }
+.ops-card { min-width: 0; padding: 12px; margin-bottom: 9px; background: var(--surface); border: 1px solid var(--line); border-radius: 5px; }
+.ops-card:focus-within { border-color: var(--accent); }
+.ops-card-title { text-align: left; font-size: 12px; line-height: 1.7; font-weight: 600; padding: 0; color: var(--ink); width: 100%; overflow-wrap: anywhere; white-space: pre-wrap; }
+.ops-state { font-size: 11px; color: var(--accent); margin: 8px 0; }
+.ops-attention .ops-state { color: var(--warning); }
+.ops-empty { color: var(--muted); font-size: 11px; padding: 24px 12px; border: 1px dashed var(--line); margin: 0; }
+.ops-detail { border: 1px solid var(--line); background: var(--surface); border-radius: var(--radius); padding: 18px; min-width: 0; }
+.ops-detail h3 { margin: 18px 0 7px; }
+.ops-text { font: 12px/1.75 var(--body); white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0; }
+.ops-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 5px 14px; font-size: 11px; }
+.ops-facts dt { color: var(--muted); }
+.ops-facts dd { margin: 0; overflow-wrap: anywhere; }
+.ops-events { padding: 0 0 0 18px; max-height: 380px; overflow: auto; }
+.ops-event { padding: 6px 0; border-bottom: 1px solid var(--line); }
+.ops-page :is(button,input,select,textarea):focus-visible, .ops-card-title:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+@media (max-width: 1000px) { .ops-board { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 560px) { .ops-board { grid-template-columns: minmax(0, 1fr); } .ops-detail, .ops-composer { padding: 12px; } }
+
+/* Execution machines: shared SSH profiles and their Agent assignments. */
+.targets-page { min-width: 0; display: grid; gap: 18px; font-family: var(--body); }
+.targets-toolbar { display: flex; align-items: end; flex-wrap: wrap; gap: 10px; }
+.targets-layout { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 16px; align-items: start; min-width: 0; }
+.targets-list, .targets-detail { min-width: 0; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px; }
+.targets-detail { border-left: 3px solid var(--accent); }
+.targets-table { margin: 0; }
+.targets-address { display: block; font: 11px/1.6 var(--mono); overflow-wrap: anywhere; }
+.targets-fact { font: 11px/1.6 var(--mono); overflow-wrap: anywhere; }
+.targets-facts { display: grid; gap: 8px; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
+.targets-facts h2 { margin: 0; font-size: 14px; overflow-wrap: anywhere; }
+.targets-meta { font-size: 11px; line-height: 1.7; color: var(--muted); margin: 6px 0; overflow-wrap: anywhere; }
+.targets-phase { font-size: 11px; color: var(--accent); margin: 8px 0; }
+.targets-assignment { display: grid; gap: 7px; padding: 0; margin: 10px 0 0; }
+.targets-assignment label { display: flex; align-items: flex-start; gap: 8px; padding: 9px; border: 1px solid var(--line); border-radius: 4px; overflow-wrap: anywhere; }
+.targets-assignment input { accent-color: var(--accent); width: auto; flex-shrink: 0; margin-top: 3px; }
+.targets-warning { color: var(--warning); background: var(--canvas); border-left: 2px solid var(--warning); padding: 9px 12px; margin: 0; font-size: 11px; white-space: pre-wrap; }
+.targets-empty { color: var(--muted); font-size: 11px; padding: 22px 12px; border: 1px dashed var(--line); margin: 0; }
+.targets-recovery:empty { display: none; }
+.targets-editor { width: min(760px, 92vw); }
+.targets-editor form { display: grid; gap: 14px; }
+.targets-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; padding: 0; border: 0; margin: 0; min-width: 0; }
+.targets-form-grid .field { margin: 0; min-width: 0; }
+.targets-form-grid input, .targets-form-grid select, .targets-form-grid textarea { width: 100%; min-width: 0; }
+.targets-page :is(button,input,select,textarea):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+@media (max-width: 1000px) { .targets-layout { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 560px) { .targets-list, .targets-detail { padding: 12px; } }
+
+/* Ops run log: the owner-scoped archive reader inside the board task detail.
+   Reuses the v2 tokens and the ops detail surface; content stays monospace and
+   pre-wrapped so captured output keeps its own line breaks. */
+.ops-log { min-width: 0; margin: 18px 0 0; border: 1px solid var(--line); border-radius: var(--radius); background: var(--canvas); }
+.ops-log:empty { display: none; }
+.ops-log-summary { display: flex; align-items: center; gap: 8px; padding: 10px 12px; cursor: pointer; font-size: 12px; font-weight: 600; }
+.ops-log-title { font-size: 12px; }
+.ops-log-body { min-width: 0; display: grid; gap: 8px; padding: 0 12px 12px; }
+.ops-log-badge { font: 10px var(--mono); padding: 2px 7px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); background: var(--surface); }
+.ops-log-badge-recording { color: var(--accent); border-color: var(--accent); }
+.ops-log-badge-complete { color: var(--success); border-color: var(--success); }
+.ops-log-badge-incomplete, .ops-log-badge-unknown { color: var(--warning); border-color: var(--warning); }
+.ops-log-meta { font-size: 10px; line-height: 1.65; color: var(--muted); margin: 0; overflow-wrap: anywhere; }
+.ops-log-warning { color: var(--warning); background: var(--surface); border-left: 2px solid var(--warning); padding: 8px 10px; margin: 0; font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ops-log-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.ops-log-events { list-style: none; display: grid; gap: 8px; max-height: 420px; overflow: auto; padding: 0; margin: 0; min-width: 0; }
+.ops-log-event { min-width: 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: 4px; background: var(--surface); }
+.ops-log-content { font: 11px/1.7 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; margin: 4px 0 0; }
+.ops-log :is(button,summary):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+@media (max-width: 560px) { .ops-log-body { padding: 0 10px 10px; } .ops-log-events { max-height: 300px; } }
+.ops-subscriptions { min-width: 0; display: grid; gap: 10px; padding: 16px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
+.ops-subscriptions h2 { font-size: 13px; margin: 0; }
+.ops-subscriptions > .ops-meta { margin: 0; }
+.ops-subscription-row { min-width: 0; display: grid; gap: 6px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 4px; background: var(--canvas); }
+.ops-subscription-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.ops-subscription-head strong { font-size: 12px; overflow-wrap: anywhere; }
+.ops-subscription-state { font: 10px var(--mono); padding: 2px 7px; border: 1px solid var(--success); border-radius: 999px; color: var(--success); }
+.ops-subscription-disabled { border-color: var(--muted); color: var(--muted); }
+.ops-subscription-editor { min-width: 0; display: grid; gap: 12px; padding: 12px; border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: 4px; background: var(--canvas); }
+.ops-subscription-editor h3 { font-size: 12px; margin: 0; }
+.ops-subscription-editor .field { margin: 0; }
+.ops-subscription-transitions { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 6px; padding: 0; border: 0; margin: 0; min-width: 0; }
+.ops-subscription-transitions legend { font-size: 11px; font-weight: 600; margin-bottom: 6px; }
+.ops-subscription-transitions label { display: flex; align-items: center; gap: 8px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 4px; overflow-wrap: anywhere; }
+.ops-subscription-transitions input { accent-color: var(--accent); width: auto; flex-shrink: 0; margin: 0; }
+.ops-subscriptions :is(button,input,select):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+@media (max-width: 560px) { .ops-subscriptions { padding: 12px; } }

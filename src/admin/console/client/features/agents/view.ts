@@ -1,6 +1,9 @@
 import type { EditorView } from "../../core/editor.ts";
 import { button, check, el, field, icon, input, note, select, status, tableScroll } from "../../ui/dom.ts";
-import { emptyAgentDraft, limitKeys, qcaReady, validateAgentSelection, type AgentDraft, type AgentRecord, type ModelChoices } from "./model.ts";
+import { emptyAgentDraft, limitKeys, qcaReady, validateAgentSelection, validateAgentSkills, type AgentDraft, type AgentRecord, type ModelChoices } from "./model.ts";
+import { createSkillPicker, type SkillPicker, type SkillPickerContext } from "../extensions/skill-picker.ts";
+import { parseCatalog } from "../extensions/model.ts";
+import { selectionValue } from "../extensions/picker-model.ts";
 import { BUILTIN_AGENT_INSTRUCTIONS } from "voxloom:agent-instructions";
 
 export interface ListFilters { search: string; kind: string; enabled: string }
@@ -116,6 +119,7 @@ const limitLabels: Record<typeof limitKeys[number], string> = { maxConcurrentTas
 export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: ModelChoices, modelMessage: string, actions: {
   change(draft: AgentDraft): void; save(): void; back(): void; reload(): void; reloadModels(): void;
   confirmInstructionReset?(): Promise<boolean>;
+  skills?: SkillPickerContext;
 }, initialSection = "basic") {
   const node = el("section", "page editor-page"); node.dataset.design = "v2";
   const header = el("header", "page-head");
@@ -138,18 +142,25 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   const fields = el("fieldset"); const contents = el("div", "form-panel");
   const sectionNodes = new Map<string, HTMLElement>(); const navButtons = new Map<string, HTMLButtonElement>();
   let draft = structuredClone(initial.draft!); let state = initial; let activeSection = initialSection;
-  function selectionError() { return validateAgentSelection(draft, catalog, state.objectId ? state.original : null); }
+  let disposed = false;
+  function selectionError() { return validateAgentSkills(draft, !state.objectId) ?? validateAgentSelection(draft, catalog, state.objectId ? state.original : null); }
   function requestSave() {
-    if (fields.disabled) return;
+    if (disposed || !node.isConnected || fields.disabled) return;
     const message = selectionError();
     if (message) { error.textContent = message; error.hidden = false; return; }
     actions.save();
   }
-  function change(patch: Partial<AgentDraft>) { draft = { ...draft, ...patch }; actions.change(draft); save.disabled = fields.disabled || !!selectionError() || (state.objectId !== null && !state.dirty); }
+  function change(patch: Partial<AgentDraft>) {
+    if (disposed || !node.isConnected || fields.disabled) return;
+    draft = { ...draft, ...patch };
+    if (draft.pendingSkills === undefined) delete draft.pendingSkills;
+    actions.change(draft); save.disabled = fields.disabled || !!selectionError() || (state.objectId !== null && !state.dirty);
+  }
   function switchSection(id: string) {
     activeSection = id;
     for (const [key, section] of sectionNodes) section.hidden = key !== id;
     for (const [key, control] of navButtons) { control.className = key === id ? "active" : ""; control.setAttribute("aria-current", key === id ? "page" : "false"); }
+    if (id === "resources") void loadSkills();
   }
   for (const [id, label] of sections) {
     const control = button(label, () => switchSection(id), ""); nav.append(control); navButtons.set(id, control);
@@ -188,23 +199,24 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   }
   type ExecutionDraft = Pick<AgentDraft, "modelId" | "thinkingEffort" | "capabilityPacks" | "skills" | "qcaAgentId" | "qcaEnvironmentId">;
   const executionDraft = (value: AgentDraft): ExecutionDraft => structuredClone({ modelId: value.modelId, thinkingEffort: value.thinkingEffort, capabilityPacks: value.capabilityPacks, skills: value.skills, qcaAgentId: value.qcaAgentId, qcaEnvironmentId: value.qcaEnvironmentId });
-  let localDraft = executionDraft(draft.kind === "local" ? draft : emptyAgentDraft());
+  let localDraft = executionDraft(draft.kind === "local" ? draft : state.original?.kind === "local" ? state.original : emptyAgentDraft());
   let remoteDraft: ExecutionDraft = draft.kind === "qca" ? executionDraft(draft) : { modelId: "qca:remote", thinkingEffort: null, capabilityPacks: ["coding"], skills: [], qcaAgentId: "", qcaEnvironmentId: "" };
   kind.addEventListener("change", () => {
     const next = kind.value === "qca" ? "qca" : "local";
     if (next === draft.kind) return;
     if (next === "qca" && !qcaReady(catalog) && !savedRemote()) { kind.value = draft.kind; return; }
     if (draft.kind === "local") localDraft = executionDraft(draft); else remoteDraft = executionDraft(draft);
-    change({ kind: next, ...(next === "local" ? localDraft : remoteDraft) });
+    change({ kind: next, ...(next === "local" ? localDraft : remoteDraft), ...(next === "local" && draft.pendingSkills ? { skills: selectionValue(draft.pendingSkills).skills } : {}) });
     conversion.textContent = "已切换执行模型与能力：QCA 使用远端模型 qca:remote、仅编程能力，不使用本地思考强度或技能；返回本地会恢复本地草稿。不会自动授权或运行；公开范围等其他配置保持不变，QCA 不能接待会话，保存前请明确检查。";
     renderRemote(); renderCapabilities(); refreshModels(); renderSkills();
+    if (activeSection === "resources") void loadSkills();
   });
   basic.append(field("Agent 名称", name, "最多 120 个字符。"), field("执行位置", kind, "支持本地与 QCA 转换。新远端选择必须来自就绪目录；已有归档标识可明确保留。"), readiness, button("重新读取 QCA 目录", actions.reloadModels, "button small"), remote, conversion, el("h3", "", "基础能力"));
   const capabilities = el("div");
-  for (const [capability, label] of [["assistant", "问答与协作"], ["coding", "编程任务"]] as const) capabilities.append(check("field-capability-" + capability, label, draft.capabilityPacks.includes(capability), checked => {
+  for (const [capability, label] of [["assistant", "问答与协作"], ["coding", "编程任务"], ["exec", "执行任务"]] as const) capabilities.append(check("field-capability-" + capability, label, draft.capabilityPacks.includes(capability), checked => {
     if (draft.kind === "local") change({ capabilityPacks: checked ? [...draft.capabilityPacks.filter(value => value !== capability), capability] : draft.capabilityPacks.filter(value => value !== capability) });
   }));
-  function renderCapabilities() { for (const control of capabilities.querySelectorAll("input")) { control.disabled = draft.kind === "qca"; control.checked = draft.capabilityPacks.includes(control.id.endsWith("assistant") ? "assistant" : "coding"); } }
+  function renderCapabilities() { for (const control of capabilities.querySelectorAll("input")) { control.disabled = draft.kind === "qca"; control.checked = draft.capabilityPacks.includes(control.id.slice("field-capability-".length) as AgentDraft["capabilityPacks"][number]); } }
   basic.append(capabilities, note("能力不等于授权；具体仓库、网络和投递权限仍由会话与宿主控制。已有 QCA 记录的模型与能力原值保留，编辑其他字段不会隐式升级。"));
   function modelChoices(): Array<[string, string]> {
     const choices: Array<[string, string]> = [["", "请选择模型"]];
@@ -270,13 +282,56 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   const knowledge = el("textarea"); knowledge.id = "field-knowloomKbs"; knowledge.value = draft.knowloomKbs.join("\n"); knowledge.rows = 5;
   knowledge.addEventListener("input", () => change({ knowloomKbs: knowledge.value.split(/\r?\n/).map(value => value.trim()).filter(Boolean) }));
   resources.append(field("知识库标识", knowledge, "每行一个已授权知识库标识，最多 16 个，不可重复；这里只保存明确填写的绑定。"), el("h3", "", "已绑定技能"));
-  const skills = el("div");
+  const skills = el("div"), skillMessage = note("", "hint warning");
+  let picker: SkillPicker | null = null, loadedPicker: SkillPicker | null = null, pickerBusy = false;
+  function disposePicker() { picker?.dispose(); picker = null; loadedPicker = null; }
   function renderSkills() {
-    skills.replaceChildren();
-    if (draft.kind === "qca") { skills.append(note("QCA 不使用本地技能，远端技能由平台管理。")); return; }
-    if (!draft.skills.length) skills.append(note("尚未绑定技能。"));
-    for (const skill of draft.skills) { const row = el("div", "skill-binding"); row.append(el("strong", "", skill.name), el("code", "mono", skill.digest)); skills.append(row); }
-    skills.append(note("现有名称与 digest 固定保留。创建 Agent 后，可在技能页面管理安装与绑定。"));
+    disposePicker(); skills.replaceChildren(); skillMessage.textContent = "";
+    if (draft.kind === "qca") {
+      skills.append(note("QCA 不使用本地技能，远端技能由平台管理。"));
+      if (draft.pendingSkills) skills.append(note("本地技能草稿已保留；切回本地后可继续配置。保存 QCA 前须先处理该草稿。", "hint warning"));
+      return;
+    }
+    if (!state.objectId || state.original?.kind === "qca") {
+      const prompt = state.objectId ? "先保存切换为本地，再选择技能。" : "先保存创建，再选择技能。";
+      skills.append(note(prompt + "保存后会留在这里继续配置，不会运行 Agent。"), button("保存并继续配置", () => { switchSection("resources"); requestSave(); }, "button primary")); return;
+    }
+    if (!actions.skills) {
+      for (const skill of draft.skills) skills.append(note(skill.name + " · " + skill.digest, "mono"));
+      return;
+    }
+    const ctx = actions.skills, objectId = state.objectId, revision = state.revision;
+    const current = () => !disposed && node.isConnected && ctx.isCurrent() && state.objectId === objectId && state.revision === revision && draft.kind === "local";
+    const baseline = state.original?.skills ?? [];
+    const created = createSkillPicker({ ...ctx, isCurrent: current }, {
+      agentId: objectId, selected: baseline, ...(draft.pendingSkills ? { initialDraft: draft.pendingSkills } : {}),
+      onChange(selection, next) {
+        if (!current() || picker !== created || fields.disabled) return;
+        // Loading and busy notifications are not edits. Keep provenance/status
+        // only once a real selection differs from the saved baseline.
+        const pendingSkills = next.dirty ? selection : undefined;
+        if (JSON.stringify(pendingSkills) === JSON.stringify(draft.pendingSkills)) return;
+        change({ skills: pendingSkills ? selectionValue(selection).skills : structuredClone(baseline), pendingSkills });
+      },
+    });
+    picker = created; pickerBusy = fields.disabled; picker.setBusy(pickerBusy);
+    skills.append(skillMessage, picker.node, note("名称与摘要固定保留；勾选只修改草稿，顶部保存配置时统一应用。"));
+  }
+  async function loadSkills() {
+    const ctx = actions.skills, target = picker;
+    if (!ctx || !target || disposed || !node.isConnected || fields.disabled || loadedPicker === target) return;
+    const objectId = state.objectId, revision = state.revision;
+    const current = () => !disposed && node.isConnected && ctx.isCurrent() && picker === target && state.objectId === objectId && state.revision === revision;
+    loadedPicker = target;
+    const metadata = (async () => {
+      try {
+        ctx.guard(); const payload = await ctx.request("/agents/" + encodeURIComponent(objectId!) + "/skills");
+        if (!current()) return;
+        target.updateInstalled(parseCatalog(payload).skills);
+      } catch { if (current()) skillMessage.textContent = "已安装技能读取失败；固定快照与选择草稿仍保留，保存时会重新检查安装版本。"; }
+    })();
+    // The picker must be connected before any read is started.
+    await Promise.all([metadata, target.load()]);
   }
   resources.append(skills, check("field-discloseKnowledgeSources", "展示知识来源", draft.discloseKnowledgeSources, value => change({ discloseKnowledgeSources: value })), note("允许引用文档名与行号；机器路径、帐号目录、知识库标识与快照编号始终隐藏。"), check("field-discloseCodePaths", "展示代码路径", draft.discloseCodePaths, value => change({ discloseCodePaths: value })), note("只允许显示本轮引用的静态或联邦知识正文中的路径，不披露机器、系统或私有根目录；Runtime、工具、工作区和动态记忆产生的路径仍隐藏。"));
   for (const key of limitKeys) {
@@ -301,6 +356,8 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   return {
     node,
     section: () => activeSection,
+    load: async () => { if (activeSection === "resources") await loadSkills(); },
+    dispose() { disposed = true; disposePicker(); },
     updateModels(next: ModelChoices, message: string) {
       catalog = next; modelMessage = message;
       refreshModels(); renderRemote();
@@ -308,11 +365,15 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
       const text = state.error || selectionError() || ""; error.textContent = text; error.hidden = !text;
     },
     update(next: EditorView<AgentDraft>, busy = false) {
+      if (disposed) return;
+      const changedIdentity = state.objectId !== next.objectId || state.revision !== next.revision;
       state = next;
       // Input events update chrome only: never replace a focused form control.
       if (next.draft) draft = structuredClone(next.draft);
       const saving = next.status === "saving" || busy;
       fields.disabled = saving; save.disabled = saving || !!selectionError() || (next.objectId !== null && !next.dirty); back.disabled = saving; cancel.disabled = saving; reload.disabled = saving;
+      if (changedIdentity) { renderSkills(); if (activeSection === "resources") void loadSkills(); }
+      if (picker && pickerBusy !== saving) { pickerBusy = saving; picker.setBusy(saving); }
       for (const control of navButtons.values()) control.disabled = saving;
       revision.textContent = next.objectId ? `${next.objectId} · 基于 v${next.revision}` : "新配置 · 尚未创建";
       revisionPill.textContent = next.objectId ? "v" + next.revision : "新建";

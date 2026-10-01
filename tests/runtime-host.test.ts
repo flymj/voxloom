@@ -26,7 +26,7 @@ import {
   type RuntimeOutputEvent,
 } from "../src/runtime/runtime-host.ts";
 
-test("coding Runtime always requests write-eligible Build like Aerie full_access", () => {
+test("coding Runtime requests write-eligible Build (documented ceiling; repo scope stays read_only)", () => {
   expect(codingTaskRequestedCapabilities(false)).toEqual(["read", "write"]);
   expect(codingTaskRequestedCapabilities(true)).toEqual(["read", "write"]);
 });

@@ -11,8 +11,9 @@ import type {
   LogicalCodingTask,
 } from "./task-attempt-model.ts";
 import type { FinalizedPresentation } from "../channels/contracts.ts";
+import type { Provider } from "../domain.ts";
 
-export type CodingChannel = "dingtalk" | "feishu" | "workbench" | "pzone" | "chat";
+export type CodingChannel = Provider;
 
 export type FinalizedCodingPresentation = FinalizedPresentation;
 

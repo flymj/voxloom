@@ -4,11 +4,20 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { repositoryBindingsInputSchema } from "./repository-bindings.ts";
+import { handleOpsAdminRequest, isOpsAdminPath } from "./ops-admin-api.ts";
+import { RunLogStore } from "../runtime/run-log-store.ts";
+import { OpsRuntimeServices } from "../ops/runtime-services.ts";
+import { OpsTaskWorker } from "../ops/task-worker.ts";
+import { RobotSubscriptionPump } from "../ops/robot-pump.ts";
+import { RobotSubscriptionSender } from "../ops/robot-sender.ts";
+import { readTargetCredential, TargetConnectionResolver } from "../ops/target-credentials.ts";
+import { parseRobotCredential } from "../notify/robot-credentials.ts";
 
 import type { VoxLoomPaths } from "../config/paths.ts";
 import {
@@ -28,6 +37,7 @@ import {
 } from "../qca/readiness.ts";
 import { Registry } from "../storage/registry.ts";
 import { RoutineServiceError } from "../automation/routine-service.ts";
+import { AgentSkillCatalogAdminError, parseAgentSkillCatalogQuery, type AgentSkillApplyInput } from "../skills/skill-catalog-admin.ts";
 import { handleAccountAdminRequest } from "../accounts/admin-api.ts";
 import { revokeLlmProxyToken } from "./llm-proxy.ts";
 import { AccountHttp } from "../accounts/http.ts";
@@ -372,9 +382,25 @@ export async function startAdminConsole(options: {
   const registry = Registry.open(options.paths.registryDb);
   const workspaces = new WorkspaceManager(options.paths.workspacesDir);
   const credentials = CredentialStore.open(options.paths.credentialsFile);
+  // Board task archives live under the account data root and are written only by
+  // the execution worker; the Console read path gets the same store as a reader.
+  // The redaction set is sampled at boot: a credential rotated afterwards is still
+  // redacted on the robot push path, which reads values at send time.
+  const opsRunLogRoot = join(realpathSync(options.paths.root), "run-logs");
+  mkdirSync(opsRunLogRoot, { recursive: true, mode: 0o700 });
+  const opsRunLogs = new RunLogStore({
+    // The store refuses symlinked path components; resolve the account root the
+    // same way the archive tests do so temp-dir hosts stay usable.
+    accountDataRoot: opsRunLogRoot,
+    knownSecrets: opsKnownSecretValues(registry, credentials),
+  });
+  // ONE host-level facade routes Runtime's per-call authority/credential/log
+  // requests to the ports registered for the presented task identity.
+  const opsServices = new OpsRuntimeServices({ knownSecrets: () => opsKnownSecretValues(registry, credentials) });
   // Model configuration dispatches ride one lazily started in-process
   // Runtime; a queue serializes calls because the host is a singleton.
   let runtimeHost: RuntimeHost | null = null;
+  let opsWorker: OpsTaskWorker | null = null;
   let runtimeQueue: Promise<unknown> = Promise.resolve();
   const ensureRuntime = async (): Promise<RuntimeHost> => {
     if (runtimeHost === null) {
@@ -382,11 +408,30 @@ export async function startAdminConsole(options: {
         paths: options.paths,
         sessionStore: registry,
         workspaces,
+        remoteExecution: opsServices,
+        remoteExecutionBackend: opsServices,
       });
+      const host = runtimeHost;
+      opsWorker = new OpsTaskWorker({
+        registry,
+        credentials,
+        paths: options.paths,
+        operatorId: OPS_CONSOLE_OPERATOR,
+        dispatch: { dispatch: (method, params, dispatchOptions) => host.dispatchOps(method, params ?? {}, dispatchOptions) },
+        services: opsServices,
+        logStore: opsRunLogs,
+        resolver: new TargetConnectionResolver({ registry: registry.executionTargets(), credentials, paths: options.paths }),
+        onError: (error, taskId) => {
+          console.warn(`VoxLoom board task ${taskId} reported ${error instanceof Error ? error.message : String(error)}`);
+        },
+      });
+      opsWorker.start();
     }
     return runtimeHost;
   };
   const closeRuntime = async (): Promise<void> => {
+    if (opsWorker !== null) await opsWorker.stop();
+    opsWorker = null;
     if (runtimeHost !== null) await runtimeHost.close();
   };
   const runtimeConfig: RuntimeConfigDispatch =
@@ -404,7 +449,12 @@ export async function startAdminConsole(options: {
     workspaces,
     credentials,
     paths: options.paths,
+    skillCatalogAccountWorker: options.accountWorker === true,
     runtimeConfig,
+    opsRunLogs: opsRunLogs,
+    // The board execution worker + Runtime dispatch ports are wired below, so the
+    // ops API may truthfully advertise execution availability.
+    opsExecutionAvailable: true,
     // Same two inputs app.ts feeds qcaDelegateProbe, so the console and serve
     // cannot disagree about which platform they are looking at. The token is read
     // inside the thunk, not when composing it: a credential rotated after the
@@ -423,9 +473,25 @@ export async function startAdminConsole(options: {
           await (await ensureRuntime()).run(input, runOptions),
       }),
   });
+  // Owner-configured robot progress publication. It reads only durable task facts
+  // and the owner's subscriptions; it never mutates task state and never grants
+  // execution authority. It runs for the whole console lifetime so progress still
+  // publishes while the Console UI is closed.
+  const robotSubscriptions = registry.robotSubscriptions();
+  const robotPump = new RobotSubscriptionPump({
+    registry,
+    subscriptions: robotSubscriptions,
+    outbox: registry.robotOutbox(),
+    sender: new RobotSubscriptionSender({ registry, credentials }),
+    tasks: registry.opsTasks(),
+    operatorId: OPS_CONSOLE_OPERATOR,
+    knownSecrets: () => opsKnownSecretValues(registry, credentials),
+  });
   let closed = false;
   let origin = "";
   let reconcileTimer: ReturnType<typeof setInterval> | null = null;
+  let pumpTimer: ReturnType<typeof setInterval> | null = null;
+  let pumpPending: Promise<void> | null = null;
   let workerReconcile: Promise<void> | null = null;
   const knowledge = options.accountWorker === true ? null : new KnowLoomTenantReconciler(options.paths, registry.accounts());
   const accountContext: ConsoleAccountContext = { auth: null, workers: null, worker: options.accountWorker === true };
@@ -476,6 +542,35 @@ export async function startAdminConsole(options: {
       reconcileTimer = setInterval(reconcile, 5000);
       reconcileTimer.unref?.();
     }
+    // Progress publication runs on its own timer for every account mode. A tick
+    // never overlaps the previous one, fans out to at most four subscriptions at
+    // a time, and isolates each failure so one bad robot cannot stall the rest.
+    const pumpTick = () => {
+      if (closed || pumpPending !== null) return;
+      pumpPending = (async () => {
+        try {
+          const subscriptions = robotSubscriptions.listEnabled();
+          const concurrency = 4;
+          for (let index = 0; index < subscriptions.length; index += concurrency) {
+            if (closed) break;
+            await Promise.all(subscriptions.slice(index, index + concurrency).map(async (subscription) => {
+              try {
+                await robotPump.pumpSubscription(subscription);
+              } catch (error) {
+                console.warn(`VoxLoom robot subscription ${subscription.subscriptionId} reported ${error instanceof Error ? error.message : String(error)}`);
+              }
+            }));
+          }
+        } catch (error) {
+          console.warn(`VoxLoom robot pump reported ${error instanceof Error ? error.message : String(error)}`);
+        } finally {
+          pumpPending = null;
+        }
+      })();
+    };
+    pumpTick();
+    pumpTimer = setInterval(pumpTick, 5000);
+    pumpTimer.unref?.();
     return {
       origin,
       openUrl: `${origin}/#token=${encodeURIComponent(token)}`,
@@ -484,6 +579,10 @@ export async function startAdminConsole(options: {
         if (closed) return;
         closed = true;
         if (reconcileTimer !== null) clearInterval(reconcileTimer);
+        if (pumpTimer !== null) clearInterval(pumpTimer);
+        // Let an in-flight push settle before the registry closes, so a delivery is
+        // never recorded against a closed database (which would replay on next boot).
+        await pumpPending?.catch(() => {});
         const closingKnowledge = knowledge?.close();
         await server.stop(true);
         await Promise.all([closingKnowledge, accountContext.workers?.close()]);
@@ -495,6 +594,7 @@ export async function startAdminConsole(options: {
   } catch (error) {
     closed = true;
     if (reconcileTimer !== null) clearInterval(reconcileTimer);
+    if (pumpTimer !== null) clearInterval(pumpTimer);
     await Promise.all([knowledge?.close(), accountContext.workers?.close()]);
     await closeRuntime();
     workspaces.close();
@@ -555,6 +655,12 @@ async function handleRequest(
       return await proxyManagedKnowledgeRequest(request, { auth: accounts.auth, origin });
     }
     if (accounts.auth !== null && accounts.workers !== null) {
+      // The proxy rewrites Origin for the private worker. Validate the browser's
+      // Origin first for ops mutations; a worker cannot recover that evidence.
+      if (isOpsAdminPath(url.pathname) && request.method !== "GET" && request.method !== "HEAD" &&
+          accounts.auth.user(request) !== null && !originAllowed(request, origin, loopback)) {
+        return jsonResponse(403, { code: "origin_rejected", message: "Request origin was rejected." });
+      }
       return await proxyAccountRequest(request, { auth: accounts.auth, workers: accounts.workers, kind: "console" });
     }
     return jsonResponse(401, {
@@ -597,6 +703,9 @@ async function handleRequest(
     if (accountResponse !== null) return accountResponse;
     return await routeRequest(request, url, admin, provisionsRoot, accounts.worker, dataRoot);
   } catch (error) {
+    if (error instanceof AgentSkillCatalogAdminError) {
+      return jsonResponse(error.status, error.toJSON());
+    }
     if (error instanceof RoutineServiceError) {
       return jsonResponse(error.status, { code: error.code, message: error.message });
     }
@@ -631,6 +740,44 @@ async function handleRequest(
   }
 }
 
+/** Same trusted owner label AdminService uses for its isolated account Registry. */
+const OPS_CONSOLE_OPERATOR = "console-owner";
+
+/** Configured credential values that must never survive into a retained run log or
+ * an outbound push: robot webhook tokens/secrets AND ssh target private keys.
+ * Unreadable credentials contribute nothing. */
+function opsKnownSecretValues(registry: Registry, credentials: CredentialStore): readonly string[] {
+  const values: string[] = [];
+  try {
+    for (const robot of registry.notifyRobots().listRobots()) {
+      try {
+        const stored = credentials.getDingTalkSecret(robot.secretRef);
+        if (stored.generation !== robot.secretGeneration) continue;
+        const parsed = parseRobotCredential(stored.value);
+        values.push(parsed.accessToken);
+        if (parsed.secret !== undefined) values.push(parsed.secret);
+      } catch {
+        continue;
+      }
+    }
+  } catch {
+    return values;
+  }
+  try {
+    for (const target of registry.executionTargets().listTargets({ includeRetired: true })) {
+      try {
+        const document = readTargetCredential(credentials, target);
+        if (document.secret.trim() !== "") values.push(document.secret.trim());
+      } catch {
+        continue;
+      }
+    }
+  } catch {
+    return values;
+  }
+  return values;
+}
+
 // Mutations must arrive from the console's own page. Loopback listeners
 // know their exact origin up front; a non-loopback listener (for example
 // 0.0.0.0) cannot name one, so it falls back to a same-origin check
@@ -662,6 +809,8 @@ async function routeRequest(
   accountWorker: boolean,
   dataRoot: string,
 ): Promise<Response> {
+  const ops = await handleOpsAdminRequest(request, url, () => admin.opsAdminApi());
+  if (ops !== null) return jsonResponse(ops.status, ops.body);
   const telemetry = handleTelemetryRequest(request, url, dataRoot);
   if (telemetry !== null) return jsonResponse(telemetry.status, telemetry.body);
   const path = url.pathname;
@@ -675,6 +824,26 @@ async function routeRequest(
     return jsonResponse(201, admin.createAgent(agentCreateSchema.parse(
       await requestBody(request),
     )));
+  }
+  const agentSkillSources = path.match(/^\/api\/admin\/v1\/agents\/([^/]+)\/skill-sources(?:\/(browse|scan))?$/u);
+  if (agentSkillSources !== null && request.method === "GET") {
+    const agentId = decodeURIComponent(agentSkillSources[1]!);
+    const action = agentSkillSources[2];
+    if (action === undefined) {
+      if (url.search !== "") throw new AgentSkillCatalogAdminError("invalid_request");
+      return jsonResponse(200, { roots: await admin.agentSkillSourceRoots(agentId) });
+    }
+    const query = parseAgentSkillCatalogQuery(url.searchParams, action === "scan");
+    return jsonResponse(200, action === "browse"
+      ? await admin.browseAgentSkillSources(agentId, query.rootId, query.path, request.signal)
+      : await admin.scanAgentSkillSources(agentId, query.rootId, query.path, { signal: request.signal, ...(query.query === undefined ? {} : { query: query.query }) }));
+  }
+  const agentSkillApply = path.match(/^\/api\/admin\/v1\/agents\/([^/]+)\/skills\/apply$/u);
+  if (agentSkillApply !== null && request.method === "POST") {
+    let body: unknown;
+    try { body = await requestBody(request); }
+    catch { throw new AgentSkillCatalogAdminError("invalid_request"); }
+    return jsonResponse(200, await admin.applyAgentSkills(decodeURIComponent(agentSkillApply[1]!), body as AgentSkillApplyInput, request.signal));
   }
   const agentSkills = path.match(/^\/api\/admin\/v1\/agents\/([^/]+)\/skills$/u);
   if (agentSkills !== null) {

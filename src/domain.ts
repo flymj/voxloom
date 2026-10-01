@@ -2,11 +2,11 @@ import { z } from "zod";
 import { BUILTIN_AGENT_INSTRUCTIONS } from "./agent-instructions.ts";
 
 export const idSchema = z.string().uuid();
-export const providerSchema = z.enum(["dingtalk", "feishu", "workbench", "pzone", "chat"]);
+export const providerSchema = z.enum(["dingtalk", "feishu", "workbench", "pzone", "chat", "board"]);
 
 export { BUILTIN_AGENT_INSTRUCTIONS } from "./agent-instructions.ts";
 
-export const agentCapabilitySchema = z.enum(["assistant", "coding"]);
+export const agentCapabilitySchema = z.enum(["assistant", "coding", "exec"]);
 export const codingExecutionModeSchema = z.enum(["background", "foreground"]);
 export const thinkingEffortSchema = z.enum(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
 const optionalAgentLimitSchema = z.number().int().positive().nullable().default(null);
@@ -30,7 +30,7 @@ export const agentLimitsSchema = z
 const agentCapabilitiesSchema = z
   .array(agentCapabilitySchema)
   .min(1)
-  .max(2)
+  .max(3)
   .refine((items) => new Set(items).size === items.length, {
     message: "Agent capabilities must be unique",
   })

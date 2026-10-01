@@ -25,6 +25,8 @@ import {
 } from "../storage/registry.ts";
 import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import { AgentSkillStore } from "../skills/agent-skill-store.ts";
+import { AgentSkillCatalogAdmin, type AgentSkillApplyInput, type AgentSkillApplyResult } from "../skills/skill-catalog-admin.ts";
+import type { SkillCatalogBrowseResult, SkillCatalogRoot, SkillCatalogScanResult } from "../skills/skill-catalog.ts";
 import type { RepositoryBindingsInput } from "./repository-bindings.ts";
 import { CodingTaskService } from "../coding/task-service.ts";
 import { createWaitingPromptAnchor } from "../coding/task-lineage.ts";
@@ -83,6 +85,10 @@ import type {
   RobotTargetSnapshot,
 } from "../announcements/model.ts";
 import { RobotAdmin } from "../notify/robot-admin.ts";
+import { OpsAdmin } from "../ops/ops-admin.ts";
+import type { RunLogReadPort } from "../ops/run-log-api.ts";
+import { TargetAdmin } from "../ops/target-admin.ts";
+import type { OpsAdminApiServices } from "./ops-admin-api.ts";
 
 const TASK_STATES = new Set<CodingTaskStatus>([
   "queued",
@@ -166,6 +172,7 @@ export interface AdminServiceOptions {
   // Optional faces wired by hosts that can reach them; CLI commands that never
   // touch them may omit them.
   paths?: VoxLoomPaths;
+  skillCatalogAccountWorker?: boolean;
   runtimeConfig?: RuntimeConfigDispatch;
   knowloomBridgeFactory?: KnowLoomBridgeFactory;
   // The QCA platform catalog behind the Agent dialog's two remote dropdowns. A
@@ -176,6 +183,13 @@ export interface AdminServiceOptions {
   feishuSmoke?: (input: FeishuSmokeInput) => Promise<FeishuSmokeResult>;
   announcementDraft?: AnnouncementDraftPort;
   now?: () => number;
+  /** Read-only run-log archive port for the board task log panel; null until the
+   * host owns a log store. Writes stay with the execution worker. */
+  opsRunLogs?: RunLogReadPort | null;
+  /** True only when the host wired the board execution worker + Runtime dispatch
+   * ports; the ops API advertises execution availability from this, never from
+   * request data. Absent means fail-closed (execution unavailable). */
+  opsExecutionAvailable?: boolean;
 }
 
 export type AnnouncementTargetOption =
@@ -202,6 +216,7 @@ export class AdminService {
   readonly #workspaces: WorkspaceManager;
   readonly #credentials: CredentialStore;
   readonly #paths: VoxLoomPaths | null;
+  readonly #skillCatalogAccountWorker: boolean;
   readonly #runtimeConfig: RuntimeConfigDispatch | null;
   readonly #qcaReadiness: (() => Promise<QcaReadinessReport>) | null;
   readonly #knowloomBridgeFactory: KnowLoomBridgeFactory;
@@ -209,6 +224,8 @@ export class AdminService {
   readonly #feishuSmoke: (input: FeishuSmokeInput) => Promise<FeishuSmokeResult>;
   readonly #announcementDraft: AnnouncementDraftPort | null;
   readonly #now: () => number;
+  readonly #opsRunLogs: RunLogReadPort | null;
+  readonly #opsExecutionAvailable: boolean;
   #knowloomBridge: KnowLoomBridgePort | null = null;
   #knowloomAuthorization = "";
 
@@ -217,6 +234,7 @@ export class AdminService {
     this.#workspaces = options.workspaces;
     this.#credentials = options.credentials;
     this.#paths = options.paths ?? null;
+    this.#skillCatalogAccountWorker = options.skillCatalogAccountWorker === true;
     this.#runtimeConfig = options.runtimeConfig ?? null;
     this.#qcaReadiness = options.qcaReadiness ?? null;
     this.#knowloomBridgeFactory =
@@ -229,6 +247,29 @@ export class AdminService {
     this.#feishuSmoke = options.feishuSmoke ?? runFeishuSmoke;
     this.#announcementDraft = options.announcementDraft ?? null;
     this.#now = options.now ?? (() => Date.now());
+    this.#opsRunLogs = options.opsRunLogs ?? null;
+    this.#opsExecutionAvailable = options.opsExecutionAvailable === true;
+  }
+
+  opsAdminApi(): OpsAdminApiServices {
+    if (this.#paths === null) throw new Error("Ops administration requires configured paths");
+    const targets = this.#registry.executionTargets();
+    return {
+      // One stable trusted owner per independently isolated account Registry.
+      // Identical labels in different tenant DBs do NOT share authority. Neither
+      // request bodies nor headers choose this identity, Registry or its paths.
+      ops: new OpsAdmin({ registry: this.#registry, credentials: this.#credentials, operatorId: "console-owner", now: this.#now }),
+      targets: new TargetAdmin({ registry: targets, credentials: this.#credentials, paths: this.#paths }),
+      assignments: {
+        listBindings: filter => targets.listBindings(filter),
+        bindingFor: (agentId, targetId, options) => targets.bindingFor(agentId, targetId, options),
+        eligibilityForAgent: agentId => targets.eligibilityForAgent(agentId),
+      },
+      ...(this.#opsRunLogs === null ? {} : { runLogs: this.#opsRunLogs }),
+      subscriptions: this.#registry.robotSubscriptions(),
+      robots: this.#registry.notifyRobots(),
+      executionAvailable: this.#opsExecutionAvailable,
+    };
   }
 
   overview() {
@@ -331,6 +372,26 @@ export class AdminService {
       () => this.#registry.updateAgent(agentId, expectedRevision, patch),
       () => this.agent(agentId).revision,
     );
+  }
+
+  #skillCatalog(): AgentSkillCatalogAdmin {
+    return new AgentSkillCatalogAdmin({ paths: this.#requirePaths(), registry: this.#registry, accountWorker: this.#skillCatalogAccountWorker });
+  }
+
+  agentSkillSourceRoots(agentId: string): Promise<SkillCatalogRoot[]> {
+    return this.#skillCatalog().roots(agentId);
+  }
+
+  browseAgentSkillSources(agentId: string, rootId: string, path: string, signal?: AbortSignal): Promise<SkillCatalogBrowseResult> {
+    return this.#skillCatalog().browse(agentId, rootId, path, signal);
+  }
+
+  scanAgentSkillSources(agentId: string, rootId: string, path: string, options: { query?: string; signal?: AbortSignal } = {}): Promise<SkillCatalogScanResult> {
+    return this.#skillCatalog().scan(agentId, rootId, path, options);
+  }
+
+  applyAgentSkills(agentId: string, input: AgentSkillApplyInput, signal?: AbortSignal): Promise<AgentSkillApplyResult> {
+    return this.#skillCatalog().apply(agentId, input, signal);
   }
 
   listAgentSkills(agentId: string) {

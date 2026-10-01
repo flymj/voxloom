@@ -1,8 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   chmodSync,
+  closeSync,
+  constants,
+  fstatSync,
   lstatSync,
   mkdirSync,
+  openSync,
+  opendirSync,
+  readSync,
   readFileSync,
   readdirSync,
   realpathSync,
@@ -56,6 +62,70 @@ interface PackageFile {
   absolute: string;
   relative: string;
   mode: number;
+  size: number;
+}
+
+export interface AgentSkillInspection {
+  name: string;
+  description: string;
+  digest: string;
+  source: string;
+  totalBytes: number;
+}
+
+export interface AgentSkillInspectionOptions {
+  maxTotalBytes?: number | undefined;
+  maxDepth?: number | undefined;
+  signal?: AbortSignal | undefined;
+  /** Server-side authorization, rechecked before every resource access. Never cached. */
+  validatePath?: ((path: string) => void) | undefined;
+  /** Reserve BEFORE reading an entry; release the reservation only on EOF. */
+  reserveEntry?: (() => (() => void)) | undefined;
+}
+
+export type AgentSkillInspectionErrorCode =
+  | "invalid" | "denied" | "unreadable" | "changed"
+  | "byte-limit" | "entry-limit" | "depth-limit" | "cancelled";
+
+export class AgentSkillInspectionError extends Error {
+  constructor(readonly code: AgentSkillInspectionErrorCode, readonly inspectedBytes: number) {
+    super({
+      invalid: "Invalid SKILL.md manifest or package resources",
+      denied: "Skill package path is not allowed",
+      unreadable: "Skill package is unreadable",
+      changed: "Skill source changed during inspection",
+      "byte-limit": "Skill inspection byte budget exceeded",
+      "entry-limit": "Skill inspection entry limit exceeded",
+      "depth-limit": "Skill inspection depth limit exceeded",
+      cancelled: "Skill inspection cancelled",
+    }[code]);
+    this.name = "AgentSkillInspectionError";
+  }
+}
+
+function inspectionErrorCode(error: unknown): AgentSkillInspectionErrorCode {
+  if (error instanceof AgentSkillInspectionError) return error.code;
+  const code = (error as { code?: string } | null)?.code;
+  if (code === "denied" || code === "unreadable" || code === "changed") return code;
+  if (["missing", "EACCES", "EPERM", "EIO", "ENOENT", "ENOTDIR"].includes(code ?? "")) return "unreadable";
+  if (code === "ELOOP") return "denied";
+  return "invalid";
+}
+
+function sameInspectionIdentity(before: Stats, after: Stats): boolean {
+  return before.dev === after.dev && before.ino === after.ino && before.mode === after.mode &&
+    before.size === after.size && before.mtimeMs === after.mtimeMs && before.ctimeMs === after.ctimeMs;
+}
+
+function readOnlyStat(path: string): Stats {
+  // Reject ambiguous separators before canonicalization: Bun's realpath and
+  // lstat do not agree on literal backslash filenames on every platform.
+  if (path.includes("\\") || path.includes("\0")) throw new AgentSkillInspectionError("invalid", 0);
+  const stat = lstatSync(path);
+  if (stat.isSymbolicLink() || realpathSync(path) !== resolve(path)) {
+    throw new AgentSkillInspectionError("denied", 0);
+  }
+  return stat;
 }
 
 interface PackageInspection {
@@ -63,6 +133,7 @@ interface PackageInspection {
   description: string;
   digest: string;
   files: PackageFile[];
+  totalBytes: number;
 }
 
 interface PackageMetadata {
@@ -189,53 +260,217 @@ function parseManifest(content: string): { name: string; description: string } {
   return { name, description };
 }
 
-function inspectPackage(directory: string): PackageInspection {
-  assertSafeExisting(directory, "directory");
+// One validator and digest recipe: store callers drain synchronously; read-only
+// callers yield between steps and impose request-wide authorization/budgets.
+// Identity pins and O_NOFOLLOW handles detect observed changes, not an atomic
+// filesystem snapshot or protection from arbitrary ancestor-swap/ABA races.
+function* inspectPackageSteps(
+  directory: string,
+  options?: AgentSkillInspectionOptions,
+): Generator<void, PackageInspection> {
   const files: PackageFile[] = [];
   let totalBytes = 0;
-
-  const walk = (current: string, prefix: string, depth: number): void => {
-    if (depth > MAX_DEPTH) throw new Error(`Agent Skill package depth exceeds ${MAX_DEPTH}`);
-    for (const entry of readdirSync(current, { withFileTypes: true }).sort((a, b) =>
-      a.name.localeCompare(b.name, "en"))) {
-      const absolute = join(current, entry.name);
-      const path = prefix === "" ? entry.name : `${prefix}/${entry.name}`;
-      const stat = lstatSync(absolute);
-      if (stat.isSymbolicLink()) {
-        throw new Error(`Agent Skill package contains a symbolic link: ${path}`);
+  let declaredBytes = 0;
+  let entries = 0;
+  const pins = new Map<string, Stats>();
+  const pin = (path: string): Stats => {
+    const stat = readOnlyStat(path);
+    const previous = pins.get(path);
+    if (previous && !sameInspectionIdentity(previous, stat)) throw new AgentSkillInspectionError("changed", totalBytes);
+    pins.set(path, stat);
+    return stat;
+  };
+  const check = (path: string): void => {
+    if (options?.signal?.aborted) throw new AgentSkillInspectionError("cancelled", totalBytes);
+    options?.validatePath?.(path);
+    if (options !== undefined) {
+      if (!pin(directory).isDirectory()) throw new AgentSkillInspectionError("changed", totalBytes);
+      let current = path;
+      for (;;) {
+        pin(current);
+        if (current === directory) break;
+        const parent = dirname(current);
+        assertInside(directory, parent);
+        current = parent;
       }
+    }
+  };
+  function* list(current: string): Generator<void, string[]> {
+    check(current);
+    assertSafeExisting(current, "directory");
+    if (options === undefined) return readdirSync(current).sort((a, b) => a.localeCompare(b, "en"));
+    const names: string[] = [];
+    const directoryHandle = opendirSync(current, { bufferSize: 1 });
+    try {
+      check(current);
+      for (;;) {
+        yield;
+        check(current);
+        if (entries >= MAX_FILES * 2) throw new AgentSkillInspectionError("entry-limit", totalBytes);
+        const release = options.reserveEntry?.();
+        const entry = directoryHandle.readSync();
+        check(current); // Never use a name from a mismatched directory listing.
+        if (entry === null) { release?.(); break; }
+        entries++;
+        check(join(current, entry.name));
+        names.push(entry.name);
+      }
+    } finally { directoryHandle.closeSync(); }
+    return names.sort((a, b) => a.localeCompare(b, "en"));
+  }
+  function* walk(current: string, prefix: string, depth: number): Generator<void, void> {
+    if (depth > (options?.maxDepth ?? MAX_DEPTH)) {
+      if (options !== undefined) throw new AgentSkillInspectionError("depth-limit", totalBytes);
+      throw new Error(`Agent Skill package depth exceeds ${MAX_DEPTH}`);
+    }
+    for (const name of yield* list(current)) {
+      yield;
+      const absolute = join(current, name);
+      const path = prefix === "" ? name : `${prefix}/${name}`;
+      check(absolute);
+      const stat = lstatSync(absolute);
+      if (stat.isSymbolicLink()) throw new Error(`Agent Skill package contains a symbolic link: ${path}`);
       if (stat.isDirectory()) {
-        walk(absolute, path, depth + 1);
+        yield* walk(absolute, path, depth + 1);
         continue;
       }
       if (!stat.isFile()) throw new Error(`Agent Skill package contains a special file: ${path}`);
       if (stat.size > MAX_FILE_BYTES) throw new Error(`Agent Skill file is too large: ${path}`);
-      totalBytes += stat.size;
-      if (totalBytes > MAX_TOTAL_BYTES) throw new Error("Agent Skill package total size is too large");
-      files.push({ absolute, relative: path, mode: stat.mode & 0o777 });
+      declaredBytes += stat.size;
+      if (declaredBytes > MAX_TOTAL_BYTES) throw new Error("Agent Skill package total size is too large");
+      files.push({ absolute, relative: path, mode: stat.mode & 0o777, size: stat.size });
       if (files.length > MAX_FILES) throw new Error("Agent Skill package contains too many files");
     }
-  };
-  walk(directory, "", 0);
-  files.sort((a, b) => a.relative.localeCompare(b.relative, "en"));
-  const manifestFile = files.find((file) => file.relative === "SKILL.md");
-  if (manifestFile === undefined) throw new Error("Agent Skill package must contain SKILL.md");
-  const manifest = parseManifest(readFileSync(manifestFile.absolute, "utf8"));
-
-  const digest = createHash("sha256");
-  for (const file of files) {
-    const content = readFileSync(file.absolute);
-    digest.update("file\0");
-    digest.update(file.relative, "utf8");
-    digest.update("\0exec\0");
-    digest.update(String(file.mode & 0o111), "utf8");
-    digest.update("\0size\0");
-    digest.update(String(content.byteLength), "utf8");
-    digest.update("\0");
-    digest.update(content);
-    digest.update("\0");
   }
-  return { ...manifest, digest: digest.digest("hex"), files };
+  function* read(file: PackageFile): Generator<void, Buffer> {
+    check(file.absolute);
+    if (options === undefined) {
+      const content = readFileSync(file.absolute);
+      totalBytes += content.byteLength;
+      return content;
+    }
+    const before = assertSafeExisting(file.absolute, "file");
+    const fd = openSync(file.absolute, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const verifyHandle = (): Stats => {
+        check(file.absolute);
+        const stat = fstatSync(fd);
+        if (!stat.isFile() || !sameInspectionIdentity(before, stat) ||
+          !sameInspectionIdentity(stat, readOnlyStat(file.absolute))) {
+          throw new AgentSkillInspectionError("changed", totalBytes);
+        }
+        return stat;
+      };
+      const stat = verifyHandle();
+      if ((stat.mode & 0o111) !== (file.mode & 0o111) || stat.size > MAX_FILE_BYTES) {
+        throw new AgentSkillInspectionError("changed", totalBytes);
+      }
+      if (totalBytes + stat.size > (options.maxTotalBytes ?? MAX_TOTAL_BYTES)) {
+        throw new AgentSkillInspectionError("byte-limit", totalBytes);
+      }
+      const content = Buffer.alloc(stat.size);
+      let offset = 0;
+      while (offset < content.length) {
+        yield;
+        verifyHandle();
+        const count = readSync(fd, content, offset, Math.min(256 * 1024, content.length - offset), offset);
+        totalBytes += count;
+        offset += count;
+        verifyHandle();
+        if (count === 0) throw new AgentSkillInspectionError("changed", totalBytes);
+      }
+      verifyHandle();
+      return content;
+    } finally { closeSync(fd); }
+  }
+  try {
+    check(directory);
+    assertSafeExisting(directory, "directory");
+    yield* walk(directory, "", 0);
+    files.sort((a, b) => a.relative.localeCompare(b.relative, "en"));
+    const manifestFile = files.find((file) => file.relative === "SKILL.md");
+    if (manifestFile === undefined) throw new Error("Agent Skill package must contain SKILL.md");
+    const manifestContent = yield* read(manifestFile);
+    const manifestText = manifestContent.toString("utf8");
+    const manifest = parseManifest(manifestText);
+    if (options !== undefined) {
+      // Pure Runtime preflight over caller-observed input: no sibling discovery,
+      // filesystem rereads, or unaccounted inspection work.
+      const runtime = skillSystem.validateSkillPackageInput({
+        manifest: manifestText,
+        directoryName: manifest.name,
+        resources: files.map(file => ({ relativePath: file.relative, size: file.size })),
+      });
+      // Agent names are already canonical lowercase kebab-case; Runtime's
+      // normalization of this restricted alphabet changes only hyphens to dots.
+      if (runtime.skill_id !== manifest.name.replaceAll("-", ".")) {
+        throw new AgentSkillInspectionError("invalid", totalBytes);
+      }
+    }
+    const digest = createHash("sha256");
+    for (const file of files) {
+      const content = file === manifestFile ? manifestContent : yield* read(file);
+      digest.update("file\0");
+      digest.update(file.relative, "utf8");
+      digest.update("\0exec\0");
+      digest.update(String(file.mode & 0o111), "utf8");
+      digest.update("\0size\0");
+      digest.update(String(content.byteLength), "utf8");
+      digest.update("\0");
+      digest.update(content);
+      digest.update("\0");
+    }
+    if (options !== undefined) {
+      for (const path of pins.keys()) { yield; check(path); }
+    }
+    check(directory);
+    return { ...manifest, digest: digest.digest("hex"), files, totalBytes };
+  } catch (error) {
+    if (options === undefined) throw error;
+    throw new AgentSkillInspectionError(inspectionErrorCode(error), totalBytes);
+  }
+}
+
+function inspectPackage(directory: string): PackageInspection {
+  const steps = inspectPackageSteps(directory);
+  for (;;) {
+    const step = steps.next();
+    if (step.done) return step.value;
+  }
+}
+
+/** Read and hash a source only. Does not instantiate a store or create snapshots. */
+export async function inspectAgentSkillPackage(
+  source: string,
+  options: AgentSkillInspectionOptions = {},
+): Promise<AgentSkillInspection> {
+  const limit = options.maxTotalBytes ?? MAX_TOTAL_BYTES;
+  const depth = options.maxDepth ?? MAX_DEPTH;
+  if (!Number.isSafeInteger(limit) || limit < 0 || limit > MAX_TOTAL_BYTES ||
+    !Number.isSafeInteger(depth) || depth < 0 || depth > MAX_DEPTH) {
+    throw new Error("Invalid Skill inspection limit");
+  }
+  let directory: string;
+  try {
+    if (options.signal?.aborted) throw new AgentSkillInspectionError("cancelled", 0);
+    const requested = resolve(source);
+    const stat = readOnlyStat(requested);
+    assertSafeExisting(requested, stat.isDirectory() ? "directory" : "file");
+    directory = sourceDirectory(requested);
+  } catch (error) {
+    throw new AgentSkillInspectionError(inspectionErrorCode(error), 0);
+  }
+  const steps = inspectPackageSteps(directory, options);
+  try {
+    for (;;) {
+      const step = steps.next();
+      if (step.done) {
+        const { name, description, digest, totalBytes } = step.value;
+        return { name, description, digest, source: directory, totalBytes };
+      }
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
+  } finally { steps.return(undefined as never); }
 }
 
 function validateRuntimeScope(
