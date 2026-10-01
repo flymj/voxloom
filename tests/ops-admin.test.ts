@@ -90,19 +90,24 @@ test("full-control grant enumerates only selected versions, expires finitely, an
   expect(detail.task.runId).toBeNull();
 });
 
-test("readonly uses eligible path scopes and never exec; empty target choice is not wildcard", () => {
+test("read-only grants are refused because no read or collect operation exists; empty targets are not wildcard", () => {
   const f = fixture();
-  const task = f.admin.admit({ ...f.input, grant: readonly }).task;
+  // The approved design gives read/collect to attested restricted_ro targets.
+  // Neither those runtime tools nor the attestation probe ship in this release,
+  // so a read-only grant would promise operations nothing can perform.
+  expect(() => f.admin.admit({ ...f.input, grant: readonly })).toThrow(/read-only|read_only/i);
+  const task = f.admin.admit({ ...f.input, clientRequestId: "exec-only", grant: full }).task;
   const grant = f.admin.detail({ boardId: f.board.boardId, taskId: task.taskId }).grants[0]!;
-  expect(grant.scope).toMatchObject({ targetIds: f.input.targets, sideEffectCeiling: "read_only", pathScopes: ["/srv"] });
-  expect(grant.scope.operationKinds).toEqual(expect.arrayContaining(["read", "collect"]));
-  expect(grant.scope.operationKinds).not.toContain("exec");
+  expect(grant.scope).toMatchObject({ targetIds: f.input.targets, sideEffectCeiling: "mutating", pathScopes: ["/srv"] });
+  expect(grant.scope.operationKinds).toEqual(expect.arrayContaining(["exec", "handle_read", "handle_cancel"]));
+  expect(grant.scope.operationKinds).not.toContain("read");
+  expect(grant.scope.operationKinds).not.toContain("collect");
   const noTargets = f.admin.admit({ ...f.input, clientRequestId: "local", targets: [] }).task;
   expect(noTargets).toMatchObject({ status: "queued", grantId: null, pendingActionId: null });
   expect(() => f.admin.admit({ ...f.input, clientRequestId: "wildcard", targets: [], grant: full })).toThrow();
 });
 
-test("restricted_ro requires fresh attestation for readonly and can never receive exec", () => {
+test("restricted_ro can never receive exec, and this release has no grant it could receive", () => {
   const f = fixture();
   let target = f.targets.updateTarget("host-a", 1, { enforcement: "restricted_ro" });
   const input = { ...f.input, targets: [{ targetId: target.targetId, configVersion: target.configVersion }] };
@@ -111,19 +116,22 @@ test("restricted_ro requires fresh attestation for readonly and can never receiv
   const probedAt = Date.now();
   target = f.targets.recordAttestation({ targetId: target.targetId, configVersion: target.configVersion,
     configDigest: executionTargetConfigDigest(target), probedAt, probes: [{ path: "/srv", result: "write_denied" }], verifier: "synthetic-test" });
-  const task = f.admin.admit({ ...input, grant: readonly }).task;
-  expect(f.admin.detail({ boardId: f.board.boardId, taskId: task.taskId }).grants[0]!.scope.operationKinds).not.toContain("exec");
+  // Fresh attestation makes the target eligible, but a restricted identity still
+  // cannot receive exec, and read_only has no runtime operation behind it yet.
+  expect(() => f.admin.admit({ ...input, grant: full })).toThrow(/restricted_ro|exec/i);
+  expect(() => f.admin.admit({ ...input, clientRequestId: "attested-readonly", grant: readonly })).toThrow(/read-only|read_only/i);
   f.setNow(probedAt + 8 * 86_400_000);
   expect(() => f.admin.admit({ ...input, clientRequestId: "stale-probe", grant: readonly })).toThrow(/eligible|attestation/i);
 });
 
-test("readonly intersects target roots instead of granting another target's paths", () => {
+test("grant path scopes intersect target roots instead of granting another target's paths", () => {
   const f = fixture();
   f.targets.updateTarget("host-b", 1, { pathScopes: ["/srv/log", "/private-b"] });
-  const task = f.admin.admit({ ...f.input, targets: [{ targetId: "host-a", configVersion: 1 }, { targetId: "host-b", configVersion: 2 }], grant: readonly }).task;
+  const task = f.admin.admit({ ...f.input, targets: [{ targetId: "host-a", configVersion: 1 }, { targetId: "host-b", configVersion: 2 }], grant: full }).task;
   expect(f.admin.detail({ boardId: f.board.boardId, taskId: task.taskId }).grants[0]!.scope.pathScopes).toEqual(["/srv/log"]);
   f.targets.updateTarget("host-b", 2, { pathScopes: ["/private-b"] });
-  expect(() => f.admin.admit({ ...f.input, clientRequestId: "disjoint", targets: [{ targetId: "host-a", configVersion: 1 }, { targetId: "host-b", configVersion: 3 }], grant: readonly })).toThrow(/path/i);
+  const disjoint = f.admin.admit({ ...f.input, clientRequestId: "disjoint", targets: [{ targetId: "host-a", configVersion: 1 }, { targetId: "host-b", configVersion: 3 }], grant: full }).task;
+  expect(f.admin.detail({ boardId: f.board.boardId, taskId: disjoint.taskId }).grants[0]!.scope.pathScopes).toEqual([]);
 });
 
 test("new submissions reject stale epochs, Agent/target revisions and unassigned targets", () => {
@@ -159,7 +167,7 @@ test("same accepted key rejects changed prompt, selected targets, requested vers
   for (const changed of [
     { prompt: "Restart the service" }, { targets: [{ targetId: "host-b", configVersion: 1 }] },
     { targets: [{ targetId: "host-a", configVersion: 2 }] }, { expectedAgentRevision: 2 },
-    { grant: readonly }, { grant: { ...full, durationMs: 120_000 } }, { grant: undefined },
+    { grant: { ...full, durationMs: 90_000 } }, { grant: { ...full, durationMs: 120_000 } }, { grant: undefined },
   ]) expect(() => f.admin.admit({ ...f.input, grant: full, ...changed } as BoardTaskSubmitInput)).toThrow(/conflict/i);
   expect(f.list().items).toEqual([task]);
 });
@@ -235,12 +243,12 @@ test("pending owner grant answer, issued grant and attach form one atomic operat
     db.exec("DROP TRIGGER synthetic_failure");
   } finally { db.close(); }
   const result = f.admin.issueGrant({ boardId: f.board.boardId, taskId: task.taskId, expectedRevision: task.revision,
-    choice: readonly, pendingAction: { actionId: action.actionId, expectedRevision: action.revision } });
+    choice: full, pendingAction: { actionId: action.actionId, expectedRevision: action.revision } });
   expect(result.task.grantId).toBe(result.grant.grantId);
   expect(result.task.pendingActionId).toBeNull();
   expect(result.task.runId).toBeNull();
   expect(f.admin.admit(f.input).duplicate).toBe(true);
-  expect(() => f.admin.admit({ ...f.input, grant: readonly })).toThrow(/conflict/i);
+  expect(() => f.admin.admit({ ...f.input, grant: { ...full, durationMs: 120_000 } })).toThrow(/conflict/i);
 });
 
 test("authority rereads independent assignments and immutable admission versions; recorded issuer IDs cannot authorize replay", () => {
@@ -288,7 +296,7 @@ test("narrow never expands targets, paths, operations or expiry and persists an 
   expect(() => f.admin.narrowGrant({ ...base, restriction: { expiresAt: grant.expiresAt + 1 } })).toThrow();
   expect(() => f.admin.narrowGrant({ ...base, restriction: { scope: { ...grant.scope, targetIds: [{ targetId: "host-b", configVersion: 1 }] } } })).toThrow();
   expect(() => f.admin.narrowGrant({ ...base, restriction: { scope: { ...grant.scope, pathScopes: ["/"] } } })).toThrow();
-  const narrowed = f.admin.narrowGrant({ ...base, restriction: { scope: { ...grant.scope, operationKinds: ["read"], sideEffectCeiling: "read_only", pathScopes: ["/srv/log"] }, expiresAt: grant.expiresAt - 1000 } });
+  const narrowed = f.admin.narrowGrant({ ...base, restriction: { scope: { ...grant.scope, operationKinds: ["handle_read"], sideEffectCeiling: "read_only", pathScopes: ["/srv/log"] }, expiresAt: grant.expiresAt - 1000 } });
   expect(narrowed.revision).toBe(2);
   expect(narrowed.expiresAt).toBe(grant.expiresAt - 1000);
   expect(() => f.admin.narrowGrant({ ...base, restriction: { expiresAt: grant.expiresAt - 2000 } })).toThrow(/revision/i);

@@ -187,7 +187,7 @@ test("finite grants are distinct from notification state and support CAS narrowi
   expect(grant.scope.operationKinds).toContain("exec");
   expect(grant.expiresAt - grant.issuedAt).toBeGreaterThan(0);
   expect(grant.expiresAt - grant.issuedAt).toBeLessThanOrEqual(60_000);
-  const restriction = { scope: { ...grant.scope, operationKinds: ["read", "collect", "handle_read"], sideEffectCeiling: "read_only" } };
+  const restriction = { scope: { ...grant.scope, operationKinds: ["handle_read"], sideEffectCeiling: "read_only" } };
   const { grant: narrowed } = await payload(await f.call(`${f.taskPath}/grant/narrow`, "POST", { grantId: grant.grantId, expectedGrantRevision: 1, restriction }));
   expect(narrowed.revision).toBe(2);
   expect(narrowed.scope.operationKinds).not.toContain("exec");
@@ -215,7 +215,7 @@ test("pending grant issue requires explicit action and finite choice, with no ma
   expect(issued.task).toMatchObject({ status: "queued", pendingActionId: null, dispatch: null });
   await payload(await f.call(`${f.taskPath}/grant`, "POST", issue), 409);
   const reissued = await payload(await f.call(`${f.taskPath}/grant`, "POST", { expectedRevision: issued.task.revision,
-    choice: { mode: "read_only", durationMs: 30_000 }, supersedes: { grantId: issued.grant.grantId, expectedRevision: 1 } }));
+    choice: { mode: "full_control", durationMs: 30_000 }, supersedes: { grantId: issued.grant.grantId, expectedRevision: 1 } }));
   expect(reissued.grant.supersedes).toBe(issued.grant.grantId);
   for (const action of ["approve", "approval", "approve-effect", "answer", "dispatch", "run", "complete"]) {
     await payload(await f.call(`${f.taskPath}/${action}`, "POST", {}), 404);
@@ -251,7 +251,7 @@ test("task controls reject mismatched URL IDs and nested authority without chang
   const grant = original.grants[0];
   const controls: Array<[string, Record<string, unknown>]> = [
     ["cancel", { expectedRevision: f.task.revision }],
-    ["grant", { expectedRevision: f.task.revision, choice: { mode: "read_only", durationMs: 1000 },
+    ["grant", { expectedRevision: f.task.revision, choice: { mode: "full_control", durationMs: 1000 },
       supersedes: { grantId: grant.grantId, expectedRevision: grant.revision } }],
     ["grant/narrow", { grantId: grant.grantId, expectedGrantRevision: grant.revision, restriction: { expiresAt: grant.expiresAt - 1 } }],
     ["grant/revoke", { grantId: grant.grantId, expectedGrantRevision: grant.revision, expectedRevision: f.task.revision, mode: "revoke_only" }],

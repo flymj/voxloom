@@ -57,7 +57,7 @@ export function createOpsPage(ctx: FeatureContext, environment: OpsPageEnvironme
   function action(label: string, run: () => void, disabled = false): HTMLButtonElement {
     const control = button(label, () => { if (live() && !busy && !disabled) run(); }); control.dataset.opsAction = "true"; control.dataset.unavailable = String(disabled); control.disabled = busy || disabled; return control;
   }
-  function validChoice() { return mode === "" || (selectedTargets.length > 0 && ["read_only", "full_control"].includes(mode) && Number.isSafeInteger(Number(minutes)) && Number(minutes) > 0 && Number(minutes) <= 1440 && (mode !== "full_control" || selectedTargets.every(ref => composer?.targets.find(item => item.target.targetId === ref.targetId)?.target.enforcement === "supervised"))); }
+  function validChoice() { return mode === "" || (selectedTargets.length > 0 && mode === "full_control" && Number.isSafeInteger(Number(minutes)) && Number(minutes) > 0 && Number(minutes) <= 1440 && selectedTargets.every(ref => composer?.targets.find(item => item.target.targetId === ref.targetId)?.target.enforcement === "supervised")); }
   function grantChoice(): GrantChoice | undefined { return mode === "" ? undefined : { mode: mode as GrantChoice["mode"], durationMs: Number(minutes) * 60000 }; }
   function resetDraft() { prompt = ""; mode = ""; minutes = ""; selectedTargets = []; dirty = false; predecessorTaskId = undefined; }
   function renderRecovery() {
@@ -98,7 +98,7 @@ export function createOpsPage(ctx: FeatureContext, environment: OpsPageEnvironme
       const control = row.querySelector<HTMLInputElement>("input")!; control.dataset.unavailable = String(!item.eligible); control.disabled = !item.eligible; targets.append(row);
     }
     if (!composer.targets.length) targets.append(note("尚无分配的机器。请先在目标管理中配置。", "ops-meta"));
-    const choice = select("ops-grant-mode", [["", "暂不授权 · 需要真实待授权操作"], ["read_only", "只读授权"], ["full_control", "任务范围内完全控制"]], mode);
+    const choice = select("ops-grant-mode", [["", "暂不授权 · 需要真实待授权操作"], ["full_control", "任务范围内完全控制"]], mode);
     choice.addEventListener("change", () => { mode = choice.value; dirty = true; syncDisabled(); });
     const duration = input("ops-grant-minutes", minutes, "number"); duration.min = "1"; duration.max = "1440"; duration.addEventListener("input", () => { minutes = duration.value; dirty = true; syncDisabled(); });
     host.append(targets, field("权限范围", choice), field("授权时长（分钟，1–1440）", duration, "明确选择有限时长；不预选权限或到期时间。"));
@@ -304,7 +304,7 @@ export function createOpsPage(ctx: FeatureContext, environment: OpsPageEnvironme
       if (selection !== detailGeneration) return;
       const targets = task.explicitTargetIds.map(id => context.targets.find(item => item.target.targetId === id));
       if (context.binding.bindingEpoch !== task.scope.bindingEpoch || context.agent.revision !== task.snapshot.agentRevision || targets.some(item => !item?.eligible || !task.snapshot.targets.some(ref => ref.targetId === item.target.targetId && ref.configVersion === item.target.configVersion))) throw new Error("授权资源已变化");
-      const panel = el("section", "ops-composer"), choice = select("ops-detail-grant-mode", [["", "明确选择授权范围"], ["read_only", "只读授权"], ["full_control", "任务范围内完全控制"]], ""), duration = input("ops-detail-grant-minutes", "", "number"); duration.min = "1"; duration.max = "1440";
+      const panel = el("section", "ops-composer"), choice = select("ops-detail-grant-mode", [["", "明确选择授权范围"], ["full_control", "任务范围内完全控制"]], ""), duration = input("ops-detail-grant-minutes", "", "number"); duration.min = "1"; duration.max = "1440";
       const machineSummary = targets.map(item => `${item!.target.user}@${item!.target.host} · ${item!.target.targetId} v${item!.target.configVersion}`).join("\n");
       panel.append(el("h3", "", "有限任务授权"), note(machineSummary, "ops-text"), resourceSnapshot(task.snapshot), field("授权范围", choice), field("到期时长（分钟）", duration));
       const save = button("签发任务授权", () => { void issue(); }, "button primary");

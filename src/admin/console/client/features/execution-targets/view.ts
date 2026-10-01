@@ -24,7 +24,7 @@ export function profileFacts(target: TargetRecord): HTMLElement {
   const facts = el("dl");
   for (const [label, value] of [["配置版本", `v${target.configVersion}`], ["状态", target.retiredAt !== null ? "已退役" : target.enabled ? "配置已启用" : "配置已停用"], ["约束", target.enforcement], ["主机验证", target.hostKeyPolicy], ["凭据状态", target.credentialStatus], ["只读证明", target.attestationStatus], ["路径范围", target.pathScopes.join(" · ") || "未设置（工作目录不是沙箱）"], ["资源限制", `${target.limits.timeoutMs} ms / ${target.limits.maxOutputBytes} B / 并发 ${target.limits.maxConcurrency}`], ["证明有效期", `${target.attestationIntervalDays} 天`]]) facts.append(el("dt", "", label), el("dd", "", value));
   box.append(facts);
-  if (target.enforcement === "restricted_ro") box.append(note("restricted_ro 读工具需要当前配置的 fresh 只读证明；路径范围和配置本身不是 OS 权限证明。", "hint"));
+  if (target.enforcement === "restricted_ro") box.append(note("restricted_ro 读工具需要当前配置的 fresh 只读证明；路径范围和配置本身不是 OS 权限证明。本版本没有证明通道（也没有 read/collect 工具），因此该目标不会被任何授权选中。", "hint"));
   if (target.hostKeyPolicy === "accept-new") box.append(note("accept-new：首次使用信任（TOFU），不代表已验证主机身份。", "warning"));
   return box;
 }
@@ -52,7 +52,7 @@ export function profileEditor(original: TargetRecord | null, alive: () => boolea
   fields.append(identity);
   const security = el("div", "targets-form-grid");
   const policy = select("target-policy", [["strict", "严格验证（默认）"], ["accept-new", "accept-new · 首次使用信任（TOFU）"]], draft.hostKeyPolicy);
-  const enforcement = select("target-enforcement", [["restricted_ro", "restricted_ro · 受限只读"], ["supervised", "supervised · 受监督执行"]], draft.enforcement);
+  const enforcement = select("target-enforcement", [["supervised", "supervised · 受监督执行"], ["restricted_ro", "restricted_ro · 受限只读（本版本无证明通道，无法被授权）"]], draft.enforcement);
   const knownAction = select("target-known-hosts-action", [["keep", original?.retiredAt === null ? "保留已有材料（内容不回显）" : "不写入 known_hosts · 使用指纹"], ["replace", "写入 / 替换 known_hosts"], ["clear", "移除 known_hosts · 仍需验证材料"]], "keep");
   const privateKey = el("textarea"), knownHosts = el("textarea");
   for (const [control, id, max] of [[privateKey, "private-key", 8192], [knownHosts, "known-hosts", 4096]] as const) {
