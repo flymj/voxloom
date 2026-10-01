@@ -386,12 +386,19 @@ export class OpsAdmin {
       if (!current.eligible) throw new OpsTaskScopeError(`target is not eligible: ${current.reason}`);
       return current.target;
     });
+    if (choice.mode === "read_only") {
+      // The approved design gives read/collect to attested restricted_ro targets.
+      // Neither those runtime tools nor the attestation probe ship in this
+      // release, so a read-only grant would promise operations nothing can
+      // perform. Refuse it rather than issue an unkeepable promise.
+      throw new OpsTaskScopeError("read-only grants are unavailable: this runtime exposes no read or collect operation");
+    }
     const pathScopes = commonPaths(selected.map(target => target.pathScopes));
-    if (choice.mode === "read_only" && pathScopes.length === 0) throw new OpsTaskScopeError("readonly requires common nonempty target path scopes");
-    if (choice.mode === "full_control" && selected.some(target => target.enforcement !== "supervised")) throw new OpsTaskScopeError("restricted_ro targets cannot receive exec");
+    if (selected.some(target => target.enforcement !== "supervised")) throw new OpsTaskScopeError("restricted_ro targets cannot receive exec");
+    // Only operations this release can actually perform are enumerated: exec plus
+    // the host-side human actions. read/collect return with the runtime tools.
     return { targetIds: selected.map(target => ({ targetId: target.targetId, configVersion: target.configVersion })),
-      operationKinds: choice.mode === "full_control" ? ["exec", "handle_read", "handle_cancel", ...(pathScopes.length ? ["read", "collect"] as const : [])] : ["read", "collect", "handle_read"],
-      sideEffectCeiling: choice.mode === "full_control" ? "mutating" : "read_only", pathScopes };
+      operationKinds: ["exec", "handle_read", "handle_cancel"], sideEffectCeiling: "mutating", pathScopes };
   }
 
   private authority(): TaskGrantAuthority {

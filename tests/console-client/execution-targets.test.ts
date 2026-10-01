@@ -128,7 +128,8 @@ describe("execution target DOM workflows (synthetic API only)", () => {
   });
   test("create defaults to strict, requires paths, confirms CAS and clears write-only material", async () => {
     const h = await setup(); await h.page.refresh(); h.button("新建机器配置").click(); await flush();
-    expect(h.byId("target-policy").value).toBe("strict"); fillNew(h); h.input("target-scopes", ""); h.button("保存配置").click(); await flush();
+    expect(h.byId("target-policy").value).toBe("strict"); expect(h.byId("target-enforcement").value).toBe("supervised");
+    fillNew(h); h.input("target-enforcement", "restricted_ro", "change"); h.input("target-scopes", ""); h.button("保存配置").click(); await flush();
     expect(h.document.body.textContent).toContain("路径"); expect(writes(h)).toHaveLength(0);
     h.input("target-scopes", "/srv"); const key = h.byId("target-private-key"); expect(key.tagName).toBe("TEXTAREA"); expect(key.getAttribute("autocomplete")).toBe("off");
     h.button("保存配置").click(); await flush(); expect(writes(h)).toHaveLength(0); expect(h.document.body.textContent).not.toContain(syntheticKey);
