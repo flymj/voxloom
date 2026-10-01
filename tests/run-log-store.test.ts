@@ -519,6 +519,40 @@ describe("private retained run logs (storage only)", () => {
     }
   });
 
+  test("a credential created after construction is masked in a run begun later", () => {
+    const directory = root();
+    const secrets = ["SYNTHETIC-boot-secret"];
+    // The archive is retained and exportable, so the redaction set must be read
+    // when a run starts, not sampled once when the process booted.
+    const logs = store(directory, { knownSecrets: (): readonly string[] => secrets });
+    secrets.push("SYNTHETIC-rotated-secret");
+    logs.begin(identity);
+    logs.append(identity, event("e1", "token SYNTHETIC-rotated-secret plus SYNTHETIC-boot-secret"));
+    logs.finish(identity);
+    const output = archive(logs).events.map((row) => row.content).join("");
+    expect(output).toContain("token");
+    expect(output).not.toContain("SYNTHETIC-rotated-secret");
+    expect(output).not.toContain("SYNTHETIC-boot-secret");
+    expect(disk(directory)).not.toContain("SYNTHETIC-rotated-secret");
+  });
+
+  test("a credential rotated mid-run is masked from the next appended event", () => {
+    const directory = root();
+    const secrets = ["SYNTHETIC-boot-secret"];
+    const logs = store(directory, { knownSecrets: (): readonly string[] => secrets });
+    logs.begin(identity);
+    logs.append(identity, event("e1", "before SYNTHETIC-boot-secret"));
+    secrets.push("SYNTHETIC-midrun-secret");
+    logs.append(identity, event("e2", "after SYNTHETIC-midrun-secret"));
+    logs.finish(identity);
+    const output = archive(logs).events.map((row) => row.content).join("");
+    expect(output).toContain("before");
+    expect(output).toContain("after");
+    expect(output).not.toContain("SYNTHETIC-midrun-secret");
+    expect(output).not.toContain("SYNTHETIC-boot-secret");
+    expect(disk(directory)).not.toContain("SYNTHETIC-midrun-secret");
+  });
+
   test("two interleaved surrogate pairs preserve music independently of a masked rocket", () => {
     const logs = store(root(), { knownSecrets: ["🙂-synthetic-secret"] });
     logs.begin(identity);
