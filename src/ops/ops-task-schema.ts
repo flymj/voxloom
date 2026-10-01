@@ -51,11 +51,24 @@ export const opsTaskCancelUndispatchedSchema = opsTaskControlSchema.extend({ sou
 const unacceptedEvidenceFields = z.object({
   sourceEventId: opsTaskIdSchema, fenceId: opsTaskIdSchema, eventAt: opsTaskTimeSchema, references: references.min(1),
 }).strict();
-/** Host-confirmed permanent non-acceptance only. A fence must prevent delayed
- * acceptance of this submission; timeout/not-found observations are not evidence. */
+/** What the host may durably conclude about a reservation that never bound a
+ * run. Three distinct facts, never interchangeable:
+ * - `rejected_before_acceptance`: Runtime itself permanently refused admission.
+ * - `cancelled_before_acceptance`: the owner cancelled before any dispatch.
+ * - `execution_never_offered`: host-local proof that `submit_run` was never
+ *   dispatched, so no execution exists to confirm. The reservation is
+ *   single-use, so the task can never dispatch again; the real reason is
+ *   carried as an error. This is NOT a Runtime rejection.
+ * - `unconfirmed_execution`: the owner stopped waiting on a submission whose
+ *   acceptance was never observed. It claims no outcome at all — the task ends
+ *   as `unknown_outcome`, and it requires a durable cancellation request.
+ * A timeout or not-found observation is evidence for none of these except an
+ * owner-elected `unconfirmed_execution`. */
 export const opsTaskUnacceptedDispatchEvidenceSchema = z.discriminatedUnion("kind", [
   unacceptedEvidenceFields.extend({ kind: z.literal("rejected_before_acceptance"), error: opsTaskErrorSchema }).strict(),
   unacceptedEvidenceFields.extend({ kind: z.literal("cancelled_before_acceptance") }).strict(),
+  unacceptedEvidenceFields.extend({ kind: z.literal("execution_never_offered"), error: opsTaskErrorSchema }).strict(),
+  unacceptedEvidenceFields.extend({ kind: z.literal("unconfirmed_execution") }).strict(),
 ]);
 export const opsTaskSettleUnacceptedDispatchSchema = opsTaskReserveDispatchSchema.extend({ evidence: opsTaskUnacceptedDispatchEvidenceSchema }).strict();
 const dispatch = z.object({

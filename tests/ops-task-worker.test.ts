@@ -330,6 +330,114 @@ test("a submission timeout keeps the reservation, invents nothing and is never r
   expect(f.task(admitted.taskId)).toMatchObject({ status: "queued", dispatch: { state: "reserved" } });
 });
 
+test("a reservation that never reached submit_run settles as a factual failure, not a zombie", async () => {
+  const f = fixture();
+  const admitted = f.admit("request-session-hang");
+  const fake = fakeRuntime({ session: () => new Promise<OpsRuntimeRpcResponse>(() => {}) });
+  const worker = f.worker(fake, { submissionTimeoutMs: 5 });
+  const report = await worker.dispatchTask(admitted.taskId);
+
+  // No run was ever offered to Runtime, so "failed" is a fact this host owns:
+  // the reservation is single-use and can never dispatch again.
+  expect(report).toMatchObject({ outcome: "never_offered", taskStatus: "failed", reason: "session_timeout" });
+  const settled = f.task(admitted.taskId);
+  expect(settled).toMatchObject({ status: "failed", runId: null, sessionId: null, terminalAt: f.now() });
+  expect(settled.dispatch).toMatchObject({ state: "closed", settlement: { kind: "execution_never_offered" } });
+  expect(settled.error!.code).toBe("session_timeout");
+  expect(settled.terminalEvidence).toEqual([{ scope: settled.scope, kind: "reference",
+    id: `ops-submission:${report.submissionId}` }]);
+  expect(fake.count("runtime.coding.submit_run")).toBe(0);
+  expect(f.history(admitted.taskId)).toEqual(["admitted", "grant_attached", "dispatch_reserved", "dispatch_unaccepted"]);
+
+  // A terminal gives the operator a real exit instead of a permanent zombie.
+  expect(f.admin.detail({ boardId: f.board.boardId, taskId: admitted.taskId }).actions)
+    .toMatchObject({ cancel: false, retry: true });
+  expect(await worker.dispatchTask(admitted.taskId))
+    .toMatchObject({ outcome: "skipped", reason: "terminal", taskStatus: "failed" });
+  expect(fake.count("runtime.coding.submit_run")).toBe(0);
+});
+
+test("a pre-dispatch binding failure settles as a factual failure instead of reserving forever", async () => {
+  const f = fixture();
+  const admitted = f.admit("request-binding-unavailable");
+  // Disabling the agent removes the authority's ability to bind a task context,
+  // which is the hardest case: no Runtime call is ever made, so no late
+  // acceptance can ever bind a run and the reservation has no natural exit.
+  f.registry.setAgentEnabled(f.agent.agentId, false, f.agent.revision);
+  const fake = fakeRuntime();
+
+  const report = await f.worker(fake).dispatchTask(admitted.taskId);
+  expect(report).toMatchObject({ outcome: "never_offered", taskStatus: "failed", reason: "binding_unavailable" });
+  const settled = f.task(admitted.taskId);
+  expect(settled).toMatchObject({ status: "failed", runId: null, terminalAt: f.now() });
+  expect(settled.dispatch).toMatchObject({ state: "closed", settlement: { kind: "execution_never_offered" } });
+  expect(settled.error!.code).toBe("binding_unavailable");
+  expect(fake.calls).toEqual([]);
+  expect(f.history(admitted.taskId)).toEqual(["admitted", "grant_attached", "dispatch_reserved", "dispatch_unaccepted"]);
+  // The operator gets a real exit instead of a permanent zombie.
+  expect(f.admin.detail({ boardId: f.board.boardId, taskId: admitted.taskId }).actions)
+    .toMatchObject({ cancel: false, retry: true });
+  expect(await f.worker(fake).dispatchTask(admitted.taskId))
+    .toMatchObject({ outcome: "skipped", reason: "terminal", taskStatus: "failed" });
+});
+
+test("an owner cancel of an unconfirmed submission records unknown_outcome and never re-submits", async () => {
+  const f = fixture();
+  const admitted = f.admit("request-cancel-unconfirmed");
+  let release: ((response: OpsRuntimeRpcResponse) => void) | undefined;
+  // A submission that stays in flight: it can still be accepted later, so an
+  // owner cancel must not end the reservation while the grace window is open.
+  const fake = fakeRuntime({ submit: () => new Promise<OpsRuntimeRpcResponse>((resolve) => { release = resolve; }) });
+  const worker = f.worker(fake, { submissionTimeoutMs: 5 });
+  expect(await worker.dispatchTask(admitted.taskId))
+    .toMatchObject({ outcome: "reservation_kept", reason: "submission_timeout", taskStatus: "queued" });
+  f.admin.cancel({ boardId: f.board.boardId, taskId: admitted.taskId, expectedRevision: f.task(admitted.taskId).revision });
+  expect(await worker.dispatchTask(admitted.taskId))
+    .toMatchObject({ outcome: "reservation_kept", reason: "reserved_without_run", taskStatus: "cancelling" });
+  expect(f.task(admitted.taskId).status).toBe("cancelling");
+  // Once the raw dispatch settles, no run can still be bound by it.
+  release!(refused(500, "gone", "no longer accepted"));
+  await new Promise((resolve) => { setTimeout(resolve, 0); });
+  expect(await worker.dispatchTask(admitted.taskId))
+    .toMatchObject({ outcome: "unconfirmed_execution", taskStatus: "unknown_outcome" });
+  expect(f.task(admitted.taskId).status).toBe("unknown_outcome");
+  expect(fake.count("runtime.coding.submit_run")).toBe(1);
+});
+
+test("past the grace window an owner cancel ends an unconfirmed submission as unknown_outcome", async () => {
+  const f = fixture();
+  const admitted = f.admit("request-cancel-unconfirmed-grace");
+  const fake = fakeRuntime({ submit: () => new Promise<OpsRuntimeRpcResponse>(() => {}) });
+  const worker = f.worker(fake, { submissionTimeoutMs: 5, unconfirmedSettleGraceMs: 0 });
+  const first = await worker.dispatchTask(admitted.taskId);
+  expect(first).toMatchObject({ outcome: "reservation_kept", reason: "submission_timeout", taskStatus: "queued" });
+
+  // Without an owner decision a timeout is still not evidence: nothing settles.
+  expect(await worker.dispatchTask(admitted.taskId))
+    .toMatchObject({ outcome: "reservation_kept", reason: "reserved_without_run" });
+  expect(f.task(admitted.taskId).status).toBe("queued");
+
+  f.admin.cancel({ boardId: f.board.boardId, taskId: admitted.taskId, expectedRevision: f.task(admitted.taskId).revision });
+  expect(f.task(admitted.taskId).status).toBe("cancelling");
+  const report = await worker.dispatchTask(admitted.taskId);
+
+  // The submission may have been accepted, so the only truthful terminal is
+  // unknown_outcome: never "cancelled", which would deny a possible execution.
+  expect(report).toMatchObject({ outcome: "unconfirmed_execution", taskStatus: "unknown_outcome" });
+  const settled = f.task(admitted.taskId);
+  expect(settled).toMatchObject({ status: "unknown_outcome", runId: null, terminalAt: f.now(), error: null });
+  expect(settled.dispatch).toMatchObject({ state: "closed", settlement: { kind: "unconfirmed_execution" } });
+  expect(settled.terminalEvidence).toEqual([{ scope: settled.scope, kind: "reference",
+    id: `ops-submission:${report.submissionId}` }]);
+  expect(settled.cancellationRequestedAt).not.toBeNull();
+  expect(fake.count("runtime.coding.submit_run")).toBe(1);
+  expect(await worker.dispatchTask(admitted.taskId))
+    .toMatchObject({ outcome: "skipped", reason: "terminal", taskStatus: "unknown_outcome" });
+  expect(fake.count("runtime.coding.submit_run")).toBe(1);
+  expect(f.admin.detail({ boardId: f.board.boardId, taskId: admitted.taskId }).actions)
+    .toMatchObject({ cancel: false, retry: true });
+});
+
 test("cancellation before dispatch is settled locally without a Runtime call", async () => {
   const f = fixture();
   const admitted = f.admit("request-cancel-queued");
