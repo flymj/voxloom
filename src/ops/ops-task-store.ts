@@ -190,9 +190,11 @@ export class OpsTaskStore {
     }).immediate();
   }
 
-  /** Trusted host admission evidence only, NOT an execution outcome or local timeout.
-   * The host must verify permanent non-acceptance and the actual Runtime admission
-   * fence before calling. This store records that fact; it cannot create the fence. */
+  /** Trusted host evidence about a reservation that never bound a run. Each
+   * evidence kind states one fact the host can actually prove (see the schema):
+   * a Runtime rejection, an owner cancel before dispatch, host-local proof that
+   * no execution was ever offered, or an owner-elected stop of an unconfirmed
+   * submission. This store records that fact; it cannot create the fence. */
   settleUnacceptedDispatch(input: OpsTaskSettleUnacceptedDispatchInput): OpsTask {
     const parsed = opsTaskSettleUnacceptedDispatchSchema.parse(input);
     return this.db.transaction(() => {
@@ -206,13 +208,19 @@ export class OpsTaskStore {
       }
       const evidence = parsed.evidence;
       if (evidence.references.some((ref) => !sameScope(ref.scope, task.scope))) throw new OpsTaskScopeError("reference scope mismatch");
+      // An unknown outcome is never a spontaneous host decision: it ends a task
+      // whose execution may exist, so it requires the owner's durable request.
+      if (evidence.kind === "unconfirmed_execution" && task.cancellationRequestedAt === null) {
+        throw new OpsTaskScopeError("unconfirmed execution requires a durable owner cancellation request");
+      }
       const now = this.now();
       const action = this.closePending(task, now, evidence.sourceEventId);
       dispatch.state = "closed";
       dispatch.closedAt = now;
       dispatch.settlement = evidence;
-      task.status = evidence.kind === "rejected_before_acceptance" ? "failed" : "cancelled";
-      task.error = evidence.kind === "rejected_before_acceptance" ? evidence.error : null;
+      task.status = evidence.kind === "rejected_before_acceptance" || evidence.kind === "execution_never_offered" ? "failed"
+        : evidence.kind === "unconfirmed_execution" ? "unknown_outcome" : "cancelled";
+      task.error = "error" in evidence ? evidence.error : null;
       if (task.status === "cancelled") task.cancellationRequestedAt ??= now;
       task.terminalAt = evidence.eventAt;
       task.terminalEvidence = evidence.references;

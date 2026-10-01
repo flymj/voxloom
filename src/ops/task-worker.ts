@@ -29,6 +29,8 @@ export type OpsTaskWorkerOutcome =
   | "incomplete"
   | "skipped"
   | "rejected_before_acceptance"
+  | "never_offered"
+  | "unconfirmed_execution"
   | "reservation_kept"
   | "error";
 
@@ -66,6 +68,9 @@ export interface OpsTaskWorkerOptions {
   /** Bounded stream budget per attempt; exhaustion reports `incomplete`. */
   maxEventTurns?: number;
   submissionTimeoutMs?: number;
+  /** How long an owner cancel waits for an in-flight submission to settle before
+   * the reservation is ended as an unconfirmed execution. Zero disables the wait. */
+  unconfirmedSettleGraceMs?: number;
   sleep?: (milliseconds: number) => Promise<void>;
   resolver?: TargetConnectionResolver;
   onError?: (error: unknown, taskId: string) => void;
@@ -78,6 +83,10 @@ const NO_GRANT_AUTHORITY: TaskGrantAuthority = {
 const TERMINAL_STATUSES: readonly string[] = ["completed", "failed", "cancelled", "unknown_outcome"];
 const DEFAULT_SOURCE = "runtime";
 const DEFAULT_CONCURRENCY = 4;
+/** Runtime is in-process, so after a host restart no submission can still be
+ * accepted; within one process a hung call gets this long before an owner
+ * cancel ends the reservation as an unconfirmed execution. */
+const DEFAULT_UNCONFIRMED_GRACE_MS = 120_000;
 const DEFAULT_POLL_MS = 250;
 const DEFAULT_PAGE_LIMIT = 200;
 const DEFAULT_MAX_TURNS = 4_096;
@@ -194,9 +203,13 @@ export class OpsTaskWorker {
   readonly #eventPageLimit: number;
   readonly #maxEventTurns: number;
   readonly #submissionTimeoutMs: number;
+  readonly #unconfirmedSettleGraceMs: number;
   readonly #sleep: (milliseconds: number) => Promise<void>;
   readonly #onError: (error: unknown, taskId: string) => void;
   readonly #inFlight = new Set<string>();
+  /** Tasks whose raw `submit_run` dispatch has not settled yet. A reservation is
+   * never ended as unconfirmed while one of these can still bind a real run. */
+  readonly #pendingSubmissions = new Set<string>();
   readonly #registered = new Set<string>();
   readonly #pending = new Set<Promise<unknown>>();
   #stopped = false;
@@ -221,6 +234,9 @@ export class OpsTaskWorker {
     this.#eventPageLimit = positive(options.eventPageLimit, DEFAULT_PAGE_LIMIT);
     this.#maxEventTurns = positive(options.maxEventTurns, DEFAULT_MAX_TURNS);
     this.#submissionTimeoutMs = positive(options.submissionTimeoutMs, DEFAULT_SUBMISSION_TIMEOUT_MS);
+    const grace = options.unconfirmedSettleGraceMs;
+    this.#unconfirmedSettleGraceMs = typeof grace === "number" && Number.isFinite(grace) && grace >= 0
+      ? Math.trunc(grace) : DEFAULT_UNCONFIRMED_GRACE_MS;
     this.#sleep = options.sleep ?? ((milliseconds) => new Promise((resolve) => { setTimeout(resolve, milliseconds).unref?.(); }));
     this.#onError = options.onError ?? ((): void => {});
     this.#resolver = options.resolver ?? new TargetConnectionResolver({
@@ -300,9 +316,15 @@ export class OpsTaskWorker {
     // A bound run is durable proof of an earlier acceptance: resume its stream,
     // never submit a second execution for the same reservation.
     if (task.runId !== null && task.sessionId !== null && task.dispatch?.state === "bound") return await this.#resume(task);
-    // A reservation without a run is an interrupted dispatch. There is no
-    // evidence of permanent non-acceptance, so it is reported, not re-run.
+    // A reservation without a run is an interrupted dispatch. Every failure
+    // before `submit_run` settles in its own pass, so a reservation that
+    // survives here means the submission was dispatched and its acceptance was
+    // never observed. It is reported, never re-run; only an owner cancel ends
+    // it, and then as an unknown outcome — never as a claimed cancellation.
     if (task.dispatch !== null) {
+      if (task.runId === null && task.cancellationRequestedAt !== null && this.#mayEndUnconfirmed(task)) {
+        return this.#endUnconfirmed(task);
+      }
       return this.#report(taskId, "reservation_kept", { reason: "reserved_without_run",
         submissionId: task.dispatch.submissionId, taskStatus: task.status });
     }
@@ -338,7 +360,10 @@ export class OpsTaskWorker {
       binding = authority.bindingForTask(taskId);
     } catch (error) {
       this.#onError(error, taskId);
-      return this.#report(taskId, "reservation_kept", { reason: "binding_unavailable", submissionId, taskStatus: reserved.status });
+      // No Runtime call was made, so no execution can exist: settle with the
+      // real reason instead of stranding the reservation forever.
+      return this.#neverOffered(taskId, submissionId, "binding_unavailable",
+        error instanceof Error ? error.message : "binding_unavailable");
     }
     this.#services.register({ taskId, authority, resolveConnection: this.#connectionResolver() });
     this.#registered.add(taskId);
@@ -354,7 +379,10 @@ export class OpsTaskWorker {
     const taskId = reserved.taskId;
     const agent = this.#registry.getAgent(reserved.scope.agentId);
     if (agent === null || !agent.enabled || agent.kind !== "local") {
-      return this.#report(taskId, "reservation_kept", { reason: "agent_unavailable", submissionId, taskStatus: reserved.status });
+      // Still before any Runtime call: the reservation can never dispatch, so
+      // the honest terminal is a failure carrying this reason.
+      return this.#neverOffered(taskId, submissionId, "agent_unavailable",
+        `agent ${reserved.scope.agentId} is not an enabled local agent`);
     }
     const mutating = grant.scope.sideEffectCeiling === "mutating";
     let sessionId: string;
@@ -391,6 +419,12 @@ export class OpsTaskWorker {
     // The binding is the trusted per-call identity; it is never a public
     // parameter and never persisted by the worker.
     const submitted = this.#port.dispatch("runtime.coding.submit_run", submitParams, { remoteExecutionBinding: binding });
+    // Track the RAW dispatch, not the timeout-bounded await: while it can still
+    // resolve, a late acceptance may bind a real run, and the reservation must
+    // not be ended underneath it.
+    this.#pendingSubmissions.add(taskId);
+    void Promise.resolve(submitted).then((): void => { this.#pendingSubmissions.delete(taskId); },
+      (): void => { this.#pendingSubmissions.delete(taskId); });
     let runId: string;
     try {
       const response = await this.#awaitResponse("submission", "runtime.coding.submit_run", submitted);
@@ -639,17 +673,81 @@ export class OpsTaskWorker {
     }
   }
 
-  /** (g) Settle ONLY on host-confirmed permanent non-acceptance, with the real
-   * fence identity. A timeout or not-found observation keeps the reservation. */
+  /** Ending a reservation can orphan a run that is still being accepted, so it
+   * waits for the raw submission to settle. The grace bound exists because a
+   * hung in-process call must not trap the operator: past it the owner's
+   * explicit cancel wins, and a late acceptance is then reported as untracked. */
+  #mayEndUnconfirmed(task: OpsTask): boolean {
+    if (!this.#pendingSubmissions.has(task.taskId)) return true;
+    const reservedAt = task.dispatch?.reservedAt ?? this.#now();
+    return reservedAt + this.#unconfirmedSettleGraceMs <= this.#now();
+  }
+
+  /** Owner-elected end of a submission whose acceptance was never observed. It
+   * claims no outcome: the task ends as `unknown_outcome`, the reservation fence
+   * stays single-use, and no execution is asserted to have happened or not. */
+  #endUnconfirmed(task: OpsTask): OpsTaskWorkerReport {
+    const submissionId = task.dispatch!.submissionId;
+    try {
+      const settled = this.#tasks().settleUnacceptedDispatch({ taskId: task.taskId, scope: task.scope,
+        expectedRevision: task.revision, source: this.#source, submissionId,
+        evidence: { kind: "unconfirmed_execution", sourceEventId: `ops-unconfirmed:${submissionId}`,
+          fenceId: submissionId, eventAt: this.#now(),
+          references: [{ scope: task.scope, kind: "reference" as const, id: `ops-submission:${submissionId}` }] } });
+      this.#pendingSubmissions.delete(task.taskId);
+      return this.#report(task.taskId, "unconfirmed_execution", { taskStatus: settled.status, submissionId,
+        sessionId: task.sessionId });
+    } catch (error) {
+      this.#onError(error, task.taskId);
+      return this.#report(task.taskId, "reservation_kept", { reason: "settlement_rejected", submissionId,
+        sessionId: task.sessionId, taskStatus: this.#status(task.taskId) });
+    }
+  }
+
+  /** Host-local proof that `submit_run` was never dispatched: no execution can
+   * exist, and the single-use reservation can never dispatch again. Recording
+   * the real reason as a failure gives the operator an exit; leaving the
+   * reservation open would strand the task in a state no action can leave. */
+  #neverOffered(taskId: string, submissionId: string, code: string, detail: string, sessionId: string | null = null): OpsTaskWorkerReport {
+    const tasks = this.#tasks();
+    const task = tasks.get(taskId);
+    if (task === null || task.dispatch === null || task.dispatch.submissionId !== submissionId || task.runId !== null) {
+      return this.#report(taskId, "reservation_kept", { reason: "settlement_precondition_unmet", submissionId,
+        sessionId, taskStatus: task?.status ?? null });
+    }
+    try {
+      const settled = tasks.settleUnacceptedDispatch({ taskId, scope: task.scope, expectedRevision: task.revision,
+        source: this.#source, submissionId, evidence: { kind: "execution_never_offered",
+          sourceEventId: `ops-unoffered:${submissionId}`, fenceId: submissionId, eventAt: this.#now(),
+          references: [{ scope: task.scope, kind: "reference" as const, id: `ops-submission:${submissionId}` }],
+          error: { code, message: this.#services.redact(detail).slice(0, RESULT_TEXT_LIMIT) } } });
+      return this.#report(taskId, "never_offered", { taskStatus: settled.status, submissionId, sessionId, reason: code });
+    } catch (error) {
+      this.#onError(error, taskId);
+      return this.#report(taskId, "reservation_kept", { reason: "settlement_rejected", submissionId, sessionId,
+        taskStatus: this.#status(taskId) });
+    }
+  }
+
+  /** (g) Settle ONLY on a fact this host can prove, with the real fence
+   * identity. After `submit_run` was dispatched a timeout or not-found
+   * observation keeps the reservation; before it, nothing was ever offered, so
+   * the reservation settles as a factual failure instead of stranding the task. */
   #refused(taskId: string, submissionId: string, method: string, error: unknown, sessionId: string | null = null): OpsTaskWorkerReport {
+    const offered = method === "runtime.coding.submit_run";
     if (error instanceof OpsSubmissionTimeout) {
-      return this.#report(taskId, "reservation_kept", { reason: `${error.stage}_timeout`, submissionId, sessionId, taskStatus: this.#status(taskId) });
+      const reason = `${error.stage}_timeout`;
+      return offered
+        ? this.#report(taskId, "reservation_kept", { reason, submissionId, sessionId, taskStatus: this.#status(taskId) })
+        : this.#neverOffered(taskId, submissionId, reason, error.message, sessionId);
     }
     if (!(error instanceof OpsDispatchRefused) || NON_EVIDENCE_REJECTION_CODES.has(error.code)) {
       this.#onError(error, taskId);
       const reason = error instanceof OpsDispatchUnknown ? error.reason
         : error instanceof OpsDispatchRefused ? `${error.code}_not_evidence` : "dispatch_failed";
-      return this.#report(taskId, "reservation_kept", { reason, submissionId, sessionId, taskStatus: this.#status(taskId) });
+      return offered
+        ? this.#report(taskId, "reservation_kept", { reason, submissionId, sessionId, taskStatus: this.#status(taskId) })
+        : this.#neverOffered(taskId, submissionId, reason, error instanceof Error ? error.message : reason, sessionId);
     }
     const tasks = this.#tasks();
     const task = tasks.get(taskId);
@@ -682,7 +780,13 @@ export class OpsTaskWorker {
       if (response.status !== 200) return;
       const runId = requiredText(asRecord(resultOf(response).receipt)?.run_id);
       if (runId === null) return;
-      if (this.#attachRun(reserved, submissionId, runId, sessionId) === null) return;
+      if (this.#attachRun(reserved, submissionId, runId, sessionId) === null) {
+        // The reservation was already ended — an owner-elected unknown outcome —
+        // so this run can no longer be bound or tracked. Surface it loudly
+        // instead of dropping the only evidence that an execution exists.
+        this.#onError(new OpsDispatchUnknown("late_submission_untracked"), reserved.taskId);
+        return;
+      }
       this.#onError(new OpsDispatchUnknown("late_submission_bound"), reserved.taskId);
     }, (): void => {});
   }

@@ -790,6 +790,46 @@ function rejectionEvidence() {
     references: [reference], error: { code: "admission_denied", message: "Runtime definitively rejected this submission" } };
 }
 
+test("an owner-elected unknown outcome requires a durable cancellation request", () => {
+  const { store, setNow } = fixture();
+  const accepted = store.admit(admission()).task;
+  const reserved = store.reserveDispatch(reservation(accepted.taskId, accepted.revision));
+  const unconfirmed = { kind: "unconfirmed_execution" as const, sourceEventId: "owner-unconfirmed",
+    fenceId: "submission-1", eventAt: 120, references: [reference] };
+
+  // Without an owner decision the host may not end a submission it never saw
+  // rejected: a timeout is not evidence, and this store refuses to invent any.
+  expect(() => store.settleUnacceptedDispatch({ ...reservation(accepted.taskId, reserved.revision), evidence: unconfirmed }))
+    .toThrow(/cancellation/i);
+  expect(store.get(accepted.taskId)).toMatchObject({ status: "queued", dispatch: { state: "reserved" } });
+
+  const cancelling = store.requestCancellation({ taskId: accepted.taskId, scope, expectedRevision: reserved.revision });
+  setNow(200);
+  const settled = store.settleUnacceptedDispatch({ ...reservation(accepted.taskId, cancelling.revision), evidence: unconfirmed });
+  expect(settled).toMatchObject({ status: "unknown_outcome", runId: null, sessionId: null, runtimeSource: null,
+    error: null, terminalAt: 120, observedAt: 200, terminalEvidence: [reference],
+    terminalOrigin: { kind: "unaccepted_dispatch", source: "runtime-1", eventId: "owner-unconfirmed",
+      submissionId: "submission-1", fenceId: "submission-1" },
+    dispatch: { state: "closed", submissionId: "submission-1", closedAt: 200, settlement: unconfirmed } });
+  expect(settled.cancellationRequestedAt).not.toBeNull();
+  expect(store.history(accepted.taskId, scope).items.at(-1)).toMatchObject({ kind: "dispatch_unaccepted", eventId: "owner-unconfirmed" });
+  // The fence is closed and single-use: a late acceptance can no longer bind.
+  expect(() => store.attachRun({ ...reservation(settled.taskId, settled.revision), runId: "late-run", sessionId: "late-session" }))
+    .toThrow(/terminal|closed/i);
+});
+
+test("host-local proof that no execution was offered settles as a failure carrying the real reason", () => {
+  const { store } = fixture();
+  const accepted = store.admit(admission()).task;
+  const reserved = store.reserveDispatch(reservation(accepted.taskId, accepted.revision));
+  const evidence = { kind: "execution_never_offered" as const, sourceEventId: "host-unoffered", fenceId: "submission-1",
+    eventAt: 130, references: [reference], error: { code: "binding_unavailable", message: "no task context could be bound" } };
+  const settled = store.settleUnacceptedDispatch({ ...reservation(accepted.taskId, reserved.revision), evidence });
+  expect(settled).toMatchObject({ status: "failed", runId: null, error: evidence.error, terminalAt: 130,
+    terminalOrigin: { kind: "unaccepted_dispatch", eventId: "host-unoffered", fenceId: "submission-1" },
+    dispatch: { state: "closed", settlement: evidence } });
+});
+
 test("definitive Runtime rejection settles a cancelling unaccepted reservation and permits only an explicit linked retry", () => {
   const { store, setNow } = fixture();
   const accepted = store.admit(admission()).task;
