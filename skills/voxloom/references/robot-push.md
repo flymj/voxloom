@@ -51,14 +51,16 @@ Results:
 | `status` | Meaning | Tell the requester |
 |---|---|---|
 | `queued` | Sent directly. The intent anchor held, or the owner asked at the Workbench. | Name the target and summarize what went out. |
-| `needs_confirmation` | VoxLoom posted the exact content and a 6-character code to the requester. The Agent never receives the code. | Check that system message and reply `确认推送 CODE` or `取消推送 CODE` within 30 minutes. Nothing is sent without confirmation. |
+| `needs_confirmation` | VoxLoom posted the exact content and a 6-character code to the requester (a Chat host notice, never a room message). The Agent never receives the code. | In Chat the host renders a confirm/cancel card from the notice; a click posts `确认推送 CODE` or `取消推送 CODE` as that person. Elsewhere check that system message and reply within 30 minutes. Nothing is sent without confirmation. |
 | `expired`, `cancelled`, `delivered`, `failed` | The replay of the same call (same run and call id) reports the earlier request's state. | Report the state. Do not call again to resend. |
 
 A push is one-way: the Agent cannot see replies in that group.
 
 ### Direct send or confirmation (`intent` binding mode)
 
-A push is direct only when one of these holds:
+A Chat push-intent grant is never direct: whatever the anchor says, the
+requester confirms it through the host notice. Other pushes are direct only
+when one of these holds:
 
 - the requester's own triggering text names the robot or an alias (at least 2 characters; ASCII names match as whole words, and a name inside a longer robot name does not count);
 - the text pairs a push verb (推送 / 发到 / 发送到 / 同步到 / 转发到 / 发群里 / 发个群) with 群 or 机器人, and exactly one robot is bound;
@@ -104,7 +106,7 @@ Delivery after `queued` or confirmation is separate. A rate ban pauses and retri
 
 ## Hosts in the Agent loop (Aerie)
 
-VoxLoom does not accept a side-channel "send to this group" from a host. Push lives inside the Agent loop, under the same grant, intent anchor and quota rules as a DingTalk turn; a Chat push-intent turn skips the confirmation round-trip. The authoritative design is `docs/superpowers/specs/2026-09-28-aerie-robot-push-via-chat-design.md`.
+VoxLoom does not accept a side-channel "send to this group" from a host. Push lives inside the Agent loop, under the same grant, intent anchor and quota rules as a DingTalk turn; a Chat push-intent turn always confirms through the host notice, because VoxLoom cannot prove a human typed the envelope's words. The authoritative design is `docs/superpowers/specs/2026-09-28-aerie-robot-push-via-chat-design.md`.
 
 ### Paths that work
 
@@ -124,7 +126,8 @@ VoxLoom does not accept a side-channel "send to this group" from a host. Push li
 
   - **Credential.** Any bearer `vlu_` token of the sender, or their web session. The envelope is a semantic trigger: ingest checks its shape only (`push_intent_invalid`); there is no scope, owner or room-kind gate.
   - **The run.** Its only host capability is `robot_push` (the Runtime still gives it native read of its own per-room Chat workspace): no `group_memory`, Agent Skill management, routines, repository, skills, knowledge or web access. The anchor is computed from `source_text`, and a pinned robot is enforced (`destination_mismatch`).
-  - **No confirmation.** The push sends straight out. Status lines (queued send, failures) reach the sender only as a Chat **host notice**: a `host_notice` live event or `GET /api/chat/v1/rooms/:id/notices`. It is never a room message and never part of an Agent's snapshot.
+  - **Always confirmation.** The send returns `needs_confirmation`; the scheduler posts the exact content and a 6-character code to the requester as a Chat **host notice** (a `host_notice` live event or `GET /api/chat/v1/rooms/:id/notices`). It is never a room message and never part of an Agent's snapshot. The host renders a confirm/cancel card; a click posts `确认推送 CODE` or `取消推送 CODE` as that person, the dispatcher answers it before any run, and only a confirm delivers.
+  - **After the turn.** The confirmation outcome stays invisible to the Agent: notices never enter a snapshot and `robot_push.list` exposes no request status, so a later turn cannot learn whether the requester confirmed, cancelled or let the code expire. Never infer the outcome from memory or from the earlier `needs_confirmation`; ask the person in the room.
 
 ### A host must not
 

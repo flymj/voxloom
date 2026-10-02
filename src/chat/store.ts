@@ -809,13 +809,14 @@ export class ChatStore {
       .immediate();
   }
   /**
-   * A worker host notice (robot push confirmation prompt) for the run's
-   * initiator. It is not a room message: it never enters `messages`, room
+   * A worker host notice (a robot push confirmation prompt or the answer to a
+   * confirmation command) for the run's initiator, in direct and group rooms
+   * alike. It is not a room message: it never enters `messages`, room
    * snapshots or relays. Only push-intent runs may carry one.
    */
   #hostNotice(current: ChatRun, output: WorkerChatOutput): void {
     const recipient = current.initiatorUserId;
-    if (current.pushIntent === undefined || recipient === undefined || current.roomKind !== "direct") return;
+    if (current.pushIntent === undefined || recipient === undefined) return;
     const id = createHash("sha256").update(JSON.stringify([current.runId, output.messageKey])).digest("hex");
     if (this.db.query("SELECT 1 FROM chat_host_notices WHERE id=?").get(id) !== null) return;
     const now = Date.now();

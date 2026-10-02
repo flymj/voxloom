@@ -74,7 +74,8 @@ const PUSH_ROOM_INSTRUCTION = ROOM_INSTRUCTION.replace(
   "You have no tools or Agent-execution capability.",
   "For this turn only, a person in this room asked in their own words for a push to a DingTalk group robot. " +
     "Your only tool is robot_push: use robot_push.list and robot_push.send for that push and nothing else. " +
-    "A send goes straight to the group robot; there is no confirmation step. " +
+    "A send is not delivered yet: the platform shows the requester the exact content and a confirmation code as a host notice, and only their own 确认推送 reply sends it. " +
+    "Report needs_confirmation as waiting for that confirmation; never claim a push happened before it. " +
     "If robot_push is not available, no group robot is bound to you: say so plainly and do not claim a push happened.",
 );
 
