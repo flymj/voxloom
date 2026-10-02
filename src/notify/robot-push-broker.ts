@@ -282,8 +282,8 @@ export class RobotPushBroker {
         ...(grant.destinationRobotId === null ? {} : { requested_by_user: grant.destinationRobotId === robot.robotId }),
         // Why a listed robot cannot take a push now (send would refuse with robot_suspended).
         ...(robot.health === "suspended" ? { unavailable_reason: "suspended: 钉钉拒绝了 webhook 凭据，需操作者 voxloom robot rotate 后恢复" } : {}),
-        confirmation: grant.origin === "chat_push_intent" ? "never"
-          : binding.confirmMode === "always" ? "always" : "when_not_explicitly_requested",
+        confirmation: grant.origin === "chat_push_intent" || binding.confirmMode === "always"
+          ? "always" : "when_not_explicitly_requested",
         ...this.#quota(grant, binding, now),
       })),
     };
@@ -358,12 +358,13 @@ export class RobotPushBroker {
     const anchor = grant.ownerSurface ? "owner" as const : robotPushIntentAnchor(grant.requestText, robot, active.map((item) => item.robot));
     // A push verb without a robot name says "push", not "push there": with
     // more than one bound robot the Agent's choice of group is confirmed.
-    // A Chat push-intent grant sends straight through: the person's own words
-    // are the intent, so there is no confirmation round-trip. Other grants
-    // follow the binding's confirm policy and anchor rules.
-    const direct = grant.origin === "chat_push_intent" ||
-      (binding.confirmMode === "intent" &&
-        (anchor === "owner" || anchor === "robot_name" || (anchor === "push_verb" && active.length === 1)));
+    // A Chat push-intent grant always confirms: VoxLoom cannot prove a human
+    // typed the envelope's words, so the requester's explicit answer to the
+    // host notice is the proof. Other grants follow the binding's confirm
+    // policy and anchor rules.
+    const direct = grant.origin !== "chat_push_intent" &&
+      binding.confirmMode === "intent" &&
+      (anchor === "owner" || anchor === "robot_name" || (anchor === "push_verb" && active.length === 1));
     const confirmCode = direct ? "" : newConfirmCode();
     const created = store.createAgentRequest({
       commandId,

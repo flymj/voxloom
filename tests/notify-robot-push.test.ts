@@ -126,15 +126,15 @@ describe("robot_push broker", () => {
     expect(JSON.stringify(result)).not.toContain(code);
 
     const base = { registry: f.registry, installationId: f.installation.installationId, now: f.now() };
-    expect(handleRobotPushCommand({ ...base, senderId: "sender-b", text: `确认推送 ${code}`, inboxId: "i-1" }))
-      .toBe("只有发起这次推送的成员可以确认或取消。");
-    expect(handleRobotPushCommand({ ...base, senderId: "sender-a", text: "确认推送 ZZZZZZ", inboxId: "i-2" })).toContain("没有找到");
-    expect(handleRobotPushCommand({ ...base, senderId: "sender-a", text: `确认推送 ${code.toLowerCase()}`, inboxId: "i-3" }))
+    const uniform = (probe: string) => `没有找到确认码为 ${probe} 的待确认推送；只有发起这次推送的成员可以确认或取消。`;
+    expect(handleRobotPushCommand({ ...base, senderId: "sender-b", text: `确认推送 ${code}`, inboxId: "i-1" })!.text).toBe(uniform(code));
+    expect(handleRobotPushCommand({ ...base, senderId: "sender-a", text: "确认推送 ZZZZZZ", inboxId: "i-2" })!.text).toBe(uniform("ZZZZZZ"));
+    expect(handleRobotPushCommand({ ...base, senderId: "sender-a", text: `确认推送 ${code.toLowerCase()}`, inboxId: "i-3" })!.text)
       .toContain("已确认");
     expect(f.registry.announcements().get(result.announcement_id)!.status).toBe("queued");
     // Re-processing the same inbound message is idempotent.
-    expect(handleRobotPushCommand({ ...base, senderId: "sender-a", text: `确认推送 ${code}`, inboxId: "i-3" })).toContain("已确认");
-    expect(handleRobotPushCommand({ ...base, senderId: "sender-a", text: `取消推送 ${code}`, inboxId: "i-4" })).toContain("已经处理过");
+    expect(handleRobotPushCommand({ ...base, senderId: "sender-a", text: `确认推送 ${code}`, inboxId: "i-3" })!.text).toContain("已确认");
+    expect(handleRobotPushCommand({ ...base, senderId: "sender-a", text: `取消推送 ${code}`, inboxId: "i-4" })!.text).toContain("已经处理过");
   });
 
   test("confirm_mode always ignores the anchor; expired codes do not send", () => {
@@ -146,7 +146,7 @@ describe("robot_push broker", () => {
     expect(handleRobotPushCommand({
       registry: f.registry, installationId: f.installation.installationId, senderId: "sender-a",
       text: `确认推送 ${code}`, inboxId: "late", now: f.now(),
-    })).toContain("已过期");
+    })!.text).toContain("已过期");
     expect(f.registry.announcements().expireRequests(f.now())).toBe(1);
     expect(f.registry.announcements().get(result.announcement_id)!.status).toBe("expired");
   });

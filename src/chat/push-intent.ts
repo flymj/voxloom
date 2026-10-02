@@ -8,7 +8,9 @@ import type { ChannelEvent } from "../domain.ts";
  * input asks for a group robot push. The envelope is the semantic trigger and
  * nothing else: the platform stores and forwards it verbatim, never re-checks
  * it against the message, and applies no owner, scope or room-kind gate. A
- * push-intent run sends straight to the bound robot, without confirmation.
+ * push-intent run still sends nothing on its own: the broker forces
+ * confirmation, the scheduler hands the requester the exact content and a
+ * code as a host notice, and only the requester's own 确认推送 reply delivers.
  */
 export const PUSH_INTENT_SCHEMA = "voxloom.push_intent.v3";
 

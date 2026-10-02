@@ -552,7 +552,7 @@ export class Dispatcher {
       // the envelope, in a direct or group room alike. It mints a
       // robot_push-only grant whose sends go straight out; every other Chat
       // turn keeps granting nothing.
-      const chatPushIntent = event.provider === "chat" && event.pushIntent !== undefined && roomPrompt !== null
+      const chatPushIntent = event.provider === "chat" && event.pushIntent !== undefined
         ? event.pushIntent : null;
       if (event.conversationKind === "group") {
         if (event.provider === "pzone") {
@@ -685,7 +685,8 @@ export class Dispatcher {
           return;
         }
       }
-      if (admission === null && roomPrompt === null && humanTriggeredEvent(event) && event.messageType === "text") {
+      if (admission === null && event.messageType === "text" &&
+        (humanTriggeredEvent(event) || (event.provider === "chat" && event.senderKind === "human"))) {
         const pushReply = handleRobotPushCommand({
           registry: this.#registry,
           installationId: installation.installationId,
@@ -693,22 +694,37 @@ export class Dispatcher {
           text: event.text,
           inboxId: inbox.inboxId,
           now,
-        }) ?? handleRoutineCommand({
-          registry: this.#registry,
-          knownSecrets: this.#knownSecrets(),
-          installationId: installation.installationId,
-          senderId: event.senderId,
-          text: event.text,
-          inboxId: inbox.inboxId,
-          now,
         });
-        if (pushReply !== null) {
-          this.#enqueuePlain(inbox, pushReply, now);
+        if (pushReply !== null && event.provider === "chat") {
+          // A Chat confirmation answer never starts a run: it rides back as a
+          // host notice on the push-intent run that asked, or as a plain
+          // reply when no pending request matched the code.
+          if (pushReply.sourceId !== null) {
+            this.#enqueueNotice(inbox, pushReply.text, pushReply.sourceId, now);
+          } else {
+            this.#enqueuePlain(inbox, pushReply.text, now);
+          }
+          workspace?.markInboundMessageReplied(inbox.inboxId);
+          this.#registry.completeInbox(inbox.inboxId);
+          return;
+        }
+        const controlReply = pushReply !== null ? pushReply.text
+          : roomPrompt === null ? handleRoutineCommand({
+            registry: this.#registry,
+            knownSecrets: this.#knownSecrets(),
+            installationId: installation.installationId,
+            senderId: event.senderId,
+            text: event.text,
+            inboxId: inbox.inboxId,
+            now,
+          }) : null;
+        if (controlReply !== null) {
+          this.#enqueuePlain(inbox, controlReply, now);
           workspace?.retainAssistantMessage({
             runtimeRunId: `control:${inbox.inboxId}`,
             actorId: agent.agentId,
             actorDisplayName: agent.displayName,
-            text: pushReply,
+            text: controlReply,
             recordedAt: now,
             messageType: "control",
             sourceForgetEpoch: workspace?.memory().forgetEpoch() ?? null,
@@ -2050,6 +2066,22 @@ export class Dispatcher {
       conversationId: inbox.event.conversationId,
       inboundTransportEventId: inbox.event.transportEventId,
       body: { text: publicText, format: "text" },
+      availableAt: now,
+    });
+  }
+
+  /**
+   * A host notice for the requester alone, attached to an earlier run's inbox
+   * (the push-intent turn a confirmation answer refers to). Chat keeps it out
+   * of the room transcript; other channels have no notice audience.
+   */
+  #enqueueNotice(inbox: InboxRecord, text: string, sourceInboxId: string, now: number): void {
+    this.#registry.enqueueOutbound({
+      inboxId: inbox.inboxId,
+      connectionId: inbox.event.connectionId,
+      conversationId: inbox.event.conversationId,
+      inboundTransportEventId: sourceInboxId,
+      body: { text, format: "text", audience: "requester_notice" },
       availableAt: now,
     });
   }

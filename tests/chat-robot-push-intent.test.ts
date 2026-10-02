@@ -8,6 +8,7 @@ import { llmGateway } from "@aerie/agent-core";
 import { AccountHttp } from "../src/accounts/http.ts";
 import type { AccountWorkerPool } from "../src/accounts/worker-manager.ts";
 import { ACCOUNT_SCHEMA, AccountStore } from "../src/accounts/store.ts";
+import { AnnouncementScheduler } from "../src/announcements/scheduler.ts";
 import { ChatAdapter, ensureChatConnection } from "../src/channels/chat/adapter.ts";
 import { ChatHttp } from "../src/chat/http.ts";
 import { agentActorId, runtimeConversationId, type ChatActor, type ChatRun, type PublishedAgent, type WorkerChatOutput } from "../src/chat/model.ts";
@@ -27,10 +28,11 @@ import { FakeRuntime } from "./helpers/dispatch-fixture.ts";
 /**
  * Aerie → VoxLoom robot push via Chat (design
  * docs/superpowers/specs/2026-09-28-aerie-robot-push-via-chat-design.md,
- * relaxed 2026-09-29): the envelope anchors the push to the person's verbatim
- * words and identity; a semantic hit sends straight to the bound robot. No
- * confirmation round-trip and no scope, owner or room-kind gate. Chat without
- * a verified envelope still grants nothing.
+ * relaxed 2026-09-29, hardened 2026-09-29): the envelope anchors the push to
+ * the person's verbatim words and identity, but VoxLoom cannot prove a human
+ * typed them, so every Chat push-intent send waits for the requester's code
+ * through a host notice. No scope, owner or room-kind gate. Chat without a
+ * verified envelope still grants nothing.
  */
 
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -202,6 +204,25 @@ describe("Chat ingest stores the envelope verbatim; only its shape is checked", 
     const listed = await p.call(`/rooms/${room}/notices`, { cookie: p.alice.sessionToken });
     expect(listed.status).toBe(200);
     expect(((await listed.json()) as { notices: unknown[] }).notices).toHaveLength(1);
+  });
+
+  test("group rooms store host notices for the initiator only", async () => {
+    const p = await platform();
+    const group = await p.call("/rooms/group", { cookie: p.alice.sessionToken,
+      body: { title: "G", members: [p.agent.id, `human:${p.bob.user.userId}`] } });
+    expect(group.status).toBe(201);
+    const room = (await group.json() as { room: { id: string } }).room.id;
+    const sent = await p.call(`/rooms/${room}/messages`, { cookie: p.alice.sessionToken, key: "g1",
+      body: { body: "@Helper 推送到运维群", push_intent: envelope(p.alice.user.userId, { source_text: "推送到运维群" }) } });
+    expect(sent.status).toBe(201);
+    const [run] = p.store.activeRuns();
+    const notice: WorkerChatOutput = { messageKey: "notice:g", body: "系统：推送已排队发送", state: "published", streamId: "notice:g", streamSeq: 1, kind: "host_notice" };
+    p.store.output(run!.runId, 1, notice);
+    expect(p.store.notices(p.alice.user.userId, room)).toEqual([expect.objectContaining({ body: notice.body, runId: run!.runId })]);
+    expect(p.store.notices(p.bob.user.userId, room)).toEqual([]);
+    expect(JSON.stringify(p.store.messages(p.bob.user.userId, room))).not.toContain("排队发送");
+    expect(p.store.events(p.alice.user.userId, 0).some((item) => item.event.type === "host_notice")).toBe(true);
+    expect(p.store.events(p.bob.user.userId, 0).some((item) => item.event.type === "host_notice")).toBe(false);
   });
 });
 
@@ -475,15 +496,17 @@ describe("broker policy for Chat-origin grants", () => {
   }
   const context = (call: string) => ({ subject_id: "", run_id: "run-chat", client_request_id: "voxloom:chat-1", call_id: call });
 
-  test("a named robot sends straight through on a Chat grant", async () => {
+  test("a named robot still waits for the requester's confirmation on a Chat grant", async () => {
     const w = await worker();
     w.registry.discover({ provider: "chat", connectionId: w.connection.connectionId, conversationId: `room:x:agent:${w.agent.agentId}`, conversationKind: "direct", displayName: "x", seenAt: 1 });
     const b = broker(w, { destinationRobotId: null });
     const result = b.send({ ...context("c1"), subject_id: w.agent.agentId }, { robot: "运维群", title: "周报", text: "本周完成" });
-    expect(result.status).toBe("queued");
+    expect(result.status).toBe("needs_confirmation");
     const request = w.registry.announcements().get(result.announcement_id)!.request!;
-    expect(request).toMatchObject({ intentAnchor: "robot_name", senderId: "human:owner-account", confirmCode: "", expiresAt: null });
-    expect(b.list({ ...context("l"), subject_id: w.agent.agentId }).robots).toEqual([expect.objectContaining({ confirmation: "never" })]);
+    expect(request).toMatchObject({ intentAnchor: "robot_name", senderId: "human:owner-account" });
+    expect(request.confirmCode).toMatch(/^[A-Z2-9]{6}$/u);
+    expect(request.expiresAt).not.toBeNull();
+    expect(b.list({ ...context("l"), subject_id: w.agent.agentId }).robots).toEqual([expect.objectContaining({ confirmation: "always" })]);
   });
 
   test("a pinned destination refuses any other robot with destination_mismatch", async () => {
@@ -497,7 +520,7 @@ describe("broker policy for Chat-origin grants", () => {
     expect(error.code).toBe("destination_mismatch");
     expect(error.message).toContain(`robot_push 已拒绝（destination_mismatch）`);
     expect(error.message).toContain(w.robot.robotId);
-    expect(b.send({ ...context("c3"), subject_id: w.agent.agentId }, { robot: w.robot.robotId, title: "周报", text: "本周完成" }).status).toBe("queued");
+    expect(b.send({ ...context("c3"), subject_id: w.agent.agentId }, { robot: w.robot.robotId, title: "周报", text: "本周完成" }).status).toBe("needs_confirmation");
     expect(b.list({ ...context("l"), subject_id: w.agent.agentId }).robots).toEqual(expect.arrayContaining([
       expect.objectContaining({ robot_id: w.robot.robotId, requested_by_user: true }),
       expect.objectContaining({ robot_id: other.robotId, requested_by_user: false }),
@@ -505,8 +528,8 @@ describe("broker policy for Chat-origin grants", () => {
   });
 });
 
-describe("a Chat-origin push delivers without a confirmation round-trip", () => {
-  test("send is direct: no host notice, the run completes, and 确认推送 text is an ordinary message", async () => {
+describe("a Chat-origin push confirms through the host notice", () => {
+  test("send waits for a code; the scheduler shows it as a notice and a confirm click delivers", async () => {
     const w = await worker();
     const roomId = crypto.randomUUID();
     const push = w.run("请把周报推送到运维群", { pushIntent: envelope("owner-account", { source_text: "把周报推送到运维群" }) }, roomId);
@@ -521,18 +544,58 @@ describe("a Chat-origin push delivers without a confirmation round-trip", () => 
     const created = new RobotPushBroker({ registry: w.registry }).send(
       { subject_id: w.agent.agentId, run_id: "run-1", client_request_id: "voxloom:push-1", call_id: "c1" },
       { robot: "运维群", title: "周报", text: "本周完成" });
-    expect(created.status).toBe("queued");
+    expect(created.status).toBe("needs_confirmation");
     const announcement = w.registry.announcements().get(created.announcement_id)!;
-    expect(announcement.status).not.toBe("draft");
-    expect(announcement.request!.confirmCode).toBe("");
+    expect(announcement.status).toBe("draft");
+    const delivered: string[] = [];
+    const scheduler = new AnnouncementScheduler({
+      registry: w.registry, workspaces: w.workspaces, channels: w.adapter, workerId: "push-scheduler", leaseMs: 30_000, maxAttempts: 2,
+      robots: { async deliver() { delivered.push("delivered"); return { kind: "delivered" }; } },
+    });
+    cleanups.push(() => scheduler.stop());
+    await scheduler.tick();
+    const code = announcement.request!.confirmCode;
     await w.dispatcher.tick(); // the Agent's reply for the push turn
     const page = await w.events(push);
     expect(page.complete).toBe(true);
-    expect(page.events.some((item) => item.output.kind === "host_notice")).toBe(false);
-    // The retired confirmation command reaches the model as plain text.
-    const confirm = w.run("确认推送 ABC234", {}, roomId);
-    await w.post(confirm);
+    const notice = page.events.find((item) => item.output.kind === "host_notice")!;
+    expect(notice.output.body).toContain(code);
+    expect(notice.output.body).toContain("本周完成");
+    // A confirm click posts as that person; the dispatcher answers it before any run.
+    await w.post(w.run(`确认推送 ${code}`, {}, roomId));
     await w.dispatcher.tick();
+    expect(w.runtime.calls.some((call) => call.message.includes("确认推送"))).toBe(false);
+    await scheduler.tick();
+    expect(delivered).toEqual(["delivered"]);
+    const replied = await w.events(push);
+    const notices = replied.events.filter((item) => item.output.kind === "host_notice");
+    expect(notices.at(-1)!.output.body).toContain("已确认");
+  });
+
+  test("cancel and unmatched answers ride as plain replies pre-run; bot-authored chat text still starts a run", async () => {
+    const w = await worker();
+    const roomId = crypto.randomUUID();
+    const cancel = w.run("取消推送 ABC234", {}, roomId);
+    const unmatched = w.run("确认推送 ZZZZZZ", {}, roomId);
+    const peer: ChatActor = { id: "agent:other:peer", kind: "agent", handle: "peer", displayName: "Peer", ownerAccountId: "other", agentId: "peer" };
+    const bot = w.run("确认推送 ABC234", { author: peer }, roomId);
+    const inboxes: string[] = [];
+    for (const run of [cancel, unmatched, bot]) {
+      const accepted = await w.post(run);
+      expect(accepted.status).toBe(202);
+      inboxes.push((await accepted.json() as { inboxId: string }).inboxId);
+    }
+    await w.dispatcher.tick();
+    await w.dispatcher.tick();
+    await w.dispatcher.tick();
+    const answered = [cancel, unmatched] as const;
+    for (const [index, run] of answered.entries()) {
+      expect(w.runtime.calls.some((call) => call.message.includes(run.body))).toBe(false);
+      expect(w.registry.getInbox(inboxes[index]!)?.status).toBe("completed");
+      const page = await w.events(run);
+      const reply = page.events.find((item) => item.output.kind !== "host_notice");
+      expect(reply?.output.body).toContain("没有找到");
+    }
     expect(w.runtime.calls.some((call) => call.message.includes("确认推送 ABC234"))).toBe(true);
   });
 });
@@ -591,7 +654,7 @@ test("RuntimeHost binds robot_push (and nothing else) only for a Chat push-inten
     expect((await host.run(input("ding-policy", dingInstallation.installationId, { capabilities: ["robot_push"], robotPush: policy }))).status).toBe("completed");
     expect(registry.notifyRobots().getGrant("voxloom:ding-policy")).toBeNull();
     requests.length = 0;
-    // Chat with the policy: robot_push only, and the send goes straight out.
+    // Chat with the policy: robot_push only, and the send waits for the requester's code.
     expect((await host.run(input("chat-push", chatInstallation.installationId, { capabilities: ["robot_push"], robotPush: policy }))).status).toBe("completed");
     expect(registry.notifyRobots().getGrant("voxloom:chat-push")).toMatchObject({ origin: "chat_push_intent", destinationRobotId: null });
     const toolNames = JSON.stringify(requests[0]);
@@ -599,7 +662,6 @@ test("RuntimeHost binds robot_push (and nothing else) only for a Chat push-inten
     expect(toolNames).not.toContain("group_memory");
     expect(toolNames).not.toContain("routine");
     expect(lastToolStatus()[0]).toMatchObject({ status: "completed" });
-    expect(JSON.stringify(lastToolStatus()[0])).toContain('"status":"queued"');
-    expect(JSON.stringify(lastToolStatus()[0])).not.toContain("needs_confirmation");
+    expect(JSON.stringify(lastToolStatus()[0])).toContain('"status":"needs_confirmation"');
   } finally { await host.close(); registry.close(); rmSync(root, { recursive: true, force: true }); }
 }, 60_000);

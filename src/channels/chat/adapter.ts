@@ -255,8 +255,8 @@ export class ChatAdapter implements ChannelAdapter {
       throw new ChannelSendError("permanent", "Chat host notices belong to push-intent runs only.");
     }
     const key = `notice:${hash(body)}`;
+    if (!this.#allowed(run)) throw new ChannelSendError("permanent", "Chat host notices need a live, authorized source run.");
     const receipt = { providerMessageId: `${run.run_id}:${key}`, mode: "native_reply" as const };
-    if (!this.#allowed(run)) return receipt;
     boundedOutput(body);
     this.#output(run, key, hash(body), { messageKey: key, body, state: "published", streamId: key, streamSeq: 1, kind: "host_notice" });
     return receipt;
