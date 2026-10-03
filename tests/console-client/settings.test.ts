@@ -7,6 +7,7 @@ async function harness(extra?: (p: string, o: any) => unknown, operator = false)
     const result = extra?.(p, o); if (result !== undefined) return result;
     if (p === "/models") return catalog();
     if (p === "/integrations") return { qcaEndpoint: "https://qca.test", qcaTokenConfigured: true, exaApiKeyConfigured: true, braveApiKeyConfigured: false };
+    if (p === "/api/auth/v1/dingtalk") return { challenge: null, bindings: [] };
     if (p === "/settings") return { schemaVersion: 1, webAccessEnabled: true, knowloomMcpUrl: "https://user:secret@knowledge.test/?token=secret", maxConcurrentInbox: 4, codingBriefTimeoutMs: 60000, codingBriefSettlementMarginMs: 5000 };
     if (p === "/knowloom/status") return { endpoint: "https://user:secret@knowledge.test/?token=secret", reachable: true, serverName: "KnowLoom", serverVersion: "1.2", tools: ["search"], detail: "就绪" };
     return {};

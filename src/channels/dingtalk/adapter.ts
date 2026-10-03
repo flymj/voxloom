@@ -58,6 +58,7 @@ import {
 } from "./media-upload.ts";
 import { normalizeDingTalkCallback } from "./payload.ts";
 import { normalizeDingTalkFeedback } from "./payload.ts";
+import type { ObserveDingTalkBinding, DingTalkBindingObservationResult } from "../../accounts/dingtalk-binding-channel.ts";
 
 const TOKEN_CACHE_MS = 90 * 60 * 1_000;
 export const DINGTALK_CARD_CALLBACK_TOPIC = "/v1.0/card/instances/callback";
@@ -102,6 +103,8 @@ export interface DingTalkAdapterOptions {
   credentials: Pick<CredentialStore, "getDingTalkSecret">;
   acceptInbound: AcceptInbound;
   acceptFeedback?: AcceptFeedback;
+  /** Observe only; binding confirmation remains in the authenticated web session. */
+  observeBinding?: ObserveDingTalkBinding;
   openApi?: DingTalkOpenApiPort;
   clientFactory?: DingTalkClientFactory;
   // OpenAPI access tokens go through the IPv4-pinned transport by default
@@ -412,6 +415,7 @@ export class DingTalkAdapter implements ChannelAdapter {
   readonly #credentials: Pick<CredentialStore, "getDingTalkSecret">;
   readonly #acceptInbound: AcceptInbound;
   readonly #acceptFeedback: AcceptFeedback;
+  readonly #observeBinding: ObserveDingTalkBinding | undefined;
   readonly #openApi: DingTalkOpenApiPort;
   readonly #clientFactory: DingTalkClientFactory;
   readonly #accessTokenFetcher: AccessTokenFetcher;
@@ -431,6 +435,7 @@ export class DingTalkAdapter implements ChannelAdapter {
   constructor(options: DingTalkAdapterOptions) {
     this.#credentials = options.credentials;
     this.#acceptInbound = options.acceptInbound;
+    this.#observeBinding = options.observeBinding;
     this.#acceptFeedback = options.acceptFeedback ?? (async () => ({
       inboxId: "feedback-unhandled",
       duplicate: false,
@@ -475,6 +480,9 @@ export class DingTalkAdapter implements ChannelAdapter {
       state = { connection, client, clientSecret };
       this.#connections.set(connection.connectionId, state);
       client.registerCallbackListener(TOPIC_ROBOT, async (frame) => {
+        // This authenticated Stream entry is the only source of binding identity.
+        // Intercept before normalizing/persisting: even malformed binding input is private.
+        if (await this.#acceptBindingFrame(connection, client, frame)) return;
         const normalized = normalizeDingTalkCallback(
           connection.connectionId,
           frame.data,
@@ -523,6 +531,90 @@ export class DingTalkAdapter implements ChannelAdapter {
       this.#setHealth(connection.connectionId, "degraded", detail);
       throw new Error(detail);
     }
+  }
+
+  async #acceptBindingFrame(
+    connection: ChannelConnection,
+    client: DingTalkStreamClient,
+    frame: DingTalkStreamFrame,
+  ): Promise<boolean> {
+    let payload: Record<string, unknown> = {};
+    // A complete credential-shaped value is private wherever it was pasted.
+    // The bare prefix also occurs in ordinary filenames and display names.
+    const containsCode = (value: string) => /vlb_[A-Za-z0-9_-]{22}/u.test(value);
+    const bindingIntent = (value: string) => /^绑定(?:\s+vlb_|$)/u.test(value) || /^vlb_[A-Za-z0-9_-]{0,22}$/u.test(value);
+    let marker = containsCode(frame.data);
+    try {
+      const decoded: unknown = JSON.parse(frame.data);
+      if (decoded !== null && typeof decoded === "object" && !Array.isArray(decoded)) payload = decoded as Record<string, unknown>;
+      // Also catch escaped JSON markers before any media diagnostics or inbox writes.
+      // If an extension exceeds the serializer's depth limit, consume conservatively:
+      // an inspection failure must not let a decoded binding code reach the inbox.
+      try { marker ||= containsCode(JSON.stringify(decoded)); }
+      catch { marker = true; }
+    } catch {
+      // A malformed frame is not an ordinary message. Keep binding fragments
+      // out of SDK error paths without treating valid prefix-like metadata as commands.
+      marker ||= frame.data.includes("vlb_");
+    }
+    const textValue = payload.text !== null && typeof payload.text === "object" && !Array.isArray(payload.text)
+      ? (payload.text as Record<string, unknown>).content : undefined;
+    const text = typeof textValue === "string" ? textValue.trim() : "";
+    marker ||= bindingIntent(text);
+    const content = payload.content !== null && typeof payload.content === "object" && !Array.isArray(payload.content)
+      ? payload.content as Record<string, unknown> : {};
+    if (Array.isArray(content.richText)) {
+      marker ||= content.richText.some(item => item !== null && typeof item === "object"
+        && typeof item.text === "string" && bindingIntent(item.text.trim()));
+    }
+    if (!marker) return false;
+
+    const field = (value: unknown, max = 256): string => typeof value === "string"
+      && value.trim().length > 0 && value.trim().length <= max
+      && !/[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u.test(value.trim()) ? value.trim() : "";
+    const staffId = field(payload.senderStaffId);
+    const subjectId = staffId || field(payload.senderId);
+    const clientId = field(connection.clientId);
+    const corpId = field(payload.senderCorpId);
+    const validCorp = payload.senderCorpId === undefined || payload.senderCorpId === null || payload.senderCorpId === "" || corpId !== "";
+    const eventId = field(payload.msgId, 512);
+    const conversationId = field(payload.conversationId, 512);
+    const direct = payload.conversationType === "1";
+    const command = payload.msgtype === "text" ? /^绑定 (vlb_[A-Za-z0-9_-]{22})$/u.exec(text) : null;
+    let result: DingTalkBindingObservationResult | "error" = "unavailable";
+    if (direct && command?.[1] !== undefined && subjectId && clientId && eventId && conversationId && validCorp) {
+      try {
+        if (this.#observeBinding === undefined) result = "error";
+        else result = await this.#observeBinding({
+          connectionId: connection.connectionId, code: command[1], eventId,
+          identity: {
+            clientId, corpId, subjectKind: staffId ? "staff" : "open", subjectId,
+            displayName: field(payload.senderNick, 120) || "钉钉用户",
+          },
+        });
+      } catch { result = "error"; }
+    }
+    // A failed persistence/IPC call must remain retryable, without exposing its error
+    // to the SDK (which may log it) or ever downgrading the command to ordinary intake.
+    if (result !== "error") {
+      try {
+        client.socketCallBackResponse(frame.headers.messageId, { accepted: true, duplicate: result === "already_observed" });
+      } catch { return true; }
+    }
+    // Never discuss binding in the group; a known staff ID supports a private hint.
+    if ((direct || payload.conversationType === "2") && staffId && conversationId) {
+      const reply = result === "observed" || result === "already_observed"
+        ? "已收到，请回 VoxLoom 网页核对并确认"
+        : result === "error" ? "暂时无法处理，请稍后重试或回 VoxLoom 网页查看"
+        : "请回 VoxLoom 网页获取有效绑定命令，并在私聊中发送";
+      try {
+        await this.send({
+          connectionId: connection.connectionId, conversationId, conversationKind: "direct",
+          senderId: staffId, inboundTransportEventId: eventId,
+        }, { format: "text", text: reply });
+      } catch { /* No alternate API for encrypted IDs, and no raw delivery errors. */ }
+    }
+    return true;
   }
 
   async disconnect(connectionId: string): Promise<void> {
