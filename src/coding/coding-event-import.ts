@@ -303,8 +303,23 @@ export class CodingEventImporter {
     task: CodingTaskRecord,
     options: LegacyCodingImportOptions,
   ): LegacyCodingImportResult {
-    this.store.projectionRunner().catchUp(codingEventProjector);
     const commandId = `legacy-import:${task.taskId}`;
+    const taskEvents = this.store.domainEvents().readAggregate("coding_task", task.taskId);
+    const importedAdmission = this.store.domainEvents().readCommand(commandId).find(
+      (event) => event.aggregateType === "coding_task" &&
+        event.aggregateId === task.taskId && event.eventType === "CodingTaskAdmitted",
+    );
+    if (importedAdmission === undefined && taskEvents.some(
+      (event) => event.eventType !== "CodingTaskDelegated",
+    )) {
+      throw new Error("legacy import cannot replace an admitted or unknown task history");
+    }
+    // A replay must retain the original append baseline in the command digest.
+    // Delegation-only legacy histories keep their ledger prefix and still use CAS.
+    const taskExpectedSequence = importedAdmission === undefined
+      ? taskEvents.at(-1)?.aggregateSequence ?? 0
+      : importedAdmission.aggregateSequence - 1;
+    this.store.projectionRunner().catchUp(codingEventProjector);
     const attempt = initialAttemptId(task.taskId);
     const sourceTransportMessageId = options.sourceTransportMessageId?.trim() ||
       `legacy-inbox:${task.sourceInboxId}`;
@@ -585,7 +600,7 @@ export class CodingEventImporter {
         {
           aggregateType: "coding_task",
           aggregateId: task.taskId,
-          expectedSequence: 0,
+          expectedSequence: taskExpectedSequence,
           events: [event(
             taskEventId,
             "CodingTaskAdmitted",

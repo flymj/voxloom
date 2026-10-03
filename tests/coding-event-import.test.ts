@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { CodingEventImporter } from "../src/coding/coding-event-import.ts";
+import { codingEventProjector } from "../src/coding/coding-projection.ts";
 import { canonicalDigest, sha256Text } from "../src/coding/canonical-digest.ts";
 import type { CodingTaskRecord } from "../src/coding/task-model.ts";
 import { verifyCodingProjection } from "../src/coding/coding-projection-verifier.ts";
@@ -123,6 +124,225 @@ function legacyTask(
 }
 
 describe("legacy coding event import", () => {
+  test("imports a completed QCA task after its delegation ledger without repeating effects", () => {
+    const { store, installationId } = fixture();
+    const task: CodingTaskRecord = {
+      ...legacyTask(installationId, "legacy-delegated", "completed", { result: "QCA result" }),
+      executorKind: "qca",
+      executorIdentity: "qca:agent-external",
+      delegate: {
+        agentId: "delegate-agent",
+        displayName: "Delegate",
+        agentRevision: 3,
+        qcaAgentId: "agent-external",
+        qcaAgentVersion: 4,
+        qcaEnvironmentId: "env-external",
+        qcaSessionId: "sess_external",
+      },
+    };
+    store.createCodingTask(task);
+    for (const kind of ["acceptance", "completion_group"] as const) {
+      store.createCodingTaskMessageEffect({
+        taskId: task.taskId,
+        kind,
+        state: "delivered",
+        attemptCount: 1,
+        content: `${kind} message`,
+        providerReceipt: `receipt:${kind}`,
+        lastError: "",
+        revision: 1,
+        updatedAt: 150,
+      });
+    }
+    const events = store.domainEvents();
+    events.appendCommand({
+      commandId: "qca-delegated:legacy-delegated:sess_external",
+      correlationId: task.taskId,
+      appends: [{
+        aggregateType: "coding_task",
+        aggregateId: task.taskId,
+        expectedSequence: 0,
+        events: [{
+          eventId: "delegation-before-import",
+          eventType: "CodingTaskDelegated",
+          eventSchemaVersion: 1,
+          occurredAt: 110,
+          actor: { kind: "operator", id: "qca-executor" },
+          causationEventId: null,
+          payload: {
+            taskId: task.taskId,
+            attemptId: `${task.taskId}:attempt:1`,
+            delegateAgentId: "delegate-agent",
+            delegateDisplayName: "Delegate",
+            qcaAgentId: "agent-external",
+            qcaAgentVersion: 4,
+            qcaEnvironmentId: "env-external",
+            qcaSessionId: "sess_external",
+            delegatedAt: 110,
+          },
+        }],
+      }],
+      result: { taskId: task.taskId },
+    });
+    const prefix = events.readAggregate("coding_task", task.taskId);
+    const effects = store.listCodingTaskMessageEffects(task.taskId);
+    const importer = new CodingEventImporter(store);
+    const options = { channel: "dingtalk" as const };
+    const [imported] = importer.importAll(options);
+
+    expect(imported?.status).toBe("completed");
+    expect(events.readAggregate("coding_task", task.taskId).slice(0, prefix.length)).toEqual(prefix);
+    expect(events.readAggregate("coding_task", task.taskId).map((event) => event.eventType))
+      .toEqual(["CodingTaskDelegated", "CodingTaskAdmitted"]);
+    expect(store.getCodingTask(task.taskId)).toEqual(task);
+    expect(store.getCodingTaskAttempt(imported!.attemptId)?.executorKind).toBe("qca");
+    expect(store.getCodingTaskAttempt(imported!.attemptId)?.status).toBe("completed");
+    expect(store.listCodingExecutionRuns(imported!.attemptId).map((run) => run.status))
+      .toEqual(["succeeded"]);
+    expect(store.listCodingTaskDeliveries(imported!.attemptId).map((delivery) => delivery.state))
+      .toEqual(["delivered", "delivered"]);
+    expect(store.listCodingTaskMessageEffects(task.taskId)).toEqual(effects);
+    events.appendCommand({
+      commandId: "later-delegation-ledger",
+      correlationId: task.taskId,
+      appends: [{
+        aggregateType: "coding_task",
+        aggregateId: task.taskId,
+        expectedSequence: 2,
+        events: [{
+          eventId: "delegation-after-import",
+          eventType: "CodingTaskDelegated",
+          eventSchemaVersion: 1,
+          occurredAt: 160,
+          actor: { kind: "operator", id: "qca-executor" },
+          causationEventId: null,
+          payload: prefix[0]!.payload,
+        }],
+      }],
+      result: {},
+    });
+    store.projectionRunner().catchUp(codingEventProjector);
+    const position = events.latestPosition();
+    const command = events.readCommand(`legacy-import:${task.taskId}`);
+    const digest = store.projectionDigest(codingEventProjector);
+
+    expect(importer.importStoredTask(task, options)).toEqual(imported!);
+    expect(() => importer.importStoredTask(task, {
+      ...options,
+      sourceTransportMessageId: "changed-import-input",
+    })).toThrow("idempotency collision");
+    expect(importer.importAll(options)).toEqual([]);
+    expect(events.latestPosition()).toBe(position);
+    expect(events.readCommand(`legacy-import:${task.taskId}`)).toEqual(command);
+    expect(events.readAggregate("coding_task", task.taskId).slice(0, prefix.length)).toEqual(prefix);
+    expect(store.listCodingTaskAttempts(task.taskId)).toHaveLength(1);
+    expect(store.listCodingExecutionRuns(imported!.attemptId)).toHaveLength(1);
+    expect(store.listCodingTaskDeliveries(imported!.attemptId)).toHaveLength(2);
+    expect(store.listCodingTaskMessageEffects(task.taskId)).toEqual(effects);
+    store.projectionRunner().rebuild(codingEventProjector);
+    expect(store.projectionDigest(codingEventProjector)).toBe(digest);
+    expect(verifyCodingProjection(store).matches).toBeTrue();
+    expect(store.getCodingTask(task.taskId)?.delegate).toEqual(task.delegate);
+    store.close();
+  });
+
+  test("does not overwrite a task admitted by another command", () => {
+    const { store, installationId } = fixture();
+    const task = legacyTask(installationId, "already-admitted", "completed", { result: "result" });
+    store.createCodingTask(task);
+    const events = store.domainEvents();
+    events.appendCommand({
+      commandId: "native-admission",
+      correlationId: task.taskId,
+      appends: [{
+        aggregateType: "coding_task",
+        aggregateId: task.taskId,
+        expectedSequence: 0,
+        events: [{
+          eventId: "native-task-admitted",
+          eventType: "CodingTaskAdmitted",
+          eventSchemaVersion: 1,
+          occurredAt: 100,
+          actor: { kind: "operator", id: "native-admission" },
+          causationEventId: null,
+          payload: {
+            task: {
+              taskId: task.taskId,
+              installationId,
+              conversationSessionId: `${installationId}:foreground`,
+              sourceInboxId: task.sourceInboxId,
+              connectionId: task.connectionId,
+              conversationId: task.conversationId,
+              conversationKind: task.conversationKind,
+              actorId: task.actorId,
+              actorDisplayName: task.actorDisplayName,
+              intention: task.request,
+              intentionDigest: task.requestDigest,
+              codingWorkspaceId: task.codingWorkspaceId,
+              executionMode: task.executionMode,
+              status: "closed",
+              latestAttemptId: `${task.taskId}:attempt:1`,
+              createdAt: 100,
+              closedAt: 150,
+            },
+            protocolVersion: 3,
+            sourceTransportMessageId: "native-message",
+            sourceMessageDigest: task.requestDigest,
+          },
+        }],
+      }],
+      result: {},
+    }, (appended) => {
+      store.replaceLegacyCodingProjection(task.taskId);
+      store.projectionRunner().applyInline(codingEventProjector, appended);
+    });
+    const history = events.readAggregate("coding_task", task.taskId);
+    const position = events.latestPosition();
+    const importer = new CodingEventImporter(store);
+    expect(importer.importAll({ channel: "dingtalk" })).toEqual([]);
+    expect(() => importer.importStoredTask(task, { channel: "dingtalk" })).toThrow();
+    expect(events.readAggregate("coding_task", task.taskId)).toEqual(history);
+    expect(events.latestPosition()).toBe(position);
+    expect(events.readCommand(`legacy-import:${task.taskId}`)).toEqual([]);
+    expect(store.getLogicalCodingTask(task.taskId)?.intention).toBe(task.request);
+    store.close();
+  });
+
+  for (const eventType of ["UnknownTaskEvent", "CodingRunStarted"]) {
+    test(`refuses ${eventType} in pre-admission task history without changing it`, () => {
+      const { store, installationId } = fixture();
+      const task = legacyTask(installationId, "unknown-task-history", "completed", { result: "result" });
+      store.createCodingTask(task);
+      const events = store.domainEvents();
+      events.appendCommand({
+        commandId: "unknown-task-command",
+        correlationId: task.taskId,
+        appends: [{
+          aggregateType: "coding_task",
+          aggregateId: task.taskId,
+          expectedSequence: 0,
+          events: [{
+            eventId: "unknown-task-event",
+            eventType,
+            eventSchemaVersion: 1,
+            occurredAt: 100,
+            actor: { kind: "operator", id: "test" },
+            causationEventId: null,
+            payload: { run: { attemptId: `${task.taskId}:attempt:1`, runId: "foreign-run" } },
+          }],
+        }],
+        result: {},
+      });
+      const history = events.readAggregate("coding_task", task.taskId);
+      expect(() => new CodingEventImporter(store).importStoredTask(task, { channel: "dingtalk" }))
+        .toThrow();
+      expect(events.readAggregate("coding_task", task.taskId)).toEqual(history);
+      expect(events.readCommand(`legacy-import:${task.taskId}`)).toEqual([]);
+      expect(store.getCodingTask(task.taskId)).toEqual(task);
+      store.close();
+    });
+  }
+
   const cases = [
     { name: "queued", legacy: "queued", expected: "queued" },
     { name: "running", legacy: "running", expected: "running" },
