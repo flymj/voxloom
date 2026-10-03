@@ -4509,6 +4509,38 @@ export class Registry {
     if (Number(changed.changes) !== 1) throw new Error(`connection ${connectionId} not found`);
   }
 
+  deleteConnection(connectionId: string, expectedRevision: number): void {
+    this.db.transaction(() => {
+      const current = this.getConnection(connectionId);
+      if (current === null) throw new Error(`connection ${connectionId} not found`);
+      const bound = this.db
+        .query("SELECT COUNT(*) AS count FROM installations WHERE connection_id=? AND state IN ('active','paused')")
+        .get(connectionId) as { count: number };
+      if (Number(bound.count) > 0) {
+        throw new Error(`connection ${connectionId} still has bound conversations; unbind before deleting`);
+      }
+      this.db.query("DELETE FROM installation_repository_bindings WHERE installation_id IN (SELECT installation_id FROM installations WHERE connection_id=?)").run(connectionId);
+      this.db.query("DELETE FROM installation_memory_stewards WHERE installation_id IN (SELECT installation_id FROM installations WHERE connection_id=?)").run(connectionId);
+      this.db.query("DELETE FROM installations WHERE connection_id=?").run(connectionId);
+      this.db.query("DELETE FROM agent_announcement_delivery_schedule WHERE connection_id=?").run(connectionId);
+      this.db.query("DELETE FROM outbound WHERE connection_id=?").run(connectionId);
+      this.db.query("DELETE FROM inbox WHERE connection_id=?").run(connectionId);
+      this.db.query("DELETE FROM discovered_conversations WHERE connection_id=?").run(connectionId);
+      this.db.query("DELETE FROM channel_cursors WHERE connection_id=?").run(connectionId);
+      const changed = this.db
+        .query("DELETE FROM connections WHERE connection_id=? AND revision=?")
+        .run(connectionId, expectedRevision);
+      if (Number(changed.changes) !== 1) {
+        throw new RevisionConflictError(`connection ${connectionId} revision conflict`);
+      }
+      this.audit("connection.delete", "connection", connectionId, {
+        provider: current.provider,
+        displayName: current.displayName,
+        revision: current.revision,
+      });
+    }).immediate();
+  }
+
   discover(input: {
     provider: Provider;
     connectionId: string;
