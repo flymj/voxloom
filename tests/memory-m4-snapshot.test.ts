@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -13,7 +13,10 @@ import {
   planForegroundMemory,
 } from "../src/knowledge/memory-profile.ts";
 import { RuntimeHost, type GenericRunInput } from "../src/runtime/runtime-host.ts";
-import { makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
+import { disposeDispatchFixtures, makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
+
+// A cached helper's hooks belong to its first importing test file.
+afterEach(disposeDispatchFixtures);
 
 /**
  * Plan 2.10.2 M4 "注入快照" against the real embedded Runtime: assertions are
