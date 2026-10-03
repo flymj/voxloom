@@ -6,6 +6,7 @@ import { accessSync, constants, mkdirSync, realpathSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { applyTenantProvisions } from "./accounts/provision-applier.ts";
 import { DingTalkAdapter } from "./channels/dingtalk/adapter.ts";
+import { createDingTalkBindingChannel } from "./accounts/dingtalk-binding-channel.ts";
 import { FeishuAdapter } from "./channels/feishu/adapter.ts";
 import { PzoneAdapter } from "./channels/pzone/adapter.ts";
 import { WorkbenchAdapter } from "./channels/workbench/adapter.ts";
@@ -456,6 +457,7 @@ export class AppHost {
   readonly #workspaces: WorkspaceManager;
   readonly #webAccessServer: WebAccessServerHandle | null;
   readonly #knowledgeScopes: RunKnowledgeScopeCoordinator;
+  readonly #bindingChannel: ReturnType<typeof createDingTalkBindingChannel>;
   #closed = false;
 
   private constructor(options: {
@@ -477,6 +479,7 @@ export class AppHost {
     workspaces: WorkspaceManager;
     webAccessServer?: WebAccessServerHandle | null;
     knowledgeScopes: RunKnowledgeScopeCoordinator;
+    bindingChannel: ReturnType<typeof createDingTalkBindingChannel>;
     workbenchOpenUrl?: string | null;
   }) {
     this.#registry = options.registry;
@@ -496,6 +499,7 @@ export class AppHost {
     this.#workspaces = options.workspaces;
     this.#webAccessServer = options.webAccessServer ?? null;
     this.#knowledgeScopes = options.knowledgeScopes;
+    this.#bindingChannel = options.bindingChannel;
     this.readiness = options.readiness;
     this.workbenchOpenUrl = options.workbenchOpenUrl ?? null;
   }
@@ -520,6 +524,11 @@ export class AppHost {
     let maintenanceTimer: ReturnType<typeof setInterval> | null = null;
     let webAccessServer: WebAccessServerHandle | null = null;
     let knowledgeScopes: RunKnowledgeScopeCoordinator | null = null;
+    const bindingChannel = createDingTalkBindingChannel({
+      accountWorker: options.accountWorker === true, chatWorker: options.chatWorker === true,
+      // Lazy: a tenant never evaluates or opens platform accounts through this closure.
+      accounts: () => registry.accounts(),
+    });
     const workspaces = new WorkspaceManager(paths.workspacesDir);
     try {
       const credentials = CredentialStore.open(paths.credentialsFile);
@@ -611,7 +620,7 @@ export class AppHost {
         },
       });
       channels = new ChannelRouter({
-        dingtalk: new DingTalkAdapter(adapterOptions),
+        dingtalk: new DingTalkAdapter({ ...adapterOptions, observeBinding: bindingChannel.observe }),
         feishu: new FeishuAdapter(adapterOptions),
         pzone: new PzoneAdapter({ ...adapterOptions, cursors: registry }),
         chat: chatAdapter,
@@ -836,9 +845,11 @@ export class AppHost {
         workspaces,
         webAccessServer,
         knowledgeScopes,
+        bindingChannel,
         workbenchOpenUrl: workbenchAdapter.openUrl(),
       });
     } catch (error) {
+      bindingChannel.close();
       await workbenchAdapter?.stopListening();
       if (webAccessServer !== null) await webAccessServer.close();
       if (healthTimer !== null) clearInterval(healthTimer);
@@ -863,6 +874,7 @@ export class AppHost {
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
+    this.#bindingChannel.close();
     if (this.#healthTimer !== null) clearInterval(this.#healthTimer);
     if (this.#reconcileTimer !== null) clearInterval(this.#reconcileTimer);
     if (this.#maintenanceTimer !== null) clearInterval(this.#maintenanceTimer);

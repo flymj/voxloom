@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { AccountError, type AccountStore, type AccountUser } from "./store.ts";
+import { DingTalkBindingError } from "./dingtalk-bindings.ts";
 
 const COOKIE_NAME = "voxloom_session";
 const loginSchema = z.object({
@@ -26,7 +27,7 @@ export function accountJson(status: number, body: unknown, headers: Record<strin
 }
 
 export function accountFailure(error: unknown): Response {
-  if (error instanceof AccountError || error instanceof AccountHttpError) {
+  if (error instanceof AccountError || error instanceof AccountHttpError || error instanceof DingTalkBindingError) {
     return accountJson(error.status, { code: error.code, message: error.message });
   }
   return accountJson(400, { code: "invalid_request", message: "One or more fields are invalid." });
@@ -109,6 +110,9 @@ export class AccountHttp {
     const path = new URL(request.url).pathname;
     if (!path.startsWith("/api/auth/v1/")) return null;
     try {
+      if (path === "/api/auth/v1/dingtalk" || path.startsWith("/api/auth/v1/dingtalk/")) {
+        return await this.#dingtalkBinding(request, path.slice("/api/auth/v1/dingtalk".length));
+      }
       if (request.method === "GET" && path === "/api/auth/v1/me") {
         const user = this.chatUser(request);
         return user === null
@@ -177,6 +181,55 @@ export class AccountHttp {
     } catch (error) {
       return accountFailure(error);
     }
+  }
+
+  async #dingtalkBinding(request: Request, path: string): Promise<Response> {
+    const challenge = /^\/challenges\/([^/]+)\/(confirm|cancel)$/u.exec(path);
+    const binding = /^\/bindings\/([^/]+)$/u.exec(path);
+    const status = path === "" && request.method === "GET";
+    const issue = path === "/challenges" && request.method === "POST";
+    const change = challenge !== null && request.method === "POST";
+    const remove = binding !== null && request.method === "DELETE";
+    if (!status && !issue && !change && !remove) {
+      return accountJson(404, { code: "not_found", message: "Not found." });
+    }
+    if (request.method === "POST") {
+      z.object({}).strict().parse(await readAccountJson(request, 8 * 1024));
+    }
+    // Body streaming may outlive logout, account switching or a password reset.
+    // Resolve the cookie again immediately before the synchronous transaction.
+    const user = this.#bindingManager(request);
+    const store = this.store.dingtalkBindings();
+    if (status) return accountJson(200, store.status(user.userId));
+    if (issue) {
+      const issued = store.issue(user.userId);
+      return accountJson(201, { ...issued, command: `绑定 ${issued.code}` });
+    }
+    if (change) {
+      const id = z.string().uuid().parse(decodeURIComponent(challenge![1]!));
+      if (challenge![2] === "confirm") {
+        return accountJson(200, { binding: store.confirm(user.userId, id) });
+      }
+      store.cancel(user.userId, id);
+    } else {
+      const id = z.string().uuid().parse(decodeURIComponent(binding![1]!));
+      store.unbind(user.userId, id);
+    }
+    return new Response(null, { status: 204, headers: { "cache-control": "no-store", "referrer-policy": "no-referrer" } });
+  }
+
+  #bindingManager(request: Request): AccountUser {
+    // A chat-scoped bearer (or an operator token) cannot link an external identity.
+    const user = request.headers.has("authorization") ? null : this.user(request);
+    if (user === null) throw new AccountHttpError(401, "unauthorized", "Sign in to manage your DingTalk identity.");
+    const expectedAccount = request.headers.get("x-voxloom-account-id");
+    if ((request.method !== "GET" || expectedAccount !== null) && expectedAccount !== user.userId) {
+      throw new AccountHttpError(409, "account_changed", "The active account changed. Reload before continuing.");
+    }
+    if (request.method !== "GET" && request.headers.get("origin") !== this.origin) {
+      throw new AccountHttpError(403, "origin_rejected", "Request origin was rejected.");
+    }
+    return user;
   }
 
   #tokenManager(request: Request): AccountUser {

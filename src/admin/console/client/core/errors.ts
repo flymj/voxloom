@@ -27,6 +27,12 @@ const messages = Object.freeze({
   INVALID_INVITATION: "邀请码无效、已到期或已用尽，请联系管理员。",
   INVALID_CREDENTIALS: "用户名或密码不正确，请重新登录。",
   INVALID_INPUT: "请检查输入内容。",
+  CHALLENGE_NOT_FOUND: "绑定请求已不存在，请重新读取绑定状态。",
+  CHALLENGE_UNAVAILABLE: "绑定码已过期、已取消或尚未验证，请重新读取绑定状态。",
+  BINDING_NOT_FOUND: "该钉钉绑定已不存在，请重新读取绑定状态。",
+  BINDING_CONFLICT: "该钉钉身份已关联其他账号，请先在原账号中解绑。",
+  ISSUE_RATE_LIMITED: "生成绑定码过于频繁，请间隔至少 30 秒再试。",
+  BINDING_OPERATION_FAILED: "绑定操作结果未确认，请重新读取绑定状态，不要直接重发。",
 });
 
 const skillMessages = Object.freeze({

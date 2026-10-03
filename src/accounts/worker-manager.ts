@@ -6,11 +6,13 @@ import { distributeProvisions, provisionsDigest, readProvisionsRoot } from "../c
 import { ensureLlmProxy, LLM_PROXY_ENVIRONMENT } from "../admin/llm-proxy.ts";
 import { PLATFORM_CHAT_OWNER_ID } from "../chat/model.ts";
 import type { AccountStore } from "./store.ts";
+import { handleDingTalkBindingObservation } from "./dingtalk-binding-channel.ts";
 import {
   accountWorkerCommand,
   accountWorkerEnvironment,
   prepareAccountTenant,
   type AccountWorkerKind,
+  type AccountTenantLayout,
 } from "./tenant-layout.ts";
 
 export interface AccountWorkerHandle {
@@ -30,6 +32,7 @@ export interface AccountWorkerProcess {
   readonly stderr: ReadableStream<Uint8Array> | null;
   kill(signal: "SIGTERM" | "SIGKILL"): void;
   disconnect(): void;
+  send?(message: unknown): void;
 }
 
 export interface AccountWorkerSpawnOptions {
@@ -79,6 +82,7 @@ function spawnWorker(options: AccountWorkerSpawnOptions): AccountWorkerProcess {
     exited: child.exited,
     stderr: child.stderr,
     disconnect: () => child.disconnect(),
+    send: (message) => child.send(message),
     kill(signal) {
       // Only signal the new group created by this spawn, never the parent's group.
       if (options.detached && process.platform !== "win32") {
@@ -270,8 +274,17 @@ export class AccountWorkerManager implements AccountWorkerPool {
 
   async #launch(worker: Worker): Promise<void> {
     const relay = worker.relay;
+    let layout: AccountTenantLayout | null = null;
     relay.message = (message) => {
-      if (worker.stopped || worker.handle !== null) return;
+      if (worker.stopped) return;
+      if (layout !== null && handleDingTalkBindingObservation(message, {
+        userId: worker.userId, layout, accounts: this.#accounts,
+        allowed: () => !this.#closed && !worker.stopped && this.#kind === "serve" && !this.#chatOnly
+          && this.#workers.get(worker.userId) === worker && this.#enabled(worker.userId)
+          && typeof worker.child?.send === "function",
+        send: response => { if (!worker.stopped) worker.child?.send?.(response); },
+      })) return;
+      if (worker.handle !== null) return;
       try {
         const handle = readiness(message);
         if (!this.#enabled(worker.userId)) {
@@ -282,7 +295,7 @@ export class AccountWorkerManager implements AccountWorkerPool {
         worker.readyAt = Date.now();
         if (worker.timer !== null) clearTimeout(worker.timer);
         worker.timer = null;
-        relay.message = null;
+        // Keep the fixed-purpose binding branch alive after readiness.
         worker.ready.resolve(handle);
       } catch {
         this.#fail(worker, "Invalid account worker readiness");
@@ -292,7 +305,7 @@ export class AccountWorkerManager implements AccountWorkerPool {
     relay.exit = () => this.#fail(worker, "Account worker exited");
     worker.timer = setTimeout(() => this.#fail(worker, "Account worker startup timed out"), STARTUP_MS);
     try {
-      const layout = prepareAccountTenant(this.#paths, worker.userId);
+      layout = prepareAccountTenant(this.#paths, worker.userId);
       const environment = accountWorkerEnvironment(layout);
       if (this.#chatOnly) environment.VOXLOOM_CHAT_WORKER = "1";
       const proxy = ensureLlmProxy(this.#proxyRoot);
