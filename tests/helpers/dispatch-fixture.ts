@@ -45,6 +45,7 @@ const fixtures: Array<{
   root: string;
   registry: Registry;
   workspaceManager: WorkspaceManager;
+  beforeDispose: Array<() => void | Promise<void>>;
 }> = [];
 
 type FixtureCodingTaskBrief =
@@ -55,11 +56,15 @@ type FixtureIntakePreparation =
   | { status: "ready"; brief: FixtureCodingTaskBrief }
   | { status: "clarification_required"; question: string };
 
-afterEach(() => {
+afterEach(async () => {
   for (const fixture of fixtures.splice(0)) {
-    fixture.workspaceManager.close();
-    fixture.registry.close();
-    rmSync(fixture.root, { recursive: true, force: true });
+    try {
+      for (const dispose of fixture.beforeDispose) await dispose();
+    } finally {
+      fixture.workspaceManager.close();
+      fixture.registry.close();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
   }
 });
 
@@ -428,7 +433,8 @@ export function makeDispatchFixture(
   const root = mkdtempSync(join(tmpdir(), "voxloom-dispatch-"));
   const registry = Registry.open(join(root, "registry.sqlite"));
   const workspaceManager = new WorkspaceManager(join(root, "workspaces"));
-  fixtures.push({ root, registry, workspaceManager });
+  const beforeDispose: Array<() => void | Promise<void>> = [];
+  fixtures.push({ root, registry, workspaceManager, beforeDispose });
   const provider = options.provider ?? "dingtalk";
   registry.createConnection({
     provider,
@@ -480,6 +486,9 @@ export function makeDispatchFixture(
   return {
     registry,
     workspaceManager,
+    beforeDispose(dispose: () => void | Promise<void>) {
+      beforeDispose.push(dispose);
+    },
     runtime,
     channel,
     codingExecutor,

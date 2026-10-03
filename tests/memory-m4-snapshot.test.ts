@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -22,11 +22,6 @@ import { makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
  */
 
 const operator: MemoryActor = { actorId: null, role: "operator", via: "cli" };
-const hosts: RuntimeHost[] = [];
-afterEach(async () => {
-  for (const host of hosts.splice(0)) await host.close();
-});
-
 async function harness() {
   const fixture = makeDispatchFixture();
   const installation = fixture.bind("g1", "Agent", "协助群成员。");
@@ -45,7 +40,7 @@ async function harness() {
     yield { kind: "model.stop", payload: { reason: "stop" } };
   } };
   const host = await RuntimeHost.start({ paths, sessionStore: fixture.registry, modelGateway: gateway });
-  hosts.push(host);
+  fixture.beforeDispose(() => host.close());
   const store = fixture.workspaceManager.open(installation);
   const agent = fixture.registry.getAgent(installation.agentId)!;
   const scope = `${installation.installationId}:foreground:user`;
