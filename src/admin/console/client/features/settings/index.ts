@@ -6,7 +6,7 @@ import { ApiError } from "../../core/errors.ts";
 type Provider = { label: string; base_url: string; api_format: string; credential_status: string; shared: boolean };
 type Model = { provider: string; model: string; label: string; api_format: string; capabilities?: string[]; coding_ready: boolean; shared: boolean };
 type RecordValue = Record<string, unknown>;
-type Category = "models" | "integrations" | "settings";
+type Category = "models" | "settings";
 type ImportModel = { modelId: string; upstreamModel: string; label: string };
 type ImportPlan = { providerId: string; token: string; epoch: number; missing: ImportModel[]; selected: Set<string>; used: boolean; controls: HTMLFieldSetElement };
 const record = (value: unknown): RecordValue => typeof value === "object" && value !== null && !Array.isArray(value) ? value as RecordValue : {};
@@ -14,29 +14,27 @@ const string = (value: unknown) => typeof value === "string" ? value : "";
 const strings = (value: unknown) => Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
 const text = (v: FormValues, key: string) => String(v[key] ?? "").trim();
 const formats: Array<[string, string]> = [["openai", "OpenAI 兼容"], ["openai-responses", "OpenAI Responses"], ["anthropic", "Anthropic"]];
-const secrets: Array<[string, string]> = [["qcaToken", "QCA Token"], ["exaApiKey", "Exa API Key"], ["braveApiKey", "Brave API Key"]];
 function endpoint(value: unknown) {
   const raw = string(value); if (!raw) return "";
   try { const url = new URL(raw); return url.username || url.password || url.search || url.hash ? "已配置（认证地址不回显）" : raw; }
   catch { return "已配置（地址不回显）"; }
 }
-function validQca(raw: string) { if (!raw) return true; try { const u = new URL(raw); return u.protocol === "https:" && !u.username && !u.password && !u.search && !u.hash; } catch { return false; } }
 
 export function createSettingsPage(ctx: FeatureContext): FeaturePage {
   const node = el("section", "page"), header = el("header", "page-head"), tabs = el("div", "table-toolbar"), content = el("div"), editor = el("div"), report = el("section", "panel"), message = status();
   node.dataset.design = "v2";
   const titleWrap = el("div"), titleLine = el("div", "title-line");
   titleLine.append(el("h1", "", "设置"));
-  titleWrap.append(titleLine, note("模型目录、个人集成与运行参数；凭据只写不回显。"));
+  titleWrap.append(titleLine, note("模型目录与高级运行参数；凭据只写不回显。个人身份与授权请前往我的账号。"));
   header.append(titleWrap);
   node.append(header, tabs, message, content, editor, report); report.hidden = true;
   let category: Category = "models", disposed = false, loading = false, acting = false, switching = false, locked = false;
   let loadEpoch = 0, actionEpoch = 0, editorEpoch = 0, reportEpoch = 0;
   let importPlan: ImportPlan | undefined;
-  let providers: Record<string, Provider> = {}, catalog: Record<string, Model> = {}, settings: RecordValue = {}, integrations: RecordValue = {}, knowloom: RecordValue = {};
+  let providers: Record<string, Provider> = {}, catalog: Record<string, Model> = {}, settings: RecordValue = {}, knowloom: RecordValue = {};
   let form: ReturnType<typeof createFeatureForm> | undefined;
   const identity = ctx.session.user?.userId, operator = ctx.session.operator;
-  function dispose() { disposed = true; loadEpoch++; actionEpoch++; clearForm(); clearReport(); providers = {}; catalog = {}; settings = {}; integrations = {}; knowloom = {}; node.replaceChildren(); }
+  function dispose() { disposed = true; loadEpoch++; actionEpoch++; clearForm(); clearReport(); providers = {}; catalog = {}; settings = {}; knowloom = {}; node.replaceChildren(); }
   function current() {
     if (disposed) return false;
     if (!ctx.isCurrent() || identity !== ctx.session.user?.userId || operator !== ctx.session.operator) { dispose(); return false; }
@@ -50,9 +48,18 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
     if (importPlan) { importPlan.token = ""; importPlan.used = true; importPlan.selected.clear(); importPlan.controls.disabled = true; }
     importPlan = undefined; report.replaceChildren(); report.hidden = true;
   }
+  async function leaveForm() {
+    try { return !form || await form.beforeLeave(); }
+    catch (error) {
+      // Session reset rejects the host's pending scoped dialog. A dead page
+      // has no draft left to protect and must not reject into navigation.
+      if (!current()) return true;
+      throw error;
+    }
+  }
   async function transition(next: () => void | Promise<void>) {
     if (!current() || busy()) return; switching = true; const ticket = ++actionEpoch;
-    try { if (form && !await form.beforeLeave()) return; if (!current() || ticket !== actionEpoch) return; clearForm(); clearReport(); await next(); }
+    try { if (!await leaveForm()) return; if (!current() || ticket !== actionEpoch) return; clearForm(); clearReport(); await next(); }
     finally { switching = false; }
   }
   async function confirm(impact: string) { return await ctx.dialogs.ask("确认设置操作", impact, [["cancel", "取消"], ["yes", "确认"]] as const, "cancel") === "yes"; }
@@ -72,7 +79,7 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
     } catch { if (current() && ticket === loadEpoch) knowloom = { reachable: false, detail: "连接检测失败，请重新测试。" }; }
   }
   async function load(renderPage = true) {
-    if (!current() || (category === "integrations" && operator)) return;
+    if (!current()) return;
     const ticket = ++loadEpoch, target = category; loading = true;
     try {
       const data = record(await ctx.request("/" + target));
@@ -80,9 +87,6 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
       if (target === "models") {
         providers = Object.fromEntries(Object.entries(record(data.providers)).map(([id, value]) => { const p = record(value); return [id, { label: string(p.label), base_url: p.shared === true ? "" : string(p.base_url), api_format: string(p.api_format), credential_status: string(p.credential_status), shared: p.shared === true }]; }));
         catalog = Object.fromEntries(Object.entries(record(data.catalog)).map(([id, value]) => { const m = record(value); return [id, { provider: string(m.provider), model: string(m.model), label: string(m.label), api_format: string(m.api_format), ...(Array.isArray(m.capabilities) ? { capabilities: strings(m.capabilities) } : {}), coding_ready: m.coding_ready === true, shared: m.shared === true || providers[string(m.provider)]?.shared === true }]; }));
-      } else if (target === "integrations") {
-        const address = string(data.qcaEndpoint);
-        integrations = { qcaEndpoint: validQca(address) ? address : "", qcaTokenConfigured: data.qcaTokenConfigured === true, exaApiKeyConfigured: data.exaApiKeyConfigured === true, braveApiKeyConfigured: data.braveApiKeyConfigured === true };
       } else {
         // Authenticated URLs are write-only drafts, never retained in page state.
         settings = { schemaVersion: data.schemaVersion, webAccessEnabled: data.webAccessEnabled === true, endpoint: endpoint(data.knowloomMcpUrl), maxConcurrentInbox: data.maxConcurrentInbox, codingBriefTimeoutMs: data.codingBriefTimeoutMs, codingBriefSettlementMarginMs: data.codingBriefSettlementMarginMs };
@@ -133,19 +137,6 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
       return null;
     }, async submit(v) {
       await write("/models/" + encodeURIComponent(id ?? text(v, "modelId")), { providerId: text(v, "providerId"), upstreamModel: text(v, "upstreamModel"), label: text(v, "label"), ...(v.apiFormat ? { apiFormat: text(v, "apiFormat") } : {}), ...(m?.capabilities !== undefined ? { capabilities: [...m.capabilities] } : {}) }, "PUT", epoch);
-    } });
-  }
-  function integrationForm() {
-    if (operator) return; const epoch = editorEpoch;
-    open({ id: "integrations", title: "个人集成", fields: [
-      { key: "qcaEndpoint", label: "QCA HTTPS 地址", kind: "url", hint: "仅 HTTPS，不能含用户名、密码、查询参数或片段。空白会清除地址。" },
-      ...secrets.map(([key, label]) => ({ key, label, kind: "password" as const, hint: (integrations[key + "Configured"] ? "已配置" : "未配置") + "；留空保留，填入新值替换。" })),
-    ], initial: { qcaEndpoint: string(integrations.qcaEndpoint) }, validate(v) {
-      if (!validQca(text(v, "qcaEndpoint"))) return "QCA 地址必须使用 HTTPS，且不能包含认证信息、查询参数或片段。";
-      return text(v, "qcaEndpoint").length > 2000 || secrets.some(([key]) => String(v[key]).length > 8192) ? "地址或凭据超过长度限制。" : null;
-    }, async submit(v) {
-      const body: RecordValue = { qcaEndpoint: text(v, "qcaEndpoint") }; for (const [key] of secrets) if (String(v[key]).trim()) body[key] = String(v[key]);
-      await write("/integrations", body, "PATCH", epoch, "保存当前帐号的个人集成？后台会重新连接，可能中断正在执行的任务。");
     } });
   }
   function settingsForm() {
@@ -291,11 +282,11 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
       finally { acting = false; }
     });
   }
-  async function clearSetting(key: string, label: string) {
+  async function clearSetting() {
     await transition(async () => {
       const epoch = editorEpoch; acting = true;
       try {
-        await write(category === "integrations" ? "/integrations" : "/settings", { [key]: "" }, "PATCH", epoch, `确认清除当前帐号的 ${label}？${category === "integrations" ? "后台会重新连接，可能中断任务。" : "将改用帐号知识服务。"}`);
+        await write("/settings", { knowloomMcpUrl: "" }, "PATCH", epoch, "确认清除当前帐号的 MCP 地址？将改用帐号知识服务。");
         guard(epoch); await load(false); guard(epoch); render();
       } catch (error) { if (current()) { message.textContent = error instanceof ApiError ? error.message : "清除结果未确认，请重新读取。"; render(); } }
       finally { acting = false; }
@@ -323,18 +314,23 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
         row.append(el("td", "", (m.label || m.model || id) + " · " + id), el("td", "mono", m.provider + " / " + m.model + (m.shared ? " · 平台共享（仅可测试）" : "")), el("td", "", (m.coding_ready ? "编程就绪 · " : "") + (m.capabilities ?? []).join("、")), actions); modelTable.append(row);
       }
       content.append(tableScroll(modelTable)); if (!Object.keys(catalog).length) content.append(note("模型目录为空，可发现并导入或手动添加模型。"));
-    } else if (category === "integrations" && !operator) {
-      content.append(note("仅当前帐号使用，不继承平台凭据。保存后后台会重新连接，可能中断正在执行的任务。"));
-      const actions = el("div", "table-toolbar"); for (const [key, label] of secrets) actions.append(button("清除 " + label, () => { void clearSetting(key, label); })); content.append(actions); if (!form) integrationForm();
     } else if (category === "settings") {
-      content.append(note("配置版本：" + String(settings.schemaVersion ?? "未知") + " · 网页访问：" + (settings.webAccessEnabled ? "已启用（只读）" : "未启用（只读）")), button("清除 MCP 地址", () => { void clearSetting("knowloomMcpUrl", "MCP 地址"); })); renderStatus(); content.append(connection); if (!form) settingsForm();
+      content.append(note("配置版本：" + String(settings.schemaVersion ?? "未知") + " · 网页访问：" + (settings.webAccessEnabled ? "已启用（只读）" : "未启用（只读）")), button("清除 MCP 地址", () => { void clearSetting(); })); renderStatus(); content.append(connection); if (!form) settingsForm();
     }
   }
   async function refresh() { if (!current()) return; await transition(async () => { try { await load(); } catch { /* Read failure is shown locally. */ } }); }
-  async function choose(target: Category) { if (target === "integrations" && operator) return; await transition(async () => { category = target; content.replaceChildren(); try { await load(); } catch { /* Read failure is shown locally. */ } }); }
-  tabs.append(button("模型与供应商", () => { void choose("models"); }), ...(operator ? [] : [button("个人集成", () => { void choose("integrations"); })]), button("运行设置", () => { void choose("settings"); }), button("重新读取", () => { void refresh(); }));
+  async function choose(target: Category) { await transition(async () => { category = target; content.replaceChildren(); try { await load(); } catch { /* Read failure is shown locally. */ } }); }
+  tabs.append(button("模型与供应商", () => { void choose("models"); }), button("我的账号", () => { if (current()) ctx.navigate("#account"); }), button("运行设置", () => { void choose("settings"); }), button("重新读取", () => { void refresh(); }));
   return { node, isBusy: busy, isDirty: () => !!form?.isDirty(), refresh,
-    async beforeLeave() { if (!current()) return true; if (busy()) return false; if (form && !await form.beforeLeave()) return false; actionEpoch++; clearForm(); clearReport(); return true; },
+    async beforeLeave() {
+      if (!current()) return true; if (busy()) return false;
+      switching = true; const ticket = ++actionEpoch;
+      try {
+        const allowed = await leaveForm();
+        if (!current()) return true; if (!allowed || ticket !== actionEpoch) return false;
+        clearForm(); clearReport(); return true;
+      } finally { switching = false; }
+    },
     dispose,
   };
 }

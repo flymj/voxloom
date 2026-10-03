@@ -1,12 +1,12 @@
 import { describe, test, expect } from "bun:test";
 import { featureHarness, flush, deferred } from "./support/feature-harness.ts";
+import { harness as appHarness, tick } from "./support/app-harness.ts";
 const path = "./features/settings/index.ts";
 const catalog = () => ({ providers: { private: { label: "私人", base_url: "https://model.test", api_format: "openai", credential_status: "available" }, shared: { label: "共享", shared: true, base_url: "", credential_status: "available" } }, catalog: { "private:m": { provider: "private", model: "upstream", label: "模型", api_format: "openai-responses", api_format_source: "probe", capabilities: ["vision", "tool_use"], coding_ready: true, context_window: 100000 }, "shared:m": { provider: "shared", model: "s", shared: true } } });
 async function harness(extra?: (p: string, o: any) => unknown, operator = false) {
   return featureHarness(path, "createSettingsPage", async (p, o) => {
     const result = extra?.(p, o); if (result !== undefined) return result;
     if (p === "/models") return catalog();
-    if (p === "/integrations") return { qcaEndpoint: "https://qca.test", qcaTokenConfigured: true, exaApiKeyConfigured: true, braveApiKeyConfigured: false };
     if (p === "/settings") return { schemaVersion: 1, webAccessEnabled: true, knowloomMcpUrl: "https://user:secret@knowledge.test/?token=secret", maxConcurrentInbox: 4, codingBriefTimeoutMs: 60000, codingBriefSettlementMarginMs: 5000 };
     if (p === "/knowloom/status") return { endpoint: "https://user:secret@knowledge.test/?token=secret", reachable: true, serverName: "KnowLoom", serverVersion: "1.2", tools: ["search"], detail: "就绪" };
     return {};
@@ -23,6 +23,57 @@ const syncPlan = (token = "a".repeat(64), providerId = "private") => ({ provider
   missing_models: [{ model_id: "private:oldA", upstream_model: "old-a", label: "旧模型甲" }, { model_id: "private:oldB", upstream_model: "old-b", label: "旧模型乙" }], removed_model_ids: [] });
 const syncResult = (removed: string[] = [], providerId = "private") => ({ provider_id: providerId, status: "synced", models: syncRows, missing_models: [], removed_model_ids: removed });
 describe("正式设置页", () => {
+  test("beforeLeave settles true when a pending scoped dialog rejects after settings disposal", async () => {
+    const h = await harness(); await h.page.refresh(); await click(h, "编辑供应商 private");
+    const secret = h.input("provider-apiKey", "old-secret"), label = h.input("provider-label", "old-draft");
+    const ask = h.context.dialogs.ask;
+    // Match app.ts's actual feature context: reset resolves the native dialog,
+    // but the post-await scope guard rejects instead of returning its fallback.
+    h.context.dialogs.ask = async (...args: any[]) => {
+      h.context.guard(); const answer = await ask(...args); h.context.guard(); return answer;
+    };
+    const leave = h.page.beforeLeave().then((value: boolean) => ({ value }), (error: unknown) => ({ error }));
+    await flush(); expect(h.document.body.querySelector("dialog")).not.toBeNull();
+    h.dispose(); expect(secret.value).toBe(""); expect(label.value).toBe("");
+    expect(await leave).toEqual({ value: true });
+    expect(h.page.isBusy()).toBe(false); expect(h.page.node.textContent).toBe(""); expect(writes(h)).toEqual([]);
+  });
+
+  for (const action of ["我的账号", "运行设置"]) test(`settings reset during ${action} dirty question cannot leak a scoped rejection or mutate the new session`, async () => {
+    // Real shell navigation / category transition and the actual scoped dialogs,
+    // not the feature harness's unguarded fallback-only reset behavior.
+    const h = await appHarness({ catalog: catalog() }); await h.login();
+    h.button("资源").click(); await tick(); h.button("模型与运行").click(); await tick();
+    h.button("编辑供应商 private").click(); await tick();
+    const secret = h.input("provider-apiKey", "old-secret"), label = h.input("provider-label", "keep-while-live");
+    h.button(action).click(); await tick(); h.button("继续编辑").click(); await tick();
+    expect(h.location.hash).toBe("#resources/models"); expect(h.byId("provider-label")).toBe(label);
+    expect(label.value).toBe("keep-while-live"); expect(secret.value).toBe("old-secret");
+    const before = h.calls.length;
+    h.button(action).click(); await tick(); const question = h.document.body.querySelector("dialog")!;
+    expect(question).toBeTruthy();
+    h.store.set("voxloom.console.logout-epoch", "settings-reset"); h.window.dispatch("storage", { key: "voxloom.console.logout-epoch" }); await tick();
+    expect(secret.value).toBe(""); expect(label.value).toBe(""); expect(h.document.body.querySelector("dialog")).toBeNull();
+    expect(h.document.getElementById("provider")).toBeNull(); expect(h.calls.length).toBe(before);
+    await h.login(); question.dispatch("close"); await tick();
+    expect(h.location.hash).toBe("#agents"); expect(h.calls.some(call => call.init.method === "PUT")).toBe(false);
+    expect(h.calls.some(call => call.path.endsWith("/settings") || call.path.endsWith("/integrations"))).toBe(false);
+    h.button("资源").click(); await tick(); h.button("模型与运行").click(); await tick();
+    h.button("编辑供应商 private").click(); await tick();
+    expect(h.byId("provider-label").value).toBe("私人"); expect(h.byId("provider-apiKey").value).toBe("");
+  });
+
+  for (const operator of [false, true]) test(`personal settings are a host navigation action, never a competing form (operator=${operator})`, async () => {
+    const h = await harness(undefined, operator); await h.page.refresh();
+    expect(h.page.node.textContent).not.toContain("个人集成");
+    expect(h.page.node.textContent).toContain("运行参数");
+    expect(() => h.button("个人集成")).toThrow(); expect(h.page.node.querySelector("#integrations")).toBeNull();
+    await click(h, "编辑供应商 private"); const draft = h.input("provider-label", "keep until host asks");
+    await click(h, "我的账号");
+    expect(h.navigations).toEqual(["#account"]); expect(h.byId("provider-label")).toBe(draft); expect(h.page.isDirty()).toBe(true);
+    expect(h.document.body.querySelector("dialog")).toBeNull();
+    expect(h.calls.map(call => call.path)).toEqual(["/models"]); h.dispose();
+  });
   // Legacy admin-service:19 and account-ui:171: select the live form option
   // and assert its request, rather than searching generated script strings.
   for (const editing of [false, true]) test(`OpenAI Responses provider ${editing ? "edit" : "creation"} submits the explicitly selected API format`, async () => {
@@ -255,9 +306,6 @@ describe("正式设置页", () => {
     const gate = deferred<unknown>(); const h = await harness(p => p === "/models" ? gate.promise : undefined); const pending = h.page.refresh(); expect(h.page.isBusy()).toBe(true); h.dispose(); gate.resolve(catalog()); await pending; expect(h.page.node.textContent).toBe("");
     const failed = await harness(p => p === "/models" ? Promise.reject(new Error("secret")) : undefined); await failed.page.refresh(); expect(failed.page.node.textContent).toContain("读取失败"); expect(failed.page.node.textContent).not.toContain("secret"); failed.dispose();
   });
-  test("account identity change during confirmation clears draft without sending", async () => {
-    const h = await harness(); await h.page.refresh(); await click(h, "个人集成"); const secret = h.input("integrations-qcaToken", "old-account-token"); await click(h, "保存"); h.context.session.user.userId = "other-account"; await confirm(h); expect(writes(h)).toHaveLength(0); expect(secret.value).toBe(""); h.dispose();
-  });
   test("status details redact authenticated endpoint while retaining the actual failure", async () => {
     const h = await harness(p => p === "/knowloom/status" ? { endpoint: "https://user:credential@k.test/?token=secret", reachable: false, detail: "连接失败 https://user:credential@k.test/?token=secret" } : undefined); await h.page.refresh(); await click(h, "运行设置"); expect(h.page.node.textContent).toContain("连接失败"); expect(h.page.node.textContent).not.toContain("credential"); expect(h.page.node.textContent).not.toContain("token=secret"); h.dispose();
   });
@@ -319,31 +367,6 @@ describe("正式设置页", () => {
     const h = await harness(p => p.endsWith("/test") ? { status, coding_ready: status === "ok", checks: { connectivity: "passed", streaming: "failed", tool_call: "not_tested", credential: "DO_NOT_RENDER" }, capabilities: ["text_generation"], sample: "pong", credential: "DO_NOT_RENDER" } : undefined);
     await h.page.refresh();
     for (const next of ["partial", "failed", "ok"]) { status = next; await click(h, "测试模型 shared:m"); expect(h.document.body.textContent).toContain("调用模型"); await confirm(h); expect(writes(h).at(-1).options.body).toEqual({}); expect(h.page.node.textContent).toContain(next); expect(h.page.node.textContent).toContain("pong"); expect(h.page.node.textContent).not.toContain("DO_NOT_RENDER"); }
-    h.dispose();
-  });
-  test("integrations preserve blank secrets, endpoint clearing, explicit secret clearing and HTTPS validation", async () => {
-    const h = await harness(); await h.page.refresh(); await click(h, "个人集成"); expect(h.byId("integrations-qcaToken").value).toBe("");
-    h.input("integrations-qcaEndpoint", "http://bad.test"); await click(h, "保存"); expect(writes(h)).toHaveLength(0);
-    h.input("integrations-qcaEndpoint", "https://qca.test?token=no"); await click(h, "保存"); expect(writes(h)).toHaveLength(0);
-    h.input("integrations-qcaEndpoint", ""); await click(h, "保存"); expect(h.document.body.textContent).toContain("重新连接"); await confirm(h);
-    // Legacy account-ui:1571 pinned the write method, not only the body.
-    expect(writes(h).at(-1)).toEqual({ path: "/integrations", options: { method: "PATCH", body: { qcaEndpoint: "" } } });
-    await click(h, "清除 QCA Token"); await confirm(h);
-    expect(writes(h).at(-1)).toEqual({ path: "/integrations", options: { method: "PATCH", body: { qcaToken: "" } } }); h.dispose();
-  });
-  test("Escape on the integrations confirmation clears the typed secret and cannot submit", async () => {
-    const h = await harness(); await h.page.refresh(); await click(h, "个人集成");
-    const secret = h.input("integrations-qcaToken", "private-token");
-    await click(h, "保存");
-    const dialog = h.document.body.querySelector("dialog");
-    expect(dialog).toBeTruthy(); expect(dialog!.textContent).toContain("后台会重新连接");
-    expect(dialog!.dispatch("cancel").defaultPrevented).toBe(true);
-    await flush();
-    expect(h.document.body.querySelector("dialog")).toBeNull();
-    expect(writes(h)).toEqual([]);
-    expect(secret.value).toBe("");
-    expect(h.page.node.textContent).toContain("已取消，输入的密钥已清空。");
-    expect(h.byId("integrations-qcaEndpoint").value).toBe("https://qca.test");
     h.dispose();
   });
   test("runtime settings enforce schema bounds, do not expose authenticated URL and allow explicit clearing", async () => {

@@ -2,9 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { deferred, harness, tick } from "./support/app-harness.ts";
 import { featureHarness, flush } from "./support/feature-harness.ts";
 
+const isPersonalKnowledgeRequest = (call: { path: string }) => call.path.includes("/managed/");
+
 // Regression: the personal-knowledge page mounts for platform operators too,
 // but its own liveness predicate requires a personal session, so an operator who
-// opens 个人知识库 used to strand the whole console (every later navigation
+// opens 资源 → 知识库 used to strand the whole console (every later navigation
 // silently refused). Two guards now allow that leave, and this suite pins the
 // observable outcome rather than either line: `discardDraft` returns true for a
 // page that is no longer current, and independently returns true when there is
@@ -12,7 +14,7 @@ import { featureHarness, flush } from "./support/feature-harness.ts";
 // session that can never own personal knowledge never accumulates one. Mutating
 // `discardDraft` to always refuse is what these tests catch.
 describe("leaving the personal knowledge page", () => {
-  test("an operator can leave #library and keep navigating", async () => {
+  test("an operator can leave a normalized legacy #library route and keep navigating", async () => {
     const h = await harness({
       stored: { "voxloom.console.token": "fake-operator-only" },
       transport: path => {
@@ -24,7 +26,7 @@ describe("leaving the personal knowledge page", () => {
     h.button("使用本机已保存令牌").click(); await tick();
     expect(h.root.textContent).toContain("Agents");
     h.location.hash = "#library"; await tick();
-    expect(h.location.hash).toBe("#library");
+    expect(h.location.hash).toBe("#resources/libraries");
     expect(h.root.textContent).toContain("个人知识库需要个人账号登录");
     // The denied page shows the explanation, not empty bordered work panels.
     const panels = h.root.querySelectorAll("*").filter((node: any) => String(node.className ?? "").includes("config-section"));
@@ -34,14 +36,16 @@ describe("leaving the personal knowledge page", () => {
     h.button("Agents").click(); await tick();
     expect(h.location.hash).toBe("#agents");
     expect(h.root.querySelectorAll("*").some((node: any) => node.getAttribute?.("data-feature") === "library")).toBe(false);
+    h.button("任务").click(); await tick();
+    expect(h.location.hash).toBe("#tasks/overview");
     h.button("定时任务").click(); await tick();
-    expect(h.location.hash).toBe("#routines");
-    h.button("个人知识库").click(); await tick();
-    expect(h.location.hash).toBe("#library");
-    h.button("设置").click(); await tick();
-    expect(h.location.hash).toBe("#settings");
+    expect(h.location.hash).toBe("#tasks/schedules");
+    h.button("资源").click(); await tick();
+    expect(h.location.hash).toBe("#resources/libraries");
+    h.button("模型与运行").click(); await tick();
+    expect(h.location.hash).toBe("#resources/models");
     // No personal gateway request is ever issued for an operator session.
-    expect(h.calls.some(call => call.path.includes("/managed/"))).toBe(false);
+    expect(h.calls.some(call => call.path.includes("/knowledge/manage/"))).toBe(false);
   });
 
   test("a personal session with a knowledge draft still has to choose before leaving", async () => {
@@ -53,12 +57,15 @@ describe("leaving the personal knowledge page", () => {
       return undefined;
     } });
     await h.login(); await tick();
-    h.button("个人知识库").click(); await tick();
-    expect(h.location.hash).toBe("#library");
+    h.button("资源").click(); await tick();
+    expect(h.location.hash).toBe("#resources/libraries");
+    // Positive control: the same predicate must observe real gateway reads here,
+    // so the operator-side negative assertion cannot pass through a bad prefix.
+    expect(h.calls.some(call => call.path.includes("/knowledge/manage/"))).toBe(true);
     h.input("managed-create-name", "草稿库");
     h.button("Agents").click(); await tick();
     // Dirty draft: leaving is refused until the operator chooses explicitly.
-    expect(h.location.hash).toBe("#library");
+    expect(h.location.hash).toBe("#resources/libraries");
     expect(h.root.textContent).toContain("离开个人知识库");
     h.button("放弃并离开").click(); await tick();
     expect(h.location.hash).toBe("#agents");
@@ -129,8 +136,8 @@ async function inFlightUpload(): Promise<{ h: Awaited<ReturnType<typeof harness>
   const server = uploadServer();
   const h = await harness({ transport: server.transport });
   await h.login(); await tick();
-  h.button("个人知识库").click(); await tick();
-  expect(h.location.hash).toBe("#library");
+  h.button("资源").click(); await tick();
+  expect(h.location.hash).toBe("#resources/libraries");
   h.input("managed-kb", kbId, "change"); await tick();
   h.button("创建上传暂存").click(); await tick();
   h.button("确认操作").click(); await tick();
@@ -150,7 +157,7 @@ const shellMessage = (h: Awaited<ReturnType<typeof harness>>) => {
   expect(node, "missing the shell message node").toBeTruthy();
   return node!;
 };
-/** Personal session parked on #library with a dirty create-form draft. */
+/** Personal session parked on #resources/libraries with a dirty create-form draft. */
 async function draftHarness() {
   const h = await harness({ transport: path => {
     if (path.endsWith("/knowledge/manage/capabilities")) {
@@ -160,8 +167,8 @@ async function draftHarness() {
     return undefined;
   } });
   await h.login(); await tick();
-  h.button("个人知识库").click(); await tick();
-  expect(h.location.hash).toBe("#library");
+  h.button("资源").click(); await tick();
+  expect(h.location.hash).toBe("#resources/libraries");
   h.input("managed-create-name", "草稿库");
   return h;
 }
@@ -172,15 +179,15 @@ const stageWrite: [string, string] = [MANAGED + "/uploads", "POST"];
 describe("an in-flight managed-knowledge upload owns the page", () => {
   test("Back restores the history pointer instead of leaving, then the page still works", async () => {
     const { h, server } = await inFlightUpload();
-    expect(h.history.entries.map(entry => entry.hash)).toEqual(["#agents", "#library"]);
+    expect(h.history.entries.map(entry => entry.hash)).toEqual(["#agents", "#resources/libraries"]);
     expect(h.history.index).toBe(1);
     expect(writes(h)).toEqual([stageWrite, beginWrite, chunkWrite]);
     h.history.back(); await tick();
     // traverse() must put the browser back on the source entry: an unacknowledged
     // chunk is never abandoned by a navigation, and the pointer is not stranded.
     expect(h.history.index).toBe(1);
-    expect(h.history.entries.map(entry => entry.hash)).toEqual(["#agents", "#library"]);
-    expect(h.location.hash).toBe("#library");
+    expect(h.history.entries.map(entry => entry.hash)).toEqual(["#agents", "#resources/libraries"]);
+    expect(h.location.hash).toBe("#resources/libraries");
     expect(h.root.querySelectorAll("*").some((node: any) => node.getAttribute("data-feature") === "library")).toBe(true);
     // No leave question, no abort/seal, and above all no further chunk write.
     expect(h.document.body.querySelectorAll("dialog")).toHaveLength(0);
@@ -234,9 +241,9 @@ describe("an in-flight managed-knowledge upload owns the page", () => {
     h.button("Agents").click(); await tick();
     // The refusal itself is correct: the route and pointer do not move and the
     // in-flight upload issues no extra request and no leave question.
-    expect(h.location.hash).toBe("#library");
+    expect(h.location.hash).toBe("#resources/libraries");
     expect(h.history.index).toBe(1);
-    expect(h.history.entries.map(entry => entry.hash)).toEqual(["#agents", "#library"]);
+    expect(h.history.entries.map(entry => entry.hash)).toEqual(["#agents", "#resources/libraries"]);
     expect(h.calls.length).toBe(before);
     expect(h.document.body.querySelectorAll("dialog")).toHaveLength(0);
     expect(message.hidden).toBe(false);
@@ -254,8 +261,8 @@ describe("an in-flight managed-knowledge upload owns the page", () => {
     h.history.back(); await tick();
     h.button("继续编辑").click(); await tick();
     expect(h.history.index).toBe(1);
-    expect(h.history.entries.map(entry => entry.hash)).toEqual(["#agents", "#library"]);
-    expect(h.location.hash).toBe("#library");
+    expect(h.history.entries.map(entry => entry.hash)).toEqual(["#agents", "#resources/libraries"]);
+    expect(h.location.hash).toBe("#resources/libraries");
     expect(message.hidden).toBe(false);
     expect(message.textContent).toBe("当前页面有未处理的操作或草稿，请先处理后再返回。");
     // An explanation, not a lock: the draft survives and an explicit choice leaves.
@@ -271,7 +278,7 @@ describe("an in-flight managed-knowledge upload owns the page", () => {
     const before = h.calls.length;
     h.button("Agents").click(); await tick();
     h.button("继续编辑").click(); await tick();
-    expect(h.location.hash).toBe("#library");
+    expect(h.location.hash).toBe("#resources/libraries");
     expect(h.history.index).toBe(1);
     expect(h.calls.length).toBe(before);
     expect(h.byId("managed-create-name").value).toBe("草稿库");
