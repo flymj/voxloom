@@ -1629,4 +1629,28 @@ describe("registry", () => {
       registry.unbindGroup(installation.installationId, installation.revision),
     ).toThrow(RevisionConflictError);
   });
+
+  test("deleteConnection clears connection-scoped rows and refuses while bound", () => {
+    const registry = createRegistry();
+    const { agent, connection } = createAgentAndConnection(registry);
+    const enabled = registry.setConnectionEnabled(connection.connectionId, true, connection.revision);
+    registry.discover({
+      provider: "dingtalk",
+      connectionId: connection.connectionId,
+      conversationId: "g1",
+      conversationKind: "group",
+      displayName: "G",
+      seenAt: 1,
+    });
+    registry.setChannelCursor(connection.connectionId, "scope-a", 7);
+    const installation = registry.bindGroup(connection.connectionId, "g1", agent.agentId, null);
+    expect(() => registry.deleteConnection(connection.connectionId, enabled.revision)).toThrow(/bound conversations/u);
+    registry.unbindGroup(installation.installationId, installation.revision);
+    registry.deleteConnection(connection.connectionId, enabled.revision);
+    expect(registry.getConnection(connection.connectionId)).toBeNull();
+    expect(registry.getDiscovered(connection.connectionId, "g1")).toBeNull();
+    expect(registry.getChannelCursor(connection.connectionId, "scope-a")).toBeNull();
+    expect(registry.listInstallations()).toEqual([]);
+    expect(() => registry.deleteConnection(connection.connectionId, enabled.revision)).toThrow(/not found/u);
+  });
 });

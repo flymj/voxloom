@@ -1285,3 +1285,49 @@ test("console provision create honors an explicit empty share set", async () => 
     providers: [{ providerId: "quiet", sharedModels: [] }],
   });
 });
+
+test("deletes a channel from the console with revision guard", async () => {
+  const value = fixture();
+  const console = await startAdminConsole({
+    paths: value.paths,
+    hostname: "127.0.0.1",
+    port: 0,
+    token: "test-console-token",
+  });
+  stops.push(console.stop);
+  const createdResponse = await fetch(`${console.origin}/api/admin/v1/channels`, {
+    method: "POST",
+    headers: headers(console.origin),
+    body: JSON.stringify({
+      displayName: "待删除",
+      clientId: "delete-client",
+      robotCode: "delete-robot",
+      clientSecret: "delete-secret",
+    }),
+  });
+  expect(createdResponse.status).toBe(201);
+  const created = await createdResponse.json() as { connectionId: string; revision: number };
+  const stale = await fetch(`${console.origin}/api/admin/v1/channels/${created.connectionId}`, {
+    method: "DELETE",
+    headers: headers(console.origin),
+    body: JSON.stringify({ expectedRevision: created.revision + 1 }),
+  });
+  expect(stale.status).toBe(409);
+  const deleted = await fetch(`${console.origin}/api/admin/v1/channels/${created.connectionId}`, {
+    method: "DELETE",
+    headers: headers(console.origin),
+    body: JSON.stringify({ expectedRevision: created.revision }),
+  });
+  expect(deleted.status).toBe(200);
+  expect(await deleted.json()).toEqual({ connectionId: created.connectionId, deleted: true });
+  const listed = await fetch(`${console.origin}/api/admin/v1/channels`, {
+    headers: { authorization: "Bearer test-console-token" },
+  });
+  expect(await listed.json()).toEqual([]);
+  const missing = await fetch(`${console.origin}/api/admin/v1/channels/${created.connectionId}`, {
+    method: "DELETE",
+    headers: headers(console.origin),
+    body: JSON.stringify({ expectedRevision: created.revision }),
+  });
+  expect(missing.status).toBe(404);
+});

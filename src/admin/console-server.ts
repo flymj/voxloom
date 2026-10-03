@@ -717,6 +717,12 @@ async function handleRequest(
         currentRevision: error.currentRevision,
       });
     }
+    if (error instanceof Error && error.message.includes("still has bound conversations")) {
+      return jsonResponse(409, {
+        code: "channel_bound",
+        message: "This connection still has bound conversations. Unbind them first.",
+      });
+    }
     if (
       (error instanceof Error && error.message.includes("revision conflict"))
     ) {
@@ -909,6 +915,13 @@ async function routeRequest(
     });
     body.clientSecret = "";
     return jsonResponse(200, channel);
+  }
+  if (channelMatch !== null && request.method === "DELETE") {
+    const body = revisionSchema.parse(await requestBody(request));
+    return jsonResponse(
+      200,
+      admin.deleteChannel(decodeURIComponent(channelMatch[1]!), body.expectedRevision),
+    );
   }
   const channelAction = path.match(
     /^\/api\/admin\/v1\/channels\/([^/]+)\/(enable|disable)$/u,

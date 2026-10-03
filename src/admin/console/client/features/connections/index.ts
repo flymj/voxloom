@@ -143,6 +143,27 @@ export function createConnectionsPage(ctx: FeatureContext): FeaturePage {
     try { await write("/channels/" + encodeURIComponent(item.connectionId) + (item.enabled ? "/disable" : "/enable"), { expectedRevision: item.revision }, "POST", e, value => parseConnectionMutation(value, { connectionId: item.connectionId, provider: item.provider, revision: item.revision, fields: { enabled: !item.enabled } })); close(); await load(); }
     catch { /* Safe message is set by write. */ } finally { busy = false; }
   }
+  async function remove(item: Connection) {
+    if (form && !(await beforeLeave())) return; if (!writable() || blocked || isBusy()) return;
+    const latest = rows.find(row => row.connectionId === item.connectionId); if (!latest) return; item = latest;
+    const e = epoch;
+    const bound = installations.filter(i => i.connectionId === item.connectionId && (i.state === "active" || i.state === "paused")).length;
+    if (bound > 0) { message.textContent = `${item.displayName} 仍有 ${bound} 个绑定会话；请先在会话绑定页解绑后再删除。`; return; }
+    const conversations = discovered.filter(c => c.connectionId === item.connectionId).length;
+    const answer = await ctx.dialogs.ask("删除连接", `${item.displayName} · ${item.connectionId} · 修订 ${item.revision}。删除将同时清除 ${conversations} 个已发现会话与游标，凭据一并失效，不可恢复。`, [["no", "取消"], ["yes", "确认删除"]], "no");
+    guard(e); if (answer !== "yes" || !writable() || blocked || isBusy()) return;
+    busy = true;
+    try {
+      const result = await ctx.request("/channels/" + encodeURIComponent(item.connectionId), { method: "DELETE", body: { expectedRevision: item.revision } }) as { deleted?: boolean; connectionId?: string };
+      guard(e);
+      if (result.deleted !== true || result.connectionId !== item.connectionId) { fail(); message.textContent = "删除回执不完整；请重新读取并接受最新状态。"; return; }
+      close(); await load(); message.textContent = `已删除连接 ${item.displayName}。`;
+    } catch (error) {
+      if (!current() || e !== epoch) return;
+      if (error !== null && typeof error === "object" && "status" in error && error.status === 409 && "code" in error && error.code === "channel_bound") { message.textContent = "该连接仍有绑定会话；请先在会话绑定页解绑后再删除。"; await load(); return; }
+      fail(); message.textContent = "删除未完成；未自动重发。请重新读取并接受最新状态后再操作。";
+    } finally { busy = false; }
+  }
   function renderHeadActions() {
     headActions.replaceChildren(reload, accept, control("接入连接", () => { void choose(() => configure("dingtalk")); }, true, "button primary"));
   }
@@ -151,7 +172,7 @@ export function createConnectionsPage(ctx: FeatureContext): FeaturePage {
     for (const item of rows) {
       const identity = [item.provider, item.clientId, ...(item.robotCode && item.robotCode !== item.clientId ? [item.robotCode] : [])].join(" · ");
       const row = el("article", "panel"); row.append(el("h3", "", item.displayName), note(identity), note(`修订 ${item.revision} · 凭据版本 ${item.secretGeneration} · ${item.healthStale ? "stale" : item.healthState} · ${item.enabled ? "启用" : "停用"}`), note("默认 Agent：" + (agents.find(a => a.agentId === item.defaultAgentId)?.displayName ?? "未设置")));
-      row.append(control("设置", () => { void choose(() => configure(item.provider, item)); }), control("默认 Agent", () => { void choose(() => defaultAgent(item)); }), control(item.enabled ? "停用" : "启用", () => { void toggle(item); }));
+      row.append(control("设置", () => { void choose(() => configure(item.provider, item)); }), control("默认 Agent", () => { void choose(() => defaultAgent(item)); }), control(item.enabled ? "停用" : "启用", () => { void toggle(item); }), control("删除", () => { void choose(() => remove(item)); }, true, "button danger"));
       if (item.provider === "dingtalk" || item.provider === "feishu") row.append(control("发送测试", () => { void choose(() => smoke(item)); })); list.append(row);
     }
     if (!rows.length) list.append(note("尚无连接。"));

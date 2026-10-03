@@ -471,6 +471,17 @@ export class AdminService {
     );
   }
 
+  deleteChannel(
+    connectionId: string,
+    expectedRevision: number,
+  ): { connectionId: string; deleted: true } {
+    const current = this.#registry.getConnection(connectionId) ??
+      notFound("Channel connection");
+    if (current.provider === "chat") notFound("Channel connection");
+    this.#registry.deleteConnection(connectionId, expectedRevision);
+    return { connectionId, deleted: true };
+  }
+
   #assertChannelIdentityAvailable(
     input: Pick<ChannelConnection, "provider" | "clientId" | "robotCode">,
     exceptConnectionId?: string,
