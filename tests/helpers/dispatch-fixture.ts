@@ -56,7 +56,7 @@ type FixtureIntakePreparation =
   | { status: "ready"; brief: FixtureCodingTaskBrief }
   | { status: "clarification_required"; question: string };
 
-afterEach(async () => {
+export async function disposeDispatchFixtures(): Promise<void> {
   for (const fixture of fixtures.splice(0)) {
     try {
       for (const dispose of fixture.beforeDispose) await dispose();
@@ -66,7 +66,9 @@ afterEach(async () => {
       rmSync(fixture.root, { recursive: true, force: true });
     }
   }
-});
+}
+
+afterEach(disposeDispatchFixtures);
 
 export class FakeRuntime {
   readonly calls: GenericRunInput[] = [];
