@@ -1,0 +1,646 @@
+import { afterEach, expect, spyOn, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { ACCOUNT_SCHEMA, AccountStore, type AccountSession } from "../src/accounts/store.ts";
+import { AccountHttp } from "../src/accounts/http.ts";
+import { PersonalControlError } from "../src/accounts/personal-tools/control-validation.ts";
+import { PersonalHttp } from "../src/accounts/personal-tools/http.ts";
+import type { PersonalAuthSessionView, PersonalHttpService, PersonalTaskView } from "../src/accounts/personal-tools/http-contract.ts";
+import type { PersonalAccountView, PersonalApprovalView } from "../src/accounts/personal-tools/model.ts";
+
+const origin = "https://console.example";
+const root = "/api/auth/v1/";
+const accounts = root + "personal-accounts";
+const sessions = root + "personal-auth-sessions";
+const tasks = root + "personal-tasks";
+const sessionId = "aaaaaaaa-1111-2222-3333-444444444444";
+const taskId = "bbbbbbbb-1111-2222-3333-444444444444";
+const approvalId = "cccccccc-1111-2222-3333-444444444444";
+const otherId = "dddddddd-1111-2222-3333-444444444444";
+const a1Url = "https://login.alibaba-inc.com/oauth2/auth.htm?client_id=public&state=owner-only";
+const dwsUrl = "https://login.dingtalk.com/oauth2/device/verify.htm";
+const databases: Database[] = [];
+afterEach(() => { for (const db of databases.splice(0)) db.close(); });
+
+type Call = { method: keyof PersonalHttpService; args: unknown[] };
+async function fixture() {
+  const db = new Database(":memory:"); databases.push(db);
+  db.exec("PRAGMA foreign_keys=ON"); db.exec(ACCOUNT_SCHEMA);
+  const store = new AccountStore(db);
+  const invitation = store.createInvitation({ maxUses: 2 });
+  const alice = await store.register({ username: "alice", password: "Alice-password-123", invitationCode: invitation.code });
+  const bob = await store.register({ username: "bobby", password: "Bobby-password-123", invitationCode: invitation.code });
+  const accountHttp = new AccountHttp(store, origin);
+  const account: PersonalAccountView = {
+    provider: "a1", generation: 1, state: "connected", checkedAt: 100,
+    identity: { subjectId: "subject", displayName: "Alice", organizationId: "org" },
+    capabilities: [{ id: "a1", ready: true, reason: null }, { id: "acode", ready: false, reason: "unavailable" }],
+  };
+  const authSession: PersonalAuthSessionView = {
+    sessionId, provider: "a1", status: "awaiting_user", expiresAt: 500,
+    step: { kind: "a1_callback", authorizationUrl: a1Url }, errorCode: null,
+  };
+  const approval: PersonalApprovalView = {
+    approvalId, requestId: taskId, operationId: otherId, actionId: "dws.todo.self.create", digest: "a".repeat(64),
+    provider: "dws", bindingGeneration: 1, approvalClass: "caller_exact", targetSummary: "My tasks",
+    effectSummary: "Create a task", operationRevision: 1, revision: 2, state: "pending", createdAt: 100, expiresAt: 500,
+  };
+  const task: PersonalTaskView = {
+    request: {
+      requestId: taskId, userId: alice.user.userId,
+      source: { provider: "web", connectionScope: "console", conversationId: "private", messageId: "message" },
+      agent: { ownerAccountId: bob.user.userId, agentId: "assistant", revision: 0 },
+      policy: { revision: 0, catalogRevision: 1, actionIds: ["dws.todo.self.create"] },
+      inputDigest: "b".repeat(64), accountPins: [{ provider: "dws", generation: 1, identity: account.identity }],
+      audience: "private", createdAt: 100, revision: 1, revokedAt: null,
+    },
+    status: "waiting_for_approval", approvals: [approval], input: "Owner-private input",
+  };
+  const calls: Call[] = [];
+  const recorder: { reply?: (call: Call) => unknown | Promise<unknown> } = {};
+  async function record<T>(method: keyof PersonalHttpService, args: unknown[], value: T): Promise<T> {
+    const call = { method, args }; calls.push(call);
+    return recorder.reply ? await recorder.reply(call) as T : value;
+  }
+  const service: PersonalHttpService = {
+    accounts: async (...args) => record("accounts", args, [account]),
+    authorize: async (...args) => record("authorize", args, args[1] === "a1" ? authSession : {
+      ...authSession, provider: "dws", step: { kind: "dws_device", verificationUrl: dwsUrl, verificationCompleteUrl: dwsUrl + "?user_code=TEST", userCode: "TEST" },
+    }),
+    check: async (...args) => record("check", args, { ...account, provider: args[1], capabilities: args[1] === "a1" ? account.capabilities : [{ id: "dws", ready: true, reason: null }] }),
+    revoke: async (...args) => record("revoke", args, { ...account, provider: args[1], state: "revoking", capabilities: args[1] === "a1" ? account.capabilities : [{ id: "dws", ready: false, reason: "revoking" }] }),
+    authSession: async (...args) => record("authSession", args, authSession),
+    callback: async (...args) => record("callback", args, authSession),
+    cancelAuth: async (...args) => record("cancelAuth", args, undefined),
+    createTask: async (...args) => record("createTask", args, task),
+    tasks: async (...args) => record("tasks", args, [task]),
+    task: async (...args) => record("task", args, task),
+    resumeTask: async (...args) => record("resumeTask", args, task),
+    decideApproval: async (...args) => record("decideApproval", args, task),
+    cancelTask: async (...args) => record("cancelTask", args, undefined),
+  };
+  const http = new PersonalHttp({ origin, auth: accountHttp, service });
+  return { store, alice, bob, accountHttp, account, authSession, approval, task, service, calls, recorder, http };
+}
+function request(session: AccountSession | null, path = accounts, method = "GET", body?: unknown): Request {
+  return new Request(origin + path, {
+    method, headers: { origin, "content-type": "application/json",
+      ...(session ? { cookie: `voxloom_session=${session.sessionToken}`, "x-voxloom-account-id": session.user.userId } : {}),
+    }, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+}
+function rawRequest(session: AccountSession | null, path: string, body: NonNullable<NonNullable<ConstructorParameters<typeof Request>[1]>["body"]>, method = "POST"): Request {
+  const seed = request(session, path, method);
+  return new Request(seed.url, { method, headers: seed.headers, body });
+}
+async function response(http: PersonalHttp, req: Request): Promise<Response> {
+  const result = await http.handle(req);
+  expect(result).not.toBeNull();
+  expect(result!.headers.get("cache-control")).toBe("no-store");
+  expect(result!.headers.get("x-content-type-options")).toBe("nosniff");
+  expect(result!.headers.get("referrer-policy")).toBe("no-referrer");
+  return result!;
+}
+function input(ownerAccountId: string) {
+  return { agent: { ownerAccountId, agentId: "assistant", revision: 0 }, input: "Do the private task", idempotencyKey: "browser-1" };
+}
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
+const writes: [string, string, unknown?][] = [
+  [accounts + "/a1/authorize", "POST", {}], [accounts + "/dws/check", "POST", {}], [accounts + "/a1", "DELETE"],
+  [sessions + `/${sessionId}/callback`, "POST", { callbackUrl: "http://127.0.0.1:1234/callback?state=x&code=y" }],
+  [sessions + `/${sessionId}`, "DELETE"], [tasks, "POST", input(otherId)],
+  [tasks + `/${taskId}/resume`, "POST", { expectedRevision: 1 }],
+  [tasks + `/${taskId}/approvals/${approvalId}`, "POST", { expectedRevision: 2, decision: "approve" }],
+  [tasks + `/${taskId}/cancel`, "POST", {}],
+];
+
+test("routes every typed internal operation exactly once, using only cookie identity", async () => {
+  const f = await fixture();
+  const body = input(f.bob.user.userId);
+  const cases: [string, string, unknown, keyof PersonalHttpService, unknown[], number][] = [
+    [accounts, "GET", undefined, "accounts", [], 200],
+    [accounts + "/a1/authorize", "POST", {}, "authorize", ["a1"], 201],
+    [accounts + "/dws/authorize", "POST", {}, "authorize", ["dws"], 201],
+    [accounts + "/a1/check", "POST", {}, "check", ["a1"], 200],
+    [accounts + "/dws/check", "POST", {}, "check", ["dws"], 200],
+    [accounts + "/a1", "DELETE", undefined, "revoke", ["a1"], 200],
+    [accounts + "/dws", "DELETE", undefined, "revoke", ["dws"], 200],
+    [sessions + `/${sessionId}`, "GET", undefined, "authSession", [sessionId], 200],
+    [sessions + `/${sessionId}/callback`, "POST", { callbackUrl: "callback text" }, "callback", [sessionId, "callback text"], 200],
+    [sessions + `/${sessionId}`, "DELETE", undefined, "cancelAuth", [sessionId], 204],
+    [tasks, "POST", body, "createTask", [body], 201],
+    [tasks, "GET", undefined, "tasks", [20], 200],
+    [tasks + "?limit=1", "GET", undefined, "tasks", [1], 200],
+    [tasks + "?limit=100", "GET", undefined, "tasks", [100], 200],
+    [tasks + `/${taskId}`, "GET", undefined, "task", [taskId], 200],
+    [tasks + `/${taskId}/resume`, "POST", { expectedRevision: 3 }, "resumeTask", [taskId, 3], 200],
+    [tasks + `/${taskId}/approvals/${approvalId}`, "POST", { expectedRevision: 2, decision: "approve" }, "decideApproval", [taskId, approvalId, 2, "approve"], 200],
+    [tasks + `/${taskId}/approvals/${approvalId}`, "POST", { expectedRevision: 2, decision: "reject" }, "decideApproval", [taskId, approvalId, 2, "reject"], 200],
+    [tasks + `/${taskId}/cancel`, "POST", {}, "cancelTask", [taskId], 204],
+  ];
+  for (const [path, method, data, operation, args, status] of cases) {
+    const before = f.calls.length;
+    const result = await response(f.http, request(f.alice, path, method, data));
+    expect(result.status).toBe(status);
+    expect(f.calls.slice(before)).toEqual([{ method: operation, args: [f.alice.user.userId, ...args] }]);
+    if (status === 204) expect(await result.text()).toBe("");
+  }
+});
+
+test("only the exact endpoint families are owned; unknown routes and methods are 404", async () => {
+  const f = await fixture();
+  for (const path of ["/", root + "me", root + "tokens", root + "personal", accounts + "-extra", tasks + "XYZ", "/api/auth/v2/personal-tasks"]) {
+    expect(await f.http.handle(request(f.alice, path))).toBeNull();
+  }
+  for (const [path, method] of [
+    [accounts + "/", "GET"], [accounts + "/a1/raw", "POST"], [accounts + "/unknown/authorize", "POST"],
+    [sessions, "GET"], [tasks + "/unknown/extra", "GET"], [tasks + `/${taskId}/approvals`, "POST"],
+    [accounts, "HEAD"], [accounts, "OPTIONS"], [tasks, "PUT"], [tasks + `/${taskId}`, "DELETE"],
+  ]) expect((await response(f.http, request(f.alice, path!, method!))).status).toBe(404);
+  expect(f.calls).toEqual([]);
+});
+
+test("service injection and a canonical trusted origin are mandatory", async () => {
+  const f = await fixture();
+  // @ts-expect-error A service is required even when the router is not yet mounted.
+  expect(() => new PersonalHttp({ origin, auth: f.accountHttp })).toThrow();
+  for (const bad of [origin + "/", origin + "/path", "null", "https://CONSOLE.example", "https://console.example:443", "https://user@console.example"]) {
+    expect(() => new PersonalHttp({ origin: bad, auth: f.accountHttp, service: f.service })).toThrow();
+  }
+});
+
+test("GET requires an active cookie session and rejects a mismatched supplied marker", async () => {
+  const f = await fixture();
+  for (const path of [accounts, tasks, tasks + `/${taskId}`, sessions + `/${sessionId}`]) {
+    expect((await response(f.http, request(null, path))).status).toBe(401);
+    const stale = request(f.alice, path); stale.headers.set("x-voxloom-account-id", f.bob.user.userId);
+    expect((await response(f.http, stale)).status).toBe(409);
+  }
+  expect(f.calls).toEqual([]);
+  const noMarker = request(f.alice); noMarker.headers.delete("x-voxloom-account-id"); noMarker.headers.delete("origin");
+  expect((await response(f.http, noMarker)).status).toBe(200);
+  f.calls.length = 0;
+  f.store.setUserEnabled(f.alice.user.userId, false);
+  expect((await response(f.http, request(f.alice))).status).toBe(401);
+  expect(f.calls).toEqual([]);
+});
+
+test("Authorization always rejects operator, chat, worker, malformed and dual credentials without fallback", async () => {
+  const f = await fixture();
+  const chat = f.store.issueAccessToken(f.alice.user.userId, origin).token;
+  for (const authorization of [`Bearer ${chat}`, "Bearer operator", "Bearer worker", "Bearer invalid", "Basic whatever", ""]) {
+    for (const session of [null, f.alice]) {
+      for (const [path, method, body] of [[accounts, "GET", undefined] as const, ...writes]) {
+        const req = request(session, path, method, body); req.headers.set("authorization", authorization);
+        expect((await response(f.http, req)).status).toBe(401);
+      }
+    }
+  }
+  expect(f.calls).toEqual([]);
+});
+
+test("every mutation requires an exact Origin and matching account marker", async () => {
+  const f = await fixture();
+  for (const [path, method, body] of writes) {
+    for (const bad of [null, "null", "https://evil.example", origin + "/", "https://CONSOLE.example", "https://console.example:443"]) {
+      const req = request(f.alice, path, method, body);
+      if (bad === null) req.headers.delete("origin"); else req.headers.set("origin", bad);
+      expect((await response(f.http, req)).status).toBe(403);
+    }
+    for (const marker of [null, f.bob.user.userId, ""]) {
+      const req = request(f.alice, path, method, body);
+      if (marker === null) req.headers.delete("x-voxloom-account-id"); else req.headers.set("x-voxloom-account-id", marker);
+      expect((await response(f.http, req)).status).toBe(409);
+    }
+  }
+  expect(f.calls).toEqual([]);
+});
+
+test("authentication precedes any body read, including DELETE", async () => {
+  const f = await fixture();
+  for (const [path, method] of writes) {
+    let reads = 0;
+    const body = new ReadableStream<Uint8Array>({ pull() { reads++; return new Promise<void>(() => {}); } }, { highWaterMark: 0 });
+    const req = rawRequest(null, path, body, method);
+    const result = await response(f.http, req);
+    expect(result.status).toBe(401);
+    expect(reads).toBe(0);
+    expect(req.bodyUsed).toBe(false);
+  }
+  expect(f.calls).toEqual([]);
+});
+
+test("logout and disable while a body streams prevent every service call", async () => {
+  for (const disable of [false, true]) {
+    const f = await fixture();
+    const gate = deferred();
+    const stream = new ReadableStream<Uint8Array>({ async start(controller) { await gate.promise; controller.enqueue(new TextEncoder().encode("{}")); controller.close(); } });
+    const pending = f.http.handle(rawRequest(f.alice, accounts + "/a1/authorize", stream));
+    if (disable) f.store.setUserEnabled(f.alice.user.userId, false); else f.store.logout(f.alice.sessionToken);
+    gate.resolve();
+    expect((await pending)!.status).toBe(401);
+    expect(f.calls).toEqual([]);
+  }
+});
+
+test("an account switch during streaming cannot be hidden by changing the marker too", async () => {
+  const f = await fixture();
+  let current = f.alice;
+  const http = new PersonalHttp({ origin, auth: { user: () => current.user }, service: f.service });
+  const gate = deferred();
+  const stream = new ReadableStream<Uint8Array>({ async start(c) { await gate.promise; c.enqueue(new TextEncoder().encode("{}")); c.close(); } });
+  const req = rawRequest(f.alice, tasks + `/${taskId}/cancel`, stream);
+  const pending = http.handle(req);
+  current = f.bob; req.headers.set("x-voxloom-account-id", f.bob.user.userId);
+  gate.resolve();
+  expect((await pending)!.status).toBe(409);
+  expect(f.calls).toEqual([]);
+});
+
+test("logout in the post-body microtask gap prevents dispatch, not merely response disclosure", async () => {
+  const f = await fixture(); let lookups = 0;
+  const http = new PersonalHttp({ origin, service: f.service, auth: { user(req) {
+    const user = f.accountHttp.user(req);
+    if (++lookups === 2) queueMicrotask(() => f.store.logout(f.alice.sessionToken));
+    return user;
+  } } });
+  const result = await response(http, request(f.alice, accounts + "/a1/authorize", "POST", {}));
+  expect(result.status).toBe(401);
+  expect(f.calls).toEqual([]);
+});
+
+test("DELETE rechecks the cookie after streaming an empty body", async () => {
+  const f = await fixture(); const gate = deferred();
+  const stream = new ReadableStream<Uint8Array>({ async start(c) { await gate.promise; c.close(); } });
+  const pending = f.http.handle(rawRequest(f.alice, sessions + `/${sessionId}`, stream, "DELETE"));
+  f.store.logout(f.alice.sessionToken); gate.resolve();
+  expect((await pending)!.status).toBe(401);
+  expect(f.calls).toEqual([]);
+});
+
+test("service completion after logout withholds results without retrying or rolling back effects", async () => {
+  const f = await fixture(); const started = deferred(); const complete = deferred();
+  f.recorder.reply = async () => { started.resolve(); await complete.promise; return f.authSession; };
+  const pending = f.http.handle(request(f.alice, accounts + "/a1/authorize", "POST", {}));
+  await started.promise; f.store.logout(f.alice.sessionToken); complete.resolve();
+  const result = (await pending)!;
+  expect(result.status).toBe(401);
+  expect(await result.text()).not.toContain("owner-only");
+  expect(f.calls).toEqual([{ method: "authorize", args: [f.alice.user.userId, "a1"] }]);
+});
+
+test("GET and void effects also recheck ownership after the awaited service", async () => {
+  for (const [path, method, body] of [[accounts, "GET", undefined], [tasks + `/${taskId}/cancel`, "POST", {}]] as const) {
+    const f = await fixture(); let current = f.alice;
+    const http = new PersonalHttp({ origin, auth: { user: () => current.user }, service: f.service });
+    const req = request(f.alice, path, method, body);
+    f.recorder.reply = async () => { current = f.bob; req.headers.set("x-voxloom-account-id", f.bob.user.userId); return method === "GET" ? [f.account] : undefined; };
+    expect((await response(http, req)).status).toBe(409);
+    expect(f.calls).toHaveLength(1);
+  }
+});
+
+test("strict browser intake rejects policy, authority, runtime and extra nested fields", async () => {
+  const f = await fixture(); const valid = input(f.alice.user.userId);
+  const forbidden = ["policy", "caller", "userId", "bindingGeneration", "actionId", "runtime", "confirmed", "source", "runtimeAssignment", "arguments", "claimHandle"];
+  for (const key of forbidden) expect((await response(f.http, request(f.alice, tasks, "POST", { ...valid, [key]: "forged" }))).status).toBe(400);
+  for (const key of ["policy", "confirmed", "executable", "argv", "env"]) {
+    expect((await response(f.http, request(f.alice, tasks, "POST", { ...valid, agent: { ...valid.agent, [key]: true } }))).status).toBe(400);
+  }
+  expect(f.calls).toEqual([]);
+});
+
+test("intake identifiers, revisions and UTF-8 input are bounded and well formed", async () => {
+  const f = await fixture(); const valid = input(f.alice.user.userId);
+  const invalid = [
+    ...["", " \t\r\n", "\ud800", "x\0", "x\u000b", "x\u007f", "界".repeat(21_846), "x".repeat(65_537)].map(value => ({ ...valid, input: value })),
+    ...["", "x".repeat(257), "bad\n", "\ud800"].map(value => ({ ...valid, idempotencyKey: value })),
+    ...[-1, 0.5, Number.MAX_SAFE_INTEGER + 1, "1"].map(value => ({ ...valid, agent: { ...valid.agent, revision: value } })),
+    ...["", "x".repeat(257), "bad\0", "\ud800"].map(value => ({ ...valid, agent: { ...valid.agent, agentId: value } })),
+    ...[otherId.toUpperCase(), "not-a-uuid"].map(value => ({ ...valid, agent: { ...valid.agent, ownerAccountId: value } })),
+    {}, null, [],
+  ];
+  for (const body of invalid) expect((await response(f.http, request(f.alice, tasks, "POST", body))).status).toBe(400);
+  expect(f.calls).toEqual([]);
+  const atLimit = { ...valid, input: "界".repeat(21_845) + "x", idempotencyKey: "k".repeat(256), agent: { ...valid.agent, agentId: "a".repeat(256) } };
+  expect((await response(f.http, request(f.alice, tasks, "POST", atLimit))).status).toBe(201);
+  const escaped = JSON.stringify({ ...valid, input: "x".repeat(65_536) }).replaceAll("x", "\\u0078");
+  expect((await response(f.http, rawRequest(f.alice, tasks, escaped))).status).toBe(201);
+});
+
+test("only exact CAS and decision fields are accepted; empty actions require an empty object", async () => {
+  const f = await fixture();
+  for (const expectedRevision of [0, -1, 0.1, Number.MAX_SAFE_INTEGER + 1, "1", null]) {
+    expect((await response(f.http, request(f.alice, tasks + `/${taskId}/resume`, "POST", { expectedRevision }))).status).toBe(400);
+    expect((await response(f.http, request(f.alice, tasks + `/${taskId}/approvals/${approvalId}`, "POST", { expectedRevision, decision: "approve" }))).status).toBe(400);
+  }
+  for (const body of [{ expectedRevision: 1, decision: "yes" }, { expectedRevision: 1, decision: "approve", arguments: {} }, { decision: "approve" }, { expectedRevision: 1 }]) {
+    expect((await response(f.http, request(f.alice, tasks + `/${taskId}/approvals/${approvalId}`, "POST", body))).status).toBe(400);
+  }
+  expect((await response(f.http, request(f.alice, tasks + `/${taskId}/resume`, "POST", { expectedRevision: 1, confirmed: true }))).status).toBe(400);
+  for (const path of [accounts + "/a1/authorize", accounts + "/dws/check", tasks + `/${taskId}/cancel`]) {
+    for (const body of [null, [], "", { confirmed: true }]) expect((await response(f.http, request(f.alice, path, "POST", body))).status).toBe(400);
+  }
+  expect(f.calls).toEqual([]);
+});
+
+test("DELETE rejects any nonempty body, including whitespace, without invoking service", async () => {
+  const f = await fixture();
+  for (const path of [accounts + "/a1", sessions + `/${sessionId}`]) {
+    for (const body of ["{}", " ", "x".repeat(200_000)]) {
+      expect((await response(f.http, rawRequest(f.alice, path, body, "DELETE"))).status).toBe(400);
+    }
+    const declared = request(f.alice, path, "DELETE"); declared.headers.set("content-length", "1");
+    expect((await response(f.http, declared)).status).toBe(400);
+  }
+  expect(f.calls).toEqual([]);
+  expect((await response(f.http, rawRequest(f.alice, sessions + `/${sessionId}`, "", "DELETE"))).status).toBe(204);
+});
+
+test("JSON bodies reject wrong content types, malformed encoding, missing data and bounded streams", async () => {
+  const f = await fixture(); const path = accounts + "/a1/authorize";
+  const wrongType = request(f.alice, path, "POST", {}); wrongType.headers.set("content-type", "text/plain");
+  expect((await response(f.http, wrongType)).status).toBe(415);
+  expect((await response(f.http, request(f.alice, path, "POST"))).status).toBe(400);
+  for (const body of ["{", "{} {}", new Uint8Array([0xff])]) expect((await response(f.http, rawRequest(f.alice, path, body))).status).toBe(400);
+  for (const target of [path, tasks, sessions + `/${sessionId}/callback`]) {
+    const declared = request(f.alice, target, "POST", {}); declared.headers.set("content-length", "999999999");
+    expect((await response(f.http, declared)).status).toBe(413);
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({ pull(c) { c.enqueue(new Uint8Array(4096)); }, cancel() { cancelled = true; } });
+    expect((await response(f.http, rawRequest(f.alice, target, stream))).status).toBe(413);
+    expect(cancelled).toBe(true);
+  }
+  expect(f.calls).toEqual([]);
+});
+
+test("callback text is forwarded once without fetching, parsing provider envelopes or reflecting secrets", async () => {
+  const f = await fixture();
+  const noNetwork = () => { throw new Error("HTTP must never fetch callbacks"); };
+  const fetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(noNetwork, { preconnect: noNetwork }));
+  try {
+    for (const callbackUrl of ["http://169.254.169.254/latest/meta-data?code=private", "file:///private/credentials", "http://127.0.0.1:1/callback?state=private&code=private", "x".repeat(8192)]) {
+      const before = f.calls.length;
+      const result = await response(f.http, request(f.alice, sessions + `/${sessionId}/callback`, "POST", { callbackUrl }));
+      expect(result.status).toBe(200);
+      expect(f.calls.slice(before)).toEqual([{ method: "callback", args: [f.alice.user.userId, sessionId, callbackUrl] }]);
+      expect(await result.text()).not.toContain(callbackUrl);
+    }
+    expect(fetch).not.toHaveBeenCalled();
+  } finally { fetch.mockRestore(); }
+});
+
+test("callback bodies reject extras, nonstrings, NUL and excess length", async () => {
+  const f = await fixture();
+  for (const body of [{}, { callbackUrl: 1 }, { callbackUrl: "x\0y" }, { callbackUrl: "x".repeat(8193) }, { callbackUrl: "x", state: "forged" }, { callbackUrl: "x", code: "forged" }]) {
+    expect((await response(f.http, request(f.alice, sessions + `/${sessionId}/callback`, "POST", body))).status).toBe(400);
+  }
+  expect(f.calls).toEqual([]);
+});
+
+test("queries are rejected except for one canonical task-list limit", async () => {
+  const f = await fixture();
+  for (const [path, method, body] of [[accounts, "GET", undefined] as const, [sessions + `/${sessionId}`, "GET", undefined] as const, [tasks + `/${taskId}`, "GET", undefined] as const, ...writes]) {
+    expect((await response(f.http, request(f.alice, path + "?code=secret", method, body))).status).toBe(400);
+  }
+  for (const query of ["?", "?limit=0", "?limit=101", "?limit=-1", "?limit=1.1", "?limit=01", "?limit=", "?limit=1&limit=2", "?limit=1&code=secret", "?offset=1", "?%6cimit=1", "?limit=%31"]) {
+    const result = await response(f.http, request(f.alice, tasks + query));
+    expect(result.status).toBe(400);
+    expect(await result.text()).not.toContain("secret");
+  }
+  expect(f.calls).toEqual([]);
+});
+
+test("malformed or nonlowercase IDs yield generic 400 without identifier reflection", async () => {
+  const f = await fixture();
+  for (const id of ["secret-invalid-id", otherId.toUpperCase(), "%ZZ", "%2f", "%61" + otherId.slice(1)]) {
+    for (const [path, method, body] of [
+      [sessions + `/${id}`, "GET", undefined], [sessions + `/${id}/callback`, "POST", { callbackUrl: "x" }],
+      [tasks + `/${id}`, "GET", undefined], [tasks + `/${id}/resume`, "POST", { expectedRevision: 1 }],
+      [tasks + `/${taskId}/approvals/${id}`, "POST", { expectedRevision: 1, decision: "approve" }],
+    ] as const) {
+      const result = await response(f.http, request(f.alice, path, method, body));
+      expect(result.status).toBe(400);
+      expect(await result.text()).not.toContain(id);
+    }
+  }
+  expect(f.calls).toEqual([]);
+});
+
+test("service errors use only approved static codes, never exception details or status", async () => {
+  const f = await fixture();
+  for (const [code, status] of [["NOT_FOUND", 404], ["INVALID_INPUT", 400], ["CONFLICT", 409], ["UNAVAILABLE", 503]] as const) {
+    const error = new PersonalControlError(code);
+    error.message = "private-token /private/path";
+    Object.assign(error, { status: 200, cause: "callback-code" });
+    f.recorder.reply = () => { throw error; };
+    const result = await response(f.http, request(f.alice, tasks + `/${otherId}`));
+    expect(result.status).toBe(status);
+    expect(await result.json()).toEqual({ code, message: new PersonalControlError(code).message });
+  }
+  for (const error of [new Error("private-token /private/path"), { status: 404, code: "NOT_FOUND", message: "raw stdout" }]) {
+    f.recorder.reply = () => { throw error; };
+    const result = await response(f.http, request(f.alice));
+    expect(result.status).toBe(503);
+    expect(await result.text()).not.toMatch(/private-token|private\/path|raw stdout/);
+  }
+  expect(f.calls).toHaveLength(6);
+});
+
+test.each(["changing", "constant", "throwing"] as const)("hostile error classification never invokes a %s code accessor", async kind => {
+  const f = await fixture(); let reads = 0; let coercions = 0;
+  const secretCode = { secret: "SECRET-MUST-NOT-LEAK", [Symbol.toPrimitive]() { coercions++; return "NOT_FOUND"; } };
+  const error = new PersonalControlError("NOT_FOUND");
+  Object.defineProperty(error, "code", { get() {
+    reads++;
+    if (kind === "throwing") throw new Error("SECRET-MUST-NOT-LEAK");
+    return kind === "changing" && reads > 1 ? secretCode : "NOT_FOUND";
+  } });
+  f.recorder.reply = () => { throw error; };
+  const result = await response(f.http, request(f.alice)).catch(() => null);
+  expect(result?.status).toBe(503);
+  expect(await result!.json()).toEqual({ code: "unavailable", message: "Personal control operation unavailable." });
+  expect(reads).toBe(0);
+  expect(coercions).toBe(0);
+  expect(f.calls).toHaveLength(1);
+});
+
+test.each(["proxy", "revoked", "prototype"] as const)("hostile error classification handles a thrown %s without prototype hooks", async kind => {
+  const f = await fixture(); let hooks = 0;
+  const proxy = Proxy.revocable(new PersonalControlError("NOT_FOUND"), {
+    getPrototypeOf() { hooks++; throw new Error("SECRET-MUST-NOT-LEAK"); },
+    getOwnPropertyDescriptor() { hooks++; throw new Error("SECRET-MUST-NOT-LEAK"); },
+    get() { hooks++; throw new Error("SECRET-MUST-NOT-LEAK"); },
+  });
+  const error = kind === "prototype" ? Object.create(proxy.proxy) : proxy.proxy;
+  if (kind === "revoked") proxy.revoke();
+  f.recorder.reply = () => { throw error; };
+  const result = await response(f.http, request(f.alice)).catch(() => null);
+  expect(result?.status).toBe(503);
+  expect(await result!.json()).toEqual({ code: "unavailable", message: "Personal control operation unavailable." });
+  expect(hooks).toBe(0);
+  expect(f.calls).toHaveLength(1);
+});
+
+test("hostile error classification never coerces invalid own data codes", async () => {
+  const f = await fixture(); let hooks = 0;
+  const coercible = { secret: "SECRET-MUST-NOT-LEAK", [Symbol.toPrimitive]() { hooks++; return "NOT_FOUND"; } };
+  for (const code of [coercible, "__proto__", "constructor", "SECRET-MUST-NOT-LEAK", undefined, null, 404]) {
+    const error = new PersonalControlError("NOT_FOUND");
+    Object.defineProperty(error, "code", { value: code });
+    f.recorder.reply = () => { throw error; };
+    const result = await response(f.http, request(f.alice)).catch(() => null);
+    expect(result?.status).toBe(503);
+    expect(await result!.json()).toEqual({ code: "unavailable", message: "Personal control operation unavailable." });
+  }
+  expect(hooks).toBe(0);
+  expect(f.calls).toHaveLength(7);
+});
+
+test.each([false, true])("hostile error classification contains an output getter throwing a proxy (revoked=%s)", async revoked => {
+  const f = await fixture(); let getters = 0; let hooks = 0;
+  const proxy = Proxy.revocable({}, { getPrototypeOf() { hooks++; throw new Error("SECRET-MUST-NOT-LEAK"); } });
+  if (revoked) proxy.revoke();
+  const identity = Object.defineProperty({ ...f.account.identity }, "displayName", { get() { getters++; throw proxy.proxy; } });
+  f.recorder.reply = () => [{ ...f.account, identity }];
+  const result = await response(f.http, request(f.alice)).catch(() => null);
+  expect(result?.status).toBe(503);
+  expect(await result!.json()).toEqual({ code: "unavailable", message: "Personal control operation unavailable." });
+  expect(getters).toBe(1);
+  expect(hooks).toBe(0);
+  expect(f.calls).toHaveLength(1);
+});
+
+test("hostile error classification preserves genuine approved data codes without reading diagnostics", async () => {
+  const f = await fixture(); let hooks = 0;
+  for (const [code, status] of [["NOT_FOUND", 404], ["INVALID_INPUT", 400], ["CONFLICT", 409], ["UNAVAILABLE", 503]] as const) {
+    const error = new PersonalControlError(code);
+    const message = error.message;
+    for (const key of ["message", "status", "cause", "name", "stack"]) {
+      Object.defineProperty(error, key, { get() { hooks++; throw new Error("SECRET-MUST-NOT-LEAK"); } });
+    }
+    f.recorder.reply = () => { throw error; };
+    const result = await response(f.http, request(f.alice)).catch(() => null);
+    expect(result?.status).toBe(status);
+    expect(await result!.json()).toEqual({ code, message });
+  }
+  expect(hooks).toBe(0);
+  expect(f.calls).toHaveLength(4);
+});
+
+test("hostile body errors also avoid error prototype hooks before returning static invalid_request", async () => {
+  const f = await fixture(); let hooks = 0;
+  const error = new Proxy({}, { getPrototypeOf() { hooks++; throw new Error("SECRET-MUST-NOT-LEAK"); } });
+  const body = new ReadableStream<Uint8Array>({ start(controller) { controller.error(error); } });
+  const result = await response(f.http, rawRequest(f.alice, accounts + "/a1/authorize", body)).catch(() => null);
+  expect(result?.status).toBe(400);
+  expect(await result!.json()).toEqual({ code: "invalid_request", message: "One or more fields are invalid." });
+  expect(hooks).toBe(0);
+  expect(f.calls).toEqual([]);
+});
+
+test("foreign identifiers are scoped to the cookie user and normalized by service NOT_FOUND", async () => {
+  const f = await fixture();
+  f.recorder.reply = () => { throw new PersonalControlError("NOT_FOUND"); };
+  for (const [path, method, body] of [[sessions + `/${otherId}`, "GET", undefined], [tasks + `/${otherId}`, "GET", undefined], [tasks + `/${taskId}/approvals/${otherId}`, "POST", { expectedRevision: 1, decision: "approve" }]] as const) {
+    const result = await response(f.http, request(f.bob, path, method, body));
+    expect(result.status).toBe(404);
+    expect(await result.text()).not.toContain(otherId);
+    expect(f.calls.at(-1)!.args[0]).toBe(f.bob.user.userId);
+  }
+  expect(f.calls).toHaveLength(3);
+});
+
+test("all nested credential and execution extras from wider service returns fail closed", async () => {
+  const f = await fixture();
+  const secret = "SECRET-MUST-NOT-LEAK";
+  const capabilityExtra = [{ ...f.account,
+    capabilities: f.account.capabilities.map((capability, index) => index === 0 ? { ...capability, accessToken: secret } : capability),
+  }];
+  // Removing only the credential must restore a valid DTO. Otherwise a malformed
+  // capability list could mask a missing strict nested-field check.
+  const capabilityBaseline = structuredClone(capabilityExtra);
+  Reflect.deleteProperty(capabilityBaseline[0]!.capabilities[0]!, "accessToken");
+  f.recorder.reply = () => capabilityBaseline;
+  const baseline = await response(f.http, request(f.alice));
+  expect(baseline.status).toBe(200);
+  expect(await baseline.json()).toEqual([f.account]);
+  const bad: [string, unknown][] = [
+    [accounts, [{ ...f.account, token: secret }]],
+    [accounts, [{ ...f.account, identity: { ...f.account.identity, credentialPath: secret } }]],
+    [accounts, capabilityExtra],
+    [sessions + `/${sessionId}`, { ...f.authSession, state: secret }],
+    [sessions + `/${sessionId}`, { ...f.authSession, step: { ...f.authSession.step, pkceVerifier: secret } }],
+    [sessions + `/${sessionId}`, { ...f.authSession, redirectUri: secret }],
+    [tasks + `/${taskId}`, { ...f.task, result: { stdout: secret } }],
+    [tasks + `/${taskId}`, { ...f.task, request: { ...f.task.request, runtimeAssignment: { runtimeRunId: secret } } }],
+    [tasks + `/${taskId}`, { ...f.task, request: { ...f.task.request, source: { ...f.task.request.source, caller: secret } } }],
+    [tasks + `/${taskId}`, { ...f.task, request: { ...f.task.request, agent: { ...f.task.request.agent, env: secret } } }],
+    [tasks + `/${taskId}`, { ...f.task, request: { ...f.task.request, policy: { ...f.task.request.policy, executable: secret } } }],
+    [tasks + `/${taskId}`, { ...f.task, request: { ...f.task.request, accountPins: [{ ...f.task.request.accountPins[0], claimHandle: secret }] } }],
+    [tasks + `/${taskId}`, { ...f.task, approvals: [{ ...f.approval, arguments: secret }] }],
+    [tasks, [{ ...f.task, argv: [secret] }]],
+  ];
+  for (const [path, value] of bad) {
+    f.recorder.reply = () => value;
+    const result = await response(f.http, request(f.alice, path));
+    expect(result.status).toBe(503);
+    expect(await result.text()).not.toContain(secret);
+  }
+});
+
+test("public response fields are bounded and never disclose another owner's task", async () => {
+  const f = await fixture();
+  for (const value of [
+    [{ ...f.account, identity: { ...f.account.identity, displayName: "x".repeat(257) } }],
+    [{ ...f.account, identity: { ...f.account.identity, subjectId: "bad\0" } }],
+    [{ ...f.account, checkedAt: Infinity }], Array(3).fill(f.account),
+  ]) {
+    f.recorder.reply = () => value;
+    expect((await response(f.http, request(f.alice))).status).toBe(503);
+  }
+  for (const value of [
+    { ...f.task, status: "invented" }, { ...f.task, input: "x".repeat(65_537) },
+    { ...f.task, request: { ...f.task.request, userId: f.bob.user.userId } },
+    { ...f.task, approvals: [{ ...f.approval, requestId: otherId }] },
+  ]) {
+    f.recorder.reply = () => value;
+    expect((await response(f.http, request(f.alice, tasks + `/${taskId}`))).status).toBe(503);
+  }
+  f.recorder.reply = () => [f.task, f.task];
+  expect((await response(f.http, request(f.alice, tasks + "?limit=1"))).status).toBe(503);
+});
+
+test("auth prompts retain raw official URLs only, without requiring a private challenge", async () => {
+  const f = await fixture();
+  for (const authorizationUrl of [a1Url, a1Url.replace(".com/", ".com:443/")]) {
+    const dto = { ...f.authSession, step: { kind: "a1_callback", authorizationUrl } };
+    f.recorder.reply = () => dto;
+    const result = await response(f.http, request(f.alice, sessions + `/${sessionId}`));
+    expect(result.status).toBe(200);
+    expect(await result.json()).toEqual(dto);
+  }
+  for (const authorizationUrl of ["javascript:alert(1)", "https://login.alibaba-inc.com.evil.example/oauth2/auth.htm", "https://user@login.alibaba-inc.com/oauth2/auth.htm", "https://login.alibaba-inc.com:444/oauth2/auth.htm", "https://login.alibaba-inc.com/other", "https://login.alibaba-inc.com/a/../oauth2/auth.htm", a1Url + "#fragment", a1Url + "%ZZ", a1Url + "\n", a1Url + "\\", a1Url + "x".repeat(8192)]) {
+    f.recorder.reply = () => ({ ...f.authSession, step: { kind: "a1_callback", authorizationUrl } });
+    const result = await response(f.http, request(f.alice, sessions + `/${sessionId}`));
+    expect(result.status).toBe(503);
+  }
+  for (const key of ["verificationUrl", "verificationCompleteUrl"]) {
+    f.recorder.reply = () => ({ ...f.authSession, provider: "dws", step: { kind: "dws_device", verificationUrl: dwsUrl, verificationCompleteUrl: dwsUrl + "?user_code=TEST", userCode: "TEST", [key]: "https://evil.example/" } });
+    expect((await response(f.http, request(f.alice, sessions + `/${sessionId}`))).status).toBe(503);
+  }
+});
+
+test("task status is service-sourced and owner-private input is explicit; result is absent", async () => {
+  const f = await fixture();
+  for (const status of ["waiting_for_account", "waiting_for_approval", "queued", "running", "completed", "failed", "cancelled", "unknown", "unavailable"] as const) {
+    const dto = { ...f.task, status };
+    f.recorder.reply = () => dto;
+    const result = await response(f.http, request(f.alice, tasks + `/${taskId}`));
+    expect(result.status).toBe(200);
+    expect(await result.json()).toEqual(dto);
+  }
+});
