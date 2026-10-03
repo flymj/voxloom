@@ -1,0 +1,253 @@
+import { isProxy } from "node:util/types";
+import { z } from "zod";
+import { AccountHttpError, readAccountJson } from "../http.ts";
+import { PersonalControlError } from "./control-validation.ts";
+import {
+  personalAccountsSchema, personalAccountSchema, personalAuthSessionSchema, personalCallbackSchema,
+  personalDecisionSchema, personalEmptySchema, personalResumeSchema, personalTaskCreateSchema,
+  personalTaskSchema, personalUuidSchema, type PersonalHttpAuth, type PersonalHttpService,
+} from "./http-contract.ts";
+import type { PersonalProvider } from "./model.ts";
+
+const ACCOUNTS = "/api/auth/v1/personal-accounts";
+const SESSIONS = "/api/auth/v1/personal-auth-sessions";
+const TASKS = "/api/auth/v1/personal-tasks";
+const HEADERS = { "cache-control": "no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" };
+const FAILURES = {
+  unauthorized: [401, "Sign in to continue."],
+  account_changed: [409, "The active account changed. Reload before continuing."],
+  origin_rejected: [403, "Request origin was rejected."],
+  not_found: [404, "Not found."],
+  invalid_request: [400, "One or more fields are invalid."],
+  json_required: [415, "JSON content type is required."],
+  body_too_large: [413, "Request body is too large."],
+  unavailable: [503, "Personal control operation unavailable."],
+  INVALID_INPUT: [400, "Invalid personal control input."],
+  NOT_FOUND: [404, "Personal control resource not found."],
+  CONFLICT: [409, "Personal control operation conflicts with current state."],
+  UNAVAILABLE: [503, "Personal control operation unavailable."],
+} as const;
+type FailureCode = keyof typeof FAILURES;
+const httpFailureCodes = new WeakMap<object, FailureCode>();
+class HttpFailure extends Error {
+  constructor(code: FailureCode) {
+    super("Personal HTTP request rejected.");
+    httpFailureCodes.set(this, code);
+  }
+}
+function fail(code: FailureCode): never { throw new HttpFailure(code); }
+function ownErrorCode(error: unknown, prototype: object): unknown {
+  try {
+    // Only ordinary, direct instances qualify. Unlike instanceof, this does not walk
+    // potentially hostile prototype chains; revoked proxies are rejected without traps.
+    if (typeof error !== "object" || error === null || isProxy(error) || Object.getPrototypeOf(error) !== prototype) return undefined;
+    const descriptor = Object.getOwnPropertyDescriptor(error, "code");
+    return descriptor && Object.hasOwn(descriptor, "value") ? descriptor.value : undefined;
+  } catch { return undefined; }
+}
+function failure(error: unknown): Response {
+  let code: FailureCode = "unavailable";
+  try {
+    // Internal errors are branded out of band: no public property/prototype can forge a code.
+    const internal = typeof error === "object" && error !== null ? httpFailureCodes.get(error) : undefined;
+    if (internal !== undefined) code = internal;
+    else {
+      // Snapshot an own DATA property once, then assign only allowlisted constants.
+      // Never evaluate accessors, coerce values, or read status/message/cause/diagnostics.
+      switch (ownErrorCode(error, PersonalControlError.prototype)) {
+        case "INVALID_INPUT": code = "INVALID_INPUT"; break;
+        case "NOT_FOUND": code = "NOT_FOUND"; break;
+        case "CONFLICT": code = "CONFLICT"; break;
+        case "UNAVAILABLE": code = "UNAVAILABLE"; break;
+      }
+    }
+  } catch { code = "unavailable"; }
+  const [status, message] = FAILURES[code];
+  return Response.json({ code, message }, { status, headers: HEADERS });
+}
+function input<T>(schema: z.ZodType<T>, value: unknown): T {
+  const parsed = schema.safeParse(value);
+  if (!parsed.success) fail("invalid_request");
+  return parsed.data;
+}
+
+type Route =
+  | { kind: "accounts" | "tasks" | "createTask" }
+  | { kind: "authorize" | "check" | "revoke"; provider: PersonalProvider }
+  | { kind: "authSession" | "callback" | "cancelAuth" | "task" | "resumeTask" | "cancelTask"; id: string }
+  | { kind: "decideApproval"; id: string; approvalId: string };
+
+/** Unknown routes/methods are 404; supported routes with noncanonical UUIDs are generic 400. */
+function route(path: string, method: string): Route {
+  if (path === ACCOUNTS && method === "GET") return { kind: "accounts" };
+  if (path === TASKS && method === "GET") return { kind: "tasks" };
+  if (path === TASKS && method === "POST") return { kind: "createTask" };
+  const account = /^\/api\/auth\/v1\/personal-accounts\/([^/]+)(?:\/(authorize|check))?$/.exec(path);
+  if (account && (account[1] === "a1" || account[1] === "dws")) {
+    if (method === "DELETE" && account[2] === undefined) return { kind: "revoke", provider: account[1] };
+    if (method === "POST" && (account[2] === "authorize" || account[2] === "check")) return { kind: account[2], provider: account[1] };
+  }
+  const session = /^\/api\/auth\/v1\/personal-auth-sessions\/([^/]+)(\/callback)?$/.exec(path);
+  if (session) {
+    const kind = session[2] === undefined ? (method === "GET" ? "authSession" : method === "DELETE" ? "cancelAuth" : null)
+      : method === "POST" ? "callback" : null;
+    if (kind) return { kind, id: input(personalUuidSchema, session[1]) };
+  }
+  const task = /^\/api\/auth\/v1\/personal-tasks\/([^/]+)(?:\/(resume|cancel|approvals\/([^/]+)))?$/.exec(path);
+  if (task) {
+    if (task[2] === undefined && method === "GET") return { kind: "task", id: input(personalUuidSchema, task[1]) };
+    if (method === "POST" && task[2] !== undefined) {
+      const id = input(personalUuidSchema, task[1]);
+      if (task[2] === "resume") return { kind: "resumeTask", id };
+      if (task[2] === "cancel") return { kind: "cancelTask", id };
+      return { kind: "decideApproval", id, approvalId: input(personalUuidSchema, task[3]) };
+    }
+  }
+  return fail("not_found");
+}
+
+function listLimit(url: URL, selected: Route): number {
+  if (url.hash) fail("invalid_request");
+  // URL.search is empty for a bare '?'; that is still an unapproved query.
+  if (!url.href.includes("?")) return 20;
+  if (selected.kind !== "tasks") fail("invalid_request");
+  const match = /^\?limit=([1-9][0-9]?|100)$/.exec(url.search);
+  if (!match) fail("invalid_request");
+  return Number(match[1]);
+}
+
+async function emptyBody(request: Request): Promise<void> {
+  if (Number(request.headers.get("content-length") ?? "0") > 0) fail("invalid_request");
+  if (request.body === null) return;
+  const reader = request.body.getReader();
+  try {
+    while (true) {
+      const chunk = await reader.read();
+      if (chunk.done) return;
+      if (chunk.value.byteLength > 0) {
+        await reader.cancel();
+        fail("invalid_request");
+      }
+    }
+  } finally { reader.releaseLock(); }
+}
+
+/**
+ * UNMOUNTED parent-only controller. Later parent wiring must run this before AccountHttp's
+ * catch-all /api/auth/v1 handler and before tenant proxying; never instantiate in workerRegistry.
+ * Only a cookie session port and an explicit internal service are accepted. No provider I/O here.
+ */
+export class PersonalHttp {
+  private readonly origin: string;
+  private readonly auth: PersonalHttpAuth;
+  private readonly service: PersonalHttpService;
+
+  constructor(options: { origin: string; auth: PersonalHttpAuth; service: PersonalHttpService }) {
+    let canonical = false;
+    try {
+      const url = new URL(options.origin);
+      canonical = ["http:", "https:"].includes(url.protocol) && url.origin === options.origin;
+    } catch {}
+    if (!canonical || !options.auth || !options.service) throw new TypeError("Personal HTTP requires a canonical origin, session port and service.");
+    this.origin = options.origin;
+    this.auth = options.auth;
+    this.service = options.service;
+  }
+
+  #user(request: Request, previous?: string): string {
+    // Even an empty/malformed Authorization header forbids cookie fallback.
+    if (request.headers.has("authorization")) fail("unauthorized");
+    const user = this.auth.user(request);
+    if (user === null) fail("unauthorized");
+    if (previous !== undefined && user.userId !== previous) fail("account_changed");
+    const marker = request.headers.get("x-voxloom-account-id");
+    if ((request.method !== "GET" || marker !== null) && marker !== user.userId) fail("account_changed");
+    if (request.method !== "GET" && request.headers.get("origin") !== this.origin) fail("origin_rejected");
+    return user.userId;
+  }
+
+  async #body(request: Request, selected: Route, userId: string): Promise<unknown> {
+    try {
+      if (request.method === "DELETE") return await emptyBody(request);
+      // JSON escaping may expand a valid 64 KiB input (or 8192-unit callback) sixfold.
+      const maximum = selected.kind === "createTask" ? 6 * 65_536 + 8192
+        : selected.kind === "callback" ? 6 * 8192 + 1024 : 8192;
+      return await readAccountJson(request, maximum);
+    } catch (error) {
+      switch (ownErrorCode(error, AccountHttpError.prototype)) {
+        case "json_required": fail("json_required");
+        case "body_too_large": fail("body_too_large");
+      }
+      fail("invalid_request");
+    } finally {
+      // Runs even for an empty DELETE or a malformed body, before input validation/effects.
+      this.#user(request, userId);
+    }
+  }
+
+  async #reply<T>(request: Request, userId: string, effect: () => Promise<T>, schema: z.ZodType<T>, status = 200): Promise<Response> {
+    // Awaiting #body adds a microtask boundary after its own recheck. Close that gap
+    // immediately before dispatch; there must be no await between this check and the call.
+    this.#user(request, userId);
+    let value: T;
+    try { value = await effect(); }
+    finally {
+      // A completed effect is NOT retried or rolled back when the session goes stale.
+      // Also recheck read results and failures before disclosing anything to the browser.
+      this.#user(request, userId);
+    }
+    const parsed = schema.safeParse(value);
+    if (!parsed.success) fail("unavailable");
+    return status === 204 ? new Response(null, { status, headers: HEADERS })
+      : Response.json(parsed.data, { status, headers: HEADERS });
+  }
+
+  async handle(request: Request): Promise<Response | null> {
+    const url = new URL(request.url);
+    if (![ACCOUNTS, SESSIONS, TASKS].some(prefix => url.pathname === prefix || url.pathname.startsWith(prefix + "/"))) return null;
+    try {
+      const selected = route(url.pathname, request.method);
+      const userId = this.#user(request); // Authenticate before acquiring/reading any body stream.
+      const limit = listLimit(url, selected);
+      const body = request.method === "GET" ? undefined : await this.#body(request, selected, userId);
+      const taskSchema = personalTaskSchema.refine(value => value.request.userId === userId
+        && (!("id" in selected) || value.request.requestId === selected.id));
+      const sessionSchema = personalAuthSessionSchema.refine(value => !("id" in selected) || value.sessionId === selected.id);
+      const reply = <T>(effect: () => Promise<T>, schema: z.ZodType<T>, status = 200) => this.#reply(request, userId, effect, schema, status);
+      switch (selected.kind) {
+        case "accounts": return await reply(() => this.service.accounts(userId), personalAccountsSchema);
+        case "authorize":
+          input(personalEmptySchema, body);
+          return await reply(() => this.service.authorize(userId, selected.provider), sessionSchema.refine(value => value.provider === selected.provider), 201);
+        case "check":
+          input(personalEmptySchema, body);
+          return await reply(() => this.service.check(userId, selected.provider), personalAccountSchema.refine(value => value.provider === selected.provider));
+        case "revoke": return await reply(() => this.service.revoke(userId, selected.provider), personalAccountSchema.refine(value => value.provider === selected.provider));
+        case "authSession": return await reply(() => this.service.authSession(userId, selected.id), sessionSchema);
+        case "callback": {
+          const data = input(personalCallbackSchema, body);
+          // This string is never logged, fetched or treated as proof of auth by HTTP.
+          return await reply(() => this.service.callback(userId, selected.id, data.callbackUrl), sessionSchema);
+        }
+        case "cancelAuth": return await reply(() => this.service.cancelAuth(userId, selected.id), z.void(), 204);
+        case "createTask": {
+          const data = input(personalTaskCreateSchema, body);
+          return await reply(() => this.service.createTask(userId, data), taskSchema, 201);
+        }
+        case "tasks": return await reply(() => this.service.tasks(userId, limit), z.array(taskSchema).max(limit));
+        case "task": return await reply(() => this.service.task(userId, selected.id), taskSchema);
+        case "resumeTask": {
+          const data = input(personalResumeSchema, body);
+          return await reply(() => this.service.resumeTask(userId, selected.id, data.expectedRevision), taskSchema);
+        }
+        case "decideApproval": {
+          const data = input(personalDecisionSchema, body);
+          return await reply(() => this.service.decideApproval(userId, selected.id, selected.approvalId, data.expectedRevision, data.decision), taskSchema);
+        }
+        case "cancelTask":
+          input(personalEmptySchema, body);
+          return await reply(() => this.service.cancelTask(userId, selected.id), z.void(), 204);
+      }
+    } catch (error) { return failure(error); }
+  }
+}

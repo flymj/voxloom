@@ -59,6 +59,11 @@ import {
 import { normalizeDingTalkCallback } from "./payload.ts";
 import { normalizeDingTalkFeedback } from "./payload.ts";
 import type { ObserveDingTalkBinding, DingTalkBindingObservationResult } from "../../accounts/dingtalk-binding-channel.ts";
+import {
+  DiagnosticDingTalkStreamClient,
+  formatConnectionDiagnostic,
+  type DingTalkConnectionDiagnostic,
+} from "./stream-diagnostics.ts";
 
 const TOKEN_CACHE_MS = 90 * 60 * 1_000;
 export const DINGTALK_CARD_CALLBACK_TOPIC = "/v1.0/card/instances/callback";
@@ -71,6 +76,7 @@ export interface DingTalkStreamFrame {
 export interface DingTalkStreamClient {
   connected: boolean;
   reconnecting: boolean;
+  readonly lastConnectionDiagnostic?: DingTalkConnectionDiagnostic | undefined;
   registerCallbackListener(
     topic: string,
     callback: (frame: DingTalkStreamFrame) => void | Promise<void>,
@@ -152,7 +158,7 @@ function defaultClientFactory(
   clientSecret: string,
 ): DingTalkStreamClient {
   installRedactingConsole([clientSecret]);
-  return new DWClient({
+  return new DiagnosticDingTalkStreamClient({
     clientId: connection.clientId,
     clientSecret,
     autoReconnect: true,
@@ -522,13 +528,19 @@ export class DingTalkAdapter implements ChannelAdapter {
       });
       client.registerAllEventListener(() => ({ status: EventAck.SUCCESS }));
       await client.connect();
-      this.#setHealth(connection.connectionId, "ready", "");
+      // The SDK resolves connect() even when it has only scheduled a retry.
+      if (this.#connections.get(connection.connectionId) === state) {
+        const health = this.health(connection.connectionId);
+        this.#setHealth(connection.connectionId, health.state, health.detail);
+      }
     } catch (error) {
       const detail =
         state === null
           ? redactSensitiveText(errorText(error), [clientSecret])
           : this.#redactError(error, state);
-      this.#setHealth(connection.connectionId, "degraded", detail);
+      if (state === null || this.#connections.get(connection.connectionId) === state) {
+        this.#setHealth(connection.connectionId, "degraded", detail);
+      }
       throw new Error(detail);
     }
   }
@@ -640,12 +652,17 @@ export class DingTalkAdapter implements ChannelAdapter {
   health(connectionId: string): ChannelHealth {
     const state = this.#connections.get(connectionId);
     if (state !== undefined) {
-      if (state.client.connected) {
+      if (state.client.connected === true) {
         return { state: "ready", detail: "", updatedAt: this.#now() };
       }
-      if (state.client.reconnecting) {
-        return { state: "connecting", detail: "reconnecting", updatedAt: this.#now() };
-      }
+      const diagnostic = formatConnectionDiagnostic(state.client.lastConnectionDiagnostic);
+      const reconnecting = state.client.reconnecting === true;
+      const status = reconnecting ? "reconnecting" : "not connected";
+      return {
+        state: reconnecting ? "connecting" : "degraded",
+        detail: diagnostic === "" ? status : `${status}; ${diagnostic}`,
+        updatedAt: this.#now(),
+      };
     }
     return (
       this.#health.get(connectionId) ?? {

@@ -1,0 +1,145 @@
+import { createHash } from "node:crypto";
+import { isProxy } from "node:util/types";
+import { listPersonalActions, preparePersonalAction, type PersonalActionDescriptor } from "./actions.ts";
+import { PERSONAL_ACTION_CATALOG_REVISION, type PersonalActionId, type PersonalApprovalClass,
+  type PersonalCapability, type PersonalExternalIdentity, type PersonalProvider,
+  type PersonalRequestAgent, type PersonalRequestSource, type PersonalRuntimeAssignment } from "./model.ts";
+
+const ERRORS = {
+  INVALID_INPUT: { status: 400, message: "Invalid personal control input." },
+  NOT_FOUND: { status: 404, message: "Personal control resource not found." },
+  CONFLICT: { status: 409, message: "Personal control operation conflicts with current state." },
+  UNAVAILABLE: { status: 503, message: "Personal control operation unavailable." },
+} as const;
+/** Never expose SQL, identifiers, filesystem paths or callback errors. */
+export class PersonalControlError extends Error {
+  readonly status: number;
+  readonly code: keyof typeof ERRORS;
+  constructor(code: keyof typeof ERRORS) {
+    super(ERRORS[code].message);
+    this.name = "PersonalControlError";
+    this.code = code;
+    this.status = ERRORS[code].status;
+  }
+}
+export function fail(code: keyof typeof ERRORS): never { throw new PersonalControlError(code); }
+export function guarded<T>(fn: () => T): T {
+  try { return fn(); } catch (error) {
+    throw error instanceof PersonalControlError ? error : new PersonalControlError("UNAVAILABLE");
+  }
+}
+export const PROVIDERS: PersonalProvider[] = ["a1", "dws"];
+const CLASSES: Record<PersonalActionId, PersonalApprovalClass> = {
+  "a1.workitem.get": "admission", "a1.ci.run.get": "admission", "acode.project.get": "admission",
+  "dws.doc.search": "admission", "dws.doc.fetch": "admission", "dws.todo.self.create": "caller_exact",
+};
+export interface FrozenAction extends PersonalActionDescriptor {
+  catalogRevision: number;
+  approvalClass: PersonalApprovalClass;
+}
+// Private copies: neither public catalog DTO mutation nor a caller effect can alter policy classes.
+const CATALOG = new Map<PersonalActionId, FrozenAction>(listPersonalActions().map((item) => [item.actionId,
+  { ...item, catalogRevision: PERSONAL_ACTION_CATALOG_REVISION, approvalClass: CLASSES[item.actionId] }]));
+export function catalogAction(id: unknown): FrozenAction {
+  if (typeof id !== "string" || !CATALOG.has(id as PersonalActionId)) fail("INVALID_INPUT");
+  return structuredClone(CATALOG.get(id as PersonalActionId)!);
+}
+export function text(value: unknown, max = 256): string {
+  if (typeof value !== "string" || !value.length || value.length > max
+    || /[\u0000-\u001f\u007f-\u009f]/u.test(value) || !value.isWellFormed()) fail("INVALID_INPUT");
+  return value;
+}
+export function integer(value: unknown, min = 0): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min) fail("INVALID_INPUT");
+  return value;
+}
+export function next(value: number): number { return integer(value + 1, 1); }
+export function uuid(value: unknown): string {
+  const id = text(value, 36);
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id)) fail("INVALID_INPUT");
+  return id;
+}
+export function provider(value: unknown): PersonalProvider {
+  if (value !== "a1" && value !== "dws") fail("INVALID_INPUT");
+  return value;
+}
+export function fields(value: unknown, expected: string[]): Record<string, unknown> {
+  if (!value || typeof value !== "object" || isProxy(value) || Array.isArray(value)
+    || (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null)) fail("INVALID_INPUT");
+  const keys = Reflect.ownKeys(value);
+  if (keys.length !== expected.length || keys.some((key) => typeof key !== "string" || !expected.includes(key))) fail("INVALID_INPUT");
+  const result: Record<string, unknown> = {};
+  for (const key of expected) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    if (!descriptor || !descriptor.enumerable || !("value" in descriptor) || descriptor.value === undefined) fail("INVALID_INPUT");
+    result[key] = descriptor.value;
+  }
+  return result;
+}
+function array(value: unknown, max: number): unknown[] {
+  if (!value || typeof value !== "object" || isProxy(value) || !Array.isArray(value)
+    || Object.getPrototypeOf(value) !== Array.prototype || value.length > max
+    || Reflect.ownKeys(value).length !== value.length + 1) fail("INVALID_INPUT");
+  const result: unknown[] = [];
+  for (let i = 0; i < value.length; i++) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, String(i));
+    if (!descriptor?.enumerable || !("value" in descriptor)) fail("INVALID_INPUT");
+    result.push(descriptor.value);
+  }
+  return result;
+}
+export function validateIdentity(value: unknown): PersonalExternalIdentity {
+  const obj = fields(value, ["subjectId", "displayName", "organizationId"]);
+  return { subjectId: text(obj.subjectId, 512), displayName: text(obj.displayName), organizationId: obj.organizationId === null ? null : text(obj.organizationId, 512) };
+}
+function capabilityIds(p: PersonalProvider): PersonalCapability["id"][] { return p === "a1" ? ["a1", "acode"] : ["dws"]; }
+export function validateCapabilities(value: unknown, p: PersonalProvider): PersonalCapability[] {
+  const expected = capabilityIds(p);
+  const entries = array(value, expected.length);
+  if (entries.length !== expected.length) fail("INVALID_INPUT");
+  const seen = new Set<string>();
+  const result = entries.map((entry) => {
+    const obj = fields(entry, ["id", "ready", "reason"]);
+    if (!expected.includes(obj.id as PersonalCapability["id"]) || seen.has(String(obj.id)) || typeof obj.ready !== "boolean") fail("INVALID_INPUT");
+    seen.add(String(obj.id));
+    return { id: obj.id as PersonalCapability["id"], ready: obj.ready, reason: obj.reason === null ? null : text(obj.reason, 512) };
+  });
+  return expected.map((id) => result.find((item) => item.id === id)!);
+}
+export function unavailableCapabilities(p: PersonalProvider, reason: string): PersonalCapability[] {
+  return capabilityIds(p).map((id) => ({ id, ready: false, reason }));
+}
+export function validateAdmission(value: unknown) {
+  const obj = fields(value, ["source", "agent", "input", "policy", "idempotencyKey"]);
+  const src = fields(obj.source, ["provider", "connectionScope", "conversationId", "messageId"]);
+  if (src.provider !== "web" && src.provider !== "dingtalk" && src.provider !== "routine") fail("INVALID_INPUT");
+  const source: PersonalRequestSource = { provider: src.provider, connectionScope: text(src.connectionScope, 512),
+    conversationId: text(src.conversationId), messageId: text(src.messageId) };
+  const ag = fields(obj.agent, ["ownerAccountId", "agentId", "revision"]);
+  const agent: PersonalRequestAgent = { ownerAccountId: uuid(ag.ownerAccountId), agentId: text(ag.agentId), revision: integer(ag.revision) };
+  const policyObj = fields(obj.policy, ["revision", "catalogRevision", "actionIds"]);
+  if (policyObj.catalogRevision !== PERSONAL_ACTION_CATALOG_REVISION) fail("INVALID_INPUT");
+  const actionIds = array(policyObj.actionIds, CATALOG.size).map((id) => catalogAction(id).actionId).sort();
+  if (!actionIds.length || new Set(actionIds).size !== actionIds.length) fail("INVALID_INPUT");
+  const policy = { revision: integer(policyObj.revision), catalogRevision: PERSONAL_ACTION_CATALOG_REVISION, actionIds };
+  if (typeof obj.input !== "string" || !obj.input.trim() || !obj.input.isWellFormed()
+    || Buffer.byteLength(obj.input, "utf8") > 65_536 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(obj.input)) fail("INVALID_INPUT");
+  const validated = { source, agent, input: obj.input, policy, idempotencyKey: text(obj.idempotencyKey) };
+  return { ...validated, digest: createHash("sha256").update(obj.input, "utf8").digest("hex"), admission: JSON.stringify(validated),
+    // Exclude Agent revision: source redelivery under a revised Agent must conflict.
+    sourceKey: JSON.stringify([source.provider, source.connectionScope, source.conversationId, source.messageId, agent.ownerAccountId, agent.agentId]) };
+}
+export function validateRuntime(value: unknown): PersonalRuntimeAssignment {
+  const obj = fields(value, ["runtimeRunId", "executionRunId", "processGeneration"]);
+  return { runtimeRunId: text(obj.runtimeRunId), executionRunId: text(obj.executionRunId), processGeneration: integer(obj.processGeneration, 1) };
+}
+export function validateOperation(value: unknown) {
+  const obj = fields(value, ["callId", "actionId", "arguments"]);
+  const callId = text(obj.callId);
+  const descriptor = catalogAction(obj.actionId);
+  let prepared;
+  try { prepared = preparePersonalAction(descriptor.actionId, obj.arguments); } catch { fail("INVALID_INPUT"); }
+  const args = JSON.stringify(prepared.normalizedArguments);
+  return { callId, descriptor, prepared, args,
+    admission: JSON.stringify({ callId, actionId: descriptor.actionId, arguments: prepared.normalizedArguments }) };
+}

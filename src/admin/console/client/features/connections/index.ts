@@ -1,7 +1,8 @@
 import type { FeatureContext, FeaturePage } from "../types.ts";
 import { button, el, field, note, select, status, tableScroll } from "../../ui/dom.ts";
 import { createFeatureForm, type FeatureFormDefinition } from "../../ui/feature-form.ts";
-import { connectionBody, connectionFields, parseConnectionMutation, providers, validateConnection, type Agent, type Connection, type Conversation, type Installation, type Provider } from "./model.ts";
+import { parseConnectionMutation, providers, type Agent, type Connection, type Conversation, type Installation, type Provider } from "./model.ts";
+import { connectionEditorDefinition } from "./editor.ts";
 
 /** Discovery recency is an operator-facing moment, not an identifier: render the
  * viewer's local wall clock instead of raw epoch millis. */
@@ -95,11 +96,8 @@ export function createConnectionsPage(ctx: FeatureContext): FeaturePage {
       }); editor.append(field("连接类型", choice));
     }
     editor.append(note(provider === "pzone" ? "接入已有 PZone bot：网关 / handle / token。内置流式回复，无需卡片模板；默认 Agent 会绑定新帖子。" : provider === "workbench" ? "本地工作台为单例，创建时由主机签发 token，不回填凭据。" : "保存连接配置不会绑定 Agent，也不会自动发送测试。"));
-    mount({ id: "connection", title: item ? "连接设置" : "接入连接", fields: connectionFields(provider, !!item),
-      initial: item ? { ...item, defaultAgentId: item.defaultAgentId ?? "", streamingCardTemplateId: item.streamingCardTemplateId ?? "", codingCardTemplateId: item.codingCardTemplateId ?? "", reactionEmoji: item.reactionEmoji ?? "" } as unknown as Record<string, string | boolean> : { displayName: name }, saveLabel: "保存连接",
-      validate: v => !item && provider === "workbench" && rows.some(r => r.provider === "workbench") ? "工作台为单例，已有连接请使用设置。" : validateConnection(provider, v),
-      submit: v => write(item ? "/channels/" + encodeURIComponent(item.connectionId) : "/channels", connectionBody(provider, v, item), item ? "PATCH" : "POST", e, value => parseConnectionMutation(value, { provider, ...(item ? { connectionId: item.connectionId, revision: item.revision } : {}), fields: { displayName: String(v.displayName).trim() } })), 
-    });
+    mount(connectionEditorDefinition({ provider, item, name, hasWorkbench: () => rows.some(r => r.provider === "workbench") },
+      (path, body, method, parse) => write(path, body, method, e, parse)));
   }
   function defaultAgent(item: Connection) {
     const latest = rows.find(row => row.connectionId === item.connectionId); if (!latest) return; item = latest;

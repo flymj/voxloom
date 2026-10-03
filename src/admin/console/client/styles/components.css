@@ -537,3 +537,15 @@ dialog::backdrop { background: #152b3e42; }
 .ops-subscription-transitions input { accent-color: var(--accent); width: auto; flex-shrink: 0; margin: 0; }
 .ops-subscriptions :is(button,input,select):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 @media (max-width: 560px) { .ops-subscriptions { padding: 12px; } }
+
+/* Contextual editors reuse the confirm-dialog surface and action bar. */
+.contextual-editor { width: min(760px, calc(100% - 28px)); max-height: calc(100dvh - 36px); overflow: hidden; }
+.contextual-editor[open] { display: grid; grid-template-rows: minmax(0, 1fr) auto; }
+.contextual-editor .dialog-content { min-height: 0; overflow: auto; overscroll-behavior: contain; }
+.contextual-editor .contextual-editor-body { min-width: 0; overflow-wrap: anywhere; }
+.contextual-editor .form-panel { min-width: 0; max-width: 100%; }
+@media (max-width: 560px) {
+  .contextual-editor .dialog-content { padding: 16px; }
+  .contextual-editor .check-grid { grid-template-columns: minmax(0, 1fr); }
+  .contextual-editor .dialog-actions { padding: 12px 16px; }
+}

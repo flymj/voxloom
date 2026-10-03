@@ -1,0 +1,166 @@
+import type { FeatureContext, FeaturePage } from "../types.ts";
+import { button, el, note, status } from "../../ui/dom.ts";
+import { createFeatureForm, type FormValues } from "../../ui/feature-form.ts";
+import { ApiError } from "../../core/errors.ts";
+import { createDingtalkBinding } from "../settings/dingtalk-binding.ts";
+
+type RecordValue = Record<string, unknown>;
+const record = (value: unknown): RecordValue => typeof value === "object" && value !== null && !Array.isArray(value) ? value as RecordValue : {};
+const string = (value: unknown) => typeof value === "string" ? value : "";
+const text = (values: FormValues, key: string) => String(values[key] ?? "").trim();
+const secrets = [["qcaToken", "QCA Token"], ["exaApiKey", "Exa API Key"], ["braveApiKey", "Brave API Key"]] as const;
+function validQca(raw: string) { if (!raw) return true; try { const url = new URL(raw); return url.protocol === "https:" && !url.username && !url.password && !url.search && !url.hash; } catch { return false; } }
+
+export function createPersonalAccountPage(ctx: FeatureContext): FeaturePage {
+  const node = el("section", "page"), header = el("header", "page-head"), identityPanel = el("section", "panel"), content = el("div"), editor = el("div"), message = status();
+  node.dataset.design = "v2";
+  const titleWrap = el("div"), titleLine = el("div", "title-line");
+  titleLine.append(el("h1", "", "我的账号"));
+  titleWrap.append(titleLine, note("当前登录账号的身份与个人集成；凭据只写不回显。"));
+  header.append(titleWrap); node.append(header, identityPanel, message, content, editor);
+  const identity = ctx.session.user?.userId, operator = ctx.session.operator;
+  let disposed = false, loading = false, acting = false, switching = false, locked = false;
+  let loadEpoch = 0, actionEpoch = 0, editorEpoch = 0;
+  let integrations: RecordValue = {};
+  let form: ReturnType<typeof createFeatureForm> | undefined;
+  let dingtalk: ReturnType<typeof createDingtalkBinding> | undefined;
+
+  function clearForm() {
+    editorEpoch++; dingtalk?.dispose(); dingtalk = undefined; form?.dispose(); form = undefined;
+    content.replaceChildren(); editor.replaceChildren();
+  }
+  function dispose() {
+    if (disposed) return;
+    disposed = true; loadEpoch++; actionEpoch++; loading = false; acting = false; switching = false;
+    clearForm(); integrations = {}; message.textContent = ""; identityPanel.replaceChildren(); node.replaceChildren();
+  }
+  function current() {
+    if (disposed) return false;
+    if (!ctx.isCurrent() || identity !== ctx.session.user?.userId || operator !== ctx.session.operator || (!operator && !identity)) { dispose(); return false; }
+    return true;
+  }
+  const busy = () => loading || acting || switching || !!form?.isBusy() || !!dingtalk?.isBusy();
+  function guard(epoch: number) {
+    ctx.guard();
+    if (!current() || operator || epoch !== editorEpoch) throw new DOMException("页面已失效", "AbortError");
+  }
+  function renderIdentity() {
+    const title = el("div", "panel-title"), body = el("div", "detail-body");
+    title.append(el("h2", "", operator ? "平台操作者" : ctx.session.user?.displayName || ctx.session.user?.username || "当前账号"));
+    body.append(note("当前模式：" + (operator ? "平台模式" : "个人账号")));
+    if (operator) body.append(note("平台模式不能管理个人授权，请退出平台模式后使用个人账号登录"));
+    else body.append(note("用户名：" + (ctx.session.user?.username || "") + " · 账号 ID：" + identity));
+    identityPanel.replaceChildren(title, body);
+  }
+  async function leaveForm() {
+    try { return !form || await form.beforeLeave(); }
+    catch (error) {
+      // The host rejects a pending dialog after session reset. A dead page has
+      // no draft left to protect and must not leak that rejection to navigation.
+      if (!current()) return true;
+      throw error;
+    }
+  }
+  async function transition(next: () => void | Promise<void>) {
+    if (!current() || operator || busy()) return;
+    switching = true; const ticket = ++actionEpoch;
+    try {
+      if (!await leaveForm()) return;
+      if (!current() || ticket !== actionEpoch) return;
+      clearForm(); await next();
+    } finally { switching = false; }
+  }
+  async function write(body: RecordValue, epoch: number, impact: string) {
+    guard(epoch); dingtalk?.clearCommand();
+    if (locked) throw new ApiError(0, "reload_required", "上次操作结果未确认，请先重新读取；不会自动重发。");
+    const answer = await ctx.dialogs.ask("确认设置操作", impact, [["cancel", "取消"], ["yes", "确认"]] as const, "cancel");
+    guard(epoch);
+    if (answer !== "yes") throw new ApiError(0, "cancelled", "已取消，输入的密钥已清空。");
+    try { return await ctx.request("/integrations", { method: "PATCH", body }); }
+    catch {
+      if (current()) { locked = true; message.textContent = "操作结果未确认，请重新读取并核对；不会自动重发。"; }
+      throw new Error("操作未确认");
+    }
+  }
+  async function load(renderPage = true) {
+    if (!current() || operator) return;
+    const ticket = ++loadEpoch; loading = true; renderIdentity();
+    try {
+      const data = record(await ctx.request("/integrations"));
+      if (!current() || ticket !== loadEpoch) return;
+      // Keep only the safe DTO; returned credentials or authenticated URLs
+      // must never become retained state, form defaults or error copy.
+      const address = string(data.qcaEndpoint);
+      integrations = { qcaEndpoint: validQca(address) ? address : "", qcaTokenConfigured: data.qcaTokenConfigured === true, exaApiKeyConfigured: data.exaApiKeyConfigured === true, braveApiKeyConfigured: data.braveApiKeyConfigured === true };
+      locked = false; message.textContent = "";
+      if (renderPage) render();
+    } catch {
+      if (current() && ticket === loadEpoch) { locked = true; message.textContent = "个人集成读取失败，请重新读取。"; }
+      throw new Error("读取失败");
+    } finally { if (ticket === loadEpoch) loading = false; }
+  }
+  function integrationForm() {
+    const epoch = editorEpoch; let completed = false;
+    // A completed save may replace the form and start a binding reread without
+    // cancelling the original Save-and-leave transaction.
+    form = createFeatureForm({ ...ctx, isCurrent: () => current() && (completed || (!dingtalk?.isBusy() && epoch === editorEpoch)), guard: () => guard(epoch) }, {
+      id: "integrations", title: "个人集成", autoScroll: false, fields: [
+        { key: "qcaEndpoint", label: "QCA HTTPS 地址", kind: "url", hint: "仅 HTTPS，不能含用户名、密码、查询参数或片段。空白会清除地址。" },
+        ...secrets.map(([key, label]) => ({ key, label, kind: "password" as const, hint: (integrations[key + "Configured"] ? "已配置" : "未配置") + "；留空保留，填入新值替换。" })),
+      ], initial: { qcaEndpoint: string(integrations.qcaEndpoint) }, validate(values) {
+        if (!validQca(text(values, "qcaEndpoint"))) return "QCA 地址必须使用 HTTPS，且不能包含认证信息、查询参数或片段。";
+        return text(values, "qcaEndpoint").length > 2000 || secrets.some(([key]) => String(values[key]).length > 8192) ? "地址或凭据超过长度限制。" : null;
+      }, async submit(values) {
+        const body: RecordValue = { qcaEndpoint: text(values, "qcaEndpoint") };
+        for (const [key] of secrets) if (String(values[key]).trim()) body[key] = String(values[key]);
+        await write(body, epoch, "保存当前帐号的个人集成？后台会重新连接，可能中断正在执行的任务。");
+      }, async onSaved() {
+        await load(false); if (!current() || epoch !== editorEpoch) return;
+        completed = true; clearForm(); render();
+      },
+    });
+    editor.append(form.node);
+  }
+  async function clearSecret(key: typeof secrets[number][0], label: string) {
+    await transition(async () => {
+      const epoch = editorEpoch; acting = true;
+      try {
+        await write({ [key]: "" }, epoch, `确认清除当前帐号的 ${label}？后台会重新连接，可能中断任务。`);
+        guard(epoch); await load(false); guard(epoch); render();
+      } catch (error) {
+        if (current()) { message.textContent = error instanceof ApiError ? error.message : "清除结果未确认，请重新读取。"; render(); }
+      } finally { acting = false; }
+    });
+  }
+  function render() {
+    if (!current() || operator) return;
+    content.replaceChildren();
+    if (!dingtalk) {
+      dingtalk = createDingtalkBinding({ ...ctx, isCurrent: current }, () => !loading && !acting && !switching && !form?.isBusy());
+      void dingtalk.refresh();
+    }
+    content.append(dingtalk.node, note("仅当前帐号使用，不继承平台凭据。保存后后台会重新连接，可能中断正在执行的任务。"));
+    const actions = el("div", "table-toolbar"), epoch = editorEpoch;
+    for (const [key, label] of secrets) actions.append(button("清除 " + label, () => { if (current() && epoch === editorEpoch) void clearSecret(key, label); }));
+    content.append(actions); if (!form) integrationForm();
+  }
+  async function refresh() {
+    await transition(async () => { try { await load(); } catch { /* Read failure is shown locally. */ } });
+  }
+  renderIdentity();
+  if (!operator) {
+    const actions = el("div", "buttons"); actions.append(button("重新读取", () => { void refresh(); })); header.append(actions);
+  }
+  return {
+    node, refresh, dispose, isBusy: () => current() && busy(), isDirty: () => current() && !!form?.isDirty(),
+    async beforeLeave() {
+      if (!current()) return true; if (busy()) return false;
+      switching = true; const ticket = ++actionEpoch;
+      try {
+        const allowed = await leaveForm();
+        if (!current()) return true; if (!allowed || ticket !== actionEpoch) return false;
+        clearForm(); return true;
+      } finally { switching = false; }
+    },
+  };
+}

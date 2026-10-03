@@ -1,5 +1,7 @@
 import type { ApiOptions } from "../core/api.ts";
 import type { SessionView } from "../core/session.ts";
+import type { WorkflowResult } from "../core/workflow.ts";
+import type { ContextualEditorOptions } from "../ui/contextual-editor.ts";
 import type { createDialogs } from "../ui/dialog.ts";
 
 export interface FeatureContext {
@@ -10,6 +12,9 @@ export interface FeatureContext {
   readonly guard: () => void;
   readonly notify: (message: string) => void;
   readonly navigate: (hash: string) => void;
+  /** Shell feature pages receive this port; workflow contexts deliberately omit
+   * it when constructing their frozen context, so editors cannot nest setup. */
+  readonly openEditor?: (options: ContextualEditorOptions) => Promise<WorkflowResult>;
 }
 
 export interface FeaturePage {

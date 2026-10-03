@@ -1,0 +1,1174 @@
+import { Database } from "bun:sqlite";
+import { createHash, randomUUID } from "node:crypto";
+import { isAsyncFunction, isProxy } from "node:util/types";
+import { closeSync, constants, lstatSync, mkdirSync, openSync, realpathSync } from "node:fs";
+import { isAbsolute, join, normalize, parse } from "node:path";
+import { preparePersonalAction } from "./actions.ts";
+import { PERSONAL_ACTION_CATALOG_REVISION, type PersonalAccountPin, type PersonalAccountView,
+  type PersonalActionId, type PersonalAdmissionInput, type PersonalApprovalClass, type PersonalApprovalView,
+  type PersonalAuthoritativeOperation, type PersonalAuthoritativeRequest, type PersonalCandidate,
+  type PersonalCapability, type PersonalControlStoreOptions, type PersonalExternalIdentity,
+  type PersonalClaimAuthority, type PersonalHealthResult, type PersonalProcessIntent,
+  type PersonalProviderClaim, type PersonalProviderPurpose,
+  type PersonalOperationInput, type PersonalOperationView, type PersonalProvider, type PersonalRequestAgent,
+  type PersonalRequestSource, type PersonalRevoke, type PersonalRuntimeAssignment, type PersonalTaskPolicy,
+  type PersonalRuntimeClaim, type PersonalRuntimeConnectionScope, type PersonalRuntimeFence, type PersonalRuntimeLogicalIds,
+  type PersonalTaskRequest } from "./model.ts";
+import { PersonalControlError, catalogAction, fail, fields, guarded, integer, next, provider, PROVIDERS, text,
+  unavailableCapabilities, uuid, validateAdmission, validateCapabilities, validateIdentity,
+  validateOperation, validateRuntime, type FrozenAction } from "./control-validation.ts";
+export { PersonalControlError } from "./control-validation.ts";
+
+const APPROVAL_TTL = 600_000;
+// Bun/Node isAsyncFunction misses bound async functions, which retain this prototype.
+const ASYNC_FUNCTION_PROTOTYPE: object = Object.getPrototypeOf(async () => {});
+function statIfPresent(path: string) {
+  try { return lstatSync(path); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
+function privateFile(path: string): void {
+  const stat = statIfPresent(path);
+  if (stat && (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.uid !== process.getuid?.()
+    || (stat.mode & 0o777) !== 0o600)) fail("INVALID_INPUT");
+}
+function storagePath(platformRoot: string): string {
+  // Root must already exist. Never normalize request input into a trusted root or repair permissions.
+  text(platformRoot, 4096);
+  if (!isAbsolute(platformRoot) || normalize(platformRoot) !== platformRoot || platformRoot === parse(platformRoot).root) fail("INVALID_INPUT");
+  const segments = platformRoot.slice(parse(platformRoot).root.length).split("/");
+  if (segments.includes("users") || segments.includes("chat-sandboxes")) fail("INVALID_INPUT");
+  let prefix = parse(platformRoot).root;
+  for (const segment of segments) {
+    prefix = join(prefix, segment);
+    const stat = statIfPresent(prefix);
+    if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) fail("INVALID_INPUT");
+    // Root-owned sticky temporary directories are allowed; private descendants remain owned by us.
+    if (stat.uid !== 0 && stat.uid !== process.getuid?.()) fail("INVALID_INPUT");
+    if ((stat.mode & 0o022) !== 0 && !(stat.uid === 0 && (stat.mode & 0o1000) !== 0)) fail("INVALID_INPUT");
+  }
+  if (realpathSync(platformRoot) !== platformRoot) fail("INVALID_INPUT");
+  const rootStat = lstatSync(platformRoot);
+  if (rootStat.uid !== process.getuid?.() || (rootStat.mode & 0o022) !== 0) fail("INVALID_INPUT");
+  const control = join(platformRoot, "control");
+  if (!statIfPresent(control)) {
+    try { mkdirSync(control, { mode: 0o700 }); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+  }
+  const controlStat = lstatSync(control);
+  if (controlStat.isSymbolicLink() || !controlStat.isDirectory() || controlStat.uid !== process.getuid?.()
+    || (controlStat.mode & 0o777) !== 0o700) fail("INVALID_INPUT");
+  const path = join(control, "personal-tools.sqlite");
+  for (const suffix of ["", "-wal", "-shm", "-journal"]) privateFile(path + suffix);
+  if (!statIfPresent(path)) {
+    try {
+      const fd = openSync(path, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
+      closeSync(fd);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+  }
+  privateFile(path);
+  return path;
+}
+
+// Unshipped v4 only. No migration, dropping or silent reinterpretation of v1/v2/v3/unknown databases.
+const SCHEMA = `
+CREATE TABLE personal_accounts (
+  user_id TEXT NOT NULL, provider TEXT NOT NULL CHECK(provider IN ('a1','dws')),
+  counter INTEGER NOT NULL DEFAULT 0 CHECK(counter BETWEEN 0 AND 9007199254740991),
+  revision INTEGER NOT NULL DEFAULT 0 CHECK(revision BETWEEN 0 AND 9007199254740991),
+  generation INTEGER NOT NULL DEFAULT 0 CHECK(generation BETWEEN 0 AND counter),
+  state TEXT NOT NULL DEFAULT 'not_connected' CHECK(state IN ('not_connected','connected','revoking')),
+  identity_json TEXT, capabilities_json TEXT, checked_at INTEGER,
+  attempt_id TEXT, candidate_generation INTEGER,
+  PRIMARY KEY(user_id,provider),
+  CHECK((attempt_id IS NULL) = (candidate_generation IS NULL)),
+  CHECK(candidate_generation IS NULL OR candidate_generation BETWEEN 1 AND counter)
+);
+CREATE TABLE personal_requests (
+  request_id TEXT PRIMARY KEY NOT NULL, user_id TEXT NOT NULL,
+  source_key TEXT UNIQUE NOT NULL, idempotency_key TEXT NOT NULL,
+  admission_json TEXT NOT NULL, source_json TEXT NOT NULL, agent_json TEXT NOT NULL,
+  input TEXT NOT NULL, input_digest TEXT NOT NULL, policy_json TEXT NOT NULL,
+  catalog_revision INTEGER NOT NULL,
+  audience TEXT NOT NULL DEFAULT 'private' CHECK(audience = 'private'),
+  created_at INTEGER NOT NULL, revision INTEGER NOT NULL DEFAULT 1 CHECK(revision BETWEEN 1 AND 9007199254740991),
+  revoked_at INTEGER, runtime_json TEXT, runtime_run_id TEXT UNIQUE,
+  CHECK((runtime_json IS NULL) = (runtime_run_id IS NULL)),
+  UNIQUE(user_id,idempotency_key), UNIQUE(request_id,user_id)
+);
+CREATE INDEX personal_requests_owner ON personal_requests(user_id,created_at DESC,request_id);
+CREATE TABLE personal_runtime_slots (
+  request_id TEXT PRIMARY KEY NOT NULL, user_id TEXT NOT NULL,
+  generation INTEGER NOT NULL CHECK(generation BETWEEN 1 AND 9007199254740991),
+  revision INTEGER NOT NULL CHECK(revision BETWEEN 1 AND 9007199254740991),
+  phase TEXT NOT NULL CHECK(phase IN ('reserved','starting','bound','cleanup_pending','closed')),
+  UNIQUE(request_id,user_id), FOREIGN KEY(request_id,user_id) REFERENCES personal_requests(request_id,user_id)
+);
+CREATE TABLE personal_runtime_claims (
+  ticket TEXT PRIMARY KEY NOT NULL, owner_nonce TEXT NOT NULL, request_id TEXT NOT NULL, user_id TEXT NOT NULL,
+  generation INTEGER NOT NULL CHECK(generation BETWEEN 1 AND 9007199254740991),
+  phase TEXT NOT NULL CHECK(phase IN ('reserved','starting','bound','cleanup_pending','closed')),
+  process_ref TEXT, connection_ref TEXT UNIQUE, created_at INTEGER NOT NULL, closed_at INTEGER,
+  CHECK((phase='closed') = (closed_at IS NOT NULL)),
+  CHECK(phase NOT IN ('starting','bound') OR process_ref IS NOT NULL),
+  CHECK(phase<>'bound' OR connection_ref IS NOT NULL),
+  UNIQUE(request_id,generation), FOREIGN KEY(request_id,user_id) REFERENCES personal_runtime_slots(request_id,user_id)
+);
+CREATE UNIQUE INDEX personal_runtime_occupation ON personal_runtime_claims(request_id) WHERE closed_at IS NULL;
+CREATE TRIGGER personal_runtime_claim_immutable BEFORE UPDATE OF ticket,owner_nonce,request_id,user_id,generation,created_at ON personal_runtime_claims
+BEGIN SELECT RAISE(ABORT, 'immutable runtime claim'); END;
+CREATE TABLE personal_request_accounts (
+  request_id TEXT NOT NULL, user_id TEXT NOT NULL, provider TEXT NOT NULL,
+  generation INTEGER CHECK(generation IS NULL OR generation BETWEEN 1 AND 9007199254740991), identity_json TEXT,
+  CHECK((generation IS NULL) = (identity_json IS NULL)),
+  PRIMARY KEY(request_id,provider),
+  FOREIGN KEY(request_id,user_id) REFERENCES personal_requests(request_id,user_id),
+  FOREIGN KEY(user_id,provider) REFERENCES personal_accounts(user_id,provider)
+);
+CREATE TABLE personal_request_actions (
+  request_id TEXT NOT NULL, action_id TEXT NOT NULL, provider TEXT NOT NULL, descriptor_json TEXT NOT NULL,
+  PRIMARY KEY(request_id,action_id), UNIQUE(request_id,action_id,provider),
+  FOREIGN KEY(request_id,provider) REFERENCES personal_request_accounts(request_id,provider)
+);
+CREATE TABLE personal_operations (
+  operation_id TEXT PRIMARY KEY NOT NULL, request_id TEXT NOT NULL, call_id TEXT NOT NULL,
+  admission_json TEXT NOT NULL, action_id TEXT NOT NULL, provider TEXT NOT NULL,
+  catalog_revision INTEGER NOT NULL, descriptor_json TEXT NOT NULL, runtime_json TEXT NOT NULL,
+  arguments_json TEXT NOT NULL, digest TEXT NOT NULL,
+  binding_generation INTEGER CHECK(binding_generation IS NULL OR binding_generation BETWEEN 1 AND 9007199254740991),
+  identity_json TEXT,
+  approval_class TEXT NOT NULL CHECK(approval_class IN ('admission','caller_exact')),
+  target_summary TEXT NOT NULL, effect_summary TEXT NOT NULL,
+  revision INTEGER NOT NULL DEFAULT 1 CHECK(revision BETWEEN 1 AND 9007199254740991),
+  created_at INTEGER NOT NULL, released_at INTEGER,
+  CHECK((binding_generation IS NULL) = (identity_json IS NULL)),
+  UNIQUE(request_id,call_id), UNIQUE(request_id,operation_id),
+  FOREIGN KEY(request_id,provider) REFERENCES personal_request_accounts(request_id,provider),
+  FOREIGN KEY(request_id,action_id,provider) REFERENCES personal_request_actions(request_id,action_id,provider)
+);
+CREATE TABLE personal_approvals (
+  approval_id TEXT PRIMARY KEY NOT NULL, request_id TEXT NOT NULL, operation_id TEXT NOT NULL UNIQUE,
+  operation_revision INTEGER NOT NULL, operation_json TEXT NOT NULL,
+  revision INTEGER NOT NULL DEFAULT 1 CHECK(revision BETWEEN 1 AND 9007199254740991),
+  state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','approved','consumed')),
+  created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL CHECK(expires_at > created_at),
+  FOREIGN KEY(request_id,operation_id) REFERENCES personal_operations(request_id,operation_id)
+);
+CREATE INDEX personal_approvals_request ON personal_approvals(request_id);
+CREATE TABLE personal_provider_fences (
+  user_id TEXT NOT NULL, provider TEXT NOT NULL, counter INTEGER NOT NULL CHECK(counter BETWEEN 1 AND 9007199254740991),
+  PRIMARY KEY(user_id,provider), FOREIGN KEY(user_id,provider) REFERENCES personal_accounts(user_id,provider)
+);
+CREATE TABLE personal_provider_claims (
+  ticket TEXT PRIMARY KEY NOT NULL, owner_nonce TEXT NOT NULL,
+  user_id TEXT NOT NULL, provider TEXT NOT NULL, fence INTEGER NOT NULL CHECK(fence BETWEEN 1 AND 9007199254740991),
+  purpose TEXT NOT NULL CHECK(purpose IN ('auth','health','operation')),
+  phase TEXT NOT NULL CHECK(phase IN ('reserved','armed','spawned','cleanup_pending','sealed','released')),
+  cancel INTEGER NOT NULL DEFAULT 0 CHECK(cancel IN (0,1)),
+  attempt_id TEXT, generation INTEGER CHECK(generation BETWEEN 0 AND 9007199254740991),
+  created_at INTEGER NOT NULL, released_at INTEGER,
+  CHECK((phase='released') = (released_at IS NOT NULL)),
+  UNIQUE(user_id,provider,fence), FOREIGN KEY(user_id,provider) REFERENCES personal_provider_fences(user_id,provider)
+);
+CREATE UNIQUE INDEX personal_provider_occupation ON personal_provider_claims(user_id,provider) WHERE released_at IS NULL;
+CREATE TABLE personal_process_intents (
+  nonce TEXT PRIMARY KEY NOT NULL, ticket TEXT NOT NULL,
+  request_id TEXT, operation_id TEXT, snapshot_json TEXT NOT NULL,
+  phase TEXT NOT NULL CHECK(phase IN ('armed','spawned','cleanup_pending','closed')),
+  cancel INTEGER NOT NULL DEFAULT 0 CHECK(cancel IN (0,1)),
+  supervisor_handle TEXT, armed_at INTEGER NOT NULL, closed_at INTEGER,
+  CHECK((phase='closed') = (closed_at IS NOT NULL)),
+  CHECK((request_id IS NULL) = (operation_id IS NULL)),
+  FOREIGN KEY(ticket) REFERENCES personal_provider_claims(ticket),
+  FOREIGN KEY(request_id,operation_id) REFERENCES personal_operations(request_id,operation_id)
+);
+CREATE UNIQUE INDEX personal_claim_pending_intent ON personal_process_intents(ticket) WHERE closed_at IS NULL;
+CREATE UNIQUE INDEX personal_operation_intent ON personal_process_intents(operation_id) WHERE operation_id IS NOT NULL;
+CREATE TRIGGER personal_claim_immutable BEFORE UPDATE OF ticket,owner_nonce,user_id,provider,fence,purpose ON personal_provider_claims
+BEGIN SELECT RAISE(ABORT, 'immutable claim'); END;
+CREATE TRIGGER personal_intent_immutable BEFORE UPDATE OF nonce,ticket,request_id,operation_id,snapshot_json,armed_at ON personal_process_intents
+BEGIN SELECT RAISE(ABORT, 'immutable intent'); END;
+PRAGMA user_version = 4;
+`;
+type RuntimePhase = "reserved" | "starting" | "bound" | "cleanup_pending" | "closed";
+interface RuntimeSlot { request_id: string; user_id: string; generation: number; revision: number; phase: RuntimePhase; }
+interface RuntimeClaimRow {
+  ticket: string; owner_nonce: string; request_id: string; user_id: string; generation: number; phase: RuntimePhase;
+  process_ref: string | null; connection_ref: string | null; created_at: number; closed_at: number | null;
+}
+interface RuntimeOwner {
+  ticket: string; userId: string; requestId: string; generation: number; attempted: boolean;
+  capture?: { connection: object; ref: string; assignment: string };
+}
+// Prevent reuse even across store instances in this parent. Never inspect/serialize the connection.
+const runtimeConnections = new WeakSet<object>();
+interface ClaimOwner {
+  ticket: string; userId: string; provider: PersonalProvider; fence: number; purpose: PersonalProviderPurpose;
+}
+interface ClaimRow {
+  ticket: string; owner_nonce: string; user_id: string; provider: PersonalProvider; fence: number;
+  purpose: PersonalProviderPurpose; phase: "reserved" | "armed" | "spawned" | "cleanup_pending" | "sealed" | "released";
+  cancel: number; attempt_id: string | null; generation: number | null; created_at: number; released_at: number | null;
+}
+/** Only hashes/references, never copied arguments, bodies, environment, credentials or results. */
+type IntentSnapshot = { kind: "auth" | "health"; generation: number; attemptId: string | null; accountHash: string }
+  | { kind: "operation"; generation: number; requestId: string; operationId: string;
+    requestHash: string; operationHash: string; approvalId: string | null;
+    approvedHash: string | null; consumedHash: string | null };
+interface IntentOwner { claim: ClaimOwner; nonce: string; snapshot: string; attempted: boolean; }
+interface IntentRow {
+  nonce: string; ticket: string; request_id: string | null; operation_id: string | null; snapshot_json: string;
+  phase: "armed" | "spawned" | "cleanup_pending" | "closed"; cancel: number;
+  supervisor_handle: string | null; armed_at: number; closed_at: number | null;
+}
+function snapshotHash(value: unknown): string { return createHash("sha256").update(JSON.stringify(value)).digest("hex"); }
+interface AccountRow {
+  user_id: string; provider: PersonalProvider; counter: number; revision: number; generation: number;
+  state: "not_connected" | "connected" | "revoking";
+  identity_json: string | null; capabilities_json: string | null; checked_at: number | null;
+  attempt_id: string | null; candidate_generation: number | null;
+}
+interface RequestRow {
+  request_id: string; user_id: string; source_key: string; idempotency_key: string; admission_json: string;
+  source_json: string; agent_json: string; input: string; input_digest: string; policy_json: string; catalog_revision: number;
+  created_at: number; revision: number; revoked_at: number | null; runtime_json: string | null; runtime_run_id: string | null;
+}
+interface PinRow { request_id: string; user_id: string; provider: PersonalProvider; generation: number | null; identity_json: string | null; }
+interface OperationRow {
+  operation_id: string; request_id: string; call_id: string; admission_json: string;
+  action_id: PersonalActionId; provider: PersonalProvider; catalog_revision: number; descriptor_json: string; runtime_json: string;
+  arguments_json: string; digest: string; binding_generation: number | null; identity_json: string | null;
+  approval_class: PersonalApprovalClass; target_summary: string; effect_summary: string;
+  revision: number; created_at: number; released_at: number | null;
+}
+interface ApprovalRow {
+  approval_id: string; request_id: string; operation_id: string; operation_revision: number; operation_json: string;
+  revision: number; state: PersonalApprovalView["state"]; created_at: number; expires_at: number;
+}
+function accountView(p: PersonalProvider, row: AccountRow | null): PersonalAccountView {
+  return { provider: p, generation: row?.generation ?? 0, state: row?.state ?? "not_connected",
+    identity: row?.identity_json ? JSON.parse(row.identity_json) as PersonalExternalIdentity : null,
+    checkedAt: row?.checked_at ?? null,
+    capabilities: row?.state === "connected" && row.capabilities_json ? JSON.parse(row.capabilities_json) as PersonalCapability[]
+      : unavailableCapabilities(p, row?.state ?? "not_connected") };
+}
+function pinView(row: PinRow): PersonalAccountPin {
+  return { provider: row.provider, generation: row.generation, identity: row.identity_json ? JSON.parse(row.identity_json) as PersonalExternalIdentity : null };
+}
+function operationView(row: OperationRow): PersonalOperationView {
+  return { operationId: row.operation_id, requestId: row.request_id, actionId: row.action_id, digest: row.digest,
+    provider: row.provider, bindingGeneration: row.binding_generation, approvalClass: row.approval_class,
+    targetSummary: row.target_summary, effectSummary: row.effect_summary, revision: row.revision, releasedAt: row.released_at };
+}
+function authoritativeOperation(row: OperationRow): PersonalAuthoritativeOperation {
+  return { ...operationView(row), callId: row.call_id, normalizedArguments: JSON.parse(row.arguments_json) as Record<string, unknown> };
+}
+/** Full frozen authority, including private tuple fields absent from public review metadata. */
+function operationTuple(row: OperationRow): string {
+  return JSON.stringify({ ...operationView(row), releasedAt: undefined, callId: row.call_id,
+    admission: row.admission_json, arguments: row.arguments_json, identity: row.identity_json,
+    runtimeAssignment: row.runtime_json, catalogRevision: row.catalog_revision, descriptor: row.descriptor_json });
+}
+/** Task CAS revision also tracks unrelated provider pins; freeze every actual task field instead. */
+function requestAuthorityHash(row: RequestRow): string {
+  const { revision: _revision, ...authority } = row;
+  return snapshotHash(authority);
+}
+function approvalView(row: ApprovalRow): PersonalApprovalView {
+  const operation = JSON.parse(row.operation_json) as PersonalOperationView;
+  return { approvalId: row.approval_id, requestId: row.request_id, operationId: row.operation_id,
+    operationRevision: row.operation_revision, actionId: operation.actionId, digest: operation.digest,
+    provider: operation.provider, bindingGeneration: operation.bindingGeneration!, approvalClass: operation.approvalClass,
+    targetSummary: operation.targetSummary, effectSummary: operation.effectSummary,
+    revision: row.revision, state: row.state, createdAt: row.created_at, expiresAt: row.expires_at };
+}
+function samePrincipal(a: string | null, b: string | null): boolean {
+  if (!a || !b) return false;
+  const first = JSON.parse(a) as PersonalExternalIdentity;
+  const second = JSON.parse(b) as PersonalExternalIdentity;
+  return first.subjectId === second.subjectId && first.organizationId === second.organizationId;
+}
+
+/**
+ * Trusted-parent-only store, never constructed by a tenant worker or from request data. Path checks
+ * are defense in depth, not protection against same-UID/in-process adversaries. All decisions use
+ * BEGIN IMMEDIATE; enabled callback and clock run after acquiring the lock. Neither this callback
+ * nor assignment equality proves IPC provenance or an atomic decision with the users DB.
+ * `now` is a trusted service/test clock, not model input. Runtime owns lifecycle and crash recovery.
+ * Requires a LOCAL filesystem with SQLite locking and durable fsync (synchronous=FULL), not NFS.
+ * Closing/booting never adopts or releases orphan claims. No TTL, PID checks or cleanup inference.
+ */
+export class PersonalControlStore {
+  #closed = false;
+  #spawning = false;
+  readonly #ownerNonce = randomUUID();
+  readonly #claims = new WeakMap<PersonalProviderClaim, ClaimOwner>();
+  readonly #intents = new WeakMap<PersonalProcessIntent, IntentOwner>();
+  readonly #runtimeClaims = new WeakMap<PersonalRuntimeClaim, RuntimeOwner>();
+  private constructor(db: Database, isUserEnabled: (userId: string) => boolean) {
+    this.#db = db; this.#isUserEnabled = isUserEnabled;
+  }
+  readonly #db: Database;
+  readonly #isUserEnabled: (userId: string) => boolean;
+
+  static open(platformRoot: string, options: PersonalControlStoreOptions): PersonalControlStore {
+    return guarded(() => {
+      const opts = fields(options, ["isUserEnabled"]);
+      if (typeof opts.isUserEnabled !== "function") fail("INVALID_INPUT");
+      const path = storagePath(platformRoot);
+      let db: Database | undefined;
+      try {
+        db = new Database(path, { strict: true });
+        db.exec("PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA trusted_schema=OFF;");
+        const database = db;
+        database.transaction(() => {
+          const version = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version;
+          if (version !== 0 && version !== 4) fail("UNAVAILABLE");
+          if (version === 0) {
+            if (database.query("SELECT name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'").get()) fail("UNAVAILABLE");
+            database.exec(SCHEMA);
+          }
+        }).immediate();
+        // Change journaling only after rejecting unsupported databases without rewriting them.
+        database.exec("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;");
+        for (const suffix of ["", "-wal", "-shm", "-journal"]) privateFile(path + suffix);
+        return new PersonalControlStore(database, opts.isUserEnabled.bind(options) as (userId: string) => boolean);
+      } catch (error) {
+        try { db?.close(); } catch { /* Keep cleanup details out of errors. */ }
+        throw error;
+      }
+    });
+  }
+  close(): void { guarded(() => {
+    if (this.#spawning) fail("UNAVAILABLE");
+    if (!this.#closed) { this.#db.close(); this.#closed = true; }
+  }); }
+  #decision<T>(userId: string, now: number | undefined, fn: (time: number) => T): T {
+    return this.#cleanupDecision(userId, now, (time) => {
+      if (this.#isUserEnabled(userId) !== true) fail("NOT_FOUND");
+      return fn(time);
+    });
+  }
+  /** Bounded cleanup-only callers below; never used to grant authority to a disabled owner. */
+  #cleanupDecision<T>(userId: string, now: number | undefined, fn: (time: number) => T): T {
+    return guarded(() => {
+      uuid(userId);
+      if (this.#closed || this.#spawning) fail("UNAVAILABLE");
+      return this.#db.transaction(() => fn(integer(now === undefined ? Date.now() : now))).immediate();
+    });
+  }
+  #account(userId: string, p: PersonalProvider): AccountRow | null {
+    return this.#db.query<AccountRow, [string, string]>("SELECT * FROM personal_accounts WHERE user_id=? AND provider=?").get(userId, p);
+  }
+  #ensureAccount(userId: string, p: PersonalProvider): AccountRow {
+    this.#db.query("INSERT OR IGNORE INTO personal_accounts(user_id,provider) VALUES(?,?)").run(userId, p);
+    return this.#account(userId, p)!;
+  }
+  #changed(changes: number): void { if (changes !== 1) fail("CONFLICT"); }
+  #binding(userId: string, p: PersonalProvider, generation: number): PersonalAccountView {
+    const row = this.#account(userId, p);
+    if (!row || row.state !== "connected" || row.generation !== generation || !row.identity_json) fail("CONFLICT");
+    return accountView(p, row);
+  }
+  #request(userId: string, requestId: string): RequestRow {
+    uuid(requestId);
+    const row = this.#db.query<RequestRow, [string, string]>("SELECT * FROM personal_requests WHERE request_id=? AND user_id=?").get(requestId, userId);
+    if (!row) fail("NOT_FOUND");
+    return row;
+  }
+  #pins(requestId: string): PinRow[] {
+    return this.#db.query<PinRow, [string]>("SELECT * FROM personal_request_accounts WHERE request_id=? ORDER BY provider").all(requestId);
+  }
+  #pin(requestId: string, p: PersonalProvider): PinRow {
+    const pin = this.#db.query<PinRow, [string, string]>("SELECT * FROM personal_request_accounts WHERE request_id=? AND provider=?").get(requestId, p);
+    if (!pin) fail("CONFLICT");
+    return pin;
+  }
+  #requestView(row: RequestRow): PersonalTaskRequest {
+    return { requestId: row.request_id, userId: row.user_id, source: JSON.parse(row.source_json) as PersonalRequestSource,
+      agent: JSON.parse(row.agent_json) as PersonalRequestAgent, policy: JSON.parse(row.policy_json) as PersonalTaskPolicy,
+      inputDigest: row.input_digest, accountPins: this.#pins(row.request_id).map(pinView), audience: "private",
+      createdAt: row.created_at, revision: row.revision, revokedAt: row.revoked_at };
+  }
+  #live(row: RequestRow): void { if (row.revoked_at !== null) fail("CONFLICT"); }
+  #assigned(row: RequestRow, assignment: PersonalRuntimeAssignment): void {
+    this.#boundRuntime(row);
+    if (row.runtime_json !== JSON.stringify(validateRuntime(assignment))) fail("CONFLICT");
+  }
+  #runtimeOwner(handle: PersonalRuntimeClaim): RuntimeOwner {
+    const owner = this.#runtimeClaims.get(handle);
+    if (!owner) fail("INVALID_INPUT");
+    return owner;
+  }
+  #runtimeSlot(row: RequestRow): RuntimeSlot | null {
+    return this.#db.query<RuntimeSlot, [string, string]>("SELECT * FROM personal_runtime_slots WHERE request_id=? AND user_id=?")
+      .get(row.request_id, row.user_id);
+  }
+  #runtimeResource(row: RequestRow): { slot: RuntimeSlot; claim: RuntimeClaimRow } {
+    const slot = this.#runtimeSlot(row);
+    if (!slot) fail("CONFLICT");
+    const claim = this.#db.query<RuntimeClaimRow, [string, number]>("SELECT * FROM personal_runtime_claims WHERE request_id=? AND generation=?")
+      .get(row.request_id, slot.generation);
+    if (!claim || claim.user_id !== row.user_id || claim.phase !== slot.phase) fail("CONFLICT");
+    return { slot, claim };
+  }
+  #ownedRuntime(owner: RuntimeOwner) {
+    const request = this.#request(owner.userId, owner.requestId);
+    const resource = this.#runtimeResource(request); const { claim, slot } = resource;
+    if (claim.ticket !== owner.ticket || claim.owner_nonce !== this.#ownerNonce || slot.generation !== owner.generation) fail("CONFLICT");
+    return { request, ...resource };
+  }
+  #boundRuntime(row: RequestRow): PersonalRuntimeAssignment {
+    this.#live(row);
+    const { slot, claim } = this.#runtimeResource(row);
+    if (slot.phase !== "bound" || claim.closed_at !== null || !claim.process_ref || !claim.connection_ref || !row.runtime_json) fail("CONFLICT");
+    const assignment = validateRuntime(JSON.parse(row.runtime_json));
+    if (assignment.processGeneration !== slot.generation || assignment.runtimeRunId !== row.runtime_run_id) fail("CONFLICT");
+    return assignment;
+  }
+  #runtimeConnection(owner: RuntimeOwner, connection: object): PersonalRuntimeConnectionScope {
+    const { request, claim } = this.#ownedRuntime(owner);
+    const assignment = this.#boundRuntime(request);
+    if (!owner.capture || owner.capture.connection !== connection || owner.capture.ref !== claim.connection_ref
+      || owner.capture.assignment !== request.runtime_json) fail("CONFLICT");
+    return Object.freeze({ userId: owner.userId, requestId: owner.requestId, assignment: Object.freeze(assignment) });
+  }
+  #moveRuntime(slot: RuntimeSlot, claim: RuntimeClaimRow, phase: RuntimePhase, closedAt: number | null = null): PersonalRuntimeFence {
+    const revision = next(slot.revision);
+    this.#changed(this.#db.query("UPDATE personal_runtime_claims SET phase=?,closed_at=? WHERE ticket=? AND phase=?")
+      .run(phase, closedAt, claim.ticket, claim.phase).changes);
+    this.#changed(this.#db.query("UPDATE personal_runtime_slots SET phase=?,revision=? WHERE request_id=? AND generation=? AND revision=? AND phase=?")
+      .run(phase, revision, slot.request_id, slot.generation, slot.revision, slot.phase).changes);
+    return Object.freeze({ generation: slot.generation, revision });
+  }
+  #descriptor(row: RequestRow, id: PersonalActionId): FrozenAction {
+    this.#live(row);
+    const policy = JSON.parse(row.policy_json) as PersonalTaskPolicy;
+    if (row.catalog_revision !== PERSONAL_ACTION_CATALOG_REVISION || policy.catalogRevision !== row.catalog_revision || !policy.actionIds.includes(id)) fail("CONFLICT");
+    const frozen = this.#db.query<{ descriptor_json: string }, [string, string]>(
+      "SELECT descriptor_json FROM personal_request_actions WHERE request_id=? AND action_id=?",
+    ).get(row.request_id, id);
+    const current = catalogAction(id);
+    if (!frozen || frozen.descriptor_json !== JSON.stringify(current)) fail("CONFLICT");
+    return current;
+  }
+  #usable(row: RequestRow, descriptor: FrozenAction, pin: PinRow): void {
+    if (pin.generation === null) fail("CONFLICT");
+    const account = this.#binding(row.user_id, descriptor.provider, pin.generation);
+    if (!samePrincipal(pin.identity_json, JSON.stringify(account.identity))
+      || !account.capabilities.some((c) => c.id === descriptor.requiredCapability && c.ready)) fail("CONFLICT");
+  }
+  #operation(row: RequestRow, operationId: string): OperationRow {
+    uuid(operationId);
+    const operation = this.#db.query<OperationRow, [string, string]>(
+      "SELECT * FROM personal_operations WHERE request_id=? AND operation_id=?",
+    ).get(row.request_id, operationId);
+    if (!operation) fail("NOT_FOUND");
+    return operation;
+  }
+  #activeOperation(row: RequestRow, operation: OperationRow): void {
+    this.#boundRuntime(row);
+    const descriptor = this.#operationDescriptor(row, operation);
+    const pin = this.#pin(row.request_id, descriptor.provider);
+    this.#usable(row, descriptor, pin);
+    if (operation.runtime_json !== row.runtime_json || operation.binding_generation !== pin.generation
+      || operation.identity_json !== pin.identity_json) fail("CONFLICT");
+  }
+  #operationDescriptor(row: RequestRow, operation: OperationRow): FrozenAction {
+    const descriptor = this.#descriptor(row, operation.action_id);
+    if (operation.provider !== descriptor.provider || operation.catalog_revision !== row.catalog_revision
+      || operation.descriptor_json !== JSON.stringify(descriptor) || operation.approval_class !== descriptor.approvalClass) fail("CONFLICT");
+    // Re-derive every business tuple field from the catalog, never trust a persisted/caller effect.
+    let prepared;
+    try { prepared = preparePersonalAction(operation.action_id, JSON.parse(operation.arguments_json)); } catch { fail("CONFLICT"); }
+    if (JSON.stringify(prepared.normalizedArguments) !== operation.arguments_json || prepared.argumentsDigest !== operation.digest
+      || prepared.targetSummary !== operation.target_summary || prepared.effectSummary !== operation.effect_summary
+      || JSON.stringify({ callId: operation.call_id, actionId: operation.action_id, arguments: prepared.normalizedArguments }) !== operation.admission_json) fail("CONFLICT");
+    return descriptor;
+  }
+  #clearApprovals(requestId: string, p?: PersonalProvider): void {
+    if (p === undefined) this.#db.query("DELETE FROM personal_approvals WHERE request_id=? AND state<>'consumed'").run(requestId);
+    else this.#db.query(`DELETE FROM personal_approvals WHERE request_id=? AND state<>'consumed' AND operation_id IN
+      (SELECT operation_id FROM personal_operations WHERE request_id=? AND provider=?)`).run(requestId, requestId, p);
+  }
+  #clearAccountApprovals(userId: string, p: PersonalProvider): void {
+    this.#db.query(`DELETE FROM personal_approvals WHERE state<>'consumed' AND operation_id IN
+      (SELECT o.operation_id FROM personal_operations o JOIN personal_requests r ON r.request_id=o.request_id WHERE r.user_id=? AND o.provider=?)`).run(userId, p);
+  }
+
+  #claimOwner(handle: PersonalProviderClaim): ClaimOwner {
+    const owner = this.#claims.get(handle);
+    if (!owner) fail("INVALID_INPUT");
+    return owner;
+  }
+  #intentOwner(handle: PersonalProcessIntent): IntentOwner {
+    const owner = this.#intents.get(handle);
+    if (!owner) fail("INVALID_INPUT");
+    return owner;
+  }
+  #claim(owner: ClaimOwner): ClaimRow {
+    const row = this.#db.query<ClaimRow, [string]>("SELECT * FROM personal_provider_claims WHERE ticket=?").get(owner.ticket);
+    const fence = this.#db.query<{ counter: number }, [string, string]>(
+      "SELECT counter FROM personal_provider_fences WHERE user_id=? AND provider=?").get(owner.userId, owner.provider);
+    if (!row || row.owner_nonce !== this.#ownerNonce || row.user_id !== owner.userId || row.provider !== owner.provider
+      || row.fence !== owner.fence || fence?.counter !== owner.fence || row.purpose !== owner.purpose || row.released_at !== null) fail("CONFLICT");
+    return row;
+  }
+  #grantClaim(owner: ClaimOwner, purpose: PersonalProviderPurpose): ClaimRow {
+    const row = this.#claim(owner);
+    if (row.purpose !== purpose || row.cancel || row.phase === "sealed" || row.phase === "cleanup_pending"
+      || this.#account(owner.userId, owner.provider)?.state === "revoking") fail("CONFLICT");
+    return row;
+  }
+  #allClosed(ticket: string): void {
+    if (this.#db.query("SELECT nonce FROM personal_process_intents WHERE ticket=? AND closed_at IS NULL").get(ticket)) fail("CONFLICT");
+  }
+  #candidate(owner: ClaimOwner, attemptId: string, generation: number): AccountRow {
+    text(attemptId); integer(generation, 1);
+    const claim = this.#grantClaim(owner, "auth");
+    const row = this.#account(owner.userId, owner.provider);
+    if (!row || row.attempt_id !== attemptId || row.candidate_generation !== generation
+      || claim.attempt_id !== attemptId || claim.generation !== generation) fail("CONFLICT");
+    return row;
+  }
+  #intent(owner: IntentOwner): IntentRow {
+    this.#claim(owner.claim);
+    const row = this.#db.query<IntentRow, [string]>("SELECT * FROM personal_process_intents WHERE nonce=?").get(owner.nonce);
+    if (!row || row.ticket !== owner.claim.ticket || row.snapshot_json !== owner.snapshot) fail("CONFLICT");
+    return row;
+  }
+  #arm(owner: ClaimOwner, snapshot: IntentSnapshot, time: number): PersonalProcessIntent {
+    this.#allClosed(owner.ticket);
+    const nonce = randomUUID(); const frozen = JSON.stringify(snapshot);
+    this.#changed(this.#db.query(`INSERT INTO personal_process_intents(nonce,ticket,request_id,operation_id,snapshot_json,phase,armed_at)
+      VALUES(?,?,?,?,?,'armed',?)`).run(nonce, owner.ticket, snapshot.kind === "operation" ? snapshot.requestId : null,
+        snapshot.kind === "operation" ? snapshot.operationId : null, frozen, time).changes);
+    this.#changed(this.#db.query("UPDATE personal_provider_claims SET phase='armed',generation=? WHERE ticket=?")
+      .run(snapshot.generation, owner.ticket).changes);
+    const handle = Object.freeze({}) as PersonalProcessIntent;
+    this.#intents.set(handle, { claim: owner, nonce, snapshot: frozen, attempted: false });
+    return handle;
+  }
+  /** CONFLICT includes a busy provider. Only explicit owner cleanup can release its durable slot. */
+  claimProvider(userId: string, p: PersonalProvider, purpose: PersonalProviderPurpose, now?: number): PersonalProviderClaim {
+    return this.#decision(userId, now, (time) => {
+      provider(p);
+      if (purpose !== "auth" && purpose !== "health" && purpose !== "operation") fail("INVALID_INPUT");
+      const account = this.#ensureAccount(userId, p);
+      if (account.state === "revoking" || account.attempt_id !== null
+        || this.#db.query("SELECT ticket FROM personal_provider_claims WHERE user_id=? AND provider=? AND released_at IS NULL").get(userId, p)) fail("CONFLICT");
+      const previous = this.#db.query<{ counter: number }, [string, string]>(
+        "SELECT counter FROM personal_provider_fences WHERE user_id=? AND provider=?").get(userId, p);
+      const fence = next(previous?.counter ?? 0); const ticket = randomUUID();
+      this.#db.query(`INSERT INTO personal_provider_fences(user_id,provider,counter) VALUES(?,?,?)
+        ON CONFLICT(user_id,provider) DO UPDATE SET counter=excluded.counter`).run(userId, p, fence);
+      this.#db.query(`INSERT INTO personal_provider_claims(ticket,owner_nonce,user_id,provider,fence,purpose,phase,generation,created_at)
+        VALUES(?,?,?,?,?,?,'reserved',?,?)`).run(ticket, this.#ownerNonce, userId, p, fence, purpose, account.generation, time);
+      const handle = Object.freeze({}) as PersonalProviderClaim;
+      this.#claims.set(handle, { ticket, userId, provider: p, fence, purpose });
+      return handle;
+    });
+  }
+  releaseClaim(handle: PersonalProviderClaim): void {
+    const owner = this.#claimOwner(handle);
+    this.#cleanupDecision(owner.userId, undefined, (time) => {
+      const claim = this.#claim(owner); this.#allClosed(owner.ticket);
+      const account = this.#account(owner.userId, owner.provider);
+      if (!account || account.attempt_id !== null || (claim.purpose === "auth" && claim.attempt_id !== null
+        && claim.phase !== "sealed" && !(claim.cancel && account.state === "revoking"))) fail("CONFLICT");
+      this.#changed(this.#db.query("UPDATE personal_provider_claims SET phase='released',released_at=? WHERE ticket=? AND released_at IS NULL")
+        .run(time, owner.ticket).changes);
+    });
+  }
+  armCandidate(handle: PersonalProviderClaim, attemptId: string, generation: number, now?: number): PersonalProcessIntent {
+    const owner = this.#claimOwner(handle);
+    return this.#decision(owner.userId, now, (time) => {
+      const account = this.#candidate(owner, attemptId, generation);
+      return this.#arm(owner, { kind: "auth", attemptId, generation, accountHash: snapshotHash(account) }, time);
+    });
+  }
+  armHealth(handle: PersonalProviderClaim, expectedGeneration: number, now?: number): PersonalProcessIntent {
+    const owner = this.#claimOwner(handle);
+    return this.#decision(owner.userId, now, (time) => {
+      const claim = this.#grantClaim(owner, "health"); integer(expectedGeneration, 1);
+      this.#binding(owner.userId, owner.provider, expectedGeneration);
+      if (claim.generation !== expectedGeneration) fail("CONFLICT");
+      return this.#arm(owner, { kind: "health", attemptId: null, generation: expectedGeneration,
+        accountHash: snapshotHash(this.#account(owner.userId, owner.provider)) }, time);
+    });
+  }
+  /** Outer IMMEDIATE + releaseOperation's nested SAVEPOINT; never an inner COMMIT. */
+  armOperation(handle: PersonalProviderClaim, requestId: string, operationId: string, assignment: PersonalRuntimeAssignment,
+    expectedOperationRevision: number, approvalId: string | null, now?: number): PersonalProcessIntent {
+    const owner = this.#claimOwner(handle);
+    return this.#decision(owner.userId, now, (time) => {
+      this.#grantClaim(owner, "operation"); this.#allClosed(owner.ticket);
+      const request = this.#request(owner.userId, requestId); const operation = this.#operation(request, operationId);
+      if (operation.provider !== owner.provider) fail("CONFLICT");
+      const approval = approvalId === null ? null : this.#approval(request, approvalId);
+      this.releaseOperation(owner.userId, requestId, operationId, assignment, expectedOperationRevision, approvalId, time);
+      const released = this.#operation(request, operationId);
+      return this.#arm(owner, { kind: "operation", generation: released.binding_generation!, requestId, operationId,
+        requestHash: requestAuthorityHash(request), operationHash: snapshotHash(released), approvalId,
+        approvedHash: approval ? snapshotHash(approval) : null,
+        consumedHash: approval ? snapshotHash({ ...approval, state: "consumed", revision: next(approval.revision) }) : null }, time);
+    });
+  }
+  #authority(owner: IntentOwner, firstStartTime?: number): IntentRow {
+    const claim = this.#grantClaim(owner.claim, owner.claim.purpose); const intent = this.#intent(owner);
+    if (intent.cancel || intent.closed_at !== null || (intent.phase !== "armed" && intent.phase !== "spawned")) fail("CONFLICT");
+    const snapshot = JSON.parse(owner.snapshot) as IntentSnapshot;
+    if (snapshot.kind !== claim.purpose || snapshot.generation !== claim.generation) fail("CONFLICT");
+    if (snapshot.kind === "operation") {
+      if (intent.request_id !== snapshot.requestId || intent.operation_id !== snapshot.operationId) fail("CONFLICT");
+      const request = this.#request(owner.claim.userId, snapshot.requestId);
+      const operation = this.#operation(request, snapshot.operationId);
+      this.#activeOperation(request, operation);
+      if (operation.provider !== owner.claim.provider || requestAuthorityHash(request) !== snapshot.requestHash
+        || snapshotHash(operation) !== snapshot.operationHash || operation.released_at === null) fail("CONFLICT");
+      if (snapshot.approvalId !== null) {
+        const approval = this.#approval(request, snapshot.approvalId);
+        // Consumed is REQUIRED; rechecking for approved here would invalidate every armed write.
+        if (approval.state !== "consumed" || snapshotHash(approval) !== snapshot.consumedHash
+          || snapshotHash({ ...approval, state: "approved", revision: approval.revision - 1 }) !== snapshot.approvedHash) fail("CONFLICT");
+        // Final pre-start check only. A consumed approval is not an ongoing process/credential lease.
+        if (firstStartTime !== undefined && (firstStartTime < approval.created_at || firstStartTime >= approval.expires_at)) fail("CONFLICT");
+      } else if (operation.approval_class !== "admission") fail("CONFLICT");
+    } else {
+      const account = snapshot.kind === "auth" ? this.#candidate(owner.claim, snapshot.attemptId!, snapshot.generation)
+        : this.#account(owner.claim.userId, owner.claim.provider);
+      if (!account || snapshotHash(account) !== snapshot.accountHash) fail("CONFLICT");
+      if (snapshot.kind === "health") this.#binding(owner.claim.userId, owner.claim.provider, snapshot.generation);
+    }
+    return intent;
+  }
+  /**
+   * TRUSTED ProcessHost synchronous supervisor.start closure only: no async/network/wait under lock.
+   * The host retains the real supervisor handle even if this callback/COMMIT fails, and stops it.
+   * SQLite cannot constrain malicious trusted host I/O outside this API. No OS cleanup is inferred.
+   */
+  startClaimedProcess(handle: PersonalProcessIntent, start: () => string, now?: number): string {
+    const owner = this.#intentOwner(handle);
+    return this.#decision(owner.claim.userId, now, (time) => {
+      if (owner.attempted) fail("CONFLICT");
+      const intent = this.#authority(owner, time);
+      if (intent.phase !== "armed") fail("CONFLICT");
+      if (typeof start !== "function" || isProxy(start) || isAsyncFunction(start)
+        || Object.getPrototypeOf(start) === ASYNC_FUNCTION_PROTOTYPE) fail("INVALID_INPUT");
+      // Permanent in-memory latch survives callback failure AND transaction rollback/commit failure.
+      owner.attempted = true;
+      let supervisor: string;
+      this.#spawning = true;
+      try { supervisor = start(); } finally { this.#spawning = false; }
+      // No property access/thenable assimilation. Random opaque Runtime handle, never a numeric PID.
+      if (typeof supervisor !== "string" || !/^[A-Za-z0-9_-]{16,128}$/.test(supervisor) || /^\d+$/.test(supervisor)) fail("INVALID_INPUT");
+      this.#changed(this.#db.query("UPDATE personal_process_intents SET phase='spawned',supervisor_handle=? WHERE nonce=? AND phase='armed' AND closed_at IS NULL")
+        .run(supervisor, owner.nonce).changes);
+      this.#changed(this.#db.query("UPDATE personal_provider_claims SET phase='spawned' WHERE ticket=?").run(owner.claim.ticket).changes);
+      return supervisor;
+    });
+  }
+  /**
+   * Call AFTER the spawn gate, never from inside it. Nonmutating, snapshot read with scoped timeout=0.
+   * ProcessHost owns polling/last-success and its 250ms authority_unavailable stop rule; not this DB.
+   */
+  readClaimAuthority(handle: PersonalProcessIntent): PersonalClaimAuthority {
+    const owner = this.#intentOwner(handle);
+    if (this.#closed || this.#spawning || this.#db.inTransaction) return "unavailable";
+    try {
+      this.#db.exec("PRAGMA busy_timeout=0");
+      return this.#db.transaction((): PersonalClaimAuthority => {
+        if (this.#isUserEnabled(owner.claim.userId) !== true) return "cancel";
+        this.#authority(owner); return "allowed";
+      }).deferred();
+    } catch (error) {
+      return error instanceof PersonalControlError && (error.code === "CONFLICT" || error.code === "NOT_FOUND") ? "cancel" : "unavailable";
+    } finally { this.#db.exec("PRAGMA busy_timeout=5000"); }
+  }
+  /** Unknown cleanup holds both slot and armed record; cannot be used as release/closed proof. */
+  markClaimCleanupPending(handle: PersonalProcessIntent): void {
+    const owner = this.#intentOwner(handle);
+    this.#cleanupDecision(owner.claim.userId, undefined, () => {
+      const intent = this.#intent(owner); if (intent.closed_at !== null) fail("CONFLICT");
+      this.#changed(this.#db.query("UPDATE personal_process_intents SET phase='cleanup_pending' WHERE nonce=?").run(owner.nonce).changes);
+      this.#changed(this.#db.query("UPDATE personal_provider_claims SET phase='cleanup_pending' WHERE ticket=?").run(owner.claim.ticket).changes);
+    });
+  }
+  /**
+   * TRUSTED ProcessHost-only assertion, NEVER expose via HTTP/serialized boolean. DB cannot prove OS
+   * exit: host calls only after retained supervisor.wait positive closure (or positive no-process
+   * proof for an armed but unstarted intent). Unknown cleanup MUST remain pending, including on boot.
+   */
+  acknowledgeClaimClosed(handle: PersonalProcessIntent): void {
+    const owner = this.#intentOwner(handle);
+    this.#cleanupDecision(owner.claim.userId, undefined, (time) => {
+      const intent = this.#intent(owner); if (intent.closed_at !== null) return;
+      this.#changed(this.#db.query("UPDATE personal_process_intents SET phase='closed',closed_at=? WHERE nonce=? AND closed_at IS NULL")
+        .run(time, owner.nonce).changes);
+      this.#changed(this.#db.query("UPDATE personal_provider_claims SET phase='reserved' WHERE ticket=?").run(owner.claim.ticket).changes);
+    });
+  }
+
+  accounts(userId: string): PersonalAccountView[] {
+    return this.#decision(userId, undefined, () => PROVIDERS.map((p) => accountView(p, this.#account(userId, p))));
+  }
+  currentBinding(userId: string, p: PersonalProvider, expectedGeneration: number): PersonalAccountView {
+    return this.#decision(userId, undefined, () => this.#binding(userId, provider(p), integer(expectedGeneration, 1)));
+  }
+  /** Claim-owned candidate only; never silently supersedes an unresolved attempt. */
+  beginCandidate(handle: PersonalProviderClaim, attemptId: string, now?: number): PersonalCandidate {
+    const owner = this.#claimOwner(handle); const { userId, provider: p } = owner;
+    return this.#decision(userId, now, () => {
+      text(attemptId); const claim = this.#grantClaim(owner, "auth"); this.#allClosed(owner.ticket);
+      const row = this.#account(userId, p);
+      if (!row || row.attempt_id !== null || claim.attempt_id !== null) fail("CONFLICT");
+      const generation = next(row.counter);
+      this.#changed(this.#db.query(`UPDATE personal_accounts SET counter=?,revision=?,attempt_id=?,candidate_generation=?
+        WHERE user_id=? AND provider=? AND revision=?`).run(generation, next(row.revision), attemptId, generation, userId, p, row.revision).changes);
+      this.#changed(this.#db.query("UPDATE personal_provider_claims SET attempt_id=?,generation=? WHERE ticket=?")
+        .run(attemptId, generation, owner.ticket).changes);
+      return { generation };
+    });
+  }
+  /** Publish only after all intents are positively closed. Consumed approvals are retained intact. */
+  activateCandidate(handle: PersonalProviderClaim, attemptId: string, generation: number,
+    identity: PersonalExternalIdentity, capabilities: PersonalCapability[], now?: number): PersonalAccountView {
+    const owner = this.#claimOwner(handle); const { userId, provider: p } = owner;
+    return this.#decision(userId, now, (time) => {
+      const row = this.#candidate(owner, attemptId, generation); this.#allClosed(owner.ticket);
+      const id = validateIdentity(identity); const caps = validateCapabilities(capabilities, p);
+      this.#changed(this.#db.query(`UPDATE personal_accounts SET generation=?,state='connected',identity_json=?,capabilities_json=?,
+        checked_at=?,attempt_id=NULL,candidate_generation=NULL,revision=? WHERE user_id=? AND provider=? AND revision=?`)
+        .run(generation, JSON.stringify(id), JSON.stringify(caps), time, next(row.revision), userId, p, row.revision).changes);
+      this.#changed(this.#db.query("UPDATE personal_provider_claims SET phase='sealed' WHERE ticket=?").run(owner.ticket).changes);
+      this.#clearAccountApprovals(userId, p);
+      return accountView(p, this.#account(userId, p));
+    });
+  }
+  /** Cleanup-only: a disabled owner may discard its exact closed candidate, never publish it. */
+  cancelCandidate(handle: PersonalProviderClaim, attemptId: string, generation: number, now?: number): void {
+    const owner = this.#claimOwner(handle); const { userId, provider: p } = owner;
+    this.#cleanupDecision(userId, now, () => {
+      const row = this.#candidate(owner, attemptId, generation); this.#allClosed(owner.ticket);
+      this.#changed(this.#db.query(`UPDATE personal_accounts SET attempt_id=NULL,candidate_generation=NULL,revision=?
+        WHERE user_id=? AND provider=? AND revision=?`).run(next(row.revision), userId, p, row.revision).changes);
+      this.#changed(this.#db.query("UPDATE personal_provider_claims SET phase='sealed' WHERE ticket=?").run(owner.ticket).changes);
+    });
+  }
+  /** Health never changes the principal or generation. Public expired/unsupported transitions deferred. */
+  recordHealth(handle: PersonalProviderClaim, expectedGeneration: number, result: PersonalHealthResult, now?: number): PersonalAccountView {
+    const owner = this.#claimOwner(handle); const { userId, provider: p } = owner;
+    return this.#decision(userId, now, (time) => {
+      const claim = this.#grantClaim(owner, "health"); this.#allClosed(owner.ticket); integer(expectedGeneration, 1);
+      this.#binding(userId, p, expectedGeneration);
+      if (claim.generation !== expectedGeneration) fail("CONFLICT");
+      const row = this.#account(userId, p)!;
+      // Validate exact own data properties before inspecting the discriminant (no accessors/proxies).
+      let value: Record<string, unknown>;
+      try { value = fields(result, ["status"]); } catch { value = fields(result, ["status", "identity", "capabilities"]); }
+      let caps: PersonalCapability[];
+      if (value.status === "unavailable" && !Object.hasOwn(value, "identity")) caps = unavailableCapabilities(p, "unavailable");
+      else if (value.status === "verified" && Object.hasOwn(value, "identity")) {
+        const id = validateIdentity(value.identity); const verified = validateCapabilities(value.capabilities, p);
+        caps = samePrincipal(row.identity_json, JSON.stringify(id)) ? verified : unavailableCapabilities(p, "identity_mismatch");
+      } else fail("INVALID_INPUT");
+      this.#changed(this.#db.query(`UPDATE personal_accounts SET capabilities_json=?,checked_at=?,revision=?
+        WHERE user_id=? AND provider=? AND revision=?`).run(JSON.stringify(caps), time, next(row.revision), userId, p, row.revision).changes);
+      this.#changed(this.#db.query("UPDATE personal_provider_claims SET phase='sealed' WHERE ticket=?").run(owner.ticket).changes);
+      return accountView(p, this.#account(userId, p));
+    });
+  }
+  /** Immediate authorization fence, not a claim of process or filesystem cleanup. */
+  beginRevoke(userId: string, p: PersonalProvider, now?: number): PersonalRevoke {
+    return this.#decision(userId, now, () => {
+      provider(p); const row = this.#ensureAccount(userId, p); const generation = next(row.counter);
+      this.#changed(this.#db.query(`UPDATE personal_accounts SET counter=?,generation=?,revision=?,state='revoking',
+        attempt_id=NULL,candidate_generation=NULL WHERE user_id=? AND provider=? AND revision=?`)
+        .run(generation, generation, next(row.revision), userId, p, row.revision).changes);
+      this.#clearAccountApprovals(userId, p);
+      this.#db.query("UPDATE personal_provider_claims SET cancel=1 WHERE user_id=? AND provider=? AND released_at IS NULL").run(userId, p);
+      this.#db.query(`UPDATE personal_process_intents SET cancel=1 WHERE ticket IN
+        (SELECT ticket FROM personal_provider_claims WHERE user_id=? AND provider=? AND released_at IS NULL)`).run(userId, p);
+      return { generation, state: "revoking" };
+    });
+  }
+  /** Trusted service assertion of confirmed cleanup. SQLite cannot verify OS process cleanup. */
+  finishRevoke(userId: string, p: PersonalProvider, expectedGeneration: number, now?: number): PersonalAccountView {
+    return this.#cleanupDecision(userId, now, (time) => {
+      provider(p); integer(expectedGeneration, 1);
+      const row = this.#account(userId, p);
+      if (!row || row.state !== "revoking" || row.generation !== expectedGeneration || row.counter !== expectedGeneration || row.attempt_id !== null
+        || this.#db.query("SELECT ticket FROM personal_provider_claims WHERE user_id=? AND provider=? AND released_at IS NULL").get(userId, p)) fail("CONFLICT");
+      this.#changed(this.#db.query(`UPDATE personal_accounts SET state='not_connected',identity_json=NULL,capabilities_json=NULL,
+        checked_at=?,revision=? WHERE user_id=? AND provider=? AND revision=?`).run(time, next(row.revision), userId, p, row.revision).changes);
+      return accountView(p, this.#account(userId, p));
+    });
+  }
+
+  /** Immutable source+Agent and caller idempotency identity; replay never reauthorizes mutable pins. */
+  admitRequest(userId: string, input: PersonalAdmissionInput, now?: number): PersonalTaskRequest {
+    return this.#decision(userId, now, (time) => {
+      const value = validateAdmission(input);
+      const matches = this.#db.query<RequestRow, [string, string, string]>(
+        "SELECT * FROM personal_requests WHERE source_key=? OR (user_id=? AND idempotency_key=?)",
+      ).all(value.sourceKey, userId, value.idempotencyKey);
+      if (matches.length) {
+        const row = matches[0]!;
+        if (matches.length !== 1 || row.user_id !== userId || row.admission_json !== value.admission) fail("CONFLICT");
+        return this.#requestView(row);
+      }
+      const descriptors = value.policy.actionIds.map(catalogAction);
+      const providers = [...new Set(descriptors.map((d) => d.provider))].sort();
+      const accounts = providers.map((p) => this.#ensureAccount(userId, p));
+      if (accounts.some((account) => account.state === "revoking")) fail("CONFLICT");
+      const requestId = randomUUID();
+      this.#db.query(`INSERT INTO personal_requests(request_id,user_id,source_key,idempotency_key,admission_json,
+        source_json,agent_json,input,input_digest,policy_json,catalog_revision,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`)
+        .run(requestId, userId, value.sourceKey, value.idempotencyKey, value.admission, JSON.stringify(value.source),
+          JSON.stringify(value.agent), value.input, value.digest, JSON.stringify(value.policy), value.policy.catalogRevision, time);
+      for (const account of accounts) {
+        const connected = account.state === "connected";
+        this.#db.query("INSERT INTO personal_request_accounts(request_id,user_id,provider,generation,identity_json) VALUES(?,?,?,?,?)")
+          .run(requestId, userId, account.provider, connected ? account.generation : null, connected ? account.identity_json : null);
+      }
+      for (const descriptor of descriptors) this.#db.query("INSERT INTO personal_request_actions(request_id,action_id,provider,descriptor_json) VALUES(?,?,?,?)")
+        .run(requestId, descriptor.actionId, descriptor.provider, JSON.stringify(descriptor));
+      return this.#requestView(this.#request(userId, requestId));
+    });
+  }
+  readRequest(userId: string, requestId: string): PersonalTaskRequest {
+    return this.#decision(userId, undefined, () => this.#requestView(this.#request(userId, requestId)));
+  }
+  listRequests(userId: string, limit: number): PersonalTaskRequest[] {
+    return this.#decision(userId, undefined, () => {
+      integer(limit, 1); if (limit > 100) fail("INVALID_INPUT");
+      return this.#db.query<RequestRow, [string, number]>("SELECT * FROM personal_requests WHERE user_id=? ORDER BY created_at DESC,request_id ASC LIMIT ?")
+        .all(userId, limit).map((row) => this.#requestView(row));
+    });
+  }
+  authoritativeRequest(userId: string, requestId: string): PersonalAuthoritativeRequest {
+    return this.#decision(userId, undefined, () => {
+      const row = this.#request(userId, requestId);
+      return { ...this.#requestView(row), input: row.input,
+        runtimeAssignment: row.runtime_json ? JSON.parse(row.runtime_json) as PersonalRuntimeAssignment : null };
+    });
+  }
+  /** Reserve BEFORE launching any model process. No TTL, PID test, adoption or implicit restart. */
+  reserveRuntimeStart(userId: string, requestId: string, expectedTaskRevision: number, now?: number): PersonalRuntimeClaim {
+    return this.#decision(userId, now, (time) => {
+      integer(expectedTaskRevision);
+      const row = this.#request(userId, requestId); this.#live(row);
+      if (row.revision !== expectedTaskRevision) fail("CONFLICT");
+      const prior = this.#runtimeSlot(row);
+      if (prior && this.#runtimeResource(row).claim.phase !== "closed") fail("CONFLICT");
+      if (this.#db.query("SELECT ticket FROM personal_runtime_claims WHERE request_id=? AND closed_at IS NULL").get(requestId)) fail("CONFLICT");
+      const generation = next(prior?.generation ?? 0); const revision = next(prior?.revision ?? 0); const ticket = randomUUID();
+      this.#db.query(`INSERT INTO personal_runtime_slots(request_id,user_id,generation,revision,phase) VALUES(?,?,?,?,'reserved')
+        ON CONFLICT(request_id) DO UPDATE SET generation=excluded.generation,revision=excluded.revision,phase='reserved'`)
+        .run(requestId, userId, generation, revision);
+      this.#db.query(`INSERT INTO personal_runtime_claims(ticket,owner_nonce,request_id,user_id,generation,phase,created_at)
+        VALUES(?,?,?,?,?,'reserved',?)`).run(ticket, this.#ownerNonce, requestId, userId, generation, time);
+      this.#changed(this.#db.query("UPDATE personal_requests SET revision=? WHERE request_id=? AND revision=?")
+        .run(next(row.revision), requestId, expectedTaskRevision).changes);
+      const handle = Object.freeze({}) as PersonalRuntimeClaim;
+      this.#runtimeClaims.set(handle, { ticket, userId, requestId, generation, attempted: false });
+      return handle;
+    });
+  }
+  /**
+   * Trusted manager's synchronous start only, under the same IMMEDIATE gate as recovery/revoke.
+   * Retain the real supervisor outside this callback for positive cleanup even if callback/COMMIT
+   * fails. Never await or assimilate returned promises/thenables; uncertainty keeps this slot held.
+   */
+  startReservedRuntime(handle: PersonalRuntimeClaim, start: () => string, now?: number): string {
+    const owner = this.#runtimeOwner(handle);
+    return this.#decision(owner.userId, now, () => {
+      const { request, slot, claim } = this.#ownedRuntime(owner); this.#live(request);
+      if (owner.attempted || claim.phase !== "reserved") fail("CONFLICT");
+      if (typeof start !== "function" || isProxy(start) || isAsyncFunction(start)
+        || Object.getPrototypeOf(start) === ASYNC_FUNCTION_PROTOTYPE) fail("INVALID_INPUT");
+      owner.attempted = true; // Permanent, including after SQLite rollback.
+      let processRef: string;
+      this.#spawning = true;
+      try { processRef = start(); } finally { this.#spawning = false; }
+      if (typeof processRef !== "string" || !/^[A-Za-z0-9_-]{16,128}$/.test(processRef) || /^\d+$/.test(processRef)) fail("INVALID_INPUT");
+      this.#changed(this.#db.query("UPDATE personal_runtime_claims SET process_ref=? WHERE ticket=? AND phase='reserved'")
+        .run(processRef, owner.ticket).changes);
+      this.#moveRuntime(slot, claim, "starting");
+      return processRef;
+    });
+  }
+  /**
+   * Parent captures the actual connection object, NEVER a browser/worker JSON object. First bound
+   * logical IDs are immutable. Capture survives COMMIT uncertainty and cannot switch connections.
+   */
+  bindReservedRuntime(handle: PersonalRuntimeClaim, connection: object, logical: PersonalRuntimeLogicalIds, now?: number): PersonalTaskRequest {
+    const owner = this.#runtimeOwner(handle);
+    return this.#decision(owner.userId, now, () => {
+      if (!connection || typeof connection !== "object" || isProxy(connection)) fail("INVALID_INPUT");
+      const ids = fields(logical, ["runtimeRunId", "executionRunId"]);
+      const runtime = { runtimeRunId: text(ids.runtimeRunId), executionRunId: text(ids.executionRunId), processGeneration: owner.generation };
+      const value = JSON.stringify(runtime);
+      const { request: row, slot, claim } = this.#ownedRuntime(owner); this.#live(row);
+      if (!owner.attempted || (claim.phase !== "starting" && claim.phase !== "bound")) fail("CONFLICT");
+      if (row.runtime_json !== null) {
+        const previous = validateRuntime(JSON.parse(row.runtime_json));
+        if (previous.runtimeRunId !== runtime.runtimeRunId || previous.executionRunId !== runtime.executionRunId) fail("CONFLICT");
+      }
+      if (owner.capture) {
+        if (owner.capture.connection !== connection || owner.capture.assignment !== value) fail("CONFLICT");
+      } else {
+        if (runtimeConnections.has(connection)) fail("CONFLICT");
+        if (this.#db.query("SELECT request_id FROM personal_requests WHERE runtime_run_id=? AND request_id<>?")
+          .get(runtime.runtimeRunId, owner.requestId)) fail("CONFLICT");
+        owner.capture = { connection, ref: randomUUID(), assignment: value };
+        runtimeConnections.add(connection);
+      }
+      if (claim.phase === "bound") {
+        this.#runtimeConnection(owner, connection);
+        return this.#requestView(row);
+      }
+      this.#changed(this.#db.query("UPDATE personal_requests SET runtime_json=?,runtime_run_id=?,revision=? WHERE request_id=? AND revision=?")
+        .run(value, runtime.runtimeRunId, next(row.revision), owner.requestId, row.revision).changes);
+      // Released execution fences and consumed reviews remain byte-identical across recovery.
+      const operations = this.#db.query<OperationRow, [string]>("SELECT * FROM personal_operations WHERE request_id=? AND released_at IS NULL").all(owner.requestId);
+      for (const operation of operations) {
+        this.#changed(this.#db.query("UPDATE personal_operations SET runtime_json=?,revision=? WHERE operation_id=? AND revision=? AND released_at IS NULL")
+          .run(value, next(operation.revision), operation.operation_id, operation.revision).changes);
+        this.#db.query("DELETE FROM personal_approvals WHERE operation_id=? AND state<>'consumed'").run(operation.operation_id);
+      }
+      this.#changed(this.#db.query("UPDATE personal_runtime_claims SET connection_ref=? WHERE ticket=? AND phase='starting'")
+        .run(owner.capture.ref, owner.ticket).changes);
+      this.#moveRuntime(slot, claim, "bound");
+      return this.#requestView(this.#request(owner.userId, owner.requestId));
+    });
+  }
+  /** No execution grant: manager must assert this exact parent connection before operation APIs. */
+  assertRuntimeConnection(handle: PersonalRuntimeClaim, connection: object): PersonalRuntimeConnectionScope {
+    const owner = this.#runtimeOwner(handle);
+    return this.#decision(owner.userId, undefined, () => this.#runtimeConnection(owner, connection));
+  }
+  #fenceRuntime(row: RequestRow): PersonalRuntimeFence {
+    const { slot, claim } = this.#runtimeResource(row);
+    if (slot.phase === "closed") fail("CONFLICT");
+    // Task recovery must not poison a reusable provider claim or modify closed intent history.
+    this.#db.query("UPDATE personal_process_intents SET cancel=1 WHERE request_id=? AND closed_at IS NULL").run(row.request_id);
+    return slot.phase === "cleanup_pending" ? Object.freeze({ generation: slot.generation, revision: slot.revision })
+      : this.#moveRuntime(slot, claim, "cleanup_pending");
+  }
+  /** Fence BEFORE cleanup, even for a graceful restart. Disabled/revoked owners may only clean up. */
+  beginRuntimeRecovery(userId: string, requestId: string, expectedGeneration: number, expectedTaskRevision: number, now?: number): PersonalRuntimeFence {
+    return this.#cleanupDecision(userId, now, () => {
+      integer(expectedGeneration, 1); integer(expectedTaskRevision);
+      const row = this.#request(userId, requestId);
+      if (row.revision !== expectedTaskRevision || this.#runtimeSlot(row)?.generation !== expectedGeneration) fail("CONFLICT");
+      const fence = this.#fenceRuntime(row);
+      this.#changed(this.#db.query("UPDATE personal_requests SET revision=? WHERE request_id=? AND revision=?")
+        .run(next(row.revision), requestId, row.revision).changes);
+      return fence;
+    });
+  }
+  /**
+   * TRUSTED MANAGER ONLY: positive wait/IPC closure assertion for THIS retained process, after ALL
+   * task effects are positively closed. Never expose as an HTTP boolean. New stores cannot assert
+   * an old owner's closure, even after a guardian physically killed it; attestation is a future gate.
+   */
+  acknowledgeRuntimeClosed(handle: PersonalRuntimeClaim): void {
+    const owner = this.#runtimeOwner(handle);
+    this.#cleanupDecision(owner.userId, undefined, (time) => {
+      const { slot, claim } = this.#ownedRuntime(owner);
+      if (!owner.attempted || claim.phase !== "cleanup_pending") fail("CONFLICT");
+      if (this.#db.query("SELECT nonce FROM personal_process_intents WHERE request_id=? AND closed_at IS NULL").get(owner.requestId)) fail("CONFLICT");
+      this.#moveRuntime(slot, claim, "closed", time);
+    });
+    // Invalidate only AFTER durable COMMIT. Retain the WeakSet tombstone to prohibit connection reuse.
+    delete owner.capture;
+  }
+  /** No OS assertion needed ONLY when this owner never attempted start. Rollback is not that proof. */
+  cancelReservedRuntime(handle: PersonalRuntimeClaim): void {
+    const owner = this.#runtimeOwner(handle);
+    this.#cleanupDecision(owner.userId, undefined, (time) => {
+      const { slot, claim } = this.#ownedRuntime(owner);
+      if (owner.attempted || claim.process_ref !== null || claim.connection_ref !== null
+        || (claim.phase !== "reserved" && claim.phase !== "cleanup_pending")) fail("CONFLICT");
+      this.#moveRuntime(slot, claim, "closed", time);
+    });
+  }
+  revokeRequest(userId: string, requestId: string, now?: number): PersonalTaskRequest {
+    return this.#decision(userId, now, (time) => {
+      const row = this.#request(userId, requestId);
+      if (row.revoked_at !== null) return this.#requestView(row);
+      this.#changed(this.#db.query("UPDATE personal_requests SET revoked_at=?,revision=? WHERE request_id=? AND revision=?")
+        .run(time, next(row.revision), requestId, row.revision).changes);
+      this.#clearApprovals(requestId);
+      // A provider claim can serve another task after positive closure; never poison its slot.
+      const runtime = this.#runtimeSlot(row);
+      if (runtime && runtime.phase !== "closed") this.#fenceRuntime(row);
+      this.#db.query("UPDATE personal_process_intents SET cancel=1 WHERE request_id=? AND closed_at IS NULL").run(requestId);
+      return this.#requestView(this.#request(userId, requestId));
+    });
+  }
+  #updatePin(userId: string, requestId: string, expectedRevision: number, p: PersonalProvider, generation: number, revalidate: boolean): PersonalTaskRequest {
+    integer(expectedRevision); provider(p); integer(generation, 1);
+    const row = this.#request(userId, requestId); this.#live(row);
+    const pin = this.#pin(requestId, p);
+    if (row.revision !== expectedRevision || (revalidate ? pin.generation === null : pin.generation !== null)) fail("CONFLICT");
+    const account = this.#binding(userId, p, generation);
+    const identity = JSON.stringify(account.identity);
+    if (revalidate && !samePrincipal(pin.identity_json, identity)) fail("CONFLICT");
+    // Generation always comes from the current parent account, never from model-selected authority.
+    this.#changed(this.#db.query("UPDATE personal_request_accounts SET generation=?,identity_json=? WHERE request_id=? AND provider=?")
+      .run(account.generation, identity, requestId, p).changes);
+    const operations = this.#db.query<OperationRow, [string, string]>(
+      "SELECT * FROM personal_operations WHERE request_id=? AND provider=? AND released_at IS NULL",
+    ).all(requestId, p);
+    for (const operation of operations) {
+      if (!revalidate && operation.binding_generation !== null) fail("CONFLICT");
+      this.#changed(this.#db.query("UPDATE personal_operations SET binding_generation=?,identity_json=?,revision=? WHERE operation_id=? AND revision=? AND released_at IS NULL")
+        .run(account.generation, identity, next(operation.revision), operation.operation_id, operation.revision).changes);
+    }
+    this.#changed(this.#db.query("UPDATE personal_requests SET revision=? WHERE request_id=? AND revision=?")
+      .run(next(row.revision), requestId, row.revision).changes);
+    this.#clearApprovals(requestId, p);
+    return this.#requestView(this.#request(userId, requestId));
+  }
+  /** First null pin only; atomically makes waiting operations eligible for current-account checks. */
+  bindRequestAccount(userId: string, requestId: string, expectedRequestRevision: number, p: PersonalProvider, generation: number): PersonalTaskRequest {
+    return this.#decision(userId, undefined, () => this.#updatePin(userId, requestId, expectedRequestRevision, p, generation, false));
+  }
+  /** Same subject+organization only. Released operations and consumed approvals are never repinned. */
+  revalidateRequestAccount(userId: string, requestId: string, expectedRequestRevision: number, p: PersonalProvider, generation: number): PersonalTaskRequest {
+    return this.#decision(userId, undefined, () => this.#updatePin(userId, requestId, expectedRequestRevision, p, generation, true));
+  }
+
+  registerOperation(userId: string, requestId: string, assignment: PersonalRuntimeAssignment, input: PersonalOperationInput, now?: number): PersonalOperationView {
+    return this.#decision(userId, now, (time) => {
+      const row = this.#request(userId, requestId); this.#assigned(row, assignment);
+      const value = validateOperation(input); const descriptor = this.#descriptor(row, value.descriptor.actionId);
+      const existing = this.#db.query<OperationRow, [string, string]>("SELECT * FROM personal_operations WHERE request_id=? AND call_id=?").get(requestId, value.callId);
+      if (existing) {
+        if (existing.admission_json !== value.admission) fail("CONFLICT");
+        // Metadata replay after pin changes or release is not new spawn permission.
+        return operationView(existing);
+      }
+      const pin = this.#pin(requestId, descriptor.provider);
+      if (this.#account(userId, descriptor.provider)?.state === "revoking") fail("CONFLICT");
+      if (pin.generation !== null) this.#usable(row, descriptor, pin);
+      const operationId = randomUUID();
+      this.#db.query(`INSERT INTO personal_operations(operation_id,request_id,call_id,admission_json,action_id,provider,
+        catalog_revision,descriptor_json,runtime_json,arguments_json,digest,binding_generation,identity_json,approval_class,
+        target_summary,effect_summary,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+        .run(operationId, requestId, value.callId, value.admission, descriptor.actionId, descriptor.provider,
+          row.catalog_revision, JSON.stringify(descriptor), row.runtime_json!, value.args, value.prepared.argumentsDigest,
+          pin.generation, pin.identity_json, descriptor.approvalClass, value.prepared.targetSummary, value.prepared.effectSummary, time);
+      return operationView(this.#operation(row, operationId));
+    });
+  }
+  readOperation(userId: string, requestId: string, operationId: string): PersonalOperationView {
+    return this.#decision(userId, undefined, () => operationView(this.#operation(this.#request(userId, requestId), operationId)));
+  }
+  authoritativeOperation(userId: string, requestId: string, operationId: string): PersonalAuthoritativeOperation {
+    return this.#decision(userId, undefined, () => authoritativeOperation(this.#operation(this.#request(userId, requestId), operationId)));
+  }
+  /** Current principal check for BOTH reads/writes, including released metadata. Not spawn permission. */
+  assertOperationActive(userId: string, requestId: string, operationId: string, assignment: PersonalRuntimeAssignment): PersonalAuthoritativeOperation {
+    return this.#decision(userId, undefined, () => {
+      const row = this.#request(userId, requestId); const operation = this.#operation(row, operationId);
+      this.#assigned(row, assignment); this.#activeOperation(row, operation);
+      return authoritativeOperation(operation);
+    });
+  }
+  /**
+   * Read-disclosure authority ONLY for released historical operations. Never release, arm, spawn,
+   * retry or repin the historical row. Only this read check ignores its old process generation;
+   * current task pins still need explicit same-principal revalidation after account reconnect.
+   */
+  authorizeOperationReplay(userId: string, requestId: string, operationId: string, handle: PersonalRuntimeClaim,
+    connection: object): Readonly<PersonalAuthoritativeOperation> {
+    const owner = this.#runtimeOwner(handle);
+    return this.#decision(userId, undefined, () => {
+      const row = this.#request(userId, requestId);
+      if (owner.userId !== userId || owner.requestId !== requestId) fail("CONFLICT");
+      const scope = this.#runtimeConnection(owner, connection);
+      const operation = this.#operation(row, operationId);
+      if (operation.released_at === null || operation.binding_generation === null) fail("CONFLICT");
+      const historical = validateRuntime(JSON.parse(operation.runtime_json));
+      if (historical.runtimeRunId !== scope.assignment.runtimeRunId || historical.executionRunId !== scope.assignment.executionRunId) fail("CONFLICT");
+      const descriptor = this.#operationDescriptor(row, operation); const pin = this.#pin(requestId, descriptor.provider);
+      this.#usable(row, descriptor, pin);
+      if (!samePrincipal(operation.identity_json, pin.identity_json)) fail("CONFLICT");
+      return Object.freeze(authoritativeOperation(operation));
+    });
+  }
+  #approval(row: RequestRow, approvalId: string): ApprovalRow {
+    uuid(approvalId);
+    const approval = this.#db.query<ApprovalRow, [string, string]>("SELECT * FROM personal_approvals WHERE request_id=? AND approval_id=?").get(row.request_id, approvalId);
+    if (!approval) fail("NOT_FOUND");
+    return approval;
+  }
+  #matchApproval(operation: OperationRow, approval: ApprovalRow, time: number): void {
+    if (operation.released_at !== null || operation.approval_class !== "caller_exact"
+      || approval.operation_id !== operation.operation_id || approval.operation_revision !== operation.revision
+      || approval.operation_json !== operationTuple(operation) || time < approval.created_at || time >= approval.expires_at) fail("CONFLICT");
+  }
+  /** One unconsumed review per write; expired reviews may be replaced only before release. */
+  createApproval(userId: string, requestId: string, operationId: string, assignment: PersonalRuntimeAssignment, now?: number): PersonalApprovalView {
+    return this.#decision(userId, now, (time) => {
+      const row = this.#request(userId, requestId); const operation = this.#operation(row, operationId);
+      this.#assigned(row, assignment); this.#activeOperation(row, operation);
+      if (operation.approval_class !== "caller_exact" || operation.released_at !== null) fail("CONFLICT");
+      const existing = this.#db.query<ApprovalRow, [string]>("SELECT * FROM personal_approvals WHERE operation_id=?").get(operationId);
+      if (existing) {
+        if (existing.state === "consumed" || time < existing.created_at) fail("CONFLICT");
+        if (time < existing.expires_at) { this.#matchApproval(operation, existing, time); return approvalView(existing); }
+        this.#changed(this.#db.query("DELETE FROM personal_approvals WHERE approval_id=? AND state<>'consumed'").run(existing.approval_id).changes);
+      }
+      const approvalId = randomUUID(); const expiresAt = integer(time + APPROVAL_TTL);
+      this.#db.query(`INSERT INTO personal_approvals(approval_id,request_id,operation_id,operation_revision,operation_json,created_at,expires_at)
+        VALUES(?,?,?,?,?,?,?)`).run(approvalId, requestId, operationId, operation.revision, operationTuple(operation), time, expiresAt);
+      return approvalView(this.#approval(row, approvalId));
+    });
+  }
+  /** Browser-authenticated caller CAS, never a model confirmation flag. Clock is sampled inside lock. */
+  approve(userId: string, requestId: string, approvalId: string, expectedApprovalRevision: number, now?: number): PersonalApprovalView {
+    return this.#decision(userId, now, (time) => {
+      integer(expectedApprovalRevision);
+      const row = this.#request(userId, requestId); this.#live(row);
+      const approval = this.#approval(row, approvalId); const operation = this.#operation(row, approval.operation_id);
+      this.#activeOperation(row, operation); this.#matchApproval(operation, approval, time);
+      if (approval.state !== "pending" || approval.revision !== expectedApprovalRevision) fail("CONFLICT");
+      this.#changed(this.#db.query("UPDATE personal_approvals SET state='approved',revision=? WHERE approval_id=? AND revision=? AND state='pending'")
+        .run(next(approval.revision), approvalId, expectedApprovalRevision).changes);
+      return approvalView({ ...approval, state: "approved", revision: next(approval.revision) });
+    });
+  }
+  /**
+   * Burn one authorization fence before execution, atomically with write approval consumption.
+   * A second release ALWAYS conflicts. Ledger primitive ONLY, not spawn permission. Production
+   * ProcessHost must use armOperation + startClaimedProcess and never retry released operations.
+   */
+  releaseOperation(userId: string, requestId: string, operationId: string, assignment: PersonalRuntimeAssignment,
+    expectedOperationRevision: number, approvalId: string | null, now?: number): PersonalOperationView {
+    return this.#decision(userId, now, (time) => {
+      integer(expectedOperationRevision);
+      if (approvalId !== null) uuid(approvalId);
+      const row = this.#request(userId, requestId); const operation = this.#operation(row, operationId);
+      this.#assigned(row, assignment); this.#activeOperation(row, operation);
+      if (operation.released_at !== null || operation.revision !== expectedOperationRevision) fail("CONFLICT");
+      if (operation.approval_class === "caller_exact") {
+        if (approvalId === null) fail("CONFLICT");
+        const approval = this.#approval(row, approvalId); this.#matchApproval(operation, approval, time);
+        if (approval.state !== "approved") fail("CONFLICT");
+        this.#changed(this.#db.query("UPDATE personal_approvals SET state='consumed',revision=? WHERE approval_id=? AND revision=? AND state='approved'")
+          .run(next(approval.revision), approvalId, approval.revision).changes);
+      } else if (approvalId !== null) fail("CONFLICT");
+      this.#changed(this.#db.query("UPDATE personal_operations SET released_at=?,revision=? WHERE operation_id=? AND revision=? AND released_at IS NULL")
+        .run(time, next(operation.revision), operationId, expectedOperationRevision).changes);
+      return operationView({ ...operation, released_at: time, revision: next(operation.revision) });
+    });
+  }
+}

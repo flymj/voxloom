@@ -37,20 +37,14 @@ test("autoScroll false leaves the viewport alone without changing form saves", a
   h.dispose();
 });
 
-test("personal integrations never scroll past the binding panel while manual editors still reveal", async () => {
+test("manual settings editors still reveal themselves", async () => {
+  // The auto-mounted integrations form is now covered in personal-account.test.ts.
   const h = await featureHarness("./features/settings/index.ts", "createSettingsPage", async path => {
     if (path === "/models") return { providers: {}, catalog: {} };
-    if (path === "/integrations") return { qcaEndpoint: "https://qca.test" };
-    if (path === "/api/auth/v1/dingtalk") return { challenge: null, bindings: [] };
     return {};
   });
   const click = async (label: string) => { h.button(label).click(); await flush(); };
-  await h.page.refresh(); await click("个人集成");
-  expect(h.byId("dingtalk-binding").isConnected).toBe(true);
-  expect(h.byId("integrations").scrollIntoViewCalls).toEqual([]);
-  await click("重新读取");
-  expect(h.byId("integrations").scrollIntoViewCalls).toEqual([]);
-  await click("模型与供应商"); await click("添加供应商");
+  await h.page.refresh(); await click("添加供应商");
   expect(h.byId("provider").scrollIntoViewCalls).toEqual([{ connected: true, options: { block: "start", behavior: "smooth" } }]);
   await click("添加模型");
   expect(h.byId("model").scrollIntoViewCalls).toHaveLength(1);

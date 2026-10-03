@@ -12,9 +12,8 @@ const writes = (h: any) => h.calls.filter((call: any) => call.options?.method &&
 const reads = (h: any) => h.calls.filter((call: any) => call.path === root && !call.options?.method);
 async function click(h: any, label: string) { h.button(label).click(); await flush(); }
 async function harness(extra?: (path: string, options: any) => unknown, operator = false) {
-  return featureHarness("./features/settings/index.ts", "createSettingsPage", async (path, options) => {
+  return featureHarness("./features/personal-account/index.ts", "createPersonalAccountPage", async (path, options) => {
     const result = extra?.(path, options); if (result !== undefined) return result;
-    if (path === "/models") return { providers: {}, catalog: {} };
     if (path === "/integrations") return { qcaEndpoint: "https://qca.test", qcaTokenConfigured: true };
     if (path === root) return { challenge: null, bindings: [] };
     if (path === root + "/challenges") return issue();
@@ -23,11 +22,11 @@ async function harness(extra?: (path: string, options: any) => unknown, operator
   }, operator);
 }
 async function open(extra?: (path: string, options: any) => unknown) {
-  const h = await harness(extra); await h.page.refresh(); await click(h, "个人集成");
+  const h = await harness(extra); await h.page.refresh(); await flush();
   expect(h.page.node.textContent).toContain("钉钉身份绑定"); return h;
 }
 
-// These are real settings-page interactions: only HTTP is replaced by fixtures.
+// These are real My account page interactions: only HTTP is replaced by fixtures.
 describe("个人钉钉身份绑定", () => {
   test("issue, observe, explicitly confirm and unbind follow the exact protocol", async () => {
     let observed = false;
@@ -136,10 +135,10 @@ describe("个人钉钉身份绑定", () => {
     await click(h, "解绑"); await click(h, "取消"); expect(writes(h)).toEqual([]); h.dispose();
   });
 
-  for (const next of ["tab", "leave", "dispose", "account", "operator", "refresh"]) test(`command and old controls are invalidated on ${next}`, async () => {
+  for (const next of ["leave-and-return", "leave", "dispose", "account", "operator", "refresh"]) test(`command and old controls are invalidated on ${next}`, async () => {
     const h = await open(); await click(h, "生成绑定码");
     const displayed = h.page.node.querySelector("pre")!, stale = [h.button("生成绑定码"), h.button("重新读取绑定状态"), h.button("取消本次绑定")];
-    if (next === "tab") await click(h, "模型与供应商");
+    if (next === "leave-and-return") { expect(await h.page.beforeLeave()).toBe(true); await h.page.refresh(); await flush(); }
     if (next === "leave") expect(await h.page.beforeLeave()).toBe(true);
     if (next === "dispose") h.dispose();
     if (next === "account") h.context.session.user.userId = "other";
@@ -148,7 +147,6 @@ describe("个人钉钉身份绑定", () => {
     const count = h.calls.length;
     for (const control of stale) control.dispatch("click"); await flush();
     expect(h.calls).toHaveLength(count); expect(displayed.textContent).toBe(""); expect(h.page.node.textContent).not.toContain(code);
-    if (next === "tab") { await click(h, "个人集成"); expect(h.page.node.textContent).not.toContain(code); }
     h.dispose();
   });
 
@@ -171,7 +169,7 @@ describe("个人钉钉身份绑定", () => {
     await click(h, action === "issue" ? "生成绑定码" : action === "refresh" ? "重新读取绑定状态" : "确认绑定");
     if (action === "confirm") await click(h, "确认");
     expect(h.page.isBusy()).toBe(true); expect(await h.page.beforeLeave()).toBe(false);
-    const count = h.calls.length; await click(h, "模型与供应商"); expect(h.calls).toHaveLength(count);
+    const count = h.calls.length; await click(h, "重新读取"); expect(h.calls).toHaveLength(count);
     if (invalidate === "account") h.context.session.user.userId = "other"; else h.dispose();
     gate.resolve(action === "issue" ? issue() : action === "refresh" ? { challenge: challenge("observed"), bindings: [] } : { binding: binding() }); await flush();
     expect(h.page.node.textContent).toBe(""); expect(h.calls).toHaveLength(count); expect(h.notices).toEqual([]); h.dispose();
@@ -230,12 +228,12 @@ describe("个人钉钉身份绑定", () => {
       if (path === root && saved) return gate.promise;
       return undefined;
     });
-    h.input("integrations-qcaToken", "new-key"); await click(h, "模型与供应商");
+    h.input("integrations-qcaToken", "new-key"); const leave = h.page.beforeLeave(); await flush();
     await click(h, "保存并离开"); await click(h, "确认");
     expect(writes(h)).toEqual([{ path: "/integrations", options: { method: "PATCH", body: { qcaEndpoint: "https://qca.test", qcaToken: "new-key" } } }]);
-    expect(h.page.node.textContent).toContain("模型目录为空");
+    expect(await leave).toBe(true); h.dispose();
     gate.resolve({ challenge: challenge("observed"), bindings: [] }); await flush();
-    expect(h.page.node.textContent).not.toContain("钉钉身份绑定"); h.dispose();
+    expect(h.page.node.textContent).not.toContain("钉钉身份绑定"); expect(h.page.node.textContent).not.toContain(identity.displayName);
   });
 
   test("dirty beforeLeave blocks old binding controls while the leave decision is pending", async () => {
@@ -253,6 +251,16 @@ describe("个人钉钉身份绑定", () => {
     h.input("integrations-qcaToken", "draft"); await click(h, "生成绑定码"); await click(h, "保存");
     expect(writes(h)).toHaveLength(1); expect(h.byId("integrations-qcaToken").value).toBe("draft");
     expect(h.document.body.querySelector("dialog")).toBeNull(); gate.resolve(issue()); await flush(); h.dispose();
+  });
+
+  test("binding actions cannot overlap an integration save or its confirmation and old commands are scrubbed", async () => {
+    const gate = deferred<unknown>();
+    const h = await open((path, options) => path === "/integrations" && options?.method ? gate.promise : undefined);
+    await click(h, "生成绑定码"); const displayed = h.page.node.querySelector("pre")!, generate = h.button("生成绑定码");
+    h.input("integrations-qcaToken", "new-key"); await click(h, "保存");
+    expect(displayed.textContent).toBe(""); generate.dispatch("click"); await flush(); expect(writes(h)).toHaveLength(1);
+    await click(h, "确认"); generate.dispatch("click"); await flush(); expect(writes(h)).toHaveLength(2);
+    expect(await h.page.beforeLeave()).toBe(false); gate.resolve({}); await flush(); expect(writes(h)).toHaveLength(2); h.dispose();
   });
 
   test("unknown payloads cannot imply successful binding or show arbitrary fields", async () => {

@@ -9,7 +9,7 @@ import { BUILTIN_AGENT_INSTRUCTIONS } from "voxloom:agent-instructions";
 export interface ListFilters { search: string; kind: string; enabled: string }
 export function createAgentList(filters: ListFilters, actions: {
   create(): void; reload(): void; select(id: string | null): void;
-  edit(id: string): void; toggle(agent: AgentRecord): void;
+  edit(id: string): void; toggle(agent: AgentRecord): void; openWorkspace?(id: string): void;
 }) {
   const node = el("section", "page"); node.dataset.design = "v2";
   const header = el("header", "page-head");
@@ -87,7 +87,11 @@ export function createAgentList(filters: ListFilters, actions: {
     const properties = el("dl", "properties");
     const targetProperties = agent.kind === "qca" ? [["远端 Agent", agent.qcaAgentId], ["远端环境", agent.qcaEnvironmentId]] : [["模型", agent.modelId]];
     for (const [key, value] of [["执行位置", agent.kind === "local" ? "本地 Agent" : "QCA Agent"], ...targetProperties, ["修订", "v" + agent.revision], ["状态", agent.enabled ? "已启用" : "已停用"], ["能力", agent.capabilityPacks.join(" · ")], ["知识库", agent.knowloomKbs.join("、") || "未关联"], ["技能", agent.skills.map(skill => skill.name).join("、") || "未绑定"], ["PZone", agent.pzoneAccess]]) { properties.append(el("dt", "", key), el("dd", "", value)); }
-    const buttons = el("div", "buttons"); const edit = button("完整配置", () => actions.edit(agent.agentId), "button primary");
+    const buttons = el("div", "buttons"); const edit = button("完整配置", () => actions.edit(agent.agentId), actions.openWorkspace ? "button" : "button primary");
+    if (actions.openWorkspace) {
+      const workspace = button("打开工作区", () => actions.openWorkspace?.(agent.agentId), "button primary");
+      workspace.disabled = busy; buttons.append(workspace);
+    }
     // Capture the displayed target; never read selection after confirmation.
     const toggle = button(agent.enabled ? "停用 Agent" : "启用 Agent", () => actions.toggle(structuredClone(agent)));
     edit.disabled = busy; toggle.disabled = busy; buttons.append(edit, toggle);

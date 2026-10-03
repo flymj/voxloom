@@ -1,12 +1,12 @@
 ---
 status: approved-for-implementation
-revision: 3
+revision: 5
 date: 2026-10-03
 scope: task-focused-console-and-caller-owned-a1-dws
 product-direction: approved
 external-reviewer: grok
-external-review-status: passed-two-grok-reviewers
-implementation-status: not-started
+external-review-status: revision-3-two-reviewers-plus-contract-addendum
+implementation-status: in-progress
 ---
 
 # Task-focused Console and Caller-owned Personal Tools
@@ -17,7 +17,7 @@ VoxLoom will organize its console around completing a job, not around its intern
 
 The same release must add both configuration and actual use of a1/acode and DWS. A visible login button, a successful identity lookup, or a stored credential is not delivery. The decisive acceptance case is two different authenticated people concurrently invoking the same Agent and obtaining results through their respective external accounts, without lending either account to the Agent's creator.
 
-The user approved the product direction and authorized design, external review, implementation, iterative multi-angle code review, and final commit/push. This document is a review draft, not an approved technical specification or an implementation report. The current DingTalk identity-binding changes are a prerequisite already present in the working tree; a1/DWS personal-tool authorization and execution are not implemented yet.
+The user approved the product direction and authorized design, external review, implementation, iterative multi-angle code review, and final commit/push. This is the reviewed implementation specification, not a completion report. Implementation has begun in an isolated feature branch. The DingTalk identity-binding prerequisite is present; private-store, action-catalog and isolation foundations are under review. a1/DWS authorization and execution are not yet integrated or live-validated.
 
 External review status:
 
@@ -223,6 +223,32 @@ Trusted intake must be isolated from model-controlled code execution. The curren
 
 The principal is immutable for a logical task. Each fresh invocation has its own principal even when two users share the same Agent, model, repository, or OS process. Continuations use the original admission reference. New user requests do not inherit authority from previous conversation text.
 
+#### 5.2.1 Task admission and per-call operation records
+
+One task is not one CLI action. A private Agent task may read an a1 work item and then propose a DWS todo. The source-key/idempotency record freezes the task input, caller, Agent reference, allowed action IDs, policy and catalog revisions, private audience, and first-bound logical Runtime IDs. The current parent-only `PersonalRuntimeAssignment` contains those distinct Runtime run/execution IDs plus a parent-captured process generation. Logical IDs remain immutable; process replacement is allowed only through the reservation/positive-cleanup protocol in section 5.2.2. The model-side Runtime binding remains an opaque `{admissionRef}`. Public intake DTOs omit input bodies and the Runtime tuple.
+
+Each allowed provider gets a task-level identity pin. At admission the store snapshots the current connected generation and external subject/organization; a never-connected provider has a null pin. Admission replay compares immutable task input, not later live pins, so reconnecting does not create another task. Required providers in `revoking` block new task admissions. First binding needs an explicit parent-service CAS. Same-person revalidation may move only that provider's pin and unreleased operations to the new generation, after comparing subject and organization and invalidating unconsumed approvals. A different identity or a cancelled task cannot be resumed through that path.
+
+A separate operation record, unique by `(requestId, callId)`, freezes a catalog action, normalized arguments, canonical digest, provider, account generation, approval class, target/effect and revision. Registration validates the connection-captured Runtime assignment and task policy. Exact call replay returns the same operation; changed action/arguments conflict. A null-generation operation can wait for first authorization but cannot release. Registration, first bind, revalidation, approval creation, authorization and release all reject provider revocation. Other providers retain their own pins and the same task Runtime assignment.
+
+The catalog has an explicit approval class: supported reads require admission; `dws.todo.self.create` requires exact caller approval regardless of any later effect classification. Operation registration and release compare the current catalog revision to the frozen revision and fail closed on mismatch. A changed implementation cannot silently reinterpret an old action ID under a weaker schema, capability or approval class.
+
+Approval evidence binds to the operation ID/revision and its entire frozen tuple, not merely to a task-wide action. Repeating creation returns the identical still-live pending/approved record; an expired unconsumed approval may be replaced only before release. One immediate transaction validates task, assignment, capability, current identity/generation and exact approval, consumes the write approval, and records one `releasedAt` authority fence for either a read or a write. A duplicate release never authorizes another spawn, including through another approval. First binding atomically pins unreleased null operations and invalidates any unconsumed approval; consumed records never revive.
+
+`releasedAt` is not an execution terminal state. The trusted process host rechecks task/provider revocation immediately before spawn under the same user/provider coordination lock used by revoke. A release-before-spawn crash leaves the fence and consumed approval intact. Runtime reports rejection, unknown outcome or reconciliation according to actual evidence; neither a new call ID nor clearing the fence is automatic recovery. Runtime retains the only execution journal. `finishRevoke(provider, exact generation)` is a trusted service cleanup assertion after actual OS process/secret cleanup, not a browser or worker command. Candidate begin/activation remain blocked throughout `revoking`.
+
+#### 5.2.2 Runtime startup ownership and verified replacement
+
+One live personal Runtime is enforced before launch, not only by rejecting a second handshake after two models have started. A durable per-task reservation in the same private control database holds a random owner ticket, parent-instance nonce, monotonically increasing process generation/revision, private process/connection references, and reserved/starting/bound/cleanup-pending/closed ownership phases. These are resource fences, not execution results. The initial reserve commits before process creation. A synchronous start under the shared revoke/recovery gate has a permanent per-claim start latch; uncertainty retains occupation and cannot authorize another start.
+
+The first Runtime run/execution IDs stay immutable and the run ID remains globally unique. Bind captures the actual parent connection object and generation once; ACK must precede model dispatch and tool execution. A connection is not supplied as browser/worker JSON. Ordinary unclaimed assignment changes are removed from the manager path. A replacement process can bind only after durable closure of the old slot, at a higher generation, to the same logical IDs and Runtime journal.
+
+Recovery first fences the old process context and cancels its task-associated open credential-consuming intents. A trusted owner can acknowledge closure only after positive Runtime/IPC and all associated effect-process cleanup. Disabled users may be cleaned up but receive no execution grant. After a crash, missing PID, elapsed lease, parent death, or a client flag cannot prove closure; absent independent authenticated guardian attestation or operator-authorized verified cleanup, the slot stays blocked. No orphan claim is silently adopted.
+
+Replacement updates only unreleased operations' current Runtime assignment and revision; operation/call IDs, arguments, digests and external-account pins remain. Old pending/approved approvals are invalidated. Released execution rows and consumed approvals remain byte-identical and cannot become spawn permission, including release-before-spawn crashes. Read-only replay authorization separately checks the current connection, immutable logical task and current same-person account authority without repinning historical execution rows. Execution assertions remain strict. Runtime restores the same pending broker call; unknown started attempts do not become `not_executed` without positive native evidence.
+
+This amendment received actual Grok `RUNTIME_RESERVATION_PASS` (`01a10020-7085-74c1-99ef-6c6444e4ddd3`). Its implementation and the eventual manager must pass concurrent-parent startup, stale connection/generation, graceful same-call replacement, unproven-crash refusal, immutable consumed-history and replay-without-execution tests.
+
 ### 5.3 Secret isolation
 
 Credentials must not live under the normal Agent/project workspace or its tool-readable HOME. Each external-account group has one canonical private auth generation in host-owned storage. The storage implementation uses bounded reads, regular-file validation, link rejection, descriptor-relative operations where applicable, and private creation modes.
@@ -238,6 +264,8 @@ Do not silently change unrelated deployments' global sandbox settings. The perso
 The concrete sandbox profiles start from denial rather than the legacy account worker's broad allow policy. macOS permits only the fixed executable/library files, this invocation's auth generation and temporary directory, required basic process operations, DNS/TLS networking and the original login's loopback listener; it denies machine NCS execution, shared Keychain services, and access/signals to unrelated processes. Linux uses Bubblewrap user/PID/IPC isolation with parent-death termination and minimal read-only runtime mounts, no real HOME or user-session/credential sockets, plus a syscall/exec policy where needed. It must retain networking for legitimate provider requests. OS-level TCP/DNS restrictions alone are not claimed to enforce provider-domain allowlisting; pinned trusted CLI versions, fixed command construction, approved provider URLs and rejection of endpoint overrides enforce that action contract. If stronger domain egress enforcement is needed for a descriptor, that descriptor stays unavailable without an explicit egress-control implementation.
 
 The supervisor receives the complete replacement environment, never the existing `processCommandEnvironment` merge. For personal operations `background=false` is invariant. Unit and real-process tests must prove that parent IPC handles and ambient token/socket variables are absent and that the process group is actually gone before secret cleanup.
+
+Implementation canaries found that an allowed forked Bun child can call `setsid` or `setpgid`, leave the owned process group and close its pipes before exiting. Accordingly both personal macOS profiles deny child creation: the trusted parent launches the initial fixed executable as a session/group leader; the personal Runtime uses parent IPC, not its own subprocesses. Native synthetic tests must reject `fork`, `vfork`, `posix_spawn` and `posix_spawnp`, with unsandboxed positive controls and normal in-profile file/stdio operation. A pinned CLI that requires child processes stays unsupported; do not restore `process-fork` as a compatibility fallback. This correction received bounded Grok `NO_FORK_PLAN_PASS` (`01a0ffaf-8b51-74a1-9907-ecbeb3c82583`). It does not establish provider compatibility, protection after abrupt parent death, or containment of unrelated legacy model processes. Independent parent-death supervision remains an activation gate.
 
 a1's NCS fallback requires special handling: an explicit BUC selection is necessary but not, by itself, proof that all commands cannot fall back. A 2026-10-03 isolated no-auth probe actually attempted the machine's NCS binary despite the synthetic HOME; the OS sandbox refused it. DWS's isolated no-auth status exited zero while returning `authenticated:false`. Conformance tests must therefore block machine-auth channels and prove that an unconnected/expired personal account refuses the operation. Neither CLI exit zero nor a successful server-NCS identity is proof of personal authorization. Full connected-login and refresh conformance still requires verified personal identities.
 
@@ -304,6 +332,18 @@ A reconnect creates a candidate generation. It does not overwrite the active gen
 Revoke first prevents new admissions durably, then cancels in-flight credential-consuming work. Only after process termination is confirmed may the corresponding secret generation be deleted. If termination cannot be confirmed, status remains visibly revoking and new work stays blocked. UI unlink of a DingTalk source identity also invalidates admissions created from that identity.
 
 A completed or suspended task keeps its original principal. Reauthorization may renew access to the same external identity only after an explicit revalidation step. It must not revive a consumed write approval or a task cancelled by the user.
+
+#### 5.6.1 Cross-process credential-consumer coordination
+
+Console and serve are separate trusted parents. They coordinate through durable, non-stealable reservations in the same local, lockable platform-private SQLite database. Each user/provider slot has an independent monotonic claim fence, distinct from the secret generation, and a parent-created host-instance nonce and random ticket. No TTL, missing PID, parent death or Runtime terminal state proves cleanup or permits stealing the slot. These records represent resource ownership, not a scheduler or business outcome journal.
+
+Arming persists the exact operation/candidate identity and secret generation before spawn. For business calls, arm and the single-use release/approval consumption share one outer immediate transaction on the same connection; nested helpers may use savepoints but cannot commit independently. A second short immediate transaction rechecks all authority and performs only synchronous Runtime supervisor start and handle binding, using the same write gate as provider revoke and task cancel. No process wait, network operation or Promise is awaited while the gate is held. The process host sets an in-memory never-reset per-ticket start latch before start. A start or commit failure leaves the durable armed intent blocking and the latch set, with any live handle retained for termination; it cannot start twice.
+
+Revoke atomically changes provider state and marks its claim cancelled without waiting for the lifetime reservation. If revoke commits first, a later start rejects. If start wins, revoke finds its durable intent. The process host calls Runtime's asynchronous `wait` immediately after start to register its cancellation poll, retains that Promise outside the transaction, and does not await it inside the gate. The synchronous registration prefix cannot query or reenter the claim database. The first timer tick runs after commit and makes a fresh short read. A definitive revoked/disabled/cancelled/missing/mismatched claim requests termination. A transient unreadable result is not proof of revocation: retain the slot and secrets, retry on the existing poll, and after 250 ms without any authoritative read request termination as authority unavailable. That is not a business-failure or rollback claim; the independent process deadline still applies.
+
+Only the matching parent nonce/ticket/fence with its in-memory confirmed supervisor wait result may acknowledge closure. Cleanup-only paths remain usable for disabled users, while new grant paths do not. An unarmed reservation may be released by its owner; armed or unknown reservations require positive process-group and pipe cleanup. Unconfirmed cleanup remains blocked with secrets retained. Provider `finishRevoke` rejects while a claim remains. Startup does not adopt orphan claims; recovery needs separately verified cleanup, not a reset flag. In the first version all credential-consuming login/check/refresh work runs as supervised fixed CLI children, not uncoordinated parent network calls.
+
+SQLite descriptor close-on-exec and child descriptor isolation require a real-child lock regression before enabling credentials. The supervisor receives only intended stdio and a complete replacement environment. A claim must never contain secrets, argv, environment, or a killable PID. Runtime remains the only execution lifecycle and result authority.
 
 ### 5.7 Shared repositories and result audiences
 
@@ -458,5 +498,8 @@ Both first-round reviews were executed by Grok CLI with plan permissions and no 
 
 | Security revision-3 text recheck, same session | `READY_FOR_IMPLEMENTATION` | R2-1 and R2-2 closed; review reaffirms connection-bound admission, no secrets in model process, parent validation for reads and exact caller approval for writes. |
 | UI revision-3 text recheck, same session | `READY_FOR_IMPLEMENTATION` | Private parent storage and trusted-source idempotency findings closed; related route, overlay, ownership and recurring-read contracts are consistent. |
+| Foundation code review, `01a0ff2e-227f-7be2-aa0a-f69507ddea80` | `cancelled`, no formal verdict | Not counted as a code-review pass. Coordinator verified the single-action task conflation and reactivation-before-cleanup defects directly. |
+| Revision-4 bounded contract review, `01a0ff3e-0bb7-7683-a985-f22539eb7ecd` | `REVISE` then `CONTRACT_PASS` | Section 5.2.1 separates task from per-call authority, freezes catalog/approval policy, requires provider-scoped revoke checks and exact single release, and preserves Runtime-owned reconciliation. This was a no-tools contract review, not a code review. |
+| Cross-process coordination contract, `01a0ff63-c0b9-79f0-94cc-387bedbfe5da` | `REVISE`, `REVISE`, then `COORDINATION_PASS` | Section 5.6.1 requires non-stealable claims, durable arm and same-gate start/revoke, at-most-once parent latch, descriptor/lock evidence, disabled-user cleanup and bounded authority-unreadable termination without false rollback. This was a no-tools contract review; implementation is pending. |
 
-Both final verdicts apply to this design, not to code which has not yet been implemented. Remaining live provider/transport conformance gates remain explicit implementation acceptance criteria. The user authorized proceeding from final design to implementation and subsequent multi-angle Grok code review without another preference/approval round.
+The revision-3 verdicts and revision-4 addendum verdict apply to the design only. Foundation code remains under implementation review. Live provider/transport conformance gates remain explicit implementation acceptance criteria. The user authorized proceeding from final design to implementation and subsequent multi-angle Grok code review without another preference/approval round.

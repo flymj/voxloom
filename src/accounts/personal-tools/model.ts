@@ -1,0 +1,166 @@
+/**
+ * Public DTOs omit credentials, host paths, business bodies and runtime handles. Inputs accept only
+ * exact own data properties, never proxies or accessors. IDs are lowercase UUIDs; other identifiers
+ * are 1..256 UTF-16 units (subject/organization/scope/reason: 512). Revisions are nonnegative safe
+ * integers; stored CAS revisions, bound generations and processGeneration are positive. Task input
+ * is nonblank, wellformed UTF-8, at most 64 KiB, permitting only tab/LF/CR among control characters.
+ */
+/** Explicit implementation epoch, not a caller-selectable catalog version. */
+export const PERSONAL_ACTION_CATALOG_REVISION = 1;
+export type PersonalProvider = "a1" | "dws";
+export type PersonalActionId =
+  | "a1.workitem.get" | "a1.ci.run.get" | "acode.project.get"
+  | "dws.doc.search" | "dws.doc.fetch" | "dws.todo.self.create";
+
+export interface PersonalExternalIdentity {
+  subjectId: string;
+  displayName: string;
+  organizationId: string | null;
+}
+export interface PersonalCapability {
+  id: "a1" | "acode" | "dws";
+  ready: boolean;
+  reason: string | null;
+}
+export interface PersonalAccountView {
+  provider: PersonalProvider;
+  generation: number;
+  state: "not_connected" | "connected" | "expired" | "revoking" | "unsupported";
+  identity: PersonalExternalIdentity | null;
+  checkedAt: number | null;
+  capabilities: PersonalCapability[];
+}
+
+/** Host-local opaque capabilities. Serialization/copying never transfers authority. Not public DTOs. */
+declare const providerClaimBrand: unique symbol;
+declare const processIntentBrand: unique symbol;
+declare const runtimeClaimBrand: unique symbol;
+export interface PersonalProviderClaim { readonly [providerClaimBrand]: true; }
+export interface PersonalProcessIntent { readonly [processIntentBrand]: true; }
+/**
+ * Original-parent-only capability, not a serializable ticket or a TTL lease. Losing the parent before
+ * durable positive closure leaves the task occupied. No boot adoption/force-close attestation exists.
+ */
+export interface PersonalRuntimeClaim { readonly [runtimeClaimBrand]: true; }
+/** Private cleanup resource CAS, not task outcome or proof of OS/IPC closure. */
+export interface PersonalRuntimeFence { readonly generation: number; readonly revision: number; }
+export type PersonalProviderPurpose = "auth" | "health" | "operation";
+export type PersonalClaimAuthority = "allowed" | "cancel" | "unavailable";
+export type PersonalHealthResult =
+  | { status: "verified"; identity: PersonalExternalIdentity; capabilities: PersonalCapability[] }
+  | { status: "unavailable" };
+
+/** Trusted host configuration only. This callback is defense in depth, not a cross-DB transaction. */
+export interface PersonalControlStoreOptions {
+  isUserEnabled(userId: string): boolean;
+}
+export interface PersonalCandidate {
+  generation: number;
+}
+/** A cleanup fence, not a request to delete files. Only the caller performs process/file cleanup. */
+export interface PersonalRevoke {
+  generation: number;
+  state: "revoking";
+}
+export interface PersonalRequestSource {
+  provider: "web" | "dingtalk" | "routine";
+  /** Configured application/organization namespace from trusted ingress; never a display-name lookup. */
+  connectionScope: string;
+  conversationId: string;
+  messageId: string;
+}
+export interface PersonalRequestAgent {
+  ownerAccountId: string;
+  agentId: string;
+  revision: number;
+}
+/** Approved by the trusted service, never by model-supplied effects or confirmation flags. */
+export interface PersonalTaskPolicy {
+  revision: number;
+  catalogRevision: number;
+  actionIds: PersonalActionId[];
+}
+export interface PersonalAdmissionInput {
+  source: PersonalRequestSource;
+  agent: PersonalRequestAgent;
+  input: string;
+  policy: PersonalTaskPolicy;
+  /** Caller scoped, independently of the global source+Agent deduplication key. */
+  idempotencyKey: string;
+}
+export interface PersonalAccountPin {
+  provider: PersonalProvider;
+  generation: number | null;
+  identity: PersonalExternalIdentity | null;
+}
+/** Intake metadata, not Runtime lifecycle or execution permission. */
+export interface PersonalTaskRequest {
+  requestId: string;
+  userId: string;
+  source: PersonalRequestSource;
+  agent: PersonalRequestAgent;
+  policy: PersonalTaskPolicy;
+  inputDigest: string;
+  accountPins: PersonalAccountPin[];
+  audience: "private";
+  createdAt: number;
+  revision: number;
+  revokedAt: number | null;
+}
+/** Parent-captured assignment; tuple equality alone is NOT proof of IPC provenance. */
+export interface PersonalRuntimeAssignment {
+  runtimeRunId: string;
+  executionRunId: string;
+  processGeneration: number;
+}
+/** Parent supplies logical IDs only; the durable resource slot assigns processGeneration. */
+export type PersonalRuntimeLogicalIds = Pick<PersonalRuntimeAssignment, "runtimeRunId" | "executionRunId">;
+/**
+ * Snapshot for the trusted manager, not execution permission. The manager must retain the claim and
+ * actual connection object and assert them before dispatch; a copied tuple is NOT IPC provenance.
+ */
+export interface PersonalRuntimeConnectionScope {
+  readonly userId: string;
+  readonly requestId: string;
+  readonly assignment: Readonly<PersonalRuntimeAssignment>;
+}
+/** Trusted-parent-only view. Never serialize as public intake metadata. */
+export interface PersonalAuthoritativeRequest extends PersonalTaskRequest {
+  input: string;
+  runtimeAssignment: PersonalRuntimeAssignment | null;
+}
+export interface PersonalOperationInput {
+  callId: string;
+  actionId: PersonalActionId;
+  arguments: Record<string, unknown>;
+}
+export type PersonalApprovalClass = "admission" | "caller_exact";
+export interface PersonalOperationView {
+  operationId: string;
+  requestId: string;
+  actionId: PersonalActionId;
+  digest: string;
+  provider: PersonalProvider;
+  bindingGeneration: number | null;
+  approvalClass: PersonalApprovalClass;
+  targetSummary: string;
+  effectSummary: string;
+  revision: number;
+  /** One-shot authorization fence for reads AND writes, not an execution state. */
+  releasedAt: number | null;
+}
+export interface PersonalAuthoritativeOperation extends PersonalOperationView {
+  callId: string;
+  normalizedArguments: Record<string, unknown>;
+}
+/** Caller-private review text, derived only from the frozen catalog-prepared operation. */
+export interface PersonalApprovalView extends Omit<PersonalOperationView, "revision" | "releasedAt" | "bindingGeneration"> {
+  bindingGeneration: number;
+  approvalId: string;
+  operationRevision: number;
+  /** Approval CAS revision, independent of unrelated task/provider pin revisions. */
+  revision: number;
+  state: "pending" | "approved" | "consumed";
+  createdAt: number;
+  expiresAt: number;
+}

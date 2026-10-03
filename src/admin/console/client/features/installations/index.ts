@@ -1,7 +1,8 @@
 import type { FeatureContext, FeaturePage } from "../types.ts";
 import { button, el, note, status } from "../../ui/dom.ts";
-import { createFeatureForm, type FormField, type FormValues } from "../../ui/feature-form.ts";
-import { bindingBody, parseAgentKnowledgePatch, parseInstallationMutation, parseKbCatalog, pinVersions, repositories, type Agent, type Conversation, type Installation, type KbCatalogEntry, type Workspace } from "./model.ts";
+import { createFeatureForm, type FormValues } from "../../ui/feature-form.ts";
+import { parseAgentKnowledgePatch, parseInstallationMutation, parseKbCatalog, repositories, type Agent, type Conversation, type Installation, type KbCatalogEntry, type Workspace } from "./model.ts";
+import { installationEditorDefinition } from "./editor.ts";
 import { discovery, dreamJournal, type DreamJournal } from "./view.ts";
 
 export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
@@ -86,56 +87,31 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
     if (!current() || blocked || isBusy()) return;
     if (item) { const id = item.installationId; item = rows.find(row => row.installationId === id); if (!item) return; }
     close(); const e = epoch;
-    const prior = repositories(item);
-    const spaces = workspaces.filter(w => w.enabled || prior.some(p => p.codingWorkspaceId === w.codingWorkspaceId));
-    for (const p of prior) if (!spaces.some(w => w.codingWorkspaceId === p.codingWorkspaceId)) spaces.push({ codingWorkspaceId: p.codingWorkspaceId, displayName: "原仓库（不可用）", enabled: false });
-    const candidates = agents.filter(a => a.enabled && a.kind === "local");
-    const pinChoices = (agentId: string): Array<[string, string]> => pinVersions(candidates.find(a => a.agentId === agentId), item).map(revision => [String(revision), `${revision}${revision === candidates.find(a => a.agentId === agentId)?.revision ? "（当前修订）" : "（原固定修订）"}`]);
-    const pins = pinChoices(item?.agentId ?? "");
-    const connectionIds = [...new Set(conversations.map(c => c.connectionId))];
-    const unboundIn = (connectionId: string) => conversations.filter(c => c.connectionId === connectionId && !rows.some(i => i.connectionId === c.connectionId && i.conversationId === c.conversationId));
-    const fields: FormField[] = [
-      ...(!item ? [{ key: "connectionId", label: "连接", kind: "select" as const, required: true, options: [["", "请选择连接"], ...connectionIds.map(id => [id, id])] as Array<[string, string]> }, { key: "conversationId", label: "会话", kind: "select" as const, required: true, options: (preselect ? [["", "请选择会话"], ...unboundIn(preselect.connectionId).map(c => [c.conversationId, c.displayName] as [string, string])] : [["", "请先选择连接"]]) as Array<[string, string]> }] : []),
-      { key: "agentId", label: "Agent", required: true, kind: "select", options: [["", "请选择 Agent"], ...candidates.map(a => [a.agentId, a.displayName] as [string, string])] },
-      { key: "agentRevisionPolicy", label: "Agent 修订策略", kind: "select", options: [["follow_latest", "跟随最新"], ["pinned", "固定修订"]] },
-      { key: "pinnedAgentRevision", label: "固定版本", kind: "select", options: pins, hint: "仅固定修订时生效；保留原版本，升级须显式选择当前修订。" },
-      ...kbs.map(kb => ({ key: "kb-" + kb.kbId, label: kb.name, meta: kb.kbId, kind: "checkbox" as const, section: "kbs", ...(kb.queryable ? {} : { tag: "不可查询" }) })),
-      ...spaces.map(w => { const priorMode = prior.find(p => p.codingWorkspaceId === w.codingWorkspaceId)?.accessMode; return { key: "repository-" + w.codingWorkspaceId, label: w.displayName, kind: "select" as const, section: "repos", selectedValues: ["read_only", "controlled_write"], ...(w.enabled ? {} : { tag: "原授权不可用" + (priorMode ? " · " + priorMode : "") }), options: (w.enabled ? [["off", "不授权"], ["read_only", "只读"], ["controlled_write", "受控写入"]] : [["unavailable", "待处理：须收回"], ["off", "收回授权"]]) as Array<[string, string]> }; }),
-      { key: "defaultRepositoryId", label: "默认仓库", kind: "select", options: [["", "单仓库自动默认；多仓库请显式选择"], ...spaces.map(w => [w.codingWorkspaceId, w.displayName] as [string, string])] },
-      { key: "dreamTimeOverride", label: "梦境时刻覆盖", hint: "留空继承；none 关闭；HH:mm 覆盖。回复模式和网页访问另行设置。" },
-    ];
-    const initial: FormValues = { connectionId: preselect?.connectionId ?? "", conversationId: preselect?.conversationId ?? "", agentId: item?.agentId ?? "", agentRevisionPolicy: item?.agentRevisionPolicy ?? "follow_latest", pinnedAgentRevision: pins[0]?.[0] ?? "", dreamTimeOverride: item?.dreamTimeOverride ?? "", defaultRepositoryId: prior.find(p => p.isDefault)?.codingWorkspaceId ?? "" };
-    for (const w of spaces) initial["repository-" + w.codingWorkspaceId] = w.enabled ? prior.find(p => p.codingWorkspaceId === w.codingWorkspaceId)?.accessMode ?? "off" : "unavailable";
+    const definition = installationEditorDefinition({ agents: () => agents, workspaces, item, preselect, conversations: () => conversations, installations: () => rows }, async (path, body, parse, v) => {
+      // Knowledge association lives on the Agent, so a changed selection is a
+      // separate CAS write that must land before the binding claims it.
+      const agent = agents.find(a => a.agentId === String(v.agentId));
+      const wanted = kbs.filter(kb => v["kb-" + kb.kbId] === true).map(kb => kb.kbId);
+      let knowledgePatched = false;
+      if (agent && JSON.stringify([...agent.knowloomKbs].sort()) !== JSON.stringify([...wanted].sort())) {
+        await write("/agents/" + encodeURIComponent(agent.agentId), { expectedRevision: agent.revision, knowloomKbs: wanted }, e, value => parseAgentKnowledgePatch(value, agent, wanted), "PATCH");
+        knowledgePatched = true;
+      }
+      try { return await write(path, body, e, parse); }
+      catch (error) {
+        if (knowledgePatched && current() && e === epoch) { const text = "知识库关联已保存，但会话绑定未完成；请重新读取核对两者状态，勿重复保存。"; message.textContent = text; if (dialogMessage) dialogMessage.textContent = text; }
+        throw error;
+      }
+    });
+    const { spaces, pinChoices, unboundIn } = definition;
+    const initial: FormValues = { ...definition.initial };
     const seed = agents.find(a => a.agentId === (item?.agentId ?? ""));
     for (const kb of kbs) initial["kb-" + kb.kbId] = seed?.knowloomKbs.includes(kb.kbId) ?? false;
-    const validate = (v: FormValues) => {
-      if (blocked) return "请先重新读取并接受最新状态。";
-      if (!item && (!conversations.some(c => c.connectionId === v.connectionId && c.conversationId === v.conversationId) || rows.some(i => i.connectionId === v.connectionId && i.conversationId === v.conversationId))) return "请选择尚未绑定的已发现会话；已有绑定请更换绑定。";
-      try { bindingBody(v, spaces, agents, item); return null; } catch (error) { return (error as Error).message; }
-    };
-    const own = createFeatureForm({ ...ctx, isCurrent: () => current() && writable(), guard: () => guard(e) }, { id: "installation", title: item ? "更换绑定" : "绑定新会话", fields, initial, saveLabel: "保存绑定", validate,
-      sections: {
-        ...(kbs.length ? { kbs: { title: "知识库", hint: "勾选即写入所选 Agent 的知识作用域；对该 Agent 绑定的每个会话都生效。", filterable: true } } : {}),
-        ...(spaces.length ? { repos: { title: "代码仓库", hint: "每个仓库独立授权，可同时授予多个；未选择的仓库不获得任何访问。", countLabel: "已授权", wide: true } } : {}),
-      },
-      submit: async v => {
-        const body = bindingBody(v, spaces, agents, item), { expectedRevision: _revision, ...fields } = body;
-        // Knowledge association lives on the Agent, so a changed selection is a
-        // separate CAS write that must land before the binding claims it.
-        const agent = agents.find(a => a.agentId === String(v.agentId));
-        const wanted = kbs.filter(kb => v["kb-" + kb.kbId] === true).map(kb => kb.kbId);
-        let knowledgePatched = false;
-        if (agent && JSON.stringify([...agent.knowloomKbs].sort()) !== JSON.stringify([...wanted].sort())) {
-          await write("/agents/" + encodeURIComponent(agent.agentId), { expectedRevision: agent.revision, knowloomKbs: wanted }, e, value => parseAgentKnowledgePatch(value, agent, wanted), "PATCH");
-          knowledgePatched = true;
-        }
-        try {
-          return await write(item ? "/installations/" + encodeURIComponent(item.installationId) + "/rebind" : "/installations/bind", body, e, value => parseInstallationMutation(value, { ...(item ? { installationId: item.installationId, revision: item.revision } : {}), connectionId: item?.connectionId ?? String(v.connectionId), conversationId: item?.conversationId ?? String(v.conversationId), fields }));
-        } catch (error) {
-          if (knowledgePatched && current() && e === epoch) { const text = "知识库关联已保存，但会话绑定未完成；请重新读取核对两者状态，勿重复保存。"; message.textContent = text; if (dialogMessage) dialogMessage.textContent = text; }
-          throw error;
-        }
-      },
+    const own = createFeatureForm({ ...ctx, isCurrent: () => current() && writable(), guard: () => guard(e) }, {
+      ...definition, initial,
+      fields: [...definition.fields, ...kbs.map(kb => ({ key: "kb-" + kb.kbId, label: kb.name, meta: kb.kbId, kind: "checkbox" as const, section: "kbs", ...(kb.queryable ? {} : { tag: "不可查询" }) }))],
+      validate: v => blocked ? "请先重新读取并接受最新状态。" : definition.validate?.(v) ?? null,
+      sections: { ...definition.sections, ...(kbs.length ? { kbs: { title: "知识库", hint: "勾选即写入所选 Agent 的知识作用域；对该 Agent 绑定的每个会话都生效。", filterable: true } } : {}) },
       onSaved: () => complete(own, e),
     }); form = own;
     // A modal dialog keeps the binding editor where the user's eyes already

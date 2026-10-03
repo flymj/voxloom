@@ -3,8 +3,10 @@ import { createEditor, type EditorDocument } from "./core/editor.ts";
 import { ApiError, staleScope } from "./core/errors.ts";
 import { agentDraft, emptyAgentDraft, loadAgents, loadModels, saveAgent, toggleAgent, validateAgentDraft, validateAgentSelection, type AgentDraft, type AgentRecord, type ModelChoices } from "./features/agents/model.ts";
 import { createAgentEditor, createAgentList, type ListFilters } from "./features/agents/view.ts";
+import { createAgentWorkspace } from "./features/agents/workspace.ts";
 import { button, el, field, icon, input, note, status } from "./ui/dom.ts";
 import { createDialogs } from "./ui/dialog.ts";
+import { createContextualEditorHost, type ContextualEditorHost } from "./ui/contextual-editor.ts";
 import type { FeatureContext, FeaturePage } from "./features/types.ts";
 import { createRoutinesPage } from "./features/routines/index.ts";
 import { createRunsPage } from "./features/runs/index.ts";
@@ -23,6 +25,9 @@ import { createSettingsPage } from "./features/settings/index.ts";
 import { createAccountsPage } from "./features/accounts/index.ts";
 import { createProvisionsPage } from "./features/provisions/index.ts";
 import { createOverviewPage } from "./features/overview/index.ts";
+import { createPersonalAccountPage } from "./features/personal-account/index.ts";
+import { parseRoute as route, canonicalHash as canonical, agentListHash as listHash, agentEditHash as editHash, agentWorkspaceHash, workspaceRoutes, type FeatureRoute } from "./core/routes.ts";
+import { createWorkspaceNavigation } from "./ui/feature-workspace.ts";
 
 const features = {
   overview: { label: "运行概览", create: createOverviewPage, operatorOnly: false },
@@ -40,34 +45,18 @@ const features = {
   ops: { label: "任务看板", create: createOpsPage, operatorOnly: false },
   targets: { label: "执行机器", create: createExecutionTargetsPage, operatorOnly: false },
   settings: { label: "设置", create: createSettingsPage, operatorOnly: false },
+  account: { label: "我的账号", create: createPersonalAccountPage, operatorOnly: false },
   accounts: { label: "帐号管理", create: createAccountsPage, operatorOnly: true },
   provisions: { label: "平台供给", create: createProvisionsPage, operatorOnly: true },
 } satisfies Record<string, { label: string; operatorOnly: boolean; create(context: FeatureContext): FeaturePage }>;
-type FeatureKey = keyof typeof features;
-/* Sidebar order and grouping. Every feature key must appear exactly once;
-   "agents" is the shell-owned list page, not a feature. */
-const navLayout: ReadonlyArray<{ section: string | null; items: ReadonlyArray<{ key: FeatureKey | "agents"; icon: string }> }> = [
-  { section: null, items: [{ key: "agents", icon: "agents" }] },
-  { section: "运行", items: [{ key: "overview", icon: "pulse" }, { key: "ops", icon: "board" }, { key: "installations", icon: "chat" }, { key: "runs", icon: "runs" }, { key: "telemetry", icon: "chart" }] },
-  { section: "自动化", items: [{ key: "routines", icon: "clock" }, { key: "announcements", icon: "megaphone" }, { key: "robots", icon: "send" }] },
-  { section: "资源", items: [{ key: "connections", icon: "link" }, { key: "library", icon: "library" }, { key: "knowledge", icon: "book" }, { key: "targets", icon: "server" }, { key: "workspaces", icon: "folder" }, { key: "extensions", icon: "tool" }] },
-  { section: null, items: [{ key: "settings", icon: "settings" }] },
-  { section: "平台", items: [{ key: "accounts", icon: "user" }, { key: "provisions", icon: "model" }] },
-];
 type Editor = ReturnType<typeof createEditor<AgentDraft>>;
-type Route = { page: "list"; selected: string | null } | { page: "new" } | { page: "edit"; id: string } | { page: "feature"; key: FeatureKey };
-function route(hash: string): Route {
-  const feature = hash.slice(1);
-  if (Object.hasOwn(features, feature)) return { page: "feature", key: feature as FeatureKey };
-  if (hash === "#agents/new") return { page: "new" };
-  const match = /^#agents\/([^/?]+)\/edit$/.exec(hash);
-  if (match) { try { return { page: "edit", id: decodeURIComponent(match[1]!) }; } catch { return { page: "list", selected: null }; } }
-  return { page: "list", selected: hash.startsWith("#agents?") ? new URLSearchParams(hash.slice(hash.indexOf("?") + 1)).get("selected") : null };
-}
-const listHash = (id: string | null) => "#agents" + (id ? "?selected=" + encodeURIComponent(id) : "");
-const editHash = (id: string) => "#agents/" + encodeURIComponent(id) + "/edit";
-function canonical(hash: string): string { const value = route(hash); return value.page === "feature" ? "#" + value.key : value.page === "new" ? "#agents/new" : value.page === "edit" ? editHash(value.id) : listHash(value.selected); }
 function errorMessage(error: unknown): string { return error instanceof ApiError ? error.message : "操作未完成，请检查网络后重试。"; }
+function isFeaturePage(value: unknown): value is FeaturePage {
+  if (!value || typeof value !== "object") return false;
+  const page = value as Partial<FeaturePage>, node = page.node;
+  return Boolean(node && typeof node.tagName === "string" && typeof node.setAttribute === "function" && typeof node.replaceChildren === "function"
+    && (["isDirty", "isBusy", "beforeLeave", "refresh", "dispose"] as const).every(key => typeof page[key] === "function"));
+}
 interface HistoryEntry { position: number; hash: string }
 const historyKey = "voxloomConsolePosition";
 function historyPosition(state: unknown): number | null {
@@ -95,15 +84,30 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
   let editorUI: ReturnType<typeof createAgentEditor> | null = null;
   let listUI: ReturnType<typeof createAgentList> | null = null;
   let pageHost: HTMLElement | null = null, shellMessage: HTMLElement | null = null;
-  let activeFeature: FeaturePage | null = null, activeFeatureKey: FeatureKey | null = null, featureEpoch = 0;
-  let breadcrumb: HTMLElement | null = null, breadcrumbPage: HTMLElement | null = null;
+  let workspaceNavigation: HTMLElement | null = null;
+  let activeFeature: FeaturePage | null = null, activeFeatureRoute: string | null = null, featureEpoch = 0;
+  let contextualEditor: ContextualEditorHost | null = null;
+  let featureLeave: { pending: number } | null = null;
+  let breadcrumb: HTMLElement | null = null, breadcrumbRoot: HTMLElement | null = null, breadcrumbPage: HTMLElement | null = null;
   let countHook: (() => void) | null = null;
   const navigationButtons = new Map<string, HTMLButtonElement>();
   let editorReloading = false;
   const dialogs = createDialogs(root);
-  function resetFeature() { featureEpoch++; const old = activeFeature; activeFeature = null; activeFeatureKey = null; old?.dispose(); }
-  const dirty = () => Boolean(editor?.view().dirty || activeFeature?.isDirty());
-  const saving = () => editor?.view().status === "saving" || Boolean(activeFeature?.isBusy());
+  function resetFeature() {
+    featureEpoch++;
+    const old = activeFeature, overlay = contextualEditor;
+    activeFeature = null; contextualEditor = null; featureLeave = null; activeFeatureRoute = null; workspaceNavigation = null;
+    overlay?.dispose(); old?.dispose();
+  }
+  function beginFeatureLeave() {
+    // Capture this feature's counter: an obsolete navigation must never unlock
+    // a replacement feature, or another overlapping leave of the same feature.
+    const transaction = featureLeave;
+    if (transaction) transaction.pending++;
+    return () => { if (transaction) transaction.pending--; };
+  }
+  const dirty = () => Boolean(editor?.view().dirty || activeFeature?.isDirty() || contextualEditor?.isDirty());
+  const saving = () => editor?.view().status === "saving" || Boolean(activeFeature?.isBusy() || contextualEditor?.isBusy());
   let position = historyPosition(window.history.state) ?? 0;
   let observed: HistoryEntry = { position, hash: window.location.hash };
   let historyNavigation: number | null = null;
@@ -163,7 +167,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     // A reset anchors to the browser's actual entry, not an abandoned pending
     // destination/source. A queued go is reconciled by its own matching event.
     position = historyPosition(window.history.state) ?? observed.position;
-    ready = false; dialogs.reset(); resetEditor(); resetFeature(); navigationButtons.clear(); breadcrumb = null; breadcrumbPage = null; countHook = null;
+    ready = false; dialogs.reset(); resetEditor(); resetFeature(); navigationButtons.clear(); breadcrumb = null; breadcrumbRoot = null; breadcrumbPage = null; countHook = null;
     // Clear input values before detaching nodes, including temporary credentials.
     for (const control of root.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("input,textarea")) control.value = "";
     root.replaceChildren(); root.setAttribute("aria-busy", "true");
@@ -285,53 +289,74 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
   function rememberList(next: string) {
     if (route(currentHash).page === "list" && route(next).page !== "list") { returnHash = currentHash; listScroll = window.scrollY; }
   }
+  function hasWorkspaceNavigationFocus() {
+    return Boolean(workspaceNavigation?.isConnected && Array.from(workspaceNavigation.querySelectorAll("button")).some(control => control === document.activeElement));
+  }
+  function focusNavigationDestination() {
+    const selected = Array.from(workspaceNavigation?.querySelectorAll("button") ?? []).find(control => control.getAttribute("aria-current") === "page");
+    const target = selected ?? pageHost?.querySelector("h1");
+    if (!target?.isConnected) return;
+    if (!selected) target.tabIndex = -1;
+    target.focus();
+  }
   async function navigate(hash: string, logout = false) {
     const next = canonical(hash), epoch = generation;
-    if (!ready || actionBusy || editorReloading || activeFeature?.isBusy() || historyNavigation !== null || historyMove) {
+    if (!ready || actionBusy || editorReloading || contextualEditor?.isBusy() || activeFeature?.isBusy() || historyNavigation !== null || historyMove) {
       // A refused navigation must say why; a silent return reads as a dead console.
       if (!ready) return;
       if (actionBusy || editorReloading) notice("当前有操作正在进行，请等待完成后再切换。");
+      else if (contextualEditor?.isBusy()) notice("当前编辑器有进行中的操作，请先暂停或等待完成后再切换。");
       else if (activeFeature?.isBusy()) notice("当前页面有进行中的操作，请先暂停或等待完成后再切换。");
       else notice("正在等待浏览器历史归位，请重试。");
       return;
     }
     if (!logout && next === currentHash) return;
-    const navigation = ++navEpoch;
-    if (editor) {
-      const target = editor;
-      if (!await target.leave(dirtyQuestion) || !current(epoch) || navigation !== navEpoch || editor !== target) return;
-      resetEditor();
-    }
-    if (activeFeature) {
-      const target = activeFeature, sourcePosition = position;
-      const allowed = await target.beforeLeave();
-      if (!current(epoch) || navigation !== navEpoch || activeFeature !== target) return;
-      if (!allowed) {
-        // A detached page holds nothing it can protect; refusing there would
-        // strand navigation and logout with no recovery short of a reload.
-        if (!target.node.isConnected) resetFeature();
-        else { notice("当前页面有未处理的操作或草稿，请先处理后再切换。"); return; }
+    // Capture before a leave dialog changes focus. Only the successful,
+    // same-account navigation may replace this soon-to-be-detached control.
+    const restoreNavigationFocus = hasWorkspaceNavigationFocus();
+    const navigation = ++navEpoch, finishLeave = beginFeatureLeave();
+    try {
+      if (editor) {
+        const target = editor;
+        if (!await target.leave(dirtyQuestion) || !current(epoch) || navigation !== navEpoch || editor !== target) return;
+        resetEditor();
       }
-      // A Back during save may still be restoring the source pointer. Pushing
-      // now would truncate that entry and strand the queued history movement.
-      if (historyPosition(window.history.state) !== sourcePosition) locationChanged();
-      for (let movement = pendingHistoryMove(); movement; movement = pendingHistoryMove()) {
-        await movement.promise;
+      if (activeFeature) {
+        const target = activeFeature, sourcePosition = position;
+        const overlayAllowed = await contextualEditor?.beforeLeave() ?? true;
         if (!current(epoch) || navigation !== navEpoch || activeFeature !== target) return;
+        if (!overlayAllowed) { notice("当前编辑器有未处理的操作或草稿，请先处理后再切换。"); return; }
+        const allowed = await target.beforeLeave();
+        if (!current(epoch) || navigation !== navEpoch || activeFeature !== target) return;
+        if (!allowed) {
+          // A detached page holds nothing it can protect; refusing there would
+          // strand navigation and logout with no recovery short of a reload.
+          if (!target.node.isConnected) resetFeature();
+          else { notice("当前页面有未处理的操作或草稿，请先处理后再切换。"); return; }
+        }
+        // A Back during save may still be restoring the source pointer. Pushing
+        // now would truncate that entry and strand the queued history movement.
+        if (historyPosition(window.history.state) !== sourcePosition) locationChanged();
+        for (let movement = pendingHistoryMove(); movement; movement = pendingHistoryMove()) {
+          await movement.promise;
+          if (!current(epoch) || navigation !== navEpoch || activeFeature !== target) return;
+        }
+        // Something else moved the browser's pointer while this navigation was
+        // awaiting (a traversal, or the watchdog re-anchoring). That path owns the
+        // outcome and has already re-rendered, so this one just stops.
+        if (position !== sourcePosition || historyPosition(window.history.state) !== sourcePosition) return;
+        resetFeature();
       }
-      // Something else moved the browser's pointer while this navigation was
-      // awaiting (a traversal, or the watchdog re-anchoring). That path owns the
-      // outcome and has already re-rendered, so this one just stops.
-      if (position !== sourcePosition || historyPosition(window.history.state) !== sourcePosition) return;
-      resetFeature();
-    }
-    if (!current(epoch) || navigation !== navEpoch) return;
-    dialogs.reset();
-    if (logout) { void session.logout(); return; }
-    rememberList(next); currentHash = next; pushHash(next); renderRoute();
+      if (!current(epoch) || navigation !== navEpoch) return;
+      dialogs.reset();
+      if (logout) { void session.logout(); return; }
+      rememberList(next); currentHash = next; pushHash(next); renderRoute();
+      if (restoreNavigationFocus) focusNavigationDestination();
+    } finally { finishLeave(); }
   }
   async function traverse(destination: HistoryEntry) {
     const epoch = generation, source = { position, hash: currentHash };
+    const restoreNavigationFocus = hasWorkspaceNavigationFocus();
     // Back/Forward during any save (including a button's Save-and-leave) must
     // not cancel editor.leave(). Restore the pointer, not the transaction.
     if (saving()) {
@@ -341,12 +366,14 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     if (historyNavigation !== null) dialogs.reset();
     historyNavigation = navigation;
     const valid = () => current(epoch) && navigation === navEpoch;
+    const finishLeave = beginFeatureLeave();
     try {
       if (!ready) { position = destination.position; currentHash = "#agents"; replaceHash(currentHash); return; }
       const blocked = actionBusy || editorReloading || saving();
-      const guarded = blocked || dirty();
+      const guarded = blocked || dirty() || Boolean(contextualEditor?.isOpen());
       // First restore the source cursor. This keeps the destination untouched
       // on Stay and ensures Save updates the source entry (new -> saved id).
+      // Even a clean overlay may refuse its awaited leave hook.
       if (guarded && !await moveHistory(source, valid)) {
         // The valid() guard is belt and braces: moveHistory already returns false
         // for an invalid waiter, and a reset nulls shellMessage, so no reachable
@@ -363,6 +390,9 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       }
       if (activeFeature) {
         const target = activeFeature;
+        const overlayAllowed = await contextualEditor?.beforeLeave() ?? true;
+        if (!valid() || activeFeature !== target) return;
+        if (!overlayAllowed) { notice("当前编辑器有未处理的操作或草稿，请先处理后再返回。"); return; }
         const allowed = await target.beforeLeave();
         if (!valid() || activeFeature !== target) return;
         if (!allowed) {
@@ -386,7 +416,8 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       const next = canonical(destination.hash);
       rememberList(next); position = destination.position; currentHash = next;
       replaceHash(next); renderRoute();
-    } finally { if (historyNavigation === navigation) historyNavigation = null; }
+      if (restoreNavigationFocus) focusNavigationDestination();
+    } finally { finishLeave(); if (historyNavigation === navigation) historyNavigation = null; }
   }
   function locationChanged() {
     let at = historyPosition(window.history.state);
@@ -410,6 +441,11 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       replaceHash(currentHash);
       void session.restore(incoming);
       return;
+    }
+    // Scrub unrecognized fragments before a leave question can preserve them in
+    // a forward entry. Never retain arbitrary input (including URL secrets).
+    if (route(window.location.hash).page === "not-found") {
+      window.history.replaceState(historyState(at), "", window.location.pathname + window.location.search + "#not-found");
     }
     const actual = { position: at, hash: window.location.hash };
     const movement = historyMove;
@@ -439,33 +475,36 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     const nav = el("nav", "nav"); nav.setAttribute("aria-label", "主要导航");
     navigationButtons.clear();
     let agentsCount: HTMLElement | null = null;
-    let firstGroup = true;
-    for (const group of navLayout) {
-      const items = group.items.filter(item => item.key === "agents" || !features[item.key].operatorOnly || view.operator);
-      if (!items.length) continue;
-      if (!firstGroup) nav.append(el("hr"));
-      firstGroup = false;
-      if (group.section) nav.append(el("div", "nav-section", group.section));
-      for (const item of items) {
-        const label = item.key === "agents" ? "Agents" : features[item.key].label;
-        const hash = item.key === "agents" ? "#agents" : "#" + item.key;
-        const control = button(label, () => { if (current(epoch)) void navigate(hash); });
-        control.prepend(icon(item.icon));
-        if (item.key === "agents") { agentsCount = el("span", "nav-count"); control.append(agentsCount); }
-        navigationButtons.set(item.key, control); nav.append(control);
-      }
+    for (const [key, label, symbol] of [["agents", "Agents", "agents"], ["tasks", workspaceRoutes.tasks.label, "board"], ["resources", workspaceRoutes.resources.label, "library"]] as const) {
+      const control = button(label, () => { if (current(epoch)) void navigate("#" + key); });
+      control.prepend(icon(symbol));
+      if (key === "agents") { agentsCount = el("span", "nav-count"); control.append(agentsCount); }
+      navigationButtons.set(key, control); nav.append(control);
     }
-    sidebar.append(nav, note("Agent 定义与会话授权相互独立。", "sidebar-foot"));
+    sidebar.append(nav);
+    if (view.operator) {
+      const platform = el("nav", "nav"); platform.setAttribute("aria-label", "平台管理");
+      platform.setAttribute("style", "margin-top: auto");
+      const control = button(workspaceRoutes.platform.label, () => { if (current(epoch)) void navigate("#platform"); });
+      control.prepend(icon("settings")); navigationButtons.set("platform", control);
+      platform.append(el("hr"), control); sidebar.append(platform);
+    }
+    const foot = note("Agent 定义与会话授权相互独立。", "sidebar-foot");
+    if (view.operator) foot.setAttribute("style", "margin-top: 0");
+    sidebar.append(foot);
     const main = el("div", "shell"), topbar = el("header", "topbar");
     const identity = view.operator ? "平台操作者" : view.user?.displayName || view.user?.username || "";
     breadcrumb = el("span", "breadcrumbs");
-    const breadcrumbRoot = el("span", "", "工作空间"), breadcrumbSlash = el("span", "slash", "/");
+    breadcrumbRoot = el("span", "", "工作空间");
+    const breadcrumbSlash = el("span", "slash", "/");
     breadcrumbPage = el("b");
     breadcrumb.append(breadcrumbRoot, breadcrumbSlash, breadcrumbPage);
     const actions = el("span", "top-actions");
     const who = el("span", "identity");
     who.append(el("span", "avatar", (identity || "?").slice(0, 1)), document.createTextNode(identity));
-    actions.append(who, button("退出登录", () => { if (current(epoch)) void navigate(currentHash, true); }));
+    const account = button(features.account.label, () => { if (current(epoch)) void navigate("#account"); });
+    navigationButtons.set("account", account);
+    actions.append(who, account, button("退出登录", () => { if (current(epoch)) void navigate(currentHash, true); }));
     topbar.append(breadcrumb, actions);
     shellMessage = status(); shellMessage.className = "shell-message"; shellMessage.hidden = true;
     pageHost = el("div");
@@ -477,19 +516,25 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     function updateAgentsCount() { if (agentsCount) agentsCount.textContent = loaded ? String(records.length) : ""; }
     countHook = updateAgentsCount;
   }
-  function renderFeature(key: FeatureKey) {
+  function renderFeature(value: FeatureRoute) {
     if (!pageHost) return;
-    if (features[key].operatorOnly && !session.view().operator) {
+    const key = value.key;
+    if (key !== "agentWorkspace" && features[key].operatorOnly && !session.view().operator) {
       resetFeature();
-      const denied = el("section", "page");
-      denied.append(el("h1", "", "无权访问"), note("此页面仅供平台操作者使用。个人帐号不能读取或更改平台管理数据。"));
+      const denied = el("section", "page"), epoch = generation;
+      denied.append(el("h1", "", "无权访问"), note("此页面仅供平台操作者使用。个人帐号不能读取或更改平台管理数据。"),
+        button("返回 Agents", () => { if (current(epoch)) void navigate("#agents"); }));
       pageHost.replaceChildren(denied); return;
     }
-    if (activeFeature && activeFeatureKey === key) return;
+    // A rendered route includes its root AND subview. navigate/traverse must
+    // finish the old child's beforeLeave before arriving here with a new route.
+    if (activeFeature && activeFeatureRoute === currentHash) return;
     resetFeature();
     const epoch = generation, instance = ++featureEpoch;
     const live = () => current(epoch) && instance === featureEpoch;
     const guard = () => { if (!live()) throw staleScope(); };
+    const leave = { pending: 0 };
+    featureLeave = leave;
     const context: FeatureContext = {
       session: session.view(), isCurrent: live, guard,
       request: async (path, options) => {
@@ -499,6 +544,12 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       },
       notify: message => { guard(); notice(message); },
       navigate: hash => { guard(); void navigate(hash); },
+      openEditor: async options => {
+        guard();
+        if (leave.pending) throw new Error("当前页面正在切换，请等待完成后再打开编辑器。");
+        try { const result = await overlay.open(options); guard(); return result; }
+        catch (error) { guard(); throw error; }
+      },
       dialogs: {
         reset() { if (live()) dialogs.reset(); },
         async ask<T extends string>(title: string, description: string, choices: ReadonlyArray<readonly [T, string]>, fallback: T): Promise<T> {
@@ -506,10 +557,41 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
         },
       },
     };
-    const page = features[key].create(context);
-    page.node.setAttribute("data-feature", key);
-    activeFeature = page; activeFeatureKey = key; pageHost.replaceChildren(page.node);
-    void page.refresh().catch(error => { if (live()) notice(errorMessage(error)); });
+    // This host belongs to a FeatureContext, not to its overlay's frozen workflow
+    // context. The shell-owned Agent editor needs its own captured scope later.
+    const overlay = createContextualEditorHost(context, root);
+    contextualEditor = overlay;
+    let candidate: unknown, installed = false;
+    try {
+      candidate = value.key === "agentWorkspace" ? createAgentWorkspace(context, value.id) : features[value.key].create(context);
+      guard();
+      if (!isFeaturePage(candidate)) throw new Error("Invalid feature page");
+      const page = candidate;
+      activeFeature = page; activeFeatureRoute = currentHash; installed = true;
+      page.node.setAttribute("data-feature", key);
+      workspaceNavigation = value.root === "account" || value.root === "agents" ? null : createWorkspaceNavigation(value.root, value.view, hash => { if (live()) void navigate(hash); });
+      pageHost.replaceChildren(...(workspaceNavigation ? [workspaceNavigation] : []), page.node);
+      void page.refresh().catch(error => { if (live()) notice(errorMessage(error)); });
+    } catch {
+      const owned = live();
+      // A factory can open an overlay before returning any usable page. Fence
+      // that context FIRST; cleanup must not depend on activeFeature existing.
+      if (owned) { try { resetFeature(); } catch { /* A broken page cannot prevent recovery. */ } }
+      if (!installed) {
+        try {
+          const partial = candidate as Partial<FeaturePage> | null | undefined;
+          if (typeof partial?.dispose === "function") partial.dispose();
+        } catch { /* Malformed factories may also return broken cleanup. */ }
+      }
+      if (!owned || !current(epoch)) return;
+      dialogs.reset();
+      const failed = el("section", "page"), failedEpoch = featureEpoch, source = currentHash;
+      const retryCurrent = () => current(epoch) && featureEpoch === failedEpoch && currentHash === source && failed.isConnected;
+      failed.append(el("h1", "", "页面未能加载"), note("请重试，或从导航选择其他页面。"),
+        button("重试", () => { if (retryCurrent()) renderRoute(); }),
+        button("返回 Agents", () => { if (retryCurrent()) void navigate("#agents"); }));
+      pageHost.replaceChildren(failed);
+    }
   }
   function renderRoute() {
     if (!ready || !pageHost) return;
@@ -517,11 +599,32 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     // on screen, leaving that copy up reads as a complaint about the new page.
     notice("");
     const value = route(currentHash), epoch = generation;
-    const selectedKey = value.page === "feature" ? value.key : "agents";
-    for (const [key, control] of navigationButtons) { control.className = key === selectedKey ? "active" : ""; control.setAttribute("aria-current", key === selectedKey ? "page" : "false"); }
-    if (breadcrumbPage) breadcrumbPage.textContent = value.page === "feature" ? features[value.key].label : "Agents";
-    if (value.page === "feature") { listUI = null; renderFeature(value.key); return; }
+    const selectedKey = value.page === "feature" ? value.root : value.page === "task" ? "tasks" : value.page === "not-found" ? null : "agents";
+    for (const [key, control] of navigationButtons) { control.className = (key === "account" ? "button " : "") + (key === selectedKey ? "active" : ""); control.setAttribute("aria-current", key === selectedKey ? "page" : "false"); }
+    const group = value.page === "feature" && value.root !== "account" && value.root !== "agents" ? workspaceRoutes[value.root] : null;
+    if (breadcrumbRoot) breadcrumbRoot.textContent = group?.label ?? (value.page === "task" ? "任务" : "工作空间");
+    if (breadcrumbPage) breadcrumbPage.textContent = value.page === "feature" ? value.key === "agentWorkspace" ? "Agents / 工作区" : group?.views.find(child => child.key === value.key)?.label ?? features[value.key].label : value.page === "task" ? "任务详情" : value.page === "not-found" ? "未找到页面" : "Agents";
+    if (value.page === "feature") { listUI = null; renderFeature(value); return; }
     if (activeFeature) resetFeature();
+    workspaceNavigation = null;
+    if (value.page === "not-found" || value.page === "task") {
+      listUI = null;
+      const page = el("section", "page"), source = currentHash;
+      const live = () => current(epoch) && currentHash === source && page.isConnected;
+      if (value.page === "task") {
+        // Reserved personal-task route; no private-task API/view exists in this
+        // slice. Keep the identifier in the route without substituting Ops data.
+        page.append(el("h1", "", "任务视图尚未可用"), note("此任务链接已保留，任务详情尚未接入。请稍后重试或返回任务。"),
+          button("重试", () => { if (live()) renderRoute(); }), button("返回任务", () => { if (live()) void navigate("#tasks"); }));
+        workspaceNavigation = createWorkspaceNavigation("tasks", null, hash => { if (live()) void navigate(hash); });
+        pageHost.replaceChildren(workspaceNavigation, page);
+      } else {
+        page.append(el("h1", "", "未找到页面"), note("链接无效或页面不存在。请从导航重新选择。"),
+          button("返回 Agents", () => { if (live()) void navigate("#agents"); }));
+        pageHost.replaceChildren(page);
+      }
+      return;
+    }
     if (value.page === "list") {
       editorUI?.dispose(); editorUI = null;
       const activeList = () => current(epoch) && listUI === list && route(currentHash).page === "list";
@@ -530,6 +633,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
         reload: () => { if (activeList()) void reloadList(); },
         select: id => { if (activeList()) { currentHash = listHash(id); replaceHash(currentHash); updateList(); } },
         edit: id => { if (activeList()) void navigate(editHash(id)); },
+        openWorkspace: id => { if (activeList()) void navigate(agentWorkspaceHash(id)); },
         toggle: target => { if (activeList()) void toggle(target); },
       });
       listUI = list;
