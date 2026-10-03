@@ -2,6 +2,7 @@ import type { FeatureContext, FeaturePage } from "../types.ts";
 import { button, check, el, note, sectionHeading, status, tableScroll } from "../../ui/dom.ts";
 import { createFeatureForm, type FeatureFormDefinition, type FormValues } from "../../ui/feature-form.ts";
 import { ApiError } from "../../core/errors.ts";
+import { createDingtalkBinding } from "./dingtalk-binding.ts";
 
 type Provider = { label: string; base_url: string; api_format: string; credential_status: string; shared: boolean };
 type Model = { provider: string; model: string; label: string; api_format: string; capabilities?: string[]; coding_ready: boolean; shared: boolean };
@@ -35,6 +36,7 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
   let importPlan: ImportPlan | undefined;
   let providers: Record<string, Provider> = {}, catalog: Record<string, Model> = {}, settings: RecordValue = {}, integrations: RecordValue = {}, knowloom: RecordValue = {};
   let form: ReturnType<typeof createFeatureForm> | undefined;
+  let dingtalk: ReturnType<typeof createDingtalkBinding> | undefined;
   const identity = ctx.session.user?.userId, operator = ctx.session.operator;
   function dispose() { disposed = true; loadEpoch++; actionEpoch++; clearForm(); clearReport(); providers = {}; catalog = {}; settings = {}; integrations = {}; knowloom = {}; node.replaceChildren(); }
   function current() {
@@ -42,9 +44,9 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
     if (!ctx.isCurrent() || identity !== ctx.session.user?.userId || operator !== ctx.session.operator) { dispose(); return false; }
     return true;
   }
-  const busy = () => loading || acting || switching || !!form?.isBusy();
+  const busy = () => loading || acting || switching || !!form?.isBusy() || !!dingtalk?.isBusy();
   function guard(epoch?: number) { ctx.guard(); if (!current() || (epoch !== undefined && epoch !== editorEpoch)) throw new DOMException("页面已失效", "AbortError"); }
-  function clearForm() { editorEpoch++; form?.dispose(); form = undefined; editor.replaceChildren(); }
+  function clearForm() { editorEpoch++; dingtalk?.dispose(); dingtalk = undefined; form?.dispose(); form = undefined; editor.replaceChildren(); }
   function clearReport() {
     reportEpoch++;
     if (importPlan) { importPlan.token = ""; importPlan.used = true; importPlan.selected.clear(); importPlan.controls.disabled = true; }
@@ -57,7 +59,7 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
   }
   async function confirm(impact: string) { return await ctx.dialogs.ask("确认设置操作", impact, [["cancel", "取消"], ["yes", "确认"]] as const, "cancel") === "yes"; }
   async function write(path: string, body: object, method: "POST" | "PUT" | "PATCH", epoch: number, impact?: string) {
-    guard(epoch); if (locked) throw new ApiError(0, "reload_required", "上次操作结果未确认，请先重新读取；不会自动重发。");
+    guard(epoch); dingtalk?.clearCommand(); if (locked) throw new ApiError(0, "reload_required", "上次操作结果未确认，请先重新读取；不会自动重发。");
     if (impact && !await confirm(impact)) throw new ApiError(0, "cancelled", "已取消，输入的密钥已清空。");
     guard(epoch);
     try { return await ctx.request(path, { method, body }); }
@@ -96,7 +98,7 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
   function open(definition: FeatureFormDefinition) {
     const epoch = editorEpoch; let completed = false;
     // Completion can replace the editor without cancelling save-and-leave.
-    form = createFeatureForm({ ...ctx, isCurrent: () => current() && (completed || epoch === editorEpoch), guard: () => guard(epoch) }, { ...definition, async onSaved() {
+    form = createFeatureForm({ ...ctx, isCurrent: () => current() && (completed || (!dingtalk?.isBusy() && epoch === editorEpoch)), guard: () => guard(epoch) }, { ...definition, async onSaved() {
       await load(false); if (!current() || epoch !== editorEpoch) return; completed = true; clearForm(); render();
     } }); editor.append(form.node);
   }
@@ -137,7 +139,7 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
   }
   function integrationForm() {
     if (operator) return; const epoch = editorEpoch;
-    open({ id: "integrations", title: "个人集成", fields: [
+    open({ id: "integrations", title: "个人集成", autoScroll: false, fields: [
       { key: "qcaEndpoint", label: "QCA HTTPS 地址", kind: "url", hint: "仅 HTTPS，不能含用户名、密码、查询参数或片段。空白会清除地址。" },
       ...secrets.map(([key, label]) => ({ key, label, kind: "password" as const, hint: (integrations[key + "Configured"] ? "已配置" : "未配置") + "；留空保留，填入新值替换。" })),
     ], initial: { qcaEndpoint: string(integrations.qcaEndpoint) }, validate(v) {
@@ -324,7 +326,11 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
       }
       content.append(tableScroll(modelTable)); if (!Object.keys(catalog).length) content.append(note("模型目录为空，可发现并导入或手动添加模型。"));
     } else if (category === "integrations" && !operator) {
-      content.append(note("仅当前帐号使用，不继承平台凭据。保存后后台会重新连接，可能中断正在执行的任务。"));
+      if (!dingtalk) {
+        dingtalk = createDingtalkBinding({ ...ctx, isCurrent: () => current() && category === "integrations" }, () => !loading && !acting && !switching && !form?.isBusy());
+        void dingtalk.refresh();
+      }
+      content.append(dingtalk.node, note("仅当前帐号使用，不继承平台凭据。保存后后台会重新连接，可能中断正在执行的任务。"));
       const actions = el("div", "table-toolbar"); for (const [key, label] of secrets) actions.append(button("清除 " + label, () => { void clearSetting(key, label); })); content.append(actions); if (!form) integrationForm();
     } else if (category === "settings") {
       content.append(note("配置版本：" + String(settings.schemaVersion ?? "未知") + " · 网页访问：" + (settings.webAccessEnabled ? "已启用（只读）" : "未启用（只读）")), button("清除 MCP 地址", () => { void clearSetting("knowloomMcpUrl", "MCP 地址"); })); renderStatus(); content.append(connection); if (!form) settingsForm();
@@ -334,7 +340,15 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
   async function choose(target: Category) { if (target === "integrations" && operator) return; await transition(async () => { category = target; content.replaceChildren(); try { await load(); } catch { /* Read failure is shown locally. */ } }); }
   tabs.append(button("模型与供应商", () => { void choose("models"); }), ...(operator ? [] : [button("个人集成", () => { void choose("integrations"); })]), button("运行设置", () => { void choose("settings"); }), button("重新读取", () => { void refresh(); }));
   return { node, isBusy: busy, isDirty: () => !!form?.isDirty(), refresh,
-    async beforeLeave() { if (!current()) return true; if (busy()) return false; if (form && !await form.beforeLeave()) return false; actionEpoch++; clearForm(); clearReport(); return true; },
+    async beforeLeave() {
+      if (!current()) return true; if (busy()) return false;
+      switching = true; const ticket = ++actionEpoch;
+      try {
+        if (form && !await form.beforeLeave()) return false;
+        if (!current()) return true; if (ticket !== actionEpoch) return false;
+        clearForm(); clearReport(); return true;
+      } finally { switching = false; }
+    },
     dispose,
   };
 }

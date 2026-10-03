@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { DINGTALK_BINDING_SCHEMA, DingTalkBindingStore } from "./dingtalk-bindings.ts";
 
 export const ACCOUNT_SCHEMA = `
 CREATE TABLE IF NOT EXISTS app_users (
@@ -38,6 +39,7 @@ CREATE TABLE IF NOT EXISTS account_access_tokens (
   revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0,1))
 );
 CREATE INDEX IF NOT EXISTS account_access_tokens_user ON account_access_tokens(user_id);
+${DINGTALK_BINDING_SCHEMA}
 `;
 
 export interface AccountUser {
@@ -202,6 +204,10 @@ function invitationFromRow(row: InvitationRow): InvitationMetadata {
 // Authentication/registration rate limiting belongs to the HTTP caller, not this store.
 export class AccountStore {
   constructor(private readonly db: Database) {}
+
+  dingtalkBindings(): DingTalkBindingStore {
+    return new DingTalkBindingStore(this.db);
+  }
 
   createInvitation(
     input: { maxUses?: number; expiresAt?: number } = {},

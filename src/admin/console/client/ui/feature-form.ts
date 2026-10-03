@@ -8,6 +8,8 @@ export interface FeatureFormDefinition {
   id: string; title: string; fields: FormField[]; initial?: FormValues; saveLabel?: string;
   sections?: Record<string, FormSection>;
   leaveBehavior?: "save_or_discard" | "discard_only";
+  /** Defaults to true; auto-mounted forms can preserve the page's viewport. */
+  autoScroll?: boolean;
   validate?(values: FormValues): string | null;
   submit(values: FormValues, context: FeatureContext): Promise<unknown>;
   onSaved?(): void | Promise<void>;
@@ -171,7 +173,7 @@ export function createFeatureForm(context: FeatureContext, definition: FeatureFo
   // Reveal it once attached: the microtask runs after the caller appends the
   // node, and scrolling a detached node would be a silent no-op.
   queueMicrotask(() => {
-    if (disposed || !node.isConnected) return;
+    if (definition.autoScroll === false || disposed || !node.isConnected) return;
     const reduce = typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     node.scrollIntoView?.({ block: "start", behavior: reduce ? "auto" : "smooth" });
   });

@@ -3,7 +3,7 @@ import { featureHarness, deferred, flush, TestNode } from "./support/feature-har
 
 // The browser implementation is bundled in the harness, never imported into
 // the server TS program (even a type import would pull in its DOM dependencies).
-interface FormTestOptions { leaveBehavior?: "save_or_discard" | "discard_only"; validate?(values: Record<string, string | boolean>): string | null }
+interface FormTestOptions { autoScroll?: boolean; leaveBehavior?: "save_or_discard" | "discard_only"; validate?(values: Record<string, string | boolean>): string | null }
 async function form(request: (path: string, options?: any) => Promise<unknown> = async () => ({}), onSaved?: () => void | Promise<void>, options: FormTestOptions = {}) {
   const definition = { id: "settings-form", title: "服务配置", fields: [
     { key: "label", label: "名称", required: true }, { key: "apiKey", label: "API Key", kind: "password" },
@@ -13,16 +13,49 @@ async function form(request: (path: string, options?: any) => Promise<unknown> =
   return featureHarness("./ui/feature-form.ts", "createFeatureForm", request, false, [definition]);
 }
 
-test("a created form reveals itself after attachment so long pages cannot hide it", async () => {
+for (const autoScroll of [undefined, true]) test(`a created form reveals itself after attachment (${autoScroll ?? "default"})`, async () => {
   // Real browsers place the editor after the page's list; on a long page an
   // un-revealed form opens entirely below the fold and reads as "the button
   // does nothing". The reveal must happen once the node is connected, because
   // scrolling a detached node is a silent no-op.
-  const h = await form();
+  const h = await form(undefined, undefined, autoScroll === undefined ? {} : { autoScroll });
   await flush();
   const calls = (h.page.node as TestNode).scrollIntoViewCalls;
-  expect(calls).toHaveLength(1);
-  expect(calls[0]?.connected).toBe(true);
+  expect(calls).toEqual([{ connected: true, options: { block: "start", behavior: "smooth" } }]);
+  h.dispose();
+});
+
+test("autoScroll false leaves the viewport alone without changing form saves", async () => {
+  const h = await form(undefined, undefined, { autoScroll: false });
+  await flush();
+  expect((h.page.node as TestNode).isConnected).toBe(true);
+  expect((h.page.node as TestNode).scrollIntoViewCalls).toEqual([]);
+  h.input("settings-form-label", "Updated");
+  expect(h.page.isDirty()).toBe(true); expect(await h.page.save()).toBe(true);
+  expect(h.calls).toHaveLength(1); expect(h.page.isDirty()).toBe(false);
+  expect((h.page.node as TestNode).scrollIntoViewCalls).toEqual([]);
+  h.dispose();
+});
+
+test("personal integrations never scroll past the binding panel while manual editors still reveal", async () => {
+  const h = await featureHarness("./features/settings/index.ts", "createSettingsPage", async path => {
+    if (path === "/models") return { providers: {}, catalog: {} };
+    if (path === "/integrations") return { qcaEndpoint: "https://qca.test" };
+    if (path === "/api/auth/v1/dingtalk") return { challenge: null, bindings: [] };
+    return {};
+  });
+  const click = async (label: string) => { h.button(label).click(); await flush(); };
+  await h.page.refresh(); await click("个人集成");
+  expect(h.byId("dingtalk-binding").isConnected).toBe(true);
+  expect(h.byId("integrations").scrollIntoViewCalls).toEqual([]);
+  await click("重新读取");
+  expect(h.byId("integrations").scrollIntoViewCalls).toEqual([]);
+  await click("模型与供应商"); await click("添加供应商");
+  expect(h.byId("provider").scrollIntoViewCalls).toEqual([{ connected: true, options: { block: "start", behavior: "smooth" } }]);
+  await click("添加模型");
+  expect(h.byId("model").scrollIntoViewCalls).toHaveLength(1);
+  await click("运行设置");
+  expect(h.byId("settings").scrollIntoViewCalls).toHaveLength(1);
   h.dispose();
 });
 
