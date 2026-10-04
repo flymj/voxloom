@@ -111,6 +111,7 @@ function agent(overriding: {
   return {
     agentId: crypto.randomUUID(),
     displayName: "fixture",
+    serviceProfile: { portrait: "engineering", specialty: "", tagline: "", intro: "", example: "" },
     instructions: "fixture",
     modelId: overriding.modelId ?? "fixture:model",
     memoryModelId: null,

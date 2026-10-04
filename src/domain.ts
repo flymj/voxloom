@@ -115,9 +115,29 @@ export const agentSkillsSchema = z
   })
   .default([]);
 
+/** Plain public copy, independent of the Agent's private execution instructions. */
+const serviceProfileText = (max: number, paragraphs = false) => z.string().max(max).refine(
+  value => !(paragraphs ? /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u : /[\u0000-\u001f\u007f-\u009f]/u).test(value)
+    && !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(value)
+    && !/<(?:\/?[a-z]|!|\?)[^>]*>/iu.test(value),
+  "Service profile must contain plain text without controls, malformed Unicode or HTML",
+);
+export const agentServiceProfileSchema = z.object({
+  portrait: z.enum(["engineering", "project", "research"]),
+  specialty: serviceProfileText(60),
+  tagline: serviceProfileText(100),
+  intro: serviceProfileText(600, true),
+  example: serviceProfileText(250),
+}).strict();
+export type AgentServiceProfile = z.infer<typeof agentServiceProfileSchema>;
+export const DEFAULT_AGENT_SERVICE_PROFILE: AgentServiceProfile = {
+  portrait: "engineering", specialty: "", tagline: "", intro: "", example: "",
+};
+
 export const agentCreateObjectSchema = z
   .object({
     displayName: z.string().trim().min(1).max(120),
+    serviceProfile: agentServiceProfileSchema.default(DEFAULT_AGENT_SERVICE_PROFILE),
     pzoneAccess: pzoneAccessSchema.default("off"),
     instructions: z.string().trim().min(1).max(64_000).default(BUILTIN_AGENT_INSTRUCTIONS),
     modelId: z.string().trim().min(1).max(200),

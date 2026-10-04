@@ -1,6 +1,7 @@
+import { servicePortrait, serviceProfileSummary } from "./service-profile.ts";
 import type { EditorView } from "../../core/editor.ts";
 import { button, check, el, field, icon, input, note, select, status, tableScroll } from "../../ui/dom.ts";
-import { emptyAgentDraft, limitKeys, qcaReady, validateAgentSelection, validateAgentSkills, type AgentDraft, type AgentRecord, type ModelChoices } from "./model.ts";
+import { emptyAgentDraft, emptyServiceProfile, serviceProfileLimits, limitKeys, qcaReady, validateAgentSelection, validateAgentSkills, type AgentDraft, type AgentRecord, type ModelChoices } from "./model.ts";
 import { createSkillPicker, type SkillPicker, type SkillPickerContext } from "../extensions/skill-picker.ts";
 import { parseCatalog } from "../extensions/model.ts";
 import { selectionValue } from "../extensions/picker-model.ts";
@@ -72,14 +73,13 @@ export function createAgentList(filters: ListFilters, actions: {
       const row = el("tr"), cell = el("td", "empty", empty); cell.colSpan = 5; row.append(cell); body.append(row);
     }
   }
-  const initials = (name: string) => { const chars = Array.from(name.trim()); return (chars.slice(0, 2).join("") || "A").toUpperCase(); };
   function details() {
     detail.replaceChildren(); const agent = records.find(item => item.agentId === selected);
     detail.hidden = !agent;
     layout.className = "workspace-grid" + (agent ? " has-detail" : "");
     if (!agent) return;
     const heading = el("header", "detail-head");
-    const identity = el("div", "detail-heading"); identity.append(el("span", "agent-icon", initials(agent.displayName)));
+    const identity = el("div", "detail-heading"); identity.append(servicePortrait(agent.serviceProfile.portrait));
     const titleBox = el("div", "detail-title"); titleBox.append(el("h2", "", agent.displayName), el("p", "mono", agent.agentId));
     identity.append(titleBox, el("span", agent.enabled ? "status" : "status off", agent.enabled ? "已启用" : "已停用"));
     heading.append(identity, button("关闭详情", () => actions.select(null), "button small"));
@@ -96,7 +96,7 @@ export function createAgentList(filters: ListFilters, actions: {
     const toggle = button(agent.enabled ? "停用 Agent" : "启用 Agent", () => actions.toggle(structuredClone(agent)));
     edit.disabled = busy; toggle.disabled = busy; buttons.append(edit, toggle);
     const instructionHead = el("div", "section-heading"); instructionHead.append(el("h3", "", "指令"));
-    content.append(properties, instructionHead, el("pre", "instruction-summary", agent.instructions), buttons, note("启停为独立操作。修改仅在服务器确认保存后生效。"));
+    content.append(serviceProfileSummary(agent.serviceProfile), properties, instructionHead, el("pre", "instruction-summary", agent.instructions), buttons, note("启停为独立操作。修改仅在服务器确认保存后生效。"));
     detail.append(heading, content);
   }
   search.addEventListener("input", () => { filters.search = search.value; rows(); });
@@ -118,7 +118,7 @@ export function createAgentList(filters: ListFilters, actions: {
   };
 }
 
-const sections = [["basic", "基本信息"], ["model", "模型与思考强度"], ["instructions", "指令"], ["resources", "知识与技能"], ["limits", "权限与限制"]] as const;
+const sections = [["basic", "基本信息"], ["profile", "服务介绍"], ["model", "模型与思考强度"], ["instructions", "指令"], ["resources", "知识与技能"], ["limits", "权限与限制"]] as const;
 const limitLabels: Record<typeof limitKeys[number], string> = { maxConcurrentTasks: "并发任务数", maxChildAgentsPerTask: "每任务子 Agent 数", maxTaskRuntimeSeconds: "单任务执行上限（秒）", maxChildRuntimeSeconds: "子 Agent 执行上限（秒）", maxToolCallsPerTask: "每任务工具调用次数" };
 export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: ModelChoices, modelMessage: string, actions: {
   change(draft: AgentDraft): void; save(): void; back(): void; reload(): void; reloadModels(): void;
@@ -171,6 +171,22 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     const section = el("section", "config-section"); section.append(el("h2", "", label)); sectionNodes.set(id, section); contents.append(section);
   }
   const basic = sectionNodes.get("basic")!, models = sectionNodes.get("model")!, instructions = sectionNodes.get("instructions")!, resources = sectionNodes.get("resources")!, limits = sectionNodes.get("limits")!;
+  const profile = sectionNodes.get("profile")!, portraitPreview = el("div");
+  const portrait = select("field-service-portrait", [["engineering", "研发协作"], ["project", "项目协作"], ["research", "资料研究"]], (draft.serviceProfile ?? emptyServiceProfile()).portrait);
+  const profileControls = new Map<keyof typeof serviceProfileLimits, HTMLInputElement | HTMLTextAreaElement>();
+  const renderPortrait = () => portraitPreview.replaceChildren(servicePortrait((draft.serviceProfile ?? emptyServiceProfile()).portrait));
+  portrait.addEventListener("change", () => {
+    if (!["engineering", "project", "research"].includes(portrait.value)) return;
+    change({ serviceProfile: { ...(draft.serviceProfile ?? emptyServiceProfile()), portrait: portrait.value as "engineering" | "project" | "research" } }); renderPortrait();
+  });
+  profile.append(field("服务头像", portrait), portraitPreview, note("服务介绍展示给可访问此 Agent 的使用者；请勿填写内部指令或秘密。"));
+  for (const [key, label] of [["specialty", "擅长方向"], ["tagline", "一句话介绍"], ["intro", "服务简介"], ["example", "示例提问"]] as const) {
+    const control = key === "intro" ? el("textarea") : input("field-service-" + key, "");
+    control.id = "field-service-" + key; control.value = (draft.serviceProfile ?? emptyServiceProfile())[key]; control.maxLength = serviceProfileLimits[key];
+    control.addEventListener("input", () => change({ serviceProfile: { ...(draft.serviceProfile ?? emptyServiceProfile()), [key]: control.value } }));
+    profileControls.set(key, control); profile.append(field(label, control, `最多 ${serviceProfileLimits[key]} 个字符，仅限纯文本${key === "intro" ? "，可分段" : "，请保持单行"}。`));
+  }
+  renderPortrait();
   const name = input("field-displayName", draft.displayName); name.required = true; name.maxLength = 120;
   name.addEventListener("input", () => change({ displayName: name.value }));
   const kind = select("field-kind", [["local", "本地 Agent"], ["qca", "QCA Agent"]], draft.kind);
@@ -376,7 +392,10 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
       if (next.draft) draft = structuredClone(next.draft);
       const saving = next.status === "saving" || busy;
       fields.disabled = saving; save.disabled = saving || !!selectionError() || (next.objectId !== null && !next.dirty); back.disabled = saving; cancel.disabled = saving; reload.disabled = saving;
-      if (changedIdentity) { renderSkills(); if (activeSection === "resources") void loadSkills(); }
+      if (changedIdentity) {
+        const profile = draft.serviceProfile ?? emptyServiceProfile(); portrait.value = profile.portrait;
+        for (const [key, control] of profileControls) control.value = profile[key]; renderPortrait();
+        renderSkills(); if (activeSection === "resources") void loadSkills(); }
       if (picker && pickerBusy !== saving) { pickerBusy = saving; picker.setBusy(saving); }
       for (const control of navButtons.values()) control.disabled = saving;
       revision.textContent = next.objectId ? `${next.objectId} · 基于 v${next.revision}` : "新配置 · 尚未创建";

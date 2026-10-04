@@ -285,3 +285,13 @@ test("standalone factory reports unsupported overlay port without navigating; de
     const old = h.button("添加钉钉连接"); h.context.session.user.userId = "another-user"; old.click(); await flush(); expect(await h.page.beforeLeave()).toBe(true); expect(h.navigations).toEqual([]);
   } finally { h.dispose(); }
 });
+
+
+test("workspace presents saved public profile copy and approved portrait without instructions", async () => {
+  const profile = { portrait: "research", specialty: "资料阅读", tagline: "证据可查", intro: "梳理授权材料中的事实与分歧。", example: "比较两份方案的依据。" };
+  const h = await setup({ "/agents": [{ ...agent, serviceProfile: profile, instructions: "Hidden internal execution instructions" }] });
+  for (const value of [profile.specialty, profile.tagline, profile.intro, profile.example]) expect(h.page.textContent).toContain(value);
+  expect(h.page.querySelectorAll("*").map(n => n.getAttribute("data-portrait"))).toContain("research");
+  expect(h.page.textContent).not.toContain("Hidden internal execution instructions");
+  expect(writes(h)).toEqual([]);
+});

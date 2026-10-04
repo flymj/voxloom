@@ -69,7 +69,7 @@ function foregroundInstallationId(scope: string): string | null {
   return /^([^:]+):foreground(?::|$)/u.exec(scope)?.[1] ?? null;
 }
 
-export const REGISTRY_SCHEMA_VERSION = 55;
+export const REGISTRY_SCHEMA_VERSION = 56;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const ROUTINE_CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS routine_run_grants(
@@ -958,6 +958,7 @@ interface AgentRow {
   memory_model_id?: string | null;
   pzone_access: AgentDefinition["pzoneAccess"];
   display_name: string;
+  service_profile_json?: string;
   instructions: string;
   model_id: string;
   thinking_effort: AgentDefinition["thinkingEffort"];
@@ -1323,6 +1324,7 @@ function parsePersistedKnowloomKbs(
 function agentFromRow(row: AgentRow): AgentDefinition {
   const parsed = agentCreateSchema.parse({
     displayName: row.display_name,
+    serviceProfile: row.service_profile_json === undefined ? undefined : JSON.parse(row.service_profile_json),
     pzoneAccess: row.pzone_access,
     instructions: row.instructions,
     modelId: row.model_id,
@@ -2911,6 +2913,14 @@ export class Registry {
           db.exec(ROBOT_OUTBOX_TABLES_DDL);
           current = 55;
         }
+        if (current === 55) {
+          // Additive public profile: preserve all current and historical records.
+          for (const table of ["agents", "agent_revisions"] as const) {
+            addColumnIfMissing(db, table, "service_profile_json",
+              `TEXT NOT NULL DEFAULT '{"portrait":"engineering","specialty":"","tagline":"","intro":"","example":""}'`);
+          }
+          current = 56;
+        }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
         }
@@ -3028,7 +3038,7 @@ export class Registry {
     this.db.transaction(() => {
       this.db
         .query(
-          "INSERT INTO agents(agent_id,display_name,instructions,model_id,memory_model_id,thinking_effort,capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,kind,qca_agent_id,qca_environment_id,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,1,?,?)",
+          "INSERT INTO agents(agent_id,display_name,instructions,model_id,memory_model_id,thinking_effort,capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,kind,qca_agent_id,qca_environment_id,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,1,?,?)",
         )
         .run(
           agentId,
@@ -3050,6 +3060,7 @@ export class Registry {
           parsed.discloseCodePaths ? 1 : 0,
           JSON.stringify(parsed.skills),
           parsed.pzoneAccess,
+          JSON.stringify(parsed.serviceProfile),
           now,
           now,
         );
@@ -3093,6 +3104,7 @@ export class Registry {
       }
       const parsed = agentCreateSchema.parse({
         displayName: patch.displayName ?? current.displayName,
+        serviceProfile: patch.serviceProfile === undefined ? current.serviceProfile : patch.serviceProfile,
         pzoneAccess: patch.pzoneAccess ?? current.pzoneAccess,
         instructions: patch.instructions ?? current.instructions,
         modelId: patch.modelId ?? current.modelId,
@@ -3128,7 +3140,7 @@ export class Registry {
           `UPDATE agents
            SET display_name=?,instructions=?,model_id=?,memory_model_id=?,thinking_effort=?,capability_packs=?,coding_execution_mode=?,limits_json=?,
                knowloom_kb=?,knowloom_kbs=?,dream_time=?,kind=?,qca_agent_id=?,qca_environment_id=?,
-               disclose_knowledge_sources=?,disclose_code_paths=?,skills_json=?,pzone_access=?,
+               disclose_knowledge_sources=?,disclose_code_paths=?,skills_json=?,pzone_access=?,service_profile_json=?,
                revision=revision+1,updated_at=?
            WHERE agent_id=? AND revision=?`,
         )
@@ -3151,6 +3163,7 @@ export class Registry {
           parsed.discloseCodePaths ? 1 : 0,
           JSON.stringify(parsed.skills),
           parsed.pzoneAccess,
+          JSON.stringify(parsed.serviceProfile),
           now,
           agentId,
           expectedRevision,
@@ -3210,12 +3223,12 @@ export class Registry {
         `INSERT INTO agent_revisions(
            agent_id,revision,display_name,instructions,model_id,memory_model_id,thinking_effort,
            capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,
-           kind,qca_agent_id,qca_environment_id,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,
+           kind,qca_agent_id,qca_environment_id,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,
            enabled,created_at
          )
          SELECT agent_id,revision,display_name,instructions,model_id,memory_model_id,thinking_effort,
                 capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,
-                kind,qca_agent_id,qca_environment_id,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,
+                kind,qca_agent_id,qca_environment_id,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,
                 enabled,?
          FROM agents WHERE agent_id=?`,
       )

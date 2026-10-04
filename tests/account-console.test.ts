@@ -345,3 +345,23 @@ test("platform-shared providers are visible and usable in account consoles but r
   expect((await call("/models/voxloom-shared-collision.gpt-4o/delete", "POST", {})).status).toBe(403);
   expect((await call("/models/own:model/delete", "POST", {})).status).toBe(200);
 });
+
+
+test("service profile create and PATCH remain account-owned, strict and revision checked", async () => {
+  const f = await fixture();
+  const profile = { portrait: "engineering", specialty: "研发协作", tagline: "验证下一步", intro: "厘清问题与验证步骤。", example: "整理接口检查清单。" };
+  const response = await f.call(f.alice, "/agents", "POST", { displayName: "Alice service", modelId: "self:model", serviceProfile: profile });
+  expect(response.status).toBe(201); const created = await response.json() as { agentId: string; revision: number; serviceProfile: unknown };
+  expect(created.serviceProfile).toEqual(profile);
+  const path = "/agents/" + created.agentId;
+  expect((await f.call(f.bob, path, "PATCH", { expectedRevision: 1, serviceProfile: { ...profile, intro: "Foreign edit" } })).status).toBe(404);
+  expect((await f.call(f.alice, path, "PATCH", { serviceProfile: profile })).status).toBe(400);
+  expect((await f.call(f.alice, path, "PATCH", { expectedRevision: 1, serviceProfile: { ...profile, secret: "unrecognized" } })).status).toBe(400);
+  expect((await f.call(f.alice, path, "PATCH", { expectedRevision: 1, serviceProfile: { ...profile, intro: "<script>execute()</script>" } })).status).toBe(400);
+  expect(f.stores.get(f.alice.user.userId)!.getAgent(created.agentId)).toMatchObject({ revision: 1, serviceProfile: profile });
+  const saved = await f.call(f.alice, path, "PATCH", { expectedRevision: 1, serviceProfile: { ...profile, portrait: "project", intro: "整理协作进展。" } });
+  expect(saved.status).toBe(200); expect(await saved.json()).toMatchObject({ revision: 2, serviceProfile: { ...profile, portrait: "project", intro: "整理协作进展。" } });
+  expect((await f.call(f.alice, path, "PATCH", { expectedRevision: 1, serviceProfile: profile })).status).toBe(409);
+  expect(f.stores.get(f.alice.user.userId)!.getAgentRevision(created.agentId, 1)).toHaveProperty("serviceProfile", profile);
+  expect(await (await f.call(f.bob, "/agents")).json()).toEqual([]);
+});

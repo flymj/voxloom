@@ -4,6 +4,7 @@ import { parseRoute, canonicalHash, routeHash, workspaceRoutes } from "../../src
 import type { Routine } from "../../src/admin/console/client/features/routines/model.ts";
 
 const mappings = [
+  ["personalTasks", "tasks/mine", "我的任务"],
   ["overview", "tasks/overview", "概览"], ["ops", "tasks/boards", "任务看板"],
   ["runs", "tasks/history", "运行记录"], ["telemetry", "tasks/diagnostics", "诊断"],
   ["routines", "tasks/schedules", "定时任务"], ["announcements", "tasks/announcements", "主动广播"],
@@ -124,7 +125,7 @@ describe("navigation convergence", () => {
     expect(h.calls.filter(call => call.init.method !== "GET" && !call.path.endsWith("/login"))).toEqual([]);
   });
 
-  test.each([["tasks", "tasks/overview", "overview"], ["resources", "resources/libraries", "library"], ["platform", "platform/accounts", "accounts"]])("#%s has an explicit default", async (root, target, feature) => {
+  test.each([["tasks", "tasks/mine", "personalTasks"], ["resources", "resources/libraries", "library"], ["platform", "platform/accounts", "accounts"]])("#%s has an explicit default", async (root, target, feature) => {
     const h = root === "platform" ? await operatorHarness() : await harness(); if (root !== "platform") await h.login();
     h.location.hash = "#" + root; await tick(); expect(h.location.hash).toBe("#" + target); expect(mounted(h)).toEqual([feature]);
   });
@@ -148,7 +149,7 @@ describe("navigation convergence", () => {
         expect(h.button(label!).getAttribute("aria-current")).toBe("page");
       }
     }
-    expect(new Set(found).size).toBe(found.length); expect(found.length).toBe(operator ? 17 : 15);
+    expect(new Set(found).size).toBe(found.length); expect(found.length).toBe(operator ? 18 : 16);
   });
 
   test.each(["#platform", "#platform/accounts", "#platform/shared-resources", "#accounts", "#provisions"])("personal %s is denied before platform reads", async hash => {
@@ -166,13 +167,14 @@ describe("navigation convergence", () => {
     h.button("返回 Agents").click(); await tick(); expect(h.location.hash).toBe("#agents");
   });
 
-  test("a saved private task ID is retained without pretending to be an Ops or Agent view", async () => {
-    const h = await harness({ hash: "#tasks/" + uuid, stored: restored });
-    expect(h.location.hash).toBe("#tasks/" + uuid); expect(h.root.textContent).toContain("任务视图尚未可用");
-    expect(mounted(h)).toEqual([]); expect(h.document.getElementById("agent-search")).toBeNull();
-    const before = h.calls.length; h.button("重试").click(); await tick();
-    expect(h.location.hash).toBe("#tasks/" + uuid); expect(h.calls.slice(before)).toEqual([]);
-    h.button("返回任务").click(); await tick(); expect(h.location.hash).toBe("#tasks/overview"); expect(mounted(h)).toEqual(["overview"]);
+  test("a saved private task ID loads the owner API and retries GET without substituting Ops", async () => {
+    const h = await harness({ hash: "#tasks/" + uuid, stored: restored, transport: path => path.endsWith("/session") ? Promise.resolve(Response.json({ operator: false, user: { userId: uuid, username: "person", enabled: true } })) : path.endsWith("/personal-tasks/" + uuid) ? Promise.resolve(Response.json({ code: "not_found" }, { status: 404 })) : path.endsWith("/personal-tasks?limit=20") ? Promise.resolve(Response.json([])) : undefined });
+    expect(h.location.hash).toBe("#tasks/" + uuid); expect(h.root.textContent).toContain("未找到此任务或无法访问");
+    expect(mounted(h)).toEqual(["personalTasks"]); expect(h.document.getElementById("agent-search")).toBeNull();
+    const before = h.calls.length; h.button("重新读取我的任务").click(); await tick();
+    expect(h.location.hash).toBe("#tasks/" + uuid); expect(h.calls.slice(before).map(call => call.path)).toEqual(["/api/auth/v1/personal-tasks/" + uuid]);
+    h.button("返回我的任务").click(); await tick(); expect(h.location.hash).toBe("#tasks/mine"); expect(mounted(h)).toEqual(["personalTasks"]);
+    expect(h.calls.some(call => /ops|boards/.test(call.path))).toBe(false);
   });
 
   test.each(["agent_fake_one", "Legacy.Agent-01:local", "旧 Agent+one"])("valid encoded Agent ID %s keeps selected and edit links", async id => {
@@ -185,7 +187,7 @@ describe("navigation convergence", () => {
   test("legacy feature-owned actions route through the host and load only the chosen child", async () => {
     const h = await harness({ transport: path => path.endsWith("/overview") ? Promise.resolve(Response.json(overview)) : path.endsWith("/channels") ? Promise.resolve(Response.json([])) : undefined });
     await h.login(); const before = h.calls.length;
-    h.button("任务").click(); await tick(); expect(h.calls.slice(before).map(call => call.path)).toEqual(["/api/admin/v1/overview"]);
+    h.location.hash = "#overview"; await tick(); expect(h.calls.slice(before).map(call => call.path)).toEqual(["/api/admin/v1/overview"]);
     h.button("接入连接").click(); await tick(); expect(h.location.hash).toBe("#resources/connections"); expect(mounted(h)).toEqual(["connections"]);
     expect(h.calls.slice(before).every(call => call.init.headers.get("x-voxloom-account-id") === "user_fake")).toBe(true);
     expect(h.calls.slice(before).some(call => call.path.includes("knowledge/manage") || call.path.endsWith("/robots"))).toBe(false);

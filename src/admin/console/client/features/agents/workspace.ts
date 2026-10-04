@@ -1,3 +1,4 @@
+import { serviceProfileSummary } from "./service-profile.ts";
 import type { FeatureContext, FeaturePage } from "../types.ts";
 import { createWorkflowScope, type WorkflowResource } from "../../core/workflow.ts";
 import { staleScope } from "../../core/errors.ts";
@@ -65,12 +66,13 @@ export function createAgentWorkspace(ctx: FeatureContext, agentId: string): Feat
   const contents = el("div", "editor-form"), panels = new Map<Section, HTMLElement>(), tabs = new Map<Section, HTMLButtonElement>();
   for (const [key, label] of sections) {
     const control = button(label, () => { void transition(async () => { section = key; renderSections(); if (key === "destinations" && !locationsLoaded) await readLocations(); if (key === "routines" && !routinesLoaded) await readRoutines(); }); }, "");
-    const panel = el("section", "panel form-panel"); panel.append(el("h2", "", label));
+    const panel = el("section", "panel form-panel config-section"); panel.append(el("h2", "", label));
     panels.set(key, panel); tabs.set(key, control); nav.append(control); contents.append(panel);
   }
   const layout = el("div", "editor-layout"); layout.append(nav, contents); node.append(header, message, layout);
   const use = panels.get("use")!, capabilities = panels.get("capabilities")!, destinations = panels.get("destinations")!, routines = panels.get("routines")!;
-  use.append(note("个人工具使用调用者账号的授权，不使用 Agent 创建者账号。平台操作者不能代替个人授权。"), note("真实任务执行尚未接入，当前不能从这里运行 Agent。这里不创建无法保存的任务草稿，也不会显示虚构的执行结果。"), button("配置使用位置", () => { void transition(async () => { section = "destinations"; renderSections(); if (!locationsLoaded) await readLocations(); }); }, "button primary"));
+  const publicProfile = el("div");
+  use.append(publicProfile, note("个人工具使用调用者账号的授权，不使用 Agent 创建者账号。平台操作者不能代替个人授权。"), note("真实任务执行尚未接入，当前不能从这里运行 Agent。这里不创建无法保存的任务草稿，也不会显示虚构的执行结果。"), button("配置使用位置", () => { void transition(async () => { section = "destinations"; renderSections(); if (!locationsLoaded) await readLocations(); }); }, "button primary"));
   const capabilityDetails = el("dl", "properties"); capabilities.append(capabilityDetails, note("知识库属于 Agent 级能力，影响所有使用位置；此处不提供群级知识权限开关。能力不等于仓库授权。"));
   const savedList = el("div"), connectionSelect = select("workspace-connection", [], ""), conversationSelect = select("workspace-conversation", [], "");
   const connectionHealth = note(""), controls = el("div", "buttons"), bindingHost = el("fieldset"), result = el("div");
@@ -129,6 +131,7 @@ export function createAgentWorkspace(ctx: FeatureContext, agentId: string): Feat
     title.textContent = agent?.displayName ?? "Agent 工作区";
     summary.textContent = agent ? `${agent.agentId} · v${agent.revision} · ${agent.enabled ? "已启用" : "已停用"} · ${agent.kind === "local" ? "本地 Agent" : "QCA Agent"} · 当前查看者：${viewer}` : `当前查看者：${viewer}`;
     fullConfig.disabled = !agent;
+    publicProfile.replaceChildren(...(agent ? [serviceProfileSummary(agent.serviceProfile)] : []));
     capabilityDetails.replaceChildren();
     if (agent) for (const [key, value] of [["模型", agent.modelId], ["知识库", agent.knowloomKbs.join("、") || "未关联"], ["技能", agent.skills.map(skill => skill.name).join("、") || "未绑定"], ["允许的能力", agent.capabilityPacks.join(" · ")]]) capabilityDetails.append(el("dt", "", key), el("dd", "", value));
   }

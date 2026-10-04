@@ -39,6 +39,7 @@ function agent(name: string, id = crypto.randomUUID()): AgentDefinition {
   return {
     agentId: id,
     displayName: name,
+    serviceProfile: { portrait: "engineering", specialty: "", tagline: "", intro: "", example: "" },
     instructions: `${name} 负责自己的事。`,
     modelId: "fixture:model",
     memoryModelId: null,

@@ -55,5 +55,33 @@
       "sha256": "789cfa6b17688922fe874f0515d85064e961327d08aca8b9d2551916cd08d45f",
       "bytes": 22959
     }
-  ]
+  ],
+  "extensions": {
+    "status": "draft-visual-reference-not-production",
+    "updatedAt": "2026-10-04",
+    "visualBaseline": "Approved archived pages 01-07, including 05B: preserve their layout language, typography, colors, density and action placement in the final product.",
+    "design": "../../specs/2026-09-28-console-v2-design.md",
+    "validation": "Synthetic browser checks at 1440px, 1024px, 768px and 390px. All 22 narrow-view checks have no document overflow; icon-only navigation remains named. Medium-width logo spacing was corrected after independent review. Creation, task authorization return, preference reload, Skill retention after unbinding, admin saves and explicit continuation of the retained group request were exercised.",
+    "productionAcceptance": "These pages remain standalone simulations. Real API persistence, caller-owned provider authorization, permission enforcement and integrated release acceptance remain separate gates.",
+    "files": [
+      {
+        "file": "08-quick-start.html",
+        "purpose": "quick-start",
+        "sha256": "609f96bca8d0e2f9e2568a44ca011b6a7142a78b94ea07d7a57ddf73d9cf6f3b",
+        "bytes": 97075
+      },
+      {
+        "file": "09-participant.html",
+        "purpose": "participant",
+        "sha256": "843a66bb99a73469a5071096c73846a1c1d76810fb9bbc7eca68fb509380fa0f",
+        "bytes": 112803
+      },
+      {
+        "file": "10-admin.html",
+        "purpose": "admin",
+        "sha256": "7431b96702e2b118876116227b31a664d0c36f7a2f4388f8a2fb812a9861cc83",
+        "bytes": 80399
+      }
+    ]
+  }
 }

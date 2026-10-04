@@ -14,6 +14,8 @@ export class TestNode {
   set textContent(value: string) { this.replaceChildren(); this.text = String(value); }
   set innerHTML(_value: string) { throw new Error("Unsafe HTML injection sink"); }
   get isConnected(): boolean { return this === this.ownerDocument.body || !!this.parentNode?.isConnected; }
+  get childNodes(): TestNode[] { return this.children; }
+  get nodeType(): number { return this.tagName === "#text" ? 3 : 1; }
   get options(): TestNode[] { return this.children.filter(child => child.tagName === "OPTION"); }
   get classList() {
     const node = this;
@@ -51,7 +53,7 @@ export class TestNode {
   reportValidity() { return true; }
   matches(selector: string): boolean {
     return selector.split(",").some(raw => {
-      const part = raw.trim(); if (part === "*") return true;
+      const part = raw.trim(); if (part === "*") return this.tagName !== "#text";
       if (part.startsWith("#")) return this.id === part.slice(1);
       if (part.startsWith(".")) return this.className.split(/\s+/).includes(part.slice(1));
       const match = /^([\w-]+)?(?:\[([\w-]+)(?:=["']?([^"'\]]+)["']?)?\])?$/.exec(part);
@@ -85,7 +87,7 @@ async function featureBundle(modulePath: string, exportName: string): Promise<st
 }
 export async function flush() { for (let i = 0; i < 60; i++) await Promise.resolve(); }
 export function deferred<T>() { let resolve!: (value: T) => void; let reject!: (error: unknown) => void; const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; }
-export async function featureHarness(modulePath: string, exportName: string, request: (path: string, options?: any) => Promise<unknown>, operator = false, argumentsAfterContext: unknown[] = []) {
+export async function featureHarness(modulePath: string, exportName: string, request: (path: string, options?: any) => Promise<unknown>, operator = false, argumentsAfterContext: unknown[] = [], userId = "user_test") {
   const document: any = { activeElement: null };
   document.createElement = (tag: string) => new TestNode(tag.toUpperCase(), document);
   document.createTextNode = (text: string) => { const node = new TestNode("#text", document); node.textContent = text; return node; };
@@ -101,7 +103,7 @@ export async function featureHarness(modulePath: string, exportName: string, req
   let alive = true;
   const notices: string[] = [], navigations: string[] = [], calls: Array<{ path: string; options: any }> = [];
   const guard = () => { if (!alive) throw new DOMException("Stale feature", "AbortError"); };
-  const context: any = { session: { status: "ready", user: operator ? null : { userId: "user_test", username: "test", enabled: true }, operator, busy: false },
+  const context: any = { session: { status: "ready", user: operator ? null : { userId, username: "test", enabled: true }, operator, busy: false },
     guard, isCurrent: () => alive, dialogs: window.testDialogs(document.body), notify: (text: string) => { guard(); notices.push(text); }, navigate: (hash: string) => { guard(); navigations.push(hash); },
     request: async (path: string, options?: any) => { guard(); calls.push({ path, options }); const result = await request(path, options); guard(); return result; } };
   const page: any = window.testFeatureFactory(context, ...argumentsAfterContext); document.body.append(page.node);

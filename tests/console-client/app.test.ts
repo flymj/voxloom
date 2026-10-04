@@ -28,7 +28,7 @@ describe("real Console app bundle", () => {
     }
   });
 
-  test("direct account route reads only the existing integrations and binding APIs for the session identity", async () => {
+  test("direct account route reads independent personal metadata for the session identity", async () => {
     const h = await harness({ hash: "#account", stored: { "voxloom.console.auth-mode": "" }, agents: [fakeAgent({ ownerUserId: "not-the-session", displayName: "Not my identity" })], transport: path => {
       if (path.endsWith("/session")) return Promise.resolve(Response.json({ operator: false, user: { userId: "user_fake", username: "fake-user", displayName: "Current person", enabled: true } }));
       if (path === "/api/admin/v1/integrations") return Promise.resolve(Response.json({ qcaEndpoint: "https://qca.test", qcaTokenConfigured: true }));
@@ -201,7 +201,7 @@ describe("real Console app bundle", () => {
       agents: { total: 0, enabled: 0 }, channels: { total: 0, enabled: 0, ready: 0, stale: 0, stopped: 0, connecting: 0, degraded: 0, needsAttention: 0 },
       installations: { total: 0, active: 0 }, tasks: { total: 0, states: {} }, notificationFailures: 0, nextAction: "create_agent",
     })) : undefined });
-    await h.login(); h.button("任务").click(); await tick();
+    await h.login(); h.location.hash = "#overview"; await tick();
     expect(h.calls.some(call => call.path === "/api/admin/v1/overview")).toBe(true);
     h.button("创建 Agent").click(); await tick(); expect(h.location.hash).toBe("#agents/new");
     expect(h.calls.some(call => call.init.method === "POST" && call.path.endsWith("/agents"))).toBe(false);

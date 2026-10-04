@@ -1,3 +1,4 @@
+import { agentServiceProfileSchema, DEFAULT_AGENT_SERVICE_PROFILE, type AgentServiceProfile } from "../domain.ts";
 import { Database } from "bun:sqlite";
 import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { join } from "node:path";
@@ -16,10 +17,18 @@ import {
 interface AgentRow {
   agent_id: string;
   display_name: string;
+  service_profile_json?: string;
   pzone_access: "off" | "registered" | "public";
   revision: number;
   enabled: number;
   kind: string;
+}
+function publicProfile(json: string | undefined): AgentServiceProfile {
+  try {
+    const parsed = agentServiceProfileSchema.safeParse(json === undefined ? DEFAULT_AGENT_SERVICE_PROFILE : JSON.parse(json));
+    if (parsed.success) return parsed.data;
+  } catch { /* Corrupt public copy never leaks through the projection. */ }
+  return { ...DEFAULT_AGENT_SERVICE_PROFILE };
 }
 // This is a projection, never an Agent-definition export. Each query reads current committed
 // publication metadata so a revocation cannot linger in a cached directory entry.
@@ -49,9 +58,11 @@ export class TenantAgentDirectory implements ChatDirectory {
       db = new Database(file, { readonly: true, create: false });
       const version = db.query("SELECT version FROM schema_meta WHERE singleton=1").get() as { version: number } | null;
       if (version === null) return [];
+      // Older registries remain readable without opening a writable migration.
+      const hasProfile = (db.query("PRAGMA table_info(agents)").all() as Array<{ name: string }>).some(column => column.name === "service_profile_json");
       return (db
         .query(
-          "SELECT agent_id,display_name,pzone_access,revision,enabled,kind FROM agents WHERE enabled=1 AND kind='local'",
+          `SELECT agent_id,display_name,pzone_access,revision,enabled,kind${hasProfile ? ",service_profile_json" : ""} FROM agents WHERE enabled=1 AND kind='local'`,
         )
         .all() as AgentRow[]).flatMap(row => {
           const access = version.version < CHAT_ACCESS_SCHEMA_VERSION
@@ -87,6 +98,7 @@ export class TenantAgentDirectory implements ChatDirectory {
           kind: "agent",
           handle: id,
           displayName: row.display_name,
+          serviceProfile: publicProfile(row.service_profile_json),
           ...ref,
           ownerDisplayName: owner.displayName,
           ...(owner.username === undefined ? {} : { ownerUsername: owner.username }),
@@ -121,6 +133,7 @@ export class TenantAgentDirectory implements ChatDirectory {
       kind: "agent",
       handle: id,
       displayName: row.display_name,
+      serviceProfile: publicProfile(row.service_profile_json),
       ...ref,
       ownerDisplayName: owner.displayName,
       ...(owner.username === undefined ? {} : { ownerUsername: owner.username }),

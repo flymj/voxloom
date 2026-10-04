@@ -1,8 +1,9 @@
 /** Navigation identifiers only. Session/API authorization remains with the host and features. */
 export const workspaceRoutes = {
   tasks: {
-    label: "任务", defaultView: "overview",
+    label: "任务", defaultView: "mine",
     views: [
+      { view: "mine", key: "personalTasks", label: "我的任务" },
       { view: "overview", key: "overview", label: "概览" },
       { view: "boards", key: "ops", label: "任务看板" },
       { view: "history", key: "runs", label: "运行记录" },

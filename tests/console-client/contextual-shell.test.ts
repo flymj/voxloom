@@ -81,7 +81,7 @@ async function fixture(options: Parameters<typeof harness>[0] = {}) {
     parents.push(parent); return parent.page;
   };
   return { ...h, api, events, parents, parent: () => parents.at(-1),
-    async mount() { await h.login(); h.button("任务").click(); await tick(); return parents.at(-1); },
+    async mount() { await h.login(); h.location.hash = "#overview"; await tick(); return parents.at(-1); },
     overlay: () => h.root.querySelectorAll("dialog").find(node => node.className.includes("contextual-editor")),
     resetAccount() { h.store.set("voxloom.console.logout-epoch", "reset-" + parents.length); h.window.dispatch("storage", { key: "voxloom.console.logout-epoch" }); },
   };
@@ -335,7 +335,7 @@ for (const failure of ["throw", "null", "node", "isDirty", "isBusy", "beforeLeav
       if (failure === "sync-refresh") return { ...page, refresh() { throw new Error("refresh-private-exception"); } };
       return { ...page, [failure]: failure === "node" ? {} : undefined };
     };
-    await h.login(); h.button("任务").click(); await tick();
+    await h.login(); h.location.hash = "#overview"; await tick();
     expect(context.isCurrent()).toBe(false);
     expect(e.context.isCurrent()).toBe(false); expect(e.disposedCurrent).toBe(false); expect(e.disposals).toBe(1);
     if (!["throw", "null", "dispose"].includes(failure)) {
