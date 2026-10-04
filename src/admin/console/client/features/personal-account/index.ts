@@ -2,6 +2,9 @@ import type { FeatureContext, FeaturePage } from "../types.ts";
 import { button, el, note, status } from "../../ui/dom.ts";
 import { createFeatureForm, type FormValues } from "../../ui/feature-form.ts";
 import { ApiError } from "../../core/errors.ts";
+import { createAccessKeys } from "./access-keys.ts";
+import { createWorkingAccounts } from "./working-accounts.ts";
+import { scrub } from "./metadata.ts";
 import { createDingtalkBinding } from "../settings/dingtalk-binding.ts";
 
 type RecordValue = Record<string, unknown>;
@@ -16,8 +19,8 @@ export function createPersonalAccountPage(ctx: FeatureContext): FeaturePage {
   node.dataset.design = "v2";
   const titleWrap = el("div"), titleLine = el("div", "title-line");
   titleLine.append(el("h1", "", "我的账号"));
-  titleWrap.append(titleLine, note("当前登录账号的身份与个人集成；凭据只写不回显。"));
-  header.append(titleWrap); node.append(header, identityPanel, message, content, editor);
+  titleWrap.append(titleLine, note("管理本人的访问方式、工作账号与个人集成。"));
+  header.append(titleWrap);
   const identity = ctx.session.user?.userId, operator = ctx.session.operator;
   let disposed = false, loading = false, acting = false, switching = false, locked = false;
   let loadEpoch = 0, actionEpoch = 0, editorEpoch = 0;
@@ -25,21 +28,29 @@ export function createPersonalAccountPage(ctx: FeatureContext): FeaturePage {
   let form: ReturnType<typeof createFeatureForm> | undefined;
   let dingtalk: ReturnType<typeof createDingtalkBinding> | undefined;
 
+  const panelAvailable = () => current() && !loading && !acting && !switching && !form?.isBusy() && !dingtalk?.isBusy();
+  const panelContext = { ...ctx, isCurrent: current };
+  const keys = createAccessKeys(panelContext, panelAvailable), workingAccounts = createWorkingAccounts(panelContext, panelAvailable);
+  const layout = el("div", "personal-account-layout"), main = el("div", "personal-account-main"), aside = el("aside", "personal-account-aside");
+  main.append(keys.node, content, workingAccounts.node, editor);
+  aside.append(el("h2", "", "本人身份与工作授权"), note("网页登录、Key 与钉钉绑定用于识别你是谁。"), note("工作账号提供本人授权范围内的访问。连接账号不会自动批准发送、修改或发布。"), note("个人集成只供当前账号使用；凭据只写不回显。"));
+  layout.append(main, aside); node.append(header, identityPanel, message); if (!operator) node.append(layout);
+
   function clearForm() {
-    editorEpoch++; dingtalk?.dispose(); dingtalk = undefined; form?.dispose(); form = undefined;
+    editorEpoch++; scrub(content); scrub(editor); dingtalk?.dispose(); dingtalk = undefined; form?.dispose(); form = undefined;
     content.replaceChildren(); editor.replaceChildren();
   }
   function dispose() {
     if (disposed) return;
     disposed = true; loadEpoch++; actionEpoch++; loading = false; acting = false; switching = false;
-    clearForm(); integrations = {}; message.textContent = ""; identityPanel.replaceChildren(); node.replaceChildren();
+    clearForm(); keys.dispose(); workingAccounts.dispose(); integrations = {}; scrub(node);
   }
   function current() {
     if (disposed) return false;
     if (!ctx.isCurrent() || identity !== ctx.session.user?.userId || operator !== ctx.session.operator || (!operator && !identity)) { dispose(); return false; }
     return true;
   }
-  const busy = () => loading || acting || switching || !!form?.isBusy() || !!dingtalk?.isBusy();
+  const busy = () => loading || acting || switching || !!form?.isBusy() || !!dingtalk?.isBusy() || keys.isBusy() || workingAccounts.isBusy();
   function guard(epoch: number) {
     ctx.guard();
     if (!current() || operator || epoch !== editorEpoch) throw new DOMException("页面已失效", "AbortError");
@@ -50,7 +61,7 @@ export function createPersonalAccountPage(ctx: FeatureContext): FeaturePage {
     body.append(note("当前模式：" + (operator ? "平台模式" : "个人账号")));
     if (operator) body.append(note("平台模式不能管理个人授权，请退出平台模式后使用个人账号登录"));
     else body.append(note("用户名：" + (ctx.session.user?.username || "") + " · 账号 ID：" + identity));
-    identityPanel.replaceChildren(title, body);
+    scrub(identityPanel); identityPanel.replaceChildren(title, body);
   }
   async function leaveForm() {
     try { return !form || await form.beforeLeave(); }
@@ -103,7 +114,7 @@ export function createPersonalAccountPage(ctx: FeatureContext): FeaturePage {
     const epoch = editorEpoch; let completed = false;
     // A completed save may replace the form and start a binding reread without
     // cancelling the original Save-and-leave transaction.
-    form = createFeatureForm({ ...ctx, isCurrent: () => current() && (completed || (!dingtalk?.isBusy() && epoch === editorEpoch)), guard: () => guard(epoch) }, {
+    form = createFeatureForm({ ...ctx, isCurrent: () => current() && (completed || (!dingtalk?.isBusy() && !keys.isBusy() && !workingAccounts.isBusy() && epoch === editorEpoch)), guard: () => guard(epoch) }, {
       id: "integrations", title: "个人集成", autoScroll: false, fields: [
         { key: "qcaEndpoint", label: "QCA HTTPS 地址", kind: "url", hint: "仅 HTTPS，不能含用户名、密码、查询参数或片段。空白会清除地址。" },
         ...secrets.map(([key, label]) => ({ key, label, kind: "password" as const, hint: (integrations[key + "Configured"] ? "已配置" : "未配置") + "；留空保留，填入新值替换。" })),
@@ -136,7 +147,7 @@ export function createPersonalAccountPage(ctx: FeatureContext): FeaturePage {
     if (!current() || operator) return;
     content.replaceChildren();
     if (!dingtalk) {
-      dingtalk = createDingtalkBinding({ ...ctx, isCurrent: current }, () => !loading && !acting && !switching && !form?.isBusy());
+      dingtalk = createDingtalkBinding({ ...ctx, isCurrent: current }, () => !loading && !acting && !switching && !form?.isBusy() && !keys.isBusy() && !workingAccounts.isBusy());
       void dingtalk.refresh();
     }
     content.append(dingtalk.node, note("仅当前帐号使用，不继承平台凭据。保存后后台会重新连接，可能中断正在执行的任务。"));
@@ -145,7 +156,7 @@ export function createPersonalAccountPage(ctx: FeatureContext): FeaturePage {
     content.append(actions); if (!form) integrationForm();
   }
   async function refresh() {
-    await transition(async () => { try { await load(); } catch { /* Read failure is shown locally. */ } });
+    await transition(async () => { await Promise.allSettled([load(), keys.refresh(), workingAccounts.refresh()]); });
   }
   renderIdentity();
   if (!operator) {
@@ -159,7 +170,7 @@ export function createPersonalAccountPage(ctx: FeatureContext): FeaturePage {
       try {
         const allowed = await leaveForm();
         if (!current()) return true; if (!allowed || ticket !== actionEpoch) return false;
-        clearForm(); return true;
+        await keys.beforeLeave(); clearForm(); return true;
       } finally { switching = false; }
     },
   };

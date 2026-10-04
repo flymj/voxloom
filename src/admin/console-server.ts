@@ -41,6 +41,12 @@ import { AgentSkillCatalogAdminError, parseAgentSkillCatalogQuery, type AgentSki
 import { handleAccountAdminRequest } from "../accounts/admin-api.ts";
 import { revokeLlmProxyToken } from "./llm-proxy.ts";
 import { AccountHttp } from "../accounts/http.ts";
+import { PersonalHttp } from "../accounts/personal-tools/http.ts";
+import { PersonalToolsService } from "../accounts/personal-tools/service.ts";
+import { PersonalControlError } from "../accounts/personal-tools/control-validation.ts";
+import type { PersonalTaskPolicy } from "../accounts/personal-tools/model.ts";
+import { TenantAgentDirectory } from "../chat/directory.ts";
+import type { AgentRef } from "../chat/model.ts";
 import { applyTenantProvisions } from "../accounts/provision-applier.ts";
 import { readManagedProviderProvisions } from "../accounts/provision-connection.ts";
 import { prepareAccountTenant } from "../accounts/tenant-layout.ts";
@@ -345,6 +351,8 @@ export async function startAdminConsole(options: {
   publicOrigin?: string;
   accountWorker?: boolean;
   accountWorkers?: AccountWorkerPool;
+  /** Explicit trusted host policy; Agent publication/access alone never grants personal actions. */
+  personalTaskPolicy?: (userId: string, agent: AgentRef) => PersonalTaskPolicy | null;
   // Test seam: replaces the lazy in-process Runtime used for the
   // runtime.config.* model configuration face.
   runtimeConfig?: RuntimeConfigDispatch;
@@ -495,7 +503,9 @@ export async function startAdminConsole(options: {
   let pumpPending: Promise<void> | null = null;
   let workerReconcile: Promise<void> | null = null;
   const knowledge = options.accountWorker === true ? null : new KnowLoomTenantReconciler(options.paths, registry.accounts());
-  const accountContext: ConsoleAccountContext = { auth: null, workers: null, worker: options.accountWorker === true };
+  let personalService: PersonalToolsService | null = null;
+  let stopServer: (() => Promise<void>) | null = null;
+  const accountContext: ConsoleAccountContext = { auth: null, personal: null, workers: null, worker: options.accountWorker === true };
   try {
     if (accountContext.worker) {
       await applyTenantProvisions({
@@ -519,6 +529,7 @@ export async function startAdminConsole(options: {
         return await versionTelemetryErrorResponse(request, response);
       },
     });
+    stopServer = async () => { await server.stop(true); };
     origin = publicOrigin ?? `http://${hostname.includes(":") ? `[${hostname}]` : hostname}:${server.port}`;
     if (!accountContext.worker) {
       accountContext.auth = new AccountHttp(registry.accounts(), origin, {
@@ -528,6 +539,26 @@ export async function startAdminConsole(options: {
           return knowledge?.reconcile();
         },
       });
+      const directory = new TenantAgentDirectory(options.paths, registry.accounts());
+      personalService = new PersonalToolsService({
+        // Resolve only the trusted root already opened by this host; private service/store inputs stay strict.
+        platformRoot: realpathSync(options.paths.root),
+        isUserEnabled: userId => registry.accounts().getUser(userId)?.enabled === true,
+        resolveAgent: (userId, selected) => {
+          const ref: AgentRef = { ownerAccountId: selected.ownerAccountId, agentId: selected.agentId };
+          const assertCurrent = () => {
+            const current = directory.get(userId, ref);
+            if (current === null) throw new PersonalControlError("NOT_FOUND");
+            if (current.revision !== selected.revision) throw new PersonalControlError("CONFLICT");
+          };
+          assertCurrent();
+          const policy = options.personalTaskPolicy?.(userId, ref) ?? null;
+          // The synchronous trusted policy callback may itself change access/publication metadata.
+          assertCurrent();
+          return policy;
+        },
+      });
+      accountContext.personal = new PersonalHttp({ origin, auth: accountContext.auth, service: personalService });
       const reconcile = () => {
         if (closed) return;
         void knowledge?.reconcile();
@@ -586,6 +617,7 @@ export async function startAdminConsole(options: {
         await pumpPending?.catch(() => {});
         const closingKnowledge = knowledge?.close();
         await server.stop(true);
+        personalService?.close();
         await Promise.all([closingKnowledge, accountContext.workers?.close()]);
         await closeRuntime();
         workspaces.close();
@@ -596,6 +628,8 @@ export async function startAdminConsole(options: {
     closed = true;
     if (reconcileTimer !== null) clearInterval(reconcileTimer);
     if (pumpTimer !== null) clearInterval(pumpTimer);
+    await stopServer?.();
+    personalService?.close();
     await Promise.all([knowledge?.close(), accountContext.workers?.close()]);
     await closeRuntime();
     workspaces.close();
@@ -606,6 +640,7 @@ export async function startAdminConsole(options: {
 
 interface ConsoleAccountContext {
   auth: AccountHttp | null;
+  personal: PersonalHttp | null;
   workers: AccountWorkerPool | null;
   worker: boolean;
 }
@@ -640,6 +675,8 @@ async function handleRequest(
   if (request.method === "GET" && url.pathname === "/assets/console.js") {
     return textResponse(CONSOLE_JS, "text/javascript; charset=utf-8");
   }
+  const personal = await accounts.personal?.handle(request);
+  if (personal != null) return personal;
   const authentication = await accounts.auth?.handle(request);
   if (authentication != null) return authentication;
   if (!/^\/api\/admin\/v1(?:\/|$)/u.test(url.pathname)) {

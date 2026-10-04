@@ -136,9 +136,10 @@ test("Agent responses never invent defaults for omitted configuration fields", a
   const complete = { ...m.emptyAgentDraft(), agentId: "a", enabled: true, revision: 1, displayName: "A", modelId: "fixture:model", instructions: "I" };
   for (const key of Object.keys(m.emptyAgentDraft())) {
     const partial: Record<string, unknown> = { ...complete }; delete partial[key];
-    expect(() => m.parseAgent(partial)).toThrow();
+    if (key === "serviceProfile") expect(m.parseAgent(partial)).toHaveProperty("serviceProfile", { portrait: "engineering", specialty: "", tagline: "", intro: "", example: "" });
+    else expect(() => m.parseAgent(partial)).toThrow();
   }
-  expect(m.parseAgent(complete)).toEqual(complete);
+  expect(m.parseAgent(complete)).toMatchObject(complete);
 });
 
 test("model choices expose only catalog labels and supported effort, not provider credentials", async () => {
@@ -193,6 +194,7 @@ async function editorHarness(patch: Partial<AgentDraft> = {}, catalog: ModelChoi
   })();
   const document: any = { activeElement: null };
   document.createElement = (tag: string) => new TestNode(tag.toUpperCase(), document);
+  document.createElementNS = (_ns: string, tag: string) => document.createElement(tag);
   document.createTextNode = (text: string) => { const node = new TestNode("#text", document); node.textContent = text; return node; };
   document.body = document.createElement("body"); const window: any = {};
   new Function("document", "window", await editorBundle)(document, window);
@@ -397,5 +399,47 @@ test("late reset confirmation cannot replace newer instructions or a detached ed
     h.button("恢复内置指令").click(); await flush();
     if (detach) h.ui.node.remove(); else h.input("field-instructions", "Newer draft");
     confirmation.resolve(true); await flush(); expect(h.draft().instructions).toBe(detach ? "Before" : "Newer draft");
+  }
+});
+
+test("service profile editor saves actual typed form values and reads back the public fields", async () => {
+  const m = await model(), f = await fixture();
+  const original = await m.saveAgent(f.request, null, { ...m.emptyAgentDraft(), displayName: "Profile reader", modelId: "fixture:model" });
+  const calls: Array<{ path: string; options: any }> = [];
+  const h = await editorHarness(m.agentDraft(original), { options: [], efforts: {} }, true, undefined, { original, request: async (path, options) => { calls.push({ path, options }); return f.request(path, options); } });
+  h.button("服务介绍").click();
+  h.input("field-service-portrait", "research", "change"); h.input("field-service-specialty", "资料研究"); h.input("field-service-tagline", "保留证据"); h.input("field-service-intro", "阅读授权材料，标清待验证的判断。"); h.input("field-service-example", "比较这两份材料的共同结论。");
+  expect(h.controller.view().dirty).toBe(true);
+  h.button("保存配置").click(); expect(await h.saved()).toBe(true);
+  const expected = { portrait: "research", specialty: "资料研究", tagline: "保留证据", intro: "阅读授权材料，标清待验证的判断。", example: "比较这两份材料的共同结论。" };
+  expect(calls).toEqual([{ path: "/agents/" + original.agentId, options: { method: "PATCH", body: { expectedRevision: 1, serviceProfile: expected } } }]);
+  expect((await m.loadAgents(f.request))[0]).toHaveProperty("serviceProfile", expected);
+  expect(h.controller.view().dirty).toBe(false);
+});
+
+test("service profile drafts survive refused and unknown saves and ignore late stale editor results", async () => {
+  const m = await model();
+  const original = m.parseAgent({ ...m.emptyAgentDraft(), agentId: "profile", revision: 1, enabled: true, displayName: "Profile", instructions: "Internal", modelId: "fixture:model" });
+  for (const failure of [new (await import("../../src/admin/console/client/core/errors.ts")).ApiError(409, "revision_conflict", "Conflict"), new Error("Unknown response")]) {
+    const h = await editorHarness(m.agentDraft(original), { options: [], efforts: {} }, true, undefined, { original, request: async () => { throw failure; } });
+    h.button("服务介绍").click(); h.input("field-service-intro", "未保存的服务介绍"); h.button("保存配置").click(); expect(await h.saved()).toBe(false);
+    expect(h.controller.view()).toMatchObject({ dirty: true, draft: { serviceProfile: { intro: "未保存的服务介绍" } } });
+    expect(h.byId("field-service-intro").value).toBe("未保存的服务介绍");
+  }
+  const pending = deferred<unknown>();
+  const h = await editorHarness(m.agentDraft(original), { options: [], efforts: {} }, true, undefined, { original, request: () => pending.promise });
+  h.button("服务介绍").click(); h.input("field-service-intro", "旧身份的草稿"); h.button("保存配置").click();
+  h.controller.open({ objectId: "fresh", revision: 1, value: { ...m.agentDraft(original), displayName: "Fresh", serviceProfile: { portrait: "project", specialty: "", tagline: "", intro: "新身份的草稿", example: "" } } } as any, true);
+  pending.resolve({ ...original, revision: 2, serviceProfile: { portrait: "research", specialty: "", tagline: "", intro: "旧身份的草稿", example: "" } });
+  expect(await h.saved()).toBe(false); expect(h.controller.view()).toMatchObject({ objectId: "fresh", draft: { serviceProfile: { intro: "新身份的草稿" } } });
+});
+
+test("Agent client normalizes old profiles and refuses unsafe profile drafts and responses", async () => {
+  const m = await model(), full: Record<string, unknown> = { ...m.emptyAgentDraft(), agentId: "legacy", revision: 1, enabled: true, displayName: "Legacy", instructions: "Internal", modelId: "m" };
+  delete full.serviceProfile;
+  expect(m.parseAgent(full)).toHaveProperty("serviceProfile", { portrait: "engineering", specialty: "", tagline: "", intro: "", example: "" });
+  for (const profile of [{ portrait: "engineering", specialty: "", tagline: "", intro: "\uD800", example: "" }, { portrait: "engineering", specialty: "", tagline: "", intro: "<script>bad()</script>", example: "" }, { portrait: "engineering", specialty: "", tagline: "", intro: "", example: "", modelId: "secret" }]) {
+    expect(m.validateAgentDraft({ ...m.emptyAgentDraft(), displayName: "A", modelId: "m", serviceProfile: profile } as any, true)).toBeString();
+    expect(() => m.parseAgent({ ...full, serviceProfile: profile })).toThrow();
   }
 });

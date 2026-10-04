@@ -37,7 +37,7 @@ describe("leaving the personal knowledge page", () => {
     expect(h.location.hash).toBe("#agents");
     expect(h.root.querySelectorAll("*").some((node: any) => node.getAttribute?.("data-feature") === "library")).toBe(false);
     h.button("任务").click(); await tick();
-    expect(h.location.hash).toBe("#tasks/overview");
+    expect(h.location.hash).toBe("#tasks/mine");
     h.button("定时任务").click(); await tick();
     expect(h.location.hash).toBe("#tasks/schedules");
     h.button("资源").click(); await tick();

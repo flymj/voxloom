@@ -1,3 +1,4 @@
+import type { AgentServiceProfile } from "../domain.ts";
 import type { AccountUser } from "../accounts/store.ts";
 import type { PushIntentEnvelope } from "./push-intent.ts";
 
@@ -20,6 +21,8 @@ export interface ChatActor {
   agentId?: string;
 }
 export interface PublishedAgent extends ChatActor {
+  /** Optional for older directory consumers; the live directory always normalizes it. */
+  serviceProfile?: AgentServiceProfile;
   ownerAccountId: string;
   agentId: string;
   kind: "agent";

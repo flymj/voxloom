@@ -14,6 +14,7 @@ export class NodeStub {
   private text = "";
   constructor(public tagName: string, public ownerDocument: any) {}
   get textContent(): string { return this.text + this.children.map(child => child.textContent).join(""); }
+  get childNodes(): NodeStub[] { return this.children; }
   get isConnected(): boolean { return this === this.ownerDocument.body || !!this.parentNode?.isConnected; }
   set textContent(value: string) { this.replaceChildren(); this.text = value; }
   set innerHTML(_value: string) { throw new Error("HTML injection sink used"); }

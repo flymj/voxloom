@@ -7,7 +7,18 @@ export const effortValues = ["none", "minimal", "low", "medium", "high", "xhigh"
 export type Effort = typeof effortValues[number];
 export const limitKeys = ["maxConcurrentTasks", "maxChildAgentsPerTask", "maxTaskRuntimeSeconds", "maxChildRuntimeSeconds", "maxToolCallsPerTask"] as const;
 export type AgentLimits = Record<typeof limitKeys[number], number | null>;
+export interface AgentServiceProfile {
+  portrait: "engineering" | "project" | "research";
+  specialty: string; tagline: string; intro: string; example: string;
+}
+export const serviceProfileLimits = { specialty: 60, tagline: 100, intro: 600, example: 250 } as const;
+export function emptyServiceProfile(): AgentServiceProfile {
+  return { portrait: "engineering", specialty: "", tagline: "", intro: "", example: "" };
+}
 export interface AgentDraft {
+  /** Optional for pre-profile fixtures/drafts; parsed records always normalize it. */
+  serviceProfile?: AgentServiceProfile;
+
   displayName: string; instructions: string; modelId: string; thinkingEffort: Effort | null;
   capabilityPacks: Array<"assistant" | "coding" | "exec">; codingExecutionMode: "background" | "foreground";
   limits: AgentLimits; knowloomKbs: string[]; discloseKnowledgeSources: boolean; discloseCodePaths: boolean;
@@ -16,7 +27,7 @@ export interface AgentDraft {
   /** Editor-only provenance. Never part of an Agent create/PATCH payload. */
   pendingSkills?: SkillSelectionDraft | undefined;
 }
-export interface AgentRecord extends AgentDraft { agentId: string; enabled: boolean; revision: number }
+export interface AgentRecord extends AgentDraft { agentId: string; enabled: boolean; revision: number; serviceProfile: AgentServiceProfile }
 export interface QcaCatalog {
   kind: "qca"; status: "ready" | "unused" | "failed"; endpointConfigured: boolean; tokenConfigured: boolean;
   agents: Array<{ id: string; name: string; version: number }>; environments: Array<{ id: string; name: string }>; issues: string[];
@@ -45,7 +56,7 @@ export function validateAgentSelection(draft: AgentDraft, catalog: ModelChoices,
 }
 
 export function emptyAgentDraft(): AgentDraft {
-  return { displayName: "", instructions: "", modelId: "", thinkingEffort: null,
+  return { serviceProfile: emptyServiceProfile(), displayName: "", instructions: "", modelId: "", thinkingEffort: null,
     capabilityPacks: ["assistant"], codingExecutionMode: "background",
     limits: { maxConcurrentTasks: null, maxChildAgentsPerTask: null, maxTaskRuntimeSeconds: null, maxChildRuntimeSeconds: null, maxToolCallsPerTask: null },
     knowloomKbs: [], discloseKnowledgeSources: false, discloseCodePaths: false, dreamTime: null,
@@ -55,6 +66,18 @@ function object(value: unknown): value is Record<string, unknown> { return value
 function invalidResponse(): ApiError { return new ApiError(502, "invalid_response", "Agent 数据格式异常，请重新加载。"); }
 const bounded = (value: unknown, min: number, max: number): value is string => typeof value === "string" && value.trim().length >= min && value.trim().length <= max;
 
+export function validServiceProfile(value: unknown): value is AgentServiceProfile {
+  if (!object(value) || typeof value.portrait !== "string" || !["engineering", "project", "research"].includes(value.portrait)
+    || Object.keys(value).length !== 5 || Object.keys(value).some(key => key !== "portrait" && !Object.hasOwn(serviceProfileLimits, key))) return false;
+  return Object.entries(serviceProfileLimits).every(([key, max]) => {
+    const text = value[key];
+    return typeof text === "string" && text.length <= max
+      && !(key === "intro" ? /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u : /[\u0000-\u001f\u007f-\u009f]/u).test(text)
+      && !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(text)
+      && !/<(?:\/?[a-z]|!|\?)[^>]*>/iu.test(text);
+  });
+}
+
 export function validateAgentSkills(value: AgentDraft, isNew: boolean): string | null {
   if (!value.pendingSkills) return null;
   if (isNew) return "请先创建 Agent，再选择技能。";
@@ -62,6 +85,7 @@ export function validateAgentSkills(value: AgentDraft, isNew: boolean): string |
   return selectionIssues(value.pendingSkills)[0] ?? (!sameRefs(value.skills, selectionValue(value.pendingSkills).skills) ? "技能预览与选择草稿不一致，请重新检查。" : null);
 }
 export function validateAgentDraft(value: AgentDraft, isNew: boolean): string | null {
+  if (value.serviceProfile !== undefined && !validServiceProfile(value.serviceProfile)) return "服务介绍格式无效：请选择预设头像，使用限长纯文本，不含 HTML 或控制字符。";
   const skillError = validateAgentSkills(value, isNew);
   if (skillError) return skillError;
   if (!bounded(value.displayName, 1, 120)) return "请填写名称（最多 120 个字符）。";
@@ -89,17 +113,18 @@ export function parseAgent(payload: unknown): AgentRecord {
   if (!object(payload) || !bounded(payload.agentId, 1, 200) || !Number.isSafeInteger(payload.revision) || (payload.revision as number) < 1 || typeof payload.enabled !== "boolean") throw invalidResponse();
   const draft = emptyAgentDraft();
   for (const key of Object.keys(draft) as Array<keyof AgentDraft>) {
+    if (key === "serviceProfile" && !Object.hasOwn(payload, key)) continue;
     if (!Object.hasOwn(payload, key)) throw invalidResponse();
     (draft as unknown as Record<string, unknown>)[key] = structuredClone(payload[key]);
   }
-  if (validateAgentDraft(draft, false)) throw invalidResponse();
-  return { ...draft, agentId: payload.agentId, revision: payload.revision as number, enabled: payload.enabled };
+  if (!validServiceProfile(draft.serviceProfile) || validateAgentDraft(draft, false)) throw invalidResponse();
+  return { ...draft, serviceProfile: draft.serviceProfile!, agentId: payload.agentId, revision: payload.revision as number, enabled: payload.enabled };
 }
 export function agentDraft(agent: AgentRecord | AgentDraft): AgentDraft {
   // A persisted-field allowlist also excludes editor state from untyped callers.
   const draft = emptyAgentDraft();
   for (const key of Object.keys(draft) as Array<keyof AgentDraft>) {
-    (draft as unknown as Record<string, unknown>)[key] = structuredClone(agent[key]);
+    (draft as unknown as Record<string, unknown>)[key] = structuredClone(key === "serviceProfile" && agent[key] === undefined ? emptyServiceProfile() : agent[key]);
   }
   return draft;
 }

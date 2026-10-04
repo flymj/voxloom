@@ -25,11 +25,13 @@ import { createSettingsPage } from "./features/settings/index.ts";
 import { createAccountsPage } from "./features/accounts/index.ts";
 import { createProvisionsPage } from "./features/provisions/index.ts";
 import { createOverviewPage } from "./features/overview/index.ts";
+import { createPersonalTasksPage } from "./features/personal-tasks/index.ts";
 import { createPersonalAccountPage } from "./features/personal-account/index.ts";
 import { parseRoute as route, canonicalHash as canonical, agentListHash as listHash, agentEditHash as editHash, agentWorkspaceHash, workspaceRoutes, type FeatureRoute } from "./core/routes.ts";
 import { createWorkspaceNavigation } from "./ui/feature-workspace.ts";
 
 const features = {
+  personalTasks: { label: "我的任务", create: createPersonalTasksPage, operatorOnly: false },
   overview: { label: "运行概览", create: createOverviewPage, operatorOnly: false },
   connections: { label: "连接", create: createConnectionsPage, operatorOnly: false },
   installations: { label: "会话", create: createInstallationsPage, operatorOnly: false },
@@ -516,7 +518,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     function updateAgentsCount() { if (agentsCount) agentsCount.textContent = loaded ? String(records.length) : ""; }
     countHook = updateAgentsCount;
   }
-  function renderFeature(value: FeatureRoute) {
+  function renderFeature(value: FeatureRoute, taskId?: string) {
     if (!pageHost) return;
     const key = value.key;
     if (key !== "agentWorkspace" && features[key].operatorOnly && !session.view().operator) {
@@ -563,7 +565,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     contextualEditor = overlay;
     let candidate: unknown, installed = false;
     try {
-      candidate = value.key === "agentWorkspace" ? createAgentWorkspace(context, value.id) : features[value.key].create(context);
+      candidate = value.key === "agentWorkspace" ? createAgentWorkspace(context, value.id) : value.key === "personalTasks" ? createPersonalTasksPage(context, taskId) : features[value.key].create(context);
       guard();
       if (!isFeaturePage(candidate)) throw new Error("Invalid feature page");
       const page = candidate;
@@ -605,25 +607,16 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     if (breadcrumbRoot) breadcrumbRoot.textContent = group?.label ?? (value.page === "task" ? "任务" : "工作空间");
     if (breadcrumbPage) breadcrumbPage.textContent = value.page === "feature" ? value.key === "agentWorkspace" ? "Agents / 工作区" : group?.views.find(child => child.key === value.key)?.label ?? features[value.key].label : value.page === "task" ? "任务详情" : value.page === "not-found" ? "未找到页面" : "Agents";
     if (value.page === "feature") { listUI = null; renderFeature(value); return; }
+    if (value.page === "task") { listUI = null; renderFeature({ page: "feature", root: "tasks", view: "mine", key: "personalTasks" }, value.id); return; }
     if (activeFeature) resetFeature();
     workspaceNavigation = null;
-    if (value.page === "not-found" || value.page === "task") {
+    if (value.page === "not-found") {
       listUI = null;
       const page = el("section", "page"), source = currentHash;
       const live = () => current(epoch) && currentHash === source && page.isConnected;
-      if (value.page === "task") {
-        // Reserved personal-task route; no private-task API/view exists in this
-        // slice. Keep the identifier in the route without substituting Ops data.
-        page.append(el("h1", "", "任务视图尚未可用"), note("此任务链接已保留，任务详情尚未接入。请稍后重试或返回任务。"),
-          button("重试", () => { if (live()) renderRoute(); }), button("返回任务", () => { if (live()) void navigate("#tasks"); }));
-        workspaceNavigation = createWorkspaceNavigation("tasks", null, hash => { if (live()) void navigate(hash); });
-        pageHost.replaceChildren(workspaceNavigation, page);
-      } else {
-        page.append(el("h1", "", "未找到页面"), note("链接无效或页面不存在。请从导航重新选择。"),
-          button("返回 Agents", () => { if (live()) void navigate("#agents"); }));
-        pageHost.replaceChildren(page);
-      }
-      return;
+      page.append(el("h1", "", "未找到页面"), note("链接无效或页面不存在。请从导航重新选择。"),
+        button("返回 Agents", () => { if (live()) void navigate("#agents"); }));
+      pageHost.replaceChildren(page); return;
     }
     if (value.page === "list") {
       editorUI?.dispose(); editorUI = null;
