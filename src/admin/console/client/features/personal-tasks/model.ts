@@ -8,11 +8,17 @@ export interface TaskView {
   pins: { provider: Provider; generation: number | null; identity: Identity | null }[];
   /** Only while the task waits for the owner's reply. */
   question: string | null;
+  /** Final text of a completed run (held by the server in memory only), otherwise null. */
+  result: { text: string; completedAt: number } | null;
+  /** What the owner must do next, from the server; mirrors the status. */
+  attention: "reply" | "confirm" | "account" | null;
+  /** Short display title derived from the request. */
+  title: string;
   approvals: { approvalId: string; revision: number; actionId: string; provider: Provider; target: string; effect: string; state: "pending" | "approved" | "consumed" | "rejected"; expiresAt: number }[];
 }
 function list(value: unknown, maximum: number): unknown[] { if (!Array.isArray(value) || value.length > maximum) throw new Error("Invalid task"); return value; }
 /** The Runtime's multi-line question: bounded, well-formed, no control characters besides line breaks and tabs. */
-function prose(value: unknown): string { if (typeof value !== "string" || !value.trim() || value.length > 6000 || !value.isWellFormed() || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(value)) throw new Error("Invalid task"); return value; }
+function prose(value: unknown, maximum = 6000): string { if (typeof value !== "string" || !value.trim() || value.length > maximum || !value.isWellFormed() || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(value)) throw new Error("Invalid task"); return value; }
 function digest(value: unknown): void { if (!/^[0-9a-f]{64}$/.test(text(value, 64))) throw new Error("Invalid task"); }
 function unique(values: string[]): void { if (new Set(values).size !== values.length) throw new Error("Invalid task"); }
 /** Validate the parent DTO, retaining only owner-visible request metadata. */
@@ -36,6 +42,11 @@ export function taskView(value: unknown, owner: string, expectedId?: string): Ta
   const state = oneOf(dto.status, taskStates);
   const question = dto.question === null || dto.question === undefined ? null : prose(dto.question);
   if (question !== null && state !== "waiting_for_input") throw new Error("Invalid task");
-  return { id, owner: userId, question, input, source: sourceProvider, agent: agentRef, state, createdAt: integer(request.createdAt), revision: integer(request.revision, 1), revokedAt: nullableInteger(request.revokedAt), pins, approvals };
+  // Absent fields (an older server) read as null / the first input line.
+  const attention = dto.attention === null || dto.attention === undefined ? null : oneOf(dto.attention, ["reply", "confirm", "account"] as const);
+  const rawResult = dto.result === null || dto.result === undefined ? null : record(dto.result);
+  const result = rawResult === null ? null : { text: prose(rawResult.text, 20_000), completedAt: integer(rawResult.completedAt) };
+  if (result !== null && state !== "completed") throw new Error("Invalid task");
+  return { id, owner: userId, question, result, attention, title: dto.title === undefined ? (input.split(/\r?\n/).find(line => line.trim()) ?? "").trim().slice(0, 80) : text(dto.title, 160), input, source: sourceProvider, agent: agentRef, state, createdAt: integer(request.createdAt), revision: integer(request.revision, 1), revokedAt: nullableInteger(request.revokedAt), pins, approvals };
 }
 export function taskList(value: unknown, owner: string): TaskView[] { const tasks = list(value, 20).map(item => taskView(item, owner)); unique(tasks.map(item => item.id)); return tasks; }

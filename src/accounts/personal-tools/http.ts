@@ -4,14 +4,16 @@ import { AccountHttpError, readAccountJson } from "../http.ts";
 import { PersonalControlError } from "./control-validation.ts";
 import {
   personalAccountsSchema, personalAccountSchema, personalAuthSessionSchema, personalCallbackSchema,
-  personalDecisionSchema, personalEmptySchema, personalReplySchema, personalResumeSchema, personalTaskCreateSchema,
-  personalTaskSchema, personalUuidSchema, type PersonalHttpAuth, type PersonalHttpService,
+  personalAgentsSchema, personalDecisionSchema, personalEmptySchema, personalReplySchema, personalResumeSchema, personalTaskCreateSchema,
+  personalTaskFilterSchema, personalTaskSchema, personalTaskSummarySchema, personalUuidSchema,
+  type PersonalAgentView, type PersonalHttpAuth, type PersonalHttpService, type PersonalTaskFilter,
 } from "./http-contract.ts";
 import type { PersonalProvider } from "./model.ts";
 
 const ACCOUNTS = "/api/auth/v1/personal-accounts";
 const SESSIONS = "/api/auth/v1/personal-auth-sessions";
 const TASKS = "/api/auth/v1/personal-tasks";
+const AGENTS = "/api/auth/v1/agents";
 const HEADERS = { "cache-control": "no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" };
 const FAILURES = {
   unauthorized: [401, "Sign in to continue."],
@@ -72,7 +74,7 @@ function input<T>(schema: z.ZodType<T>, value: unknown): T {
 }
 
 type Route =
-  | { kind: "accounts" | "tasks" | "createTask" }
+  | { kind: "accounts" | "tasks" | "createTask" | "taskSummary" | "agents" }
   | { kind: "authorize" | "check" | "revoke"; provider: PersonalProvider }
   | { kind: "authSession" | "callback" | "cancelAuth" | "task" | "resumeTask" | "replyTask" | "cancelTask"; id: string }
   | { kind: "decideApproval"; id: string; approvalId: string };
@@ -82,6 +84,8 @@ function route(path: string, method: string): Route {
   if (path === ACCOUNTS && method === "GET") return { kind: "accounts" };
   if (path === TASKS && method === "GET") return { kind: "tasks" };
   if (path === TASKS && method === "POST") return { kind: "createTask" };
+  if (path === TASKS + "/summary" && method === "GET") return { kind: "taskSummary" };
+  if (path === AGENTS && method === "GET") return { kind: "agents" };
   const account = /^\/api\/auth\/v1\/personal-accounts\/([^/]+)(?:\/(authorize|check))?$/.exec(path);
   if (account && (account[1] === "a1" || account[1] === "dws")) {
     if (method === "DELETE" && account[2] === undefined) return { kind: "revoke", provider: account[1] };
@@ -107,14 +111,24 @@ function route(path: string, method: string): Route {
   return fail("not_found");
 }
 
-function listLimit(url: URL, selected: Route): number {
+/** Only the task list takes a query: `limit` (1-100) and `filter`, each at most once, in canonical spelling. */
+function listQuery(url: URL, selected: Route): { limit: number; filter?: PersonalTaskFilter } {
   if (url.hash) fail("invalid_request");
   // URL.search is empty for a bare '?'; that is still an unapproved query.
-  if (!url.href.includes("?")) return 20;
+  if (!url.href.includes("?")) return { limit: 20 };
   if (selected.kind !== "tasks") fail("invalid_request");
-  const match = /^\?limit=([1-9][0-9]?|100)$/.exec(url.search);
-  if (!match) fail("invalid_request");
-  return Number(match[1]);
+  const result: { limit: number; filter?: PersonalTaskFilter } = { limit: 20 };
+  const seen = new Set<string>();
+  for (const part of url.search.slice(1).split("&")) {
+    const match = /^(limit|filter)=([A-Za-z0-9]+)$/.exec(part);
+    if (!match || seen.has(match[1]!)) fail("invalid_request");
+    seen.add(match[1]!);
+    if (match[1] === "limit") {
+      if (!/^([1-9][0-9]?|100)$/.test(match[2]!)) fail("invalid_request");
+      result.limit = Number(match[2]);
+    } else result.filter = input(personalTaskFilterSchema, match[2]);
+  }
+  return result;
 }
 
 async function emptyBody(request: Request): Promise<void> {
@@ -142,8 +156,14 @@ export class PersonalHttp {
   private readonly origin: string;
   private readonly auth: PersonalHttpAuth;
   private readonly service: PersonalHttpService;
+  private readonly agents: ((userId: string) => PersonalAgentView[]) | null;
 
-  constructor(options: { origin: string; auth: PersonalHttpAuth; service: PersonalHttpService }) {
+  /**
+   * `agents` lists the Agents the caller may use (the chat directory projection). The route lives here, not in a separate
+   * handler, because it shares this controller's cookie-only auth, account-marker checks, no-store headers and strict
+   * output parsing. Without it the route answers 503.
+   */
+  constructor(options: { origin: string; auth: PersonalHttpAuth; service: PersonalHttpService; agents?: (userId: string) => PersonalAgentView[] }) {
     let canonical = false;
     try {
       const url = new URL(options.origin);
@@ -153,6 +173,7 @@ export class PersonalHttp {
     this.origin = options.origin;
     this.auth = options.auth;
     this.service = options.service;
+    this.agents = options.agents ?? null;
   }
 
   #user(request: Request, previous?: string): string {
@@ -205,11 +226,11 @@ export class PersonalHttp {
 
   async handle(request: Request): Promise<Response | null> {
     const url = new URL(request.url);
-    if (![ACCOUNTS, SESSIONS, TASKS].some(prefix => url.pathname === prefix || url.pathname.startsWith(prefix + "/"))) return null;
+    if (![ACCOUNTS, SESSIONS, TASKS, AGENTS].some(prefix => url.pathname === prefix || url.pathname.startsWith(prefix + "/"))) return null;
     try {
       const selected = route(url.pathname, request.method);
       const userId = this.#user(request); // Authenticate before acquiring/reading any body stream.
-      const limit = listLimit(url, selected);
+      const { limit, filter } = listQuery(url, selected);
       const body = request.method === "GET" ? undefined : await this.#body(request, selected, userId);
       const taskSchema = personalTaskSchema.refine(value => value.request.userId === userId
         && (!("id" in selected) || value.request.requestId === selected.id));
@@ -235,7 +256,9 @@ export class PersonalHttp {
           const data = input(personalTaskCreateSchema, body);
           return await reply(() => this.service.createTask(userId, data), taskSchema, 201);
         }
-        case "tasks": return await reply(() => this.service.tasks(userId, limit), z.array(taskSchema).max(limit));
+        case "tasks": return await reply(() => filter === undefined ? this.service.tasks(userId, limit) : this.service.tasks(userId, limit, filter), z.array(taskSchema).max(limit));
+        case "taskSummary": return await reply(() => this.service.taskSummary(userId), personalTaskSummarySchema);
+        case "agents": return await reply(async () => { if (this.agents === null) throw new Error("agents unavailable"); return this.agents(userId); }, personalAgentsSchema);
         case "task": return await reply(() => this.service.task(userId, selected.id), taskSchema);
         case "resumeTask": {
           const data = input(personalResumeSchema, body);

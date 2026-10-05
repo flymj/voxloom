@@ -44,6 +44,7 @@ import { ensureLlmProxy, revokeLlmProxyToken, type LlmProxyHandle } from "./llm-
 import { createReportBoundaryVerifier } from "../executor/boundary-check.ts";
 import { buildExecutorModelConfig, startExecutorLinkServer, type ExecutorLinkServer } from "../executor/link-server.ts";
 import { AccountHttp } from "../accounts/http.ts";
+import { personalAgentViews } from "../accounts/personal-tools/agents.ts";
 import { PersonalHttp } from "../accounts/personal-tools/http.ts";
 import { PersonalToolsService, type PersonalBoundaryVerifier, type PersonalExecutorCallbacks } from "../accounts/personal-tools/service.ts";
 import { PersonalControlError } from "../accounts/personal-tools/control-validation.ts";
@@ -535,8 +536,9 @@ export async function startAdminConsole(options: {
         paths: options.paths, accounts: registry.accounts(), kind: "console",
       });
     }
+    let agentDirectory: TenantAgentDirectory | null = null;
     if (!accountContext.worker) {
-      const directory = new TenantAgentDirectory(options.paths, registry.accounts());
+      const directory = agentDirectory = new TenantAgentDirectory(options.paths, registry.accounts());
       personalService = new PersonalToolsService({
         // Resolve only the trusted root already opened by this host; private service/store inputs stay strict.
         platformRoot: realpathSync(options.paths.root),
@@ -580,7 +582,8 @@ export async function startAdminConsole(options: {
           return knowledge?.reconcile();
         },
       });
-      accountContext.personal = new PersonalHttp({ origin, auth: accountContext.auth, service: personalService! });
+      accountContext.personal = new PersonalHttp({ origin, auth: accountContext.auth, service: personalService!,
+        agents: userId => personalAgentViews(agentDirectory!, userId) });
       const reconcile = () => {
         if (closed) return;
         void knowledge?.reconcile();
