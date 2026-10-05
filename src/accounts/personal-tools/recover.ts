@@ -1,0 +1,111 @@
+import { Database } from "bun:sqlite";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { join } from "node:path";
+import { PersonalControlError, PersonalControlStore, PersonalRecoveryError, type PersonalRecoveryEvidence } from "./control-store.ts";
+import { createPersonalCredentialDirs } from "./credential-dirs.ts";
+
+/**
+ * Operator recovery of a provider claim left occupied by a crash or an unconfirmed process closure. Run it as the
+ * admin uid that owns the platform root, with the console STOPPED: opening the store expires live auth sessions, and
+ * SQLite exposes no "another process has it open" signal beyond an in-flight write lock, which is probed below.
+ * It never kills anything; it only releases when the store's own records prove every process predates this boot.
+ */
+export type PersonalRecoverCode =
+  | "recovered" | "would_recover" | "nothing_to_recover" | "invalid_input" | "not_admin" | "console_running"
+  | "evidence_mismatch" | "process_not_verified_gone" | "unsupported_claim" | "boot_time_unavailable" | "store_unavailable";
+export interface PersonalRecoverReport {
+  ok: boolean; code: PersonalRecoverCode; userId: string; provider: string; dryRun: boolean;
+  intentsClosed: number; generationsRemoved: number; cleanupFailed: boolean; message: string;
+}
+export interface PersonalRecoverDeps {
+  uid?: () => number;
+  bootTimeMs?: () => number;
+}
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const MESSAGES: Record<PersonalRecoverCode, string> = {
+  recovered: "claim released and candidate state cleaned up",
+  would_recover: "dry run: claim would be released and candidate state cleaned up; nothing changed",
+  nothing_to_recover: "no occupied provider claim",
+  invalid_input: "invalid user id or provider (only dws is supported)",
+  not_admin: "must run as the admin uid that owns the platform root",
+  console_running: "the control store is busy; stop the console first",
+  evidence_mismatch: "recorded processes do not match the evidence; refusing",
+  process_not_verified_gone: "cannot prove the recorded processes ended before this boot; refusing (nothing was killed)",
+  unsupported_claim: "this claim is not recoverable by this command",
+  boot_time_unavailable: "cannot determine this boot's start time; refusing",
+  store_unavailable: "control store unavailable",
+};
+
+/** Start of the current boot in ms (seconds are floored, which is the conservative direction). */
+export function readBootTimeMs(platform: NodeJS.Platform = process.platform): number {
+  if (platform === "linux") {
+    const match = /^btime\s+(\d+)$/m.exec(readFileSync("/proc/stat", "utf8"));
+    if (match) return Number(match[1]) * 1000;
+  } else if (platform === "darwin") {
+    const run = spawnSync("sysctl", ["-n", "kern.boottime"], { encoding: "utf8" });
+    const match = /sec\s*=\s*(\d+)/.exec(run.stdout ?? "");
+    if (run.status === 0 && match) return Number(match[1]) * 1000;
+  }
+  throw new Error("boot time unavailable");
+}
+
+function report(code: PersonalRecoverCode, userId: string, provider: string, dryRun: boolean,
+  extra: Partial<Pick<PersonalRecoverReport, "intentsClosed" | "generationsRemoved" | "cleanupFailed">> = {}): PersonalRecoverReport {
+  return { ok: code === "recovered" || code === "would_recover", code, userId, provider, dryRun,
+    intentsClosed: 0, generationsRemoved: 0, cleanupFailed: false, ...extra, message: MESSAGES[code] };
+}
+
+/** True when another connection holds a lock that blocks an exclusive transaction right now. */
+function storeBusy(file: string): boolean {
+  let db: Database | undefined;
+  try {
+    db = new Database(file);
+    db.exec("PRAGMA busy_timeout=0");
+    db.exec("BEGIN EXCLUSIVE"); db.exec("ROLLBACK");
+    return false;
+  } catch { return true; } finally { try { db?.close(); } catch { /* ignore */ } }
+}
+
+export function runPersonalRecover(input: { root: string; userId: string; provider: string; dryRun: boolean },
+  deps: PersonalRecoverDeps = {}): PersonalRecoverReport {
+  const { userId, provider, dryRun } = input;
+  const shown = UUID.test(userId) ? userId : "invalid";
+  if (!UUID.test(userId) || provider !== "dws") return report("invalid_input", shown, provider === "dws" ? provider : "invalid", dryRun);
+  let root: string;
+  try {
+    root = realpathSync(input.root);
+    if (statSync(root).uid !== (deps.uid ?? (() => process.geteuid?.() ?? -1))()) return report("not_admin", userId, provider, dryRun);
+  } catch { return report("store_unavailable", userId, provider, dryRun); }
+  const file = join(root, "control", "personal-tools.sqlite");
+  if (!existsSync(file)) return report("nothing_to_recover", userId, provider, dryRun);
+  if (storeBusy(file)) return report("console_running", userId, provider, dryRun);
+  let store: PersonalControlStore | undefined;
+  try {
+    store = PersonalControlStore.open(root, { isUserEnabled: () => true });
+    const plan = store.inspectProviderClaim(userId, "dws");
+    if (!plan) return report("nothing_to_recover", userId, provider, dryRun);
+    let bootTimeMs: number;
+    try { bootTimeMs = (deps.bootTimeMs ?? readBootTimeMs)(); } catch { return report("boot_time_unavailable", userId, provider, dryRun); }
+    const evidence: PersonalRecoveryEvidence = { ticket: plan.ticket, bootTimeMs,
+      processes: plan.intents.map((i) => ({ nonce: i.nonce, supervisorHandle: i.supervisorHandle })) };
+    const result = store.recoverProviderClaim(userId, "dws", evidence, { dryRun });
+    if (dryRun) return report("would_recover", userId, provider, true, { intentsClosed: result.intentsClosed, generationsRemoved: result.generations.length });
+    // Only candidate generations; the active generation directory is never named here.
+    const dirs = createPersonalCredentialDirs(root); let removed = 0; let cleanupFailed = false;
+    for (const generation of result.generations) {
+      try { if (dirs.removeGenerationDir(userId, "dws", generation)) removed += 1; } catch { cleanupFailed = true; }
+    }
+    return report("recovered", userId, provider, false, { intentsClosed: result.intentsClosed, generationsRemoved: removed, cleanupFailed });
+  } catch (error) {
+    if (error instanceof PersonalRecoveryError) {
+      return report(error.reason.toLowerCase() as PersonalRecoverCode, userId, provider, dryRun);
+    }
+    return report("store_unavailable", userId, provider, dryRun);
+  } finally { try { store?.close(); } catch { /* ignore */ } }
+}
+
+export function renderPersonalRecover(r: PersonalRecoverReport): string {
+  const detail = r.ok ? ` (intents closed: ${r.intentsClosed}, candidate generations ${r.dryRun ? "to remove" : "removed"}: ${r.generationsRemoved}${r.cleanupFailed ? ", cleanup failed: remove manually" : ""})` : "";
+  return `${r.code}: user ${r.userId} provider ${r.provider}: ${r.message}${detail}`;
+}

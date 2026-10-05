@@ -19,6 +19,27 @@ import { PersonalControlError, catalogAction, fail, fields, guarded, integer, ne
   validateOperation, validateRuntime, type FrozenAction } from "./control-validation.ts";
 export { PersonalControlError } from "./control-validation.ts";
 
+/** Fixed refusal reasons of the operator recovery path; never carries identifiers or paths. */
+export type PersonalRecoveryReason = "NOTHING_TO_RECOVER" | "EVIDENCE_MISMATCH" | "PROCESS_NOT_VERIFIED_GONE" | "UNSUPPORTED_CLAIM";
+export class PersonalRecoveryError extends PersonalControlError {
+  constructor(readonly reason: PersonalRecoveryReason) { super(reason === "NOTHING_TO_RECOVER" ? "NOT_FOUND" : "CONFLICT"); this.name = "PersonalRecoveryError"; }
+}
+/** What the store durably records about one occupied provider claim. It stores NO pid, pgid or process start time. */
+export interface PersonalRecoveryPlan {
+  ticket: string; purpose: PersonalProviderPurpose; claimCreatedAt: number;
+  sessionId: string | null; candidateGeneration: number | null;
+  /** Open (not positively closed) intents only. `supervisorHandle` is an opaque Runtime handle, never an OS id. */
+  intents: Array<{ nonce: string; supervisorHandle: string | null; armedAt: number }>;
+}
+/** Caller-supplied evidence. The store re-derives the ordering from its own records and refuses any mismatch. */
+export interface PersonalRecoveryEvidence {
+  ticket: string;
+  /** Start of the current boot (ms). Every process recorded here must have been armed before it. */
+  bootTimeMs: number;
+  processes: Array<{ nonce: string; supervisorHandle: string | null }>;
+}
+export interface PersonalRecoveryResult { generations: number[]; sessionId: string | null; intentsClosed: number }
+
 const APPROVAL_TTL = 600_000;
 // Bun/Node isAsyncFunction misses bound async functions, which retain this prototype.
 const ASYNC_FUNCTION_PROTOTYPE: object = Object.getPrototypeOf(async () => {});
@@ -842,6 +863,70 @@ export class PersonalControlStore {
       this.#changed(this.#db.query("UPDATE personal_auth_sessions SET status=?,error_code=?,revision=revision+1 WHERE session_id=? AND status='active'")
         .run(time >= row.deadline && reason === "failed" ? "expired" : reason, errorCode, sessionId).changes);
       return sessionRecord(this.#sessionRow(userId, sessionId));
+    });
+  }
+
+  /** Read-only view of the occupied claim for the operator recovery command; null when the slot is free. */
+  inspectProviderClaim(userId: string, p: PersonalProvider): PersonalRecoveryPlan | null {
+    return this.#cleanupDecision(userId, undefined, () => {
+      provider(p);
+      const claim = this.#db.query<ClaimRow, [string, string]>(
+        "SELECT * FROM personal_provider_claims WHERE user_id=? AND provider=? AND released_at IS NULL").get(userId, p);
+      if (!claim) return null;
+      const account = this.#account(userId, p);
+      const session = this.#db.query<AuthSessionRow, [string]>("SELECT * FROM personal_auth_sessions WHERE ticket=?").get(claim.ticket);
+      const open = this.#db.query<IntentRow, [string]>("SELECT * FROM personal_process_intents WHERE ticket=? AND closed_at IS NULL ORDER BY nonce").all(claim.ticket);
+      return { ticket: claim.ticket, purpose: claim.purpose, claimCreatedAt: claim.created_at, sessionId: session?.session_id ?? null,
+        candidateGeneration: claim.attempt_id !== null && account?.attempt_id === claim.attempt_id && account.candidate_generation === claim.generation
+          ? claim.generation : null,
+        intents: open.map((i) => ({ nonce: i.nonce, supervisorHandle: i.supervisor_handle, armedAt: i.armed_at })) };
+    });
+  }
+  /**
+   * OPERATOR-ONLY recovery of a claim left occupied by a crash or an unconfirmed closure. The store cannot observe the OS:
+   * it records no pid/pgid/start time, so the only provable fact is ordering. The claim and every intent must predate the
+   * current boot (a reboot ends every process), the evidence must name exactly the open intents with their recorded
+   * handles, and anything else is refused (never kills). One IMMEDIATE decision closes the intents, marks the session
+   * `operator_recovered`, discards ONLY the unpublished candidate (the active binding is untouched) and releases the claim.
+   * Returns the candidate generation directories the caller must remove. `dryRun` performs every check and writes nothing.
+   */
+  recoverProviderClaim(userId: string, p: PersonalProvider, evidence: PersonalRecoveryEvidence,
+    options: { now?: number; dryRun?: boolean } = {}): PersonalRecoveryResult {
+    return this.#cleanupDecision(userId, options.now, (time) => {
+      provider(p);
+      if (typeof evidence !== "object" || evidence === null || !Array.isArray(evidence.processes)
+        || typeof evidence.ticket !== "string" || !Number.isSafeInteger(evidence.bootTimeMs)) fail("INVALID_INPUT");
+      const claim = this.#db.query<ClaimRow, [string, string]>(
+        "SELECT * FROM personal_provider_claims WHERE user_id=? AND provider=? AND released_at IS NULL").get(userId, p);
+      if (!claim) throw new PersonalRecoveryError("NOTHING_TO_RECOVER");
+      const account = this.#account(userId, p);
+      if (!account || account.state === "revoking" || claim.purpose === "operation") throw new PersonalRecoveryError("UNSUPPORTED_CLAIM");
+      const all = this.#db.query<IntentRow, [string]>("SELECT * FROM personal_process_intents WHERE ticket=?").all(claim.ticket);
+      const open = all.filter((i) => i.closed_at === null);
+      const supplied = new Map(evidence.processes.map((e) => [e.nonce, e.supervisorHandle]));
+      if (evidence.ticket !== claim.ticket || supplied.size !== evidence.processes.length || supplied.size !== open.length
+        || open.some((i) => !supplied.has(i.nonce) || supplied.get(i.nonce) !== i.supervisor_handle)) throw new PersonalRecoveryError("EVIDENCE_MISMATCH");
+      if (claim.attempt_id !== null && (account.attempt_id !== claim.attempt_id || account.candidate_generation !== claim.generation)) {
+        throw new PersonalRecoveryError("EVIDENCE_MISMATCH");
+      }
+      if (claim.created_at >= evidence.bootTimeMs || all.some((i) => i.armed_at >= evidence.bootTimeMs)) throw new PersonalRecoveryError("PROCESS_NOT_VERIFIED_GONE");
+      const session = this.#db.query<AuthSessionRow, [string]>("SELECT * FROM personal_auth_sessions WHERE ticket=?").get(claim.ticket);
+      const candidate = claim.attempt_id !== null && account.candidate_generation !== null ? account.candidate_generation : null;
+      const result: PersonalRecoveryResult = { generations: candidate === null || candidate <= account.generation ? [] : [candidate],
+        sessionId: session?.session_id ?? null, intentsClosed: open.length };
+      if (options.dryRun === true) return result;
+      this.#db.query("UPDATE personal_process_intents SET phase='closed',closed_at=? WHERE ticket=? AND closed_at IS NULL").run(time, claim.ticket);
+      if (session && (session.status === "active" || session.status === "expired") && session.error_code === null) {
+        this.#db.query("UPDATE personal_auth_sessions SET status=?,error_code='operator_recovered',revision=revision+1 WHERE session_id=?")
+          .run(session.status === "active" ? "failed" : "expired", session.session_id);
+      }
+      if (candidate !== null) {
+        this.#changed(this.#db.query(`UPDATE personal_accounts SET attempt_id=NULL,candidate_generation=NULL,revision=?
+          WHERE user_id=? AND provider=? AND revision=?`).run(next(account.revision), userId, p, account.revision).changes);
+      }
+      this.#changed(this.#db.query("UPDATE personal_provider_claims SET phase='released',released_at=? WHERE ticket=? AND released_at IS NULL")
+        .run(time, claim.ticket).changes);
+      return result;
     });
   }
 
