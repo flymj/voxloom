@@ -2468,6 +2468,11 @@ export async function runCli(
     }
     if (command === "agent-executor") {
       // The executor owns the process (runtime handles must not keep it alive): it never returns to the caller.
+      if (args[0] === "verify-boundary") {
+        // Operator qualification probe, run as the executor account; writes a report and exits (see boundary-check.ts).
+        const { runVerifyBoundary } = await import("./executor/boundary-check.ts");
+        process.exit(await runVerifyBoundary(args.slice(1)));
+      }
       const { runAgentExecutor } = await import("./executor/executor-main.ts");
       process.exit(await runAgentExecutor(args));
     }
