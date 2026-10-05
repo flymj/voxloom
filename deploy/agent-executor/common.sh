@@ -12,6 +12,12 @@ AE_ADMIN_USER=""
 AE_ADMIN_DATA_ROOT=""
 AE_ADMIN_HOME=""
 AE_SOURCE_BINARY=""
+AE_WIRE_CONSOLE=0
+AE_WIRE_ONLY=0
+AE_UNWIRE_CONSOLE=0
+AE_DWS_BINARY=""
+AE_DWS_SHA256=""
+AE_PROVIDER_SANDBOX=""
 
 ae_say() { printf '%s\n' "$*"; }
 ae_die() { printf 'agent-executor install: %s\n' "$*" >&2; exit "${AE_EXIT:-1}"; }
@@ -20,6 +26,7 @@ ae_usage_die() { AE_EXIT=64 ae_die "$*"; }
 ae_usage() {
   cat <<'USAGE'
 usage: install.sh --admin-user <name> --admin-data-root <path> [options]
+       install.sh --unwire-console --admin-user <name> [--admin-home <path>]   (macOS)
        install.sh --uninstall [--purge] [--admin-user <name> --admin-data-root <path>]
 options:
   --source-binary <path>    voxloom binary to install (default: command -v voxloom)
@@ -29,6 +36,13 @@ options:
   --executor-root <path>    executor data dir
   --link-dir <path>         directory holding executor.sock
   --code-dir <path>         root-owned directory holding the executor binary copy
+  --dws-binary <path>       also set VOXLOOM_DWS_BINARY for the console (absolute path)
+  --dws-sha256 <hex>        also set VOXLOOM_DWS_SHA256 (64 lowercase hex)
+  --provider-sandbox required  also set VOXLOOM_PERSONAL_PROVIDER_SANDBOX=required
+  --wire-console            macOS: write the console variables into the admin's console LaunchAgent
+                            (backup first, as the admin) and print the reload commands
+  --wire-console-only       macOS: only the wiring step, no (re)installation of the service
+  --unwire-console          macOS: remove those variables again (also done by --uninstall with --admin-user)
   --rotate-secret           replace the registration secret
   --uninstall [--purge]     remove service, code and secrets; --purge also removes account, group, executor root
   --dry-run                 print every command and file, change nothing (works without root)
@@ -50,6 +64,12 @@ ae_parse_args() {
       --executor-root) ae_need_value "$@"; AE_EXECUTOR_ROOT="$2"; shift 2 ;;
       --link-dir) ae_need_value "$@"; AE_LINK_DIR="$2"; shift 2 ;;
       --code-dir) ae_need_value "$@"; AE_CODE_DIR="$2"; shift 2 ;;
+      --dws-binary) ae_need_value "$@"; AE_DWS_BINARY="$2"; shift 2 ;;
+      --dws-sha256) ae_need_value "$@"; AE_DWS_SHA256="$2"; shift 2 ;;
+      --provider-sandbox) ae_need_value "$@"; AE_PROVIDER_SANDBOX="$2"; shift 2 ;;
+      --wire-console) AE_WIRE_CONSOLE=1; shift ;;
+      --wire-console-only) AE_WIRE_CONSOLE=1; AE_WIRE_ONLY=1; shift ;;
+      --unwire-console) AE_UNWIRE_CONSOLE=1; shift ;;
       --rotate-secret) AE_ROTATE=1; shift ;;
       --uninstall) AE_UNINSTALL=1; shift ;;
       --purge) AE_PURGE=1; shift ;;
@@ -59,10 +79,18 @@ ae_parse_args() {
     esac
   done
   if (( AE_PURGE && ! AE_UNINSTALL )); then ae_usage_die "--purge only applies with --uninstall"; fi
-  if (( ! AE_UNINSTALL )); then
+  if (( AE_WIRE_CONSOLE || AE_UNWIRE_CONSOLE )) && [[ "$AE_PLATFORM" != macos ]]; then
+    ae_usage_die "--wire-console and --unwire-console are macOS options (the Linux installer writes the systemd drop-in itself)"
+  fi
+  if (( AE_WIRE_CONSOLE && AE_UNWIRE_CONSOLE )); then ae_usage_die "choose only one of --wire-console and --unwire-console"; fi
+  if (( AE_UNWIRE_CONSOLE )); then
+    [[ -n "$AE_ADMIN_USER" ]] || ae_usage_die "--unwire-console needs --admin-user"
+  elif (( ! AE_UNINSTALL )); then
     [[ -n "$AE_ADMIN_USER" ]] || ae_usage_die "--admin-user is required"
     [[ -n "$AE_ADMIN_DATA_ROOT" ]] || ae_usage_die "--admin-data-root is required"
   fi
+  if [[ -n "$AE_DWS_SHA256" && ! "$AE_DWS_SHA256" =~ ^[0-9a-f]{64}$ ]]; then ae_usage_die "--dws-sha256 must be 64 lowercase hex characters"; fi
+  if [[ -n "$AE_PROVIDER_SANDBOX" && "$AE_PROVIDER_SANDBOX" != required ]]; then ae_usage_die "--provider-sandbox must be 'required'"; fi
   local name
   for name in "$AE_AGENT_USER" "$AE_LINK_GROUP" "$AE_ADMIN_USER"; do
     [[ -z "$name" || "$name" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || ae_usage_die "invalid account name: $name"
@@ -70,7 +98,7 @@ ae_parse_args() {
   if [[ -n "$AE_ADMIN_USER" && "$AE_ADMIN_USER" == "$AE_AGENT_USER" ]]; then ae_usage_die "agent user must differ from admin user"; fi
   [[ "$AE_AGENT_USER" != root && "$AE_ADMIN_USER" != root ]] || ae_usage_die "root is not allowed as agent or admin user"
   local path
-  for path in "$AE_ADMIN_DATA_ROOT" "$AE_ADMIN_HOME" "$AE_SOURCE_BINARY" "$AE_EXECUTOR_ROOT" "$AE_LINK_DIR" "$AE_CODE_DIR"; do
+  for path in "$AE_ADMIN_DATA_ROOT" "$AE_ADMIN_HOME" "$AE_SOURCE_BINARY" "$AE_EXECUTOR_ROOT" "$AE_LINK_DIR" "$AE_CODE_DIR" "$AE_DWS_BINARY"; do
     [[ -z "$path" ]] && continue
     [[ "$path" == /* ]] || ae_usage_die "paths must be absolute: $path"
     [[ "$path" =~ ^/[A-Za-z0-9._/+\ -]*$ ]] || ae_usage_die "unsupported character in path: $path"

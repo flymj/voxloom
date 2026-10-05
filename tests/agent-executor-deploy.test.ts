@@ -370,3 +370,176 @@ ae_admin_write_file ${control}/note.conf 0644 "line one"`, work);
     expect(result.log).not.toContain(value);
   });
 });
+
+describe("T4 trial wiring", () => {
+  const macArgs = ["--admin-user", "alice", "--admin-data-root", "/Users/alice/.voxloom", "--source-binary", "/bin/sh"];
+  const plist = "/Users/alice/Library/LaunchAgents/com.voxloom.console.plist";
+  const dws = ["--dws-binary", "/Users/alice/bin/dws", "--dws-sha256", "ab".repeat(32), "--provider-sandbox", "required"];
+
+  test("macOS without --wire-console keeps printing the instructions and touches no console plist", () => {
+    const { status, out } = run(macos, [...macArgs, "--dry-run"]);
+    expect(status).toBe(0);
+    expect(out).toContain("Add these to the environment of the admin console");
+    expect(out).not.toContain("PlistBuddy");
+    expect(out).not.toContain("cp -p");
+  });
+
+  test("macOS --dry-run --wire-console backs up, edits as the admin, and prints the reload commands", () => {
+    const { status, out } = run(macos, [...macArgs, "--dry-run", "--wire-console", ...dws]);
+    expect(status).toBe(0);
+    const text = lines(out);
+    expect(text.some((l) => new RegExp(`^\\+ sudo -n -u alice -- cp -p -- ${plist.replaceAll("/", "\\/")} \\S*com\\.voxloom\\.console\\.plist\\.bak\\.\\d{8}`, "u").test(l))).toBe(true);
+    for (const [key, value] of [
+      ["VOXLOOM_EXECUTOR_LINK_DIR", "/Library/Application Support/VoxLoom/link"],
+      ["VOXLOOM_EXECUTOR_LINK_GROUP", "voxloom-link"],
+      ["VOXLOOM_EXECUTOR_SECRET_FILE", "/Users/alice/.voxloom/control/executor-link-secret"],
+      ["VOXLOOM_DWS_BINARY", "/Users/alice/bin/dws"],
+      ["VOXLOOM_DWS_SHA256", "ab".repeat(32)],
+      ["VOXLOOM_PERSONAL_PROVIDER_SANDBOX", "required"],
+    ]) {
+      const line = text.find((l) => l.startsWith("+ sudo -n -u alice -- /usr/libexec/PlistBuddy") && l.includes(`:EnvironmentVariables:${key}`));
+      expect({ key, line: Boolean(line) }).toEqual({ key, line: true });
+      expect(line!.replaceAll("\\", "")).toContain(value as string);
+    }
+    expect(text.some((l) => l.startsWith("+ sudo -n -u alice -- plutil -lint"))).toBe(true);
+    expect(out).toContain("launchctl bootout gui/");
+    expect(out).toContain("/com.voxloom.console");
+    expect(out).toContain("launchctl bootstrap gui/");
+    expect(out).toContain("deploy/launchd/install.sh");
+    expect(out).toContain("VOXLOOM_EXECUTOR_SECRET_FILE=");
+    // Root never writes the admin-owned plist directly, and no secret material is printed.
+    expect(text.some((l) => l.startsWith("+ PlistBuddy") || l.startsWith("+ /usr/libexec/PlistBuddy") || l.startsWith("+ cp "))).toBe(false);
+
+  });
+
+  test("--wire-console without DWS options sets only the three executor variables", () => {
+    const { status, out } = run(macos, [...macArgs, "--dry-run", "--wire-console"]);
+    expect(status).toBe(0);
+    expect(out.match(/PlistBuddy/gu)?.length).toBeGreaterThanOrEqual(3);
+    expect(out).not.toContain("VOXLOOM_DWS_BINARY");
+    expect(out).not.toContain("VOXLOOM_PERSONAL_PROVIDER_SANDBOX");
+  });
+
+  test("--unwire-console and uninstall with an admin user remove the keys as the admin", () => {
+    for (const args of [["--unwire-console", "--admin-user", "alice", "--admin-home", "/Users/alice", "--dry-run"], ["--uninstall", "--admin-user", "alice", "--admin-home", "/Users/alice", "--dry-run"]]) {
+      const { status, out } = run(macos, args);
+      expect(status).toBe(0);
+      for (const key of ["VOXLOOM_EXECUTOR_LINK_DIR", "VOXLOOM_EXECUTOR_LINK_GROUP", "VOXLOOM_EXECUTOR_SECRET_FILE", "VOXLOOM_DWS_BINARY", "VOXLOOM_DWS_SHA256", "VOXLOOM_PERSONAL_PROVIDER_SANDBOX"]) {
+        expect(out).toMatch(new RegExp(`sudo -n -u alice -- /usr/libexec/PlistBuddy .*Delete.*EnvironmentVariables:${key}`, "u"));
+      }
+      expect(out).toContain("launchctl bootstrap gui/");
+    }
+    expect(run(macos, ["--unwire-console", "--dry-run"]).status).toBe(64);
+  });
+
+  test("Linux drop-in gains the DWS variables only when passed", () => {
+    const plain = run(linux, [...baseArgs, "--dry-run"]).out;
+    expect(plain).not.toContain("VOXLOOM_DWS");
+    expect(plain).not.toContain("VOXLOOM_PERSONAL_PROVIDER_SANDBOX");
+    const { status, out } = run(linux, [...baseArgs, "--dry-run", ...dws.map((v) => v.replace("/Users/alice", "/home/alice"))]);
+    expect(status).toBe(0);
+    const text = lines(out);
+    expect(text).toContain("Environment=VOXLOOM_DWS_BINARY=/home/alice/bin/dws");
+    expect(text).toContain(`Environment=VOXLOOM_DWS_SHA256=${"ab".repeat(32)}`);
+    expect(text).toContain("Environment=VOXLOOM_PERSONAL_PROVIDER_SANDBOX=required");
+    expect(text).toContain("Environment=VOXLOOM_EXECUTOR_SECRET_FILE=/home/alice/.voxloom/data/control/executor-link-secret");
+  });
+
+  test("Linux refuses macOS-only flags and both platforms validate the new options", () => {
+    expect(run(linux, [...baseArgs, "--dry-run", "--wire-console"]).status).toBe(64);
+    expect(run(linux, [...baseArgs, "--dry-run", "--unwire-console"]).status).toBe(64);
+    for (const script of [linux, macos]) {
+      for (const bad of [["--dws-binary", "dws"], ["--dws-binary", "/x/../y/dws"], ["--dws-sha256", "xyz"], ["--dws-sha256", "AB".repeat(32)], ["--provider-sandbox", "optional"], ["--provider-sandbox", ""]]) {
+        const result = run(script, [...baseArgs, "--dry-run", ...bad]);
+        expect({ script, bad, status: result.status }).toEqual({ script, bad, status: 64 });
+      }
+    }
+  });
+
+  test("bash -n parses every touched script", () => {
+    for (const script of [...scripts, join(root, "deploy", "launchd", "install.sh")]) {
+      expect(spawnSync("bash", ["-n", script], { encoding: "utf8" }).status).toBe(0);
+    }
+  });
+
+  const temps: string[] = [];
+  afterAll(() => { for (const t of temps) rmSync(t, { recursive: true, force: true }); });
+
+  // Real mode on a Linux host: stub uname/id/sudo/PlistBuddy/plutil, exercise only the wire step.
+  function rig() {
+    const base = mkdtempSync(join(tmpdir(), "voxloom-wire-"));
+    temps.push(base);
+    const bin = join(base, "bin");
+    const agents = join(base, "home", "Library", "LaunchAgents");
+    mkdirSync(bin, { recursive: true });
+    mkdirSync(agents, { recursive: true });
+    const log = join(base, "calls");
+    const stub = (name: string, body: string) => writeFileSync(join(bin, name), `#!/bin/bash\n${body}\n`, { mode: 0o755 });
+    stub("uname", 'echo Darwin');
+    stub("id", `if [[ "$1" == "-u" && $# -eq 1 ]]; then echo 0; elif [[ "$1" == "-u" ]]; then echo 501; else exec /usr/bin/id "$@"; fi`);
+    stub("sudo", `echo "sudo $*" >> "${log}"; shift; shift; shift; shift; exec "$@"`);
+    stub("plutil", `echo "plutil $*" >> "${log}"`);
+    // State lives in the plist file itself as KEY=VALUE lines below a [env] marker.
+    stub("PlistBuddy", `
+file="\${@: -1}"; cmd="$2"; echo "PlistBuddy $cmd" >> "${log}"
+case "$cmd" in
+  "Print :EnvironmentVariables:"*) key="\${cmd#Print :EnvironmentVariables:}"; grep -E "^$key=" "$file" | head -1 | cut -d= -f2- | grep . ;;
+  "Print :EnvironmentVariables") grep -q '^\\[env\\]' "$file" ;;
+  "Add :EnvironmentVariables dict") echo '[env]' >> "$file" ;;
+  "Add :EnvironmentVariables:"*) rest="\${cmd#Add :EnvironmentVariables:}"; key="\${rest%% *}"; val="\${rest#* string }"; val="\${val#\\"}"; val="\${val%\\"}"; grep -qE "^$key=" "$file" && exit 1; echo "$key=$val" >> "$file" ;;
+  "Set :EnvironmentVariables:"*) rest="\${cmd#Set :EnvironmentVariables:}"; key="\${rest%% *}"; val="\${rest#* }"; val="\${val#\\"}"; val="\${val%\\"}"; grep -qE "^$key=" "$file" || exit 1; sed -i.x "s|^$key=.*|$key=$val|" "$file" ;;
+  "Delete :EnvironmentVariables:"*) key="\${cmd#Delete :EnvironmentVariables:}"; grep -qE "^$key=" "$file" || exit 1; sed -i.x "/^$key=/d" "$file" ;;
+  *) exit 2 ;;
+esac`);
+    const me = spawnSync("/usr/bin/id", ["-un"], { encoding: "utf8" }).stdout.trim();
+    const file = join(agents, "com.voxloom.console.plist");
+    const exec = (args: string[]) => {
+      const r = spawnSync("bash", [macos, "--admin-user", me, "--admin-home", join(base, "home"), "--admin-data-root", "/Users/alice/.voxloom", ...args], {
+        encoding: "utf8", env: { PATH: `${bin}:${process.env.PATH}`, AE_PLISTBUDDY: join(bin, "PlistBuddy") },
+      });
+      return { status: r.status, out: r.stdout, err: r.stderr };
+    };
+    return { base, me, file, exec, log: () => (existsSync(log) ? readFileSync(log, "utf8") : ""), backups: () => readdirSync(agents).filter((n) => n.includes(".bak.")) };
+  }
+
+  test("real wiring (stubbed tools): backs up once, sets the keys, is idempotent, and unwire removes them", () => {
+    if (process.getuid?.() === 0) return;
+    const r = rig();
+    writeFileSync(r.file, "[env]\nPATH=/usr/bin\n");
+    const first = r.exec(["--wire-console-only", ...dws]);
+    expect(first.status, first.err).toBe(0);
+    const body = readFileSync(r.file, "utf8");
+    expect(body).toContain("PATH=/usr/bin");
+    expect(body).toContain("VOXLOOM_EXECUTOR_LINK_GROUP=voxloom-link");
+    expect(body).toContain("VOXLOOM_EXECUTOR_SECRET_FILE=/Users/alice/.voxloom/control/executor-link-secret");
+    expect(body).toContain("VOXLOOM_DWS_BINARY=/Users/alice/bin/dws");
+    expect(r.backups().length).toBe(1);
+    expect(readFileSync(join(r.file, "..", r.backups()[0]!), "utf8")).toBe("[env]\nPATH=/usr/bin\n");
+    expect(first.out).toContain("launchctl bootstrap gui/");
+    expect(r.log()).toContain("plutil -lint");
+    // Second run: nothing changes, no new backup.
+    const second = r.exec(["--wire-console-only", ...dws]);
+    expect(second.status, second.err).toBe(0);
+    expect(r.backups().length).toBe(1);
+    expect(readFileSync(r.file, "utf8")).toBe(body);
+    // A changed value is updated in place and backed up again.
+    const third = r.exec(["--wire-console-only", "--provider-sandbox", "required", "--dws-binary", "/Users/alice/bin/dws2", "--dws-sha256", "cd".repeat(32)]);
+    expect(third.status, third.err).toBe(0);
+    expect(readFileSync(r.file, "utf8")).toContain("VOXLOOM_DWS_BINARY=/Users/alice/bin/dws2");
+    // Unwire removes only the managed keys.
+    const gone = r.exec(["--unwire-console"]);
+    expect(gone.status, gone.err).toBe(0);
+    expect(readFileSync(r.file, "utf8")).toBe("[env]\nPATH=/usr/bin\n");
+  });
+
+  test("real wiring without the plist prints how to generate it and changes nothing", () => {
+    if (process.getuid?.() === 0) return;
+    const r = rig();
+    const result = r.exec(["--wire-console-only", ...dws]);
+    expect(result.status).toBe(0);
+    expect(result.out).toContain("deploy/launchd/install.sh");
+    expect(result.out).toContain("VOXLOOM_DWS_SHA256=");
+    expect(existsSync(r.file)).toBe(false);
+    expect(r.log()).not.toContain("PlistBuddy");
+  });
+});

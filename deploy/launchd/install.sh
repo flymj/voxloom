@@ -10,7 +10,8 @@
 # workbench. KnowLoom is never started by VoxLoom; the supervise agent is a
 # sibling that VoxLoom calls as a client.
 #
-# usage: deploy/launchd/install.sh [--remove|--status] [--with-knowloom]
+# usage: deploy/launchd/install.sh [--remove|--status|--print-plists] [--with-knowloom]
+# --print-plists renders the serve and console plists on stdout and installs nothing.
 # The default manages only VoxLoom. Pass --with-knowloom when installing,
 # inspecting, or removing the managed KnowLoom supervisor as well.
 #
@@ -26,6 +27,14 @@
 #   VOXLOOM_CODING_EXECUTOR aerie (or "runtime" for the in-process Runtime)
 #   VOXLOOM_QCA_ENDPOINT   (empty = QCA stays unused; usually already exported by
 #                          the shell profile, so run this from an interactive shell)
+#   Single-user trial (all optional; written to the CONSOLE agent only, paths/hash/mode, never secrets):
+#   VOXLOOM_EXECUTOR_LINK_DIR     absolute path of the executor link directory
+#   VOXLOOM_EXECUTOR_LINK_GROUP   link group name (for example voxloom-link)
+#   VOXLOOM_EXECUTOR_SECRET_FILE  absolute PATH of the 0600 secret file (the secret stays in the file)
+#   VOXLOOM_EXECUTOR_CODE_DIR     only for a non-default executor code dir
+#   VOXLOOM_DWS_BINARY            absolute path of the pinned dws binary
+#   VOXLOOM_DWS_SHA256            its 64 hex sha256
+#   VOXLOOM_PERSONAL_PROVIDER_SANDBOX  empty or "required"
 #   KNOWLOOM_BIN           (with --with-knowloom: detect `knowloom` on PATH)
 #   KNOWLOOM_SUPERVISE_PORT 8110 (with --with-knowloom only)
 #
@@ -43,23 +52,28 @@ set -euo pipefail
 
 WITH_KNOWLOOM=false
 ACTION=install
+USAGE_LINE="usage: $0 [--remove|--status|--print-plists] [--with-knowloom]"
 for argument in "$@"; do
   case "$argument" in
     --with-knowloom) WITH_KNOWLOOM=true ;;
-    --remove|--status)
+    --remove|--status|--print-plists)
       if [[ "$ACTION" != install ]]; then
-        echo "choose only one of --remove or --status" >&2
+        echo "choose only one of --remove, --status or --print-plists" >&2
         exit 64
       fi
       ACTION="${argument#--}"
       ;;
     --help)
-      echo "usage: $0 [--remove|--status] [--with-knowloom]"
+      echo "$USAGE_LINE"
       exit 0
       ;;
-    *) echo "usage: $0 [--remove|--status] [--with-knowloom]" >&2; exit 64 ;;
+    *) echo "$USAGE_LINE" >&2; exit 64 ;;
   esac
 done
+if [[ "$ACTION" == print-plists && "$WITH_KNOWLOOM" == true ]]; then
+  echo "--print-plists does not support --with-knowloom" >&2
+  exit 64
+fi
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 VOXLOOM_BIN="${VOXLOOM_BIN:-$REPO_ROOT/dist/voxloom}"
@@ -97,6 +111,56 @@ if [[ "$CODING_EXECUTOR" != "aerie" && "$CODING_EXECUTOR" != "runtime" ]]; then
   echo "VOXLOOM_CODING_EXECUTOR must be aerie or runtime, got: $CODING_EXECUTOR" >&2
   exit 64
 fi
+
+# Optional single-user-trial variables for the console agent. Only paths, a group name, a hash and a mode
+# are accepted; the character sets exclude anything that could break the plist or smuggle a secret value.
+EXECUTOR_LINK_DIR="${VOXLOOM_EXECUTOR_LINK_DIR:-}"
+EXECUTOR_LINK_GROUP="${VOXLOOM_EXECUTOR_LINK_GROUP:-}"
+EXECUTOR_SECRET_FILE="${VOXLOOM_EXECUTOR_SECRET_FILE:-}"
+EXECUTOR_CODE_DIR="${VOXLOOM_EXECUTOR_CODE_DIR:-}"
+DWS_BINARY="${VOXLOOM_DWS_BINARY:-}"
+DWS_SHA256="${VOXLOOM_DWS_SHA256:-}"
+PROVIDER_SANDBOX="${VOXLOOM_PERSONAL_PROVIDER_SANDBOX:-}"
+
+validate_console_env() {
+  local name value
+  for name in VOXLOOM_EXECUTOR_LINK_DIR VOXLOOM_EXECUTOR_SECRET_FILE VOXLOOM_EXECUTOR_CODE_DIR VOXLOOM_DWS_BINARY; do
+    value="${!name:-}"
+    [[ -z "$value" ]] && continue
+    if [[ ! "$value" =~ ^/[A-Za-z0-9._/+\ -]*$ || "$value" == *..* || "$value" == */ ]]; then
+      echo "$name must be an absolute path without '..' or unusual characters, got: $value" >&2
+      exit 64
+    fi
+  done
+  if [[ -n "$EXECUTOR_LINK_GROUP" && ! "$EXECUTOR_LINK_GROUP" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
+    echo "VOXLOOM_EXECUTOR_LINK_GROUP must be a group name like voxloom-link, got: $EXECUTOR_LINK_GROUP" >&2
+    exit 64
+  fi
+  if [[ -n "$DWS_SHA256" && ! "$DWS_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "VOXLOOM_DWS_SHA256 must be 64 lowercase hex characters" >&2
+    exit 64
+  fi
+  if [[ -n "$PROVIDER_SANDBOX" && "$PROVIDER_SANDBOX" != required ]]; then
+    echo "VOXLOOM_PERSONAL_PROVIDER_SANDBOX must be empty or 'required', got: $PROVIDER_SANDBOX" >&2
+    exit 64
+  fi
+}
+
+# Set to "true" only while rendering the console plist.
+RENDER_CONSOLE_ENV=false
+console_env_xml() {
+  [[ "$RENDER_CONSOLE_ENV" == true ]] || return 0
+  local pair name value
+  for pair in "VOXLOOM_EXECUTOR_LINK_DIR=$EXECUTOR_LINK_DIR" "VOXLOOM_EXECUTOR_LINK_GROUP=$EXECUTOR_LINK_GROUP" \
+              "VOXLOOM_EXECUTOR_SECRET_FILE=$EXECUTOR_SECRET_FILE" "VOXLOOM_EXECUTOR_CODE_DIR=$EXECUTOR_CODE_DIR" \
+              "VOXLOOM_DWS_BINARY=$DWS_BINARY" "VOXLOOM_DWS_SHA256=$DWS_SHA256" \
+              "VOXLOOM_PERSONAL_PROVIDER_SANDBOX=$PROVIDER_SANDBOX"; do
+    name="${pair%%=*}"
+    value="${pair#*=}"
+    [[ -n "$value" ]] || continue
+    printf '        <key>%s</key>\n        <string>%s</string>\n' "$name" "$(xml_escape "$value")"
+  done
+}
 
 xml_escape() {
   local value="$1"
@@ -144,7 +208,7 @@ $(xml_strings "${args[@]}")
         <string>$(xml_escape "$CODING_EXECUTOR")</string>
 $( [[ "$WITH_KNOWLOOM" == true ]] && printf '        <key>VOXLOOM_KNOWLOOM_SUPERVISE_URL</key>\n        <string>%s</string>\n' "$(xml_escape "http://127.0.0.1:${SUPERVISE_PORT}")" )
 $( [[ -n "$AERIE_BIN" ]] && printf '        <key>VOXLOOM_AERIE_BINARY</key>\n        <string>%s</string>\n' "$(xml_escape "$AERIE_BIN")" )
-$( [[ -n "$QCA_ENDPOINT" ]] && printf '        <key>VOXLOOM_QCA_ENDPOINT</key>\n        <string>%s</string>\n' "$(xml_escape "$QCA_ENDPOINT")" )
+$( [[ -n "$QCA_ENDPOINT" ]] && printf '        <key>VOXLOOM_QCA_ENDPOINT</key>\n        <string>%s</string>\n' "$(xml_escape "$QCA_ENDPOINT")"; console_env_xml )
     </dict>
     <key>WorkingDirectory</key>
     <string>$(xml_escape "$HOME")</string>
@@ -171,6 +235,38 @@ serve_command_args() {
     args+=(--workbench-host "$WORKBENCH_HOST")
   fi
   printf '%s\n' "${args[@]}"
+}
+
+# Sets serve_args and console_args (globals) for the VoxLoom agents.
+build_base_args() {
+  serve_args=()
+  console_args=()
+  while IFS= read -r line; do serve_args+=("$line"); done < <(serve_command_args)
+  serve_args=(/bin/bash "$QCA_ENV_SCRIPT" "$DATA_DIR" "${serve_args[@]}")
+  console_args=(/bin/bash "$QCA_ENV_SCRIPT" "$DATA_DIR" /bin/bash "$WAIT_SCRIPT" \
+    "http://127.0.0.1:${WORKBENCH_PORT}/" \
+    "$VOXLOOM_BIN" --data-dir "$DATA_DIR" console --port "$CONSOLE_PORT")
+  if [[ -n "$CONSOLE_HOST" ]]; then
+    console_args+=(--host "$CONSOLE_HOST")
+  fi
+}
+
+render_console_plist() {
+  RENDER_CONSOLE_ENV=true
+  render_plist "$CONSOLE_LABEL" \
+    "VoxLoom administration console (loopback) on port ${CONSOLE_PORT}" \
+    "$LOG_DIR/console.out.log" "$LOG_DIR/console.err.log" "${console_args[@]}"
+  RENDER_CONSOLE_ENV=false
+}
+
+print_plists() {
+  build_base_args
+  echo "<!-- $SERVE_LABEL.plist -->"
+  render_plist "$SERVE_LABEL" \
+    "VoxLoom message service: channel loops plus the local workbench on port ${WORKBENCH_PORT}" \
+    "$LOG_DIR/serve.out.log" "$LOG_DIR/serve.err.log" "${serve_args[@]}"
+  echo "<!-- $CONSOLE_LABEL.plist -->"
+  render_console_plist
 }
 
 install_agents() {
@@ -230,15 +326,8 @@ install_agents() {
     /bin/bash "$KNOWLOOM_ENV_SCRIPT" "$DATA_DIR" /usr/bin/true
   fi
 
-  local serve_args=() console_args=() supervise_args=()
-  while IFS= read -r line; do serve_args+=("$line"); done < <(serve_command_args)
-  serve_args=(/bin/bash "$QCA_ENV_SCRIPT" "$DATA_DIR" "${serve_args[@]}")
-  console_args=(/bin/bash "$QCA_ENV_SCRIPT" "$DATA_DIR" /bin/bash "$WAIT_SCRIPT" \
-    "http://127.0.0.1:${WORKBENCH_PORT}/" \
-    "$VOXLOOM_BIN" --data-dir "$DATA_DIR" console --port "$CONSOLE_PORT")
-  if [[ -n "$CONSOLE_HOST" ]]; then
-    console_args+=(--host "$CONSOLE_HOST")
-  fi
+  local supervise_args=()
+  build_base_args
   if [[ "$WITH_KNOWLOOM" == true ]]; then
     serve_args=(/bin/bash "$KNOWLOOM_ENV_SCRIPT" "$DATA_DIR" "${serve_args[@]}")
     console_args=(/bin/bash "$KNOWLOOM_ENV_SCRIPT" "$DATA_DIR" "${console_args[@]}")
@@ -250,10 +339,7 @@ install_agents() {
     "VoxLoom message service: channel loops plus the local workbench on port ${WORKBENCH_PORT}" \
     "$LOG_DIR/serve.out.log" "$LOG_DIR/serve.err.log" "${serve_args[@]}" \
     > "$LAUNCH_AGENTS_DIR/$SERVE_LABEL.plist"
-  render_plist "$CONSOLE_LABEL" \
-    "VoxLoom administration console (loopback) on port ${CONSOLE_PORT}" \
-    "$LOG_DIR/console.out.log" "$LOG_DIR/console.err.log" "${console_args[@]}" \
-    > "$LAUNCH_AGENTS_DIR/$CONSOLE_LABEL.plist"
+  render_console_plist > "$LAUNCH_AGENTS_DIR/$CONSOLE_LABEL.plist"
   local labels=("$SERVE_LABEL" "$CONSOLE_LABEL")
   if [[ "$WITH_KNOWLOOM" == true ]]; then
     render_plist "$SUPERVISE_LABEL" \
@@ -311,5 +397,6 @@ show_status() {
 case "$ACTION" in
   remove) remove_agents ;;
   status) show_status ;;
-  install) install_agents ;;
+  print-plists) validate_console_env; print_plists ;;
+  install) validate_console_env; install_agents ;;
 esac

@@ -181,7 +181,7 @@ function checkUnit(platform: string, env: TrialDeps["env"]): TrialItem {
 }
 
 const CONFIG_FIX = "在 Console 的运行环境中设置 VOXLOOM_EXECUTOR_LINK_DIR、VOXLOOM_EXECUTOR_LINK_GROUP（或 VOXLOOM_EXECUTOR_LINK_GROUP_GID）、"
-  + "VOXLOOM_EXECUTOR_SECRET_FILE 三项，然后重启 Console；安装脚本结尾会打印具体取值（见 deploy/agent-executor/README.md「Console configuration」）。";
+  + "VOXLOOM_EXECUTOR_SECRET_FILE 三项，然后重启 Console；macOS 可用执行服务安装脚本的 --wire-console 自动写入管理员的 console LaunchAgent，或在 deploy/launchd/install.sh 运行时带上这些变量；安装脚本结尾会打印具体取值（见 deploy/agent-executor/README.md「Console configuration」）。";
 
 function checkLinkDir(config: ResolvedExecutorConfig | null, uid: number): TrialItem {
   const title = "执行服务链接目录";
@@ -325,7 +325,7 @@ function checkDwsBinary(env: TrialDeps["env"]): { item: TrialItem; path: string 
   switch (result.reason) {
     case "dws_binary_unconfigured":
       return { path: null, item: item("dws_binary", title, "fail", "没有配置 DWS 二进制：需要 VOXLOOM_DWS_BINARY 和 VOXLOOM_DWS_SHA256。",
-        "把 dws 1.0.62 放到只有你可写的目录，设置 VOXLOOM_DWS_BINARY=<绝对路径>，并用 shasum -a 256 <路径> 算出哈希设置 VOXLOOM_DWS_SHA256，然后重启 Console。") };
+        "把 dws 1.0.62 放到只有你可写的目录，设置 VOXLOOM_DWS_BINARY=<绝对路径>，并用 shasum -a 256 <路径> 算出哈希设置 VOXLOOM_DWS_SHA256，然后重启 Console（macOS：执行服务安装脚本的 --wire-console 加 --dws-binary/--dws-sha256，或给 deploy/launchd/install.sh 设置这两个变量）。") };
     case "dws_binary_invalid":
       return { path: null, item: item("dws_binary", title, "fail", "DWS 二进制路径无效或不安全（路径必须是绝对路径、非符号链接、可执行、他人不可写，且各级上层目录只归 root 或你所有）。",
         "改用位于你自己目录下的绝对路径，去掉符号链接，chmod go-w 该文件及上层目录，确认哈希值是 64 位十六进制。") };

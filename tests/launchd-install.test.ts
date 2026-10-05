@@ -197,3 +197,154 @@ printf "relative knowloom started\\n" >> "$TEST_CALLS"
   expect(f.calls()).toContain("relative knowloom started");
   expect(f.calls()).not.toContain("python3");
 });
+
+// ---- T4: optional executor / DWS variables in the console LaunchAgent ------------------------------------------
+
+const trialVars = {
+  VOXLOOM_EXECUTOR_LINK_DIR: "/Library/Application Support/VoxLoom/link",
+  VOXLOOM_EXECUTOR_LINK_GROUP: "voxloom-link",
+  VOXLOOM_EXECUTOR_SECRET_FILE: "/Users/alice/.voxloom/control/executor-link-secret",
+  VOXLOOM_DWS_BINARY: "/Users/alice/bin/dws",
+  VOXLOOM_DWS_SHA256: "70323e14".padEnd(64, "a"),
+  VOXLOOM_PERSONAL_PROVIDER_SANDBOX: "required",
+};
+const trialKeys = [...Object.keys(trialVars), "VOXLOOM_EXECUTOR_CODE_DIR"];
+
+function baselineConsolePlist(f: ReturnType<typeof fixture>): string {
+  const logs = join(f.home, "Library", "Logs", "voxloom");
+  const path = `${f.env.PATH}`;
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.voxloom.console</string>
+    <key>Comment</key>
+    <string>VoxLoom administration console (loopback) on port 47821</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>${f.scripts}/load-qca-env.sh</string>
+        <string>${f.data}</string>
+        <string>/bin/bash</string>
+        <string>${f.scripts}/wait-then-exec.sh</string>
+        <string>http://127.0.0.1:47823/</string>
+        <string>${f.env.VOXLOOM_BIN}</string>
+        <string>--data-dir</string>
+        <string>${f.data}</string>
+        <string>console</string>
+        <string>--port</string>
+        <string>47821</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>${path}</string>
+        <key>HOME</key>
+        <string>${f.home}</string>
+        <key>VOXLOOM_CODING_EXECUTOR</key>
+        <string>runtime</string>
+
+
+
+    </dict>
+    <key>WorkingDirectory</key>
+    <string>${f.home}</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+    <key>ExitTimeOut</key>
+    <integer>30</integer>
+    <key>StandardOutPath</key>
+    <string>${logs}/console.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>${logs}/console.err.log</string>
+</dict>
+</plist>
+`;
+}
+
+test("T4: with none of the new variables the console plist is byte-identical to the pre-T4 rendering", () => {
+  const f = fixture();
+  const result = f.run();
+  expect(result.status, result.stderr).toBe(0);
+  expect(f.plist("com.voxloom.console")).toBe(baselineConsolePlist(f));
+  for (const key of trialKeys) {
+    expect(f.plist("com.voxloom.console")).not.toContain(key);
+    expect(f.plist("com.voxloom.serve")).not.toContain(key);
+  }
+});
+
+test("T4: the new variables go into the console plist only, as plain paths, hash and mode", () => {
+  const f = fixture();
+  const result = f.run([], { ...trialVars, VOXLOOM_EXECUTOR_CODE_DIR: "/opt/voxloom-agent" });
+  expect(result.status, result.stderr).toBe(0);
+  const console = f.plist("com.voxloom.console");
+  for (const [key, value] of [...Object.entries(trialVars), ["VOXLOOM_EXECUTOR_CODE_DIR", "/opt/voxloom-agent"]]) {
+    expect(console).toContain(`<key>${key}</key>\n        <string>${value}</string>`);
+    expect(f.plist("com.voxloom.serve")).not.toContain(key);
+  }
+  // Still inside EnvironmentVariables, before WorkingDirectory.
+  expect(console.indexOf("VOXLOOM_DWS_SHA256")).toBeLessThan(console.indexOf("<key>WorkingDirectory</key>"));
+  expect(console.indexOf("VOXLOOM_DWS_SHA256")).toBeGreaterThan(console.indexOf("<key>EnvironmentVariables</key>"));
+  expect(f.calls()).toContain("plutil -lint");
+});
+
+test("T4: only the path of the secret file is written, never its content", () => {
+  const f = fixture();
+  const secretFile = join(f.root, "executor-link-secret");
+  writeFileSync(secretFile, "super-secret-value-0123456789\n", { mode: 0o600 });
+  const result = f.run([], { VOXLOOM_EXECUTOR_SECRET_FILE: secretFile });
+  expect(result.status, result.stderr).toBe(0);
+  expect(f.plist("com.voxloom.console")).toContain(secretFile);
+  for (const label of ["com.voxloom.serve", "com.voxloom.console"]) expect(f.plist(label)).not.toContain("super-secret-value");
+  expect(result.stdout + result.stderr).not.toContain("super-secret-value");
+});
+
+test("T4: invalid values are refused before anything is written or loaded", () => {
+  const cases: Array<[Record<string, string>, RegExp]> = [
+    [{ VOXLOOM_EXECUTOR_LINK_DIR: "relative/link" }, /VOXLOOM_EXECUTOR_LINK_DIR/u],
+    [{ VOXLOOM_EXECUTOR_SECRET_FILE: "/Users/a/../b/secret" }, /VOXLOOM_EXECUTOR_SECRET_FILE/u],
+    [{ VOXLOOM_EXECUTOR_CODE_DIR: "/opt/x\"y" }, /VOXLOOM_EXECUTOR_CODE_DIR/u],
+    [{ VOXLOOM_EXECUTOR_LINK_GROUP: "Bad Group" }, /VOXLOOM_EXECUTOR_LINK_GROUP/u],
+    [{ VOXLOOM_DWS_BINARY: "dws" }, /VOXLOOM_DWS_BINARY/u],
+    [{ VOXLOOM_DWS_SHA256: "abc123" }, /VOXLOOM_DWS_SHA256/u],
+    [{ VOXLOOM_DWS_SHA256: "A".repeat(64) }, /VOXLOOM_DWS_SHA256/u],
+    [{ VOXLOOM_PERSONAL_PROVIDER_SANDBOX: "optional" }, /VOXLOOM_PERSONAL_PROVIDER_SANDBOX/u],
+  ];
+  for (const [env, message] of cases) {
+    const f = fixture();
+    const result = f.run([], env);
+    expect({ env, status: result.status }).toEqual({ env, status: 64 });
+    expect(result.stderr).toMatch(message);
+    expect(existsSync(join(f.agents, "com.voxloom.console.plist"))).toBe(false);
+    expect(f.calls()).toBe("");
+  }
+  // An empty sandbox value means "unset", which is valid and writes nothing.
+  const f = fixture();
+  expect(f.run([], { VOXLOOM_PERSONAL_PROVIDER_SANDBOX: "" }).status).toBe(0);
+  expect(f.plist("com.voxloom.console")).not.toContain("VOXLOOM_PERSONAL_PROVIDER_SANDBOX");
+});
+
+test("T4: --print-plists renders both plists on stdout without installing, and the default install is unchanged", () => {
+  const f = fixture();
+  const result = f.run(["--print-plists"], { ...trialVars, VOXLOOM_BIN: join(f.root, "not-built-yet") });
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).toContain("<string>com.voxloom.serve</string>");
+  expect(result.stdout).toContain("<string>com.voxloom.console</string>");
+  expect(result.stdout).toContain("<key>VOXLOOM_DWS_BINARY</key>");
+  expect(result.stdout.split("<key>VOXLOOM_DWS_BINARY</key>").length).toBe(2);
+  expect(f.calls()).toBe("");
+  expect(existsSync(join(f.agents, "com.voxloom.console.plist"))).toBe(false);
+  expect(existsSync(join(f.home, "Library", "Logs"))).toBe(false);
+  expect(f.run(["--print-plists"], { VOXLOOM_EXECUTOR_LINK_DIR: "nope" }).status).toBe(64);
+  expect(f.run(["--print-plists", "--with-knowloom"]).status).toBe(64);
+  expect(f.run(["--print-plists", "--remove"]).status).toBe(64);
+});
+
+test("T4: bash -n parses the launchd installer", () => {
+  expect(spawnSync("bash", ["-n", join(import.meta.dir, "..", "deploy", "launchd", "install.sh")], { encoding: "utf8" }).status).toBe(0);
+});
