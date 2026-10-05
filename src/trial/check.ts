@@ -1,0 +1,463 @@
+/**
+ * `voxloom trial check`: a strictly read-only preflight telling a single user (in Chinese) whether this installation is
+ * ready for a real personal-task trial, and how to fix each failing item.
+ *
+ * Read-only means: no writable store open, no migration, no session expiry, no file or directory created, no handshake
+ * with the executor link. The only processes it may spawn are `<dws> version` (replaced minimal env), the OS service-state
+ * query (`systemctl is-active` / `launchctl print`), and the `id -u` the production boundary gate itself runs.
+ *
+ * Output never contains secrets: file contents are never read into a message (the secret file is only stat'ed), and
+ * details carry paths, counts, codes and versions only.
+ *
+ * Executor session: a valid-proof handshake would be admitted AS the executor when no session is live, so it is never
+ * attempted. `executorLink.isLive()` lives inside the Console process and the Console exposes no unauthenticated status
+ * endpoint (none is added), so the command cannot prove the session; it reports a warning together with the probes it could
+ * do (service state, a connect-only socket probe that writes nothing).
+ */
+import { createHash } from "node:crypto";
+import { lstatSync, readFileSync, statSync } from "node:fs";
+import { connect as netConnect } from "node:net";
+import { join } from "node:path";
+import { PersonalControlError } from "../accounts/personal-tools/control-validation.ts";
+import { PersonalControlStore, PersonalRecoveryError } from "../accounts/personal-tools/control-store.ts";
+import { createPersonalCredentialDirs } from "../accounts/personal-tools/credential-dirs.ts";
+import { verifyDwsBinary } from "../accounts/personal-tools/dws-binary.ts";
+import { getPersonalIsolationCapabilities } from "../accounts/personal-tools/isolation.ts";
+import { resolveProviderRunMode } from "../accounts/personal-tools/provider-runner.ts";
+import { resolveExecutorConfig, type ResolvedExecutorConfig } from "../admin/console-server.ts";
+import {
+  BOUNDARY_REPORT_FILE, DEFAULT_AGENT_USER, DEFAULT_EXECUTOR_CODE_DIR, DEFAULT_MAX_REPORT_AGE_MS, boundaryReportSchema,
+  evaluateBoundaryReport, installedUnitPath, type BoundaryReason,
+} from "../executor/boundary-check.ts";
+import { buildExecutorModelConfig } from "../executor/link-server.ts";
+
+export type TrialStatus = "ok" | "fail" | "warn" | "skip";
+export interface TrialItem { id: string; title: string; status: TrialStatus; detail: string; fix: string }
+export interface TrialReport { items: TrialItem[]; ready: boolean }
+
+export interface TrialRunResult { status: number | null; stdout: string; timedOut: boolean; missing?: boolean }
+export interface TrialRunOptions { env: Record<string, string>; timeoutMs: number; cwd?: string }
+export type SocketProbe = "connected" | "missing" | "denied" | "refused" | "timeout";
+export type ConnectedAccounts =
+  | { kind: "count"; count: number } | { kind: "needs_migration" } | { kind: "no_store" } | { kind: "unavailable" };
+
+export interface TrialDeps {
+  env: Record<string, string | undefined>;
+  platform: string;
+  uid: number;
+  now: () => number;
+  /** uid of the executor account; undefined resolves it like the production gate does, null means unknown. */
+  agentUid?: number | null;
+  run: (command: string, args: readonly string[], options: TrialRunOptions) => Promise<TrialRunResult>;
+  probeSocket: (socketPath: string) => Promise<SocketProbe>;
+  connectedAccounts: (root: string) => ConnectedAccounts;
+}
+
+export const EXPECTED_DWS_VERSION = "1.0.62";
+export const EXPECTED_DWS_COMMIT = "70323e14";
+const SERVICE_NAME = "voxloom-agent-executor";
+const LAUNCHD_LABEL = "com.voxloom.agent-executor";
+const SOCKET_NAME = "executor.sock";
+const CHILD_TIMEOUT_MS = 5_000;
+const SOCKET_TIMEOUT_MS = 2_000;
+
+// ------------------------------------------------------------------ system seams
+
+export async function runCommand(command: string, args: readonly string[], options: TrialRunOptions): Promise<TrialRunResult> {
+  let child;
+  try {
+    child = Bun.spawn([command, ...args], { env: options.env, cwd: options.cwd ?? "/", stdin: "ignore", stdout: "pipe", stderr: "ignore" });
+  } catch { return { status: null, stdout: "", timedOut: false, missing: true }; }
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; try { child.kill("SIGKILL"); } catch { /* already gone */ } }, options.timeoutMs);
+  try {
+    const stdout = (await new Response(child.stdout).text()).slice(0, 64 * 1024);
+    const status = await child.exited;
+    return { status: timedOut ? null : status, stdout, timedOut };
+  } catch { return { status: null, stdout: "", timedOut }; }
+  finally { clearTimeout(timer); }
+}
+
+/** Connect-only: never writes a byte, so it cannot be admitted as (or disturb) the executor session. */
+export function probeLinkSocket(path: string): Promise<SocketProbe> {
+  try {
+    if (!lstatSync(path).isSocket()) return Promise.resolve("refused");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return Promise.resolve(code === "EACCES" || code === "EPERM" ? "denied" : code === "ENOENT" ? "missing" : "refused");
+  }
+  return new Promise<SocketProbe>((resolve) => {
+    const client = netConnect(path);
+    const timer = setTimeout(() => { client.destroy(); resolve("timeout"); }, SOCKET_TIMEOUT_MS);
+    client.once("connect", () => { clearTimeout(timer); client.destroy(); resolve("connected"); });
+    client.once("error", (error: NodeJS.ErrnoException) => {
+      clearTimeout(timer); client.destroy();
+      resolve(error.code === "EACCES" || error.code === "EPERM" ? "denied" : error.code === "ENOENT" ? "missing" : "refused");
+    });
+  });
+}
+
+/** Strictly read-only open (no migration, no session expiry, no file created); counts only. */
+export function readConnectedAccounts(root: string): ConnectedAccounts {
+  try {
+    statSync(join(root, "control", "personal-tools.sqlite"));
+  } catch { return { kind: "no_store" }; }
+  let store: PersonalControlStore | undefined;
+  try {
+    store = PersonalControlStore.openReadOnly(root);
+    return { kind: "count", count: store.countConnectedAccounts("dws") };
+  } catch (error) {
+    if (error instanceof PersonalRecoveryError) {
+      if (error.reason === "STORE_NEEDS_MIGRATION" || error.reason === "NOTHING_TO_RECOVER") return { kind: "needs_migration" };
+      return { kind: "unavailable" };
+    }
+    if (error instanceof PersonalControlError) return { kind: "unavailable" };
+    return { kind: "unavailable" };
+  } finally { try { store?.close(); } catch { /* read-only handle */ } }
+}
+
+function systemDeps(): TrialDeps {
+  return {
+    env: process.env, platform: process.platform, uid: process.getuid?.() ?? -1, now: Date.now,
+    run: runCommand, probeSocket: probeLinkSocket, connectedAccounts: readConnectedAccounts,
+  };
+}
+
+// ------------------------------------------------------------------ helpers
+
+const item = (id: string, title: string, status: TrialStatus, detail: string, fix = ""): TrialItem => ({ id, title, status, detail, fix });
+const octal = (mode: number) => `0${(mode & 0o7777).toString(8).padStart(3, "0")}`;
+function errno(error: unknown): string { return (error as NodeJS.ErrnoException | null)?.code ?? "EUNKNOWN"; }
+function minimalEnv(): Record<string, string> { return { PATH: "/usr/bin:/bin", LANG: "en_US.UTF-8", HOME: "/var/empty" }; }
+function installer(platform: string): string {
+  return platform === "darwin" ? "deploy/agent-executor/macos/install.sh" : "deploy/agent-executor/linux/install.sh";
+}
+function ageText(ms: number): string {
+  const days = Math.floor(ms / 86_400_000);
+  if (days >= 1) return `${days} 天前`;
+  const hours = Math.floor(ms / 3_600_000);
+  return hours >= 1 ? `${hours} 小时前` : "不到 1 小时前";
+}
+const dateText = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+const sha256Of = (data: Buffer) => createHash("sha256").update(data).digest("hex");
+
+/** Parses `dws version`; accepts the `v` prefix the real binary prints (`Version:        v1.0.62`). */
+export function parseDwsVersion(text: string): { version: string; commit: string | null } | null {
+  const version = /^Version:\s+v?(\d+\.\d+\.\d+)\s*$/mu.exec(text)?.[1];
+  if (!version) return null;
+  const commit = /^Commit:\s+([0-9A-Za-z]+)\s*$/mu.exec(text)?.[1] ?? null;
+  return { version, commit };
+}
+
+// ------------------------------------------------------------------ executor installation
+
+function checkCode(env: TrialDeps["env"]): TrialItem {
+  const title = "执行服务代码副本";
+  const codeDir = env.VOXLOOM_EXECUTOR_CODE_DIR ?? DEFAULT_EXECUTOR_CODE_DIR;
+  const fix = `用管理员权限运行 ${installer(process.platform)}（可先加 --dry-run 预览）安装或更新代码副本。`;
+  let binary: Buffer;
+  let recorded: string;
+  try { binary = readFileSync(join(codeDir, "voxloom")); }
+  catch { return item("executor_code", title, "fail", `在 ${codeDir} 找不到代码副本 voxloom，执行服务尚未安装。`, fix); }
+  try { recorded = readFileSync(join(codeDir, "voxloom.sha256"), "utf8").trim().split(/\s+/u)[0] ?? ""; }
+  catch { return item("executor_code", title, "fail", `找不到安装时记录的哈希文件 ${join(codeDir, "voxloom.sha256")}。`, fix); }
+  if (!/^[0-9a-f]{64}$/u.test(recorded)) return item("executor_code", title, "fail", "哈希记录文件格式无效。", fix);
+  if (sha256Of(binary) !== recorded) {
+    return item("executor_code", title, "fail", `代码副本 ${join(codeDir, "voxloom")} 的内容与安装时记录的 sha256 不一致。`, `${fix} 不要手工替换该文件。`);
+  }
+  return item("executor_code", title, "ok", `${join(codeDir, "voxloom")} 存在且与记录的 sha256 一致。`);
+}
+
+function checkUnit(platform: string, env: TrialDeps["env"]): TrialItem {
+  const what = platform === "darwin" ? "launchd plist" : "systemd 单元";
+  const path = installedUnitPath(platform, env);
+  try {
+    lstatSync(path);
+    return item("executor_unit", `执行服务 ${what}`, "ok", `${path} 存在。`);
+  } catch {
+    return item("executor_unit", `执行服务 ${what}`, "fail", `${what}不存在：${path}`,
+      `用管理员权限运行 ${installer(platform)} 安装执行服务。`);
+  }
+}
+
+const CONFIG_FIX = "在 Console 的运行环境中设置 VOXLOOM_EXECUTOR_LINK_DIR、VOXLOOM_EXECUTOR_LINK_GROUP（或 VOXLOOM_EXECUTOR_LINK_GROUP_GID）、"
+  + "VOXLOOM_EXECUTOR_SECRET_FILE 三项，然后重启 Console；安装脚本结尾会打印具体取值（见 deploy/agent-executor/README.md「Console configuration」）。";
+
+function checkLinkDir(config: ResolvedExecutorConfig | null, uid: number): TrialItem {
+  const title = "执行服务链接目录";
+  if (config === null) return item("executor_link_dir", title, "skip", "依赖 Console 执行服务配置，配置解析后再检查。");
+  const fix = `让该目录属主为运行 Console 的用户、属组为链接组、权限为 0750：sudo chown <管理员>:<链接组> '${config.linkDir}' && sudo chmod 0750 '${config.linkDir}'；`
+    + "若目录不存在，重新运行执行服务安装脚本。";
+  let st;
+  try { st = lstatSync(config.linkDir); }
+  catch { return item("executor_link_dir", title, "fail", `链接目录不存在：${config.linkDir}`, fix); }
+  if (st.isSymbolicLink() || !st.isDirectory()) return item("executor_link_dir", title, "fail", `${config.linkDir} 不是普通目录。`, fix);
+  const problems: string[] = [];
+  if (st.uid !== uid) problems.push(`属主 uid ${st.uid} 不是当前用户 ${uid}`);
+  if (st.gid !== config.linkGroupGid) problems.push(`属组 gid ${st.gid} 不是配置的链接组 ${config.linkGroupGid}`);
+  if ((st.mode & 0o7777) !== 0o750) problems.push(`权限 ${octal(st.mode)}，必须是 0750`);
+  if (problems.length > 0) return item("executor_link_dir", title, "fail", `${config.linkDir}：${problems.join("；")}。`, fix);
+  return item("executor_link_dir", title, "ok", `${config.linkDir} 属主、属组与权限 0750 均正确。`);
+}
+
+function checkSecret(config: ResolvedExecutorConfig | null, uid: number): TrialItem {
+  const title = "管理员侧链接密钥文件";
+  if (config === null) return item("executor_secret", title, "skip", "依赖 Console 执行服务配置，配置解析后再检查。");
+  const fix = `密钥文件应由运行 Console 的用户拥有且权限不超过 0600：chmod 600 '${config.secretFile}'；文件不存在时重新运行执行服务安装脚本（不会改动现有密钥以外的内容）。`;
+  let st;
+  try { st = lstatSync(config.secretFile); }
+  catch { return item("executor_secret", title, "fail", `密钥文件不存在：${config.secretFile}`, fix); }
+  if (!st.isFile()) return item("executor_secret", title, "fail", `${config.secretFile} 不是普通文件。`, fix);
+  const problems: string[] = [];
+  if (st.uid !== uid) problems.push(`属主 uid ${st.uid} 不是当前用户 ${uid}`);
+  if ((st.mode & ~0o600 & 0o7777) !== 0) problems.push(`权限 ${octal(st.mode)} 过宽，必须不超过 0600`);
+  if (st.size === 0) problems.push("文件为空");
+  if (problems.length > 0) return item("executor_secret", title, "fail", `${config.secretFile}：${problems.join("；")}。`, fix);
+  return item("executor_secret", title, "ok", `${config.secretFile} 属主与权限正确（内容不会被读取或显示）。`);
+}
+
+// ------------------------------------------------------------------ executor session
+
+type ServiceState = "active" | "inactive" | "unknown";
+
+async function serviceState(deps: TrialDeps): Promise<ServiceState> {
+  const darwin = deps.platform === "darwin";
+  const result = await deps.run(darwin ? "launchctl" : "systemctl",
+    darwin ? ["print", `system/${LAUNCHD_LABEL}`] : ["is-active", SERVICE_NAME], { env: minimalEnv(), timeoutMs: CHILD_TIMEOUT_MS });
+  if (result.missing || result.timedOut) return "unknown";
+  if (darwin) {
+    if (result.status === 0) return /\bstate = running\b/u.test(result.stdout) ? "active" : "inactive";
+    return result.status === 113 ? "inactive" : "unknown"; // 113: service not found in the domain
+  }
+  const word = result.stdout.trim();
+  if (word === "active" && result.status === 0) return "active";
+  return /^(inactive|failed|deactivating|activating)$/u.test(word) ? "inactive" : "unknown";
+}
+
+async function checkSession(config: ResolvedExecutorConfig | null, deps: TrialDeps): Promise<TrialItem> {
+  const title = "执行服务会话在线";
+  if (config === null) return item("executor_session", title, "skip", "依赖 Console 执行服务配置，配置解析后再检查。");
+  const darwin = deps.platform === "darwin";
+  const state = await serviceState(deps);
+  if (state === "inactive") {
+    return item("executor_session", title, "fail", `执行服务（${darwin ? LAUNCHD_LABEL : SERVICE_NAME}）没有在运行，Console 收不到会话。`,
+      darwin ? `sudo launchctl kickstart -k system/${LAUNCHD_LABEL}；若提示找不到服务，重新运行 ${installer("darwin")}。`
+        : `sudo systemctl start ${SERVICE_NAME}（并用 systemctl status ${SERVICE_NAME} 查看失败原因）；若单元不存在，重新运行 ${installer("linux")}。`);
+  }
+  const socketPath = join(config.linkDir, SOCKET_NAME);
+  const probe = await deps.probeSocket(socketPath);
+  if (probe === "missing") {
+    return item("executor_session", title, "fail", `链接 socket 不存在：${socketPath}，Console 没有在监听执行服务链接。`,
+      "确认 Console 已启动且带有执行服务三项环境变量；Console 日志出现 “executor link disabled” 表示被拒绝（目录或密钥权限不对），修好后重启 Console。");
+  }
+  if (probe === "denied") {
+    return item("executor_session", title, "fail", `没有权限连接 ${socketPath}。`,
+      "当前用户需在链接组（默认 voxloom-link）中；加入后重新登录（组成员关系只在登录时读取），再重启 Console。");
+  }
+  if (probe === "refused" || probe === "timeout") {
+    return item("executor_session", title, "fail", `${socketPath} 存在但没有进程在监听（${probe === "timeout" ? "连接超时" : "连接被拒绝"}）。`,
+      "重启 Console 让它重新创建并监听该 socket；仍失败时查看 Console 日志。");
+  }
+  const service = state === "active" ? "服务状态：运行中" : "服务状态：无法查询";
+  return item("executor_session", title, "warn",
+    `无法从命令行确认会话在线（为避免被误当作执行服务，不做带密钥证明的握手）。已做的只读探测：${service}；链接 socket 可连接（只连接，不发送数据）。`,
+    "在 Console 打开「我的账号」，个人任务能力不显示 personal_executor_unavailable 即表示会话已在线；若显示，重启执行服务后再看。");
+}
+
+// ------------------------------------------------------------------ boundary report
+
+function boundaryText(reason: BoundaryReason, platform: string, agentUser: string): { detail: string; fix: string } {
+  const rerun = "以管理员身份重新运行 scripts/verify-agent-boundary.sh 生成新的边界报告（需在重新登录、执行服务在线之后）。";
+  const unit = platform === "darwin" ? "plist" : "systemd 单元";
+  switch (reason) {
+    case "report_missing": return { detail: "还没有边界报告（没有边界报告就不会开放个人任务）。", fix: rerun };
+    case "report_unsafe": return { detail: "边界报告文件不安全：必须是当前用户拥有、权限不超过 0600 的普通文件。", fix: `${rerun} 若文件是别人写入的，请删除后重新生成。` };
+    case "report_invalid": return { detail: "边界报告格式无效，或缺少本平台必需的探测项。", fix: rerun };
+    case "report_not_ok": return { detail: "边界报告里有探测项未通过：执行账号仍能访问不该访问的东西。", fix: `${rerun} 先按脚本输出的失败项收紧权限（常见：chmod 0700 ~）。` };
+    case "report_stale": return { detail: "边界报告已过期。", fix: rerun };
+    case "code_mismatch": return { detail: "边界报告对应的代码副本与现在安装的不一致（代码被更新过）。", fix: rerun };
+    case "code_unreadable": return { detail: "无法读取代码副本的哈希记录（voxloom.sha256）。", fix: `先修复「执行服务代码副本」一项，再${rerun}` };
+    case "platform_mismatch": return { detail: "边界报告来自另一个平台。", fix: rerun };
+    case "unit_unreadable": return { detail: `无法读取已安装的 ${unit}，或报告中没有记录它。`, fix: `先修复「${unit}」一项，再${rerun}` };
+    case "unit_mismatch": return { detail: `边界报告对应的 ${unit} 与现在安装的不一致（${unit}被改过）。`, fix: rerun };
+    case "agent_unknown": return { detail: `无法确定执行账号 ${agentUser} 的 uid（账号不存在？）。`, fix: `运行执行服务安装脚本创建账号 ${agentUser}；账号名不同时设置 VOXLOOM_EXECUTOR_AGENT_USER。` };
+    case "agent_uid_mismatch": return { detail: `边界报告的 uid 不是执行账号 ${agentUser}（或与当前用户相同）。`, fix: `务必以执行账号运行：${rerun}` };
+    case "ok": return { detail: "", fix: "" };
+  }
+}
+
+function checkBoundary(root: string, deps: TrialDeps): TrialItem {
+  const title = "隔离边界报告";
+  const env = deps.env;
+  const platform = deps.platform;
+  const codeDir = env.VOXLOOM_EXECUTOR_CODE_DIR ?? DEFAULT_EXECUTOR_CODE_DIR;
+  const envDays = Number(env.VOXLOOM_EXECUTOR_BOUNDARY_MAX_AGE_DAYS);
+  const maxAge = Number.isFinite(envDays) && envDays > 0 ? envDays * 86_400_000 : DEFAULT_MAX_REPORT_AGE_MS;
+  const now = deps.now();
+  let reason: BoundaryReason;
+  try {
+    reason = evaluateBoundaryReport({
+      adminRoot: root, codeDir, platform, env, uid: deps.uid, now: () => now,
+      ...(deps.agentUid === undefined ? {} : { agentUid: deps.agentUid }),
+    });
+  } catch { reason = "report_unsafe"; }
+  // Age and expiry come from the report itself, read only when it is a safe, well-formed file.
+  let createdAt: number | null = null;
+  if (reason !== "report_missing" && reason !== "report_unsafe" && reason !== "report_invalid") {
+    try {
+      const parsed = boundaryReportSchema.safeParse(JSON.parse(readFileSync(join(root, "control", BOUNDARY_REPORT_FILE), "utf8")));
+      if (parsed.success) createdAt = Date.parse(parsed.data.createdAt);
+    } catch { /* reason already says why */ }
+  }
+  const timing = createdAt === null || !Number.isFinite(createdAt) ? ""
+    : `报告生成于 ${ageText(Math.max(0, now - createdAt))}（${dateText(createdAt)}），${createdAt + maxAge > now ? "将于" : "已于"} ${dateText(createdAt + maxAge)} ${createdAt + maxAge > now ? "到期" : "过期"}。`;
+  if (reason === "ok") return item("boundary_report", title, "ok", `边界报告有效。${timing}`);
+  const text = boundaryText(reason, platform, env.VOXLOOM_EXECUTOR_AGENT_USER || DEFAULT_AGENT_USER);
+  return item("boundary_report", title, "fail", `${text.detail}${timing ? ` ${timing}` : ""}（原因码 ${reason}）`, text.fix);
+}
+
+// ------------------------------------------------------------------ DWS
+
+function checkDwsBinary(env: TrialDeps["env"]): { item: TrialItem; path: string | null } {
+  const title = "DWS 二进制";
+  const result = verifyDwsBinary({ env });
+  if (result.ok) return { item: item("dws_binary", title, "ok", `${result.path} 已配置，哈希与 VOXLOOM_DWS_SHA256 一致。`), path: result.path };
+  switch (result.reason) {
+    case "dws_binary_unconfigured":
+      return { path: null, item: item("dws_binary", title, "fail", "没有配置 DWS 二进制：需要 VOXLOOM_DWS_BINARY 和 VOXLOOM_DWS_SHA256。",
+        "把 dws 1.0.62 放到只有你可写的目录，设置 VOXLOOM_DWS_BINARY=<绝对路径>，并用 shasum -a 256 <路径> 算出哈希设置 VOXLOOM_DWS_SHA256，然后重启 Console。") };
+    case "dws_binary_invalid":
+      return { path: null, item: item("dws_binary", title, "fail", "DWS 二进制路径无效或不安全（路径必须是绝对路径、非符号链接、可执行、他人不可写，且各级上层目录只归 root 或你所有）。",
+        "改用位于你自己目录下的绝对路径，去掉符号链接，chmod go-w 该文件及上层目录，确认哈希值是 64 位十六进制。") };
+    case "dws_binary_mismatch":
+      return { path: null, item: item("dws_binary", title, "fail", "DWS 二进制的哈希与 VOXLOOM_DWS_SHA256 不一致。",
+        "确认二进制是要用的 1.0.62 版本，重新计算 shasum -a 256 并更新 VOXLOOM_DWS_SHA256（不要信任来源不明的文件），然后重启 Console。") };
+  }
+}
+
+async function checkDwsVersion(path: string | null, deps: TrialDeps): Promise<TrialItem> {
+  const title = "DWS 版本";
+  if (path === null) return item("dws_version", title, "skip", "依赖 DWS 二进制校验，通过后再检查版本。");
+  const fix = `换成 DWS ${EXPECTED_DWS_VERSION}（commit ${EXPECTED_DWS_COMMIT}）并更新 VOXLOOM_DWS_SHA256；本次试用只验证过这一版的输出格式。`;
+  const result = await deps.run(path, ["version"], { env: minimalEnv(), timeoutMs: CHILD_TIMEOUT_MS });
+  if (result.timedOut) return item("dws_version", title, "fail", "运行 dws version 超时。", "手工运行 dws version 看是否卡住（例如在等待网络或钥匙串）。");
+  if (result.missing || result.status !== 0) return item("dws_version", title, "fail", `dws version 运行失败（退出码 ${result.status ?? "无"}）。`, "手工运行 dws version 查看错误；确认二进制与本机架构匹配。");
+  const parsed = parseDwsVersion(result.stdout);
+  if (parsed === null) return item("dws_version", title, "fail", "dws version 的输出无法识别。", fix);
+  if (parsed.version !== EXPECTED_DWS_VERSION) return item("dws_version", title, "fail", `DWS 版本是 ${parsed.version}，需要 ${EXPECTED_DWS_VERSION}。`, fix);
+  if (parsed.commit !== null && parsed.commit !== EXPECTED_DWS_COMMIT) {
+    return item("dws_version", title, "warn", `版本 ${parsed.version} 正确，但 commit ${parsed.commit} 与已验证的 ${EXPECTED_DWS_COMMIT} 不同。`,
+      "可以继续，但这不是验证过的构建；遇到解析异常时请先换回已验证的构建。");
+  }
+  return item("dws_version", title, "ok", `DWS ${parsed.version}${parsed.commit ? `（commit ${parsed.commit}）` : ""}，与已验证版本一致。`);
+}
+
+function checkRunMode(root: string, deps: TrialDeps): TrialItem {
+  const title = "DWS 运行方式";
+  const mode = resolveProviderRunMode(deps.env, deps.platform);
+  const setting = "VOXLOOM_PERSONAL_PROVIDER_SANDBOX";
+  if (typeof mode === "object") {
+    return mode.notReady === "dws_sandbox_unavailable"
+      ? item("dws_run_mode", title, "fail", "要求了沙箱，但当前平台没有可用的沙箱后端（仅 macOS 支持）。", `去掉 ${setting}=required 使用默认的未沙箱方式，或改在 macOS 上运行。`)
+      : item("dws_run_mode", title, "fail", `${setting} 的值无效（只接受 required 或留空）。`, `删除 ${setting} 或设为 required，然后重启 Console。`);
+  }
+  if (mode === "sandboxed" && deps.platform === process.platform && !getPersonalIsolationCapabilities(deps.platform).backendAvailable) {
+    return item("dws_run_mode", title, "fail", "要求了沙箱，但本机沙箱后端不可用。", `修复沙箱后端，或去掉 ${setting}=required 使用未沙箱方式。`);
+  }
+  try { createPersonalCredentialDirs(root).assertRootValid(); }
+  catch { return item("dws_run_mode", title, "fail", "个人凭据目录的根不安全（数据目录必须存在、归你所有且不可被他人写）。", "确认数据目录归当前用户、权限为 0700 且路径不含符号链接，然后先启动一次 Console。"); }
+  return mode === "sandboxed"
+    ? item("dws_run_mode", title, "ok", "沙箱（macOS Seatbelt）。")
+    : item("dws_run_mode", title, "ok", "未沙箱（默认）：DWS 以你的用户权限运行，只适合单用户试用。");
+}
+
+// ------------------------------------------------------------------ model, account, gate
+
+function checkModel(root: string): TrialItem {
+  const title = "共享模型";
+  const fix = "用 voxloom provisions add-provider 添加提供方并 voxloom provisions share --provider ID 共享至少一个模型，然后重启 Console。";
+  try {
+    const config = buildExecutorModelConfig(root);
+    const models = Object.keys(config.runtimeModels.catalog).length;
+    const providers = Object.keys(config.runtimeModels.providers).length;
+    if (models === 0) return item("model_provisions", title, "fail", "平台还没有下发任何可共享的模型，执行服务将没有可用模型。", fix);
+    return item("model_provisions", title, "ok", `已下发 ${models} 个共享模型（${providers} 个提供方），执行服务可得到 model.config（不含密钥与上游地址）。`);
+  } catch (error) {
+    const tooLarge = error instanceof Error && error.message === "model_config_too_large";
+    return item("model_provisions", title, "fail", tooLarge ? "共享模型配置过大，放不进一条链接消息。" : "无法读取模型下发配置（provisions.json 缺失、损坏或不合法）。",
+      tooLarge ? "减少共享的模型数量。" : fix);
+  }
+}
+
+function checkAccount(root: string, deps: TrialDeps): TrialItem {
+  const title = "DWS 账号连接";
+  const start = "先启动一次 Console（它会创建/迁移个人任务控制库），再重新运行本检查。";
+  let result: ConnectedAccounts;
+  try { result = deps.connectedAccounts(root); } catch { result = { kind: "unavailable" }; }
+  switch (result.kind) {
+    case "count":
+      return result.count > 0 ? item("dws_account", title, "ok", `${result.count} 位用户已连接 DWS。`)
+        : item("dws_account", title, "warn", "还没有用户连接 DWS。", "通过预检后，在 Console 的「我的账号」连接 DWS（设备码登录并核对身份）。");
+    case "needs_migration": return item("dws_account", title, "warn", "个人任务控制库需要迁移，只读检查不会改动它，无法统计已连接账号。", start);
+    case "no_store": return item("dws_account", title, "warn", "个人任务控制库还不存在，尚无任何连接。", start);
+    case "unavailable": return item("dws_account", title, "warn", "暂时无法只读打开控制库（可能正忙或版本不受支持），无法统计已连接账号。", "稍后重试；持续失败时查看 Console 日志。");
+  }
+}
+
+function checkGate(items: TrialItem[]): TrialItem {
+  const title = "个人任务闸门";
+  const status = (id: string) => items.find((i) => i.id === id)?.status;
+  const failed = (...ids: string[]) => ids.some((id) => status(id) === "fail");
+  const reasons: string[] = [];
+  if (failed("executor_console_config", "executor_session")) reasons.push("执行服务不可用（未配置或没有可用的链接）");
+  if (failed("boundary_report")) reasons.push("隔离边界报告无效，未通过边界验证");
+  if (failed("dws_binary", "dws_version", "dws_run_mode")) reasons.push("DWS 未就绪");
+  if (failed("model_provisions")) reasons.push("没有可用的共享模型");
+  if (reasons.length > 0) {
+    return item("personal_gate", title, "fail", `按当前状态，创建个人任务会返回 unavailable：${reasons.join("；")}。`, "先按上面标记的项目逐项修复，再重新运行 voxloom trial check。");
+  }
+  if (status("executor_session") === "warn") {
+    return item("personal_gate", title, "warn", "按以上检查，闸门应当开放；但无法从命令行确认执行服务会话在线，若 Console 仍报 unavailable，请检查会话。",
+      "见「执行服务会话在线」一项的修复提示。");
+  }
+  return item("personal_gate", title, "ok", "闸门应当开放：执行服务在线、边界报告有效、DWS 与模型就绪。");
+}
+
+// ------------------------------------------------------------------ entry points
+
+export async function runTrialCheck(root: string, overrides: Partial<TrialDeps> = {}): Promise<TrialReport> {
+  const deps: TrialDeps = { ...systemDeps(), ...overrides };
+  let config: ResolvedExecutorConfig | null = null;
+  try { config = resolveExecutorConfig(undefined, deps.env); } catch { config = null; }
+  const items: TrialItem[] = [];
+  items.push(checkCode(deps.env));
+  items.push(checkUnit(deps.platform, deps.env));
+  items.push(config === null
+    ? item("executor_console_config", "Console 执行服务配置", "fail", "Console 的执行服务配置没有解析出来：链接目录、链接组或密钥文件有缺失（或链接组名查不到）。", CONFIG_FIX)
+    : item("executor_console_config", "Console 执行服务配置", "ok", `链接目录 ${config.linkDir}，链接组 gid ${config.linkGroupGid}，密钥文件 ${config.secretFile}。`));
+  items.push(checkLinkDir(config, deps.uid));
+  items.push(checkSecret(config, deps.uid));
+  items.push(await checkSession(config, deps));
+  items.push(checkBoundary(root, deps));
+  const binary = checkDwsBinary(deps.env);
+  items.push(binary.item);
+  items.push(await checkDwsVersion(binary.path, deps));
+  items.push(checkRunMode(root, deps));
+  items.push(checkModel(root));
+  items.push(checkAccount(root, deps));
+  items.push(checkGate(items));
+  return { items, ready: items.every((i) => i.status !== "fail") };
+}
+
+const ICON: Record<TrialStatus, string> = { ok: "✅", fail: "❌", warn: "⚠️", skip: "➖" };
+
+export function renderTrialReport(report: TrialReport): string {
+  const lines = ["VoxLoom 单用户试用预检（只读，不会改动任何内容）", ""];
+  for (const entry of report.items) {
+    lines.push(`${ICON[entry.status]} ${entry.title}：${entry.detail}`);
+    if (entry.fix !== "" && entry.status !== "ok") lines.push(`    修复：${entry.fix}`);
+  }
+  const failures = report.items.filter((i) => i.status === "fail").length;
+  lines.push("", report.ready ? "可以开始单用户试用" : `还不能试用：${failures} 项未通过`);
+  return lines.join("\n");
+}

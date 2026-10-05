@@ -1,0 +1,504 @@
+// T3: read-only single-user trial preflight (`voxloom trial check`).
+import { afterEach, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
+import { writeProvisionsRoot } from "../src/config/provisions.ts";
+import { requiredProbeIds } from "../src/executor/boundary-check.ts";
+import { runCli } from "../src/cli.ts";
+import {
+  parseDwsVersion, probeLinkSocket, renderTrialReport, runTrialCheck, type TrialDeps, type TrialItem, type TrialReport, type TrialRunOptions, type TrialRunResult,
+} from "../src/trial/check.ts";
+
+const cleanups: Array<() => void> = [];
+afterEach(() => { while (cleanups.length) cleanups.pop()!(); });
+const sha = (data: string | Buffer) => createHash("sha256").update(data).digest("hex");
+const FIXTURE_VERSION = readFileSync(join(import.meta.dir, "fixtures/dws-1.0.62/00-version.txt"), "utf8");
+const SECRET = "SUPERSECRET-trial-value-0123456789";
+const AGENT_UID = 54321;
+const UID = process.getuid!();
+const GID = process.getgid!();
+
+function tmp(prefix: string): string {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+  chmodSync(dir, 0o700);
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+interface Rig {
+  root: string; codeDir: string; unit: string; linkDir: string; secretFile: string; dws: string;
+  env: Record<string, string>; calls: Array<{ command: string; args: readonly string[]; env: Record<string, string> }>;
+  deps: Partial<TrialDeps>;
+}
+function reportJson(rig: { codeDir: string; unit: string }, over: Record<string, unknown> = {}) {
+  return {
+    schemaVersion: 1, ok: true, platform: "linux", uid: AGENT_UID, gid: AGENT_UID,
+    executorBinarySha256: sha(readFileSync(join(rig.codeDir, "voxloom"))), unitDigest: sha(readFileSync(rig.unit)),
+    createdAt: new Date(Date.now() - 3 * 86_400_000).toISOString(),
+    probes: requiredProbeIds("linux").map((id) => ({ id, expect: "deny", outcome: "denied", passed: true })).map((p) =>
+      ["own_root_file_cycle", "own_root_exec", "link_connect"].includes(p.id) ? { ...p, expect: "allow", outcome: "allowed" } : p),
+    ...over,
+  };
+}
+/** A fully healthy Linux installation; every test breaks one thing. */
+function rig(): Rig {
+  const root = tmp("trial-root-");
+  const area = tmp("trial-area-");
+  const codeDir = join(area, "code"); mkdirSync(codeDir, { mode: 0o755 });
+  writeFileSync(join(codeDir, "voxloom"), "executor-binary-bytes", { mode: 0o755 });
+  writeFileSync(join(codeDir, "voxloom.sha256"), `${sha("executor-binary-bytes")}  voxloom\n`, { mode: 0o644 });
+  const unit = join(area, "voxloom-agent-executor.service");
+  writeFileSync(unit, "[Service]\nUser=voxloom-agent\n");
+  const linkDir = join(area, "link"); mkdirSync(linkDir, { mode: 0o750 }); chmodSync(linkDir, 0o750);
+  mkdirSync(join(root, "control"), { mode: 0o700 });
+  const secretFile = join(root, "control", "executor-link-secret");
+  writeFileSync(secretFile, SECRET, { mode: 0o600 });
+  const dws = join(area, "dws"); writeFileSync(dws, "#!/bin/sh\necho dws\n", { mode: 0o755 });
+  writeFileSync(join(root, "control", "executor-boundary-report.json"), JSON.stringify(reportJson({ codeDir, unit })), { mode: 0o600 });
+  writeProvisionsRoot(root, { schemaVersion: 1, revision: 1, channels: [], providers: [
+    { providerId: "alpha", label: "Alpha", baseUrl: "https://upstream.example.com/v1", apiKey: SECRET, apiFormat: "openai", models: ["m-1"], sharedModels: ["m-1"] },
+  ] });
+  const env: Record<string, string> = {
+    VOXLOOM_EXECUTOR_CODE_DIR: codeDir, VOXLOOM_EXECUTOR_UNIT_PATH: unit, VOXLOOM_EXECUTOR_LINK_DIR: linkDir,
+    VOXLOOM_EXECUTOR_LINK_GROUP_GID: String(GID), VOXLOOM_EXECUTOR_SECRET_FILE: secretFile,
+    VOXLOOM_DWS_BINARY: dws, VOXLOOM_DWS_SHA256: sha("#!/bin/sh\necho dws\n"),
+    SOME_API_TOKEN: SECRET,
+  };
+  const calls: Rig["calls"] = [];
+  const run = async (command: string, args: readonly string[], opts: { env: Record<string, string> }): Promise<TrialRunResult> => {
+    calls.push({ command, args, env: opts.env });
+    if (command === dws) return { status: 0, stdout: FIXTURE_VERSION, timedOut: false };
+    if (command === "systemctl") return { status: 0, stdout: "active\n", timedOut: false };
+    if (command === "launchctl") return { status: 0, stdout: "state = running\n", timedOut: false };
+    return { status: 127, stdout: "", timedOut: false, missing: true };
+  };
+  const deps: Partial<TrialDeps> = {
+    env, platform: "linux", uid: UID, agentUid: AGENT_UID, run, probeSocket: async () => "connected",
+    connectedAccounts: () => ({ kind: "count", count: 1 }),
+  };
+  return { root, codeDir, unit, linkDir, secretFile, dws, env, calls, deps };
+}
+const item = (report: TrialReport, id: string): TrialItem => {
+  const found = report.items.find((i) => i.id === id);
+  if (!found) throw new Error(`no item ${id}: ${report.items.map((i) => i.id).join(",")}`);
+  return found;
+};
+const IDS = ["executor_code", "executor_unit", "executor_console_config", "executor_link_dir", "executor_secret", "executor_session",
+  "boundary_report", "dws_binary", "dws_version", "dws_run_mode", "model_provisions", "dws_account", "personal_gate"];
+
+describe("healthy installation", () => {
+  test("every required item passes; the session is the one honest warning; ready", async () => {
+    const r = rig();
+    const report = await runTrialCheck(r.root, r.deps);
+    expect(report.items.map((i) => i.id)).toEqual(IDS);
+    for (const i of report.items) expect(["ok", "warn"]).toContain(i.status);
+    expect(report.items.filter((i) => i.status === "warn").map((i) => i.id)).toEqual(["executor_session", "personal_gate"]);
+    expect(report.ready).toBe(true);
+    const text = renderTrialReport(report);
+    expect(text).toContain("可以开始单用户试用");
+    expect(text).toContain("✅");
+    expect(text).toContain("⚠️");
+    expect(item(report, "personal_gate").detail).toContain("会话");
+  });
+  test("every item has title, Chinese detail and a fix string", async () => {
+    const report = await runTrialCheck(rig().root, rig().deps);
+    for (const i of report.items) { expect(i.title.length).toBeGreaterThan(0); expect(i.detail.length).toBeGreaterThan(0); expect(typeof i.fix).toBe("string"); }
+  });
+});
+
+describe("executor installation", () => {
+  test("code copy: missing, unreadable sha record, and sha mismatch fail with fixes; match passes", async () => {
+    const r = rig();
+    expect(item(await runTrialCheck(r.root, r.deps), "executor_code").status).toBe("ok");
+    writeFileSync(join(r.codeDir, "voxloom"), "tampered");
+    const mismatch = item(await runTrialCheck(r.root, r.deps), "executor_code");
+    expect(mismatch.status).toBe("fail");
+    expect(mismatch.detail).toContain("不一致");
+    expect(mismatch.fix).toContain("install.sh");
+    rmSync(join(r.codeDir, "voxloom.sha256"));
+    expect(item(await runTrialCheck(r.root, r.deps), "executor_code").status).toBe("fail");
+    rmSync(join(r.codeDir, "voxloom"));
+    const gone = item(await runTrialCheck(r.root, r.deps), "executor_code");
+    expect(gone.status).toBe("fail");
+    expect(gone.detail).toContain(r.codeDir);
+  });
+  test("unit: present passes, absent fails; macOS selects the plist and LaunchDaemons path, Linux the unit", async () => {
+    const r = rig();
+    expect(item(await runTrialCheck(r.root, r.deps), "executor_unit").status).toBe("ok");
+    rmSync(r.unit);
+    const missing = item(await runTrialCheck(r.root, r.deps), "executor_unit");
+    expect(missing.status).toBe("fail");
+    expect(missing.fix).toContain("linux/install.sh");
+    const noOverride = { ...r.env }; delete noOverride.VOXLOOM_EXECUTOR_UNIT_PATH;
+    const linux = item(await runTrialCheck(r.root, { ...r.deps, env: noOverride }), "executor_unit");
+    expect(linux.detail).toContain("/etc/systemd/system/voxloom-agent-executor.service");
+    const mac = item(await runTrialCheck(r.root, { ...r.deps, env: noOverride, platform: "darwin" }), "executor_unit");
+    expect(mac.detail).toContain("/Library/LaunchDaemons/com.voxloom.agent-executor.plist");
+    expect(mac.fix).toContain("macos/install.sh");
+    const plist = join(tmp("trial-plist-"), "x.plist"); writeFileSync(plist, "<plist/>");
+    const macOverride = item(await runTrialCheck(r.root, { ...r.deps, env: { ...noOverride, VOXLOOM_EXECUTOR_PLIST_PATH: plist }, platform: "darwin" }), "executor_unit");
+    expect(macOverride.status).toBe("ok");
+  });
+  test("console config: unresolved fails and dependants are skipped; partial env fails", async () => {
+    const r = rig();
+    const env = { ...r.env }; delete env.VOXLOOM_EXECUTOR_LINK_DIR;
+    const report = await runTrialCheck(r.root, { ...r.deps, env });
+    const config = item(report, "executor_console_config");
+    expect(config.status).toBe("fail");
+    expect(config.fix).toContain("VOXLOOM_EXECUTOR_LINK_DIR");
+    for (const id of ["executor_link_dir", "executor_secret", "executor_session"]) expect(item(report, id).status).toBe("skip");
+    expect(report.ready).toBe(false);
+  });
+  test("link dir: owner, group and mode 0750 are all required", async () => {
+    const r = rig();
+    expect(item(await runTrialCheck(r.root, r.deps), "executor_link_dir").status).toBe("ok");
+    chmodSync(r.linkDir, 0o755);
+    const wide = item(await runTrialCheck(r.root, r.deps), "executor_link_dir");
+    expect(wide.status).toBe("fail");
+    expect(wide.detail).toContain("0755");
+    expect(wide.fix).toContain("0750");
+    chmodSync(r.linkDir, 0o750);
+    const wrongGroup = item(await runTrialCheck(r.root, { ...r.deps, env: { ...r.env, VOXLOOM_EXECUTOR_LINK_GROUP_GID: String(GID + 4242) } }), "executor_link_dir");
+    expect(wrongGroup.status).toBe("fail");
+    expect(wrongGroup.detail).toContain("组");
+    const wrongOwner = item(await runTrialCheck(r.root, { ...r.deps, uid: UID + 1 }), "executor_link_dir");
+    expect(wrongOwner.status).toBe("fail");
+    expect(wrongOwner.detail).toContain("属主");
+    rmSync(r.linkDir, { recursive: true });
+    const missing = item(await runTrialCheck(r.root, r.deps), "executor_link_dir");
+    expect(missing.status).toBe("fail");
+    expect(missing.fix.length).toBeGreaterThan(0);
+  });
+  test("admin secret: owner and mode <= 0600; missing, loose or foreign fail; contents are never read into output", async () => {
+    const r = rig();
+    expect(item(await runTrialCheck(r.root, r.deps), "executor_secret").status).toBe("ok");
+    chmodSync(r.secretFile, 0o640);
+    const loose = item(await runTrialCheck(r.root, r.deps), "executor_secret");
+    expect(loose.status).toBe("fail");
+    expect(loose.fix).toContain("chmod 600");
+    chmodSync(r.secretFile, 0o400);
+    expect(item(await runTrialCheck(r.root, r.deps), "executor_secret").status).toBe("ok");
+    expect(item(await runTrialCheck(r.root, { ...r.deps, uid: UID + 1 }), "executor_secret").status).toBe("fail");
+    rmSync(r.secretFile);
+    expect(item(await runTrialCheck(r.root, r.deps), "executor_secret").status).toBe("fail");
+  });
+});
+
+describe("executor session", () => {
+  test("never performs a handshake; uses the OS service state and a connect-only socket probe", async () => {
+    const r = rig();
+    const probed: string[] = [];
+    const report = await runTrialCheck(r.root, { ...r.deps, probeSocket: async (path) => { probed.push(path); return "connected"; } });
+    const session = item(report, "executor_session");
+    expect(session.status).toBe("warn");
+    expect(session.detail).toContain("无法从命令行确认会话在线");
+    expect(probed).toEqual([join(r.linkDir, "executor.sock")]);
+    expect(r.calls.find((c) => c.command === "systemctl")?.args).toEqual(["is-active", "voxloom-agent-executor"]);
+  });
+  test("macOS queries launchctl print system/<label>", async () => {
+    const r = rig();
+    await runTrialCheck(r.root, { ...r.deps, platform: "darwin" });
+    expect(r.calls.find((c) => c.command === "launchctl")?.args).toEqual(["print", "system/com.voxloom.agent-executor"]);
+  });
+  test("service inactive or absent fails with a start hint; unknown state tolerated", async () => {
+    const r = rig();
+    const inactive = item(await runTrialCheck(r.root, { ...r.deps, run: async (c, a, o) => c === "systemctl" ? { status: 3, stdout: "inactive\n", timedOut: false } : r.deps.run!(c, a, o) }), "executor_session");
+    expect(inactive.status).toBe("fail");
+    expect(inactive.fix).toContain("systemctl");
+    const absent = item(await runTrialCheck(r.root, { ...r.deps, run: async (c, a, o) => c === "systemctl" ? { status: null, stdout: "", timedOut: false, missing: true } : r.deps.run!(c, a, o) }), "executor_session");
+    expect(absent.status).toBe("warn");
+    const macGone = item(await runTrialCheck(r.root, { ...r.deps, platform: "darwin", run: async () => ({ status: 113, stdout: "Could not find service", timedOut: false }) }), "executor_session");
+    expect(macGone.status).toBe("fail");
+    expect(macGone.fix).toContain("launchctl");
+  });
+  test("socket missing, permission denied and refused fail with specific fixes", async () => {
+    const r = rig();
+    for (const [result, needle] of [["missing", "Console"], ["denied", "voxloom-link"], ["refused", "监听"], ["timeout", "监听"]] as const) {
+      const session = item(await runTrialCheck(r.root, { ...r.deps, probeSocket: async () => result }), "executor_session");
+      expect(session.status).toBe("fail");
+      expect(session.fix).toContain(needle);
+    }
+  });
+  test("probeLinkSocket: connect to a real listener, report missing and non-socket paths", async () => {
+    const dir = tmp("trial-sock-");
+    const path = join(dir, "s.sock");
+    expect(await probeLinkSocket(path)).toBe("missing");
+    writeFileSync(join(dir, "plain"), "x");
+    expect(await probeLinkSocket(join(dir, "plain"))).toBe("refused");
+    let connections = 0; let received = 0;
+    const listener = Bun.listen({ unix: path, socket: { open() { connections++; }, data() { received++; }, close() {}, error() {} } });
+    try {
+      expect(await probeLinkSocket(path)).toBe("connected");
+      await Bun.sleep(30);
+      expect(connections).toBe(1);
+      expect(received).toBe(0); // connect-only: nothing is ever written to the link
+    } finally { listener.stop(true); }
+  });
+});
+
+describe("boundary report", () => {
+  test("ok shows its age and expiry; the stale/missing/mismatch codes each map to a Chinese reason and fix", async () => {
+    const r = rig();
+    const ok = item(await runTrialCheck(r.root, r.deps), "boundary_report");
+    expect(ok.status).toBe("ok");
+    expect(ok.detail).toContain("3 天前");
+    expect(ok.detail).toContain("到期");
+    const reportPath = join(r.root, "control", "executor-boundary-report.json");
+    writeFileSync(reportPath, JSON.stringify(reportJson(r, { createdAt: new Date(Date.now() - 40 * 86_400_000).toISOString() })));
+    const stale = item(await runTrialCheck(r.root, r.deps), "boundary_report");
+    expect(stale.status).toBe("fail");
+    expect(stale.detail).toContain("过期");
+    expect(stale.fix).toContain("verify-agent-boundary.sh");
+    writeFileSync(reportPath, JSON.stringify(reportJson(r, { executorBinarySha256: "a".repeat(64) })));
+    expect(item(await runTrialCheck(r.root, r.deps), "boundary_report").detail).toContain("代码副本");
+    writeFileSync(reportPath, JSON.stringify(reportJson(r, { unitDigest: "b".repeat(64) })));
+    expect(item(await runTrialCheck(r.root, r.deps), "boundary_report").detail).toContain("单元");
+    writeFileSync(reportPath, "{not json");
+    expect(item(await runTrialCheck(r.root, r.deps), "boundary_report").status).toBe("fail");
+    writeFileSync(reportPath, JSON.stringify(reportJson(r, { ok: false })));
+    expect(item(await runTrialCheck(r.root, r.deps), "boundary_report").detail).toContain("未通过");
+    writeFileSync(reportPath, JSON.stringify(reportJson(r)));
+    expect(item(await runTrialCheck(r.root, { ...r.deps, agentUid: null }), "boundary_report").detail).toContain("voxloom-agent");
+    expect(item(await runTrialCheck(r.root, { ...r.deps, agentUid: UID }), "boundary_report").status).toBe("fail");
+    expect(item(await runTrialCheck(r.root, { ...r.deps, platform: "darwin" }), "boundary_report").status).toBe("fail");
+    rmSync(reportPath);
+    const missing = item(await runTrialCheck(r.root, r.deps), "boundary_report");
+    expect(missing.status).toBe("fail");
+    expect(missing.detail).toContain("没有边界报告");
+    expect(missing.fix).toContain("verify-agent-boundary.sh");
+  });
+});
+
+describe("DWS", () => {
+  test("binary: unconfigured, invalid and mismatch map to Chinese reasons with fixes; version/mode skip when unconfigured", async () => {
+    const r = rig();
+    const none = { ...r.env }; delete none.VOXLOOM_DWS_BINARY; delete none.VOXLOOM_DWS_SHA256;
+    const report = await runTrialCheck(r.root, { ...r.deps, env: none });
+    const binary = item(report, "dws_binary");
+    expect(binary.status).toBe("fail");
+    expect(binary.fix).toContain("VOXLOOM_DWS_BINARY");
+    expect(item(report, "dws_version").status).toBe("skip");
+    expect(r.calls.some((c) => c.command === r.dws)).toBe(false);
+    const mismatch = item(await runTrialCheck(r.root, { ...r.deps, env: { ...r.env, VOXLOOM_DWS_SHA256: "c".repeat(64) } }), "dws_binary");
+    expect(mismatch.status).toBe("fail");
+    expect(mismatch.detail).toContain("哈希");
+    const invalid = item(await runTrialCheck(r.root, { ...r.deps, env: { ...r.env, VOXLOOM_DWS_BINARY: "relative/dws" } }), "dws_binary");
+    expect(invalid.status).toBe("fail");
+    expect(invalid.fix).toContain("绝对路径");
+    expect(item(await runTrialCheck(r.root, r.deps), "dws_binary").status).toBe("ok");
+  });
+  test("parseDwsVersion reads the real 1.0.62 capture, with or without the v prefix", () => {
+    expect(parseDwsVersion(FIXTURE_VERSION)).toEqual({ version: "1.0.62", commit: "70323e14" });
+    expect(parseDwsVersion("Version:        1.0.62\nCommit:         70323e14\n")).toEqual({ version: "1.0.62", commit: "70323e14" });
+    expect(parseDwsVersion("Version: v1.0.63\n")).toEqual({ version: "1.0.63", commit: null });
+    expect(parseDwsVersion("garbage")).toBeNull();
+  });
+  test("version: real capture passes; other version fails; commit mismatch only warns; timeout and crash fail", async () => {
+    const r = rig();
+    const ok = item(await runTrialCheck(r.root, r.deps), "dws_version");
+    expect(ok.status).toBe("ok");
+    expect(ok.detail).toContain("1.0.62");
+    const withRun = (out: Partial<TrialRunResult>) => ({ ...r.deps, run: async (c: string, a: readonly string[], o: TrialRunOptions) =>
+      c === r.dws ? { status: 0, stdout: "", timedOut: false, ...out } as TrialRunResult : r.deps.run!(c, a, o) });
+    const other = item(await runTrialCheck(r.root, withRun({ stdout: "Version:        v1.0.70\nCommit:         70323e14\n" })), "dws_version");
+    expect(other.status).toBe("fail");
+    expect(other.detail).toContain("1.0.70");
+    expect(other.fix).toContain("1.0.62");
+    const commit = item(await runTrialCheck(r.root, withRun({ stdout: "Version:        v1.0.62\nCommit:         deadbeef\n" })), "dws_version");
+    expect(commit.status).toBe("warn");
+    expect(commit.detail).toContain("deadbeef");
+    expect(commit.detail).toContain("70323e14");
+    expect(item(await runTrialCheck(r.root, withRun({ timedOut: true, status: null })), "dws_version").status).toBe("fail");
+    expect(item(await runTrialCheck(r.root, withRun({ status: 1 })), "dws_version").status).toBe("fail");
+    expect(item(await runTrialCheck(r.root, withRun({ stdout: "hello" })), "dws_version").status).toBe("fail");
+    const warnOnly = await runTrialCheck(r.root, withRun({ stdout: "Version:        v1.0.62\nCommit:         deadbeef\n" }));
+    expect(warnOnly.ready).toBe(true);
+  });
+  test("the dws child gets argv [version], a replaced minimal env and a short timeout", async () => {
+    const r = rig();
+    const seen: Array<{ command: string; args: readonly string[]; env: Record<string, string>; timeoutMs?: number }> = [];
+    await runTrialCheck(r.root, { ...r.deps, run: async (command, args, opts) => { seen.push({ command, args, env: opts.env, timeoutMs: opts.timeoutMs }); return r.deps.run!(command, args, opts); } });
+    const call = seen.find((c) => c.command === r.dws)!;
+    expect(call.args).toEqual(["version"]);
+    expect(Object.keys(call.env).sort()).toEqual(["HOME", "LANG", "PATH"]);
+    expect(JSON.stringify(call.env)).not.toContain(SECRET);
+    expect(call.timeoutMs).toBeLessThanOrEqual(10_000);
+    // The only other commands are the service-state query.
+    expect(seen.map((c) => c.command).filter((c) => c !== r.dws)).toEqual(["systemctl"]);
+  });
+  test("run mode: unsandboxed default, sandboxed on macOS, not ready elsewhere or for an invalid value", async () => {
+    const r = rig();
+    const mode = async (over: Partial<TrialDeps>, extra: Record<string, string> = {}) =>
+      item(await runTrialCheck(r.root, { ...r.deps, ...over, env: { ...r.env, ...extra, ...(over.env ?? {}) } }), "dws_run_mode");
+    const plain = await mode({});
+    expect(plain.status).toBe("ok");
+    expect(plain.detail).toContain("未沙箱");
+    const mac = await mode({ platform: "darwin" }, { VOXLOOM_PERSONAL_PROVIDER_SANDBOX: "required" });
+    expect(mac.status).toBe("ok");
+    expect(mac.detail).toContain("沙箱");
+    expect(mac.detail).not.toContain("未沙箱");
+    const linux = await mode({}, { VOXLOOM_PERSONAL_PROVIDER_SANDBOX: "required" });
+    expect(linux.status).toBe("fail");
+    expect(linux.fix).toContain("VOXLOOM_PERSONAL_PROVIDER_SANDBOX");
+    const bad = await mode({}, { VOXLOOM_PERSONAL_PROVIDER_SANDBOX: "yes" });
+    expect(bad.status).toBe("fail");
+    expect(bad.detail).toContain("无效");
+  });
+});
+
+describe("model", () => {
+  test("a shared model gives an ok item with counts only; none or a broken provisions file fails", async () => {
+    const r = rig();
+    const ok = item(await runTrialCheck(r.root, r.deps), "model_provisions");
+    expect(ok.status).toBe("ok");
+    expect(ok.detail).toContain("1 个");
+    const empty = tmp("trial-empty-model-");
+    expect(item(await runTrialCheck(empty, r.deps), "model_provisions").status).toBe("fail");
+    expect(item(await runTrialCheck(empty, r.deps), "model_provisions").fix).toContain("provisions");
+    writeFileSync(join(r.root, "provisions.json"), "{broken");
+    const broken = item(await runTrialCheck(r.root, r.deps), "model_provisions");
+    expect(broken.status).toBe("fail");
+    expect(JSON.stringify(broken)).not.toContain("{broken");
+  });
+});
+
+describe("personal gate and account", () => {
+  test("gate lists every blocking reason when the executor, boundary and DWS are all broken", async () => {
+    const r = rig();
+    rmSync(join(r.root, "control", "executor-boundary-report.json"));
+    const report = await runTrialCheck(r.root, { ...r.deps, probeSocket: async () => "missing", env: { ...r.env, VOXLOOM_DWS_SHA256: "d".repeat(64) } });
+    const gate = item(report, "personal_gate");
+    expect(gate.status).toBe("fail");
+    expect(gate.detail).toContain("unavailable");
+    expect(gate.detail).toContain("执行服务");
+    expect(gate.detail).toContain("边界");
+    expect(gate.detail).toContain("DWS");
+  });
+  test("account: connected count ok, none warns, store needing migration says to start the Console once", async () => {
+    const r = rig();
+    const acct = async (connectedAccounts: TrialDeps["connectedAccounts"]) => item(await runTrialCheck(r.root, { ...r.deps, connectedAccounts }), "dws_account");
+    expect((await acct(() => ({ kind: "count", count: 2 }))).status).toBe("ok");
+    const none = await acct(() => ({ kind: "count", count: 0 }));
+    expect(none.status).toBe("warn");
+    expect(none.fix).toContain("我的账号");
+    const migrate = await acct(() => ({ kind: "needs_migration" }));
+    expect(migrate.status).toBe("warn");
+    expect(migrate.fix).toContain("先启动一次 Console");
+    expect((await acct(() => ({ kind: "no_store" }))).fix).toContain("先启动一次 Console");
+    expect((await acct(() => ({ kind: "unavailable" }))).status).toBe("warn");
+  });
+  test("the real read-only store: counts connected DWS accounts, no_store when absent, needs_migration for an older schema", async () => {
+    const r = rig();
+    const real = { ...r.deps }; delete real.connectedAccounts;
+    expect(item(await runTrialCheck(r.root, real), "dws_account").fix).toContain("先启动一次 Console");
+    const store = PersonalControlStore.open(r.root, { isUserEnabled: () => true }); store.close();
+    const db = new Database(join(r.root, "control", "personal-tools.sqlite"));
+    db.exec("INSERT INTO personal_accounts (user_id, provider, state) VALUES ('11111111-1111-4111-8111-111111111111','dws','connected')");
+    db.exec("INSERT INTO personal_accounts (user_id, provider, state) VALUES ('22222222-2222-4222-8222-222222222222','dws','not_connected')");
+    db.close();
+    const connected = item(await runTrialCheck(r.root, real), "dws_account");
+    expect(connected.status).toBe("ok");
+    expect(connected.detail).toContain("1 位");
+    const old = new Database(join(r.root, "control", "personal-tools.sqlite")); old.exec("PRAGMA user_version=6"); old.close();
+    const stale = item(await runTrialCheck(r.root, real), "dws_account");
+    expect(stale.status).toBe("warn");
+    expect(stale.fix).toContain("先启动一次 Console");
+  });
+});
+
+function treeHash(root: string): string {
+  const hash = createHash("sha256");
+  const walk = (dir: string) => {
+    for (const name of readdirSync(dir).sort()) {
+      const path = join(dir, name);
+      const st = statSync(path);
+      hash.update(`${path}|${st.mode}|${st.size}|${st.mtimeMs}|${st.isDirectory() ? "d" : "f"}\n`);
+      if (st.isDirectory()) walk(path); else hash.update(readFileSync(path));
+    }
+  };
+  walk(root);
+  return hash.digest("hex");
+}
+
+describe("strictly read-only", () => {
+  test("a real data dir with a real store is byte-identical (including mtimes and file list) before and after, and no secret is printed", async () => {
+    const r = rig();
+    const store = PersonalControlStore.open(r.root, { isUserEnabled: () => true }); store.close();
+    writeFileSync(join(r.root, "registry.sqlite"), "registry-bytes");
+    const real = { ...r.deps }; delete real.connectedAccounts;
+    const before = treeHash(r.root);
+    const report = await runTrialCheck(r.root, real);
+    const human = renderTrialReport(report);
+    const json = JSON.stringify(report);
+    expect(treeHash(r.root)).toBe(before);
+    for (const output of [human, json]) {
+      expect(output).not.toContain(SECRET);
+      expect(output).not.toContain("upstream.example.com");
+    }
+  });
+  test("a data dir that does not exist is not created", async () => {
+    const r = rig();
+    const missing = join(tmp("trial-parent-"), "nope");
+    const report = await runTrialCheck(missing, r.deps);
+    expect(report.ready).toBe(false);
+    expect(() => statSync(missing)).toThrow();
+  });
+});
+
+describe("rendering", () => {
+  test("all-fail output is a checklist with indented fixes and a count", async () => {
+    const empty = tmp("trial-allfail-");
+    const none = { env: {}, platform: "linux", uid: UID, agentUid: null, run: async () => ({ status: null, stdout: "", timedOut: false, missing: true }) as TrialRunResult,
+      probeSocket: async () => "missing" as const, connectedAccounts: () => ({ kind: "no_store" as const }) };
+    const report = await runTrialCheck(empty, none);
+    const text = renderTrialReport(report);
+    expect(text).toContain("❌");
+    expect(text).toMatch(/\n {4}修复：/);
+    const fails = report.items.filter((i) => i.status === "fail").length;
+    expect(text.trimEnd().split("\n").pop()).toBe(`还不能试用：${fails} 项未通过`);
+    expect(report.ready).toBe(false);
+  });
+});
+
+describe("CLI", () => {
+  const keys = ["VOXLOOM_EXECUTOR_LINK_DIR", "VOXLOOM_EXECUTOR_LINK_GROUP", "VOXLOOM_EXECUTOR_LINK_GROUP_GID", "VOXLOOM_EXECUTOR_SECRET_FILE", "VOXLOOM_DWS_BINARY", "VOXLOOM_DWS_SHA256"];
+  const saved: Record<string, string | undefined> = {};
+  const clear = () => { for (const k of keys) { saved[k] = process.env[k]; delete process.env[k]; } cleanups.push(() => { for (const k of keys) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; } }); };
+  test("exit 1 with a human checklist when something fails; --json prints items and ready", async () => {
+    clear();
+    const root = tmp("trial-cli-");
+    const before = treeHash(root);
+    const human = await runCli(["--data-dir", root, "trial", "check"]);
+    expect(human.code).toBe(1);
+    expect(human.stdout).toContain("还不能试用");
+    const json = await runCli(["--data-dir", root, "trial", "check", "--json"]);
+    expect(json.code).toBe(1);
+    const parsed = JSON.parse(json.stdout) as { items: TrialItem[]; ready: boolean };
+    expect(parsed.ready).toBe(false);
+    expect(parsed.items.map((i) => i.id)).toEqual(IDS);
+    const trailing = await runCli(["trial", "check", "--data-dir", root, "--json"]);
+    expect(JSON.parse(trailing.stdout).items.length).toBe(IDS.length);
+    expect(treeHash(root)).toBe(before);
+  });
+  test("usage errors exit 2", async () => {
+    clear();
+    const root = tmp("trial-cli-usage-");
+    expect((await runCli(["--data-dir", root, "trial"])).code).toBe(2);
+    expect((await runCli(["--data-dir", root, "trial", "nope"])).code).toBe(2);
+    expect((await runCli(["--data-dir", root, "trial", "check", "--bogus"])).code).toBe(2);
+    expect((await runCli(["--data-dir", root, "trial", "check", "extra"])).code).toBe(2);
+  });
+  test("a missing data dir is not created by the CLI", async () => {
+    clear();
+    const missing = join(tmp("trial-cli-parent-"), "nope");
+    expect((await runCli(["--data-dir", missing, "trial", "check"])).code).toBe(1);
+    expect(() => statSync(missing)).toThrow();
+  });
+  test("help documents the command", async () => {
+    expect((await runCli(["help"])).stdout).toContain("trial check");
+  });
+});
