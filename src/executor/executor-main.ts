@@ -152,6 +152,8 @@ interface RunRecord {
 const FORBIDDEN_INPUT = ["workspaceRoot", "repositoryRoot", "repositories", "defaultRepositoryId", "hostGrant", "forgetEpoch", "sessionGuard", "memory", "chatIsolation"] as const;
 const MAX_RESULT_TEXT = 400_000;
 const HOOK_WAIT_MS = 10_000;
+/** After a run's final result is delivered the parent may still ask for its projected status once; then it is forgotten. */
+const FINAL_RUN_GRACE_MS = 30_000;
 
 export async function runAgentExecutor(argv: readonly string[]): Promise<number> {
   const fatal = (code: string, exit: number): number => { process.stderr.write(`agent-executor: ${code}\n`); return exit; };
@@ -259,6 +261,16 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       return record;
     };
 
+    /** Forget a run that reached a final state, so `runs` and `byClient` stay bounded by live runs. */
+    const prune = (record: RunRecord): void => {
+      if (runs.get(record.runRef) === record) runs.delete(record.runRef);
+      for (const id of record.clientRequestIds) if (byClient.get(id) === record) byClient.delete(id);
+    };
+    const pruneSoon = (record: RunRecord): void => {
+      const timer = setTimeout(() => prune(record), FINAL_RUN_GRACE_MS);
+      (timer as { unref?: () => void }).unref?.();
+    };
+
     const cancelAll = async (): Promise<void> => {
       const runtime = host;
       if (runtime === null) return;
@@ -325,6 +337,8 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
           const settled = await record.current;
           if (!settled.ok) throw new Error("run_failed");
           const { result } = settled;
+          // Parked on a question (or any wait) the run lives on and will be resumed; anything else is final.
+          if (!(result.waitingForInput === true || result.waitingStatus || result.status.startsWith("waiting_"))) pruneSoon(record);
           return {
             status: result.status,
             ...(result.waitingForInput === true && result.waitingStatus ? { waitingStatus: result.waitingStatus } : {}),

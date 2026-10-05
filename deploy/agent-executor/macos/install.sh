@@ -13,6 +13,8 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 source "$HERE/../common.sh"
 
 AE_ALLOW_SPACES=1
+AE_PLATFORM=macos
+AE_ROOT_GROUP=wheel
 SUPPORT_DIR="/Library/Application Support/VoxLoom"
 AE_AGENT_USER=voxloom-agent
 AE_LINK_GROUP=voxloom-link
@@ -87,20 +89,11 @@ check_boundary() {
 }
 
 install_code() {
-  local installed_sha=""
-  AE_CODE_CHANGED=0
   ae_resolve_source
-  ae_say "executor code: $AE_SOURCE_BINARY (sha256 $AE_SOURCE_SHA) -> $AE_CODE_DIR/voxloom"
+  ae_say "executor code: $AE_SOURCE_BINARY -> $AE_CODE_DIR/voxloom (copied as $AE_ADMIN_USER, validated and hashed on the root-owned copy)"
   ae_run install -d -m 0755 -o root -g wheel "$AE_CODE_DIR"
-  if (( ! AE_DRY_RUN )) && [[ -f "$AE_CODE_DIR/voxloom" ]]; then installed_sha="$(ae_sha256 "$AE_CODE_DIR/voxloom")"; fi
-  if [[ "$installed_sha" != "$AE_SOURCE_SHA" ]]; then
-    AE_CODE_CHANGED=1
-    ae_run install -m 0755 -o root -g wheel "$AE_SOURCE_BINARY" "$AE_CODE_DIR/voxloom.new"
-    ae_run mv -f "$AE_CODE_DIR/voxloom.new" "$AE_CODE_DIR/voxloom"
-  else
-    ae_say "executor code already current"
-  fi
-  ae_write_file "$AE_CODE_DIR/voxloom.sha256" 0644 root wheel "$AE_SOURCE_SHA  voxloom"
+  ae_refresh_code "$AE_SOURCE_BINARY" "$AE_CODE_DIR"
+  ae_write_file "$AE_CODE_DIR/voxloom.sha256" 0644 root wheel "$AE_STAGED_SHA  voxloom"
 }
 
 uninstall() {
@@ -108,7 +101,7 @@ uninstall() {
   ae_run_ignore launchctl bootout "system/$LABEL"
   ae_run rm -f "$PLIST_PATH"
   ae_run rm -rf "$AE_CODE_DIR" "$SECRET_DIR"
-  if [[ -n "$AE_ADMIN_DATA_ROOT" ]]; then ae_run rm -f "$AE_ADMIN_DATA_ROOT/control/executor-link-secret"; fi
+  if [[ -n "$AE_ADMIN_DATA_ROOT" && -n "$AE_ADMIN_USER" ]]; then ae_as_user "$AE_ADMIN_USER" rm -f -- "$AE_ADMIN_DATA_ROOT/control/executor-link-secret"; fi
   ae_run_ignore rm -rf "$AE_LINK_DIR"
   if (( AE_PURGE )); then
     if [[ -n "$AE_ADMIN_USER" ]]; then ae_run_ignore dseditgroup -o edit -d "$AE_ADMIN_USER" -t user "$AE_LINK_GROUP"; fi
@@ -176,25 +169,27 @@ ae_say "step 3: directories"
 ae_run install -d -m 0755 -o root -g wheel "$SUPPORT_DIR"
 ae_run install -d -m 0700 -o "$AE_AGENT_USER" -g "$AE_AGENT_USER" "$AE_EXECUTOR_ROOT"
 ae_run install -d -m 0750 -o "$AE_ADMIN_USER" -g "$AE_LINK_GROUP" "$AE_LINK_DIR"
-ae_run install -d -m 0700 -o "$AE_AGENT_USER" -g "$AE_AGENT_USER" "$SECRET_DIR"
+# Root-owned, so the agent can read its secret file but cannot rename, replace or symlink anything in here.
+ae_secure_root_dir "$SECRET_DIR" 0755
+SECRET_DIR_RESET=$AE_DIR_RESET
 
 # 4. Registration secret: the agent's copy (only it can read) and the admin's copy.
 ae_say "step 4: registration secret"
 AE_SECRET=""
 SECRET_ROTATED=1
-if (( ! AE_DRY_RUN )) && [[ -s "$AGENT_SECRET" ]] && (( ! AE_ROTATE )); then
-  AE_SECRET="$(tr -d '\n' <"$AGENT_SECRET")"
+if (( ! AE_DRY_RUN )) && (( ! AE_ROTATE )) && (( ! SECRET_DIR_RESET )) && AE_SECRET="$(ae_read_existing_secret "$AGENT_SECRET" "$AE_AGENT_USER" 400)"; then
   SECRET_ROTATED=0
   ae_say "keeping the existing secret (use --rotate-secret to replace it)"
-elif (( ! AE_DRY_RUN )); then
-  AE_SECRET="$(ae_new_secret)"
+else
+  AE_SECRET=""
+  (( AE_DRY_RUN )) || AE_SECRET="$(ae_new_secret)"
 fi
 ae_write_secret "$AGENT_SECRET" 0400 "$AE_AGENT_USER" "$AE_AGENT_USER"
-ADMIN_GROUP="$(id -gn "$AE_ADMIN_USER" 2>/dev/null || printf 'staff')"
 ADMIN_CONTROL="$AE_ADMIN_DATA_ROOT/control"
 ADMIN_SECRET="$ADMIN_CONTROL/executor-link-secret"
-ae_run install -d -m 0700 -o "$AE_ADMIN_USER" -g "$ADMIN_GROUP" "$ADMIN_CONTROL"
-ae_write_secret "$ADMIN_SECRET" 0600 "$AE_ADMIN_USER" "$ADMIN_GROUP"
+# The admin's copy lives in admin-owned paths: create and write it AS the admin.
+ae_admin_private_dir "$ADMIN_CONTROL"
+ae_admin_write_secret "$ADMIN_SECRET" 0600
 AE_SECRET=""
 check_boundary final
 

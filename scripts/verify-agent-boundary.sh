@@ -4,9 +4,12 @@
 #   scripts/verify-agent-boundary.sh --admin-root ~/.voxloom/data [--dry-run]
 #
 # Runs `voxloom agent-executor verify-boundary` AS the executor account (the only privileged step is
-# `sudo -u voxloom-agent` on the root-owned code copy), then installs the resulting report as
-# <admin-root>/control/executor-boundary-report.json (admin-owned, 0600). The console reads that file to decide
-# whether personal tasks may run. Run it as the admin user, not root. It never changes permissions on the admin
+# `sudo -u voxloom-agent` on the root-owned code copy). The probe prints its report on STDOUT, so no directory
+# is shared with the executor account (no world-writable temp dir, nothing it could forge or race). The script
+# captures stdout into a file in a private admin-only directory and installs it as
+# <admin-root>/control/executor-boundary-report.json (admin-owned, 0600) ONLY if the probe exited 0 and the
+# output parses as JSON. On any other outcome nothing is installed and a stale report is removed, so personal
+# tasks stay unavailable. The console reads that file to decide whether personal tasks may run. Run it as the admin user, not root. It never changes permissions on the admin
 # root or home. Exit: 0 verified, 1 boundary not verified, 64 usage, 69 prerequisite missing.
 set -euo pipefail
 
@@ -64,6 +67,15 @@ if [[ -z "$LINK" ]]; then
 fi
 if (( ! DRY_RUN )) && [[ "$(id -u)" == 0 ]]; then die 64 "run as the admin user, not root"; fi
 
+# json_ok <file>: the file holds exactly one JSON object (parsed with whichever of bun/python3/node exists).
+json_ok() {
+  local file="$1"
+  if command -v python3 >/dev/null 2>&1; then python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if isinstance(d, dict) else 1)' "$file" 2>/dev/null; return; fi
+  if command -v node >/dev/null 2>&1; then node -e 'const d=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); process.exit(d&&typeof d==="object"&&!Array.isArray(d)?0:1)' "$file" 2>/dev/null; return; fi
+  if command -v bun >/dev/null 2>&1; then bun -e 'const d=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); process.exit(d&&typeof d==="object"&&!Array.isArray(d)?0:1)' "$file" 2>/dev/null; return; fi
+  return 1
+}
+
 detect_console_pid() {
   local pid=""
   if command -v systemctl >/dev/null 2>&1; then
@@ -85,28 +97,34 @@ if (( ! DRY_RUN )); then
 fi
 
 DEST="$ADMIN_ROOT/control/executor-boundary-report.json"
-SCRATCH="<temp dir>"
+CAPTURE="<private temp file>"
 if (( ! DRY_RUN )); then
-  SCRATCH="$(mktemp -d)"
+  # Private (0700) directory owned by this admin, under the admin control dir: only the admin can reach it.
+  SCRATCH="$(mktemp -d "$ADMIN_ROOT/control/.verify-boundary.XXXXXX")"
   trap 'rm -rf "$SCRATCH"' EXIT
-  # Write-only for others: the executor account can create the report here but cannot list the directory.
-  chmod 0733 "$SCRATCH"
+  chmod 0700 "$SCRATCH"
+  CAPTURE="$SCRATCH/report.json"
 fi
-OUT="$SCRATCH/report.json"
 
 PROBE=(sudo -H -u "$AGENT_USER" -- "$CODE_DIR/voxloom" agent-executor verify-boundary
-  --admin-root "$ADMIN_ROOT" --admin-home "$ADMIN_HOME" --link "$LINK" --console-pid "$CONSOLE_PID" --out "$OUT")
+  --admin-root "$ADMIN_ROOT" --admin-home "$ADMIN_HOME" --link "$LINK" --console-pid "$CONSOLE_PID" --out -)
 if [[ -n "$EXECUTOR_ROOT" ]]; then PROBE+=(--executor-root "$EXECUTOR_ROOT"); fi
 
-say "probe: (cd / && ${PROBE[*]})"
-say "install: $OUT -> $DEST (0600, owner $(id -un))"
+say "probe: (cd / && ${PROBE[*]}) > $CAPTURE"
+say "install: $CAPTURE -> $DEST (0600, owner $(id -un)), only when the probe exits 0 and the output is JSON"
 if (( DRY_RUN )); then say "dry-run: nothing was run or changed"; exit 0; fi
 
 status=0
 # Start from / so the executor account never inherits a working directory it cannot enter.
-(cd / && "${PROBE[@]}") || status=$?
-if [[ ! -s "$OUT" ]]; then die 1 "the probe produced no report (exit $status)"; fi
-install -m 0600 "$OUT" "$DEST.new.$$"
+(cd / && "${PROBE[@]}" >"$CAPTURE") || status=$?
+if (( status != 0 )); then
+  rm -f -- "$DEST"
+  die 1 "boundary NOT verified (probe exit $status); nothing was installed and any previous report was removed"
+fi
+if ! json_ok "$CAPTURE"; then
+  rm -f -- "$DEST"
+  die 1 "the probe output is not valid JSON; nothing was installed and any previous report was removed"
+fi
+install -m 0600 "$CAPTURE" "$DEST.new.$$"
 mv -f "$DEST.new.$$" "$DEST"
-if (( status == 0 )); then say "boundary verified; report stored"; else say "boundary NOT verified (exit $status); the failing report was stored, personal tasks stay unavailable"; fi
-exit $(( status == 0 ? 0 : 1 ))
+say "boundary verified; report stored"

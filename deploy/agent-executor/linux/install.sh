@@ -74,20 +74,11 @@ check_boundary() {
 }
 
 install_code() {
-  local installed_sha=""
-  AE_CODE_CHANGED=0
   ae_resolve_source
-  ae_say "executor code: $AE_SOURCE_BINARY (sha256 $AE_SOURCE_SHA) -> $AE_CODE_DIR/voxloom"
+  ae_say "executor code: $AE_SOURCE_BINARY -> $AE_CODE_DIR/voxloom (copied as $AE_ADMIN_USER, validated and hashed on the root-owned copy)"
   ae_run install -d -m 0755 -o root -g root "$AE_CODE_DIR"
-  if (( ! AE_DRY_RUN )) && [[ -f "$AE_CODE_DIR/voxloom" ]]; then installed_sha="$(ae_sha256 "$AE_CODE_DIR/voxloom")"; fi
-  if [[ "$installed_sha" != "$AE_SOURCE_SHA" ]]; then
-    AE_CODE_CHANGED=1
-    ae_run install -m 0755 -o root -g root "$AE_SOURCE_BINARY" "$AE_CODE_DIR/voxloom.new"
-    ae_run mv -f "$AE_CODE_DIR/voxloom.new" "$AE_CODE_DIR/voxloom"
-  else
-    ae_say "executor code already current"
-  fi
-  ae_write_file "$AE_CODE_DIR/voxloom.sha256" 0644 root root "$AE_SOURCE_SHA  voxloom"
+  ae_refresh_code "$AE_SOURCE_BINARY" "$AE_CODE_DIR"
+  ae_write_file "$AE_CODE_DIR/voxloom.sha256" 0644 root root "$AE_STAGED_SHA  voxloom"
   # The deploy-time updater lives in the root-owned code dir so a sudoers rule can point at a path
   # neither the admin nor the agent can edit (never at the admin-writable checkout).
   ae_run install -m 0755 -o root -g root "$HERE/update-code.sh" "$AE_CODE_DIR/update-code.sh"
@@ -103,9 +94,10 @@ uninstall() {
   ae_run rm -f "$UNIT_PATH" "$TMPFILES_PATH"
   ae_run systemctl daemon-reload
   ae_run rm -rf "$AE_CODE_DIR" "$ETC_DIR"
-  if [[ -n "$AE_ADMIN_DATA_ROOT" ]]; then ae_run rm -f "$AE_ADMIN_DATA_ROOT/control/executor-link-secret"; fi
+  # Admin-owned files are removed as the admin, so root never walks admin-controlled paths.
+  if [[ -n "$AE_ADMIN_DATA_ROOT" && -n "$AE_ADMIN_USER" ]]; then ae_as_user "$AE_ADMIN_USER" rm -f -- "$AE_ADMIN_DATA_ROOT/control/executor-link-secret"; fi
   if [[ -n "$AE_ADMIN_USER" ]]; then
-    ae_run rm -f "$(admin_home)/.config/systemd/user/voxloom-console.service.d/executor.conf"
+    ae_as_user "$AE_ADMIN_USER" rm -f -- "$(admin_home)/.config/systemd/user/voxloom-console.service.d/executor.conf"
   fi
   ae_run_ignore rmdir "$AE_LINK_DIR"
   if (( AE_PURGE )); then
@@ -160,19 +152,20 @@ ae_run systemd-tmpfiles --create "$TMPFILES_PATH"
 ae_say "step 5: registration secret"
 AE_SECRET=""
 ae_run install -d -m 0700 -o root -g root "$ETC_DIR"
-if (( ! AE_DRY_RUN )) && [[ -s "$SECRET_ROOT_COPY" ]] && (( ! AE_ROTATE )); then
-  AE_SECRET="$(tr -d '\n' <"$SECRET_ROOT_COPY")"
+SECRET_ROTATED=1
+if (( ! AE_DRY_RUN )) && (( ! AE_ROTATE )) && AE_SECRET="$(ae_read_existing_secret "$SECRET_ROOT_COPY" root 400)"; then
   ae_say "keeping the existing secret (use --rotate-secret to replace it)"
   SECRET_ROTATED=0
 else
+  AE_SECRET=""
   (( AE_DRY_RUN )) || AE_SECRET="$(ae_new_secret)"
-  SECRET_ROTATED=1
 fi
 ae_write_secret "$SECRET_ROOT_COPY" 0400 root root
 ADMIN_CONTROL="$AE_ADMIN_DATA_ROOT/control"
 ADMIN_SECRET="$ADMIN_CONTROL/executor-link-secret"
-ae_run install -d -m 0700 -o "$AE_ADMIN_USER" -g "$(id -gn "$AE_ADMIN_USER" 2>/dev/null || printf '%s' "$AE_ADMIN_USER")" "$ADMIN_CONTROL"
-ae_write_secret "$ADMIN_SECRET" 0600 "$AE_ADMIN_USER" "$(id -gn "$AE_ADMIN_USER" 2>/dev/null || printf '%s' "$AE_ADMIN_USER")"
+# The admin's copy lives in admin-owned paths: create and write it AS the admin.
+ae_admin_private_dir "$ADMIN_CONTROL"
+ae_admin_write_secret "$ADMIN_SECRET" 0600
 AE_SECRET=""
 check_boundary final
 
@@ -193,16 +186,13 @@ fi
 # 7. Console configuration for the admin's user unit (current production).
 ae_say "step 7: console environment"
 HOME_DIR="$(admin_home)"
-ADMIN_GROUP="$(id -gn "$AE_ADMIN_USER" 2>/dev/null || printf '%s' "$AE_ADMIN_USER")"
 DROPIN_DIR="$HOME_DIR/.config/systemd/user/voxloom-console.service.d"
 dropin_text="[Service]
 Environment=VOXLOOM_EXECUTOR_LINK_DIR=$AE_LINK_DIR
 Environment=VOXLOOM_EXECUTOR_LINK_GROUP=$AE_LINK_GROUP
 Environment=VOXLOOM_EXECUTOR_SECRET_FILE=$ADMIN_SECRET"
-for dir in "$HOME_DIR/.config" "$HOME_DIR/.config/systemd" "$HOME_DIR/.config/systemd/user" "$DROPIN_DIR"; do
-  ae_run install -d -m 0755 -o "$AE_ADMIN_USER" -g "$ADMIN_GROUP" "$dir"
-done
-ae_write_file "$DROPIN_DIR/executor.conf" 0644 "$AE_ADMIN_USER" "$ADMIN_GROUP" "$dropin_text"
+ae_admin_mkdirs "$DROPIN_DIR"
+ae_admin_write_file "$DROPIN_DIR/executor.conf" 0644 "$dropin_text"
 
 cat <<EOF
 

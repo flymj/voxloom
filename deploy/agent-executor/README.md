@@ -24,7 +24,7 @@ deploy/agent-executor/linux/install.sh --dry-run \
 | executor root | `/var/lib/voxloom-agent`, 0700 `voxloom-agent` | `/Library/Application Support/VoxLoom/agent`, 0700 |
 | link dir | `/run/voxloom-link` 0750 `admin:voxloom-link`, recreated at boot by `/etc/tmpfiles.d/voxloom-link.conf` | `/Library/Application Support/VoxLoom/link` 0750 (persistent; `/var/run` is cleared at boot) |
 | secret, admin copy | `<admin-data-root>/control/executor-link-secret`, admin 0600 | same |
-| secret, executor copy | `/etc/voxloom-agent/link-secret`, root 0400, delivered with `LoadCredential=` | `/Library/Application Support/VoxLoom/agent-secret/link-secret`, `voxloom-agent` 0400 in a 0700 dir (launchd has no `LoadCredential`) |
+| secret, executor copy | `/etc/voxloom-agent/link-secret`, root 0400, delivered with `LoadCredential=` | `/Library/Application Support/VoxLoom/agent-secret/link-secret`, `voxloom-agent` 0400 in a `root:wheel` 0755 dir, so the agent can read it but cannot rename, replace or symlink anything there (launchd has no `LoadCredential`) |
 | service | `/etc/systemd/system/voxloom-agent-executor.service` | `/Library/LaunchDaemons/com.voxloom.agent-executor.plist` |
 
 Linux unit hardening: `User=voxloom-agent`, `NoNewPrivileges`, `ProtectSystem=strict`,
@@ -105,6 +105,38 @@ where the kernel allows, ptrace the executor process and borrow other users' in-
 bindings. Multiple users using personal accounts at once therefore remains not ready; single
 user/admin use is supported. Per-run sandboxes or per-tenant accounts are future work.
 
+What the shared account concretely allows once a personal run has write and command capability
+(a model-chosen command runs as `voxloom-agent`):
+
+- it can modify the executor's Runtime data dir and model configuration (`runtime-models.json`,
+  provisions, sessions) and any other run's workspace under the executor root;
+- it can read the registration secret (the `LoadCredential` copy is readable by the unit's own uid
+  while the service runs; on macOS it is the agent-owned file) and the current LLM proxy token;
+- it can kill or impersonate the executor process itself (same uid), including lying to the console
+  about run results.
+
+Rotating state limits the blast radius but does not remove it: the LLM proxy token is revoked and
+reissued on every new executor session (the proxy principal is `agent-executor`, never a user
+token), and the secret can be rotated (`--rotate-secret`). Concurrent multi-user personal
+accounts therefore stay **not ready**.
+
+### Root never touches admin-controlled paths
+
+The installer and updater run as root, but every read or write inside a path the admin (or agent)
+controls is done AS that account (`runuser -u <admin>` on Linux, `sudo -n -u <admin>` on macOS), so a
+symlink swapped in between a check and the use gains root nothing:
+
+- `--source-binary` and `update-code.sh --source-binary` are read with `cat` run as the admin into a
+  temp file that root creates in the root-owned code dir; format check, hash, `chmod 0755` and the
+  atomic rename happen on that copy. The path checks that remain are friendly errors only.
+- The admin's secret copy (`<admin-data-root>/control/executor-link-secret`), its `control` dir and
+  the console drop-in are created and written as the admin; the secret travels over stdin, not argv.
+- Root-owned files in root-owned directories (`/etc/voxloom-agent`, the code dir, the macOS
+  `agent-secret` dir) use a temp file in that directory and a rename. An existing secret
+  is reused only if it is a regular, non-symlink file with the expected owner and mode; a
+  pre-existing macOS secret directory that is not root-owned is moved aside and deleted, and the
+  secret is rotated.
+
 ## Rotate the secret
 
 ```bash
@@ -125,9 +157,11 @@ update it. `install.sh` therefore places a small updater in the root-owned code 
 sudo /usr/local/lib/voxloom-agent/update-code.sh --source-binary /home/flymj/bin/voxloom
 ```
 
-It requires the source to be an executable regular file, not a symlink, owned by the admin or root;
-copies it into the root-owned dir (temp file, then rename); records the sha256 of that copy; and
-restarts the unit only if the binary changed. `--dry-run` previews it.
+It reads the source AS the recorded admin user into a temp file that root creates in the root-owned
+dir (root never opens the admin-chosen path), checks the copy looks like an executable, hashes the
+copy, renames it into place and records that sha256, and restarts the unit only if the binary
+changed. `--dry-run` previews it. There is no macOS updater: on macOS re-run `macos/install.sh`
+with the new `--source-binary` (same copy-as-admin path).
 
 `scripts/deploy-remote.sh` runs exactly this command when `VOXLOOM_REMOTE_EXECUTOR_UPDATE=1`, after
 the services are healthy. Allow it without a password with one sudoers line, scoped to that
@@ -168,12 +202,15 @@ scripts/verify-agent-boundary.sh --admin-root /home/flymj/.voxloom/data
 The script's only privileged step is `sudo -u voxloom-agent /usr/local/lib/voxloom-agent/voxloom
 agent-executor verify-boundary ...` (the root-owned code copy). It finds the console pid
 (`systemctl --user show voxloom-console.service -p MainPID`, else `pgrep`; override with
-`--console-pid`), lets the probe write its report to a private temp dir, and installs it as
-`<admin-root>/control/executor-boundary-report.json` (admin-owned, 0600). It never changes
-permissions on the admin root or home. Exit 0 means every probe matched; 1 means the boundary is not
-verified (the failing report is still stored, and overwrites any earlier passing one). The probe can
-also be run directly: `voxloom agent-executor verify-boundary --admin-root P --admin-home P --link
-SOCKET --console-pid N --out FILE [--executor-root P]`.
+`--console-pid`). The probe prints its report on **stdout**, which the script captures into a 0700
+temp dir under `<admin-root>/control/` (no directory is shared with the executor account, so the
+report cannot be forged or raced), and installs it as
+`<admin-root>/control/executor-boundary-report.json` (admin-owned, 0600) only if the probe exited 0
+and the output is a JSON object. Otherwise nothing is installed, any earlier report is removed (the
+gate closes) and the script exits 1. It never changes permissions on the admin root or home. The
+probe can also be run directly: `voxloom agent-executor verify-boundary --admin-root P --admin-home P
+--link SOCKET --console-pid N [--out -|FILE] [--executor-root P]` (report on stdout by default, the
+summary on stderr; `--out FILE` creates a new file).
 
 **Deny probes** (each must be refused with EACCES/EPERM; anything else, including "does not exist",
 counts as not passed): stat, list and open the admin data root; open-for-read of
@@ -193,8 +230,12 @@ re-reads the report (cached for 60 s) and opens the gate only if the file is a r
 file owned by the admin uid with mode 0600 or stricter; parses with the strict schema, contains every
 required probe, and all of them passed; its `executorBinarySha256` equals the sha recorded in
 `<code-dir>/voxloom.sha256` (code dir `/usr/local/lib/voxloom-agent`, override with
-`VOXLOOM_EXECUTOR_CODE_DIR`); and it is younger than 30 days (`VOXLOOM_EXECUTOR_BOUNDARY_MAX_AGE_DAYS`).
-Updating the code copy therefore closes the gate until the check is rerun. Any error closes it.
+`VOXLOOM_EXECUTOR_CODE_DIR`); its `unitDigest` (Linux) / `plistDigest` (macOS) equals the digest of
+the unit/plist installed now (`VOXLOOM_EXECUTOR_UNIT_PATH` / `VOXLOOM_EXECUTOR_PLIST_PATH` override
+the installer paths); its `uid` equals the uid of the executor account (`id -u` of
+`VOXLOOM_EXECUTOR_AGENT_USER`, default `voxloom-agent`, and never the console's own uid); and it is
+younger than 30 days (`VOXLOOM_EXECUTOR_BOUNDARY_MAX_AGE_DAYS`).
+A digest or uid that cannot be determined closes the gate. Updating the code copy therefore closes the gate until the check is rerun. Any error closes it.
 
 What a passing report **does** prove: at the time of the run, a process under the executor account
 could not reach the admin data root, control store, credentials, token file or admin home, could not
@@ -210,6 +251,7 @@ What it does **not** prove:
   or `ProtectSystem`; it tests file modes, signals and process visibility.
 - The report is written by the account under test and is bound to the binary only by sha256. It
   qualifies a correct installation; it is not a defence against a malicious executor binary, and it
-  does not detect later changes to modes, groups or the unit (rerun after any such change).
+  does not detect later changes to modes or groups (rerun after any such change); a changed unit or
+  plist is detected by its digest.
 - Group membership and `/proc` visibility (`hidepid`) are host properties: a hidden `/proc` entry
   reports ENOENT and is treated as not passed.

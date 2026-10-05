@@ -29,7 +29,7 @@ function linkDir(mode = 0o750): string {
 /** Fake parent port: records what reaches it. Real store wiring is covered by personal-parent-port tests; this suite tests routing and ownership. */
 function fakePort() {
   const log: Array<{ op: string; admissionRef: string; args: unknown }> = [];
-  const state = { aborted: 0, hold: false, deadline: null as number | null };
+  const state = { aborted: 0, hold: false, deadline: null as number | null, executeDeadline: null as number | null | undefined };
   const port: PersonalExecutionPort = {
     async bindRun(binding, context) { log.push({ op: "bind", admissionRef: binding.admissionRef, args: { ...context, signal: undefined } }); },
     async authorize(binding, context, action, phase) {
@@ -43,6 +43,7 @@ function fakePort() {
     },
     async *execute(binding, context, action) {
       log.push({ op: "execute", admissionRef: binding.admissionRef, args: { action, callId: context.callId } });
+      state.executeDeadline = context.deadlineAt;
       yield { kind: "progress", payload: { note: "working" } };
       yield { kind: "completed", payload: { ok: true } };
     },
@@ -230,6 +231,27 @@ describe("dispatch and executor -> parent calls", () => {
 
     expect(bytesOf(executor.received)).not.toContain(ADMISSION);
     expect(bytesOf(executor.received)).not.toContain(SECRET);
+  });
+  test("a late or null deadlineAt from the executor is clamped to the parent's deadline, refreshed on resume", async () => {
+    const { server, dir, fp } = await startServer();
+    const executor = await connectReady(server, dir);
+    const parentDeadline = Date.now() + 60_000;
+    const { runRef } = await server.dispatchRun({ ...dispatchArgs(), personal: { ...dispatchArgs().personal!, deadlineAt: parentDeadline } });
+    await executor.channel.call("personal.bindRun", { runRef, ...IDS });
+    const authorizeWith = async (deadlineAt: number | null) => {
+      await executor.channel.call("personal.authorize", { runRef, ...CTX, deadlineAt, action: ACTION, phase: "pre" });
+      return fp.state.deadline;
+    };
+    expect(await authorizeWith(parentDeadline + 3_600_000)).toBe(parentDeadline); // late
+    expect(await authorizeWith(null)).toBe(parentDeadline); // none means the parent's
+    expect(await authorizeWith(parentDeadline - 1_000)).toBe(parentDeadline - 1_000); // earlier is the executor's to choose
+    for await (const _ of executor.channel.stream("personal.execute", { runRef, ...CTX, deadlineAt: null, attemptId: "a", leaseGeneration: 1, cancellationRevision: 0, action: ACTION })) { /* drain */ }
+    expect(fp.state.executeDeadline).toBe(parentDeadline);
+    // A reply restarts the parent's deadline; the clamp follows it.
+    const refreshed = parentDeadline + 120_000;
+    await server.resumeRun(runRef, { message: "answer" }, refreshed);
+    expect(await authorizeWith(refreshed + 999_999)).toBe(refreshed);
+    expect(await authorizeWith(null)).toBe(refreshed);
   });
   test("unknown, foreign-session, released and malformed runRefs are refused without touching the port", async () => {
     const { server, dir, fp, readinessCalls } = await startServer();
