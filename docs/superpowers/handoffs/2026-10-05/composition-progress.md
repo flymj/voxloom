@@ -11,6 +11,7 @@ Plan: `../../plans/2026-10-05-general-agent-personal-tools-composition.md`. Task
 | Task 3 assembly + broker | 1d21dc1e | Supervisor blocking: read_only posture admitted catalog writes under a general policy — fixed (`personalActionPolicyEffect`) before commit. Task 2 distinct run-ID check relaxed: ordinary runs share run_id/task_id |
 | Task 4 integration + host export | 49374191 | Approved; tests reach the raw broker via a private field for resume/cancel |
 | Whole-branch review fixes | 6cb4994c | Independent Opus review, no blocking. Fixed: facade identity re-check per parent call, parked-wait cancel on cancelled run, stale batch semantics, catalog filtered by policy |
+| Astra review P1 (late) | edc38c2e | Inspection controls (catalog/readiness/preview) bypassed the owner gate on same-call-id terminal restore and on late host output after a port swap. Both supervisor and whole-branch reviews missed it (they followed only the execute path). Fixed with a pre-restore gate and a post-await re-check; added a native harness mixed-tool test (Task 4 qualification gap) |
 
 ## Validation (Linux workspace, 2026-10-05)
 
