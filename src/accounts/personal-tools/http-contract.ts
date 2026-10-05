@@ -43,7 +43,26 @@ export interface PersonalTaskView {
   attention: PersonalTaskAttention | null;
   /** Short display title derived from `input` with {@link taskTitle}. */
   title: string;
+  /**
+   * Owner-only summaries of the personal operations this task ran, oldest first. DETAIL VIEWS ONLY: list views omit
+   * the field, and no public endpoint carries it. Process memory only (like `result`): lost on restart.
+   */
+  operations?: PersonalOperationView[] | undefined;
 }
+export type PersonalOperationJson = null | boolean | number | string | PersonalOperationJson[] | { [key: string]: PersonalOperationJson };
+export interface PersonalOperationView {
+  operationId: string;
+  actionId: "a1.workitem.get" | "a1.ci.run.get" | "acode.project.get" | "dws.doc.search" | "dws.doc.fetch" | "dws.todo.self.create";
+  outcome: "completed" | "failed" | "unknown" | "cancelled";
+  /** The driver's private business result of a completed operation (bounded JSON), otherwise null. */
+  result: PersonalOperationJson | null;
+  truncated: boolean;
+  completedAt: number;
+}
+/** Per task and per result bounds of the in-memory operation store and of the view. */
+export const OPERATIONS_PER_TASK_MAX = 20;
+export const OPERATION_RESULT_MAX_BYTES = 64 * 1024;
+const OPERATION_RESULT_MAX_DEPTH = 10;
 export type PersonalTaskStatus = PersonalTaskView["status"];
 export type PersonalTaskAttention = "reply" | "confirm" | "account";
 export type PersonalTaskFilter = "all" | "attention" | "running" | "done";
@@ -201,6 +220,23 @@ const approval = z.object({
   operationRevision: positive, revision: positive, state: z.enum(["pending", "approved", "consumed", "rejected"]),
   createdAt: integer, expiresAt: integer,
 }).strict() satisfies z.ZodType<PersonalApprovalView>;
+/** Plain bounded JSON only: no non-finite numbers, no prototype keys, depth and serialized size capped. */
+function boundedJson(value: unknown, depth = 0): boolean {
+  if (value === null || typeof value === "boolean") return true;
+  if (typeof value === "string") return value.isWellFormed();
+  if (typeof value === "number") return Number.isFinite(value);
+  if (depth >= OPERATION_RESULT_MAX_DEPTH) return false;
+  if (Array.isArray(value)) return value.every(item => boundedJson(item, depth + 1));
+  if (typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype)
+    return Object.entries(value as object).every(([key, item]) => key !== "__proto__" && boundedJson(item, depth + 1));
+  return false;
+}
+const operationResult = z.custom<PersonalOperationJson>(value => boundedJson(value)
+  && Buffer.byteLength(JSON.stringify(value)) <= OPERATION_RESULT_MAX_BYTES);
+const operation = z.object({
+  operationId: personalUuidSchema, actionId, outcome: z.enum(["completed", "failed", "unknown", "cancelled"]),
+  result: operationResult.nullable(), truncated: z.boolean(), completedAt: integer,
+}).strict().refine(value => value.result === null || value.outcome === "completed") satisfies z.ZodType<PersonalOperationView>;
 export const personalTaskSchema = z.object({
   request: taskRequest,
   status: z.enum(["waiting_for_account", "waiting_for_approval", "waiting_for_input", "queued", "running", "completed", "failed", "cancelled", "unknown", "unavailable"]),
@@ -211,6 +247,7 @@ export const personalTaskSchema = z.object({
     .refine(value => value.isWellFormed() && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(value)), completedAt: integer }).strict().nullable(),
   attention: z.enum(["reply", "confirm", "account"]).nullable(),
   title: text(TITLE_MAX * 2),
+  operations: z.array(operation).max(OPERATIONS_PER_TASK_MAX).optional(),
 }).strict().refine(value => value.approvals.every(item => item.requestId === value.request.requestId)
   && (value.question === null || value.status === "waiting_for_input")
   && (value.result === null || value.status === "completed")
