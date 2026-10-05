@@ -958,6 +958,14 @@ export class PersonalControlStore {
     });
   }
 
+  /** Read-only: how many users currently have `p` in the connected state (operator preflight; counts only, no identity). */
+  countConnectedAccounts(p: PersonalProvider): number {
+    return guarded(() => {
+      provider(p);
+      return this.#db.query<{ n: number }, [string]>("SELECT count(*) AS n FROM personal_accounts WHERE provider=? AND state='connected'").get(p)!.n;
+    });
+  }
+
   /** Read-only view of the occupied claim for the operator recovery command; null when the slot is free. */
   inspectProviderClaim(userId: string, p: PersonalProvider): PersonalRecoveryPlan | null {
     return this.#cleanupDecision(userId, undefined, () => {

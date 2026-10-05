@@ -150,6 +150,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] app [--port N] [--host ADDR] [--public-origin ORIGIN] [--no-open]
   voxloom [--data-dir PATH] serve [--workbench-port N] [--workbench-host ADDR] [--public-origin ORIGIN]
   voxloom [--data-dir PATH] tick [--until-idle] [--max-jobs N] [--json]
+  voxloom [--data-dir PATH] trial check [--json]  # read-only single-user trial preflight; exit 0 only when ready
   voxloom [--data-dir PATH] personal recover --user UUID --provider dws [--dry-run] [--json]  # admin uid only; stop the console first
   voxloom [--data-dir PATH] doctor [--deep] [--json]
   voxloom version [--json]
@@ -2487,6 +2488,19 @@ export async function runCli(
       const { runAccountWorker } = await import("./accounts/worker-entry.ts");
       await runAccountWorker(invocation.paths, kind);
       return { code: 0, stdout: "", stderr: "" };
+    }
+    if (command === "trial") {
+      // Before the mkdir below: the preflight is strictly read-only and must not create the data directory.
+      if (args[0] !== "check") throw new Error("unknown trial command");
+      const options = parseOptions(args.slice(1), ["--data-dir"]);
+      const { renderTrialReport, runTrialCheck } = await import("./trial/check.ts");
+      const dataDir = options.values.get("--data-dir");
+      const report = await runTrialCheck(dataDir === undefined ? invocation.paths.root : resolvePaths(dataDir).root);
+      return {
+        code: report.ready ? 0 : 1,
+        stdout: invocation.json ? JSON.stringify(report) : renderTrialReport(report),
+        stderr: "",
+      };
     }
     mkdirSync(invocation.paths.root, { recursive: true });
     if (command === "serve" || command === "app") {
