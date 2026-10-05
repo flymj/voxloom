@@ -772,7 +772,7 @@ describe("real Console app bundle", () => {
   test("first list failure reports unread data rather than claiming there are zero Agents", async () => {
     let failed = false;
     const h = await harness({ agents: [], transport: (path, init) => {
-      if (path.endsWith("/agents") && init.method === "GET" && !failed) { failed = true; return Promise.resolve(Response.json({}, { status: 503 })); }
+      if (path === "/api/admin/v1/agents" && init.method === "GET" && !failed) { failed = true; return Promise.resolve(Response.json({}, { status: 503 })); }
       return undefined;
     } });
     await h.login();

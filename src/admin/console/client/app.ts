@@ -25,12 +25,14 @@ import { createSettingsPage } from "./features/settings/index.ts";
 import { createAccountsPage } from "./features/accounts/index.ts";
 import { createProvisionsPage } from "./features/provisions/index.ts";
 import { createOverviewPage } from "./features/overview/index.ts";
+import { createHomePage } from "./features/home/index.ts";
 import { createPersonalTasksPage } from "./features/personal-tasks/index.ts";
 import { createPersonalAccountPage } from "./features/personal-account/index.ts";
 import { parseRoute, canonicalHash, agentListHash as listHash, agentEditHash as editHash, agentWorkspaceHash, workspaceRoutes, type Audience, type FeatureRoute, type Route } from "./core/routes.ts";
 import { createWorkspaceNavigation } from "./ui/feature-workspace.ts";
 
 const features = {
+  home: { label: "首页", create: createHomePage, operatorOnly: false },
   personalTasks: { label: "我的任务", create: createPersonalTasksPage, operatorOnly: false },
   overview: { label: "运行概览", create: createOverviewPage, operatorOnly: false },
   connections: { label: "连接", create: createConnectionsPage, operatorOnly: false },
@@ -51,6 +53,8 @@ const features = {
   accounts: { label: "帐号管理", create: createAccountsPage, operatorOnly: true },
   provisions: { label: "平台供给", create: createProvisionsPage, operatorOnly: true },
 } satisfies Record<string, { label: string; operatorOnly: boolean; create(context: FeatureContext): FeaturePage }>;
+/** Home mounts through renderFeature for context, guards and dispose, but is not part of the workspace route table. */
+type HomeRoute = { page: "feature"; root: "home"; key: "home" };
 type Editor = ReturnType<typeof createEditor<AgentDraft>>;
 function errorMessage(error: unknown): string { return error instanceof ApiError ? error.message : "操作未完成，请检查网络后重试。"; }
 function isFeaturePage(value: unknown): value is FeaturePage {
@@ -610,7 +614,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     }
     return switcher;
   }
-  function renderFeature(value: FeatureRoute, taskId?: string) {
+  function renderFeature(value: FeatureRoute | HomeRoute, taskId?: string) {
     if (!pageHost) return;
     const key = value.key;
     if (key !== "agentWorkspace" && features[key].operatorOnly && !session.view().operator) {
@@ -670,7 +674,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       page.node.setAttribute("data-feature", key);
       // Participants never get the Task sub-view switcher: those pages are reachable only by
       // deep link, inside the configuration area. Resources keep theirs under the config switch.
-      const subnav = value.root === "account" || value.root === "agents" || (audience === "participant" && value.root === "tasks");
+      const subnav = value.root === "account" || value.root === "home" || value.root === "agents" || (audience === "participant" && value.root === "tasks");
       workspaceNavigation = subnav ? null : createWorkspaceNavigation(value.root, value.view, hash => { if (live()) void navigate(hash); });
       const config = audience === "participant" && value.root === "resources" ? [configNavigation("resources")] : [];
       pageHost.replaceChildren(...config, ...(workspaceNavigation ? [workspaceNavigation] : []), page.node);
@@ -720,17 +724,9 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     void refreshAttention();
     if (value.page === "feature") { listUI = null; renderFeature(value); return; }
     if (value.page === "task") { listUI = null; renderFeature({ page: "feature", root: "tasks", view: "mine", key: "personalTasks" }, value.id); return; }
+    if (value.page === "home") { listUI = null; renderFeature({ page: "feature", root: "home", key: "home" }); return; }
     if (activeFeature) resetFeature();
     workspaceNavigation = null;
-    if (value.page === "home") {
-      // Slot for the Home page (assistant picker, composer, recent tasks). It mounts here
-      // and replaces this placeholder; nothing else in the shell needs to change.
-      listUI = null;
-      const page = el("section", "page participant-home"), head = el("header", "page-head"), heading = el("div");
-      page.setAttribute("data-slot", "home"); page.dataset.design = "v2";
-      heading.append(el("h1", "", "首页")); head.append(heading); page.append(head);
-      pageHost.replaceChildren(page); return;
-    }
     if (value.page === "not-found") {
       listUI = null;
       const page = el("section", "page"), source = currentHash, [back, backHash] = fallbackTarget();
