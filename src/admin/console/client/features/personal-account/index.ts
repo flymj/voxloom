@@ -15,11 +15,11 @@ const secrets = [["qcaToken", "QCA Token"], ["exaApiKey", "Exa API Key"], ["brav
 function validQca(raw: string) { if (!raw) return true; try { const url = new URL(raw); return url.protocol === "https:" && !url.username && !url.password && !url.search && !url.hash; } catch { return false; } }
 
 export function createPersonalAccountPage(ctx: FeatureContext): FeaturePage {
-  const node = el("section", "page"), header = el("header", "page-head"), identityPanel = el("section", "panel"), content = el("div"), editor = el("div"), message = status();
+  const node = el("section", "page participant-account"), header = el("header", "page-head"), identityPanel = el("section", "account-identity"), content = el("div", "account-dingtalk"), editor = el("div"), secretsBox = el("div"), message = status();
   node.dataset.design = "v2";
   const titleWrap = el("div"), titleLine = el("div", "title-line");
   titleLine.append(el("h1", "", "我的账号"));
-  titleWrap.append(titleLine, note("管理本人的访问方式、工作账号与个人集成。"));
+  titleWrap.append(titleLine, note("绑定身份，按需授权。你的账号只用于你发起的任务。"));
   header.append(titleWrap);
   const identity = ctx.session.user?.userId, operator = ctx.session.operator;
   let disposed = false, loading = false, acting = false, switching = false, locked = false;
@@ -31,14 +31,18 @@ export function createPersonalAccountPage(ctx: FeatureContext): FeaturePage {
   const panelAvailable = () => current() && !loading && !acting && !switching && !form?.isBusy() && !dingtalk?.isBusy();
   const panelContext = { ...ctx, isCurrent: current };
   const keys = createAccessKeys(panelContext, panelAvailable), workingAccounts = createWorkingAccounts(panelContext, panelAvailable);
-  const layout = el("div", "personal-account-layout"), main = el("div", "personal-account-main"), aside = el("aside", "personal-account-aside");
-  main.append(keys.node, content, workingAccounts.node, editor);
-  aside.append(el("h2", "", "本人身份与工作授权"), note("网页登录、Key 与钉钉绑定用于识别你是谁。"), note("工作账号提供本人授权范围内的访问。连接账号不会自动批准发送、修改或发布。"), note("个人集成只供当前账号使用；凭据只写不回显。"));
-  layout.append(main, aside); node.append(header, identityPanel, message); if (!operator) node.append(layout);
+  const layout = el("div", "account-layout"), main = el("section", "account-main"), aside = el("aside", "account-aside");
+  const dingtalkHead = el("div", "section-head"), advanced = el("details", "account-advanced"), summary = el("summary", "", "高级：个人集成密钥");
+  dingtalkHead.append(el("h2", "", "可选入口：钉钉身份"), el("span", "", "不影响网页与客户端使用"));
+  advanced.append(summary, secretsBox, editor);
+  main.append(identityPanel, keys.node, dingtalkHead, content, workingAccounts.node, advanced);
+  const fact = (head: string, body: string) => { const p = el("p"); p.append(el("strong", "", head), body); return p; };
+  aside.append(el("h2", "", "三件事，各司其职"), fact("登录 / Key / 钉钉绑定：", "识别你是谁。"), fact("用户组：", "决定可以使用哪些 Agent，不代表可以修改它。"), fact("a1 / DWS：", "提供具体工作的个人授权。"), note("个人集成密钥只供当前账号使用；凭据只写不回显。"));
+  layout.append(main, aside); node.append(header, message); if (operator) node.append(identityPanel); else node.append(layout);
 
   function clearForm() {
-    editorEpoch++; scrub(content); scrub(editor); dingtalk?.dispose(); dingtalk = undefined; form?.dispose(); form = undefined;
-    content.replaceChildren(); editor.replaceChildren();
+    editorEpoch++; scrub(content); scrub(editor); scrub(secretsBox); dingtalk?.dispose(); dingtalk = undefined; form?.dispose(); form = undefined;
+    content.replaceChildren(); editor.replaceChildren(); secretsBox.replaceChildren();
   }
   function dispose() {
     if (disposed) return;
@@ -56,12 +60,14 @@ export function createPersonalAccountPage(ctx: FeatureContext): FeaturePage {
     if (!current() || operator || epoch !== editorEpoch) throw new DOMException("页面已失效", "AbortError");
   }
   function renderIdentity() {
-    const title = el("div", "panel-title"), body = el("div", "detail-body");
-    title.append(el("h2", "", operator ? "平台操作者" : ctx.session.user?.displayName || ctx.session.user?.username || "当前账号"));
+    const name = operator ? "平台操作者" : ctx.session.user?.displayName || ctx.session.user?.username || "当前账号";
+    const avatar = el("span", "avatar", Array.from(name)[0] ?? ""), title = el("div", "panel-title"), body = el("div", "account-identity-copy");
+    title.append(el("h2", "", name));
     body.append(note("当前模式：" + (operator ? "平台模式" : "个人账号")));
     if (operator) body.append(note("平台模式不能管理个人授权，请退出平台模式后使用个人账号登录"));
     else body.append(note("用户名：" + (ctx.session.user?.username || "") + " · 账号 ID：" + identity));
-    scrub(identityPanel); identityPanel.replaceChildren(title, body);
+    const copy = el("div", "grow"); copy.append(title, body);
+    scrub(identityPanel); identityPanel.replaceChildren(avatar, copy);
   }
   async function leaveForm() {
     try { return !form || await form.beforeLeave(); }
@@ -145,22 +151,22 @@ export function createPersonalAccountPage(ctx: FeatureContext): FeaturePage {
   }
   function render() {
     if (!current() || operator) return;
-    content.replaceChildren();
+    content.replaceChildren(); secretsBox.replaceChildren();
     if (!dingtalk) {
       dingtalk = createDingtalkBinding({ ...ctx, isCurrent: current }, () => !loading && !acting && !switching && !form?.isBusy() && !keys.isBusy() && !workingAccounts.isBusy());
       void dingtalk.refresh();
     }
-    content.append(dingtalk.node, note("仅当前帐号使用，不继承平台凭据。保存后后台会重新连接，可能中断正在执行的任务。"));
+    content.append(dingtalk.node); secretsBox.append(note("仅当前帐号使用，不继承平台凭据。保存后后台会重新连接，可能中断正在执行的任务。"));
     const actions = el("div", "table-toolbar"), epoch = editorEpoch;
     for (const [key, label] of secrets) actions.append(button("清除 " + label, () => { if (current() && epoch === editorEpoch) void clearSecret(key, label); }));
-    content.append(actions); if (!form) integrationForm();
+    secretsBox.append(actions); if (!form) integrationForm();
   }
   async function refresh() {
     await transition(async () => { await Promise.allSettled([load(), keys.refresh(), workingAccounts.refresh()]); });
   }
   renderIdentity();
   if (!operator) {
-    const actions = el("div", "buttons"); actions.append(button("重新读取", () => { void refresh(); })); header.append(actions);
+    const actions = el("div", "buttons"); actions.append(button("重新读取", () => { void refresh(); }), button("回到任务", () => { if (current()) ctx.navigate("#tasks"); })); header.append(actions);
   }
   return {
     node, refresh, dispose, isBusy: () => current() && busy(), isDirty: () => current() && !!form?.isDirty(),

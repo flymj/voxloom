@@ -19,7 +19,7 @@ function tokens(value: unknown, owner: string): Metadata[] {
   });
 }
 export function createAccessKeys(ctx: FeatureContext, available = () => true): FeaturePage {
-  const node = el("section", "panel personal-panel"), header = el("div", "panel-title"), content = el("div", "personal-panel-body"), once = el("div", "personal-key-once"), message = status();
+  const node = el("section", "account-section personal-panel"), header = el("div", "section-head"), content = el("div", "personal-panel-body"), once = el("div", "personal-key-once"), message = status();
   node.id = "personal-access-keys";
   const owner = ctx.session.user?.userId, operator = ctx.session.operator;
   let disposed = false, loading = false, acting = false, locked = true, epoch = 0, renderEpoch = 0, rows: Metadata[] = [];
@@ -29,9 +29,10 @@ export function createAccessKeys(ctx: FeatureContext, available = () => true): F
   function current() { if (disposed) return false; if (!ctx.isCurrent() || ctx.session.user?.userId !== owner || ctx.session.operator !== operator) { dispose(); return false; } return true; }
   const busy = () => loading || acting;
   function controls() { issue.disabled = locked || busy(); retry.disabled = busy(); for (const control of content.querySelectorAll("button")) control.disabled = locked || busy() || control.dataset.revoked === "true"; }
-  const issue = button("创建 Key", () => { if (current() && available()) void mutate(); }), retry = button("重新读取 Key", () => { if (current() && available()) void refresh(); });
-  header.append(el("h2", "", "个人访问 Key"), issue, retry);
-  node.append(header, note("固定有效期 14 天，仅 chat 权限，用于当前服务的聊天接口。Aerie 适配尚未验证。"), message, once, content);
+  const issue = button("创建 Key", () => { if (current() && available()) void mutate(); }, "text-btn"), retry = button("重新读取 Key", () => { if (current() && available()) void refresh(); }, "text-btn");
+  const tools = el("div", "section-tools"); tools.append(issue, retry);
+  header.append(el("h2", "", "个人访问 Key"), tools);
+  node.append(header, note("Aerie / CLI 凭 Key 识别本人；固定有效期 14 天，仅 chat 权限，用于当前服务的聊天接口。Aerie 适配尚未验证。"), message, once, content);
   if (operator) { issue.remove(); retry.remove(); message.textContent = "平台模式不能管理个人 Key，请使用个人账号登录。"; }
   function render() {
     const ticket = ++renderEpoch; scrub(content);

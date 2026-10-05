@@ -129,7 +129,7 @@ test("task approval target/effect and selected external identity stay read-only 
 for (const status of ["not_connected", "connected", "expired", "revoking", "unsupported"]) test(`cached work account ${status} is not inferred from capability readiness`, async () => {
   const value = accounts(); value[0]!.state = status;
   const h = await featureHarness("./features/personal-account/working-accounts.ts", "createWorkingAccounts", async () => value); await h.page.refresh();
-  expect(h.page.node.querySelectorAll(".personal-state")[0]?.textContent).toContain(({ not_connected: "未连接", connected: "已连接", expired: "已过期", revoking: "撤销中", unsupported: "暂不支持" } as any)[status]); expect(h.calls).toHaveLength(1); h.dispose();
+  expect(h.page.node.querySelectorAll(".account-state")[0]?.textContent).toContain(({ not_connected: "未连接", connected: "已连接", expired: "已过期", revoking: "撤销中", unsupported: "暂不支持" } as any)[status]); expect(h.calls).toHaveLength(1); h.dispose();
 });
 
 for (const invalidation of ["operator", "dispose"]) test(`late owner task detail is scrubbed on ${invalidation}`, async () => {

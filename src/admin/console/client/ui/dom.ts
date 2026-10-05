@@ -22,6 +22,7 @@ const ICON_PATHS: Record<string, ReadonlyArray<IconNode>> = {
   settings: [["path", { d: "M4 7h16M4 17h16" }], ["circle", { cx: "9", cy: "7", r: "3", fill: "white" }], ["circle", { cx: "16", cy: "17", r: "3", fill: "white" }]],
   back: [["path", { d: "M20 12H4m6-6-6 6 6 6" }]],
   arrow: [["path", { d: "M4 12h16m-6-6 6 6-6 6" }]],
+  shield: [["path", { d: "M12 3 5 6v5c0 4.5 3 8 7 10 4-2 7-5.500 7-10V6z" }], ["path", { d: "m9 12 2 2 4-4" }]],
   info: [["circle", { cx: "12", cy: "12", r: "9" }], ["path", { d: "M12 11v6m0-10v.3" }]],
   clock: [["circle", { cx: "12", cy: "12", r: "9" }], ["path", { d: "M12 6v6l4 2" }]],
   model: [["path", { d: "m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10" }]],

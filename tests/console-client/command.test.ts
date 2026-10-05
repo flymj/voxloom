@@ -65,7 +65,7 @@ async function snapshot(root: string): Promise<Record<string, unknown>> {
 
 function run(cwd: string, args: string[], timeout = 15_000, executable = process.execPath) {
   const result = spawnSync(executable, args, {
-    cwd, encoding: "utf8", timeout, killSignal: "SIGKILL",
+    cwd, encoding: "utf8", timeout, killSignal: "SIGKILL", maxBuffer: 16 * 1024 * 1024,
   });
   expect(result.error).toBeUndefined();
   expect(result.signal).toBeNull();
