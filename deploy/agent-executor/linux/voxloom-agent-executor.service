@@ -1,0 +1,38 @@
+[Unit]
+Description=VoxLoom agent executor (dedicated OS account, no access to the admin data)
+After=network.target systemd-tmpfiles-setup.service
+
+[Service]
+Type=simple
+User=@AGENT_USER@
+Group=@AGENT_USER@
+SupplementaryGroups=@LINK_GROUP@
+Environment=HOME=@EXECUTOR_ROOT@
+WorkingDirectory=@EXECUTOR_ROOT@
+LoadCredential=link-secret:@SECRET_FILE@
+ExecStart=@CODE_DIR@/voxloom agent-executor --data-dir @EXECUTOR_ROOT@ --link @LINK_DIR@/executor.sock --secret-file %d/link-secret
+Restart=always
+RestartSec=2s
+# 78 = the executor refused its own configuration (uid 0, bad secret or directory
+# permissions); restarting cannot fix that.
+RestartPreventExitStatus=78
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=@EXECUTOR_ROOT@
+# connect() on a Unix socket only needs write permission on the socket inode, which the
+# link group has (0660), and sockets are exempt from read-only mounts; the directory itself
+# stays read-only so the executor cannot create or replace entries in it.
+ReadOnlyPaths=@LINK_DIR@
+PrivateTmp=yes
+RestrictSUIDSGID=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+UMask=0077
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target
