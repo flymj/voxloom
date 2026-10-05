@@ -191,8 +191,8 @@ describe("navigation convergence", () => {
     expect(h.location.hash).toBe("#tasks/" + uuid); expect(h.root.textContent).toContain("未找到此任务或无法访问");
     expect(mounted(h)).toEqual(["personalTasks"]); expect(h.document.getElementById("agent-search")).toBeNull();
     const before = h.calls.length; h.button("重新读取我的任务").click(); await tick();
-    expect(h.location.hash).toBe("#tasks/" + uuid); expect(h.calls.slice(before).map(call => call.path)).toEqual(["/api/auth/v1/personal-tasks/" + uuid]);
-    h.button("返回我的任务").click(); await tick(); expect(h.location.hash).toBe("#tasks"); expect(mounted(h)).toEqual(["personalTasks"]);
+    expect(h.location.hash).toBe("#tasks/" + uuid); expect(h.calls.slice(before).map(call => call.path)).toEqual(["/api/auth/v1/personal-tasks/" + uuid, "/api/auth/v1/personal-tasks?limit=20", "/api/auth/v1/personal-tasks/summary", "/api/auth/v1/agents"]); // the page now loads the list, counts and agent names beside the task
+    h.button("我的任务").click(); await tick(); expect(h.location.hash).toBe("#tasks"); expect(mounted(h)).toEqual(["personalTasks"]);
     expect(h.calls.some(call => /ops|boards/.test(call.path))).toBe(false);
   });
 

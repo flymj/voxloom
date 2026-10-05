@@ -2,32 +2,52 @@ import type { FeatureContext, FeaturePage } from "../types.ts";
 import { button, el, note, status } from "../../ui/dom.ts";
 import { ApiError } from "../../core/errors.ts";
 import { scrub, uuid } from "../personal-account/metadata.ts";
-import { taskList, taskView } from "./model.ts";
-import { taskDetail, taskRows, type TaskActions } from "./view.ts";
+import { agentKey, homeAgents } from "../home/model.ts";
+import { taskCounts, taskList, taskView, type TaskCounts, type TaskView } from "./model.ts";
+import { taskDetail, type DetailTab, type TaskActions } from "./detail.ts";
+import { attentionNotice, listEmpty, matchesQuery, taskRow, taskToolbar, type TaskFilter } from "./view.ts";
+
+const base = "/api/auth/v1/personal-tasks", agentsPath = "/api/auth/v1/agents";
+/** Filter and search survive the remount that every row selection causes; they are per signed-in user. */
+const memory: { owner: string | undefined; filter: TaskFilter; query: string } = { owner: undefined, filter: "all", query: "" };
+const settle = <T>(promise: Promise<T>) => promise.then(value => ({ ok: true as const, value }), (error: unknown) => ({ ok: false as const, error }));
+
 export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string): FeaturePage {
-  const node = el("section", "page personal-tasks-page"), header = el("header", "page-head"), heading = el("div"), content = el("div", "personal-tasks-content"), message = status();
+  const node = el("section", "page personal-tasks-page participant-tasks"), header = el("header", "page-head"), heading = el("div"), content = el("div", "personal-tasks-content"), message = status();
   node.dataset.design = "v2";
   const owner = ctx.session.user?.userId, operator = ctx.session.operator;
-  let disposed = false, loading = false, acting = false, epoch = 0, renderEpoch = 0;
+  if (memory.owner !== owner) { memory.owner = owner; memory.filter = "all"; memory.query = ""; }
+  let disposed = false, loading = false, acting = false, epoch = 0, renderEpoch = 0, scrolled = false;
+  let list: TaskView[] | null = null, listFailed = false, detail: TaskView | null = null, counts: TaskCounts | null = null, chosen: string | null = taskId ?? null, tab: DetailTab = "result";
+  let names = new Map<string, string>(), namesLoaded = false;
+  let rowsBox: HTMLElement | null = null, foot: HTMLElement | null = null, detailBox: HTMLElement | null = null, shownDetail: string | null = null;
   function dispose() { if (disposed) return; disposed = true; epoch++; renderEpoch++; loading = false; scrub(node); }
   function current() { if (disposed) return false; if (!ctx.isCurrent() || ctx.session.user?.userId !== owner || ctx.session.operator !== operator) { dispose(); return false; } return true; }
-  const retry = button("重新读取我的任务", () => { if (current()) void refresh(); });
-  heading.append(el("h1", "", taskId ? "任务详情" : "我的任务"), note("仅查看由当前账号发起的个人请求。")); header.append(heading, retry);
-  if (taskId) header.append(button("返回我的任务", () => { if (current() && !loading) ctx.navigate("#tasks"); }));
+  const retry = button("重新读取我的任务", () => { if (current()) void refresh(); }, "button small"); retry.hidden = true;
+  const start = button("开始新任务", () => { if (current() && !loading) ctx.navigate("#home"); }, "button primary");
+  heading.append(el("h1", "", "我的任务"), note("网页、Aerie 和钉钉发起的工作，统一归到本人。"));
+  const tools = el("div", "buttons"); tools.append(retry, start); header.append(heading, tools);
   node.append(header, message, content);
-  if (operator) { retry.remove(); message.textContent = "平台模式不能读取个人任务，请使用个人账号登录。"; }
-  const base = "/api/auth/v1/personal-tasks/";
+  if (operator) { retry.remove(); start.remove(); message.textContent = "平台模式不能读取个人任务，请使用个人账号登录。"; }
   function lock(value: boolean) { for (const control of content.querySelectorAll<HTMLButtonElement | HTMLTextAreaElement>("button, textarea")) control.disabled = value; }
+  /** The task the right-hand detail shows: the routed one, else the chosen / first visible row. */
+  function selected(): TaskView | null {
+    if (taskId !== undefined) return detail;
+    const visible = (list ?? []).filter(item => matchesQuery(item, memory.query));
+    const task = visible.find(item => item.id === chosen) ?? visible[0] ?? null; chosen = task?.id ?? null; return task;
+  }
+  function target() { return selected()?.id ?? null; }
   /** One command at a time. A 409 means the view was stale: reload it and say so. */
   async function command(path: string, body: unknown, validate?: () => string | null, confirmText?: string) {
-    if (!current() || acting || loading || !taskId) return;
+    const id = target();
+    if (!current() || acting || loading || !id) return;
     const invalid = validate?.() ?? null; if (invalid) { message.textContent = invalid; return; }
     acting = true; lock(true); message.textContent = "正在提交…";
     const ticket = epoch;
     try {
       if (confirmText && await ctx.dialogs.ask("确认取消任务", confirmText, [["cancel", "返回"], ["yes", "确认取消"]] as const, "cancel") !== "yes") { if (current()) message.textContent = ""; return; }
       if (!current() || ticket !== epoch) return;
-      await ctx.request(base + taskId + path, { method: "POST", body });
+      await ctx.request(base + "/" + id + path, { method: "POST", body });
       acting = false; if (current()) await refresh("已提交，已刷新。");
     } catch (error) {
       if (!current()) return;
@@ -35,28 +55,72 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string): F
       else message.textContent = error instanceof ApiError && error.status === 404 ? "未找到此任务或无法访问。" : error instanceof ApiError && error.status === 400 ? "提交内容无效，请检查后重试。" : "操作未完成，请重新读取并核对状态。";
     } finally { acting = false; if (current()) lock(false); }
   }
+  const revision = () => selected()?.revision ?? 0;
   const actions: TaskActions = {
-    decide: (approvalId, revision, decision) => { void command("/approvals/" + approvalId, { expectedRevision: revision, decision }); },
+    decide: (approvalId, expected, decision) => { void command("/approvals/" + approvalId, { expectedRevision: expected, decision }); },
     resume: () => { void command("/resume", { expectedRevision: revision() }); },
     reply: text => { const answer = text.trim(); void command("/reply", { expectedRevision: revision(), message: answer }, () => !answer ? "请输入回复内容。" : Array.from(answer).length > 4000 ? "回复不能超过 4000 个字符。" : null); },
     cancel: () => { void command("/cancel", {}, undefined, "取消后任务不再继续，已进行的操作不会自动撤回。确认取消？"); },
+    go: hash => { if (current() && !loading) ctx.navigate(hash); },
   };
-  let taskRevision = 0;
-  function revision() { return taskRevision; }
+  const agentName = (task: TaskView) => names.get(agentKey(task.agent));
+  function renderRegion(forceDetail: boolean) {
+    if (!rowsBox || !foot || !detailBox) return;
+    const visible = (list ?? []).filter(item => matchesQuery(item, memory.query)), task = selected(), viewEpoch = renderEpoch;
+    scrub(rowsBox); rowsBox.replaceChildren();
+    if (listFailed) rowsBox.append(listEmpty("任务列表暂时无法读取", "请点击右上角“重新读取我的任务”。"));
+    else if (!visible.length) rowsBox.append(listEmpty("没有匹配的任务", "换个关键词，或切换任务筛选。"));
+    for (const item of visible) rowsBox.append(taskRow(item, agentName(item), item.id === task?.id, () => { if (current() && !loading && viewEpoch === renderEpoch) ctx.navigate("#tasks/" + item.id); }));
+    foot.textContent = listFailed ? "" : visible.length + " 件任务";
+    if (!forceDetail && (task?.id ?? null) === shownDetail) return;
+    scrub(detailBox); detailBox.replaceChildren(); shownDetail = task?.id ?? null;
+    if (!task) { detailBox.append(listEmpty("选择一件任务", "在这里查看进度、处理授权和阅读结果。")); return; }
+    detailBox.append(...taskDetail(task, { caller: ctx.session.user?.displayName || ctx.session.user?.username || "当前账号", agentName: agentName(task), tab, onTab: next => { tab = next; }, actions, interactive: true }));
+  }
+  function render() {
+    scrub(content); content.replaceChildren(); rowsBox = foot = detailBox = null; shownDetail = null;
+    if (!listFailed && list !== null && !list.length && memory.filter === "all" && taskId === undefined) {
+      const empty = el("div", "first-use");
+      empty.append(el("h3", "", "还没有任务"), note("选一个助手，写下要做的事。进度和结果都会保存在这里，需要你处理时也会提醒。"), button("去首页开始", () => { if (current() && !loading) ctx.navigate("#home"); }, "button primary"));
+      content.append(empty); return;
+    }
+    if (counts && counts.attention > 0) content.append(attentionNotice(counts.attention, () => pick("attention")));
+    content.append(taskToolbar({ filter: memory.filter, counts, query: memory.query, pick, search: query => { if (!current()) return; memory.query = query; renderRegion(false); } }));
+    const workspace = el("section", "task-workspace"), left = el("div", "task-list"), head = el("div", "table-head");
+    head.setAttribute("aria-hidden", "true"); head.append(el("span", "", "任务 / 来源"), el("span", "", "状态"), el("span", "", "更新"));
+    rowsBox = el("div", "task-rows"); foot = el("div", "list-foot"); detailBox = el("article", "detail"); detailBox.setAttribute("aria-label", "任务详情");
+    left.append(head, rowsBox, foot); workspace.append(left, detailBox); content.append(workspace);
+    renderRegion(true);
+    if (taskId !== undefined && !scrolled) { scrolled = true; detailBox.scrollIntoView?.({ block: "nearest" }); }
+  }
+  function pick(filter: TaskFilter) { if (!current() || loading || acting || memory.filter === filter) return; memory.filter = filter; void refresh(); }
   async function refresh(notice = "") {
     if (!current() || operator || !owner || loading) return;
-    const ticket = ++epoch; loading = true; retry.disabled = true; renderEpoch++; scrub(content); message.textContent = "正在读取个人任务…";
+    const ticket = ++epoch; loading = true; retry.disabled = true; retry.hidden = true; renderEpoch++; scrub(content); message.textContent = "正在读取个人任务…";
     try {
       uuid(owner); if (taskId !== undefined) uuid(taskId);
-      const value = await ctx.request("/api/auth/v1/personal-tasks" + (taskId === undefined ? "?limit=20" : "/" + taskId));
+      const query = memory.filter === "all" ? "" : "&filter=" + memory.filter;
+      const [one, many, summary, directory] = await Promise.all([
+        taskId === undefined ? Promise.resolve(null) : settle(ctx.request(base + "/" + taskId)),
+        settle(ctx.request(base + "?limit=20" + query)),
+        settle(ctx.request(base + "/summary")),
+        namesLoaded ? Promise.resolve(null) : settle(ctx.request(agentsPath)),
+      ]);
       if (!current() || ticket !== epoch) return;
-      const viewEpoch = ++renderEpoch;
-      const detail = taskId === undefined ? null : taskView(value, owner, taskId); if (detail) taskRevision = detail.revision;
-      content.append(detail === null ? taskRows(taskList(value, owner), id => { if (current() && !loading && viewEpoch === renderEpoch) ctx.navigate("#tasks/" + id); }) : taskDetail(detail, ctx.session.user?.displayName || ctx.session.user?.username || "当前账号", actions));
-      message.textContent = notice;
+      renderEpoch++;
+      let failure: unknown = null;
+      detail = null; list = null; listFailed = false;
+      if (one) { if (!one.ok) failure = one.error; else try { detail = taskView(one.value, owner, taskId); } catch (error) { failure = error; } }
+      if (failure === null) { if (!many.ok) listFailed = true; else try { list = taskList(many.value, owner); } catch { listFailed = true; } }
+      if (failure === null && taskId === undefined && listFailed) failure = many.ok ? new Error("Invalid task") : many.error;
+      if (failure !== null) throw failure;
+      counts = null; if (summary.ok) try { counts = taskCounts(summary.value); } catch { counts = null; }
+      if (directory?.ok) try { names = new Map(homeAgents(directory.value).map(item => [item.key, item.name])); namesLoaded = true; } catch { /* Names are decoration; ids stay hidden. */ }
+      render(); retry.hidden = !listFailed;
+      message.textContent = notice || (listFailed ? "任务列表暂时无法读取，请重新读取。" : "");
     } catch (error) {
       if (current() && ticket === epoch) {
-        scrub(content);
+        scrub(content); retry.hidden = false;
         message.textContent = error instanceof ApiError && (error.status === 404 || error.status === 403) ? "未找到此任务或无法访问。" : error instanceof ApiError && error.status === 503 ? "个人任务服务暂不可用，请稍后明确重新读取。" : "个人任务读取失败，请重新读取。";
       }
     } finally { if (current() && ticket === epoch) { loading = false; retry.disabled = false; } }
