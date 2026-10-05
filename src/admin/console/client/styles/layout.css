@@ -367,3 +367,8 @@
 .account-aside strong { font-weight: 550; color: #526d78; }
 @media (max-width: 1100px) { .account-layout { grid-template-columns: minmax(0, 1fr); gap: 16px; } .account-aside { border-left: 0; border-top: 1px solid var(--line); padding: 16px 0 0; } }
 @media (max-width: 620px) { .account-row { grid-template-columns: 31px minmax(0, 1fr); } .account-row .account-state, .account-row .account-action { grid-column: 2; justify-content: flex-start; } .participant-account .personal-row { padding: 12px 0; } }
+.pick-item { border-bottom: 1px solid var(--line); }
+.pick-item:last-child { border-bottom: 0; }
+.pick-item .pick-service { border-bottom: 0; }
+.pick-item .pick-service:not(:last-child) { padding-bottom: 4px; }
+.pick-item .pick-prompt { margin: 0 8px 14px 84px; }

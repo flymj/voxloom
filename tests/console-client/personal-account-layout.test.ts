@@ -31,6 +31,15 @@ describe("我的账号 09 layout", () => {
     h.dispose();
   });
 
+  test("the advanced details opens when the integration form is dirty or shows an error", async () => {
+    const dirty = await account(); await dirty.page.refresh(); await flush();
+    const details = dirty.page.node.querySelector(".account-advanced"); expect(details.open).toBe(false);
+    dirty.input("integrations-qcaEndpoint", "https://other.test"); expect(details.open).toBe(true); dirty.dispose();
+    const failing = await account(); await failing.page.refresh(); await flush();
+    const closed = failing.page.node.querySelector(".account-advanced"); expect(closed.open).toBe(false);
+    failing.input("integrations-qcaEndpoint", "http://insecure.test"); closed.open = false; failing.button("保存").click(); await flush();
+    expect(closed.open).toBe(true); expect(closed.textContent).toContain("QCA 地址必须使用 HTTPS"); failing.dispose();
+  });
   test("integration secrets sit in a collapsed advanced details and still work", async () => {
     const h = await account(); await h.page.refresh(); await flush();
     const details = h.page.node.querySelector(".account-advanced"); expect(details.tagName).toBe("DETAILS");

@@ -725,3 +725,16 @@ test("summary is strict and the agents port is mandatory output-validated", asyn
   const unwired = new PersonalHttp({ origin, auth: f.accountHttp, service: f.service });
   expect((await response(unwired, request(f.alice, root + "agents"))).status).toBe(503);
 });
+
+test("an oversized agent directory is truncated to 200, own Agents first, in directory order", async () => {
+  const f = await fixture();
+  const row = (owner: string, index: number) => ({ ownerAccountId: owner, agentId: "a" + index, revision: 1, name: "A" + index, access: "public", serviceProfile: null });
+  const items = [...Array.from({ length: 250 }, (_, index) => row(otherId, index)), row(f.alice.user.userId, 900), row(f.alice.user.userId, 901)];
+  const http = new PersonalHttp({ origin, auth: f.accountHttp, service: f.service, agents: () => items as never });
+  const answer = await response(http, request(f.alice, root + "agents"));
+  expect(answer.status).toBe(200);
+  const body = await answer.json() as Array<{ agentId: string }>;
+  expect(body.length).toBe(200);
+  expect(body.slice(0, 4).map(item => item.agentId)).toEqual(["a900", "a901", "a0", "a1"]);
+  expect(body[199]!.agentId).toBe("a197");
+});

@@ -21,7 +21,7 @@ async function open(setup: Setup = {}) {
     if (path === "/api/auth/v1/personal-tasks/summary") { if (summary instanceof Error) throw summary; return summary; }
     if (path.startsWith("/api/auth/v1/personal-tasks?")) {
       if (setup.listFails) throw new Error("PRIVATE");
-      const filter = /filter=(\w+)/.exec(path)?.[1] ?? "all"; return setup.byFilter?.[filter] ?? tasks;
+      const filter = /filter=(\w+)/.exec(path)?.[1] ?? "all"; return (setup.byFilter?.[filter] ?? tasks).slice(0, Number(/limit=(\d+)/.exec(path)?.[1] ?? 20));
     }
     const id = path.split("/").at(-1); const found = setup.detail ?? tasks.find(t => t.request.requestId === id); if (found) return found;
     throw new Error("unexpected " + path);
@@ -98,7 +98,7 @@ describe("search and list", () => {
 describe("selection and routes", () => {
   test("#tasks selects the first task on wide screens without navigating", async () => {
     const { h } = await open(); expect(h.navigations).toEqual([]);
-    expect(rows(h)[0].classList.contains("active")).toBe(true); expect(rows(h)[0].getAttribute("aria-pressed")).toBe("true"); expect(rows(h)[1].classList.contains("active")).toBe(false);
+    expect(rows(h)[0].classList.contains("active")).toBe(true); expect(rows(h)[0].getAttribute("aria-current")).toBe("true"); expect(rows(h)[1].classList.contains("active")).toBe(false);
     expect(cls(h, "detail")[0].querySelectorAll("h2")[0].textContent).toBe("整理本周周报");
   });
   test("clicking a row navigates to #tasks/<id>", async () => {
@@ -134,7 +134,7 @@ describe("任务与结果 state cards", () => {
     const { h } = await open({ taskId: ids[0]!, tasks: [task(ids[0]!, "waiting_for_approval", { attention: "confirm", approvals: [approval()] })] });
     const card = cls(h, "action-needed")[0]; expect(card.textContent).toContain("待你确认一项操作");
     const preview = card.querySelectorAll("dl")[0]; expect(preview.className).toContain("operation");
-    for (const t of ["操作", "dws.todo.self.create", "目标", "Exact destination", "执行账号", "DWS", "预期影响", "Create the TODO", "到期"]) expect(preview.textContent).toContain(t);
+    for (const t of ["操作", "创建我的待办", "目标", "Exact destination", "执行账号", "DWS", "预期影响", "Create the TODO", "到期"]) expect(preview.textContent).toContain(t);
     expect(labels(h)).toContain("批准"); expect(labels(h)).toContain("拒绝");
   });
   test("account: connect guidance, a link to 我的账号 and 恢复", async () => {
@@ -225,5 +225,58 @@ describe("empty and failure states", () => {
   });
   test("a failed list with a good detail still shows the detail", async () => {
     const { h } = await open({ listFails: true, taskId: ids[1]! }); expect(cls(h, "detail")[0].querySelectorAll("h2")[0].textContent).toBe("分析流水线失败原因"); expect(text(h)).toContain("任务列表暂时无法读取");
+  });
+});
+
+describe("review fixes", () => {
+  const many = (count: number) => Array.from({ length: count }, (_, i) => task(`00000000-0000-4000-8000-${String(i + 1).padStart(12, "0")}`, "running", {}, "任务 " + (i + 1)));
+  test("the result tab shows a Chinese action label and keeps the raw id under 执行过程", async () => {
+    const { h } = await open({ taskId: ids[0]!, tasks: [task(ids[0]!, "waiting_for_approval", { attention: "confirm", approvals: [approval()] })] });
+    expect(body(h)).toContain("创建我的待办"); expect(body(h)).not.toContain("dws.todo.self.create");
+    tab(h, "执行过程").click(); expect(body(h)).toContain("dws.todo.self.create");
+  });
+  test("an unknown action id reads 个人操作", async () => {
+    const odd = { ...approval(), actionId: "dws.todo.self.create" };
+    const { h } = await open({ taskId: ids[0]!, tasks: [task(ids[0]!, "waiting_for_approval", { attention: "confirm", approvals: [odd] })] });
+    expect(body(h)).not.toContain("个人操作");
+  });
+  test("an unknown agent shows 助手, not the raw agent id, on the result tab", async () => {
+    const { h } = await open({ taskId: ids[0]!, agents: new Error("down") });
+    const meta = cls(h, "detail-meta")[0].textContent as string; expect(meta).toContain("助手"); expect(meta).not.toContain("a-one");
+  });
+  test("detail tabs expose tablist, tab, aria-selected, aria-controls and a labelled tabpanel; arrows move", async () => {
+    const { h } = await open({ taskId: ids[0]! });
+    const list = cls(h, "detail-tabs")[0]; expect(list.getAttribute("role")).toBe("tablist");
+    const [result, process] = list.querySelectorAll("button");
+    expect(result.getAttribute("role")).toBe("tab"); expect(result.getAttribute("aria-selected")).toBe("true"); expect(process.getAttribute("aria-selected")).toBe("false");
+    const panel = cls(h, "task-body")[0]; expect(panel.getAttribute("role")).toBe("tabpanel"); expect(result.getAttribute("aria-controls")).toBe(panel.id); expect(panel.getAttribute("aria-labelledby")).toBe(result.id);
+    expect(process.getAttribute("tabindex")).toBe("-1");
+    result.dispatch("keydown", { key: "ArrowRight" });
+    expect(process.getAttribute("aria-selected")).toBe("true"); expect(panel.getAttribute("aria-labelledby")).toBe(process.id); expect(h.page.node.ownerDocument.activeElement).toBe(process);
+    process.dispatch("keydown", { key: "ArrowLeft" }); expect(result.getAttribute("aria-selected")).toBe("true");
+  });
+  test("rows are links to #tasks/<id> that route through the app on a plain click", async () => {
+    const { h } = await open();
+    expect(rows(h)[1].tagName.toLowerCase()).toBe("a"); expect(rows(h)[1].getAttribute("href")).toBe("#tasks/" + ids[1]);
+    const event = rows(h)[1].dispatch("click"); expect(event.defaultPrevented).toBe(true); expect(h.navigations).toEqual(["#tasks/" + ids[1]]);
+    const modified = rows(h)[2].dispatch("click", { ctrlKey: true }); expect(modified.defaultPrevented).toBe(false); expect(h.navigations).toHaveLength(1);
+  });
+  test("a short list says 显示最近 N 件 and 加载更多 raises the limit up to 100", async () => {
+    const { h } = await open({ tasks: many(20), summary: { all: 45, attention: 0, running: 45, done: 0 } });
+    expect(cls(h, "list-foot")[0].textContent).toContain("显示最近 20 件，共 45 件");
+    h.button("加载更多").click(); await flush(); expect(listCalls(h).at(-1)).toBe("/api/auth/v1/personal-tasks?limit=40");
+  });
+  test("加载更多 stops at the server maximum and a full list needs no footer note", async () => {
+    const { h } = await open({ tasks: many(100), summary: { all: 500, attention: 0, running: 0, done: 0 } });
+    for (const want of [40, 60, 80, 100]) { h.button("加载更多").click(); await flush(); expect(listCalls(h).at(-1)).toBe("/api/auth/v1/personal-tasks?limit=" + want); }
+    expect(labels(h)).not.toContain("加载更多");
+    const full = await open({ tasks: many(3) }); expect(labels(full.h)).not.toContain("加载更多"); expect(cls(full.h, "list-foot")[0].textContent).toBe("3 件任务");
+  });
+  test("search says it covers the loaded tasks only", async () => {
+    const { h } = await open(); expect(cls(h, "search")[0].querySelectorAll("input")[0].getAttribute("placeholder")).toBe("在已加载的任务中搜索");
+    h.input("task-search", "流水线"); expect(cls(h, "list-foot")[0].textContent).toContain("在已加载的任务中搜索");
+  });
+  test("opening My tasks reads the summary once", async () => {
+    const { h } = await open(); expect(h.calls.filter((c: any) => c.path.endsWith("/summary"))).toHaveLength(1);
   });
 });

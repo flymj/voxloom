@@ -50,7 +50,8 @@ export function taskView(value: unknown, owner: string, expectedId?: string): Ta
   if (result !== null && state !== "completed") throw new Error("Invalid task");
   return { id, owner: userId, question, result, attention, title: dto.title === undefined ? (input.split(/\r?\n/).find(line => line.trim()) ?? "").trim().slice(0, 80) : text(dto.title, 160), input, source: sourceProvider, agent: agentRef, state, createdAt: integer(request.createdAt), revision: integer(request.revision, 1), revokedAt: nullableInteger(request.revokedAt), pins, approvals };
 }
-export function taskList(value: unknown, owner: string): TaskView[] { const tasks = list(value, 20).map(item => taskView(item, owner)); unique(tasks.map(item => item.id)); return tasks; }
+export const TASK_LIST_MAX = 100;
+export function taskList(value: unknown, owner: string): TaskView[] { const tasks = list(value, TASK_LIST_MAX).map(item => taskView(item, owner)); unique(tasks.map(item => item.id)); return tasks; }
 
 export interface TaskCounts { all: number; attention: number; running: number; done: number }
 /** Strict read of GET /personal-tasks/summary. A malformed answer is an error, never a guess. */

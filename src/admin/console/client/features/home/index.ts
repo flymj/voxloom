@@ -6,6 +6,7 @@ import { scrub, uuid } from "../personal-account/metadata.ts";
 import { taskList, type TaskView } from "../personal-tasks/model.ts";
 import { relativeTime } from "../personal-tasks/badge.ts";
 import { taskBadgeNode } from "../personal-tasks/badge-view.ts";
+import { taskLink } from "../personal-tasks/view.ts";
 import { agentKey, homeAgents, type HomeAgent } from "./model.ts";
 
 const maximumInput = 65536;
@@ -73,11 +74,18 @@ export function createHomePage(ctx: FeatureContext): FeaturePage {
     if (profile?.specialty) name.append(el("span", "agent-specialty", profile.specialty));
     copy.append(name);
     if (profile?.intro) copy.append(el("p", "pick-intro", profile.intro));
-    if (profile?.example) {
-      const example = profile.example;
-      copy.append(button("你可以问：" + example, () => { if (!current() || submitting) return; choose(agent.key); textarea.value = example; sync(); textarea.focus(); }, "pick-prompt"));
-    }
     row.append(copy); return row;
+  }
+  /** Outside the radio's label, so the example does not join the radio's accessible name. */
+  function exampleButton(agent: HomeAgent): HTMLButtonElement {
+    const example = agent.profile?.example ?? "";
+    return button("你可以问：" + example, () => {
+      if (!current() || submitting) return;
+      choose(agent.key);
+      // An example never overwrites what the person has typed: it goes on a new line.
+      textarea.value = textarea.value.trim() ? textarea.value.replace(/\s+$/u, "") + "\n" + example : example;
+      sync(); textarea.focus();
+    }, "pick-prompt");
   }
   function renderPicker() {
     scrub(picker); picker.replaceChildren(el("h2", "", "选择助手"));
@@ -90,7 +98,11 @@ export function createHomePage(ctx: FeatureContext): FeaturePage {
       picker.append(empty); return;
     }
     const list = el("div", "pick-list"); list.setAttribute("role", "radiogroup"); list.setAttribute("aria-label", "选择助手");
-    for (const agent of agents) list.append(card(agent));
+    for (const agent of agents) {
+      const item = el("div", "pick-item"); item.append(card(agent));
+      if (agent.profile?.example) item.append(exampleButton(agent));
+      list.append(item);
+    }
     picker.append(list);
   }
   function renderRecent() {
@@ -104,7 +116,7 @@ export function createHomePage(ctx: FeatureContext): FeaturePage {
     const names = new Map(agents.map(item => [item.key, item.name]));
     const list = el("div", "recent-list");
     for (const item of tasks) {
-      const row = button("", () => { if (current()) ctx.navigate("#tasks/" + item.id); }, "recent-row");
+      const row = taskLink("#tasks/" + item.id, () => { if (current()) ctx.navigate("#tasks/" + item.id); }); row.className = "recent-row";
       const name = names.get(agentKey(item.agent));
       row.append(el("span", "recent-title", item.title || "（未命名任务）"), el("span", "recent-agent", name ?? ""), taskBadgeNode(item), el("span", "recent-time", relativeTime(item.createdAt)));
       list.append(row);

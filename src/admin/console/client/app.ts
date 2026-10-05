@@ -565,17 +565,23 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
   }
   const personalTasksBase = "/api/auth/v1/personal-tasks";
   /** Participant badge: summary.attention, hidden at 0 or whenever the count cannot be read. */
+  function showAttention(count: number) {
+    const badge = attentionBadge; if (!badge) return;
+    badge.replaceChildren();
+    if (count > 0) { badge.append(String(count), el("span", "visually-hidden", "，" + count + " 件待处理")); }
+    badge.hidden = count <= 0;
+  }
+  const attentionCount = (value: unknown): number => { const count = (value as { attention?: unknown } | null)?.attention; return typeof count === "number" && Number.isSafeInteger(count) && count > 0 ? count : 0; };
+  /** My tasks reads the summary itself on every render and action; the shell then reuses that answer instead of asking again. */
+  const tasksPageActive = () => { const value = route(currentHash); return value.page === "task" || (value.page === "feature" && value.key === "personalTasks"); };
   async function refreshAttention() {
-    const badge = attentionBadge;
-    if (!ready || audience !== "participant" || !badge) return;
+    if (!ready || audience !== "participant" || !attentionBadge) return;
     const epoch = generation, sequence = ++attentionEpoch;
-    const apply = (count: number) => { if (attentionBadge === badge) { badge.textContent = count > 0 ? String(count) : ""; badge.hidden = count <= 0; } };
     try {
-      const value = await request(personalTasksBase + "/summary") as { attention?: unknown } | null;
+      const value = await request(personalTasksBase + "/summary");
       if (!current(epoch) || sequence !== attentionEpoch) return;
-      const count = value?.attention;
-      apply(typeof count === "number" && Number.isSafeInteger(count) && count > 0 ? count : 0);
-    } catch { if (current(epoch) && sequence === attentionEpoch) apply(0); }
+      showAttention(attentionCount(value));
+    } catch { if (current(epoch) && sequence === attentionEpoch) showAttention(0); }
   }
   function fallbackTarget(): readonly [string, string] { return audience === "participant" ? ["返回首页", "#home"] : ["返回 Agents", "#agents"]; }
   /** Participant sidebar highlight: everything outside Home / 我的任务 / 我的账号 belongs to the configuration area. */
@@ -639,11 +645,13 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
         guard();
         try {
           const value = await request(path, options); guard();
+          if (path === personalTasksBase + "/summary" && (!options?.method || options.method === "GET")) { attentionEpoch++; showAttention(attentionCount(value)); }
           // A personal-task command changes what needs attention; the badge must not wait for navigation.
-          if (options?.method && options.method !== "GET" && path.startsWith(personalTasksBase)) void refreshAttention();
+          // On My tasks the page re-reads the summary right after the command, which updates the badge.
+          else if (options?.method && options.method !== "GET" && path.startsWith(personalTasksBase) && !tasksPageActive()) void refreshAttention();
           return value;
         }
-        catch (error) { guard(); throw error; }
+        catch (error) { guard(); if (path === personalTasksBase + "/summary") { attentionEpoch++; showAttention(0); } throw error; }
       },
       notify: message => { guard(); notice(message); },
       navigate: hash => { guard(); void navigate(hash); },
@@ -721,7 +729,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       if (breadcrumbRoot) breadcrumbRoot.textContent = group?.label ?? (value.page === "task" ? "任务" : "工作空间");
       if (breadcrumbPage) breadcrumbPage.textContent = value.page === "feature" ? value.key === "agentWorkspace" ? "Agents / 工作区" : group?.views.find(child => child.key === value.key)?.label ?? features[value.key].label : value.page === "task" ? "任务详情" : value.page === "not-found" ? "未找到页面" : "Agents";
     }
-    void refreshAttention();
+    if (!tasksPageActive()) void refreshAttention();
     if (value.page === "feature") { listUI = null; renderFeature(value); return; }
     if (value.page === "task") { listUI = null; renderFeature({ page: "feature", root: "tasks", view: "mine", key: "personalTasks" }, value.id); return; }
     if (value.page === "home") { listUI = null; renderFeature({ page: "feature", root: "home", key: "home" }); return; }

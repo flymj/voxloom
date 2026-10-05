@@ -116,12 +116,15 @@ export function createPersonalAccountPage(ctx: FeatureContext): FeaturePage {
       throw new Error("读取失败");
     } finally { if (ticket === loadEpoch) loading = false; }
   }
+  /** Keep the advanced section open while the integration form holds a draft or an error. */
+  function openAdvanced() { if (current()) advanced.open = true; }
+  advanced.addEventListener("input", () => { if (form?.isDirty()) openAdvanced(); });
   function integrationForm() {
     const epoch = editorEpoch; let completed = false;
     // A completed save may replace the form and start a binding reread without
     // cancelling the original Save-and-leave transaction.
     form = createFeatureForm({ ...ctx, isCurrent: () => current() && (completed || (!dingtalk?.isBusy() && !keys.isBusy() && !workingAccounts.isBusy() && epoch === editorEpoch)), guard: () => guard(epoch) }, {
-      id: "integrations", title: "个人集成", autoScroll: false, fields: [
+      id: "integrations", title: "个人集成", autoScroll: false, onError: openAdvanced, fields: [
         { key: "qcaEndpoint", label: "QCA HTTPS 地址", kind: "url", hint: "仅 HTTPS，不能含用户名、密码、查询参数或片段。空白会清除地址。" },
         ...secrets.map(([key, label]) => ({ key, label, kind: "password" as const, hint: (integrations[key + "Configured"] ? "已配置" : "未配置") + "；留空保留，填入新值替换。" })),
       ], initial: { qcaEndpoint: string(integrations.qcaEndpoint) }, validate(values) {

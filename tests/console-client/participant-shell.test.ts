@@ -89,18 +89,28 @@ describe("participant nav badge", () => {
   test("shows summary.attention and is hidden at 0", async () => {
     const shown = await signedIn({ attention: 3 });
     expect(shown.h.calls.some(call => call.path === summaryPath)).toBe(true);
-    expect(badge(shown.h).textContent).toBe("3"); expect(badge(shown.h).hidden).toBe(false);
-    expect(shown.h.button("我的任务").textContent).toBe("我的任务3");
+    expect(badge(shown.h).textContent).toBe("3，3 件待处理"); expect(badge(shown.h).querySelectorAll("*").find(node => node.className === "visually-hidden")!.textContent).toBe("，3 件待处理"); expect(badge(shown.h).hidden).toBe(false);
+    expect(shown.h.button("我的任务").textContent).toBe("我的任务3，3 件待处理");
     const none = await signedIn({ attention: 0 });
     expect(badge(none.h).hidden).toBe(true); expect(badge(none.h).textContent).toBe("");
   });
 
+  test("opening My tasks reads the summary once (the page's read also feeds the badge)", async () => {
+    const owner = "c59e39d3-9e1a-4fd4-9fb3-23c9d2399cdd", state = { attention: 2 };
+    const h = await harness({ hash: "#tasks", stored: restored, transport: path => path.endsWith("/session") ? Promise.resolve(Response.json({ operator: false, user: { userId: owner, username: "owner", enabled: true } }))
+      : path.endsWith("/personal-tasks/summary") ? Promise.resolve(Response.json({ all: 2, attention: state.attention, running: 0, done: 0 }))
+      : path.includes("/personal-tasks?") || path.endsWith("/api/auth/v1/agents") ? Promise.resolve(Response.json([])) : undefined });
+    for (let i = 0; i < 20; i++) await tick();
+    expect(h.calls.filter(call => call.path === summaryPath)).toHaveLength(1);
+    expect(badge(h).textContent).toBe("2，2 件待处理");
+  });
+
   test("refreshes on navigation and hides again when the count drops or the read fails", async () => {
     const { h, state } = await signedIn({ attention: 2 });
-    expect(badge(h).textContent).toBe("2");
-    state.attention = 5; h.button("我的账号").click(); await tick(); expect(badge(h).textContent).toBe("5");
+    expect(badge(h).textContent).toBe("2，2 件待处理");
+    state.attention = 5; h.button("我的账号").click(); await tick(); expect(badge(h).textContent).toBe("5，5 件待处理");
     state.attention = 0; h.button("首页").click(); await tick(); expect(badge(h).hidden).toBe(true);
-    state.attention = 4; h.button("我的任务").click(); await tick(); expect(badge(h).textContent).toBe("4");
+    state.attention = 4; h.button("我的任务").click(); await tick(); expect(h.location.hash).toBe("#tasks");
     state.fail = true; h.button("首页").click(); await tick(); expect(badge(h).hidden).toBe(true); expect(badge(h).textContent).toBe("");
   });
 
@@ -111,7 +121,7 @@ describe("participant nav badge", () => {
     expect(gates.length).toBe(2);
     gates[1]!(Response.json({ all: 1, attention: 7, running: 0, done: 0 })); await tick();
     gates[0]!(Response.json({ all: 1, attention: 1, running: 0, done: 0 })); await tick();
-    expect(badge(h).textContent).toBe("7");
+    expect(badge(h).textContent).toBe("7，7 件待处理");
   });
 });
 

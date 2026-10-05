@@ -35,7 +35,7 @@ describe("participant shell structure", () => {
     const counts = byClass(nav, "nav-count");
     expect(counts.length).toBeGreaterThan(0);
     for (const count of counts) expect(count.parentNode.tagName.toLowerCase()).toBe("button");
-    expect(counts.some((count: any) => count.parentNode.parentNode === nav && count.parentNode.textContent.startsWith("我的任务") && count.textContent === "2")).toBe(true);
+    expect(counts.some((count: any) => count.parentNode.parentNode === nav && count.parentNode.textContent.startsWith("我的任务") && count.textContent === "2，2 件待处理")).toBe(true);
     for (const name of ["brand", "workspace-label", "rail-help", "rail-person"]) expect(within(first(sidebar, name), "sidebar"), name).toBe(true);
     expect(first(sidebar, "brand").querySelectorAll("*").filter((n: any) => hasClass(n.parentNode, "brand-symbol")).length).toBe(3);
     expect(childOf(first(sidebar, "avatar"), "rail-person")).toBe(true);
@@ -62,7 +62,7 @@ describe("home structure", () => {
     expect(childOf(first(page, "home-compose"), "home-grid")).toBe(true);
     const list = first(first(page, "home-picker"), "pick-list");
     const cards = byClass(list, "pick-service");
-    expect(cards.length).toBe(1); expect(cards[0].parentNode).toBe(list);
+    expect(cards.length).toBe(1); expect(cards[0].parentNode.parentNode).toBe(list);
     for (const part of ["agent-portrait", "pick-name", "pick-intro"]) expect(within(first(cards[0], part), "pick-service"), part).toBe(true);
     expect(cards[0].querySelectorAll("input").filter((n: any) => n.type === "radio").length).toBe(1);
     const composer = first(first(page, "home-compose"), "composer");
@@ -115,7 +115,7 @@ describe("tasks structure", () => {
     // detail: top (badge + id), title, tabs, body
     expect(childOf(first(detail, "detail-top"), "detail")).toBe(true);
     expect(within(first(first(detail, "detail-top"), "badge"), "detail-top")).toBe(true);
-    const tabs = first(detail, "detail-tabs"); expect(tabs.tagName.toLowerCase()).toBe("nav");
+    const tabs = first(detail, "detail-tabs"); expect(tabs.tagName.toLowerCase()).toBe("div"); expect(tabs.getAttribute("role")).toBe("tablist");
     expect(tabs.querySelectorAll("button").map((b: any) => b.textContent)).toEqual(["任务与结果", "执行过程"]);
     expect(hasClass(tabs.querySelectorAll("button")[0], "active")).toBe(true);
     const body = first(detail, "task-body"); expect(childOf(body, "detail")).toBe(true);

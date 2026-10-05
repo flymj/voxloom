@@ -4,7 +4,7 @@ import { AccountHttpError, readAccountJson } from "../http.ts";
 import { PersonalControlError } from "./control-validation.ts";
 import {
   personalAccountsSchema, personalAccountSchema, personalAuthSessionSchema, personalCallbackSchema,
-  personalAgentsSchema, personalDecisionSchema, personalEmptySchema, personalReplySchema, personalResumeSchema, personalTaskCreateSchema,
+  personalAgentsSchema, PERSONAL_AGENTS_MAX, personalDecisionSchema, personalEmptySchema, personalReplySchema, personalResumeSchema, personalTaskCreateSchema,
   personalTaskFilterSchema, personalTaskSchema, personalTaskSummarySchema, personalUuidSchema,
   type PersonalAgentView, type PersonalHttpAuth, type PersonalHttpService, type PersonalTaskFilter,
 } from "./http-contract.ts";
@@ -129,6 +129,13 @@ function listQuery(url: URL, selected: Route): { limit: number; filter?: Persona
     } else result.filter = input(personalTaskFilterSchema, match[2]);
   }
   return result;
+}
+
+/** Keeps the directory order, but the caller's own Agents come first, then truncates to the Console cap. Never fails the schema on size. */
+function cappedAgents(items: PersonalAgentView[], userId: string): PersonalAgentView[] {
+  if (!Array.isArray(items) || items.length <= PERSONAL_AGENTS_MAX) return items;
+  const own = items.filter(item => item.ownerAccountId === userId);
+  return [...own, ...items.filter(item => item.ownerAccountId !== userId)].slice(0, PERSONAL_AGENTS_MAX);
 }
 
 async function emptyBody(request: Request): Promise<void> {
@@ -258,7 +265,7 @@ export class PersonalHttp {
         }
         case "tasks": return await reply(() => filter === undefined ? this.service.tasks(userId, limit) : this.service.tasks(userId, limit, filter), z.array(taskSchema).max(limit));
         case "taskSummary": return await reply(() => this.service.taskSummary(userId), personalTaskSummarySchema);
-        case "agents": return await reply(async () => { if (this.agents === null) throw new Error("agents unavailable"); return this.agents(userId); }, personalAgentsSchema);
+        case "agents": return await reply(async () => { if (this.agents === null) throw new Error("agents unavailable"); return cappedAgents(this.agents(userId), userId); }, personalAgentsSchema);
         case "task": return await reply(() => this.service.task(userId, selected.id), taskSchema);
         case "resumeTask": {
           const data = input(personalResumeSchema, body);
