@@ -11,7 +11,7 @@ The user stopped development and requested a commit/push handoff. This is a WIP 
 
 ## Next work
 
-Start Task 1 of ../../plans/2026-10-05-general-agent-personal-tools-composition.md. None of that plan's four implementation tasks has been started. The isolated SDD workspace was only initialized and its Task 1 brief extracted.
+Tasks 1–4 of ../../plans/2026-10-05-general-agent-personal-tools-composition.md are implemented and reviewed on Runtime branch `feat/general-personal-tools` (local commits only); see composition-progress.md for commits, validation and open items. Next: the plan's dependent projects 1–5.
 
 Do not apply task5-fix2-proposed-production.patch: it is an UNAPPLIED historical proposal rejected by automatic approval review and superseded by the general-agent architecture. Do not loosen machine isolation to make library tests pass.
 
