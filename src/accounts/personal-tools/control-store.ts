@@ -4,7 +4,7 @@ import { isAsyncFunction, isProxy } from "node:util/types";
 import { closeSync, constants, lstatSync, mkdirSync, openSync, readSync, realpathSync } from "node:fs";
 import { isAbsolute, join, normalize, parse } from "node:path";
 import { preparePersonalAction } from "./actions.ts";
-import { PERSONAL_ACTION_CATALOG_REVISION, type PersonalAccountPin, type PersonalAccountView, type PersonalAuthSessionRecord, type PersonalAuthSessionStatus,
+import { isRehearsalSource, PERSONAL_ACTION_CATALOG_REVISION, type PersonalAccountPin, type PersonalAccountView, type PersonalAuthSessionRecord, type PersonalAuthSessionStatus,
   type PersonalActionId, type PersonalAdmissionInput, type PersonalApprovalClass, type PersonalApprovalView,
   type PersonalAuthoritativeOperation, type PersonalAuthoritativeRequest, type PersonalCandidate,
   type PersonalCapability, type PersonalControlStoreOptions, type PersonalExternalIdentity,
@@ -400,7 +400,7 @@ function approvalView(row: ApprovalRow): PersonalApprovalView {
   const operation = JSON.parse(row.operation_json) as PersonalOperationView;
   return { approvalId: row.approval_id, requestId: row.request_id, operationId: row.operation_id,
     operationRevision: row.operation_revision, actionId: operation.actionId, digest: operation.digest,
-    provider: operation.provider, bindingGeneration: operation.bindingGeneration!, approvalClass: operation.approvalClass,
+    provider: operation.provider, bindingGeneration: operation.bindingGeneration, approvalClass: operation.approvalClass,
     targetSummary: operation.targetSummary, effectSummary: operation.effectSummary,
     revision: row.revision, state: row.state as PersonalApprovalView["state"], createdAt: row.created_at, expiresAt: row.expires_at };
 }
@@ -427,17 +427,25 @@ export class PersonalControlStore {
   readonly #claims = new WeakMap<PersonalProviderClaim, ClaimOwner>();
   readonly #intents = new WeakMap<PersonalProcessIntent, IntentOwner>();
   readonly #runtimeClaims = new WeakMap<PersonalRuntimeClaim, RuntimeOwner>();
-  private constructor(db: Database, isUserEnabled: (userId: string) => boolean, readOnly = false) {
-    this.#db = db; this.#isUserEnabled = isUserEnabled; this.#readOnly = readOnly;
+  private constructor(db: Database, isUserEnabled: (userId: string) => boolean, readOnly = false, rehearsal = false) {
+    this.#db = db; this.#isUserEnabled = isUserEnabled; this.#readOnly = readOnly; this.#rehearsal = rehearsal;
   }
   readonly #readOnly: boolean;
+  /**
+   * Rehearsal (演练) store: fixed when the store is opened, never changed. It is the store half of the rehearsal
+   * authorization seam: only here may a request admitted with a rehearsal source be operated without a pinned account.
+   * A store opened without it treats rehearsal rows as inert (no operation can become active), and a rehearsal store
+   * never operates a real row without its account, so neither mode can drive the other's requests.
+   */
+  readonly #rehearsal: boolean;
   readonly #db: Database;
   readonly #isUserEnabled: (userId: string) => boolean;
 
   static open(platformRoot: string, options: PersonalControlStoreOptions): PersonalControlStore {
     return guarded(() => {
-      const opts = fields(options, ["isUserEnabled"]);
-      if (typeof opts.isUserEnabled !== "function") fail("INVALID_INPUT");
+      const rehearsal = options !== null && typeof options === "object" && Object.hasOwn(options, "rehearsal");
+      const opts = fields(options, rehearsal ? ["isUserEnabled", "rehearsal"] : ["isUserEnabled"]);
+      if (typeof opts.isUserEnabled !== "function" || (rehearsal && opts.rehearsal !== true)) fail("INVALID_INPUT");
       const path = storagePath(platformRoot);
       let db: Database | undefined;
       try {
@@ -461,7 +469,7 @@ export class PersonalControlStore {
         // Change journaling only after rejecting unsupported databases without rewriting them.
         database.exec("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;");
         for (const suffix of ["", "-wal", "-shm", "-journal"]) privateFile(path + suffix);
-        return new PersonalControlStore(database, opts.isUserEnabled.bind(options) as (userId: string) => boolean);
+        return new PersonalControlStore(database, opts.isUserEnabled.bind(options) as (userId: string) => boolean, false, rehearsal);
       } catch (error) {
         try { db?.close(); } catch { /* Keep cleanup details out of errors. */ }
         throw error;
@@ -634,7 +642,17 @@ export class PersonalControlStore {
     if (!frozen || frozen.descriptor_json !== JSON.stringify(current)) fail("CONFLICT");
     return current;
   }
+  /** A request admitted in rehearsal, read by a store that is itself in rehearsal. False for every other combination. */
+  #rehearsalRow(row: RequestRow): boolean {
+    return this.#rehearsal && isRehearsalSource(JSON.parse(row.source_json) as PersonalRequestSource);
+  }
+  /** Whether this request is a rehearsal request AND this store is a rehearsal store (the condition of the rehearsal seam). */
+  isRehearsalRequest(userId: string, requestId: string): boolean {
+    return this.#decision(userId, undefined, () => this.#rehearsalRow(this.#request(userId, requestId)));
+  }
   #usable(row: RequestRow, descriptor: FrozenAction, pin: PinRow): void {
+    // Rehearsal seam: no real account exists or is consulted; the request's pins stay null for good.
+    if (this.#rehearsalRow(row)) return;
     if (pin.generation === null) fail("CONFLICT");
     const account = this.#binding(row.user_id, descriptor.provider, pin.generation);
     if (!samePrincipal(pin.identity_json, JSON.stringify(account.identity))
@@ -1187,17 +1205,19 @@ export class PersonalControlStore {
         if (matches.length !== 1 || row.user_id !== userId || row.admission_json !== value.admission) fail("CONFLICT");
         return this.#requestView(row);
       }
+      // The source decides the mode, and only a store opened in the same mode may admit it.
+      if (isRehearsalSource(value.source) !== this.#rehearsal) fail("INVALID_INPUT");
       const descriptors = value.policy.actionIds.map(catalogAction);
       const providers = [...new Set(descriptors.map((d) => d.provider))].sort();
       const accounts = providers.map((p) => this.#ensureAccount(userId, p));
-      if (accounts.some((account) => account.state === "revoking")) fail("CONFLICT");
+      if (!this.#rehearsal && accounts.some((account) => account.state === "revoking")) fail("CONFLICT");
       const requestId = randomUUID();
       this.#db.query(`INSERT INTO personal_requests(request_id,user_id,source_key,idempotency_key,admission_json,
         source_json,agent_json,input,input_digest,policy_json,catalog_revision,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`)
         .run(requestId, userId, value.sourceKey, value.idempotencyKey, value.admission, JSON.stringify(value.source),
           JSON.stringify(value.agent), value.input, value.digest, JSON.stringify(value.policy), value.policy.catalogRevision, time);
       for (const account of accounts) {
-        const connected = account.state === "connected";
+        const connected = account.state === "connected" && !this.#rehearsal; // a rehearsal request never pins a real account
         this.#db.query("INSERT INTO personal_request_accounts(request_id,user_id,provider,generation,identity_json) VALUES(?,?,?,?,?)")
           .run(requestId, userId, account.provider, connected ? account.generation : null, connected ? account.identity_json : null);
       }
@@ -1430,7 +1450,7 @@ export class PersonalControlStore {
         return operationView(existing);
       }
       const pin = this.#pin(requestId, descriptor.provider);
-      if (this.#account(userId, descriptor.provider)?.state === "revoking") fail("CONFLICT");
+      if (!this.#rehearsalRow(row) && this.#account(userId, descriptor.provider)?.state === "revoking") fail("CONFLICT");
       if (pin.generation !== null) this.#usable(row, descriptor, pin);
       const operationId = randomUUID();
       this.#db.query(`INSERT INTO personal_operations(operation_id,request_id,call_id,admission_json,action_id,provider,

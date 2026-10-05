@@ -48,6 +48,12 @@ export interface PersonalTaskView {
    * the field, and no public endpoint carries it. Process memory only (like `result`): lost on restart.
    */
   operations?: PersonalOperationView[] | undefined;
+  /**
+   * Present (true) only on a rehearsal task (演练模式): it ran, or would run, against synthetic data and executed no real
+   * operation. Durable (derived from the admitted source), so it is still reported after the mode is turned off. Absent
+   * on every real task, so real-mode views are unchanged.
+   */
+  rehearsal?: true | undefined;
 }
 export type PersonalOperationJson = null | boolean | number | string | PersonalOperationJson[] | { [key: string]: PersonalOperationJson };
 export interface PersonalOperationView {
@@ -58,6 +64,8 @@ export interface PersonalOperationView {
   result: PersonalOperationJson | null;
   truncated: boolean;
   completedAt: number;
+  /** Present (true) only for an operation the rehearsal driver answered: synthetic result, nothing real executed. */
+  rehearsal?: true | undefined;
 }
 /** Per task and per result bounds of the in-memory operation store and of the view. */
 export const OPERATIONS_PER_TASK_MAX = 20;
@@ -67,7 +75,11 @@ export type PersonalTaskStatus = PersonalTaskView["status"];
 export type PersonalTaskAttention = "reply" | "confirm" | "account";
 export type PersonalTaskFilter = "all" | "attention" | "running" | "done";
 export const PERSONAL_TASK_FILTERS = ["all", "attention", "running", "done"] as const satisfies readonly PersonalTaskFilter[];
-export interface PersonalTaskSummary { all: number; attention: number; running: number; done: number }
+export interface PersonalTaskSummary {
+  all: number; attention: number; running: number; done: number;
+  /** Present (true) only while the service runs in rehearsal mode; this is how Home and 我的任务 learn the mode. */
+  rehearsal?: true | undefined;
+}
 /** Stored in `result.text` at most; the view rejects anything longer. */
 export const RESULT_TEXT_MAX = 20_000;
 export const TITLE_MAX = 80;
@@ -170,6 +182,7 @@ export const personalAccountSchema = z.object({
   provider, generation: integer, state: z.enum(["not_connected", "connected", "expired", "revoking", "unsupported"]),
   identity: identity.nullable(), checkedAt: integer.nullable(), capabilities: z.array(capability).max(2),
   runtime: providerRuntime.optional(),
+  rehearsal: z.literal(true).optional(),
 }).strict().refine(value => {
   const expected = value.provider === "a1" ? ["a1", "acode"] : ["dws"];
   return value.capabilities.length === expected.length && expected.every(id => value.capabilities.some(item => item.id === id));
@@ -215,7 +228,7 @@ const taskRequest = z.object({
 }).strict() satisfies z.ZodType<PersonalTaskRequest>;
 const approval = z.object({
   operationId: personalUuidSchema, requestId: personalUuidSchema, actionId, digest, provider,
-  bindingGeneration: positive, approvalClass: z.enum(["admission", "caller_exact"]),
+  bindingGeneration: positive.nullable(), approvalClass: z.enum(["admission", "caller_exact"]),
   targetSummary: text(1024), effectSummary: text(1024), approvalId: personalUuidSchema,
   operationRevision: positive, revision: positive, state: z.enum(["pending", "approved", "consumed", "rejected"]),
   createdAt: integer, expiresAt: integer,
@@ -236,6 +249,7 @@ const operationResult = z.custom<PersonalOperationJson>(value => boundedJson(val
 const operation = z.object({
   operationId: personalUuidSchema, actionId, outcome: z.enum(["completed", "failed", "unknown", "cancelled"]),
   result: operationResult.nullable(), truncated: z.boolean(), completedAt: integer,
+  rehearsal: z.literal(true).optional(),
 }).strict().refine(value => value.result === null || value.outcome === "completed") satisfies z.ZodType<PersonalOperationView>;
 export const personalTaskSchema = z.object({
   request: taskRequest,
@@ -248,12 +262,13 @@ export const personalTaskSchema = z.object({
   attention: z.enum(["reply", "confirm", "account"]).nullable(),
   title: text(TITLE_MAX * 2),
   operations: z.array(operation).max(OPERATIONS_PER_TASK_MAX).optional(),
+  rehearsal: z.literal(true).optional(),
 }).strict().refine(value => value.approvals.every(item => item.requestId === value.request.requestId)
   && (value.question === null || value.status === "waiting_for_input")
   && (value.result === null || value.status === "completed")
   && value.attention === taskAttention(value.status)) satisfies z.ZodType<PersonalTaskView>;
 export const personalTaskFilterSchema = z.enum(PERSONAL_TASK_FILTERS);
-export const personalTaskSummarySchema = z.object({ all: integer, attention: integer, running: integer, done: integer }).strict() satisfies z.ZodType<PersonalTaskSummary>;
+export const personalTaskSummarySchema = z.object({ all: integer, attention: integer, running: integer, done: integer, rehearsal: z.literal(true).optional() }).strict() satisfies z.ZodType<PersonalTaskSummary>;
 export const personalAgentSchema = z.object({
   ownerAccountId: personalUuidSchema, agentId: text(), revision: integer, name: text(120),
   access: z.enum(["off", "registered", "public"]), serviceProfile: agentServiceProfileSchema.nullable(),

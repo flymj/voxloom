@@ -729,7 +729,8 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       if (breadcrumbRoot) breadcrumbRoot.textContent = group?.label ?? (value.page === "task" ? "任务" : "工作空间");
       if (breadcrumbPage) breadcrumbPage.textContent = value.page === "feature" ? value.key === "agentWorkspace" ? "Agents / 工作区" : group?.views.find(child => child.key === value.key)?.label ?? features[value.key].label : value.page === "task" ? "任务详情" : value.page === "not-found" ? "未找到页面" : "Agents";
     }
-    if (!tasksPageActive()) void refreshAttention();
+    // Home and My tasks both read the summary themselves (Home for the rehearsal banner), and that read feeds the badge.
+    if (!tasksPageActive() && value.page !== "home") void refreshAttention();
     if (value.page === "feature") { listUI = null; renderFeature(value); return; }
     if (value.page === "task") { listUI = null; renderFeature({ page: "feature", root: "tasks", view: "mine", key: "personalTasks" }, value.id); return; }
     if (value.page === "home") { listUI = null; renderFeature({ page: "feature", root: "home", key: "home" }); return; }

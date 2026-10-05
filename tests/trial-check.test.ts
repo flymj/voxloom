@@ -502,3 +502,83 @@ describe("CLI", () => {
     expect((await runCli(["help"])).stdout).toContain("trial check");
   });
 });
+
+describe("rehearsal mode (T5)", () => {
+  const withRehearsal = (r: Rig, value: string, extra: Record<string, string> = {}) => ({ ...r.deps, env: { ...r.env, VOXLOOM_PERSONAL_REHEARSAL: value, ...extra } });
+  test("off (unset): no item and the report says rehearsal is false; nothing else changes", async () => {
+    const r = rig();
+    const report = await runTrialCheck(r.root, r.deps);
+    expect(report.items.map((i) => i.id)).toEqual(IDS);
+    expect(report.rehearsal).toBe(false);
+    expect(report.ready).toBe(true);
+  });
+  test("on with a healthy installation: an item says so, and the summary names rehearsal mode", async () => {
+    const r = rig();
+    const report = await runTrialCheck(r.root, withRehearsal(r, "1"));
+    expect(report.items.map((i) => i.id)).toEqual([...IDS.slice(0, -1), "rehearsal", "personal_gate"]);
+    expect(item(report, "rehearsal").detail).toContain("演练模式已开启");
+    expect(report.rehearsal).toBe(true);
+    expect(report.ready).toBe(true);
+    const text = renderTrialReport(report);
+    expect(text).toContain("演练模式已开启");
+    expect(text).not.toContain("仅可演练，不能真实试用");
+  });
+  test("on, boundary and DWS broken: they become warnings, the gate warns, and the summary says rehearsal only", async () => {
+    const r = rig();
+    rmSync(join(r.root, "control", "executor-boundary-report.json"));
+    const report = await runTrialCheck(r.root, withRehearsal(r, "1", { VOXLOOM_DWS_SHA256: "d".repeat(64) }));
+    for (const id of ["boundary_report", "dws_binary"]) {
+      expect(item(report, id).status).toBe("warn");
+      expect(item(report, id).detail).toContain("演练");
+    }
+    expect(item(report, "dws_version").status).toBe("skip");
+    expect(item(report, "personal_gate").status).toBe("warn");
+    expect(item(report, "personal_gate").detail).toContain("仅可演练，不能真实试用");
+    expect(report.items.some((i) => i.status === "fail")).toBe(false);
+    expect(report.rehearsalReady).toBe(true);
+    expect(report.ready).toBe(false); // a real trial is still not possible
+    expect(renderTrialReport(report).trimEnd().split("\n").pop()).toBe("仅可演练，不能真实试用");
+  });
+  test("on, but the executor itself is missing: rehearsal needs it, so it still fails", async () => {
+    const r = rig();
+    const report = await runTrialCheck(r.root, { ...withRehearsal(r, "1"), probeSocket: async () => "missing" });
+    expect(item(report, "executor_session").status).toBe("fail");
+    expect(item(report, "personal_gate").status).toBe("fail");
+    expect(report.rehearsalReady).toBe(false);
+    expect(report.ready).toBe(false);
+    expect(renderTrialReport(report)).toContain("还不能试用");
+    expect(renderTrialReport(report)).not.toContain("仅可演练");
+  });
+  test("on, but there is no shared model: rehearsal still fails (the Agent needs a model)", async () => {
+    const r = rig();
+    writeProvisionsRoot(r.root, { schemaVersion: 1, revision: 2, channels: [], providers: [] });
+    const report = await runTrialCheck(r.root, withRehearsal(r, "1"));
+    expect(item(report, "model_provisions").status).toBe("fail");
+    expect(report.rehearsalReady).toBe(false);
+  });
+  test("an invalid value is reported as ignored and treated as off: real failures stay failures", async () => {
+    const r = rig();
+    rmSync(join(r.root, "control", "executor-boundary-report.json"));
+    const report = await runTrialCheck(r.root, withRehearsal(r, "yes"));
+    expect(report.rehearsal).toBe(false);
+    expect(item(report, "rehearsal").status).toBe("warn");
+    expect(item(report, "rehearsal").detail).toContain("无效");
+    expect(item(report, "rehearsal").detail).not.toContain("yes");
+    expect(item(report, "boundary_report").status).toBe("fail");
+    expect(report.ready).toBe(false);
+  });
+  test("the CLI JSON carries the flags, and the read-only guarantee still holds", async () => {
+    const root = tmp("trial-cli-rehearsal-");
+    const before = treeHash(root);
+    const saved = process.env.VOXLOOM_PERSONAL_REHEARSAL;
+    process.env.VOXLOOM_PERSONAL_REHEARSAL = "1";
+    try {
+      const json = await runCli(["--data-dir", root, "trial", "check", "--json"]);
+      const parsed = JSON.parse(json.stdout) as { rehearsal: boolean; rehearsalReady: boolean; ready: boolean };
+      expect(parsed.rehearsal).toBe(true);
+      expect(typeof parsed.rehearsalReady).toBe("boolean");
+      expect(json.code).toBe(parsed.ready ? 0 : 1);
+    } finally { if (saved === undefined) delete process.env.VOXLOOM_PERSONAL_REHEARSAL; else process.env.VOXLOOM_PERSONAL_REHEARSAL = saved; }
+    expect(treeHash(root)).toBe(before);
+  });
+});
