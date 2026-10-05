@@ -53,9 +53,9 @@ generalPersonalTools?: (run: GeneralPersonalToolsRunRef, signal: AbortSignal) =>
 - 运行执行结束（`executeClaimedCodingRun` finally，cancellation 释放之后）调用内部 `releaseGeneralPersonalTools(context, runId)` 清除保留项；已签发的旧 token 之后 `resolve` 必须失败；同一 run 的后续重新执行（恢复/重试路径）可以用新 cancellation 重新 prepare。Task 2 的“已取消原运行不能复活”在同一次执行内保持成立。
 - `./general-personal-tools` 增加导出：`registerPersonalInspection`、类型 `PersonalInspectionCatalog`、`PersonalInspectionRegistration`、`PersonalExecutionPort`、`PersonalRuntimeBinding`、`PersonalAuthorityDecision`、`PersonalAction`、`GeneralPersonalToolsRunRef`、`GeneralPersonalToolsRequest`。仍不导出 resolver、policy 状态/效果查询和 release。
 
-- [ ] Tests (real in-process Runtime + fake model gateway): `hook_absent_ordinary_parity`, `hook_null_ordinary_parity`, `hook_attaches_personal_tools_to_the_run`（模型可见 `personal_tools.execute`，调用到达父端口一次）, `hook_throw_fails_run_safely`, `hook_receives_trusted_run_identity_only`, `hook_cancelled_while_pending`, `release_after_run_retires_token_and_allows_reprepare`, `hook_requires_personal_execution_port`, wrapper 导出集合精确。
-- [ ] Capture RED, implement, run the new test + Task 1–4 suites + `governed-assembly.test.ts` + `run-advance` related tests, `bun run typecheck`, `bun run verify:contracts`. Zero failures; baseline-compare any broad failures.
-- [ ] Supervisor review → commit.
+- [x] Tests (real in-process Runtime + fake model gateway): `hook_absent_ordinary_parity`, `hook_null_ordinary_parity`, `hook_attaches_personal_tools_to_the_run`（模型可见 `personal_tools.execute`，调用到达父端口一次）, `hook_throw_fails_run_safely`, `hook_receives_trusted_run_identity_only`, `hook_cancelled_while_pending`, `release_after_run_retires_token_and_allows_reprepare`, `hook_requires_personal_execution_port`, wrapper 导出集合精确。
+- [x] Capture RED, implement, run the new test + Task 1–4 suites + `governed-assembly.test.ts` + `run-advance` related tests, `bun run typecheck`, `bun run verify:contracts`. Zero failures; baseline-compare any broad failures.
+- [x] Supervisor review → commit.
 
 ## Task V1: Vox inspection catalog and policy mapping
 
@@ -65,8 +65,8 @@ generalPersonalTools?: (run: GeneralPersonalToolsRunRef, signal: AbortSignal) =>
 - `registerVoxPersonalInspection({ readiness, preview })` — wraps `registerPersonalInspection`; `preview` uses `preparePersonalAction` summaries only (no execution, no credentials); `readiness` reports cached account state through an injected reader keyed by the **trusted** run identity (never model arguments).
 - `generalPolicyInput(policy: PersonalTaskPolicy, mode: GeneralAgentMode = "general"): GeneralPersonalActionPolicyInput` — `allowedActionIds = policy.actionIds`；`writeActionIds` = catalog writes among them only when `mode === "controlled_write"`；`revision = "<policy.revision>"`。
 - `defaultPersonalTaskPolicy(): PersonalTaskPolicy` — general default (amendment §1): all catalog actions at the current catalog revision. Writes still require `caller_exact` confirmation.
-- [ ] Tests: catalog passes Runtime `registerPersonalInspection` validation; digest stable and changes when an adapter definition changes; every action maps 1:1 to `catalogAction`; policy mapping for the three modes; preview never invokes a driver; readiness ignores model-supplied identity.
-- [ ] RED → implement → `bun test tests/personal-runtime-catalog.test.ts tests/personal-actions.test.ts` + `bun run typecheck` → review → commit.
+- [x] Tests: catalog passes Runtime `registerPersonalInspection` validation; digest stable and changes when an adapter definition changes; every action maps 1:1 to `catalogAction`; policy mapping for the three modes; preview never invokes a driver; readiness ignores model-supplied identity.
+- [x] RED → implement → `bun test tests/personal-runtime-catalog.test.ts tests/personal-actions.test.ts` + `bun run typecheck` → review → commit.
 
 ## Task V2: Parent execution port with held authorization
 
@@ -86,8 +86,8 @@ generalPersonalTools?: (run: GeneralPersonalToolsRunRef, signal: AbortSignal) =>
   - `execute(binding, ctx, action)`: re-verify owner and operation; `releaseOperation(..., expectedOperationRevision, approvalId|null)` exactly once (consumes `caller_exact` approval in the same transaction); then stream `driver.execute`. A second execute for the same operation → safe failure, no driver call.
   - `waiters`: per-request set; `wake(requestId)`, `rejectAll(requestId, code)`; status query `pending(requestId) → "waiting_for_account" | "waiting_for_approval" | null`.
 - Store: `rejectApproval(userId, requestId, approvalId, expectedApprovalRevision)` CAS pending → rejected (durable; a rejected approval is never re-approved; a new call needs a new operation). Migration v4 → v5 preserving existing rows; old DBs open; tests for migration and CAS.
-- [ ] Tests with real SQLite store, fake driver and test-only account activation (`beginCandidate`/`activateCandidate`): read action allowed without approval and executes once; write holds then approve → one release, one driver execute; reject → deny, zero driver calls; expiry → deny; cancel (revoke) while held → deny, waiter removed; signal abort while held → released, no driver call; account not connected → held → activate + wake → proceeds; duplicate execute refused; wrong ref / foreign run IDs → deny/ACK refused; two users' refs cannot cross; no ref or digest in thrown error text.
-- [ ] RED → implement → focused tests + all `tests/personal-*.test.ts` + typecheck → review → commit.
+- [x] Tests with real SQLite store, fake driver and test-only account activation (`beginCandidate`/`activateCandidate`): read action allowed without approval and executes once; write holds then approve → one release, one driver execute; reject → deny, zero driver calls; expiry → deny; cancel (revoke) while held → deny, waiter removed; signal abort while held → released, no driver call; account not connected → held → activate + wake → proceeds; duplicate execute refused; wrong ref / foreign run IDs → deny/ACK refused; two users' refs cannot cross; no ref or digest in thrown error text.
+- [x] RED → implement → focused tests + all `tests/personal-*.test.ts` + typecheck → review → commit.
 
 ## Task V3: Service and host wiring
 
@@ -100,8 +100,8 @@ generalPersonalTools?: (run: GeneralPersonalToolsRunRef, signal: AbortSignal) =>
 - `resumeTask(userId, taskId, expectedRevision)`: owner + revision + Agent revision recheck; if waiting for account and the account is now connected → `bindRequestAccount`/`revalidateRequestAccount`, then wake; otherwise conflict. No new run, no auto-approval.
 - `cancelTask`: `revokeRequest` → `waiters.rejectAll` → Runtime `cancel_run` for the bound run; true/unknown outcomes preserved.
 - `console-server`: when personal service is enabled, build catalog (V1), port + `unavailablePersonalActionDriver` (V2), pass both into the lazily started `RuntimeHost`; `personalTaskPolicy` defaults to `defaultPersonalTaskPolicy()`.
-- [ ] Tests: create → status flows with fake model gateway driving a personal call; approve/reject/resume/cancel through HTTP routes; stale revisions; other user's task 404/forbidden; public views contain no ref/digest/credential; ordinary runs through `RuntimeHost.run` unchanged when no request matches.
-- [ ] RED → implement → `bun test` (full) + typecheck; compare any failures with the pre-change baseline → review → commit.
+- [x] Tests: create → status flows with fake model gateway driving a personal call; approve/reject/resume/cancel through HTTP routes; stale revisions; other user's task 404/forbidden; public views contain no ref/digest/credential; ordinary runs through `RuntimeHost.run` unchanged when no request matches.
+- [x] RED → implement → `bun test` (full) + typecheck; compare any failures with the pre-change baseline → review → commit.
 
 ## Task V4: End-to-end qualification
 
@@ -118,7 +118,7 @@ Real `RuntimeHost` (in-process Runtime), real control store, fake model gateway 
 7. Two users, same Agent, concurrent: separate operations/approvals/results; user B cannot read or decide user A's task.
 8. Production default driver: approved write ends with `personal_provider_unavailable`, safe text only.
 
-- [ ] Write, run, prove sensitivity by local sabotage (restore and confirm with `git diff --stat`), full `bun test` + typecheck + `bun run verify` if the shipped binary is affected → review → commit.
+- [x] Write, run, prove sensitivity by local sabotage (restore and confirm with `git diff --stat`), full `bun test` + typecheck + `bun run verify` if the shipped binary is affected → review → commit.
 
 ## Not in this plan
 
