@@ -73,6 +73,8 @@ bun scripts/dws-capture-sanitize.ts "$CAP" "$HOME/dws-capture-clean"
 
 ## Part C：Vox 端到端
 
+完整的单用户试用流程（安装、预检、连接、只读与写操作、出问题时的收集）见 [`docs/trial/SINGLE-USER-TRIAL.md`](../../docs/trial/SINGLE-USER-TRIAL.md)；下面是联调检查清单。
+
 1. 带上述环境变量启动 Vox 控制台（`voxloom console`）。在「我的账号」应显示 DWS 就绪并标明运行方式（未沙箱 / 沙箱）；若显示未就绪，按下方表格处理。
 2. 点「连接」DWS：页面显示链接、用户码和倒计时。用浏览器完成授权。成功后页面应显示你的姓名/组织。**核对身份是你本人和正确的企业。**
 3. 创建个人任务，例如：“搜索我的文档里包含 <关键词> 的内容，然后给我自己建一条待办：DWS 联调检查”。批准待确认的写操作。

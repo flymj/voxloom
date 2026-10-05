@@ -1,0 +1,362 @@
+# VoxLoom 单用户试用手册
+
+本手册带你在自己的 macOS 上做一次真实的个人任务试用：安装执行服务、固定 DWS 二进制、连接 DWS、先读后写。每一节都标出 Linux 的差异。
+
+约定：命令里的 `voxloom` 指你刚编译的 `dist/voxloom`，先执行一次 `export PATH="$PWD/dist:$PATH"`。数据目录统一用 `$HOME/.voxloom`（`deploy/launchd/install.sh` 的默认值）。界面上的按钮和文字用「」标出，与 Console 里看到的一致。
+
+## 0. 适用范围与限制
+
+- 只支持一位用户（你自己，同时是管理员）。多个用户同时使用个人账号还没有开放：所有 Agent 运行共用同一个执行账号 `voxloom-agent`，彼此不隔离。
+- 先读后写：先做只读任务；每一个写操作都会弹出确认卡，你批准才会执行，没有“一次授权、长期有效”。
+- 任务结果和个人操作记录只保存在内存里：重启 Console 后，已完成任务显示「结果在此会话中不可用」，正在执行的任务会失败（不会自动重试）。
+- Linux 没有沙箱后端：`VOXLOOM_PERSONAL_PROVIDER_SANDBOX=required` 在 Linux 上会显示未就绪（`dws_sandbox_unavailable`）。默认不加沙箱，DWS 以你的用户权限运行，只适合单用户。macOS 可选 Seatbelt 沙箱，本试用不要求。
+- a1 / acode 账号连接没有开放，页面上只有 DWS 能连接。
+- 「演练模式」是一个可选的预演开关：个人任务照常经执行服务运行、照常弹确认卡，但个人操作只返回示例数据，写操作确认后也不执行；不连接 DWS，不读任何凭据。它证明执行服务、模型、任务页面和确认流程是通的，不证明 DWS 真实输出、真实登录、隔离边界或真实写入。真实试用必须关闭它。
+
+## 1. 构建与安装最新版
+
+```bash
+cd <voxloom 仓库>
+git log -1 --oneline
+bun install --frozen-lockfile
+bun run compile                      # 先检查控制台前端 bundle，再写出 dist/voxloom
+export PATH="$PWD/dist:$PATH"
+voxloom version --json               # 看 sourceRevision / sourceDirty
+git rev-parse HEAD                   # 应与 sourceRevision 一致，sourceDirty 应为 false
+```
+
+若 `bun run compile` 报 Console generated bundle is stale，先 `bun run console:build` 再重新编译。
+
+首次创建 serve 和 console 两个 LaunchAgent（之后的升级不要重复执行，见下）：
+
+```bash
+VOXLOOM_BIN="$PWD/dist/voxloom" VOXLOOM_CODING_EXECUTOR=runtime deploy/launchd/install.sh --print-plists   # 先预览
+VOXLOOM_BIN="$PWD/dist/voxloom" VOXLOOM_CODING_EXECUTOR=runtime deploy/launchd/install.sh
+deploy/launchd/install.sh --status
+```
+
+日志在 `$HOME/Library/Logs/voxloom/`。Console 地址（含令牌，不要分享）：
+
+```bash
+grep -h '^VoxLoom console:' "$HOME/Library/Logs/voxloom/console.out.log" | tail -1
+```
+
+升级：重新 `bun run compile`，然后 `launchctl kickstart -k gui/$(id -u)/com.voxloom.console`（serve 同理，标签 `com.voxloom.serve`）。不要再次运行 `deploy/launchd/install.sh`：它会重写 console plist，丢掉第 2、3 节写入的执行服务和 DWS 变量。执行服务有自己的代码副本，升级后要按第 2 节重装并重新验证。
+
+> Linux 差异：Console 是 `systemctl --user` 单元 `voxloom-console.service`，不用 `deploy/launchd/install.sh`。构建命令相同。
+
+## 2. 安装执行服务
+
+先完成第 3 节的 3.1–3.3（放好 DWS 二进制并算出 sha256），再回来执行 2.2；2.1 可以现在做。
+
+### 2.1 预览
+
+```bash
+deploy/agent-executor/macos/install.sh --dry-run \
+  --admin-user "$(id -un)" --admin-data-root "$HOME/.voxloom" \
+  --source-binary "$PWD/dist/voxloom" --wire-console \
+  --dws-binary "$DWS_BIN" --dws-sha256 "$DWS_SHA"
+```
+
+`--dry-run` 不需要 root、不改任何东西，会打印每条命令和将写入的 plist 键。
+
+### 2.2 安装并接线
+
+```bash
+sudo deploy/agent-executor/macos/install.sh \
+  --admin-user "$(id -un)" --admin-data-root "$HOME/.voxloom" \
+  --source-binary "$PWD/dist/voxloom" --wire-console \
+  --dws-binary "$DWS_BIN" --dws-sha256 "$DWS_SHA"
+```
+
+它会：创建隐藏账号 `voxloom-agent` 与链接组 `voxloom-link`；把代码复制到 root 拥有的 `/usr/local/lib/voxloom-agent/voxloom`；安装并启动 LaunchDaemon `com.voxloom.agent-executor`；以你的身份备份并修改 `~/Library/LaunchAgents/com.voxloom.console.plist`（`com.voxloom.console.plist.bak.<时间>`），写入 `VOXLOOM_EXECUTOR_LINK_DIR`、`VOXLOOM_EXECUTOR_LINK_GROUP`、`VOXLOOM_EXECUTOR_SECRET_FILE`、`VOXLOOM_DWS_BINARY`、`VOXLOOM_DWS_SHA256`。plist 里只有路径和哈希，没有密钥。重复运行相同参数不会再改动。
+
+退出码：64 参数错误，77 没有 root（或不是 macOS），70 隔离边界不成立（见 2.4），1 其他失败。
+
+### 2.3 重新登录并重载 Console
+
+加入链接组 `voxloom-link` 只在新的登录会话里生效：注销再登录（或重启）。然后在你自己的登录会话里，运行安装脚本最后打印的两条命令（以脚本输出为准，通常是）：
+
+```bash
+launchctl bootout gui/$(id -u)/com.voxloom.console
+launchctl bootstrap gui/$(id -u) "$HOME/Library/LaunchAgents/com.voxloom.console.plist"
+```
+
+`launchctl kickstart -k` 只重启进程、保留旧环境，plist 改过时不要用。若提示还没有 console plist，先做第 1 节的 `deploy/launchd/install.sh`，再运行 `deploy/agent-executor/macos/install.sh` 并把 `--wire-console` 换成 `--wire-console-only`（其余参数同上，不重装服务）。
+
+### 2.4 验证隔离边界
+
+以你自己（不是 root）运行：
+
+```bash
+deploy/launchd/install.sh --status     # 记下 com.voxloom.console 的 pid
+scripts/verify-agent-boundary.sh --admin-root "$HOME/.voxloom" --dry-run
+scripts/verify-agent-boundary.sh --admin-root "$HOME/.voxloom" --console-pid <上面的 pid>
+```
+
+成功会打印 boundary verified; report stored，并写入 `$HOME/.voxloom/control/executor-boundary-report.json`（0600）。退出码：0 通过，1 未通过（旧报告会被删除，个人任务保持不可用），64 参数错误，69 前置条件缺失（找不到 Console 进程、代码副本或 control 目录）。报告 30 天过期，更新代码副本后也会失效，需要重新运行。
+
+**“admin home readable”类失败是什么意思**：执行账号能列出或打开你的主目录（探测项 `admin_home_readdir`、`admin_home_open_read`）。macOS 默认主目录往往是 0755，所以第一次很可能在这里失败。安装脚本在同一处也会以 70 退出，并列出暴露了什么，但不会启动服务。
+
+安装脚本和验证脚本都**不会**改你的主目录权限，这个决定由你做：常见做法是 `chmod 0700 ~`。收紧之前想一想：别的账号、共享服务、备份或同步工具是否依赖读取你的主目录。收紧后，重新运行安装脚本（或只重跑 2.4）。若你不愿意收紧，就不能做真实试用，可以只做第 6 节的演练。
+
+> Linux 差异：安装脚本是 `deploy/agent-executor/linux/install.sh`，没有 `--wire-console`：它写 systemd 用户 drop-in `~/.config/systemd/user/voxloom-console.service.d/executor.conf`，之后 `systemctl --user daemon-reload && systemctl --user restart voxloom-console.service`。数据根按你的部署（例如 `--admin-data-root /home/<你>/.voxloom/data`），`scripts/verify-agent-boundary.sh` 的 `--admin-root` 同值。DWS 参数相同；组成员关系重新登录生效。详见 `deploy/agent-executor/README.md`。
+
+## 3. 固定 DWS 二进制
+
+要求版本 v1.0.62、commit 70323e14（`dws version` 输出 `Version: v1.0.62` 和 `Commit: …`）。官方发布页：github.com/DingTalk-Real-AI/dingtalk-workspace-cli 的 v1.0.62 release，下载与你机器架构匹配的包。
+
+3.1 放置位置：放在只有你能写的目录，例如：
+
+```bash
+mkdir -p "$HOME/voxloom-tools/dws"
+cp <解压出的 dws> "$HOME/voxloom-tools/dws/dws"
+chmod 0755 "$HOME/voxloom-tools/dws/dws"
+export DWS_BIN="$HOME/voxloom-tools/dws/dws"
+```
+
+3.2 规则（不满足会显示 `dws_binary_invalid`）：规范的绝对路径，不含 `..`；不是符号链接；普通可执行文件；属主是你或 root；组和其他人不可写；没有 setuid/setgid。它的每一级上层目录都必须归 root 或你所有，且组和其他人不可写（root 拥有的 sticky 目录如 `/tmp` 例外）。
+
+3.3 计算哈希并确认版本：
+
+```bash
+export DWS_SHA="$(shasum -a 256 "$DWS_BIN" | awk '{print $1}')"
+echo "$DWS_SHA"            # 64 位小写十六进制
+"$DWS_BIN" version         # 确认 v1.0.62 / 70323e14；不要给它任何真实凭据目录
+```
+
+3.4 配置：通过第 2 节的 `--dws-binary` / `--dws-sha256` 写入 console plist（对应环境变量 `VOXLOOM_DWS_BINARY`、`VOXLOOM_DWS_SHA256`），重载 Console。文件被替换后哈希会不一致（`dws_binary_mismatch`），重新计算并再运行 `--wire-console-only`。
+
+默认不加沙箱，不需要任何设置。
+
+> Linux 差异：校验用 `sha256sum`；DWS 参数同上，写入 systemd drop-in。
+
+## 4. 模型：确认平台已下发共享模型
+
+执行服务里的 Agent 只使用平台下发的共享模型，没有共享模型就跑不起来。
+
+- Console：用「操作者令牌」登录（Console 地址里的令牌），进入「平台供给」，应有至少一个平台供应商且模型已分享。没有就用「添加平台供应商」，勾选默认全部分享，或用「授权分享」选择模型。
+- 命令行：
+
+```bash
+voxloom --data-dir "$HOME/.voxloom" provisions list
+```
+
+没有时用 `voxloom --data-dir "$HOME/.voxloom" provisions add-provider --provider ID --label TEXT --base-url URL --api-key KEY --models ID,ID`，再 `voxloom --data-dir "$HOME/.voxloom" provisions share --provider ID`，然后重启 Console。
+- `voxloom trial check` 里的「共享模型」一项会给出已下发的模型数和提供方数（不显示密钥）。
+
+个人任务页面要用「帐号登录」，不能用操作者令牌（平台模式会提示「平台模式不能读取个人任务，请使用个人账号登录。」）。还没有个人账号时：在操作者模式的「帐号与邀请」点「创建邀请码」，然后退出，用「注册帐号」注册自己的账号。还需要有一个对你的用户组开放的助手（Agent），否则首页提示「你的用户组还没有可以使用的助手」。
+
+## 5. 预检：voxloom trial check
+
+只读，不改任何东西，不开可写存储，不触发迁移，不使会话过期。以你自己（不是 root）运行，且必须带上和 Console 相同的环境变量：它读的是当前 shell 的环境，而 Console 的环境在 plist 里。把 plist 里的值导入当前 shell：
+
+```bash
+PLIST="$HOME/Library/LaunchAgents/com.voxloom.console.plist"
+for k in VOXLOOM_EXECUTOR_LINK_DIR VOXLOOM_EXECUTOR_LINK_GROUP VOXLOOM_EXECUTOR_SECRET_FILE VOXLOOM_EXECUTOR_CODE_DIR \
+         VOXLOOM_DWS_BINARY VOXLOOM_DWS_SHA256 VOXLOOM_PERSONAL_PROVIDER_SANDBOX VOXLOOM_PERSONAL_REHEARSAL; do
+  v="$(/usr/libexec/PlistBuddy -c "Print :EnvironmentVariables:$k" "$PLIST" 2>/dev/null)" && export "$k=$v"
+done
+voxloom --data-dir "$HOME/.voxloom" trial check
+voxloom --data-dir "$HOME/.voxloom" trial check --json     # 机器可读：items、ready、rehearsal、rehearsalReady
+```
+
+健康安装、尚未连接 DWS 时的输出（路径与数字以你的机器为准）：
+
+```
+VoxLoom 单用户试用预检（只读，不会改动任何内容）
+
+✅ 执行服务代码副本：/usr/local/lib/voxloom-agent/voxloom 存在且与记录的 sha256 一致。
+✅ 执行服务 launchd plist：/Library/LaunchDaemons/com.voxloom.agent-executor.plist 存在。
+✅ Console 执行服务配置：链接目录 …，链接组 gid …，密钥文件 …
+✅ 执行服务链接目录：… 属主、属组与权限 0750 均正确。
+✅ 管理员侧链接密钥文件：… 属主与权限正确（内容不会被读取或显示）。
+⚠️ 执行服务会话在线：无法从命令行确认会话在线（…）。
+    修复：在 Console 打开「我的账号」…
+✅ 隔离边界报告：边界报告有效。报告生成于 …
+✅ DWS 二进制：… 已配置，哈希与 VOXLOOM_DWS_SHA256 一致。
+✅ DWS 版本：DWS 1.0.62（commit 70323e14），与已验证版本一致。
+✅ DWS 运行方式：未沙箱（默认）：DWS 以你的用户权限运行，只适合单用户试用。
+✅ 共享模型：已下发 N 个共享模型（M 个提供方），…
+⚠️ DWS 账号连接：还没有用户连接 DWS。
+    修复：通过预检后，在 Console 的「我的账号」连接 DWS（设备码登录并核对身份）。
+⚠️ 个人任务闸门：按以上检查，闸门应当开放；但无法从命令行确认执行服务会话在线，…
+
+可以开始单用户试用
+```
+
+图标含义：✅ 通过；❌ 未通过，下一行「修复」告诉你怎么做；⚠️ 不阻塞但需要你知道；➖ 因前一项失败而跳过。❌ 的项目不通过时，最后一行是“还不能试用：N 项未通过”。
+
+**健康安装上本来就会出现的 ⚠️**：
+
+1. 「执行服务会话在线」：命令行为避免被误当成执行服务，不做带密钥证明的握手，只能确认服务在运行且链接 socket 可连接。真正的确认在 Console 的「我的账号」：DWS 一行显示“dws：可用”说明会话在线且闸门开放；显示“dws：不可用”说明执行服务不在线或边界报告无效（页面不显示原因代码，回来看这个命令的输出）。
+2. 「个人任务闸门」：它跟随上一项，只要会话那项是 ⚠️，闸门也是 ⚠️。
+
+另外「DWS 账号连接」在第 7 节连上之前也是 ⚠️；连接之后消失。「个人任务闸门」变为 ❌ 才意味着个人任务会返回 unavailable，并列出原因（执行服务、隔离边界、DWS、共享模型）。
+
+各项含义和常见修复：
+
+| 项 | 检查什么 | ❌ 时 |
+|---|---|---|
+| `executor_code` 执行服务代码副本 | 代码副本存在且与安装时记录的 sha256 一致 | 重新运行安装脚本，不要手工替换文件 |
+| `executor_unit` 执行服务 plist/单元 | LaunchDaemon plist（Linux 为 systemd 单元）存在 | 重新运行安装脚本 |
+| `executor_console_config` | Console 的链接目录、链接组、密钥文件三项都解析出来 | 用 `--wire-console` 写入后重载；或确认当前 shell 带了这些变量 |
+| `executor_link_dir` | 目录属主是你、属组是链接组、权限 0750 | 按提示 `chown`/`chmod`，或重装 |
+| `executor_secret` | 密钥文件属主是你、权限不超过 0600、非空 | `chmod 600`，或重装 |
+| `executor_session` | 服务在运行、socket 可连接 | 服务没运行：`sudo launchctl kickstart -k system/com.voxloom.agent-executor`；socket 不存在或拒绝：确认 Console 已带环境启动、你在 `voxloom-link` 组且已重新登录，必要时重启 Console |
+| `boundary_report` 隔离边界报告 | 报告存在、文件安全、全部探测通过、与当前代码和 plist 匹配、未过期 | 按提示重新运行 `scripts/verify-agent-boundary.sh`；输出里有原因码 |
+| `dws_binary` | 路径、权限、祖先目录、哈希 | 见第 3 节 |
+| `dws_version` | `dws version` 是 1.0.62；commit 不同则 ⚠️ | 换成 v1.0.62 并更新哈希 |
+| `dws_run_mode` | 沙箱设置合法、平台支持、凭据根目录安全 | 去掉 `VOXLOOM_PERSONAL_PROVIDER_SANDBOX`，或先启动一次 Console |
+| `model_provisions` 共享模型 | 平台已下发至少一个模型 | 见第 4 节 |
+| `dws_account` | 已连接 DWS 的用户数 | ⚠️ 即可，见第 7 节 |
+| `personal_gate` | 综合以上，个人任务是否会 unavailable | 先修复上面的 ❌ |
+
+退出码：0 可以试用（没有 ❌，允许有 ⚠️）；1 还不能试用。命令参数写错等其他错误退出码为 2。
+
+## 6. （可选）演练模式
+
+先预演一遍流程再碰真实账号。演练模式不需要 DWS、不需要边界报告（没有边界报告时 Agent 的普通命令保持只读），但需要执行服务在线和共享模型。
+
+开启（手工编辑你自己的 console plist，然后重载）：
+
+```bash
+PLIST="$HOME/Library/LaunchAgents/com.voxloom.console.plist"
+/usr/libexec/PlistBuddy -c "Add :EnvironmentVariables:VOXLOOM_PERSONAL_REHEARSAL string 1" "$PLIST"
+launchctl bootout gui/$(id -u)/com.voxloom.console
+launchctl bootstrap gui/$(id -u) "$PLIST"
+```
+
+值必须是 `1`，其他非空值会被忽略并在 Console 启动日志里警告。关闭：把 `Add` 换成 `Delete :EnvironmentVariables:VOXLOOM_PERSONAL_REHEARSAL`，再重载。**真实试用前必须关闭**；安装脚本的 `--wire-console` 不会替你加或删这个变量。
+
+你会看到：
+
+- 首页、「我的任务」、「我的账号」顶部的「演练模式」横幅：任务只使用示例数据，不会连接 DWS，也不会执行任何真实操作；写操作仍需你逐次确认，确认后也只返回“未执行”回执。
+- 「我的账号」没有「连接账号」按钮，提示「演练模式下无需连接 DWS，也不会读取任何登录凭据。」
+- 任务和首页最近任务上有「演练」标记；读操作结果带「演练数据，非真实结果」，写操作回执是「演练：未执行任何真实操作」。
+- `console.err.log` 里有“VoxLoom 个人任务演练模式已开启”。
+- `voxloom trial check` 多一行「演练模式」（⚠️），结论变为“仅可演练，不能真实试用”或“演练模式已开启：任务不会执行任何真实操作。真实试用的条件已满足…”。
+
+它证明：执行服务在线、模型可用、Agent 能发起个人操作、任务页面、确认卡、批准/拒绝/取消流程。它不证明：DWS 真实输出和解析、真实登录与身份核对、隔离边界、真实写入。演练产生的任务关闭模式后依然带「演练」标记，不会和真实任务混淆。
+
+## 7. 连接 DWS
+
+前提：`voxloom trial check` 没有 ❌，演练模式已关闭，已用个人账号登录。
+
+1. 打开「我的账号」，找到「工作账号」里的 DWS 一行。应显示“运行方式：未沙箱运行”，不应有“未就绪：…”。
+2. 点「连接账号」。出现「连接钉钉 DWS」面板：设备用户码、「复制用户码」、「打开钉钉授权页」，以及倒计时“剩余 mm:ss”（最长 15 分钟）。面板里也会显示“运行方式：未沙箱运行”。
+3. 在钉钉授权页输入用户码并授权。页面自动更新为“已收到授权，正在核对身份…”，成功后提示「连接成功。」。
+4. 状态变为「已连接」，并显示姓名、组织和“身份：…”。**核对这是你本人和正确的企业**。不对就点「断开」。
+5. 「检查」：重新核对授权是否仍有效，并更新“检查于 …”。「更新」：重新走一遍连接。「断开」：确认后删除服务器上保存的 DWS 授权。授权中途可点「取消」。
+
+常见失败（页面只显示这句话，括号里是内部代码，回报问题时一并给出）：
+
+| 页面提示 | 代码 | 怎么办 |
+|---|---|---|
+| 「管理员尚未配置 DWS 程序」 | `dws_binary_unconfigured` | 第 3 节：配置路径和哈希，重载 Console |
+| 「DWS 程序文件不可用」 | `dws_binary_invalid` | 路径、权限或祖先目录不合规，见 3.2 |
+| 「DWS 程序校验不一致」 | `dws_binary_mismatch` | 文件被换过：重新计算哈希并更新 |
+| 「此平台暂不支持沙箱运行」 / 「沙箱设置无效」 | `dws_sandbox_unavailable` / `dws_sandbox_setting_invalid` | 去掉 `VOXLOOM_PERSONAL_PROVIDER_SANDBOX`（只接受空或 `required`，Linux 没有沙箱） |
+| 「授权目录不可用」 | `dws_credential_root_invalid` | 数据目录必须归你所有、不可被他人写、路径无符号链接 |
+| 「授权码被重新签发，已中止，请重新连接。」 | `dws_device_code_renewed` | 重新点连接，并及时授权 |
+| 「钉钉登录未成功，请重新连接。」 | `dws_login_failed` | 重试；反复失败附上 DWS 输出 |
+| 「无法识别授权提示，请重新连接。」 | `dws_prompt_invalid`、`dws_prompt_oversize`、`dws_prompt_missing` | DWS 输出与解析器不符，回报 |
+| 「无法读取登录身份，请重新连接。」 / 「无法确认登录身份，请重新连接。」 | `dws_profile_failed`、`dws_profile_unparsed`、`dws_profile_ambiguous`、`dws_identity_failed`、`dws_identity_unparsed` | 重试；反复失败回报 |
+| 「登录身份与预期不一致，请重新连接。」 | `dws_identity_mismatch` | 授权账号或企业不对，用正确账号重连 |
+| 「授权已过期，请重新连接。」 | `dws_auth_expired` | 超过 15 分钟没授权，或登录已失效；重连 |
+| 「授权目录异常，请联系管理员。」 / 「清理尚未完成，请联系管理员。」 | `dws_credential_dir_exists`、`dws_cleanup_pending` | 停 Console，运行 `voxloom personal recover`（见第 11 节） |
+
+任务执行中的 DWS 错误（不出现在连接页）：`dws_busy` 同一用户的 DWS 正被占用，稍后重试；`dws_not_ready` 执行时 DWS 未就绪；`dws_account_changed` 批准后账号被重连或撤销，旧批准作废；`dws_credentials_missing` 显示已连接但授权目录不存在，需重连；`dws_approval_required` 写操作没有有效确认；`dws_timeout` 读 45 秒、写 60 秒超时；`dws_output_unparsed` 退出码 0 但输出不是预期 JSON；`dws_exec_failed` 命令失败或被中断，写操作此时记为「结果未知」。
+
+## 8. 最小只读任务
+
+在首页选一个助手，输入（把关键词换成你确定存在的文档标题的一部分），点「开始任务」：
+
+```
+请在我的钉钉文档里搜索标题包含“<关键词>”的文档，列出前几条的标题和链接。只读，不要创建、修改或发送任何东西。
+```
+
+到「我的任务」打开这个任务。状态应依次是「进行中」→「已完成」（卡在「待授权」说明 DWS 还没连；「待确认」说明 Agent 想做写操作，先点「拒绝」）。重点看：
+
+- 「任务与结果」：「任务结果」卡片显示“执行已完成”；其下的「个人操作」里有一条「搜索文档」，结果「已完成」，命中的标题和链接可点击（无法识别结构时退回「查看结果」展开 JSON，这不是错误）。
+- 「执行过程」：「技术记录」、「本次请求的工作账号」（身份应是你本人）、「具体操作确认」（只读应为空）、「个人操作记录」、「过程」。
+- 「结果仅本人可见」。
+
+## 9. 一次写操作
+
+输入：
+
+```
+请给我自己建一条待办：VoxLoom 试用检查，请忽略。
+```
+
+1. 任务停在「待确认」，详情里出现「待你确认一项操作」卡片：操作「创建我的待办」、目标、执行账号 DWS、预期影响、到期时间。核对内容与你的请求完全一致。
+2. 点「批准」执行，或「拒绝」放弃。批准前不会执行任何操作。
+3. 完成后「个人操作」里「创建我的待办」显示「已创建」，可展开「查看回执」。**到钉钉待办里确认这条待办出现，并且只有一条。**
+
+若某一项操作显示「结果未知」：表示无法确认是否已执行（超时、中断等），页面会提示“请先到对应的工作应用核对，不要直接重试”。先去钉钉看待办有没有创建：已创建就不要再做；没有创建再重新提出请求。盲目重试可能创建两条。
+
+任务可随时点「取消任务」（确认后「确认取消」）；已进行的操作不会自动撤回。
+
+## 10. 日常试用守则
+
+- 先只读：先让 Agent 搜索、读取；确实需要写再提。
+- 写操作逐次确认：每张确认卡都读一遍目标和预期影响，不是你要的就「拒绝」。
+- 一次只做一件事，看到结果再做下一件。
+- 收到「结果未知」先到钉钉核对，不要重试。
+- 重启 Console 或执行服务会丢失结果并使正在执行的任务失败；不要在有任务进行时重启。
+- 不要让别人使用你机器上的个人账号功能，不开放多人。
+- 演练模式保持关闭（除非你在预演）。
+- 更新代码副本、改 plist 或改主目录权限之后，重新运行 `scripts/verify-agent-boundary.sh`，再运行 `voxloom trial check`；报告超过 30 天也要重跑。
+- 不用时可在「我的账号」点「断开」撤销 DWS 授权。
+
+## 11. 出问题时
+
+先收集（不要包含密钥、令牌、授权码或 `home/` 授权目录）：
+
+1. `voxloom --data-dir "$HOME/.voxloom" trial check --json`（先导入第 5 节的环境变量）。
+2. 页面截图：任务的「执行过程」，账号页的提示文字。
+3. 日志，只取出问题时间附近的几十行并先浏览一遍：
+   - Console / serve：`$HOME/Library/Logs/voxloom/console.out.log`、`console.err.log`、`serve.out.log`、`serve.err.log`
+   - 执行服务（需要 sudo 才能读）：`/Library/Application Support/VoxLoom/agent/executor.out.log`、`executor.err.log`
+4. `voxloom --data-dir "$HOME/.voxloom" personal recover --user <你的账号 ID> --provider dws --dry-run`。账号 ID 在「我的账号」的“用户名：… · 账号 ID：…”。`--dry-run` 只读：不迁移、不使会话过期、不写任何行，只报告会释放或删除什么。若报 `store_needs_migration` 或 `store_unavailable`，先停掉 Console 再试。
+5. 如果问题涉及 DWS 输出，用 `bun scripts/dws-capture-sanitize.ts <原始目录> <脱敏目录>` 脱敏后再发送（见 `deploy/personal-providers/DWS-LIVE-CHECK.md` Part B）。
+
+什么时候用 `voxloom personal recover`（去掉 `--dry-run`）：连接或撤销异常中断后，账号页提示「授权目录异常，请联系管理员。」或「清理尚未完成，请联系管理员。」，撤销停在“撤销中”，且 dry-run 报 `would_recover`。必须先停 Console，用管理员本人运行：
+
+```bash
+launchctl bootout gui/$(id -u)/com.voxloom.console
+voxloom --data-dir "$HOME/.voxloom" personal recover --user <账号 ID> --provider dws
+launchctl bootstrap gui/$(id -u) "$HOME/Library/LaunchAgents/com.voxloom.console.plist"
+```
+
+退出码 0 表示 `recovered` 或 `nothing_to_recover`，1 表示被拒绝：`console_running`（控制库被占用，Console 没停）、`not_admin`、`process_not_verified_gone`（无法证明旧进程已结束，命令不会杀进程）、`evidence_mismatch`、`unsupported_claim`（操作类占用不可由它恢复）、`boot_time_unavailable`。拒绝时不要硬来，回报。
+
+回报模板：
+
+```
+时间：
+做了什么（第几节、点了什么、输入了什么）：
+期望：
+实际（页面原文、错误代码）：
+voxloom version --json 的 sourceRevision / sourceDirty：
+trial check --json：（附）
+personal recover --dry-run 输出：（附）
+日志片段：（附，已检查无密钥）
+演练模式是否开启：
+```
+
+## 12. 仍待捕获的 DWS 输出
+
+DWS 前四步（设备码登录、profile list、get-self、auth status）的真实输出已捕获并与解析器一致。还没见过真实输出的是 `deploy/personal-providers/DWS-LIVE-CHECK.md` 里的：
+
+| 项 | 内容 | 什么时候做 |
+|---|---|---|
+| A5 | `doc +search` | 第 8 节之后 |
+| A6 | `doc +fetch` | 第 8 节之后 |
+| A7 | `todo +remind` 回执，钉钉里确实出现 | 第 9 节之后（会再建一条测试待办） |
+| A8 | 失效或撤销登录时 `auth status` / `get-self` 的退出码和措辞 | 最后做 |
+
+请在做完第 8、9 节后，按 DWS-LIVE-CHECK 的 Part A 步骤 5–8 在一次性目录里捕获（那里用独立的 DWS 配置目录和自己的设备码登录，不要碰 Vox 里的授权目录），用 Part B 脱敏，再把 `dws-capture-clean` 目录、脱敏汇总和该文件末尾填好的结果表一起发回。A8 要在钉钉里撤销授权或删除令牌，可能影响同一账号的其他登录，放在最后做，做完在「我的账号」检查是否需要重新连接。
+
+对应的解析器修改见 `deploy/personal-providers/LIVE-CAPTURE-MAP.md` 的“仍待捕获”。
