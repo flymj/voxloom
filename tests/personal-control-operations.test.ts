@@ -171,8 +171,8 @@ describe("per-call operation admission", () => {
     safeError(() => store.createApproval(A, request.requestId, op.operationId, assignment, NOW + 700_000));
     safeError(() => store.releaseOperation(A, request.requestId, op.operationId, assignment, op.revision, approval.approvalId, NOW));
     safeError(() => store.releaseOperation(A, request.requestId, op.operationId, assignment, op.revision, null, NOW));
-    // The public list stays within its three-state contract; the rejected row is retained.
-    expect(store.listApprovals(A, request.requestId, 10)).toEqual([]);
+    // The rejected row is retained and visible to the owner as rejected.
+    expect(store.listApprovals(A, request.requestId, 10)).toMatchObject([{ state: "rejected", approvalId: approval.approvalId }]);
     inspector(path, (db) => { expect(db.query("SELECT state FROM personal_approvals").all()).toEqual([{ state: "rejected" }]); });
     // Re-pinning/reconnecting the account never deletes the rejection or reopens the operation.
     const account = connect(store, "dws");

@@ -306,6 +306,8 @@ export interface RuntimeRunResult {
   errorText: string;
   // Delivery suspension can precede the public Run row's state projection.
   waitingForInput?: true;
+  /** The Runtime wait kind behind `waitingForInput` (`waiting_user`, `waiting_approval`, ...). */
+  waitingStatus?: string;
 }
 
 export interface KnowledgeAnalysisInput {
@@ -1132,6 +1134,7 @@ export class RuntimeHost implements CodingRuntimePort {
       runtimeRunId,
       status: "partial",
       waitingForInput: true,
+      waitingStatus: status,
       resultText: runtimeSuspensionText(status, state),
       errorText: "",
     });

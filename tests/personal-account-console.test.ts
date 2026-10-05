@@ -43,7 +43,6 @@ test("parent mounts cached personal reads before auth catch-all, with cookie-onl
   for (const authorization of ["Bearer parent-operator-token", "Bearer chat-token", ""]) {
     expect((await f.call(f.a, "personal-accounts", "GET", undefined, { authorization })).status).toBe(401);
   }
-  expect((await f.call(f.a, "personal-tasks", "POST", f.input)).status).toBe(503);
   expect(await (await f.call(f.a, "personal-tasks")).json()).toEqual([]);
   expect((await f.call(f.a, "personal-tasks", "POST", f.input, { origin: "https://foreign.invalid" })).status).toBe(403);
   expect((await f.call(f.a, "personal-tasks", "POST", f.input, { "x-voxloom-account-id": f.b.user.userId })).status).toBe(409);
@@ -51,6 +50,18 @@ test("parent mounts cached personal reads before auth catch-all, with cookie-onl
   f.accounts.logout(f.a.sessionToken); expect((await f.call(f.a, "personal-accounts")).status).toBe(401);
   f.registry.chatDatabase().query("UPDATE account_sessions SET expires_at=0 WHERE user_id=?").run(f.b.user.userId);
   expect((await f.call(f.b, "personal-accounts")).status).toBe(401);
+});
+
+test("real console wiring without an injected policy or resolver creates a personal task with the default policy", async () => {
+  const f = await fixture(); // no personalTaskPolicy, no resolveAgent
+  const created = await f.call(f.a, "personal-tasks", "POST", f.input);
+  expect(created.status).toBe(201);
+  const task = await created.json() as { status: string; request: { policy: { revision: number; actionIds: string[] } } };
+  expect(task.status).not.toBe("unavailable");
+  expect(task.request.policy.actionIds.length).toBeGreaterThan(0);
+  expect(task.request.policy.actionIds).toContain("dws.doc.search");
+  // The Agent revision is still checked around the default policy.
+  expect((await f.call(f.a, "personal-tasks", "POST", { ...f.input, idempotencyKey: randomUUID(), agent: { ...f.input.agent, revision: f.agent.revision + 1 } })).status).toBe(409);
 });
 
 test("parent uses current private Agent access, exact revision and explicit host policy for admissions", async () => {

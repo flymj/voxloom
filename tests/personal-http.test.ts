@@ -75,6 +75,7 @@ async function fixture() {
     tasks: async (...args) => record("tasks", args, [task]),
     task: async (...args) => record("task", args, task),
     resumeTask: async (...args) => record("resumeTask", args, task),
+    replyTask: async (...args) => record("replyTask", args, { ...task, status: "waiting_for_input", approvals: [] }),
     decideApproval: async (...args) => record("decideApproval", args, task),
     cancelTask: async (...args) => record("cancelTask", args, undefined),
   };
@@ -113,6 +114,7 @@ const writes: [string, string, unknown?][] = [
   [sessions + `/${sessionId}/callback`, "POST", { callbackUrl: "http://127.0.0.1:1234/callback?state=x&code=y" }],
   [sessions + `/${sessionId}`, "DELETE"], [tasks, "POST", input(otherId)],
   [tasks + `/${taskId}/resume`, "POST", { expectedRevision: 1 }],
+  [tasks + `/${taskId}/reply`, "POST", { expectedRevision: 1, message: "Orion" }],
   [tasks + `/${taskId}/approvals/${approvalId}`, "POST", { expectedRevision: 2, decision: "approve" }],
   [tasks + `/${taskId}/cancel`, "POST", {}],
 ];
@@ -137,6 +139,7 @@ test("routes every typed internal operation exactly once, using only cookie iden
     [tasks + "?limit=100", "GET", undefined, "tasks", [100], 200],
     [tasks + `/${taskId}`, "GET", undefined, "task", [taskId], 200],
     [tasks + `/${taskId}/resume`, "POST", { expectedRevision: 3 }, "resumeTask", [taskId, 3], 200],
+    [tasks + `/${taskId}/reply`, "POST", { expectedRevision: 3, message: "Orion" }, "replyTask", [taskId, 3, "Orion"], 200],
     [tasks + `/${taskId}/approvals/${approvalId}`, "POST", { expectedRevision: 2, decision: "approve" }, "decideApproval", [taskId, approvalId, 2, "approve"], 200],
     [tasks + `/${taskId}/approvals/${approvalId}`, "POST", { expectedRevision: 2, decision: "reject" }, "decideApproval", [taskId, approvalId, 2, "reject"], 200],
     [tasks + `/${taskId}/cancel`, "POST", {}, "cancelTask", [taskId], 204],
@@ -414,12 +417,24 @@ test("queries are rejected except for one canonical task-list limit", async () =
   expect(f.calls).toEqual([]);
 });
 
+test("reply accepts only a strict revision and a bounded text message", async () => {
+  const f = await fixture();
+  const reply = (body: unknown) => response(f.http, request(f.alice, tasks + `/${taskId}/reply`, "POST", body));
+  for (const body of [{ expectedRevision: 1 }, { message: "x" }, { expectedRevision: 0, message: "x" }, { expectedRevision: 1, message: "" }, { expectedRevision: 1, message: "   " },
+    { expectedRevision: 1, message: "x".repeat(65_537) }, { expectedRevision: 1, message: "bad\u0000" }, { expectedRevision: 1, message: 1 }, { expectedRevision: 1, message: "x", extra: true }]) {
+    expect((await reply(body)).status).toBe(400);
+  }
+  expect(f.calls).toEqual([]);
+  expect((await reply({ expectedRevision: 1, message: "ok" })).status).toBe(200);
+  expect((await response(f.http, request(f.alice, tasks + `/${taskId}/reply`, "GET"))).status).toBe(404);
+});
+
 test("malformed or nonlowercase IDs yield generic 400 without identifier reflection", async () => {
   const f = await fixture();
   for (const id of ["secret-invalid-id", otherId.toUpperCase(), "%ZZ", "%2f", "%61" + otherId.slice(1)]) {
     for (const [path, method, body] of [
       [sessions + `/${id}`, "GET", undefined], [sessions + `/${id}/callback`, "POST", { callbackUrl: "x" }],
-      [tasks + `/${id}`, "GET", undefined], [tasks + `/${id}/resume`, "POST", { expectedRevision: 1 }],
+      [tasks + `/${id}`, "GET", undefined], [tasks + `/${id}/resume`, "POST", { expectedRevision: 1 }], [tasks + `/${id}/reply`, "POST", { expectedRevision: 1, message: "x" }],
       [tasks + `/${taskId}/approvals/${id}`, "POST", { expectedRevision: 1, decision: "approve" }],
     ] as const) {
       const result = await response(f.http, request(f.alice, path, method, body));

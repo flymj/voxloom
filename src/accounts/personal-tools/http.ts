@@ -4,7 +4,7 @@ import { AccountHttpError, readAccountJson } from "../http.ts";
 import { PersonalControlError } from "./control-validation.ts";
 import {
   personalAccountsSchema, personalAccountSchema, personalAuthSessionSchema, personalCallbackSchema,
-  personalDecisionSchema, personalEmptySchema, personalResumeSchema, personalTaskCreateSchema,
+  personalDecisionSchema, personalEmptySchema, personalReplySchema, personalResumeSchema, personalTaskCreateSchema,
   personalTaskSchema, personalUuidSchema, type PersonalHttpAuth, type PersonalHttpService,
 } from "./http-contract.ts";
 import type { PersonalProvider } from "./model.ts";
@@ -74,7 +74,7 @@ function input<T>(schema: z.ZodType<T>, value: unknown): T {
 type Route =
   | { kind: "accounts" | "tasks" | "createTask" }
   | { kind: "authorize" | "check" | "revoke"; provider: PersonalProvider }
-  | { kind: "authSession" | "callback" | "cancelAuth" | "task" | "resumeTask" | "cancelTask"; id: string }
+  | { kind: "authSession" | "callback" | "cancelAuth" | "task" | "resumeTask" | "replyTask" | "cancelTask"; id: string }
   | { kind: "decideApproval"; id: string; approvalId: string };
 
 /** Unknown routes/methods are 404; supported routes with noncanonical UUIDs are generic 400. */
@@ -93,12 +93,13 @@ function route(path: string, method: string): Route {
       : method === "POST" ? "callback" : null;
     if (kind) return { kind, id: input(personalUuidSchema, session[1]) };
   }
-  const task = /^\/api\/auth\/v1\/personal-tasks\/([^/]+)(?:\/(resume|cancel|approvals\/([^/]+)))?$/.exec(path);
+  const task = /^\/api\/auth\/v1\/personal-tasks\/([^/]+)(?:\/(resume|reply|cancel|approvals\/([^/]+)))?$/.exec(path);
   if (task) {
     if (task[2] === undefined && method === "GET") return { kind: "task", id: input(personalUuidSchema, task[1]) };
     if (method === "POST" && task[2] !== undefined) {
       const id = input(personalUuidSchema, task[1]);
       if (task[2] === "resume") return { kind: "resumeTask", id };
+      if (task[2] === "reply") return { kind: "replyTask", id };
       if (task[2] === "cancel") return { kind: "cancelTask", id };
       return { kind: "decideApproval", id, approvalId: input(personalUuidSchema, task[3]) };
     }
@@ -170,7 +171,7 @@ export class PersonalHttp {
     try {
       if (request.method === "DELETE") return await emptyBody(request);
       // JSON escaping may expand a valid 64 KiB input (or 8192-unit callback) sixfold.
-      const maximum = selected.kind === "createTask" ? 6 * 65_536 + 8192
+      const maximum = selected.kind === "createTask" || selected.kind === "replyTask" ? 6 * 65_536 + 8192
         : selected.kind === "callback" ? 6 * 8192 + 1024 : 8192;
       return await readAccountJson(request, maximum);
     } catch (error) {
@@ -239,6 +240,10 @@ export class PersonalHttp {
         case "resumeTask": {
           const data = input(personalResumeSchema, body);
           return await reply(() => this.service.resumeTask(userId, selected.id, data.expectedRevision), taskSchema);
+        }
+        case "replyTask": {
+          const data = input(personalReplySchema, body);
+          return await reply(() => this.service.replyTask(userId, selected.id, data.expectedRevision, data.message), taskSchema);
         }
         case "decideApproval": {
           const data = input(personalDecisionSchema, body);

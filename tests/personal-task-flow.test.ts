@@ -1,6 +1,7 @@
 // V4: end-to-end qualification of personal task start, confirm and resume.
 // Real in-process RuntimeHost + PersonalToolsService + real control store; only the model and the driver are fakes.
 import { afterEach, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -23,9 +24,10 @@ const SEED = "SEED-CONTENT-7f3a";
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
-type Step = { tool: "read_file" | "personal"; args: Record<string, unknown> };
+type Step = { tool: "read_file" | "personal" | "ask"; args: Record<string, unknown> };
 const READ_FILE: Step = { tool: "read_file", args: { path: "seed.txt" } };
 const SEARCH: Step = { tool: "personal", args: { actionId: "dws.doc.search", arguments: { query: "roadmap" } } };
+const ASK: Step = { tool: "ask", args: { prompt: "Which project?" } };
 const create = (marker: string): Step => ({ tool: "personal", args: { actionId: "dws.todo.self.create", arguments: { title: `Review ${marker}` } } });
 
 const schemaName = (schema: unknown): string => { const s = schema as { function?: { name?: string }; name?: string }; return String(s.function?.name ?? s.name ?? ""); };
@@ -69,7 +71,7 @@ async function fixture(options: { scripts: Record<string, Step[]>; connect?: Arr
       const step = options.scripts[marker]![index];
       if (!step) { yield* answer; return; }
       const names = request.tool_schemas.map(schemaName);
-      const name = step.tool === "personal" ? names.find((n) => n.startsWith("personal_tools_execute")) : "read_file";
+      const name = step.tool === "personal" ? names.find((n) => n.startsWith("personal_tools_execute")) : step.tool === "ask" ? "ask_user_question" : "read_file";
       expect(name).toBeDefined();
       yield* toolCall(name!, step.args, `call-${marker}-${index}`);
     },
@@ -79,7 +81,9 @@ async function fixture(options: { scripts: Record<string, Step[]>; connect?: Arr
     async *execute(input) { driverCalls.push({ userId: input.userId, action: input.action }); yield { kind: "completed", payload: { ok: true } }; },
   };
   let host: RuntimeHost | null = null;
-  const runInputs: Array<{ requestedCapabilities: unknown }> = [];
+  const runInputs: Array<{ requestedCapabilities: unknown; correlationId: string; sessionScopeId: string; message: string }> = [];
+  const runResults: string[] = []; // runtimeRunId of every RuntimeHost.run
+  const hookResults: Array<{ runId: string; result: { binding: { admissionRef: string }; deadlineAt: number } | null; at: number }> = [];
   const service = new PersonalToolsService({
     platformRoot: root, isUserEnabled: () => true,
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search", "dws.todo.self.create"] }),
@@ -87,7 +91,10 @@ async function fixture(options: { scripts: Record<string, Step[]>; connect?: Arr
       paths,
       // Observation only: the input is forwarded untouched.
       runtime: async () => ({
-        run: (...a: Parameters<RuntimeHost["run"]>) => { runInputs.push({ requestedCapabilities: a[0].requestedCapabilities }); return host!.run(...a); },
+        run: async (...a: Parameters<RuntimeHost["run"]>) => {
+          runInputs.push({ requestedCapabilities: a[0].requestedCapabilities, correlationId: a[0].correlationId, sessionScopeId: a[0].sessionScopeId, message: a[0].message });
+          const result = await host!.run(...a); runResults.push(result.runtimeRunId); return result;
+        },
         runStatus: (id: string) => host!.runStatus(id),
         cancelCodingTask: (...a: Parameters<RuntimeHost["cancelCodingTask"]>) => host!.cancelCodingTask(...a),
       }) as never,
@@ -110,7 +117,10 @@ async function fixture(options: { scripts: Record<string, Step[]>; connect?: Arr
     return out;
   };
   const port = { bindRun: wrap("bindRun"), authorize: wrap("authorize"), execute: wrap("execute") } as unknown as PersonalExecutionPort;
-  const hook: typeof inner.generalPersonalTools = async (run, signal) => { const r = await inner.generalPersonalTools(run, signal); scan(r); return r; };
+  const hook: typeof inner.generalPersonalTools = async (run, signal) => {
+    const r = await inner.generalPersonalTools(run, signal); scan(r);
+    hookResults.push({ runId: run.runId, result: r as never, at: Date.now() }); return r;
+  };
   host = await RuntimeHost.start({ paths, sessionStore: registry, modelGateway: gateway, personalExecution: port, generalPersonalTools: hook });
   cleanups.push(() => host!.close());
   const side = PersonalControlStore.open(root, { isUserEnabled: () => true }); cleanups.push(() => side.close());
@@ -135,7 +145,7 @@ async function fixture(options: { scripts: Record<string, Step[]>; connect?: Arr
     expect(text).not.toMatch(SHAPE);
     for (const secret of captured) expect(text).not.toContain(secret);
   };
-  return { service, requests, driverCalls, runInputs, captured, connect, input, until, modelResults, clean };
+  return { service, root, side, requests, driverCalls, runInputs, runResults, hookResults, captured, connect, input, until, modelResults, clean };
 }
 
 const waitingApproval = (v: PersonalTaskView) => v.status === "waiting_for_approval" && v.approvals.length === 1;
@@ -306,4 +316,94 @@ test("8 production default driver: approved write fails provider-unavailable wit
   expect(f.driverCalls).toHaveLength(0);
   expect(results[0]).not.toContain('"status": "denied"');
   f.clean(waiting, done, results);
+}, 60_000);
+
+const waitingInput = (v: PersonalTaskView) => v.status === "waiting_for_input";
+const slotCount = (root: string, id: string) => {
+  const db = new Database(join(root, "control/personal-tools.sqlite"), { readonly: true });
+  try { return (db.query("SELECT count(*) AS n FROM personal_runtime_slots WHERE request_id=?").get(id) as { n: number }).n; } finally { db.close(); }
+};
+
+test("9 waiting for input: the answer resumes the SAME run with the same binding, one execute, completes", async () => {
+  const f = await fixture({ scripts: { "MARK-9": [ASK, SEARCH] } });
+  const created = await f.service.createTask(A, f.input("MARK-9"));
+  const id = created.request.requestId;
+  const waiting = await f.until(id, waitingInput);
+  expect(f.driverCalls).toHaveLength(0);
+  expect(f.side.runtimeSlotPhase(A, id)).toBe("bound"); // alive: binding, slot and tracker stay
+  await Bun.sleep(60);
+  await f.service.replyTask(A, id, waiting.request.revision, "Project Orion");
+  const done = await f.until(id, (v) => v.status === "completed");
+  expect(f.runResults).toHaveLength(2);
+  expect(f.runResults[1]).toBe(f.runResults[0]!); // same Runtime run id: the reply resumed the parked run
+  expect(f.runInputs[1]!.correlationId).toBe(`${f.runInputs[0]!.correlationId}:reply:1`);
+  expect(f.runInputs[1]!.sessionScopeId).toBe(f.runInputs[0]!.sessionScopeId);
+  expect(f.runInputs[1]!.message).toBe("Project Orion");
+  expect(f.hookResults.length).toBeGreaterThanOrEqual(2); // hook is called again for the resumed execution
+  const refs = new Set(f.hookResults.map((h) => h.result?.binding.admissionRef));
+  expect(refs.size).toBe(1); // same binding served, never re-bound
+  expect(new Set(f.hookResults.map((h) => h.runId))).toEqual(new Set([f.runResults[0]!]));
+  expect(slotCount(f.root, id)).toBe(1);
+  expect(f.driverCalls).toHaveLength(1);
+  expect(f.driverCalls[0]!.action).toMatchObject({ actionId: "dws.doc.search" });
+  expect(f.side.runtimeSlotPhase(A, id)).toBe("closed");
+  f.clean(waiting, done, f.modelResults("MARK-9"));
+}, 60_000);
+
+test("9b the hook deadline is refreshed from the reply time", async () => {
+  const f = await fixture({ scripts: { "MARK-9B": [ASK, SEARCH] } });
+  const created = await f.service.createTask(A, f.input("MARK-9B"));
+  const id = created.request.requestId;
+  const waiting = await f.until(id, waitingInput);
+  await Bun.sleep(300);
+  const before = f.hookResults.length;
+  const repliedAt = Date.now();
+  await f.service.replyTask(A, id, waiting.request.revision, "Project Orion");
+  await f.until(id, (v) => v.status === "completed");
+  const first = f.hookResults[0]!.result!.deadlineAt, resumed = f.hookResults[before]!.result!.deadlineAt;
+  expect(resumed).toBeGreaterThanOrEqual(repliedAt + 300_000);
+  expect(resumed).toBeGreaterThanOrEqual(first + 250);
+}, 60_000);
+
+test("10 reply conflicts: not waiting, stale revision; another user sees NOT_FOUND", async () => {
+  const f = await fixture({ scripts: { "MARK-10A": [create("MARK-10A")], "MARK-10B": [ASK] } });
+  const running = await f.service.createTask(A, f.input("MARK-10A"));
+  const approvalWait = await f.until(running.request.requestId, waitingApproval);
+  await expect(f.service.replyTask(A, running.request.requestId, approvalWait.request.revision, "x")).rejects.toMatchObject({ code: "CONFLICT" });
+  const created = await f.service.createTask(A, f.input("MARK-10B"));
+  const id = created.request.requestId;
+  const waiting = await f.until(id, waitingInput);
+  await expect(f.service.replyTask(A, id, waiting.request.revision + 1, "x")).rejects.toMatchObject({ code: "CONFLICT" });
+  await expect(f.service.replyTask(B, id, waiting.request.revision, "x")).rejects.toMatchObject({ code: "NOT_FOUND" });
+  expect((await f.service.task(A, id)).status).toBe("waiting_for_input"); // refused replies change nothing
+  expect(f.runResults).toHaveLength(1);
+  await f.service.replyTask(A, id, waiting.request.revision, "Orion");
+  await expect(f.service.replyTask(A, id, waiting.request.revision, "again")).rejects.toMatchObject({ code: "CONFLICT" }); // only one answer per wait
+  await f.until(id, (v) => v.status === "completed");
+  await expect(f.service.replyTask(A, id, waiting.request.revision, "late")).rejects.toMatchObject({ code: "CONFLICT" });
+}, 60_000);
+
+test("11 cancel while waiting for input: cancelled, binding ended, slot fenced, reply refused", async () => {
+  const f = await fixture({ scripts: { "MARK-11": [ASK] } });
+  const created = await f.service.createTask(A, f.input("MARK-11"));
+  const id = created.request.requestId;
+  const waiting = await f.until(id, waitingInput);
+  await f.service.cancelTask(A, id);
+  const after = await f.until(id, (v) => v.status === "cancelled");
+  expect(after.approvals).toEqual([]);
+  expect(f.side.runtimeSlotPhase(A, id)).toBe("closed");
+  await expect(f.service.replyTask(A, id, after.request.revision, "x")).rejects.toMatchObject({ code: "CONFLICT" });
+  await expect(f.service.replyTask(A, id, waiting.request.revision, "x")).rejects.toMatchObject({ code: "CONFLICT" });
+  expect(f.runResults).toHaveLength(1);
+  expect(f.driverCalls).toHaveLength(0);
+}, 60_000);
+
+test("12 a rejected approval stays visible as rejected", async () => {
+  const f = await fixture({ scripts: { "MARK-12": [create("MARK-12")] } });
+  const created = await f.service.createTask(A, f.input("MARK-12"));
+  const id = created.request.requestId;
+  const waiting = await f.until(id, waitingApproval);
+  await f.service.decideApproval(A, id, waiting.approvals[0]!.approvalId, waiting.approvals[0]!.revision, "reject");
+  const done = await f.until(id, (v) => v.status === "completed");
+  expect(done.approvals.map((a) => a.state)).toEqual(["rejected"]);
 }, 60_000);

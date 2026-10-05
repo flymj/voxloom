@@ -246,7 +246,10 @@ test("re-execution of the same run gets the same binding back; another run id th
   expect(f.hookCalls).toHaveLength(1);
   const { run, result } = f.hookCalls[0]!;
   expect(result).not.toBeNull();
-  expect(await f.hook(run, new AbortController().signal)).toBe(result as never); // no re-bind
+  const again = await f.hook(run, new AbortController().signal) as { binding: unknown; inspection: unknown; policy: unknown };
+  expect(again.binding).toBe((result as typeof again).binding); // no re-bind: the same binding, inspection and policy objects
+  expect(again.inspection).toBe((result as typeof again).inspection);
+  expect(again.policy).toBe((result as typeof again).policy);
   await expect(f.hook({ ...run, runId: "another-run" }, new AbortController().signal)).rejects.toThrow("personal_tools_unavailable");
   expect(await f.hook({ ...run, clientRequestId: "voxloom:unknown" }, new AbortController().signal)).toBeNull();
   const approval = (await f.service.task(A, id)).approvals[0]!;
@@ -315,3 +318,24 @@ test("cancel releases a held authorization even when the Runtime cancel does not
   expect(toolResults(f).join("")).toContain('"status": "denied"');
   expect(f.driverCalls).toHaveLength(0);
 }, 60_000);
+
+test("a Runtime wait the flow cannot answer ends the task as failed instead of leaving it parked", async () => {
+  const f = await fixture({ call: null });
+  const cancelled: string[] = [];
+  const stub = { run: async (input: { correlationId: string }) => ({ correlationId: input.correlationId, runtimeSessionId: "s", runtimeRunId: "r-1", status: "partial" as const,
+      waitingForInput: true as const, waitingStatus: "waiting_approval", resultText: "", errorText: "" }),
+    runStatus: async () => "running", cancelCodingTask: async (c: { runtimeRunId: string }) => { cancelled.push(c.runtimeRunId); } };
+  const service = new PersonalToolsService({
+    platformRoot: f.root, isUserEnabled: () => true,
+    resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["a1.workitem.get"] }),
+    execution: { paths: f.paths, runtime: async () => stub, driver: f.driver, loadAgent: (_p, ref) => f.registry.getAgent(ref.agentId) },
+  });
+  cleanups.push(() => service.close());
+  const created = await service.createTask(A, f.input());
+  const id = created.request.requestId;
+  for (let i = 0; i < 200 && (await service.task(A, id)).status !== "failed"; i += 1) await Bun.sleep(25);
+  const view = await service.task(A, id);
+  expect(view.status).toBe("failed");
+  expect(cancelled).toEqual(["r-1"]);
+  await expect(service.replyTask(A, id, view.request.revision, "x")).rejects.toMatchObject({ code: "CONFLICT" });
+});
