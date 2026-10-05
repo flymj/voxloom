@@ -342,6 +342,12 @@ systemctl --user is-active --quiet voxloom-console.service
 (cd "${REMOTE_DIR}" && bunx bun@${BUN_VERSION} scripts/registry-continuity.ts "${REMOTE_DATA_DIR}/registry.sqlite" "\$registry_continuity_before")
 services_stopped=0
 trap - EXIT
+# Opt-in: refresh the root-owned agent-executor code copy (and restart that unit)
+# from the binary just installed, via the updater the installer placed in the root-owned code dir (never
+# the admin-writable checkout). Needs the sudoers rule in deploy/agent-executor/README.md.
+if test -n "${VOXLOOM_REMOTE_EXECUTOR_UPDATE:-}"; then
+  sudo -n /usr/local/lib/voxloom-agent/update-code.sh --source-binary "${REMOTE_BIN}"
+fi
 EOF
 
 info "step 6/7 — verify embedded source revisions and registry identity"

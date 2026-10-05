@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.voxloom.agent-executor</string>
+  <key>UserName</key>
+  <string>@AGENT_USER@</string>
+  <key>GroupName</key>
+  <string>@AGENT_USER@</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>@CODE_DIR@/voxloom</string>
+    <string>agent-executor</string>
+    <string>--data-dir</string>
+    <string>@EXECUTOR_ROOT@</string>
+    <string>--link</string>
+    <string>@LINK_DIR@/executor.sock</string>
+    <string>--secret-file</string>
+    <string>@SECRET_FILE@</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>@EXECUTOR_ROOT@</string>
+  </dict>
+  <key>WorkingDirectory</key>
+  <string>@EXECUTOR_ROOT@</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>2</integer>
+  <key>Umask</key>
+  <integer>63</integer>
+  <key>StandardOutPath</key>
+  <string>@EXECUTOR_ROOT@/executor.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>@EXECUTOR_ROOT@/executor.err.log</string>
+</dict>
+</plist>
