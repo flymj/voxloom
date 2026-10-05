@@ -127,7 +127,7 @@ describe("real Console app bundle", () => {
     const h = await harness(); await h.login(); const before = h.calls.length;
     h.location.hash = "#" + key; await tick();
     expect(h.root.textContent).toContain("此页面仅供平台操作者使用");
-    expect(h.calls.slice(before).filter(call => !call.path.endsWith("/personal-tasks/summary"))).toEqual([]);
+    expect(h.calls.slice(before).map(call => call.path)).toEqual(["/api/auth/v1/personal-tasks/summary"]);
     expect(h.root.querySelectorAll("*").some((node: NodeStub) => node.getAttribute("data-feature") === key)).toBe(false);
     h.button("返回首页").click(); await tick(); expect(h.location.hash).toBe("#home");
   });

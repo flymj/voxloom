@@ -215,4 +215,6 @@ export const personalAgentSchema = z.object({
   ownerAccountId: personalUuidSchema, agentId: text(), revision: integer, name: text(120),
   access: z.enum(["off", "registered", "public"]), serviceProfile: agentServiceProfileSchema.nullable(),
 }).strict() satisfies z.ZodType<PersonalAgentView>;
-export const personalAgentsSchema = z.array(personalAgentSchema).max(500);
+/** The Console reads at most this many Agents; the HTTP layer truncates to it (own Agents first) before validating. */
+export const PERSONAL_AGENTS_MAX = 200;
+export const personalAgentsSchema = z.array(personalAgentSchema).max(PERSONAL_AGENTS_MAX);

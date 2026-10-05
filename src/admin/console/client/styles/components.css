@@ -549,3 +549,7 @@ dialog::backdrop { background: #152b3e42; }
   .contextual-editor .check-grid { grid-template-columns: minmax(0, 1fr); }
   .contextual-editor .dialog-actions { padding: 12px 16px; }
 }
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+a.task-row, a.recent-row { color: inherit; text-decoration: none; box-sizing: border-box; cursor: pointer; }
+a.task-row:focus-visible, a.recent-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.list-foot .text-btn { margin-left: 8px; }

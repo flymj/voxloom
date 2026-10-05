@@ -26,7 +26,7 @@ export function taskToolbar(options: ToolbarOptions): HTMLElement {
     filters.append(item);
   }
   const search = el("label", "search"), box = input("task-search", options.query, "search");
-  box.setAttribute("placeholder", "搜索任务标题或内容"); box.setAttribute("aria-label", "搜索我的任务"); box.setAttribute("maxlength", "100");
+  box.setAttribute("placeholder", "在已加载的任务中搜索"); box.setAttribute("aria-label", "搜索我的任务"); box.setAttribute("maxlength", "100");
   box.addEventListener("input", () => options.search(box.value));
   search.append(icon("search"), box); tools.append(filters, search); return tools;
 }
@@ -41,9 +41,20 @@ export function listEmpty(title: string, hint: string): HTMLElement {
   const box = el("div", "list-empty"); box.append(el("strong", "", title), hint); return box;
 }
 
-export function taskRow(task: TaskView, agentName: string | undefined, selected: boolean, open: () => void): HTMLButtonElement {
-  const row = button("", open, selected ? "task-row active" : "task-row"), title = el("span", "task-row-title"), copy = el("span", "grow");
-  row.setAttribute("aria-pressed", String(selected));
+/** A link, so it can be opened in a new tab; a plain click goes through the router instead. */
+export function taskLink(href: string, open: () => void): HTMLAnchorElement {
+  const link = el("a") as HTMLAnchorElement; link.setAttribute("href", href);
+  link.addEventListener("click", (event: MouseEvent) => {
+    if (event.defaultPrevented || event.button > 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault(); open();
+  });
+  return link;
+}
+
+export function taskRow(task: TaskView, agentName: string | undefined, selected: boolean, open: () => void): HTMLAnchorElement {
+  const row = taskLink("#tasks/" + task.id, open), title = el("span", "task-row-title"), copy = el("span", "grow");
+  row.className = selected ? "task-row active" : "task-row";
+  if (selected) row.setAttribute("aria-current", "true");
   copy.append(el("strong", "", task.title || "（未命名任务）"), el("p", "", agentName ? sources[task.source] + " · " + agentName : sources[task.source]));
   title.append(copy); row.append(title, taskBadgeNode(task), el("span", "time", relativeTime(task.createdAt))); return row;
 }

@@ -16,6 +16,12 @@ export type DetailTab = "result" | "process";
 type Approval = TaskView["approvals"][number];
 
 const approvalStates = { pending: "待确认", approved: "已批准", consumed: "已使用", rejected: "已拒绝" };
+/** Chinese labels for the six catalog actions. Raw ids are technical records and stay under 执行过程. */
+const actionLabels: Readonly<Record<string, string>> = {
+  "a1.workitem.get": "查看工作项", "a1.ci.run.get": "查看流水线运行", "acode.project.get": "查看代码项目",
+  "dws.doc.search": "搜索文档", "dws.doc.fetch": "读取文档", "dws.todo.self.create": "创建我的待办",
+};
+export const actionLabel = (actionId: string): string => Object.hasOwn(actionLabels, actionId) ? actionLabels[actionId]! : "个人操作";
 const providerName = (provider: string) => provider === "a1" ? "a1 + acode" : "DWS";
 const liveStates: ReadonlyArray<TaskView["state"]> = ["waiting_for_account", "waiting_for_approval", "waiting_for_input", "queued", "running"];
 
@@ -26,7 +32,7 @@ function rows(className: string, values: ReadonlyArray<readonly [string, string]
 }
 /** The 09 operation preview: what will happen if the owner approves. */
 function operation(approval: Approval): HTMLElement {
-  return rows("operation", [["操作", approval.actionId], ["目标", approval.target], ["执行账号", providerName(approval.provider)], ["预期影响", approval.effect], ["到期", dateText(approval.expiresAt)]]);
+  return rows("operation", [["操作", actionLabel(approval.actionId)], ["目标", approval.target], ["执行账号", providerName(approval.provider)], ["预期影响", approval.effect], ["到期", dateText(approval.expiresAt)]]);
 }
 
 function stateCard(task: TaskView, live: boolean, actions: TaskActions): HTMLElement {
@@ -152,14 +158,27 @@ export interface DetailOptions { caller: string; agentName: string | undefined; 
 export function taskDetail(task: TaskView, options: DetailOptions): HTMLElement[] {
   const live = options.interactive && task.revokedAt === null && task.state !== "unavailable";
   const top = el("div", "detail-top"); top.append(taskBadgeNode(task), el("span", "detail-id", "TASK " + task.id.slice(0, 8)));
-  const meta = rows("detail-meta", [["发起位置", sources[task.source]], ["服务 Agent", options.agentName ?? task.agent.agentId], ["结果范围", "仅本人可见"]]);
+  const meta = rows("detail-meta", [["发起位置", sources[task.source]], ["服务 Agent", options.agentName ?? "助手"], ["结果范围", "仅本人可见"]]);
   const panels: Record<DetailTab, HTMLElement[]> = { result: resultNodes(task, live, options.actions), process: processNodes(task, options.caller, options.agentName) };
-  const body = el("div", "task-body"), tabs = el("nav", "detail-tabs");
-  tabs.setAttribute("aria-label", "任务详情视图");
-  const buttons = new Map<DetailTab, HTMLButtonElement>();
-  const show = (tab: DetailTab) => { body.replaceChildren(...panels[tab]); for (const [key, item] of buttons) { item.className = key === tab ? "active" : ""; item.setAttribute("aria-pressed", String(key === tab)); } };
+  const body = el("div", "task-body"), tabs = el("div", "detail-tabs");
+  body.id = "task-tabpanel"; body.setAttribute("role", "tabpanel");
+  tabs.setAttribute("role", "tablist"); tabs.setAttribute("aria-label", "任务详情视图");
+  const buttons = new Map<DetailTab, HTMLButtonElement>(), order: DetailTab[] = ["result", "process"];
+  const show = (tab: DetailTab) => {
+    body.replaceChildren(...panels[tab]); body.setAttribute("aria-labelledby", "task-tab-" + tab);
+    for (const [key, item] of buttons) { item.className = key === tab ? "active" : ""; item.setAttribute("aria-selected", String(key === tab)); item.setAttribute("tabindex", key === tab ? "0" : "-1"); }
+  };
   for (const [key, label] of [["result", "任务与结果"], ["process", "执行过程"]] as const) {
-    const item = button(label, () => { options.onTab(key); show(key); }, ""); buttons.set(key, item); tabs.append(item);
+    const item = button(label, () => { options.onTab(key); show(key); }, "");
+    item.id = "task-tab-" + key; item.setAttribute("role", "tab"); item.setAttribute("aria-controls", body.id);
+    item.addEventListener("keydown", (event: KeyboardEvent) => {
+      const step = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
+      if (!step) return;
+      event.preventDefault();
+      const next = order[(order.indexOf(key) + step + order.length) % order.length]!;
+      options.onTab(next); show(next); buttons.get(next)?.focus();
+    });
+    buttons.set(key, item); tabs.append(item);
   }
   show(options.tab);
   return [top, el("h2", "", task.title || "（未命名任务）"), meta, tabs, body];

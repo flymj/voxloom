@@ -11,6 +11,8 @@ const accounts = () => [{ provider: "a1", generation: 0, state: "not_connected",
 async function click(h: any, text: string) { h.button(text).click(); await flush(); }
 
 // Issuing twice, storing the secret, or keeping a retained control after close is a credential leak.
+/** The only buttons the read-only task page has: head, filters and detail tabs. No owner command is among them. */
+const layoutButtons = ["重新读取我的任务", "开始新任务", "全部", "待我处理", "进行中", "已完成", "任务与结果", "执行过程"];
 test("Key issue uses strict empty body, shows once, scrubs retained control on close, and revokes exact metadata", async () => {
   let issued = false, revoked = false;
   const h = await featureHarness("./features/personal-account/access-keys.ts", "createAccessKeys", async (path, options) => {
@@ -123,7 +125,7 @@ test("task approval target/effect and selected external identity stay read-only 
   value.approvals = [{ operationId: tokenId, requestId: taskId, actionId: "dws.todo.self.create", digest: "b".repeat(64), provider: "dws", bindingGeneration: 3, approvalClass: "caller_exact", targetSummary: "Exact selected destination", effectSummary: "Create the requested TODO", approvalId: tokenId, operationRevision: 1, revision: 1, state: "pending", createdAt: 1700000000000, expiresAt }];
   value.runtimeId = "PRIVATE_RUNTIME"; value.receipt = "PRIVATE_RECEIPT"; value.rawOutput = "PRIVATE_RESULT";
   const h = await tasksHarness(async () => value, taskId); await h.page.refresh(); h.page.node.querySelectorAll(".detail-tabs")[0].querySelectorAll("button").find((b: any) => b.textContent === "执行过程").click(); expect(h.page.node.textContent).toContain("Exact selected destination"); expect(h.page.node.textContent).toContain("Create the requested TODO"); expect(h.page.node.textContent).toContain("Selected worker"); expect(h.page.node.textContent).toContain("external-person"); expect(h.page.node.textContent).not.toContain("PRIVATE");
-  expect(h.calls.every(c => !c.options?.method)).toBe(true); const labels = h.page.node.querySelectorAll("button").map((b: any) => b.textContent); for (const action of ["批准", "拒绝", "恢复", "回复", "取消任务"]) expect(labels).not.toContain(action); h.dispose();
+  expect(h.calls.every(c => !c.options?.method)).toBe(true); expect(h.page.node.querySelectorAll("button").map((b: any) => b.textContent)).toEqual(layoutButtons); h.dispose();
 });
 
 for (const status of ["not_connected", "connected", "expired", "revoking", "unsupported"]) test(`cached work account ${status} is not inferred from capability readiness`, async () => {
@@ -148,7 +150,7 @@ test("empty task list remains a successful read distinct from malformed or faile
 
 test("task detail back/forward mounts the owner lifecycle and old list buttons stay inert", async () => {
   const h = await harness({ hash: "#tasks", stored: { "voxloom.console.auth-mode": "" }, transport: path => path.endsWith("/session") ? Promise.resolve(Response.json({ operator: false, user: { userId: owner, username: "owner", enabled: true } })) : path.endsWith("/personal-tasks?limit=20") ? Promise.resolve(Response.json([task()])) : path.endsWith("/personal-tasks/" + taskId) ? Promise.resolve(Response.json(task())) : undefined });
-  await tick(); const oldList = h.document.body.querySelectorAll("button").find((b: any) => b.className.split(" ").includes("task-row")); oldList.click(); await tick(); expect(h.location.hash).toBe("#tasks/" + taskId); expect(oldList.textContent).toBe("");
+  await tick(); const oldList = h.document.body.querySelectorAll("a").find((b: any) => b.className.split(" ").includes("task-row")); oldList.click(); await tick(); expect(h.location.hash).toBe("#tasks/" + taskId); expect(oldList.textContent).toBe("");
   h.history.back(); await tick(); expect(h.location.hash).toBe("#tasks"); h.history.forward(); await tick(); expect(h.location.hash).toBe("#tasks/" + taskId); oldList.dispatch("click"); await tick(); expect(h.location.hash).toBe("#tasks/" + taskId);
   expect(h.calls.filter(c => c.path.includes("personal-tasks")).map(c => c.init.method).every(method => method === "GET")).toBe(true);
 });

@@ -10,6 +10,8 @@ export interface FeatureFormDefinition {
   leaveBehavior?: "save_or_discard" | "discard_only";
   /** Defaults to true; auto-mounted forms can preserve the page's viewport. */
   autoScroll?: boolean;
+  /** Called when a save or validation error is shown, so a collapsed host section can open. */
+  onError?(): void;
   validate?(values: FormValues): string | null;
   submit(values: FormValues, context: FeatureContext): Promise<unknown>;
   onSaved?(): void | Promise<void>;
@@ -144,7 +146,7 @@ export function createFeatureForm(context: FeatureContext, definition: FeatureFo
     const draft = values();
     const missing = definition.fields.find(spec => spec.required && typeof draft[spec.key] === "string" && !String(draft[spec.key]).trim());
     const error = missing ? "请填写" + missing.label + "。" : definition.validate?.(draft);
-    if (error) { clearSecrets(); message.textContent = error; return false; }
+    if (error) { clearSecrets(); message.textContent = error; definition.onError?.(); return false; }
     const captured = revision;
     busy = true; fields.disabled = true; message.textContent = "正在保存…";
     try {
@@ -165,6 +167,7 @@ export function createFeatureForm(context: FeatureContext, definition: FeatureFo
       if (!current() || captured !== revision) return false;
       clearSecrets();
       message.textContent = error instanceof ApiError ? error.message : "保存未完成，请重新读取状态后重试。";
+      definition.onError?.();
       return false;
     } finally { busy = false; if (current()) fields.disabled = false; }
   }

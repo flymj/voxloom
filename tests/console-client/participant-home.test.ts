@@ -41,7 +41,9 @@ describe("assistant picker", () => {
     expect(cls(h, "pick-service").length).toBe(3);
     const first = cls(h, "pick-service")[0];
     expect(first.querySelectorAll(".agent-portrait").length).toBe(1);
-    for (const text of ["助手 a-one", "工程协作", "帮你查需求、看流水线。", "你可以问：帮我看看这条流水线为什么失败"]) expect(first.textContent).toContain(text);
+    for (const text of ["助手 a-one", "工程协作", "帮你查需求、看流水线。"]) expect(first.textContent).toContain(text);
+    // The example sits beside the radio label, so it does not join the radio's accessible name.
+    expect(first.textContent).not.toContain("你可以问"); expect(cls(h, "pick-prompt")[0].textContent).toBe("你可以问：帮我看看这条流水线为什么失败"); expect(cls(h, "pick-prompt")[0].closest("label")).toBeNull();
     expect(first.querySelectorAll("input")[0].name).toBe(radios(h)[1].name);
     expect(cls(h, "agent-portrait").length).toBe(2);
     expect(h.page.node.getAttribute("data-feature") ?? "home").toBe("home");
@@ -108,6 +110,12 @@ describe("composer", () => {
     expect(h.byId("home-input").value).toBe("整理这周的行业动态");
     expect(checkedNames(h)).toEqual(["助手 a-two"]);
     expect(submit(h).disabled).toBe(false); expect(posts).toEqual([]);
+  });
+  test("an example never overwrites a draft: it goes on a new line", async () => {
+    const { h } = await open();
+    type(h, "先看这个"); cls(h, "pick-prompt")[1].click();
+    expect(h.byId("home-input").value).toBe("先看这个\n整理这周的行业动态");
+    expect(checkedNames(h)).toEqual(["助手 a-two"]);
   });
   test("submit sends the exact body with the selected revision and navigates to the task", async () => {
     const { h, posts } = await open();
@@ -190,6 +198,7 @@ describe("recent tasks", () => {
     expect(rows[0].textContent).toContain("整理本周周报"); expect(rows[0].textContent).toContain("助手 a-one"); expect(rows[0].textContent).toContain("待回复"); expect(rows[0].textContent).toContain("5 分钟前");
     expect(rows[0].querySelectorAll(".badge")[0].className).toBe("badge wait");
     expect(rows[1].textContent).toContain("助手 a-two"); expect(rows[1].querySelectorAll(".badge")[0].className).toBe("badge good");
+    expect(rows[1].tagName.toLowerCase()).toBe("a"); expect(rows[1].getAttribute("href")).toBe("#tasks/" + taskB);
     rows[1].click(); expect(h.navigations).toEqual(["#tasks/" + taskB]);
     const all = cls(h, "recent-all")[0]; expect(all.textContent).toBe("查看全部");
     all.dispatch("click"); expect(h.navigations.at(-1)).toBe("#tasks");

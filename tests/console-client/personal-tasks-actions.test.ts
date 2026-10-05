@@ -24,9 +24,11 @@ for (const status of Object.keys(copy)) test(`status ${status} has its own copy;
   expect(buttons(h).includes("取消任务")).toBe(live); h.dispose();
 });
 
+/** The only buttons the read-only task page has: head, filters and detail tabs. No owner command is among them. */
+const layoutButtons = ["重新读取我的任务", "开始新任务", "全部", "待我处理", "进行中", "已完成", "任务与结果", "执行过程"];
 test("pending approval shows frozen facts and approve/reject send the APPROVAL revision", async () => {
   const h = await open(reading(task("waiting_for_approval", { approvals: [approval()] })));
-  for (const text of ["dws.todo.self.create", "DWS", "Exact destination", "Create the TODO", "待确认", "到期"]) expect(h.page.node.textContent).toContain(text);
+  for (const text of ["创建我的待办", "DWS", "Exact destination", "Create the TODO", "待确认", "到期"]) expect(h.page.node.textContent).toContain(text);
   await click(h, "批准");
   expect(posts(h)).toEqual([{ path: path + "/approvals/" + approvalId, options: { method: "POST", body: { expectedRevision: 7, decision: "approve" } } }]);
   expect(h.calls.at(-1)?.options?.method).toBeUndefined(); // reloaded afterwards
@@ -107,7 +109,7 @@ for (const [status, text] of [[400, "无效"], [404, "未找到"], [500, "操作
 
 test("a revoked request offers no actions", async () => {
   const value = task("running"); value.request.revokedAt = 1700000000001;
-  const h = await open(reading(value)); for (const action of ["取消任务", "批准", "拒绝", "恢复", "回复"]) expect(buttons(h)).not.toContain(action);
+  const h = await open(reading(value)); expect(buttons(h)).toEqual(layoutButtons);
   expect(h.page.node.textContent).toContain("请求授权已撤销"); h.dispose();
 });
 
@@ -122,7 +124,7 @@ test("a task command refreshes the 我的任务 nav badge without a navigation",
       : p.endsWith("/personal-tasks/summary") ? (summaries++, Promise.resolve(Response.json({ all: 1, attention, running: 0, done: 0 })))
         : p.includes("/personal-tasks/" + taskId) ? Promise.resolve(init.method === "POST" ? (attention = 0, Response.json(task("running"))) : Response.json(task(attention ? "waiting_for_account" : "running")))
           : undefined });
-  expect(h.button("我的任务").textContent).toBe("我的任务1");
+  expect(h.button("我的任务").textContent).toBe("我的任务1，1 件待处理");
   const before = summaries; h.button("恢复").click(); await tick(); await tick();
   expect(summaries).toBeGreaterThan(before); expect(h.location.hash).toBe("#tasks/" + taskId);
   expect(h.button("我的任务").textContent).toBe("我的任务");
