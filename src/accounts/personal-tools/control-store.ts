@@ -24,19 +24,40 @@ export type PersonalRecoveryReason = "NOTHING_TO_RECOVER" | "EVIDENCE_MISMATCH" 
 export class PersonalRecoveryError extends PersonalControlError {
   constructor(readonly reason: PersonalRecoveryReason) { super(reason === "NOTHING_TO_RECOVER" ? "NOT_FOUND" : "CONFLICT"); this.name = "PersonalRecoveryError"; }
 }
-/** What the store durably records about one occupied provider claim. It stores NO pid, pgid or process start time. */
+/** OS evidence of a spawned process, captured by the trusted host right after spawn. Recovery-only, never a public DTO. */
+export interface PersonalProcessEvidence {
+  /** Process group id (the leader's pid; Runtime spawns every child detached into its own group). */
+  pgid: number;
+  /** Opaque start-time fingerprint of the group leader (see process-evidence.ts). */
+  startFingerprint: string;
+  /** Linux boot_id when readable, else null. */
+  bootId: string | null;
+  bootTimeMs: number;
+}
+/** What the store durably records about one occupied provider claim. Supervisor handles are opaque; OS evidence is optional. */
 export interface PersonalRecoveryPlan {
   ticket: string; purpose: PersonalProviderPurpose; claimCreatedAt: number;
   sessionId: string | null; candidateGeneration: number | null;
   /** Open (not positively closed) intents only. `supervisorHandle` is an opaque Runtime handle, never an OS id. */
-  intents: Array<{ nonce: string; supervisorHandle: string | null; armedAt: number }>;
+  intents: Array<{ nonce: string; supervisorHandle: string | null; armedAt: number; osPgid: number | null;
+    osStartFingerprint: string | null; osBootId: string | null; osBootTimeMs: number | null }>;
 }
 /** Caller-supplied evidence. The store re-derives the ordering from its own records and refuses any mismatch. */
 export interface PersonalRecoveryEvidence {
   ticket: string;
   /** Start of the current boot (ms). Every process recorded here must have been armed before it. */
   bootTimeMs: number;
-  processes: Array<{ nonce: string; supervisorHandle: string | null }>;
+  /** Boot id observed now (Linux boot_id), or null/absent when unreadable. */
+  bootId?: string | null;
+  processes: Array<{
+    nonce: string; supervisorHandle: string | null;
+    /** Echo of the recorded evidence; the store refuses any difference. Absent means null. */
+    osPgid?: number | null; osStartFingerprint?: string | null;
+    /** Observation made now by the operator command: did `kill(-pgid, 0)` report ESRCH ("gone") or not ("present", incl. EPERM)? */
+    group?: "gone" | "present";
+    /** Start fingerprint of the process that currently owns the leader pid; null when no such process exists. */
+    leaderFingerprint?: string | null;
+  }>;
 }
 export interface PersonalRecoveryResult { generations: number[]; sessionId: string | null; intentsClosed: number }
 
@@ -206,6 +227,8 @@ CREATE TABLE personal_process_intents (
   phase TEXT NOT NULL CHECK(phase IN ('armed','spawned','cleanup_pending','closed')),
   cancel INTEGER NOT NULL DEFAULT 0 CHECK(cancel IN (0,1)),
   supervisor_handle TEXT, armed_at INTEGER NOT NULL, closed_at INTEGER,
+  os_pgid INTEGER CHECK(os_pgid IS NULL OR os_pgid > 1), os_start_fingerprint TEXT,
+  os_boot_id TEXT, os_boot_time_ms INTEGER,
   CHECK((phase='closed') = (closed_at IS NOT NULL)),
   CHECK((request_id IS NULL) = (operation_id IS NULL)),
   FOREIGN KEY(ticket) REFERENCES personal_provider_claims(ticket),
@@ -227,7 +250,7 @@ CREATE TABLE personal_auth_sessions (
   CHECK(deadline > created_at AND deadline - created_at <= 900000)
 );
 CREATE UNIQUE INDEX personal_auth_session_live ON personal_auth_sessions(user_id,provider) WHERE status='active';
-PRAGMA user_version = 6;
+PRAGMA user_version = 7;
 `;
 /** v4 -> v5: SQLite cannot alter a CHECK, so rebuild only personal_approvals. Nothing references it. */
 const MIGRATE_V4_TO_V5 = `
@@ -260,6 +283,14 @@ CREATE TABLE personal_auth_sessions (
 CREATE UNIQUE INDEX personal_auth_session_live ON personal_auth_sessions(user_id,provider) WHERE status='active';
 PRAGMA user_version = 6;
 `;
+/** v6 -> v7: purely additive OS process evidence for operator recovery (all nullable; absent for older intents). */
+const MIGRATE_V6_TO_V7 = `
+ALTER TABLE personal_process_intents ADD COLUMN os_pgid INTEGER CHECK(os_pgid IS NULL OR os_pgid > 1);
+ALTER TABLE personal_process_intents ADD COLUMN os_start_fingerprint TEXT;
+ALTER TABLE personal_process_intents ADD COLUMN os_boot_id TEXT;
+ALTER TABLE personal_process_intents ADD COLUMN os_boot_time_ms INTEGER;
+PRAGMA user_version = 7;
+`;
 type RuntimePhase = "reserved" | "starting" | "bound" | "cleanup_pending" | "closed";
 interface RuntimeSlot { request_id: string; user_id: string; generation: number; revision: number; phase: RuntimePhase; }
 interface RuntimeClaimRow {
@@ -290,6 +321,7 @@ interface IntentRow {
   nonce: string; ticket: string; request_id: string | null; operation_id: string | null; snapshot_json: string;
   phase: "armed" | "spawned" | "cleanup_pending" | "closed"; cancel: number;
   supervisor_handle: string | null; armed_at: number; closed_at: number | null;
+  os_pgid: number | null; os_start_fingerprint: string | null; os_boot_id: string | null; os_boot_time_ms: number | null;
 }
 function snapshotHash(value: unknown): string { return createHash("sha256").update(JSON.stringify(value)).digest("hex"); }
 interface AccountRow {
@@ -408,9 +440,10 @@ export class PersonalControlStore {
         const database = db;
         database.transaction(() => {
           const version = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version;
-          if (version !== 0 && version !== 4 && version !== 5 && version !== 6) fail("UNAVAILABLE");
+          if (version !== 0 && version !== 4 && version !== 5 && version !== 6 && version !== 7) fail("UNAVAILABLE");
           if (version === 4) database.exec(MIGRATE_V4_TO_V5);
           if (version === 4 || version === 5) database.exec(MIGRATE_V5_TO_V6);
+          if (version >= 4 && version <= 6) database.exec(MIGRATE_V6_TO_V7);
           if (version === 0) {
             if (database.query("SELECT name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'").get()) fail("UNAVAILABLE");
             database.exec(SCHEMA);
@@ -754,7 +787,9 @@ export class PersonalControlStore {
    * The host retains the real supervisor handle even if this callback/COMMIT fails, and stops it.
    * SQLite cannot constrain malicious trusted host I/O outside this API. No OS cleanup is inferred.
    */
-  startClaimedProcess(handle: PersonalProcessIntent, start: () => string, now?: number): string {
+  startClaimedProcess(handle: PersonalProcessIntent, start: () => string, now?: number,
+    /** Called once, right after `start` returned and inside the same transaction; its result is recorded with the handle. */
+    evidenceSource?: () => PersonalProcessEvidence | null): string {
     const owner = this.#intentOwner(handle);
     return this.#decision(owner.claim.userId, now, (time) => {
       if (owner.attempted) fail("CONFLICT");
@@ -765,12 +800,25 @@ export class PersonalControlStore {
       // Permanent in-memory latch survives callback failure AND transaction rollback/commit failure.
       owner.attempted = true;
       let supervisor: string;
+      let evidence: PersonalProcessEvidence | null = null;
+      const recordEvidence = (e: PersonalProcessEvidence) => {
+        if (e && typeof e === "object" && Number.isSafeInteger(e.pgid) && e.pgid > 1 && e.pgid <= 0x7fffffff
+          && typeof e.startFingerprint === "string" && e.startFingerprint.length >= 1 && e.startFingerprint.length <= 256
+          && !e.startFingerprint.includes("\0") && (e.bootId === null || (typeof e.bootId === "string" && /^[A-Za-z0-9-]{8,64}$/.test(e.bootId)))
+          && Number.isSafeInteger(e.bootTimeMs) && e.bootTimeMs >= 0) {
+          evidence = { pgid: e.pgid, startFingerprint: e.startFingerprint, bootId: e.bootId, bootTimeMs: e.bootTimeMs };
+        }
+      };
       this.#spawning = true;
       try { supervisor = start(); } finally { this.#spawning = false; }
+      // Best effort: absent/malformed evidence is dropped (recovery then falls back to the boot-time rule), never a start failure.
+      try { const e = evidenceSource?.(); if (e != null) recordEvidence(e); } catch { /* No evidence. */ }
       // No property access/thenable assimilation. Random opaque Runtime handle, never a numeric PID.
       if (typeof supervisor !== "string" || !/^[A-Za-z0-9_-]{16,128}$/.test(supervisor) || /^\d+$/.test(supervisor)) fail("INVALID_INPUT");
-      this.#changed(this.#db.query("UPDATE personal_process_intents SET phase='spawned',supervisor_handle=? WHERE nonce=? AND phase='armed' AND closed_at IS NULL")
-        .run(supervisor, owner.nonce).changes);
+      const recorded = evidence as PersonalProcessEvidence | null;
+      this.#changed(this.#db.query(`UPDATE personal_process_intents SET phase='spawned',supervisor_handle=?,
+        os_pgid=?,os_start_fingerprint=?,os_boot_id=?,os_boot_time_ms=? WHERE nonce=? AND phase='armed' AND closed_at IS NULL`)
+        .run(supervisor, recorded?.pgid ?? null, recorded?.startFingerprint ?? null, recorded?.bootId ?? null, recorded?.bootTimeMs ?? null, owner.nonce).changes);
       this.#changed(this.#db.query("UPDATE personal_provider_claims SET phase='spawned' WHERE ticket=?").run(owner.claim.ticket).changes);
       return supervisor;
     });
@@ -879,14 +927,17 @@ export class PersonalControlStore {
       return { ticket: claim.ticket, purpose: claim.purpose, claimCreatedAt: claim.created_at, sessionId: session?.session_id ?? null,
         candidateGeneration: claim.attempt_id !== null && account?.attempt_id === claim.attempt_id && account.candidate_generation === claim.generation
           ? claim.generation : null,
-        intents: open.map((i) => ({ nonce: i.nonce, supervisorHandle: i.supervisor_handle, armedAt: i.armed_at })) };
+        intents: open.map((i) => ({ nonce: i.nonce, supervisorHandle: i.supervisor_handle, armedAt: i.armed_at, osPgid: i.os_pgid,
+          osStartFingerprint: i.os_start_fingerprint, osBootId: i.os_boot_id, osBootTimeMs: i.os_boot_time_ms })) };
     });
   }
   /**
-   * OPERATOR-ONLY recovery of a claim left occupied by a crash or an unconfirmed closure. The store cannot observe the OS:
-   * it records no pid/pgid/start time, so the only provable fact is ordering. The claim and every intent must predate the
-   * current boot (a reboot ends every process), the evidence must name exactly the open intents with their recorded
-   * handles, and anything else is refused (never kills). One IMMEDIATE decision closes the intents, marks the session
+   * OPERATOR-ONLY recovery of a claim left occupied by a crash or an unconfirmed closure. The store cannot observe the OS, so the
+   * caller supplies observations and the store re-derives the decision from its own records. An intent qualifies when it
+   * predates this boot / the boot id changed (a reboot ends every process), or, for an intent with recorded OS evidence in
+   * the same boot, when its process group is gone and the leader pid is absent or has a different start fingerprint (pid
+   * reuse). Intents without OS evidence keep the boot-time rule (claim and every intent predate this boot). The evidence
+   * must name exactly the open intents with their recorded handles/pgid/fingerprint; anything else is refused (never kills). One IMMEDIATE decision closes the intents, marks the session
    * `operator_recovered`, discards ONLY the unpublished candidate (the active binding is untouched) and releases the claim.
    * Returns the candidate generation directories the caller must remove. `dryRun` performs every check and writes nothing.
    */
@@ -903,13 +954,29 @@ export class PersonalControlStore {
       if (!account || account.state === "revoking" || claim.purpose === "operation") throw new PersonalRecoveryError("UNSUPPORTED_CLAIM");
       const all = this.#db.query<IntentRow, [string]>("SELECT * FROM personal_process_intents WHERE ticket=?").all(claim.ticket);
       const open = all.filter((i) => i.closed_at === null);
-      const supplied = new Map(evidence.processes.map((e) => [e.nonce, e.supervisorHandle]));
+      const supplied = new Map(evidence.processes.map((e) => [e.nonce, e]));
       if (evidence.ticket !== claim.ticket || supplied.size !== evidence.processes.length || supplied.size !== open.length
-        || open.some((i) => !supplied.has(i.nonce) || supplied.get(i.nonce) !== i.supervisor_handle)) throw new PersonalRecoveryError("EVIDENCE_MISMATCH");
+        || open.some((i) => {
+          const e = supplied.get(i.nonce);
+          // The caller must echo exactly what the store recorded; it cannot supply OS identity of its own.
+          return !e || e.supervisorHandle !== i.supervisor_handle || (e.osPgid ?? null) !== i.os_pgid
+            || (e.osStartFingerprint ?? null) !== i.os_start_fingerprint;
+        })) throw new PersonalRecoveryError("EVIDENCE_MISMATCH");
       if (claim.attempt_id !== null && (account.attempt_id !== claim.attempt_id || account.candidate_generation !== claim.generation)) {
         throw new PersonalRecoveryError("EVIDENCE_MISMATCH");
       }
-      if (claim.created_at >= evidence.bootTimeMs || all.some((i) => i.armed_at >= evidence.bootTimeMs)) throw new PersonalRecoveryError("PROCESS_NOT_VERIFIED_GONE");
+      // Legacy rule (no OS evidence): the claim and every intent must predate this boot, which ended every process.
+      const predatesBoot = claim.created_at < evidence.bootTimeMs && all.every((i) => i.armed_at < evidence.bootTimeMs);
+      const gone = (i: IntentRow): boolean => {
+        if (i.os_pgid === null) return predatesBoot;
+        const e = supplied.get(i.nonce)!;
+        // (a) the boot changed: boot id differs, or the intent was armed before this boot began (or btime moved forward).
+        if (i.armed_at < evidence.bootTimeMs || (i.os_boot_id !== null && typeof evidence.bootId === "string" && evidence.bootId !== i.os_boot_id)
+          || (i.os_boot_time_ms !== null && evidence.bootTimeMs - i.os_boot_time_ms > 5_000)) return true;
+        // (b) same boot: the group is gone and the leader pid is absent or now belongs to a different process (pid reuse).
+        return e.group === "gone" && e.leaderFingerprint !== undefined && e.leaderFingerprint !== i.os_start_fingerprint;
+      };
+      if (open.length === 0 ? !predatesBoot : !open.every(gone)) throw new PersonalRecoveryError("PROCESS_NOT_VERIFIED_GONE");
       const session = this.#db.query<AuthSessionRow, [string]>("SELECT * FROM personal_auth_sessions WHERE ticket=?").get(claim.ticket);
       const candidate = claim.attempt_id !== null && account.candidate_generation !== null ? account.candidate_generation : null;
       const result: PersonalRecoveryResult = { generations: candidate === null || candidate <= account.generation ? [] : [candidate],

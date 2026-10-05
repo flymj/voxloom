@@ -1,15 +1,15 @@
 import { Database } from "bun:sqlite";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { PersonalControlError, PersonalControlStore, PersonalRecoveryError, type PersonalRecoveryEvidence } from "./control-store.ts";
 import { createPersonalCredentialDirs } from "./credential-dirs.ts";
+import { probeProcessGroup, readBootId, readBootTimeMs, readProcessIdentity, type ProcessIdentity } from "./process-evidence.ts";
 
 /**
  * Operator recovery of a provider claim left occupied by a crash or an unconfirmed process closure. Run it as the
  * admin uid that owns the platform root, with the console STOPPED: opening the store expires live auth sessions, and
  * SQLite exposes no "another process has it open" signal beyond an in-flight write lock, which is probed below.
- * It never kills anything; it only releases when the store's own records prove every process predates this boot.
+ * It never kills anything; it only releases when the store's own records prove every process predates this boot, or (same boot) that the recorded process group is gone and its leader pid is absent or was recycled.
  */
 export type PersonalRecoverCode =
   | "recovered" | "would_recover" | "nothing_to_recover" | "invalid_input" | "not_admin" | "console_running"
@@ -21,6 +21,11 @@ export interface PersonalRecoverReport {
 export interface PersonalRecoverDeps {
   uid?: () => number;
   bootTimeMs?: () => number;
+  /** Boot id observed now (Linux boot_id); null when unknown. */
+  bootId?: () => string | null;
+  /** Identity of the process holding a pid now; null when none. Must throw when it cannot tell. */
+  readIdentity?: (pid: number) => ProcessIdentity | null;
+  probeGroup?: (pgid: number) => "gone" | "present";
 }
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const MESSAGES: Record<PersonalRecoverCode, string> = {
@@ -37,18 +42,7 @@ const MESSAGES: Record<PersonalRecoverCode, string> = {
   store_unavailable: "control store unavailable",
 };
 
-/** Start of the current boot in ms (seconds are floored, which is the conservative direction). */
-export function readBootTimeMs(platform: NodeJS.Platform = process.platform): number {
-  if (platform === "linux") {
-    const match = /^btime\s+(\d+)$/m.exec(readFileSync("/proc/stat", "utf8"));
-    if (match) return Number(match[1]) * 1000;
-  } else if (platform === "darwin") {
-    const run = spawnSync("sysctl", ["-n", "kern.boottime"], { encoding: "utf8" });
-    const match = /sec\s*=\s*(\d+)/.exec(run.stdout ?? "");
-    if (run.status === 0 && match) return Number(match[1]) * 1000;
-  }
-  throw new Error("boot time unavailable");
-}
+export { readBootTimeMs };
 
 function report(code: PersonalRecoverCode, userId: string, provider: string, dryRun: boolean,
   extra: Partial<Pick<PersonalRecoverReport, "intentsClosed" | "generationsRemoved" | "cleanupFailed">> = {}): PersonalRecoverReport {
@@ -87,8 +81,17 @@ export function runPersonalRecover(input: { root: string; userId: string; provid
     if (!plan) return report("nothing_to_recover", userId, provider, dryRun);
     let bootTimeMs: number;
     try { bootTimeMs = (deps.bootTimeMs ?? readBootTimeMs)(); } catch { return report("boot_time_unavailable", userId, provider, dryRun); }
-    const evidence: PersonalRecoveryEvidence = { ticket: plan.ticket, bootTimeMs,
-      processes: plan.intents.map((i) => ({ nonce: i.nonce, supervisorHandle: i.supervisorHandle })) };
+    let processes: PersonalRecoveryEvidence["processes"];
+    try {
+      // Observation only (signal 0 and a /proc or ps read); this command never signals or kills anything.
+      processes = plan.intents.map((i) => {
+        const base = { nonce: i.nonce, supervisorHandle: i.supervisorHandle, osPgid: i.osPgid, osStartFingerprint: i.osStartFingerprint };
+        if (i.osPgid === null) return base;
+        return { ...base, group: (deps.probeGroup ?? probeProcessGroup)(i.osPgid),
+          leaderFingerprint: ((deps.readIdentity ?? readProcessIdentity)(i.osPgid))?.fingerprint ?? null };
+      });
+    } catch { return report("process_not_verified_gone", userId, provider, dryRun); }
+    const evidence: PersonalRecoveryEvidence = { ticket: plan.ticket, bootTimeMs, bootId: (deps.bootId ?? readBootId)(), processes };
     const result = store.recoverProviderClaim(userId, "dws", evidence, { dryRun });
     if (dryRun) return report("would_recover", userId, provider, true, { intentsClosed: result.intentsClosed, generationsRemoved: result.generations.length });
     // Only candidate generations; the active generation directory is never named here.

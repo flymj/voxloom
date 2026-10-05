@@ -3,6 +3,7 @@ import { assertPersonalPlatformStorageRoot, type PersonalControlStore } from "./
 import { createPersonalCredentialDirs, type PersonalCredentialDirs } from "./credential-dirs.ts";
 import { verifyDwsBinary, type DwsBinaryResult } from "./dws-binary.ts";
 import { getPersonalIsolationCapabilities } from "./isolation.ts";
+import { runtimeProcessGroupId } from "./process-evidence.ts";
 import { PersonalProcessHost, type PersonalProcessSupervisor } from "./process-host.ts";
 import { resolveProviderRunMode, type ProviderRunMode } from "./provider-runner.ts";
 
@@ -74,6 +75,8 @@ export function createDwsProviderRuntime(options: DwsProviderRuntimeOptions): Dw
       start: (start) => owned.start(start),
       wait: (id, wait) => owned.wait(id, wait),
       terminate: (id, runId) => owned.terminate(id, runId),
+      // Runtime spawns the child detached (pgid === pid) but hides the pid; read it for operator recovery.
+      processGroupId: (id) => runtimeProcessGroupId(owned, id),
     };
   }
   const host = new PersonalProcessHost({ store, assertReady, ...(supervisor ? { supervisor } : {}) });
