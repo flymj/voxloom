@@ -230,15 +230,12 @@ describe("DWS flow over the executor link (fake DWS binary, real executor child)
     expect(JSON.stringify(await f.service.taskSummary(A))).not.toContain(MARKER);
 
     // Leak checks: events, journals and every file under the executor / admin roots, and the views, hold no marker or token.
-    let modelInputArtifacts = 0;
+    // Every file - including the executor's runtime/artifacts model-request copies - must stay clean: the private
+    // result reaches only the in-flight provider request (Runtime durable_messages twin).
     for (const dir of [f.executorRoot, f.root]) {
       for (const file of files(dir)) {
         if (file.startsWith(join(f.root, "personal-auth")) || file.startsWith(join(f.root, "fake"))) continue;
         const bytes = readFileSync(file).toString("latin1");
-        // FINDING (reported for D7/supervisor): the executor's content-addressed model-request artifacts under
-        // runtime/artifacts hold the private tool result the model was shown (executor-private, same-run input).
-        // Events, journals, databases and every other file must stay clean.
-        if (file.includes("/runtime/artifacts/")) { modelInputArtifacts += bytes.includes(MARKER) ? 1 : 0; continue; }
         expect(bytes.includes(MARKER), file).toBe(false);
         expect(/LOGIN-TOKEN-LEAK|WRITE-TOKEN-LEAK/.test(bytes), file).toBe(false);
       }
