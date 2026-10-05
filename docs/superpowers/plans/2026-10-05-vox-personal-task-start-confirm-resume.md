@@ -123,3 +123,17 @@ Real `RuntimeHost` (in-process Runtime), real control store, fake model gateway 
 ## Not in this plan
 
 真实账号登录与 provider 驱动；宿主隔离边界；私有结果作为下一轮模型输入的续接（当前沿用公开结果脱敏）；Runtime 持久停泊与跨重启续接；群聊续接与周期读取；按 Agent 选择场景模式的编辑器；双人真实验收；发布。这些保持 OPEN。
+
+## Follow-up fixes (external review, 2026-10-05)
+
+Review found the flow unusable in a real Console: (1) `personalTaskPolicy` was never defaulted in console-server, so `createTask` is `UNAVAILABLE` without an injected policy — V3 tests bypassed the real wiring; (2) a Runtime `waiting_user` return was mapped to `failed`, retiring the binding so the task could not continue. The Console page also still shows the old “unavailable” copy with no actions.
+
+### Task F1: Real-wiring default policy and waiting-for-reply continuation (backend)
+
+- console-server defaults `personalTaskPolicy` to `defaultPersonalTaskPolicy()`; a test starts the real console wiring without injecting `resolveAgent`/policy and creates a task.
+- A run returning in `waiting_user` is **not** final: binding, waiters and slot stay; status `waiting_for_input` (HTTP contract addition). New owner route `POST /<id>/reply {expectedRevision, message}` submits the answer through `RuntimeHost.run` in the same session scope with a `:reply:` correlation, as `runCodingTask` does; the hook keeps serving the same binding for the resumed run with a refreshed deadline. Other non-terminal Runtime waits are mapped explicitly (no silent `failed`).
+- Approval views include `rejected` (contract + `listApprovals`).
+
+### Task F2: Console task actions
+
+- Personal task page: status copy for every status; approve / reject on pending approvals (with expected revision), resume when waiting for an account, reply box when waiting for input, cancel; rejected approvals shown; old “执行功能暂不可用” copy only when status is `unavailable`. Client tests for each action and state.
