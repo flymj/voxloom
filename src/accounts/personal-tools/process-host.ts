@@ -2,7 +2,8 @@ import { agentRun } from "@aerie/agent-core";
 import { isAbsolute } from "node:path";
 import { types } from "node:util";
 import { personalParentSupervision } from "./process-supervision.ts";
-import type { PersonalControlStore } from "./control-store.ts";
+import { readBootIdentity, readProcessIdentity, type BootIdentity } from "./process-evidence.ts";
+import type { PersonalControlStore, PersonalProcessEvidence } from "./control-store.ts";
 import type { PreparedPersonalIsolation } from "./isolation.ts";
 import type { PersonalProcessIntent } from "./model.ts";
 
@@ -14,6 +15,8 @@ export interface PersonalProcessSupervisor {
     onOutput?: (stream: "stdout" | "stderr", chunk: string) => void }): { process_id: string };
   wait(id: string, options: { run_id: string; isCancelled?: () => boolean }): Promise<PersonalProcessSnapshot>;
   terminate(id: string, runId: string): unknown;
+  /** Optional OS process-group id of a started handle (the leader's pid), recorded for operator recovery. */
+  processGroupId?(id: string): number | null;
 }
 export interface PersonalProcessRunInput {
   intent: PersonalProcessIntent;
@@ -246,6 +249,20 @@ export class PersonalProcessHost {
     this.#clock = options.clock ?? Date.now;
   }
 
+  #boot: BootIdentity | null | undefined;
+  #captureOsEvidence(handle: string): PersonalProcessEvidence | null {
+    try {
+      const pgid = this.#supervisor.processGroupId?.(handle);
+      if (typeof pgid !== "number" || !Number.isSafeInteger(pgid) || pgid <= 1) return null;
+      const identity = readProcessIdentity(pgid);
+      // The leader must be its own group leader, else this is not the group Runtime created.
+      if (!identity || identity.pgid !== pgid) return null;
+      if (this.#boot === undefined) { try { this.#boot = readBootIdentity(); } catch { this.#boot = null; } }
+      if (!this.#boot) return null;
+      return { pgid, startFingerprint: identity.fingerprint, bootId: this.#boot.bootId, bootTimeMs: this.#boot.bootTimeMs };
+    } catch { return null; }
+  }
+
   #now(): number {
     const now = this.#clock();
     if (!Number.isFinite(now) || now < 0) invalid();
@@ -301,6 +318,7 @@ export class PersonalProcessHost {
           throw new Error();
         }
       } catch { throw new PersonalProcessHostError("NOT_READY"); }
+      let osEvidence: PersonalProcessEvidence | null = null;
       try {
         this.#store.startClaimedProcess(input.intent, () => {
           if (entry.attempted || input.signal.aborted) throw new PersonalProcessHostError("START_DENIED");
@@ -322,8 +340,10 @@ export class PersonalProcessHost {
           if (!isSupervisorHandle(handle)) invalid();
           entry.handle = handle;
           entry.waiting = this.#wait(entry, isCancelled);
+          // Best effort and never a start failure: no evidence just keeps the boot-time recovery rule.
+          if (!this.#usesRuntimeSupervision) osEvidence = this.#captureOsEvidence(handle);
           return handle;
-        }); // Store computes its own fresh time INSIDE the transaction, after lock acquisition.
+        }, undefined, () => osEvidence); // Store computes its own fresh time INSIDE the transaction, after lock acquisition.
       } catch {
         entry.gateFailed = true;
         if (!entry.attempted) throw new PersonalProcessHostError("START_DENIED");
