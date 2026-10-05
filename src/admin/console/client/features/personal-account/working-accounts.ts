@@ -17,26 +17,31 @@ function accounts(value: unknown): Account[] {
 }
 const states = { not_connected: "未连接", connected: "已连接", expired: "已过期", revoking: "撤销中", unsupported: "暂不支持" };
 export function createWorkingAccounts(ctx: FeatureContext, available = () => true): FeaturePage {
-  const node = el("section", "panel personal-panel"), header = el("div", "panel-title"), content = el("div", "personal-panel-body"), message = status();
+  const node = el("section", "account-section"), header = el("div", "section-head"), content = el("div", "account-rows"), message = status();
   node.id = "personal-working-accounts";
   const owner = ctx.session.user?.userId, operator = ctx.session.operator;
   let disposed = false, loading = false, epoch = 0;
   function dispose() { if (disposed) return; disposed = true; epoch++; loading = false; scrub(node); }
   function current() { if (disposed) return false; if (!ctx.isCurrent() || ctx.session.user?.userId !== owner || ctx.session.operator !== operator) { dispose(); return false; } return true; }
-  header.append(el("h2", "", "工作账号"));
-  const retry = button("重新读取工作账号", () => { if (current() && available()) void refresh(); }); header.append(retry);
-  node.append(header, note("读取已保存的个人授权状态；连接功能暂未开放。"), message, content);
+  header.append(el("h2", "", "工作账号"), el("span", "", "用到哪项，再连接哪项"));
+  const retry = button("重新读取工作账号", () => { if (current() && available()) void refresh(); }, "text-btn"); header.append(retry);
+  const shield = el("div", "account-note"); shield.append(icon("shield"), el("span", "", "连接账号不会自动允许发送、修改或发布。任务涉及对外操作时，会展示具体内容，等待你单独确认。"));
+  node.append(header, message, content, note("账号连接暂未开放，开放后在此一键连接。", "hint account-unavailable"), shield);
   if (operator) { retry.remove(); message.textContent = "平台模式不能读取个人工作账号，请使用个人账号登录。"; }
   function render(rows: Account[]) {
     scrub(content);
     for (const provider of providers) {
-      const data = rows.find(item => item.provider === provider), row = el("div", "personal-row"), mark = el("span", "personal-icon"); mark.append(icon(provider === "a1" ? "tool" : "book"));
-      const copy = el("div", "personal-copy"), state = el("div", "personal-state"), actions = el("div", "buttons");
-      copy.append(el("h3", "", provider === "a1" ? "a1 + acode" : "DWS"), note(provider === "a1" ? "工作项、流水线与代码资源" : "个人文档与本人待办"));
-      state.append(el("strong", "", data ? states[data.state] : "状态未确认"));
-      if (data?.identity) state.append(note(data.identity.displayName + " · " + (data.identity.organizationId || "未提供组织")), note("身份：" + data.identity.subjectId));
-      if (data) { state.append(note("授权版本：" + data.generation + (data.checkedAt === null ? " · 尚未检查" : " · 检查于 " + dateText(data.checkedAt)))); for (const cap of data.capabilities) state.append(note(cap.id + "：" + (cap.ready ? "可用" : "不可用"))); }
-      for (const label of ["连接功能暂未开放"]) { const control = button(label, () => {}); control.disabled = true; control.title = "连接、检查和断开功能暂未开放"; actions.append(control); }
+      const data = rows.find(item => item.provider === provider), row = el("div", "account-row"), mark = el("span", provider === "a1" ? "account-icon code" : "account-icon"); mark.append(icon(provider === "a1" ? "tool" : "book"));
+      const copy = el("div", "account-copy"), state = el("div", "account-state"), actions = el("div", "account-action");
+      copy.append(el("h3", "", provider === "a1" ? "a1 + acode" : "DWS"), note(provider === "a1" ? "查看工作项、流水线和代码评审" : "读取个人文档、管理本人待办"));
+      state.append(el("strong", data?.state === "connected" ? "" : "muted", data ? states[data.state] : "状态未确认"));
+      if (data?.identity) state.append(el("small", "", data.identity.displayName + " · " + (data.identity.organizationId || "未提供组织")), el("small", "", "身份：" + data.identity.subjectId));
+      else state.append(el("small", "", "需要时再授权"));
+      if (data) { state.append(el("small", "", "授权版本：" + data.generation + (data.checkedAt === null ? " · 尚未检查" : " · 检查于 " + dateText(data.checkedAt)))); for (const cap of data.capabilities) state.append(el("small", "", cap.id + "：" + (cap.ready ? "可用" : "不可用"))); }
+      // The backend authorize/check/revoke routes are still unavailable, so the
+      // controls stay visible but inert until that project lands.
+      const labels = data?.state === "connected" ? ["更新", "断开"] : data?.state === "revoking" ? ["断开"] : ["连接账号"];
+      for (const label of labels) { const control = button(label, () => {}, label === "更新" ? "text-btn" : "button small"); control.disabled = true; control.title = "账号连接暂未开放"; actions.append(control); }
       row.append(mark, copy, state, actions); content.append(row);
     }
   }
