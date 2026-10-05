@@ -1,5 +1,6 @@
 import { identity, integer, nullableInteger, oneOf, providers, record, text, uuid, type Identity, type Provider } from "../personal-account/metadata.ts";
-export const taskStates = ["waiting_for_account", "waiting_for_approval", "waiting_for_input", "queued", "running", "completed", "failed", "cancelled", "unknown", "unavailable"] as const;
+import { taskStates } from "./badge.ts";
+export { taskStates };
 const actionIds = ["a1.workitem.get", "a1.ci.run.get", "acode.project.get", "dws.doc.search", "dws.doc.fetch", "dws.todo.self.create"] as const;
 export interface TaskView {
   id: string; owner: string; input: string; source: "web" | "dingtalk" | "routine";

@@ -54,7 +54,7 @@ describe("participant shell", () => {
     expect(h.root.querySelectorAll("*").some(node => node.className === "workspace-label" && node.textContent === "参与者工作台")).toBe(true);
     expect(h.root.querySelectorAll("*").some(node => node.className === "rail-help")).toBe(true);
     const slot = h.root.querySelectorAll("*").find(node => node.getAttribute("data-slot") === "home")!;
-    expect(slot.querySelectorAll("h1").map(node => node.textContent)).toEqual(["首页"]);
+    expect(slot.querySelectorAll("h1").map(node => node.textContent)).toEqual(["选一个助手，直接开始"]);
     expect(h.button("首页").getAttribute("aria-current")).toBe("page");
     expect(crumb(h)).toBe("个人工作空间/首页");
     // 我的账号 is a nav item now: no duplicate button in the topbar, but identity and logout stay.
