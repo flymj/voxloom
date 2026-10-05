@@ -65,6 +65,8 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #execution: PersonalExecutionWiring | null;
   readonly #tracked = new Map<string, Tracked>();
   readonly #byClient = new Map<string, Tracked>();
+  /** Bounded record of final statuses of runs that ended in this process (oldest dropped first). */
+  readonly #finals = new Map<string, Final>();
   readonly #runs: PersonalRunRegistry | null = null;
   readonly #waiters: PersonalWaiters | null = null;
   readonly #hostOptions: PersonalHostOptions | null = null;
@@ -125,9 +127,11 @@ export class PersonalToolsService implements PersonalHttpService {
   #start(userId: string, request: PersonalTaskRequest, message: string): void {
     const execution = this.#execution!;
     let claim: PersonalRuntimeClaim;
-    // A replay after restart (or a revoked/closed request) finds the slot reserved or the request dead: submit nothing.
-    try { claim = this.#store.reserveRuntimeStart(userId, request.requestId, request.revision); }
-    catch { return; }
+    // One run per request, ever: any slot (reserved, interrupted by a restart, or closed after the run) means nothing is submitted.
+    try {
+      if (this.#store.runtimeSlotPhase(userId, request.requestId) !== null) return;
+      claim = this.#store.reserveRuntimeStart(userId, request.requestId, request.revision);
+    } catch { return; }
     const correlationId = randomUUID().replaceAll("-", "");
     const tracked: Tracked = {
       userId, requestId: request.requestId, clientRequestId: `voxloom:${correlationId}`, claim, connection: {},
@@ -164,9 +168,30 @@ export class PersonalToolsService implements PersonalHttpService {
     } catch { final = "failed"; }
     finally {
       if (final !== "completed" && this.#revoked(tracked)) final = "cancelled";
-      tracked.final = final;
+      tracked.final = final; // From here nothing is decidable or resumable.
       if (tracked.ref !== null) { this.#runs!.end(tracked.ref); tracked.ref = null; }
+      this.#retire(tracked, final);
     }
+  }
+
+  /** Run ended: drop open approvals, fence and close the runtime slot, prune the in-memory maps, keep the final status. */
+  #retire(tracked: Tracked, final: Final): void {
+    const { userId, requestId } = tracked;
+    try { this.#store.clearOpenApprovals(userId, requestId); } catch { /* request gone or store closed */ }
+    try {
+      const phase = this.#store.runtimeSlotPhase(userId, requestId);
+      if (phase === "reserved") this.#store.cancelReservedRuntime(tracked.claim);
+      else if (phase === "starting" || phase === "bound" || phase === "cleanup_pending") {
+        const request = this.#store.readRequest(userId, requestId);
+        const slot = this.#store.authoritativeRequest(userId, requestId).runtimeAssignment;
+        if (phase !== "cleanup_pending") this.#store.beginRuntimeRecovery(userId, requestId, slot?.processGeneration ?? 1 /* one reservation per request */, request.revision);
+        this.#store.acknowledgeRuntimeClosed(tracked.claim);
+      }
+    } catch { /* The slot stays fenced or held; the request is already terminal. */ }
+    this.#byClient.delete(tracked.clientRequestId);
+    this.#tracked.delete(requestId);
+    this.#finals.set(requestId, final);
+    if (this.#finals.size > 1000) this.#finals.delete(this.#finals.keys().next().value!);
   }
 
   #revoked(tracked: Tracked): boolean {
@@ -182,7 +207,11 @@ export class PersonalToolsService implements PersonalHttpService {
   async #hook(run: GeneralPersonalToolsRunRef): Promise<GeneralPersonalToolsRequest | null> {
     const tracked = this.#byClient.get(run.clientRequestId);
     if (!tracked) return null;
-    if (tracked.hook !== null) return tracked.hook; // Re-execution of the same run: same binding, no re-bind.
+    if (tracked.hook !== null) {
+      // Re-execution of the same run: same binding, no re-bind. A different run id is never served the cached binding.
+      if (run.runId !== tracked.runtimeRunId) throw new Error("personal_tools_unavailable");
+      return tracked.hook;
+    }
     if (tracked.final !== null || this.#revoked(tracked)) throw new Error("personal_tools_unavailable");
     const store = this.#store;
     const request = store.readRequest(tracked.userId, tracked.requestId);
@@ -202,7 +231,13 @@ export class PersonalToolsService implements PersonalHttpService {
     if (this.#execution === null) return "unavailable";
     const tracked = this.#tracked.get(request.requestId);
     const revoked = request.revokedAt !== null;
-    if (!tracked) return revoked ? "cancelled" : "unknown";
+    if (!tracked) {
+      const ended = this.#finals.get(request.requestId);
+      if (ended !== undefined) return revoked && ended !== "completed" ? "cancelled" : ended;
+      if (revoked) return "cancelled";
+      // Not tracked here, not ended here: a slot that was reserved/started/bound belonged to a run this process no longer has.
+      return this.#interrupted(userId, request.requestId) ? "failed" : "unknown";
+    }
     if (tracked.final !== null) return tracked.final;
     if (revoked) return "cancelled";
     const waiting = this.#waiters!.pending(request.requestId);
@@ -210,10 +245,26 @@ export class PersonalToolsService implements PersonalHttpService {
     return approvals.some((a) => a.state === "pending") ? "waiting_for_approval" : "running";
   }
 
+  /** A run of a previous process (or one that lost its tracker): fence its slot once and drop its open approvals. */
+  #interrupted(userId: string, requestId: string): boolean {
+    try {
+      const phase = this.#store.runtimeSlotPhase(userId, requestId);
+      if (phase === null || phase === "closed") return false;
+      if (phase !== "cleanup_pending") {
+        const request = this.#store.readRequest(userId, requestId);
+        const assignment = this.#store.authoritativeRequest(userId, requestId).runtimeAssignment;
+        this.#store.beginRuntimeRecovery(userId, requestId, assignment?.processGeneration ?? 1, request.revision);
+      }
+      this.#store.clearOpenApprovals(userId, requestId);
+      return true;
+    } catch { return false; }
+  }
+
   #view(userId: string, taskId: string): PersonalTaskView {
     const { input, runtimeAssignment: _assignment, ...request } = this.#store.authoritativeRequest(userId, taskId);
-    const approvals = this.#store.listApprovals(userId, taskId, 100);
-    return { request, input, status: this.#status(userId, request, approvals), approvals };
+    // Status first: it may retire an interrupted run and drop its open approvals.
+    const status = this.#status(userId, request, this.#store.listApprovals(userId, taskId, 100));
+    return { request, input, status, approvals: this.#store.listApprovals(userId, taskId, 100) };
   }
   async tasks(userId: string, limit: number): Promise<PersonalTaskView[]> {
     return this.#store.listRequests(userId, limit).map(request => this.#view(userId, request.requestId));
@@ -250,6 +301,8 @@ export class PersonalToolsService implements PersonalHttpService {
     return guarded(() => {
       this.#store.readRequest(userId, taskId);
       if (this.#execution === null) return fail("UNAVAILABLE");
+      const live = this.#tracked.get(taskId);
+      if (!live || live.final !== null) fail("CONFLICT"); // No live run will ever consume this approval.
       if (decision === "approve") this.#store.approve(userId, taskId, approvalId, expectedRevision);
       else this.#store.rejectApproval(userId, taskId, approvalId, expectedRevision);
       this.#waiters!.wake(taskId);

@@ -90,7 +90,7 @@ async function fixture(options: { call?: { actionId: string; arguments: Record<s
     for (let i = 0; i < 400; i += 1) { const view = await service.task(user, id); if (pick(view)) return view; await Bun.sleep(25); }
     throw new Error("timeout: " + JSON.stringify((await service.task(user, id)).status));
   };
-  return { root, paths, registry, agent, service, host: host!, hook, hookCalls, requests, driverCalls, connect, input, until };
+  return { root, paths, registry, agent, service, side, host: host!, hook, hookCalls, driver, requests, driverCalls, connect, input, until };
 }
 
 const WRITE = { actionId: "dws.todo.self.create", arguments: { title: "Review WI-1" } };
@@ -237,16 +237,70 @@ test("HTTP routes drive approve, reject-after-decision conflict, resume and canc
   expect(detail).not.toMatch(SECRET);
 }, 60_000);
 
-test("re-execution of the same run gets the same binding back instead of re-binding", async () => {
-  const f = await fixture();
-  const created = await f.service.createTask(A, f.input());
-  await f.until(created.request.requestId, (v) => v.status === "completed");
+test("re-execution of the same run gets the same binding back; another run id throws; pruned runs are ordinary", async () => {
+  const f = await fixture({ call: WRITE });
+  const body = f.input();
+  const created = await f.service.createTask(A, body);
+  const id = created.request.requestId;
+  await f.until(id, (v) => v.status === "waiting_for_approval");
   expect(f.hookCalls).toHaveLength(1);
   const { run, result } = f.hookCalls[0]!;
   expect(result).not.toBeNull();
-  // Tracker is final now, so a different (unknown) run stays ordinary, while the same run is served from the cache.
+  expect(await f.hook(run, new AbortController().signal)).toBe(result as never); // no re-bind
+  await expect(f.hook({ ...run, runId: "another-run" }, new AbortController().signal)).rejects.toThrow("personal_tools_unavailable");
   expect(await f.hook({ ...run, clientRequestId: "voxloom:unknown" }, new AbortController().signal)).toBeNull();
-  expect(await f.hook(run, new AbortController().signal)).toBe(result as never);
+  const approval = (await f.service.task(A, id)).approvals[0]!;
+  await f.service.decideApproval(A, id, approval.approvalId, approval.revision, "approve");
+  await f.until(id, (v) => v.status === "completed");
+  // Pruned after the end: the status stays correct, a replay submits nothing and the run id is no longer served.
+  const calls = f.requests.length;
+  expect((await f.service.task(A, id)).status).toBe("completed");
+  expect((await f.service.createTask(A, body)).status).toBe("completed");
+  expect(await f.hook(run, new AbortController().signal)).toBeNull();
+  await Bun.sleep(100);
+  expect(f.requests.length).toBe(calls);
+  expect(f.side.runtimeSlotPhase(A, id)).toBe("closed");
+}, 60_000);
+
+test("a run that ends while its approval is pending leaves nothing decidable and a closed slot", async () => {
+  const f = await fixture({ call: WRITE });
+  const created = await f.service.createTask(A, f.input());
+  const id = created.request.requestId;
+  const waiting = await f.until(id, (v) => v.status === "waiting_for_approval" && v.approvals.length === 1);
+  const approval = waiting.approvals[0]!;
+  await f.host.cancelCodingTask({ runtimeRunId: f.hookCalls[0]!.run.runId, operationId: "test-cancel" }); // Runtime ends the run; the owner did not cancel
+  const ended = await f.until(id, (v) => ["cancelled", "failed"].includes(v.status));
+  expect(ended.approvals).toEqual([]);
+  await expect(f.service.decideApproval(A, id, approval.approvalId, approval.revision, "approve")).rejects.toMatchObject({ code: "CONFLICT" });
+  await expect(f.service.resumeTask(A, id, ended.request.revision)).rejects.toMatchObject({ code: "CONFLICT" });
+  expect(f.side.runtimeSlotPhase(A, id)).toBe("closed");
+  expect(f.driverCalls).toHaveLength(0);
+}, 60_000);
+
+test("after a restart the interrupted task is terminal, its approval is gone and decide, resume and replay do nothing", async () => {
+  const f = await fixture({ call: WRITE });
+  const body = f.input();
+  const created = await f.service.createTask(A, body);
+  const id = created.request.requestId;
+  const waiting = await f.until(id, (v) => v.status === "waiting_for_approval" && v.approvals.length === 1);
+  const approval = waiting.approvals[0]!;
+  const restarted = new PersonalToolsService({
+    platformRoot: f.root, isUserEnabled: () => true,
+    resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["a1.workitem.get", "dws.todo.self.create"] }),
+    execution: { paths: f.paths, runtime: async () => f.host, driver: f.driver, loadAgent: (_p, ref) => f.registry.getAgent(ref.agentId) },
+  });
+  cleanups.push(() => restarted.close());
+  const calls = f.requests.length;
+  const view = await restarted.task(A, id);
+  expect(view.status).toBe("failed");
+  expect(view.approvals).toEqual([]);
+  await expect(restarted.decideApproval(A, id, approval.approvalId, approval.revision, "approve")).rejects.toMatchObject({ code: "CONFLICT" });
+  await expect(restarted.resumeTask(A, id, view.request.revision)).rejects.toMatchObject({ code: "CONFLICT" });
+  expect((await restarted.createTask(A, body)).status).toBe("failed"); // replay: same task, no new run
+  expect((await restarted.tasks(A, 10)).map((t) => t.status)).toEqual(["failed"]);
+  expect(["cleanup_pending", "closed"]).toContain(f.side.runtimeSlotPhase(A, id) as string);
+  expect(f.driverCalls).toHaveLength(0);
+  void calls;
 }, 60_000);
 
 test("cancel releases a held authorization even when the Runtime cancel does nothing", async () => {
