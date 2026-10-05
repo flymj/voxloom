@@ -77,7 +77,8 @@ function storagePath(platformRoot: string): string {
   return path;
 }
 
-// Unshipped v4 only. No migration, dropping or silent reinterpretation of v1/v2/v3/unknown databases.
+// Current schema is v5. Only the exact v4 -> v5 approvals rebuild below is migrated; v1/v2/v3 and unknown
+// versions are never dropped or silently reinterpreted.
 const SCHEMA = `
 CREATE TABLE personal_accounts (
   user_id TEXT NOT NULL, provider TEXT NOT NULL CHECK(provider IN ('a1','dws')),
@@ -157,7 +158,7 @@ CREATE TABLE personal_approvals (
   approval_id TEXT PRIMARY KEY NOT NULL, request_id TEXT NOT NULL, operation_id TEXT NOT NULL UNIQUE,
   operation_revision INTEGER NOT NULL, operation_json TEXT NOT NULL,
   revision INTEGER NOT NULL DEFAULT 1 CHECK(revision BETWEEN 1 AND 9007199254740991),
-  state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','approved','consumed')),
+  state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','approved','consumed','rejected')),
   created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL CHECK(expires_at > created_at),
   FOREIGN KEY(request_id,operation_id) REFERENCES personal_operations(request_id,operation_id)
 );
@@ -195,7 +196,24 @@ CREATE TRIGGER personal_claim_immutable BEFORE UPDATE OF ticket,owner_nonce,user
 BEGIN SELECT RAISE(ABORT, 'immutable claim'); END;
 CREATE TRIGGER personal_intent_immutable BEFORE UPDATE OF nonce,ticket,request_id,operation_id,snapshot_json,armed_at ON personal_process_intents
 BEGIN SELECT RAISE(ABORT, 'immutable intent'); END;
-PRAGMA user_version = 4;
+PRAGMA user_version = 5;
+`;
+/** v4 -> v5: SQLite cannot alter a CHECK, so rebuild only personal_approvals. Nothing references it. */
+const MIGRATE_V4_TO_V5 = `
+CREATE TABLE personal_approvals_v5 (
+  approval_id TEXT PRIMARY KEY NOT NULL, request_id TEXT NOT NULL, operation_id TEXT NOT NULL UNIQUE,
+  operation_revision INTEGER NOT NULL, operation_json TEXT NOT NULL,
+  revision INTEGER NOT NULL DEFAULT 1 CHECK(revision BETWEEN 1 AND 9007199254740991),
+  state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','approved','consumed','rejected')),
+  created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL CHECK(expires_at > created_at),
+  FOREIGN KEY(request_id,operation_id) REFERENCES personal_operations(request_id,operation_id)
+);
+INSERT INTO personal_approvals_v5(approval_id,request_id,operation_id,operation_revision,operation_json,revision,state,created_at,expires_at)
+  SELECT approval_id,request_id,operation_id,operation_revision,operation_json,revision,state,created_at,expires_at FROM personal_approvals;
+DROP TABLE personal_approvals;
+ALTER TABLE personal_approvals_v5 RENAME TO personal_approvals;
+CREATE INDEX personal_approvals_request ON personal_approvals(request_id);
+PRAGMA user_version = 5;
 `;
 type RuntimePhase = "reserved" | "starting" | "bound" | "cleanup_pending" | "closed";
 interface RuntimeSlot { request_id: string; user_id: string; generation: number; revision: number; phase: RuntimePhase; }
@@ -250,7 +268,12 @@ interface OperationRow {
 }
 interface ApprovalRow {
   approval_id: string; request_id: string; operation_id: string; operation_revision: number; operation_json: string;
-  revision: number; state: PersonalApprovalView["state"]; created_at: number; expires_at: number;
+  revision: number; state: PersonalApprovalView["state"] | "rejected"; created_at: number; expires_at: number;
+}
+/** Parent-internal approval fact for held authorization; `rejected` never appears in the public view contract. */
+export interface PersonalApprovalDecisionView {
+  approvalId: string; operationRevision: number; revision: number;
+  state: PersonalApprovalView["state"] | "rejected"; expiresAt: number;
 }
 function accountView(p: PersonalProvider, row: AccountRow | null): PersonalAccountView {
   return { provider: p, generation: row?.generation ?? 0, state: row?.state ?? "not_connected",
@@ -287,7 +310,7 @@ function approvalView(row: ApprovalRow): PersonalApprovalView {
     operationRevision: row.operation_revision, actionId: operation.actionId, digest: operation.digest,
     provider: operation.provider, bindingGeneration: operation.bindingGeneration!, approvalClass: operation.approvalClass,
     targetSummary: operation.targetSummary, effectSummary: operation.effectSummary,
-    revision: row.revision, state: row.state, createdAt: row.created_at, expiresAt: row.expires_at };
+    revision: row.revision, state: row.state as PersonalApprovalView["state"], createdAt: row.created_at, expiresAt: row.expires_at };
 }
 function samePrincipal(a: string | null, b: string | null): boolean {
   if (!a || !b) return false;
@@ -330,7 +353,8 @@ export class PersonalControlStore {
         const database = db;
         database.transaction(() => {
           const version = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version;
-          if (version !== 0 && version !== 4) fail("UNAVAILABLE");
+          if (version !== 0 && version !== 4 && version !== 5) fail("UNAVAILABLE");
+          if (version === 4) database.exec(MIGRATE_V4_TO_V5);
           if (version === 0) {
             if (database.query("SELECT name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'").get()) fail("UNAVAILABLE");
             database.exec(SCHEMA);
@@ -494,12 +518,12 @@ export class PersonalControlStore {
     return descriptor;
   }
   #clearApprovals(requestId: string, p?: PersonalProvider): void {
-    if (p === undefined) this.#db.query("DELETE FROM personal_approvals WHERE request_id=? AND state<>'consumed'").run(requestId);
-    else this.#db.query(`DELETE FROM personal_approvals WHERE request_id=? AND state<>'consumed' AND operation_id IN
+    if (p === undefined) this.#db.query("DELETE FROM personal_approvals WHERE request_id=? AND state NOT IN ('consumed','rejected')").run(requestId);
+    else this.#db.query(`DELETE FROM personal_approvals WHERE request_id=? AND state NOT IN ('consumed','rejected') AND operation_id IN
       (SELECT operation_id FROM personal_operations WHERE request_id=? AND provider=?)`).run(requestId, requestId, p);
   }
   #clearAccountApprovals(userId: string, p: PersonalProvider): void {
-    this.#db.query(`DELETE FROM personal_approvals WHERE state<>'consumed' AND operation_id IN
+    this.#db.query(`DELETE FROM personal_approvals WHERE state NOT IN ('consumed','rejected') AND operation_id IN
       (SELECT o.operation_id FROM personal_operations o JOIN personal_requests r ON r.request_id=o.request_id WHERE r.user_id=? AND o.provider=?)`).run(userId, p);
   }
 
@@ -942,7 +966,7 @@ export class PersonalControlStore {
       for (const operation of operations) {
         this.#changed(this.#db.query("UPDATE personal_operations SET runtime_json=?,revision=? WHERE operation_id=? AND revision=? AND released_at IS NULL")
           .run(value, next(operation.revision), operation.operation_id, operation.revision).changes);
-        this.#db.query("DELETE FROM personal_approvals WHERE operation_id=? AND state<>'consumed'").run(operation.operation_id);
+        this.#db.query("DELETE FROM personal_approvals WHERE operation_id=? AND state NOT IN ('consumed','rejected')").run(operation.operation_id);
       }
       this.#changed(this.#db.query("UPDATE personal_runtime_claims SET connection_ref=? WHERE ticket=? AND phase='starting'")
         .run(owner.capture.ref, owner.ticket).changes);
@@ -1126,9 +1150,9 @@ export class PersonalControlStore {
       if (operation.approval_class !== "caller_exact" || operation.released_at !== null) fail("CONFLICT");
       const existing = this.#db.query<ApprovalRow, [string]>("SELECT * FROM personal_approvals WHERE operation_id=?").get(operationId);
       if (existing) {
-        if (existing.state === "consumed" || time < existing.created_at) fail("CONFLICT");
+        if (existing.state === "consumed" || existing.state === "rejected" || time < existing.created_at) fail("CONFLICT");
         if (time < existing.expires_at) { this.#matchApproval(operation, existing, time); return approvalView(existing); }
-        this.#changed(this.#db.query("DELETE FROM personal_approvals WHERE approval_id=? AND state<>'consumed'").run(existing.approval_id).changes);
+        this.#changed(this.#db.query("DELETE FROM personal_approvals WHERE approval_id=? AND state NOT IN ('consumed','rejected')").run(existing.approval_id).changes);
       }
       const approvalId = randomUUID(); const expiresAt = integer(time + APPROVAL_TTL);
       this.#db.query(`INSERT INTO personal_approvals(approval_id,request_id,operation_id,operation_revision,operation_json,created_at,expires_at)
@@ -1142,7 +1166,7 @@ export class PersonalControlStore {
       const row = this.#request(userId, requestId);
       integer(limit, 1); if (limit > 100) fail("INVALID_INPUT");
       return this.#db.query<ApprovalRow, [string, number]>(
-        "SELECT * FROM personal_approvals WHERE request_id=? ORDER BY created_at DESC,approval_id ASC LIMIT ?",
+        "SELECT * FROM personal_approvals WHERE request_id=? AND state<>'rejected' ORDER BY created_at DESC,approval_id ASC LIMIT ?",
       ).all(row.request_id, limit).map(approvalView);
     });
   }
@@ -1157,6 +1181,27 @@ export class PersonalControlStore {
       this.#changed(this.#db.query("UPDATE personal_approvals SET state='approved',revision=? WHERE approval_id=? AND revision=? AND state='pending'")
         .run(next(approval.revision), approvalId, expectedApprovalRevision).changes);
       return approvalView({ ...approval, state: "approved", revision: next(approval.revision) });
+    });
+  }
+  /** Caller CAS pending -> rejected. Durable: never re-approved, replaced, or cleared by repin/revoke cleanup. */
+  rejectApproval(userId: string, requestId: string, approvalId: string, expectedApprovalRevision: number, now?: number): void {
+    this.#decision(userId, now, (time) => {
+      integer(expectedApprovalRevision);
+      const row = this.#request(userId, requestId); this.#live(row);
+      const approval = this.#approval(row, approvalId); const operation = this.#operation(row, approval.operation_id);
+      this.#matchApproval(operation, approval, time);
+      if (approval.state !== "pending" || approval.revision !== expectedApprovalRevision) fail("CONFLICT");
+      this.#changed(this.#db.query("UPDATE personal_approvals SET state='rejected',revision=? WHERE approval_id=? AND revision=? AND state='pending'")
+        .run(next(approval.revision), approvalId, expectedApprovalRevision).changes);
+    });
+  }
+  /** Owner-private state of this operation's single approval row (including rejected), or null. */
+  approvalForOperation(userId: string, requestId: string, operationId: string): PersonalApprovalDecisionView | null {
+    return this.#decision(userId, undefined, () => {
+      const row = this.#request(userId, requestId); this.#operation(row, operationId);
+      const approval = this.#db.query<ApprovalRow, [string, string]>("SELECT * FROM personal_approvals WHERE request_id=? AND operation_id=?").get(requestId, operationId);
+      return approval ? { approvalId: approval.approval_id, operationRevision: approval.operation_revision, revision: approval.revision,
+        state: approval.state, expiresAt: approval.expires_at } : null;
     });
   }
   /**
