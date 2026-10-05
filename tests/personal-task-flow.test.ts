@@ -329,11 +329,16 @@ test("9 waiting for input: the answer resumes the SAME run with the same binding
   const created = await f.service.createTask(A, f.input("MARK-9"));
   const id = created.request.requestId;
   const waiting = await f.until(id, waitingInput);
+  expect(waiting.question).toContain("Which project?"); // the Runtime's own suspension text, only while parked
+  expect(waiting.question).not.toMatch(/[0-9a-f]{32}/);
+  expect((await f.service.tasks(A, 10)).find((t) => t.request.requestId === id)!.question).toBe(waiting.question);
   expect(f.driverCalls).toHaveLength(0);
   expect(f.side.runtimeSlotPhase(A, id)).toBe("bound"); // alive: binding, slot and tracker stay
   await Bun.sleep(60);
-  await f.service.replyTask(A, id, waiting.request.revision, "Project Orion");
+  const replied = await f.service.replyTask(A, id, waiting.request.revision, "Project Orion");
+  expect(replied.question).toBeNull(); // cleared on reply
   const done = await f.until(id, (v) => v.status === "completed");
+  expect(done.question).toBeNull();
   expect(f.runResults).toHaveLength(2);
   expect(f.runResults[1]).toBe(f.runResults[0]!); // same Runtime run id: the reply resumed the parked run
   expect(f.runInputs[1]!.correlationId).toBe(`${f.runInputs[0]!.correlationId}:reply:1`);
@@ -391,6 +396,7 @@ test("11 cancel while waiting for input: cancelled, binding ended, slot fenced, 
   await f.service.cancelTask(A, id);
   const after = await f.until(id, (v) => v.status === "cancelled");
   expect(after.approvals).toEqual([]);
+  expect(after.question).toBeNull(); // cleared on finish
   expect(f.side.runtimeSlotPhase(A, id)).toBe("closed");
   await expect(f.service.replyTask(A, id, after.request.revision, "x")).rejects.toMatchObject({ code: "CONFLICT" });
   await expect(f.service.replyTask(A, id, waiting.request.revision, "x")).rejects.toMatchObject({ code: "CONFLICT" });

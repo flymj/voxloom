@@ -1,0 +1,114 @@
+import { expect, test } from "bun:test";
+import { featureHarness, deferred, flush } from "./support/feature-harness.ts";
+import { harness, tick } from "./support/app-harness.ts";
+
+const owner = "c59e39d3-9e1a-4fd4-9fb3-23c9d2399cdd", taskId = "69e72947-4cc6-4ba9-a9ee-d9f6513906ae", approvalId = "42f6a8ce-b9d9-4dab-9fb7-72cfed097928";
+const approval = (state = "pending") => ({ operationId: approvalId, requestId: taskId, actionId: "dws.todo.self.create", digest: "b".repeat(64), provider: "dws", bindingGeneration: 3, approvalClass: "caller_exact", targetSummary: "Exact destination", effectSummary: "Create the TODO", approvalId, operationRevision: 1, revision: 7, state, createdAt: 1700000000000, expiresAt: 1800000000000 });
+const task = (status: string, extra: Record<string, unknown> = {}, revision = 5): any => ({ request: { requestId: taskId, userId: owner, source: { provider: "web", connectionScope: "private", conversationId: "c", messageId: "m" }, agent: { ownerAccountId: owner, agentId: "agent-one", revision: 4 }, policy: { revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }, inputDigest: "a".repeat(64), accountPins: [{ provider: "dws", generation: null, identity: null }], audience: "private", createdAt: 1700000000000, revision, revokedAt: null }, status, approvals: [], input: "Original private request", question: null, ...extra });
+const path = "/api/auth/v1/personal-tasks/" + taskId;
+async function open(handler: (path: string, options?: any) => Promise<unknown>) {
+  const h = await featureHarness("./features/personal-tasks/index.ts", "createPersonalTasksPage", handler, false, [taskId], owner); await h.page.refresh(); return h;
+}
+const posts = (h: any) => h.calls.filter((c: any) => c.options?.method === "POST");
+const buttons = (h: any) => h.page.node.querySelectorAll("button").map((b: any) => b.textContent);
+async function click(h: any, text: string) { h.button(text).click(); await flush(); }
+const reading = (value: any) => async (_p: string, o?: any) => o?.method ? undefined : value;
+
+const copy: Record<string, string> = { waiting_for_account: "工作账号", waiting_for_approval: "具体操作等待你确认", waiting_for_input: "等待你的回复", queued: "已排队", running: "执行中", completed: "执行已完成", failed: "执行失败", cancelled: "执行已取消", unknown: "无法确认", unavailable: "执行功能暂不可用" };
+for (const status of Object.keys(copy)) test(`status ${status} has its own copy; only unavailable keeps the unavailable note`, async () => {
+  const h = await open(reading(task(status, status === "waiting_for_input" ? { question: "Which project?" } : {})));
+  expect(h.page.node.textContent).toContain(copy[status]!);
+  expect(h.page.node.textContent.includes("执行功能暂不可用")).toBe(status === "unavailable");
+  expect(h.page.node.textContent.includes("当前不能作出决定")).toBe(status === "unavailable");
+  const live = ["waiting_for_account", "waiting_for_approval", "waiting_for_input", "queued", "running"].includes(status);
+  expect(buttons(h).includes("取消任务")).toBe(live); h.dispose();
+});
+
+test("pending approval shows frozen facts and approve/reject send the APPROVAL revision", async () => {
+  const h = await open(reading(task("waiting_for_approval", { approvals: [approval()] })));
+  for (const text of ["dws.todo.self.create", "DWS", "Exact destination", "Create the TODO", "待确认", "到期于"]) expect(h.page.node.textContent).toContain(text);
+  await click(h, "批准");
+  expect(posts(h)).toEqual([{ path: path + "/approvals/" + approvalId, options: { method: "POST", body: { expectedRevision: 7, decision: "approve" } } }]);
+  expect(h.calls.at(-1)?.options?.method).toBeUndefined(); // reloaded afterwards
+  await click(h, "拒绝");
+  expect(posts(h)[1]).toEqual({ path: path + "/approvals/" + approvalId, options: { method: "POST", body: { expectedRevision: 7, decision: "reject" } } }); h.dispose();
+});
+
+test("rejected, approved and consumed approvals show their label and no decision buttons", async () => {
+  for (const [state, label] of [["rejected", "已拒绝"], ["approved", "已批准"], ["consumed", "已使用"]] as const) {
+    const h = await open(reading(task("running", { approvals: [approval(state)] })));
+    expect(h.page.node.textContent).toContain(label); expect(buttons(h)).not.toContain("批准"); expect(buttons(h)).not.toContain("拒绝"); h.dispose();
+  }
+});
+
+test("unavailable shows frozen approval without decision buttons", async () => {
+  const h = await open(reading(task("unavailable", { approvals: [approval()] })));
+  expect(h.page.node.textContent).toContain("Exact destination"); expect(buttons(h)).not.toContain("批准"); expect(buttons(h)).not.toContain("恢复"); h.dispose();
+});
+
+test("waiting for an account resumes with the task revision", async () => {
+  const h = await open(reading(task("waiting_for_account", {}, 9)));
+  expect(h.page.node.textContent).toContain("先连接所需的工作账号");
+  await click(h, "恢复"); expect(posts(h)).toEqual([{ path: path + "/resume", options: { method: "POST", body: { expectedRevision: 9 } } }]); h.dispose();
+});
+
+test("waiting for input shows the question and replies with the task revision and trimmed text", async () => {
+  const h = await open(reading(task("waiting_for_input", { question: "Which project?\n- A\n- B" }, 4)));
+  expect(h.page.node.textContent).toContain("Which project?"); expect(h.page.node.textContent).toContain("- B");
+  h.input("personal-task-reply", "  Project Orion \n"); await click(h, "回复");
+  expect(posts(h)).toEqual([{ path: path + "/reply", options: { method: "POST", body: { expectedRevision: 4, message: "Project Orion" } } }]); h.dispose();
+});
+
+test("empty and over-long replies are blocked client-side; 4000 characters pass", async () => {
+  const h = await open(reading(task("waiting_for_input", { question: "Which?" })));
+  h.input("personal-task-reply", "   "); await click(h, "回复"); expect(h.page.node.textContent).toContain("请输入回复内容");
+  h.input("personal-task-reply", "x".repeat(4001)); await click(h, "回复"); expect(h.page.node.textContent).toContain("4000"); expect(posts(h)).toEqual([]);
+  expect(h.byId("personal-task-reply").value).toHaveLength(4001); // the draft is kept
+  h.input("personal-task-reply", "界".repeat(4000)); await click(h, "回复"); expect(posts(h)).toHaveLength(1); h.dispose();
+});
+
+test("cancel asks first, then posts an empty body; declining sends nothing", async () => {
+  const h = await open(reading(task("running")));
+  await click(h, "取消任务"); await click(h, "返回"); expect(posts(h)).toEqual([]);
+  await click(h, "取消任务"); await click(h, "确认取消"); expect(posts(h)).toEqual([{ path: path + "/cancel", options: { method: "POST", body: {} } }]); h.dispose();
+});
+
+test("every control is disabled while an action is in flight and a second click is ignored", async () => {
+  const gate = deferred<unknown>(); let first = true;
+  const h = await open(async (_p, o) => o?.method ? (first = false, gate.promise) : task("waiting_for_approval", { approvals: [approval()] }));
+  const approve = h.button("批准"); approve.click(); await flush(); void first;
+  expect(approve.disabled).toBe(true); expect(h.button("拒绝").disabled).toBe(true); expect(h.button("取消任务").disabled).toBe(true); expect(h.page.isBusy()).toBe(true); expect(await h.page.beforeLeave()).toBe(false);
+  approve.dispatch("click"); await flush(); expect(posts(h)).toHaveLength(1);
+  gate.resolve(undefined); await flush(); expect(h.page.isBusy()).toBe(false); expect(h.page.node.textContent).toContain("已提交"); h.dispose();
+});
+
+const session = Response.json({ operator: false, user: { userId: owner, username: "owner", enabled: true } });
+async function app(onPost: () => Response, read: () => unknown) {
+  return (harness as any)({ hash: "#tasks/" + taskId, stored: { "voxloom.console.auth-mode": "" }, transport: (p: string, init: any) => p.endsWith("/session") ? Promise.resolve(session.clone()) : p.includes("/personal-tasks/" + taskId) ? Promise.resolve(init.method === "POST" ? onPost() : Response.json(read())) : undefined }) as any;
+}
+const appPosts = (h: any) => h.calls.filter((c: any) => c.init.method === "POST");
+
+test("a 409 reloads the task and says the state changed", async () => {
+  let status = "waiting_for_account";
+  const h = await app(() => { status = "running"; return Response.json({ code: "conflict", message: "PRIVATE" }, { status: 409 }); }, () => task(status));
+  h.button("恢复").click(); await tick(); await tick();
+  expect(h.root.textContent).toContain("状态已变化，已刷新"); expect(h.root.textContent).toContain("执行中"); expect(h.root.textContent).not.toContain("PRIVATE");
+  expect(h.root.querySelectorAll("button").map((b: any) => b.textContent)).not.toContain("恢复"); expect(appPosts(h)).toHaveLength(1);
+});
+
+for (const [status, text] of [[400, "无效"], [404, "未找到"], [500, "操作未完成"]] as const) test(`a ${status} shows safe text, keeps the controls and does not reload`, async () => {
+  const h = await app(() => Response.json({ code: "x", message: "PRIVATE_SERVER_TEXT" }, { status }), () => task("waiting_for_account"));
+  const reads = h.calls.filter((c: any) => c.init.method === "GET" && c.path.endsWith(taskId)).length;
+  h.button("恢复").click(); await tick(); await tick();
+  expect(h.root.textContent).toContain(text); expect(h.root.textContent).not.toContain("PRIVATE"); expect(h.button("恢复").disabled).toBe(false);
+  expect(h.calls.filter((c: any) => c.init.method === "GET" && c.path.endsWith(taskId))).toHaveLength(reads);
+});
+
+test("a revoked request offers no actions", async () => {
+  const value = task("running"); value.request.revokedAt = 1700000000001;
+  const h = await open(reading(value)); expect(buttons(h)).toEqual(["重新读取我的任务", "返回我的任务"]); h.dispose();
+});
+
+test("a question outside waiting_for_input is rejected as malformed", async () => {
+  const h = await open(reading(task("running", { question: "PRIVATE" }))); expect(h.page.node.textContent).not.toContain("PRIVATE"); expect(h.page.node.textContent).toMatch(/读取失败/); h.dispose();
+});

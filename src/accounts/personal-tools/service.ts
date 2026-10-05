@@ -47,6 +47,8 @@ interface Tracked {
   deadlineAt: number;
   /** The Runtime run is parked on a question (`waiting_user`) and awaits the owner's reply. Nothing is retired. */
   waitingForInput: boolean;
+  /** The Runtime's suspension text while parked; cleared on reply and finish. */
+  question: string | null;
   replies: number;
 }
 
@@ -58,6 +60,18 @@ export interface PersonalToolsServiceOptions {
   execution?: PersonalExecutionWiring;
 }
 
+
+/**
+ * The owner-visible question: the Runtime's suspension text, control characters removed and bounded.
+ * Opaque identifiers (hex or base64url runs of 32+ characters: refs, digests, tokens) are masked so a
+ * model-written question can never carry one to the browser. The service holds no secret registry to redact against.
+ */
+function safeQuestion(text: string): string | null {
+  const cleaned = text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/gu, "")
+    .replace(/[A-Za-z0-9_-]{32,}/g, "[已隐藏]").trim();
+  const bounded = Array.from(cleaned).slice(0, 6_000).join("");
+  return bounded === "" ? null : bounded;
+}
 
 const ownerRevoked = "personal_request_revoked";
 
@@ -143,7 +157,7 @@ export class PersonalToolsService implements PersonalHttpService {
     const tracked: Tracked = {
       userId, requestId: request.requestId, clientRequestId: `voxloom:${correlationId}`, claim, connection: {},
       maxWallSeconds: 300, runtimeRunId: null, ref: null, hook: null, final: null,
-      input: null, deadlineAt: 0, waitingForInput: false, replies: 0,
+      input: null, deadlineAt: 0, waitingForInput: false, question: null, replies: 0,
     };
     this.#tracked.set(tracked.requestId, tracked);
     this.#byClient.set(tracked.clientRequestId, tracked);
@@ -180,7 +194,7 @@ export class PersonalToolsService implements PersonalHttpService {
       try { status = result.waitingForInput === true ? result.waitingStatus ?? "waiting" : await runtime.runStatus(result.runtimeRunId); } catch { status = result.status; }
       if (status === "waiting_user" && !this.#revoked(tracked)) {
         // The only wait with a reply path here: the owner answers through replyTask. The task stays live.
-        tracked.waitingForInput = true; parked = true; return;
+        tracked.waitingForInput = true; tracked.question = safeQuestion(result.resultText); parked = true; return;
       }
       if (result.waitingForInput === true || status.startsWith("waiting_")) {
         // waiting_approval / waiting_plan_approval / waiting_workspace(_binding) are Runtime-side waits that this
@@ -199,7 +213,7 @@ export class PersonalToolsService implements PersonalHttpService {
   #finish(tracked: Tracked, final: Final): void {
     if (final !== "completed" && this.#revoked(tracked)) final = "cancelled";
     tracked.final = final;
-    tracked.waitingForInput = false;
+    tracked.waitingForInput = false; tracked.question = null;
     if (tracked.ref !== null) { this.#runs!.end(tracked.ref); tracked.ref = null; }
     this.#retire(tracked, final);
   }
@@ -297,7 +311,8 @@ export class PersonalToolsService implements PersonalHttpService {
     const { input, runtimeAssignment: _assignment, ...request } = this.#store.authoritativeRequest(userId, taskId);
     // Status first: it may retire an interrupted run and drop its open approvals.
     const status = this.#status(userId, request, this.#store.listApprovals(userId, taskId, 100));
-    return { request, input, status, approvals: this.#store.listApprovals(userId, taskId, 100) };
+    const question = status === "waiting_for_input" ? this.#tracked.get(taskId)?.question ?? null : null;
+    return { request, input, status, approvals: this.#store.listApprovals(userId, taskId, 100), question };
   }
   async tasks(userId: string, limit: number): Promise<PersonalTaskView[]> {
     return this.#store.listRequests(userId, limit).map(request => this.#view(userId, request.requestId));
@@ -342,7 +357,7 @@ export class PersonalToolsService implements PersonalHttpService {
       // The Runtime accepts at most 4000 characters for a question answer; refuse here so a long reply cannot fail the live task.
       if (answer === "" || Array.from(answer).length > 4_000) fail("INVALID_INPUT");
       tracked.replies += 1;
-      tracked.waitingForInput = false; // Synchronously: a second reply sees a running task and conflicts.
+      tracked.waitingForInput = false; tracked.question = null; // Synchronously: a second reply sees a running task and conflicts.
       tracked.deadlineAt = Date.now() + tracked.maxWallSeconds * 1000;
       const base = tracked.input;
       void this.#execute(tracked, { ...base, correlationId: `${base.correlationId}:reply:${tracked.replies}`, message: answer, allowQuestionReply: true });
