@@ -411,7 +411,8 @@ export async function startAdminConsole(options: {
   let runtimeHost: RuntimeHost | null = null;
   let opsWorker: OpsTaskWorker | null = null;
   let runtimeQueue: Promise<unknown> = Promise.resolve();
-  const ensureRuntime = async (): Promise<RuntimeHost> => {
+  let runtimeStart: Promise<RuntimeHost> | null = null;
+  const startRuntime = async (): Promise<RuntimeHost> => {
     if (runtimeHost === null) {
       runtimeHost = await RuntimeHost.start({
         paths: options.paths,
@@ -419,6 +420,7 @@ export async function startAdminConsole(options: {
         workspaces,
         remoteExecution: opsServices,
         remoteExecutionBackend: opsServices,
+        ...(personalService?.hostOptions() ?? {}),
       });
       const host = runtimeHost;
       opsWorker = new OpsTaskWorker({
@@ -438,7 +440,10 @@ export async function startAdminConsole(options: {
     }
     return runtimeHost;
   };
+  // Concurrent callers (config dispatch, personal tasks) must share one start: the host is a singleton.
+  const ensureRuntime = (): Promise<RuntimeHost> => runtimeStart ??= startRuntime().catch((error) => { runtimeStart = null; throw error; });
   const closeRuntime = async (): Promise<void> => {
+    await runtimeStart?.catch(() => undefined);
     if (opsWorker !== null) await opsWorker.stop();
     opsWorker = null;
     if (runtimeHost !== null) await runtimeHost.close();
@@ -520,6 +525,28 @@ export async function startAdminConsole(options: {
         paths: options.paths, accounts: registry.accounts(), kind: "console",
       });
     }
+    if (!accountContext.worker) {
+      const directory = new TenantAgentDirectory(options.paths, registry.accounts());
+      personalService = new PersonalToolsService({
+        // Resolve only the trusted root already opened by this host; private service/store inputs stay strict.
+        platformRoot: realpathSync(options.paths.root),
+        execution: { paths: options.paths, runtime: ensureRuntime },
+        isUserEnabled: userId => registry.accounts().getUser(userId)?.enabled === true,
+        resolveAgent: (userId, selected) => {
+          const ref: AgentRef = { ownerAccountId: selected.ownerAccountId, agentId: selected.agentId };
+          const assertCurrent = () => {
+            const current = directory.get(userId, ref);
+            if (current === null) throw new PersonalControlError("NOT_FOUND");
+            if (current.revision !== selected.revision) throw new PersonalControlError("CONFLICT");
+          };
+          assertCurrent();
+          const policy = options.personalTaskPolicy?.(userId, ref) ?? null;
+          // The synchronous trusted policy callback may itself change access/publication metadata.
+          assertCurrent();
+          return policy;
+        },
+      });
+    }
     const server = Bun.serve({
       hostname,
       port,
@@ -539,26 +566,7 @@ export async function startAdminConsole(options: {
           return knowledge?.reconcile();
         },
       });
-      const directory = new TenantAgentDirectory(options.paths, registry.accounts());
-      personalService = new PersonalToolsService({
-        // Resolve only the trusted root already opened by this host; private service/store inputs stay strict.
-        platformRoot: realpathSync(options.paths.root),
-        isUserEnabled: userId => registry.accounts().getUser(userId)?.enabled === true,
-        resolveAgent: (userId, selected) => {
-          const ref: AgentRef = { ownerAccountId: selected.ownerAccountId, agentId: selected.agentId };
-          const assertCurrent = () => {
-            const current = directory.get(userId, ref);
-            if (current === null) throw new PersonalControlError("NOT_FOUND");
-            if (current.revision !== selected.revision) throw new PersonalControlError("CONFLICT");
-          };
-          assertCurrent();
-          const policy = options.personalTaskPolicy?.(userId, ref) ?? null;
-          // The synchronous trusted policy callback may itself change access/publication metadata.
-          assertCurrent();
-          return policy;
-        },
-      });
-      accountContext.personal = new PersonalHttp({ origin, auth: accountContext.auth, service: personalService });
+      accountContext.personal = new PersonalHttp({ origin, auth: accountContext.auth, service: personalService! });
       const reconcile = () => {
         if (closed) return;
         void knowledge?.reconcile();

@@ -57,9 +57,13 @@ test("parent uses current private Agent access, exact revision and explicit host
   const f = await fixture(true);
   const created = await f.call(f.a, "personal-tasks", "POST", f.input); expect(created.status).toBe(201);
   const task = await created.json() as { request: { requestId: string }; status: string };
-  expect(task.status).toBe("unavailable");
-  expect(await (await f.call(f.a, "personal-tasks", "POST", f.input)).json()).toEqual(task);
-  const detail = await f.call(f.a, `personal-tasks/${task.request.requestId}`); expect(await detail.json()).toEqual(task);
+  // Execution is wired: never "unavailable". The fixture model is unreachable, so the run may still be running or already failed.
+  expect(["running", "failed"]).toContain(task.status);
+  const replay = await (await f.call(f.a, "personal-tasks", "POST", f.input)).json() as { request: { requestId: string; revision: number } };
+  expect(replay.request.requestId).toBe(task.request.requestId); // same admission: same task, no second run
+  expect(await (await f.call(f.a, "personal-tasks")).json()).toHaveLength(1);
+  const detail = await f.call(f.a, `personal-tasks/${task.request.requestId}`);
+  expect(await detail.json()).toMatchObject({ request: { requestId: task.request.requestId, userId: f.a.user.userId }, input: f.input.input });
   for (const id of [task.request.requestId, randomUUID()]) {
     expect((await f.call(f.b, `personal-tasks/${id}`)).status).toBe(404);
     expect((await f.call(f.b, `personal-tasks/${id}/cancel`, "POST", {})).status).toBe(404);
@@ -73,14 +77,15 @@ test("parent uses current private Agent access, exact revision and explicit host
   f.tenant.setAgentEnabled(f.agent.agentId, false, f.agent.revision);
   expect((await f.call(f.a, "personal-tasks", "POST", f.input)).status).toBe(404);
   expect((await f.call(f.a, `personal-tasks/${task.request.requestId}/cancel`, "POST", {})).status).toBe(204);
-  expect(await (await f.call(f.a, `personal-tasks/${task.request.requestId}`)).json()).toMatchObject({ status: "unavailable", request: { revokedAt: expect.any(Number) } });
+  expect(await (await f.call(f.a, `personal-tasks/${task.request.requestId}`)).json()).toMatchObject({ request: { revokedAt: expect.any(Number) } });
+  expect(["cancelled", "failed"]).toContain((await (await f.call(f.a, `personal-tasks/${task.request.requestId}`)).json() as { status: string }).status); // a run that already failed keeps its terminal state
   expect(existsSync(join(f.root, "control/personal-tools.sqlite"))).toBe(true);
   expect(existsSync(join(f.root, "users", f.a.user.userId, "control/personal-tools.sqlite"))).toBe(false);
   f.accounts.setUserEnabled(f.a.user.userId, false); expect((await f.call(f.a, "personal-accounts")).status).toBe(401);
   await f.host.stop();
   const db = new Database(join(f.root, "control/personal-tools.sqlite"));
   expect(db.query("SELECT count(*) AS n FROM personal_requests").get()).toEqual({ n: 1 });
-  expect(db.query("SELECT count(*) AS n FROM personal_runtime_slots").get()).toEqual({ n: 0 }); db.close();
+  expect(db.query("SELECT count(*) AS n FROM personal_runtime_slots").get()).toEqual({ n: 1 }); // exactly the one admitted task reserved a slot; replays and refused admissions reserved none db.close();
 });
 
 test("accountWorker leaf never mounts personal controller or creates private control database", async () => {
@@ -102,8 +107,9 @@ test("published Agent admits separate callers and current access revocation reje
   const bTask = await bResponse.json() as { request: { requestId: string; userId: string } };
   expect(aTask.request.userId).toBe(f.a.user.userId); expect(bTask.request.userId).toBe(f.b.user.userId);
   expect(aTask.request.requestId).not.toBe(bTask.request.requestId);
-  expect(await (await f.call(f.a, "personal-tasks")).json()).toEqual([aTask]);
-  expect(await (await f.call(f.b, "personal-tasks")).json()).toEqual([bTask]);
+  const ids = async (who: typeof f.a) => (await (await f.call(who, "personal-tasks")).json() as Array<{ request: { requestId: string; userId: string } }>).map(t => [t.request.requestId, t.request.userId]);
+  expect(await ids(f.a)).toEqual([[aTask.request.requestId, f.a.user.userId]]);
+  expect(await ids(f.b)).toEqual([[bTask.request.requestId, f.b.user.userId]]);
   f.tenant.updateAgent(f.agent.agentId, published.revision, { pzoneAccess: "off" });
   expect((await f.call(f.b, "personal-tasks", "POST", input)).status).toBe(404);
   expect((await f.call(f.a, "personal-tasks", "POST", input)).status).toBe(409);

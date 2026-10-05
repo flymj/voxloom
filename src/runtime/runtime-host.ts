@@ -382,6 +382,9 @@ export interface RuntimeHostOptions {
    * grants. Absent, the host opens its own manager on paths.workspacesDir.
    */
   workspaces?: Pick<WorkspaceManager, "open">;
+  /** Host-only personal execution port and per-run hook (both or neither); never an RPC input. */
+  personalExecution?: inProcess.InProcessRuntimeOptions["personalExecution"];
+  generalPersonalTools?: inProcess.InProcessRuntimeOptions["generalPersonalTools"];
 }
 
 export interface WebAccessBinding {
@@ -757,6 +760,8 @@ export class RuntimeHost implements CodingRuntimePort {
       if (options.remoteExecutionBackend !== undefined) {
         runtimeOptions.remoteExecutionBackend = options.remoteExecutionBackend;
       }
+      if (options.personalExecution !== undefined) runtimeOptions.personalExecution = options.personalExecution;
+      if (options.generalPersonalTools !== undefined) runtimeOptions.generalPersonalTools = options.generalPersonalTools;
       const handle = inProcess.startInProcessRuntime(runtimeOptions);
       const host = new RuntimeHost(handle, options, previousPackRoots, agentSkillManager, workspaces);
       try {
@@ -1603,6 +1608,12 @@ export class RuntimeHost implements CodingRuntimePort {
       },
     );
     return { ...record(result.merge, "coding child merge") };
+  }
+
+  /** Authoritative Runtime task status of a run (RuntimeRunResult maps cancelled to failed). */
+  async runStatus(runtimeRunId: string): Promise<string> {
+    const result = await this.#dispatchResult("runtime.coding.get_run", { run_id: runtimeRunId });
+    return String(record(result.task, "get_run task").status ?? "unknown");
   }
 
   async cancelCodingTask(input: {

@@ -1853,6 +1853,21 @@ export class Registry {
   /** Test seam: runs inside invalidatePreM4Sessions' transaction (M4 crash case (c)). */
   static onPreM4Invalidation: (() => void) | undefined;
 
+  /**
+   * Read-only handle for cross-tenant reads. No migration, no PRAGMA writes, no file creation.
+   * Returns null unless the stored schema is exactly the current version.
+   */
+  static openReadOnly(path: string): Registry | null {
+    let db: Database | undefined;
+    try {
+      db = new Database(path, { readonly: true, create: false });
+      const row = db.query("SELECT version FROM schema_meta WHERE singleton=1").get() as { version: number } | null;
+      if (row?.version === SCHEMA_VERSION) return new Registry(db);
+    } catch { /* absent, locked or unreadable: no handle */ }
+    db?.close();
+    return null;
+  }
+
   static open(path: string): Registry {
     mkdirSync(dirname(path), { recursive: true });
     const db = new Database(path, { create: true, strict: true });

@@ -30,6 +30,24 @@ function publicProfile(json: string | undefined): AgentServiceProfile {
   } catch { /* Corrupt public copy never leaks through the projection. */ }
   return { ...DEFAULT_AGENT_SERVICE_PROFILE };
 }
+/** Canonical, symlink-free registry file of an owner (platform or tenant), or null when absent/unsafe. */
+export function tenantRegistryFile(paths: VoxLoomPaths, ownerId: string): string | null {
+  if (!/^[a-f0-9-]{36}$/u.test(ownerId)) return null;
+  const root = realpathSync(paths.root);
+  const users = join(root, "users");
+  const tenant = join(users, ownerId),
+    platform = ownerId === PLATFORM_CHAT_OWNER_ID,
+    file = platform ? join(root, "registry.sqlite") : join(tenant, "registry.sqlite");
+  if (!existsSync(file)) return null;
+  for (const path of [root, ...(platform ? [] : [users, tenant]), file, `${file}-wal`, `${file}-shm`]) {
+    try {
+      if (lstatSync(path).isSymbolicLink() || realpathSync(path) !== path) return null;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+  return file;
+}
 // This is a projection, never an Agent-definition export. Each query reads current committed
 // publication metadata so a revocation cannot linger in a cached directory entry.
 export class TenantAgentDirectory implements ChatDirectory {
@@ -38,23 +56,10 @@ export class TenantAgentDirectory implements ChatDirectory {
     readonly accounts: AccountStore,
   ) {}
   #read(ownerId: string): AgentRow[] {
-    if (!/^[a-f0-9-]{36}$/u.test(ownerId)) return [];
     let db: Database | undefined;
     try {
-      const root = realpathSync(this.paths.root);
-      const users = join(root, "users");
-      const tenant = join(users, ownerId),
-        platform = ownerId === PLATFORM_CHAT_OWNER_ID,
-        file = platform ? join(root, "registry.sqlite") : join(tenant, "registry.sqlite");
-      if (!existsSync(file)) return [];
-      for (const path of [root, ...(platform ? [] : [users, tenant]), file, `${file}-wal`, `${file}-shm`]) {
-        try {
-          if (lstatSync(path).isSymbolicLink() || realpathSync(path) !== path)
-            return [];
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-        }
-      }
+      const file = tenantRegistryFile(this.paths, ownerId);
+      if (file === null) return [];
       db = new Database(file, { readonly: true, create: false });
       const version = db.query("SELECT version FROM schema_meta WHERE singleton=1").get() as { version: number } | null;
       if (version === null) return [];

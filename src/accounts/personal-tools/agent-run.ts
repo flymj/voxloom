@@ -1,0 +1,73 @@
+/**
+ * Builds the single general Runtime run of a personal task from the owner's pinned Agent definition.
+ * Read-only capabilities, no host grant and no knowledge installation: the personal tools are the only
+ * added authority and they come from the parent port, never from this input.
+ */
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { tenantRegistryFile } from "../../chat/directory.ts";
+import type { VoxLoomPaths } from "../../config/paths.ts";
+import { readSettings } from "../../config/settings.ts";
+import type { AgentDefinition } from "../../domain.ts";
+import type { GenericRunInput } from "../../runtime/runtime-host.ts";
+import { Registry } from "../../storage/registry.ts";
+import type { PersonalRequestAgent } from "./model.ts";
+
+export const PERSONAL_TASK_HOST_NOTE =
+  "This is the owner's private task. Personal account actions go through personal_tools; write actions wait for the owner's confirmation in the Console.";
+
+export type PersonalAgentLoader = (paths: VoxLoomPaths, agent: PersonalRequestAgent) => AgentDefinition | null;
+
+/** Reads the owner's current Agent definition read-only from the registry file TenantAgentDirectory resolves. */
+export const loadTenantAgentDefinition: PersonalAgentLoader = (paths, agent) => {
+  const file = tenantRegistryFile(paths, agent.ownerAccountId);
+  if (file === null) return null;
+  const registry = Registry.openReadOnly(file);
+  if (registry === null) return null;
+  try { return registry.getAgent(agent.agentId); } catch { return null; } finally { registry.close(); }
+};
+
+export interface PersonalAgentRun { input: GenericRunInput; maxWallSeconds: number }
+
+/** Throws a fixed-code Error (never a path or definition text) when the admitted revision is not runnable. */
+export function buildPersonalAgentRun(options: {
+  paths: VoxLoomPaths;
+  requestId: string;
+  correlationId: string;
+  agent: PersonalRequestAgent;
+  message: string;
+  load?: PersonalAgentLoader;
+}): PersonalAgentRun {
+  const definition = (options.load ?? loadTenantAgentDefinition)(options.paths, options.agent);
+  if (definition === null || !definition.enabled || definition.kind !== "local"
+    || !definition.capabilityPacks.includes("assistant") || definition.revision !== options.agent.revision) {
+    throw new Error("personal_agent_unavailable");
+  }
+  const workspaceId = `personal-${options.requestId}`;
+  const workspaceRoot = join(options.paths.resourceWorkspacesDir, "personal", options.requestId);
+  mkdirSync(workspaceRoot, { recursive: true, mode: 0o700 });
+  const maxWallSeconds = definition.limits.maxTaskRuntimeSeconds ?? 300;
+  return {
+    maxWallSeconds,
+    input: {
+      correlationId: options.correlationId,
+      sessionScopeId: `personal:${options.requestId}`,
+      workspaceId,
+      workspaceRoot,
+      instructionRevision: definition.revision,
+      agentId: definition.agentId,
+      telemetry: { source: "analysis" },
+      skills: definition.skills,
+      // The definition carries capability packs, not Runtime capabilities; the scheduler uses read-only too.
+      requestedCapabilities: ["read"],
+      instructions: [definition.instructions, PERSONAL_TASK_HOST_NOTE],
+      modelId: definition.modelId,
+      thinkingEffort: definition.thinkingEffort,
+      knowloomKbs: definition.knowloomKbs,
+      webAccessEnabled: readSettings(options.paths).webAccessEnabled,
+      message: options.message,
+      limits: { max_wall_seconds: maxWallSeconds },
+      intentMode: "fast",
+    },
+  };
+}
