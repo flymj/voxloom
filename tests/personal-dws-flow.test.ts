@@ -315,6 +315,7 @@ describe("DWS connect negatives (service only)", () => {
     const account = (await t.service.accounts(A)).find((a) => a.provider === "dws")!;
     expect(account).toMatchObject({ state: "not_connected", identity: null });
     expect(JSON.stringify(failed)).not.toMatch(/LEAK|token/i);
-    expect(existsSync(join(t.root, "personal-auth", A, "dws", "generation-1"))).toBe(false);
+    // The session turns failed first; the directory goes only after the login process is confirmed closed.
+    await until(async () => existsSync(join(t.root, "personal-auth", A, "dws", "generation-1")), (present) => !present, "credential dir removed");
   }, 30_000);
 });
