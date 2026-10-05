@@ -495,4 +495,25 @@ describe("strict inputs and enabled decisions", () => {
     for (const hidden of ["SECRET_ARGUMENT", "SECRET_HOME", "SECRET_RUNTIME", "SECRET_EXECUTION", path, "accessToken", "refreshToken", "credentials", "runtimeAssignment", '"input":', '"arguments":']) expect(serialized).not.toContain(hidden);
     expect(store.authoritativeRequest(A, request.requestId)).toMatchObject({ input: "SECRET_ARGUMENT /private/SECRET_HOME", runtimeAssignment: runtime });
   });
+  test("runtimeSlotPhase reports the slot and clearOpenApprovals drops only open approvals, owner-scoped", () => {
+    const { store } = fixture();
+    connect(store);
+    const request = store.admitRequest(A, input(), NOW);
+    expect(store.runtimeSlotPhase(A, request.requestId)).toBeNull();
+    const runtime = runtimeFixture(store, A, request.requestId);
+    expect(store.runtimeSlotPhase(A, request.requestId)).toBe("bound");
+    const operation = store.registerOperation(A, request.requestId, runtime.assignment,
+      { callId: "write-1", actionId: "dws.todo.self.create", arguments: { title: "Review" } }, NOW);
+    store.createApproval(A, request.requestId, operation.operationId, runtime.assignment, NOW);
+    expect(store.listApprovals(A, request.requestId, 10)).toHaveLength(1);
+    safeError(() => store.clearOpenApprovals(B, request.requestId), 404);
+    safeError(() => store.runtimeSlotPhase(B, request.requestId), 404);
+    expect(store.listApprovals(A, request.requestId, 10)).toHaveLength(1);
+    store.clearOpenApprovals(A, request.requestId);
+    expect(store.listApprovals(A, request.requestId, 10)).toEqual([]);
+    store.beginRuntimeRecovery(A, request.requestId, 1, store.readRequest(A, request.requestId).revision, NOW);
+    expect(store.runtimeSlotPhase(A, request.requestId)).toBe("cleanup_pending");
+    store.acknowledgeRuntimeClosed(runtime.claim);
+    expect(store.runtimeSlotPhase(A, request.requestId)).toBe("closed");
+  });
 });

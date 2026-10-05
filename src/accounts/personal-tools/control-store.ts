@@ -1039,6 +1039,14 @@ export class PersonalControlStore {
       return this.#requestView(this.#request(userId, requestId));
     });
   }
+  /** Trusted manager: durable runtime slot phase of a request (null when none was ever reserved). */
+  runtimeSlotPhase(userId: string, requestId: string): "reserved" | "starting" | "bound" | "cleanup_pending" | "closed" | null {
+    return this.#decision(userId, undefined, () => this.#runtimeSlot(this.#request(userId, requestId))?.phase ?? null);
+  }
+  /** A run that ended or was interrupted leaves nothing decidable: drop approvals that are neither consumed nor rejected. */
+  clearOpenApprovals(userId: string, requestId: string): void {
+    this.#cleanupDecision(userId, undefined, () => { this.#request(userId, requestId); this.#clearApprovals(requestId); });
+  }
   #updatePin(userId: string, requestId: string, expectedRevision: number, p: PersonalProvider, generation: number, revalidate: boolean): PersonalTaskRequest {
     integer(expectedRevision); provider(p); integer(generation, 1);
     const row = this.#request(userId, requestId); this.#live(row);
