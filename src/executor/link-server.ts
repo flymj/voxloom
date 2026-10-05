@@ -26,13 +26,15 @@
  *   run.await    {runRef} -> {status, waitingStatus?, resultText?}   resolves when the current execution ends or parks
  *   Errors the executor may throw (declared codes): run_unknown, run_failed.
  * Parent-side methods the executor calls (see {@link PARENT_METHODS}): personal.bindRun, personal.authorize,
- *   personal.execute (stream), inspection.readiness, model.token.
+ *   personal.execute (stream), inspection.readiness, model.token, model.config (non-secret Runtime model config the
+ *   executor writes into its own root; see {@link buildExecutorModelConfig}).
  */
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, chownSync, lstatSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import type { PersonalAuthorityDecision, PersonalExecutionPort } from "@aerie/agent-core/general-personal-tools";
+import { entryDigest, isSharedProvider, provisionsDigest, readProvisionsRoot, sharedProviderView, type ProvisionsState, type SharedVoxLoomProvisions } from "../config/provisions.ts";
 import { LinkChannel, bunLinkSocketHandlers } from "./link-channel.ts";
 import { LinkError } from "./link-protocol.ts";
 
@@ -41,7 +43,7 @@ export const EXECUTOR_METHODS = Object.freeze({
 } as const);
 export const PARENT_METHODS = Object.freeze({
   bindRun: "personal.bindRun", authorize: "personal.authorize", execute: "personal.execute",
-  readiness: "inspection.readiness", modelToken: "model.token",
+  readiness: "inspection.readiness", modelToken: "model.token", modelConfig: "model.config",
 } as const);
 /** Codes an executor handler may throw; anything else surfaces to callers as executor_call_failed. */
 export const EXECUTOR_HANDLER_CODES = ["run_unknown", "run_failed"] as const;
@@ -58,6 +60,14 @@ export class ExecutorLinkError extends Error {
 // ------------------------------------------------------------------ schemas (shared with E3)
 
 const runRef = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
+const providerId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/);
+const apiFormat = z.enum(["openai", "openai-responses", "anthropic"]);
+const MODEL_CAPABILITIES = ["text_generation", "streaming", "tool_use"] as const;
+/** Inert: the Runtime talks to the executor's model relay; this only has to look like a platform proxy binding. */
+const PLACEHOLDER_BASE_URL = /^http:\/\/127\.0\.0\.1\/p\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+function boundedRecord<T extends z.ZodTypeAny>(max: number, value: T) {
+  return z.record(z.string().min(1).max(200), value).refine((record) => Object.keys(record).length <= max);
+}
 const id256 = z.string().regex(/^[A-Za-z0-9_-]{1,256}$/);
 const jsonObject = z.record(z.string(), z.unknown());
 const deadlineAt = z.number().finite().nullable();
@@ -94,8 +104,91 @@ export const linkSchemas = {
   event: z.object({ kind: z.enum(["progress", "completed", "failed", "cancelled", "unknown_outcome"]), payload: jsonObject }).strict(),
   readinessParams: z.object({ runRef, actionId: z.string().regex(/^[A-Za-z0-9._-]{1,128}$/) }).strict(),
   readiness: z.object({ state: z.string().min(1).max(64), capabilityReady: z.boolean(), reason: z.string().max(256).nullable() }),
-  modelToken: z.object({ token: z.string().min(1).max(4096) }).strict(),
+  /** `url` is the console LLM proxy's current origin: loopback http only (checked on both ends). */
+  modelToken: z.object({
+    token: z.string().min(1).max(4096),
+    url: z.string().max(64).regex(/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):[1-9][0-9]{0,4}$/u),
+  }).strict(),
+  modelConfig: z.object({
+    runtimeModels: z.object({
+      schema_version: z.literal("flyclaw.runtime.models.v1"),
+      providers: boundedRecord(32, z.object({
+        label: z.string().min(1).max(200), base_url: z.string().regex(PLACEHOLDER_BASE_URL), api_format: apiFormat,
+      }).strict()),
+      catalog: boundedRecord(512, z.object({
+        id: z.string().min(1).max(128), provider: providerId, model: z.string().min(1).max(200), api_format: apiFormat,
+        label: z.string().min(1).max(420), capabilities: z.array(z.enum(MODEL_CAPABILITIES)).max(8),
+      }).strict()),
+    }).strict(),
+    provisions: z.object({
+      schemaVersion: z.literal(1), revision: z.number().int().positive(),
+      providers: z.array(z.object({
+        providerId, label: z.string().min(1).max(200), apiFormat, models: z.array(z.string().min(1).max(200)).max(128),
+      }).strict()).max(32),
+      channels: z.array(z.never()).max(0),
+    }).strict(),
+    provisionsState: z.object({
+      digest: z.string().min(1).max(128), appliedAt: z.string().min(1).max(64), errors: z.array(z.never()).max(0),
+      providers: boundedRecord(32, z.object({
+        digest: z.string().min(1).max(128), models: z.array(z.string().min(1).max(200)).max(128),
+        runtimeProviderId: providerId, modelIds: z.record(z.string().min(1).max(200), z.string().min(1).max(128)),
+      }).strict()),
+      channels: z.object({}).strict(),
+    }).strict(),
+  }).strict(),
 } as const;
+
+export type ExecutorModelConfig = z.infer<typeof linkSchemas.modelConfig>;
+/** The serialized config must fit well inside one 1 MiB frame. */
+export const MAX_MODEL_CONFIG_BYTES = 600_000;
+
+// Mirrors applyTenantProvisions (src/accounts/provision-applier.ts) so a model id in a tenant's Agent definition
+// resolves to the same catalog row in the executor. tests/personal-executor-routing.test.ts compares both.
+const RUNTIME_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/;
+function sanitizeModelSegment(modelId: string): string {
+  return modelId.replace(/[^a-zA-Z0-9_.:-]+/gu, "-").replace(/^[^a-zA-Z0-9]+/u, "");
+}
+function sharedModelId(runtimeProviderId: string, modelId: string): string {
+  const sanitized = sanitizeModelSegment(modelId);
+  const direct = `${runtimeProviderId}.${sanitized}`;
+  if (sanitized !== "" && direct.length <= 128 && RUNTIME_ID_RE.test(direct)) return direct;
+  const digest = createHash("sha256").update(modelId).digest("hex").slice(0, 32);
+  const safeProvider = sanitizeModelSegment(runtimeProviderId) || "provider";
+  return `${safeProvider.slice(0, 95)}.${digest}`.slice(0, 128);
+}
+
+/**
+ * The non-secret model configuration an account worker root holds (runtime/runtime-models.json, provisions.json,
+ * provisions-state.json), derived ONLY from the platform's shared-provider view: provider id, label, API format and
+ * shared model names. It is built field by field from the allow-list schema, so no API key, upstream URL, credential
+ * reference, channel secret or tenant data can appear in it. Throws (fixed message) when it does not fit.
+ */
+export function buildExecutorModelConfig(platformRoot: string): ExecutorModelConfig {
+  const source = readProvisionsRoot(platformRoot);
+  const providers = source.providers.filter(isSharedProvider).map(sharedProviderView).filter((provider) => provider.models.length > 0);
+  const shared: SharedVoxLoomProvisions = { schemaVersion: 1, revision: source.revision, providers, channels: [] };
+  const runtimeProviders: ExecutorModelConfig["runtimeModels"]["providers"] = {};
+  const catalog: ExecutorModelConfig["runtimeModels"]["catalog"] = {};
+  const stateProviders: ProvisionsState["providers"] = {};
+  for (const provider of providers) {
+    runtimeProviders[provider.providerId] = { label: provider.label, base_url: `http://127.0.0.1/p/${provider.providerId}`, api_format: provider.apiFormat };
+    const modelIds: Record<string, string> = {};
+    for (const model of provider.models) {
+      const id = sharedModelId(provider.providerId, model);
+      modelIds[model] = id;
+      catalog[id] = { id, provider: provider.providerId, model, api_format: provider.apiFormat, label: `${provider.label} ${model}`,
+        capabilities: ["text_generation", "streaming", "tool_use"] };
+    }
+    stateProviders[provider.providerId] = { digest: entryDigest(provider), models: [...provider.models], runtimeProviderId: provider.providerId, modelIds };
+  }
+  const config = linkSchemas.modelConfig.parse({
+    runtimeModels: { schema_version: "flyclaw.runtime.models.v1", providers: runtimeProviders, catalog },
+    provisions: shared,
+    provisionsState: { digest: provisionsDigest(shared), appliedAt: new Date().toISOString(), errors: [], providers: stateProviders, channels: {} },
+  });
+  if (JSON.stringify(config).length > MAX_MODEL_CONFIG_BYTES) throw new Error("model_config_too_large");
+  return config;
+}
 
 export interface ExecutorReadinessView { state: string; capabilityReady: boolean; reason: string | null }
 export type ExecutorFinal = z.infer<typeof linkSchemas.final>;
@@ -114,8 +207,13 @@ export interface ExecutorLinkServerOptions {
   endRun: (admissionRef: string) => void;
   /** Trusted view for inspection; receives the runRef only (the owner maps it to its own records). */
   readiness: (trustedRun: { runRef: string }, actionId: string) => ExecutorReadinessView | Promise<ExecutorReadinessView>;
-  /** Fresh LLM-proxy token for the executor; called on every `model.token` request. */
-  modelToken: () => string | Promise<string>;
+  /** Fresh LLM-proxy token and the proxy's current loopback origin; called on every `model.token` request. */
+  modelToken: () => { token: string; url: string } | Promise<{ token: string; url: string }>;
+  /**
+   * Non-secret Runtime model config served to the executor on every start (`model.config`); see
+   * {@link buildExecutorModelConfig}. When absent the method is not registered and the executor keeps whatever its root holds.
+   */
+  modelConfig?: () => ExecutorModelConfig | Promise<ExecutorModelConfig>;
   /**
    * Called once per run lost to session end, bound or not, after `endRun` (if bound). It is the only signal for a run
    * that never bound: E4 releases that run's store slot here. Runs the owner releases or whose dispatch fails are not reported.
@@ -295,10 +393,23 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
         catch { throw new Error("inspection_readiness_failed"); }
       },
     });
+    if (options.modelConfig !== undefined) {
+      const provide = options.modelConfig;
+      channel.register("model.config", {
+        params: linkSchemas.empty, result: linkSchemas.modelConfig, codes: ["model_config_unavailable"],
+        async handler() {
+          try {
+            const config = linkSchemas.modelConfig.parse(await provide());
+            if (JSON.stringify(config).length > MAX_MODEL_CONFIG_BYTES) throw new Error("size");
+            return config;
+          } catch { throw new Error("model_config_unavailable"); }
+        },
+      });
+    }
     channel.register("model.token", {
       params: linkSchemas.empty, result: linkSchemas.modelToken, codes: ["model_token_unavailable"],
       async handler() {
-        try { return linkSchemas.modelToken.parse({ token: await options.modelToken() }); }
+        try { return linkSchemas.modelToken.parse(await options.modelToken()); }
         catch { throw new Error("model_token_unavailable"); }
       },
     });

@@ -17,7 +17,7 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string): F
   node.append(header, message, content);
   if (operator) { retry.remove(); message.textContent = "平台模式不能读取个人任务，请使用个人账号登录。"; }
   const base = "/api/auth/v1/personal-tasks/";
-  function lock(value: boolean) { for (const control of content.querySelectorAll("button, textarea")) control.disabled = value; }
+  function lock(value: boolean) { for (const control of content.querySelectorAll<HTMLButtonElement | HTMLTextAreaElement>("button, textarea")) control.disabled = value; }
   /** One command at a time. A 409 means the view was stale: reload it and say so. */
   async function command(path: string, body: unknown, validate?: () => string | null, confirmText?: string) {
     if (!current() || acting || loading || !taskId) return;

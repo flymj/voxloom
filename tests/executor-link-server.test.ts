@@ -61,7 +61,7 @@ async function startServer(over: Partial<Parameters<typeof startExecutorLinkServ
     endRun: (ref) => { ended.push(ref); },
     onRunDropped: (ref) => { dropped.push(ref); },
     readiness: (run, actionId) => { readinessCalls.push([run, actionId]); return { state: "connected", capabilityReady: true, reason: null }; },
-    modelToken: () => "model-token-1",
+    modelToken: () => ({ token: "model-token-1", url: "http://127.0.0.1:41234" }),
     onSessionChange: (live) => { changes.push(live); },
     ...over,
   });
@@ -129,7 +129,7 @@ describe("directory and socket verification", () => {
   test("refuses a directory with the wrong mode", async () => {
     for (const mode of [0o755, 0o700, 0o770]) {
       await expect(startExecutorLinkServer({ linkDir: linkDir(mode), linkGroupGid: GID, secret: SECRET, parentPort: fakePort().port,
-        endRun() {}, readiness: () => ({ state: "unknown", capabilityReady: false, reason: null }), modelToken: () => "t" })).rejects.toThrow("executor_link_dir_invalid");
+        endRun() {}, readiness: () => ({ state: "unknown", capabilityReady: false, reason: null }), modelToken: () => ({ token: "t", url: "http://127.0.0.1:1" }) })).rejects.toThrow("executor_link_dir_invalid");
     }
   });
   test("refuses a symlink to a good directory", async () => {
@@ -221,7 +221,7 @@ describe("dispatch and executor -> parent calls", () => {
     expect(fp.log[0]!.args).toMatchObject(IDS);
     expect(fp.log.every((e) => e.admissionRef === ADMISSION)).toBe(true);
     expect(fp.state.deadline).toBe(123456);
-    expect(await channel.call("model.token", {})).toEqual({ token: "model-token-1" });
+    expect(await channel.call("model.token", {})).toEqual({ token: "model-token-1", url: "http://127.0.0.1:41234" });
 
     expect(await server.runStatus(runRef)).toEqual({ status: "running" });
     await server.cancelRun(runRef);

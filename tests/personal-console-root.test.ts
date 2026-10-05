@@ -42,7 +42,7 @@ test("normal console resolves trusted configured root alias for cached personal 
     { provider: "a1", generation: 0, state: "not_connected", identity: null, checkedAt: null,
       capabilities: [{ id: "a1", ready: false, reason: "not_connected" }, { id: "acode", ready: false, reason: "not_connected" }] },
     { provider: "dws", generation: 1, state: "connected", identity: { subjectId: "synthetic-caller", displayName: "Cached caller", organizationId: null }, checkedAt: expect.any(Number),
-      capabilities: [{ id: "dws", ready: true, reason: null }] },
+      capabilities: [{ id: "dws", ready: false, reason: "personal_executor_unavailable" }] }, // cached ready, but no executor session: the gate holds readiness back
   ]);
   expect(body).not.toContain(canonical); expect(body).not.toContain(alias);
   expect(realpathSync(join(alias, "control/personal-tools.sqlite"))).toBe(join(canonical, "control/personal-tools.sqlite"));

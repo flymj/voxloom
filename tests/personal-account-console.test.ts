@@ -52,12 +52,12 @@ test("parent mounts cached personal reads before auth catch-all, with cookie-onl
   expect((await f.call(f.b, "personal-accounts")).status).toBe(401);
 });
 
-test("real console wiring without an injected policy or resolver creates a personal task with the default policy", async () => {
+test("real console wiring without an injected policy or resolver admits a personal task with the default policy (no executor: unavailable)", async () => {
   const f = await fixture(); // no personalTaskPolicy, no resolveAgent
   const created = await f.call(f.a, "personal-tasks", "POST", f.input);
   expect(created.status).toBe(201);
   const task = await created.json() as { status: string; request: { policy: { revision: number; actionIds: string[] } } };
-  expect(task.status).not.toBe("unavailable");
+  expect(task.status).toBe("unavailable"); // no executor configured: admitted, never run in this process
   expect(task.request.policy.actionIds.length).toBeGreaterThan(0);
   expect(task.request.policy.actionIds).toContain("dws.doc.search");
   // The Agent revision is still checked around the default policy.
@@ -68,8 +68,8 @@ test("parent uses current private Agent access, exact revision and explicit host
   const f = await fixture(true);
   const created = await f.call(f.a, "personal-tasks", "POST", f.input); expect(created.status).toBe(201);
   const task = await created.json() as { request: { requestId: string }; status: string };
-  // Execution is wired: never "unavailable". The fixture model is unreachable, so the run may still be running or already failed.
-  expect(["running", "failed"]).toContain(task.status);
+  // No executor is configured: the task is admitted but nothing runs, in this process or anywhere else.
+  expect(task.status).toBe("unavailable");
   const replay = await (await f.call(f.a, "personal-tasks", "POST", f.input)).json() as { request: { requestId: string; revision: number } };
   expect(replay.request.requestId).toBe(task.request.requestId); // same admission: same task, no second run
   expect(await (await f.call(f.a, "personal-tasks")).json()).toHaveLength(1);
@@ -89,14 +89,14 @@ test("parent uses current private Agent access, exact revision and explicit host
   expect((await f.call(f.a, "personal-tasks", "POST", f.input)).status).toBe(404);
   expect((await f.call(f.a, `personal-tasks/${task.request.requestId}/cancel`, "POST", {})).status).toBe(204);
   expect(await (await f.call(f.a, `personal-tasks/${task.request.requestId}`)).json()).toMatchObject({ request: { revokedAt: expect.any(Number) } });
-  expect(["cancelled", "failed"]).toContain((await (await f.call(f.a, `personal-tasks/${task.request.requestId}`)).json() as { status: string }).status); // a run that already failed keeps its terminal state
+  expect((await (await f.call(f.a, `personal-tasks/${task.request.requestId}`)).json() as { status: string }).status).toBe("cancelled");
   expect(existsSync(join(f.root, "control/personal-tools.sqlite"))).toBe(true);
   expect(existsSync(join(f.root, "users", f.a.user.userId, "control/personal-tools.sqlite"))).toBe(false);
   f.accounts.setUserEnabled(f.a.user.userId, false); expect((await f.call(f.a, "personal-accounts")).status).toBe(401);
   await f.host.stop();
   const db = new Database(join(f.root, "control/personal-tools.sqlite"));
   expect(db.query("SELECT count(*) AS n FROM personal_requests").get()).toEqual({ n: 1 });
-  expect(db.query("SELECT count(*) AS n FROM personal_runtime_slots").get()).toEqual({ n: 1 }); // exactly the one admitted task reserved a slot; replays and refused admissions reserved none db.close();
+  expect(db.query("SELECT count(*) AS n FROM personal_runtime_slots").get()).toEqual({ n: 0 }); // nothing ran, so no slot was reserved db.close();
 });
 
 test("accountWorker leaf never mounts personal controller or creates private control database", async () => {

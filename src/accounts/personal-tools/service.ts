@@ -4,6 +4,7 @@ import {
   type GeneralPersonalToolsRequest, type GeneralPersonalToolsRunRef, type PersonalExecutionPort,
 } from "@aerie/agent-core/general-personal-tools";
 import type { VoxLoomPaths } from "../../config/paths.ts";
+import type { ExecutorLinkServer } from "../../executor/link-server.ts";
 import type { GenericRunInput, RuntimeRunOptions, RuntimeRunResult } from "../../runtime/runtime-host.ts";
 import { unavailablePersonalActionDriver, type PersonalActionDriver } from "./action-driver.ts";
 import { buildPersonalAgentRun, type PersonalAgentLoader } from "./agent-run.ts";
@@ -22,13 +23,50 @@ export interface PersonalRuntimePort {
   runStatus(runtimeRunId: string): Promise<string>;
   cancelCodingTask(input: { runtimeRunId: string; operationId: string }): Promise<void>;
 }
+/** The parent end of the executor link, as far as the service needs it. */
+export type PersonalExecutorLink = Pick<ExecutorLinkServer,
+  "isLive" | "dispatchRun" | "resumeRun" | "runStatus" | "cancelRun" | "awaitRun" | "releaseRun">;
+/**
+ * E6 seam. Resolves true only when the stored boundary verification report for THIS installation passed.
+ * The default is false: until E6 supplies a verifier no installation is reported ready.
+ */
+export type PersonalBoundaryVerifier = () => boolean | Promise<boolean>;
+export const boundaryNotVerified: PersonalBoundaryVerifier = () => false;
+/** Fixed account-capability reasons while the executor gate is closed. */
+export const PERSONAL_EXECUTOR_UNAVAILABLE = "personal_executor_unavailable";
+export const PERSONAL_BOUNDARY_UNVERIFIED = "personal_boundary_unverified";
+
 export interface PersonalExecutionWiring {
   paths: VoxLoomPaths;
-  runtime: () => Promise<PersonalRuntimePort>;
+  /**
+   * Production execution: the Agent runs in the executor process behind the link. The link may be absent or not live
+   * (not configured, not connected, session lost): tasks are then admitted but never started and report `unavailable`.
+   * Never falls back to in-process execution.
+   */
+  executor?: {
+    link: () => PersonalExecutorLink | null;
+    /**
+     * Personal tasks start only while an executor session is live AND this resolves true; it also gates the account
+     * readiness flag. Default (until E6 supplies the stored-report verifier): never verified. Tests inject `() => true`.
+     */
+    boundaryVerified?: PersonalBoundaryVerifier;
+  };
+  /**
+   * TEST ONLY. Runs the Agent in an in-process RuntimeHost the test started (see {@link PersonalToolsService.hostOptions}).
+   * No production code path may pass this; console-server never does.
+   */
+  inProcessForTests?: { runtime: () => Promise<PersonalRuntimePort> };
   /** Production default: safe `personal_provider_unavailable` failure. */
   driver?: PersonalActionDriver;
   /** Test seam for the owner's Agent definition source. */
   loadAgent?: PersonalAgentLoader;
+}
+/** What console-server hands to `startExecutorLinkServer` so the link calls back into the service. */
+export interface PersonalExecutorCallbacks {
+  parentPort: PersonalExecutionPort;
+  endRun: (admissionRef: string) => void;
+  readiness: (trustedRun: { runRef: string }, actionId: string) => Promise<{ state: string; capabilityReady: boolean; reason: string | null }>;
+  onRunDropped: (runRef: string) => void;
 }
 /** Host-only options for the lazily started RuntimeHost. */
 export interface PersonalHostOptions {
@@ -36,10 +74,26 @@ export interface PersonalHostOptions {
   generalPersonalTools: (run: GeneralPersonalToolsRunRef, signal: AbortSignal) => Promise<GeneralPersonalToolsRequest | null>;
 }
 type Final = "completed" | "failed" | "cancelled";
+/** One finished-or-parked Runtime execution, whichever path ran it. */
+interface ExecutionOutcome {
+  runtimeRunId: string; status: string; resultText: string;
+  /** Non-null when the execution is parked on a Runtime wait (the wait kind). */
+  waitingStatus: string | null;
+  /** The Run row's status projection, consulted when the execution is not parked. */
+  projectedStatus: () => Promise<string>;
+}
 interface Tracked {
   userId: string; requestId: string; clientRequestId: string;
   claim: PersonalRuntimeClaim; connection: object; maxWallSeconds: number;
   runtimeRunId: string | null; ref: string | null; hook: GeneralPersonalToolsRequest | null;
+  /** Executor mode: the link's opaque run handle (the executor never sees the admissionRef). */
+  runRef: string | null;
+  /** Executor mode: settles when the first dispatch call has returned or failed. */
+  dispatching: Promise<void> | null;
+  /** `#bind` ran (it runs at most once per task). */
+  bound: boolean;
+  /** `#finish` ran: slot, approvals and maps are released. */
+  retired: boolean;
   final: Final | null;
   /** The first run input; a reply re-submits it with the answer as the message. */
   input: GenericRunInput | null;
@@ -92,31 +146,83 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #waiters: PersonalWaiters | null = null;
   readonly #hostOptions: PersonalHostOptions | null = null;
   readonly #inspection;
+  readonly #inProcess: NonNullable<PersonalExecutionWiring["inProcessForTests"]> | null;
+  readonly #executor: NonNullable<PersonalExecutionWiring["executor"]> | null;
+  readonly #byRunRef = new Map<string, Tracked>();
+  readonly #parentPort: PersonalExecutionPort | null = null;
   constructor(options: PersonalToolsServiceOptions) {
     if (typeof options.resolveAgent !== "function") fail("INVALID_INPUT");
     this.#resolveAgent = options.resolveAgent;
     this.#store = PersonalControlStore.open(options.platformRoot, { isUserEnabled: options.isUserEnabled });
     this.#execution = options.execution ?? null;
-    this.#inspection = this.#execution === null ? null : registerVoxPersonalInspection({ readiness: (trusted, actionId) => {
-      const tracked = this.#byClient.get(trusted.clientRequestId);
-      if (!tracked) return { state: "unknown", capabilityReady: false, reason: "personal_request_unknown" };
-      const action = catalogAction(actionId);
-      const account = this.#store.accounts(tracked.userId).find((a) => a.provider === action.provider);
-      if (!account) return { state: "unknown", capabilityReady: false, reason: null };
-      const capability = account.capabilities.find((c) => c.id === action.requiredCapability);
-      return { state: account.state, capabilityReady: account.state === "connected" && capability?.ready === true,
-        reason: capability?.reason ?? null };
-    } });
+    this.#inProcess = this.#execution?.inProcessForTests ?? null;
+    this.#executor = this.#execution?.executor ?? null;
+    if (this.#inProcess !== null && this.#executor !== null) fail("INVALID_INPUT"); // exactly one execution path
+    this.#inspection = this.#inProcess === null ? null : registerVoxPersonalInspection({
+      readiness: (trusted, actionId) => this.#readiness(this.#byClient.get(trusted.clientRequestId), actionId),
+    });
     if (this.#execution !== null) {
       const parent = createPersonalParentPort({ store: this.#store, driver: this.#execution.driver ?? unavailablePersonalActionDriver });
-      this.#runs = parent.runs; this.#waiters = parent.waiters;
-      this.#hostOptions = { personalExecution: parent.port, generalPersonalTools: (run) => this.#hook(run) };
+      this.#runs = parent.runs; this.#waiters = parent.waiters; this.#parentPort = parent.port;
+      if (this.#inProcess !== null) this.#hostOptions = { personalExecution: parent.port, generalPersonalTools: (run) => this.#hook(run) };
     }
+  }
+  /** Cached account readiness for one task, exactly as the Runtime's inspection reads it. */
+  #readiness(tracked: Tracked | undefined, actionId: string): { state: "unknown" | PersonalAccountView["state"]; capabilityReady: boolean; reason: string | null } {
+    if (!tracked) return { state: "unknown", capabilityReady: false, reason: "personal_request_unknown" };
+    const action = catalogAction(actionId);
+    const account = this.#store.accounts(tracked.userId).find((a) => a.provider === action.provider);
+    if (!account) return { state: "unknown", capabilityReady: false, reason: null };
+    const capability = account.capabilities.find((c) => c.id === action.requiredCapability);
+    return { state: account.state, capabilityReady: account.state === "connected" && capability?.ready === true,
+      reason: capability?.reason ?? null };
+  }
+  /**
+   * Callbacks for `startExecutorLinkServer`. Null unless the service runs tasks through the executor link.
+   * `runRef` values come from the link server only; the service maps them to its own task records.
+   */
+  executorCallbacks(): PersonalExecutorCallbacks | null {
+    if (this.#executor === null || this.#parentPort === null) return null;
+    return {
+      parentPort: this.#parentPort,
+      endRun: (admissionRef) => this.#runs!.end(admissionRef),
+      readiness: async ({ runRef }, actionId) => {
+        let tracked = this.#byRunRef.get(runRef);
+        // The link can ask before the dispatch call that minted the runRef has returned to this service.
+        if (!tracked) {
+          await Promise.allSettled([...this.#tracked.values()].map((t) => t.dispatching));
+          tracked = this.#byRunRef.get(runRef);
+        }
+        return this.#readiness(tracked, actionId);
+      },
+      onRunDropped: (runRef) => {
+        // The session died with the run: nothing will answer it. A run that never finished dispatching is failed by its dispatch call.
+        const tracked = this.#byRunRef.get(runRef);
+        if (tracked && tracked.final === null) this.#finish(tracked, "failed");
+        else if (tracked) this.#byRunRef.delete(runRef);
+      },
+    };
   }
   /** Passed to RuntimeHost.start. Null when personal execution is not configured. */
   hostOptions(): PersonalHostOptions | null { return this.#hostOptions; }
   close(): void { this.#store.close(); }
-  async accounts(userId: string): Promise<PersonalAccountView[]> { return this.#store.accounts(userId); }
+  /**
+   * Executor-mode gate: "open" only when an executor session is live AND the boundary verification passed.
+   * Always "open" for in-process test mode and when no execution is wired (those have their own semantics).
+   */
+  async #gate(): Promise<"open" | typeof PERSONAL_EXECUTOR_UNAVAILABLE | typeof PERSONAL_BOUNDARY_UNVERIFIED> {
+    if (this.#executor === null) return "open";
+    if (this.#executor.link()?.isLive() !== true) return PERSONAL_EXECUTOR_UNAVAILABLE;
+    try { return (await (this.#executor.boundaryVerified ?? boundaryNotVerified)()) === true ? "open" : PERSONAL_BOUNDARY_UNVERIFIED; }
+    catch { return PERSONAL_BOUNDARY_UNVERIFIED; }
+  }
+  async accounts(userId: string): Promise<PersonalAccountView[]> {
+    const accounts = this.#store.accounts(userId);
+    const gate = await this.#gate();
+    if (gate === "open") return accounts;
+    const reason = gate;
+    return accounts.map((account) => ({ ...account, capabilities: account.capabilities.map((c) => (c.ready ? { ...c, ready: false, reason } : c)) }));
+  }
   #unavailable(userId: string): never { this.#store.accounts(userId); return fail("UNAVAILABLE"); }
   async authorize(userId: string, _provider: PersonalProvider): Promise<PersonalAuthSessionView> { return this.#unavailable(userId); }
   async check(userId: string, _provider: PersonalProvider): Promise<PersonalAccountView> { return this.#unavailable(userId); }
@@ -126,6 +232,8 @@ export class PersonalToolsService implements PersonalHttpService {
   async cancelAuth(userId: string, _sessionId: string): Promise<void> { return this.#unavailable(userId); }
 
   async createTask(userId: string, input: PersonalTaskCreateInput): Promise<PersonalTaskView> {
+    // Resolved before the synchronous admit-reserve-submit step so a concurrent replay still sees the tracker.
+    const gateOpen = (await this.#gate()) === "open";
     return guarded(() => {
       // Validate browser selection separately: never forward arbitrary browser fields as policy.
       this.#store.accounts(userId);
@@ -140,13 +248,17 @@ export class PersonalToolsService implements PersonalHttpService {
           messageId: createHash("sha256").update(data.idempotencyKey).digest("hex") },
       });
       // Reserve, track and submit synchronously: a concurrent replay of the same admission sees the tracker.
-      if (this.#execution !== null && !this.#tracked.has(request.requestId)) this.#start(userId, request, data.input);
+      if (this.#execution !== null && !this.#tracked.has(request.requestId)) this.#start(userId, request, data.input, gateOpen);
       return this.#view(userId, request.requestId);
     });
   }
 
-  #start(userId: string, request: PersonalTaskRequest, message: string): void {
+  #start(userId: string, request: PersonalTaskRequest, message: string, gateOpen: boolean): void {
     const execution = this.#execution!;
+    // Executor mode without a live session or without a passed boundary verification: the request stays admitted
+    // (replaying the same admission starts it once the gate opens) and reports `unavailable`. Nothing is reserved
+    // and nothing runs in this process.
+    if (this.#inProcess === null && !gateOpen) return;
     let claim: PersonalRuntimeClaim;
     // One run per request, ever: any slot (reserved, interrupted by a restart, or closed after the run) means nothing is submitted.
     try {
@@ -156,7 +268,7 @@ export class PersonalToolsService implements PersonalHttpService {
     const correlationId = randomUUID().replaceAll("-", "");
     const tracked: Tracked = {
       userId, requestId: request.requestId, clientRequestId: `voxloom:${correlationId}`, claim, connection: {},
-      maxWallSeconds: 300, runtimeRunId: null, ref: null, hook: null, final: null,
+      maxWallSeconds: 300, runtimeRunId: null, ref: null, hook: null, runRef: null, dispatching: null, bound: false, retired: false, final: null,
       input: null, deadlineAt: 0, waitingForInput: false, question: null, replies: 0,
     };
     this.#tracked.set(tracked.requestId, tracked);
@@ -164,7 +276,7 @@ export class PersonalToolsService implements PersonalHttpService {
     let input: GenericRunInput;
     try {
       const built = buildPersonalAgentRun({ paths: execution.paths, requestId: request.requestId, correlationId,
-        agent: request.agent, message, ...(execution.loadAgent ? { load: execution.loadAgent } : {}) });
+        agent: request.agent, message, adminWorkspace: this.#inProcess !== null, ...(execution.loadAgent ? { load: execution.loadAgent } : {}) });
       input = built.input; tracked.maxWallSeconds = built.maxWallSeconds; tracked.input = input;
     } catch {
       tracked.final = "failed";
@@ -182,25 +294,22 @@ export class PersonalToolsService implements PersonalHttpService {
     let final: Final = "failed";
     let parked = false;
     try {
-      const runtime = await this.#execution!.runtime();
       if (this.#revoked(tracked)) { final = "cancelled"; return; }
-      const result = await runtime.run(input, { onStarted: async ({ runtimeRunId }) => {
-        tracked.runtimeRunId ??= runtimeRunId; // A resumed run must keep its id; a different one is refused by the hook.
-        if (this.#revoked(tracked)) await this.#cancelRun(runtime, tracked);
-      } });
+      const result = this.#inProcess !== null ? await this.#runInProcess(tracked, input) : await this.#runViaExecutor(tracked, input);
+      if (result === null) { final = "cancelled"; return; }
       tracked.runtimeRunId ??= result.runtimeRunId;
       // A suspension is reported before the Run row's status projection, so the wait kind comes from the result.
       let status: string;
-      try { status = result.waitingForInput === true ? result.waitingStatus ?? "waiting" : await runtime.runStatus(result.runtimeRunId); } catch { status = result.status; }
+      try { status = result.waitingStatus !== null ? result.waitingStatus : await result.projectedStatus(); } catch { status = result.status; }
       if (status === "waiting_user" && !this.#revoked(tracked)) {
         // The only wait with a reply path here: the owner answers through replyTask. The task stays live.
         tracked.waitingForInput = true; tracked.question = safeQuestion(result.resultText); parked = true; return;
       }
-      if (result.waitingForInput === true || status.startsWith("waiting_")) {
+      if (result.waitingStatus !== null || status.startsWith("waiting_")) {
         // waiting_approval / waiting_plan_approval / waiting_workspace(_binding) are Runtime-side waits that this
         // flow has no way to answer (personal confirmations go through the parent port, and tasks have no workspace
         // to bind). Leaving the run parked would hang the task forever, so end it explicitly as failed.
-        await this.#cancelRun(runtime, tracked);
+        await this.#cancelRun(tracked);
         final = "failed";
         return;
       }
@@ -209,12 +318,88 @@ export class PersonalToolsService implements PersonalHttpService {
     finally { if (!parked) this.#finish(tracked, final); }
   }
 
-  /** Terminal: nothing is decidable, resumable or answerable from here. */
+  /** TEST ONLY path. Null: the request was revoked before a run could start. */
+  async #runInProcess(tracked: Tracked, input: GenericRunInput): Promise<ExecutionOutcome | null> {
+    const runtime = await this.#inProcess!.runtime();
+    if (this.#revoked(tracked)) return null;
+    const result = await runtime.run(input, { onStarted: async ({ runtimeRunId }) => {
+      tracked.runtimeRunId ??= runtimeRunId; // A resumed run must keep its id; a different one is refused by the hook.
+      if (this.#revoked(tracked)) await this.#cancelRun(tracked);
+    } });
+    return {
+      runtimeRunId: result.runtimeRunId, status: result.status, resultText: result.resultText,
+      waitingStatus: result.waitingForInput === true ? result.waitingStatus ?? "waiting" : null,
+      projectedStatus: () => runtime.runStatus(result.runtimeRunId),
+    };
+  }
+
+  /** Production path: dispatch (or resume) over the link, then await the end or park of this execution. */
+  async #runViaExecutor(tracked: Tracked, input: GenericRunInput): Promise<ExecutionOutcome | null> {
+    // Checked again at dispatch (and resume): the gate may have closed since the task was admitted.
+    const link = this.#executor!.link();
+    if (link === null || (await this.#gate()) !== "open") throw new Error("executor_unavailable");
+    // The executor owns the workspace: no admin-side workspace identity or path is sent.
+    const { workspaceRoot: _root, workspaceId: _id, ...wire } = input;
+    if (tracked.runRef === null) {
+      const request = this.#store.readRequest(tracked.userId, tracked.requestId);
+      tracked.deadlineAt = Date.now() + tracked.maxWallSeconds * 1000;
+      const dispatch = link.dispatchRun({ input: wire, personal: {
+        policyInput: generalPolicyInput(request.policy) as unknown as Record<string, unknown>, deadlineAt: tracked.deadlineAt,
+        bind: (ids) => this.#bind(tracked, ids),
+      } });
+      tracked.dispatching = dispatch.then(() => undefined, () => undefined);
+      const started = await dispatch;
+      tracked.runRef = started.runRef; tracked.runtimeRunId ??= started.runtimeRunId;
+      this.#byRunRef.set(started.runRef, tracked);
+      // Revoked (or already failed, e.g. its binding was refused) while the dispatch call was in flight.
+      if (this.#revoked(tracked) || tracked.final !== null) await this.#cancelRun(tracked);
+    } else {
+      await link.resumeRun(tracked.runRef, wire);
+    }
+    const runRef = tracked.runRef;
+    const done = await link.awaitRun(runRef);
+    return {
+      runtimeRunId: tracked.runtimeRunId ?? runRef, status: done.status, resultText: done.resultText ?? "",
+      waitingStatus: done.waitingStatus ?? null,
+      projectedStatus: async () => (await link.runStatus(runRef)).status,
+    };
+  }
+
+  /**
+   * Binds the Runtime run to the reserved slot: startReservedRuntime, bindReservedRuntime, assertRuntimeConnection,
+   * then register. Runs at most once per task (the link calls it on the executor's first personal.bindRun; the
+   * in-process hook on its first execution). Returns the admissionRef, which never leaves the parent.
+   * On any failure its own partial work is undone (slot fenced and closed, task failed, run cancelled).
+   */
+  async #bind(tracked: Tracked, ids: { runtimeRunId: string; executionRunId: string }): Promise<string> {
+    if (tracked.bound || tracked.final !== null || this.#revoked(tracked)) throw new Error("personal_tools_unavailable");
+    tracked.bound = true;
+    try {
+      this.#store.startReservedRuntime(tracked.claim, () => `vox-${this.#inProcess !== null ? "inprocess" : "executor"}-${randomUUID().replaceAll("-", "")}`);
+      this.#store.bindReservedRuntime(tracked.claim, tracked.connection, { runtimeRunId: ids.runtimeRunId, executionRunId: ids.executionRunId });
+      const { assignment } = this.#store.assertRuntimeConnection(tracked.claim, tracked.connection);
+      const { admissionRef } = this.#runs!.register({ userId: tracked.userId, requestId: tracked.requestId, assignment });
+      tracked.ref = admissionRef; tracked.runtimeRunId = ids.runtimeRunId;
+      return admissionRef;
+    } catch (error) {
+      this.#finish(tracked, "failed");
+      void this.#cancelRun(tracked);
+      throw error;
+    }
+  }
+
+  /** Terminal: nothing is decidable, resumable or answerable from here. Idempotent. */
   #finish(tracked: Tracked, final: Final): void {
+    if (tracked.retired) return;
+    tracked.retired = true;
     if (final !== "completed" && this.#revoked(tracked)) final = "cancelled";
     tracked.final = final;
     tracked.waitingForInput = false; tracked.question = null;
     if (tracked.ref !== null) { this.#runs!.end(tracked.ref); tracked.ref = null; }
+    if (tracked.runRef !== null) {
+      this.#byRunRef.delete(tracked.runRef);
+      try { this.#executor?.link()?.releaseRun(tracked.runRef); } catch { /* the session is gone; nothing to release */ }
+    }
     this.#retire(tracked, final);
   }
 
@@ -241,13 +426,19 @@ export class PersonalToolsService implements PersonalHttpService {
   #revoked(tracked: Tracked): boolean {
     try { return this.#store.readRequest(tracked.userId, tracked.requestId).revokedAt !== null; } catch { return true; }
   }
-  async #cancelRun(runtime: PersonalRuntimePort, tracked: Tracked): Promise<void> {
-    if (tracked.runtimeRunId === null) return;
-    try { await runtime.cancelCodingTask({ runtimeRunId: tracked.runtimeRunId, operationId: `personal-cancel:${tracked.requestId}` }); }
-    catch { /* The request is already revoked: every held authorization is denied and the run ends on its own. */ }
+  async #cancelRun(tracked: Tracked): Promise<void> {
+    try {
+      if (this.#inProcess !== null) {
+        if (tracked.runtimeRunId === null) return;
+        await (await this.#inProcess.runtime()).cancelCodingTask({ runtimeRunId: tracked.runtimeRunId, operationId: `personal-cancel:${tracked.requestId}` });
+      } else {
+        if (tracked.runRef === null) return;
+        await this.#executor!.link()?.cancelRun(tracked.runRef);
+      }
+    } catch { /* The request is already revoked: every held authorization is denied and the run ends on its own. */ }
   }
 
-  /** Called by the Runtime for every execution of a run. Unknown runs stay ordinary. */
+  /** TEST ONLY. Called by the in-process Runtime for every execution of a run. Unknown runs stay ordinary. */
   async #hook(run: GeneralPersonalToolsRunRef): Promise<GeneralPersonalToolsRequest | null> {
     const tracked = this.#byClient.get(run.clientRequestId);
     if (!tracked) return null;
@@ -258,14 +449,9 @@ export class PersonalToolsService implements PersonalHttpService {
       return { ...tracked.hook, deadlineAt: tracked.deadlineAt };
     }
     if (tracked.final !== null || this.#revoked(tracked)) throw new Error("personal_tools_unavailable");
-    const store = this.#store;
-    const request = store.readRequest(tracked.userId, tracked.requestId);
+    const request = this.#store.readRequest(tracked.userId, tracked.requestId);
     tracked.deadlineAt = Date.now() + tracked.maxWallSeconds * 1000;
-    store.startReservedRuntime(tracked.claim, () => `vox-inprocess-${randomUUID().replaceAll("-", "")}`);
-    store.bindReservedRuntime(tracked.claim, tracked.connection, { runtimeRunId: run.runId, executionRunId: run.taskId });
-    const { assignment } = store.assertRuntimeConnection(tracked.claim, tracked.connection);
-    const { admissionRef } = this.#runs!.register({ userId: tracked.userId, requestId: tracked.requestId, assignment });
-    tracked.ref = admissionRef; tracked.runtimeRunId = run.runId;
+    const admissionRef = await this.#bind(tracked, { runtimeRunId: run.runId, executionRunId: run.taskId });
     const inspection = this.#inspection!;
     tracked.hook = { binding: { admissionRef }, inspection,
       policy: preparePersonalActionPolicy({ policy: generalPolicyInput(request.policy), inspection }),
@@ -282,7 +468,9 @@ export class PersonalToolsService implements PersonalHttpService {
       if (ended !== undefined) return revoked && ended !== "completed" ? "cancelled" : ended;
       if (revoked) return "cancelled";
       // Not tracked here, not ended here: a slot that was reserved/started/bound belonged to a run this process no longer has.
-      return this.#interrupted(userId, request.requestId) ? "failed" : "unknown";
+      if (this.#interrupted(userId, request.requestId)) return "failed";
+      // Executor mode: no slot at all means the request was admitted while no executor was connected and never started.
+      return this.#inProcess === null && this.#store.runtimeSlotPhase(userId, request.requestId) === null ? "unavailable" : "unknown";
     }
     if (tracked.final !== null) return tracked.final;
     if (revoked) return "cancelled";
@@ -382,8 +570,8 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#store.revokeRequest(userId, taskId);
     this.#waiters?.rejectAll(taskId, ownerRevoked);
     const tracked = this.#tracked.get(taskId);
-    if (tracked && tracked.final === null && tracked.runtimeRunId !== null && this.#execution !== null) {
-      await this.#cancelRun(await this.#execution.runtime(), tracked);
+    if (tracked && tracked.final === null && (tracked.runtimeRunId !== null || tracked.runRef !== null) && this.#execution !== null) {
+      await this.#cancelRun(tracked);
       // A parked run has no awaiting #execute to end the task: finish it here.
       if (tracked.waitingForInput && tracked.final === null) this.#finish(tracked, "cancelled");
     }

@@ -77,7 +77,7 @@ function fakePort() {
   return { port, log, state };
 }
 
-async function fixture(options: { script: Step[]; modelTokens?: string[]; accept?: () => string; env?: Record<string, string>; skipSpawn?: boolean } = { script: [] }) {
+async function fixture(options: { script: Step[]; modelTokens?: string[]; deadUrlFirst?: boolean; accept?: () => string; env?: Record<string, string>; skipSpawn?: boolean } = { script: [] }) {
   const linkDir = tmp("exe-link-"); chmodSync(linkDir, 0o750);
   const root = tmp("exe-root-"); chmodSync(root, 0o700);
   const secretFile = join(tmp("exe-sec-"), "secret"); writeFileSync(secretFile, SECRET, { mode: 0o400 });
@@ -89,7 +89,8 @@ async function fixture(options: { script: Step[]; modelTokens?: string[]; accept
   const server = await startExecutorLinkServer({
     linkDir, linkGroupGid: GID, secret: SECRET, parentPort: fp.port, endRun: (ref) => { ended.push(ref); },
     readiness: () => ({ state: "connected", capabilityReady: true, reason: null }),
-    modelToken: () => tokens[Math.min(tokenCalls++, tokens.length - 1)]!,
+    // The proxy's current origin travels with the token; `deadUrlFirst` simulates a proxy that moved.
+    modelToken: () => { const n = tokenCalls++; return { token: tokens[Math.min(n, tokens.length - 1)]!, url: options.deadUrlFirst && n === 0 ? "http://127.0.0.1:1" : llm.url }; },
     heartbeat: { intervalMs: 200, missLimit: 3 },
   });
   cleanup.push(() => server.stop());
@@ -102,12 +103,12 @@ async function fixture(options: { script: Step[]; modelTokens?: string[]; accept
   // Non-secret managed-provider metadata, exactly what an account worker root holds.
   writeSharedProvisionsRoot(root, { schemaVersion: 1, revision: 1, channels: [], providers: [{ providerId: "fixture", label: "Fixture", apiFormat: "openai", models: ["model"] }] });
   writeProvisionsStateRoot(root, { digest: "d", appliedAt: "now", errors: [], channels: {}, providers: { fixture: { digest: "d", models: ["model"] } } });
-  const args = ["agent-executor", "--data-dir", root, "--link", join(linkDir, "executor.sock"), "--secret-file", secretFile, "--llm-proxy", llm.url];
+  const args = ["agent-executor", "--data-dir", root, "--link", join(linkDir, "executor.sock"), "--secret-file", secretFile];
   const env = { PATH: process.env.PATH ?? "", HOME: root, VOXLOOM_EXECUTOR_ALLOW_SAME_UID_LINK: "1", ...(options.env ?? {}) };
   let proc: ReturnType<typeof Bun.spawn> | null = null;
   const stderr = { text: "" };
   if (!options.skipSpawn) {
-    proc = Bun.spawn(["bun", join(REPO, "src/main.ts"), ...args], { cwd: REPO, env, stdout: "pipe", stderr: "pipe" });
+    proc = Bun.spawn([process.execPath, join(REPO, "src/main.ts"), ...args], { cwd: REPO, env, stdout: "pipe", stderr: "pipe" });
     cleanup.push(() => { proc!.kill("SIGKILL"); });
     void (async () => { for await (const c of proc!.stderr as ReadableStream<Uint8Array>) stderr.text += new TextDecoder().decode(c); })();
     await until(() => server.isLive(), 60_000);
@@ -195,6 +196,15 @@ describe("agent-executor process", () => {
     }
   }, 120_000);
 
+  test("a proxy that moved is followed: connection failure refreshes token and origin together", async () => {
+    const f = await fixture({ script: [], modelTokens: ["tok-moved-0001"], deadUrlFirst: true });
+    const started = await f.server.dispatchRun({ input: f.input(), personal: null });
+    const final = await finalOf(f, started.runRef);
+    expect(final.status).toBe("completed");
+    expect(f.tokenCalls()).toBeGreaterThanOrEqual(2);
+    expect(f.llm.log.requests).toBeGreaterThanOrEqual(1);
+  }, 120_000);
+
   test("a non-personal run never reaches the personal port", async () => {
     const f = await fixture({ script: [{ tool: "personal", args: READ }] });
     const started = await f.server.dispatchRun({ input: f.input(), personal: null });
@@ -247,7 +257,7 @@ describe("agent-executor process", () => {
 
 describe("agent-executor startup refusals", () => {
   const run = async (f: Awaited<ReturnType<typeof fixture>>, env: Record<string, string> = {}) => {
-    const proc = Bun.spawn(["bun", join(REPO, "src/main.ts"), ...f.args], { cwd: REPO, env: { ...f.env, ...env }, stdout: "pipe", stderr: "pipe" });
+    const proc = Bun.spawn([process.execPath, join(REPO, "src/main.ts"), ...f.args], { cwd: REPO, env: { ...f.env, ...env }, stdout: "pipe", stderr: "pipe" });
     cleanup.push(() => { proc.kill("SIGKILL"); });
     const code = await exited(proc, 30_000);
     const err = await new Response(proc.stderr as ReadableStream).text();
@@ -290,7 +300,7 @@ describe("agent-executor startup refusals", () => {
 
   test("missing arguments are refused with a fixed code", async () => {
     const f = await fixture({ script: [], skipSpawn: true });
-    f.args.splice(f.args.indexOf("--llm-proxy"), 2);
+    f.args.splice(f.args.indexOf("--link"), 2);
     const r = await run(f);
     expect(r.code).toBe(78);
     expect(r.err).toContain("executor_args_invalid");

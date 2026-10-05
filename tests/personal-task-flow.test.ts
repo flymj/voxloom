@@ -90,14 +90,14 @@ async function fixture(options: { scripts: Record<string, Step[]>; connect?: Arr
     execution: {
       paths,
       // Observation only: the input is forwarded untouched.
-      runtime: async () => ({
+      inProcessForTests: { runtime: async () => ({
         run: async (...a: Parameters<RuntimeHost["run"]>) => {
           runInputs.push({ requestedCapabilities: a[0].requestedCapabilities, correlationId: a[0].correlationId, sessionScopeId: a[0].sessionScopeId, message: a[0].message });
           const result = await host!.run(...a); runResults.push(result.runtimeRunId); return result;
         },
         runStatus: (id: string) => host!.runStatus(id),
         cancelCodingTask: (...a: Parameters<RuntimeHost["cancelCodingTask"]>) => host!.cancelCodingTask(...a),
-      }) as never,
+      }) as never },
       ...(options.driver === "default" ? {} : { driver: fake }),
       loadAgent: (_paths, ref) => registry.getAgent(ref.agentId),
     },

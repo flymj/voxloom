@@ -65,7 +65,7 @@ async function fixture(options: { call?: { actionId: string; arguments: Record<s
   const service = new PersonalToolsService({
     platformRoot: root, isUserEnabled: () => true,
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["a1.workitem.get", "dws.todo.self.create"] }),
-    execution: { paths, runtime: async () => options.noRuntimeCancel ? { run: (...a: Parameters<RuntimeHost["run"]>) => host!.run(...a), runStatus: (id: string) => host!.runStatus(id), cancelCodingTask: async () => {} } : host!, driver, loadAgent: (_paths, ref) => registry.getAgent(ref.agentId) },
+    execution: { paths, inProcessForTests: { runtime: async () => options.noRuntimeCancel ? { run: (...a: Parameters<RuntimeHost["run"]>) => host!.run(...a), runStatus: (id: string) => host!.runStatus(id), cancelCodingTask: async () => {} } : host! }, driver, loadAgent: (_paths, ref) => registry.getAgent(ref.agentId) },
   });
   cleanups.push(() => service.close());
   const hostOptions = service.hostOptions()!;
@@ -290,7 +290,7 @@ test("after a restart the interrupted task is terminal, its approval is gone and
   const restarted = new PersonalToolsService({
     platformRoot: f.root, isUserEnabled: () => true,
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["a1.workitem.get", "dws.todo.self.create"] }),
-    execution: { paths: f.paths, runtime: async () => f.host, driver: f.driver, loadAgent: (_p, ref) => f.registry.getAgent(ref.agentId) },
+    execution: { paths: f.paths, inProcessForTests: { runtime: async () => f.host }, driver: f.driver, loadAgent: (_p, ref) => f.registry.getAgent(ref.agentId) },
   });
   cleanups.push(() => restarted.close());
   const calls = f.requests.length;
@@ -328,7 +328,7 @@ test("a Runtime wait the flow cannot answer ends the task as failed instead of l
   const service = new PersonalToolsService({
     platformRoot: f.root, isUserEnabled: () => true,
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["a1.workitem.get"] }),
-    execution: { paths: f.paths, runtime: async () => stub, driver: f.driver, loadAgent: (_p, ref) => f.registry.getAgent(ref.agentId) },
+    execution: { paths: f.paths, inProcessForTests: { runtime: async () => stub }, driver: f.driver, loadAgent: (_p, ref) => f.registry.getAgent(ref.agentId) },
   });
   cleanups.push(() => service.close());
   const created = await service.createTask(A, f.input());
