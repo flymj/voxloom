@@ -35,3 +35,6 @@ independent review. Local commits on `main` of each repo; not pushed yet.
   and tasks completed before a restart read `unknown`.
 - The task question is masked heuristically; inject the known-secrets redactor into the service.
 - Private result continuation, group continuation, recurring reads, two-real-user acceptance, release.
+- **Participant Console does not pass original design acceptance** (user run, 2026-10-06): normal users land on the
+  Agent configuration list with admin-like navigation instead of the 09 participant “use and tasks” experience.
+  Restoration plan: `../../plans/2026-10-06-participant-console-restoration.md`.
