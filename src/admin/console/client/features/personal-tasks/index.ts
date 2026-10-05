@@ -3,7 +3,8 @@ import { button, el, note, status } from "../../ui/dom.ts";
 import { ApiError } from "../../core/errors.ts";
 import { scrub, uuid } from "../personal-account/metadata.ts";
 import { agentKey, homeAgents } from "../home/model.ts";
-import { TASK_LIST_MAX, taskCounts, taskList, taskView, type TaskCounts, type TaskView } from "./model.ts";
+import { TASK_LIST_MAX, taskCounts, taskList, taskRehearsalMode, taskView, type TaskCounts, type TaskView } from "./model.ts";
+import { rehearsalBanner } from "./rehearsal.ts";
 import { taskDetail, type DetailTab, type TaskActions } from "./detail.ts";
 import { attentionNotice, listEmpty, matchesQuery, taskRow, taskToolbar, type TaskFilter } from "./view.ts";
 
@@ -14,7 +15,7 @@ const memory: { owner: string | undefined; filter: TaskFilter; query: string; li
 const settle = <T>(promise: Promise<T>) => promise.then(value => ({ ok: true as const, value }), (error: unknown) => ({ ok: false as const, error }));
 
 export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string): FeaturePage {
-  const node = el("section", "page personal-tasks-page participant-tasks"), header = el("header", "page-head"), heading = el("div"), content = el("div", "personal-tasks-content"), message = status();
+  const node = el("section", "page personal-tasks-page participant-tasks"), header = el("header", "page-head"), heading = el("div"), content = el("div", "personal-tasks-content"), message = status(), mode = el("div", "rehearsal-slot");
   node.dataset.design = "v2";
   const owner = ctx.session.user?.userId, operator = ctx.session.operator;
   if (memory.owner !== owner) { memory.owner = owner; memory.filter = "all"; memory.query = ""; memory.limit = pageSize; }
@@ -28,7 +29,7 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string): F
   const start = button("开始新任务", () => { if (current() && !loading) ctx.navigate("#home"); }, "button primary");
   heading.append(el("h1", "", "我的任务"), note("网页、Aerie 和钉钉发起的工作，统一归到本人。"));
   const tools = el("div", "buttons"); tools.append(retry, start); header.append(heading, tools);
-  node.append(header, message, content);
+  node.append(header, mode, message, content);
   if (operator) { retry.remove(); start.remove(); message.textContent = "平台模式不能读取个人任务，请使用个人账号登录。"; }
   function lock(value: boolean) { for (const control of content.querySelectorAll<HTMLButtonElement | HTMLTextAreaElement>("button, textarea")) control.disabled = value; }
   /** The task the right-hand detail shows: the routed one, else the chosen / first visible row. */
@@ -129,6 +130,7 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string): F
       if (failure === null && taskId === undefined && listFailed) failure = many.ok ? new Error("Invalid task") : many.error;
       if (failure !== null) throw failure;
       counts = null; if (summary.ok) try { counts = taskCounts(summary.value); } catch { counts = null; }
+      scrub(mode); mode.replaceChildren(); if (summary.ok) try { if (taskRehearsalMode(summary.value)) mode.append(rehearsalBanner()); } catch { /* The mode is decoration here; tasks carry their own mark. */ }
       if (directory?.ok) try { names = new Map(homeAgents(directory.value).map(item => [item.key, item.name])); namesLoaded = true; } catch { /* Names are decoration; ids stay hidden. */ }
       render(); retry.hidden = !listFailed;
       message.textContent = notice || (listFailed ? "任务列表暂时无法读取，请重新读取。" : "");

@@ -1,9 +1,10 @@
 import type { FeatureContext, FeaturePage } from "../types.ts";
 import { button, el, icon, note, status } from "../../ui/dom.ts";
+import { rehearsalBanner } from "../personal-tasks/rehearsal.ts";
 import { boolean, dateText, identity, integer, nullableInteger, oneOf, providers, record, scrub, text, uuid, type Identity, type Provider } from "./metadata.ts";
 
 interface Runtime { runMode: "unsandboxed" | "sandboxed"; ready: boolean; reason: string | null }
-interface Account { provider: Provider; generation: number; state: "not_connected" | "connected" | "expired" | "revoking" | "unsupported"; identity: Identity | null; checkedAt: number | null; capabilities: { id: "a1" | "acode" | "dws"; ready: boolean }[]; runtime: Runtime | null }
+interface Account { rehearsal: boolean; provider: Provider; generation: number; state: "not_connected" | "connected" | "expired" | "revoking" | "unsupported"; identity: Identity | null; checkedAt: number | null; capabilities: { id: "a1" | "acode" | "dws"; ready: boolean }[]; runtime: Runtime | null }
 function runtimeOf(value: unknown): Runtime | null {
   if (value === undefined) return null;
   const row = record(value), reason = row.reason === null ? null : text(row.reason, 64);
@@ -19,7 +20,8 @@ function accounts(value: unknown): Account[] {
     if (!Array.isArray(row.capabilities) || row.capabilities.length !== allowed.length) throw new Error("Invalid accounts");
     const capabilities = row.capabilities.map(item => { const cap = record(item); if (cap.reason !== null) text(cap.reason, 512); return { id: oneOf(cap.id, allowed), ready: boolean(cap.ready) }; });
     if (new Set(capabilities.map(cap => cap.id)).size !== allowed.length) throw new Error("Invalid accounts");
-    return { provider, generation: integer(row.generation), state: oneOf(row.state, ["not_connected", "connected", "expired", "revoking", "unsupported"] as const), identity: identity(row.identity), checkedAt: nullableInteger(row.checkedAt), capabilities, runtime: provider === "dws" ? runtimeOf(row.runtime) : null };
+    if (row.rehearsal !== undefined && row.rehearsal !== true) throw new Error("Invalid accounts");
+    return { rehearsal: row.rehearsal === true, provider, generation: integer(row.generation), state: oneOf(row.state, ["not_connected", "connected", "expired", "revoking", "unsupported"] as const), identity: identity(row.identity), checkedAt: nullableInteger(row.checkedAt), capabilities, runtime: provider === "dws" ? runtimeOf(row.runtime) : null };
   });
 }
 
@@ -72,7 +74,7 @@ const clock = (seconds: number) => String(Math.floor(seconds / 60)).padStart(2, 
 
 export interface WorkingAccountsOptions { pollMs?: number; now?: () => number }
 export function createWorkingAccounts(ctx: FeatureContext, available = () => true, options: WorkingAccountsOptions = {}): FeaturePage {
-  const node = el("section", "account-section"), header = el("div", "section-head"), content = el("div", "account-rows"), message = status();
+  const node = el("section", "account-section"), header = el("div", "section-head"), content = el("div", "account-rows"), message = status(), mode = el("div", "rehearsal-slot");
   node.id = "personal-working-accounts";
   const pollMs = options.pollMs ?? 2000, now = options.now ?? Date.now;
   const owner = ctx.session.user?.userId, operator = ctx.session.operator;
@@ -85,7 +87,7 @@ export function createWorkingAccounts(ctx: FeatureContext, available = () => tru
   header.append(el("h2", "", "工作账号"), el("span", "", "用到哪项，再连接哪项"));
   const retry = button("重新读取工作账号", () => { if (current() && available()) void refresh(); }, "text-btn"); header.append(retry);
   const shield = el("div", "account-note"); shield.append(icon("shield"), el("span", "", "连接账号不会自动允许发送、修改或发布。任务涉及对外操作时，会展示具体内容，等待你单独确认。"));
-  node.append(header, message, content, note("a1 + acode：账号连接暂未开放，开放后在此一键连接。", "hint account-unavailable"), shield);
+  node.append(header, mode, message, content, note("a1 + acode：账号连接暂未开放，开放后在此一键连接。", "hint account-unavailable"), shield);
   if (operator) { retry.remove(); message.textContent = "平台模式不能读取个人工作账号，请使用个人账号登录。"; }
 
   // ---- commands (DWS only) ----------------------------------------------------------------
@@ -189,6 +191,9 @@ export function createWorkingAccounts(ctx: FeatureContext, available = () => tru
   }
   function render() {
     scrub(content); countdown = null;
+    // Rehearsal mode (演练模式): the server needs no DWS connection and reads no credentials, so no connect control is offered.
+    const rehearsing = rows.some(item => item.rehearsal);
+    scrub(mode); mode.replaceChildren(); if (rehearsing) mode.append(rehearsalBanner("这里不需要连接账号。"));
     for (const provider of providers) {
       const data = rows.find(item => item.provider === provider), row = el("div", "account-row"), mark = el("span", provider === "a1" ? "account-icon code" : "account-icon"); mark.append(icon(provider === "a1" ? "tool" : "book"));
       const copy = el("div", "account-copy"), state = el("div", "account-state"), actions = el("div", "account-action");
@@ -198,6 +203,11 @@ export function createWorkingAccounts(ctx: FeatureContext, available = () => tru
       else state.append(el("small", "", "需要时再授权"));
       if (data) { state.append(el("small", "", "授权版本：" + data.generation + (data.checkedAt === null ? " · 尚未检查" : " · 检查于 " + dateText(data.checkedAt)))); for (const cap of data.capabilities) state.append(el("small", "", cap.id + "：" + (cap.ready ? "可用" : "不可用"))); }
       const runtime = provider === "dws" ? data?.runtime ?? null : null;
+      if (rehearsing) {
+        if (provider === "dws") state.append(el("small", "rehearsal-note", "演练模式下无需连接 DWS，也不会读取任何登录凭据。"));
+        row.append(mark, copy, state, actions); content.append(row);
+        continue;
+      }
       if (runtime) {
         state.append(el("small", "", "运行方式：" + runModes[runtime.runMode]));
         if (!runtime.ready) state.append(el("small", "account-warn", "未就绪：" + ((runtime.reason && notReady[runtime.reason]) || "管理员尚未完成配置")));

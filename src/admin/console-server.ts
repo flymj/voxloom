@@ -51,6 +51,7 @@ import { PersonalControlError } from "../accounts/personal-tools/control-validat
 import { createDwsProviderRuntime } from "../accounts/personal-tools/provider-runtime.ts";
 import type { PersonalTaskPolicy } from "../accounts/personal-tools/model.ts";
 import { defaultPersonalTaskPolicy } from "../accounts/personal-tools/runtime-catalog.ts";
+import { resolvePersonalRehearsal } from "../accounts/personal-tools/rehearsal-driver.ts";
 import { TenantAgentDirectory } from "../chat/directory.ts";
 import type { AgentRef } from "../chat/model.ts";
 import { applyTenantProvisions } from "../accounts/provision-applier.ts";
@@ -359,6 +360,11 @@ export async function startAdminConsole(options: {
   accountWorkers?: AccountWorkerPool;
   /** Explicit trusted host policy; Agent publication/access alone never grants personal actions. */
   personalTaskPolicy?: (userId: string, agent: AgentRef) => PersonalTaskPolicy | null;
+  /**
+   * Rehearsal mode (演练模式) for personal tasks, read once at startup. When absent, `VOXLOOM_PERSONAL_REHEARSAL=1` in the
+   * environment turns it on; any other non-empty value is refused with a fixed warning and ignored.
+   */
+  personalRehearsal?: boolean;
   // Test seam: replaces the lazy in-process Runtime used for the
   // runtime.config.* model configuration face.
   runtimeConfig?: RuntimeConfigDispatch;
@@ -541,7 +547,11 @@ export async function startAdminConsole(options: {
     if (!accountContext.worker) {
       const directory = agentDirectory = new TenantAgentDirectory(options.paths, registry.accounts());
       const personalRoot = realpathSync(options.paths.root);
+      const rehearsal = resolvePersonalRehearsal(process.env, options.personalRehearsal);
+      if (rehearsal.warning !== null) console.warn(`VoxLoom ${rehearsal.warning}`);
+      if (rehearsal.enabled) console.warn("VoxLoom 个人任务演练模式已开启：不连接 DWS，不执行任何真实个人操作。");
       personalService = new PersonalToolsService({
+        rehearsal: rehearsal.enabled,
         // Resolve only the trusted root already opened by this host; private service/store inputs stay strict.
         platformRoot: personalRoot,
         // DWS accounts: the runtime shares the service's own store. An unconfigured/mismatched binary only shows as "not ready".

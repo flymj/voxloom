@@ -3,7 +3,8 @@ import { button, el, field, note, status } from "../../ui/dom.ts";
 import { newCommandId } from "../../core/command-id.ts";
 import { servicePortrait } from "../agents/service-profile.ts";
 import { scrub, uuid } from "../personal-account/metadata.ts";
-import { taskList, type TaskView } from "../personal-tasks/model.ts";
+import { taskList, taskRehearsalMode, type TaskView } from "../personal-tasks/model.ts";
+import { rehearsalBadge, rehearsalBanner } from "../personal-tasks/rehearsal.ts";
 import { relativeTime } from "../personal-tasks/badge.ts";
 import { taskBadgeNode } from "../personal-tasks/badge-view.ts";
 import { taskLink } from "../personal-tasks/view.ts";
@@ -18,7 +19,7 @@ const failure = (error: unknown): { status: number; code: string } => {
 const storageKey = (userId: string) => "voxloom.console.home-agent:" + userId;
 
 export function createHomePage(ctx: FeatureContext): FeaturePage {
-  const node = el("section", "page participant-home"), message = status();
+  const node = el("section", "page participant-home"), message = status(), mode = el("div", "rehearsal-slot");
   node.setAttribute("data-slot", "home"); node.dataset.design = "v2";
   const owner = ctx.session.user?.userId, operator = ctx.session.operator;
   let disposed = false, submitting = false, agents: HomeAgent[] = [], agentsState: "loading" | "ready" | "failed" = "loading", selected: string | null = null;
@@ -32,7 +33,7 @@ export function createHomePage(ctx: FeatureContext): FeaturePage {
   heading.append(el("h1", "", "选一个助手，直接开始"), note("进度和结果会保存在「我的任务」。")); head.append(heading);
   const picker = el("section", "home-picker"), compose = el("section", "home-compose"), recent = el("section", "home-recent");
   const grid = el("div", "home-grid"); grid.append(picker, compose);
-  node.append(head, message, grid, recent);
+  node.append(head, mode, message, grid, recent);
 
   const textarea = el("textarea"); textarea.id = "home-input"; textarea.name = "home-input"; textarea.rows = 5;
   textarea.setAttribute("placeholder", "告诉它要做什么，或者补充这次工作的背景…");
@@ -118,7 +119,8 @@ export function createHomePage(ctx: FeatureContext): FeaturePage {
     for (const item of tasks) {
       const row = taskLink("#tasks/" + item.id, () => { if (current()) ctx.navigate("#tasks/" + item.id); }); row.className = "recent-row";
       const name = names.get(agentKey(item.agent));
-      row.append(el("span", "recent-title", item.title || "（未命名任务）"), el("span", "recent-agent", name ?? ""), taskBadgeNode(item), el("span", "recent-time", relativeTime(item.createdAt)));
+      const title = el("span", "recent-title", item.title || "（未命名任务）"); if (item.rehearsal) title.append(rehearsalBadge());
+      row.append(title, el("span", "recent-agent", name ?? ""), taskBadgeNode(item), el("span", "recent-time", relativeTime(item.createdAt)));
       list.append(row);
     }
     recent.append(list);
@@ -140,10 +142,17 @@ export function createHomePage(ctx: FeatureContext): FeaturePage {
       tasks = value; tasksFailed = false;
     } catch { if (current() && ticket === epoch) { tasks = null; tasksFailed = true; } }
   }
+  /** Rehearsal mode comes from the task summary. Unreadable or malformed reads as off; the banner is never guessed. */
+  async function loadMode(ticket: number) {
+    let on = false;
+    try { on = taskRehearsalMode(await ctx.request(tasksPath + "/summary")); } catch { on = false; }
+    if (!current() || ticket !== epoch) return;
+    scrub(mode); mode.replaceChildren(); if (on) mode.append(rehearsalBanner());
+  }
   async function refresh() {
     if (!current() || operator || !owner) return;
     const ticket = ++epoch;
-    await Promise.all([loadAgents(ticket), loadTasks(ticket)]);
+    await Promise.all([loadAgents(ticket), loadTasks(ticket), loadMode(ticket)]);
     if (!current() || ticket !== epoch) return;
     renderPicker(); renderRecent(); sync();
   }

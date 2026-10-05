@@ -2,6 +2,7 @@ import { button, el, icon, input } from "../../ui/dom.ts";
 import type { TaskCounts, TaskView } from "./model.ts";
 import { relativeTime } from "./badge.ts";
 import { taskBadgeNode } from "./badge-view.ts";
+import { rehearsalBadge } from "./rehearsal.ts";
 
 export type TaskFilter = "all" | "attention" | "running" | "done";
 export const filterLabels: ReadonlyArray<readonly [TaskFilter, string]> = [["all", "全部"], ["attention", "待我处理"], ["running", "进行中"], ["done", "已完成"]];
@@ -56,5 +57,5 @@ export function taskRow(task: TaskView, agentName: string | undefined, selected:
   row.className = selected ? "task-row active" : "task-row";
   if (selected) row.setAttribute("aria-current", "true");
   copy.append(el("strong", "", task.title || "（未命名任务）"), el("p", "", agentName ? sources[task.source] + " · " + agentName : sources[task.source]));
-  title.append(copy); row.append(title, taskBadgeNode(task), el("span", "time", relativeTime(task.createdAt))); return row;
+  title.append(copy); if (task.rehearsal) title.append(rehearsalBadge()); row.append(title, taskBadgeNode(task), el("span", "time", relativeTime(task.createdAt))); return row;
 }

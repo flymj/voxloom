@@ -2,7 +2,7 @@ import { identity, integer, nullableInteger, oneOf, providers, record, text, uui
 import { taskStates } from "./badge.ts";
 export { taskStates };
 const actionIds = ["a1.workitem.get", "a1.ci.run.get", "acode.project.get", "dws.doc.search", "dws.doc.fetch", "dws.todo.self.create"] as const;
-export interface TaskOperation { operationId: string; actionId: typeof actionIds[number]; outcome: "completed" | "failed" | "unknown" | "cancelled"; result: unknown; truncated: boolean; completedAt: number }
+export interface TaskOperation { operationId: string; actionId: typeof actionIds[number]; outcome: "completed" | "failed" | "unknown" | "cancelled"; result: unknown; truncated: boolean; completedAt: number; /** Answered by the rehearsal driver: synthetic result, nothing real executed. */ rehearsal: boolean }
 export const OPERATIONS_MAX = 20;
 const RESULT_JSON_MAX = 70_000;
 export interface TaskView {
@@ -18,6 +18,8 @@ export interface TaskView {
   attention: "reply" | "confirm" | "account" | null;
   /** Short display title derived from the request. */
   title: string;
+  /** A rehearsal task (演练): durable on the server, so still true after the mode is turned off. Absent reads as false. */
+  rehearsal: boolean;
   /** Owner-only summaries of the personal operations this task ran (detail reads only; absent in lists and older servers). */
   operations: TaskOperation[];
   approvals: { approvalId: string; revision: number; actionId: string; provider: Provider; target: string; effect: string; state: "pending" | "approved" | "consumed" | "rejected"; expiresAt: number }[];
@@ -27,6 +29,8 @@ function list(value: unknown, maximum: number): unknown[] { if (!Array.isArray(v
 function prose(value: unknown, maximum = 6000): string { if (typeof value !== "string" || !value.trim() || value.length > maximum || !value.isWellFormed() || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(value)) throw new Error("Invalid task"); return value; }
 function digest(value: unknown): void { if (!/^[0-9a-f]{64}$/.test(text(value, 64))) throw new Error("Invalid task"); }
 function unique(values: string[]): void { if (new Set(values).size !== values.length) throw new Error("Invalid task"); }
+/** Absent reads as false; anything but the literal `true` is a malformed answer. */
+function rehearsalFlag(value: unknown): boolean { if (value === undefined) return false; if (value === true) return true; throw new Error("Invalid task"); }
 /** Validate the parent DTO, retaining only owner-visible request metadata. */
 export function taskView(value: unknown, owner: string, expectedId?: string): TaskView {
   const dto = record(value), request = record(dto.request), id = uuid(request.requestId), userId = uuid(request.userId);
@@ -40,7 +44,7 @@ export function taskView(value: unknown, owner: string, expectedId?: string): Ta
   const pins = list(request.accountPins, 2).map(item => { const pin = record(item); return { provider: oneOf(pin.provider, providers), generation: nullableInteger(pin.generation, 1), identity: identity(pin.identity) }; }); unique(pins.map(pin => pin.provider));
   const approvals = list(dto.approvals, 100).map(item => {
     const row = record(item); uuid(row.operationId); if (uuid(row.requestId) !== id) throw new Error("Invalid task"); digest(row.digest);
-    integer(row.bindingGeneration, 1); oneOf(row.approvalClass, ["admission", "caller_exact"]); integer(row.operationRevision, 1); integer(row.createdAt);
+    nullableInteger(row.bindingGeneration, 1); oneOf(row.approvalClass, ["admission", "caller_exact"]); integer(row.operationRevision, 1); integer(row.createdAt);
     return { approvalId: uuid(row.approvalId), revision: integer(row.revision, 1), actionId: oneOf(row.actionId, actionIds), provider: oneOf(row.provider, providers), target: text(row.targetSummary, 1024), effect: text(row.effectSummary, 1024), state: oneOf(row.state, ["pending", "approved", "consumed", "rejected"] as const), expiresAt: integer(row.expiresAt) };
   }); unique(approvals.map(row => row.approvalId));
   const operations = dto.operations === undefined || dto.operations === null ? [] : list(dto.operations, OPERATIONS_MAX).map(item => {
@@ -48,7 +52,7 @@ export function taskView(value: unknown, owner: string, expectedId?: string): Ta
     const result = row.result === undefined ? null : row.result;
     if (result !== null && (outcome !== "completed" || JSON.stringify(result).length > RESULT_JSON_MAX)) throw new Error("Invalid task");
     if (typeof row.truncated !== "boolean") throw new Error("Invalid task");
-    return { operationId: uuid(row.operationId), actionId: oneOf(row.actionId, actionIds), outcome, result, truncated: row.truncated, completedAt: integer(row.completedAt) };
+    return { operationId: uuid(row.operationId), actionId: oneOf(row.actionId, actionIds), outcome, result, truncated: row.truncated, completedAt: integer(row.completedAt), rehearsal: rehearsalFlag(row.rehearsal) };
   }); unique(operations.map(row => row.operationId));
   const input = dto.input;
   if (typeof input !== "string" || !input.trim() || input.length > 65536 || !input.isWellFormed() || new TextEncoder().encode(input).length > 65536 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(input)) throw new Error("Invalid task");
@@ -60,11 +64,13 @@ export function taskView(value: unknown, owner: string, expectedId?: string): Ta
   const rawResult = dto.result === null || dto.result === undefined ? null : record(dto.result);
   const result = rawResult === null ? null : { text: prose(rawResult.text, 20_000), completedAt: integer(rawResult.completedAt) };
   if (result !== null && state !== "completed") throw new Error("Invalid task");
-  return { id, owner: userId, question, result, attention, operations, title: dto.title === undefined ? (input.split(/\r?\n/).find(line => line.trim()) ?? "").trim().slice(0, 80) : text(dto.title, 160), input, source: sourceProvider, agent: agentRef, state, createdAt: integer(request.createdAt), revision: integer(request.revision, 1), revokedAt: nullableInteger(request.revokedAt), pins, approvals };
+  return { id, owner: userId, question, result, attention, operations, rehearsal: rehearsalFlag(dto.rehearsal), title: dto.title === undefined ? (input.split(/\r?\n/).find(line => line.trim()) ?? "").trim().slice(0, 80) : text(dto.title, 160), input, source: sourceProvider, agent: agentRef, state, createdAt: integer(request.createdAt), revision: integer(request.revision, 1), revokedAt: nullableInteger(request.revokedAt), pins, approvals };
 }
 export const TASK_LIST_MAX = 100;
 export function taskList(value: unknown, owner: string): TaskView[] { const tasks = list(value, TASK_LIST_MAX).map(item => taskView(item, owner)); unique(tasks.map(item => item.id)); return tasks; }
 
+/** Whether GET /personal-tasks/summary says the server runs in rehearsal mode. Absent is off; a malformed value is an error. */
+export function taskRehearsalMode(value: unknown): boolean { return rehearsalFlag(record(value).rehearsal); }
 export interface TaskCounts { all: number; attention: number; running: number; done: number }
 /** Strict read of GET /personal-tasks/summary. A malformed answer is an error, never a guess. */
 export function taskCounts(value: unknown): TaskCounts {

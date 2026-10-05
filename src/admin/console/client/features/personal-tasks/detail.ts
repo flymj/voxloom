@@ -3,6 +3,7 @@ import { dateText } from "../personal-account/metadata.ts";
 import { relativeTime } from "./badge.ts";
 import { taskBadgeNode } from "./badge-view.ts";
 import type { TaskOperation, TaskView } from "./model.ts";
+import { rehearsalBadge, REHEARSAL_DATA_NOTICE, REHEARSAL_WRITE_NOTICE } from "./rehearsal.ts";
 import { sources } from "./view.ts";
 
 /** Owner commands. Absent (or a revoked / unavailable task): the detail is read-only. */
@@ -50,6 +51,7 @@ function stateCard(task: TaskView, live: boolean, actions: TaskActions): HTMLEle
     case "waiting_for_approval": {
       const card = el("section", "action-needed");
       card.append(el("h3", "", "待你确认一项操作"), el("p", "", "有具体操作等待你确认。授权账号不等于批准这次操作，批准前不会执行。"));
+      if (task.rehearsal) card.append(note("演练：批准后也不会执行任何真实操作，只会返回“未执行”回执。", "hint rehearsal-note"));
       const pending = task.approvals.filter(item => item.state === "pending");
       if (!pending.length) card.append(note("暂时没有待确认的具体操作，请稍后重新读取。"));
       for (const approval of pending) {
@@ -141,7 +143,9 @@ function operationSummary(operation: TaskOperation): HTMLElement {
   if (operation.outcome === "failed") item.append(note("这项操作未完成，也没有产生结果。"));
   if (operation.outcome !== "completed") return item;
   if (operation.actionId === "dws.todo.self.create") {
-    item.append(el("p", "operation-created", "已创建"));
+    // A rehearsal write executed nothing: never say it was created.
+    if (operation.rehearsal) item.append(el("p", "operation-created rehearsal-note", REHEARSAL_WRITE_NOTICE));
+    else item.append(el("p", "operation-created", "已创建"));
     if (operation.result !== null) item.append(jsonDetails("查看回执", operation.result));
   } else if (operation.result === null) {
     item.append(note("结果过大或不可显示。"));
@@ -157,6 +161,7 @@ function operationSummary(operation: TaskOperation): HTMLElement {
       item.append(list);
     } else item.append(jsonDetails("查看结果", operation.result));
   }
+  if (operation.rehearsal && operation.actionId !== "dws.todo.self.create") item.append(note(REHEARSAL_DATA_NOTICE, "hint rehearsal-note"));
   if (operation.truncated) item.append(note("结果已截断，仅显示部分内容。"));
   return item;
 }
@@ -227,7 +232,9 @@ export interface DetailOptions { caller: string; agentName: string | undefined; 
 /** The right-hand detail: head, meta, tabs. Both tab bodies are built once, so a reply draft survives a tab switch. */
 export function taskDetail(task: TaskView, options: DetailOptions): HTMLElement[] {
   const live = options.interactive && task.revokedAt === null && task.state !== "unavailable";
-  const top = el("div", "detail-top"); top.append(taskBadgeNode(task), el("span", "detail-id", "TASK " + task.id.slice(0, 8)));
+  const top = el("div", "detail-top"); top.append(taskBadgeNode(task));
+  if (task.rehearsal) top.append(rehearsalBadge());
+  top.append(el("span", "detail-id", "TASK " + task.id.slice(0, 8)));
   const meta = rows("detail-meta", [["发起位置", sources[task.source]], ["服务 Agent", options.agentName ?? "助手"], ["结果范围", "仅本人可见"]]);
   const panels: Record<DetailTab, HTMLElement[]> = { result: resultNodes(task, live, options.actions), process: processNodes(task, options.caller, options.agentName) };
   const body = el("div", "task-body"), tabs = el("div", "detail-tabs");
@@ -251,5 +258,6 @@ export function taskDetail(task: TaskView, options: DetailOptions): HTMLElement[
     buttons.set(key, item); tabs.append(item);
   }
   show(options.tab);
-  return [top, el("h2", "", task.title || "（未命名任务）"), meta, tabs, body];
+  const marked = task.rehearsal ? [note("演练任务：使用示例数据，不会连接 DWS，也不会执行任何真实操作。", "hint rehearsal-note")] : [];
+  return [top, el("h2", "", task.title || "（未命名任务）"), ...marked, meta, tabs, body];
 }

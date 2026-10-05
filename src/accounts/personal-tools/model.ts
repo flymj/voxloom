@@ -37,6 +37,8 @@ export interface PersonalAccountView {
   checkedAt: number | null;
   capabilities: PersonalCapability[];
   runtime?: PersonalProviderRuntimeView | undefined;
+  /** Present (true) only while the service runs in rehearsal mode (演练模式); absent otherwise. */
+  rehearsal?: true | undefined;
 }
 
 /** Host-local opaque capabilities. Serialization/copying never transfers authority. Not public DTOs. */
@@ -79,6 +81,8 @@ export interface PersonalAuthSessionRecord {
 /** Trusted host configuration only. This callback is defense in depth, not a cross-DB transaction. */
 export interface PersonalControlStoreOptions {
   isUserEnabled(userId: string): boolean;
+  /** Opens the store in rehearsal mode (演练模式); see PersonalControlStore. Absent means a normal store. */
+  rehearsal?: true;
 }
 export interface PersonalCandidate {
   generation: number;
@@ -94,6 +98,15 @@ export interface PersonalRequestSource {
   connectionScope: string;
   conversationId: string;
   messageId: string;
+}
+/**
+ * Rehearsal marker. A rehearsal task is admitted with this `connectionScope` prefix and the `web` provider. The source
+ * is part of the immutable admission (and of the source dedupe key), so the mark is durable, cannot change after the
+ * flag is turned off, and a replay of the same idempotency key in the other mode is a CONFLICT.
+ */
+export const REHEARSAL_SCOPE_PREFIX = "rehearsal:";
+export function isRehearsalSource(source: { provider: string; connectionScope: string }): boolean {
+  return source.provider === "web" && source.connectionScope.startsWith(REHEARSAL_SCOPE_PREFIX);
 }
 export interface PersonalRequestAgent {
   ownerAccountId: string;
@@ -181,7 +194,8 @@ export interface PersonalAuthoritativeOperation extends PersonalOperationView {
 }
 /** Caller-private review text, derived only from the frozen catalog-prepared operation. */
 export interface PersonalApprovalView extends Omit<PersonalOperationView, "revision" | "releasedAt" | "bindingGeneration"> {
-  bindingGeneration: number;
+  /** Null only for a rehearsal task, which never pins a real account generation. */
+  bindingGeneration: number | null;
   approvalId: string;
   operationRevision: number;
   /** Approval CAS revision, independent of unrelated task/provider pin revisions. */

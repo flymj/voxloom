@@ -24,6 +24,7 @@ import { createPersonalCredentialDirs } from "../accounts/personal-tools/credent
 import { verifyDwsBinary } from "../accounts/personal-tools/dws-binary.ts";
 import { getPersonalIsolationCapabilities } from "../accounts/personal-tools/isolation.ts";
 import { resolveProviderRunMode } from "../accounts/personal-tools/provider-runner.ts";
+import { REHEARSAL_ENV, resolvePersonalRehearsal } from "../accounts/personal-tools/rehearsal-driver.ts";
 import { resolveExecutorConfig, type ResolvedExecutorConfig } from "../admin/console-server.ts";
 import {
   BOUNDARY_REPORT_FILE, DEFAULT_AGENT_USER, DEFAULT_EXECUTOR_CODE_DIR, DEFAULT_MAX_REPORT_AGE_MS, boundaryReportSchema,
@@ -33,7 +34,15 @@ import { buildExecutorModelConfig } from "../executor/link-server.ts";
 
 export type TrialStatus = "ok" | "fail" | "warn" | "skip";
 export interface TrialItem { id: string; title: string; status: TrialStatus; detail: string; fix: string }
-export interface TrialReport { items: TrialItem[]; ready: boolean }
+export interface TrialReport {
+  items: TrialItem[];
+  /** A REAL single-user trial can start (no failing item before any rehearsal relaxation). */
+  ready: boolean;
+  /** `VOXLOOM_PERSONAL_REHEARSAL=1` is set in the checked environment. */
+  rehearsal: boolean;
+  /** A rehearsal could run with this installation: only the executor and the shared model are required for it. */
+  rehearsalReady: boolean;
+}
 
 export interface TrialRunResult { status: number | null; stdout: string; timedOut: boolean; missing?: boolean }
 export interface TrialRunOptions { env: Record<string, string>; timeoutMs: number; cwd?: string }
@@ -404,23 +413,58 @@ function checkAccount(root: string, deps: TrialDeps): TrialItem {
   }
 }
 
+/** What blocks a personal task, read from the (real, un-relaxed) item statuses. */
+function gateBlockers(items: TrialItem[]) {
+  const status = (id: string) => items.find((i) => i.id === id)?.status;
+  const failed = (...ids: string[]) => ids.some((id) => status(id) === "fail");
+  return {
+    executor: failed("executor_console_config", "executor_session"),
+    boundary: failed("boundary_report"),
+    dws: failed("dws_binary", "dws_version", "dws_run_mode"),
+    model: failed("model_provisions"),
+  };
+}
+const REASON_TEXT = {
+  executor: "执行服务不可用（未配置或没有可用的链接）", boundary: "隔离边界报告无效，未通过边界验证",
+  dws: "DWS 未就绪", model: "没有可用的共享模型",
+} as const;
+const GATE_FIX = "先按上面标记的项目逐项修复，再重新运行 voxloom trial check。";
+
 function checkGate(items: TrialItem[]): TrialItem {
   const title = "个人任务闸门";
   const status = (id: string) => items.find((i) => i.id === id)?.status;
-  const failed = (...ids: string[]) => ids.some((id) => status(id) === "fail");
-  const reasons: string[] = [];
-  if (failed("executor_console_config", "executor_session")) reasons.push("执行服务不可用（未配置或没有可用的链接）");
-  if (failed("boundary_report")) reasons.push("隔离边界报告无效，未通过边界验证");
-  if (failed("dws_binary", "dws_version", "dws_run_mode")) reasons.push("DWS 未就绪");
-  if (failed("model_provisions")) reasons.push("没有可用的共享模型");
+  const blockers = gateBlockers(items);
+  const reasons = (Object.keys(REASON_TEXT) as Array<keyof typeof REASON_TEXT>).filter((key) => blockers[key]).map((key) => REASON_TEXT[key]);
   if (reasons.length > 0) {
-    return item("personal_gate", title, "fail", `按当前状态，创建个人任务会返回 unavailable：${reasons.join("；")}。`, "先按上面标记的项目逐项修复，再重新运行 voxloom trial check。");
+    return item("personal_gate", title, "fail", `按当前状态，创建个人任务会返回 unavailable：${reasons.join("；")}。`, GATE_FIX);
   }
   if (status("executor_session") === "warn") {
     return item("personal_gate", title, "warn", "按以上检查，闸门应当开放；但无法从命令行确认执行服务会话在线，若 Console 仍报 unavailable，请检查会话。",
       "见「执行服务会话在线」一项的修复提示。");
   }
   return item("personal_gate", title, "ok", "闸门应当开放：执行服务在线、边界报告有效、DWS 与模型就绪。");
+}
+
+/**
+ * Rehearsal (演练模式) needs a live executor session and a shared model, but neither the boundary report nor DWS. Those
+ * items are the only ones relaxed; a failure there stays visible (as a warning) because a real trial still needs it.
+ */
+const REHEARSAL_RELAXED = ["boundary_report", "dws_binary", "dws_version", "dws_run_mode"] as const;
+const RELAXED_NOTE = "演练模式下不阻塞，真实试用仍需修复：";
+
+function rehearsalGate(items: TrialItem[], realGate: TrialItem): TrialItem {
+  const title = "个人任务闸门";
+  const blockers = gateBlockers(items);
+  const reasons = (["executor", "model"] as const).filter((key) => blockers[key]).map((key) => REASON_TEXT[key]);
+  if (reasons.length > 0) {
+    return item("personal_gate", title, "fail", `按当前状态，创建演练任务会返回 unavailable：${reasons.join("；")}。`, GATE_FIX);
+  }
+  if (realGate.status === "fail") {
+    const real = (["boundary", "dws"] as const).filter((key) => blockers[key]).map((key) => REASON_TEXT[key]);
+    return item("personal_gate", title, "warn", `演练任务应当可以运行（仅可演练，不能真实试用）；真实试用被挡住：${real.join("；")}。`,
+      "要做真实试用，先修复上面标记的项目，去掉 " + REHEARSAL_ENV + " 并重启 Console。");
+  }
+  return realGate;
 }
 
 // ------------------------------------------------------------------ entry points
@@ -445,8 +489,25 @@ export async function runTrialCheck(root: string, overrides: Partial<TrialDeps> 
   items.push(checkRunMode(root, deps));
   items.push(checkModel(root));
   items.push(checkAccount(root, deps));
-  items.push(checkGate(items));
-  return { items, ready: items.every((i) => i.status !== "fail") };
+  const mode = resolvePersonalRehearsal(deps.env, undefined);
+  const realGate = checkGate(items);
+  const ready = items.every((i) => i.status !== "fail") && realGate.status !== "fail";
+  // Would a rehearsal run? Everything but the relaxed items must pass, and the rehearsal gate must be open.
+  const relaxed = items.map((entry) => (REHEARSAL_RELAXED as readonly string[]).includes(entry.id) && entry.status === "fail"
+    ? { ...entry, status: "warn" as const, detail: RELAXED_NOTE + entry.detail } : entry);
+  const gate = rehearsalGate(items, realGate);
+  const rehearsalReady = relaxed.every((i) => i.status !== "fail") && gate.status !== "fail";
+  if (!mode.enabled) {
+    if (mode.warning !== null) items.push(item("rehearsal", "演练模式", "warn", mode.warning, `把 ${REHEARSAL_ENV} 设为 1 或删除它，然后重启 Console。`));
+    items.push(realGate);
+    return { items, ready, rehearsal: false, rehearsalReady };
+  }
+  items.length = 0; items.push(...relaxed);
+  items.push(item("rehearsal", "演练模式", "warn",
+    `演练模式已开启（${REHEARSAL_ENV}=1）：个人任务只用示例数据，不连接 DWS、不读取任何凭据、不执行任何真实操作；写操作仍要你逐次确认，确认后也只返回“未执行”回执。`,
+    `要做真实试用：去掉 ${REHEARSAL_ENV} 并重启 Console。`));
+  items.push(gate);
+  return { items, ready, rehearsal: true, rehearsalReady };
 }
 
 const ICON: Record<TrialStatus, string> = { ok: "✅", fail: "❌", warn: "⚠️", skip: "➖" };
@@ -458,6 +519,12 @@ export function renderTrialReport(report: TrialReport): string {
     if (entry.fix !== "" && entry.status !== "ok") lines.push(`    修复：${entry.fix}`);
   }
   const failures = report.items.filter((i) => i.status === "fail").length;
+  if (report.rehearsal) {
+    lines.push("", report.ready
+      ? `演练模式已开启：任务不会执行任何真实操作。真实试用的条件已满足，去掉 ${REHEARSAL_ENV} 并重启 Console 后即可真实试用`
+      : report.rehearsalReady ? "仅可演练，不能真实试用" : `还不能试用：${failures} 项未通过`);
+    return lines.join("\n");
+  }
   lines.push("", report.ready ? "可以开始单用户试用" : `还不能试用：${failures} 项未通过`);
   return lines.join("\n");
 }

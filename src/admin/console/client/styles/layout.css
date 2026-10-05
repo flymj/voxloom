@@ -393,3 +393,9 @@
 .pick-item .pick-service { border-bottom: 0; }
 .pick-item .pick-service:not(:last-child) { padding-bottom: 4px; }
 .pick-item .pick-prompt { margin: 0 8px 14px 84px; }
+.rehearsal-slot:empty { display: none; }
+.notice.rehearsal-banner, .participant-tasks .notice.rehearsal-banner { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin: 0 0 12px; padding: 10px 14px; border: 1px solid #e6c97a; border-radius: 3px; background: #fff4d6; color: #7a5a14; font-size: 12px; }
+.rehearsal-banner > span { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
+.rehearsal-banner svg { width: 14px; height: 14px; flex: none; }
+.rehearsal-badge { margin-left: 6px; border-color: #e6c97a; font-weight: 600; }
+.rehearsal-note { color: #7a5a14; }

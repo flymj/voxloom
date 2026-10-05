@@ -20,9 +20,11 @@ import {
   OPERATION_RESULT_MAX_BYTES, OPERATIONS_PER_TASK_MAX, personalTaskCreateSchema, RESULT_TEXT_MAX, SUMMARY_SCAN_LIMIT, taskAttention, taskMatchesFilter, taskTitle,
   type PersonalAuthSessionView, type PersonalHttpService, type PersonalOperationJson, type PersonalOperationView, type PersonalTaskCreateInput, type PersonalTaskFilter, type PersonalTaskSummary, type PersonalTaskView,
 } from "./http-contract.ts";
+import { isRehearsalSource, REHEARSAL_SCOPE_PREFIX } from "./model.ts";
 import type {
   PersonalAccountView, PersonalProvider, PersonalRequestAgent, PersonalRuntimeClaim, PersonalTaskPolicy, PersonalTaskRequest,
 } from "./model.ts";
+import { createRehearsalActionDriver } from "./rehearsal-driver.ts";
 
 /** The slice of RuntimeHost the service needs; the real host is started lazily by the console. */
 export interface PersonalRuntimePort {
@@ -113,6 +115,8 @@ interface Tracked {
   /** Final text of the run that completed, set just before `#finish`; moves to `#finals` when the task retires. */
   result: PersonalTaskView["result"];
   replies: number;
+  /** Rehearsal only: the dispatch asked for write capability, which is only valid while the boundary stays verified. */
+  rehearsalWrite: boolean;
 }
 
 export interface PersonalToolsServiceOptions {
@@ -126,6 +130,19 @@ export interface PersonalToolsServiceOptions {
    * returns a runtime, ready or not: an unconfigured binary shows as not ready with a reason. Absent: DWS stays unavailable.
    */
   dws?: { create: (store: PersonalControlStore) => DwsProviderRuntime; lifetimeMs?: number };
+  /**
+   * Rehearsal mode (演练模式), read ONCE here and never again. The host resolves `VOXLOOM_PERSONAL_REHEARSAL` (see
+   * resolvePersonalRehearsal) and passes the result. When true:
+   * - personal operations are answered by the rehearsal driver only; `dws` and `execution.driver` are ignored, so the DWS
+   *   runtime is never created and no DWS driver or provider runtime reaches the parent port;
+   * - tasks need no connected account (the store and the port each carry their half of the rehearsal seam, see
+   *   PersonalControlStore and createPersonalParentPort); writes still wait for the owner's approval and execute once;
+   * - the gate needs a live executor session but NOT a verified boundary. Without a verified boundary the dispatch asks
+   *   for `["read"]` only, so the Agent's ordinary commands stay read-only; with it, `["read","write"]` as for any task;
+   * - every task, view and operation is marked, durably, as a rehearsal.
+   * Off (the default): none of the above exists and behaviour is unchanged.
+   */
+  rehearsal?: boolean;
 }
 
 
@@ -155,7 +172,7 @@ function safeResult(text: string): string | null {
  */
 class OperationRecords {
   readonly #byTask = new Map<string, PersonalOperationView[]>();
-  record(requestId: string, operationId: string, actionId: PersonalOperationView["actionId"], event: PersonalExecutionEvent, now: number): void {
+  record(requestId: string, operationId: string, actionId: PersonalOperationView["actionId"], event: PersonalExecutionEvent, now: number, rehearsal = false): void {
     const payload = (event as { payload?: { result?: unknown; truncated?: unknown } }).payload ?? {};
     let outcome: PersonalOperationView["outcome"];
     switch (event.kind as string) {
@@ -175,7 +192,7 @@ class OperationRecords {
     }
     const list = this.#byTask.get(requestId) ?? [];
     if (list.some(item => item.operationId === operationId)) return;
-    list.push({ operationId, actionId, outcome, result, truncated, completedAt: now });
+    list.push({ operationId, actionId, outcome, result, truncated, completedAt: now, ...(rehearsal ? { rehearsal: true as const } : {}) });
     while (list.length > OPERATIONS_PER_TASK_MAX) list.shift();
     this.#byTask.delete(requestId); this.#byTask.set(requestId, list);
     if (this.#byTask.size > 200) this.#byTask.delete(this.#byTask.keys().next().value!);
@@ -184,12 +201,12 @@ class OperationRecords {
 }
 
 /** Passes every event through unchanged and records the terminal one for the owner's task view. */
-function recordingDriver(inner: PersonalActionDriver, records: OperationRecords): PersonalActionDriver {
+function recordingDriver(inner: PersonalActionDriver, records: OperationRecords, rehearsal = false): PersonalActionDriver {
   return {
     ...(inner.releasesOperation ? { releasesOperation: (action: Parameters<NonNullable<PersonalActionDriver["releasesOperation"]>>[0]) => inner.releasesOperation!(action) } : {}),
     async *execute(input) {
       for await (const event of inner.execute(input)) {
-        try { records.record(input.requestId, input.operation.operationId, input.action.actionId as PersonalOperationView["actionId"], event, Date.now()); } catch { /* the view is best effort */ }
+        try { records.record(input.requestId, input.operation.operationId, input.action.actionId as PersonalOperationView["actionId"], event, Date.now(), rehearsal); } catch { /* the view is best effort */ }
         yield event;
       }
     },
@@ -226,13 +243,17 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #operations = new OperationRecords();
   readonly #dws: DwsAccountLifecycle | null = null;
   readonly #parentPort: PersonalExecutionPort | null = null;
+  /** Fixed at construction. */
+  readonly #rehearsal: boolean;
   constructor(options: PersonalToolsServiceOptions) {
     if (typeof options.resolveAgent !== "function") fail("INVALID_INPUT");
     this.#resolveAgent = options.resolveAgent;
-    this.#store = PersonalControlStore.open(options.platformRoot, { isUserEnabled: options.isUserEnabled });
+    this.#rehearsal = options.rehearsal === true;
+    this.#store = PersonalControlStore.open(options.platformRoot, { isUserEnabled: options.isUserEnabled, ...(this.#rehearsal ? { rehearsal: true as const } : {}) });
     this.#execution = options.execution ?? null;
     let dwsDriver: PersonalActionDriver | null = null;
-    if (options.dws) {
+    // Rehearsal never constructs the DWS runtime: no binary check, no credential directory, no driver.
+    if (options.dws && !this.#rehearsal) {
       try {
         const runtime = options.dws.create(this.#store);
         const inflight = new DwsInflightRegistry();
@@ -249,7 +270,9 @@ export class PersonalToolsService implements PersonalHttpService {
       readiness: (trusted, actionId) => this.#readiness(this.#byClient.get(trusted.clientRequestId), actionId),
     });
     if (this.#execution !== null) {
-      const parent = createPersonalParentPort({ store: this.#store, driver: recordingDriver(this.#execution.driver ?? dwsDriver ?? unavailablePersonalActionDriver, this.#operations) });
+      const inner = this.#rehearsal ? createRehearsalActionDriver() : this.#execution.driver ?? dwsDriver ?? unavailablePersonalActionDriver;
+      const parent = createPersonalParentPort({ store: this.#store, driver: recordingDriver(inner, this.#operations, this.#rehearsal),
+        ...(this.#rehearsal ? { rehearsal: true } : {}) });
       this.#runs = parent.runs; this.#waiters = parent.waiters; this.#parentPort = parent.port;
       if (this.#inProcess !== null) this.#hostOptions = { personalExecution: parent.port, generalPersonalTools: (run) => this.#hook(run) };
     }
@@ -257,6 +280,8 @@ export class PersonalToolsService implements PersonalHttpService {
   /** Cached account readiness for one task, exactly as the Runtime's inspection reads it. */
   #readiness(tracked: Tracked | undefined, actionId: string): { state: "unknown" | PersonalAccountView["state"]; capabilityReady: boolean; reason: string | null } {
     if (!tracked) return { state: "unknown", capabilityReady: false, reason: "personal_request_unknown" };
+    // Rehearsal: no account is needed, and the model is told so (every tracked task here is a rehearsal task).
+    if (this.#rehearsal) { catalogAction(actionId); return { state: "connected", capabilityReady: true, reason: null }; }
     const action = catalogAction(actionId);
     const account = this.#store.accounts(tracked.userId).find((a) => a.provider === action.provider);
     if (!account) return { state: "unknown", capabilityReady: false, reason: null };
@@ -298,18 +323,24 @@ export class PersonalToolsService implements PersonalHttpService {
   /**
    * Executor-mode gate: "open" only when an executor session is live AND the boundary verification passed.
    * Always "open" for in-process test mode and when no execution is wired (those have their own semantics).
+   * Rehearsal: a live session is still required (ordinary Agent work runs in the executor) but the boundary report is not;
+   * whether the boundary IS verified then only decides the capabilities (see {@link #boundaryOk}).
    */
   async #gate(): Promise<"open" | typeof PERSONAL_EXECUTOR_UNAVAILABLE | typeof PERSONAL_BOUNDARY_UNVERIFIED> {
     if (this.#executor === null) return "open";
     if (this.#executor.link()?.isLive() !== true) return PERSONAL_EXECUTOR_UNAVAILABLE;
-    try { return (await (this.#executor.boundaryVerified ?? boundaryNotVerified)()) === true ? "open" : PERSONAL_BOUNDARY_UNVERIFIED; }
-    catch { return PERSONAL_BOUNDARY_UNVERIFIED; }
+    if (this.#rehearsal) return "open";
+    return (await this.#boundaryOk()) ? "open" : PERSONAL_BOUNDARY_UNVERIFIED;
+  }
+  async #boundaryOk(): Promise<boolean> {
+    try { return (await (this.#executor?.boundaryVerified ?? boundaryNotVerified)()) === true; } catch { return false; }
   }
   #withRuntime(account: PersonalAccountView): PersonalAccountView {
     return account.provider === "dws" && this.#dws ? { ...account, runtime: this.#dws.runtimeView() } : account;
   }
   async accounts(userId: string): Promise<PersonalAccountView[]> {
-    const accounts = this.#store.accounts(userId).map((account) => this.#withRuntime(account));
+    const accounts = this.#store.accounts(userId).map((account) => this.#withRuntime(account))
+      .map((account) => this.#rehearsal ? { ...account, rehearsal: true as const } : account);
     const gate = await this.#gate();
     if (gate === "open") return accounts;
     const reason = gate;
@@ -341,6 +372,8 @@ export class PersonalToolsService implements PersonalHttpService {
   async createTask(userId: string, input: PersonalTaskCreateInput): Promise<PersonalTaskView> {
     // Resolved before the synchronous admit-reserve-submit step so a concurrent replay still sees the tracker.
     const gateOpen = (await this.#gate()) === "open";
+    // Rehearsal tasks read-write only when the boundary is verified; a real task's open gate already implies it.
+    const verified = gateOpen && (!this.#rehearsal || this.#executor === null || await this.#boundaryOk());
     return guarded(() => {
       // Validate browser selection separately: never forward arbitrary browser fields as policy.
       this.#store.accounts(userId);
@@ -351,16 +384,17 @@ export class PersonalToolsService implements PersonalHttpService {
       if (policy === null) fail("UNAVAILABLE");
       const request = this.#store.admitRequest(userId, {
         agent: data.agent, input: data.input, idempotencyKey: data.idempotencyKey, policy,
-        source: { provider: "web", connectionScope: "web:" + userId, conversationId: userId,
+        // The rehearsal prefix is part of the immutable admission: the durable mark of a rehearsal task.
+        source: { provider: "web", connectionScope: (this.#rehearsal ? REHEARSAL_SCOPE_PREFIX : "") + "web:" + userId, conversationId: userId,
           messageId: createHash("sha256").update(data.idempotencyKey).digest("hex") },
       });
       // Reserve, track and submit synchronously: a concurrent replay of the same admission sees the tracker.
-      if (this.#execution !== null && !this.#tracked.has(request.requestId)) this.#start(userId, request, data.input, gateOpen);
+      if (this.#execution !== null && !this.#tracked.has(request.requestId)) this.#start(userId, request, data.input, gateOpen, verified);
       return this.#view(userId, request.requestId);
     });
   }
 
-  #start(userId: string, request: PersonalTaskRequest, message: string, gateOpen: boolean): void {
+  #start(userId: string, request: PersonalTaskRequest, message: string, gateOpen: boolean, verified: boolean): void {
     const execution = this.#execution!;
     // Executor mode without a live session or without a passed boundary verification: the request stays admitted
     // (replaying the same admission starts it once the gate opens) and reports `unavailable`. Nothing is reserved
@@ -377,6 +411,7 @@ export class PersonalToolsService implements PersonalHttpService {
       userId, requestId: request.requestId, clientRequestId: `voxloom:${correlationId}`, claim, connection: {},
       maxWallSeconds: 300, runtimeRunId: null, ref: null, hook: null, runRef: null, dispatching: null, bound: false, retired: false, final: null,
       input: null, deadlineAt: 0, waitingForInput: false, question: null, result: null, replies: 0,
+      rehearsalWrite: this.#rehearsal && this.#inProcess === null && verified,
     };
     this.#tracked.set(tracked.requestId, tracked);
     this.#byClient.set(tracked.clientRequestId, tracked);
@@ -384,8 +419,9 @@ export class PersonalToolsService implements PersonalHttpService {
     try {
       const built = buildPersonalAgentRun({ paths: execution.paths, requestId: request.requestId, correlationId,
         agent: request.agent, message, adminWorkspace: this.#inProcess !== null,
-        // gateOpen was true at this dispatch (the early return above), so an executor-mode start is executor-verified.
-        executorVerified: this.#inProcess === null && gateOpen, ...(execution.loadAgent ? { load: execution.loadAgent } : {}) });
+        // gateOpen was true at this dispatch (the early return above), so a real executor-mode start is executor-verified.
+        // A rehearsal start is read+write only if the boundary was verified too (`verified`), otherwise read-only.
+        executorVerified: this.#inProcess === null && gateOpen && verified, ...(execution.loadAgent ? { load: execution.loadAgent } : {}) });
       input = built.input; tracked.maxWallSeconds = built.maxWallSeconds; tracked.input = input;
     } catch {
       tracked.final = "failed";
@@ -456,6 +492,8 @@ export class PersonalToolsService implements PersonalHttpService {
     // Checked again at dispatch (and resume): the gate may have closed since the task was admitted.
     const link = this.#executor!.link();
     if (link === null || (await this.#gate()) !== "open") throw new Error("executor_unavailable");
+    // A rehearsal run that holds write capability needs the boundary to still be verified, exactly like a real run (whose gate checks it).
+    if (tracked.rehearsalWrite && !(await this.#boundaryOk())) throw new Error("executor_unavailable");
     // The executor owns the workspace: no admin-side workspace identity or path is sent.
     const { workspaceRoot: _root, workspaceId: _id, ...wire } = input;
     if (tracked.runRef === null) {
@@ -622,7 +660,8 @@ export class PersonalToolsService implements PersonalHttpService {
     const question = status === "waiting_for_input" ? this.#tracked.get(taskId)?.question ?? null : null;
     const result = status === "completed" ? (this.#tracked.get(taskId)?.result ?? this.#finals.get(taskId)?.result ?? null) : null;
     return { request, input, status, approvals: this.#store.listApprovals(userId, taskId, 100), question, result,
-      attention: taskAttention(status), title: taskTitle(input), ...(detail ? { operations: this.#operations.list(taskId) } : {}) };
+      attention: taskAttention(status), title: taskTitle(input), ...(detail ? { operations: this.#operations.list(taskId) } : {}),
+      ...(isRehearsalSource(request.source) ? { rehearsal: true as const } : {}) };
   }
   async tasks(userId: string, limit: number, filter: PersonalTaskFilter = "all"): Promise<PersonalTaskView[]> {
     // A filter applies to the newest SUMMARY_SCAN_LIMIT tasks first, then the limit: the same window the summary counts.
@@ -638,13 +677,20 @@ export class PersonalToolsService implements PersonalHttpService {
       counts.all += 1;
       for (const key of ["attention", "running", "done"] as const) if (taskMatchesFilter(status, key)) counts[key] += 1;
     }
+    if (this.#rehearsal) counts.rehearsal = true;
     return counts;
   }
   async task(userId: string, taskId: string): Promise<PersonalTaskView> { return this.#view(userId, taskId); }
 
+  /** A task is only acted on by a service of the mode it was admitted in; the mark is durable (see the rehearsal source). */
+  #sameMode(request: PersonalTaskRequest): void {
+    if (isRehearsalSource(request.source) !== this.#rehearsal) fail("CONFLICT");
+  }
+
   async resumeTask(userId: string, taskId: string, expectedRevision: number): Promise<PersonalTaskView> {
     return guarded(() => {
       const request = this.#store.readRequest(userId, taskId);
+      this.#sameMode(request);
       if (this.#execution === null) return fail("UNAVAILABLE");
       const tracked = this.#tracked.get(taskId);
       if (request.revokedAt !== null || !tracked || tracked.final !== null || request.revision !== expectedRevision) fail("CONFLICT");
@@ -672,6 +718,7 @@ export class PersonalToolsService implements PersonalHttpService {
   async replyTask(userId: string, taskId: string, expectedRevision: number, message: string): Promise<PersonalTaskView> {
     return guarded(() => {
       const request = this.#store.readRequest(userId, taskId);
+      this.#sameMode(request);
       if (this.#execution === null) return fail("UNAVAILABLE");
       const tracked = this.#tracked.get(taskId);
       if (request.revokedAt !== null || !tracked || tracked.final !== null || !tracked.waitingForInput
@@ -690,7 +737,7 @@ export class PersonalToolsService implements PersonalHttpService {
 
   async decideApproval(userId: string, taskId: string, approvalId: string, expectedRevision: number, decision: "approve" | "reject"): Promise<PersonalTaskView> {
     return guarded(() => {
-      this.#store.readRequest(userId, taskId);
+      this.#sameMode(this.#store.readRequest(userId, taskId));
       if (this.#execution === null) return fail("UNAVAILABLE");
       const live = this.#tracked.get(taskId);
       if (!live || live.final !== null) fail("CONFLICT"); // No live run will ever consume this approval.

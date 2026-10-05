@@ -38,6 +38,13 @@ export interface PersonalParentPortOptions {
   clock?: () => number;
   /** Timer seam for tests; returns a canceller. Defaults to an unref'd setTimeout. */
   schedule?: (fn: () => void, ms: number) => () => void;
+  /**
+   * Rehearsal seam (the port half; the store half is its own rehearsal mode). Set only by a service constructed in
+   * rehearsal mode. When true, a request that is a rehearsal request of a rehearsal store needs no connected account in
+   * `pre`; every other request, and every check except the account one, behaves exactly as without it. Approvals, the
+   * revision CAS, the single release and the `executed` fence are unchanged.
+   */
+  rehearsal?: boolean;
 }
 
 type Hold = { type: "wake" } | { type: "reject"; code: string } | { type: "abort" } | { type: "deadline" };
@@ -143,6 +150,7 @@ export function createPersonalParentPort(options: PersonalParentPortOptions): {
   }
   /** pin set and current connected binding of the same generation. */
   function accountReady(record: RunRecord, actionId: PersonalActionId): boolean {
+    if (options.rehearsal === true && store.isRehearsalRequest(record.userId, record.requestId)) return true;
     const provider = catalogAction(actionId).provider;
     const pin = store.readRequest(record.userId, record.requestId).accountPins.find((p) => p.provider === provider);
     if (!pin || pin.generation === null) return false;
