@@ -8,8 +8,10 @@ import type { ExecutorLinkServer } from "../../executor/link-server.ts";
 import type { GenericRunInput, RuntimeRunOptions, RuntimeRunResult } from "../../runtime/runtime-host.ts";
 import { unavailablePersonalActionDriver, type PersonalActionDriver } from "./action-driver.ts";
 import { buildPersonalAgentRun, type PersonalAgentLoader } from "./agent-run.ts";
-import { PersonalControlStore } from "./control-store.ts";
+import { PersonalControlError, PersonalControlStore } from "./control-store.ts";
 import { catalogAction, fail, guarded } from "./control-validation.ts";
+import { DwsAccountLifecycle } from "./dws-auth.ts";
+import type { DwsProviderRuntime } from "./provider-runtime.ts";
 import { createPersonalParentPort, type PersonalRunRegistry, type PersonalWaiters } from "./parent-port.ts";
 import { generalPolicyInput, registerVoxPersonalInspection } from "./runtime-catalog.ts";
 import {
@@ -117,6 +119,11 @@ export interface PersonalToolsServiceOptions {
   resolveAgent: (userId: string, agent: PersonalRequestAgent) => PersonalTaskPolicy | null;
   /** Absent: tasks are admitted only and report `unavailable`. */
   execution?: PersonalExecutionWiring;
+  /**
+   * DWS account lifecycle. `create` receives the service's own store (the provider runtime must share it) and always
+   * returns a runtime, ready or not: an unconfigured binary shows as not ready with a reason. Absent: DWS stays unavailable.
+   */
+  dws?: { create: (store: PersonalControlStore) => DwsProviderRuntime; lifetimeMs?: number };
 }
 
 
@@ -142,6 +149,11 @@ function safeResult(text: string): string | null {
 
 const ownerRevoked = "personal_request_revoked";
 
+/** Only fixed control errors reach callers; anything else is a generic UNAVAILABLE. */
+function wrapUnexpected(error: unknown): never {
+  throw error instanceof PersonalControlError ? error : new PersonalControlError("UNAVAILABLE");
+}
+
 /**
  * Trusted parent. Owns durable admission, one general Runtime run per request, and the owner's
  * decisions. Everything the model can reach goes through the parent port; this class never exposes
@@ -162,12 +174,19 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #inProcess: NonNullable<PersonalExecutionWiring["inProcessForTests"]> | null;
   readonly #executor: NonNullable<PersonalExecutionWiring["executor"]> | null;
   readonly #byRunRef = new Map<string, Tracked>();
+  readonly #dws: DwsAccountLifecycle | null = null;
   readonly #parentPort: PersonalExecutionPort | null = null;
   constructor(options: PersonalToolsServiceOptions) {
     if (typeof options.resolveAgent !== "function") fail("INVALID_INPUT");
     this.#resolveAgent = options.resolveAgent;
     this.#store = PersonalControlStore.open(options.platformRoot, { isUserEnabled: options.isUserEnabled });
     this.#execution = options.execution ?? null;
+    if (options.dws) {
+      try {
+        this.#dws = new DwsAccountLifecycle({ store: this.#store, runtime: options.dws.create(this.#store),
+          ...(options.dws.lifetimeMs !== undefined ? { lifetimeMs: options.dws.lifetimeMs } : {}) });
+      } catch (error) { this.#store.close(); throw error; }
+    }
     this.#inProcess = this.#execution?.inProcessForTests ?? null;
     this.#executor = this.#execution?.executor ?? null;
     if (this.#inProcess !== null && this.#executor !== null) fail("INVALID_INPUT"); // exactly one execution path
@@ -218,6 +237,8 @@ export class PersonalToolsService implements PersonalHttpService {
   }
   /** Passed to RuntimeHost.start. Null when personal execution is not configured. */
   hostOptions(): PersonalHostOptions | null { return this.#hostOptions; }
+  /** Stops every in-flight DWS process and waits for positive closure. Call before {@link close}. */
+  async drain(): Promise<void> { await this.#dws?.drain(); }
   close(): void { this.#store.close(); }
   /**
    * Executor-mode gate: "open" only when an executor session is live AND the boundary verification passed.
@@ -229,20 +250,38 @@ export class PersonalToolsService implements PersonalHttpService {
     try { return (await (this.#executor.boundaryVerified ?? boundaryNotVerified)()) === true ? "open" : PERSONAL_BOUNDARY_UNVERIFIED; }
     catch { return PERSONAL_BOUNDARY_UNVERIFIED; }
   }
+  #withRuntime(account: PersonalAccountView): PersonalAccountView {
+    return account.provider === "dws" && this.#dws ? { ...account, runtime: this.#dws.runtimeView() } : account;
+  }
   async accounts(userId: string): Promise<PersonalAccountView[]> {
-    const accounts = this.#store.accounts(userId);
+    const accounts = this.#store.accounts(userId).map((account) => this.#withRuntime(account));
     const gate = await this.#gate();
     if (gate === "open") return accounts;
     const reason = gate;
     return accounts.map((account) => ({ ...account, capabilities: account.capabilities.map((c) => (c.ready ? { ...c, ready: false, reason } : c)) }));
   }
   #unavailable(userId: string): never { this.#store.accounts(userId); return fail("UNAVAILABLE"); }
-  async authorize(userId: string, _provider: PersonalProvider): Promise<PersonalAuthSessionView> { return this.#unavailable(userId); }
-  async check(userId: string, _provider: PersonalProvider): Promise<PersonalAccountView> { return this.#unavailable(userId); }
-  async revoke(userId: string, _provider: PersonalProvider): Promise<PersonalAccountView> { return this.#unavailable(userId); }
-  async authSession(userId: string, _sessionId: string): Promise<PersonalAuthSessionView> { return this.#unavailable(userId); }
+  #lifecycle(userId: string, provider: PersonalProvider): DwsAccountLifecycle {
+    if (provider !== "dws" || this.#dws === null) return this.#unavailable(userId);
+    return this.#dws;
+  }
+  async authorize(userId: string, provider: PersonalProvider): Promise<PersonalAuthSessionView> {
+    return guarded(() => this.#lifecycle(userId, provider)).authorize(userId).catch(wrapUnexpected);
+  }
+  async check(userId: string, provider: PersonalProvider): Promise<PersonalAccountView> {
+    return this.#withRuntime(await guarded(() => this.#lifecycle(userId, provider)).check(userId).catch(wrapUnexpected));
+  }
+  async revoke(userId: string, provider: PersonalProvider): Promise<PersonalAccountView> {
+    return this.#withRuntime(await guarded(() => this.#lifecycle(userId, provider)).revoke(userId).catch(wrapUnexpected));
+  }
+  /** Session ids are provider-neutral to the browser; only DWS sessions exist. */
+  async authSession(userId: string, sessionId: string): Promise<PersonalAuthSessionView> {
+    return guarded(() => this.#lifecycle(userId, "dws").authSession(userId, sessionId));
+  }
   async callback(userId: string, _sessionId: string, _callbackUrl: string): Promise<PersonalAuthSessionView> { return this.#unavailable(userId); }
-  async cancelAuth(userId: string, _sessionId: string): Promise<void> { return this.#unavailable(userId); }
+  async cancelAuth(userId: string, sessionId: string): Promise<void> {
+    await guarded(() => this.#lifecycle(userId, "dws")).cancelAuth(userId, sessionId).catch(wrapUnexpected);
+  }
 
   async createTask(userId: string, input: PersonalTaskCreateInput): Promise<PersonalTaskView> {
     // Resolved before the synchronous admit-reserve-submit step so a concurrent replay still sees the tracker.

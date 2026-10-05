@@ -21,6 +21,10 @@ function roots() {
 const workers = { ensure: async () => { throw new Error("Personal cached reads must stay in the parent"); }, reconcile: async () => {}, close: async () => {} };
 
 test("normal console resolves trusted configured root alias for cached personal reads", async () => {
+  for (const name of ["VOXLOOM_DWS_BINARY", "VOXLOOM_DWS_SHA256", "VOXLOOM_PERSONAL_PROVIDER_SANDBOX"]) {
+    const saved = process.env[name]; delete process.env[name];
+    cleanups.push(() => { if (saved !== undefined) process.env[name] = saved; });
+  }
   const { canonical, alias } = roots();
   const registry = Registry.open(resolvePaths(alias, {}).registryDb); cleanups.push(() => registry.close());
   const accounts = registry.accounts(), invitation = accounts.createInvitation();
@@ -42,7 +46,9 @@ test("normal console resolves trusted configured root alias for cached personal 
     { provider: "a1", generation: 0, state: "not_connected", identity: null, checkedAt: null,
       capabilities: [{ id: "a1", ready: false, reason: "not_connected" }, { id: "acode", ready: false, reason: "not_connected" }] },
     { provider: "dws", generation: 1, state: "connected", identity: { subjectId: "synthetic-caller", displayName: "Cached caller", organizationId: null }, checkedAt: expect.any(Number),
-      capabilities: [{ id: "dws", ready: false, reason: "personal_executor_unavailable" }] }, // cached ready, but no executor session: the gate holds readiness back
+      capabilities: [{ id: "dws", ready: false, reason: "personal_executor_unavailable" }], // cached ready, but no executor session: the gate holds readiness back
+      // console-server wires the DWS provider runtime; without a configured binary it is shown as not ready, with the reason only.
+      runtime: { runMode: "unsandboxed", ready: false, reason: "dws_binary_unconfigured" } },
   ]);
   expect(body).not.toContain(canonical); expect(body).not.toContain(alias);
   expect(realpathSync(join(alias, "control/personal-tools.sqlite"))).toBe(join(canonical, "control/personal-tools.sqlite"));

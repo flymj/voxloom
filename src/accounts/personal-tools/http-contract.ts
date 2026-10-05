@@ -142,9 +142,15 @@ export const personalDecisionSchema = personalResumeSchema.extend({ decision: z.
 
 const identity = z.object({ subjectId: text(512), displayName: text(), organizationId: text(512).nullable() }).strict();
 const capability = z.object({ id: z.enum(["a1", "acode", "dws"]), ready: z.boolean(), reason: text(512).nullable() }).strict();
+/** Run mode and fixed readiness reason of the server-side provider CLI. The reason is a code, never provider or path text. */
+const providerRuntime = z.object({
+  runMode: z.enum(["unsandboxed", "sandboxed"]), ready: z.boolean(),
+  reason: z.string().max(64).regex(/^[a-z][a-z0-9_]*$/).nullable(),
+}).strict();
 export const personalAccountSchema = z.object({
   provider, generation: integer, state: z.enum(["not_connected", "connected", "expired", "revoking", "unsupported"]),
   identity: identity.nullable(), checkedAt: integer.nullable(), capabilities: z.array(capability).max(2),
+  runtime: providerRuntime.optional(),
 }).strict().refine(value => {
   const expected = value.provider === "a1" ? ["a1", "acode"] : ["dws"];
   return value.capabilities.length === expected.length && expected.every(id => value.capabilities.some(item => item.id === id));

@@ -738,3 +738,58 @@ test("an oversized agent directory is truncated to 200, own Agents first, in dir
   expect(body.slice(0, 4).map(item => item.agentId)).toEqual(["a900", "a901", "a0", "a1"]);
   expect(body[199]!.agentId).toBe("a197");
 });
+
+const dwsAccount = (runtime: unknown): PersonalAccountView => ({
+  provider: "dws", generation: 2, state: "connected", checkedAt: 100,
+  identity: { subjectId: "u1", displayName: "林舟", organizationId: "corp1" },
+  capabilities: [{ id: "dws", ready: true, reason: null }],
+  ...(runtime === undefined ? {} : { runtime }),
+} as PersonalAccountView);
+
+test("accounts carry the run mode and readiness reason for DWS, and nothing else is accepted in it", async () => {
+  const f = await fixture();
+  for (const runtime of [
+    { runMode: "unsandboxed", ready: true, reason: null },
+    { runMode: "sandboxed", ready: false, reason: "dws_sandbox_unavailable" },
+  ]) {
+    f.recorder.reply = () => [dwsAccount(runtime)];
+    const result = await response(f.http, request(f.alice, accounts));
+    expect(result.status).toBe(200);
+    expect(await result.json()).toEqual([dwsAccount(runtime)]);
+  }
+  f.recorder.reply = () => [dwsAccount(undefined)];
+  expect((await response(f.http, request(f.alice, accounts))).status).toBe(200);
+  for (const bad of [
+    { runMode: "unsandboxed", ready: true, reason: null, path: "/srv/dws" },
+    { runMode: "container", ready: true, reason: null },
+    { runMode: "unsandboxed", ready: "yes", reason: null },
+    { runMode: "unsandboxed", ready: false, reason: "binary at /opt/dws failed: Permission denied" },
+    { runMode: "unsandboxed", ready: false, reason: "x".repeat(65) },
+    { runMode: "unsandboxed", ready: false },
+  ]) {
+    f.recorder.reply = () => [dwsAccount(bad)];
+    const result = await response(f.http, request(f.alice, accounts));
+    expect(result.status).toBe(503);
+    expect(JSON.stringify(await result.json())).not.toContain("/opt/dws");
+  }
+});
+
+test("authorize and poll return the DWS device step with exactly the owner-facing fields", async () => {
+  const f = await fixture();
+  const view: PersonalAuthSessionView = {
+    sessionId, provider: "dws", status: "awaiting_user", expiresAt: 1_800_000_000_000, errorCode: null,
+    step: { kind: "dws_device", userCode: "ABCD-EFGH", verificationUrl: dwsUrl, verificationCompleteUrl: dwsUrl + "?user_code=ABCD-EFGH&caller=dws" },
+  };
+  f.recorder.reply = () => view;
+  const created = await response(f.http, request(f.alice, accounts + "/dws/authorize", "POST", {}));
+  expect(created.status).toBe(201);
+  expect(await created.json()).toEqual(view);
+  const polled = await response(f.http, request(f.alice, sessions + `/${sessionId}`));
+  expect(await polled.json()).toEqual(view);
+  f.recorder.reply = () => ({ ...view, step: { ...view.step, rawOutput: "Step 1: ..." } });
+  expect((await response(f.http, request(f.alice, sessions + `/${sessionId}`))).status).toBe(503);
+  f.recorder.reply = () => ({ ...view, step: { ...view.step, verificationCompleteUrl: "https://evil.example/oauth2/device/verify.htm?user_code=ABCD-EFGH" } });
+  expect((await response(f.http, request(f.alice, sessions + `/${sessionId}`))).status).toBe(503);
+  f.recorder.reply = () => ({ ...view, status: "failed", step: null, errorCode: "dws_device_code_renewed" });
+  expect(await (await response(f.http, request(f.alice, sessions + `/${sessionId}`))).json()).toMatchObject({ status: "failed", errorCode: "dws_device_code_renewed" });
+});

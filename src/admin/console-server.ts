@@ -48,6 +48,7 @@ import { personalAgentViews } from "../accounts/personal-tools/agents.ts";
 import { PersonalHttp } from "../accounts/personal-tools/http.ts";
 import { PersonalToolsService, type PersonalBoundaryVerifier, type PersonalExecutorCallbacks } from "../accounts/personal-tools/service.ts";
 import { PersonalControlError } from "../accounts/personal-tools/control-validation.ts";
+import { createDwsProviderRuntime } from "../accounts/personal-tools/provider-runtime.ts";
 import type { PersonalTaskPolicy } from "../accounts/personal-tools/model.ts";
 import { defaultPersonalTaskPolicy } from "../accounts/personal-tools/runtime-catalog.ts";
 import { TenantAgentDirectory } from "../chat/directory.ts";
@@ -539,9 +540,12 @@ export async function startAdminConsole(options: {
     let agentDirectory: TenantAgentDirectory | null = null;
     if (!accountContext.worker) {
       const directory = agentDirectory = new TenantAgentDirectory(options.paths, registry.accounts());
+      const personalRoot = realpathSync(options.paths.root);
       personalService = new PersonalToolsService({
         // Resolve only the trusted root already opened by this host; private service/store inputs stay strict.
-        platformRoot: realpathSync(options.paths.root),
+        platformRoot: personalRoot,
+        // DWS accounts: the runtime shares the service's own store. An unconfigured/mismatched binary only shows as "not ready".
+        dws: { create: (store) => createDwsProviderRuntime({ platformRoot: personalRoot, store }) },
         execution: { paths: options.paths, executor: { link: () => executorLink, boundaryVerified: options.executor?.boundaryVerified ?? createReportBoundaryVerifier({ adminRoot: options.paths.root }) } },
         isUserEnabled: userId => registry.accounts().getUser(userId)?.enabled === true,
         resolveAgent: (userId, selected) => {
@@ -644,6 +648,7 @@ export async function startAdminConsole(options: {
         await server.stop(true);
         // The link goes first: its session end fails the in-flight personal runs through the (still open) service.
         executorLink?.stop();
+        await personalService?.drain().catch(() => {});
         personalService?.close();
         await Promise.all([closingKnowledge, accountContext.workers?.close()]);
         await closeRuntime();
@@ -657,6 +662,7 @@ export async function startAdminConsole(options: {
     if (pumpTimer !== null) clearInterval(pumpTimer);
     await stopServer?.();
     executorLink?.stop();
+    await personalService?.drain().catch(() => {});
     personalService?.close();
     await Promise.all([knowledge?.close(), accountContext.workers?.close()]);
     await closeRuntime();

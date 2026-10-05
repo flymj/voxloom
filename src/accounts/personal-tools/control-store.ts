@@ -4,7 +4,7 @@ import { isAsyncFunction, isProxy } from "node:util/types";
 import { closeSync, constants, lstatSync, mkdirSync, openSync, realpathSync } from "node:fs";
 import { isAbsolute, join, normalize, parse } from "node:path";
 import { preparePersonalAction } from "./actions.ts";
-import { PERSONAL_ACTION_CATALOG_REVISION, type PersonalAccountPin, type PersonalAccountView,
+import { PERSONAL_ACTION_CATALOG_REVISION, type PersonalAccountPin, type PersonalAccountView, type PersonalAuthSessionRecord, type PersonalAuthSessionStatus,
   type PersonalActionId, type PersonalAdmissionInput, type PersonalApprovalClass, type PersonalApprovalView,
   type PersonalAuthoritativeOperation, type PersonalAuthoritativeRequest, type PersonalCandidate,
   type PersonalCapability, type PersonalControlStoreOptions, type PersonalExternalIdentity,
@@ -77,8 +77,8 @@ function storagePath(platformRoot: string): string {
   return path;
 }
 
-// Current schema is v5. Only the exact v4 -> v5 approvals rebuild below is migrated; v1/v2/v3 and unknown
-// versions are never dropped or silently reinterpreted.
+// Current schema is v6. Only the exact v4 -> v5 approvals rebuild and the additive v5 -> v6 auth-session table below are
+// migrated; v1/v2/v3 and unknown versions are never dropped or silently reinterpreted.
 const SCHEMA = `
 CREATE TABLE personal_accounts (
   user_id TEXT NOT NULL, provider TEXT NOT NULL CHECK(provider IN ('a1','dws')),
@@ -196,7 +196,17 @@ CREATE TRIGGER personal_claim_immutable BEFORE UPDATE OF ticket,owner_nonce,user
 BEGIN SELECT RAISE(ABORT, 'immutable claim'); END;
 CREATE TRIGGER personal_intent_immutable BEFORE UPDATE OF nonce,ticket,request_id,operation_id,snapshot_json,armed_at ON personal_process_intents
 BEGIN SELECT RAISE(ABORT, 'immutable intent'); END;
-PRAGMA user_version = 5;
+CREATE TABLE personal_auth_sessions (
+  session_id TEXT PRIMARY KEY NOT NULL, user_id TEXT NOT NULL, provider TEXT NOT NULL CHECK(provider IN ('a1','dws')),
+  attempt_id TEXT NOT NULL, generation INTEGER NOT NULL CHECK(generation BETWEEN 1 AND 9007199254740991),
+  ticket TEXT NOT NULL UNIQUE REFERENCES personal_provider_claims(ticket),
+  status TEXT NOT NULL CHECK(status IN ('active','completed','cancelled','failed','expired')),
+  error_code TEXT, created_at INTEGER NOT NULL, deadline INTEGER NOT NULL,
+  revision INTEGER NOT NULL DEFAULT 1 CHECK(revision BETWEEN 1 AND 9007199254740991),
+  CHECK(deadline > created_at AND deadline - created_at <= 900000)
+);
+CREATE UNIQUE INDEX personal_auth_session_live ON personal_auth_sessions(user_id,provider) WHERE status='active';
+PRAGMA user_version = 6;
 `;
 /** v4 -> v5: SQLite cannot alter a CHECK, so rebuild only personal_approvals. Nothing references it. */
 const MIGRATE_V4_TO_V5 = `
@@ -214,6 +224,20 @@ DROP TABLE personal_approvals;
 ALTER TABLE personal_approvals_v5 RENAME TO personal_approvals;
 CREATE INDEX personal_approvals_request ON personal_approvals(request_id);
 PRAGMA user_version = 5;
+`;
+/** v5 -> v6: purely additive durable auth-session fence. */
+const MIGRATE_V5_TO_V6 = `
+CREATE TABLE personal_auth_sessions (
+  session_id TEXT PRIMARY KEY NOT NULL, user_id TEXT NOT NULL, provider TEXT NOT NULL CHECK(provider IN ('a1','dws')),
+  attempt_id TEXT NOT NULL, generation INTEGER NOT NULL CHECK(generation BETWEEN 1 AND 9007199254740991),
+  ticket TEXT NOT NULL UNIQUE REFERENCES personal_provider_claims(ticket),
+  status TEXT NOT NULL CHECK(status IN ('active','completed','cancelled','failed','expired')),
+  error_code TEXT, created_at INTEGER NOT NULL, deadline INTEGER NOT NULL,
+  revision INTEGER NOT NULL DEFAULT 1 CHECK(revision BETWEEN 1 AND 9007199254740991),
+  CHECK(deadline > created_at AND deadline - created_at <= 900000)
+);
+CREATE UNIQUE INDEX personal_auth_session_live ON personal_auth_sessions(user_id,provider) WHERE status='active';
+PRAGMA user_version = 6;
 `;
 type RuntimePhase = "reserved" | "starting" | "bound" | "cleanup_pending" | "closed";
 interface RuntimeSlot { request_id: string; user_id: string; generation: number; revision: number; phase: RuntimePhase; }
@@ -253,6 +277,16 @@ interface AccountRow {
   identity_json: string | null; capabilities_json: string | null; checked_at: number | null;
   attempt_id: string | null; candidate_generation: number | null;
 }
+interface AuthSessionRow {
+  session_id: string; user_id: string; provider: PersonalProvider; attempt_id: string; generation: number; ticket: string;
+  status: PersonalAuthSessionStatus; error_code: string | null; created_at: number; deadline: number; revision: number;
+}
+function sessionRecord(row: AuthSessionRow): PersonalAuthSessionRecord {
+  return { sessionId: row.session_id, userId: row.user_id, provider: row.provider, attemptId: row.attempt_id, generation: row.generation,
+    status: row.status, errorCode: row.error_code, createdAt: row.created_at, deadline: row.deadline, revision: row.revision };
+}
+const AUTH_SESSION_MAX_MS = 900_000;
+const FIXED_ERROR_CODE = /^[a-z][a-z0-9_]{0,63}$/;
 interface RequestRow {
   request_id: string; user_id: string; source_key: string; idempotency_key: string; admission_json: string;
   source_json: string; agent_json: string; input: string; input_digest: string; policy_json: string; catalog_revision: number;
@@ -353,12 +387,16 @@ export class PersonalControlStore {
         const database = db;
         database.transaction(() => {
           const version = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version;
-          if (version !== 0 && version !== 4 && version !== 5) fail("UNAVAILABLE");
+          if (version !== 0 && version !== 4 && version !== 5 && version !== 6) fail("UNAVAILABLE");
           if (version === 4) database.exec(MIGRATE_V4_TO_V5);
+          if (version === 4 || version === 5) database.exec(MIGRATE_V5_TO_V6);
           if (version === 0) {
             if (database.query("SELECT name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'").get()) fail("UNAVAILABLE");
             database.exec(SCHEMA);
           }
+          // No adoption: a session still marked active belongs to a previous parent process. Its claim
+          // stays occupied (nothing proves its processes closed); only the presentable state is fenced.
+          database.exec("UPDATE personal_auth_sessions SET status='expired',revision=revision+1 WHERE status='active'");
         }).immediate();
         // Change journaling only after rejecting unsupported databases without rewriting them.
         database.exec("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;");
@@ -396,6 +434,21 @@ export class PersonalControlStore {
     return this.#account(userId, p)!;
   }
   #changed(changes: number): void { if (changes !== 1) fail("CONFLICT"); }
+  #sessionRow(userId: string, sessionId: string): AuthSessionRow {
+    const row = this.#db.query<AuthSessionRow, [string, string]>("SELECT * FROM personal_auth_sessions WHERE session_id=? AND user_id=?").get(sessionId, userId);
+    if (!row) fail("NOT_FOUND");
+    return row;
+  }
+  /** Persists due expiries for one owner; a row never returns to active. */
+  #expireDue(userId: string, time: number): void {
+    this.#db.query(`UPDATE personal_auth_sessions SET status='expired',revision=revision+1 WHERE user_id=? AND status='active' AND deadline<=?`).run(userId, time);
+  }
+  /** Linked-session fence for arm/start/activate. Tickets without a session (independent candidates) are unaffected. */
+  #sessionFence(ticket: string, time?: number): AuthSessionRow | null {
+    const row = this.#db.query<AuthSessionRow, [string]>("SELECT * FROM personal_auth_sessions WHERE ticket=?").get(ticket);
+    if (row && (row.status !== "active" || (time !== undefined && time >= row.deadline))) fail("CONFLICT");
+    return row;
+  }
   #binding(userId: string, p: PersonalProvider, generation: number): PersonalAccountView {
     const row = this.#account(userId, p);
     if (!row || row.state !== "connected" || row.generation !== generation || !row.identity_json) fail("CONFLICT");
@@ -615,6 +668,7 @@ export class PersonalControlStore {
     const owner = this.#claimOwner(handle);
     return this.#decision(owner.userId, now, (time) => {
       const account = this.#candidate(owner, attemptId, generation);
+      this.#sessionFence(owner.ticket, time);
       return this.#arm(owner, { kind: "auth", attemptId, generation, accountHash: snapshotHash(account) }, time);
     });
   }
@@ -668,6 +722,7 @@ export class PersonalControlStore {
     } else {
       const account = snapshot.kind === "auth" ? this.#candidate(owner.claim, snapshot.attemptId!, snapshot.generation)
         : this.#account(owner.claim.userId, owner.claim.provider);
+      if (snapshot.kind === "auth") this.#sessionFence(owner.claim.ticket, firstStartTime);
       if (!account || snapshotHash(account) !== snapshot.accountHash) fail("CONFLICT");
       if (snapshot.kind === "health") this.#binding(owner.claim.userId, owner.claim.provider, snapshot.generation);
     }
@@ -740,6 +795,56 @@ export class PersonalControlStore {
     });
   }
 
+  /**
+   * One IMMEDIATE decision: provider claim (auth) + candidate generation + durable session. The deadline is absolute
+   * (`now + lifetimeMs`, at most 900 s) and is never extended. The session is the stop fence for that candidate only.
+   */
+  reserveAuthSession(userId: string, p: PersonalProvider, lifetimeMs: number, now?: number): { session: PersonalAuthSessionRecord; claim: PersonalProviderClaim } {
+    return this.#decision(userId, now, (time) => {
+      provider(p);
+      if (typeof lifetimeMs !== "number" || !Number.isSafeInteger(lifetimeMs) || lifetimeMs < 1 || lifetimeMs > AUTH_SESSION_MAX_MS) fail("INVALID_INPUT");
+      this.#expireDue(userId, time);
+      const claim = this.claimProvider(userId, p, "auth", time);
+      const attemptId = randomUUID(); const sessionId = randomUUID();
+      const { generation } = this.beginCandidate(claim, attemptId, time);
+      const owner = this.#claimOwner(claim);
+      this.#db.query(`INSERT INTO personal_auth_sessions(session_id,user_id,provider,attempt_id,generation,ticket,status,created_at,deadline)
+        VALUES(?,?,?,?,?,?,'active',?,?)`).run(sessionId, userId, p, attemptId, generation, owner.ticket, time, time + lifetimeMs);
+      return { session: sessionRecord(this.#sessionRow(userId, sessionId)), claim };
+    });
+  }
+  /** Owner-checked read; a due session is persisted as expired first. */
+  readAuthSession(userId: string, sessionId: string, now?: number): PersonalAuthSessionRecord {
+    return this.#decision(userId, now, (time) => {
+      uuid(sessionId); this.#expireDue(userId, time);
+      return sessionRecord(this.#sessionRow(userId, sessionId));
+    });
+  }
+  liveAuthSession(userId: string, p: PersonalProvider, now?: number): PersonalAuthSessionRecord | null {
+    return this.#decision(userId, now, (time) => {
+      provider(p); this.#expireDue(userId, time);
+      const row = this.#db.query<AuthSessionRow, [string, string]>("SELECT * FROM personal_auth_sessions WHERE user_id=? AND provider=? AND status='active'").get(userId, p);
+      return row ? sessionRecord(row) : null;
+    });
+  }
+  /**
+   * Durable stop fence. Immediately blocks arming, starting (claim authority turns to cancel) and activation of the linked
+   * candidate; the previously active binding is untouched, and cleanup keeps its original claim authority. Idempotent: the
+   * first terminal status wins; a completed session never changes. `errorCode` is a fixed snake_case code, never provider text.
+   */
+  stopAuthSession(userId: string, sessionId: string, reason: "cancelled" | "failed" | "expired", errorCode: string | null, now?: number): PersonalAuthSessionRecord {
+    return this.#cleanupDecision(userId, now, (time) => {
+      uuid(sessionId);
+      if (reason !== "cancelled" && reason !== "failed" && reason !== "expired") fail("INVALID_INPUT");
+      if (errorCode !== null && (typeof errorCode !== "string" || !FIXED_ERROR_CODE.test(errorCode))) fail("INVALID_INPUT");
+      const row = this.#sessionRow(userId, sessionId);
+      if (row.status !== "active") return sessionRecord(row);
+      this.#changed(this.#db.query("UPDATE personal_auth_sessions SET status=?,error_code=?,revision=revision+1 WHERE session_id=? AND status='active'")
+        .run(time >= row.deadline && reason === "failed" ? "expired" : reason, errorCode, sessionId).changes);
+      return sessionRecord(this.#sessionRow(userId, sessionId));
+    });
+  }
+
   accounts(userId: string): PersonalAccountView[] {
     return this.#decision(userId, undefined, () => PROVIDERS.map((p) => accountView(p, this.#account(userId, p))));
   }
@@ -767,7 +872,10 @@ export class PersonalControlStore {
     const owner = this.#claimOwner(handle); const { userId, provider: p } = owner;
     return this.#decision(userId, now, (time) => {
       const row = this.#candidate(owner, attemptId, generation); this.#allClosed(owner.ticket);
+      const linked = this.#sessionFence(owner.ticket, time);
       const id = validateIdentity(identity); const caps = validateCapabilities(capabilities, p);
+      // Completion is consumed exactly once, in the same decision that publishes the candidate.
+      if (linked) this.#changed(this.#db.query("UPDATE personal_auth_sessions SET status='completed',revision=revision+1 WHERE session_id=? AND status='active'").run(linked.session_id).changes);
       this.#changed(this.#db.query(`UPDATE personal_accounts SET generation=?,state='connected',identity_json=?,capabilities_json=?,
         checked_at=?,attempt_id=NULL,candidate_generation=NULL,revision=? WHERE user_id=? AND provider=? AND revision=?`)
         .run(generation, JSON.stringify(id), JSON.stringify(caps), time, next(row.revision), userId, p, row.revision).changes);
@@ -799,6 +907,7 @@ export class PersonalControlStore {
       try { value = fields(result, ["status"]); } catch { value = fields(result, ["status", "identity", "capabilities"]); }
       let caps: PersonalCapability[];
       if (value.status === "unavailable" && !Object.hasOwn(value, "identity")) caps = unavailableCapabilities(p, "unavailable");
+      else if (value.status === "identity_mismatch" && !Object.hasOwn(value, "identity")) caps = unavailableCapabilities(p, "identity_mismatch");
       else if (value.status === "verified" && Object.hasOwn(value, "identity")) {
         const id = validateIdentity(value.identity); const verified = validateCapabilities(value.capabilities, p);
         caps = samePrincipal(row.identity_json, JSON.stringify(id)) ? verified : unavailableCapabilities(p, "identity_mismatch");
@@ -817,6 +926,7 @@ export class PersonalControlStore {
         attempt_id=NULL,candidate_generation=NULL WHERE user_id=? AND provider=? AND revision=?`)
         .run(generation, generation, next(row.revision), userId, p, row.revision).changes);
       this.#clearAccountApprovals(userId, p);
+      this.#db.query("UPDATE personal_auth_sessions SET status='cancelled',revision=revision+1 WHERE user_id=? AND provider=? AND status='active'").run(userId, p);
       this.#db.query("UPDATE personal_provider_claims SET cancel=1 WHERE user_id=? AND provider=? AND released_at IS NULL").run(userId, p);
       this.#db.query(`UPDATE personal_process_intents SET cancel=1 WHERE ticket IN
         (SELECT ticket FROM personal_provider_claims WHERE user_id=? AND provider=? AND released_at IS NULL)`).run(userId, p);
