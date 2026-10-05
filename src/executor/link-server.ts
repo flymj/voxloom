@@ -1,0 +1,422 @@
+/**
+ * Parent (console-server) end of the executor link.
+ *
+ * Trust model
+ * - The executor is the untrusted domain. It never sees an admissionRef. The server mints an opaque random
+ *   `runRef` per dispatched run and keeps `runRef -> admissionRef` privately, per session. Every executor ->
+ *   parent call carries `{runRef, ...}`; a runRef that was not dispatched on THIS session (unknown, another
+ *   session, released, or a guessed value) is refused without touching the parent port.
+ * - Errors and frames use fixed codes only. The only credential-like value that crosses to the executor is the
+ *   `proofDigest` inside an allow decision, which the Runtime requires and which is evidence, not authority.
+ * - One live session at a time (`link_busy`). Session end (close, protocol error, heartbeat loss, stop) fails every
+ *   run dispatched on it: the run's admissionRef is ended via `endRun` (which also settles any held authorization
+ *   as a deny), in-flight handler signals abort (channel close), and awaiters reject `executor_disconnected`.
+ *
+ * Executor-side method contract (what E3 must register on its LinkChannel); names in {@link EXECUTOR_METHODS}:
+ *   run.dispatch {runRef, input, personal: {policyInput, deadlineAt}|null} -> {runtimeRunId, taskId}
+ *       Starts the run and returns once the Runtime has started it (ids known). `personal` non-null means the
+ *       executor builds inspection/policy locally from policyInput and uses `runRef` as the binding's
+ *       `admissionRef` value; its PortProxy translates that back to `{runRef}` on every parent call.
+ *       The parent binds lazily: the FIRST personal.bindRun for a runRef (carrying the Runtime's
+ *       runtimeRunId/executionRunId) makes the parent mint the real admissionRef; later calls must repeat the same ids.
+ *       So the executor must call personal.bindRun (and await it) before authorize/execute/readiness.
+ *   run.resume   {runRef, input} -> {runtimeRunId, taskId}   continue a parked run (owner reply), same runRef
+ *   run.status   {runRef} -> {status}
+ *   run.cancel   {runRef} -> {}
+ *   run.await    {runRef} -> {status, waitingStatus?, resultText?}   resolves when the current execution ends or parks
+ *   Errors the executor may throw (declared codes): run_unknown, run_failed.
+ * Parent-side methods the executor calls (see {@link PARENT_METHODS}): personal.bindRun, personal.authorize,
+ *   personal.execute (stream), inspection.readiness, model.token.
+ */
+import { randomBytes } from "node:crypto";
+import { chmodSync, chownSync, lstatSync, unlinkSync } from "node:fs";
+import { join } from "node:path";
+import { z } from "zod";
+import type { PersonalAuthorityDecision, PersonalExecutionPort } from "@aerie/agent-core/general-personal-tools";
+import { LinkChannel, bunLinkSocketHandlers } from "./link-channel.ts";
+import { LinkError } from "./link-protocol.ts";
+
+export const EXECUTOR_METHODS = Object.freeze({
+  dispatch: "run.dispatch", resume: "run.resume", status: "run.status", cancel: "run.cancel", await: "run.await",
+} as const);
+export const PARENT_METHODS = Object.freeze({
+  bindRun: "personal.bindRun", authorize: "personal.authorize", execute: "personal.execute",
+  readiness: "inspection.readiness", modelToken: "model.token",
+} as const);
+/** Codes an executor handler may throw; anything else surfaces to callers as executor_call_failed. */
+export const EXECUTOR_HANDLER_CODES = ["run_unknown", "run_failed"] as const;
+
+export type ExecutorLinkCode =
+  | "executor_link_dir_invalid" | "executor_link_socket_invalid" | "executor_link_listen_failed"
+  | "executor_unavailable" | "executor_disconnected" | "executor_run_unknown" | "executor_run_failed" | "executor_call_failed";
+/** Message is exactly the fixed code. */
+export class ExecutorLinkError extends Error {
+  readonly code: ExecutorLinkCode;
+  constructor(code: ExecutorLinkCode) { super(code); this.name = "ExecutorLinkError"; this.code = code; }
+}
+
+// ------------------------------------------------------------------ schemas (shared with E3)
+
+const runRef = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
+const id256 = z.string().regex(/^[A-Za-z0-9_-]{1,256}$/);
+const jsonObject = z.record(z.string(), z.unknown());
+const deadlineAt = z.number().finite().nullable();
+const personalAction = z.object({ actionId: z.string().regex(/^[A-Za-z0-9._-]{1,128}$/), arguments: jsonObject }).strict();
+const authContext = { runRef, runtimeRunId: id256, executionRunId: id256, callId: id256, deadlineAt };
+
+export const linkSchemas = {
+  dispatchParams: z.object({
+    runRef, input: jsonObject,
+    personal: z.object({ policyInput: jsonObject, deadlineAt: z.number().finite() }).strict().nullable(),
+  }).strict(),
+  resumeParams: z.object({ runRef, input: jsonObject }).strict(),
+  runRefParams: z.object({ runRef }).strict(),
+  dispatched: z.object({ runtimeRunId: id256, taskId: id256 }).strict(),
+  status: z.object({ status: z.string().min(1).max(64) }).strict(),
+  empty: z.object({}).strict(),
+  final: z.object({
+    status: z.string().min(1).max(64), waitingStatus: z.string().min(1).max(64).optional(),
+    resultText: z.string().max(400_000).optional(),
+  }).strict(),
+  bindParams: z.object({ runRef, runtimeRunId: id256, executionRunId: id256 }).strict(),
+  authorizeParams: z.object({ ...authContext, action: personalAction, phase: z.enum(["pre", "post", "replay"]) }).strict(),
+  decision: z.discriminatedUnion("status", [
+    z.object({ status: z.literal("allow"), proofDigest: z.string().regex(/^[0-9a-f]{64}$/) }).strict(),
+    z.object({ status: z.literal("wait"), reason: z.enum(["account", "approval"]), waitRef: id256 }).strict(),
+    z.object({ status: z.literal("deny"), code: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/) }).strict(),
+  ]),
+  executeParams: z.object({
+    ...authContext, attemptId: id256, leaseGeneration: z.number().int().min(0), cancellationRevision: z.number().int().min(0),
+    action: personalAction,
+  }).strict(),
+  event: z.object({ kind: z.enum(["progress", "completed", "failed", "cancelled", "unknown_outcome"]), payload: jsonObject }).strict(),
+  readinessParams: z.object({ runRef, actionId: z.string().regex(/^[A-Za-z0-9._-]{1,128}$/) }).strict(),
+  readiness: z.object({ state: z.string().min(1).max(64), capabilityReady: z.boolean(), reason: z.string().max(256).nullable() }),
+  modelToken: z.object({ token: z.string().min(1).max(4096) }).strict(),
+} as const;
+
+export interface ExecutorReadinessView { state: string; capabilityReady: boolean; reason: string | null }
+export type ExecutorFinal = z.infer<typeof linkSchemas.final>;
+
+export interface ExecutorLinkServerOptions {
+  /** Directory holding `executor.sock`; must be owned by this uid, group `linkGroupGid`, mode exactly 0750. */
+  linkDir: string;
+  linkGroupGid: number;
+  secret: string | Uint8Array;
+  parentPort: PersonalExecutionPort;
+  /**
+   * Called with an admissionRef (minted by a dispatch's `bind`) whose run died with its session. Pass `(ref) => runs.end(ref)`: a callback (not the
+   * whole registry) keeps this module independent of the registry shape and lets E4 add its own retirement.
+   * Normal run ends are the owner's job (`releaseRun` + its own `runs.end`).
+   */
+  endRun: (admissionRef: string) => void;
+  /** Trusted view for inspection; receives the runRef only (the owner maps it to its own records). */
+  readiness: (trustedRun: { runRef: string }, actionId: string) => ExecutorReadinessView | Promise<ExecutorReadinessView>;
+  /** Fresh LLM-proxy token for the executor; called on every `model.token` request. */
+  modelToken: () => string | Promise<string>;
+  /**
+   * Called once per run lost to session end, bound or not, after `endRun` (if bound). It is the only signal for a run
+   * that never bound: E4 releases that run's store slot here. Runs the owner releases or whose dispatch fails are not reported.
+   */
+  onRunDropped?: (runRef: string) => void;
+  heartbeat?: { intervalMs: number; missLimit: number };
+  onSessionChange?: (live: boolean) => void;
+}
+
+export interface ExecutorLinkServer {
+  isLive(): boolean;
+  /** `personal` null: an ordinary run, every personal call from the executor for it is refused. */
+  dispatchRun(input: {
+    input: Record<string, unknown>;
+    /**
+     * `bind` runs exactly once, on the executor's first personal.bindRun for this run, with the Runtime ids; it returns
+     * the parent-issued admissionRef (E4: slot start/bind/assert + runs.register). If it throws the run stays refused.
+     * The admissionRef never leaves the parent.
+     */
+    personal: {
+      policyInput: Record<string, unknown>; deadlineAt: number;
+      bind: (ids: { runtimeRunId: string; executionRunId: string }) => Promise<string>;
+    } | null;
+  }): Promise<{ runRef: string; runtimeRunId: string; taskId: string }>;
+  /** Continue a parked run (same runRef/admission). */
+  resumeRun(runRef: string, input: Record<string, unknown>): Promise<{ runtimeRunId: string; taskId: string }>;
+  runStatus(runRef: string): Promise<{ status: string }>;
+  cancelRun(runRef: string): Promise<void>;
+  awaitRun(runRef: string): Promise<ExecutorFinal>;
+  /** Forget a finished run: the executor can no longer use its runRef. Does not call endRun. */
+  releaseRun(runRef: string): void;
+  /** "executor_disconnected" when the run died with its session (bounded memory); else null. */
+  failureOf(runRef: string): "executor_disconnected" | null;
+  stop(): void;
+}
+
+interface Bound { admissionRef: string; runtimeRunId: string; executionRunId: string }
+interface RunEntry {
+  bind: ((ids: { runtimeRunId: string; executionRunId: string }) => Promise<string>) | null;
+  binding: Promise<Bound> | null;
+  bound: Bound | null;
+  refused: boolean;
+}
+interface Session {
+  channel: LinkChannel | null; admitted: boolean; live: boolean; ended: boolean; runs: Map<string, RunEntry>;
+}
+
+const SOCKET_NAME = "executor.sock";
+const MAX_TOMBSTONES = 1000;
+const HANDSHAKE_MS = 5000;
+const deny = (code: string): PersonalAuthorityDecision => ({ status: "deny", code });
+const failedEvent = (code: string) => ({ kind: "failed" as const, payload: { error_code: code } });
+
+function verifyDir(linkDir: string, gid: number): void {
+  const bad = () => new ExecutorLinkError("executor_link_dir_invalid");
+  let st;
+  try { st = lstatSync(linkDir); } catch { throw bad(); }
+  if (st.isSymbolicLink() || !st.isDirectory()) throw bad();
+  if (st.uid !== process.getuid!() || st.gid !== gid || (st.mode & 0o7777) !== 0o750) throw bad();
+}
+function removeStaleSocket(path: string): void {
+  const bad = () => new ExecutorLinkError("executor_link_socket_invalid");
+  let st;
+  try { st = lstatSync(path); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw bad(); }
+  if (!st.isSocket() || st.uid !== process.getuid!()) throw bad();
+  try { unlinkSync(path); } catch { throw bad(); }
+}
+
+export async function startExecutorLinkServer(options: ExecutorLinkServerOptions): Promise<ExecutorLinkServer> {
+  verifyDir(options.linkDir, options.linkGroupGid);
+  const socketPath = join(options.linkDir, SOCKET_NAME);
+  removeStaleSocket(socketPath);
+
+  let current: Session | null = null;
+  const tombstones = new Map<string, "executor_disconnected">();
+  const heartbeat = options.heartbeat ?? { intervalMs: 5000, missLimit: 3 };
+  const port = options.parentPort;
+
+  const lookup = (session: Session, ref: string): RunEntry | null => (session.ended ? null : session.runs.get(ref) ?? null);
+
+  function endSession(session: Session): void {
+    if (session.ended) return;
+    session.ended = true;
+    const wasLive = session.live;
+    session.live = false;
+    if (current === session) current = null;
+    for (const [ref, entry] of session.runs) {
+      tombstones.set(ref, "executor_disconnected");
+      if (tombstones.size > MAX_TOMBSTONES) tombstones.delete(tombstones.keys().next().value!);
+      entry.refused = true;
+      if (entry.bound !== null) { try { options.endRun(entry.bound.admissionRef); } catch { /* the registry is best effort here */ } }
+      try { options.onRunDropped?.(ref); } catch { /* observer failure never blocks teardown */ }
+    }
+    session.runs.clear();
+    if (wasLive) { try { options.onSessionChange?.(false); } catch { /* observer failure never blocks teardown */ } }
+  }
+
+  /** The run's binding, only if it bound and the Runtime ids equal the bound ones. */
+  function boundFor(session: Session, ref: string, ids: { runtimeRunId: string; executionRunId: string }): Bound | null {
+    const entry = lookup(session, ref);
+    const b = entry && !entry.refused ? entry.bound : null;
+    return b && b.runtimeRunId === ids.runtimeRunId && b.executionRunId === ids.executionRunId ? b : null;
+  }
+  /** First call runs `bind` once (memoized); concurrent callers share it. A failure refuses the run for good. */
+  async function bindOnce(session: Session, ref: string, ids: { runtimeRunId: string; executionRunId: string }): Promise<Bound> {
+    ids = { runtimeRunId: ids.runtimeRunId, executionRunId: ids.executionRunId };
+    const entry = lookup(session, ref);
+    if (!entry || entry.refused || entry.bind === null) throw new Error("personal_binding_invalid");
+    if (entry.binding === null) {
+      const bind = entry.bind;
+      entry.binding = (async () => {
+        try {
+          const admissionRef = await bind(ids);
+          if (typeof admissionRef !== "string" || admissionRef === "") throw new Error("bind");
+          if (session.ended || entry.refused) { try { options.endRun(admissionRef); } catch { /* best effort */ } throw new Error("bind"); }
+          entry.bound = { admissionRef, ...ids };
+          return entry.bound;
+        } catch { entry.refused = true; throw new Error("personal_binding_invalid"); }
+      })();
+      entry.binding.catch(() => {});
+    }
+    const bound = await entry.binding;
+    if (bound.runtimeRunId !== ids.runtimeRunId || bound.executionRunId !== ids.executionRunId) throw new Error("personal_binding_invalid");
+    return bound;
+  }
+
+  function registerHandlers(session: Session, channel: LinkChannel): void {
+    channel.register("personal.bindRun", {
+      params: linkSchemas.bindParams, result: linkSchemas.empty, codes: ["personal_binding_invalid"],
+      async handler(p, ctx) {
+        const bound = await bindOnce(session, p.runRef, p);
+        try { await port.bindRun({ admissionRef: bound.admissionRef }, { runtimeRunId: p.runtimeRunId, executionRunId: p.executionRunId, signal: ctx.signal }); }
+        catch { throw new Error("personal_binding_invalid"); }
+        return {};
+      },
+    });
+    channel.register("personal.authorize", {
+      params: linkSchemas.authorizeParams, result: linkSchemas.decision, codes: [],
+      async handler(p, ctx) {
+        const bound = boundFor(session, p.runRef, p);
+        if (!bound) return deny("personal_binding_invalid");
+        try {
+          const decision = await port.authorize({ admissionRef: bound.admissionRef },
+            { runtimeRunId: p.runtimeRunId, executionRunId: p.executionRunId, callId: p.callId, deadlineAt: p.deadlineAt, signal: ctx.signal },
+            { actionId: p.action.actionId, arguments: p.action.arguments as never }, p.phase);
+          return linkSchemas.decision.parse(decision);
+        } catch { return deny("personal_authority_unavailable"); }
+      },
+    });
+    channel.register("personal.execute", {
+      params: linkSchemas.executeParams, stream: linkSchemas.event, codes: [],
+      async *handler(p, ctx) {
+        const bound = boundFor(session, p.runRef, p);
+        if (!bound) { yield failedEvent("personal_binding_invalid"); return; }
+        let terminal = false;
+        try {
+          const events = port.execute({ admissionRef: bound.admissionRef },
+            { runtimeRunId: p.runtimeRunId, executionRunId: p.executionRunId, callId: p.callId, deadlineAt: p.deadlineAt, signal: ctx.signal,
+              attemptId: p.attemptId, leaseGeneration: p.leaseGeneration, cancellationRevision: p.cancellationRevision },
+            { actionId: p.action.actionId, arguments: p.action.arguments as never });
+          for await (const raw of events) {
+            const event = linkSchemas.event.parse(raw);
+            if (event.kind !== "progress") terminal = true;
+            yield event;
+            if (terminal) return;
+          }
+        } catch { /* fall through to the uncertain terminal */ }
+        if (!terminal && !ctx.signal.aborted) yield { kind: "unknown_outcome" as const, payload: { error_code: "personal_driver_failed" } };
+      },
+    });
+    channel.register("inspection.readiness", {
+      params: linkSchemas.readinessParams, result: linkSchemas.readiness, codes: ["inspection_run_unknown", "inspection_readiness_failed"],
+      async handler(p) {
+        const entry = lookup(session, p.runRef);
+        if (!entry || entry.refused || entry.bound === null) throw new Error("inspection_run_unknown");
+        try { return linkSchemas.readiness.parse(await options.readiness({ runRef: p.runRef }, p.actionId)); }
+        catch { throw new Error("inspection_readiness_failed"); }
+      },
+    });
+    channel.register("model.token", {
+      params: linkSchemas.empty, result: linkSchemas.modelToken, codes: ["model_token_unavailable"],
+      async handler() {
+        try { return linkSchemas.modelToken.parse({ token: await options.modelToken() }); }
+        catch { throw new Error("model_token_unavailable"); }
+      },
+    });
+  }
+
+  const handlers = bunLinkSocketHandlers((transport) => {
+    const session: Session = { channel: null, admitted: false, live: false, ended: false, runs: new Map() };
+    const channel = new LinkChannel({
+      side: "server", secret: options.secret, transport,
+      admit: () => {
+        if (current !== null && !current.ended) return "link_busy";
+        current = session; session.admitted = true;
+        return null;
+      },
+      onClose: () => { clearTimeout(timer); if (session.admitted) endSession(session); },
+    });
+    session.channel = channel;
+    registerHandlers(session, channel);
+    const timer = setTimeout(() => { if (!session.live) channel.close(); }, HANDSHAKE_MS);
+    (timer as { unref?: () => void }).unref?.();
+    channel.ready.then(() => {
+      clearTimeout(timer);
+      if (session.ended || channel.isClosed) return;
+      session.live = true;
+      channel.startHeartbeat(heartbeat.intervalMs, heartbeat.missLimit);
+      try { options.onSessionChange?.(true); } catch { /* observer failure never blocks the session */ }
+    }, () => { clearTimeout(timer); });
+    return channel;
+  });
+
+  const previousUmask = process.umask(0o117);
+  let listener;
+  try { listener = Bun.listen({ unix: socketPath, socket: handlers }); }
+  catch { throw new ExecutorLinkError("executor_link_listen_failed"); }
+  finally { process.umask(previousUmask); }
+  try {
+    chownSync(socketPath, process.getuid!(), options.linkGroupGid);
+    chmodSync(socketPath, 0o660);
+    const st = lstatSync(socketPath);
+    if (!st.isSocket() || st.uid !== process.getuid!() || st.gid !== options.linkGroupGid || (st.mode & 0o777) !== 0o660) throw new Error("socket");
+  } catch {
+    listener.stop(true);
+    try { unlinkSync(socketPath); } catch { /* already gone */ }
+    throw new ExecutorLinkError("executor_link_socket_invalid");
+  }
+
+  // ------------------------------------------------------------ parent -> executor API
+
+  function liveSession(): Session {
+    if (current === null || !current.live || current.ended || current.channel === null) throw new ExecutorLinkError("executor_unavailable");
+    return current;
+  }
+  function mapError(session: Session, error: unknown): ExecutorLinkError {
+    if (session.ended) return new ExecutorLinkError("executor_disconnected");
+    if (error instanceof ExecutorLinkError) return error;
+    if (error instanceof LinkError) {
+      if (error.code === "link_closed" || error.code === "link_heartbeat_lost") return new ExecutorLinkError("executor_disconnected");
+      if (error.code === "run_unknown") return new ExecutorLinkError("executor_run_unknown");
+      if (error.code === "run_failed") return new ExecutorLinkError("executor_run_failed");
+    }
+    return new ExecutorLinkError("executor_call_failed");
+  }
+  async function rpc<T>(session: Session, method: string, params: unknown, schema: z.ZodType<T, z.ZodTypeDef, unknown>): Promise<T> {
+    try { return schema.parse(await session.channel!.call(method, params, { result: schema })); }
+    catch (error) { throw mapError(session, error); }
+  }
+  function ownRun(ref: string): { session: Session; entry: RunEntry } {
+    const session = liveSession();
+    const entry = lookup(session, ref);
+    if (!entry) throw new ExecutorLinkError("executor_run_unknown");
+    return { session, entry };
+  }
+
+  return {
+    isLive: () => current !== null && current.live && !current.ended,
+    async dispatchRun({ input, personal }) {
+      const session = liveSession();
+      const ref = randomBytes(24).toString("base64url");
+      const entry: RunEntry = { bind: personal?.bind ?? null, binding: null, bound: null, refused: false };
+      session.runs.set(ref, entry);
+      try {
+        const started = await rpc(session, "run.dispatch", {
+          runRef: ref, input, personal: personal === null ? null : { policyInput: personal.policyInput, deadlineAt: personal.deadlineAt },
+        }, linkSchemas.dispatched);
+        return { runRef: ref, ...started };
+      } catch (error) {
+        if (!session.ended) {
+          session.runs.delete(ref);
+          entry.refused = true;
+          // The caller owns what its `bind` created; end a ref that already bound so it cannot linger.
+          if (entry.bound !== null) { try { options.endRun(entry.bound.admissionRef); } catch { /* best effort */ } }
+          session.channel!.call("run.cancel", { runRef: ref }).catch(() => {});
+        }
+        throw error;
+      }
+    },
+    async resumeRun(ref, input) {
+      const { session } = ownRun(ref);
+      return await rpc(session, "run.resume", { runRef: ref, input }, linkSchemas.dispatched);
+    },
+    async runStatus(ref) {
+      const { session } = ownRun(ref);
+      return await rpc(session, "run.status", { runRef: ref }, linkSchemas.status);
+    },
+    async cancelRun(ref) {
+      const { session } = ownRun(ref);
+      await rpc(session, "run.cancel", { runRef: ref }, linkSchemas.empty);
+    },
+    async awaitRun(ref) {
+      const { session } = ownRun(ref);
+      return await rpc(session, "run.await", { runRef: ref }, linkSchemas.final);
+    },
+    releaseRun(ref) { current?.runs.delete(ref); },
+    failureOf: (ref) => tombstones.get(ref) ?? null,
+    stop() {
+      const session = current;
+      session?.channel?.close();
+      if (session) endSession(session);
+      listener.stop(true);
+      try { unlinkSync(socketPath); } catch { /* already gone */ }
+    },
+  };
+}
