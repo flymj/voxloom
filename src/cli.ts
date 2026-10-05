@@ -2466,6 +2466,11 @@ export async function runCli(
     if (command === "update") {
       return await updateCommand(args, invocation.json);
     }
+    if (command === "agent-executor") {
+      // The executor owns the process (runtime handles must not keep it alive): it never returns to the caller.
+      const { runAgentExecutor } = await import("./executor/executor-main.ts");
+      process.exit(await runAgentExecutor(args));
+    }
     if (command === "account-worker") {
       const options = parseOptions(args, ["--kind"]);
       const kind = required(options, "--kind");

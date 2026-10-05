@@ -62,7 +62,9 @@ const id256 = z.string().regex(/^[A-Za-z0-9_-]{1,256}$/);
 const jsonObject = z.record(z.string(), z.unknown());
 const deadlineAt = z.number().finite().nullable();
 const personalAction = z.object({ actionId: z.string().regex(/^[A-Za-z0-9._-]{1,128}$/), arguments: jsonObject }).strict();
-const authContext = { runRef, runtimeRunId: id256, executionRunId: id256, callId: id256, deadlineAt };
+// Runtime call/attempt ids look like `native:<runId>:<n>:<m>:<callId>[:attempt:<k>]`, so they need ':' and '.'.
+const callId = z.string().regex(/^[A-Za-z0-9_:.-]{1,256}$/);
+const authContext = { runRef, runtimeRunId: id256, executionRunId: id256, callId, deadlineAt };
 
 export const linkSchemas = {
   dispatchParams: z.object({
@@ -86,7 +88,7 @@ export const linkSchemas = {
     z.object({ status: z.literal("deny"), code: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/) }).strict(),
   ]),
   executeParams: z.object({
-    ...authContext, attemptId: id256, leaseGeneration: z.number().int().min(0), cancellationRevision: z.number().int().min(0),
+    ...authContext, attemptId: callId, leaseGeneration: z.number().int().min(0), cancellationRevision: z.number().int().min(0),
     action: personalAction,
   }).strict(),
   event: z.object({ kind: z.enum(["progress", "completed", "failed", "cancelled", "unknown_outcome"]), payload: jsonObject }).strict(),
