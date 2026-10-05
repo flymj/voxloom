@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -194,14 +195,17 @@ describe("console verifier", () => {
     const adminRoot = join(dir, "admin"), codeDir = join(dir, "code");
     mkdirSync(join(adminRoot, "control"), { recursive: true }); mkdirSync(codeDir);
     writeFileSync(join(codeDir, "voxloom.sha256"), `${SHA}  voxloom\n`);
-    const report: any = await runBoundaryProbes(config, seams());
+    const unitPath = join(dir, "voxloom-agent-executor.service");
+    writeFileSync(unitPath, "[Service]\nUser=voxloom-agent\n");
+    const unitDigest = createHash("sha256").update(readFileSync(unitPath)).digest("hex");
+    const report: any = await runBoundaryProbes(config, seams({ unitDigest: () => unitDigest }));
     report.createdAt = new Date(NOW - 86_400_000).toISOString();
     mutate(report);
     const path = join(adminRoot, "control", BOUNDARY_REPORT_FILE);
     writeFileSync(path, JSON.stringify(report), { mode: 0o600 });
     chmodSync(path, 0o600);
-    const opts = { adminRoot, codeDir, now: () => NOW, platform: "linux", env: {} };
-    return { dir, adminRoot, codeDir, path, opts };
+    const opts = { adminRoot, codeDir, now: () => NOW, platform: "linux", env: {}, unitPath, agentUid: 998 };
+    return { dir, adminRoot, codeDir, path, opts, unitPath };
   }
 
   test("a valid report is true", async () => expect(evaluateBoundaryReport((await fixture()).opts)).toBe("ok"));
@@ -231,8 +235,40 @@ describe("console verifier", () => {
     rmSync(join(f.codeDir, "voxloom.sha256")); expect(evaluateBoundaryReport(f.opts)).toBe("code_unreadable");
     writeFileSync(join(f.codeDir, "voxloom.sha256"), "garbage"); expect(evaluateBoundaryReport(f.opts)).toBe("code_unreadable");
   });
-  test("the code dir comes from VOXLOOM_EXECUTOR_CODE_DIR", async () => {
-    const f = await fixture(); expect(evaluateBoundaryReport({ adminRoot: f.adminRoot, now: f.opts.now, platform: "linux", env: { VOXLOOM_EXECUTOR_CODE_DIR: f.codeDir } })).toBe("ok");
+  test("the code dir, unit path and agent user come from the environment", async () => {
+    const f = await fixture();
+    expect(evaluateBoundaryReport({ adminRoot: f.adminRoot, now: f.opts.now, platform: "linux", agentUid: 998, env: { VOXLOOM_EXECUTOR_CODE_DIR: f.codeDir, VOXLOOM_EXECUTOR_UNIT_PATH: f.unitPath } })).toBe("ok");
+    // Without an override the installer path is used; it does not exist here, so the check fails closed.
+    expect(evaluateBoundaryReport({ adminRoot: f.adminRoot, now: f.opts.now, platform: "linux", agentUid: 998, env: { VOXLOOM_EXECUTOR_CODE_DIR: f.codeDir, VOXLOOM_EXECUTOR_UNIT_PATH: join(f.dir, "absent.service") } })).toBe("unit_unreadable");
+  });
+  test("the report must describe the unit that is installed now", async () => {
+    const f = await fixture();
+    writeFileSync(f.unitPath, "[Service]\nUser=root\n"); // changed after the probe ran
+    expect(evaluateBoundaryReport(f.opts)).toBe("unit_mismatch");
+    rmSync(f.unitPath);
+    expect(evaluateBoundaryReport(f.opts)).toBe("unit_unreadable");
+    const g = await fixture((r) => { r.unitDigest = null; });
+    expect(evaluateBoundaryReport(g.opts)).toBe("unit_unreadable");
+  });
+  test("macOS compares plistDigest, not unitDigest", async () => {
+    const dir = temp();
+    const plist = join(dir, "x.plist"); writeFileSync(plist, "<plist/>");
+    const digest = createHash("sha256").update("<plist/>").digest("hex");
+    const f = await fixture((r) => { r.platform = "darwin"; r.probes = r.probes.filter((p: any) => !p.id.startsWith("console_proc")); r.probes.push({ id: "console_attach", expect: "deny", outcome: "denied", passed: true }); delete r.unitDigest; r.plistDigest = digest; });
+    expect(evaluateBoundaryReport({ ...f.opts, platform: "darwin", unitPath: plist })).toBe("ok");
+    expect(evaluateBoundaryReport({ ...f.opts, platform: "darwin", unitPath: f.unitPath })).toBe("unit_mismatch");
+  });
+  test("the report's uid must be the executor account's uid", async () => {
+    const f = await fixture();
+    expect(evaluateBoundaryReport({ ...f.opts, agentUid: 999 })).toBe("agent_uid_mismatch");
+    // A report produced by the console's own uid proves nothing about the executor account.
+    const own = process.getuid!();
+    const g = await fixture((r) => { r.uid = own; });
+    expect(evaluateBoundaryReport({ ...g.opts, agentUid: own })).toBe("agent_uid_mismatch");
+    // Cannot resolve the account: fail closed.
+    expect(evaluateBoundaryReport({ ...f.opts, agentUid: null })).toBe("agent_unknown");
+    expect(evaluateBoundaryReport({ ...f.opts, agentUid: undefined, env: { VOXLOOM_EXECUTOR_AGENT_USER: "no-such-account-xyz" } })).toBe("agent_unknown");
+    expect(evaluateBoundaryReport({ ...f.opts, agentUid: undefined, env: { VOXLOOM_EXECUTOR_AGENT_USER: "bad name!" } })).toBe("agent_unknown");
   });
   test("too old, in the future, and a configurable max age", async () => {
     expect(evaluateBoundaryReport((await fixture((r) => { r.createdAt = new Date(NOW - 31 * 86_400_000).toISOString(); })).opts)).toBe("report_stale");
@@ -270,6 +306,67 @@ describe("verify-agent-boundary.sh", () => {
     expect(result.stdout).toContain("control/executor-boundary-report.json (0600");
     expect(result.stdout).toContain("dry-run: nothing was run or changed");
     expect(readdirSync(dir)).toEqual([]);
+  });
+  describe("probe output and installation", () => {
+    function harness(probeBody: string) {
+      const dir = temp();
+      const bin = join(dir, "bin"), code = join(dir, "code"), adminRoot = join(dir, "admin");
+      mkdirSync(bin); mkdirSync(code); mkdirSync(join(adminRoot, "control"), { recursive: true });
+      // A stand-in for `sudo -H -u <user> -- cmd...`: runs cmd as the current user.
+      writeFileSync(join(bin, "sudo"), '#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n', { mode: 0o755 });
+      writeFileSync(join(code, "voxloom"), `#!/bin/sh\n${probeBody}\n`, { mode: 0o755 });
+      const dest = join(adminRoot, "control", BOUNDARY_REPORT_FILE);
+      const run = () => spawnSync("bash", [script, "--admin-root", adminRoot, "--admin-home", dir, "--code-dir", code, "--console-pid", "4242", "--link", "/tmp/none.sock"],
+        { encoding: "utf8", env: { PATH: `${bin}:${process.env.PATH ?? ""}`, HOME: dir, TMPDIR: join(dir, "no-such-tmp") } });
+      return { dir, adminRoot, dest, run };
+    }
+    test("installs the report read from the probe's stdout, mode 0600, and leaves no scratch behind", () => {
+      if (process.getuid?.() === 0) return;
+      const h = harness(`echo '{"ok":true}'; echo "args: $*" >&2; exit 0`);
+      writeFileSync(h.dest, "old");
+      const result = h.run();
+      expect(result.status).toBe(0);
+      expect(readFileSync(h.dest, "utf8")).toBe('{"ok":true}\n');
+      expect(statSync(h.dest).mode & 0o777).toBe(0o600);
+      expect(readdirSync(join(h.adminRoot, "control"))).toEqual([BOUNDARY_REPORT_FILE]);
+      expect(result.stderr).toContain("--out -");
+    });
+    test("installs nothing and removes a stale report when the probe exits non-zero", () => {
+      if (process.getuid?.() === 0) return;
+      const h = harness(`echo '{"ok":false}'; exit 1`);
+      writeFileSync(h.dest, "stale");
+      const result = h.run();
+      expect(result.status).toBe(1);
+      expect(existsSync(h.dest)).toBe(false);
+      expect(readdirSync(join(h.adminRoot, "control"))).toEqual([]);
+    });
+    test("installs nothing when a zero-exit probe prints something that is not JSON", () => {
+      if (process.getuid?.() === 0) return;
+      const h = harness("echo not-json; exit 0");
+      const result = h.run();
+      expect(result.status).toBe(1);
+      expect(existsSync(h.dest)).toBe(false);
+    });
+    test("the script never uses a shared or world-writable directory", () => {
+      const text = readFileSync(script, "utf8");
+      expect(text).not.toContain("chmod 0733");
+      expect(text).not.toMatch(/mktemp -d\s*\)/u);
+    });
+  });
+  test("verify-boundary prints the report on stdout by default and `--out -`; the summary goes to stderr", async () => {
+    const lines: string[] = [];
+    const out: string[] = [];
+    const args = ["--admin-root", "/adm/root", "--admin-home", "/adm", "--link", "/run/l/executor.sock", "--console-pid", "4242", "--executor-root", "/agent"];
+    for (const extra of [[], ["--out", "-"]]) {
+      out.length = 0;
+      // Fake seams are only reachable through runBoundaryProbes; here the system seams run against paths that do not exist.
+      const code = await runVerifyBoundary([...args, ...extra], createSystemSeams(), (line) => lines.push(line), (text) => out.push(text));
+      expect(code).toBe(1);
+      expect(boundaryReportSchema.parse(JSON.parse(out.join(""))).ok).toBe(false);
+    }
+    expect(lines.join("")).toContain("boundary NOT verified");
+    expect(parseVerifyBoundaryArgs([...args, "--out", "relative"])).toBeNull();
+    expect(parseVerifyBoundaryArgs(args)?.out).toBe("-");
   });
   test("usage errors exit 64", () => {
     expect(spawnSync("bash", [script, "--dry-run"], { encoding: "utf8" }).status).toBe(64);

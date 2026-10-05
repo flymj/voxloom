@@ -316,7 +316,11 @@ export class PersonalToolsService implements PersonalHttpService {
         return;
       }
       final = status === "completed" ? "completed" : status === "cancelled" ? "cancelled" : "failed";
-    } catch { final = "failed"; }
+    } catch {
+      final = "failed";
+      // A parked run whose resume failed (gate closed, link lost, bad reply) is still alive in the executor: stop it before the task is retired.
+      await this.#cancelRun(tracked);
+    }
     finally { if (!parked) this.#finish(tracked, final); }
   }
 
@@ -356,7 +360,8 @@ export class PersonalToolsService implements PersonalHttpService {
       // Revoked (or already failed, e.g. its binding was refused) while the dispatch call was in flight.
       if (this.#revoked(tracked) || tracked.final !== null) await this.#cancelRun(tracked);
     } else {
-      await link.resumeRun(tracked.runRef, wire);
+      // replyTask refreshed tracked.deadlineAt for this execution; the link clamps the executor's clock to it.
+      await link.resumeRun(tracked.runRef, wire, tracked.deadlineAt);
     }
     const runRef = tracked.runRef;
     const done = await link.awaitRun(runRef);

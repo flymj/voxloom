@@ -40,7 +40,7 @@ import { Registry } from "../storage/registry.ts";
 import { RoutineServiceError } from "../automation/routine-service.ts";
 import { AgentSkillCatalogAdminError, parseAgentSkillCatalogQuery, type AgentSkillApplyInput } from "../skills/skill-catalog-admin.ts";
 import { handleAccountAdminRequest } from "../accounts/admin-api.ts";
-import { ensureLlmProxy, revokeLlmProxyToken } from "./llm-proxy.ts";
+import { ensureLlmProxy, revokeLlmProxyToken, type LlmProxyHandle } from "./llm-proxy.ts";
 import { createReportBoundaryVerifier } from "../executor/boundary-check.ts";
 import { buildExecutorModelConfig, startExecutorLinkServer, type ExecutorLinkServer } from "../executor/link-server.ts";
 import { AccountHttp } from "../accounts/http.ts";
@@ -679,6 +679,33 @@ export interface ResolvedExecutorConfig { linkDir: string; linkGroupGid: number;
 /** Principal the executor's LLM proxy token is issued to. */
 export const EXECUTOR_LLM_PRINCIPAL = "agent-executor";
 
+/**
+ * Per-session executor LLM token. Every NEW executor session revokes the previous token and issues a fresh one
+ * (and the end of a session revokes it), so a token the previous session's code or model commands saw stops
+ * working as soon as the executor reconnects. `modelToken` returns the current session's token.
+ */
+export function createExecutorTokenSource(proxyFor: () => LlmProxyHandle): {
+  modelToken: () => { token: string; url: string };
+  onSessionChange: (live: boolean) => void;
+} {
+  // The proxy that served the live session; its end revokes on that same proxy and never starts or borrows another.
+  let held: LlmProxyHandle | null = null;
+  return {
+    // The proxy's CURRENT origin travels with the token; the link schema refuses anything but loopback http.
+    modelToken: () => { const proxy = proxyFor(); return { token: proxy.issueToken(EXECUTOR_LLM_PRINCIPAL), url: proxy.url }; },
+    onSessionChange: (live) => {
+      if (live) {
+        held = proxyFor();
+        held.revokeToken(EXECUTOR_LLM_PRINCIPAL);
+        held.issueToken(EXECUTOR_LLM_PRINCIPAL);
+        return;
+      }
+      held?.revokeToken(EXECUTOR_LLM_PRINCIPAL);
+      held = null;
+    },
+  };
+}
+
 function groupGid(name: string): number | null {
   try {
     for (const line of readFileSync("/etc/group", "utf8").split("\n")) {
@@ -734,11 +761,7 @@ export async function startPersonalExecutorLink(input: {
       parentPort: input.callbacks.parentPort, endRun: input.callbacks.endRun, readiness: input.callbacks.readiness,
       onRunDropped: input.callbacks.onRunDropped,
       modelConfig: () => buildExecutorModelConfig(input.platformRoot),
-      modelToken: () => {
-        const proxy = ensureLlmProxy(input.platformRoot);
-        // The proxy's CURRENT origin travels with the token; the link schema refuses anything but loopback http.
-        return { token: proxy.issueToken(EXECUTOR_LLM_PRINCIPAL), url: proxy.url };
-      },
+      ...createExecutorTokenSource(() => ensureLlmProxy(input.platformRoot)),
     });
   } catch (error) {
     const code = error instanceof Error && /^executor_[a-z_]+$/u.test(error.message) ? error.message : "executor_link_failed";

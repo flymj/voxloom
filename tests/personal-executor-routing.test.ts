@@ -553,6 +553,22 @@ describe("bind lifecycle (stub link)", () => {
     expect(f.side.runtimeSlotPhase(A, id)).toBe("closed");
   });
 
+  test("the gate closing while a run is parked: the reply fails the task and cancels the executor-side run first", async () => {
+    let open = true;
+    const f = stubFixture(() => open);
+    const id = (await f.service.createTask(A, f.input())).request.requestId;
+    await until(() => f.state.binds.length === 1);
+    await f.state.binds[0]!(ids);
+    f.state.await.resolve({ status: "running", waitingStatus: "waiting_user", resultText: "Which project?" });
+    const parked = await (async () => { await until(async () => (await f.service.task(A, id)).status === "waiting_for_input"); return f.service.task(A, id); })();
+    expect(f.state.cancelled).toBe(0);
+    open = false;
+    await f.service.replyTask(A, id, parked.request.revision, "Orion");
+    await until(async () => (await f.service.task(A, id)).status === "failed");
+    expect(f.state.cancelled).toBeGreaterThanOrEqual(1);
+    expect(f.side.runtimeSlotPhase(A, id)).toBe("closed");
+  });
+
   test("a bind that throws midway undoes its partial work: task failed, slot closed, run cancelled", async () => {
     const f = stubFixture();
     const id = (await f.service.createTask(A, f.input())).request.requestId;

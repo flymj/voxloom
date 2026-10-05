@@ -1,6 +1,7 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync, copyFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const root = join(import.meta.dir, "..");
@@ -55,13 +56,20 @@ describe("agent executor deployment scripts", () => {
     expect(text).toContain("+ useradd --system --gid voxloom-agent --home-dir /var/lib/voxloom-agent --no-create-home --shell /usr/sbin/nologin voxloom-agent");
     expect(text).toContain("+ usermod -aG voxloom-link alice");
     expect(text).toContain("+ install -d -m 0700 -o voxloom-agent -g voxloom-agent /var/lib/voxloom-agent");
-    expect(text).toContain("+ install -m 0755 -o root -g root /bin/sh /usr/local/lib/voxloom-agent/voxloom.new");
+    // The admin-chosen binary is read AS the admin into a root-created file; root never opens the admin path.
+    expect(text).toContain("+ runuser -u alice -- cat -- /bin/sh");
+    expect(text).toContain("+ mv -f /usr/local/lib/voxloom-agent/voxloom.new /usr/local/lib/voxloom-agent/voxloom");
+    expect(text.some((line) => line.startsWith("+ install -m 0755 -o root -g root /bin/sh"))).toBe(false);
     expect(text).toContain("+ write /etc/voxloom-agent/link-secret (mode 0400, owner root:root)");
-    expect(text).toContain("+ write /home/alice/.voxloom/data/control/executor-link-secret (mode 0600, owner alice:alice)");
-    expect(text).toContain("+ install -d -m 0700 -o alice -g alice /home/alice/.voxloom/data/control");
+    // Admin-owned paths are written as the admin, never by root.
+    expect(text).toContain("+ write /home/alice/.voxloom/data/control/executor-link-secret (mode 0600, written as alice)");
+    expect(text).toContain("+ runuser -u alice -- mkdir -p -- /home/alice/.voxloom/data/control");
+    expect(text).toContain("+ runuser -u alice -- chmod 0700 -- /home/alice/.voxloom/data/control");
+    expect(text).toContain("+ runuser -u alice -- mkdir -p -- /home/alice/.config/systemd/user/voxloom-console.service.d");
+    expect(text.some((line) => /^\+ (install|chown|chmod) .*\/home\/alice/u.test(line))).toBe(false);
     expect(text).toContain("+ systemd-tmpfiles --create /etc/tmpfiles.d/voxloom-link.conf");
     expect(text).toContain("+ systemctl enable --now voxloom-agent-executor.service");
-    expect(text).toContain("+ write /home/alice/.config/systemd/user/voxloom-console.service.d/executor.conf (mode 0644, owner alice:alice)");
+    expect(text).toContain("+ write /home/alice/.config/systemd/user/voxloom-console.service.d/executor.conf (mode 0644, written as alice)");
     expect(text).toContain("Environment=VOXLOOM_EXECUTOR_LINK_DIR=/run/voxloom-link");
     expect(text).toContain("Environment=VOXLOOM_EXECUTOR_LINK_GROUP=voxloom-link");
     expect(text).toContain("Environment=VOXLOOM_EXECUTOR_SECRET_FILE=/home/alice/.voxloom/data/control/executor-link-secret");
@@ -109,13 +117,18 @@ describe("agent executor deployment scripts", () => {
       "+ write /Library/LaunchDaemons/com.voxloom.agent-executor.plist (mode 0644, owner root:wheel)",
       "+ launchctl bootstrap system /Library/LaunchDaemons/com.voxloom.agent-executor.plist",
       "+ write /Library/Application Support/VoxLoom/agent-secret/link-secret (mode 0400, owner voxloom-agent:voxloom-agent)",
-      "+ write /Users/alice/.voxloom/control/executor-link-secret (mode 0600, owner alice:staff)",
+      // root:wheel 0755: the agent can read its secret file but cannot rename or replace anything in the directory.
+      "+ install -d -m 0755 -o root -g wheel /Library/Application\\ Support/VoxLoom/agent-secret",
+      "+ write /Users/alice/.voxloom/control/executor-link-secret (mode 0600, written as alice)",
+      "+ sudo -n -u alice -- mkdir -p -- /Users/alice/.voxloom/control",
+      "+ sudo -n -u alice -- cat -- /bin/sh",
       "+ install -d -m 0700 -o voxloom-agent -g voxloom-agent /Library/Application\\ Support/VoxLoom/agent",
       "+ install -d -m 0750 -o alice -g voxloom-link /Library/Application\\ Support/VoxLoom/link",
       "+ dscl . -create /Users/voxloom-agent IsHidden 1",
       "+ dseditgroup -o edit -a alice -t user voxloom-link",
-      "+ install -m 0755 -o root -g wheel /bin/sh /usr/local/lib/voxloom-agent/voxloom.new",
+      "+ mv -f /usr/local/lib/voxloom-agent/voxloom.new /usr/local/lib/voxloom-agent/voxloom",
     ]) expect(text).toContain(expected);
+    expect(text).not.toContain("+ install -d -m 0700 -o voxloom-agent -g voxloom-agent /Library/Application\\ Support/VoxLoom/agent-secret");
     expect(text.filter((line) => line.startsWith("+ sudo -u voxloom-agent test -r /Users/alice/.voxloom ")).length).toBe(2);
     expect(out).toContain("<registration secret: 32 random bytes as hex, not shown>");
     expect(out).not.toMatch(/@[A-Z_]+@/u);
@@ -150,8 +163,9 @@ describe("agent executor deployment scripts", () => {
     const { status, out } = run(updater, ["--dry-run", "--source-binary", "/bin/sh"]);
     expect(status).toBe(0);
     const text = lines(out);
-    expect(text.some((line) => line.startsWith("+ verify /bin/sh is a regular file (not a symlink) owned by root or the recorded admin user"))).toBe(true);
-    expect(text).toContain("+ install -m 0755 -o root -g root /bin/sh /usr/local/lib/voxloom-agent/voxloom.new");
+    expect(text.some((line) => line.startsWith("+ read /bin/sh as the recorded admin user, never as root"))).toBe(true);
+    expect(text.some((line) => line.startsWith("+ runuser -u ") && line.endsWith("-- cat -- /bin/sh"))).toBe(true);
+    expect(text.some((line) => line.startsWith("+ install ") && line.includes("/bin/sh"))).toBe(false);
     expect(text).toContain("+ mv -f /usr/local/lib/voxloom-agent/voxloom.new /usr/local/lib/voxloom-agent/voxloom");
     expect(text).toContain("+ write /usr/local/lib/voxloom-agent/voxloom.sha256 (mode 0644, owner root:root)");
     expect(text).toContain("+ systemctl restart voxloom-agent-executor.service");
@@ -201,5 +215,158 @@ describe("agent executor deployment scripts", () => {
       expect(result.err).toMatch(script === linux ? /must run as root/u : /must run as root|for macOS/u);
     }
     expect(readdirSync(join(dir, "linux")).sort()).toEqual(["install.sh", "uninstall.sh", "update-code.sh", "voxloom-agent-executor.service", "voxloom-link.tmpfiles.conf"]);
+  });
+});
+
+/**
+ * The root-side helpers run as the current user in temp dirs: "root" is the current account (AE_ROOT_USER/GROUP) and
+ * ae_as_user is replaced by a logging pass-through, so what is checked is the sequencing and the validation, not
+ * privilege itself. Real privilege separation is verified by reading the scripts (see the README).
+ */
+describe("root-side helpers (scratch probes, no root needed)", () => {
+  const common = join(dir, "common.sh");
+  const me = spawnSync("id", ["-un"], { encoding: "utf8" }).stdout.trim();
+  const myGroup = spawnSync("id", ["-gn"], { encoding: "utf8" }).stdout.trim();
+  const temps: string[] = [];
+  const scratch = () => { const d = mkdtempSync(join(tmpdir(), "ae-probe-")); temps.push(d); return d; };
+  afterAll(() => { for (const d of temps.splice(0)) rmSync(d, { recursive: true, force: true }); });
+
+  function bash(script: string, work: string, extraEnv: Record<string, string> = {}) {
+    const prelude = `set -euo pipefail
+source ${JSON.stringify(common)}
+AE_ROOT_USER=${me}; AE_ROOT_GROUP=${myGroup}; AE_ADMIN_USER=${me}; AE_DRY_RUN=0
+LOG=${JSON.stringify(join(work, "as.log"))}
+ae_as_user() { local u="$1"; shift; printf 'AS:%s %s\\n' "$u" "$*" >>"$LOG"; "$@"; }
+`;
+    const result = spawnSync("bash", ["-c", prelude + script], { encoding: "utf8", env: { PATH: process.env.PATH ?? "" } });
+    return { status: result.status, out: result.stdout, err: result.stderr, log: existsSync(join(work, "as.log")) ? readFileSync(join(work, "as.log"), "utf8") : "" };
+  }
+  const codeDir = (work: string) => { const d = join(work, "code"); mkdirSync(d, { mode: 0o755 }); chmodSync(d, 0o755); return d; };
+
+  test("refresh copies the source through the admin, hashes the copy, installs 0755 atomically and is idempotent", () => {
+    const work = scratch(), code = codeDir(work), src = join(work, "src-bin");
+    copyFileSync("/bin/sh", src);
+    const first = bash(`ae_refresh_code ${src} ${code}; echo "changed=$AE_CODE_CHANGED sha=$AE_STAGED_SHA"`, work);
+    expect(first.err).toBe("");
+    const sha = spawnSync("sha256sum", [join(code, "voxloom")], { encoding: "utf8" }).stdout.split(" ")[0];
+    expect(first.out).toContain(`changed=1 sha=${sha}`);
+    expect(statSync(join(code, "voxloom")).mode & 0o7777).toBe(0o755);
+    expect(first.log).toContain(`AS:${me} cat -- ${src}`);
+    expect(readdirSync(code)).toEqual(["voxloom"]);
+    const again = bash(`ae_refresh_code ${src} ${code}; echo "changed=$AE_CODE_CHANGED"`, work);
+    expect(again.out).toContain("changed=0");
+    expect(readdirSync(code)).toEqual(["voxloom"]);
+  });
+
+  test("the source is only ever opened by the admin runner, so a path swapped to a symlink gains root nothing", () => {
+    if (process.getuid?.() === 0) return; // root reads mode 000 files; this probe needs an unprivileged "admin"
+    const work = scratch(), code = codeDir(work);
+    const secret = join(work, "shadow");
+    writeFileSync(secret, "root:x:0\n", { mode: 0o000 });
+    const link = join(work, "bin-link");
+    symlinkSync(secret, link);
+    // The runner stands in for the admin: it cannot read the target, so the staging fails and nothing lands.
+    const result = bash(`ae_refresh_code ${link} ${code}`, work);
+    expect(result.status).not.toBe(0);
+    expect(readdirSync(code)).toEqual([]);
+    expect(result.log).toContain(`cat -- ${link}`);
+    // The script text must never read the source as root.
+    const text = readFileSync(common, "utf8");
+    const stage = text.slice(text.indexOf("ae_stage_binary()"), text.indexOf("ae_refresh_code()"));
+    expect(stage).not.toMatch(/\binstall\b.*"\$src"/u);
+    expect(stage).not.toMatch(/\bcp\b/u);
+  });
+
+  test("an empty or non-executable source is refused and leaves the code dir clean", () => {
+    const work = scratch(), code = codeDir(work);
+    const empty = join(work, "empty"); writeFileSync(empty, "");
+    const text = join(work, "text"); writeFileSync(text, "just some words\n");
+    for (const bad of [empty, text]) {
+      const result = bash(`ae_refresh_code ${bad} ${code}`, work);
+      expect({ bad, status: result.status }).toEqual({ bad, status: 1 });
+      expect(readdirSync(code)).toEqual([]);
+    }
+    const script = join(work, "script"); writeFileSync(script, "#!/bin/sh\nexit 0\n");
+    expect(bash(`ae_refresh_code ${script} ${code}`, work).status).toBe(0);
+  });
+
+  test("a code dir that others can write, or that is not root-owned, is refused", () => {
+    const work = scratch(), code = codeDir(work), src = join(work, "src-bin");
+    copyFileSync("/bin/sh", src);
+    chmodSync(code, 0o775);
+    expect(bash(`ae_refresh_code ${src} ${code}`, work).status).toBe(1);
+    chmodSync(code, 0o755);
+    const foreign = bash(`AE_ROOT_USER=somebody-else; ae_refresh_code ${src} ${code}`, work);
+    expect(foreign.status).toBe(1);
+    expect(foreign.err).toContain("must be owned by somebody-else");
+    expect(readdirSync(code)).toEqual([]);
+  });
+
+  test("secrets: written 0400 through a temp file in a closed directory, never in a writable one", () => {
+    const work = scratch(), sdir = join(work, "secret-dir");
+    mkdirSync(sdir, { mode: 0o755 }); chmodSync(sdir, 0o755);
+    const value = "ab".repeat(32);
+    const ok = bash(`AE_SECRET=${value}; ae_write_secret ${sdir}/link-secret 0400 ${me} ${myGroup}`, work);
+    expect(ok.status).toBe(0);
+    expect(readFileSync(join(sdir, "link-secret"), "utf8")).toBe(`${value}\n`);
+    expect(statSync(join(sdir, "link-secret")).mode & 0o7777).toBe(0o400);
+    expect(readdirSync(sdir)).toEqual(["link-secret"]);
+    chmodSync(sdir, 0o777);
+    const bad = bash(`AE_SECRET=${value}; ae_write_secret ${sdir}/other 0400 ${me} ${myGroup}`, work);
+    expect(bad.status).toBe(1);
+    expect(existsSync(join(sdir, "other"))).toBe(false);
+  });
+
+  test("an existing secret is reused only when it is a plain file with the expected owner, mode and shape", () => {
+    const work = scratch(), sdir = join(work, "secret-dir");
+    mkdirSync(sdir, { mode: 0o755 }); chmodSync(sdir, 0o755);
+    const value = "cd".repeat(32), file = join(sdir, "link-secret");
+    const read = () => bash(`ae_read_existing_secret ${file} ${me} 400`, work);
+    writeFileSync(file, `${value}\n`, { mode: 0o400 });
+    expect(read()).toMatchObject({ status: 0, out: value });
+    expect(bash(`ae_read_existing_secret ${file} someone-else 400`, work).status).toBe(1);
+    chmodSync(file, 0o640);
+    expect(read().status).toBe(1);
+    chmodSync(file, 0o400);
+    const real = join(work, "real-secret"); writeFileSync(real, `${value}\n`, { mode: 0o400 });
+    rmSync(file); symlinkSync(real, file);
+    expect(read().status).toBe(1); // a symlink is never followed, even to a perfect file
+    rmSync(file); writeFileSync(file, "not-hex\n", { mode: 0o400 });
+    expect(read().status).toBe(1);
+    rmSync(file);
+    expect(read().status).toBe(1);
+  });
+
+  test("a secret directory that is a symlink or foreign is replaced, never adopted", () => {
+    const work = scratch(), target = join(work, "elsewhere"), sdir = join(work, "agent-secret");
+    mkdirSync(target); writeFileSync(join(target, "link-secret"), "keep\n");
+    symlinkSync(target, sdir);
+    const result = bash(`ae_secure_root_dir ${sdir} 0755; echo reset=$AE_DIR_RESET`, work);
+    expect(result.status).toBe(0);
+    expect(result.out).toContain("reset=1");
+    expect(statSync(sdir).isDirectory()).toBe(true);
+    expect(spawnSync("test", ["-L", sdir]).status).toBe(1);
+    expect(readdirSync(sdir)).toEqual([]);
+    expect(readFileSync(join(target, "link-secret"), "utf8")).toBe("keep\n"); // the symlink target was not touched
+    expect(bash(`ae_secure_root_dir ${sdir} 0755; echo reset=$AE_DIR_RESET`, work).out).toContain("reset=0");
+  });
+
+  test("admin-side writes go through the admin runner; the secret value never reaches an argument list", () => {
+    const work = scratch(), control = join(work, "data", "control");
+    mkdirSync(join(work, "data"));
+    const value = "ef".repeat(32);
+    const result = bash(`ae_admin_private_dir ${control}
+AE_SECRET=${value}; ae_admin_write_secret ${control}/executor-link-secret 0600
+ae_admin_write_file ${control}/note.conf 0644 "line one"`, work);
+    expect(result.err).toBe("");
+    expect(result.status).toBe(0);
+    expect(statSync(control).mode & 0o777).toBe(0o700);
+    expect(readFileSync(join(control, "executor-link-secret"), "utf8")).toBe(`${value}\n`);
+    expect(statSync(join(control, "executor-link-secret")).mode & 0o777).toBe(0o600);
+    expect(readFileSync(join(control, "note.conf"), "utf8")).toBe("line one\n");
+    expect(statSync(join(control, "note.conf")).mode & 0o777).toBe(0o644);
+    expect(readdirSync(control).sort()).toEqual(["executor-link-secret", "note.conf"]);
+    expect(result.log).toContain("mkdir -p --");
+    expect(result.log).not.toContain(value);
   });
 });

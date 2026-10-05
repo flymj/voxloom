@@ -1,10 +1,12 @@
 /**
  * Agent executor boundary verification (Task E6).
  *
- * `voxloom agent-executor verify-boundary --admin-root P --admin-home P --link SOCKET --console-pid N --out FILE
- *   [--executor-root P]`
- * runs AS the executor account (`sudo -u voxloom-agent`, see scripts/verify-agent-boundary.sh) and writes a JSON
- * report. Exit 0 only when every probe matched its expectation; 1 when the report was written but is not ok;
+ * `voxloom agent-executor verify-boundary --admin-root P --admin-home P --link SOCKET --console-pid N
+ *   [--out FILE|-] [--executor-root P]`
+ * runs AS the executor account (`sudo -u voxloom-agent`, see scripts/verify-agent-boundary.sh) and emits a JSON
+ * report: on stdout by default (or `--out -`), which is what the admin script captures, so no shared writable
+ * directory is needed and the report cannot be forged by another local user; `--out FILE` creates a new file.
+ * The human-readable summary goes to stderr when the report is on stdout. Exit 0 only when every probe matched its expectation; 1 when the report was written but is not ok;
  * 64 for a usage error (fixed code on stderr, nothing else).
  *
  * Probes are evaluated strictly: a negative probe passes only on EACCES/EPERM (the kernel refusing us). Any other
@@ -39,6 +41,38 @@ export const DEFAULT_MAX_REPORT_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 export const DEFAULT_VERIFIER_CACHE_MS = 60_000;
 const LINUX_UNIT_PATH = "/etc/systemd/system/voxloom-agent-executor.service";
 const MACOS_PLIST_PATH = "/Library/LaunchDaemons/com.voxloom.agent-executor.plist";
+export const DEFAULT_AGENT_USER = "voxloom-agent";
+
+/** Installed unit (Linux) or plist (macOS) path; the env override exists for non-default installs and tests. */
+export function installedUnitPath(platform: string, env: Record<string, string | undefined> = process.env): string {
+  return platform === "darwin"
+    ? env.VOXLOOM_EXECUTOR_PLIST_PATH || MACOS_PLIST_PATH
+    : env.VOXLOOM_EXECUTOR_UNIT_PATH || LINUX_UNIT_PATH;
+}
+
+function sha256File(path: string): string {
+  const hash = createHash("sha256");
+  const fd = openSync(path, "r");
+  try {
+    const chunk = Buffer.allocUnsafe(1 << 20);
+    for (;;) {
+      const n = readSync(fd, chunk, 0, chunk.length, null);
+      if (n === 0) break;
+      hash.update(chunk.subarray(0, n));
+    }
+  } finally { closeSync(fd); }
+  return hash.digest("hex");
+}
+
+/** uid of the executor account (`id -u`), or null when it cannot be determined. */
+export function resolveAgentUid(env: Record<string, string | undefined> = process.env): number | null {
+  const user = env.VOXLOOM_EXECUTOR_AGENT_USER || DEFAULT_AGENT_USER;
+  if (!/^[a-z_][a-z0-9_-]{0,31}$/u.test(user)) return null;
+  const result = spawnSync("/usr/bin/id", ["-u", user], { encoding: "utf8", timeout: 5_000 });
+  if (result.error || result.status !== 0) return null;
+  const text = result.stdout.trim();
+  return /^[0-9]{1,10}$/u.test(text) ? Number(text) : null;
+}
 const PROBE_PREFIX = ".voxloom-boundary-probe";
 
 // ------------------------------------------------------------------ report schema
@@ -125,19 +159,7 @@ function codeOf(error: unknown): string {
 const fdCall = (path: string, flags: number) => { closeSync(openSync(path, flags)); };
 
 export function createSystemSeams(): BoundarySeams {
-  const sha = (path: string): string => {
-    const hash = createHash("sha256");
-    const fd = openSync(path, "r");
-    try {
-      const chunk = Buffer.allocUnsafe(1 << 20);
-      for (;;) {
-        const n = readSync(fd, chunk, 0, chunk.length, null);
-        if (n === 0) break;
-        hash.update(chunk.subarray(0, n));
-      }
-    } finally { closeSync(fd); }
-    return hash.digest("hex");
-  };
+  const sha = sha256File;
   return {
     platform: process.platform,
     uid: process.getuid?.() ?? -1,
@@ -217,7 +239,7 @@ export function createSystemSeams(): BoundarySeams {
     },
     executableSha256: () => sha(process.execPath),
     unitDigest: () => {
-      try { return sha(process.platform === "darwin" ? MACOS_PLIST_PATH : LINUX_UNIT_PATH); } catch { return null; }
+      try { return sha(installedUnitPath(process.platform)); } catch { return null; }
     },
   };
 }
@@ -333,8 +355,9 @@ export async function runBoundaryProbes(config: BoundaryConfig, seams: BoundaryS
 // ------------------------------------------------------------------ command
 
 const OPTIONS = ["--admin-root", "--admin-home", "--link", "--console-pid", "--out", "--executor-root"] as const;
-const REQUIRED = OPTIONS.filter((name) => name !== "--executor-root");
+const REQUIRED = OPTIONS.filter((name) => name !== "--executor-root" && name !== "--out");
 
+/** `out` is "-" (stdout, the default) or an absolute path of a file to create. */
 export function parseVerifyBoundaryArgs(argv: readonly string[]): (BoundaryConfig & { out: string }) | null {
   const values = new Map<string, string>();
   for (let index = 0; index < argv.length; index += 2) {
@@ -343,7 +366,9 @@ export function parseVerifyBoundaryArgs(argv: readonly string[]): (BoundaryConfi
     values.set(name, value);
   }
   for (const name of REQUIRED) if (!values.has(name)) return null;
-  for (const name of ["--admin-root", "--admin-home", "--link", "--out"]) if (!values.get(name)!.startsWith("/")) return null;
+  for (const name of ["--admin-root", "--admin-home", "--link"]) if (!values.get(name)!.startsWith("/")) return null;
+  const out = values.get("--out") ?? "-";
+  if (out !== "-" && !out.startsWith("/")) return null;
   const rawPid = values.get("--console-pid")!;
   if (!/^[1-9][0-9]{0,9}$/u.test(rawPid)) return null;
   const consolePid = Number(rawPid);
@@ -355,24 +380,39 @@ export function parseVerifyBoundaryArgs(argv: readonly string[]): (BoundaryConfi
   if (!executorRoot.startsWith("/")) return null;
   return {
     adminRoot: values.get("--admin-root")!, adminHome: values.get("--admin-home")!, link: values.get("--link")!,
-    consolePid, executorRoot, out: values.get("--out")!,
+    consolePid, executorRoot, out,
   };
 }
 
-/** Returns the process exit code. */
-export async function runVerifyBoundary(argv: readonly string[], seams: BoundarySeams = createSystemSeams(), write: (line: string) => void = (line) => { process.stdout.write(line); }): Promise<number> {
+/**
+ * Returns the process exit code. With `--out -` (default) the report JSON goes to `emit` (stdout) and the
+ * human-readable lines to `write`, which then defaults to stderr so stdout stays machine-readable.
+ */
+export async function runVerifyBoundary(
+  argv: readonly string[],
+  seams: BoundarySeams = createSystemSeams(),
+  write?: (line: string) => void,
+  emit: (text: string) => void = (text) => { process.stdout.write(text); },
+): Promise<number> {
   const config = parseVerifyBoundaryArgs(argv);
   if (config === null) { process.stderr.write("verify-boundary: usage_invalid\n"); return 64; }
   const report = boundaryReportSchema.parse(await runBoundaryProbes(config, seams));
-  try {
-    const fd = openSync(config.out, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o644);
-    try { writeSync(fd, `${JSON.stringify(report, null, 2)}\n`); } finally { closeSync(fd); }
-  } catch {
-    process.stderr.write("verify-boundary: out_unwritable\n");
-    return 1;
+  const json = `${JSON.stringify(report, null, 2)}\n`;
+  const toStdout = config.out === "-";
+  const say = write ?? (toStdout ? (line: string) => { process.stderr.write(line); } : (line: string) => { process.stdout.write(line); });
+  if (toStdout) {
+    emit(json);
+  } else {
+    try {
+      const fd = openSync(config.out, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o644);
+      try { writeSync(fd, json); } finally { closeSync(fd); }
+    } catch {
+      process.stderr.write("verify-boundary: out_unwritable\n");
+      return 1;
+    }
   }
-  for (const probe of report.probes) write(`${probe.passed ? "ok  " : "FAIL"} ${probe.id} ${probe.outcome}${probe.code ? ` ${probe.code}` : ""}\n`);
-  write(report.ok ? "boundary ok\n" : "boundary NOT verified\n");
+  for (const probe of report.probes) say(`${probe.passed ? "ok  " : "FAIL"} ${probe.id} ${probe.outcome}${probe.code ? ` ${probe.code}` : ""}\n`);
+  say(report.ok ? "boundary ok\n" : "boundary NOT verified\n");
   return report.ok ? 0 : 1;
 }
 
@@ -380,7 +420,8 @@ export async function runVerifyBoundary(argv: readonly string[], seams: Boundary
 
 export type BoundaryReason =
   | "ok" | "report_missing" | "report_unsafe" | "report_invalid" | "report_not_ok" | "report_stale"
-  | "code_mismatch" | "code_unreadable" | "platform_mismatch";
+  | "code_mismatch" | "code_unreadable" | "platform_mismatch"
+  | "unit_unreadable" | "unit_mismatch" | "agent_unknown" | "agent_uid_mismatch";
 
 export interface ReportVerifierOptions {
   adminRoot: string;
@@ -389,6 +430,10 @@ export interface ReportVerifierOptions {
   maxAgeMs?: number;
   cacheMs?: number;
   uid?: number;
+  /** uid of the executor account; resolved from `id -u` of VOXLOOM_EXECUTOR_AGENT_USER (default voxloom-agent) when absent. */
+  agentUid?: number | null | undefined;
+  /** Installed systemd unit (Linux) or LaunchDaemon plist (macOS); defaults to the installer's path. */
+  unitPath?: string;
   platform?: string;
   now?: () => number;
   env?: Record<string, string | undefined>;
@@ -437,7 +482,19 @@ export function evaluateBoundaryReport(options: ReportVerifierOptions): Boundary
     if (!/^[0-9a-f]{64}$/u.test(first)) return "code_unreadable";
     recorded = first;
   } catch { return "code_unreadable"; }
-  return recorded === report.executorBinarySha256 ? "ok" : "code_mismatch";
+  if (recorded !== report.executorBinarySha256) return "code_mismatch";
+  // The report must describe the unit/plist that is installed NOW, and must have been produced by the
+  // executor account itself (a report made by any other uid proves nothing about that account).
+  const reported = platform === "darwin" ? report.plistDigest : report.unitDigest;
+  let installed: string;
+  try { installed = sha256File(options.unitPath ?? installedUnitPath(platform, env)); } catch { return "unit_unreadable"; }
+  if (typeof reported !== "string") return "unit_unreadable";
+  if (reported !== installed) return "unit_mismatch";
+  let agentUid: number | null;
+  try { agentUid = options.agentUid !== undefined ? options.agentUid : resolveAgentUid(env); } catch { agentUid = null; }
+  if (agentUid === null || !Number.isInteger(agentUid) || agentUid < 0) return "agent_unknown";
+  if (report.uid !== agentUid || agentUid === uid) return "agent_uid_mismatch";
+  return "ok";
 }
 
 export type ReportBackedVerifier = PersonalBoundaryVerifier & { lastReason(): BoundaryReason };

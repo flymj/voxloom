@@ -5,8 +5,8 @@
 #
 #   sudo /usr/local/lib/voxloom-agent/update-code.sh --source-binary /home/flymj/bin/voxloom
 #
-# The source must be a regular file (not a symlink) owned by the admin user recorded at install
-# time (<code-dir>/admin-user) or by root.
+# The source is read AS the admin user recorded at install time (<code-dir>/admin-user), so root never
+# opens the admin-chosen path; the copy is then validated, hashed and renamed into place by root.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -36,34 +36,17 @@ done
 if (( AE_DRY_RUN )); then :; elif [[ "$(uname -s)" != Linux ]]; then AE_EXIT=77 ae_die "this updater is for Linux"; fi
 ae_require_root
 
-ADMIN_USER=""
-if [[ -f "$CODE_DIR/admin-user" ]]; then ADMIN_USER="$(tr -d '\n' <"$CODE_DIR/admin-user")"; fi
+AE_ADMIN_USER=""
+if [[ -f "$CODE_DIR/admin-user" ]]; then AE_ADMIN_USER="$(tr -d '\n' <"$CODE_DIR/admin-user")"; fi
 if (( ! AE_DRY_RUN )); then
-  [[ -n "$ADMIN_USER" ]] || ae_die "no recorded admin user; was install.sh run?"
-  [[ -f "$SOURCE" && ! -L "$SOURCE" && -x "$SOURCE" ]] || ae_die "source must be an executable regular file, not a symlink: $SOURCE"
-  owner="$(stat -c %U "$SOURCE")"
-  [[ "$owner" == root || "$owner" == "$ADMIN_USER" ]] || ae_die "source must be owned by root or $ADMIN_USER"
-  [[ "$(stat -Lc %u "$CODE_DIR")" == 0 && "$(stat -Lc %a "$CODE_DIR")" == 755 ]] || ae_die "code dir must be root-owned mode 0755: $CODE_DIR"
+  [[ "$AE_ADMIN_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ && "$AE_ADMIN_USER" != root ]] || ae_die "no valid recorded admin user; was install.sh run?"
+  ae_assert_private_dir "$CODE_DIR"
 else
-  ae_say "+ verify $SOURCE is a regular file (not a symlink) owned by root or the recorded admin user (${ADMIN_USER:-<recorded at install>})"
+  AE_ADMIN_USER="${AE_ADMIN_USER:-<recorded admin user>}"
+  ae_say "+ read $SOURCE as the recorded admin user, never as root"
 fi
 
-# Copy into the root-owned dir first and hash that copy, so what is recorded is what will run.
-TMP="$CODE_DIR/voxloom.new"
-ae_run install -m 0755 -o root -g root "$SOURCE" "$TMP"
-if (( AE_DRY_RUN )); then
-  NEW_SHA="<sha256 of $TMP>"
-  OLD_SHA=""
-else
-  NEW_SHA="$(ae_sha256 "$TMP")"
-  OLD_SHA=""
-  if [[ -f "$CODE_DIR/voxloom" ]]; then OLD_SHA="$(ae_sha256 "$CODE_DIR/voxloom")"; fi
-fi
-if [[ "$NEW_SHA" == "$OLD_SHA" ]]; then
-  ae_run rm -f "$TMP"
-  ae_say "executor code already current"
-  exit 0
-fi
-ae_run mv -f "$TMP" "$CODE_DIR/voxloom"
-ae_write_file "$CODE_DIR/voxloom.sha256" 0644 root root "$NEW_SHA  voxloom"
+ae_refresh_code "$SOURCE" "$CODE_DIR"
+if (( ! AE_CODE_CHANGED )); then exit 0; fi
+ae_write_file "$CODE_DIR/voxloom.sha256" 0644 root root "$AE_STAGED_SHA  voxloom"
 ae_run systemctl restart "$UNIT_NAME"

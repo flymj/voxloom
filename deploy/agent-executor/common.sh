@@ -126,19 +126,133 @@ ae_write_file() {
   mv -f "$tmp" "$path"
 }
 
+# Who "root" is on this platform (macOS uses group wheel); tests that exercise the helpers as an
+# ordinary user override these.
+AE_ROOT_USER=root
+AE_ROOT_GROUP=root
+AE_PLATFORM=linux
+
+# ae_as_user <user> <command...>: run a command as another account (dry-run prints it). Root uses this for
+# EVERY read or write inside a path an unprivileged account controls, so the kernel enforces that
+# account's own permissions and root never follows its symlinks.
+ae_as_user() {
+  local user="$1"
+  shift
+  local -a prefix
+  if [[ "$AE_PLATFORM" == linux ]] && { (( AE_DRY_RUN )) || command -v runuser >/dev/null 2>&1; }; then
+    prefix=(runuser -u "$user" --)
+  else
+    prefix=(sudo -n -u "$user" --)
+  fi
+  if (( AE_DRY_RUN )); then
+    printf '+'
+    printf ' %q' "${prefix[@]}" "$@"
+    printf '\n'
+    return 0
+  fi
+  "${prefix[@]}" "$@"
+}
+
+# ae_meta <path>: "<type>|<owner>|<octal mode>" of the path itself (never follows a symlink).
+ae_meta() {
+  local out
+  if out="$(stat -c '%F|%U|%a' -- "$1" 2>/dev/null)"; then :; else out="$(stat -f '%HT|%Su|%Lp' -- "$1" 2>/dev/null)" || return 1; fi
+  printf '%s' "$out" | tr '[:upper:]' '[:lower:]'
+}
+
+# ae_assert_private_dir <dir>: a real directory owned by root that nobody else can write.
+ae_assert_private_dir() {
+  local meta type owner mode
+  meta="$(ae_meta "$1")" || ae_die "cannot stat $1"
+  IFS='|' read -r type owner mode <<<"$meta"
+  [[ "$type" == directory ]] || ae_die "$1 must be a real directory (found: $type)"
+  [[ "$owner" == "$AE_ROOT_USER" ]] || ae_die "$1 must be owned by $AE_ROOT_USER (found: $owner)"
+  (( (8#$mode & 8#022) == 0 )) || ae_die "$1 must not be group or world writable (mode $mode)"
+}
+
+# ae_secure_root_dir <dir> <mode>: make <dir> a root-owned directory. A pre-existing directory that is not
+# root-owned (or is a symlink) may have been shaped by an unprivileged account, so it is renamed aside and
+# deleted rather than adopted; AE_DIR_RESET=1 then tells the caller not to trust anything it contained.
+AE_DIR_RESET=0
+ae_secure_root_dir() {
+  local dir="$1" mode="$2" meta type owner aside
+  AE_DIR_RESET=0
+  if (( ! AE_DRY_RUN )) && { [[ -e "$dir" ]] || [[ -L "$dir" ]]; }; then
+    meta="$(ae_meta "$dir")" || ae_die "cannot stat $dir"
+    IFS='|' read -r type owner _ <<<"$meta"
+    if [[ "$type" != directory || "$owner" != "$AE_ROOT_USER" ]]; then
+      aside="$(mktemp -u "$dir.stale.XXXXXX")"
+      mv -- "$dir" "$aside"
+      rm -rf -- "$aside"
+      AE_DIR_RESET=1
+    fi
+  fi
+  ae_run install -d -m "$mode" -o "$AE_ROOT_USER" -g "$AE_ROOT_GROUP" "$dir"
+}
+
 # ae_write_secret <path> <mode> <owner> <group>: writes $AE_SECRET; the value is never printed.
+# The parent directory must be root-owned and closed to others, so the temp file can be chmod/chowned and
+# renamed by name without any other account being able to swap what those names point at.
 ae_write_secret() {
   local path="$1" mode="$2" owner="$3" group="$4"
   if (( AE_DRY_RUN )); then
     printf '+ write %s (mode %s, owner %s:%s)\n|   <registration secret: 32 random bytes as hex, not shown>\n' "$path" "$mode" "$owner" "$group"
     return 0
   fi
+  ae_assert_private_dir "$(dirname -- "$path")"
   local tmp
   tmp="$(umask 077 && mktemp "$path.XXXXXX")"
   printf '%s\n' "$AE_SECRET" >"$tmp"
   chmod "$mode" "$tmp"
   chown "$owner:$group" "$tmp"
-  mv -f "$tmp" "$path"
+  mv -f -- "$tmp" "$path"
+}
+
+# ae_read_existing_secret <path> <owner> <mode>: prints the secret only when the file is a plain regular
+# file (not a symlink) with exactly the expected owner and mode and a well-formed value; otherwise fails
+# and the caller rotates. The parent directory must be root-owned.
+ae_read_existing_secret() {
+  local path="$1" want_owner="$2" want_mode="$3" meta type owner mode value
+  ae_assert_private_dir "$(dirname -- "$path")"
+  [[ -e "$path" || -L "$path" ]] || return 1
+  meta="$(ae_meta "$path")" || return 1
+  IFS='|' read -r type owner mode <<<"$meta"
+  [[ "$type" == "regular file" && "$owner" == "$want_owner" && "$mode" == "${want_mode#0}" ]] || return 1
+  value="$(tr -d '\n' <"$path")"
+  [[ "$value" =~ ^[0-9a-f]{64}$ ]] || return 1
+  printf '%s' "$value"
+}
+
+# Writes into a path owned by the admin run AS the admin (see ae_as_user): root never opens those names.
+# ae_admin_mkdirs <dir...>: create missing directories with the admin's default permissions.
+ae_admin_mkdirs() { (umask 022; ae_as_user "$AE_ADMIN_USER" mkdir -p -- "$@"); }
+# ae_admin_private_dir <dir>: create it and set mode 0700.
+ae_admin_private_dir() {
+  (umask 077; ae_as_user "$AE_ADMIN_USER" mkdir -p -- "$1")
+  ae_as_user "$AE_ADMIN_USER" chmod 0700 -- "$1"
+}
+# ae_admin_put <path> <mode>: stdin -> <path>, atomically, as the admin.
+ae_admin_put() {
+  ae_as_user "$AE_ADMIN_USER" sh -c 'umask 077; tmp="$(mktemp "$(dirname -- "$2")/.ae-put.XXXXXX")" || exit 1; if cat >"$tmp" && chmod "$1" "$tmp" && mv -f -- "$tmp" "$2"; then exit 0; fi; rm -f -- "$tmp"; exit 1' sh "$1" "$2"
+}
+# ae_admin_write_file <path> <mode> <content>
+ae_admin_write_file() {
+  local path="$1" mode="$2" content="$3"
+  if (( AE_DRY_RUN )); then
+    printf '+ write %s (mode %s, written as %s)\n' "$path" "$mode" "$AE_ADMIN_USER"
+    printf '%s\n' "$content" | sed 's/^/|   /'
+    return 0
+  fi
+  printf '%s\n' "$content" | ae_admin_put "$mode" "$path"
+}
+# ae_admin_write_secret <path> <mode>: writes $AE_SECRET as the admin; the value goes over stdin only.
+ae_admin_write_secret() {
+  local path="$1" mode="$2"
+  if (( AE_DRY_RUN )); then
+    printf '+ write %s (mode %s, written as %s)\n|   <registration secret: 32 random bytes as hex, not shown>\n' "$path" "$mode" "$AE_ADMIN_USER"
+    return 0
+  fi
+  printf '%s\n' "$AE_SECRET" | ae_admin_put "$mode" "$path"
 }
 
 ae_new_secret() { head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
@@ -161,18 +275,70 @@ ae_render() {
   printf '%s' "$text"
 }
 
-# ae_resolve_source: sets AE_SOURCE_BINARY; dry-run tolerates a missing binary with a placeholder.
+# ae_resolve_source: sets AE_SOURCE_BINARY (root never inspects the path itself; see ae_stage_binary).
 ae_resolve_source() {
   if [[ -z "$AE_SOURCE_BINARY" ]]; then AE_SOURCE_BINARY="$(command -v voxloom || true)"; fi
   if [[ -z "$AE_SOURCE_BINARY" ]]; then
-    if (( AE_DRY_RUN )); then AE_SOURCE_BINARY="<voxloom binary>"; AE_SOURCE_SHA="<sha256 of source binary>"; return 0; fi
+    if (( AE_DRY_RUN )); then AE_SOURCE_BINARY="<voxloom binary>"; return 0; fi
     ae_die "no voxloom binary found; pass --source-binary"
   fi
-  if [[ -f "$AE_SOURCE_BINARY" && -x "$AE_SOURCE_BINARY" ]]; then
-    AE_SOURCE_SHA="$(ae_sha256 "$AE_SOURCE_BINARY")"
-  elif (( AE_DRY_RUN )); then
-    AE_SOURCE_SHA="<sha256 of source binary>"
+}
+
+# ae_check_binary_format <file>: cheap sanity check that a file looks like an executable (ELF, Mach-O or a
+# #! script). Not a security control; the copy being root-owned is.
+ae_check_binary_format() {
+  local magic
+  [[ -s "$1" ]] || ae_die "source binary is empty"
+  magic="$(head -c 4 -- "$1" | od -An -tx1 | tr -d ' \n')"
+  case "$magic" in
+    7f454c46|feedface|feedfacf|cefaedfe|cffaedfe|cafebabe|bebafeca|2321*) return 0 ;;
+  esac
+  ae_die "source does not look like an executable (unknown file format)"
+}
+
+# ae_stage_binary <source> <dest-dir>: copy an admin-supplied file into the root-owned <dest-dir>.
+# The source is read AS the admin (root never opens the admin-chosen path, so a symlink swapped in after any
+# check cannot make root copy a file the admin could not read); everything after is validated on the COPY,
+# which only root can touch. Sets AE_STAGED (copy path, 0755 root) and AE_STAGED_SHA.
+ae_stage_binary() {
+  local src="$1" dir="$2" tmp
+  if (( AE_DRY_RUN )); then
+    AE_STAGED="$dir/voxloom.new"
+    AE_STAGED_SHA="<sha256 of staged copy>"
+    ae_as_user "$AE_ADMIN_USER" cat -- "$src"
+    printf '+   (output goes to %q, created by root)\n' "$AE_STAGED"
+    printf '+ validate, chmod 0755 and chown %s:%s %q\n' "$AE_ROOT_USER" "$AE_ROOT_GROUP" "$AE_STAGED"
+    return 0
+  fi
+  ae_assert_private_dir "$dir"
+  ae_as_user "$AE_ADMIN_USER" test -f "$src" || ae_die "source is not a readable regular file for $AE_ADMIN_USER: $src"
+  tmp="$(umask 077 && mktemp "$dir/voxloom.new.XXXXXX")"
+  if ! ae_as_user "$AE_ADMIN_USER" cat -- "$src" >"$tmp"; then
+    rm -f -- "$tmp"
+    ae_die "could not read the source as $AE_ADMIN_USER: $src"
+  fi
+  if ! (ae_check_binary_format "$tmp"); then
+    rm -f -- "$tmp"
+    exit "${AE_EXIT:-1}"
+  fi
+  chmod 0755 "$tmp"
+  chown "$AE_ROOT_USER:$AE_ROOT_GROUP" "$tmp"
+  AE_STAGED="$tmp"
+  AE_STAGED_SHA="$(ae_sha256 "$tmp")"
+}
+
+# ae_refresh_code <source> <code-dir>: stage, and when the hash differs from the installed binary move the
+# copy into place atomically. Sets AE_CODE_CHANGED and AE_STAGED_SHA.
+ae_refresh_code() {
+  local src="$1" dir="$2" installed_sha=""
+  AE_CODE_CHANGED=0
+  ae_stage_binary "$src" "$dir"
+  if (( ! AE_DRY_RUN )) && [[ -f "$dir/voxloom" && ! -L "$dir/voxloom" ]]; then installed_sha="$(ae_sha256 "$dir/voxloom")"; fi
+  if [[ "$installed_sha" != "$AE_STAGED_SHA" ]]; then
+    AE_CODE_CHANGED=1
+    ae_run mv -f "$AE_STAGED" "$dir/voxloom"
   else
-    ae_die "source binary is not an executable file: $AE_SOURCE_BINARY"
+    ae_run rm -f "$AE_STAGED"
+    ae_say "executor code already current"
   fi
 }

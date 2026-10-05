@@ -239,7 +239,7 @@ export interface ExecutorLinkServer {
     } | null;
   }): Promise<{ runRef: string; runtimeRunId: string; taskId: string }>;
   /** Continue a parked run (same runRef/admission). */
-  resumeRun(runRef: string, input: Record<string, unknown>): Promise<{ runtimeRunId: string; taskId: string }>;
+  resumeRun(runRef: string, input: Record<string, unknown>, deadlineAt?: number): Promise<{ runtimeRunId: string; taskId: string }>;
   runStatus(runRef: string): Promise<{ status: string }>;
   cancelRun(runRef: string): Promise<void>;
   awaitRun(runRef: string): Promise<ExecutorFinal>;
@@ -256,6 +256,8 @@ interface RunEntry {
   binding: Promise<Bound> | null;
   bound: Bound | null;
   refused: boolean;
+  /** The parent's own deadline for this run (personal runs); the executor's deadlineAt is clamped to it. null: no personal deadline. */
+  deadlineAt: number | null;
 }
 interface Session {
   channel: LinkChannel | null; admitted: boolean; live: boolean; ended: boolean; runs: Map<string, RunEntry>;
@@ -311,6 +313,16 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
     if (wasLive) { try { options.onSessionChange?.(false); } catch { /* observer failure never blocks teardown */ } }
   }
 
+  /**
+   * The deadline the parent port sees: never later than the parent's own deadline for the run. The executor is
+   * untrusted, so a late or missing (null) deadlineAt it sends is replaced by the parent's.
+   */
+  function clampDeadline(session: Session, ref: string, requested: number | null): number | null {
+    const own = lookup(session, ref)?.deadlineAt ?? null;
+    if (own === null) return requested;
+    return requested === null || requested > own ? own : requested;
+  }
+
   /** The run's binding, only if it bound and the Runtime ids equal the bound ones. */
   function boundFor(session: Session, ref: string, ids: { runtimeRunId: string; executionRunId: string }): Bound | null {
     const entry = lookup(session, ref);
@@ -357,7 +369,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
         if (!bound) return deny("personal_binding_invalid");
         try {
           const decision = await port.authorize({ admissionRef: bound.admissionRef },
-            { runtimeRunId: p.runtimeRunId, executionRunId: p.executionRunId, callId: p.callId, deadlineAt: p.deadlineAt, signal: ctx.signal },
+            { runtimeRunId: p.runtimeRunId, executionRunId: p.executionRunId, callId: p.callId, deadlineAt: clampDeadline(session, p.runRef, p.deadlineAt), signal: ctx.signal },
             { actionId: p.action.actionId, arguments: p.action.arguments as never }, p.phase);
           return linkSchemas.decision.parse(decision);
         } catch { return deny("personal_authority_unavailable"); }
@@ -371,7 +383,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
         let terminal = false;
         try {
           const events = port.execute({ admissionRef: bound.admissionRef },
-            { runtimeRunId: p.runtimeRunId, executionRunId: p.executionRunId, callId: p.callId, deadlineAt: p.deadlineAt, signal: ctx.signal,
+            { runtimeRunId: p.runtimeRunId, executionRunId: p.executionRunId, callId: p.callId, deadlineAt: clampDeadline(session, p.runRef, p.deadlineAt), signal: ctx.signal,
               attemptId: p.attemptId, leaseGeneration: p.leaseGeneration, cancellationRevision: p.cancellationRevision },
             { actionId: p.action.actionId, arguments: p.action.arguments as never });
           for await (const raw of events) {
@@ -488,7 +500,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
     async dispatchRun({ input, personal }) {
       const session = liveSession();
       const ref = randomBytes(24).toString("base64url");
-      const entry: RunEntry = { bind: personal?.bind ?? null, binding: null, bound: null, refused: false };
+      const entry: RunEntry = { bind: personal?.bind ?? null, binding: null, bound: null, refused: false, deadlineAt: personal?.deadlineAt ?? null };
       session.runs.set(ref, entry);
       try {
         const started = await rpc(session, "run.dispatch", {
@@ -506,8 +518,10 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
         throw error;
       }
     },
-    async resumeRun(ref, input) {
-      const { session } = ownRun(ref);
+    async resumeRun(ref, input, deadlineAt) {
+      const { session, entry } = ownRun(ref);
+      // The deadline is per execution: the parent refreshes it at each reply (the executor restarts its own clock).
+      if (deadlineAt !== undefined && entry.deadlineAt !== null) entry.deadlineAt = deadlineAt;
       return await rpc(session, "run.resume", { runRef: ref, input }, linkSchemas.dispatched);
     },
     async runStatus(ref) {
