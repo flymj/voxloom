@@ -14,6 +14,8 @@ deploy/agent-executor/linux/install.sh --dry-run \
   --admin-user flymj --admin-data-root /home/flymj/.voxloom/data
 ```
 
+Single-user trial on macOS, step by step: [`docs/trial/SINGLE-USER-TRIAL.md`](../../docs/trial/SINGLE-USER-TRIAL.md).
+
 ## What gets installed
 
 | | Linux (systemd) | macOS (launchd) |

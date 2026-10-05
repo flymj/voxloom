@@ -19,6 +19,8 @@ an independent whole-plan review (1 blocking, fixed).
 
 ## Next: user live capture
 
+Runbook for the single-user trial (install, preflight, connect, read-then-write, what to send back): `docs/trial/SINGLE-USER-TRIAL.md`.
+
 Follow `deploy/personal-providers/DWS-LIVE-CHECK.md` on an intranet machine, send the sanitised bundle and the pass/fail
 table; `LIVE-CAPTURE-MAP.md` maps each capture to the parser change it triggers. Until then every DWS output shape is
 source-derived and unobserved.
