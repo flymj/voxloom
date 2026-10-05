@@ -23,7 +23,7 @@ Historical whole Vox verify passed only on c9b2328 + Runtime 171e7225; it is not
 
 ## Working copies
 
-- Original Vox master: /Users/flymj/workspace/code-base/fly-family/voxloom. Its pre-existing dirty prototype manifest and 08/09/10 pages are preserved separately; the reviewed versions are in the commits.
+- Original Vox master: /Users/flymj/workspace/code-base/fly-family/voxloom. Its pre-existing dirty prototype manifest and 08/09/10 pages are preserved in stash dd7a3a96c4791a6e127bc41728376797303b3420; master now contains the reviewed versions.
 - Vox implementation checkout: /Users/flymj/.codex/worktrees/console-final-wiring/voxloom.
 - Paired Runtime checkout: /private/tmp/voxloom-console-runtime-20261004-tjzf54ky/flyclaw-runtime. The canonical code is agent-core/src; the Vox sibling dependency points here.
 - Original Runtime master has unrelated dirty files and must not be reset or overwritten. Its branch may need a normal fast-forward after those changes are secured.
