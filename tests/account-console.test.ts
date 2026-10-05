@@ -135,7 +135,7 @@ test("a provider form opened as Alice never submits its key into a later Bob log
   await settle();
   expect(responses.find(response => response.path.endsWith("/session"))).toMatchObject({ status: 200, payload: { user: f.alice.user, operator: false } });
   expect(responses.find(response => response.path.endsWith("/qca/catalog"))).toMatchObject({ status: 200, payload: { status: "unused" } });
-  h.button("资源").click(); await settle(); h.button("模型与运行").click(); await settle();
+  h.button("创建与配置 Agent").click(); await settle(); h.button("资源").click(); await settle(); h.button("模型与运行").click(); await settle();
   h.button("编辑供应商 self").click(); await tick();
   expect(h.byId("provider-label").value).toBe("alice");
   const key = h.input("provider-apiKey", "alice-unsaved-key");
@@ -170,7 +170,7 @@ test("a provider form opened as Alice never submits its key into a later Bob log
   h.input("auth-username", "bobby"); h.input("auth-password", "Account-password-123");
   h.byId("auth-form").dispatch("submit"); await settle();
   expect(responses.filter(response => response.path.endsWith("/session")).at(-1)).toMatchObject({ status: 200, payload: { user: f.bob.user, operator: false } });
-  h.button("资源").click(); await settle(); h.button("模型与运行").click(); await settle();
+  h.button("创建与配置 Agent").click(); await settle(); h.button("资源").click(); await settle(); h.button("模型与运行").click(); await settle();
   h.button("编辑供应商 self").click(); await tick();
   expect(h.byId("provider-label").value).toBe("bobby");
   expect(h.byId("provider-apiKey").value).toBe("");
