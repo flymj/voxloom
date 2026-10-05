@@ -10,7 +10,7 @@
 # workbench. KnowLoom is never started by VoxLoom; the supervise agent is a
 # sibling that VoxLoom calls as a client.
 #
-# usage: deploy/launchd/install.sh [--remove|--status|--print-plists] [--with-knowloom]
+# usage: deploy/launchd/install.sh [--remove|--status|--print-plists] [--with-knowloom] [--reset-console-env]
 # --print-plists renders the serve and console plists on stdout and installs nothing.
 # The default manages only VoxLoom. Pass --with-knowloom when installing,
 # inspecting, or removing the managed KnowLoom supervisor as well.
@@ -35,6 +35,13 @@
 #   VOXLOOM_DWS_BINARY            absolute path of the pinned dws binary
 #   VOXLOOM_DWS_SHA256            its 64 hex sha256
 #   VOXLOOM_PERSONAL_PROVIDER_SANDBOX  empty or "required"
+#   VOXLOOM_PERSONAL_REHEARSAL    empty or exactly "1" (rehearsal mode: sample data, no DWS, no credentials)
+#   Re-running over an existing console plist KEEPS these eight keys: any of them the environment does not supply
+#   (an empty-but-set variable counts as supplied, and clears the key; for example VOXLOOM_PERSONAL_REHEARSAL= turns
+#   rehearsal off) is read back from the existing plist with plutil. Any other key in the existing console plist's
+#   EnvironmentVariables that the rendering would not write is listed in a warning. --reset-console-env drops the
+#   eight keys and every such key deliberately (the warning then lists what was dropped). With no variable set and
+#   no existing console plist the rendering is unchanged.
 #   KNOWLOOM_BIN           (with --with-knowloom: detect `knowloom` on PATH)
 #   KNOWLOOM_SUPERVISE_PORT 8110 (with --with-knowloom only)
 #
@@ -52,10 +59,12 @@ set -euo pipefail
 
 WITH_KNOWLOOM=false
 ACTION=install
-USAGE_LINE="usage: $0 [--remove|--status|--print-plists] [--with-knowloom]"
+USAGE_LINE="usage: $0 [--remove|--status|--print-plists] [--with-knowloom] [--reset-console-env]"
+RESET_CONSOLE_ENV=false
 for argument in "$@"; do
   case "$argument" in
     --with-knowloom) WITH_KNOWLOOM=true ;;
+    --reset-console-env) RESET_CONSOLE_ENV=true ;;
     --remove|--status|--print-plists)
       if [[ "$ACTION" != install ]]; then
         echo "choose only one of --remove, --status or --print-plists" >&2
@@ -72,6 +81,11 @@ for argument in "$@"; do
 done
 if [[ "$ACTION" == print-plists && "$WITH_KNOWLOOM" == true ]]; then
   echo "--print-plists does not support --with-knowloom" >&2
+  exit 64
+fi
+
+if [[ "$RESET_CONSOLE_ENV" == true && "$ACTION" != install && "$ACTION" != print-plists ]]; then
+  echo "--reset-console-env only applies to an install or --print-plists" >&2
   exit 64
 fi
 
@@ -121,6 +135,68 @@ EXECUTOR_CODE_DIR="${VOXLOOM_EXECUTOR_CODE_DIR:-}"
 DWS_BINARY="${VOXLOOM_DWS_BINARY:-}"
 DWS_SHA256="${VOXLOOM_DWS_SHA256:-}"
 PROVIDER_SANDBOX="${VOXLOOM_PERSONAL_PROVIDER_SANDBOX:-}"
+REHEARSAL="${VOXLOOM_PERSONAL_REHEARSAL:-}"
+CONSOLE_PLIST="$LAUNCH_AGENTS_DIR/$CONSOLE_LABEL.plist"
+
+# The environment variable name of every console key this installer manages, and the global that holds its value.
+MANAGED_CONSOLE_KEYS=(VOXLOOM_EXECUTOR_LINK_DIR VOXLOOM_EXECUTOR_LINK_GROUP VOXLOOM_EXECUTOR_SECRET_FILE VOXLOOM_EXECUTOR_CODE_DIR
+  VOXLOOM_DWS_BINARY VOXLOOM_DWS_SHA256 VOXLOOM_PERSONAL_PROVIDER_SANDBOX VOXLOOM_PERSONAL_REHEARSAL)
+managed_global() {
+  case "$1" in
+    VOXLOOM_EXECUTOR_LINK_DIR) echo EXECUTOR_LINK_DIR ;;
+    VOXLOOM_EXECUTOR_LINK_GROUP) echo EXECUTOR_LINK_GROUP ;;
+    VOXLOOM_EXECUTOR_SECRET_FILE) echo EXECUTOR_SECRET_FILE ;;
+    VOXLOOM_EXECUTOR_CODE_DIR) echo EXECUTOR_CODE_DIR ;;
+    VOXLOOM_DWS_BINARY) echo DWS_BINARY ;;
+    VOXLOOM_DWS_SHA256) echo DWS_SHA256 ;;
+    VOXLOOM_PERSONAL_PROVIDER_SANDBOX) echo PROVIDER_SANDBOX ;;
+    VOXLOOM_PERSONAL_REHEARSAL) echo REHEARSAL ;;
+  esac
+}
+
+# Keys the existing console plist holds; the managed ones the environment does not supply are carried over
+# (unless --reset-console-env). Reads go through plutil only, so nothing is ever written here.
+plist_env_value() { plutil -extract "EnvironmentVariables.$1" raw -o - "$CONSOLE_PLIST" 2>/dev/null || true; }
+inherit_console_env() {
+  [[ "$RESET_CONSOLE_ENV" == false && -f "$CONSOLE_PLIST" ]] || return 0
+  local key global value kept=()
+  for key in "${MANAGED_CONSOLE_KEYS[@]}"; do
+    [[ -z "${!key+x}" ]] || continue # the environment supplies it (an empty value clears it)
+    global="$(managed_global "$key")"
+    value="$(plist_env_value "$key")"
+    [[ -n "$value" ]] || continue
+    printf -v "$global" '%s' "$value"
+    kept+=("$key")
+  done
+  if (( ${#kept[@]} )); then echo "keeping from the existing console plist: ${kept[*]}" >&2; fi
+}
+# Lists every key of the existing console plist that this rendering will not write.
+warn_dropped_console_keys() {
+  [[ -f "$CONSOLE_PLIST" ]] || return 0
+  local json key global dropped=()
+  json="$(plutil -extract EnvironmentVariables json -o - "$CONSOLE_PLIST" 2>/dev/null || true)"
+  while IFS= read -r key; do
+    [[ -n "$key" ]] || continue
+    case "$key" in
+      PATH|HOME|VOXLOOM_CODING_EXECUTOR) continue ;;
+      VOXLOOM_KNOWLOOM_SUPERVISE_URL) [[ "$WITH_KNOWLOOM" == true ]] && continue ;;
+      VOXLOOM_AERIE_BINARY) [[ -n "$AERIE_BIN" ]] && continue ;;
+      VOXLOOM_QCA_ENDPOINT) [[ -n "$QCA_ENDPOINT" ]] && continue ;;
+      *)
+        global="$(managed_global "$key")"
+        if [[ -n "$global" && -n "${!global}" ]]; then continue; fi
+        ;;
+    esac
+    dropped+=("$key")
+  done < <(printf '%s' "$json" | grep -oE '[{,][[:space:]]*"[A-Za-z_][A-Za-z0-9_]*"[[:space:]]*:' | sed -E 's/^[{,][[:space:]]*"//; s/".*$//' || true)
+  (( ${#dropped[@]} )) || return 0
+  if [[ "$RESET_CONSOLE_ENV" == true ]]; then
+    echo "--reset-console-env: dropping from the console plist: ${dropped[*]}" >&2
+  else
+    echo "warning: re-rendering the console plist would drop these existing keys: ${dropped[*]}" >&2
+    echo "         set them in the environment to keep them, or pass --reset-console-env to drop them deliberately" >&2
+  fi
+}
 
 validate_console_env() {
   local name value
@@ -144,7 +220,12 @@ validate_console_env() {
     echo "VOXLOOM_PERSONAL_PROVIDER_SANDBOX must be empty or 'required', got: $PROVIDER_SANDBOX" >&2
     exit 64
   fi
+  if [[ -n "$REHEARSAL" && "$REHEARSAL" != 1 ]]; then
+    echo "VOXLOOM_PERSONAL_REHEARSAL must be empty or exactly '1', got: $REHEARSAL" >&2
+    exit 64
+  fi
 }
+prepare_console_env() { inherit_console_env; validate_console_env; warn_dropped_console_keys; }
 
 # Set to "true" only while rendering the console plist.
 RENDER_CONSOLE_ENV=false
@@ -154,7 +235,7 @@ console_env_xml() {
   for pair in "VOXLOOM_EXECUTOR_LINK_DIR=$EXECUTOR_LINK_DIR" "VOXLOOM_EXECUTOR_LINK_GROUP=$EXECUTOR_LINK_GROUP" \
               "VOXLOOM_EXECUTOR_SECRET_FILE=$EXECUTOR_SECRET_FILE" "VOXLOOM_EXECUTOR_CODE_DIR=$EXECUTOR_CODE_DIR" \
               "VOXLOOM_DWS_BINARY=$DWS_BINARY" "VOXLOOM_DWS_SHA256=$DWS_SHA256" \
-              "VOXLOOM_PERSONAL_PROVIDER_SANDBOX=$PROVIDER_SANDBOX"; do
+              "VOXLOOM_PERSONAL_PROVIDER_SANDBOX=$PROVIDER_SANDBOX" "VOXLOOM_PERSONAL_REHEARSAL=$REHEARSAL"; do
     name="${pair%%=*}"
     value="${pair#*=}"
     [[ -n "$value" ]] || continue
@@ -397,6 +478,6 @@ show_status() {
 case "$ACTION" in
   remove) remove_agents ;;
   status) show_status ;;
-  print-plists) validate_console_env; print_plists ;;
-  install) validate_console_env; install_agents ;;
+  print-plists) prepare_console_env; print_plists ;;
+  install) prepare_console_env; install_agents ;;
 esac

@@ -36,3 +36,12 @@ test("dispose scrubs retained personal text nodes as well as controls", async ()
   const h = await account(); await h.page.refresh(); const retained = h.document.createTextNode("PRIVATE_RETAINED_IDENTITY");
   h.byId("personal-working-accounts").append(retained); h.dispose(); expect(retained.textContent).toBe("");
 });
+test("gate reasons on a not-ready capability are shown as fixed Chinese text; unknown reasons stay plain", async () => {
+  const reasons: Record<string, string | null> = { dws: "personal_executor_unavailable", a1: "personal_boundary_unverified", acode: "PRIVATE_UNKNOWN_REASON" };
+  const rows = work().map(row => ({ ...row, capabilities: row.capabilities.map(cap => ({ ...cap, reason: reasons[cap.id] ?? null })) }));
+  const h = await featureHarness("./features/personal-account/working-accounts.ts", "createWorkingAccounts", async () => rows);
+  await h.page.refresh(); await flush(); const text = h.page.node.textContent ?? "";
+  expect(text).toContain("dws：不可用（执行服务未在线）"); expect(text).toContain("a1：不可用（隔离边界未验证）");
+  expect(text).toContain("acode：不可用"); expect(text).not.toContain("PRIVATE_UNKNOWN_REASON"); expect(text).not.toContain("acode：不可用（");
+  expect(text).not.toContain("personal_executor_unavailable"); h.dispose();
+});

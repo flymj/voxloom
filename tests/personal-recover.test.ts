@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, writeFileSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PersonalControlError, PersonalControlStore, PersonalRecoveryError } from "../src/accounts/personal-tools/control-store.ts";
@@ -216,5 +216,31 @@ describe("--dry-run is strictly read-only", () => {
     const raw = new Database(dbFile(root)); raw.exec("BEGIN EXCLUSIVE");
     try { expect(recover(root, true).code).toBe("console_running"); } finally { raw.exec("ROLLBACK"); raw.close(); }
     expect(snapshot(root)).toEqual(before);
+  });
+  test("a lone -journal sidecar (a writer mid-transaction) reports console_running, not a migration, and changes nothing", () => {
+    const { root } = crashedWithLiveSession();
+    writeFileSync(dbFile(root) + "-journal", "hot journal of a live writer", { mode: 0o600 });
+    const before = snapshot(root);
+    expect(recover(root, true)).toMatchObject({ ok: false, code: "console_running", dryRun: true });
+    expect(snapshot(root)).toEqual(before); // db bytes and the journal itself are untouched
+  });
+
+  test("a -journal next to -wal/-shm or a WAL header keeps the migration message", () => {
+    const { root } = crashedWithLiveSession();
+    const writer = new Database(dbFile(root));
+    try {
+      writer.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; UPDATE personal_auth_sessions SET revision=revision+1");
+      writeFileSync(dbFile(root) + "-journal", "x", { mode: 0o600 });
+      expect(recover(root, true)).toMatchObject({ ok: false, code: "store_needs_migration" });
+    } finally { writer.close(); }
+  });
+
+  test("--dry-run on a missing data directory does not create it", async () => {
+    const parent = realpathSync(mkdtempSync(join(tmpdir(), "personal-recover-missing-"))); roots.push(parent);
+    const missing = join(parent, "not-there");
+    const dry = await runCli(["--data-dir", missing, "personal", "recover", "--user", A, "--provider", "dws", "--dry-run", "--json"]);
+    expect(dry.code).toBe(0);
+    expect(JSON.parse(dry.stdout)).toMatchObject({ code: "nothing_to_recover", dryRun: true });
+    expect(existsSync(missing)).toBe(false);
   });
 });

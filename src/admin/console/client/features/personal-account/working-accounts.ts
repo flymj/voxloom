@@ -4,7 +4,7 @@ import { rehearsalBanner } from "../personal-tasks/rehearsal.ts";
 import { boolean, dateText, identity, integer, nullableInteger, oneOf, providers, record, scrub, text, uuid, type Identity, type Provider } from "./metadata.ts";
 
 interface Runtime { runMode: "unsandboxed" | "sandboxed"; ready: boolean; reason: string | null }
-interface Account { rehearsal: boolean; provider: Provider; generation: number; state: "not_connected" | "connected" | "expired" | "revoking" | "unsupported"; identity: Identity | null; checkedAt: number | null; capabilities: { id: "a1" | "acode" | "dws"; ready: boolean }[]; runtime: Runtime | null }
+interface Account { rehearsal: boolean; provider: Provider; generation: number; state: "not_connected" | "connected" | "expired" | "revoking" | "unsupported"; identity: Identity | null; checkedAt: number | null; capabilities: { id: "a1" | "acode" | "dws"; ready: boolean; reason: string | null }[]; runtime: Runtime | null }
 function runtimeOf(value: unknown): Runtime | null {
   if (value === undefined) return null;
   const row = record(value), reason = row.reason === null ? null : text(row.reason, 64);
@@ -18,7 +18,7 @@ function accounts(value: unknown): Account[] {
     if (seen.has(provider)) throw new Error("Invalid accounts"); seen.add(provider);
     const allowed = provider === "a1" ? ["a1", "acode"] as const : ["dws"] as const;
     if (!Array.isArray(row.capabilities) || row.capabilities.length !== allowed.length) throw new Error("Invalid accounts");
-    const capabilities = row.capabilities.map(item => { const cap = record(item); if (cap.reason !== null) text(cap.reason, 512); return { id: oneOf(cap.id, allowed), ready: boolean(cap.ready) }; });
+    const capabilities = row.capabilities.map(item => { const cap = record(item); const reason = cap.reason === null ? null : text(cap.reason, 512); return { id: oneOf(cap.id, allowed), ready: boolean(cap.ready), reason }; });
     if (new Set(capabilities.map(cap => cap.id)).size !== allowed.length) throw new Error("Invalid accounts");
     if (row.rehearsal !== undefined && row.rehearsal !== true) throw new Error("Invalid accounts");
     return { rehearsal: row.rehearsal === true, provider, generation: integer(row.generation), state: oneOf(row.state, ["not_connected", "connected", "expired", "revoking", "unsupported"] as const), identity: identity(row.identity), checkedAt: nullableInteger(row.checkedAt), capabilities, runtime: provider === "dws" ? runtimeOf(row.runtime) : null };
@@ -57,6 +57,13 @@ function deviceSession(value: unknown): DeviceSession {
 
 const states = { not_connected: "未连接", connected: "已连接", expired: "已过期", revoking: "撤销中", unsupported: "暂不支持" };
 const runModes = { unsandboxed: "未沙箱运行", sandboxed: "沙箱运行" };
+/** Fixed visible text for the personal-task gate reasons; any other reason stays a plain "不可用". */
+const gateReasons: Record<string, string> = { personal_executor_unavailable: "执行服务未在线", personal_boundary_unverified: "隔离边界未验证" };
+export function capabilityText(cap: { ready: boolean; reason: string | null }): string {
+  if (cap.ready) return "可用";
+  const detail = cap.reason !== null && Object.hasOwn(gateReasons, cap.reason) ? gateReasons[cap.reason] : null;
+  return detail === null ? "不可用" : "不可用（" + detail + "）";
+}
 const notReady: Record<string, string> = {
   dws_binary_unconfigured: "管理员尚未配置 DWS 程序", dws_binary_invalid: "DWS 程序文件不可用", dws_binary_mismatch: "DWS 程序校验不一致",
   dws_sandbox_unavailable: "此平台暂不支持沙箱运行", dws_sandbox_setting_invalid: "沙箱设置无效", dws_credential_root_invalid: "授权目录不可用",
@@ -201,7 +208,7 @@ export function createWorkingAccounts(ctx: FeatureContext, available = () => tru
       state.append(el("strong", data?.state === "connected" ? "" : "muted", data ? states[data.state] : "状态未确认"));
       if (data?.identity) state.append(el("small", "", data.identity.displayName + " · " + (data.identity.organizationId || "未提供组织")), el("small", "", "身份：" + data.identity.subjectId));
       else state.append(el("small", "", "需要时再授权"));
-      if (data) { state.append(el("small", "", "授权版本：" + data.generation + (data.checkedAt === null ? " · 尚未检查" : " · 检查于 " + dateText(data.checkedAt)))); for (const cap of data.capabilities) state.append(el("small", "", cap.id + "：" + (cap.ready ? "可用" : "不可用"))); }
+      if (data) { state.append(el("small", "", "授权版本：" + data.generation + (data.checkedAt === null ? " · 尚未检查" : " · 检查于 " + dateText(data.checkedAt)))); for (const cap of data.capabilities) state.append(el("small", "", cap.id + "：" + capabilityText(cap))); }
       const runtime = provider === "dws" ? data?.runtime ?? null : null;
       if (rehearsing) {
         if (provider === "dws") state.append(el("small", "rehearsal-note", "演练模式下无需连接 DWS，也不会读取任何登录凭据。"));

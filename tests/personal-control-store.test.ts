@@ -516,4 +516,30 @@ describe("strict inputs and enabled decisions", () => {
     store.acknowledgeRuntimeClosed(runtime.claim);
     expect(store.runtimeSlotPhase(A, request.requestId)).toBe("closed");
   });
+  test("a rehearsal row is never pinned to a real account, and a hand-pinned one stays inert in a real store", () => {
+    const { store: real, path } = fixture();
+    const account = connect(real); // a real connected DWS account in the same database
+    const rehearsal = PersonalControlStore.open(path, { isUserEnabled: () => true, rehearsal: true }); stores.push(rehearsal);
+    const request = rehearsal.admitRequest(A, input({ source: { provider: "web", connectionScope: "rehearsal:web:" + A, conversationId: A, messageId: randomUUID() },
+      policy: { revision: 0, catalogRevision: 1, actionIds: ["dws.todo.self.create"] } }), NOW);
+    const runtime = runtimeFixture(rehearsal, A, request.requestId);
+    const operation = rehearsal.registerOperation(A, request.requestId, runtime.assignment,
+      { callId: "write-1", actionId: "dws.todo.self.create", arguments: { title: "Review" } }, NOW);
+    const revision = rehearsal.readRequest(A, request.requestId).revision;
+    for (const store of [rehearsal, real]) {
+      safeError(() => store.bindRequestAccount(A, request.requestId, revision, "dws", account.generation), 409);
+      safeError(() => store.revalidateRequestAccount(A, request.requestId, revision, "dws", account.generation), 409);
+    }
+    const db = new Database(join(path, "control/personal-tools.sqlite"));
+    try {
+      expect(db.query("SELECT count(*) AS n FROM personal_request_accounts WHERE request_id=? AND generation IS NOT NULL").get(request.requestId)).toEqual({ n: 0 });
+      expect(db.query("SELECT count(*) AS n FROM personal_operations WHERE request_id=? AND binding_generation IS NOT NULL").get(request.requestId)).toEqual({ n: 0 });
+      // Hand-pin the row (and its operation) to the real account, bypassing the store.
+      const identityJson = JSON.stringify(account.identity);
+      db.query("UPDATE personal_request_accounts SET generation=?,identity_json=? WHERE request_id=?").run(account.generation, identityJson, request.requestId);
+      db.query("UPDATE personal_operations SET binding_generation=?,identity_json=? WHERE request_id=?").run(account.generation, identityJson, request.requestId);
+    } finally { db.close(); }
+    // The real store treats the rehearsal-source row as inert even though its pins are now non-null.
+    safeError(() => real.assertOperationActive(A, request.requestId, operation.operationId, runtime.assignment), 409);
+  });
 });

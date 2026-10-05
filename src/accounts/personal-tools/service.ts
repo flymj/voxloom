@@ -691,6 +691,7 @@ export class PersonalToolsService implements PersonalHttpService {
     return guarded(() => {
       const request = this.#store.readRequest(userId, taskId);
       this.#sameMode(request);
+      if (isRehearsalSource(request.source)) fail("CONFLICT"); // a rehearsal task never waits for an account: nothing to resume
       if (this.#execution === null) return fail("UNAVAILABLE");
       const tracked = this.#tracked.get(taskId);
       if (request.revokedAt !== null || !tracked || tracked.final !== null || request.revision !== expectedRevision) fail("CONFLICT");

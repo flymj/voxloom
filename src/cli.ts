@@ -77,6 +77,8 @@ interface ParsedInvocation {
   paths: VoxLoomPaths;
   command: string[];
   json: boolean;
+  /** `--data-dir` was given on the command line. */
+  dataDirExplicit: boolean;
 }
 
 const HELP = `Usage:
@@ -150,8 +152,8 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] app [--port N] [--host ADDR] [--public-origin ORIGIN] [--no-open]
   voxloom [--data-dir PATH] serve [--workbench-port N] [--workbench-host ADDR] [--public-origin ORIGIN]
   voxloom [--data-dir PATH] tick [--until-idle] [--max-jobs N] [--json]
-  voxloom [--data-dir PATH] trial check [--json]  # read-only single-user trial preflight; exit 0 only when ready
-  voxloom [--data-dir PATH] personal recover --user UUID --provider dws [--dry-run] [--json]  # admin uid only; stop the console first
+  voxloom [--data-dir PATH] trial check [--shell-env] [--json]  # read-only single-user trial preflight (uses the Console's own config; --shell-env forces the shell env); exit 0 only when ready
+  voxloom [--data-dir PATH] personal recover --user UUID --provider dws [--dry-run] [--json]  # admin uid only; a real run needs the console stopped, --dry-run does not
   voxloom [--data-dir PATH] doctor [--deep] [--json]
   voxloom version [--json]
   voxloom update [--check] [--yes] [--url URL] [--family-root PATH] [--set-url URL] [--json]`;
@@ -192,7 +194,7 @@ function parseInvocation(argv: readonly string[]): ParsedInvocation {
   const command = args.filter((item) => item !== "--json");
   const paths = resolvePaths(dataDir);
   if (dataDir !== undefined) setActiveDataDir(paths.root);
-  return { paths, command, json };
+  return { paths, command, json, dataDirExplicit: dataDir !== undefined };
 }
 
 function integer(options: ParsedOptions, name: string, requiredValue = true): number | null {
@@ -2492,15 +2494,28 @@ export async function runCli(
     if (command === "trial") {
       // Before the mkdir below: the preflight is strictly read-only and must not create the data directory.
       if (args[0] !== "check") throw new Error("unknown trial command");
-      const options = parseOptions(args.slice(1), ["--data-dir"]);
+      const options = parseOptions(args.slice(1), ["--data-dir"], ["--shell-env"]);
       const { renderTrialReport, runTrialCheck } = await import("./trial/check.ts");
       const dataDir = options.values.get("--data-dir");
-      const report = await runTrialCheck(dataDir === undefined ? invocation.paths.root : resolvePaths(dataDir).root);
+      const report = await runTrialCheck(dataDir === undefined ? invocation.paths.root : resolvePaths(dataDir).root, {},
+        { shellEnv: options.flags.has("--shell-env"), dataDirExplicit: dataDir !== undefined || invocation.dataDirExplicit });
       return {
         code: report.ready ? 0 : 1,
         stdout: invocation.json ? JSON.stringify(report) : renderTrialReport(report),
         stderr: "",
       };
+    }
+    if (command === "personal") {
+      // Before the mkdir below: recover (notably --dry-run) must not create a missing data directory.
+      if (args[0] !== "recover") throw new Error("unknown personal command");
+      const options = parseOptions(args.slice(1), ["--user", "--provider"], ["--dry-run"]);
+      const { runPersonalRecover, renderPersonalRecover } = await import("./accounts/personal-tools/recover.ts");
+      const report = runPersonalRecover({
+        root: invocation.paths.root, userId: required(options, "--user"), provider: required(options, "--provider"),
+        dryRun: options.flags.has("--dry-run"),
+      });
+      const rendered = success(invocation.json ? report : renderPersonalRecover(report), invocation.json);
+      return report.ok || report.code === "nothing_to_recover" ? rendered : { ...rendered, code: 1 };
     }
     mkdirSync(invocation.paths.root, { recursive: true });
     if (command === "serve" || command === "app") {
@@ -2547,17 +2562,6 @@ export async function runCli(
         await console.stop();
       }
       return success("VoxLoom console stopped", false);
-    }
-    if (command === "personal") {
-      if (args[0] !== "recover") throw new Error("unknown personal command");
-      const options = parseOptions(args.slice(1), ["--user", "--provider"], ["--dry-run"]);
-      const { runPersonalRecover, renderPersonalRecover } = await import("./accounts/personal-tools/recover.ts");
-      const report = runPersonalRecover({
-        root: invocation.paths.root, userId: required(options, "--user"), provider: required(options, "--provider"),
-        dryRun: options.flags.has("--dry-run"),
-      });
-      const rendered = success(invocation.json ? report : renderPersonalRecover(report), invocation.json);
-      return report.ok || report.code === "nothing_to_recover" ? rendered : { ...rendered, code: 1 };
     }
     if (command === "tick") {
       const options = parseOptions(args, ["--max-jobs"], ["--until-idle"]);

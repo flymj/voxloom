@@ -41,7 +41,7 @@ deploy/launchd/install.sh --status
 grep -h '^VoxLoom console:' "$HOME/Library/Logs/voxloom/console.out.log" | tail -1
 ```
 
-升级：重新 `bun run compile`，然后 `launchctl kickstart -k gui/$(id -u)/com.voxloom.console`（serve 同理，标签 `com.voxloom.serve`）。不要再次运行 `deploy/launchd/install.sh`：它会重写 console plist，丢掉第 2、3 节写入的执行服务和 DWS 变量。执行服务有自己的代码副本，升级后要按第 2 节重装并重新验证。
+升级：重新 `bun run compile`，然后 `launchctl kickstart -k gui/$(id -u)/com.voxloom.console`（serve 同理，标签 `com.voxloom.serve`）。重新运行 `deploy/launchd/install.sh`（带上和首次相同的 `VOXLOOM_BIN`、`VOXLOOM_CODING_EXECUTOR=runtime`）现在也是安全的：它重写 console plist 前会用 plutil 读回已有 plist 里第 2、3 节写入的键（执行服务、DWS、沙箱、演练共 8 个），环境变量里给出的值优先；如果仍有键会被丢掉（例如你手工加的），它会在 stderr 打印警告并列出键名。要有意清掉这些键，加 `--reset-console-env`。执行服务有自己的代码副本，升级后要按第 2 节重装并重新验证。
 
 > Linux 差异：Console 是 `systemctl --user` 单元 `voxloom-console.service`，不用 `deploy/launchd/install.sh`。构建命令相同。
 
@@ -149,16 +149,16 @@ voxloom --data-dir "$HOME/.voxloom" provisions list
 
 ## 5. 预检：voxloom trial check
 
-只读，不改任何东西，不开可写存储，不触发迁移，不使会话过期。以你自己（不是 root）运行，且必须带上和 Console 相同的环境变量：它读的是当前 shell 的环境，而 Console 的环境在 plist 里。把 plist 里的值导入当前 shell：
+只读，不改任何东西，不开可写存储，不触发迁移，不使会话过期。以你自己（不是 root）运行。它检查的是 **Console 自己的配置**：macOS 读 `$HOME/Library/LaunchAgents/com.voxloom.console.plist` 的 `EnvironmentVariables`（通过 `plutil`），Linux 读 `~/.config/systemd/user/voxloom-console.service` 及其 `voxloom-console.service.d/*.conf` 里的 `Environment=`。不再需要手工把 plist 的值导出到 shell。
+
+- 第一项「配置来源」说明用了哪个来源。找不到 Console 配置文件时退回当前 shell 的环境（⚠️，结果可能与 Console 不一致）。
+- 你的 shell 里同名变量与 Console 配置不同（包括 Console 没有设置而 shell 有）时，每个变量一行 ⚠️「配置差异」；以 Console 配置为准，shell 的值对 Console 本来就无效。
+- `--shell-env` 强制只用当前 shell 的环境（旧行为）。
 
 ```bash
-PLIST="$HOME/Library/LaunchAgents/com.voxloom.console.plist"
-for k in VOXLOOM_EXECUTOR_LINK_DIR VOXLOOM_EXECUTOR_LINK_GROUP VOXLOOM_EXECUTOR_SECRET_FILE VOXLOOM_EXECUTOR_CODE_DIR \
-         VOXLOOM_DWS_BINARY VOXLOOM_DWS_SHA256 VOXLOOM_PERSONAL_PROVIDER_SANDBOX VOXLOOM_PERSONAL_REHEARSAL; do
-  v="$(/usr/libexec/PlistBuddy -c "Print :EnvironmentVariables:$k" "$PLIST" 2>/dev/null)" && export "$k=$v"
-done
 voxloom --data-dir "$HOME/.voxloom" trial check
 voxloom --data-dir "$HOME/.voxloom" trial check --json     # 机器可读：items、ready、rehearsal、rehearsalReady
+voxloom --data-dir "$HOME/.voxloom" trial check --shell-env  # 只看当前 shell 的环境
 ```
 
 健康安装、尚未连接 DWS 时的输出（路径与数字以你的机器为准）：
@@ -189,7 +189,7 @@ VoxLoom 单用户试用预检（只读，不会改动任何内容）
 
 **健康安装上本来就会出现的 ⚠️**：
 
-1. 「执行服务会话在线」：命令行为避免被误当成执行服务，不做带密钥证明的握手，只能确认服务在运行且链接 socket 可连接。真正的确认在 Console 的「我的账号」：DWS 一行显示“dws：可用”说明会话在线且闸门开放；显示“dws：不可用”说明执行服务不在线或边界报告无效（页面不显示原因代码，回来看这个命令的输出）。
+1. 「执行服务会话在线」：命令行为避免被误当成执行服务，不做带密钥证明的握手，只能确认服务在运行且链接 socket 可连接。真正的确认在 Console 的「我的账号」：DWS 一行显示“dws：可用”说明会话在线且闸门开放；显示“dws：不可用（执行服务未在线）”说明执行服务会话不在线，重启执行服务；显示“dws：不可用（隔离边界未验证）”说明边界报告缺失或无效，重新运行边界验证（2.4 节）。
 2. 「个人任务闸门」：它跟随上一项，只要会话那项是 ⚠️，闸门也是 ⚠️。
 
 另外「DWS 账号连接」在第 7 节连上之前也是 ⚠️；连接之后消失。「个人任务闸门」变为 ❌ 才意味着个人任务会返回 unavailable，并列出原因（执行服务、隔离边界、DWS、共享模型）。
@@ -198,6 +198,7 @@ VoxLoom 单用户试用预检（只读，不会改动任何内容）
 
 | 项 | 检查什么 | ❌ 时 |
 |---|---|---|
+| `config_source` 配置来源 | 用的是 Console 配置还是 shell 环境，以及 shell 与 Console 配置的差异（`config_diff_*`） | 不会 ❌；⚠️ 时让 shell 与 Console 一致，或确认 Console 已安装 |
 | `executor_code` 执行服务代码副本 | 代码副本存在且与安装时记录的 sha256 一致 | 重新运行安装脚本，不要手工替换文件 |
 | `executor_unit` 执行服务 plist/单元 | LaunchDaemon plist（Linux 为 systemd 单元）存在 | 重新运行安装脚本 |
 | `executor_console_config` | Console 的链接目录、链接组、密钥文件三项都解析出来 | 用 `--wire-console` 写入后重载；或确认当前 shell 带了这些变量 |
@@ -218,16 +219,19 @@ VoxLoom 单用户试用预检（只读，不会改动任何内容）
 
 先预演一遍流程再碰真实账号。演练模式不需要 DWS、不需要边界报告（没有边界报告时 Agent 的普通命令保持只读），但需要执行服务在线和共享模型。
 
-开启（手工编辑你自己的 console plist，然后重载）：
+开启（用安装脚本重写 console plist 并重载两个 LaunchAgent；其余已写入的键会被保留）：
 
 ```bash
-PLIST="$HOME/Library/LaunchAgents/com.voxloom.console.plist"
-/usr/libexec/PlistBuddy -c "Add :EnvironmentVariables:VOXLOOM_PERSONAL_REHEARSAL string 1" "$PLIST"
-launchctl bootout gui/$(id -u)/com.voxloom.console
-launchctl bootstrap gui/$(id -u) "$PLIST"
+VOXLOOM_BIN="$PWD/dist/voxloom" VOXLOOM_CODING_EXECUTOR=runtime VOXLOOM_PERSONAL_REHEARSAL=1 deploy/launchd/install.sh
 ```
 
-值必须是 `1`，其他非空值会被忽略并在 Console 启动日志里警告。关闭：把 `Add` 换成 `Delete :EnvironmentVariables:VOXLOOM_PERSONAL_REHEARSAL`，再重载。**真实试用前必须关闭**；安装脚本的 `--wire-console` 不会替你加或删这个变量。
+值必须正好是 `1`，其他值安装脚本直接拒绝（退出码 64，什么都不写）。关闭：给一个空值，只清掉这一个键，其余保留：
+
+```bash
+VOXLOOM_BIN="$PWD/dist/voxloom" VOXLOOM_CODING_EXECUTOR=runtime VOXLOOM_PERSONAL_REHEARSAL= deploy/launchd/install.sh
+```
+
+**真实试用前必须关闭**；执行服务安装脚本的 `--wire-console` 不会替你加这个变量（`--unwire-console` 会连同它一起删掉）。
 
 你会看到：
 

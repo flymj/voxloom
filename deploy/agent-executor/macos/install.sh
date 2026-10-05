@@ -64,8 +64,11 @@ wire_collect() {
   wire_add VOXLOOM_DWS_SHA256 "$AE_DWS_SHA256"
   wire_add VOXLOOM_PERSONAL_PROVIDER_SANDBOX "$AE_PROVIDER_SANDBOX"
 }
+# Every key --unwire-console removes. VOXLOOM_PERSONAL_REHEARSAL is here for unwire ONLY: this installer never writes it
+# (wire_collect does not know it; deploy/launchd/install.sh owns it), but it is meaningless without the executor wiring
+# being removed here, and a rehearsal flag left behind would keep the Console expecting an executor that is gone.
 WIRE_ALL_KEYS=(VOXLOOM_EXECUTOR_LINK_DIR VOXLOOM_EXECUTOR_LINK_GROUP VOXLOOM_EXECUTOR_SECRET_FILE VOXLOOM_EXECUTOR_CODE_DIR
-  VOXLOOM_DWS_BINARY VOXLOOM_DWS_SHA256 VOXLOOM_PERSONAL_PROVIDER_SANDBOX)
+  VOXLOOM_DWS_BINARY VOXLOOM_DWS_SHA256 VOXLOOM_PERSONAL_PROVIDER_SANDBOX VOXLOOM_PERSONAL_REHEARSAL)
 
 console_plist() { printf '%s/Library/LaunchAgents/%s.plist' "$(admin_home)" "$CONSOLE_LABEL"; }
 admin_pb() { ae_as_user "$AE_ADMIN_USER" "$PLISTBUDDY" "$@"; }
