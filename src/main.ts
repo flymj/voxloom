@@ -5,6 +5,15 @@ export {};
 const role = Bun.argv[2] ?? "";
 if (role.startsWith("--runtime-process-")) {
   try {
+    if (role === "--runtime-process-personal-worker-v1") {
+      if (Bun.argv.length !== 3) process.exit(78);
+      const { openPersonalWorkerConsumer } = await import("@aerie/agent-core/personal-worker-consumer");
+      const channel = openPersonalWorkerConsumer();
+      try {
+        const { runPersonalRuntimeWorker } = await import("./accounts/personal-tools/runtime-worker.ts");
+        process.exit(await runPersonalRuntimeWorker(channel));
+      } finally { channel.close(); }
+    }
     const { runProcessSupervisionRole } = await import("@aerie/agent-core/process-supervision");
     await runProcessSupervisionRole(role);
   } catch { /* Do not disclose loader/configuration errors through private roles. */ }

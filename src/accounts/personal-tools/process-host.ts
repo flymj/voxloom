@@ -1,6 +1,7 @@
 import { agentRun } from "@aerie/agent-core";
 import { isAbsolute } from "node:path";
 import { types } from "node:util";
+import { personalParentSupervision } from "./process-supervision.ts";
 import type { PersonalControlStore } from "./control-store.ts";
 import type { PreparedPersonalIsolation } from "./isolation.ts";
 import type { PersonalProcessIntent } from "./model.ts";
@@ -40,7 +41,9 @@ export interface PersonalProcessOutcome {
 }
 export interface PersonalProcessHostOptions {
   store: PersonalControlStore;
-  /** Trusted, private supervisor only; never a model port or a journal-backed assembly. */
+  /** Explicit test-only synthetic lifecycle contract; it never qualifies production
+   * supervision/readiness. Production uses the default Runtime with fixed parent
+   * supervision. Never a model port or a journal-backed assembly. */
   supervisor?: PersonalProcessSupervisor;
   /**
    * Mandatory trusted composition-root gate, NOT caller data or capability diagnostics.
@@ -223,6 +226,7 @@ export class PersonalProcessHost {
   readonly #store: PersonalControlStore;
   readonly #supervisor: PersonalProcessSupervisor;
   readonly #assertReady: () => void;
+  readonly #usesRuntimeSupervision: boolean;
   readonly #clock: () => number;
   readonly #owned = new WeakMap<PersonalProcessIntent, OwnedProcess>();
   // Strongly retain every unresolved owner/handle, even if its caller drops the intent.
@@ -231,9 +235,13 @@ export class PersonalProcessHost {
 
   constructor(options: PersonalProcessHostOptions) {
     if (!options || typeof options.assertReady !== "function") throw new PersonalProcessHostError("NOT_READY");
+    const supervisor = options.supervisor;
+    if (supervisor === null) throw new PersonalProcessHostError("NOT_READY");
     this.#store = options.store;
+    // One captured option selects both the instance and its mandatory supervision.
     // Deliberately no journal: raw setup output stays in parent-private memory.
-    this.#supervisor = options.supervisor ?? new agentRun.ProcessControlService();
+    this.#usesRuntimeSupervision = supervisor === undefined;
+    this.#supervisor = supervisor ?? new agentRun.ProcessControlService();
     this.#assertReady = options.assertReady;
     this.#clock = options.clock ?? Date.now;
   }
@@ -300,9 +308,11 @@ export class PersonalProcessHost {
           // lock acquisition must not consume its subsequent uncertainty budget.
           entry.lastSuccessfulRead = this.#now();
           const remaining = input.deadlineAt - entry.lastSuccessfulRead;
-          if (!(remaining > 0) || remaining > MAX_LIFETIME_MS) throw new PersonalProcessHostError("START_DENIED");
+          if (entry.lastSuccessfulRead < now || !(remaining > 0) || remaining > MAX_LIFETIME_MS) throw new PersonalProcessHostError("START_DENIED");
           entry.attempted = true;
-          const started = this.#supervisor.start({ run_id: input.runId, argv: input.prepared.command,
+          const parentSupervision = this.#usesRuntimeSupervision ? personalParentSupervision(input.deadlineAt) : undefined;
+          const started = this.#supervisor.start({
+            ...(parentSupervision ? { parent_supervision: parentSupervision } : {}), run_id: input.runId, argv: input.prepared.command,
             cwd: input.prepared.cwd, environment: input.prepared.environment, environment_mode: "replace",
             // Runtime truncates to integer milliseconds: never accidentally disable its hard timer.
             timeout_sec: Math.max(1, Math.floor(remaining)) / 1000, output_limit_bytes: entry.outputLimit,

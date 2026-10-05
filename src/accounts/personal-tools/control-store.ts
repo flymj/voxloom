@@ -33,7 +33,7 @@ function privateFile(path: string): void {
   if (stat && (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.uid !== process.getuid?.()
     || (stat.mode & 0o777) !== 0o600)) fail("INVALID_INPUT");
 }
-function storagePath(platformRoot: string): string {
+export function assertPersonalPlatformStorageRoot(platformRoot: string): void {
   // Root must already exist. Never normalize request input into a trusted root or repair permissions.
   text(platformRoot, 4096);
   if (!isAbsolute(platformRoot) || normalize(platformRoot) !== platformRoot || platformRoot === parse(platformRoot).root) fail("INVALID_INPUT");
@@ -51,6 +51,9 @@ function storagePath(platformRoot: string): string {
   if (realpathSync(platformRoot) !== platformRoot) fail("INVALID_INPUT");
   const rootStat = lstatSync(platformRoot);
   if (rootStat.uid !== process.getuid?.() || (rootStat.mode & 0o022) !== 0) fail("INVALID_INPUT");
+}
+function storagePath(platformRoot: string): string {
+  assertPersonalPlatformStorageRoot(platformRoot);
   const control = join(platformRoot, "control");
   if (!statIfPresent(control)) {
     try { mkdirSync(control, { mode: 0o700 }); } catch (error) {

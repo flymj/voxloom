@@ -118,13 +118,13 @@ afterEach(async () => {
 });
 
 describe("parent-private personal ProcessHost", () => {
-  test("default Runtime runs a synthetic program with a fresh environment, never a business receipt", async () => {
+  test.skipIf(process.platform !== "darwin")("default supervised Runtime runs a synthetic program with a fresh environment, never a business receipt", async () => {
     const f = fixture();
     const sentinel = "VOXLOOM_PROCESS_HOST_SYNTHETIC_AMBIENT";
     const previous = process.env[sentinel]; process.env[sentinel] = "synthetic-not-a-credential";
     try {
       const host = new PersonalProcessHost({ store: f.store, assertReady: assertSyntheticFixtureReady });
-      const result = await host.run(input(f, { prepared: prepared(f, `
+      const result = await host.run(input(f, { deadlineAt: Date.now() + 12_000, prepared: prepared(f, `
         process.stdout.write(JSON.stringify({ keys: Object.keys(process.env).sort(), value: process.env.SYNTHETIC_ONLY, cwd: process.cwd() }));
         process.stderr.write("private-setup-data");
       `, { SYNTHETIC_ONLY: "present" }) }));
@@ -135,6 +135,76 @@ describe("parent-private personal ProcessHost", () => {
       expect(() => open(f.root).claimProvider(USER, "dws", "auth")).toThrow();
       f.store.cancelCandidate(f.claim, RUN, f.generation); f.store.releaseClaim(f.claim);
     } finally { if (previous === undefined) delete process.env[sentinel]; else process.env[sentinel] = previous; }
+  });
+
+  test.skipIf(process.platform !== "darwin")("default Runtime start receives trusted current Vox roles and the exact post-gate deadline", async () => {
+    const f = fixture();
+    const observed = spyOn(agentRun.ProcessControlService.prototype, "start");
+    restorers.push(() => observed.mockRestore());
+    const gate = f.store.startClaimedProcess.bind(f.store);
+    const pause = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    const delayedGate = spyOn(f.store, "startClaimedProcess").mockImplementation((intent, start, gateTime) => {
+      pause(); return gate(intent, start, gateTime);
+    });
+    restorers.push(() => delayedGate.mockRestore());
+    const deadlineAt = Date.now() + 12_000;
+    const host = new PersonalProcessHost({ store: f.store, assertReady: () => { pause(); } });
+    const result = await host.run(input(f, { deadlineAt }));
+    expect(result.cleanup).toBe("confirmed");
+    const options = observed.mock.calls[0]![0];
+    expect(options.parent_supervision).toEqual({
+      bootstrapInvocation: [realpathSync(process.execPath), realpathSync(join(import.meta.dir, "../src/main.ts")), "--runtime-process-bootstrap-v1"],
+      guardianInvocation: [realpathSync(process.execPath), realpathSync(join(import.meta.dir, "../src/main.ts")), "--runtime-process-guardian-v1"],
+      deadline_at_ms: deadlineAt, grace_ms: 300, startup_timeout_ms: 5000, single_process: true,
+    });
+    expect(options.environment_mode).toBe("replace");
+    expect(options.timeout_sec).toBeLessThanOrEqual(11.96);
+    expect(options.timeout_sec).toBeGreaterThan(0);
+  }, 20_000);
+
+  test("a runtime null supervisor is rejected before readiness or an unsupervised Runtime start", async () => {
+    const f = fixture(); let readiness = 0;
+    const observed = spyOn(agentRun.ProcessControlService.prototype, "start"); restorers.push(() => observed.mockRestore());
+    const options = { store: f.store, supervisor: null, assertReady: () => { readiness++; } } as unknown as ConstructorParameters<typeof PersonalProcessHost>[0];
+    const running = (async () => new PersonalProcessHost(options).run(input(f)))();
+    await expect(running).rejects.toMatchObject({ code: "NOT_READY" });
+    expect(readiness).toBe(0); expect(observed).not.toHaveBeenCalled();
+    expect(phase(f)).toMatchObject({ phase: "armed", closed_at: null });
+  });
+
+  test("constructor captures the supervisor once so selection cannot change to an unsupervised Runtime", async () => {
+    const f = fixture(); const s = controlledSupervisor(); let reads = 0;
+    const observed = spyOn(agentRun.ProcessControlService.prototype, "start"); restorers.push(() => observed.mockRestore());
+    const options = { store: f.store, assertReady: assertSyntheticFixtureReady,
+      get supervisor() { reads++; return reads === 1 ? s.port : undefined; } } as unknown as ConstructorParameters<typeof PersonalProcessHost>[0];
+    const host = new PersonalProcessHost(options);
+    const running = host.run(input(f)); s.resolve(terminal());
+    expect((await running).stdout).toBe("private-fixture-output");
+    expect(reads).toBe(1); expect(observed).not.toHaveBeenCalled();
+  });
+
+  test("default Runtime refusal keeps the intent blocked with sanitized unknown cleanup and no fallback", async () => {
+    const f = fixture(); const observed = spyOn(agentRun.ProcessControlService.prototype, "start");
+    restorers.push(() => observed.mockRestore()); const ack = trackAck(f, []);
+    const host = new PersonalProcessHost({ store: f.store, assertReady: assertSyntheticFixtureReady });
+    const result = await host.run(input(f, { prepared: { command: [join(f.root, "PRIVATE-nonexistent-consumer")], cwd: f.root, environment: {} } }));
+    expect(result).toMatchObject({ cleanup: "pending", processStatus: "unknown_outcome", stdout: "", stderr: "", publicError: "CLEANUP_PENDING" });
+    expect(JSON.stringify(result)).not.toContain("PRIVATE"); expect(ack).not.toHaveBeenCalled();
+    expect(phase(f)).toMatchObject({ phase: "cleanup_pending", closed_at: null });
+    expect(observed).toHaveBeenCalledTimes(1); expect(() => f.store.releaseClaim(f.claim)).toThrow();
+    expect((await host.reconcile(f.intent)).cleanup).toBe("pending"); expect(observed).toHaveBeenCalledTimes(1);
+    await expect(host.run(input(f))).rejects.toMatchObject({ code: "CONFLICT" });
+  });
+
+  test("a clock rollback before the start gate cannot extend the run lifetime", async () => {
+    const f = fixture(); const s = controlledSupervisor(); let now = Date.now();
+    const host = new PersonalProcessHost({ store: f.store, supervisor: s.port, clock: () => now,
+      assertReady: () => { now -= 1000; } });
+    const request = input(f, { deadlineAt: now + 5000 });
+    const running = host.run(request);
+    s.resolve(terminal());
+    await expect(running).rejects.toMatchObject({ code: "START_DENIED" });
+    expect(s.starts()).toBe(0); expect(phase(f).closed_at).toBeNull();
   });
 
   test("installs wait under the gate but reads authority only after it; readiness is the last pre-gate call", async () => {
@@ -176,6 +246,8 @@ describe("parent-private personal ProcessHost", () => {
     { prepared: { command: ["/bin/true"], environment: { BAD: 1 }, cwd: "/tmp" } },
     { prepared: { command: ["/bin/true"], environment: {}, cwd: "relative" } },
     { observer: () => { throw new Error("not an API"); } },
+    { parent_supervision: { single_process: true } }, { bootstrapInvocation: ["/bin/sh"] },
+    { grace_ms: 1000 }, { startup_timeout_ms: 5000 },
   ])("invalid host input rejects before readiness: %j", async (overrides) => {
     const f = fixture(); const s = controlledSupervisor(); let ready = 0;
     const host = new PersonalProcessHost({ store: f.store, supervisor: s.port, assertReady: () => { ready++; } });
