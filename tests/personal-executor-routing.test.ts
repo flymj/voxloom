@@ -610,7 +610,9 @@ describe("console executor configuration", () => {
     expect(resolveExecutorConfig(full, {})).toEqual(full);
     expect(resolveExecutorConfig(undefined, { VOXLOOM_EXECUTOR_LINK_DIR: "/e", VOXLOOM_EXECUTOR_LINK_GROUP_GID: "7", VOXLOOM_EXECUTOR_SECRET_FILE: "/es" }))
       .toEqual({ linkDir: "/e", linkGroupGid: 7, secretFile: "/es" });
-    expect(resolveExecutorConfig({ linkDir: "/l", secretFile: "/s", linkGroup: "root" }, {})?.linkGroupGid).toBe(0);
+    // gid 0 is "root" on Linux and "wheel" on macOS.
+    const gidZeroGroup = process.platform === "darwin" ? "wheel" : "root";
+    expect(resolveExecutorConfig({ linkDir: "/l", secretFile: "/s", linkGroup: gidZeroGroup }, {})?.linkGroupGid).toBe(0);
     expect(resolveExecutorConfig({ linkDir: "/l", secretFile: "/s", linkGroup: "no-such-group-xyz" }, {})).toBeNull();
     for (const key of ["linkDir", "secretFile", "linkGroupGid"] as const) { const { [key]: _omitted, ...rest } = full; expect(resolveExecutorConfig(rest, {})).toBeNull(); }
     expect(resolveExecutorConfig(undefined, {})).toBeNull();
