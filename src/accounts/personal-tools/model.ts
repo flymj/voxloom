@@ -22,6 +22,13 @@ export interface PersonalCapability {
   ready: boolean;
   reason: string | null;
 }
+/** Run-mode and readiness of the server-side provider CLI (DWS). Absent when the provider has no runtime. */
+export interface PersonalProviderRuntimeView {
+  runMode: "unsandboxed" | "sandboxed";
+  ready: boolean;
+  /** Fixed readiness reason code when not ready. */
+  reason: string | null;
+}
 export interface PersonalAccountView {
   provider: PersonalProvider;
   generation: number;
@@ -29,6 +36,7 @@ export interface PersonalAccountView {
   identity: PersonalExternalIdentity | null;
   checkedAt: number | null;
   capabilities: PersonalCapability[];
+  runtime?: PersonalProviderRuntimeView | undefined;
 }
 
 /** Host-local opaque capabilities. Serialization/copying never transfers authority. Not public DTOs. */
@@ -48,7 +56,25 @@ export type PersonalProviderPurpose = "auth" | "health" | "operation";
 export type PersonalClaimAuthority = "allowed" | "cancel" | "unavailable";
 export type PersonalHealthResult =
   | { status: "verified"; identity: PersonalExternalIdentity; capabilities: PersonalCapability[] }
+  | { status: "identity_mismatch" }
   | { status: "unavailable" };
+
+/** Durable, nonsecret auth-session fence. Never carries a challenge, code, URL, path or provider output. */
+export type PersonalAuthSessionStatus = "active" | "completed" | "cancelled" | "failed" | "expired";
+export interface PersonalAuthSessionRecord {
+  sessionId: string;
+  userId: string;
+  provider: PersonalProvider;
+  attemptId: string;
+  generation: number;
+  status: PersonalAuthSessionStatus;
+  /** Fixed `snake_case` code of the failure; null otherwise. */
+  errorCode: string | null;
+  createdAt: number;
+  /** Absolute epoch-ms deadline, at most 900 s after creation. Never extended. */
+  deadline: number;
+  revision: number;
+}
 
 /** Trusted host configuration only. This callback is defense in depth, not a cross-DB transaction. */
 export interface PersonalControlStoreOptions {

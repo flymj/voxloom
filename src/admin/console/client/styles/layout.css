@@ -357,6 +357,18 @@
 .account-action { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: flex-end; }
 .account-note { display: flex; gap: 7px; align-items: flex-start; margin-top: 15px; font-size: 10px; color: var(--muted); line-height: 1.9; }
 .account-note svg { flex: 0 0 13px; width: 13px; height: 13px; margin-top: 3px; }
+.account-state small.account-warn { color: var(--warning); }
+.device-panel { grid-column: 1 / -1; margin: 0 0 4px 43px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface, #fff); }
+.device-panel h3 { margin: 0 0 6px; font-size: 12px; }
+.device-panel p { margin: 6px 0; font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
+.device-code-row { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin: 10px 0; }
+.device-code { font: 600 26px var(--mono); letter-spacing: .14em; color: var(--ink); user-select: all; overflow-wrap: anywhere; }
+.device-link { margin: 8px 0; }
+.device-link .button { display: inline-block; text-decoration: none; }
+.device-panel .mono { overflow-wrap: anywhere; }
+.device-countdown, .device-mode { display: block; margin-top: 6px; font-size: 10px; color: var(--muted); }
+.device-panel .account-action { justify-content: flex-start; margin-top: 10px; }
+@media (max-width: 620px) { .device-panel { margin-left: 0; } .device-code { font-size: 22px; } }
 .participant-account .account-unavailable { margin: 10px 0 0; font-size: 10px; color: var(--warning); }
 .account-advanced { margin: 24px 0 18px; padding-top: 12px; border-top: 1px solid var(--line); }
 .account-advanced > summary { cursor: pointer; font-size: 11px; font-weight: 550; color: var(--muted); }
