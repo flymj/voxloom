@@ -1,0 +1,421 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { z } from "zod";
+import type { PersonalExecutionPort } from "@aerie/agent-core/general-personal-tools";
+import { LinkChannel, bunLinkSocketHandlers } from "../src/executor/link-channel.ts";
+import { startExecutorLinkServer, type ExecutorLinkServer } from "../src/executor/link-server.ts";
+
+const SECRET = "link-server-secret-0123456789abcdef";
+const ADMISSION = "admission-ref-SECRET-0000000000000000";
+const GID = process.getgid!();
+const tick = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+const HEX = "a".repeat(64);
+const cleanup: Array<() => void> = [];
+afterEach(() => { binds.length = 0; for (const fn of cleanup.splice(0).reverse()) { try { fn(); } catch { /* best effort */ } } });
+
+async function until(check: () => boolean, ms = 3000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!check()) { if (Date.now() > end) throw new Error("timeout"); await tick(5); }
+}
+function linkDir(mode = 0o750): string {
+  const dir = mkdtempSync(join(tmpdir(), "lk-"));
+  chmodSync(dir, mode);
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+/** Fake parent port: records what reaches it. Real store wiring is covered by personal-parent-port tests; this suite tests routing and ownership. */
+function fakePort() {
+  const log: Array<{ op: string; admissionRef: string; args: unknown }> = [];
+  const state = { aborted: 0, hold: false, deadline: null as number | null };
+  const port: PersonalExecutionPort = {
+    async bindRun(binding, context) { log.push({ op: "bind", admissionRef: binding.admissionRef, args: { ...context, signal: undefined } }); },
+    async authorize(binding, context, action, phase) {
+      log.push({ op: "authorize", admissionRef: binding.admissionRef, args: { action, phase, callId: context.callId } });
+      state.deadline = context.deadlineAt;
+      if (state.hold) {
+        await new Promise<void>((resolve) => context.signal.addEventListener("abort", () => { state.aborted += 1; resolve(); }, { once: true }));
+        return { status: "deny", code: "personal_authorization_aborted" };
+      }
+      return { status: "allow", proofDigest: HEX };
+    },
+    async *execute(binding, context, action) {
+      log.push({ op: "execute", admissionRef: binding.admissionRef, args: { action, callId: context.callId } });
+      yield { kind: "progress", payload: { note: "working" } };
+      yield { kind: "completed", payload: { ok: true } };
+    },
+  };
+  return { port, log, state };
+}
+
+async function startServer(over: Partial<Parameters<typeof startExecutorLinkServer>[0]> = {}, fp = fakePort()) {
+  const dir = over.linkDir ?? linkDir();
+  const ended: string[] = [];
+  const dropped: string[] = [];
+  const changes: boolean[] = [];
+  const readinessCalls: unknown[] = [];
+  const server = await startExecutorLinkServer({
+    linkDir: dir, linkGroupGid: GID, secret: SECRET, parentPort: fp.port,
+    endRun: (ref) => { ended.push(ref); },
+    onRunDropped: (ref) => { dropped.push(ref); },
+    readiness: (run, actionId) => { readinessCalls.push([run, actionId]); return { state: "connected", capabilityReady: true, reason: null }; },
+    modelToken: () => "model-token-1",
+    onSessionChange: (live) => { changes.push(live); },
+    ...over,
+  });
+  cleanup.push(() => server.stop());
+  return { server, dir, fp, ended, dropped, changes, readinessCalls };
+}
+
+interface FakeExecutor {
+  channel: LinkChannel;
+  received: Uint8Array[];
+  dispatches: Array<Record<string, unknown>>;
+  mute(): void;
+  awaitGate: PromiseWithResolvers<{ status: string; resultText?: string }>;
+  close(): void;
+}
+async function connectExecutor(dir: string, secret = SECRET): Promise<FakeExecutor> {
+  const received: Uint8Array[] = [];
+  const dispatches: Array<Record<string, unknown>> = [];
+  const awaitGate = Promise.withResolvers<{ status: string; resultText?: string }>();
+  let muted = false;
+  let channel!: LinkChannel;
+  const handlers = bunLinkSocketHandlers((transport) => {
+    channel = new LinkChannel({ side: "client", secret, transport });
+    channel.register("run.dispatch", { params: z.object({ runRef: z.string() }).passthrough(), codes: [],
+      handler: (p) => { dispatches.push(p); return { runtimeRunId: "rt-1", taskId: "task-1" }; } });
+    channel.register("run.resume", { params: z.object({ runRef: z.string() }).passthrough(), codes: [],
+      handler: () => ({ runtimeRunId: "rt-1", taskId: "task-1" }) });
+    channel.register("run.status", { params: z.object({ runRef: z.string() }).strict(), codes: [], handler: () => ({ status: "running" }) });
+    channel.register("run.cancel", { params: z.object({ runRef: z.string() }).strict(), codes: [], handler: () => ({}) });
+    channel.register("run.await", { params: z.object({ runRef: z.string() }).strict(), codes: [], handler: () => awaitGate.promise });
+    return channel;
+  });
+  const socket = await Bun.connect({
+    unix: join(dir, "executor.sock"),
+    socket: {
+      ...handlers,
+      data(s, chunk) { received.push(new Uint8Array(chunk)); if (!muted) handlers.data!(s, chunk); },
+    },
+  });
+  const executor: FakeExecutor = { channel, received, dispatches, mute: () => { muted = true; }, awaitGate, close: () => socket.end() };
+  cleanup.push(() => socket.end());
+  return executor;
+}
+async function connectReady(server: ExecutorLinkServer, dir: string): Promise<FakeExecutor> {
+  const executor = await connectExecutor(dir);
+  await executor.channel.ready;
+  await until(() => server.isLive());
+  return executor;
+}
+const binds: Array<{ runtimeRunId: string; executionRunId: string }> = [];
+const dispatchArgs = (admissionRef: string | null = ADMISSION, bind?: (ids: { runtimeRunId: string; executionRunId: string }) => Promise<string>) => ({
+  input: { message: "hi" },
+  personal: admissionRef === null ? null : {
+    policyInput: { policy: 1 }, deadlineAt: 4_000_000_000_000,
+    bind: bind ?? (async (ids: { runtimeRunId: string; executionRunId: string }) => { binds.push(ids); return admissionRef; }),
+  },
+});
+const IDS = { runtimeRunId: "rt-1", executionRunId: "task-1" };
+const ACTION = { actionId: "a1.workitem.get", arguments: { id: "WI-1" } };
+const CTX = { runtimeRunId: "rt-1", executionRunId: "task-1", callId: "c1", deadlineAt: 123456 };
+
+function bytesOf(chunks: Uint8Array[]): string { return Buffer.concat(chunks).toString("utf8"); }
+
+describe("directory and socket verification", () => {
+  test("refuses a directory with the wrong mode", async () => {
+    for (const mode of [0o755, 0o700, 0o770]) {
+      await expect(startExecutorLinkServer({ linkDir: linkDir(mode), linkGroupGid: GID, secret: SECRET, parentPort: fakePort().port,
+        endRun() {}, readiness: () => ({ state: "unknown", capabilityReady: false, reason: null }), modelToken: () => "t" })).rejects.toThrow("executor_link_dir_invalid");
+    }
+  });
+  test("refuses a symlink to a good directory", async () => {
+    const real = linkDir();
+    const holder = mkdtempSync(join(tmpdir(), "lk-"));
+    cleanup.push(() => rmSync(holder, { recursive: true, force: true }));
+    const link = join(holder, "link");
+    symlinkSync(real, link);
+    await expect(startServer({ linkDir: link })).rejects.toThrow("executor_link_dir_invalid");
+  });
+  test("refuses the wrong group and a missing directory", async () => {
+    await expect(startServer({ linkGroupGid: GID + 1 })).rejects.toThrow("executor_link_dir_invalid");
+    await expect(startServer({ linkDir: join(tmpdir(), "does-not-exist-lk") })).rejects.toThrow("executor_link_dir_invalid");
+  });
+  test("refuses a non-socket file at the socket path and leaves it alone", async () => {
+    const dir = linkDir();
+    writeFileSync(join(dir, "executor.sock"), "keep");
+    await expect(startServer({ linkDir: dir })).rejects.toThrow("executor_link_socket_invalid");
+    expect(lstatSync(join(dir, "executor.sock")).isFile()).toBe(true);
+    const dir2 = linkDir();
+    mkdirSync(join(dir2, "executor.sock"));
+    await expect(startServer({ linkDir: dir2 })).rejects.toThrow("executor_link_socket_invalid");
+  });
+  test("creates the socket 0660 in the link group and replaces a stale socket of ours", async () => {
+    const first = await startServer();
+    first.server.stop();
+    const again = await startServer({ linkDir: first.dir });
+    const st = lstatSync(join(again.dir, "executor.sock"));
+    expect(st.isSocket()).toBe(true);
+    expect(st.mode & 0o777).toBe(0o660);
+    expect(st.gid).toBe(GID);
+    expect(st.uid).toBe(process.getuid!());
+  });
+});
+
+describe("sessions", () => {
+  test("wrong secret is refused and nothing goes live", async () => {
+    const { server, dir, changes } = await startServer();
+    const bad = await connectExecutor(dir, "wrong-secret-wrong-secret-wrong-1234");
+    await expect(bad.channel.ready).rejects.toBeDefined();
+    expect(server.isLive()).toBe(false);
+    expect(changes).toEqual([]);
+    // A later correct executor still gets in.
+    await connectReady(server, dir);
+    expect(changes).toEqual([true]);
+  });
+  test("a second session is refused with link_busy while the first stays live", async () => {
+    const { server, dir } = await startServer();
+    const first = await connectReady(server, dir);
+    const second = await connectExecutor(dir);
+    await expect(second.channel.ready).rejects.toMatchObject({ code: "link_busy" });
+    expect(server.isLive()).toBe(true);
+    expect(first.channel.isClosed).toBe(false);
+  });
+  test("every parent API rejects executor_unavailable without a session", async () => {
+    const { server } = await startServer();
+    expect(server.isLive()).toBe(false);
+    await expect(server.dispatchRun(dispatchArgs())).rejects.toThrow("executor_unavailable");
+    await expect(server.runStatus("x")).rejects.toThrow("executor_unavailable");
+    await expect(server.cancelRun("x")).rejects.toThrow("executor_unavailable");
+    await expect(server.awaitRun("x")).rejects.toThrow("executor_unavailable");
+    await expect(server.resumeRun("x", {})).rejects.toThrow("executor_unavailable");
+  });
+});
+
+describe("dispatch and executor -> parent calls", () => {
+  test("dispatch hands the executor a random runRef and no admissionRef; callbacks map back to the admissionRef", async () => {
+    const { server, dir, fp, readinessCalls } = await startServer();
+    const executor = await connectReady(server, dir);
+    const dispatched = await server.dispatchRun(dispatchArgs());
+    expect(dispatched).toEqual({ runtimeRunId: "rt-1", taskId: "task-1", runRef: expect.any(String) });
+    const { runRef } = dispatched;
+    expect(runRef).not.toBe(ADMISSION);
+    expect(executor.dispatches[0]).toMatchObject({ runRef, personal: { policyInput: { policy: 1 }, deadlineAt: 4_000_000_000_000 } });
+    expect(JSON.stringify(executor.dispatches)).not.toContain(ADMISSION);
+
+    const channel = executor.channel;
+    await channel.call("personal.bindRun", { runRef, ...IDS });
+    expect(binds).toEqual([IDS]);
+    const decision = await channel.call("personal.authorize", { runRef, ...CTX, action: ACTION, phase: "pre" });
+    expect(decision).toEqual({ status: "allow", proofDigest: HEX });
+    const events: unknown[] = [];
+    for await (const event of channel.stream("personal.execute", { runRef, ...CTX, attemptId: "a", leaseGeneration: 1, cancellationRevision: 0, action: ACTION })) events.push(event);
+    expect(events).toEqual([{ kind: "progress", payload: { note: "working" } }, { kind: "completed", payload: { ok: true } }]);
+    const view = await channel.call("inspection.readiness", { runRef, actionId: "a1.workitem.get" });
+    expect(view).toEqual({ state: "connected", capabilityReady: true, reason: null });
+    expect(readinessCalls).toEqual([[{ runRef }, "a1.workitem.get"]]);
+    expect(fp.log.map((e) => e.op)).toEqual(["bind", "authorize", "execute"]);
+    expect(fp.log[0]!.args).toMatchObject(IDS);
+    expect(fp.log.every((e) => e.admissionRef === ADMISSION)).toBe(true);
+    expect(fp.state.deadline).toBe(123456);
+    expect(await channel.call("model.token", {})).toEqual({ token: "model-token-1" });
+
+    expect(await server.runStatus(runRef)).toEqual({ status: "running" });
+    await server.cancelRun(runRef);
+    executor.awaitGate.resolve({ status: "completed", resultText: "done" });
+    expect(await server.awaitRun(runRef)).toEqual({ status: "completed", resultText: "done" });
+
+    expect(bytesOf(executor.received)).not.toContain(ADMISSION);
+    expect(bytesOf(executor.received)).not.toContain(SECRET);
+  });
+  test("unknown, foreign-session, released and malformed runRefs are refused without touching the port", async () => {
+    const { server, dir, fp, readinessCalls } = await startServer();
+    const first = await connectReady(server, dir);
+    const { runRef: oldRef } = await server.dispatchRun(dispatchArgs());
+    first.close();
+    await until(() => !server.isLive());
+    const second = await connectReady(server, dir);
+    const { runRef: liveRef } = await server.dispatchRun(dispatchArgs("other-admission-ref-0000000000000000"));
+    await second.channel.call("personal.bindRun", { runRef: liveRef, ...IDS });
+    fp.log.length = 0;
+    const channel = second.channel;
+    for (const runRef of ["never-issued-ref", oldRef, ADMISSION]) {
+      expect(await channel.call("personal.authorize", { runRef, ...CTX, action: ACTION, phase: "pre" })).toEqual({ status: "deny", code: "personal_binding_invalid" });
+      await expect(channel.call("personal.bindRun", { runRef, runtimeRunId: "rt-1", executionRunId: "task-1" })).rejects.toMatchObject({ code: "personal_binding_invalid" });
+      const events: unknown[] = [];
+      for await (const e of channel.stream("personal.execute", { runRef, ...CTX, attemptId: "a", leaseGeneration: 1, cancellationRevision: 0, action: ACTION })) events.push(e);
+      expect(events).toEqual([{ kind: "failed", payload: { error_code: "personal_binding_invalid" } }]);
+      await expect(channel.call("inspection.readiness", { runRef, actionId: "a1.workitem.get" })).rejects.toMatchObject({ code: "inspection_run_unknown" });
+    }
+    expect(fp.log).toEqual([]);
+    expect(readinessCalls).toEqual([]);
+    // After the owner releases the run, the executor can no longer use it.
+    server.releaseRun(liveRef);
+    expect(await channel.call("personal.authorize", { runRef: liveRef, ...CTX, action: ACTION, phase: "pre" })).toEqual({ status: "deny", code: "personal_binding_invalid" });
+    expect(fp.log).toEqual([]);
+    // Strict schemas: smuggling an admissionRef field is a params error, not a lookup key.
+    await expect(channel.call("personal.authorize", { runRef: liveRef, admissionRef: ADMISSION, ...CTX, action: ACTION, phase: "pre" })).rejects.toMatchObject({ code: "link_params_invalid" });
+    await expect(channel.call("personal.authorize", { runRef: liveRef, ...CTX, action: { actionId: "x", arguments: [] }, phase: "pre" })).rejects.toMatchObject({ code: "link_params_invalid" });
+  });
+});
+
+describe("session end", () => {
+  test("disconnect mid-hold releases the hold, fails the run and rejects awaiters", async () => {
+    const fp = fakePort();
+    fp.state.hold = true;
+    const { server, dir, ended, dropped, changes } = await startServer({}, fp);
+    const executor = await connectReady(server, dir);
+    const { runRef } = await server.dispatchRun(dispatchArgs());
+    await executor.channel.call("personal.bindRun", { runRef, ...IDS });
+    const pending = executor.channel.call("personal.authorize", { runRef, ...CTX, action: ACTION, phase: "pre" });
+    pending.catch(() => {});
+    await until(() => fp.log.some((e) => e.op === "authorize"));
+    const awaited = server.awaitRun(runRef);
+    awaited.catch(() => {});
+    await tick(20);
+    executor.close();
+    await expect(awaited).rejects.toThrow("executor_disconnected");
+    await until(() => fp.state.aborted === 1);
+    expect(ended).toEqual([ADMISSION]);
+    expect(dropped).toEqual([runRef]);
+    expect(server.isLive()).toBe(false);
+    expect(server.failureOf(runRef)).toBe("executor_disconnected");
+    expect(changes).toEqual([true, false]);
+    await expect(server.runStatus(runRef)).rejects.toThrow("executor_unavailable");
+    await expect(pending).rejects.toBeDefined();
+  });
+  test("a released run is not ended again on disconnect, and a new session can register afterwards", async () => {
+    const { server, dir, ended } = await startServer();
+    const first = await connectReady(server, dir);
+    const a = await server.dispatchRun(dispatchArgs("ref-a-0000000000000000000000"));
+    const b = await server.dispatchRun(dispatchArgs("ref-b-0000000000000000000000"));
+    await first.channel.call("personal.bindRun", { runRef: b.runRef, ...IDS });
+    server.releaseRun(a.runRef);
+    first.close();
+    await until(() => !server.isLive());
+    expect(ended).toEqual(["ref-b-0000000000000000000000"]);
+    expect(server.failureOf(a.runRef)).toBeNull();
+    await connectReady(server, dir);
+    expect(server.isLive()).toBe(true);
+  });
+  test("heartbeat loss ends the session like a disconnect", async () => {
+    const { server, dir, ended } = await startServer({ heartbeat: { intervalMs: 20, missLimit: 2 } });
+    const executor = await connectReady(server, dir);
+    const { runRef } = await server.dispatchRun(dispatchArgs());
+    await executor.channel.call("personal.bindRun", { runRef, ...IDS });
+    executor.mute();
+    await until(() => !server.isLive(), 3000);
+    expect(ended).toEqual([ADMISSION]);
+    await expect(server.dispatchRun(dispatchArgs())).rejects.toThrow("executor_unavailable");
+  });
+  test("a healthy executor stays live across several heartbeats", async () => {
+    const { server, dir } = await startServer({ heartbeat: { intervalMs: 20, missLimit: 2 } });
+    await connectReady(server, dir);
+    await tick(250);
+    expect(server.isLive()).toBe(true);
+  });
+});
+
+describe("lazy binding", () => {
+  test("the first bindRun calls bind(ids) once, even for concurrent bindRuns", async () => {
+    const gate = Promise.withResolvers<string>();
+    let calls = 0;
+    const { server, dir, fp } = await startServer();
+    const executor = await connectReady(server, dir);
+    const { runRef } = await server.dispatchRun(dispatchArgs(ADMISSION, (ids) => { calls += 1; binds.push(ids); return gate.promise; }));
+    const a = executor.channel.call("personal.bindRun", { runRef, ...IDS });
+    const b = executor.channel.call("personal.bindRun", { runRef, ...IDS });
+    await tick(30);
+    expect(calls).toBe(1);
+    expect(fp.log).toEqual([]);
+    gate.resolve(ADMISSION);
+    await Promise.all([a, b]);
+    expect(calls).toBe(1);
+    expect(fp.log.length).toBe(2);
+    expect(fp.log.every((e) => e.op === "bind" && e.admissionRef === ADMISSION)).toBe(true);
+    await executor.channel.call("personal.bindRun", { runRef, ...IDS });
+    expect(calls).toBe(1);
+    // Rebinding with other ids is refused and never reaches the port.
+    await expect(executor.channel.call("personal.bindRun", { runRef, runtimeRunId: "rt-9", executionRunId: "task-1" })).rejects.toMatchObject({ code: "personal_binding_invalid" });
+    expect(fp.log.length).toBe(3);
+  });
+  test("authorize, execute and readiness before bind are refused without the port", async () => {
+    const { server, dir, fp, readinessCalls } = await startServer();
+    const executor = await connectReady(server, dir);
+    const { runRef } = await server.dispatchRun(dispatchArgs());
+    expect(await executor.channel.call("personal.authorize", { runRef, ...CTX, action: ACTION, phase: "pre" })).toEqual({ status: "deny", code: "personal_binding_invalid" });
+    const events: unknown[] = [];
+    for await (const e of executor.channel.stream("personal.execute", { runRef, ...CTX, attemptId: "a", leaseGeneration: 1, cancellationRevision: 0, action: ACTION })) events.push(e);
+    expect(events).toEqual([{ kind: "failed", payload: { error_code: "personal_binding_invalid" } }]);
+    await expect(executor.channel.call("inspection.readiness", { runRef, actionId: "a1.workitem.get" })).rejects.toMatchObject({ code: "inspection_run_unknown" });
+    expect(fp.log).toEqual([]);
+    expect(readinessCalls).toEqual([]);
+    expect(binds).toEqual([]);
+  });
+  test("mismatched Runtime ids are denied after bind without the port", async () => {
+    const { server, dir, fp, readinessCalls } = await startServer();
+    const executor = await connectReady(server, dir);
+    const { runRef } = await server.dispatchRun(dispatchArgs());
+    await executor.channel.call("personal.bindRun", { runRef, ...IDS });
+    fp.log.length = 0;
+    for (const bad of [{ runtimeRunId: "rt-x" }, { executionRunId: "task-x" }]) {
+      expect(await executor.channel.call("personal.authorize", { runRef, ...CTX, ...bad, action: ACTION, phase: "pre" })).toEqual({ status: "deny", code: "personal_binding_invalid" });
+      const events: unknown[] = [];
+      for await (const e of executor.channel.stream("personal.execute", { runRef, ...CTX, ...bad, attemptId: "a", leaseGeneration: 1, cancellationRevision: 0, action: ACTION })) events.push(e);
+      expect(events).toEqual([{ kind: "failed", payload: { error_code: "personal_binding_invalid" } }]);
+    }
+    expect(fp.log).toEqual([]);
+    expect(await executor.channel.call("inspection.readiness", { runRef, actionId: "a1.workitem.get" })).toMatchObject({ capabilityReady: true });
+    expect(readinessCalls).toEqual([[{ runRef }, "a1.workitem.get"]]);
+  });
+  test("a throwing bind refuses the run for good, with no retry and no leak", async () => {
+    let calls = 0;
+    const { server, dir, fp, ended, dropped } = await startServer();
+    const executor = await connectReady(server, dir);
+    const { runRef } = await server.dispatchRun(dispatchArgs(ADMISSION, async () => { calls += 1; throw new Error("slot " + ADMISSION); }));
+    for (let i = 0; i < 2; i += 1) {
+      await expect(executor.channel.call("personal.bindRun", { runRef, ...IDS })).rejects.toMatchObject({ code: "personal_binding_invalid" });
+    }
+    expect(calls).toBe(1);
+    expect(await executor.channel.call("personal.authorize", { runRef, ...CTX, action: ACTION, phase: "pre" })).toEqual({ status: "deny", code: "personal_binding_invalid" });
+    expect(fp.log).toEqual([]);
+    executor.close();
+    await until(() => !server.isLive());
+    expect(ended).toEqual([]);
+    expect(dropped).toEqual([runRef]);
+    expect(bytesOf(executor.received)).not.toContain(ADMISSION);
+  });
+  test("disconnect before bind drops the run without endRun", async () => {
+    const { server, dir, ended, dropped } = await startServer();
+    const executor = await connectReady(server, dir);
+    const { runRef } = await server.dispatchRun(dispatchArgs());
+    const plain = await server.dispatchRun(dispatchArgs(null));
+    executor.close();
+    await until(() => !server.isLive());
+    expect(ended).toEqual([]);
+    expect(dropped.sort()).toEqual([runRef, plain.runRef].sort());
+    expect(server.failureOf(runRef)).toBe("executor_disconnected");
+  });
+  test("a bind still in flight when the session ends is ended, not leaked", async () => {
+    const gate = Promise.withResolvers<string>();
+    const { server, dir, ended } = await startServer();
+    const executor = await connectReady(server, dir);
+    const { runRef } = await server.dispatchRun(dispatchArgs(ADMISSION, () => gate.promise));
+    executor.channel.call("personal.bindRun", { runRef, ...IDS }).catch(() => {});
+    await tick(30);
+    executor.close();
+    await until(() => !server.isLive());
+    gate.resolve(ADMISSION);
+    await until(() => ended.length === 1);
+    expect(ended).toEqual([ADMISSION]);
+  });
+  test("a personal:null run is never bindable", async () => {
+    const { server, dir } = await startServer();
+    const executor = await connectReady(server, dir);
+    const { runRef } = await server.dispatchRun(dispatchArgs(null));
+    await expect(executor.channel.call("personal.bindRun", { runRef, ...IDS })).rejects.toMatchObject({ code: "personal_binding_invalid" });
+  });
+});
