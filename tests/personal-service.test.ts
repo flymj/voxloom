@@ -37,7 +37,9 @@ test("service retains exact owner input and admission across reopen without Runt
   f.service.close();
   const reopened = new PersonalToolsService(f.options); cleanups.push(() => reopened.close());
   expect(await reopened.task(A, first.request.requestId)).toEqual(first);
-  expect(await reopened.tasks(A, 1)).toEqual([first]);
+  // List views never carry the owner-only operation summaries (detail reads only).
+  const { operations: _detailOnly, ...listShape } = first;
+  expect(await reopened.tasks(A, 1)).toEqual([listShape]);
   await reopened.cancelTask(A, first.request.requestId);
   await reopened.cancelTask(A, first.request.requestId);
   expect(await reopened.task(A, first.request.requestId)).toMatchObject({ status: "unavailable", request: { revokedAt: expect.any(Number) } });

@@ -2,7 +2,7 @@ import { button, el, field, icon, note } from "../../ui/dom.ts";
 import { dateText } from "../personal-account/metadata.ts";
 import { relativeTime } from "./badge.ts";
 import { taskBadgeNode } from "./badge-view.ts";
-import type { TaskView } from "./model.ts";
+import type { TaskOperation, TaskView } from "./model.ts";
 import { sources } from "./view.ts";
 
 /** Owner commands. Absent (or a revoked / unavailable task): the detail is read-only. */
@@ -103,8 +103,72 @@ function stateCard(task: TaskView, live: boolean, actions: TaskActions): HTMLEle
   }
 }
 
+const outcomeLabels: Record<TaskOperation["outcome"], string> = { completed: "已完成", failed: "失败", unknown: "结果未知", cancelled: "已取消" };
+const JSON_VIEW_MAX = 4000;
+function prettyJson(value: unknown): string {
+  const text = JSON.stringify(value, null, 2) ?? "null";
+  return text.length > JSON_VIEW_MAX ? text.slice(0, JSON_VIEW_MAX) + "\n…（已截断）" : text;
+}
+function jsonDetails(summary: string, value: unknown): HTMLElement {
+  const box = el("details", "operation-json"); box.append(el("summary", "", summary), el("pre", "", prettyJson(value))); return box;
+}
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+/** Documents of a doc search result in any of the plausible envelopes, or null when nothing is recognizable. */
+function searchHits(result: unknown): Array<{ title: string; url: string | null }> | null {
+  const candidates: unknown[] = [result];
+  if (isRecord(result)) for (const key of ["result", "items", "documents", "docs", "data"]) candidates.push(result[key]);
+  const inner = isRecord(result) && isRecord(result.result) ? result.result : null;
+  if (inner) for (const key of ["items", "documents", "docs", "data", "list"]) candidates.push(inner[key]);
+  for (const candidate of candidates) {
+    if (!Array.isArray(candidate) || !candidate.length) continue;
+    const hits = candidate.flatMap(item => {
+      if (!isRecord(item)) return [];
+      const title = [item.title, item.name].find((value): value is string => typeof value === "string" && value.trim() !== "");
+      if (title === undefined) return [];
+      const link = [item.url, item.link].find((value): value is string => typeof value === "string" && /^https:\/\/[^\s]+$/.test(value));
+      return [{ title: title.trim().slice(0, 200), url: link ?? null }];
+    });
+    if (hits.length) return hits.slice(0, 10);
+  }
+  return null;
+}
+/** One short owner-private summary per personal operation. Technical ids stay in 执行过程. */
+function operationSummary(operation: TaskOperation): HTMLElement {
+  const item = el("div", "operation-item"), head = el("div", "operation-head");
+  head.append(el("strong", "", actionLabel(operation.actionId)), el("span", "operation-outcome " + operation.outcome, outcomeLabels[operation.outcome]));
+  item.append(head);
+  if (operation.outcome === "unknown") item.append(note("无法确认这项操作是否已执行，请先到对应的工作应用核对，不要直接重试。"));
+  if (operation.outcome === "failed") item.append(note("这项操作未完成，也没有产生结果。"));
+  if (operation.outcome !== "completed") return item;
+  if (operation.actionId === "dws.todo.self.create") {
+    item.append(el("p", "operation-created", "已创建"));
+    if (operation.result !== null) item.append(jsonDetails("查看回执", operation.result));
+  } else if (operation.result === null) {
+    item.append(note("结果过大或不可显示。"));
+  } else {
+    const hits = operation.actionId === "dws.doc.search" ? searchHits(operation.result) : null;
+    if (hits) {
+      const list = el("ul", "operation-hits");
+      for (const hit of hits) {
+        const row = el("li");
+        if (hit.url) { const link = el("a", "", hit.title) as HTMLAnchorElement; link.href = hit.url; link.target = "_blank"; link.rel = "noopener noreferrer"; row.append(link); } else row.append(hit.title);
+        list.append(row);
+      }
+      item.append(list);
+    } else item.append(jsonDetails("查看结果", operation.result));
+  }
+  if (operation.truncated) item.append(note("结果已截断，仅显示部分内容。"));
+  return item;
+}
+function operationNodes(task: TaskView): HTMLElement[] {
+  if (!task.operations.length) return [];
+  const box = el("section", "operations"); box.append(el("h3", "", "个人操作"));
+  for (const operation of task.operations) box.append(operationSummary(operation));
+  return [box];
+}
+
 function resultNodes(task: TaskView, live: boolean, actions: TaskActions): HTMLElement[] {
-  const nodes: HTMLElement[] = [stateCard(task, live, actions)];
+  const nodes: HTMLElement[] = [stateCard(task, live, actions), ...operationNodes(task)];
   if (task.revokedAt !== null) nodes.push(note("请求授权已撤销；此记录不能证明执行已取消或完成。", "hint revoked-note"));
   const request = el("details", "request"); request.append(el("summary", "", "查看我发出的原始请求"), el("p", "", task.input)); nodes.push(request);
   const scope = el("div", "scope-note"); scope.append(icon("user"), el("span", "", "结果仅本人可见")); nodes.push(scope);
@@ -149,8 +213,14 @@ function processNodes(task: TaskView, caller: string, agentName: string | undefi
     const row = el("div", "process-item"); row.append(el("strong", "", "操作 " + approval.actionId));
     row.append(rows("process-facts", [["工作账号", providerName(approval.provider)], ["目标", approval.target], ["预期影响", approval.effect], ["状态", approvalStates[approval.state]], ["到期于", dateText(approval.expiresAt)]])); approvals.append(row);
   }
+  const operations = section("个人操作记录");
+  if (!task.operations.length) operations.append(note("暂无已记录的个人操作。"));
+  for (const operation of task.operations) {
+    const row = el("div", "process-item"); row.append(el("strong", "", "操作 " + operation.actionId));
+    row.append(rows("process-facts", [["操作 ID", operation.operationId], ["结果", outcomeLabels[operation.outcome]], ["完成于", dateText(operation.completedAt)]])); operations.append(row);
+  }
   const events = section("过程"); events.append(timeline(task));
-  return [facts, accounts, approvals, events];
+  return [facts, accounts, approvals, operations, events];
 }
 
 export interface DetailOptions { caller: string; agentName: string | undefined; tab: DetailTab; onTab(tab: DetailTab): void; actions: TaskActions; interactive: boolean }

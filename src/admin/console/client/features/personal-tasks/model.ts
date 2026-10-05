@@ -2,6 +2,9 @@ import { identity, integer, nullableInteger, oneOf, providers, record, text, uui
 import { taskStates } from "./badge.ts";
 export { taskStates };
 const actionIds = ["a1.workitem.get", "a1.ci.run.get", "acode.project.get", "dws.doc.search", "dws.doc.fetch", "dws.todo.self.create"] as const;
+export interface TaskOperation { operationId: string; actionId: typeof actionIds[number]; outcome: "completed" | "failed" | "unknown" | "cancelled"; result: unknown; truncated: boolean; completedAt: number }
+export const OPERATIONS_MAX = 20;
+const RESULT_JSON_MAX = 70_000;
 export interface TaskView {
   id: string; owner: string; input: string; source: "web" | "dingtalk" | "routine";
   agent: { ownerAccountId: string; agentId: string; revision: number };
@@ -15,6 +18,8 @@ export interface TaskView {
   attention: "reply" | "confirm" | "account" | null;
   /** Short display title derived from the request. */
   title: string;
+  /** Owner-only summaries of the personal operations this task ran (detail reads only; absent in lists and older servers). */
+  operations: TaskOperation[];
   approvals: { approvalId: string; revision: number; actionId: string; provider: Provider; target: string; effect: string; state: "pending" | "approved" | "consumed" | "rejected"; expiresAt: number }[];
 }
 function list(value: unknown, maximum: number): unknown[] { if (!Array.isArray(value) || value.length > maximum) throw new Error("Invalid task"); return value; }
@@ -38,6 +43,13 @@ export function taskView(value: unknown, owner: string, expectedId?: string): Ta
     integer(row.bindingGeneration, 1); oneOf(row.approvalClass, ["admission", "caller_exact"]); integer(row.operationRevision, 1); integer(row.createdAt);
     return { approvalId: uuid(row.approvalId), revision: integer(row.revision, 1), actionId: oneOf(row.actionId, actionIds), provider: oneOf(row.provider, providers), target: text(row.targetSummary, 1024), effect: text(row.effectSummary, 1024), state: oneOf(row.state, ["pending", "approved", "consumed", "rejected"] as const), expiresAt: integer(row.expiresAt) };
   }); unique(approvals.map(row => row.approvalId));
+  const operations = dto.operations === undefined || dto.operations === null ? [] : list(dto.operations, OPERATIONS_MAX).map(item => {
+    const row = record(item), outcome = oneOf(row.outcome, ["completed", "failed", "unknown", "cancelled"] as const);
+    const result = row.result === undefined ? null : row.result;
+    if (result !== null && (outcome !== "completed" || JSON.stringify(result).length > RESULT_JSON_MAX)) throw new Error("Invalid task");
+    if (typeof row.truncated !== "boolean") throw new Error("Invalid task");
+    return { operationId: uuid(row.operationId), actionId: oneOf(row.actionId, actionIds), outcome, result, truncated: row.truncated, completedAt: integer(row.completedAt) };
+  }); unique(operations.map(row => row.operationId));
   const input = dto.input;
   if (typeof input !== "string" || !input.trim() || input.length > 65536 || !input.isWellFormed() || new TextEncoder().encode(input).length > 65536 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(input)) throw new Error("Invalid task");
   const state = oneOf(dto.status, taskStates);
@@ -48,7 +60,7 @@ export function taskView(value: unknown, owner: string, expectedId?: string): Ta
   const rawResult = dto.result === null || dto.result === undefined ? null : record(dto.result);
   const result = rawResult === null ? null : { text: prose(rawResult.text, 20_000), completedAt: integer(rawResult.completedAt) };
   if (result !== null && state !== "completed") throw new Error("Invalid task");
-  return { id, owner: userId, question, result, attention, title: dto.title === undefined ? (input.split(/\r?\n/).find(line => line.trim()) ?? "").trim().slice(0, 80) : text(dto.title, 160), input, source: sourceProvider, agent: agentRef, state, createdAt: integer(request.createdAt), revision: integer(request.revision, 1), revokedAt: nullableInteger(request.revokedAt), pins, approvals };
+  return { id, owner: userId, question, result, attention, operations, title: dto.title === undefined ? (input.split(/\r?\n/).find(line => line.trim()) ?? "").trim().slice(0, 80) : text(dto.title, 160), input, source: sourceProvider, agent: agentRef, state, createdAt: integer(request.createdAt), revision: integer(request.revision, 1), revokedAt: nullableInteger(request.revokedAt), pins, approvals };
 }
 export const TASK_LIST_MAX = 100;
 export function taskList(value: unknown, owner: string): TaskView[] { const tasks = list(value, TASK_LIST_MAX).map(item => taskView(item, owner)); unique(tasks.map(item => item.id)); return tasks; }

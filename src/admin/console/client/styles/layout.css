@@ -294,6 +294,15 @@
 .revoked-note { margin: 0 0 12px; }
 .scope-note { display: flex; gap: 6px; align-items: flex-start; margin-top: 14px; font-size: 10px; line-height: 1.85; color: var(--muted); }
 .scope-note svg { width: 12px; height: 12px; margin-top: 3px; color: var(--violet); }
+.operations { margin-top: 14px; }
+.operations h3 { margin: 0 0 6px; font-size: 12px; }
+.operation-item { padding: 9px 0; border-top: 1px solid #e4eaee; font-size: 11px; }
+.operation-head { display: flex; gap: 8px; align-items: baseline; }
+.operation-outcome { font-size: 10px; color: var(--muted); }
+.operation-outcome.failed, .operation-outcome.unknown { color: #b42318; }
+.operation-hits { margin: 6px 0 0; padding-left: 18px; }
+.operation-created { margin: 4px 0; }
+.operation-json pre { max-height: 240px; overflow: auto; white-space: pre-wrap; word-break: break-all; font-size: 10px; }
 .task-actions { display: flex; align-items: center; gap: 8px; margin-top: 14px; }
 .process-section { margin-bottom: 18px; }
 .process-section > h3 { margin: 0 0 8px; font-size: 11px; color: var(--muted); }

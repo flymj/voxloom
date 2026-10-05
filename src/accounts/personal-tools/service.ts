@@ -6,7 +6,7 @@ import {
 import type { VoxLoomPaths } from "../../config/paths.ts";
 import type { ExecutorLinkServer } from "../../executor/link-server.ts";
 import type { GenericRunInput, RuntimeRunOptions, RuntimeRunResult } from "../../runtime/runtime-host.ts";
-import { unavailablePersonalActionDriver, type PersonalActionDriver } from "./action-driver.ts";
+import { unavailablePersonalActionDriver, type PersonalActionDriver, type PersonalExecutionEvent } from "./action-driver.ts";
 import { buildPersonalAgentRun, type PersonalAgentLoader } from "./agent-run.ts";
 import { PersonalControlError, PersonalControlStore } from "./control-store.ts";
 import { catalogAction, fail, guarded } from "./control-validation.ts";
@@ -16,8 +16,8 @@ import type { DwsProviderRuntime } from "./provider-runtime.ts";
 import { createPersonalParentPort, type PersonalRunRegistry, type PersonalWaiters } from "./parent-port.ts";
 import { generalPolicyInput, registerVoxPersonalInspection } from "./runtime-catalog.ts";
 import {
-  personalTaskCreateSchema, RESULT_TEXT_MAX, SUMMARY_SCAN_LIMIT, taskAttention, taskMatchesFilter, taskTitle,
-  type PersonalAuthSessionView, type PersonalHttpService, type PersonalTaskCreateInput, type PersonalTaskFilter, type PersonalTaskSummary, type PersonalTaskView,
+  OPERATION_RESULT_MAX_BYTES, OPERATIONS_PER_TASK_MAX, personalTaskCreateSchema, RESULT_TEXT_MAX, SUMMARY_SCAN_LIMIT, taskAttention, taskMatchesFilter, taskTitle,
+  type PersonalAuthSessionView, type PersonalHttpService, type PersonalOperationJson, type PersonalOperationView, type PersonalTaskCreateInput, type PersonalTaskFilter, type PersonalTaskSummary, type PersonalTaskView,
 } from "./http-contract.ts";
 import type {
   PersonalAccountView, PersonalProvider, PersonalRequestAgent, PersonalRuntimeClaim, PersonalTaskPolicy, PersonalTaskRequest,
@@ -148,6 +148,53 @@ function safeResult(text: string): string | null {
   return bounded === "" ? null : bounded;
 }
 
+/**
+ * Owner-private record of what each personal operation of a task did, fed by the action driver's terminal event.
+ * Process memory only, like task results: lost on restart. Bounded per task, per result and in the number of tasks.
+ */
+class OperationRecords {
+  readonly #byTask = new Map<string, PersonalOperationView[]>();
+  record(requestId: string, operationId: string, actionId: PersonalOperationView["actionId"], event: PersonalExecutionEvent, now: number): void {
+    const payload = (event as { payload?: { result?: unknown; truncated?: unknown } }).payload ?? {};
+    let outcome: PersonalOperationView["outcome"];
+    switch (event.kind as string) {
+      case "completed": outcome = "completed"; break;
+      case "failed": outcome = "failed"; break;
+      case "unknown_outcome": outcome = "unknown"; break;
+      case "cancelled": outcome = "cancelled"; break;
+      default: return;
+    }
+    let result: PersonalOperationJson | null = null;
+    let truncated = outcome === "completed" && payload.truncated === true;
+    if (outcome === "completed" && payload.result !== undefined && payload.result !== null) {
+      try {
+        const copy = JSON.parse(JSON.stringify(payload.result)) as PersonalOperationJson;
+        if (Buffer.byteLength(JSON.stringify(copy)) <= OPERATION_RESULT_MAX_BYTES) result = copy; else truncated = true;
+      } catch { truncated = true; }
+    }
+    const list = this.#byTask.get(requestId) ?? [];
+    if (list.some(item => item.operationId === operationId)) return;
+    list.push({ operationId, actionId, outcome, result, truncated, completedAt: now });
+    while (list.length > OPERATIONS_PER_TASK_MAX) list.shift();
+    this.#byTask.delete(requestId); this.#byTask.set(requestId, list);
+    if (this.#byTask.size > 200) this.#byTask.delete(this.#byTask.keys().next().value!);
+  }
+  list(requestId: string): PersonalOperationView[] { return (this.#byTask.get(requestId) ?? []).map(item => ({ ...item })); }
+}
+
+/** Passes every event through unchanged and records the terminal one for the owner's task view. */
+function recordingDriver(inner: PersonalActionDriver, records: OperationRecords): PersonalActionDriver {
+  return {
+    ...(inner.releasesOperation ? { releasesOperation: (action: Parameters<NonNullable<PersonalActionDriver["releasesOperation"]>>[0]) => inner.releasesOperation!(action) } : {}),
+    async *execute(input) {
+      for await (const event of inner.execute(input)) {
+        try { records.record(input.requestId, input.operation.operationId, input.action.actionId as PersonalOperationView["actionId"], event, Date.now()); } catch { /* the view is best effort */ }
+        yield event;
+      }
+    },
+  };
+}
+
 const ownerRevoked = "personal_request_revoked";
 
 /** Only fixed control errors reach callers; anything else is a generic UNAVAILABLE. */
@@ -175,6 +222,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #inProcess: NonNullable<PersonalExecutionWiring["inProcessForTests"]> | null;
   readonly #executor: NonNullable<PersonalExecutionWiring["executor"]> | null;
   readonly #byRunRef = new Map<string, Tracked>();
+  readonly #operations = new OperationRecords();
   readonly #dws: DwsAccountLifecycle | null = null;
   readonly #parentPort: PersonalExecutionPort | null = null;
   constructor(options: PersonalToolsServiceOptions) {
@@ -199,7 +247,7 @@ export class PersonalToolsService implements PersonalHttpService {
       readiness: (trusted, actionId) => this.#readiness(this.#byClient.get(trusted.clientRequestId), actionId),
     });
     if (this.#execution !== null) {
-      const parent = createPersonalParentPort({ store: this.#store, driver: this.#execution.driver ?? dwsDriver ?? unavailablePersonalActionDriver });
+      const parent = createPersonalParentPort({ store: this.#store, driver: recordingDriver(this.#execution.driver ?? dwsDriver ?? unavailablePersonalActionDriver, this.#operations) });
       this.#runs = parent.runs; this.#waiters = parent.waiters; this.#parentPort = parent.port;
       if (this.#inProcess !== null) this.#hostOptions = { personalExecution: parent.port, generalPersonalTools: (run) => this.#hook(run) };
     }
@@ -564,26 +612,27 @@ export class PersonalToolsService implements PersonalHttpService {
     } catch { return false; }
   }
 
-  #view(userId: string, taskId: string): PersonalTaskView {
+  /** `detail` adds the owner-only operation summaries; list and summary reads never carry them. */
+  #view(userId: string, taskId: string, detail = true): PersonalTaskView {
     const { input, runtimeAssignment: _assignment, ...request } = this.#store.authoritativeRequest(userId, taskId);
     // Status first: it may retire an interrupted run and drop its open approvals.
     const status = this.#status(userId, request, this.#store.listApprovals(userId, taskId, 100));
     const question = status === "waiting_for_input" ? this.#tracked.get(taskId)?.question ?? null : null;
     const result = status === "completed" ? (this.#tracked.get(taskId)?.result ?? this.#finals.get(taskId)?.result ?? null) : null;
     return { request, input, status, approvals: this.#store.listApprovals(userId, taskId, 100), question, result,
-      attention: taskAttention(status), title: taskTitle(input) };
+      attention: taskAttention(status), title: taskTitle(input), ...(detail ? { operations: this.#operations.list(taskId) } : {}) };
   }
   async tasks(userId: string, limit: number, filter: PersonalTaskFilter = "all"): Promise<PersonalTaskView[]> {
     // A filter applies to the newest SUMMARY_SCAN_LIMIT tasks first, then the limit: the same window the summary counts.
     const requests = this.#store.listRequests(userId, filter === "all" ? limit : SUMMARY_SCAN_LIMIT);
-    const views = requests.map(request => this.#view(userId, request.requestId));
+    const views = requests.map(request => this.#view(userId, request.requestId, false));
     return filter === "all" ? views : views.filter(view => taskMatchesFilter(view.status, filter)).slice(0, limit);
   }
   /** Counts over the caller's newest SUMMARY_SCAN_LIMIT tasks, so `all` never exceeds that. */
   async taskSummary(userId: string): Promise<PersonalTaskSummary> {
     const counts: PersonalTaskSummary = { all: 0, attention: 0, running: 0, done: 0 };
     for (const request of this.#store.listRequests(userId, SUMMARY_SCAN_LIMIT)) {
-      const { status } = this.#view(userId, request.requestId);
+      const { status } = this.#view(userId, request.requestId, false);
       counts.all += 1;
       for (const key of ["attention", "running", "done"] as const) if (taskMatchesFilter(status, key)) counts[key] += 1;
     }

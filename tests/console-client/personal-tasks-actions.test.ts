@@ -129,3 +129,49 @@ test("a task command refreshes the 我的任务 nav badge without a navigation",
   expect(summaries).toBeGreaterThan(before); expect(h.location.hash).toBe("#tasks/" + taskId);
   expect(h.button("我的任务").textContent).toBe("我的任务");
 });
+
+// D6: owner-private operation summaries in 任务与结果; technical ids only in 执行过程.
+const opId = "7a1c0d3e-2b4f-4c55-9a10-0e1f2a3b4c5d", opId2 = "8b2d1e4f-3c50-4d66-8b21-1f2a3b4c5d6e";
+const op = (extra: Record<string, unknown>) => ({ operationId: opId, actionId: "dws.doc.search", outcome: "completed", result: null, truncated: false, completedAt: 1700000100000, ...extra });
+const tabs = (h: any, label: string) => h.page.node.querySelectorAll(".detail-tabs")[0].querySelectorAll("button").find((b: any) => b.textContent === label).click();
+
+test("a doc search shows titles and https links, not raw ids or JSON", async () => {
+  const result = { success: true, result: [{ title: "Roadmap Q4", nodeId: "n1", url: "https://alidocs.dingtalk.com/i/nodes/n1" }, { title: "No link doc" }, { title: "Bad link", url: "javascript:alert(1)" }] };
+  const h = await open(reading(task("completed", { result: { text: "Done", completedAt: 1700000200000 }, operations: [op({ result })] })));
+  const text = h.page.node.textContent;
+  for (const expected of ["个人操作", "搜索文档", "已完成", "Roadmap Q4", "No link doc", "Bad link"]) expect(text).toContain(expected);
+  for (const forbidden of ["dws.doc.search", opId, "nodeId"]) expect(text).not.toContain(forbidden);
+  const links = h.page.node.querySelectorAll(".operation-hits")[0].querySelectorAll("a");
+  expect(links).toHaveLength(1); expect(links[0].href).toBe("https://alidocs.dingtalk.com/i/nodes/n1");
+  expect(h.page.node.querySelectorAll(".operation-hits")[0].querySelectorAll("li")).toHaveLength(3);
+  tabs(h, "执行过程"); expect(h.page.node.textContent).toContain("dws.doc.search"); expect(h.page.node.textContent).toContain(opId); h.dispose();
+});
+
+test("an unrecognized read result is a collapsed, truncated JSON block", async () => {
+  const result = { content: "x".repeat(9000) };
+  const h = await open(reading(task("completed", { operations: [op({ actionId: "dws.doc.fetch", result, truncated: true })] })));
+  const details = h.page.node.querySelectorAll(".operation-json");
+  expect(details).toHaveLength(1); expect(details[0].getAttribute("open")).toBeNull();
+  expect(h.page.node.textContent).toContain("读取文档"); expect(h.page.node.textContent).toContain("已截断");
+  expect(details[0].querySelectorAll("pre")[0].textContent.length).toBeLessThan(4100); h.dispose();
+});
+
+test("a write shows 已创建 and its receipt in details; failed, unknown and cancelled have their own labels", async () => {
+  const h = await open(reading(task("running", { operations: [
+    op({ actionId: "dws.todo.self.create", result: { success: true, result: { taskId: "receipt-1" } } }),
+    op({ operationId: opId2, actionId: "dws.todo.self.create", outcome: "unknown" }),
+  ] })));
+  const text = h.page.node.textContent;
+  expect(text).toContain("创建我的待办"); expect(text).toContain("已创建"); expect(text).toContain("receipt-1"); expect(text).toContain("结果未知"); expect(text).toContain("不要直接重试"); h.dispose();
+  for (const [outcome, label] of [["failed", "失败"], ["cancelled", "已取消"]] as const) {
+    const g = await open(reading(task("running", { operations: [op({ outcome })] })));
+    expect(g.page.node.querySelectorAll(".operation-outcome")[0].textContent).toBe(label); g.dispose();
+  }
+});
+
+test("tasks without operations (lists, older servers) render no operation section; malformed operations are rejected", async () => {
+  const h = await open(reading(task("completed", {})));
+  expect(h.page.node.querySelectorAll(".operations")).toHaveLength(0); h.dispose();
+  const bad = await open(reading(task("completed", { operations: [op({ outcome: "failed", result: { leaked: 1 } })] })));
+  expect(bad.page.node.querySelectorAll(".operations")).toHaveLength(0); bad.dispose();
+});
