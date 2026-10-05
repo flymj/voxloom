@@ -63,7 +63,7 @@ V = `/workspace/fly-family/voxloom`. No Runtime changes are expected; if one bec
 - `LinkChannel` over any duplex byte stream: request ids, concurrent calls, async-iterable streams with backpressure (bounded queue), `abort` propagation to the remote handler's `AbortSignal`, per-call deadline, close → every pending call rejects `link_closed` and every remote handler's signal aborts.
 - Method registry per side with params/result schemas; unknown method → `error{code:"link_method_unknown"}`.
 - `secretProof` = HMAC-SHA256(secret, sessionNonce) challenge, never the secret itself.
-- [ ] Tests: chunked/merged frames, oversize, malformed, concurrent calls, stream backpressure, abort both directions, deadline, close semantics, no secret in any frame. RED → implement → `bun test tests/executor-link-protocol.test.ts` + typecheck → review → commit.
+- [x] Tests: chunked/merged frames, oversize, malformed, concurrent calls, stream backpressure, abort both directions, deadline, close semantics, no secret in any frame. RED → implement → `bun test tests/executor-link-protocol.test.ts` + typecheck → review → commit.
 
 ## Task E2: Parent-side ExecutorLink server
 
@@ -74,7 +74,7 @@ V = `/workspace/fly-family/voxloom`. No Runtime changes are expected; if one bec
 - Serves executor→parent methods: `personal.bindRun`, `personal.authorize`, `personal.execute` (stream), `inspection.readiness` — each resolved **only** against parent records for runs this server dispatched on **this** session (unknown run/ref → deny/refuse); delegates to the V2 parent port.
 - Exposes parent→executor API: `dispatchRun({runRef, input, personal|null}) → {runtimeRunId, taskId}`, `runStatus`, `cancelRun`, `awaitRun` (final status), `issueModelToken`.
 - Session end (close, error, heartbeat loss): every run dispatched on it is marked `failed`, `runs.end(ref)` for each, held authorizations released; callers observe `executor_disconnected`.
-- [ ] Tests (real Unix socket in a temp dir; same uid in tests, permissions asserted): directory permission refusal cases, second session refused, wrong proof refused, executor asking about a run it was not dispatched → denied, disconnect mid-hold → hold released + run failed, no secret/ref in errors. RED → implement → tests + typecheck → review → commit.
+- [x] Tests (real Unix socket in a temp dir; same uid in tests, permissions asserted): directory permission refusal cases, second session refused, wrong proof refused, executor asking about a run it was not dispatched → denied, disconnect mid-hold → hold released + run failed, no secret/ref in errors. RED → implement → tests + typecheck → review → commit.
 
 ## Task E3: Executor process
 
@@ -85,7 +85,7 @@ V = `/workspace/fly-family/voxloom`. No Runtime changes are expected; if one bec
 - Model: `modelProviderConnection` pointing to the console LLM proxy URL with a token obtained via `issueModelToken`; no provider keys on disk in `executorRoot`.
 - Workspaces: `executorRoot/workspaces/personal/<runRef>` (0700); the parent never needs to read them.
 - Link loss: cancel all local runs, exit non-zero (service manager restarts).
-- [ ] Tests: spawn the executor as a child process (same uid in CI) against an E2 server; dispatch a scripted-model run with a personal read; assert port calls arrive at the parent, run completes, executor dataDir contains no provider key or control-store file; link drop → executor cancels and exits. RED → implement → tests + typecheck → review → commit.
+- [x] Tests: spawn the executor as a child process (same uid in CI) against an E2 server; dispatch a scripted-model run with a personal read; assert port calls arrive at the parent, run completes, executor dataDir contains no provider key or control-store file; link drop → executor cancels and exits. RED → implement → tests + typecheck → review → commit.
 
 ## Task E4: Route personal tasks through the executor
 
@@ -94,7 +94,7 @@ V = `/workspace/fly-family/voxloom`. No Runtime changes are expected; if one bec
 - `PersonalToolsService` `execution.runtime` becomes an executor-backed `PersonalRuntimePort` (dispatch/await/status/cancel over E2). The in-process `hostOptions()` path is kept only behind an explicit test-only injection; console-server production wiring uses the executor link.
 - console-server config: `executor.linkDir`, `executor.secretFile`, `executor.linkGroup`; when missing or the executor is not connected → personal tasks `unavailable`, never in-process.
 - Readiness: personal account capability reported ready only when an executor session is live **and** the stored boundary verification (E6) for this installation passed; otherwise not ready with a fixed reason.
-- [ ] Tests: no executor → `unavailable`; executor connected → V4-equivalent flow (read, confirm write, reject, cancel, account wait/resume) over a real link with a same-uid child executor; disconnect mid-wait → task `failed`, approvals cleared, slot fenced. RED → implement → full `bun test` + typecheck → review → commit.
+- [x] Tests: no executor → `unavailable`; executor connected → V4-equivalent flow (read, confirm write, reject, cancel, account wait/resume) over a real link with a same-uid child executor; disconnect mid-wait → task `failed`, approvals cleared, slot fenced. RED → implement → full `bun test` + typecheck → review → commit.
 
 ## Task E5: Install and service units (Linux + macOS)
 
@@ -103,7 +103,7 @@ V = `/workspace/fly-family/voxloom`. No Runtime changes are expected; if one bec
 - Linux (root, idempotent, `--dry-run` prints every change): create system group `voxloom-link` and system user `voxloom-agent` (no login shell, home = executor root), add the admin user to `voxloom-link`, create executor root `0700 voxloom-agent`, link dir `0750 admin:voxloom-link`, registration secret (`0400 voxloom-agent` copy + `0400 admin` copy), install system unit with `User=voxloom-agent`, `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome=true` (admin home invisible), `ReadWritePaths=<executor root>`, `PrivateTmp`, `RestrictSUIDSGID`, `LoadCredential=` for the secret. Works with the console running as a `systemctl --user` unit of the admin (current production) or as the shipped system unit.
 - macOS (root): `dscl` create hidden user/group, `LaunchDaemon` with `UserName`/`GroupName`, secret files, link dir; admin home `chmod` is **not** changed globally — the script checks and reports whether the admin data root is unreadable to `voxloom-agent` and refuses to finish otherwise.
 - Uninstall paths for both.
-- [ ] Tests: shellcheck-clean scripts (if shellcheck available), `--dry-run` golden output tests, unit/plist render tests. No root actions in tests. Review → commit.
+- [x] Tests: shellcheck-clean scripts (if shellcheck available), `--dry-run` golden output tests, unit/plist render tests. No root actions in tests. Review → commit.
 
 ## Task E6: Boundary verification (live)
 
@@ -111,14 +111,14 @@ V = `/workspace/fly-family/voxloom`. No Runtime changes are expected; if one bec
 
 - `voxloom agent-executor verify-boundary --admin-root <path> --link <socket>` runs **as `voxloom-agent`** and emits a JSON report. Negative probes (each must be denied): read/list admin data root, `control/personal-tools.sqlite`, `credentials.json`, LLM proxy token file, admin HOME; write/rename/unlink inside admin root; open the admin root's sqlite files; send a signal to the console-server pid; read `/proc/<console pid>/environ|mem|maps` (Linux) / `task_for_pid` equivalent check (macOS via `vmmap`/`lldb` attach refusal); connect to the link without the secret proof. Positive probes (must succeed): write/read/exec a command in its own workspace, reach the LLM proxy with its token.
 - `scripts/verify-agent-boundary.sh` (admin-run, uses `sudo -u voxloom-agent` only for the probe) stores the signed-by-digest report under the admin root; console readiness (E4) reads it and requires `ok:true`, current install identity (executor binary sha + unit file sha) and age < configured limit.
-- [ ] Unit tests for probe evaluation and report schema. **Live Linux qualification (requires user confirmation before running the installer on this workspace host):** run `deploy/agent-executor/linux/install.sh`, start console + executor, run `verify-boundary`, then a personal task end-to-end; record outputs. macOS: the user runs the same on the Mac and pastes the report. Review → commit.
+- [x] Unit tests for probe evaluation and report schema. **Live Linux qualification (requires user confirmation before running the installer on this workspace host):** run `deploy/agent-executor/linux/install.sh`, start console + executor, run `verify-boundary`, then a personal task end-to-end; record outputs. macOS: the user runs the same on the Mac and pastes the report. Review → commit.
 
 ## Task E7: Lift personal-task capabilities inside the executor
 
 **Files:** `src/accounts/personal-tools/agent-run.ts`, tests.
 
 - When the run is dispatched to a verified executor, personal tasks request `["read","write"]` in the executor-owned workspace (commands per the Agent's normal general profile); in-process test mode stays `["read"]`. V4's `["read"]` assertion is replaced by mode-specific assertions.
-- [ ] e2e over the link: ordinary write + command before/after a personal read in one run (the original V4 scenario 1), and a negative probe from inside the run's own command (attempt to read the admin control store) is denied. Review → commit.
+- [x] e2e over the link: ordinary write + command before/after a personal read in one run (the original V4 scenario 1), and a negative probe from inside the run's own command (attempt to read the admin control store) is denied. Review → commit.
 
 ## Not in this plan
 
