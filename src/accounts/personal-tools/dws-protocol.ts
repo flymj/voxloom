@@ -1,7 +1,9 @@
 /**
  * Pure parsers for the official DWS v1.0.62 (70323e1) CLI output. No I/O.
- * Formats come from docs/superpowers/handoffs/2026-10-05/task3-dws-1.0.62-source-report.md and were
- * never captured live. Branches that guess an unobserved shape are tagged `LIVE-CAPTURE` for D7.
+ * Formats come from docs/superpowers/handoffs/2026-10-05/task3-dws-1.0.62-source-report.md.
+ * The device prompt, login JSON, profile list and get-self were confirmed against a real capture on 2026-10-05
+ * (`LIVE-CONFIRMED 2026-10-05`, fixtures in tests/fixtures/dws-1.0.62/). Branches that guess an unobserved
+ * alternative shape remain tagged `LIVE-CAPTURE`.
  * The older boxed parser in auth-protocol.ts targets a different build and is intentionally untouched.
  *
  * Errors are fixed codes. Raw output, user codes, URLs and identity values never enter a code or message.
@@ -326,13 +328,16 @@ function personRecord(value: unknown): { corpId: string; userId: string; name: s
 export function parseDwsGetSelf(stdout: string, expected: { corpId: string; userId: string; userName?: string }): DwsGetSelfResult {
   try {
     const body = jsonObject(stdout);
-    // LIVE-CAPTURE: envelope candidates: { result: [...] | {...} }, { data: [...] | {...} }, or a flat record.
+    // LIVE-CONFIRMED 2026-10-05: the real envelope is { result: [...] } (tests/fixtures/dws-1.0.62/03-get-self.stdout.json).
+    // LIVE-CAPTURE: the { data: ... } and flat-record candidates are unconfirmed alternatives.
     const rootValue = own(body, "result") !== undefined ? own(body, "result")
       : own(body, "data") !== undefined ? own(body, "data") : body;
-    // LIVE-CAPTURE: the DWS enrichment decoder reads result[] entries (report line 87); object or array both accepted here.
+    // LIVE-CONFIRMED 2026-10-05: result[] is an array of { isAdmin, orgEmployeeModel }.
+    // LIVE-CAPTURE: a single-object result is an unconfirmed alternative.
     const items: unknown[] = Array.isArray(rootValue) ? rootValue : [rootValue];
     need(items.length >= 1 && items.length <= 64);
-    // LIVE-CAPTURE: per-record id fields (userId/userid/user_id/orgUserId) and name fields (orgUserName/name/userName/displayName).
+    // LIVE-CONFIRMED 2026-10-05: the id is `userId` and the name is `orgUserName`, inside `orgEmployeeModel`, with its own `corpId`.
+    // LIVE-CAPTURE: userid/user_id/orgUserId and name/userName/displayName are unconfirmed alternatives.
     const people = items.flatMap(item => { const person = personRecord(item); return person ? [person] : []; });
     need(people.length > 0);
     const sameCorp = people.filter(person => person.corpId === expected.corpId);

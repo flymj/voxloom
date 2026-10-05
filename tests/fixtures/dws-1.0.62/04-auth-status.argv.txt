@@ -1,0 +1,1 @@
+auth status --profile CORP_A:USER_A --format json

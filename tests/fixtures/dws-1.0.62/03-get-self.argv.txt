@@ -1,0 +1,1 @@
+--profile CORP_A:USER_A contact user get-self --format json

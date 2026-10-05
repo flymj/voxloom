@@ -81,6 +81,23 @@ bun scripts/dws-capture-sanitize.ts "$CAP" "$HOME/dws-capture-clean"
    `voxloom personal recover --user <你的用户 UUID> --provider dws --dry-run`
    预期：报告没有需要恢复的残留（`nothing_to_recover`），或仅列出可清理项。把输出（已无敏感内容）一并记录。
 
+## 当前进度（2026-10-05）
+
+Part A 步骤 1-4（设备码登录、profile list、get-self、auth status）及 `dws version` 已于 2026-10-05 捕获并脱敏，已转为 `tests/fixtures/dws-1.0.62/` 夹具，解析器与之一致。版本：v1.0.62，commit 70323e14。
+
+| 项 | 结果 | 备注 |
+|---|---|---|
+| A1 设备码提示（stderr）出现 | 通过（2026-10-05） | 夹具 01-login.stderr.txt |
+| A1 登录 stdout JSON | 通过（2026-10-05） | 夹具 01-login.stdout.json |
+| A2 profile list | 通过（2026-10-05） | 含 `clientId`：DWS 使用内置 OAuth 客户端 |
+| A3 get-self | 通过（2026-10-05） | `result[].orgEmployeeModel` |
+| A4 auth status | 通过（2026-10-05） | 退出码 0，`authenticated:true` |
+| A5 doc +search | 未做 | 待捕获 |
+| A6 doc +fetch | 未做 | 待捕获 |
+| A7 todo +remind（钉钉里确实出现） | 未做 | 待捕获回执 |
+| A8 失效/撤销登录的措辞 | 未做 | 待捕获 08/09 |
+| C 全部 | 未做 | 待实机 |
+
 ## 带回什么
 
 1. `dws-capture-clean/` 目录（打包即可）和脱敏汇总输出。
