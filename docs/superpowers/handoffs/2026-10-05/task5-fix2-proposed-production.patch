@@ -1,0 +1,222 @@
+--- a/src/accounts/personal-tools/isolation.ts
++++ b/src/accounts/personal-tools/isolation.ts
+@@ -1,5 +1,5 @@
+-import { accessSync, constants, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
+-import { basename, dirname, isAbsolute, join, normalize } from "node:path";
++import { accessSync, constants, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, readlinkSync, rmSync } from "node:fs";
++import { basename, dirname, isAbsolute, join, normalize, resolve } from "node:path";
+ 
+ export type PersonalIsolationPlatform = "darwin" | "linux";
+ /** Reserved host request: exact-address loopback is currently unsupported on both backends. */
+@@ -15,12 +15,13 @@
+ /**
+  * HOST ONLY: never deserialize this from model/worker parameters. The host pins
+  * the executable, argv (including no secrets/endpoint overrides), and code inventory.
+- * Paths must already exist, be canonical and link-free. Auth layout is
++ * Code targets must already exist, be canonical and link-free; runtime aliases
++ * permit only a separately validated direct installed file link. Auth layout is
+  * <private-host-root>/<account-id>/{a1|dws}/generation-<positive integer>.
+  */
+ export type PersonalIsolationInput = CommonInput & (
+-  | { kind: "runtime"; authRoot?: never; modelProxyEndpoints?: readonly PersonalLoopbackEndpoint[]; authLoopbackListener?: never }
+-  | { kind: "credential-cli"; authRoot: string; modelProxyEndpoints?: never; authLoopbackListener?: PersonalLoopbackEndpoint }
++  | { kind: "runtime"; codeAliases?: readonly (readonly [string, string])[]; authRoot?: never; modelProxyEndpoints?: readonly PersonalLoopbackEndpoint[]; authLoopbackListener?: never }
++  | { kind: "credential-cli"; codeAliases?: never; authRoot: string; modelProxyEndpoints?: never; authLoopbackListener?: PersonalLoopbackEndpoint }
+ );
+ export interface PreparedPersonalIsolation { command: string[]; environment: Record<string, string>; cwd: string }
+ export interface PersonalIsolationCapabilities {
+@@ -38,7 +39,7 @@
+ 
+ const MAC_LIBRARIES = ["/usr/lib", "/System/Library/Frameworks", "/System/Library/PrivateFrameworks", "/System/Library/dyld", "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld"];
+ const LINUX_LIBRARIES = ["/usr/lib", "/usr/lib64", "/lib", "/lib64"];
+-const INPUT_KEYS = new Set(["kind", "platform", "executable", "argv", "temporaryRoot", "authRoot", "codeReadPaths", "certificateFiles", "modelProxyEndpoints", "authLoopbackListener"]);
++const INPUT_KEYS = new Set(["kind", "platform", "executable", "argv", "temporaryRoot", "authRoot", "codeReadPaths", "codeAliases", "certificateFiles", "modelProxyEndpoints", "authLoopbackListener"]);
+ const UNSAFE_PATH = /[\x00-\x1f\x7f-\x9f"\\();]/;
+ const PRIVATE_COMPONENT = /^(users|chat-sandboxes|control|personal-auth|machine-auth|auth|\.ssh|\.aws|\.config|\.gnupg|\.kube|Keychains|ncs)$/i;
+ function invalid(): never { throw new Error("Invalid personal isolation input or filesystem layout"); }
+@@ -80,6 +81,29 @@
+   if (value === undefined) return [];
+   if (!Array.isArray(value) || value.length > 64 || value.some((path) => typeof path !== "string")) invalid();
+   return [...new Set(value)];
++}
++/** HOST ONLY installed file aliases, never model/worker input. Only a direct
++ * leaf link to an already pinned canonical code FILE is admitted. */
++function codeAliases(value: unknown, code: readonly string[]): string[] {
++  if (value === undefined) return [];
++  if (!Array.isArray(value) || value.length > 64) invalid();
++  const aliases = new Set<string>();
++  for (const pair of value) {
++    if (!Array.isArray(pair) || pair.length !== 2) invalid();
++    const [alias, target] = pair;
++    if (typeof alias !== "string" || alias.length > 4096 || UNSAFE_PATH.test(alias) || !isAbsolute(alias) || normalize(alias) !== alias) invalid();
++    if (typeof target !== "string" || !code.includes(target) || aliases.has(alias)) invalid();
++    publicPath(alias); canonical(target, "file");
++    publicPath(dirname(alias)); canonical(dirname(alias), "directory");
++    const stat = lstatSync(alias);
++    if (stat.uid !== 0 && stat.uid !== process.getuid?.()) invalid();
++    if (stat.isSymbolicLink()) {
++      if ((stat.mode & 0o6000) !== 0 || resolve(dirname(alias), readlinkSync(alias)) !== target || realpathSync(alias) !== target) invalid();
++    } else if (alias !== target) invalid();
++    else canonical(alias, "file");
++    aliases.add(alias);
++  }
++  return [...aliases];
+ }
+ function endpoint(value: PersonalLoopbackEndpoint) {
+   if (!value || Object.keys(value).some((key) => key !== "host" && key !== "port")) invalid();
+@@ -151,7 +175,7 @@
+   if (platform !== "darwin") unsupported();
+   if (!Array.isArray(input.argv) || input.argv.length > 256 || input.argv.some((arg) => typeof arg !== "string" || /[\x00-\x1f\x7f]/.test(arg)) || input.argv.join("").length > 65_536) invalid();
+   if (input.kind === "runtime" && ("authRoot" in input || "authLoopbackListener" in input)) invalid();
+-  if (input.kind === "credential-cli" && (typeof input.authRoot !== "string" || "modelProxyEndpoints" in input)) invalid();
++  if (input.kind === "credential-cli" && (typeof input.authRoot !== "string" || "modelProxyEndpoints" in input || "codeAliases" in input)) invalid();
+   if (input.modelProxyEndpoints !== undefined && (!Array.isArray(input.modelProxyEndpoints) || input.modelProxyEndpoints.length > 16)) invalid();
+   const proxies = (input.modelProxyEndpoints ?? []).map(endpoint);
+   const listener = input.authLoopbackListener === undefined ? undefined : endpoint(input.authLoopbackListener);
+@@ -171,7 +195,13 @@
+   const certificates = paths(input.certificateFiles);
+   for (const path of code) { publicPath(path); checkedTree(path, false); }
+   for (const path of certificates) { publicPath(path); canonical(path, "file"); }
+-  const readonly = [executable, ...code, ...certificates];
++  const aliases = input.kind === "runtime" ? codeAliases(input.codeAliases, code) : [];
++  // Enumeration is literal and limited to immediate FILE/alias parents. Legacy
++  // directory inventories, executable and certificate parents gain no new access.
++  const loaderDirectories = input.kind === "runtime"
++    ? [...new Set([...code.filter(path => lstatSync(path).isFile()), ...aliases].map(dirname))] : [];
++  for (const path of loaderDirectories) { publicPath(path); canonical(path, "directory"); }
++  const readonly = [executable, ...code, ...certificates, ...aliases, ...loaderDirectories];
+   if (readonly.some((path) => overlaps(path, input.temporaryRoot))) invalid();
+   const auth = input.kind === "credential-cli" ? input.authRoot : undefined;
+   if (auth !== undefined) {
+@@ -196,7 +226,7 @@
+     };
+     const cwd = join(invocation, "work");
+     for (const path of [home, ...Object.entries(environment).filter(([key]) => key.startsWith("XDG_")).map(([, path]) => path), environment.TMPDIR!, cwd]) mkdirSync(path, { recursive: true, mode: 0o700 });
+-    const command = ["/usr/bin/sandbox-exec", "-p", macProfile(executable, code, certificates, invocation, auth), "--", executable, ...input.argv];
++    const command = ["/usr/bin/sandbox-exec", "-p", macProfile(executable, code, certificates, invocation, auth, aliases, loaderDirectories), "--", executable, ...input.argv];
+     return { command, environment, cwd };
+   } catch (error) {
+     rmSync(invocation, { recursive: true, force: true });
+@@ -204,7 +234,7 @@
+   }
+ }
+ 
+-function macProfile(executable: string, code: string[], certificates: string[], invocation: string, auth: string | undefined) {
++function macProfile(executable: string, code: string[], certificates: string[], invocation: string, auth: string | undefined, aliases: string[], loaderDirectories: string[]) {
+   // All interpolated paths passed canonical validation; quotes/control characters
+   // are rejected, not escaped. Never import a broad system/legacy allow profile.
+   const literal = (path: string) => `(literal "${path}")`;
+@@ -213,8 +243,8 @@
+   const writable = [invocation, ...(auth ? [auth] : [])];
+   // dyld/libignition opens the root directory for openat; literal, not subpath.
+   const resources = ["/", "/dev/null", "/dev/zero", "/dev/random", "/dev/urandom", "/private/etc/localtime", "/System/Library/CoreServices/SystemVersion.plist"];
+-  const metadata = new Set<string>(["/System/Cryptexes/OS", "/System/Cryptexes/Rosetta"]);
+-  for (const path of [executable, ...code, ...certificates, ...writable, ...MAC_LIBRARIES, ...resources]) {
++  const metadata = new Set<string>(["/System/Cryptexes/OS", "/System/Cryptexes/Rosetta", ...aliases]);
++  for (const path of [executable, ...code, ...aliases, ...certificates, ...writable, ...MAC_LIBRARIES, ...resources]) {
+     for (let parent = dirname(path); ; parent = dirname(parent)) { metadata.add(parent); if (parent === "/") break; }
+   }
+   const rules = [
+@@ -223,6 +253,7 @@
+     "(deny process-info* signal (target others))",
+     "(allow process-info* (target self))", "(allow signal (target self))",
+     `(allow file-read-metadata ${[...metadata].map(literal).join(" ")})`,
++    ...(loaderDirectories.length ? [`(allow file-read-data ${loaderDirectories.map(literal).join(" ")})`] : []),
+     `(allow file-read* file-map-executable ${[literal(executable), ...MAC_LIBRARIES.map(subpath)].join(" ")})`,
+     '(allow file-read* (subpath "/usr/share/icu"))',
+     ...(code.length ? [`(allow file-read* file-map-executable ${code.map(filter).join(" ")})`] : []),
+--- a/src/accounts/personal-tools/fixed-runtime-launch.ts
++++ b/src/accounts/personal-tools/fixed-runtime-launch.ts
+@@ -2,7 +2,7 @@
+ import { PROCESS_PERSONAL_WORKER_ROLE } from "@aerie/agent-core/process-supervision";
+ import { createHash } from "node:crypto";
+ import { lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync } from "node:fs";
+-import { dirname, join } from "node:path";
++import { dirname, join, resolve } from "node:path";
+ import { fileURLToPath } from "node:url";
+ import { BUILD_INFO } from "../../build-info.ts";
+ import { assertPersonalPlatformStorageRoot } from "./control-store.ts";
+@@ -45,11 +45,13 @@
+ }
+ /** Source imports may traverse the installed file-package aliases before their
+  * canonical relative-import closure. Retain every fixed leaf and its components,
+- * including link text, without granting those aliases any additional access. */
++ * including direct link text; isolation grants only alias metadata and literal parent enumeration. */
+ function aliasInventory(aliases: readonly (readonly [string, string])[]): () => boolean {
+   const components = new Set<string>();
+   for (const [alias, target] of aliases) {
+-    if (realpathSync(alias) !== target) refuse();
++    if (realpathSync(alias) !== target || realpathSync(dirname(alias)) !== dirname(alias)) refuse();
++    const leaf = lstatSync(alias);
++    if (leaf.isSymbolicLink() ? resolve(dirname(alias), readlinkSync(alias)) !== target : alias !== target) refuse();
+     for (let path = alias; ; path = dirname(path)) { components.add(path); if (path === "/") break; }
+   }
+   const capture = (path: string) => {
+@@ -87,22 +89,32 @@
+   const platformIdentity = identity(platformRoot, true);
+   const executable = realpathSync(process.execPath);
+   let invocation: string[], code: string[];
++  let aliases: (readonly [string, string])[] = [];
+   let unchangedAliases = () => true;
+   if (BUILD_INFO.binaryMode === "compiled") { invocation = [executable]; code = []; }
+   else if (BUILD_INFO.binaryMode === "source") {
+     const main = realpathSync(fileURLToPath(new URL("../../main.ts", import.meta.url)));
+     const consumer = realpathSync(fileURLToPath(import.meta.resolve("@aerie/agent-core/personal-worker-consumer")));
+     const nativeRoot = dirname(consumer);
++    const installed = join(dirname(dirname(main)), "node_modules/@aerie/agent-core");
++    const expectedExport = "./src/agent-run/process-personal-worker-consumer.ts";
++    const packagePath = join(dirname(dirname(nativeRoot)), "package.json");
++    // Bind public resolution, fixed source-mode installed URL, export mapping and
++    // canonical bytes to one reviewed layout; no fallback installation search.
++    const installedConsumer = fileURLToPath(new URL("../node_modules/@aerie/agent-core/src/agent-run/process-personal-worker-consumer.ts", new URL("../../main.ts", import.meta.url)));
++    if (JSON.parse(readFileSync(packagePath, "utf8")).exports?.["./personal-worker-consumer"] !== expectedExport ||
++        realpathSync(join(installed, "package.json")) !== packagePath ||
++        realpathSync(installedConsumer) !== consumer || consumer !== join(nativeRoot, "process-personal-worker-consumer.ts")) refuse();
+     invocation = [executable, main];
+     code = [main, realpathSync(fileURLToPath(new URL("./runtime-worker.ts", import.meta.url))), consumer,
+       join(nativeRoot, "process-supervision-host.ts"), join(nativeRoot, "process-supervision.ts"),
+       join(nativeRoot, "process-supervision-native.ts"), join(dirname(dirname(nativeRoot)), "package.json")];
+-    const installed = join(dirname(dirname(main)), "node_modules/@aerie/agent-core");
+     const aliasLeaves = ["process-personal-worker-consumer.ts", "process-supervision-host.ts", "process-supervision.ts", "process-supervision-native.ts"];
+-    unchangedAliases = aliasInventory([
++    aliases = [
+       ...aliasLeaves.map(name => [join(installed, "src/agent-run", name), join(nativeRoot, name)] as const),
+       [join(installed, "package.json"), join(dirname(dirname(nativeRoot)), "package.json")],
+-    ]);
++    ];
++    unchangedAliases = aliasInventory(aliases);
+   } else refuse();
+   const unchangedCode = inventory([executable, ...code]);
+   const privateRoot = join(platformRoot, "personal-runtime");
+@@ -122,7 +134,7 @@
+       if (arguments.length !== 1 || !Number.isFinite(deadline) || deadline <= Date.now() || deadline > Date.now() + 900000) refuse();
+       if (!unchangedRoots() || !unchangedCode() || !unchangedAliases()) refuse();
+       const isolation = preparePersonalIsolation({ kind: "runtime", executable,
+-        argv: [...invocation.slice(1), PROCESS_PERSONAL_WORKER_ROLE], temporaryRoot: privateRoot, codeReadPaths: code });
++        argv: [...invocation.slice(1), PROCESS_PERSONAL_WORKER_ROLE], temporaryRoot: privateRoot, codeReadPaths: code, codeAliases: aliases });
+       const allocation = dirname(isolation.cwd);
+       const allocationBefore = allocationIdentity(allocation);
+       const native = createPersonalWorkerComposition({ invocation, consumerArgv: isolation.command,
+--- a/src/main.ts
++++ b/src/main.ts
+@@ -1,5 +1,6 @@
+ #!/usr/bin/env bun
+ export {};
++declare const VOXLOOM_BINARY_MODE: string;
+ // Reserved process roles must never load CLI/configuration/plugin code. Dispatch
+ // alone grants no isolation or credential readiness; the parent still gates use.
+ const role = Bun.argv[2] ?? "";
+@@ -7,7 +8,12 @@
+   try {
+     if (role === "--runtime-process-personal-worker-v1") {
+       if (Bun.argv.length !== 3) process.exit(78);
+-      const { openPersonalWorkerConsumer } = await import("@aerie/agent-core/personal-worker-consumer");
++      // Source-only fixed installed-layout exception. No config/build-info import
++      // precedes takeover. Compiled bundles retain the explicit public package link.
++      if (typeof VOXLOOM_BINARY_MODE !== "undefined" && VOXLOOM_BINARY_MODE !== "compiled") process.exit(78);
++      const { openPersonalWorkerConsumer } = typeof VOXLOOM_BINARY_MODE === "undefined"
++        ? await import(new URL("../node_modules/@aerie/agent-core/src/agent-run/process-personal-worker-consumer.ts", import.meta.url).href)
++        : await import("@aerie/agent-core/personal-worker-consumer");
+       const channel = openPersonalWorkerConsumer();
+       try {
+         const { runPersonalRuntimeWorker } = await import("./accounts/personal-tools/runtime-worker.ts");

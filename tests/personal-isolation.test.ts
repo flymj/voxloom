@@ -516,3 +516,58 @@ if (mode === "creation" || mode === "spawn-leaf") {
   console.log(JSON.stringify(results));
 } else { throw new Error("Unknown canary mode"); }
 `;
+
+
+describe("runtime fixed loader inventory", () => {
+  test("grants only literal immediate file and alias parents, with metadata-only alias leaves", () => {
+    const f = fixture();
+    const installed = directory(join(f.root, "installed"));
+    const alias = join(installed, "consumer.ts"); symlinkSync(f.script, alias);
+    const profile = isolation.preparePersonalIsolation({ ...f.input, codeReadPaths: [f.script],
+      codeAliases: [[alias, f.script]], certificateFiles: [f.certificate] } as PersonalIsolationInput).command[2]!;
+    expect(profile.split("\n").filter(line => line.startsWith("(allow file-read-data "))).toEqual([
+      `(allow file-read-data (literal "${f.code}") (literal "${installed}"))`,
+    ]);
+    expect(profile.split("\n").find(line => line.startsWith("(allow file-read-metadata "))).toContain(`(literal "${alias}")`);
+    expect(profile.split("\n").filter(line => line.includes(alias))).toHaveLength(1);
+    expect(profile).not.toContain(`(subpath "${installed}")`);
+  });
+  test("runtime file-parent enumeration rejects overlap with the temporary root before allocation", () => {
+    const f = fixture(); const adjacent = join(f.root, "adjacent.ts"); writeFileSync(adjacent, "export {}", {mode:0o600});
+    expect(() => isolation.preparePersonalIsolation({...f.input,codeReadPaths:[adjacent]})).toThrow();
+    expect(readdirSync(f.temporaryRoot)).toEqual([]);
+  });
+  test("legacy code directories and empty compiled inventory add no loader-directory rules", () => {
+    const f=fixture();
+    for(const codeReadPaths of [[f.code], []]) {
+      const profile=isolation.preparePersonalIsolation({...f.input,codeReadPaths,certificateFiles:[f.certificate]}).command[2]!;
+      expect(profile.split("\n").filter(line=>line.startsWith("(allow file-read-data "))).toEqual([]);
+    }
+  });
+  test("credential profile rejects alias property even empty or undefined", () => {
+    const f=fixture();
+    for(const codeAliases of [undefined, []]) expect(()=>isolation.preparePersonalIsolation({
+      ...f.input,kind:"credential-cli",authRoot:f.authRoot,codeAliases,
+    } as unknown as PersonalIsolationInput)).toThrow();
+    const profile=isolation.preparePersonalIsolation({...f.input,kind:"credential-cli",authRoot:f.authRoot,codeReadPaths:[f.script]}).command[2]!;
+    expect(profile.split("\n").filter(line=>line.startsWith("(allow file-read-data "))).toEqual([]);
+  });
+  test("rejects malformed, duplicate, unpinned, indirect and private aliases before allocation", () => {
+    const f=fixture(), installed=directory(join(f.root,"installed"));
+    const alias=join(installed,"consumer.ts"), indirect=join(installed,"indirect.ts");
+    symlinkSync(f.script,alias); symlinkSync(alias,indirect);
+    const privateAlias=join(f.temporaryRoot,"consumer.ts");symlinkSync(f.script,privateAlias);
+    const outside=join(installed,"other.ts");writeFileSync(outside,"export {}",{mode:0o600});
+    for(const codeAliases of [null, {}, [[alias]], [[alias,f.script,"extra"]], [[alias,f.script],[alias,f.script]],
+      [[alias,outside]], [[alias,f.code]], [[indirect,f.script]], [[privateAlias,f.script]],
+      [[alias+'\n',f.script]], Array.from({length:65},()=>[alias,f.script])]) {
+      expect(()=>isolation.preparePersonalIsolation({...f.input,codeReadPaths:[f.script],codeAliases} as unknown as PersonalIsolationInput)).toThrow();
+      expect(readdirSync(f.temporaryRoot)).toEqual(["consumer.ts"]);
+    }
+  });
+  test("rejects a newly enumerable alias parent overlapping private allocation despite disjoint leaves",()=>{
+    const f=fixture();const alias=join(f.root,"consumer.ts");symlinkSync(f.script,alias);
+    expect(()=>isolation.preparePersonalIsolation({...f.input,codeReadPaths:[f.script],codeAliases:[[alias,f.script]]} as PersonalIsolationInput)).toThrow();
+    expect(readdirSync(f.temporaryRoot)).toEqual([]);
+  });
+});

@@ -1,0 +1,14 @@
+# Console/personal-tools final acceptance gates — 2026-10-05
+Evidence classes are separate: reviewed design; source implemented/reviewed; synthetic integration; real provider identity/refresh; real group intake; committed; submitted to both histories; deployed. Prior whole verify covers c9b2328 +Runtime171e7225 only, not current dirty source.
+
+| User sequence | Evidence present | Remaining load-bearing gate |
+|---|---|---|
+|1 Supervision/isolation|Native explicit descriptor transport Task2b approved; ProcessHost/actual entry source repairs reviewed|Actual source/compiled entry dyld startup qualification unresolved; full reverse containment/deny-fork/provider storage unsupported; no identical retry without new evidence|
+|2 Real personal auth|Owner HTTP/store/strict legacy challenge fences; pinned official DWS1.0.62 artifact and static source identified|Durable session+credential generation+original transport; DWS actual strict prompt/identity/refresh; a1 exact dynamic listener blocked by accepted isolation; acode1.4.7 absent; no production driver|
+|3 Real task/context/result/cancel/recovery|Trusted reservation4a, dedicated assembly4b, nonterminal waitC1 all approved; cumulative model/effect budget independently approved after fix1; C2, finite native final-synthesis and trusted native starter independently approved after cancellation-accounting fix|native fixed-worker duplex transport (implementation authorized); parent fixed worker/IPC/model relay + actual catalog/build producer; actual private business receipt/model context; freshprocess reconstruction separate|
+|4 Two people same Agent isolation|Native per-handle ownership and private scopes tested narrowly|Two controlled full worker/credential-consuming subprocesses; two real caller acceptance; no cross-account/context/receipt leakage|
+|5 Group continuation|Earlier DingTalk identity binding source merged|Trusted intake/source/audience grant+private result sharing+continuation end-to-end and real group acceptance|
+|6 Recurring personal reads|Plan/design exists|Explicit authenticated schedule owner/resources/expected identity/private audience, fresh authorization eachrun; expiry/revoke fences; actual supported conversion, no mocked incapable saved schedule|
+|7 Overall acceptance/publication|Original prototype quality/mobile/save UI checks and earlier whole verify passed; c9b2328 local commit|Final exact source provenance/local commits+fresh whole verify+external final reviews/live acceptance; both separate histories in BOTH repos, explicit refspec/cherrypicks; deployment acceptance|
+
+Original main worktree prototype files/manifest are unrelated dirty and preserved. Exactly three extensions08/09/10 identified; original approved prototype design is unchanged in reviewed UI candidate. No release-ready or connected-provider claim. No push/deploy/live provider credentials used in this run.
