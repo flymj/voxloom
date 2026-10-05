@@ -263,7 +263,12 @@ export function createPersonalParentPort(options: PersonalParentPortOptions): {
       record.executed.add(call.operationId);
       let authoritative;
       try {
-        store.releaseOperation(record.userId, record.requestId, operation.operationId, record.assignment, operation.revision, approvalId, clock());
+        // A driver that arms a process intent releases inside the same transaction (store.armOperation), so the
+        // port must not burn the fence first: a second release always conflicts. Such a driver re-derives the
+        // approval from the store; it never trusts a value passed here.
+        if (driver.releasesOperation?.(action) !== true) {
+          store.releaseOperation(record.userId, record.requestId, operation.operationId, record.assignment, operation.revision, approvalId, clock());
+        }
         authoritative = store.authoritativeOperation(record.userId, record.requestId, operation.operationId);
       } catch { yield failed("personal_release_refused"); return; }
       let terminal = false;

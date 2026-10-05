@@ -12,6 +12,12 @@ export type PersonalExecutionEvent = ReturnType<PersonalExecutionPort["execute"]
  * single release. Implementations receive no credentials from the port; the driver owns its own isolation.
  */
 export interface PersonalActionDriver {
+  /**
+   * True when this driver releases the operation itself through `store.armOperation` (release + process intent in
+   * one transaction). The parent port then skips its own `releaseOperation`; the driver receives the operation
+   * still unreleased. Absent or false: the port releases first and the driver receives a released operation.
+   */
+  releasesOperation?(action: PersonalAction): boolean;
   execute(input: {
     userId: string;
     requestId: string;

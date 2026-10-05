@@ -11,6 +11,7 @@ import { buildPersonalAgentRun, type PersonalAgentLoader } from "./agent-run.ts"
 import { PersonalControlError, PersonalControlStore } from "./control-store.ts";
 import { catalogAction, fail, guarded } from "./control-validation.ts";
 import { DwsAccountLifecycle } from "./dws-auth.ts";
+import { createDwsActionDriver } from "./dws-driver.ts";
 import type { DwsProviderRuntime } from "./provider-runtime.ts";
 import { createPersonalParentPort, type PersonalRunRegistry, type PersonalWaiters } from "./parent-port.ts";
 import { generalPolicyInput, registerVoxPersonalInspection } from "./runtime-catalog.ts";
@@ -181,10 +182,14 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#resolveAgent = options.resolveAgent;
     this.#store = PersonalControlStore.open(options.platformRoot, { isUserEnabled: options.isUserEnabled });
     this.#execution = options.execution ?? null;
+    let dwsDriver: PersonalActionDriver | null = null;
     if (options.dws) {
       try {
-        this.#dws = new DwsAccountLifecycle({ store: this.#store, runtime: options.dws.create(this.#store),
+        const runtime = options.dws.create(this.#store);
+        this.#dws = new DwsAccountLifecycle({ store: this.#store, runtime,
           ...(options.dws.lifetimeMs !== undefined ? { lifetimeMs: options.dws.lifetimeMs } : {}) });
+        // The action driver shares the account lifecycle's store and runtime: one claim slot, one readiness view.
+        dwsDriver = createDwsActionDriver({ store: this.#store, runtime });
       } catch (error) { this.#store.close(); throw error; }
     }
     this.#inProcess = this.#execution?.inProcessForTests ?? null;
@@ -194,7 +199,7 @@ export class PersonalToolsService implements PersonalHttpService {
       readiness: (trusted, actionId) => this.#readiness(this.#byClient.get(trusted.clientRequestId), actionId),
     });
     if (this.#execution !== null) {
-      const parent = createPersonalParentPort({ store: this.#store, driver: this.#execution.driver ?? unavailablePersonalActionDriver });
+      const parent = createPersonalParentPort({ store: this.#store, driver: this.#execution.driver ?? dwsDriver ?? unavailablePersonalActionDriver });
       this.#runs = parent.runs; this.#waiters = parent.waiters; this.#parentPort = parent.port;
       if (this.#inProcess !== null) this.#hostOptions = { personalExecution: parent.port, generalPersonalTools: (run) => this.#hook(run) };
     }
