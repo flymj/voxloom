@@ -1,0 +1,333 @@
+/**
+ * `voxloom agent-executor --data-dir <executorRoot> --link <socketPath> --secret-file <path> --llm-proxy <url>`
+ *
+ * The executor is the untrusted-domain end of the executor link: it embeds its own RuntimeHost under
+ * `executorRoot` (owned by the executor's uid) and reaches the parent only through the link.
+ *
+ * Startup refusals (exit 78, stderr `agent-executor: <code>`, nothing else is printed):
+ *   executor_args_invalid     missing/unknown/duplicate option, or a non-http(s) --llm-proxy
+ *   executor_uid_zero         running as uid 0
+ *   executor_secret_invalid   secret file missing, a symlink, not ours, or mode other than 0400/0600
+ *   executor_root_invalid     executorRoot missing, a symlink, not ours, or group/world-writable
+ *   executor_link_dir_own_uid the link socket's directory is owned by our own uid (we would be the admin).
+ *                             TEST ONLY: VOXLOOM_EXECUTOR_ALLOW_SAME_UID_LINK=1 relaxes exactly this check.
+ * Other exits: 76 executor_link_unavailable (cannot connect/authenticate), 75 executor_link_lost (link dropped
+ * after start: every local run is cancelled first; the service manager restarts the process), 1 executor_failed.
+ *
+ * What executorRoot must already hold (all non-secret; written by the installer/E4, never by the executor):
+ *   runtime/runtime-models.json, provisions.json, provisions-state.json - the same files an account worker
+ *   gets, so RuntimeHost's existing managed-provider rule resolves providers to the model relay.
+ *
+ * Trust notes for the parent (E4): the executor ignores the parent's workspace paths. For every run it creates
+ * `executorRoot/workspaces/<personal|general>/<runRef>` (0700) and overrides workspaceRoot, workspaceId and
+ * sessionScopeId; it also drops repositoryRoot/repositories/defaultRepositoryId/hostGrant and the in-process-only
+ * callbacks (forgetEpoch, sessionGuard, memory). The input's own `requestedCapabilities` is kept as sent.
+ */
+import { chmodSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import type { GeneralPersonalToolsRequest, GeneralPersonalToolsRunRef } from "@aerie/agent-core/general-personal-tools";
+import { preparePersonalActionPolicy } from "@aerie/agent-core/general-personal-tools";
+import { registerVoxPersonalInspection, type PersonalReadinessView } from "../accounts/personal-tools/runtime-catalog.ts";
+import { resolvePaths } from "../config/paths.ts";
+import { RuntimeHost, type GenericRunInput, type RuntimeRunResult, type RuntimeSessionStore } from "../runtime/runtime-host.ts";
+import type { RuntimeSessionRecord } from "../storage/registry.ts";
+import { LinkChannel, bunLinkSocketHandlers } from "./link-channel.ts";
+import { EXECUTOR_HANDLER_CODES, EXECUTOR_METHODS, PARENT_METHODS, linkSchemas } from "./link-server.ts";
+import { bindRuntimeProxyEnvironment, startModelRelay, type ModelRelay } from "./model-connection.ts";
+import { createPortProxy } from "./port-proxy.ts";
+
+export const EXECUTOR_EXIT = Object.freeze({ ok: 0, failed: 1, linkLost: 75, linkUnavailable: 76, refused: 78 } as const);
+export const SAME_UID_LINK_ENV = "VOXLOOM_EXECUTOR_ALLOW_SAME_UID_LINK";
+
+class Refusal extends Error {
+  constructor(readonly code: string, readonly exit: number = EXECUTOR_EXIT.refused) { super(code); }
+}
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+// ------------------------------------------------------------------ arguments and startup checks
+
+const OPTIONS = ["--data-dir", "--link", "--secret-file", "--llm-proxy"] as const;
+export function parseExecutorArgs(argv: readonly string[]): Record<(typeof OPTIONS)[number], string> {
+  const values = new Map<string, string>();
+  for (let index = 0; index < argv.length; index += 2) {
+    const name = argv[index], value = argv[index + 1];
+    if (name === undefined || !(OPTIONS as readonly string[]).includes(name) || value === undefined || value.startsWith("--") || value === "" || values.has(name)) {
+      throw new Refusal("executor_args_invalid");
+    }
+    values.set(name, value);
+  }
+  for (const name of OPTIONS) if (!values.has(name)) throw new Refusal("executor_args_invalid");
+  const proxy = values.get("--llm-proxy")!;
+  try { const url = new URL(proxy); if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("scheme"); }
+  catch { throw new Refusal("executor_args_invalid"); }
+  for (const name of ["--data-dir", "--link", "--secret-file"]) if (!values.get(name)!.startsWith("/")) throw new Refusal("executor_args_invalid");
+  return Object.fromEntries(values) as Record<(typeof OPTIONS)[number], string>;
+}
+
+function lstatOrNull(path: string) { try { return lstatSync(path); } catch { return null; } }
+
+/** Refuses (throws Refusal) unless the process may start as an executor; returns the registration secret. */
+export function checkStartup(args: Record<(typeof OPTIONS)[number], string>): string {
+  const uid = process.getuid?.();
+  if (uid === undefined || uid === 0) throw new Refusal("executor_uid_zero");
+  const secret = lstatOrNull(args["--secret-file"]);
+  // Only 0400 or 0600: no execute bit, nothing for group or world.
+  if (secret === null || !secret.isFile() || secret.uid !== uid || (secret.mode & ~0o600 & 0o7777) !== 0) throw new Refusal("executor_secret_invalid");
+  const root = lstatOrNull(args["--data-dir"]);
+  if (root === null || !root.isDirectory() || root.uid !== uid || (root.mode & 0o022) !== 0) throw new Refusal("executor_root_invalid");
+  const linkDir = lstatOrNull(dirname(args["--link"]));
+  if (linkDir !== null && linkDir.uid === uid && process.env[SAME_UID_LINK_ENV] !== "1") throw new Refusal("executor_link_dir_own_uid");
+  let text: string;
+  try { text = readFileSync(args["--secret-file"], "utf8").trim(); } catch { throw new Refusal("executor_secret_invalid"); }
+  if (text === "") throw new Refusal("executor_secret_invalid");
+  return text;
+}
+
+// ------------------------------------------------------------------ in-memory session store
+
+/** Executor-local RuntimeSessionStore: no registry, no foreground epochs, no host capabilities. Lost on restart. */
+class MemorySessionStore implements RuntimeSessionStore {
+  readonly #sessions = new Map<string, RuntimeSessionRecord>();
+  getForegroundBindingEpoch(): number | null { return null; }
+  getRuntimeSession(scope: string): RuntimeSessionRecord | null { return this.#sessions.get(scope) ?? null; }
+  recordRuntimeSession(record: RuntimeSessionRecord): RuntimeSessionRecord {
+    const existing = this.#sessions.get(record.sessionScopeId);
+    if (existing) return existing;
+    this.#sessions.set(record.sessionScopeId, { ...record });
+    return record;
+  }
+  replaceRuntimeSession(record: RuntimeSessionRecord, expectedGeneration: number): RuntimeSessionRecord {
+    const existing = this.#sessions.get(record.sessionScopeId);
+    if (!existing || existing.generation !== expectedGeneration || record.generation !== expectedGeneration + 1) throw new Error("session_conflict");
+    this.#sessions.set(record.sessionScopeId, { ...record });
+    return record;
+  }
+  invalidateRuntimeSession(scope: string, now: number): void {
+    const existing = this.#sessions.get(scope);
+    if (existing && existing.invalidatedAt === null) existing.invalidatedAt = now;
+  }
+}
+
+// ------------------------------------------------------------------ runs
+
+type Settled = { ok: true; result: RuntimeRunResult } | { ok: false };
+interface RunRecord {
+  runRef: string;
+  kind: "personal" | "general";
+  personal: { policyInput: Record<string, unknown>; durationMs: number } | null;
+  deadlineAt: number;
+  clientRequestIds: Set<string>;
+  runtimeRunId: string | null;
+  taskId: string | null;
+  hookSeen: PromiseWithResolvers<void>;
+  current: Promise<Settled> | null;
+  policy: GeneralPersonalToolsRequest["policy"] | null;
+}
+
+const FORBIDDEN_INPUT = ["workspaceRoot", "repositoryRoot", "repositories", "defaultRepositoryId", "hostGrant", "forgetEpoch", "sessionGuard", "memory", "chatIsolation"] as const;
+const MAX_RESULT_TEXT = 400_000;
+const HOOK_WAIT_MS = 10_000;
+
+export async function runAgentExecutor(argv: readonly string[]): Promise<number> {
+  const fatal = (code: string, exit: number): number => { process.stderr.write(`agent-executor: ${code}\n`); return exit; };
+  let relay: ModelRelay | null = null;
+  let host: RuntimeHost | null = null;
+  try {
+    const args = parseExecutorArgs(argv);
+    const secret = checkStartup(args);
+    const paths = resolvePaths(args["--data-dir"], {});
+    mkdirSync(paths.workspacesDir, { recursive: true, mode: 0o700 });
+
+    let channel: LinkChannel | null = null;
+    const runs = new Map<string, RunRecord>();
+    const byClient = new Map<string, RunRecord>();
+
+    const fetchToken = async (): Promise<string> => {
+      if (channel === null || channel.isClosed) throw new Error("model_token_unavailable");
+      return linkSchemas.modelToken.parse(await channel.call(PARENT_METHODS.modelToken, {}, { result: linkSchemas.modelToken })).token;
+    };
+    relay = startModelRelay({ upstream: args["--llm-proxy"], fetchToken });
+
+    const inspection = registerVoxPersonalInspection({
+      readiness: async (trusted, actionId) => {
+        const record = byClient.get(trusted.clientRequestId) ?? byClient.get(trusted.originClientRequestId ?? "");
+        const unknown: PersonalReadinessView = { state: "unknown", capabilityReady: false, reason: null };
+        if (!record || channel === null || channel.isClosed) return { ...unknown, reason: record ? null : "personal_request_unknown" };
+        try {
+          return linkSchemas.readiness.parse(await channel.call(PARENT_METHODS.readiness, { runRef: record.runRef, actionId }, { result: linkSchemas.readiness })) as PersonalReadinessView;
+        } catch { return unknown; }
+      },
+    });
+
+    const portProxy = createPortProxy({
+      channel: () => channel,
+      runRefFor: (admissionRef) => (runs.has(admissionRef) ? admissionRef : null),
+    });
+
+    const hook = async (run: GeneralPersonalToolsRunRef): Promise<GeneralPersonalToolsRequest | null> => {
+      const record = byClient.get(run.clientRequestId);
+      if (!record) return null;
+      if (record.runtimeRunId !== null && record.runtimeRunId !== run.runId) throw new Error("personal_tools_unavailable");
+      record.runtimeRunId = run.runId;
+      record.taskId = run.taskId;
+      record.hookSeen.resolve();
+      if (record.personal === null) return null;
+      record.policy ??= preparePersonalActionPolicy({ policy: record.personal.policyInput as never, inspection });
+      return { binding: { admissionRef: record.runRef }, inspection, policy: record.policy, deadlineAt: record.deadlineAt };
+    };
+
+    host = await bindRuntimeProxyEnvironment(relay, () => RuntimeHost.start({
+      paths, sessionStore: new MemorySessionStore(), personalExecution: portProxy, generalPersonalTools: hook,
+    }));
+    const runtime = host;
+
+    // ---- run management
+    const sanitize = (raw: Record<string, unknown>, record: RunRecord): GenericRunInput => {
+      const input: Record<string, unknown> = { ...raw };
+      for (const key of FORBIDDEN_INPUT) delete input[key];
+      if (typeof input.correlationId !== "string" || input.correlationId === "" || typeof input.modelId !== "string" || typeof input.message !== "string") {
+        throw new Error("run_failed");
+      }
+      const dir = join(paths.workspacesDir, record.kind, record.runRef);
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const st = lstatSync(dir);
+      if (!st.isDirectory() || st.isSymbolicLink()) throw new Error("run_failed");
+      chmodSync(dir, 0o700);
+      return { ...input, workspaceRoot: dir, workspaceId: `${record.kind}-${record.runRef}`, sessionScopeId: `executor:${record.runRef}` } as unknown as GenericRunInput;
+    };
+
+    const execute = async (record: RunRecord, raw: Record<string, unknown>): Promise<{ runtimeRunId: string; taskId: string }> => {
+      let input: GenericRunInput;
+      try { input = sanitize(raw, record); } catch { throw new Error("run_failed"); }
+      record.clientRequestIds.add(`voxloom:${input.correlationId}`);
+      byClient.set(`voxloom:${input.correlationId}`, record);
+      record.hookSeen = Promise.withResolvers<void>();
+      const started = Promise.withResolvers<string>();
+      const execution = runtime.run(input, {
+        onStarted: async ({ runtimeRunId }) => {
+          if (record.runtimeRunId !== null && record.runtimeRunId !== runtimeRunId) { started.reject(new Error("run_failed")); throw new Error("run_failed"); }
+          record.runtimeRunId = runtimeRunId;
+          started.resolve(runtimeRunId);
+        },
+      });
+      const settled: Promise<Settled> = execution.then((result) => ({ ok: true as const, result }), () => ({ ok: false as const }));
+      record.current = settled;
+      void settled.then((value) => { if (!value.ok) started.reject(new Error("run_failed")); });
+      started.promise.catch(() => {});
+      let runtimeRunId: string;
+      try { runtimeRunId = await started.promise; } catch { throw new Error("run_failed"); }
+      await Promise.race([record.hookSeen.promise, settled, sleep(HOOK_WAIT_MS)]);
+      return { runtimeRunId, taskId: record.taskId ?? runtimeRunId };
+    };
+
+    const find = (runRef: string): RunRecord => {
+      const record = runs.get(runRef);
+      if (!record) throw new Error("run_unknown");
+      return record;
+    };
+
+    const cancelAll = async (): Promise<void> => {
+      await Promise.race([sleep(2_000), Promise.allSettled([...runs.values()].map(async (record) => {
+        if (record.runtimeRunId === null) return;
+        await runtime.cancelCodingTask({ runtimeRunId: record.runtimeRunId, operationId: `executor-cancel:${record.runRef}` });
+      }))]);
+    };
+
+    // ---- link
+    const lost = Promise.withResolvers<"lost">();
+    const handlers = bunLinkSocketHandlers((transport) => {
+      const created = new LinkChannel({ side: "client", secret, transport, onClose: () => { lost.resolve("lost"); } });
+      const codes = [...EXECUTOR_HANDLER_CODES];
+      created.register(EXECUTOR_METHODS.dispatch, {
+        params: linkSchemas.dispatchParams, result: linkSchemas.dispatched, codes,
+        async handler(p) {
+          if (runs.has(p.runRef)) throw new Error("run_failed");
+          const now = Date.now();
+          const record: RunRecord = {
+            runRef: p.runRef, kind: p.personal === null ? "general" : "personal",
+            personal: p.personal === null ? null : { policyInput: p.personal.policyInput, durationMs: Math.max(1, p.personal.deadlineAt - now) },
+            deadlineAt: p.personal?.deadlineAt ?? now, clientRequestIds: new Set(), runtimeRunId: null, taskId: null,
+            hookSeen: Promise.withResolvers<void>(), current: null, policy: null,
+          };
+          runs.set(p.runRef, record);
+          try { return await execute(record, p.input); }
+          catch (error) { runs.delete(p.runRef); for (const id of record.clientRequestIds) byClient.delete(id); throw error; }
+        },
+      });
+      created.register(EXECUTOR_METHODS.resume, {
+        params: linkSchemas.resumeParams, result: linkSchemas.dispatched, codes,
+        async handler(p) {
+          const record = find(p.runRef);
+          // The deadline is per execution: keep the dispatched duration, restarted at the reply.
+          if (record.personal !== null) record.deadlineAt = Date.now() + record.personal.durationMs;
+          return await execute(record, p.input);
+        },
+      });
+      created.register(EXECUTOR_METHODS.status, {
+        params: linkSchemas.runRefParams, result: linkSchemas.status, codes,
+        async handler(p) {
+          const record = find(p.runRef);
+          if (record.runtimeRunId === null) throw new Error("run_unknown");
+          try { return { status: (await runtime.runStatus(record.runtimeRunId)) || "unknown" }; } catch { throw new Error("run_failed"); }
+        },
+      });
+      created.register(EXECUTOR_METHODS.cancel, {
+        params: linkSchemas.runRefParams, result: linkSchemas.empty, codes,
+        async handler(p) {
+          const record = find(p.runRef);
+          if (record.runtimeRunId === null) return {};
+          try { await runtime.cancelCodingTask({ runtimeRunId: record.runtimeRunId, operationId: `executor-cancel:${record.runRef}` }); } catch { throw new Error("run_failed"); }
+          return {};
+        },
+      });
+      created.register(EXECUTOR_METHODS.await, {
+        params: linkSchemas.runRefParams, result: linkSchemas.final, codes,
+        async handler(p) {
+          const record = find(p.runRef);
+          if (record.current === null) throw new Error("run_unknown");
+          const settled = await record.current;
+          if (!settled.ok) throw new Error("run_failed");
+          const { result } = settled;
+          return {
+            status: result.status,
+            ...(result.waitingForInput === true && result.waitingStatus ? { waitingStatus: result.waitingStatus } : {}),
+            ...(result.resultText ? { resultText: result.resultText.slice(0, MAX_RESULT_TEXT) } : {}),
+          };
+        },
+      });
+      channel = created;
+      return created;
+    });
+
+    const connected = await connectWithRetry(args["--link"], handlers, 30_000);
+    if (connected === null || channel === null) return fatal("executor_link_unavailable", EXECUTOR_EXIT.linkUnavailable);
+    const live: LinkChannel = channel;
+    try { await live.ready; } catch { return fatal("executor_link_unavailable", EXECUTOR_EXIT.linkUnavailable); }
+    live.startHeartbeat(2_000, 3);
+
+    const signalled = Promise.withResolvers<"signal">();
+    process.once("SIGTERM", () => signalled.resolve("signal"));
+    process.once("SIGINT", () => signalled.resolve("signal"));
+    const reason = await Promise.race([lost.promise, signalled.promise]);
+    await cancelAll();
+    try { live.close(); } catch { /* already closed */ }
+    if (reason === "signal") return EXECUTOR_EXIT.ok;
+    return fatal("executor_link_lost", EXECUTOR_EXIT.linkLost);
+  } catch (error) {
+    if (error instanceof Refusal) return fatal(error.code, error.exit);
+    return fatal("executor_failed", EXECUTOR_EXIT.failed);
+  } finally {
+    relay?.stop();
+    const closing = host?.close();
+    if (closing) await Promise.race([closing.catch(() => {}), sleep(2_000)]);
+  }
+}
+
+async function connectWithRetry(path: string, handlers: ReturnType<typeof bunLinkSocketHandlers>, budgetMs: number): Promise<unknown | null> {
+  const end = Date.now() + budgetMs;
+  for (;;) {
+    try { return await Bun.connect({ unix: path, socket: handlers }); }
+    catch { if (Date.now() >= end) return null; await sleep(250); }
+  }
+}
+
