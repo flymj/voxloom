@@ -29,38 +29,38 @@
 
 - `GET /api/auth/v1/agents`：调用者可用的 Agent（复用 `TenantAgentDirectory.list(userId)`），返回 `{ownerAccountId, agentId, revision, name, serviceProfile(specialty, tagline, intro, example, portrait), access}`；严格 schema，无配置细节。
 - 个人任务视图增加 `result: {text, completedAt} | null`（运行完成时的最终结果文本，经与 `question` 相同的安全处理），以及 `attention: "reply" | "confirm" | "account" | null` 与 `counts` 所需字段（或独立 `GET .../personal-tasks/summary` 返回各筛选计数）。列表上限保持，支持 `?filter=all|attention|running|done`。
-- [ ] 测试：授权（看不到他人私有 Agent）、字段不含配置/路径/引用、结果文本安全处理、计数正确。
+- [x] 测试：授权（看不到他人私有 Agent）、字段不含配置/路径/引用、结果文本安全处理、计数正确。
 
 ## Task U2: Shell, navigation and routing for participants
 
 - 非运维账号：侧栏三项 **首页 / 我的任务 / 我的账号**（我的任务带待处理计数）；次级入口 **创建与配置 Agent**（侧栏底部或账号菜单），进入后呈现现有 Agent 列表与工作区（含资源配置）。顶栏「个人工作空间 / {页面}」。
 - 落地路由改为首页；旧 `#agents` 等深链继续可用（进入次级配置区）；任务子页（看板、诊断、广播等）对非运维隐藏。
-- [ ] 测试：改写 `app.test.ts`、`route-migration.test.ts` 中针对非运维的落地与导航断言；运维断言不变。
+- [x] 测试：改写 `app.test.ts`、`route-migration.test.ts` 中针对非运维的落地与导航断言；运维断言不变。
 
 ## Task U3: Home
 
 - 助手选择：09 `.pick-service` 风格卡片（头像、专长、简介、示例「你可以问：…」）；无可用助手时 `.first-use` 空状态。
 - Composer：placeholder「告诉它要做什么，或者补充这次工作的背景…」，提示「进度和结果会保存在「我的任务」」；提交走 `POST /api/auth/v1/personal-tasks`（agent revision 来自 U1，幂等键前端生成），成功后跳转任务详情。
 - 最近任务：最多 5 条 `.recent-row`，状态徽章与 09 一致，[查看全部]。
-- [ ] 测试：选择、提交、失败安全文案、空状态、最近任务渲染。
+- [x] 测试：选择、提交、失败安全文案、空状态、最近任务渲染。
 
 ## Task U4: 我的任务
 
 - 09 布局：`.notice`（N 件需要你处理 → 去处理）、筛选（全部 / 待我处理 / 进行中 / 已完成，带计数）、搜索、主从 `.task-workspace`。
 - 详情「任务与结果」tab：状态卡（`.action-needed`：待回复显示问题 + 回复框；待确认显示操作预览 `dl.operation` + 批准/拒绝；待账号显示连接引导 + 恢复）、结果 `.result`、原始请求收在 `<details>`、`.scope-note`、取消。「执行过程」tab：工作账号固定信息、确认记录、ID/版本等技术记录。
 - 状态映射到 09 五种徽章（待授权 / 待确认 / 进行中 / 已完成 / 已停止），待回复归入「待我处理」。
-- [ ] 测试：沿用并改写 `personal-tasks-actions.test.ts`、`personal-tools.test.ts` 中的动作测试（路由与 revision 不变），新增布局/筛选/徽章映射测试。
+- [x] 测试：沿用并改写 `personal-tasks-actions.test.ts`、`personal-tools.test.ts` 中的动作测试（路由与 revision 不变），新增布局/筛选/徽章映射测试。
 
 ## Task U5: 我的账号
 
 - 09 顺序：身份与用户组 → 个人访问 Key → 可选入口：钉钉身份 → 工作账号（「用到哪项，再连接哪项」，a1/Code 与 DWS 行，状态 + 连接/更新/断开；当前后端连接仍 UNAVAILABLE 时显示未开放并说明）→ 侧栏「三件事，各司其职」。
 - 个人集成密钥（QCA / Exa / Brave）移到次级配置区或折叠的「高级」部分，不在首屏。
-- [ ] 测试：改写 `personal-account*.test.ts` 的结构断言，保留功能断言。
+- [x] 测试：改写 `personal-account*.test.ts` 的结构断言，保留功能断言。
 
 ## Task U6: Visual fidelity pass
 
 - 对照 09 原型逐屏核对间距、圆角、字号、颜色、空状态与移动端（窄屏）布局；补齐 token；截图式结构测试（关键类名与层级）。
-- [ ] 整体评审后提交。
+- [x] 整体评审后提交。
 
 ## Not in this plan
 
