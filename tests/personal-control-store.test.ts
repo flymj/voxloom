@@ -135,7 +135,7 @@ describe("private SQLite control store", () => {
     safeError(() => PersonalControlStore.open(second.path, { isUserEnabled: () => true }), 400);
   });
 
-  test.each([1, 2, 3, 9])("refuses schema version %s without clobbering the database", async (version) => {
+  test.each([1, 2, 3, 6, 9])("refuses schema version %s without clobbering the database", async (version) => {
     const { store, path } = fixture(); store.close();
     const dbPath = join(path, "control/personal-tools.sqlite");
     const db = new Database(dbPath);
@@ -144,6 +144,51 @@ describe("private SQLite control store", () => {
     const before = await Bun.file(dbPath).bytes();
     safeError(() => PersonalControlStore.open(path, { isUserEnabled: () => true }), 503);
     expect(await Bun.file(dbPath).bytes()).toEqual(before);
+  });
+
+  test("opens a v4 database, migrates it to v5 keeping rows, and then supports rejected approvals", () => {
+    const { store, path } = fixture();
+    connect(store);
+    const request = store.admitRequest(A, input(), NOW);
+    const runtime = runtimeFixture(store, A, request.requestId);
+    const bound = store.readRequest(A, request.requestId);
+    const operation = store.registerOperation(A, bound.requestId, runtime.assignment,
+      { callId: "write-1", actionId: "dws.todo.self.create", arguments: { title: "Review" } }, NOW);
+    const approval = store.createApproval(A, bound.requestId, operation.operationId, runtime.assignment, NOW);
+    store.close(); stores.pop();
+    const dbPath = join(path, "control/personal-tools.sqlite");
+    const db = new Database(dbPath);
+    // Rebuild the approvals table exactly as v4 shipped it, then stamp user_version=4.
+    db.exec(`PRAGMA foreign_keys=OFF; BEGIN;
+      CREATE TABLE old_approvals AS SELECT * FROM personal_approvals; DROP TABLE personal_approvals;
+      CREATE TABLE personal_approvals (
+        approval_id TEXT PRIMARY KEY NOT NULL, request_id TEXT NOT NULL, operation_id TEXT NOT NULL UNIQUE,
+        operation_revision INTEGER NOT NULL, operation_json TEXT NOT NULL,
+        revision INTEGER NOT NULL DEFAULT 1 CHECK(revision BETWEEN 1 AND 9007199254740991),
+        state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','approved','consumed')),
+        created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL CHECK(expires_at > created_at),
+        FOREIGN KEY(request_id,operation_id) REFERENCES personal_operations(request_id,operation_id));
+      INSERT INTO personal_approvals SELECT * FROM old_approvals; DROP TABLE old_approvals;
+      CREATE INDEX personal_approvals_request ON personal_approvals(request_id);
+      PRAGMA user_version=4; COMMIT;`);
+    expect(() => db.exec("UPDATE personal_approvals SET state='rejected'")).toThrow();
+    db.close();
+    const reopened = PersonalControlStore.open(path, { isUserEnabled: () => true }); stores.push(reopened);
+    const check = new Database(dbPath);
+    try {
+      expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 5 });
+      expect(check.query("SELECT approval_id,state,revision FROM personal_approvals").all()).toEqual([{ approval_id: approval.approvalId, state: "pending", revision: 1 }]);
+      expect(check.query("SELECT name FROM sqlite_master WHERE name='personal_approvals_request'").all().length).toBe(1);
+      expect(check.query("PRAGMA foreign_key_list(personal_approvals)").all()).toContainEqual(expect.objectContaining({ table: "personal_operations" }));
+      expect(check.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    } finally { check.close(); }
+    expect(reopened.listApprovals(A, bound.requestId, 10).map((a) => a.approvalId)).toEqual([approval.approvalId]);
+    reopened.rejectApproval(A, bound.requestId, approval.approvalId, approval.revision, NOW);
+    expect(reopened.approvalForOperation(A, bound.requestId, operation.operationId)?.state).toBe("rejected");
+    // Reopening a v5 database is idempotent.
+    reopened.close(); stores.pop();
+    const again = PersonalControlStore.open(path, { isUserEnabled: () => true }); stores.push(again);
+    expect(again.approvalForOperation(A, bound.requestId, operation.operationId)?.state).toBe("rejected");
   });
 
   test.each(["sentinel", "sqlitex"])("does not initialize an unversioned nonempty database containing %s", async (table) => {
@@ -155,12 +200,12 @@ describe("private SQLite control store", () => {
     expect(await Bun.file(dbPath).bytes()).toEqual(before);
   });
 
-  test("schema v4 has relational provider, task, operation and approval foreign keys", () => {
+  test("schema v5 has relational provider, task, operation and approval foreign keys", () => {
     const { store, path } = fixture();
     store.admitRequest(A, input(), NOW);
     const db = new Database(join(path, "control/personal-tools.sqlite"));
     try {
-      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 4 });
+      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 5 });
       expect(db.query("PRAGMA journal_mode").get()).toEqual({ journal_mode: "delete" });
       expect(db.query("PRAGMA synchronous").get()).toEqual({ synchronous: 2 });
       for (const [table, parent] of [["personal_request_accounts", "personal_accounts"], ["personal_request_accounts", "personal_requests"], ["personal_operations", "personal_request_accounts"], ["personal_operations", "personal_request_actions"], ["personal_approvals", "personal_operations"]]) {

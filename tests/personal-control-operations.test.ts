@@ -153,6 +153,44 @@ describe("per-call operation admission", () => {
     });
   });
 
+  test("rejectApproval is a durable pending-to-rejected CAS that can never be re-approved or replaced", () => {
+    const { store, request, path } = fixture();
+    const op = store.registerOperation(A, request.requestId, assignment, write, NOW);
+    const approval = store.createApproval(A, request.requestId, op.operationId, assignment, NOW);
+    safeError(() => store.rejectApproval(B, request.requestId, approval.approvalId, approval.revision, NOW), 404);
+    safeError(() => store.rejectApproval(A, request.requestId, approval.approvalId, approval.revision + 1, NOW));
+    safeError(() => store.rejectApproval(A, request.requestId, randomUUID(), approval.revision, NOW), 404);
+    safeError(() => store.rejectApproval(A, request.requestId, approval.approvalId, approval.revision, NOW + 600_000));
+    expect(store.approvalForOperation(A, request.requestId, op.operationId)).toMatchObject({ state: "pending", revision: 1 });
+    store.rejectApproval(A, request.requestId, approval.approvalId, approval.revision, NOW);
+    expect(store.approvalForOperation(A, request.requestId, op.operationId)).toMatchObject({ state: "rejected", revision: 2, approvalId: approval.approvalId });
+    safeError(() => store.rejectApproval(A, request.requestId, approval.approvalId, 2, NOW));
+    safeError(() => store.approve(A, request.requestId, approval.approvalId, 1, NOW));
+    safeError(() => store.approve(A, request.requestId, approval.approvalId, 2, NOW));
+    safeError(() => store.createApproval(A, request.requestId, op.operationId, assignment, NOW));
+    safeError(() => store.createApproval(A, request.requestId, op.operationId, assignment, NOW + 700_000));
+    safeError(() => store.releaseOperation(A, request.requestId, op.operationId, assignment, op.revision, approval.approvalId, NOW));
+    safeError(() => store.releaseOperation(A, request.requestId, op.operationId, assignment, op.revision, null, NOW));
+    // The public list stays within its three-state contract; the rejected row is retained.
+    expect(store.listApprovals(A, request.requestId, 10)).toEqual([]);
+    inspector(path, (db) => { expect(db.query("SELECT state FROM personal_approvals").all()).toEqual([{ state: "rejected" }]); });
+    // Re-pinning/reconnecting the account never deletes the rejection or reopens the operation.
+    const account = connect(store, "dws");
+    store.revalidateRequestAccount(A, request.requestId, store.readRequest(A, request.requestId).revision, "dws", account.generation);
+    expect(store.approvalForOperation(A, request.requestId, op.operationId)?.state).toBe("rejected");
+    inspector(path, (db) => { expect(db.query("SELECT state FROM personal_approvals").all()).toEqual([{ state: "rejected" }]); });
+  });
+
+  test("approvalForOperation reports the approval state for the owner only", () => {
+    const { store, request } = fixture();
+    const op = store.registerOperation(A, request.requestId, assignment, write, NOW);
+    expect(store.approvalForOperation(A, request.requestId, op.operationId)).toBeNull();
+    const approval = store.createApproval(A, request.requestId, op.operationId, assignment, NOW);
+    expect(store.approvalForOperation(A, request.requestId, op.operationId)).toEqual({
+      approvalId: approval.approvalId, operationRevision: op.revision, revision: 1, state: "pending", expiresAt: approval.expiresAt });
+    safeError(() => store.approvalForOperation(B, request.requestId, op.operationId), 404);
+  });
+
   test("requires owner, captured exact assignment and frozen policy membership", () => {
     const { store, request } = fixture();
     safeError(() => store.registerOperation(B, request.requestId, assignment, read, NOW), 404);
