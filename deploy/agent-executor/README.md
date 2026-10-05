@@ -78,7 +78,38 @@ VOXLOOM_EXECUTOR_SECRET_FILE=<admin-data-root>/control/executor-link-secret
 - Shipped system unit (`deploy/systemd/voxloom-console.service`): add the three lines as
   `Environment=` entries yourself; the unit's `User=voxloom` must then be the `--admin-user` and be
   in `voxloom-link`, and its `ProtectHome`/`ReadWritePaths` must cover the link dir and secret file.
-- macOS: add them to the console LaunchAgent's `EnvironmentVariables`.
+- macOS: add them to the console LaunchAgent's `EnvironmentVariables`, either by hand or with the
+  installer (below).
+
+#### macOS: `--wire-console`
+
+By default the macOS installer only prints the three lines. With `--wire-console` (or
+`--wire-console-only`, which skips the service installation and just re-runs the wiring step) it
+edits `~admin/Library/LaunchAgents/com.voxloom.console.plist` **as the admin** (`sudo -u`, via
+`/usr/libexec/PlistBuddy` and `plutil`; root never writes admin-owned paths):
+
+1. it copies the plist to `com.voxloom.console.plist.bak.<timestamp>` next to it (admin-owned);
+2. it adds or updates `VOXLOOM_EXECUTOR_LINK_DIR`, `VOXLOOM_EXECUTOR_LINK_GROUP`,
+   `VOXLOOM_EXECUTOR_SECRET_FILE` (a path only) and, when given, `VOXLOOM_EXECUTOR_CODE_DIR` (only
+   for a non-default `--code-dir`), `VOXLOOM_DWS_BINARY`, `VOXLOOM_DWS_SHA256` and
+   `VOXLOOM_PERSONAL_PROVIDER_SANDBOX`; the plist is `plutil -lint`ed and the backup is restored on
+   failure. Running it again with the same values changes nothing and makes no new backup;
+3. it prints the `launchctl bootout` / `bootstrap gui/<uid>` commands. It does not reload by itself:
+   that belongs in the admin's own login session. (`kickstart -k` alone keeps the old environment.)
+
+If the plist does not exist yet, nothing is touched and the installer prints how to generate it with
+`deploy/launchd/install.sh` and the same variables (`--print-plists` previews the plists without
+installing). `--unwire-console --admin-user <name>` (also run by `--uninstall` when `--admin-user` is
+given) deletes those keys again, after a fresh backup; it does not restore an old backup, so later
+hand edits survive.
+
+Optional DWS arguments, accepted by both installers (the Linux one adds them to the systemd drop-in):
+`--dws-binary <absolute path>`, `--dws-sha256 <64 lowercase hex>`, `--provider-sandbox required`.
+Only paths, the hash and the mode are written; the registration secret never leaves its 0600 file.
+`deploy/launchd/install.sh` accepts the same values as environment variables (`VOXLOOM_DWS_BINARY`,
+`VOXLOOM_DWS_SHA256`, `VOXLOOM_PERSONAL_PROVIDER_SANDBOX`, `VOXLOOM_EXECUTOR_LINK_DIR`,
+`VOXLOOM_EXECUTOR_LINK_GROUP`, `VOXLOOM_EXECUTOR_SECRET_FILE`, `VOXLOOM_EXECUTOR_CODE_DIR`) and writes
+them to the console agent only.
 
 Group membership is read at login. The console needs `voxloom-link` to give the socket that group,
 so after the first install either log in again or run

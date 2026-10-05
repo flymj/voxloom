@@ -191,6 +191,9 @@ dropin_text="[Service]
 Environment=VOXLOOM_EXECUTOR_LINK_DIR=$AE_LINK_DIR
 Environment=VOXLOOM_EXECUTOR_LINK_GROUP=$AE_LINK_GROUP
 Environment=VOXLOOM_EXECUTOR_SECRET_FILE=$ADMIN_SECRET"
+[[ -z "$AE_DWS_BINARY" ]] || dropin_text+=$'\n'"Environment=VOXLOOM_DWS_BINARY=$AE_DWS_BINARY"
+[[ -z "$AE_DWS_SHA256" ]] || dropin_text+=$'\n'"Environment=VOXLOOM_DWS_SHA256=$AE_DWS_SHA256"
+[[ -z "$AE_PROVIDER_SANDBOX" ]] || dropin_text+=$'\n'"Environment=VOXLOOM_PERSONAL_PROVIDER_SANDBOX=$AE_PROVIDER_SANDBOX"
 ae_admin_mkdirs "$DROPIN_DIR"
 ae_admin_write_file "$DROPIN_DIR/executor.conf" 0644 "$dropin_text"
 
