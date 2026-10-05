@@ -6,7 +6,7 @@
 
 **Decisions (user, 2026-10-06):** 先做 DWS；DWS **绑定到每个 Vox 用户账号**（服务端账号服务按用户保管令牌，DWS CLI 在服务器上运行，仅在执行该用户的个人操作时使用其授权）。模型 provider 与钉钉渠道继续由平台下发给客户端，与 DWS 无关。
 
-**Supervisor decision (to confirm with user):** Linux 上没有已验证的 credential-cli 沙箱（`isolation.ts` 仅 darwin/Seatbelt）。Linux 只有在管理员显式设置 `VOXLOOM_PERSONAL_PROVIDER_UNSANDBOXED=1` 时才运行 DWS CLI（替换环境 + 私有 HOME/TMP + 每代独立授权目录 + 固定二进制哈希），并在「我的账号」中显示“未沙箱运行”；未设置时 DWS 在 Linux 上保持未就绪。macOS 使用现有 Seatbelt 配置。
+**Sandbox decision (user, 2026-10-06):** 默认**不加沙箱**运行 DWS CLI（仍然替换环境、私有 HOME/TMP、每代独立授权目录、固定二进制哈希），Linux 与 macOS 相同。管理员可设置 `VOXLOOM_PERSONAL_PROVIDER_SANDBOX=required` 要求沙箱：macOS 使用现有 Seatbelt 配置；Linux 尚无沙箱后端，此时 DWS 保持未就绪（绝不静默降级）。「我的账号」显示当前运行方式（未沙箱 / 沙箱）。
 
 **Facts:** `docs/superpowers/handoffs/2026-10-05/task3-dws-1.0.62-source-report.md`（官方 v1.0.62 / 70323e1；设备码由 CLI 自行轮询；提示在 stderr，未加框，链接带 `caller`/`callerUmt`；成功 JSON 在 stdout；`DWS_CONFIG_DIR` / `DWS_KEYCHAIN_DIR` / `DWS_DISABLE_KEYCHAIN=1`；身份需 `profile list` + `--profile <corpId:userId> contact user get-self`）、`task3a-brief-draft.md`（auth-session fence）、`task4-personal-result-preflight.md`（私有结果）。真实输出从未实机捕获：所有解析器以源码推导的夹具实现，并在 D7 由用户实机捕获后校正。
 
@@ -26,7 +26,7 @@
 `src/accounts/personal-tools/dws-protocol.ts` + tests：解析官方未加框设备码提示（stderr 流式，允许 `caller`/`callerUmt`，验证地址固定 `login.dingtalk.com/oauth2/device/verify.htm`，用户码可打印、过期/轮询间隔有界），检测续发新码；解析登录 stdout JSON（snake_case）；解析 `profile list`（camelCase）得到 `corpId:userId`；解析 get-self 身份为 `{subjectId, displayName, organizationId}`（字段未知时严格失败）。旧的加框解析器保留但不用于官方构建。夹具来自源码报告。
 
 ### D2: Provider runtime (Vox)
-`dws-binary.ts`（路径+哈希核对）、`credential-dirs.ts`（按用户/代创建/删除，属主与模式核对）、Linux 未沙箱运行器（显式开关）与 macOS Seatbelt 选择、生产构建 `PersonalProcessHost` 与 `assertReady`（二进制、平台策略、目录）。readiness 原因码进入账号视图。
+`dws-binary.ts`（路径+哈希核对）、`credential-dirs.ts`（按用户/代创建/删除，属主与模式核对）、运行方式选择（默认未沙箱；`SANDBOX=required` 时 macOS 用 Seatbelt、Linux 未就绪）、生产构建 `PersonalProcessHost` 与 `assertReady`（二进制、平台策略、目录）。readiness 原因码进入账号视图。
 
 ### D3: Auth session fence and account lifecycle (Vox)
 控制库：认证会话（durable，绝对截止 ≤900s，停止即阻断候选激活，回调/完成只消费一次，不存原始输出）。服务：DWS 的 `authorize` / `authSession` / `cancelAuth` / `check` / `revoke` 实现（claim→beginCandidate→登录进程流式解析→`awaiting_user`→等待→身份核对→`activateCandidate`；失败/取消→`cancelCandidate`+删目录；`check` 走 health；`revoke` 走 beginRevoke→确认关闭→删目录→finishRevoke）。Console「我的账号」启用 DWS 的连接/更新/断开与设备码展示（链接、用户码、倒计时、取消），a1 仍禁用。
