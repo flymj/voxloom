@@ -2,6 +2,7 @@ import { timingSafeEqual } from "node:crypto";
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   realpathSync,
@@ -39,10 +40,11 @@ import { Registry } from "../storage/registry.ts";
 import { RoutineServiceError } from "../automation/routine-service.ts";
 import { AgentSkillCatalogAdminError, parseAgentSkillCatalogQuery, type AgentSkillApplyInput } from "../skills/skill-catalog-admin.ts";
 import { handleAccountAdminRequest } from "../accounts/admin-api.ts";
-import { revokeLlmProxyToken } from "./llm-proxy.ts";
+import { ensureLlmProxy, revokeLlmProxyToken } from "./llm-proxy.ts";
+import { buildExecutorModelConfig, startExecutorLinkServer, type ExecutorLinkServer } from "../executor/link-server.ts";
 import { AccountHttp } from "../accounts/http.ts";
 import { PersonalHttp } from "../accounts/personal-tools/http.ts";
-import { PersonalToolsService } from "../accounts/personal-tools/service.ts";
+import { PersonalToolsService, type PersonalBoundaryVerifier, type PersonalExecutorCallbacks } from "../accounts/personal-tools/service.ts";
 import { PersonalControlError } from "../accounts/personal-tools/control-validation.ts";
 import type { PersonalTaskPolicy } from "../accounts/personal-tools/model.ts";
 import { defaultPersonalTaskPolicy } from "../accounts/personal-tools/runtime-catalog.ts";
@@ -360,6 +362,11 @@ export async function startAdminConsole(options: {
   // Test seam: replaces the QCA platform call behind /qca/catalog.
   qcaReadiness?: () => Promise<QcaReadinessReport>;
   announcementDraft?: AnnouncementDraftPort;
+  /**
+   * Agent executor link for personal tasks (env fallbacks in {@link resolveExecutorConfig}). Missing or refused
+   * configuration, or no live executor, makes personal tasks `unavailable`; they never run in this process.
+   */
+  executor?: ExecutorConsoleOptions;
 }): Promise<AdminConsoleHost> {
   const hostname = options.hostname ?? "127.0.0.1";
   const loopback = LOOPBACK_HOSTS.has(hostname);
@@ -421,7 +428,6 @@ export async function startAdminConsole(options: {
         workspaces,
         remoteExecution: opsServices,
         remoteExecutionBackend: opsServices,
-        ...(personalService?.hostOptions() ?? {}),
       });
       const host = runtimeHost;
       opsWorker = new OpsTaskWorker({
@@ -510,6 +516,8 @@ export async function startAdminConsole(options: {
   let workerReconcile: Promise<void> | null = null;
   const knowledge = options.accountWorker === true ? null : new KnowLoomTenantReconciler(options.paths, registry.accounts());
   let personalService: PersonalToolsService | null = null;
+  // Personal tasks run only in the agent executor behind this link; null (not configured / refused) means `unavailable`.
+  let executorLink: ExecutorLinkServer | null = null;
   let stopServer: (() => Promise<void>) | null = null;
   const accountContext: ConsoleAccountContext = { auth: null, personal: null, workers: null, worker: options.accountWorker === true };
   try {
@@ -531,7 +539,7 @@ export async function startAdminConsole(options: {
       personalService = new PersonalToolsService({
         // Resolve only the trusted root already opened by this host; private service/store inputs stay strict.
         platformRoot: realpathSync(options.paths.root),
-        execution: { paths: options.paths, runtime: ensureRuntime },
+        execution: { paths: options.paths, executor: { link: () => executorLink, ...(options.executor?.boundaryVerified ? { boundaryVerified: options.executor.boundaryVerified } : {}) } },
         isUserEnabled: userId => registry.accounts().getUser(userId)?.enabled === true,
         resolveAgent: (userId, selected) => {
           const ref: AgentRef = { ownerAccountId: selected.ownerAccountId, agentId: selected.agentId };
@@ -547,6 +555,10 @@ export async function startAdminConsole(options: {
           return policy;
         },
       });
+      const callbacks = personalService.executorCallbacks();
+      if (callbacks !== null) {
+        executorLink = await startPersonalExecutorLink({ config: resolveExecutorConfig(options.executor, process.env), callbacks, platformRoot: options.paths.root });
+      }
     }
     const server = Bun.serve({
       hostname,
@@ -626,6 +638,8 @@ export async function startAdminConsole(options: {
         await pumpPending?.catch(() => {});
         const closingKnowledge = knowledge?.close();
         await server.stop(true);
+        // The link goes first: its session end fails the in-flight personal runs through the (still open) service.
+        executorLink?.stop();
         personalService?.close();
         await Promise.all([closingKnowledge, accountContext.workers?.close()]);
         await closeRuntime();
@@ -638,12 +652,97 @@ export async function startAdminConsole(options: {
     if (reconcileTimer !== null) clearInterval(reconcileTimer);
     if (pumpTimer !== null) clearInterval(pumpTimer);
     await stopServer?.();
+    executorLink?.stop();
     personalService?.close();
     await Promise.all([knowledge?.close(), accountContext.workers?.close()]);
     await closeRuntime();
     workspaces.close();
     registry.close();
     throw error;
+  }
+}
+
+export interface ExecutorConsoleOptions {
+  /** Directory holding `executor.sock` (owner: this uid, mode 0750). Env `VOXLOOM_EXECUTOR_LINK_DIR`. */
+  linkDir?: string;
+  /** Numeric gid of the link group. Env `VOXLOOM_EXECUTOR_LINK_GROUP_GID`. Wins over `linkGroup`. */
+  linkGroupGid?: number;
+  /** Link group name, resolved to a gid. Env `VOXLOOM_EXECUTOR_LINK_GROUP`. */
+  linkGroup?: string;
+  /** Registration secret file (owner: this uid, mode 0600 or stricter). Env `VOXLOOM_EXECUTOR_SECRET_FILE`. */
+  secretFile?: string;
+  /** E6 seam: true only when the stored boundary verification for this installation passed. Default: never. */
+  boundaryVerified?: PersonalBoundaryVerifier;
+}
+export interface ResolvedExecutorConfig { linkDir: string; linkGroupGid: number; secretFile: string }
+/** Principal the executor's LLM proxy token is issued to. */
+export const EXECUTOR_LLM_PRINCIPAL = "agent-executor";
+
+function groupGid(name: string): number | null {
+  try {
+    for (const line of readFileSync("/etc/group", "utf8").split("\n")) {
+      const [group, , gid] = line.split(":");
+      if (group === name && /^[0-9]+$/u.test(gid ?? "")) return Number(gid);
+    }
+  } catch { /* fall through */ }
+  if (process.platform === "darwin") {
+    try {
+      const out = Bun.spawnSync(["dscl", ".", "-read", `/Groups/${name}`, "PrimaryGroupID"], { stdout: "pipe", stderr: "ignore" });
+      const match = /PrimaryGroupID:\s*([0-9]+)/u.exec(out.stdout.toString());
+      if (match) return Number(match[1]);
+    } catch { /* unresolved */ }
+  }
+  return null;
+}
+
+/** Options first, then environment. Null when any of the four values is missing or the group does not resolve. */
+export function resolveExecutorConfig(options: ExecutorConsoleOptions | undefined, env: Record<string, string | undefined>): ResolvedExecutorConfig | null {
+  const linkDir = options?.linkDir ?? env.VOXLOOM_EXECUTOR_LINK_DIR;
+  const secretFile = options?.secretFile ?? env.VOXLOOM_EXECUTOR_SECRET_FILE;
+  const rawGid = options?.linkGroupGid ?? (env.VOXLOOM_EXECUTOR_LINK_GROUP_GID && /^[0-9]+$/u.test(env.VOXLOOM_EXECUTOR_LINK_GROUP_GID) ? Number(env.VOXLOOM_EXECUTOR_LINK_GROUP_GID) : undefined);
+  const group = options?.linkGroup ?? env.VOXLOOM_EXECUTOR_LINK_GROUP;
+  const linkGroupGid = rawGid ?? (group ? groupGid(group) ?? undefined : undefined);
+  if (!linkDir || !secretFile || linkGroupGid === undefined || !Number.isInteger(linkGroupGid) || linkGroupGid < 0) return null;
+  return { linkDir, linkGroupGid, secretFile };
+}
+
+/** The secret exactly as the executor reads it (trimmed); refused unless a regular file owned by this uid with mode 0600 or stricter. */
+export function readExecutorSecret(path: string): string {
+  const st = lstatSync(path);
+  if (!st.isFile() || st.uid !== process.getuid!() || (st.mode & ~0o600 & 0o7777) !== 0) throw new Error("executor_secret_invalid");
+  const secret = readFileSync(path, "utf8").trim();
+  if (secret === "") throw new Error("executor_secret_invalid");
+  return secret;
+}
+
+/**
+ * Starts the executor link for personal tasks. Never throws for configuration or permission problems: the link is
+ * simply absent and personal tasks report `unavailable` (a fixed-code warning, no paths or secrets, is printed).
+ */
+export async function startPersonalExecutorLink(input: {
+  config: ResolvedExecutorConfig | null;
+  callbacks: PersonalExecutorCallbacks;
+  platformRoot: string;
+}): Promise<ExecutorLinkServer | null> {
+  const { config } = input;
+  if (config === null) return null;
+  try {
+    const secret = readExecutorSecret(config.secretFile);
+    return await startExecutorLinkServer({
+      linkDir: config.linkDir, linkGroupGid: config.linkGroupGid, secret,
+      parentPort: input.callbacks.parentPort, endRun: input.callbacks.endRun, readiness: input.callbacks.readiness,
+      onRunDropped: input.callbacks.onRunDropped,
+      modelConfig: () => buildExecutorModelConfig(input.platformRoot),
+      modelToken: () => {
+        const proxy = ensureLlmProxy(input.platformRoot);
+        // The proxy's CURRENT origin travels with the token; the link schema refuses anything but loopback http.
+        return { token: proxy.issueToken(EXECUTOR_LLM_PRINCIPAL), url: proxy.url };
+      },
+    });
+  } catch (error) {
+    const code = error instanceof Error && /^executor_[a-z_]+$/u.test(error.message) ? error.message : "executor_link_failed";
+    console.warn(`VoxLoom executor link disabled: ${code}`);
+    return null;
   }
 }
 

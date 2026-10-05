@@ -1,11 +1,11 @@
 /**
- * `voxloom agent-executor --data-dir <executorRoot> --link <socketPath> --secret-file <path> --llm-proxy <url>`
+ * `voxloom agent-executor --data-dir <executorRoot> --link <socketPath> --secret-file <path>`
  *
  * The executor is the untrusted-domain end of the executor link: it embeds its own RuntimeHost under
  * `executorRoot` (owned by the executor's uid) and reaches the parent only through the link.
  *
  * Startup refusals (exit 78, stderr `agent-executor: <code>`, nothing else is printed):
- *   executor_args_invalid     missing/unknown/duplicate option, or a non-http(s) --llm-proxy
+ *   executor_args_invalid     missing/unknown/duplicate option
  *   executor_uid_zero         running as uid 0
  *   executor_secret_invalid   secret file missing, a symlink, not ours, or mode other than 0400/0600
  *   executor_root_invalid     executorRoot missing, a symlink, not ours, or group/world-writable
@@ -14,25 +14,32 @@
  * Other exits: 76 executor_link_unavailable (cannot connect/authenticate), 75 executor_link_lost (link dropped
  * after start: every local run is cancelled first; the service manager restarts the process), 1 executor_failed.
  *
- * What executorRoot must already hold (all non-secret; written by the installer/E4, never by the executor):
- *   runtime/runtime-models.json, provisions.json, provisions-state.json - the same files an account worker
- *   gets, so RuntimeHost's existing managed-provider rule resolves providers to the model relay.
+ * Model config: after authenticating, the executor fetches the parent's non-secret model config (`model.config`) and
+ * writes it into its own root BEFORE RuntimeHost.start: runtime/runtime-models.json, provisions.json and
+ * provisions-state.json - the same files an account worker gets, so RuntimeHost's existing managed-provider rule
+ * resolves providers to the model relay. It is re-fetched on every process start (the executor exits on link loss and
+ * the service manager restarts it). Fixed exit 76 `executor_model_config_unavailable` when the parent refuses to serve
+ * it. A parent that does not register `model.config` at all (`link_method_unknown`, older parents and the E3 tests)
+ * leaves whatever the root already holds in place.
  *
  * Trust notes for the parent (E4): the executor ignores the parent's workspace paths. For every run it creates
  * `executorRoot/workspaces/<personal|general>/<runRef>` (0700) and overrides workspaceRoot, workspaceId and
  * sessionScopeId; it also drops repositoryRoot/repositories/defaultRepositoryId/hostGrant and the in-process-only
  * callbacks (forgetEpoch, sessionGuard, memory). The input's own `requestedCapabilities` is kept as sent.
  */
-import { chmodSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 import type { GeneralPersonalToolsRequest, GeneralPersonalToolsRunRef } from "@aerie/agent-core/general-personal-tools";
 import { preparePersonalActionPolicy } from "@aerie/agent-core/general-personal-tools";
 import { registerVoxPersonalInspection, type PersonalReadinessView } from "../accounts/personal-tools/runtime-catalog.ts";
-import { resolvePaths } from "../config/paths.ts";
+import { resolvePaths, type VoxLoomPaths } from "../config/paths.ts";
+import { writeProvisionsStateRoot, writeSharedProvisionsRoot } from "../config/provisions.ts";
+import { LinkError } from "./link-protocol.ts";
 import { RuntimeHost, type GenericRunInput, type RuntimeRunResult, type RuntimeSessionStore } from "../runtime/runtime-host.ts";
 import type { RuntimeSessionRecord } from "../storage/registry.ts";
 import { LinkChannel, bunLinkSocketHandlers } from "./link-channel.ts";
-import { EXECUTOR_HANDLER_CODES, EXECUTOR_METHODS, PARENT_METHODS, linkSchemas } from "./link-server.ts";
+import { EXECUTOR_HANDLER_CODES, EXECUTOR_METHODS, PARENT_METHODS, linkSchemas, type ExecutorModelConfig } from "./link-server.ts";
 import { bindRuntimeProxyEnvironment, startModelRelay, type ModelRelay } from "./model-connection.ts";
 import { createPortProxy } from "./port-proxy.ts";
 
@@ -43,10 +50,29 @@ class Refusal extends Error {
   constructor(readonly code: string, readonly exit: number = EXECUTOR_EXIT.refused) { super(code); }
 }
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+/** A dispatch never waits longer than this for the Runtime to start (or a run to start); then it fails with `run_failed`. */
+const RUNTIME_START_WAIT_MS = 30_000;
+async function bounded<T>(pending: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([pending, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("run_failed")), ms); })]);
+  } finally { if (timer !== undefined) clearTimeout(timer); }
+}
+
+/** Writes the parent-served, schema-validated model config into the executor's own root (nothing else is written). */
+function writeModelConfig(paths: VoxLoomPaths, config: ExecutorModelConfig): void {
+  mkdirSync(paths.runtimeDataDir, { recursive: true, mode: 0o700 });
+  const target = join(paths.runtimeDataDir, "runtime-models.json");
+  const temporary = `${target}.${randomBytes(6).toString("hex")}.tmp`;
+  writeFileSync(temporary, `${JSON.stringify(config.runtimeModels, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+  renameSync(temporary, target);
+  writeSharedProvisionsRoot(paths.root, config.provisions);
+  writeProvisionsStateRoot(paths.root, config.provisionsState);
+}
 
 // ------------------------------------------------------------------ arguments and startup checks
 
-const OPTIONS = ["--data-dir", "--link", "--secret-file", "--llm-proxy"] as const;
+const OPTIONS = ["--data-dir", "--link", "--secret-file"] as const;
 export function parseExecutorArgs(argv: readonly string[]): Record<(typeof OPTIONS)[number], string> {
   const values = new Map<string, string>();
   for (let index = 0; index < argv.length; index += 2) {
@@ -57,9 +83,6 @@ export function parseExecutorArgs(argv: readonly string[]): Record<(typeof OPTIO
     values.set(name, value);
   }
   for (const name of OPTIONS) if (!values.has(name)) throw new Refusal("executor_args_invalid");
-  const proxy = values.get("--llm-proxy")!;
-  try { const url = new URL(proxy); if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("scheme"); }
-  catch { throw new Refusal("executor_args_invalid"); }
   for (const name of ["--data-dir", "--link", "--secret-file"]) if (!values.get(name)!.startsWith("/")) throw new Refusal("executor_args_invalid");
   return Object.fromEntries(values) as Record<(typeof OPTIONS)[number], string>;
 }
@@ -142,11 +165,11 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     const runs = new Map<string, RunRecord>();
     const byClient = new Map<string, RunRecord>();
 
-    const fetchToken = async (): Promise<string> => {
+    const fetchToken = async (): Promise<{ token: string; url: string }> => {
       if (channel === null || channel.isClosed) throw new Error("model_token_unavailable");
-      return linkSchemas.modelToken.parse(await channel.call(PARENT_METHODS.modelToken, {}, { result: linkSchemas.modelToken })).token;
+      return linkSchemas.modelToken.parse(await channel.call(PARENT_METHODS.modelToken, {}, { result: linkSchemas.modelToken }));
     };
-    relay = startModelRelay({ upstream: args["--llm-proxy"], fetchToken });
+    relay = startModelRelay({ fetchToken });
 
     const inspection = registerVoxPersonalInspection({
       readiness: async (trusted, actionId) => {
@@ -176,10 +199,10 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       return { binding: { admissionRef: record.runRef }, inspection, policy: record.policy, deadlineAt: record.deadlineAt };
     };
 
-    host = await bindRuntimeProxyEnvironment(relay, () => RuntimeHost.start({
-      paths, sessionStore: new MemorySessionStore(), personalExecution: portProxy, generalPersonalTools: hook,
-    }));
-    const runtime = host;
+    // The Runtime starts after the link is up and the model config is written (below); link handlers wait for it.
+    const hostReady = Promise.withResolvers<RuntimeHost>();
+    hostReady.promise.catch(() => {});
+    const runtimeFor = (): Promise<RuntimeHost> => bounded(hostReady.promise, RUNTIME_START_WAIT_MS).catch(() => { throw new Error("run_failed"); });
 
     // ---- run management
     const sanitize = (raw: Record<string, unknown>, record: RunRecord): GenericRunInput => {
@@ -197,6 +220,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     };
 
     const execute = async (record: RunRecord, raw: Record<string, unknown>): Promise<{ runtimeRunId: string; taskId: string }> => {
+      const runtime = await runtimeFor();
       let input: GenericRunInput;
       try { input = sanitize(raw, record); } catch { throw new Error("run_failed"); }
       record.clientRequestIds.add(`voxloom:${input.correlationId}`);
@@ -215,7 +239,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       void settled.then((value) => { if (!value.ok) started.reject(new Error("run_failed")); });
       started.promise.catch(() => {});
       let runtimeRunId: string;
-      try { runtimeRunId = await started.promise; } catch { throw new Error("run_failed"); }
+      try { runtimeRunId = await bounded(started.promise, RUNTIME_START_WAIT_MS); } catch { throw new Error("run_failed"); }
       await Promise.race([record.hookSeen.promise, settled, sleep(HOOK_WAIT_MS)]);
       return { runtimeRunId, taskId: record.taskId ?? runtimeRunId };
     };
@@ -227,6 +251,8 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     };
 
     const cancelAll = async (): Promise<void> => {
+      const runtime = host;
+      if (runtime === null) return;
       await Promise.race([sleep(2_000), Promise.allSettled([...runs.values()].map(async (record) => {
         if (record.runtimeRunId === null) return;
         await runtime.cancelCodingTask({ runtimeRunId: record.runtimeRunId, operationId: `executor-cancel:${record.runRef}` });
@@ -268,6 +294,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         async handler(p) {
           const record = find(p.runRef);
           if (record.runtimeRunId === null) throw new Error("run_unknown");
+          const runtime = await runtimeFor();
           try { return { status: (await runtime.runStatus(record.runtimeRunId)) || "unknown" }; } catch { throw new Error("run_failed"); }
         },
       });
@@ -276,6 +303,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         async handler(p) {
           const record = find(p.runRef);
           if (record.runtimeRunId === null) return {};
+          const runtime = await runtimeFor();
           try { await runtime.cancelCodingTask({ runtimeRunId: record.runtimeRunId, operationId: `executor-cancel:${record.runRef}` }); } catch { throw new Error("run_failed"); }
           return {};
         },
@@ -304,6 +332,21 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     const live: LinkChannel = channel;
     try { await live.ready; } catch { return fatal("executor_link_unavailable", EXECUTOR_EXIT.linkUnavailable); }
     live.startHeartbeat(2_000, 3);
+    // Fetched on every start, before the Runtime reads its model config.
+    try {
+      writeModelConfig(paths, linkSchemas.modelConfig.parse(await live.call(PARENT_METHODS.modelConfig, {}, { result: linkSchemas.modelConfig })));
+    } catch (error) {
+      if (!(error instanceof LinkError && error.code === "link_method_unknown")) {
+        hostReady.reject(new Error("model_config"));
+        return fatal("executor_model_config_unavailable", EXECUTOR_EXIT.linkUnavailable);
+      }
+    }
+    try {
+      host = await bindRuntimeProxyEnvironment(relay, () => RuntimeHost.start({
+        paths, sessionStore: new MemorySessionStore(), personalExecution: portProxy, generalPersonalTools: hook,
+      }));
+    } catch (error) { hostReady.reject(error); throw error; }
+    hostReady.resolve(host);
 
     const signalled = Promise.withResolvers<"signal">();
     process.once("SIGTERM", () => signalled.resolve("signal"));

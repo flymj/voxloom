@@ -37,6 +37,11 @@ export function buildPersonalAgentRun(options: {
   agent: PersonalRequestAgent;
   message: string;
   load?: PersonalAgentLoader;
+  /**
+   * Create the admin-side workspace directory. False when the Agent runs in the executor: it owns the workspace and the
+   * admin tree is not touched. The returned `workspaceRoot`/`workspaceId` are then never sent to the executor.
+   */
+  adminWorkspace?: boolean;
 }): PersonalAgentRun {
   const definition = (options.load ?? loadTenantAgentDefinition)(options.paths, options.agent);
   if (definition === null || !definition.enabled || definition.kind !== "local"
@@ -45,7 +50,7 @@ export function buildPersonalAgentRun(options: {
   }
   const workspaceId = `personal-${options.requestId}`;
   const workspaceRoot = join(options.paths.resourceWorkspacesDir, "personal", options.requestId);
-  mkdirSync(workspaceRoot, { recursive: true, mode: 0o700 });
+  if (options.adminWorkspace !== false) mkdirSync(workspaceRoot, { recursive: true, mode: 0o700 });
   const maxWallSeconds = definition.limits.maxTaskRuntimeSeconds ?? 300;
   return {
     maxWallSeconds,

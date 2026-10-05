@@ -1,0 +1,587 @@
+// E4: personal tasks routed through the agent executor.
+// REAL pieces: PersonalToolsService + PersonalControlStore + parent port + executor link server + LLM proxy, and the
+// REAL `voxloom agent-executor` child process (same uid, VOXLOOM_EXECUTOR_ALLOW_SAME_UID_LINK=1). Only the upstream model
+// (behind the real LLM proxy) and the provider action driver are fakes.
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { randomUUID } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { PersonalActionDriver } from "../src/accounts/personal-tools/action-driver.ts";
+import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
+import type { PersonalTaskView } from "../src/accounts/personal-tools/http-contract.ts";
+import type { PersonalProvider } from "../src/accounts/personal-tools/model.ts";
+import {
+  PERSONAL_BOUNDARY_UNVERIFIED, PERSONAL_EXECUTOR_UNAVAILABLE, PersonalToolsService,
+  type PersonalBoundaryVerifier, type PersonalExecutorLink,
+} from "../src/accounts/personal-tools/service.ts";
+import { applyTenantProvisions } from "../src/accounts/provision-applier.ts";
+import { readExecutorSecret, resolveExecutorConfig, startPersonalExecutorLink } from "../src/admin/console-server.ts";
+import { ensureLlmProxy } from "../src/admin/llm-proxy.ts";
+import { resolvePaths } from "../src/config/paths.ts";
+import { writeProvisionsRoot } from "../src/config/provisions.ts";
+import { buildExecutorModelConfig, linkSchemas, type ExecutorLinkServer } from "../src/executor/link-server.ts";
+import { LOOPBACK_ORIGIN } from "../src/executor/model-connection.ts";
+import { RuntimeHost } from "../src/runtime/runtime-host.ts";
+import { Registry } from "../src/storage/registry.ts";
+
+const A = "11111111-1111-4111-8111-111111111111";
+const identity = { subjectId: "person", organizationId: "org", displayName: "Alice" };
+const SECRET = "executor-routing-secret-0123456789abcdef";
+const UPSTREAM_KEY = "sk-live-UPSTREAM-KEY-9f8e7d6c5b4a39281716";
+const GID = process.getgid!();
+const REPO = join(import.meta.dir, "..");
+const cleanups: Array<() => void | Promise<void>> = [];
+let hostStarts: ReturnType<typeof spyOn> | null = null;
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) { try { await cleanup(); } catch { /* best effort */ } }
+  hostStarts?.mockRestore(); hostStarts = null;
+});
+const tmp = (prefix: string) => { const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix))); cleanups.push(() => rmSync(dir, { recursive: true, force: true })); return dir; };
+
+type Step = { tool: "personal" | "ask"; args: Record<string, unknown> };
+const SEARCH: Step = { tool: "personal", args: { actionId: "dws.doc.search", arguments: { query: "roadmap" } } };
+const ASK: Step = { tool: "ask", args: { prompt: "Which project?" } };
+const create = (marker: string): Step => ({ tool: "personal", args: { actionId: "dws.todo.self.create", arguments: { title: `Review ${marker}` } } });
+
+/** Fake upstream model provider (the real LLM proxy forwards to it with the admin-only key). */
+function fakeUpstream(scripts: Record<string, Step[]>) {
+  const log = { auth: [] as string[], requests: 0 };
+  const server = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(request) {
+      const url = new URL(request.url);
+      if (url.pathname !== "/chat/completions") return new Response("no", { status: 404 });
+      log.auth.push(request.headers.get("authorization") ?? "");
+      log.requests += 1;
+      const body = await request.json() as { messages: Array<{ role: string }>; tools?: Array<{ function?: { name?: string } }>; stream?: boolean };
+      const text = JSON.stringify(body.messages);
+      const marker = Object.keys(scripts).find((m) => text.includes(m));
+      const step = marker === undefined ? undefined : scripts[marker]![body.messages.filter((m) => m.role === "tool").length];
+      const names = (body.tools ?? []).map((t) => String(t.function?.name ?? ""));
+      const name = step === undefined ? undefined : step.tool === "personal" ? names.find((n) => n.startsWith("personal_tools_execute")) : "ask_user_question";
+      const chunk = (delta: Record<string, unknown>, finish: string | null) => ({ id: "c1", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index: 0, delta, finish_reason: finish }] });
+      const chunks = step !== undefined && name !== undefined
+        ? [chunk({ role: "assistant", tool_calls: [{ index: 0, id: `call-${log.requests}`, type: "function", function: { name, arguments: JSON.stringify(step.args) } }] }, null), chunk({}, "tool_calls")]
+        : [chunk({ role: "assistant", content: "Done." }, null), chunk({}, "stop")];
+      if (body.stream === false) {
+        const m = chunks[0]!.choices[0]!.delta as Record<string, unknown>;
+        return Response.json({ id: "c1", object: "chat.completion", created: 1, model: "m", choices: [{ index: 0, message: m, finish_reason: step ? "tool_calls" : "stop" }] });
+      }
+      return new Response(chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+  cleanups.push(() => server.stop(true));
+  return { url: `http://127.0.0.1:${server.port}`, log };
+}
+
+async function fixture(options: { scripts?: Record<string, Step[]>; connect?: PersonalProvider[]; spawn?: boolean; boundary?: PersonalBoundaryVerifier } = {}) {
+  hostStarts = spyOn(RuntimeHost, "start"); // the parent process must never start a Runtime for a personal task
+  const root = tmp("personal-exec-");
+  const paths = resolvePaths(root);
+  const upstream = fakeUpstream(options.scripts ?? {});
+  writeProvisionsRoot(root, { schemaVersion: 1, revision: 1, channels: [], providers: [
+    { providerId: "fixture", label: "Fixture", baseUrl: upstream.url, apiKey: UPSTREAM_KEY, apiFormat: "openai", models: ["model"], sharedModels: ["model"] },
+  ] });
+  const proxy = ensureLlmProxy(root);
+  cleanups.push(() => proxy.stop());
+  const registry = Registry.open(paths.registryDb); cleanups.push(() => registry.close());
+  const agent = registry.createAgent({ displayName: "Assistant", modelId: "fixture.model", instructions: "Be brief." });
+
+  const driverCalls: Array<{ userId: string; action: unknown }> = [];
+  const driver: PersonalActionDriver = {
+    async *execute(input) { driverCalls.push({ userId: input.userId, action: input.action }); yield { kind: "completed", payload: { ok: true } }; },
+  };
+  let server: ExecutorLinkServer | null = null;
+  const calls = { dispatch: [] as Array<Record<string, unknown>>, resume: 0, cancel: 0 };
+  // Observation only: forwards to the real link server.
+  const observed: PersonalExecutorLink = {
+    isLive: () => server?.isLive() === true,
+    dispatchRun: (input) => { calls.dispatch.push(input.input); return server!.dispatchRun(input); },
+    resumeRun: (ref, input) => { calls.resume += 1; return server!.resumeRun(ref, input); },
+    runStatus: (ref) => server!.runStatus(ref),
+    cancelRun: (ref) => { calls.cancel += 1; return server!.cancelRun(ref); },
+    awaitRun: (ref) => server!.awaitRun(ref),
+    releaseRun: (ref) => server!.releaseRun(ref),
+  };
+  const service = new PersonalToolsService({
+    platformRoot: root, isUserEnabled: () => true,
+    resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search", "dws.todo.self.create"] }),
+    execution: { paths, executor: { link: () => (server === null ? null : observed), boundaryVerified: options.boundary ?? (() => true) /* explicit test seam: production default is never-verified */ }, driver, loadAgent: (_p, ref) => registry.getAgent(ref.agentId) },
+  });
+  cleanups.push(() => service.close());
+
+  const linkDir = tmp("exe-link-"); chmodSync(linkDir, 0o750);
+  const executorRoot = tmp("exe-root-"); chmodSync(executorRoot, 0o700);
+  const secretFile = join(tmp("exe-sec-"), "secret"); writeFileSync(secretFile, `${SECRET}\n`, { mode: 0o600 });
+  server = await startPersonalExecutorLink({
+    config: { linkDir, linkGroupGid: GID, secretFile },
+    callbacks: service.executorCallbacks()!, platformRoot: root,
+  });
+  expect(server).not.toBeNull();
+  cleanups.push(() => server!.stop());
+
+  const stderr = { text: "" };
+  let proc: ReturnType<typeof Bun.spawn> | null = null;
+  const spawnExecutor = async () => {
+    proc = Bun.spawn([process.execPath, join(REPO, "src/main.ts"), "agent-executor", "--data-dir", executorRoot, "--link", join(linkDir, "executor.sock"), "--secret-file", secretFile],
+      { cwd: REPO, env: { PATH: process.env.PATH ?? "", HOME: executorRoot, VOXLOOM_EXECUTOR_ALLOW_SAME_UID_LINK: "1" }, stdout: "pipe", stderr: "pipe" });
+    cleanups.push(() => { proc!.kill("SIGKILL"); });
+    void (async () => { for await (const c of proc!.stderr as ReadableStream<Uint8Array>) stderr.text += new TextDecoder().decode(c); })();
+    const end = Date.now() + 60_000;
+    while (!server!.isLive()) { if (Date.now() > end) throw new Error("executor did not connect: " + stderr.text.slice(0, 300)); await Bun.sleep(25); }
+  };
+  if (options.spawn !== false) await spawnExecutor();
+
+  const side = PersonalControlStore.open(root, { isUserEnabled: () => true }); cleanups.push(() => side.close());
+  const connect = (provider: PersonalProvider) => {
+    const claim = side.claimProvider(A, provider, "auth");
+    const attempt = randomUUID(); const candidate = side.beginCandidate(claim, attempt);
+    side.activateCandidate(claim, attempt, candidate.generation, identity,
+      (provider === "a1" ? ["a1", "acode"] as const : ["dws"] as const).map((id) => ({ id, ready: true, reason: null })));
+    side.releaseClaim(claim);
+  };
+  for (const provider of options.connect ?? ["dws"]) connect(provider);
+  const input = (marker: string) => ({ agent: { ownerAccountId: A, agentId: agent.agentId, revision: agent.revision }, input: `Task ${marker}`, idempotencyKey: randomUUID() });
+  const until = async (id: string, pick: (view: PersonalTaskView) => boolean, ms = 90_000): Promise<PersonalTaskView> => {
+    const end = Date.now() + ms;
+    for (;;) {
+      const view = await service.task(A, id);
+      if (pick(view)) return view;
+      if (Date.now() > end) throw new Error(`timeout: ${view.status} stderr=${stderr.text.slice(0, 300)}`);
+      await Bun.sleep(25);
+    }
+  };
+  return { root, paths, executorRoot, secretFile, linkDir, proxy, upstream, service, server: server!, side, driverCalls, calls, connect, input, until, spawnExecutor, stderr, proc: () => proc!, registry };
+}
+
+const waitingApproval = (v: PersonalTaskView) => v.status === "waiting_for_approval" && v.approvals.length === 1;
+const waitingInput = (v: PersonalTaskView) => v.status === "waiting_for_input";
+const slotCount = (root: string, id: string) => {
+  const db = new Database(join(root, "control/personal-tools.sqlite"), { readonly: true });
+  try { return (db.query("SELECT count(*) AS n FROM personal_runtime_slots WHERE request_id=?").get(id) as { n: number }).n; } finally { db.close(); }
+};
+function* files(dir: string): Generator<string> {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) yield* files(full); else if (entry.isFile()) yield full;
+  }
+}
+const noInProcessRuntime = () => expect(hostStarts!).toHaveBeenCalledTimes(0);
+
+describe("personal tasks over the executor link (real executor child)", () => {
+  test("personal read completes; no workspace identity is sent; the upstream key stays admin-side; nothing runs in-process", async () => {
+    const f = await fixture({ scripts: { "MARK-1": [SEARCH] } });
+    const created = await f.service.createTask(A, f.input("MARK-1"));
+    const id = created.request.requestId;
+    const done = await f.until(id, (v) => v.status === "completed");
+    expect(done.approvals).toEqual([]);
+    expect(f.driverCalls).toHaveLength(1);
+    expect(f.driverCalls[0]!.action).toMatchObject({ actionId: "dws.doc.search" });
+    // The executor owns the workspace: no admin-side workspace field or path was sent, and none was created.
+    expect(f.calls.dispatch).toHaveLength(1);
+    const sent = f.calls.dispatch[0]!;
+    expect("workspaceRoot" in sent || "workspaceId" in sent).toBe(false);
+    expect(JSON.stringify(sent)).not.toContain(f.root);
+    expect(sent.requestedCapabilities).toEqual(["read"]); // E7 lifts this
+    expect(existsSync(join(f.paths.resourceWorkspacesDir, "personal"))).toBe(false);
+    // The model call reached the upstream through the proxy with the admin-only key; the executor never held it.
+    expect(f.upstream.log.requests).toBeGreaterThanOrEqual(2);
+    expect(f.upstream.log.auth.every((a) => a === `Bearer ${UPSTREAM_KEY}`)).toBe(true);
+    for (const file of files(f.executorRoot)) {
+      const bytes = readFileSync(file).toString("latin1");
+      expect(bytes.includes(UPSTREAM_KEY)).toBe(false);
+      expect(bytes.includes(SECRET)).toBe(false);
+    }
+    expect(JSON.stringify(done)).not.toMatch(/admissionRef|proofDigest|runRef|vox-executor/);
+    noInProcessRuntime();
+  }, 180_000);
+
+  test("write waits for approval, approve executes exactly once, completes", async () => {
+    const f = await fixture({ scripts: { "MARK-2": [create("MARK-2")] } });
+    const created = await f.service.createTask(A, f.input("MARK-2"));
+    const id = created.request.requestId;
+    const waiting = await f.until(id, waitingApproval);
+    expect(f.driverCalls).toHaveLength(0);
+    const approval = waiting.approvals[0]!;
+    await f.service.decideApproval(A, id, approval.approvalId, approval.revision, "approve");
+    const done = await f.until(id, (v) => v.status === "completed");
+    expect(f.driverCalls).toHaveLength(1);
+    expect(f.driverCalls[0]!.action).toMatchObject({ actionId: "dws.todo.self.create" });
+    expect(f.side.runtimeSlotPhase(A, id)).toBe("closed");
+    expect(done.approvals.map((a) => a.state)).not.toContain("pending");
+    // A duplicate approval after the run ended never executes again.
+    await expect(f.service.decideApproval(A, id, approval.approvalId, approval.revision, "approve")).rejects.toMatchObject({ code: "CONFLICT" });
+    await Bun.sleep(100);
+    expect(f.driverCalls).toHaveLength(1);
+    noInProcessRuntime();
+  }, 180_000);
+
+  test("reject: zero driver calls, the run ends normally", async () => {
+    const f = await fixture({ scripts: { "MARK-3": [create("MARK-3")] } });
+    const created = await f.service.createTask(A, f.input("MARK-3"));
+    const id = created.request.requestId;
+    const waiting = await f.until(id, waitingApproval);
+    const approval = waiting.approvals[0]!;
+    await f.service.decideApproval(A, id, approval.approvalId, approval.revision, "reject");
+    const done = await f.until(id, (v) => v.status === "completed" || v.status === "failed");
+    expect(done.status).toBe("completed");
+    expect(done.approvals.map((a) => a.state)).toEqual(["rejected"]);
+    expect(f.driverCalls).toHaveLength(0);
+    noInProcessRuntime();
+  }, 180_000);
+
+  test("cancel while waiting for approval: cancelled, zero driver calls, slot closed, run cancelled over the link", async () => {
+    const f = await fixture({ scripts: { "MARK-4": [create("MARK-4")] } });
+    const created = await f.service.createTask(A, f.input("MARK-4"));
+    const id = created.request.requestId;
+    await f.until(id, waitingApproval);
+    await f.service.cancelTask(A, id);
+    const done = await f.until(id, (v) => v.status === "cancelled");
+    await Bun.sleep(150);
+    expect((await f.service.task(A, id)).status).toBe("cancelled");
+    expect(done.approvals).toEqual([]);
+    expect(f.driverCalls).toHaveLength(0);
+    expect(f.calls.cancel).toBeGreaterThanOrEqual(1);
+    expect(f.side.runtimeSlotPhase(A, id)).toBe("closed");
+    noInProcessRuntime();
+  }, 180_000);
+
+  test("account not connected: waiting_for_account, then connect + resume completes (readiness reaches the right task)", async () => {
+    const f = await fixture({ scripts: { "MARK-5": [SEARCH] }, connect: [] });
+    const created = await f.service.createTask(A, f.input("MARK-5"));
+    const id = created.request.requestId;
+    await f.until(id, (v) => v.status === "waiting_for_account");
+    expect(f.driverCalls).toHaveLength(0);
+    f.connect("dws");
+    const current = await f.service.task(A, id);
+    await f.service.resumeTask(A, id, current.request.revision);
+    await f.until(id, (v) => v.status === "completed");
+    expect(f.driverCalls).toHaveLength(1);
+    noInProcessRuntime();
+  }, 180_000);
+
+  test("question parks the task; the reply resumes the SAME run (one dispatch, one resume, one slot)", async () => {
+    const f = await fixture({ scripts: { "MARK-6": [ASK, SEARCH] } });
+    const created = await f.service.createTask(A, f.input("MARK-6"));
+    const id = created.request.requestId;
+    const waiting = await f.until(id, waitingInput);
+    expect(waiting.question).toContain("Which project?");
+    expect(f.side.runtimeSlotPhase(A, id)).toBe("bound");
+    expect(f.driverCalls).toHaveLength(0);
+    await f.service.replyTask(A, id, waiting.request.revision, "Project Orion");
+    const done = await f.until(id, (v) => v.status === "completed");
+    expect(done.question).toBeNull();
+    expect(f.calls.dispatch).toHaveLength(1);
+    expect(f.calls.resume).toBe(1);
+    expect(slotCount(f.root, id)).toBe(1);
+    expect(f.driverCalls).toHaveLength(1);
+    expect(f.side.runtimeSlotPhase(A, id)).toBe("closed");
+    noInProcessRuntime();
+  }, 180_000);
+
+  test("executor killed while an approval is pending: task failed, approvals cleared, slot fenced", async () => {
+    const f = await fixture({ scripts: { "MARK-7": [create("MARK-7")] } });
+    const created = await f.service.createTask(A, f.input("MARK-7"));
+    const id = created.request.requestId;
+    await f.until(id, waitingApproval);
+    f.proc().kill("SIGKILL");
+    const failed = await f.until(id, (v) => v.status === "failed", 30_000);
+    expect(failed.approvals).toEqual([]);
+    expect(["closed", "cleanup_pending"]).toContain(f.side.runtimeSlotPhase(A, id) as string);
+    expect(f.driverCalls).toHaveLength(0);
+    expect(f.server.isLive()).toBe(false);
+    // Nothing else can be decided or answered, and no replacement run starts in this process.
+    await expect(f.service.replyTask(A, id, failed.request.revision, "x")).rejects.toMatchObject({ code: "CONFLICT" });
+    noInProcessRuntime();
+  }, 180_000);
+
+  test("executor killed while a question is parked: the task fails (no awaiter was left to notice)", async () => {
+    const f = await fixture({ scripts: { "MARK-8": [ASK, SEARCH] } });
+    const created = await f.service.createTask(A, f.input("MARK-8"));
+    const id = created.request.requestId;
+    await f.until(id, waitingInput);
+    f.proc().kill("SIGKILL");
+    const failed = await f.until(id, (v) => v.status === "failed", 30_000);
+    expect(failed.question).toBeNull();
+    expect(f.side.runtimeSlotPhase(A, id)).toBe("closed");
+    noInProcessRuntime();
+  }, 180_000);
+
+  test("no executor: admitted but unavailable, nothing runs anywhere; replaying the admission after the executor connects starts it once", async () => {
+    const f = await fixture({ scripts: { "MARK-9": [SEARCH] }, spawn: false });
+    const body = f.input("MARK-9");
+    const created = await f.service.createTask(A, body);
+    const id = created.request.requestId;
+    expect(created.status).toBe("unavailable");
+    expect((await f.service.task(A, id)).status).toBe("unavailable");
+    expect(slotCount(f.root, id)).toBe(0);
+    expect(f.calls.dispatch).toHaveLength(0);
+    await expect(f.service.resumeTask(A, id, created.request.revision)).rejects.toMatchObject({ code: "CONFLICT" });
+    noInProcessRuntime();
+    await f.spawnExecutor();
+    const replay = await f.service.createTask(A, body);
+    expect(replay.request.requestId).toBe(id);
+    await f.until(id, (v) => v.status === "completed");
+    expect(f.driverCalls).toHaveLength(1);
+    noInProcessRuntime();
+  }, 180_000);
+
+  test("live executor but unverified boundary: tasks are admitted but unavailable and nothing dispatches; passing the gate then starts a replay", async () => {
+    let verified = false;
+    const f = await fixture({ scripts: { "MARK-11": [SEARCH] }, boundary: () => verified });
+    const body = f.input("MARK-11");
+    const created = await f.service.createTask(A, body);
+    const id = created.request.requestId;
+    expect(created.status).toBe("unavailable");
+    expect(f.server.isLive()).toBe(true);
+    expect(slotCount(f.root, id)).toBe(0);
+    expect(f.calls.dispatch).toHaveLength(0);
+    verified = true;
+    await f.service.createTask(A, body);
+    await f.until(id, (v) => v.status === "completed");
+    expect(f.driverCalls).toHaveLength(1);
+    noInProcessRuntime();
+  }, 180_000);
+
+  test("account capability readiness needs a live session AND a passed boundary verification; tasks do not", async () => {
+    const dead = await fixture({ spawn: false, boundary: () => false });
+    const ready = (views: Awaited<ReturnType<PersonalToolsService["accounts"]>>) => views.flatMap((a) => a.capabilities);
+    expect(ready(await dead.service.accounts(A)).every((c) => !c.ready)).toBe(true);
+    expect(ready(await dead.service.accounts(A)).find((c) => c.id === "dws")).toMatchObject({ ready: false, reason: PERSONAL_EXECUTOR_UNAVAILABLE });
+    await dead.spawnExecutor();
+    // Live session, default verifier (E6 not present): still not ready, with the fixed reason.
+    expect(ready(await dead.service.accounts(A)).find((c) => c.id === "dws")).toMatchObject({ ready: false, reason: PERSONAL_BOUNDARY_UNVERIFIED });
+    expect((await dead.service.accounts(A)).find((a) => a.provider === "dws")!.state).toBe("connected");
+  }, 180_000);
+
+  test("account capability is ready when the session is live and the verifier passes", async () => {
+    const f = await fixture({ boundary: async () => true });
+    expect(((await f.service.accounts(A)).find((a) => a.provider === "dws")!).capabilities.find((c) => c.id === "dws")).toMatchObject({ ready: true, reason: null });
+    const throwing = await fixture({ boundary: () => { throw new Error("report unreadable"); } });
+    expect(((await throwing.service.accounts(A)).find((a) => a.provider === "dws")!).capabilities.find((c) => c.id === "dws")).toMatchObject({ ready: false, reason: PERSONAL_BOUNDARY_UNVERIFIED });
+  }, 180_000);
+
+  test("model.config written into the executor root is the non-secret config and contains no key-like value", async () => {
+    const f = await fixture({ scripts: { "MARK-10": [SEARCH] } });
+    await f.until((await f.service.createTask(A, f.input("MARK-10"))).request.requestId, (v) => v.status === "completed");
+    for (const name of ["runtime/runtime-models.json", "provisions.json", "provisions-state.json"]) {
+      const text = readFileSync(join(f.executorRoot, name), "utf8");
+      expect(text.length).toBeGreaterThan(10);
+      expect(text).not.toContain(UPSTREAM_KEY);
+      expect(text).not.toContain(f.proxy.url);
+      expect(text).not.toContain("api_key");
+    }
+    const models = JSON.parse(readFileSync(join(f.executorRoot, "runtime/runtime-models.json"), "utf8"));
+    expect(models.providers.fixture).toMatchObject({ api_format: "openai" });
+    expect(models.catalog["fixture.model"]).toMatchObject({ model: "model", api_format: "openai", provider: "fixture" });
+    noInProcessRuntime();
+  }, 180_000);
+});
+
+describe("model.token origin validation (parent schema and executor relay use the same rule)", () => {
+  test("only loopback http origins with an explicit port and no path/userinfo are accepted", () => {
+    for (const ok of ["http://127.0.0.1:41234", "http://localhost:8080", "http://[::1]:9"]) {
+      expect(linkSchemas.modelToken.safeParse({ token: "t", url: ok }).success).toBe(true);
+      expect(LOOPBACK_ORIGIN.test(ok)).toBe(true);
+    }
+    for (const bad of ["https://127.0.0.1:1", "http://10.0.0.5:80", "http://evil.example.com:80", "http://127.0.0.1", "http://127.0.0.1:1/", "http://127.0.0.1:1/p/x",
+      "http://user@127.0.0.1:1", "http://127.0.0.1.evil.com:1", "http://127.0.0.1:0", "file:///etc/passwd", ""]) {
+      expect(linkSchemas.modelToken.safeParse({ token: "t", url: bad }).success).toBe(false);
+      expect(LOOPBACK_ORIGIN.test(bad)).toBe(false);
+    }
+  });
+});
+
+describe("model.config content", () => {
+  const SECRETS = ["sk-ant-api03-ZZZZZZZZZZZZZZZZZZZZZZZZZZ", "super-channel-secret-value", "tenant-cred-ref-secret"];
+  test("built from the shared-provider view only: no key, upstream host, credential_ref or channel secret", () => {
+    const root = tmp("model-config-");
+    writeProvisionsRoot(root, { schemaVersion: 1, revision: 3, providers: [
+      { providerId: "alpha", label: "Alpha", baseUrl: "https://secret-upstream.example.com/v1", apiKey: SECRETS[0]!, apiFormat: "anthropic", models: ["m-1", "m 2/weird"], sharedModels: ["m-1", "m 2/weird"] },
+      { providerId: "private", label: "Private", baseUrl: "https://private.example.com", apiKey: "sk-private-KEY-0123456789abcdef0123", apiFormat: "openai", models: ["p"], sharedModels: [] },
+    ], channels: [{ key: "k", displayName: "Robot", clientId: "cid", robotCode: "rc", clientSecret: SECRETS[1]! }] });
+    // An admin runtime config with a credential reference sits next to it; it must not be read.
+    mkdirSync(join(root, "runtime"), { recursive: true });
+    writeFileSync(join(root, "runtime", "runtime-models.json"), JSON.stringify({ providers: { alpha: { api_key: SECRETS[2], credential_ref: SECRETS[2] } } }));
+    const config = buildExecutorModelConfig(root);
+    const text = JSON.stringify(config);
+    for (const secret of SECRETS) expect(text).not.toContain(secret);
+    for (const needle of ["secret-upstream", "private.example", "sk-private", "credential_ref", "api_key", "apiKey", "clientSecret", "robotCode", "Bearer"]) expect(text).not.toContain(needle);
+    expect(/sk-[A-Za-z0-9_-]{8,}/.test(text)).toBe(false);
+    expect(/[A-Za-z0-9+/_-]{40,}/.test(text.replace(/[0-9a-f]{64}/g, ""))).toBe(false); // no long opaque token-like run (sha256 digests excepted)
+    expect(Object.keys(config.runtimeModels.providers)).toEqual(["alpha"]); // private providers are not shared
+    expect(config.provisions.channels).toEqual([]);
+    expect(config.provisionsState.channels).toEqual({});
+    expect(text.length).toBeLessThan(600_000);
+  });
+
+  test("catalog ids equal the ids applyTenantProvisions gives a tenant for the same shared providers", async () => {
+    const root = tmp("model-config-drift-");
+    writeProvisionsRoot(root, { schemaVersion: 1, revision: 1, channels: [], providers: [
+      { providerId: "alpha", label: "Alpha", baseUrl: "https://u.example.com", apiKey: "k", apiFormat: "openai", models: ["gpt-x", "weird model/name", "a".repeat(150)], sharedModels: ["gpt-x", "weird model/name", "a".repeat(150)] },
+    ] });
+    const tenantRoot = tmp("model-config-tenant-");
+    const { distributeProvisions } = await import("../src/config/provisions.ts");
+    distributeProvisions(root, tenantRoot);
+    const registry = Registry.open(join(tenantRoot, "registry.sqlite")); cleanups.push(() => registry.close());
+    const upserts: string[] = [];
+    await applyTenantProvisions({
+      root: tenantRoot, registry, credentials: {} as never, proxy: { url: "http://127.0.0.1:1", token: "t" },
+      runtimeConfig: async (method, params) => {
+        if (method === "runtime.config.get") return { config: { providers: {}, catalog: {} } };
+        if (method === "runtime.config.upsert_model") upserts.push(String(params?.model_id));
+        return {};
+      },
+    });
+    expect(upserts.length).toBe(3);
+    expect(Object.keys(buildExecutorModelConfig(root).runtimeModels.catalog).sort()).toEqual([...upserts].sort());
+  });
+});
+
+describe("bind lifecycle (stub link)", () => {
+  /** A link whose dispatch drives the service's `bind` by hand. */
+  function stubFixture(boundaryVerified: () => boolean = () => true) {
+    const root = tmp("personal-stub-");
+    const paths = resolvePaths(root);
+    const registry = Registry.open(paths.registryDb); cleanups.push(() => registry.close());
+    const agent = registry.createAgent({ displayName: "Assistant", modelId: "fixture.model", instructions: "Be brief." });
+    const state = { live: true, binds: [] as Array<(ids: { runtimeRunId: string; executionRunId: string }) => Promise<string>>, cancelled: 0, released: 0, ended: [] as string[],
+      await: Promise.withResolvers<{ status: string; waitingStatus?: string; resultText?: string }>() };
+    const link: PersonalExecutorLink = {
+      isLive: () => state.live,
+      dispatchRun: async ({ personal }) => { state.binds.push(personal!.bind); return { runRef: "run-ref-1", runtimeRunId: "rt-run-1", taskId: "task-1" }; },
+      resumeRun: async () => ({ runtimeRunId: "rt-run-1", taskId: "task-1" }),
+      runStatus: async () => ({ status: "completed" }),
+      cancelRun: async () => { state.cancelled += 1; },
+      awaitRun: () => state.await.promise,
+      releaseRun: () => { state.released += 1; },
+    };
+    const service = new PersonalToolsService({
+      platformRoot: root, isUserEnabled: () => true,
+      resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }),
+      execution: { paths, executor: { link: () => link, boundaryVerified }, loadAgent: (_p, ref) => registry.getAgent(ref.agentId) },
+    });
+    cleanups.push(() => service.close());
+    const callbacks = service.executorCallbacks()!;
+    const side = PersonalControlStore.open(root, { isUserEnabled: () => true }); cleanups.push(() => side.close());
+    const input = () => ({ agent: { ownerAccountId: A, agentId: agent.agentId, revision: agent.revision }, input: "Task", idempotencyKey: randomUUID() });
+    return { root, service, callbacks, side, state, input };
+  }
+  const until = async (check: () => boolean | Promise<boolean>) => { for (let i = 0; i < 400; i += 1) { if (await check()) return; await Bun.sleep(10); } throw new Error("timeout"); };
+  const ids = { runtimeRunId: "rt-run-1", executionRunId: "task-1" };
+
+  test("bind runs the slot sequence once and returns an admissionRef; a second bind is refused", async () => {
+    const f = stubFixture();
+    const created = await f.service.createTask(A, f.input());
+    const id = created.request.requestId;
+    await until(() => f.state.binds.length === 1);
+    const ref = await f.state.binds[0]!(ids);
+    expect(typeof ref).toBe("string");
+    expect(ref.length).toBeGreaterThan(16);
+    expect(f.side.runtimeSlotPhase(A, id)).toBe("bound");
+    await expect(f.state.binds[0]!(ids)).rejects.toThrow();
+    expect(f.side.runtimeSlotPhase(A, id)).toBe("bound"); // the refused second call changed nothing
+    f.state.await.resolve({ status: "completed", resultText: "ok" });
+    await until(async () => (await f.service.task(A, id)).status === "completed");
+    expect(f.side.runtimeSlotPhase(A, id)).toBe("closed");
+    expect(f.state.released).toBe(1);
+  });
+
+  test("the gate is re-checked at dispatch: closed since admission means failed, nothing dispatched, slot released", async () => {
+    let calls = 0;
+    const f = stubFixture(() => ++calls === 1); // open for the create, closed by the time of the dispatch
+    const id = (await f.service.createTask(A, f.input())).request.requestId;
+    await until(async () => (await f.service.task(A, id)).status === "failed");
+    expect(f.state.binds).toHaveLength(0);
+    expect(f.side.runtimeSlotPhase(A, id)).toBe("closed");
+  });
+
+  test("a bind that throws midway undoes its partial work: task failed, slot closed, run cancelled", async () => {
+    const f = stubFixture();
+    const id = (await f.service.createTask(A, f.input())).request.requestId;
+    await until(() => f.state.binds.length === 1);
+    await expect(f.state.binds[0]!({ runtimeRunId: "", executionRunId: "" })).rejects.toThrow(); // start succeeds, bind rejects the ids
+    await until(async () => (await f.service.task(A, id)).status === "failed");
+    expect(f.side.runtimeSlotPhase(A, id)).toBe("closed");
+    await until(() => f.state.cancelled >= 1);
+    f.state.await.resolve({ status: "cancelled" });
+  });
+
+  test("onRunDropped finishes a parked task as failed and clears its approvals", async () => {
+    const f = stubFixture();
+    const id = (await f.service.createTask(A, f.input())).request.requestId;
+    await until(() => f.state.binds.length === 1);
+    await f.state.binds[0]!(ids);
+    f.state.await.resolve({ status: "running", waitingStatus: "waiting_user", resultText: "Which project?" });
+    await until(async () => (await f.service.task(A, id)).status === "waiting_for_input");
+    f.callbacks.onRunDropped("run-ref-1");
+    const view = await f.service.task(A, id);
+    expect(view.status).toBe("failed");
+    expect(view.approvals).toEqual([]);
+    expect(view.question).toBeNull();
+    expect(f.side.runtimeSlotPhase(A, id)).toBe("closed");
+    await expect(f.service.replyTask(A, id, view.request.revision, "x")).rejects.toMatchObject({ code: "CONFLICT" });
+  });
+
+  test("an unknown or foreign runRef is a no-op and readiness for it is unknown", async () => {
+    const f = stubFixture();
+    f.callbacks.onRunDropped("nope");
+    expect(await f.callbacks.readiness({ runRef: "nope" }, "dws.doc.search")).toMatchObject({ state: "unknown", capabilityReady: false });
+  });
+});
+
+describe("console executor configuration", () => {
+  const callbacks = { parentPort: {} as never, endRun: () => {}, readiness: async () => ({ state: "unknown", capabilityReady: false, reason: null }), onRunDropped: () => {} };
+  test("options win over env; group names resolve; any missing value yields no config", () => {
+    const full = { linkDir: "/l", linkGroupGid: 5, secretFile: "/s",  };
+    expect(resolveExecutorConfig(full, {})).toEqual(full);
+    expect(resolveExecutorConfig(undefined, { VOXLOOM_EXECUTOR_LINK_DIR: "/e", VOXLOOM_EXECUTOR_LINK_GROUP_GID: "7", VOXLOOM_EXECUTOR_SECRET_FILE: "/es" }))
+      .toEqual({ linkDir: "/e", linkGroupGid: 7, secretFile: "/es" });
+    expect(resolveExecutorConfig({ linkDir: "/l", secretFile: "/s", linkGroup: "root" }, {})?.linkGroupGid).toBe(0);
+    expect(resolveExecutorConfig({ linkDir: "/l", secretFile: "/s", linkGroup: "no-such-group-xyz" }, {})).toBeNull();
+    for (const key of ["linkDir", "secretFile", "linkGroupGid"] as const) { const { [key]: _omitted, ...rest } = full; expect(resolveExecutorConfig(rest, {})).toBeNull(); }
+    expect(resolveExecutorConfig(undefined, {})).toBeNull();
+  });
+
+  test("the secret is trimmed like the executor does and refused unless owned by this uid with mode 0600 or stricter", () => {
+    const dir = tmp("exe-secret-");
+    const file = join(dir, "s"); writeFileSync(file, "  the-secret \n", { mode: 0o600 });
+    expect(readExecutorSecret(file)).toBe("the-secret");
+    chmodSync(file, 0o400); expect(readExecutorSecret(file)).toBe("the-secret");
+    chmodSync(file, 0o640); expect(() => readExecutorSecret(file)).toThrow("executor_secret_invalid");
+    chmodSync(file, 0o604); expect(() => readExecutorSecret(file)).toThrow("executor_secret_invalid");
+    chmodSync(file, 0o700); expect(() => readExecutorSecret(file)).toThrow("executor_secret_invalid"); // execute bit
+    chmodSync(file, 0o600);
+    const link = join(dir, "link"); symlinkSync(file, link);
+    expect(() => readExecutorSecret(link)).toThrow("executor_secret_invalid");
+    writeFileSync(join(dir, "empty"), " \n", { mode: 0o600 });
+    expect(() => readExecutorSecret(join(dir, "empty"))).toThrow("executor_secret_invalid");
+    expect(() => readExecutorSecret(join(dir, "missing"))).toThrow();
+  });
+
+  test("a missing config, a bad secret or a bad link directory leaves no link (personal tasks stay unavailable)", async () => {
+    const root = tmp("exe-cfg-");
+    const linkDir = tmp("exe-cfg-link-"); chmodSync(linkDir, 0o750);
+    const secretFile = join(tmp("exe-cfg-sec-"), "s"); writeFileSync(secretFile, SECRET, { mode: 0o600 });
+    const config = { linkDir, linkGroupGid: GID, secretFile,  };
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(await startPersonalExecutorLink({ config: null, callbacks, platformRoot: root })).toBeNull();
+      chmodSync(secretFile, 0o644);
+      expect(await startPersonalExecutorLink({ config, callbacks, platformRoot: root })).toBeNull();
+      chmodSync(secretFile, 0o600);
+      chmodSync(linkDir, 0o770);
+      expect(await startPersonalExecutorLink({ config, callbacks, platformRoot: root })).toBeNull();
+      chmodSync(linkDir, 0o750);
+      expect(existsSync(join(linkDir, "executor.sock"))).toBe(false);
+      expect(warn.mock.calls.map((c) => String(c[0])).every((m) => /^VoxLoom executor link disabled: executor_[a-z_]+$/.test(m))).toBe(true);
+      expect(warn.mock.calls.map((c) => String(c[0])).join("\n")).not.toContain(secretFile);
+      const live = await startPersonalExecutorLink({ config, callbacks, platformRoot: root });
+      expect(live).not.toBeNull();
+      expect(existsSync(join(linkDir, "executor.sock"))).toBe(true);
+      live!.stop();
+    } finally { warn.mockRestore(); }
+  });
+});

@@ -22,13 +22,17 @@ export interface ModelRelay {
 }
 
 export interface ModelRelayOptions {
-  /** Console LLM proxy origin (e.g. http://127.0.0.1:41234). */
-  upstream: string;
-  /** Fetches a fresh token from the parent. Called lazily and again after an upstream 401. */
-  fetchToken: () => Promise<string>;
+  /**
+   * Fetches the console LLM proxy's CURRENT origin and a fresh token from the parent (`model.token`). Called lazily,
+   * and again after an upstream 401 or connection failure, so a proxy that moved is followed. The origin must be
+   * loopback http; anything else is refused here too.
+   */
+  fetchToken: () => Promise<{ token: string; url: string }>;
   fetchImpl?: typeof fetch;
 }
 
+/** Same rule the parent applies before sending: http, loopback host, explicit port, no path. */
+export const LOOPBACK_ORIGIN = /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):[1-9][0-9]{0,4}$/u;
 const ROUTE = /^\/p\/[A-Za-z0-9._-]{1,128}\/[A-Za-z0-9._\-/]*$/u;
 const FORWARDED_REQUEST_HEADERS = ["content-type", "accept", "anthropic-version", "anthropic-beta"];
 const FORWARDED_RESPONSE_HEADERS = ["content-type", "retry-after", "x-request-id", "request-id"];
@@ -42,17 +46,17 @@ function sameSecret(supplied: string | null, expected: string): boolean {
 }
 
 export function startModelRelay(options: ModelRelayOptions): ModelRelay {
-  const upstream = new URL(options.upstream);
-  if (upstream.protocol !== "http:" && upstream.protocol !== "https:") throw new Error("executor_llm_proxy_invalid");
-  const base = options.upstream.replace(/\/+$/u, "");
   const doFetch = options.fetchImpl ?? fetch;
   const secret = randomBytes(32).toString("hex");
-  let token: string | null = null;
-  let inflight: Promise<string> | null = null;
+  let current: { token: string; url: string } | null = null;
+  let inflight: Promise<{ token: string; url: string }> | null = null;
 
-  const currentToken = (): Promise<string> => {
-    if (token !== null) return Promise.resolve(token);
-    inflight ??= options.fetchToken().then((value) => { token = value; return value; }).finally(() => { inflight = null; });
+  const currentTarget = (): Promise<{ token: string; url: string }> => {
+    if (current !== null) return Promise.resolve(current);
+    inflight ??= options.fetchToken().then((value) => {
+      if (!LOOPBACK_ORIGIN.test(value.url) || value.token === "") throw new Error("model_token_unavailable");
+      current = { token: value.token, url: value.url }; return current;
+    }).finally(() => { inflight = null; });
     return inflight;
   };
 
@@ -67,19 +71,19 @@ export function startModelRelay(options: ModelRelayOptions): ModelRelay {
       const body = await request.arrayBuffer();
       const headers = new Headers();
       for (const name of FORWARDED_REQUEST_HEADERS) { const value = request.headers.get(name); if (value !== null) headers.set(name, value); }
-      const send = async (bearer: string): Promise<Response> => {
-        headers.set("authorization", `Bearer ${bearer}`);
-        return await doFetch(`${base}${url.pathname}${url.search}`, { method: "POST", headers, body, redirect: "manual", signal: request.signal });
+      const send = async (target: { token: string; url: string }): Promise<Response> => {
+        headers.set("authorization", `Bearer ${target.token}`);
+        return await doFetch(`${target.url}${url.pathname}${url.search}`, { method: "POST", headers, body, redirect: "manual", signal: request.signal });
       };
-      let used: string;
-      try { used = await currentToken(); } catch { return fail(503, "model_token_unavailable"); }
-      let response: Response;
-      try { response = await send(used); } catch { return fail(502, "model_proxy_unreachable"); }
-      if (response.status === 401) {
-        // Only the first caller to see the stale token drops it; later callers reuse the replacement.
-        if (token === used) token = null;
-        try { used = await currentToken(); } catch { return fail(503, "model_token_unavailable"); }
-        void response.body?.cancel();
+      let used: { token: string; url: string };
+      try { used = await currentTarget(); } catch { return fail(503, "model_token_unavailable"); }
+      let response: Response | null = null;
+      try { response = await send(used); } catch { /* proxy may have moved: refresh below */ }
+      if (response === null || response.status === 401) {
+        // Stale token or moved proxy. Only the first caller to see it drops the target; later callers reuse the replacement.
+        if (current === used) current = null;
+        try { used = await currentTarget(); } catch { return fail(503, "model_token_unavailable"); }
+        void response?.body?.cancel();
         try { response = await send(used); } catch { return fail(502, "model_proxy_unreachable"); }
       }
       if (response.status >= 300 && response.status < 400) return fail(502, "model_proxy_redirected");
