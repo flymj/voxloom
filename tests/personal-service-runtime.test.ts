@@ -1,0 +1,263 @@
+// V3: PersonalToolsService + real in-process RuntimeHost + scripted model gateway + fake driver.
+import { afterEach, expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { llmGateway } from "@aerie/agent-core";
+import type { GeneralPersonalToolsRunRef } from "@aerie/agent-core/general-personal-tools";
+import type { PersonalActionDriver } from "../src/accounts/personal-tools/action-driver.ts";
+import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
+import { PersonalHttp } from "../src/accounts/personal-tools/http.ts";
+import type { PersonalTaskView } from "../src/accounts/personal-tools/http-contract.ts";
+import type { PersonalProvider } from "../src/accounts/personal-tools/model.ts";
+import { PersonalToolsService } from "../src/accounts/personal-tools/service.ts";
+import { resolvePaths } from "../src/config/paths.ts";
+import { RuntimeHost } from "../src/runtime/runtime-host.ts";
+import { Registry } from "../src/storage/registry.ts";
+
+const A = "11111111-1111-4111-8111-111111111111", B = "22222222-2222-4222-8222-222222222222";
+const identity = { subjectId: "person", organizationId: "org", displayName: "Alice" };
+const cleanups: Array<() => void | Promise<void>> = [];
+afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
+
+const toolCall = (name: string, args: Record<string, unknown>, id: string): llmGateway.ModelStreamEvent[] => {
+  const json = JSON.stringify(args);
+  return [
+    { kind: "model.request.started", payload: { request_id: id } },
+    { kind: "model.tool.request.started", payload: { index: 0, call_id: id, name } },
+    { kind: "model.tool.arguments.delta", payload: { index: 0, call_id: id, delta: json } },
+    { kind: "model.tool.request.completed", payload: { index: 0, call_id: id, name, arguments: json } },
+    { kind: "model.stop", payload: { reason: "tool_calls" } },
+  ];
+};
+const answer: llmGateway.ModelStreamEvent[] = [
+  { kind: "model.content.delta", payload: { delta: "Done." } }, { kind: "model.stop", payload: { reason: "stop" } },
+];
+const schemaName = (schema: unknown): string => { const s = schema as { function?: { name?: string }; name?: string }; return String(s.function?.name ?? s.name ?? ""); };
+
+async function fixture(options: { call?: { actionId: string; arguments: Record<string, unknown> } | null; connect?: PersonalProvider[]; noRuntimeCancel?: boolean } = {}) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "personal-service-runtime-")));
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const paths = resolvePaths(root);
+  const registry = Registry.open(paths.registryDb); cleanups.push(() => registry.close());
+  const agent = registry.createAgent({ displayName: "Assistant", modelId: "fixture:model", instructions: "Be brief." });
+  mkdirSync(paths.runtimeDataDir, { recursive: true });
+  writeFileSync(join(paths.runtimeDataDir, "runtime-models.json"), JSON.stringify({
+    schema_version: "flyclaw.runtime.models.v1", providers: { fixture: { label: "Fixture" } },
+    catalog: { "fixture:model": { id: "fixture:model", provider: "fixture", label: "Fixture", capabilities: ["text_generation"] } },
+  }));
+  const requests: llmGateway.ModelRequest[] = [];
+  const call = options.call === undefined ? { actionId: "a1.workitem.get", arguments: { id: "WI-1" } } : options.call;
+  const gateway: llmGateway.ModelGateway = {
+    async *astream(request) {
+      requests.push(request);
+      const name = request.tool_schemas.map(schemaName).find((n) => n.startsWith("personal_tools_execute"));
+      if (call && name && !request.messages.some((m) => m.role === "tool")) yield* toolCall(name, call, "call-1");
+      else yield* answer;
+    },
+  };
+  const driverCalls: unknown[] = [];
+  const driver: PersonalActionDriver = {
+    async *execute(input) { driverCalls.push(input.action); yield { kind: "completed", payload: { ok: true } }; },
+  };
+  let host: RuntimeHost | null = null;
+  const service = new PersonalToolsService({
+    platformRoot: root, isUserEnabled: () => true,
+    resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["a1.workitem.get", "dws.todo.self.create"] }),
+    execution: { paths, runtime: async () => options.noRuntimeCancel ? { run: (...a: Parameters<RuntimeHost["run"]>) => host!.run(...a), runStatus: (id: string) => host!.runStatus(id), cancelCodingTask: async () => {} } : host!, driver, loadAgent: (_paths, ref) => registry.getAgent(ref.agentId) },
+  });
+  cleanups.push(() => service.close());
+  const hostOptions = service.hostOptions()!;
+  const hookCalls: Array<{ run: GeneralPersonalToolsRunRef; result: unknown }> = [];
+  const hook: typeof hostOptions.generalPersonalTools = async (run, signal) => {
+    const result = await hostOptions.generalPersonalTools(run, signal); hookCalls.push({ run, result }); return result;
+  };
+  host = await RuntimeHost.start({ paths, sessionStore: registry, modelGateway: gateway, personalExecution: hostOptions.personalExecution, generalPersonalTools: hook });
+  cleanups.push(() => host!.close());
+  // Test-only account activation through a second connection to the same private control database.
+  const side = PersonalControlStore.open(root, { isUserEnabled: () => true }); cleanups.push(() => side.close());
+  const connect = (provider: PersonalProvider, user = A) => {
+    const claim = side.claimProvider(user, provider, "auth");
+    const attempt = randomUUID(); const candidate = side.beginCandidate(claim, attempt);
+    side.activateCandidate(claim, attempt, candidate.generation, identity,
+      (provider === "a1" ? ["a1", "acode"] as const : ["dws"] as const).map((id) => ({ id, ready: true, reason: null })));
+    side.releaseClaim(claim);
+  };
+  for (const provider of options.connect ?? ["a1", "dws"]) connect(provider);
+  const input = (extra: object = {}) => ({ agent: { ownerAccountId: A, agentId: agent.agentId, revision: agent.revision }, input: "Look up WI-1", idempotencyKey: randomUUID(), ...extra });
+  const until = async (id: string, pick: (view: PersonalTaskView) => boolean, user = A): Promise<PersonalTaskView> => {
+    for (let i = 0; i < 400; i += 1) { const view = await service.task(user, id); if (pick(view)) return view; await Bun.sleep(25); }
+    throw new Error("timeout: " + JSON.stringify((await service.task(user, id)).status));
+  };
+  return { root, paths, registry, agent, service, host: host!, hook, hookCalls, requests, driverCalls, connect, input, until };
+}
+
+const WRITE = { actionId: "dws.todo.self.create", arguments: { title: "Review WI-1" } };
+const toolResults = (f: { requests: llmGateway.ModelRequest[] }) =>
+  f.requests.at(-1)!.messages.filter((m) => m.role === "tool").map((m) => String(m.content));
+const SECRET = /admissionRef|proofDigest|credential|vox-inprocess|runtimeAssignment|executionRunId|runtimeRunId/;
+
+test("read action: one run, completes, driver once; replay of the same admission submits nothing", async () => {
+  const f = await fixture();
+  const body = f.input();
+  const created = await f.service.createTask(A, body);
+  expect(["running", "waiting_for_account", "waiting_for_approval"]).toContain(created.status);
+  const done = await f.until(created.request.requestId, (v) => v.status === "completed");
+  expect(f.driverCalls).toHaveLength(1);
+  expect(f.requests.some((r) => r.tool_schemas.map(schemaName).some((n) => n.startsWith("personal_tools_execute")))).toBe(true);
+  expect(done.approvals).toEqual([]);
+  const modelCalls = f.requests.length;
+  const replay = await f.service.createTask(A, body);
+  expect(replay.request.requestId).toBe(created.request.requestId);
+  await Bun.sleep(150);
+  expect(f.requests.length).toBe(modelCalls);
+  expect(f.driverCalls).toHaveLength(1);
+  expect(JSON.stringify(done)).not.toMatch(SECRET);
+}, 60_000);
+
+test("the model request carries the Agent instructions and the host note but no ref or credential", async () => {
+  const f = await fixture();
+  const created = await f.service.createTask(A, f.input());
+  await f.until(created.request.requestId, (v) => v.status === "completed");
+  const text = JSON.stringify(f.requests.map((r) => r.messages));
+  expect(text).toContain("Be brief.");
+  expect(text).toContain("personal_tools");
+  expect(text).not.toMatch(/admissionRef|proofDigest|vox-inprocess/);
+}, 60_000);
+
+test("write action waits for approval; approve runs the driver exactly once; stale and foreign decisions fail", async () => {
+  const f = await fixture({ call: WRITE });
+  const created = await f.service.createTask(A, f.input());
+  const id = created.request.requestId;
+  const waiting = await f.until(id, (v) => v.status === "waiting_for_approval" && v.approvals.length === 1);
+  expect(f.driverCalls).toHaveLength(0);
+  const approval = waiting.approvals[0]!;
+  await expect(f.service.decideApproval(B, id, approval.approvalId, approval.revision, "approve")).rejects.toMatchObject({ code: "NOT_FOUND" });
+  await expect(f.service.decideApproval(A, id, approval.approvalId, approval.revision + 1, "approve")).rejects.toMatchObject({ code: "CONFLICT" });
+  await f.service.decideApproval(A, id, approval.approvalId, approval.revision, "approve");
+  const done = await f.until(id, (v) => v.status === "completed");
+  expect(f.driverCalls).toHaveLength(1);
+  await expect(f.service.decideApproval(A, id, approval.approvalId, approval.revision, "approve")).rejects.toMatchObject({ code: "CONFLICT" });
+  expect(f.driverCalls).toHaveLength(1);
+  expect(JSON.stringify([waiting, done])).not.toMatch(SECRET);
+  await expect(f.service.task(B, id)).rejects.toMatchObject({ code: "NOT_FOUND" });
+}, 60_000);
+
+test("reject denies the tool, the run still ends normally and the driver never runs", async () => {
+  const f = await fixture({ call: WRITE });
+  const created = await f.service.createTask(A, f.input());
+  const id = created.request.requestId;
+  const waiting = await f.until(id, (v) => v.status === "waiting_for_approval" && v.approvals.length === 1);
+  const approval = waiting.approvals[0]!;
+  await f.service.decideApproval(A, id, approval.approvalId, approval.revision, "reject");
+  await f.until(id, (v) => v.status === "completed" || v.status === "failed");
+  expect(f.driverCalls).toHaveLength(0);
+  expect(toolResults(f).join("")).toContain('"status": "denied"'); // Runtime redacts the code; the call is denied
+  await expect(f.service.decideApproval(A, id, approval.approvalId, approval.revision, "approve")).rejects.toBeDefined();
+}, 60_000);
+
+test("cancel while waiting for approval ends the run as cancelled with zero driver calls", async () => {
+  const f = await fixture({ call: WRITE });
+  const created = await f.service.createTask(A, f.input());
+  const id = created.request.requestId;
+  await f.until(id, (v) => v.status === "waiting_for_approval");
+  await expect(f.service.cancelTask(B, id)).rejects.toMatchObject({ code: "NOT_FOUND" });
+  await f.service.cancelTask(A, id);
+  const done = await f.until(id, (v) => v.status === "cancelled");
+  expect(done.request.revokedAt).not.toBeNull();
+  await f.service.cancelTask(A, id);
+  expect(f.driverCalls).toHaveLength(0);
+  await Bun.sleep(100);
+  expect((await f.service.task(A, id)).status).toBe("cancelled");
+}, 60_000);
+
+test("account not connected: waiting_for_account, then connect + resume proceeds; stale resume conflicts", async () => {
+  const f = await fixture({ connect: [] });
+  const created = await f.service.createTask(A, f.input());
+  const id = created.request.requestId;
+  const waiting = await f.until(id, (v) => v.status === "waiting_for_account");
+  await expect(f.service.resumeTask(A, id, waiting.request.revision)).rejects.toMatchObject({ code: "CONFLICT" }); // nothing to bind yet
+  f.connect("a1");
+  await expect(f.service.resumeTask(A, id, waiting.request.revision + 5)).rejects.toMatchObject({ code: "CONFLICT" });
+  await expect(f.service.resumeTask(B, id, waiting.request.revision)).rejects.toMatchObject({ code: "NOT_FOUND" });
+  const current = await f.service.task(A, id);
+  await f.service.resumeTask(A, id, current.request.revision);
+  await f.until(id, (v) => v.status === "completed");
+  expect(f.driverCalls).toHaveLength(1);
+}, 60_000);
+
+test("an unavailable Agent revision fails the task safely without any run", async () => {
+  const f = await fixture();
+  const body = f.input({ agent: { ownerAccountId: A, agentId: f.agent.agentId, revision: f.agent.revision } });
+  f.registry.updateAgent(f.agent.agentId, f.agent.revision, { displayName: "Renamed" });
+  const created = await f.service.createTask(A, body);
+  expect(created.status).toBe("failed");
+  await Bun.sleep(100);
+  expect(f.requests).toHaveLength(0);
+}, 60_000);
+
+test("ordinary RuntimeHost.run is unchanged: no personal tools, no hook effects", async () => {
+  const f = await fixture();
+  const result = await f.host.run({
+    correlationId: "ordinary-1", sessionScopeId: "ordinary-1", workspaceId: "ordinary-1", instructionRevision: f.agent.revision,
+    agentId: f.agent.agentId, requestedCapabilities: ["read"], instructions: ["Be brief."], modelId: "fixture:model", message: "hello",
+  });
+  expect(result.status).toBe("completed");
+  expect(f.requests.some((r) => r.tool_schemas.map(schemaName).some((n) => n.startsWith("personal_tools")))).toBe(false);
+  expect(f.driverCalls).toHaveLength(0);
+}, 60_000);
+
+test("HTTP routes drive approve, reject-after-decision conflict, resume and cancel with no secrets in bodies", async () => {
+  const f = await fixture({ call: WRITE });
+  const origin = "https://console.example";
+  const http = new PersonalHttp({ origin, auth: { user: () => ({ userId: A }) }, service: f.service });
+  const call = async (path: string, method = "GET", body?: unknown): Promise<Response> => (await http.handle(new Request(origin + "/api/auth/v1/" + path, {
+    method, headers: { "content-type": "application/json", origin, "x-voxloom-account-id": A },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  })))!;
+  const created = await call("personal-tasks", "POST", f.input());
+  expect(created.status).toBe(201);
+  const task = await created.json() as PersonalTaskView;
+  const id = task.request.requestId;
+  const waiting = await f.until(id, (v) => v.status === "waiting_for_approval" && v.approvals.length === 1);
+  const approval = waiting.approvals[0]!;
+  const stale = await call(`personal-tasks/${id}/approvals/${approval.approvalId}`, "POST", { expectedRevision: approval.revision + 1, decision: "approve" });
+  expect(stale.status).toBe(409);
+  const ok = await call(`personal-tasks/${id}/approvals/${approval.approvalId}`, "POST", { expectedRevision: approval.revision, decision: "approve" });
+  expect(ok.status).toBe(200);
+  const text = await ok.text();
+  expect(text).not.toMatch(SECRET);
+  await f.until(id, (v) => v.status === "completed");
+  expect(f.driverCalls).toHaveLength(1);
+  const resume = await call(`personal-tasks/${id}/resume`, "POST", { expectedRevision: 1 });
+  expect(resume.status).toBe(409);
+  expect((await call(`personal-tasks/${id}/cancel`, "POST", {})).status).toBe(204);
+  const detail = await (await call(`personal-tasks/${id}`)).text();
+  expect(detail).not.toMatch(SECRET);
+}, 60_000);
+
+test("re-execution of the same run gets the same binding back instead of re-binding", async () => {
+  const f = await fixture();
+  const created = await f.service.createTask(A, f.input());
+  await f.until(created.request.requestId, (v) => v.status === "completed");
+  expect(f.hookCalls).toHaveLength(1);
+  const { run, result } = f.hookCalls[0]!;
+  expect(result).not.toBeNull();
+  // Tracker is final now, so a different (unknown) run stays ordinary, while the same run is served from the cache.
+  expect(await f.hook({ ...run, clientRequestId: "voxloom:unknown" }, new AbortController().signal)).toBeNull();
+  expect(await f.hook(run, new AbortController().signal)).toBe(result as never);
+}, 60_000);
+
+test("cancel releases a held authorization even when the Runtime cancel does nothing", async () => {
+  const f = await fixture({ call: WRITE, noRuntimeCancel: true });
+  const created = await f.service.createTask(A, f.input());
+  const id = created.request.requestId;
+  await f.until(id, (v) => v.status === "waiting_for_approval");
+  await f.service.cancelTask(A, id);
+  // The hold is denied by the parent (rejectAll), so the model gets a denied tool result and the run ends.
+  for (let i = 0; i < 80 && !f.requests.some((r) => r.messages.some((m) => m.role === "tool")); i += 1) await Bun.sleep(25);
+  expect(f.requests.some((r) => r.messages.some((m) => m.role === "tool"))).toBe(true);
+  expect(toolResults(f).join("")).toContain('"status": "denied"');
+  expect(f.driverCalls).toHaveLength(0);
+}, 60_000);

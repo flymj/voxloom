@@ -1,0 +1,77 @@
+import { afterEach, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { buildPersonalAgentRun, PERSONAL_TASK_HOST_NOTE } from "../src/accounts/personal-tools/agent-run.ts";
+import { resolvePaths } from "../src/config/paths.ts";
+import { Registry } from "../src/storage/registry.ts";
+
+const OWNER = "11111111-1111-4111-8111-111111111111";
+const cleanups: Array<() => void> = [];
+afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); });
+function fixture() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "personal-agent-run-")));
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const paths = resolvePaths(root);
+  mkdirSync(join(root, "users", OWNER), { recursive: true });
+  const tenant = Registry.open(join(root, "users", OWNER, "registry.sqlite"));
+  const agent = tenant.createAgent({ displayName: "Mine", modelId: "fixture:model", instructions: "Owner instructions." });
+  tenant.close();
+  const build = (revision = agent.revision, requestId = "req-1") => buildPersonalAgentRun({
+    paths, requestId, correlationId: "corr-1", agent: { ownerAccountId: OWNER, agentId: agent.agentId, revision }, message: "hello" });
+  return { root, paths, agent, build };
+}
+
+test("builds a read-only, grant-free general run from the owner's pinned definition with a private workspace", () => {
+  const f = fixture();
+  const { input, maxWallSeconds } = f.build();
+  expect(input).toMatchObject({
+    correlationId: "corr-1", sessionScopeId: "personal:req-1", agentId: f.agent.agentId, instructionRevision: f.agent.revision,
+    requestedCapabilities: ["read"], modelId: "fixture:model", message: "hello", intentMode: "fast",
+    instructions: ["Owner instructions.", PERSONAL_TASK_HOST_NOTE], limits: { max_wall_seconds: maxWallSeconds },
+  });
+  expect("hostGrant" in input).toBe(false);
+  expect("knowledgeInstallationId" in input).toBe(false);
+  expect(input.sessionScopeId).not.toMatch(/:foreground/);
+  expect(PERSONAL_TASK_HOST_NOTE).not.toMatch(/ref|credential|digest|token/i);
+  expect(statSync(input.workspaceRoot!).mode & 0o777).toBe(0o700);
+  expect(input.workspaceRoot!.startsWith(f.paths.resourceWorkspacesDir)).toBe(true);
+});
+
+test("a changed, missing, disabled or unsafe definition fails with a fixed code and creates no workspace", () => {
+  const f = fixture();
+  expect(() => f.build(f.agent.revision + 1, "req-2")).toThrow("personal_agent_unavailable");
+  const tenant = Registry.open(join(f.root, "users", OWNER, "registry.sqlite"));
+  tenant.updateAgent(f.agent.agentId, f.agent.revision, { displayName: "Renamed" });
+  tenant.close();
+  expect(() => f.build(f.agent.revision, "req-3")).toThrow("personal_agent_unavailable");
+  expect(() => buildPersonalAgentRun({ paths: f.paths, requestId: "req-4", correlationId: "c", message: "m",
+    agent: { ownerAccountId: "22222222-2222-4222-8222-222222222222", agentId: f.agent.agentId, revision: 1 } })).toThrow("personal_agent_unavailable");
+  expect(() => statSync(join(f.paths.resourceWorkspacesDir, "personal", "req-2"))).toThrow();
+  const other = "33333333-3333-4333-8333-333333333333";
+  symlinkSync(join(f.root, "users", OWNER), join(f.root, "users", other));
+  expect(() => buildPersonalAgentRun({ paths: f.paths, requestId: "req-5", correlationId: "c", message: "m",
+    agent: { ownerAccountId: other, agentId: f.agent.agentId, revision: f.agent.revision } })).toThrow("personal_agent_unavailable");
+});
+
+test("registry is read without writing: current schema loads, old schema or missing file gives no definition and no file change", () => {
+  const f = fixture();
+  const file = join(f.root, "users", OWNER, "registry.sqlite");
+  const handle = Registry.openReadOnly(file);
+  expect(handle).not.toBeNull();
+  handle!.close();
+  expect(f.build().input.agentId).toBe(f.agent.agentId);
+  const db = new Database(file); db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); db.exec("PRAGMA journal_mode=DELETE");
+  db.query("UPDATE schema_meta SET version=version-1 WHERE singleton=1").run(); db.close();
+  const snapshot = () => ({ bytes: readFileSync(file), names: readdirSync(join(f.root, "users", OWNER)).sort(), mtime: statSync(file).mtimeMs });
+  const before = snapshot();
+  expect(Registry.openReadOnly(file)).toBeNull();
+  expect(() => f.build(f.agent.revision, "req-old")).toThrow("personal_agent_unavailable");
+  const after = snapshot();
+  expect(after.bytes.equals(before.bytes)).toBe(true);
+  expect(after.names).toEqual(before.names);
+  expect(after.mtime).toBe(before.mtime);
+  expect(Registry.openReadOnly(join(f.root, "users", OWNER, "missing.sqlite"))).toBeNull();
+  expect(readdirSync(join(f.root, "users", OWNER)).sort()).toEqual(before.names);
+});
