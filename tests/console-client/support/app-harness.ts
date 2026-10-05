@@ -123,6 +123,12 @@ export async function harness(options: { agents?: ReturnType<typeof fakeAgent>[]
   const byId = (id: string): NodeStub => { const node = document.getElementById(id); expect(node, `missing #${id}`).toBeTruthy(); return node; };
   const button = (text: string): NodeStub => { const node = document.body.querySelectorAll("button").find((node: NodeStub) => { if (node.ancestors().some(parent => parent.hidden)) return false; if (node.textContent === text) return true; const badge = node.children.find(child => child.className === "nav-count"); return !!badge && node.textContent === text + badge.textContent; }); expect(node, `missing button ${text}`).toBeTruthy(); return node; };
   const input = (id: string, value: string, event = "input") => { const node = byId(id); node.value = value; node.dispatch(event); return node; };
-  const login = async () => { input("auth-username", "fake-user"); input("auth-password", "fake-password-only"); byId("auth-form").dispatch("submit"); await tick(); };
+  // A participant who logs in now lands on Home. Most suites exercise the Agent
+  // configuration area, so by default login() steps onto it by replacing the
+  // landing entry (no extra history entry). Pass "home" to keep the real landing.
+  const login = async (landing: "agents" | "home" = "agents") => {
+    input("auth-username", "fake-user"); input("auth-password", "fake-password-only"); byId("auth-form").dispatch("submit"); await tick();
+    if (landing === "agents" && location.hash === "#home") { history.replaceState(history.state, "", "#agents"); window.dispatch("popstate"); await tick(); }
+  };
   return { root, document, window, location, history, calls, store, byId, button, input, login };
 }
