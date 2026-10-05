@@ -1,12 +1,12 @@
 import { identity, integer, nullableInteger, oneOf, providers, record, text, uuid, type Identity, type Provider } from "../personal-account/metadata.ts";
-export const taskStates = ["waiting_for_account", "waiting_for_approval", "queued", "running", "completed", "failed", "cancelled", "unknown", "unavailable"] as const;
+export const taskStates = ["waiting_for_account", "waiting_for_approval", "waiting_for_input", "queued", "running", "completed", "failed", "cancelled", "unknown", "unavailable"] as const;
 const actionIds = ["a1.workitem.get", "a1.ci.run.get", "acode.project.get", "dws.doc.search", "dws.doc.fetch", "dws.todo.self.create"] as const;
 export interface TaskView {
   id: string; owner: string; input: string; source: "web" | "dingtalk" | "routine";
   agent: { ownerAccountId: string; agentId: string; revision: number };
   state: typeof taskStates[number]; createdAt: number; revision: number; revokedAt: number | null;
   pins: { provider: Provider; generation: number | null; identity: Identity | null }[];
-  approvals: { approvalId: string; actionId: string; provider: Provider; target: string; effect: string; state: "pending" | "approved" | "consumed"; expiresAt: number }[];
+  approvals: { approvalId: string; actionId: string; provider: Provider; target: string; effect: string; state: "pending" | "approved" | "consumed" | "rejected"; expiresAt: number }[];
 }
 function list(value: unknown, maximum: number): unknown[] { if (!Array.isArray(value) || value.length > maximum) throw new Error("Invalid task"); return value; }
 function digest(value: unknown): void { if (!/^[0-9a-f]{64}$/.test(text(value, 64))) throw new Error("Invalid task"); }
@@ -25,7 +25,7 @@ export function taskView(value: unknown, owner: string, expectedId?: string): Ta
   const approvals = list(dto.approvals, 100).map(item => {
     const row = record(item); uuid(row.operationId); if (uuid(row.requestId) !== id) throw new Error("Invalid task"); digest(row.digest);
     integer(row.bindingGeneration, 1); oneOf(row.approvalClass, ["admission", "caller_exact"]); integer(row.operationRevision, 1); integer(row.revision, 1); integer(row.createdAt);
-    return { approvalId: uuid(row.approvalId), actionId: oneOf(row.actionId, actionIds), provider: oneOf(row.provider, providers), target: text(row.targetSummary, 1024), effect: text(row.effectSummary, 1024), state: oneOf(row.state, ["pending", "approved", "consumed"] as const), expiresAt: integer(row.expiresAt) };
+    return { approvalId: uuid(row.approvalId), actionId: oneOf(row.actionId, actionIds), provider: oneOf(row.provider, providers), target: text(row.targetSummary, 1024), effect: text(row.effectSummary, 1024), state: oneOf(row.state, ["pending", "approved", "consumed", "rejected"] as const), expiresAt: integer(row.expiresAt) };
   }); unique(approvals.map(row => row.approvalId));
   const input = dto.input;
   if (typeof input !== "string" || !input.trim() || input.length > 65536 || !input.isWellFormed() || new TextEncoder().encode(input).length > 65536 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(input)) throw new Error("Invalid task");

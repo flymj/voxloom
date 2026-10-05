@@ -160,7 +160,7 @@ export interface PersonalApprovalView extends Omit<PersonalOperationView, "revis
   operationRevision: number;
   /** Approval CAS revision, independent of unrelated task/provider pin revisions. */
   revision: number;
-  state: "pending" | "approved" | "consumed";
+  state: "pending" | "approved" | "consumed" | "rejected";
   createdAt: number;
   expiresAt: number;
 }

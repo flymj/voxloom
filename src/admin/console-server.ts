@@ -45,6 +45,7 @@ import { PersonalHttp } from "../accounts/personal-tools/http.ts";
 import { PersonalToolsService } from "../accounts/personal-tools/service.ts";
 import { PersonalControlError } from "../accounts/personal-tools/control-validation.ts";
 import type { PersonalTaskPolicy } from "../accounts/personal-tools/model.ts";
+import { defaultPersonalTaskPolicy } from "../accounts/personal-tools/runtime-catalog.ts";
 import { TenantAgentDirectory } from "../chat/directory.ts";
 import type { AgentRef } from "../chat/model.ts";
 import { applyTenantProvisions } from "../accounts/provision-applier.ts";
@@ -540,7 +541,7 @@ export async function startAdminConsole(options: {
             if (current.revision !== selected.revision) throw new PersonalControlError("CONFLICT");
           };
           assertCurrent();
-          const policy = options.personalTaskPolicy?.(userId, ref) ?? null;
+          const policy = (options.personalTaskPolicy ?? defaultPersonalTaskPolicy)(userId, ref);
           // The synchronous trusted policy callback may itself change access/publication metadata.
           assertCurrent();
           return policy;

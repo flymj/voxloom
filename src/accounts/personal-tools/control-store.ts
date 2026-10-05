@@ -1168,13 +1168,13 @@ export class PersonalControlStore {
       return approvalView(this.#approval(row, approvalId));
     });
   }
-  /** Owner-private retained review metadata; no current execution or approval authority implied. */
+  /** Owner-private retained review metadata (including durable rejections); no current execution or approval authority implied. */
   listApprovals(userId: string, requestId: string, limit: number): PersonalApprovalView[] {
     return this.#decision(userId, undefined, () => {
       const row = this.#request(userId, requestId);
       integer(limit, 1); if (limit > 100) fail("INVALID_INPUT");
       return this.#db.query<ApprovalRow, [string, number]>(
-        "SELECT * FROM personal_approvals WHERE request_id=? AND state<>'rejected' ORDER BY created_at DESC,approval_id ASC LIMIT ?",
+        "SELECT * FROM personal_approvals WHERE request_id=? ORDER BY created_at DESC,approval_id ASC LIMIT ?",
       ).all(row.request_id, limit).map(approvalView);
     });
   }

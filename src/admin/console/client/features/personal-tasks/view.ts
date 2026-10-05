@@ -1,7 +1,7 @@
 import { button, el, note } from "../../ui/dom.ts";
 import { dateText } from "../personal-account/metadata.ts";
 import type { TaskView } from "./model.ts";
-const states: Record<TaskView["state"], string> = { waiting_for_account: "等待工作账号", waiting_for_approval: "等待操作确认", queued: "已排队", running: "执行中", completed: "执行已完成", failed: "执行失败", cancelled: "执行已取消", unknown: "执行状态未确认", unavailable: "请求已保留，执行尚不可用" };
+const states: Record<TaskView["state"], string> = { waiting_for_account: "等待工作账号", waiting_for_approval: "等待操作确认", waiting_for_input: "等待你的回复", queued: "已排队", running: "执行中", completed: "执行已完成", failed: "执行失败", cancelled: "执行已取消", unknown: "执行状态未确认", unavailable: "请求已保留，执行尚不可用" };
 const sources = { web: "网页", dingtalk: "钉钉", routine: "定时任务" };
 export function taskRows(tasks: TaskView[], open: (id: string) => void): HTMLElement {
   const panel = el("section", "panel personal-panel"), heading = el("div", "panel-title"); heading.append(el("h2", "", "本人请求"), el("span", "mono", String(tasks.length))); panel.append(heading);

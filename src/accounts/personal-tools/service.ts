@@ -41,6 +41,13 @@ interface Tracked {
   claim: PersonalRuntimeClaim; connection: object; maxWallSeconds: number;
   runtimeRunId: string | null; ref: string | null; hook: GeneralPersonalToolsRequest | null;
   final: Final | null;
+  /** The first run input; a reply re-submits it with the answer as the message. */
+  input: GenericRunInput | null;
+  /** Deadline served to the hook for the current execution; refreshed from the reply time on every resume. */
+  deadlineAt: number;
+  /** The Runtime run is parked on a question (`waiting_user`) and awaits the owner's reply. Nothing is retired. */
+  waitingForInput: boolean;
+  replies: number;
 }
 
 export interface PersonalToolsServiceOptions {
@@ -136,6 +143,7 @@ export class PersonalToolsService implements PersonalHttpService {
     const tracked: Tracked = {
       userId, requestId: request.requestId, clientRequestId: `voxloom:${correlationId}`, claim, connection: {},
       maxWallSeconds: 300, runtimeRunId: null, ref: null, hook: null, final: null,
+      input: null, deadlineAt: 0, waitingForInput: false, replies: 0,
     };
     this.#tracked.set(tracked.requestId, tracked);
     this.#byClient.set(tracked.clientRequestId, tracked);
@@ -143,7 +151,7 @@ export class PersonalToolsService implements PersonalHttpService {
     try {
       const built = buildPersonalAgentRun({ paths: execution.paths, requestId: request.requestId, correlationId,
         agent: request.agent, message, ...(execution.loadAgent ? { load: execution.loadAgent } : {}) });
-      input = built.input; tracked.maxWallSeconds = built.maxWallSeconds;
+      input = built.input; tracked.maxWallSeconds = built.maxWallSeconds; tracked.input = input;
     } catch {
       tracked.final = "failed";
       try { this.#store.cancelReservedRuntime(claim); } catch { /* slot stays held; the request is already failed */ }
@@ -152,26 +160,48 @@ export class PersonalToolsService implements PersonalHttpService {
     void this.#execute(tracked, input);
   }
 
+  /**
+   * Awaits one Runtime execution (the first run, or a reply that resumes the same run). It either parks the
+   * task on a question or ends it; there is no third outcome.
+   */
   async #execute(tracked: Tracked, input: GenericRunInput): Promise<void> {
     let final: Final = "failed";
+    let parked = false;
     try {
       const runtime = await this.#execution!.runtime();
       if (this.#revoked(tracked)) { final = "cancelled"; return; }
       const result = await runtime.run(input, { onStarted: async ({ runtimeRunId }) => {
-        tracked.runtimeRunId = runtimeRunId;
+        tracked.runtimeRunId ??= runtimeRunId; // A resumed run must keep its id; a different one is refused by the hook.
         if (this.#revoked(tracked)) await this.#cancelRun(runtime, tracked);
       } });
       tracked.runtimeRunId ??= result.runtimeRunId;
+      // A suspension is reported before the Run row's status projection, so the wait kind comes from the result.
       let status: string;
-      try { status = await runtime.runStatus(result.runtimeRunId); } catch { status = result.status; }
+      try { status = result.waitingForInput === true ? result.waitingStatus ?? "waiting" : await runtime.runStatus(result.runtimeRunId); } catch { status = result.status; }
+      if (status === "waiting_user" && !this.#revoked(tracked)) {
+        // The only wait with a reply path here: the owner answers through replyTask. The task stays live.
+        tracked.waitingForInput = true; parked = true; return;
+      }
+      if (result.waitingForInput === true || status.startsWith("waiting_")) {
+        // waiting_approval / waiting_plan_approval / waiting_workspace(_binding) are Runtime-side waits that this
+        // flow has no way to answer (personal confirmations go through the parent port, and tasks have no workspace
+        // to bind). Leaving the run parked would hang the task forever, so end it explicitly as failed.
+        await this.#cancelRun(runtime, tracked);
+        final = "failed";
+        return;
+      }
       final = status === "completed" ? "completed" : status === "cancelled" ? "cancelled" : "failed";
     } catch { final = "failed"; }
-    finally {
-      if (final !== "completed" && this.#revoked(tracked)) final = "cancelled";
-      tracked.final = final; // From here nothing is decidable or resumable.
-      if (tracked.ref !== null) { this.#runs!.end(tracked.ref); tracked.ref = null; }
-      this.#retire(tracked, final);
-    }
+    finally { if (!parked) this.#finish(tracked, final); }
+  }
+
+  /** Terminal: nothing is decidable, resumable or answerable from here. */
+  #finish(tracked: Tracked, final: Final): void {
+    if (final !== "completed" && this.#revoked(tracked)) final = "cancelled";
+    tracked.final = final;
+    tracked.waitingForInput = false;
+    if (tracked.ref !== null) { this.#runs!.end(tracked.ref); tracked.ref = null; }
+    this.#retire(tracked, final);
   }
 
   /** Run ended: drop open approvals, fence and close the runtime slot, prune the in-memory maps, keep the final status. */
@@ -210,11 +240,13 @@ export class PersonalToolsService implements PersonalHttpService {
     if (tracked.hook !== null) {
       // Re-execution of the same run: same binding, no re-bind. A different run id is never served the cached binding.
       if (run.runId !== tracked.runtimeRunId) throw new Error("personal_tools_unavailable");
-      return tracked.hook;
+      // The deadline is per execution: a resumed run gets a fresh one from the reply time (replyTask).
+      return { ...tracked.hook, deadlineAt: tracked.deadlineAt };
     }
     if (tracked.final !== null || this.#revoked(tracked)) throw new Error("personal_tools_unavailable");
     const store = this.#store;
     const request = store.readRequest(tracked.userId, tracked.requestId);
+    tracked.deadlineAt = Date.now() + tracked.maxWallSeconds * 1000;
     store.startReservedRuntime(tracked.claim, () => `vox-inprocess-${randomUUID().replaceAll("-", "")}`);
     store.bindReservedRuntime(tracked.claim, tracked.connection, { runtimeRunId: run.runId, executionRunId: run.taskId });
     const { assignment } = store.assertRuntimeConnection(tracked.claim, tracked.connection);
@@ -223,7 +255,7 @@ export class PersonalToolsService implements PersonalHttpService {
     const inspection = this.#inspection!;
     tracked.hook = { binding: { admissionRef }, inspection,
       policy: preparePersonalActionPolicy({ policy: generalPolicyInput(request.policy), inspection }),
-      deadlineAt: Date.now() + tracked.maxWallSeconds * 1000 };
+      deadlineAt: tracked.deadlineAt };
     return tracked.hook;
   }
 
@@ -240,6 +272,7 @@ export class PersonalToolsService implements PersonalHttpService {
     }
     if (tracked.final !== null) return tracked.final;
     if (revoked) return "cancelled";
+    if (tracked.waitingForInput) return "waiting_for_input";
     const waiting = this.#waiters!.pending(request.requestId);
     if (waiting !== null) return waiting;
     return approvals.some((a) => a.state === "pending") ? "waiting_for_approval" : "running";
@@ -297,6 +330,26 @@ export class PersonalToolsService implements PersonalHttpService {
     });
   }
 
+  /** Owner answer to the question the run is parked on. Resumes the SAME Runtime run in the same session scope. */
+  async replyTask(userId: string, taskId: string, expectedRevision: number, message: string): Promise<PersonalTaskView> {
+    return guarded(() => {
+      const request = this.#store.readRequest(userId, taskId);
+      if (this.#execution === null) return fail("UNAVAILABLE");
+      const tracked = this.#tracked.get(taskId);
+      if (request.revokedAt !== null || !tracked || tracked.final !== null || !tracked.waitingForInput
+        || tracked.input === null || request.revision !== expectedRevision) fail("CONFLICT");
+      const answer = message.trim();
+      // The Runtime accepts at most 4000 characters for a question answer; refuse here so a long reply cannot fail the live task.
+      if (answer === "" || Array.from(answer).length > 4_000) fail("INVALID_INPUT");
+      tracked.replies += 1;
+      tracked.waitingForInput = false; // Synchronously: a second reply sees a running task and conflicts.
+      tracked.deadlineAt = Date.now() + tracked.maxWallSeconds * 1000;
+      const base = tracked.input;
+      void this.#execute(tracked, { ...base, correlationId: `${base.correlationId}:reply:${tracked.replies}`, message: answer, allowQuestionReply: true });
+      return this.#view(userId, taskId);
+    });
+  }
+
   async decideApproval(userId: string, taskId: string, approvalId: string, expectedRevision: number, decision: "approve" | "reject"): Promise<PersonalTaskView> {
     return guarded(() => {
       this.#store.readRequest(userId, taskId);
@@ -316,6 +369,8 @@ export class PersonalToolsService implements PersonalHttpService {
     const tracked = this.#tracked.get(taskId);
     if (tracked && tracked.final === null && tracked.runtimeRunId !== null && this.#execution !== null) {
       await this.#cancelRun(await this.#execution.runtime(), tracked);
+      // A parked run has no awaiting #execute to end the task: finish it here.
+      if (tracked.waitingForInput && tracked.final === null) this.#finish(tracked, "cancelled");
     }
   }
 }
