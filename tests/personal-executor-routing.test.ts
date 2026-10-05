@@ -40,14 +40,14 @@ afterEach(async () => {
 });
 const tmp = (prefix: string) => { const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix))); cleanups.push(() => rmSync(dir, { recursive: true, force: true })); return dir; };
 
-type Step = { tool: "personal" | "ask"; args: Record<string, unknown> };
+type Step = { tool: "personal" | "ask"; args: Record<string, unknown> } | { tool: "named"; match: RegExp; args: (seen: string[]) => Record<string, unknown> };
 const SEARCH: Step = { tool: "personal", args: { actionId: "dws.doc.search", arguments: { query: "roadmap" } } };
 const ASK: Step = { tool: "ask", args: { prompt: "Which project?" } };
 const create = (marker: string): Step => ({ tool: "personal", args: { actionId: "dws.todo.self.create", arguments: { title: `Review ${marker}` } } });
 
 /** Fake upstream model provider (the real LLM proxy forwards to it with the admin-only key). */
 function fakeUpstream(scripts: Record<string, Step[]>) {
-  const log = { auth: [] as string[], requests: 0 };
+  const log = { auth: [] as string[], requests: 0, toolNames: new Set<string>(), toolResults: [] as string[] };
   const server = Bun.serve({
     hostname: "127.0.0.1", port: 0,
     async fetch(request) {
@@ -60,10 +60,13 @@ function fakeUpstream(scripts: Record<string, Step[]>) {
       const marker = Object.keys(scripts).find((m) => text.includes(m));
       const step = marker === undefined ? undefined : scripts[marker]![body.messages.filter((m) => m.role === "tool").length];
       const names = (body.tools ?? []).map((t) => String(t.function?.name ?? ""));
-      const name = step === undefined ? undefined : step.tool === "personal" ? names.find((n) => n.startsWith("personal_tools_execute")) : "ask_user_question";
+      for (const n of names) log.toolNames.add(n);
+      log.toolResults = (body.messages as Array<{ role: string; content?: unknown }>).filter((m) => m.role === "tool").map((m) => JSON.stringify(m.content));
+      const name = step === undefined ? undefined : step.tool === "named" ? names.find((n) => step.match.test(n)) : step.tool === "personal" ? names.find((n) => n.startsWith("personal_tools_execute")) : "ask_user_question";
+      if (step !== undefined && step.tool === "named" && name === undefined) log.toolNames.add("NO_MATCH:" + step.match.source);
       const chunk = (delta: Record<string, unknown>, finish: string | null) => ({ id: "c1", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index: 0, delta, finish_reason: finish }] });
       const chunks = step !== undefined && name !== undefined
-        ? [chunk({ role: "assistant", tool_calls: [{ index: 0, id: `call-${log.requests}`, type: "function", function: { name, arguments: JSON.stringify(step.args) } }] }, null), chunk({}, "tool_calls")]
+        ? [chunk({ role: "assistant", tool_calls: [{ index: 0, id: `call-${log.requests}`, type: "function", function: { name, arguments: JSON.stringify(step.tool === "named" ? step.args([...log.toolNames]) : step.args) } }] }, null), chunk({}, "tool_calls")]
         : [chunk({ role: "assistant", content: "Done." }, null), chunk({}, "stop")];
       if (body.stream === false) {
         const m = chunks[0]!.choices[0]!.delta as Record<string, unknown>;
@@ -184,7 +187,7 @@ describe("personal tasks over the executor link (real executor child)", () => {
     const sent = f.calls.dispatch[0]!;
     expect("workspaceRoot" in sent || "workspaceId" in sent).toBe(false);
     expect(JSON.stringify(sent)).not.toContain(f.root);
-    expect(sent.requestedCapabilities).toEqual(["read"]); // E7 lifts this
+    expect(sent.requestedCapabilities).toEqual(["read", "write"]); // E7: executor-verified dispatch; the executor owns the root
     expect(existsSync(join(f.paths.resourceWorkspacesDir, "personal"))).toBe(false);
     // The model call reached the upstream through the proxy with the admin-only key; the executor never held it.
     expect(f.upstream.log.requests).toBeGreaterThanOrEqual(2);
@@ -195,6 +198,58 @@ describe("personal tasks over the executor link (real executor child)", () => {
       expect(bytes.includes(SECRET)).toBe(false);
     }
     expect(JSON.stringify(done)).not.toMatch(/admissionRef|proofDigest|runRef|vox-executor/);
+    noInProcessRuntime();
+  }, 180_000);
+
+
+  const named = (match: RegExp, args: Record<string, unknown>): Step => ({ tool: "named", match, args: () => args });
+  const WRITE = (path: string, content: string) => named(/^write_file$/, { path, content });
+  const BASH = (command: string) => named(/^bash$/, { command, purpose: "check workspace" });
+  const READ = (path: string) => named(/^read_file$/, { path });
+
+  test("E7: ordinary write + command around a personal read in one run; one personal execute; the file lives under the executor root", async () => {
+    const f = await fixture({ scripts: { "MARK-7": [WRITE("notes.txt", "hello-e7\n"), BASH("cat notes.txt && pwd"), SEARCH, READ("notes.txt")] } });
+    const created = await f.service.createTask(A, f.input("MARK-7"));
+    const id = created.request.requestId;
+    const done = await f.until(id, (v) => ["completed", "failed", "cancelled"].includes(v.status));
+    expect(done.status).toBe("completed");
+    expect(f.calls.dispatch).toHaveLength(1);
+    expect(f.calls.dispatch[0]!.requestedCapabilities).toEqual(["read", "write"]);
+    expect(f.driverCalls).toHaveLength(1); // exactly one personal execute
+    expect(f.driverCalls[0]!.action).toMatchObject({ actionId: "dws.doc.search" });
+    const written = [...files(join(f.executorRoot, "workspaces", "personal"))].filter((p) => p.endsWith("/notes.txt"));
+    expect(written).toHaveLength(1);
+    expect(readFileSync(written[0]!, "utf8")).toBe("hello-e7\n");
+    // Nothing was written into the admin root's workspaces, and no Runtime started in the admin process.
+    expect(existsSync(join(f.paths.resourceWorkspacesDir, "personal"))).toBe(false);
+    // The command and the read-back both saw the content; the command ran inside the executor workspace.
+    const results = f.upstream.log.toolResults.join("\n");
+    expect(results).toContain("hello-e7");
+    expect(results).toContain(join(f.executorRoot, "workspaces", "personal"));
+    noInProcessRuntime();
+  }, 180_000);
+
+  test("E7 (NOT an OS-boundary proof; E6 covers that - same uid here): the run's command sees the executor workspace as its cwd, not the admin tree", async () => {
+    const f = await fixture({ scripts: { "MARK-8": [BASH("pwd; echo CWD_IS=$PWD; ls -la .")] } });
+    const created = await f.service.createTask(A, f.input("MARK-8"));
+    const done = await f.until(created.request.requestId, (v) => ["completed", "failed", "cancelled"].includes(v.status));
+    expect(done.status).toBe("completed");
+    const results = f.upstream.log.toolResults.join("\n");
+    const cwd = /CWD_IS=(\/[^\s"\\]+)/.exec(results)?.[1];
+    expect(cwd).toBeDefined();
+    expect(cwd!.startsWith(join(f.executorRoot, "workspaces", "personal") + "/")).toBe(true);
+    expect(cwd!.startsWith(f.root)).toBe(false);
+    expect(join(f.root, "control", "personal-tools.sqlite").startsWith(cwd!)).toBe(false);
+    noInProcessRuntime();
+  }, 180_000);
+
+  test("E7: gate closed means no dispatch at all, so no write capability is ever requested", async () => {
+    const f = await fixture({ scripts: { "MARK-9": [WRITE("x.txt", "no")] }, boundary: () => false });
+    const created = await f.service.createTask(A, f.input("MARK-9"));
+    expect(created.status).toBe("unavailable");
+    await Bun.sleep(300);
+    expect(f.calls.dispatch).toHaveLength(0);
+    expect([...files(f.executorRoot)].some((p) => p.endsWith("/x.txt"))).toBe(false);
     noInProcessRuntime();
   }, 180_000);
 

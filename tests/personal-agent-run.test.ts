@@ -75,3 +75,14 @@ test("registry is read without writing: current schema loads, old schema or miss
   expect(Registry.openReadOnly(join(f.root, "users", OWNER, "missing.sqlite"))).toBeNull();
   expect(readdirSync(join(f.root, "users", OWNER)).sort()).toEqual(before.names);
 });
+
+test("capabilities: read by default (in-process test mode); read+write only for an executor-verified dispatch", () => {
+  const f = fixture();
+  const agent = { ownerAccountId: OWNER, agentId: f.agent.agentId, revision: f.agent.revision };
+  const base = { paths: f.paths, correlationId: "c", message: "m", agent, adminWorkspace: false };
+  expect(buildPersonalAgentRun({ ...base, requestId: "cap-1" }).input.requestedCapabilities).toEqual(["read"]);
+  expect(buildPersonalAgentRun({ ...base, requestId: "cap-2", executorVerified: false }).input.requestedCapabilities).toEqual(["read"]);
+  const verified = buildPersonalAgentRun({ ...base, requestId: "cap-3", executorVerified: true }).input;
+  expect(verified.requestedCapabilities).toEqual(["read", "write"]);
+  expect("hostGrant" in verified || "repositoryRoot" in verified || "repositories" in verified).toBe(false);
+});
