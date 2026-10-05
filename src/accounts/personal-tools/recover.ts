@@ -15,10 +15,12 @@ import { probeProcessGroup, readBootId, readBootTimeMs, readProcessIdentity, typ
  */
 export type PersonalRecoverCode =
   | "recovered" | "would_recover" | "nothing_to_recover" | "invalid_input" | "not_admin" | "console_running"
-  | "evidence_mismatch" | "process_not_verified_gone" | "unsupported_claim" | "boot_time_unavailable" | "store_unavailable";
+  | "evidence_mismatch" | "process_not_verified_gone" | "store_needs_migration" | "unsupported_claim" | "boot_time_unavailable" | "store_unavailable";
 export interface PersonalRecoverReport {
   ok: boolean; code: PersonalRecoverCode; userId: string; provider: string; dryRun: boolean;
   intentsClosed: number; generationsRemoved: number; cleanupFailed: boolean; message: string;
+  /** Dry run only: live auth sessions the real run's store open would expire first. */
+  sessionsExpiredOnOpen?: number;
 }
 export interface PersonalRecoverDeps {
   uid?: () => number;
@@ -39,6 +41,7 @@ const MESSAGES: Record<PersonalRecoverCode, string> = {
   console_running: "the control store is busy; stop the console first",
   evidence_mismatch: "recorded processes do not match the evidence; refusing",
   process_not_verified_gone: "cannot prove the recorded processes ended before this boot; refusing (nothing was killed)",
+  store_needs_migration: "the control store needs a migration or SQLite recovery that a dry run must not perform; start the console once, or run without --dry-run",
   unsupported_claim: "this claim is not recoverable by this command",
   boot_time_unavailable: "cannot determine this boot's start time; refusing",
   store_unavailable: "control store unavailable",
@@ -47,7 +50,7 @@ const MESSAGES: Record<PersonalRecoverCode, string> = {
 export { readBootTimeMs };
 
 function report(code: PersonalRecoverCode, userId: string, provider: string, dryRun: boolean,
-  extra: Partial<Pick<PersonalRecoverReport, "intentsClosed" | "generationsRemoved" | "cleanupFailed">> = {}): PersonalRecoverReport {
+  extra: Partial<Pick<PersonalRecoverReport, "intentsClosed" | "generationsRemoved" | "cleanupFailed" | "sessionsExpiredOnOpen">> = {}): PersonalRecoverReport {
   return { ok: code === "recovered" || code === "would_recover", code, userId, provider, dryRun,
     intentsClosed: 0, generationsRemoved: 0, cleanupFailed: false, ...extra, message: MESSAGES[code] };
 }
@@ -75,10 +78,11 @@ export function runPersonalRecover(input: { root: string; userId: string; provid
   } catch { return report("store_unavailable", userId, provider, dryRun); }
   const file = join(root, "control", "personal-tools.sqlite");
   if (!existsSync(file)) return report("nothing_to_recover", userId, provider, dryRun);
-  if (storeBusy(file)) return report("console_running", userId, provider, dryRun);
+  // A dry run never opens the file writable: no busy probe (it needs a write connection), no migration, no session expiry.
+  if (!dryRun && storeBusy(file)) return report("console_running", userId, provider, dryRun);
   let store: PersonalControlStore | undefined;
   try {
-    store = PersonalControlStore.open(root, { isUserEnabled: () => true });
+    store = dryRun ? PersonalControlStore.openReadOnly(root) : PersonalControlStore.open(root, { isUserEnabled: () => true });
     const plan = store.inspectProviderClaim(userId, "dws");
     if (!plan) return report("nothing_to_recover", userId, provider, dryRun);
     let bootTimeMs: number;
@@ -94,8 +98,12 @@ export function runPersonalRecover(input: { root: string; userId: string; provid
       });
     } catch { return report("process_not_verified_gone", userId, provider, dryRun); }
     const evidence: PersonalRecoveryEvidence = { ticket: plan.ticket, bootTimeMs, bootId: (deps.bootId ?? readBootId)(), processes };
-    const result = store.recoverProviderClaim(userId, "dws", evidence, { dryRun });
-    if (dryRun) return report("would_recover", userId, provider, true, { intentsClosed: result.intentsClosed, generationsRemoved: result.generations.length });
+    if (dryRun) {
+      const dry = store.dryRunRecoverProviderClaim(userId, "dws", evidence);
+      return report("would_recover", userId, provider, true,
+        { intentsClosed: dry.intentsClosed, generationsRemoved: dry.generations.length, sessionsExpiredOnOpen: dry.sessionsExpiredOnOpen });
+    }
+    const result = store.recoverProviderClaim(userId, "dws", evidence);
     // Only candidate generations; the active generation directory is never named here.
     const dirs = createPersonalCredentialDirs(root); let removed = 0; let cleanupFailed = false;
     for (const generation of result.generations) {
@@ -104,13 +112,13 @@ export function runPersonalRecover(input: { root: string; userId: string; provid
     return report("recovered", userId, provider, false, { intentsClosed: result.intentsClosed, generationsRemoved: removed, cleanupFailed });
   } catch (error) {
     if (error instanceof PersonalRecoveryError) {
-      return report(error.reason.toLowerCase() as PersonalRecoverCode, userId, provider, dryRun);
+      return report(error.reason === "STORE_BUSY" ? "console_running" : error.reason.toLowerCase() as PersonalRecoverCode, userId, provider, dryRun);
     }
     return report("store_unavailable", userId, provider, dryRun);
   } finally { try { store?.close(); } catch { /* ignore */ } }
 }
 
 export function renderPersonalRecover(r: PersonalRecoverReport): string {
-  const detail = r.ok ? ` (intents closed: ${r.intentsClosed}, candidate generations ${r.dryRun ? "to remove" : "removed"}: ${r.generationsRemoved}${r.cleanupFailed ? ", cleanup failed: remove manually" : ""})` : "";
+  const detail = r.ok ? ` (intents closed: ${r.intentsClosed}, candidate generations ${r.dryRun ? "to remove" : "removed"}: ${r.generationsRemoved}${r.cleanupFailed ? ", cleanup failed: remove manually" : ""}${r.sessionsExpiredOnOpen ? `, live auth sessions that would expire on open: ${r.sessionsExpiredOnOpen}` : ""})` : "";
   return `${r.code}: user ${r.userId} provider ${r.provider}: ${r.message}${detail}`;
 }

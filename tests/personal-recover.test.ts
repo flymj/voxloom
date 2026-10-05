@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PersonalControlError, PersonalControlStore, PersonalRecoveryError } from "../src/accounts/personal-tools/control-store.ts";
@@ -149,5 +150,71 @@ describe("operator recovery of an occupied provider claim", () => {
     expect((await runCli(["--data-dir", root, "personal", "recover", "--user", A, "--provider", "dws", "--bogus"])).code).toBe(2);
     expect((await runCli(["--data-dir", root, "personal", "nope"])).code).toBe(2);
     expect((await runCli(["--data-dir", root, "personal", "recover", "--user", A, "--provider", "a1"])).code).toBe(1);
+  });
+});
+
+describe("--dry-run is strictly read-only", () => {
+  const dbFile = (root: string) => join(root, "control/personal-tools.sqlite");
+  const digest = (path: string) => (existsSync(path) ? createHash("sha256").update(readFileSync(path)).digest("hex") : null);
+  const snapshot = (root: string) => ({
+    files: readdirSync(join(root, "control")).sort(),
+    db: digest(dbFile(root)), wal: digest(dbFile(root) + "-wal"), shm: digest(dbFile(root) + "-shm"), journal: digest(dbFile(root) + "-journal"),
+  });
+  /** The crashed store, with its session put back to live: what a reopen by the real run would expire. */
+  function crashedWithLiveSession() {
+    const c = crashed(); c.store.close(); stores.pop();
+    const raw = new Database(dbFile(c.root)); raw.exec("UPDATE personal_auth_sessions SET status='active',error_code=NULL"); raw.close();
+    return c;
+  }
+  const sessionRow = (root: string) => {
+    const raw = new Database(dbFile(root), { readonly: true, create: false });
+    try { return raw.query<{ status: string; error_code: string | null; revision: number }, []>("SELECT status,error_code,revision FROM personal_auth_sessions").get()!; }
+    finally { raw.close(); }
+  };
+
+  test("leaves db bytes, files and the live session untouched, and predicts the real run", () => {
+    const { root } = crashedWithLiveSession();
+    const before = snapshot(root); const row = sessionRow(root);
+    expect(row.status).toBe("active");
+    const dry = recover(root, true);
+    expect(dry).toMatchObject({ ok: true, code: "would_recover", dryRun: true, intentsClosed: 1, generationsRemoved: 1, sessionsExpiredOnOpen: 1 });
+    expect(snapshot(root)).toEqual(before); // case: no -wal/-shm/-journal is ever created in rollback-journal mode
+    expect(sessionRow(root)).toEqual(row);
+    expect(renderPersonalRecover(dry)).toContain("would expire on open");
+    const real = recover(root, false);
+    expect(real.code).toBe("recovered");
+    expect(real).toMatchObject({ intentsClosed: dry.intentsClosed, generationsRemoved: dry.generationsRemoved });
+    expect(sessionRow(root)).toMatchObject({ status: "expired", error_code: "operator_recovered" });
+  });
+
+  test("an older schema reports store_needs_migration and is not migrated", () => {
+    const { root } = crashedWithLiveSession();
+    const raw = new Database(dbFile(root)); raw.exec("PRAGMA user_version=6"); raw.close();
+    const before = snapshot(root);
+    const dry = recover(root, true);
+    expect(dry).toMatchObject({ ok: false, code: "store_needs_migration", dryRun: true });
+    expect(dry.message).toContain("without --dry-run");
+    expect(snapshot(root)).toEqual(before);
+    expect(sessionRow(root).status).toBe("active");
+  });
+
+  test("a WAL-mode leftover is refused without opening it: db, -wal and -shm bytes are identical", () => {
+    const { root } = crashedWithLiveSession();
+    const writer = new Database(dbFile(root));
+    try {
+      writer.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; UPDATE personal_auth_sessions SET revision=revision+1");
+      const before = snapshot(root);
+      expect(before.wal).not.toBeNull();
+      expect(recover(root, true)).toMatchObject({ ok: false, code: "store_needs_migration" });
+      expect(snapshot(root)).toEqual(before);
+    } finally { writer.close(); }
+  });
+
+  test("a store held by a writer reports console_running without waiting or writing", () => {
+    const { root } = crashedWithLiveSession();
+    const before = snapshot(root);
+    const raw = new Database(dbFile(root)); raw.exec("BEGIN EXCLUSIVE");
+    try { expect(recover(root, true).code).toBe("console_running"); } finally { raw.exec("ROLLBACK"); raw.close(); }
+    expect(snapshot(root)).toEqual(before);
   });
 });

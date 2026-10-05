@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import { isAsyncFunction, isProxy } from "node:util/types";
-import { closeSync, constants, lstatSync, mkdirSync, openSync, realpathSync } from "node:fs";
+import { closeSync, constants, lstatSync, mkdirSync, openSync, readSync, realpathSync } from "node:fs";
 import { isAbsolute, join, normalize, parse } from "node:path";
 import { preparePersonalAction } from "./actions.ts";
 import { PERSONAL_ACTION_CATALOG_REVISION, type PersonalAccountPin, type PersonalAccountView, type PersonalAuthSessionRecord, type PersonalAuthSessionStatus,
@@ -20,7 +20,8 @@ import { PersonalControlError, catalogAction, fail, fields, guarded, integer, ne
 export { PersonalControlError } from "./control-validation.ts";
 
 /** Fixed refusal reasons of the operator recovery path; never carries identifiers or paths. */
-export type PersonalRecoveryReason = "NOTHING_TO_RECOVER" | "EVIDENCE_MISMATCH" | "PROCESS_NOT_VERIFIED_GONE" | "UNSUPPORTED_CLAIM";
+export type PersonalRecoveryReason = "NOTHING_TO_RECOVER" | "EVIDENCE_MISMATCH" | "PROCESS_NOT_VERIFIED_GONE" | "UNSUPPORTED_CLAIM"
+  | "STORE_NEEDS_MIGRATION" | "STORE_BUSY";
 export class PersonalRecoveryError extends PersonalControlError {
   constructor(readonly reason: PersonalRecoveryReason) { super(reason === "NOTHING_TO_RECOVER" ? "NOT_FOUND" : "CONFLICT"); this.name = "PersonalRecoveryError"; }
 }
@@ -60,6 +61,8 @@ export interface PersonalRecoveryEvidence {
   }>;
 }
 export interface PersonalRecoveryResult { generations: number[]; sessionId: string | null; intentsClosed: number }
+/** Dry-run result of the read-only path: what the real open would additionally do to live auth sessions. */
+export interface PersonalRecoveryDryRun extends PersonalRecoveryResult { sessionsExpiredOnOpen: number }
 
 const APPROVAL_TTL = 600_000;
 // Bun/Node isAsyncFunction misses bound async functions, which retain this prototype.
@@ -94,9 +97,10 @@ export function assertPersonalPlatformStorageRoot(platformRoot: string): void {
   const rootStat = lstatSync(platformRoot);
   if (rootStat.uid !== process.getuid?.() || (rootStat.mode & 0o022) !== 0) fail("INVALID_INPUT");
 }
-function storagePath(platformRoot: string): string {
+function storagePath(platformRoot: string, readOnly = false): string {
   assertPersonalPlatformStorageRoot(platformRoot);
   const control = join(platformRoot, "control");
+  if (!statIfPresent(control) && readOnly) fail("UNAVAILABLE"); // the read-only path never creates anything
   if (!statIfPresent(control)) {
     try { mkdirSync(control, { mode: 0o700 }); } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
@@ -107,6 +111,7 @@ function storagePath(platformRoot: string): string {
     || (controlStat.mode & 0o777) !== 0o700) fail("INVALID_INPUT");
   const path = join(control, "personal-tools.sqlite");
   for (const suffix of ["", "-wal", "-shm", "-journal"]) privateFile(path + suffix);
+  if (!statIfPresent(path) && readOnly) fail("UNAVAILABLE");
   if (!statIfPresent(path)) {
     try {
       const fd = openSync(path, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
@@ -422,9 +427,10 @@ export class PersonalControlStore {
   readonly #claims = new WeakMap<PersonalProviderClaim, ClaimOwner>();
   readonly #intents = new WeakMap<PersonalProcessIntent, IntentOwner>();
   readonly #runtimeClaims = new WeakMap<PersonalRuntimeClaim, RuntimeOwner>();
-  private constructor(db: Database, isUserEnabled: (userId: string) => boolean) {
-    this.#db = db; this.#isUserEnabled = isUserEnabled;
+  private constructor(db: Database, isUserEnabled: (userId: string) => boolean, readOnly = false) {
+    this.#db = db; this.#isUserEnabled = isUserEnabled; this.#readOnly = readOnly;
   }
+  readonly #readOnly: boolean;
   readonly #db: Database;
   readonly #isUserEnabled: (userId: string) => boolean;
 
@@ -462,6 +468,39 @@ export class PersonalControlStore {
       }
     });
   }
+  /**
+   * Strictly read-only handle for `personal recover --dry-run`: no migration, no session expiry, no write, no file created.
+   * Only a rollback-journal (DELETE mode, which `open` always leaves behind) schema-7 database with no `-wal`/`-journal` is read:
+   * in that mode a read-only connection creates and modifies no file at all. A WAL-mode header or a `-wal`/`-shm`/`-journal` sidecar
+   * means SQLite would have to create `-shm`/`-wal` or roll a hot journal back, so such a store is refused untouched
+   * (STORE_NEEDS_MIGRATION: let a normal open recover it). An older schema is refused the same way and never migrated.
+   * The returned instance only supports `inspectProviderClaim` and `dryRunRecoverProviderClaim`; SQLite rejects any write on it.
+   */
+  static openReadOnly(platformRoot: string): PersonalControlStore {
+    return guarded(() => {
+      const path = storagePath(platformRoot, true);
+      for (const suffix of ["-wal", "-shm", "-journal"]) if (statIfPresent(path + suffix)) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
+      const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+      const header = Buffer.alloc(100);
+      try { readSync(fd, header, 0, 100, 0); } finally { closeSync(fd); }
+      if (header[18] === 2 || header[19] === 2) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION"); // WAL-mode database
+      let db: Database | undefined;
+      try {
+        db = new Database(path, { readonly: true, create: false, strict: true });
+        db.exec("PRAGMA busy_timeout=0; PRAGMA trusted_schema=OFF;");
+        let version: number | undefined;
+        try { version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version; } // takes a SHARED lock
+        catch { throw new PersonalRecoveryError("STORE_BUSY"); }
+        if (version === 4 || version === 5 || version === 6) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
+        if (version === 0) throw new PersonalRecoveryError("NOTHING_TO_RECOVER"); // empty file: a real open would only create the schema
+        if (version !== 7) fail("UNAVAILABLE");
+        return new PersonalControlStore(db, () => true, true);
+      } catch (error) {
+        try { db?.close(); } catch { /* Keep cleanup details out of errors. */ }
+        throw error;
+      }
+    });
+  }
   close(): void { guarded(() => {
     if (this.#spawning) fail("UNAVAILABLE");
     if (!this.#closed) { this.#db.close(); this.#closed = true; }
@@ -477,7 +516,12 @@ export class PersonalControlStore {
     return guarded(() => {
       uuid(userId);
       if (this.#closed || this.#spawning) fail("UNAVAILABLE");
-      return this.#db.transaction(() => fn(integer(now === undefined ? Date.now() : now))).immediate();
+      const run = this.#db.transaction(() => fn(integer(now === undefined ? Date.now() : now)));
+      if (!this.#readOnly) return run.immediate();
+      try { return run.deferred(); } catch (error) { // a held write lock shows up as SQLITE_BUSY on the first read
+        if (/BUSY|LOCKED/.test(String((error as { code?: string }).code))) throw new PersonalRecoveryError("STORE_BUSY");
+        throw error;
+      }
     });
   }
   #account(userId: string, p: PersonalProvider): AccountRow | null {
@@ -944,6 +988,20 @@ export class PersonalControlStore {
   recoverProviderClaim(userId: string, p: PersonalProvider, evidence: PersonalRecoveryEvidence,
     options: { now?: number; dryRun?: boolean } = {}): PersonalRecoveryResult {
     return this.#cleanupDecision(userId, options.now, (time) => {
+      const { result, claim, account, open, session, candidate } = this.#decideRecovery(userId, p, evidence);
+      if (options.dryRun === true) return result;
+      this.#applyRecovery(time, userId, p, claim, account, open, session, candidate);
+      return result;
+    });
+  }
+  /** Read-only twin of `recoverProviderClaim` for a handle from `openReadOnly`: same decision, no write, plus the sessions a real open would expire. */
+  dryRunRecoverProviderClaim(userId: string, p: PersonalProvider, evidence: PersonalRecoveryEvidence): PersonalRecoveryDryRun {
+    if (!this.#readOnly) fail("UNAVAILABLE");
+    return this.#cleanupDecision(userId, undefined, () => ({ ...this.#decideRecovery(userId, p, evidence).result,
+      // `open` expires every active session before any decision; the decision itself never depends on session status, so counting suffices.
+      sessionsExpiredOnOpen: this.#db.query<{ n: number }, []>("SELECT count(*) AS n FROM personal_auth_sessions WHERE status='active'").get()!.n }));
+  }
+  #decideRecovery(userId: string, p: PersonalProvider, evidence: PersonalRecoveryEvidence) {
       provider(p);
       if (typeof evidence !== "object" || evidence === null || !Array.isArray(evidence.processes)
         || typeof evidence.ticket !== "string" || !Number.isSafeInteger(evidence.bootTimeMs)) fail("INVALID_INPUT");
@@ -984,7 +1042,10 @@ export class PersonalControlStore {
       const candidate = claim.attempt_id !== null && account.candidate_generation !== null ? account.candidate_generation : null;
       const result: PersonalRecoveryResult = { generations: candidate === null || candidate <= account.generation ? [] : [candidate],
         sessionId: session?.session_id ?? null, intentsClosed: open.length };
-      if (options.dryRun === true) return result;
+      return { result, claim, account, open, session, candidate };
+  }
+  #applyRecovery(time: number, userId: string, p: PersonalProvider, claim: ClaimRow, account: AccountRow, open: IntentRow[],
+    session: AuthSessionRow | null, candidate: number | null): void {
       this.#db.query("UPDATE personal_process_intents SET phase='closed',closed_at=? WHERE ticket=? AND closed_at IS NULL").run(time, claim.ticket);
       if (session && (session.status === "active" || session.status === "expired") && session.error_code === null) {
         this.#db.query("UPDATE personal_auth_sessions SET status=?,error_code='operator_recovered',revision=revision+1 WHERE session_id=?")
@@ -996,8 +1057,6 @@ export class PersonalControlStore {
       }
       this.#changed(this.#db.query("UPDATE personal_provider_claims SET phase='released',released_at=? WHERE ticket=? AND released_at IS NULL")
         .run(time, claim.ticket).changes);
-      return result;
-    });
   }
 
   accounts(userId: string): PersonalAccountView[] {
