@@ -1,0 +1,166 @@
+import { button, el, field, icon, note } from "../../ui/dom.ts";
+import { dateText } from "../personal-account/metadata.ts";
+import { relativeTime } from "./badge.ts";
+import { taskBadgeNode } from "./badge-view.ts";
+import type { TaskView } from "./model.ts";
+import { sources } from "./view.ts";
+
+/** Owner commands. Absent (or a revoked / unavailable task): the detail is read-only. */
+export interface TaskActions {
+  decide(approvalId: string, revision: number, decision: "approve" | "reject"): void;
+  resume(): void; reply(message: string): void; cancel(): void;
+  /** Open another page of the Console (the account page). */
+  go(hash: string): void;
+}
+export type DetailTab = "result" | "process";
+type Approval = TaskView["approvals"][number];
+
+const approvalStates = { pending: "待确认", approved: "已批准", consumed: "已使用", rejected: "已拒绝" };
+const providerName = (provider: string) => provider === "a1" ? "a1 + acode" : "DWS";
+const liveStates: ReadonlyArray<TaskView["state"]> = ["waiting_for_account", "waiting_for_approval", "waiting_for_input", "queued", "running"];
+
+function rows(className: string, values: ReadonlyArray<readonly [string, string]>): HTMLElement {
+  const dl = el("dl", className);
+  for (const [name, value] of values) dl.append(el("dt", "", name), el("dd", "", value));
+  return dl;
+}
+/** The 09 operation preview: what will happen if the owner approves. */
+function operation(approval: Approval): HTMLElement {
+  return rows("operation", [["操作", approval.actionId], ["目标", approval.target], ["执行账号", providerName(approval.provider)], ["预期影响", approval.effect], ["到期", dateText(approval.expiresAt)]]);
+}
+
+function stateCard(task: TaskView, live: boolean, actions: TaskActions): HTMLElement {
+  switch (task.state) {
+    case "waiting_for_input": {
+      const card = el("section", "action-needed");
+      card.append(el("h3", "", "Agent 需要你回复"), el("p", "personal-question", task.question ?? "等待你的回复。"));
+      if (live) {
+        const reply = el("textarea"); reply.id = "personal-task-reply"; reply.name = reply.id; reply.rows = 4;
+        const row = el("div", "buttons"); row.append(button("回复", () => actions.reply(reply.value), "button primary"));
+        card.append(field("回复内容", reply, "回复会继续这个任务，最多 4000 个字符。"), row);
+      }
+      return card;
+    }
+    case "waiting_for_approval": {
+      const card = el("section", "action-needed");
+      card.append(el("h3", "", "待你确认一项操作"), el("p", "", "有具体操作等待你确认。授权账号不等于批准这次操作，批准前不会执行。"));
+      const pending = task.approvals.filter(item => item.state === "pending");
+      if (!pending.length) card.append(note("暂时没有待确认的具体操作，请稍后重新读取。"));
+      for (const approval of pending) {
+        card.append(operation(approval));
+        if (live) {
+          const row = el("div", "buttons");
+          row.append(button("批准", () => actions.decide(approval.approvalId, approval.revision, "approve"), "button primary"), button("拒绝", () => actions.decide(approval.approvalId, approval.revision, "reject"), "button danger"));
+          card.append(row);
+        }
+      }
+      return card;
+    }
+    case "waiting_for_account": {
+      const card = el("section", "action-needed"), names = task.pins.map(pin => providerName(pin.provider)).join("、");
+      card.append(el("h3", "", "连接你的" + (names ? " " + names : "工作账号")), el("p", "", "这件事需要先连接所需的工作账号。连接后点击“恢复”继续原任务，不用重新输入，也不会使用管理员的账号。"));
+      const link = el("a", "", "去「我的账号」连接") as HTMLAnchorElement; link.href = "#account";
+      link.addEventListener("click", event => { event.preventDefault(); actions.go("#account"); });
+      const line = el("p", "action-link"); line.append("账号需要在「我的账号」中连接，", link, "。"); card.append(line);
+      if (live) { const row = el("div", "buttons"); row.append(button("恢复", () => actions.resume(), "button primary")); card.append(row); }
+      return card;
+    }
+    case "queued": case "running": {
+      const card = el("div", "running"), line = el("div", "row");
+      line.append(icon("clock"), task.state === "queued" ? "已排队，等待开始执行" : "正在执行中");
+      card.append(line, el("p", "", "任务已接收。你可以离开页面，稍后回来查看；进度和结果会保存在这里。")); return card;
+    }
+    case "completed": {
+      const card = el("section", "result");
+      if (task.result === null) {
+        card.append(el("h3", "", "执行已完成"), el("p", "muted", "结果在此会话中不可用"));
+        return card;
+      }
+      const label = el("div", "result-label");
+      label.append(el("span", "", "任务结果"), el("span", "", "执行已完成 · " + relativeTime(task.result.completedAt)));
+      card.append(label, el("p", "result-text", task.result.text)); return card;
+    }
+    case "failed": case "cancelled": {
+      const card = el("div", "result");
+      card.append(el("h3", "", "任务已停止"), el("p", "", task.state === "failed" ? "执行失败，未完成的操作不会自动重试。需要时可以重新提出请求。" : "执行已取消，未继续执行，也不会因为刷新页面而重试。需要时可以重新提出请求。")); return card;
+    }
+    case "unknown": {
+      const card = el("div", "result");
+      card.append(el("h3", "", "状态未确认"), el("p", "", "无法确认此任务的执行状态，请重新读取；不能据此判断操作已执行或未执行。")); return card;
+    }
+    case "unavailable": {
+      const card = el("div", "result");
+      card.append(el("h3", "", "请求已保留，执行尚不可用"), el("p", "", "执行功能暂不可用。保留请求不代表操作已执行；当前不能作出决定。"));
+      for (const approval of task.approvals.filter(item => item.state === "pending")) card.append(operation(approval));
+      return card;
+    }
+  }
+}
+
+function resultNodes(task: TaskView, live: boolean, actions: TaskActions): HTMLElement[] {
+  const nodes: HTMLElement[] = [stateCard(task, live, actions)];
+  if (task.revokedAt !== null) nodes.push(note("请求授权已撤销；此记录不能证明执行已取消或完成。", "hint revoked-note"));
+  const request = el("details", "request"); request.append(el("summary", "", "查看我发出的原始请求"), el("p", "", task.input)); nodes.push(request);
+  const scope = el("div", "scope-note"); scope.append(icon("user"), el("span", "", "结果仅本人可见")); nodes.push(scope);
+  if (live && liveStates.includes(task.state)) { const row = el("div", "task-actions"); row.append(button("取消任务", () => actions.cancel(), "button danger")); nodes.push(row); }
+  return nodes;
+}
+
+function section(title: string): HTMLElement { const box = el("section", "process-section"); box.append(el("h3", "", title)); return box; }
+const stateEvents: Record<TaskView["state"], [string, boolean]> = {
+  waiting_for_account: ["等待工作账号连接", true], waiting_for_approval: ["等待你确认操作", true], waiting_for_input: ["等待你的回复", true], queued: ["已排队", true], running: ["执行中", true],
+  completed: ["执行完成", false], failed: ["执行失败", false], cancelled: ["已取消", false], unknown: ["执行状态未确认", true], unavailable: ["执行尚不可用", true],
+};
+/** Only events the fields prove: creation, revocation, and the current/final status. */
+function timeline(task: TaskView): HTMLElement {
+  const events: Array<{ title: string; wait: boolean; time?: number }> = [{ title: "请求已创建", wait: false, time: task.createdAt }];
+  if (task.revokedAt !== null) events.push({ title: "请求授权已撤销", wait: true, time: task.revokedAt });
+  const [title, wait] = stateEvents[task.state];
+  events.push({ title, wait, ...(task.state === "completed" && task.result ? { time: task.result.completedAt } : {}) });
+  const list = el("ol", "timeline");
+  for (const event of events) {
+    const item = el("li"), head = el("div", "timeline-head");
+    head.append(el("span", "", event.title)); if (event.time !== undefined) head.append(el("time", "", dateText(event.time)));
+    item.append(el("span", event.wait ? "event-dot wait" : "event-dot"), head); list.append(item);
+  }
+  return list;
+}
+
+function processNodes(task: TaskView, caller: string, agentName: string | undefined): HTMLElement[] {
+  const facts = section("技术记录");
+  facts.append(rows("process-facts", [["任务 ID", task.id], ["发起人", caller + " · " + task.owner], ["Agent", task.agent.agentId + " · 版本 " + task.agent.revision + (agentName ? " · " + agentName : "")], ["Agent 所有者", task.agent.ownerAccountId], ["来源", sources[task.source]], ["请求版本", String(task.revision)], ["收到于", dateText(task.createdAt)]]));
+  const accounts = section("本次请求的工作账号");
+  if (!task.pins.length) accounts.append(note("本次请求未固定工作账号。"));
+  for (const pin of task.pins) {
+    const row = el("div", "process-item"); row.append(el("strong", "", providerName(pin.provider)));
+    row.append(note(pin.identity ? pin.identity.displayName + " · " + (pin.identity.organizationId || "未提供组织") : "尚未选择外部身份"));
+    if (pin.identity) row.append(note("外部身份：" + pin.identity.subjectId));
+    row.append(note(pin.generation === null ? "尚未固定授权版本" : "授权版本：" + pin.generation)); accounts.append(row);
+  }
+  const approvals = section("具体操作确认");
+  if (!task.approvals.length) approvals.append(note("暂无操作确认请求。"));
+  for (const approval of task.approvals) {
+    const row = el("div", "process-item"); row.append(el("strong", "", "操作 " + approval.actionId));
+    row.append(rows("process-facts", [["工作账号", providerName(approval.provider)], ["目标", approval.target], ["预期影响", approval.effect], ["状态", approvalStates[approval.state]], ["到期于", dateText(approval.expiresAt)]])); approvals.append(row);
+  }
+  const events = section("过程"); events.append(timeline(task));
+  return [facts, accounts, approvals, events];
+}
+
+export interface DetailOptions { caller: string; agentName: string | undefined; tab: DetailTab; onTab(tab: DetailTab): void; actions: TaskActions; interactive: boolean }
+/** The right-hand detail: head, meta, tabs. Both tab bodies are built once, so a reply draft survives a tab switch. */
+export function taskDetail(task: TaskView, options: DetailOptions): HTMLElement[] {
+  const live = options.interactive && task.revokedAt === null && task.state !== "unavailable";
+  const top = el("div", "detail-top"); top.append(taskBadgeNode(task), el("span", "detail-id", "TASK " + task.id.slice(0, 8)));
+  const meta = rows("detail-meta", [["发起位置", sources[task.source]], ["服务 Agent", options.agentName ?? task.agent.agentId], ["结果范围", "仅本人可见"]]);
+  const panels: Record<DetailTab, HTMLElement[]> = { result: resultNodes(task, live, options.actions), process: processNodes(task, options.caller, options.agentName) };
+  const body = el("div", "task-body"), tabs = el("nav", "detail-tabs");
+  tabs.setAttribute("aria-label", "任务详情视图");
+  const buttons = new Map<DetailTab, HTMLButtonElement>();
+  const show = (tab: DetailTab) => { body.replaceChildren(...panels[tab]); for (const [key, item] of buttons) { item.className = key === tab ? "active" : ""; item.setAttribute("aria-pressed", String(key === tab)); } };
+  for (const [key, label] of [["result", "任务与结果"], ["process", "执行过程"]] as const) {
+    const item = button(label, () => { options.onTab(key); show(key); }, ""); buttons.set(key, item); tabs.append(item);
+  }
+  show(options.tab);
+  return [top, el("h2", "", task.title || "（未命名任务）"), meta, tabs, body];
+}

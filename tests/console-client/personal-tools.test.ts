@@ -74,9 +74,11 @@ async function tasksHarness(reply: (p: string) => Promise<unknown>, id?: string)
 }
 test("owner task list navigates actual ID and detail shows request/account separately without execution controls", async () => {
   const h = await tasksHarness(async () => [task()]); await h.page.refresh(); expect(h.calls[0]?.path).toBe("/api/auth/v1/personal-tasks?limit=20");
-  await click(h, "Original private request"); expect(h.navigations).toEqual(["#tasks/" + taskId]); h.dispose();
+  h.page.node.querySelectorAll(".task-row")[0].click(); await flush(); expect(h.navigations).toEqual(["#tasks/" + taskId]); h.dispose();
   const d = await tasksHarness(async () => task(), taskId); await d.page.refresh(); expect(d.calls[0]?.path).toBe("/api/auth/v1/personal-tasks/" + taskId);
-  expect(d.page.node.textContent).toContain(owner); expect(d.page.node.textContent).toContain("agent-one"); expect(d.page.node.textContent).toContain("DWS"); expect(d.page.node.textContent).toContain("请求已保留，执行尚不可用");
+  expect(d.page.node.textContent).toContain("请求已保留，执行尚不可用");
+  d.page.node.querySelectorAll(".detail-tabs")[0].querySelectorAll("button").find((b: any) => b.textContent === "执行过程").click(); // IDs and account pins are execution records
+  expect(d.page.node.textContent).toContain(owner); expect(d.page.node.textContent).toContain("agent-one"); expect(d.page.node.textContent).toContain("DWS");
   expect(d.page.node.querySelectorAll("button").some((b: any) => /批准|取消任务|继续执行/.test(b.textContent))).toBe(false); d.dispose();
 });
 for (const change of ["owner", "id", "oversized", "status", "approval"] as const) test(`task ${change} mismatch is generic and never displayed`, async () => {
@@ -87,7 +89,7 @@ for (const change of ["owner", "id", "oversized", "status", "approval"] as const
 
 test("late task list cannot restore old account or leave stale navigation usable", async () => {
   let hold = false; const gate = deferred<unknown>(); const h = await tasksHarness(async () => hold ? gate.promise : [task()]);
-  await h.page.refresh(); const stale = h.button("Original private request"), retained = h.page.node.querySelectorAll("*"); hold = true; const pending = h.page.refresh();
+  await h.page.refresh(); const stale = h.page.node.querySelectorAll(".task-row")[0], retained = h.page.node.querySelectorAll("*"); hold = true; const pending = h.page.refresh();
   h.context.session.user.userId = "next"; gate.resolve([task()]); await pending; stale.dispatch("click"); await flush(); expect(h.navigations).toEqual([]); expect(h.page.node.textContent).toBe(""); expect(retained.every((n: any) => !n.textContent.includes("Original private request"))).toBe(true); h.dispose();
 });
 
@@ -95,7 +97,7 @@ test("tasks default My tasks preserves explicit legacy overview and canonical de
   expect(parseRoute("#tasks")).toMatchObject({ page: "feature", root: "tasks", view: "mine", key: "personalTasks" }); expect(canonicalHash("#overview")).toBe("#tasks/overview");
   const h = await harness({ hash: "#tasks/" + taskId, stored: { "voxloom.console.auth-mode": "" }, transport: path => path.endsWith("/session") ? Promise.resolve(Response.json({ operator: false, user: { userId: owner, username: "owner", enabled: true } })) : path.endsWith("/personal-tasks/" + taskId) ? Promise.resolve(Response.json(task())) : undefined });
   expect(h.root.textContent).toContain("Original private request"); expect(h.root.querySelectorAll("*").some(n => n.getAttribute("data-feature") === "personalTasks")).toBe(true);
-  expect(h.calls.some(c => /ops|boards/.test(c.path))).toBe(false); h.button("返回我的任务").click(); await tick(); expect(h.location.hash).toBe("#tasks");
+  expect(h.calls.some(c => /ops|boards/.test(c.path))).toBe(false); h.button("我的任务").click(); await tick(); expect(h.location.hash).toBe("#tasks"); // the list is the page now; there is no separate back button
 });
 
 // A failed read is not evidence of an empty Key list, and old once-only controls must be fenced.
@@ -120,8 +122,8 @@ test("task approval target/effect and selected external identity stay read-only 
   const value: any = task(); value.request.accountPins = [{ provider: "dws", generation: 3, identity: { subjectId: "external-person", displayName: "Selected worker", organizationId: "selected-org" } }];
   value.approvals = [{ operationId: tokenId, requestId: taskId, actionId: "dws.todo.self.create", digest: "b".repeat(64), provider: "dws", bindingGeneration: 3, approvalClass: "caller_exact", targetSummary: "Exact selected destination", effectSummary: "Create the requested TODO", approvalId: tokenId, operationRevision: 1, revision: 1, state: "pending", createdAt: 1700000000000, expiresAt }];
   value.runtimeId = "PRIVATE_RUNTIME"; value.receipt = "PRIVATE_RECEIPT"; value.rawOutput = "PRIVATE_RESULT";
-  const h = await tasksHarness(async () => value, taskId); await h.page.refresh(); expect(h.page.node.textContent).toContain("Exact selected destination"); expect(h.page.node.textContent).toContain("Create the requested TODO"); expect(h.page.node.textContent).toContain("Selected worker"); expect(h.page.node.textContent).toContain("external-person"); expect(h.page.node.textContent).not.toContain("PRIVATE");
-  expect(h.calls.every(c => !c.options?.method)).toBe(true); expect(h.page.node.querySelectorAll("button").map((b: any) => b.textContent)).toEqual(["重新读取我的任务", "返回我的任务"]); h.dispose();
+  const h = await tasksHarness(async () => value, taskId); await h.page.refresh(); h.page.node.querySelectorAll(".detail-tabs")[0].querySelectorAll("button").find((b: any) => b.textContent === "执行过程").click(); expect(h.page.node.textContent).toContain("Exact selected destination"); expect(h.page.node.textContent).toContain("Create the requested TODO"); expect(h.page.node.textContent).toContain("Selected worker"); expect(h.page.node.textContent).toContain("external-person"); expect(h.page.node.textContent).not.toContain("PRIVATE");
+  expect(h.calls.every(c => !c.options?.method)).toBe(true); const labels = h.page.node.querySelectorAll("button").map((b: any) => b.textContent); for (const action of ["批准", "拒绝", "恢复", "回复", "取消任务"]) expect(labels).not.toContain(action); h.dispose();
 });
 
 for (const status of ["not_connected", "connected", "expired", "revoking", "unsupported"]) test(`cached work account ${status} is not inferred from capability readiness`, async () => {
@@ -141,12 +143,12 @@ test("unavailable owner request revocation is not execution cancellation or comp
 });
 
 test("empty task list remains a successful read distinct from malformed or failed metadata", async () => {
-  const h = await tasksHarness(async () => []); await h.page.refresh(); expect(h.page.node.textContent).toContain("尚无个人任务"); expect(h.page.node.textContent).not.toContain("读取失败"); h.dispose();
+  const h = await tasksHarness(async () => []); await h.page.refresh(); expect(h.page.node.textContent).toContain("还没有任务"); expect(h.page.node.textContent).not.toContain("读取失败"); h.dispose();
 });
 
 test("task detail back/forward mounts the owner lifecycle and old list buttons stay inert", async () => {
   const h = await harness({ hash: "#tasks", stored: { "voxloom.console.auth-mode": "" }, transport: path => path.endsWith("/session") ? Promise.resolve(Response.json({ operator: false, user: { userId: owner, username: "owner", enabled: true } })) : path.endsWith("/personal-tasks?limit=20") ? Promise.resolve(Response.json([task()])) : path.endsWith("/personal-tasks/" + taskId) ? Promise.resolve(Response.json(task())) : undefined });
-  const oldList = h.button("Original private request"); oldList.click(); await tick(); expect(h.location.hash).toBe("#tasks/" + taskId); expect(oldList.textContent).toBe("");
+  await tick(); const oldList = h.document.body.querySelectorAll("button").find((b: any) => b.className.split(" ").includes("task-row")); oldList.click(); await tick(); expect(h.location.hash).toBe("#tasks/" + taskId); expect(oldList.textContent).toBe("");
   h.history.back(); await tick(); expect(h.location.hash).toBe("#tasks"); h.history.forward(); await tick(); expect(h.location.hash).toBe("#tasks/" + taskId); oldList.dispatch("click"); await tick(); expect(h.location.hash).toBe("#tasks/" + taskId);
   expect(h.calls.filter(c => c.path.includes("personal-tasks")).map(c => c.init.method).every(method => method === "GET")).toBe(true);
 });

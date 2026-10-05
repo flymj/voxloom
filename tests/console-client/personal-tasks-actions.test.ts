@@ -14,7 +14,7 @@ const buttons = (h: any) => h.page.node.querySelectorAll("button").map((b: any) 
 async function click(h: any, text: string) { h.button(text).click(); await flush(); }
 const reading = (value: any) => async (_p: string, o?: any) => o?.method ? undefined : value;
 
-const copy: Record<string, string> = { waiting_for_account: "工作账号", waiting_for_approval: "具体操作等待你确认", waiting_for_input: "等待你的回复", queued: "已排队", running: "执行中", completed: "执行已完成", failed: "执行失败", cancelled: "执行已取消", unknown: "无法确认", unavailable: "执行功能暂不可用" };
+const copy: Record<string, string> = { waiting_for_account: "工作账号", waiting_for_approval: "具体操作等待你确认", waiting_for_input: "需要你回复", queued: "已排队", running: "执行中", completed: "执行已完成", failed: "执行失败", cancelled: "执行已取消", unknown: "无法确认", unavailable: "执行功能暂不可用" };
 for (const status of Object.keys(copy)) test(`status ${status} has its own copy; only unavailable keeps the unavailable note`, async () => {
   const h = await open(reading(task(status, status === "waiting_for_input" ? { question: "Which project?" } : {})));
   expect(h.page.node.textContent).toContain(copy[status]!);
@@ -26,7 +26,7 @@ for (const status of Object.keys(copy)) test(`status ${status} has its own copy;
 
 test("pending approval shows frozen facts and approve/reject send the APPROVAL revision", async () => {
   const h = await open(reading(task("waiting_for_approval", { approvals: [approval()] })));
-  for (const text of ["dws.todo.self.create", "DWS", "Exact destination", "Create the TODO", "待确认", "到期于"]) expect(h.page.node.textContent).toContain(text);
+  for (const text of ["dws.todo.self.create", "DWS", "Exact destination", "Create the TODO", "待确认", "到期"]) expect(h.page.node.textContent).toContain(text);
   await click(h, "批准");
   expect(posts(h)).toEqual([{ path: path + "/approvals/" + approvalId, options: { method: "POST", body: { expectedRevision: 7, decision: "approve" } } }]);
   expect(h.calls.at(-1)?.options?.method).toBeUndefined(); // reloaded afterwards
@@ -37,6 +37,7 @@ test("pending approval shows frozen facts and approve/reject send the APPROVAL r
 test("rejected, approved and consumed approvals show their label and no decision buttons", async () => {
   for (const [state, label] of [["rejected", "已拒绝"], ["approved", "已批准"], ["consumed", "已使用"]] as const) {
     const h = await open(reading(task("running", { approvals: [approval(state)] })));
+    h.page.node.querySelectorAll(".detail-tabs")[0].querySelectorAll("button").find((b: any) => b.textContent === "执行过程").click(); // approval records live in 执行过程
     expect(h.page.node.textContent).toContain(label); expect(buttons(h)).not.toContain("批准"); expect(buttons(h)).not.toContain("拒绝"); h.dispose();
   }
 });
@@ -106,7 +107,8 @@ for (const [status, text] of [[400, "无效"], [404, "未找到"], [500, "操作
 
 test("a revoked request offers no actions", async () => {
   const value = task("running"); value.request.revokedAt = 1700000000001;
-  const h = await open(reading(value)); expect(buttons(h)).toEqual(["重新读取我的任务", "返回我的任务"]); h.dispose();
+  const h = await open(reading(value)); for (const action of ["取消任务", "批准", "拒绝", "恢复", "回复"]) expect(buttons(h)).not.toContain(action);
+  expect(h.page.node.textContent).toContain("请求授权已撤销"); h.dispose();
 });
 
 test("a question outside waiting_for_input is rejected as malformed", async () => {
