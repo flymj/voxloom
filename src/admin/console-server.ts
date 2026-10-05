@@ -41,6 +41,7 @@ import { RoutineServiceError } from "../automation/routine-service.ts";
 import { AgentSkillCatalogAdminError, parseAgentSkillCatalogQuery, type AgentSkillApplyInput } from "../skills/skill-catalog-admin.ts";
 import { handleAccountAdminRequest } from "../accounts/admin-api.ts";
 import { ensureLlmProxy, revokeLlmProxyToken } from "./llm-proxy.ts";
+import { createReportBoundaryVerifier } from "../executor/boundary-check.ts";
 import { buildExecutorModelConfig, startExecutorLinkServer, type ExecutorLinkServer } from "../executor/link-server.ts";
 import { AccountHttp } from "../accounts/http.ts";
 import { PersonalHttp } from "../accounts/personal-tools/http.ts";
@@ -539,7 +540,7 @@ export async function startAdminConsole(options: {
       personalService = new PersonalToolsService({
         // Resolve only the trusted root already opened by this host; private service/store inputs stay strict.
         platformRoot: realpathSync(options.paths.root),
-        execution: { paths: options.paths, executor: { link: () => executorLink, ...(options.executor?.boundaryVerified ? { boundaryVerified: options.executor.boundaryVerified } : {}) } },
+        execution: { paths: options.paths, executor: { link: () => executorLink, boundaryVerified: options.executor?.boundaryVerified ?? createReportBoundaryVerifier({ adminRoot: options.paths.root }) } },
         isUserEnabled: userId => registry.accounts().getUser(userId)?.enabled === true,
         resolveAgent: (userId, selected) => {
           const ref: AgentRef = { ownerAccountId: selected.ownerAccountId, agentId: selected.agentId };

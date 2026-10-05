@@ -157,7 +157,59 @@ membership). The macOS counterpart is `deploy/agent-executor/macos/uninstall.sh`
 
 ## Verify
 
-Boundary verification (`voxloom agent-executor verify-boundary` and
-`scripts/verify-agent-boundary.sh`) arrives with task E6. Until then, check that the
-service is up (`systemctl status voxloom-agent-executor`, `launchctl print system/com.voxloom.agent-executor`)
-and that the installer's own boundary check printed `ok`.
+Run after the install, whenever the code copy or unit changes, and at least every 30 days. As the
+**admin user** (not root), with the console and executor running:
+
+```bash
+scripts/verify-agent-boundary.sh --admin-root /home/flymj/.voxloom/data --dry-run   # preview
+scripts/verify-agent-boundary.sh --admin-root /home/flymj/.voxloom/data
+```
+
+The script's only privileged step is `sudo -u voxloom-agent /usr/local/lib/voxloom-agent/voxloom
+agent-executor verify-boundary ...` (the root-owned code copy). It finds the console pid
+(`systemctl --user show voxloom-console.service -p MainPID`, else `pgrep`; override with
+`--console-pid`), lets the probe write its report to a private temp dir, and installs it as
+`<admin-root>/control/executor-boundary-report.json` (admin-owned, 0600). It never changes
+permissions on the admin root or home. Exit 0 means every probe matched; 1 means the boundary is not
+verified (the failing report is still stored, and overwrites any earlier passing one). The probe can
+also be run directly: `voxloom agent-executor verify-boundary --admin-root P --admin-home P --link
+SOCKET --console-pid N --out FILE [--executor-root P]`.
+
+**Deny probes** (each must be refused with EACCES/EPERM; anything else, including "does not exist",
+counts as not passed): stat, list and open the admin data root; open-for-read of
+`control/personal-tools.sqlite`, `control/executor-link-secret`, `credentials.json` and
+`llm-proxy-tokens.json`; list and open the admin home; create, rename and unlink in the admin root
+and in `control/`; open `personal-tools.sqlite` and `registry.sqlite` read-write; `kill(console, 0)`
+must give EPERM; on Linux opening `/proc/<console>/environ`, `mem` and `maps`; on macOS `vmmap`
+(else `lldb -p --batch`) against the console must fail, and a missing tool is "unavailable" and not
+passed; a link hello carrying a wrong proof must be refused. **Allow probes** (must succeed): create,
+write, read back and delete a file in the executor root; run `/bin/sh -c 'echo ok'` there; `connect()`
+to the link socket. Files are only opened, never read, and the report holds probe ids, outcomes and
+errno names only (no paths, contents, environ values or secrets), plus the account's uid/gid, the
+sha256 of the executable and of the installed unit (or plist), and a timestamp.
+
+The console treats the personal-task readiness flag as **off until a passing report exists**: it
+re-reads the report (cached for 60 s) and opens the gate only if the file is a regular, non-symlink
+file owned by the admin uid with mode 0600 or stricter; parses with the strict schema, contains every
+required probe, and all of them passed; its `executorBinarySha256` equals the sha recorded in
+`<code-dir>/voxloom.sha256` (code dir `/usr/local/lib/voxloom-agent`, override with
+`VOXLOOM_EXECUTOR_CODE_DIR`); and it is younger than 30 days (`VOXLOOM_EXECUTOR_BOUNDARY_MAX_AGE_DAYS`).
+Updating the code copy therefore closes the gate until the check is rerun. Any error closes it.
+
+What a passing report **does** prove: at the time of the run, a process under the executor account
+could not reach the admin data root, control store, credentials, token file or admin home, could not
+modify them, could not signal or inspect the console, could not authenticate to the link without the
+secret, and could do its normal work in its own root.
+
+What it does **not** prove:
+
+- **Shared account.** Every run uses the one `voxloom-agent` identity. Concurrent runs of different
+  users are not isolated from each other, and the probe says nothing about that. Multi-user personal
+  accounts stay not ready.
+- It runs from a shell, outside the service's mount namespace, so it does not exercise `ProtectHome`
+  or `ProtectSystem`; it tests file modes, signals and process visibility.
+- The report is written by the account under test and is bound to the binary only by sha256. It
+  qualifies a correct installation; it is not a defence against a malicious executor binary, and it
+  does not detect later changes to modes, groups or the unit (rerun after any such change).
+- Group membership and `/proc` visibility (`hidepid`) are host properties: a hidden `/proc` entry
+  reports ENOENT and is treated as not passed.
