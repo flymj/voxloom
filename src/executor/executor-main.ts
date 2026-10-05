@@ -25,9 +25,11 @@
  * Trust notes for the parent (E4): the executor ignores the parent's workspace paths. For every run it creates
  * `executorRoot/workspaces/<personal|general>/<runRef>` (0700) and overrides workspaceRoot, workspaceId and
  * sessionScopeId; it also drops repositoryRoot/repositories/defaultRepositoryId/hostGrant and the in-process-only
- * callbacks (forgetEpoch, sessionGuard, memory). The input's own `requestedCapabilities` is kept as sent.
+ * callbacks (forgetEpoch, sessionGuard, memory). Capabilities: only a personal run asking for exactly [read, write] gets
+ * write, and then `repositoryRoot` = its own workspace directory (a write session cannot use an allocation root);
+ * every other run is forced to [read] with the allocation root.
  */
-import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, realpathSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 import type { GeneralPersonalToolsRequest, GeneralPersonalToolsRunRef } from "@aerie/agent-core/general-personal-tools";
@@ -216,7 +218,14 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       const st = lstatSync(dir);
       if (!st.isDirectory() || st.isSymbolicLink()) throw new Error("run_failed");
       chmodSync(dir, 0o700);
-      return { ...input, workspaceRoot: dir, workspaceId: `${record.kind}-${record.runRef}`, sessionScopeId: `executor:${record.runRef}` } as unknown as GenericRunInput;
+      const base = { ...input, workspaceId: `${record.kind}-${record.runRef}`, sessionScopeId: `executor:${record.runRef}` };
+      // Write is granted only to a personal run dispatched through the link (the parent decided it at dispatch time and
+      // asks for exactly read+write); everything else, including every general run, is forced read-only. A write
+      // Runtime session cannot use an assistant allocation root, so the executor-owned per-run directory becomes the
+      // repository root instead; the parent never names it.
+      const wantsWrite = record.personal !== null && JSON.stringify(raw.requestedCapabilities) === JSON.stringify(["read", "write"]);
+      if (!wantsWrite) return { ...base, requestedCapabilities: ["read"], workspaceRoot: dir } as unknown as GenericRunInput;
+      return { ...base, requestedCapabilities: ["read", "write"], repositoryRoot: realpathSync(dir) } as unknown as GenericRunInput;
     };
 
     const execute = async (record: RunRecord, raw: Record<string, unknown>): Promise<{ runtimeRunId: string; taskId: string }> => {

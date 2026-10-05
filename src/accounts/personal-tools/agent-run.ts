@@ -1,6 +1,6 @@
 /**
  * Builds the single general Runtime run of a personal task from the owner's pinned Agent definition.
- * Read-only capabilities, no host grant and no knowledge installation: the personal tools are the only
+ * Read-only capabilities (read+write only for an executor-verified dispatch), no host grant and no knowledge installation: the personal tools are the only
  * added authority and they come from the parent port, never from this input.
  */
 import { mkdirSync } from "node:fs";
@@ -42,6 +42,12 @@ export function buildPersonalAgentRun(options: {
    * admin tree is not touched. The returned `workspaceRoot`/`workspaceId` are then never sent to the executor.
    */
   adminWorkspace?: boolean;
+  /**
+   * True only for a dispatch the service made through a live executor link whose boundary verification passed at
+   * dispatch time. Then the run asks for `["read","write"]`: the executor (which ignores any path from here) grants it
+   * only inside its own per-run workspace. Anything else, including in-process test mode, stays `["read"]`.
+   */
+  executorVerified?: boolean;
 }): PersonalAgentRun {
   const definition = (options.load ?? loadTenantAgentDefinition)(options.paths, options.agent);
   if (definition === null || !definition.enabled || definition.kind !== "local"
@@ -64,7 +70,7 @@ export function buildPersonalAgentRun(options: {
       telemetry: { source: "analysis" },
       skills: definition.skills,
       // The definition carries capability packs, not Runtime capabilities; the scheduler uses read-only too.
-      requestedCapabilities: ["read"],
+      requestedCapabilities: options.executorVerified === true ? ["read", "write"] : ["read"],
       instructions: [definition.instructions, PERSONAL_TASK_HOST_NOTE],
       modelId: definition.modelId,
       thinkingEffort: definition.thinkingEffort,

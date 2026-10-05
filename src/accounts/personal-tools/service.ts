@@ -276,7 +276,9 @@ export class PersonalToolsService implements PersonalHttpService {
     let input: GenericRunInput;
     try {
       const built = buildPersonalAgentRun({ paths: execution.paths, requestId: request.requestId, correlationId,
-        agent: request.agent, message, adminWorkspace: this.#inProcess !== null, ...(execution.loadAgent ? { load: execution.loadAgent } : {}) });
+        agent: request.agent, message, adminWorkspace: this.#inProcess !== null,
+        // gateOpen was true at this dispatch (the early return above), so an executor-mode start is executor-verified.
+        executorVerified: this.#inProcess === null && gateOpen, ...(execution.loadAgent ? { load: execution.loadAgent } : {}) });
       input = built.input; tracked.maxWallSeconds = built.maxWallSeconds; tracked.input = input;
     } catch {
       tracked.final = "failed";
