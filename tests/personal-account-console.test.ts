@@ -139,7 +139,7 @@ test("unsupported private schema startup closes listener and permits subsequent 
   let db = new Database(path); db.exec("PRAGMA user_version=3"); db.close();
   const options = { paths: f.paths, port, token: "parent-operator-token", accountWorkers: { ensure: async () => { throw new Error("unused"); }, reconcile: async () => {}, close: async () => {} } };
   await expect(startAdminConsole(options)).rejects.toMatchObject({ code: "UNAVAILABLE" });
-  db = new Database(path); expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 3 }); db.exec("DROP TABLE personal_auth_sessions; PRAGMA user_version=4"); db.close();
+  db = new Database(path); expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 3 }); db.exec("DROP TABLE personal_auth_sessions; ALTER TABLE personal_process_intents DROP COLUMN os_pgid; ALTER TABLE personal_process_intents DROP COLUMN os_start_fingerprint; ALTER TABLE personal_process_intents DROP COLUMN os_boot_id; ALTER TABLE personal_process_intents DROP COLUMN os_boot_time_ms; PRAGMA user_version=4"); db.close();
   const restarted = await startAdminConsole(options); cleanups.push(() => restarted.stop());
   const response = await fetch(restarted.origin + "/api/auth/v1/personal-accounts", { headers: { cookie: `voxloom_session=${f.a.sessionToken}` } });
   expect(response.status).toBe(200);
