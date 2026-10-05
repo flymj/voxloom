@@ -31,6 +31,8 @@ export interface PersonalTaskView {
   status: "waiting_for_account" | "waiting_for_approval" | "waiting_for_input" | "queued" | "running" | "completed" | "failed" | "cancelled" | "unknown" | "unavailable";
   approvals: PersonalApprovalView[];
   input: string;
+  /** The Runtime's question, only while `status` is `waiting_for_input`; otherwise null. Never a ref or digest. */
+  question: string | null;
 }
 
 /**
@@ -137,4 +139,6 @@ export const personalTaskSchema = z.object({
   status: z.enum(["waiting_for_account", "waiting_for_approval", "waiting_for_input", "queued", "running", "completed", "failed", "cancelled", "unknown", "unavailable"]),
   // Bounded owner-private review batch. Larger histories need a future explicit pagination contract.
   approvals: z.array(approval).max(100), input: taskInput,
-}).strict().refine(value => value.approvals.every(item => item.requestId === value.request.requestId)) satisfies z.ZodType<PersonalTaskView>;
+  question: z.string().min(1).max(6_000).nullable(),
+}).strict().refine(value => value.approvals.every(item => item.requestId === value.request.requestId)
+  && (value.question === null || value.status === "waiting_for_input")) satisfies z.ZodType<PersonalTaskView>;

@@ -53,7 +53,7 @@ async function fixture() {
       inputDigest: "b".repeat(64), accountPins: [{ provider: "dws", generation: 1, identity: account.identity }],
       audience: "private", createdAt: 100, revision: 1, revokedAt: null,
     },
-    status: "waiting_for_approval", approvals: [approval], input: "Owner-private input",
+    status: "waiting_for_approval", approvals: [approval], input: "Owner-private input", question: null,
   };
   const calls: Call[] = [];
   const recorder: { reply?: (call: Call) => unknown | Promise<unknown> } = {};
@@ -75,7 +75,7 @@ async function fixture() {
     tasks: async (...args) => record("tasks", args, [task]),
     task: async (...args) => record("task", args, task),
     resumeTask: async (...args) => record("resumeTask", args, task),
-    replyTask: async (...args) => record("replyTask", args, { ...task, status: "waiting_for_input", approvals: [] }),
+    replyTask: async (...args) => record("replyTask", args, { ...task, status: "waiting_for_input", approvals: [], question: "Which project?" }),
     decideApproval: async (...args) => record("decideApproval", args, task),
     cancelTask: async (...args) => record("cancelTask", args, undefined),
   };
@@ -618,7 +618,8 @@ test("public response fields are bounded and never disclose another owner's task
     expect((await response(f.http, request(f.alice))).status).toBe(503);
   }
   for (const value of [
-    { ...f.task, status: "invented" }, { ...f.task, input: "x".repeat(65_537) },
+    { ...f.task, status: "invented" }, { ...f.task, question: "Which project?" }, // a question outside waiting_for_input
+    { ...f.task, status: "waiting_for_input", question: "x".repeat(6_001) }, { ...f.task, question: undefined }, { ...f.task, input: "x".repeat(65_537) },
     { ...f.task, request: { ...f.task.request, userId: f.bob.user.userId } },
     { ...f.task, approvals: [{ ...f.approval, requestId: otherId }] },
   ]) {
@@ -627,6 +628,17 @@ test("public response fields are bounded and never disclose another owner's task
   }
   f.recorder.reply = () => [f.task, f.task];
   expect((await response(f.http, request(f.alice, tasks + "?limit=1"))).status).toBe(503);
+});
+
+test("a question is served while waiting for input", async () => {
+  const f = await fixture();
+  const waiting = { ...f.task, status: "waiting_for_input", approvals: [], question: "Which project?" };
+  f.recorder.reply = () => waiting;
+  const result = await response(f.http, request(f.alice, tasks + `/${taskId}`));
+  expect(result.status).toBe(200);
+  expect(await result.json()).toEqual(waiting);
+  const sent = await response(f.http, request(f.alice, tasks + `/${taskId}/reply`, "POST", { expectedRevision: 1, message: "Orion" }));
+  expect((await sent.json() as { question: string }).question).toBe("Which project?");
 });
 
 test("auth prompts retain raw official URLs only, without requiring a private challenge", async () => {
