@@ -5,6 +5,7 @@ import type { PersonalActionDriver, PersonalExecutionEvent } from "./action-driv
 import { preparePersonalAction } from "./actions.ts";
 import type { PersonalControlStore } from "./control-store.ts";
 import { PersonalProcessHostError, type PersonalProcessOutcome } from "./process-host.ts";
+import type { DwsInflightRegistry } from "./dws-inflight.ts";
 import type { DwsProviderRuntime } from "./provider-runtime.ts";
 import { buildDwsLaunch } from "./provider-runner.ts";
 import type { PersonalProcessIntent, PersonalProviderClaim } from "./model.ts";
@@ -30,10 +31,23 @@ const SELECTOR_PART = /^[A-Za-z0-9][A-Za-z0-9_.@-]{0,127}$/;
 /** Keys that look like credentials are dropped at any depth. */
 const CREDENTIAL_KEY = /token|secret|cookie|authorization|password|passwd|credential|api[_-]?key/i;
 /**
- * LIVE-CAPTURE: heuristic for "the login is no longer valid". The real wording of an expired or missing DWS login
- * on stderr/stdout is not captured yet; align with DWS-LIVE-CHECK.md output and tighten.
+ * LIVE-CAPTURE: heuristics for "the login is no longer valid"; the real wording is not captured yet.
+ * READS may use the broad pattern, but only against STDERR (never stdout or a JSON body, where business text such as a
+ * task id "t-401" or "unauthorized" in a title would match) plus a structured auth code.
  */
 const AUTH_EXPIRED = /not\s+logged\s+in|login\s+(has\s+)?(expired|required|invalid)|(token|session|credential|authorization)s?\s+(has\s+|have\s+)?(expired|invalid)|expired\s+(token|login|session|credential)|unauthenticated|unauthorized|re-?login|auth(entication)?\s+required|dws\s+auth\s+login|\b401\b/i;
+/**
+ * WRITES: a pre-flight rejection is claimed only for a non-zero exit whose stderr has a LINE that BEGINS with a specific
+ * auth error phrase. LIVE-CAPTURE: align with the captured wording.
+ */
+const AUTH_EXPIRED_LINE = /^\s*(?:error:\s*)?(?:not\s+logged\s+in|authentication\s+required|login\s+(?:has\s+)?(?:expired|required)|(?:token|session)\s+(?:has\s+)?expired)\b/im;
+/** Structured codes (JSON `error_code` / `code`) that mean an invalid login. Compared whole, never as free text. */
+const AUTH_CODES = new Set(["AUTH_EXPIRED", "AUTH_REQUIRED", "TOKEN_EXPIRED", "NOT_LOGGED_IN", "UNAUTHENTICATED", "UNAUTHORIZED", "401"]);
+function authCode(value: unknown): boolean {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return [record.error_code, record.code].some((c) => (typeof c === "string" || typeof c === "number") && AUTH_CODES.has(String(c).toUpperCase()));
+}
 const HOST_PRE_START = new Set(["INVALID_INPUT", "NOT_READY", "CANCELLED", "START_DENIED"]);
 
 export interface DwsActionDriverOptions {
@@ -42,6 +56,8 @@ export interface DwsActionDriverOptions {
   clock?: () => number;
   /** Test seam for the per-process lifetime (default 45 s read, 60 s write). */
   lifetimeMs?: { read?: number; write?: number };
+  /** Shared with the account lifecycle: revoke aborts and awaits operations registered here. */
+  inflight?: DwsInflightRegistry;
 }
 
 function failed(code: DwsDriverCode): PersonalExecutionEvent { return { kind: "failed", payload: { error_code: code } } as PersonalExecutionEvent; }
@@ -103,7 +119,15 @@ export function createDwsActionDriver(options: DwsActionDriverOptions): Personal
   const lifetime = { read: options.lifetimeMs?.read ?? READ_LIFETIME_MS, write: options.lifetimeMs?.write ?? WRITE_LIFETIME_MS };
 
   async function* execute(input: Parameters<PersonalActionDriver["execute"]>[0]): AsyncGenerator<PersonalExecutionEvent> {
-    const { userId, requestId, action, signal } = input;
+    // Registered before anything else and ended only after the claim is released or deliberately held.
+    const handle = options.inflight?.begin(input.userId);
+    try {
+      yield* body(input, handle ? AbortSignal.any([input.signal, handle.signal]) : input.signal);
+    } finally { handle?.end(); }
+  }
+
+  async function* body(input: Parameters<PersonalActionDriver["execute"]>[0], signal: AbortSignal): AsyncGenerator<PersonalExecutionEvent> {
+    const { userId, requestId, action } = input;
     if (!DWS_ACTIONS.has(action.actionId)) { yield failed("personal_provider_unavailable"); return; }
     if (signal.aborted) { yield cancelled(); return; }
     // Readiness and the binary hash are re-checked on every call; nothing is spawned when either fails.
@@ -209,9 +233,13 @@ function classify(outcome: PersonalProcessOutcome, write: boolean, signal: Abort
   if (interrupted) return write ? unknown("dws_exec_failed") : cancelled();
   if (outcome.processStatus === "timeout") return write ? unknown("dws_timeout") : failed("dws_timeout");
   if (!clean) {
-    // A login that is no longer valid is rejected before any provider call: a pre-flight rejection even for writes.
-    if (AUTH_EXPIRED.test(`${outcome.stderr}\n${outcome.stdout}`)) return failed("dws_auth_expired");
-    return write ? unknown("dws_exec_failed") : failed("dws_exec_failed");
+    if (write) {
+      // Pre-flight only on a non-zero exit with an anchored stderr line; stdout and JSON are never consulted for a write.
+      return typeof outcome.returncode === "number" && outcome.returncode !== 0 && AUTH_EXPIRED_LINE.test(outcome.stderr) ? failed("dws_auth_expired") : unknown("dws_exec_failed");
+    }
+    let body: unknown = null;
+    try { body = JSON.parse(outcome.stdout.trim()); } catch { /* not JSON */ }
+    return AUTH_EXPIRED.test(outcome.stderr) || authCode(body) ? failed("dws_auth_expired") : failed("dws_exec_failed");
   }
   const uncertain = (code: DwsDriverCode) => (write ? unknown(code) : failed(code));
   if (outcome.truncated) return uncertain("dws_output_unparsed");
@@ -223,7 +251,7 @@ function classify(outcome: PersonalProcessOutcome, write: boolean, signal: Abort
   // the result is therefore forwarded generically, bounded and stripped of credential-like keys.
   const record = parsed as Record<string, unknown>;
   if (!Array.isArray(parsed) && record.success === false) {
-    if (AUTH_EXPIRED.test(JSON.stringify(record).slice(0, 4096))) return failed("dws_auth_expired");
+    if (!write && authCode(record)) return failed("dws_auth_expired");
     return uncertain("dws_exec_failed");
   }
   const bounded = boundDwsResult(parsed);
