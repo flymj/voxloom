@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { accessSync, constants, lstatSync, readFileSync } from "node:fs";
-import { isAbsolute, normalize } from "node:path";
+import { accessSync, constants, lstatSync, readFileSync, statSync } from "node:fs";
+import { dirname, isAbsolute, normalize } from "node:path";
 
 export type DwsBinaryFailure = "dws_binary_unconfigured" | "dws_binary_invalid" | "dws_binary_mismatch";
 export type DwsBinaryResult = { ok: true; path: string; sha256: string } | { ok: false; reason: DwsBinaryFailure };
@@ -15,6 +15,23 @@ const SHA256 = /^[0-9a-fA-F]{64}$/;
 const UNSAFE_PATH = /[\u0000-\u001f\u007f-\u009f]/;
 interface Cached { key: string; sha256: string }
 const cache = new Map<string, Cached>();
+
+/**
+ * Every ancestor directory must be owned by root or this uid and not group/other-writable, so nobody else can swap the
+ * binary (or a parent) between this check and the exec. The one exception is a root-owned sticky directory such as /tmp.
+ * Residual risk (documented, not closed): the child is still exec'd by path, not by a verified fd, so the same-uid
+ * writer and the time between hash and exec remain outside this check; the process host cannot take a /proc/self/fd argv.
+ */
+function ancestorsSafe(path: string): boolean {
+  const uid = process.getuid?.();
+  for (let dir = dirname(path); ; dir = dirname(dir)) {
+    const stat = statSync(dir); // follows a symlinked ancestor (e.g. /var on macOS) and judges its target
+    if (!stat.isDirectory() || (uid !== undefined && stat.uid !== uid && stat.uid !== 0)) return false;
+    const sticky = (stat.mode & 0o1000) !== 0 && stat.uid === 0;
+    if ((stat.mode & 0o022) !== 0 && !sticky) return false;
+    if (dirname(dir) === dir) return true;
+  }
+}
 
 function fail(reason: DwsBinaryFailure): DwsBinaryResult { return { ok: false, reason }; }
 
@@ -36,6 +53,7 @@ export function verifyDwsBinary(options: DwsBinaryOptions = {}): DwsBinaryResult
     const uid = process.getuid?.();
     if (stat.isSymbolicLink() || !stat.isFile() || (stat.mode & 0o111) === 0 || (stat.mode & 0o022) !== 0 || (stat.mode & 0o6000) !== 0
       || (uid !== undefined && stat.uid !== uid && stat.uid !== 0)) return fail("dws_binary_invalid");
+    if (!ancestorsSafe(path)) return fail("dws_binary_invalid");
     accessSync(path, constants.X_OK);
     const key = [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(":");
     const hit = cache.get(path);

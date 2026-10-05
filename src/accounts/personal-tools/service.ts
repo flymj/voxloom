@@ -12,6 +12,7 @@ import { PersonalControlError, PersonalControlStore } from "./control-store.ts";
 import { catalogAction, fail, guarded } from "./control-validation.ts";
 import { DwsAccountLifecycle } from "./dws-auth.ts";
 import { createDwsActionDriver } from "./dws-driver.ts";
+import { DwsInflightRegistry } from "./dws-inflight.ts";
 import type { DwsProviderRuntime } from "./provider-runtime.ts";
 import { createPersonalParentPort, type PersonalRunRegistry, type PersonalWaiters } from "./parent-port.ts";
 import { generalPolicyInput, registerVoxPersonalInspection } from "./runtime-catalog.ts";
@@ -234,10 +235,11 @@ export class PersonalToolsService implements PersonalHttpService {
     if (options.dws) {
       try {
         const runtime = options.dws.create(this.#store);
-        this.#dws = new DwsAccountLifecycle({ store: this.#store, runtime,
+        const inflight = new DwsInflightRegistry();
+        this.#dws = new DwsAccountLifecycle({ store: this.#store, runtime, inflight,
           ...(options.dws.lifetimeMs !== undefined ? { lifetimeMs: options.dws.lifetimeMs } : {}) });
         // The action driver shares the account lifecycle's store and runtime: one claim slot, one readiness view.
-        dwsDriver = createDwsActionDriver({ store: this.#store, runtime });
+        dwsDriver = createDwsActionDriver({ store: this.#store, runtime, inflight });
       } catch (error) { this.#store.close(); throw error; }
     }
     this.#inProcess = this.#execution?.inProcessForTests ?? null;

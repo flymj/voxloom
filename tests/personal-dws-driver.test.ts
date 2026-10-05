@@ -9,6 +9,8 @@ import { listPersonalActions } from "../src/accounts/personal-tools/actions.ts";
 import { createPersonalParentPort } from "../src/accounts/personal-tools/parent-port.ts";
 import { createPersonalCredentialDirs } from "../src/accounts/personal-tools/credential-dirs.ts";
 import { createDwsProviderRuntime } from "../src/accounts/personal-tools/provider-runtime.ts";
+import { DwsAccountLifecycle } from "../src/accounts/personal-tools/dws-auth.ts";
+import { DwsInflightRegistry } from "../src/accounts/personal-tools/dws-inflight.ts";
 import { boundDwsResult, createDwsActionDriver } from "../src/accounts/personal-tools/dws-driver.ts";
 import type { PersonalActionDriver, PersonalExecutionEvent } from "../src/accounts/personal-tools/action-driver.ts";
 
@@ -37,6 +39,10 @@ case "$MODE" in
   fail) echo "boom" >&2; exit 3 ;;
   garbage) echo "this is not json" ;;
   expired) echo "Error: not logged in, token expired. Run dws auth login" >&2; exit 1 ;;
+  refresh) echo $$ > "$D/parent.pid"; trap '' TERM; sleep 1; mkdir -p "$DWS_CONFIG_DIR"; echo tok > "$DWS_CONFIG_DIR/token"; ls -ld "$DWS_CONFIG_DIR" > "$D/after.txt" 2>&1; echo '{"success":true,"result":[]}'; exit 0 ;;
+  tricky) echo '{"success":false,"error":"reminder not set","result":{"taskId":"t-401"}}' ;;
+  stdout401) echo 'Unauthorized 401: task t-401 unauthorized' ; exit 1 ;;
+  authcode) echo '{"success":false,"error_code":"TOKEN_EXPIRED","error":"x"}' ;;
   slow) echo $$ > "$D/parent.pid"; sleep 30 & echo $! > "$D/child.pid"; wait ;;
   big) printf '{"success":true,"result":"'; head -c 200000 /dev/zero | tr '\\0' a; printf '"}' ;;
   token) echo '{"success":true,"result":{"title":"x","access_token":"SECRET1","nested":{"Cookie":"c","ok":1}},"clientSecret":"S2"}' ;;
@@ -69,7 +75,8 @@ function fixture(options: { configured?: boolean; lifetimeMs?: { read?: number; 
   const generation = candidate.generation;
   createPersonalCredentialDirs(root).ensureGenerationDir(USER, "dws", generation);
   const runtime = createDwsProviderRuntime({ platformRoot: root, store, env }); runtimes.push(runtime);
-  const driver = createDwsActionDriver({ store, runtime, ...(options.lifetimeMs ? { lifetimeMs: options.lifetimeMs } : {}) });
+  const inflight = new DwsInflightRegistry();
+  const driver = createDwsActionDriver({ store, runtime, inflight, ...(options.lifetimeMs ? { lifetimeMs: options.lifetimeMs } : {}) });
   // Request + bound runtime.
   const request = store.admitRequest(USER, { source: { provider: "web", connectionScope: "web", conversationId: "c", messageId: randomUUID() },
     agent: { ownerAccountId: USER, agentId: "agent", revision: 1 }, input: "do work",
@@ -108,7 +115,7 @@ function fixture(options: { configured?: boolean; lifetimeMs?: { read?: number; 
       action: action as never, signal: extra.signal ?? new AbortController().signal })) events.push(event);
     return { events, operation };
   };
-  return { root, fake, store, runtime, driver, generation, request, assignment, mode, argvLog, open, run, register, approve };
+  return { root, fake, store, runtime, driver, inflight, generation, request, assignment, mode, argvLog, open, run, register, approve };
 }
 const terminal = (events: PersonalExecutionEvent[]) => events[events.length - 1]!;
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
@@ -254,6 +261,73 @@ describe("DWS action driver: writes", () => {
     f.mode("expired");
     expect(terminal((await f.run(WRITE)).events)).toEqual({ kind: "failed", payload: { error_code: "dws_auth_expired" } });
     expect(f.open()).toEqual({ intents: 0, claims: 0 });
+  });
+});
+
+describe("DWS action driver: auth classification", () => {
+  test("a write whose JSON merely mentions 401 is unknown_outcome, never failed", async () => {
+    const f = fixture(); f.mode("tricky");
+    expect(terminal((await f.run(WRITE)).events)).toEqual({ kind: "unknown_outcome", payload: { error_code: "dws_exec_failed" } });
+  });
+  test("a write with non-zero exit and 401 text only on stdout is unknown_outcome", async () => {
+    const f = fixture(); f.mode("stdout401");
+    expect(terminal((await f.run(WRITE)).events)).toEqual({ kind: "unknown_outcome", payload: { error_code: "dws_exec_failed" } });
+  });
+  test("reads ignore stdout text and free text in JSON, but honour a structured auth code", async () => {
+    const f = fixture();
+    f.mode("tricky");
+    expect(terminal((await f.run(SEARCH)).events)).toEqual({ kind: "failed", payload: { error_code: "dws_exec_failed" } });
+    f.mode("stdout401");
+    expect(terminal((await f.run(SEARCH)).events)).toEqual({ kind: "failed", payload: { error_code: "dws_exec_failed" } });
+    f.mode("authcode");
+    expect(terminal((await f.run(SEARCH)).events)).toEqual({ kind: "failed", payload: { error_code: "dws_auth_expired" } });
+    f.mode("authcode");
+    expect(terminal((await f.run(WRITE)).events)).toEqual({ kind: "unknown_outcome", payload: { error_code: "dws_exec_failed" } });
+  });
+});
+
+describe("DWS revoke versus in-flight operations", () => {
+  const gdirOf = (f: ReturnType<typeof fixture>) => join(f.root, "personal-auth", USER, "dws", `generation-${f.generation}`);
+  const account = (f: ReturnType<typeof fixture>) => f.store.accounts(USER).find((a) => a.provider === "dws")!;
+
+  test("revoke aborts and awaits the running operation, removes every credential, and a later authorize works", async () => {
+    const f = fixture(); f.mode("refresh");
+    const life = new DwsAccountLifecycle({ store: f.store, runtime: f.runtime, inflight: f.inflight });
+    const running = f.run(SEARCH);
+    await until(() => existsSync(join(f.fake, "parent.pid")), "process started");
+    const pid = Number(readFileSync(join(f.fake, "parent.pid"), "utf8"));
+    const view = await life.revoke(USER);
+    expect(view.state).toBe("not_connected");
+    expect(alive(pid)).toBe(false); // revoke only returned after confirmed closure
+    await running;
+    expect(existsSync(gdirOf(f))).toBe(false);
+    expect(existsSync(join(f.root, "personal-auth", USER, "dws"))).toBe(false);
+    expect(f.open()).toEqual({ intents: 0, claims: 0 });
+    // The account is usable again.
+    f.mode("ok");
+    const session = await life.authorize(USER);
+    expect(session.provider).toBe("dws");
+    await life.drain();
+  }, 20000);
+
+  test("a late token write with loose modes is removed, and authorize/check refuse with CONFLICT while revoking", async () => {
+    const f = fixture();
+    const life = new DwsAccountLifecycle({ store: f.store, runtime: f.runtime, inflight: f.inflight });
+    // Simulate the observed damage: a DWS that recreated its config with 0755 and left a token.
+    chmodSync(join(gdirOf(f), "config"), 0o755);
+    writeFileSync(join(gdirOf(f), "config", "token"), "tok", { mode: 0o644 });
+    // A claim that is still held (closure unconfirmed) keeps the credentials and the revoking state.
+    const claim = f.store.claimProvider(USER, "dws", "health");
+    f.store.beginRevoke(USER, "dws");
+    await expect(life.authorize(USER)).rejects.toMatchObject({ code: "CONFLICT" });
+    await expect(life.check(USER)).rejects.toMatchObject({ code: "CONFLICT" });
+    await expect(life.revoke(USER)).rejects.toMatchObject({ code: "CONFLICT" });
+    expect(existsSync(join(gdirOf(f), "config", "token"))).toBe(true);
+    expect(account(f).state).toBe("revoking");
+    // Closure is later confirmed: the retry removes the loose tree and finishes.
+    f.store.releaseClaim(claim);
+    expect((await life.revoke(USER)).state).toBe("not_connected");
+    expect(existsSync(gdirOf(f))).toBe(false);
   });
 });
 

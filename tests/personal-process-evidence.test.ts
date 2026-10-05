@@ -143,6 +143,15 @@ describe("recovery rule with recorded process evidence", () => {
     expect(recover(root, deps({ bootId: () => null, probeGroup: () => "present" })).code).toBe("process_not_verified_gone");
   });
 
+  test("same boot id with a shifted btime (clock step) and a live process is refused", () => {
+    const { root } = crashed(synthetic());
+    const d = deps({ bootTimeMs: () => LATER_BOOT, bootId: () => BOOT_A, probeGroup: () => "present" });
+    expect(recover(root, d).code).toBe("process_not_verified_gone");
+    expect(busy(root)).toBe(true);
+    // The same shift without a boot id on the current side still falls back to the time rule.
+    expect(recover(root, deps({ bootTimeMs: () => LATER_BOOT, bootId: () => null, probeGroup: () => "present" })).code).toBe("recovered");
+  });
+
   test("intents without evidence keep the boot-time rule", () => {
     const { root } = crashed(null);
     expect(evidenceRow(root).os_pgid).toBeNull();

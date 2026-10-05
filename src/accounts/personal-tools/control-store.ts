@@ -970,9 +970,12 @@ export class PersonalControlStore {
       const gone = (i: IntentRow): boolean => {
         if (i.os_pgid === null) return predatesBoot;
         const e = supplied.get(i.nonce)!;
-        // (a) the boot changed: boot id differs, or the intent was armed before this boot began (or btime moved forward).
-        if (i.armed_at < evidence.bootTimeMs || (i.os_boot_id !== null && typeof evidence.bootId === "string" && evidence.bootId !== i.os_boot_id)
-          || (i.os_boot_time_ms !== null && evidence.bootTimeMs - i.os_boot_time_ms > 5_000)) return true;
+        // (a) the boot changed. With both boot ids present the id alone decides: a wall-clock step (NTP, VM resume) moves
+        // btime and armed_at but never the boot id, and must not read as a reboot. btime / armed_at are only the fallback
+        // when either side has no boot id.
+        const bothIds = i.os_boot_id !== null && typeof evidence.bootId === "string";
+        if (bothIds ? evidence.bootId !== i.os_boot_id
+          : i.armed_at < evidence.bootTimeMs || (i.os_boot_time_ms !== null && evidence.bootTimeMs - i.os_boot_time_ms > 5_000)) return true;
         // (b) same boot: the group is gone and the leader pid is absent or now belongs to a different process (pid reuse).
         return e.group === "gone" && e.leaderFingerprint !== undefined && e.leaderFingerprint !== i.os_start_fingerprint;
       };
@@ -1084,6 +1087,13 @@ export class PersonalControlStore {
         (SELECT ticket FROM personal_provider_claims WHERE user_id=? AND provider=? AND released_at IS NULL)`).run(userId, p);
       return { generation, state: "revoking" };
     });
+  }
+  /** True while any claim of this account is unreleased (its process closure is not confirmed). Guards credential removal. */
+  hasUnreleasedProviderClaim(userId: string, p: PersonalProvider): boolean {
+    provider(p);
+    return this.#db.query("SELECT 1 FROM personal_provider_claims WHERE user_id=? AND provider=? AND released_at IS NULL").get(userId, p) !== null
+      || this.#db.query(`SELECT 1 FROM personal_process_intents WHERE closed_at IS NULL AND ticket IN
+        (SELECT ticket FROM personal_provider_claims WHERE user_id=? AND provider=?)`).get(userId, p) !== null;
   }
   /** Trusted service assertion of confirmed cleanup. SQLite cannot verify OS process cleanup. */
   finishRevoke(userId: string, p: PersonalProvider, expectedGeneration: number, now?: number): PersonalAccountView {

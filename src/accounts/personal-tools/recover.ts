@@ -9,6 +9,8 @@ import { probeProcessGroup, readBootId, readBootTimeMs, readProcessIdentity, typ
  * Operator recovery of a provider claim left occupied by a crash or an unconfirmed process closure. Run it as the
  * admin uid that owns the platform root, with the console STOPPED: opening the store expires live auth sessions, and
  * SQLite exposes no "another process has it open" signal beyond an in-flight write lock, which is probed below.
+ * Limit: the group probe only sees the recorded process group. A `setsid` grandchild escapes it, so "group gone" does
+ * not prove no DWS process remains; for that reason operation claims are not recoverable here (UNSUPPORTED_CLAIM).
  * It never kills anything; it only releases when the store's own records prove every process predates this boot, or (same boot) that the recorded process group is gone and its leader pid is absent or was recycled.
  */
 export type PersonalRecoverCode =

@@ -51,6 +51,20 @@ describe("DWS binary verification", () => {
     expect(verifyDwsBinary({ path: script(root, body, 0o775, "gw"), sha256: expected })).toEqual(invalid);
     expect(verifyDwsBinary({ path: script(root, body, 0o757, "ow"), sha256: expected })).toEqual(invalid);
   });
+  test("a group/other-writable ancestor directory is refused; a private one is accepted", () => {
+    const root = tmp(); const body = "#!/bin/sh\necho hi\n"; const path = script(root, body);
+    expect(verifyDwsBinary({ path, sha256: sha(body) }).ok).toBe(true);
+    chmodSync(root, 0o775);
+    expect(verifyDwsBinary({ path, sha256: sha(body) })).toEqual({ ok: false, reason: "dws_binary_invalid" });
+    chmodSync(root, 0o757);
+    expect(verifyDwsBinary({ path, sha256: sha(body) })).toEqual({ ok: false, reason: "dws_binary_invalid" });
+    chmodSync(root, 0o755);
+    const nested = join(root, "bin"); mkdirSync(nested, { mode: 0o755 });
+    const inner = script(nested, body);
+    expect(verifyDwsBinary({ path: inner, sha256: sha(body) }).ok).toBe(true);
+    chmodSync(nested, 0o777);
+    expect(verifyDwsBinary({ path: inner, sha256: sha(body) })).toEqual({ ok: false, reason: "dws_binary_invalid" });
+  });
   test("hash mismatch and success", () => {
     const root = tmp(); const body = "#!/bin/sh\necho hi\n"; const path = script(root, body);
     expect(verifyDwsBinary({ path, sha256: sha("other") })).toEqual({ ok: false, reason: "dws_binary_mismatch" });
@@ -71,6 +85,23 @@ describe("DWS binary verification", () => {
 });
 
 describe("credential generation directories", () => {
+  test("removal cleans a non-private tree we own (late DWS writes) but still refuses a symlinked or foreign target", () => {
+    const root = tmp(); const dirs = createPersonalCredentialDirs(root);
+    const made = dirs.ensureGenerationDir(USER, "dws", 1);
+    chmodSync(made.config, 0o755); writeFileSync(join(made.config, "token"), "tok", { mode: 0o644 });
+    const loose = join(made.dir, "extra"); mkdirSync(loose, { mode: 0o000 });
+    symlinkSync("/etc", join(made.home, "link"));
+    expect(dirs.removeProviderDirs(USER, "dws")).toBe(true);
+    expect(existsSync(join(root, "personal-auth", USER, "dws"))).toBe(false);
+    expect(existsSync("/etc/passwd")).toBe(true);
+    // A symlinked provider directory is never followed.
+    const outside = join(root, "outside"); mkdirSync(outside);
+    dirs.ensureGenerationDir(USER, "dws", 2);
+    rmSync(join(root, "personal-auth", USER, "dws"), { recursive: true });
+    symlinkSync(outside, join(root, "personal-auth", USER, "dws"));
+    expect(() => dirs.removeProviderDirs(USER, "dws")).toThrow();
+    expect(existsSync(outside)).toBe(true);
+  });
   test("creates the private tree with exact modes", () => {
     const root = tmp(); const dirs = createPersonalCredentialDirs(root);
     const made = dirs.ensureGenerationDir(USER, "dws", 3);

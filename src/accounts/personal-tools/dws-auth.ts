@@ -12,6 +12,7 @@ import type {
   PersonalProviderRuntimeView,
 } from "./model.ts";
 import type { PersonalProcessOutcome } from "./process-host.ts";
+import { DwsInflightRegistry } from "./dws-inflight.ts";
 import type { DwsProviderRuntime } from "./provider-runtime.ts";
 
 /**
@@ -76,18 +77,22 @@ export interface DwsAccountLifecycleOptions {
   runtime: DwsProviderRuntime;
   /** Absolute session lifetime; clamped to 900 000 ms. */
   lifetimeMs?: number;
+  /** Shared with the action driver of the same runtime so revoke can stop and await in-flight operations. */
+  inflight?: DwsInflightRegistry;
 }
 
 export class DwsAccountLifecycle {
   readonly #store: PersonalControlStore;
   readonly #runtime: DwsProviderRuntime;
   readonly #lifetime: number;
+  readonly #inflight: DwsInflightRegistry;
   readonly #runs = new Map<string, Run>();
   readonly #checks = new Map<string, Check>();
 
   constructor(options: DwsAccountLifecycleOptions) {
     this.#store = options.store;
     this.#runtime = options.runtime;
+    this.#inflight = options.inflight ?? new DwsInflightRegistry();
     const lifetime = options.lifetimeMs ?? MAX_LIFETIME_MS;
     this.#lifetime = Number.isSafeInteger(lifetime) && lifetime >= 1 ? Math.min(lifetime, MAX_LIFETIME_MS) : MAX_LIFETIME_MS;
   }
@@ -109,6 +114,7 @@ export class DwsAccountLifecycle {
   async authorize(userId: string): Promise<PersonalAuthSessionView> {
     this.#store.accounts(userId); // owner must be enabled
     this.#assertReady();
+    if (this.#account(userId).state === "revoking") fail("CONFLICT");
     for (;;) {
       const existing = this.#runs.get(KEY(userId));
       if (!existing) break;
@@ -163,6 +169,7 @@ export class DwsAccountLifecycle {
   async check(userId: string): Promise<PersonalAccountView> {
     this.#assertReady();
     const before = this.#account(userId);
+    if (before.state === "revoking") fail("CONFLICT");
     if (before.state !== "connected" || before.identity === null) fail("CONFLICT");
     const claim = this.#store.claimProvider(userId, "dws", "health");
     const generation = before.generation;
@@ -209,8 +216,11 @@ export class DwsAccountLifecycle {
     const check = this.#checks.get(KEY(userId));
     if (run) this.#requestStop(run, "cancelled", null);
     check?.controller.abort();
-    await Promise.all([run?.done, check?.done]);
-    // Processes are closed (or the claim is still held and finishRevoke refuses): only now remove credentials.
+    await Promise.all([run?.done, check?.done, this.#inflight.abortAndWait(userId)]);
+    // Credentials are removed ONLY when no claim or intent is left unreleased, i.e. every process is confirmed closed.
+    // Otherwise a running DWS could still refresh its token into the directory: stay `revoking` and let the caller retry.
+    // Removal re-runs on every attempt (a late write may have recreated a non-private tree).
+    if (run?.unclosed || this.#store.hasUnreleasedProviderClaim(userId, "dws")) fail("CONFLICT");
     this.#runtime.dirs.removeProviderDirs(userId, "dws");
     this.#store.finishRevoke(userId, "dws", fence.generation);
     return this.#account(userId);

@@ -139,3 +139,10 @@ bun scripts/dws-capture-sanitize.ts "$CAP" "$HOME/dws-capture-clean"
 | `dws_exec_failed` | 命令非零退出、被中断或启动未确认；写操作此情形记为 unknown，需到钉钉核对，不要直接重试 |
 | `dws_timeout` | 读操作 45 秒 / 写操作 60 秒超时 |
 | `dws_output_unparsed` | 退出码 0 但 stdout 不是 JSON、被截断或过大 |
+
+### 孙进程与撤销、恢复的限制
+
+- 进程组探测（`personal recover` 与关闭确认）只能看到 DWS 的进程组。若 DWS 用 `setsid` 之类让孙进程脱离进程组，探测会判定“组已不存在”，而该孙进程仍可能在写授权目录。
+- 因此 `operation`（执行操作）占用不可由 `personal recover` 恢复（`unsupported_claim`）：撤销会一直停在 `revoking`，返回 CONFLICT，直到占用被正常释放。操作员需先确认无残留 dws 进程（`pgrep -af dws`，必要时手动结束），再按运维流程处理。
+- 撤销只在没有任何未释放占用/意图时才删除授权目录，且每次重试都会重新删除；若发现 `generation-N/config/token` 在撤销后重新出现，说明仍有脱离进程组的 DWS 进程在运行。
+- 二进制校验要求其所有上级目录不可被组/其他用户写（`dws_binary_invalid`）。仍按路径而非已校验的文件描述符 exec，哈希到 exec 之间的同属主改写属于残余风险。

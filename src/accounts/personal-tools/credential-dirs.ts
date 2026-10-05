@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, rmSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, readdirSync, rmdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { assertPersonalPlatformStorageRoot } from "./control-store.ts";
 
@@ -53,21 +53,36 @@ export function createPersonalCredentialDirs(platformRoot: string): PersonalCred
     for (const path of [root, invocationRoot]) if (lstatOrNull(path)) assertPrivateDir(path);
   };
   const ensureRoot = () => { assertPersonalPlatformStorageRoot(platformRoot); ensureDir(root); };
-  /** Verifies every existing component down from the root; returns false if one is absent. */
+  /**
+   * Verifies every existing component down from the root; returns false if one is absent. Ancestors must be private
+   * directories. The LAST component is only required to be a real directory we own: a running DWS can recreate its tree
+   * with its own umask (e.g. 0755), and that must stay removable.
+   */
   const walk = (parts: string[]): string | null => {
     assertRootValid();
     let current = root;
-    for (const part of parts) {
+    for (const [index, part] of parts.entries()) {
       current = join(current, part);
-      if (!lstatOrNull(current)) return null;
-      assertPrivateDir(current);
+      const stat = lstatOrNull(current);
+      if (!stat) return null;
+      if (index < parts.length - 1) assertPrivateDir(current);
+      else if (stat.isSymbolicLink() || !stat.isDirectory() || stat.uid !== process.getuid?.()) invalid();
     }
     return current;
+  };
+  /** Removes a tree of entries we own, whatever their mode. Never follows a symlink; refuses foreign owners. */
+  const removeTree = (path: string): void => {
+    const stat = lstatSync(path);
+    if (stat.uid !== process.getuid?.()) invalid();
+    if (!stat.isDirectory()) { unlinkSync(path); return; } // files and symlinks (the link itself)
+    if ((stat.mode & 0o700) !== 0o700) chmodSync(path, 0o700);
+    for (const name of readdirSync(path)) removeTree(join(path, name));
+    rmdirSync(path);
   };
   const remove = (parts: string[]) => {
     const target = walk(parts);
     if (target === null) return false;
-    rmSync(target, { recursive: true, force: true }); // rm unlinks inner symlinks, never follows them.
+    removeTree(target);
     return true;
   };
   return {
