@@ -95,7 +95,7 @@ test("tasks default My tasks preserves explicit legacy overview and canonical de
   expect(parseRoute("#tasks")).toMatchObject({ page: "feature", root: "tasks", view: "mine", key: "personalTasks" }); expect(canonicalHash("#overview")).toBe("#tasks/overview");
   const h = await harness({ hash: "#tasks/" + taskId, stored: { "voxloom.console.auth-mode": "" }, transport: path => path.endsWith("/session") ? Promise.resolve(Response.json({ operator: false, user: { userId: owner, username: "owner", enabled: true } })) : path.endsWith("/personal-tasks/" + taskId) ? Promise.resolve(Response.json(task())) : undefined });
   expect(h.root.textContent).toContain("Original private request"); expect(h.root.querySelectorAll("*").some(n => n.getAttribute("data-feature") === "personalTasks")).toBe(true);
-  expect(h.calls.some(c => /ops|boards/.test(c.path))).toBe(false); h.button("返回我的任务").click(); await tick(); expect(h.location.hash).toBe("#tasks/mine");
+  expect(h.calls.some(c => /ops|boards/.test(c.path))).toBe(false); h.button("返回我的任务").click(); await tick(); expect(h.location.hash).toBe("#tasks");
 });
 
 // A failed read is not evidence of an empty Key list, and old once-only controls must be fenced.
@@ -147,7 +147,7 @@ test("empty task list remains a successful read distinct from malformed or faile
 test("task detail back/forward mounts the owner lifecycle and old list buttons stay inert", async () => {
   const h = await harness({ hash: "#tasks", stored: { "voxloom.console.auth-mode": "" }, transport: path => path.endsWith("/session") ? Promise.resolve(Response.json({ operator: false, user: { userId: owner, username: "owner", enabled: true } })) : path.endsWith("/personal-tasks?limit=20") ? Promise.resolve(Response.json([task()])) : path.endsWith("/personal-tasks/" + taskId) ? Promise.resolve(Response.json(task())) : undefined });
   const oldList = h.button("Original private request"); oldList.click(); await tick(); expect(h.location.hash).toBe("#tasks/" + taskId); expect(oldList.textContent).toBe("");
-  h.history.back(); await tick(); expect(h.location.hash).toBe("#tasks/mine"); h.history.forward(); await tick(); expect(h.location.hash).toBe("#tasks/" + taskId); oldList.dispatch("click"); await tick(); expect(h.location.hash).toBe("#tasks/" + taskId);
+  h.history.back(); await tick(); expect(h.location.hash).toBe("#tasks"); h.history.forward(); await tick(); expect(h.location.hash).toBe("#tasks/" + taskId); oldList.dispatch("click"); await tick(); expect(h.location.hash).toBe("#tasks/" + taskId);
   expect(h.calls.filter(c => c.path.includes("personal-tasks")).map(c => c.init.method).every(method => method === "GET")).toBe(true);
 });
 

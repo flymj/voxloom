@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { deferred, fakeAgent, harness, tick } from "./support/app-harness.ts";
+import { deferred, fakeAgent, fakeCatalog, harness, tick } from "./support/app-harness.ts";
 import { parseRoute, canonicalHash, routeHash, workspaceRoutes } from "../../src/admin/console/client/core/routes.ts";
 import type { Routine } from "../../src/admin/console/client/features/routines/model.ts";
 
@@ -16,6 +16,8 @@ const mappings = [
   ["accounts", "platform/accounts", "帐号管理"], ["provisions", "platform/shared-resources", "共享资源"],
 ] as const;
 const primary = (h: Awaited<ReturnType<typeof harness>>) => h.root.querySelectorAll("nav").find(node => node.getAttribute("aria-label") === "主要导航")!;
+// The nav badge reads the summary on every navigation; it is shell chrome, not page data.
+const pageCalls = (h: Awaited<ReturnType<typeof harness>>, from: number) => h.calls.slice(from).filter(call => !call.path.endsWith("/personal-tasks/summary"));
 const mounted = (h: Awaited<ReturnType<typeof harness>>) => h.root.querySelectorAll("*").filter(node => node.getAttribute("data-feature")).map(node => node.getAttribute("data-feature"));
 const restored = { "voxloom.console.auth-mode": "" };
 const uuid = "d3995b28-41da-4277-aa4b-ae7c2d6d11c3";
@@ -26,8 +28,10 @@ const lateRoutine: Routine = {
 };
 const overview = { agents: { total: 0, enabled: 0 }, channels: { total: 0, enabled: 0, ready: 0, stale: 0, stopped: 0, connecting: 0, degraded: 0, needsAttention: 0 }, installations: { total: 0, active: 0 }, tasks: { total: 0, states: {} }, notificationFailures: 0, nextAction: "connect_channel" };
 
-async function operatorHarness() {
-  const h = await harness({ stored: { "voxloom.console.token": "fixture-operator" }, transport: path => path.endsWith("/session") ? Promise.resolve(Response.json({ operator: true, user: null })) : undefined });
+// Participants see no Task sub-view switcher, so shell mechanics that run through
+// it (focus convergence, same-root leave guards) are exercised as the operator.
+async function operatorHarness(extra?: (path: string) => Promise<Response> | undefined) {
+  const h = await harness({ stored: { "voxloom.console.token": "fixture-operator" }, transport: path => path.endsWith("/session") ? Promise.resolve(Response.json({ operator: true, user: null })) : extra?.(path) });
   h.button("操作者令牌").click(); await tick(); h.button("使用本机已保存令牌").click(); await tick(); return h;
 }
 
@@ -67,7 +71,8 @@ describe("pure route contract", () => {
 
 describe("navigation convergence", () => {
   test.each([["#tasks", "运行记录"], ["#resources", "入站连接"], ["#platform", "共享资源"]])("focused secondary navigation survives a successful %s view replacement", async (hash, label) => {
-    const h = hash === "#platform" ? await operatorHarness() : await harness(); if (hash !== "#platform") await h.login();
+    const asOperator = hash === "#platform" || hash === "#tasks";
+    const h = asOperator ? await operatorHarness() : await harness(); if (!asOperator) await h.login();
     h.location.hash = hash!; await tick(); const source = h.button(label!); source.focus(); source.click(); await tick();
     expect(source.isConnected).toBe(false);
     expect(h.document.activeElement?.isConnected).toBe(true);
@@ -80,14 +85,15 @@ describe("navigation convergence", () => {
   });
 
   test("a destination without secondary navigation gets a focused heading only from a focused secondary origin", async () => {
-    const h = await harness(); await h.login(); h.location.hash = "#tasks"; await tick(); h.button("概览").focus();
+    const h = await operatorHarness(); h.location.hash = "#tasks"; await tick(); h.button("概览").focus();
     h.location.hash = "#unknown"; await tick();
     expect(h.document.activeElement?.isConnected).toBe(true); expect(h.document.activeElement?.tagName).toBe("H1");
     expect(h.document.activeElement?.textContent).toBe("未找到页面"); expect(h.document.activeElement?.tabIndex).toBe(-1);
   });
 
   test("initial load, refresh and navigation from outside secondary controls never claim focus", async () => {
-    const h = await harness({ hash: "#tasks/overview", stored: restored, transport: path => path.endsWith("/overview") ? Promise.resolve(Response.json(overview)) : undefined });
+    const h = await operatorHarness(path => path.endsWith("/overview") ? Promise.resolve(Response.json(overview)) : undefined);
+    h.location.hash = "#tasks/overview"; await tick();
     expect(h.document.activeElement).toBeNull(); const account = h.button("我的账号"); account.focus();
     h.button("运行记录").click(); await tick(); expect(h.document.activeElement === account).toBe(true);
     h.location.hash = "#tasks/overview"; await tick(); const tab = h.button("概览"); tab.focus();
@@ -95,9 +101,9 @@ describe("navigation convergence", () => {
   });
 
   test("reset while a focused navigation awaits a leave answer cannot autofocus the next account", async () => {
-    const h = await harness({ transport: path => path.endsWith("/routines") ? Promise.resolve(Response.json([])) : undefined }); await h.login();
-    h.location.hash = "#routines"; await tick(); h.button("创建定时任务").click(); await tick(); h.input("routine-name", "Old account draft");
-    const tab = h.button("运行记录"); tab.focus(); tab.click(); await tick(); const question = h.document.body.querySelector("dialog")!;
+    const h = await harness({ catalog: { ...fakeCatalog, providers: { p: { label: "Provider", base_url: "", api_format: "openai", credential_status: "available" } } } }); await h.login();
+    h.location.hash = "#settings"; await tick(); h.button("编辑供应商 p").click(); await tick(); h.input("provider-label", "Old account draft");
+    const tab = h.button("入站连接"); tab.focus(); tab.click(); await tick(); const question = h.document.body.querySelector("dialog")!;
     h.store.set("voxloom.console.logout-epoch", "focus-reset"); h.window.dispatch("storage", { key: "voxloom.console.logout-epoch" }); await tick();
     const username = h.byId("auth-username"); username.focus(); await h.login(); const afterLogin = h.document.activeElement;
     question.dispatch("close"); await tick();
@@ -118,7 +124,8 @@ describe("navigation convergence", () => {
     const h = target.startsWith("platform/") ? await operatorHarness() : await harness();
     if (!target.startsWith("platform/")) await h.login();
     h.location.hash = "#" + legacy; await tick();
-    expect(h.location.hash).toBe("#" + target);
+    // Participants spell their own task list #tasks; every other row keeps the canonical child.
+    expect(h.location.hash).toBe("#" + (legacy === "personalTasks" && !target.startsWith("platform/") ? "tasks" : target));
     expect(mounted(h)).toEqual([legacy]);
     const crumb = h.root.querySelectorAll("*").find(node => node.className === "breadcrumbs")!;
     expect(crumb.textContent).toContain(label);
@@ -127,10 +134,22 @@ describe("navigation convergence", () => {
 
   test.each([["tasks", "tasks/mine", "personalTasks"], ["resources", "resources/libraries", "library"], ["platform", "platform/accounts", "accounts"]])("#%s has an explicit default", async (root, target, feature) => {
     const h = root === "platform" ? await operatorHarness() : await harness(); if (root !== "platform") await h.login();
-    h.location.hash = "#" + root; await tick(); expect(h.location.hash).toBe("#" + target); expect(mounted(h)).toEqual([feature]);
+    h.location.hash = "#" + root; await tick(); expect(h.location.hash).toBe("#" + (root === "tasks" ? "tasks" : target)); expect(mounted(h)).toEqual([feature]);
   });
 
-  for (const operator of [false, true]) test(`only three primary destinations; complete secondary coverage (operator=${operator})`, async () => {
+  test("participant: three destinations, no platform nav; resources stay reachable from the secondary area", async () => {
+    const h = await harness(); await h.login("home");
+    expect(primary(h).querySelectorAll("button").map(node => node.textContent.replace(/\d+$/, ""))).toEqual(["首页", "我的任务", "我的账号"]);
+    expect(h.button("我的账号").ancestors().some(node => node.className === "topbar")).toBe(false);
+    expect(h.root.querySelectorAll("nav").some(node => node.getAttribute("aria-label") === "平台管理")).toBe(false);
+    h.button("创建与配置 Agent").click(); await tick(); h.button("资源").click(); await tick();
+    const subnav = h.root.querySelectorAll("nav").find(node => node.getAttribute("aria-label") === "资源视图")!;
+    const expected = mappings.filter(([, path]) => path.startsWith("resources/"));
+    expect(subnav.querySelectorAll("button").map(node => node.textContent)).toEqual(expected.map(([, , name]) => name));
+    for (const [key, target, name] of expected) { h.button(name).click(); await tick(); expect(h.location.hash).toBe("#" + target); expect(mounted(h)).toEqual([key]); }
+  });
+
+  for (const operator of [true]) test(`only three primary destinations; complete secondary coverage (operator=${operator})`, async () => {
     const h = operator ? await operatorHarness() : await harness(); if (!operator) await h.login();
     expect(primary(h).querySelectorAll("button").map(node => node.textContent.replace(/\d+$/, ""))).toEqual(["Agents", "任务", "资源"]);
     expect(h.button("我的账号").ancestors().some(node => node.className === "topbar")).toBe(true);
@@ -154,8 +173,8 @@ describe("navigation convergence", () => {
 
   test.each(["#platform", "#platform/accounts", "#platform/shared-resources", "#accounts", "#provisions"])("personal %s is denied before platform reads", async hash => {
     const h = await harness(); await h.login(); const before = h.calls.length; h.location.hash = hash; await tick();
-    expect(h.root.textContent).toContain("无权访问"); expect(mounted(h)).toEqual([]); expect(h.calls.slice(before)).toEqual([]);
-    h.button("返回 Agents").click(); await tick(); expect(h.location.hash).toBe("#agents");
+    expect(h.root.textContent).toContain("无权访问"); expect(mounted(h)).toEqual([]); expect(pageCalls(h, before)).toEqual([]);
+    h.button("返回首页").click(); await tick(); expect(h.location.hash).toBe("#home");
   });
 
   test.each(["#unknown?token=private-fixture", "#resources/unknown", "#tasks/OVERVIEW", "#agents/%2f/edit", "#agents/%5c/edit", "#agents/%00/edit", "#agents/%2e%2e/edit", "#agents/%zz/edit", "#agents?selected=ok&token=private-fixture", "#runs?token=private-fixture", "#account/extra"])("invalid %s never falls back or reflects URL input", async hash => {
@@ -163,8 +182,8 @@ describe("navigation convergence", () => {
     expect(h.location.hash).toBe("#not-found"); expect(h.root.textContent).toContain("未找到页面"); expect(mounted(h)).toEqual([]);
     expect(h.document.getElementById("agent-search")).toBeNull(); expect(h.root.textContent).not.toContain("private-fixture");
     expect(h.root.querySelectorAll("*").some(node => [...node.attributes.values()].some(value => value.includes("private-fixture")))).toBe(false);
-    expect(h.calls.slice(before)).toEqual([]); expect(JSON.stringify(h.history.entries)).not.toContain("private-fixture");
-    h.button("返回 Agents").click(); await tick(); expect(h.location.hash).toBe("#agents");
+    expect(pageCalls(h, before)).toEqual([]); expect(JSON.stringify(h.history.entries)).not.toContain("private-fixture");
+    h.button("返回首页").click(); await tick(); expect(h.location.hash).toBe("#home");
   });
 
   test("a saved private task ID loads the owner API and retries GET without substituting Ops", async () => {
@@ -173,7 +192,7 @@ describe("navigation convergence", () => {
     expect(mounted(h)).toEqual(["personalTasks"]); expect(h.document.getElementById("agent-search")).toBeNull();
     const before = h.calls.length; h.button("重新读取我的任务").click(); await tick();
     expect(h.location.hash).toBe("#tasks/" + uuid); expect(h.calls.slice(before).map(call => call.path)).toEqual(["/api/auth/v1/personal-tasks/" + uuid]);
-    h.button("返回我的任务").click(); await tick(); expect(h.location.hash).toBe("#tasks/mine"); expect(mounted(h)).toEqual(["personalTasks"]);
+    h.button("返回我的任务").click(); await tick(); expect(h.location.hash).toBe("#tasks"); expect(mounted(h)).toEqual(["personalTasks"]);
     expect(h.calls.some(call => /ops|boards/.test(call.path))).toBe(false);
   });
 
@@ -187,14 +206,14 @@ describe("navigation convergence", () => {
   test("legacy feature-owned actions route through the host and load only the chosen child", async () => {
     const h = await harness({ transport: path => path.endsWith("/overview") ? Promise.resolve(Response.json(overview)) : path.endsWith("/channels") ? Promise.resolve(Response.json([])) : undefined });
     await h.login(); const before = h.calls.length;
-    h.location.hash = "#overview"; await tick(); expect(h.calls.slice(before).map(call => call.path)).toEqual(["/api/admin/v1/overview"]);
+    h.location.hash = "#overview"; await tick(); expect(pageCalls(h, before).map(call => call.path)).toEqual(["/api/admin/v1/overview"]);
     h.button("接入连接").click(); await tick(); expect(h.location.hash).toBe("#resources/connections"); expect(mounted(h)).toEqual(["connections"]);
     expect(h.calls.slice(before).every(call => call.init.headers.get("x-voxloom-account-id") === "user_fake")).toBe(true);
     expect(h.calls.slice(before).some(call => call.path.includes("knowledge/manage") || call.path.endsWith("/robots"))).toBe(false);
   });
 
   test("same-root subview navigation retains the live draft on Stay, scrubs on Discard, and preserves Back/Forward", async () => {
-    const h = await harness({ transport: path => path.endsWith("/routines") ? Promise.resolve(Response.json([])) : undefined }); await h.login();
+    const h = await operatorHarness(path => path.endsWith("/routines") ? Promise.resolve(Response.json([])) : undefined);
     h.button("任务").click(); await tick(); h.button("定时任务").click(); await tick();
     h.button("创建定时任务").click(); await tick(); h.input("routine-name", "Keep task draft");
     const page = h.root.querySelectorAll("*").find(node => node.getAttribute("data-feature") === "routines")!;
@@ -244,14 +263,15 @@ describe("navigation convergence", () => {
 
   test("old secondary controls and delayed reads cannot transfer into another child or account", async () => {
     const pending = deferred<Response>(); let userId = "user_first";
-    const h = await harness({ transport: path => path.endsWith("/session") ? Promise.resolve(Response.json({ operator: false, user: { userId, username: userId, enabled: true } })) : path.endsWith("/login") ? Promise.resolve(Response.json({ userId })) : path.endsWith("/routines") ? pending.promise : undefined });
-    await h.login(); h.location.hash = "#routines"; await tick(); const old = h.button("主动广播");
-    h.button("运行记录").click(); await tick(); const before = h.calls.length; old.click(); await tick();
-    expect(h.location.hash).toBe("#tasks/history"); expect(h.calls.length).toBe(before);
+    const lateRobot = { robotId: "r_old", provider: "dingtalk_robot", createdAt: 0, updatedAt: 0, lastError: "", sendsLastMinute: 0, displayName: "Obsolete private robot", aliases: [], enabled: true, revision: 1, securityMode: "sign", credentialStatus: "ok", credentialGeneration: 1, ratePerMinute: 15, health: "unknown", blockedUntil: 0, bindingCount: 0 };
+    const h = await harness({ transport: path => path.endsWith("/session") ? Promise.resolve(Response.json({ operator: false, user: { userId, username: userId, enabled: true } })) : path.endsWith("/login") ? Promise.resolve(Response.json({ userId })) : path.endsWith("/robots") ? pending.promise : undefined });
+    await h.login(); h.location.hash = "#robots"; await tick(); const old = h.button("群知识");
+    h.button("入站连接").click(); await tick(); const before = h.calls.length; old.click(); await tick();
+    expect(h.location.hash).toBe("#resources/connections"); expect(h.calls.length).toBe(before);
     h.store.set("voxloom.console.logout-epoch", "new-owner"); h.window.dispatch("storage", { key: "voxloom.console.logout-epoch" }); await tick();
     userId = "user_second"; await h.login(); const after = h.calls.length;
-    old.click(); pending.resolve(Response.json([lateRoutine])); await tick();
-    expect(h.calls.length).toBe(after); expect(h.location.hash).toBe("#agents"); expect(h.root.textContent).not.toContain(lateRoutine.displayName);
+    old.click(); pending.resolve(Response.json([lateRobot])); await tick();
+    expect(pageCalls(h, after)).toEqual([]); expect(h.location.hash).toBe("#agents"); expect(h.root.textContent).not.toContain(lateRobot.displayName);
     expect(h.calls.slice(before).filter(call => call.path.endsWith("/agents")).every(call => call.init.headers.get("x-voxloom-account-id") === "user_second")).toBe(true);
   });
 });

@@ -62,8 +62,8 @@ async function binding(h: Harness) { await selectTarget(h); h.button("配置此�
 
 test("workspace entry keeps list selection and uses exact owned Agent list, saved capabilities and honest use gate", async () => {
   const h = await setup();
-  expect(h.location.hash).toBe(route); expect(h.button("Agents").getAttribute("aria-current")).toBe("page");
-  expect(h.root.querySelectorAll("*").find(n => n.className === "breadcrumbs")?.textContent).toContain("Agents");
+  expect(h.location.hash).toBe(route); expect(h.button("创建与配置 Agent").getAttribute("aria-current")).toBe("page");
+  expect(h.root.querySelectorAll("*").find(n => n.className === "breadcrumbs")?.textContent).toContain("创建与配置 Agent");
   expect(h.page.textContent).toContain("Fake Agent"); expect(h.page.textContent).toContain("v3"); expect(h.page.textContent).toContain("fake-user");
   expect(h.page.textContent).toContain("调用者账号"); expect(h.page.textContent).toContain("尚未接入");
   expect(h.page.querySelectorAll("textarea")).toHaveLength(0); expect(h.page.querySelectorAll("button").some(n => /运行|Run|开始任务/.test(n.textContent) && !n.disabled)).toBe(false);
@@ -133,7 +133,7 @@ test("existing installation is editable only explicitly for this Agent; retains 
   h.input("installation-dreamTimeOverride", "none"); h.button("保存绑定").click(); await tick(); await tick(); expect(writes(h)[0]?.path).toBe(base + "/installations/installation_one/rebind"); expect(writes(h)[0]?.body).toMatchObject({ expectedRevision: 2, pinnedAgentRevision: 1, agentId: agent.agentId }); noExecution(h);
 });
 
-test.each(["能力", "配置连接", "Agents"])("dirty binding Stay protects inline draft before %s", async action => {
+test.each(["能力", "配置连接", "创建与配置 Agent"])("dirty binding Stay protects inline draft before %s", async action => {
   const h = await setup(); await binding(h); const draft = h.input("installation-dreamTimeOverride", "10:30");
   h.button(action).click(); await tick(); h.button("继续编辑").click(); await tick();
   expect(h.byId("installation-dreamTimeOverride")).toBe(draft); expect(draft.value).toBe("10:30"); expect(h.location.hash).toBe(route); expect(h.root.querySelectorAll("dialog")).toHaveLength(0); expect(writes(h)).toEqual([]);
@@ -142,7 +142,7 @@ test.each(["能力", "配置连接", "Agents"])("dirty binding Stay protects inl
 test("busy binding blocks tabs, connection setup, selection, navigation and logout without dropping a write", async () => {
   const gate = deferred<Response>(); const h = await setup({}, (path, init) => path === "/installations/bind" && init.method === "POST" ? gate.promise : undefined); await binding(h);
   h.input("installation-dreamTimeOverride", "11:00"); h.button("保存绑定").click(); await tick();
-  for (const action of ["能力", "配置连接", "添加钉钉连接", "Agents", "退出登录"]) { h.button(action).click(); await tick(); }
+  for (const action of ["能力", "配置连接", "添加钉钉连接", "创建与配置 Agent", "退出登录"]) { h.button(action).click(); await tick(); }
   h.input("workspace-connection", "", "change"); await tick(); expect(h.byId("workspace-connection").value).toBe(connection.connectionId);
   expect(h.location.hash).toBe(route); expect(h.byId("installation").isConnected).toBe(true); expect(h.window.dispatch("beforeunload").defaultPrevented).toBe(true); expect(h.calls.some(c => c.path.endsWith("/logout"))).toBe(false);
   const saved = receipt(writes(h)[0]?.body); h.data["/installations"] = [saved]; gate.resolve(Response.json(saved)); await tick(); await tick(); expect(writes(h)).toHaveLength(1); noExecution(h);
@@ -240,9 +240,9 @@ test("connection overlay navigation uses host dirty-leave guard and preserves th
   const h = await setup(); await locations(h); h.button("配置连接").disabled = false;
   h.input("workspace-connection", connection.connectionId, "change"); await tick(); h.button("配置连接").click(); await tick();
   const draft = h.input("connection-displayName", "Keep connection draft");
-  h.button("Agents").click(); await tick(); h.button("继续编辑").click(); await tick();
+  h.button("创建与配置 Agent").click(); await tick(); h.button("继续编辑").click(); await tick();
   expect(draft.value).toBe("Keep connection draft"); expect(h.page.isConnected).toBe(true); expect(h.location.hash).toBe(route);
-  h.button("Agents").click(); await tick(); h.button("放弃并离开").click(); await tick(); await tick();
+  h.button("创建与配置 Agent").click(); await tick(); h.button("放弃并离开").click(); await tick(); await tick();
   expect(h.location.hash).toBe("#agents"); expect(draft.value).toBe(""); expect(h.page.isConnected).toBe(false); expect(writes(h)).toEqual([]);
 });
 

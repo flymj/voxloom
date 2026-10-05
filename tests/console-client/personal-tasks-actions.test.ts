@@ -112,3 +112,16 @@ test("a revoked request offers no actions", async () => {
 test("a question outside waiting_for_input is rejected as malformed", async () => {
   const h = await open(reading(task("running", { question: "PRIVATE" }))); expect(h.page.node.textContent).not.toContain("PRIVATE"); expect(h.page.node.textContent).toMatch(/读取失败/); h.dispose();
 });
+
+test("a task command refreshes the 我的任务 nav badge without a navigation", async () => {
+  let attention = 1, summaries = 0;
+  const h = await (harness as any)({ hash: "#tasks/" + taskId, stored: { "voxloom.console.auth-mode": "" }, transport: (p: string, init: any) =>
+    p.endsWith("/session") ? Promise.resolve(session.clone())
+      : p.endsWith("/personal-tasks/summary") ? (summaries++, Promise.resolve(Response.json({ all: 1, attention, running: 0, done: 0 })))
+        : p.includes("/personal-tasks/" + taskId) ? Promise.resolve(init.method === "POST" ? (attention = 0, Response.json(task("running"))) : Response.json(task(attention ? "waiting_for_account" : "running")))
+          : undefined });
+  expect(h.button("我的任务").textContent).toBe("我的任务1");
+  const before = summaries; h.button("恢复").click(); await tick(); await tick();
+  expect(summaries).toBeGreaterThan(before); expect(h.location.hash).toBe("#tasks/" + taskId);
+  expect(h.button("我的任务").textContent).toBe("我的任务");
+});

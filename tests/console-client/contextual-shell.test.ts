@@ -165,25 +165,25 @@ test("button leave asks the overlay first, Stay preserves both drafts, then pare
   const parentDraft = h.input("parent-draft", "Parent unsaved"), draft = h.input("dependency-draft", "Overlay unsaved"); draft.focus();
   const history = h.history.entries;
   expect(h.window.dispatch("beforeunload").defaultPrevented).toBe(true);
-  h.button("Agents").click(); await tick(); expect(h.events).toEqual(["overlay-leave"]);
+  h.button("首页").click(); await tick(); expect(h.events).toEqual(["overlay-leave"]);
   h.button("继续编辑").click(); await tick();
   expect(h.history.entries).toEqual(history); expect(h.location.hash).toBe("#tasks/overview");
   expect(h.document.activeElement).toBe(draft); expect(draft.value).toBe("Overlay unsaved"); intact(h, parent);
-  h.button("Agents").click(); await tick(); h.button("放弃并离开").click(); await tick();
+  h.button("首页").click(); await tick(); h.button("放弃并离开").click(); await tick();
   expect(await result).toEqual({ status: "cancelled" }); expect(h.events.slice(-2)).toEqual(["overlay-dispose", "parent-leave"]);
   h.button("继续编辑").click(); await tick(); expect(parentDraft.value).toBe("Parent unsaved"); intact(h, parent);
-  h.button("Agents").click(); await tick(); h.button("放弃并离开").click(); await tick();
-  expect(h.location.hash).toBe("#agents"); expect(parent.disposals).toBe(1); expect(parent.disposedCurrent).toBe(false);
+  h.button("首页").click(); await tick(); h.button("放弃并离开").click(); await tick();
+  expect(h.location.hash).toBe("#home"); expect(parent.disposals).toBe(1); expect(parent.disposedCurrent).toBe(false);
 });
 
 for (const movement of ["back", "forward", "hash"] as const) test(`${movement} Stay restores the SOURCE history and focus before asking the overlay`, async () => {
   const h = await fixture(); await h.mount();
-  if (movement === "forward") { h.button("Agents").click(); await tick(); h.history.back(); await tick(); }
+  if (movement === "forward") { h.button("首页").click(); await tick(); h.history.back(); await tick(); }
   h.events.length = 0;
   const parent = h.parent(), e = editor(h), result = e.open();
   const draft = h.input("dependency-draft", "Keep overlay"); draft.focus();
   const index = h.history.index, original = h.history.entries;
-  const move = () => movement === "hash" ? h.location.hash = "#agents" : h.history[movement]();
+  const move = () => movement === "hash" ? h.location.hash = "#home" : h.history[movement]();
   move(); await tick();
   // A manual hash entry acquires its position on first observation, as usual.
   const expected = h.history.entries;
@@ -195,15 +195,15 @@ for (const movement of ["back", "forward", "hash"] as const) test(`${movement} S
   expect(draft.value).toBe("Keep overlay"); expect(h.events).not.toContain("parent-leave"); intact(h, parent);
   if (movement === "hash") h.history.forward(); else move();
   await tick(); h.button("放弃并离开").click(); await tick();
-  expect(await result).toEqual({ status: "cancelled" }); expect(h.location.hash).toBe("#agents");
+  expect(await result).toEqual({ status: "cancelled" }); expect(h.location.hash).toBe(movement === "back" ? "#agents" : "#home");
   expect(h.history.entries).toEqual(expected); expect(h.events.slice(-3)).toEqual(["overlay-dispose", "parent-leave", "parent-dispose"]);
 });
 
 test("clean open overlay does not block navigation or unload, but still closes before its parent", async () => {
   const h = await fixture(), parent = await h.mount(), e = editor(h), result = e.open();
   expect(h.window.dispatch("beforeunload").defaultPrevented).toBe(false);
-  h.button("Agents").click(); await tick();
-  expect(await result).toEqual({ status: "cancelled" }); expect(h.location.hash).toBe("#agents");
+  h.button("首页").click(); await tick();
+  expect(await result).toEqual({ status: "cancelled" }); expect(h.location.hash).toBe("#home");
   expect(h.events).toEqual(["overlay-leave", "overlay-dispose", "parent-leave", "parent-dispose"]);
   expect(parent.disposals).toBe(1);
   await expect(parent.context.openEditor(e.options)).rejects.toMatchObject({ name: "AbortError" });
@@ -245,12 +245,12 @@ test("busy clean overlay blocks buttons, logout, Back and unload, then releases 
   const h = await fixture(), parent = await h.mount(); let busy = true;
   const e = editor(h, { page: { isBusy: () => busy } }), result = e.open(), history = h.history.entries;
   expect(h.window.dispatch("beforeunload").defaultPrevented).toBe(true);
-  h.button("Agents").click(); await tick(); h.button("退出登录").click(); await tick();
+  h.button("首页").click(); await tick(); h.button("退出登录").click(); await tick();
   expect(h.root.textContent).toContain("当前编辑器有进行中的操作");
   h.history.back(); await tick(); expect(h.history.index).toBe(1); expect(h.history.entries).toEqual(history);
   expect(h.calls.some(call => call.path.endsWith("/logout"))).toBe(false); expect(h.events).toEqual([]); intact(h, parent);
-  busy = false; h.button("Agents").click(); await tick(); await result;
-  expect(h.location.hash).toBe("#agents"); expect(parent.disposals).toBe(1);
+  busy = false; h.button("首页").click(); await tick(); await result;
+  expect(h.location.hash).toBe("#home"); expect(parent.disposals).toBe(1);
 });
 
 test("overlay Save-and-leave waits for delayed Back source restoration before pushing", async () => {
@@ -258,13 +258,13 @@ test("overlay Save-and-leave waits for delayed Back source restoration before pu
   let e: any;
   e = editor(h, { definition: { submit: () => gate.promise, onSaved: () => { e.actions.complete({ resourceId: "saved", revision: 1 }); } } });
   const result = e.open(); h.input("dependency-draft", "Save locally");
-  h.button("Agents").click(); await tick(); h.button("保存并离开").click(); await tick();
+  h.button("首页").click(); await tick(); h.button("保存并离开").click(); await tick();
   h.history.pauseGo(); h.history.back(); h.history.flushGo(); await tick();
   expect(h.history.index).toBe(0); expect(h.history.pendingGoCount).toBe(1);
   gate.resolve({}); await tick(); expect(await result).toEqual({ status: "saved", resource: { resourceId: "saved", revision: 1 } });
   expect(h.history.entries.map(entry => entry.hash)).toEqual(["#agents", "#tasks/overview"]); intact(h, parent);
   h.history.flushGo(); await tick();
-  expect(h.history.entries.map(entry => entry.hash)).toEqual(["#agents", "#tasks/overview", "#agents"]);
+  expect(h.history.entries.map(entry => entry.hash)).toEqual(["#agents", "#tasks/overview", "#home"]);
   expect(h.history.index).toBe(2); expect(parent.disposals).toBe(1);
 });
 
@@ -300,7 +300,7 @@ for (const reset of ["account", "dispose"] as const) test(`${reset} invalidates 
 
 test("account reset during overlay leave cannot resume old navigation or its result in the new principal", async () => {
   const h = await fixture(); await h.mount(); const e = editor(h), result = e.open();
-  const draft = h.input("dependency-draft", "Old question"); h.button("Agents").click(); await tick();
+  const draft = h.input("dependency-draft", "Old question"); h.button("首页").click(); await tick();
   const question = h.root.querySelectorAll("dialog").find(node => node !== h.overlay())!;
   h.resetAccount(); await tick(); await expect(result).rejects.toMatchObject({ name: "AbortError" });
   expect(draft.value).toBe(""); expect(h.root.querySelectorAll("dialog")).toHaveLength(0);
@@ -348,14 +348,14 @@ for (const failure of ["throw", "null", "node", "isDirty", "isBusy", "beforeLeav
     await expect(context.openEditor(e.options)).rejects.toMatchObject({ name: "AbortError" });
     const retry = h.button("重试"), history = h.history.entries;
     if (failure === "throw") {
-      h.button("Agents").click(); await tick();
-      expect(h.location.hash).toBe("#agents"); retry.click(); await tick(); expect(attempts).toBe(1);
+      h.button("首页").click(); await tick();
+      expect(h.location.hash).toBe("#home"); retry.click(); await tick(); expect(attempts).toBe(1);
       await expect(context.openEditor(e.options)).rejects.toMatchObject({ name: "AbortError" });
     } else {
       retry.click(); await tick(); expect(attempts).toBe(2); expect(h.history.entries).toEqual(history);
       expect(h.parent().context.isCurrent()).toBe(true); expect(h.root.textContent).not.toContain("页面未能加载");
       retry.click(); await tick(); expect(attempts).toBe(2);
-      h.button("Agents").click(); await tick(); expect(h.location.hash).toBe("#agents");
+      h.button("首页").click(); await tick(); expect(h.location.hash).toBe("#home");
     }
     expect(h.overlay()).toBeUndefined(); expect(h.root.querySelectorAll("dialog")).toHaveLength(0);
     expect(h.calls.every(call => call.init.method === "GET" || call.path.endsWith("/login"))).toBe(true);
@@ -369,7 +369,7 @@ for (const movement of ["button", "back"] as const) {
     let leaves = 0;
     parent.page.beforeLeave = () => { leaves++; return gate.promise; };
     const history = h.history.entries, calls = h.calls.length;
-    if (movement === "button") h.button("Agents").click(); else h.history.back();
+    if (movement === "button") h.button("首页").click(); else h.history.back();
     await tick(); expect(leaves).toBe(1); expect(h.history.index).toBe(1);
     await expectOpeningBlocked(h);
     // Same-route navigation is a no-op, not permission to unlock this leave.
@@ -378,7 +378,7 @@ for (const movement of ["button", "back"] as const) {
     expect(h.document.activeElement).toBe(draft); expect(h.calls.length).toBe(calls); intact(h, parent);
     gate.resolve(allowed); await tick();
     if (allowed) {
-      expect(h.location.hash).toBe("#agents"); expect(parent.disposals).toBe(1);
+      expect(h.location.hash).toBe(movement === "button" ? "#home" : "#agents"); expect(parent.disposals).toBe(1);
     } else {
       expect(h.history.entries).toEqual(history); expect(h.history.index).toBe(1); intact(h, parent);
       const next = editor(h), result = next.open(); await next.actions.cancel();
@@ -392,7 +392,7 @@ for (const movement of ["button", "back"] as const) {
     const first = editor(h), second = editor(h, { page: { isDirty: () => true, isBusy: () => true } });
     const result = first.open(); let outcome: any;
     void result.then(() => parent.context.openEditor(second.options)).then((value: unknown) => { outcome = value; }, (error: unknown) => { outcome = error; });
-    if (movement === "button") h.button("Agents").click(); else h.history.back();
+    if (movement === "button") h.button("首页").click(); else h.history.back();
     await tick();
     expect(await result).toEqual({ status: "cancelled" }); expect(first.disposals).toBe(1);
     expect(outcome).toBeInstanceOf(Error); expect(outcome.message).toContain("页面正在切换");
@@ -405,14 +405,14 @@ for (const movement of ["button", "back"] as const) {
   test(`${movement} old-account leave completion cannot unlock the new feature's pending leave`, async () => {
     const h = await fixture(), old = await h.mount(), oldGate = deferred<boolean>();
     h.input("parent-draft", "Old principal"); old.page.beforeLeave = () => oldGate.promise;
-    if (movement === "button") h.button("Agents").click(); else h.history.back();
+    if (movement === "button") h.button("首页").click(); else h.history.back();
     await tick(); h.resetAccount(); await h.mount();
     const parent = h.parent(); expect(parent).not.toBe(old);
     // A pending old transaction must not block a fresh feature's port either.
     const fresh = editor(h), freshResult = fresh.open(); await fresh.actions.cancel(); await freshResult;
     const newGate = deferred<boolean>(); h.input("parent-draft", "New principal");
     parent.page.beforeLeave = () => newGate.promise;
-    if (movement === "button") h.button("Agents").click(); else h.history.back();
+    if (movement === "button") h.button("首页").click(); else h.history.back();
     await tick(); await expectOpeningBlocked(h);
     oldGate.resolve(true); await tick(); await expectOpeningBlocked(h);
     expect(h.location.hash).toBe("#tasks/overview"); expect(h.byId("parent-draft").value).toBe("New principal"); intact(h, parent);
@@ -426,7 +426,7 @@ test("overlapping same-feature leaves remain locked until every pending leave ha
   const h = await fixture(), parent = await h.mount(), first = deferred<boolean>(), second = deferred<boolean>();
   h.input("parent-draft", "Overlapping leaves"); let leaves = 0;
   parent.page.beforeLeave = () => ++leaves === 1 ? first.promise : second.promise;
-  h.button("Agents").click(); await tick(); h.button("资源").click(); await tick(); expect(leaves).toBe(2);
+  h.button("首页").click(); await tick(); h.button("我的账号").click(); await tick(); expect(leaves).toBe(2);
   first.resolve(false); await tick(); await expectOpeningBlocked(h); intact(h, parent);
   second.resolve(false); await tick();
   const next = editor(h), result = next.open(); await next.actions.cancel();

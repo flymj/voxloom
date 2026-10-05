@@ -41,7 +41,14 @@ export type WorkspaceRoute = {
 export type FeatureRoute = WorkspaceRoute | { page: "feature"; root: "account"; key: "account" }
   | { page: "feature"; root: "agents"; key: "agentWorkspace"; id: string };
 export type Route = { page: "list"; selected: string | null } | { page: "new" } | { page: "edit"; id: string }
-  | FeatureRoute | { page: "task"; id: string } | { page: "not-found" };
+  | FeatureRoute | { page: "task"; id: string } | { page: "home" } | { page: "not-found" };
+/**
+ * Who is reading the hash. `operator` keeps the original table. `participant`
+ * adds the home landing and the short `#tasks` form for personal tasks.
+ * `pending` is the state before the session is known: it accepts `#home` so a
+ * reload keeps it, and otherwise parses like `operator`.
+ */
+export type Audience = "operator" | "participant" | "pending";
 
 const notFound = (): Route => ({ page: "not-found" });
 const privateTaskId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -53,7 +60,13 @@ function identifier(encoded: string, query = false): string | null {
     return !value || value === "." || value === ".." || /[/\\\u0000-\u001f\u007f-\u009f]/u.test(value) ? null : value;
   } catch { return null; }
 }
-export function parseRoute(hash: string): Route {
+const personalTasksRoute = (): Route => ({ page: "feature", root: "tasks", view: "mine", key: "personalTasks" });
+export function parseRoute(hash: string, audience: Audience = "operator"): Route {
+  if (audience !== "operator" && hash === "#home") return { page: "home" };
+  if (audience === "participant") {
+    if (hash === "" || hash === "#") return { page: "home" };
+    if (hash === "#tasks" || hash === "#tasks/mine" || hash === "#personalTasks") return personalTasksRoute();
+  }
   if (hash === "" || hash === "#" || hash === "#agents") return { page: "list", selected: null };
   if (hash === "#agents/new") return { page: "new" };
   if (hash === "#account") return { page: "feature", root: "account", key: "account" };
@@ -91,14 +104,15 @@ export const agentWorkspaceHash = (id: string): string => {
   return identifier(encoded) === null || id === "new" ? "#not-found" : "#agents/" + encoded;
 };
 /** Unknown input is deliberately discarded, never retained as a return URL. */
-export function routeHash(route: Route): string {
+export function routeHash(route: Route, audience: Audience = "operator"): string {
   switch (route.page) {
+    case "home": return "#home";
     case "list": return agentListHash(route.selected);
     case "new": return "#agents/new";
     case "edit": return agentEditHash(route.id);
-    case "feature": return route.root === "account" ? "#account" : route.root === "agents" ? agentWorkspaceHash(route.id) : `#${route.root}/${route.view}`;
+    case "feature": return audience === "participant" && route.key === "personalTasks" ? "#tasks" : route.root === "account" ? "#account" : route.root === "agents" ? agentWorkspaceHash(route.id) : `#${route.root}/${route.view}`;
     case "task": return "#tasks/" + route.id;
     case "not-found": return "#not-found";
   }
 }
-export const canonicalHash = (hash: string): string => routeHash(parseRoute(hash));
+export const canonicalHash = (hash: string, audience: Audience = "operator"): string => routeHash(parseRoute(hash, audience), audience);

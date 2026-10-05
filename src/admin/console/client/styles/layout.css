@@ -19,6 +19,22 @@
 .sidebar-foot { margin-top: auto; padding: 12px 10px 0; font-size: 10px; color: var(--muted); }
 .sidebar-foot strong { display: block; margin: 4px 0; color: var(--ink); font-size: 11px; font-weight: 500; }
 .shell { min-width: 0; }
+/* Participant shell (09 rail): same sidebar/topbar, plus amber attention count, help line and a quiet footer. */
+.participant-shell .nav-count { font-size: 10px; color: var(--warning); }
+.rail-help { margin: 21px 10px 0; font-size: 10px; line-height: 1.9; color: var(--muted); }
+.rail-help span { display: block; }
+.rail-bottom { margin-top: auto; padding: 17px 0 0; }
+.rail-secondary { display: flex; flex-direction: column; }
+.rail-link { display: flex; align-items: center; gap: 8px; width: 100%; padding: 6px 9px; border-radius: 5px; text-align: left; font-size: 11px; color: var(--muted); }
+.rail-link svg { width: 15px; height: 15px; color: #8a9aa8; }
+.rail-link:hover { background: #e4ebef; color: var(--ink); }
+.rail-link.active { color: var(--accent); font-weight: 600; }
+.rail-link.active svg { color: var(--accent); }
+.rail-person { display: flex; align-items: center; gap: 8px; margin-top: 10px; padding: 13px 9px 0; border-top: 1px solid #d5dfe5; }
+.rail-person strong { display: block; font-size: 11px; font-weight: 550; overflow-wrap: anywhere; }
+.rail-person small { display: block; font-size: 9px; color: var(--muted); }
+.rail-person .avatar { width: 27px; height: 27px; flex-shrink: 0; font-size: 11px; color: #526e7b; }
+.participant-home { min-height: 0; }
 .topbar { height: 54px; display: flex; align-items: center; gap: 16px; padding: 0 24px; background: var(--surface); border-bottom: 1px solid var(--line); }
 .breadcrumbs { display: flex; align-items: center; gap: 10px; min-width: 0; margin-right: auto; color: var(--muted); font-size: 11px; }
 .breadcrumbs b { color: var(--ink); font-weight: 550; }
@@ -90,7 +106,9 @@
   .sidebar .brand { padding: 0; }
   .nav, .primary-nav { flex-direction: row; align-items: center; flex-wrap: wrap; margin-top: 10px; overflow-y: visible; }
   .nav a, .nav button, .primary-nav a, .primary-nav button { width: auto; }
-  .nav hr, .primary-nav hr, .nav-section, .workspace-label, .sidebar-foot { display: none; }
+  .nav hr, .primary-nav hr, .nav-section, .workspace-label, .sidebar-foot, .rail-help, .rail-person { display: none; }
+  .rail-bottom { margin-top: 6px; padding: 0; }
+  .rail-link { width: auto; }
   .page, .feature-page { padding: 18px 16px; }
   .topbar { height: 49px; padding: 0 14px; }
   .workspace-grid.has-detail .list-panel { display: none; }
