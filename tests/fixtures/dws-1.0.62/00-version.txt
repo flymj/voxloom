@@ -1,0 +1,6 @@
+Version:        v1.0.62
+Edition:        open
+Build:          2026-09-16T08:35:04Z
+Commit:         70323e14
+Architecture:   MCP Static Endpoint Mode
+Go:             1.24+

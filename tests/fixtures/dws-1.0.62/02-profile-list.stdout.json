@@ -1,0 +1,22 @@
+{
+  "success": true,
+  "currentProfile": "CORP_A:USER_A",
+  "profiles": [
+    {
+      "profile": "CORP_A:USER_A",
+      "corpId": "CORP_A",
+      "corpName": "<redacted-text-1:S>",
+      "userId": "USER_A",
+      "userName": "<redacted-text-2:S>",
+      "clientId": "ID_A",
+      "status": "active",
+      "expiresAt": "2026-10-06T00:30:30+08:00",
+      "refreshExpAt": "<token-2>",
+      "lastLoginAt": "2026-10-05T22:30:31+08:00",
+      "lastUsedAt": "2026-10-05T22:30:31+08:00",
+      "isPrimary": false,
+      "isCurrent": true,
+      "isOrgCurrent": true
+    }
+  ]
+}

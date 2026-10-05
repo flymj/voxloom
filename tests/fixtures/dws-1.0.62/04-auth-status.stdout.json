@@ -1,0 +1,12 @@
+{
+  "success": true,
+  "authenticated": true,
+  "token_valid": true,
+  "refresh_token_valid": true,
+  "expires_at": "2026-10-06T00:30:30.844698+08:00",
+  "refresh_expires_at": "<token-1>",
+  "corp_id": "CORP_A",
+  "corp_name": "<redacted-text-1:S>",
+  "user_id": "USER_A",
+  "user_name": "<redacted-text-2:S>"
+}

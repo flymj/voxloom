@@ -1,0 +1,29 @@
+{
+  "result": [
+    {
+      "isAdmin": false,
+      "orgEmployeeModel": {
+        "corpId": "CORP_A",
+        "depts": [
+          {
+            "deptId": 1001,
+            "deptName": "<redacted-text-3:S>",
+            "deptPathName": "<redacted-text-4:M>"
+          }
+        ],
+        "hasSubordinate": true,
+        "labels": [],
+        "orgAuthEmail": null,
+        "orgEmail": "<email>",
+        "orgMasterDisplayName": "<redacted-text-5:S>",
+        "orgMasterUserId": "USER_B",
+        "orgName": "<redacted-text-1:S>",
+        "orgUserMobile": "<phone>",
+        "orgUserName": "<redacted-text-2:S>",
+        "stateCode": "86",
+        "userId": "USER_A"
+      }
+    }
+  ],
+  "success": true
+}

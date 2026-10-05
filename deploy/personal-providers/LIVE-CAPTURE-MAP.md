@@ -1,5 +1,30 @@
 # LIVE-CAPTURE 对照表
 
+## 2026-10-05 真实捕获状态
+
+DWS v1.0.62（commit 70323e14）的 00-04 已用真实脱敏输出验证，夹具在 `tests/fixtures/dws-1.0.62/`（回归测试 `tests/personal-dws-real-trace.test.ts`）。夹具中 `callerUmt` 与用户码已换成合成值（见该目录 README）。
+
+| 项 | 状态 | 确认它的夹具 |
+|---|---|---|
+| #1/#2 总述（提示/login/profile/get-self/auth status 形状） | 已证实（针对有效登录） | 01-04 |
+| #5 get-self 信封 `{result:[…]}` | LIVE-CONFIRMED 2026-10-05 | 03-get-self.stdout.json |
+| #6 `result[]` 数组，元素含 `orgEmployeeModel` | LIVE-CONFIRMED 2026-10-05 | 03-get-self.stdout.json |
+| #7 用户 id 为 `userId`、姓名为 `orgUserName`、自带 `corpId` | LIVE-CONFIRMED 2026-10-05 | 03-get-self.stdout.json |
+| A 设备码提示（含轮询进度行、Step 3/4） | LIVE-CONFIRMED 2026-10-05 | 01-login.stderr.txt |
+| B 登录 stdout JSON（snake_case，`success:true`，`corp_id`/`user_id`） | LIVE-CONFIRMED 2026-10-05 | 01-login.stdout.json |
+| C profile list（`isCurrent`、`currentProfile`） | LIVE-CONFIRMED 2026-10-05 | 02-profile-list.stdout.json |
+| D `auth status` 有效时退出码 0（JSON 含 `authenticated:true`；健康检查只看退出码） | LIVE-CONFIRMED 2026-10-05（仅有效登录） | 04-auth-status.* |
+
+代码中保留的其他候选格式（`data` 信封、单对象 result、其他 id/姓名字段名）仍标 `LIVE-CAPTURE`，是未经证实的备选，待第二份样本再收紧。`dws-driver.ts` 的标记（#3、#4）不变。
+
+版本字符串：真实输出为 `Version: v1.0.62`；代码只把 `"1.0.62"` 作为配置常量（`provider-environment.ts`、`auth-protocol.ts`），不与 `dws version` 输出比较，因此无不一致。后续 `trial check` 比较输出时需接受前缀 `v`。
+
+**仍待捕获**：`doc +search`（05）、`doc +fetch`（06）、`todo +remind` 回执（07，含钉钉里确实出现）、失效/撤销登录（08/09，`auth status` 与 get-self 的退出码和措辞）。对应下表 #3、#4、E。
+
+**OAuth 说明**：profile list 含 `clientId`，说明 DWS 使用自带的 OAuth 客户端，不需要钉钉应用凭据（AppKey/AppSecret）。
+
+---
+
 供下一轮拿到脱敏捕获后快速校正解析器。捕获文件名对应 `DWS-LIVE-CHECK.md` 的 Part A（`NN-名字.stdout.json / .stderr.txt / .exit.txt`）。行号为本次提交时的位置。
 
 代码里共有 **7** 处 `LIVE-CAPTURE` 标记（下表 1-7）；表后“未标记但同样未经实机验证”的 4 项来自 `dws-auth.ts:23` 的声明和 `detail.ts` 的 `searchHits`，一并列出。

@@ -21,8 +21,9 @@ import type { DwsProviderRuntime } from "./provider-runtime.ts";
  * positively confirmed closure. Nothing here stores or returns provider text: failures are fixed `dws_*` codes, and the
  * device challenge lives only in this object's memory.
  *
- * LIVE-CAPTURE assumptions (D7): the stderr prompt shape, the login/profile/get-self/auth-status JSON, and that
- * `auth status` exiting 0 means "still authorized" are source-derived, never observed.
+ * LIVE-CONFIRMED 2026-10-05 (tests/fixtures/dws-1.0.62/): the stderr prompt shape, the login/profile/get-self JSON, and
+ * `auth status` exiting 0 for a valid login. LIVE-CAPTURE (still unobserved): `auth status` and get-self behaviour for an
+ * expired or revoked login, so exit 0 meaning "still authorized" is only confirmed for the valid case.
  */
 
 const KEY = (userId: string) => `${userId}:dws`;
