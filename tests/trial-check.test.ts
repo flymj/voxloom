@@ -10,7 +10,7 @@ import { writeProvisionsRoot } from "../src/config/provisions.ts";
 import { requiredProbeIds } from "../src/executor/boundary-check.ts";
 import { runCli } from "../src/cli.ts";
 import {
-  parseDwsVersion, probeLinkSocket, renderTrialReport, runTrialCheck, type TrialDeps, type TrialItem, type TrialReport, type TrialRunOptions, type TrialRunResult,
+  parseDwsVersion, parseSystemdEnvironment, probeLinkSocket, renderTrialReport, runTrialCheck, type TrialDeps, type TrialItem, type TrialReport, type TrialRunOptions, type TrialRunResult,
 } from "../src/trial/check.ts";
 
 const cleanups: Array<() => void> = [];
@@ -77,7 +77,7 @@ function rig(): Rig {
     return { status: 127, stdout: "", timedOut: false, missing: true };
   };
   const deps: Partial<TrialDeps> = {
-    env, platform: "linux", uid: UID, agentUid: AGENT_UID, run, probeSocket: async () => "connected",
+    env, platform: "linux", uid: UID, agentUid: AGENT_UID, home: tmp("trial-home-"), run, probeSocket: async () => "connected",
     connectedAccounts: () => ({ kind: "count", count: 1 }),
   };
   return { root, codeDir, unit, linkDir, secretFile, dws, env, calls, deps };
@@ -87,7 +87,7 @@ const item = (report: TrialReport, id: string): TrialItem => {
   if (!found) throw new Error(`no item ${id}: ${report.items.map((i) => i.id).join(",")}`);
   return found;
 };
-const IDS = ["executor_code", "executor_unit", "executor_console_config", "executor_link_dir", "executor_secret", "executor_session",
+const IDS = ["config_source", "executor_code", "executor_unit", "executor_console_config", "executor_link_dir", "executor_secret", "executor_session",
   "boundary_report", "dws_binary", "dws_version", "dws_run_mode", "model_provisions", "dws_account", "personal_gate"];
 
 describe("healthy installation", () => {
@@ -96,7 +96,7 @@ describe("healthy installation", () => {
     const report = await runTrialCheck(r.root, r.deps);
     expect(report.items.map((i) => i.id)).toEqual(IDS);
     for (const i of report.items) expect(["ok", "warn"]).toContain(i.status);
-    expect(report.items.filter((i) => i.status === "warn").map((i) => i.id)).toEqual(["executor_session", "personal_gate"]);
+    expect(report.items.filter((i) => i.status === "warn").map((i) => i.id)).toEqual(["config_source", "executor_session", "personal_gate"]); // no Console config under the rig home: the shell env is used, and says so
     expect(report.ready).toBe(true);
     const text = renderTrialReport(report);
     expect(text).toContain("可以开始单用户试用");
@@ -390,6 +390,9 @@ describe("personal gate and account", () => {
     expect(migrate.fix).toContain("先启动一次 Console");
     expect((await acct(() => ({ kind: "no_store" }))).fix).toContain("先启动一次 Console");
     expect((await acct(() => ({ kind: "unavailable" }))).status).toBe("warn");
+    const busy = await acct(() => ({ kind: "busy" }));
+    expect(busy.status).toBe("warn");
+    expect(busy.detail).toContain("Console 正在写入，稍后重试");
   });
   test("the real read-only store: counts connected DWS accounts, no_store when absent, needs_migration for an older schema", async () => {
     const r = rig();
@@ -407,6 +410,13 @@ describe("personal gate and account", () => {
     const stale = item(await runTrialCheck(r.root, real), "dws_account");
     expect(stale.status).toBe("warn");
     expect(stale.fix).toContain("先启动一次 Console");
+    // A lone -journal sidecar means a live writer: busy, not a migration (and nothing is touched).
+    const fresh = new Database(join(r.root, "control", "personal-tools.sqlite")); fresh.exec("PRAGMA user_version=7"); fresh.close();
+    writeFileSync(join(r.root, "control", "personal-tools.sqlite-journal"), "live writer", { mode: 0o600 });
+    const busy = item(await runTrialCheck(r.root, real), "dws_account");
+    expect(busy.status).toBe("warn");
+    expect(busy.detail).toContain("Console 正在写入，稍后重试");
+    expect(busy.fix ?? "").not.toContain("先启动一次 Console");
   });
 });
 
@@ -472,15 +482,15 @@ describe("CLI", () => {
     clear();
     const root = tmp("trial-cli-");
     const before = treeHash(root);
-    const human = await runCli(["--data-dir", root, "trial", "check"]);
+    const human = await runCli(["--data-dir", root, "trial", "check", "--shell-env"]);
     expect(human.code).toBe(1);
     expect(human.stdout).toContain("还不能试用");
-    const json = await runCli(["--data-dir", root, "trial", "check", "--json"]);
+    const json = await runCli(["--data-dir", root, "trial", "check", "--shell-env", "--json"]);
     expect(json.code).toBe(1);
     const parsed = JSON.parse(json.stdout) as { items: TrialItem[]; ready: boolean };
     expect(parsed.ready).toBe(false);
     expect(parsed.items.map((i) => i.id)).toEqual(IDS);
-    const trailing = await runCli(["trial", "check", "--data-dir", root, "--json"]);
+    const trailing = await runCli(["trial", "check", "--shell-env", "--data-dir", root, "--json"]);
     expect(JSON.parse(trailing.stdout).items.length).toBe(IDS.length);
     expect(treeHash(root)).toBe(before);
   });
@@ -580,5 +590,127 @@ describe("rehearsal mode (T5)", () => {
       expect(json.code).toBe(parsed.ready ? 0 : 1);
     } finally { if (saved === undefined) delete process.env.VOXLOOM_PERSONAL_REHEARSAL; else process.env.VOXLOOM_PERSONAL_REHEARSAL = saved; }
     expect(treeHash(root)).toBe(before);
+  });
+});
+
+describe("config source: the Console's own config wins over the shell", () => {
+  /** The rig's healthy values, moved out of the shell and into the Console's Linux drop-in (some keys quoted, one on a second drop-in). */
+  function linuxConsole(r: Rig) {
+    const home = r.deps.home!;
+    const dir = join(home, ".config", "systemd", "user", "voxloom-console.service.d");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "executor.conf"), [
+      "[Service]", "# a comment",
+      `Environment=VOXLOOM_EXECUTOR_LINK_DIR=${r.linkDir}`, `Environment="VOXLOOM_EXECUTOR_SECRET_FILE=${r.secretFile}" VOXLOOM_EXECUTOR_LINK_GROUP_GID=${GID}`,
+      `Environment=VOXLOOM_EXECUTOR_CODE_DIR=${r.codeDir}`, "Environment=UNRELATED=1",
+    ].join("\n"));
+    writeFileSync(join(dir, "zz-dws.conf"), `[Service]\nEnvironment=VOXLOOM_DWS_BINARY=${r.dws} VOXLOOM_DWS_SHA256=${sha("#!/bin/sh\necho dws\n")}\n`);
+  }
+  const shellOnly = (r: Rig, extra: Record<string, string> = {}) => ({ ...r.deps, env: { VOXLOOM_EXECUTOR_UNIT_PATH: r.env.VOXLOOM_EXECUTOR_UNIT_PATH!, ...extra } });
+
+  test("Linux: values come from the drop-ins, an empty shell is not needed, and the source item says which files were read", async () => {
+    const r = rig(); linuxConsole(r);
+    const report = await runTrialCheck(r.root, shellOnly(r));
+    const source = item(report, "config_source");
+    expect(source.status).toBe("ok");
+    expect(source.detail).toContain("executor.conf");
+    expect(source.detail).toContain("zz-dws.conf");
+    for (const id of ["executor_code", "executor_console_config", "executor_link_dir", "executor_secret", "dws_binary", "dws_version"]) expect(item(report, id).status).toBe("ok");
+    expect(report.items.filter((i) => i.id.startsWith("config_diff_"))).toEqual([]);
+    expect(report.ready).toBe(true);
+  });
+
+  test("a shell value that differs from the Console config gets a warning per key, and the Console value is what is checked", async () => {
+    const r = rig(); linuxConsole(r);
+    const bogus = join(tmp("trial-bogus-"), "no-such-link-dir");
+    const report = await runTrialCheck(r.root, shellOnly(r, { VOXLOOM_EXECUTOR_LINK_DIR: bogus, VOXLOOM_DWS_BINARY: "/nonexistent/dws", VOXLOOM_EXECUTOR_LINK_GROUP: "some-group" }));
+    const diffs = report.items.filter((i) => i.id.startsWith("config_diff_"));
+    expect(diffs.map((i) => i.id).sort()).toEqual(["config_diff_VOXLOOM_DWS_BINARY", "config_diff_VOXLOOM_EXECUTOR_LINK_DIR", "config_diff_VOXLOOM_EXECUTOR_LINK_GROUP"]);
+    for (const d of diffs) expect(d.status).toBe("warn");
+    expect(item(report, "config_diff_VOXLOOM_EXECUTOR_LINK_DIR").detail).toContain(bogus);
+    expect(item(report, "config_diff_VOXLOOM_EXECUTOR_LINK_DIR").detail).toContain(r.linkDir);
+    expect(item(report, "config_diff_VOXLOOM_EXECUTOR_LINK_GROUP").detail).toContain("没有设置"); // the Console has no value: the shell's is ignored
+    expect(item(report, "executor_link_dir").status).toBe("ok"); // judged on the Console's directory, not the bogus shell one
+    expect(item(report, "dws_binary").status).toBe("ok");
+    expect(renderTrialReport(report)).toContain("⚠️ 配置差异 VOXLOOM_EXECUTOR_LINK_DIR");
+  });
+
+  test("a key the Console does not set is not borrowed from the shell", async () => {
+    const r = rig(); linuxConsole(r);
+    const dir = join(r.deps.home!, ".config", "systemd", "user", "voxloom-console.service.d");
+    writeFileSync(join(dir, "zz-dws.conf"), "[Service]\n"); // the Console has no DWS binary
+    const report = await runTrialCheck(r.root, { ...r.deps, env: { ...r.env } });
+    expect(item(report, "dws_binary").status).toBe("fail");
+    expect(item(report, "config_diff_VOXLOOM_DWS_BINARY").status).toBe("warn");
+  });
+
+  test("the rehearsal flag is read from the Console config too", async () => {
+    const r = rig(); linuxConsole(r);
+    const dir = join(r.deps.home!, ".config", "systemd", "user", "voxloom-console.service.d");
+    writeFileSync(join(dir, "rehearsal.conf"), "[Service]\nEnvironment=VOXLOOM_PERSONAL_REHEARSAL=1\n");
+    const report = await runTrialCheck(r.root, shellOnly(r));
+    expect(report.rehearsal).toBe(true);
+    expect((await runTrialCheck(r.root, shellOnly(r), { shellEnv: true })).rehearsal).toBe(false);
+  });
+
+  test("--shell-env forces the old behaviour: the shell's env only, and the item says so", async () => {
+    const r = rig(); linuxConsole(r);
+    const report = await runTrialCheck(r.root, r.deps, { shellEnv: true });
+    expect(item(report, "config_source").detail).toContain("--shell-env");
+    expect(report.items.filter((i) => i.id.startsWith("config_diff_"))).toEqual([]);
+    const empty = await runTrialCheck(r.root, shellOnly(r), { shellEnv: true });
+    expect(item(empty, "executor_console_config").status).toBe("fail"); // nothing in the shell, whatever the Console file says
+  });
+
+  test("no Console config file: falls back to the shell with a warning naming where it looked", async () => {
+    const r = rig();
+    const source = item(await runTrialCheck(r.root, r.deps), "config_source");
+    expect(source.status).toBe("warn");
+    expect(source.detail).toContain("voxloom-console.service");
+  });
+
+  test("macOS: the plist is read through plutil (injected runner); unreadable output falls back to the shell", async () => {
+    const r = rig();
+    const plist = join(r.deps.home!, "Library", "LaunchAgents", "com.voxloom.console.plist");
+    mkdirSync(join(plist, ".."), { recursive: true }); writeFileSync(plist, "<plist/>");
+    const calls: string[][] = [];
+    const json = JSON.stringify({ PATH: "/usr/bin", VOXLOOM_EXECUTOR_LINK_DIR: r.linkDir, VOXLOOM_EXECUTOR_SECRET_FILE: r.secretFile, VOXLOOM_EXECUTOR_LINK_GROUP_GID: String(GID), VOXLOOM_DWS_BINARY: r.dws });
+    const run = (stdout: string, status = 0) => async (command: string, args: readonly string[]): Promise<TrialRunResult> => {
+      if (command === "plutil") { calls.push([...args]); return { status, stdout, timedOut: false }; }
+      return { status: 0, stdout: "active\n", timedOut: false };
+    };
+    const report = await runTrialCheck(r.root, { ...r.deps, platform: "darwin", env: { VOXLOOM_DWS_BINARY: "/elsewhere/dws" }, run: run(json) });
+    expect(calls).toEqual([["-extract", "EnvironmentVariables", "json", "-o", "-", plist]]);
+    expect(item(report, "config_source").detail).toContain(plist);
+    expect(item(report, "executor_console_config").status).toBe("ok");
+    expect(item(report, "config_diff_VOXLOOM_DWS_BINARY").detail).toContain("/elsewhere/dws");
+    const bad = await runTrialCheck(r.root, { ...r.deps, platform: "darwin", env: {}, run: run("not json") });
+    expect(item(bad, "config_source").status).toBe("warn");
+    expect(item(bad, "config_source").detail).toContain("无法读取");
+    const failed = await runTrialCheck(r.root, { ...r.deps, platform: "darwin", env: {}, run: run("", 1) });
+    expect(item(failed, "config_source").detail).toContain("无法读取");
+  });
+
+  test("a Console VOXLOOM_DATA_DIR is only a hint: it applies without an explicit --data-dir and never overrides one", async () => {
+    const r = rig(); linuxConsole(r);
+    const other = tmp("trial-other-root-");
+    const dir = join(r.deps.home!, ".config", "systemd", "user", "voxloom-console.service.d");
+    writeFileSync(join(dir, "data.conf"), `[Service]\nEnvironment=VOXLOOM_DATA_DIR=${other}\n`);
+    expect(item(await runTrialCheck(r.root, shellOnly(r)), "model_provisions").status).toBe("fail"); // `other` holds no provisions
+    expect(item(await runTrialCheck(r.root, shellOnly(r), { dataDirExplicit: true }), "model_provisions").status).toBe("ok");
+  });
+
+  test("strictly read-only: reading the Console config creates and changes nothing under the home", async () => {
+    const r = rig(); linuxConsole(r);
+    const before = treeHash(r.deps.home!);
+    await runTrialCheck(r.root, shellOnly(r));
+    expect(treeHash(r.deps.home!)).toBe(before);
+  });
+});
+
+describe("parseSystemdEnvironment", () => {
+  test("handles quotes, escapes, several assignments, and skips malformed tokens", () => {
+    expect(parseSystemdEnvironment('A=1 "B=two words" C="x y" \'D=e f\' 9bad=1 noequals E=')).toEqual([["A", "1"], ["B", "two words"], ["C", "x y"], ["D", "e f"], ["E", ""]]);
+    expect(parseSystemdEnvironment("P=/a\\ b/c")).toEqual([["P", "/a b/c"]]);
   });
 });

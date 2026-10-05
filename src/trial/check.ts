@@ -15,7 +15,8 @@
  * do (service state, a connect-only socket probe that writes nothing).
  */
 import { createHash } from "node:crypto";
-import { lstatSync, readFileSync, statSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { connect as netConnect } from "node:net";
 import { join } from "node:path";
 import { PersonalControlError } from "../accounts/personal-tools/control-validation.ts";
@@ -31,6 +32,7 @@ import {
   evaluateBoundaryReport, installedUnitPath, type BoundaryReason,
 } from "../executor/boundary-check.ts";
 import { buildExecutorModelConfig } from "../executor/link-server.ts";
+import { resolvePaths } from "../config/paths.ts";
 
 export type TrialStatus = "ok" | "fail" | "warn" | "skip";
 export interface TrialItem { id: string; title: string; status: TrialStatus; detail: string; fix: string }
@@ -48,7 +50,7 @@ export interface TrialRunResult { status: number | null; stdout: string; timedOu
 export interface TrialRunOptions { env: Record<string, string>; timeoutMs: number; cwd?: string }
 export type SocketProbe = "connected" | "missing" | "denied" | "refused" | "timeout";
 export type ConnectedAccounts =
-  | { kind: "count"; count: number } | { kind: "needs_migration" } | { kind: "no_store" } | { kind: "unavailable" };
+  | { kind: "count"; count: number } | { kind: "needs_migration" } | { kind: "busy" } | { kind: "no_store" } | { kind: "unavailable" };
 
 export interface TrialDeps {
   env: Record<string, string | undefined>;
@@ -60,6 +62,15 @@ export interface TrialDeps {
   run: (command: string, args: readonly string[], options: TrialRunOptions) => Promise<TrialRunResult>;
   probeSocket: (socketPath: string) => Promise<SocketProbe>;
   connectedAccounts: (root: string) => ConnectedAccounts;
+  /** Home directory the Console's own config files are looked up under; defaults to `$HOME`, then the OS home. */
+  home?: string;
+}
+
+export interface TrialOptions {
+  /** `--shell-env`: check the shell's environment only, ignoring the Console's own config file. */
+  shellEnv?: boolean;
+  /** `--data-dir` was given explicitly: the Console's VOXLOOM_DATA_DIR is then never used as a hint. */
+  dataDirExplicit?: boolean;
 }
 
 export const EXPECTED_DWS_VERSION = "1.0.62";
@@ -117,6 +128,7 @@ export function readConnectedAccounts(root: string): ConnectedAccounts {
     return { kind: "count", count: store.countConnectedAccounts("dws") };
   } catch (error) {
     if (error instanceof PersonalRecoveryError) {
+      if (error.reason === "STORE_BUSY") return { kind: "busy" };
       if (error.reason === "STORE_NEEDS_MIGRATION" || error.reason === "NOTHING_TO_RECOVER") return { kind: "needs_migration" };
       return { kind: "unavailable" };
     }
@@ -130,6 +142,129 @@ function systemDeps(): TrialDeps {
     env: process.env, platform: process.platform, uid: process.getuid?.() ?? -1, now: Date.now,
     run: runCommand, probeSocket: probeLinkSocket, connectedAccounts: readConnectedAccounts,
   };
+}
+
+// ------------------------------------------------------------------ console config source
+
+/** The keys a Console process reads that this preflight evaluates. VOXLOOM_DATA_DIR is only a hint (see runTrialCheck). */
+export const CONSOLE_CONFIG_KEYS = [
+  "VOXLOOM_EXECUTOR_LINK_DIR", "VOXLOOM_EXECUTOR_LINK_GROUP", "VOXLOOM_EXECUTOR_LINK_GROUP_GID", "VOXLOOM_EXECUTOR_SECRET_FILE",
+  "VOXLOOM_EXECUTOR_CODE_DIR", "VOXLOOM_DWS_BINARY", "VOXLOOM_DWS_SHA256", "VOXLOOM_PERSONAL_PROVIDER_SANDBOX", "VOXLOOM_PERSONAL_REHEARSAL",
+  "VOXLOOM_DATA_DIR",
+] as const;
+const KNOWN_KEYS: ReadonlySet<string> = new Set(CONSOLE_CONFIG_KEYS);
+
+interface ConsoleConfig { kind: "found"; description: string; values: Record<string, string>; notes: string[] }
+type ConsoleConfigResult = ConsoleConfig | { kind: "none"; looked: string[] } | { kind: "unreadable"; path: string };
+
+/** Splits a systemd `Environment=` value into `KEY=VALUE` assignments. Tolerant: quotes, backslash escapes, anything odd is skipped. */
+export function parseSystemdEnvironment(value: string): Array<[string, string]> {
+  const tokens: string[] = [];
+  let current = ""; let quote: string | null = null; let started = false;
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value[i]!;
+    if (quote !== null) {
+      if (ch === quote) quote = null;
+      else if (ch === "\\" && i + 1 < value.length) { i += 1; current += value[i]; }
+      else current += ch;
+    } else if (ch === '"' || ch === "'") { quote = ch; started = true; }
+    else if (ch === " " || ch === "\t") { if (started || current !== "") tokens.push(current); current = ""; started = false; }
+    else if (ch === "\\" && i + 1 < value.length) { i += 1; current += value[i]; started = true; }
+    else { current += ch; started = true; }
+  }
+  if (started || current !== "") tokens.push(current);
+  const out: Array<[string, string]> = [];
+  for (const token of tokens) {
+    const eq = token.indexOf("=");
+    if (eq > 0 && /^[A-Za-z_][A-Za-z0-9_]*$/u.test(token.slice(0, eq))) out.push([token.slice(0, eq), token.slice(eq + 1)]);
+  }
+  return out;
+}
+
+function readTextIfPresent(path: string): string | null {
+  try { return readFileSync(path, "utf8"); } catch { return null; }
+}
+
+function linuxConsoleConfig(home: string): ConsoleConfigResult {
+  const base = join(home, ".config", "systemd", "user");
+  const unit = join(base, "voxloom-console.service");
+  const dropDir = join(base, "voxloom-console.service.d");
+  let dropIns: string[] = [];
+  try { dropIns = readdirSync(dropDir).filter((name) => name.endsWith(".conf")).sort().map((name) => join(dropDir, name)); } catch { /* no drop-in directory */ }
+  const files = [unit, ...dropIns].map((path) => ({ path, text: readTextIfPresent(path) })).filter((file): file is { path: string; text: string } => file.text !== null);
+  if (files.length === 0) return { kind: "none", looked: [unit, join(dropDir, "*.conf")] };
+  const values: Record<string, string> = {};
+  const notes: string[] = [];
+  for (const file of files) {
+    for (const raw of file.text.split(/\r?\n/u)) {
+      const line = raw.trim();
+      if (/^EnvironmentFile\s*=/u.test(line)) { notes.push("存在 EnvironmentFile=，其内容未被解析"); continue; }
+      const match = /^Environment\s*=(.*)$/u.exec(line);
+      if (!match) continue;
+      const assignments = parseSystemdEnvironment(match[1]!);
+      if (match[1]!.trim() === "") { for (const key of Object.keys(values)) delete values[key]; continue; } // an empty assignment resets the list
+      for (const [key, value] of assignments) if (KNOWN_KEYS.has(key)) values[key] = value;
+    }
+  }
+  return { kind: "found", description: files.map((file) => file.path).join("、"), values, notes: [...new Set(notes)] };
+}
+
+async function darwinConsoleConfig(home: string, deps: TrialDeps): Promise<ConsoleConfigResult> {
+  const path = join(home, "Library", "LaunchAgents", "com.voxloom.console.plist");
+  try { lstatSync(path); } catch { return { kind: "none", looked: [path] }; }
+  const result = await deps.run("plutil", ["-extract", "EnvironmentVariables", "json", "-o", "-", path], { env: minimalEnv(), timeoutMs: CHILD_TIMEOUT_MS });
+  if (result.status !== 0) return { kind: "unreadable", path };
+  let parsed: unknown;
+  try { parsed = JSON.parse(result.stdout); } catch { return { kind: "unreadable", path }; }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return { kind: "unreadable", path };
+  const values: Record<string, string> = {};
+  for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) if (KNOWN_KEYS.has(key) && typeof value === "string") values[key] = value;
+  return { kind: "found", description: path, values, notes: [] };
+}
+
+function readConsoleConfig(deps: TrialDeps): Promise<ConsoleConfigResult> | ConsoleConfigResult {
+  const home = deps.home ?? deps.env.HOME ?? homedir();
+  return deps.platform === "darwin" ? darwinConsoleConfig(home, deps) : linuxConsoleConfig(home);
+}
+
+/**
+ * Evaluates against the Console's own environment when its config file exists (it wins over the shell), and says so.
+ * Returns the environment to check, the extra items (source + one warning per differing key) and an optional data dir hint.
+ */
+async function resolveConfigSource(deps: TrialDeps, options: TrialOptions): Promise<{ env: TrialDeps["env"]; items: TrialItem[]; dataDirHint: string | null }> {
+  const title = "配置来源";
+  if (options.shellEnv === true) {
+    return { env: deps.env, dataDirHint: null,
+      items: [item("config_source", title, "ok", "按 --shell-env：只使用当前 shell 的环境，不读取 Console 的配置文件。Console 实际使用的环境可能与此不同。")] };
+  }
+  const config = await readConsoleConfig(deps);
+  const where = deps.platform === "darwin" ? "Console 的 LaunchAgent plist" : "Console 的 systemd 单元与 drop-in";
+  if (config.kind === "none") {
+    return { env: deps.env, dataDirHint: null,
+      items: [item("config_source", title, "warn", `没有找到 ${where}（${config.looked.join("、")}），使用当前 shell 的环境；若 Console 的环境与此不同，结果会不准。`,
+        "先安装并启动 Console，再运行本检查；或确认你的 shell 环境与 Console 一致。")] };
+  }
+  if (config.kind === "unreadable") {
+    return { env: deps.env, dataDirHint: null,
+      items: [item("config_source", title, "warn", `无法读取 ${where}：${config.path}，退回使用当前 shell 的环境。`, "检查该文件是否有效（plutil -lint），或用 --shell-env 明确使用 shell 环境。")] };
+  }
+  const env: Record<string, string | undefined> = { ...deps.env };
+  const diffs: TrialItem[] = [];
+  for (const key of CONSOLE_CONFIG_KEYS) {
+    if (key === "VOXLOOM_DATA_DIR") continue;
+    const shell = deps.env[key];
+    const console = config.values[key];
+    if (shell !== undefined && shell !== "" && shell !== console) {
+      diffs.push(item(`config_diff_${key}`, `配置差异 ${key}`, "warn",
+        `你的 shell 里是 ${shell}，Console 配置里${console === undefined ? "没有设置" : `是 ${console}`}；本检查按 Console 配置为准。`,
+        "要改变 Console 的行为，请修改 Console 配置并重启 Console；shell 里的值对 Console 无效。"));
+    }
+    if (console === undefined) delete env[key]; else env[key] = console;
+  }
+  const notes = config.notes.length > 0 ? `（${config.notes.join("；")}）` : "";
+  const source = item("config_source", title, "ok",
+    `按 ${where} 的配置检查：${config.description}${notes}${diffs.length > 0 ? `；${diffs.length} 项与你的 shell 不同（见下）` : ""}。`);
+  return { env, items: [source, ...diffs], dataDirHint: config.values.VOXLOOM_DATA_DIR ?? null };
 }
 
 // ------------------------------------------------------------------ helpers
@@ -270,7 +405,7 @@ async function checkSession(config: ResolvedExecutorConfig | null, deps: TrialDe
   const service = state === "active" ? "服务状态：运行中" : "服务状态：无法查询";
   return item("executor_session", title, "warn",
     `无法从命令行确认会话在线（为避免被误当作执行服务，不做带密钥证明的握手）。已做的只读探测：${service}；链接 socket 可连接（只连接，不发送数据）。`,
-    "在 Console 打开「我的账号」，个人任务能力不显示 personal_executor_unavailable 即表示会话已在线；若显示，重启执行服务后再看。");
+    "在 Console 打开「我的账号」，DWS 一行显示“dws：可用”即表示会话已在线；显示“dws：不可用（执行服务未在线）”时，重启执行服务后再看；显示“（隔离边界未验证）”时，重新运行边界验证。");
 }
 
 // ------------------------------------------------------------------ boundary report
@@ -408,6 +543,7 @@ function checkAccount(root: string, deps: TrialDeps): TrialItem {
       return result.count > 0 ? item("dws_account", title, "ok", `${result.count} 位用户已连接 DWS。`)
         : item("dws_account", title, "warn", "还没有用户连接 DWS。", "通过预检后，在 Console 的「我的账号」连接 DWS（设备码登录并核对身份）。");
     case "needs_migration": return item("dws_account", title, "warn", "个人任务控制库需要迁移，只读检查不会改动它，无法统计已连接账号。", start);
+    case "busy": return item("dws_account", title, "warn", "Console 正在写入，稍后重试。", "稍等几秒后重新运行本检查。");
     case "no_store": return item("dws_account", title, "warn", "个人任务控制库还不存在，尚无任何连接。", start);
     case "unavailable": return item("dws_account", title, "warn", "暂时无法只读打开控制库（可能正忙或版本不受支持），无法统计已连接账号。", "稍后重试；持续失败时查看 Console 日志。");
   }
@@ -469,11 +605,16 @@ function rehearsalGate(items: TrialItem[], realGate: TrialItem): TrialItem {
 
 // ------------------------------------------------------------------ entry points
 
-export async function runTrialCheck(root: string, overrides: Partial<TrialDeps> = {}): Promise<TrialReport> {
-  const deps: TrialDeps = { ...systemDeps(), ...overrides };
+export async function runTrialCheck(root: string, overrides: Partial<TrialDeps> = {}, options: TrialOptions = {}): Promise<TrialReport> {
+  const base: TrialDeps = { ...systemDeps(), ...overrides };
+  const source = await resolveConfigSource(base, options);
+  const deps: TrialDeps = { ...base, env: source.env };
+  if (options.dataDirExplicit !== true && source.dataDirHint !== null) {
+    try { root = resolvePaths(source.dataDirHint, {}).root; } catch { /* a bad hint is ignored */ }
+  }
   let config: ResolvedExecutorConfig | null = null;
   try { config = resolveExecutorConfig(undefined, deps.env); } catch { config = null; }
-  const items: TrialItem[] = [];
+  const items: TrialItem[] = [...source.items];
   items.push(checkCode(deps.env));
   items.push(checkUnit(deps.platform, deps.env));
   items.push(config === null

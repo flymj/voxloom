@@ -75,7 +75,11 @@ export function runPersonalRecover(input: { root: string; userId: string; provid
   try {
     root = realpathSync(input.root);
     if (statSync(root).uid !== (deps.uid ?? (() => process.geteuid?.() ?? -1))()) return report("not_admin", userId, provider, dryRun);
-  } catch { return report("store_unavailable", userId, provider, dryRun); }
+  } catch (error) {
+    // A data directory that does not exist holds no store: nothing to recover (and nothing is created).
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return report("nothing_to_recover", userId, provider, dryRun);
+    return report("store_unavailable", userId, provider, dryRun);
+  }
   const file = join(root, "control", "personal-tools.sqlite");
   if (!existsSync(file)) return report("nothing_to_recover", userId, provider, dryRun);
   // A dry run never opens the file writable: no busy probe (it needs a write connection), no migration, no session expiry.

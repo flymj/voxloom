@@ -424,7 +424,7 @@ describe("T4 trial wiring", () => {
     for (const args of [["--unwire-console", "--admin-user", "alice", "--admin-home", "/Users/alice", "--dry-run"], ["--uninstall", "--admin-user", "alice", "--admin-home", "/Users/alice", "--dry-run"]]) {
       const { status, out } = run(macos, args);
       expect(status).toBe(0);
-      for (const key of ["VOXLOOM_EXECUTOR_LINK_DIR", "VOXLOOM_EXECUTOR_LINK_GROUP", "VOXLOOM_EXECUTOR_SECRET_FILE", "VOXLOOM_DWS_BINARY", "VOXLOOM_DWS_SHA256", "VOXLOOM_PERSONAL_PROVIDER_SANDBOX"]) {
+      for (const key of ["VOXLOOM_EXECUTOR_LINK_DIR", "VOXLOOM_EXECUTOR_LINK_GROUP", "VOXLOOM_EXECUTOR_SECRET_FILE", "VOXLOOM_DWS_BINARY", "VOXLOOM_DWS_SHA256", "VOXLOOM_PERSONAL_PROVIDER_SANDBOX", "VOXLOOM_PERSONAL_REHEARSAL"]) {
         expect(out).toMatch(new RegExp(`sudo -n -u alice -- /usr/libexec/PlistBuddy .*Delete.*EnvironmentVariables:${key}`, "u"));
       }
       expect(out).toContain("launchctl bootstrap gui/");
@@ -526,6 +526,9 @@ esac`);
     const third = r.exec(["--wire-console-only", "--provider-sandbox", "required", "--dws-binary", "/Users/alice/bin/dws2", "--dws-sha256", "cd".repeat(32)]);
     expect(third.status, third.err).toBe(0);
     expect(readFileSync(r.file, "utf8")).toContain("VOXLOOM_DWS_BINARY=/Users/alice/bin/dws2");
+    // The rehearsal flag is written by deploy/launchd/install.sh, never by wiring, but unwire removes it with the rest.
+    expect(readFileSync(r.file, "utf8")).not.toContain("VOXLOOM_PERSONAL_REHEARSAL");
+    writeFileSync(r.file, readFileSync(r.file, "utf8") + "VOXLOOM_PERSONAL_REHEARSAL=1\n");
     // Unwire removes only the managed keys.
     const gone = r.exec(["--unwire-console"]);
     expect(gone.status, gone.err).toBe(0);

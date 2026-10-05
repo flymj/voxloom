@@ -481,17 +481,19 @@ export class PersonalControlStore {
    * Only a rollback-journal (DELETE mode, which `open` always leaves behind) schema-7 database with no `-wal`/`-journal` is read:
    * in that mode a read-only connection creates and modifies no file at all. A WAL-mode header or a `-wal`/`-shm`/`-journal` sidecar
    * means SQLite would have to create `-shm`/`-wal` or roll a hot journal back, so such a store is refused untouched
-   * (STORE_NEEDS_MIGRATION: let a normal open recover it). An older schema is refused the same way and never migrated.
+   * (STORE_NEEDS_MIGRATION: let a normal open recover it). A rollback `-journal` alone (a writer is mid-transaction) is STORE_BUSY. An older schema is refused the same way and never migrated.
    * The returned instance only supports `inspectProviderClaim` and `dryRunRecoverProviderClaim`; SQLite rejects any write on it.
    */
   static openReadOnly(platformRoot: string): PersonalControlStore {
     return guarded(() => {
       const path = storagePath(platformRoot, true);
-      for (const suffix of ["-wal", "-shm", "-journal"]) if (statIfPresent(path + suffix)) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
+      for (const suffix of ["-wal", "-shm"]) if (statIfPresent(path + suffix)) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
       const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
       const header = Buffer.alloc(100);
       try { readSync(fd, header, 0, 100, 0); } finally { closeSync(fd); }
       if (header[18] === 2 || header[19] === 2) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION"); // WAL-mode database
+      // Only a rollback `-journal` sidecar (WAL header and -wal/-shm already handled above): a live writer is mid-transaction. Busy, not a migration.
+      if (statIfPresent(path + "-journal")) throw new PersonalRecoveryError("STORE_BUSY");
       let db: Database | undefined;
       try {
         db = new Database(path, { readonly: true, create: false, strict: true });
@@ -653,6 +655,8 @@ export class PersonalControlStore {
   #usable(row: RequestRow, descriptor: FrozenAction, pin: PinRow): void {
     // Rehearsal seam: no real account exists or is consulted; the request's pins stay null for good.
     if (this.#rehearsalRow(row)) return;
+    // Defensive: a rehearsal row read by a real store stays inert even if its pins are somehow non-null.
+    if (isRehearsalSource(JSON.parse(row.source_json) as PersonalRequestSource)) fail("CONFLICT");
     if (pin.generation === null) fail("CONFLICT");
     const account = this.#binding(row.user_id, descriptor.provider, pin.generation);
     if (!samePrincipal(pin.identity_json, JSON.stringify(account.identity))
@@ -1409,6 +1413,8 @@ export class PersonalControlStore {
   #updatePin(userId: string, requestId: string, expectedRevision: number, p: PersonalProvider, generation: number, revalidate: boolean): PersonalTaskRequest {
     integer(expectedRevision); provider(p); integer(generation, 1);
     const row = this.#request(userId, requestId); this.#live(row);
+    // A rehearsal row never holds a real account pin, whatever mode this store is in: pinning would make it a live row.
+    if (isRehearsalSource(JSON.parse(row.source_json) as PersonalRequestSource)) fail("CONFLICT");
     const pin = this.#pin(requestId, p);
     if (row.revision !== expectedRevision || (revalidate ? pin.generation === null : pin.generation !== null)) fail("CONFLICT");
     const account = this.#binding(userId, p, generation);

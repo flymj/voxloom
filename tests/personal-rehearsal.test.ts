@@ -321,4 +321,23 @@ describe("rehearsal over the real executor child", () => {
       expect(db.query("SELECT count(*) AS n FROM personal_operations WHERE request_id=? AND released_at IS NOT NULL").get(id)).toEqual({ n: 1 });
     } finally { db.close(); }
   }, 180_000);
+  test("resuming a running rehearsal task conflicts even when a real DWS account is connected: no pin is ever written", async () => {
+    const f = await fixture({ scripts: { "RH-13": [create("RH-13")] } });
+    const id = (await f.service.createTask(A, f.input("RH-13"))).request.requestId;
+    const waiting = await f.until(id, waitingApproval); // running, parked on approval: tracked and not final
+    // A real connected account appears in the same database (second connection, as other suites do).
+    const side = PersonalControlStore.open(f.root, { isUserEnabled: () => true }); cleanups.push(() => side.close());
+    const claim = side.claimProvider(A, "dws", "auth", Date.now());
+    const attempt = randomUUID();
+    const { generation } = side.beginCandidate(claim, attempt, Date.now());
+    side.activateCandidate(claim, attempt, generation, { subjectId: "person", displayName: "Alice", organizationId: "org" }, [{ id: "dws", ready: true, reason: null }], Date.now());
+    side.releaseClaim(claim);
+    await expect(f.service.resumeTask(A, id, waiting.request.revision)).rejects.toMatchObject({ code: "CONFLICT" });
+    const db = new Database(join(f.root, "control/personal-tools.sqlite"), { readonly: true });
+    try {
+      expect(db.query("SELECT count(*) AS n FROM personal_request_accounts WHERE request_id=? AND generation IS NOT NULL").get(id)).toEqual({ n: 0 });
+      expect(db.query("SELECT count(*) AS n FROM personal_operations WHERE request_id=? AND binding_generation IS NOT NULL").get(id)).toEqual({ n: 0 });
+    } finally { db.close(); }
+    expect((await f.service.task(A, id)).request.revision).toBe(waiting.request.revision);
+  }, 180_000);
 });

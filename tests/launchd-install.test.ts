@@ -348,3 +348,95 @@ test("T4: --print-plists renders both plists on stdout without installing, and t
 test("T4: bash -n parses the launchd installer", () => {
   expect(spawnSync("bash", ["-n", join(import.meta.dir, "..", "deploy", "launchd", "install.sh")], { encoding: "utf8" }).status).toBe(0);
 });
+
+/** A plutil stub that answers the two `-extract` reads the installer makes from the plist XML itself, and records every call. */
+function plutilReader(f: ReturnType<typeof fixture>) {
+  f.executable("plutil", String.raw`printf "plutil %s\n" "$*" >> "$TEST_CALLS"
+if [ "$1" = "-extract" ]; then
+  file="$6"
+  [ -f "$file" ] || exit 1
+  case "$2" in
+    EnvironmentVariables.*)
+      awk -v k="\${2#EnvironmentVariables.}" '/<key>EnvironmentVariables<\/key>/{e=1} e && index($0,"<key>" k "</key>"){getline; sub(/.*<string>/,""); sub(/<\/string>.*/,""); print; f=1; exit} END{exit f?0:1}' "$file" ;;
+    EnvironmentVariables)
+      awk '/<key>EnvironmentVariables<\/key>/{e=1;next} e&&/<\/dict>/{exit} e&&/<key>/{k=$0;sub(/.*<key>/,"",k);sub(/<\/key>.*/,"",k);getline;v=$0;sub(/.*<string>/,"",v);sub(/<\/string>.*/,"",v);printf "%s\"%s\":\"%s\"",(n++?",":"{"),k,v} END{print "}"}' "$file" ;;
+    *) exit 1 ;;
+  esac
+fi`.replace('"\\${2#EnvironmentVariables.}"', '"${2#EnvironmentVariables.}"'));
+}
+const ALL_KEYS = [...Object.keys(trialVars), "VOXLOOM_EXECUTOR_CODE_DIR", "VOXLOOM_PERSONAL_REHEARSAL"];
+const wired = { ...trialVars, VOXLOOM_EXECUTOR_CODE_DIR: "/opt/voxloom-agent", VOXLOOM_PERSONAL_REHEARSAL: "1" };
+
+test("rehearsal: VOXLOOM_PERSONAL_REHEARSAL accepts exactly 1 and refuses anything else before writing", () => {
+  const f = fixture();
+  expect(f.run([], { VOXLOOM_PERSONAL_REHEARSAL: "1" }).status).toBe(0);
+  expect(f.plist("com.voxloom.console")).toContain("<key>VOXLOOM_PERSONAL_REHEARSAL</key>\n        <string>1</string>");
+  expect(f.plist("com.voxloom.serve")).not.toContain("VOXLOOM_PERSONAL_REHEARSAL");
+  for (const value of ["true", "0", "yes", "11", " 1"]) {
+    const g = fixture();
+    const result = g.run([], { VOXLOOM_PERSONAL_REHEARSAL: value });
+    expect({ value, status: result.status }).toEqual({ value, status: 64 });
+    expect(result.stderr).toContain("VOXLOOM_PERSONAL_REHEARSAL");
+    expect(existsSync(join(g.agents, "com.voxloom.console.plist"))).toBe(false);
+    expect(g.calls()).toBe("");
+  }
+});
+
+test("re-running keeps every wired console key (rehearsal included) that the environment does not supply", () => {
+  const f = fixture(); plutilReader(f);
+  expect(f.run([], wired).status).toBe(0);
+  const first = f.plist("com.voxloom.console");
+  for (const key of ALL_KEYS) expect(first).toContain(`<key>${key}</key>`);
+  const again = f.run();
+  expect(again.status, again.stderr).toBe(0);
+  expect(f.plist("com.voxloom.console")).toBe(first);
+  expect(again.stderr).toContain("keeping from the existing console plist");
+  expect(again.stderr).not.toContain("drop");
+  // --print-plists shows the same inherited rendering and still installs nothing.
+  const printed = f.run(["--print-plists"]);
+  expect(printed.status, printed.stderr).toBe(0);
+  for (const key of ALL_KEYS) expect(printed.stdout).toContain(`<key>${key}</key>`);
+});
+
+test("an environment value overrides the inherited one, and an empty-but-set variable clears just that key", () => {
+  const f = fixture(); plutilReader(f);
+  expect(f.run([], wired).status).toBe(0);
+  const other = "/opt/other/dws";
+  expect(f.run([], { VOXLOOM_DWS_BINARY: other, VOXLOOM_PERSONAL_REHEARSAL: "" }).status).toBe(0);
+  const console = f.plist("com.voxloom.console");
+  expect(console).toContain(`<string>${other}</string>`);
+  expect(console).not.toContain(trialVars.VOXLOOM_DWS_BINARY);
+  expect(console).not.toContain("VOXLOOM_PERSONAL_REHEARSAL");
+  for (const key of ALL_KEYS.filter((k) => k !== "VOXLOOM_PERSONAL_REHEARSAL")) expect(console).toContain(`<key>${key}</key>`);
+});
+
+test("a key the installer does not write is listed in a warning; --reset-console-env drops everything deliberately", () => {
+  const f = fixture(); plutilReader(f);
+  expect(f.run([], wired).status).toBe(0);
+  const path = join(f.agents, "com.voxloom.console.plist");
+  writeFileSync(path, readFileSync(path, "utf8").replace("        <key>VOXLOOM_CODING_EXECUTOR</key>", "        <key>MY_MANUAL_KEY</key>\n        <string>keep-me</string>\n        <key>VOXLOOM_CODING_EXECUTOR</key>"));
+  const warned = f.run();
+  expect(warned.status, warned.stderr).toBe(0);
+  expect(warned.stderr).toMatch(/warning: .*would drop.*MY_MANUAL_KEY/u);
+  expect(warned.stderr).toContain("--reset-console-env");
+  expect(warned.stderr).not.toMatch(/would drop[^\n]*VOXLOOM_DWS_BINARY/u); // the wired keys were kept, so they are not dropped
+  expect(f.plist("com.voxloom.console")).not.toContain("MY_MANUAL_KEY");
+
+  writeFileSync(path, readFileSync(path, "utf8").replace("        <key>VOXLOOM_CODING_EXECUTOR</key>", "        <key>MY_MANUAL_KEY</key>\n        <string>keep-me</string>\n        <key>VOXLOOM_CODING_EXECUTOR</key>"));
+  const reset = f.run(["--reset-console-env"]);
+  expect(reset.status, reset.stderr).toBe(0);
+  expect(reset.stderr).toMatch(/--reset-console-env: dropping .*MY_MANUAL_KEY/u);
+  for (const key of ALL_KEYS) expect(reset.stderr).toContain(key);
+  expect(f.plist("com.voxloom.console")).toBe(baselineConsolePlist(f));
+  expect(f.run(["--reset-console-env", "--remove"]).status).toBe(64);
+  expect(f.run(["--reset-console-env", "--status"]).status).toBe(64);
+});
+
+test("no variables and no existing console plist: byte-identical rendering and a silent installer", () => {
+  const f = fixture(); plutilReader(f);
+  const result = f.run();
+  expect(result.status, result.stderr).toBe(0);
+  expect(f.plist("com.voxloom.console")).toBe(baselineConsolePlist(f));
+  expect(result.stderr).toBe("");
+  expect(f.calls()).not.toContain("-extract");
+});
