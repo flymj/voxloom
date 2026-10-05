@@ -150,6 +150,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] app [--port N] [--host ADDR] [--public-origin ORIGIN] [--no-open]
   voxloom [--data-dir PATH] serve [--workbench-port N] [--workbench-host ADDR] [--public-origin ORIGIN]
   voxloom [--data-dir PATH] tick [--until-idle] [--max-jobs N] [--json]
+  voxloom [--data-dir PATH] personal recover --user UUID --provider dws [--dry-run] [--json]  # admin uid only; stop the console first
   voxloom [--data-dir PATH] doctor [--deep] [--json]
   voxloom version [--json]
   voxloom update [--check] [--yes] [--url URL] [--family-root PATH] [--set-url URL] [--json]`;
@@ -2532,6 +2533,17 @@ export async function runCli(
         await console.stop();
       }
       return success("VoxLoom console stopped", false);
+    }
+    if (command === "personal") {
+      if (args[0] !== "recover") throw new Error("unknown personal command");
+      const options = parseOptions(args.slice(1), ["--user", "--provider"], ["--dry-run"]);
+      const { runPersonalRecover, renderPersonalRecover } = await import("./accounts/personal-tools/recover.ts");
+      const report = runPersonalRecover({
+        root: invocation.paths.root, userId: required(options, "--user"), provider: required(options, "--provider"),
+        dryRun: options.flags.has("--dry-run"),
+      });
+      const rendered = success(invocation.json ? report : renderPersonalRecover(report), invocation.json);
+      return report.ok || report.code === "nothing_to_recover" ? rendered : { ...rendered, code: 1 };
     }
     if (command === "tick") {
       const options = parseOptions(args, ["--max-jobs"], ["--until-idle"]);

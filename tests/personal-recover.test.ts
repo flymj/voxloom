@@ -1,0 +1,153 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PersonalControlError, PersonalControlStore, PersonalRecoveryError } from "../src/accounts/personal-tools/control-store.ts";
+import { createPersonalCredentialDirs } from "../src/accounts/personal-tools/credential-dirs.ts";
+import { renderPersonalRecover, runPersonalRecover } from "../src/accounts/personal-tools/recover.ts";
+import { runCli } from "../src/cli.ts";
+
+const A = "11111111-1111-4111-8111-111111111111";
+const B = "22222222-2222-4222-8222-222222222222";
+const NOW = 1_700_000_000_000;
+const AFTER_CRASH_BOOT = NOW + 60_000; // a boot that began after the crashed session
+const identity = { subjectId: "person", organizationId: "org", displayName: "Alice" };
+const capabilities = [{ id: "dws" as const, ready: true, reason: null }];
+const stores: PersonalControlStore[] = [];
+const roots: string[] = [];
+const open = (path: string) => { const s = PersonalControlStore.open(path, { isUserEnabled: () => true }); stores.push(s); return s; };
+const admin = () => process.geteuid!();
+afterEach(() => {
+  for (const s of stores.splice(0)) try { s.close(); } catch { /* closed */ }
+  for (const r of roots.splice(0)) rmSync(r, { recursive: true, force: true });
+});
+
+/** Connected generation 1, then a live auth session whose process was started and never closed, then a crash. */
+function crashed() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "personal-recover-"))); roots.push(root);
+  const dirs = createPersonalCredentialDirs(root);
+  const first = open(root);
+  const c = first.claimProvider(A, "dws", "auth", NOW);
+  first.beginCandidate(c, "first", NOW);
+  first.activateCandidate(c, "first", 1, identity, capabilities, NOW);
+  first.releaseClaim(c);
+  dirs.ensureGenerationDir(A, "dws", 1);
+  const { session, claim } = first.reserveAuthSession(A, "dws", 60_000, NOW + 1);
+  const intent = first.armCandidate(claim, session.attemptId, session.generation, NOW + 2);
+  dirs.ensureGenerationDir(A, "dws", session.generation);
+  first.startClaimedProcess(intent, () => "supervisor-handle-0001", NOW + 3);
+  first.close(); stores.pop(); // crash: nothing was acknowledged
+  const reopened = open(root); // reopening expires the live session; the claim stays occupied
+  return { root, dirs, store: reopened, session, candidate: session.generation };
+}
+const deps = (boot = AFTER_CRASH_BOOT, uid = admin()) => ({ uid: () => uid, bootTimeMs: () => boot });
+const recover = (root: string, dryRun = false, d = deps()) => runPersonalRecover({ root, userId: A, provider: "dws", dryRun }, d);
+function claimBusy(store: PersonalControlStore) {
+  try { store.claimProvider(A, "dws", "auth", NOW + 10); return false; } catch (e) { return e instanceof PersonalControlError && e.code === "CONFLICT"; }
+}
+
+describe("operator recovery of an occupied provider claim", () => {
+  test("starting point: crash leaves the session expired and the claim occupied", () => {
+    const { store, session } = crashed();
+    expect(store.readAuthSession(A, session.sessionId, NOW + 4).status).toBe("expired");
+    expect(claimBusy(store)).toBe(true);
+  });
+
+  test("recovers: releases the claim, marks the session, removes ONLY the candidate dir, keeps the binding", () => {
+    const { root, dirs, store, session, candidate } = crashed();
+    store.close(); stores.pop();
+    const result = recover(root);
+    expect(result).toMatchObject({ ok: true, code: "recovered", intentsClosed: 1, generationsRemoved: 1, cleanupFailed: false });
+    expect(existsSync(join(dirs.root, A, "dws", `generation-${candidate}`))).toBe(false);
+    expect(existsSync(join(dirs.root, A, "dws", "generation-1"))).toBe(true);
+    const after = open(root);
+    expect(after.readAuthSession(A, session.sessionId)).toMatchObject({ errorCode: "operator_recovered", status: "expired" });
+    expect(after.accounts(A).find((a) => a.provider === "dws")).toMatchObject({ state: "connected", generation: 1, identity });
+    expect(after.reserveAuthSession(A, "dws", 60_000, Date.now()).session.status).toBe("active");
+    const text = renderPersonalRecover(result);
+    expect(text).toContain(A); expect(text).not.toContain(root);
+  });
+
+  test("a session still active in the store becomes failed/operator_recovered", () => {
+    const { root, store, session } = crashed();
+    const db = new Database(join(root, "control/personal-tools.sqlite"));
+    db.exec("UPDATE personal_auth_sessions SET status='active',error_code=NULL"); db.close();
+    const plan = store.inspectProviderClaim(A, "dws")!;
+    store.recoverProviderClaim(A, "dws", { ticket: plan.ticket, bootTimeMs: AFTER_CRASH_BOOT,
+      processes: plan.intents.map((i) => ({ nonce: i.nonce, supervisorHandle: i.supervisorHandle })) }, { now: NOW + 5 });
+    expect(store.readAuthSession(A, session.sessionId, NOW + 5)).toMatchObject({ status: "failed", errorCode: "operator_recovered" });
+  });
+
+  test("a process not provably older than this boot is refused and nothing changes", () => {
+    const { root, dirs, store, candidate } = crashed();
+    store.close(); stores.pop();
+    const result = recover(root, false, deps(NOW - 1_000));
+    expect(result).toMatchObject({ ok: false, code: "process_not_verified_gone" });
+    expect(existsSync(join(dirs.root, A, "dws", `generation-${candidate}`))).toBe(true);
+    expect(claimBusy(open(root))).toBe(true);
+  });
+
+  test("evidence that does not match the recorded refs is refused by the store", () => {
+    const { store } = crashed();
+    const plan = store.inspectProviderClaim(A, "dws")!;
+    expect(plan.intents).toHaveLength(1);
+    const reason = (e: Parameters<typeof store.recoverProviderClaim>[2]) => {
+      try { store.recoverProviderClaim(A, "dws", e); } catch (error) { return (error as PersonalRecoveryError).reason; }
+      return "none";
+    };
+    const good = { ticket: plan.ticket, bootTimeMs: AFTER_CRASH_BOOT, processes: plan.intents.map((i) => ({ nonce: i.nonce, supervisorHandle: i.supervisorHandle })) };
+    expect(reason({ ...good, processes: [{ nonce: plan.intents[0]!.nonce, supervisorHandle: "supervisor-handle-9999" }] })).toBe("EVIDENCE_MISMATCH");
+    expect(reason({ ...good, processes: [] })).toBe("EVIDENCE_MISMATCH");
+    expect(reason({ ...good, ticket: "other" })).toBe("EVIDENCE_MISMATCH");
+    expect(reason({ ...good, bootTimeMs: NOW })).toBe("PROCESS_NOT_VERIFIED_GONE");
+    expect(claimBusy(store)).toBe(true);
+    expect(reason(good)).toBe("none");
+    expect(claimBusy(store)).toBe(false);
+  });
+
+  test("--dry-run reports and changes nothing", () => {
+    const { root, dirs, store, candidate } = crashed();
+    store.close(); stores.pop();
+    const result = recover(root, true);
+    expect(result).toMatchObject({ ok: true, code: "would_recover", dryRun: true, intentsClosed: 1, generationsRemoved: 1 });
+    expect(existsSync(join(dirs.root, A, "dws", `generation-${candidate}`))).toBe(true);
+    const after = open(root);
+    expect(claimBusy(after)).toBe(true);
+    expect(after.inspectProviderClaim(A, "dws")!.intents).toHaveLength(1);
+  });
+
+  test("refuses a non-owner uid and a busy store", () => {
+    const { root, store } = crashed();
+    store.close(); stores.pop();
+    expect(recover(root, false, deps(AFTER_CRASH_BOOT, admin() + 1))).toMatchObject({ ok: false, code: "not_admin" });
+    const db = new Database(join(root, "control/personal-tools.sqlite"));
+    db.exec("BEGIN EXCLUSIVE");
+    try { expect(recover(root).code).toBe("console_running"); } finally { db.exec("ROLLBACK"); db.close(); }
+    expect(recover(root).code).toBe("recovered");
+  });
+
+  test("unknown user, unsupported provider and nothing to recover are clean messages", () => {
+    const { root, store } = crashed();
+    store.close(); stores.pop();
+    expect(runPersonalRecover({ root, userId: B, provider: "dws", dryRun: false }, deps())).toMatchObject({ ok: false, code: "nothing_to_recover" });
+    expect(runPersonalRecover({ root, userId: A, provider: "a1", dryRun: false }, deps()).code).toBe("invalid_input");
+    expect(runPersonalRecover({ root, userId: "not-a-uuid", provider: "dws", dryRun: false }, deps()).code).toBe("invalid_input");
+    expect(recover(root).code).toBe("recovered");
+    expect(recover(root).code).toBe("nothing_to_recover");
+    const empty = realpathSync(mkdtempSync(join(tmpdir(), "personal-recover-empty-"))); roots.push(empty);
+    expect(recover(empty).code).toBe("nothing_to_recover");
+    expect(existsSync(join(empty, "control"))).toBe(false);
+  });
+
+  test("the CLI parses its arguments", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "personal-recover-cli-"))); roots.push(root);
+    const ok = await runCli(["--data-dir", root, "personal", "recover", "--user", A, "--provider", "dws", "--dry-run", "--json"]);
+    expect(ok.code).toBe(0);
+    expect(JSON.parse(ok.stdout)).toMatchObject({ code: "nothing_to_recover", userId: A, provider: "dws", dryRun: true });
+    expect((await runCli(["--data-dir", root, "personal", "recover", "--provider", "dws"])).code).toBe(2);
+    expect((await runCli(["--data-dir", root, "personal", "recover", "--user", A, "--provider", "dws", "--bogus"])).code).toBe(2);
+    expect((await runCli(["--data-dir", root, "personal", "nope"])).code).toBe(2);
+    expect((await runCli(["--data-dir", root, "personal", "recover", "--user", A, "--provider", "a1"])).code).toBe(1);
+  });
+});
