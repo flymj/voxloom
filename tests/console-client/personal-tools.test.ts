@@ -119,7 +119,7 @@ test("Key metadata drops returned credentials and stale revoke controls cannot a
 test("task approval target/effect and selected external identity stay read-only and extra results are discarded", async () => {
   const value: any = task(); value.request.accountPins = [{ provider: "dws", generation: 3, identity: { subjectId: "external-person", displayName: "Selected worker", organizationId: "selected-org" } }];
   value.approvals = [{ operationId: tokenId, requestId: taskId, actionId: "dws.todo.self.create", digest: "b".repeat(64), provider: "dws", bindingGeneration: 3, approvalClass: "caller_exact", targetSummary: "Exact selected destination", effectSummary: "Create the requested TODO", approvalId: tokenId, operationRevision: 1, revision: 1, state: "pending", createdAt: 1700000000000, expiresAt }];
-  value.runtimeId = "PRIVATE_RUNTIME"; value.receipt = "PRIVATE_RECEIPT"; value.result = "PRIVATE_RESULT";
+  value.runtimeId = "PRIVATE_RUNTIME"; value.receipt = "PRIVATE_RECEIPT"; value.rawOutput = "PRIVATE_RESULT";
   const h = await tasksHarness(async () => value, taskId); await h.page.refresh(); expect(h.page.node.textContent).toContain("Exact selected destination"); expect(h.page.node.textContent).toContain("Create the requested TODO"); expect(h.page.node.textContent).toContain("Selected worker"); expect(h.page.node.textContent).toContain("external-person"); expect(h.page.node.textContent).not.toContain("PRIVATE");
   expect(h.calls.every(c => !c.options?.method)).toBe(true); expect(h.page.node.querySelectorAll("button").map((b: any) => b.textContent)).toEqual(["重新读取我的任务", "返回我的任务"]); h.dispose();
 });

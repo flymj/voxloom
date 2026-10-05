@@ -11,7 +11,7 @@ import type { PersonalExecutionPort } from "@aerie/agent-core/general-personal-t
 import type { PersonalActionDriver } from "../src/accounts/personal-tools/action-driver.ts";
 import { unavailablePersonalActionDriver } from "../src/accounts/personal-tools/action-driver.ts";
 import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
-import type { PersonalTaskView } from "../src/accounts/personal-tools/http-contract.ts";
+import { taskAttention, taskMatchesFilter, taskTitle, type PersonalTaskView } from "../src/accounts/personal-tools/http-contract.ts";
 import type { PersonalProvider } from "../src/accounts/personal-tools/model.ts";
 import { PersonalToolsService } from "../src/accounts/personal-tools/service.ts";
 import { resolvePaths } from "../src/config/paths.ts";
@@ -46,7 +46,7 @@ const answer: llmGateway.ModelStreamEvent[] = [
 ];
 const SHAPE = /admissionRef|proofDigest|credential|vox-inprocess|runtimeAssignment|executionRunId|runtimeRunId|"binding"|bearer|secret|password|access_?token/i;
 
-async function fixture(options: { scripts: Record<string, Step[]>; connect?: Array<[PersonalProvider, string]>; driver?: "fake" | "default" }) {
+async function fixture(options: { scripts: Record<string, Step[]>; finals?: Record<string, string>; connect?: Array<[PersonalProvider, string]>; driver?: "fake" | "default" }) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "personal-task-flow-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const paths = resolvePaths(root);
@@ -65,11 +65,14 @@ async function fixture(options: { scripts: Record<string, Step[]>; connect?: Arr
       try { for (const dir of readdirSync(base)) { mkdirSync(join(base, dir, "runtime-root"), { recursive: true }); writeFileSync(join(base, dir, "runtime-root", "seed.txt"), SEED); } } catch { /* none yet */ }
       const text = JSON.stringify(request.messages);
       const marker = Object.keys(options.scripts).find((m) => text.includes(m));
+      const finalText = marker === undefined ? undefined : options.finals?.[marker];
+      const last: llmGateway.ModelStreamEvent[] = finalText === undefined ? answer
+        : [{ kind: "model.content.delta", payload: { delta: finalText } }, { kind: "model.stop", payload: { reason: "stop" } }];
       if (!marker) { yield* answer; return; }
       requests.set(marker, [...(requests.get(marker) ?? []), request]);
       const index = request.messages.filter((m) => m.role === "tool").length;
       const step = options.scripts[marker]![index];
-      if (!step) { yield* answer; return; }
+      if (!step) { yield* last; return; }
       const names = request.tool_schemas.map(schemaName);
       const name = step.tool === "personal" ? names.find((n) => n.startsWith("personal_tools_execute")) : step.tool === "ask" ? "ask_user_question" : "read_file";
       expect(name).toBeDefined();
@@ -412,4 +415,92 @@ test("12 a rejected approval stays visible as rejected", async () => {
   await f.service.decideApproval(A, id, waiting.approvals[0]!.approvalId, waiting.approvals[0]!.revision, "reject");
   const done = await f.until(id, (v) => v.status === "completed");
   expect(done.approvals.map((a) => a.state)).toEqual(["rejected"]);
+}, 60_000);
+
+test("13 result: a completed run exposes its sanitized final text; every other state has none", async () => {
+  const dirty = "Final\u0007 answer " + "a".repeat(40) + " end\u0085";
+  const f = await fixture({ scripts: { "MARK-13": [], "MARK-Q13": [ASK], "MARK-L13": [], "MARK-E13": [] },
+    finals: { "MARK-13": dirty, "MARK-L13": "lorem ipsum ".repeat(3000), "MARK-E13": "   \u0007  " } });
+  const before = Date.now();
+  const created = await f.service.createTask(A, f.input("MARK-13"));
+  const done = await f.until(created.request.requestId, (v) => v.status === "completed");
+  expect(done.result).not.toBeNull();
+  expect(done.result!.text).toBe("Final answer [已隐藏] end");
+  expect(done.result!.completedAt).toBeGreaterThanOrEqual(before);
+  expect(done.result!.completedAt).toBeLessThanOrEqual(Date.now());
+  expect(done.attention).toBeNull();
+  expect(done.title).toBe("Task MARK-13");
+  expect((await f.service.tasks(A, 10)).find((t) => t.request.requestId === done.request.requestId)!.result).toEqual(done.result);
+  f.clean(done);
+  // bounded
+  const long = await f.service.createTask(A, f.input("MARK-L13"));
+  const longDone = await f.until(long.request.requestId, (v) => v.status === "completed");
+  expect(Array.from(longDone.result!.text).length).toBe(20_000);
+  // a blank final text is no result
+  const blank = await f.service.createTask(A, f.input("MARK-E13"));
+  expect((await f.until(blank.request.requestId, (v) => v.status === "completed")).result).toBeNull();
+  // parked and cancelled tasks carry no result
+  const asked = await f.service.createTask(A, f.input("MARK-Q13"));
+  const waiting = await f.until(asked.request.requestId, waitingInput);
+  expect(waiting.result).toBeNull();
+  await f.service.cancelTask(A, asked.request.requestId);
+  const cancelled = await f.until(asked.request.requestId, (v) => v.status === "cancelled");
+  expect(cancelled.result).toBeNull();
+}, 60_000);
+
+test("14 attention follows the status: reply, confirm, account, otherwise null", async () => {
+  const f = await fixture({ scripts: { "MARK-A14": [ASK], "MARK-B14": [create("MARK-B14")], "MARK-C14": [SEARCH] }, connect: [] });
+  const ask = await f.service.createTask(A, f.input("MARK-A14"));
+  expect((await f.until(ask.request.requestId, waitingInput)).attention).toBe("reply");
+  f.connect("dws");
+  const approve = await f.service.createTask(A, f.input("MARK-B14"));
+  expect((await f.until(approve.request.requestId, waitingApproval)).attention).toBe("confirm");
+  await f.service.cancelTask(A, approve.request.requestId);
+  expect((await f.until(approve.request.requestId, (v) => v.status === "cancelled")).attention).toBeNull();
+  // disconnect is not available to the test; a fresh user without a connection waits for the account
+  const other = await f.service.createTask(B, f.input("MARK-C14", B));
+  expect((await f.until(other.request.requestId, (v) => v.status === "waiting_for_account", B)).attention).toBe("account");
+  const statuses: PersonalTaskView["status"][] = ["waiting_for_account", "waiting_for_approval", "waiting_for_input", "queued", "running", "completed", "failed", "cancelled", "unknown", "unavailable"];
+  expect(statuses.map(taskAttention)).toEqual(["account", "confirm", "reply", null, null, null, null, null, null, null]);
+  expect(statuses.map((s) => (["attention", "running", "done"] as const).filter((x) => taskMatchesFilter(s, x)))).toEqual([
+    ["attention"], ["attention"], ["attention"], ["running"], ["running"], ["done"], ["done"], ["done"], ["running"], ["done"]]);
+  expect(statuses.every((s) => taskMatchesFilter(s, "all"))).toBe(true);
+}, 60_000);
+
+test("15 title is the first non-blank line, cleaned and bounded", () => {
+  expect(taskTitle("Summarize the roadmap")).toBe("Summarize the roadmap");
+  expect(taskTitle("\n  \n  First line  \nsecond line")).toBe("First line");
+  expect(taskTitle("a\u0007b\tc   d")).toBe("ab c d");
+  const long = taskTitle("x".repeat(500));
+  expect(Array.from(long).length).toBe(80);
+  expect(long.endsWith("…")).toBe(true);
+  expect(taskTitle("\u0007\u0007\n \n")).toBe("任务");
+});
+
+test("16 filters and summary count only the caller's tasks", async () => {
+  const f = await fixture({ scripts: { "MARK-A16": [ASK], "MARK-B16": [create("MARK-B16")], "MARK-C16": [], "MARK-D16": [], "MARK-X16": [] }, connect: [["dws", A], ["dws", B]] });
+  const a = await f.service.createTask(A, f.input("MARK-A16"));
+  const b = await f.service.createTask(A, f.input("MARK-B16"));
+  const c = await f.service.createTask(A, f.input("MARK-C16"));
+  const d = await f.service.createTask(A, f.input("MARK-D16"));
+  const x = await f.service.createTask(B, f.input("MARK-X16", B));
+  await f.until(a.request.requestId, waitingInput);
+  await f.until(b.request.requestId, waitingApproval);
+  await f.until(c.request.requestId, (v) => v.status === "completed");
+  await f.until(d.request.requestId, (v) => v.status === "completed");
+  await f.until(x.request.requestId, (v) => v.status === "completed", B);
+  await f.service.cancelTask(A, d.request.requestId);
+  await f.until(d.request.requestId, (v) => v.status === "completed" || v.status === "cancelled");
+  const ids = async (filter?: "all" | "attention" | "running" | "done", limit = 20) =>
+    (await f.service.tasks(A, limit, ...(filter === undefined ? [] : [filter]))).map((t) => t.request.requestId).sort();
+  const sorted = (...tasks: Array<{ request: { requestId: string } }>) => tasks.map((t) => t.request.requestId).sort();
+  expect(await ids()).toEqual(sorted(a, b, c, d));
+  expect(await ids("all")).toEqual(sorted(a, b, c, d));
+  expect(await ids("attention")).toEqual(sorted(a, b));
+  expect(await ids("running")).toEqual([]);
+  expect(await ids("done")).toEqual(sorted(c, d));
+  expect(await ids("done", 1)).toHaveLength(1);
+  expect(await f.service.taskSummary(A)).toEqual({ all: 4, attention: 2, running: 0, done: 2 });
+  expect(await f.service.taskSummary(B)).toEqual({ all: 1, attention: 0, running: 0, done: 1 });
+  expect(await f.service.taskSummary("33333333-3333-4333-8333-333333333333")).toEqual({ all: 0, attention: 0, running: 0, done: 0 });
 }, 60_000);

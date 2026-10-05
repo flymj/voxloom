@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { agentServiceProfileSchema, type AgentServiceProfile } from "../../domain.ts";
 import type { PersonalAccountView, PersonalApprovalView, PersonalProvider, PersonalRequestAgent, PersonalTaskRequest } from "./model.ts";
 
 /** Cookie-only parent session lookup. Never bind this port to a model or worker. */
@@ -33,6 +34,63 @@ export interface PersonalTaskView {
   input: string;
   /** The Runtime's question, only while `status` is `waiting_for_input`; otherwise null. Never a ref or digest. */
   question: string | null;
+  /**
+   * Final text of a completed run, sanitized like `question` and capped at {@link RESULT_TEXT_MAX} characters; otherwise null.
+   * Held in process memory only: it is lost on restart, after which a completed task reports `result: null`.
+   */
+  result: { text: string; completedAt: number } | null;
+  /** What the owner must do next. Always derived from `status` with {@link taskAttention}. */
+  attention: PersonalTaskAttention | null;
+  /** Short display title derived from `input` with {@link taskTitle}. */
+  title: string;
+}
+export type PersonalTaskStatus = PersonalTaskView["status"];
+export type PersonalTaskAttention = "reply" | "confirm" | "account";
+export type PersonalTaskFilter = "all" | "attention" | "running" | "done";
+export const PERSONAL_TASK_FILTERS = ["all", "attention", "running", "done"] as const satisfies readonly PersonalTaskFilter[];
+export interface PersonalTaskSummary { all: number; attention: number; running: number; done: number }
+/** Stored in `result.text` at most; the view rejects anything longer. */
+export const RESULT_TEXT_MAX = 20_000;
+export const TITLE_MAX = 80;
+/** Summary and filtered lists scan this many of the newest tasks (the store maximum). */
+export const SUMMARY_SCAN_LIMIT = 100;
+
+export function taskAttention(status: PersonalTaskStatus): PersonalTaskAttention | null {
+  switch (status) {
+    case "waiting_for_input": return "reply";
+    case "waiting_for_approval": return "confirm";
+    case "waiting_for_account": return "account";
+    default: return null;
+  }
+}
+/** `attention` = needs the owner; `running` = queued/running/unknown; `done` = every terminal status. */
+export function taskMatchesFilter(status: PersonalTaskStatus, filter: PersonalTaskFilter): boolean {
+  switch (filter) {
+    case "all": return true;
+    case "attention": return taskAttention(status) !== null;
+    case "running": return status === "queued" || status === "running" || status === "unknown";
+    case "done": return status === "completed" || status === "failed" || status === "cancelled" || status === "unavailable";
+  }
+}
+/** First non-blank line of the request, controls removed and whitespace collapsed, at most {@link TITLE_MAX} characters. */
+export function taskTitle(input: string): string {
+  for (const line of input.split(/\r\n|[\n\r\u2028\u2029]/u)) {
+    const cleaned = line.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/gu, "").replace(/\s+/gu, " ").trim();
+    if (cleaned === "") continue;
+    const chars = Array.from(cleaned);
+    return chars.length <= TITLE_MAX ? cleaned : chars.slice(0, TITLE_MAX - 1).join("").trimEnd() + "…";
+  }
+  return "任务";
+}
+
+/** One Agent the caller may start a task with. A projection of the chat directory: no definition, model, skills, resources or paths. */
+export interface PersonalAgentView {
+  ownerAccountId: string;
+  agentId: string;
+  revision: number;
+  name: string;
+  access: "off" | "registered" | "public";
+  serviceProfile: AgentServiceProfile | null;
 }
 
 /**
@@ -50,7 +108,10 @@ export interface PersonalHttpService {
   callback(userId: string, sessionId: string, callbackUrl: string): Promise<PersonalAuthSessionView>;
   cancelAuth(userId: string, sessionId: string): Promise<void>;
   createTask(userId: string, input: PersonalTaskCreateInput): Promise<PersonalTaskView>;
-  tasks(userId: string, limit: number): Promise<PersonalTaskView[]>;
+  /** `filter` is passed only when the browser asked for one. The service filters the caller's recent tasks, then applies `limit`. */
+  tasks(userId: string, limit: number, filter?: PersonalTaskFilter): Promise<PersonalTaskView[]>;
+  /** Counts over the caller's most recent {@link SUMMARY_SCAN_LIMIT} tasks. */
+  taskSummary(userId: string): Promise<PersonalTaskSummary>;
   task(userId: string, taskId: string): Promise<PersonalTaskView>;
   resumeTask(userId: string, taskId: string, expectedRevision: number): Promise<PersonalTaskView>;
   replyTask(userId: string, taskId: string, expectedRevision: number, message: string): Promise<PersonalTaskView>;
@@ -140,5 +201,18 @@ export const personalTaskSchema = z.object({
   // Bounded owner-private review batch. Larger histories need a future explicit pagination contract.
   approvals: z.array(approval).max(100), input: taskInput,
   question: z.string().min(1).max(6_000).nullable(),
+  result: z.object({ text: z.string().min(1).max(RESULT_TEXT_MAX)
+    .refine(value => value.isWellFormed() && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(value)), completedAt: integer }).strict().nullable(),
+  attention: z.enum(["reply", "confirm", "account"]).nullable(),
+  title: text(TITLE_MAX * 2),
 }).strict().refine(value => value.approvals.every(item => item.requestId === value.request.requestId)
-  && (value.question === null || value.status === "waiting_for_input")) satisfies z.ZodType<PersonalTaskView>;
+  && (value.question === null || value.status === "waiting_for_input")
+  && (value.result === null || value.status === "completed")
+  && value.attention === taskAttention(value.status)) satisfies z.ZodType<PersonalTaskView>;
+export const personalTaskFilterSchema = z.enum(PERSONAL_TASK_FILTERS);
+export const personalTaskSummarySchema = z.object({ all: integer, attention: integer, running: integer, done: integer }).strict() satisfies z.ZodType<PersonalTaskSummary>;
+export const personalAgentSchema = z.object({
+  ownerAccountId: personalUuidSchema, agentId: text(), revision: integer, name: text(120),
+  access: z.enum(["off", "registered", "public"]), serviceProfile: agentServiceProfileSchema.nullable(),
+}).strict() satisfies z.ZodType<PersonalAgentView>;
+export const personalAgentsSchema = z.array(personalAgentSchema).max(500);

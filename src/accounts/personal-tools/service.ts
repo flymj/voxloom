@@ -12,7 +12,10 @@ import { PersonalControlStore } from "./control-store.ts";
 import { catalogAction, fail, guarded } from "./control-validation.ts";
 import { createPersonalParentPort, type PersonalRunRegistry, type PersonalWaiters } from "./parent-port.ts";
 import { generalPolicyInput, registerVoxPersonalInspection } from "./runtime-catalog.ts";
-import { personalTaskCreateSchema, type PersonalAuthSessionView, type PersonalHttpService, type PersonalTaskCreateInput, type PersonalTaskView } from "./http-contract.ts";
+import {
+  personalTaskCreateSchema, RESULT_TEXT_MAX, SUMMARY_SCAN_LIMIT, taskAttention, taskMatchesFilter, taskTitle,
+  type PersonalAuthSessionView, type PersonalHttpService, type PersonalTaskCreateInput, type PersonalTaskFilter, type PersonalTaskSummary, type PersonalTaskView,
+} from "./http-contract.ts";
 import type {
   PersonalAccountView, PersonalProvider, PersonalRequestAgent, PersonalRuntimeClaim, PersonalTaskPolicy, PersonalTaskRequest,
 } from "./model.ts";
@@ -103,6 +106,8 @@ interface Tracked {
   waitingForInput: boolean;
   /** The Runtime's suspension text while parked; cleared on reply and finish. */
   question: string | null;
+  /** Final text of the run that completed, set just before `#finish`; moves to `#finals` when the task retires. */
+  result: PersonalTaskView["result"];
   replies: number;
 }
 
@@ -127,6 +132,14 @@ function safeQuestion(text: string): string | null {
   return bounded === "" ? null : bounded;
 }
 
+/** The owner-visible final result: same safety treatment as {@link safeQuestion}, with the larger result cap. Null when nothing is left. */
+function safeResult(text: string): string | null {
+  const cleaned = text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/gu, "")
+    .replace(/[A-Za-z0-9_-]{32,}/g, "[已隐藏]").trim();
+  const bounded = Array.from(cleaned).slice(0, RESULT_TEXT_MAX).join("");
+  return bounded === "" ? null : bounded;
+}
+
 const ownerRevoked = "personal_request_revoked";
 
 /**
@@ -141,7 +154,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #tracked = new Map<string, Tracked>();
   readonly #byClient = new Map<string, Tracked>();
   /** Bounded record of final statuses of runs that ended in this process (oldest dropped first). */
-  readonly #finals = new Map<string, Final>();
+  readonly #finals = new Map<string, { final: Final; result: PersonalTaskView["result"] }>();
   readonly #runs: PersonalRunRegistry | null = null;
   readonly #waiters: PersonalWaiters | null = null;
   readonly #hostOptions: PersonalHostOptions | null = null;
@@ -269,7 +282,7 @@ export class PersonalToolsService implements PersonalHttpService {
     const tracked: Tracked = {
       userId, requestId: request.requestId, clientRequestId: `voxloom:${correlationId}`, claim, connection: {},
       maxWallSeconds: 300, runtimeRunId: null, ref: null, hook: null, runRef: null, dispatching: null, bound: false, retired: false, final: null,
-      input: null, deadlineAt: 0, waitingForInput: false, question: null, replies: 0,
+      input: null, deadlineAt: 0, waitingForInput: false, question: null, result: null, replies: 0,
     };
     this.#tracked.set(tracked.requestId, tracked);
     this.#byClient.set(tracked.clientRequestId, tracked);
@@ -316,6 +329,11 @@ export class PersonalToolsService implements PersonalHttpService {
         return;
       }
       final = status === "completed" ? "completed" : status === "cancelled" ? "cancelled" : "failed";
+      if (final === "completed") {
+        const text = safeResult(result.resultText);
+        // Process memory only (the Runtime keeps the authoritative text): lost on restart, then the view reports no result.
+        tracked.result = text === null ? null : { text, completedAt: Date.now() };
+      }
     } catch {
       final = "failed";
       // A parked run whose resume failed (gate closed, link lost, bad reply) is still alive in the executor: stop it before the task is retired.
@@ -426,7 +444,7 @@ export class PersonalToolsService implements PersonalHttpService {
     } catch { /* The slot stays fenced or held; the request is already terminal. */ }
     this.#byClient.delete(tracked.clientRequestId);
     this.#tracked.delete(requestId);
-    this.#finals.set(requestId, final);
+    this.#finals.set(requestId, { final, result: final === "completed" ? tracked.result : null });
     if (this.#finals.size > 1000) this.#finals.delete(this.#finals.keys().next().value!);
   }
 
@@ -471,7 +489,7 @@ export class PersonalToolsService implements PersonalHttpService {
     const tracked = this.#tracked.get(request.requestId);
     const revoked = request.revokedAt !== null;
     if (!tracked) {
-      const ended = this.#finals.get(request.requestId);
+      const ended = this.#finals.get(request.requestId)?.final;
       if (ended !== undefined) return revoked && ended !== "completed" ? "cancelled" : ended;
       if (revoked) return "cancelled";
       // Not tracked here, not ended here: a slot that was reserved/started/bound belonged to a run this process no longer has.
@@ -507,10 +525,25 @@ export class PersonalToolsService implements PersonalHttpService {
     // Status first: it may retire an interrupted run and drop its open approvals.
     const status = this.#status(userId, request, this.#store.listApprovals(userId, taskId, 100));
     const question = status === "waiting_for_input" ? this.#tracked.get(taskId)?.question ?? null : null;
-    return { request, input, status, approvals: this.#store.listApprovals(userId, taskId, 100), question };
+    const result = status === "completed" ? (this.#tracked.get(taskId)?.result ?? this.#finals.get(taskId)?.result ?? null) : null;
+    return { request, input, status, approvals: this.#store.listApprovals(userId, taskId, 100), question, result,
+      attention: taskAttention(status), title: taskTitle(input) };
   }
-  async tasks(userId: string, limit: number): Promise<PersonalTaskView[]> {
-    return this.#store.listRequests(userId, limit).map(request => this.#view(userId, request.requestId));
+  async tasks(userId: string, limit: number, filter: PersonalTaskFilter = "all"): Promise<PersonalTaskView[]> {
+    // A filter applies to the newest SUMMARY_SCAN_LIMIT tasks first, then the limit: the same window the summary counts.
+    const requests = this.#store.listRequests(userId, filter === "all" ? limit : SUMMARY_SCAN_LIMIT);
+    const views = requests.map(request => this.#view(userId, request.requestId));
+    return filter === "all" ? views : views.filter(view => taskMatchesFilter(view.status, filter)).slice(0, limit);
+  }
+  /** Counts over the caller's newest SUMMARY_SCAN_LIMIT tasks, so `all` never exceeds that. */
+  async taskSummary(userId: string): Promise<PersonalTaskSummary> {
+    const counts: PersonalTaskSummary = { all: 0, attention: 0, running: 0, done: 0 };
+    for (const request of this.#store.listRequests(userId, SUMMARY_SCAN_LIMIT)) {
+      const { status } = this.#view(userId, request.requestId);
+      counts.all += 1;
+      for (const key of ["attention", "running", "done"] as const) if (taskMatchesFilter(status, key)) counts[key] += 1;
+    }
+    return counts;
   }
   async task(userId: string, taskId: string): Promise<PersonalTaskView> { return this.#view(userId, taskId); }
 

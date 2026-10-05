@@ -4,7 +4,7 @@ import { ACCOUNT_SCHEMA, AccountStore, type AccountSession } from "../src/accoun
 import { AccountHttp } from "../src/accounts/http.ts";
 import { PersonalControlError } from "../src/accounts/personal-tools/control-validation.ts";
 import { PersonalHttp } from "../src/accounts/personal-tools/http.ts";
-import type { PersonalAuthSessionView, PersonalHttpService, PersonalTaskView } from "../src/accounts/personal-tools/http-contract.ts";
+import { taskAttention, type PersonalAuthSessionView, type PersonalHttpService, type PersonalTaskView } from "../src/accounts/personal-tools/http-contract.ts";
 import type { PersonalAccountView, PersonalApprovalView } from "../src/accounts/personal-tools/model.ts";
 
 const origin = "https://console.example";
@@ -54,6 +54,7 @@ async function fixture() {
       audience: "private", createdAt: 100, revision: 1, revokedAt: null,
     },
     status: "waiting_for_approval", approvals: [approval], input: "Owner-private input", question: null,
+    result: null, attention: "confirm", title: "Owner-private input",
   };
   const calls: Call[] = [];
   const recorder: { reply?: (call: Call) => unknown | Promise<unknown> } = {};
@@ -73,9 +74,10 @@ async function fixture() {
     cancelAuth: async (...args) => record("cancelAuth", args, undefined),
     createTask: async (...args) => record("createTask", args, task),
     tasks: async (...args) => record("tasks", args, [task]),
+    taskSummary: async (...args) => record("taskSummary", args, { all: 1, attention: 1, running: 0, done: 0 }),
     task: async (...args) => record("task", args, task),
     resumeTask: async (...args) => record("resumeTask", args, task),
-    replyTask: async (...args) => record("replyTask", args, { ...task, status: "waiting_for_input", approvals: [], question: "Which project?" }),
+    replyTask: async (...args) => record("replyTask", args, { ...task, status: "waiting_for_input", approvals: [], question: "Which project?", attention: "reply" }),
     decideApproval: async (...args) => record("decideApproval", args, task),
     cancelTask: async (...args) => record("cancelTask", args, undefined),
   };
@@ -137,6 +139,10 @@ test("routes every typed internal operation exactly once, using only cookie iden
     [tasks, "GET", undefined, "tasks", [20], 200],
     [tasks + "?limit=1", "GET", undefined, "tasks", [1], 200],
     [tasks + "?limit=100", "GET", undefined, "tasks", [100], 200],
+    [tasks + "?filter=attention", "GET", undefined, "tasks", [20, "attention"], 200],
+    [tasks + "?filter=all&limit=5", "GET", undefined, "tasks", [5, "all"], 200],
+    [tasks + "?limit=5&filter=done", "GET", undefined, "tasks", [5, "done"], 200],
+    [tasks + "/summary", "GET", undefined, "taskSummary", [], 200],
     [tasks + `/${taskId}`, "GET", undefined, "task", [taskId], 200],
     [tasks + `/${taskId}/resume`, "POST", { expectedRevision: 3 }, "resumeTask", [taskId, 3], 200],
     [tasks + `/${taskId}/reply`, "POST", { expectedRevision: 3, message: "Orion" }, "replyTask", [taskId, 3, "Orion"], 200],
@@ -409,6 +415,10 @@ test("queries are rejected except for one canonical task-list limit", async () =
   for (const [path, method, body] of [[accounts, "GET", undefined] as const, [sessions + `/${sessionId}`, "GET", undefined] as const, [tasks + `/${taskId}`, "GET", undefined] as const, ...writes]) {
     expect((await response(f.http, request(f.alice, path + "?code=secret", method, body))).status).toBe(400);
   }
+  for (const query of ["?filter=", "?filter=bogus", "?filter=ALL", "?filter=done&filter=all", "?filter=all&code=x", "?filter=att%65ntion"]) {
+    expect((await response(f.http, request(f.alice, tasks + query))).status).toBe(400);
+  }
+  for (const path of [tasks + "/summary?limit=1", tasks + "/summary?filter=all", tasks + "/summary?"]) expect((await response(f.http, request(f.alice, path))).status).toBe(400);
   for (const query of ["?", "?limit=0", "?limit=101", "?limit=-1", "?limit=1.1", "?limit=01", "?limit=", "?limit=1&limit=2", "?limit=1&code=secret", "?offset=1", "?%6cimit=1", "?limit=%31"]) {
     const result = await response(f.http, request(f.alice, tasks + query));
     expect(result.status).toBe(400);
@@ -632,7 +642,7 @@ test("public response fields are bounded and never disclose another owner's task
 
 test("a question is served while waiting for input", async () => {
   const f = await fixture();
-  const waiting = { ...f.task, status: "waiting_for_input", approvals: [], question: "Which project?" };
+  const waiting = { ...f.task, status: "waiting_for_input", approvals: [], question: "Which project?", attention: "reply" };
   f.recorder.reply = () => waiting;
   const result = await response(f.http, request(f.alice, tasks + `/${taskId}`));
   expect(result.status).toBe(200);
@@ -664,10 +674,54 @@ test("auth prompts retain raw official URLs only, without requiring a private ch
 test("task status is service-sourced and owner-private input is explicit; result is absent", async () => {
   const f = await fixture();
   for (const status of ["waiting_for_account", "waiting_for_approval", "queued", "running", "completed", "failed", "cancelled", "unknown", "unavailable"] as const) {
-    const dto = { ...f.task, status };
+    const dto = { ...f.task, status, attention: taskAttention(status) };
     f.recorder.reply = () => dto;
     const result = await response(f.http, request(f.alice, tasks + `/${taskId}`));
     expect(result.status).toBe(200);
     expect(await result.json()).toEqual(dto);
   }
+});
+
+test("task views carry result, attention and title under a strict, status-consistent schema", async () => {
+  const f = await fixture();
+  const serve = async (value: unknown) => {
+    f.recorder.reply = call => call.method === "task" ? value : undefined;
+    return response(f.http, request(f.alice, tasks + `/${taskId}`));
+  };
+  const done = { ...f.task, status: "completed", approvals: [], attention: null, result: { text: "All done.", completedAt: 200 } };
+  const ok = await serve(done);
+  expect(ok.status).toBe(200);
+  expect(await ok.json()).toMatchObject({ result: { text: "All done.", completedAt: 200 }, attention: null, title: "Owner-private input" });
+  const cases: Array<[string, unknown]> = [
+    ["attention wrong for status", { ...f.task, attention: "reply" }],
+    ["attention missing", { ...f.task, attention: undefined }],
+    ["attention invented", { ...f.task, attention: "urgent" }],
+    ["result on a non-completed task", { ...f.task, result: { text: "x", completedAt: 1 } }],
+    ["result extra key", { ...done, result: { text: "x", completedAt: 1, ref: "r" } }],
+    ["result empty text", { ...done, result: { text: "", completedAt: 1 } }],
+    ["result too long", { ...done, result: { text: "x".repeat(20_001), completedAt: 1 } }],
+    ["result control character", { ...done, result: { text: "bad\u0000", completedAt: 1 } }],
+    ["result missing", { ...done, result: undefined }],
+    ["title empty", { ...f.task, title: "" }],
+    ["title too long", { ...f.task, title: "x".repeat(161) }],
+    ["title missing", { ...f.task, title: undefined }],
+  ];
+  for (const [label, value] of cases) expect([label, (await serve(value)).status]).toEqual([label, 503]);
+});
+
+test("summary is strict and the agents port is mandatory output-validated", async () => {
+  const f = await fixture();
+  f.recorder.reply = call => call.method === "taskSummary" ? { all: 1, attention: 1, running: 0, done: 0, extra: 1 } : undefined;
+  expect((await response(f.http, request(f.alice, tasks + "/summary"))).status).toBe(503);
+  f.recorder.reply = call => call.method === "taskSummary" ? { all: 1, attention: 1, running: 0 } : undefined;
+  expect((await response(f.http, request(f.alice, tasks + "/summary"))).status).toBe(503);
+  const agent = { ownerAccountId: otherId, agentId: "a", revision: 1, name: "A", access: "public", serviceProfile: null };
+  const make = (items: unknown) => new PersonalHttp({ origin, auth: f.accountHttp, service: f.service, agents: () => items as never });
+  expect((await response(make([agent]), request(f.alice, root + "agents"))).status).toBe(200);
+  for (const bad of [[{ ...agent, instructions: "x" }], [{ ...agent, modelId: "m" }], [{ ...agent, access: "secret" }], [{ ...agent, revision: -1 }],
+    [{ ...agent, serviceProfile: { portrait: "engineering", specialty: "", tagline: "", intro: "", example: "", skills: [] } }], [{ ...agent, name: "" }]]) {
+    expect((await response(make(bad), request(f.alice, root + "agents"))).status).toBe(503);
+  }
+  const unwired = new PersonalHttp({ origin, auth: f.accountHttp, service: f.service });
+  expect((await response(unwired, request(f.alice, root + "agents"))).status).toBe(503);
 });
