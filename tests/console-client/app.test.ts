@@ -120,10 +120,10 @@ describe("real Console app bundle", () => {
       expect(h.calls.slice(before).some(call => call.path === "/api/admin/v1" + path)).toBe(true);
     }
     expect(h.calls.some(call => /\/(users|invitations|provisions)$/.test(call.path))).toBe(false);
-    expect(h.root.querySelectorAll("button").some((node: NodeStub) => ["帐号管理", "平台供给"].includes(node.textContent))).toBe(false);
+    expect(h.root.querySelectorAll("button").some((node: NodeStub) => ["帐号管理", "用户组", "平台供给"].includes(node.textContent))).toBe(false);
   });
 
-  test.each(["accounts", "provisions"])("personal direct #%s route denies before mounting or fetching", async key => {
+  test.each(["accounts", "groups", "provisions"])("personal direct #%s route denies before mounting or fetching", async key => {
     const h = await harness(); await h.login(); const before = h.calls.length;
     h.location.hash = "#" + key; await tick();
     expect(h.root.textContent).toContain("此页面仅供平台操作者使用");
@@ -433,7 +433,7 @@ describe("real Console app bundle", () => {
     expect(h.root.getAttribute("aria-busy")).toBe("true");
     expect(h.location.hash).not.toContain("fake-fragment-operator");
     expect(h.root.querySelectorAll("*").some((node: NodeStub) => node.getAttribute("data-feature"))).toBe(false);
-    for (const label of ["帐号管理", "平台供给", "退出登录", "Fake Agent"]) expect(h.root.textContent).not.toContain(label);
+    for (const label of ["帐号管理", "用户组", "平台供给", "退出登录", "Fake Agent"]) expect(h.root.textContent).not.toContain(label);
     expect(h.root.textContent).not.toContain("fake-fragment-operator");
     gate.resolve(Response.json({ operator: true, user: null }));
     await tick();
@@ -442,7 +442,7 @@ describe("real Console app bundle", () => {
     expect(h.calls.some(call => call.path === "/api/admin/v1/agents")).toBe(true);
     for (const label of ["平台管理", "退出登录", "平台操作者"]) expect(h.root.textContent).toContain(label);
     h.button("平台管理").click(); await tick();
-    for (const label of ["帐号管理", "共享资源"]) expect(h.root.textContent).toContain(label);
+    for (const label of ["帐号管理", "用户组", "共享资源"]) expect(h.root.textContent).toContain(label);
     expect(h.root.textContent).not.toContain("fake-fragment-operator");
   });
 

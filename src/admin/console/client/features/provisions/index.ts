@@ -4,6 +4,11 @@ import { createFeatureForm, type FeatureFormDefinition, type FormValues } from "
 import { ApiError } from "../../core/errors.ts";
 
 type Provider = { providerId: string; label: string; baseUrl: string; apiFormat: string; apiKeyConfigured: boolean; models: string[]; sharedModels: string[] };
+type Knowledge = { knowledgeId: string; label: string; sourceAccountId: string; kbIds: string[]; groupIds: string[]; distributedAccounts: number };
+type User = { userId: string; username: string; displayName?: string; enabled: boolean };
+type Group = { groupId: string; name: string };
+type CatalogKb = { kbId: string; name: string; queryable: boolean; docs: number };
+type KnowledgeSeed = { knowledgeId: string; label: string; sourceAccountId: string; kbIds: string[]; groupIds: string[] };
 type Channel = { key: string; displayName: string; clientId: string; robotCode: string; clientSecretConfigured: boolean };
 const formats: Array<[string, string]> = [["openai", "OpenAI 兼容"], ["openai-responses", "OpenAI Responses"], ["anthropic", "Anthropic"]];
 const text = (v: FormValues, key: string) => String(v[key] ?? "").trim();
@@ -14,9 +19,9 @@ export function createProvisionsPage(ctx: FeatureContext): FeaturePage {
   node.dataset.design = "v2";
   let disposed = false, loading = false, acting = false, switching = false, loaded = false, locked = false;
   let loadEpoch = 0, actionEpoch = 0, editorEpoch = 0, revision = 0;
-  let providers: Provider[] = [], channels: Channel[] = [], form: ReturnType<typeof createFeatureForm> | undefined;
+  let providers: Provider[] = [], channels: Channel[] = [], knowledge: Knowledge[] = [], users: User[] = [], groups: Group[] = [], form: ReturnType<typeof createFeatureForm> | undefined;
   const identity = ctx.session.user?.userId, operator = ctx.session.operator;
-  function dispose() { disposed = true; loadEpoch++; actionEpoch++; clearForm(); providers = []; channels = []; node.replaceChildren(); }
+  function dispose() { disposed = true; loadEpoch++; actionEpoch++; clearForm(); providers = []; channels = []; knowledge = []; users = []; groups = []; node.replaceChildren(); }
   function current() {
     if (disposed) return false;
     if (!ctx.isCurrent() || operator !== ctx.session.operator || identity !== ctx.session.user?.userId) { dispose(); return false; }
@@ -34,9 +39,15 @@ export function createProvisionsPage(ctx: FeatureContext): FeaturePage {
   async function load() {
     if (!current()) return; const ticket = ++loadEpoch; loading = true;
     try {
-      const value = await ctx.request("/provisions") as { revision: number; providers: Provider[]; channels: Channel[] };
+      const value = await ctx.request("/provisions") as { revision: number; providers: Provider[]; channels: Channel[]; knowledge?: Knowledge[] };
       if (!current() || ticket !== loadEpoch) return;
       if (!Array.isArray(value.providers) || !Array.isArray(value.channels)) throw new Error("Invalid response");
+      const entries = Array.isArray(value.knowledge) ? value.knowledge : [];
+      let names: [unknown, unknown] = [[], []];
+      // Names are display-only; a failed lookup falls back to raw identifiers.
+      if (entries.length) { try { names = await Promise.all([ctx.request("/users"), ctx.request("/groups")]); } catch { /* ids are shown instead */ } if (!current() || ticket !== loadEpoch) return; }
+      users = (Array.isArray(names[0]) ? names[0] : []) as User[]; groups = (Array.isArray(names[1]) ? names[1] : []) as Group[];
+      knowledge = entries.map(k => ({ knowledgeId: k.knowledgeId, label: k.label, sourceAccountId: k.sourceAccountId, kbIds: [...k.kbIds], groupIds: [...k.groupIds], distributedAccounts: k.distributedAccounts ?? 0 }));
       revision = value.revision;
       providers = value.providers.map(p => ({ providerId: p.providerId, label: p.label, baseUrl: p.baseUrl, apiFormat: p.apiFormat, apiKeyConfigured: p.apiKeyConfigured, models: [...p.models], sharedModels: [...p.sharedModels] }));
       channels = value.channels.map(c => ({ key: c.key, displayName: c.displayName, clientId: c.clientId, robotCode: c.robotCode, clientSecretConfigured: c.clientSecretConfigured }));
@@ -45,12 +56,12 @@ export function createProvisionsPage(ctx: FeatureContext): FeaturePage {
     finally { if (ticket === loadEpoch) loading = false; }
   }
   async function confirm(message: string) { return await ctx.dialogs.ask("确认平台分发变更", message, [["cancel", "取消"], ["yes", "确认"]] as const, "cancel") === "yes"; }
-  async function write(path: string, body: object, impact: string, epoch: number) {
+  async function write(path: string, body: object, impact: string, epoch: number, method: "POST" | "PUT" = "POST") {
     guard(epoch);
     if (locked) throw new ApiError(0, "reload_required", "上次操作结果未确认，请先重新读取；不会自动重发。");
     if (!await confirm(impact)) throw new ApiError(0, "cancelled", "已取消，输入的密钥已清空。");
     guard(epoch);
-    try { return await ctx.request(path, { method: "POST", body }); }
+    try { return await ctx.request(path, { method, body }); }
     catch { if (current()) { locked = true; message.textContent = "操作结果未确认，请重新读取核对；不会自动重发。"; } throw new Error("操作未确认"); }
   }
   function open(definition: FeatureFormDefinition) {
@@ -59,10 +70,15 @@ export function createProvisionsPage(ctx: FeatureContext): FeaturePage {
     form = createFeatureForm({ ...ctx, isCurrent: () => current() && (completed || epoch === editorEpoch), guard: () => guard(epoch) }, { ...definition, async onSaved() { await load(); if (current() && epoch === editorEpoch) { completed = true; clearForm(); } } });
     editor.append(form.node);
   }
-  function openExisting(kind: "provider" | "share" | "channel", id: string) {
+  function openExisting(kind: "provider" | "share" | "channel" | "knowledge", id: string) {
     // Resolve only after save-and-leave has refreshed the current snapshot.
     void transition(() => {
       if (locked) { message.textContent = "当前分发状态未确认，请重新读取后再打开编辑器。"; return; }
+      if (kind === "knowledge") {
+        const item = knowledge.find(entry => entry.knowledgeId === id);
+        if (!item) { message.textContent = "知识库供给 " + id + " 已不存在，请重新读取。"; return; }
+        return knowledgeForm(item);
+      }
       if (kind === "channel") {
         const item = channels.find(channel => channel.key === id);
         if (!item) { message.textContent = "平台渠道 " + id + " 已不存在，请重新读取。"; return; }
@@ -123,10 +139,82 @@ export function createProvisionsPage(ctx: FeatureContext): FeaturePage {
       await write("/provisions/channels", { key, displayName: text(v, "displayName"), clientId: text(v, "clientId"), robotCode: text(v, "robotCode"), ...(String(v.clientSecret).trim() ? { clientSecret: String(v.clientSecret) } : {}) }, `保存平台钉钉渠道 ${key}？凭据会按同 Key 分发到账户租户并影响其连接。不要填入私有帐号凭据。`, epoch);
     } });
   }
-  async function remove(kind: "providers" | "channels", id: string) {
+  const userLabel = (id: string) => { const u = users.find(item => item.userId === id); return u ? (u.displayName || u.username) : id; };
+  const groupLabel = (id: string) => groups.find(item => item.groupId === id)?.name ?? id;
+  async function loadCatalog(accountId: string): Promise<{ kbs: CatalogKb[]; error: string }> {
+    if (!accountId) return { kbs: [], error: "" };
+    try {
+      const value = await ctx.request("/knowledge/catalog?accountId=" + encodeURIComponent(accountId)) as { kbs?: CatalogKb[] };
+      return { kbs: Array.isArray(value?.kbs) ? value.kbs : [], error: "" };
+    } catch (error) {
+      return { kbs: [], error: (error as { status?: number }).status === 503 ? "该账号的知识服务不可用" : (error as { status?: number }).status === 404 ? "源账号不存在或已停用" : "知识库目录读取失败" };
+    }
+  }
+  /** Opens the knowledge editor; the catalog is fetched for the seed's source first. Caller has already cleared any previous form. */
+  async function knowledgeForm(k?: Knowledge, seed?: KnowledgeSeed) {
+    const start: KnowledgeSeed = seed ?? { knowledgeId: k?.knowledgeId ?? "", label: k?.label ?? "", sourceAccountId: k?.sourceAccountId ?? "", kbIds: k?.kbIds ?? [], groupIds: k?.groupIds ?? [] };
+    const epoch = editorEpoch; switching = true;
+    try {
+      let accounts = users, available = groups;
+      if (!seed) {
+        try { [accounts, available] = (await Promise.all([ctx.request("/users"), ctx.request("/groups")])) as [User[], Group[]]; }
+        catch { if (current() && epoch === editorEpoch) message.textContent = "用户或用户组读取失败，请重新读取。"; return; }
+        if (!Array.isArray(accounts) || !Array.isArray(available)) { message.textContent = "用户或用户组读取失败，请重新读取。"; return; }
+        users = accounts; groups = available;
+      }
+      const catalog = await loadCatalog(start.sourceAccountId);
+      if (!current() || epoch !== editorEpoch) return;
+      const sources = accounts.filter(u => u.enabled || u.userId === start.sourceAccountId);
+      const sourceOptions: Array<[string, string]> = [["", "请选择源账号"], ...sources.map(u => [u.userId, (u.displayName || u.username) + " · " + u.username + (u.enabled ? "" : "（已停用）")] as [string, string])];
+      const listed = new Set(catalog.kbs.map(kb => kb.kbId));
+      const missing = start.kbIds.filter(id => !listed.has(id));
+      const kbFields = [
+        ...catalog.kbs.map(kb => ({ key: "kb:" + kb.kbId, label: kb.name, kind: "checkbox" as const, section: "kbs", meta: kb.kbId + " · " + kb.docs + " 篇", ...(kb.queryable ? {} : { tag: "暂不可查询" }) })),
+        ...missing.map(id => ({ key: "kb:" + id, label: id, kind: "checkbox" as const, section: "kbs", meta: id, tag: "未在目录中" })),
+      ];
+      const groupFields = available.map(g => ({ key: "group:" + g.groupId, label: g.name, kind: "checkbox" as const, section: "groups" }));
+      const initial: Record<string, string | boolean> = { knowledgeId: start.knowledgeId, label: start.label, sourceAccountId: start.sourceAccountId };
+      for (const f of kbFields) initial[f.key] = start.kbIds.includes(f.key.slice(3));
+      for (const f of groupFields) initial[f.key] = start.groupIds.includes(f.key.slice(6));
+      open({ id: "provision-knowledge", title: k ? "编辑知识库供给 · " + k.knowledgeId : "新增知识库供给", sections: {
+        kbs: { title: "知识库", hint: "来自源账号的知识库目录；勾选后才会下发。", filterable: true },
+        groups: { title: "下发用户组", hint: "只下发给这些用户组的成员；不勾选则暂不下发。", filterable: true },
+      }, fields: [
+        { key: "knowledgeId", label: "供给 ID", required: true, disabled: !!k, hint: "小写字母、数字或连字符，创建后不可修改。" },
+        { key: "label", label: "名称", required: true },
+        { key: "sourceAccountId", label: "源账号", kind: "select", options: sourceOptions, required: true },
+        ...kbFields, ...groupFields,
+      ], initial, validate(v) {
+        if (!/^[a-z0-9][a-z0-9-]{0,63}$/u.test(text(v, "knowledgeId"))) return "供给 ID 须为 1–64 位小写字母、数字或连字符。";
+        if (text(v, "label").length > 200) return "名称过长。";
+        if (!text(v, "sourceAccountId")) return "请选择源账号。";
+        const kbs = kbFields.filter(f => v[f.key] === true).length;
+        if (kbs < 1 || kbs > 64) return "请勾选 1–64 个知识库。";
+        if (groupFields.filter(f => v[f.key] === true).length > 64) return "最多选择 64 个用户组。";
+        return null;
+      }, async submit(v) {
+        const id = k?.knowledgeId ?? text(v, "knowledgeId");
+        const kbIds = kbFields.filter(f => v[f.key] === true).map(f => f.key.slice(3)), groupIds = groupFields.filter(f => v[f.key] === true).map(f => f.key.slice(6));
+        await write("/provisions/knowledge/" + encodeURIComponent(id), { label: text(v, "label"), sourceAccountId: text(v, "sourceAccountId"), kbIds, groupIds },
+          `保存知识库供给 ${id}？将把 ${kbIds.length} 个知识库按受限令牌下发给 ${groupIds.length} 个用户组的成员；移出的成员会失去访问。`, epoch, "PUT");
+      } });
+      if (catalog.error) editor.append(note(catalog.error + "；选择的知识库不会被改动。"));
+      else if (start.sourceAccountId && !catalog.kbs.length) editor.append(note("该账号尚无知识库。"));
+      // A source change reloads the catalog for the new account, keeping the draft.
+      form!.node.addEventListener("change", (event: Event) => {
+        const target = event.target as HTMLSelectElement | null;
+        if (!target || target.id !== "provision-knowledge-sourceAccountId" || target.value === start.sourceAccountId) return;
+        const read = (key: string) => form!.node.querySelector("#provision-knowledge-" + key) as HTMLInputElement | null;
+        const draft: KnowledgeSeed = { knowledgeId: k?.knowledgeId ?? read("knowledgeId")?.value ?? "", label: read("label")?.value ?? "", sourceAccountId: target.value,
+          kbIds: kbFields.filter(f => read(f.key)?.checked).map(f => f.key.slice(3)), groupIds: groupFields.filter(f => read(f.key)?.checked).map(f => f.key.slice(6)) };
+        clearForm(); void knowledgeForm(k, draft);
+      });
+    } finally { switching = false; }
+  }
+  async function remove(kind: "providers" | "channels" | "knowledge", id: string) {
     await transition(async () => {
       const epoch = editorEpoch; acting = true;
-      try { await write(`/provisions/${kind}/${encodeURIComponent(id)}/delete`, {}, `删除平台${kind === "providers" ? "供应商" : "渠道"} ${id}？账户侧同名凭据也会移除，相关访问将中断。`, epoch); if (current() && epoch === editorEpoch) await load(); }
+      try { await write(`/provisions/${kind}/${encodeURIComponent(id)}/delete`, {}, kind === "knowledge" ? `删除知识库供给 ${id}？已下发给成员的受限令牌将被撤销，相关 Agent 将失去该知识库。` : `删除平台${kind === "providers" ? "供应商" : "渠道"} ${id}？账户侧同名凭据也会移除，相关访问将中断。`, epoch); if (current() && epoch === editorEpoch) await load(); }
       catch (error) { if (current()) message.textContent = error instanceof ApiError ? error.message : "删除结果未确认，请重新读取。"; }
       finally { acting = false; }
     });
@@ -151,7 +239,16 @@ export function createProvisionsPage(ctx: FeatureContext): FeaturePage {
       row.append(el("td", "", c.displayName + " · " + c.key), el("td", "mono", c.clientId + " · " + c.robotCode), el("td", "", c.clientSecretConfigured ? "Secret 已配置" : "Secret 未配置"), actions); channelsTable.append(row);
     }
     channelsPanel.append(tableScroll(channelsTable)); if (!channels.length) channelsPanel.append(note("尚无平台渠道。"));
-    list.append(providersPanel, channelsPanel);
+    const knowledgePanel = el("section", "panel"), knowledgeTitle = el("div", "panel-title");
+    knowledgeTitle.append(el("h2", "", "知识库"), el("span", "", "源账号的知识库经受限令牌下发给所选用户组的成员。")); knowledgePanel.append(knowledgeTitle);
+    const knowledgeTable = el("table", "agents-table fluid"), knowledgeHead = el("tr"); for (const label of ["供给", "源账号", "知识库", "用户组", "已下发账号", "操作"]) knowledgeHead.append(el("th", "", label)); knowledgeTable.append(knowledgeHead);
+    for (const k of knowledge) {
+      const id = k.knowledgeId, row = el("tr"), actions = el("td");
+      actions.append(button("编辑知识库供给 " + id, () => openExisting("knowledge", id)), button("删除知识库供给 " + id, () => { void remove("knowledge", id); }));
+      row.append(el("td", "", k.label + " · " + id), el("td", "", userLabel(k.sourceAccountId)), el("td", "", k.kbIds.length + " 个"), el("td", "", k.groupIds.map(groupLabel).join("、") || "未下发"), el("td", "", k.distributedAccounts + " 个"), actions); knowledgeTable.append(row);
+    }
+    knowledgePanel.append(tableScroll(knowledgeTable)); if (!knowledge.length) knowledgePanel.append(note("尚无知识库供给。"));
+    list.append(providersPanel, channelsPanel, knowledgePanel);
   }
   async function refresh() { if (!current()) return; await transition(async () => { try { await load(); } catch { /* Read failure is shown locally. */ } }); }
   const titleWrap = el("div"), titleLine = el("div", "title-line");
@@ -160,7 +257,7 @@ export function createProvisionsPage(ctx: FeatureContext): FeaturePage {
   header.append(titleWrap);
   if (ctx.session.operator) {
     const headActions = el("div", "buttons");
-    headActions.append(button("重新读取", () => { void refresh(); }), button("添加平台供应商", () => { if (loaded) void transition(() => providerForm()); }, "button primary"), button("添加平台渠道", () => { if (loaded) void transition(() => channelForm()); }));
+    headActions.append(button("重新读取", () => { void refresh(); }), button("添加平台供应商", () => { if (loaded) void transition(() => providerForm()); }, "button primary"), button("添加平台渠道", () => { if (loaded) void transition(() => channelForm()); }), button("新增知识库供给", () => { if (loaded) void transition(() => knowledgeForm()); }));
     header.append(headActions);
     node.append(header, message, list, editor);
   } else node.append(header, note("仅平台操作者可管理平台分发。"));
