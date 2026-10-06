@@ -457,7 +457,9 @@ describe("KnowLoom KB reference grammar", () => {
     expect(parse(["kb_1", "p:eng-docs/kb_0123", "u:mine/KB-2"]).success).toBe(true);
   });
   test("rejects anything else", () => {
-    for (const bad of ["", "p:eng-docs", "p:Eng/kb", "x:eng/kb", "p:eng/", "p:/kb", "p:eng/kb/extra", "p:eng/-kb", "a b", "../kb", "self/kb", "u:a_b/kb", `p:${"a".repeat(65)}/kb`]) {
+    // Legacy names/paths remain accepted (stored Agents must keep loading); only malformed p:/u: refs are rejected.
+    expect(parse(["团队资料/服务 A", "./configured/知识", "x:eng/kb", "self/kb"]).success).toBe(true);
+    for (const bad of ["", "p:eng-docs", "p:Eng/kb", "p:eng/", "p:/kb", "p:eng/kb/extra", "p:eng/-kb", "u:a_b/kb", `p:${"a".repeat(65)}/kb`]) {
       expect(parse([bad]).success).toBe(false);
     }
   });

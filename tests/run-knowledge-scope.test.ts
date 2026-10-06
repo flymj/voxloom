@@ -499,10 +499,8 @@ test("restart preserves token, port, private ID and project selection without up
 });
 
 test("unknown canonical catalog IDs and display-name/path lookalikes never fall back", async () => {
-  // Path-shaped ids are now rejected when the binding is saved (domain schema).
-  const rejected = await fixture();
-  expect(() => rejected.registry.updateAgent(rejected.a.agentId, rejected.a.revision, { knowloomKbs: ["/tmp/kb_a"] })).toThrow();
-  for (const kbId of ["kb_missing", "Alpha", "p:gone/kb_a"]) {
+  // Legacy path/name-shaped ids still save, but never reach the scope; an unknown source ref is denied the same way.
+  for (const kbId of ["kb_missing", "Alpha", "/tmp/kb_a", "p:gone/kb_a"]) {
     const f = await fixture();
     const changed = f.registry.updateAgent(f.a.agentId, f.a.revision, { knowloomKbs: [kbId] });
     await expect(f.host.prepare(f.request({ revision: changed.revision, requestedKbIds: [kbId] }), f.adapter)).rejects.toThrow("Knowledge scope");
