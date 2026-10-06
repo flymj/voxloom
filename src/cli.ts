@@ -90,7 +90,7 @@ interface ParsedInvocation {
 
 const HELP = `Usage:
   voxloom [--data-dir PATH] init [--json]
-  voxloom [--data-dir PATH] agent add --name NAME --model MODEL [--instructions TEXT] [--capabilities assistant,coding] [--coding-execution-mode background|foreground] [--thinking-effort none|minimal|low|medium|high|xhigh|max|ultra|default] [--knowloom-kb KB[,KB...]] [--dream-time HH:mm|none] [--memory-model MODEL|none] [--disclose-knowledge-sources true|false] [--disclose-code-paths true|false] [limits] [--json]
+  voxloom [--data-dir PATH] agent add --name NAME --model MODEL [--instructions TEXT] [--capabilities assistant,coding] [--coding-execution-mode background|foreground] [--thinking-effort auto|none|minimal|low|medium|high|xhigh|max|ultra|default] [--knowloom-kb KB[,KB...]] [--dream-time HH:mm|none] [--memory-model MODEL|none] [--disclose-knowledge-sources true|false] [--disclose-code-paths true|false] [limits] [--json]
   voxloom [--data-dir PATH] agent list|show|update|enable|disable [options] [--skills NAME[,NAME...]] [--json]
   voxloom [--data-dir PATH] coding-workspace add|list|show|enable|disable [options] [--json]
   voxloom [--data-dir PATH] node list|show|configure|enable|disable [options] [--json]
@@ -295,7 +295,7 @@ function agentThinkingEffort(options: ParsedOptions): ThinkingEffort | null | un
   if (value === "default") return null;
   const parsed = thinkingEffortSchema.safeParse(value);
   if (parsed.success) return parsed.data;
-  throw new Error("--thinking-effort must be none, minimal, low, medium, high, xhigh, max, ultra, or default");
+  throw new Error("--thinking-effort must be auto, none, minimal, low, medium, high, xhigh, max, ultra, or default");
 }
 
 const DREAM_TIME_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/;

@@ -902,7 +902,7 @@ export class RuntimeHost implements CodingRuntimePort {
     modelId: string,
     thinkingEffort: AgentDefinition["thinkingEffort"] | undefined,
   ): Promise<void> {
-    if (thinkingEffort == null) return;
+    if (thinkingEffort == null || thinkingEffort === "auto") return;
     const result = await this.#dispatchResult("runtime.config.coding_models", {});
     const models = Array.isArray(result.models) ? result.models : [];
     const model = models.find((value) =>
@@ -990,7 +990,7 @@ export class RuntimeHost implements CodingRuntimePort {
       if (answered.length === 1) {
         await this.#questionRunStatus(frozen.runtimeSessionId,answered[0]!);
         const runId = requiredText(answered[0]!.run_id,"answered run id");
-        registry.acceptInboxRunAdmission(inboxId,frozen.clientRequestId,runId);
+        registry.acceptInboxRunAdmission(inboxId,frozen.clientRequestId,runId, true);
         return registry.getInboxRunAdmission(inboxId);
       }
     }
@@ -1107,9 +1107,9 @@ export class RuntimeHost implements CodingRuntimePort {
     // scope was asserted when it was first submitted, so there is no fresh
     // submission to scope-check; the assertion is a no-op on that path. The
     // ledger `accepted` upsert below is idempotent for the same key and run.
-    let submitted: { runtimeRunId: string; assertScope: (actual: unknown) => void };
+    let submitted: { runtimeRunId: string; assertScope: (actual: unknown) => void; questionContinuation?: boolean };
     if (frozen?.acceptedRunId != null) {
-      submitted = { runtimeRunId: frozen.acceptedRunId, assertScope: () => {} };
+      submitted = { runtimeRunId: frozen.acceptedRunId, assertScope: () => {}, questionContinuation: frozen.allowQuestionReply };
     } else {
       // A submission needs the repository binding to prepare the per-Run
       // knowledge scope. A fresh session record carries it; a frozen admission
@@ -1128,7 +1128,7 @@ export class RuntimeHost implements CodingRuntimePort {
     try { this.#telemetry?.accepted(telemetryKey, runtimeRunId); }
     catch { /* The coordinator emitted a safe diagnostic; delivery is independent. */ }
     if (frozen !== null) {
-      registry!.acceptInboxRunAdmission(input.correlationId, clientRequestId, runtimeRunId);
+      registry!.acceptInboxRunAdmission(input.correlationId, clientRequestId, runtimeRunId, submitted.questionContinuation === true);
       this.#bindManifest(registry!, input.correlationId, runtimeRunId, memory);
     }
     const afterSequence = options.afterSequence ?? 0;
@@ -1423,7 +1423,9 @@ export class RuntimeHost implements CodingRuntimePort {
       ],
       options: input.thinkingEffort == null
         ? { enable_thinking: false }
-        : { enable_thinking: true, reasoning_effort: input.thinkingEffort },
+        : input.thinkingEffort === "auto"
+          ? { thinking: "auto" }
+          : { enable_thinking: true, reasoning_effort: input.thinkingEffort },
     });
     if (typeof result.content !== "string") {
       throw runtimeContractError("Runtime returned invalid model completion content");
@@ -1859,7 +1861,7 @@ export class RuntimeHost implements CodingRuntimePort {
     original: GenericRunInput,
     prepare?: () => GenericRunInput,
     beforeSubmission: () => unknown = () => {},
-  ): Promise<{ runtimeRunId: string; assertScope: (actual: unknown) => void }> {
+  ): Promise<{ runtimeRunId: string; assertScope: (actual: unknown) => void; questionContinuation?: boolean }> {
     let input = original;
     const lookup = await this.#dispatch("runtime.coding.lookup_submission", {
       session_id: runtimeSessionId,
@@ -1900,7 +1902,7 @@ export class RuntimeHost implements CodingRuntimePort {
       if (JSON.stringify(question.answer) !== JSON.stringify([[input.message.trim()]])) {
         throw runtimeContractError("Runtime question reply differs from its recorded content");
       }
-      return { runtimeRunId: requiredText(question.run_id, "question run_id"),
+      return { runtimeRunId: requiredText(question.run_id, "question run_id"), questionContinuation: true,
         assertScope: await this.#knowledgeRunCheck(input, record(parent.run, "question run"), false) };
     }
     const pendingQuestions = await this.#pendingQuestions(runtimeSessionId, questions);
@@ -1942,7 +1944,7 @@ export class RuntimeHost implements CodingRuntimePort {
       const runtimeRunId = requiredText(question.run_id, "question run_id");
       const resumed = await this.#dispatchResult("runtime.coding.get_run", { run_id: runtimeRunId });
       assertScope(resumed.run);
-      return { runtimeRunId, assertScope };
+      return { runtimeRunId, assertScope, questionContinuation: true };
     }
 
     // Lookup missed and no question takes the reply: this is a submission.
@@ -1976,7 +1978,7 @@ export class RuntimeHost implements CodingRuntimePort {
       contract_version: sessionManager.AGENT_RUN_CODING_CONTRACT_VERSION,
       message: input.message,
       model_id: input.modelId,
-      ...(input.thinkingEffort == null ? {} : { model_options: { reasoning_effort: input.thinkingEffort } }),
+      ...(input.thinkingEffort == null ? {} : { model_options: input.thinkingEffort === "auto" ? { thinking: "auto" } : { reasoning_effort: input.thinkingEffort } }),
       client_request_id: clientRequestId,
       host_id: "voxloom",
       requested_mode: runtimeRequestedMode(input.requestedCapabilities),

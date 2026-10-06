@@ -9,7 +9,7 @@ export { BUILTIN_AGENT_INSTRUCTIONS } from "./agent-instructions.ts";
 
 export const agentCapabilitySchema = z.enum(["assistant", "coding", "exec"]);
 export const codingExecutionModeSchema = z.enum(["background", "foreground"]);
-export const thinkingEffortSchema = z.enum(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
+export const thinkingEffortSchema = z.enum(["auto", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
 const optionalAgentLimitSchema = z.number().int().positive().nullable().default(null);
 export const agentLimitsSchema = z
   .object({

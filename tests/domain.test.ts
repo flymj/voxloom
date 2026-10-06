@@ -49,7 +49,7 @@ describe("domain boundary", () => {
   test("defaults Agent thinking effort and accepts only supported local overrides", () => {
     const base = { displayName: "Helper", modelId: "openai:gpt-5" };
     expect(agentCreateSchema.parse(base).thinkingEffort).toBeNull();
-    for (const thinkingEffort of ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] as const) {
+    for (const thinkingEffort of ["auto", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] as const) {
       expect(agentCreateSchema.parse({ ...base, thinkingEffort }).thinkingEffort).toBe(thinkingEffort);
     }
     for (const thinkingEffort of ["default", "extreme", "HIGH", "", 1]) {
