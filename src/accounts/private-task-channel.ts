@@ -10,7 +10,10 @@ import { randomUUID } from "node:crypto";
 import { lstatSync, realpathSync, type Stats } from "node:fs";
 import { isAbsolute, join, parse, resolve } from "node:path";
 import { z } from "zod";
-import { ChannelSendError, type MessageTarget, type SendReceipt } from "../channels/contracts.ts";
+import {
+  ChannelSendError, type ChannelCapabilities, type FinalizedSend, type MessageTarget, type SendReceipt,
+  type StreamStart, type StreamUpdate,
+} from "../channels/contracts.ts";
 import type { OutboundMessage } from "../domain.ts";
 import {
   createChannelDeliverySend,
@@ -34,16 +37,28 @@ import {
   type SubmitIntakeInput,
 } from "./personal-tools/channel-ledger.ts";
 import type { DingTalkBindingIpcPort } from "./dingtalk-binding-channel.ts";
+import { parseRunUserEventsEnvelope, personalRunUserEventsSchema, RUN_USER_EVENTS_ENVELOPE_TYPE } from "./personal-tools/parent-port.ts";
 import type { AccountTenantLayout } from "./tenant-layout.ts";
 
 const INTAKE = "private_task_intake";
 const INTAKE_RESULT = "private_task_intake_result";
 const DELIVERY = "private_task_delivery";
 const DELIVERY_RESULT = "private_task_delivery_result";
-const TYPES: readonly unknown[] = [INTAKE, INTAKE_RESULT, DELIVERY, DELIVERY_RESULT];
+const STREAM_START = "private_task_stream_start";
+const STREAM_UPDATE = "private_task_stream_update";
+const STREAM_RESULT = "private_task_stream_result";
+const STREAM_CAPABILITIES = "private_task_stream_capabilities";
+const TYPES: readonly unknown[] = [
+  INTAKE, INTAKE_RESULT, DELIVERY, DELIVERY_RESULT, STREAM_START, STREAM_UPDATE, STREAM_RESULT, STREAM_CAPABILITIES,
+  RUN_USER_EVENTS_ENVELOPE_TYPE,
+];
 const MAX_PENDING = 64;
 const INTAKE_TIMEOUT_MS = 10_000;
 const DELIVERY_TIMEOUT_MS = 30_000;
+const STREAM_TIMEOUT_MS = 30_000;
+const STREAM_CODES = [...CHANNEL_DELIVERY_CODES, "send_failed"] as const;
+type StreamFailureCode = typeof STREAM_CODES[number];
+type RunUserEventsEnvelope = NonNullable<ReturnType<typeof parseRunUserEventsEnvelope>>;
 
 export type PrivateTaskIntakeRefusal =
   | "intake_invalid" | "intake_unavailable" | "intake_account_mismatch"
@@ -88,6 +103,43 @@ const deliveryResult = z.strictObject({
   type: z.literal(DELIVERY_RESULT), requestId: REQUEST_ID, result: z.enum(["sent", "retry", "rejected"]),
   code: z.enum(CHANNEL_DELIVERY_CODES).optional(),
 });
+const streamMeta = {
+  generationMeta: z.string().max(4096).optional(),
+  attachments: z.array(z.string().max(2048)).max(16).optional(),
+};
+const streamTarget = z.strictObject({
+  connectionId: TEXT, conversationId: TEXT, inboundTransportEventId: TEXT,
+  conversationKind: z.enum(["group", "direct"]), senderId: TEXT,
+  addressing: z.enum(["conversation", "originator"]).optional(), replyToMessageId: TEXT.nullable().optional(),
+});
+const streamStartRequest = z.strictObject({
+  type: z.literal(STREAM_START), requestId: REQUEST_ID,
+  input: z.strictObject({
+    target: streamTarget, streamId: TEXT, templateId: TEXT, contentKey: TEXT,
+    content: z.string().max(CHANNEL_OUTBOX_BODY_MAX_CHARS), title: z.string().max(512), feedbackEnabled: z.boolean(),
+    ...streamMeta,
+  }),
+});
+const streamUpdateRequest = z.strictObject({
+  type: z.literal(STREAM_UPDATE), requestId: REQUEST_ID,
+  input: z.strictObject({
+    connectionId: TEXT, streamId: TEXT, operationId: TEXT, contentKey: TEXT,
+    content: z.string().max(CHANNEL_OUTBOX_BODY_MAX_CHARS), full: z.boolean(), final: z.boolean(), error: z.boolean(),
+    ...streamMeta,
+  }),
+});
+const streamCapabilitiesRequest = z.strictObject({ type: z.literal(STREAM_CAPABILITIES), requestId: REQUEST_ID, connectionId: TEXT });
+const streamCapabilitiesPayload = z.strictObject({
+  reaction: z.boolean(), streamingMessage: z.boolean(), directSend: z.boolean(), nativeReply: z.boolean(),
+  finalizedResultCard: z.boolean(), feedbackActions: z.boolean(),
+  templateRevision: z.string().max(512).nullable(), templateDigest: z.string().max(512).nullable(),
+  isolatesStaleUpdates: z.boolean(),
+});
+const streamResult = z.union([
+  z.strictObject({ type: z.literal(STREAM_RESULT), requestId: REQUEST_ID, result: z.literal("ok") }),
+  z.strictObject({ type: z.literal(STREAM_RESULT), requestId: REQUEST_ID, result: z.literal("failed"), code: z.enum(STREAM_CODES) }),
+  z.strictObject({ type: z.literal(STREAM_RESULT), requestId: REQUEST_ID, result: z.literal("capabilities"), capabilities: streamCapabilitiesPayload }),
+]);
 
 function ours(message: unknown): boolean {
   if (message === null || typeof message !== "object" || Array.isArray(message)) return false;
@@ -194,24 +246,86 @@ export function createWorkerDeliveryHandler(
   };
 }
 
+/** The worker's own channel adapter, as far as the stream envelopes need it. */
+export interface PrivateTaskStreamAdapter {
+  capabilities(connectionId: string): ChannelCapabilities;
+  startStream(input: StreamStart): Promise<void>;
+  updateStream(input: StreamUpdate): Promise<void>;
+}
+
+/**
+ * Executes one stream request from the parent with this worker's own channel adapter; answers carry only whitelisted
+ * codes, never provider text. `isolatesStaleUpdates` comes from the connection's E0 verdict.
+ */
+export function createWorkerStreamHandler(
+  adapter: PrivateTaskStreamAdapter,
+  reply: (message: unknown) => void,
+  options: { isolatesStaleUpdates?: boolean } = {},
+): (message: unknown) => boolean {
+  const isolatesStaleUpdates = options.isolatesStaleUpdates ?? false;
+  const answer = (id: string, payload:
+    | { result: "ok" }
+    | { result: "failed"; code: StreamFailureCode }
+    | { result: "capabilities"; capabilities: ChannelCapabilities & { isolatesStaleUpdates: boolean } }): void => {
+    try { reply({ type: STREAM_RESULT, requestId: id, ...payload }); } catch { /* the root times out */ }
+  };
+  const fail = (id: string, error?: unknown): void => {
+    const code = error === undefined ? undefined : channelDeliveryCode(error);
+    answer(id, { result: "failed", code: code ?? "send_failed" });
+  };
+  return message => {
+    const type = typeOf(message);
+    if (type !== STREAM_START && type !== STREAM_UPDATE && type !== STREAM_CAPABILITIES) return false;
+    const id = requestIdOf(message);
+    if (id === null) return true;
+    if (type === STREAM_CAPABILITIES) {
+      const parsed = streamCapabilitiesRequest.safeParse(message);
+      if (!parsed.success) { fail(id); return true; }
+      try {
+        answer(id, { result: "capabilities", capabilities: { ...adapter.capabilities(parsed.data.connectionId), isolatesStaleUpdates } });
+      } catch (error) { fail(id, error); }
+      return true;
+    }
+    const parsed = type === STREAM_START ? streamStartRequest.safeParse(message) : streamUpdateRequest.safeParse(message);
+    if (!parsed.success) { fail(id); return true; }
+    const run = type === STREAM_START
+      ? adapter.startStream(parsed.data.input as StreamStart)
+      : adapter.updateStream(parsed.data.input as StreamUpdate);
+    void run.then(() => answer(id, { result: "ok" }), error => fail(id, error));
+    return true;
+  };
+}
+
 /** Wires intake and delivery on the worker's parent IPC. */
 export function attachWorkerPrivateTask(
-  channels: PrivateTaskChannelDeliveryPort,
+  channels: PrivateTaskChannelDeliveryPort & Partial<PrivateTaskStreamAdapter>,
   ipc: PrivateTaskIpcPort = processPort(),
-  options: { timeoutMs?: number; robot?: RobotAnnouncementSend } = {},
-): { port: PrivateTaskIntakePort; close(): void } {
+  options: { timeoutMs?: number; robot?: RobotAnnouncementSend; isolatesStaleUpdates?: boolean } = {},
+): { port: PrivateTaskIntakePort; sendRunEvents(envelope: unknown): boolean; close(): void } {
   const send = (message: unknown): void => {
     if (!ipc.connected) throw new Error("private_task_unavailable");
     ipc.send(message);
   };
   const intake = createWorkerIntakePort(send, options);
   const deliveries = createWorkerDeliveryHandler(channels, send, options.robot);
-  const listener = (message: unknown): void => { if (!intake.receive(message)) deliveries(message); };
+  const streams = channels.startStream !== undefined && channels.updateStream !== undefined && channels.capabilities !== undefined
+    ? createWorkerStreamHandler({
+      startStream: input => channels.startStream!(input),
+      updateStream: input => channels.updateStream!(input),
+      capabilities: connectionId => channels.capabilities!(connectionId),
+    }, send, options)
+    : () => false;
+  const listener = (message: unknown): void => { if (!intake.receive(message)) { if (!deliveries(message)) streams(message); } };
   const disconnect = (): void => intake.close();
   ipc.on("message", listener);
   ipc.on("disconnect", disconnect);
   return {
     port: intake.port,
+    /** The worker's onOutput projection hands its Task 2 event envelopes here; invalid envelopes are dropped. */
+    sendRunEvents(envelope: unknown): boolean {
+      if (!personalRunUserEventsSchema.safeParse(envelope).success) return false;
+      try { send(envelope); return true; } catch { return false; }
+    },
     close() {
       ipc.removeListener("message", listener);
       ipc.removeListener("disconnect", disconnect);
@@ -223,6 +337,76 @@ export function attachWorkerPrivateTask(
 // ---------------------------------------------------------------- parent side
 
 function unavailable(): Error { return new Error("private task channel unavailable"); }
+
+export interface PrivateTaskStreamSendPort {
+  capabilities(connectionId: string): Promise<ChannelCapabilities & { isolatesStaleUpdates: boolean }>;
+  startStream(input: StreamStart): Promise<void>;
+  updateStream(input: StreamUpdate): Promise<void>;
+  sendFinalized(input: FinalizedSend): Promise<SendReceipt>;
+}
+
+/** A stream answer that failed with a whitelisted code; `send_failed` is the generic, retryable bucket. */
+export class PrivateTaskStreamFailed extends Error {
+  readonly retryable: boolean;
+  constructor(readonly code: StreamFailureCode) {
+    super("stream_send_failed");
+    this.name = "PrivateTaskStreamFailed";
+    this.retryable = code === "send_failed";
+  }
+}
+
+interface PendingStream { timer: ReturnType<typeof setTimeout>; resolve(payload: unknown): void; reject(error: Error): void }
+
+/**
+ * The serve root's StreamSendPort over the worker IPC: requests go down, whitelisted answers settle them; the stream
+ * pump itself lives in the root process. Finalized fallback reuses the delivery path the caller injects.
+ */
+export function createRootStreamPort(
+  send: (message: unknown) => void,
+  options: { timeoutMs?: number; sendFinalized?: (input: FinalizedSend) => Promise<SendReceipt> } = {},
+): { port: PrivateTaskStreamSendPort; receive(message: unknown): boolean; close(): void } {
+  const timeoutMs = Math.max(1, options.timeoutMs ?? STREAM_TIMEOUT_MS);
+  const pending = new Map<string, PendingStream>();
+  let closed = false;
+  const finish = (id: string, outcome: unknown): void => {
+    const entry = pending.get(id);
+    if (entry === undefined) return;
+    clearTimeout(entry.timer);
+    pending.delete(id);
+    if (outcome instanceof Error) entry.reject(outcome); else entry.resolve(outcome);
+  };
+  const request = (type: string, payload: Record<string, unknown>): Promise<unknown> => new Promise((resolveRequest, reject) => {
+    if (closed || pending.size >= MAX_PENDING) { reject(new Error("private_task_unavailable")); return; }
+    const id = randomUUID();
+    const timer = setTimeout(() => finish(id, new Error("stream_timeout")), timeoutMs);
+    pending.set(id, { timer, resolve: resolveRequest, reject });
+    try { send({ type, requestId: id, ...payload }); } catch { finish(id, new Error("private_task_unavailable")); }
+  });
+  return {
+    port: {
+      capabilities: connectionId => request(STREAM_CAPABILITIES, { connectionId }) as Promise<ChannelCapabilities & { isolatesStaleUpdates: boolean }>,
+      startStream: input => request(STREAM_START, { input }) as Promise<void>,
+      updateStream: input => request(STREAM_UPDATE, { input }) as Promise<void>,
+      sendFinalized: input => options.sendFinalized !== undefined
+        ? options.sendFinalized(input)
+        : Promise.reject(new Error("private_task_unavailable")),
+    },
+    receive(message) {
+      if (typeOf(message) !== STREAM_RESULT) return false;
+      const parsed = streamResult.safeParse(message);
+      if (!parsed.success) return true;
+      const answer = parsed.data;
+      if (answer.result === "ok") finish(answer.requestId, undefined);
+      else if (answer.result === "failed") finish(answer.requestId, new PrivateTaskStreamFailed(answer.code));
+      else finish(answer.requestId, answer.capabilities);
+      return true;
+    },
+    close() {
+      closed = true;
+      for (const id of [...pending.keys()]) finish(id, new Error("private_task_unavailable"));
+    },
+  };
+}
 
 function canonicalFile(path: string): Stats {
   if (!isAbsolute(path) || resolve(path) !== path || /[\\\u0000-\u001f\u007f]/u.test(path)) throw unavailable();
@@ -320,6 +504,8 @@ export interface PrivateTaskParentLinkOptions extends PrivateTaskIntakeContext {
   ledger: () => ChannelTaskLedger | null;
   deliveryTimeoutMs?: number;
   pump?: Partial<Pick<PrivateTaskDeliveryPumpPorts, "pollMs" | "now" | "maxAttempts" | "staleAfterMs" | "unreachableAfterMs">>;
+  streams?: { receive(message: unknown): boolean; close(): void };
+  runEvents?: (envelope: RunUserEventsEnvelope) => void;
 }
 
 interface PendingDelivery { timer: ReturnType<typeof setTimeout>; resolve(answer: DeliveryAnswerWire): void; reject(error: Error): void }
@@ -342,6 +528,15 @@ export class PrivateTaskParentLink {
       if (parsed.success) this.#settle(parsed.data.requestId, { result: parsed.data.result, ...(parsed.data.code === undefined ? {} : { code: parsed.data.code }) });
       return true;
     }
+    if (typeOf(message) === RUN_USER_EVENTS_ENVELOPE_TYPE) {
+      const envelope = parseRunUserEventsEnvelope(message);
+      if (envelope !== null) this.#o.runEvents?.(envelope);
+      return true;
+    }
+    if (typeOf(message) === STREAM_RESULT) {
+      this.#o.streams?.receive(message);
+      return true;
+    }
     return true;
   }
 
@@ -360,6 +555,7 @@ export class PrivateTaskParentLink {
     this.#stopped = true;
     this.#pump?.stop();
     this.#pump = null;
+    this.#o.streams?.close();
     for (const id of [...this.#pending.keys()]) this.#fail(id, new Error("worker_stopped"));
   }
 
