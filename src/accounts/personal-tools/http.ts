@@ -6,14 +6,17 @@ import {
   personalAccountsSchema, personalAccountSchema, personalAuthSessionSchema, personalCallbackSchema,
   personalAgentsSchema, PERSONAL_AGENTS_MAX, personalDecisionSchema, personalEmptySchema, personalReplySchema, personalResumeSchema, personalTaskCreateSchema,
   personalTaskFilterSchema, personalTaskSchema, personalTaskSummarySchema, personalTraceSchema, personalUuidSchema, PERSONAL_TRACE_PAGE,
-  type PersonalAgentView, type PersonalHttpAuth, type PersonalHttpService, type PersonalTaskFilter,
+  type PersonalAgentView, type PersonalHttpAuth, type PersonalHttpService, type PersonalTaskFilter, type PersonalTaskView,
 } from "./http-contract.ts";
 import type { PersonalProvider } from "./model.ts";
+import type { RunEventLog } from "./run-events/log-store.ts";
 
 const ACCOUNTS = "/api/auth/v1/personal-accounts";
 const SESSIONS = "/api/auth/v1/personal-auth-sessions";
 const TASKS = "/api/auth/v1/personal-tasks";
 const AGENTS = "/api/auth/v1/agents";
+const EVENTS_MAX_LIMIT = 200;
+const EVENTS_DEFAULT_LIMIT = 50;
 const HEADERS = { "cache-control": "no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" };
 const FAILURES = {
   unauthorized: [401, "Sign in to continue."],
@@ -73,10 +76,16 @@ function input<T>(schema: z.ZodType<T>, value: unknown): T {
   return parsed.data;
 }
 
+/** Per-request event page reader; the release record behind `approvalActive` is re-read on every call. */
+export interface PersonalRunEventsPort {
+  log: RunEventLog;
+  approvalActive(taskId: string): boolean;
+}
+
 type Route =
   | { kind: "accounts" | "tasks" | "createTask" | "taskSummary" | "agents" }
   | { kind: "authorize" | "check" | "revoke"; provider: PersonalProvider }
-  | { kind: "authSession" | "callback" | "cancelAuth" | "task" | "taskTrace" | "resumeTask" | "replyTask" | "cancelTask"; id: string }
+  | { kind: "authSession" | "callback" | "cancelAuth" | "task" | "taskTrace" | "taskEvents" | "resumeTask" | "replyTask" | "cancelTask"; id: string }
   | { kind: "decideApproval"; id: string; approvalId: string };
 
 /** Unknown routes/methods are 404; supported routes with noncanonical UUIDs are generic 400. */
@@ -97,10 +106,11 @@ function route(path: string, method: string): Route {
       : method === "POST" ? "callback" : null;
     if (kind) return { kind, id: input(personalUuidSchema, session[1]) };
   }
-  const task = /^\/api\/auth\/v1\/personal-tasks\/([^/]+)(?:\/(trace|resume|reply|cancel|approvals\/([^/]+)))?$/.exec(path);
+  const task = /^\/api\/auth\/v1\/personal-tasks\/([^/]+)(?:\/(trace|events|resume|reply|cancel|approvals\/([^/]+)))?$/.exec(path);
   if (task) {
     if (task[2] === undefined && method === "GET") return { kind: "task", id: input(personalUuidSchema, task[1]) };
     if (task[2] === "trace") { if (method === "GET") return { kind: "taskTrace", id: input(personalUuidSchema, task[1]) }; return fail("not_found"); }
+    if (task[2] === "events") { if (method === "GET") return { kind: "taskEvents", id: task[1]! }; return fail("not_found"); }
     if (method === "POST" && task[2] !== undefined) {
       const id = input(personalUuidSchema, task[1]);
       if (task[2] === "resume") return { kind: "resumeTask", id };
@@ -129,11 +139,28 @@ function traceQuery(url: URL): { after: number; limit: number } {
   return result;
 }
 
+/** The events read takes `after` (a read seq) and `limit` (1-200), each at most once, in canonical spelling. */
+function eventsQuery(url: URL): { after: number; limit: number } {
+  const result = { after: 0, limit: EVENTS_DEFAULT_LIMIT };
+  if (url.hash) fail("invalid_request");
+  if (!url.href.includes("?")) return result;
+  const seen = new Set<string>();
+  for (const part of url.search.slice(1).split("&")) {
+    const match = /^(after|limit)=(0|[1-9][0-9]{0,8})$/.exec(part);
+    if (!match || seen.has(match[1]!)) fail("invalid_request");
+    seen.add(match[1]!);
+    const value = Number(match[2]);
+    if (match[1] === "limit") { if (value < 1 || value > EVENTS_MAX_LIMIT) fail("invalid_request"); result.limit = value; }
+    else result.after = value;
+  }
+  return result;
+}
+
 /** Only the task list takes a query: `limit` (1-100) and `filter`, each at most once, in canonical spelling. */
 function listQuery(url: URL, selected: Route): { limit: number; filter?: PersonalTaskFilter } {
   if (url.hash) fail("invalid_request");
   // The trace read validates its own query (traceQuery).
-  if (selected.kind === "taskTrace") return { limit: 20 };
+  if (selected.kind === "taskTrace" || selected.kind === "taskEvents") return { limit: 20 };
   // URL.search is empty for a bare '?'; that is still an unapproved query.
   if (!url.href.includes("?")) return { limit: 20 };
   if (selected.kind !== "tasks") fail("invalid_request");
@@ -184,13 +211,14 @@ export class PersonalHttp {
   private readonly auth: PersonalHttpAuth;
   private readonly service: PersonalHttpService;
   private readonly agents: ((userId: string) => PersonalAgentView[]) | null;
+  private readonly runEvents: PersonalRunEventsPort | null;
 
   /**
    * `agents` lists the Agents the caller may use (the chat directory projection). The route lives here, not in a separate
    * handler, because it shares this controller's cookie-only auth, account-marker checks, no-store headers and strict
    * output parsing. Without it the route answers 503.
    */
-  constructor(options: { origin: string; auth: PersonalHttpAuth; service: PersonalHttpService; agents?: (userId: string) => PersonalAgentView[] }) {
+  constructor(options: { origin: string; auth: PersonalHttpAuth; service: PersonalHttpService; agents?: (userId: string) => PersonalAgentView[]; runEvents?: PersonalRunEventsPort }) {
     let canonical = false;
     try {
       const url = new URL(options.origin);
@@ -201,6 +229,7 @@ export class PersonalHttp {
     this.auth = options.auth;
     this.service = options.service;
     this.agents = options.agents ?? null;
+    this.runEvents = options.runEvents ?? null;
   }
 
   #user(request: Request, previous?: string): string {
@@ -251,6 +280,31 @@ export class PersonalHttp {
       : Response.json(parsed.data, { status, headers: HEADERS });
   }
 
+  /** Owner- and release-checked paginated read of the task's run-event log; expired pages are 410, never empty. */
+  async #eventsPage(request: Request, userId: string, taskId: string, query: { after: number; limit: number }): Promise<Response> {
+    const port = this.runEvents;
+    if (port === null) fail("unavailable");
+    this.#user(request, userId);
+    let view: PersonalTaskView | null = null;
+    try { view = await this.service.task(userId, taskId); }
+    catch (error) {
+      const code = ownErrorCode(error, PersonalControlError.prototype);
+      if (code !== "NOT_FOUND" && code !== "INVALID_INPUT") throw error;
+    }
+    this.#user(request, userId);
+    const forbidden = Response.json({ error: "events_forbidden" }, { status: 403, headers: HEADERS });
+    if (view === null) {
+      if (port.log.readPage(taskId, query.after, query.limit).expired) fail("not_found");
+      return forbidden;
+    }
+    if (view.request.userId !== userId) return forbidden;
+    if (!port.approvalActive(taskId)) return forbidden;
+    const page = port.log.readPage(taskId, query.after, query.limit);
+    if (page.expired) return Response.json({ error: "events_expired" }, { status: 410, headers: HEADERS });
+    this.#user(request, userId);
+    return Response.json({ events: page.events, next: page.next }, { status: 200, headers: HEADERS });
+  }
+
   async handle(request: Request): Promise<Response | null> {
     const url = new URL(request.url);
     if (![ACCOUNTS, SESSIONS, TASKS, AGENTS].some(prefix => url.pathname === prefix || url.pathname.startsWith(prefix + "/"))) return null;
@@ -290,6 +344,10 @@ export class PersonalHttp {
         case "taskTrace": {
           const page = traceQuery(url);
           return await reply(() => this.service.trace(userId, selected.id, page), personalTraceSchema.refine(value => value.taskId === selected.id));
+        }
+        case "taskEvents": {
+          const query = eventsQuery(url);
+          return await this.#eventsPage(request, userId, selected.id, query);
         }
         case "resumeTask": {
           const data = input(personalResumeSchema, body);

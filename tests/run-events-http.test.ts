@@ -1,0 +1,19 @@
+import { describe, expect, test } from "bun:test";
+import { PersonalHttp } from "../src/accounts/personal-tools/http.ts";
+// 复用 tests/helpers 中现有 personal http fixture（见 tests/personal-*.test.ts 的构造方式）
+import { personalHttpFixture } from "./helpers/personal-http-fixture.ts";
+test("events page requires owner and honours cursor", async () => {
+  const fx = await personalHttpFixture();
+  try {
+    fx.log.appendBatch(fx.taskId, fx.userId, false, [{ source: { taskId: fx.taskId, runRound: 1, sourceSeq: 1 }, event: { kind: "status", code: "running" } }]);
+    const ok = await fx.request("GET", `/tasks/${fx.taskId}/events?after=0&limit=10`, fx.ownerToken);
+    expect(ok.status).toBe(200);
+    expect(((await ok.json()) as { events: unknown[] }).events).toHaveLength(1);
+    const other = await fx.request("GET", `/tasks/${fx.taskId}/events?after=0&limit=10`, fx.strangerToken);
+    expect(other.status).toBe(403);
+    const gone = await fx.request("GET", `/tasks/${fx.taskId}/events?after=0&limit=10`, fx.ownerToken, { revoked: true });
+    expect(gone.status).toBe(403);
+    const expired = await fx.request("GET", `/tasks/missing-task/events?after=3&limit=10`, fx.ownerToken);
+    expect(expired.status).toBe(410);
+  } finally { await fx.close(); }
+});
